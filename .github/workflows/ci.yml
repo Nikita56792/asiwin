@@ -2,9 +2,9 @@ name: AsiWin CI
 
 on:
   push:
-    branches: [main]
+    branches: [main, m4]
   pull_request:
-    branches: [main]
+    branches: [main, m4]
   workflow_dispatch:
 
 permissions:
