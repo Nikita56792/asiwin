@@ -1,6 +1,6 @@
 /** @file
-  AppleAnsDxe: Apple Silicon ANS2 NVMe UEFI Block I/O driver for M2 (T8112)
-  and M4 Max (T6041).
+  AppleAnsDxe: Apple Silicon ANS2 NVMe UEFI Block I/O driver for M2 (T8112),
+  M4 (T8132), M4 Pro (T6040), and M4 Max (T6041).
 
   Attaches to an ANS2 controller whose RTKit coprocessor and SART allow window
   have been prepared by the EL2 hypervisor (BOOT_STATUS == 0xDE71CE55), brings
@@ -1085,6 +1085,7 @@ AnsProbeFdt (
 {
   STATIC CONST CHAR8 *CONST  AnsCompats[] = {
     ASI_COMPAT_ANS2_T6041,
+    ASI_COMPAT_ANS2_T6040,
     ASI_COMPAT_ANS2_T8132,
     ASI_COMPAT_ANS2_T8112,
     ASI_COMPAT_ANS2_GENERIC

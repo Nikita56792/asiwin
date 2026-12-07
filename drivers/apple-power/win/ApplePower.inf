@@ -14,7 +14,7 @@ Signature="$WINDOWS NT$"
 Class=System
 ClassGuid={4D36E97D-E325-11CE-BFC1-08002BE10318}
 Provider=%ProviderName%
-DriverVer=12/08/2026,1.0.0.18
+DriverVer=12/08/2026,1.0.0.19
 CatalogFile=ApplePower.cat
 PnpLockdown=1
 
@@ -26,6 +26,10 @@ DefaultDestDir = 13
 
 [ApplePowerModels.NTarm64.10.0...22000]
 %ApplePep.DeviceDesc%=ApplePower_Install,ACPI\APPL0006
+%ApplePepT8132.DeviceDesc%=ApplePower_Install,ACPI\APP08132
+%ApplePepT6040.DeviceDesc%=ApplePower_Install,ACPI\APP06040
+%ApplePepT6040Pwr.DeviceDesc%=ApplePower_Install,ACPI\APPL6040_PWR
+%ApplePepT6041.DeviceDesc%=ApplePower_Install,ACPI\APP06041
 %AppleSmcBatt.DeviceDesc%=ApplePower_Install,ACPI\APPL0007
 %AppleUcmPd.DeviceDesc%=ApplePower_Install,ACPI\APPL0008
 %AppleAtcPhy.DeviceDesc%=ApplePower_Install,ACPI\APPL000C
@@ -62,6 +66,10 @@ ApplePower.sys=1
 ProviderName="Apple Silicon Windows 11 Project"
 DiskName="Apple Silicon Power, DVFS, SMC & USB-C PD Driver Suite"
 ApplePep.DeviceDesc="Apple Silicon PoFx PEP & Multi-Cluster DVFS Controller"
+ApplePepT8132.DeviceDesc="Apple Silicon PoFx PEP & Multi-Cluster DVFS Controller (M4 / T8132)"
+ApplePepT6040.DeviceDesc="Apple Silicon PoFx PEP & Multi-Cluster DVFS Controller (M4 Pro / T6040)"
+ApplePepT6040Pwr.DeviceDesc="Apple Silicon Power Management Controller (M4 Pro / T6040)"
+ApplePepT6041.DeviceDesc="Apple Silicon PoFx PEP & Multi-Cluster DVFS Controller (M4 Max / T6041)"
 AppleSmcBatt.DeviceDesc="Apple Silicon SMC Battery, Thermal, Backlight, ALS & Dual-Fan Controller"
 AppleUcmPd.DeviceDesc="Apple Silicon CD3217 / ACE USB-C Power Delivery Controller"
 AppleAtcPhy.DeviceDesc="Apple Silicon ATC-PHY USB-C Crossbar & DisplayPort 1.4 Alt-Mode Controller"

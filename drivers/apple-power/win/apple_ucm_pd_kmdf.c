@@ -42,10 +42,16 @@ typedef struct _APPLE_UCM_PD_CONTEXT {
     BOOLEAN                HasAtcMmio;
     APPLE_MMIO_REGION      I2cMmio;
     BOOLEAN                HasI2cMmio;
+    APPLE_MMIO_REGION      SpmiMmio[2];
+    BOOLEAN                HasSpmiMmio[2];
+    apple_spmi_gen_t       SpmiGen[2];
+    apple_spmi_ctrl_t      SpmiCtrl[2];
+    ULONG                  SpmiBusCount;
+    apple_ucm_transport_t  Transport;
     apple_soc_id_t         SocId;
     apple_atc_phy_t        AtcPhy;
     apple_ucm_pd_port_t    Port;
-    apple_ucm_pd_port_t    PeerPorts[APPLE_CD3217_MAX_CONTROLLERS - 1u];
+    apple_ucm_pd_port_t    PeerPorts[APPLE_UCM_MAX_CONTROLLERS - 1u];
     ULONG                  PeerPortCount;
     uint32_t               PollCount;
 } APPLE_UCM_PD_CONTEXT, *PAPPLE_UCM_PD_CONTEXT;
@@ -131,32 +137,34 @@ AppleUcmFindPortByIndexLocked(
         return NULL;
     }
 
-    uint8_t targetAddr = 0u;
-    if (PortIdx == 0u) {
-        targetAddr = APPLE_CD3217_ADDR_PORT0;
-    } else if (PortIdx == 1u) {
-        targetAddr = APPLE_CD3217_ADDR_PORT1;
-    } else if (PortIdx == 2u) {
-        targetAddr = APPLE_CD3217_ADDR_PORT2;
-    }
-
-    /* Pass 1: exact CD3217 I2C address match (0x38 -> Port 0, 0x3F -> Port 1). */
-    if (targetAddr != 0u) {
-        if (Dev->Port.initialized && Dev->Port.i2c_addr == targetAddr) {
-            return &Dev->Port;
+    if (Dev->Transport != APPLE_UCM_TRANSPORT_SPMI_ACE3) {
+        uint8_t targetAddr = 0u;
+        if (PortIdx == 0u) {
+            targetAddr = APPLE_CD3217_ADDR_PORT0;
+        } else if (PortIdx == 1u) {
+            targetAddr = APPLE_CD3217_ADDR_PORT1;
+        } else if (PortIdx == 2u) {
+            targetAddr = APPLE_CD3217_ADDR_PORT2;
         }
-        for (ULONG i = 0u; i < Dev->PeerPortCount && i < (APPLE_CD3217_MAX_CONTROLLERS - 1u); i++) {
-            if (Dev->PeerPorts[i].initialized && Dev->PeerPorts[i].i2c_addr == targetAddr) {
-                return &Dev->PeerPorts[i];
+
+        /* Pass 1 (I2C/CD3217): exact I2C address match (0x38 -> Port 0, 0x3F -> Port 1). */
+        if (targetAddr != 0u) {
+            if (Dev->Port.initialized && Dev->Port.i2c_addr == targetAddr) {
+                return &Dev->Port;
+            }
+            for (ULONG i = 0u; i < Dev->PeerPortCount && i < (APPLE_UCM_MAX_CONTROLLERS - 1u); i++) {
+                if (Dev->PeerPorts[i].initialized && Dev->PeerPorts[i].i2c_addr == targetAddr) {
+                    return &Dev->PeerPorts[i];
+                }
             }
         }
     }
 
-    /* Pass 2: fallback by explicit port_index match. */
+    /* Pass 2 (SPMI ACE3 primary & I2C fallback): exact port_index match. */
     if (Dev->Port.initialized && (uint32_t)Dev->Port.port_index == PortIdx) {
         return &Dev->Port;
     }
-    for (ULONG i = 0u; i < Dev->PeerPortCount && i < (APPLE_CD3217_MAX_CONTROLLERS - 1u); i++) {
+    for (ULONG i = 0u; i < Dev->PeerPortCount && i < (APPLE_UCM_MAX_CONTROLLERS - 1u); i++) {
         if (Dev->PeerPorts[i].initialized && (uint32_t)Dev->PeerPorts[i].port_index == PortIdx) {
             return &Dev->PeerPorts[i];
         }
@@ -604,6 +612,60 @@ AppleUcmPasemiWriteReg(
 }
 
 /* ==========================================================================
+ * Direct Apple SPMI Controller MMIO Transport (M4 nub-spmi-a0/a1 -> ACE3)
+ * ========================================================================== */
+
+static uint64_t
+AppleUcmSpmiMmioRegionSize(
+    _In_ void *Ctx
+)
+{
+    PAPPLE_MMIO_REGION reg = (PAPPLE_MMIO_REGION)Ctx;
+    if (reg == NULL || reg->VirtBase == NULL) {
+        return 0ULL;
+    }
+    return (uint64_t)reg->Length;
+}
+
+static uint32_t
+AppleUcmSpmiMmioRead32(
+    _In_ void    *Ctx,
+    _In_ uint32_t Offset
+)
+{
+    PAPPLE_MMIO_REGION reg = (PAPPLE_MMIO_REGION)Ctx;
+    if (reg == NULL || reg->VirtBase == NULL ||
+        (uint64_t)Offset + sizeof(uint32_t) > (uint64_t)reg->Length) {
+        return 0xFFFFFFFFu;
+    }
+    return (uint32_t)READ_REGISTER_ULONG((volatile ULONG *)((uint8_t *)reg->VirtBase + Offset));
+}
+
+static void
+AppleUcmSpmiMmioWrite32(
+    _In_ void    *Ctx,
+    _In_ uint32_t Offset,
+    _In_ uint32_t Val
+)
+{
+    PAPPLE_MMIO_REGION reg = (PAPPLE_MMIO_REGION)Ctx;
+    if (reg == NULL || reg->VirtBase == NULL ||
+        (uint64_t)Offset + sizeof(uint32_t) > (uint64_t)reg->Length) {
+        return;
+    }
+    WRITE_REGISTER_ULONG((volatile ULONG *)((uint8_t *)reg->VirtBase + Offset), (ULONG)Val);
+}
+
+static void
+AppleUcmSpmiUdelay(
+    _In_ void    *Ctx,
+    _In_ uint32_t Usec
+)
+{
+    AppleUcmPasemiUdelay(Ctx, Usec);
+}
+
+/* ==========================================================================
  * Interrupt Handling -> core/apple_ucm_pd.c -> ATC-PHY & UcmTcpciCx Alert
  * ========================================================================== */
 
@@ -617,6 +679,11 @@ AppleUcmEvtIsr(
     WDFDEVICE device = WdfInterruptGetDevice(Interrupt);
     PAPPLE_UCM_PD_CONTEXT dev = AppleUcmGetContext(device);
     if (!dev->HardwareReady || (dev->Port.stub_mode && dev->PeerPortCount == 0u)) {
+        return FALSE;
+    }
+    /* In polled M4 Apple SPMI MMIO mode, never touch PASemi I2C offsets; passive poll timer
+     * services ACE3 HPM registers cleanly without risking level-IRQ storms. */
+    if (dev->Transport == APPLE_UCM_TRANSPORT_SPMI_ACE3) {
         return FALSE;
     }
     /* In direct PASemi I2C MMIO mode (ACPI IRQ 761 = level-triggered i2c0 controller IRQ),
@@ -645,7 +712,7 @@ AppleUcmHasLiveI2c(
     if (Dev->Port.initialized && !Dev->Port.stub_mode) {
         return TRUE;
     }
-    for (ULONG i = 0u; i < Dev->PeerPortCount && i < (APPLE_CD3217_MAX_CONTROLLERS - 1u); i++) {
+    for (ULONG i = 0u; i < Dev->PeerPortCount && i < (APPLE_UCM_MAX_CONTROLLERS - 1u); i++) {
         if (Dev->PeerPorts[i].initialized && !Dev->PeerPorts[i].stub_mode) {
             return TRUE;
         }
@@ -719,8 +786,8 @@ AppleUcmServicePortsPassive(
         }
     }
 
-    /* Service any peer TI CD3217 controllers sharing i2c0 (e.g. 0x3F Port 1, 0x3A Port 2) */
-    for (ULONG i = 0u; i < Dev->PeerPortCount && i < (APPLE_CD3217_MAX_CONTROLLERS - 1u); i++) {
+    /* Service any peer PD controllers sharing the bus (CD3217 0x3F/0x3A or M4 ACE3 HPMs) */
+    for (ULONG i = 0u; i < Dev->PeerPortCount && i < (APPLE_UCM_MAX_CONTROLLERS - 1u); i++) {
         if (Dev->PeerPorts[i].initialized && !Dev->PeerPorts[i].stub_mode) {
             if (AppleUcmPollOrHandlePortLocked(&Dev->PeerPorts[i], nowMs) == APPLE_PD_OK) {
                 while (apple_ucm_pd_pop_event(&Dev->PeerPorts[i], &evt)) {
@@ -918,6 +985,17 @@ AppleUcmEvtPrepareHardware(
     }
     dev->HasI2cMmio            = FALSE;
     RtlZeroMemory(&dev->I2cMmio, sizeof(dev->I2cMmio));
+    for (ULONG b = 0u; b < 2u; b++) {
+        if (dev->HasSpmiMmio[b] && dev->SpmiMmio[b].VirtBase != NULL) {
+            MmUnmapIoSpace(dev->SpmiMmio[b].VirtBase, dev->SpmiMmio[b].Length);
+        }
+        dev->HasSpmiMmio[b] = FALSE;
+        dev->SpmiGen[b]     = APPLE_SPMI_GEN3;
+    }
+    RtlZeroMemory(dev->SpmiMmio, sizeof(dev->SpmiMmio));
+    RtlZeroMemory(dev->SpmiCtrl, sizeof(dev->SpmiCtrl));
+    dev->SpmiBusCount          = 0u;
+    dev->Transport             = APPLE_UCM_TRANSPORT_NONE;
 
     dev->SocId = AppleUcmDetectSoc();
     uint8_t resolvedPortIdx = 0u;
@@ -934,13 +1012,33 @@ AppleUcmEvtPrepareHardware(
             dev->I2cConnectionId.HighPart = desc->u.Connection.IdHighPart;
             dev->HasI2cConnection = TRUE;
         } else if (desc->Type == CmResourceTypeMemory && desc->u.Memory.Length > 0u) {
+            uint64_t memPa = (uint64_t)desc->u.Memory.Start.QuadPart;
             uint8_t candPort = 0u;
             bool candCore = false;
-            if ((uint64_t)desc->u.Memory.Length >= APPLE_ATC_MMIO_MIN_SIZE &&
-                apple_atc_phy_resolve_port_by_mmio_base(dev->SocId,
-                                                        (uint64_t)desc->u.Memory.Start.QuadPart,
-                                                        &candPort,
-                                                        &candCore)) {
+            apple_spmi_gen_t spmiGen = APPLE_SPMI_GEN3;
+            if (apple_spmi_is_known_mmio_base(memPa, &spmiGen)) {
+                /* M4 Apple SPMI controller BAR (nub-spmi-a0 / nub-spmi-a1 -> ACE3 HPMs) */
+                ULONG minSpmiLen = (spmiGen == APPLE_SPMI_GEN4)
+                                       ? APPLE_SPMI_GEN4_MIN_MMIO_SIZE
+                                       : APPLE_SPMI_GEN1_MIN_MMIO_SIZE;
+                if (dev->SpmiBusCount < 2u && desc->u.Memory.Length >= minSpmiLen) {
+                    PVOID va = MmMapIoSpaceEx(desc->u.Memory.Start,
+                                              desc->u.Memory.Length,
+                                              PAGE_READWRITE | PAGE_NOCACHE);
+                    if (va != NULL) {
+                        ULONG slot = dev->SpmiBusCount++;
+                        dev->SpmiMmio[slot].PhysBase = desc->u.Memory.Start;
+                        dev->SpmiMmio[slot].Length   = desc->u.Memory.Length;
+                        dev->SpmiMmio[slot].VirtBase = va;
+                        dev->SpmiGen[slot]           = spmiGen;
+                        dev->HasSpmiMmio[slot]       = TRUE;
+                    }
+                }
+            } else if ((uint64_t)desc->u.Memory.Length >= APPLE_ATC_MMIO_MIN_SIZE &&
+                       apple_atc_phy_resolve_port_by_mmio_base(dev->SocId,
+                                                               memPa,
+                                                               &candPort,
+                                                               &candCore)) {
                 /* Map optional ATC-PHY core MMIO ONLY when physical base matches a non-Port-0
                  * core ATC-PHY BAR (never touches Port 0 tether PHY!). */
                 if (!dev->HasAtcMmio && candCore && candPort != 0u) {
@@ -1003,7 +1101,74 @@ AppleUcmEvtPrepareHardware(
     ops.udelay    = AppleUcmUdelay;
 
     BOOLEAN i2cReady = FALSE;
-    if (dev->HasI2cConnection) {
+
+    /* Automatic transport preference: SPMI when M4 nub-spmi BAR is present, else I2C */
+    apple_ucm_transport_t prefTransport = apple_ucm_select_transport(
+        dev->SocId,
+        dev->SpmiBusCount > 0u,
+        dev->HasI2cConnection != FALSE,
+        dev->HasI2cMmio != FALSE);
+
+    /* Transport 1 (M4 Family): Apple SPMI controller + ACE3 (usbc,sn201202x,spmi) */
+    if (prefTransport == APPLE_UCM_TRANSPORT_SPMI_ACE3 && dev->SpmiBusCount > 0u) {
+        size_t hpmTableCount = 0u;
+        const apple_ace3_hpm_desc_t *hpmTable = apple_ace3_get_t604x_hpm_table(&hpmTableCount);
+
+        for (ULONG b = 0u; b < dev->SpmiBusCount && b < 2u; b++) {
+            if (!dev->HasSpmiMmio[b] || dev->SpmiMmio[b].VirtBase == NULL) {
+                continue;
+            }
+            apple_spmi_mmio_ops_t spmiMmioOps;
+            RtlZeroMemory(&spmiMmioOps, sizeof(spmiMmioOps));
+            spmiMmioOps.read32      = AppleUcmSpmiMmioRead32;
+            spmiMmioOps.write32     = AppleUcmSpmiMmioWrite32;
+            spmiMmioOps.udelay      = AppleUcmSpmiUdelay;
+            spmiMmioOps.region_size = AppleUcmSpmiMmioRegionSize;
+            spmiMmioOps.ctx         = &dev->SpmiMmio[b];
+
+            if (apple_spmi_init(&dev->SpmiCtrl[b], dev->SpmiGen[b], &spmiMmioOps) != APPLE_SPMI_OK) {
+                continue;
+            }
+            apple_pd_i2c_ops_t spmiPdOps;
+            if (apple_ace3_build_pd_ops(&dev->SpmiCtrl[b], &spmiPdOps) != APPLE_SPMI_OK) {
+                continue;
+            }
+
+            uint64_t busPa = (uint64_t)dev->SpmiMmio[b].PhysBase.QuadPart;
+            uint8_t busIdx = (busPa == APPLE_SPMI_T6041_NUB_A1_BASE ||
+                              busPa == APPLE_SPMI_T8132_NUB_A1_BASE) ? 1u : 0u;
+
+            for (size_t h = 0u; h < hpmTableCount; h++) {
+                if (hpmTable[h].bus_index != busIdx) {
+                    continue;
+                }
+                uint8_t pIdx = hpmTable[h].logical_port;
+                uint8_t sid  = hpmTable[h].spmi_sid;
+                apple_ucm_pd_port_t *slot = NULL;
+                BOOLEAN isPeerSlot = FALSE;
+                if (!i2cReady) {
+                    slot = &dev->Port;
+                } else if (dev->PeerPortCount < (APPLE_UCM_MAX_CONTROLLERS - 1u)) {
+                    slot = &dev->PeerPorts[dev->PeerPortCount];
+                    isPeerSlot = TRUE;
+                }
+                if (slot == NULL) {
+                    break;
+                }
+                if (apple_ucm_pd_init(slot, pIdx, sid, &spmiPdOps) == APPLE_PD_OK) {
+                    dev->Transport = APPLE_UCM_TRANSPORT_SPMI_ACE3;
+                    if (!isPeerSlot) {
+                        i2cReady = TRUE;
+                    } else {
+                        dev->PeerPortCount++;
+                    }
+                }
+            }
+        }
+    }
+
+    /* Transport 2 (M1/M2 CD3217): Windows SPB I2C Connection */
+    if (!i2cReady && dev->HasI2cConnection) {
         if (dev->I2cTarget == NULL) {
             WDF_OBJECT_ATTRIBUTES tgtAttrs;
             WDF_OBJECT_ATTRIBUTES_INIT(&tgtAttrs);
@@ -1031,12 +1196,14 @@ AppleUcmEvtPrepareHardware(
             if (NT_SUCCESS(openSt)) {
                 dev->I2cTargetOpened = TRUE;
                 if (apple_ucm_pd_init(&dev->Port, 0u, 0x38u, &ops) == APPLE_PD_OK) {
+                    dev->Transport = APPLE_UCM_TRANSPORT_SPB_I2C;
                     i2cReady = TRUE;
                 }
             }
         }
     }
 
+    /* Transport 3 (M1/M2 CD3217): Direct Apple PASemi I2C MMIO fallback */
     if (!i2cReady && dev->HasI2cMmio) {
         /* Direct Apple PASemi I2C MMIO fallback when SPB is absent:
          * probe all 3 real TI CD3217 PD controllers on i2c0 (0x38, 0x3F, 0x3A). */
@@ -1057,7 +1224,7 @@ AppleUcmEvtPrepareHardware(
             BOOLEAN isPeerSlot = FALSE;
             if (!i2cReady) {
                 slot = &dev->Port;
-            } else if (dev->PeerPortCount < (APPLE_CD3217_MAX_CONTROLLERS - 1u)) {
+            } else if (dev->PeerPortCount < (APPLE_UCM_MAX_CONTROLLERS - 1u)) {
                 slot = &dev->PeerPorts[dev->PeerPortCount];
                 isPeerSlot = TRUE;
             }
@@ -1066,6 +1233,7 @@ AppleUcmEvtPrepareHardware(
             }
             for (ULONG attempt = 0u; attempt < 2u; attempt++) {
                 if (apple_ucm_pd_init(slot, (uint8_t)idx, kCd3217Addrs[idx], &mmioOps) == APPLE_PD_OK) {
+                    dev->Transport = APPLE_UCM_TRANSPORT_PASEMI_I2C;
                     if (!isPeerSlot) {
                         i2cReady = TRUE;
                     } else {
@@ -1078,7 +1246,8 @@ AppleUcmEvtPrepareHardware(
     }
 
     if (!i2cReady) {
-        /* Safe disconnected TCPCI state when neither SPB nor PASemi I2C responds */
+        /* Safe disconnected TCPCI state when neither SPMI, SPB, nor PASemi I2C responds */
+        dev->Transport = APPLE_UCM_TRANSPORT_NONE;
         (void)apple_ucm_pd_init_disconnected(&dev->Port, 0u, APPLE_CD3217_ADDR_PORT0);
     }
 
@@ -1087,13 +1256,13 @@ AppleUcmEvtPrepareHardware(
 
     /* Register UcmTcpciCx Port Controller only when UcmTcpciDeviceInitialize succeeded
      * (requires ACPI _UPC/_PLD connector metadata). When absent (e.g. minimal WinPE DSDT),
-     * continue cleanly in direct CD3217 I2C + ATC-PHY telemetry mode! */
+     * continue cleanly in direct CD3217 I2C / ACE3 SPMI + ATC-PHY telemetry mode! */
     if (dev->UcmCxReady) {
         if (dev->PortController == NULL) {
             UCMTCPCI_PORT_CONTROLLER_IDENTIFICATION ident;
             UCMTCPCI_PORT_CONTROLLER_IDENTIFICATION_INIT(&ident);
             ident.VendorId  = 0x05ACu; /* Apple Inc. */
-            ident.ProductId = 0x3217u; /* CD3217 / ACE HPM */
+            ident.ProductId = (dev->Transport == APPLE_UCM_TRANSPORT_SPMI_ACE3) ? 0x2012u : 0x3217u;
             ident.DeviceId  = 0x0001u;
             ident.TypeCRevisionInBcd        = 0x0200u; /* USB Type-C 2.1 */
             ident.PDRevisionAndVersionInBcd = 0x0310u; /* USB PD 3.1 EPR */
@@ -1156,7 +1325,7 @@ AppleUcmEvtD0Entry(
         WdfWaitLockAcquire(dev->PortLock, NULL);
         dev->PollCount++;
         (void)AppleUcmPollOrHandlePortLocked(&dev->Port, nowMs);
-        for (ULONG i = 0u; i < dev->PeerPortCount && i < (APPLE_CD3217_MAX_CONTROLLERS - 1u); i++) {
+        for (ULONG i = 0u; i < dev->PeerPortCount && i < (APPLE_UCM_MAX_CONTROLLERS - 1u); i++) {
             (void)AppleUcmPollOrHandlePortLocked(&dev->PeerPorts[i], nowMs);
         }
         (void)apple_ucm_pd_sync_atc_phy(&dev->Port);
@@ -1246,6 +1415,17 @@ AppleUcmEvtReleaseHardware(
         dev->I2cMmio.Length   = 0u;
         dev->HasI2cMmio       = FALSE;
     }
+    for (ULONG b = 0u; b < 2u; b++) {
+        if (dev->HasSpmiMmio[b] && dev->SpmiMmio[b].VirtBase != NULL) {
+            MmUnmapIoSpace(dev->SpmiMmio[b].VirtBase, dev->SpmiMmio[b].Length);
+            dev->SpmiMmio[b].VirtBase = NULL;
+            dev->SpmiMmio[b].Length   = 0u;
+            dev->HasSpmiMmio[b]       = FALSE;
+        }
+    }
+    RtlZeroMemory(dev->SpmiCtrl, sizeof(dev->SpmiCtrl));
+    dev->SpmiBusCount  = 0u;
+    dev->Transport     = APPLE_UCM_TRANSPORT_NONE;
     dev->PeerPortCount = 0u;
     return STATUS_SUCCESS;
 }

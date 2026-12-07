@@ -313,13 +313,14 @@ static void test_gtdt_and_fadt_variants(void)
     CHECK((rd32(buf + 112) & ASI_FADT_LOW_POWER_S0) == 0,
           "FADT S0ix disabled clears LOW_POWER_S0_IDLE_CAPABLE");
 
-    /* FADT PM Profile checks: Mobile (2) for MacBook profiles, Desktop (1) for Desktop/QEMU */
+    /* FADT PM Profile checks: Mobile (2) for MacBook profiles, Desktop (1) for QEMU */
     {
         static const char *mobile_profiles[] = {
-            "t8112-8c", "t6041-16c", "t6041-14c", "t6021-12c", "t8103-8c"
+            "t8112-8c", "t8132-10c", "t6040-14c", "t6040-12c",
+            "t6041-16c", "t6041-14c", "t6021-12c", "t8103-8c"
         };
         static const char *desktop_profiles[] = {
-            "t8132-10c", "qemu-m4max"
+            "qemu-m4max"
         };
         for (size_t i = 0; i < sizeof(mobile_profiles) / sizeof(mobile_profiles[0]); i++) {
             const asi_soc_topology *mp = asi_profile_find(mobile_profiles[i]);
@@ -772,7 +773,58 @@ static void test_all_builtin_profiles(void)
 {
     uint8_t buf[16384];
     static char asl[131072];
-    CHECK(asi_profile_count() == 7, "7 built-in profiles registered");
+    CHECK(asi_profile_count() == 9, "9 built-in profiles registered");
+
+    /* M4 family parity checks (T8132, T6040 14c/12c, T6041 16c/14c) */
+    {
+        const asi_soc_topology *p8132 = asi_profile_find("t8132-10c");
+        const asi_soc_topology *p6040_14 = asi_profile_find("t6040-14c");
+        const asi_soc_topology *p6040_12 = asi_profile_find("t6040-12c");
+        const asi_soc_topology *p6041_16 = asi_profile_find("t6041-16c");
+        CHECK(p8132 && p6040_14 && p6040_12 && p6041_16, "All M4 family profiles exist");
+        if (p8132 && p6040_14 && p6040_12 && p6041_16) {
+            CHECK(asi_topology_cpu_count(p8132) == 10u, "t8132-10c has 10 CPUs (6E+4P)");
+            CHECK(asi_topology_cpu_count(p6040_14) == 14u, "t6040-14c has 14 CPUs (4E+5P+5P)");
+            CHECK(asi_topology_cpu_count(p6040_12) == 12u, "t6040-12c has 12 CPUs (4E+4P+4P)");
+            CHECK(p8132->media.present && p8132->ane.present && p8132->el2_sensor.present,
+                  "t8132-10c exposes MED0, ANE0, and EL2 SENR/GED0");
+            CHECK(p6040_14->media.present && p6040_14->ane.present && p6040_14->el2_sensor.present,
+                  "t6040-14c exposes MED0, ANE0, and EL2 SENR/GED0");
+            CHECK(p6040_12->media.present && p6040_12->ane.present && p6040_12->el2_sensor.present,
+                  "t6040-12c exposes MED0, ANE0, and EL2 SENR/GED0");
+            CHECK(p6041_16->media.present && p6041_16->ane.present && p6041_16->el2_sensor.present,
+                  "t6041-16c exposes MED0, ANE0, and EL2 SENR/GED0");
+
+            int64_t ln = asi_build_dsdt_asl(asl, sizeof asl, p8132);
+            CHECK(ln > 0 && strstr(asl, "Name (_HID, \"APPL8132\")") != NULL &&
+                  strstr(asl, "Name (_HID, \"APG08132\")") != NULL &&
+                  strstr(asl, "Name (_HID, \"APA08132\")") != NULL &&
+                  strstr(asl, "Name (_HID, \"APC08132\")") != NULL &&
+                  strstr(asl, "Name (_HID, \"APM08132\")") != NULL &&
+                  strstr(asl, "Name (_HID, \"APN08132\")") != NULL &&
+                  strstr(asl, "Name (_HID, \"APPL0004\")") != NULL &&
+                  strstr(asl, "Device (GED0)") != NULL &&
+                  strstr(asl, "Device (CON0)") != NULL,
+                  "t8132-10c DSDT exposes full M4 device parity");
+
+            ln = asi_build_dsdt_asl(asl, sizeof asl, p6040_14);
+            CHECK(ln > 0 && strstr(asl, "Name (_HID, \"APPL6040\")") != NULL &&
+                  strstr(asl, "Name (_HID, \"APG06040\")") != NULL &&
+                  strstr(asl, "Name (_HID, \"APA06040\")") != NULL &&
+                  strstr(asl, "Name (_HID, \"APC06040\")") != NULL &&
+                  strstr(asl, "Name (_HID, \"APM06040\")") != NULL &&
+                  strstr(asl, "Name (_HID, \"APN06040\")") != NULL &&
+                  strstr(asl, "Device (GED0)") != NULL,
+                  "t6040-14c DSDT exposes full M4 Pro device parity");
+
+            ln = asi_build_dsdt_asl(asl, sizeof asl, p6041_16);
+            CHECK(ln > 0 && strstr(asl, "Name (_HID, \"APM06041\")") != NULL &&
+                  strstr(asl, "Name (_HID, \"APN06041\")") != NULL &&
+                  strstr(asl, "\\_SB.AWFL & 0x00400000") != NULL &&
+                  strstr(asl, "\\_SB.AWFL & 0x00800000") != NULL,
+                  "t6041-16c DSDT exposes AWFL-gated MED0 (APM06041) and ANE0 (APN06041)");
+        }
+    }
 
     for (size_t i = 0; i < asi_profile_count(); i++) {
         const asi_soc_topology *p = asi_profile_at(i);
@@ -924,6 +976,8 @@ static void test_no_irq_msi_collisions_all_profiles(void)
     CHECK(ASI_GIC_PLAT_CAM0_SPI == 715u, "ASI_GIC_PLAT_CAM0_SPI == 715");
     CHECK(ASI_GIC_PLAT_GED0_SPI == 716u, "ASI_GIC_PLAT_GED0_SPI == 716");
     CHECK(ASI_PLAT_VUART0_SPI == 717u, "ASI_PLAT_VUART0_SPI == 717");
+    CHECK(ASI_GIC_PLAT_AINP_SPI == 723u, "ASI_GIC_PLAT_AINP_SPI == 723");
+    CHECK(ASI_GIC_PLAT_SMC0_SPI == 725u, "ASI_GIC_PLAT_SMC0_SPI == 725");
     CHECK(ASI_GIC_PLAT_XHCI0_SPI == 740u, "ASI_GIC_PLAT_XHCI0_SPI == 740");
 
     for (size_t i = 0; i < asi_profile_count(); i++) {
@@ -943,8 +997,10 @@ static void test_no_irq_msi_collisions_all_profiles(void)
                                                      : ASI_GIC_PLAT_GED0_SPI;
             irqs[nirqs++] = (irq_entry){ ged_irq, "GED0" };
             irqs[nirqs++] = (irq_entry){ ASI_PLAT_VUART0_SPI, "VUART0" };
-            if (strcmp(p->name, "t8112-8c") == 0) {
-                /* SPI 718 is reserved by T8112 GFX-ASC WDDM mailbox and must never collide */
+            if (strcmp(p->name, "t8112-8c") == 0 || strcmp(p->name, "t8132-10c") == 0 ||
+                strcmp(p->name, "t6040-14c") == 0 || strcmp(p->name, "t6040-12c") == 0 ||
+                strcmp(p->name, "t6041-16c") == 0 || strcmp(p->name, "t6041-14c") == 0) {
+                /* SPI 718 is reserved by AGX WDDM GFX-ASC mailbox and must never collide */
                 irqs[nirqs++] = (irq_entry){ ASI_GIC_PLAT_GFX_ASC_SPI, "GFX_ASC_RESERVED" };
             }
         }
@@ -992,6 +1048,8 @@ static void test_no_irq_msi_collisions_all_profiles(void)
         }
 
         for (size_t a = 0; a < nirqs; a++) {
+            CHECK(irqs[a].irq >= ASI_GIC_FIRST_SPI && irqs[a].irq <= ASI_GIC_LAST_SPI,
+                  "Platform device IRQ is strictly within architectural GICv3 SPI range [32..1019]");
             if (has_msi) {
                 bool collides = (irqs[a].irq >= msi_lo && irqs[a].irq <= msi_hi);
                 if (collides) {

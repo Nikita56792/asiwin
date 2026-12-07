@@ -1077,6 +1077,26 @@ void asi_trackpad_dims_j413_defaults(asi_trackpad_dims_t *out)
     out->valid                = true;
 }
 
+void asi_trackpad_dims_from_profile(const asi_input_board_profile_t *profile,
+                                    asi_trackpad_dims_t *out)
+{
+    if (!out) {
+        return;
+    }
+    if (!profile || profile->tp_width_hmm == 0u || profile->tp_height_hmm == 0u ||
+        profile->tp_min_x >= profile->tp_max_x || profile->tp_min_y >= profile->tp_max_y) {
+        asi_trackpad_dims_mac16_5_defaults(out);
+        return;
+    }
+    out->width_hundredths_mm  = profile->tp_width_hmm;
+    out->height_hundredths_mm = profile->tp_height_hmm;
+    out->min_x                = profile->tp_min_x;
+    out->max_x                = profile->tp_max_x;
+    out->min_y                = profile->tp_min_y;
+    out->max_y                = profile->tp_max_y;
+    out->valid                = true;
+}
+
 asi_status_t asi_trackpad_dims_parse_d9(const uint8_t *report, size_t length,
                                         asi_trackpad_dims_t *out)
 {

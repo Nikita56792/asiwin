@@ -25,18 +25,23 @@ extern "C" {
 #endif
 
 /* ==========================================================================
- * Apple CD3217 / ACE HPM I2C Register Addresses
+ * Apple CD3217 / ACE3 HPM Logical Register Addresses (I2C & SPMI)
  * ========================================================================== */
-#define APPLE_PD_REG_MODE                 0x03u /* 4 bytes: "APP ", "PTCH", "BOOT" */
+#define APPLE_PD_REG_VID                  0x00u /* 4 bytes: Vendor ID */
+#define APPLE_PD_REG_MODE                 0x03u /* 4 bytes: "APP ", "PTCH", "BOOT", "DBMa" */
 #define APPLE_PD_REG_CMD1                 0x08u /* 4 bytes: HPM FourCC command */
 #define APPLE_PD_REG_DATA1                0x09u /* 64 bytes: command data/result */
+#define APPLE_PD_REG_VERSION              0x0Fu /* 4 bytes: firmware version */
 #define APPLE_PD_REG_INT_EVENT1           0x14u /* 8 bytes: pending interrupt mask */
 #define APPLE_PD_REG_INT_MASK1            0x16u /* 8 bytes: interrupt enable mask */
 #define APPLE_PD_REG_INT_CLEAR1           0x18u /* 8 bytes: interrupt W1C clear */
 #define APPLE_PD_REG_STATUS               0x1Au /* 8 bytes: plug, CC, roles, VBUS */
+#define APPLE_PD_REG_USB4_STATUS          0x24u /* 4 bytes: ACE3 USB4/TBT status */
 #define APPLE_PD_REG_ACTIVE_CONTRACT_PDO  0x34u /* 4 bytes: negotiated PD 3.0/3.1 PDO */
 #define APPLE_PD_REG_ACTIVE_CONTRACT_RDO  0x35u /* 4 bytes: negotiated PD RDO */
 #define APPLE_PD_REG_POWER_STATUS         0x3Fu /* 2 bytes: power role & Type-C current */
+#define APPLE_PD_REG_PD_STATUS            0x40u /* 4 bytes: PD port/policy status */
+#define APPLE_PD_REG_DP_STATUS            0x58u /* 4 bytes: ACE3 / TPS6598x DP status */
 #define APPLE_PD_REG_DATA_STATUS          0x5Fu /* 5 bytes: USB2/USB3/DP/USB4/TBT mux */
 
 /* INT_EVENT1 bits (TPS6598x / Apple CD3217 / ACE) */
@@ -258,6 +263,15 @@ typedef struct {
 #define APPLE_CD3217_ADDR_PORT1        0x3Fu
 #define APPLE_CD3217_ADDR_PORT2        0x3Au
 #define APPLE_CD3217_MAX_CONTROLLERS   3u
+#define APPLE_UCM_MAX_CONTROLLERS      4u /* Up to 4 HPMs (M4 ACE3 hpm0/1/2/5 or M1/M2 CD3217) */
+
+/* Active PD controller physical bus transport */
+typedef enum {
+    APPLE_UCM_TRANSPORT_NONE       = 0,
+    APPLE_UCM_TRANSPORT_SPB_I2C    = 1, /* Windows SPB I2C target (M1/M2 CD3217) */
+    APPLE_UCM_TRANSPORT_PASEMI_I2C = 2, /* Direct Apple PASemi I2C MMIO (M1/M2 CD3217) */
+    APPLE_UCM_TRANSPORT_SPMI_ACE3  = 3  /* Apple SPMI Gen3/Gen4 MMIO (M4 ACE3 sn201202x) */
+} apple_ucm_transport_t;
 
 /* M2 (T8112) CD3217 hot-plug reconnect debounce delay (Linux tipd/core.c) */
 #define APPLE_CD321X_DEBOUNCE_MS       500u

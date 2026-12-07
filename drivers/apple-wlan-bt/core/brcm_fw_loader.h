@@ -260,6 +260,49 @@ uint32_t brcm_fw_apply_quirk_patches(brcm_device_t *dev,
 /* Canonical firmware filename prefix for chip ID (4378 / 4387 / 4388) */
 const char *brcm_fw_chip_prefix(uint16_t chip_id);
 
+/* ==========================================================================
+ * Multi-Board BCM4388 (M4 + M3) Codename & Candidate Path Resolution
+ * ========================================================================== */
+
+#define BRCM_CODENAME_MAX_LEN         32U
+#define BRCM_4388_CODENAME_COUNT      6U
+#define BRCM_MAX_CODENAME_CANDIDATES  8U
+#define BRCM_FW_PATH_MAX_CHARS        192U
+
+typedef enum brcm_fw_blob_kind {
+    BRCM_FW_BLOB_WLAN_FW    = 0, /* .bin / .trx */
+    BRCM_FW_BLOB_WLAN_NVRAM = 1, /* .txt */
+    BRCM_FW_BLOB_WLAN_CLM   = 2, /* .clmb / .clm_blob */
+    BRCM_FW_BLOB_WLAN_TXCAP = 3, /* .txcb / .txcap_blob */
+    BRCM_FW_BLOB_BT_FW      = 4, /* .bin / .hcd */
+    BRCM_FW_BLOB_BT_PTB     = 5  /* .ptb */
+} brcm_fw_blob_kind_t;
+
+typedef bool (*brcm_fw_path_probe_fn)(const char *rel_path, void *probe_ctx);
+
+/* Default M4+M3 BCM4388 codename priority list */
+const char * const *brcm_fw_4388_codename_list(size_t *out_count);
+
+/* Resolve deduplicated ordered codename list (registry -> ACPI -> SMBIOS -> M4+M3 priority) */
+size_t brcm_fw_resolve_4388_codenames(
+    const char *reg_codename,
+    const char *smbios_product,
+    const char *smbios_sku,
+    const char *acpi_hint,
+    char        out_list[BRCM_MAX_CODENAME_CANDIDATES][BRCM_CODENAME_MAX_LEN]);
+
+/* Probe BCM4388 firmware/NVRAM/CLM/TxCap/BT candidates in codename + generic priority order */
+bool brcm_fw_find_4388_candidate(
+    brcm_fw_blob_kind_t   kind,
+    const char           *reg_codename,
+    const char           *smbios_product,
+    const char           *smbios_sku,
+    const char           *acpi_hint,
+    brcm_fw_path_probe_fn probe_fn,
+    void                 *probe_ctx,
+    char                 *out_matched,
+    size_t                out_cap);
+
 /*
  * Safe, non-crashing firmware bundle validator & boot orchestrator.
  * Gracefully reports BRCM_FW_STATE_MISSING_FW / BRCM_FW_STATE_MISSING_NVRAM

@@ -148,6 +148,74 @@ index 0a6d02e..333580b 100644
 +#define SYS_ICC_IGRPEN0_EL1 sys_reg(3, 0, 12, 12, 6)
 +#define SYS_ICC_IGRPEN1_EL1 sys_reg(3, 0, 12, 12, 7)
 +#define SYS_ICC_BPR0_EL1    sys_reg(3, 0, 12, 8, 3)
+diff --git a/src/cpufreq.c b/src/cpufreq.c
+index 6e094a4..ae09c54 100644
+--- a/src/cpufreq.c
++++ b/src/cpufreq.c
+@@ -69,7 +69,9 @@ static u32 pstate_reg_to_pstate(u64 val)
+         case T6022:
+         case T6030 ... T6034:
+         case T8122:
++        case T8132:
+         case T6040:
++        case T6041:
+             return FIELD_GET(CLUSTER_PSTATE_DESIRED1, val);
+         default:
+             printf("cpufreq: Chip 0x%x is unsupported\n", chip_id);
+@@ -109,7 +111,9 @@ static int set_pstate(const struct cluster_t *cluster, uint32_t pstate)
+             case T6022:
+             case T6030 ... T6034:
+             case T8122:
++            case T8132:
+             case T6040:
++            case T6041:
+                 val &= ~CLUSTER_PSTATE_DESIRED1;
+                 val |= CLUSTER_PSTATE_SET | FIELD_PREP(CLUSTER_PSTATE_DESIRED1, pstate);
+                 break;
+@@ -185,7 +189,9 @@ int cpufreq_init_cluster(const struct cluster_t *cluster, const struct feat_t *f
+             /* Unknown */
+             write64(cluster->base + 0x440f8, 1);
+             break;
++        case T8132:
+         case T6040:
++        case T6041:
+             /* XNU also writes to 0x440f8 but that SErrors in raw boot mode */
+             break;
+         default:
+@@ -359,6 +365,12 @@ static const struct cluster_t t6030_clusters[] = {
+     {},
+ };
+ 
++static const struct cluster_t t8132_clusters[] = {
++    {"ECPU0", 0x210e00000, false, 1, 5},
++    {"PCPU0", 0x211e00000, true, 1, 6},
++    {},
++};
++
+ static const struct cluster_t t6040_clusters[] = {
+     {"ECPU0", 0x210e00000, false, 1, 5},
+     {"PCPU0", 0x211e00000, true, 1, 6},
+@@ -408,7 +420,10 @@ const struct cluster_t *cpufreq_get_clusters(void)
+             return t6031_clusters;
+         case T6032:
+             return t6032_clusters;
++        case T8132:
++            return t8132_clusters;
+         case T6040:
++        case T6041:
+             return t6040_clusters;
+         default:
+             printf("cpufreq: Chip 0x%x is unsupported\n", chip_id);
+@@ -530,7 +545,9 @@ const struct feat_t *cpufreq_get_features(void)
+             return t6020_features;
+         case T6030 ... T6034:
+             return t6030_features;
++        case T8132:
+         case T6040:
++        case T6041:
+             return t6040_features;
+         default:
+             printf("cpufreq: Chip 0x%x is unsupported\n", chip_id);
 diff --git a/src/dart.c b/src/dart.c
 index 7401668..a81c9f4 100644
 --- a/src/dart.c
@@ -287,7 +355,7 @@ index 71fee7b..4ba67f1 100644
  const display_config_t *display_get_config(void);
  
 diff --git a/src/hv/hv.c b/src/hv/hv.c
-index 62724b8..0b6154e 100644
+index 62724b8..195d1e8 100644
 --- a/src/hv/hv.c
 +++ b/src/hv/hv.c
 @@ -2,15 +2,39 @@
@@ -645,18 +713,20 @@ index 62724b8..0b6154e 100644
      uint64_t mdcr;
      uint64_t mdscr;
      uint64_t amx_ctl;
-@@ -200,10 +525,16 @@ void hv_init(void)
+@@ -200,10 +525,18 @@ void hv_init(void)
      }
  
      // Set deep WFI back to defaults
 -    if (cpu_features->apple_sysregs_unlocked)
 -        reg_mask(SYS_IMP_APL_CYC_OVRD, CYC_OVRD_WFI_MODE_MASK, CYC_OVRD_WFI_MODE(0));
-+    if (cpu_features->apple_sysregs_unlocked) {
-+        if (hv_win_enabled)
-+            reg_mask(SYS_IMP_APL_CYC_OVRD, CYC_OVRD_WFI_MODE_MASK | CYC_OVRD_DISABLE_WFI_RET,
-+                     CYC_OVRD_WFI_MODE(2));
-+        else
++    if (cpu_features->apple_sysregs_unlocked && !hv_win_soc_requires_twi(chip_id)) {
++        if (hv_win_enabled) {
++            if (hv_win_cyc_ovrd_safe)
++                reg_mask(SYS_IMP_APL_CYC_OVRD, CYC_OVRD_WFI_MODE_MASK | CYC_OVRD_DISABLE_WFI_RET,
++                         CYC_OVRD_WFI_MODE(2));
++        } else {
 +            reg_mask(SYS_IMP_APL_CYC_OVRD, CYC_OVRD_WFI_MODE_MASK, CYC_OVRD_WFI_MODE(0));
++        }
 +    }
  
      hv_enable_sme_zt0();
@@ -664,7 +734,7 @@ index 62724b8..0b6154e 100644
  
      sysop("dsb ishst");
      sysop("tlbi alle1is");
-@@ -211,6 +542,1375 @@ void hv_init(void)
+@@ -211,6 +544,1467 @@ void hv_init(void)
      sysop("isb");
  }
  
@@ -1865,6 +1935,8 @@ index 62724b8..0b6154e 100644
 +            drd1_base = 0x502280000ULL;
 +        else if (!drd1_base && (chip_id == T6041 || chip_id == T6040))
 +            drd1_base = 0x38A280000ULL;
++        else if (!drd1_base && chip_id == T8132)
++            drd1_base = 0x00A280000ULL;
 +        if (drd1_base)
 +            hv_map_hook(drd1_base & ~0x3FFFULL, hv_win_zero_stub_hook, 0x14000ULL);
 +    }
@@ -1881,6 +1953,24 @@ index 62724b8..0b6154e 100644
 +            hv_map_hook(0x40DCC0000ULL, hv_win_zero_stub_hook, 0x64000ULL);
 +            hv_map_hook(0x409600000ULL, hv_win_zero_stub_hook, 0x88000ULL);
 +            hv_map_hook(0x40DC50000ULL, hv_win_zero_stub_hook, 0xC000ULL);
++        } else if (chip_id == T8132) {
++            bool mapped_mbox = false;
++            int ao[8];
++            if (adt_path_offset_trace(adt, "/arm-io/ans", ao) >= 0) {
++                for (int r = 0; r < 4; r++) {
++                    u64 abase = 0, asize = 0;
++                    if (adt_get_reg(adt, ao, "reg", r, &abase, &asize) < 0 || !abase || !asize)
++                        continue;
++                    u64 astart = 0, alen = 0;
++                    if (hv_win_align_mmio_16k(abase, asize, &astart, &alen)) {
++                        hv_map_hook(astart, hv_win_zero_stub_hook, alen);
++                        if (astart <= 0x081600000ULL && astart + alen >= 0x081610000ULL)
++                            mapped_mbox = true;
++                    }
++                }
++            }
++            if (!mapped_mbox)
++                hv_map_hook(0x081600000ULL, hv_win_zero_stub_hook, 0x10000ULL);
 +        }
 +    }
 +    if (flags & HV_WIN_FLAG_MTP) {
@@ -1894,6 +1984,19 @@ index 62724b8..0b6154e 100644
 +        } else if (chip_id == T6041 || chip_id == T6040) {
 +            hv_map_hook(0x514B14000ULL, hv_win_zero_stub_hook, 0x4000ULL);
 +            hv_map_hook(0x514B30000ULL, hv_win_zero_stub_hook, 0x8000ULL);
++        } else if (chip_id == T8132) {
++            int mo[8];
++            if (adt_path_offset_trace(adt, "/arm-io/dockchannel-mtp", mo) >= 0) {
++                for (int r = 0; r < 2; r++) {
++                    u64 mbase = 0, msize = 0;
++                    if (adt_get_reg(adt, mo, "reg", r, &mbase, &msize) < 0 || !mbase || !msize)
++                        continue;
++                    u64 mstart = 0, mlen = 0;
++                    if (hv_win_align_mmio_16k(mbase, msize, &mstart, &mlen))
++                        hv_map_hook(mstart, hv_win_zero_stub_hook, mlen);
++                }
++            }
++            hv_map_hook(0x3AD100000ULL, hv_win_zero_stub_hook, 0x4000ULL);
 +        }
 +    }
 +    hv_win_agx_disable_guest_access();
@@ -1954,8 +2057,58 @@ index 62724b8..0b6154e 100644
 +                       chip_id, actlr_val);
 +            }
 +            exc_guard = GUARD_OFF;
++        } else if (chip_id == T8132 || chip_id == T6040 || chip_id == T6041) {
++            /*
++             * Guarded M4 HW TSO probe:
++             *   1. Probe AIDR_EL1 under exc_guard for Apple TSO (bit 9), APFLG (bit 19),
++             *      and AFP (bit 23).
++             *   2. Sticky write/readback probe on architectural SYS_ACTLR_EL12 (NOT ACTLR_EL1,
++             *      because under HCR_EL2.E2H=1 guest EL1 uses ACTLR_EL12).
++             * Stay fail-closed with zero fault if trapped or non-sticky.
++             */
++            exc_guard = GUARD_SKIP | GUARD_SILENT;
++            int prev_exc = exc_count;
++            u64 aidr = mrs(AIDR_EL1);
++            bool aidr_ok = (exc_count == prev_exc);
++            bool aidr_tso = aidr_ok && ((aidr & (AIDR_EL1_TSO | AIDR_EL1_APFLG)) != 0ULL);
++            bool aidr_afp = aidr_ok && ((aidr & BIT(23)) != 0ULL);
++
++            if (aidr_tso) {
++                int actlr_exc = exc_count;
++                u64 old_actlr = mrs(SYS_ACTLR_EL12);
++                bool rd_ok = (exc_count == actlr_exc);
++                u64 new_actlr = 0;
++                bool wr_ok = false;
++
++                if (rd_ok) {
++                    msr(SYS_ACTLR_EL12, old_actlr | BIT(1));
++                    sysop("isb");
++                    new_actlr = mrs(SYS_ACTLR_EL12);
++                    wr_ok = (exc_count == actlr_exc);
++                }
++
++                if (rd_ok && wr_ok && (new_actlr & BIT(1)) != 0ULL) {
++                    hv_win_tso_enabled = true;
++                    printf("HV WIN TSO: M4 HW TSO enabled via ACTLR_EL12 (chip_id=0x%x, AIDR_EL1=0x%lx [TSO=%d APFLG=%d AFP=%d], ACTLR_EL12=0x%lx)\n",
++                           chip_id, aidr, (aidr & AIDR_EL1_TSO) ? 1 : 0,
++                           (aidr & AIDR_EL1_APFLG) ? 1 : 0, aidr_afp ? 1 : 0, new_actlr);
++                } else {
++                    if (rd_ok && wr_ok) {
++                        msr(SYS_ACTLR_EL12, old_actlr);
++                        sysop("isb");
++                    }
++                    printf("HV WIN TSO: M4 ACTLR_EL12 probe %s (chip_id=0x%x, AIDR_EL1=0x%lx [AFP=%d], old=0x%lx, new=0x%lx); staying fail-closed\n",
++                           (!rd_ok || !wr_ok) ? "trapped" : "non-sticky", chip_id, aidr,
++                           aidr_afp ? 1 : 0, old_actlr, new_actlr);
++                }
++            } else {
++                printf("HV WIN TSO: M4 AIDR_EL1 probe %s (chip_id=0x%x, AIDR_EL1=0x%lx [AFP=%d]); staying fail-closed\n",
++                       aidr_ok ? "missing TSO/APFLG bits" : "trapped", chip_id, aidr,
++                       aidr_afp ? 1 : 0);
++            }
++            exc_guard = GUARD_OFF;
 +        } else {
-+            printf("HV WIN TSO: skipped on unsupported/locked SoC chip_id=0x%x (supported: unlocked M1/M2/M3 only)\n",
++            printf("HV WIN TSO: skipped on unsupported/locked SoC chip_id=0x%x (supported: unlocked M1/M2/M3 or probed M4)\n",
 +                   chip_id);
 +        }
 +    }
@@ -1966,6 +2119,7 @@ index 62724b8..0b6154e 100644
 +
 +    (void)hv_win_cppc_init();
 +
++    hv_win_vgic_set_direct_icc((flags & HV_WIN_FLAG_VGIC_DIRECT_ICC) != 0ULL);
 +    hv_win_vgic_init();
 +
 +    ret = hv_win_vmid_enable();
@@ -1991,24 +2145,33 @@ index 62724b8..0b6154e 100644
 +    reg_clr(MDCR_EL2, GENMASK(11, 8));
 +
 +    /*
-+     * CRITICAL for Windows 11 ARM64 on Apple Silicon (M1/M2/M3/M4):
-+     * Windows executes plain architectural WFI in HalProcessorIdle without
-+     * managing Apple's SYS_IMP_APL_CYC_OVRD. Resetting WFI_MODE to 0 causes
-+     * Apple Silicon deep WFI sleep that loses/zeroes x0..x18 (including KPCR
-+     * x18 -> BugCheck 0xA in KfRaiseIrql immediately after WFI).
-+     * Probe CYC_OVRD under exc_guard; if unlocked, force CYC_OVRD_WFI_MODE(2).
-+     * Otherwise (e.g., locked M4 Max), enable HCR_EL2.TWI and emulate WFI safely via WFE.
++     * CRITICAL for Windows 11 ARM64 on Apple Silicon (M1/M2/M3/M4/M5 "Forgetful CPU"):
++     * Windows executes plain architectural WFI/WFIT in nt!KiIdleLoop / HalProcessorIdle
++     * without managing Apple's SYS_IMP_APL_CYC_OVRD. When CYC_OVRD_WFI_MODE(2) is NOT
++     * active (including all SPTM-locked M4/M5 chips where CYC_OVRD may trap OR silently
++     * RAZ/WI), raw hardware WFI/WFIT wipes x0..x31 on wake (zeroing KPCR x18 -> BugCheck 0xA).
++     * Never trust exc_count alone: always read back CYC_OVRD and verify WFI_MODE(2), and
++     * unconditionally force HCR_EL2.TWI=1 on M4/M5 so guest WFI/WFIT traps safely to WFE.
 +     */
 +    hv_win_cyc_ovrd_safe = false;
-+    if (cpu_features->apple_sysregs_unlocked) {
-+        exc_guard = GUARD_SKIP;
++    u64 cyc_ovrd_rb = 0;
++    bool cyc_ovrd_faulted = false;
++    if (!hv_win_soc_requires_twi(chip_id) && cpu_features->apple_sysregs_unlocked) {
++        exc_guard = GUARD_SKIP | GUARD_SILENT;
 +        int prev_exc = exc_count;
 +        reg_mask(SYS_IMP_APL_CYC_OVRD, CYC_OVRD_WFI_MODE_MASK | CYC_OVRD_DISABLE_WFI_RET,
 +                 CYC_OVRD_WFI_MODE(2));
 +        sysop("isb");
-+        if (exc_count == prev_exc)
-+            hv_win_cyc_ovrd_safe = true;
++        cyc_ovrd_rb = mrs(SYS_IMP_APL_CYC_OVRD);
++        cyc_ovrd_faulted = (exc_count != prev_exc);
 +        exc_guard = GUARD_OFF;
++    }
++    hv_win_cyc_ovrd_safe = hv_win_cyc_ovrd_is_safe(chip_id, cpu_features->apple_sysregs_unlocked,
++                                                   cyc_ovrd_faulted, cyc_ovrd_rb);
++    if (!hv_win_cyc_ovrd_safe) {
++        printf("HV WIN WFI: forcing HCR_EL2.TWI=1 (chip_id=0x%x, m4_m5=%d, unlocked=%d, fault=%d, cyc_ovrd=0x%lx)\n",
++               chip_id, hv_win_soc_requires_twi(chip_id) ? 1 : 0,
++               cpu_features->apple_sysregs_unlocked ? 1 : 0, cyc_ovrd_faulted ? 1 : 0, cyc_ovrd_rb);
 +    }
 +
 +    /*
@@ -2017,9 +2180,8 @@ index 62724b8..0b6154e 100644
 +     * Also set HACR_EL2[56] so Apple Silicon routes EL1/EL0 ARM PMUv3 accesses
 +     * (PMCCNTR_EL0, PMCR_EL0, etc.) to EL2 instead of raising EL1 UNDEF.
 +     */
-+    u64 hcr_add = HCR_IMO | HCR_FMO | HCR_TSC | HCR_TID3;
-+    if (!hv_win_cyc_ovrd_safe)
-+        hcr_add |= HCR_TWI;
++    u64 hcr_add = hv_win_compute_hcr_flags(HCR_IMO | HCR_FMO | HCR_TSC | HCR_TID3, chip_id,
++                                           hv_win_cyc_ovrd_safe, HCR_TWI);
 +    hv_write_hcr(mrs(HCR_EL2) | hcr_add);
 +    hv_write_hacr(mrs(HACR_EL2) | HACR_TRAP_PMU);
 +    sysop("isb");
@@ -2040,7 +2202,7 @@ index 62724b8..0b6154e 100644
  static void hv_set_gxf_vbar(void)
  {
      msr(SYS_IMP_APL_VBAR_GL1, _hv_vectors_start);
-@@ -223,6 +1923,17 @@ void hv_start(void *entry, u64 regs[4])
+@@ -223,6 +2017,17 @@ void hv_start(void *entry, u64 regs[4])
          return;
      }
  
@@ -2058,7 +2220,7 @@ index 62724b8..0b6154e 100644
      if (!hv_cpu_power_init()) {
          printf("HV: CPU power protection hooks failed; can't start the hypervisor\n");
          return;
-@@ -238,8 +1949,11 @@ void hv_start(void *entry, u64 regs[4])
+@@ -238,8 +2043,11 @@ void hv_start(void *entry, u64 regs[4])
          return;
      }
  
@@ -2071,7 +2233,7 @@ index 62724b8..0b6154e 100644
  
      hv_started_cpus[boot_cpu_idx] = true;
  
-@@ -253,20 +1967,28 @@ void hv_start(void *entry, u64 regs[4])
+@@ -253,20 +2061,28 @@ void hv_start(void *entry, u64 regs[4])
      hv_secondary_info.hacr = mrs(HACR_EL2);
      hv_secondary_info.vtcr = mrs(VTCR_EL2);
      hv_secondary_info.vttbr = mrs(VTTBR_EL2);
@@ -2106,7 +2268,7 @@ index 62724b8..0b6154e 100644
      if (cpu_features->counter_redirect) {
          hv_secondary_info.agt_cnt_rdir_el1 = mrs(SYS_IMP_APL_AGTCNTRDIR_EL1);
          hv_secondary_info.agt_cnt_rdir_el12 = mrs(SYS_IMP_APL_AGTCNTRDIR_EL12);
-@@ -275,31 +1997,66 @@ void hv_start(void *entry, u64 regs[4])
+@@ -275,31 +2091,66 @@ void hv_start(void *entry, u64 regs[4])
      hv_arm_tick(false);
      hv_pinned_cpu = -1;
      hv_want_cpu = -1;
@@ -2183,7 +2345,7 @@ index 62724b8..0b6154e 100644
              spin_unlock(&bhl);
              smp_wait(i);
              spin_lock(&bhl);
-@@ -307,8 +2064,37 @@ void hv_start(void *entry, u64 regs[4])
+@@ -307,8 +2158,37 @@ void hv_start(void *entry, u64 regs[4])
          }
      }
  
@@ -2221,7 +2383,7 @@ index 62724b8..0b6154e 100644
  }
  
  static void hv_init_secondary(struct hv_secondary_info_t *info)
-@@ -323,6 +2109,7 @@ static void hv_init_secondary(struct hv_secondary_info_t *info)
+@@ -323,6 +2203,7 @@ static void hv_init_secondary(struct hv_secondary_info_t *info)
      msr(HACR_EL2, info->hacr);
      msr(VTCR_EL2, info->vtcr);
      msr(VTTBR_EL2, info->vttbr);
@@ -2229,18 +2391,20 @@ index 62724b8..0b6154e 100644
      msr(MDCR_EL2, info->mdcr);
      msr(MDSCR_EL1, info->mdscr);
  
-@@ -353,10 +2140,16 @@ static void hv_init_secondary(struct hv_secondary_info_t *info)
+@@ -353,10 +2234,18 @@ static void hv_init_secondary(struct hv_secondary_info_t *info)
          msr(SYS_IMP_APL_AVNCR_EL2, &anvMem[smp_id()]);
      }
  
 -    if (cpu_features->apple_sysregs_unlocked)
 -        reg_mask(SYS_IMP_APL_CYC_OVRD, CYC_OVRD_WFI_MODE_MASK, CYC_OVRD_WFI_MODE(0));
-+    if (cpu_features->apple_sysregs_unlocked) {
-+        if (hv_win_enabled)
-+            reg_mask(SYS_IMP_APL_CYC_OVRD, CYC_OVRD_WFI_MODE_MASK | CYC_OVRD_DISABLE_WFI_RET,
-+                     CYC_OVRD_WFI_MODE(2));
-+        else
++    if (cpu_features->apple_sysregs_unlocked && !hv_win_soc_requires_twi(chip_id)) {
++        if (hv_win_enabled) {
++            if (hv_win_cyc_ovrd_safe)
++                reg_mask(SYS_IMP_APL_CYC_OVRD, CYC_OVRD_WFI_MODE_MASK | CYC_OVRD_DISABLE_WFI_RET,
++                         CYC_OVRD_WFI_MODE(2));
++        } else {
 +            reg_mask(SYS_IMP_APL_CYC_OVRD, CYC_OVRD_WFI_MODE_MASK, CYC_OVRD_WFI_MODE(0));
++        }
 +    }
  
      hv_enable_sme_zt0();
@@ -2248,7 +2412,7 @@ index 62724b8..0b6154e 100644
  
      // For M3 and up, CNTHCTL_EL2 must be written after the counter redirection
      sysop("isb");
-@@ -365,28 +2158,62 @@ static void hv_init_secondary(struct hv_secondary_info_t *info)
+@@ -365,28 +2254,62 @@ static void hv_init_secondary(struct hv_secondary_info_t *info)
      if (gxf_enabled())
          gl2_call(hv_set_gxf_vbar, 0, 0, 0, 0);
  
@@ -2313,7 +2477,7 @@ index 62724b8..0b6154e 100644
      if (hv_sptm_mode == SPTM_EMULATION)
          hv_sprr_init_secondary(cpu);
  
-@@ -398,7 +2225,7 @@ void hv_start_secondary(int cpu, void *entry, u64 regs[4])
+@@ -398,7 +2321,7 @@ void hv_start_secondary(int cpu, void *entry, u64 regs[4])
  
      printf("HV: Entering guest secondary %d at %p\n", cpu, entry);
      hv_started_cpus[cpu] = true;
@@ -2322,7 +2486,7 @@ index 62724b8..0b6154e 100644
  
      iodev_console_flush();
      smp_call4(cpu, hv_enter_secondary, (u64)entry, (u64)regs, 0, 0);
-@@ -408,17 +2235,30 @@ void hv_exit_cpu(int cpu)
+@@ -408,17 +2331,30 @@ void hv_exit_cpu(int cpu)
  {
      if (cpu == -1)
          cpu = smp_id();
@@ -2357,7 +2521,7 @@ index 62724b8..0b6154e 100644
  
      /* IPI all CPUs. This might result in spurious IPIs to the guest... */
      for (int i = 0; i < MAX_CPUS; i++) {
-@@ -427,11 +2267,30 @@ void hv_rendezvous(void)
+@@ -427,11 +2363,30 @@ void hv_rendezvous(void)
          }
      }
  
@@ -2390,7 +2554,7 @@ index 62724b8..0b6154e 100644
      hv_panic("HV: Failed to rendezvous, missing CPUs: 0x%lx (current: %d)\n",
               __atomic_load_n(&hv_cpus_in_guest, __ATOMIC_ACQUIRE), smp_id());
  }
-@@ -537,14 +2396,28 @@ void hv_arm_tick(bool secondary)
+@@ -537,14 +2492,28 @@ void hv_arm_tick(bool secondary)
  
  void hv_maybe_exit(void)
  {
@@ -3141,7 +3305,7 @@ index 581a9bc..57056f3 100644
      hv_exc_exit(ctx);
      hv_wdt_breadcrumb('e');
 diff --git a/src/hv/hv_vm.c b/src/hv/hv_vm.c
-index 870f63b..7d0cfe2 100644
+index 870f63b..d433546 100644
 --- a/src/hv/hv_vm.c
 +++ b/src/hv/hv_vm.c
 @@ -25,10 +25,12 @@ extern uint64_t ram_base;
@@ -3160,7 +3324,46 @@ index 870f63b..7d0cfe2 100644
  
  #define PTE_LOWER_ATTRIBUTES GENMASK(13, 2)
  
-@@ -380,11 +382,21 @@ int hv_map_hw(u64 from, u64 to, u64 size)
+@@ -115,6 +117,10 @@ uint64_t vaddr_bits;
+  * at this time.
+  */
+ 
++#ifndef VTCR_S2PIE
++#define VTCR_S2PIE BIT(36)
++#endif
++
+ static u64 *hv_Ltop;
+ 
+ void hv_pt_init(void)
+@@ -131,13 +137,20 @@ void hv_pt_init(void)
+ 
+     u64 sl0 = vaddr_bits > 36 ? 2 : 1;
+ 
+-    msr(VTCR_EL2, FIELD_PREP(VTCR_PS, pa_range) |              // Full PA size
+-                      FIELD_PREP(VTCR_TG0, 2) |                // 16KB page size
+-                      FIELD_PREP(VTCR_SH0, 3) |                // PTWs Inner Sharable
+-                      FIELD_PREP(VTCR_ORGN0, 1) |              // PTWs Cacheable
+-                      FIELD_PREP(VTCR_IRGN0, 1) |              // PTWs Cacheable
+-                      FIELD_PREP(VTCR_SL0, sl0) |              // Start level
+-                      FIELD_PREP(VTCR_T0SZ, 64 - vaddr_bits)); // Translation region == PA
++    /*
++     * Explicitly clear VTCR_EL2.S2PIE (bit 36, FEAT_S2PIE Stage-2 Permission Indirection).
++     * M4/M5 firmware may leave S2PIE=1; with direct-permission Stage-2 PTEs, leaving
++     * S2PIE=1 causes immediate Stage-2 permission-indirection faults (IFSC=1).
++     */
++    u64 vtcr = FIELD_PREP(VTCR_PS, pa_range) |              // Full PA size
++               FIELD_PREP(VTCR_TG0, 2) |                    // 16KB page size
++               FIELD_PREP(VTCR_SH0, 3) |                    // PTWs Inner Sharable
++               FIELD_PREP(VTCR_ORGN0, 1) |                  // PTWs Cacheable
++               FIELD_PREP(VTCR_IRGN0, 1) |                  // PTWs Cacheable
++               FIELD_PREP(VTCR_SL0, sl0) |                  // Start level
++               FIELD_PREP(VTCR_T0SZ, 64 - vaddr_bits);      // Translation region == PA
++    vtcr &= ~VTCR_S2PIE;
++    msr(VTCR_EL2, vtcr);
+ 
+     msr(VTTBR_EL2, hv_Ltop);
+ }
+@@ -380,11 +393,21 @@ int hv_map_hw(u64 from, u64 to, u64 size)
      return hv_map(from, to | PTE_ATTRIBUTES | PTE_VALID, size, 1);
  }
  
@@ -3182,12 +3385,28 @@ index 870f63b..7d0cfe2 100644
  int hv_map_sw(u64 from, u64 to, u64 size)
  {
      return hv_map(from, to | FIELD_PREP(SPTE_TYPE, SPTE_MAP), size, 1);
+@@ -1245,8 +1268,15 @@ bool hv_handle_dabort(struct exc_info *ctx)
+     hv_wdt_breadcrumb('0');
+     u64 esr = hv_get_esr();
+     bool is_write = esr & ESR_ISS_DABORT_WnR;
++    u32 dfsc = FIELD_GET(ESR_ISS_DABORT_DFSC, esr);
+ 
+     u64 far = hv_get_far();
++    if ((dfsc >= 0x10u && dfsc <= 0x17u) || (dfsc >= 0x1Cu && dfsc <= 0x1Fu)) {
++        printf("HV: synchronous external abort (dfsc=0x%x, wnr=%d, far_or_pa=0x%lx, elr=0x%lx)\n",
++               dfsc, is_write ? 1 : 0, far, ctx->elr);
++        return false;
++    }
++
+     u64 par;
+     u64 ipa = hv_translate(far, true, is_write, &par);
+ 
 diff --git a/src/hv/hv_win.h b/src/hv/hv_win.h
 new file mode 100644
-index 0000000..7f7dd25
+index 0000000..b73eaba
 --- /dev/null
 +++ b/src/hv/hv_win.h
-@@ -0,0 +1,1335 @@
+@@ -0,0 +1,1409 @@
 +/* SPDX-License-Identifier: GPL-2.0-or-later OR MIT */
 +
 +#ifndef HV_WIN_H
@@ -3231,8 +3450,9 @@ index 0000000..7f7dd25
 +#define HV_WIN_FLAG_AGX_WDDM   (1ULL << 12) /* Bit 12 (0x1000): Phase-2 G14G WDDM InitData + 6 WB carveouts + ps_gfx HVC */
 +#define HV_WIN_AWFL_OPTIN_MASK 0x001F0000ULL /* Bits [20:16]: ACPI AWFL (AGX/POWER/AUDIO/CAM/EXT_DP) */
 +#define HV_WIN_AWFL_XHC0       (1ULL << 21) /* Bit 21 (0x200000): ACPI AWFL XHC0 (Port 0, standalone) */
-+#define HV_WIN_FLAG_MEDIA      (1ULL << 22) /* Bit 22 (0x400000): Opt-in MED0 (AVD0/AVE0/AJP0/1 + DARTs + SPI 719..721) */
-+#define HV_WIN_FLAG_ANE        (1ULL << 23) /* Bit 23 (0x800000): Opt-in ANE0 (Apple Neural Engine + dart-ane + SPI 722) */
++#define HV_WIN_FLAG_MEDIA           (1ULL << 22) /* Bit 22 (0x400000): Opt-in MED0 (AVD0/AVE0/AJP0/1 + DARTs + SPI 719..721) */
++#define HV_WIN_FLAG_ANE             (1ULL << 23) /* Bit 23 (0x800000): Opt-in ANE0 (Apple Neural Engine + dart-ane + SPI 722) */
++#define HV_WIN_FLAG_VGIC_DIRECT_ICC (1ULL << 25) /* Bit 25 (0x02000000): Opt-in zero-trap hardware ICH_LR vGIC fast-path */
 +
 +#define HV_WIN_FLAGS_DEFAULT_L4 (HV_WIN_FLAG_PCIE | HV_WIN_FLAG_XHCI | HV_WIN_FLAG_ANS | HV_WIN_FLAG_MTP)
 +#define HV_WIN_FLAGS_OPTIN_MMIO (HV_WIN_FLAG_POWER | HV_WIN_FLAG_AUDIO | HV_WIN_FLAG_CAMERA | HV_WIN_FLAG_EXT_DP)
@@ -3262,8 +3482,19 @@ index 0000000..7f7dd25
 +#define HV_WIN_T8112_PMGR1_END      0x23B718000ULL /* Disjoint from ANE perf 0x23B724000 */
 +#define HV_WIN_T8112_AGX_MMIO_START 0x204000000ULL /* T8103/T8112 SGX + GFX-ASC aperture */
 +#define HV_WIN_T8112_AGX_MMIO_END   0x208000000ULL
++#define HV_WIN_T8132_PMGR1_START    0x380000000ULL /* T8132 (M4 Donan) PMGR1 base block */
++#define HV_WIN_T8132_PMGR1_END      0x380200000ULL
++#define HV_WIN_T8132_PMGR0_START    0x380700000ULL /* T8132 PMGR0 (CPU_START +0x34000 & ISP aux PMGR) */
++#define HV_WIN_T8132_PMGR0_END      0x380740000ULL
++#define HV_WIN_T8132_AGX_MMIO_START 0x204000000ULL /* T8132 SGX + GFX-ASC aperture */
++#define HV_WIN_T8132_AGX_MMIO_END   0x208000000ULL
 +#define HV_WIN_T6041_AGX_MMIO_START 0x288000000ULL /* T6040/T6041 SGX + GFX-ASC aperture */
 +#define HV_WIN_T6041_AGX_MMIO_END   0x28C000000ULL
++
++/* M4/M5 "Forgetful CPU" WFI/WFIT safety constants (match src/cpu_regs.h & src/hv/hv.h) */
++#define HV_WIN_CYC_OVRD_WFI_MODE_MASK (3ULL << 24)
++#define HV_WIN_CYC_OVRD_WFI_MODE_2    (2ULL << 24)
++#define HV_WIN_HCR_TWI                (1ULL << 13)
 +
 +_Static_assert((HV_WIN_FLAGS_OPTIN_MMIO & HV_WIN_FLAGS_DEFAULT_L4) == 0ULL,
 +               "Opt-in MMIO flags must never overlap default --flags 0xF");
@@ -3278,8 +3509,17 @@ index 0000000..7f7dd25
 +                                   HV_WIN_FLAG_AGX_WDDM | HV_WIN_AWFL_OPTIN_MASK |
 +                                   HV_WIN_AWFL_XHC0 | HV_WIN_FLAG_MEDIA)) == 0ULL,
 +               "Opt-in HV_WIN_FLAG_ANE (0x800000) must not overlap default L4, AGX, MEDIA, or legacy AWFL bits");
++_Static_assert(HV_WIN_FLAG_VGIC_DIRECT_ICC == 0x02000000ULL &&
++                   (HV_WIN_FLAG_VGIC_DIRECT_ICC &
++                    (HV_WIN_FLAGS_DEFAULT_L4 | HV_WIN_FLAG_AGX | HV_WIN_FLAG_AGX_WDDM |
++                     HV_WIN_AWFL_OPTIN_MASK | HV_WIN_AWFL_XHC0 | HV_WIN_FLAG_MEDIA |
++                     HV_WIN_FLAG_ANE)) == 0ULL,
++               "Opt-in HV_WIN_FLAG_VGIC_DIRECT_ICC (0x02000000) must be bit 25 and non-overlapping");
 +_Static_assert(HV_WIN_PORT0_ATC_MMIO_START < HV_WIN_PORT0_ATC_MMIO_END,
 +               "Port 0 ATC tether guard window must be non-empty");
++_Static_assert(HV_WIN_T8132_PMGR1_END <= HV_WIN_T8132_PMGR0_START &&
++                   HV_WIN_T8132_PMGR0_END <= HV_WIN_PORT0_ATC_MMIO_START,
++               "T8132 PMGR1/PMGR0 exclusion windows must be ordered and disjoint from Port 0 ATC");
 +_Static_assert(HV_WIN_T8112_PMGR1_START == HV_WIN_T8112_AGX_PMGR1_PAGE &&
 +                   HV_WIN_T8112_PMGR1_END >= HV_WIN_T8112_AGX_PMGR1_PAGE + HV_WIN_MMIO_PAGE_SIZE,
 +               "T8112 PMGR1 exclusion window must strictly cover the AGX_WDDM ps_gfx hook page");
@@ -3334,6 +3574,14 @@ index 0000000..7f7dd25
 +    if ((chip_id == 0x8103u || chip_id == 0x8112u) &&
 +        start < HV_WIN_T8112_AGX_MMIO_END && end > HV_WIN_T8112_AGX_MMIO_START) {
 +        return false;
++    }
++    if (chip_id == 0x8132u) {
++        if (start < HV_WIN_T8132_PMGR1_END && end > HV_WIN_T8132_PMGR1_START)
++            return false;
++        if (start < HV_WIN_T8132_PMGR0_END && end > HV_WIN_T8132_PMGR0_START)
++            return false;
++        if (start < HV_WIN_T8132_AGX_MMIO_END && end > HV_WIN_T8132_AGX_MMIO_START)
++            return false;
 +    }
 +    if (chip_id == 0x6040u || chip_id == 0x6041u) {
 +        if (start < HV_WIN_T6041_PMGR1_END && end > HV_WIN_T6041_PMGR1_START)
@@ -3407,6 +3655,13 @@ index 0000000..7f7dd25
 +        end > HV_WIN_PORT0_ATC_MMIO_START)
 +        return false;
 +
++    /* On T8132 (M4 Donan), 0x380000000 and 0x380700000 are PMGR1/PMGR0 (CPU_START), never ATC. */
++    if (chip_id == 0x8132u &&
++        ((start < HV_WIN_T8132_PMGR1_END && end > HV_WIN_T8132_PMGR1_START) ||
++         (start < HV_WIN_T8132_PMGR0_END && end > HV_WIN_T8132_PMGR0_START))) {
++        return false;
++    }
++
 +    /* On T6040/T6041 (M4 Pro/Max), 0x502800000 is PMGR1 (CPU_START), NOT ATC1 (ATC1 is 0x38A800000). */
 +    if ((chip_id == 0x6040u || chip_id == 0x6041u) &&
 +        start < HV_WIN_T6041_PMGR1_END && end > HV_WIN_T6041_PMGR1_START) {
@@ -3416,24 +3671,62 @@ index 0000000..7f7dd25
 +    return true;
 +}
 +
++/*
++ * M4/M5 "Forgetful CPU" WFI/WFIT safety policy:
++ * SPTM locks SYS_IMP_APL_CYC_OVRD on M4 (T8132/T6040/T6041) and M5 (T8142); raw hardware
++ * WFI/WFIT zeroes x0..x31 on wake when CYC_OVRD_WFI_MODE(2) is not active. Even if a
++ * CYC_OVRD write does not fault (RAZ/WI under SPTM), readback MUST verify WFI_MODE(2),
++ * and M4/M5 SoCs unconditionally force HCR_EL2.TWI=1 so guest WFI/WFIT traps to EL2 WFE.
++ */
++static inline bool hv_win_soc_requires_twi(u32 chip_id)
++{
++    switch (chip_id) {
++        case 0x8132u: /* M4 (Donan) */
++        case 0x6040u: /* M4 Pro */
++        case 0x6041u: /* M4 Max (Brava) */
++        case 0x8142u: /* M5 */
++            return true;
++        default:
++            return false;
++    }
++}
++
++static inline bool hv_win_cyc_ovrd_is_safe(u32 chip_id, bool sysregs_unlocked, bool probe_faulted,
++                                           u64 cyc_ovrd_readback)
++{
++    if (hv_win_soc_requires_twi(chip_id))
++        return false;
++    if (!sysregs_unlocked || probe_faulted)
++        return false;
++    return (cyc_ovrd_readback & HV_WIN_CYC_OVRD_WFI_MODE_MASK) == HV_WIN_CYC_OVRD_WFI_MODE_2;
++}
++
++static inline u64 hv_win_compute_hcr_flags(u64 base_hcr, u32 chip_id, bool cyc_ovrd_safe,
++                                           u64 hcr_twi_bit)
++{
++    if (!cyc_ovrd_safe || hv_win_soc_requires_twi(chip_id))
++        return base_hcr | hcr_twi_bit;
++    return base_hcr;
++}
++
 +static inline bool hv_win_agx_needs_spi_remap(u32 chip_id, u32 aic_irq)
 +{
 +    if (aic_irq == 0)
 +        return false;
 +    if (chip_id == 0x8112u && aic_irq == 697u)
 +        return true;
-+    /* Any AGX IRQ colliding with PCIe MSI [512..703] must be remapped to platform SPI 714. */
-+    return aic_irq >= 512u && aic_irq <= 703u;
++    /* Any AGX IRQ colliding with PCIe MSI [512..703] or >= 1020 (M4 AIC3) must be remapped to platform SPI 714. */
++    return (aic_irq >= 512u && aic_irq <= 703u) || aic_irq >= 1020u;
 +}
 +
 +static inline bool hv_win_cam_needs_spi_remap(u32 chip_id, u32 aic_irq)
 +{
 +    if (aic_irq == 0)
 +        return false;
-+    if ((chip_id == 0x6040u || chip_id == 0x6041u) && aic_irq == 646u)
++    if ((chip_id == 0x8132u || chip_id == 0x6040u || chip_id == 0x6041u) && aic_irq == 646u)
 +        return true;
-+    /* Any CAM0 IRQ colliding with PCIe MSI [512..703] must be remapped to platform SPI 715. */
-+    return aic_irq >= 512u && aic_irq <= 703u;
++    /* Any CAM0 IRQ colliding with PCIe MSI [512..703] or >= 1020 (M4 AIC3) must be remapped to platform SPI 715. */
++    return (aic_irq >= 512u && aic_irq <= 703u) || aic_irq >= 1020u;
 +}
 +
 +/*
@@ -6271,10 +6564,10 @@ index 0000000..472aa29
 +#endif /* HV_WIN_AGX_H */
 diff --git a/src/hv/hv_win_ans.c b/src/hv/hv_win_ans.c
 new file mode 100644
-index 0000000..feffb4d
+index 0000000..044df62
 --- /dev/null
 +++ b/src/hv/hv_win_ans.c
-@@ -0,0 +1,408 @@
+@@ -0,0 +1,449 @@
 +/* SPDX-License-Identifier: GPL-2.0-or-later OR MIT */
 +
 +#include "hv_win_ans.h"
@@ -6302,6 +6595,19 @@ index 0000000..feffb4d
 +#define NVME_CSTS_SHST_DONE (2u << 2)
 +#define NVME_BOOT_STATUS    0x1300u
 +#define NVME_BOOT_STATUS_OK 0xde71ce55u
++
++bool hv_win_ans_validate_nsid(uint32_t nsid, uint32_t total_namespaces);
++
++bool hv_win_ans_validate_nsid(uint32_t nsid, uint32_t total_namespaces)
++{
++    if (nsid == 0u)
++        return false;
++    if (total_namespaces > 1u && nsid != 1u)
++        return false;
++    if (total_namespaces > 0u && nsid > total_namespaces)
++        return false;
++    return nsid == 1u;
++}
 +
 +static struct {
 +    bool active;
@@ -6364,10 +6670,18 @@ index 0000000..feffb4d
 +    const u32 *irqs = adt_getprop(adt, node, "interrupts", &ilen);
 +    if (irqs && ilen >= 5 * sizeof(u32))
 +        nvme_irq = irqs[4];
++    else if (irqs && ilen >= sizeof(u32))
++        nvme_irq = irqs[0];
 +    else if (chip_id == T8112)
 +        nvme_irq = 724u;
-+    else if (chip_id == T6041)
++    else if (chip_id == T6041 || chip_id == T6040)
 +        nvme_irq = 2583u;
++    else if (chip_id == T8132)
++        nvme_irq = 1018u;
++
++    u32 adt_ns_len = 0u;
++    const void *adt_ns_prop = adt_getprop(adt, node, "namespaces", &adt_ns_len);
++    u32 adt_ns_count = (adt_ns_prop && adt_ns_len >= 12u) ? (adt_ns_len / 12u) : 0u;
 +
 +    u32 cg = 0;
 +    u8 die = 0;
@@ -6475,10 +6789,21 @@ index 0000000..feffb4d
 +        rem -= chunk;
 +    }
 +
-+    /* Ensure NVMe controller is cleanly disabled (CSTS.RDY=0) while RTKit stays booted. */
++    /* Ensure NVMe controller is cleanly disabled (CSTS.RDY=0) while RTKit stays booted.
++     * Keep T8112 bring-up identical to Wave 32 (never issue CC.EN=1 Admin Identify here). */
 +    if (read32(nvme_base + NVME_CC) & NVME_CC_EN) {
 +        clear32(nvme_base + NVME_CC, NVME_CC_EN);
 +        poll32(nvme_base + NVME_CSTS, NVME_CSTS_RDY, 0, USEC_PER_SEC);
++    }
++
++    u32 effective_nn = adt_ns_count ? adt_ns_count : 1u;
++    bool nsid1_ok = hv_win_ans_validate_nsid(1u, adt_ns_count);
++    printf("HV WIN ANS: ADT namespaces NN=%u (nsid1_ok=%d, multi_ns_guard=%d)\n", effective_nn,
++           nsid1_ok ? 1 : 0, (adt_ns_count > 1u) ? 1 : 0);
++    if (adt_ns_count > 1u) {
++        printf("HV WIN ANS: NOTICE: NN=%u (> 1 namespaces, e.g. NSID=1..%u) — AppleAns.sys must "
++               "restrict OS I/O to NSID=1 only!\n",
++               adt_ns_count, adt_ns_count);
 +    }
 +
 +    /* Map NVMe (+ optional split NVMMU), ASC/Mailbox, and SART MMIO into Stage-2 Device-nGnRE. */
@@ -6492,6 +6817,7 @@ index 0000000..feffb4d
 +    hv_map_hw_mmio(asc_base, asc_base, map_asc_sz);
 +
 +    u64 sart_base = 0, sart_size = 0;
++    u32 sart_ver = 0;
 +    int sart_path[8];
 +    if (adt_path_offset_trace(adt, "/arm-io/sart-ans", sart_path) >= 0 &&
 +        adt_get_reg(adt, sart_path, "reg", 0, &sart_base, &sart_size) == 0 && sart_base) {
@@ -6499,17 +6825,25 @@ index 0000000..feffb4d
 +        hv_map_hw_mmio(sart_base, sart_base, map_sart_sz);
 +        g_ans.sart_base = sart_base;
 +        g_ans.sart_size = map_sart_sz;
++        int snode = adt_path_offset(adt, "/arm-io/sart-ans");
++        if (snode >= 0)
++            ADT_GETPROP(adt, snode, "sart-version", &sart_ver);
 +    }
 +
-+    /* Route high AIC3 IRQ (> 1019 on M4 Max) to fixed SPI 712; T8112 IRQ 724 passes 1:1. */
++    /* Route high AIC3 IRQ (>= 1020 on T6041, or T8132 1004/1018, or PCIe-MSI-colliding)
++     * to fixed guest SPI 712; T8112 IRQ 724 passes 1:1. */
 +    u32 guest_spi = nvme_irq;
-+    if (nvme_irq > HV_WIN_GIC_LAST_SPI) {
-+        u32 existing = hv_win_msi_aic_to_guest(nvme_irq);
-+        if (existing != 0) {
-+            guest_spi = existing;
-+        } else {
-+            hv_win_msi_map_fixed(nvme_irq, 1u, HV_WIN_ANS_SPI_BASE, "ans-nvme");
++    u32 existing = hv_win_msi_aic_to_guest(nvme_irq);
++    if (existing != 0 && hv_win_msi_is_translated_spi(existing)) {
++        guest_spi = existing;
++    } else if (nvme_irq > HV_WIN_GIC_LAST_SPI ||
++               (nvme_irq >= HV_WIN_MSI_SPI_BASE && nvme_irq <= HV_WIN_MSI_PCIE_SPI_END) ||
++               hv_win_msi_is_translated_spi(nvme_irq) ||
++               (chip_id == T8132 && (nvme_irq == 1004u || nvme_irq == 1018u))) {
++        if (hv_win_msi_map_platform_irq(nvme_irq, HV_WIN_ANS_SPI_BASE, "ans-nvme") == 0) {
 +            guest_spi = HV_WIN_ANS_SPI_BASE;
++        } else if (hv_win_msi_map_irq(nvme_irq, "ans-nvme", &guest_spi) < 0) {
++            guest_spi = 0u;
 +        }
 +    }
 +    if (aic && nvme_irq && nvme_irq < aic->nr_die * aic->max_irq)
@@ -6533,10 +6867,10 @@ index 0000000..feffb4d
 +    g_ans.sart = sart;
 +    g_ans.rtk = rtk;
 +
-+    printf("HV WIN ANS: ready nvme=0x%lx (0x%lx) asc=0x%lx (0x%lx) SART-allow=[0x%lx+0x%lx] "
-+           "irq=%u->SPI %u\n",
-+           nvme_base, map_nvme_sz, asc_base, map_asc_sz, guest_ram_base, guest_ram_size, nvme_irq,
-+           guest_spi);
++    printf("HV WIN ANS: ready split=%d nvme=0x%lx (0x%lx) nvmmu=0x%lx asc=0x%lx (0x%lx) "
++           "SARTv%u-allow=[0x%lx+0x%lx] irq=%u->SPI %u NN=%u\n",
++           split_bar ? 1 : 0, nvme_base, map_nvme_sz, nvmmu_base, asc_base, map_asc_sz, sart_ver,
++           guest_ram_base, guest_ram_size, nvme_irq, guest_spi, effective_nn);
 +    return 0;
 +}
 +
@@ -8466,14 +8800,15 @@ index 0000000..1358905
 +#endif /* HV_WIN_AOP_H */
 diff --git a/src/hv/hv_win_cam.c b/src/hv/hv_win_cam.c
 new file mode 100644
-index 0000000..be96b63
+index 0000000..3b61e08
 --- /dev/null
 +++ b/src/hv/hv_win_cam.c
-@@ -0,0 +1,213 @@
+@@ -0,0 +1,268 @@
 +/* SPDX-License-Identifier: GPL-2.0-or-later OR MIT */
 +
 +#include "hv_win_cam.h"
 +#include "hv_win.h"
++#include "hv_win_msi.h"
 +
 +#ifdef HV_WIN_HOST_TEST
 +#include <string.h>
@@ -8592,6 +8927,60 @@ index 0000000..be96b63
 +    return true;
 +}
 +
++u32 hv_win_cam_default_aic_irq(u32 chip_id)
++{
++    switch (chip_id) {
++        case 0x8132u:
++        case 0x6040u:
++        case 0x6041u:
++            return HV_WIN_T8132_CAM0_AIC_IRQ;
++        default:
++            return 0u;
++    }
++}
++
++u32 hv_win_cam_default_platform_id(u32 chip_id)
++{
++    switch (chip_id) {
++        case 0x8112u:
++        case 0x6020u:
++        case 0x6021u:
++        case 0x6022u:
++            return HV_WIN_CAM_T8112_PLATFORM_ID;
++        case 0x8132u:
++        case 0x6040u:
++        case 0x6041u:
++            return HV_WIN_CAM_M4_PLATFORM_ID;
++        default:
++            return 0u;
++    }
++}
++
++u32 hv_win_cam_default_dart_count(u32 chip_id)
++{
++    switch (chip_id) {
++        case 0x8112u:
++        case 0x8132u:
++        case 0x6040u:
++        case 0x6041u:
++            return 3u;
++        default:
++            return 1u;
++    }
++}
++
++bool hv_win_cam_m4_needs_spi_remap(u32 chip_id, u32 aic_irq)
++{
++    if (aic_irq == 0u)
++        return false;
++    if (hv_win_cam_needs_spi_remap(chip_id, aic_irq))
++        return true;
++    if ((chip_id == 0x8132u || chip_id == 0x6040u || chip_id == 0x6041u) &&
++        aic_irq > HV_WIN_GIC_LAST_SPI)
++        return true;
++    return false;
++}
++
 +int hv_win_cam_configure(u32 chip_id, const struct hv_win_cam_info *info)
 +{
 +    if (!hv_win_cam_info_valid(info))
@@ -8685,10 +9074,10 @@ index 0000000..be96b63
 +#endif
 diff --git a/src/hv/hv_win_cam.h b/src/hv/hv_win_cam.h
 new file mode 100644
-index 0000000..37f2f03
+index 0000000..d1095cf
 --- /dev/null
 +++ b/src/hv/hv_win_cam.h
-@@ -0,0 +1,118 @@
+@@ -0,0 +1,135 @@
 +/* SPDX-License-Identifier: GPL-2.0-or-later OR MIT */
 +
 +#ifndef HV_WIN_CAM_H
@@ -8725,6 +9114,7 @@ index 0000000..37f2f03
 +#define HV_WIN_CAM_PAGE_MASK          (HV_WIN_CAM_PAGE_SIZE - 1ULL)
 +#define HV_WIN_CAM_DEFAULT_VM_SIZE    0xA0000000ULL /* 2.5 GiB (t8112.dtsi) */
 +#define HV_WIN_CAM_T8112_PLATFORM_ID  14u           /* Mac14,2 J413 IMX558 (0x0e) */
++#define HV_WIN_CAM_M4_PLATFORM_ID     5u            /* Mac16,x M4 12MP Center Stage (sensor-type 0x05) */
 +
 +/* T8112 CAM0 BAR3..6 physical addresses */
 +#define HV_WIN_CAM_T8112_MBOX_PA      0x22C4C4000ULL /* BAR3: CISP MBOX/GPIO/MBOX2 */
@@ -8732,6 +9122,7 @@ index 0000000..37f2f03
 +#define HV_WIN_CAM_T8112_DART1_PA     0x22C4B4000ULL /* BAR5: isp_dart1 */
 +#define HV_WIN_CAM_T8112_DART2_PA     0x22C4BC000ULL /* BAR6: isp_dart2 */
 +#define HV_WIN_CAM_T8112_DAPF_REG_IDX 5
++#define HV_WIN_T8132_CAM0_AIC_IRQ     646u /* M4 T8132/T6040/T6041 CAM0 AIC3 IRQ (-> SPI 715) */
 +
 +/* Feature flags in hv_win_cam_info.flags (exact match with apple_isp_cisp.h) */
 +#define HV_WIN_CAM_FLAG_DART_READY    (1u << 0) /* EL2 pre-mapped FW in isp_dart0..2 */
@@ -8792,6 +9183,21 @@ index 0000000..37f2f03
 +/* Guard CAM0 Stage-2 MMIO mapping against conflicting with AGX_WDDM's PMGR1 0x23B700000 hook. */
 +bool hv_win_cam_bar_allowed(bool guard_agx_pmgr1, u64 base, u64 size);
 +
++/* Return default CAM0 AIC3 IRQ fallback for M4 family (646 on T8132/T6040/T6041, 0 otherwise). */
++u32 hv_win_cam_default_aic_irq(u32 chip_id);
++
++/* Return default CAM0 platform_id fallback (14 on T8112/T602x, 5 on M4 T8132/T6040/T6041). */
++u32 hv_win_cam_default_platform_id(u32 chip_id);
++
++/* Return expected dart-isp instance count (3 on T8112 & M4 T8132/T6040/T6041, 1 otherwise). */
++u32 hv_win_cam_default_dart_count(u32 chip_id);
++
++/*
++ * Extended M4-aware SPI 715 remap check: wraps hv_win_cam_needs_spi_remap() and
++ * additionally catches any M4 (T8132/T6040/T6041) CAM0 IRQ >= 1020.
++ */
++bool hv_win_cam_m4_needs_spi_remap(u32 chip_id, u32 aic_irq);
++
 +/* Publish validated ISP firmware segments & DAPF status for HV_WIN_HVC_CAM_INFO. */
 +int hv_win_cam_configure(u32 chip_id, const struct hv_win_cam_info *info);
 +
@@ -8809,7 +9215,7 @@ index 0000000..37f2f03
 +#endif /* HV_WIN_CAM_H */
 diff --git a/src/hv/hv_win_cppc.c b/src/hv/hv_win_cppc.c
 new file mode 100644
-index 0000000..689c00c
+index 0000000..da23a70
 --- /dev/null
 +++ b/src/hv/hv_win_cppc.c
 @@ -0,0 +1,624 @@
@@ -8925,7 +9331,7 @@ index 0000000..689c00c
 +        case 0x6021u:
 +        case 0x6022u:
 +            out->nominal_mhz = 2424u;
-+            out->lowest_mhz = 600u;
++            out->lowest_mhz = is_p ? 702u : 600u;
 +            if (is_p) {
 +                out->freqs = k_cppc_t6020_p;
 +                out->count = (u32)(sizeof(k_cppc_t6020_p) / sizeof(k_cppc_t6020_p[0]));
@@ -8974,9 +9380,9 @@ index 0000000..689c00c
 +
 +        case 0x8112u:
 +        default:
-+            /* Apple M2 (T8112): HighestPerf=3492 (P) / 2424 (E), NominalPerf=2424, LowestPerf=600 */
++            /* Apple M2 (T8112): HighestPerf=3492 (P) / 2424 (E), NominalPerf=2424, LowestPerf=660 (P) / 600 (E) */
 +            out->nominal_mhz = 2424u;
-+            out->lowest_mhz = 600u;
++            out->lowest_mhz = is_p ? 660u : 600u;
 +            if (is_p) {
 +                out->freqs = k_cppc_t8112_p;
 +                out->count = (u32)(sizeof(k_cppc_t8112_p) / sizeof(k_cppc_t8112_p[0]));
@@ -9575,10 +9981,10 @@ index 0000000..fef6032
 +#endif /* HV_WIN_CPPC_H */
 diff --git a/src/hv/hv_win_msi.c b/src/hv/hv_win_msi.c
 new file mode 100644
-index 0000000..2404b34
+index 0000000..8c084e1
 --- /dev/null
 +++ b/src/hv/hv_win_msi.c
-@@ -0,0 +1,294 @@
+@@ -0,0 +1,340 @@
 +/* SPDX-License-Identifier: GPL-2.0-or-later OR MIT */
 +
 +#include "hv_win_msi.h"
@@ -9625,9 +10031,11 @@ index 0000000..2404b34
 +static bool spi_is_reserved_platform_slot(u32 spi)
 +{
 +    return spi == HV_WIN_PLAT_AGX0_SPI || spi == HV_WIN_PLAT_CAM0_SPI ||
-+           spi == HV_WIN_PLAT_GED0_SPI || spi == HV_WIN_PLAT_GFX_ASC_SPI ||
-+           spi == HV_WIN_PLAT_AVD0_SPI || spi == HV_WIN_PLAT_AVE0_SPI ||
-+           spi == HV_WIN_PLAT_AJP0_SPI || spi == HV_WIN_PLAT_ANE0_SPI;
++           spi == HV_WIN_PLAT_GED0_SPI || spi == HV_WIN_PLAT_VUART0_SPI ||
++           spi == HV_WIN_PLAT_GFX_ASC_SPI || spi == HV_WIN_PLAT_AVD0_SPI ||
++           spi == HV_WIN_PLAT_AVE0_SPI || spi == HV_WIN_PLAT_AJP0_SPI ||
++           spi == HV_WIN_PLAT_ANE0_SPI || spi == HV_WIN_PLAT_AINP_SPI ||
++           spi == HV_WIN_PLAT_SMC0_SPI;
 +}
 +
 +void hv_win_msi_reset(void)
@@ -9672,9 +10080,9 @@ index 0000000..2404b34
 +        return -1;
 +
 +    /* Find the first contiguous free block of `count` slots in [512, 767].
-+     * Protect reserved fixed platform SPIs (714 AGX0, 715 CAM0, 716 GED0, 718 GFX-ASC,
-+     * 719 AVD0, 720 AVE0, 721 AJP0, 722 ANE0) from accidental dynamic allocation unless
-+     * a full 256-vector block is explicitly requested. */
++     * Protect reserved fixed platform SPIs (714 AGX0, 715 CAM0, 716 GED0, 717 VUART0,
++     * 718 GFX-ASC, 719 AVD0, 720 AVE0, 721 AJP0, 722 ANE0, 723 AINP, 725 SMC0) from
++     * accidental dynamic allocation unless a full 256-vector block is explicitly requested. */
 +    u32 run_start = HV_WIN_MSI_SPI_BASE;
 +    u32 run_len = 0;
 +    bool protect_platform_spis = (count < HV_WIN_MSI_SPI_COUNT);
@@ -9716,6 +10124,41 @@ index 0000000..2404b34
 +    return hv_win_msi_map_fixed(aic_irq, 1u, fixed_spi, label);
 +}
 +
++int hv_win_msi_remap_boot_irq(u32 aic_irq, u32 preferred_spi, const char *label,
++                              u32 *guest_spi_out)
++{
++    if (aic_irq < HV_WIN_GIC_FIRST_SPI)
++        return 0;
++
++    if (aic_irq_mapped(aic_irq)) {
++        if (guest_spi_out)
++            *guest_spi_out = hv_win_msi_aic_to_guest(aic_irq);
++        return 0;
++    }
++
++    bool high_aic = (aic_irq > HV_WIN_GIC_LAST_SPI);
++    bool msi_collision =
++        (aic_irq >= HV_WIN_MSI_SPI_BASE && aic_irq <= HV_WIN_MSI_PCIE_SPI_END) ||
++        spi_slot_used(aic_irq);
++    if (!high_aic && !msi_collision)
++        return 0;
++
++    if (preferred_spi != 0u && hv_win_msi_map_platform_irq(aic_irq, preferred_spi, label) == 0) {
++        if (guest_spi_out)
++            *guest_spi_out = preferred_spi;
++        return 1;
++    }
++
++    u32 spi = 0u;
++    if (hv_win_msi_map_irq(aic_irq, label, &spi) == 0) {
++        if (guest_spi_out)
++            *guest_spi_out = spi;
++        return 1;
++    }
++
++    return -1;
++}
++
 +u32 hv_win_msi_aic_to_guest(u32 aic_irq)
 +{
 +    for (u32 i = 0; i < msi_table.count; i++) {
@@ -9729,7 +10172,8 @@ index 0000000..2404b34
 +         * Do not allow an unmapped low AIC IRQ to collide with a guest SPI slot
 +         * that has been dynamically claimed for a high AIC3/MSI interrupt.
 +         */
-+        if (spi_slot_used(aic_irq) || aic_irq == HV_WIN_PLAT_GED0_SPI)
++        if (spi_slot_used(aic_irq) || aic_irq == HV_WIN_PLAT_GED0_SPI ||
++            aic_irq == HV_WIN_PLAT_VUART0_SPI)
 +            return 0;
 +        return aic_irq;
 +    }
@@ -9748,8 +10192,8 @@ index 0000000..2404b34
 +            return r->aic_base + (guest_intid - r->spi_base);
 +    }
 +
-+    /* Pure virtual GED0 SPI has no physical AIC interrupt line. */
-+    if (guest_intid == HV_WIN_PLAT_GED0_SPI)
++    /* Pure virtual GED0 / VUART0 SPIs have no physical AIC interrupt line. */
++    if (guest_intid == HV_WIN_PLAT_GED0_SPI || guest_intid == HV_WIN_PLAT_VUART0_SPI)
 +        return 0;
 +
 +    /* If physical AIC `guest_intid` was remapped to another guest SPI (e.g. AGX0 697 -> 714
@@ -9829,8 +10273,9 @@ index 0000000..2404b34
 +    }
 +
 +    /*
-+     * Pass 2: Map high AIC3 IRQs (> 1019) on key boot peripherals (ANS2 NVMe, UART0)
-+     * to deterministic platform SPIs in [704..767] matching DsdtT6041.asl.
++     * Pass 2: Remap any high AIC3 IRQ (>= 1020) or PCIe-MSI-colliding IRQ ([512..703])
++     * on key boot peripherals (ANS2 NVMe, UART0, DockChannel-MTP, SMC) to deterministic
++     * platform SPIs in [704..767] so zero AICv3 IRQs >= 1020 ever leak to Windows GICv3.
 +     */
 +    arm_io = adt_path_offset(adt, "/arm-io");
 +    ADT_FOREACH_CHILD(adt, arm_io)
@@ -9841,7 +10286,10 @@ index 0000000..2404b34
 +
 +        bool is_ans = adt_compat_has_prefix(arm_io, "ans") || adt_compat_has_prefix(arm_io, "nvme");
 +        bool is_uart0 = (strcmp(name, "uart0") == 0);
-+        if (!is_ans && !is_uart0)
++        bool is_ainp = (strcmp(name, "dockchannel-mtp") == 0 || strcmp(name, "spi-hid") == 0 ||
++                        adt_compat_has_prefix(arm_io, "spi-hid"));
++        bool is_smc = (strcmp(name, "smc") == 0);
++        if (!is_ans && !is_uart0 && !is_ainp && !is_smc)
 +            continue;
 +
 +        u32 ilen = 0;
@@ -9851,23 +10299,27 @@ index 0000000..2404b34
 +
 +        u32 n = ilen / sizeof(u32);
 +        /* On Apple ANS2, interrupts[0..3] are ASC mailbox IRQs and interrupts[4] is the NVMe
-+         * completion IRQ (e.g. AIC3 2583 on T6041 -> fixed guest SPI 712 matching DsdtT6041.asl). */
++         * completion IRQ (e.g. AIC3 2583 on T6041 -> fixed guest SPI 712).
++         * On Apple SMC, interrupts[3] is I2A recv-not-empty (-> fixed guest SPI 725). */
 +        u32 ans_nvme_idx = (n >= 5u) ? 4u : 0u;
++        u32 smc_i2a_idx = (n >= 4u) ? 3u : 0u;
 +        for (u32 i = 0; i < n; i++) {
 +            u32 irq = irqs[i];
-+            if (irq <= HV_WIN_GIC_LAST_SPI)
-+                continue;
-+            if (hv_win_msi_aic_to_guest(irq) != 0)
-+                continue;
-+            u32 fixed_spi =
-+                is_uart0 ? HV_WIN_UART_SPI_BASE : (i == ans_nvme_idx ? HV_WIN_ANS_SPI_BASE : 0u);
-+            if (fixed_spi && hv_win_msi_map_fixed(irq, 1u, fixed_spi, name) == 0) {
-+                printf("HV WIN MSI: %s high AIC %u -> fixed guest SPI %u\n", name, irq, fixed_spi);
-+            } else {
-+                u32 spi = 0;
-+                if (hv_win_msi_map_irq(irq, name, &spi) == 0) {
-+                    printf("HV WIN MSI: %s high AIC %u -> guest SPI %u\n", name, irq, spi);
-+                }
++            u32 preferred_spi = 0u;
++            if (is_uart0 && i == 0u)
++                preferred_spi = HV_WIN_UART_SPI_BASE;
++            else if (is_ans && i == ans_nvme_idx)
++                preferred_spi = HV_WIN_ANS_SPI_BASE;
++            else if (is_ainp && i == 0u)
++                preferred_spi = HV_WIN_PLAT_AINP_SPI;
++            else if (is_smc && i == smc_i2a_idx)
++                preferred_spi = HV_WIN_PLAT_SMC0_SPI;
++
++            u32 assigned_spi = 0u;
++            if (hv_win_msi_remap_boot_irq(irq, preferred_spi, name, &assigned_spi) > 0) {
++                printf("HV WIN MSI: %s AIC %u -> %sguest SPI %u\n", name, irq,
++                       (preferred_spi && assigned_spi == preferred_spi) ? "fixed " : "",
++                       assigned_spi);
 +            }
 +        }
 +    }
@@ -9875,10 +10327,10 @@ index 0000000..2404b34
 +#endif
 diff --git a/src/hv/hv_win_msi.h b/src/hv/hv_win_msi.h
 new file mode 100644
-index 0000000..049d7f8
+index 0000000..8da23af
 --- /dev/null
 +++ b/src/hv/hv_win_msi.h
-@@ -0,0 +1,140 @@
+@@ -0,0 +1,155 @@
 +/* SPDX-License-Identifier: GPL-2.0-or-later OR MIT */
 +
 +#ifndef HV_WIN_MSI_H
@@ -9939,6 +10391,9 @@ index 0000000..049d7f8
 +#define HV_WIN_PLAT_AVE0_SPI         720u /* 720: MED0 AVE0 encoder (T8112 AIC2 692 -> SPI 720) */
 +#define HV_WIN_PLAT_AJP0_SPI         721u /* 721: MED0 AJP0/1 JPEG (T8112 AIC2 725 -> SPI 721) */
 +#define HV_WIN_PLAT_ANE0_SPI         722u /* 722: ANE0 Neural Engine (T8112 AIC2 520 -> SPI 722) */
++#define HV_WIN_PLAT_AINP_SPI         723u /* 723: AINP DockChannel-MTP (M4/T8132 AIC3 >= 1020 -> SPI 723) */
++/* SPI 724u is kept for T8112 ANS0 1:1 passthrough (T6041/T8132 high-AIC3 ANS0 uses SPI 712u) */
++#define HV_WIN_PLAT_SMC0_SPI         725u /* 725: SMC0 I2A mailbox (M4/T8132 AIC3 >= 1020 -> SPI 725) */
 +#define HV_WIN_XHCI0_SPI_BASE        740u /* 740..743: usb-drd0 (XHC0 standalone, outside MSI [512..703]) */
 +#define HV_WIN_T8112_AGX0_AIC_IRQ    697u
 +#define HV_WIN_T8112_GFX_ASC_AIC_IRQ 712u /* /arm-io/gfx-asc interrupts[2] = recv-not-empty (NOT 711 recv-empty!) */
@@ -9990,6 +10445,18 @@ index 0000000..049d7f8
 + * Idempotent if the exact mapping is already registered.
 + */
 +int hv_win_msi_map_platform_irq(u32 aic_irq, u32 fixed_spi, const char *label);
++
++/*
++ * Remap a boot peripheral AIC IRQ whenever it exceeds the GICv3 SPI ceiling
++ * (>= 1020, i.e. > HV_WIN_GIC_LAST_SPI) or collides with PCIe MSI [512, 703] /
++ * an already-claimed dynamic SPI slot.
++ * Returns:
++ *   0 if no remap is needed (or already mapped),
++ *   1 if newly mapped (with assigned guest SPI stored in *guest_spi_out if non-NULL),
++ *  <0 if mapping failed.
++ */
++int hv_win_msi_remap_boot_irq(u32 aic_irq, u32 preferred_spi, const char *label,
++                              u32 *guest_spi_out);
 +
 +/*
 + * Forward translation: physical AIC IRQ -> guest GICv3 INTID.
@@ -20510,10 +20977,10 @@ index 0000000..9916740
 +#endif /* HV_WIN_TPM_H */
 diff --git a/src/hv/hv_win_vgic.c b/src/hv/hv_win_vgic.c
 new file mode 100644
-index 0000000..b8a4c09
+index 0000000..d012673
 --- /dev/null
 +++ b/src/hv/hv_win_vgic.c
-@@ -0,0 +1,2182 @@
+@@ -0,0 +1,2614 @@
 +/* SPDX-License-Identifier: GPL-2.0-or-later OR MIT */
 +
 +#include "hv_win_vgic.h"
@@ -20618,6 +21085,7 @@ index 0000000..b8a4c09
 +     */
 +    u64 lr_cache[HV_WIN_VGIC_MAX_LRS];
 +    u64 igrpen1;
++    u64 hcr_cached;
 +    u16 lr_live_mask;    /* bit i set iff LR[i].State != Invalid (0b00) */
 +    u16 lr_pending_mask; /* bit i set iff LR[i].State == Pending (0b01) && GRP1 */
 +    u16 lr_active_mask;  /* bit i set iff LR[i].State & Active (0b10 or 0b11) */
@@ -20627,6 +21095,8 @@ index 0000000..b8a4c09
 +    bool vi_asserted;
 +    bool vi_synced;
 +    bool shadow_valid;
++    bool guest_icc_enabled;
++    bool direct_icc_active;
 +
 +    /* Cross-CPU producer queues on a separate cache line (0=timer, 1=sgi, 2=spi). */
 +    struct hv_win_virq_queue queues[3] __attribute__((aligned(128)));
@@ -20634,6 +21104,7 @@ index 0000000..b8a4c09
 +
 +struct hv_win_vgic_state {
 +    bool inited;
++    bool direct_icc_capable;
 +    u32 num_cpus;
 +    u64 dist_base;
 +    u64 redist_base;
@@ -20646,6 +21117,7 @@ index 0000000..b8a4c09
 +static struct hv_win_vgic_state g_vgic;
 +static struct hv_win_vgic_ops g_ops;
 +static bool g_custom_ops;
++static bool g_direct_icc_requested;
 +
 +/* ============================================================================
 + * Default bare-metal ARM64 EL2 hardware backend
@@ -20653,6 +21125,26 @@ index 0000000..b8a4c09
 +
 +#ifndef HV_WIN_HOST_TEST
 +static u32 hw_num_lrs_cache[MAX_CPUS];
++
++static bool hw_probe_vtr(u32 *nlrs_out)
++{
++    exc_guard = GUARD_SKIP | GUARD_SILENT;
++    int prev_exc = exc_count;
++    u64 vtr = mrs(ICH_VTR_EL2);
++    bool ok = (exc_count == prev_exc);
++    exc_guard = GUARD_OFF;
++    if (!ok) {
++        if (nlrs_out)
++            *nlrs_out = 0;
++        return false;
++    }
++    u32 n = (u32)(vtr & 0x1Fu) + 1u;
++    if (n > HV_WIN_VGIC_MAX_LRS)
++        n = HV_WIN_VGIC_MAX_LRS;
++    if (nlrs_out)
++        *nlrs_out = n;
++    return true;
++}
 +
 +static u32 hw_num_lrs(int cpu)
 +{
@@ -20737,11 +21229,38 @@ index 0000000..b8a4c09
 +
 +static void hw_write_vmcr(int cpu, u64 val)
 +{
-+    (void)cpu;
-+    /* Enforce VENG1=0 and VEOIM=0 (EOImode 0) in hardware VMCR. */
-+    val &= ~(HV_ICH_VMCR_VENG0 | HV_ICH_VMCR_VENG1 | HV_ICH_VMCR_VEOIM);
++    /* Always enforce VENG0=0 and VEOIM=0 (EOImode 0). Only allow VENG1=1 when
++     * opt-in Direct ICC mode is active on this CPU. */
++    val &= ~(HV_ICH_VMCR_VENG0 | HV_ICH_VMCR_VEOIM);
++    if (cpu < 0 || cpu >= MAX_CPUS || !g_vgic.vcpu[cpu].direct_icc_active)
++        val &= ~HV_ICH_VMCR_VENG1;
 +    msr(ICH_VMCR_EL2, val);
 +    sysop("isb");
++}
++
++static u64 hw_read_hcr(int cpu)
++{
++    (void)cpu;
++    return mrs(ICH_HCR_EL2);
++}
++
++static void hw_write_hcr(int cpu, u64 val)
++{
++    (void)cpu;
++    msr(ICH_HCR_EL2, val);
++    sysop("isb");
++}
++
++static u64 hw_read_eisr(int cpu)
++{
++    (void)cpu;
++    return mrs(ICH_EISR_EL2);
++}
++
++static u64 hw_read_misr(int cpu)
++{
++    (void)cpu;
++    return mrs(ICH_MISR_EL2);
 +}
 +
 +static void hw_set_vi(int cpu, bool asserted)
@@ -20818,6 +21337,10 @@ index 0000000..b8a4c09
 +    .smp_get_mpidr = hw_smp_get_mpidr,
 +    .smp_get_id = hw_smp_get_id,
 +    .smp_send_ipi = hw_smp_send_ipi,
++    .read_hcr = hw_read_hcr,
++    .write_hcr = hw_write_hcr,
++    .read_eisr = hw_read_eisr,
++    .read_misr = hw_read_misr,
 +};
 +#endif
 +
@@ -20941,6 +21464,231 @@ index 0000000..b8a4c09
 +        ops->set_vi(cpu, want_vi);
 +    vc->vi_asserted = want_vi;
 +    vc->vi_synced = true;
++}
++
++static inline bool vcpu_has_queued_irqs(struct hv_win_vgic_vcpu *vc)
++{
++    for (u32 q = 0; q < 3u; q++) {
++        if (__atomic_load_n(&vc->queues[q].head, __ATOMIC_ACQUIRE) !=
++            __atomic_load_n(&vc->queues[q].tail, __ATOMIC_RELAXED))
++            return true;
++    }
++    return false;
++}
++
++static inline u64 vcpu_read_lr_hw(int cpu, u32 lr)
++{
++#ifndef HV_WIN_HOST_TEST
++    if (__builtin_expect(!g_custom_ops, 1))
++        return hw_read_lr(cpu, lr);
++#endif
++    const struct hv_win_vgic_ops *ops = active_ops();
++    return (ops && ops->read_lr) ? ops->read_lr(cpu, lr) : 0ULL;
++}
++
++static inline u64 vcpu_read_eisr_hw(int cpu)
++{
++#ifndef HV_WIN_HOST_TEST
++    if (__builtin_expect(!g_custom_ops, 1))
++        return hw_read_eisr(cpu);
++#endif
++    const struct hv_win_vgic_ops *ops = active_ops();
++    return (ops && ops->read_eisr) ? ops->read_eisr(cpu) : 0ULL;
++}
++
++static inline u64 vcpu_read_vmcr_hw(int cpu)
++{
++#ifndef HV_WIN_HOST_TEST
++    if (__builtin_expect(!g_custom_ops, 1))
++        return hw_read_vmcr(cpu);
++#endif
++    const struct hv_win_vgic_ops *ops = active_ops();
++    return (ops && ops->read_vmcr) ? ops->read_vmcr(cpu) : 0ULL;
++}
++
++static inline void vcpu_write_vmcr_hw(int cpu, u64 val)
++{
++#ifndef HV_WIN_HOST_TEST
++    if (__builtin_expect(!g_custom_ops, 1)) {
++        hw_write_vmcr(cpu, val);
++        return;
++    }
++#endif
++    const struct hv_win_vgic_ops *ops = active_ops();
++    if (ops && ops->write_vmcr)
++        ops->write_vmcr(cpu, val);
++}
++
++static inline void vcpu_write_hcr_hw(int cpu, u64 val)
++{
++    struct hv_win_vgic_vcpu *vc = &g_vgic.vcpu[cpu];
++    vc->hcr_cached = val;
++#ifndef HV_WIN_HOST_TEST
++    if (__builtin_expect(!g_custom_ops, 1)) {
++        hw_write_hcr(cpu, val);
++        return;
++    }
++#endif
++    const struct hv_win_vgic_ops *ops = active_ops();
++    if (ops && ops->write_hcr)
++        ops->write_hcr(cpu, val);
++}
++
++static void vcpu_update_direct_hcr(int cpu)
++{
++    struct hv_win_vgic_vcpu *vc = &g_vgic.vcpu[cpu];
++    if (!vc->direct_icc_active)
++        return;
++    /* Clear TC | TALL1 in Direct ICC mode; arm UIE only while software queues are non-empty. */
++    u64 want = HV_ICH_HCR_EN | (vcpu_has_queued_irqs(vc) ? HV_ICH_HCR_UIE : 0ULL);
++    if (vc->hcr_cached != want)
++        vcpu_write_hcr_hw(cpu, want);
++}
++
++static void vcpu_sync_direct_hw_internal(int cpu, bool *timer_eoi_out)
++{
++    if (!g_vgic.inited || cpu < 0 || (u32)cpu >= g_vgic.num_cpus)
++        return;
++
++    struct hv_win_vgic_vcpu *vc = &g_vgic.vcpu[cpu];
++    if (!vc->direct_icc_active)
++        return;
++
++#ifndef HV_WIN_HOST_TEST
++    if (__builtin_expect(!g_custom_ops, 1) && cpu != el2_cpu_id())
++        return;
++#endif
++
++    u32 nlrs = vc->shadow_valid ? (u32)vc->num_lrs : vcpu_num_lrs_hw(cpu);
++    if (nlrs > HV_WIN_VGIC_MAX_LRS)
++        nlrs = HV_WIN_VGIC_MAX_LRS;
++
++    u64 eisr = vcpu_read_eisr_hw(cpu);
++    u32 completed[HV_WIN_VGIC_MAX_LRS];
++    u32 completed_cnt = 0;
++
++    for (u32 lr = 0; lr < nlrs; lr++) {
++        u64 old_v = vc->lr_cache[lr];
++        u64 cur_v = vcpu_read_lr_hw(cpu, lr);
++
++        if ((eisr & (1ULL << lr)) != 0ULL) {
++            u64 src_v = cur_v ? cur_v : old_v;
++            u32 intid = (u32)((src_v >> HV_ICH_LR_VIRTUAL_SHIFT) & HV_ICH_LR_VIRTUAL_MASK);
++            /* Writing 0 clears LR.EOI, immediately clearing ICH_EISR_EL2[lr] & ICH_MISR_EL2.EOI. */
++            vcpu_write_lr(cpu, lr, 0ULL);
++            if (intid <= HV_WIN_VGIC_LAST_SPI && completed_cnt < HV_WIN_VGIC_MAX_LRS)
++                completed[completed_cnt++] = intid;
++            continue;
++        }
++
++        vcpu_shadow_set_lr(vc, lr, cur_v);
++
++        u64 old_state = (old_v >> HV_ICH_LR_STATE_SHIFT) & HV_ICH_LR_STATE_MASK;
++        u64 cur_state = (cur_v >> HV_ICH_LR_STATE_SHIFT) & HV_ICH_LR_STATE_MASK;
++        if (old_state != HV_ICH_LR_STATE_INVALID && cur_state == HV_ICH_LR_STATE_INVALID) {
++            u32 old_id = (u32)((old_v >> HV_ICH_LR_VIRTUAL_SHIFT) & HV_ICH_LR_VIRTUAL_MASK);
++            if (old_id <= HV_WIN_VGIC_LAST_SPI && completed_cnt < HV_WIN_VGIC_MAX_LRS)
++                completed[completed_cnt++] = old_id;
++        } else if (old_state == 1ULL && (cur_state & 2ULL)) {
++            u32 act_id = (u32)((cur_v >> HV_ICH_LR_VIRTUAL_SHIFT) & HV_ICH_LR_VIRTUAL_MASK);
++            if (act_id < 32u)
++                __atomic_or_fetch(&g_vgic.redist[cpu].active0, (1u << act_id), __ATOMIC_ACQ_REL);
++            else if (act_id <= HV_WIN_VGIC_LAST_SPI)
++                __atomic_or_fetch(&g_vgic.dist.active[act_id / 32u], (1u << (act_id % 32u)),
++                                  __ATOMIC_ACQ_REL);
++        }
++    }
++
++    u64 vmcr = vcpu_read_vmcr_hw(cpu);
++    vc->vpmr = (u8)((vmcr >> HV_ICH_VMCR_VPMR_SHIFT) & HV_ICH_VMCR_VPMR_MASK);
++    vc->vbpr1 = (u8)((vmcr >> HV_ICH_VMCR_VBPR1_SHIFT) & HV_ICH_VMCR_VBPR1_MASK);
++
++    const struct hv_win_vgic_ops *ops = active_ops();
++    for (u32 i = 0; i < completed_cnt; i++) {
++        u32 intid = completed[i];
++        if (intid < 32u) {
++            __atomic_and_fetch(&g_vgic.redist[cpu].active0, ~(1u << intid), __ATOMIC_ACQ_REL);
++            if ((intid == HV_WIN_VGIC_PPI_PTIMER || intid == HV_WIN_VGIC_PPI_VTIMER) &&
++                timer_eoi_out) {
++                *timer_eoi_out = true;
++            }
++        } else if (intid <= HV_WIN_VGIC_LAST_SPI) {
++            __atomic_and_fetch(&g_vgic.dist.active[intid / 32u], ~(1u << (intid % 32u)),
++                               __ATOMIC_ACQ_REL);
++            bool spi_enabled = (__atomic_load_n(&g_vgic.dist.enable[intid / 32u], __ATOMIC_ACQUIRE) &
++                                (1u << (intid % 32u))) != 0;
++            if (spi_enabled) {
++                u32 aic_irq = hv_win_msi_guest_to_aic(intid);
++                if (aic_irq && ops && ops->aic_set_mask)
++                    ops->aic_set_mask(aic_irq, false);
++            }
++        }
++    }
++
++    vcpu_update_direct_hcr(cpu);
++}
++
++static void vcpu_activate_direct_icc(int cpu)
++{
++    if (!g_vgic.inited || cpu < 0 || (u32)cpu >= g_vgic.num_cpus)
++        return;
++
++    struct hv_win_vgic_vcpu *vc = &g_vgic.vcpu[cpu];
++    if (!g_direct_icc_requested || !g_vgic.direct_icc_capable || vc->direct_icc_active)
++        return;
++    if (!vc->guest_icc_enabled || !vc->igrpen1 || !(g_vgic.dist.ctlr & GICD_CTLR_ENABLE_GRP1))
++        return;
++    if (!vc->shadow_valid)
++        vcpu_sync_shadow(cpu);
++    if (vc->num_lrs < HV_WIN_VGIC_DIRECT_ICC_MIN_LRS || vc->lr_active_mask != 0)
++        return;
++
++#ifndef HV_WIN_HOST_TEST
++    if (__builtin_expect(!g_custom_ops, 1) && cpu != el2_cpu_id())
++        return;
++#endif
++
++    /* Hardware LRs + ICH_VMCR_EL2.VENG1=1 drive vIRQ directly; keep HCR_EL2.VI clear. */
++    vcpu_set_vi(cpu, false);
++    vc->direct_icc_active = true;
++
++#ifndef HV_WIN_HOST_TEST
++    if (__builtin_expect(!g_custom_ops, 1)) {
++        msr(ICH_AP0R0_EL2, 0ULL);
++        msr(ICH_AP1R0_EL2, 0ULL);
++    }
++#endif
++
++    u64 vmcr = HV_ICH_VMCR_VENG1 |
++               (((u64)vc->vpmr & HV_ICH_VMCR_VPMR_MASK) << HV_ICH_VMCR_VPMR_SHIFT) |
++               (((u64)vc->vbpr1 & HV_ICH_VMCR_VBPR1_MASK) << HV_ICH_VMCR_VBPR1_SHIFT);
++    vcpu_write_vmcr_hw(cpu, vmcr);
++
++    u64 hcr = HV_ICH_HCR_EN | (vcpu_has_queued_irqs(vc) ? HV_ICH_HCR_UIE : 0ULL);
++    vcpu_write_hcr_hw(cpu, hcr);
++}
++
++static void vcpu_deactivate_direct_icc(int cpu)
++{
++    if (!g_vgic.inited || cpu < 0 || (u32)cpu >= g_vgic.num_cpus)
++        return;
++
++    struct hv_win_vgic_vcpu *vc = &g_vgic.vcpu[cpu];
++    if (!vc->direct_icc_active)
++        return;
++
++#ifndef HV_WIN_HOST_TEST
++    if (__builtin_expect(!g_custom_ops, 1) && cpu != el2_cpu_id())
++        return;
++#endif
++
++    vcpu_sync_direct_hw_internal(cpu, NULL);
++    vc->direct_icc_active = false;
++
++    vcpu_write_hcr_hw(cpu, HV_ICH_HCR_EN | HV_ICH_HCR_TC | HV_ICH_HCR_TALL1);
++    u64 vmcr = (((u64)vc->vpmr & HV_ICH_VMCR_VPMR_MASK) << HV_ICH_VMCR_VPMR_SHIFT) |
++               (((u64)vc->vbpr1 & HV_ICH_VMCR_VBPR1_MASK) << HV_ICH_VMCR_VBPR1_SHIFT);
++    vcpu_write_vmcr_hw(cpu, vmcr);
 +}
 +
 +static void diag_record(u8 space, u8 frame, u32 offset, u64 val, bool write, bool handled,
@@ -21104,7 +21852,57 @@ index 0000000..b8a4c09
 +    for (u32 c = 0; c < MAX_CPUS; c++) {
 +        g_vgic.vcpu[c].shadow_valid = false;
 +        g_vgic.vcpu[c].vi_synced = false;
++        g_vgic.vcpu[c].direct_icc_active = false;
++        g_vgic.vcpu[c].hcr_cached = 0;
 +    }
++    if (g_vgic.inited) {
++        u32 nlrs = vcpu_num_lrs_hw(0);
++        g_vgic.direct_icc_capable = (nlrs >= HV_WIN_VGIC_DIRECT_ICC_MIN_LRS);
++    }
++}
++
++void hv_win_vgic_set_direct_icc(bool enable)
++{
++    g_direct_icc_requested = enable;
++    if (!g_vgic.inited)
++        return;
++
++    if (!enable) {
++        for (u32 c = 0; c < g_vgic.num_cpus; c++) {
++            if (g_vgic.vcpu[c].direct_icc_active)
++                vcpu_deactivate_direct_icc((int)c);
++        }
++        return;
++    }
++
++    u32 nlrs = 0;
++    bool probe_ok = true;
++#ifndef HV_WIN_HOST_TEST
++    if (!g_custom_ops)
++        probe_ok = hw_probe_vtr(&nlrs);
++    else
++        nlrs = vcpu_num_lrs_hw(0);
++#else
++    nlrs = vcpu_num_lrs_hw(0);
++#endif
++    g_vgic.direct_icc_capable = probe_ok && (nlrs >= HV_WIN_VGIC_DIRECT_ICC_MIN_LRS);
++}
++
++bool hv_win_vgic_direct_icc_requested(void)
++{
++    return g_direct_icc_requested;
++}
++
++bool hv_win_vgic_direct_icc_active(int cpu)
++{
++    if (!g_vgic.inited || cpu < 0 || (u32)cpu >= g_vgic.num_cpus)
++        return false;
++    return g_vgic.vcpu[cpu].direct_icc_active;
++}
++
++void hv_win_vgic_sync_direct_hw(int cpu)
++{
++    vcpu_sync_direct_hw_internal(cpu, NULL);
 +}
 +
 +static u64 build_gicr_typer(u32 cpu, u32 num_cpus, u64 mpidr)
@@ -21171,10 +21969,24 @@ index 0000000..b8a4c09
 +        vc->vi_asserted = false;
 +        vc->vi_synced = false;
 +        vc->shadow_valid = false;
++        vc->guest_icc_enabled = false;
++        vc->direct_icc_active = false;
++        vc->hcr_cached = HV_ICH_HCR_EN | HV_ICH_HCR_TC | HV_ICH_HCR_TALL1;
 +        for (u32 q = 0; q < 3; q++)
 +            virq_queue_init(&vc->queues[q]);
 +    }
 +
++    u32 nlrs = 0;
++    bool probe_ok = true;
++#ifndef HV_WIN_HOST_TEST
++    if (!g_custom_ops)
++        probe_ok = hw_probe_vtr(&nlrs);
++    else
++        nlrs = vcpu_num_lrs_hw(0);
++#else
++    nlrs = vcpu_num_lrs_hw(0);
++#endif
++    g_vgic.direct_icc_capable = probe_ok && (nlrs >= HV_WIN_VGIC_DIRECT_ICC_MIN_LRS);
 +    g_vgic.inited = true;
 +    return 0;
 +}
@@ -21235,7 +22047,9 @@ index 0000000..b8a4c09
 +static void clear_active_lr_for_intid(int cpu, u32 intid)
 +{
 +    struct hv_win_vgic_vcpu *vc = &g_vgic.vcpu[cpu];
-+    if (__builtin_expect(!vc->shadow_valid, 0))
++    if (vc->direct_icc_active)
++        vcpu_sync_direct_hw_internal(cpu, NULL);
++    else if (__builtin_expect(!vc->shadow_valid, 0))
 +        vcpu_sync_shadow(cpu);
 +
 +    u16 amask = vc->lr_active_mask;
@@ -21698,7 +22512,9 @@ index 0000000..b8a4c09
 +        return false;
 +
 +    struct hv_win_vgic_vcpu *vc = &g_vgic.vcpu[cpu];
-+    if (__builtin_expect(!vc->shadow_valid, 0))
++    if (vc->direct_icc_active)
++        vcpu_sync_direct_hw_internal(cpu, NULL);
++    else if (__builtin_expect(!vc->shadow_valid, 0))
 +        vcpu_sync_shadow(cpu);
 +
 +    u16 lmask = vc->lr_live_mask;
@@ -21739,7 +22555,9 @@ index 0000000..b8a4c09
 +        return 0xFFu;
 +
 +    struct hv_win_vgic_vcpu *vc = &g_vgic.vcpu[cpu];
-+    if (__builtin_expect(!vc->shadow_valid, 0))
++    if (vc->direct_icc_active)
++        vcpu_sync_direct_hw_internal(cpu, NULL);
++    else if (__builtin_expect(!vc->shadow_valid, 0))
 +        vcpu_sync_shadow(cpu);
 +
 +    u8 rp = 0xFFu;
@@ -21779,6 +22597,28 @@ index 0000000..b8a4c09
 +    struct hv_win_vgic_vcpu *vc = &g_vgic.vcpu[cpu];
 +    if (__builtin_expect(!vc->shadow_valid, 0))
 +        vcpu_sync_shadow(cpu);
++
++    if (g_direct_icc_requested && g_vgic.direct_icc_capable && !vc->direct_icc_active &&
++        vc->guest_icc_enabled && vc->igrpen1 && (g_vgic.dist.ctlr & GICD_CTLR_ENABLE_GRP1) &&
++        vc->lr_active_mask == 0) {
++        vcpu_activate_direct_icc(cpu);
++    }
++
++    if (vc->direct_icc_active) {
++        if (!(g_vgic.dist.ctlr & GICD_CTLR_ENABLE_GRP1)) {
++            vcpu_deactivate_direct_icc(cpu);
++        } else {
++            vcpu_set_vi(cpu, false);
++            vcpu_update_direct_hcr(cpu);
++#ifndef HV_WIN_HOST_TEST
++            /* If a deliverable pending LR is live in Direct ICC mode, set the local event
++             * register (SEVL) so any trapped-WFI WFE wait wakes immediately with HCR_VI=0. */
++            if (__builtin_expect(!g_custom_ops, 1) && vc->lr_pending_mask != 0)
++                sysop("sevl");
++#endif
++            return;
++        }
++    }
 +
 +    bool want_vi = false;
 +    u16 pmask = vc->lr_pending_mask;
@@ -21829,7 +22669,9 @@ index 0000000..b8a4c09
 +        return false;
 +
 +    struct hv_win_vgic_vcpu *vc = &g_vgic.vcpu[cpu];
-+    if (__builtin_expect(!vc->shadow_valid, 0))
++    if (vc->direct_icc_active)
++        vcpu_sync_direct_hw_internal(cpu, NULL);
++    else if (__builtin_expect(!vc->shadow_valid, 0))
 +        vcpu_sync_shadow(cpu);
 +
 +    u32 nlrs = (u32)vc->num_lrs;
@@ -21876,8 +22718,18 @@ index 0000000..b8a4c09
 +    if (hw_status) {
 +        val |= HV_ICH_LR_HW;
 +        val |= ((u64)(hw_irq & HV_ICH_LR_PHYSICAL_MASK)) << HV_ICH_LR_PHYSICAL_SHIFT;
-+    } else {
++    } else if (!vc->direct_icc_active) {
 +        val |= HV_ICH_LR_MAINT_IRQ;
++    } else {
++        /* Direct ICC mode: request LR.EOI maintenance IRQ only for interrupts needing EL2
++         * post-EOI action (timer PPIs to re-arm VM_TMR_FIQ_ENA and physical AIC-backed SPIs
++         * to unmask the level line); SGIs and virtual-only SPIs complete with zero EL2 trap. */
++        bool need_eoi_maint = (vintid == HV_WIN_VGIC_PPI_PTIMER ||
++                               vintid == HV_WIN_VGIC_PPI_VTIMER ||
++                               (vintid >= 32u && vintid <= HV_WIN_VGIC_LAST_SPI &&
++                                hv_win_msi_guest_to_aic(vintid) != 0u));
++        if (need_eoi_maint)
++            val |= HV_ICH_LR_MAINT_IRQ;
 +    }
 +
 +    vcpu_write_lr(cpu, free_lr, val);
@@ -21900,6 +22752,8 @@ index 0000000..b8a4c09
 +        .hw_irq = 0,
 +    };
 +    virq_queue_push_unique(&g_vgic.vcpu[cpu].queues[queue_class], &item);
++    if (g_vgic.vcpu[cpu].direct_icc_active && cpu == cur_cpu_id())
++        vcpu_update_direct_hcr(cpu);
 +}
 +
 +void hv_win_vgic_drain_pending(int cpu)
@@ -21907,10 +22761,16 @@ index 0000000..b8a4c09
 +    if (!g_vgic.inited || cpu < 0 || (u32)cpu >= g_vgic.num_cpus)
 +        return;
 +
++    if (g_vgic.vcpu[cpu].direct_icc_active)
++        vcpu_sync_direct_hw_internal(cpu, NULL);
++
 +    /* Timers first, then SGIs, then SPIs. */
 +    vgic_drain_queue(cpu, &g_vgic.vcpu[cpu].queues[HV_WIN_VGIC_Q_TIMER]);
 +    vgic_drain_queue(cpu, &g_vgic.vcpu[cpu].queues[HV_WIN_VGIC_Q_SGI]);
 +    vgic_drain_queue(cpu, &g_vgic.vcpu[cpu].queues[HV_WIN_VGIC_Q_SPI]);
++
++    if (g_vgic.vcpu[cpu].direct_icc_active)
++        vcpu_update_direct_hcr(cpu);
 +}
 +
 +void hv_win_vgic_drain_sgis(int cpu)
@@ -21918,7 +22778,13 @@ index 0000000..b8a4c09
 +    if (!g_vgic.inited || cpu < 0 || (u32)cpu >= g_vgic.num_cpus)
 +        return;
 +
++    if (g_vgic.vcpu[cpu].direct_icc_active)
++        vcpu_sync_direct_hw_internal(cpu, NULL);
++
 +    vgic_drain_queue(cpu, &g_vgic.vcpu[cpu].queues[HV_WIN_VGIC_Q_SGI]);
++
++    if (g_vgic.vcpu[cpu].direct_icc_active)
++        vcpu_update_direct_hcr(cpu);
 +}
 +
 +void hv_win_vgic_deliver_aic_irq(int cpu, u32 aic_irq)
@@ -22251,6 +23117,21 @@ index 0000000..b8a4c09
 +
 +    struct hv_win_vgic_vcpu *vc = &g_vgic.vcpu[cpu];
 +    vc->igrpen1 = val & 1ULL;
++    vc->guest_icc_enabled = (vc->igrpen1 != 0ULL);
++
++    if (vc->guest_icc_enabled) {
++        if (g_direct_icc_requested && g_vgic.direct_icc_capable && !vc->direct_icc_active &&
++            (g_vgic.dist.ctlr & GICD_CTLR_ENABLE_GRP1)) {
++            vcpu_activate_direct_icc(cpu);
++            if (vc->direct_icc_active) {
++                hv_win_vgic_drain_pending(cpu);
++                return;
++            }
++        }
++    } else if (vc->direct_icc_active) {
++        vcpu_deactivate_direct_icc(cpu);
++    }
++
 +    if (vc->shadow_valid && vc->vi_synced && vc->lr_pending_mask == 0 && !vc->vi_asserted)
 +        return;
 +    hv_win_vgic_update_vi(cpu);
@@ -22346,6 +23227,9 @@ index 0000000..b8a4c09
 +        vc->vi_asserted = false;
 +        vc->vi_synced = true;
 +        vc->shadow_valid = true;
++        vc->guest_icc_enabled = false;
++        vc->direct_icc_active = false;
++        vc->hcr_cached = HV_ICH_HCR_EN | HV_ICH_HCR_TC | HV_ICH_HCR_TALL1;
 +    }
 +}
 +
@@ -22363,9 +23247,12 @@ index 0000000..b8a4c09
 +
 +    hv_win_vgic_init_cpu();
 +
-+    printf("HV WIN vGIC: %u CPUs, %lu-bit PA, GICD=0x%lx, GICR=0x%lx (stride=0x%lx)\n",
++    printf("HV WIN vGIC: %u CPUs, %lu-bit PA, GICD=0x%lx, GICR=0x%lx (stride=0x%lx, direct_icc=%s)\n",
 +           g_vgic.num_cpus, vaddr_bits, g_vgic.dist_base, g_vgic.redist_base,
-+           (u64)HV_WIN_VGIC_REDIST_STRIDE);
++           (u64)HV_WIN_VGIC_REDIST_STRIDE,
++           (g_direct_icc_requested && g_vgic.direct_icc_capable)
++               ? "armed"
++               : (g_direct_icc_requested ? "unavailable-fallback" : "off"));
 +}
 +
 +static u32 hv_win_vgic_read_hppir1(int cpu)
@@ -22643,6 +23530,10 @@ index 0000000..b8a4c09
 +    if (!g_vgic.inited)
 +        return;
 +
++    bool timer_eoi = false;
++    if (cpu >= 0 && (u32)cpu < g_vgic.num_cpus && g_vgic.vcpu[cpu].direct_icc_active)
++        vcpu_sync_direct_hw_internal(cpu, &timer_eoi);
++
 +    u32 event = aic_ack();
 +    u32 type = FIELD_GET(AIC_EVENT_TYPE, event);
 +    u32 num = FIELD_GET(AIC_EVENT_NUM, event);
@@ -22654,6 +23545,8 @@ index 0000000..b8a4c09
 +    }
 +
 +    hv_win_vgic_drain_pending(cpu);
++    if (timer_eoi)
++        hv_win_vgic_update_timers();
 +    hv_win_vgic_update_vi(cpu);
 +}
 +
@@ -22663,6 +23556,12 @@ index 0000000..b8a4c09
 +
 +    if (!g_vgic.inited)
 +        return;
++
++    if (cpu >= 0 && (u32)cpu < g_vgic.num_cpus && g_vgic.vcpu[cpu].direct_icc_active) {
++        vcpu_sync_direct_hw_internal(cpu, NULL);
++        if (vcpu_has_queued_irqs(&g_vgic.vcpu[cpu]))
++            hv_win_vgic_drain_pending(cpu);
++    }
 +
 +    u64 old_ena = mrs(SYS_IMP_APL_VM_TMR_FIQ_ENA_EL2);
 +    u64 new_ena = old_ena;
@@ -22698,10 +23597,10 @@ index 0000000..b8a4c09
 +#endif
 diff --git a/src/hv/hv_win_vgic.h b/src/hv/hv_win_vgic.h
 new file mode 100644
-index 0000000..69c17c2
+index 0000000..4087bf9
 --- /dev/null
 +++ b/src/hv/hv_win_vgic.h
-@@ -0,0 +1,324 @@
+@@ -0,0 +1,342 @@
 +/* SPDX-License-Identifier: GPL-2.0-or-later OR MIT */
 +
 +#ifndef HV_WIN_VGIC_H
@@ -22877,16 +23776,23 @@ index 0000000..69c17c2
 +#define HV_ICH_LR_STATE_PENDING  (1ULL << 62)
 +#define HV_ICH_LR_STATE_ACTIVE   (1ULL << 63)
 +
-+/* ICH_VMCR_EL2 / ICH_HCR_EL2 bit definitions */
++/* ICH_VMCR_EL2 / ICH_HCR_EL2 / ICH_MISR_EL2 bit definitions */
 +#define HV_ICH_VMCR_VENG0        (1ULL << 0)
 +#define HV_ICH_VMCR_VENG1        (1ULL << 1)
 +#define HV_ICH_VMCR_VEOIM        (1ULL << 9)
++#define HV_ICH_VMCR_VBPR1_SHIFT  18u
++#define HV_ICH_VMCR_VBPR1_MASK   0x7ULL
 +#define HV_ICH_VMCR_VPMR_SHIFT   24u
 +#define HV_ICH_VMCR_VPMR_MASK    0xFFULL
 +#define HV_ICH_HCR_EN            (1ULL << 0)
++#define HV_ICH_HCR_UIE           (1ULL << 1)
 +#define HV_ICH_HCR_LRENPIE       (1ULL << 2)
++#define HV_ICH_HCR_NPIE          (1ULL << 3)
 +#define HV_ICH_HCR_TC            (1ULL << 10)
 +#define HV_ICH_HCR_TALL1         (1ULL << 12)
++#define HV_ICH_MISR_EOI          (1ULL << 0)
++#define HV_ICH_MISR_U            (1ULL << 1)
++#define HV_WIN_VGIC_DIRECT_ICC_MIN_LRS 4u
 +
 +/* ICC_SGI1R_EL1 field definitions */
 +#define HV_ICC_SGI_TARGETLIST_MASK 0xFFFFULL
@@ -22954,6 +23860,11 @@ index 0000000..69c17c2
 +    u64 (*smp_get_mpidr)(int cpu);
 +    int (*smp_get_id)(u64 mpidr);
 +    void (*smp_send_ipi)(int cpu);
++    /* Optional callbacks for opt-in Direct ICC (zero-trap hardware ICH_LR) fast-path */
++    u64 (*read_hcr)(int cpu);
++    void (*write_hcr)(int cpu, u64 val);
++    u64 (*read_eisr)(int cpu);
++    u64 (*read_misr)(int cpu);
 +};
 +
 +/* Dynamic address window helper: >36-bit PA -> 0x5000000000/0x5100000000, else 0xF00000000/0xF10000000. */
@@ -22965,6 +23876,12 @@ index 0000000..69c17c2
 +
 +/* Override backend ops (used by host test suite; NULL restores default hardware backend). */
 +void hv_win_vgic_set_ops(const struct hv_win_vgic_ops *ops);
++
++/* Opt-in Direct ICC (zero-trap hardware ICH_LR + VENG1=1) controls. Default OFF. */
++void hv_win_vgic_set_direct_icc(bool enable);
++bool hv_win_vgic_direct_icc_requested(void);
++bool hv_win_vgic_direct_icc_active(int cpu);
++void hv_win_vgic_sync_direct_hw(int cpu);
 +
 +/* Initialize vGIC state for `num_cpus` and `pa_bits`. */
 +int hv_win_vgic_init_state(u32 num_cpus, u64 pa_bits);
@@ -24299,10 +25216,10 @@ index 0000000..da5daca
 +#endif /* HV_WIN_VUART_H */
 diff --git a/src/hv/hv_win_xhci.c b/src/hv/hv_win_xhci.c
 new file mode 100644
-index 0000000..96a5fc8
+index 0000000..24f719f
 --- /dev/null
 +++ b/src/hv/hv_win_xhci.c
-@@ -0,0 +1,1064 @@
+@@ -0,0 +1,1108 @@
 +/* SPDX-License-Identifier: GPL-2.0-or-later OR MIT */
 +
 +#include "hv_win_xhci.h"
@@ -24315,6 +25232,7 @@ index 0000000..96a5fc8
 +#define T6041 0x6041
 +#define T8103 0x8103
 +#define T8112 0x8112
++#define T8132 0x8132
 +#else
 +#include "adt.h"
 +#include "aic.h"
@@ -24518,6 +25436,36 @@ index 0000000..96a5fc8
 +        },
 +    },
 +    {
++        .chip_id = T8132,
++        .soc_name = "T8132 (M4)",
++        .pa_bits = 42u,
++        .ctrl_count = 2u, /* Safe baseline; live ADT discovery expands up to 4 on Mac16,3/10 */
++        .ctrls = {
++            {
++                .name = "usb-drd0",
++                .drd_base = 0x002280000ULL,
++                .drd_size = 0x11800ULL,
++                .dart_base = 0x002F00000ULL,
++                .dart_blk_base = 0x002F80000ULL,
++                .dart_type = HV_WIN_DART_T8110,
++                .irq_base = 0u,
++                .irq_count = 0u,
++                .dart_irq = 0u,
++            },
++            {
++                .name = "usb-drd1",
++                .drd_base = 0x00A280000ULL,
++                .drd_size = 0x11800ULL,
++                .dart_base = 0x00AF00000ULL,
++                .dart_blk_base = 0x00AF80000ULL,
++                .dart_type = HV_WIN_DART_T8110,
++                .irq_base = 0u,
++                .irq_count = 0u,
++                .dart_irq = 0u,
++            },
++        },
++    },
++    {
 +        .chip_id = T8112,
 +        .soc_name = "T8112 (M2)",
 +        .pa_bits = 36u,
@@ -24709,7 +25657,7 @@ index 0000000..96a5fc8
 +        struct hv_win_xhci_ctrl_status *cs = &st.per_ctrl[i];
 +        st.ctrls_total++;
 +
-+        if (skip_mask & (1u << i)) {
++        if (!c->drd_base || (skip_mask & (1u << i))) {
 +            cs->skipped = true;
 +            st.ctrls_skipped++;
 +            continue;
@@ -25214,6 +26162,10 @@ index 0000000..96a5fc8
 +        "usb-drd3",
 +    };
 +
++    bool adt_has_drd = false;
++    bool adt_seen[HV_WIN_XHCI_MAX_CONTROLLERS] = {false};
++    u32 adt_ctrl_count = 0u;
++
 +    for (u32 i = 0; i < HV_WIN_XHCI_MAX_CONTROLLERS; i++) {
 +        char drd_path[48];
 +        char dart_path[48];
@@ -25227,8 +26179,9 @@ index 0000000..96a5fc8
 +        if (adt_get_reg(adt, offsets, "reg", 0, &drd_base, &drd_size) != 0 || !drd_base)
 +            continue;
 +
-+        if (i >= prof.ctrl_count)
-+            prof.ctrl_count = i + 1u;
++        adt_has_drd = true;
++        adt_seen[i] = true;
++        adt_ctrl_count = i + 1u;
 +
 +        struct hv_win_xhci_ctrl_desc *c = &prof.ctrls[i];
 +        c->name = drd_names[i];
@@ -25272,6 +26225,14 @@ index 0000000..96a5fc8
 +        }
 +    }
 +
++    if (adt_has_drd) {
++        prof.ctrl_count = adt_ctrl_count;
++        for (u32 i = 0; i < HV_WIN_XHCI_MAX_CONTROLLERS; i++) {
++            if (!adt_seen[i])
++                memset(&prof.ctrls[i], 0, sizeof(prof.ctrls[i]));
++        }
++    }
++
 +    if (prof.ctrl_count == 0) {
 +        printf("HV WIN XHCI: no DWC3 USB controllers discovered for chip 0x%x\n", chip_id);
 +        return 0;
@@ -25291,7 +26252,7 @@ index 0000000..96a5fc8
 +     * power-enable atc-phy/dart-usb/usb-drd via PMGR, switch PHY + DWC3 to xHCI Host mode,
 +     * and clear any stale halted xHCI status/IMAN bits. */
 +    for (u32 i = 0; i < prof.ctrl_count && i < HV_WIN_XHCI_MAX_CONTROLLERS; i++) {
-+        if (skip_mask & (1u << i))
++        if (!prof.ctrls[i].drd_base || (skip_mask & (1u << i)))
 +            continue;
 +
 +        struct iodev *udev = iodev_unregister_device(IODEV_USB0 + (int)i);
@@ -25577,10 +26538,26 @@ index 0000000..3eda054
 +
 +#endif /* HV_WIN_XHCI_H */
 diff --git a/src/isp.c b/src/isp.c
-index f11b80b..d720ea1 100644
+index f11b80b..892d437 100644
 --- a/src/isp.c
 +++ b/src/isp.c
-@@ -50,6 +50,12 @@ u64 isp_iova_base(void)
+@@ -2,6 +2,7 @@
+ 
+ #include "adt.h"
+ #include "dart.h"
++#include "exception.h"
+ #include "firmware.h"
+ #include "isp.h"
+ #include "pmgr.h"
+@@ -42,6 +43,7 @@ u64 isp_iova_base(void)
+     switch (chip_id) {
+         case 0x6020 ... 0x6fff:
+         case 0x8122:
++        case 0x8132:
+             return 0x10000000000;
+         default:
+             return 0;
+@@ -50,6 +52,12 @@ u64 isp_iova_base(void)
  
  int isp_init(void)
  {
@@ -25593,6 +26570,149 @@ index f11b80b..d720ea1 100644
      int err = 0;
  
      const char *isp_path = "/arm-io/isp";
+@@ -67,18 +75,38 @@ int isp_init(void)
+     if (node < 0)
+         return 0;
+ 
+-    if (pmgr_adt_power_enable(isp_path) < 0)
++    bool is_m4 = (chip_id == T8132 || chip_id == T6040 || chip_id == T6041);
++
++    if (pmgr_adt_power_enable(isp_path) < 0) {
++        if (is_m4) {
++            printf("isp: M4 pmgr_adt_power_enable failed (non-fatal)\n");
++            return 0;
++        }
+         return -1;
++    }
+ 
+-    u64 isp_base;
+-    u64 pmgr_base;
++    u64 isp_base = 0;
++    u64 pmgr_base = 0;
++    u64 pmgr_size = 0;
+     err = adt_get_reg(adt, adt_isp_path, "reg", 0, &isp_base, NULL);
+-    if (err)
++    if (err) {
++        if (is_m4) {
++            printf("isp: M4 missing reg[0] (non-fatal)\n");
++            pmgr_adt_power_disable(isp_path);
++            return 0;
++        }
+         return err;
++    }
+ 
+-    err = adt_get_reg(adt, adt_isp_path, "reg", 1, &pmgr_base, NULL);
+-    if (err)
++    err = adt_get_reg(adt, adt_isp_path, "reg", 1, &pmgr_base, &pmgr_size);
++    if (err) {
++        if (is_m4) {
++            printf("isp: M4 missing reg[1] (non-fatal)\n");
++            pmgr_adt_power_disable(isp_path);
++            return 0;
++        }
+         return err;
++    }
+ 
+     u32 pmgr_off;
+     switch (chip_id) {
+@@ -92,6 +120,9 @@ int isp_init(void)
+             break;
+         case T6020 ... T6022:
+         case T6030:
++        case T8132:
++        case T6040:
++        case T6041:
+             pmgr_off = ISP_PMGR_T6020;
+             break;
+         case T6031 ... T6034:
+@@ -102,17 +133,40 @@ int isp_init(void)
+             return -1;
+     }
+ 
++    if (is_m4 && pmgr_size && (u64)pmgr_off + 4ULL > pmgr_size) {
++        printf("isp: M4 PMGR offset 0x%x outside reg[1] size 0x%lx (non-fatal)\n", pmgr_off,
++               pmgr_size);
++        pmgr_adt_power_disable(isp_path);
++        return 0;
++    }
++
+     err = pmgr_set_mode(pmgr_base + pmgr_off, PMGR_PS_ACTIVE);
+     if (err) {
+         printf("isp: Failed to power on\n");
++        if (is_m4) {
++            pmgr_adt_power_disable(isp_path);
++            return 0;
++        }
+         return err;
+     }
+ 
+-    u32 ver_rev = read32(isp_base + ISP_ASC_VERSION);
+-    printf("isp: Version 0x%x\n", ver_rev);
++    u32 ver_rev = 0;
++    int prev_exc = exc_count;
++    if (is_m4)
++        exc_guard = GUARD_SKIP;
++    ver_rev = read32(isp_base + ISP_ASC_VERSION);
++    if (is_m4)
++        exc_guard = GUARD_OFF;
+ 
+     pmgr_set_mode(pmgr_base + pmgr_off, PMGR_PS_PWRGATE);
+ 
++    if (is_m4 && exc_count != prev_exc) {
++        printf("isp: M4 ISP_ASC_VERSION read faulted (non-fatal)\n");
++        pmgr_adt_power_disable(isp_path);
++        return 0;
++    }
++    printf("isp: Version 0x%x\n", ver_rev);
++
+     /* TODO: confirm versions */
+     switch (ver_rev) {
+         case ISP_VER_T8103:
+@@ -166,17 +220,43 @@ int isp_init(void)
+             }
+             break;
+         default:
++            if (is_m4) {
++                switch (os_firmware.version) {
++                    case V15_0B1 ... (NUM_FW_VERSIONS - 1):
++                    case V_UNKNOWN:
++                        heap_top = 0x1000000;
++                        printf("isp: M4 revision 0x%x (fw=%d); using 16 MiB heap_top\n", ver_rev,
++                               os_firmware.version);
++                        break;
++                    default:
++                        printf("isp: unsupported M4 firmware %d (non-fatal)\n",
++                               os_firmware.version);
++                        pmgr_adt_power_disable(isp_path);
++                        return 0;
++                }
++                break;
++            }
+             printf("isp: unknown revision 0x%x\n", ver_rev);
+             return -1;
+     }
+ 
+     const struct adt_segment_ranges *seg;
+-    u32 segments_len;
++    u32 segments_len = 0;
+ 
+     seg = adt_getprop(adt, isp_node, "segment-ranges", &segments_len);
++    if (!seg || segments_len < 2 * sizeof(*seg)) {
++        printf("isp: missing/short segment-ranges (%u bytes)\n", segments_len);
++        pmgr_adt_power_disable(isp_path);
++        return is_m4 ? 0 : -1;
++    }
+     unsigned int count = segments_len / sizeof(*seg);
+ 
+     heap_iova = seg[count - 1].iova + seg[count - 1].size;
++    if (heap_top <= heap_iova) {
++        printf("isp: segment-ranges end 0x%lx >= heap_top 0x%lx\n", heap_iova, heap_top);
++        pmgr_adt_power_disable(isp_path);
++        return is_m4 ? 0 : -1;
++    }
+     heap_size = heap_top - heap_iova;
+     heap_phys = top_of_memory_alloc(heap_size);
+ 
 diff --git a/src/kboot.h b/src/kboot.h
 index 61deacc..7fc5867 100644
 --- a/src/kboot.h
@@ -25844,6 +26964,360 @@ index 9041632..23d3787 100644
 +
 +    return 0;
 +}
+diff --git a/src/mcc.c b/src/mcc.c
+index c3f8410..4ad564e 100644
+--- a/src/mcc.c
++++ b/src/mcc.c
+@@ -4,8 +4,10 @@
+ #include "adt.h"
+ #include "hv.h"
+ #include "memory.h"
++#include "soc.h"
+ #include "string.h"
+ #include "utils.h"
++#include "xnuboot.h"
+ 
+ static bool mcc_initialized = false;
+ 
+@@ -32,6 +34,7 @@ static bool mcc_initialized = false;
+ #define T8142_DCS_OFFSET 0x1000000
+ 
+ #define PLANE_TZ_MAX_REGS 4
++#define MCC_CARVEOUTS_MAX 64
+ 
+ struct tz_regs {
+     u32 count;
+@@ -160,7 +163,7 @@ struct tz_regs t604x_tz_regs = {
+ #define T6000_DCC_DRAMCFG_FAST    0xffff0000
+ 
+ size_t mcc_carveout_count;
+-struct mcc_carveout mcc_carveouts[PLANE_TZ_MAX_REGS + 1];
++struct mcc_carveout mcc_carveouts[MCC_CARVEOUTS_MAX + 1];
+ 
+ struct mcc_regs {
+     u64 plane_base;
+@@ -233,50 +236,289 @@ int mcc_enable_cache(void)
+     return ret;
+ }
+ 
+-int mcc_unmap_carveouts(void)
++struct mcc_span {
++    u64 start;
++    u64 end;
++};
++
++static bool mcc_spans_overlap(u64 a_start, u64 a_end, u64 b_start, u64 b_end)
+ {
+-    if (!mcc_initialized)
+-        return -1;
++    return a_start < a_end && b_start < b_end && a_start < b_end && a_end > b_start;
++}
+ 
+-    mcc_carveout_count = 0;
+-    memset(mcc_carveouts, 0, sizeof mcc_carveouts);
++static void mcc_record_and_unmap(u64 start, u64 end, const char *label)
++{
++    if (start >= end)
++        return;
++
++    for (size_t i = 0; i < mcc_carveout_count; i++) {
++        u64 cs = mcc_carveouts[i].base;
++        u64 ce = cs + mcc_carveouts[i].size;
++        if (start >= cs && end <= ce)
++            return;
++    }
+ 
+-    // All MCCs and planes should have identical configs
+-    // Note: For unhandled machines, the TZ regions can be found (on m1, m2, m3) by looking at
+-    // region-id-2 and region-id-4 on a booted macos, in the /chosen/carveout-memory-map DT node.
+-    // This can be used along with dumping the mcc reg space to find the correct start/end/enable
+-    // above.
+-    for (u32 i = 0; i < mcc_regs[0].tz->count; i++) {
+-        uint64_t off = mcc_regs[0].tz->stride * i;
+-        uint64_t start = plane_read32(0, 0, mcc_regs[0].tz->start + off);
+-        uint64_t end = plane_read32(0, 0, mcc_regs[0].tz->end + off);
+-        bool enabled = plane_read32(0, 0, mcc_regs[0].tz->enable + off);
+-
+-        if (enabled) {
+-            if (!start || start == end) {
+-                printf("MMU: TZ%d region has bad bounds 0x%lx..0x%lx (iBoot bug?)\n", i, start,
+-                       end);
++    printf("MMU: Unmapping %s region at 0x%lx..0x%lx\n", label, start, end);
++    mmu_rm_mapping(start, end - start);
++    mmu_rm_mapping(start | REGION_RWX_EL0, end - start);
++    mmu_rm_mapping(start | REGION_RW_EL0, end - start);
++    mmu_rm_mapping(start | REGION_RX_EL1, end - start);
++
++    if (mcc_carveout_count < MCC_CARVEOUTS_MAX) {
++        mcc_carveouts[mcc_carveout_count].base = start;
++        mcc_carveouts[mcc_carveout_count].size = end - start;
++        mcc_carveout_count++;
++    }
++}
++
++static void mcc_add_keep(struct mcc_span *keep, size_t *keep_cnt, size_t keep_cap, u64 start,
++                         u64 size)
++{
++    if (!size || *keep_cnt >= keep_cap)
++        return;
++    u64 end = start + size;
++    if (end < start)
++        return;
++    keep[*keep_cnt].start = start;
++    keep[*keep_cnt].end = end;
++    (*keep_cnt)++;
++}
++
++static void mcc_unmap_span_excluding_existing(u64 start, u64 end, size_t existing_count)
++{
++    /* Split [start, end) around any already-unmapped hardware TZ carveouts so
++     * mcc_carveouts[] stays disjoint and existing TZ ranges are never duplicated. */
++    struct mcc_span work[16];
++    size_t work_cnt = 1;
++    work[0].start = start;
++    work[0].end = end;
++
++    for (size_t j = 0; j < existing_count; j++) {
++        u64 cs = mcc_carveouts[j].base;
++        u64 ce = cs + mcc_carveouts[j].size;
++        size_t cur_cnt = work_cnt;
++        for (size_t k = 0; k < cur_cnt; k++) {
++            u64 ws = work[k].start;
++            u64 we = work[k].end;
++            if (!mcc_spans_overlap(ws, we, cs, ce))
+                 continue;
++            if (ws >= cs && we <= ce) {
++                work[k].start = 0;
++                work[k].end = 0;
++            } else if (ws < cs && we > ce) {
++                work[k].end = cs;
++                if (work_cnt < ARRAY_SIZE(work)) {
++                    work[work_cnt].start = ce;
++                    work[work_cnt].end = we;
++                    work_cnt++;
++                }
++            } else if (ws < cs) {
++                work[k].end = cs;
++            } else {
++                work[k].start = ce;
+             }
++        }
++    }
++
++    for (size_t k = 0; k < work_cnt; k++) {
++        if (work[k].start < work[k].end)
++            mcc_record_and_unmap(work[k].start, work[k].end, "ADT carveout");
++    }
++}
++
++/*
++ * Clean-room ADT /chosen/carveout-memory-map TZ/ANS carveout unmap pass.
++ *
++ * Walks 16-byte (u64 base, u64 size) "region-id-*" properties and unmaps any
++ * non-framebuffer, non-AP-RAM, non-SGX-UAT carveouts overlapping mapped DRAM so
++ * speculative prefetches into protected TZ/ANS regions cannot raise unattributable
++ * SErrors during early bring-up on M4 or unknown SoCs.
++ */
++static int mcc_unmap_adt_carveouts(void)
++{
++    if (!adt || !ram_base || !mem_size_actual)
++        return -1;
+ 
+-            start = start << 12;
+-            end = (end + 1) << 12;
+-            start |= ram_base;
+-            end |= ram_base;
+-            printf("MMU: Unmapping TZ%d region at 0x%lx..0x%lx\n", i, start, end);
+-            mmu_rm_mapping(start, end - start);
+-            mmu_rm_mapping(start | REGION_RWX_EL0, end - start);
+-            mmu_rm_mapping(start | REGION_RW_EL0, end - start);
+-            mmu_rm_mapping(start | REGION_RX_EL1, end - start);
+-            mcc_carveouts[mcc_carveout_count].base = start;
+-            mcc_carveouts[mcc_carveout_count].size = end - start;
+-            mcc_carveout_count++;
++    int node = adt_path_offset(adt, "/chosen/carveout-memory-map");
++    if (node < 0)
++        return -1;
++
++    u64 page_size = get_page_size();
++    u64 ram_end = ram_base + mem_size_actual;
++    if (ram_end < ram_base)
++        return -1;
++
++    struct mcc_span keep[24];
++    size_t keep_cnt = 0;
++
++    /* Normal usable AP RAM (corresponds to region-id-24 on M4). */
++    if (cur_boot_args.phys_base && cur_boot_args.mem_size)
++        mcc_add_keep(keep, &keep_cnt, ARRAY_SIZE(keep), cur_boot_args.phys_base,
++                     cur_boot_args.mem_size);
++
++    /* Boot framebuffer (region-id-14): mmu_map_framebuffer() cleans caches on it later. */
++    if (cur_boot_args.video.base && cur_boot_args.video.stride && cur_boot_args.video.height) {
++        u64 fb_size = cur_boot_args.video.stride * cur_boot_args.video.height;
++        mcc_add_keep(keep, &keep_cnt, ARRAY_SIZE(keep), cur_boot_args.video.base, fb_size);
++    }
++
++    int vram_path[8];
++    if (adt_path_offset_trace(adt, "/vram", vram_path) >= 0) {
++        u64 vbase = 0, vsize = 0;
++        if (adt_get_reg(adt, vram_path, "reg", 0, &vbase, &vsize) == 0 && vbase && vsize)
++            mcc_add_keep(keep, &keep_cnt, ARRAY_SIZE(keep), vbase, vsize);
++    }
++
++    /* m1n1 image, ADT, and boot_args must stay mapped. */
++    mcc_add_keep(keep, &keep_cnt, ARRAY_SIZE(keep), (u64)_base, (u64)_end - (u64)_base);
++    mcc_add_keep(keep, &keep_cnt, ARRAY_SIZE(keep), (u64)adt, adt_get_size());
++    if (boot_args_addr)
++        mcc_add_keep(keep, &keep_cnt, ARRAY_SIZE(keep), boot_args_addr, sizeof(cur_boot_args));
++
++    /* Preserve iBoot /arm-io/sgx GPU UAT & handoff carveouts accessed by EL2 AGX bring-up. */
++    int sgx_node = adt_path_offset(adt, "/arm-io/sgx");
++    if (sgx_node >= 0) {
++        static const struct {
++            const char *base_prop;
++            const char *size_prop;
++        } sgx_props[] = {
++            {"uat-ttbs-base", "uat-ttbs-size"},
++            {"uat-pagetables-base", "uat-pagetables-size"},
++            {"gfx-handoff-base", "gfx-handoff-size"},
++            {"gfx-shared-region-base", "gfx-shared-region-size"},
++            {"gfx-shared-l2-region-base", "gfx-shared-l2-region-size"},
++            {"gpu-region-base", "gpu-region-size"},
++            {"gfx-data-base", "gfx-data-size"},
++            {"gfx-data-shared-ro-base", "gfx-data-shared-ro-size"},
++        };
++        for (size_t i = 0; i < ARRAY_SIZE(sgx_props); i++) {
++            u64 sbase = 0, ssize = 0;
++            if (ADT_GETPROP(adt, sgx_node, sgx_props[i].base_prop, &sbase) < 0 || !sbase)
++                continue;
++            if (ADT_GETPROP(adt, sgx_node, sgx_props[i].size_prop, &ssize) < 0 || !ssize)
++                ssize = page_size;
++            mcc_add_keep(keep, &keep_cnt, ARRAY_SIZE(keep), sbase, ssize);
++        }
++    }
++
++    struct mcc_span spans[MCC_CARVEOUTS_MAX];
++    size_t span_cnt = 0;
++
++    ADT_FOREACH_PROPERTY(adt, node, prop) {
++        if (strncmp(prop->name, "region-id-", 10) != 0 || prop->size != 2 * sizeof(u64))
++            continue;
++        /* Never unmap boot framebuffer (region-id-14) or normal AP RAM (region-id-24). */
++        if (strcmp(prop->name, "region-id-14") == 0 || strcmp(prop->name, "region-id-24") == 0)
++            continue;
++
++        u64 base = 0, size = 0;
++        memcpy(&base, prop->value, sizeof(u64));
++        memcpy(&size, prop->value + sizeof(u64), sizeof(u64));
++        if (!size || base + size < base)
++            continue;
++
++        u64 start = base < ram_base ? ram_base : base;
++        u64 end = (base + size) > ram_end ? ram_end : (base + size);
++        if (start >= end)
++            continue;
++
++        start = ALIGN_DOWN(start, page_size);
++        end = ALIGN_UP(end, page_size);
++        if (start < ram_base)
++            start = ram_base;
++        if (end > ram_end)
++            end = ALIGN_DOWN(ram_end, page_size);
++        if (start >= end)
++            continue;
++
++        bool protected_keep = false;
++        for (size_t k = 0; k < keep_cnt; k++) {
++            if (mcc_spans_overlap(start, end, keep[k].start, keep[k].end)) {
++                protected_keep = true;
++                break;
++            }
++        }
++        if (protected_keep)
++            continue;
++
++        /* Insert sorted and coalesce overlapping/adjacent spans to keep page-table ops compact. */
++        size_t pos = 0;
++        while (pos < span_cnt && spans[pos].end < start)
++            pos++;
++
++        if (pos < span_cnt && spans[pos].start <= end) {
++            if (start < spans[pos].start)
++                spans[pos].start = start;
++            if (end > spans[pos].end)
++                spans[pos].end = end;
++            while (pos + 1 < span_cnt && spans[pos + 1].start <= spans[pos].end) {
++                if (spans[pos + 1].end > spans[pos].end)
++                    spans[pos].end = spans[pos + 1].end;
++                memmove(&spans[pos + 1], &spans[pos + 2],
++                        (span_cnt - pos - 2) * sizeof(spans[0]));
++                span_cnt--;
++            }
++        } else if (span_cnt < ARRAY_SIZE(spans)) {
++            memmove(&spans[pos + 1], &spans[pos], (span_cnt - pos) * sizeof(spans[0]));
++            spans[pos].start = start;
++            spans[pos].end = end;
++            span_cnt++;
+         }
+     }
+ 
++    size_t hw_count = mcc_carveout_count;
++    for (size_t i = 0; i < span_cnt; i++)
++        mcc_unmap_span_excluding_existing(spans[i].start, spans[i].end, hw_count);
++
+     return 0;
+ }
+ 
++int mcc_unmap_carveouts(void)
++{
++    mcc_carveout_count = 0;
++    memset(mcc_carveouts, 0, sizeof mcc_carveouts);
++
++    if (mcc_initialized) {
++        // All MCCs and planes should have identical configs
++        // Note: For unhandled machines, the TZ regions can be found (on m1, m2, m3) by looking at
++        // region-id-2 and region-id-4 on a booted macos, in the /chosen/carveout-memory-map DT node.
++        // This can be used along with dumping the mcc reg space to find the correct start/end/enable
++        // above.
++        for (u32 i = 0; i < mcc_regs[0].tz->count; i++) {
++            uint64_t off = mcc_regs[0].tz->stride * i;
++            uint64_t start = plane_read32(0, 0, mcc_regs[0].tz->start + off);
++            uint64_t end = plane_read32(0, 0, mcc_regs[0].tz->end + off);
++            bool enabled = plane_read32(0, 0, mcc_regs[0].tz->enable + off);
++
++            if (enabled) {
++                if (!start || start == end) {
++                    printf("MMU: TZ%d region has bad bounds 0x%lx..0x%lx (iBoot bug?)\n", i, start,
++                           end);
++                    continue;
++                }
++
++                start = start << 12;
++                end = (end + 1) << 12;
++                start |= ram_base;
++                end |= ram_base;
++                char label[8];
++                snprintf(label, sizeof(label), "TZ%u", i);
++                mcc_record_and_unmap(start, end, label);
++            }
++        }
++
++        /* Additional safety pass on M4 family: unmap non-FB/non-AP-RAM TZ/ANS carveouts
++         * from /chosen/carveout-memory-map that may sit outside MCC TZ0..3 windows. */
++        if (chip_id == T8132 || chip_id == T6040 || chip_id == T6041)
++            mcc_unmap_adt_carveouts();
++
++        return 0;
++    }
++
++    /* Fallback when SoC-specific MCC registers are unknown: walk /chosen/carveout-memory-map. */
++    return mcc_unmap_adt_carveouts();
++}
++
+ int mcc_init_t8103(int node, int *path, bool t8112)
+ {
+     printf("MCC: Initializing T8103 MCC...\n");
 diff --git a/src/memory.c b/src/memory.c
 index ed87245..526c925 100644
 --- a/src/memory.c
@@ -26604,10 +28078,21 @@ index 954be56..4486a70 100644
          return chainload_load(chainload_spec, chosen, chosen_cnt);
      }
 diff --git a/src/pcie.c b/src/pcie.c
-index a9e08c0..58aa6bb 100644
+index a9e08c0..8493fe4 100644
 --- a/src/pcie.c
 +++ b/src/pcie.c
-@@ -708,6 +708,17 @@ static int pcie_init_controller(int controller, const char *path)
+@@ -312,6 +312,10 @@ static int pcie_init_controller(int controller, const char *path)
+         fuse_bits = NULL;
+         state->pcie_regs = &regs_t8132;
+         printf("pcie: Initializing t6040 PCIe controller\n");
++    } else if (adt_is_compatible(adt, adt_offset, "apcie,t6041")) {
++        fuse_bits = NULL;
++        state->pcie_regs = &regs_t8132;
++        printf("pcie: Initializing t6041 PCIe controller\n");
+     } else if (adt_is_compatible(adt, adt_offset, "apcie-ge,t6020")) {
+         u32 lane_cfg;
+         fuse_bits = NULL;
+@@ -708,6 +712,17 @@ static int pcie_init_controller(int controller, const char *path)
  
              set32(state->port_base[port] + APCIE_T602X_PORT_RESET, APCIE_PORT_RESET_DIS);
          } else {
@@ -27458,10 +28943,10 @@ index 069d559..f12fb26 100644
      ({                                                                                             \
 diff --git a/tests/Makefile b/tests/Makefile
 new file mode 100644
-index 0000000..badb0e7
+index 0000000..5f1da84
 --- /dev/null
 +++ b/tests/Makefile
-@@ -0,0 +1,75 @@
+@@ -0,0 +1,89 @@
 +# Standalone host C11 unit tests for unified-m1n1-win (PCIe DART, 60 FPS shadow FB, AGX/SPI718)
 +CC ?= clang
 +CFLAGS := -std=c11 -O2 -g -Wall -Wextra -Werror -DHV_WIN_HOST_TEST -I../src/hv
@@ -27507,7 +28992,16 @@ index 0000000..badb0e7
 +FB_TARGET := build/test_hv_win_fb_shadow
 +AGX_TARGET := build/test_hv_win_agx
 +WAVE32_TARGET := build/test_hv_win_wave32
-+TARGETS := $(PCIE_TARGET) $(FB_TARGET) $(AGX_TARGET) $(WAVE32_TARGET)
++M4_CORE_SRCS := \
++	test_hv_win_m4_core.c \
++	../src/hv/hv_win_vgic.c \
++	../src/hv/hv_win_msi.c
++M4_CORE_HDRS := \
++	../src/hv/hv_win.h \
++	../src/hv/hv_win_vgic.h \
++	../src/hv/hv_win_msi.h
++M4_CORE_TARGET := build/test_hv_win_m4_core
++TARGETS := $(PCIE_TARGET) $(FB_TARGET) $(AGX_TARGET) $(WAVE32_TARGET) $(M4_CORE_TARGET)
 +
 +.PHONY: all test clean
 +
@@ -27529,17 +29023,22 @@ index 0000000..badb0e7
 +	@mkdir -p build
 +	$(CC) $(CFLAGS) -o $@ $(WAVE32_SRCS)
 +
++$(M4_CORE_TARGET): $(M4_CORE_SRCS) $(M4_CORE_HDRS)
++	@mkdir -p build
++	$(CC) $(CFLAGS) -o $@ $(M4_CORE_SRCS)
++
 +test: $(TARGETS)
 +	./$(PCIE_TARGET)
 +	./$(FB_TARGET)
 +	./$(AGX_TARGET)
 +	./$(WAVE32_TARGET)
++	./$(M4_CORE_TARGET)
 +
 +clean:
 +	rm -rf build
 diff --git a/tests/test_hv_win_agx.c b/tests/test_hv_win_agx.c
 new file mode 100644
-index 0000000..c4d6cd5
+index 0000000..db7a5ce
 --- /dev/null
 +++ b/tests/test_hv_win_agx.c
 @@ -0,0 +1,511 @@
@@ -27893,19 +29392,19 @@ index 0000000..c4d6cd5
 +    hv_win_msi_reset();
 +
 +    /* Fill 512..703 (192 PCIe MSI) and 704..713 (10 slots).
-+     * Reserved platform slots: 714 (AGX0), 715 (CAM0), 716 (GED0), 718 (GFX-ASC),
-+     * 719 (AVD0), 720 (AVE0), 721 (AJP0), 722 (ANE0).
-+     * Even BEFORE gfx-asc/MED0/ANE0 register explicitly, dynamic allocations MUST skip 718..722! */
++     * Reserved platform slots: 714 (AGX0), 715 (CAM0), 716 (GED0), 717 (VUART0),
++     * 718 (GFX-ASC), 719 (AVD0), 720 (AVE0), 721 (AJP0), 722 (ANE0), 723 (AINP),
++     * 725 (SMC0). Dynamic allocations MUST skip all reserved slots! */
 +    u32 base = 0;
 +    CHECK(hv_win_msi_map_range(2000u, 192u, "pcie", &base) == 0 && base == 512u);
 +    CHECK(hv_win_msi_map_range(2200u, 10u, "plat10", &base) == 0 && base == 704u);
 +
-+    /* 2-slot request cannot fit at 717 because 718..722 are reserved -> lands at 723 */
-+    CHECK(hv_win_msi_map_range(2220u, 2u, "skip-714-716-718-722", &base) == 0 && base == 723u);
++    /* 2-slot request skips 714..723, skips 1-slot gap at 724, skips 725 -> lands at 726 */
++    CHECK(hv_win_msi_map_range(2220u, 2u, "skip-reserved-714-725", &base) == 0 && base == 726u);
 +
-+    /* 1-slot request gets 717, then next 1-slot request skips 718..722 & 723..724 -> lands at 725 */
-+    CHECK(hv_win_msi_map_irq(2230u, "slot-717", &base) == 0 && base == 717u);
-+    CHECK(hv_win_msi_map_irq(2231u, "after-722", &base) == 0 && base == 725u);
++    /* 1-slot request takes remaining free slot 724, next skips 725..727 -> lands at 728 */
++    CHECK(hv_win_msi_map_irq(2230u, "slot-724", &base) == 0 && base == 724u);
++    CHECK(hv_win_msi_map_irq(2231u, "after-727", &base) == 0 && base == 728u);
 +
 +    /* GFX-ASC + MED0 (719..721) + ANE0 (722) platform registrations succeed with zero collision */
 +    CHECK(hv_win_msi_map_platform_irq(HV_WIN_T8112_GFX_ASC_AIC_IRQ, HV_WIN_PLAT_GFX_ASC_SPI,
@@ -28320,6 +29819,367 @@ index 0000000..12c09fe
 +    test_ultrawide_5k_fallback();
 +
 +    printf("test_hv_win_fb_shadow: %d passed, %d failed\n", g_pass, g_fail);
++    return g_fail ? 1 : 0;
++}
+diff --git a/tests/test_hv_win_m4_core.c b/tests/test_hv_win_m4_core.c
+new file mode 100644
+index 0000000..2940fbd
+--- /dev/null
++++ b/tests/test_hv_win_m4_core.c
+@@ -0,0 +1,355 @@
++/* SPDX-License-Identifier: GPL-2.0-or-later OR MIT */
++
++#include <stdio.h>
++#include <stdlib.h>
++#include <string.h>
++
++#include "hv_win.h"
++#include "hv_win_msi.h"
++#include "hv_win_vgic.h"
++
++/* Satisfy extern bool hv_win_standalone declared in hv_win.h for host tests. */
++bool hv_win_standalone = false;
++
++static int g_pass;
++static int g_fail;
++
++#define CHECK(cond)                                                                                \
++    do {                                                                                           \
++        if (cond) {                                                                                \
++            g_pass++;                                                                              \
++        } else {                                                                                   \
++            g_fail++;                                                                              \
++            fprintf(stderr, "FAIL %s:%d: %s\n", __FILE__, __LINE__, #cond);                        \
++        }                                                                                          \
++    } while (0)
++
++/* ============================================================================
++ * Mock EL2 GICv3 Virtual CPU Interface Hardware Backend
++ * ============================================================================ */
++
++struct mock_gic_hw {
++    u32 num_lrs;
++    u64 lrs[MAX_CPUS][HV_WIN_VGIC_MAX_LRS];
++    u64 vmcr[MAX_CPUS];
++    u64 hcr[MAX_CPUS];
++    u64 eisr[MAX_CPUS];
++    u64 misr[MAX_CPUS];
++    bool vi[MAX_CPUS];
++    bool aic_masked[1024];
++    u32 aic_unmask_calls;
++    u32 aic_mask_calls;
++    int cur_cpu;
++};
++
++static struct mock_gic_hw g_hw;
++
++static u64 mock_read_lr(int cpu, u32 lr)
++{
++    return g_hw.lrs[cpu][lr];
++}
++
++static void mock_write_lr(int cpu, u32 lr, u64 val)
++{
++    g_hw.lrs[cpu][lr] = val;
++    /* Per ARM GICv3 spec, clearing LR.EOI clears ICH_EISR_EL2[lr]. */
++    if ((val & HV_ICH_LR_MAINT_IRQ) == 0ULL)
++        g_hw.eisr[cpu] &= ~(1ULL << lr);
++}
++
++static u32 mock_num_lrs(int cpu)
++{
++    (void)cpu;
++    return g_hw.num_lrs;
++}
++
++static u64 mock_read_vmcr(int cpu)
++{
++    return g_hw.vmcr[cpu];
++}
++
++static void mock_write_vmcr(int cpu, u64 val)
++{
++    g_hw.vmcr[cpu] = val;
++}
++
++static void mock_set_vi(int cpu, bool asserted)
++{
++    g_hw.vi[cpu] = asserted;
++}
++
++static void mock_aic_set_mask(u32 aic_irq, bool masked)
++{
++    if (aic_irq < 1024u)
++        g_hw.aic_masked[aic_irq] = masked;
++    if (masked)
++        g_hw.aic_mask_calls++;
++    else
++        g_hw.aic_unmask_calls++;
++}
++
++static int mock_smp_id(void)
++{
++    return g_hw.cur_cpu;
++}
++
++static u64 mock_smp_get_mpidr(int cpu)
++{
++    return (u64)cpu;
++}
++
++static int mock_smp_get_id(u64 mpidr)
++{
++    return (int)(mpidr & 0xFFULL);
++}
++
++static u64 mock_read_hcr(int cpu)
++{
++    return g_hw.hcr[cpu];
++}
++
++static void mock_write_hcr(int cpu, u64 val)
++{
++    g_hw.hcr[cpu] = val;
++}
++
++static u64 mock_read_eisr(int cpu)
++{
++    return g_hw.eisr[cpu];
++}
++
++static u64 mock_read_misr(int cpu)
++{
++    return g_hw.misr[cpu];
++}
++
++static const struct hv_win_vgic_ops g_mock_ops = {
++    .read_lr = mock_read_lr,
++    .write_lr = mock_write_lr,
++    .num_lrs = mock_num_lrs,
++    .read_vmcr = mock_read_vmcr,
++    .write_vmcr = mock_write_vmcr,
++    .set_vi = mock_set_vi,
++    .aic_set_mask = mock_aic_set_mask,
++    .smp_id = mock_smp_id,
++    .smp_get_mpidr = mock_smp_get_mpidr,
++    .smp_get_id = mock_smp_get_id,
++    .read_hcr = mock_read_hcr,
++    .write_hcr = mock_write_hcr,
++    .read_eisr = mock_read_eisr,
++    .read_misr = mock_read_misr,
++};
++
++static void reset_mock_hw(u32 num_lrs)
++{
++    memset(&g_hw, 0, sizeof(g_hw));
++    g_hw.num_lrs = num_lrs;
++    for (int c = 0; c < MAX_CPUS; c++) {
++        g_hw.vmcr[c] = (0xFFULL << HV_ICH_VMCR_VPMR_SHIFT);
++        g_hw.hcr[c] = HV_ICH_HCR_EN | HV_ICH_HCR_TC | HV_ICH_HCR_TALL1;
++    }
++    hv_win_vgic_set_ops(&g_mock_ops);
++}
++
++/* ============================================================================
++ * Test 1: M4/M5 "Forgetful CPU" HCR_EL2.TWI & CYC_OVRD Readback Enforcement
++ * ============================================================================ */
++
++static void test_m4_forgetful_cpu_twi_policy(void)
++{
++    const u64 base_hcr = (1ULL << 4) | (1ULL << 3) | (1ULL << 19) | (1ULL << 17);
++
++    /* M4 (T8132/T6040/T6041) and M5 (T8142) MUST unconditionally require TWI=1. */
++    CHECK(hv_win_soc_requires_twi(0x8132u) == true);
++    CHECK(hv_win_soc_requires_twi(0x6040u) == true);
++    CHECK(hv_win_soc_requires_twi(0x6041u) == true);
++    CHECK(hv_win_soc_requires_twi(0x8142u) == true);
++
++    /* M1/M2/M3 do NOT unconditionally force TWI when CYC_OVRD_WFI_MODE(2) is verified sticky. */
++    CHECK(hv_win_soc_requires_twi(0x8103u) == false);
++    CHECK(hv_win_soc_requires_twi(0x8112u) == false);
++    CHECK(hv_win_soc_requires_twi(0x6020u) == false);
++    CHECK(hv_win_soc_requires_twi(0x8122u) == false);
++
++    /* Even if unlocked=true, fault=false, and readback pretends WFI_MODE(2), M4/M5 stays TWI=1! */
++    CHECK(hv_win_cyc_ovrd_is_safe(0x8132u, true, false, HV_WIN_CYC_OVRD_WFI_MODE_2) == false);
++    CHECK(hv_win_cyc_ovrd_is_safe(0x6040u, true, false, HV_WIN_CYC_OVRD_WFI_MODE_2) == false);
++    CHECK(hv_win_cyc_ovrd_is_safe(0x6041u, true, false, HV_WIN_CYC_OVRD_WFI_MODE_2) == false);
++    CHECK(hv_win_cyc_ovrd_is_safe(0x8142u, true, false, HV_WIN_CYC_OVRD_WFI_MODE_2) == false);
++
++    /* RAZ/WI defense: write did NOT fault (probe_faulted=false), but readback is 0 or WFI_MODE!=2. */
++    CHECK(hv_win_cyc_ovrd_is_safe(0x8112u, true, false, 0ULL) == false);
++    CHECK(hv_win_cyc_ovrd_is_safe(0x8112u, true, false, (1ULL << 24)) == false);
++    CHECK(hv_win_cyc_ovrd_is_safe(0x8112u, true, false, (3ULL << 24)) == false);
++    /* Faulted probe or locked sysregs -> unsafe. */
++    CHECK(hv_win_cyc_ovrd_is_safe(0x8112u, true, true, HV_WIN_CYC_OVRD_WFI_MODE_2) == false);
++    CHECK(hv_win_cyc_ovrd_is_safe(0x8112u, false, false, HV_WIN_CYC_OVRD_WFI_MODE_2) == false);
++    /* Unlocked M2 with sticky WFI_MODE(2) readback -> safe! */
++    CHECK(hv_win_cyc_ovrd_is_safe(0x8112u, true, false, HV_WIN_CYC_OVRD_WFI_MODE_2) == true);
++    CHECK(hv_win_cyc_ovrd_is_safe(0x8103u, true, false, HV_WIN_CYC_OVRD_WFI_MODE_2 | 0x30ULL) ==
++          true);
++
++    /* HCR_EL2.TWI bit computation: unconditionally set on M4/M5 even if caller passed safe=true. */
++    CHECK((hv_win_compute_hcr_flags(base_hcr, 0x8132u, true, HV_WIN_HCR_TWI) & HV_WIN_HCR_TWI) !=
++          0ULL);
++    CHECK((hv_win_compute_hcr_flags(base_hcr, 0x6040u, true, HV_WIN_HCR_TWI) & HV_WIN_HCR_TWI) !=
++          0ULL);
++    CHECK((hv_win_compute_hcr_flags(base_hcr, 0x6041u, true, HV_WIN_HCR_TWI) & HV_WIN_HCR_TWI) !=
++          0ULL);
++    CHECK((hv_win_compute_hcr_flags(base_hcr, 0x8142u, true, HV_WIN_HCR_TWI) & HV_WIN_HCR_TWI) !=
++          0ULL);
++    /* Non-M4 with safe=false (e.g. RAZ/WI readback failure) ALSO forces HCR_EL2.TWI=1! */
++    CHECK((hv_win_compute_hcr_flags(base_hcr, 0x8112u, false, HV_WIN_HCR_TWI) & HV_WIN_HCR_TWI) !=
++          0ULL);
++    /* Non-M4 with safe=true keeps HCR_EL2.TWI=0 for zero-trap native WFI_MODE(2). */
++    CHECK((hv_win_compute_hcr_flags(base_hcr, 0x8112u, true, HV_WIN_HCR_TWI) & HV_WIN_HCR_TWI) ==
++          0ULL);
++}
++
++/* ============================================================================
++ * Test 2: T8132 PMGR0/PMGR1/AGX Guards & Port 0 Tether Invariants
++ * ============================================================================ */
++
++static void test_t8132_mmio_guards_and_port0_tether(void)
++{
++    /* T8132 PMGR1 (0x380000000), PMGR0 (0x380700000), and AGX (0x204000000..0x208000000) blocked */
++    CHECK(hv_win_accel_mmio_allowed(0x8132u, 0x380000000ULL, 0x4000ULL) == false);
++    CHECK(hv_win_accel_mmio_allowed(0x8132u, 0x380700000ULL, 0x4000ULL) == false);
++    CHECK(hv_win_accel_mmio_allowed(0x8132u, 0x380734000ULL, 0x4000ULL) == false);
++    CHECK(hv_win_accel_mmio_allowed(0x8132u, 0x204000000ULL, 0x4000ULL) == false);
++    CHECK(hv_win_accel_mmio_allowed(0x8132u, 0x206400000ULL, 0x4000ULL) == false);
++    /* Non-PMGR, non-AGX T8132 accelerator aperture allowed */
++    CHECK(hv_win_accel_mmio_allowed(0x8132u, 0x26A000000ULL, 0x10000ULL) == true);
++
++    /* Port 0 tether protection remains intact in tethered mode */
++    hv_win_standalone = false;
++    CHECK(hv_win_ext_dp_node_allowed("/arm-io/atc-phy0") == false);
++    CHECK(hv_win_ext_dp_node_allowed("/arm-io/usb-drd0") == false);
++    CHECK(hv_win_ext_dp_node_allowed("/arm-io/atc-phy1") == true);
++    CHECK(hv_win_ext_dp_addr_allowed(0x8132u, 0x382280000ULL, 0x4000ULL) == false);
++    CHECK(hv_win_ext_dp_addr_allowed(0x8132u, 0x380700000ULL, 0x4000ULL) == false);
++    CHECK(hv_win_ext_dp_addr_allowed(0x8132u, 0x380000000ULL, 0x4000ULL) == false);
++    CHECK(hv_win_ext_dp_addr_allowed(0x8132u, 0x38A800000ULL, 0x4000ULL) == true);
++}
++
++/* ============================================================================
++ * Test 3: Opt-in Zero-Trap Hardware ICH_LR Direct ICC vGIC Fast-Path
++ * ============================================================================ */
++
++static void test_vgic_direct_icc_fastpath(void)
++{
++    CHECK(HV_WIN_FLAG_VGIC_DIRECT_ICC == 0x02000000ULL);
++    CHECK((HV_WIN_FLAG_VGIC_DIRECT_ICC & HV_WIN_FLAGS_DEFAULT_L4) == 0ULL);
++
++    /* 3a. Default OFF: writing ICC_IGRPEN1=1 keeps trap mode (VENG1=0, TC|TALL1 set). */
++    hv_win_vgic_set_direct_icc(false);
++    reset_mock_hw(8u);
++    CHECK(hv_win_vgic_init_state(4u, 42u) == 0);
++    hv_win_vgic_write_igrpen1(0, 1ULL);
++    CHECK(hv_win_vgic_direct_icc_active(0) == false);
++    CHECK((g_hw.vmcr[0] & HV_ICH_VMCR_VENG1) == 0ULL);
++    CHECK((g_hw.hcr[0] & (HV_ICH_HCR_TC | HV_ICH_HCR_TALL1)) ==
++          (HV_ICH_HCR_TC | HV_ICH_HCR_TALL1));
++
++    /* 3b. Opt-in with < 4 LRs: safely falls back to trap mode! */
++    hv_win_vgic_set_direct_icc(true);
++    reset_mock_hw(3u);
++    CHECK(hv_win_vgic_init_state(4u, 42u) == 0);
++    hv_win_vgic_write_igrpen1(0, 1ULL);
++    CHECK(hv_win_vgic_direct_icc_active(0) == false);
++    CHECK((g_hw.vmcr[0] & HV_ICH_VMCR_VENG1) == 0ULL);
++
++    /* 3c. Opt-in with 4+ LRs (8 LRs): activates cleanly on ICC_IGRPEN1=1! */
++    hv_win_vgic_set_direct_icc(true);
++    reset_mock_hw(4u);
++    CHECK(hv_win_vgic_init_state(4u, 42u) == 0);
++
++    /* Before guest enables ICC_IGRPEN1, Direct ICC stays dormant so early ICC probes trap. */
++    CHECK(hv_win_vgic_direct_icc_active(0) == false);
++
++    /* Guest writes PMR=0xF0, BPR1=2, then enables ICC_IGRPEN1=1. */
++    hv_win_vgic_write_pmr(0, 0xF0ULL);
++    hv_win_vgic_write_bpr1(0, 2ULL);
++    hv_win_vgic_write_igrpen1(0, 1ULL);
++
++    CHECK(hv_win_vgic_direct_icc_active(0) == true);
++    CHECK(g_hw.vi[0] == false);
++    CHECK((g_hw.vmcr[0] & HV_ICH_VMCR_VENG1) != 0ULL);
++    CHECK((g_hw.vmcr[0] & HV_ICH_VMCR_VEOIM) == 0ULL);
++    CHECK(((g_hw.vmcr[0] >> HV_ICH_VMCR_VPMR_SHIFT) & 0xFFULL) == 0xF0ULL);
++    CHECK(((g_hw.vmcr[0] >> HV_ICH_VMCR_VBPR1_SHIFT) & 0x7ULL) == 2ULL);
++    CHECK(g_hw.hcr[0] == HV_ICH_HCR_EN); /* TC and TALL1 cleared, UIE=0 (queues empty) */
++
++    /* Enable SGI 2, Timer PPI 30, and SPI 400 (mapped to physical AIC IRQ 400) in vGIC. */
++    u64 val = (1ULL << 2) | (1ULL << HV_WIN_VGIC_PPI_PTIMER);
++    CHECK(hv_win_vgic_redist_access(NULL, hv_win_vgic_redist_base() + GICR_ISENABLER0, &val, true,
++                                    2));
++    val = (1ULL << (400u % 32u));
++    CHECK(hv_win_vgic_dist_access(NULL, hv_win_vgic_dist_base() + GICD_ISENABLER0 + (400u / 32u) * 4u,
++                                  &val, true, 2));
++
++    /* Register AIC <-> Guest SPI mapping 400 <-> 400 (identity mapping already holds for <512). */
++    CHECK(hv_win_msi_guest_to_aic(400u) == 400u);
++
++    /* Inject SGI 2: Direct ICC should set EOI=0 (zero maintenance IRQ on SGI EOI!). */
++    CHECK(hv_win_vgic_inject_irq(0, 2u, 0x80u, false, true, false, 0) == true);
++    CHECK((g_hw.lrs[0][0] & HV_ICH_LR_VIRTUAL_MASK) == 2u);
++    CHECK((g_hw.lrs[0][0] & HV_ICH_LR_MAINT_IRQ) == 0ULL);
++    CHECK(g_hw.vi[0] == false);
++
++    /* Inject Timer PPI 30: Direct ICC MUST set LR.EOI=1! */
++    CHECK(hv_win_vgic_inject_irq(0, HV_WIN_VGIC_PPI_PTIMER, 0x40u, false, true, false, 0) == true);
++    CHECK((g_hw.lrs[0][1] & HV_ICH_LR_VIRTUAL_MASK) == HV_WIN_VGIC_PPI_PTIMER);
++    CHECK((g_hw.lrs[0][1] & HV_ICH_LR_MAINT_IRQ) != 0ULL);
++
++    /* Deliver physical AIC SPI 400: masks AIC 400 and sets LR.EOI=1 in LR2! */
++    hv_win_vgic_deliver_aic_irq(0, 400u);
++    CHECK(g_hw.aic_masked[400u] == true);
++    CHECK((g_hw.lrs[0][2] & HV_ICH_LR_VIRTUAL_MASK) == 400u);
++    CHECK((g_hw.lrs[0][2] & HV_ICH_LR_MAINT_IRQ) != 0ULL);
++
++    /* Fill LR3 with SGI 3, then overflow SGI 4 into software queue -> ICH_HCR_EL2.UIE arms! */
++    val = (1ULL << 3) | (1ULL << 4);
++    CHECK(hv_win_vgic_redist_access(NULL, hv_win_vgic_redist_base() + GICR_ISENABLER0, &val, true,
++                                    2));
++    CHECK(hv_win_vgic_inject_irq(0, 3u, 0x80u, false, true, false, 0) == true);
++    CHECK(hv_win_vgic_inject_irq(0, 4u, 0x80u, false, true, false, 0) == false); /* all 4 LRs full */
++    hv_win_vgic_queue_irq(0, 4u, HV_WIN_VGIC_Q_SGI);
++    CHECK((g_hw.hcr[0] & HV_ICH_HCR_UIE) != 0ULL);
++
++    /* Simulate guest hardware ICC_IAR1 + ICC_EOIR1 completing SPI 400 in LR2:
++     * HW transitions LR2 State -> Invalid (0b00) and asserts ICH_EISR_EL2 bit 2! */
++    g_hw.lrs[0][2] &= ~(HV_ICH_LR_STATE_PENDING | HV_ICH_LR_STATE_ACTIVE);
++    g_hw.eisr[0] |= (1ULL << 2);
++
++    /* Drain pending: harvests EISR bit 2 -> clears LR2, unmasks AIC 400, injects queued SGI 4,
++     * and clears ICH_HCR_EL2.UIE once queues are empty! */
++    u32 unmask_before = g_hw.aic_unmask_calls;
++    hv_win_vgic_drain_pending(0);
++    CHECK(g_hw.eisr[0] == 0ULL);
++    CHECK(g_hw.aic_masked[400u] == false);
++    CHECK(g_hw.aic_unmask_calls == unmask_before + 1u);
++    CHECK((g_hw.lrs[0][2] & HV_ICH_LR_VIRTUAL_MASK) == 4u);
++    CHECK((g_hw.hcr[0] & HV_ICH_HCR_UIE) == 0ULL);
++
++    /* Simulate guest disabling ICC_IGRPEN1=0: deactivates Direct ICC and restores TC | TALL1! */
++    hv_win_vgic_write_igrpen1(0, 0ULL);
++    CHECK(hv_win_vgic_direct_icc_active(0) == false);
++    CHECK((g_hw.vmcr[0] & HV_ICH_VMCR_VENG1) == 0ULL);
++    CHECK((g_hw.hcr[0] & (HV_ICH_HCR_TC | HV_ICH_HCR_TALL1)) ==
++          (HV_ICH_HCR_TC | HV_ICH_HCR_TALL1));
++
++    /* Reset global state cleanly. */
++    hv_win_vgic_set_direct_icc(false);
++    hv_win_vgic_set_ops(NULL);
++}
++
++int main(void)
++{
++    test_m4_forgetful_cpu_twi_policy();
++    test_t8132_mmio_guards_and_port0_tether();
++    test_vgic_direct_icc_fastpath();
++
++    printf("test_hv_win_m4_core: %d passed, %d failed\n", g_pass, g_fail);
 +    return g_fail ? 1 : 0;
 +}
 diff --git a/tests/test_hv_win_pcie_dart.c b/tests/test_hv_win_pcie_dart.c
@@ -28946,10 +30806,10 @@ index 0000000..214407e
 +}
 diff --git a/tests/test_hv_win_wave32.c b/tests/test_hv_win_wave32.c
 new file mode 100644
-index 0000000..e76e93b
+index 0000000..4ead488
 --- /dev/null
 +++ b/tests/test_hv_win_wave32.c
-@@ -0,0 +1,708 @@
+@@ -0,0 +1,960 @@
 +/* SPDX-License-Identifier: GPL-2.0-or-later OR MIT */
 +/*
 + * Wave 32 EL2 Host Unit Tests:
@@ -29362,7 +31222,7 @@ index 0000000..e76e93b
 +    CHECK(hv_win_cppc_mmio_access(cpu4 + HV_WIN_CPPC_REG_NOMINAL_PERF, &v, false, 2) &&
 +          v == 2424ULL);
 +    CHECK(hv_win_cppc_mmio_access(cpu4 + HV_WIN_CPPC_REG_LOWEST_PERF, &v, false, 2) &&
-+          v == 600ULL);
++          v == 660ULL);
 +    CHECK(hv_win_cppc_mmio_access(cpu4 + HV_WIN_CPPC_REG_CURRENT_PERF, &v, false, 2) &&
 +          v == 3324ULL);
 +
@@ -29647,12 +31507,264 @@ index 0000000..e76e93b
 +    CHECK(hv_win_accel_mmio_allowed(0x6041u, 0x288000000ULL, 0x4000ULL) == false);    /* T6041 AGX */
 +}
 +
++/* ============================================================================
++ * M4 Family (T8132 / T6040 / T6041) CPPC, MSI Reservations & Camera Remap Tests
++ * ============================================================================ */
++struct cppc_m4_mock_env {
++    u32 pstate[3];
++    u32 last_chip_id;
++    u32 writes;
++};
++
++static struct cppc_m4_mock_env g_m4_cm;
++
++static bool m4_read_pstate(u64 base, u32 *out)
++{
++    for (u32 cl = 0u; cl < 3u; cl++) {
++        if (base == (HV_WIN_CPPC_CLUSTER_BASE_DEFAULT + ((u64)cl << 24))) {
++            *out = g_m4_cm.pstate[cl];
++            return true;
++        }
++    }
++    return false;
++}
++
++static bool m4_write_pstate(u64 base, u32 chip_id, u32 pstate)
++{
++    g_m4_cm.last_chip_id = chip_id;
++    g_m4_cm.writes++;
++    for (u32 cl = 0u; cl < 3u; cl++) {
++        if (base == (HV_WIN_CPPC_CLUSTER_BASE_DEFAULT + ((u64)cl << 24))) {
++            u32 max_p = (cl == 0u) ? 10u : 17u;
++            CHECK(pstate >= 1u && pstate <= max_p);
++            CHECK((pstate & HV_WIN_CPPC_CLUSTER_PSTATE_DESIRED1) == pstate);
++            g_m4_cm.pstate[cl] = pstate;
++            return true;
++        }
++    }
++    return false;
++}
++
++static u64 m4_read_cntpct(void) { return 24000000ULL; }
++static u64 m4_read_cntfrq(void) { return 24000000ULL; }
++static bool m4_is_standby(void) { return false; }
++
++static const struct hv_win_cppc_ops g_m4_cm_ops = {
++    .read_cntpct = m4_read_cntpct,
++    .read_cntfrq = m4_read_cntfrq,
++    .read_cluster_pstate = m4_read_pstate,
++    .write_cluster_pstate = m4_write_pstate,
++    .is_standby = m4_is_standby,
++};
++
++static void test_cppc_m4_family_opp_and_lowest_mhz(void)
++{
++    /* 1. Verify T8112 (660 P / 600 E) & T6020..T6022 (702 P / 600 E) lowest_mhz DSDT parity */
++    struct hv_win_cppc_cpu_cfg t6020_cpus[8];
++    for (u32 i = 0u; i < 8u; i++) {
++        memset(&t6020_cpus[i], 0, sizeof(t6020_cpus[i]));
++        t6020_cpus[i].cpu_id = i;
++        t6020_cpus[i].cluster_id = (i < 4u) ? 0u : 1u;
++        t6020_cpus[i].cluster_type = (i < 4u) ? 'E' : 'P';
++    }
++    hv_win_cppc_set_ops(&g_m4_cm_ops);
++    memset(&g_m4_cm, 0, sizeof(g_m4_cm));
++    g_m4_cm.pstate[0] = 1u;
++    g_m4_cm.pstate[1] = 1u;
++
++    CHECK(hv_win_cppc_init_topology(0x6021u, t6020_cpus, 8u) == 0);
++    CHECK(hv_win_cppc_get_slot(0u)->lowest_perf == 600u);
++    CHECK(hv_win_cppc_get_slot(4u)->lowest_perf == 702u);
++    CHECK(hv_win_cppc_get_slot(4u)->highest_perf == 3504u);
++
++    /* 2. T8132 (M4): 10-core 6E + 4P -> E: 700..2890, P: 700..4408 */
++    struct hv_win_cppc_cpu_cfg t8132_cpus[10];
++    for (u32 i = 0u; i < 10u; i++) {
++        memset(&t8132_cpus[i], 0, sizeof(t8132_cpus[i]));
++        t8132_cpus[i].cpu_id = i;
++        t8132_cpus[i].cluster_id = (i < 6u) ? 0u : 1u;
++        t8132_cpus[i].cluster_type = (i < 6u) ? 'E' : 'P';
++    }
++    memset(&g_m4_cm, 0, sizeof(g_m4_cm));
++    g_m4_cm.pstate[0] = 1u;
++    g_m4_cm.pstate[1] = 1u;
++    CHECK(hv_win_cppc_init_topology(0x8132u, t8132_cpus, 10u) == 0);
++
++    const struct hv_win_cppc_cpu_slot *t8132_e = hv_win_cppc_get_slot(0u);
++    const struct hv_win_cppc_cpu_slot *t8132_p = hv_win_cppc_get_slot(6u);
++    CHECK(t8132_e && t8132_p);
++    CHECK(t8132_e->cluster_base == 0x210E00000ULL);
++    CHECK(t8132_p->cluster_base == 0x211E00000ULL);
++    CHECK(t8132_e->lowest_perf == 700u && t8132_e->lowest_nonlinear_perf == 1320u &&
++          t8132_e->nominal_perf == 2890u && t8132_e->highest_perf == 2890u);
++    CHECK(t8132_p->lowest_perf == 700u && t8132_p->lowest_nonlinear_perf == 1668u &&
++          t8132_p->nominal_perf == 2890u && t8132_p->highest_perf == 4408u);
++    CHECK(hv_win_cppc_pstate_to_mhz(0x8132u, 'E', 1u) == 700u);
++    CHECK(hv_win_cppc_pstate_to_mhz(0x8132u, 'E', 10u) == 2890u);
++    CHECK(hv_win_cppc_pstate_to_mhz(0x8132u, 'P', 1u) == 700u);
++    CHECK(hv_win_cppc_pstate_to_mhz(0x8132u, 'P', 17u) == 4408u);
++    CHECK(hv_win_cppc_mhz_to_pstate(0x8132u, 'P', 4408u) == 17u);
++
++    /* Verify DESIRED_PERF clamping & DESIRED1 write bounds on T8132 */
++    u64 v = 100ULL;
++    CHECK(hv_win_cppc_mmio_access(HV_WIN_CPPC_MMIO_BASE + 6u * HV_WIN_CPPC_CPU_STRIDE +
++                                      HV_WIN_CPPC_REG_DESIRED_PERF,
++                                  &v, true, 2));
++    CHECK(g_m4_cm.pstate[1] == 1u && hv_win_cppc_get_slot(6u)->desired_perf == 700u);
++    v = 9999ULL;
++    CHECK(hv_win_cppc_mmio_access(HV_WIN_CPPC_MMIO_BASE + 6u * HV_WIN_CPPC_CPU_STRIDE +
++                                      HV_WIN_CPPC_REG_DESIRED_PERF,
++                                  &v, true, 2));
++    CHECK(g_m4_cm.pstate[1] == 17u && hv_win_cppc_get_slot(6u)->desired_perf == 4408u);
++
++    /* 3. T6040 & T6041 (M4 Pro / M4 Max): 3 clusters (0x210/211/212E00000), E: 700..2890, P: 700..4512 */
++    static const u32 m4_pro_max_ids[2] = {0x6040u, 0x6041u};
++    for (size_t idx = 0; idx < 2; idx++) {
++        struct hv_win_cppc_cpu_cfg cpus[16];
++        for (u32 i = 0u; i < 16u; i++) {
++            memset(&cpus[i], 0, sizeof(cpus[i]));
++            cpus[i].cpu_id = i;
++            cpus[i].cluster_id = (i < 4u) ? 0u : ((i < 10u) ? 1u : 2u);
++            cpus[i].cluster_type = (i < 4u) ? 'E' : 'P';
++        }
++        memset(&g_m4_cm, 0, sizeof(g_m4_cm));
++        g_m4_cm.pstate[0] = 1u;
++        g_m4_cm.pstate[1] = 1u;
++        g_m4_cm.pstate[2] = 1u;
++        CHECK(hv_win_cppc_init_topology(m4_pro_max_ids[idx], cpus, 16u) == 0);
++
++        const struct hv_win_cppc_cpu_slot *c0 = hv_win_cppc_get_slot(0u);
++        const struct hv_win_cppc_cpu_slot *c1 = hv_win_cppc_get_slot(4u);
++        const struct hv_win_cppc_cpu_slot *c2 = hv_win_cppc_get_slot(10u);
++        CHECK(c0 && c1 && c2);
++        CHECK(c0->cluster_base == 0x210E00000ULL);
++        CHECK(c1->cluster_base == 0x211E00000ULL);
++        CHECK(c2->cluster_base == 0x212E00000ULL);
++        CHECK(c0->lowest_perf == 700u && c0->nominal_perf == 2890u && c0->highest_perf == 2890u);
++        CHECK(c1->lowest_perf == 700u && c1->lowest_nonlinear_perf == 1668u &&
++              c1->nominal_perf == 2890u && c1->highest_perf == 4512u);
++        CHECK(c2->lowest_perf == 700u && c2->highest_perf == 4512u);
++
++        v = 4512ULL;
++        CHECK(hv_win_cppc_mmio_access(HV_WIN_CPPC_MMIO_BASE + 10u * HV_WIN_CPPC_CPU_STRIDE +
++                                          HV_WIN_CPPC_REG_DESIRED_PERF,
++                                      &v, true, 2));
++        CHECK(g_m4_cm.pstate[2] == 17u);
++    }
++
++    hv_win_cppc_set_ops(NULL);
++    hv_win_cppc_reset();
++}
++
++static void test_msi_m4_platform_spi_reservations_and_high_aic3(void)
++{
++    CHECK(HV_WIN_PLAT_VUART0_SPI == 717u);
++    CHECK(HV_WIN_PLAT_AINP_SPI == 723u);
++    CHECK(HV_WIN_PLAT_SMC0_SPI == 725u);
++    CHECK(HV_WIN_ANS_SPI_BASE == 712u);
++    CHECK(HV_WIN_UART_SPI_BASE == 713u);
++
++    /* 1. Verify 714..723 and 725 (incl. 717 VUART0, 723 AINP, 725 SMC0) are strictly reserved */
++    hv_win_msi_reset();
++    u32 base = 0u;
++    CHECK(hv_win_msi_map_range(2000u, 192u, "pcie", &base) == 0 && base == 512u);
++    CHECK(hv_win_msi_map_range(2200u, 10u, "plat10", &base) == 0 && base == 704u);
++
++    /* Next 1-slot dynamic allocation must skip 714..723 (incl. 717 & 723) -> lands on 724 */
++    CHECK(hv_win_msi_map_irq(2220u, "slot-724", &base) == 0 && base == 724u);
++    /* Next 1-slot dynamic allocation must skip 725 (SMC0) -> lands on 726 */
++    CHECK(hv_win_msi_map_irq(2221u, "after-725", &base) == 0 && base == 726u);
++
++    /* 2. Verify unmapped >= 1020 and virtual SPIs 716/717 never leak across GICv3 boundary */
++    hv_win_msi_reset();
++    CHECK(hv_win_msi_aic_to_guest(1020u) == 0u);
++    CHECK(hv_win_msi_aic_to_guest(1046u) == 0u);
++    CHECK(hv_win_msi_aic_to_guest(1047u) == 0u);
++    CHECK(hv_win_msi_aic_to_guest(2583u) == 0u);
++    CHECK(hv_win_msi_guest_to_aic(1020u) == 0u);
++    CHECK(hv_win_msi_aic_to_guest(HV_WIN_PLAT_GED0_SPI) == 0u);
++    CHECK(hv_win_msi_guest_to_aic(HV_WIN_PLAT_GED0_SPI) == 0u);
++    CHECK(hv_win_msi_aic_to_guest(HV_WIN_PLAT_VUART0_SPI) == 0u);
++    CHECK(hv_win_msi_guest_to_aic(HV_WIN_PLAT_VUART0_SPI) == 0u);
++
++    /* 3. Verify Pass-2 boot peripheral remapping (>= 1020 and [512..703] collisions) */
++    u32 gspi = 0u;
++    CHECK(hv_win_msi_remap_boot_irq(2583u, HV_WIN_ANS_SPI_BASE, "ans", &gspi) == 1 &&
++          gspi == 712u);
++    CHECK(hv_win_msi_remap_boot_irq(1046u, HV_WIN_UART_SPI_BASE, "uart0", &gspi) == 1 &&
++          gspi == 713u);
++    CHECK(hv_win_msi_remap_boot_irq(1047u, HV_WIN_PLAT_AINP_SPI, "dockchannel-mtp", &gspi) == 1 &&
++          gspi == 723u);
++    CHECK(hv_win_msi_remap_boot_irq(1025u, HV_WIN_PLAT_SMC0_SPI, "smc", &gspi) == 1 &&
++          gspi == 725u);
++
++    /* Non-colliding <= 1019 IRQs pass 1:1 without consuming dynamic slots */
++    CHECK(hv_win_msi_remap_boot_irq(776u, HV_WIN_PLAT_AINP_SPI, "dockchannel-mtp", &gspi) == 0);
++    CHECK(hv_win_msi_remap_boot_irq(999u, HV_WIN_PLAT_SMC0_SPI, "smc", &gspi) == 0);
++    CHECK(hv_win_msi_aic_to_guest(776u) == 776u);
++    CHECK(hv_win_msi_aic_to_guest(999u) == 999u);
++
++    /* PCIe MSI [512..703] collision forces remap even when IRQ <= 1019 */
++    hv_win_msi_reset();
++    CHECK(hv_win_msi_remap_boot_irq(600u, HV_WIN_PLAT_AINP_SPI, "dockchannel-mtp", &gspi) == 1 &&
++          gspi == 723u);
++    CHECK(hv_win_msi_aic_to_guest(600u) == 723u);
++    CHECK(hv_win_msi_guest_to_aic(723u) == 600u);
++    CHECK(hv_win_msi_guest_to_aic(600u) == 0u);
++
++    hv_win_msi_reset();
++}
++
++static void test_cam_m4_spi715_remap(void)
++{
++    CHECK(HV_WIN_T8132_CAM0_AIC_IRQ == 646u);
++    CHECK(HV_WIN_CAM_M4_PLATFORM_ID == 5u);
++    CHECK(hv_win_cam_default_aic_irq(0x8132u) == 646u);
++    CHECK(hv_win_cam_default_aic_irq(0x6040u) == 646u);
++    CHECK(hv_win_cam_default_aic_irq(0x6041u) == 646u);
++    CHECK(hv_win_cam_default_aic_irq(0x8112u) == 0u);
++
++    CHECK(hv_win_cam_default_platform_id(0x8112u) == 14u);
++    CHECK(hv_win_cam_default_platform_id(0x6021u) == 14u);
++    CHECK(hv_win_cam_default_platform_id(0x8132u) == 5u);
++    CHECK(hv_win_cam_default_platform_id(0x6040u) == 5u);
++    CHECK(hv_win_cam_default_platform_id(0x6041u) == 5u);
++    CHECK(hv_win_cam_default_platform_id(0x8103u) == 0u);
++
++    CHECK(hv_win_cam_default_dart_count(0x8112u) == 3u);
++    CHECK(hv_win_cam_default_dart_count(0x8132u) == 3u);
++    CHECK(hv_win_cam_default_dart_count(0x6040u) == 3u);
++    CHECK(hv_win_cam_default_dart_count(0x6041u) == 3u);
++    CHECK(hv_win_cam_default_dart_count(0x8103u) == 1u);
++
++    CHECK(hv_win_cam_needs_spi_remap(0x8132u, 646u) == true);
++    CHECK(hv_win_cam_needs_spi_remap(0x6040u, 646u) == true);
++    CHECK(hv_win_cam_needs_spi_remap(0x6041u, 646u) == true);
++    CHECK(hv_win_cam_needs_spi_remap(0x8112u, 269u) == false);
++    CHECK(hv_win_cam_needs_spi_remap(0x8132u, 0u) == false);
++
++    CHECK(hv_win_cam_m4_needs_spi_remap(0x8132u, 646u) == true);
++    CHECK(hv_win_cam_m4_needs_spi_remap(0x8132u, 1020u) == true);
++    CHECK(hv_win_cam_m4_needs_spi_remap(0x6041u, 1200u) == true);
++    CHECK(hv_win_cam_m4_needs_spi_remap(0x8112u, 269u) == false);
++
++    hv_win_msi_reset();
++    CHECK(hv_win_msi_map_platform_irq(HV_WIN_T8132_CAM0_AIC_IRQ, HV_WIN_PLAT_CAM0_SPI, "cam0") ==
++          0);
++    CHECK(hv_win_msi_aic_to_guest(646u) == HV_WIN_PLAT_CAM0_SPI);
++    CHECK(hv_win_msi_guest_to_aic(HV_WIN_PLAT_CAM0_SPI) == 646u);
++    hv_win_msi_reset();
++}
++
 +int main(void)
 +{
 +    RUN_TEST(test_sleep_ctrl_hvc_deep_wfi_and_smc_irq502);
 +    RUN_TEST(test_cppc_v3_dynamic_freq_feedback_page);
 +    RUN_TEST(test_camera_hvc_0xC6000036_and_bar36_abi);
 +    RUN_TEST(test_media_ane_flags_spis_and_agx_pmgr1_guard);
++    RUN_TEST(test_cppc_m4_family_opp_and_lowest_mhz);
++    RUN_TEST(test_msi_m4_platform_spi_reservations_and_high_aic3);
++    RUN_TEST(test_cam_m4_spi715_remap);
 +
 +    printf("\nALL %d/%d WAVE 32 EL2 TEST SUITES PASSED (%d assertions verified, 0 failures)\n",
 +           g_tests_passed, g_tests_run, g_assertions);

@@ -66,12 +66,25 @@ extern "C" {
 #define ISP_CISP_COPROC_IRQ_MASK_5    0x01400A14u
 #define ISP_CISP_COPROC_ASC_VERSION   0x01800000u /* Live M2 T8112: 0x000C1090 */
 
-/* CISP MBOX/GPIO/MBOX2 page (APPLE_ISP_BANK_CISP_MBOX: T8112 0x22C4C4000, 0x4000) */
+/* CISP MBOX/GPIO/MBOX2 & Multi-DART physical addresses */
 #define ISP_CISP_MBOX_PHYS_T8112      0x22C4C4000ULL
 #define ISP_CISP_MBOX_BAR0_OFFSET     0x024C4000u /* Offset within untrimmed ADT reg[0] */
+#define ISP_CISP_MBOX_BAR0_OFFSET_M4  0x02920000u /* Offset within untrimmed M4 reg[0] (0x3FF0000) */
+#define ISP_CISP_MBOX_PHYS_T8132      0x482920000ULL
+#define ISP_CISP_MBOX_PHYS_T6040      0x582920000ULL
+#define ISP_CISP_MBOX_PHYS_T6041      0x582920000ULL
 #define ISP_CISP_DART0_PHYS_T8112     0x22C4A8000ULL
 #define ISP_CISP_DART1_PHYS_T8112     0x22C4B4000ULL
 #define ISP_CISP_DART2_PHYS_T8112     0x22C4BC000ULL
+#define ISP_CISP_DART0_PHYS_T8132     0x4828C0000ULL
+#define ISP_CISP_DART1_PHYS_T8132     0x4828E0000ULL
+#define ISP_CISP_DART2_PHYS_T8132     0x482900000ULL
+#define ISP_CISP_DART0_PHYS_T6041     0x5828C0000ULL
+#define ISP_CISP_DART1_PHYS_T6041     0x5828E0000ULL
+#define ISP_CISP_DART2_PHYS_T6041     0x582900000ULL
+#define ISP_CISP_AUX_PMGR_PHYS_T8132  0x380700000ULL
+#define ISP_CISP_AUX_PMGR_PHYS_T6041  0x502280000ULL
+#define ISP_CISP_PLATFORM_ID_T6041    5u /* Live Mac16,5 IODT isp0 sensor-type = 0x05 */
 
 #define ISP_CISP_MBOX_OFF             0x0000u
 #define ISP_CISP_MBOX_IRQ_INTERRUPT   (ISP_CISP_MBOX_OFF + 0x00u)
@@ -114,6 +127,8 @@ extern "C" {
 #define ISP_CISP_PMGR_T8112_RMX1      0x0358u /* Parent of ps_isp_sys (never powered off) */
 #define ISP_CISP_PMGR_T8112_ISP_SYS   0x0438u /* Primary domain (powers ISP + isp_dart0..2) */
 #define ISP_CISP_PMGR_SUBDOMAIN_COUNT 13u
+#define ISP_CISP_PMGR_M4_SYS          0x4000u /* M4 aux_pmgr [0x4000..0x402C) primary ISP domain */
+#define ISP_CISP_PMGR_M4_SUBDOMAIN_COUNT 6u   /* M4 ISP sub-domains (0x4000..0x4028 inside 0x402C) */
 
 /* Surface sizes & limits */
 #define ISP_CISP_IPC_SURF_SIZE        0x0001C000u
@@ -628,6 +643,13 @@ apple_isp_status_t apple_isp_mdart_walk(const apple_isp_mdart_t *mdart,
 
 typedef struct apple_isp_cisp_hw {
     apple_isp_soc_id_t soc_id;
+    uint64_t           isp_base;
+    uint64_t           aux_pmgr_base;
+    uint64_t           dart0_base;
+    uint64_t           dart1_base;
+    uint64_t           dart2_base;
+    uint32_t           pmgr_sys_off;
+    uint32_t           pmgr_ver_off;
     uint64_t           pmu_base;
     uint32_t           dsid_count;
     uint64_t           dsid_clr_base0;
@@ -809,6 +831,24 @@ typedef struct apple_isp_cisp {
 
 /* Hardware tables & helpers */
 const apple_isp_cisp_hw_t *apple_isp_cisp_get_hw(apple_isp_soc_id_t soc_id);
+
+/* Pure-C BAR classifier shared between KMDF driver and host unit tests */
+#define ISP_CISP_BAR_MAP_MAX 8u
+
+typedef struct apple_isp_bar_map_result {
+    int32_t  bank_bar_idx[7];     /* BAR index for each APPLE_ISP_BANK_* (-1 if unmapped) */
+    uint32_t mbox_bar_offset;     /* Non-zero if MBOX is sub-allocated inside ISP BAR0 */
+    uint32_t dart_mask;           /* APPLE_ISP_MDART_MASK_* bitmask */
+    bool     has_pmgr;
+    bool     has_mbox;
+    uint64_t isp_base;
+    uint64_t dart0_base;
+    uint32_t dart0_size;
+} apple_isp_bar_map_result_t;
+
+void apple_isp_cisp_classify_bars(const apple_isp_mmio_desc_t *bars,
+                                  uint32_t bar_count,
+                                  apple_isp_bar_map_result_t *out);
 bool apple_isp_cisp_get_j413_preset(uint32_t width, uint32_t height,
                                     apple_isp_cisp_preset_t *out_preset);
 bool apple_isp_el2_cam_info_valid(const apple_isp_el2_cam_info_t *info);

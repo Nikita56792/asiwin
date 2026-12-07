@@ -1,6 +1,7 @@
 /** @file
-  AsiWinAgxWddmCore.c: Freestanding C11 implementation of the Phase-2 Apple M2
-  (T8112 / G14G) UEFI/ACPI AGX0 (APG28112) + 1 GiB AGBP Backing Pool contract.
+  AsiWinAgxWddmCore.c: Freestanding C11 implementation of the Phase-2 Apple
+  Silicon (T8112/G14G, T8132/G16G, T6040/G16S, T6041/G16X) UEFI/ACPI AGX0
+  (APG28112 / APG28132 / APG26040 / APG26041) + 1 GiB AGBP Backing Pool contract.
 
   Zero heap allocations, zero libc calls, zero EDK2 header dependencies.
 
@@ -12,6 +13,93 @@
 /* ACPI QWordMemory TypeSpecificFlags (ACPI 6.5 Table 6.45 / 19.6.109) */
 #define ASI_ACPI_MEM_NONCACHEABLE_RW  0x01U /* NonCacheable, ReadWrite -> CM flags 0x00 */
 #define ASI_ACPI_MEM_CACHEABLE_RW     0x03U /* Cacheable, ReadWrite    -> CM flags 0x20 */
+
+static const asi_agx_soc_desc_t  kAgxSocDescs[] = {
+  {
+    .chip_id                    = ASI_AGX_T8112_CHIP_ID,
+    .gpu_generation             = ASI_AGX_T8112_GPU_GEN,
+    .gpu_variant                = ASI_AGX_T8112_GPU_VARIANT,
+    .strict_t8112_carveout_sizes = 1U,
+    .min_dram_pa                = ASI_AGX_MIN_DRAM_PA,
+    .asc_base                   = ASI_AGX_T8112_ASC_BASE,
+    .asc_size                   = ASI_AGX_T8112_ASC_SIZE,
+    .sgx_base                   = ASI_AGX_T8112_SGX_BASE,
+    .sgx_size                   = ASI_AGX_T8112_SGX_SIZE,
+    .pmgr_base                  = ASI_AGX_T8112_PMGR_BASE,
+    .pmgr_size                  = ASI_AGX_T8112_PMGR_SIZE,
+    .wddm_hid                   = "APG28112",
+    .legacy_hid                 = "APG08112",
+    .oem_table_id               = "T8112AGX",
+    .label                      = "T8112/G14G",
+  },
+  {
+    .chip_id                    = ASI_AGX_T8132_CHIP_ID,
+    .gpu_generation             = ASI_AGX_M4_GPU_GEN,
+    .gpu_variant                = ASI_AGX_T8132_GPU_VARIANT,
+    .strict_t8112_carveout_sizes = 0U,
+    .min_dram_pa                = ASI_AGX_M4_MIN_DRAM_PA,
+    .asc_base                   = ASI_AGX_T8132_ASC_BASE,
+    .asc_size                   = ASI_AGX_M4_ASC_SIZE,
+    .sgx_base                   = ASI_AGX_T8132_SGX_BASE,
+    .sgx_size                   = ASI_AGX_M4_SGX_SIZE,
+    .pmgr_base                  = ASI_AGX_T8132_PMGR_BASE,
+    .pmgr_size                  = ASI_AGX_M4_PMGR_SIZE,
+    .wddm_hid                   = "APG28132",
+    .legacy_hid                 = "APG08132",
+    .oem_table_id               = "T8132AGX",
+    .label                      = "T8132/G16G",
+  },
+  {
+    .chip_id                    = ASI_AGX_T6040_CHIP_ID,
+    .gpu_generation             = ASI_AGX_M4_GPU_GEN,
+    .gpu_variant                = ASI_AGX_T6040_GPU_VARIANT,
+    .strict_t8112_carveout_sizes = 0U,
+    .min_dram_pa                = ASI_AGX_M4_MIN_DRAM_PA,
+    .asc_base                   = ASI_AGX_T6040_ASC_BASE,
+    .asc_size                   = ASI_AGX_M4_ASC_SIZE,
+    .sgx_base                   = ASI_AGX_T6040_SGX_BASE,
+    .sgx_size                   = ASI_AGX_M4_SGX_SIZE,
+    .pmgr_base                  = ASI_AGX_T6040_PMGR_BASE,
+    .pmgr_size                  = ASI_AGX_M4_PMGR_SIZE,
+    .wddm_hid                   = "APG26040",
+    .legacy_hid                 = "APG06040",
+    .oem_table_id               = "T6040AGX",
+    .label                      = "T6040/G16S",
+  },
+  {
+    .chip_id                    = ASI_AGX_T6041_CHIP_ID,
+    .gpu_generation             = ASI_AGX_M4_GPU_GEN,
+    .gpu_variant                = ASI_AGX_T6041_GPU_VARIANT,
+    .strict_t8112_carveout_sizes = 0U,
+    .min_dram_pa                = ASI_AGX_M4_MIN_DRAM_PA,
+    .asc_base                   = ASI_AGX_T6041_ASC_BASE,
+    .asc_size                   = ASI_AGX_M4_ASC_SIZE,
+    .sgx_base                   = ASI_AGX_T6041_SGX_BASE,
+    .sgx_size                   = ASI_AGX_M4_SGX_SIZE,
+    .pmgr_base                  = ASI_AGX_T6041_PMGR_BASE,
+    .pmgr_size                  = ASI_AGX_M4_PMGR_SIZE,
+    .wddm_hid                   = "APG26041",
+    .legacy_hid                 = "APG06041",
+    .oem_table_id               = "T6041AGX",
+    .label                      = "T6041/G16X",
+  },
+};
+
+const asi_agx_soc_desc_t *
+asi_agx_soc_desc_by_chip_id (
+  uint32_t  chip_id
+  )
+{
+  size_t  i;
+
+  for (i = 0U; i < (sizeof (kAgxSocDescs) / sizeof (kAgxSocDescs[0])); i++) {
+    if (kAgxSocDescs[i].chip_id == chip_id) {
+      return &kAgxSocDescs[i];
+    }
+  }
+
+  return NULL;
+}
 
 static void
 agx_memset (
@@ -197,12 +285,19 @@ asi_agx_ranges_overlap (
 }
 
 int
-asi_agx_validate_carveouts (
-  const asi_agx_carveout_desc_t  carveouts[ASI_AGX_CARVEOUT_COUNT]
+asi_agx_validate_carveouts_for_chip (
+  const asi_agx_carveout_desc_t  carveouts[ASI_AGX_CARVEOUT_COUNT],
+  uint32_t                       chip_id
   )
 {
-  uint32_t  i;
-  uint32_t  j;
+  const asi_agx_soc_desc_t  *desc;
+  uint32_t                  i;
+  uint32_t                  j;
+
+  desc = asi_agx_soc_desc_by_chip_id (chip_id);
+  if (desc == NULL) {
+    return ASI_AGX_WDDM_ERR_VARIANT;
+  }
 
   if (carveouts == NULL) {
     return ASI_AGX_WDDM_ERR_ARG;
@@ -213,7 +308,7 @@ asi_agx_validate_carveouts (
 
     agx_memcpy (&c, &carveouts[i], sizeof (c));
     if (!agx_range_valid_16k (c.phys_base, c.map_size) ||
-        (c.phys_base < ASI_AGX_MIN_DRAM_PA))
+        (c.phys_base < desc->min_dram_pa))
     {
       return ASI_AGX_WDDM_ERR_ALIGN;
     }
@@ -223,11 +318,13 @@ asi_agx_validate_carveouts (
     }
   }
 
-  if ((carveouts[ASI_AGX_CARVEOUT_HWDATA_A].map_size != ASI_AGX_T8112_HWDATA_A_MAP_SIZE) ||
-      (carveouts[ASI_AGX_CARVEOUT_HWDATA_B].map_size != ASI_AGX_T8112_HWDATA_B_MAP_SIZE) ||
-      (carveouts[ASI_AGX_CARVEOUT_GLOBALS].map_size != ASI_AGX_T8112_GLOBALS_MAP_SIZE))
-  {
-    return ASI_AGX_WDDM_ERR_SIZE;
+  if (desc->strict_t8112_carveout_sizes != 0U) {
+    if ((carveouts[ASI_AGX_CARVEOUT_HWDATA_A].map_size != ASI_AGX_T8112_HWDATA_A_MAP_SIZE) ||
+        (carveouts[ASI_AGX_CARVEOUT_HWDATA_B].map_size != ASI_AGX_T8112_HWDATA_B_MAP_SIZE) ||
+        (carveouts[ASI_AGX_CARVEOUT_GLOBALS].map_size != ASI_AGX_T8112_GLOBALS_MAP_SIZE))
+    {
+      return ASI_AGX_WDDM_ERR_SIZE;
+    }
   }
 
   for (i = 0U; i < ASI_AGX_CARVEOUT_COUNT; i++) {
@@ -248,16 +345,31 @@ asi_agx_validate_carveouts (
 }
 
 int
-asi_agx_validate_handoff_info (
-  const asi_agx_handoff_info_v1_t  *info
+asi_agx_validate_carveouts (
+  const asi_agx_carveout_desc_t  carveouts[ASI_AGX_CARVEOUT_COUNT]
   )
 {
+  return asi_agx_validate_carveouts_for_chip (carveouts, ASI_AGX_T8112_CHIP_ID);
+}
+
+int
+asi_agx_validate_handoff_info_for_chip (
+  const asi_agx_handoff_info_v1_t  *info,
+  uint32_t                         expected_chip_id
+  )
+{
+  const asi_agx_soc_desc_t   *desc;
   asi_agx_handoff_info_v1_t  copy;
   uint32_t                   recorded_crc;
   int                        rc;
 
   if (info == NULL) {
     return ASI_AGX_WDDM_ERR_ARG;
+  }
+
+  desc = asi_agx_soc_desc_by_chip_id (expected_chip_id);
+  if (desc == NULL) {
+    return ASI_AGX_WDDM_ERR_VARIANT;
   }
 
   agx_memcpy (&copy, info, sizeof (copy));
@@ -276,7 +388,7 @@ asi_agx_validate_handoff_info (
     return ASI_AGX_WDDM_ERR_CRC;
   }
 
-  if (copy.chip_id != ASI_AGX_T8112_CHIP_ID) {
+  if (copy.chip_id != desc->chip_id) {
     return ASI_AGX_WDDM_ERR_VARIANT;
   }
 
@@ -292,12 +404,20 @@ asi_agx_validate_handoff_info (
     return ASI_AGX_WDDM_ERR_ARG;
   }
 
-  rc = asi_agx_validate_carveouts (copy.carveouts);
+  rc = asi_agx_validate_carveouts_for_chip (copy.carveouts, desc->chip_id);
   if (rc != ASI_AGX_WDDM_OK) {
     return rc;
   }
 
   return ASI_AGX_WDDM_OK;
+}
+
+int
+asi_agx_validate_handoff_info (
+  const asi_agx_handoff_info_v1_t  *info
+  )
+{
+  return asi_agx_validate_handoff_info_for_chip (info, ASI_AGX_T8112_CHIP_ID);
 }
 
 static bool
@@ -404,18 +524,25 @@ asi_agx_select_agbp_base (
 }
 
 int
-asi_agx_build_agbp_header_page (
+asi_agx_build_agbp_header_page_for_chip (
   void                  *header_page,
   size_t                header_page_size,
   uint64_t              reservation_base,
   uint64_t              guest_memory_base,
   uint64_t              physical_memory_top,
+  uint32_t              chip_id,
   asi_agbp_v1_header_t  *out_header
   )
 {
-  asi_agbp_v1_header_t  hdr;
-  uint64_t              reservation_end;
-  uint32_t              crc;
+  const asi_agx_soc_desc_t  *desc;
+  asi_agbp_v1_header_t      hdr;
+  uint64_t                  reservation_end;
+  uint32_t                  crc;
+
+  desc = asi_agx_soc_desc_by_chip_id (chip_id);
+  if (desc == NULL) {
+    return ASI_AGX_WDDM_ERR_VARIANT;
+  }
 
   if ((header_page == NULL) || (header_page_size != (size_t)ASI_AGBP_V1_HEADER_SIZE)) {
     return ASI_AGX_WDDM_ERR_ARG;
@@ -454,9 +581,9 @@ asi_agx_build_agbp_header_page (
   hdr.physical_memory_top = physical_memory_top;
   hdr.page_shift          = ASI_AGBP_V1_PAGE_SHIFT;
   hdr.page_count          = ASI_AGBP_V1_PAGE_COUNT;
-  hdr.chip_id             = ASI_AGX_T8112_CHIP_ID;
-  hdr.gpu_generation      = ASI_AGX_T8112_GPU_GEN;
-  hdr.gpu_variant         = ASI_AGX_T8112_GPU_VARIANT;
+  hdr.chip_id             = desc->chip_id;
+  hdr.gpu_generation      = desc->gpu_generation;
+  hdr.gpu_variant         = desc->gpu_variant;
   hdr.reserved0           = 0U;
   hdr.gpu_initdata_base   = 0ULL;
   hdr.gpu_initdata_size   = 0ULL;
@@ -477,6 +604,27 @@ asi_agx_build_agbp_header_page (
   }
 
   return ASI_AGX_WDDM_OK;
+}
+
+int
+asi_agx_build_agbp_header_page (
+  void                  *header_page,
+  size_t                header_page_size,
+  uint64_t              reservation_base,
+  uint64_t              guest_memory_base,
+  uint64_t              physical_memory_top,
+  asi_agbp_v1_header_t  *out_header
+  )
+{
+  return asi_agx_build_agbp_header_page_for_chip (
+           header_page,
+           header_page_size,
+           reservation_base,
+           guest_memory_base,
+           physical_memory_top,
+           ASI_AGX_T8112_CHIP_ID,
+           out_header
+           );
 }
 
 static size_t
@@ -586,39 +734,42 @@ aml_emit_ext_interrupt (
 }
 
 int64_t
-asi_agx_build_wddm_ssdt (
+asi_agx_build_wddm_ssdt_for_chip (
   uint8_t                        *buf,
   size_t                         cap,
-  const asi_agx_wddm_ssdt_cfg_t  *cfg
+  const asi_agx_wddm_ssdt_cfg_t  *cfg,
+  uint32_t                       chip_id
   )
 {
-  /* Exact T8112 Phase-2 _CRS memory order: [0..9] mandatory + optional [10] BootFB */
-  asi_agx_phys_range_t  ranges[11];
-  uint8_t               flags[11];
-  uint32_t              mem_count;
-  uint32_t              i;
-  uint32_t              j;
-  int                   rc;
-  size_t                res_len;
-  size_t                buf_size_enc_len;
-  size_t                crs_buf_payload;
-  size_t                crs_buf_total;
-  size_t                crs_name_total;
-  size_t                dev_payload;
-  size_t                dev_total;
-  size_t                scope_payload;
-  size_t                scope_total;
-  size_t                table_len;
-  size_t                off;
+  /* Exact Phase-2 _CRS memory order: [0..9] mandatory + optional [10] BootFB */
+  const asi_agx_soc_desc_t  *desc;
+  asi_agx_phys_range_t      ranges[11];
+  uint8_t                   flags[11];
+  uint32_t                  mem_count;
+  uint32_t                  i;
+  uint32_t                  j;
+  int                       rc;
+  size_t                    res_len;
+  size_t                    buf_size_enc_len;
+  size_t                    crs_buf_payload;
+  size_t                    crs_buf_total;
+  size_t                    crs_name_total;
+  size_t                    dev_payload;
+  size_t                    dev_total;
+  size_t                    scope_payload;
+  size_t                    scope_total;
+  size_t                    table_len;
+  size_t                    off;
+  uint8_t                   hid_uid_cca[27];
 
   /* Fixed Name/Method AML snippets inside Device (AGX0):
-   *   Name (_HID, "APG28112") -> 08 '_''H''I''D' 0D 'A''P''G''2''8''1''1''2' 00 (15B)
-   *   Name (_UID, Zero)       -> 08 '_''U''I''D' 00                             (6B)
-   *   Name (_CCA, One)        -> 08 '_''C''C''A' 01                             (6B)
+   *   Name (_HID, "APG2xxxx") -> 08 '_''H''I''D' 0D <8-char HID> 00 (15B)
+   *   Name (_UID, Zero)       -> 08 '_''U''I''D' 00                 (6B)
+   *   Name (_CCA, One)        -> 08 '_''C''C''A' 01                 (6B)
    *   Method (_STA, 0, NotSerialized) { Return (0x0F) }
-   *                           -> 14 09 '_''S''T''A' 00 A4 0A 0F                 (10B)
+   *                           -> 14 09 '_''S''T''A' 00 A4 0A 0F     (10B)
    */
-  static const uint8_t  kHidUidCca[27] = {
+  static const uint8_t  kHidUidCcaTmpl[27] = {
     0x08U, '_', 'H', 'I', 'D', 0x0DU, 'A', 'P', 'G', '2', '8', '1', '1', '2', 0x00U,
     0x08U, '_', 'U', 'I', 'D', 0x00U,
     0x08U, '_', 'C', 'C', 'A', 0x01U
@@ -626,6 +777,11 @@ asi_agx_build_wddm_ssdt (
   static const uint8_t  kStaMethod[10] = {
     0x14U, 0x09U, '_', 'S', 'T', 'A', 0x00U, 0xA4U, 0x0AU, 0x0FU
   };
+
+  desc = asi_agx_soc_desc_by_chip_id (chip_id);
+  if (desc == NULL) {
+    return ASI_AGX_WDDM_ERR_VARIANT;
+  }
 
   if ((buf == NULL) || (cfg == NULL)) {
     return ASI_AGX_WDDM_ERR_ARG;
@@ -637,18 +793,21 @@ asi_agx_build_wddm_ssdt (
     return ASI_AGX_WDDM_ERR_ARG;
   }
 
-  rc = asi_agx_validate_carveouts (cfg->carveouts);
+  rc = asi_agx_validate_carveouts_for_chip (cfg->carveouts, desc->chip_id);
   if (rc != ASI_AGX_WDDM_OK) {
     return rc;
   }
 
+  agx_memcpy (hid_uid_cca, kHidUidCcaTmpl, sizeof (hid_uid_cca));
+  agx_memcpy (hid_uid_cca + 6U, desc->wddm_hid, 8U);
+
   /* [0] ASC, [1] SGX */
-  ranges[0].base   = ASI_AGX_T8112_ASC_BASE;
-  ranges[0].length = ASI_AGX_T8112_ASC_SIZE;
+  ranges[0].base   = desc->asc_base;
+  ranges[0].length = desc->asc_size;
   flags[0]         = ASI_ACPI_MEM_NONCACHEABLE_RW;
 
-  ranges[1].base   = ASI_AGX_T8112_SGX_BASE;
-  ranges[1].length = ASI_AGX_T8112_SGX_SIZE;
+  ranges[1].base   = desc->sgx_base;
+  ranges[1].length = desc->sgx_size;
   flags[1]         = ASI_ACPI_MEM_NONCACHEABLE_RW;
 
   /* [2..7] EL2 GPU DRAM carveouts: TTBS, Pagetables, Handoff, HwDataA, HwDataB, Globals */
@@ -658,9 +817,9 @@ asi_agx_build_wddm_ssdt (
     flags[2U + i]         = ASI_ACPI_MEM_NONCACHEABLE_RW;
   }
 
-  /* [8] External PMGR page (0x23b700000 + 0x4000; ps_gfx @ +0x430) */
-  ranges[8].base   = ASI_AGX_T8112_PMGR_BASE;
-  ranges[8].length = ASI_AGX_T8112_PMGR_SIZE;
+  /* [8] External PMGR page */
+  ranges[8].base   = desc->pmgr_base;
+  ranges[8].length = desc->pmgr_size;
   flags[8]         = ASI_ACPI_MEM_NONCACHEABLE_RW;
 
   /* [9] AGBP 1 GiB + 16 KiB backing pool (MUST be Cacheable -> CM flags == 0x20!) */
@@ -710,11 +869,11 @@ asi_agx_build_wddm_ssdt (
   crs_buf_total    = 1U + aml_pkglen_bytes (crs_buf_payload) + crs_buf_payload; /* 0x11 BufferOp */
   crs_name_total   = 5U + crs_buf_total;                                        /* 08 "_CRS" + Buffer */
 
-  dev_payload = 4U + sizeof (kHidUidCca) + crs_name_total + sizeof (kStaMethod); /* "AGX0" + body */
-  dev_total   = 2U + aml_pkglen_bytes (dev_payload) + dev_payload;               /* 5B 82 DeviceOp */
+  dev_payload = 4U + sizeof (hid_uid_cca) + crs_name_total + sizeof (kStaMethod); /* "AGX0" + body */
+  dev_total   = 2U + aml_pkglen_bytes (dev_payload) + dev_payload;                /* 5B 82 DeviceOp */
 
-  scope_payload = 5U + dev_total;                                                /* "\_SB_" + Device */
-  scope_total   = 1U + aml_pkglen_bytes (scope_payload) + scope_payload;         /* 10 ScopeOp */
+  scope_payload = 5U + dev_total;                                                 /* "\_SB_" + Device */
+  scope_total   = 1U + aml_pkglen_bytes (scope_payload) + scope_payload;          /* 10 ScopeOp */
 
   table_len = 36U + scope_total;
   if (table_len > cap) {
@@ -732,8 +891,8 @@ asi_agx_build_wddm_ssdt (
   buf[8] = 2U; /* Revision 2 (64-bit integer AML) */
   buf[9] = 0U; /* Checksum filled at end */
   agx_memcpy (buf + 10, "APPLE ", 6U);
-  agx_memcpy (buf + 16, "T8112AGX", 8U);
-  agx_put_le32 (buf + 24, ASI_AGX_T8112_CHIP_ID);
+  agx_memcpy (buf + 16, desc->oem_table_id, 8U);
+  agx_put_le32 (buf + 24, desc->chip_id);
   buf[28] = 'A';
   buf[29] = 'S';
   buf[30] = 'I';
@@ -760,9 +919,9 @@ asi_agx_build_wddm_ssdt (
   buf[off++] = 'X';
   buf[off++] = '0';
 
-  /* Name (_HID, "APG28112"), Name (_UID, 0), Name (_CCA, 1) */
-  agx_memcpy (buf + off, kHidUidCca, sizeof (kHidUidCca));
-  off += sizeof (kHidUidCca);
+  /* Name (_HID, "APG2xxxx"), Name (_UID, 0), Name (_CCA, 1) */
+  agx_memcpy (buf + off, hid_uid_cca, sizeof (hid_uid_cca));
+  off += sizeof (hid_uid_cca);
 
   /* Name (_CRS, ResourceTemplate () { ... }) */
   buf[off++] = 0x08U; /* NameOp */
@@ -806,33 +965,55 @@ asi_agx_build_wddm_ssdt (
   return (int64_t)table_len;
 }
 
-bool
-asi_agx_patch_dsdt_rename_legacy_agx0 (
-  uint8_t  *dsdt,
-  size_t   dsdt_size
+int64_t
+asi_agx_build_wddm_ssdt (
+  uint8_t                        *buf,
+  size_t                         cap,
+  const asi_agx_wddm_ssdt_cfg_t  *cfg
   )
 {
-  static const uint8_t  kLegacyTail[19] = {
-    'A', 'G', 'X', '0',
-    0x08U, '_', 'H', 'I', 'D', 0x0DU,
-    'A', 'P', 'G', '0', '8', '1', '1', '2', 0x00U
-  };
-  static const uint8_t  kReplacementHid[8] = {
+  return asi_agx_build_wddm_ssdt_for_chip (buf, cap, cfg, ASI_AGX_T8112_CHIP_ID);
+}
+
+bool
+asi_agx_patch_dsdt_rename_legacy_agx0_for_chip (
+  uint8_t   *dsdt,
+  size_t    dsdt_size,
+  uint32_t  chip_id
+  )
+{
+  const asi_agx_soc_desc_t  *desc;
+  uint8_t                   legacy_tail[19];
+  static const uint8_t      kReplacementHid[8] = {
     'A', 'P', 'G', '0', 'K', 'M', 'D', '0'
   };
-  uint32_t              table_len;
-  size_t                idx;
+  uint32_t                  table_len;
+  size_t                    idx;
 
-  if ((dsdt == NULL) || (dsdt_size < 36U + 3U + sizeof (kLegacyTail))) {
+  desc = asi_agx_soc_desc_by_chip_id (chip_id);
+  if ((desc == NULL) || (dsdt == NULL) || (dsdt_size < 36U + 3U + sizeof (legacy_tail))) {
     return false;
   }
+
+  legacy_tail[0] = 'A';
+  legacy_tail[1] = 'G';
+  legacy_tail[2] = 'X';
+  legacy_tail[3] = '0';
+  legacy_tail[4] = 0x08U;
+  legacy_tail[5] = '_';
+  legacy_tail[6] = 'H';
+  legacy_tail[7] = 'I';
+  legacy_tail[8] = 'D';
+  legacy_tail[9] = 0x0DU;
+  agx_memcpy (legacy_tail + 10U, desc->legacy_hid, 8U);
+  legacy_tail[18] = 0x00U;
 
   table_len = agx_get_le32 (dsdt + 4);
-  if ((table_len < 36U + 3U + sizeof (kLegacyTail)) || (table_len > dsdt_size)) {
+  if ((table_len < 36U + 3U + sizeof (legacy_tail)) || (table_len > dsdt_size)) {
     return false;
   }
 
-  for (idx = 36U; idx + 3U + sizeof (kLegacyTail) <= (size_t)table_len; idx++) {
+  for (idx = 36U; idx + 3U + sizeof (legacy_tail) <= (size_t)table_len; idx++) {
     size_t  pkg_len_bytes;
     size_t  name_off;
 
@@ -842,12 +1023,12 @@ asi_agx_patch_dsdt_rename_legacy_agx0 (
 
     pkg_len_bytes = (size_t)(dsdt[idx + 2U] >> 6) + 1U;
     name_off      = idx + 2U + pkg_len_bytes;
-    if (name_off + sizeof (kLegacyTail) > (size_t)table_len) {
+    if (name_off + sizeof (legacy_tail) > (size_t)table_len) {
       continue;
     }
 
-    if (agx_memcmp (dsdt + name_off, kLegacyTail, sizeof (kLegacyTail)) == 0) {
-      /* Rename legacy Device (AGX0) -> Device (AGXK) and _HID "APG08112" -> "APG0KMD0".
+    if (agx_memcmp (dsdt + name_off, legacy_tail, sizeof (legacy_tail)) == 0) {
+      /* Rename legacy Device (AGX0) -> Device (AGXK) and _HID "APG0xxxx" -> "APG0KMD0".
        * Combined with clearing ASI_ACPI_AWFL_AGX (_STA == 0x00), legacy KMDOD AGX
        * is completely dormant and cannot conflict with the dynamic WDDM SSDT AGX0. */
       dsdt[name_off + 3U] = 'K';
@@ -859,4 +1040,13 @@ asi_agx_patch_dsdt_rename_legacy_agx0 (
   }
 
   return false;
+}
+
+bool
+asi_agx_patch_dsdt_rename_legacy_agx0 (
+  uint8_t  *dsdt,
+  size_t   dsdt_size
+  )
+{
+  return asi_agx_patch_dsdt_rename_legacy_agx0_for_chip (dsdt, dsdt_size, ASI_AGX_T8112_CHIP_ID);
 }

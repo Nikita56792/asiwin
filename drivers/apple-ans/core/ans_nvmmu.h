@@ -68,11 +68,19 @@ extern "C" {
 #define ANS_NVME_ADMIN_IDENTIFY       0x06u
 #define ANS_NVME_ADMIN_SET_FEATURES   0x09u
 #define ANS_NVME_ADMIN_GET_FEATURES   0x0au
+#define ANS_NVME_ADMIN_FORMAT_NVM     0x80u
+#define ANS_NVME_ADMIN_SANITIZE       0x84u
 
 #define ANS_NVME_CMD_FLUSH            0x00u
 #define ANS_NVME_CMD_WRITE            0x01u
 #define ANS_NVME_CMD_READ             0x02u
+#define ANS_NVME_CMD_WRITE_UNCORR     0x04u
+#define ANS_NVME_CMD_WRITE_ZEROES     0x08u
 #define ANS_NVME_CMD_DSM              0x09u
+
+/* Protected primary user namespace ID (M4 Pro/Max Mac16,5 exposes NN=3; NSID 2..3 are
+ * hidden system/recovery/firmware namespaces that MUST NOT be written or formatted). */
+#define ANS_NVME_USER_NSID            1u
 
 #define ANS_NVME_DSM_AD               (1u << 2) /* Attribute - Deallocate (TRIM) */
 #define ANS_NVME_DSM_MAX_RANGES       256u      /* 256 * 16B = 4096B (single PRP1 page) */
@@ -237,15 +245,16 @@ bool ans_prp_populate_sqe(const ans_prp_list_t *pa_prps,
  * ========================================================================== */
 
 typedef enum ans_nvme_status {
-    ANS_NVME_OK       = 0,
-    ANS_NVME_EMPTY    = 1,
-    ANS_NVME_INVALID  = -1,
-    ANS_NVME_BUSY     = -2,
-    ANS_NVME_TIMEOUT  = -3,
-    ANS_NVME_STATE    = -4,
-    ANS_NVME_FAULT    = -5,
-    ANS_NVME_CRASHED  = -6,
-    ANS_NVME_CMD_ERR  = -7
+    ANS_NVME_OK        = 0,
+    ANS_NVME_EMPTY     = 1,
+    ANS_NVME_INVALID   = -1,
+    ANS_NVME_BUSY      = -2,
+    ANS_NVME_TIMEOUT   = -3,
+    ANS_NVME_STATE     = -4,
+    ANS_NVME_FAULT     = -5,
+    ANS_NVME_CRASHED   = -6,
+    ANS_NVME_CMD_ERR   = -7,
+    ANS_NVME_PROTECTED = -8
 } ans_nvme_status_t;
 
 typedef struct ans_nvme_queue {
@@ -265,6 +274,7 @@ typedef struct ans_ns_info {
     uint64_t blocks;
     uint32_t block_size;
     uint32_t nsid;
+    uint32_t controller_nn; /* IDENTIFY CONTROLLER NN (bytes 516..519; live Mac16,5 = 3) */
     uint32_t max_transfer_bytes;
     uint8_t  mdts;
     bool     write_cache_present;
@@ -285,6 +295,7 @@ typedef struct ans_nvme_stats {
     uint64_t completions;
     uint64_t invalid_cqes;
     uint64_t tcb_stat_nonzero;
+    uint64_t write_guard_blocks; /* Rejected destructive ops targeting NSID != 1 when NN > 1 */
 } ans_nvme_stats_t;
 
 typedef struct ans_nvme_ctrl {
@@ -297,6 +308,9 @@ typedef struct ans_nvme_ctrl {
     uint32_t                 cap_timeout_ms;
     uint32_t                 last_csts;
     uint32_t                 init_intms;
+    uint32_t                 controller_nn;
+    bool                     nsid1_write_guard;
+    bool                     nsid1_write_guard_override;
     bool                     enabled;
     bool                     io_queues_ready;
     bool                     ioq_workaround_applied;
@@ -317,6 +331,19 @@ ans_nvme_status_t ans_nvme_enable(ans_nvme_ctrl_t *ctrl, uint32_t timeout_us);
 ans_nvme_status_t ans_nvme_create_io_queues(ans_nvme_ctrl_t *ctrl, uint32_t timeout_us);
 ans_nvme_status_t ans_nvme_disable(ans_nvme_ctrl_t *ctrl, uint32_t timeout_us);
 ans_nvme_status_t ans_nvme_shutdown(ans_nvme_ctrl_t *ctrl, uint32_t timeout_us);
+
+/* Configure NSID=1 namespace-bound write-latch protection (OpenBoot Issue #1 guard).
+ * When controller_nn > 1 and !allow_override, destructive commands (WRITE, WRITE_ZEROES,
+ * WRITE_UNCORR, DSM, FORMAT_NVM, SANITIZE) targeting NSID != 1 fail closed with
+ * ANS_NVME_PROTECTED before touching SQ/TCB/doorbell. */
+void ans_nvme_configure_nsid_guard(ans_nvme_ctrl_t *ctrl,
+                                   uint32_t controller_nn,
+                                   bool allow_override);
+
+bool ans_nvme_cmd_allowed(const ans_nvme_ctrl_t *ctrl,
+                          uint32_t queue_id,
+                          uint8_t opcode,
+                          uint32_t nsid);
 
 /* Tag allocation, submission, polling & CQ draining */
 bool ans_nvme_alloc_tag(const ans_nvme_ctrl_t *ctrl, uint32_t queue_id, uint32_t *tag_out);

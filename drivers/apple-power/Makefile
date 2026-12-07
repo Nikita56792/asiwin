@@ -6,8 +6,8 @@ CC := clang
 endif
 BUILD ?= build
 
-CORE_HDRS := core/apple_dvfs_pep.h core/apple_smc_core.h core/apple_sleep_core.h core/apple_atc_phy.h core/apple_ucm_pd.h
-CORE_SRCS := core/apple_dvfs_pep.c core/apple_smc_core.c core/apple_sleep_core.c core/apple_atc_phy.c core/apple_ucm_pd.c
+CORE_HDRS := core/apple_dvfs_pep.h core/apple_smc_core.h core/apple_sleep_core.h core/apple_atc_phy.h core/apple_ucm_pd.h core/apple_spmi_ace3.h
+CORE_SRCS := core/apple_dvfs_pep.c core/apple_smc_core.c core/apple_sleep_core.c core/apple_atc_phy.c core/apple_ucm_pd.c core/apple_spmi_ace3.c
 TEST_SRC  := tests/test_apple_power.c
 TEST_BIN  := $(BUILD)/test_apple_power
 

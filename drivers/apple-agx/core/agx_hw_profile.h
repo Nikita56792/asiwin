@@ -4,7 +4,7 @@
  * & Capability Manifest
  *
  * Covers G13G (M1 T8103), G14G/G14S/G14C (M2/Pro/Max T8112/T6020/T6021),
- * G16G (M4 T8132), and G16X (M4 Max T6041).
+ * G16G (M4 T8132), G16S (M4 Pro T6040), and G16X (M4 Max T6041).
  *
  * Freestanding C11 (requires only <stdint.h>, <stdbool.h>, <stddef.h>).
  */
@@ -45,13 +45,14 @@ typedef enum agx_profile_id {
     AGX_PROFILE_G14C_T6021 = 3u,
     AGX_PROFILE_G16G_T8132 = 4u,
     AGX_PROFILE_G16X_T6041 = 5u,
-    AGX_PROFILE_COUNT      = 6u
+    AGX_PROFILE_G16S_T6040 = 6u,
+    AGX_PROFILE_COUNT      = 7u
 } agx_profile_id_t;
 
 typedef enum agx_fw_schema {
     AGX_FW_SCHEMA_V13_5 = 0x1305u, /* G13/G14 macOS 13.5+ / Asahi compatible */
     AGX_FW_SCHEMA_V14_X = 0x1400u, /* G14/G15 macOS 14+ */
-    AGX_FW_SCHEMA_V15_X = 0x1500u  /* G16G/G16X macOS 15+ ascwrap-v6 */
+    AGX_FW_SCHEMA_V15_X = 0x1500u  /* G16G/G16S/G16X macOS 15+ ascwrap-v6 */
 } agx_fw_schema_t;
 
 /* Hardware & WDDM capability flags */

@@ -1,0 +1,2790 @@
+diff --git a/drivers/AppleAgxWddm/AppleAgxWddm.inx b/drivers/AppleAgxWddm/AppleAgxWddm.inx
+index b5d528c..24e4ff4 100644
+--- a/drivers/AppleAgxWddm/AppleAgxWddm.inx
++++ b/drivers/AppleAgxWddm/AppleAgxWddm.inx
+@@ -3461,6 +3461,9 @@ asahi_d3dkmt_icd.json     = 1,,
+ %AppleAgxWddm.DeviceDesc%      = AppleAgxWddm_Device, ACPI\NTAS0024
+ %AppleAgxWddm.T8112DeviceDesc% = AppleAgxWddm_T8112_Device, ACPI\APG28112
+ %AppleAgxWddm.T6031DeviceDesc% = AppleAgxWddm_T6031_Device, ACPI\AURA6031
++%AppleAgxWddm.T8132DeviceDesc% = AppleAgxWddm_T8132_Device, ACPI\APG28132
++%AppleAgxWddm.T6040DeviceDesc% = AppleAgxWddm_T6040_Device, ACPI\APG26040
++%AppleAgxWddm.T6041DeviceDesc% = AppleAgxWddm_T6041_Device, ACPI\APG26041
+ %AppleAgxWddm.T8142DeviceDesc% = AppleAgxWddm_T8142_Device, ACPI\AURA8171
+ %AppleAgxWddm.ProbeDeviceDesc% = AppleAgxWddm_Device, Root\AppleAgxWddm
+ 
+@@ -3513,6 +3516,93 @@ HKR,, HardwareInformation.ChipType, %REG_SZ%, "Apple M3 Max (G15C)"
+ HKR,, HardwareInformation.DacType, %REG_SZ%, "Integrated RAMDAC"
+ HKR,, HardwareInformation.BiosString, %REG_SZ%, "Aurora Mu UEFI"
+ 
++[AppleAgxWddm_T8132_Device.NT]
++FeatureScore = D6
++CopyFiles    = AppleAgxWddm_Driver, AppleAgxWddm_UMD
++AddReg       = AppleAgxWddm_T8132_Settings, AppleAgxWddm_VulkanIcd, AppleAgxWddm_Tunables
++DelReg       = AppleAgxWddm_LegacyHybridSettings, AppleAgxWddm_ObsoletePostPolicy
++
++[AppleAgxWddm_T8132_Device.NT.Services]
++AddService = AppleAgxWddm, 0x00000002, AppleAgxWddm_Service_Inst
++
++[AppleAgxWddm_T8132_Device.NT.HW]
++AddReg = AppleAgxWddm_Security_AddReg
++
++[AppleAgxWddm_T8132_Settings]
++HKR,, AgxwStartMode, %REG_DWORD%, 2
++HKR,, AgxwDiagnosticHardwareProfile, %REG_DWORD%, 3
++HKR,, InstalledDisplayDrivers, %REG_MULTI_SZ%, AuroraD3D11Triton,AuroraD3D11Triton,AuroraD3D11Triton,AuroraD3D12
++HKR,, UserModeDriverName, %REG_MULTI_SZ%, "%13%\AuroraD3D11Triton.dll","%13%\AuroraD3D11Triton.dll","%13%\AuroraD3D11Triton.dll","%13%\AuroraD3D12.dll"
++HKR,, VulkanDriverName, %REG_SZ%, "%13%\asahi_d3dkmt_icd.json"
++HKR,, AgxwSnapshotSlotCache, %REG_DWORD%, 1
++; Apple M4 (T8132 / G16G): safe inherited GOP framebuffer + EL2 0xF4008000
++; backlight fallback when EnableDcpTakeover == 0.
++HKR, Parameters, EnableDcpTakeover, %REG_DWORD%, 0
++HKR, Parameters, EnableBrightnessV1, %REG_DWORD%, 1
++HKR,, AppleDisplayDcpClientMode, %REG_DWORD%, 0
++HKR,, HardwareInformation.AdapterString, %REG_SZ%, "Apple M4 GPU"
++HKR,, HardwareInformation.ChipType, %REG_SZ%, "Apple M4 (G16G)"
++HKR,, HardwareInformation.DacType, %REG_SZ%, "Integrated RAMDAC"
++HKR,, HardwareInformation.BiosString, %REG_SZ%, "m1n1/Mu UEFI"
++
++[AppleAgxWddm_T6040_Device.NT]
++FeatureScore = D6
++CopyFiles    = AppleAgxWddm_Driver, AppleAgxWddm_UMD
++AddReg       = AppleAgxWddm_T6040_Settings, AppleAgxWddm_VulkanIcd, AppleAgxWddm_Tunables
++DelReg       = AppleAgxWddm_LegacyHybridSettings, AppleAgxWddm_ObsoletePostPolicy
++
++[AppleAgxWddm_T6040_Device.NT.Services]
++AddService = AppleAgxWddm, 0x00000002, AppleAgxWddm_Service_Inst
++
++[AppleAgxWddm_T6040_Device.NT.HW]
++AddReg = AppleAgxWddm_Security_AddReg
++
++[AppleAgxWddm_T6040_Settings]
++HKR,, AgxwStartMode, %REG_DWORD%, 2
++HKR,, AgxwDiagnosticHardwareProfile, %REG_DWORD%, 4
++HKR,, InstalledDisplayDrivers, %REG_MULTI_SZ%, AuroraD3D11Triton,AuroraD3D11Triton,AuroraD3D11Triton,AuroraD3D12
++HKR,, UserModeDriverName, %REG_MULTI_SZ%, "%13%\AuroraD3D11Triton.dll","%13%\AuroraD3D11Triton.dll","%13%\AuroraD3D11Triton.dll","%13%\AuroraD3D12.dll"
++HKR,, VulkanDriverName, %REG_SZ%, "%13%\asahi_d3dkmt_icd.json"
++HKR,, AgxwSnapshotSlotCache, %REG_DWORD%, 1
++; Apple M4 Pro (T6040 / G16S): safe inherited GOP framebuffer + EL2 0xF4008000
++; backlight fallback when EnableDcpTakeover == 0.
++HKR, Parameters, EnableDcpTakeover, %REG_DWORD%, 0
++HKR, Parameters, EnableBrightnessV1, %REG_DWORD%, 1
++HKR,, AppleDisplayDcpClientMode, %REG_DWORD%, 0
++HKR,, HardwareInformation.AdapterString, %REG_SZ%, "Apple M4 Pro GPU"
++HKR,, HardwareInformation.ChipType, %REG_SZ%, "Apple M4 Pro (G16S)"
++HKR,, HardwareInformation.DacType, %REG_SZ%, "Integrated RAMDAC"
++HKR,, HardwareInformation.BiosString, %REG_SZ%, "m1n1/Mu UEFI"
++
++[AppleAgxWddm_T6041_Device.NT]
++FeatureScore = D6
++CopyFiles    = AppleAgxWddm_Driver, AppleAgxWddm_UMD
++AddReg       = AppleAgxWddm_T6041_Settings, AppleAgxWddm_VulkanIcd, AppleAgxWddm_Tunables
++DelReg       = AppleAgxWddm_LegacyHybridSettings, AppleAgxWddm_ObsoletePostPolicy
++
++[AppleAgxWddm_T6041_Device.NT.Services]
++AddService = AppleAgxWddm, 0x00000002, AppleAgxWddm_Service_Inst
++
++[AppleAgxWddm_T6041_Device.NT.HW]
++AddReg = AppleAgxWddm_Security_AddReg
++
++[AppleAgxWddm_T6041_Settings]
++HKR,, AgxwStartMode, %REG_DWORD%, 2
++HKR,, AgxwDiagnosticHardwareProfile, %REG_DWORD%, 5
++HKR,, InstalledDisplayDrivers, %REG_MULTI_SZ%, AuroraD3D11Triton,AuroraD3D11Triton,AuroraD3D11Triton,AuroraD3D12
++HKR,, UserModeDriverName, %REG_MULTI_SZ%, "%13%\AuroraD3D11Triton.dll","%13%\AuroraD3D11Triton.dll","%13%\AuroraD3D11Triton.dll","%13%\AuroraD3D12.dll"
++HKR,, VulkanDriverName, %REG_SZ%, "%13%\asahi_d3dkmt_icd.json"
++HKR,, AgxwSnapshotSlotCache, %REG_DWORD%, 1
++; Apple M4 Max (T6041 / G16C): safe inherited GOP framebuffer + EL2 0xF4008000
++; backlight fallback when EnableDcpTakeover == 0.
++HKR, Parameters, EnableDcpTakeover, %REG_DWORD%, 0
++HKR, Parameters, EnableBrightnessV1, %REG_DWORD%, 1
++HKR,, AppleDisplayDcpClientMode, %REG_DWORD%, 0
++HKR,, HardwareInformation.AdapterString, %REG_SZ%, "Apple M4 Max GPU"
++HKR,, HardwareInformation.ChipType, %REG_SZ%, "Apple M4 Max (G16C)"
++HKR,, HardwareInformation.DacType, %REG_SZ%, "Integrated RAMDAC"
++HKR,, HardwareInformation.BiosString, %REG_SZ%, "m1n1/Mu UEFI"
++
+ [AppleAgxWddm_T8142_Device.NT]
+ FeatureScore = D6
+ CopyFiles    = AppleAgxWddm_Driver, AppleAgxWddm_UMD
+@@ -3753,6 +3843,9 @@ DiskName                      = "Aurora Silicon AGX WDDM Installation Disk"
+ AppleAgxWddm.DeviceDesc       = "Apple M2 Pro GPU"
+ AppleAgxWddm.T8112DeviceDesc  = "Apple M2 GPU (G14G)"
+ AppleAgxWddm.T6031DeviceDesc  = "Apple M3 Max display and GPU"
++AppleAgxWddm.T8132DeviceDesc  = "Apple M4 GPU (G16G)"
++AppleAgxWddm.T6040DeviceDesc  = "Apple M4 Pro GPU (G16S)"
++AppleAgxWddm.T6041DeviceDesc  = "Apple M4 Max GPU (G16C)"
+ AppleAgxWddm.T8142DeviceDesc  = "Apple M5 display and GPU"
+ AppleAgxWddm.ProbeDeviceDesc  = "Apple AGX WDDM capability probe (no hardware)"
+ AppleAgxWddm.SVCDESC          = "Apple AGX/DCP Full WDDM Miniport"
+diff --git a/drivers/AppleAgxWddm/core/agxw_agreement.h b/drivers/AppleAgxWddm/core/agxw_agreement.h
+index 0391d55..71f7ea7 100644
+--- a/drivers/AppleAgxWddm/core/agxw_agreement.h
++++ b/drivers/AppleAgxWddm/core/agxw_agreement.h
+@@ -99,6 +99,15 @@ extern const char agxw_package_version_marker[];
+ #define AGXW_AGREE_J516C_CHIP_ID 0x6031u
+ #define AGXW_AGREE_J516C_GPU_GENERATION 15u
+ #define AGXW_AGREE_J516C_GPU_VARIANT 'C'
++#define AGXW_AGREE_G16G_CHIP_ID 0x8132u
++#define AGXW_AGREE_G16G_GPU_GENERATION 16u
++#define AGXW_AGREE_G16G_GPU_VARIANT 'G'
++#define AGXW_AGREE_G16S_CHIP_ID 0x6040u
++#define AGXW_AGREE_G16S_GPU_GENERATION 16u
++#define AGXW_AGREE_G16S_GPU_VARIANT 'S'
++#define AGXW_AGREE_G16C_CHIP_ID 0x6041u
++#define AGXW_AGREE_G16C_GPU_GENERATION 16u
++#define AGXW_AGREE_G16C_GPU_VARIANT 'C'
+ 
+ _Static_assert(AGXW_AGREE_SUBMIT_VERSION == 6u, "agreement: J813 submits are v6");
+ _Static_assert(AGXW_AGREE_V6_FLAGS == 0x12u, "agreement: v6 flags are 0x2|0x10");
+diff --git a/drivers/AppleAgxWddm/core/agxw_agx3_boot.h b/drivers/AppleAgxWddm/core/agxw_agx3_boot.h
+index 99672d7..cd92a5d 100644
+--- a/drivers/AppleAgxWddm/core/agxw_agx3_boot.h
++++ b/drivers/AppleAgxWddm/core/agxw_agx3_boot.h
+@@ -58,6 +58,31 @@ extern "C" {
+ #define AGXW_G15C_PAGETABLES_MIN UINT64_C(0x40000)
+ #define AGXW_G15C_SHARED_L2_MIN UINT64_C(0x4000)
+ 
++/* Live-verified T6041 (Mac16,5, M4 Max, G16C) & M4 family (T8132/T6040/T6041)
++ * register windows and firmware segment sizes from live IODT
++ * (sgx@88000000, gfx-asc@8A600000, pmp@E00000, mcc@2820000).
++ * Note: raw IODT sgx@88000000 len is 0x3758000 (spanning past gfx-asc@8A600000);
++ * the disjoint ACPI/MMIO SGX window is 0x2000000 [0x2_8800_0000, 0x2_8A00_0000),
++ * covering all SGX/Fender/PMGR/AXI2AF registers without colliding with gfx-asc. */
++#define AGXW_G16G_SGX_BASE UINT64_C(0x204000000)
++#define AGXW_G16G_SGX_SIZE UINT64_C(0x2000000)
++#define AGXW_G16G_ASC_BASE UINT64_C(0x206600000)
++#define AGXW_G16G_ASC_SIZE UINT64_C(0x88000)
++#define AGXW_G16G_PMP_PS_REQ_PA UINT64_C(0x23b3d0000)
++#define AGXW_G16C_SGX_BASE UINT64_C(0x288000000)
++#define AGXW_G16C_SGX_SIZE UINT64_C(0x2000000)
++#define AGXW_G16C_SGX_DT_SIZE UINT64_C(0x3758000)
++#define AGXW_G16C_ASC_BASE UINT64_C(0x28a600000)
++#define AGXW_G16C_ASC_SIZE UINT64_C(0x88000)
++#define AGXW_G16C_PMP_PS_REQ_PA UINT64_C(0x5003d0000)
++#define AGXW_G16C_PMP_PS_REQ_SIZE UINT32_C(0x4000)
++#define AGXW_G16C_MCC_BASE UINT64_C(0x502820000)
++#define AGXW_G16C_MCC_AUX_BASE UINT64_C(0x5004d0000)
++#define AGXW_G16C_TEXT_SIZE UINT64_C(0x64000)
++#define AGXW_G16C_DATA_SIZE UINT64_C(0xc4000)
++#define AGXW_G16C_SHARED_RO_SIZE UINT64_C(0x8000)
++#define AGXW_G16_HANDOFF_MIN UINT64_C(0x650)
++
+ /* Firmware DATA sizes the 25G76 firmware runs with (live_boot.rs). */
+ #define AGXW_G17_DATA_SIZE_GFX UINT64_C(0x134000)
+ #define AGXW_G17_DATA_SIZE_GFX1 UINT64_C(0x130000)
+@@ -218,10 +243,13 @@ struct agxw_g17_boot_config {
+         uint64_t counter_ticks; /* ops.counter delta over the window */
+         uint64_t qpc_ticks;     /* KeQueryPerformanceCounter delta, same window */
+     } counter_windows[5];
+-    /* Nonzero selects T6031 G15C 26B123 single-ASC boot & runtime path
+-     * (agxw_g15_boot.c / agxw_g15_job.c); zero keeps J813 G17 unchanged. */
++    /* Nonzero selects single-ASC AGX3 boot & runtime path (T6031 G15C or
++     * M4 T8132/T6040/T6041 G16, agxw_g15_boot.c / agxw_g15_job.c); zero keeps
++     * J813 G17 dual-ASC unchanged. */
+     uint32_t is_g15c;
+-    uint32_t g15c_reserved;
++    /* Single-ASC AGX3 enum agxw_profile_id (0 defaults to AGXW_PROFILE_J516C
++     * for backwards compatibility; AGXW_PROFILE_G16G/G16S/G16C select M4 G16). */
++    uint32_t single_asc_profile_id;
+     struct agxw_g17_memory_region g15c_text;
+     struct agxw_g17_memory_region g15c_shared_ro;
+ };
+diff --git a/drivers/AppleAgxWddm/core/agxw_agx3_params.c b/drivers/AppleAgxWddm/core/agxw_agx3_params.c
+index 8c73c09..d17dc66 100644
+--- a/drivers/AppleAgxWddm/core/agxw_agx3_params.c
++++ b/drivers/AppleAgxWddm/core/agxw_agx3_params.c
+@@ -130,6 +130,79 @@ int agxw_g17_params_build(const struct agxw_g17_params_identity *identity,
+         return 0;
+     }
+ 
++    if (agxw_profile_is_g16(profile))
++    {
++        /* Apple M4 family (G16, USC 3, HAL 200):
++         *   T8132 G16G: variant 0x01 ('G'), 1 die, 1 cluster x 10 cores (up to 10 active)
++         *   T6040 G16S: variant 0x02 ('S'), 1 die, 2 clusters x 10 cores (up to 20 active)
++         *   T6041 G16C: variant 0x04 ('C'), 1 die, 4 clusters x 10 cores (up to 40 active)
++         * Verified against live Mac16,5 (T6041 M4 Max, 40 cores, 4 clusters,
++         * gpu_gen=16, gpu_var="C", usc_gen=3, perf-states top 1578 MHz) and
++         * Mesa agx_chip_from_params(). */
++        const uint32_t family = (identity->id_version >> 24) & 0xffu;
++        const uint32_t variant_hw = (identity->id_version >> 16) & 0xffu;
++        uint32_t expect_variant_hw = 0u;
++        uint32_t expect_variant_ascii = 0u;
++        uint32_t expect_clusters = 0u;
++        uint32_t chip_id = 0u;
++        uint32_t max_freq_khz = 0u;
++
++        if (profile->id == AGXW_PROFILE_G16G)
++        {
++            expect_variant_hw = 0x01u;
++            expect_variant_ascii = 0x47u; /* 'G' */
++            expect_clusters = 1u;
++            chip_id = 0x8132u;
++            max_freq_khz = 1470000u; /* T8132 G16G top OPP (1470 MHz) */
++        }
++        else if (profile->id == AGXW_PROFILE_G16S)
++        {
++            expect_variant_hw = 0x02u;
++            expect_variant_ascii = 0x53u; /* 'S' */
++            expect_clusters = 2u;
++            chip_id = 0x6040u;
++            max_freq_khz = 1578000u; /* T6040 G16S top OPP (1578 MHz) */
++        }
++        else /* AGXW_PROFILE_G16C */
++        {
++            expect_variant_hw = 0x04u;
++            expect_variant_ascii = 0x43u; /* 'C' */
++            expect_clusters = 4u;
++            chip_id = 0x6041u;
++            max_freq_khz = 1578000u; /* Live Mac16,5 T6041 perf-states1 top OPP (1578 MHz) */
++        }
++
++        if (family < 0x08u || family > 0x0au || variant_hw != expect_variant_hw ||
++            dies != 1u || clusters != expect_clusters || cores != 10u ||
++            total == 0u || total > expect_clusters * 10u)
++            return AGXW_G17_PARAMS_ERR_NODEV;
++        if (count > AGXW_G17_PARAMS_MAX_CLUSTERS)
++            return AGXW_G17_PARAMS_ERR_IO;
++
++        out->gpu_generation = 16u;
++        out->gpu_variant = expect_variant_ascii;
++        out->gpu_revision = revision;
++        out->chip_id = chip_id;
++        out->num_dies = dies;
++        out->num_clusters_total = clusters;
++        out->num_cores_per_cluster = cores;
++        for (uint32_t c = 0; c < count; c++)
++            out->core_masks[c] = masks[c];
++        out->max_frequency_khz = max_freq_khz;
++        out->usc_generation = USC_GENERATION;
++        out->gpu_hal_generation = 200u; /* DRM_ASAHI_GPU_HAL_200 */
++        out->max_commands_per_submission = MAX_COMMANDS;
++        out->max_attachments = MAX_ATTACHMENTS;
++        out->command_timestamp_frequency_hz = TIMESTAMP_HZ;
++        out->vm_start = profile->user_start;
++        out->vm_end = profile->user_end;
++        out->vm_kernel_min_size = VM_KERNEL_MIN_SIZE;
++        out->memory_limit = 0u;
++        out->client_memory_limit = 0u;
++        out->features = AGXW_G17_FEATURE_SOFT_FAULTS;
++        return 0;
++    }
++
+     /* m5/mod.rs probe: family 0xb, one die, 10 cores or 8 (two fused off). */
+     if (((identity->id_version >> 24) & 0xffu) != 0xbu || dies != 1u ||
+         (total != 8u && total != 10u))
+diff --git a/drivers/AppleAgxWddm/core/agxw_contract.c b/drivers/AppleAgxWddm/core/agxw_contract.c
+index 606d53b..f8b21e6 100644
+--- a/drivers/AppleAgxWddm/core/agxw_contract.c
++++ b/drivers/AppleAgxWddm/core/agxw_contract.c
+@@ -164,7 +164,7 @@ int agxw_va_layout_from_params(uint32_t gpu_generation, uint64_t vm_start,
+         return 0;
+     }
+ 
+-    if (gpu_generation == 15u) {
++    if (gpu_generation == 15u || gpu_generation == 16u) {
+         drv_start = AGXW_J516C_DRIVER_START;
+         drv_end = AGXW_J516C_DRIVER_END;
+         drv2_start = AGXW_J516C_DRIVER2_START;
+diff --git a/drivers/AppleAgxWddm/core/agxw_contract.h b/drivers/AppleAgxWddm/core/agxw_contract.h
+index 3cbf27d..db06e91 100644
+--- a/drivers/AppleAgxWddm/core/agxw_contract.h
++++ b/drivers/AppleAgxWddm/core/agxw_contract.h
+@@ -4068,7 +4068,7 @@ struct agxw_va_layout {
+     uint64_t user_end;
+     uint64_t internal_start;
+     uint64_t internal_end;
+-    /* Optional secondary KMD driver range (J516c G15C CLIENT_APERTURE
++    /* Optional secondary KMD driver range (G15C / G16 CLIENT_APERTURE
+      * [0x70_0000_0000, 0x71_0000_0000); zero on G14 and J813). */
+     uint64_t internal2_start;
+     uint64_t internal2_end;
+@@ -4081,16 +4081,22 @@ struct agxw_va_layout {
+ #define AGXW_J516C_DRIVER_END    UINT64_C(0x1080000000)
+ #define AGXW_J516C_DRIVER2_START UINT64_C(0x7000000000)
+ #define AGXW_J516C_DRIVER2_END   UINT64_C(0x7100000000)
++#define AGXW_G16_DRIVER_START    AGXW_J516C_DRIVER_START
++#define AGXW_G16_DRIVER_END      AGXW_J516C_DRIVER_END
++#define AGXW_G16_DRIVER2_START   AGXW_J516C_DRIVER2_START
++#define AGXW_G16_DRIVER2_END     AGXW_J516C_DRIVER2_END
+ 
+ /* The G13/G14 layout every layout-free validator applies. */
+ void agxw_va_layout_g14(struct agxw_va_layout *out);
+ 
+-/* The layout a GET_PARAMS reply describes. gpu_generation 17 and later take
+- * vm_start/vm_end as the user window and the fixed J813 driver range as the
+- * internal range; the reply must contain that range and name a nonzero
+- * vm_kernel_min_size no larger than it. Earlier generations take the fixed
+- * G14 layout whatever the reply says, as before. Returns 0, or -1 (and a
+- * zeroed `out`) for a G17 reply that is not a well-formed J813 window. */
++/* The layout a GET_PARAMS reply describes. gpu_generation 15 (G15) and 16
++ * (M4 G16G/G16S/G16C) take vm_start/vm_end as the 42-bit user window with the
++ * dual 32 MiB-aligned native AGX3 driver holes [0x10_0200_0000, 0x10_8000_0000)
++ * and [0x70_0000_0000, 0x71_0000_0000), matching Mesa's
++ * agx_d3dkmt_plan_native_agx3_vm(). gpu_generation 17 and later (J813 M5) take
++ * the fixed J813 driver range [0x10_0040_0000, 0x18_0000_0000). Earlier
++ * generations take the fixed G14 layout whatever the reply says, as before.
++ * Returns 0, or -1 (and a zeroed `out`) for a malformed 42-bit reply. */
+ int agxw_va_layout_from_params(uint32_t gpu_generation, uint64_t vm_start,
+                                uint64_t vm_end, uint64_t vm_kernel_min_size,
+                                struct agxw_va_layout *out);
+diff --git a/drivers/AppleAgxWddm/core/agxw_g15_boot.c b/drivers/AppleAgxWddm/core/agxw_g15_boot.c
+index 2d2bd61..07a60c0 100644
+--- a/drivers/AppleAgxWddm/core/agxw_g15_boot.c
++++ b/drivers/AppleAgxWddm/core/agxw_g15_boot.c
+@@ -8,6 +8,7 @@
+  * backends (GPL-2.0-only OR MIT, MIT option used).
+  */
+ #include "agxw_g15_boot.h"
++#include "agxw_profile.h"
+ #include <string.h>
+ 
+ #define PAGE UINT64_C(0x4000)
+@@ -63,7 +64,7 @@
+ #define HANDOFF_LOCK_AP 0x10u
+ #define HANDOFF_LOCK_FW 0x11u
+ #define HANDOFF_TURN 0x14u
+-#define HANDOFF_SUSPENDED 0x638u /* 0 = awake / root[2] active, 1 = suspended */
++/* Suspended status byte lives at hp->handoff_status_off (0x638 G15C, 0x648 G16). */
+ 
+ #define TTB_VALID UINT64_C(1)
+ #define CONTEXT_MIN 1u
+@@ -165,16 +166,7 @@ static const uint32_t g15_init_sizes[AGXW_G15_ID_COUNT] = {
+ };
+ 
+ /* 22 verified T6031 G15C 26B123 IO-map slots (MAIN + 0x640, stride 0x28). */
+-struct g15_iomap_desc {
+-    uint8_t slot;
+-    uint8_t mode; /* 2 = MMIO_RW, 0 = MMIO_RO */
+-    uint32_t length;
+-    uint32_t requested;
+-    uint64_t pa;
+-    uint64_t tag;
+-};
+-
+-static const struct g15_iomap_desc g15_iomaps[] = {
++static const struct agxw_g15_iomap_desc g15_iomaps[] = {
+     {0u,  2u, 0x4000u,  0x4000u,  UINT64_C(0x292414000), 0u},        /* GPCAICSWInt */
+     {4u,  0u, 0x4000u,  0x4000u,  UINT64_C(0x29244c000), 0u},        /* AICBankedRegisters */
+     {9u,  2u, 0x4000u,  0x4000u,  UINT64_C(0x2903d0000), 0u},        /* PushTelemetryDashboard */
+@@ -199,12 +191,224 @@ static const struct g15_iomap_desc g15_iomaps[] = {
+     {48u, 2u, 0x4000u,  0x50u,    UINT64_C(0x408e60000), 0xe60000u}, /* FenderRegsAFRNIA */
+ };
+ 
++/* M4 G16G (T8132) IO-map slots: PMP SOC-DEV-PS-REQ at 0x2_3B3D_0000 is RW
++ * (mode=2) and 0x4000-aligned; slot 33 CRE at +0xd58000; slot 37 ScratchRam 0x8000. */
++static const struct agxw_g15_iomap_desc g16g_iomaps[] = {
++    {9u,  2u, 0x4000u,  0x4000u,  AGXW_G16G_PMP_PS_REQ_PA,               0u},        /* PMP SOC-DEV-PS-REQ (RW!) */
++    {10u, 0u, 0x4000u,  0x4000u,  UINT64_C(0x23b3c0000),                 0u},        /* PushTelemetryDashboardRead */
++    {11u, 2u, 0x4000u,  0x4000u,  UINT64_C(0x23b3d8000),                 0u},        /* PushTelemetryDashboardCfg */
++    {17u, 2u, 0x20000u, 0x20000u, AGXW_G16G_SGX_BASE,                    0u},        /* RGX */
++    {22u, 2u, 0x8000u,  0x8000u,  AGXW_G16G_SGX_BASE + 0x1000000u,       0u},        /* GFXCAXI2AFRegisters */
++    {31u, 2u, 0x8000u,  0x8000u,  AGXW_G16G_SGX_BASE + 0xd04000u,        0xd04000u}, /* FenderRegsGFenderCfg */
++    {33u, 2u, 0x8000u,  0x8000u,  AGXW_G16G_SGX_BASE + AGX_G16_IO_SLOT33_OFF, AGX_G16_IO_SLOT33_OFF}, /* CRERegisters (0xd58000) */
++    {34u, 2u, 0x4000u,  0x4000u,  AGXW_G16G_SGX_BASE + 0xd10000u,        0xd10000u}, /* FenderRegsGCPMS */
++    {36u, 2u, 0x4000u,  0x4000u,  AGXW_G16G_SGX_BASE + 0xd40000u,        0xd40000u}, /* FenderRegsMCW */
++    {37u, 2u, AGX_G16_IO_SLOT37_LEN, AGX_G16_IO_SLOT37_LEN, AGXW_G16G_SGX_BASE + 0xd60000u, 0xd60000u}, /* FenderRegsScratchRam 0x8000 */
++    {38u, 2u, 0x4000u,  0x4000u,  AGXW_G16G_SGX_BASE + 0xd44000u,        0xd44000u}, /* FenderRegsBumper */
++    {39u, 2u, 0x4000u,  0x200u,   AGXW_G16G_SGX_BASE + 0xd4c000u,        0xd4c000u}, /* FenderRegsPRC */
++    {40u, 2u, 0x4000u,  0x4000u,  AGXW_G16G_SGX_BASE + 0xe00000u,        0xe00000u}, /* FenderRegsDFenderMGPUCfg RW */
++    {42u, 2u, 0x4000u,  0x4000u,  AGXW_G16G_SGX_BASE + 0xe40000u,        0xe40000u}, /* FenderRegsDFenderCSCfg */
++    {45u, 2u, 0x4000u,  0x4000u,  AGXW_G16G_SGX_BASE + 0xe1c000u,        0xe1c000u}, /* GFXCLKGENMGPU */
++    {48u, 2u, 0x4000u,  0x50u,    AGXW_G16G_SGX_BASE + 0xe60000u,        0xe60000u}, /* FenderRegsAFRNIA */
++};
++
++/* M4 Pro / Max (T6040 G16S & live Mac16,5 T6041 G16C) IO-map slots:
++ * Live IODT verified: sgx@88000000 (PA 0x2_8800_0000), pmp@E00000 reg[3]
++ * (PA 0x5_003D_0000, len 0x2000 -> 0x4000-aligned, mode=2 MMIO_RW / readwrite=1
++ * to prevent GFX-ASC P-state write fault!), slot 33 CRE +0xd58000, slot 37 0x8000. */
++static const struct agxw_g15_iomap_desc g16c_iomaps[] = {
++    {9u,  2u, AGXW_G16C_PMP_PS_REQ_SIZE, AGXW_G16C_PMP_PS_REQ_SIZE, AGXW_G16C_PMP_PS_REQ_PA, 0u}, /* PMP SOC-DEV-PS-REQ (RW!) */
++    {10u, 0u, 0x4000u,  0x4000u,  UINT64_C(0x5003c0000),                 0u},        /* PushTelemetryDashboardRead */
++    {11u, 2u, 0x4000u,  0x4000u,  UINT64_C(0x5003d8000),                 0u},        /* PushTelemetryDashboardCfg */
++    {17u, 2u, 0x20000u, 0x20000u, AGXW_G16C_SGX_BASE,                    0u},        /* RGX (sgx@88000000) */
++    {22u, 2u, 0x8000u,  0x8000u,  AGXW_G16C_SGX_BASE + 0x1000000u,       0u},        /* GFXCAXI2AFRegisters */
++    {31u, 2u, 0x8000u,  0x8000u,  AGXW_G16C_SGX_BASE + 0xd04000u,        0xd04000u}, /* FenderRegsGFenderCfg */
++    {33u, 2u, 0x8000u,  0x8000u,  AGXW_G16C_SGX_BASE + AGX_G16_IO_SLOT33_OFF, AGX_G16_IO_SLOT33_OFF}, /* CRERegisters (0xd58000) */
++    {34u, 2u, 0x4000u,  0x4000u,  AGXW_G16C_SGX_BASE + 0xd10000u,        0xd10000u}, /* FenderRegsGCPMS */
++    {36u, 2u, 0x4000u,  0x4000u,  AGXW_G16C_SGX_BASE + 0xd40000u,        0xd40000u}, /* FenderRegsMCW */
++    {37u, 2u, AGX_G16_IO_SLOT37_LEN, AGX_G16_IO_SLOT37_LEN, AGXW_G16C_SGX_BASE + 0xd60000u, 0xd60000u}, /* FenderRegsScratchRam 0x8000 */
++    {38u, 2u, 0x4000u,  0x4000u,  AGXW_G16C_SGX_BASE + 0xd44000u,        0xd44000u}, /* FenderRegsBumper */
++    {39u, 2u, 0x4000u,  0x200u,   AGXW_G16C_SGX_BASE + 0xd4c000u,        0xd4c000u}, /* FenderRegsPRC */
++    {40u, 2u, 0x4000u,  0x4000u,  AGXW_G16C_SGX_BASE + 0xe00000u,        0xe00000u}, /* FenderRegsDFenderMGPUCfg RW */
++    {42u, 2u, 0x4000u,  0x4000u,  AGXW_G16C_SGX_BASE + 0xe40000u,        0xe40000u}, /* FenderRegsDFenderCSCfg */
++    {45u, 2u, 0x4000u,  0x4000u,  AGXW_G16C_SGX_BASE + 0xe1c000u,        0xe1c000u}, /* GFXCLKGENMGPU */
++    {48u, 2u, 0x4000u,  0x50u,    AGXW_G16C_SGX_BASE + 0xe60000u,        0xe60000u}, /* FenderRegsAFRNIA */
++};
++
++_Static_assert(sizeof(g15_iomaps) / sizeof(g15_iomaps[0]) <= AGXW_G15_MAX_IOMAPS,
++               "g15_iomaps fits AGXW_G15_MAX_IOMAPS");
++_Static_assert(sizeof(g16g_iomaps) / sizeof(g16g_iomaps[0]) <= AGXW_G15_MAX_IOMAPS,
++               "g16g_iomaps fits AGXW_G15_MAX_IOMAPS");
++_Static_assert(sizeof(g16c_iomaps) / sizeof(g16c_iomaps[0]) <= AGXW_G15_MAX_IOMAPS,
++               "g16c_iomaps fits AGXW_G15_MAX_IOMAPS");
++
++/* Immutable single-ASC AGX3 descriptors (J516c G15C + M4 G16G/G16S/G16C). */
++static const struct agxw_g16_hw_params g15c_hw_params = {
++    AGXW_PROFILE_J516C,
++    0x6031u,
++    15u,
++    (uint32_t)'C',
++    0x04u,
++    4u,
++    10u,
++    40u,
++    0xffu,
++    AGX_G15C_HANDOFF_STATUS_OFF,
++    AGX_G15C_GLOBALS_CALIB_OFF,
++    0u,
++    AGX_G15C_GLOBALS_SOFT_FAULT_OFF,
++    AGX_G15C_TA_SELECTORS,
++    AGX_G15C_FS_SELECTORS,
++    AGX_G15C_COMP_SELECTORS,
++    AGX_G15C_IO_SLOT33_OFF,
++    AGX_G15C_IO_SLOT37_LEN,
++    AGXW_G15C_SGX_BASE,
++    AGXW_G15C_SGX_SIZE,
++    AGXW_G15C_ASC_BASE,
++    AGXW_G15C_ASC_SIZE,
++    UINT64_C(0x2903d0000),
++    AGXW_G15C_TEXT_SIZE,
++    AGXW_G15C_DATA_SIZE,
++    AGXW_G15C_SHARED_RO_SIZE,
++    9u,
++    8u,
++    {0u, 338u, 618u, 796u, 924u, 1056u, 1182u, 1312u, 1380u, 0u, 0u, 0u, 0u, 0u, 0u, 0u},
++    g15_iomaps,
++    (uint32_t)(sizeof(g15_iomaps) / sizeof(g15_iomaps[0]))
++};
++
++static const struct agxw_g16_hw_params g16g_hw_params = {
++    AGXW_PROFILE_G16G,
++    0x8132u,
++    16u,
++    (uint32_t)'G',
++    0x01u,
++    1u,
++    10u,
++    10u,
++    0x03u,
++    AGX_G16_HANDOFF_STATUS_OFF,
++    AGX_G16_GLOBALS_OFF,
++    AGX_G16_GLOBALS_VAL,
++    AGX_G16_GLOBALS_SOFT_FAULT_OFF,
++    AGX_G16_TA_SELECTORS,
++    AGX_G16_FS_SELECTORS,
++    AGX_G16_COMP_SELECTORS,
++    AGX_G16_IO_SLOT33_OFF,
++    AGX_G16_IO_SLOT37_LEN,
++    AGXW_G16G_SGX_BASE,
++    AGXW_G16G_SGX_SIZE,
++    AGXW_G16G_ASC_BASE,
++    AGXW_G16G_ASC_SIZE,
++    AGXW_G16G_PMP_PS_REQ_PA,
++    AGXW_G16C_TEXT_SIZE,
++    AGXW_G16C_DATA_SIZE,
++    AGXW_G16C_SHARED_RO_SIZE,
++    15u,
++    14u,
++    {0u, 338u, 618u, 796u, 924u, 952u, 1056u, 1062u, 1182u, 1182u, 1312u, 1242u, 1380u, 1326u, 1470u, 0u},
++    g16g_iomaps,
++    (uint32_t)(sizeof(g16g_iomaps) / sizeof(g16g_iomaps[0]))
++};
++
++static const struct agxw_g16_hw_params g16s_hw_params = {
++    AGXW_PROFILE_G16S,
++    0x6040u,
++    16u,
++    (uint32_t)'S',
++    0x02u,
++    2u,
++    10u,
++    20u,
++    0x0fu,
++    AGX_G16_HANDOFF_STATUS_OFF,
++    AGX_G16_GLOBALS_OFF,
++    AGX_G16_GLOBALS_VAL,
++    AGX_G16_GLOBALS_SOFT_FAULT_OFF,
++    AGX_G16_TA_SELECTORS,
++    AGX_G16_FS_SELECTORS,
++    AGX_G16_COMP_SELECTORS,
++    AGX_G16_IO_SLOT33_OFF,
++    AGX_G16_IO_SLOT37_LEN,
++    AGXW_G16C_SGX_BASE,
++    AGXW_G16C_SGX_SIZE,
++    AGXW_G16C_ASC_BASE,
++    AGXW_G16C_ASC_SIZE,
++    AGXW_G16C_PMP_PS_REQ_PA,
++    AGXW_G16C_TEXT_SIZE,
++    AGXW_G16C_DATA_SIZE,
++    AGXW_G16C_SHARED_RO_SIZE,
++    16u,
++    15u,
++    {0u, 338u, 618u, 796u, 924u, 952u, 1056u, 1062u, 1182u, 1182u, 1312u, 1242u, 1380u, 1326u, 1470u, 1578u},
++    g16c_iomaps,
++    (uint32_t)(sizeof(g16c_iomaps) / sizeof(g16c_iomaps[0]))
++};
++
++static const struct agxw_g16_hw_params g16c_hw_params = {
++    AGXW_PROFILE_G16C,
++    0x6041u,
++    16u,
++    (uint32_t)'C',
++    0x04u,
++    4u,
++    10u,
++    40u,
++    0xffu,
++    AGX_G16_HANDOFF_STATUS_OFF,
++    AGX_G16_GLOBALS_OFF,
++    AGX_G16_GLOBALS_VAL,
++    AGX_G16_GLOBALS_SOFT_FAULT_OFF,
++    AGX_G16_TA_SELECTORS,
++    AGX_G16_FS_SELECTORS,
++    AGX_G16_COMP_SELECTORS,
++    AGX_G16_IO_SLOT33_OFF,
++    AGX_G16_IO_SLOT37_LEN,
++    AGXW_G16C_SGX_BASE,
++    AGXW_G16C_SGX_SIZE,
++    AGXW_G16C_ASC_BASE,
++    AGXW_G16C_ASC_SIZE,
++    AGXW_G16C_PMP_PS_REQ_PA,
++    AGXW_G16C_TEXT_SIZE,
++    AGXW_G16C_DATA_SIZE,
++    AGXW_G16C_SHARED_RO_SIZE,
++    16u,
++    15u,
++    /* Live Mac16,5 (T6041) sgx@88000000 perf-states1: 15 active OPPs 338..1578 MHz. */
++    {0u, 338u, 618u, 796u, 924u, 952u, 1056u, 1062u, 1182u, 1182u, 1312u, 1242u, 1380u, 1326u, 1470u, 1578u},
++    g16c_iomaps,
++    (uint32_t)(sizeof(g16c_iomaps) / sizeof(g16c_iomaps[0]))
++};
++
++const struct agxw_g16_hw_params *agxw_g16_hw_params_for_profile(uint32_t profile_id)
++{
++    switch (profile_id)
++    {
++    case AGXW_PROFILE_J516C:
++        return &g15c_hw_params;
++    case AGXW_PROFILE_G16G:
++        return &g16g_hw_params;
++    case AGXW_PROFILE_G16S:
++        return &g16s_hw_params;
++    case AGXW_PROFILE_G16C:
++        return &g16c_hw_params;
++    default:
++        return NULL;
++    }
++}
++
++const struct agxw_g16_hw_params *agxw_g16_hw_params_for_boot(const struct agxw_g17_boot *b)
++{
++    uint32_t pid = AGXW_PROFILE_J516C;
++    if (b != NULL && b->config.single_asc_profile_id != 0u)
++        pid = b->config.single_asc_profile_id;
++    const struct agxw_g16_hw_params *hp = agxw_g16_hw_params_for_profile(pid);
++    return hp != NULL ? hp : &g15c_hw_params;
++}
++
+ /* Live J516c PMGR DVFS states (voltage-states9/14/15/16 + sram, 9 grouped firmware states 0..8). */
+ #define G15C_DVFS_COUNT 9u
+ #define G15C_TOP_STATE 8u
+-static const uint32_t g15c_freq_a[G15C_DVFS_COUNT] = {
+-    0u, 338u, 618u, 796u, 924u, 1056u, 1182u, 1312u, 1380u
+-};
+ static const uint32_t g15c_freq_b[G15C_DVFS_COUNT] = {
+     0u, 338u, 618u, 796u, 832u, 952u, 1064u, 1182u, 1242u
+ };
+@@ -822,8 +1026,9 @@ static void drain_aux_rings(struct agxw_g17_boot *b, struct agxw_g15_boot_state
+                 if (kind == 0x1cu || kind == 0x0bu)
+                 {
+                     /* Power-state stats record: state index at +0x20. */
++                    const struct agxw_g16_hw_params *hp = agxw_g16_hw_params_for_boot(b);
+                     uint32_t idx = ld32(rg, base + 0x20u);
+-                    if (idx > 0u && idx <= G15C_TOP_STATE)
++                    if (idx > 0u && idx <= hp->dvfs_top_state)
+                     {
+                         s->last_stats_pstate = idx;
+                         s->has_stats_pstate = 1u;
+@@ -1053,7 +1258,8 @@ static void encode_cs_or_afr(uint8_t *out, size_t base)
+ }
+ 
+ static int encode_initdata(struct agxw_g17_boot *b, struct agxw_g15_boot_state *s,
+-                           const uint64_t iomap_vas[22])
++                           const struct agxw_g16_hw_params *hp,
++                           const uint64_t iomap_vas[AGXW_G15_MAX_IOMAPS])
+ {
+     /* 1. ROOT (0xc8 bytes) */
+     {
+@@ -1136,16 +1342,16 @@ static int encode_initdata(struct agxw_g17_boot *b, struct agxw_g15_boot_state *
+         put32u(af, 0xc30u, 0xffffffffu);
+     }
+ 
+-    /* 4. GLOBALS (0x1260 bytes; G15C 26B123 exact layout, matching Linux m3_power_26.rs) */
++    /* 4. GLOBALS (0x1260 bytes; G15C vs M4 G16 offsets via hp) */
+     {
+         uint8_t *g = (uint8_t *)s->init[AGXW_G15_ID_GLOBALS].buf.cpu;
+-        uint32_t top100 = G15C_TOP_STATE * 100u;
++        uint32_t top100 = hp->dvfs_top_state * 100u;
+ 
+         put32u(g, 0x024u, 3000u);
+         put32u(g, 0x038u, 1u);       /* 26B123 inserted word */
+         put32u(g, 0x074u, 1u);       /* COMMAND_SUBMISSION */
+-        put32u(g, 0x07cu, 116739u);  /* J516c max_power_mw */
+-        /* Start with full S8 (800) ceiling; agxw_g15_boot_set_effort scales dynamically. */
++        put32u(g, 0x07cu, 116739u);  /* max_power_mw */
++        /* Start with full top-state ceiling; agxw_g15_boot_set_effort scales dynamically. */
+         put32u(g, 0x08cu, top100);
+         put32u(g, 0x090u, top100);
+         put32u(g, 0x09cu, top100);
+@@ -1160,29 +1366,31 @@ static int encode_initdata(struct agxw_g17_boot *b, struct agxw_g15_boot_state *
+         put32u(g, 0x9ccu, 40u);
+         put32u(g, 0x9d0u, 50u);
+         put32u(g, 0x9dcu, 50u);
+-        /* +0xa05..+0x1215 left zeroed (G15C 4-cluster tables; NEVER write G16G +0xe0c!). */
+-        /* Unaligned soft-fault word at +0x1235 (G15C 26B123 verified at 0x3304). */
+-        put32u(g, 0x1235u, 3u);
++        /* G16 calibration word (+0xe0c = 250); NEVER written on G15C (globals_off == 0). */
++        if (hp->globals_off != 0u)
++            put32u(g, hp->globals_off, hp->globals_val);
++        /* Soft-fault word: +0x1235 on G15C 26B123, +0xe2c on M4 G16. */
++        put32u(g, hp->globals_soft_fault_off, 3u);
+     }
+ 
+-    /* 5. MAIN (0x2790 bytes; HwData + 60-slot IO map + J516c 4-cluster DVFS/CS/AFR) */
++    /* 5. MAIN (0x2790 bytes; HwData + 60-slot IO map + per-profile DVFS/CS/AFR) */
+     {
+         uint8_t *m = (uint8_t *)s->init[AGXW_G15_ID_MAIN].buf.cpu;
+         put64u(m, 0x028u, HOST_END); /* timestamp arena / upper bound */
+ 
+-        /* 22 verified T6031 IO-map slots at +0x640 (stride 0x28). */
+-        for (size_t i = 0; i < sizeof(g15_iomaps) / sizeof(g15_iomaps[0]); i++)
++        /* Per-profile IO-map slots at +0x640 (stride 0x28). */
++        for (uint32_t i = 0; i < hp->iomap_count; i++)
+         {
+-            size_t at = 0x640u + (size_t)g15_iomaps[i].slot * 0x28u;
+-            put64u(m, at + 0x00u, g15_iomaps[i].pa);
++            size_t at = 0x640u + (size_t)hp->iomaps[i].slot * 0x28u;
++            put64u(m, at + 0x00u, hp->iomaps[i].pa);
+             put64u(m, at + 0x08u, iomap_vas[i]);
+-            put32u(m, at + 0x10u, g15_iomaps[i].length);
+-            put32u(m, at + 0x14u, g15_iomaps[i].requested);
+-            put64u(m, at + 0x18u, g15_iomaps[i].tag);
+-            put32u(m, at + 0x20u, g15_iomaps[i].mode);
++            put32u(m, at + 0x10u, hp->iomaps[i].length);
++            put32u(m, at + 0x14u, hp->iomaps[i].requested);
++            put64u(m, at + 0x18u, hp->iomaps[i].tag);
++            put32u(m, at + 0x20u, hp->iomaps[i].mode);
+         }
+ 
+-        /* +0xfa0 = 0 (use slot 37 + 0x14000 fallback retention), +0xfa8 = 0x8000 coredump size. */
++        /* +0xfa0 = 0 (use slot 37 fallback retention), +0xfa8 = 0x8000 coredump size. */
+         put64u(m, 0xfa0u, 0u);
+         put64u(m, 0xfa8u, LOG_BUFFER_SIZE);
+ 
+@@ -1195,22 +1403,28 @@ static int encode_initdata(struct agxw_g17_boot *b, struct agxw_g15_boot_state *
+         put32u(m, 0xff4u, 8u);     /* power sample period ms */
+         put32u(m, 0xffcu, 1u);
+         put64u(m, 0x1040u, UINT64_C(0x0000000607002004));
+-        put32u(m, 0x10dcu, G15C_DVFS_COUNT); /* 9 states */
+-        put32u(m, 0x10e0u, G15C_TOP_STATE);  /* top_pstate = 8 */
++        put32u(m, 0x10dcu, hp->dvfs_count);
++        put32u(m, 0x10e0u, hp->dvfs_top_state);
+ 
+-        /* Primary DVFS Table A (+0x10e4..+0x1b64, 16 states x 16 lanes, lanes 0..3 = 4 clusters). */
+-        for (uint32_t k = 0; k < G15C_DVFS_COUNT; k++)
++        /* Primary DVFS Table A (+0x10e4..+0x1b64, up to 16 states x 16 lanes). */
++        for (uint32_t k = 0; k < hp->dvfs_count && k < AGXW_G16_MAX_OPPS; k++)
+         {
+-            put32u(m, 0x10e4u + (size_t)k * 4u, g15c_freq_a[k]);
+-            put32u(m, 0x1924u + (size_t)k * 4u, g15c_freq_b[k]);
+-            put32u(m, 0x1964u + (size_t)k * 4u, g15c_rel_power[k]);
+-            put32u(m, 0x1ae4u + (size_t)k * 4u, g15c_primary_idx[k]);
+-            put32u(m, 0x1b24u + (size_t)k * 4u, g15c_secondary_idx[k]);
++            uint32_t g15_idx = k < G15C_DVFS_COUNT ? k : G15C_TOP_STATE;
++            uint32_t freq_b = (hp->profile_id == AGXW_PROFILE_J516C)
++                                  ? g15c_freq_b[g15_idx]
++                                  : hp->freq_mhz[k];
++            put32u(m, 0x10e4u + (size_t)k * 4u, hp->freq_mhz[k]);
++            put32u(m, 0x1924u + (size_t)k * 4u, freq_b);
++            put32u(m, 0x1964u + (size_t)k * 4u, g15c_rel_power[g15_idx]);
++            put32u(m, 0x1ae4u + (size_t)k * 4u,
++                   (hp->profile_id == AGXW_PROFILE_J516C) ? g15c_primary_idx[g15_idx] : k);
++            put32u(m, 0x1b24u + (size_t)k * 4u,
++                   (hp->profile_id == AGXW_PROFILE_J516C) ? g15c_secondary_idx[g15_idx] : k);
+             for (uint32_t lane = 0; lane < 16u; lane++)
+             {
+                 uint32_t c = lane < 4u ? lane : 0u;
+-                put32u(m, 0x1124u + ((size_t)k * 16u + lane) * 4u, g15c_core_mv[k][c]);
+-                put32u(m, 0x1524u + ((size_t)k * 16u + lane) * 4u, g15c_sram_mv[k][c]);
++                put32u(m, 0x1124u + ((size_t)k * 16u + lane) * 4u, g15c_core_mv[g15_idx][c]);
++                put32u(m, 0x1524u + ((size_t)k * 16u + lane) * 4u, g15c_sram_mv[g15_idx][c]);
+             }
+         }
+ 
+@@ -1219,15 +1433,19 @@ static int encode_initdata(struct agxw_g17_boot *b, struct agxw_g15_boot_state *
+         encode_cs_or_afr(m, 0x1cacu);
+ 
+         /* Secondary DVFS Table B (+0x1df4, 0x848B: top, pad, freq[16], core[16][16], sram[16][16]). */
+-        put32u(m, 0x1df4u, G15C_TOP_STATE);
+-        for (uint32_t k = 0; k < G15C_DVFS_COUNT; k++)
++        put32u(m, 0x1df4u, hp->dvfs_top_state);
++        for (uint32_t k = 0; k < hp->dvfs_count && k < AGXW_G16_MAX_OPPS; k++)
+         {
+-            put32u(m, 0x1dfcu + (size_t)k * 4u, g15c_freq_b[k]);
++            uint32_t g15_idx = k < G15C_DVFS_COUNT ? k : G15C_TOP_STATE;
++            uint32_t freq_b = (hp->profile_id == AGXW_PROFILE_J516C)
++                                  ? g15c_freq_b[g15_idx]
++                                  : hp->freq_mhz[k];
++            put32u(m, 0x1dfcu + (size_t)k * 4u, freq_b);
+             for (uint32_t lane = 0; lane < 16u; lane++)
+             {
+                 uint32_t c = lane < 4u ? lane : 0u;
+-                put32u(m, 0x1e3cu + ((size_t)k * 16u + lane) * 4u, g15c_core_mv[k][c]);
+-                put32u(m, 0x223cu + ((size_t)k * 16u + lane) * 4u, g15c_sram_mv[k][c]);
++                put32u(m, 0x1e3cu + ((size_t)k * 16u + lane) * 4u, g15c_core_mv[g15_idx][c]);
++                put32u(m, 0x223cu + ((size_t)k * 16u + lane) * 4u, g15c_sram_mv[g15_idx][c]);
+             }
+         }
+ 
+@@ -1241,16 +1459,16 @@ static int encode_initdata(struct agxw_g17_boot *b, struct agxw_g15_boot_state *
+         put32u(m, 0x26b8u, 1u);
+     }
+ 
+-    /* 6. POWER_PERFORMANCE (0x9c68 bytes; G15C 26B123 verified layout) */
++    /* 6. POWER_PERFORMANCE (0x9c68 bytes; verified layout) */
+     {
+         uint8_t *p = (uint8_t *)s->init[AGXW_G15_ID_POWER_PERFORMANCE].buf.cpu;
+-        uint32_t top100 = G15C_TOP_STATE * 100u;
++        uint32_t top100 = hp->dvfs_top_state * 100u;
+         put32u(p, 0x0004u, 200000u);     /* AIC clks per 8.333 ms sample */
+         put32u(p, 0x0008u, 200000u);
+         put32u(p, 0x0010u, 4u);
+         put32u(p, 0x0014u, 0x3f800000u); /* 1.0f */
+-        put32u(p, 0x002cu, G15C_TOP_STATE);
+-        put32u(p, 0x0030u, G15C_TOP_STATE);
++        put32u(p, 0x002cu, hp->dvfs_top_state);
++        put32u(p, 0x0030u, hp->dvfs_top_state);
+         put32u(p, 0x0044u, 12u);
+         put32u(p, 0x0084u, 1u);
+         /* Power-up target state words (MUST be 1 or SError on wake!). */
+@@ -1388,9 +1606,14 @@ static int devctl_submit_batch(struct agxw_g17_boot *b, struct agxw_g15_boot_sta
+ 
+     barrier(b);
+     st32(gen_cpu, 0u, s->devctl_tally);
+-    /* Mirror to SGX+0xd60000 only while awake (or during boot before idle). */
+-    if (!s->boot_ready || ld8(b->config.regions[AGXW_G17_REGION_HANDOFF].cpu, HANDOFF_SUSPENDED) == 0u)
+-        hw_w32(b, AGXW_G17_WINDOW_SGX, SGX_HOST_BLOCK, s->devctl_tally);
++    /* Mirror to SGX+0xd60000 only while awake (or during boot before idle).
++     * Status byte lives at handoff+0x638 on G15C and handoff+0x648 on M4 G16. */
++    {
++        const struct agxw_g16_hw_params *hp = agxw_g16_hw_params_for_boot(b);
++        if (!s->boot_ready ||
++            ld8(b->config.regions[AGXW_G17_REGION_HANDOFF].cpu, hp->handoff_status_off) == 0u)
++            hw_w32(b, AGXW_G17_WINDOW_SGX, SGX_HOST_BLOCK, s->devctl_tally);
++    }
+     st32(st, STATE_WRITE, next);
+     barrier(b);
+     s->devctl_producer = next;
+@@ -1470,7 +1693,8 @@ int agxw_g15_boot_run(struct agxw_g17_boot *b, const struct agxw_g17_boot_ops *o
+ {
+     struct agxw_g15_boot_state *s = NULL;
+     struct agxw_g17_buffer state_buf;
+-    uint64_t iomap_vas[22];
++    const struct agxw_g16_hw_params *hp;
++    uint64_t iomap_vas[AGXW_G15_MAX_IOMAPS];
+     int status;
+ 
+     if (b == NULL || ops == NULL || config == NULL)
+@@ -1481,6 +1705,7 @@ int agxw_g15_boot_run(struct agxw_g17_boot *b, const struct agxw_g17_boot_ops *o
+     b->attempted = 1u;
+     b->ops = *ops;
+     b->config = *config;
++    hp = agxw_g16_hw_params_for_boot(b);
+     b->roles[0].window = AGXW_G17_WINDOW_GFX;
+     b->trace.magic = AGXW_G17_TRACE_MAGIC;
+     b->trace.version = AGXW_G17_TRACE_VERSION;
+@@ -1497,22 +1722,27 @@ int agxw_g15_boot_run(struct agxw_g17_boot *b, const struct agxw_g17_boot_ops *o
+         config->lower_root.physical_address == 0u || config->lower_root.cpu_cookie == 0u)
+         return fail(b, AGXW_G17_BOOT_ERR_ARGUMENT, 1u);
+ 
+-    if (config->regions[AGXW_G17_REGION_HANDOFF].cpu == NULL ||
+-        config->regions[AGXW_G17_REGION_HANDOFF].size < AGXW_G15C_HANDOFF_MIN ||
+-        config->regions[AGXW_G17_REGION_TTBS].cpu == NULL ||
+-        config->regions[AGXW_G17_REGION_TTBS].size < AGXW_G15C_TTBS_MIN ||
+-        config->regions[AGXW_G17_REGION_PAGETABLES].cpu == NULL ||
+-        config->regions[AGXW_G17_REGION_PAGETABLES].size < AGXW_G15C_PAGETABLES_MIN ||
+-        config->regions[AGXW_G17_REGION_SHARED_L2].cpu == NULL ||
+-        config->regions[AGXW_G17_REGION_SHARED_L2].size < AGXW_G15C_SHARED_L2_MIN ||
+-        config->regions[AGXW_G17_REGION_DATA_GFX].size < AGXW_G15C_DATA_SIZE ||
+-        config->g15c_text.size < AGXW_G15C_TEXT_SIZE)
+-        return fail(b, AGXW_G17_BOOT_ERR_REGION, 2u);
++    {
++        uint64_t handoff_min = (hp->gpu_generation >= 16u)
++                                   ? AGXW_G16_HANDOFF_MIN
++                                   : AGXW_G15C_HANDOFF_MIN;
++        if (config->regions[AGXW_G17_REGION_HANDOFF].cpu == NULL ||
++            config->regions[AGXW_G17_REGION_HANDOFF].size < handoff_min ||
++            config->regions[AGXW_G17_REGION_TTBS].cpu == NULL ||
++            config->regions[AGXW_G17_REGION_TTBS].size < AGXW_G15C_TTBS_MIN ||
++            config->regions[AGXW_G17_REGION_PAGETABLES].cpu == NULL ||
++            config->regions[AGXW_G17_REGION_PAGETABLES].size < AGXW_G15C_PAGETABLES_MIN ||
++            config->regions[AGXW_G17_REGION_SHARED_L2].cpu == NULL ||
++            config->regions[AGXW_G17_REGION_SHARED_L2].size < AGXW_G15C_SHARED_L2_MIN ||
++            config->regions[AGXW_G17_REGION_DATA_GFX].size < hp->fw_data_size ||
++            config->g15c_text.size < hp->fw_text_size)
++            return fail(b, AGXW_G17_BOOT_ERR_REGION, 2u);
++    }
+ 
+     if ((status = admit_clock(b)) != 0)
+         return status;
+ 
+-    /* Allocate G15C runtime state via graph_ops (zero WDK dependency). */
++    /* Allocate single-ASC runtime state via graph_ops (zero WDK dependency). */
+     memset(&state_buf, 0, sizeof(state_buf));
+     uint32_t state_pages = (uint32_t)((sizeof(*s) + PAGE - 1u) / PAGE);
+     if (config->graph_ops.allocate(config->graph_ops.context, 0x100u, state_pages, &state_buf) != 0 ||
+@@ -1523,6 +1753,7 @@ int agxw_g15_boot_run(struct agxw_g17_boot *b, const struct agxw_g17_boot_ops *o
+     s->self_buf = state_buf;
+     s->fw_next = HOST_START;
+     s->lower_next = LOWER_WORK_START;
++    s->profile_id = hp->profile_id;
+     b->g15 = s;
+ 
+     /* 2. PMGR Power-On: AFR (0xe80100) then GFX (0xe80110). */
+@@ -1556,8 +1787,23 @@ int agxw_g15_boot_run(struct agxw_g17_boot *b, const struct agxw_g17_boot_ops *o
+         total_cores += (uint32_t)((mask40 >> bit) & 1u);
+     b->trace.total_cores = total_cores;
+ 
+-    if (id_ver != SGX_EXPECTED_VERSION || id_cnt != SGX_EXPECTED_COUNTS_1 || total_cores == 0u)
+-        return fail(b, AGXW_G17_BOOT_ERR_IDENTITY, ((uint64_t)id_ver << 32) | id_cnt);
++    if (hp->profile_id == AGXW_PROFILE_J516C)
++    {
++        if (id_ver != SGX_EXPECTED_VERSION || id_cnt != SGX_EXPECTED_COUNTS_1 || total_cores == 0u)
++            return fail(b, AGXW_G17_BOOT_ERR_IDENTITY, ((uint64_t)id_ver << 32) | id_cnt);
++    }
++    else
++    {
++        uint32_t family = (id_ver >> 24) & 0xffu;
++        uint32_t variant = (id_ver >> 16) & 0xffu;
++        uint32_t dies = (id_cnt >> 16) & 0xfu;
++        uint32_t clusters = ((id_cnt >> 8) & 0xffu) * dies;
++        uint32_t cores = id_cnt & 0xffu;
++        if (family < 0x08u || family > 0x0au || variant != hp->id_variant_hw ||
++            dies != 1u || clusters != hp->num_clusters || cores != hp->cores_per_cluster ||
++            total_cores == 0u || total_cores > hp->max_cores)
++            return fail(b, AGXW_G17_BOOT_ERR_IDENTITY, ((uint64_t)id_ver << 32) | id_cnt);
++    }
+ 
+     /* Enable GFXCAXI2AF bit 0 (+0x104, +0x108) per macOS 27.2 start_27_2. */
+     hw_w32(b, AGXW_G17_WINDOW_SGX, SGX_AXI2AF_104,
+@@ -1660,25 +1906,26 @@ int agxw_g15_boot_run(struct agxw_g17_boot *b, const struct agxw_g17_boot_ops *o
+     if (status != 0)
+         return fail(b, status, 0x81u);
+ 
+-    /* Map all 22 T6031 IO-map slots into SHARED_L2. */
++    /* Map all per-profile IO-map slots into SHARED_L2. */
+     enter(b, AGXW_G17_STAGE_GRAPH_BIND);
+-    for (size_t i = 0; i < sizeof(g15_iomaps) / sizeof(g15_iomaps[0]); i++)
++    memset(iomap_vas, 0, sizeof(iomap_vas));
++    for (uint32_t i = 0; i < hp->iomap_count; i++)
+     {
+-        uint64_t pa_base = g15_iomaps[i].pa & ~(PAGE - 1u);
+-        uint64_t pa_off = g15_iomaps[i].pa & (PAGE - 1u);
+-        uint64_t span = (pa_off + g15_iomaps[i].length + PAGE - 1u) & ~(PAGE - 1u);
++        uint64_t pa_base = hp->iomaps[i].pa & ~(PAGE - 1u);
++        uint64_t pa_off = hp->iomaps[i].pa & (PAGE - 1u);
++        uint64_t span = (pa_off + hp->iomaps[i].length + PAGE - 1u) & ~(PAGE - 1u);
+         uint32_t pages = (uint32_t)(span / PAGE);
+         uint64_t va = agxw_g15_boot_reserve_fw_va(s, span);
+         if (va == 0u)
+             return fail(b, AGXW_G17_BOOT_ERR_UAT, 0x100u + i);
+-        uint32_t pcls = g15_iomaps[i].mode == 2u ? AGXW_G15_PROT_MMIO_RW : AGXW_G15_PROT_MMIO_RO;
++        uint32_t pcls = hp->iomaps[i].mode == 2u ? AGXW_G15_PROT_MMIO_RW : AGXW_G15_PROT_MMIO_RO;
+         status = agxw_g15_boot_map_fw(b, va, pa_base, pages, pcls);
+         if (status != 0)
+             return fail(b, status, 0x200u + i);
+         iomap_vas[i] = va + pa_off;
+     }
+ 
+-    if ((status = encode_initdata(b, s, iomap_vas)) != 0)
++    if ((status = encode_initdata(b, s, hp, iomap_vas)) != 0)
+         return fail(b, status, 0x300u);
+ 
+     /* CRITICAL (26B123 cold admission): PAGETABLES MUST be all-zero before ASC RUN!
+@@ -2248,14 +2495,17 @@ int agxw_g15_boot_gpu_off(struct agxw_g17_boot *b, struct agxw_g17_gpu_off_resul
+ int agxw_g15_boot_set_effort(struct agxw_g17_boot *b, uint32_t effort)
+ {
+     struct agxw_g15_boot_state *s = (b != NULL) ? (struct agxw_g15_boot_state *)b->g15 : NULL;
++    const struct agxw_g16_hw_params *hp;
+     if (b == NULL || s == NULL || !b->running || b->faulted)
+         return AGXW_G17_BOOT_ERR_STATE;
+     if (effort > AGXW_G17_EFFORT_MAX)
+         effort = AGXW_G17_EFFORT_MAX;
+-    /* Map 0..0x10000 -> S1 (100) .. S8 (800). Firmware arbiter 0x15c6c reads
++    hp = agxw_g16_hw_params_for_boot(b);
++    /* Map 0..0x10000 -> S1 (100) .. top_state * 100. Firmware arbiter reads
+      * GLOBALS +0x8c/+0x90/+0x9c (ceiling) and POWER_PERFORMANCE +0x2220 (demand
+      * floor) directly from shared memory — no DevCtl IMPORT_GLOBALS needed. */
+-    uint32_t cap = 100u + (uint32_t)(((uint64_t)effort * 700u) / AGXW_G17_EFFORT_MAX);
++    uint32_t span = (hp->dvfs_top_state > 1u) ? (hp->dvfs_top_state - 1u) * 100u : 0u;
++    uint32_t cap = 100u + (uint32_t)(((uint64_t)effort * (uint64_t)span) / AGXW_G17_EFFORT_MAX);
+     if (cap == s->pstate_cap)
+     {
+         b->current_effort = effort;
+@@ -2280,13 +2530,17 @@ int agxw_g15_boot_read_perf(const struct agxw_g17_boot *b, struct agxw_g17_perf_
+ {
+     const struct agxw_g15_boot_state *s =
+         (b != NULL) ? (const struct agxw_g15_boot_state *)b->g15 : NULL;
++    const struct agxw_g16_hw_params *hp;
+     const uint8_t *pp;
+     uint32_t hw_act = 0u, hw_tgt = 0u, hw_cur = 0u, freq_f32 = 0u;
+     uint32_t ps = 0u, tgt_ps = 0u;
++    uint32_t top, mv_ps, mv_top;
+ 
+     if (b == NULL || s == NULL || out == NULL || !b->running || b->faulted)
+         return AGXW_G17_BOOT_ERR_STATE;
+     memset(out, 0, sizeof(*out));
++    hp = agxw_g16_hw_params_for_boot(b);
++    top = hp->dvfs_top_state;
+ 
+     pp = (const uint8_t *)s->init[AGXW_G15_ID_POWER_PERFORMANCE].buf.cpu;
+     if (pp != NULL)
+@@ -2299,30 +2553,32 @@ int agxw_g15_boot_read_perf(const struct agxw_g17_boot *b, struct agxw_g17_perf_
+         freq_f32 = ld32(pp, 0x58u);
+     }
+ 
+-    if (hw_cur > 0u && hw_cur <= G15C_TOP_STATE)
++    if (hw_cur > 0u && hw_cur <= top)
+         ps = hw_cur;
+-    else if (hw_act > 0u && hw_act <= G15C_TOP_STATE)
++    else if (hw_act > 0u && hw_act <= top)
+         ps = hw_act;
+-    else if (s->has_stats_pstate != 0u && s->last_stats_pstate <= G15C_TOP_STATE)
++    else if (s->has_stats_pstate != 0u && s->last_stats_pstate <= top)
+         ps = s->last_stats_pstate;
+ 
+-    if (ps > G15C_TOP_STATE)
+-        ps = G15C_TOP_STATE;
++    if (ps > top)
++        ps = top;
+ 
+-    if (hw_tgt > 0u && hw_tgt <= G15C_TOP_STATE)
++    if (hw_tgt > 0u && hw_tgt <= top)
+         tgt_ps = hw_tgt;
+     else
+         tgt_ps = s->pstate_cap / 100u;
+-    if (tgt_ps > G15C_TOP_STATE)
+-        tgt_ps = G15C_TOP_STATE;
++    if (tgt_ps > top)
++        tgt_ps = top;
+ 
++    mv_ps = ps < G15C_DVFS_COUNT ? ps : G15C_TOP_STATE;
++    mv_top = top < G15C_DVFS_COUNT ? top : G15C_TOP_STATE;
+     out->actual_pstate = ps;
+     out->tgt_pstate = tgt_ps;
+-    out->max_pstate = G15C_TOP_STATE;
+-    out->freq_mhz = g15c_freq_a[ps];
+-    out->max_freq_mhz = g15c_freq_a[G15C_TOP_STATE];
+-    out->voltage_mv = g15c_core_mv[ps][0];
+-    out->max_voltage_mv = g15c_core_mv[G15C_TOP_STATE][0];
++    out->max_pstate = top;
++    out->freq_mhz = hp->freq_mhz[ps];
++    out->max_freq_mhz = hp->freq_mhz[top];
++    out->voltage_mv = g15c_core_mv[mv_ps][0];
++    out->max_voltage_mv = g15c_core_mv[mv_top][0];
+     out->freq_f32_bits = freq_f32;
+     out->effort = b->current_effort;
+     return 0;
+diff --git a/drivers/AppleAgxWddm/core/agxw_g15_boot.h b/drivers/AppleAgxWddm/core/agxw_g15_boot.h
+index b157c30..f49ab50 100644
+--- a/drivers/AppleAgxWddm/core/agxw_g15_boot.h
++++ b/drivers/AppleAgxWddm/core/agxw_g15_boot.h
+@@ -66,6 +66,83 @@ enum agxw_g15_init_id {
+ #define AGXW_G15_DOORBELL_BASE UINT64_C(0x0083000000000000)
+ #define AGXW_G15_DEVCTL_DOORBELL UINT64_C(0x0084000000000011)
+ 
++/* Single-ASC AGX3 hardware/firmware ABI differences: M3 Max (G15C) vs M4 (G16G/G16S/G16C).
++ * Grounded in G15C-26B123-FAILURE-MODEL.md and live Mac16,5 (T6041) IODT. */
++#define AGX_G15C_TA_SELECTORS 79u
++#define AGX_G15C_FS_SELECTORS 84u
++#define AGX_G15C_COMP_SELECTORS 35u
++#define AGX_G15C_HANDOFF_STATUS_OFF 0x638u
++#define AGX_G15C_GLOBALS_CALIB_OFF 0u /* G15C: NEVER write +0xe0c */
++#define AGX_G15C_GLOBALS_SOFT_FAULT_OFF 0x1235u
++#define AGX_G15C_IO_SLOT33_OFF 0xd50000u
++#define AGX_G15C_IO_SLOT37_LEN 0x20000u
++
++#define AGX_G16_TA_SELECTORS 66u
++#define AGX_G16_FS_SELECTORS 82u
++#define AGX_G16_COMP_SELECTORS 24u
++#define AGX_G16_HANDOFF_STATUS_OFF 0x648u
++#define AGX_G16_GLOBALS_OFF 0xe0cu
++#define AGX_G16_GLOBALS_VAL 250u
++#define AGX_G16_GLOBALS_SOFT_FAULT_OFF 0xe2cu
++#define AGX_G16_IO_SLOT33_OFF 0xd58000u
++#define AGX_G16_IO_SLOT37_LEN 0x8000u
++
++#define AGXW_G15_MAX_IOMAPS 24u
++#define AGXW_G16_MAX_OPPS 16u
++
++/* IO-map slot descriptor (MAIN + 0x640, stride 0x28).
++ * mode == 2 (AGXW_G15_PROT_MMIO_RW / readwrite = 1), mode == 0 (MMIO_RO).
++ * All PMP / SOC-DEV-PS-REQ slots MUST be mode == 2 and 0x4000-aligned. */
++struct agxw_g15_iomap_desc {
++    uint8_t slot;
++    uint8_t mode;
++    uint32_t length;
++    uint32_t requested;
++    uint64_t pa;
++    uint64_t tag;
++};
++
++/* Immutable single-ASC AGX3 per-profile hardware descriptor (G15C / G16G / G16S / G16C). */
++struct agxw_g16_hw_params {
++    uint32_t profile_id;
++    uint32_t chip_id;
++    uint32_t gpu_generation;
++    uint32_t gpu_variant; /* ASCII: 'C', 'G', 'S' */
++    uint32_t id_variant_hw; /* SGX ID_VERSION [23:16]: 1='G', 2='S', 4='C' */
++    uint32_t num_clusters;
++    uint32_t cores_per_cluster;
++    uint32_t max_cores;
++    uint32_t active_mcc_mask;
++    uint32_t handoff_status_off;     /* 0x638 (G15C) or 0x648 (G16) */
++    uint32_t globals_off;            /* 0 (G15C, skip!) or 0xe0c (G16) */
++    uint32_t globals_val;            /* 0 (G15C) or 250 (G16) */
++    uint32_t globals_soft_fault_off; /* 0x1235 (G15C) or 0xe2c (G16) */
++    uint32_t ta_selectors;           /* 79 (G15C) or 66 (G16) */
++    uint32_t fs_selectors;           /* 84 (G15C) or 82 (G16) */
++    uint32_t comp_selectors;         /* 35 (G15C) or 24 (G16) */
++    uint32_t io_slot33_off;          /* 0xd50000 (G15C) or 0xd58000 (G16) */
++    uint32_t io_slot37_len;          /* 0x20000 (G15C) or 0x8000 (G16) */
++    uint64_t sgx_base;
++    uint64_t sgx_size;
++    uint64_t asc_base;
++    uint64_t asc_size;
++    uint64_t pmp_ps_req_pa;          /* PMP SOC-DEV-PS-REQ PA (RW, 0x4000-aligned) */
++    uint64_t fw_text_size;
++    uint64_t fw_data_size;
++    uint64_t fw_shared_ro_size;
++    uint32_t dvfs_count;
++    uint32_t dvfs_top_state;
++    uint32_t freq_mhz[AGXW_G16_MAX_OPPS];
++    const struct agxw_g15_iomap_desc *iomaps;
++    uint32_t iomap_count;
++};
++
++/* Lookup immutable single-ASC AGX3 descriptor by enum agxw_profile_id.
++ * Returns NULL for non-single-ASC profiles (G14, J813, unknown). */
++const struct agxw_g16_hw_params *agxw_g16_hw_params_for_profile(uint32_t profile_id);
++/* Resolve descriptor for a running boot (0 defaults to AGXW_PROFILE_J516C). */
++const struct agxw_g16_hw_params *agxw_g16_hw_params_for_boot(const struct agxw_g17_boot *b);
++
+ /* Firmware-side object handle allocated in host window [0xfffffc2000000000..0xfffffc2ff8000000). */
+ struct agxw_g15_fw_obj {
+     struct agxw_g17_buffer buf;
+@@ -113,6 +190,7 @@ struct agxw_g15_boot_state {
+     uint8_t crashlog_echoed;
+     uint8_t log_buffer_sent;
+     uint8_t boot_ready;
++    uint32_t profile_id; /* enum agxw_profile_id (AGXW_PROFILE_J516C or G16G/G16S/G16C) */
+ };
+ 
+ /* Core boot/lifecycle entrypoints dispatched from agxw_agx3_boot.c when config.is_g15c != 0. */
+diff --git a/drivers/AppleAgxWddm/core/agxw_g15_job.c b/drivers/AppleAgxWddm/core/agxw_g15_job.c
+index c7cb5c0..db62975 100644
+--- a/drivers/AppleAgxWddm/core/agxw_g15_job.c
++++ b/drivers/AppleAgxWddm/core/agxw_g15_job.c
+@@ -204,6 +204,87 @@ static const uint32_t g15_cp_sel[35] = {
+     0x10071u,
+ };
+ 
++/* M4 G16 selector tables (AGX_G16_TA_SELECTORS=66, FS=82, COMP=24;
++ * G15C-26B123-FAILURE-MODEL.md item 17). Each index maps into the canonical
++ * per-work value array in encode_{ta,fs,compute}_work() so G15C stays byte-
++ * identical while G16 emits the exact 66 / 82 / 24 selector record counts. */
++static const uint8_t g16_ta_idx[AGX_G16_TA_SELECTORS] = {
++    0u,  1u,  2u,  3u,  6u,  7u,  8u,  9u,  10u, 11u, 12u, 13u, 14u, 15u, 16u, 17u, 18u,
++    19u, 20u, 23u, 25u, 26u, 31u, 33u, 37u, 38u, 39u, 40u, 41u, 42u, 43u, 44u, 45u, 46u,
++    47u, 48u, 49u, 50u, 51u, 52u, 53u, 54u, 55u, 56u, 57u, 58u, 59u, 60u, 61u, 62u, 63u,
++    64u, 65u, 66u, 67u, 68u, 69u, 70u, 71u, 72u, 73u, 74u, 75u, 76u, 77u, 78u,
++};
++
++static const uint32_t g16_ta_sel[AGX_G16_TA_SELECTORS] = {
++    0x1748u,  0x10141u, 0x1c039u, 0x1c9c8u, 0x1c0a1u, 0x1c031u, 0x1c9c0u, 0x1c051u, 0x1c061u,
++    0x10149u, 0x10139u, 0x10111u, 0x1c9b0u, 0x10119u, 0x1c9b8u, 0x1c958u, 0x1c950u, 0x1c930u,
++    0x1c880u, 0x1c890u, 0x1c079u, 0x1c9d8u, 0x1c9a8u, 0x10151u, 0x1c1b1u, 0x1c1b9u, 0x1c8f8u,
++    0x1c0b1u, 0x1c850u, 0x10131u, 0x10121u, 0x10129u, 0x101b9u, 0x1c069u, 0x1c071u, 0x1c081u,
++    0x1c0a9u, 0x10171u, 0x10169u, 0xa309u,  0x1c8e0u, 0x1c8e8u, 0x1c898u, 0x101e1u, 0x1c9e8u,
++    0x1a099u, 0x1a0a1u, 0x1a069u, 0x1a071u, 0x1a0c9u, 0x1a0d1u, 0x101c9u, 0xd471u,  0x1a0f1u,
++    0x10799u, 0x1c830u, 0x1ca30u, 0x16c39u, 0x1c910u, 0xa5a1u,  0xd419u,  0x1ca10u, 0x14a1u,
++    0xa349u,  0x10061u, 0x14308u,
++};
++
++static const uint8_t g16_fs_idx[AGX_G16_FS_SELECTORS] = {
++    0u,  1u,  2u,  3u,  4u,  5u,  6u,  7u,  8u,  9u,  10u, 11u, 12u, 13u, 14u, 15u, 16u,
++    17u, 18u, 19u, 20u, 21u, 22u, 23u, 24u, 25u, 26u, 27u, 28u, 29u, 30u, 31u, 32u, 33u,
++    34u, 35u, 36u, 37u, 38u, 39u, 40u, 41u, 42u, 43u, 44u, 45u, 46u, 47u, 48u, 49u, 50u,
++    51u, 52u, 53u, 54u, 55u, 56u, 57u, 58u, 59u, 60u, 61u, 62u, 64u, 66u, 67u, 68u, 69u,
++    70u, 71u, 72u, 73u, 74u, 75u, 76u, 77u, 78u, 79u, 80u, 81u, 82u, 83u,
++};
++
++static const uint32_t g16_fs_sel[AGX_G16_FS_SELECTORS] = {
++    0x1739u,  0x10009u, 0x15379u, 0x15381u, 0x15369u, 0x15371u, 0x15131u, 0x15139u, 0x100a1u,
++    0x15069u, 0x15071u, 0x16058u, 0x10019u, 0x100b1u, 0x16030u, 0x100d9u, 0xa301u,  0x10791u,
++    0x16098u, 0x15109u, 0x15101u, 0x15021u, 0x15211u, 0x15049u, 0x10051u, 0x15321u, 0x15301u,
++    0x15309u, 0x15311u, 0x15319u, 0x15349u, 0x15351u, 0x15329u, 0x15331u, 0x15339u, 0x15341u,
++    0x15231u, 0x15221u, 0x15239u, 0x15229u, 0x15401u, 0x15421u, 0x15409u, 0x15429u, 0x153c1u,
++    0x15411u, 0x153c9u, 0x15431u, 0x153d1u, 0x15419u, 0x153d9u, 0x15439u, 0x16429u, 0x16060u,
++    0x16431u, 0x10039u, 0x16020u, 0x16451u, 0x15359u, 0x100b8u, 0x16461u, 0x16090u, 0x101e9u,
++    0x16068u, 0x1a0a9u, 0x1a0b1u, 0x1a079u, 0x1a081u, 0x1a0d9u, 0x1a0e1u, 0x101c1u, 0xd469u,
++    0x1a0f9u, 0xa5a9u,  0xd429u,  0x160e0u, 0x1499u,  0xa341u,  0x1c838u, 0x1ca28u, 0x10069u,
++    0x14048u,
++};
++
++static const uint8_t g16_cp_idx[AGX_G16_COMP_SELECTORS] = {
++    0u,  1u,  2u,  6u,  7u,  8u,  17u, 18u, 19u, 20u, 21u, 22u,
++    23u, 24u, 25u, 26u, 27u, 28u, 29u, 30u, 31u, 32u, 33u, 34u,
++};
++
++static const uint32_t g16_cp_sel[AGX_G16_COMP_SELECTORS] = {
++    0x1a510u, 0x1a420u, 0x1a4d0u, 0x1a440u, 0x1a458u, 0x101d9u, 0x1a0e9u, 0x107a1u,
++    0xa599u,  0xd411u,  0x1a540u, 0x14a9u,  0xa351u,  0x10201u, 0x10428u, 0x14028u,
++    0x14070u, 0x10099u, 0x10091u, 0xa5c1u,  0xa5c9u,  0x10229u, 0x140a8u, 0x10071u,
++};
++
++_Static_assert(sizeof(g16_ta_sel) / sizeof(g16_ta_sel[0]) == AGX_G16_TA_SELECTORS,
++               "G16 TA selector count");
++_Static_assert(sizeof(g16_fs_sel) / sizeof(g16_fs_sel[0]) == AGX_G16_FS_SELECTORS,
++               "G16 FS selector count");
++_Static_assert(sizeof(g16_cp_sel) / sizeof(g16_cp_sel[0]) == AGX_G16_COMP_SELECTORS,
++               "G16 Compute selector count");
++
++static const struct agxw_g16_selector_desc g15c_selector_desc = {
++    g15_ta_sel, NULL, AGX_G15C_TA_SELECTORS,
++    g15_fs_sel, NULL, AGX_G15C_FS_SELECTORS,
++    g15_cp_sel, NULL, AGX_G15C_COMP_SELECTORS,
++};
++
++static const struct agxw_g16_selector_desc g16_selector_desc = {
++    g16_ta_sel, g16_ta_idx, AGX_G16_TA_SELECTORS,
++    g16_fs_sel, g16_fs_idx, AGX_G16_FS_SELECTORS,
++    g16_cp_sel, g16_cp_idx, AGX_G16_COMP_SELECTORS,
++};
++
++const struct agxw_g16_selector_desc *agxw_g16_selector_desc_for_profile(uint32_t profile_id)
++{
++    if (profile_id == AGXW_PROFILE_G16G || profile_id == AGXW_PROFILE_G16S ||
++        profile_id == AGXW_PROFILE_G16C)
++        return &g16_selector_desc;
++    return &g15c_selector_desc;
++}
++
+ /* ---- State structures -------------------------------------------------------------- */
+ 
+ struct g15_kobj {
+@@ -1103,13 +1184,26 @@ static void encode_ta_work(struct agxw_g15_boot_state *bs, struct agxw_g15_job_s
+         G15_USC_BASE,
+         33u, /* 0x14308: 26B123 shared render UMA free-list slot */
+     };
++    const struct agxw_g16_selector_desc *sel =
++        agxw_g16_selector_desc_for_profile(bs != NULL ? bs->profile_id : 0u);
+     uint64_t act_ta = bs->init[AGXW_G15_ID_ACTIVITY_TILER].va + 4u;
+     uint64_t work = ru->ta_work.va;
+ 
+     memset(w, 0, TA_WORK_SIZE);
+     memset(q, 0, TA_SEQ_SIZE);
+ 
+-    encode_regs(w + TA_REGS_OFF, g15_ta_sel, val, 79u);
++    if (sel->ta_val_idx == NULL)
++    {
++        encode_regs(w + TA_REGS_OFF, sel->ta_sel, val, sel->ta_count);
++    }
++    else
++    {
++        for (uint32_t i = 0; i < sel->ta_count; i++)
++        {
++            put32(w + TA_REGS_OFF, (size_t)i * 12u, sel->ta_sel[i]);
++            put64(w + TA_REGS_OFF, (size_t)i * 12u + 4u, val[sel->ta_val_idx[i]]);
++        }
++    }
+     put32(w, 0x00u, 0u); /* work_type::TA */
+     put64(w, 0x04u, ta_counter);
+     put32(w, 0x0cu, ctx);
+@@ -1119,8 +1213,8 @@ static void encode_ta_work(struct agxw_g15_boot_state *bs, struct agxw_g15_job_s
+     put64(w, 0x28u, ru->scene.va);
+     put64(w, 0x30u, ru->scene.va + 0x100u);
+     put64(w, 0x740u, ru->ta_work.lower_va + TA_REGS_OFF);
+-    put16(w, 0x748u, 79u);
+-    put16(w, 0x74au, (uint16_t)(79u * 12u));
++    put16(w, 0x748u, (uint16_t)sel->ta_count);
++    put16(w, 0x74au, (uint16_t)(sel->ta_count * 12u));
+     put64(w, 0x760u, ru->tpc_fw);
+     put64(w, 0x768u, geo->tpc_bytes);
+     put64(w, 0x770u, ru->ta_seq.va);
+@@ -1276,13 +1370,26 @@ static void encode_fs_work(struct agxw_g15_boot_state *bs, struct agxw_g15_job_s
+         G15_USC_BASE,
+         33u, /* 0x14048: 26B123 shared render UMA free-list slot */
+     };
++    const struct agxw_g16_selector_desc *sel =
++        agxw_g16_selector_desc_for_profile(bs != NULL ? bs->profile_id : 0u);
+     uint64_t act_fs = bs->init[AGXW_G15_ID_ACTIVITY_FRAGMENT].va + 8u;
+     uint64_t work = ru->fs_work.va;
+ 
+     memset(w, 0, FS_WORK_SIZE);
+     memset(q, 0, FS_SEQ_SIZE);
+ 
+-    encode_regs(w + FS_REGS_OFF, g15_fs_sel, val, 84u);
++    if (sel->fs_val_idx == NULL)
++    {
++        encode_regs(w + FS_REGS_OFF, sel->fs_sel, val, sel->fs_count);
++    }
++    else
++    {
++        for (uint32_t i = 0; i < sel->fs_count; i++)
++        {
++            put32(w + FS_REGS_OFF, (size_t)i * 12u, sel->fs_sel[i]);
++            put64(w + FS_REGS_OFF, (size_t)i * 12u + 4u, val[sel->fs_val_idx[i]]);
++        }
++    }
+     put32(w, 0x00u, 1u); /* work_type::FS */
+     put64(w, 0x04u, fs_counter);
+     put32(w, 0x0cu, ctx);
+@@ -1300,8 +1407,8 @@ static void encode_fs_work(struct agxw_g15_boot_state *bs, struct agxw_g15_job_s
+     put32(w, 0x68u, geo->blocks);
+     put32(w, 0x78u, geo->tiles);
+     put64(w, 0x780u, ru->fs_work.lower_va + FS_REGS_OFF);
+-    put16(w, 0x788u, 84u);
+-    put16(w, 0x78au, (uint16_t)(84u * 12u));
++    put16(w, 0x788u, (uint16_t)sel->fs_count);
++    put16(w, 0x78au, (uint16_t)(sel->fs_count * 12u));
+     /* Firmware parameter mirrors */
+     put64(w, 0x7a0u, u->depth_bias_base);
+     put64(w, 0x7b0u, u->scissor_base);
+@@ -1462,16 +1569,30 @@ static void encode_compute_work(struct agxw_g15_boot_state *bs, struct agxw_g15_
+         G15_USC_BASE,            /* 0x10071: USC_EXEC_BASE_CP */
+     };
+ 
++    const struct agxw_g16_selector_desc *sel =
++        agxw_g16_selector_desc_for_profile(bs != NULL ? bs->profile_id : 0u);
++
+     memset(w, 0, CP_WORK_COPY_BYTES);
+     memset(q, 0, CP_SEQ_SIZE);
+ 
+-    encode_regs(w + CP_REGS_OFF, g15_cp_sel, val, 35u);
++    if (sel->cp_val_idx == NULL)
++    {
++        encode_regs(w + CP_REGS_OFF, sel->cp_sel, val, sel->cp_count);
++    }
++    else
++    {
++        for (uint32_t i = 0; i < sel->cp_count; i++)
++        {
++            put32(w + CP_REGS_OFF, (size_t)i * 12u, sel->cp_sel[i]);
++            put64(w + CP_REGS_OFF, (size_t)i * 12u + 4u, val[sel->cp_val_idx[i]]);
++        }
++    }
+     put32(w, 0x00u, 3u); /* work_type::COMPUTE */
+     put32(w, 0x0cu, ctx);
+     put64(w, 0x10u, gs->compute_notifier.va + NOTIFIER_CP_REC);
+     put64(w, 0x720u, cu->work.lower_va + CP_REGS_OFF);
+-    put16(w, 0x728u, 35u);
+-    put16(w, 0x72au, (uint16_t)(35u * 12u));
++    put16(w, 0x728u, (uint16_t)sel->cp_count);
++    put16(w, 0x72au, (uint16_t)(sel->cp_count * 12u));
+     put64(w, 0x760u, seq_va);
+     put32(w, 0x768u, CP_SEQ_SIZE);
+     put64(w, 0x798u, pre);
+diff --git a/drivers/AppleAgxWddm/core/agxw_g15_job.h b/drivers/AppleAgxWddm/core/agxw_g15_job.h
+index e04b814..fcaebde 100644
+--- a/drivers/AppleAgxWddm/core/agxw_g15_job.h
++++ b/drivers/AppleAgxWddm/core/agxw_g15_job.h
+@@ -18,6 +18,24 @@
+ extern "C" {
+ #endif
+ 
++/* Parameterized register selector descriptor for single-ASC AGX3 jobs:
++ * G15C (79 TA / 84 FS / 35 Compute) vs M4 G16 (66 TA / 82 FS / 24 Compute). */
++struct agxw_g16_selector_desc {
++    const uint32_t *ta_sel;
++    const uint8_t *ta_val_idx;
++    uint32_t ta_count;
++    const uint32_t *fs_sel;
++    const uint8_t *fs_val_idx;
++    uint32_t fs_count;
++    const uint32_t *cp_sel;
++    const uint8_t *cp_val_idx;
++    uint32_t cp_count;
++};
++
++/* Returns the immutable selector descriptor for AGXW_PROFILE_J516C or
++ * AGXW_PROFILE_G16G/G16S/G16C (0 defaults to J516C for legacy callers). */
++const struct agxw_g16_selector_desc *agxw_g16_selector_desc_for_profile(uint32_t profile_id);
++
+ int agxw_g15_job_open(struct agxw_g17_job *job, struct agxw_g17_boot *boot,
+                       const struct agxw_g17_job_ops *ops, const uint8_t *gfx_data_view,
+                       const struct agxw_g17_job_vm *vm, const void *first, size_t first_bytes);
+diff --git a/drivers/AppleAgxWddm/core/agxw_profile.c b/drivers/AppleAgxWddm/core/agxw_profile.c
+index 81304e2..e90f6ee 100644
+--- a/drivers/AppleAgxWddm/core/agxw_profile.c
++++ b/drivers/AppleAgxWddm/core/agxw_profile.c
+@@ -50,6 +50,44 @@ static const struct agxw_hardware_profile profiles[] = {
+      UINT64_C(0x1100000000),
+      UINT64_C(0x4000000000),
+      UINT64_C(0x1000000000)},
++    /* Apple M4 (T8132 G16G / T6040 G16S / T6041 G16C): 42/42 UAT with dual
++     * 32 MiB-aligned KMD driver ranges matching Mesa's
++     * agx_d3dkmt_plan_native_agx3_vm():
++     *   1. [0x10_0200_0000, 0x10_8000_0000) compact pass slots & PB_PAGE_LIST
++     *   2. [0x70_0000_0000, 0x71_0000_0000) CLIENT_APERTURE (UMA/TPC/CT/PB) */
++    {AGXW_PROFILE_G16G,
++     {42, 42},
++     UINT64_C(0x4000),
++     (UINT64_C(1) << 42) - UINT64_C(0x8000),
++     AGXW_G16_DRIVER_START,
++     AGXW_G16_DRIVER_END,
++     AGXW_G16_DRIVER2_START,
++     AGXW_G16_DRIVER2_END,
++     UINT64_C(0x1100000000),
++     UINT64_C(0x4000000000),
++     UINT64_C(0x1000000000)},
++    {AGXW_PROFILE_G16S,
++     {42, 42},
++     UINT64_C(0x4000),
++     (UINT64_C(1) << 42) - UINT64_C(0x8000),
++     AGXW_G16_DRIVER_START,
++     AGXW_G16_DRIVER_END,
++     AGXW_G16_DRIVER2_START,
++     AGXW_G16_DRIVER2_END,
++     UINT64_C(0x1100000000),
++     UINT64_C(0x4000000000),
++     UINT64_C(0x1000000000)},
++    {AGXW_PROFILE_G16C,
++     {42, 42},
++     UINT64_C(0x4000),
++     (UINT64_C(1) << 42) - UINT64_C(0x8000),
++     AGXW_G16_DRIVER_START,
++     AGXW_G16_DRIVER_END,
++     AGXW_G16_DRIVER2_START,
++     AGXW_G16_DRIVER2_END,
++     UINT64_C(0x1100000000),
++     UINT64_C(0x4000000000),
++     UINT64_C(0x1000000000)},
+ };
+ 
+ const struct agxw_hardware_profile *agxw_profile_lookup(uint32_t id)
+@@ -61,13 +99,32 @@ int agxw_profile_valid(const struct agxw_hardware_profile *profile)
+ {
+     /* Only immutable source-defined profiles; never dereference a foreign
+      * pointer to decide whether that pointer was valid. */
+-    return profile == &profiles[0] || profile == &profiles[1] || profile == &profiles[2];
++    for (size_t i = 0; i < sizeof(profiles) / sizeof(profiles[0]); i++)
++    {
++        if (profile == &profiles[i])
++            return 1;
++    }
++    return 0;
++}
++
++int agxw_profile_is_g16(const struct agxw_hardware_profile *profile)
++{
++    return agxw_profile_valid(profile) &&
++           (profile->id == AGXW_PROFILE_G16G || profile->id == AGXW_PROFILE_G16S ||
++            profile->id == AGXW_PROFILE_G16C);
++}
++
++int agxw_profile_is_single_asc_agx3(const struct agxw_hardware_profile *profile)
++{
++    return agxw_profile_valid(profile) &&
++           (profile->id == AGXW_PROFILE_J516C || agxw_profile_is_g16(profile));
+ }
+ 
+ int agxw_profile_is_42bit(const struct agxw_hardware_profile *profile)
+ {
+     return agxw_profile_valid(profile) &&
+-           (profile->id == AGXW_PROFILE_J813 || profile->id == AGXW_PROFILE_J516C);
++           (profile->id == AGXW_PROFILE_J813 || profile->id == AGXW_PROFILE_J516C ||
++            agxw_profile_is_g16(profile));
+ }
+ 
+ int agxw_profile_in_driver_range(const struct agxw_hardware_profile *profile,
+diff --git a/drivers/AppleAgxWddm/core/agxw_profile.h b/drivers/AppleAgxWddm/core/agxw_profile.h
+index 164d74e..707d7b4 100644
+--- a/drivers/AppleAgxWddm/core/agxw_profile.h
++++ b/drivers/AppleAgxWddm/core/agxw_profile.h
+@@ -10,7 +10,10 @@ enum agxw_profile_id
+ {
+     AGXW_PROFILE_G14 = 0,
+     AGXW_PROFILE_J813 = 1,
+-    AGXW_PROFILE_J516C = 2
++    AGXW_PROFILE_J516C = 2,
++    AGXW_PROFILE_G16G = 3, /* T8132 (Apple M4, G16G, 1 cluster, up to 10 cores) */
++    AGXW_PROFILE_G16S = 4, /* T6040 (Apple M4 Pro, G16S, 2 clusters, up to 20 cores) */
++    AGXW_PROFILE_G16C = 5  /* T6041 (Apple M4 Max, G16C, 4 clusters, up to 40 cores) */
+ };
+ struct agxw_hardware_profile
+ {
+@@ -18,7 +21,7 @@ struct agxw_hardware_profile
+     struct ntasi_agx_uat_params uat;
+     /* The client's GPU VA: [user_start, user_end) minus [private_start,
+      * private_end) and optional [private2_start, private2_end), the KMD's own.
+-     * J813: Linux m5/drm.rs user_range; J516c: dual 32 MiB-aligned G15C ranges. */
++     * J813: Linux m5/drm.rs user_range; J516c/G16: dual 32 MiB-aligned ranges. */
+     uint64_t user_start, user_end;
+     uint64_t private_start, private_end;
+     uint64_t private2_start, private2_end;
+@@ -30,6 +33,8 @@ struct agxw_hardware_profile
+ const struct agxw_hardware_profile *agxw_profile_lookup(uint32_t id);
+ int agxw_profile_valid(const struct agxw_hardware_profile *profile);
+ int agxw_profile_is_42bit(const struct agxw_hardware_profile *profile);
++int agxw_profile_is_g16(const struct agxw_hardware_profile *profile);
++int agxw_profile_is_single_asc_agx3(const struct agxw_hardware_profile *profile);
+ int agxw_profile_in_driver_range(const struct agxw_hardware_profile *profile,
+                                  uint64_t address, uint64_t size);
+ int agxw_profile_user_range(const struct agxw_hardware_profile *profile,
+diff --git a/drivers/AppleAgxWddm/core/agxw_unified_resources.c b/drivers/AppleAgxWddm/core/agxw_unified_resources.c
+index 07351fe..8b8cfb0 100644
+--- a/drivers/AppleAgxWddm/core/agxw_unified_resources.c
++++ b/drivers/AppleAgxWddm/core/agxw_unified_resources.c
+@@ -1,6 +1,7 @@
+ /* SPDX-License-Identifier: MIT */
+ #include "agxw_unified_resources.h"
+ #include "agxw_agx3_boot.h"
++#include "agxw_profile.h"
+ #include <string.h>
+ 
+ static uint32_t rd32(const uint8_t *p)
+@@ -234,3 +235,131 @@ int agxw_j516c_unified_resources(const struct agxw_unified_resource *memory,
+     *out = result;
+     return 0;
+ }
++
++int agxw_g16_gpu_resource_walk(const uint8_t *list, size_t bytes,
++    struct agxw_unified_resource memory[AGXW_UNIFIED_GPU_RESOURCES], size_t *count,
++    size_t *interrupt_count, struct agxw_unified_walk_report *report)
++{
++    struct agxw_unified_walk_report local, *r = report != NULL ? report : &local;
++    uint32_t entries;
++    size_t found = 0;
++    size_t irqs = 0;
++
++    memset(r, 0, sizeof(*r));
++    r->first_bad_index = UINT32_MAX;
++    if (count != NULL) *count = 0;
++    if (interrupt_count != NULL) *interrupt_count = 0;
++    if (list == NULL || memory == NULL || count == NULL ||
++        bytes < AGXW_UNIFIED_CM_LIST_HEADER_BYTES)
++        return walk_refuse(r, AGXW_UNIFIED_WALK_ARGUMENT, UINT32_MAX, 0);
++    r->full_lists = rd32(list);
++    if (r->full_lists != 1u)
++        return walk_refuse(r, AGXW_UNIFIED_WALK_LISTS, UINT32_MAX, 0);
++    entries = rd32(list + 16);
++    r->partials = entries;
++    if (entries > AGXW_UNIFIED_CM_MAX_PARTIALS)
++        return walk_refuse(r, AGXW_UNIFIED_WALK_CAP, UINT32_MAX, 0);
++    if (entries > (bytes - AGXW_UNIFIED_CM_LIST_HEADER_BYTES) / AGXW_UNIFIED_CM_DESCRIPTOR_BYTES)
++        return walk_refuse(r, AGXW_UNIFIED_WALK_TRUNCATED, UINT32_MAX, 0);
++    memset(memory, 0, AGXW_UNIFIED_GPU_RESOURCES * sizeof(*memory));
++    for (uint32_t i = 0; i < entries; i++) {
++        const uint8_t *d = list + AGXW_UNIFIED_CM_LIST_HEADER_BYTES +
++                           (size_t)i * AGXW_UNIFIED_CM_DESCRIPTOR_BYTES;
++        uint64_t start = (uint64_t)rd32(d + 4) | (uint64_t)rd32(d + 8) << 32;
++
++        if (d[0] == AGXW_UNIFIED_CM_TYPE_DEVICE_PRIVATE) {
++            r->private_entries++;
++            continue;
++        }
++        if (d[0] == AGXW_UNIFIED_CM_TYPE_INTERRUPT) {
++            if (irqs >= AGXW_UNIFIED_MAX_INTERRUPTS) {
++                r->other++;
++                return walk_refuse(r, AGXW_UNIFIED_WALK_OTHER_TYPE, i, d[0]);
++            }
++            irqs++;
++            continue;
++        }
++        if (d[0] != AGXW_UNIFIED_CM_TYPE_MEMORY) {
++            r->other++;
++            return walk_refuse(r, AGXW_UNIFIED_WALK_OTHER_TYPE, i, d[0]);
++        }
++        r->memory++;
++        if (found >= AGXW_UNIFIED_GPU_RESOURCES)
++            return walk_refuse(r, AGXW_UNIFIED_WALK_TOO_MANY, i, d[0]);
++        if (start == 0 || start > (uint64_t)INT64_MAX)
++            return walk_refuse(r, AGXW_UNIFIED_WALK_BAD_START, i, d[0]);
++        memory[found].start = start;
++        memory[found].length = rd32(d + 12);
++        memory[found].flags = (uint32_t)d[2] | (uint32_t)d[3] << 8;
++        found++;
++    }
++    if (found != AGXW_UNIFIED_GPU_RESOURCES)
++        return walk_refuse(r, AGXW_UNIFIED_WALK_TOO_FEW, UINT32_MAX, 0);
++    *count = found;
++    if (interrupt_count != NULL) *interrupt_count = irqs;
++    return 0;
++}
++
++int agxw_g16_gpu_resources(uint32_t profile_id,
++    const struct agxw_unified_resource *memory, size_t count,
++    size_t interrupt_count, agxw_unified_ram_overlap overlap, void *context,
++    struct agxw_unified_inventory *out)
++{
++    uint64_t bases[2];
++    uint64_t sizes[2];
++    const uint64_t minimum[7] = {
++        AGXW_G16_HANDOFF_MIN,     AGXW_G15C_TTBS_MIN,
++        AGXW_G15C_PAGETABLES_MIN, AGXW_G15C_SHARED_L2_MIN,
++        AGXW_G16C_TEXT_SIZE,      AGXW_G16C_DATA_SIZE,
++        AGXW_G16C_SHARED_RO_SIZE};
++    struct agxw_unified_inventory result;
++
++    if (out == NULL) return -1;
++    memset(out, 0, sizeof(*out));
++    if (memory == NULL || overlap == NULL ||
++        count != AGXW_UNIFIED_GPU_RESOURCES ||
++        interrupt_count > AGXW_UNIFIED_MAX_INTERRUPTS)
++        return -1;
++    if (profile_id == AGXW_PROFILE_G16G) {
++        bases[0] = AGXW_G16G_SGX_BASE;
++        bases[1] = AGXW_G16G_ASC_BASE;
++        sizes[0] = AGXW_G16G_SGX_SIZE;
++        sizes[1] = AGXW_G16G_ASC_SIZE;
++    } else if (profile_id == AGXW_PROFILE_G16S || profile_id == AGXW_PROFILE_G16C) {
++        bases[0] = AGXW_G16C_SGX_BASE;
++        bases[1] = AGXW_G16C_ASC_BASE;
++        sizes[0] = AGXW_G16C_SGX_SIZE;
++        sizes[1] = AGXW_G16C_ASC_SIZE;
++    } else {
++        return -1;
++    }
++
++    memset(&result, 0, sizeof(result));
++    for (size_t i = 0; i < count; i++) {
++        uint32_t flags = (i >= 2u) ? AGXW_UNIFIED_MEMORY_CACHEABLE : 0u;
++        if (memory[i].length == 0u || memory[i].start > UINT64_MAX - memory[i].length ||
++            ((memory[i].start | memory[i].length) & 0x3fffu) != 0u ||
++            memory[i].flags != flags)
++            return -2;
++        for (size_t j = 0; j < i; j++)
++            if (memory[i].start < memory[j].start + memory[j].length &&
++                memory[j].start < memory[i].start + memory[i].length)
++                return -2;
++        if (i < 2u && (memory[i].start != bases[i] || memory[i].length != sizes[i]))
++            return -2;
++        if (i >= 2u) {
++            size_t r = i - 2u;
++            if (memory[i].start < UINT64_C(0x10000000000) ||
++                memory[i].start >= (UINT64_C(1) << 42) ||
++                memory[i].length > (UINT64_C(1) << 42) - memory[i].start ||
++                memory[i].length < minimum[r] ||
++                (r >= 4u && memory[i].length != minimum[r]) ||
++                (r < 4u && memory[i].length > (16u << 20)) ||
++                overlap(context, memory[i].start, memory[i].length) != 0)
++                return -3;
++        }
++        result.gpu[i] = memory[i];
++    }
++    *out = result;
++    return 0;
++}
+diff --git a/drivers/AppleAgxWddm/core/agxw_unified_resources.h b/drivers/AppleAgxWddm/core/agxw_unified_resources.h
+index cce10a1..f806f74 100644
+--- a/drivers/AppleAgxWddm/core/agxw_unified_resources.h
++++ b/drivers/AppleAgxWddm/core/agxw_unified_resources.h
+@@ -91,4 +91,15 @@ int agxw_unified_resources_with_pool(
+ int agxw_j516c_unified_resources(const struct agxw_unified_resource *memory,
+     size_t count, size_t interrupt_count, agxw_unified_ram_overlap overlap,
+     void *context, struct agxw_unified_inventory *out);
++/* M4 (T8132 G16G / T6040 G16S / T6041 G16C) GOP-fallback (EnableDcpTakeover==0)
++ * GPU-only _CRS walk and validation: 2 MMIO (SGX, GFX-ASC) + 7 Cacheable iBoot
++ * carveouts (handoff, ttbs, pagetables, shared_l2, text, data, shared_ro) +
++ * 0..3 interrupts, with no DCP display windows required. */
++int agxw_g16_gpu_resource_walk(const uint8_t *list, size_t bytes,
++    struct agxw_unified_resource memory[AGXW_UNIFIED_GPU_RESOURCES], size_t *count,
++    size_t *interrupt_count, struct agxw_unified_walk_report *report);
++int agxw_g16_gpu_resources(uint32_t profile_id,
++    const struct agxw_unified_resource *memory, size_t count,
++    size_t interrupt_count, agxw_unified_ram_overlap overlap, void *context,
++    struct agxw_unified_inventory *out);
+ #endif
+diff --git a/drivers/AppleAgxWddm/km/AppleAgxWddm.c b/drivers/AppleAgxWddm/km/AppleAgxWddm.c
+index a62e1f1..a9747f2 100644
+--- a/drivers/AppleAgxWddm/km/AppleAgxWddm.c
++++ b/drivers/AppleAgxWddm/km/AppleAgxWddm.c
+@@ -792,6 +792,15 @@ static VOID AgxwPublishHardwareInformation(_In_ const AGXW_ADAPTER *Adapter)
+     } else if (profileId == AGXW_PROFILE_J516C) {
+         adapterString = L"Apple M3 Max GPU";
+         chipType = L"Apple M3 Max (G15C)";
++    } else if (profileId == AGXW_PROFILE_G16G) {
++        adapterString = L"Apple M4 GPU";
++        chipType = L"Apple M4 (G16G)";
++    } else if (profileId == AGXW_PROFILE_G16S) {
++        adapterString = L"Apple M4 Pro GPU";
++        chipType = L"Apple M4 Pro (G16S)";
++    } else if (profileId == AGXW_PROFILE_G16C) {
++        adapterString = L"Apple M4 Max GPU";
++        chipType = L"Apple M4 Max (G16C)";
+     }
+ 
+     if (AgxwG17LocalPoolReady(Adapter)) {
+@@ -1557,7 +1566,7 @@ static VOID AgxwUnifiedRecordFirstDrawState(PAGXW_ADAPTER adapter)
+ #if APPLE_DISPLAY_DIRECT_SESSION
+ static BOOLEAN AgxwHasDcpInterrupt(const AGXW_ADAPTER *Adapter)
+ {
+-    if (Adapter == NULL)
++    if (Adapter == NULL || AgxwIsG16UnifiedOwner(Adapter))
+         return FALSE;
+     return AgxwIsJ516cUnifiedOwner(Adapter)
+         ? (Adapter->J813InterruptCount >= 2u)
+@@ -1566,7 +1575,7 @@ static BOOLEAN AgxwHasDcpInterrupt(const AGXW_ADAPTER *Adapter)
+ 
+ static ULONG AgxwDcpSyncMsg(const AGXW_ADAPTER *Adapter)
+ {
+-    if (Adapter == NULL)
++    if (Adapter == NULL || AgxwIsG16UnifiedOwner(Adapter))
+         return 0u;
+     if (AgxwIsJ516cUnifiedOwner(Adapter))
+         return Adapter->J813InterruptCount >= 2u ? 1u : 0u;
+diff --git a/drivers/AppleAgxWddm/km/AppleAgxWddm.h b/drivers/AppleAgxWddm/km/AppleAgxWddm.h
+index a029076..465fb4b 100644
+--- a/drivers/AppleAgxWddm/km/AppleAgxWddm.h
++++ b/drivers/AppleAgxWddm/km/AppleAgxWddm.h
+@@ -3987,7 +3987,10 @@ typedef struct _AGXW_ADAPTER {
+      * allocation. Takes a reserved byte: no size or offset change. */
+     BOOLEAN J813FirstDrawLift;
+     BOOLEAN IsJ516cUnified;
+-    UCHAR J813NoProducerReserved[2];
++    /* enum agxw_profile_id for M4 G16 unified/GOP-fallback PDOs (0 = none/J813/J516c).
++     * Takes one byte from J813NoProducerReserved: no size or offset change. */
++    UCHAR UnifiedBoardProfileId;
++    UCHAR J813NoProducerReserved[1];
+     /* Producer S1 (D3): the one park of the oldest READY flip (a standard
+      * primary named by a live write set, or both snapshot slots unretired).
+      * The worker owns it; AgxwDisplayCancelPark clears it. The timer and its
+@@ -5141,12 +5144,31 @@ static __forceinline BOOLEAN AgxwIsJ516cUnifiedOwner(const AGXW_ADAPTER *Adapter
+            Adapter->HardwareProfile != NULL &&
+            Adapter->HardwareProfile->id == AGXW_PROFILE_J516C;
+ }
+-/* T6031 G15C's GPU UAT table walker does not snoop CPU data caches (Linux
+- * asahi mmu.rs clean_poc: true). Clean modified UAT table lines to PoC. */
++static __forceinline BOOLEAN AgxwIsG16UnifiedOwner(const AGXW_ADAPTER *Adapter)
++{
++    return Adapter != NULL && Adapter->StartMode == AGXW_START_MODE_FULL &&
++           Adapter->J813UnifiedResourcesReady &&
++           Adapter->HardwareProfile != NULL &&
++           agxw_profile_is_g16(Adapter->HardwareProfile) &&
++           (uint32_t)Adapter->UnifiedBoardProfileId == Adapter->HardwareProfile->id;
++}
++static __forceinline BOOLEAN AgxwIsSingleAscUnifiedOwner(const AGXW_ADAPTER *Adapter)
++{
++    return AgxwIsJ516cUnifiedOwner(Adapter) || AgxwIsG16UnifiedOwner(Adapter);
++}
++static __forceinline BOOLEAN AgxwAllowsInheritedFbFallback(const AGXW_ADAPTER *Adapter)
++{
++    return Adapter != NULL &&
++           (Adapter->IsT8112G14G ||
++            (Adapter->HardwareProfile != NULL &&
++             agxw_profile_is_g16(Adapter->HardwareProfile)));
++}
++/* T6031 G15C / M4 G16 GPU UAT table walkers do not snoop CPU data caches
++ * (Linux asahi mmu.rs clean_poc: true). Clean modified UAT table lines to PoC. */
+ static __forceinline BOOLEAN AgxwNeedsUatTableClean(const AGXW_ADAPTER *Adapter)
+ {
+     return Adapter != NULL && Adapter->HardwareProfile != NULL &&
+-           Adapter->HardwareProfile->id == AGXW_PROFILE_J516C;
++           agxw_profile_is_single_asc_agx3(Adapter->HardwareProfile);
+ }
+ static __forceinline VOID AgxwCleanDcachePoc(const VOID *Ptr, SIZE_T Len)
+ {
+@@ -5170,10 +5192,12 @@ static __forceinline BOOLEAN AgxwIsUnifiedOwner(const AGXW_ADAPTER *Adapter)
+ {
+     return Adapter != NULL && Adapter->StartMode == AGXW_START_MODE_FULL &&
+            Adapter->J813UnifiedResourcesReady && Adapter->HardwareProfile != NULL &&
+-           ((!Adapter->IsJ516cUnified &&
++           ((!Adapter->IsJ516cUnified && Adapter->UnifiedBoardProfileId == 0u &&
+              Adapter->HardwareProfile->id == AGXW_PROFILE_J813) ||
+             (Adapter->IsJ516cUnified &&
+-             Adapter->HardwareProfile->id == AGXW_PROFILE_J516C));
++             Adapter->HardwareProfile->id == AGXW_PROFILE_J516C) ||
++            (agxw_profile_is_g16(Adapter->HardwareProfile) &&
++             (uint32_t)Adapter->UnifiedBoardProfileId == Adapter->HardwareProfile->id));
+ }
+ static __forceinline BOOLEAN AgxwUsesAgx3Backend(const AGXW_ADAPTER *Adapter)
+ {
+diff --git a/drivers/AppleAgxWddm/km/AppleAgxWddmCaps.c b/drivers/AppleAgxWddm/km/AppleAgxWddmCaps.c
+index 73d455d..49d9a3f 100644
+--- a/drivers/AppleAgxWddm/km/AppleAgxWddmCaps.c
++++ b/drivers/AppleAgxWddm/km/AppleAgxWddmCaps.c
+@@ -667,35 +667,61 @@ static NTSTATUS AgxwQueryUnifiedRuntime(PAGXW_ADAPTER Adapter,
+     struct agxw_unified_runtime_capabilities *Output)
+ {
+     BOOLEAN isJ516c;
++    BOOLEAN isG16;
+     BOOLEAN completionOk;
++    BOOLEAN scanoutOk;
+     uint32_t expectedChipId;
+     uint32_t expectedGen;
+     uint32_t expectedVariant;
++    uint32_t profileId;
++    LONG scanoutMode;
+ 
+     RtlZeroMemory(Output, sizeof(*Output));
+     if (!AgxwIsUnifiedOwner(Adapter))
+         return STATUS_NOT_SUPPORTED;
+     isJ516c = AgxwIsJ516cUnifiedOwner(Adapter);
+-    completionOk = isJ516c
+-        ? (Adapter->DisplayScanoutCaps.completion_source ==
+-               APPLE_DISPLAY_COMPLETION_V27_D594_POLLED ||
+-           Adapter->DisplayScanoutCaps.completion_source ==
+-               APPLE_DISPLAY_COMPLETION_V27_D594_IRQ)
+-        : (Adapter->DisplayScanoutCaps.completion_source ==
+-               APPLE_DISPLAY_COMPLETION_H17G_D590_POLLED ||
+-           Adapter->DisplayScanoutCaps.completion_source ==
+-               APPLE_DISPLAY_COMPLETION_H17G_D590_IRQ);
+-    expectedChipId = isJ516c ? 0x6031u : 0x8142u;
+-    expectedGen = isJ516c ? 15u : 17u;
+-    expectedVariant = isJ516c ? (uint32_t)'C' : (uint32_t)'G';
++    isG16 = AgxwIsG16UnifiedOwner(Adapter);
++    profileId = AgxwHardwareProfile(Adapter)->id;
++    scanoutMode = InterlockedCompareExchange(&Adapter->DisplayScanoutMode, 0, 0);
++    if (isG16) {
++        expectedGen = 16u;
++        if (profileId == AGXW_PROFILE_G16G) {
++            expectedChipId = 0x8132u;
++            expectedVariant = (uint32_t)'G';
++        } else if (profileId == AGXW_PROFILE_G16S) {
++            expectedChipId = 0x6040u;
++            expectedVariant = (uint32_t)'S';
++        } else {
++            expectedChipId = 0x6041u;
++            expectedVariant = (uint32_t)'C';
++        }
++        /* M4 G16 bring-up supports safe GOP/inherited-FB fallback when
++         * EnableDcpTakeover == 0 alongside future DCP direct scanout. */
++        scanoutOk = (scanoutMode == AGXW_DISPLAY_SCANOUT_UNAVAILABLE &&
++                     Adapter->Display.FrameBuffer.base != NULL) ||
++                    scanoutMode == AGXW_DISPLAY_SCANOUT_DIRECT_V3;
++        completionOk = TRUE;
++    } else {
++        completionOk = isJ516c
++            ? (Adapter->DisplayScanoutCaps.completion_source ==
++                   APPLE_DISPLAY_COMPLETION_V27_D594_POLLED ||
++               Adapter->DisplayScanoutCaps.completion_source ==
++                   APPLE_DISPLAY_COMPLETION_V27_D594_IRQ)
++            : (Adapter->DisplayScanoutCaps.completion_source ==
++                   APPLE_DISPLAY_COMPLETION_H17G_D590_POLLED ||
++               Adapter->DisplayScanoutCaps.completion_source ==
++                   APPLE_DISPLAY_COMPLETION_H17G_D590_IRQ);
++        scanoutOk = (scanoutMode == AGXW_DISPLAY_SCANOUT_DIRECT_V3) &&
++                    (Adapter->DisplayScanoutCaps.retirement_model ==
++                     APPLE_DISPLAY_RETIREMENT_EXACT_SWAP);
++        expectedChipId = isJ516c ? 0x6031u : 0x8142u;
++        expectedGen = isJ516c ? 15u : 17u;
++        expectedVariant = isJ516c ? (uint32_t)'C' : (uint32_t)'G';
++    }
+     if (!Adapter->Started || Adapter->Stopping || Adapter->PnpRetainedStop ||
+         !Adapter->DisplayStarted || !Adapter->G17PrimaryWriteContract ||
+         Adapter->G17Session == NULL || Adapter->G17PrimaryPool == NULL ||
+-        InterlockedCompareExchange(&Adapter->DisplayScanoutMode, 0, 0) !=
+-            AGXW_DISPLAY_SCANOUT_DIRECT_V3 ||
+-        !completionOk ||
+-        Adapter->DisplayScanoutCaps.retirement_model !=
+-            APPLE_DISPLAY_RETIREMENT_EXACT_SWAP)
++        !scanoutOk || !completionOk)
+         return STATUS_DEVICE_NOT_READY;
+     if (Adapter->Identity.magic != AGXW_ADAPTER_IDENTITY_MAGIC ||
+         Adapter->Identity.version != AGXW_ADAPTER_IDENTITY_VERSION ||
+diff --git a/drivers/AppleAgxWddm/km/AppleAgxWddmDisplay.c b/drivers/AppleAgxWddm/km/AppleAgxWddmDisplay.c
+index f0294b0..db636e3 100644
+--- a/drivers/AppleAgxWddm/km/AppleAgxWddmDisplay.c
++++ b/drivers/AppleAgxWddm/km/AppleAgxWddmDisplay.c
+@@ -4609,7 +4609,7 @@ static VOID AgxwDisplayFlipWorkerRun(_Inout_ PAGXW_ADAPTER adapter)
+         if (InterlockedCompareExchange(
+                 &adapter->DisplayScanoutMode, 0, 0) ==
+             AGXW_DISPLAY_SCANOUT_UNAVAILABLE) {
+-            if (adapter->IsT8112G14G &&
++            if (AgxwAllowsInheritedFbFallback(adapter) &&
+                 adapter->Display.FrameBuffer.base != NULL &&
+                 adapter->Display.FrameBufferLength != 0u) {
+                 BOOLEAN copy_ok = TRUE;
+@@ -5766,7 +5766,7 @@ static NTSTATUS AgxwDisplayQueueMpoPlaneDisable(
+      * and on the unified owner (or T8112 inherited-framebuffer mode) it must
+      * not inherit a stale marker that would latch its zero PrimaryAddress. */
+     if (AgxwIsUnifiedOwner(Adapter) ||
+-        (Adapter->IsT8112G14G &&
++        (AgxwAllowsInheritedFbFallback(Adapter) &&
+          InterlockedCompareExchange(&Adapter->DisplayScanoutMode, 0, 0) ==
+              AGXW_DISPLAY_SCANOUT_UNAVAILABLE))
+         Adapter->DisplayFlipSlotSetAddressFlags[
+@@ -6093,7 +6093,7 @@ NTSTATUS AgxwDisplayQueueFlipForBlt(
+     scanout_mode = InterlockedCompareExchange(
+         &Adapter->DisplayScanoutMode, 0, 0);
+     if (scanout_mode != AGXW_DISPLAY_SCANOUT_DIRECT_V3 &&
+-        !(Adapter->IsT8112G14G &&
++        !(AgxwAllowsInheritedFbFallback(Adapter) &&
+           scanout_mode == AGXW_DISPLAY_SCANOUT_UNAVAILABLE))
+         return STATUS_NOT_SUPPORTED;
+     if (InterlockedCompareExchange(&Adapter->DisplayFlipPoisoned, 0, 0) != 0)
+@@ -6146,7 +6146,7 @@ NTSTATUS AgxwDisplayQueueFlipForBlt(
+      * FlipOnNextVSync or FROM_SET_ADDRESS marker would latch the blt's
+      * address. Other owners keep their blt latching as it is. */
+     if (AgxwIsUnifiedOwner(Adapter) ||
+-        (Adapter->IsT8112G14G &&
++        (AgxwAllowsInheritedFbFallback(Adapter) &&
+          scanout_mode == AGXW_DISPLAY_SCANOUT_UNAVAILABLE))
+         Adapter->DisplayFlipSlotSetAddressFlags[
+             (ULONG)(slot - &Adapter->DisplayFlipSlots[0])] = 0u;
+diff --git a/drivers/AppleAgxWddm/km/AppleAgxWddmMemoryPool.c b/drivers/AppleAgxWddm/km/AppleAgxWddmMemoryPool.c
+index 9802bb1..5d92576 100644
+--- a/drivers/AppleAgxWddm/km/AppleAgxWddmMemoryPool.c
++++ b/drivers/AppleAgxWddm/km/AppleAgxWddmMemoryPool.c
+@@ -1338,10 +1338,15 @@ NTSTATUS AgxwG17InitializePrimaryPool(PAGXW_ADAPTER Adapter)
+         return STATUS_INVALID_DEVICE_STATE;
+     pool = ExAllocatePool2(POOL_FLAG_NON_PAGED, sizeof(*pool), 'pPGA');
+     if (pool == NULL) return STATUS_INSUFFICIENT_RESOURCES;
+-    pool->TotalPages =
+-        (AgxwHardwareProfile(Adapter)->id == AGXW_PROFILE_J516C)
+-            ? AGXW_G17_PRIMARY_PAGES_J516C
+-            : AGXW_G17_PRIMARY_PAGES_J813;
++    {
++        uint32_t pid = AgxwHardwareProfile(Adapter)->id;
++        BOOLEAN multiCluster = (pid == AGXW_PROFILE_J516C ||
++                                pid == AGXW_PROFILE_G16S ||
++                                pid == AGXW_PROFILE_G16C);
++        pool->TotalPages = multiCluster
++                               ? AGXW_G17_PRIMARY_PAGES_J516C
++                               : AGXW_G17_PRIMARY_PAGES_J813;
++    }
+     pool->TotalChunks = pool->TotalPages / AGXW_G17_PRIMARY_CHUNK_PAGES;
+     low.QuadPart = 0;
+     high.QuadPart = (LONGLONG)((UINT64_C(1) << 42) - 1u);
+@@ -1391,8 +1396,12 @@ NTSTATUS AgxwG17InitializePrimaryPool(PAGXW_ADAPTER Adapter)
+     }
+     RtlInitializeBitMap(&pool->Used, pool->Bits, pool->TotalPages);
+ #if defined(_M_ARM64) && defined(_KERNEL_MODE)
+-    if (AgxwHardwareProfile(Adapter)->id == AGXW_PROFILE_J516C)
+-        AgxwG17StartPrimaryPoolHelpers(pool);
++    {
++        uint32_t pid = AgxwHardwareProfile(Adapter)->id;
++        if (pid == AGXW_PROFILE_J516C || pid == AGXW_PROFILE_G16S ||
++            pid == AGXW_PROFILE_G16C)
++            AgxwG17StartPrimaryPoolHelpers(pool);
++    }
+ #endif
+     KeMemoryBarrier();
+     Adapter->G17PrimaryPool = pool;
+diff --git a/drivers/AppleAgxWddm/km/AppleAgxWddmProfile.c b/drivers/AppleAgxWddm/km/AppleAgxWddmProfile.c
+index 1393b64..b971d9b 100644
+--- a/drivers/AppleAgxWddm/km/AppleAgxWddmProfile.c
++++ b/drivers/AppleAgxWddm/km/AppleAgxWddmProfile.c
+@@ -47,21 +47,34 @@ NTSTATUS AgxwSelectHardwareProfile(PAGXW_ADAPTER Adapter)
+         Adapter->StartMode != AGXW_START_MODE_G17_BOOT_PROBE &&
+         Adapter->StartMode != AGXW_START_MODE_G17_RENDER &&
+         !(Adapter->StartMode == AGXW_START_MODE_FULL &&
+-          Adapter->J813UnifiedResourcesReady && !Adapter->IsJ516cUnified))
++          Adapter->J813UnifiedResourcesReady && !Adapter->IsJ516cUnified &&
++          Adapter->UnifiedBoardProfileId == 0u))
+         return STATUS_NOT_SUPPORTED;
+     if (id == AGXW_PROFILE_J516C &&
+         !(Adapter->StartMode == AGXW_START_MODE_FULL &&
+           Adapter->J813UnifiedResourcesReady && Adapter->IsJ516cUnified))
+         return STATUS_NOT_SUPPORTED;
++    if (agxw_profile_is_g16(profile) &&
++        Adapter->StartMode != AGXW_START_MODE_CAPS_PROBE &&
++        !(Adapter->StartMode == AGXW_START_MODE_FULL &&
++          Adapter->J813UnifiedResourcesReady &&
++          (ULONG)Adapter->UnifiedBoardProfileId == id))
++        return STATUS_NOT_SUPPORTED;
+     /* The G17 startup is meaningless on any other profile; unified PDOs must
+-     * match their exact hardware profile (AURA8171 -> J813, AURA6031 -> J516C). */
+-    if (id != AGXW_PROFILE_J813 && (Adapter->StartMode == AGXW_START_MODE_G17_BOOT_PROBE ||
+-                                    Adapter->StartMode == AGXW_START_MODE_G17_RENDER ||
+-                                    (Adapter->J813UnifiedResourcesReady && !Adapter->IsJ516cUnified)))
++     * match their exact hardware profile (AURA8171 -> J813, AURA6031 -> J516C,
++     * APG28132 -> G16G, APG26040 -> G16S, APG26041 -> G16C). */
++    if (id != AGXW_PROFILE_J813 &&
++        (Adapter->StartMode == AGXW_START_MODE_G17_BOOT_PROBE ||
++         Adapter->StartMode == AGXW_START_MODE_G17_RENDER ||
++         (Adapter->J813UnifiedResourcesReady && !Adapter->IsJ516cUnified &&
++          Adapter->UnifiedBoardProfileId == 0u)))
+         return STATUS_NOT_SUPPORTED;
+     if (id != AGXW_PROFILE_J516C &&
+         Adapter->J813UnifiedResourcesReady && Adapter->IsJ516cUnified)
+         return STATUS_NOT_SUPPORTED;
++    if (Adapter->J813UnifiedResourcesReady && Adapter->UnifiedBoardProfileId != 0u &&
++        id != (ULONG)Adapter->UnifiedBoardProfileId)
++        return STATUS_NOT_SUPPORTED;
+     if (Adapter->HardwareProfile != NULL && Adapter->HardwareProfile != profile)
+         return STATUS_INVALID_DEVICE_STATE;
+     /* Same-profile G14 PnP restart retains the existing lifecycle contract.
+@@ -140,6 +153,10 @@ NTSTATUS AgxwQueryGpuVersion(PAGXW_ADAPTER Adapter,
+     static const WCHAR requested[] = L"Requested J813 G17 (unverified)";
+     static const WCHAR j516c_bios[] = L"Aura/Mu";
+     static const WCHAR j516c_arch[] = L"Apple T6031 G15C";
++    static const WCHAR g16g_arch[] = L"Apple T8132 G16G";
++    static const WCHAR g16s_arch[] = L"Apple T6040 G16S";
++    static const WCHAR g16c_arch[] = L"Apple T6041 G16C";
++    uint32_t profileId;
+ 
+     if (Query->OutputDataSize < sizeof(*version))
+     {
+@@ -147,12 +164,28 @@ NTSTATUS AgxwQueryGpuVersion(PAGXW_ADAPTER Adapter,
+     }
+     version = (struct agxw_gpu_version_wire *)Query->pOutputData;
+     RtlZeroMemory(version, Query->OutputDataSize);
+-    if (AgxwHardwareProfile(Adapter)->id == AGXW_PROFILE_J516C)
++    profileId = AgxwHardwareProfile(Adapter)->id;
++    if (profileId == AGXW_PROFILE_J516C)
+     {
+         RtlCopyMemory(version->BiosVersion, j516c_bios, sizeof(j516c_bios));
+         RtlCopyMemory(version->GpuArchitecture, j516c_arch, sizeof(j516c_arch));
+     }
+-    else if (AgxwHardwareProfile(Adapter)->id == AGXW_PROFILE_J813)
++    else if (profileId == AGXW_PROFILE_G16G)
++    {
++        RtlCopyMemory(version->BiosVersion, bios, sizeof(bios));
++        RtlCopyMemory(version->GpuArchitecture, g16g_arch, sizeof(g16g_arch));
++    }
++    else if (profileId == AGXW_PROFILE_G16S)
++    {
++        RtlCopyMemory(version->BiosVersion, bios, sizeof(bios));
++        RtlCopyMemory(version->GpuArchitecture, g16s_arch, sizeof(g16s_arch));
++    }
++    else if (profileId == AGXW_PROFILE_G16C)
++    {
++        RtlCopyMemory(version->BiosVersion, bios, sizeof(bios));
++        RtlCopyMemory(version->GpuArchitecture, g16c_arch, sizeof(g16c_arch));
++    }
++    else if (profileId == AGXW_PROFILE_J813)
+     {
+         RtlCopyMemory(version->BiosVersion, unverified, sizeof(unverified));
+         RtlCopyMemory(version->GpuArchitecture, requested, sizeof(requested));
+diff --git a/drivers/AppleAgxWddm/km/AppleAgxWddmUnified.c b/drivers/AppleAgxWddm/km/AppleAgxWddmUnified.c
+index 946bde2..237bfda 100644
+--- a/drivers/AppleAgxWddm/km/AppleAgxWddmUnified.c
++++ b/drivers/AppleAgxWddm/km/AppleAgxWddmUnified.c
+@@ -98,17 +98,24 @@ static int AgxwUnifiedRamOverlap(void *Context, uint64_t Base, uint64_t Bytes)
+     return 0;
+ }
+ 
+-/* Bounded exact hardware ID; matches ACPI\AURA8171 (J813) or ACPI\AURA6031 (J516c). */
+-static NTSTATUS AgxwUnifiedIdentity(PDEVICE_OBJECT Pdo, PBOOLEAN Match, PBOOLEAN IsJ516c)
++/* Bounded exact hardware ID; matches ACPI\AURA8171 (J813), ACPI\AURA6031 (J516c),
++ * or Apple M4 G16 PDOs ACPI\APG28132 (G16G), ACPI\APG26040 (G16S), ACPI\APG26041 (G16C). */
++static NTSTATUS AgxwUnifiedIdentity(PDEVICE_OBJECT Pdo, PBOOLEAN Match,
++                                    PBOOLEAN IsJ516c, PULONG G16ProfileId)
+ {
+     WCHAR ids[256];
+     ULONG bytes = 0;
+     NTSTATUS status;
+     UNICODE_STRING expectedJ813, expectedJ516c;
++    UNICODE_STRING expectedG16g, expectedG16s, expectedG16c;
+     RtlInitUnicodeString(&expectedJ813, L"ACPI\\AURA8171");
+     RtlInitUnicodeString(&expectedJ516c, L"ACPI\\AURA6031");
++    RtlInitUnicodeString(&expectedG16g, L"ACPI\\APG28132");
++    RtlInitUnicodeString(&expectedG16s, L"ACPI\\APG26040");
++    RtlInitUnicodeString(&expectedG16c, L"ACPI\\APG26041");
+     *Match = FALSE;
+     *IsJ516c = FALSE;
++    *G16ProfileId = 0u;
+     RtlZeroMemory(ids, sizeof(ids));
+     status = IoGetDeviceProperty(Pdo, DevicePropertyHardwareID, sizeof(ids), ids, &bytes);
+     if (!NT_SUCCESS(status)) return status;
+@@ -129,6 +136,15 @@ static NTSTATUS AgxwUnifiedIdentity(PDEVICE_OBJECT Pdo, PBOOLEAN Match, PBOOLEAN
+         } else if (RtlEqualUnicodeString(&current, &expectedJ516c, TRUE)) {
+             *Match = TRUE;
+             *IsJ516c = TRUE;
++        } else if (RtlEqualUnicodeString(&current, &expectedG16g, TRUE)) {
++            *Match = TRUE;
++            *G16ProfileId = AGXW_PROFILE_G16G;
++        } else if (RtlEqualUnicodeString(&current, &expectedG16s, TRUE)) {
++            *Match = TRUE;
++            *G16ProfileId = AGXW_PROFILE_G16S;
++        } else if (RtlEqualUnicodeString(&current, &expectedG16c, TRUE)) {
++            *Match = TRUE;
++            *G16ProfileId = AGXW_PROFILE_G16C;
+         }
+         i = end + 1;
+     }
+@@ -146,6 +162,7 @@ NTSTATUS AgxwUnifiedPreflight(PAGXW_ADAPTER Adapter,
+     PPHYSICAL_MEMORY_RANGE ram = NULL;
+     BOOLEAN match = FALSE;
+     BOOLEAN isJ516c = FALSE;
++    ULONG g16ProfileId = 0u;
+     BOOLEAN admitted = FALSE;
+     ULONG count = 0;
+     ULONG irqCount = 0;
+@@ -172,7 +189,7 @@ NTSTATUS AgxwUnifiedPreflight(PAGXW_ADAPTER Adapter,
+     if (Adapter == NULL || Dxgk == NULL || Handled == NULL ||
+         KeGetCurrentIrql() != PASSIVE_LEVEL) return STATUS_INVALID_PARAMETER;
+     *Handled = FALSE;
+-    status = AgxwUnifiedIdentity(Adapter->PhysicalDeviceObject, &match, &isJ516c);
++    status = AgxwUnifiedIdentity(Adapter->PhysicalDeviceObject, &match, &isJ516c, &g16ProfileId);
+     if (!NT_SUCCESS(status)) return status;
+     if (!match) return STATUS_SUCCESS;
+     *Handled = TRUE;
+@@ -210,7 +227,21 @@ NTSTATUS AgxwUnifiedPreflight(PAGXW_ADAPTER Adapter,
+             (SIZE_T)info.TranslatedResourceList->List[0].PartialResourceList.Count *
+                 AGXW_UNIFIED_CM_DESCRIPTOR_BYTES;
+         walked_list = TRUE;
+-        if (agxw_unified_resource_walk_ex((const uint8_t *)info.TranslatedResourceList, bytes,
++        if (g16ProfileId != 0u) {
++            /* M4 G16 bring-up uses safe GOP/inherited-FB + EL2 0xF4008000
++             * backlight fallback when EnableDcpTakeover == 0 (matching live-
++             * verified T8112); fail closed if DCP takeover is requested. */
++            ULONG enableDcp = 1u;
++            if (!AgxwUnifiedReadParameter(Adapter->PhysicalDeviceObject,
++                                          L"EnableDcpTakeover", &enableDcp) ||
++                enableDcp != 0u) {
++                status = STATUS_NOT_SUPPORTED; goto Done;
++            }
++            if (agxw_g16_gpu_resource_walk((const uint8_t *)info.TranslatedResourceList, bytes,
++                                           memory, &walked, &walkedIrqs, &walk.report) != 0) {
++                status = STATUS_DEVICE_CONFIGURATION_ERROR; goto Done;
++            }
++        } else if (agxw_unified_resource_walk_ex((const uint8_t *)info.TranslatedResourceList, bytes,
+                                        memory, &walked, &walkedIrqs, &walk.report) != 0) {
+             status = STATUS_DEVICE_CONFIGURATION_ERROR; goto Done;
+         }
+@@ -232,7 +263,12 @@ NTSTATUS AgxwUnifiedPreflight(PAGXW_ADAPTER Adapter,
+         }
+     }
+     ram = MmGetPhysicalMemoryRanges();
+-    if (isJ516c) {
++    if (g16ProfileId != 0u) {
++        if (agxw_g16_gpu_resources(g16ProfileId, memory, count, irqCount,
++                                   AgxwUnifiedRamOverlap, ram, &inventory) != 0) {
++            status = STATUS_DEVICE_CONFIGURATION_ERROR; goto Done;
++        }
++    } else if (isJ516c) {
+         if (agxw_j516c_unified_resources(
+                 memory, count, irqCount, AgxwUnifiedRamOverlap, ram,
+                 &inventory) != 0) {
+@@ -246,11 +282,18 @@ NTSTATUS AgxwUnifiedPreflight(PAGXW_ADAPTER Adapter,
+     /* Establish which backend owns the normalized snapshot. No MMIO, arm
+      * consumption, POST acquisition, firmware boot or adapter publication.
+      * The future start transaction must reuse this snapshot, never re-query. */
+-    status = AppleDisplayLibrarySetDirectResourceInventory(&Adapter->Display,
+-                         inventory.display, ASI_DIRECT_RESOURCE_COUNT);
++    if (g16ProfileId != 0u) {
++        /* Resourceless GOP/inherited-FB display mode: AppleDisplay acquires
++         * UEFI POST framebuffer + EL2 0xF4008000 backlight when EnableDcpTakeover == 0. */
++        status = AppleDisplayLibrarySetResourcelessInventory(&Adapter->Display, NULL);
++    } else {
++        status = AppleDisplayLibrarySetDirectResourceInventory(&Adapter->Display,
++                             inventory.display, ASI_DIRECT_RESOURCE_COUNT);
++    }
+     if (NT_SUCCESS(status)) {
+         Adapter->J813UnifiedResources = inventory;
+         Adapter->IsJ516cUnified = isJ516c;
++        Adapter->UnifiedBoardProfileId = (UCHAR)g16ProfileId;
+         Adapter->J813LocalPool = local_pool;
+         Adapter->J813HasLocalPool = has_local_pool;
+         Adapter->J813InterruptCount = irqCount;
+diff --git a/drivers/AppleAgxWddm/km/AppleAgxWddmUnifiedGpu.c b/drivers/AppleAgxWddm/km/AppleAgxWddmUnifiedGpu.c
+index 27871c5..35ed9a5 100644
+--- a/drivers/AppleAgxWddm/km/AppleAgxWddmUnifiedGpu.c
++++ b/drivers/AppleAgxWddm/km/AppleAgxWddmUnifiedGpu.c
+@@ -25,6 +25,7 @@
+ #include "agxw_agx3_bundle.h"
+ #include "agxw_agx3_job.h"
+ #include "agxw_agx3_pmc.h"
++#include "agxw_g15_boot.h"
+ #if APPLE_DISPLAY_DIRECT_SESSION
+ #include "AppleDisplayDirectSessionPlatform.h"
+ #endif
+@@ -132,10 +133,6 @@ static const uint64_t AgxwG17WindowBase[AGXW_G17_WINDOWS] = {
+     AGXW_G17_SGX_BASE, AGXW_G17_GFX_WRAPPER_BASE, AGXW_G17_GFX1_WRAPPER_BASE};
+ static const uint64_t AgxwG17WindowSize[AGXW_G17_WINDOWS] = {
+     AGXW_G17_SGX_SIZE, AGXW_G17_WRAPPER_SIZE, AGXW_G17_WRAPPER_SIZE};
+-static const uint64_t AgxwG15cWindowBase[2] = {
+-    AGXW_G15C_SGX_BASE, AGXW_G15C_ASC_BASE};
+-static const uint64_t AgxwG15cWindowSize[2] = {
+-    AGXW_G15C_SGX_SIZE, AGXW_G15C_ASC_SIZE};
+ 
+ /* ---- Memory ------------------------------------------------------------------ */
+ 
+@@ -329,7 +326,7 @@ static BOOLEAN AgxwG17IrqDrainRoleDirql(PAGXW_ADAPTER Adapter, uint32_t Role, LO
+              * well as completions. Always wake the completion DPC immediately,
+              * and coalesce duplicate ring-service wakes once the ring already has
+              * pending wakes so periodic statistics never overflow G17IrqRings[0]. */
+-            if (!in_boot && AgxwIsJ516cUnifiedOwner(Adapter) &&
++            if (!in_boot && AgxwIsSingleAscUnifiedOwner(Adapter) &&
+                 Role == AGXW_G17_ROLE_GFX && ep == 0x20u &&
+                 low == UINT64_C(0x0042000000000000))
+             {
+@@ -502,7 +499,7 @@ BOOLEAN AgxwG17InterruptRoutine(PAGXW_ADAPTER Adapter, ULONG MessageNumber)
+      * GPU ASC), drain both GPU roles when J813InterruptCount >= 2. On J516c
+      * (single GPU ASC), MessageNumber 1 is DCP IRQ 993 (already drained above),
+      * so never drain AGXW_G17_ROLE_GFX1. */
+-    if (!AgxwIsJ516cUnifiedOwner(Adapter) && MessageNumber == 1u)
++    if (!AgxwIsSingleAscUnifiedOwner(Adapter) && MessageNumber == 1u)
+     {
+         BOOLEAN c1, c0;
+         if (diag)
+@@ -526,7 +523,7 @@ BOOLEAN AgxwG17InterruptRoutine(PAGXW_ADAPTER Adapter, ULONG MessageNumber)
+                 &g_AgxwG17DiagIsrState,
+                 (LONG)(((cpu + 1u) << 16) | (2u << 8) | ((ULONG)depth & 0xffu)));
+         c0 = AgxwG17IrqDrainRoleDirql(Adapter, AGXW_G17_ROLE_GFX, armed, &wake_dpc);
+-        if (!AgxwIsJ516cUnifiedOwner(Adapter) && Adapter->J813InterruptCount >= 2u)
++        if (!AgxwIsSingleAscUnifiedOwner(Adapter) && Adapter->J813InterruptCount >= 2u)
+         {
+             if (diag)
+                 (VOID)InterlockedExchange(
+@@ -749,8 +746,9 @@ VOID AgxwG17IrqSilence(PAGXW_ADAPTER Adapter)
+     if (InterlockedCompareExchange(&Adapter->G17IrqArmed, 2, 1) == 1)
+         needSync = TRUE;
+ #if APPLE_DISPLAY_DIRECT_SESSION
+-    if (AgxwIsJ516cUnifiedOwner(Adapter) ? Adapter->J813InterruptCount >= 2u
+-                                         : Adapter->J813InterruptCount >= 3u)
++    if (!AgxwIsG16UnifiedOwner(Adapter) &&
++        (AgxwIsJ516cUnifiedOwner(Adapter) ? Adapter->J813InterruptCount >= 2u
++                                          : Adapter->J813InterruptCount >= 3u))
+     {
+         AppleDisplayDirectIrqSilence();
+         needSync = TRUE;
+@@ -1082,12 +1080,17 @@ static NTSTATUS AgxwG17FinalizeResources(struct agxw_g17_platform *P)
+         return STATUS_DEVICE_CONFIGURATION_ERROR;
+     if (P->config.is_g15c != 0u)
+     {
+-        for (uint32_t w = 0; w < 2u; w++)
+-            if (P->resources.base[w] != AgxwG15cWindowBase[w] ||
+-                P->resources.size[w] != AgxwG15cWindowSize[w])
+-                return STATUS_DEVICE_CONFIGURATION_ERROR;
+-        /* J516c _CRS indices 2..8: handoff, ttbs, pagetables, shared_l2, text,
+-         * data, shared_ro. */
++        uint32_t pid = P->config.single_asc_profile_id != 0u
++                           ? P->config.single_asc_profile_id
++                           : AGXW_PROFILE_J516C;
++        const struct agxw_g16_hw_params *hp = agxw_g16_hw_params_for_profile(pid);
++        if (hp == NULL)
++            return STATUS_DEVICE_CONFIGURATION_ERROR;
++        if (P->resources.base[0] != hp->sgx_base || P->resources.size[0] != hp->sgx_size ||
++            P->resources.base[1] != hp->asc_base || P->resources.size[1] != hp->asc_size)
++            return STATUS_DEVICE_CONFIGURATION_ERROR;
++        /* Single-ASC AGX3 (J516c / M4 G16) _CRS indices 2..8: handoff, ttbs,
++         * pagetables, shared_l2, text, data, shared_ro. */
+         P->config.regions[AGXW_G17_REGION_HANDOFF].physical = P->resources.base[2];
+         P->config.regions[AGXW_G17_REGION_HANDOFF].size = P->resources.size[2];
+         P->config.regions[AGXW_G17_REGION_TTBS].physical = P->resources.base[3];
+@@ -1179,11 +1182,26 @@ static NTSTATUS AgxwG17Map(struct agxw_g17_platform *P)
+ {
+     PHYSICAL_ADDRESS pa;
+     uint32_t win_count = P->config.is_g15c != 0u ? 2u : AGXW_G17_WINDOWS;
++    const struct agxw_g16_hw_params *hp = NULL;
++
++    if (P->config.is_g15c != 0u)
++    {
++        uint32_t pid = P->config.single_asc_profile_id != 0u
++                           ? P->config.single_asc_profile_id
++                           : AGXW_PROFILE_J516C;
++        hp = agxw_g16_hw_params_for_profile(pid);
++        if (hp == NULL)
++            return STATUS_DEVICE_CONFIGURATION_ERROR;
++    }
+ 
+     for (uint32_t w = 0; w < win_count; w++)
+     {
+-        uint64_t base = P->config.is_g15c != 0u ? AgxwG15cWindowBase[w] : AgxwG17WindowBase[w];
+-        uint64_t size = P->config.is_g15c != 0u ? AgxwG15cWindowSize[w] : AgxwG17WindowSize[w];
++        uint64_t base = P->config.is_g15c != 0u
++                            ? (w == 0u ? hp->sgx_base : hp->asc_base)
++                            : AgxwG17WindowBase[w];
++        uint64_t size = P->config.is_g15c != 0u
++                            ? (w == 0u ? hp->sgx_size : hp->asc_size)
++                            : AgxwG17WindowSize[w];
+         pa.QuadPart = (LONGLONG)base;
+         P->windows[w] = (PUCHAR)MmMapIoSpaceEx(pa, (SIZE_T)size,
+                                                PAGE_READWRITE | PAGE_NOCACHE);
+@@ -1916,7 +1934,9 @@ NTSTATUS AgxwG17BootSession(PAGXW_ADAPTER Adapter, const DXGKRNL_INTERFACE *Dxgk
+     if (p == NULL)
+         return STATUS_INSUFFICIENT_RESOURCES;
+     p->adapter = Adapter;
+-    p->config.is_g15c = AgxwHardwareProfile(Adapter)->id == AGXW_PROFILE_J516C ? 1u : 0u;
++    p->config.is_g15c =
++        agxw_profile_is_single_asc_agx3(AgxwHardwareProfile(Adapter)) ? 1u : 0u;
++    p->config.single_asc_profile_id = AgxwHardwareProfile(Adapter)->id;
+     p->resources.magic = 0x52373147u; /* 'G17R' */
+     p->boot.trace.magic = AGXW_G17_TRACE_MAGIC;
+     p->boot.trace.version = AGXW_G17_TRACE_VERSION;
+diff --git a/drivers/AppleAgxWddm/tests/AgxwContractTests.c b/drivers/AppleAgxWddm/tests/AgxwContractTests.c
+index ac23830..e41f1e9 100644
+--- a/drivers/AppleAgxWddm/tests/AgxwContractTests.c
++++ b/drivers/AppleAgxWddm/tests/AgxwContractTests.c
+@@ -2121,6 +2121,65 @@ static void test_va_layouts(void)
+                                                   &j813) == -1,
+               "J813 submit reading the driver range refused");
+     }
++
++    /* M4 G16 (T8132 G16G, T6040 G16S, T6041 G16C): gpu_generation == 16 must
++     * receive the dual 32-MiB-aligned native AGX3 driver holes matching Mesa's
++     * agx_d3dkmt_plan_native_agx3_vm(), with zero VA overlap across all 6
++     * planned windows, while preserving J813 (gpu_generation == 17) untouched. */
++    {
++        static const struct {
++            uint64_t base;
++            uint64_t end;
++            const char *name;
++        } agx3_windows[6] = {
++            {UINT64_C(0x100000000),  UINT64_C(0x102000000),  "zero/scratch"},
++            {UINT64_C(0x1000000000), UINT64_C(0x1002000000), "vdm low alias"},
++            {UINT64_C(0x1080000000), UINT64_C(0x1100000000), "vdm high alias"},
++            {UINT64_C(0x4000000000), UINT64_C(0x7000000000), "main heap low"},
++            {UINT64_C(0x7100000000), UINT64_C(0x8000000000), "main heap high"},
++            {UINT64_C(0x10000000000), UINT64_C(0x10100000000), "USC shader"},
++        };
++        struct agxw_va_layout g15, g16;
++        check(agxw_va_layout_from_params(15u, UINT64_C(0x4000),
++                                         (UINT64_C(1) << 42) - UINT64_C(0x8000),
++                                         UINT64_C(0x20000000), &g15) == 0,
++              "G15 42-bit layout builds");
++        check(agxw_va_layout_from_params(16u, UINT64_C(0x4000),
++                                         (UINT64_C(1) << 42) - UINT64_C(0x8000),
++                                         UINT64_C(0x20000000), &g16) == 0,
++              "G16 (T8132/T6040/T6041) 42-bit layout builds");
++        check(g16.internal_start == AGXW_G16_DRIVER_START &&
++                  g16.internal_end == AGXW_G16_DRIVER_END &&
++                  g16.internal2_start == AGXW_G16_DRIVER2_START &&
++                  g16.internal2_end == AGXW_G16_DRIVER2_END &&
++                  memcmp(&g15, &g16, sizeof(g16)) == 0,
++              "G16 uses dual 32-MiB-aligned native AGX3 holes matching G15");
++        check(j813.internal_start == AGXW_J813_DRIVER_START &&
++                  j813.internal_end == AGXW_J813_DRIVER_END &&
++                  j813.internal2_start == 0u && j813.internal2_end == 0u,
++              "J813 M5 (gpu_generation 17) single driver range preserved");
++        for (size_t i = 0; i < sizeof(agx3_windows) / sizeof(agx3_windows[0]); i++) {
++            uint64_t b = agx3_windows[i].base;
++            uint64_t e = agx3_windows[i].end;
++            check(agxw_va_layout_range_is_user(&g16, b, e - b) == 1,
++                  "G16 admits native AGX3 window without hole overlap");
++            check(!(b < g16.internal_end && g16.internal_start < e) &&
++                      !(b < g16.internal2_end && g16.internal2_start < e),
++                  "G16 window disjoint from both 32-MiB KMD holes");
++        }
++        check(agxw_va_layout_range_is_user(&g16, AGXW_G16_DRIVER_START, AGXW_PAGE_SIZE) == 0 &&
++                  agxw_va_layout_range_is_user(&g16, AGXW_G16_DRIVER_END - AGXW_PAGE_SIZE,
++                                               AGXW_PAGE_SIZE) == 0 &&
++                  agxw_va_layout_range_is_user(&g16, AGXW_G16_DRIVER2_START, AGXW_PAGE_SIZE) == 0 &&
++                  agxw_va_layout_range_is_user(&g16, AGXW_G16_DRIVER2_END - AGXW_PAGE_SIZE,
++                                               AGXW_PAGE_SIZE) == 0,
++              "G16 refuses both KMD driver holes");
++        check(agxw_va_layout_range_is_user(&g16, AGXW_G16_DRIVER_START - AGXW_PAGE_SIZE,
++                                           2u * AGXW_PAGE_SIZE) == 0 &&
++                  agxw_va_layout_range_is_user(&g16, AGXW_G16_DRIVER2_START - AGXW_PAGE_SIZE,
++                                               2u * AGXW_PAGE_SIZE) == 0,
++              "G16 refuses ranges straddling either driver hole boundary");
++    }
+ }
+ 
+ int main(void)
+diff --git a/drivers/AppleAgxWddm/tests/AgxwM4G16Tests.c b/drivers/AppleAgxWddm/tests/AgxwM4G16Tests.c
+new file mode 100644
+index 0000000..a7efbeb
+--- /dev/null
++++ b/drivers/AppleAgxWddm/tests/AgxwM4G16Tests.c
+@@ -0,0 +1,405 @@
++/* SPDX-License-Identifier: MIT */
++/*
++ * Host C11 unit tests for Apple M4 family (T8132 G16G, T6040 G16S, T6041 G16C)
++ * foundational 3D GPU + VA layout + parameter + IOMAP + selector contracts.
++ *
++ * Cross-checked against live Mac16,5 (T6041 M4 Max, 40-core G16C) hardware
++ * configuration and Mesa's native AGX3 VA layout (agx_d3dkmt_plan_native_agx3_vm).
++ */
++#include <stdint.h>
++#include <stdio.h>
++#include <stdlib.h>
++#include <string.h>
++
++#include "agxw_agx3_boot.h"
++#include "agxw_agx3_params.h"
++#include "agxw_contract.h"
++#include "agxw_g15_boot.h"
++#include "agxw_g15_job.h"
++#include "agxw_profile.h"
++#include "agxw_unified_resources.h"
++
++static int g_checks = 0;
++
++static void check(int cond, const char *what)
++{
++    g_checks++;
++    if (!cond) {
++        fprintf(stderr, "agxw-m4-g16: FAIL: %s\n", what);
++        exit(1);
++    }
++}
++
++static void wr32(uint8_t *p, uint32_t v)
++{
++    p[0] = (uint8_t)(v & 0xffu);
++    p[1] = (uint8_t)((v >> 8) & 0xffu);
++    p[2] = (uint8_t)((v >> 16) & 0xffu);
++    p[3] = (uint8_t)((v >> 24) & 0xffu);
++}
++
++static int fake_ram_overlap(void *ctx, uint64_t base, uint64_t len)
++{
++    const uint64_t *ram = (const uint64_t *)ctx;
++    if (ram == NULL || len == 0u || base > UINT64_MAX - len)
++        return -1;
++    return (base < ram[1] && ram[0] < base + len) ? 1 : 0;
++}
++
++static void test_m4_profiles_and_va_layout(void)
++{
++    static const uint32_t g16_ids[3] = {
++        AGXW_PROFILE_G16G, AGXW_PROFILE_G16S, AGXW_PROFILE_G16C
++    };
++    static const struct {
++        uint64_t base;
++        uint64_t end;
++    } mesa_agx3_windows[6] = {
++        {UINT64_C(0x100000000),  UINT64_C(0x102000000)},
++        {UINT64_C(0x1000000000), UINT64_C(0x1002000000)},
++        {UINT64_C(0x1080000000), UINT64_C(0x1100000000)},
++        {UINT64_C(0x4000000000), UINT64_C(0x7000000000)},
++        {UINT64_C(0x7100000000), UINT64_C(0x8000000000)},
++        {UINT64_C(0x10000000000), UINT64_C(0x10100000000)},
++    };
++    const uint64_t leaf32m = UINT64_C(32) << 20;
++
++    check(agxw_profile_lookup(AGXW_PROFILE_G14) != NULL &&
++              !agxw_profile_is_g16(agxw_profile_lookup(AGXW_PROFILE_G14)) &&
++              !agxw_profile_is_single_asc_agx3(agxw_profile_lookup(AGXW_PROFILE_G14)),
++          "G14 profile unchanged");
++    check(agxw_profile_lookup(AGXW_PROFILE_J813) != NULL &&
++              !agxw_profile_is_g16(agxw_profile_lookup(AGXW_PROFILE_J813)) &&
++              !agxw_profile_is_single_asc_agx3(agxw_profile_lookup(AGXW_PROFILE_J813)),
++          "J813 M5 profile unchanged");
++    check(agxw_profile_lookup(AGXW_PROFILE_J516C) != NULL &&
++              !agxw_profile_is_g16(agxw_profile_lookup(AGXW_PROFILE_J516C)) &&
++              agxw_profile_is_single_asc_agx3(agxw_profile_lookup(AGXW_PROFILE_J516C)),
++          "J516C M3 Max profile unchanged");
++    check(agxw_profile_lookup(6u) == NULL, "out-of-range profile refused");
++
++    for (size_t i = 0; i < 3u; i++) {
++        const struct agxw_hardware_profile *p = agxw_profile_lookup(g16_ids[i]);
++        uint64_t r1_base = 0u, r1_size = 0u, r2_base = 0u, r2_size = 0u;
++        struct agxw_va_layout layout;
++        struct agxw_context_private ctx;
++
++        check(p != NULL && agxw_profile_valid(p) && agxw_profile_is_42bit(p) &&
++                  agxw_profile_is_g16(p) && agxw_profile_is_single_asc_agx3(p),
++              "M4 G16 profile lookup and predicates valid");
++        check(p->uat.l0_bit == 42u && p->uat.oas == 42u &&
++                  agxw_profile_root_index_bits(p) == 6u,
++              "M4 G16 profile uses 42/42 UAT geometry");
++        check(agxw_profile_driver_reservation(p, leaf32m, &r1_base, &r1_size) == 0 &&
++                  r1_base == AGXW_G16_DRIVER_START &&
++                  r1_size == AGXW_G16_DRIVER_END - AGXW_G16_DRIVER_START,
++              "M4 G16 primary 32-MiB driver reservation matches [0x10_0200_0000, 0x10_8000_0000)");
++        check(agxw_profile_driver_reservation_secondary(p, leaf32m, &r2_base, &r2_size) == 0 &&
++                  r2_base == AGXW_G16_DRIVER2_START &&
++                  r2_size == AGXW_G16_DRIVER2_END - AGXW_G16_DRIVER2_START,
++              "M4 G16 secondary 32-MiB driver reservation matches [0x70_0000_0000, 0x71_0000_0000)");
++
++        check(agxw_va_layout_from_params(16u, p->user_start, p->user_end,
++                                         UINT64_C(0x20000000), &layout) == 0,
++              "agxw_va_layout_from_params(16) succeeds");
++        check(layout.internal_start == p->private_start &&
++                  layout.internal_end == p->private_end &&
++                  layout.internal2_start == p->private2_start &&
++                  layout.internal2_end == p->private2_end,
++              "agxw_va_layout_from_params(16) matches profile dual holes");
++
++        for (size_t w = 0; w < 6u; w++) {
++            uint64_t base = mesa_agx3_windows[w].base;
++            uint64_t size = mesa_agx3_windows[w].end - base;
++            check(agxw_profile_user_range(p, base, size) == 1 &&
++                      agxw_va_layout_range_is_user(&layout, base, size) == 1,
++                  "zero VA overlap between Mesa native AGX3 windows and G16 KMD holes");
++        }
++        check(agxw_profile_in_driver_range(p, AGXW_G16_DRIVER_START, 0x4000u) == 1 &&
++                  agxw_profile_in_driver_range(p, AGXW_G16_DRIVER2_START, 0x4000u) == 1 &&
++                  agxw_profile_user_range(p, AGXW_G16_DRIVER_START, 0x4000u) == 0 &&
++                  agxw_profile_user_range(p, AGXW_G16_DRIVER2_START, 0x4000u) == 0,
++              "G16 driver holes strictly excluded from user VA");
++
++        memset(&ctx, 0, sizeof(ctx));
++        ctx.version = AGXW_CONTEXT_PRIVATE_VERSION;
++        ctx.struct_size = (uint32_t)sizeof(ctx);
++        ctx.usc_exec_base = AGXW_42BIT_USC_EXEC_BASE;
++        check(agxw_profile_context_private_validate(p, &ctx, sizeof(ctx)) == 0,
++              "M4 G16 context accepts 1 TiB USC exec window");
++    }
++}
++
++static void test_m4_agx3_params(void)
++{
++    struct agxw_g17_params_global out;
++    struct agxw_adapter_identity aid;
++
++    /* T8132 G16G (M4, 1 cluster x 10 cores, full 10-core and binned 8-core). */
++    {
++        const struct agxw_hardware_profile *p = agxw_profile_lookup(AGXW_PROFILE_G16G);
++        const struct agxw_g17_params_identity id10 = {0x08011000u, 0x0001010au, {0x3ffu, 0u, 0u}};
++        const struct agxw_g17_params_identity id8 = {0x08011000u, 0x0001010au, {0x1fdu, 0u, 0u}};
++        check(agxw_g17_params_build(&id10, p, &out) == AGXW_G17_PARAMS_OK,
++              "T8132 G16G 10-core builds");
++        check(out.chip_id == 0x8132u && out.gpu_generation == 16u &&
++                  out.gpu_variant == 'G' && out.num_dies == 1u &&
++                  out.num_clusters_total == 1u && out.num_cores_per_cluster == 10u &&
++                  out.core_masks[0] == 0x3ffu && out.usc_generation == 3u &&
++                  out.gpu_hal_generation == 200u && out.max_frequency_khz == 1470000u,
++              "T8132 G16G params match M4 specification");
++        check(agxw_g17_params_build(&id8, p, &out) == AGXW_G17_PARAMS_OK &&
++                  out.core_masks[0] == 0x1fdu,
++              "T8132 G16G binned 8-core SKU builds");
++    }
++
++    /* T6040 G16S (M4 Pro, 2 clusters x 10 cores, 20-core and binned 16-core). */
++    {
++        const struct agxw_hardware_profile *p = agxw_profile_lookup(AGXW_PROFILE_G16S);
++        const struct agxw_g17_params_identity id20 = {0x09021000u, 0x0001020au, {0xfffffu, 0u, 0u}};
++        check(agxw_g17_params_build(&id20, p, &out) == AGXW_G17_PARAMS_OK,
++              "T6040 G16S 20-core builds");
++        check(out.chip_id == 0x6040u && out.gpu_generation == 16u &&
++                  out.gpu_variant == 'S' && out.num_dies == 1u &&
++                  out.num_clusters_total == 2u && out.num_cores_per_cluster == 10u &&
++                  out.core_masks[0] == 0x3ffu && out.core_masks[1] == 0x3ffu &&
++                  out.usc_generation == 3u && out.gpu_hal_generation == 200u &&
++                  out.max_frequency_khz == 1578000u,
++              "T6040 G16S params match M4 Pro specification");
++    }
++
++    /* T6041 G16C (Live Mac16,5 M4 Max: 4 clusters x 10 cores = 40 cores,
++     * core_mask_list = (1023, 1023, 1023, 1023), top OPP = 1578 MHz). */
++    {
++        const struct agxw_hardware_profile *p = agxw_profile_lookup(AGXW_PROFILE_G16C);
++        const struct agxw_g17_params_identity id40 = {
++            0x09041000u, 0x0001040au, {0xffffffffu, 0xffu, 0u}
++        };
++        check(agxw_g17_params_build(&id40, p, &out) == AGXW_G17_PARAMS_OK,
++              "T6041 G16C live Mac16,5 40-core builds");
++        check(out.chip_id == 0x6041u && out.gpu_generation == 16u &&
++                  out.gpu_variant == 'C' && out.num_dies == 1u &&
++                  out.num_clusters_total == 4u && out.num_cores_per_cluster == 10u &&
++                  out.core_masks[0] == 1023u && out.core_masks[1] == 1023u &&
++                  out.core_masks[2] == 1023u && out.core_masks[3] == 1023u &&
++                  out.usc_generation == 3u && out.gpu_hal_generation == 200u &&
++                  out.max_frequency_khz == 1578000u &&
++                  out.vm_start == p->user_start && out.vm_end == p->user_end,
++              "T6041 G16C params match live Mac16,5 hardware");
++        memset(&aid, 0, sizeof(aid));
++        agxw_g17_params_identity_fill(&out, &aid);
++        check(aid.chip_id == 0x6041u && aid.gpu_generation == 16u &&
++                  aid.gpu_variant == 'C' && aid.params_blob_size == AGXW_PARAMS_GLOBAL_G17_SIZE,
++              "T6041 adapter identity mirrors GET_PARAMS");
++
++        /* Negative rejections: wrong family (G15 / G17), wrong cluster count, leftover mask bits. */
++        struct agxw_g17_params_identity bad = id40;
++        bad.id_version = 0x07041000u; /* G15C family */
++        check(agxw_g17_params_build(&bad, p, &out) == AGXW_G17_PARAMS_ERR_NODEV &&
++                  out.chip_id == 0u,
++              "G16C refuses G15C family");
++        bad.id_version = 0x0b041000u; /* G17 family */
++        check(agxw_g17_params_build(&bad, p, &out) == AGXW_G17_PARAMS_ERR_NODEV,
++              "G16C refuses G17 family");
++        bad = id40;
++        bad.id_counts_1 = 0x0001020au; /* 2 clusters on 4-cluster profile */
++        bad.core_masks[0] = 0xfffffu;
++        bad.core_masks[1] = 0u;
++        check(agxw_g17_params_build(&bad, p, &out) == AGXW_G17_PARAMS_ERR_NODEV,
++              "G16C refuses 2-cluster T6040 topology");
++        bad = id40;
++        bad.core_masks[1] = 0x1ffu; /* stray bit 40 */
++        check(agxw_g17_params_build(&bad, p, &out) == AGXW_G17_PARAMS_ERR_IO,
++              "G16C refuses leftover core mask bits");
++    }
++
++    /* Regression: J516C (M3 Max) and J813 (M5) remain intact. */
++    {
++        const struct agxw_g17_params_identity m3 = {0x07041100u, 0x0021040au, {0xffffffffu, 0xffu, 0u}};
++        const struct agxw_g17_params_identity m5 = {0x0b011000u, 0x0001010au, {0x3ffu, 0u, 0u}};
++        check(agxw_g17_params_build(&m3, agxw_profile_lookup(AGXW_PROFILE_J516C), &out) == 0 &&
++                  out.chip_id == 0x6031u && out.gpu_generation == 15u,
++              "J516C M3 Max params preserved");
++        check(agxw_g17_params_build(&m5, agxw_profile_lookup(AGXW_PROFILE_J813), &out) == 0 &&
++                  out.chip_id == 0x8142u && out.gpu_generation == 17u,
++              "J813 M5 params preserved");
++    }
++}
++
++static void test_m4_g16_boot_and_job_descriptors(void)
++{
++    const struct agxw_g16_hw_params *g15c = agxw_g16_hw_params_for_profile(AGXW_PROFILE_J516C);
++    const struct agxw_g16_hw_params *g16g = agxw_g16_hw_params_for_profile(AGXW_PROFILE_G16G);
++    const struct agxw_g16_hw_params *g16s = agxw_g16_hw_params_for_profile(AGXW_PROFILE_G16S);
++    const struct agxw_g16_hw_params *g16c = agxw_g16_hw_params_for_profile(AGXW_PROFILE_G16C);
++    const struct agxw_g16_hw_params *all_g16[3] = {g16g, g16s, g16c};
++    const struct agxw_g16_selector_desc *s15 = agxw_g16_selector_desc_for_profile(AGXW_PROFILE_J516C);
++    const struct agxw_g16_selector_desc *s16 = agxw_g16_selector_desc_for_profile(AGXW_PROFILE_G16C);
++
++    check(agxw_g16_hw_params_for_profile(AGXW_PROFILE_G14) == NULL &&
++              agxw_g16_hw_params_for_profile(AGXW_PROFILE_J813) == NULL,
++          "non-single-ASC profiles return NULL descriptor");
++    check(g15c != NULL && g15c->handoff_status_off == 0x638u &&
++              g15c->globals_off == 0u && g15c->globals_soft_fault_off == 0x1235u &&
++              g15c->ta_selectors == 79u && g15c->fs_selectors == 84u &&
++              g15c->comp_selectors == 35u && g15c->io_slot33_off == 0xd50000u &&
++              g15c->io_slot37_len == 0x20000u,
++          "G15C descriptor preserves exact T6031 26B123 offsets and counts");
++
++    /* Live Mac16,5 (T6041 G16C) exact silicon checks (disjoint SGX 0x2000000 stops before ASC 0x28a600000). */
++    check(g16c != NULL && g16c->chip_id == 0x6041u && g16c->num_clusters == 4u &&
++              g16c->max_cores == 40u && g16c->active_mcc_mask == 0xffu &&
++              g16c->sgx_base == UINT64_C(0x288000000) &&
++              g16c->sgx_size == UINT64_C(0x2000000) &&
++              g16c->sgx_base + g16c->sgx_size <= g16c->asc_base &&
++              g16c->asc_base == UINT64_C(0x28a600000) &&
++              g16c->asc_size == UINT64_C(0x88000) &&
++              g16c->pmp_ps_req_pa == UINT64_C(0x5003d0000) &&
++              g16c->fw_text_size == UINT64_C(0x64000) &&
++              g16c->fw_data_size == UINT64_C(0xc4000) &&
++              g16c->fw_shared_ro_size == UINT64_C(0x8000) &&
++              g16c->dvfs_count == 16u && g16c->dvfs_top_state == 15u &&
++              g16c->freq_mhz[1] == 338u && g16c->freq_mhz[15] == 1578u,
++          "T6041 G16C descriptor matches live Mac16,5 IODT");
++
++    /* Audit every M4 G16 descriptor + IOMAP table (PMP SOC-DEV-PS-REQ MUST be RW & 0x4000-aligned!). */
++    for (size_t k = 0; k < 3u; k++) {
++        const struct agxw_g16_hw_params *hp = all_g16[k];
++        int found_pmp = 0, found_cre = 0, found_scratch = 0;
++
++        check(hp != NULL && hp->gpu_generation == 16u &&
++                  hp->handoff_status_off == AGX_G16_HANDOFF_STATUS_OFF &&
++                  hp->handoff_status_off == 0x648u &&
++                  hp->globals_off == AGX_G16_GLOBALS_OFF &&
++                  hp->globals_off == 0xe0cu &&
++                  hp->globals_val == 250u &&
++                  hp->globals_soft_fault_off == 0xe2cu &&
++                  hp->ta_selectors == AGX_G16_TA_SELECTORS && hp->ta_selectors == 66u &&
++                  hp->fs_selectors == AGX_G16_FS_SELECTORS && hp->fs_selectors == 82u &&
++                  hp->comp_selectors == AGX_G16_COMP_SELECTORS && hp->comp_selectors == 24u &&
++                  hp->io_slot33_off == 0xd58000u && hp->io_slot37_len == 0x8000u &&
++                  hp->iomaps != NULL && hp->iomap_count > 0u &&
++                  hp->iomap_count <= AGXW_G15_MAX_IOMAPS,
++              "M4 G16 descriptor carries exact G16 offsets and selector counts");
++
++        for (uint32_t i = 0; i < hp->iomap_count; i++) {
++            const struct agxw_g15_iomap_desc *e = &hp->iomaps[i];
++            check((e->pa & 0x3fffu) == 0u && (e->length & 0x3fffu) == 0u && e->length != 0u,
++                  "every M4 G16 IOMAP PA and length is 0x4000-aligned");
++            if (e->slot == 9u && e->pa == hp->pmp_ps_req_pa) {
++                /* CRITICAL: PMP SOC-DEV-PS-REQ MUST be mapped RW (mode == 2 / P_RW)! */
++                check(e->mode == 2u && e->length == 0x4000u,
++                      "M4 G16 PMP SOC-DEV-PS-REQ IOMAP entry is RW (mode=2) and 0x4000-aligned");
++                found_pmp = 1;
++            }
++            if (e->slot == 33u) {
++                check(e->tag == 0xd58000u && e->mode == 2u,
++                      "M4 G16 slot 33 CRE is at +0xd58000 RW");
++                found_cre = 1;
++            }
++            if (e->slot == 37u) {
++                check(e->length == 0x8000u && e->mode == 2u,
++                      "M4 G16 slot 37 ScratchRam is 0x8000 RW");
++                found_scratch = 1;
++            }
++        }
++        check(found_pmp && found_cre && found_scratch,
++              "M4 G16 IOMAP includes RW PMP SOC-DEV-PS-REQ, CRE +0xd58000, and ScratchRam 0x8000");
++    }
++
++    /* Audit job selector descriptors: G15C (79/84/35) vs M4 G16 (66/82/24). */
++    check(s15 != NULL && s15->ta_count == 79u && s15->fs_count == 84u && s15->cp_count == 35u &&
++              s15->ta_val_idx == NULL && s15->fs_val_idx == NULL && s15->cp_val_idx == NULL,
++          "G15C selector descriptor retains 79/84/35 direct mapping");
++    check(s16 != NULL && s16->ta_count == 66u && s16->fs_count == 82u && s16->cp_count == 24u &&
++              s16->ta_val_idx != NULL && s16->fs_val_idx != NULL && s16->cp_val_idx != NULL,
++          "M4 G16 selector descriptor exposes 66/82/24 parameterized tables");
++    check(agxw_g16_selector_desc_for_profile(AGXW_PROFILE_G16G) == s16 &&
++              agxw_g16_selector_desc_for_profile(AGXW_PROFILE_G16S) == s16 &&
++              agxw_g16_selector_desc_for_profile(0u) == s15,
++          "all M4 G16 profiles share G16 selector tables and 0 defaults to G15C");
++
++    for (uint32_t i = 0; i < s16->ta_count; i++)
++        check(s16->ta_val_idx[i] < 79u, "G16 TA selector index in bounds");
++    for (uint32_t i = 0; i < s16->fs_count; i++)
++        check(s16->fs_val_idx[i] < 84u, "G16 FS selector index in bounds");
++    for (uint32_t i = 0; i < s16->cp_count; i++)
++        check(s16->cp_val_idx[i] < 35u, "G16 Compute selector index in bounds");
++    check(s16->ta_sel[s16->ta_count - 2u] == 0x10061u &&
++              s16->fs_sel[s16->fs_count - 2u] == 0x10069u &&
++              s16->cp_sel[s16->cp_count - 1u] == 0x10071u,
++          "M4 G16 selector tables preserve USC_EXEC_BASE (0x10061/0x10069/0x10071)");
++}
++
++static void test_m4_g16_gpu_resources(void)
++{
++    /* Synthesize a live Mac16,5 (T6041 G16C) 9-memory + 1-IRQ CM_RESOURCE_LIST. */
++    uint8_t list[AGXW_UNIFIED_CM_LIST_HEADER_BYTES + 10u * AGXW_UNIFIED_CM_DESCRIPTOR_BYTES];
++    struct agxw_unified_resource mem[AGXW_UNIFIED_GPU_RESOURCES];
++    struct agxw_unified_inventory inv;
++    struct agxw_unified_walk_report report;
++    size_t count = 0u, irqs = 0u;
++    const uint64_t os_ram[2] = {UINT64_C(0x10000000000), UINT64_C(0x10800000000)};
++    static const struct {
++        uint64_t start;
++        uint32_t len;
++        uint16_t flags;
++    } t6041_res[9] = {
++        {AGXW_G16C_SGX_BASE,         (uint32_t)AGXW_G16C_SGX_SIZE,       0u},
++        {AGXW_G16C_ASC_BASE,         (uint32_t)AGXW_G16C_ASC_SIZE,       0u},
++        {UINT64_C(0x10bff000000),    0x4000u,  AGXW_UNIFIED_MEMORY_CACHEABLE},
++        {UINT64_C(0x10bff004000),    0x4000u,  AGXW_UNIFIED_MEMORY_CACHEABLE},
++        {UINT64_C(0x10bff010000),    0x40000u, AGXW_UNIFIED_MEMORY_CACHEABLE},
++        {UINT64_C(0x10bff050000),    0x4000u,  AGXW_UNIFIED_MEMORY_CACHEABLE},
++        {UINT64_C(0x10bff060000),    (uint32_t)AGXW_G16C_TEXT_SIZE,      AGXW_UNIFIED_MEMORY_CACHEABLE},
++        {UINT64_C(0x10bff100000),    (uint32_t)AGXW_G16C_DATA_SIZE,      AGXW_UNIFIED_MEMORY_CACHEABLE},
++        {UINT64_C(0x10bff200000),    (uint32_t)AGXW_G16C_SHARED_RO_SIZE, AGXW_UNIFIED_MEMORY_CACHEABLE},
++    };
++
++    memset(list, 0, sizeof(list));
++    wr32(list + 0u, 1u);
++    wr32(list + 16u, 10u);
++    for (size_t i = 0; i < 9u; i++) {
++        uint8_t *d = list + AGXW_UNIFIED_CM_LIST_HEADER_BYTES +
++                     i * AGXW_UNIFIED_CM_DESCRIPTOR_BYTES;
++        d[0] = AGXW_UNIFIED_CM_TYPE_MEMORY;
++        d[2] = (uint8_t)(t6041_res[i].flags & 0xffu);
++        d[3] = (uint8_t)(t6041_res[i].flags >> 8);
++        wr32(d + 4u, (uint32_t)(t6041_res[i].start & 0xffffffffu));
++        wr32(d + 8u, (uint32_t)(t6041_res[i].start >> 32));
++        wr32(d + 12u, t6041_res[i].len);
++    }
++    {
++        uint8_t *irq = list + AGXW_UNIFIED_CM_LIST_HEADER_BYTES +
++                       9u * AGXW_UNIFIED_CM_DESCRIPTOR_BYTES;
++        irq[0] = AGXW_UNIFIED_CM_TYPE_INTERRUPT;
++        wr32(irq + 4u, 1502u);
++        wr32(irq + 8u, 1502u);
++    }
++
++    check(agxw_g16_gpu_resource_walk(list, sizeof(list), mem, &count, &irqs, &report) == 0 &&
++              count == AGXW_UNIFIED_GPU_RESOURCES && irqs == 1u,
++          "T6041 9-resource + 1-IRQ GPU CM_RESOURCE_LIST walk succeeds");
++    check(agxw_g16_gpu_resources(AGXW_PROFILE_G16C, mem, count, irqs,
++                                 fake_ram_overlap, (void *)os_ram, &inv) == 0 &&
++              inv.gpu[0].start == AGXW_G16C_SGX_BASE &&
++              inv.gpu[1].start == AGXW_G16C_ASC_BASE,
++          "T6041 GOP-fallback GPU resource validation admits live Mac16,5 windows");
++    check(agxw_g16_gpu_resources(AGXW_PROFILE_G16G, mem, count, irqs,
++                                 fake_ram_overlap, (void *)os_ram, &inv) != 0,
++          "T8132 G16G refuses T6041 SGX/ASC MMIO windows");
++    mem[2].start = UINT64_C(0x10000100000); /* inside os_ram */
++    check(agxw_g16_gpu_resources(AGXW_PROFILE_G16C, mem, count, irqs,
++                                 fake_ram_overlap, (void *)os_ram, &inv) != 0,
++          "T6041 refuses iBoot carveout overlapping OS RAM");
++}
++
++int main(void)
++{
++    test_m4_profiles_and_va_layout();
++    test_m4_agx3_params();
++    test_m4_g16_boot_and_job_descriptors();
++    test_m4_g16_gpu_resources();
++    printf("agxw-m4-g16: OK (%d checks)\n", g_checks);
++    return 0;
++}
+diff --git a/drivers/AppleAgxWddm/tests/run-host-tests.sh b/drivers/AppleAgxWddm/tests/run-host-tests.sh
+index c801cb0..7e08416 100755
+--- a/drivers/AppleAgxWddm/tests/run-host-tests.sh
++++ b/drivers/AppleAgxWddm/tests/run-host-tests.sh
+@@ -124,8 +124,8 @@ LEGACY_PARITY_NOT_RUN="legacy J414s backing-pool parity: not run, not part of th
+ # What a complete run is. A run that does less is a failure, not a pass. The
+ # legacy J414s backing-pool parity suite is one more plain suite, counted only
+ # when --m1n1-git asks for it (below, after the arguments).
+-EXPECTED_PLAIN=35
+-EXPECTED_SANITIZE=34
++EXPECTED_PLAIN=36
++EXPECTED_SANITIZE=35
+ EXPECTED_SAFETY=2
+ 
+ script_root=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)
+@@ -782,6 +782,8 @@ build_and_run agxw-g17-pipeline \
+     "$root/core/agxw_agx3_job.c" \
+     "$root/core/agxw_g15_job.c" \
+     "$root/core/agxw_g15_boot.c" \
++    "$root/core/agxw_profile.c" \
++    "$root/core/agxw_contract.c" \
+     "$root/core/agxw_agx3_bundle.c" \
+     "$root/core/agxw_agx3_sksm.c" \
+     "$root/core/agxw_agx3_render.c" \
+@@ -791,6 +793,32 @@ build_and_run agxw-g17-pipeline \
+     "$root/../AppleAgxGpu/cores/agx-uat-core/agx_uat.c" \
+     "$root/tests/AgxwAgx3PipelineTests.c"
+ 
++build_and_run agxw-m4-g16 \
++    -I "$root/../AppleDisplay" \
++    -I "$root/../AppleDart" \
++    -I "$root/../AppleAgxGpu/cores/agx-uat-core" \
++    -I "$root/../AppleAgxGpu/cores/kmd-uapi-core" \
++    "$root/core/agxw_contract.c" \
++    "$root/core/agxw_profile.c" \
++    "$root/core/agxw_agx3_params.c" \
++    "$root/core/agxw_agx3_graph.c" \
++    "$root/core/agxw_agx3_boot.c" \
++    "$root/core/agxw_g15_boot.c" \
++    "$root/core/agxw_agx3_bundle.c" \
++    "$root/core/agxw_agx3_sksm.c" \
++    "$root/core/agxw_agx3_job.c" \
++    "$root/core/agxw_g15_job.c" \
++    "$root/core/agxw_agx3_render.c" \
++    "$root/core/agxw_agx3_translate.c" \
++    "$root/core/agxw_agx3_compute.c" \
++    "$root/core/agxw_kernel_uat.c" \
++    "$root/core/agxw_unified_resources.c" \
++    "$root/../AppleDisplay/AppleDisplayDirectCore.c" \
++    "$root/../AppleDart/AppleDartCore.c" \
++    "$root/../AppleDart/AppleDartT8110HandoffMmioCore.c" \
++    "$root/../AppleAgxGpu/cores/agx-uat-core/agx_uat.c" \
++    "$root/tests/AgxwM4G16Tests.c"
++
+ build_and_run agxw-t8112-g14g \
+     -I "$root/core" \
+     -I "$root/../AppleDisplay" \
+@@ -1091,6 +1119,8 @@ if command -v clang >/dev/null 2>&1; then
+         "$root/core/agxw_agx3_job.c" \
+         "$root/core/agxw_g15_job.c" \
+         "$root/core/agxw_g15_boot.c" \
++        "$root/core/agxw_profile.c" \
++        "$root/core/agxw_contract.c" \
+         "$root/core/agxw_agx3_bundle.c" \
+         "$root/core/agxw_agx3_sksm.c" \
+         "$root/core/agxw_agx3_render.c" \
+@@ -1100,6 +1130,33 @@ if command -v clang >/dev/null 2>&1; then
+         "$root/../AppleAgxGpu/cores/agx-uat-core/agx_uat.c" \
+         "$root/tests/AgxwAgx3PipelineTests.c"
+ 
++    sanitize_and_run agxw-m4-g16 \
++        -I "$root/core" \
++        -I "$root/../AppleDisplay" \
++        -I "$root/../AppleDart" \
++        -I "$root/../AppleAgxGpu/cores/agx-uat-core" \
++        -I "$root/../AppleAgxGpu/cores/kmd-uapi-core" \
++        "$root/core/agxw_contract.c" \
++        "$root/core/agxw_profile.c" \
++        "$root/core/agxw_agx3_params.c" \
++        "$root/core/agxw_agx3_graph.c" \
++        "$root/core/agxw_agx3_boot.c" \
++        "$root/core/agxw_g15_boot.c" \
++        "$root/core/agxw_agx3_bundle.c" \
++        "$root/core/agxw_agx3_sksm.c" \
++        "$root/core/agxw_agx3_job.c" \
++        "$root/core/agxw_g15_job.c" \
++        "$root/core/agxw_agx3_render.c" \
++        "$root/core/agxw_agx3_translate.c" \
++        "$root/core/agxw_agx3_compute.c" \
++        "$root/core/agxw_kernel_uat.c" \
++        "$root/core/agxw_unified_resources.c" \
++        "$root/../AppleDisplay/AppleDisplayDirectCore.c" \
++        "$root/../AppleDart/AppleDartCore.c" \
++        "$root/../AppleDart/AppleDartT8110HandoffMmioCore.c" \
++        "$root/../AppleAgxGpu/cores/agx-uat-core/agx_uat.c" \
++        "$root/tests/AgxwM4G16Tests.c"
++
+     sanitize_and_run agxw-t8112-g14g \
+         -I "$root/core" \
+         -I "$root/../AppleDisplay" \

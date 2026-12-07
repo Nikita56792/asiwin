@@ -40,6 +40,24 @@ static const apple_amp_board_desc_t g_j415_speakers[6] = {
     { 3U, 0x3DU, 5U, APPLE_SPK_ROLE_TWEETER, APPLE_SPK_SIDE_RIGHT, 0x0CU },
 };
 
+static const apple_amp_board_desc_t g_t8132_speakers[4] = {
+    /* M4 (T8132) Air/MBP: 4 speakers (L woofer/tweeter + R woofer/tweeter) */
+    { 1U, 0x38U, 0U, APPLE_SPK_ROLE_WOOFER,  APPLE_SPK_SIDE_LEFT,  0x12U },
+    { 1U, 0x39U, 1U, APPLE_SPK_ROLE_TWEETER, APPLE_SPK_SIDE_LEFT,  0x0EU },
+    { 3U, 0x3BU, 2U, APPLE_SPK_ROLE_WOOFER,  APPLE_SPK_SIDE_RIGHT, 0x12U },
+    { 3U, 0x3CU, 3U, APPLE_SPK_ROLE_TWEETER, APPLE_SPK_SIDE_RIGHT, 0x0EU },
+};
+
+static const apple_amp_board_desc_t g_t6040_speakers[6] = {
+    /* M4 Pro (T6040) MacBook Pro: 6 speakers (2L woofers + L tweeter, 2R woofers + R tweeter) */
+    { 1U, 0x38U, 0U, APPLE_SPK_ROLE_WOOFER,  APPLE_SPK_SIDE_LEFT,  0x12U },
+    { 1U, 0x39U, 1U, APPLE_SPK_ROLE_WOOFER,  APPLE_SPK_SIDE_LEFT,  0x12U },
+    { 1U, 0x3AU, 2U, APPLE_SPK_ROLE_TWEETER, APPLE_SPK_SIDE_LEFT,  0x0EU },
+    { 3U, 0x3BU, 3U, APPLE_SPK_ROLE_WOOFER,  APPLE_SPK_SIDE_RIGHT, 0x12U },
+    { 3U, 0x3CU, 4U, APPLE_SPK_ROLE_WOOFER,  APPLE_SPK_SIDE_RIGHT, 0x12U },
+    { 3U, 0x3DU, 5U, APPLE_SPK_ROLE_TWEETER, APPLE_SPK_SIDE_RIGHT, 0x0EU },
+};
+
 static uint32_t mca_cluster_base(uint32_t cluster_id) {
     return cluster_id * MCA_CLUSTER_STRIDE;
 }
@@ -94,9 +112,15 @@ uint32_t apple_mca_get_speaker_topology(apple_audio_soc_t soc,
     if (soc == APPLE_SOC_T6041_MAC16_5) {
         src   = g_mac16_5_speakers;
         count = 6U;
+    } else if (soc == APPLE_SOC_T6040) {
+        src   = g_t6040_speakers;
+        count = 6U;
     } else if (soc == APPLE_SOC_T8112_J415) {
         src   = g_j415_speakers;
         count = 6U;
+    } else if (soc == APPLE_SOC_T8132) {
+        src   = g_t8132_speakers;
+        count = 4U;
     } else {
         /* Default & verified M2 Air 13" J413: I2C1 0x38,0x39 + I2C3 0x3B,0x3C */
         src   = g_j413_speakers;
@@ -143,12 +167,33 @@ apple_aud_status_t apple_mca_init(apple_mca_t *mca,
     return APPLE_AUD_OK;
 }
 
+apple_aud_status_t apple_mca_init_iop_audio(apple_mca_t *mca,
+                                            apple_audio_soc_t soc) {
+    if (!mca) {
+        return APPLE_AUD_ERR_INVALID;
+    }
+    if (!apple_audio_soc_uses_iop_audio(soc)) {
+        return APPLE_AUD_ERR_UNSUPPORTED;
+    }
+
+    apple_aud_memzero(mca, sizeof(*mca));
+    mca->soc              = soc;
+    mca->iop_audio_mode   = true;
+    mca->mclk_parent_hz   = MCA_DEFAULT_MCLK_HZ;
+    mca->speaker_channels = apple_mca_get_speaker_topology(soc, NULL, 0U);
+    for (uint32_t i = 0; i < MCA_MAX_CLUSTERS; ++i) {
+        mca->clusters[i].cluster_id = i;
+        mca->clusters[i].port_id    = i;
+    }
+    return APPLE_AUD_OK;
+}
+
 apple_aud_status_t apple_mca_set_switch_mmio(apple_mca_t *mca,
                                              const apple_mmio_ops_t *switch_mmio) {
     if (!mca) {
         return APPLE_AUD_ERR_INVALID;
     }
-    if (!switch_mmio || !switch_mmio->write32) {
+    if (mca->iop_audio_mode || !switch_mmio || !switch_mmio->write32) {
         apple_aud_memzero(&mca->switch_mmio, sizeof(mca->switch_mmio));
         mca->has_switch_mmio = false;
         return APPLE_AUD_OK;
@@ -166,7 +211,7 @@ static apple_aud_status_t mca_configure_cluster_internal(apple_mca_t *mca,
                                                          uint32_t slot_count,
                                                          uint32_t tx_slot_mask,
                                                          uint32_t rx_slot_mask) {
-    if (!mca || !mca->mmio.write32 || cluster_id >= MCA_MAX_CLUSTERS) {
+    if (!mca || (!mca->iop_audio_mode && !mca->mmio.write32) || cluster_id >= MCA_MAX_CLUSTERS) {
         return APPLE_AUD_ERR_INVALID;
     }
     if (rate != MCA_RATE_48000 && rate != MCA_RATE_96000) {
@@ -201,61 +246,6 @@ static apple_aud_status_t mca_configure_cluster_internal(apple_mca_t *mca,
     uint32_t hi_ticks = total_bclks / 2U;
     uint32_t lo_ticks = total_bclks - hi_ticks;
 
-    uint32_t base = mca_cluster_base(cluster_id);
-
-    /* 1. Gate MCLK & SYNCGEN BEFORE touching REG_MCLK_CONF (writing MCLK_CONF while
-     *    STATUS_MCLK_EN=1 triggers an asynchronous SError on Apple M2 silicon!).
-     */
-    mca->mmio.write32(mca->mmio.ctx, base + MCA_TXA_STATUS, 0U);
-    mca->mmio.write32(mca->mmio.ctx, base + MCA_RXA_STATUS, 0U);
-    mca->mmio.write32(mca->mmio.ctx, base + MCA_SYNCGEN_STATUS, 0U);
-    mca->mmio.write32(mca->mmio.ctx, base + MCA_STATUS, 0U);
-
-    /* 2. Program MCLK divider (1 << 8) and SYNCGEN FSYNC high/low period (in BCLKs) */
-    mca->mmio.write32(mca->mmio.ctx, base + MCA_MCLK_CONF,
-                      (mclk_div << MCA_MCLK_CONF_DIV_SHIFT) & MCA_MCLK_CONF_DIV_MASK);
-    mca->mmio.write32(mca->mmio.ctx, base + MCA_SYNCGEN_MCLK_SEL, cluster_id + 1U);
-    mca->mmio.write32(mca->mmio.ctx, base + MCA_SYNCGEN_HI_TICKS, hi_ticks - 1U);
-    mca->mmio.write32(mca->mmio.ctx, base + MCA_SYNCGEN_LO_TICKS, lo_ticks - 1U);
-
-    /* 3. Program TXA & RXA SERDES_CONF matching upstream Linux sound/soc/apple/mca.c
-     *    for SND_SOC_DAIFMT_I2S | SND_SOC_DAIFMT_IB_IF (BCLK_POL=0, BITSTART=1,
-     *    mandatory UNK1|UNK2|UNK3, SYNC_SEL = cluster_id + 1).
-     */
-    uint32_t width_bits = (fmt == MCA_FMT_S24_LE)
-                              ? MCA_SERDES_CONF_WIDTH_24BIT
-                              : MCA_SERDES_CONF_WIDTH_32BIT;
-    uint32_t serdes_conf = ((slot_count - 1U) & MCA_SERDES_CONF_NCHANS_MASK) |
-                           width_bits |
-                           MCA_SERDES_CONF_UNK1 |
-                           MCA_SERDES_CONF_UNK2 |
-                           MCA_SERDES_CONF_UNK3 |
-                           (((cluster_id + 1U) & 0x07U) << MCA_SERDES_CONF_SYNC_SEL_SHIFT);
-
-    /* 4. Program TXA (+0x300) and RXA (+0x200) SERDES registers:
-     *    Exact upstream Linux mca.c:499-515 4x32-bit inverted TX_SERDES_SLOTMASK:
-     *      +0x30C = 0xFFFFFFFF (high 32 slots masked)
-     *      +0x310 = ~tx_slot_mask (low 32 active slots = 0 bits!)
-     *      +0x314 = 0xFFFFFFFF (high 32 slots masked)
-     *      +0x318 = ~tx_slot_mask (low 32 active slots = 0 bits!)
-     */
-    mca->mmio.write32(mca->mmio.ctx, base + MCA_TXA_CONF, serdes_conf);
-    mca->mmio.write32(mca->mmio.ctx, base + MCA_TXA_BITSTART, 1U);
-    mca->mmio.write32(mca->mmio.ctx, base + MCA_TXA_SLOTMASK + 0x00U, 0xFFFFFFFFU);
-    mca->mmio.write32(mca->mmio.ctx, base + MCA_TXA_SLOTMASK + 0x04U, ~tx_slot_mask);
-    mca->mmio.write32(mca->mmio.ctx, base + MCA_TXA_SLOTMASK + 0x08U, 0xFFFFFFFFU);
-    mca->mmio.write32(mca->mmio.ctx, base + MCA_TXA_SLOTMASK + 0x0CU, ~tx_slot_mask);
-
-    mca->mmio.write32(mca->mmio.ctx, base + MCA_RXA_CONF, serdes_conf);
-    mca->mmio.write32(mca->mmio.ctx, base + MCA_RXA_BITSTART, 1U);
-    mca->mmio.write32(mca->mmio.ctx, base + MCA_RXA_SLOTMASK + 0x00U, 0xFFFFFFFFU);
-    mca->mmio.write32(mca->mmio.ctx, base + MCA_RXA_SLOTMASK + 0x04U, ~rx_slot_mask);
-
-    /* 5. Program dedicated BAR5 DMA Adapter (0x238300000 + cl * 0x8000)
-     *    Exact upstream Linux mca.c:714-720:
-     *      NCHANS[22:20] = min(channels, 4) | RX_NCHANS[14:13] = 2 | TX_NCHANS[6:5] = 2
-     *    For 4-ch 32-bit speakers (pad=0): 0x00404040 (live-verified on M2 silicon!).
-     */
     uint32_t tx_nch = mca_popcount32(tx_slot_mask);
     if (tx_nch == 0U) {
         tx_nch = mca_popcount32(rx_slot_mask);
@@ -272,24 +262,69 @@ static apple_aud_status_t mca_configure_cluster_internal(apple_mca_t *mca,
         (2U << MCA_DMA_ADAPTER_TX_NCHANS_SHIFT) |
         ((pad_bits & 0x1FU) << MCA_DMA_ADAPTER_RX_MSB_PAD_SHIFT) |
         (pad_bits & MCA_DMA_ADAPTER_TX_LSB_PAD_MASK);
-    mca_dma_adapter_write32(mca, cluster_id, dma_adapter_val);
 
-    /* 6. Route per-cluster port clock & data muxes (inside McaBar @ port * 0x4000 + 0x600).
-     *    On MacBook Air M2 (J413) & MacBook Pro (Mac16,5), internal speakers span BOTH
-     *    Port 0 (Left amps) and Port 1 (Right amps) driven by Frontend Cluster 0!
-     */
-    uint32_t clk_sel = ((cluster_id + 1U) & 0x0FU) << MCA_PORT_CLOCK_SEL_SHIFT;
-    uint32_t dat_sel = MCA_PORT_DATA_SEL_TXA(cluster_id);
-    mca_port_write32(mca, cl->port_id, MCA_PORT_CLOCK_SEL, clk_sel);
-    mca_port_write32(mca, cl->port_id, MCA_PORT_DATA_SEL, dat_sel);
-    if (mode == MCA_MODE_TDM_SPEAKER && !mca->clusters[1U].rx_running) {
-        mca_port_write32(mca, 1U, MCA_PORT_CLOCK_SEL, clk_sel);
-        mca_port_write32(mca, 1U, MCA_PORT_DATA_SEL, dat_sel);
+    if (!mca->iop_audio_mode) {
+        uint32_t base = mca_cluster_base(cluster_id);
+
+        /* 1. Gate MCLK & SYNCGEN BEFORE touching REG_MCLK_CONF (writing MCLK_CONF while
+         *    STATUS_MCLK_EN=1 triggers an asynchronous SError on Apple M2 silicon!).
+         */
+        mca->mmio.write32(mca->mmio.ctx, base + MCA_TXA_STATUS, 0U);
+        mca->mmio.write32(mca->mmio.ctx, base + MCA_RXA_STATUS, 0U);
+        mca->mmio.write32(mca->mmio.ctx, base + MCA_SYNCGEN_STATUS, 0U);
+        mca->mmio.write32(mca->mmio.ctx, base + MCA_STATUS, 0U);
+
+        /* 2. Program MCLK divider (1 << 8) and SYNCGEN FSYNC high/low period (in BCLKs) */
+        mca->mmio.write32(mca->mmio.ctx, base + MCA_MCLK_CONF,
+                          (mclk_div << MCA_MCLK_CONF_DIV_SHIFT) & MCA_MCLK_CONF_DIV_MASK);
+        mca->mmio.write32(mca->mmio.ctx, base + MCA_SYNCGEN_MCLK_SEL, cluster_id + 1U);
+        mca->mmio.write32(mca->mmio.ctx, base + MCA_SYNCGEN_HI_TICKS, hi_ticks - 1U);
+        mca->mmio.write32(mca->mmio.ctx, base + MCA_SYNCGEN_LO_TICKS, lo_ticks - 1U);
+
+        /* 3. Program TXA & RXA SERDES_CONF matching upstream Linux sound/soc/apple/mca.c
+         *    for SND_SOC_DAIFMT_I2S | SND_SOC_DAIFMT_IB_IF (BCLK_POL=0, BITSTART=1,
+         *    mandatory UNK1|UNK2|UNK3, SYNC_SEL = cluster_id + 1).
+         */
+        uint32_t width_bits = (fmt == MCA_FMT_S24_LE)
+                                  ? MCA_SERDES_CONF_WIDTH_24BIT
+                                  : MCA_SERDES_CONF_WIDTH_32BIT;
+        uint32_t serdes_conf = ((slot_count - 1U) & MCA_SERDES_CONF_NCHANS_MASK) |
+                               width_bits |
+                               MCA_SERDES_CONF_UNK1 |
+                               MCA_SERDES_CONF_UNK2 |
+                               MCA_SERDES_CONF_UNK3 |
+                               (((cluster_id + 1U) & 0x07U) << MCA_SERDES_CONF_SYNC_SEL_SHIFT);
+
+        /* 4. Program TXA (+0x300) and RXA (+0x200) SERDES registers */
+        mca->mmio.write32(mca->mmio.ctx, base + MCA_TXA_CONF, serdes_conf);
+        mca->mmio.write32(mca->mmio.ctx, base + MCA_TXA_BITSTART, 1U);
+        mca->mmio.write32(mca->mmio.ctx, base + MCA_TXA_SLOTMASK + 0x00U, 0xFFFFFFFFU);
+        mca->mmio.write32(mca->mmio.ctx, base + MCA_TXA_SLOTMASK + 0x04U, ~tx_slot_mask);
+        mca->mmio.write32(mca->mmio.ctx, base + MCA_TXA_SLOTMASK + 0x08U, 0xFFFFFFFFU);
+        mca->mmio.write32(mca->mmio.ctx, base + MCA_TXA_SLOTMASK + 0x0CU, ~tx_slot_mask);
+
+        mca->mmio.write32(mca->mmio.ctx, base + MCA_RXA_CONF, serdes_conf);
+        mca->mmio.write32(mca->mmio.ctx, base + MCA_RXA_BITSTART, 1U);
+        mca->mmio.write32(mca->mmio.ctx, base + MCA_RXA_SLOTMASK + 0x00U, 0xFFFFFFFFU);
+        mca->mmio.write32(mca->mmio.ctx, base + MCA_RXA_SLOTMASK + 0x04U, ~rx_slot_mask);
+
+        /* 5. Program dedicated BAR5 DMA Adapter (0x238300000 + cl * 0x8000) */
+        mca_dma_adapter_write32(mca, cluster_id, dma_adapter_val);
+
+        /* 6. Route per-cluster port clock & data muxes */
+        uint32_t clk_sel = ((cluster_id + 1U) & 0x0FU) << MCA_PORT_CLOCK_SEL_SHIFT;
+        uint32_t dat_sel = MCA_PORT_DATA_SEL_TXA(cluster_id);
+        mca_port_write32(mca, cl->port_id, MCA_PORT_CLOCK_SEL, clk_sel);
+        mca_port_write32(mca, cl->port_id, MCA_PORT_DATA_SEL, dat_sel);
+        if (mode == MCA_MODE_TDM_SPEAKER && !mca->clusters[1U].rx_running) {
+            mca_port_write32(mca, 1U, MCA_PORT_CLOCK_SEL, clk_sel);
+            mca_port_write32(mca, 1U, MCA_PORT_DATA_SEL, dat_sel);
+        }
+
+        /* Release SERDES resets (keep EN=0 until start_tx / start_rx) */
+        mca->mmio.write32(mca->mmio.ctx, base + MCA_TXA_STATUS, 0U);
+        mca->mmio.write32(mca->mmio.ctx, base + MCA_RXA_STATUS, 0U);
     }
-
-    /* Release SERDES resets (keep EN=0 until start_tx / start_rx) */
-    mca->mmio.write32(mca->mmio.ctx, base + MCA_TXA_STATUS, 0U);
-    mca->mmio.write32(mca->mmio.ctx, base + MCA_RXA_STATUS, 0U);
 
     cl->mode = mode;
     cl->sample_rate = rate;
@@ -422,12 +457,17 @@ static void mca_modify32(const apple_mca_t *mca, uint32_t off, uint32_t mask, ui
 }
 
 apple_aud_status_t apple_mca_prepare_tx(apple_mca_t *mca, uint32_t cluster_id) {
-    if (!mca || !mca->mmio.read32 || !mca->mmio.write32 || cluster_id >= MCA_MAX_CLUSTERS) {
+    if (!mca || (!mca->iop_audio_mode && (!mca->mmio.read32 || !mca->mmio.write32)) ||
+        cluster_id >= MCA_MAX_CLUSTERS) {
         return APPLE_AUD_ERR_INVALID;
     }
     apple_mca_cluster_t *cl = &mca->clusters[cluster_id];
     if (!cl->configured) {
         return APPLE_AUD_ERR_NOT_READY;
+    }
+    if (mca->iop_audio_mode) {
+        cl->tx_running = true;
+        return APPLE_AUD_OK;
     }
 
     uint32_t base = mca_cluster_base(cluster_id);
@@ -464,12 +504,15 @@ apple_aud_status_t apple_mca_prepare_tx(apple_mca_t *mca, uint32_t cluster_id) {
 }
 
 apple_aud_status_t apple_mca_enable_tx_serdes(apple_mca_t *mca, uint32_t cluster_id) {
-    if (!mca || !mca->mmio.write32 || cluster_id >= MCA_MAX_CLUSTERS) {
+    if (!mca || (!mca->iop_audio_mode && !mca->mmio.write32) || cluster_id >= MCA_MAX_CLUSTERS) {
         return APPLE_AUD_ERR_INVALID;
     }
     apple_mca_cluster_t *cl = &mca->clusters[cluster_id];
     if (!cl->configured) {
         return APPLE_AUD_ERR_NOT_READY;
+    }
+    if (mca->iop_audio_mode) {
+        return APPLE_AUD_OK;
     }
     uint32_t base = mca_cluster_base(cluster_id);
     mca->mmio.write32(mca->mmio.ctx, base + MCA_TXA_STATUS, MCA_SERDES_DIR_EN);
@@ -485,10 +528,14 @@ apple_aud_status_t apple_mca_start_tx(apple_mca_t *mca, uint32_t cluster_id) {
 }
 
 apple_aud_status_t apple_mca_stop_tx(apple_mca_t *mca, uint32_t cluster_id) {
-    if (!mca || !mca->mmio.write32 || cluster_id >= MCA_MAX_CLUSTERS) {
+    if (!mca || (!mca->iop_audio_mode && !mca->mmio.write32) || cluster_id >= MCA_MAX_CLUSTERS) {
         return APPLE_AUD_ERR_INVALID;
     }
     apple_mca_cluster_t *cl = &mca->clusters[cluster_id];
+    if (mca->iop_audio_mode) {
+        cl->tx_running = false;
+        return APPLE_AUD_OK;
+    }
     uint32_t base = mca_cluster_base(cluster_id);
 
     mca->mmio.write32(mca->mmio.ctx, base + MCA_TXA_STATUS, 0U);
@@ -498,12 +545,16 @@ apple_aud_status_t apple_mca_stop_tx(apple_mca_t *mca, uint32_t cluster_id) {
 }
 
 apple_aud_status_t apple_mca_start_rx(apple_mca_t *mca, uint32_t cluster_id) {
-    if (!mca || !mca->mmio.write32 || cluster_id >= MCA_MAX_CLUSTERS) {
+    if (!mca || (!mca->iop_audio_mode && !mca->mmio.write32) || cluster_id >= MCA_MAX_CLUSTERS) {
         return APPLE_AUD_ERR_INVALID;
     }
     apple_mca_cluster_t *cl = &mca->clusters[cluster_id];
     if (!cl->configured) {
         return APPLE_AUD_ERR_NOT_READY;
+    }
+    if (mca->iop_audio_mode) {
+        cl->rx_running = true;
+        return APPLE_AUD_OK;
     }
 
     uint32_t base = mca_cluster_base(cluster_id);
@@ -514,10 +565,14 @@ apple_aud_status_t apple_mca_start_rx(apple_mca_t *mca, uint32_t cluster_id) {
 }
 
 apple_aud_status_t apple_mca_stop_rx(apple_mca_t *mca, uint32_t cluster_id) {
-    if (!mca || !mca->mmio.write32 || cluster_id >= MCA_MAX_CLUSTERS) {
+    if (!mca || (!mca->iop_audio_mode && !mca->mmio.write32) || cluster_id >= MCA_MAX_CLUSTERS) {
         return APPLE_AUD_ERR_INVALID;
     }
     apple_mca_cluster_t *cl = &mca->clusters[cluster_id];
+    if (mca->iop_audio_mode) {
+        cl->rx_running = false;
+        return APPLE_AUD_OK;
+    }
     uint32_t base = mca_cluster_base(cluster_id);
 
     mca->mmio.write32(mca->mmio.ctx, base + MCA_RXA_STATUS, 0U);
@@ -527,8 +582,15 @@ apple_aud_status_t apple_mca_stop_rx(apple_mca_t *mca, uint32_t cluster_id) {
 }
 
 apple_aud_status_t apple_mca_shutdown(apple_mca_t *mca) {
-    if (!mca || !mca->mmio.write32) {
+    if (!mca || (!mca->iop_audio_mode && !mca->mmio.write32)) {
         return APPLE_AUD_ERR_INVALID;
+    }
+    if (mca->iop_audio_mode) {
+        for (uint32_t i = 0; i < MCA_MAX_CLUSTERS; ++i) {
+            mca->clusters[i].tx_running = false;
+            mca->clusters[i].rx_running = false;
+        }
+        return APPLE_AUD_OK;
     }
 
     for (uint32_t i = 0; i < MCA_MAX_CLUSTERS; ++i) {

@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
 # Native macOS ARM64 LLVM (CLANGDWARF) build script for AsiWinPkg -> ASI_WIN_EFI.fd
 # Usage:
-#   ./build_uefi.sh [--soc qemu-virt|t6041|t8112|t8132] [--pl011|--hvc] [--no-selftest] [DEBUG|RELEASE]
+#   ./build_uefi.sh [--soc qemu-virt|t6041|t6040|t8112|t8132] [--pl011|--hvc] [--no-selftest]
+#                   [--out-dir <dir>] [--ws-suffix <name>] [DEBUG|RELEASE]
 set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -13,6 +14,8 @@ SOC="QEMU_VIRT"
 CONSOLE_MODE=""
 SELFTEST="TRUE"
 TARGET="DEBUG"
+OUT_DIR=""
+WS_SUFFIX=""
 
 while [ $# -gt 0 ]; do
     case "$1" in
@@ -21,16 +24,31 @@ while [ $# -gt 0 ]; do
             case "${1:-}" in
                 qemu-virt|QEMU_VIRT) SOC="QEMU_VIRT" ;;
                 t6041|T6041|m4-max)  SOC="T6041" ;;
+                t6040|T6040|m4-pro)  SOC="T6040" ;;
                 t8112|T8112|m2)      SOC="T8112" ;;
                 t8132|T8132|m4)      SOC="T8132" ;;
-                *) echo "ERROR: unknown --soc '$1' (expected qemu-virt|t6041|t8112|t8132)" >&2; exit 2 ;;
+                *) echo "ERROR: unknown --soc '$1' (expected qemu-virt|t6041|t6040|t8112|t8132)" >&2; exit 2 ;;
             esac
             ;;
         --pl011)       CONSOLE_MODE="TRUE" ;;
         --hvc)         CONSOLE_MODE="FALSE" ;;
         --no-selftest) SELFTEST="FALSE" ;;
+        --out-dir)
+            shift
+            OUT_DIR="${1:-}"
+            if [ -z "$OUT_DIR" ]; then
+                echo "ERROR: --out-dir requires a path" >&2; exit 2
+            fi
+            ;;
+        --ws-suffix)
+            shift
+            WS_SUFFIX="${1:-}"
+            if [ -z "$WS_SUFFIX" ]; then
+                echo "ERROR: --ws-suffix requires a non-empty suffix" >&2; exit 2
+            fi
+            ;;
         DEBUG|RELEASE|NOOPT) TARGET="$1" ;;
-        *) echo "Usage: $0 [--soc qemu-virt|t6041|t8112|t8132] [--pl011|--hvc] [--no-selftest] [DEBUG|RELEASE]" >&2; exit 2 ;;
+        *) echo "Usage: $0 [--soc qemu-virt|t6041|t6040|t8112|t8132] [--pl011|--hvc] [--no-selftest] [--out-dir <dir>] [--ws-suffix <name>] [DEBUG|RELEASE]" >&2; exit 2 ;;
     esac
     shift
 done
@@ -62,8 +80,13 @@ export PYTHON_COMMAND="${PYTHON_COMMAND:-python3}"
 # Separate WORKSPACE per SoC/console profile on APFS dev volume (no spaces)
 SOC_SLUG="$(echo "$SOC" | tr '[:upper:]' '[:lower:]')"
 CON_SLUG=$([ "$CONSOLE_MODE" = "TRUE" ] && echo "pl011" || echo "hvc")
-export WORKSPACE="$W11_DEV/edk2/ws-${SOC_SLUG}-${CON_SLUG}"
-mkdir -p "$WORKSPACE" "$W11_DEV/edk2/out" "$SCRIPT_DIR/build"
+OUT_DIR="${OUT_DIR:-$W11_DEV/edk2/out}"
+if [ -n "$WS_SUFFIX" ]; then
+    export WORKSPACE="$W11_DEV/edk2/ws-${WS_SUFFIX}-${SOC_SLUG}-${CON_SLUG}"
+else
+    export WORKSPACE="$W11_DEV/edk2/ws-${SOC_SLUG}-${CON_SLUG}"
+fi
+mkdir -p "$WORKSPACE" "$OUT_DIR" "$SCRIPT_DIR/build"
 
 # Symlink EDK2 packages into WORKSPACE so FDF !include directives resolve cleanly
 for entry in "$EDK2_DIR"/*; do
@@ -71,7 +94,7 @@ for entry in "$EDK2_DIR"/*; do
     case "$name" in Build|Conf) continue ;; esac
     [ -e "$WORKSPACE/$name" ] || ln -s "$entry" "$WORKSPACE/$name"
 done
-[ -e "$WORKSPACE/AsiWinPkg" ] || ln -s "$SCRIPT_DIR/AsiWinPkg" "$WORKSPACE/AsiWinPkg"
+ln -sfn "$SCRIPT_DIR/AsiWinPkg" "$WORKSPACE/AsiWinPkg"
 
 export CONF_PATH="$EDK2_DIR/Conf"
 export PACKAGES_PATH="$EDK2_DIR:$SCRIPT_DIR"
@@ -89,7 +112,7 @@ if [ ! -x "$EDK2_DIR/BaseTools/Source/C/bin/GenFw" ]; then
     make -C BaseTools -j"$NCPU" >/dev/null
 fi
 
-LOG_FILE="$W11_DEV/edk2/out/build-${SOC_SLUG}-${CON_SLUG}-${TARGET}.log"
+LOG_FILE="$OUT_DIR/build-${SOC_SLUG}-${CON_SLUG}-${TARGET}.log"
 T0="$(python3 -c 'import time; print(time.monotonic())')"
 
 echo "=== Building AsiWinPkg (SOC=$SOC CONSOLE_PL011=$CONSOLE_MODE SELFTEST=$SELFTEST TARGET=$TARGET TOOLCHAIN=$TOOLCHAIN JOBS=$NCPU) ==="
@@ -123,7 +146,7 @@ if [ $((16#$ISIZE)) -ne "$FD_SIZE" ]; then
     exit 1
 fi
 
-FD_OUT="$W11_DEV/edk2/out/ASI_WIN_EFI-${SOC_SLUG}-${CON_SLUG}.fd"
+FD_OUT="$OUT_DIR/ASI_WIN_EFI-${SOC_SLUG}-${CON_SLUG}.fd"
 cp "$FD_SRC" "$FD_OUT"
 cp "$FD_SRC" "$SCRIPT_DIR/build/ASI_WIN_EFI.fd"
 

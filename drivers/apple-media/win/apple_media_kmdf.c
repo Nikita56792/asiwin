@@ -2,7 +2,8 @@
 /*
  * apple_media_kmdf.c - Apple Silicon Hardware Media Engine Windows 11 ARM64 KMDF Driver
  *
- * Target Hardware: ACPI\APM08112 (Apple M2 T8112), ACPI\APM06041 (M4 Max),
+ * Target Hardware: ACPI\APM08112 (Apple M2 T8112), ACPI\APM08132 (M4),
+ *                  ACPI\APM06040 (M4 Pro), ACPI\APM06041 (M4 Max),
  *                  ACPI\APM08103 (M1), generic ACPI\APPL000E.
  *
  * Responsibilities:
@@ -32,7 +33,7 @@ DEFINE_GUID(GUID_DEVINTERFACE_APPLE_MEDIA,
             0xA4E1D210u, 0x6B47u, 0x4E91u,
             0x9Cu, 0x2Fu, 0x81u, 0x12u, 0x41u, 0x4Du, 0x45u, 0x44u);
 
-#define APPLE_MEDIA_MAX_MMIO_BANKS 16u
+#define APPLE_MEDIA_MAX_MMIO_BANKS 24u
 #define APPLE_MEDIA_MAX_WDF_IRQS   4u
 #define APPLE_MEDIA_DART_PTE_PAGES 4096u /* 64 MiB default IOVA aperture per DART */
 
@@ -244,6 +245,51 @@ static APPLE_MEDIA_BUFFER *AppleMediaFindBuffer(PAPPLE_MEDIA_DEVICE_CTX dev,
 }
 
 /* ==========================================================================
+ * SoC Hardware ID Detection (ACPI\APM08112 / APM08132 / APM06040 / APM06041)
+ * ========================================================================== */
+
+static const apple_media_soc_profile_t *AppleMediaDetectSocFromHardwareId(_In_ WDFDEVICE Device)
+{
+    WDFMEMORY mem = NULL;
+    NTSTATUS status;
+    const apple_media_soc_profile_t *soc = apple_media_soc_find_by_id(APPLE_MEDIA_SOC_T8112);
+
+    status = WdfDeviceAllocAndQueryProperty(Device,
+                                            DevicePropertyHardwareID,
+                                            PagedPool,
+                                            WDF_NO_OBJECT_ATTRIBUTES,
+                                            &mem);
+    if (NT_SUCCESS(status) && mem != NULL) {
+        size_t bytes = 0u;
+        const WCHAR *wbuf = (const WCHAR *)WdfMemoryGetBuffer(mem, &bytes);
+        size_t wchars = bytes / sizeof(WCHAR);
+        char asciiBuf[128];
+        size_t out = 0u;
+
+        if (wbuf != NULL) {
+            for (size_t i = 0u; i < wchars && (out + 1u) < sizeof(asciiBuf); ++i) {
+                WCHAR ch = wbuf[i];
+                if (ch == L'\0') {
+                    asciiBuf[out++] = ' ';
+                } else if (ch >= 0x20u && ch < 0x7Fu) {
+                    asciiBuf[out++] = (char)ch;
+                }
+            }
+        }
+        asciiBuf[out] = '\0';
+
+        {
+            const apple_media_soc_profile_t *matched = apple_media_soc_find_by_hid(asciiBuf);
+            if (matched != NULL) {
+                soc = matched;
+            }
+        }
+        WdfObjectDelete(mem);
+    }
+    return soc;
+}
+
+/* ==========================================================================
  * DriverEntry & PnP / Power Callbacks
  * ========================================================================== */
 
@@ -291,8 +337,8 @@ NTSTATUS AppleMediaEvtDriverDeviceAdd(_In_ WDFDRIVER Driver, _Inout_ PWDFDEVICE_
     dev->Device            = device;
     dev->NextSessionHandle = 1u;
     dev->NextBufferHandle  = 1u;
-    /* Default to live-verified T8112 M2 profile; updated via ACPI HID in PrepareHardware */
-    dev->Soc = apple_media_soc_find_by_id(APPLE_MEDIA_SOC_T8112);
+    /* Detect SoC dynamically from ACPI HardwareID (safe fallback to T8112) */
+    dev->Soc = AppleMediaDetectSocFromHardwareId(device);
 
     status = WdfSpinLockCreate(WDF_NO_OBJECT_ATTRIBUTES, &dev->Lock);
     if (!NT_SUCCESS(status)) {
@@ -378,6 +424,12 @@ NTSTATUS AppleMediaEvtDevicePrepareHardware(_In_ WDFDEVICE Device,
     PAGED_CODE();
     UNREFERENCED_PARAMETER(ResourcesRaw);
 
+    /* Re-verify SoC profile from ACPI HardwareID before matching physical BARs */
+    dev->Soc = AppleMediaDetectSocFromHardwareId(Device);
+    if (dev->Soc == NULL) {
+        return STATUS_DEVICE_CONFIGURATION_ERROR;
+    }
+
     /* Match translated ACPI Memory32Fixed / QWordMemory resources against live SoC windows */
     count = WdfCmResourceListGetCount(ResourcesTranslated);
     for (ULONG i = 0u; i < count; ++i) {
@@ -416,10 +468,29 @@ NTSTATUS AppleMediaEvtDevicePrepareHardware(_In_ WDFDEVICE Device,
                 (void)AppleMediaMapMmioWindow(dev, APPLE_MEDIA_BANK_AJP1, desc->u.Memory.Start, len);
             } else if (dev->Soc->ajp.unit_count > 1u && pa == dev->Soc->ajp.units[1].dart.phys_base) {
                 (void)AppleMediaMapMmioWindow(dev, APPLE_MEDIA_BANK_DART_AJP1, desc->u.Memory.Start, len);
+            } else if (dev->Soc->ave.reg1_count >= 3u && pa == dev->Soc->ave.regs1[0].phys_base) {
+                (void)AppleMediaMapMmioWindow(dev, APPLE_MEDIA_BANK_AVE1_CORE, desc->u.Memory.Start, len);
+            } else if (dev->Soc->ave.reg1_count >= 3u && pa == dev->Soc->ave.regs1[1].phys_base) {
+                (void)AppleMediaMapMmioWindow(dev, APPLE_MEDIA_BANK_AVE1_SRAM, desc->u.Memory.Start, len);
+            } else if (dev->Soc->ave.reg1_count >= 3u && pa == dev->Soc->ave.regs1[2].phys_base) {
+                (void)AppleMediaMapMmioWindow(dev, APPLE_MEDIA_BANK_AVE1_MBOX, desc->u.Memory.Start, len);
+            } else if (dev->Soc->ave.dart1.phys_base != 0ULL && pa == dev->Soc->ave.dart1.phys_base) {
+                (void)AppleMediaMapMmioWindow(dev, APPLE_MEDIA_BANK_DART_AVE1, desc->u.Memory.Start, len);
             } else if (pa == dev->Soc->pmgr_base) {
                 (void)AppleMediaMapMmioWindow(dev, APPLE_MEDIA_BANK_PMGR, desc->u.Memory.Start, len);
+                if (!dev->Banks[APPLE_MEDIA_BANK_PMGR_VENC].Mapped &&
+                    dev->Soc->pmgr_venc_base > pa &&
+                    (dev->Soc->pmgr_venc_base - pa) < (uint64_t)len) {
+                    uint64_t vencOff = dev->Soc->pmgr_venc_base - pa;
+                    ULONG vencLen = len - (ULONG)vencOff;
+                    PHYSICAL_ADDRESS vencPa;
+                    vencPa.QuadPart = (LONGLONG)dev->Soc->pmgr_venc_base;
+                    (void)AppleMediaMapMmioWindow(dev, APPLE_MEDIA_BANK_PMGR_VENC, vencPa, vencLen);
+                }
             } else if (pa == dev->Soc->pmgr_venc_base) {
                 (void)AppleMediaMapMmioWindow(dev, APPLE_MEDIA_BANK_PMGR_VENC, desc->u.Memory.Start, len);
+            } else if (dev->Soc->pmgr_sys_base != 0ULL && pa == dev->Soc->pmgr_sys_base) {
+                (void)AppleMediaMapMmioWindow(dev, APPLE_MEDIA_BANK_PMGR_SYS, desc->u.Memory.Start, len);
             }
             memIdx++;
         } else if (desc->Type == CmResourceTypeInterrupt && dev->InterruptCount < APPLE_MEDIA_MAX_WDF_IRQS) {

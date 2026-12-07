@@ -70,13 +70,17 @@ def assert_not_inside_source(dest: Path, source_root: Path) -> None:
 
 
 def copy_mesa_tree(src: Path, dest: Path, dry_run: bool) -> None:
-    if not src.is_dir():
-        raise FileNotFoundError(f"Mesa source directory not found: {src}")
     assert_not_inside_source(dest, src)
 
     if dry_run:
-        print(f"[DRY-RUN] Would copy {src} -> {dest} (excluding .git)")
+        if not src.is_dir():
+            print(f"[DRY-RUN] Mesa source not present locally ({src}); would copy {src} -> {dest} (excluding .git)")
+        else:
+            print(f"[DRY-RUN] Would copy {src} -> {dest} (excluding .git)")
         return
+
+    if not src.is_dir():
+        raise FileNotFoundError(f"Mesa source directory not found: {src}")
 
     dest.parent.mkdir(parents=True, exist_ok=True)
     if shutil.which("rsync"):

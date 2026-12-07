@@ -169,12 +169,13 @@ typedef enum ans_soc_id {
     ANS_SOC_T6020   = 3, /* Apple M2 Pro (Rhodes Chop, H14) */
     ANS_SOC_T6021   = 4, /* Apple M2 Max (Rhodes, H14) */
     ANS_SOC_T8132   = 5, /* Apple M4 (Donan, H16) */
-    ANS_SOC_T6041   = 6  /* Apple M4 Max (Brava, H16) */
+    ANS_SOC_T6041   = 6, /* Apple M4 Max (Brava, H16) */
+    ANS_SOC_T6040   = 7  /* Apple M4 Pro (Brava Chop, H16) */
 } ans_soc_id_t;
 
 typedef enum ans_nvme_layout {
     ANS_LAYOUT_UNIFIED     = 0, /* M1/M2/M3: NVMe + NVMMU in single reg[3] BAR */
-    ANS_LAYOUT_SPLIT_T8132 = 1  /* M4/M4 Max: NVMMU in reg[3], NVMe in reg[9] + IOQ workaround */
+    ANS_LAYOUT_SPLIT_T8132 = 1  /* M4/M4 Pro/M4 Max: NVMMU in reg[3], NVMe in reg[9] + IOQ workaround */
 } ans_nvme_layout_t;
 
 /*

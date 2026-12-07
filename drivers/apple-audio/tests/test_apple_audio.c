@@ -3830,6 +3830,197 @@ static void test_aux_mca2_cs42l84_exact_48khz_and_bar5_0x30000_dma_adapter(void)
            "(NCO2 3.072M/64=48000Hz, BAR5 0x30000->0x10000=0x00204040, CS42L84 REFCLK=BCLK)\n");
 }
 
+/* ==========================================================================
+ * Test 30: M4 iop-audio-controller Mode (Null McaBar Safe Init & Zero MCA MMIO)
+ * ========================================================================== */
+static uint32_t m4_forbidden_mca_read32(void *ctx, uint32_t off) {
+    (void)ctx;
+    (void)off;
+    TEST_ASSERT(false && "Unmapped MCA MMIO read in iop-audio-controller mode!");
+    return 0U;
+}
+
+static void m4_forbidden_mca_write32(void *ctx, uint32_t off, uint32_t val) {
+    (void)ctx;
+    (void)off;
+    (void)val;
+    TEST_ASSERT(false && "Unmapped MCA MMIO write in iop-audio-controller mode!");
+}
+
+static void test_m4_iop_audio_controller_and_soc_profiles(void) {
+    /* 1. HAL attach evaluation:
+     *    - T8132 / T6040 / T6041 with AdmacBar=true, McaBar=false -> OK with iop_audio_mode=true
+     *    - T8112 with McaBar=false -> fail closed (APPLE_AUD_ERR_NOT_READY)
+     *    - Any SoC with AdmacBar=false -> fail closed */
+    apple_audio_hal_attach_t att;
+    TEST_ASSERT(apple_audio_hal_eval_attach(APPLE_SOC_T8132, true, false, false, &att) == APPLE_AUD_OK);
+    TEST_ASSERT(att.iop_audio_mode == true);
+    TEST_ASSERT(apple_audio_hal_eval_attach(APPLE_SOC_T6040, true, false, true, &att) == APPLE_AUD_OK);
+    TEST_ASSERT(att.iop_audio_mode == true);
+    TEST_ASSERT(apple_audio_hal_eval_attach(APPLE_SOC_T6041_MAC16_5, true, false, true, &att) == APPLE_AUD_OK);
+    TEST_ASSERT(att.iop_audio_mode == true);
+    TEST_ASSERT(apple_audio_hal_eval_attach(APPLE_SOC_T8112_J413, true, false, true, &att) == APPLE_AUD_ERR_NOT_READY);
+    TEST_ASSERT(apple_audio_hal_eval_attach(APPLE_SOC_T6041_MAC16_5, false, false, true, &att) == APPLE_AUD_ERR_NOT_READY);
+    TEST_ASSERT(apple_audio_hal_eval_attach(APPLE_SOC_T8112_J413, true, true, true, &att) == APPLE_AUD_OK);
+    TEST_ASSERT(att.iop_audio_mode == false);
+
+    /* 2. Parameterized AOP / LEAP 3-Mic config: M4 must NOT use hardcoded T8112 0x24A980000 / IRQ 359 */
+    apple_audio_aop_cfg_t aop_m2   = apple_audio_aop_cfg_for_soc(APPLE_SOC_T8112_J413);
+    apple_audio_aop_cfg_t aop_m4   = apple_audio_aop_cfg_for_soc(APPLE_SOC_T8132);
+    apple_audio_aop_cfg_t aop_m4p  = apple_audio_aop_cfg_for_soc(APPLE_SOC_T6040);
+    apple_audio_aop_cfg_t aop_m4m  = apple_audio_aop_cfg_for_soc(APPLE_SOC_T6041_MAC16_5);
+    TEST_ASSERT(aop_m2.aop_admac_pa == APPLE_T8112_ADMAC_AOP_PA && aop_m2.aop_admac_irq == 359U && aop_m2.aop_irq_idx == 2U);
+    TEST_ASSERT(aop_m4.aop_admac_pa != APPLE_T8112_ADMAC_AOP_PA && aop_m4.aop_admac_irq != 359U);
+    TEST_ASSERT(aop_m4p.aop_admac_pa == APPLE_T6040_ADMAC_LEAP_NS_PA && aop_m4p.aop_admac_irq == 757U && aop_m4p.aop_irq_idx == 0U);
+    TEST_ASSERT(aop_m4m.aop_admac_pa == APPLE_T6041_ADMAC_LEAP_NS_PA && aop_m4m.aop_admac_irq == 757U && aop_m4m.aop_irq_idx == 0U);
+
+    /* 3. Explicit T8132 (4-speaker) & T6040 (6-speaker) & T6041 (6-speaker) speaker topologies */
+    apple_amp_board_desc_t d8132[6], d6040[6], d6041[6];
+    TEST_ASSERT(apple_mca_get_speaker_topology(APPLE_SOC_T8132, d8132, 6U) == 4U);
+    TEST_ASSERT(d8132[0].role == APPLE_SPK_ROLE_WOOFER && d8132[1].role == APPLE_SPK_ROLE_TWEETER);
+    TEST_ASSERT(d8132[2].role == APPLE_SPK_ROLE_WOOFER && d8132[3].role == APPLE_SPK_ROLE_TWEETER);
+    TEST_ASSERT(apple_mca_get_speaker_topology(APPLE_SOC_T6040, d6040, 6U) == 6U);
+    TEST_ASSERT(apple_mca_get_speaker_topology(APPLE_SOC_T6041_MAC16_5, d6041, 6U) == 6U);
+    TEST_ASSERT(apple_cs42l84_i2c_bus_for_soc(APPLE_SOC_T8132) == CS42L84_I2C_BUS_T6041);
+    TEST_ASSERT(apple_cs42l84_i2c_bus_for_soc(APPLE_SOC_T6040) == CS42L84_I2C_BUS_T6041);
+
+    /* 4. Virtual/iop-audio MCA init & full lifecycle with ZERO MCA MMIO touches */
+    apple_mca_t mca_iop;
+    TEST_ASSERT(apple_mca_init_iop_audio(&mca_iop, APPLE_SOC_T8112_J413) == APPLE_AUD_ERR_UNSUPPORTED);
+    const apple_audio_soc_t m4_socs[3] = {
+        APPLE_SOC_T8132, APPLE_SOC_T6040, APPLE_SOC_T6041_MAC16_5
+    };
+    const uint32_t expected_spk[3] = { 4U, 6U, 6U };
+    for (int idx = 0; idx < 3; ++idx) {
+        TEST_ASSERT(apple_mca_init_iop_audio(&mca_iop, m4_socs[idx]) == APPLE_AUD_OK);
+        TEST_ASSERT(mca_iop.iop_audio_mode == true);
+        TEST_ASSERT(mca_iop.speaker_channels == expected_spk[idx]);
+        /* Poison mmio callbacks to prove zero MMIO touches ever occur in iop_audio_mode */
+        mca_iop.mmio.read32  = m4_forbidden_mca_read32;
+        mca_iop.mmio.write32 = m4_forbidden_mca_write32;
+        TEST_ASSERT(apple_mca_configure_speakers(&mca_iop, MCA_RATE_48000, MCA_FMT_S32_LE) == APPLE_AUD_OK);
+        TEST_ASSERT(apple_mca_configure_headphone(&mca_iop, MCA_RATE_48000, MCA_FMT_S32_LE, true) == APPLE_AUD_OK);
+        TEST_ASSERT(mca_iop.clusters[MCA_CLUSTER_HEADPHONE].bclk_hz == 3072000U);
+        TEST_ASSERT(apple_mca_prepare_tx(&mca_iop, MCA_CLUSTER_SPEAKER) == APPLE_AUD_OK);
+        TEST_ASSERT(apple_mca_enable_tx_serdes(&mca_iop, MCA_CLUSTER_SPEAKER) == APPLE_AUD_OK);
+        TEST_ASSERT(mca_iop.clusters[MCA_CLUSTER_SPEAKER].tx_running);
+        TEST_ASSERT(apple_mca_stop_tx(&mca_iop, MCA_CLUSTER_SPEAKER) == APPLE_AUD_OK);
+        TEST_ASSERT(!mca_iop.clusters[MCA_CLUSTER_SPEAKER].tx_running);
+        TEST_ASSERT(apple_mca_start_rx(&mca_iop, MCA_CLUSTER_HEADPHONE) == APPLE_AUD_OK);
+        TEST_ASSERT(apple_mca_stop_rx(&mca_iop, MCA_CLUSTER_HEADPHONE) == APPLE_AUD_OK);
+        TEST_ASSERT(apple_mca_shutdown(&mca_iop) == APPLE_AUD_OK);
+    }
+
+    printf("[PASS] test_m4_iop_audio_controller_and_soc_profiles "
+           "(T8132 4ch, T6040 6ch, T6041 6ch, iop-audio null McaBar, parameterized AOP)\n");
+}
+
+/* ==========================================================================
+ * Test 31: TI TAS5770L Smart Amp Codec + Q31 Speaker Protection DSP Chain
+ * ========================================================================== */
+static apple_aud_status_t mock_tas5770l_read(void *ctx, uint8_t b, uint8_t addr,
+                                             uint8_t reg, uint8_t *out) {
+    mock_i2c_bus_t *bus = (mock_i2c_bus_t *)ctx;
+    if (b >= 4U || addr >= 128U || !bus->present[b][addr]) {
+        return APPLE_AUD_ERR_IO;
+    }
+    bus->read_count++;
+    *out = bus->regs[b][addr][reg];
+    if ((b == 1U || b == 3U) && (reg == TAS5770L_REG_INT_LTCH0 || reg == TAS5770L_REG_INT_LTCH1)) {
+        bus->regs[b][addr][reg] = 0U;
+    }
+    return APPLE_AUD_OK;
+}
+
+static apple_aud_status_t mock_tas5770l_write(void *ctx, uint8_t b, uint8_t addr,
+                                              uint8_t reg, uint8_t val) {
+    mock_i2c_bus_t *bus = (mock_i2c_bus_t *)ctx;
+    if (b >= 4U || addr >= 128U || !bus->present[b][addr]) {
+        return APPLE_AUD_ERR_IO;
+    }
+    bus->write_count++;
+    bus->regs[b][addr][reg] = val;
+    return APPLE_AUD_OK;
+}
+
+static void test_tas5770l_codec_and_q31_speaker_protection(void) {
+    mock_i2c_bus_t *bus = (mock_i2c_bus_t *)calloc(1U, sizeof(mock_i2c_bus_t));
+    TEST_ASSERT(bus != NULL);
+
+    /* Setup 6x TAS5770L for T6040 M4 Pro */
+    const uint8_t buses[6] = { 1, 1, 1, 3, 3, 3 };
+    const uint8_t addrs[6] = { 0x38, 0x39, 0x3A, 0x3B, 0x3C, 0x3D };
+    for (int i = 0; i < 6; ++i) {
+        bus->present[buses[i]][addrs[i]] = true;
+        bus->regs[buses[i]][addrs[i]][TAS5770L_REG_REV_ID]   = 0x20U;
+        bus->regs[buses[i]][addrs[i]][TAS5770L_REG_TEMP_MSB] = 123U; /* 30 deg C */
+        bus->regs[buses[i]][addrs[i]][TAS5770L_REG_VBAT_MSB] = 96U;  /* 12.0 V */
+    }
+    apple_i2c_ops_t i2c = { bus, mock_tas5770l_read, mock_tas5770l_write, mock_i2c_delay, NULL, NULL };
+
+    /* 1. Missing amp fails closed with emergency_muted = true */
+    bus->present[3][0x3DU] = false;
+    apple_tas5770l_array_t arr;
+    TEST_ASSERT(apple_tas5770l_init_array(&arr, APPLE_SOC_T6040, &i2c, 48000U) == APPLE_AUD_ERR_IO);
+    TEST_ASSERT(arr.emergency_muted);
+    TEST_ASSERT(apple_tas5770l_soft_start(&arr, TAS5770L_DVC_DEFAULT_SAFE) == APPLE_AUD_ERR_SAFETY_TRIP);
+
+    /* 2. All 6 amps present: starts strictly muted, enforces max_gain_step cap */
+    bus->present[3][0x3DU] = true;
+    TEST_ASSERT(apple_tas5770l_init_array(&arr, APPLE_SOC_T6040, &i2c, 48000U) == APPLE_AUD_OK);
+    TEST_ASSERT(!arr.emergency_muted && arr.amp_count == 6U);
+    TEST_ASSERT(arr.amps[0].muted && arr.amps[0].pwr_ctrl == TAS5770L_PWR_MODE_MUTE);
+
+    uint8_t applied = 0U;
+    TEST_ASSERT(apple_tas5770l_set_gain_capped(&arr, 2U, 0x1FU, &applied) == APPLE_AUD_OK);
+    TEST_ASSERT(applied == arr.amps[2].desc.max_gain_step); /* Tweeter clamped <= 0x0E */
+    TEST_ASSERT(bus->regs[1][0x3AU][TAS5770L_REG_PB_CFG1] == (uint8_t)((applied & 0x1FU) << 1));
+
+    /* 3. Soft-start unmutes cleanly; idle CLK_ERR ignored while muted, real fault detected when active */
+    TEST_ASSERT(apple_tas5770l_soft_start(&arr, TAS5770L_DVC_DEFAULT_SAFE) == APPLE_AUD_OK);
+    TEST_ASSERT(!arr.amps[0].muted && arr.amps[0].pwr_ctrl == TAS5770L_PWR_MODE_ACTIVE);
+    TEST_ASSERT(arr.amps[0].dvc_attenuation == TAS5770L_DVC_DEFAULT_SAFE);
+
+    bus->regs[3][0x3BU][TAS5770L_REG_INT_LTCH0] = TAS5770L_FAULT_OVER_CURR;
+    uint32_t fmask = 0U;
+    uint8_t fflags = 0U;
+    TEST_ASSERT(apple_tas5770l_poll_all_faults(&arr, &fmask, &fflags) == APPLE_AUD_OK);
+    TEST_ASSERT(fmask == (1U << 3) && (fflags & TAS5770L_FAULT_OVER_CURR) != 0U);
+
+    /* 4. Route T6040 + T8132 speaker audio through Q31 brickwall limiter + DC trip -> TAS5770L emergency mute */
+    apple_speaker_dsp_t dsp;
+    TEST_ASSERT(apple_speaker_dsp_init(&dsp, APPLE_SOC_T6040, 48000U,
+                                       apple_tas5770l_dsp_emergency_mute_cb, &arr) == APPLE_AUD_OK);
+    TEST_ASSERT(dsp.num_channels == 6U);
+    /* +6 dB overdrive clamped below woofer brickwall ceiling */
+    int32_t max_woo = 0;
+    for (int s = 0; s < 256; ++s) {
+        int32_t x = (s & 1) ? APPLE_DSP_Q31_MAX : -APPLE_DSP_Q31_MAX;
+        int32_t y = apple_speaker_dsp_process_channel_sample(&dsp, 0U, x);
+        int32_t ay = (y < 0) ? -y : y;
+        if (ay > max_woo) max_woo = ay;
+    }
+    TEST_ASSERT(max_woo <= dsp.ch[0].cfg.peak_ceiling_q31);
+    /* Sustained DC step trips DC_FAULT and HW-mutes all 6 TAS5770L amps! */
+    for (int s = 0; s < 6000; ++s) {
+        (void)apple_speaker_dsp_process_channel_sample(&dsp, 0U, APPLE_DSP_Q31_MAX);
+    }
+    TEST_ASSERT((apple_speaker_dsp_get_trip_flags(&dsp) & SPEAKER_TRIP_DC_FAULT) != 0U);
+    TEST_ASSERT(arr.emergency_muted);
+    TEST_ASSERT(arr.amps[5].muted && bus->regs[3][0x3DU][TAS5770L_REG_PWR_CTRL] == TAS5770L_PWR_MODE_MUTE);
+
+    /* Check T8132 4-speaker DSP + TAS5770L array */
+    apple_tas5770l_array_t arr4;
+    TEST_ASSERT(apple_tas5770l_init_array(&arr4, APPLE_SOC_T8132, &i2c, 48000U) == APPLE_AUD_OK);
+    TEST_ASSERT(arr4.amp_count == 4U);
+    TEST_ASSERT(apple_tas5770l_shutdown_all(&arr4) == APPLE_AUD_OK);
+    TEST_ASSERT(arr4.amps[0].pwr_ctrl == TAS5770L_PWR_MODE_SHUTDOWN);
+
+    free(bus);
+    printf("[PASS] test_tas5770l_codec_and_q31_speaker_protection "
+           "(T6040 6ch & T8132 4ch TAS5770L, gain cap, fault poll, Q31 limiter + DC emergency mute)\n");
+}
+
 int main(void) {
     printf("=== Apple Silicon ACX Audio & Speaker Protection DSP Tier 1 Tests ===\n");
     test_admac_cyclic_ring_and_residue();
@@ -3861,6 +4052,8 @@ int main(void) {
     test_cs42l84_headroom_vol_mapping_and_mute_transitions();
     test_j413_woofer_calibration_crossover_thd_and_sn012776_quirks();
     test_aux_mca2_cs42l84_exact_48khz_and_bar5_0x30000_dma_adapter();
-    printf("=== ALL 29 TEST SUITES PASSED (0 warnings, ASan+UBSan clean) ===\n");
+    test_m4_iop_audio_controller_and_soc_profiles();
+    test_tas5770l_codec_and_q31_speaker_protection();
+    printf("=== ALL 31 TEST SUITES PASSED (0 warnings, ASan+UBSan clean) ===\n");
     return 0;
 }

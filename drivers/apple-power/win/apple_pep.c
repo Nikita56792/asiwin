@@ -663,7 +663,11 @@ ApplePowerClassifyDevice(
                 len++;
             }
             if (len < (maxChars - pos)) {
-                if (wcsstr(cur, L"APPL0006") != NULL) {
+                if (wcsstr(cur, L"APPL0006") != NULL ||
+                    wcsstr(cur, L"APP08132") != NULL ||
+                    wcsstr(cur, L"APP06040") != NULL ||
+                    wcsstr(cur, L"APPL6040_PWR") != NULL ||
+                    wcsstr(cur, L"APP06041") != NULL) {
                     role = ApplePowerRolePep;
                     break;
                 }

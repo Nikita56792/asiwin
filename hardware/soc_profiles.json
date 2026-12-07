@@ -47,6 +47,8 @@
             "mpidrs": ["0x0", "0x1", "0x2", "0x3"],
             "midr_part": "0x58",
             "dts_compatible": "apple,brava-e",
+            "l1i_cache_bytes": 131072,
+            "l1d_cache_bytes": 65536,
             "l2_cache_bytes": 4194304
           },
           {
@@ -56,6 +58,8 @@
             "mpidrs": ["0x10100", "0x10101", "0x10102", "0x10103", "0x10104", "0x10105"],
             "midr_part": "0x59",
             "dts_compatible": "apple,brava-p",
+            "l1i_cache_bytes": 196608,
+            "l1d_cache_bytes": 131072,
             "l2_cache_bytes": 16777216
           },
           {
@@ -65,9 +69,22 @@
             "mpidrs": ["0x10200", "0x10201", "0x10202", "0x10203", "0x10204", "0x10205"],
             "midr_part": "0x59",
             "dts_compatible": "apple,brava-p",
+            "l1i_cache_bytes": 196608,
+            "l1d_cache_bytes": 131072,
             "l2_cache_bytes": 16777216
           }
         ],
+        "cache_line_bytes": 128,
+        "cppc_v3": {
+          "el2_page_base": "0xf4009000",
+          "e_min_mhz": 700,
+          "e_low_nonlinear_mhz": 1320,
+          "e_max_mhz": 2890,
+          "p_min_mhz": 700,
+          "p_low_nonlinear_mhz": 1668,
+          "p_max_mhz": 4512,
+          "nominal_mhz": 2890
+        },
         "features": { "fast_ipi": true, "actlr_el2": true }
       },
       "aic": {
@@ -84,7 +101,8 @@
         "compatible": "apple,s5l-uart",
         "base": "0x429200000",
         "size": "0x4000",
-        "irq": 1559
+        "irq": 1559,
+        "acpi_remapped_spi": 713
       },
       "pmgr": {
         "base": "0x502280000",
@@ -100,11 +118,14 @@
       "storage": {
         "nvme_layout": "NVME_T8132",
         "nvme_secure_bar": true,
+        "acpi_hid": "APPL6041",
+        "acpi_cid": "APPL0003",
         "ans_asc_base": "0x409600000",
         "ans_mailbox_base": "0x409608000",
         "ans_nvmmu_base": "0x40dcc0000",
         "ans_nvme_base": "0x44dcc0000",
         "ans_nvme_irq": 2583,
+        "acpi_remapped_spi": 712,
         "sart_version": 3,
         "sart_base": "0x40dc50000"
       },
@@ -130,12 +151,14 @@
         "prefetch_base": "0xbc0000000",
         "prefetch_size": "0x20000000",
         "msi_doorbell": "0xfffff000",
-        "msi_aic_base": 2071
+        "msi_aic_base": 2071,
+        "acpi_msi_spi_range": [512, 703]
       },
       "usb": {
         "controllers": ["0x382280000", "0x38a280000", "0x392280000"],
         "darts": ["0x382f00000", "0x38af00000", "0x392f00000"],
-        "apciec_ecams": ["0x1c50000000", "0x1c60000000", "0x1c70000000"]
+        "apciec_ecams": ["0x1c50000000", "0x1c60000000", "0x1c70000000"],
+        "acpi_xhci_spis": { "xhc1": 704, "xhc2": 708 }
       },
       "display": {
         "disp0_base": "0x400000000",
@@ -147,11 +170,301 @@
       "gpu": {
         "architecture": "AGX G16X",
         "compatible": "gpu,t6041",
+        "acpi_hid": "APG06041",
+        "acpi_cid": "APPL0002",
+        "wddm_hid": "APG26041",
         "sgx_base": "0x288000000",
+        "sgx_size": "0x3758000",
         "gfx_asc_base": "0x28a600000",
+        "acpi_remapped_spi": 714,
         "max_cores": 40
       },
+      "camera": {
+        "acpi_hid": "APC06041",
+        "acpi_cid": "APPL000B",
+        "isp_base": "0x580000000",
+        "isp_size": "0x3ff0000",
+        "aux_pmgr_base": "0x502280000",
+        "dart_isp_base": "0x5828c0000",
+        "aic_irq": 646,
+        "acpi_remapped_spi": 715
+      },
+      "media": {
+        "acpi_hid": "APM06041",
+        "acpi_cid": "APPL000E",
+        "avd0_base": "0x280000000",
+        "avd0_size": "0x1404000",
+        "dart_avd0_base": "0x281020000",
+        "ave0_base": "0x283100000",
+        "ave1_base": "0x285100000",
+        "ajp0_base": "0x487000000",
+        "ajp1_base": "0x487060000",
+        "acpi_remapped_spis": [719, 720, 721]
+      },
+      "ane": {
+        "acpi_hid": "APN06041",
+        "acpi_cid": "APPL8900",
+        "engine_base": "0x484000000",
+        "engine_trim_size": "0x1800000",
+        "dart_ane_base": "0x485800000",
+        "aic_irq": 1054,
+        "acpi_remapped_spi": 722
+      },
+      "audio": {
+        "acpi_hid": "APA06041",
+        "acpi_cid": "APPL0005",
+        "admac_base_ns": "0x513800000",
+        "admac_leap_ns": "0x513300000",
+        "irqs": [754, 757]
+      },
+      "input": {
+        "acpi_hid": "APPL0004",
+        "dc_irq_base": "0x514b14000",
+        "dc_cfg_base": "0x514b30000",
+        "dc_data_base": "0x514b34000",
+        "mtp_asc_base": "0x514600000",
+        "irq": 776
+      },
+      "smc": {
+        "acpi_hid": "APPL0007",
+        "base": "0x50c600000",
+        "size": "0x88000",
+        "irq": 999
+      },
+      "memory": {
+        "type": "LPDDR5X-8533",
+        "speed_mts": 8533,
+        "bus_width_bits": 512
+      },
+      "acpi_profiles": ["t6041-16c", "t6041-14c"],
       "detailed_manifest": "t6041_mac16_5.json"
+    },
+
+    "t6040": {
+      "soc": "T6040",
+      "marketing_name": "Apple M4 Pro",
+      "codename": "Brava Chop",
+      "family": "T604X",
+      "soc_generation": "H16",
+      "chip_id": "0x6040",
+      "ref_clock_hz": 24000000,
+      "machines": [
+        { "model": "Mac16,7", "product": "J616sAP", "name": "MacBook Pro (16-inch, M4 Pro, 2024)" },
+        { "model": "Mac16,8", "product": "J614sAP", "name": "MacBook Pro (14-inch, M4 Pro, 2024)" },
+        { "model": "Mac16,11", "product": "J773sAP", "name": "Mac mini (M4 Pro, 2024)" }
+      ],
+      "pa_bits": 42,
+      "dram_base": "0x10000000000",
+      "vgic": {
+        "window_type": "42-bit",
+        "gicd_base": "0x5000000000",
+        "gicr_base": "0x5100000000",
+        "gicr_stride": "0x20000",
+        "gits_base": "0x5200000000"
+      },
+      "cpus": {
+        "max_cores": 14,
+        "shipping_skus": ["14-core (4E+5P+5P)", "12-core (4E+4P+4P)"],
+        "clusters": 3,
+        "e_core_count": 4,
+        "p_core_count": 10,
+        "cluster_layout": [
+          {
+            "cluster_id": 0,
+            "type": "E",
+            "cores": 4,
+            "mpidrs": ["0x0", "0x1", "0x2", "0x3"],
+            "midr_part": "0x54",
+            "dts_compatible": "apple,brava-chop-e",
+            "l1i_cache_bytes": 131072,
+            "l1d_cache_bytes": 65536,
+            "l2_cache_bytes": 4194304
+          },
+          {
+            "cluster_id": 1,
+            "type": "P",
+            "cores": 5,
+            "mpidrs": ["0x10100", "0x10101", "0x10102", "0x10103", "0x10104"],
+            "midr_part": "0x55",
+            "dts_compatible": "apple,brava-chop-p",
+            "l1i_cache_bytes": 196608,
+            "l1d_cache_bytes": 131072,
+            "l2_cache_bytes": 16777216
+          },
+          {
+            "cluster_id": 2,
+            "type": "P",
+            "cores": 5,
+            "mpidrs": ["0x10200", "0x10201", "0x10202", "0x10203", "0x10204"],
+            "midr_part": "0x55",
+            "dts_compatible": "apple,brava-chop-p",
+            "l1i_cache_bytes": 196608,
+            "l1d_cache_bytes": 131072,
+            "l2_cache_bytes": 16777216
+          }
+        ],
+        "cache_line_bytes": 128,
+        "cppc_v3": {
+          "el2_page_base": "0xf4009000",
+          "e_min_mhz": 700,
+          "e_low_nonlinear_mhz": 1320,
+          "e_max_mhz": 2890,
+          "p_min_mhz": 700,
+          "p_low_nonlinear_mhz": 1668,
+          "p_max_mhz": 4512,
+          "nominal_mhz": 2890
+        },
+        "features": { "fast_ipi": true, "actlr_el2": true }
+      },
+      "aic": {
+        "version": 3,
+        "compatible": "aic,3",
+        "dts_compatible": "apple,t6040-aic3",
+        "base": "0x502400000",
+        "size": "0x1cc000",
+        "event_base": "0x502440000",
+        "extint_base_offset": "0x10000",
+        "extintrcfg_stride": "0x4a00"
+      },
+      "uart0": {
+        "compatible": "apple,s5l-uart",
+        "base": "0x429200000",
+        "size": "0x4000",
+        "irq": 1559,
+        "acpi_remapped_spi": 713
+      },
+      "pmgr": {
+        "base": "0x502280000",
+        "pmgr1_base": "0x502800000",
+        "cpu_start_offset": "0x88000",
+        "cpu_start_base": "0x502888000"
+      },
+      "watchdog": {
+        "base": "0x50836c000",
+        "size": "0x4000",
+        "irq": 827
+      },
+      "storage": {
+        "nvme_layout": "NVME_T8132",
+        "nvme_secure_bar": true,
+        "acpi_hid": "APPL6040",
+        "acpi_cid": "APPL0003",
+        "ans_asc_base": "0x409600000",
+        "ans_mailbox_base": "0x409608000",
+        "ans_nvmmu_base": "0x40dcc0000",
+        "ans_nvme_base": "0x44dcc0000",
+        "ans_nvme_irq": 2583,
+        "acpi_remapped_spi": 712,
+        "sart_version": 3,
+        "sart_base": "0x40dc50000"
+      },
+      "dart": {
+        "type": "DART_T8110",
+        "compatible": "dart,t8110",
+        "sid_count": 256,
+        "ttbr_per_sid": 1,
+        "tcr_offset": "0x1000",
+        "ttbr_offset": "0x1400"
+      },
+      "pcie0": {
+        "type": "APCIE_T8132",
+        "compatible": "apcie,t6040",
+        "ecam_base": "0x1cb0000000",
+        "ecam_size": "0x10000000",
+        "rc_base": "0x414000000",
+        "bus_range": [0, 8],
+        "mmio32_bus_base": "0x80000000",
+        "mmio32_host_base": "0xb80000000",
+        "mmio32_size": "0x40000000",
+        "mmio32_translation": "0xb00000000",
+        "prefetch_base": "0xbc0000000",
+        "prefetch_size": "0x20000000",
+        "msi_doorbell": "0xfffff000",
+        "msi_aic_base": 2071,
+        "acpi_msi_spi_range": [512, 703]
+      },
+      "usb": {
+        "controllers": ["0x382280000", "0x38a280000", "0x392280000"],
+        "darts": ["0x382f00000", "0x38af00000", "0x392f00000"],
+        "apciec_ecams": ["0x1c50000000", "0x1c60000000", "0x1c70000000"],
+        "acpi_xhci_spis": { "xhc1": 704, "xhc2": 708 }
+      },
+      "display": {
+        "disp0_base": "0x400000000",
+        "dcp0_base": "0x402e00000",
+        "dart_disp0_base": "0x402300000",
+        "dart_dcp0_base": "0x402340000",
+        "dispext_bases": ["0x3a0000000", "0x600000000", "0x604000000"]
+      },
+      "gpu": {
+        "architecture": "AGX G16S",
+        "compatible": "gpu,t6040",
+        "acpi_hid": "APG06040",
+        "acpi_cid": "APPL0002",
+        "wddm_hid": "APG26040",
+        "sgx_base": "0x288000000",
+        "sgx_size": "0x3758000",
+        "gfx_asc_base": "0x28a600000",
+        "acpi_remapped_spi": 714,
+        "max_cores": 20
+      },
+      "camera": {
+        "acpi_hid": "APC06040",
+        "acpi_cid": "APPL000B",
+        "isp_base": "0x580000000",
+        "isp_size": "0x3ff0000",
+        "aux_pmgr_base": "0x502280000",
+        "dart_isp_base": "0x5828c0000",
+        "aic_irq": 646,
+        "acpi_remapped_spi": 715
+      },
+      "media": {
+        "acpi_hid": "APM06040",
+        "acpi_cid": "APPL000E",
+        "avd0_base": "0x280000000",
+        "avd0_size": "0x1404000",
+        "dart_avd0_base": "0x281020000",
+        "ave0_base": "0x283100000",
+        "ajp0_base": "0x487000000",
+        "ajp1_base": "0x487060000",
+        "acpi_remapped_spis": [719, 720, 721]
+      },
+      "ane": {
+        "acpi_hid": "APN06040",
+        "acpi_cid": "APPL8900",
+        "engine_base": "0x484000000",
+        "engine_trim_size": "0x1800000",
+        "dart_ane_base": "0x485800000",
+        "aic_irq": 1054,
+        "acpi_remapped_spi": 722
+      },
+      "audio": {
+        "acpi_hid": "APA06040",
+        "acpi_cid": "APPL0005",
+        "admac_base_ns": "0x513800000",
+        "admac_leap_ns": "0x513300000",
+        "irqs": [754, 757]
+      },
+      "input": {
+        "acpi_hid": "APPL0004",
+        "dc_irq_base": "0x514b14000",
+        "dc_cfg_base": "0x514b30000",
+        "dc_data_base": "0x514b34000",
+        "mtp_asc_base": "0x514600000",
+        "irq": 776
+      },
+      "smc": {
+        "acpi_hid": "APPL0007",
+        "base": "0x50c600000",
+        "size": "0x88000",
+        "irq": 999
+      },
+      "memory": {
+        "type": "LPDDR5X-8533",
+        "speed_mts": 8533,
+        "bus_width_bits": 256
+      },
+      "acpi_profiles": ["t6040-14c", "t6040-12c"]
     },
 
     "t8132": {
@@ -192,7 +505,10 @@
             "cores": 6,
             "mpidrs": ["0x0", "0x1", "0x2", "0x3", "0x4", "0x5"],
             "midr_part": "0x52",
-            "dts_compatible": "apple,donan-e"
+            "dts_compatible": "apple,donan-e",
+            "l1i_cache_bytes": 131072,
+            "l1d_cache_bytes": 65536,
+            "l2_cache_bytes": 4194304
           },
           {
             "cluster_id": 1,
@@ -200,9 +516,23 @@
             "cores": 4,
             "mpidrs": ["0x10100", "0x10101", "0x10102", "0x10103"],
             "midr_part": "0x53",
-            "dts_compatible": "apple,donan-p"
+            "dts_compatible": "apple,donan-p",
+            "l1i_cache_bytes": 196608,
+            "l1d_cache_bytes": 131072,
+            "l2_cache_bytes": 16777216
           }
         ],
+        "cache_line_bytes": 128,
+        "cppc_v3": {
+          "el2_page_base": "0xf4009000",
+          "e_min_mhz": 700,
+          "e_low_nonlinear_mhz": 1320,
+          "e_max_mhz": 2890,
+          "p_min_mhz": 700,
+          "p_low_nonlinear_mhz": 1668,
+          "p_max_mhz": 4408,
+          "nominal_mhz": 2890
+        },
         "features": { "fast_ipi": true, "actlr_el2": true }
       },
       "aic": {
@@ -213,7 +543,9 @@
       "uart0": {
         "compatible": "apple,s5l-uart",
         "base": "0x3ad200000",
-        "irq": 1046
+        "size": "0x4000",
+        "irq": 1046,
+        "acpi_remapped_spi": 713
       },
       "pmgr": {
         "base": "0x380700000",
@@ -228,9 +560,16 @@
       "storage": {
         "nvme_layout": "NVME_T8132",
         "nvme_secure_bar": true,
-        "ans_mailbox_base": "0x81600000",
+        "acpi_hid": "APPL8132",
+        "acpi_cid": "APPL0003",
+        "ans_asc_base": "0x081600000",
+        "ans_mailbox_base": "0x081608000",
+        "ans_nvmmu_base": "0x085cc0000",
+        "ans_nvme_base": "0x0c5cc0000",
         "ans_irqs": [1004, 1003, 1006, 1005, 1018],
-        "sart_version": 4
+        "acpi_remapped_spi": 712,
+        "sart_version": 4,
+        "sart_base": "0x085c50000"
       },
       "dart": {
         "type": "DART_T8110",
@@ -253,6 +592,7 @@
         "prefetch_size": "0x20000000",
         "msi_doorbell": "0xfffff000",
         "msi_aic_base": 1506,
+        "acpi_msi_spi_range": [512, 703],
         "dart_apcie0": "0x90000000",
         "dart_apcie2": "0x92000000"
       },
@@ -260,12 +600,71 @@
         "controllers": ["0x2280000", "0xa280000", "0x12280000", "0x1a280000"],
         "darts": ["0x2f00000", "0xaf00000", "0x12f00000", "0x1af00000"],
         "apciec_ecam_base_start": "0x1c50000000",
-        "requires_low_1gb_mmio_map": true
+        "requires_low_1gb_mmio_map": true,
+        "acpi_xhci_spis": { "xhc1": 704, "xhc2": 708 }
       },
       "gpu": {
         "architecture": "AGX G16G",
+        "compatible": "gpu,t8132",
+        "acpi_hid": "APG08132",
+        "acpi_cid": "APPL0002",
+        "wddm_hid": "APG28132",
+        "sgx_base": "0x204000000",
+        "sgx_size": "0x3758000",
+        "gfx_asc_base": "0x206400000",
+        "acpi_remapped_spi": 714,
         "max_cores": 10
-      }
+      },
+      "camera": {
+        "acpi_hid": "APC08132",
+        "acpi_cid": "APPL000B",
+        "isp_base": "0x480000000",
+        "isp_trim_size": "0x28c0000",
+        "aux_pmgr_base": "0x380700000",
+        "dart_isp_base": "0x4828c0000",
+        "acpi_remapped_spi": 715
+      },
+      "media": {
+        "acpi_hid": "APM08132",
+        "acpi_cid": "APPL000E",
+        "avd0_base": "0x268000000",
+        "avd0_size": "0x1404000",
+        "dart_avd0_base": "0x269010000",
+        "ave0_base": "0x267100000",
+        "ajp0_base": "0x265000000",
+        "ajp1_base": "0x265008000",
+        "acpi_remapped_spis": [719, 720, 721]
+      },
+      "ane": {
+        "acpi_hid": "APN08132",
+        "acpi_cid": "APPL8900",
+        "engine_base": "0x384000000",
+        "engine_trim_size": "0x1800000",
+        "dart_ane_base": "0x385800000",
+        "pmgr_perf_base": "0x380720000",
+        "acpi_remapped_spi": 722
+      },
+      "audio": {
+        "acpi_hid": "APA08132",
+        "acpi_cid": "APPL0005",
+        "mode": "iop-audio-controller"
+      },
+      "input": {
+        "acpi_hid": "APPL0004",
+        "base": "0x3ad100000",
+        "aic_irq": 1047,
+        "acpi_remapped_spi": 723
+      },
+      "smc": {
+        "acpi_hid": "APPL0007",
+        "acpi_remapped_spi": 725
+      },
+      "memory": {
+        "type": "LPDDR5X-7500",
+        "speed_mts": 7500,
+        "bus_width_bits": 128
+      },
+      "acpi_profiles": ["t8132-10c"]
     },
 
     "t8112": {

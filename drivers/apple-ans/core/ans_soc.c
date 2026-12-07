@@ -196,6 +196,44 @@ static const ans_soc_profile_t g_soc_profiles[] = {
             .pa_bits           = 42u,
         },
     },
+    /* Apple M4 Pro (T6040 / Brava Chop / H16) */
+    {
+        .soc_id               = ANS_SOC_T6040,
+        .chip_id              = 0x6040u,
+        .soc_name             = "T6040",
+        .marketing_name       = "Apple M4 Pro",
+        .acpi_hwid            = "ACPI\\APPL6040",
+        .nvme_layout          = ANS_LAYOUT_SPLIT_T8132,
+        .nvme_secure_bar      = true,
+        .needs_ioq_workaround = true,
+        .pa_bits              = 42u,
+        .dram_base            = ANS_M4_DRAM_BASE,
+        .nvme_base            = 0x44DCC0000ULL, /* reg[9] Brava split NVMe */
+        .nvme_size            = 0x10000u,
+        .nvmmu_base           = 0x40DCC0000ULL, /* reg[3] Brava split NVMMU */
+        .nvmmu_size           = 0x60010u,
+        .asc_base             = 0x409600000ULL, /* reg[0] Brava ASC */
+        .asc_size             = 0x88000u,
+        .mbox_base            = 0x409608000ULL, /* reg[0] + 0x8000 */
+        .mbox_size            = 0x4000u,
+        .sart_base            = 0x40DC50000ULL, /* /arm-io/sart-ans */
+        .sart_size            = 0xC000u,
+        .sart_version         = 3u,             /* Brava SARTv3 */
+        .nvme_irq             = 2583u,          /* AIC3 IRQ 2583 */
+        .mbox_irq_base        = 1530u,          /* AIC3 IRQs 1530-1533 */
+        .rtkit_min_ver        = 11u,
+        .rtkit_max_ver        = 12u,
+        .max_queue_depth      = 64u,
+        .default_dma_map      = {
+            .low_alias_enabled = true,
+            .low_ipa_base      = ANS_M4_LOW_IPA_BASE,
+            .low_ipa_size      = ANS_M4_LOW_IPA_SIZE,
+            .low_pa_base       = ANS_M4_LOW_PA_BASE,
+            .ram_base          = ANS_M4_RAM_BASE,
+            .ram_end           = ANS_M4_MAX_RAM_END,
+            .pa_bits           = 42u,
+        },
+    },
     /* Apple M4 Max (T6041 / Brava / H16 / Mac16,5 live IODT manifest) */
     {
         .soc_id               = ANS_SOC_T6041,
@@ -311,6 +349,9 @@ const ans_soc_profile_t *ans_soc_lookup_acpi_hwid(const char *hwid)
     }
     if (ans_str_ieq(hwid, "APPL8132") || ans_str_ieq(hwid, "ACPI\\APPL8132")) {
         return ans_soc_get_profile(ANS_SOC_T8132);
+    }
+    if (ans_str_ieq(hwid, "APPL6040") || ans_str_ieq(hwid, "ACPI\\APPL6040")) {
+        return ans_soc_get_profile(ANS_SOC_T6040);
     }
     if (ans_str_ieq(hwid, "APPL6041") || ans_str_ieq(hwid, "ACPI\\APPL6041")) {
         return ans_soc_get_profile(ANS_SOC_T6041);

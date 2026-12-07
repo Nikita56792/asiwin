@@ -687,6 +687,409 @@ apple_aud_status_t apple_sn012776_clear_emergency(apple_sn012776_array_t *arr) {
 }
 
 /* ==========================================================================
+ * TI TAS5770L Smart Speaker Amplifier Array
+ * ========================================================================== */
+
+static apple_aud_status_t tas5770l_write(const apple_tas5770l_array_t *arr,
+                                         const apple_tas5770l_amp_t *amp,
+                                         uint8_t reg,
+                                         uint8_t val) {
+    return arr->i2c.write_reg(arr->i2c.ctx, amp->desc.i2c_bus, amp->desc.i2c_addr, reg, val);
+}
+
+static apple_aud_status_t tas5770l_read(const apple_tas5770l_array_t *arr,
+                                        const apple_tas5770l_amp_t *amp,
+                                        uint8_t reg,
+                                        uint8_t *val_out) {
+    return arr->i2c.read_reg(arr->i2c.ctx, amp->desc.i2c_bus, amp->desc.i2c_addr, reg, val_out);
+}
+
+apple_aud_status_t apple_tas5770l_init_array(apple_tas5770l_array_t *arr,
+                                             apple_audio_soc_t soc,
+                                             const apple_i2c_ops_t *i2c,
+                                             uint32_t sample_rate_hz) {
+    if (!arr || !i2c || !i2c->read_reg || !i2c->write_reg) {
+        return APPLE_AUD_ERR_INVALID;
+    }
+    if (sample_rate_hz != 48000U && sample_rate_hz != 96000U) {
+        return APPLE_AUD_ERR_UNSUPPORTED;
+    }
+
+    apple_aud_memzero(arr, sizeof(*arr));
+    arr->soc = soc;
+    arr->i2c = *i2c;
+    arr->emergency_muted = true;
+
+    apple_amp_board_desc_t descs[APPLE_AUDIO_MAX_SPEAKERS];
+    arr->amp_count = apple_mca_get_speaker_topology(soc, descs, APPLE_AUDIO_MAX_SPEAKERS);
+
+    for (uint32_t i = 0; i < arr->amp_count; ++i) {
+        arr->amps[i].desc              = descs[i];
+        arr->amps[i].pwr_ctrl          = TAS5770L_PWR_MODE_MUTE;
+        arr->amps[i].dvc_attenuation   = TAS5770L_DVC_MUTE;
+        arr->amps[i].muted             = true;
+        arr->amps[i].emergency_latched = true;
+        arr->amps[i].initialized       = false;
+    }
+
+    uint8_t rate_code = (sample_rate_hz == 96000U)
+                            ? TAS5770L_TDM_CFG0_96KHZ
+                            : TAS5770L_TDM_CFG0_48KHZ;
+
+    for (uint32_t i = 0; i < arr->amp_count; ++i) {
+        apple_tas5770l_amp_t *amp = &arr->amps[i];
+
+        apple_aud_status_t st = tas5770l_write(arr, amp, TAS5770L_REG_BOOK_SEL, 0x00U);
+        if (st != APPLE_AUD_OK) goto fail_safe_mute;
+        st = tas5770l_write(arr, amp, TAS5770L_REG_PAGE_SEL, 0x00U);
+        if (st != APPLE_AUD_OK) goto fail_safe_mute;
+
+        st = tas5770l_write(arr, amp, TAS5770L_REG_SW_RESET, 0x01U);
+        if (st != APPLE_AUD_OK) goto fail_safe_mute;
+        if (arr->i2c.delay_us) {
+            arr->i2c.delay_us(arr->i2c.ctx, 2000U);
+        }
+
+        st = tas5770l_read(arr, amp, TAS5770L_REG_REV_ID, &amp->rev_id);
+        if (st != APPLE_AUD_OK) goto fail_safe_mute;
+
+        /* Safety clamps FIRST after SW_RESET: mute + max gain cap */
+        st = tas5770l_write(arr, amp, TAS5770L_REG_PWR_CTRL, TAS5770L_PWR_MODE_MUTE);
+        if (st != APPLE_AUD_OK) goto fail_safe_mute;
+        st = tas5770l_write(arr, amp, TAS5770L_REG_DVC, TAS5770L_DVC_MUTE);
+        if (st != APPLE_AUD_OK) goto fail_safe_mute;
+
+        amp->gain_step = amp->desc.max_gain_step;
+        uint8_t pb_cfg1 = (uint8_t)((amp->gain_step & 0x1FU) << 1);
+        st = tas5770l_write(arr, amp, TAS5770L_REG_PB_CFG1, pb_cfg1);
+        if (st != APPLE_AUD_OK) goto fail_safe_mute;
+
+        uint8_t slot = (uint8_t)(amp->desc.tdm_slot & 0x0FU);
+        uint8_t tdm_cfg3 = (uint8_t)((slot << 4) | slot);
+        st = tas5770l_write(arr, amp, TAS5770L_REG_TDM_CFG0, rate_code);
+        if (st != APPLE_AUD_OK) goto fail_safe_mute;
+        st = tas5770l_write(arr, amp, TAS5770L_REG_TDM_CFG1, TAS5770L_TDM_CFG1_I2S_IB);
+        if (st != APPLE_AUD_OK) goto fail_safe_mute;
+        st = tas5770l_write(arr, amp, TAS5770L_REG_TDM_CFG2, TAS5770L_TDM_CFG2_32BIT_MONO);
+        if (st != APPLE_AUD_OK) goto fail_safe_mute;
+        st = tas5770l_write(arr, amp, TAS5770L_REG_TDM_CFG3, tdm_cfg3);
+        if (st != APPLE_AUD_OK) goto fail_safe_mute;
+
+        st = tas5770l_write(arr, amp, TAS5770L_REG_INT_MASK0, 0x00U);
+        if (st != APPLE_AUD_OK) goto fail_safe_mute;
+        st = tas5770l_write(arr, amp, TAS5770L_REG_INT_MASK1, 0x00U);
+        if (st != APPLE_AUD_OK) goto fail_safe_mute;
+
+        uint8_t ltch_clr = 0U;
+        st = tas5770l_read(arr, amp, TAS5770L_REG_INT_LTCH0, &ltch_clr);
+        if (st != APPLE_AUD_OK) goto fail_safe_mute;
+        st = tas5770l_read(arr, amp, TAS5770L_REG_INT_LTCH1, &ltch_clr);
+        if (st != APPLE_AUD_OK) goto fail_safe_mute;
+
+        amp->pwr_ctrl          = TAS5770L_PWR_MODE_MUTE;
+        amp->dvc_attenuation   = TAS5770L_DVC_MUTE;
+        amp->muted             = true;
+        amp->emergency_latched = false;
+        amp->initialized       = true;
+        continue;
+
+    fail_safe_mute:
+        (void)apple_tas5770l_emergency_mute_all(arr);
+        return st;
+    }
+
+    arr->emergency_muted = false;
+    return APPLE_AUD_OK;
+}
+
+apple_aud_status_t apple_tas5770l_soft_start(apple_tas5770l_array_t *arr,
+                                             uint8_t target_dvc_atten) {
+    if (!arr || arr->amp_count == 0U || !arr->i2c.write_reg) {
+        return APPLE_AUD_ERR_INVALID;
+    }
+    if (arr->emergency_muted) {
+        return APPLE_AUD_ERR_SAFETY_TRIP;
+    }
+    for (uint32_t i = 0; i < arr->amp_count; ++i) {
+        if (!arr->amps[i].initialized || arr->amps[i].emergency_latched) {
+            return APPLE_AUD_ERR_NOT_READY;
+        }
+    }
+    if (target_dvc_atten > TAS5770L_DVC_MUTE) {
+        target_dvc_atten = TAS5770L_DVC_MUTE;
+    }
+
+    for (uint32_t i = 0; i < arr->amp_count; ++i) {
+        apple_tas5770l_amp_t *amp = &arr->amps[i];
+        if (arr->i2c.read_reg) {
+            uint8_t ltch_clr = 0U;
+            (void)tas5770l_read(arr, amp, TAS5770L_REG_INT_LTCH0, &ltch_clr);
+            (void)tas5770l_read(arr, amp, TAS5770L_REG_INT_LTCH1, &ltch_clr);
+        }
+        uint8_t start_dvc = (target_dvc_atten > TAS5770L_DVC_SAFE_START)
+                                ? target_dvc_atten
+                                : TAS5770L_DVC_SAFE_START;
+        apple_aud_status_t st = tas5770l_write(arr, amp, TAS5770L_REG_DVC, start_dvc);
+        if (st != APPLE_AUD_OK) {
+            (void)apple_tas5770l_emergency_mute_all(arr);
+            return st;
+        }
+        st = tas5770l_write(arr, amp, TAS5770L_REG_PWR_CTRL, TAS5770L_PWR_MODE_ACTIVE);
+        if (st != APPLE_AUD_OK) {
+            (void)apple_tas5770l_emergency_mute_all(arr);
+            return st;
+        }
+        amp->pwr_ctrl        = TAS5770L_PWR_MODE_ACTIVE;
+        amp->dvc_attenuation = start_dvc;
+        amp->muted           = false;
+    }
+
+    for (uint32_t step = 0; step < 64U; ++step) {
+        bool any_ramping = false;
+        for (uint32_t i = 0; i < arr->amp_count; ++i) {
+            apple_tas5770l_amp_t *amp = &arr->amps[i];
+            if (amp->dvc_attenuation > target_dvc_atten) {
+                uint8_t diff = (uint8_t)(amp->dvc_attenuation - target_dvc_atten);
+                uint8_t next = (diff > 4U)
+                                   ? (uint8_t)(amp->dvc_attenuation - 4U)
+                                   : target_dvc_atten;
+                apple_aud_status_t st = tas5770l_write(arr, amp, TAS5770L_REG_DVC, next);
+                if (st != APPLE_AUD_OK) {
+                    (void)apple_tas5770l_emergency_mute_all(arr);
+                    return st;
+                }
+                amp->dvc_attenuation = next;
+                if (next > target_dvc_atten) {
+                    any_ramping = true;
+                }
+            }
+        }
+        if (arr->i2c.delay_us && any_ramping) {
+            arr->i2c.delay_us(arr->i2c.ctx, 500U);
+        }
+        if (!any_ramping) {
+            break;
+        }
+    }
+
+    return APPLE_AUD_OK;
+}
+
+static apple_aud_status_t tas5770l_ramp_to_mute_and_mode(apple_tas5770l_array_t *arr,
+                                                         uint8_t target_pwr_mode) {
+    if (!arr) {
+        return APPLE_AUD_ERR_INVALID;
+    }
+    if (arr->amp_count == 0U || !arr->i2c.write_reg) {
+        return APPLE_AUD_OK;
+    }
+    apple_aud_status_t first_err = APPLE_AUD_OK;
+
+    for (uint32_t i = 0; i < arr->amp_count; ++i) {
+        apple_tas5770l_amp_t *amp = &arr->amps[i];
+        amp->muted           = true;
+        amp->pwr_ctrl        = target_pwr_mode;
+        amp->dvc_attenuation = TAS5770L_DVC_MUTE;
+        if (!amp->initialized) {
+            continue;
+        }
+        apple_aud_status_t st1 = tas5770l_write(arr, amp, TAS5770L_REG_DVC, TAS5770L_DVC_MUTE);
+        apple_aud_status_t st2 = tas5770l_write(arr, amp, TAS5770L_REG_PWR_CTRL, target_pwr_mode);
+        if (first_err == APPLE_AUD_OK) {
+            first_err = (st1 != APPLE_AUD_OK) ? st1 : st2;
+        }
+    }
+    return first_err;
+}
+
+apple_aud_status_t apple_tas5770l_soft_mute_all(apple_tas5770l_array_t *arr) {
+    return tas5770l_ramp_to_mute_and_mode(arr, TAS5770L_PWR_MODE_MUTE);
+}
+
+apple_aud_status_t apple_tas5770l_shutdown_all(apple_tas5770l_array_t *arr) {
+    return tas5770l_ramp_to_mute_and_mode(arr, TAS5770L_PWR_MODE_SHUTDOWN);
+}
+
+apple_aud_status_t apple_tas5770l_set_gain_capped(apple_tas5770l_array_t *arr,
+                                                  uint32_t amp_idx,
+                                                  uint8_t requested_gain_step,
+                                                  uint8_t *applied_gain_out) {
+    if (!arr || amp_idx >= arr->amp_count) {
+        return APPLE_AUD_ERR_INVALID;
+    }
+    apple_tas5770l_amp_t *amp = &arr->amps[amp_idx];
+    if (!amp->initialized) {
+        return APPLE_AUD_ERR_NOT_READY;
+    }
+    uint8_t clamped = (requested_gain_step > amp->desc.max_gain_step)
+                          ? amp->desc.max_gain_step
+                          : requested_gain_step;
+    uint8_t pb_cfg1 = (uint8_t)((clamped & 0x1FU) << 1);
+    apple_aud_status_t st = tas5770l_write(arr, amp, TAS5770L_REG_PB_CFG1, pb_cfg1);
+    if (st != APPLE_AUD_OK) {
+        return st;
+    }
+    amp->gain_step = clamped;
+    if (applied_gain_out) {
+        *applied_gain_out = clamped;
+    }
+    return APPLE_AUD_OK;
+}
+
+apple_aud_status_t apple_tas5770l_read_telemetry(apple_tas5770l_array_t *arr,
+                                                 uint32_t amp_idx,
+                                                 apple_sn012776_telemetry_t *out) {
+    if (!arr || amp_idx >= arr->amp_count) {
+        return APPLE_AUD_ERR_INVALID;
+    }
+    apple_tas5770l_amp_t *amp = &arr->amps[amp_idx];
+    if (!amp->initialized) {
+        return APPLE_AUD_ERR_NOT_READY;
+    }
+
+    uint8_t raw_temp = 0U, raw_vbat = 0U, ltch0 = 0U, ltch1 = 0U;
+    apple_aud_status_t st;
+    st = tas5770l_read(arr, amp, TAS5770L_REG_TEMP_MSB, &raw_temp);
+    if (st != APPLE_AUD_OK) return st;
+    st = tas5770l_read(arr, amp, TAS5770L_REG_VBAT_MSB, &raw_vbat);
+    if (st != APPLE_AUD_OK) return st;
+    st = tas5770l_read(arr, amp, TAS5770L_REG_INT_LTCH0, &ltch0);
+    if (st != APPLE_AUD_OK) return st;
+    st = tas5770l_read(arr, amp, TAS5770L_REG_INT_LTCH1, &ltch1);
+    if (st != APPLE_AUD_OK) return st;
+
+    bool amp_active = ((amp->pwr_ctrl & 0x03U) == TAS5770L_PWR_MODE_ACTIVE) && !amp->muted;
+    int32_t die_temp_mc;
+    if ((raw_temp == 0U || raw_temp == 0xFFU) && !amp_active) {
+        die_temp_mc = SN012776_TEMP_AMBIENT_MC;
+    } else {
+        die_temp_mc = ((int32_t)raw_temp - TAS5770L_TEMP_MSB_OFFSET_C) * 1000;
+        if (die_temp_mc < SN012776_TEMP_MIN_VALID_MC) {
+            die_temp_mc = SN012776_TEMP_MIN_VALID_MC;
+        }
+    }
+
+    apple_sn012776_telemetry_t t;
+    t.die_temp_mc  = die_temp_mc;
+    t.vbat_mv      = (uint32_t)raw_vbat * 125U;
+    t.v_rms_mv     = 0U;
+    t.i_rms_ma     = 0U;
+    t.fault_latch0 = ltch0;
+    t.fault_latch1 = ltch1;
+    amp->last_telemetry = t;
+    if (out) {
+        *out = t;
+    }
+    return APPLE_AUD_OK;
+}
+
+apple_aud_status_t apple_tas5770l_poll_all_faults(apple_tas5770l_array_t *arr,
+                                                  uint32_t *fault_amp_mask_out,
+                                                  uint8_t *combined_fault_flags_out) {
+    if (!arr || arr->amp_count == 0U) {
+        return APPLE_AUD_ERR_INVALID;
+    }
+    uint32_t amp_mask = 0U;
+    uint8_t combined = 0U;
+    for (uint32_t i = 0; i < arr->amp_count; ++i) {
+        apple_sn012776_telemetry_t tel;
+        apple_aud_status_t st = apple_tas5770l_read_telemetry(arr, i, &tel);
+        if (st != APPLE_AUD_OK) {
+            return st;
+        }
+        bool amp_active = ((arr->amps[i].pwr_ctrl & 0x03U) == TAS5770L_PWR_MODE_ACTIVE) &&
+                          !arr->amps[i].muted;
+        uint8_t mask = amp_active
+                           ? (uint8_t)(TAS5770L_FAULT_SAFETY_MASK | TAS5770L_FAULT_CLIP)
+                           : (uint8_t)TAS5770L_FAULT_SAFETY_MASK;
+        uint8_t flags = (uint8_t)(tel.fault_latch0 & mask);
+        if (tel.die_temp_mc >= TAS5770L_SAFE_DIE_TEMP_MAX_MC) {
+            flags |= TAS5770L_FAULT_OVER_TEMP;
+        }
+        if (flags != 0U) {
+            amp_mask |= (1U << i);
+            combined |= flags;
+        }
+    }
+    if (fault_amp_mask_out) *fault_amp_mask_out = amp_mask;
+    if (combined_fault_flags_out) *combined_fault_flags_out = combined;
+    return APPLE_AUD_OK;
+}
+
+apple_aud_status_t apple_tas5770l_emergency_mute_all(apple_tas5770l_array_t *arr) {
+    if (!arr) {
+        return APPLE_AUD_ERR_INVALID;
+    }
+    arr->emergency_muted = true;
+    apple_aud_status_t first_err = APPLE_AUD_OK;
+    for (uint32_t i = 0; i < arr->amp_count; ++i) {
+        apple_tas5770l_amp_t *amp = &arr->amps[i];
+        amp->muted             = true;
+        amp->emergency_latched = true;
+        amp->pwr_ctrl          = TAS5770L_PWR_MODE_MUTE;
+        amp->dvc_attenuation   = TAS5770L_DVC_MUTE;
+        if (!arr->i2c.write_reg || !amp->initialized) {
+            continue;
+        }
+        apple_aud_status_t st1 = tas5770l_write(arr, amp, TAS5770L_REG_DVC, TAS5770L_DVC_MUTE);
+        apple_aud_status_t st2 = tas5770l_write(arr, amp, TAS5770L_REG_PWR_CTRL, TAS5770L_PWR_MODE_MUTE);
+        if (first_err == APPLE_AUD_OK) {
+            first_err = (st1 != APPLE_AUD_OK) ? st1 : st2;
+        }
+    }
+    return first_err;
+}
+
+apple_aud_status_t apple_tas5770l_clear_emergency(apple_tas5770l_array_t *arr) {
+    if (!arr) {
+        return APPLE_AUD_ERR_INVALID;
+    }
+    arr->emergency_muted = false;
+    for (uint32_t i = 0; i < arr->amp_count; ++i) {
+        arr->amps[i].emergency_latched = false;
+    }
+    return APPLE_AUD_OK;
+}
+
+apple_aud_status_t apple_tas5770l_lock_unready_array(apple_tas5770l_array_t *arr,
+                                                     apple_audio_soc_t soc,
+                                                     const apple_i2c_ops_t *i2c) {
+    if (!arr) {
+        return APPLE_AUD_ERR_INVALID;
+    }
+    apple_aud_memzero(arr, sizeof(*arr));
+    arr->soc = soc;
+    if (i2c) {
+        arr->i2c = *i2c;
+    }
+    arr->emergency_muted = true;
+    apple_amp_board_desc_t descs[APPLE_AUDIO_MAX_SPEAKERS];
+    arr->amp_count = apple_mca_get_speaker_topology(soc, descs, APPLE_AUDIO_MAX_SPEAKERS);
+    for (uint32_t i = 0; i < arr->amp_count; ++i) {
+        apple_tas5770l_amp_t *amp = &arr->amps[i];
+        amp->desc              = descs[i];
+        amp->pwr_ctrl          = TAS5770L_PWR_MODE_MUTE;
+        amp->dvc_attenuation   = TAS5770L_DVC_MUTE;
+        amp->muted             = true;
+        amp->emergency_latched = true;
+        amp->initialized       = false;
+        if (arr->i2c.write_reg) {
+            (void)tas5770l_write(arr, amp, TAS5770L_REG_DVC, TAS5770L_DVC_MUTE);
+            (void)tas5770l_write(arr, amp, TAS5770L_REG_PWR_CTRL, TAS5770L_PWR_MODE_MUTE);
+        }
+    }
+    return APPLE_AUD_OK;
+}
+
+void apple_tas5770l_dsp_emergency_mute_cb(void *ctx, uint32_t trip_flags) {
+    (void)trip_flags;
+    apple_tas5770l_array_t *arr = (apple_tas5770l_array_t *)ctx;
+    if (arr) {
+        (void)apple_tas5770l_emergency_mute_all(arr);
+    }
+}
+
+/* ==========================================================================
  * Cirrus Logic CS42L84 Headphone / Headset Codec (i2c2 @ 0x4B)
  * ========================================================================== */
 

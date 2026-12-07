@@ -135,6 +135,8 @@ READ_LOCK_STATUS   = TRUE
   INF RuleOverride = ASIWINDSDT AsiWinPkg/AcpiTables/DsdtT8112.inf
 !elseif "$(ASI_SOC)" == "T8132"
   INF RuleOverride = ASIWINDSDT AsiWinPkg/AcpiTables/DsdtT8132.inf
+!elseif "$(ASI_SOC)" == "T6040"
+  INF RuleOverride = ASIWINDSDT AsiWinPkg/AcpiTables/DsdtT6040.inf
 !else
   INF RuleOverride = ASIWINDSDT AsiWinPkg/AcpiTables/DsdtQemuVirt.inf
 !endif

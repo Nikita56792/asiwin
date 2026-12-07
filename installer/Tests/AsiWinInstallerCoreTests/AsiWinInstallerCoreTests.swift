@@ -2697,4 +2697,164 @@ struct AsiWinInstallerCoreTests {
             }
         }
     }
+
+    // MARK: - 25. M4 Readiness: BCM4388 Compatibility Bug & Mac16,1..13 / Mac16,9 SKUs
+
+    @Test("VendorFirmwareExtractor prioritizes PCI device-id/IOName (BCM4388 0x4434) over misleading bcm4387 compatible string and extracts M4 firmware + trackpad/camera blobs")
+    func bcm4388ExtractionDespiteBcm4387Compatible() throws {
+        let fm = FileManager.default
+        let tmp = fm.temporaryDirectory.appendingPathComponent("asiwin-m4-fw-\(UUID().uuidString)", isDirectory: true)
+        try fm.createDirectory(at: tmp, withIntermediateDirectories: true)
+        defer { try? fm.removeItem(at: tmp) }
+
+        // Live Mac16,5 IODT/IOService pattern: compatible says "wlan-pcie,bcm4387" even though PCI is 14e4:4434 (BCM4388)
+        let mockIoregMac16_5 = """
+        +-o Root <class IORegistryEntry>
+          "model" = <"Mac16,5">
+          "compatible" = <"J616cAP","Mac16,5","AppleARM">
+          +-o wlan@00000000
+            "compatible" = <"wlan-pcie,bcm4387","wlan-pcie,bcm">
+            "name" = <"wlan">
+          +-o wlan@0
+            "IOName" = "pci14e4,4434"
+            "device-id" = <34440000>
+            "subsystem-id" = <88430000>
+            "compatible" = <"wlan-pcie,bcm4387","wlan-pcie,bcm">
+          +-o bt-config
+            "module-instance" = <"hostomel">
+            "wifi-antenna-sku-info" = <01000000000000005833000000000000>
+        """
+        let id165 = VendorFirmwareExtractor.parseIODeviceTree(ioregOutput: mockIoregMac16_5)
+        #expect(id165.hwModel == "Mac16,5")
+        #expect(id165.boardId == "j616")
+        #expect(id165.wifiChipSubdir == "C-4388__s-C2")
+        #expect(id165.chipFamilyTag == "4388c2")
+        #expect(id165.wlanBoardCodename == "hostomel")
+        #expect(id165.antennaSku == "X3")
+        #expect(id165.canonicalWifiPrefix == "brcmfmac4388c2-pcie.apple,hostomel-X3")
+        #expect(id165.canonicalBtPrefix == "brcmbt4388c2-apple,hostomel-X3")
+        #expect(id165.tpmtFirmwareFileName == "tpmtfw-j616.bin")
+        #expect(id165.ispSetfileName == "isp-setfile-j616.bin")
+
+        // M4 MacBook Air 13" (Mac16,12 / J613) with apple,brcm-chip = 4388 and misleading compatible
+        let mockIoregMac16_12 = """
+        +-o Root <class IORegistryEntry>
+          "model" = <"Mac16,12">
+          "compatible" = <"J713AP","Mac16,12","AppleARM">
+          +-o wlan@0
+            "compatible" = <"wlan-pcie,bcm4387","wlan-pcie,bcm">
+            "apple,brcm-chip" = "4388"
+            "module-instance" = <"bali">
+            "wifi-antenna-sku-info" = <01000000000000005830000000000000>
+        """
+        let id1612 = VendorFirmwareExtractor.parseIODeviceTree(ioregOutput: mockIoregMac16_12)
+        #expect(id1612.boardId == "j713")
+        #expect(id1612.wifiChipSubdir == "C-4388__s-C2")
+        #expect(id1612.canonicalWifiPrefix == "brcmfmac4388c2-pcie.apple,bali-X0")
+        #expect(id1612.tpmtFirmwareFileName == "tpmtfw-j713.bin")
+
+        // Build mock local firmware directories with 4387 distractor + real 4388 C2 Wi-Fi, BT, Trackpad & Camera ISP
+        let wrong4387Dir = tmp.appendingPathComponent("usr/share/firmware/wifi/C-4387__s-C2", isDirectory: true)
+        let wifi4388Dir = tmp.appendingPathComponent("usr/share/firmware/wifi/C-4388__s-C2", isDirectory: true)
+        let btDir = tmp.appendingPathComponent("usr/share/firmware/bluetooth", isDirectory: true)
+        let prebootFwDir = tmp.appendingPathComponent("System/Volumes/Preboot/UUID-M4/usr/standalone/firmware", isDirectory: true)
+        let prebootIspDir = tmp.appendingPathComponent("System/Volumes/Preboot/UUID-M4/restore/Firmware/isp_bni", isDirectory: true)
+        for d in [wrong4387Dir, wifi4388Dir, btDir, prebootFwDir, prebootIspDir] {
+            try fm.createDirectory(at: d, withIntermediateDirectories: true)
+        }
+
+        // Distractor 4387 blobs must NOT win over 4388
+        try Data("WRONG_4387_TRX".utf8).write(to: wrong4387Dir.appendingPathComponent("hostomel-X3.trx"))
+        try Data("WRONG_4387_NVRAM".utf8).write(to: wrong4387Dir.appendingPathComponent("P-hostomel-X3_M-WLMT_V-u__m-4.9.txt"))
+
+        // Real M4 4388 C2 Wi-Fi + BT + Trackpad + Camera blobs
+        try Data("HOSTOMEL_4388_TRX".utf8).write(to: wifi4388Dir.appendingPathComponent("hostomel.trx"))
+        try Data("HOSTOMEL_4388_NVRAM".utf8).write(to: wifi4388Dir.appendingPathComponent("P-hostomel-X3_M-WLMT_V-u__m-4.9.txt"))
+        try Data("HOSTOMEL_4388_CLMB".utf8).write(to: wifi4388Dir.appendingPathComponent("hostomel-X3.clmb"))
+        try Data("HOSTOMEL_4388_TXCB".utf8).write(to: wifi4388Dir.appendingPathComponent("hostomel-X3.txcb"))
+        try Data("BALI_4388_TRX".utf8).write(to: wifi4388Dir.appendingPathComponent("bali-X0.trx"))
+        try Data("BALI_4388_NVRAM".utf8).write(to: wifi4388Dir.appendingPathComponent("P-bali-X0_M-WLMT.txt"))
+
+        try Data("BT_4388_HOSTOMEL_BIN".utf8).write(to: btDir.appendingPathComponent("BCM4388C2_26.1_PCIE_macOS_Willamette_Hostomel_AMKOR_B0.bin"))
+        try Data("BT_4388_HOSTOMEL_PTB".utf8).write(to: btDir.appendingPathComponent("BCM4388C2_Final_PCIE_macOS_Willamette_Hostomel_AMKOR_B0.ptb"))
+
+        try Data("TPMT_J616".utf8).write(to: prebootFwDir.appendingPathComponent("tpmtfw-j616.bin"))
+        try Data("TPMT_J613".utf8).write(to: prebootFwDir.appendingPathComponent("tpmtfw-j613.bin"))
+        try Data("TPMT_J614".utf8).write(to: prebootFwDir.appendingPathComponent("tpmtfw-j614.bin"))
+        try Data("ISP_FW_T6041".utf8).write(to: prebootIspDir.appendingPathComponent("adc-t6041-isp.im4p"))
+        try Data("ISP_SET_J616".utf8).write(to: prebootIspDir.appendingPathComponent("isp-setfile-j616.bin"))
+        try Data("ISP_SET_J613".utf8).write(to: prebootIspDir.appendingPathComponent("isp-setfile-j613.bin"))
+
+        let searchRoots = [
+            tmp.appendingPathComponent("usr/share/firmware/wifi", isDirectory: true),
+            btDir,
+            tmp.appendingPathComponent("System/Volumes/Preboot", isDirectory: true)
+        ]
+
+        // Extract Mac16,5 (J616 / hostomel)
+        let out165 = tmp.appendingPathComponent("stage-j616", isDirectory: true)
+        let m165 = try VendorFirmwareExtractor.extractLocalVendorFirmware(identity: id165, to: out165, searchRoots: searchRoots, dryRun: false)
+        #expect(m165.extractedLocally)
+        #expect(try String(contentsOf: out165.appendingPathComponent("brcm/brcmfmac4388c2-pcie.apple,hostomel-X3.bin"), encoding: .utf8) == "HOSTOMEL_4388_TRX")
+        #expect(try String(contentsOf: out165.appendingPathComponent("brcm/brcmfmac4388c2-pcie.apple,hostomel-X3.txt"), encoding: .utf8) == "HOSTOMEL_4388_NVRAM")
+        #expect(try String(contentsOf: out165.appendingPathComponent("brcm/brcmfmac4388c2-pcie.bin"), encoding: .utf8) == "HOSTOMEL_4388_TRX")
+        #expect(try String(contentsOf: out165.appendingPathComponent("brcm/brcmbt4388c2-apple,hostomel-X3.bin"), encoding: .utf8) == "BT_4388_HOSTOMEL_BIN")
+        #expect(try String(contentsOf: out165.appendingPathComponent("brcm/brcmbt4388c2-apple,hostomel-X3.ptb"), encoding: .utf8) == "BT_4388_HOSTOMEL_PTB")
+        #expect(try String(contentsOf: out165.appendingPathComponent("brcm/brcmbt4388c2-apple,hostomel-u.bin"), encoding: .utf8) == "BT_4388_HOSTOMEL_BIN")
+        #expect(try String(contentsOf: out165.appendingPathComponent("j616-vendorfw/tpmtfw-j616.bin"), encoding: .utf8) == "TPMT_J616")
+        #expect(fm.fileExists(atPath: out165.appendingPathComponent("AppleFirmware/isp/isp-fw.bin").path))
+        #expect(fm.fileExists(atPath: out165.appendingPathComponent("AppleFirmware/isp/isp-setfile-j616.bin").path))
+
+        // Extract Mac16,12 (J713 / J613 fallback + isp-setfile-j613.bin alias)
+        let out1612 = tmp.appendingPathComponent("stage-j713", isDirectory: true)
+        _ = try VendorFirmwareExtractor.extractLocalVendorFirmware(identity: id1612, to: out1612, searchRoots: searchRoots, dryRun: false)
+        #expect(try String(contentsOf: out1612.appendingPathComponent("brcm/brcmfmac4388c2-pcie.apple,bali-X0.bin"), encoding: .utf8) == "BALI_4388_TRX")
+        #expect(try String(contentsOf: out1612.appendingPathComponent("j713-vendorfw/tpmtfw-j713.bin"), encoding: .utf8) == "TPMT_J613")
+        #expect(try String(contentsOf: out1612.appendingPathComponent("j713-vendorfw/tpmtfw-j613.bin"), encoding: .utf8) == "TPMT_J613")
+        #expect(fm.fileExists(atPath: out1612.appendingPathComponent("AppleFirmware/isp/isp-setfile-j613.bin").path))
+
+        // Extract Mac16,6 (J614 -> tpmtfw-j614.bin + isp-setfile-j616.bin compatibility alias)
+        let id166 = IODeviceTreeIdentity(hwModel: "Mac16,6", boardId: "j614", wlanBoardCodename: "hostomel", antennaSku: "X2", wifiChipSubdir: "C-4388__s-C2")
+        let out166 = tmp.appendingPathComponent("stage-j614", isDirectory: true)
+        _ = try VendorFirmwareExtractor.extractLocalVendorFirmware(identity: id166, to: out166, searchRoots: searchRoots, dryRun: false)
+        #expect(try String(contentsOf: out166.appendingPathComponent("j614-vendorfw/tpmtfw-j614.bin"), encoding: .utf8) == "TPMT_J614")
+        #expect(fm.fileExists(atPath: out166.appendingPathComponent("AppleFirmware/isp/isp-setfile-j616.bin").path))
+    }
+
+    @Test("HardwareInspector maps Mac16,9 (Mac Studio M4 Max) and all Mac16,1..13 SKUs to T8132/T6040/T6041 and board profiles")
+    func hardwareInspectorMac16SkuAndMac16_9Mapping() {
+        let expectedSkus: [(model: String, cpu: String, soc: String, board: String, codename: String)] = [
+            ("Mac16,1",  "Apple M4",     "t8132", "j604", "bali"),
+            ("Mac16,2",  "Apple M4",     "t8132", "j623", "kyiv"),
+            ("Mac16,3",  "Apple M4",     "t8132", "j624", "kyiv"),
+            ("Mac16,5",  "Apple M4 Max", "t6041", "j616", "hostomel"),
+            ("Mac16,6",  "Apple M4 Max", "t6041", "j614", "hostomel"),
+            ("Mac16,7",  "Apple M4 Pro", "t6040", "j616", "hostomel"),
+            ("Mac16,8",  "Apple M4 Pro", "t6040", "j614", "hostomel"),
+            ("Mac16,9",  "Apple M4 Max", "t6041", "j575", "kaikoura"),
+            ("Mac16,10", "Apple M4",     "t8132", "j773", "kahului"),
+            ("Mac16,11", "Apple M4 Pro", "t6040", "j773", "kahului"),
+            ("Mac16,12", "Apple M4",     "t8132", "j613", "bali"),
+            ("Mac16,13", "Apple M4",     "t8132", "j615", "bally"),
+        ]
+
+        for sku in expectedSkus {
+            let soc = HardwareInspector.mapSoCProfile(modelIdentifier: sku.model, cpuBrand: sku.cpu)
+            #expect(soc.socId == sku.soc, "Unexpected SoC for \(sku.model)")
+            #expect(soc.wifiChip == "bcm4388c2", "Unexpected Wi-Fi chip for \(sku.model)")
+            #expect(soc.supported)
+
+            let board = HardwareInspector.resolveBoardProfile(modelIdentifier: sku.model)
+            #expect(board.boardId == sku.board, "Unexpected boardId for \(sku.model)")
+            #expect(board.defaultWlanBoardCodename == sku.codename, "Unexpected codename for \(sku.model)")
+            #expect(board.tpmtFirmwareName == "tpmtfw-\(sku.board).bin")
+        }
+
+        // Explicit Mac16,9 check even with empty CPU brand string
+        let studioM4Max = HardwareInspector.mapSoCProfile(modelIdentifier: "Mac16,9", cpuBrand: "")
+        #expect(studioM4Max.socId == "t6041")
+        #expect(studioM4Max.marketingName == "Apple M4 Max")
+        #expect(studioM4Max.bootBinName == "asiwin-t6041-boot.bin")
+        #expect(studioM4Max.wifiChip == "bcm4388c2")
+    }
 }

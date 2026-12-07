@@ -1,5 +1,5 @@
 ;
-; AppleMedia.inf - Multi-SoC Apple Silicon Hardware Media Engine KMDF Driver + MFT (1.0.0.2)
+; AppleMedia.inf - Multi-SoC Apple Silicon Hardware Media Engine KMDF Driver + MFT (1.0.0.3)
 ;
 ; Owns Apple Video Decoder (AVD0), Apple Video Encoder (AVE0), and
 ; Apple JPEG Processor (AJP0/AJP1) hardware blocks + DART IOMMUs on Windows 11 ARM64,
@@ -19,6 +19,7 @@
 ;   - ACPI\APM06020 : Apple M2 Pro (T6020) Media Engine
 ;   - ACPI\APM06021 : Apple M2 Max (T6021) Dual Media Engine
 ;   - ACPI\APM08132 : Apple M4 (T8132) Media Engine (with HW AV1)
+;   - ACPI\APM06040 : Apple M4 Pro (T6040) Media Engine (with HW AV1)
 ;   - ACPI\APM06041 : Apple M4 Max (T6041, Mac16,5) Dual Media Engine (with HW AV1)
 ;
 
@@ -27,7 +28,7 @@ Signature="$WINDOWS NT$"
 Class=MEDIA
 ClassGuid={4d36e96c-e325-11ce-bfc1-08002be10318}
 Provider=%ProviderName%
-DriverVer=12/07/2026,1.0.0.2
+DriverVer=12/07/2026,1.0.0.3
 CatalogFile=AppleMedia.cat
 PnpLockdown=1
 
@@ -44,6 +45,7 @@ DefaultDestDir = 13
 %AppleMediaT6020.DeviceDesc%=AppleMedia_Install,ACPI\APM06020
 %AppleMediaT6021.DeviceDesc%=AppleMedia_Install,ACPI\APM06021
 %AppleMediaT8132.DeviceDesc%=AppleMedia_Install,ACPI\APM08132
+%AppleMediaT6040.DeviceDesc%=AppleMedia_Install,ACPI\APM06040
 %AppleMediaT6041.DeviceDesc%=AppleMedia_Install,ACPI\APM06041
 
 [AppleMedia_Install.NT]
@@ -101,5 +103,6 @@ AppleMediaT8112.DeviceDesc="Apple M2 Hardware Media Engine (T8112 AVD/AVE/AJP/AP
 AppleMediaT6020.DeviceDesc="Apple M2 Pro Hardware Media Engine (T6020 AVD/AVE/AJP/APR)"
 AppleMediaT6021.DeviceDesc="Apple M2 Max Hardware Media Engine (T6021 Dual Media Engine)"
 AppleMediaT8132.DeviceDesc="Apple M4 Hardware Media Engine (T8132 AVD+AV1/AVE/AJP/APR)"
+AppleMediaT6040.DeviceDesc="Apple M4 Pro Hardware Media Engine (T6040 AVD+AV1/AVE/AJP/APR)"
 AppleMediaT6041.DeviceDesc="Apple M4 Max Hardware Media Engine (T6041 Dual Media Engine+AV1)"
 AppleMedia.ServiceDesc="Apple Silicon Hardware Media Driver (AVD / AVE2 / AJP / DART-T8110)"

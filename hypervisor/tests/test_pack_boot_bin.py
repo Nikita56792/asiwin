@@ -29,7 +29,19 @@ def main() -> None:
     uefi = b"UEFI_FD_PAYLOAD" * 4096
     mtp_fw = b"HIDF" + struct.pack("<IIII", 1, 20, 4096, 16) + (b"TPMT_FW_J413_" * 320)[:4096]
 
-    # 1. Valid v1 backward-compatible round-trip across supported SoCs
+    # 1. Valid v1 backward-compatible round-trip across supported SoCs (M2 + M4 family)
+    for soc_name, expected_chip_id in (
+        ("t8112", 0x8112),
+        ("t8132", 0x8132),
+        ("t6040", 0x6040),
+        ("t6041", 0x6041),
+    ):
+        soc_img, soc_man = pbb.pack_boot_image(m1n1, uefi, soc_name)
+        assert soc_man.soc_name == soc_name
+        assert soc_man.chip_id == expected_chip_id
+        v_s_man, v_s_m1n1, v_s_uefi = pbb.verify_and_unpack(soc_img)
+        assert v_s_man == soc_man and v_s_m1n1 == m1n1 and v_s_uefi == uefi
+
     image, manifest = pbb.pack_boot_image(m1n1, uefi, "t8112")
     assert manifest.manifest_offset % pbb.IMAGE_ALIGNMENT == 0
     assert manifest.payload_offset == pbb.IMAGE_ALIGNMENT

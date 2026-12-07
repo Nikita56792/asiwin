@@ -2658,11 +2658,12 @@ AppleSmcEvtPrepareHardware(
         }
 
         uint64_t ascPa = (uint64_t)dev->Mmio[0].PhysBase.QuadPart;
-        if (ascPa == APPLE_SMC_T8112_BASE || ascPa == APPLE_SMC_T8112_MAILBOX_BASE) {
-            AppleSmcAddSramCandidate(candidates, &candCount, APPLE_SMC_T8112_SHMEM_PA);
-            AppleSmcAddSramCandidate(candidates, &candCount, APPLE_SMC_T8112_SRAM_BASE);
-        } else if (ascPa == APPLE_SMC_T6041_BASE || ascPa == APPLE_SMC_T6041_MAILBOX_BASE) {
-            AppleSmcAddSramCandidate(candidates, &candCount, APPLE_SMC_T6041_SRAM_BASE);
+        const apple_smc_soc_profile_t *smcProf = apple_smc_lookup_profile_by_pa(ascPa);
+        if (smcProf != NULL) {
+            if (smcProf->shmem_pa_hint != 0ULL) {
+                AppleSmcAddSramCandidate(candidates, &candCount, smcProf->shmem_pa_hint);
+            }
+            AppleSmcAddSramCandidate(candidates, &candCount, smcProf->sram_base);
         } else if (candCount == 0u) {
             AppleSmcAddSramCandidate(candidates, &candCount, APPLE_SMC_T8112_SHMEM_PA);
             AppleSmcAddSramCandidate(candidates, &candCount, APPLE_SMC_T8112_SRAM_BASE);

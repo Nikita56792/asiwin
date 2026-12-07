@@ -1315,6 +1315,7 @@ DefinitionBlock ("DSDT.aml", "DSDT", 2, "APPLE", "T604116C", 0x6041)
                     0x000000028B757FFF,
                     0x0000000000000000,
                     0x0000000003758000)
+                Interrupt (ResourceConsumer, Level, ActiveHigh, Exclusive) { 714 }
             })
             Method (_STA, 0, NotSerialized)
             {
@@ -1347,6 +1348,7 @@ DefinitionBlock ("DSDT.aml", "DSDT", 2, "APPLE", "T604116C", 0x6041)
                     0x0000000000000000,
                     0x0000000000034000)
                 Interrupt (ResourceConsumer, Level, ActiveHigh, Exclusive) { 754 }
+                Interrupt (ResourceConsumer, Level, ActiveHigh, Exclusive) { 757 }
             })
             Method (_STA, 0, NotSerialized)
             {
@@ -1646,6 +1648,150 @@ DefinitionBlock ("DSDT.aml", "DSDT", 2, "APPLE", "T604116C", 0x6041)
             Method (_STA, 0, NotSerialized)
             {
                 If ((\_SB.AWFL & 0x00100000) == 0)
+                {
+                    Return (0x00)
+                }
+                Return (0x0F)
+            }
+        }
+
+        Device (MED0)
+        {
+            Name (_HID, "APM06041")
+            Name (_CID, "APPL000E")
+            Name (_UID, 0)
+            Name (_CCA, 1)
+            Name (_CRS, ResourceTemplate ()
+            {
+                QWordMemory (ResourceConsumer, PosDecode, MinFixed, MaxFixed, NonCacheable, ReadWrite,
+                    0x0000000000000000,
+                    0x0000000280000000,
+                    0x000000028101FFFF,
+                    0x0000000000000000,
+                    0x0000000001020000)
+                QWordMemory (ResourceConsumer, PosDecode, MinFixed, MaxFixed, NonCacheable, ReadWrite,
+                    0x0000000000000000,
+                    0x0000000281020000,
+                    0x000000028102BFFF,
+                    0x0000000000000000,
+                    0x000000000000C000)
+                QWordMemory (ResourceConsumer, PosDecode, MinFixed, MaxFixed, NonCacheable, ReadWrite,
+                    0x0000000000000000,
+                    0x000000028102C000,
+                    0x0000000281403FFF,
+                    0x0000000000000000,
+                    0x00000000003D8000)
+                QWordMemory (ResourceConsumer, PosDecode, MinFixed, MaxFixed, NonCacheable, ReadWrite,
+                    0x0000000000000000,
+                    0x0000000283100000,
+                    0x000000028355BFFF,
+                    0x0000000000000000,
+                    0x000000000045C000)
+                QWordMemory (ResourceConsumer, PosDecode, MinFixed, MaxFixed, NonCacheable, ReadWrite,
+                    0x0000000000000000,
+                    0x0000000283800000,
+                    0x0000000283FFFFFF,
+                    0x0000000000000000,
+                    0x0000000000800000)
+                QWordMemory (ResourceConsumer, PosDecode, MinFixed, MaxFixed, NonCacheable, ReadWrite,
+                    0x0000000000000000,
+                    0x0000000283050000,
+                    0x0000000283053FFF,
+                    0x0000000000000000,
+                    0x0000000000004000)
+                QWordMemory (ResourceConsumer, PosDecode, MinFixed, MaxFixed, NonCacheable, ReadWrite,
+                    0x0000000000000000,
+                    0x00000002830A0000,
+                    0x00000002830ABFFF,
+                    0x0000000000000000,
+                    0x000000000000C000)
+                QWordMemory (ResourceConsumer, PosDecode, MinFixed, MaxFixed, NonCacheable, ReadWrite,
+                    0x0000000000000000,
+                    0x0000000283080000,
+                    0x000000028308BFFF,
+                    0x0000000000000000,
+                    0x000000000000C000)
+                QWordMemory (ResourceConsumer, PosDecode, MinFixed, MaxFixed, NonCacheable, ReadWrite,
+                    0x0000000000000000,
+                    0x0000000487000000,
+                    0x000000048701FFFF,
+                    0x0000000000000000,
+                    0x0000000000020000)
+                QWordMemory (ResourceConsumer, PosDecode, MinFixed, MaxFixed, NonCacheable, ReadWrite,
+                    0x0000000000000000,
+                    0x0000000487020000,
+                    0x000000048702BFFF,
+                    0x0000000000000000,
+                    0x000000000000C000)
+                QWordMemory (ResourceConsumer, PosDecode, MinFixed, MaxFixed, NonCacheable, ReadWrite,
+                    0x0000000000000000,
+                    0x0000000487060000,
+                    0x000000048707FFFF,
+                    0x0000000000000000,
+                    0x0000000000020000)
+                QWordMemory (ResourceConsumer, PosDecode, MinFixed, MaxFixed, NonCacheable, ReadWrite,
+                    0x0000000000000000,
+                    0x0000000487080000,
+                    0x000000048708BFFF,
+                    0x0000000000000000,
+                    0x000000000000C000)
+                Interrupt (ResourceConsumer, Level, ActiveHigh, Exclusive) { 719 }
+                Interrupt (ResourceConsumer, Level, ActiveHigh, Exclusive) { 720 }
+                Interrupt (ResourceConsumer, Level, ActiveHigh, Exclusive) { 721 }
+            })
+            Method (_STA, 0, NotSerialized)
+            {
+                If ((\_SB.AWFL & 0x00400000) == 0)
+                {
+                    Return (0x00)
+                }
+                Return (0x0F)
+            }
+        }
+
+        Device (ANE0)
+        {
+            Name (_HID, "APN06041")
+            Name (_CID, "APPL8900")
+            Name (_UID, 0)
+            Name (_CCA, 1)
+            Name (_CRS, ResourceTemplate ()
+            {
+                QWordMemory (ResourceConsumer, PosDecode, MinFixed, MaxFixed, NonCacheable, ReadWrite,
+                    0x0000000000000000,
+                    0x0000000484000000,
+                    0x00000004857FFFFF,
+                    0x0000000000000000,
+                    0x0000000001800000)
+                QWordMemory (ResourceConsumer, PosDecode, MinFixed, MaxFixed, NonCacheable, ReadWrite,
+                    0x0000000000000000,
+                    0x0000000485800000,
+                    0x000000048580BFFF,
+                    0x0000000000000000,
+                    0x000000000000C000)
+                QWordMemory (ResourceConsumer, PosDecode, MinFixed, MaxFixed, NonCacheable, ReadWrite,
+                    0x0000000000000000,
+                    0x0000000485820000,
+                    0x000000048582BFFF,
+                    0x0000000000000000,
+                    0x000000000000C000)
+                QWordMemory (ResourceConsumer, PosDecode, MinFixed, MaxFixed, NonCacheable, ReadWrite,
+                    0x0000000000000000,
+                    0x0000000485840000,
+                    0x000000048584BFFF,
+                    0x0000000000000000,
+                    0x000000000000C000)
+                QWordMemory (ResourceConsumer, PosDecode, MinFixed, MaxFixed, NonCacheable, ReadWrite,
+                    0x0000000000000000,
+                    0x0000000485810000,
+                    0x0000000485813FFF,
+                    0x0000000000000000,
+                    0x0000000000004000)
+                Interrupt (ResourceConsumer, Level, ActiveHigh, Exclusive) { 722 }
+            })
+            Method (_STA, 0, NotSerialized)
+            {
+                If ((\_SB.AWFL & 0x00800000) == 0)
                 {
                     Return (0x00)
                 }

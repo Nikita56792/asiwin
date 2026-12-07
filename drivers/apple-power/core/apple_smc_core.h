@@ -5,8 +5,10 @@
  *
  * Pure freestanding C11 (zero libc, zero Windows headers, zero FPU/NEON ops).
  * Verified against Asahi m1n1 src/smc.c and live T8112/T6041 IODT:
- *   - T8112 SMC ASC: 0x23E400000 (size 0x6C000), Mailbox +0x8000, SRAM 0x23E050000
- *   - T6041 SMC ASC: 0x50C600000 (size 0x88000), Mailbox +0x8000, SRAM 0x50C050000
+ *   - T8112 SMC ASC:       0x23E400000 (size 0x6C000), Mailbox +0x8000, SRAM 0x23E050000
+ *   - T8132 SMC ASC (M4):  0x38C600000 (size 0x88000), Mailbox +0x8000, SRAM 0x38C050000, EL2 SPI 725
+ *   - T6040 SMC ASC (M4P): 0x50C600000 (size 0x88000), Mailbox +0x8000, SRAM 0x50C050000, IRQ 999 / SPI 725
+ *   - T6041 SMC ASC (M4M): 0x50C600000 (size 0x88000), Mailbox +0x8000, SRAM 0x50C050000, IRQ 999 / SPI 725
  *   - RTKit Endpoint: 0x20 (supports warm attach to already-running m1n1 SMC RTKit)
  */
 
@@ -47,6 +49,31 @@ extern "C" {
 #define APPLE_SMC_T8112_IRQ_BASE           499u
 #define APPLE_SMC_T8112_IRQ_RECV_NOT_EMPTY 501u
 
+/* EL2 hypervisor (m1n1 hv_win_msi.h: HV_WIN_PLAT_SMC0_SPI) deterministic remapped SPI
+ * for M4-family SMC I2A recv-not-empty IRQ when native AIC3 vector >= 1020 or remapped. */
+#define APPLE_SMC_EL2_REMAPPED_SPI         725u
+#define APPLE_SMC_GICV3_MAX_SPI            1019u
+
+/* Apple M4 (T8132 / Donan, H16): NUB/AON SMC ASC window + EL2 remapped SPI 725.
+ * Runtime ACPI/EL2 MMIO & SRAM PA always supersede static defaults when present. */
+#define APPLE_SMC_T8132_BASE               0x38C600000ULL
+#define APPLE_SMC_T8132_SIZE               0x88000ULL
+#define APPLE_SMC_T8132_MAILBOX_BASE       0x38C608000ULL
+#define APPLE_SMC_T8132_SRAM_BASE          0x38C050000ULL
+#define APPLE_SMC_T8132_SRAM_SIZE          0x4000ULL
+#define APPLE_SMC_T8132_IRQ_BASE           0u
+#define APPLE_SMC_T8132_IRQ_RECV_NOT_EMPTY APPLE_SMC_EL2_REMAPPED_SPI /* 725 */
+
+/* Apple M4 Pro (T6040 / Brava Chop, H16): shares T6041 SMC ASC/Mbox/SRAM & IRQ 999 / SPI 725. */
+#define APPLE_SMC_T6040_BASE               0x50C600000ULL
+#define APPLE_SMC_T6040_SIZE               0x88000ULL
+#define APPLE_SMC_T6040_MAILBOX_BASE       0x50C608000ULL
+#define APPLE_SMC_T6040_SRAM_BASE          0x50C050000ULL
+#define APPLE_SMC_T6040_SRAM_SIZE          0x4000ULL
+#define APPLE_SMC_T6040_IRQ_BASE           996u
+#define APPLE_SMC_T6040_IRQ_RECV_NOT_EMPTY (APPLE_SMC_T6040_IRQ_BASE + APPLE_SMC_MBOX_IRQ_RECV_NOT_EMPTY) /* 999 */
+
+/* Apple M4 Max (T6041 / Brava, H16 / Mac16,5 live IODT): SMC ASC 0x50C600000, IRQ 999 / SPI 725. */
 #define APPLE_SMC_T6041_BASE            0x50C600000ULL
 #define APPLE_SMC_T6041_SIZE            0x88000ULL
 #define APPLE_SMC_T6041_MAILBOX_BASE    0x50C608000ULL
@@ -54,6 +81,21 @@ extern "C" {
 #define APPLE_SMC_T6041_SRAM_SIZE       0x4000ULL
 #define APPLE_SMC_T6041_IRQ_BASE           996u
 #define APPLE_SMC_T6041_IRQ_RECV_NOT_EMPTY (APPLE_SMC_T6041_IRQ_BASE + APPLE_SMC_MBOX_IRQ_RECV_NOT_EMPTY) /* 999 */
+
+/* Per-SoC SMC Hardware & IRQ Filter Profile */
+typedef struct {
+    uint32_t    soc_chip_id;          /* 0x8112, 0x8132, 0x6040, 0x6041 */
+    const char *soc_name;
+    uint64_t    asc_base;
+    uint64_t    asc_size;
+    uint64_t    mailbox_base;
+    uint64_t    sram_base;
+    uint64_t    sram_size;
+    uint64_t    shmem_pa_hint;        /* Known live shmem PA hint (0 if dynamic/EL2-provided) */
+    uint32_t    irq_base;             /* Native 4-IRQ mailbox base (0 if remapped-only) */
+    uint32_t    irq_recv_not_empty;   /* Valid native I2A recv-not-empty IRQ */
+    uint32_t    irq_el2_remapped_spi; /* Valid EL2 remapped SPI (725 on M4; 0 if unused) */
+} apple_smc_soc_profile_t;
 
 /* RTKit v11/v12 System & Application Endpoints (verified against m1n1/src/rtkit.c) */
 #define APPLE_RTKIT_EP_MGMT             0x00u
@@ -606,12 +648,20 @@ uint32_t apple_fan_ctrl_eval_fanless_temp(apple_fan_ctrl_t *ctrl,
                                           int32_t peak_deci_c,
                                           bool sensor_failed);
 
+/* Lookup explicit per-SoC SMC profile by chip ID (0x8112/0x8132/0x6040/0x6041) or ASC/Mailbox PA. */
+const apple_smc_soc_profile_t *apple_smc_get_soc_profile(uint32_t soc_chip_id);
+const apple_smc_soc_profile_t *apple_smc_lookup_profile_by_pa(uint64_t asc_or_mbox_pa);
+
 /*
  * Validate whether a raw ACPI interrupt vector for SMC0 is a true I2A
- * recv-not-empty IRQ (e.g. T8112 SPI 502 / T6041 SPI 999) rather than a
- * send-side or *_empty level-high-at-idle line (499..501 / 996..998).
+ * recv-not-empty IRQ (T8112 SPI 501, T6040/T6041 SPI 999, or M4 EL2 remapped
+ * SPI 725) rather than a send-side or *_empty level-high-at-idle storm line
+ * (499/500/502 or 996..998) or an out-of-range GICv3 vector (>1019).
  */
 bool apple_smc_is_valid_rx_irq(uint64_t asc_or_mbox_pa, uint32_t raw_irq_vector);
+bool apple_smc_is_valid_rx_irq_for_soc(uint32_t soc_chip_id,
+                                       uint64_t asc_or_mbox_pa,
+                                       uint32_t raw_irq_vector);
 
 #ifdef __cplusplus
 }

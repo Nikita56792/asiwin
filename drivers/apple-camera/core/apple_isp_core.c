@@ -291,6 +291,36 @@ static const apple_isp_soc_profile_t g_apple_isp_profiles[] = {
         .has_center_stage = true
     },
     {
+        /* Apple M4 Pro (T6040) — 12MP Center Stage */
+        .soc_id           = APPLE_ISP_SOC_T6040,
+        .fw_gen           = APPLE_ISP_GEN_H16,
+        .soc_name         = "T6040",
+        .marketing_name   = "Apple M4 Pro",
+        .acpi_hid         = "APC06040",
+        .sensor_desc      = "12MP Center Stage Camera",
+        .isp_base         = 0x580000000ULL,
+        .isp_size         = 0x03FF0000u,
+        .asc_mbox_offset  = 0x00008000u,
+        .aux_pmgr_base    = 0x502280000ULL,
+        .aux_pmgr_size    = 0x0000402Cu,
+        .dart_base        = 0x5828C0000ULL,
+        .dart_size        = 0x0000C000u,
+        .dart_type        = APPLE_ISP_DART_T8110,
+        .dart_sid_count   = 256u,
+        .dart_default_sid = 0u,
+        .isp_irqs         = { 646u, 647u, 648u, 649u },
+        .dart_irq         = 664u,
+        .pa_bits          = 42u,
+        .dram_base        = 0x10000000000ULL, /* 1 TB */
+        .iova_base        = 0x00018000000ULL,
+        .iova_size        = 0x00060000000ULL,
+        .max_width        = APPLE_ISP_FHD1080_WIDTH,
+        .max_height       = APPLE_ISP_FHD1080_HEIGHT,
+        .max_fps          = 30u,
+        .sensor_mp        = 12u,
+        .has_center_stage = true
+    },
+    {
         /* Apple M4 Max (T6041 / Mac16,5) — Real IODT isp0@80000000 + dart-isp0@828C0000 */
         .soc_id           = APPLE_ISP_SOC_T6041,
         .fw_gen           = APPLE_ISP_GEN_H16,
@@ -1080,6 +1110,10 @@ uint32_t apple_isp_profile_pmgr_offset(apple_isp_soc_id_t soc_id)
     case APPLE_ISP_SOC_T6020:
     case APPLE_ISP_SOC_T6021:
         return APPLE_ISP_PMGR_T6020_OFF;
+    case APPLE_ISP_SOC_T8132:
+    case APPLE_ISP_SOC_T6040:
+    case APPLE_ISP_SOC_T6041:
+        return APPLE_ISP_PMGR_M4_OFF;
     default:
         return 0u;
     }
@@ -1180,6 +1214,12 @@ apple_isp_status_t apple_isp_hw_probe_state(const apple_isp_soc_profile_t *prof,
             return APPLE_ISP_ERR_TIMEOUT;
         }
         probe.pmgr_enabled_for_probe = true;
+        /* Fail-closed re-verify PS_ACTUAL == 0xF before touching ISP_ASC_VERSION */
+        if (((probe.pmgr_reg_after & APPLE_ISP_PMGR_PS_ACTUAL_MASK) >> APPLE_ISP_PMGR_PS_ACTUAL_SHIFT) !=
+            APPLE_ISP_PMGR_PS_ACTIVE) {
+            *probe_out = probe;
+            return APPLE_ISP_ERR_STATE;
+        }
     }
 
     /* Power domain is confirmed ACTIVE: safe to read ISP_ASC_VERSION (0x22B800000,

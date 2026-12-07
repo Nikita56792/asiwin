@@ -33,26 +33,421 @@ uint32_t asi_crc32_ieee(uint32_t seed, const void *data, size_t size)
 }
 
 /* ==========================================================================
- * Default T6041 (M4 Max / Mac16,5) Config & MMIO Helpers
+ * Multi-SoC / Board DockChannel MTP & Trackpad Descriptor Table
  * ========================================================================== */
 
-void asi_dockchannel_cfg_t6041_defaults(asi_dockchannel_cfg_t *cfg,
-                                        const asi_mmio_ops_t *mmio)
+static char asi_ascii_lower(char c)
+{
+    if (c >= 'A' && c <= 'Z') {
+        return (char)(c + ('a' - 'A'));
+    }
+    return c;
+}
+
+static bool asi_ascii_ieq(const char *a, const char *b)
+{
+    size_t i = 0u;
+    if (!a || !b) {
+        return false;
+    }
+    while (a[i] != '\0' && b[i] != '\0') {
+        if (asi_ascii_lower(a[i]) != asi_ascii_lower(b[i])) {
+            return false;
+        }
+        i++;
+    }
+    return a[i] == '\0' && b[i] == '\0';
+}
+
+/* Match board/SKU token ignoring optional "AP" suffix (e.g. "J616cAP" == "j616c") */
+static bool asi_board_token_eq(const char *input, const char *target)
+{
+    size_t i = 0u;
+    if (!input || !target || input[0] == '\0' || target[0] == '\0') {
+        return false;
+    }
+    while (target[i] != '\0') {
+        if (asi_ascii_lower(input[i]) != asi_ascii_lower(target[i])) {
+            return false;
+        }
+        i++;
+    }
+    if (input[i] == '\0') {
+        return true;
+    }
+    if (asi_ascii_lower(input[i]) == 'a' &&
+        asi_ascii_lower(input[i + 1u]) == 'p' &&
+        input[i + 2u] == '\0') {
+        return true;
+    }
+    return false;
+}
+
+static bool asi_ascii_icontains(const char *haystack, const char *needle)
+{
+    size_t nlen = 0u;
+    if (!haystack || !needle || needle[0] == '\0') {
+        return false;
+    }
+    while (needle[nlen] != '\0') {
+        nlen++;
+    }
+    for (size_t i = 0u; haystack[i] != '\0'; ++i) {
+        size_t j = 0u;
+        while (j < nlen && haystack[i + j] != '\0' &&
+               asi_ascii_lower(haystack[i + j]) == asi_ascii_lower(needle[j])) {
+            j++;
+        }
+        if (j == nlen) {
+            return true;
+        }
+    }
+    return false;
+}
+
+static const asi_input_board_profile_t k_input_board_profiles[] = {
+    /* T8112 (M2 MacBook Air 13.6" J413 / Mac14,2) */
+    {
+        .soc_id          = ASI_INPUT_SOC_T8112,
+        .soc_name        = "T8112",
+        .board_id        = "j413",
+        .model_id        = "Mac14,2",
+        .dc_irq_base     = ASI_T8112_DC_MTP_IRQ_BASE,
+        .dc_cfg_base     = ASI_T8112_DC_MTP_CFG_BASE,
+        .dc_data_base    = ASI_T8112_DC_MTP_DATA_BASE,
+        .asc_base        = ASI_T8112_MTP_ASC_BASE,
+        .asc_mbox_offset = ASI_T8112_MTP_ASC_MBOX_OFFSET,
+        .dc_irq          = ASI_T8112_DC_MTP_IRQ,
+        .tp_width_hmm    = 11500u,
+        .tp_height_hmm   = 7600u,
+        .tp_min_x        = -5400,
+        .tp_max_x        = 5400,
+        .tp_min_y        = -200,
+        .tp_max_y        = 7000
+    },
+    /* T8112 (M2 MacBook Air 15.3" J415 / Mac14,15) */
+    {
+        .soc_id          = ASI_INPUT_SOC_T8112,
+        .soc_name        = "T8112",
+        .board_id        = "j415",
+        .model_id        = "Mac14,15",
+        .dc_irq_base     = ASI_T8112_DC_MTP_IRQ_BASE,
+        .dc_cfg_base     = ASI_T8112_DC_MTP_CFG_BASE,
+        .dc_data_base    = ASI_T8112_DC_MTP_DATA_BASE,
+        .asc_base        = ASI_T8112_MTP_ASC_BASE,
+        .asc_mbox_offset = ASI_T8112_MTP_ASC_MBOX_OFFSET,
+        .dc_irq          = ASI_T8112_DC_MTP_IRQ,
+        .tp_width_hmm    = 13000u,
+        .tp_height_hmm   = 8100u,
+        .tp_min_x        = -6100,
+        .tp_max_x        = 6100,
+        .tp_min_y        = -200,
+        .tp_max_y        = 7500
+    },
+    /* T8132 (M4 MacBook Air 13.6" J613 / J713 / Mac16,12) */
+    {
+        .soc_id          = ASI_INPUT_SOC_T8132,
+        .soc_name        = "T8132",
+        .board_id        = "j613",
+        .model_id        = "Mac16,12",
+        .dc_irq_base     = 0ULL, /* Supplied at runtime via ACPI _CRS */
+        .dc_cfg_base     = 0ULL,
+        .dc_data_base    = 0ULL,
+        .asc_base        = 0ULL,
+        .asc_mbox_offset = ASI_ASC_MBOX_OFFSET_DEFAULT,
+        .dc_irq          = 0u,
+        .tp_width_hmm    = 11500u,
+        .tp_height_hmm   = 7600u,
+        .tp_min_x        = -5400,
+        .tp_max_x        = 5400,
+        .tp_min_y        = -200,
+        .tp_max_y        = 7000
+    },
+    /* T8132 (M4 MacBook Air 15.3" J615 / J715 / Mac16,13) */
+    {
+        .soc_id          = ASI_INPUT_SOC_T8132,
+        .soc_name        = "T8132",
+        .board_id        = "j615",
+        .model_id        = "Mac16,13",
+        .dc_irq_base     = 0ULL,
+        .dc_cfg_base     = 0ULL,
+        .dc_data_base    = 0ULL,
+        .asc_base        = 0ULL,
+        .asc_mbox_offset = ASI_ASC_MBOX_OFFSET_DEFAULT,
+        .dc_irq          = 0u,
+        .tp_width_hmm    = 13000u,
+        .tp_height_hmm   = 8100u,
+        .tp_min_x        = -6100,
+        .tp_max_x        = 6100,
+        .tp_min_y        = -200,
+        .tp_max_y        = 7500
+    },
+    /* T8132 (M4 MacBook Pro 14" J604 / Mac16,1) */
+    {
+        .soc_id          = ASI_INPUT_SOC_T8132,
+        .soc_name        = "T8132",
+        .board_id        = "j604",
+        .model_id        = "Mac16,1",
+        .dc_irq_base     = 0ULL,
+        .dc_cfg_base     = 0ULL,
+        .dc_data_base    = 0ULL,
+        .asc_base        = 0ULL,
+        .asc_mbox_offset = ASI_ASC_MBOX_OFFSET_DEFAULT,
+        .dc_irq          = 0u,
+        .tp_width_hmm    = 13500u,
+        .tp_height_hmm   = 8200u,
+        .tp_min_x        = -6300,
+        .tp_max_x        = 6300,
+        .tp_min_y        = -200,
+        .tp_max_y        = 7600
+    },
+    /* T6040 (M4 Pro MacBook Pro 14" J614s / Mac16,8) */
+    {
+        .soc_id          = ASI_INPUT_SOC_T6040,
+        .soc_name        = "T6040",
+        .board_id        = "j614s",
+        .model_id        = "Mac16,8",
+        .dc_irq_base     = ASI_T6041_DC_MTP_IRQ_BASE,
+        .dc_cfg_base     = ASI_T6041_DC_MTP_CFG_BASE,
+        .dc_data_base    = ASI_T6041_DC_MTP_DATA_BASE,
+        .asc_base        = ASI_T6041_MTP_ASC_BASE,
+        .asc_mbox_offset = ASI_T6041_MTP_ASC_MBOX_OFFSET,
+        .dc_irq          = ASI_T6041_DC_MTP_IRQ,
+        .tp_width_hmm    = 13500u,
+        .tp_height_hmm   = 8200u,
+        .tp_min_x        = -6300,
+        .tp_max_x        = 6300,
+        .tp_min_y        = -200,
+        .tp_max_y        = 7600
+    },
+    /* T6040 (M4 Pro MacBook Pro 16" J616s / Mac16,7) */
+    {
+        .soc_id          = ASI_INPUT_SOC_T6040,
+        .soc_name        = "T6040",
+        .board_id        = "j616s",
+        .model_id        = "Mac16,7",
+        .dc_irq_base     = ASI_T6041_DC_MTP_IRQ_BASE,
+        .dc_cfg_base     = ASI_T6041_DC_MTP_CFG_BASE,
+        .dc_data_base    = ASI_T6041_DC_MTP_DATA_BASE,
+        .asc_base        = ASI_T6041_MTP_ASC_BASE,
+        .asc_mbox_offset = ASI_T6041_MTP_ASC_MBOX_OFFSET,
+        .dc_irq          = ASI_T6041_DC_MTP_IRQ,
+        .tp_width_hmm    = 15600u,
+        .tp_height_hmm   = 9600u,
+        .tp_min_x        = -7200,
+        .tp_max_x        = 7200,
+        .tp_min_y        = -200,
+        .tp_max_y        = 9200
+    },
+    /* T6041 (M4 Max MacBook Pro 14" J614c / Mac16,6) */
+    {
+        .soc_id          = ASI_INPUT_SOC_T6041,
+        .soc_name        = "T6041",
+        .board_id        = "j614c",
+        .model_id        = "Mac16,6",
+        .dc_irq_base     = ASI_T6041_DC_MTP_IRQ_BASE,
+        .dc_cfg_base     = ASI_T6041_DC_MTP_CFG_BASE,
+        .dc_data_base    = ASI_T6041_DC_MTP_DATA_BASE,
+        .asc_base        = ASI_T6041_MTP_ASC_BASE,
+        .asc_mbox_offset = ASI_T6041_MTP_ASC_MBOX_OFFSET,
+        .dc_irq          = ASI_T6041_DC_MTP_IRQ,
+        .tp_width_hmm    = 13500u,
+        .tp_height_hmm   = 8200u,
+        .tp_min_x        = -6300,
+        .tp_max_x        = 6300,
+        .tp_min_y        = -200,
+        .tp_max_y        = 7600
+    },
+    /* T6041 (M4 Max MacBook Pro 16" J616c / Mac16,5) */
+    {
+        .soc_id          = ASI_INPUT_SOC_T6041,
+        .soc_name        = "T6041",
+        .board_id        = "j616c",
+        .model_id        = "Mac16,5",
+        .dc_irq_base     = ASI_T6041_DC_MTP_IRQ_BASE,
+        .dc_cfg_base     = ASI_T6041_DC_MTP_CFG_BASE,
+        .dc_data_base    = ASI_T6041_DC_MTP_DATA_BASE,
+        .asc_base        = ASI_T6041_MTP_ASC_BASE,
+        .asc_mbox_offset = ASI_T6041_MTP_ASC_MBOX_OFFSET,
+        .dc_irq          = ASI_T6041_DC_MTP_IRQ,
+        .tp_width_hmm    = 15600u,
+        .tp_height_hmm   = 9600u,
+        .tp_min_x        = -7200,
+        .tp_max_x        = 7200,
+        .tp_min_y        = -200,
+        .tp_max_y        = 9200
+    }
+};
+
+#define ASI_INPUT_BOARD_PROFILE_COUNT \
+    (sizeof(k_input_board_profiles) / sizeof(k_input_board_profiles[0]))
+
+const asi_input_board_profile_t *asi_input_get_board_table(size_t *out_count)
+{
+    if (out_count) {
+        *out_count = ASI_INPUT_BOARD_PROFILE_COUNT;
+    }
+    return k_input_board_profiles;
+}
+
+const asi_input_board_profile_t *asi_input_find_board_by_id(const char *board_id)
+{
+    if (!board_id || board_id[0] == '\0') {
+        return NULL;
+    }
+    for (size_t i = 0u; i < ASI_INPUT_BOARD_PROFILE_COUNT; ++i) {
+        if (asi_board_token_eq(board_id, k_input_board_profiles[i].board_id)) {
+            return &k_input_board_profiles[i];
+        }
+    }
+    /* Map M4 Air J713/J715 aliases to J613/J615 profiles */
+    if (asi_board_token_eq(board_id, "j713")) {
+        return asi_input_find_board_by_id("j613");
+    }
+    if (asi_board_token_eq(board_id, "j715")) {
+        return asi_input_find_board_by_id("j615");
+    }
+    return NULL;
+}
+
+static const asi_input_board_profile_t *find_profile_by_soc(asi_input_soc_id_t soc_id)
+{
+    /* Return canonical default board per SoC (j413, j613, j616s, j616c) */
+    switch (soc_id) {
+    case ASI_INPUT_SOC_T8112:
+        return asi_input_find_board_by_id("j413");
+    case ASI_INPUT_SOC_T8132:
+        return asi_input_find_board_by_id("j613");
+    case ASI_INPUT_SOC_T6040:
+        return asi_input_find_board_by_id("j616s");
+    case ASI_INPUT_SOC_T6041:
+    default:
+        return asi_input_find_board_by_id("j616c");
+    }
+}
+
+const asi_input_board_profile_t *asi_input_resolve_board_profile(
+    const char *board_id,
+    const char *model_id,
+    const char *soc_name,
+    uint32_t    midr_part,
+    uint32_t    cpu_count,
+    uint64_t    mmio0_base)
+{
+    const asi_input_board_profile_t *exact;
+
+    /* 1. Exact board ID match (e.g. j413, j415, j613, j615, j604, j614s, j616s, j614c, j616c) */
+    exact = asi_input_find_board_by_id(board_id);
+    if (exact != NULL) {
+        return exact;
+    }
+
+    /* Handle unsuffixed SMBIOS SkuNumber "J614" / "J616" using model/SoC disambiguation */
+    if (board_id && asi_board_token_eq(board_id, "j614")) {
+        if ((model_id && asi_ascii_ieq(model_id, "Mac16,8")) ||
+            (soc_name && asi_ascii_icontains(soc_name, "6040"))) {
+            return asi_input_find_board_by_id("j614s");
+        }
+        return asi_input_find_board_by_id("j614c");
+    }
+    if (board_id && asi_board_token_eq(board_id, "j616")) {
+        if ((model_id && asi_ascii_ieq(model_id, "Mac16,7")) ||
+            (soc_name && asi_ascii_icontains(soc_name, "6040"))) {
+            return asi_input_find_board_by_id("j616s");
+        }
+        return asi_input_find_board_by_id("j616c");
+    }
+
+    /* 2. Exact SMBIOS product model match (Mac14,2 .. Mac16,13) */
+    if (model_id && model_id[0] != '\0') {
+        for (size_t i = 0u; i < ASI_INPUT_BOARD_PROFILE_COUNT; ++i) {
+            if (asi_ascii_ieq(model_id, k_input_board_profiles[i].model_id)) {
+                return &k_input_board_profiles[i];
+            }
+        }
+    }
+
+    /* 3. Explicit SoC name hint (T8112 / T8132 / T6040 / T6041) */
+    if (soc_name && soc_name[0] != '\0') {
+        if (asi_ascii_icontains(soc_name, "T8112") || asi_ascii_icontains(soc_name, "M2")) {
+            return find_profile_by_soc(ASI_INPUT_SOC_T8112);
+        }
+        if (asi_ascii_icontains(soc_name, "T8132")) {
+            return find_profile_by_soc(ASI_INPUT_SOC_T8132);
+        }
+        if (asi_ascii_icontains(soc_name, "T6040") || asi_ascii_icontains(soc_name, "M4 Pro")) {
+            return find_profile_by_soc(ASI_INPUT_SOC_T6040);
+        }
+        if (asi_ascii_icontains(soc_name, "T6041") || asi_ascii_icontains(soc_name, "M4 Max")) {
+            return find_profile_by_soc(ASI_INPUT_SOC_T6041);
+        }
+    }
+
+    /* 4. ARM64 MIDR_EL1 PartNum + CPU count hint */
+    if (midr_part == 0x32u || midr_part == 0x33u) {
+        return find_profile_by_soc(ASI_INPUT_SOC_T8112);
+    }
+    if (midr_part == 0x52u || midr_part == 0x53u) {
+        return find_profile_by_soc(ASI_INPUT_SOC_T8132);
+    }
+    if (midr_part == 0x58u || midr_part == 0x59u) {
+        return (cpu_count > 0u && cpu_count <= 14u)
+                   ? find_profile_by_soc(ASI_INPUT_SOC_T6040)
+                   : find_profile_by_soc(ASI_INPUT_SOC_T6041);
+    }
+
+    /* 5. Exact table lookup by DockChannel IRQ BAR (never a raw address threshold) */
+    if (mmio0_base != 0ULL) {
+        for (size_t i = 0u; i < ASI_INPUT_BOARD_PROFILE_COUNT; ++i) {
+            if (k_input_board_profiles[i].dc_irq_base == mmio0_base) {
+                return &k_input_board_profiles[i];
+            }
+        }
+    }
+
+    /* 6. Safe default: T6041 (Mac16,5 / J616c) */
+    return find_profile_by_soc(ASI_INPUT_SOC_T6041);
+}
+
+/* ==========================================================================
+ * Default DockChannel MTP Config & MMIO Helpers
+ * ========================================================================== */
+
+void asi_dockchannel_cfg_from_profile(asi_dockchannel_cfg_t *cfg,
+                                      const asi_input_board_profile_t *profile,
+                                      const asi_mmio_ops_t *mmio)
 {
     if (!cfg) {
         return;
     }
     asi_memzero(cfg, sizeof(*cfg));
-    cfg->irq_base     = ASI_T6041_DC_MTP_IRQ_BASE;
-    cfg->cfg_base     = ASI_T6041_DC_MTP_CFG_BASE;
-    cfg->data_base    = ASI_T6041_DC_MTP_DATA_BASE;
-    cfg->asc_base     = ASI_T6041_MTP_ASC_BASE;
+    if (profile) {
+        cfg->irq_base        = profile->dc_irq_base;
+        cfg->cfg_base        = profile->dc_cfg_base;
+        cfg->data_base       = profile->dc_data_base;
+        cfg->asc_base        = profile->asc_base;
+        cfg->asc_mbox_offset = profile->asc_mbox_offset
+                                   ? profile->asc_mbox_offset
+                                   : ASI_ASC_MBOX_OFFSET_DEFAULT;
+    } else {
+        cfg->irq_base        = ASI_T6041_DC_MTP_IRQ_BASE;
+        cfg->cfg_base        = ASI_T6041_DC_MTP_CFG_BASE;
+        cfg->data_base       = ASI_T6041_DC_MTP_DATA_BASE;
+        cfg->asc_base        = ASI_T6041_MTP_ASC_BASE;
+        cfg->asc_mbox_offset = ASI_T6041_MTP_ASC_MBOX_OFFSET;
+    }
     cfg->rx_threshold = 1u;
     cfg->tx_threshold = 4u;
     cfg->mtp_app_ep   = ASI_RTKIT_EP_MTP_DEFAULT;
     if (mmio) {
         cfg->mmio = *mmio;
     }
+}
+
+void asi_dockchannel_cfg_t6041_defaults(asi_dockchannel_cfg_t *cfg,
+                                        const asi_mmio_ops_t *mmio)
+{
+    asi_dockchannel_cfg_from_profile(cfg, asi_input_find_board_by_id("j616c"), mmio);
 }
 
 static inline uint32_t dc_rd32(const asi_dockchannel_mtp_t *ctx, uint64_t addr)
@@ -341,23 +736,31 @@ asi_status_t asi_dchid_packet_decode(const uint8_t *raw, size_t raw_len,
  * RTKit MTP Endpoint Bring-Up State Machine (iop,ascwrap-v6)
  * ========================================================================== */
 
+static inline uint64_t asc_mbox_base(const asi_dockchannel_mtp_t *ctx)
+{
+    uint64_t off = ctx->cfg.asc_mbox_offset
+                       ? ctx->cfg.asc_mbox_offset
+                       : ASI_ASC_MBOX_OFFSET_DEFAULT;
+    return ctx->cfg.asc_base + off;
+}
+
 static bool asc_can_send(const asi_dockchannel_mtp_t *ctx)
 {
-    uint64_t mbox = ctx->cfg.asc_base + ASI_T6041_MTP_ASC_MBOX_OFFSET;
+    uint64_t mbox = asc_mbox_base(ctx);
     uint32_t ctrl = dc_rd32(ctx, mbox + ASI_ASC_MBOX_A2I_CONTROL);
     return (ctrl & ASI_ASC_MBOX_CTRL_FULL) == 0u;
 }
 
 static bool asc_can_recv(const asi_dockchannel_mtp_t *ctx)
 {
-    uint64_t mbox = ctx->cfg.asc_base + ASI_T6041_MTP_ASC_MBOX_OFFSET;
+    uint64_t mbox = asc_mbox_base(ctx);
     uint32_t ctrl = dc_rd32(ctx, mbox + ASI_ASC_MBOX_I2A_CONTROL);
     return (ctrl & ASI_ASC_MBOX_CTRL_EMPTY) == 0u;
 }
 
 static asi_status_t asc_send_msg(asi_dockchannel_mtp_t *ctx, uint8_t ep, uint64_t msg0)
 {
-    uint64_t mbox = ctx->cfg.asc_base + ASI_T6041_MTP_ASC_MBOX_OFFSET;
+    uint64_t mbox = asc_mbox_base(ctx);
 
     if (!asc_can_send(ctx)) {
         return ASI_ERR_FULL;
@@ -370,7 +773,7 @@ static asi_status_t asc_send_msg(asi_dockchannel_mtp_t *ctx, uint8_t ep, uint64_
 
 static asi_status_t asc_recv_msg(asi_dockchannel_mtp_t *ctx, uint8_t *out_ep, uint64_t *out_msg0)
 {
-    uint64_t mbox = ctx->cfg.asc_base + ASI_T6041_MTP_ASC_MBOX_OFFSET;
+    uint64_t mbox = asc_mbox_base(ctx);
 
     if (!asc_can_recv(ctx)) {
         return ASI_ERR_EMPTY;

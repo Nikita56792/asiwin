@@ -5,10 +5,15 @@
  * Drivers included:
  *   1. TI SN012776 / TAS2764 Smart Speaker Amplifier Array
  *      - M4 Max Mac16,5 (T6041): 6 amps (i2c1 0x38..0x3A, i2c3 0x3B..0x3D)
- *      - M2 Air J413 (T8112):    4 amps (i2c1 0x38..0x39, i2c3 0x3B..0x3C)
+ *      - M4 Pro (T6040):          6 amps (i2c1 0x38..0x3A, i2c3 0x3B..0x3D)
+ *      - M4 (T8132):              4 amps (i2c1 0x38..0x39, i2c3 0x3B..0x3C)
+ *      - M2 Air J413 (T8112):     4 amps (i2c1 0x38..0x39, i2c3 0x3B..0x3C)
  *      - Soft-start, hard gain cap, IV-sense telemetry readback, fault/clip/
  *        over-temp latch clearing, and instant emergency hardware mute.
- *   2. Cirrus Logic CS42L84 Headphone / Headset Jack Codec @ 0x4B
+ *   2. TI TAS5770L Smart Speaker Amplifier Array (M4 Air / iMac / Mini / Pro variants)
+ *      - Init/mute/fault-check/safe-gain register helpers strictly routed through
+ *        the Q31 brickwall limiter & fail-closed speaker protection DSP.
+ *   3. Cirrus Logic CS42L84 Headphone / Headset Jack Codec @ 0x4B
  *      - M4 Max Mac16,5 (T6041): i2c2 @ 0x4B
  *      - M2 Air J413 (T8112):    i2c3 @ 0x4B
  *      - HP / HS (TRRS headset) / Line-out jack detection
@@ -193,6 +198,102 @@ apple_aud_status_t apple_sn012776_read_pwr_ctrl(const apple_sn012776_array_t *ar
 
 /* Clear emergency mute latch after operator/watchdog verifies safe condition */
 apple_aud_status_t apple_sn012776_clear_emergency(apple_sn012776_array_t *arr);
+
+/* ==========================================================================
+ * TI TAS5770L Smart Speaker Amplifier Array (Book 0, Page 0)
+ * Strictly routed through Q31 Speaker Protection DSP & fail-closed mute chain.
+ * ========================================================================== */
+#define TAS5770L_REG_PAGE_SEL        0x00U
+#define TAS5770L_REG_SW_RESET        0x01U
+#define TAS5770L_REG_PWR_CTRL        0x02U /* [1:0]=MODE (0=Active, 1=Mute, 2=Shutdown) */
+#define TAS5770L_REG_PB_CFG1         0x03U /* [5:1]=AMP_LEVEL hardware gain cap */
+#define TAS5770L_REG_DVC             0x05U /* Digital volume: 0x00=0dB, 0xC9=MUTE (0.5 dB/step) */
+#define TAS5770L_REG_TDM_CFG0        0x0AU /* Rate & frame start */
+#define TAS5770L_REG_TDM_CFG1        0x0CU /* RX offset & edge */
+#define TAS5770L_REG_TDM_CFG2        0x0EU /* SCFG & word/slot length */
+#define TAS5770L_REG_TDM_CFG3        0x10U /* [7:4]=RX_SLOT_R, [3:0]=RX_SLOT_L */
+#define TAS5770L_REG_LIM_CFG0        0x12U /* Limiter control */
+#define TAS5770L_REG_INT_MASK0       0x20U /* Interrupt mask 0 */
+#define TAS5770L_REG_INT_MASK1       0x21U /* Interrupt mask 1 */
+#define TAS5770L_REG_INT_LTCH0       0x24U /* Latched fault flags 0 (clear-on-read) */
+#define TAS5770L_REG_INT_LTCH1       0x25U /* Latched fault flags 1 (clear-on-read) */
+#define TAS5770L_REG_VBAT_MSB        0x27U /* VBAT SAR ADC MSB (125 mV/LSB) */
+#define TAS5770L_REG_TEMP_MSB        0x29U /* Die temperature SAR ADC (temp_C = raw - 93) */
+#define TAS5770L_REG_REV_ID          0x7DU /* Silicon revision ID */
+#define TAS5770L_REG_BOOK_SEL        0x7FU
+
+#define TAS5770L_PWR_MODE_ACTIVE     0x00U
+#define TAS5770L_PWR_MODE_MUTE       0x01U
+#define TAS5770L_PWR_MODE_SHUTDOWN   0x02U
+
+#define TAS5770L_TDM_CFG0_48KHZ      0x08U
+#define TAS5770L_TDM_CFG0_96KHZ      0x0AU
+#define TAS5770L_TDM_CFG1_I2S_IB     0x03U
+#define TAS5770L_TDM_CFG2_32BIT_MONO 0x1EU
+
+#define TAS5770L_DVC_0DB             0x00U
+#define TAS5770L_DVC_DEFAULT_SAFE    0x0CU /* -6.0 dB safe audible ceiling */
+#define TAS5770L_DVC_SAFE_START      0x30U /* -24.0 dB soft-start initial attenuation */
+#define TAS5770L_DVC_MUTE            0xC9U
+
+#define TAS5770L_FAULT_OVER_TEMP     (1U << 0)
+#define TAS5770L_FAULT_OVER_CURR     (1U << 1)
+#define TAS5770L_FAULT_CLK_ERR       (1U << 2)
+#define TAS5770L_FAULT_CLIP          (1U << 3)
+#define TAS5770L_FAULT_BROWNOUT      (1U << 4)
+#define TAS5770L_FAULT_VBAT_OV       (1U << 5)
+#define TAS5770L_FAULT_SAFETY_MASK   (TAS5770L_FAULT_OVER_TEMP | \
+                                      TAS5770L_FAULT_OVER_CURR | \
+                                      TAS5770L_FAULT_BROWNOUT  | \
+                                      TAS5770L_FAULT_VBAT_OV)
+
+#define TAS5770L_TEMP_MSB_OFFSET_C    93
+#define TAS5770L_SAFE_DIE_TEMP_MAX_MC 95000
+
+typedef struct {
+    apple_amp_board_desc_t     desc;
+    uint8_t                    rev_id;
+    uint8_t                    pwr_ctrl;
+    uint8_t                    gain_step;
+    uint8_t                    dvc_attenuation;
+    bool                       initialized;
+    bool                       muted;
+    bool                       emergency_latched;
+    apple_sn012776_telemetry_t last_telemetry;
+} apple_tas5770l_amp_t;
+
+typedef struct {
+    apple_audio_soc_t    soc;
+    apple_i2c_ops_t      i2c;
+    uint32_t             amp_count;
+    bool                 emergency_muted;
+    apple_tas5770l_amp_t amps[APPLE_AUDIO_MAX_SPEAKERS];
+} apple_tas5770l_array_t;
+
+apple_aud_status_t apple_tas5770l_init_array(apple_tas5770l_array_t *arr,
+                                             apple_audio_soc_t soc,
+                                             const apple_i2c_ops_t *i2c,
+                                             uint32_t sample_rate_hz);
+apple_aud_status_t apple_tas5770l_soft_start(apple_tas5770l_array_t *arr,
+                                             uint8_t target_dvc_atten);
+apple_aud_status_t apple_tas5770l_soft_mute_all(apple_tas5770l_array_t *arr);
+apple_aud_status_t apple_tas5770l_shutdown_all(apple_tas5770l_array_t *arr);
+apple_aud_status_t apple_tas5770l_set_gain_capped(apple_tas5770l_array_t *arr,
+                                                  uint32_t amp_idx,
+                                                  uint8_t requested_gain_step,
+                                                  uint8_t *applied_gain_out);
+apple_aud_status_t apple_tas5770l_read_telemetry(apple_tas5770l_array_t *arr,
+                                                 uint32_t amp_idx,
+                                                 apple_sn012776_telemetry_t *out);
+apple_aud_status_t apple_tas5770l_poll_all_faults(apple_tas5770l_array_t *arr,
+                                                  uint32_t *fault_amp_mask_out,
+                                                  uint8_t *combined_fault_flags_out);
+apple_aud_status_t apple_tas5770l_emergency_mute_all(apple_tas5770l_array_t *arr);
+apple_aud_status_t apple_tas5770l_clear_emergency(apple_tas5770l_array_t *arr);
+apple_aud_status_t apple_tas5770l_lock_unready_array(apple_tas5770l_array_t *arr,
+                                                     apple_audio_soc_t soc,
+                                                     const apple_i2c_ops_t *i2c);
+void apple_tas5770l_dsp_emergency_mute_cb(void *ctx, uint32_t trip_flags);
 
 /* ==========================================================================
  * Cirrus Logic CS42L84 Headphone / Headset Jack Codec (@ 0x4B)

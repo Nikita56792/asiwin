@@ -1,12 +1,12 @@
 ; SPDX-License-Identifier: MIT
-; Multi-SoC Apple ANS2 NVMe StorPort Miniport Driver (M1 / M2 / M4 / M4 Max)
+; Multi-SoC Apple ANS2 NVMe StorPort Miniport Driver (M1 / M2 / M4 / M4 Pro / M4 Max)
 
 [Version]
 Signature="$WINDOWS NT$"
 Class=SCSIAdapter
 ClassGuid={4d36e97b-e325-11ce-bfc1-08002be10318}
 Provider=%Provider%
-DriverVer=12/06/2026,1.0.0.8
+DriverVer=12/08/2026,1.0.0.9
 CatalogFile=AppleAns.cat
 PnpLockdown=1
 
@@ -20,6 +20,7 @@ PnpLockdown=1
 %DeviceDescT6020%=AppleAnsInstall_T6020,ACPI\APPL6020
 %DeviceDescT6021%=AppleAnsInstall_T6021,ACPI\APPL6021
 %DeviceDescT8132%=AppleAnsInstall_T8132,ACPI\APPL8132
+%DeviceDescT6040%=AppleAnsInstall_T6040,ACPI\APPL6040
 %DeviceDescT6041%=AppleAnsInstall_T6041,ACPI\APPL6041
 
 [DestinationDirs]
@@ -108,6 +109,18 @@ HKR,Parameters\Device,ChipId,0x00010001,0x00008132
 HKR,Parameters\Device,SartVersion,0x00010001,4
 HKR,Parameters\Device,DmaIdentityOnly,0x00010001,1
 
+[AppleAnsInstall_T6040.NT]
+CopyFiles=AppleAnsCopy
+AddReg=AppleAnsReg_T6040
+
+[AppleAnsInstall_T6040.NT.Services]
+AddService=AppleAns,0x00000002,AppleAnsService
+
+[AppleAnsReg_T6040]
+HKR,Parameters\Device,ChipId,0x00010001,0x00006040
+HKR,Parameters\Device,SartVersion,0x00010001,3
+HKR,Parameters\Device,DmaIdentityOnly,0x00010001,1
+
 [AppleAnsInstall_T6041.NT]
 CopyFiles=AppleAnsCopy
 AddReg=AppleAnsReg_T6041
@@ -149,6 +162,7 @@ DeviceDescT8112="Apple ANS2 NVMe Storage Controller (M2 / T8112)"
 DeviceDescT6020="Apple ANS2 NVMe Storage Controller (M2 Pro / T6020)"
 DeviceDescT6021="Apple ANS2 NVMe Storage Controller (M2 Max / T6021)"
 DeviceDescT8132="Apple ANS2 NVMe Storage Controller (M4 / T8132)"
+DeviceDescT6040="Apple ANS2 NVMe Storage Controller (M4 Pro / T6040)"
 DeviceDescT6041="Apple ANS2 NVMe Storage Controller (M4 Max / T6041)"
 ServiceDesc="Apple ANS2 Multi-SoC NVMe StorPort Miniport"
 DiskName="Apple ANS2 Multi-SoC Driver Package"

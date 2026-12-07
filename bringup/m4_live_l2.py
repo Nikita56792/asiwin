@@ -9,10 +9,11 @@ STRICT SAFETY:
   - Allows ONLY /dev/cu.usbmodem* m1n1 proxy TTYs.
 
 Subcommands:
-  chainload   : Chainload unified-m1n1-win/build/m1n1.macho into M4 RAM
+  chainload   : Chainload m1n1-m4/unified-m1n1-win m1n1.macho into M4 RAM
   boot-uefi   : Initialize hv_win (42-bit vGICv3 + PSCI + VMID1 + HVC console) and boot
-                ASI_WIN_EFI-t6041-hvc.fd or ASI_WIN_EFI-t8132-hvc.fd in M4 RAM
-  render-dts  : Offline render of guest DTS for t6041 / t6041-14c / t8132 (no hardware needed)
+                ASI_WIN_EFI-{t8132,t6040,t6041}-hvc.fd in M4 RAM
+  adt-dump    : Dump live binary ADT + soc_profiles summary in 1 command (also --adt-dump)
+  render-dts  : Offline render of guest DTS for t8132 / t6040 / t6040-12c / t6041 / t6041-14c
   exit-guest  : Return from active EL1 guest to top-level m1n1 proxy (EXC_EXIT_GUEST)
   cold-reboot : Cleanly reboot M4 target back to cold m1n1 proxy
 """
@@ -20,6 +21,7 @@ from __future__ import annotations
 
 import argparse
 import datetime as dt
+import json
 import os
 import stat
 import struct
@@ -199,29 +201,104 @@ def extract_adt_serial_number(adt: Any) -> str | None:
     return None
 
 
+def assert_safe_output_path(path: str | Path, role: str = "output") -> Path:
+    """Refuse /dev/* paths (raw or symlink-resolved) and block/char devices."""
+    raw = str(path)
+    p = Path(path).expanduser()
+    norm_raw = os.path.normpath(raw)
+    if norm_raw == "/dev" or norm_raw.startswith("/dev/"):
+        raise ValueError(f"REFUSED device path for {role}: {raw}")
+    try:
+        resolved = p.resolve(strict=False)
+    except OSError:
+        resolved = p
+    norm_res = os.path.normpath(str(resolved))
+    if norm_res == "/dev" or norm_res.startswith("/dev/"):
+        raise ValueError(f"REFUSED symlink/resolved device path for {role}: {raw} -> {norm_res}")
+    if p.exists():
+        st = p.stat()
+        if stat.S_ISBLK(st.st_mode) or stat.S_ISCHR(st.st_mode):
+            raise ValueError(f"REFUSED block/char device for {role}: {raw}")
+    return p
+
+
+def _adt_node_get(node: Any, key: str, default: Any = None) -> Any:
+    """Safely read a property or child from either an m1n1 AdtNode or a plain dict."""
+    if node is None:
+        return default
+    try:
+        props = getattr(node, "_properties", None)
+        if isinstance(props, dict) and key in props:
+            return props[key]
+    except Exception:
+        pass
+    try:
+        if hasattr(node, "get") and callable(node.get):
+            val = node.get(key)
+            if val is not None:
+                return val
+    except Exception:
+        pass
+    try:
+        return node[key]
+    except Exception:
+        pass
+    try:
+        attr_key = key.replace("-", "_")
+        if hasattr(node, attr_key):
+            return getattr(node, attr_key)
+    except Exception:
+        pass
+    return default
+
+
+def _count_adt_cpus(adt: Any) -> int:
+    try:
+        cpus = adt["/cpus"]
+    except Exception:
+        try:
+            cpus = adt["cpus"]
+        except Exception:
+            return 0
+    if isinstance(cpus, dict):
+        return sum(1 for k in cpus if str(k).startswith("cpu"))
+    try:
+        return sum(1 for c in cpus if getattr(c, "name", "").startswith("cpu"))
+    except Exception:
+        return 0
+
+
 def detect_m4_soc_from_adt(adt: Any) -> str:
-    """Detect M4 target profile ('t6041', 't6041-14c', or 't8132') from live ADT (defaults to 't6041')."""
+    """Detect M4 target profile ('t6041', 't6041-14c', 't6040', 't6040-12c', or 't8132') from live ADT."""
     if adt is None:
         return "t6041"
     chip_id = 0
-    try:
-        chip_id = int(adt["/chosen"].chip_id)
-    except Exception:
+    for chosen_path in ("/chosen", "chosen"):
         try:
-            chip_id = int(adt["chosen"].chip_id)
+            chosen = adt[chosen_path]
         except Exception:
-            chip_id = 0
+            continue
+        raw_chip = _adt_node_get(chosen, "chip_id")
+        if raw_chip is None:
+            raw_chip = _adt_node_get(chosen, "chip-id")
+        if raw_chip is not None:
+            try:
+                chip_id = int(raw_chip)
+                break
+            except Exception:
+                pass
 
     if chip_id == 0x8132:
         return "t8132"
-    if chip_id in (0x6040, 0x6041):
-        try:
-            cpus = adt["/cpus"]
-            cpu_cnt = sum(1 for c in cpus if getattr(c, "name", "").startswith("cpu"))
-            if cpu_cnt == 14:
-                return "t6041-14c"
-        except Exception:
-            pass
+    if chip_id == 0x6040:
+        cpu_cnt = _count_adt_cpus(adt)
+        if cpu_cnt == 12:
+            return "t6040-12c"
+        return "t6040"
+    if chip_id == 0x6041:
+        cpu_cnt = _count_adt_cpus(adt)
+        if cpu_cnt == 14:
+            return "t6041-14c"
         return "t6041"
     return "t6041"
 
@@ -241,8 +318,9 @@ HV_WIN_FLAG_POWER = 1 << 7      # 0x0080 (PEP0 / SMC0 / UCM0)
 HV_WIN_FLAG_AUDIO = 1 << 8      # 0x0100 (AUD0)
 HV_WIN_FLAG_CAMERA = 1 << 9     # 0x0200 (CAM0, T6041 AIC3 646 -> SPI 715)
 HV_WIN_FLAG_EXT_DP = 1 << 10    # 0x0400 (ATC1, Port 0 strictly protected)
-HV_WIN_FLAG_MEDIA = 1 << 22     # 0x400000 (MED0)
-HV_WIN_FLAG_ANE = 1 << 23       # 0x800000 (ANE0)
+HV_WIN_FLAG_MEDIA = 1 << 22          # 0x400000 (MED0)
+HV_WIN_FLAG_ANE = 1 << 23            # 0x800000 (ANE0)
+HV_WIN_FLAG_VGIC_DIRECT_ICC = 1 << 25  # 0x02000000 (opt-in direct vGIC ICC_*)
 
 MIB = 1024 * 1024
 GIB = 1024 * MIB
@@ -295,6 +373,45 @@ M4_SOC_SPECS: dict[str, dict[str, Any]] = {
             (0x40DCC0000, 0x60010),
         ],
     },
+    "t6040": {
+        "chip_id": 0x6040,
+        "model": "Apple MacBook Pro (M4 Pro, Mac16,7, AsiWin EL2)",
+        "compatible": '"apple,j616s", "apple,t6040", "linux,dummy-virt"',
+        "bootargs": "asiwin.soc=t6040",
+        "efi_default": Path("/Volumes/w11-dev/edk2/out/ASI_WIN_EFI-t6040-hvc.fd"),
+        # 4E + 5P + 5P (14 cores)
+        "mpidrs": [
+            0x00000, 0x00001, 0x00002, 0x00003,
+            0x10100, 0x10101, 0x10102, 0x10103, 0x10104,
+            0x10200, 0x10201, 0x10202, 0x10203, 0x10204,
+        ],
+        # Split-BAR ANS2 T604x layout (overridden from live ADT when available)
+        "ans_compat": '"apple,t6040-ans2", "apple,t6041-ans2", "apple,nvme-ans2"',
+        "ans_regs": [
+            (0x44DCC0000, 0x10000),
+            (0x409600000, 0x88000),
+            (0x40DCC0000, 0x60010),
+        ],
+    },
+    "t6040-12c": {
+        "chip_id": 0x6040,
+        "model": "Apple MacBook Pro (M4 Pro 12-core, Mac16,8, AsiWin EL2)",
+        "compatible": '"apple,j614s", "apple,t6040", "linux,dummy-virt"',
+        "bootargs": "asiwin.soc=t6040",
+        "efi_default": Path("/Volumes/w11-dev/edk2/out/ASI_WIN_EFI-t6040-hvc.fd"),
+        # 4E + 4P + 4P (12 cores)
+        "mpidrs": [
+            0x00000, 0x00001, 0x00002, 0x00003,
+            0x10100, 0x10101, 0x10102, 0x10103,
+            0x10200, 0x10201, 0x10202, 0x10203,
+        ],
+        "ans_compat": '"apple,t6040-ans2", "apple,t6041-ans2", "apple,nvme-ans2"',
+        "ans_regs": [
+            (0x44DCC0000, 0x10000),
+            (0x409600000, 0x88000),
+            (0x40DCC0000, 0x60010),
+        ],
+    },
     "t8132": {
         "chip_id": 0x8132,
         "model": "Apple Mac (M4, T8132, AsiWin EL2)",
@@ -316,7 +433,11 @@ M4_SOC_SPECS: dict[str, dict[str, Any]] = {
     },
 }
 
-DEFAULT_MACHO = Path("/Volumes/w11-dev/m1n1/unified-m1n1-win/build/m1n1.macho")
+DEFAULT_MACHO = (
+    Path("/Volumes/w11-dev/m1n1/m1n1-m4/build/m1n1.macho")
+    if Path("/Volumes/w11-dev/m1n1/m1n1-m4/build/m1n1.macho").is_file()
+    else Path("/Volumes/w11-dev/m1n1/unified-m1n1-win/build/m1n1.macho")
+)
 DTC = Path("/opt/homebrew/bin/dtc")
 
 
@@ -711,6 +832,141 @@ def cmd_chainload(args: argparse.Namespace) -> int:
     return 0
 
 
+def summarize_adt_for_soc_profiles(
+    adt: Any,
+    *,
+    phys_base: int | None = None,
+    mem_size: int | None = None,
+) -> dict[str, Any]:
+    """Build a privacy-safe `soc_profiles.json`-style summary from a live or dumped ADT."""
+    soc_key = detect_m4_soc_from_adt(adt)
+    spec = M4_SOC_SPECS[soc_key]
+
+    def _decode_str(val: Any) -> str:
+        if isinstance(val, (bytes, bytearray, memoryview)):
+            return bytes(val).split(b"\x00", 1)[0].decode("ascii", errors="ignore").strip()
+        if isinstance(val, (list, tuple)) and val:
+            return _decode_str(val[0])
+        if val is None:
+            return ""
+        return str(val).split("\x00", 1)[0].strip()
+
+    root = None
+    for rp in ("/", ""):
+        try:
+            root = adt[rp]
+            break
+        except Exception:
+            pass
+    if root is None and isinstance(adt, dict):
+        root = adt.get("/", adt)
+
+    chosen = None
+    for cp in ("/chosen", "chosen"):
+        try:
+            chosen = adt[cp]
+            break
+        except Exception:
+            pass
+
+    target_type = _decode_str(_adt_node_get(root, "target-type"))
+    model_str = _decode_str(_adt_node_get(root, "model"))
+    chip_raw = _adt_node_get(chosen, "chip_id")
+    if chip_raw is None:
+        chip_raw = _adt_node_get(chosen, "chip-id")
+    chip_id = int(chip_raw) if chip_raw is not None else int(spec["chip_id"])
+
+    live_cpus = _count_adt_cpus(adt)
+    dram_base = int(phys_base) if phys_base is not None else M4_PHYS_BASE_DEFAULT
+
+    # Inspect key /arm-io nodes if present without failing if a node is absent.
+    arm_io_nodes: dict[str, Any] = {}
+    for node_name in ("aic", "uart0", "pmgr", "pmgr1", "apcie0", "ans2", "sgx", "gfx-asc", "disp0", "dcp"):
+        for path in (f"/arm-io/{node_name}", f"arm-io/{node_name}"):
+            try:
+                node = adt[path]
+                compat = _decode_str(_adt_node_get(node, "compatible"))
+                entry: dict[str, Any] = {"present": True}
+                if compat:
+                    entry["compatible"] = compat
+                reg = _adt_node_get(node, "reg")
+                if reg is not None:
+                    try:
+                        if isinstance(reg, (list, tuple)):
+                            entry["reg_count"] = len(reg)
+                            if reg and isinstance(reg[0], (list, tuple)) and len(reg[0]) >= 2:
+                                entry["reg0_base"] = hex(int(reg[0][0]))
+                                entry["reg0_size"] = hex(int(reg[0][1]))
+                        elif isinstance(reg, (bytes, bytearray)) and len(reg) >= 16:
+                            b0, s0 = struct.unpack_from("<QQ", bytes(reg), 0)
+                            entry["reg0_base"] = hex(b0)
+                            entry["reg0_size"] = hex(s0)
+                    except Exception:
+                        pass
+                arm_io_nodes[node_name] = entry
+                break
+            except Exception:
+                continue
+
+    return {
+        "schema": "asiwin.m4-adt-summary/1",
+        "detected_profile": soc_key,
+        "soc": soc_key.split("-", 1)[0].upper(),
+        "chip_id": hex(chip_id),
+        "model": model_str or spec["model"],
+        "target_type": target_type or "unknown",
+        "pa_bits": 42,
+        "dram_base": hex(dram_base),
+        "dram_size_bytes": int(mem_size) if mem_size is not None else None,
+        "cpus_detected": live_cpus or len(spec["mpidrs"]),
+        "mpidrs_default": [hex(m) for m in spec["mpidrs"]],
+        "vgic": {
+            "window_type": "42-bit",
+            "gicd_base": hex(VGIC_DIST_BASE_42),
+            "gicr_base": hex(VGIC_REDIST_BASE_42),
+            "gicr_stride": hex(VGIC_REDIST_STRIDE),
+        },
+        "arm_io_nodes": arm_io_nodes,
+    }
+
+
+def dump_live_adt(
+    iface: Any,
+    ba: Any,
+    out_path: str | Path,
+    *,
+    load_adt_fn: Any = None,
+) -> tuple[Any, dict[str, Any]]:
+    """Dump live binary ADT to `out_path` and write + print a soc_profiles JSON summary."""
+    _assert_no_m1n1_setup()
+    safe_out = assert_safe_output_path(out_path, "adt-dump")
+    safe_out.parent.mkdir(parents=True, exist_ok=True)
+
+    adt_phys = (ba.devtree - ba.virt_base + ba.phys_base) & 0xFFFFFFFFFFFFFFFF
+    adt_bytes = iface.readmem(adt_phys, ba.devtree_size)
+    safe_out.write_bytes(adt_bytes)
+
+    if load_adt_fn is None:
+        load_adt_fn = _import_m1n1()["load_adt"]
+    live_adt = load_adt_fn(adt_bytes)
+    summary = summarize_adt_for_soc_profiles(
+        live_adt,
+        phys_base=getattr(ba, "phys_base", None),
+        mem_size=getattr(ba, "mem_size", None),
+    )
+    summary["adt_bin_path"] = str(safe_out)
+    summary["adt_size_bytes"] = len(adt_bytes)
+
+    summary_path = Path(str(safe_out) + ".soc_profile.json")
+    assert_safe_output_path(summary_path, "adt-dump summary")
+    summary_path.write_text(json.dumps(summary, indent=2) + "\n", encoding="utf-8")
+
+    print(f"[M4-ADT] Saved binary ADT ({len(adt_bytes)} B) -> {safe_out}")
+    print(f"[M4-ADT] Saved soc_profiles summary -> {summary_path}")
+    print(json.dumps(summary, indent=2))
+    return live_adt, summary
+
+
 def resolve_hv_win_flags(args: argparse.Namespace) -> int:
     hv_flags = int(getattr(args, "flags", 0))
     if getattr(args, "enable_tpm", False):
@@ -719,6 +975,8 @@ def resolve_hv_win_flags(args: argparse.Namespace) -> int:
         hv_flags |= HV_WIN_FLAG_MEDIA
     if getattr(args, "ane", False):
         hv_flags |= HV_WIN_FLAG_ANE
+    if getattr(args, "enable_vgic_direct_icc", False):
+        hv_flags |= HV_WIN_FLAG_VGIC_DIRECT_ICC
     return hv_flags
 
 
@@ -737,12 +995,18 @@ def cmd_boot_uefi(args: argparse.Namespace) -> int:
 
     live_adt = None
     serial_number: str | None = sanitize_serial_number(args.serial) if args.serial else None
+    dump_target = getattr(args, "boot_adt_dump", None) or getattr(args, "adt_dump", None)
     try:
-        adt_phys = (ba.devtree - ba.virt_base + ba.phys_base) & 0xFFFFFFFFFFFFFFFF
-        live_adt = m["load_adt"](iface.readmem(adt_phys, ba.devtree_size))
+        if dump_target:
+            live_adt, _ = dump_live_adt(iface, ba, dump_target, load_adt_fn=m["load_adt"])
+        else:
+            adt_phys = (ba.devtree - ba.virt_base + ba.phys_base) & 0xFFFFFFFFFFFFFFFF
+            live_adt = m["load_adt"](iface.readmem(adt_phys, ba.devtree_size))
         if not serial_number:
             serial_number = extract_adt_serial_number(live_adt)
     except Exception as exc:
+        if dump_target:
+            raise
         print(f"[M4-L2b] NOTE: ADT read note ({exc}); continuing with profile defaults")
 
     soc = detect_m4_soc_from_adt(live_adt) if args.soc == "auto" else args.soc
@@ -884,21 +1148,32 @@ def cmd_boot_uefi(args: argparse.Namespace) -> int:
     return 0
 
 
+def cmd_adt_dump(args: argparse.Namespace) -> int:
+    out_path = getattr(args, "output", None) or getattr(args, "adt_dump", None)
+    if not out_path:
+        raise ValueError("--adt-dump / --output path is required")
+    assert_safe_output_path(out_path, "adt-dump")
+    iface, _p, u = open_proxy(args.dev, heap_size=16 * MIB, m1n1_heap=32 * MIB)
+    dump_live_adt(iface, u.ba, out_path)
+    return 0
+
+
 def cmd_render_dts(args: argparse.Namespace) -> int:
+    is_pro_or_max = args.soc.startswith("t6041") or args.soc.startswith("t6040")
     dts = render_guest_dts(
         soc=args.soc,
         guest_ram_base=M4_PHYS_BASE_DEFAULT + 0x10000000,
         guest_ram_size=int(round(float(args.ram_gb) * GIB)),
         fb_base=M4_PHYS_BASE_DEFAULT + 0x3FE000000,
-        fb_w=3456 if args.soc.startswith("t6041") else 3024,
-        fb_h=2234 if args.soc.startswith("t6041") else 1964,
-        fb_stride=(3456 if args.soc.startswith("t6041") else 3024) * 4,
+        fb_w=3456 if is_pro_or_max else 3024,
+        fb_h=2234 if is_pro_or_max else 1964,
+        fb_stride=(3456 if is_pro_or_max else 3024) * 4,
         enable_ans_uefi=args.ans_uefi,
         enable_tpm=args.enable_tpm,
         serial_number=args.serial,
     )
     if args.output:
-        Path(args.output).write_text(dts, encoding="utf-8")
+        assert_safe_output_path(args.output, "dts output").write_text(dts, encoding="utf-8")
     else:
         sys.stdout.write(dts)
     return 0
@@ -906,22 +1181,42 @@ def cmd_render_dts(args: argparse.Namespace) -> int:
 
 def build_arg_parser() -> argparse.ArgumentParser:
     ap = argparse.ArgumentParser(
-        description="RAM-only USB-C loader for Apple M4 family (T6041 M4 Max / T8132 M4)."
+        description="RAM-only USB-C loader for Apple M4 family (T8132 M4 / T6040 M4 Pro / T6041 M4 Max)."
     )
     ap.add_argument("--dev", default="/dev/cu.usbmodemM4PROXY1")
-    sub = ap.add_subparsers(dest="cmd", required=True)
+    ap.add_argument(
+        "--adt-dump",
+        default=None,
+        help="Dump live binary ADT + soc_profiles summary in 1 command (standalone or during boot-uefi)",
+    )
+    sub = ap.add_subparsers(dest="cmd", required=False)
 
     c1 = sub.add_parser("chainload")
     c1.add_argument("--macho", default=str(DEFAULT_MACHO))
 
     c2 = sub.add_parser("boot-uefi")
-    c2.add_argument("--soc", choices=("auto", "t6041", "t6041-14c", "t8132"), default="auto")
+    c2.add_argument(
+        "--soc",
+        choices=("auto", "t8132", "t6040", "t6040-12c", "t6041", "t6041-14c"),
+        default="auto",
+    )
     c2.add_argument("--efi", default=None, help="UEFI .fd path (defaults per --soc)")
     c2.add_argument("--winram", default=None, help="Optional winram.img path for L3")
     c2.add_argument("--flags", type=lambda s: int(s, 0), default=0)
     c2.add_argument("--enable-tpm", action="store_true")
     c2.add_argument("--media", action="store_true")
     c2.add_argument("--ane", action="store_true")
+    c2.add_argument(
+        "--enable-vgic-direct-icc",
+        action="store_true",
+        help="Set opt-in HV_WIN_FLAG_VGIC_DIRECT_ICC (0x02000000)",
+    )
+    c2.add_argument(
+        "--adt-dump",
+        dest="boot_adt_dump",
+        default=None,
+        help="Also dump live binary ADT + soc_profiles summary before booting UEFI",
+    )
     c2.add_argument("--ram-gb", type=str, default="8")
     c2.add_argument("--ans-uefi", action="store_true")
     c2.add_argument("--mtp-fw", default=None)
@@ -931,21 +1226,35 @@ def build_arg_parser() -> argparse.ArgumentParser:
     c2.add_argument("--label", default="m4-selftest")
 
     c3 = sub.add_parser("render-dts")
-    c3.add_argument("--soc", choices=("t6041", "t6041-14c", "t8132"), default="t6041")
+    c3.add_argument(
+        "--soc",
+        choices=("t8132", "t6040", "t6040-12c", "t6041", "t6041-14c"),
+        default="t6041",
+    )
     c3.add_argument("--ram-gb", type=str, default="16")
     c3.add_argument("--ans-uefi", action="store_true")
     c3.add_argument("--enable-tpm", action="store_true")
     c3.add_argument("--serial", default=None)
     c3.add_argument("--output", "-o", default=None)
 
+    c4 = sub.add_parser("adt-dump")
+    c4.add_argument("--output", "-o", required=True, help="Output path for binary ADT dump")
+
     sub.add_parser("exit-guest")
     sub.add_parser("cold-reboot")
     return ap
 
 
-def main() -> int:
+def main(argv: list[str] | None = None) -> int:
+    _assert_no_m1n1_setup()
     ap = build_arg_parser()
-    args = ap.parse_args()
+    args = ap.parse_args(argv)
+    if args.cmd is None:
+        if args.adt_dump:
+            return cmd_adt_dump(args)
+        ap.error("a subcommand or --adt-dump <path> is required")
+    if args.cmd == "adt-dump":
+        return cmd_adt_dump(args)
     if args.cmd == "render-dts":
         return cmd_render_dts(args)
     if args.cmd == "chainload":

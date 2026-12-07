@@ -33,6 +33,7 @@ typedef enum apple_ane_soc_id {
     APPLE_ANE_SOC_T6020   = 0x6020u, /* Apple M2 Pro (H14 16c, 15.8 TOPS) */
     APPLE_ANE_SOC_T6021   = 0x6021u, /* Apple M2 Max (H14 16c, 15.8 TOPS) */
     APPLE_ANE_SOC_T8132   = 0x8132u, /* Apple M4 (H16 16c, 38.0 TOPS) */
+    APPLE_ANE_SOC_T6040   = 0x6040u, /* Apple M4 Pro (H16 16c, 38.0 TOPS) */
     APPLE_ANE_SOC_T6041   = 0x6041u  /* Apple M4 Max (Mac16,5 live IODT verified, H16 16c, 38.0 TOPS) */
 } apple_ane_soc_id_t;
 
@@ -60,7 +61,12 @@ typedef enum apple_ane_dart_ver {
 #define APPLE_ANE_BANK_DART_BRD        4u /* /arm-io/dart-ane reg[1] (DARTBRD) */
 #define APPLE_ANE_BANK_DART_BWR        5u /* /arm-io/dart-ane reg[2] (DARTBWR) */
 #define APPLE_ANE_BANK_DAPF_LLT        6u /* /arm-io/dart-ane reg[3] (DAPFLLT, EL2-owned) */
-#define APPLE_ANE_BANK_COUNT           7u
+#define APPLE_ANE_BANK_AUX0            7u /* ane0 reg[3] (T6040/T6041 auxiliary window) */
+#define APPLE_ANE_BANK_AUX1            8u /* ane0 reg[4] (T6040/T6041 auxiliary window) */
+#define APPLE_ANE_BANK_AUX2            9u /* ane0 reg[5] (T6040/T6041 auxiliary window) */
+#define APPLE_ANE_BANK_AUX3           10u /* ane0 reg[6] (T6040/T6041 auxiliary window) */
+#define APPLE_ANE_BANK_COUNT          11u
+#define APPLE_ANE_MAX_AUX_REGS         4u
 
 /* Bitmask helpers for bars_mapped_mask */
 #define APPLE_ANE_BANK_BIT(b)          (1u << (b))
@@ -117,6 +123,11 @@ typedef struct apple_ane_dart_desc {
     uint64_t              vm_size;       /* ADT vm-size (0x07FFFF0000 on T8112) */
 } apple_ane_dart_desc_t;
 
+typedef struct apple_ane_aux_reg {
+    uint64_t base;
+    uint32_t size;
+} apple_ane_aux_reg_t;
+
 typedef struct apple_ane_soc_profile {
     apple_ane_soc_id_t      soc_id;
     apple_ane_gen_t         ane_gen;
@@ -142,6 +153,7 @@ typedef struct apple_ane_soc_profile {
     uint32_t                pmgr_size;        /* /arm-io/ane reg[1] size */
     uint64_t                pmgr_perf_base;   /* /arm-io/ane reg[2] PMGR perf base */
     uint32_t                pmgr_perf_size;   /* /arm-io/ane reg[2] size */
+    apple_ane_aux_reg_t     aux_regs[APPLE_ANE_MAX_AUX_REGS]; /* Optional ane0 reg[3..6] */
 
     /* Interrupt routing */
     uint32_t                ane_irq_aic;      /* Live ADT /arm-io/ane IRQ (520 on T8112) */

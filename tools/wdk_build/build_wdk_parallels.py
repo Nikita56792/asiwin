@@ -635,6 +635,12 @@ def cmd_build(args: argparse.Namespace) -> int:
         )
         shutil.copy2(SLN_PATH, stage_repo / "tools" / "wdk_build" / SLN_PATH.name)
         shutil.copy2(PS1_PATH, stage_repo / "tools" / "wdk_build" / PS1_PATH.name)
+        if WIN_AGENT_ROOT.is_dir():
+            shutil.copytree(
+                WIN_AGENT_ROOT,
+                stage_repo / "tools" / "win_agent",
+                ignore=shutil.ignore_patterns("build", "out", "*.obj", "*.o"),
+            )
     else:
         (stage_repo / "tools" / "wdk_build").mkdir(parents=True, exist_ok=True)
         stage_out.mkdir(parents=True, exist_ok=True)
@@ -660,6 +666,12 @@ def cmd_build(args: argparse.Namespace) -> int:
         if SLN_PATH.is_file():
             shutil.copy2(SLN_PATH, stage_repo / "tools" / "wdk_build" / SLN_PATH.name)
         shutil.copy2(PS1_PATH, stage_repo / "tools" / "wdk_build" / PS1_PATH.name)
+        if WIN_AGENT_ROOT.is_dir():
+            shutil.copytree(
+                WIN_AGENT_ROOT,
+                stage_repo / "tools" / "win_agent",
+                ignore=shutil.ignore_patterns("build", "out", "*.obj", "*.o"),
+            )
         print(
             f"[AsiWin-WDK] Incremental sync for [{', '.join(selection['selected_names'])}]: "
             f"copied={sync_stats['copied']}, unchanged={sync_stats['unchanged']}, removed={sync_stats['removed']}"
@@ -722,8 +734,9 @@ def cmd_build(args: argparse.Namespace) -> int:
         print(f"[ERROR] Guest WDK build failed with exit code {exec_proc.returncode}", file=sys.stderr)
         return exec_proc.returncode
 
-    SIGNED_OUT_DIR.mkdir(parents=True, exist_ok=True)
-    host_manifest_p = SIGNED_OUT_DIR / "wdk_build_manifest.json"
+    out_dir = Path(args.out_dir).expanduser().resolve() if args.out_dir else SIGNED_OUT_DIR
+    out_dir.mkdir(parents=True, exist_ok=True)
+    host_manifest_p = out_dir / "wdk_build_manifest.json"
     prev_host_manifest: dict[str, Any] | None = None
     if use_incremental and host_manifest_p.is_file():
         try:
@@ -739,7 +752,7 @@ def cmd_build(args: argparse.Namespace) -> int:
         if selection["filtered"] and item.is_dir() and item.name not in selected_dir_names:
             # Do not overwrite unrelated already-signed packages in filtered incremental mode
             continue
-        dst = SIGNED_OUT_DIR / item.name
+        dst = out_dir / item.name
         if dst.exists():
             if dst.is_dir():
                 shutil.rmtree(dst)
@@ -766,9 +779,9 @@ def cmd_build(args: argparse.Namespace) -> int:
         new_manifest["package_count"] = len(new_manifest["packages"])
         host_manifest_p.write_text(json.dumps(new_manifest, indent=4) + "\n", encoding="utf-8")
 
-    enrich_wdk_manifest(SIGNED_OUT_DIR)
+    enrich_wdk_manifest(out_dir)
     elapsed = time.monotonic() - t_start
-    print(f"[PASS] Collected signed WDK ARM64 artifacts into {SIGNED_OUT_DIR} in {elapsed:.1f}s")
+    print(f"[PASS] Collected signed WDK ARM64 artifacts into {out_dir} in {elapsed:.1f}s")
     return 0
 
 
@@ -920,6 +933,11 @@ def build_arg_parser() -> argparse.ArgumentParser:
         "--guest-stage-path",
         default=None,
         help="Optional explicit Windows UNC/drive path corresponding to --stage-dir.",
+    )
+    parser.add_argument(
+        "--out-dir",
+        default=None,
+        help="Optional host output directory for signed WDK artifacts (default: /Volumes/w11-dev/drivers-build/wdk-signed).",
     )
     return parser
 

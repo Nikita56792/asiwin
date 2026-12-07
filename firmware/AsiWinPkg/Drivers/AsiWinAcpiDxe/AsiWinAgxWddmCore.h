@@ -1,6 +1,7 @@
 /** @file
-  AsiWinAgxWddmCore.h: Freestanding C11 Phase-2 Apple M2 (T8112 / G14G)
-  UEFI/ACPI contract builder for Borealis AppleAgxWddm (ACPI\APG28112) +
+  AsiWinAgxWddmCore.h: Freestanding C11 Phase-2 Apple Silicon (T8112/G14G,
+  T8132/G16G, T6040/G16S, T6041/G16X) UEFI/ACPI contract builder for Borealis
+  AppleAgxWddm (ACPI\APG28112 / APG28132 / APG26040 / APG26041) +
   1 GiB AGBP Backing Pool handoff.
 
   Contract parity:
@@ -90,6 +91,49 @@
 #define ASI_AGX_T8112_HWDATA_A_MAP_SIZE  0x8000ULL
 #define ASI_AGX_T8112_HWDATA_B_MAP_SIZE  0x4000ULL
 #define ASI_AGX_T8112_GLOBALS_MAP_SIZE   0x14000ULL
+
+/* ---- Apple M4 family (T8132 G16G, T6040 G16S, T6041 G16X) AGX WDDM descriptors ---- */
+#define ASI_AGX_M4_MIN_DRAM_PA           0x10000000000ULL
+#define ASI_AGX_M4_GPU_GEN               16U
+#define ASI_AGX_M4_ASC_SIZE              0x88000ULL
+#define ASI_AGX_M4_SGX_SIZE              0x1000000ULL
+#define ASI_AGX_M4_PMGR_SIZE             0x4000ULL
+
+#define ASI_AGX_T8132_CHIP_ID            0x8132U
+#define ASI_AGX_T8132_GPU_VARIANT        0x47U /* 'G' */
+#define ASI_AGX_T8132_ASC_BASE           0x206400000ULL
+#define ASI_AGX_T8132_SGX_BASE           0x204000000ULL
+#define ASI_AGX_T8132_PMGR_BASE          0x380700000ULL
+
+#define ASI_AGX_T6040_CHIP_ID            0x6040U
+#define ASI_AGX_T6040_GPU_VARIANT        0x53U /* 'S' */
+#define ASI_AGX_T6040_ASC_BASE           0x28A600000ULL
+#define ASI_AGX_T6040_SGX_BASE           0x288000000ULL
+#define ASI_AGX_T6040_PMGR_BASE          0x502280000ULL
+
+#define ASI_AGX_T6041_CHIP_ID            0x6041U
+#define ASI_AGX_T6041_GPU_VARIANT        0x58U /* 'X' */
+#define ASI_AGX_T6041_ASC_BASE           0x28A600000ULL
+#define ASI_AGX_T6041_SGX_BASE           0x288000000ULL
+#define ASI_AGX_T6041_PMGR_BASE          0x502280000ULL
+
+typedef struct {
+  uint32_t    chip_id;
+  uint16_t    gpu_generation;
+  uint8_t     gpu_variant;
+  uint8_t     strict_t8112_carveout_sizes;
+  uint64_t    min_dram_pa;
+  uint64_t    asc_base;
+  uint64_t    asc_size;
+  uint64_t    sgx_base;
+  uint64_t    sgx_size;
+  uint64_t    pmgr_base;
+  uint64_t    pmgr_size;
+  const char  *wddm_hid;     /* 8 chars: "APG28112", "APG28132", "APG26040", "APG26041" */
+  const char  *legacy_hid;   /* 8 chars: "APG08112", "APG08132", "APG06040", "APG06041" */
+  const char  *oem_table_id; /* 8 chars: "T8112AGX", "T8132AGX", "T6040AGX", "T6041AGX" */
+  const char  *label;        /* e.g. "T8112/G14G", "T8132/G16G", "T6040/G16S", "T6041/G16X" */
+} asi_agx_soc_desc_t;
 
 /* EL2 vGICv3 INTID == ACPI GSIV for gfx-asc recv-not-empty (T8112 AIC2 712 -> INTID 718).
  * Matches hv_win_msi.h HV_WIN_PLAT_GFX_ASC_SPI and DsdtT8112.asl GSIV numbering. */
@@ -279,13 +323,33 @@ asi_agx_ranges_overlap (
   uint64_t  b_len
   );
 
+/* Lookup verified AGX WDDM SoC descriptor by Apple chip ID (0x8112/0x8132/0x6040/0x6041). */
+const asi_agx_soc_desc_t *
+asi_agx_soc_desc_by_chip_id (
+  uint32_t  chip_id
+  );
+
+/* Validate the 6 EL2 GPU DRAM carveout descriptors for a specific Apple Silicon chip ID. */
+int
+asi_agx_validate_carveouts_for_chip (
+  const asi_agx_carveout_desc_t  carveouts[ASI_AGX_CARVEOUT_COUNT],
+  uint32_t                       chip_id
+  );
+
 /* Validate the 6 EL2 GPU DRAM carveout descriptors (alignment, WB flag, exact T8112 sizes, disjointness). */
 int
 asi_agx_validate_carveouts (
   const asi_agx_carveout_desc_t  carveouts[ASI_AGX_CARVEOUT_COUNT]
   );
 
-/* Validate the 400-byte "AGG1" EL2 metadata info header returned via HV_WIN_HVC_AGX_INFO. */
+/* Validate the 400-byte "AGG1" EL2 metadata info header for a specific expected chip ID. */
+int
+asi_agx_validate_handoff_info_for_chip (
+  const asi_agx_handoff_info_v1_t  *info,
+  uint32_t                         expected_chip_id
+  );
+
+/* Validate the 400-byte "AGG1" EL2 metadata info header returned via HV_WIN_HVC_AGX_INFO (T8112). */
 int
 asi_agx_validate_handoff_info (
   const asi_agx_handoff_info_v1_t  *info
@@ -304,6 +368,18 @@ asi_agx_select_agbp_base (
   uint64_t                    *out_base
   );
 
+/* Zero the complete 16 KiB header page [0..16383] and seal AGBP v1 for a specific chip ID. */
+int
+asi_agx_build_agbp_header_page_for_chip (
+  void                  *header_page,
+  size_t                header_page_size,
+  uint64_t              reservation_base,
+  uint64_t              guest_memory_base,
+  uint64_t              physical_memory_top,
+  uint32_t              chip_id,
+  asi_agbp_v1_header_t  *out_header
+  );
+
 /* Zero the complete 16 KiB header page [0..16383], populate the exact 128-byte packed
  * T8112 G14G AGBP v1 header (flags = 0x1F, IEEE 802.3 CRC32 sealed).
  * Caller MUST flush DC CVAC (WriteBackDataCacheRange) after this call! */
@@ -317,6 +393,15 @@ asi_agx_build_agbp_header_page (
   asi_agbp_v1_header_t  *out_header
   );
 
+/* Patch an in-memory DSDT AML copy for a specific chip ID to rename legacy Device(AGX0) ->
+ * Device(AGXK) and legacy _HID ("APG08112"/"APG08132"/"APG06040"/"APG06041") -> "APG0KMD0". */
+bool
+asi_agx_patch_dsdt_rename_legacy_agx0_for_chip (
+  uint8_t   *dsdt,
+  size_t    dsdt_size,
+  uint32_t  chip_id
+  );
+
 /* Patch an in-memory T8112 DSDT AML copy to rename legacy KMDOD Device(AGX0) -> Device(AGXK)
  * and _HID "APG08112" -> "APG0KMD0" (recomputing DSDT checksum) so the dynamic WDDM SSDT
  * \_SB.AGX0 never collides in the ACPI namespace. */
@@ -324,6 +409,16 @@ bool
 asi_agx_patch_dsdt_rename_legacy_agx0 (
   uint8_t  *dsdt,
   size_t   dsdt_size
+  );
+
+/* Build the complete ACPI 6.5 SSDT ("TxxxxAGX") for a specific chip ID defining \_SB.AGX0
+ * (_HID = "APG28112"/"APG28132"/"APG26040"/"APG26041") with _CRS [0..9] (+ optional [10] BootFB). */
+int64_t
+asi_agx_build_wddm_ssdt_for_chip (
+  uint8_t                        *buf,
+  size_t                         cap,
+  const asi_agx_wddm_ssdt_cfg_t  *cfg,
+  uint32_t                       chip_id
   );
 
 /* Build the complete ACPI 6.5 SSDT ("T8112AGX") defining \_SB.AGX0 (_HID = "APG28112")

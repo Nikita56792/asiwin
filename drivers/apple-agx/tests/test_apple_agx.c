@@ -109,6 +109,21 @@ static void test_hw_profiles(void) {
     CHECK(agx_hw_profile_has_cap(g16g, AGX_CAP_64BIT_ATOMICS | AGX_CAP_SM_6_6));
     CHECK(!agx_hw_profile_has_cap(g16g, AGX_CAP_MULTI_CLUSTER));
 
+    /* G16S (M4 Pro T6040): 20c / 2 clusters, 40b VA / 42b PA, ascwrap-v6, V15_X, 120Hz ProMotion */
+    const agx_hw_profile_t *g16s = agx_hw_profile_by_hwid("ACPI\\APG06040");
+    CHECK(g16s != NULL);
+    CHECK(g16s == agx_hw_profile_by_id(AGX_PROFILE_G16S_T6040));
+    CHECK(g16s->chip_id == 0x6040u);
+    CHECK(g16s->generation == AGX_GEN_G16);
+    CHECK(g16s->variant == AGX_VARIANT_S);
+    CHECK(g16s->fw_schema == AGX_FW_SCHEMA_V15_X);
+    CHECK(g16s->max_gpu_cores == 20u && g16s->num_clusters == 2u && g16s->cores_per_cluster == 10u);
+    CHECK(g16s->uat_va_bits == 40u && g16s->uat_pa_bits == 42u);
+    CHECK(g16s->wddm_sm_major == 6u && g16s->wddm_sm_minor == 6u);
+    CHECK(agx_hw_profile_has_cap(g16s, AGX_CAP_64BIT_ATOMICS | AGX_CAP_SM_6_6 |
+                                       AGX_CAP_ASCWRAP_V6 | AGX_CAP_UAT_42BIT_PA |
+                                       AGX_CAP_PROMOTION_120HZ | AGX_CAP_MULTI_CLUSTER));
+
     /* Negative validation: SM 6.6 without 64-bit atomics must fail */
     agx_hw_profile_t bad = *g16x;
     bad.capabilities &= ~AGX_CAP_64BIT_ATOMICS;
@@ -596,13 +611,14 @@ static void bench_xdr_framebuffer(void) {
  * Test 6: GPU P-State Boost Governor, Per-SoC OPP Tables & ACPI APG0 HWIDs
  * ========================================================================== */
 static void test_power_governor_and_opp_tables(void) {
-    /* Verify all 6 SoCs match both primary and APG0xxxx ACPI HWIDs */
+    /* Verify all 7 SoCs match both primary and APG0xxxx ACPI HWIDs */
     const char *apg_hwids[AGX_PROFILE_COUNT] = {
         "ACPI\\APG08103", "ACPI\\APG08112", "ACPI\\APG06020",
-        "ACPI\\APG06021", "ACPI\\APG08132", "ACPI\\APG06041"
+        "ACPI\\APG06021", "ACPI\\APG08132", "ACPI\\APG06041",
+        "ACPI\\APG06040"
     };
     const uint32_t expected_turbo_mhz[AGX_PROFILE_COUNT] = {
-        1278u, 1398u, 1398u, 1398u, 1470u, 1578u
+        1278u, 1398u, 1398u, 1398u, 1470u, 1578u, 1578u
     };
 
     for (uint32_t i = 0u; i < AGX_PROFILE_COUNT; ++i) {
@@ -1021,6 +1037,21 @@ static void test_soc_profile_collision_detection(void) {
             h_max, 1u, NULL, 0u, &m2pm_base, &m2pm_size, 1u);
         CHECK(p_pro != NULL && p_pro->id == AGX_PROFILE_G14S_T6020);
         CHECK(p_max != NULL && p_max->id == AGX_PROFILE_G14C_T6021);
+    }
+
+    /* 9i-b. M4 Pro (T6040) vs M4 Max (T6041) share MMIO base 0x288000000 -> HWID disambiguates */
+    {
+        const uint64_t m4pm_base = 0x288000000ULL;
+        const uint64_t m4pm_size = 0x3758000ULL;
+        const char *h_pro[] = { "ACPI\\APG06040" };
+        const char *h_max[] = { "ACPI\\APG06041" };
+        const agx_hw_profile_t *p_pro = agx_hw_profile_detect(
+            h_pro, 1u, NULL, 0u, &m4pm_base, &m4pm_size, 1u);
+        const agx_hw_profile_t *p_max = agx_hw_profile_detect(
+            h_max, 1u, NULL, 0u, &m4pm_base, &m4pm_size, 1u);
+        CHECK(p_pro != NULL && p_pro->id == AGX_PROFILE_G16S_T6040);
+        CHECK(p_pro->max_gpu_cores == 20u && p_pro->num_clusters == 2u);
+        CHECK(p_max != NULL && p_max->id == AGX_PROFILE_G16X_T6041);
     }
 
     /* 9j. Direct agx_hw_profile_match_hwid generic flag check */

@@ -116,7 +116,7 @@ static void sim_spi_push_rx(sim_spi_bus_t *bus, const uint8_t pkt[ASI_SPI_PACKET
 }
 
 /* ==========================================================================
- * Virtual T6041 DockChannel (0x514B00000) + MTP ASC (0x514600000) MMIO Sim
+ * Virtual T6041 DockChannel (0x514B14000) + MTP ASC (0x514600000) MMIO Sim
  * ========================================================================== */
 
 #define SIM_FIFO_CAP 4096u
@@ -230,7 +230,7 @@ static uint32_t sim_mmio_read32(void *ctx, uint64_t addr)
     sim_t6041_hw_t *hw = (sim_t6041_hw_t *)ctx;
     uint64_t asc_mbox = ASI_T6041_MTP_ASC_BASE + ASI_T6041_MTP_ASC_MBOX_OFFSET;
 
-    /* DockChannel IRQ aperture @ 0x514B00000 */
+    /* DockChannel IRQ aperture @ 0x514B14000 (reg[1]) */
     if (addr == ASI_T6041_DC_MTP_IRQ_BASE + ASI_DC_IRQ_MASK) {
         return hw->irq_mask;
     }
@@ -238,7 +238,7 @@ static uint32_t sim_mmio_read32(void *ctx, uint64_t addr)
         return hw->irq_flag;
     }
 
-    /* DockChannel CFG aperture @ 0x514B14000 */
+    /* DockChannel CFG aperture @ 0x514B30000 (reg[2]) */
     if (addr == ASI_T6041_DC_MTP_CFG_BASE + ASI_DC_CFG_TX_THRESH) {
         return hw->tx_thresh;
     }
@@ -246,7 +246,7 @@ static uint32_t sim_mmio_read32(void *ctx, uint64_t addr)
         return hw->rx_thresh;
     }
 
-    /* DockChannel DATA aperture @ 0x514B30000 */
+    /* DockChannel DATA aperture @ 0x514B34000 (reg[3]) */
     if (addr == ASI_T6041_DC_MTP_DATA_BASE + ASI_DC_DATA_RX_COUNT) {
         return (uint32_t)hw->rx_used;
     }
@@ -539,7 +539,7 @@ static void test_spi_reassembly_and_vtable(void)
 }
 
 /* ==========================================================================
- * Test 3: DockChannel (0x514B00000) MMIO FIFO + RTKit MTP Bring-Up
+ * Test 3: DockChannel (0x514B14000) MMIO FIFO + RTKit MTP Bring-Up
  * ========================================================================== */
 
 static void test_dockchannel_mmio_and_rtkit(void)
@@ -556,10 +556,11 @@ static void test_dockchannel_mmio_and_rtkit(void)
     };
     asi_dockchannel_cfg_t cfg;
     asi_dockchannel_cfg_t6041_defaults(&cfg, &mmio);
-    CHECK(cfg.irq_base  == 0x514B00000ULL);
-    CHECK(cfg.cfg_base  == 0x514B14000ULL);
-    CHECK(cfg.data_base == 0x514B30000ULL);
-    CHECK(cfg.asc_base  == 0x514600000ULL);
+    CHECK(cfg.irq_base        == 0x514B14000ULL);
+    CHECK(cfg.cfg_base        == 0x514B30000ULL);
+    CHECK(cfg.data_base       == 0x514B34000ULL);
+    CHECK(cfg.asc_base        == 0x514600000ULL);
+    CHECK(cfg.asc_mbox_offset == 0x8000ULL);
 
     asi_dockchannel_mtp_t dc;
     asi_transport_t transport;
@@ -4296,6 +4297,160 @@ static void test_block2_globe_standalone_tap_chord_suppression_and_caps_led_regr
     asi_hid_kbd_notify_external_activity(NULL);
 }
 
+typedef struct {
+    uint64_t asc_base;
+    uint64_t mbox_offset;
+    uint32_t cpu_ctrl;
+    uint64_t a2i_msg0;
+    uint8_t  a2i_ep;
+    uint32_t a2i_count;
+} sim_param_asc_t;
+
+static uint32_t sim_param_asc_rd32(void *ctx, uint64_t addr)
+{
+    sim_param_asc_t *s = (sim_param_asc_t *)ctx;
+    uint64_t mbox = s->asc_base + s->mbox_offset;
+    if (addr == s->asc_base + ASI_ASC_CPU_CONTROL) {
+        return s->cpu_ctrl;
+    }
+    if (addr == mbox + ASI_ASC_MBOX_A2I_CONTROL) {
+        return (s->a2i_count == 0u) ? ASI_ASC_MBOX_CTRL_EMPTY : 0u;
+    }
+    if (addr == mbox + ASI_ASC_MBOX_I2A_CONTROL) {
+        return ASI_ASC_MBOX_CTRL_EMPTY;
+    }
+    return 0u;
+}
+
+static void sim_param_asc_wr32(void *ctx, uint64_t addr, uint32_t val)
+{
+    sim_param_asc_t *s = (sim_param_asc_t *)ctx;
+    if (addr == s->asc_base + ASI_ASC_CPU_CONTROL) {
+        s->cpu_ctrl = val;
+    }
+}
+
+static uint64_t sim_param_asc_rd64(void *ctx, uint64_t addr)
+{
+    (void)ctx;
+    (void)addr;
+    return 0ULL;
+}
+
+static void sim_param_asc_wr64(void *ctx, uint64_t addr, uint64_t val)
+{
+    sim_param_asc_t *s = (sim_param_asc_t *)ctx;
+    uint64_t mbox = s->asc_base + s->mbox_offset;
+    if (addr == mbox + ASI_ASC_MBOX_A2I_SEND0) {
+        s->a2i_msg0 = val;
+    } else if (addr == mbox + ASI_ASC_MBOX_A2I_SEND1) {
+        s->a2i_ep = (uint8_t)(val & 0xFFu);
+        s->a2i_count++;
+    }
+}
+
+static void test_m4_soc_board_profiles_bars_and_offsets(void)
+{
+    size_t count = 0u;
+    const asi_input_board_profile_t *tbl = asi_input_get_board_table(&count);
+    CHECK(tbl != NULL && count == 9u);
+
+    /* 1. T6041 (Mac16,5 / J616c) aligned to live IODT reg[1..3] (no off-by-one!) */
+    const asi_input_board_profile_t *p616c = asi_input_find_board_by_id("J616cAP");
+    CHECK(p616c != NULL);
+    CHECK(p616c->soc_id == ASI_INPUT_SOC_T6041);
+    CHECK(p616c->dc_irq_base  == 0x514B14000ULL);
+    CHECK(p616c->dc_cfg_base  == 0x514B30000ULL);
+    CHECK(p616c->dc_data_base == 0x514B34000ULL);
+    CHECK(p616c->asc_base     == 0x514600000ULL);
+    CHECK(p616c->asc_mbox_offset == 0x8000ULL);
+    CHECK(p616c->tp_width_hmm == 15600u && p616c->tp_height_hmm == 9600u);
+
+    /* T6041 14" (J614c / Mac16,6) */
+    const asi_input_board_profile_t *p614c =
+        asi_input_resolve_board_profile(NULL, "Mac16,6", NULL, 0u, 0u, 0ULL);
+    CHECK(p614c != NULL && p614c->soc_id == ASI_INPUT_SOC_T6041);
+    CHECK(strcmp(p614c->board_id, "j614c") == 0);
+    CHECK(p614c->tp_width_hmm == 13500u && p614c->tp_height_hmm == 8200u);
+
+    /* 2. T6040 (M4 Pro J614s / J616s) */
+    const asi_input_board_profile_t *p614s =
+        asi_input_resolve_board_profile("J614s", NULL, NULL, 0u, 0u, 0ULL);
+    const asi_input_board_profile_t *p616s =
+        asi_input_resolve_board_profile("J616", "Mac16,7", "T6040", 0u, 0u, 0ULL);
+    CHECK(p614s != NULL && p614s->soc_id == ASI_INPUT_SOC_T6040);
+    CHECK(p614s->dc_irq_base == 0x514B14000ULL && p614s->asc_mbox_offset == 0x8000ULL);
+    CHECK(p614s->tp_width_hmm == 13500u && p614s->tp_height_hmm == 8200u);
+    CHECK(p616s != NULL && p616s->soc_id == ASI_INPUT_SOC_T6040);
+    CHECK(strcmp(p616s->board_id, "j616s") == 0);
+    CHECK(p616s->tp_width_hmm == 15600u && p616s->tp_height_hmm == 9600u);
+
+    /* 3. T8132 (M4 Air J613/J713, J615/J715, M4 MBP 14" J604) — MMIO > 0x300000000 must NOT misclassify as 16" Mac16,5! */
+    const asi_input_board_profile_t *p613 =
+        asi_input_resolve_board_profile("J613", "Mac16,12", "T8132", 0x52u, 10u, 0x39EB14000ULL);
+    const asi_input_board_profile_t *p713 = asi_input_find_board_by_id("J713AP");
+    const asi_input_board_profile_t *p615 =
+        asi_input_resolve_board_profile("J615", "Mac16,13", "T8132", 0x52u, 10u, 0x39EB14000ULL);
+    const asi_input_board_profile_t *p604 =
+        asi_input_resolve_board_profile(NULL, "Mac16,1", NULL, 0u, 0u, 0x39EB14000ULL);
+    CHECK(p613 != NULL && p613 == p713 && p613->soc_id == ASI_INPUT_SOC_T8132);
+    CHECK(p613->asc_mbox_offset == 0x8000ULL);
+    CHECK(p613->tp_width_hmm == 11500u && p613->tp_height_hmm == 7600u);
+    CHECK(p615 != NULL && p615->soc_id == ASI_INPUT_SOC_T8132);
+    CHECK(p615->tp_width_hmm == 13000u && p615->tp_height_hmm == 8100u);
+    CHECK(p604 != NULL && p604->soc_id == ASI_INPUT_SOC_T8132);
+    CHECK(strcmp(p604->board_id, "j604") == 0);
+    CHECK(p604->tp_width_hmm == 13500u && p604->tp_height_hmm == 8200u);
+
+    /* 4. T8112 (M2 Air J413 / J415) */
+    const asi_input_board_profile_t *p413 =
+        asi_input_resolve_board_profile(NULL, NULL, NULL, 0u, 0u, 0x24EB14000ULL);
+    const asi_input_board_profile_t *p415 =
+        asi_input_resolve_board_profile("J415AP", NULL, NULL, 0u, 0u, 0x24EB14000ULL);
+    CHECK(p413 != NULL && p413->soc_id == ASI_INPUT_SOC_T8112);
+    CHECK(p413->dc_irq_base == 0x24EB14000ULL && p413->dc_data_base == 0x24EB34000ULL);
+    CHECK(p413->tp_width_hmm == 11500u && p413->tp_height_hmm == 7600u);
+    CHECK(p415 != NULL && p415->soc_id == ASI_INPUT_SOC_T8112);
+    CHECK(p415->tp_width_hmm == 13000u && p415->tp_height_hmm == 8100u);
+
+    /* 5. Trackpad dims & PTP descriptor generation from profile */
+    asi_trackpad_dims_t dims;
+    asi_trackpad_axes_t axes;
+    asi_trackpad_dims_from_profile(p604, &dims);
+    CHECK(dims.valid && dims.width_hundredths_mm == 13500u && dims.height_hundredths_mm == 8200u);
+    CHECK(asi_trackpad_axes_from_dims(&dims, &axes) == ASI_OK);
+    CHECK(axes.x.logical_min == -6300 && axes.x.logical_max == 6300);
+
+    /* 6. Parameterized asc_mbox_offset (non-default offset e.g. 0xC000 vs default 0x8000) */
+    sim_param_asc_t sim_asc;
+    memset(&sim_asc, 0, sizeof(sim_asc));
+    sim_asc.asc_base    = 0x39E600000ULL;
+    sim_asc.mbox_offset = 0xC000ULL;
+    asi_mmio_ops_t asc_mmio = {
+        .read32  = sim_param_asc_rd32,
+        .write32 = sim_param_asc_wr32,
+        .read64  = sim_param_asc_rd64,
+        .write64 = sim_param_asc_wr64,
+        .ctx     = &sim_asc
+    };
+    asi_dockchannel_cfg_t cfg;
+    asi_dockchannel_cfg_from_profile(&cfg, p613, &asc_mmio);
+    CHECK(cfg.asc_mbox_offset == 0x8000ULL);
+    cfg.irq_base        = 0x39EB14000ULL;
+    cfg.cfg_base        = 0x39EB30000ULL;
+    cfg.data_base       = 0x39EB34000ULL;
+    cfg.asc_base        = sim_asc.asc_base;
+    cfg.asc_mbox_offset = sim_asc.mbox_offset;
+
+    asi_dockchannel_mtp_t dc;
+    asi_transport_t tr;
+    CHECK(asi_dockchannel_mtp_transport_bind(&dc, &cfg, &tr) == ASI_OK);
+    CHECK(asi_rtkit_mtp_start(&dc) == ASI_OK);
+    CHECK((sim_asc.cpu_ctrl & ASI_ASC_CPU_CONTROL_START) != 0u);
+    CHECK(sim_asc.a2i_count == 1u);
+    CHECK(sim_asc.a2i_ep == ASI_RTKIT_EP_MGMT);
+}
+
 int main(void)
 {
     printf("=== AppleInput Multi-Transport Tier 1 Host Unit Tests ===\n");
@@ -4327,6 +4482,7 @@ int main(void)
     RUN_TEST(test_block2_fn_mode_mac_media_and_standard_hotkeys);
     RUN_TEST(test_block2_fn_esc_live_toggle_and_persistence_contract);
     RUN_TEST(test_block2_globe_standalone_tap_chord_suppression_and_caps_led_regression);
+    RUN_TEST(test_m4_soc_board_profiles_bars_and_offsets);
 
     printf("\nSummary: %d/%d test suites passed.\n",
            g_tests_run - g_tests_failed, g_tests_run);

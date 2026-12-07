@@ -8,7 +8,8 @@
  *   - T8112 (M2 Air):     atc-phy0 @ 0x383000000, atc-phy1 @ 0x503000000
  *   - T6020/T6021 (M2 P/M): atc-phy0..2 @ 0x383/0x503/0x683000000
  *   - T8132 (M4):         atc-phy0..1 @ 0x383/0x38B000000
- *   - T6040/T6041 (M4 P/M): atc-phy0..2 @ 0x383/0x38B/0x393000000
+ *   - T6040 (M4 Pro):     atc-phy0..2 @ 0x383/0x38B/0x393000000
+ *   - T6041 (M4 Max):     atc-phy0..3 @ 0x383/0x38B/0x393/0x39B000000
  *
  * Modes:
  *   - APPLE_ATC_MODE_OFF                : Disconnected / low-power clamp
@@ -59,6 +60,7 @@ extern "C" {
 #define APPLE_ATC_T6041_PHY0_BASE        0x383000000ULL
 #define APPLE_ATC_T6041_PHY1_BASE        0x38B000000ULL
 #define APPLE_ATC_T6041_PHY2_BASE        0x393000000ULL
+#define APPLE_ATC_T6041_PHY3_BASE        0x39B000000ULL
 
 /* Companion LPDPTX / Pipehandler physical bases (from IODT manifests) */
 #define APPLE_ATC_T8112_LPDPTX0_BASE     0x382A90000ULL
@@ -67,6 +69,7 @@ extern "C" {
 #define APPLE_ATC_T6041_LPDPTX0_BASE     0x382A90000ULL
 #define APPLE_ATC_T6041_LPDPTX1_BASE     0x38AA90000ULL
 #define APPLE_ATC_T6041_LPDPTX2_BASE     0x392A90000ULL
+#define APPLE_ATC_T6041_LPDPTX3_BASE     0x39AA90000ULL
 
 /* ==========================================================================
  * Apple ATC-PHY Hardware Register Map (within Core MMIO Aperture)

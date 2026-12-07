@@ -405,7 +405,75 @@ static const apple_ane_soc_profile_t g_apple_ane_profiles[] = {
     },
     {
         /*
-         * 6. Apple M4 Max (T6041 / Mac16,5) — H16 16-core ANE (38.0 TOPS, 42-bit PA)
+         * 6. Apple M4 Pro (T6040) — H16 16-core ANE (38.0 TOPS, 42-bit PA)
+         */
+        .soc_id            = APPLE_ANE_SOC_T6040,
+        .ane_gen           = APPLE_ANE_GEN_H16,
+        .soc_name          = "T6040",
+        .marketing_name    = "Apple M4 Pro (T6040, H16 16-core ANE)",
+        .acpi_hid          = "APN06040",
+        .adt_compatible    = "ane,t8020",
+        .dts_compatible    = "apple,t6040-ane",
+        .ane_type          = 0x00000110u,
+        .core_count        = 16u,
+        .peak_tops_x10     = 380u, /* 38.0 TOPS */
+        .sram_size_kib     = 65536u,
+        .pa_bits           = 42u,
+        .preloaded_fw      = true,
+        .live_adt_verified = false,
+        .cap_flags         = APPLE_ANE_CAP_FP16           |
+                             APPLE_ANE_CAP_INT8           |
+                             APPLE_ANE_CAP_BF16           |
+                             APPLE_ANE_CAP_DART_T8110     |
+                             APPLE_ANE_CAP_TRIPLE_DART    |
+                             APPLE_ANE_CAP_PRELOADED_FW   |
+                             APPLE_ANE_CAP_IDLE_D3_GATING |
+                             APPLE_ANE_CAP_UMA_COHERENT,
+        .engine_base       = 0x0484000000ULL,
+        .engine_raw_size   = 0x02000000u,
+        .engine_trim_size  = 0x01800000u,
+        .pmgr_base         = 0x0502280000ULL,
+        .pmgr_size         = 0x00018000u,
+        .pmgr_perf_base    = 0x05022A0000ULL,
+        .pmgr_perf_size    = 0x00004000u,
+        .aux_regs = {
+            { 0x05003C0000ULL, 0x00030000u }, /* reg[3] */
+            { 0x0212000000ULL, 0x00FF4000u }, /* reg[4] */
+            { 0x0522000000ULL, 0x02000000u }, /* reg[5] */
+            { 0x0508374000ULL, 0x00004000u }  /* reg[6] */
+        },
+        .ane_irq_aic       = 1054u,
+        .el2_remapped_spi  = APPLE_ANE_EL2_REMAPPED_SPI, /* 722 */
+        .dart = {
+            .name             = "dart-ane0",
+            .version          = APPLE_ANE_DART_T8110,
+            .dart_id          = 35u,
+            .llt_base         = 0x0485800000ULL,
+            .llt_size         = 0x0000C000u,
+            .brd_base         = 0x0485820000ULL,
+            .brd_size         = 0x0000C000u,
+            .bwr_base         = 0x0485840000ULL,
+            .bwr_size         = 0x0000C000u,
+            .dapf_base        = 0x0485810000ULL,
+            .dapf_size        = 0x00004000u,
+            .irq_aic          = 1055u,
+            .sid_count        = 16u,
+            .active_sid_count = 2u,
+            .active_sids      = { 0u, 11u, 0u, 0u }, /* mapper-ane0 @ 0, mapper-ane0-mpm @ 0xB */
+            .has_bypass_15    = true,
+            .requires_dapf    = true,
+            .vm_base          = 0x010000000000ULL,
+            .vm_size          = 0x0007FFFF0000ULL
+        },
+        .pmgr_count        = 2u,
+        .pmgr = {
+            { "ANE0_SYS", 0x193u, APPLE_ANE_BANK_PMGR, 0x05022804A8ULL, 0x04A8u, 0u },
+            { "ANE0_CPU", 0x1EDu, APPLE_ANE_BANK_PMGR, 0x050228C008ULL, 0xC008u, 0x193u }
+        }
+    },
+    {
+        /*
+         * 7. Apple M4 Max (T6041 / Mac16,5) — H16 16-core ANE (38.0 TOPS, 42-bit PA)
          * 100% Ground-Truth Live IODT Verified (`/Volumes/w11-dev/cache/mac16_5_iodt_raw.txt`)
          *
          * Live IODT `ane0@84000000`:
@@ -454,6 +522,12 @@ static const apple_ane_soc_profile_t g_apple_ane_profiles[] = {
         .pmgr_size         = 0x00018000u,
         .pmgr_perf_base    = 0x05022A0000ULL,
         .pmgr_perf_size    = 0x00004000u,
+        .aux_regs = {
+            { 0x05003C0000ULL, 0x00030000u }, /* reg[3] */
+            { 0x0212000000ULL, 0x00FF4000u }, /* reg[4] */
+            { 0x0522000000ULL, 0x02000000u }, /* reg[5] */
+            { 0x0508374000ULL, 0x00004000u }  /* reg[6] */
+        },
         .ane_irq_aic       = 1054u,
         .el2_remapped_spi  = APPLE_ANE_EL2_REMAPPED_SPI, /* 722 */
         .dart = {
@@ -566,6 +640,13 @@ bool apple_ane_soc_match_bar(const apple_ane_soc_profile_t *prof,
     if (prof->dart.dapf_base != 0ULL && phys_base == prof->dart.dapf_base && length >= 0x4000u) {
         *bank_out = APPLE_ANE_BANK_DAPF_LLT;
         return true;
+    }
+    for (uint32_t i = 0u; i < APPLE_ANE_MAX_AUX_REGS; ++i) {
+        if (prof->aux_regs[i].base != 0ULL && prof->aux_regs[i].size != 0u &&
+            phys_base == prof->aux_regs[i].base && length >= 0x4000u) {
+            *bank_out = APPLE_ANE_BANK_AUX0 + i;
+            return true;
+        }
     }
 
     /* Foreign BAR (e.g. COM0 UART0 @ 0x235200000) -> strictly reject */

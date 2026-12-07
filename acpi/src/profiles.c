@@ -3,6 +3,8 @@
  * profiles.c — Built-in Apple Silicon SoC topology profiles:
  *   - t6041-16c  : Apple M4 Max 16-core (4E + 6P + 6P), 42-bit vGIC, ECAM 0x1CB0000000
  *   - t6041-14c  : Apple M4 Max 14-core (4E + 5P + 5P), 42-bit vGIC, ECAM 0x1CB0000000
+ *   - t6040-14c  : Apple M4 Pro 14-core (4E + 5P + 5P), 42-bit vGIC, ECAM 0x1CB0000000
+ *   - t6040-12c  : Apple M4 Pro 12-core (4E + 4P + 4P), 42-bit vGIC, ECAM 0x1CB0000000
  *   - t8132-10c  : Apple M4     10-core (6E + 4P),      42-bit vGIC, ECAM 0x1CB0000000
  *   - t8112-8c   : Apple M2      8-core (4E + 4P),      36-bit vGIC, ECAM 0x690000000
  *   - t6021-12c  : Apple M2 Max 12-core (4E + 4P + 4P), 42-bit vGIC, ECAM 0x580000000
@@ -22,6 +24,8 @@
 #define CPPC_T6021_P { .highest_perf = 3504u, .nominal_perf = 2424u, .lowest_nonlinear_perf = 1452u, .lowest_perf = 702u, .nominal_freq_mhz = 2424u, .lowest_freq_mhz = 702u }
 #define CPPC_T8132_E { .highest_perf = 2890u, .nominal_perf = 2890u, .lowest_nonlinear_perf = 1320u, .lowest_perf = 700u, .nominal_freq_mhz = 2890u, .lowest_freq_mhz = 700u }
 #define CPPC_T8132_P { .highest_perf = 4408u, .nominal_perf = 2890u, .lowest_nonlinear_perf = 1668u, .lowest_perf = 700u, .nominal_freq_mhz = 2890u, .lowest_freq_mhz = 700u }
+#define CPPC_T6040_E { .highest_perf = 2890u, .nominal_perf = 2890u, .lowest_nonlinear_perf = 1320u, .lowest_perf = 700u, .nominal_freq_mhz = 2890u, .lowest_freq_mhz = 700u }
+#define CPPC_T6040_P { .highest_perf = 4512u, .nominal_perf = 2890u, .lowest_nonlinear_perf = 1668u, .lowest_perf = 700u, .nominal_freq_mhz = 2890u, .lowest_freq_mhz = 700u }
 #define CPPC_T6041_E { .highest_perf = 2890u, .nominal_perf = 2890u, .lowest_nonlinear_perf = 1320u, .lowest_perf = 700u, .nominal_freq_mhz = 2890u, .lowest_freq_mhz = 700u }
 #define CPPC_T6041_P { .highest_perf = 4512u, .nominal_perf = 2890u, .lowest_nonlinear_perf = 1668u, .lowest_perf = 700u, .nominal_freq_mhz = 2890u, .lowest_freq_mhz = 700u }
 
@@ -173,15 +177,17 @@
           .mmio3_base = 0x409600000ULL, .mmio3_size = 0x88000ULL,                   \
           .mmio4_base = 0x40DC50000ULL, .mmio4_size = 0xC000ULL,                    \
           .irq = ASI_GIC_PLAT_ANS0_SPI, .cca = 1u, .enabled = 0u },                 \
-        /* AGX G16X GPU: unified sgx aperture (encloses sgx_aux +0xD00000 & gfx-asc +0x2600000) */ \
+        /* AGX G16X GPU: unified sgx aperture (encloses sgx_aux +0xD00000 & gfx-asc +0x2600000), SPI 714 */ \
         { .name = "AGX0", .hid = "APG06041", .cid = "APPL0002", .uid = 0,           \
           .mmio_base  = 0x288000000ULL, .mmio_size  = 0x3758000ULL,                 \
-          .irq = 0u, .awfl_mask = ASI_ACPI_AWFL_AGX, .cca = 1u, .enabled = 0u },    \
-        /* Audio: admac-base-ns + admac-leap-ns (ACPI 8-char _HID + generic _CID) */ \
+          .irq = ASI_GIC_PLAT_AGX0_SPI, .awfl_mask = ASI_ACPI_AWFL_AGX,             \
+          .cca = 1u, .enabled = 0u },                                               \
+        /* Audio: admac-base-ns (IRQ 754) + admac-leap-ns (IRQ 757) */              \
         { .name = "AUD0", .hid = "APA06041", .cid = "APPL0005", .uid = 0,           \
           .mmio_base  = 0x513800000ULL, .mmio_size  = 0x34000ULL,                   \
           .mmio2_base = 0x513300000ULL, .mmio2_size = 0x34000ULL,                   \
-          .irq = 754u, .awfl_mask = ASI_ACPI_AWFL_AUDIO, .cca = 1u, .enabled = 0u }, \
+          .irq = 754u, .irq2 = 757u, .awfl_mask = ASI_ACPI_AWFL_AUDIO,              \
+          .cca = 1u, .enabled = 0u },                                               \
         /* Power PEP DVFS clusters: E + P0 + P1 */                                  \
         { .name = "PEP0", .hid = "APPL0006", .cid = NULL, .uid = 0,                 \
           .mmio_base  = 0x210E00000ULL, .mmio_size  = 0x40000ULL,                   \
@@ -253,6 +259,66 @@ static const asi_soc_topology profiles[] = {
         .stubs           = T6041_STUBS,
         .tpm             = TPM_CRB_DEFAULT,
         .el2_sensor      = EL2_SENSOR_DEFAULT,
+        /* Opt-in Hardware Media Engine (MED0: AVD0 + DART-AVD0 + AVE0 + DART-AVE0 + AJP0/1 + DARTs).
+         * Live Mac16,5 IODT verified (avd0@80000000, ave0@83100000, jpeg0/1@87000000/87060000).
+         * AVD0 split around dart-avd0 (0x281020000+0xC000) and AJP0/1 trimmed before dart-jpeg0/1
+         * for zero MMIO overlap. SPIs 719..721 avoid MSI [512..703] and reserved GFX-ASC SPI 718. */
+        .media           = {
+            .present   = 1u,
+            .enabled   = 0u,
+            .cca       = 1u,
+            .name      = "MED0",
+            .hid       = "APM06041",
+            .cid       = "APPL000E",
+            .uid       = 0u,
+            .awfl_mask = ASI_ACPI_AWFL_MEDIA,
+            .nbars     = 12u,
+            .bars      = {
+                { 0x280000000ULL, 0x01020000ULL }, /* [0]  AVD0 low aperture [0x280000000..0x28101FFFF] */
+                { 0x281020000ULL, 0x0000C000ULL }, /* [1]  DART-AVD0 (dart,t8110, dart-id 0x24) */
+                { 0x28102C000ULL, 0x003D8000ULL }, /* [2]  AVD0 high aperture (PIODMA/CM3/SRAM/MBOX/CTRL) */
+                { 0x283100000ULL, 0x0045C000ULL }, /* [3]  AVE0 core registers (ave0 reg[0]) */
+                { 0x283800000ULL, 0x00800000ULL }, /* [4]  AVE0 SRAM / FW window (ave0 reg[1]) */
+                { 0x283050000ULL, 0x00004000ULL }, /* [5]  AVE0 ASC/AKF mailbox (ave0 reg[2]) */
+                { 0x2830A0000ULL, 0x0000C000ULL }, /* [6]  DART-AVE0 (dart-ave0 reg[0], dart-id 19) */
+                { 0x283080000ULL, 0x0000C000ULL }, /* [7]  DART-AVE0 CPUDART (dart-ave0 reg[1]) */
+                { 0x487000000ULL, 0x00020000ULL }, /* [8]  AJP0 (jpeg0 reg[0] trimmed before dart-jpeg0) */
+                { 0x487020000ULL, 0x0000C000ULL }, /* [9]  DART-AJP0 (dart-jpeg0 reg[0], dart-id 0x21) */
+                { 0x487060000ULL, 0x00020000ULL }, /* [10] AJP1 (jpeg1 reg[0] trimmed before dart-jpeg1) */
+                { 0x487080000ULL, 0x0000C000ULL }, /* [11] DART-AJP1 (dart-jpeg1 reg[0], dart-id 0x22) */
+            },
+            .nirqs     = 3u,
+            .irqs      = {
+                ASI_GIC_PLAT_AVD0_SPI, /* 719 */
+                ASI_GIC_PLAT_AVE0_SPI, /* 720 */
+                ASI_GIC_PLAT_AJP0_SPI, /* 721 */
+            },
+        },
+        /* Opt-in Apple Neural Engine (ANE0: ane0@84000000 + dart-ane0@85800000, live Mac16,5 IODT).
+         * ane0 reg[0] trimmed to 0x1800000 before dart-ane0; omits shared PMGR0 perf 0x5022A0000
+         * owned by CAM0 BAR2 so zero cross-device MMIO overlap occurs. AIC3 1054 -> SPI 722. */
+        .ane             = {
+            .present   = 1u,
+            .enabled   = 0u,
+            .cca       = 1u,
+            .name      = "ANE0",
+            .hid       = "APN06041",
+            .cid       = "APPL8900",
+            .uid       = 0u,
+            .awfl_mask = ASI_ACPI_AWFL_ANE,
+            .nbars     = 5u,
+            .bars      = {
+                { 0x484000000ULL, 0x01800000ULL }, /* [0] ane0 reg[0] trimmed before dart-ane0 */
+                { 0x485800000ULL, 0x0000C000ULL }, /* [1] dart-ane0 reg[0] (DARTLLT) */
+                { 0x485820000ULL, 0x0000C000ULL }, /* [2] dart-ane0 reg[1] (DARTBRD) */
+                { 0x485840000ULL, 0x0000C000ULL }, /* [3] dart-ane0 reg[2] (DARTBWR) */
+                { 0x485810000ULL, 0x00004000ULL }, /* [4] dart-ane0 reg[3] (DAPFLLT) */
+            },
+            .nirqs     = 1u,
+            .irqs      = {
+                ASI_GIC_PLAT_ANE0_SPI, /* 722 (remapped from AIC3 1054) */
+            },
+        },
     },
 
     /* 2. M4 Max (T6041) 14-core binned SKU: 4E + 5P + 5P */
@@ -290,9 +356,352 @@ static const asi_soc_topology profiles[] = {
         .stubs           = T6041_STUBS,
         .tpm             = TPM_CRB_DEFAULT,
         .el2_sensor      = EL2_SENSOR_DEFAULT,
+        .media           = {
+            .present   = 1u,
+            .enabled   = 0u,
+            .cca       = 1u,
+            .name      = "MED0",
+            .hid       = "APM06041",
+            .cid       = "APPL000E",
+            .uid       = 0u,
+            .awfl_mask = ASI_ACPI_AWFL_MEDIA,
+            .nbars     = 12u,
+            .bars      = {
+                { 0x280000000ULL, 0x01020000ULL },
+                { 0x281020000ULL, 0x0000C000ULL },
+                { 0x28102C000ULL, 0x003D8000ULL },
+                { 0x283100000ULL, 0x0045C000ULL },
+                { 0x283800000ULL, 0x00800000ULL },
+                { 0x283050000ULL, 0x00004000ULL },
+                { 0x2830A0000ULL, 0x0000C000ULL },
+                { 0x283080000ULL, 0x0000C000ULL },
+                { 0x487000000ULL, 0x00020000ULL },
+                { 0x487020000ULL, 0x0000C000ULL },
+                { 0x487060000ULL, 0x00020000ULL },
+                { 0x487080000ULL, 0x0000C000ULL },
+            },
+            .nirqs     = 3u,
+            .irqs      = {
+                ASI_GIC_PLAT_AVD0_SPI,
+                ASI_GIC_PLAT_AVE0_SPI,
+                ASI_GIC_PLAT_AJP0_SPI,
+            },
+        },
+        .ane             = {
+            .present   = 1u,
+            .enabled   = 0u,
+            .cca       = 1u,
+            .name      = "ANE0",
+            .hid       = "APN06041",
+            .cid       = "APPL8900",
+            .uid       = 0u,
+            .awfl_mask = ASI_ACPI_AWFL_ANE,
+            .nbars     = 5u,
+            .bars      = {
+                { 0x484000000ULL, 0x01800000ULL },
+                { 0x485800000ULL, 0x0000C000ULL },
+                { 0x485820000ULL, 0x0000C000ULL },
+                { 0x485840000ULL, 0x0000C000ULL },
+                { 0x485810000ULL, 0x00004000ULL },
+            },
+            .nirqs     = 1u,
+            .irqs      = {
+                ASI_GIC_PLAT_ANE0_SPI,
+            },
+        },
     },
 
-    /* 3. M4 (T8132, Mac16,3 J624) 10-core: 6E + 4P */
+    /* 3. M4 Pro (T6040 / Brava Chop) 14-core full die: 4E + 5P + 5P */
+    {
+        .name            = "t6040-14c",
+        .soc_name        = "Apple M4 Pro (T6040, 14-core 4E+5P+5P)",
+        .oem             = OEM_APPLE('T', '6', '0', '4', '0', '1', '4', 'C', 0x6040u),
+        .vaddr_bits      = 42u,
+        .gicd_override   = 0ULL,
+        .gicr_override   = 0ULL,
+        .gicr_stride     = ASI_GICR_STRIDE_DEFAULT,
+        .vgic_maint_gsiv = 25u,
+        .gicd_first      = 1u,
+        .msi_doorbell    = 0xFFFFF000ULL,
+        .msi_flags       = ASI_GIC_MSI_FLAG_OVERRIDE,
+        .msi_spi_base    = ASI_GIC_MSI_SPI_BASE,
+        .msi_spi_count   = ASI_GIC_MSI_SPI_COUNT,
+        .nclusters       = 3u,
+        .clusters        = {
+            { .cluster_id = 0, .efficiency = 0, .ncores = 4, .mpidr_base = 0x00000ULL,
+              .l1i = CACHE_E_L1I, .l1d = CACHE_E_L1D, .l2 = CACHE_E_L2, .cppc = CPPC_T6040_E },
+            { .cluster_id = 1, .efficiency = 1, .ncores = 5, .mpidr_base = 0x10100ULL,
+              .l1i = CACHE_P_L1I, .l1d = CACHE_P_L1D, .l2 = CACHE_P_L2_16, .cppc = CPPC_T6040_P },
+            { .cluster_id = 2, .efficiency = 1, .ncores = 5, .mpidr_base = 0x10200ULL,
+              .l1i = CACHE_P_L1I, .l1d = CACHE_P_L1D, .l2 = CACHE_P_L2_16, .cppc = CPPC_T6040_P },
+        },
+        .boot_cpu_index  = 0u,
+        .gtdt            = GTDT_ARM_STANDARD,
+        .fadt            = FADT_PSCI_SMC_MOBILE,
+        .npcie           = 1u,
+        .pcie            = { T6041_PCIE0 },
+        .has_uart        = 1u,
+        .uart            = T6041_UART,
+        .nstubs          = 12u,
+        .stubs           = {
+            { .name = "XHC1", .hid = "PNP0D10", .cid = NULL, .uid = 1,
+              .mmio_base = 0x38A280000ULL, .mmio_size = 0x10000ULL,
+              .irq = ASI_GIC_PLAT_XHCI1_SPI, .cca = 1u, .enabled = 1u },
+            { .name = "XHC2", .hid = "PNP0D10", .cid = NULL, .uid = 2,
+              .mmio_base = 0x392280000ULL, .mmio_size = 0x10000ULL,
+              .irq = ASI_GIC_PLAT_XHCI2_SPI, .cca = 1u, .enabled = 0u },
+            { .name = "AINP", .hid = "APPL0004", .cid = NULL, .uid = 0,
+              .mmio_base  = 0x514B14000ULL, .mmio_size  = 0x4000ULL,
+              .mmio2_base = 0x514B30000ULL, .mmio2_size = 0x4000ULL,
+              .mmio3_base = 0x514B34000ULL, .mmio3_size = 0x4000ULL,
+              .mmio4_base = 0x514600000ULL, .mmio4_size = 0x88000ULL,
+              .irq = 776u, .cca = 1u, .enabled = 0u },
+            { .name = "ANS0", .hid = "APPL6040", .cid = "APPL0003", .uid = 0,
+              .mmio_base  = 0x44DCC0000ULL, .mmio_size  = 0x10000ULL,
+              .mmio2_base = 0x40DCC0000ULL, .mmio2_size = 0x60010ULL,
+              .mmio3_base = 0x409600000ULL, .mmio3_size = 0x88000ULL,
+              .mmio4_base = 0x40DC50000ULL, .mmio4_size = 0xC000ULL,
+              .irq = ASI_GIC_PLAT_ANS0_SPI, .cca = 1u, .enabled = 0u },
+            { .name = "AGX0", .hid = "APG06040", .cid = "APPL0002", .uid = 0,
+              .mmio_base  = 0x288000000ULL, .mmio_size  = 0x3758000ULL,
+              .irq = ASI_GIC_PLAT_AGX0_SPI, .awfl_mask = ASI_ACPI_AWFL_AGX,
+              .cca = 1u, .enabled = 0u },
+            { .name = "AUD0", .hid = "APA06040", .cid = "APPL0005", .uid = 0,
+              .mmio_base  = 0x513800000ULL, .mmio_size  = 0x34000ULL,
+              .mmio2_base = 0x513300000ULL, .mmio2_size = 0x34000ULL,
+              .irq = 754u, .irq2 = 757u, .awfl_mask = ASI_ACPI_AWFL_AUDIO,
+              .cca = 1u, .enabled = 0u },
+            { .name = "PEP0", .hid = "APPL0006", .cid = NULL, .uid = 0,
+              .mmio_base  = 0x210E00000ULL, .mmio_size  = 0x40000ULL,
+              .mmio2_base = 0x211E00000ULL, .mmio2_size = 0x40000ULL,
+              .mmio3_base = 0x212E00000ULL, .mmio3_size = 0x40000ULL,
+              .irq = 0u, .awfl_mask = ASI_ACPI_AWFL_POWER, .cca = 1u, .enabled = 0u },
+            { .name = "SMC0", .hid = "APPL0007", .cid = NULL, .uid = 0,
+              .mmio_base = 0x50C600000ULL, .mmio_size = 0x88000ULL,
+              .irq = 999u, .awfl_mask = ASI_ACPI_AWFL_POWER, .cca = 1u, .enabled = 0u },
+            { .name = "UCM0", .hid = "APPL0008", .cid = NULL, .uid = 0,
+              .mmio_base = 0ULL, .mmio_size = 0ULL,
+              .irq = 0u, .awfl_mask = ASI_ACPI_AWFL_POWER, .cca = 1u, .enabled = 0u },
+            { .name = "CAM0", .hid = "APC06040", .cid = "APPL000B", .uid = 0,
+              .mmio_base  = 0x580000000ULL, .mmio_size  = 0x3FF0000ULL,
+              .mmio2_base = 0x502280000ULL, .mmio2_size = 0x402CULL,
+              .mmio3_base = 0x5022A0000ULL, .mmio3_size = 0x4000ULL,
+              .irq = ASI_GIC_PLAT_CAM0_SPI, .awfl_mask = ASI_ACPI_AWFL_CAMERA,
+              .cca = 1u, .enabled = 0u },
+            { .name = "ATC0", .hid = "APPL000C", .cid = NULL, .uid = 0,
+              .mmio_base  = 0x382A90000ULL, .mmio_size  = 0x4000ULL,
+              .mmio2_base = 0x382800000ULL, .mmio2_size = 0x4000ULL,
+              .mmio3_base = 0x38324C000ULL, .mmio3_size = 0x4000ULL,
+              .irq = 0u, .cca = 1u, .enabled = 0u },
+            { .name = "ATC1", .hid = "APPL000C", .cid = NULL, .uid = 1,
+              .mmio_base  = 0x38AA90000ULL, .mmio_size  = 0x4000ULL,
+              .mmio2_base = 0x38A800000ULL, .mmio2_size = 0x4000ULL,
+              .mmio3_base = 0x38B24C000ULL, .mmio3_size = 0x4000ULL,
+              .irq = 0u, .awfl_mask = ASI_ACPI_AWFL_EXT_DP, .cca = 1u, .enabled = 0u },
+        },
+        .tpm             = TPM_CRB_DEFAULT,
+        .el2_sensor      = EL2_SENSOR_DEFAULT,
+        .media           = {
+            .present   = 1u,
+            .enabled   = 0u,
+            .cca       = 1u,
+            .name      = "MED0",
+            .hid       = "APM06040",
+            .cid       = "APPL000E",
+            .uid       = 0u,
+            .awfl_mask = ASI_ACPI_AWFL_MEDIA,
+            .nbars     = 12u,
+            .bars      = {
+                { 0x280000000ULL, 0x01020000ULL },
+                { 0x281020000ULL, 0x0000C000ULL },
+                { 0x28102C000ULL, 0x003D8000ULL },
+                { 0x283100000ULL, 0x0045C000ULL },
+                { 0x283800000ULL, 0x00800000ULL },
+                { 0x283050000ULL, 0x00004000ULL },
+                { 0x2830A0000ULL, 0x0000C000ULL },
+                { 0x283080000ULL, 0x0000C000ULL },
+                { 0x487000000ULL, 0x00020000ULL },
+                { 0x487020000ULL, 0x0000C000ULL },
+                { 0x487060000ULL, 0x00020000ULL },
+                { 0x487080000ULL, 0x0000C000ULL },
+            },
+            .nirqs     = 3u,
+            .irqs      = {
+                ASI_GIC_PLAT_AVD0_SPI,
+                ASI_GIC_PLAT_AVE0_SPI,
+                ASI_GIC_PLAT_AJP0_SPI,
+            },
+        },
+        .ane             = {
+            .present   = 1u,
+            .enabled   = 0u,
+            .cca       = 1u,
+            .name      = "ANE0",
+            .hid       = "APN06040",
+            .cid       = "APPL8900",
+            .uid       = 0u,
+            .awfl_mask = ASI_ACPI_AWFL_ANE,
+            .nbars     = 5u,
+            .bars      = {
+                { 0x484000000ULL, 0x01800000ULL },
+                { 0x485800000ULL, 0x0000C000ULL },
+                { 0x485820000ULL, 0x0000C000ULL },
+                { 0x485840000ULL, 0x0000C000ULL },
+                { 0x485810000ULL, 0x00004000ULL },
+            },
+            .nirqs     = 1u,
+            .irqs      = {
+                ASI_GIC_PLAT_ANE0_SPI,
+            },
+        },
+    },
+
+    /* 4. M4 Pro (T6040 / Brava Chop) 12-core binned SKU: 4E + 4P + 4P */
+    {
+        .name            = "t6040-12c",
+        .soc_name        = "Apple M4 Pro (T6040, 12-core 4E+4P+4P)",
+        .oem             = OEM_APPLE('T', '6', '0', '4', '0', '1', '2', 'C', 0x6040u),
+        .vaddr_bits      = 42u,
+        .gicd_override   = 0ULL,
+        .gicr_override   = 0ULL,
+        .gicr_stride     = ASI_GICR_STRIDE_DEFAULT,
+        .vgic_maint_gsiv = 25u,
+        .gicd_first      = 1u,
+        .msi_doorbell    = 0xFFFFF000ULL,
+        .msi_flags       = ASI_GIC_MSI_FLAG_OVERRIDE,
+        .msi_spi_base    = ASI_GIC_MSI_SPI_BASE,
+        .msi_spi_count   = ASI_GIC_MSI_SPI_COUNT,
+        .nclusters       = 3u,
+        .clusters        = {
+            { .cluster_id = 0, .efficiency = 0, .ncores = 4, .mpidr_base = 0x00000ULL,
+              .l1i = CACHE_E_L1I, .l1d = CACHE_E_L1D, .l2 = CACHE_E_L2, .cppc = CPPC_T6040_E },
+            { .cluster_id = 1, .efficiency = 1, .ncores = 4, .mpidr_base = 0x10100ULL,
+              .l1i = CACHE_P_L1I, .l1d = CACHE_P_L1D, .l2 = CACHE_P_L2_16, .cppc = CPPC_T6040_P },
+            { .cluster_id = 2, .efficiency = 1, .ncores = 4, .mpidr_base = 0x10200ULL,
+              .l1i = CACHE_P_L1I, .l1d = CACHE_P_L1D, .l2 = CACHE_P_L2_16, .cppc = CPPC_T6040_P },
+        },
+        .boot_cpu_index  = 0u,
+        .gtdt            = GTDT_ARM_STANDARD,
+        .fadt            = FADT_PSCI_SMC_MOBILE,
+        .npcie           = 1u,
+        .pcie            = { T6041_PCIE0 },
+        .has_uart        = 1u,
+        .uart            = T6041_UART,
+        .nstubs          = 12u,
+        .stubs           = {
+            { .name = "XHC1", .hid = "PNP0D10", .cid = NULL, .uid = 1,
+              .mmio_base = 0x38A280000ULL, .mmio_size = 0x10000ULL,
+              .irq = ASI_GIC_PLAT_XHCI1_SPI, .cca = 1u, .enabled = 1u },
+            { .name = "XHC2", .hid = "PNP0D10", .cid = NULL, .uid = 2,
+              .mmio_base = 0x392280000ULL, .mmio_size = 0x10000ULL,
+              .irq = ASI_GIC_PLAT_XHCI2_SPI, .cca = 1u, .enabled = 0u },
+            { .name = "AINP", .hid = "APPL0004", .cid = NULL, .uid = 0,
+              .mmio_base  = 0x514B14000ULL, .mmio_size  = 0x4000ULL,
+              .mmio2_base = 0x514B30000ULL, .mmio2_size = 0x4000ULL,
+              .mmio3_base = 0x514B34000ULL, .mmio3_size = 0x4000ULL,
+              .mmio4_base = 0x514600000ULL, .mmio4_size = 0x88000ULL,
+              .irq = 776u, .cca = 1u, .enabled = 0u },
+            { .name = "ANS0", .hid = "APPL6040", .cid = "APPL0003", .uid = 0,
+              .mmio_base  = 0x44DCC0000ULL, .mmio_size  = 0x10000ULL,
+              .mmio2_base = 0x40DCC0000ULL, .mmio2_size = 0x60010ULL,
+              .mmio3_base = 0x409600000ULL, .mmio3_size = 0x88000ULL,
+              .mmio4_base = 0x40DC50000ULL, .mmio4_size = 0xC000ULL,
+              .irq = ASI_GIC_PLAT_ANS0_SPI, .cca = 1u, .enabled = 0u },
+            { .name = "AGX0", .hid = "APG06040", .cid = "APPL0002", .uid = 0,
+              .mmio_base  = 0x288000000ULL, .mmio_size  = 0x3758000ULL,
+              .irq = ASI_GIC_PLAT_AGX0_SPI, .awfl_mask = ASI_ACPI_AWFL_AGX,
+              .cca = 1u, .enabled = 0u },
+            { .name = "AUD0", .hid = "APA06040", .cid = "APPL0005", .uid = 0,
+              .mmio_base  = 0x513800000ULL, .mmio_size  = 0x34000ULL,
+              .mmio2_base = 0x513300000ULL, .mmio2_size = 0x34000ULL,
+              .irq = 754u, .irq2 = 757u, .awfl_mask = ASI_ACPI_AWFL_AUDIO,
+              .cca = 1u, .enabled = 0u },
+            { .name = "PEP0", .hid = "APPL0006", .cid = NULL, .uid = 0,
+              .mmio_base  = 0x210E00000ULL, .mmio_size  = 0x40000ULL,
+              .mmio2_base = 0x211E00000ULL, .mmio2_size = 0x40000ULL,
+              .mmio3_base = 0x212E00000ULL, .mmio3_size = 0x40000ULL,
+              .irq = 0u, .awfl_mask = ASI_ACPI_AWFL_POWER, .cca = 1u, .enabled = 0u },
+            { .name = "SMC0", .hid = "APPL0007", .cid = NULL, .uid = 0,
+              .mmio_base = 0x50C600000ULL, .mmio_size = 0x88000ULL,
+              .irq = 999u, .awfl_mask = ASI_ACPI_AWFL_POWER, .cca = 1u, .enabled = 0u },
+            { .name = "UCM0", .hid = "APPL0008", .cid = NULL, .uid = 0,
+              .mmio_base = 0ULL, .mmio_size = 0ULL,
+              .irq = 0u, .awfl_mask = ASI_ACPI_AWFL_POWER, .cca = 1u, .enabled = 0u },
+            { .name = "CAM0", .hid = "APC06040", .cid = "APPL000B", .uid = 0,
+              .mmio_base  = 0x580000000ULL, .mmio_size  = 0x3FF0000ULL,
+              .mmio2_base = 0x502280000ULL, .mmio2_size = 0x402CULL,
+              .mmio3_base = 0x5022A0000ULL, .mmio3_size = 0x4000ULL,
+              .irq = ASI_GIC_PLAT_CAM0_SPI, .awfl_mask = ASI_ACPI_AWFL_CAMERA,
+              .cca = 1u, .enabled = 0u },
+            { .name = "ATC0", .hid = "APPL000C", .cid = NULL, .uid = 0,
+              .mmio_base  = 0x382A90000ULL, .mmio_size  = 0x4000ULL,
+              .mmio2_base = 0x382800000ULL, .mmio2_size = 0x4000ULL,
+              .mmio3_base = 0x38324C000ULL, .mmio3_size = 0x4000ULL,
+              .irq = 0u, .cca = 1u, .enabled = 0u },
+            { .name = "ATC1", .hid = "APPL000C", .cid = NULL, .uid = 1,
+              .mmio_base  = 0x38AA90000ULL, .mmio_size  = 0x4000ULL,
+              .mmio2_base = 0x38A800000ULL, .mmio2_size = 0x4000ULL,
+              .mmio3_base = 0x38B24C000ULL, .mmio3_size = 0x4000ULL,
+              .irq = 0u, .awfl_mask = ASI_ACPI_AWFL_EXT_DP, .cca = 1u, .enabled = 0u },
+        },
+        .tpm             = TPM_CRB_DEFAULT,
+        .el2_sensor      = EL2_SENSOR_DEFAULT,
+        .media           = {
+            .present   = 1u,
+            .enabled   = 0u,
+            .cca       = 1u,
+            .name      = "MED0",
+            .hid       = "APM06040",
+            .cid       = "APPL000E",
+            .uid       = 0u,
+            .awfl_mask = ASI_ACPI_AWFL_MEDIA,
+            .nbars     = 12u,
+            .bars      = {
+                { 0x280000000ULL, 0x01020000ULL },
+                { 0x281020000ULL, 0x0000C000ULL },
+                { 0x28102C000ULL, 0x003D8000ULL },
+                { 0x283100000ULL, 0x0045C000ULL },
+                { 0x283800000ULL, 0x00800000ULL },
+                { 0x283050000ULL, 0x00004000ULL },
+                { 0x2830A0000ULL, 0x0000C000ULL },
+                { 0x283080000ULL, 0x0000C000ULL },
+                { 0x487000000ULL, 0x00020000ULL },
+                { 0x487020000ULL, 0x0000C000ULL },
+                { 0x487060000ULL, 0x00020000ULL },
+                { 0x487080000ULL, 0x0000C000ULL },
+            },
+            .nirqs     = 3u,
+            .irqs      = {
+                ASI_GIC_PLAT_AVD0_SPI,
+                ASI_GIC_PLAT_AVE0_SPI,
+                ASI_GIC_PLAT_AJP0_SPI,
+            },
+        },
+        .ane             = {
+            .present   = 1u,
+            .enabled   = 0u,
+            .cca       = 1u,
+            .name      = "ANE0",
+            .hid       = "APN06040",
+            .cid       = "APPL8900",
+            .uid       = 0u,
+            .awfl_mask = ASI_ACPI_AWFL_ANE,
+            .nbars     = 5u,
+            .bars      = {
+                { 0x484000000ULL, 0x01800000ULL },
+                { 0x485800000ULL, 0x0000C000ULL },
+                { 0x485820000ULL, 0x0000C000ULL },
+                { 0x485840000ULL, 0x0000C000ULL },
+                { 0x485810000ULL, 0x00004000ULL },
+            },
+            .nirqs     = 1u,
+            .irqs      = {
+                ASI_GIC_PLAT_ANE0_SPI,
+            },
+        },
+    },
+
+    /* 5. M4 (T8132 / Donan) 10-core: 6E + 4P — full device parity with T8112 & T604x */
     {
         .name            = "t8132-10c",
         .soc_name        = "Apple M4 (T8132, 10-core 6E+4P)",
@@ -304,9 +713,9 @@ static const asi_soc_topology profiles[] = {
         .vgic_maint_gsiv = 25u,
         .gicd_first      = 1u,
         .msi_doorbell    = 0xFFFFF000ULL,
-        .msi_flags       = 0u, /* Matches SiliconCamp Mac16_3 contract */
-        .msi_spi_base    = 512u,
-        .msi_spi_count   = 256u,
+        .msi_flags       = ASI_GIC_MSI_FLAG_OVERRIDE,
+        .msi_spi_base    = ASI_GIC_MSI_SPI_BASE,
+        .msi_spi_count   = ASI_GIC_MSI_SPI_COUNT,
         .nclusters       = 2u,
         .clusters        = {
             { .cluster_id = 0, .efficiency = 0, .ncores = 6, .mpidr_base = 0x00000ULL,
@@ -316,12 +725,12 @@ static const asi_soc_topology profiles[] = {
         },
         .boot_cpu_index  = 0u,
         .gtdt            = GTDT_ARM_STANDARD,
-        .fadt            = FADT_PSCI_SMC,
+        .fadt            = FADT_PSCI_SMC_MOBILE,
         .npcie           = 1u,
         .pcie            = {
             {
                 .ecam_base   = 0x1CB0000000ULL,
-                .ecam_size   = 0x10000000ULL, /* 256 MB, buses 0-8 (Mac16,3) */
+                .ecam_size   = 0x10000000ULL, /* 256 MB, buses 0-8 */
                 .segment     = 0u,
                 .bus_min     = 0u,
                 .bus_max     = 8u,
@@ -335,27 +744,138 @@ static const asi_soc_topology profiles[] = {
         .has_uart        = 1u,
         .uart            = {
             .base           = 0x3AD200000ULL,
-            .size           = 0x1000u,
-            .irq            = 1046u,
+            .size           = 0x4000u,
+            .irq            = ASI_GIC_PLAT_COM0_SPI, /* 713 (remapped from AIC3 1046) */
             .dbg2_subtype   = ASI_DBG2_SUBTYPE_APPLE_S5L,
             .access_size    = 3u,
             .bit_width      = 32u,
             .hid            = "APPL8900",
             .namespace_path = "\\_SB.COM0",
         },
-        .nstubs          = 3u,
+        .nstubs          = 12u,
         .stubs           = {
-            { .name = "AINP", .hid = "APPL0001", .uid = 0,
+            /* USB-C Port 1 DWC3 xHCI (Port 0 0x2280000 reserved for m1n1 debug tether) */
+            { .name = "XHC1", .hid = "PNP0D10", .cid = NULL, .uid = 1,
+              .mmio_base = 0x0A280000ULL, .mmio_size = 0x10000ULL,
+              .irq = ASI_GIC_PLAT_XHCI1_SPI, .cca = 1u, .enabled = 1u },
+            /* USB-C Port 2 DWC3 xHCI (disabled until Port-2 handoff enabled) */
+            { .name = "XHC2", .hid = "PNP0D10", .cid = NULL, .uid = 2,
+              .mmio_base = 0x12280000ULL, .mmio_size = 0x10000ULL,
+              .irq = ASI_GIC_PLAT_XHCI2_SPI, .cca = 1u, .enabled = 0u },
+            /* DockChannel MTP Keyboard/Trackpad (APPL0004, AIC3 1047 -> SPI 723) */
+            { .name = "AINP", .hid = "APPL0004", .cid = NULL, .uid = 0,
               .mmio_base = 0x3AD100000ULL, .mmio_size = 0x4000ULL,
-              .irq = 1047u, .cca = 1u, .enabled = 1u },
-            { .name = "AGX0", .hid = "APPL0002", .uid = 0,
-              .mmio_base = 0x386000000ULL, .mmio_size = 0x40000ULL,
+              .irq = ASI_GIC_PLAT_AINP_SPI, .cca = 1u, .enabled = 0u },
+            /* ANS2 NVMe Split-BAR 4-range (ans_soc.c: NVMe, NVMMU, ASC+Mbox, SARTv4; AIC3 1004/1018 -> SPI 712) */
+            { .name = "ANS0", .hid = "APPL8132", .cid = "APPL0003", .uid = 0,
+              .mmio_base  = 0x0C5CC0000ULL, .mmio_size  = 0x10000ULL,
+              .mmio2_base = 0x085CC0000ULL, .mmio2_size = 0x60010ULL,
+              .mmio3_base = 0x081600000ULL, .mmio3_size = 0x88000ULL,
+              .mmio4_base = 0x085C50000ULL, .mmio4_size = 0xC000ULL,
+              .irq = ASI_GIC_PLAT_ANS0_SPI, .cca = 1u, .enabled = 0u },
+            /* AGX G16G GPU: unified sgx aperture (0x3758000 @ 0x204000000 disambiguates T8132), SPI 714 */
+            { .name = "AGX0", .hid = "APG08132", .cid = "APPL0002", .uid = 0,
+              .mmio_base  = 0x204000000ULL, .mmio_size  = 0x3758000ULL,
+              .irq = ASI_GIC_PLAT_AGX0_SPI, .awfl_mask = ASI_ACPI_AWFL_AGX,
+              .cca = 1u, .enabled = 0u },
+            /* Audio: M4 T8132 uses iop-audio-controller (MMIO/IRQ supplied by EL2 ADT when AUDIO enabled) */
+            { .name = "AUD0", .hid = "APA08132", .cid = "APPL0005", .uid = 0,
+              .mmio_base = 0ULL, .mmio_size = 0ULL,
+              .irq = 0u, .awfl_mask = ASI_ACPI_AWFL_AUDIO, .cca = 1u, .enabled = 0u },
+            /* Power PEP DVFS clusters: E + P (apple_dvfs_pep.c) */
+            { .name = "PEP0", .hid = "APPL0006", .cid = NULL, .uid = 0,
+              .mmio_base  = 0x210E00000ULL, .mmio_size  = 0x40000ULL,
+              .mmio2_base = 0x211E00000ULL, .mmio2_size = 0x40000ULL,
+              .irq = 0u, .awfl_mask = ASI_ACPI_AWFL_POWER, .cca = 1u, .enabled = 0u },
+            /* SMC Battery / Thermal / Fan (remapped SPI 725 matches m1n1 HV_WIN_PLAT_SMC0_SPI) */
+            { .name = "SMC0", .hid = "APPL0007", .cid = NULL, .uid = 0,
+              .mmio_base = 0ULL, .mmio_size = 0ULL,
+              .irq = ASI_GIC_PLAT_SMC0_SPI, .awfl_mask = ASI_ACPI_AWFL_POWER,
+              .cca = 1u, .enabled = 0u },
+            /* USB-C PD (UCM) */
+            { .name = "UCM0", .hid = "APPL0008", .cid = NULL, .uid = 0,
+              .mmio_base = 0ULL, .mmio_size = 0ULL,
+              .irq = 0u, .awfl_mask = ASI_ACPI_AWFL_POWER, .cca = 1u, .enabled = 0u },
+            /* Apple ISP Camera (apple_isp_core.c: isp0 trimmed before dart-isp0, aux PMGR, dart-isp0; SPI 715) */
+            { .name = "CAM0", .hid = "APC08132", .cid = "APPL000B", .uid = 0,
+              .mmio_base  = 0x480000000ULL, .mmio_size  = 0x28C0000ULL,
+              .mmio2_base = 0x380700000ULL, .mmio2_size = 0x402CULL,
+              .mmio3_base = 0x4828C0000ULL, .mmio3_size = 0xC000ULL,
+              .irq = ASI_GIC_PLAT_CAM0_SPI, .awfl_mask = ASI_ACPI_AWFL_CAMERA,
+              .cca = 1u, .enabled = 0u },
+            /* USB-C Port 0 ATC-PHY + LPDPTX + DP Crossbar (Port 0 tether: NEVER gated on AWFL) */
+            { .name = "ATC0", .hid = "APPL000C", .cid = NULL, .uid = 0,
+              .mmio_base  = 0x382A90000ULL, .mmio_size  = 0x4000ULL,
+              .mmio2_base = 0x382800000ULL, .mmio2_size = 0x4000ULL,
+              .mmio3_base = 0x38324C000ULL, .mmio3_size = 0x4000ULL,
               .irq = 0u, .cca = 1u, .enabled = 0u },
-            { .name = "ANS0", .hid = "APPL0003", .uid = 0,
-              .mmio_base = 0x081600000ULL, .mmio_size = 0x10000ULL,
-              .irq = 1004u, .cca = 1u, .enabled = 1u },
+            /* USB-C Port 1 ATC-PHY + LPDPTX + DP Crossbar (apple_atc_phy.h) */
+            { .name = "ATC1", .hid = "APPL000C", .cid = NULL, .uid = 1,
+              .mmio_base  = 0x38AA90000ULL, .mmio_size  = 0x4000ULL,
+              .mmio2_base = 0x38A800000ULL, .mmio2_size = 0x4000ULL,
+              .mmio3_base = 0x38B24C000ULL, .mmio3_size = 0x4000ULL,
+              .irq = 0u, .awfl_mask = ASI_ACPI_AWFL_EXT_DP, .cca = 1u, .enabled = 0u },
         },
         .tpm             = TPM_CRB_DEFAULT,
+        .el2_sensor      = EL2_SENSOR_DEFAULT,
+        /* Opt-in Hardware Media Engine (MED0: AVD0 + DART-AVD0 + AVE0 + DART-AVE0 + AJP0/1 + DARTs).
+         * Matches apple_media_soc.c T8132 profile with non-overlapping AVD0 split and AJP0/1 windows. */
+        .media           = {
+            .present   = 1u,
+            .enabled   = 0u,
+            .cca       = 1u,
+            .name      = "MED0",
+            .hid       = "APM08132",
+            .cid       = "APPL000E",
+            .uid       = 0u,
+            .awfl_mask = ASI_ACPI_AWFL_MEDIA,
+            .nbars     = 12u,
+            .bars      = {
+                { 0x268000000ULL, 0x01010000ULL }, /* [0]  AVD0 low aperture [0x268000000..0x26900FFFF] */
+                { 0x269010000ULL, 0x0000C000ULL }, /* [1]  DART-AVD0 (dart,t8110, dart-id 20) */
+                { 0x26901C000ULL, 0x003E8000ULL }, /* [2]  AVD0 high aperture (PIODMA/CM3/SRAM/MBOX/CTRL) */
+                { 0x267100000ULL, 0x0045C000ULL }, /* [3]  AVE0 core registers */
+                { 0x267800000ULL, 0x00800000ULL }, /* [4]  AVE0 SRAM / FW window */
+                { 0x267050000ULL, 0x00008000ULL }, /* [5]  AVE0 ASC/AKF mailbox */
+                { 0x267030000ULL, 0x0000C000ULL }, /* [6]  DART-AVE0 */
+                { 0x267040000ULL, 0x0000C000ULL }, /* [7]  DART-AVE0 CPUDART */
+                { 0x265000000ULL, 0x00004000ULL }, /* [8]  AJP0 */
+                { 0x265004000ULL, 0x00004000ULL }, /* [9]  DART-AJP0 */
+                { 0x265008000ULL, 0x00004000ULL }, /* [10] AJP1 */
+                { 0x26500C000ULL, 0x00004000ULL }, /* [11] DART-AJP1 */
+            },
+            .nirqs     = 3u,
+            .irqs      = {
+                ASI_GIC_PLAT_AVD0_SPI, /* 719 */
+                ASI_GIC_PLAT_AVE0_SPI, /* 720 */
+                ASI_GIC_PLAT_AJP0_SPI, /* 721 */
+            },
+        },
+        /* Opt-in Apple Neural Engine (ANE0: apple_ane_soc.c T8132 profile, SPI 722).
+         * PMGR perf 0x380720000 is disjoint from CAM0 aux PMGR 0x380700000+0x402C. */
+        .ane             = {
+            .present   = 1u,
+            .enabled   = 0u,
+            .cca       = 1u,
+            .name      = "ANE0",
+            .hid       = "APN08132",
+            .cid       = "APPL8900",
+            .uid       = 0u,
+            .awfl_mask = ASI_ACPI_AWFL_ANE,
+            .nbars     = 6u,
+            .bars      = {
+                { 0x384000000ULL, 0x01800000ULL }, /* [0] ane0 reg[0] trimmed before dart-ane0 */
+                { 0x385800000ULL, 0x0000C000ULL }, /* [1] dart-ane0 reg[0] (DARTLLT) */
+                { 0x385820000ULL, 0x0000C000ULL }, /* [2] dart-ane0 reg[1] (DARTBRD) */
+                { 0x385840000ULL, 0x0000C000ULL }, /* [3] dart-ane0 reg[2] (DARTBWR) */
+                { 0x385810000ULL, 0x00004000ULL }, /* [4] dart-ane0 reg[3] (DAPFLLT) */
+                { 0x380720000ULL, 0x00004000ULL }, /* [5] ane0 PMGR perf (disjoint from 0x380700000) */
+            },
+            .nirqs     = 1u,
+            .irqs      = {
+                ASI_GIC_PLAT_ANE0_SPI, /* 722 */
+            },
+        },
     },
 
     /* 4. M2 (T8112) 8-core: 4E + 4P, 36-bit PA vGIC window */
@@ -559,7 +1079,7 @@ static const asi_soc_topology profiles[] = {
         },
     },
 
-    /* 5. M2 Max (T6021) 12-core: 4E + 4P + 4P (4E+8P across 3 clusters), 42-bit PA */
+    /* 7. M2 Max (T6021) 12-core: 4E + 4P + 4P (4E+8P across 3 clusters), 42-bit PA */
     {
         .name            = "t6021-12c",
         .soc_name        = "Apple M2 Max (T6021, 12-core 4E+4P+4P)",
@@ -572,8 +1092,8 @@ static const asi_soc_topology profiles[] = {
         .gicd_first      = 1u,
         .msi_doorbell    = 0xFFFFF000ULL,
         .msi_flags       = ASI_GIC_MSI_FLAG_OVERRIDE,
-        .msi_spi_base    = 512u,
-        .msi_spi_count   = 256u,
+        .msi_spi_base    = ASI_GIC_MSI_SPI_BASE,
+        .msi_spi_count   = ASI_GIC_MSI_SPI_COUNT,
         .nclusters       = 3u,
         .clusters        = {
             { .cluster_id = 0, .efficiency = 0, .ncores = 4, .mpidr_base = 0x00000ULL,
@@ -605,7 +1125,7 @@ static const asi_soc_topology profiles[] = {
         .uart            = {
             .base           = 0x39B200000ULL,
             .size           = 0x1000u,
-            .irq            = 1262u,
+            .irq            = ASI_GIC_PLAT_COM0_SPI, /* 713 (remapped from AIC2 1262) */
             .dbg2_subtype   = ASI_DBG2_SUBTYPE_APPLE_S5L,
             .access_size    = 3u,
             .bit_width      = 32u,
@@ -616,14 +1136,14 @@ static const asi_soc_topology profiles[] = {
         .stubs           = {
             { .name = "AINP", .hid = "APPL0001", .uid = 0,
               .mmio_base = 0x39B10C000ULL, .mmio_size = 0x4000ULL,
-              .irq = 1270u, .cca = 1u, .enabled = 1u },
+              .irq = ASI_GIC_PLAT_AINP_SPI, .cca = 1u, .enabled = 1u },
             { .name = "AGX0", .hid = "APPL0002", .uid = 0,
               .mmio_base = 0x204000000ULL, .mmio_size = 0x40000ULL,
               .irq = 0u, .cca = 1u, .enabled = 0u },
             { .name = "ANS0", .hid = "APPL0003", .uid = 0,
               .mmio_base = 0x38BCC0000ULL, .mmio_size = 0x40000ULL,
               .mmio2_base = 0x387400000ULL, .mmio2_size = 0x10000ULL,
-              .irq = 1245u, .cca = 1u, .enabled = 1u },
+              .irq = ASI_GIC_PLAT_ANS0_SPI, .cca = 1u, .enabled = 1u },
         },
         .tpm             = TPM_CRB_DEFAULT,
     },

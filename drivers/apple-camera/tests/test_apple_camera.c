@@ -385,11 +385,12 @@ static void test_soc_profiles(void)
     const apple_isp_soc_profile_t *m2p  = apple_isp_find_profile_by_chip_id(APPLE_ISP_SOC_T6020);
     const apple_isp_soc_profile_t *m2m  = apple_isp_find_profile_by_chip_id(APPLE_ISP_SOC_T6021);
     const apple_isp_soc_profile_t *m4   = apple_isp_find_profile_by_chip_id(APPLE_ISP_SOC_T8132);
+    const apple_isp_soc_profile_t *m4p  = apple_isp_find_profile_by_chip_id(APPLE_ISP_SOC_T6040);
     const apple_isp_soc_profile_t *m4m  = apple_isp_find_profile_by_chip_id(APPLE_ISP_SOC_T6041);
 
-    CHECK(apple_isp_profile_count() == 6u);
-    CHECK(m1 != NULL && m2 != NULL && m2p != NULL && m2m != NULL && m4 != NULL && m4m != NULL);
-    CHECK(apple_isp_profile_at(6u) == NULL);
+    CHECK(apple_isp_profile_count() == 7u);
+    CHECK(m1 != NULL && m2 != NULL && m2p != NULL && m2m != NULL && m4 != NULL && m4p != NULL && m4m != NULL);
+    CHECK(apple_isp_profile_at(7u) == NULL);
     CHECK(apple_isp_find_profile_by_chip_id(0xDEADu) == NULL);
 
     /* Real M2 Air (T8112) ADT hardware addresses */
@@ -426,12 +427,13 @@ static void test_soc_profiles(void)
     CHECK(apple_isp_find_profile_by_hid("ACPI\\APC06020") == m2p);
     CHECK(apple_isp_find_profile_by_hid("ACPI\\APC06021") == m2m);
     CHECK(apple_isp_find_profile_by_hid("ACPI\\APC08132") == m4);
+    CHECK(apple_isp_find_profile_by_hid("ACPI\\APC06040") == m4p);
     CHECK(apple_isp_find_profile_by_hid("ACPI\\APC06041") == m4m);
     CHECK(apple_isp_find_profile_by_hid("ACPI\\APPL000B") == m2);
     CHECK(apple_isp_find_profile_by_base(0x580000000ULL, 0x5828C0000ULL, 0xC000u) == m4m);
     CHECK(apple_isp_find_profile_by_base(0x22A000000ULL, 0x22C4A8000ULL, 0x4000u) == m2);
 
-    printf("[PASS] test_soc_profiles (6 SoCs: T8103/T8112/T6020/T6021/T8132/T6041)\n");
+    printf("[PASS] test_soc_profiles (7 SoCs: T8103/T8112/T6020/T6021/T8132/T6040/T6041)\n");
 }
 
 /* ==========================================================================
@@ -2771,6 +2773,205 @@ static void test_cisp_fail_closed_negative_paths(void)
     printf("[PASS] test_cisp_fail_closed_negative_paths (no mbox BAR, no EL2 FW, Stage 1 timeout, 0xFFFFFFFF dead MMIO, corrupt BUF_T2H)\n");
 }
 
+/* ==========================================================================
+ * Test 15: M4 (T8132/T6040/T6041) CISP HW Tables, PMGR Power-Gate Guard & Multi-DART BARs
+ * ========================================================================== */
+
+typedef struct m4_pmgr_guard_ctx {
+    uint32_t pmgr_regs[16];     /* 0x4000..0x4078 stride 8 */
+    bool     force_stuck_off;
+    bool     force_parent_off;
+    uint32_t unpowered_asc_reads;
+    uint32_t asc_version;
+} m4_pmgr_guard_ctx_t;
+
+static uint32_t m4_pmgr_guard_r32(void *vctx, uint32_t bank, uint32_t off)
+{
+    m4_pmgr_guard_ctx_t *m = (m4_pmgr_guard_ctx_t *)vctx;
+    if (bank == APPLE_ISP_BANK_AUX && off >= 0x4000u && off < 0x4080u && ((off - 0x4000u) % 8u) == 0u) {
+        uint32_t idx = (off - 0x4000u) / 8u;
+        uint32_t val = m->pmgr_regs[idx];
+        if (m->force_parent_off) {
+            val |= ISP_CISP_PMGR_PARENT_OFF;
+        }
+        return val;
+    }
+    if (bank == APPLE_ISP_BANK_ISP && off == ISP_CISP_COPROC_ASC_VERSION) {
+        uint32_t actual = (m->pmgr_regs[0] & ISP_CISP_PMGR_PS_ACTUAL_MASK) >> ISP_CISP_PMGR_PS_ACTUAL_SHIFT;
+        if (m->force_parent_off || actual != ISP_CISP_PMGR_PS_ACTIVE) {
+            m->unpowered_asc_reads++;
+            return 0xFFFFFFFFu;
+        }
+        return m->asc_version;
+    }
+    if (bank == APPLE_ISP_BANK_DART || bank == APPLE_ISP_BANK_DART1 || bank == APPLE_ISP_BANK_DART2) {
+        if (off == APPLE_DART_T8110_PROTECT || off == APPLE_DART_T8110_TLB_OP) {
+            return 0u;
+        }
+    }
+    return 0u;
+}
+
+static void m4_pmgr_guard_w32(void *vctx, uint32_t bank, uint32_t off, uint32_t val)
+{
+    m4_pmgr_guard_ctx_t *m = (m4_pmgr_guard_ctx_t *)vctx;
+    if (bank == APPLE_ISP_BANK_AUX && off >= 0x4000u && off < 0x4080u && ((off - 0x4000u) % 8u) == 0u) {
+        uint32_t idx = (off - 0x4000u) / 8u;
+        if (m->force_stuck_off) {
+            m->pmgr_regs[idx] = val & ~ISP_CISP_PMGR_PS_ACTUAL_MASK; /* Never reaches 0xF */
+        } else {
+            uint32_t target = val & ISP_CISP_PMGR_PS_TARGET_MASK;
+            m->pmgr_regs[idx] = (val & ~ISP_CISP_PMGR_PS_ACTUAL_MASK) |
+                                (target << ISP_CISP_PMGR_PS_ACTUAL_SHIFT);
+        }
+    }
+}
+
+static void test_m4_cisp_hw_pmgr_guard_and_multi_dart_bars(void)
+{
+    /* 1. Verify T8132 / T6040 / T6041 CISP HW tables do NOT fall through to T8112 */
+    const apple_isp_cisp_hw_t *hw_m2   = apple_isp_cisp_get_hw(APPLE_ISP_SOC_T8112);
+    const apple_isp_cisp_hw_t *hw_m4   = apple_isp_cisp_get_hw(APPLE_ISP_SOC_T8132);
+    const apple_isp_cisp_hw_t *hw_m4p  = apple_isp_cisp_get_hw(APPLE_ISP_SOC_T6040);
+    const apple_isp_cisp_hw_t *hw_m4m  = apple_isp_cisp_get_hw(APPLE_ISP_SOC_T6041);
+
+    CHECK(hw_m4 != hw_m2 && hw_m4p != hw_m2 && hw_m4m != hw_m2);
+    CHECK(hw_m4->soc_id == APPLE_ISP_SOC_T8132 && hw_m4->isp_base == 0x480000000ULL);
+    CHECK(hw_m4->aux_pmgr_base == 0x380700000ULL && hw_m4->pmu_base == 0x380704000ULL);
+    CHECK(hw_m4->dart0_base == 0x4828C0000ULL && hw_m4->clock_scratch == 0ULL && hw_m4->dsid_count == 0u);
+
+    CHECK(hw_m4p->soc_id == APPLE_ISP_SOC_T6040 && hw_m4p->isp_base == 0x580000000ULL);
+    CHECK(hw_m4p->aux_pmgr_base == 0x502280000ULL && hw_m4p->pmu_base == 0x502284000ULL);
+    CHECK(hw_m4p->dart0_base == 0x5828C0000ULL && hw_m4p->dart1_base == 0x5828E0000ULL &&
+          hw_m4p->dart2_base == 0x582900000ULL);
+    CHECK(hw_m4p->clock_scratch == 0ULL && hw_m4p->dsid_count == 0u);
+
+    CHECK(hw_m4m->soc_id == APPLE_ISP_SOC_T6041 && hw_m4m->isp_base == 0x580000000ULL);
+    CHECK(hw_m4m->aux_pmgr_base == 0x502280000ULL && hw_m4m->pmu_base == 0x502284000ULL);
+    CHECK(hw_m4m->dart0_base == 0x5828C0000ULL && hw_m4m->dart1_base == 0x5828E0000ULL &&
+          hw_m4m->dart2_base == 0x582900000ULL);
+    CHECK(hw_m4m->default_platform_id == ISP_CISP_PLATFORM_ID_T6041);
+
+    /* 2. PMGR offset lookup for M4 SoCs */
+    CHECK(apple_isp_profile_pmgr_offset(APPLE_ISP_SOC_T8132) == APPLE_ISP_PMGR_M4_OFF);
+    CHECK(apple_isp_profile_pmgr_offset(APPLE_ISP_SOC_T6040) == APPLE_ISP_PMGR_M4_OFF);
+    CHECK(apple_isp_profile_pmgr_offset(APPLE_ISP_SOC_T6041) == APPLE_ISP_PMGR_M4_OFF);
+
+    /* 3. Strict fail-closed PMGR power-gate guard (must NEVER read ISP_ASC_VERSION
+     *    if PS_ACTUAL != 0xF or PARENT_OFF != 0 -> zero ESR=0x92000010 aborts!) */
+    {
+        cisp_mock_hw_t dma_ctx;
+        m4_pmgr_guard_ctx_t pm;
+        apple_isp_mmio_ops_t mmio;
+        apple_isp_cisp_dma_ops_t dma;
+        apple_isp_cisp_t cisp;
+        apple_isp_el2_cam_info_t info = cisp_make_live_m2_el2_info();
+
+        memset(&dma_ctx, 0, sizeof(dma_ctx));
+        dma_ctx.next_pa = 0x000860000000ULL;
+        memset(&dma, 0, sizeof(dma));
+        dma.ctx       = &dma_ctx;
+        dma.alloc_dma = cisp_mock_alloc_dma;
+        dma.free_dma  = cisp_mock_free_dma;
+        dma.wmb       = cisp_mock_barrier;
+        dma.rmb       = cisp_mock_barrier;
+
+        memset(&mmio, 0, sizeof(mmio));
+        mmio.ctx     = &pm;
+        mmio.read32  = m4_pmgr_guard_r32;
+        mmio.write32 = m4_pmgr_guard_w32;
+        mmio.udelay  = cisp_mock_udelay;
+
+        /* Case A: PARENT_OFF set on T6041 -> fail closed, 0 unpowered ASC_VERSION reads */
+        memset(&pm, 0, sizeof(pm));
+        pm.force_parent_off = true;
+        pm.asc_version      = 0x00101001u;
+        CHECK(apple_isp_cisp_init(&cisp, APPLE_ISP_SOC_T6041, &mmio, &dma,
+                                  APPLE_ISP_MDART_MASK_ALL_T8112, true, true, &info) == APPLE_ISP_ERR_STATE);
+        CHECK(cisp.stage == APPLE_ISP_STAGE_PMGR_FAILED);
+        CHECK(pm.unpowered_asc_reads == 0u);
+        CHECK(cisp.asc_version == 0u);
+        apple_isp_cisp_destroy(&cisp);
+
+        /* Case B: Stuck power-gated (PS_ACTUAL never reaches 0xF) -> fail closed, 0 ASC reads */
+        memset(&pm, 0, sizeof(pm));
+        pm.force_stuck_off = true;
+        pm.asc_version     = 0x00101001u;
+        CHECK(apple_isp_cisp_init(&cisp, APPLE_ISP_SOC_T8132, &mmio, &dma,
+                                  APPLE_ISP_MDART_MASK_DART0, true, true, &info) == APPLE_ISP_ERR_TIMEOUT);
+        CHECK(cisp.stage == APPLE_ISP_STAGE_PMGR_FAILED);
+        CHECK(pm.unpowered_asc_reads == 0u);
+        CHECK(cisp.asc_version == 0u);
+        apple_isp_cisp_destroy(&cisp);
+
+        /* Case C: Healthy T6040 PMGR transitions to PS_ACTUAL == 0xF -> reads ASC_VERSION cleanly
+         *         and powers all 6 M4 ISP subdomains (0x4000..0x4028) */
+        memset(&pm, 0, sizeof(pm));
+        pm.asc_version = 0x00101001u;
+        CHECK(apple_isp_cisp_init(&cisp, APPLE_ISP_SOC_T6040, &mmio, &dma,
+                                  APPLE_ISP_MDART_MASK_ALL_T8112, true, true, &info) == APPLE_ISP_OK);
+        CHECK(pm.unpowered_asc_reads == 0u);
+        CHECK(cisp.asc_version == 0x00101001u);
+        CHECK(apple_isp_cisp_pmgr_power_subdomains(&cisp, true) == APPLE_ISP_OK);
+        CHECK(cisp.pds_active);
+        for (uint32_t d = 0u; d < ISP_CISP_PMGR_M4_SUBDOMAIN_COUNT; ++d) {
+            uint32_t ps = (pm.pmgr_regs[d] & ISP_CISP_PMGR_PS_ACTUAL_MASK) >> ISP_CISP_PMGR_PS_ACTUAL_SHIFT;
+            CHECK(ps == ISP_CISP_PMGR_PS_ACTIVE);
+        }
+        CHECK(apple_isp_cisp_pmgr_power_subdomains(&cisp, false) == APPLE_ISP_OK);
+        CHECK(!cisp.pds_active);
+        apple_isp_cisp_destroy(&cisp);
+        CHECK(dma_ctx.active_allocs == 0u);
+    }
+
+    /* 4. Multi-DART BAR classifier for M4 Max/Pro (T6041/T6040) & M4 (T8132) */
+    {
+        apple_isp_mmio_desc_t t6041_bars[6] = {
+            { 0x580000000ULL, 0x03FF0000ULL }, /* isp0 */
+            { 0x502280000ULL, 0x0000402CULL }, /* aux_pmgr */
+            { 0x582920000ULL, 0x00004000ULL }, /* M4 MBOX */
+            { 0x5828C0000ULL, 0x0000C000ULL }, /* dart-isp0[0] */
+            { 0x5828E0000ULL, 0x0000C000ULL }, /* dart-isp0[1] */
+            { 0x582900000ULL, 0x0000C000ULL }  /* dart-isp0[2] */
+        };
+        apple_isp_bar_map_result_t res;
+        apple_isp_cisp_classify_bars(t6041_bars, 6u, &res);
+        CHECK(res.bank_bar_idx[APPLE_ISP_BANK_ISP] == 0);
+        CHECK(res.bank_bar_idx[APPLE_ISP_BANK_AUX] == 1);
+        CHECK(res.bank_bar_idx[APPLE_ISP_BANK_CISP_MBOX] == 2);
+        CHECK(res.bank_bar_idx[APPLE_ISP_BANK_DART] == 3);
+        CHECK(res.bank_bar_idx[APPLE_ISP_BANK_DART1] == 4);
+        CHECK(res.bank_bar_idx[APPLE_ISP_BANK_DART2] == 5);
+        CHECK(res.has_pmgr && res.has_mbox);
+        CHECK(res.dart_mask == APPLE_ISP_MDART_MASK_ALL_T8112);
+        CHECK(res.isp_base == 0x580000000ULL && res.dart0_base == 0x5828C0000ULL);
+    }
+    {
+        apple_isp_mmio_desc_t t8132_bars[6] = {
+            { 0x480000000ULL, 0x03FF0000ULL }, /* isp0 */
+            { 0x380700000ULL, 0x0000402CULL }, /* aux_pmgr */
+            { 0x482920000ULL, 0x00004000ULL }, /* M4 MBOX */
+            { 0x4828C0000ULL, 0x0000C000ULL }, /* dart-isp0[0] */
+            { 0x4828E0000ULL, 0x0000C000ULL }, /* dart-isp0[1] */
+            { 0x482900000ULL, 0x0000C000ULL }  /* dart-isp0[2] */
+        };
+        apple_isp_bar_map_result_t res;
+        apple_isp_cisp_classify_bars(t8132_bars, 6u, &res);
+        CHECK(res.bank_bar_idx[APPLE_ISP_BANK_ISP] == 0);
+        CHECK(res.bank_bar_idx[APPLE_ISP_BANK_AUX] == 1);
+        CHECK(res.bank_bar_idx[APPLE_ISP_BANK_CISP_MBOX] == 2);
+        CHECK(res.bank_bar_idx[APPLE_ISP_BANK_DART] == 3);
+        CHECK(res.bank_bar_idx[APPLE_ISP_BANK_DART1] == 4);
+        CHECK(res.bank_bar_idx[APPLE_ISP_BANK_DART2] == 5);
+        CHECK(res.has_pmgr && res.has_mbox);
+        CHECK(res.dart_mask == APPLE_ISP_MDART_MASK_ALL_T8112);
+        CHECK(res.isp_base == 0x480000000ULL && res.dart0_base == 0x4828C0000ULL);
+    }
+
+    printf("[PASS] test_m4_cisp_hw_pmgr_guard_and_multi_dart_bars "
+           "(T8132/T6040/T6041 CISP HW, fail-closed PMGR PS_ACTUAL==0xF, multi-DART BARs)\n");
+}
+
 int main(void)
 {
     test_soc_profiles();
@@ -2787,6 +2988,7 @@ int main(void)
     test_cisp_mdart2_three_darts();
     test_cisp_t8112_full_live_mock_stream();
     test_cisp_fail_closed_negative_paths();
-    printf("[ALL PASS] AppleCamera ISP unit test suite: 14/14 suites passed\n");
+    test_m4_cisp_hw_pmgr_guard_and_multi_dart_bars();
+    printf("[ALL PASS] AppleCamera ISP unit test suite: 15/15 suites passed\n");
     return 0;
 }

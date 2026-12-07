@@ -3,6 +3,29 @@ DefinitionBlock ("DSDT.aml", "DSDT", 2, "APPLE", "T813210C", 0x8132)
 {
     Scope (\_SB)
     {
+        Name (AWFL, 0xA5000000)
+        OperationRegion (SENR, SystemMemory, 0x00000000F4008000, 0x00000100)
+        Field (SENR, DWordAcc, NoLock, Preserve)
+        {
+            BLDP,   32,
+            BLKB,   32,
+            ALSL,   32,
+            SCAP,   32,
+            LIDC,   32,
+            HANG,   32,
+            TMPC,   32,
+            TMPG,   32,
+            TMPB,   32,
+            ACON,   32,
+            EVTS,   32,
+            Offset (0x30),
+            AMIC,   32,
+            ASTS,   32,
+            Offset (0x40),
+            FLGL,   32,
+            FLGH,   32
+        }
+
         Name (CPPF, 0x43505031)
         Method (_OSC, 4, Serialized)
         {
@@ -701,10 +724,10 @@ DefinitionBlock ("DSDT.aml", "DSDT", 2, "APPLE", "T813210C", 0x8132)
                 QWordMemory (ResourceConsumer, PosDecode, MinFixed, MaxFixed, NonCacheable, ReadWrite,
                     0x0000000000000000,
                     0x00000003AD200000,
-                    0x00000003AD200FFF,
+                    0x00000003AD203FFF,
                     0x0000000000000000,
-                    0x0000000000001000)
-                Interrupt (ResourceConsumer, Level, ActiveHigh, Exclusive) { 1046 }
+                    0x0000000000004000)
+                Interrupt (ResourceConsumer, Level, ActiveHigh, Exclusive) { 713 }
             })
             Method (_STA, 0, NotSerialized) { Return (0x0F) }
         }
@@ -780,9 +803,45 @@ DefinitionBlock ("DSDT.aml", "DSDT", 2, "APPLE", "T813210C", 0x8132)
             }
         }
 
+        Device (XHC1)
+        {
+            Name (_HID, "PNP0D10")
+            Name (_UID, 1)
+            Name (_CCA, 1)
+            Name (_CRS, ResourceTemplate ()
+            {
+                QWordMemory (ResourceConsumer, PosDecode, MinFixed, MaxFixed, NonCacheable, ReadWrite,
+                    0x0000000000000000,
+                    0x000000000A280000,
+                    0x000000000A28FFFF,
+                    0x0000000000000000,
+                    0x0000000000010000)
+                Interrupt (ResourceConsumer, Level, ActiveHigh, Exclusive) { 704 }
+            })
+            Method (_STA, 0, NotSerialized) { Return (0x0F) }
+        }
+
+        Device (XHC2)
+        {
+            Name (_HID, "PNP0D10")
+            Name (_UID, 2)
+            Name (_CCA, 1)
+            Name (_CRS, ResourceTemplate ()
+            {
+                QWordMemory (ResourceConsumer, PosDecode, MinFixed, MaxFixed, NonCacheable, ReadWrite,
+                    0x0000000000000000,
+                    0x0000000012280000,
+                    0x000000001228FFFF,
+                    0x0000000000000000,
+                    0x0000000000010000)
+                Interrupt (ResourceConsumer, Level, ActiveHigh, Exclusive) { 708 }
+            })
+            Method (_STA, 0, NotSerialized) { Return (0x00) }
+        }
+
         Device (AINP)
         {
-            Name (_HID, "APPL0001")
+            Name (_HID, "APPL0004")
             Name (_UID, 0)
             Name (_CCA, 1)
             Name (_CRS, ResourceTemplate ()
@@ -793,44 +852,521 @@ DefinitionBlock ("DSDT.aml", "DSDT", 2, "APPLE", "T813210C", 0x8132)
                     0x00000003AD103FFF,
                     0x0000000000000000,
                     0x0000000000004000)
-                Interrupt (ResourceConsumer, Level, ActiveHigh, Exclusive) { 1047 }
-            })
-            Method (_STA, 0, NotSerialized) { Return (0x0F) }
-        }
-
-        Device (AGX0)
-        {
-            Name (_HID, "APPL0002")
-            Name (_UID, 0)
-            Name (_CCA, 1)
-            Name (_CRS, ResourceTemplate ()
-            {
-                QWordMemory (ResourceConsumer, PosDecode, MinFixed, MaxFixed, NonCacheable, ReadWrite,
-                    0x0000000000000000,
-                    0x0000000386000000,
-                    0x000000038603FFFF,
-                    0x0000000000000000,
-                    0x0000000000040000)
+                Interrupt (ResourceConsumer, Level, ActiveHigh, Exclusive) { 723 }
             })
             Method (_STA, 0, NotSerialized) { Return (0x00) }
         }
 
         Device (ANS0)
         {
-            Name (_HID, "APPL0003")
+            Name (_HID, "APPL8132")
+            Name (_CID, "APPL0003")
             Name (_UID, 0)
             Name (_CCA, 1)
             Name (_CRS, ResourceTemplate ()
             {
                 QWordMemory (ResourceConsumer, PosDecode, MinFixed, MaxFixed, NonCacheable, ReadWrite,
                     0x0000000000000000,
-                    0x0000000081600000,
-                    0x000000008160FFFF,
+                    0x00000000C5CC0000,
+                    0x00000000C5CCFFFF,
                     0x0000000000000000,
                     0x0000000000010000)
-                Interrupt (ResourceConsumer, Level, ActiveHigh, Exclusive) { 1004 }
+                QWordMemory (ResourceConsumer, PosDecode, MinFixed, MaxFixed, NonCacheable, ReadWrite,
+                    0x0000000000000000,
+                    0x0000000085CC0000,
+                    0x0000000085D2000F,
+                    0x0000000000000000,
+                    0x0000000000060010)
+                QWordMemory (ResourceConsumer, PosDecode, MinFixed, MaxFixed, NonCacheable, ReadWrite,
+                    0x0000000000000000,
+                    0x0000000081600000,
+                    0x0000000081687FFF,
+                    0x0000000000000000,
+                    0x0000000000088000)
+                QWordMemory (ResourceConsumer, PosDecode, MinFixed, MaxFixed, NonCacheable, ReadWrite,
+                    0x0000000000000000,
+                    0x0000000085C50000,
+                    0x0000000085C5BFFF,
+                    0x0000000000000000,
+                    0x000000000000C000)
+                Interrupt (ResourceConsumer, Level, ActiveHigh, Exclusive) { 712 }
             })
-            Method (_STA, 0, NotSerialized) { Return (0x0F) }
+            Method (_STA, 0, NotSerialized) { Return (0x00) }
+        }
+
+        Device (AGX0)
+        {
+            Name (_HID, "APG08132")
+            Name (_CID, "APPL0002")
+            Name (_UID, 0)
+            Name (_CCA, 1)
+            Name (_CRS, ResourceTemplate ()
+            {
+                QWordMemory (ResourceConsumer, PosDecode, MinFixed, MaxFixed, NonCacheable, ReadWrite,
+                    0x0000000000000000,
+                    0x0000000204000000,
+                    0x0000000207757FFF,
+                    0x0000000000000000,
+                    0x0000000003758000)
+                Interrupt (ResourceConsumer, Level, ActiveHigh, Exclusive) { 714 }
+            })
+            Method (_STA, 0, NotSerialized)
+            {
+                If ((\_SB.AWFL & 0x00010000) == 0)
+                {
+                    Return (0x00)
+                }
+                Return (0x0F)
+            }
+        }
+
+        Device (AUD0)
+        {
+            Name (_HID, "APA08132")
+            Name (_CID, "APPL0005")
+            Name (_UID, 0)
+            Name (_CCA, 1)
+            Method (_STA, 0, NotSerialized)
+            {
+                If ((\_SB.AWFL & 0x00040000) == 0)
+                {
+                    Return (0x00)
+                }
+                Return (0x0F)
+            }
+        }
+
+        Device (PEP0)
+        {
+            Name (_HID, "APPL0006")
+            Name (_UID, 0)
+            Name (_CCA, 1)
+            Name (_CRS, ResourceTemplate ()
+            {
+                QWordMemory (ResourceConsumer, PosDecode, MinFixed, MaxFixed, NonCacheable, ReadWrite,
+                    0x0000000000000000,
+                    0x0000000210E00000,
+                    0x0000000210E3FFFF,
+                    0x0000000000000000,
+                    0x0000000000040000)
+                QWordMemory (ResourceConsumer, PosDecode, MinFixed, MaxFixed, NonCacheable, ReadWrite,
+                    0x0000000000000000,
+                    0x0000000211E00000,
+                    0x0000000211E3FFFF,
+                    0x0000000000000000,
+                    0x0000000000040000)
+            })
+            Method (_STA, 0, NotSerialized)
+            {
+                If ((\_SB.AWFL & 0x00020000) == 0)
+                {
+                    Return (0x00)
+                }
+                Return (0x0F)
+            }
+        }
+
+        Device (SMC0)
+        {
+            Name (_HID, "APPL0007")
+            Name (_UID, 0)
+            Name (_CCA, 1)
+            Name (_CRS, ResourceTemplate ()
+            {
+                Interrupt (ResourceConsumer, Level, ActiveHigh, Exclusive) { 725 }
+            })
+            Method (_STA, 0, NotSerialized)
+            {
+                If ((\_SB.AWFL & 0x00020000) == 0)
+                {
+                    Return (0x00)
+                }
+                Return (0x0F)
+            }
+        }
+
+        Device (UCM0)
+        {
+            Name (_HID, "APPL0008")
+            Name (_UID, 0)
+            Name (_CCA, 1)
+            Method (_STA, 0, NotSerialized)
+            {
+                If ((\_SB.AWFL & 0x00020000) == 0)
+                {
+                    Return (0x00)
+                }
+                Return (0x0F)
+            }
+            Name (_UPC, Package (0x04)
+            {
+                0xFF,
+                0x09,
+                0x00000000,
+                0x00000000
+            })
+            Name (_PLD, Package (0x01)
+            {
+                ToPLD (
+                    PLD_Revision           = 0x2,
+                    PLD_IgnoreColor        = 0x1,
+                    PLD_Red                = 0x0,
+                    PLD_Green              = 0x0,
+                    PLD_Blue               = 0x0,
+                    PLD_Width              = 0x0,
+                    PLD_Height             = 0x0,
+                    PLD_UserVisible        = 0x1,
+                    PLD_Dock               = 0x0,
+                    PLD_Lid                = 0x0,
+                    PLD_Panel              = "LEFT",
+                    PLD_VerticalPosition   = "CENTER",
+                    PLD_HorizontalPosition = "LEFT",
+                    PLD_Shape              = "OVAL",
+                    PLD_GroupOrientation   = 0x0,
+                    PLD_GroupToken         = 0x0,
+                    PLD_GroupPosition      = 0x1,
+                    PLD_Bay                = 0x0,
+                    PLD_Ejectable          = 0x0,
+                    PLD_EjectRequired      = 0x0,
+                    PLD_CabinetNumber      = 0x0,
+                    PLD_CardCageNumber     = 0x0,
+                    PLD_Reference          = 0x0,
+                    PLD_Rotation           = 0x0,
+                    PLD_Order              = 0x0)
+            })
+            Device (CON0)
+            {
+                Name (_ADR, 0x00000000)
+                Name (_UPC, Package (0x04)
+                {
+                    0xFF,
+                    0x09,
+                    0x00000000,
+                    0x00000000
+                })
+                Name (_PLD, Package (0x01)
+                {
+                    ToPLD (
+                        PLD_Revision           = 0x2,
+                        PLD_IgnoreColor        = 0x1,
+                        PLD_Red                = 0x0,
+                        PLD_Green              = 0x0,
+                        PLD_Blue               = 0x0,
+                        PLD_Width              = 0x0,
+                        PLD_Height             = 0x0,
+                        PLD_UserVisible        = 0x1,
+                        PLD_Dock               = 0x0,
+                        PLD_Lid                = 0x0,
+                        PLD_Panel              = "LEFT",
+                        PLD_VerticalPosition   = "CENTER",
+                        PLD_HorizontalPosition = "LEFT",
+                        PLD_Shape              = "OVAL",
+                        PLD_GroupOrientation   = 0x0,
+                        PLD_GroupToken         = 0x0,
+                        PLD_GroupPosition      = 0x1,
+                        PLD_Bay                = 0x0,
+                        PLD_Ejectable          = 0x0,
+                        PLD_EjectRequired      = 0x0,
+                        PLD_CabinetNumber      = 0x0,
+                        PLD_CardCageNumber     = 0x0,
+                        PLD_Reference          = 0x0,
+                        PLD_Rotation           = 0x0,
+                        PLD_Order              = 0x0)
+                })
+            }
+            Device (CON1)
+            {
+                Name (_ADR, 0x00000001)
+                Name (_UPC, Package (0x04)
+                {
+                    0xFF,
+                    0x09,
+                    0x00000000,
+                    0x00000000
+                })
+                Name (_PLD, Package (0x01)
+                {
+                    ToPLD (
+                        PLD_Revision           = 0x2,
+                        PLD_IgnoreColor        = 0x1,
+                        PLD_Red                = 0x0,
+                        PLD_Green              = 0x0,
+                        PLD_Blue               = 0x0,
+                        PLD_Width              = 0x0,
+                        PLD_Height             = 0x0,
+                        PLD_UserVisible        = 0x1,
+                        PLD_Dock               = 0x0,
+                        PLD_Lid                = 0x0,
+                        PLD_Panel              = "LEFT",
+                        PLD_VerticalPosition   = "CENTER",
+                        PLD_HorizontalPosition = "RIGHT",
+                        PLD_Shape              = "OVAL",
+                        PLD_GroupOrientation   = 0x0,
+                        PLD_GroupToken         = 0x0,
+                        PLD_GroupPosition      = 0x2,
+                        PLD_Bay                = 0x0,
+                        PLD_Ejectable          = 0x0,
+                        PLD_EjectRequired      = 0x0,
+                        PLD_CabinetNumber      = 0x0,
+                        PLD_CardCageNumber     = 0x0,
+                        PLD_Reference          = 0x0,
+                        PLD_Rotation           = 0x0,
+                        PLD_Order              = 0x0)
+                })
+            }
+        }
+
+        Device (CAM0)
+        {
+            Name (_HID, "APC08132")
+            Name (_CID, "APPL000B")
+            Name (_UID, 0)
+            Name (_CCA, 1)
+            Name (_CRS, ResourceTemplate ()
+            {
+                QWordMemory (ResourceConsumer, PosDecode, MinFixed, MaxFixed, NonCacheable, ReadWrite,
+                    0x0000000000000000,
+                    0x0000000480000000,
+                    0x00000004828BFFFF,
+                    0x0000000000000000,
+                    0x00000000028C0000)
+                QWordMemory (ResourceConsumer, PosDecode, MinFixed, MaxFixed, NonCacheable, ReadWrite,
+                    0x0000000000000000,
+                    0x0000000380700000,
+                    0x000000038070402B,
+                    0x0000000000000000,
+                    0x000000000000402C)
+                QWordMemory (ResourceConsumer, PosDecode, MinFixed, MaxFixed, NonCacheable, ReadWrite,
+                    0x0000000000000000,
+                    0x00000004828C0000,
+                    0x00000004828CBFFF,
+                    0x0000000000000000,
+                    0x000000000000C000)
+                Interrupt (ResourceConsumer, Level, ActiveHigh, Exclusive) { 715 }
+            })
+            Method (_STA, 0, NotSerialized)
+            {
+                If ((\_SB.AWFL & 0x00080000) == 0)
+                {
+                    Return (0x00)
+                }
+                Return (0x0F)
+            }
+        }
+
+        Device (ATC0)
+        {
+            Name (_HID, "APPL000C")
+            Name (_UID, 0)
+            Name (_CCA, 1)
+            Name (_CRS, ResourceTemplate ()
+            {
+                QWordMemory (ResourceConsumer, PosDecode, MinFixed, MaxFixed, NonCacheable, ReadWrite,
+                    0x0000000000000000,
+                    0x0000000382A90000,
+                    0x0000000382A93FFF,
+                    0x0000000000000000,
+                    0x0000000000004000)
+                QWordMemory (ResourceConsumer, PosDecode, MinFixed, MaxFixed, NonCacheable, ReadWrite,
+                    0x0000000000000000,
+                    0x0000000382800000,
+                    0x0000000382803FFF,
+                    0x0000000000000000,
+                    0x0000000000004000)
+                QWordMemory (ResourceConsumer, PosDecode, MinFixed, MaxFixed, NonCacheable, ReadWrite,
+                    0x0000000000000000,
+                    0x000000038324C000,
+                    0x000000038324FFFF,
+                    0x0000000000000000,
+                    0x0000000000004000)
+            })
+            Method (_STA, 0, NotSerialized) { Return (0x00) }
+        }
+
+        Device (ATC1)
+        {
+            Name (_HID, "APPL000C")
+            Name (_UID, 1)
+            Name (_CCA, 1)
+            Name (_CRS, ResourceTemplate ()
+            {
+                QWordMemory (ResourceConsumer, PosDecode, MinFixed, MaxFixed, NonCacheable, ReadWrite,
+                    0x0000000000000000,
+                    0x000000038AA90000,
+                    0x000000038AA93FFF,
+                    0x0000000000000000,
+                    0x0000000000004000)
+                QWordMemory (ResourceConsumer, PosDecode, MinFixed, MaxFixed, NonCacheable, ReadWrite,
+                    0x0000000000000000,
+                    0x000000038A800000,
+                    0x000000038A803FFF,
+                    0x0000000000000000,
+                    0x0000000000004000)
+                QWordMemory (ResourceConsumer, PosDecode, MinFixed, MaxFixed, NonCacheable, ReadWrite,
+                    0x0000000000000000,
+                    0x000000038B24C000,
+                    0x000000038B24FFFF,
+                    0x0000000000000000,
+                    0x0000000000004000)
+            })
+            Method (_STA, 0, NotSerialized)
+            {
+                If ((\_SB.AWFL & 0x00100000) == 0)
+                {
+                    Return (0x00)
+                }
+                Return (0x0F)
+            }
+        }
+
+        Device (MED0)
+        {
+            Name (_HID, "APM08132")
+            Name (_CID, "APPL000E")
+            Name (_UID, 0)
+            Name (_CCA, 1)
+            Name (_CRS, ResourceTemplate ()
+            {
+                QWordMemory (ResourceConsumer, PosDecode, MinFixed, MaxFixed, NonCacheable, ReadWrite,
+                    0x0000000000000000,
+                    0x0000000268000000,
+                    0x000000026900FFFF,
+                    0x0000000000000000,
+                    0x0000000001010000)
+                QWordMemory (ResourceConsumer, PosDecode, MinFixed, MaxFixed, NonCacheable, ReadWrite,
+                    0x0000000000000000,
+                    0x0000000269010000,
+                    0x000000026901BFFF,
+                    0x0000000000000000,
+                    0x000000000000C000)
+                QWordMemory (ResourceConsumer, PosDecode, MinFixed, MaxFixed, NonCacheable, ReadWrite,
+                    0x0000000000000000,
+                    0x000000026901C000,
+                    0x0000000269403FFF,
+                    0x0000000000000000,
+                    0x00000000003E8000)
+                QWordMemory (ResourceConsumer, PosDecode, MinFixed, MaxFixed, NonCacheable, ReadWrite,
+                    0x0000000000000000,
+                    0x0000000267100000,
+                    0x000000026755BFFF,
+                    0x0000000000000000,
+                    0x000000000045C000)
+                QWordMemory (ResourceConsumer, PosDecode, MinFixed, MaxFixed, NonCacheable, ReadWrite,
+                    0x0000000000000000,
+                    0x0000000267800000,
+                    0x0000000267FFFFFF,
+                    0x0000000000000000,
+                    0x0000000000800000)
+                QWordMemory (ResourceConsumer, PosDecode, MinFixed, MaxFixed, NonCacheable, ReadWrite,
+                    0x0000000000000000,
+                    0x0000000267050000,
+                    0x0000000267057FFF,
+                    0x0000000000000000,
+                    0x0000000000008000)
+                QWordMemory (ResourceConsumer, PosDecode, MinFixed, MaxFixed, NonCacheable, ReadWrite,
+                    0x0000000000000000,
+                    0x0000000267030000,
+                    0x000000026703BFFF,
+                    0x0000000000000000,
+                    0x000000000000C000)
+                QWordMemory (ResourceConsumer, PosDecode, MinFixed, MaxFixed, NonCacheable, ReadWrite,
+                    0x0000000000000000,
+                    0x0000000267040000,
+                    0x000000026704BFFF,
+                    0x0000000000000000,
+                    0x000000000000C000)
+                QWordMemory (ResourceConsumer, PosDecode, MinFixed, MaxFixed, NonCacheable, ReadWrite,
+                    0x0000000000000000,
+                    0x0000000265000000,
+                    0x0000000265003FFF,
+                    0x0000000000000000,
+                    0x0000000000004000)
+                QWordMemory (ResourceConsumer, PosDecode, MinFixed, MaxFixed, NonCacheable, ReadWrite,
+                    0x0000000000000000,
+                    0x0000000265004000,
+                    0x0000000265007FFF,
+                    0x0000000000000000,
+                    0x0000000000004000)
+                QWordMemory (ResourceConsumer, PosDecode, MinFixed, MaxFixed, NonCacheable, ReadWrite,
+                    0x0000000000000000,
+                    0x0000000265008000,
+                    0x000000026500BFFF,
+                    0x0000000000000000,
+                    0x0000000000004000)
+                QWordMemory (ResourceConsumer, PosDecode, MinFixed, MaxFixed, NonCacheable, ReadWrite,
+                    0x0000000000000000,
+                    0x000000026500C000,
+                    0x000000026500FFFF,
+                    0x0000000000000000,
+                    0x0000000000004000)
+                Interrupt (ResourceConsumer, Level, ActiveHigh, Exclusive) { 719 }
+                Interrupt (ResourceConsumer, Level, ActiveHigh, Exclusive) { 720 }
+                Interrupt (ResourceConsumer, Level, ActiveHigh, Exclusive) { 721 }
+            })
+            Method (_STA, 0, NotSerialized)
+            {
+                If ((\_SB.AWFL & 0x00400000) == 0)
+                {
+                    Return (0x00)
+                }
+                Return (0x0F)
+            }
+        }
+
+        Device (ANE0)
+        {
+            Name (_HID, "APN08132")
+            Name (_CID, "APPL8900")
+            Name (_UID, 0)
+            Name (_CCA, 1)
+            Name (_CRS, ResourceTemplate ()
+            {
+                QWordMemory (ResourceConsumer, PosDecode, MinFixed, MaxFixed, NonCacheable, ReadWrite,
+                    0x0000000000000000,
+                    0x0000000384000000,
+                    0x00000003857FFFFF,
+                    0x0000000000000000,
+                    0x0000000001800000)
+                QWordMemory (ResourceConsumer, PosDecode, MinFixed, MaxFixed, NonCacheable, ReadWrite,
+                    0x0000000000000000,
+                    0x0000000385800000,
+                    0x000000038580BFFF,
+                    0x0000000000000000,
+                    0x000000000000C000)
+                QWordMemory (ResourceConsumer, PosDecode, MinFixed, MaxFixed, NonCacheable, ReadWrite,
+                    0x0000000000000000,
+                    0x0000000385820000,
+                    0x000000038582BFFF,
+                    0x0000000000000000,
+                    0x000000000000C000)
+                QWordMemory (ResourceConsumer, PosDecode, MinFixed, MaxFixed, NonCacheable, ReadWrite,
+                    0x0000000000000000,
+                    0x0000000385840000,
+                    0x000000038584BFFF,
+                    0x0000000000000000,
+                    0x000000000000C000)
+                QWordMemory (ResourceConsumer, PosDecode, MinFixed, MaxFixed, NonCacheable, ReadWrite,
+                    0x0000000000000000,
+                    0x0000000385810000,
+                    0x0000000385813FFF,
+                    0x0000000000000000,
+                    0x0000000000004000)
+                QWordMemory (ResourceConsumer, PosDecode, MinFixed, MaxFixed, NonCacheable, ReadWrite,
+                    0x0000000000000000,
+                    0x0000000380720000,
+                    0x0000000380723FFF,
+                    0x0000000000000000,
+                    0x0000000000004000)
+                Interrupt (ResourceConsumer, Level, ActiveHigh, Exclusive) { 722 }
+            })
+            Method (_STA, 0, NotSerialized)
+            {
+                If ((\_SB.AWFL & 0x00800000) == 0)
+                {
+                    Return (0x00)
+                }
+                Return (0x0F)
+            }
         }
 
         Device (TPM0)
@@ -1026,6 +1562,103 @@ DefinitionBlock ("DSDT.aml", "DSDT", 2, "APPLE", "T813210C", 0x8132)
                     }
                 }
                 Return (Buffer () { 0x00 })
+            }
+        }
+
+        ThermalZone (TZ00)
+        {
+            Name (_TZP, 50)
+            Name (_CRT, 3832)
+            Name (_HOT, 3782)
+            Name (_PSV, 3682)
+            Name (_TC1, 1)
+            Name (_TC2, 2)
+            Name (_TSP, 50)
+            Method (_TMP, 0, NotSerialized)
+            {
+                Local0 = \_SB.TMPC
+                If ((Local0 < 2732) || (Local0 > 4032))
+                {
+                    Return (3082)
+                }
+                Return (Local0)
+            }
+        }
+
+        Device (LID0)
+        {
+            Name (_HID, "PNP0C0D")
+            Name (_UID, 0)
+            Method (_STA, 0, NotSerialized) { Return (0x0F) }
+            Method (_LID, 0, NotSerialized)
+            {
+                If (\_SB.LIDC == 1)
+                {
+                    Return (0)
+                }
+                Return (1)
+            }
+        }
+
+        Device (PWRB)
+        {
+            Name (_HID, "PNP0C0C")
+            Name (_UID, 0)
+            Method (_STA, 0, NotSerialized) { Return (0x0F) }
+        }
+
+        Device (ADP0)
+        {
+            Name (_HID, "ACPI0003")
+            Name (_UID, 0)
+            Name (_PCL, Package () { \_SB })
+            Method (_STA, 0, NotSerialized) { Return (0x0F) }
+            Method (_PSR, 0, NotSerialized)
+            {
+                If (\_SB.ACON != 0)
+                {
+                    Return (1)
+                }
+                Return (0)
+            }
+        }
+
+        Device (GED0)
+        {
+            Name (_HID, "ACPI0013")
+            Name (_UID, 0)
+            Name (_CRS, ResourceTemplate ()
+            {
+                Interrupt (ResourceConsumer, Edge, ActiveHigh, ExclusiveAndWake) { 716 }
+            })
+            Method (_STA, 0, NotSerialized) { Return (0x0F) }
+            Method (_EVT, 1, Serialized)
+            {
+                If (Arg0 == 716)
+                {
+                    Local0 = \_SB.EVTS
+                    \_SB.EVTS = Local0
+                    If ((Local0 & 0x01) != 0)
+                    {
+                        Notify (\_SB.LID0, 0x80)
+                    }
+                    If ((Local0 & 0x02) != 0)
+                    {
+                        Notify (\_SB.ADP0, 0x80)
+                        If ((\_SB.AWFL & 0x00020000) != 0)
+                        {
+                            Notify (\_SB.SMC0, 0x80)
+                        }
+                    }
+                    If ((Local0 & 0x04) != 0)
+                    {
+                        Notify (\_SB.TZ00, 0x80)
+                    }
+                    If ((Local0 & 0x08) != 0)
+                    {
+                        Notify (\_SB.PWRB, 0x80)
+                    }
+                }
             }
         }
     }

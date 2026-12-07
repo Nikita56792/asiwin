@@ -252,6 +252,26 @@ apple_media_status_t apple_media_dart_translate(const apple_media_dart_t *dart,
 #define AVD_HEVC_NAL_SPS               33u
 #define AVD_HEVC_NAL_PPS               34u
 
+/* AV1 OBU unit types (AV1 Bitstream Spec Section 6.2.2) */
+#define AVD_MAX_OBU_UNITS              64u
+#define AVD_AV1_OBU_SEQUENCE_HEADER    1u
+#define AVD_AV1_OBU_TEMPORAL_DELIMITER 2u
+#define AVD_AV1_OBU_FRAME_HEADER       3u
+#define AVD_AV1_OBU_TILE_GROUP         4u
+#define AVD_AV1_OBU_METADATA           5u
+#define AVD_AV1_OBU_FRAME              6u
+#define AVD_AV1_OBU_REDUNDANT_FRAME_HDR 7u
+#define AVD_AV1_OBU_TILE_LIST          8u
+#define AVD_AV1_OBU_PADDING            15u
+
+/* AV1 frame types (AV1 Spec Section 6.8.2) */
+#define AVD_AV1_FRAME_KEY              0u
+#define AVD_AV1_FRAME_INTER            1u
+#define AVD_AV1_FRAME_INTRA_ONLY       2u
+#define AVD_AV1_FRAME_SWITCH           3u
+
+#define AVD_CM3_V6_AV1_CMD_TAG         0x41563630u /* "AV60": AVD v6 AV1 descriptor */
+
 typedef struct avd_nal_span {
     uint32_t offset;       /* Offset of NAL header byte (after start code) */
     uint32_t length;       /* Length of NAL unit bytes */
@@ -347,6 +367,97 @@ typedef struct avd_vp9_frame_hdr {
     uint8_t  tile_rows_log2;
 } avd_vp9_frame_hdr_t;
 
+typedef struct avd_obu_span {
+    uint32_t header_offset;       /* Byte offset of OBU header byte */
+    uint32_t payload_offset;      /* Byte offset of OBU payload bytes */
+    uint32_t payload_length;      /* Byte length of OBU payload */
+    uint8_t  obu_type;            /* AVD_AV1_OBU_* (1..15) */
+    uint8_t  temporal_id;         /* 0..7 if has_extension */
+    uint8_t  spatial_id;          /* 0..3 if has_extension */
+    bool     has_extension;
+    bool     has_size_field;
+} avd_obu_span_t;
+
+typedef struct avd_av1_seq_hdr {
+    bool     valid;
+    uint8_t  seq_profile;         /* 0=Main, 1=High, 2=Professional */
+    bool     still_picture;
+    bool     reduced_still_picture_header;
+    uint8_t  seq_level_idx;
+    uint8_t  seq_tier;
+    uint8_t  bit_depth;           /* 8, 10, or 12 */
+    bool     mono_chrome;
+    bool     subsampling_x;
+    bool     subsampling_y;
+    uint8_t  frame_width_bits;    /* 1..16 */
+    uint8_t  frame_height_bits;   /* 1..16 */
+    uint32_t max_width;
+    uint32_t max_height;
+    bool     frame_id_numbers_present;
+    uint8_t  delta_frame_id_length;
+    uint8_t  additional_frame_id_length;
+    bool     use_128x128_superblock;
+    bool     enable_filter_intra;
+    bool     enable_intra_edge_filter;
+    bool     enable_interintra_compound;
+    bool     enable_masked_compound;
+    bool     enable_warped_motion;
+    bool     enable_dual_filter;
+    bool     enable_order_hint;
+    bool     enable_jnt_comp;
+    bool     enable_ref_frame_mvs;
+    uint8_t  seq_force_screen_content_tools; /* 0, 1, or 2=SELECT */
+    uint8_t  seq_force_integer_mv;           /* 0, 1, or 2=SELECT */
+    uint8_t  order_hint_bits;     /* 0..8 */
+    bool     enable_superres;
+    bool     enable_cdef;
+    bool     enable_restoration;
+    bool     decoder_model_info_present;
+    uint8_t  buffer_delay_length;
+    bool     operating_decoder_model_present;
+    bool     film_grain_params_present;
+    uint8_t  color_primaries;
+    uint8_t  transfer_characteristics;
+    uint8_t  matrix_coefficients;
+} avd_av1_seq_hdr_t;
+
+typedef struct avd_av1_frame_hdr {
+    bool     valid;
+    bool     show_existing_frame;
+    uint8_t  frame_to_show_map_idx;
+    uint8_t  frame_type;          /* AVD_AV1_FRAME_* (0=KEY, 1=INTER, 2=INTRA_ONLY, 3=SWITCH) */
+    bool     is_keyframe;         /* true iff frame_type == KEY */
+    bool     intra_only;          /* true iff KEY or INTRA_ONLY */
+    bool     show_frame;
+    bool     showable_frame;
+    bool     error_resilient_mode;
+    bool     disable_cdf_update;
+    bool     allow_screen_content_tools;
+    bool     force_integer_mv;
+    bool     frame_size_override_flag;
+    uint8_t  refresh_frame_flags;
+    uint32_t width;
+    uint32_t height;
+    uint32_t render_width;
+    uint32_t render_height;
+    uint16_t tile_cols;
+    uint16_t tile_rows;
+    uint8_t  tile_cols_log2;
+    uint8_t  tile_rows_log2;
+    uint8_t  tile_size_bytes;     /* 1..4 when num_tiles > 1 */
+    uint32_t header_bytes_consumed; /* Byte offset inside OBU_FRAME where tile_group starts */
+} avd_av1_frame_hdr_t;
+
+typedef struct avd_av1_tile_group {
+    bool     valid;
+    bool     tile_start_and_end_present;
+    uint16_t num_tiles;
+    uint16_t tg_start;
+    uint16_t tg_end;
+    uint32_t payload_offset;
+    uint32_t payload_length;
+} avd_av1_tile_group_t;
+
 /* Built AVD CM3 command-stream buffer (ready for single-register CTRL or ADS DMA) */
 typedef struct avd_cm3_inst_stream {
     apple_media_codec_t codec;
@@ -395,6 +506,28 @@ apple_media_status_t apple_avd_parse_vp9_hdr(const uint8_t *frame,
                                              size_t frame_len,
                                              avd_vp9_frame_hdr_t *out_hdr);
 
+/* AV1 OBU scanner & frame-header parsers (bounds-checked, zero-FPU) */
+apple_media_status_t apple_avd_decode_leb128(const uint8_t *buf,
+                                             size_t len,
+                                             size_t *bytes_read,
+                                             uint64_t *out_val);
+apple_media_status_t apple_avd_scan_av1_obus(const uint8_t *buf,
+                                             size_t len,
+                                             avd_obu_span_t *out_obus,
+                                             uint32_t max_obus,
+                                             uint32_t *out_count);
+apple_media_status_t apple_avd_parse_av1_seq_hdr(const uint8_t *payload,
+                                                 size_t len,
+                                                 avd_av1_seq_hdr_t *out_seq);
+apple_media_status_t apple_avd_parse_av1_frame_hdr(const uint8_t *payload,
+                                                   size_t len,
+                                                   const avd_av1_seq_hdr_t *seq,
+                                                   avd_av1_frame_hdr_t *out_hdr);
+apple_media_status_t apple_avd_parse_av1_tile_group(const uint8_t *payload,
+                                                    size_t len,
+                                                    const avd_av1_frame_hdr_t *hdr,
+                                                    avd_av1_tile_group_t *out_tg);
+
 apple_media_status_t apple_avd_build_cm3_h264_inst(const avd_h264_sps_t *sps,
                                                    const avd_h264_pps_t *pps,
                                                    const avd_h264_slice_hdr_t *slice,
@@ -404,6 +537,11 @@ apple_media_status_t apple_avd_build_cm3_h265_inst(const avd_hevc_sps_t *sps,
                                                    const avd_decode_job_io_t *io,
                                                    avd_cm3_inst_stream_t *out_inst);
 apple_media_status_t apple_avd_build_cm3_vp9_inst(const avd_vp9_frame_hdr_t *hdr,
+                                                  const avd_decode_job_io_t *io,
+                                                  avd_cm3_inst_stream_t *out_inst);
+apple_media_status_t apple_avd_build_cm3_av1_inst(const apple_media_soc_profile_t *soc,
+                                                  const avd_av1_seq_hdr_t *seq,
+                                                  const avd_av1_frame_hdr_t *hdr,
                                                   const avd_decode_job_io_t *io,
                                                   avd_cm3_inst_stream_t *out_inst);
 
