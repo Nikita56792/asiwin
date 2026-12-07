@@ -3,7 +3,7 @@
 AsiWin Live Host <-> Windows 11 ARM64 VLink Controller (`tools/asiwin_win_ctl.py`).
 
 Speaks the length-prefixed "VLNK" framed binary protocol over the EL2 VLink USB-C CDC port
-(`/dev/cu.usbmodemJYP7XYVJC93`) directly to `AsiWinAgent.exe` inside live Windows 11 ARM64.
+(`/dev/cu.usbmodem*3`) directly to `AsiWinAgent.exe` inside live Windows 11 ARM64.
 
 Wire Protocol ("VLNK", little-endian):
   struct vlink_hdr {
@@ -23,12 +23,13 @@ Subcommands:
   swap-driver  Upload & install a signed ARM64 driver package (.sys/.inf/.cat) via pnputil
   test-vhdx    Create/mount a 1-shot Differencing VHDX, optionally inject driver, set bootsequence
   rollback     Clear bootsequence / remove staged driver / restore Golden {default} boot entry
-  sac          Interact with Windows EMS/SAC serial console (/dev/cu.usbmodemJYP7XYVJC92)
-  kd-bridge    Bridge USB-C KD serial port (/dev/cu.usbmodemJYP7XYVJC92) to local TCP for WinDbg
+  sac          Interact with Windows EMS/SAC serial console (/dev/cu.usbmodem*2)
+  kd-bridge    Bridge USB-C KD serial port (/dev/cu.usbmodem*2) to local TCP for WinDbg
 """
 from __future__ import annotations
 
 import argparse
+import glob
 import json
 import os
 import select
@@ -43,9 +44,17 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Callable
 
-DEFAULT_VLINK_DEV = "/dev/cu.usbmodemJYP7XYVJC93"
-DEFAULT_SAC_DEV = "/dev/cu.usbmodemJYP7XYVJC92"
-DEFAULT_KD_DEV = "/dev/cu.usbmodemJYP7XYVJC92"
+def discover_usbmodem_dev(env_var: str, suffix: str, fallback: str) -> str:
+    override = os.environ.get(env_var, "").strip()
+    if override:
+        return override
+    matches = sorted(glob.glob(f"/dev/cu.usbmodem*{suffix}"))
+    return matches[0] if matches else fallback
+
+
+DEFAULT_VLINK_DEV = discover_usbmodem_dev("ASIWIN_VLINK_DEV", "3", "/dev/cu.usbmodemASIWIN0003")
+DEFAULT_SAC_DEV = discover_usbmodem_dev("ASIWIN_SAC_DEV", "2", "/dev/cu.usbmodemASIWIN0002")
+DEFAULT_KD_DEV = discover_usbmodem_dev("ASIWIN_KD_DEV", "2", "/dev/cu.usbmodemASIWIN0002")
 DEFAULT_SIGNED_ROOT = Path("/Volumes/w11-dev/drivers-build/wdk-signed")
 
 VLINK_MAGIC = 0x4B4E4C56  # "VLNK" little-endian
@@ -185,22 +194,30 @@ def read_frame_from_stream(
     """Read and synchronize one validated VLNK frame from a streaming byte reader."""
     deadline = time.monotonic() + timeout_s
 
-    def read_exact(n: int) -> bytes:
+    def read_exact(n: int, active: bool = False) -> bytes:
         buf = bytearray()
+        empty_polls = 0
         while len(buf) < n:
             if time.monotonic() > deadline:
                 raise TimeoutError(f"Timed out waiting for {n} bytes on VLink (received {len(buf)})")
             chunk = read_fn(n - len(buf))
             if chunk:
                 buf.extend(chunk)
+                empty_polls = 0
             else:
-                time.sleep(0.005)
+                empty_polls += 1
+                if active and empty_polls <= 16:
+                    time.sleep(0.0005)
+                elif active and empty_polls <= 64:
+                    time.sleep(0.002)
+                else:
+                    time.sleep(0.005)
         return bytes(buf)
 
     # Synchronize on 4-byte "VLNK" magic, skipping any leading noise
     matched = 0
     while matched < 4:
-        b = read_exact(1)
+        b = read_exact(1, active=(matched > 0))
         if b[0] == VLINK_MAGIC_BYTES[matched]:
             matched += 1
         elif b[0] == VLINK_MAGIC_BYTES[0]:
@@ -208,11 +225,11 @@ def read_frame_from_stream(
         else:
             matched = 0
 
-    hdr_rest = read_exact(VLINK_HDR_SIZE - 4)
+    hdr_rest = read_exact(VLINK_HDR_SIZE - 4, active=True)
     magic, cmd, seq, payload_len, crc = struct.unpack(VLINK_HDR_FMT, VLINK_MAGIC_BYTES + hdr_rest)
     if payload_len > VLINK_MAX_PAYLOAD:
         raise VLinkProtocolError(f"oversized VLNK payload_len {payload_len}")
-    payload = read_exact(payload_len) if payload_len > 0 else b""
+    payload = read_exact(payload_len, active=True) if payload_len > 0 else b""
     expected_crc = compute_frame_crc(magic, cmd, seq, payload)
     if crc != expected_crc:
         raise VLinkProtocolError(
@@ -397,28 +414,40 @@ class VLinkClient:
         return decode_exec_response(resp.payload)
 
     def upload_bytes(
-        self, remote_path: str, data: bytes, chunk_size: int = VLINK_DEFAULT_CHUNK
+        self,
+        remote_path: str,
+        data: bytes,
+        chunk_size: int = VLINK_DEFAULT_CHUNK,
+        progress_cb: Callable[[int, int, float], None] | None = None,
     ) -> dict[str, Any]:
         if chunk_size <= 0 or chunk_size > VLINK_MAX_PAYLOAD - 1024:
             raise ValueError(f"Invalid chunk_size {chunk_size}")
+        t0 = time.monotonic()
         total_crc = crc32_bytes(data)
         if len(data) == 0:
             req = encode_upload_request(remote_path, b"", append=False)
             resp = decode_upload_response(self.request(VLINK_CMD_UPLOAD, req).payload)
+            elapsed_s = max(1e-6, time.monotonic() - t0)
+            if progress_cb:
+                progress_cb(0, 0, elapsed_s)
             return {
                 "remote_path": remote_path,
                 "bytes_written": resp["bytes_written"],
                 "crc32": total_crc,
                 "chunks": 1,
+                "elapsed_s": round(elapsed_s, 3),
+                "kib_per_sec": 0.0,
             }
 
         written_total = 0
         chunks = 0
-        for off in range(0, len(data), chunk_size):
+        total_len = len(data)
+        for off in range(0, total_len, chunk_size):
             part = data[off : off + chunk_size]
             part_crc = crc32_bytes(part)
             req = encode_upload_request(remote_path, part, append=(off > 0))
-            resp = decode_upload_response(self.request(VLINK_CMD_UPLOAD, req, timeout_s=30.0).payload)
+            chunk_timeout = max(30.0, (len(part) / (32.0 * 1024.0)) + 15.0)
+            resp = decode_upload_response(self.request(VLINK_CMD_UPLOAD, req, timeout_s=chunk_timeout).payload)
             if resp["bytes_written"] != len(part) or resp["verified_crc32"] != part_crc:
                 raise VLinkProtocolError(
                     f"UPLOAD verification mismatch @ offset={off}: "
@@ -427,43 +456,72 @@ class VLinkClient:
                 )
             written_total += resp["bytes_written"]
             chunks += 1
+            if progress_cb:
+                progress_cb(written_total, total_len, max(1e-6, time.monotonic() - t0))
 
+        elapsed_s = max(1e-6, time.monotonic() - t0)
         return {
             "remote_path": remote_path,
             "bytes_written": written_total,
             "crc32": total_crc,
             "chunks": chunks,
+            "elapsed_s": round(elapsed_s, 3),
+            "kib_per_sec": round((written_total / 1024.0) / elapsed_s, 1),
         }
 
     def upload_file(
-        self, local_path: Path, remote_path: str, chunk_size: int = VLINK_DEFAULT_CHUNK
+        self,
+        local_path: Path,
+        remote_path: str,
+        chunk_size: int = VLINK_DEFAULT_CHUNK,
+        progress_cb: Callable[[int, int, float], None] | None = None,
     ) -> dict[str, Any]:
         data = Path(local_path).read_bytes()
-        return self.upload_bytes(remote_path, data, chunk_size=chunk_size)
+        return self.upload_bytes(remote_path, data, chunk_size=chunk_size, progress_cb=progress_cb)
 
     def download_bytes(
-        self, remote_path: str, chunk_size: int = VLINK_DEFAULT_CHUNK
+        self,
+        remote_path: str,
+        chunk_size: int = VLINK_DEFAULT_CHUNK,
+        progress_cb: Callable[[int, int, float], None] | None = None,
     ) -> tuple[bytes, int]:
         out = bytearray()
         offset = 0
+        t0 = time.monotonic()
+        chunk_timeout = max(30.0, (chunk_size / (32.0 * 1024.0)) + 15.0)
         while True:
             req = encode_download_request(remote_path, offset=offset, max_bytes=chunk_size)
-            resp = decode_download_response(self.request(VLINK_CMD_DOWNLOAD, req, timeout_s=30.0).payload)
+            resp = decode_download_response(self.request(VLINK_CMD_DOWNLOAD, req, timeout_s=chunk_timeout).payload)
             out.extend(resp["data"])
             offset += resp["data_len"]
+            if progress_cb:
+                progress_cb(offset, int(resp["total_size"]), max(1e-6, time.monotonic() - t0))
             if resp["data_len"] == 0 or offset >= resp["total_size"]:
                 break
         data = bytes(out)
         return data, crc32_bytes(data)
 
     def download_file(
-        self, remote_path: str, local_path: Path, chunk_size: int = VLINK_DEFAULT_CHUNK
+        self,
+        remote_path: str,
+        local_path: Path,
+        chunk_size: int = VLINK_DEFAULT_CHUNK,
+        progress_cb: Callable[[int, int, float], None] | None = None,
     ) -> dict[str, Any]:
-        data, crc = self.download_bytes(remote_path, chunk_size=chunk_size)
+        t0 = time.monotonic()
+        data, crc = self.download_bytes(remote_path, chunk_size=chunk_size, progress_cb=progress_cb)
         dst = Path(local_path)
         dst.parent.mkdir(parents=True, exist_ok=True)
         dst.write_bytes(data)
-        return {"remote_path": remote_path, "local_path": str(dst), "bytes": len(data), "crc32": crc}
+        elapsed_s = max(1e-6, time.monotonic() - t0)
+        return {
+            "remote_path": remote_path,
+            "local_path": str(dst),
+            "bytes": len(data),
+            "crc32": crc,
+            "elapsed_s": round(elapsed_s, 3),
+            "kib_per_sec": round((len(data) / 1024.0) / elapsed_s, 1) if data else 0.0,
+        }
 
     def reboot(self, force: bool = False, poweroff: bool = False, delay_sec: int = 1) -> dict[str, Any]:
         req = encode_reboot_request(force=force, poweroff=poweroff, delay_sec=delay_sec)
@@ -519,20 +577,36 @@ def cmd_exec(args: argparse.Namespace) -> int:
     return 0 if res["exit_code"] == 0 else (res["exit_code"] & 0xFF or 1)
 
 
+def _make_progress_printer(label: str) -> Callable[[int, int, float], None]:
+    def _cb(done: int, total: int, elapsed_s: float) -> None:
+        pct = (100.0 * done / total) if total > 0 else 100.0
+        kib_s = (done / 1024.0) / max(1e-6, elapsed_s)
+        eta_s = ((total - done) / (kib_s * 1024.0)) if (total > done and kib_s > 0.1) else 0.0
+        print(
+            f"[{label}] {done}/{total} B ({pct:5.1f}%) | {kib_s:6.1f} KiB/s | eta {eta_s:.1f}s",
+            file=sys.stderr,
+            flush=True,
+        )
+
+    return _cb
+
+
 def cmd_upload(args: argparse.Namespace) -> int:
     local_p = Path(args.local_path)
     if not local_p.is_file():
         print(f"[ERROR] Local file not found: {local_p}", file=sys.stderr)
         return 1
+    cb = _make_progress_printer("VLINK-UPLOAD") if getattr(args, "progress", False) else None
     with SerialVLinkTransport(args.dev) as tr:
         ctl = VLinkClient(tr)
-        res = ctl.upload_file(local_p, args.remote_path, chunk_size=args.chunk_size)
+        res = ctl.upload_file(local_p, args.remote_path, chunk_size=args.chunk_size, progress_cb=cb)
     if args.json:
         print(json.dumps(res, indent=2))
     else:
         print(
             f"[VLINK-UPLOAD] {local_p} -> {res['remote_path']} "
-            f"({res['bytes_written']} B, {res['chunks']} chunk(s), crc32=0x{res['crc32']:08x})"
+            f"({res['bytes_written']} B, {res['chunks']} chunk(s), "
+            f"{res['elapsed_s']:.2f}s @ {res['kib_per_sec']:.1f} KiB/s, crc32=0x{res['crc32']:08x})"
         )
     return 0
 
@@ -540,21 +614,25 @@ def cmd_upload(args: argparse.Namespace) -> int:
 def cmd_download(args: argparse.Namespace) -> int:
     if os.path.normpath(str(args.local_path)).startswith("/dev"):
         raise ValueError(f"REFUSED unsafe local destination: {args.local_path}")
+    cb = _make_progress_printer("VLINK-DOWNLOAD") if getattr(args, "progress", False) else None
     with SerialVLinkTransport(args.dev) as tr:
         ctl = VLinkClient(tr)
-        res = ctl.download_file(args.remote_path, Path(args.local_path), chunk_size=args.chunk_size)
+        res = ctl.download_file(
+            args.remote_path, Path(args.local_path), chunk_size=args.chunk_size, progress_cb=cb
+        )
     if args.json:
         print(json.dumps(res, indent=2))
     else:
         print(
             f"[VLINK-DOWNLOAD] {res['remote_path']} -> {res['local_path']} "
-            f"({res['bytes']} B, crc32=0x{res['crc32']:08x})"
+            f"({res['bytes']} B, {res['elapsed_s']:.2f}s @ {res['kib_per_sec']:.1f} KiB/s, crc32=0x{res['crc32']:08x})"
         )
     return 0
 
 
 def cmd_diag(args: argparse.Namespace) -> int:
-    diag_cmd = f'"{args.diag_exe}" --all'
+    diag_flag = "--gpu-wddm" if getattr(args, "gpu_wddm", False) else "--all"
+    diag_cmd = f'"{args.diag_exe}" {diag_flag}'
     if args.full:
         diag_cmd += " & echo === PNPUTIL-PROBLEM === & pnputil /enum-devices /problem"
     with SerialVLinkTransport(args.dev) as tr:
@@ -869,14 +947,17 @@ def build_parser() -> argparse.ArgumentParser:
     p_up.add_argument("local_path", help="Local source file")
     p_up.add_argument("remote_path", help="Remote Windows destination path (e.g. C:\\AsiWinStage\\foo.sys)")
     p_up.add_argument("--chunk-size", type=int, default=VLINK_DEFAULT_CHUNK)
+    p_up.add_argument("--progress", action="store_true", help="Print per-chunk throughput & ETA to stderr")
 
     p_dl = sub.add_parser("download", help="Download remote Windows file with CRC-32 verification")
     p_dl.add_argument("remote_path", help="Remote Windows file path")
     p_dl.add_argument("local_path", help="Local destination path")
     p_dl.add_argument("--chunk-size", type=int, default=VLINK_DEFAULT_CHUNK)
+    p_dl.add_argument("--progress", action="store_true", help="Print per-chunk throughput & ETA to stderr")
 
-    p_diag = sub.add_parser("diag", help="Run asiwin_diag.exe --all inside live Windows")
+    p_diag = sub.add_parser("diag", help="Run asiwin_diag.exe --all (or --gpu-wddm) inside live Windows")
     p_diag.add_argument("--diag-exe", default="C:\\AsiWin\\asiwin_diag.exe")
+    p_diag.add_argument("--gpu-wddm", action="store_true", help="Run focused WDDM 3D GPU / DXGI / Vulkan / Media / ANE / Sleep check")
     p_diag.add_argument("--full", action="store_true", help="Also run pnputil /enum-devices /problem")
     p_diag.add_argument("--out", default=None, help="Optional local path to save diagnostic output")
     p_diag.add_argument("--timeout", type=float, default=90.0)

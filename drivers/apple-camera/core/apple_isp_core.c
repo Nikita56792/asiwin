@@ -583,12 +583,11 @@ uint64_t apple_isp_dart_encode_pte(apple_isp_dart_type_t type,
                                    uint64_t pa,
                                    uint32_t prot)
 {
-    uint64_t pte = APPLE_DART_PTE_VALID;
     uint64_t aligned_pa = pa & ~APPLE_ISP_PAGE_MASK;
 
     if (type == APPLE_ISP_DART_T8020) {
-        /* T8020: PA[39:14] directly in bits [39:14], optional ext bits [45:40] in [45:40] */
-        pte |= (aligned_pa & 0x00003FFFFFFFC000ULL);
+        /* T8020 (DART1): bits [1:0]=VALID|SP_DIS, PA in [39:14] (ext [43:40]), NO_WRITE=7, NO_READ=8 */
+        uint64_t pte = APPLE_DART_PTE_VALID | (aligned_pa & 0x00000FFFFFFFC000ULL);
         if ((prot & APPLE_DART_PROT_READ) == 0u) {
             pte |= APPLE_DART_T8020_PTE_NO_READ;
         }
@@ -598,45 +597,42 @@ uint64_t apple_isp_dart_encode_pte(apple_isp_dart_type_t type,
         return pte;
     }
 
-    /* T8110 (M2 / M2 Pro/Max / M4 / M4 Max):
-     *   bits [1:0]   = VALID (0b11)
-     *   bits [7:6]   = NO_READ / NO_WRITE
-     *   bits [13:8]  = PA[41:36] (6 bits -> up to 4 TB physical RAM, >1 TB M4 Max!)
-     *   bits [35:14] = PA[35:14] (22 bits -> 16 KiB PFN within 64 GiB)
-     *   bits [39:36] = PA[45:42] (4 bits -> extended up to 64 TB)
+    /* Real Apple DART2 (T8110 / T8112 / T6020 / T8132 / T6041):
+     *   bit  0       = VALID (1)
+     *   bit  1       = NO_CACHE (0 = coherent/cacheable)
+     *   bit  2       = NO_WRITE
+     *   bit  3       = NO_READ
+     *   bits [39:10] = PA[43:14] = (PA >> 4) & GENMASK_ULL(39, 10)
      *   bits [51:40] = 0xFFF (subpage end = full 16 KiB page)
      *   bits [63:52] = 0x000 (subpage start = 0)
      */
     {
-        uint64_t pa_lo  = aligned_pa & 0x0000000FFFFFC000ULL;
-        uint64_t pa_hi  = ((aligned_pa >> 36u) & 0x3FULL) << 8u;
-        uint64_t pa_ext = ((aligned_pa >> 42u) & 0x0FULL) << 36u;
-
-        pte |= pa_lo | pa_hi | pa_ext | APPLE_DART_T8110_SUBPAGE_END_FULL;
+        uint64_t pte = APPLE_DART_T8110_PTE_VALID |
+                       ((aligned_pa >> APPLE_DART_T8110_PTE_PADDR_SHIFT) &
+                        APPLE_DART_T8110_PTE_PADDR_MASK) |
+                       APPLE_DART_T8110_SUBPAGE_END_FULL;
         if ((prot & APPLE_DART_PROT_READ) == 0u) {
             pte |= APPLE_DART_T8110_PTE_NO_READ;
         }
         if ((prot & APPLE_DART_PROT_WRITE) == 0u) {
             pte |= APPLE_DART_T8110_PTE_NO_WRITE;
         }
+        return pte;
     }
-    return pte;
 }
 
 uint64_t apple_isp_dart_decode_pte(apple_isp_dart_type_t type, uint64_t pte)
 {
-    if ((pte & APPLE_DART_PTE_VALID) != APPLE_DART_PTE_VALID) {
+    if (type == APPLE_ISP_DART_T8020) {
+        if ((pte & APPLE_DART_PTE_VALID) != APPLE_DART_PTE_VALID) {
+            return 0ULL;
+        }
+        return pte & 0x00000FFFFFFFC000ULL;
+    }
+    if ((pte & APPLE_DART_T8110_PTE_VALID) == 0ULL) {
         return 0ULL;
     }
-    if (type == APPLE_ISP_DART_T8020) {
-        return pte & 0x00003FFFFFFFC000ULL;
-    }
-    {
-        uint64_t pa_lo  = pte & 0x0000000FFFFFC000ULL;
-        uint64_t pa_hi  = ((pte >> 8u) & 0x3FULL) << 36u;
-        uint64_t pa_ext = ((pte >> 36u) & 0x0FULL) << 42u;
-        return pa_lo | pa_hi | pa_ext;
-    }
+    return (pte & APPLE_DART_T8110_PTE_PADDR_MASK) << APPLE_DART_T8110_PTE_PADDR_SHIFT;
 }
 
 uint32_t apple_isp_dart_encode_ttbr(apple_isp_dart_type_t type, uint64_t l1_pa)
@@ -1046,8 +1042,11 @@ apple_isp_status_t apple_isp_dart_translate(const apple_isp_dart_t *dart,
         }
         {
             uint64_t pte = dart->pte_table[idx];
+            uint64_t valid_mask = (dart->type == APPLE_ISP_DART_T8110)
+                                ? APPLE_DART_T8110_PTE_VALID
+                                : APPLE_DART_PTE_VALID;
             uint64_t base_pa = apple_isp_dart_decode_pte(dart->type, pte);
-            if ((pte & APPLE_DART_PTE_VALID) != APPLE_DART_PTE_VALID) {
+            if ((pte & valid_mask) != valid_mask) {
                 return APPLE_ISP_ERR_BOUNDS;
             }
             *pa_out = base_pa + page_off;

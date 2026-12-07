@@ -3,7 +3,7 @@
 AsiWin Wave22 Live Hardware Media & Radio Test Artifact Extractor
 =================================================================
 Connects to the live MacBook Air M2 running WinPE via USB-C Port 0 m1n1 proxy
-(`/dev/cu.usbmodemJYP7XYVJC91`), captures:
+(`/dev/cu.usbmodem*1`), captures:
   1. Retina 2560x1664 shadow framebuffer (`0xBD0000000`) -> PNG screenshot
   2. Uncompressed 4 KiB page-tagged `ASWMNF01` / `ASWPAG01` artifact bundle
      held resident in WinPE RAM by `asiwin_diag.exe --hw-media-test`:
@@ -26,6 +26,7 @@ from __future__ import annotations
 
 import argparse
 import array
+import glob
 import json
 import math
 import os
@@ -38,8 +39,16 @@ import zlib
 from pathlib import Path
 from typing import Dict, List, Optional, Tuple
 
+def _discover_usbmodem_dev(env_var: str, suffix: str, fallback: str) -> str:
+    override = os.environ.get(env_var, "").strip()
+    if override:
+        return override
+    matches = sorted(glob.glob(f"/dev/cu.usbmodem*{suffix}"))
+    return matches[0] if matches else fallback
+
+
 M1N1_PROXYCLIENT = "/Volumes/w11-dev/m1n1/unified-m1n1-win/proxyclient"
-DEFAULT_DEV = "/dev/cu.usbmodemJYP7XYVJC91"
+DEFAULT_DEV = _discover_usbmodem_dev("ASIWIN_M1N1_DEV", "1", "/dev/cu.usbmodemASIWIN0001")
 DEFAULT_REF_WAV = "/Volumes/w11-dev/images/test-media/cold_air_15s.wav"
 
 FB_ADDR = 0xBD0000000

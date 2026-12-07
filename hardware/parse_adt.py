@@ -1942,12 +1942,12 @@ def main() -> int:
     )
     parser.add_argument(
         "--json",
-        default="/Users/nikitasyzdykov/Desktop/w11/hardware/t8112_mac14_2.json",
+        default=str(Path(__file__).resolve().parent / "t8112_mac14_2.json"),
         help="Output path for structured JSON hardware manifest",
     )
     parser.add_argument(
         "--header",
-        default="/Users/nikitasyzdykov/Desktop/w11/hardware/t8112_mac14_2.h",
+        default=str(Path(__file__).resolve().parent / "t8112_mac14_2.h"),
         help="Output path for freestanding C11 header",
     )
     parser.add_argument(

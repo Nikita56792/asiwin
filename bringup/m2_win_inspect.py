@@ -6,6 +6,7 @@ Strictly read-only (NEVER writes disk, NVRAM, or PMU).
 from __future__ import annotations
 
 import argparse
+import glob
 import json
 import os
 import re
@@ -16,8 +17,16 @@ import zlib
 from pathlib import Path
 from typing import Any, Callable
 
+def _discover_usbmodem_dev(env_var: str, suffix: str, fallback: str) -> str:
+    override = os.environ.get(env_var, "").strip()
+    if override:
+        return override
+    matches = sorted(glob.glob(f"/dev/cu.usbmodem*{suffix}"))
+    return matches[0] if matches else fallback
+
+
 M1N1_PROXY = Path("/Volumes/w11-dev/m1n1/asahi-m1n1/proxyclient")
-DEFAULT_DEV = "/dev/cu.usbmodemJYP7XYVJC91"
+DEFAULT_DEV = _discover_usbmodem_dev("ASIWIN_M1N1_DEV", "1", "/dev/cu.usbmodemASIWIN0001")
 DEFAULT_FB_ADDR = 0xBE18B0000
 DEFAULT_FB_WIDTH = 2560
 DEFAULT_FB_HEIGHT = 1664

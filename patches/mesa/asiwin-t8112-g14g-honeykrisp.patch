@@ -1,0 +1,79 @@
+diff --git a/src/asahi/lib/agx_d3dkmt_core.c b/src/asahi/lib/agx_d3dkmt_core.c
+index d9410c6a235..07494c81ab1 100644
+--- a/src/asahi/lib/agx_d3dkmt_core.c
++++ b/src/asahi/lib/agx_d3dkmt_core.c
+@@ -745,7 +745,9 @@ agx_d3dkmt_parse_identity(const void *blob, uint32_t blob_size,
+       return AGX_D3DKMT_ERR_INVAL;
+    if (id.contract_version != AGXW_CONTRACT_VERSION)
+       return AGX_D3DKMT_ERR_INVAL;
+-   if (id.params_blob_size != AGX_D3DKMT_PARAMS_GLOBAL_SIZE)
++   if (id.params_blob_size != AGX_D3DKMT_PARAMS_GLOBAL_SIZE &&
++       !(id.gpu_generation <= 14u &&
++         id.params_blob_size == AGXW_PARAMS_GLOBAL_SIZE))
+       return AGX_D3DKMT_ERR_INVAL;
+ 
+    *policy = agx_d3dkmt_policy_default();
+diff --git a/src/asahi/lib/agx_device_d3dkmt.c b/src/asahi/lib/agx_device_d3dkmt.c
+index 509fefe21d8..2fba11eaf91 100644
+--- a/src/asahi/lib/agx_device_d3dkmt.c
++++ b/src/asahi/lib/agx_device_d3dkmt.c
+@@ -4401,7 +4401,9 @@ query_identity(const struct agx_d3dkmt_fns *fns, agx_kmt_handle adapter,
+    int parsed =
+       agx_d3dkmt_parse_identity(&blob, sizeof(blob), policy, out);
+    if (parsed != AGX_D3DKMT_OK && blob.magic == AGXW_ADAPTER_IDENTITY_MAGIC &&
+-       blob.params_blob_size != AGX_D3DKMT_PARAMS_GLOBAL_SIZE) {
++       blob.params_blob_size != AGX_D3DKMT_PARAMS_GLOBAL_SIZE &&
++       !(blob.gpu_generation <= 14u &&
++         blob.params_blob_size == AGXW_PARAMS_GLOBAL_SIZE)) {
+       d3dkmt_report_unusable(
+          0, "it announces a %u-byte device parameter block (G%u%c, chip "
+             "0x%04x); this driver needs the %u-byte layout with USC/HAL "
+@@ -4608,16 +4610,24 @@ agx_d3dkmt_open_device_rt(struct agx_device *dev, const struct agx_kmt_luid *lui
+ 
+    /* GET_PARAMS is an escape (CONTRACT.md SS8) and its payload never
+     * changes, so it is fetched once here and agx_open_device()'s
+-    * ops.get_params() copies out of this. */
+-   ws->params_size = identity.params_blob_size;
+-   ws->params = malloc(ws->params_size);
++    * ops.get_params() copies out of this.
++    *
++    * G13/G14 (e.g. T8112 G14G / T6020 G14S) KMDs announce the 592-byte
++    * AGXW_PARAMS_GLOBAL_SIZE layout; allocate the full 616-byte
++    * drm_asahi_params_global zero-initialized (usc_generation=0,
++    * gpu_hal_generation=DRM_ASAHI_GPU_HAL_LEGACY, memory_limit=0,
++    * client_memory_limit=0) and request identity.params_blob_size bytes
++    * from the KMD escape. */
++   const uint32_t kmd_params_size = identity.params_blob_size;
++   ws->params_size = sizeof(struct drm_asahi_params_global);
++   ws->params = calloc(1, ws->params_size);
+    if (ws->params == NULL)
+       goto fail_adapter;
+    int params_status =
+-      d3dkmt_escape(ws, AGXW_ESC_GET_PARAMS, ws->params, ws->params_size);
++      d3dkmt_escape(ws, AGXW_ESC_GET_PARAMS, ws->params, kmd_params_size);
+    if (enum_log_enabled())
+       d3dkmt_log_flushed("NTAGX_ENUM get_params result=%d errno=%d size=%u\n",
+-              params_status, errno, ws->params_size);
++              params_status, errno, kmd_params_size);
+    if (params_status != 0) {
+       d3dkmt_report_unusable(
+          1, "GET_PARAMS failed (errno %d) for G%u%c chip 0x%04x; the KMD "
+@@ -4669,10 +4679,15 @@ agx_d3dkmt_open_device_rt(struct agx_device *dev, const struct agx_kmt_luid *lui
+    const enum agx_chip opened_chip = agx_chip_from_params(params);
+    const bool is_agx3_42bit = (params->gpu_generation >= 15u);
+    ws->m5_guard_required = agx_chip_g17_m5(opened_chip);
+-   /* Runtime-bridge mode requires a 42-bit unified AGX3+ adapter implementing
+-    * the v6 primary-write contract. */
++   /* Runtime-bridge mode supports both 42-bit unified AGX3+ adapters (v6
++    * primary-write contract) and G14 WDDM adapters (T8112/G14G v3..v5 submit
++    * contract with KMD-owned read-set and shadow coherence). */
++   const bool is_g14_wddm_bridge =
++      (params->gpu_generation == 14u &&
++       identity.submit_private_max_version >= AGXW_SUBMIT_PRIVATE_VERSION_V3);
+    if ((rt_bridge != NULL || agx_d3dkmt_bridge_enabled()) &&
+-       (!is_agx3_42bit || !agx_d3dkmt_identity_is_unified_v6(&identity)))
++       !(is_g14_wddm_bridge ||
++         (is_agx3_42bit && agx_d3dkmt_identity_is_unified_v6(&identity))))
+       goto fail_params;
+ 
+ 

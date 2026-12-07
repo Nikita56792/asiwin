@@ -1,0 +1,105 @@
+;
+; AppleMedia.inf - Multi-SoC Apple Silicon Hardware Media Engine KMDF Driver + MFT (1.0.0.2)
+;
+; Owns Apple Video Decoder (AVD0), Apple Video Encoder (AVE0), and
+; Apple JPEG Processor (AJP0/AJP1) hardware blocks + DART IOMMUs on Windows 11 ARM64,
+; and bundles the DCH-isolated Media Foundation COM MFT DLL (`AppleMediaMft.dll`)
+; in the Driver Store (`%13%`).
+;
+; COM / Media Foundation MFT Registration (DCH-compliant):
+;   This INF strictly uses Driver Store isolation (`DefaultDestDir = 13`, HKR-only
+;   registry directives). To register the bundled Media Foundation Decoder/Encoder
+;   MFT CLSIDs (`{A4E1D211-...}` / `{A4E1D212-...}`) with COM + `MFTRegister`, run:
+;     regsvr32 /s "<DriverStorePath>\AppleMediaMft.dll"
+;
+; Supported ACPI Hardware IDs:
+;   - ACPI\APPL000E : Generic Apple Silicon Hardware Media Engine
+;   - ACPI\APM08103 : Apple M1 (T8103) AVD / AVE / AJP Media Engine
+;   - ACPI\APM08112 : Apple M2 (T8112, Mac14,2) AVD / AVE / AJP / APR Media Engine
+;   - ACPI\APM06020 : Apple M2 Pro (T6020) Media Engine
+;   - ACPI\APM06021 : Apple M2 Max (T6021) Dual Media Engine
+;   - ACPI\APM08132 : Apple M4 (T8132) Media Engine (with HW AV1)
+;   - ACPI\APM06041 : Apple M4 Max (T6041, Mac16,5) Dual Media Engine (with HW AV1)
+;
+
+[Version]
+Signature="$WINDOWS NT$"
+Class=MEDIA
+ClassGuid={4d36e96c-e325-11ce-bfc1-08002be10318}
+Provider=%ProviderName%
+DriverVer=12/07/2026,1.0.0.2
+CatalogFile=AppleMedia.cat
+PnpLockdown=1
+
+[DestinationDirs]
+DefaultDestDir = 13
+
+[Manufacturer]
+%ProviderName%=AppleMediaModels,NTarm64.10.0...22000
+
+[AppleMediaModels.NTarm64.10.0...22000]
+%AppleMediaGeneric.DeviceDesc%=AppleMedia_Install,ACPI\APPL000E
+%AppleMediaT8103.DeviceDesc%=AppleMedia_Install,ACPI\APM08103
+%AppleMediaT8112.DeviceDesc%=AppleMedia_Install,ACPI\APM08112
+%AppleMediaT6020.DeviceDesc%=AppleMedia_Install,ACPI\APM06020
+%AppleMediaT6021.DeviceDesc%=AppleMedia_Install,ACPI\APM06021
+%AppleMediaT8132.DeviceDesc%=AppleMedia_Install,ACPI\APM08132
+%AppleMediaT6041.DeviceDesc%=AppleMedia_Install,ACPI\APM06041
+
+[AppleMedia_Install.NT]
+CopyFiles=AppleMedia_CopyFiles
+
+[AppleMedia_CopyFiles]
+AppleMedia.sys
+AppleMediaMft.dll
+
+[AppleMedia_Install.NT.Services]
+AddService=AppleMedia,0x00000002,AppleMedia_Service
+
+[AppleMedia_Service]
+DisplayName=%AppleMedia.ServiceDesc%
+ServiceType=1
+StartType=3
+ErrorControl=1
+ServiceBinary=%13%\AppleMedia.sys
+
+[AppleMedia_Install.NT.Wdf]
+KmdfService=AppleMedia,AppleMedia_Wdf
+
+[AppleMedia_Wdf]
+KmdfLibraryVersion=1.33
+
+[AppleMedia_Install.NT.Interfaces]
+AddInterface=%GUID_DEVINTERFACE_APPLE_MEDIA%,,AppleMedia_Interface
+
+[AppleMedia_Interface]
+AddReg=AppleMedia_Interface_AddReg
+
+[AppleMedia_Interface_AddReg]
+HKR,,FriendlyName,,%AppleMedia.FriendlyName%
+HKR,,MftDllPath,,%13%\AppleMediaMft.dll
+HKR,,MftDecoderClsid,,%CLSID_APPLE_MEDIA_DECODER_MFT%
+HKR,,MftEncoderClsid,,%CLSID_APPLE_MEDIA_ENCODER_MFT%
+
+[SourceDisksFiles]
+AppleMedia.sys=1
+AppleMediaMft.dll=1
+
+[SourceDisksNames]
+1=%DiskName%,,,
+
+[Strings]
+ProviderName="Apple Silicon Windows 11 Project"
+DiskName="Apple Silicon Hardware Media Engine Driver"
+GUID_DEVINTERFACE_APPLE_MEDIA="{A4E1D210-6B47-4E91-9C2F-8112414D4544}"
+CLSID_APPLE_MEDIA_DECODER_MFT="{A4E1D211-6B47-4E91-9C2F-8112414D4544}"
+CLSID_APPLE_MEDIA_ENCODER_MFT="{A4E1D212-6B47-4E91-9C2F-8112414D4544}"
+AppleMedia.FriendlyName="Apple Silicon Hardware Video Decode/Encode Engine (AVD/AVE)"
+AppleMediaGeneric.DeviceDesc="Apple Silicon Hardware Media Engine (AVD/AVE/AJP)"
+AppleMediaT8103.DeviceDesc="Apple M1 Hardware Media Engine (T8103 AVD/AVE/AJP)"
+AppleMediaT8112.DeviceDesc="Apple M2 Hardware Media Engine (T8112 AVD/AVE/AJP/APR)"
+AppleMediaT6020.DeviceDesc="Apple M2 Pro Hardware Media Engine (T6020 AVD/AVE/AJP/APR)"
+AppleMediaT6021.DeviceDesc="Apple M2 Max Hardware Media Engine (T6021 Dual Media Engine)"
+AppleMediaT8132.DeviceDesc="Apple M4 Hardware Media Engine (T8132 AVD+AV1/AVE/AJP/APR)"
+AppleMediaT6041.DeviceDesc="Apple M4 Max Hardware Media Engine (T6041 Dual Media Engine+AV1)"
+AppleMedia.ServiceDesc="Apple Silicon Hardware Media Driver (AVD / AVE2 / AJP / DART-T8110)"

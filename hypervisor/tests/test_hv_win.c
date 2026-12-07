@@ -26,6 +26,9 @@
 #include "hv_win_vmid.h"
 #include "hv_win_vuart.h"
 #include "hv_win_xhci.h"
+#include "hv_win_cam.c"
+#include "hv_win_cppc.c"
+#include "hv_win_sleep.c"
 
 /* SoC chip IDs */
 #define TEST_T8103 0x8103u
@@ -3741,11 +3744,14 @@ static void test_optin_mmio_flags_port0_guard_and_spi_remap(void)
     /* Raw guest SPI 697 must NOT alias remapped physical AIC 697 even when PCIe MSI is absent */
     CHECK(hv_win_msi_guest_to_aic(697u) == 0u);
 
-    /* Dynamic range allocations filling past 704 must skip 714, 715, and virtual GED0 716 */
+    /* Dynamic range allocations filling past 704 must skip 714..716 and 718..722 */
     u32 dyn_base = 0;
     CHECK(hv_win_msi_map_range(2000u, 192u, "pcie", &dyn_base) == 0 && dyn_base == 512u);
     CHECK(hv_win_msi_map_range(2200u, 10u, "x", &dyn_base) == 0 && dyn_base == 704u);
-    CHECK(hv_win_msi_map_range(2220u, 2u, "after-714-716", &dyn_base) == 0 && dyn_base == 717u);
+    CHECK(hv_win_msi_map_range(2220u, 2u, "after-714-716-718-722", &dyn_base) == 0 &&
+          dyn_base == 723u);
+    CHECK(hv_win_msi_map_irq(2222u, "slot-717", &dyn_base) == 0 && dyn_base == 717u);
+    CHECK(hv_win_msi_map_irq(2223u, "skip-718-722", &dyn_base) == 0 && dyn_base == 725u);
 
     /* T8132 256-vector PCIe handoff clamps cleanly to 192 ([512..703]) when 714/715 is registered */
     hv_win_msi_reset();
@@ -5540,6 +5546,7 @@ struct mock_agx_env {
     u64 ram_end;
     u32 ps_gfx_reg;
     u32 ps_gfx_set_count;
+    u32 ps_gfx_auto_enable_count;
     u8 ps_gfx_modes[16];
     bool ps_gfx_fail_set;
     bool fill_zero_placeholder;
@@ -5653,6 +5660,13 @@ static int mock_agx_ps_gfx_set_mode(u64 pa, u8 target_mode)
     return 0;
 }
 
+static void mock_agx_ps_gfx_set_auto_enable(u64 pa)
+{
+    CHECK(pa == HV_WIN_AGX_T8112_PS_GFX_PA);
+    g_agx_mock.ps_gfx_auto_enable_count++;
+    g_agx_mock.ps_gfx_reg |= HV_WIN_AGX_PMGR_AUTO_ENABLE;
+}
+
 static const struct hv_win_agx_ops g_mock_agx_ops = {
     .map_normal_wb = mock_agx_map_wb,
     .map_mmio_hook = mock_agx_map_hook,
@@ -5663,6 +5677,7 @@ static const struct hv_win_agx_ops g_mock_agx_ops = {
     .fill_initdata = mock_agx_fill_initdata,
     .ps_gfx_read = mock_agx_ps_gfx_read,
     .ps_gfx_set_mode = mock_agx_ps_gfx_set_mode,
+    .ps_gfx_set_auto_enable = mock_agx_ps_gfx_set_auto_enable,
 };
 
 static struct hv_win_agx_prepare_cfg make_mac14_2_g14g_cfg(bool hook)
@@ -6073,13 +6088,50 @@ static void test_agx_hvc_info_ps_gfx_and_vmid_orthogonality(void)
     CHECK(hv_win_agx_get_state()->ps_gfx_blocked_writes == blocked_before + 6ULL);
     CHECK(g_agx_mock.ps_gfx_set_count == sets_before);
 
-    /* Valid 32-bit write to exact ps_gfx PA succeeds */
+    /* Valid 32-bit write to exact ps_gfx PA succeeds (including ACTIVE | PMGR_AUTO_ENABLE BIT(28)) */
     v = 0x0ULL;
     CHECK(hv_win_agx_ps_gfx_mmio_access(HV_WIN_AGX_T8112_PS_GFX_PA, &v, true, 2));
     CHECK(hv_win_agx_ps_gfx_mmio_access(HV_WIN_AGX_T8112_PS_GFX_PA, &v, false, 2) && v == 0x00ULL);
     v = 0xFULL;
     CHECK(hv_win_agx_ps_gfx_mmio_access(HV_WIN_AGX_T8112_PS_GFX_PA, &v, true, 2));
     CHECK(hv_win_agx_ps_gfx_mmio_access(HV_WIN_AGX_T8112_PS_GFX_PA, &v, false, 2) && v == 0xFFULL);
+
+    /* ACTIVE | BIT(28) (apple_pmgr_single_gpu_enable_auto) -> BIT(28) readback succeeds */
+    u32 auto_before = g_agx_mock.ps_gfx_auto_enable_count;
+    v = (u64)HV_WIN_AGX_PMGR_AUTO_ENABLE | 0xFFULL;
+    CHECK(hv_win_agx_ps_gfx_mmio_access(HV_WIN_AGX_T8112_PS_GFX_PA, &v, true, 2));
+    CHECK(g_agx_mock.ps_gfx_auto_enable_count == auto_before + 1u);
+    v = 0ULL;
+    CHECK(hv_win_agx_ps_gfx_mmio_access(HV_WIN_AGX_T8112_PS_GFX_PA, &v, false, 2));
+    CHECK((v & HV_WIN_AGX_PMGR_AUTO_ENABLE) != 0ULL && (v & 0xFFULL) == 0xFFULL);
+
+    /* PWRGATE | BIT(28) must NOT set BIT(28) */
+    v = (u64)HV_WIN_AGX_PMGR_AUTO_ENABLE | (u64)HV_WIN_AGX_PMGR_PS_PWRGATE;
+    CHECK(hv_win_agx_ps_gfx_mmio_access(HV_WIN_AGX_T8112_PS_GFX_PA, &v, true, 2));
+    CHECK(hv_win_agx_ps_gfx_mmio_access(HV_WIN_AGX_T8112_PS_GFX_PA, &v, false, 2) && v == 0x00ULL);
+    CHECK(g_agx_mock.ps_gfx_auto_enable_count == auto_before + 1u);
+
+    /* RESET (BIT(31)) and DEV_DISABLE (BIT(10)) writes MUST remain blocked! */
+    blocked_before = hv_win_agx_get_state()->ps_gfx_blocked_writes;
+    sets_before = g_agx_mock.ps_gfx_set_count;
+    v = (u64)HV_WIN_AGX_PMGR_RESET | (u64)HV_WIN_AGX_PMGR_PS_ACTIVE;
+    CHECK(hv_win_agx_ps_gfx_mmio_access(HV_WIN_AGX_T8112_PS_GFX_PA, &v, true, 2));
+    v = (u64)HV_WIN_AGX_PMGR_RESET | (u64)HV_WIN_AGX_PMGR_AUTO_ENABLE |
+        (u64)HV_WIN_AGX_PMGR_PS_ACTIVE;
+    CHECK(hv_win_agx_ps_gfx_mmio_access(HV_WIN_AGX_T8112_PS_GFX_PA, &v, true, 2));
+    v = (u64)HV_WIN_AGX_PMGR_DEV_DISABLE | (u64)HV_WIN_AGX_PMGR_PS_ACTIVE;
+    CHECK(hv_win_agx_ps_gfx_mmio_access(HV_WIN_AGX_T8112_PS_GFX_PA, &v, true, 2));
+    v = (u64)HV_WIN_AGX_PMGR_DEV_DISABLE | (u64)HV_WIN_AGX_PMGR_PS_PWRGATE;
+    CHECK(hv_win_agx_ps_gfx_mmio_access(HV_WIN_AGX_T8112_PS_GFX_PA, &v, true, 2));
+    CHECK(hv_win_agx_get_state()->ps_gfx_blocked_writes == blocked_before + 4ULL);
+    CHECK(g_agx_mock.ps_gfx_set_count == sets_before);
+    CHECK(g_agx_mock.ps_gfx_reg == 0x00u);
+
+    /* Restore ACTIVE | BIT(28) */
+    v = (u64)HV_WIN_AGX_PMGR_AUTO_ENABLE | (u64)HV_WIN_AGX_PMGR_PS_ACTIVE;
+    CHECK(hv_win_agx_ps_gfx_mmio_access(HV_WIN_AGX_T8112_PS_GFX_PA, &v, true, 2));
+    CHECK(hv_win_agx_ps_gfx_mmio_access(HV_WIN_AGX_T8112_PS_GFX_PA, &v, false, 2));
+    CHECK((v & HV_WIN_AGX_PMGR_AUTO_ENABLE) != 0ULL && (v & 0xFFULL) == 0xFFULL);
 
     /* 5. Strict orthogonality with hv_win_vmid UAT TLBI HVCs (0xC6000010..13) */
     static const u64 other_hvcs[] = {
@@ -6106,6 +6158,596 @@ static void test_agx_hvc_info_ps_gfx_and_vmid_orthogonality(void)
 
     hv_win_agx_set_ops(NULL);
     hv_win_agx_reset();
+}
+
+/* ============================================================================
+ * Wave 32 Additive Unit Tests:
+ *   33. Warm-reboot pristine iBoot GPU UAT carveout snapshot (288 KiB) + GFX-ASC quiesce
+ *   34. Modern Standby S0ix HVC (0xC6000037) + CYC_OVRD deep-WFI + SMC IRQ 502/999 + GED0 716
+ *   35. EL2 CPPC v3 4 KiB Dynamic CPU Frequency Feedback Page (0xF4009000)
+ *   36. AppleCamera Live 1080p ISP HVC (0xC6000036) & BAR3..6 ABI
+ * ============================================================================ */
+
+struct w32_agx_snap_env {
+    u8 backing[0x24000];
+    u8 ttbs[0x4000];
+    u8 pt[0x40000];
+    u8 handoff[0x4000];
+    u8 snap[0x48000];
+    u32 ps_gfx_reg;
+    bool asc_running;
+    u32 asc_stop_cnt;
+    u32 asc_i2a_pending;
+    u32 clear_auto_cnt;
+    u32 cache_clean_cnt;
+    u64 cache_clean_bytes;
+};
+static struct w32_agx_snap_env g_w32_agx;
+
+static int w32_agx_map_wb(u64 ipa, u64 pa, u64 size)
+{
+    (void)ipa;
+    (void)pa;
+    (void)size;
+    return 0;
+}
+static int w32_agx_map_hook(u64 ipa, u64 size)
+{
+    (void)ipa;
+    (void)size;
+    return 0;
+}
+static bool w32_agx_is_ram(u64 ipa)
+{
+    (void)ipa;
+    return false;
+}
+static u64 w32_agx_alloc_res(size_t size, void **va_out)
+{
+    if (size > sizeof(g_w32_agx.backing))
+        return 0ULL;
+    if (va_out)
+        *va_out = g_w32_agx.backing;
+    return 0xbde540000ULL;
+}
+static void w32_agx_cache_clean(void *va, size_t size)
+{
+    (void)va;
+    g_w32_agx.cache_clean_cnt++;
+    g_w32_agx.cache_clean_bytes += size;
+}
+static int w32_agx_query_sizes(u32 *maj, u32 *min, u32 os_fw[3], size_t *a, size_t *b, size_t *g)
+{
+    *maj = HV_WIN_AGX_T8112_FW_MAJ;
+    *min = HV_WIN_AGX_T8112_FW_MIN;
+    os_fw[0] = 13u;
+    os_fw[1] = 5u;
+    os_fw[2] = 0u;
+    *a = HV_WIN_AGX_T8112_HWDATA_A_SIZE;
+    *b = HV_WIN_AGX_T8112_HWDATA_B_SIZE;
+    *g = HV_WIN_AGX_T8112_GLOBALS_SIZE;
+    return 0;
+}
+static int w32_agx_fill_initdata(void *a, size_t ac, void *b, size_t bc, void *g, size_t gc,
+                                 struct hv_win_agx_initdata_meta *m)
+{
+    (void)ac;
+    (void)bc;
+    (void)gc;
+    memset(a, 0xA5, HV_WIN_AGX_T8112_HWDATA_A_SIZE);
+    memset(b, 0x5A, HV_WIN_AGX_T8112_HWDATA_B_SIZE);
+    memset(g, 0x3C, HV_WIN_AGX_T8112_GLOBALS_SIZE);
+    m->compat_maj = 13u;
+    m->compat_min = 5u;
+    m->os_fw[0] = 13u;
+    m->os_fw[1] = 5u;
+    m->os_fw[2] = 0u;
+    m->gpu_rev_id = 3u;
+    m->hw_core_mask = 0x1fdu;
+    m->active_cores = 8u;
+    m->data_a_size = HV_WIN_AGX_T8112_HWDATA_A_SIZE;
+    m->data_b_size = HV_WIN_AGX_T8112_HWDATA_B_SIZE;
+    m->globals_size = HV_WIN_AGX_T8112_GLOBALS_SIZE;
+    return 0;
+}
+static u32 w32_agx_ps_read(u64 pa)
+{
+    (void)pa;
+    return g_w32_agx.ps_gfx_reg;
+}
+static int w32_agx_ps_set(u64 pa, u8 mode)
+{
+    (void)pa;
+    g_w32_agx.ps_gfx_reg = ((u32)(mode & 0xFu) << 4) | (u32)(mode & 0xFu);
+    return 0;
+}
+static void w32_agx_ps_auto_set(u64 pa)
+{
+    (void)pa;
+    g_w32_agx.ps_gfx_reg |= HV_WIN_AGX_PMGR_AUTO_ENABLE;
+}
+static void *w32_agx_alloc_snap(size_t size)
+{
+    return (size <= sizeof(g_w32_agx.snap)) ? g_w32_agx.snap : NULL;
+}
+static void *w32_agx_phys_to_va(u64 pa)
+{
+    if (pa == 0xbfffb8000ULL)
+        return g_w32_agx.ttbs;
+    if (pa == 0xbfff78000ULL)
+        return g_w32_agx.pt;
+    if (pa == 0xbfff70000ULL)
+        return g_w32_agx.handoff;
+    return NULL;
+}
+static bool w32_agx_asc_running(u64 base)
+{
+    CHECK(base == HV_WIN_AGX_T8112_GFX_ASC_MMIO_PA);
+    return g_w32_agx.asc_running;
+}
+static u32 w32_agx_asc_stop(u64 base)
+{
+    CHECK(base == HV_WIN_AGX_T8112_GFX_ASC_MMIO_PA);
+    g_w32_agx.asc_running = false;
+    g_w32_agx.asc_stop_cnt++;
+    u32 d = g_w32_agx.asc_i2a_pending;
+    g_w32_agx.asc_i2a_pending = 0u;
+    return d;
+}
+static void w32_agx_ps_auto_clear(u64 pa)
+{
+    CHECK(pa == HV_WIN_AGX_T8112_PS_GFX_PA);
+    g_w32_agx.clear_auto_cnt++;
+    g_w32_agx.ps_gfx_reg &= ~HV_WIN_AGX_PMGR_AUTO_ENABLE;
+}
+
+static void test_agx_warm_reboot_pristine_uat_snapshot(void)
+{
+    memset(&g_w32_agx, 0, sizeof(g_w32_agx));
+    g_w32_agx.ps_gfx_reg = 0xFFu;
+    for (size_t i = 0; i < sizeof(g_w32_agx.ttbs); i++)
+        g_w32_agx.ttbs[i] = (u8)((i * 5u + 1u) & 0xFFu);
+    for (size_t i = 0; i < sizeof(g_w32_agx.pt); i++)
+        g_w32_agx.pt[i] = (u8)((i * 11u + 2u) & 0xFFu);
+    for (size_t i = 0; i < sizeof(g_w32_agx.handoff); i++)
+        g_w32_agx.handoff[i] = (u8)((i * 17u + 3u) & 0xFFu);
+
+    u32 crc_ttbs = hv_win_agx_crc32(g_w32_agx.ttbs, sizeof(g_w32_agx.ttbs));
+    u32 crc_pt = hv_win_agx_crc32(g_w32_agx.pt, sizeof(g_w32_agx.pt));
+    u32 crc_ho = hv_win_agx_crc32(g_w32_agx.handoff, sizeof(g_w32_agx.handoff));
+
+    struct hv_win_agx_ops ops = {
+        .map_normal_wb = w32_agx_map_wb,
+        .map_mmio_hook = w32_agx_map_hook,
+        .is_ram_mapped = w32_agx_is_ram,
+        .alloc_reserved = w32_agx_alloc_res,
+        .cache_clean = w32_agx_cache_clean,
+        .query_initdata_sizes = w32_agx_query_sizes,
+        .fill_initdata = w32_agx_fill_initdata,
+        .ps_gfx_read = w32_agx_ps_read,
+        .ps_gfx_set_mode = w32_agx_ps_set,
+        .ps_gfx_set_auto_enable = w32_agx_ps_auto_set,
+        .alloc_snapshot = w32_agx_alloc_snap,
+        .phys_to_va = w32_agx_phys_to_va,
+        .gfx_asc_is_running = w32_agx_asc_running,
+        .gfx_asc_stop_and_drain = w32_agx_asc_stop,
+        .ps_gfx_clear_auto_enable = w32_agx_ps_auto_clear,
+    };
+
+    struct hv_win_agx_prepare_cfg cfg;
+    memset(&cfg, 0, sizeof(cfg));
+    cfg.chip_id = HV_WIN_AGX_T8112_CHIP_ID;
+    cfg.pa_bits = 36u;
+    cfg.min_dram_pa = HV_WIN_AGX_MIN_DRAM_PA;
+    cfg.sgx_spi = HV_WIN_PLAT_AGX0_SPI;
+    cfg.gfx_asc_spi = HV_WIN_PLAT_GFX_ASC_SPI;
+    cfg.sgx_mmio_base = 0x204000000ULL;
+    cfg.sgx_mmio_size = 0x4000000ULL;
+    cfg.gfx_asc_mmio_base = HV_WIN_AGX_T8112_GFX_ASC_MMIO_PA;
+    cfg.gfx_asc_mmio_size = 0x6c000ULL;
+    cfg.ps_gfx_pa = HV_WIN_AGX_T8112_PS_GFX_PA;
+    cfg.install_ps_gfx_hook = true;
+    cfg.iboot.ttbs_base = 0xbfffb8000ULL;
+    cfg.iboot.ttbs_size = 0x4000ULL;
+    cfg.iboot.pagetables_base = 0xbfff78000ULL;
+    cfg.iboot.pagetables_size = 0x40000ULL;
+    cfg.iboot.handoff_base = 0xbfff70000ULL;
+    cfg.iboot.handoff_size = 0x4000ULL;
+
+    hv_win_agx_reset();
+    hv_win_agx_set_ops(&ops);
+    CHECK(hv_win_agx_prepare_g14g_with_cfg(&cfg) == 0);
+    const struct hv_win_agx_state *st = hv_win_agx_get_state();
+    CHECK(st->uat_snapshot_valid && st->uat_snapshot_size == 0x48000ULL);
+    CHECK(st->uat_snapshot_restore_count == 0ULL);
+
+    /* Dirty UAT carveouts + leave GFX-ASC running + set PMGR_AUTO_ENABLE */
+    memset(g_w32_agx.ttbs, 0xFF, sizeof(g_w32_agx.ttbs));
+    memset(g_w32_agx.pt, 0xAA, sizeof(g_w32_agx.pt));
+    memset(g_w32_agx.handoff, 0x55, sizeof(g_w32_agx.handoff));
+    g_w32_agx.asc_running = true;
+    g_w32_agx.asc_i2a_pending = 5u;
+    g_w32_agx.ps_gfx_reg = HV_WIN_AGX_PMGR_AUTO_ENABLE | 0xFFu;
+
+    hv_win_agx_disable_guest_access();
+    CHECK(st->uat_snapshot_valid && !st->ready);
+
+    u32 cc_before = g_w32_agx.cache_clean_cnt;
+    CHECK(hv_win_agx_prepare_g14g_with_cfg(&cfg) == 0);
+    CHECK(!g_w32_agx.asc_running && g_w32_agx.asc_stop_cnt == 1u);
+    CHECK(g_w32_agx.asc_i2a_pending == 0u && st->gfx_asc_i2a_drained_total == 5ULL);
+    CHECK((g_w32_agx.ps_gfx_reg & HV_WIN_AGX_PMGR_AUTO_ENABLE) == 0u);
+    CHECK(st->uat_snapshot_restore_count == 1ULL);
+    CHECK(g_w32_agx.cache_clean_cnt >= cc_before + 3u);
+    CHECK(hv_win_agx_crc32(g_w32_agx.ttbs, sizeof(g_w32_agx.ttbs)) == crc_ttbs);
+    CHECK(hv_win_agx_crc32(g_w32_agx.pt, sizeof(g_w32_agx.pt)) == crc_pt);
+    CHECK(hv_win_agx_crc32(g_w32_agx.handoff, sizeof(g_w32_agx.handoff)) == crc_ho);
+
+    hv_win_agx_set_ops(NULL);
+    hv_win_agx_reset();
+}
+
+struct w32_sleep_env {
+    u64 ticks;
+    u64 freq;
+    bool cyc_safe;
+    bool standalone;
+    u32 disp_bl;
+    u32 kbd_bl;
+    u32 lid_closed;
+    bool panel_on;
+    u32 tick_hz;
+    u32 wdt_susp;
+    u32 wdt_res;
+    u32 xhci_susp;
+    u32 xhci_res;
+    bool smc_armed;
+    u32 ged_evts;
+    u32 ged_pulses;
+};
+static struct w32_sleep_env g_w32_slp;
+
+static u64 w32_slp_ticks(void) { return g_w32_slp.ticks; }
+static u64 w32_slp_freq(void) { return g_w32_slp.freq; }
+static bool w32_slp_cyc(void) { return g_w32_slp.cyc_safe; }
+static bool w32_slp_sa(void) { return g_w32_slp.standalone; }
+static u32 w32_slp_get_bl(void) { return g_w32_slp.disp_bl; }
+static void w32_slp_set_bl(u32 p) { g_w32_slp.disp_bl = p; }
+static u32 w32_slp_get_kbd(void) { return g_w32_slp.kbd_bl; }
+static void w32_slp_set_kbd(u32 l) { g_w32_slp.kbd_bl = l; }
+static void w32_slp_panel(bool on) { g_w32_slp.panel_on = on; }
+static void w32_slp_tick(u32 hz) { g_w32_slp.tick_hz = hz; }
+static void w32_slp_wdt_s(void) { g_w32_slp.wdt_susp++; }
+static void w32_slp_wdt_r(void) { g_w32_slp.wdt_res++; }
+static void w32_slp_xhci_s(void) { g_w32_slp.xhci_susp++; }
+static void w32_slp_xhci_r(void) { g_w32_slp.xhci_res++; }
+static void w32_slp_smc(bool arm) { g_w32_slp.smc_armed = arm; }
+static u32 w32_slp_lid(void) { return g_w32_slp.lid_closed; }
+static void w32_slp_ged(u32 ev, bool clr)
+{
+    if (clr)
+        g_w32_slp.lid_closed = 0u;
+    g_w32_slp.ged_evts |= ev;
+    g_w32_slp.ged_pulses++;
+}
+
+static void test_sleep_ctrl_hvc_deep_wfi_and_smc_irq502(void)
+{
+    CHECK(HV_PSCI_WAKE_IRQ_SMC == 502u);
+    static const u32 t8112_smc[4] = {499u, 500u, 501u, 502u};
+    static const u32 t6041_smc[4] = {996u, 997u, 998u, 999u};
+    CHECK(hv_win_psci_select_smc_wake_irq(t8112_smc, 4u) == 502u);
+    CHECK(hv_win_psci_select_smc_wake_irq(t6041_smc, 4u) == 999u);
+    CHECK(!hv_win_psci_should_use_deep_wfi(true, false, HV_PSCI_WAIT_STANDBY, 1u));
+    CHECK(!hv_win_psci_should_use_deep_wfi(true, false, HV_PSCI_WAIT_STANDBY, 2u));
+    CHECK(hv_win_psci_should_use_deep_wfi(true, true, HV_PSCI_WAIT_STANDBY, 1u));
+    CHECK(!hv_win_psci_should_use_deep_wfi(false, true, HV_PSCI_WAIT_SYSTEM, 2u));
+
+    memset(&g_w32_slp, 0, sizeof(g_w32_slp));
+    g_w32_slp.freq = 24000000ULL;
+    g_w32_slp.ticks = 24000000ULL * 50ULL;
+    g_w32_slp.cyc_safe = true;
+    g_w32_slp.disp_bl = 80u;
+    g_w32_slp.kbd_bl = 200u;
+    g_w32_slp.panel_on = true;
+    g_w32_slp.tick_hz = 240u;
+
+    struct hv_win_sleep_ops sops = {
+        .read_cntpct = w32_slp_ticks,
+        .read_cntfrq = w32_slp_freq,
+        .cyc_ovrd_safe = w32_slp_cyc,
+        .is_standalone = w32_slp_sa,
+        .get_display_bl = w32_slp_get_bl,
+        .set_display_bl = w32_slp_set_bl,
+        .get_kbd_bl = w32_slp_get_kbd,
+        .set_kbd_bl = w32_slp_set_kbd,
+        .set_panel_power = w32_slp_panel,
+        .set_tick_hz = w32_slp_tick,
+        .wdt_suspend = w32_slp_wdt_s,
+        .wdt_resume = w32_slp_wdt_r,
+        .xhci_suspend_soft = w32_slp_xhci_s,
+        .xhci_resume_soft = w32_slp_xhci_r,
+        .arm_smc_wake = w32_slp_smc,
+        .get_lid_closed = w32_slp_lid,
+        .inject_ged0_event = w32_slp_ged,
+    };
+    hv_win_sleep_reset();
+    hv_win_sleep_set_ops(&sops);
+
+    u64 x0 = HV_WIN_HVC_SLEEP_CTRL;
+    CHECK(hv_win_sleep_dispatch_hvc(&x0, APPLE_SLEEP_OP_GET_CAPS, 0ULL, 0ULL) && x0 == 0x1FFULL);
+
+    g_w32_slp.lid_closed = 1u;
+    x0 = HV_WIN_HVC_SLEEP_CTRL;
+    CHECK(hv_win_sleep_dispatch_hvc(&x0, APPLE_SLEEP_OP_ENTER_STANDBY, APPLE_SLEEP_LEVEL_DEEP_DRIPS,
+                                    APPLE_SLEEP_WAKE_DEFAULT_MASK) &&
+          x0 == 0ULL);
+    CHECK(hv_win_sleep_is_standby() && hv_win_sleep_display_blanked() &&
+          hv_win_sleep_is_deep_wfi_active());
+    CHECK(g_w32_slp.tick_hz == 2u && !g_w32_slp.panel_on && g_w32_slp.kbd_bl == 0u &&
+          g_w32_slp.smc_armed);
+
+    g_w32_slp.ticks += 24000000ULL * 3ULL;
+    hv_win_sleep_on_wake_event(APPLE_SLEEP_WAKE_LID_OPEN | APPLE_SLEEP_WAKE_PWRBTN);
+    CHECK(g_w32_slp.lid_closed == 0u);
+    CHECK((g_w32_slp.ged_evts & (HV_WIN_BL_EVT_LID_CHANGED | HV_WIN_BL_EVT_PWRBTN)) ==
+          (HV_WIN_BL_EVT_LID_CHANGED | HV_WIN_BL_EVT_PWRBTN));
+
+    x0 = HV_WIN_HVC_SLEEP_CTRL;
+    CHECK(hv_win_sleep_dispatch_hvc(&x0, APPLE_SLEEP_OP_EXIT_STANDBY, 0ULL, 0ULL));
+    CHECK((x0 & APPLE_SLEEP_SMCCC_ERR_BIT) == 0ULL);
+    CHECK(((x0 >> APPLE_SLEEP_EXIT_RES_SHIFT) & APPLE_SLEEP_EXIT_RES_MASK) == 3000000ULL);
+    CHECK(!hv_win_sleep_is_standby() && !hv_win_sleep_display_blanked());
+    CHECK(g_w32_slp.panel_on && g_w32_slp.disp_bl == 80u && g_w32_slp.kbd_bl == 200u &&
+          g_w32_slp.tick_hz == 240u);
+
+    x0 = HV_WIN_HVC_SLEEP_CTRL;
+    CHECK(hv_win_sleep_dispatch_hvc(&x0, APPLE_SLEEP_OP_QUERY_STATUS, 0ULL, 0ULL));
+    CHECK((x0 & APPLE_SLEEP_SMCCC_ERR_BIT) == 0ULL);
+    CHECK(((x0 >> APPLE_SLEEP_STATUS_RES_SHIFT) & APPLE_SLEEP_STATUS_RES_MASK) == 3000000ULL);
+
+    /* OP 5 PULSE_PWRBTN: Touch ID power button -> EVTS bit 3 (0x08) + GED0 SPI 716 */
+    CHECK(HV_WIN_SLEEP_OP_PULSE_PWRBTN == 5u);
+    CHECK(APPLE_SLEEP_OP_PULSE_PWRBTN == 5u);
+    g_w32_slp.ged_evts = 0u;
+    g_w32_slp.lid_closed = 1u;
+    u32 slp_pulses_before = g_w32_slp.ged_pulses;
+    const struct hv_win_sleep_state *sst = hv_win_sleep_get_state();
+    u64 slp_ged_before = sst->ged0_inject_count;
+    CHECK(sst->pwrbtn_pulse_count == 0ULL);
+
+    x0 = HV_WIN_HVC_SLEEP_CTRL;
+    CHECK(hv_win_sleep_dispatch_hvc(&x0, HV_WIN_SLEEP_OP_PULSE_PWRBTN, 0ULL, 0ULL));
+    CHECK(x0 == 0ULL);
+    CHECK(g_w32_slp.ged_evts == HV_WIN_BL_EVT_PWRBTN);
+    CHECK((g_w32_slp.ged_evts & (HV_WIN_BL_EVT_LID_CHANGED | HV_WIN_BL_EVT_AC_CHANGED)) == 0u);
+    CHECK(g_w32_slp.lid_closed == 1u);
+    CHECK(g_w32_slp.ged_pulses == slp_pulses_before + 1u);
+    CHECK(sst->ged0_inject_count == slp_ged_before + 1ULL);
+    CHECK(sst->pwrbtn_pulse_count == 1ULL);
+    CHECK((sst->last_wake_reason & APPLE_SLEEP_WAKE_PWRBTN) != 0u);
+    CHECK((sst->last_wake_reason & APPLE_SLEEP_WAKE_AC_PLUG) == 0u);
+
+    x0 = HV_WIN_HVC_SLEEP_CTRL;
+    CHECK(hv_win_sleep_dispatch_hvc(&x0, HV_WIN_SLEEP_OP_PULSE_PWRBTN, 0ULL, 0ULL) && x0 == 0ULL);
+    CHECK(g_w32_slp.ged_pulses == slp_pulses_before + 2u);
+    CHECK(sst->pwrbtn_pulse_count == 2ULL);
+
+    hv_win_sleep_set_ops(NULL);
+    hv_win_sleep_reset();
+}
+
+struct w32_cppc_env {
+    u64 ticks;
+    u32 e_ps;
+    u32 p_ps;
+};
+static struct w32_cppc_env g_w32_cppc;
+
+static u64 w32_cppc_ticks(void) { return g_w32_cppc.ticks; }
+static u64 w32_cppc_freq(void) { return 24000000ULL; }
+static bool w32_cppc_read_ps(u64 base, u32 *out)
+{
+    if (base == 0x210E00000ULL) {
+        *out = g_w32_cppc.e_ps;
+        return true;
+    }
+    if (base == 0x211E00000ULL) {
+        *out = g_w32_cppc.p_ps;
+        return true;
+    }
+    return false;
+}
+static bool w32_cppc_write_ps(u64 base, u32 cid, u32 ps)
+{
+    (void)cid;
+    if (base == 0x210E00000ULL) {
+        g_w32_cppc.e_ps = ps;
+        return true;
+    }
+    if (base == 0x211E00000ULL) {
+        g_w32_cppc.p_ps = ps;
+        return true;
+    }
+    return false;
+}
+
+static void test_cppc_v3_dynamic_freq_feedback_page(void)
+{
+    g_w32_cppc.ticks = 24000000ULL;
+    g_w32_cppc.e_ps = 1u;  /* 600 MHz */
+    g_w32_cppc.p_ps = 17u; /* 3492 MHz */
+
+    struct hv_win_cppc_ops cops = {
+        .read_cntpct = w32_cppc_ticks,
+        .read_cntfrq = w32_cppc_freq,
+        .read_cluster_pstate = w32_cppc_read_ps,
+        .write_cluster_pstate = w32_cppc_write_ps,
+    };
+    hv_win_cppc_set_ops(&cops);
+
+    struct hv_win_cppc_cpu_cfg cpus[8];
+    for (u32 i = 0u; i < 8u; i++) {
+        memset(&cpus[i], 0, sizeof(cpus[i]));
+        cpus[i].cpu_id = i;
+        cpus[i].cluster_id = (i < 4u) ? 0u : 1u;
+        cpus[i].cluster_type = (i < 4u) ? 'E' : 'P';
+    }
+    CHECK(hv_win_cppc_init_topology(TEST_T8112, cpus, 8u) == 0);
+
+    u64 v = 0ULL;
+    u64 c0 = HV_WIN_CPPC_MMIO_BASE;
+    u64 c4 = HV_WIN_CPPC_MMIO_BASE + 4u * HV_WIN_CPPC_CPU_STRIDE;
+    CHECK(hv_win_cppc_mmio_access(c0 + HV_WIN_CPPC_REG_HIGHEST_PERF, &v, false, 2) && v == 2424ULL);
+    CHECK(hv_win_cppc_mmio_access(c4 + HV_WIN_CPPC_REG_HIGHEST_PERF, &v, false, 2) && v == 3492ULL);
+    CHECK(hv_win_cppc_mmio_access(c4 + HV_WIN_CPPC_REG_NOMINAL_PERF, &v, false, 2) && v == 2424ULL);
+    CHECK(hv_win_cppc_mmio_access(c0 + HV_WIN_CPPC_REG_LOWEST_PERF, &v, false, 2) && v == 600ULL);
+
+    g_w32_cppc.ticks += 240000ULL; /* 10,000 us */
+    u64 r0 = 0ULL, d0 = 0ULL, r4 = 0ULL, d4 = 0ULL;
+    CHECK(hv_win_cppc_mmio_access(c0 + HV_WIN_CPPC_REG_REF_COUNTER, &r0, false, 3));
+    CHECK(hv_win_cppc_mmio_access(c0 + HV_WIN_CPPC_REG_DELIV_COUNTER, &d0, false, 3));
+    CHECK(r0 == 24240000ULL && d0 == 6000000ULL);
+
+    CHECK(hv_win_cppc_mmio_access(c4 + HV_WIN_CPPC_REG_REF_COUNTER, &r4, false, 3));
+    CHECK(hv_win_cppc_mmio_access(c4 + HV_WIN_CPPC_REG_DELIV_COUNTER, &d4, false, 3));
+    CHECK(r4 == 24240000ULL && d4 == 34920000ULL);
+
+    hv_win_cppc_set_ops(NULL);
+    hv_win_cppc_reset();
+}
+
+static u8 g_w32_cam_ram[4096];
+static bool w32_cam_is_ram(u64 ipa)
+{
+    return ipa >= 0x820000000ULL && ipa < 0x820000000ULL + sizeof(g_w32_cam_ram);
+}
+static void *w32_cam_phys_to_va(u64 pa)
+{
+    return w32_cam_is_ram(pa) ? (g_w32_cam_ram + (pa - 0x820000000ULL)) : NULL;
+}
+
+static void test_camera_hvc_0xC6000036_and_bar36_abi(void)
+{
+    memset(g_w32_cam_ram, 0, sizeof(g_w32_cam_ram));
+    struct hv_win_cam_ops cam_ops = {
+        .is_ram_mapped = w32_cam_is_ram,
+        .phys_to_va = w32_cam_phys_to_va,
+    };
+    hv_win_cam_reset();
+    hv_win_cam_set_ops(&cam_ops);
+
+    struct hv_win_cam_info ci;
+    memset(&ci, 0, sizeof(ci));
+    ci.magic = HV_WIN_CAM_INFO_MAGIC;
+    ci.version = HV_WIN_CAM_INFO_VER;
+    ci.flags = HV_WIN_CAM_FLAG_FW_LOADED | HV_WIN_CAM_FLAG_DAPF_INIT;
+    ci.platform_id = HV_WIN_CAM_T8112_PLATFORM_ID;
+    ci.seg0_phys = 0xBFA000000ULL;
+    ci.seg0_iova = 0x0ULL;
+    ci.seg0_size = 0x400000ULL;
+    ci.seg1_phys = 0xBFA400000ULL;
+    ci.seg1_iova = 0x400000ULL;
+    ci.seg1_size = 0x200000ULL;
+    ci.heap_phys = 0xBFA600000ULL;
+    ci.heap_iova = 0x600000ULL;
+    ci.heap_size = 0xA00000ULL;
+    ci.heap_top = 0x1000000ULL;
+    ci.vm_size = HV_WIN_CAM_DEFAULT_VM_SIZE;
+    ci.dart_count = 3u;
+    CHECK(hv_win_cam_configure(TEST_T8112, &ci) == 0);
+
+    u64 x0 = HV_WIN_HVC_CAM_INFO, x1 = 0x820000000ULL, x2 = 0x70ULL, x3 = 0ULL;
+    CHECK(hv_win_cam_dispatch_hvc(&x0, &x1, &x2, &x3) && x0 == HV_WIN_CAM_STATUS_OK);
+    CHECK(x1 == (((u64)TEST_T8112 << 32) | (u64)ci.flags));
+    CHECK(x2 == (((u64)14u << 32) | 3ULL));
+    CHECK(x3 == ci.heap_top);
+    CHECK(memcmp(g_w32_cam_ram, &ci, sizeof(ci)) == 0);
+
+    /* Non-RAM PA rejected cleanly */
+    x0 = HV_WIN_HVC_CAM_INFO;
+    x1 = HV_WIN_CAM_T8112_MBOX_PA;
+    x2 = 0x70ULL;
+    CHECK(hv_win_cam_dispatch_hvc(&x0, &x1, &x2, &x3) && x0 == HV_WIN_CAM_STATUS_INVALID_ARG);
+
+    hv_win_cam_set_ops(NULL);
+    hv_win_cam_reset();
+}
+
+static bool w32_ranges_overlap(u64 a_base, u64 a_size, u64 b_base, u64 b_size)
+{
+    return a_base < (b_base + b_size) && b_base < (a_base + a_size);
+}
+
+static void test_media_ane_optin_and_cam_agx_coexistence(void)
+{
+    /* 1. Opt-in HV_WIN_FLAG_MEDIA (0x400000) & HV_WIN_FLAG_ANE (0x800000) isolation */
+    CHECK(HV_WIN_FLAG_MEDIA == 0x00400000ULL);
+    CHECK(HV_WIN_FLAG_ANE == 0x00800000ULL);
+    CHECK((HV_WIN_FLAG_MEDIA & HV_WIN_FLAGS_DEFAULT_L4) == 0ULL);
+    CHECK((HV_WIN_FLAG_ANE & HV_WIN_FLAGS_DEFAULT_L4) == 0ULL);
+    CHECK((HV_WIN_FLAG_MEDIA & HV_WIN_FLAG_ANE) == 0ULL);
+
+    /* 2. Platform SPIs 719..722 reservation & bijective T8112 AIC2 <-> vGIC translation */
+    CHECK(HV_WIN_PLAT_AVD0_SPI == 719u && HV_WIN_PLAT_AVE0_SPI == 720u &&
+          HV_WIN_PLAT_AJP0_SPI == 721u && HV_WIN_PLAT_ANE0_SPI == 722u);
+
+    hv_win_msi_reset();
+    CHECK(hv_win_msi_map_platform_irq(HV_WIN_T8112_AVD0_AIC_IRQ, HV_WIN_PLAT_AVD0_SPI, "avd0") ==
+          0);
+    CHECK(hv_win_msi_map_platform_irq(HV_WIN_T8112_AVE0_AIC_IRQ, HV_WIN_PLAT_AVE0_SPI, "ave0") ==
+          0);
+    CHECK(hv_win_msi_map_platform_irq(HV_WIN_T8112_AJP0_AIC_IRQ, HV_WIN_PLAT_AJP0_SPI, "ajp0") ==
+          0);
+    CHECK(hv_win_msi_map_platform_irq(HV_WIN_T8112_ANE0_AIC_IRQ, HV_WIN_PLAT_ANE0_SPI, "ane0") ==
+          0);
+    CHECK(hv_win_msi_aic_to_guest(667u) == 719u && hv_win_msi_guest_to_aic(719u) == 667u);
+    CHECK(hv_win_msi_aic_to_guest(692u) == 720u && hv_win_msi_guest_to_aic(720u) == 692u);
+    CHECK(hv_win_msi_aic_to_guest(725u) == 721u && hv_win_msi_guest_to_aic(721u) == 725u);
+    CHECK(hv_win_msi_aic_to_guest(520u) == 722u && hv_win_msi_guest_to_aic(722u) == 520u);
+    hv_win_msi_reset();
+
+    /* 3. Safe CAM0 + AGX_WDDM coexistence: skip ONLY PMGR1 0x23B700000 page */
+    CHECK(!hv_win_cam_bar_allowed(true, 0x23B700000ULL, 0x18000ULL));
+    CHECK(!hv_win_cam_bar_allowed(true, 0x23B700000ULL, 0x4000ULL));
+    CHECK(hv_win_cam_bar_allowed(false, 0x23B700000ULL, 0x18000ULL));
+    CHECK(hv_win_cam_bar_allowed(true, 0x22A000000ULL, 0x4000000ULL));
+    CHECK(hv_win_cam_bar_allowed(true, 0x23C260000ULL, 0x4000ULL));
+    CHECK(hv_win_cam_bar_allowed(true, 0x22C4C4000ULL, 0x4000ULL));
+    CHECK(hv_win_cam_bar_allowed(true, 0x22C4A8000ULL, 0x4000ULL));
+    CHECK(hv_win_cam_bar_allowed(true, 0x22C4B4000ULL, 0x4000ULL));
+    CHECK(hv_win_cam_bar_allowed(true, 0x22C4BC000ULL, 0x4000ULL));
+
+    /* 4. Unconditional PMGR1 & AGX non-overlap guard for MED0 (12 BARs) & ANE0 (6 BARs) */
+    static const u64 med0_bars[12][2] = {
+        {0x268000000ULL, 0x01010000ULL}, {0x269010000ULL, 0x00004000ULL},
+        {0x269014000ULL, 0x003F0000ULL}, {0x267100000ULL, 0x0045C000ULL},
+        {0x267800000ULL, 0x00800000ULL}, {0x267050000ULL, 0x00008000ULL},
+        {0x267030000ULL, 0x00004000ULL}, {0x267040000ULL, 0x00004000ULL},
+        {0x265000000ULL, 0x00004000ULL}, {0x265004000ULL, 0x00004000ULL},
+        {0x265008000ULL, 0x00004000ULL}, {0x26500C000ULL, 0x00004000ULL},
+    };
+    static const u64 ane0_bars[6][2] = {
+        {0x26A000000ULL, 0x01800000ULL}, {0x26B800000ULL, 0x00004000ULL},
+        {0x26B810000ULL, 0x00004000ULL}, {0x26B820000ULL, 0x00004000ULL},
+        {0x26B804000ULL, 0x00004000ULL}, {0x23B724000ULL, 0x00004000ULL},
+    };
+    for (size_t i = 0; i < 12u; i++) {
+        CHECK(hv_win_accel_mmio_allowed(TEST_T8112, med0_bars[i][0], med0_bars[i][1]));
+        CHECK(!w32_ranges_overlap(med0_bars[i][0], med0_bars[i][1], 0x204000000ULL, 0x4000000ULL));
+        CHECK(!w32_ranges_overlap(med0_bars[i][0], med0_bars[i][1], 0x23B700000ULL, 0x18000ULL));
+    }
+    for (size_t i = 0; i < 6u; i++) {
+        CHECK(hv_win_accel_mmio_allowed(TEST_T8112, ane0_bars[i][0], ane0_bars[i][1]));
+        CHECK(!w32_ranges_overlap(ane0_bars[i][0], ane0_bars[i][1], 0x204000000ULL, 0x4000000ULL));
+        CHECK(!w32_ranges_overlap(ane0_bars[i][0], ane0_bars[i][1], 0x23B700000ULL, 0x18000ULL));
+    }
+    CHECK(!hv_win_accel_mmio_allowed(TEST_T8112, 0x23B700000ULL, 0x18000ULL));
+    CHECK(!hv_win_accel_mmio_allowed(TEST_T8112, 0x23B708000ULL, 0x4000ULL));
+    CHECK(!hv_win_accel_mmio_allowed(TEST_T8112, 0x204000000ULL, 0x4000000ULL));
+    CHECK(!hv_win_accel_mmio_allowed(TEST_T6041, 0x502800278ULL, 0x7DACULL));
+    CHECK(!hv_win_accel_mmio_allowed(TEST_T6041, 0x502280000ULL, 0x18000ULL));
+    CHECK(hv_win_accel_mmio_allowed(TEST_T6041, 0x5022A0000ULL, 0x4000ULL));
 }
 
 int main(void)
@@ -6142,6 +6784,11 @@ int main(void)
     RUN_TEST(test_agx_g14g_agg1_stamp_and_info_header_abi);
     RUN_TEST(test_agx_g14g_carveouts_normal_wb_and_prepare);
     RUN_TEST(test_agx_hvc_info_ps_gfx_and_vmid_orthogonality);
+    RUN_TEST(test_agx_warm_reboot_pristine_uat_snapshot);
+    RUN_TEST(test_sleep_ctrl_hvc_deep_wfi_and_smc_irq502);
+    RUN_TEST(test_cppc_v3_dynamic_freq_feedback_page);
+    RUN_TEST(test_camera_hvc_0xC6000036_and_bar36_abi);
+    RUN_TEST(test_media_ane_optin_and_cam_agx_coexistence);
 
     printf("\nALL %d/%d TEST SUITES PASSED (%d assertions verified, 0 failures)\n", g_tests_passed,
            g_tests_run, g_assertions);

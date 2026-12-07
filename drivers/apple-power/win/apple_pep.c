@@ -1,20 +1,29 @@
 /* SPDX-License-Identifier: BSD-2-Clause-Patent */
 /*
- * ApplePower — Windows 11 ARM64 PoFx PEP Plugin & Multi-SoC Cluster DVFS Shell
+ * ApplePower — Windows 11 ARM64 Multi-SoC Cluster DVFS & Thermal/Standby Guard Shell
  *
  * Matches: ACPI\APPL0006
- * Bridges Windows PoFx Processor Power Management (PPM) notifications
- * (PEP_NOTIFY_PPM_QUERY_CAPABILITIES, QUERY_IDLE_STATES_V2, IDLE_EXECUTE,
- *  IDLE_COMPLETE, QUERY_PERF_CAPABILITIES, PERF_SET) and an autonomous turbo
- * governor directly into core/apple_dvfs_pep.c for T6041 (4E+6P+6P),
- * T6040, T8132, T8112 (4E+4P), T602x, and T8103.
+ * Coexists cleanly with Windows 11 inbox ACPI _CPC Rev 3 (EL2 hv_win_cppc @ 0xF4009000)
+ * and _LPI idle states without registering a conflicting PoFx PEP plugin:
+ *   - When EL2 CPPC v3 magic ("CPPC" @ 0xF4009038) is present: Windows PPM + EL2
+ *     hv_win_cppc own CLUSTER_PSTATE exclusively (0.60..3.49 GHz on T8112); ApplePower
+ *     only enforces downward thermal clamping (>= 85 C) and Modern Standby P1 floor.
+ *   - Legacy fallback (EL2 CPPC v3 absent): drives the autonomous 50 ms utilization
+ *     governor via core/apple_dvfs_pep.c for T6041 (4E+6P+6P), T6040, T8132, T8112
+ *     (4E+4P), T602x, and T8103.
  */
 
 #include "apple_power_win.h"
 #include <intrin.h>
 
-#define APPLE_PEP_GOVERNOR_PERIOD_MS    APPLE_DVFS_GOVERNOR_TICK_MS /* 50 ms utilization governor */
+#define APPLE_PEP_GOVERNOR_PERIOD_MS    APPLE_DVFS_GOVERNOR_TICK_MS /* 50 ms governor / thermal clamp */
 #define APPLE_SYS_INFO_PROC_PERF_CLASS  8u /* SystemProcessorPerformanceInformation */
+
+/* EL2 ACPI _CPC Rev 3 MMIO page (hv_win_cppc @ 0xF4009000, magic "CPPC" @ +0x38) */
+#define APPLE_EL2_CPPC_MMIO_PA          0xF4009000ULL
+#define APPLE_EL2_CPPC_MMIO_SIZE        0x1000u
+#define APPLE_EL2_CPPC_OFF_MAGIC        0x38u
+#define APPLE_EL2_CPPC_MAGIC            0x43505043u /* "CPPC" */
 
 typedef struct _APPLE_SYS_PROC_PERF_INFO {
     LARGE_INTEGER IdleTime;
@@ -43,20 +52,21 @@ typedef struct _APPLE_PEP_CONTEXT {
     APPLE_MMIO_REGION              Mmio[APPLE_POWER_MAX_MMIO_REGIONS];
     apple_soc_id_t                 SocId;
     apple_dvfs_pep_t               Dvfs;
-    apple_pep_proc_table_t         ProcTable;
     apple_dvfs_util_tracker_t      UtilTracker;
     PFN_APPLE_ZW_QUERY_SYSTEM_INFO ZwQuerySystemInfo;
     APPLE_SYS_PROC_PERF_INFO       PerfBuf[APPLE_DVFS_MAX_CPUS];
     LARGE_INTEGER                  QpcFreq;
     LARGE_INTEGER                  LastGovQpc;
-    BOOLEAN                        PluginRegistered;
-    BOOLEAN                        OsPerfDriven;
+    BOOLEAN                        El2CppcActive;
+    uint32_t                       ThermalCeilingPct;
     volatile LONG                  InD0;
+    /* Modern Standby (S0ix / DRIPS) Floor State */
+    volatile LONG                  StandbyFloorActive;
+    uint32_t                       SavedPerfPct[APPLE_DVFS_MAX_CLUSTERS];
 } APPLE_PEP_CONTEXT, *PAPPLE_PEP_CONTEXT;
 
 WDF_DECLARE_CONTEXT_TYPE_WITH_NAME(APPLE_PEP_CONTEXT, ApplePepGetContext)
 
-static PEP_KERNEL_INFORMATION  g_PepKernelInfo;
 static PAPPLE_PEP_CONTEXT      g_ActivePepCtx = NULL;
 
 /* ==========================================================================
@@ -126,7 +136,7 @@ ApplePepUdelay(
 }
 
 /* ==========================================================================
- * SoC Auto-Detection & Processor Index -> (Cluster, Core) Mapping Helper
+ * SoC Auto-Detection & EL2 ACPI CPPC v3 Presence Probe
  * ========================================================================== */
 
 static apple_soc_id_t
@@ -143,150 +153,28 @@ ApplePepDetectSoc(
     return apple_dvfs_detect_soc(midrPart, (uint32_t)MmioCount, (uint32_t)activeCpus);
 }
 
+/* Briefly map the 4 KiB EL2 CPPC v3 page @ 0xF4009000, check magic "CPPC" @ +0x38
+ * (0xF4009038), and immediately unmap. Returns TRUE iff EL2 hv_win_cppc is active. */
 static BOOLEAN
-ApplePepResolveHandleLocked(
-    _Inout_ PAPPLE_PEP_CONTEXT Ctx,
-    _In_    PEPHANDLE          ProcessorHandle,
-    _Out_   uint32_t          *OutCluster,
-    _Out_   uint32_t          *OutCore
-)
+ApplePepProbeEl2Cppc(void)
 {
-    uint64_t handleKey = (uint64_t)(ULONG_PTR)ProcessorHandle;
-    if (handleKey == 0ULL) {
-        return FALSE;
-    }
-    return apple_pep_proc_table_bind_hint(&Ctx->ProcTable,
-                                          &Ctx->Dvfs,
-                                          handleKey,
-                                          APPLE_PEP_CPU_HINT_AUTO,
-                                          NULL,
-                                          OutCluster,
-                                          OutCore)
-               ? TRUE
-               : FALSE;
-}
+    PHYSICAL_ADDRESS cppcPhys;
+    cppcPhys.QuadPart = (LONGLONG)APPLE_EL2_CPPC_MMIO_PA;
 
-/* ==========================================================================
- * PoFx PEP Processor Notification Callback
- * ========================================================================== */
-
-static BOOLEAN
-ApplePepAcceptProcessorNotification(
-    _In_    PEPHANDLE ProcessorHandle,
-    _In_    ULONG     Notification,
-    _Inout_ PVOID     Data
-)
-{
-    PAPPLE_PEP_CONTEXT ctx = (PAPPLE_PEP_CONTEXT)InterlockedCompareExchangePointer(
-        (volatile PVOID *)&g_ActivePepCtx, NULL, NULL);
-    if (ctx == NULL || !ctx->Dvfs.initialized || Data == NULL) {
+    PVOID cppcVa = MmMapIoSpaceEx(cppcPhys,
+                                  APPLE_EL2_CPPC_MMIO_SIZE,
+                                  PAGE_READWRITE | PAGE_NOCACHE);
+    if (cppcVa == NULL) {
         return FALSE;
     }
 
-    switch (Notification) {
-        case PEP_NOTIFY_PPM_QUERY_CAPABILITIES: {
-            PPEP_PPM_QUERY_CAPABILITIES caps = (PPEP_PPM_QUERY_CAPABILITIES)Data;
-            if (ProcessorHandle != NULL) {
-                KIRQL oldIrql;
-                uint32_t clIdx = 0u;
-                uint32_t coreIdx = 0u;
-                KeAcquireSpinLock(&ctx->DvfsLock, &oldIrql);
-                (void)ApplePepResolveHandleLocked(ctx, ProcessorHandle, &clIdx, &coreIdx);
-                KeReleaseSpinLock(&ctx->DvfsLock, oldIrql);
-            }
-            caps->FeedbackCounterCount = 0; /* No feedback counters advertised */
-            caps->IdleStateCount = 1;       /* Lock-free C1 WFI (safe at HIGH_LEVEL) */
-            caps->PerformanceStatesSupported = TRUE;
-            caps->ParkingSupported = FALSE;
-            return TRUE;
-        }
-
-        case PEP_NOTIFY_PPM_QUERY_IDLE_STATES_V2: {
-            PPEP_PPM_QUERY_IDLE_STATES_V2 idle = (PPEP_PPM_QUERY_IDLE_STATES_V2)Data;
-            apple_cstate_desc_t tbl[1];
-            uint32_t n = apple_dvfs_get_cstate_table(tbl, 1u);
-            for (uint32_t i = 0u; i < n && i < idle->Count; i++) {
-                idle->IdleStates[i].Ulong = 0u;
-                idle->IdleStates[i].Interruptible = 1u;
-                idle->IdleStates[i].CacheCoherent = 1u;
-                idle->IdleStates[i].Latency = tbl[i].latency_100ns;
-                idle->IdleStates[i].BreakEvenDuration = tbl[i].residency_100ns;
-                idle->IdleStates[i].PlatformOnly = 0u;
-            }
-            return TRUE;
-        }
-
-        case PEP_NOTIFY_PPM_IDLE_EXECUTE: {
-            /* Runs at HIGH_LEVEL with interrupts disabled: MUST remain lock-free! */
-            PPEP_PPM_IDLE_EXECUTE exec = (PPEP_PPM_IDLE_EXECUTE)Data;
-#if defined(_M_ARM64)
-            __wfi();
-#endif
-            exec->Status = STATUS_SUCCESS;
-            return TRUE;
-        }
-
-        case PEP_NOTIFY_PPM_IDLE_COMPLETE: {
-            return TRUE;
-        }
-
-        case PEP_NOTIFY_PPM_QUERY_PERF_CAPABILITIES: {
-            PPEP_PPM_QUERY_PERF_CAPABILITIES perfCaps = (PPEP_PPM_QUERY_PERF_CAPABILITIES)Data;
-            uint32_t clusterIdx = 0u;
-            uint32_t coreIdx = 0u;
-            uint32_t domainMembers = 0u;
-            BOOLEAN resolved = FALSE;
-
-            KIRQL oldIrql;
-            KeAcquireSpinLock(&ctx->DvfsLock, &oldIrql);
-            if (ctx->Dvfs.initialized &&
-                ApplePepResolveHandleLocked(ctx, ProcessorHandle, &clusterIdx, &coreIdx)) {
-                domainMembers = ctx->Dvfs.clusters[clusterIdx].desc.core_count;
-                resolved = TRUE;
-            }
-            KeReleaseSpinLock(&ctx->DvfsLock, oldIrql);
-
-            if (!resolved) {
-                return FALSE;
-            }
-            perfCaps->HighestPerformance         = 100;
-            perfCaps->NominalPerformance         = 95;
-            perfCaps->LowestNonlinearPerformance = 25;
-            perfCaps->LowestPerformance          = 1;
-            perfCaps->DomainId                   = clusterIdx;
-            perfCaps->DomainMembers              = domainMembers;
-            return TRUE;
-        }
-
-        case PEP_NOTIFY_PPM_PERF_SET: {
-            PPEP_PPM_PERF_SET perfSet = (PPEP_PPM_PERF_SET)Data;
-            uint32_t clusterIdx = 0u;
-            uint32_t coreIdx = 0u;
-            BOOLEAN resolved = FALSE;
-            uint32_t pct = (perfSet->DesiredPerformance > 100u) ? 100u : perfSet->DesiredPerformance;
-            if (pct >= 80u) {
-                pct = 100u;
-            }
-
-            KIRQL oldIrql;
-            KeAcquireSpinLock(&ctx->DvfsLock, &oldIrql);
-            if (ctx->Dvfs.initialized &&
-                ApplePepResolveHandleLocked(ctx, ProcessorHandle, &clusterIdx, &coreIdx)) {
-                ctx->OsPerfDriven = TRUE;
-                (void)apple_dvfs_set_cluster_perf_pct(&ctx->Dvfs, clusterIdx, pct);
-                resolved = TRUE;
-            }
-            KeReleaseSpinLock(&ctx->DvfsLock, oldIrql);
-            return resolved;
-        }
-
-        default:
-            return FALSE;
-    }
+    ULONG magic = READ_REGISTER_ULONG((PULONG)((PUCHAR)cppcVa + APPLE_EL2_CPPC_OFF_MAGIC));
+    MmUnmapIoSpace(cppcVa, APPLE_EL2_CPPC_MMIO_SIZE);
+    return (magic == APPLE_EL2_CPPC_MAGIC) ? TRUE : FALSE;
 }
 
 /* ==========================================================================
- * Fast 50 ms Utilization-Driven E-Cluster / P-Cluster DVFS Governor Timer
+ * Fast 50 ms DVFS Governor (Legacy Fallback) / Thermal Clamp Timer (CPPC v3)
  * ========================================================================== */
 
 static uint32_t
@@ -320,15 +208,29 @@ ApplePepTurboTimerFunc(
 {
     WDFDEVICE device = (WDFDEVICE)WdfTimerGetParentObject(Timer);
     PAPPLE_PEP_CONTEXT ctx = ApplePepGetContext(device);
-    if (!ctx->Dvfs.initialized || InterlockedCompareExchange(&ctx->InD0, 0, 0) == 0) {
+    if (!ctx->Dvfs.initialized ||
+        InterlockedCompareExchange(&ctx->InD0, 0, 0) == 0 ||
+        InterlockedCompareExchange(&ctx->StandbyFloorActive, 0, 0) != 0) {
         return;
     }
 
-    /* When Windows PoFx is not actively driving PERF_SET (e.g. Demand-Start PnP
-     * bind after inbox PEP), sample per-CPU idle/busy time deltas at PASSIVE_LEVEL
-     * and smoothly scale E-cluster (600..2424 MHz) & P-cluster (660..3492 MHz)
-     * subject to active SMC thermal ceilings. */
-    if (!ctx->OsPerfDriven && ctx->ZwQuerySystemInfo != NULL) {
+    if (ctx->El2CppcActive) {
+        /* EL2 ACPI _CPC Rev 3 (0xF4009000) is active: when ThermalCeilingPct >= 100%,
+         * do NOT write CLUSTER_PSTATE so Windows PPM + EL2 hv_win_cppc own DVFS
+         * exclusively (0.60..3.49 GHz on T8112). Only enforce downward CLUSTER_PSTATE
+         * clamping when SMC thermal protection is active (ThermalCeilingPct < 100%). */
+        KIRQL oldIrql;
+        KeAcquireSpinLock(&ctx->DvfsLock, &oldIrql);
+        if (ctx->Dvfs.initialized &&
+            InterlockedCompareExchange(&ctx->StandbyFloorActive, 0, 0) == 0 &&
+            ctx->ThermalCeilingPct < 100u) {
+            (void)apple_dvfs_clamp_thermal_ceiling(&ctx->Dvfs, ctx->ThermalCeilingPct);
+        }
+        KeReleaseSpinLock(&ctx->DvfsLock, oldIrql);
+    } else if (ctx->ZwQuerySystemInfo != NULL) {
+        /* Legacy fallback when EL2 CPPC v3 page is absent: sample per-CPU idle/busy
+         * time deltas at PASSIVE_LEVEL and smoothly scale E-cluster (600..2424 MHz) &
+         * P-cluster (660..3492 MHz) subject to active SMC thermal ceilings. */
         ULONG activeCpus = KeQueryActiveProcessorCountEx(ALL_PROCESSOR_GROUPS);
         if (activeCpus > APPLE_DVFS_MAX_CPUS) {
             activeCpus = APPLE_DVFS_MAX_CPUS;
@@ -355,7 +257,8 @@ ApplePepTurboTimerFunc(
 
                 KIRQL oldIrql;
                 KeAcquireSpinLock(&ctx->DvfsLock, &oldIrql);
-                if (ctx->Dvfs.initialized && !ctx->OsPerfDriven) {
+                if (ctx->Dvfs.initialized && !ctx->El2CppcActive &&
+                    InterlockedCompareExchange(&ctx->StandbyFloorActive, 0, 0) == 0) {
                     (void)apple_dvfs_util_sample_and_govern(&ctx->Dvfs,
                                                             &ctx->UtilTracker,
                                                             samples,
@@ -368,7 +271,9 @@ ApplePepTurboTimerFunc(
         }
     }
 
-    if (InterlockedCompareExchange(&ctx->InD0, 0, 0) != 0 && ctx->TurboTimer != NULL) {
+    if (InterlockedCompareExchange(&ctx->InD0, 0, 0) != 0 &&
+        InterlockedCompareExchange(&ctx->StandbyFloorActive, 0, 0) == 0 &&
+        ctx->TurboTimer != NULL) {
         WdfTimerStart(ctx->TurboTimer, WDF_REL_TIMEOUT_IN_MS(APPLE_PEP_GOVERNOR_PERIOD_MS));
     }
 }
@@ -388,9 +293,20 @@ ApplePepApplyGlobalThermalCeiling(
         return;
     }
 
+    if (CeilingPct > 100u) {
+        CeilingPct = 100u;
+    }
+
     KIRQL oldIrql;
     KeAcquireSpinLock(&ctx->DvfsLock, &oldIrql);
-    (void)apple_dvfs_set_global_thermal_ceiling(&ctx->Dvfs, CeilingPct);
+    if (ctx->Dvfs.initialized) {
+        ctx->ThermalCeilingPct = CeilingPct;
+        if (ctx->El2CppcActive) {
+            (void)apple_dvfs_clamp_thermal_ceiling(&ctx->Dvfs, CeilingPct);
+        } else {
+            (void)apple_dvfs_set_global_thermal_ceiling(&ctx->Dvfs, CeilingPct);
+        }
+    }
     KeReleaseSpinLock(&ctx->DvfsLock, oldIrql);
 }
 
@@ -407,15 +323,95 @@ ApplePepApplyThermalTemp(
         return;
     }
 
+    if (FanCtrlCeilingPct > 100u) {
+        FanCtrlCeilingPct = 100u;
+    }
+
     KIRQL oldIrql;
     KeAcquireSpinLock(&ctx->DvfsLock, &oldIrql);
-    /* First apply PEP two-tier 95C/105C hysteresis guardrail */
-    (void)apple_dvfs_apply_thermal_temp(&ctx->Dvfs, PeakDeciC, SensorFailed ? true : false);
-    /* Enforce the stricter of PEP guardrail and fan-controller curve (e.g. fanless 85..106C) */
-    if (FanCtrlCeilingPct < ctx->Dvfs.global_thermal_ceiling_pct) {
-        (void)apple_dvfs_set_global_thermal_ceiling(&ctx->Dvfs, FanCtrlCeilingPct);
+    if (ctx->Dvfs.initialized) {
+        if (ctx->El2CppcActive) {
+            /* Evaluate PEP two-tier 95C/105C hysteresis guardrail + fan/fanless curve
+             * without writing CLUSTER_PSTATE while unthrottled (ceiling >= 100%). */
+            uint32_t effCeiling = apple_dvfs_eval_thermal_temp(
+                &ctx->Dvfs, PeakDeciC, SensorFailed ? true : false);
+            if (FanCtrlCeilingPct < effCeiling) {
+                effCeiling = FanCtrlCeilingPct;
+            }
+            ctx->ThermalCeilingPct = effCeiling;
+            (void)apple_dvfs_clamp_thermal_ceiling(&ctx->Dvfs, effCeiling);
+        } else {
+            /* First apply PEP two-tier 95C/105C hysteresis guardrail */
+            (void)apple_dvfs_apply_thermal_temp(&ctx->Dvfs, PeakDeciC, SensorFailed ? true : false);
+            /* Enforce the stricter of PEP guardrail and fan-controller curve (e.g. fanless 85..106C) */
+            if (FanCtrlCeilingPct < ctx->Dvfs.global_thermal_ceiling_pct) {
+                (void)apple_dvfs_set_global_thermal_ceiling(&ctx->Dvfs, FanCtrlCeilingPct);
+            }
+            ctx->ThermalCeilingPct = ctx->Dvfs.global_thermal_ceiling_pct;
+        }
     }
     KeReleaseSpinLock(&ctx->DvfsLock, oldIrql);
+}
+
+VOID
+ApplePepSetStandbyFloor(
+    _In_ BOOLEAN ClampFloor
+)
+{
+    PAPPLE_PEP_CONTEXT ctx = (PAPPLE_PEP_CONTEXT)InterlockedCompareExchangePointer(
+        (volatile PVOID *)&g_ActivePepCtx, NULL, NULL);
+    if (ctx == NULL || !ctx->Dvfs.initialized) {
+        return;
+    }
+
+    if (ClampFloor) {
+        (void)InterlockedExchange(&ctx->StandbyFloorActive, 1);
+        /* Pause 50 ms governor timer so ApplePower generates ZERO periodic timer wakeups in DRIPS */
+        if (ctx->TurboTimer != NULL) {
+            WdfTimerStop(ctx->TurboTimer, FALSE);
+        }
+
+        KIRQL oldIrql;
+        KeAcquireSpinLock(&ctx->DvfsLock, &oldIrql);
+        if (ctx->Dvfs.initialized) {
+            for (uint32_t c = 0u; c < ctx->Dvfs.profile.cluster_count && c < APPLE_DVFS_MAX_CLUSTERS; c++) {
+                ctx->SavedPerfPct[c] = ctx->Dvfs.clusters[c].requested_perf_pct;
+                /* Clamp E & P clusters to P1 minimum MHz (600 / 660 MHz on T8112) */
+                (void)apple_dvfs_set_cluster_perf_pct(&ctx->Dvfs, c, 0u);
+            }
+        }
+        KeReleaseSpinLock(&ctx->DvfsLock, oldIrql);
+    } else {
+        (void)InterlockedExchange(&ctx->StandbyFloorActive, 0);
+
+        KIRQL oldIrql;
+        KeAcquireSpinLock(&ctx->DvfsLock, &oldIrql);
+        if (ctx->Dvfs.initialized) {
+            if (ctx->El2CppcActive) {
+                /* Let Windows PPM + EL2 CPPC v3 manage P-states naturally on wake;
+                 * only enforce downward clamping if thermal throttling is active. */
+                if (ctx->ThermalCeilingPct < 100u) {
+                    (void)apple_dvfs_clamp_thermal_ceiling(&ctx->Dvfs, ctx->ThermalCeilingPct);
+                }
+            } else {
+                for (uint32_t c = 0u; c < ctx->Dvfs.profile.cluster_count && c < APPLE_DVFS_MAX_CLUSTERS; c++) {
+                    uint32_t restorePct = ctx->SavedPerfPct[c];
+                    if (restorePct < 100u) {
+                        /* Immediate wake turbo boost (governor decays smoothly once idle) */
+                        restorePct = 100u;
+                    }
+                    (void)apple_dvfs_set_cluster_perf_pct(&ctx->Dvfs, c, restorePct);
+                }
+                apple_dvfs_util_tracker_init(&ctx->UtilTracker);
+            }
+        }
+        KeReleaseSpinLock(&ctx->DvfsLock, oldIrql);
+
+        ctx->LastGovQpc = KeQueryPerformanceCounter(&ctx->QpcFreq);
+        if (InterlockedCompareExchange(&ctx->InD0, 0, 0) != 0 && ctx->TurboTimer != NULL) {
+            WdfTimerStart(ctx->TurboTimer, WDF_REL_TIMEOUT_IN_MS(APPLE_PEP_GOVERNOR_PERIOD_MS));
+        }
+    }
 }
 
 /* ==========================================================================
@@ -459,6 +455,11 @@ ApplePepEvtPrepareHardware(
     }
 
     ctx->SocId = ApplePepDetectSoc(ctx->MmioCount);
+    ctx->ThermalCeilingPct = 100u;
+
+    /* Probe EL2 CPPC v3 magic register @ 0xF4009038 ("CPPC"). When present, Windows 11
+     * ACPI _CPC Rev 3 + EL2 hv_win_cppc own CLUSTER_PSTATE exclusively (0.60..3.49 GHz). */
+    ctx->El2CppcActive = ApplePepProbeEl2Cppc();
 
     apple_dvfs_mmio_ops_t ops;
     RtlZeroMemory(&ops, sizeof(ops));
@@ -468,18 +469,23 @@ ApplePepEvtPrepareHardware(
     ops.ctx         = ctx;
     ops.region_size = ApplePepMmioRegionSize;
 
-    /* Initializes all clusters (warm-attaching if m1n1 already enabled APSC,
-     * using expanded 0x80000 0x440F8/0x78000 span when mapped, staying safe on
-     * 0x40000 apertures, and safely degrading if MmioCount == 0). */
-    apple_dvfs_status_t dvfsSt = apple_dvfs_init(&ctx->Dvfs, ctx->SocId, &ops);
+    /* When EL2 CPPC v3 is active, attach passively without forcing P-state changes at boot.
+     * In legacy fallback mode, initialize all clusters (warm-attaching if m1n1 already
+     * enabled APSC, using expanded 0x80000 0x440F8/0x78000 span when mapped, staying safe
+     * on 0x40000 apertures, and safely degrading if MmioCount == 0). */
+    apple_dvfs_status_t dvfsSt = ctx->El2CppcActive
+                                     ? apple_dvfs_init_passive(&ctx->Dvfs, ctx->SocId, &ops)
+                                     : apple_dvfs_init(&ctx->Dvfs, ctx->SocId, &ops);
     if (dvfsSt != APPLE_DVFS_OK) {
         return STATUS_DEVICE_HARDWARE_ERROR;
     }
 
-    apple_pep_proc_table_init(&ctx->ProcTable, &ctx->Dvfs);
     apple_dvfs_util_tracker_init(&ctx->UtilTracker);
+    for (uint32_t c = 0u; c < APPLE_DVFS_MAX_CLUSTERS; c++) {
+        ctx->SavedPerfPct[c] = 100u;
+    }
 
-    if (ctx->ZwQuerySystemInfo == NULL) {
+    if (!ctx->El2CppcActive && ctx->ZwQuerySystemInfo == NULL) {
         UNICODE_STRING routineName;
         RtlInitUnicodeString(&routineName, L"ZwQuerySystemInformation");
         ctx->ZwQuerySystemInfo =
@@ -488,25 +494,9 @@ ApplePepEvtPrepareHardware(
 
     (void)InterlockedExchangePointer((volatile PVOID *)&g_ActivePepCtx, ctx);
 
-    /* Best-effort PoFx PEP registration: if Windows already bound an inbox PEP
-     * before Demand-Start PnP enumeration, do NOT fail device start — our
-     * autonomous turbo governor + SMC thermal guardrails continue running cleanly. */
-    if (!ctx->PluginRegistered) {
-        PEP_INFORMATION pepInfo;
-        RtlZeroMemory(&pepInfo, sizeof(pepInfo));
-        pepInfo.Version = PEP_INFORMATION_VERSION;
-        pepInfo.Size    = sizeof(pepInfo);
-        pepInfo.AcceptProcessorNotification = ApplePepAcceptProcessorNotification;
-
-        RtlZeroMemory(&g_PepKernelInfo, sizeof(g_PepKernelInfo));
-        g_PepKernelInfo.Version = PEP_KERNEL_INFORMATION_V3;
-        g_PepKernelInfo.Size    = sizeof(g_PepKernelInfo);
-
-        NTSTATUS status = PoFxRegisterPlugin(&pepInfo, &g_PepKernelInfo);
-        if (NT_SUCCESS(status)) {
-            ctx->PluginRegistered = TRUE;
-        }
-    }
+    /* Intentionally do NOT call PoFxRegisterPlugin: Windows 11 inbox ACPI PPM drives
+     * _CPC Rev 3 (0xF4009000) and _LPI idle states directly, and a Demand-Start PEP
+     * plugin would fail with STATUS_INVALID_PARAMETER or override ACPI _CPC / _LPI. */
 
     return STATUS_SUCCESS;
 }
@@ -530,7 +520,8 @@ ApplePepEvtD0Entry(
     }
     ctx->LastGovQpc = KeQueryPerformanceCounter(&ctx->QpcFreq);
 
-    if (ctx->TurboTimer != NULL) {
+    if (ctx->TurboTimer != NULL &&
+        InterlockedCompareExchange(&ctx->StandbyFloorActive, 0, 0) == 0) {
         WdfTimerStart(ctx->TurboTimer, WDF_REL_TIMEOUT_IN_MS(APPLE_PEP_GOVERNOR_PERIOD_MS));
     }
     return STATUS_SUCCESS;
@@ -577,6 +568,8 @@ ApplePepEvtReleaseHardware(
     KIRQL oldIrql;
     KeAcquireSpinLock(&ctx->DvfsLock, &oldIrql);
     ctx->Dvfs.initialized = false;
+    ctx->El2CppcActive = FALSE;
+    ctx->ThermalCeilingPct = 100u;
     KeReleaseSpinLock(&ctx->DvfsLock, oldIrql);
 
     for (ULONG i = 0; i < ctx->MmioCount; i++) {
@@ -617,6 +610,8 @@ ApplePepDeviceAdd(
 
     PAPPLE_PEP_CONTEXT ctx = ApplePepGetContext(device);
     ctx->Device = device;
+    ctx->El2CppcActive = FALSE;
+    ctx->ThermalCeilingPct = 100u;
     KeInitializeSpinLock(&ctx->DvfsLock);
 
     /* KMDF forbids Period != 0 with WdfExecutionLevelPassive (returns STATUS_NOT_SUPPORTED

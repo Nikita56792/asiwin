@@ -460,8 +460,8 @@ class TestM2SerialNumberAndTtyGuards(unittest.TestCase):
                     return self._root
                 raise KeyError(key)
 
-        adt_bytes = FakeAdt(FakeRoot({"serial-number": b"JYP7XYVJC9\x00\x00"}))
-        self.assertEqual(l2.extract_adt_serial_number(adt_bytes), "JYP7XYVJC9")
+        adt_bytes = FakeAdt(FakeRoot({"serial-number": b"C02EXAMPLE\x00\x00"}))
+        self.assertEqual(l2.extract_adt_serial_number(adt_bytes), "C02EXAMPLE")
 
         # 2. Attribute access style (adt["/"].serial_number)
         class AttrRoot:
@@ -497,9 +497,9 @@ class TestM2SerialNumberAndTtyGuards(unittest.TestCase):
             fb_w=2560,
             fb_h=1664,
             fb_stride=10240,
-            serial_number='JYP7XY"V\\JC9\x00ignored',
+            serial_number='C02EX"A\\MPLE\x00ignored',
         )
-        self.assertIn('serial-number = "JYP7XY\\"V\\\\JC9";', dts)
+        self.assertIn('serial-number = "C02EX\\"A\\\\MPLE";', dts)
 
         # Omitted cleanly when serial_number is None or invalid
         dts_none = l2.render_guest_dts(
@@ -522,11 +522,11 @@ class TestM2SerialNumberAndTtyGuards(unittest.TestCase):
                 fb_w=2560,
                 fb_h=1664,
                 fb_stride=10240,
-                serial_number="JYP7XYVJC9",
+                serial_number="C02EXAMPLE",
             )
             self.assertEqual(dtb[:4], b"\xd0\x0d\xfe\xed")
             self.assertIn(b"serial-number\x00", dtb)
-            self.assertIn(b"JYP7XYVJC9\x00", dtb)
+            self.assertIn(b"C02EXAMPLE\x00", dtb)
 
     def test_probe_and_inspect_safe_tty_and_lazy_import(self) -> None:
         import m2_l1_probe as probe
@@ -535,8 +535,8 @@ class TestM2SerialNumberAndTtyGuards(unittest.TestCase):
 
         for mod in (probe, inspect, l2):
             self.assertEqual(
-                mod.assert_safe_tty("/dev/cu.usbmodemJYP7XYVJC91"),
-                "/dev/cu.usbmodemJYP7XYVJC91",
+                mod.assert_safe_tty("/dev/cu.usbmodemASIWIN0001"),
+                "/dev/cu.usbmodemASIWIN0001",
             )
             for bad in (
                 "/dev/disk0",

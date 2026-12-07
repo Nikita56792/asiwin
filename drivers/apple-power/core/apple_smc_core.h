@@ -40,8 +40,12 @@ extern "C" {
 #define APPLE_SMC_MBOX_IRQ_RECV_EMPTY      2u
 #define APPLE_SMC_MBOX_IRQ_RECV_NOT_EMPTY  3u
 
+/* Live Mac14,2 T8112 ADT /arm-io/smc interrupts = [500, 499, 502, 501]:
+ *   irqs[0]=500 (A2I send-empty), irqs[1]=499 (A2I send-not-full),
+ *   irqs[2]=502 (I2A recv-empty -> permanently level-high when idle!),
+ *   irqs[3]=501 (I2A recv-not-empty -> the ONLY valid RX interrupt!). */
 #define APPLE_SMC_T8112_IRQ_BASE           499u
-#define APPLE_SMC_T8112_IRQ_RECV_NOT_EMPTY (APPLE_SMC_T8112_IRQ_BASE + APPLE_SMC_MBOX_IRQ_RECV_NOT_EMPTY) /* 502 */
+#define APPLE_SMC_T8112_IRQ_RECV_NOT_EMPTY 501u
 
 #define APPLE_SMC_T6041_BASE            0x50C600000ULL
 #define APPLE_SMC_T6041_SIZE            0x88000ULL
@@ -88,7 +92,13 @@ extern "C" {
 
 /* SMC Async Notification Prefixes (bits [31:16] of notification code) */
 #define APPLE_SMC_NOTE_POWER_PREFIX     0x7101u
-#define APPLE_SMC_NOTE_LID_PREFIX       0x7201u
+#define APPLE_SMC_NOTE_BTN_PREFIX       0x7201u /* SMC_EV_BTN: bits[15:8]=subtype, bits[7:0]=state */
+#define APPLE_SMC_NOTE_LID_EVENT_PREFIX 0x7203u /* SMC_EV_LID: real Apple Silicon lid open/close */
+#define APPLE_SMC_NOTE_LID_PREFIX       0x7201u /* Legacy alias (subtype 0x00 only; see decode helpers) */
+
+/* SMC_EV_BTN (0x7201xxxx) button subtypes (bits [15:8]) */
+#define APPLE_SMC_BTN_POWER             0x01u   /* Desktop/legacy power button */
+#define APPLE_SMC_BTN_TOUCHID           0x06u   /* MacBook Touch ID mechanical power button */
 
 /* SMC RTKit Message Bitfields */
 #define APPLE_SMC_MSG_TYPE_MASK         0xFFULL
@@ -118,6 +128,8 @@ extern "C" {
 /* General / System Keys */
 #define APPLE_SMC_KEY_NKEY  APPLE_SMC_FOURCC('#', 'K', 'E', 'Y') /* Total SMC key count (ui32) */
 #define APPLE_SMC_KEY_MSLD  APPLE_SMC_FOURCC('M', 'S', 'L', 'D') /* Lid switch (ui8: 0=open, 1=closed) */
+#define APPLE_SMC_KEY_NTAP  APPLE_SMC_FOURCC('N', 'T', 'A', 'P') /* Enable async HID/button notifications (ui8) */
+#define APPLE_SMC_KEY_BHLD  APPLE_SMC_FOURCC('b', 'H', 'L', 'D') /* Touch ID / power button held state (ui32 bit 0) */
 
 /* Battery & Charger Keys */
 #define APPLE_SMC_KEY_B0AV  APPLE_SMC_FOURCC('B', '0', 'A', 'V') /* Battery voltage (mV, ui16) */
@@ -130,7 +142,10 @@ extern "C" {
 #define APPLE_SMC_KEY_B0St  APPLE_SMC_FOURCC('B', '0', 'S', 't') /* Battery status flags (Apple Silicon) */
 #define APPLE_SMC_KEY_BRSC  APPLE_SMC_FOURCC('B', 'R', 'S', 'C') /* Battery relative SoC % (ui16) */
 #define APPLE_SMC_KEY_CH0C  APPLE_SMC_FOURCC('C', 'H', '0', 'C') /* Charging inhibit flags (ui8) */
+#define APPLE_SMC_KEY_CH0B  APPLE_SMC_FOURCC('C', 'H', '0', 'B') /* Charging inhibit legacy fallback (ui8) */
+#define APPLE_SMC_KEY_CHTE  APPLE_SMC_FOURCC('C', 'H', 'T', 'E') /* Charging inhibit Tahoe/Sequoia SMC (ui32) */
 #define APPLE_SMC_KEY_CH0I  APPLE_SMC_FOURCC('C', 'H', '0', 'I') /* Charger adapter inhibit (ui8) */
+#define APPLE_SMC_KEY_ACLC  APPLE_SMC_FOURCC('A', 'C', 'L', 'C') /* MagSafe 3 LED control (ui8) */
 #define APPLE_SMC_KEY_AC_N  APPLE_SMC_FOURCC('A', 'C', '-', 'N') /* AC adapter count (ui8) */
 #define APPLE_SMC_KEY_AC_W  APPLE_SMC_FOURCC('A', 'C', '-', 'W') /* Active AC adapter port (si8, >0=AC) */
 #define APPLE_SMC_KEY_ACIN  APPLE_SMC_FOURCC('A', 'C', 'I', 'N') /* AC present flag fallback (ui8) */
@@ -249,6 +264,12 @@ typedef struct {
     bool                      batt_temp_absent;
     bool                      lid_valid;
     bool                      lid_closed;
+    /* Touch ID / power button async & live bHLD state */
+    bool                      pwrbtn_valid;
+    bool                      pwrbtn_pressed;
+    uint32_t                  pwrbtn_press_count;
+    bool                      bhld_absent;
+    bool                      ntap_absent;
     /* Keyboard backlight state & absent-key cache */
     bool                      kbd_lksb_absent;
     bool                      kbd_ksb0_absent;
@@ -365,6 +386,68 @@ typedef struct {
 } apple_fan_ctrl_t;
 
 /* ==========================================================================
+ * Touch ID Mechanical Power Button Edge & Debounce Tracker
+ * ========================================================================== */
+#define APPLE_SMC_PWRBTN_DEFAULT_DEBOUNCE_MS    300u
+
+typedef struct {
+    bool     enabled;          /* Registry TouchIdPowerButton DWORD (default true) */
+    bool     has_baseline;     /* True once initial hardware state observed */
+    bool     held;             /* Last observed button held state */
+    bool     has_triggered;    /* True after first accepted press edge */
+    uint64_t last_trigger_ms;  /* Monotonic ms timestamp of last accepted press edge */
+    uint32_t debounce_ms;      /* Minimum ms between consecutive accepted pulses */
+    uint32_t pulse_count;      /* Count of rising edges requesting PWRB pulse */
+    uint32_t debounced_count;  /* Count of rising edges suppressed by debounce */
+    bool     initialized;
+} apple_smc_pwrbtn_t;
+
+/* ==========================================================================
+ * Battery Charge Limit (CH0C) & MagSafe 3 LED (ACLC) Hysteresis Controller
+ * ========================================================================== */
+#define APPLE_SMC_CHARGE_LIMIT_MIN_PCT          50u
+#define APPLE_SMC_CHARGE_LIMIT_MAX_PCT          100u
+#define APPLE_SMC_CHARGE_LIMIT_DEFAULT_HYST_PCT 5u
+#define APPLE_SMC_CHARGE_LIMIT_MIN_HYST_PCT     1u
+#define APPLE_SMC_CHARGE_LIMIT_MAX_HYST_PCT     20u
+#define APPLE_SMC_CHARGE_LIMIT_FLAG_SYNC_LED    0x00000001u
+
+#define APPLE_SMC_MAGSAFE_LED_AUTO              0u
+#define APPLE_SMC_MAGSAFE_LED_OFF               1u
+#define APPLE_SMC_MAGSAFE_LED_GREEN             2u
+#define APPLE_SMC_MAGSAFE_LED_AMBER             3u
+#define APPLE_SMC_MAGSAFE_LED_ERROR_BLINK       4u
+#define APPLE_SMC_MAGSAFE_LED_UNSUPPORTED       0xFFu
+
+typedef struct {
+    uint32_t limit_pct;        /* 0 = disabled, or 50..100 */
+    uint32_t hysteresis_pct;   /* 1..20 (default 5) */
+    uint32_t flags;            /* bit 0 = APPLE_SMC_CHARGE_LIMIT_FLAG_SYNC_LED */
+    bool     inhibiting;       /* True while CH0C/CHTE actively inhibiting charge */
+    bool     ch0c_modified;    /* True if driver wrote CH0C/CHTE!=0 (fail-safe clear on unload) */
+    bool     chte_mode;        /* True when SMC firmware uses 4-byte CHTE instead of 1-byte CH0C */
+    bool     ch0b_mode;        /* True when SMC firmware uses 1-byte CH0B fallback */
+    bool     aclc_probed;      /* True after ACLC key support probed */
+    bool     aclc_supported;   /* True if ACLC key exists on this Mac */
+    bool     aclc_modified;    /* True if driver wrote ACLC!=0 (fail-safe restore on unload) */
+    bool     aclc_manual;      /* True while user holds manual MagSafe LED override */
+    uint8_t  ch0c_raw;         /* Last read/written CH0C byte */
+    uint8_t  aclc_raw;         /* Last read/written ACLC byte (0xFF if unsupported) */
+    uint32_t last_soc_pct;     /* Last observed battery SoC % */
+    bool     initialized;
+} apple_charge_limit_t;
+
+/* ==========================================================================
+ * Keyboard Auto-Backlight Manual Override (F5/F6) Yield Tracker
+ * ========================================================================== */
+typedef struct {
+    bool     auto_enabled;
+    bool     last_written_valid;
+    uint8_t  last_written_level;
+    uint32_t manual_yield_count;
+} apple_kbd_auto_bl_t;
+
+/* ==========================================================================
  * Public API
  * ========================================================================== */
 
@@ -421,6 +504,44 @@ apple_smc_status_t apple_smc_read_thermals(apple_smc_dev_t *smc, apple_thermal_s
 
 /* Non-blocking drain of unsolicited RTKit system messages & SMC async notifications (for IRQ DPC/WI). */
 apple_smc_status_t apple_smc_drain_notifications(apple_smc_dev_t *smc, uint32_t *out_drained);
+
+/* Decode SMC async lid (0x7203xxxx / legacy 0x720100xx) and button (0x7201xxxx) notifications. */
+bool apple_smc_decode_lid_notification(uint32_t note, bool *out_lid_closed);
+bool apple_smc_decode_btn_notification(uint32_t note, uint8_t *out_subtype, bool *out_pressed);
+
+/* Enable async SMC HID/button notifications (NTAP = 1) and read live Touch ID button (bHLD bit 0). */
+apple_smc_status_t apple_smc_enable_notifications(apple_smc_dev_t *smc);
+apple_smc_status_t apple_smc_read_pwrbtn_held(apple_smc_dev_t *smc, bool *out_held);
+
+/* Touch ID mechanical power button edge & debounce tracker (0 -> 1 triggers ONE PWRB pulse). */
+void apple_smc_pwrbtn_init(apple_smc_pwrbtn_t *pb, bool enabled, uint32_t debounce_ms);
+void apple_smc_pwrbtn_seed_baseline(apple_smc_pwrbtn_t *pb, bool initial_held);
+bool apple_smc_pwrbtn_update(apple_smc_pwrbtn_t *pb, bool is_held, uint64_t now_ms);
+bool apple_smc_pwrbtn_on_notification(apple_smc_pwrbtn_t *pb, uint32_t note, uint64_t now_ms);
+
+/* Battery Charge Limit (CH0C) + MagSafe 3 LED (ACLC) hysteresis & fail-safe restore controller. */
+void               apple_charge_limit_init(apple_charge_limit_t *clim);
+void               apple_charge_limit_probe_hw(apple_charge_limit_t *clim, apple_smc_dev_t *smc);
+apple_smc_status_t apple_charge_limit_configure(apple_charge_limit_t *clim,
+                                                apple_smc_dev_t *smc,
+                                                uint32_t limit_pct,
+                                                uint32_t hysteresis_pct,
+                                                uint32_t flags);
+apple_smc_status_t apple_charge_limit_update(apple_charge_limit_t *clim,
+                                             apple_smc_dev_t *smc,
+                                             bool ac_online,
+                                             uint32_t soc_pct);
+apple_smc_status_t apple_charge_limit_set_magsafe_led(apple_charge_limit_t *clim,
+                                                      apple_smc_dev_t *smc,
+                                                      uint32_t mode);
+apple_smc_status_t apple_charge_limit_failsafe_restore(apple_charge_limit_t *clim,
+                                                       apple_smc_dev_t *smc);
+
+/* Keyboard auto-backlight yield helper (detects manual F5/F6 change on EL2 0xF4008004). */
+void apple_kbd_auto_bl_init(apple_kbd_auto_bl_t *bl, bool auto_enabled);
+void apple_kbd_auto_bl_set_enabled(apple_kbd_auto_bl_t *bl, bool auto_enabled);
+void apple_kbd_auto_bl_record_write(apple_kbd_auto_bl_t *bl, uint8_t written_level);
+bool apple_kbd_auto_bl_check_yield(apple_kbd_auto_bl_t *bl, uint32_t current_hw_raw);
 
 /* Evaluate Windows BATTERY_NOTIFY thresholds against newly polled battery status. */
 bool apple_smc_battery_should_notify(bool notify_enabled,

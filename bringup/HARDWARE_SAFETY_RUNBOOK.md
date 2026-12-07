@@ -36,24 +36,24 @@
 
 Перед любыми командами всегда активируйте окружение:
 ```bash
-source /Users/nikitasyzdykov/Desktop/w11/tools/env.sh
+source tools/env.sh
 ```
 
 ### L0 — Локальный шлюз QEMU (20/20) + Preflight + RAM-карта (без кабеля)
 **Цель:** убедиться, что весь стек собран, хеши артефактов сходятся и карта памяти не имеет коллизий.
 1. Прогнать локальный регрессионный шлюз (все проверки должны быть зелёными):
    ```bash
-   python3 /Users/nikitasyzdykov/Desktop/w11/tools/check_stack.py
+   python3 tools/check_stack.py
    ```
 2. Проверить артефакты (`m1n1.macho`, `ASI_WIN_EFI-t6041-hvc.fd`, `ASI_WIN_EFI-t8112-hvc.fd`, `winram.img` + `.sha256`, `asiwin-t6041-boot.bin` + `ASIBOOT0`), `pyserial`/`construct` и порты:
    ```bash
-   python3 /Users/nikitasyzdykov/Desktop/w11/bringup/asiwin_tether.py preflight
+   python3 bringup/asiwin_tether.py preflight
    ```
 3. Сгенерировать и провалидировать детерминированные 32 МиБ-выровненные планы памяти:
    ```bash
-   python3 /Users/nikitasyzdykov/Desktop/w11/bringup/asiwin_tether.py plan --soc t6041 --mode selftest
-   python3 /Users/nikitasyzdykov/Desktop/w11/bringup/asiwin_tether.py plan --soc t6041 --mode winram
-   python3 /Users/nikitasyzdykov/Desktop/w11/bringup/asiwin_tether.py plan --soc t8112 --mode selftest
+   python3 bringup/asiwin_tether.py plan --soc t6041 --mode selftest
+   python3 bringup/asiwin_tether.py plan --soc t6041 --mode winram
+   python3 bringup/asiwin_tether.py plan --soc t8112 --mode selftest
    ```
 **Критерий перехода к L1:** `Preflight status: READY OFFLINE` (или `READY FOR LIVE TETHER`), `zero_region_overlaps_verified: true`.
 
@@ -64,11 +64,11 @@ source /Users/nikitasyzdykov/Desktop/w11/tools/env.sh
 1. На целевом Mac (M4 Max): загрузить заранее установленный изолированный stub-контейнер с `m1n1.macho` (Permissive Security применяется **только** к этому отдельному stub-тому, основной macOS-том остаётся в Full Security).
 2. На хосте (M2 Air): подключить кабель USB-C и убедиться, что появился порт `/dev/cu.usbmodem*`:
    ```bash
-   python3 /Users/nikitasyzdykov/Desktop/w11/bringup/asiwin_tether.py preflight --soc t6041 --require-usb
+   python3 bringup/asiwin_tether.py preflight --soc t6041 --require-usb
    ```
 3. Проверить план прокси-последовательности (dry-run, без отправки команд):
    ```bash
-   python3 /Users/nikitasyzdykov/Desktop/w11/bringup/asiwin_tether.py tether --soc t6041 --mode selftest --serial-device /dev/cu.usbmodemXXXX1
+   python3 bringup/asiwin_tether.py tether --soc t6041 --mode selftest --serial-device /dev/cu.usbmodemXXXX1
    ```
 4. Проверить в логе рукопожатия:
    - `chip_id == 0x6041` (`T6041`, 48 GiB DRAM @ `0x10000000000`),
@@ -83,7 +83,7 @@ source /Users/nikitasyzdykov/Desktop/w11/tools/env.sh
 1. Загрузить в RAM (строго по 32 МиБ-карте из `plan --soc t6041 --mode selftest`) подготовленный FDT и `ASI_WIN_EFI-t6041-hvc.fd`, записывая весь UART-поток в файл `l2-t6041.log`.
 2. Автоматически вынести вердикт и сохранить защищённый SHA-256 бандл:
    ```bash
-   python3 /Users/nikitasyzdykov/Desktop/w11/bringup/asiwin_tether.py verdict \
+   python3 bringup/asiwin_tether.py verdict \
      --log l2-t6041.log --soc t6041 --label l2-t6041-vgic
    ```
 3. Проверить наличие ключевых маркеров в выводе `verdict`:
@@ -101,7 +101,7 @@ source /Users/nikitasyzdykov/Desktop/w11/tools/env.sh
 **Цель:** загрузить настоящий установщик Windows 11 ARM64 (`bootmgfw.efi` → `winload.efi` → WinPE Setup) полностью из оперативной памяти.
 1. Сформировать план и проверить `WRAMDSK1` CRC-32 трейлер (4 КиБ в конце зарезервированного региона, записывается последним):
    ```bash
-   python3 /Users/nikitasyzdykov/Desktop/w11/bringup/asiwin_tether.py plan --soc t6041 --mode winram
+   python3 bringup/asiwin_tether.py plan --soc t6041 --mode winram
    ```
 2. Загрузить в RAM `winram.img` (701 МиБ) + 4 КиБ трейлер `WRAMDSK1` по адресам из плана, прокинуть `/reserved-memory` (`compatible = "asi,ramdisk"`) в FDT и передать управление `ASI_WIN_EFI-t6041-hvc.fd`.
 3. В UART-логе убедиться в прохождении цепочки:
@@ -110,7 +110,7 @@ source /Users/nikitasyzdykov/Desktop/w11/tools/env.sh
    - появление экрана Windows 11 Setup на встроенном дисплее / framebuffer.
 4. Зафиксировать доказательства:
    ```bash
-   python3 /Users/nikitasyzdykov/Desktop/w11/bringup/asiwin_tether.py verdict \
+   python3 bringup/asiwin_tether.py verdict \
      --log l3-t6041-winram.log --soc t6041 --label l3-t6041-winram
    ```
 **Правило безопасности на L3:** в окне Windows Setup **НЕ форматировать и НЕ выбирать внутренний NVMe SSD**. Выключение по кнопке питания на 10 секунд мгновенно очищает RAM и возвращает Mac в исходное состояние.
@@ -132,7 +132,7 @@ source /Users/nikitasyzdykov/Desktop/w11/tools/env.sh
 **⚠️ ПЕРЕХОДИТЬ ТОЛЬКО ПОСЛЕ УСПЕШНЫХ L0–L4, ПРОВЕРЕННОГО TIME MACHINE БЭКАПА И ГОТОВОГО DFU-ХОСТА!**
 1. Проверить целостность упакованного образа `ASIBOOT0` (CRC-32 + SHA-256 заголовка, `m1n1.bin` и XZ-сжатого `UEFI .fd`):
    ```bash
-   python3 /Users/nikitasyzdykov/Desktop/w11/hypervisor/pack_boot_bin.py \
+   python3 hypervisor/pack_boot_bin.py \
      --verify /Volumes/w11-dev/images/asiwin-t6041-boot.bin
    ```
 2. Устанавливать `asiwin-t6041-boot.bin` **исключительно** в отдельный выделенный APFS stub-том (по схеме Asahi stub OS), никогда не перезаписывая системный том macOS.
@@ -145,7 +145,7 @@ source /Users/nikitasyzdykov/Desktop/w11/tools/env.sh
 - **На уровнях L1–L3 (RAM-only):** зажмите кнопку питания на **10 секунд** до полного выключения, затем включите Mac обычным нажатием — вся оперативная память очищена, загрузится штатная macOS без единого изменения на диске.
 - **Проверка целостности сохранённого лога/бандла:**
   ```bash
-  python3 /Users/nikitasyzdykov/Desktop/w11/bringup/asiwin_tether.py verify-bundle \
+  python3 bringup/asiwin_tether.py verify-bundle \
     --dir /Volumes/w11-dev/runs/hw-probes/<bundle-dir>
   ```
 - **DFU-восстановление (только если на L5 возникла проблема с загрузчиком stub-тома):**

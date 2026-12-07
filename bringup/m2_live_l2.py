@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import argparse
 import datetime as dt
+import glob
 import os
 import stat
 import struct
@@ -210,6 +211,8 @@ P_HV_INIT = 0xC00
 HV_WIN_FLAG_VTPM = 1 << 5       # 0x0020 (vTPM 2.0 CRB)
 HV_WIN_FLAG_TSO = 1 << 6        # 0x0040 (Apple HW TSO)
 HV_WIN_FLAG_AGX_WDDM = 1 << 12  # 0x1000 (Phase-2 M2 G14G WDDM handoff + AGBP 1 GiB)
+HV_WIN_FLAG_MEDIA = 1 << 22     # 0x400000 (Opt-in MED0 AVD0/AVE0/AJP0 + DARTs + SPI 719..721)
+HV_WIN_FLAG_ANE = 1 << 23       # 0x800000 (Opt-in ANE0 Apple Neural Engine + DART + SPI 722)
 
 MIB = 1024 * 1024
 GIB = 1024 * MIB
@@ -334,7 +337,15 @@ def compute_dynamic_ram_layout(
         "ramdisk_total": ramdisk_total,
     }
 
-DEFAULT_DEV = "/dev/cu.usbmodemJYP7XYVJC91"
+def _discover_usbmodem_dev(env_var: str, suffix: str, fallback: str) -> str:
+    override = os.environ.get(env_var, "").strip()
+    if override:
+        return override
+    matches = sorted(glob.glob(f"/dev/cu.usbmodem*{suffix}"))
+    return matches[0] if matches else fallback
+
+
+DEFAULT_DEV = _discover_usbmodem_dev("ASIWIN_M1N1_DEV", "1", "/dev/cu.usbmodemASIWIN0001")
 DEFAULT_MACHO = Path("/Volumes/w11-dev/m1n1/unified-m1n1-win/build/m1n1.macho")
 DEFAULT_EFI = Path("/Volumes/w11-dev/edk2/out/ASI_WIN_EFI-t8112-hvc.fd")
 DEFAULT_MTP_FW = Path("/Volumes/w11-dev/images/firmware-pack/j413-vendorfw/tpmtfw-j413.bin")
@@ -829,6 +840,16 @@ def cmd_boot_uefi(args: argparse.Namespace) -> int:
             f"[L4] Enabling Phase-2 T8112/G14G AGX WDDM handoff (flags|=0x{HV_WIN_FLAG_AGX_WDDM:x}: "
             "EL2 UAT/HwData/PS_GFX + UEFI AGBP 1 GiB pool + ACPI APG08112 SSDT)"
         )
+    if hv_flags & HV_WIN_FLAG_MEDIA:
+        print(
+            f"[L4] Enabling opt-in Hardware Media MED0 (flags|=0x{HV_WIN_FLAG_MEDIA:x}: "
+            "AVD0/AVE0/AJP0/1 + DARTs + SPI 719..721)"
+        )
+    if hv_flags & HV_WIN_FLAG_ANE:
+        print(
+            f"[L4] Enabling opt-in Apple Neural Engine ANE0 (flags|=0x{HV_WIN_FLAG_ANE:x}: "
+            "ANE0 + dart-ane + SPI 722)"
+        )
     serial_number: str | None = None
     serial_source = "none"
     if getattr(args, "serial", None):
@@ -1002,6 +1023,10 @@ def resolve_hv_win_flags(args: argparse.Namespace) -> int:
         hv_flags |= HV_WIN_FLAG_TSO
     if getattr(args, "agx_wddm", False):
         hv_flags |= HV_WIN_FLAG_AGX_WDDM
+    if getattr(args, "media", False):
+        hv_flags |= HV_WIN_FLAG_MEDIA
+    if getattr(args, "ane", False):
+        hv_flags |= HV_WIN_FLAG_ANE
     return hv_flags
 
 
@@ -1024,7 +1049,8 @@ def build_arg_parser() -> argparse.ArgumentParser:
         default=0,
         help=(
             "hv_win_init flags (1=PCIe, 2=xHCI, 4=ANS2 NVMe, 8=DockChannel MTP, "
-            "16=AGX MMIO, 32=vTPM CRB, 64=Apple HW TSO, 0x1000=AGX WDDM; 0xF=L4)"
+            "16=AGX MMIO, 32=vTPM CRB, 64=Apple HW TSO, 0x1000=AGX WDDM, "
+            "0x400000=MED0 Media, 0x800000=ANE0 NPU; 0xF=L4)"
         ),
     )
     c2.add_argument("--enable-tpm", action="store_true", help="Enable EL2 vTPM 2.0 CRB (flags |= 32) and inject tpm@f4000000 FDT node for EDK2 TPM0/TPM2 ACPI")
@@ -1033,6 +1059,16 @@ def build_arg_parser() -> argparse.ArgumentParser:
         "--agx-wddm",
         action="store_true",
         help="Enable Phase-2 T8112/G14G AGX WDDM handoff (flags |= 0x1000: EL2 UAT/HwData/PS_GFX + UEFI AGBP 1 GiB pool + ACPI APG08112 SSDT)",
+    )
+    c2.add_argument(
+        "--media",
+        action="store_true",
+        help="Enable opt-in Hardware Media MED0 (flags |= 0x400000: AVD0/AVE0/AJP0/1 + DARTs + SPI 719..721)",
+    )
+    c2.add_argument(
+        "--ane",
+        action="store_true",
+        help="Enable opt-in Apple Neural Engine ANE0 (flags |= 0x800000: ANE0 + dart-ane + SPI 722)",
     )
     c2.add_argument(
         "--ram-gb",

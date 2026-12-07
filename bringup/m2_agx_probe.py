@@ -21,6 +21,7 @@ from __future__ import annotations
 
 import argparse
 import datetime as dt
+import glob
 import json
 import os
 import re
@@ -31,8 +32,16 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Callable
 
+def _discover_usbmodem_dev(env_var: str, suffix: str, fallback: str) -> str:
+    override = os.environ.get(env_var, "").strip()
+    if override:
+        return override
+    matches = sorted(glob.glob(f"/dev/cu.usbmodem*{suffix}"))
+    return matches[0] if matches else fallback
+
+
 M1N1_PROXY = Path("/Volumes/w11-dev/m1n1/asahi-m1n1/proxyclient")
-DEFAULT_DEV = "/dev/cu.usbmodemJYP7XYVJC91"
+DEFAULT_DEV = _discover_usbmodem_dev("ASIWIN_M1N1_DEV", "1", "/dev/cu.usbmodemASIWIN0001")
 
 # PMGR power-state register bitfields (m1n1 src/pmgr.c & proxyclient/m1n1/hw/pmgr.py)
 PMGR_PS_ACTIVE = 0xF

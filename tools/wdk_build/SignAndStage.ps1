@@ -381,10 +381,57 @@ foreach ($proj in $vcxprojs) {
     Copy-Item -Path $sysFile.FullName -Destination $stagedSys -Force
 
     $stagedInfs = @()
+    $companionDllNames = @()
     foreach ($inf in $meta.InfFiles) {
         $dstInf = Join-Path $pkgDir $inf.Name
         Copy-Item -Path $inf.FullName -Destination $dstInf -Force
         $stagedInfs += $dstInf
+
+        # Detect any companion user-mode DLLs referenced in [SourceDisksFiles] (e.g. AppleMediaMft.dll)
+        $inSourceDisksFiles = $false
+        foreach ($rawLine in (Get-Content -Path $inf.FullName)) {
+            $line = ($rawLine -replace ';.*$', '').Trim()
+            if (-not $line) { continue }
+            if ($line -match '^\[(.+)\]$') {
+                $inSourceDisksFiles = ($Matches[1].Trim().ToLowerInvariant() -eq 'sourcedisksfiles')
+                continue
+            }
+            if ($inSourceDisksFiles -and $line -match '^([^\s=]+\.dll)\s*=') {
+                $dllLeaf = $Matches[1].Trim()
+                if ($companionDllNames -notcontains $dllLeaf) {
+                    $companionDllNames += $dllLeaf
+                }
+            }
+        }
+    }
+
+    # Stage and SHA-256 test-sign any companion ARM64 DLLs before running inf2cat
+    $stagedDlls = @()
+    $driverParentDir = Split-Path -Parent $projDir
+    foreach ($dllName in $companionDllNames) {
+        $dllFile = Get-ChildItem -Path $driverParentDir -Filter $dllName -Recurse -File -ErrorAction SilentlyContinue |
+            Sort-Object LastWriteTimeUtc -Descending |
+            Select-Object -First 1
+        if (-not $dllFile) {
+            $dllFile = Get-ChildItem -Path $RepoRoot -Filter $dllName -Recurse -File -ErrorAction SilentlyContinue |
+                Sort-Object LastWriteTimeUtc -Descending |
+                Select-Object -First 1
+        }
+        if (-not $dllFile) {
+            throw "Companion DLL '$dllName' referenced by $targetName INF not found under $driverParentDir"
+        }
+        $stagedDll = Join-Path $pkgDir $dllName
+        Copy-Item -Path $dllFile.FullName -Destination $stagedDll -Force
+        Assert-PeArm64 -ExePath $stagedDll
+        Write-Stage "Signing companion $dllName (SHA-256)..."
+        $dllSignArgs = @("sign", "/v", "/fd", "SHA256", "/s", "My", "/sha1", $certInfo.Thumbprint)
+        if ($storeFlag) { $dllSignArgs += $storeFlag }
+        $dllSignArgs += $stagedDll
+        & $signtool @dllSignArgs
+        if ($LASTEXITCODE -ne 0) {
+            throw "signtool failed for $stagedDll (exit $LASTEXITCODE)"
+        }
+        $stagedDlls += $dllName
     }
 
     # Sign .sys first
@@ -428,7 +475,7 @@ foreach ($proj in $vcxprojs) {
     }
 
     $sysHash = (Get-FileHash -Path $stagedSys -Algorithm SHA256).Hash.ToLowerInvariant()
-    $packages += [ordered]@{
+    $pkgEntry = [ordered]@{
         target_name = $targetName
         vcxproj     = $proj.FullName
         package_dir = $pkgDir
@@ -440,6 +487,10 @@ foreach ($proj in $vcxprojs) {
         signed      = $true
         cert_sha1   = $certInfo.Thumbprint
     }
+    if ($stagedDlls.Count -gt 0) {
+        $pkgEntry["dll_files"] = $stagedDlls
+    }
+    $packages += $pkgEntry
 }
 
 $manifestPath = Join-Path $OutDir "wdk_build_manifest.json"

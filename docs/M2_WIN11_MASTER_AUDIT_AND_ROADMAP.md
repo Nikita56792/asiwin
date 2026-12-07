@@ -1,7 +1,7 @@
 # Мастер-аудит и дорожная карта: Windows 11 Pro ARM64 на MacBook Air M2 (уровень macOS)
 
 > **Дата фиксации:** 6 декабря 2026  
-> **Эталонная база:** живая установленная Windows 11 Pro ARM64 (`26100` / `26300.9457`) на внутреннем 4Kn NVMe SSD реального **Apple MacBook Air 13" M2 (`Mac14,2` / `J413` / `T8112`, 16 GiB RAM, 256 GB NVMe)**, рабочий стол подтверждён ([m2_win11_pro_arm64_desktop_live.png](file:///Users/nikitasyzdykov/.gemini/antigravity/brain/e593ba06-f440-4468-880c-1df5ae2946b8/m2_win11_pro_arm64_desktop_live.png)), macOS `Macintosh HD` полностью нетронута.  
+> **Эталонная база:** живая установленная Windows 11 Pro ARM64 (`26100` / `26300.9457`) на внутреннем 4Kn NVMe SSD реального **Apple MacBook Air 13" M2 (`Mac14,2` / `J413` / `T8112`, 16 GiB RAM, 256 GB NVMe)**, рабочий стол подтверждён на живом железе, macOS `Macintosh HD` полностью нетронута.  
 > **Методология:** 5 независимых аудитов исходного кода гипервизора (`unified-m1n1-win`), прошивки (`AsiWinPkg`), ACPI (`asi-acpigen`), всех 7 драйверов (`drivers/`), установщика (`installer/`), пакетов (`wdk-signed/`, `firmware-pack/`) и живых телеметрий M2 (`Wave 26` + `boot1..boot6`). **Только проверенные факты, без приукрашивания.**
 
 ---

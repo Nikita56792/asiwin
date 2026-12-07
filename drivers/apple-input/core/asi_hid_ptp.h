@@ -35,6 +35,7 @@
 #define ASI_HID_KEY_NONE               0x00u
 #define ASI_HID_KEY_ERR_ROLLOVER       0x01u
 #define ASI_HID_KEY_A                  0x04u
+#define ASI_HID_KEY_S                  0x16u
 #define ASI_HID_KEY_ENTER              0x28u
 #define ASI_HID_KEY_ESC                0x29u
 #define ASI_HID_KEY_BACKSPACE          0x2Au
@@ -139,16 +140,33 @@ typedef enum {
 #define ASI_KBD_BL_MAX_LEVEL           255u
 #define ASI_KBD_BL_STEP_PCT            10u
 
+/* FnMode & Globe/Fn Layout Switch configuration constants */
+#define ASI_FN_MODE_STANDARD            0u    /* F1-F12 standard; Fn+F1-F12 = Mac media/hotkeys */
+#define ASI_FN_MODE_MAC_MEDIA           1u    /* F1-F12 Mac media/hotkeys; Fn+F1-F12 = standard F1-F12 */
+#define ASI_FN_MODE_DEFAULT             ASI_FN_MODE_MAC_MEDIA
+#define ASI_GLOBE_LAYOUT_SWITCH_DEFAULT 1u
+
 /* ==========================================================================
  * Keyboard State & Translation Structures
  * ========================================================================== */
 typedef struct {
+    /* Behavior configuration (preserved across S0ix/D3 transient resets) */
+    bool    fn_media_default;       /* 0 = standard F1-F12; 1 = Mac media-first (default 1) */
+    bool    globe_layout_switch;    /* 1 = standalone Globe/Fn tap -> Win+Space (default 1) */
+
+    /* Live key & per-key Fn/media latching state */
     bool    fn_held;
+    bool    fn_used_as_modifier;    /* True if any key/mod/trackpad event occurred while fn_held */
+    bool    fn_esc_held;            /* Rising-edge detector for Fn+Esc live Fn-Lock toggle */
+    bool    fn_mode_changed;        /* Pending notification after Fn+Esc flipped fn_media_default */
+    bool    pending_globe_tap;      /* Pending standalone Globe/Fn -> Win+Space press+release */
     uint8_t led_state;
     uint8_t last_modifiers;
+    uint8_t last_synth_mods;
     uint8_t last_keys[ASI_KBD_MAX_KEYS];
     uint8_t prev_raw_keys[ASI_KBD_MAX_KEYS];
     bool    prev_raw_fn[ASI_KBD_MAX_KEYS];
+    bool    prev_raw_media[ASI_KBD_MAX_KEYS];
     uint8_t hw_consumer_b1;
     uint8_t fn_consumer_b1;
     uint8_t fn_consumer_b2;
@@ -389,6 +407,15 @@ const uint8_t *asi_hid_mtp_combo_get_descriptor(size_t *out_len);
 const uint8_t *asi_hid_sensor_get_descriptor(uint32_t sensor_mask, size_t *out_len);
 size_t asi_sensor_input_report_max_size(uint32_t sensor_mask);
 void asi_kbd_state_init(asi_kbd_state_t *state);
+void asi_kbd_set_fn_mode(asi_kbd_state_t *state, uint32_t fn_mode);
+uint32_t asi_kbd_get_fn_mode(const asi_kbd_state_t *state);
+void asi_kbd_set_globe_layout_switch(asi_kbd_state_t *state, bool enabled);
+void asi_hid_kbd_notify_external_activity(asi_kbd_state_t *state);
+bool asi_hid_kbd_take_fn_mode_changed(asi_kbd_state_t *state,
+                                      bool *out_media_default);
+bool asi_hid_kbd_take_globe_tap(asi_kbd_state_t *state,
+                                uint8_t out_press[ASI_KBD_HID_REPORT_SIZE],
+                                uint8_t out_release[ASI_KBD_HID_REPORT_SIZE]);
 
 /* Native Windows 11 HID Sensor Collection (ALS 0x10 + Hinge Angle 0x11) API */
 void asi_sensor_init(asi_sensor_state_t *st);
@@ -445,6 +472,12 @@ bool asi_hid_kbd_update_hw_consumer(
 asi_status_t asi_hid_kbd_parse_leds(asi_kbd_state_t *state,
                                     const uint8_t *out_report, size_t len,
                                     uint8_t *out_leds);
+
+/* Parse a Windows VHF HID_XFER_PACKET LED Output Report with out-of-band report_id */
+asi_status_t asi_hid_kbd_parse_leds_with_id(asi_kbd_state_t *state,
+                                            uint8_t report_id,
+                                            const uint8_t *out_report, size_t len,
+                                            uint8_t *out_leds);
 
 /* Consume any rising-edge Fn+F5 (-1) / Fn+F6 (+1) keyboard backlight step */
 int8_t asi_hid_kbd_take_backlight_step(asi_kbd_state_t *state);

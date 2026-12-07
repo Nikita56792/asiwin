@@ -48,6 +48,12 @@ static const GUID ASIWIN_GUID_DEVINTERFACE_APPLE_POWER_SMC = {
 #define IOCTL_APPLE_POWER_GET_DP_ALTMODE \
     CTL_CODE(FILE_DEVICE_APPLE_POWER, 0x804u, METHOD_BUFFERED, FILE_READ_ACCESS)
 
+#define IOCTL_APPLE_POWER_GET_SLEEP_STATE \
+    CTL_CODE(FILE_DEVICE_APPLE_POWER, 0x805u, METHOD_BUFFERED, FILE_READ_ACCESS)
+
+#define IOCTL_APPLE_POWER_SET_SLEEP_POLICY \
+    CTL_CODE(FILE_DEVICE_APPLE_POWER, 0x806u, METHOD_BUFFERED, FILE_WRITE_ACCESS)
+
 #define APPLE_POWER_BL_FLAG_AUTO_ENABLED      0x00000001u
 #define APPLE_POWER_BL_FLAG_LID_SUSPENDED     0x00000002u
 #define APPLE_POWER_BL_FLAG_HW_SUPPORTED      0x00000004u
@@ -121,6 +127,39 @@ typedef struct _APPLE_POWER_DP_ALTMODE_STATUS {
     uint32_t dsc_max_height;
     uint32_t dsc_max_refresh_hz;
 } APPLE_POWER_DP_ALTMODE_STATUS;
+
+#define APPLE_POWER_SLEEP_STATE_VERSION         1u
+#define APPLE_POWER_SLEEP_FLAG_LID_CLOSED       0x00000001u
+#define APPLE_POWER_SLEEP_FLAG_DISPLAY_OFF      0x00000002u
+#define APPLE_POWER_SLEEP_FLAG_LOW_POWER_EPOCH  0x00000004u
+#define APPLE_POWER_SLEEP_FLAG_DVFS_CLAMPED     0x00000008u
+#define APPLE_POWER_SLEEP_FLAG_KBD_BL_SUSPENDED 0x00000010u
+#define APPLE_POWER_SLEEP_FLAG_EL2_SUPPORTED    0x00000020u
+#define APPLE_POWER_SLEEP_FLAG_EL2_FALLBACK     0x00000040u
+#define APPLE_POWER_SLEEP_FLAG_AC_ONLINE        0x00000080u
+
+typedef struct _APPLE_POWER_SLEEP_STATE {
+    uint32_t Version;
+    uint32_t State;
+    uint32_t StandbyLevel;
+    uint32_t Flags;
+    uint32_t El2Caps;
+    uint32_t PolicyFlags;
+    uint32_t WakeMask;
+    uint32_t LastWakeReason;
+    uint32_t DripsEnterCount;
+    uint32_t LightStandbyCount;
+    uint32_t LidCloseCount;
+    uint32_t LidOpenCount;
+    uint32_t EntryBattMah;
+    uint32_t ExitBattMah;
+    uint32_t StandbyAvgMw;
+    uint32_t ActiveAvgMw;
+    uint64_t StandbyDurationMs;
+    uint64_t TotalStandbyMs;
+    uint64_t LastEl2ResidencyUs;
+    uint64_t TotalEl2ResidencyUs;
+} APPLE_POWER_SLEEP_STATE;
 
 /* ==========================================================================
  * 2. AppleInput HID Sensor Collection (Usage Page 0x20) Constants
@@ -518,7 +557,100 @@ typedef struct _APPLE_BT_DIAG_SCAN_OUT {
 
 #pragma pack(pop)
 
+/* ==========================================================================
+ * 6. AppleMedia Hardware Video Engine IOCTL Contract (\\.\AppleMedia)
+ *    Exact match with drivers/apple-media/include/apple_media_ioctl.h
+ * ========================================================================== */
+
+#define DIAG_APPLE_MEDIA_IOCTL_MAGIC          0x414D4544u /* 'A','M','E','D' */
+#define DIAG_APPLE_MEDIA_ABI_VERSION          1u
+#define DIAG_APPLE_MEDIA_FILE_DEVICE_TYPE     0x0000804Du
+
+#define IOCTL_APPLE_MEDIA_QUERY_CAPS \
+    CTL_CODE(DIAG_APPLE_MEDIA_FILE_DEVICE_TYPE, 0x800u, METHOD_BUFFERED, FILE_READ_ACCESS | FILE_WRITE_ACCESS)
+
+#define DIAG_APPLE_MEDIA_CAP_AVD_H264_DEC     (1ULL << 0)
+#define DIAG_APPLE_MEDIA_CAP_AVD_HEVC_DEC     (1ULL << 1)
+#define DIAG_APPLE_MEDIA_CAP_AVD_HEVC10_DEC   (1ULL << 2)
+#define DIAG_APPLE_MEDIA_CAP_AVD_VP9_DEC      (1ULL << 3)
+#define DIAG_APPLE_MEDIA_CAP_AVD_AV1_DEC      (1ULL << 5)
+#define DIAG_APPLE_MEDIA_CAP_AVE_H264_ENC     (1ULL << 8)
+#define DIAG_APPLE_MEDIA_CAP_AVE_HEVC_ENC     (1ULL << 9)
+#define DIAG_APPLE_MEDIA_CAP_AJP_JPEG_DEC     (1ULL << 12)
+#define DIAG_APPLE_MEDIA_CAP_APR_PRORES       (1ULL << 14)
+
+typedef struct _DIAG_APPLE_MEDIA_IOCTL_HDR {
+    uint32_t magic;
+    uint32_t abi_version;
+    uint32_t struct_size;
+    int32_t  status;
+    uint32_t flags;
+    uint32_t reserved;
+} DIAG_APPLE_MEDIA_IOCTL_HDR;
+
+typedef struct _DIAG_APPLE_MEDIA_QUERY_CAPS {
+    DIAG_APPLE_MEDIA_IOCTL_HDR hdr;
+    uint32_t soc_id;
+    uint32_t avd_version;
+    uint64_t cap_flags;
+    uint32_t max_decode_width;
+    uint32_t max_decode_height;
+    uint32_t max_encode_width;
+    uint32_t max_encode_height;
+    uint32_t avd_engine_count;
+    uint32_t ave_engine_count;
+    uint32_t ajp_engine_count;
+    uint32_t apr_engine_count;
+    uint32_t dart_page_size;
+    uint32_t stride_alignment;
+    uint32_t hw_ready_mask;
+    uint32_t reserved;
+} DIAG_APPLE_MEDIA_QUERY_CAPS;
+
+/* ==========================================================================
+ * 9. AppleAne NPU IOCTL Contract (\\.\AppleAne)
+ *    Exact match with drivers/apple-ane/include/apple_ane_ioctl.h
+ * ========================================================================== */
+
+#define DIAG_APPLE_ANE_IOCTL_MAGIC            0x41414E45u /* "AANE" */
+#define DIAG_APPLE_ANE_ABI_VERSION            1u
+#define DIAG_APPLE_ANE_FILE_DEVICE_TYPE       0x0000804Eu
+
+#define IOCTL_APPLE_ANE_GET_CAPS \
+    CTL_CODE(DIAG_APPLE_ANE_FILE_DEVICE_TYPE, 0x800u, METHOD_BUFFERED, FILE_READ_ACCESS | FILE_WRITE_ACCESS)
+
+typedef struct _DIAG_APPLE_ANE_IOCTL_HDR {
+    uint32_t magic;
+    uint32_t abi_version;
+    uint32_t struct_size;
+    int32_t  status;
+    uint32_t flags;
+    uint32_t reserved;
+} DIAG_APPLE_ANE_IOCTL_HDR;
+
+typedef struct _DIAG_APPLE_ANE_GET_CAPS {
+    DIAG_APPLE_ANE_IOCTL_HDR hdr;
+    uint32_t soc_id;
+    uint32_t ane_gen;
+    uint32_t ane_type;
+    uint32_t core_count;
+    uint32_t peak_tops_x10;
+    uint32_t hw_state;
+    uint64_t cap_flags;
+    uint32_t dart_page_size;
+    uint32_t max_queues;
+    uint32_t max_surfaces;
+    uint32_t sram_size_kib;
+    uint32_t remapped_spi;
+    uint32_t bars_mapped_mask;
+} DIAG_APPLE_ANE_GET_CAPS;
+
 /* Compile-time ABI size assertions matching driver kernel headers */
+C_ASSERT(sizeof(APPLE_POWER_SLEEP_STATE) == 96);
+C_ASSERT(sizeof(DIAG_APPLE_MEDIA_IOCTL_HDR) == 24);
+C_ASSERT(sizeof(DIAG_APPLE_MEDIA_QUERY_CAPS) == 88);
+C_ASSERT(sizeof(DIAG_APPLE_ANE_IOCTL_HDR) == 24);
+C_ASSERT(sizeof(DIAG_APPLE_ANE_GET_CAPS) == 80);
 C_ASSERT(sizeof(APPLE_AUDIO_DIAG_STATUS_OUT) == 38);
 C_ASSERT(sizeof(APPLE_AUDIO_DIAG_TONE_IN) == 12);
 C_ASSERT(sizeof(APPLE_AUDIO_DIAG_TONE_OUT) == 22);

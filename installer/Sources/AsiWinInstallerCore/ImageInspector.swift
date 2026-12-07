@@ -840,7 +840,6 @@ public enum ImageInspector {
             candidates.append(cwd)
             candidates.append(URL(fileURLWithPath: cwd).deletingLastPathComponent().path)
             candidates.append("\(fm.homeDirectoryForCurrentUser.path)/Desktop/w11")
-            candidates.append("/Users/nikitasyzdykov/Desktop/w11")
         }
 
         for path in candidates {

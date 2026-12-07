@@ -17,7 +17,7 @@ import sys
 import time
 from pathlib import Path
 
-W11_ROOT = Path("/Users/nikitasyzdykov/Desktop/w11")
+W11_ROOT = Path(__file__).resolve().parent.parent
 W11_DEV = Path("/Volumes/w11-dev")
 VENV_PY = W11_ROOT / ".venv/bin/python"
 

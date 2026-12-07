@@ -495,7 +495,7 @@ public struct StagingInstallState: Codable, Equatable, Sendable {
 public struct HardwareSnapshot: Codable, Equatable, Sendable {
     public let capturedAt: Date
     public let modelIdentifier: String    // e.g. "Mac14,2"
-    public let serialNumber: String       // e.g. "JYP7XYVJC9"
+    public let serialNumber: String       // e.g. "C02EXAMPLE"
     public let cpuBrand: String
     public let architecture: String       // "arm64"
     public let ramBytes: UInt64

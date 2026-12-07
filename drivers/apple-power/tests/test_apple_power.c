@@ -12,8 +12,10 @@
 
 #include "apple_dvfs_pep.h"
 #include "apple_smc_core.h"
+#include "apple_sleep_core.h"
 #include "apple_atc_phy.h"
 #include "apple_ucm_pd.h"
+#include "apple_power_ioctl.h"
 #include "../win/asiwin_vlink_ioctl.h"
 
 /* ==========================================================================
@@ -33,6 +35,7 @@ typedef struct {
     bool     wrote_440f8[APPLE_DVFS_MAX_CLUSTERS];
     bool     wrote_apsc_table[APPLE_DVFS_MAX_CLUSTERS];
     uint32_t mmio_access_count[APPLE_DVFS_MAX_CLUSTERS];
+    uint32_t mmio_write_count[APPLE_DVFS_MAX_CLUSTERS];
     uint32_t busy_polls_remaining[APPLE_DVFS_MAX_CLUSTERS];
     bool     stick_busy[APPLE_DVFS_MAX_CLUSTERS];
     uint32_t delay_calls;
@@ -97,6 +100,7 @@ static void mock_dvfs_write64(void *ctx, uint32_t cl, uint64_t off, uint64_t val
         assert(hw->aperture_size[cl] >= off + sizeof(uint64_t));
     }
     hw->mmio_access_count[cl]++;
+    hw->mmio_write_count[cl]++;
     if (off == APPLE_CLUSTER_PSTATE_OFF) {
         hw->pstate_reg[cl] = val & ~APPLE_CLUSTER_PSTATE_SET;
         if ((val & APPLE_CLUSTER_PSTATE_SET) != 0ULL) {
@@ -212,7 +216,7 @@ static void test_dvfs_t6041_and_multisoc(void)
     assert(apple_dvfs_set_cluster_perf_pct(&pep, 0u, 20u) == APPLE_DVFS_ERR_TIMEOUT);
     hw.stick_busy[0] = false;
 
-    /* T8112 (M2 Air J413, 2 clusters 4E+4P, fanless): exact ADT E=2424 MHz (P7), P=3324 MHz (P15) */
+    /* T8112 (M2 Air J413, 2 clusters 4E+4P, fanless): exact ADT E=2424 MHz (P7), P=3492 MHz (P17) */
     memset(&hw, 0, sizeof(hw));
     apple_dvfs_pep_t m2_pep;
     assert(apple_dvfs_init(&m2_pep, APPLE_SOC_T8112, &ops) == APPLE_DVFS_OK);
@@ -226,9 +230,13 @@ static void test_dvfs_t6041_and_multisoc(void)
     assert(apple_dvfs_pstate_to_freq_mhz(&m2_pep.clusters[0].desc, 4u) == 1752u);
     assert(apple_dvfs_set_pstate_raw(&m2_pep, 0u, 8u) == APPLE_DVFS_ERR_RANGE);
     assert(apple_dvfs_set_pstate_raw(&m2_pep, 0u, 9u) == APPLE_DVFS_ERR_RANGE);
-    assert(apple_dvfs_read_pstate_raw(&m2_pep, 1u, &ps) == APPLE_DVFS_OK && ps == 15u);
-    assert(apple_dvfs_pstate_to_freq_mhz(&m2_pep.clusters[1].desc, ps) == 3324u);
+    assert(apple_dvfs_read_pstate_raw(&m2_pep, 1u, &ps) == APPLE_DVFS_OK && ps == 17u);
+    assert(apple_dvfs_pstate_to_freq_mhz(&m2_pep.clusters[1].desc, ps) == 3492u);
     assert(apple_dvfs_pstate_to_freq_mhz(&m2_pep.clusters[1].desc, 13u) == 3096u);
+    assert(apple_dvfs_pstate_to_freq_mhz(&m2_pep.clusters[1].desc, 15u) == 3324u);
+    assert(apple_dvfs_pstate_to_freq_mhz(&m2_pep.clusters[1].desc, 16u) == 3408u);
+    assert(apple_dvfs_pstate_to_freq_mhz(&m2_pep.clusters[1].desc, 17u) == 3492u);
+    assert(apple_dvfs_set_pstate_raw(&m2_pep, 1u, 18u) == APPLE_DVFS_ERR_RANGE);
 
     /* T8103 (M1: writes DESIRED1 + DESIRED2 and clears BIT 22; 2064 / 3204 MHz) */
     memset(&hw, 0, sizeof(hw));
@@ -292,7 +300,7 @@ static void test_dvfs_turbo_governor_thermal_guard_and_mmio_safety(void)
     assert(!hw.wrote_440f8[0] && !hw.wrote_440f8[1]); /* Strictly respected 0x40000 aperture! */
     assert((hw.snooze_reg[0] & APPLE_CLUSTER_APSC_SNOOZE_EN) != 0ULL);
     uint32_t ps = 0u;
-    assert(apple_dvfs_read_pstate_raw(&m2_pep, 1u, &ps) == APPLE_DVFS_OK && ps == 15u);
+    assert(apple_dvfs_read_pstate_raw(&m2_pep, 1u, &ps) == APPLE_DVFS_OK && ps == 17u);
 
     /* Case B: Warm handoff from m1n1 (APSC + FIXED_FREQ_PLL already active at mid P6) */
     memset(&hw, 0, sizeof(hw));
@@ -307,7 +315,7 @@ static void test_dvfs_turbo_governor_thermal_guard_and_mmio_safety(void)
     assert(warm_pep.clusters[0].warm_attached && warm_pep.clusters[1].warm_attached);
     assert(!hw.wrote_440f8[0] && !hw.wrote_440f8[1]);
     assert(apple_dvfs_read_pstate_raw(&warm_pep, 0u, &ps) == APPLE_DVFS_OK && ps == 7u);
-    assert(apple_dvfs_read_pstate_raw(&warm_pep, 1u, &ps) == APPLE_DVFS_OK && ps == 15u);
+    assert(apple_dvfs_read_pstate_raw(&warm_pep, 1u, &ps) == APPLE_DVFS_OK && ps == 17u);
 
     /* Case C: Absent/unmapped MMIO banks (0 size) -> zero MMIO faults, zero crashes */
     memset(&hw, 0, sizeof(hw));
@@ -928,7 +936,7 @@ static void test_fanless_t8112_thermal_throttling(void)
     /* Default fanless onset is macOS-grade 85.0 C (850 dC) */
     assert(fctrl.cfg.fanless_start_dc == 850);
 
-    /* 55 C and 85 C -> 100% ceiling, PCPU at max P-state 15 (3492 MHz) */
+    /* 55 C and 85 C -> 100% ceiling, PCPU at max P-state 17 (3492 MHz) */
     assert(apple_fan_ctrl_step(&fctrl, &smc, NULL) == APPLE_SMC_OK);
     assert(fctrl.recommended_dvfs_ceiling_pct == 100u);
     mock_smc_set_flt_f(&smc_hw, APPLE_SMC_KEY_TP01, 85.0f);
@@ -936,7 +944,7 @@ static void test_fanless_t8112_thermal_throttling(void)
     assert(fctrl.recommended_dvfs_ceiling_pct == 100u);
     assert(apple_dvfs_set_global_thermal_ceiling(&pep, fctrl.recommended_dvfs_ceiling_pct) == APPLE_DVFS_OK);
     uint32_t ps = 0u;
-    assert(apple_dvfs_read_pstate_raw(&pep, 1u, &ps) == APPLE_DVFS_OK && ps == 15u);
+    assert(apple_dvfs_read_pstate_raw(&pep, 1u, &ps) == APPLE_DVFS_OK && ps == 17u);
 
     /* 95.0 C -> 75% smooth slope, failsafe flag set, ZERO fan writes */
     mock_smc_set_flt_f(&smc_hw, APPLE_SMC_KEY_TP01, 95.0f);
@@ -944,7 +952,7 @@ static void test_fanless_t8112_thermal_throttling(void)
     assert(fctrl.failsafe_active && !fctrl.hard_guard_active);
     assert(fctrl.recommended_dvfs_ceiling_pct == 75u);
     assert(apple_dvfs_set_global_thermal_ceiling(&pep, fctrl.recommended_dvfs_ceiling_pct) == APPLE_DVFS_OK);
-    assert(apple_dvfs_read_pstate_raw(&pep, 1u, &ps) == APPLE_DVFS_OK && ps == 12u);
+    assert(apple_dvfs_read_pstate_raw(&pep, 1u, &ps) == APPLE_DVFS_OK && ps == 13u);
 
     /* 102.0 C -> 45% smooth slope */
     mock_smc_set_flt_f(&smc_hw, APPLE_SMC_KEY_TP01, 102.0f);
@@ -952,7 +960,7 @@ static void test_fanless_t8112_thermal_throttling(void)
     assert(fctrl.failsafe_active && !fctrl.hard_guard_active);
     assert(fctrl.recommended_dvfs_ceiling_pct == 45u);
     assert(apple_dvfs_set_global_thermal_ceiling(&pep, fctrl.recommended_dvfs_ceiling_pct) == APPLE_DVFS_OK);
-    assert(apple_dvfs_read_pstate_raw(&pep, 1u, &ps) == APPLE_DVFS_OK && ps == 7u);
+    assert(apple_dvfs_read_pstate_raw(&pep, 1u, &ps) == APPLE_DVFS_OK && ps == 8u);
 
     /* 106.0 C -> 30% fanless floor, hard_guard_active set, ZERO fan writes */
     mock_smc_set_flt_f(&smc_hw, APPLE_SMC_KEY_TP01, 106.0f);
@@ -2622,7 +2630,7 @@ static void test_dvfs_utilization_governor_pephandle_and_80k_mmio(void)
     assert(apple_dvfs_util_sample_and_govern(&pep, &tracker, samp, 8u, 50u, loads) == APPLE_DVFS_OK);
     uint32_t ps_e = 0u, ps_p = 0u;
     assert(apple_dvfs_read_pstate_raw(&pep, 0u, &ps_e) == APPLE_DVFS_OK && ps_e == 7u);
-    assert(apple_dvfs_read_pstate_raw(&pep, 1u, &ps_p) == APPLE_DVFS_OK && ps_p == 15u);
+    assert(apple_dvfs_read_pstate_raw(&pep, 1u, &ps_p) == APPLE_DVFS_OK && ps_p == 17u);
 
     /* Scenario A: E-cluster idle (< 5% load), 1 P-core busy (60% load) for 3 x 50 ms ticks (150 ms) */
     for (int tick = 0; tick < 3; tick++) {
@@ -2643,11 +2651,11 @@ static void test_dvfs_utilization_governor_pephandle_and_80k_mmio(void)
         assert(apple_dvfs_util_sample_and_govern(&pep, &tracker, samp, 8u, 50u, loads) == APPLE_DVFS_OK);
         assert(loads[0] == 4u && loads[1] == 60u);
     }
-    /* After 150 ms low load on E-cluster: E dropped to P1 (600 MHz); P stayed at P15 (3324 MHz)! */
+    /* After 150 ms low load on E-cluster: E dropped to P1 (600 MHz); P stayed at P17 (3492 MHz)! */
     assert(apple_dvfs_read_pstate_raw(&pep, 0u, &ps_e) == APPLE_DVFS_OK && ps_e == 1u);
     assert(apple_dvfs_pstate_to_freq_mhz(&pep.clusters[0].desc, ps_e) == 600u);
-    assert(apple_dvfs_read_pstate_raw(&pep, 1u, &ps_p) == APPLE_DVFS_OK && ps_p == 15u);
-    assert(apple_dvfs_pstate_to_freq_mhz(&pep.clusters[1].desc, ps_p) == 3324u);
+    assert(apple_dvfs_read_pstate_raw(&pep, 1u, &ps_p) == APPLE_DVFS_OK && ps_p == 17u);
+    assert(apple_dvfs_pstate_to_freq_mhz(&pep.clusters[1].desc, ps_p) == 3492u);
 
     /* Scenario B: P-cluster also goes idle (< 15%) for 150 ms -> P steps down to P1 (660 MHz)! */
     for (int tick = 0; tick < 3; tick++) {
@@ -2682,13 +2690,13 @@ static void test_dvfs_utilization_governor_pephandle_and_80k_mmio(void)
     assert(loads[0] == 50u && loads[1] == 80u);
     assert(pep.clusters[0].requested_perf_pct == 100u && pep.clusters[0].effective_perf_pct == 75u);
     assert(pep.clusters[1].requested_perf_pct == 100u && pep.clusters[1].effective_perf_pct == 75u);
-    assert(apple_dvfs_read_pstate_raw(&pep, 1u, &ps_p) == APPLE_DVFS_OK && ps_p == 12u);
+    assert(apple_dvfs_read_pstate_raw(&pep, 1u, &ps_p) == APPLE_DVFS_OK && ps_p == 13u);
 
     assert(apple_dvfs_set_global_thermal_ceiling(&pep, 100u) == APPLE_DVFS_OK);
     assert(apple_dvfs_read_pstate_raw(&pep, 0u, &ps_e) == APPLE_DVFS_OK && ps_e == 7u);
     assert(apple_dvfs_pstate_to_freq_mhz(&pep.clusters[0].desc, ps_e) == 2424u);
-    assert(apple_dvfs_read_pstate_raw(&pep, 1u, &ps_p) == APPLE_DVFS_OK && ps_p == 15u);
-    assert(apple_dvfs_pstate_to_freq_mhz(&pep.clusters[1].desc, ps_p) == 3324u);
+    assert(apple_dvfs_read_pstate_raw(&pep, 1u, &ps_p) == APPLE_DVFS_OK && ps_p == 17u);
+    assert(apple_dvfs_pstate_to_freq_mhz(&pep.clusters[1].desc, ps_p) == 3492u);
 
     printf("[PASS] test_dvfs_utilization_governor_pephandle_and_80k_mmio (50ms governor, 64-bit PEPHANDLE table, 0x80000 span)\n");
 }
@@ -2786,20 +2794,23 @@ static void test_smc_irq_drain_battery_notify_and_fanless_hysteresis(void)
                                             true, APPLE_BATT_DISCHARGING, 42000u,
                                             APPLE_BATT_DISCHARGING, APPLE_BATT_UNKNOWN_CAPACITY));
 
-    /* 4. SMC ASC mailbox IRQ validation: reject send-empty/recv-empty storm lines (499..501, 996..998) */
+    /* 4. SMC ASC mailbox IRQ validation: reject send-empty/recv-empty storm lines
+     *    T8112 live ADT irqs=[500,499,502,501] -> only 501 is I2A recv-not-empty!
+     *    T6041 live ADT irqs=[996..999] -> only 999 is I2A recv-not-empty! */
     assert(!apple_smc_is_valid_rx_irq(APPLE_SMC_T8112_BASE, 0u));
-    assert(!apple_smc_is_valid_rx_irq(APPLE_SMC_T8112_BASE, 499u)); /* A2I send-empty -> STORM! */
-    assert(!apple_smc_is_valid_rx_irq(APPLE_SMC_T8112_BASE, 500u)); /* A2I send-not-empty */
-    assert(!apple_smc_is_valid_rx_irq(APPLE_SMC_T8112_BASE, 501u)); /* I2A recv-empty -> STORM! */
-    assert(apple_smc_is_valid_rx_irq(APPLE_SMC_T8112_BASE, 502u));  /* I2A recv-not-empty -> VALID! */
-    assert(apple_smc_is_valid_rx_irq(APPLE_SMC_T8112_MAILBOX_BASE, 502u));
+    assert(!apple_smc_is_valid_rx_irq(APPLE_SMC_T8112_BASE, 499u)); /* A2I send-not-full */
+    assert(!apple_smc_is_valid_rx_irq(APPLE_SMC_T8112_BASE, 500u)); /* A2I send-empty -> STORM! */
+    assert(apple_smc_is_valid_rx_irq(APPLE_SMC_T8112_BASE, 501u));  /* I2A recv-not-empty -> VALID! */
+    assert(apple_smc_is_valid_rx_irq(APPLE_SMC_T8112_MAILBOX_BASE, 501u));
+    assert(!apple_smc_is_valid_rx_irq(APPLE_SMC_T8112_BASE, 502u)); /* I2A recv-empty -> STORM! */
     assert(!apple_smc_is_valid_rx_irq(APPLE_SMC_T6041_BASE, 996u)); /* A2I send-empty -> STORM! */
     assert(!apple_smc_is_valid_rx_irq(APPLE_SMC_T6041_BASE, 997u));
     assert(!apple_smc_is_valid_rx_irq(APPLE_SMC_T6041_BASE, 998u)); /* I2A recv-empty -> STORM! */
     assert(apple_smc_is_valid_rx_irq(APPLE_SMC_T6041_BASE, 999u));  /* I2A recv-not-empty -> VALID! */
     assert(!apple_smc_is_valid_rx_irq(0ULL, 499u));                 /* Unknown BAR still blocks 499 */
+    assert(!apple_smc_is_valid_rx_irq(0ULL, 502u));                 /* Unknown BAR blocks 502 storm! */
     assert(!apple_smc_is_valid_rx_irq(0ULL, 996u));                 /* Unknown BAR still blocks 996 */
-    assert(apple_smc_is_valid_rx_irq(0ULL, 502u));
+    assert(apple_smc_is_valid_rx_irq(0ULL, 501u));
 
     printf("[PASS] test_smc_irq_drain_battery_notify_and_fanless_hysteresis (85C curve, 3C hyst, 70%% fallback, IRQ drain/storm-guard, BattNotify)\n");
 }
@@ -3118,6 +3129,1025 @@ static void test_ucm_hotplug_debounce_ujm_and_usb_ioctl_abi(void)
     printf("[PASS] test_ucm_hotplug_debounce_ujm_and_usb_ioctl_abi (zero-UJM healthy I2C, M2 500ms debounce, 64/144/8/24 ABI)\n");
 }
 
+/* ==========================================================================
+ * 7. Modern Standby (S0ix / DRIPS) & Lid-Closed Sleep Engine Tests
+ * ========================================================================== */
+
+typedef struct {
+    /* EL2 HVC mock state */
+    bool     el2_supported;
+    bool     fail_enter_standby;
+    bool     fail_pulse_pwrbtn;
+    uint32_t el2_caps;
+    uint32_t el2_standby_level;
+    uint32_t el2_wake_mask;
+    uint32_t el2_next_wake_reason;
+    uint64_t el2_next_residency_us;
+    bool     el2_display_on;
+    bool     el2_lid_closed;
+    uint32_t hvc_get_caps_calls;
+    uint32_t hvc_enter_calls;
+    uint32_t hvc_exit_calls;
+    uint32_t hvc_query_calls;
+    uint32_t hvc_disp_calls;
+    uint32_t hvc_pulse_pwrbtn_calls;
+    uint64_t last_pwrbtn_arg1;
+    uint64_t last_pwrbtn_arg2;
+
+    /* Optional re-entrant wake injection inside ENTER_STANDBY HVC */
+    apple_sleep_engine_t *reentrant_eng;
+    uint32_t              reentrant_smc_note;
+    uint64_t              reentrant_time_ms;
+    bool                  reentrant_fired;
+
+    /* Real SMC + DVFS + BlMmio backends */
+    apple_smc_dev_t  *smc;
+    apple_dvfs_pep_t *pep;
+    uint32_t          saved_dvfs_pct[APPLE_DVFS_MAX_CLUSTERS];
+    uint32_t          bl_mmio_display_pct;
+    uint32_t          bl_mmio_write_count;
+    uint32_t          kbd_suspend_calls;
+    uint32_t          kbd_resume_calls;
+    uint16_t          last_kbd_fade_ms;
+    uint32_t          dvfs_clamp_calls;
+    uint32_t          dvfs_restore_calls;
+} mock_sleep_platform_t;
+
+static uint64_t mock_sleep_hvc_call(void *ctx,
+                                    uint64_t fid,
+                                    uint64_t op,
+                                    uint64_t arg1,
+                                    uint64_t arg2)
+{
+    mock_sleep_platform_t *p = (mock_sleep_platform_t *)ctx;
+    assert(fid == HV_WIN_HVC_SLEEP_CTRL);
+    assert(fid == 0xC6000037ULL);
+
+    if (!p->el2_supported) {
+        return APPLE_SLEEP_SMCCC_NOT_SUPPORTED;
+    }
+
+    switch ((uint32_t)op) {
+        case APPLE_SLEEP_OP_GET_CAPS:
+            p->hvc_get_caps_calls++;
+            return (uint64_t)p->el2_caps;
+
+        case APPLE_SLEEP_OP_ENTER_STANDBY:
+            p->hvc_enter_calls++;
+            if (p->fail_enter_standby) {
+                return APPLE_SLEEP_SMCCC_NOT_SUPPORTED;
+            }
+            p->el2_standby_level = (uint32_t)arg1;
+            p->el2_wake_mask     = (uint32_t)arg2;
+            if (p->reentrant_eng != NULL && !p->reentrant_fired) {
+                p->reentrant_fired = true;
+                /* Inject a re-entrant hardware SMC lid-open notification mid-transition! */
+                apple_sleep_status_t rst = apple_sleep_on_smc_lid_event(
+                    p->reentrant_eng,
+                    p->reentrant_smc_note,
+                    p->reentrant_time_ms,
+                    NULL);
+                assert(rst == APPLE_SLEEP_ERR_REENTRANT);
+            }
+            return 0ULL;
+
+        case APPLE_SLEEP_OP_EXIT_STANDBY:
+            p->hvc_exit_calls++;
+            p->el2_standby_level = APPLE_SLEEP_LEVEL_NONE;
+            if ((arg1 & APPLE_SLEEP_EXIT_FLAG_KEEP_DARK) == 0ULL) {
+                p->el2_display_on = true;
+            }
+            return APPLE_SLEEP_EXIT_PACK(p->el2_next_wake_reason, p->el2_next_residency_us);
+
+        case APPLE_SLEEP_OP_QUERY_STATUS:
+            p->hvc_query_calls++;
+            return APPLE_SLEEP_STATUS_PACK(p->el2_lid_closed,
+                                           p->el2_standby_level,
+                                           p->el2_next_wake_reason,
+                                           p->el2_next_residency_us);
+
+        case APPLE_SLEEP_OP_SET_DISPLAY_POWER:
+            p->hvc_disp_calls++;
+            p->el2_display_on = (arg1 != 0ULL);
+            return 0ULL;
+
+        case APPLE_SLEEP_HVC_OP_PULSE_PWRBTN:
+            p->hvc_pulse_pwrbtn_calls++;
+            p->last_pwrbtn_arg1 = arg1;
+            p->last_pwrbtn_arg2 = arg2;
+            if (p->fail_pulse_pwrbtn) {
+                return APPLE_SLEEP_SMCCC_NOT_SUPPORTED;
+            }
+            return 0ULL;
+
+        default:
+            return APPLE_SLEEP_SMCCC_NOT_SUPPORTED;
+    }
+}
+
+static void mock_sleep_set_kbd_bl(void *ctx, bool suspend, uint16_t fade_ms)
+{
+    mock_sleep_platform_t *p = (mock_sleep_platform_t *)ctx;
+    p->last_kbd_fade_ms = fade_ms;
+    if (suspend) {
+        p->kbd_suspend_calls++;
+        if (p->smc != NULL) {
+            assert(apple_smc_kbd_backlight_suspend(p->smc, fade_ms) == APPLE_SMC_OK);
+        }
+    } else {
+        p->kbd_resume_calls++;
+        if (p->smc != NULL) {
+            assert(apple_smc_kbd_backlight_resume(p->smc, fade_ms) == APPLE_SMC_OK);
+        }
+    }
+}
+
+static void mock_sleep_set_dvfs_floor(void *ctx, bool clamp_floor)
+{
+    mock_sleep_platform_t *p = (mock_sleep_platform_t *)ctx;
+    if (clamp_floor) {
+        p->dvfs_clamp_calls++;
+        if (p->pep != NULL) {
+            for (uint32_t c = 0u; c < p->pep->profile.cluster_count; c++) {
+                p->saved_dvfs_pct[c] = p->pep->clusters[c].requested_perf_pct;
+                assert(apple_dvfs_set_cluster_perf_pct(p->pep, c, 0u) == APPLE_DVFS_OK);
+            }
+        }
+    } else {
+        p->dvfs_restore_calls++;
+        if (p->pep != NULL) {
+            for (uint32_t c = 0u; c < p->pep->profile.cluster_count; c++) {
+                uint32_t pct = (p->saved_dvfs_pct[c] > 0u) ? p->saved_dvfs_pct[c] : 100u;
+                assert(apple_dvfs_set_cluster_perf_pct(p->pep, c, pct) == APPLE_DVFS_OK);
+            }
+        }
+    }
+}
+
+static int32_t mock_sleep_get_display_bl(void *ctx)
+{
+    mock_sleep_platform_t *p = (mock_sleep_platform_t *)ctx;
+    return (int32_t)p->bl_mmio_display_pct;
+}
+
+static void mock_sleep_set_display_bl(void *ctx, uint32_t pct)
+{
+    mock_sleep_platform_t *p = (mock_sleep_platform_t *)ctx;
+    p->bl_mmio_display_pct = pct;
+    p->bl_mmio_write_count++;
+}
+
+static void test_sleep_lid_close_drips_and_el2_hvc(void)
+{
+    /* Wire real freestanding T8112 DVFS PEP + real SMC LKSB/LKSF keyboard backlight */
+    mock_dvfs_hw_t dvfs_hw;
+    memset(&dvfs_hw, 0, sizeof(dvfs_hw));
+    apple_dvfs_mmio_ops_t dvfs_ops = {
+        .read64      = mock_dvfs_read64,
+        .write64     = mock_dvfs_write64,
+        .udelay      = NULL,
+        .ctx         = &dvfs_hw,
+        .region_size = NULL
+    };
+    apple_dvfs_pep_t pep;
+    assert(apple_dvfs_init(&pep, APPLE_SOC_T8112, &dvfs_ops) == APPLE_DVFS_OK);
+    assert(apple_dvfs_boost_all_turbo(&pep) == APPLE_DVFS_OK);
+
+    mock_smc_hw_t smc_hw;
+    memset(&smc_hw, 0, sizeof(smc_hw));
+    const uint8_t zero2[2] = { 0u, 0u };
+    mock_smc_set_key(&smc_hw, APPLE_SMC_KEY_LKSB, APPLE_SMC_TYPE_HEX, zero2, 2u);
+    mock_smc_set_key(&smc_hw, APPLE_SMC_KEY_LKSF, APPLE_SMC_TYPE_HEX, zero2, 2u);
+    apple_smc_transport_ops_t smc_ops = {
+        .send_msg        = mock_smc_send,
+        .recv_msg        = mock_smc_recv,
+        .shmem_read      = mock_smc_shmem_read,
+        .shmem_write     = mock_smc_shmem_write,
+        .on_notification = mock_smc_on_note,
+        .ctx             = &smc_hw,
+        .udelay          = NULL
+    };
+    apple_smc_dev_t smc;
+    assert(apple_smc_init(&smc, &smc_ops) == APPLE_SMC_OK);
+    assert(apple_smc_set_kbd_backlight(&smc, 180u, 100u) == APPLE_SMC_OK);
+
+    mock_sleep_platform_t plat;
+    memset(&plat, 0, sizeof(plat));
+    plat.el2_supported         = true;
+    plat.el2_caps              = APPLE_SLEEP_CAP_DEEP_WFI_RETENTION |
+                                 APPLE_SLEEP_CAP_DISPLAY_BLANK |
+                                 APPLE_SLEEP_CAP_FB_BLIT_PAUSE |
+                                 APPLE_SLEEP_CAP_SMC_LID_WAKE |
+                                 APPLE_SLEEP_CAP_PWRBTN_WAKE |
+                                 APPLE_SLEEP_CAP_KB_WAKE |
+                                 APPLE_SLEEP_CAP_PMGR_IDLE_GATING |
+                                 APPLE_SLEEP_CAP_GED_IRQ_716 |
+                                 APPLE_SLEEP_CAP_TETHERED_USB0_SAFE;
+    plat.el2_display_on        = true;
+    plat.el2_next_wake_reason  = APPLE_SLEEP_WAKE_LID_OPEN;
+    plat.el2_next_residency_us = 3595000000ULL; /* ~59.9 min deep-WFI residency */
+    plat.smc                   = &smc;
+    plat.pep                   = &pep;
+    plat.bl_mmio_display_pct   = 75u;
+
+    apple_sleep_platform_ops_t ops = {
+        .hvc_call                  = mock_sleep_hvc_call,
+        .set_kbd_backlight_suspend = mock_sleep_set_kbd_bl,
+        .set_dvfs_standby_floor    = mock_sleep_set_dvfs_floor,
+        .get_display_bl            = mock_sleep_get_display_bl,
+        .set_display_bl            = mock_sleep_set_display_bl,
+        .ctx                       = &plat
+    };
+
+    apple_sleep_engine_t eng;
+    assert(apple_sleep_init(&eng, &ops, NULL) == APPLE_SLEEP_OK);
+    assert(eng.el2_supported && eng.el2_caps == plat.el2_caps);
+    assert(plat.hvc_get_caps_calls == 1u);
+    assert(eng.state == APPLE_SLEEP_STATE_ACTIVE);
+
+    /* Record active-mode discharge samples (~6200 mW active desktop on M2 Air) */
+    apple_sleep_batt_sample_t batt_active = {
+        .remaining_mah = 4500u,
+        .remaining_mwh = 54000u,
+        .voltage_mv    = 12000u,
+        .current_ma    = -500,
+        .rate_mw       = -6000,
+        .ac_online     = false,
+        .valid         = true
+    };
+    apple_sleep_record_power_sample(&eng, &batt_active);
+    batt_active.rate_mw = -6800;
+    apple_sleep_record_power_sample(&eng, &batt_active); /* (6000*3 + 6800 + 2)/4 = 6200 */
+
+    /* Initial lid-open poll baseline */
+    assert(apple_sleep_on_lid_poll(&eng, false, 1000ULL, &batt_active) == APPLE_SLEEP_OK);
+    assert(eng.state == APPLE_SLEEP_STATE_ACTIVE && !eng.lid_debounced_closed);
+
+    /* Sub-debounce lid-close glitch (< 150 ms) MUST NOT enter standby */
+    assert(apple_sleep_on_lid_poll(&eng, true, 2000ULL, &batt_active) == APPLE_SLEEP_OK);
+    assert(apple_sleep_on_lid_poll(&eng, true, 2100ULL, &batt_active) == APPLE_SLEEP_OK);
+    assert(eng.state == APPLE_SLEEP_STATE_ACTIVE);
+    assert(apple_sleep_on_lid_poll(&eng, false, 2120ULL, &batt_active) == APPLE_SLEEP_OK);
+    assert(eng.state == APPLE_SLEEP_STATE_ACTIVE && !eng.lid_pending_change);
+    assert(plat.hvc_enter_calls == 0u);
+
+    /* Sustained lid close (>= 150 ms debounce) -> STANDBY_DRIPS */
+    assert(apple_sleep_on_lid_poll(&eng, true, 3000ULL, &batt_active) == APPLE_SLEEP_OK);
+    assert(eng.state == APPLE_SLEEP_STATE_ACTIVE);
+    assert(apple_sleep_on_lid_poll(&eng, true, 3150ULL, &batt_active) == APPLE_SLEEP_OK);
+    assert(eng.state == APPLE_SLEEP_STATE_STANDBY_DRIPS);
+    assert(apple_sleep_is_in_standby(&eng));
+    assert(plat.hvc_enter_calls == 1u);
+    assert(plat.el2_standby_level == APPLE_SLEEP_LEVEL_DEEP_DRIPS);
+    assert(plat.el2_wake_mask == APPLE_SLEEP_WAKE_DEFAULT_MASK);
+    assert(!plat.el2_display_on && plat.hvc_disp_calls == 1u);
+    assert(plat.bl_mmio_write_count == 0u); /* EL2 handled display blanking cleanly */
+
+    /* Verify keyboard backlight faded to 0 (saved=180) and T8112 E/P clusters clamped to P1 */
+    uint8_t kbd_lvl = 0xFFu;
+    assert(apple_smc_get_kbd_backlight(&smc, &kbd_lvl) == APPLE_SMC_OK && kbd_lvl == 0u);
+    assert(smc.kbd_bl_suspended && smc.kbd_bl_saved_level == 180u);
+    assert(plat.last_kbd_fade_ms == APPLE_SLEEP_DEFAULT_SLEEP_FADE_MS);
+
+    uint32_t e_ps = 0u, p_ps = 0u;
+    assert(apple_dvfs_read_pstate_raw(&pep, 0u, &e_ps) == APPLE_DVFS_OK);
+    assert(apple_dvfs_read_pstate_raw(&pep, 1u, &p_ps) == APPLE_DVFS_OK);
+    assert(e_ps == pep.clusters[0].desc.min_pstate);
+    assert(p_ps == pep.clusters[1].desc.min_pstate);
+    assert(apple_dvfs_pstate_to_freq_mhz(&pep.clusters[0].desc, e_ps) == 600u);
+    assert(apple_dvfs_pstate_to_freq_mhz(&pep.clusters[1].desc, p_ps) == 660u);
+
+    /* Query EL2 status while in standby */
+    plat.el2_lid_closed = true;
+    apple_sleep_el2_status_t el2_st;
+    assert(apple_sleep_query_el2_status(&eng, &el2_st));
+    assert(el2_st.valid && el2_st.lid_closed &&
+           el2_st.standby_level == APPLE_SLEEP_LEVEL_DEEP_DRIPS &&
+           el2_st.deep_idle_residency_us == 3595000000ULL);
+    assert(plat.hvc_query_calls == 1u);
+
+    /* 1 hour later (3,600,000 ms), 50 mAh consumed @ 12.0V = 600 mWh -> exact 600 mW standby drain!
+     * Wake via instant hardware SMC 0x72010000 lid-open notification */
+    apple_sleep_batt_sample_t batt_wake = {
+        .remaining_mah = 4450u,
+        .remaining_mwh = 53400u,
+        .voltage_mv    = 12000u,
+        .current_ma    = -50,
+        .rate_mw       = -600,
+        .ac_online     = false,
+        .valid         = true
+    };
+    assert(apple_sleep_on_smc_lid_event(&eng, 0x72010000u, 3603150ULL, &batt_wake) == APPLE_SLEEP_OK);
+    assert(eng.state == APPLE_SLEEP_STATE_ACTIVE);
+    assert(!apple_sleep_is_in_standby(&eng));
+    assert(plat.hvc_exit_calls == 1u);
+    assert(plat.el2_display_on && plat.hvc_disp_calls == 2u);
+
+    /* Verify kbd backlight restored to 180 and T8112 E/P clusters boosted back to max turbo */
+    assert(apple_smc_get_kbd_backlight(&smc, &kbd_lvl) == APPLE_SMC_OK && kbd_lvl == 180u);
+    assert(!smc.kbd_bl_suspended);
+    assert(plat.last_kbd_fade_ms == APPLE_SLEEP_DEFAULT_WAKE_FADE_MS);
+    assert(apple_dvfs_read_pstate_raw(&pep, 0u, &e_ps) == APPLE_DVFS_OK);
+    assert(apple_dvfs_read_pstate_raw(&pep, 1u, &p_ps) == APPLE_DVFS_OK);
+    assert(apple_dvfs_pstate_to_freq_mhz(&pep.clusters[0].desc, e_ps) == 2424u);
+    assert(apple_dvfs_pstate_to_freq_mhz(&pep.clusters[1].desc, p_ps) == 3492u);
+
+    /* Verify full telemetry counters & exact integer power math */
+    apple_sleep_telemetry_t telem;
+    apple_sleep_get_telemetry(&eng, &telem);
+    assert(telem.state == APPLE_SLEEP_STATE_ACTIVE);
+    assert(telem.drips_enter_count == 1u);
+    assert(telem.lid_close_count == 1u);
+    assert(telem.lid_open_count == 1u);
+    assert(telem.entry_batt_mah == 4500u && telem.exit_batt_mah == 4450u);
+    assert(telem.standby_duration_ms == 3600000ULL && telem.total_standby_ms == 3600000ULL);
+    assert(telem.standby_avg_mw == 600u);
+    assert(telem.active_avg_mw == 6200u);
+    assert(telem.last_wake_reason == APPLE_SLEEP_WAKE_LID_OPEN);
+    assert(telem.last_el2_residency_us == 3595000000ULL);
+    assert(telem.total_el2_residency_us == 3595000000ULL);
+    assert(telem.el2_supported && !telem.el2_fallback_active);
+    assert(!telem.lid_closed && !telem.display_off && !telem.dvfs_clamped && !telem.kbd_bl_suspended);
+
+    printf("[PASS] test_sleep_lid_close_drips_and_el2_hvc (0xC6000037 HVC, debounce, SMC 0x7201, kbd BL, T8112 P1/turbo, 600mW calc)\n");
+}
+
+static void test_sleep_modern_standby_epochs_and_display_states(void)
+{
+    mock_sleep_platform_t plat;
+    memset(&plat, 0, sizeof(plat));
+    plat.el2_supported         = true;
+    plat.el2_caps              = APPLE_SLEEP_CAP_DEEP_WFI_RETENTION | APPLE_SLEEP_CAP_DISPLAY_BLANK;
+    plat.el2_display_on        = true;
+    plat.el2_next_wake_reason  = APPLE_SLEEP_WAKE_OS_EPOCH_EXIT;
+    plat.el2_next_residency_us = 120000000ULL;
+
+    apple_sleep_platform_ops_t ops = {
+        .hvc_call                  = mock_sleep_hvc_call,
+        .set_kbd_backlight_suspend = mock_sleep_set_kbd_bl,
+        .set_dvfs_standby_floor    = mock_sleep_set_dvfs_floor,
+        .get_display_bl            = mock_sleep_get_display_bl,
+        .set_display_bl            = mock_sleep_set_display_bl,
+        .ctx                       = &plat
+    };
+
+    apple_sleep_engine_t eng;
+    assert(apple_sleep_init(&eng, &ops, NULL) == APPLE_SLEEP_OK);
+
+    apple_sleep_batt_sample_t b0 = {
+        .remaining_mah = 4000u, .remaining_mwh = 48000u, .voltage_mv = 12000u,
+        .current_ma = -200, .rate_mw = -2400, .ac_online = false, .valid = true
+    };
+    apple_sleep_batt_sample_t b1 = {
+        .remaining_mah = 3990u, .remaining_mwh = 47880u, .voltage_mv = 12000u,
+        .current_ma = -50, .rate_mw = -600, .ac_online = false, .valid = true
+    };
+
+    /* 1. GUID_CONSOLE_DISPLAY_STATE = OFF -> DISPLAY_OFF (no DVFS clamp yet) */
+    assert(apple_sleep_on_display_state(&eng, APPLE_DISPLAY_STATE_OFF, 1000ULL, &b0) == APPLE_SLEEP_OK);
+    assert(eng.state == APPLE_SLEEP_STATE_DISPLAY_OFF);
+    assert(!plat.el2_display_on && eng.kbd_bl_suspended && !eng.dvfs_clamped);
+    assert(plat.hvc_enter_calls == 0u);
+
+    /* 2. GUID_LOW_POWER_EPOCH = true (lid open) -> STANDBY_LIGHT */
+    assert(apple_sleep_on_low_power_epoch(&eng, true, 2000ULL, &b0) == APPLE_SLEEP_OK);
+    assert(eng.state == APPLE_SLEEP_STATE_STANDBY_LIGHT);
+    assert(plat.el2_standby_level == APPLE_SLEEP_LEVEL_LIGHT_STANDBY);
+    assert(eng.dvfs_clamped && plat.dvfs_clamp_calls == 1u);
+    assert(eng.light_standby_count == 1u && eng.drips_enter_count == 0u);
+
+    /* 3. GUID_LOW_POWER_EPOCH = false while display still OFF -> dark-wake to DISPLAY_OFF */
+    assert(apple_sleep_on_low_power_epoch(&eng, false, 122000ULL, &b1) == APPLE_SLEEP_OK);
+    assert(eng.state == APPLE_SLEEP_STATE_DISPLAY_OFF);
+    assert(!eng.dvfs_clamped && plat.dvfs_restore_calls == 1u);
+    assert(!plat.el2_display_on); /* Display stays dark until OS turns display ON */
+    assert(eng.standby_duration_ms == 120000ULL);
+    /* 10 mAh * 12000 mV = 120000 uWh over 120 s (1/30 hr) -> 3600 mW */
+    assert(eng.standby_avg_mw == 3600u);
+
+    /* 4. GUID_CONSOLE_DISPLAY_STATE = ON -> ACTIVE */
+    assert(apple_sleep_on_display_state(&eng, APPLE_DISPLAY_STATE_ON, 123000ULL, &b1) == APPLE_SLEEP_OK);
+    assert(eng.state == APPLE_SLEEP_STATE_ACTIVE);
+    assert(plat.el2_display_on && !eng.kbd_bl_suspended);
+
+    /* 5. Windows GUID_LIDSWITCH_STATE_CHANGE (ACPI _LID polarity: 0=closed, 1=open) */
+    assert(apple_sleep_on_os_lid_change(&eng, false, 200000ULL, &b1) == APPLE_SLEEP_OK);
+    assert(eng.state == APPLE_SLEEP_STATE_STANDBY_DRIPS && eng.lid_debounced_closed);
+    assert(eng.drips_enter_count == 1u && eng.lid_close_count == 1u);
+
+    /* Display ON event while lid is physically closed MUST NOT wake internal screen */
+    assert(apple_sleep_on_display_state(&eng, APPLE_DISPLAY_STATE_ON, 201000ULL, &b1) == APPLE_SLEEP_OK);
+    assert(eng.state == APPLE_SLEEP_STATE_STANDBY_DRIPS);
+
+    /* OS lid switch open (true) wakes to ACTIVE */
+    plat.el2_next_wake_reason = APPLE_SLEEP_WAKE_LID_OPEN;
+    assert(apple_sleep_on_os_lid_change(&eng, true, 260000ULL, &b1) == APPLE_SLEEP_OK);
+    assert(eng.state == APPLE_SLEEP_STATE_ACTIVE && !eng.lid_debounced_closed);
+    assert(eng.lid_open_count == 1u);
+
+    /* 6. Policy toggle: disable EPOCH_STANDBY_EN -> low_power_epoch returns POLICY_OFF */
+    apple_sleep_policy_t pol;
+    apple_sleep_default_policy(&pol);
+    pol.flags &= ~APPLE_SLEEP_POLICY_EPOCH_STANDBY_EN;
+    assert(apple_sleep_set_policy(&eng, &pol) == APPLE_SLEEP_OK);
+    assert(apple_sleep_on_low_power_epoch(&eng, true, 300000ULL, &b1) == APPLE_SLEEP_ERR_POLICY_OFF);
+    assert(eng.state == APPLE_SLEEP_STATE_ACTIVE);
+
+    /* Policy toggle: DEEP_ON_EPOCH enters STANDBY_DRIPS even with lid open */
+    pol.flags |= APPLE_SLEEP_POLICY_EPOCH_STANDBY_EN | APPLE_SLEEP_POLICY_DEEP_ON_EPOCH;
+    assert(apple_sleep_set_policy(&eng, &pol) == APPLE_SLEEP_OK);
+    assert(apple_sleep_on_low_power_epoch(&eng, true, 301000ULL, &b1) == APPLE_SLEEP_OK);
+    assert(eng.state == APPLE_SLEEP_STATE_STANDBY_DRIPS);
+    assert(eng.drips_enter_count == 2u);
+
+    printf("[PASS] test_sleep_modern_standby_epochs_and_display_states (DISPLAY_OFF, STANDBY_LIGHT, DRIPS, ACPI _LID polarity, policy)\n");
+}
+
+static void test_sleep_smccc_not_supported_fallback_and_races(void)
+{
+    /* 1. Older EL2 returning SMCCC_NOT_SUPPORTED (~0ULL) on EVERY HVC call */
+    mock_sleep_platform_t plat;
+    memset(&plat, 0, sizeof(plat));
+    plat.el2_supported       = false; /* All HVCs return 0xFFFFFFFFFFFFFFFFULL */
+    plat.bl_mmio_display_pct = 85u;
+
+    apple_sleep_platform_ops_t ops = {
+        .hvc_call                  = mock_sleep_hvc_call,
+        .set_kbd_backlight_suspend = mock_sleep_set_kbd_bl,
+        .set_dvfs_standby_floor    = mock_sleep_set_dvfs_floor,
+        .get_display_bl            = mock_sleep_get_display_bl,
+        .set_display_bl            = mock_sleep_set_display_bl,
+        .ctx                       = &plat
+    };
+
+    apple_sleep_engine_t eng;
+    assert(apple_sleep_init(&eng, &ops, NULL) == APPLE_SLEEP_OK);
+    assert(!eng.el2_supported && eng.el2_caps == 0u);
+    assert(apple_sleep_hvc_is_error(APPLE_SLEEP_SMCCC_NOT_SUPPORTED));
+    assert(!apple_sleep_hvc_is_error(0ULL));
+
+    apple_sleep_el2_status_t el2_st;
+    assert(!apple_sleep_query_el2_status(&eng, &el2_st) && !el2_st.valid);
+
+    apple_sleep_batt_sample_t b_in = {
+        .remaining_mah = 3500u, .remaining_mwh = 0u, .voltage_mv = 11400u,
+        .current_ma = -40, .rate_mw = -456, .ac_online = false, .valid = true
+    };
+
+    /* Lid close via SMC 0x72010001 STILL clamps DVFS, suspends kbd BL, and zeros BlMmio display! */
+    assert(apple_sleep_on_smc_lid_event(&eng, 0x72010001u, 10000ULL, &b_in) == APPLE_SLEEP_OK);
+    assert(eng.state == APPLE_SLEEP_STATE_STANDBY_DRIPS);
+    assert(eng.el2_fallback_active && !eng.el2_standby_entered);
+    assert(eng.dvfs_clamped && plat.dvfs_clamp_calls == 1u);
+    assert(eng.kbd_bl_suspended && plat.kbd_suspend_calls == 1u);
+    assert(eng.display_blanked && plat.bl_mmio_display_pct == 0u && plat.bl_mmio_write_count == 1u);
+    assert(eng.drips_enter_count == 1u && eng.lid_close_count == 1u);
+
+    /* Record instantaneous standby power sample (short standby with 0 mAh delta fallback) */
+    apple_sleep_record_power_sample(&eng, &b_in);
+
+    /* 2. Double lid-close race (poll + SMC 0x7201 + OS lid=0) MUST be strictly idempotent! */
+    assert(apple_sleep_on_lid_poll(&eng, true, 10500ULL, &b_in) == APPLE_SLEEP_OK);
+    assert(apple_sleep_on_smc_lid_event(&eng, 0x72010001u, 10600ULL, &b_in) == APPLE_SLEEP_OK);
+    assert(apple_sleep_on_os_lid_change(&eng, false, 10700ULL, &b_in) == APPLE_SLEEP_OK);
+    assert(eng.drips_enter_count == 1u && eng.lid_close_count == 1u);
+    assert(plat.dvfs_clamp_calls == 1u && plat.kbd_suspend_calls == 1u && plat.bl_mmio_write_count == 1u);
+
+    /* Wake on lid open -> restores BlMmio display brightness to exact 85%, releases DVFS & kbd BL */
+    assert(apple_sleep_on_smc_lid_event(&eng, 0x72010000u, 25000ULL, &b_in) == APPLE_SLEEP_OK);
+    assert(eng.state == APPLE_SLEEP_STATE_ACTIVE);
+    assert(plat.bl_mmio_display_pct == 85u && plat.bl_mmio_write_count == 2u);
+    assert(!eng.dvfs_clamped && plat.dvfs_restore_calls == 1u);
+    assert(!eng.kbd_bl_suspended && plat.kbd_resume_calls == 1u);
+    assert(eng.standby_avg_mw == 456u); /* Instantaneous sample fallback on 0 mAh delta */
+
+    /* Double wake while already ACTIVE is a clean no-op */
+    assert(apple_sleep_trigger_wake(&eng, APPLE_SLEEP_WAKE_PWRBTN, 25100ULL, &b_in) == APPLE_SLEEP_OK);
+    assert(plat.dvfs_restore_calls == 1u && plat.kbd_resume_calls == 1u);
+
+    /* 3. AC plug wake tests:
+     * 3a. Lid open in STANDBY_LIGHT -> AC plug (0 -> 1) triggers full wake to ACTIVE */
+    assert(apple_sleep_on_ac_change(&eng, false, 30000ULL, &b_in) == APPLE_SLEEP_OK);
+    assert(apple_sleep_on_low_power_epoch(&eng, true, 31000ULL, &b_in) == APPLE_SLEEP_OK);
+    assert(eng.state == APPLE_SLEEP_STATE_STANDBY_LIGHT);
+    apple_sleep_batt_sample_t b_ac = b_in;
+    b_ac.ac_online = true;
+    assert(apple_sleep_on_ac_change(&eng, true, 35000ULL, &b_ac) == APPLE_SLEEP_OK);
+    assert(eng.state == APPLE_SLEEP_STATE_ACTIVE);
+    assert(eng.last_wake_reason == APPLE_SLEEP_WAKE_AC_PLUG);
+
+    /* 3b. Lid closed in STANDBY_DRIPS -> AC plug (0 -> 1) dark-wakes to DISPLAY_OFF (panel stays off) */
+    assert(apple_sleep_on_ac_change(&eng, false, 40000ULL, &b_in) == APPLE_SLEEP_OK);
+    assert(apple_sleep_on_smc_lid_event(&eng, 0x72010001u, 41000ULL, &b_in) == APPLE_SLEEP_OK);
+    assert(eng.state == APPLE_SLEEP_STATE_STANDBY_DRIPS);
+    assert(apple_sleep_on_ac_change(&eng, true, 45000ULL, &b_ac) == APPLE_SLEEP_OK);
+    assert(eng.state == APPLE_SLEEP_STATE_DISPLAY_OFF);
+    assert(eng.last_wake_reason == APPLE_SLEEP_WAKE_AC_PLUG);
+    assert(!eng.dvfs_clamped && eng.display_blanked);
+
+    /* 3c. With WAKE_AC_PLUG cleared, AC plug leaves STANDBY_DRIPS undisturbed */
+    assert(apple_sleep_on_smc_lid_event(&eng, 0x72010000u, 46000ULL, &b_in) == APPLE_SLEEP_OK);
+    apple_sleep_policy_t no_ac_pol;
+    apple_sleep_default_policy(&no_ac_pol);
+    no_ac_pol.wake_mask &= ~APPLE_SLEEP_WAKE_AC_PLUG;
+    assert(apple_sleep_set_policy(&eng, &no_ac_pol) == APPLE_SLEEP_OK);
+    assert(apple_sleep_on_ac_change(&eng, false, 47000ULL, &b_in) == APPLE_SLEEP_OK);
+    assert(apple_sleep_on_smc_lid_event(&eng, 0x72010001u, 48000ULL, &b_in) == APPLE_SLEEP_OK);
+    assert(eng.state == APPLE_SLEEP_STATE_STANDBY_DRIPS);
+    assert(apple_sleep_on_ac_change(&eng, true, 49000ULL, &b_ac) == APPLE_SLEEP_OK);
+    assert(eng.state == APPLE_SLEEP_STATE_STANDBY_DRIPS);
+
+    /* 4. Re-entrant wake DURING ENTER_STANDBY transition! */
+    mock_sleep_platform_t rplat;
+    memset(&rplat, 0, sizeof(rplat));
+    rplat.el2_supported         = true;
+    rplat.el2_caps              = APPLE_SLEEP_CAP_DEEP_WFI_RETENTION | APPLE_SLEEP_CAP_DISPLAY_BLANK;
+    rplat.el2_display_on        = true;
+    rplat.el2_next_wake_reason  = APPLE_SLEEP_WAKE_LID_OPEN;
+    rplat.el2_next_residency_us = 1000ULL;
+
+    apple_sleep_platform_ops_t rops = ops;
+    rops.ctx = &rplat;
+
+    apple_sleep_engine_t reng;
+    assert(apple_sleep_init(&reng, &rops, NULL) == APPLE_SLEEP_OK);
+    rplat.reentrant_eng      = &reng;
+    rplat.reentrant_smc_note = 0x72010000u; /* Lid opens mid-ENTER_STANDBY! */
+    rplat.reentrant_time_ms  = 50005ULL;
+
+    assert(apple_sleep_on_smc_lid_event(&reng, 0x72010001u, 50000ULL, &b_in) == APPLE_SLEEP_OK);
+    assert(rplat.reentrant_fired);
+    /* Engine MUST have finished entry, drained pending wake, and cleanly reached ACTIVE */
+    assert(reng.state == APPLE_SLEEP_STATE_ACTIVE);
+    assert(!reng.lid_debounced_closed && !reng.dvfs_clamped &&
+           !reng.display_blanked && !reng.kbd_bl_suspended && !reng.in_transition);
+    assert(reng.last_wake_reason == APPLE_SLEEP_WAKE_LID_OPEN);
+    assert(rplat.hvc_enter_calls == 1u && rplat.hvc_exit_calls == 1u);
+
+    printf("[PASS] test_sleep_smccc_not_supported_fallback_and_races (SMCCC=-1 fallback, BlMmio restore, double-close, AC wake, re-entrant wake)\n");
+}
+
+static void test_touchid_pwrbtn_0x7201_bhld_and_0x7203_lid(void)
+{
+    /* Verify frozen EL2 HVC OP 5 contract */
+    assert(HV_WIN_HVC_SLEEP_CTRL == 0xC6000037ULL);
+    assert(APPLE_SLEEP_HVC_OP_PULSE_PWRBTN == 5u);
+    assert(APPLE_SLEEP_OP_PULSE_PWRBTN == 5u);
+
+    mock_smc_hw_t hw;
+    memset(&hw, 0, sizeof(hw));
+    mock_smc_set_u32(&hw, APPLE_SMC_KEY_NKEY, 320u);
+    mock_smc_set_u8(&hw, APPLE_SMC_KEY_NTAP, 0u);
+    mock_smc_set_u32(&hw, APPLE_SMC_KEY_BHLD, 0u);
+    mock_smc_set_u8(&hw, APPLE_SMC_KEY_MSLD, 0u);
+
+    apple_smc_transport_ops_t smc_ops = {
+        .send_msg        = mock_smc_send,
+        .recv_msg        = mock_smc_recv,
+        .shmem_read      = mock_smc_shmem_read,
+        .shmem_write     = mock_smc_shmem_write,
+        .on_notification = mock_smc_on_note,
+        .ctx             = &hw
+    };
+
+    apple_smc_dev_t smc;
+    assert(apple_smc_init(&smc, &smc_ops) == APPLE_SMC_OK);
+
+    /* Enable SMC async notifications (NTAP = 1) */
+    assert(apple_smc_enable_notifications(&smc) == APPLE_SMC_OK);
+    mock_smc_entry_t *ntap_e = mock_smc_find(&hw, APPLE_SMC_KEY_NTAP);
+    assert(ntap_e != NULL && ntap_e->data[0] == 1u);
+
+    /* Verify notification decoders distinguish 0x720106xx (BTN_TOUCHID), 0x7203xxxx (LID),
+     * and legacy 0x720100xx (LID) without cross-contamination. */
+    bool lid_closed = false;
+    uint8_t btn_sub = 0u;
+    bool btn_pressed = false;
+
+    assert(!apple_smc_decode_lid_notification(0x72010601u, &lid_closed));
+    assert(apple_smc_decode_btn_notification(0x72010601u, &btn_sub, &btn_pressed));
+    assert(btn_sub == APPLE_SMC_BTN_TOUCHID && btn_pressed);
+
+    assert(!apple_smc_decode_lid_notification(0x72010600u, &lid_closed));
+    assert(apple_smc_decode_btn_notification(0x72010600u, &btn_sub, &btn_pressed));
+    assert(btn_sub == APPLE_SMC_BTN_TOUCHID && !btn_pressed);
+
+    assert(apple_smc_decode_lid_notification(0x72030001u, &lid_closed) && lid_closed);
+    assert(!apple_smc_decode_btn_notification(0x72030001u, &btn_sub, &btn_pressed));
+
+    assert(apple_smc_decode_lid_notification(0x72030000u, &lid_closed) && !lid_closed);
+    assert(apple_smc_decode_lid_notification(0x72010001u, &lid_closed) && lid_closed);
+    assert(apple_smc_decode_lid_notification(0x72010000u, &lid_closed) && !lid_closed);
+
+    /* Initialize SleepEngine with EL2 OP 5 mock */
+    mock_sleep_platform_t plat;
+    memset(&plat, 0, sizeof(plat));
+    plat.el2_supported  = true;
+    plat.el2_caps       = APPLE_SLEEP_CAP_PWRBTN_WAKE | APPLE_SLEEP_CAP_GED_IRQ_716 |
+                          APPLE_SLEEP_CAP_DISPLAY_BLANK;
+    plat.el2_display_on = true;
+
+    apple_sleep_platform_ops_t sleep_ops = {
+        .hvc_call                  = mock_sleep_hvc_call,
+        .set_kbd_backlight_suspend = mock_sleep_set_kbd_bl,
+        .set_dvfs_standby_floor    = mock_sleep_set_dvfs_floor,
+        .get_display_bl            = mock_sleep_get_display_bl,
+        .set_display_bl            = mock_sleep_set_display_bl,
+        .ctx                       = &plat
+    };
+    apple_sleep_engine_t eng;
+    assert(apple_sleep_init(&eng, &sleep_ops, NULL) == APPLE_SLEEP_OK);
+
+    /* 1. Async 0x72010601 press drained via SMC mailbox MUST NOT corrupt lid state */
+    mock_smc_push_rx(&hw, APPLE_SMC_ENDPOINT,
+                     (uint64_t)APPLE_SMC_CMD_NOTIFICATION | ((uint64_t)0x72010601u << 32));
+    uint32_t drained = 0u;
+    assert(apple_smc_drain_notifications(&smc, &drained) == APPLE_SMC_OK && drained == 1u);
+    assert(!smc.lid_valid && !smc.lid_closed);
+    assert(smc.pwrbtn_valid && smc.pwrbtn_pressed && smc.pwrbtn_press_count == 1u);
+
+    /* Touch ID edge tracker: 0x72010601 triggers ONE OP 5 pulse (X0=0xC6000037, X1=5, X2=0, X3=0) */
+    apple_smc_pwrbtn_t pb;
+    apple_smc_pwrbtn_init(&pb, true, APPLE_SMC_PWRBTN_DEFAULT_DEBOUNCE_MS);
+    assert(apple_smc_pwrbtn_on_notification(&pb, 0x72010601u, 1000ULL));
+    assert(apple_sleep_pulse_pwrbtn(&eng) == APPLE_SLEEP_OK);
+    assert(plat.hvc_pulse_pwrbtn_calls == 1u);
+    assert(plat.last_pwrbtn_arg1 == 0ULL && plat.last_pwrbtn_arg2 == 0ULL);
+    assert(eng.pwrbtn_pulse_count == 1u && !eng.pwrbtn_hvc_unsupported);
+
+    /* Sustained hold (0x72010601 repeated or bHLD=1 polls) MUST produce ZERO extra pulses */
+    assert(!apple_smc_pwrbtn_on_notification(&pb, 0x72010601u, 1250ULL));
+    mock_smc_set_u32(&hw, APPLE_SMC_KEY_BHLD, 1u);
+    for (uint32_t t = 0u; t < 10u; t++) {
+        bool held = false;
+        assert(apple_smc_read_pwrbtn_held(&smc, &held) == APPLE_SMC_OK && held);
+        assert(!apple_smc_pwrbtn_update(&pb, held, 1500ULL + (uint64_t)t * 250ULL));
+    }
+    assert(pb.pulse_count == 1u && plat.hvc_pulse_pwrbtn_calls == 1u);
+
+    /* Release (0x72010600) + rapid contact bounce within 300 ms -> debounced */
+    assert(!apple_smc_pwrbtn_on_notification(&pb, 0x72010600u, 1100ULL));
+    assert(!apple_smc_pwrbtn_on_notification(&pb, 0x72010601u, 1150ULL));
+    assert(pb.debounced_count == 1u && pb.pulse_count == 1u);
+
+    /* Release via bHLD=0 (bit 0 clear even if upper bits set), then fresh press after debounce -> 2nd pulse */
+    mock_smc_set_u32(&hw, APPLE_SMC_KEY_BHLD, 0x00000002u); /* bit 0 == 0 */
+    bool held_now = true;
+    assert(apple_smc_read_pwrbtn_held(&smc, &held_now) == APPLE_SMC_OK && !held_now);
+    assert(!apple_smc_pwrbtn_update(&pb, held_now, 5000ULL));
+
+    mock_smc_set_u32(&hw, APPLE_SMC_KEY_BHLD, 0x00000001u); /* bit 0 == 1 -> 0->1 edge! */
+    assert(apple_smc_read_pwrbtn_held(&smc, &held_now) == APPLE_SMC_OK && held_now);
+    assert(apple_smc_pwrbtn_update(&pb, held_now, 5250ULL));
+    assert(apple_sleep_pulse_pwrbtn(&eng) == APPLE_SLEEP_OK);
+    assert(pb.pulse_count == 2u && eng.pwrbtn_pulse_count == 2u && plat.hvc_pulse_pwrbtn_calls == 2u);
+
+    /* Boot/resume held baseline seed MUST NOT emit a spurious press pulse */
+    apple_smc_pwrbtn_t pb_boot;
+    apple_smc_pwrbtn_init(&pb_boot, true, 300u);
+    apple_smc_pwrbtn_seed_baseline(&pb_boot, true);
+    assert(!apple_smc_pwrbtn_update(&pb_boot, true, 1000ULL));
+    assert(pb_boot.pulse_count == 0u);
+
+    /* Registry disable switch (TouchIdPowerButton = 0) suppresses all pulses */
+    apple_smc_pwrbtn_t pb_off;
+    apple_smc_pwrbtn_init(&pb_off, false, 300u);
+    assert(!apple_smc_pwrbtn_on_notification(&pb_off, 0x72010601u, 1000ULL));
+    assert(!apple_smc_pwrbtn_update(&pb_off, false, 1500ULL));
+    assert(!apple_smc_pwrbtn_update(&pb_off, true, 2000ULL));
+    assert(pb_off.pulse_count == 0u);
+
+    /* 2. Real Apple Silicon SMC_EV_LID (0x72030001 / 0x72030000) + non-lid 0x72010601 guard */
+    assert(apple_sleep_on_smc_lid_event(&eng, 0x72010601u, 6000ULL, NULL) == APPLE_SLEEP_OK);
+    assert(eng.state == APPLE_SLEEP_STATE_ACTIVE && !eng.lid_debounced_closed);
+
+    mock_smc_push_rx(&hw, APPLE_SMC_ENDPOINT,
+                     (uint64_t)APPLE_SMC_CMD_NOTIFICATION | ((uint64_t)0x72030001u << 32));
+    assert(apple_smc_drain_notifications(&smc, &drained) == APPLE_SMC_OK && drained == 1u);
+    assert(smc.lid_valid && smc.lid_closed);
+
+    assert(apple_sleep_on_smc_lid_event(&eng, 0x72030001u, 7000ULL, NULL) == APPLE_SLEEP_OK);
+    assert(eng.state == APPLE_SLEEP_STATE_STANDBY_DRIPS && eng.lid_debounced_closed);
+
+    assert(apple_sleep_on_smc_lid_event(&eng, 0x72030000u, 8000ULL, NULL) == APPLE_SLEEP_OK);
+    assert(eng.state == APPLE_SLEEP_STATE_ACTIVE && !eng.lid_debounced_closed);
+
+    /* 3. Graceful tolerance when older m1n1 lacks OP 5 (SMCCC_NOT_SUPPORTED = -1) */
+    plat.fail_pulse_pwrbtn = true;
+    assert(apple_sleep_pulse_pwrbtn(&eng) == APPLE_SLEEP_OK);
+    assert(eng.pwrbtn_hvc_unsupported && eng.el2_fallback_active);
+    assert(eng.pwrbtn_pulse_count == 2u); /* Unchanged on SMCCC_NOT_SUPPORTED */
+
+    /* Absent bHLD/NTAP keys cache absent flags cleanly */
+    mock_smc_hw_t hw_no_btn;
+    memset(&hw_no_btn, 0, sizeof(hw_no_btn));
+    mock_smc_set_u32(&hw_no_btn, APPLE_SMC_KEY_NKEY, 100u);
+    apple_smc_transport_ops_t no_btn_ops = smc_ops;
+    no_btn_ops.ctx = &hw_no_btn;
+    apple_smc_dev_t smc_no_btn;
+    assert(apple_smc_init(&smc_no_btn, &no_btn_ops) == APPLE_SMC_OK);
+    assert(apple_smc_enable_notifications(&smc_no_btn) == APPLE_SMC_ERR_KEY_NOT_FND);
+    assert(smc_no_btn.ntap_absent);
+    assert(apple_smc_read_pwrbtn_held(&smc_no_btn, &held_now) == APPLE_SMC_ERR_KEY_NOT_FND);
+    assert(smc_no_btn.bhld_absent);
+
+    printf("[PASS] test_touchid_pwrbtn_0x7201_bhld_and_0x7203_lid (0x72010601/bHLD -> OP5, 0x7203 lid, debounce, SMCCC=-1)\n");
+}
+
+static void test_charge_limit_80_hysteresis_magsafe_aclc_and_failsafe(void)
+{
+    /* Verify frozen IOCTL codes & struct layouts byte-for-byte */
+    assert(IOCTL_APPLE_POWER_SET_CHARGE_LIMIT == 0x0022201Cu);
+    assert(IOCTL_APPLE_POWER_GET_CHARGE_LIMIT == 0x00222020u);
+    assert(IOCTL_APPLE_POWER_SET_MAGSAFE_LED  == 0x00222024u);
+    assert(sizeof(APPLE_POWER_CHARGE_LIMIT_REQ)    == 16u);
+    assert(sizeof(APPLE_POWER_CHARGE_LIMIT_STATUS) == 32u);
+    assert(sizeof(APPLE_POWER_MAGSAFE_LED_REQ)     == 8u);
+
+    mock_smc_hw_t hw;
+    memset(&hw, 0, sizeof(hw));
+    mock_smc_set_u32(&hw, APPLE_SMC_KEY_NKEY, 350u);
+    mock_smc_set_u8(&hw, APPLE_SMC_KEY_CH0C, 0x00u);
+    mock_smc_set_u8(&hw, APPLE_SMC_KEY_ACLC, 0x00u);
+
+    apple_smc_transport_ops_t ops = {
+        .send_msg        = mock_smc_send,
+        .recv_msg        = mock_smc_recv,
+        .shmem_read      = mock_smc_shmem_read,
+        .shmem_write     = mock_smc_shmem_write,
+        .on_notification = mock_smc_on_note,
+        .ctx             = &hw
+    };
+
+    apple_smc_dev_t smc;
+    assert(apple_smc_init(&smc, &ops) == APPLE_SMC_OK);
+
+    apple_charge_limit_t clim;
+    apple_charge_limit_init(&clim);
+    assert(clim.limit_pct == 0u && clim.hysteresis_pct == 5u &&
+           clim.flags == APPLE_POWER_CLIM_FLAG_SYNC_MAGSAFE_LED);
+
+    /* Probe hardware CH0C/ACLC -> MagSafe 3 LED supported */
+    apple_charge_limit_probe_hw(&clim, &smc);
+    assert(clim.aclc_probed && clim.aclc_supported && clim.aclc_raw == 0x00u);
+
+    /* Invalid limits (1..49, > 100) MUST be rejected */
+    assert(apple_charge_limit_configure(&clim, &smc, 1u, 5u, 1u) == APPLE_SMC_ERR_INVALID_ARG);
+    assert(apple_charge_limit_configure(&clim, &smc, 49u, 5u, 1u) == APPLE_SMC_ERR_INVALID_ARG);
+    assert(apple_charge_limit_configure(&clim, &smc, 101u, 5u, 1u) == APPLE_SMC_ERR_INVALID_ARG);
+    assert(clim.limit_pct == 0u);
+
+    /* Hysteresis clamping: 0 -> default 5, 50 -> clamped 20 */
+    assert(apple_charge_limit_configure(&clim, &smc, 80u, 50u, 1u) == APPLE_SMC_OK);
+    assert(clim.hysteresis_pct == 20u);
+    assert(apple_charge_limit_configure(&clim, &smc, 80u, 0u, APPLE_POWER_CLIM_FLAG_SYNC_MAGSAFE_LED) == APPLE_SMC_OK);
+    assert(clim.limit_pct == 80u && clim.hysteresis_pct == 5u);
+
+    mock_smc_entry_t *ch0c_e = mock_smc_find(&hw, APPLE_SMC_KEY_CH0C);
+    mock_smc_entry_t *aclc_e = mock_smc_find(&hw, APPLE_SMC_KEY_ACLC);
+    assert(ch0c_e != NULL && aclc_e != NULL);
+
+    /* 1. Charging up below 80% on AC: CH0C stays 0x00, ACLC stays 0x00 (auto) */
+    assert(apple_charge_limit_update(&clim, &smc, true, 70u) == APPLE_SMC_OK);
+    assert(!clim.inhibiting && ch0c_e->data[0] == 0x00u && aclc_e->data[0] == 0x00u);
+    assert(apple_charge_limit_update(&clim, &smc, true, 79u) == APPLE_SMC_OK);
+    assert(!clim.inhibiting && ch0c_e->data[0] == 0x00u && aclc_e->data[0] == 0x00u);
+
+    /* 2. Reaches 80% on AC: CH0C=0x01 (inhibit) + ACLC=0x02 (green MagSafe 3 LED!) */
+    assert(apple_charge_limit_update(&clim, &smc, true, 80u) == APPLE_SMC_OK);
+    assert(clim.inhibiting && clim.ch0c_modified && clim.aclc_modified);
+    assert(ch0c_e->data[0] == 0x01u && clim.ch0c_raw == 0x01u);
+    assert(aclc_e->data[0] == APPLE_POWER_MAGSAFE_LED_GREEN && clim.aclc_raw == 0x02u);
+
+    /* 3. Deadband hysteresis (78%, 76% > 75%): MUST stay inhibited & green (no oscillation) */
+    assert(apple_charge_limit_update(&clim, &smc, true, 78u) == APPLE_SMC_OK);
+    assert(clim.inhibiting && ch0c_e->data[0] == 0x01u && aclc_e->data[0] == 0x02u);
+    assert(apple_charge_limit_update(&clim, &smc, true, 76u) == APPLE_SMC_OK);
+    assert(clim.inhibiting && ch0c_e->data[0] == 0x01u && aclc_e->data[0] == 0x02u);
+
+    /* 4. Drops to 75% (limit - hysteresis): clears CH0C=0x00 and restores ACLC=0x00 (auto) */
+    assert(apple_charge_limit_update(&clim, &smc, true, 75u) == APPLE_SMC_OK);
+    assert(!clim.inhibiting && !clim.ch0c_modified && !clim.aclc_modified);
+    assert(ch0c_e->data[0] == 0x00u && aclc_e->data[0] == 0x00u);
+
+    /* 5. Climbs to 77% in deadband: stays charging until reaching >= 80% */
+    assert(apple_charge_limit_update(&clim, &smc, true, 77u) == APPLE_SMC_OK);
+    assert(!clim.inhibiting && ch0c_e->data[0] == 0x00u && aclc_e->data[0] == 0x00u);
+
+    /* 6. Reaches 82% on AC -> inhibits; unplugging AC immediately clears CH0C=0x00 & ACLC=0x00 */
+    assert(apple_charge_limit_update(&clim, &smc, true, 82u) == APPLE_SMC_OK);
+    assert(clim.inhibiting && ch0c_e->data[0] == 0x01u && aclc_e->data[0] == 0x02u);
+    assert(apple_charge_limit_update(&clim, &smc, false, 82u) == APPLE_SMC_OK);
+    assert(!clim.inhibiting && ch0c_e->data[0] == 0x00u && aclc_e->data[0] == 0x00u);
+
+    /* 7. CRITICAL SAFETY INVARIANT: fail-safe restore on unload / D0Exit / ReleaseHardware! */
+    assert(apple_charge_limit_update(&clim, &smc, true, 85u) == APPLE_SMC_OK);
+    assert(clim.inhibiting && ch0c_e->data[0] == 0x01u && aclc_e->data[0] == 0x02u);
+    assert(apple_charge_limit_failsafe_restore(&clim, &smc) == APPLE_SMC_OK);
+    assert(!clim.inhibiting && !clim.ch0c_modified && !clim.aclc_modified);
+    assert(ch0c_e->data[0] == 0x00u && aclc_e->data[0] == 0x00u);
+    assert(clim.limit_pct == 80u); /* Policy preserved across D0Exit -> D0Entry resume! */
+
+    /* 8. Disabling limit (limit_pct = 0) IMMEDIATELY clears CH0C=0x00 & ACLC=0x00 */
+    assert(apple_charge_limit_update(&clim, &smc, true, 85u) == APPLE_SMC_OK);
+    assert(ch0c_e->data[0] == 0x01u && aclc_e->data[0] == 0x02u);
+    assert(apple_charge_limit_configure(&clim, &smc, 0u, 0u, 1u) == APPLE_SMC_OK);
+    assert(!clim.inhibiting && ch0c_e->data[0] == 0x00u && aclc_e->data[0] == 0x00u);
+
+    /* 9. Manual MagSafe 3 LED modes (amber/error_blink/invalid) + fail-safe restore to auto */
+    assert(apple_charge_limit_set_magsafe_led(&clim, &smc, APPLE_POWER_MAGSAFE_LED_AMBER) == APPLE_SMC_OK);
+    assert(aclc_e->data[0] == 0x03u && clim.aclc_manual && clim.aclc_modified);
+    /* Periodic update while limit=0 preserves manual LED */
+    assert(apple_charge_limit_update(&clim, &smc, true, 50u) == APPLE_SMC_OK);
+    assert(aclc_e->data[0] == 0x03u);
+    assert(apple_charge_limit_set_magsafe_led(&clim, &smc, APPLE_POWER_MAGSAFE_LED_ERROR_BLINK) == APPLE_SMC_OK);
+    assert(aclc_e->data[0] == 0x04u);
+    assert(apple_charge_limit_set_magsafe_led(&clim, &smc, 5u) == APPLE_SMC_ERR_INVALID_ARG);
+    assert(apple_charge_limit_failsafe_restore(&clim, &smc) == APPLE_SMC_OK);
+    assert(aclc_e->data[0] == 0x00u && !clim.aclc_manual && !clim.aclc_modified);
+
+    /* 10. Graceful degradation on Macs without MagSafe 3 (ACLC absent -> 0xFF, CH0C still works!) */
+    mock_smc_hw_t hw_no_aclc;
+    memset(&hw_no_aclc, 0, sizeof(hw_no_aclc));
+    mock_smc_set_u32(&hw_no_aclc, APPLE_SMC_KEY_NKEY, 200u);
+    mock_smc_set_u8(&hw_no_aclc, APPLE_SMC_KEY_CH0C, 0x00u);
+    apple_smc_transport_ops_t no_aclc_ops = ops;
+    no_aclc_ops.ctx = &hw_no_aclc;
+    apple_smc_dev_t smc_no_aclc;
+    assert(apple_smc_init(&smc_no_aclc, &no_aclc_ops) == APPLE_SMC_OK);
+
+    apple_charge_limit_t clim2;
+    apple_charge_limit_init(&clim2);
+    apple_charge_limit_probe_hw(&clim2, &smc_no_aclc);
+    assert(clim2.aclc_probed && !clim2.aclc_supported && clim2.aclc_raw == 0xFFu);
+    assert(apple_charge_limit_configure(&clim2, &smc_no_aclc, 80u, 5u, 1u) == APPLE_SMC_OK);
+    assert(apple_charge_limit_update(&clim2, &smc_no_aclc, true, 85u) == APPLE_SMC_OK);
+    assert(clim2.inhibiting && clim2.ch0c_raw == 0x01u && clim2.aclc_raw == 0xFFu);
+    assert(apple_charge_limit_set_magsafe_led(&clim2, &smc_no_aclc, 2u) == APPLE_SMC_ERR_KEY_NOT_FND);
+    assert(apple_charge_limit_failsafe_restore(&clim2, &smc_no_aclc) == APPLE_SMC_OK);
+    assert(!clim2.inhibiting && clim2.ch0c_raw == 0x00u && clim2.aclc_raw == 0xFFu);
+
+    /* 11. Tahoe/Sequoia Apple Silicon SMC 4-byte CHTE fallback when CH0C is absent */
+    mock_smc_hw_t hw_chte;
+    memset(&hw_chte, 0, sizeof(hw_chte));
+    mock_smc_set_u32(&hw_chte, APPLE_SMC_KEY_NKEY, 200u);
+    mock_smc_set_u32(&hw_chte, APPLE_SMC_KEY_CHTE, 0u);
+    apple_smc_transport_ops_t chte_ops = ops;
+    chte_ops.ctx = &hw_chte;
+    apple_smc_dev_t smc_chte;
+    assert(apple_smc_init(&smc_chte, &chte_ops) == APPLE_SMC_OK);
+
+    apple_charge_limit_t clim3;
+    apple_charge_limit_init(&clim3);
+    apple_charge_limit_probe_hw(&clim3, &smc_chte);
+    assert(clim3.chte_mode && clim3.ch0c_raw == 0x00u);
+    assert(apple_charge_limit_configure(&clim3, &smc_chte, 80u, 5u, 1u) == APPLE_SMC_OK);
+    assert(apple_charge_limit_update(&clim3, &smc_chte, true, 85u) == APPLE_SMC_OK);
+    mock_smc_entry_t *chte_e = mock_smc_find(&hw_chte, APPLE_SMC_KEY_CHTE);
+    assert(chte_e != NULL && chte_e->data[0] == 0x01u && clim3.inhibiting && clim3.ch0c_raw == 0x01u);
+    assert(apple_charge_limit_failsafe_restore(&clim3, &smc_chte) == APPLE_SMC_OK);
+    assert(chte_e->data[0] == 0x00u && !clim3.inhibiting && clim3.ch0c_raw == 0x00u);
+
+    printf("[PASS] test_charge_limit_80_hysteresis_magsafe_aclc_and_failsafe (CH0C/CHTE 80/75%% hyst, ACLC green/auto/0xFF, fail-safe unload, IOCTL ABI)\n");
+}
+
+static void test_kbd_auto_backlight_manual_f5_f6_yield(void)
+{
+    apple_kbd_auto_bl_t bl;
+    apple_kbd_auto_bl_init(&bl, true);
+    assert(bl.auto_enabled && !bl.last_written_valid && bl.manual_yield_count == 0u);
+
+    /* Simulated EL2 0xF4008004 (BLKB) register */
+    uint32_t el2_kbd_reg = 128u;
+
+    /* Before first auto write, check_yield MUST NOT spuriously disable auto-backlight */
+    assert(!apple_kbd_auto_bl_check_yield(&bl, el2_kbd_reg));
+    assert(bl.auto_enabled);
+
+    /* Auto-backlight computes level from ALS (50 lux -> 150) and writes EL2 0xF4008004 */
+    uint8_t auto_lvl = apple_smc_compute_auto_kbd_level(50u);
+    assert(auto_lvl == 150u);
+    el2_kbd_reg = auto_lvl;
+    apple_kbd_auto_bl_record_write(&bl, auto_lvl);
+    assert(bl.last_written_valid && bl.last_written_level == 150u);
+
+    /* Unchanged EL2 register + invalid 0xFFFFFFFF read MUST NOT yield */
+    assert(!apple_kbd_auto_bl_check_yield(&bl, el2_kbd_reg));
+    assert(!apple_kbd_auto_bl_check_yield(&bl, 0xFFFFFFFFu));
+    assert(bl.auto_enabled && bl.manual_yield_count == 0u);
+
+    /* User manually presses F6 via AppleInput -> 0xF4008004 jumps 150 -> 176 */
+    el2_kbd_reg = 176u;
+    assert(apple_kbd_auto_bl_check_yield(&bl, el2_kbd_reg));
+    assert(!bl.auto_enabled && !bl.last_written_valid && bl.manual_yield_count == 1u);
+
+    /* While yielded, ALS changes MUST NOT overwrite user's manual F6 level */
+    assert(!apple_kbd_auto_bl_check_yield(&bl, el2_kbd_reg));
+    assert(!bl.auto_enabled && el2_kbd_reg == 176u);
+
+    /* Re-enabling via IOCTL_APPLE_POWER_SET_BACKLIGHT (ENABLE_AUTO) resumes cleanly */
+    apple_kbd_auto_bl_set_enabled(&bl, true);
+    assert(bl.auto_enabled && !bl.last_written_valid);
+    assert(!apple_kbd_auto_bl_check_yield(&bl, el2_kbd_reg)); /* No false yield before first write */
+
+    uint8_t dark_lvl = apple_smc_compute_auto_kbd_level(0u);
+    assert(dark_lvl == 255u);
+    el2_kbd_reg = dark_lvl;
+    apple_kbd_auto_bl_record_write(&bl, dark_lvl);
+    assert(!apple_kbd_auto_bl_check_yield(&bl, el2_kbd_reg));
+
+    /* User manually presses F5 via AppleInput -> 0xF4008004 drops 255 -> 230 -> yields again */
+    el2_kbd_reg = 230u;
+    assert(apple_kbd_auto_bl_check_yield(&bl, el2_kbd_reg));
+    assert(!bl.auto_enabled && bl.manual_yield_count == 2u);
+
+    printf("[PASS] test_kbd_auto_backlight_manual_f5_f6_yield (EL2 0xF4008004 F5/F6 detect, auto-yield, IOCTL re-enable)\n");
+}
+
+static void test_dvfs_t8112_3492_and_el2_cppc_coexistence(void)
+{
+    /* 1. Verify T8112 PCPU exact OPP table P1..P17 (including P15=3324, P16=3408, P17=3492 MHz) */
+    const apple_soc_dvfs_profile_t *prof = apple_dvfs_get_soc_profile(APPLE_SOC_T8112);
+    assert(prof != NULL);
+    assert(prof->clusters[1].min_pstate == 1u);
+    assert(prof->clusters[1].max_pstate == 17u);
+    assert(prof->clusters[1].default_pstate == 17u);
+    assert(prof->clusters[1].min_freq_mhz == 660u);
+    assert(prof->clusters[1].max_freq_mhz == 3492u);
+    assert(prof->clusters[1].opp_count == 17u);
+    assert(apple_dvfs_pstate_to_freq_mhz(&prof->clusters[1], 1u)  == 660u);
+    assert(apple_dvfs_pstate_to_freq_mhz(&prof->clusters[1], 15u) == 3324u);
+    assert(apple_dvfs_pstate_to_freq_mhz(&prof->clusters[1], 16u) == 3408u);
+    assert(apple_dvfs_pstate_to_freq_mhz(&prof->clusters[1], 17u) == 3492u);
+
+    /* 2. Verify passive attach (EL2 ACPI _CPC v3 active): ZERO writes to CLUSTER_PSTATE at boot */
+    mock_dvfs_hw_t hw;
+    memset(&hw, 0, sizeof(hw));
+    hw.enforce_aperture = true;
+    hw.aperture_size[0] = 0x80000ULL;
+    hw.aperture_size[1] = 0x80000ULL;
+    /* Simulate EL2 CPPC v3 already running ECPU @ P3 (1284 MHz) and PCPU @ P17 (3492 MHz) */
+    hw.pstate_reg[0] = APPLE_CLUSTER_PSTATE_FIXED_FREQ_PLL | 3ULL;
+    hw.pstate_reg[1] = APPLE_CLUSTER_PSTATE_FIXED_FREQ_PLL | 17ULL;
+
+    apple_dvfs_mmio_ops_t ops = {
+        .read64      = mock_dvfs_read64,
+        .write64     = mock_dvfs_write64,
+        .udelay      = mock_dvfs_udelay,
+        .ctx         = &hw,
+        .region_size = mock_dvfs_region_size
+    };
+
+    apple_dvfs_pep_t pep;
+    assert(apple_dvfs_init_passive(&pep, APPLE_SOC_T8112, &ops) == APPLE_DVFS_OK);
+    assert(pep.initialized);
+    assert(pep.clusters[0].warm_attached && pep.clusters[1].warm_attached);
+    assert(pep.clusters[0].current_pstate == 3u && pep.clusters[1].current_pstate == 17u);
+    assert(hw.mmio_write_count[0] == 0u && hw.mmio_write_count[1] == 0u);
+    assert(!hw.wrote_440f8[0] && !hw.wrote_440f8[1]);
+    assert(!hw.wrote_apsc_table[0] && !hw.wrote_apsc_table[1]);
+
+    /* 3. Under normal thermals (< 85 C -> ceiling 100%), zero MMIO reads/writes to CLUSTER_PSTATE */
+    uint32_t acc0 = hw.mmio_access_count[0];
+    uint32_t acc1 = hw.mmio_access_count[1];
+    uint32_t ceiling = apple_dvfs_eval_thermal_temp(&pep, 750, false);
+    assert(ceiling == 100u && pep.thermal_zone == APPLE_DVFS_THERMAL_NORMAL);
+    assert(apple_dvfs_clamp_thermal_ceiling(&pep, ceiling) == APPLE_DVFS_OK);
+    assert(hw.mmio_access_count[0] == acc0 && hw.mmio_access_count[1] == acc1);
+    assert(hw.mmio_write_count[0] == 0u && hw.mmio_write_count[1] == 0u);
+
+    uint32_t ps = 0u;
+    assert(apple_dvfs_read_pstate_raw(&pep, 0u, &ps) == APPLE_DVFS_OK && ps == 3u);
+    assert(apple_dvfs_read_pstate_raw(&pep, 1u, &ps) == APPLE_DVFS_OK && ps == 17u);
+
+    /* 4. Thermal throttling active (95.0 C -> 75% ceiling):
+     *    - Busy PCPU at P17 (3492 MHz) is clamped downward to P13 (3096 MHz).
+     *    - Idle ECPU at P3 (1284 MHz <= P6 cap) is NOT boosted upward (zero writes!). */
+    ceiling = apple_dvfs_eval_thermal_temp(&pep, 950, false);
+    assert(ceiling == 75u && pep.thermal_zone == APPLE_DVFS_THERMAL_SOFT_THROTTLE);
+    assert(apple_dvfs_clamp_thermal_ceiling(&pep, ceiling) == APPLE_DVFS_OK);
+    assert(hw.mmio_write_count[0] == 0u);
+    assert(hw.mmio_write_count[1] == 1u);
+    assert(apple_dvfs_read_pstate_raw(&pep, 0u, &ps) == APPLE_DVFS_OK && ps == 3u);
+    assert(apple_dvfs_read_pstate_raw(&pep, 1u, &ps) == APPLE_DVFS_OK && ps == 13u);
+
+    /* If EL2 CPPC attempts to boost PCPU to P16 (3408 MHz) while hot, next 50 ms clamp pulls back to P13 */
+    hw.pstate_reg[1] = APPLE_CLUSTER_PSTATE_FIXED_FREQ_PLL | 16ULL;
+    assert(apple_dvfs_clamp_thermal_ceiling(&pep, ceiling) == APPLE_DVFS_OK);
+    assert(hw.mmio_write_count[1] == 2u);
+    assert(apple_dvfs_read_pstate_raw(&pep, 1u, &ps) == APPLE_DVFS_OK && ps == 13u);
+
+    /* 5. Cool down below hysteresis (< 90 C -> 100%): returns to zero MMIO writes for CPPC v3 */
+    ceiling = apple_dvfs_eval_thermal_temp(&pep, 800, false);
+    assert(ceiling == 100u && pep.thermal_zone == APPLE_DVFS_THERMAL_NORMAL);
+    uint32_t w0 = hw.mmio_write_count[0];
+    uint32_t w1 = hw.mmio_write_count[1];
+    assert(apple_dvfs_clamp_thermal_ceiling(&pep, ceiling) == APPLE_DVFS_OK);
+    assert(hw.mmio_write_count[0] == w0 && hw.mmio_write_count[1] == w1);
+
+    printf("[PASS] test_dvfs_t8112_3492_and_el2_cppc_coexistence (T8112 P16=3408/P17=3492, passive init, downward-only thermal clamp)\n");
+}
+
 int main(void)
 {
     test_dvfs_t6041_and_multisoc();
@@ -3138,6 +4168,13 @@ int main(void)
     test_smc_irq_drain_battery_notify_and_fanless_hysteresis();
     test_ucm_dbma_readonly_irq_and_vlink_ioctl_contract();
     test_ucm_hotplug_debounce_ujm_and_usb_ioctl_abi();
+    test_sleep_lid_close_drips_and_el2_hvc();
+    test_sleep_modern_standby_epochs_and_display_states();
+    test_sleep_smccc_not_supported_fallback_and_races();
+    test_touchid_pwrbtn_0x7201_bhld_and_0x7203_lid();
+    test_charge_limit_80_hysteresis_magsafe_aclc_and_failsafe();
+    test_kbd_auto_backlight_manual_f5_f6_yield();
+    test_dvfs_t8112_3492_and_el2_cppc_coexistence();
     printf("ALL APPLE-POWER TIER 1 TESTS PASSED.\n");
     return 0;
 }

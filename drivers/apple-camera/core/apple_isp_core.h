@@ -76,6 +76,8 @@ typedef enum apple_isp_status {
 #define APPLE_ISP_BANK_DART            2u
 #define APPLE_ISP_BANK_AUX             3u
 #define APPLE_ISP_BANK_CISP_MBOX       4u
+#define APPLE_ISP_BANK_DART1           5u
+#define APPLE_ISP_BANK_DART2           6u
 
 typedef struct apple_isp_mmio_ops {
     void *ctx;
@@ -210,20 +212,34 @@ bool apple_isp_profile_supports_mode(const apple_isp_soc_profile_t *prof,
 #define APPLE_DART_T8110_TTBR_VALID        (1u << 0)
 #define APPLE_DART_T8110_TTBR_ADDR_SHIFT   2u
 
-/* DART PTE flags & masks */
-#define APPLE_DART_PTE_VALID               0x3ULL
+/* DART PTE flags & masks (verified against m1n1 src/dart.c & Linux io-pgtable-dart.c) */
+#define APPLE_DART_PTE_VALID               0x3ULL  /* T8020: VALID (bit 0) | DISABLE_SP (bit 1) */
 #define APPLE_DART_PROT_READ               (1u << 0)
 #define APPLE_DART_PROT_WRITE              (1u << 1)
 #define APPLE_DART_PROT_RW                 (APPLE_DART_PROT_READ | APPLE_DART_PROT_WRITE)
 
 #define APPLE_DART_T8020_PTE_NO_WRITE      (1ULL << 7)
 #define APPLE_DART_T8020_PTE_NO_READ       (1ULL << 8)
-#define APPLE_DART_T8110_PTE_NO_WRITE      (1ULL << 6)
-#define APPLE_DART_T8110_PTE_NO_READ       (1ULL << 7)
+
+/* Real Apple DART2 (T6000 / T8110 / T8112 / T6020 / T8132 / T6041) PTE format:
+ *   bit  0       = VALID (1)
+ *   bit  1       = NO_CACHE (0 = cacheable)
+ *   bit  2       = NO_WRITE
+ *   bit  3       = NO_READ
+ *   bits [39:10] = PA[43:14] (PA >> 4, covering up to 44-bit PA = 16 TB)
+ *   bits [51:40] = SUBPAGE_END (0xFFF = full 16 KiB page)
+ *   bits [63:52] = SUBPAGE_START (0x000)
+ */
+#define APPLE_DART_T8110_PTE_VALID         (1ULL << 0)
+#define APPLE_DART_T8110_PTE_NO_CACHE      (1ULL << 1)
+#define APPLE_DART_T8110_PTE_NO_WRITE      (1ULL << 2)
+#define APPLE_DART_T8110_PTE_NO_READ       (1ULL << 3)
+#define APPLE_DART_T8110_PTE_PADDR_SHIFT   4u
+#define APPLE_DART_T8110_PTE_PADDR_MASK    0x000000FFFFFFFC00ULL /* bits [39:10] */
 #define APPLE_DART_T8110_SUBPAGE_END_FULL  (0xFFFULL << 40)
 
 #define APPLE_ISP_DART_MAX_MAPPINGS        64u
-#define APPLE_ISP_DART_MAX_PA_BITS         46u /* Up to 64 TB physical address space */
+#define APPLE_ISP_DART_MAX_PA_BITS         44u /* DART2 hardware OAS = 44-bit (16 TB) */
 
 typedef struct apple_isp_dart_mapping {
     bool     in_use;

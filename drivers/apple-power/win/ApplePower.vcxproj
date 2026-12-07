@@ -32,7 +32,7 @@
   </ImportGroup>
   <ItemDefinitionGroup>
     <ClCompile>
-      <AdditionalIncludeDirectories>.;..\core;$(DDK_INC_PATH)\UcmTcpci\1.0;%(AdditionalIncludeDirectories)</AdditionalIncludeDirectories>
+      <AdditionalIncludeDirectories>.;..\core;..\include;$(DDK_INC_PATH)\UcmTcpci\1.0;%(AdditionalIncludeDirectories)</AdditionalIncludeDirectories>
       <PreprocessorDefinitions>APPLE_POWER_KERNEL_MODE;%(PreprocessorDefinitions)</PreprocessorDefinitions>
       <WarningLevel>Level4</WarningLevel>
       <TreatWarningAsError>true</TreatWarningAsError>
@@ -51,6 +51,7 @@
     <ClCompile Include="asiwin_vlink.c" />
     <ClCompile Include="..\core\apple_dvfs_pep.c" />
     <ClCompile Include="..\core\apple_smc_core.c" />
+    <ClCompile Include="..\core\apple_sleep_core.c" />
     <ClCompile Include="..\core\apple_atc_phy.c" />
     <ClCompile Include="..\core\apple_ucm_pd.c" />
   </ItemGroup>
@@ -60,8 +61,10 @@
   <ItemGroup>
     <ClInclude Include="apple_power_win.h" />
     <ClInclude Include="asiwin_vlink_ioctl.h" />
+    <ClInclude Include="..\include\apple_power_ioctl.h" />
     <ClInclude Include="..\core\apple_dvfs_pep.h" />
     <ClInclude Include="..\core\apple_smc_core.h" />
+    <ClInclude Include="..\core\apple_sleep_core.h" />
     <ClInclude Include="..\core\apple_atc_phy.h" />
     <ClInclude Include="..\core\apple_ucm_pd.h" />
   </ItemGroup>

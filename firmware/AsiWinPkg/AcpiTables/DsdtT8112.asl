@@ -26,6 +26,38 @@ DefinitionBlock ("DSDT.aml", "DSDT", 2, "APPLE", "T81128C", 0x8112)
             FLGH,   32
         }
 
+        Name (CPPF, 0x43505031)
+        Method (_OSC, 4, Serialized)
+        {
+            CreateDWordField (Arg3, 0, CDW1)
+            If (Arg0 == ToUUID ("0811B06E-4A27-44F9-8D60-3CBBC22E7B48"))
+            {
+                If (Arg1 != 1)
+                {
+                    CDW1 |= 0x08
+                }
+                ElseIf (SizeOf (Arg3) >= 8)
+                {
+                    CreateDWordField (Arg3, 4, CDW2)
+                    Local0 = CDW2
+                    CDW2 &= 0xFFFFFEFF
+                    If (CPPF != 0x43505031)
+                    {
+                        CDW2 &= 0xFFFFAF9F
+                    }
+                    If (Local0 != CDW2)
+                    {
+                        CDW1 |= 0x10
+                    }
+                }
+            }
+            Else
+            {
+                CDW1 |= 0x04
+            }
+            Return (Arg3)
+        }
+
         Device (DIE0)
         {
             Name (_HID, "ACPI0010")
@@ -40,24 +72,256 @@ DefinitionBlock ("DSDT.aml", "DSDT", 2, "APPLE", "T81128C", 0x8112)
                     Name (_HID, "ACPI0007")
                     Name (_UID, 0)
                     Method (_STA, 0, NotSerialized) { Return (0x0F) }
+                    Name (_LPI, Package ()
+                    {
+                        0,
+                        0,
+                        2,
+                        Package ()
+                        {
+                            1,
+                            1,
+                            1,
+                            0,
+                            0,
+                            0,
+                            ResourceTemplate () { Register (FFixedHW, 0x20, 0x00, 0x0000000000000001, 0x03) },
+                            ResourceTemplate () { Register (SystemMemory, 0x00, 0x00, 0x0000000000000000, ) },
+                            ResourceTemplate () { Register (SystemMemory, 0x00, 0x00, 0x0000000000000000, ) },
+                            "WFI Standby"
+                        },
+                        Package ()
+                        {
+                            100,
+                            40,
+                            1,
+                            0,
+                            0,
+                            0,
+                            ResourceTemplate () { Register (FFixedHW, 0x20, 0x00, 0x0000000000000002, 0x03) },
+                            ResourceTemplate () { Register (SystemMemory, 0x00, 0x00, 0x0000000000000000, ) },
+                            ResourceTemplate () { Register (SystemMemory, 0x00, 0x00, 0x0000000000000000, ) },
+                            "Core Retention"
+                        }
+                    })
+                    Name (_CPC, Package ()
+                    {
+                        23,
+                        3,
+                        2424,
+                        2424,
+                        1284,
+                        600,
+                        ResourceTemplate () { Register (SystemMemory, 0x00, 0x00, 0x0000000000000000, ) },
+                        ResourceTemplate () { Register (SystemMemory, 0x20, 0x00, 0x00000000F4009000, 0x03) },
+                        ResourceTemplate () { Register (SystemMemory, 0x20, 0x00, 0x00000000F4009028, 0x03) },
+                        ResourceTemplate () { Register (SystemMemory, 0x20, 0x00, 0x00000000F400902C, 0x03) },
+                        ResourceTemplate () { Register (SystemMemory, 0x00, 0x00, 0x0000000000000000, ) },
+                        ResourceTemplate () { Register (SystemMemory, 0x00, 0x00, 0x0000000000000000, ) },
+                        ResourceTemplate () { Register (SystemMemory, 0x00, 0x00, 0x0000000000000000, ) },
+                        ResourceTemplate () { Register (SystemMemory, 0x40, 0x00, 0x00000000F4009008, 0x04) },
+                        ResourceTemplate () { Register (SystemMemory, 0x40, 0x00, 0x00000000F4009010, 0x04) },
+                        ResourceTemplate () { Register (SystemMemory, 0x20, 0x00, 0x00000000F4009034, 0x03) },
+                        ResourceTemplate () { Register (SystemMemory, 0x20, 0x00, 0x00000000F4009030, 0x03) },
+                        0,
+                        ResourceTemplate () { Register (SystemMemory, 0x00, 0x00, 0x0000000000000000, ) },
+                        ResourceTemplate () { Register (SystemMemory, 0x00, 0x00, 0x0000000000000000, ) },
+                        2424,
+                        600,
+                        2424
+                    })
                 }
                 Device (CPU1)
                 {
                     Name (_HID, "ACPI0007")
                     Name (_UID, 1)
                     Method (_STA, 0, NotSerialized) { Return (0x0F) }
+                    Name (_LPI, Package ()
+                    {
+                        0,
+                        0,
+                        2,
+                        Package ()
+                        {
+                            1,
+                            1,
+                            1,
+                            0,
+                            0,
+                            0,
+                            ResourceTemplate () { Register (FFixedHW, 0x20, 0x00, 0x0000000000000001, 0x03) },
+                            ResourceTemplate () { Register (SystemMemory, 0x00, 0x00, 0x0000000000000000, ) },
+                            ResourceTemplate () { Register (SystemMemory, 0x00, 0x00, 0x0000000000000000, ) },
+                            "WFI Standby"
+                        },
+                        Package ()
+                        {
+                            100,
+                            40,
+                            1,
+                            0,
+                            0,
+                            0,
+                            ResourceTemplate () { Register (FFixedHW, 0x20, 0x00, 0x0000000000000002, 0x03) },
+                            ResourceTemplate () { Register (SystemMemory, 0x00, 0x00, 0x0000000000000000, ) },
+                            ResourceTemplate () { Register (SystemMemory, 0x00, 0x00, 0x0000000000000000, ) },
+                            "Core Retention"
+                        }
+                    })
+                    Name (_CPC, Package ()
+                    {
+                        23,
+                        3,
+                        2424,
+                        2424,
+                        1284,
+                        600,
+                        ResourceTemplate () { Register (SystemMemory, 0x00, 0x00, 0x0000000000000000, ) },
+                        ResourceTemplate () { Register (SystemMemory, 0x20, 0x00, 0x00000000F4009040, 0x03) },
+                        ResourceTemplate () { Register (SystemMemory, 0x20, 0x00, 0x00000000F4009068, 0x03) },
+                        ResourceTemplate () { Register (SystemMemory, 0x20, 0x00, 0x00000000F400906C, 0x03) },
+                        ResourceTemplate () { Register (SystemMemory, 0x00, 0x00, 0x0000000000000000, ) },
+                        ResourceTemplate () { Register (SystemMemory, 0x00, 0x00, 0x0000000000000000, ) },
+                        ResourceTemplate () { Register (SystemMemory, 0x00, 0x00, 0x0000000000000000, ) },
+                        ResourceTemplate () { Register (SystemMemory, 0x40, 0x00, 0x00000000F4009048, 0x04) },
+                        ResourceTemplate () { Register (SystemMemory, 0x40, 0x00, 0x00000000F4009050, 0x04) },
+                        ResourceTemplate () { Register (SystemMemory, 0x20, 0x00, 0x00000000F4009074, 0x03) },
+                        ResourceTemplate () { Register (SystemMemory, 0x20, 0x00, 0x00000000F4009070, 0x03) },
+                        0,
+                        ResourceTemplate () { Register (SystemMemory, 0x00, 0x00, 0x0000000000000000, ) },
+                        ResourceTemplate () { Register (SystemMemory, 0x00, 0x00, 0x0000000000000000, ) },
+                        2424,
+                        600,
+                        2424
+                    })
                 }
                 Device (CPU2)
                 {
                     Name (_HID, "ACPI0007")
                     Name (_UID, 2)
                     Method (_STA, 0, NotSerialized) { Return (0x0F) }
+                    Name (_LPI, Package ()
+                    {
+                        0,
+                        0,
+                        2,
+                        Package ()
+                        {
+                            1,
+                            1,
+                            1,
+                            0,
+                            0,
+                            0,
+                            ResourceTemplate () { Register (FFixedHW, 0x20, 0x00, 0x0000000000000001, 0x03) },
+                            ResourceTemplate () { Register (SystemMemory, 0x00, 0x00, 0x0000000000000000, ) },
+                            ResourceTemplate () { Register (SystemMemory, 0x00, 0x00, 0x0000000000000000, ) },
+                            "WFI Standby"
+                        },
+                        Package ()
+                        {
+                            100,
+                            40,
+                            1,
+                            0,
+                            0,
+                            0,
+                            ResourceTemplate () { Register (FFixedHW, 0x20, 0x00, 0x0000000000000002, 0x03) },
+                            ResourceTemplate () { Register (SystemMemory, 0x00, 0x00, 0x0000000000000000, ) },
+                            ResourceTemplate () { Register (SystemMemory, 0x00, 0x00, 0x0000000000000000, ) },
+                            "Core Retention"
+                        }
+                    })
+                    Name (_CPC, Package ()
+                    {
+                        23,
+                        3,
+                        2424,
+                        2424,
+                        1284,
+                        600,
+                        ResourceTemplate () { Register (SystemMemory, 0x00, 0x00, 0x0000000000000000, ) },
+                        ResourceTemplate () { Register (SystemMemory, 0x20, 0x00, 0x00000000F4009080, 0x03) },
+                        ResourceTemplate () { Register (SystemMemory, 0x20, 0x00, 0x00000000F40090A8, 0x03) },
+                        ResourceTemplate () { Register (SystemMemory, 0x20, 0x00, 0x00000000F40090AC, 0x03) },
+                        ResourceTemplate () { Register (SystemMemory, 0x00, 0x00, 0x0000000000000000, ) },
+                        ResourceTemplate () { Register (SystemMemory, 0x00, 0x00, 0x0000000000000000, ) },
+                        ResourceTemplate () { Register (SystemMemory, 0x00, 0x00, 0x0000000000000000, ) },
+                        ResourceTemplate () { Register (SystemMemory, 0x40, 0x00, 0x00000000F4009088, 0x04) },
+                        ResourceTemplate () { Register (SystemMemory, 0x40, 0x00, 0x00000000F4009090, 0x04) },
+                        ResourceTemplate () { Register (SystemMemory, 0x20, 0x00, 0x00000000F40090B4, 0x03) },
+                        ResourceTemplate () { Register (SystemMemory, 0x20, 0x00, 0x00000000F40090B0, 0x03) },
+                        0,
+                        ResourceTemplate () { Register (SystemMemory, 0x00, 0x00, 0x0000000000000000, ) },
+                        ResourceTemplate () { Register (SystemMemory, 0x00, 0x00, 0x0000000000000000, ) },
+                        2424,
+                        600,
+                        2424
+                    })
                 }
                 Device (CPU3)
                 {
                     Name (_HID, "ACPI0007")
                     Name (_UID, 3)
                     Method (_STA, 0, NotSerialized) { Return (0x0F) }
+                    Name (_LPI, Package ()
+                    {
+                        0,
+                        0,
+                        2,
+                        Package ()
+                        {
+                            1,
+                            1,
+                            1,
+                            0,
+                            0,
+                            0,
+                            ResourceTemplate () { Register (FFixedHW, 0x20, 0x00, 0x0000000000000001, 0x03) },
+                            ResourceTemplate () { Register (SystemMemory, 0x00, 0x00, 0x0000000000000000, ) },
+                            ResourceTemplate () { Register (SystemMemory, 0x00, 0x00, 0x0000000000000000, ) },
+                            "WFI Standby"
+                        },
+                        Package ()
+                        {
+                            100,
+                            40,
+                            1,
+                            0,
+                            0,
+                            0,
+                            ResourceTemplate () { Register (FFixedHW, 0x20, 0x00, 0x0000000000000002, 0x03) },
+                            ResourceTemplate () { Register (SystemMemory, 0x00, 0x00, 0x0000000000000000, ) },
+                            ResourceTemplate () { Register (SystemMemory, 0x00, 0x00, 0x0000000000000000, ) },
+                            "Core Retention"
+                        }
+                    })
+                    Name (_CPC, Package ()
+                    {
+                        23,
+                        3,
+                        2424,
+                        2424,
+                        1284,
+                        600,
+                        ResourceTemplate () { Register (SystemMemory, 0x00, 0x00, 0x0000000000000000, ) },
+                        ResourceTemplate () { Register (SystemMemory, 0x20, 0x00, 0x00000000F40090C0, 0x03) },
+                        ResourceTemplate () { Register (SystemMemory, 0x20, 0x00, 0x00000000F40090E8, 0x03) },
+                        ResourceTemplate () { Register (SystemMemory, 0x20, 0x00, 0x00000000F40090EC, 0x03) },
+                        ResourceTemplate () { Register (SystemMemory, 0x00, 0x00, 0x0000000000000000, ) },
+                        ResourceTemplate () { Register (SystemMemory, 0x00, 0x00, 0x0000000000000000, ) },
+                        ResourceTemplate () { Register (SystemMemory, 0x00, 0x00, 0x0000000000000000, ) },
+                        ResourceTemplate () { Register (SystemMemory, 0x40, 0x00, 0x00000000F40090C8, 0x04) },
+                        ResourceTemplate () { Register (SystemMemory, 0x40, 0x00, 0x00000000F40090D0, 0x04) },
+                        ResourceTemplate () { Register (SystemMemory, 0x20, 0x00, 0x00000000F40090F4, 0x03) },
+                        ResourceTemplate () { Register (SystemMemory, 0x20, 0x00, 0x00000000F40090F0, 0x03) },
+                        0,
+                        ResourceTemplate () { Register (SystemMemory, 0x00, 0x00, 0x0000000000000000, ) },
+                        ResourceTemplate () { Register (SystemMemory, 0x00, 0x00, 0x0000000000000000, ) },
+                        2424,
+                        600,
+                        2424
+                    })
                 }
             }
             Device (CLU1)
@@ -69,41 +333,273 @@ DefinitionBlock ("DSDT.aml", "DSDT", 2, "APPLE", "T81128C", 0x8112)
                     Name (_HID, "ACPI0007")
                     Name (_UID, 4)
                     Method (_STA, 0, NotSerialized) { Return (0x0F) }
+                    Name (_LPI, Package ()
+                    {
+                        0,
+                        0,
+                        2,
+                        Package ()
+                        {
+                            1,
+                            1,
+                            1,
+                            0,
+                            0,
+                            0,
+                            ResourceTemplate () { Register (FFixedHW, 0x20, 0x00, 0x0000000000000001, 0x03) },
+                            ResourceTemplate () { Register (SystemMemory, 0x00, 0x00, 0x0000000000000000, ) },
+                            ResourceTemplate () { Register (SystemMemory, 0x00, 0x00, 0x0000000000000000, ) },
+                            "WFI Standby"
+                        },
+                        Package ()
+                        {
+                            100,
+                            40,
+                            1,
+                            0,
+                            0,
+                            0,
+                            ResourceTemplate () { Register (FFixedHW, 0x20, 0x00, 0x0000000000000002, 0x03) },
+                            ResourceTemplate () { Register (SystemMemory, 0x00, 0x00, 0x0000000000000000, ) },
+                            ResourceTemplate () { Register (SystemMemory, 0x00, 0x00, 0x0000000000000000, ) },
+                            "Core Retention"
+                        }
+                    })
+                    Name (_CPC, Package ()
+                    {
+                        23,
+                        3,
+                        3492,
+                        2424,
+                        1452,
+                        660,
+                        ResourceTemplate () { Register (SystemMemory, 0x00, 0x00, 0x0000000000000000, ) },
+                        ResourceTemplate () { Register (SystemMemory, 0x20, 0x00, 0x00000000F4009100, 0x03) },
+                        ResourceTemplate () { Register (SystemMemory, 0x20, 0x00, 0x00000000F4009128, 0x03) },
+                        ResourceTemplate () { Register (SystemMemory, 0x20, 0x00, 0x00000000F400912C, 0x03) },
+                        ResourceTemplate () { Register (SystemMemory, 0x00, 0x00, 0x0000000000000000, ) },
+                        ResourceTemplate () { Register (SystemMemory, 0x00, 0x00, 0x0000000000000000, ) },
+                        ResourceTemplate () { Register (SystemMemory, 0x00, 0x00, 0x0000000000000000, ) },
+                        ResourceTemplate () { Register (SystemMemory, 0x40, 0x00, 0x00000000F4009108, 0x04) },
+                        ResourceTemplate () { Register (SystemMemory, 0x40, 0x00, 0x00000000F4009110, 0x04) },
+                        ResourceTemplate () { Register (SystemMemory, 0x20, 0x00, 0x00000000F4009134, 0x03) },
+                        ResourceTemplate () { Register (SystemMemory, 0x20, 0x00, 0x00000000F4009130, 0x03) },
+                        0,
+                        ResourceTemplate () { Register (SystemMemory, 0x00, 0x00, 0x0000000000000000, ) },
+                        ResourceTemplate () { Register (SystemMemory, 0x00, 0x00, 0x0000000000000000, ) },
+                        2424,
+                        660,
+                        2424
+                    })
                 }
                 Device (CPU5)
                 {
                     Name (_HID, "ACPI0007")
                     Name (_UID, 5)
                     Method (_STA, 0, NotSerialized) { Return (0x0F) }
+                    Name (_LPI, Package ()
+                    {
+                        0,
+                        0,
+                        2,
+                        Package ()
+                        {
+                            1,
+                            1,
+                            1,
+                            0,
+                            0,
+                            0,
+                            ResourceTemplate () { Register (FFixedHW, 0x20, 0x00, 0x0000000000000001, 0x03) },
+                            ResourceTemplate () { Register (SystemMemory, 0x00, 0x00, 0x0000000000000000, ) },
+                            ResourceTemplate () { Register (SystemMemory, 0x00, 0x00, 0x0000000000000000, ) },
+                            "WFI Standby"
+                        },
+                        Package ()
+                        {
+                            100,
+                            40,
+                            1,
+                            0,
+                            0,
+                            0,
+                            ResourceTemplate () { Register (FFixedHW, 0x20, 0x00, 0x0000000000000002, 0x03) },
+                            ResourceTemplate () { Register (SystemMemory, 0x00, 0x00, 0x0000000000000000, ) },
+                            ResourceTemplate () { Register (SystemMemory, 0x00, 0x00, 0x0000000000000000, ) },
+                            "Core Retention"
+                        }
+                    })
+                    Name (_CPC, Package ()
+                    {
+                        23,
+                        3,
+                        3492,
+                        2424,
+                        1452,
+                        660,
+                        ResourceTemplate () { Register (SystemMemory, 0x00, 0x00, 0x0000000000000000, ) },
+                        ResourceTemplate () { Register (SystemMemory, 0x20, 0x00, 0x00000000F4009140, 0x03) },
+                        ResourceTemplate () { Register (SystemMemory, 0x20, 0x00, 0x00000000F4009168, 0x03) },
+                        ResourceTemplate () { Register (SystemMemory, 0x20, 0x00, 0x00000000F400916C, 0x03) },
+                        ResourceTemplate () { Register (SystemMemory, 0x00, 0x00, 0x0000000000000000, ) },
+                        ResourceTemplate () { Register (SystemMemory, 0x00, 0x00, 0x0000000000000000, ) },
+                        ResourceTemplate () { Register (SystemMemory, 0x00, 0x00, 0x0000000000000000, ) },
+                        ResourceTemplate () { Register (SystemMemory, 0x40, 0x00, 0x00000000F4009148, 0x04) },
+                        ResourceTemplate () { Register (SystemMemory, 0x40, 0x00, 0x00000000F4009150, 0x04) },
+                        ResourceTemplate () { Register (SystemMemory, 0x20, 0x00, 0x00000000F4009174, 0x03) },
+                        ResourceTemplate () { Register (SystemMemory, 0x20, 0x00, 0x00000000F4009170, 0x03) },
+                        0,
+                        ResourceTemplate () { Register (SystemMemory, 0x00, 0x00, 0x0000000000000000, ) },
+                        ResourceTemplate () { Register (SystemMemory, 0x00, 0x00, 0x0000000000000000, ) },
+                        2424,
+                        660,
+                        2424
+                    })
                 }
                 Device (CPU6)
                 {
                     Name (_HID, "ACPI0007")
                     Name (_UID, 6)
                     Method (_STA, 0, NotSerialized) { Return (0x0F) }
+                    Name (_LPI, Package ()
+                    {
+                        0,
+                        0,
+                        2,
+                        Package ()
+                        {
+                            1,
+                            1,
+                            1,
+                            0,
+                            0,
+                            0,
+                            ResourceTemplate () { Register (FFixedHW, 0x20, 0x00, 0x0000000000000001, 0x03) },
+                            ResourceTemplate () { Register (SystemMemory, 0x00, 0x00, 0x0000000000000000, ) },
+                            ResourceTemplate () { Register (SystemMemory, 0x00, 0x00, 0x0000000000000000, ) },
+                            "WFI Standby"
+                        },
+                        Package ()
+                        {
+                            100,
+                            40,
+                            1,
+                            0,
+                            0,
+                            0,
+                            ResourceTemplate () { Register (FFixedHW, 0x20, 0x00, 0x0000000000000002, 0x03) },
+                            ResourceTemplate () { Register (SystemMemory, 0x00, 0x00, 0x0000000000000000, ) },
+                            ResourceTemplate () { Register (SystemMemory, 0x00, 0x00, 0x0000000000000000, ) },
+                            "Core Retention"
+                        }
+                    })
+                    Name (_CPC, Package ()
+                    {
+                        23,
+                        3,
+                        3492,
+                        2424,
+                        1452,
+                        660,
+                        ResourceTemplate () { Register (SystemMemory, 0x00, 0x00, 0x0000000000000000, ) },
+                        ResourceTemplate () { Register (SystemMemory, 0x20, 0x00, 0x00000000F4009180, 0x03) },
+                        ResourceTemplate () { Register (SystemMemory, 0x20, 0x00, 0x00000000F40091A8, 0x03) },
+                        ResourceTemplate () { Register (SystemMemory, 0x20, 0x00, 0x00000000F40091AC, 0x03) },
+                        ResourceTemplate () { Register (SystemMemory, 0x00, 0x00, 0x0000000000000000, ) },
+                        ResourceTemplate () { Register (SystemMemory, 0x00, 0x00, 0x0000000000000000, ) },
+                        ResourceTemplate () { Register (SystemMemory, 0x00, 0x00, 0x0000000000000000, ) },
+                        ResourceTemplate () { Register (SystemMemory, 0x40, 0x00, 0x00000000F4009188, 0x04) },
+                        ResourceTemplate () { Register (SystemMemory, 0x40, 0x00, 0x00000000F4009190, 0x04) },
+                        ResourceTemplate () { Register (SystemMemory, 0x20, 0x00, 0x00000000F40091B4, 0x03) },
+                        ResourceTemplate () { Register (SystemMemory, 0x20, 0x00, 0x00000000F40091B0, 0x03) },
+                        0,
+                        ResourceTemplate () { Register (SystemMemory, 0x00, 0x00, 0x0000000000000000, ) },
+                        ResourceTemplate () { Register (SystemMemory, 0x00, 0x00, 0x0000000000000000, ) },
+                        2424,
+                        660,
+                        2424
+                    })
                 }
                 Device (CPU7)
                 {
                     Name (_HID, "ACPI0007")
                     Name (_UID, 7)
                     Method (_STA, 0, NotSerialized) { Return (0x0F) }
+                    Name (_LPI, Package ()
+                    {
+                        0,
+                        0,
+                        2,
+                        Package ()
+                        {
+                            1,
+                            1,
+                            1,
+                            0,
+                            0,
+                            0,
+                            ResourceTemplate () { Register (FFixedHW, 0x20, 0x00, 0x0000000000000001, 0x03) },
+                            ResourceTemplate () { Register (SystemMemory, 0x00, 0x00, 0x0000000000000000, ) },
+                            ResourceTemplate () { Register (SystemMemory, 0x00, 0x00, 0x0000000000000000, ) },
+                            "WFI Standby"
+                        },
+                        Package ()
+                        {
+                            100,
+                            40,
+                            1,
+                            0,
+                            0,
+                            0,
+                            ResourceTemplate () { Register (FFixedHW, 0x20, 0x00, 0x0000000000000002, 0x03) },
+                            ResourceTemplate () { Register (SystemMemory, 0x00, 0x00, 0x0000000000000000, ) },
+                            ResourceTemplate () { Register (SystemMemory, 0x00, 0x00, 0x0000000000000000, ) },
+                            "Core Retention"
+                        }
+                    })
+                    Name (_CPC, Package ()
+                    {
+                        23,
+                        3,
+                        3492,
+                        2424,
+                        1452,
+                        660,
+                        ResourceTemplate () { Register (SystemMemory, 0x00, 0x00, 0x0000000000000000, ) },
+                        ResourceTemplate () { Register (SystemMemory, 0x20, 0x00, 0x00000000F40091C0, 0x03) },
+                        ResourceTemplate () { Register (SystemMemory, 0x20, 0x00, 0x00000000F40091E8, 0x03) },
+                        ResourceTemplate () { Register (SystemMemory, 0x20, 0x00, 0x00000000F40091EC, 0x03) },
+                        ResourceTemplate () { Register (SystemMemory, 0x00, 0x00, 0x0000000000000000, ) },
+                        ResourceTemplate () { Register (SystemMemory, 0x00, 0x00, 0x0000000000000000, ) },
+                        ResourceTemplate () { Register (SystemMemory, 0x00, 0x00, 0x0000000000000000, ) },
+                        ResourceTemplate () { Register (SystemMemory, 0x40, 0x00, 0x00000000F40091C8, 0x04) },
+                        ResourceTemplate () { Register (SystemMemory, 0x40, 0x00, 0x00000000F40091D0, 0x04) },
+                        ResourceTemplate () { Register (SystemMemory, 0x20, 0x00, 0x00000000F40091F4, 0x03) },
+                        ResourceTemplate () { Register (SystemMemory, 0x20, 0x00, 0x00000000F40091F0, 0x03) },
+                        0,
+                        ResourceTemplate () { Register (SystemMemory, 0x00, 0x00, 0x0000000000000000, ) },
+                        ResourceTemplate () { Register (SystemMemory, 0x00, 0x00, 0x0000000000000000, ) },
+                        2424,
+                        660,
+                        2424
+                    })
                 }
             }
         }
 
         Device (COM0)
         {
-            Name (_HID, "APPL8900")
+            Name (_HID, "ARMH0011")
             Name (_UID, 0)
             Name (_CRS, ResourceTemplate ()
             {
                 QWordMemory (ResourceConsumer, PosDecode, MinFixed, MaxFixed, NonCacheable, ReadWrite,
                     0x0000000000000000,
-                    0x0000000235200000,
-                    0x0000000235203FFF,
+                    0x00000000F400C000,
+                    0x00000000F400CFFF,
                     0x0000000000000000,
-                    0x0000000000004000)
-                Interrupt (ResourceConsumer, Level, ActiveHigh, Exclusive) { 739 }
+                    0x0000000000001000)
+                Interrupt (ResourceConsumer, Level, ActiveHigh, Exclusive) { 717 }
             })
             Method (_STA, 0, NotSerialized) { Return (0x0F) }
         }
@@ -350,9 +846,9 @@ DefinitionBlock ("DSDT.aml", "DSDT", 2, "APPLE", "T81128C", 0x8112)
                 QWordMemory (ResourceConsumer, PosDecode, MinFixed, MaxFixed, NonCacheable, ReadWrite,
                     0x0000000000000000,
                     0x0000000238300000,
-                    0x000000023830FFFF,
+                    0x000000023832FFFF,
                     0x0000000000000000,
-                    0x0000000000010000)
+                    0x0000000000030000)
                 Interrupt (ResourceConsumer, Level, ActiveHigh, Exclusive) { 760 }
                 Interrupt (ResourceConsumer, Level, ActiveHigh, Exclusive) { 359 }
             })
@@ -409,7 +905,7 @@ DefinitionBlock ("DSDT.aml", "DSDT", 2, "APPLE", "T81128C", 0x8112)
                     0x000000023E46BFFF,
                     0x0000000000000000,
                     0x000000000006C000)
-                Interrupt (ResourceConsumer, Level, ActiveHigh, Exclusive) { 499 }
+                Interrupt (ResourceConsumer, Level, ActiveHigh, Exclusive) { 501 }
             })
             Method (_STA, 0, NotSerialized)
             {
@@ -590,14 +1086,26 @@ DefinitionBlock ("DSDT.aml", "DSDT", 2, "APPLE", "T81128C", 0x8112)
                     0x0000000000004000)
                 QWordMemory (ResourceConsumer, PosDecode, MinFixed, MaxFixed, NonCacheable, ReadWrite,
                     0x0000000000000000,
-                    0x000000023C300000,
-                    0x000000023C323FFF,
+                    0x000000022C4C4000,
+                    0x000000022C4C7FFF,
                     0x0000000000000000,
-                    0x0000000000024000)
+                    0x0000000000004000)
                 QWordMemory (ResourceConsumer, PosDecode, MinFixed, MaxFixed, NonCacheable, ReadWrite,
                     0x0000000000000000,
                     0x000000022C4A8000,
                     0x000000022C4ABFFF,
+                    0x0000000000000000,
+                    0x0000000000004000)
+                QWordMemory (ResourceConsumer, PosDecode, MinFixed, MaxFixed, NonCacheable, ReadWrite,
+                    0x0000000000000000,
+                    0x000000022C4B4000,
+                    0x000000022C4B7FFF,
+                    0x0000000000000000,
+                    0x0000000000004000)
+                QWordMemory (ResourceConsumer, PosDecode, MinFixed, MaxFixed, NonCacheable, ReadWrite,
+                    0x0000000000000000,
+                    0x000000022C4BC000,
+                    0x000000022C4BFFFF,
                     0x0000000000000000,
                     0x0000000000004000)
                 Interrupt (ResourceConsumer, Level, ActiveHigh, Exclusive) { 269 }
@@ -683,6 +1191,156 @@ DefinitionBlock ("DSDT.aml", "DSDT", 2, "APPLE", "T81128C", 0x8112)
             }
         }
 
+        Device (MED0)
+        {
+            Name (_HID, "APM08112")
+            Name (_CID, "APPL000E")
+            Name (_UID, 0)
+            Name (_CCA, 1)
+            Name (_CRS, ResourceTemplate ()
+            {
+                QWordMemory (ResourceConsumer, PosDecode, MinFixed, MaxFixed, NonCacheable, ReadWrite,
+                    0x0000000000000000,
+                    0x0000000268000000,
+                    0x000000026900FFFF,
+                    0x0000000000000000,
+                    0x0000000001010000)
+                QWordMemory (ResourceConsumer, PosDecode, MinFixed, MaxFixed, NonCacheable, ReadWrite,
+                    0x0000000000000000,
+                    0x0000000269010000,
+                    0x0000000269013FFF,
+                    0x0000000000000000,
+                    0x0000000000004000)
+                QWordMemory (ResourceConsumer, PosDecode, MinFixed, MaxFixed, NonCacheable, ReadWrite,
+                    0x0000000000000000,
+                    0x0000000269014000,
+                    0x0000000269403FFF,
+                    0x0000000000000000,
+                    0x00000000003F0000)
+                QWordMemory (ResourceConsumer, PosDecode, MinFixed, MaxFixed, NonCacheable, ReadWrite,
+                    0x0000000000000000,
+                    0x0000000267100000,
+                    0x000000026755BFFF,
+                    0x0000000000000000,
+                    0x000000000045C000)
+                QWordMemory (ResourceConsumer, PosDecode, MinFixed, MaxFixed, NonCacheable, ReadWrite,
+                    0x0000000000000000,
+                    0x0000000267800000,
+                    0x0000000267FFFFFF,
+                    0x0000000000000000,
+                    0x0000000000800000)
+                QWordMemory (ResourceConsumer, PosDecode, MinFixed, MaxFixed, NonCacheable, ReadWrite,
+                    0x0000000000000000,
+                    0x0000000267050000,
+                    0x0000000267057FFF,
+                    0x0000000000000000,
+                    0x0000000000008000)
+                QWordMemory (ResourceConsumer, PosDecode, MinFixed, MaxFixed, NonCacheable, ReadWrite,
+                    0x0000000000000000,
+                    0x0000000267030000,
+                    0x0000000267033FFF,
+                    0x0000000000000000,
+                    0x0000000000004000)
+                QWordMemory (ResourceConsumer, PosDecode, MinFixed, MaxFixed, NonCacheable, ReadWrite,
+                    0x0000000000000000,
+                    0x0000000267040000,
+                    0x0000000267043FFF,
+                    0x0000000000000000,
+                    0x0000000000004000)
+                QWordMemory (ResourceConsumer, PosDecode, MinFixed, MaxFixed, NonCacheable, ReadWrite,
+                    0x0000000000000000,
+                    0x0000000265000000,
+                    0x0000000265003FFF,
+                    0x0000000000000000,
+                    0x0000000000004000)
+                QWordMemory (ResourceConsumer, PosDecode, MinFixed, MaxFixed, NonCacheable, ReadWrite,
+                    0x0000000000000000,
+                    0x0000000265004000,
+                    0x0000000265007FFF,
+                    0x0000000000000000,
+                    0x0000000000004000)
+                QWordMemory (ResourceConsumer, PosDecode, MinFixed, MaxFixed, NonCacheable, ReadWrite,
+                    0x0000000000000000,
+                    0x0000000265008000,
+                    0x000000026500BFFF,
+                    0x0000000000000000,
+                    0x0000000000004000)
+                QWordMemory (ResourceConsumer, PosDecode, MinFixed, MaxFixed, NonCacheable, ReadWrite,
+                    0x0000000000000000,
+                    0x000000026500C000,
+                    0x000000026500FFFF,
+                    0x0000000000000000,
+                    0x0000000000004000)
+                Interrupt (ResourceConsumer, Level, ActiveHigh, Exclusive) { 719 }
+                Interrupt (ResourceConsumer, Level, ActiveHigh, Exclusive) { 720 }
+                Interrupt (ResourceConsumer, Level, ActiveHigh, Exclusive) { 721 }
+            })
+            Method (_STA, 0, NotSerialized)
+            {
+                If ((\_SB.AWFL & 0x00400000) == 0)
+                {
+                    Return (0x00)
+                }
+                Return (0x0F)
+            }
+        }
+
+        Device (ANE0)
+        {
+            Name (_HID, "APN08112")
+            Name (_CID, "APPL8900")
+            Name (_UID, 0)
+            Name (_CCA, 1)
+            Name (_CRS, ResourceTemplate ()
+            {
+                QWordMemory (ResourceConsumer, PosDecode, MinFixed, MaxFixed, NonCacheable, ReadWrite,
+                    0x0000000000000000,
+                    0x000000026A000000,
+                    0x000000026B7FFFFF,
+                    0x0000000000000000,
+                    0x0000000001800000)
+                QWordMemory (ResourceConsumer, PosDecode, MinFixed, MaxFixed, NonCacheable, ReadWrite,
+                    0x0000000000000000,
+                    0x000000026B800000,
+                    0x000000026B803FFF,
+                    0x0000000000000000,
+                    0x0000000000004000)
+                QWordMemory (ResourceConsumer, PosDecode, MinFixed, MaxFixed, NonCacheable, ReadWrite,
+                    0x0000000000000000,
+                    0x000000026B810000,
+                    0x000000026B813FFF,
+                    0x0000000000000000,
+                    0x0000000000004000)
+                QWordMemory (ResourceConsumer, PosDecode, MinFixed, MaxFixed, NonCacheable, ReadWrite,
+                    0x0000000000000000,
+                    0x000000026B820000,
+                    0x000000026B823FFF,
+                    0x0000000000000000,
+                    0x0000000000004000)
+                QWordMemory (ResourceConsumer, PosDecode, MinFixed, MaxFixed, NonCacheable, ReadWrite,
+                    0x0000000000000000,
+                    0x000000026B804000,
+                    0x000000026B807FFF,
+                    0x0000000000000000,
+                    0x0000000000004000)
+                QWordMemory (ResourceConsumer, PosDecode, MinFixed, MaxFixed, NonCacheable, ReadWrite,
+                    0x0000000000000000,
+                    0x000000023B724000,
+                    0x000000023B727FFF,
+                    0x0000000000000000,
+                    0x0000000000004000)
+                Interrupt (ResourceConsumer, Level, ActiveHigh, Exclusive) { 722 }
+            })
+            Method (_STA, 0, NotSerialized)
+            {
+                If ((\_SB.AWFL & 0x00800000) == 0)
+                {
+                    Return (0x00)
+                }
+                Return (0x0F)
+            }
+        }
+
         Device (TPM0)
         {
             Name (_HID, "MSFT0101")
@@ -697,7 +1355,7 @@ DefinitionBlock ("DSDT.aml", "DSDT", 2, "APPLE", "T81128C", 0x8112)
                     0x0000000000000000,
                     0x0000000000005000)
             })
-            Name (TPMF, 0x54504D30)
+            Name (TPMF, 0x54504D31)
             Method (_STA, 0, NotSerialized)
             {
                 If (TPMF == 0x54504D31)
@@ -914,6 +1572,13 @@ DefinitionBlock ("DSDT.aml", "DSDT", 2, "APPLE", "T81128C", 0x8112)
             }
         }
 
+        Device (PWRB)
+        {
+            Name (_HID, "PNP0C0C")
+            Name (_UID, 0)
+            Method (_STA, 0, NotSerialized) { Return (0x0F) }
+        }
+
         Device (ADP0)
         {
             Name (_HID, "ACPI0003")
@@ -936,7 +1601,7 @@ DefinitionBlock ("DSDT.aml", "DSDT", 2, "APPLE", "T81128C", 0x8112)
             Name (_UID, 0)
             Name (_CRS, ResourceTemplate ()
             {
-                Interrupt (ResourceConsumer, Edge, ActiveHigh, Exclusive) { 716 }
+                Interrupt (ResourceConsumer, Edge, ActiveHigh, ExclusiveAndWake) { 716 }
             })
             Method (_STA, 0, NotSerialized) { Return (0x0F) }
             Method (_EVT, 1, Serialized)
@@ -960,6 +1625,10 @@ DefinitionBlock ("DSDT.aml", "DSDT", 2, "APPLE", "T81128C", 0x8112)
                     If ((Local0 & 0x04) != 0)
                     {
                         Notify (\_SB.TZ00, 0x80)
+                    }
+                    If ((Local0 & 0x08) != 0)
+                    {
+                        Notify (\_SB.PWRB, 0x80)
                     }
                 }
             }

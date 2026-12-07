@@ -495,36 +495,106 @@ const uint8_t *asi_hid_mtp_combo_get_descriptor(size_t *out_len)
 
 void asi_kbd_state_init(asi_kbd_state_t *state)
 {
-    if (state) {
-        asi_memzero(state, sizeof(*state));
+    if (!state) {
+        return;
+    }
+    asi_memzero(state, sizeof(*state));
+    state->fn_media_default    = (ASI_FN_MODE_DEFAULT != 0u);
+    state->globe_layout_switch = (ASI_GLOBE_LAYOUT_SWITCH_DEFAULT != 0u);
+}
+
+void asi_kbd_set_fn_mode(asi_kbd_state_t *state, uint32_t fn_mode)
+{
+    if (!state) {
+        return;
+    }
+    state->fn_media_default = (fn_mode != ASI_FN_MODE_STANDARD);
+}
+
+uint32_t asi_kbd_get_fn_mode(const asi_kbd_state_t *state)
+{
+    if (!state) {
+        return ASI_FN_MODE_DEFAULT;
+    }
+    return state->fn_media_default ? ASI_FN_MODE_MAC_MEDIA : ASI_FN_MODE_STANDARD;
+}
+
+void asi_kbd_set_globe_layout_switch(asi_kbd_state_t *state, bool enabled)
+{
+    if (!state) {
+        return;
+    }
+    state->globe_layout_switch = enabled;
+}
+
+void asi_hid_kbd_notify_external_activity(asi_kbd_state_t *state)
+{
+    if (state && state->fn_held) {
+        state->fn_used_as_modifier = true;
     }
 }
 
-static uint8_t translate_apple_fn_key(uint8_t usage,
-                                      uint8_t *consumer_b1,
-                                      uint8_t *consumer_b2,
-                                      bool *kbd_bl_down,
-                                      bool *kbd_bl_up)
+bool asi_hid_kbd_take_fn_mode_changed(asi_kbd_state_t *state,
+                                      bool *out_media_default)
+{
+    bool changed;
+
+    if (!state) {
+        return false;
+    }
+    changed = state->fn_mode_changed;
+    state->fn_mode_changed = false;
+    if (changed && out_media_default) {
+        *out_media_default = state->fn_media_default;
+    }
+    return changed;
+}
+
+bool asi_hid_kbd_take_globe_tap(asi_kbd_state_t *state,
+                                uint8_t out_press[ASI_KBD_HID_REPORT_SIZE],
+                                uint8_t out_release[ASI_KBD_HID_REPORT_SIZE])
+{
+    if (!state || !out_press || !out_release || !state->pending_globe_tap) {
+        return false;
+    }
+
+    state->pending_globe_tap = false;
+
+    asi_memzero(out_press, ASI_KBD_HID_REPORT_SIZE);
+    out_press[0] = ASI_KBD_REPORT_ID;
+    out_press[1] = ASI_HID_MOD_LGUI;
+    out_press[3] = ASI_HID_KEY_SPACE;
+
+    asi_memzero(out_release, ASI_KBD_HID_REPORT_SIZE);
+    out_release[0] = ASI_KBD_REPORT_ID;
+    return true;
+}
+
+static bool is_apple_f_key(uint8_t usage)
+{
+    return (usage >= ASI_HID_KEY_F1 && usage <= ASI_HID_KEY_F12);
+}
+
+static uint8_t translate_apple_f_media_key(uint8_t usage,
+                                           uint8_t *synth_mods,
+                                           uint8_t *consumer_b1,
+                                           uint8_t *consumer_b2,
+                                           bool *kbd_bl_down,
+                                           bool *kbd_bl_up)
 {
     switch (usage) {
-    case ASI_HID_KEY_BACKSPACE:
-        return ASI_HID_KEY_DELETE;
-    case ASI_HID_KEY_ENTER:
-        return ASI_HID_KEY_INSERT;
-    case ASI_HID_KEY_LEFT:
-        return ASI_HID_KEY_HOME;
-    case ASI_HID_KEY_RIGHT:
-        return ASI_HID_KEY_END;
-    case ASI_HID_KEY_UP:
-        return ASI_HID_KEY_PAGE_UP;
-    case ASI_HID_KEY_DOWN:
-        return ASI_HID_KEY_PAGE_DOWN;
     case ASI_HID_KEY_F1:
         *consumer_b2 |= ASI_CONSUMER_B2_BRIGHT_DOWN;
         return ASI_HID_KEY_NONE;
     case ASI_HID_KEY_F2:
         *consumer_b2 |= ASI_CONSUMER_B2_BRIGHT_UP;
         return ASI_HID_KEY_NONE;
+    case ASI_HID_KEY_F3:
+        *synth_mods |= ASI_HID_MOD_LGUI;
+        return ASI_HID_KEY_TAB;
+    case ASI_HID_KEY_F4:
+        *synth_mods |= ASI_HID_MOD_LGUI;
+        return ASI_HID_KEY_S;
     case ASI_HID_KEY_F5:
         *kbd_bl_down = true;
         return ASI_HID_KEY_NONE;
@@ -554,13 +624,39 @@ static uint8_t translate_apple_fn_key(uint8_t usage,
     }
 }
 
+static uint8_t translate_apple_fn_nav_key(uint8_t usage, bool *fn_esc_down)
+{
+    switch (usage) {
+    case ASI_HID_KEY_ESC:
+        *fn_esc_down = true;
+        return ASI_HID_KEY_NONE;
+    case ASI_HID_KEY_BACKSPACE:
+        return ASI_HID_KEY_DELETE;
+    case ASI_HID_KEY_ENTER:
+        return ASI_HID_KEY_INSERT;
+    case ASI_HID_KEY_LEFT:
+        return ASI_HID_KEY_HOME;
+    case ASI_HID_KEY_RIGHT:
+        return ASI_HID_KEY_END;
+    case ASI_HID_KEY_UP:
+        return ASI_HID_KEY_PAGE_UP;
+    case ASI_HID_KEY_DOWN:
+        return ASI_HID_KEY_PAGE_DOWN;
+    default:
+        return usage;
+    }
+}
+
 asi_status_t asi_hid_kbd_translate(asi_kbd_state_t *state,
                                    const uint8_t *raw_in, size_t raw_len,
                                    uint8_t out_report[ASI_KBD_HID_REPORT_SIZE])
 {
     const uint8_t *body;
+    bool prev_fn_held;
+    bool have_fn_byte = false;
     bool fn_held = false;
     bool rollover = false;
+    bool any_key_or_mod = false;
     uint8_t fn_cb1 = 0u;
     uint8_t fn_cb2 = 0u;
     bool fn_bl_down = false;
@@ -569,6 +665,8 @@ asi_status_t asi_hid_kbd_translate(asi_kbd_state_t *state,
     if (!state || !raw_in || !out_report) {
         return ASI_ERR_ARG;
     }
+
+    prev_fn_held = state->fn_held;
 
     if (raw_len == ASI_KBD_BOOT_REPORT_SIZE) {
         /* Pure 8-byte USB Boot Keyboard report: [mod, rsv, k0..k5] */
@@ -587,18 +685,48 @@ asi_status_t asi_hid_kbd_translate(asi_kbd_state_t *state,
             return ASI_ERR_PROTO;
         }
         body = raw_in + 1u;
+        have_fn_byte = true;
         fn_held = (raw_in[9] & 0x03u) != 0u;
         state->fn_held = fn_held;
     } else {
         return ASI_ERR_LENGTH;
     }
 
-    /* Check for phantom / ErrorRollOver condition (0x01 in any keycode slot) */
+    /* Check for phantom / ErrorRollOver condition (0x01) and any active key/mod */
+    if (body[0] != 0u) {
+        any_key_or_mod = true;
+    }
     for (size_t i = 0u; i < ASI_KBD_MAX_KEYS; ++i) {
         if (body[2u + i] == ASI_HID_KEY_ERR_ROLLOVER) {
             rollover = true;
+            any_key_or_mod = true;
             break;
         }
+        if (body[2u + i] != ASI_HID_KEY_NONE) {
+            any_key_or_mod = true;
+        }
+    }
+
+    /* Track standalone Globe/Fn tap vs chorded modifier use */
+    if (fn_held) {
+        if (!prev_fn_held) {
+            state->fn_used_as_modifier =
+                any_key_or_mod ||
+                ((state->hw_consumer_b1 & ASI_CONSUMER_B1_HW_MASK) != 0u);
+        } else if (any_key_or_mod) {
+            state->fn_used_as_modifier = true;
+        }
+    } else {
+        if (have_fn_byte && prev_fn_held) {
+            if (state->globe_layout_switch &&
+                !state->fn_used_as_modifier &&
+                !any_key_or_mod &&
+                !rollover &&
+                (state->hw_consumer_b1 & ASI_CONSUMER_B1_HW_MASK) == 0u) {
+                state->pending_globe_tap = true;
+            }
+        }
+        state->fn_used_as_modifier = false;
     }
 
     asi_memzero(out_report, ASI_KBD_HID_REPORT_SIZE);
@@ -607,42 +735,62 @@ asi_status_t asi_hid_kbd_translate(asi_kbd_state_t *state,
     out_report[2] = 0u;      /* Reserved must be 0 */
 
     if (rollover) {
-        /* Preserve last valid keys & Fn latches on hardware phantom rollover per USB HID spec */
+        /* Preserve last valid keys & Fn/synth-mod latches on phantom rollover per USB HID spec */
+        out_report[1] = (uint8_t)(body[0] | state->last_synth_mods);
         state->last_modifiers = out_report[1];
         asi_memcpy(out_report + 3u, state->last_keys, ASI_KBD_MAX_KEYS);
     } else {
         uint8_t next_raw[ASI_KBD_MAX_KEYS];
         bool    next_fn[ASI_KBD_MAX_KEYS];
+        bool    next_media[ASI_KBD_MAX_KEYS];
+        uint8_t synth_mods = 0u;
+        bool    fn_esc_now = false;
 
         asi_memzero(next_raw, sizeof(next_raw));
         asi_memzero(next_fn, sizeof(next_fn));
+        asi_memzero(next_media, sizeof(next_media));
 
         for (size_t i = 0u; i < ASI_KBD_MAX_KEYS; ++i) {
             uint8_t raw_k = body[2u + i];
             uint8_t out_k = ASI_HID_KEY_NONE;
 
             if (raw_k != ASI_HID_KEY_NONE) {
-                /* Per-physical-key Fn latching (matches macOS & Linux hid-apple):
-                 * If this key was already held, preserve its original Fn state so
-                 * releasing Fn before the chorded key (e.g. Fn+Backspace -> Delete)
-                 * never fires a spurious Backspace/F-key and releases cleanly. */
-                bool use_fn = fn_held;
+                /* Per-physical-key Fn & media-mode latching (matches macOS & Linux hid-apple):
+                 * If this key was already held, preserve its original Fn and F-key media
+                 * state so releasing Fn mid-hold (or toggling Fn+Esc mid-hold) never fires
+                 * a spurious key or leaves a synthesized modifier (Win+Tab/Win+S) stuck. */
+                bool use_fn    = fn_held;
+                bool use_media = (state->fn_media_default != fn_held);
                 for (size_t p = 0u; p < ASI_KBD_MAX_KEYS; ++p) {
                     if (state->prev_raw_keys[p] == raw_k) {
-                        use_fn = state->prev_raw_fn[p];
+                        use_fn    = state->prev_raw_fn[p];
+                        use_media = state->prev_raw_media[p];
                         break;
                     }
                 }
-                next_raw[i] = raw_k;
-                next_fn[i]  = use_fn;
-                out_k = use_fn ? translate_apple_fn_key(raw_k, &fn_cb1, &fn_cb2,
-                                                        &fn_bl_down, &fn_bl_up)
-                               : raw_k;
+                next_raw[i]   = raw_k;
+                next_fn[i]    = use_fn;
+                next_media[i] = use_media;
+
+                if (is_apple_f_key(raw_k)) {
+                    out_k = use_media
+                                ? translate_apple_f_media_key(raw_k, &synth_mods,
+                                                              &fn_cb1, &fn_cb2,
+                                                              &fn_bl_down, &fn_bl_up)
+                                : raw_k;
+                } else {
+                    out_k = use_fn
+                                ? translate_apple_fn_nav_key(raw_k, &fn_esc_now)
+                                : raw_k;
+                }
             }
             out_report[3u + i] = out_k;
         }
+
+        out_report[1] = (uint8_t)(body[0] | synth_mods);
         asi_memcpy(state->prev_raw_keys, next_raw, sizeof(next_raw));
         asi_memcpy(state->prev_raw_fn, next_fn, sizeof(next_fn));
+        asi_memcpy(state->prev_raw_media, next_media, sizeof(next_media));
         state->fn_consumer_b1 = fn_cb1;
         state->fn_consumer_b2 = fn_cb2;
         if (fn_bl_down && !state->fn_kbd_bl_down_held) {
@@ -652,7 +800,15 @@ asi_status_t asi_hid_kbd_translate(asi_kbd_state_t *state,
         }
         state->fn_kbd_bl_down_held = fn_bl_down;
         state->fn_kbd_bl_up_held   = fn_bl_up;
-        state->last_modifiers = out_report[1];
+
+        /* Fn+Esc live Fn-Lock toggle on rising edge (Esc itself is swallowed) */
+        if (fn_esc_now && !state->fn_esc_held) {
+            state->fn_media_default = !state->fn_media_default;
+            state->fn_mode_changed  = true;
+        }
+        state->fn_esc_held     = fn_esc_now;
+        state->last_synth_mods = synth_mods;
+        state->last_modifiers  = out_report[1];
         asi_memcpy(state->last_keys, out_report + 3u, ASI_KBD_MAX_KEYS);
     }
 
@@ -691,27 +847,39 @@ bool asi_hid_kbd_update_hw_consumer(
     const uint8_t *raw_in, size_t raw_len,
     uint8_t out_report[ASI_CONSUMER_HID_REPORT_SIZE])
 {
+    uint8_t hw_bits;
+
     if (!state || !raw_in || !out_report ||
         raw_len < 2u || raw_in[0] != ASI_CONSUMER_REPORT_ID) {
         return false;
     }
 
-    state->hw_consumer_b1 = (uint8_t)(raw_in[1] & ASI_CONSUMER_B1_HW_MASK);
+    hw_bits = (uint8_t)(raw_in[1] & ASI_CONSUMER_B1_HW_MASK);
+    if (state->fn_held && hw_bits != 0u) {
+        state->fn_used_as_modifier = true;
+    }
+    state->hw_consumer_b1 = hw_bits;
     return asi_hid_kbd_build_consumer_report(state, out_report);
 }
 
-asi_status_t asi_hid_kbd_parse_leds(asi_kbd_state_t *state,
-                                    const uint8_t *out_report, size_t len,
-                                    uint8_t *out_leds)
+asi_status_t asi_hid_kbd_parse_leds_with_id(asi_kbd_state_t *state,
+                                            uint8_t report_id,
+                                            const uint8_t *out_report, size_t len,
+                                            uint8_t *out_leds)
 {
     uint8_t leds;
 
     if (!state || !out_report || !out_leds) {
         return ASI_ERR_ARG;
     }
+    if (report_id != 0u && report_id != ASI_KBD_REPORT_ID) {
+        return ASI_ERR_PROTO;
+    }
     if (len == 1u) {
         leds = (uint8_t)(out_report[0] & 0x1Fu);
-    } else if (len >= 2u && out_report[0] == ASI_KBD_REPORT_ID) {
+    } else if (len >= 2u &&
+               (out_report[0] == ASI_KBD_REPORT_ID ||
+                (out_report[0] == 0u && report_id == ASI_KBD_REPORT_ID))) {
         leds = (uint8_t)(out_report[1] & 0x1Fu);
     } else {
         return ASI_ERR_LENGTH;
@@ -720,6 +888,13 @@ asi_status_t asi_hid_kbd_parse_leds(asi_kbd_state_t *state,
     state->led_state = leds;
     *out_leds = leds;
     return ASI_OK;
+}
+
+asi_status_t asi_hid_kbd_parse_leds(asi_kbd_state_t *state,
+                                    const uint8_t *out_report, size_t len,
+                                    uint8_t *out_leds)
+{
+    return asi_hid_kbd_parse_leds_with_id(state, 0u, out_report, len, out_leds);
 }
 
 int8_t asi_hid_kbd_take_backlight_step(asi_kbd_state_t *state)

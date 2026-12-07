@@ -49,6 +49,7 @@ typedef struct _ASI_DEVICE_CONTEXT {
     WDFINTERRUPT            Interrupt;
     WDFWAITLOCK             TransportLock;
     WDFWORKITEM             SpiIrqWorkItem;
+    WDFWORKITEM             DiagRegWorkItem;
     WDFTIMER                PollTimer;
     KSPIN_LOCK              DcLock;
     KSPIN_LOCK              PtpFeatureLock;
@@ -96,6 +97,27 @@ typedef struct _ASI_DEVICE_CONTEXT {
     ULONG                   LastKbdWriteLen;
     ULONG                   LastKbdSubLen;
     UCHAR                   LastKbdRaw[16];
+    BOOLEAN                 LedTxEnabled;
+    BOOLEAN                 HwLedKnown;
+    UCHAR                   HwLedState;
+    UCHAR                   DcKbdIface;
+    UCHAR                   DcKbdTxSeq;
+    BOOLEAN                 DcLedAckPending;
+    UCHAR                   DcLedAckSeq;
+    UCHAR                   DcLedPad;
+    ULONGLONG               DcLedAckDeadlineMs;
+    ULONGLONG               DcLedRetryAfterMs;
+    ULONG                   InputCapsLedWrites;
+    ULONG                   InputCapsLedState;
+    ULONG                   InputCapsLedErrors;
+    ULONG                   DcLedAckCount;
+    ULONG                   DcLedLastRetcode;
+    ULONG                   InputFnMode;
+    ULONG                   InputGlobeLayoutSwitch;
+    ULONG                   InputFnToggleCount;
+    ULONG                   InputGlobeTapCount;
+    BOOLEAN                 PendingPersistFnMode;
+    UCHAR                   FnDiagPad[3];
     BOOLEAN                 Mtp75Seen;
     uint16_t                LastPtpScanTime;
     bool                    HavePtpScanTime;
@@ -150,6 +172,7 @@ EVT_WDF_DEVICE_D0_EXIT                    AsiEvtDeviceD0Exit;
 EVT_WDF_INTERRUPT_ISR                     AsiEvtInterruptIsr;
 EVT_WDF_INTERRUPT_DPC                     AsiEvtInterruptDpc;
 EVT_WDF_WORKITEM                          AsiEvtSpiIrqWorkItem;
+EVT_WDF_WORKITEM                          AsiEvtDiagRegWorkItem;
 EVT_WDF_TIMER                             AsiEvtPollTimer;
 
 /* VHF async feature & report callbacks */

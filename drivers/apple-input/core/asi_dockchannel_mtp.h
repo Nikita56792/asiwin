@@ -256,16 +256,43 @@ asi_status_t asi_dockchannel_mtp_transport_bind(asi_dockchannel_mtp_t *ctx,
 
 /*
  * Build a 24-byte real Apple DockChannel-HID Keyboard LED Output Report packet
- * (channel 0x12 REPORT, iface 2 KEYBOARD, Report ID 0x01 + LED bitmask, with
- * trailing 32-bit ones'-complement word checksum matching real M2/M3/M4 MTP).
+ * matching upstream Asahi Linux dockchannel-hid.c (dchid_set_report -> dchid_cmd):
+ *   - outer hdr (8B): hdr_len=8, channel=0x11 (CMD), length=12 LE, seq, iface (2=kbd), pad=0
+ *   - sub hdr   (8B): flags=0x40 ((HID_OUTPUT_REPORT=1 << 6) | REQ_SET_REPORT=0),
+ *                     unk=0, length=2 LE, retcode=0
+ *   - payload   (4B): [0]=Report ID 0x01, [1]=(led_mask & 0x1F) [bit 1=0x02 Caps Lock], [2..3]=0
+ *   - checksum  (4B): 0xFFFFFFFF - sum(5 LE32 words) so sum(6 LE32 words) == 0xFFFFFFFF
  */
 #define ASI_REAL_DCHID_LED_PKT_SIZE       24u
 #define ASI_REAL_DCHID_CMD_PKT_SIZE       24u
 #define ASI_REAL_DCHID_RX_BUF_SIZE        2560u
 #define ASI_REAL_DCHID_CH_CMD             0x11u
 #define ASI_REAL_DCHID_CH_REPORT          0x12u
+#define ASI_REAL_DCHID_IF_COMM            0u
+#define ASI_REAL_DCHID_IF_MT              1u
+#define ASI_REAL_DCHID_IF_KBD             2u
+#define ASI_REAL_DCHID_FLAGS_SET_OUTPUT   0x40u /* (HID_OUTPUT_REPORT=1 << 6) | REQ_SET_REPORT=0 */
+#define ASI_REAL_DCHID_FLAGS_SET_FEATURE  0x80u /* (HID_FEATURE_REPORT=2 << 6) | REQ_SET_REPORT=0 */
 #define ASI_REAL_DCHID_FLAGS_GET_FEATURE  0x81u /* (HID_FEATURE_REPORT=2 << 6) | REQ_GET_REPORT=1 */
 #define ASI_REAL_DCHID_MAX_IFACES         16u
+
+/* Real Apple M2/M3/M4 DockChannel Data FIFO MMIO register offsets
+ * (verified against Asahi Linux dockchannel.c & EL2 hv_win_mtp.c) */
+#define ASI_REAL_DC_DATA_TX8              0x04u
+#define ASI_REAL_DC_DATA_TX16             0x08u
+#define ASI_REAL_DC_DATA_TX24             0x0Cu
+#define ASI_REAL_DC_DATA_TX32             0x10u
+#define ASI_REAL_DC_DATA_TX_FREE          0x14u
+#define ASI_REAL_DC_DATA_RX8              0x1Cu
+#define ASI_REAL_DC_DATA_RX16             0x20u
+#define ASI_REAL_DC_DATA_RX24             0x24u
+#define ASI_REAL_DC_DATA_RX32             0x28u
+#define ASI_REAL_DC_DATA_RX_COUNT         0x2Cu
+
+asi_status_t asi_dchid_build_real_led_packet_ex(uint8_t iface_id,
+                                                uint8_t seq,
+                                                uint8_t led_mask,
+                                                uint8_t out_pkt[ASI_REAL_DCHID_LED_PKT_SIZE]);
 
 asi_status_t asi_dchid_build_real_led_packet(uint8_t led_mask,
                                              uint8_t out_pkt[ASI_REAL_DCHID_LED_PKT_SIZE]);
@@ -278,6 +305,16 @@ asi_status_t asi_dchid_build_real_get_feature_packet(uint8_t iface_id,
                                                      uint8_t report_id,
                                                      uint8_t seq,
                                                      uint8_t out_pkt[ASI_REAL_DCHID_CMD_PKT_SIZE]);
+
+/*
+ * Non-blocking real DockChannel TX FIFO packet write helper (uses DATA_TX_FREE @ +0x14
+ * and DATA_TX32 @ +0x10). Returns ASI_ERR_FULL if TX FIFO lacks room (never writes
+ * partial packets, never spins or blocks).
+ */
+asi_status_t asi_real_dc_tx_write_packet(const asi_mmio_ops_t *mmio,
+                                         uint64_t data_base,
+                                         const uint8_t *pkt,
+                                         size_t pkt_len);
 
 /*
  * Non-blocking streaming real DockChannel-HID RX packet reassembler.
@@ -308,6 +345,8 @@ typedef struct {
     const uint8_t *payload; /* Points into rx->body + 8 until next feed call */
 } asi_real_dchid_pkt_t;
 
+bool         asi_dchid_is_real_led_ack(const asi_real_dchid_pkt_t *pkt,
+                                       uint8_t kbd_iface);
 void         asi_real_dchid_rx_reset(asi_real_dchid_rx_t *rx);
 asi_status_t asi_real_dchid_rx_feed(asi_real_dchid_rx_t *rx,
                                     const uint8_t *src, size_t src_len,

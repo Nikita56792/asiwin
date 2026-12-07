@@ -4,7 +4,7 @@
 LLVM_BIN ?= /opt/homebrew/opt/llvm/bin
 CLANG    ?= $(LLVM_BIN)/clang
 LLD_LINK ?= $(shell command -v lld-link 2>/dev/null || echo /opt/homebrew/bin/lld-link)
-PYTHON   ?= /Users/nikitasyzdykov/Desktop/w11/.venv/bin/python3
+PYTHON   ?= $(shell [ -x ../../.venv/bin/python3 ] && echo ../../.venv/bin/python3 || command -v python3)
 
 BUILD_DIR := build
 OBJ       := $(BUILD_DIR)/driver_probe.obj

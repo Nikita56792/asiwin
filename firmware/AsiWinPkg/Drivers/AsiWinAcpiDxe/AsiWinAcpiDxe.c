@@ -298,6 +298,44 @@ PatchDsdtTpmEnable (
 }
 
 STATIC
+BOOLEAN
+PatchDsdtCppcDisable (
+  IN OUT VOID   *Dsdt,
+  IN     UINTN  DsdtSize
+  )
+{
+  STATIC CONST UINT8  CppfPattern[10] = {
+    0x08, 'C', 'P', 'P', 'F', 0x0C, 0x31, 0x50, 0x50, 0x43
+  };
+  UINT8               *Bytes;
+  UINT32              TableLen;
+  UINTN               Idx;
+  UINT8               Sum;
+
+  if ((Dsdt == NULL) || (DsdtSize < 36 + sizeof (CppfPattern))) {
+    return FALSE;
+  }
+
+  Bytes    = (UINT8 *)Dsdt;
+  TableLen = ReadUnaligned32 ((CONST UINT32 *)(Bytes + 4));
+  if ((TableLen < 36 + sizeof (CppfPattern)) || (TableLen > DsdtSize)) {
+    return FALSE;
+  }
+
+  for (Idx = 36; Idx + sizeof (CppfPattern) <= TableLen; Idx++) {
+    if (CompareMem (&Bytes[Idx], CppfPattern, sizeof (CppfPattern)) == 0) {
+      Bytes[Idx + 6] = 0x30; // 0x43505031 ("CPP1") -> 0x43505030 ("CPP0": \_SB._OSC masks CPPC)
+      Bytes[9]       = 0;
+      Sum            = asi_acpi_checksum (Bytes, TableLen);
+      Bytes[9]       = (UINT8)(0U - Sum);
+      return TRUE;
+    }
+  }
+
+  return FALSE;
+}
+
+STATIC
 UINT32
 ReadEl2AwflFlags (
   IN  CONST asi_soc_topology  *Topo,
@@ -305,7 +343,8 @@ ReadEl2AwflFlags (
   IN  EFI_SYSTEM_TABLE        *SystemTable,
   OUT BOOLEAN                 *El2PresentOut,
   OUT UINT32                  *El2ScapOut,
-  OUT UINT32                  *RawEl2FlagsOut
+  OUT UINT32                  *RawEl2FlagsOut,
+  OUT BOOLEAN                 *El2CppcActiveOut
   )
 {
   EFI_GCD_MEMORY_SPACE_DESCRIPTOR  GcdDesc;
@@ -314,6 +353,7 @@ ReadEl2AwflFlags (
   UINT64                           Size;
   UINT32                           Scap;
   UINT32                           Flgl;
+  UINT32                           CppcMagic;
   UINT32                           Requested;
   UINT32                           Allowed;
   UINT32                           NvMask;
@@ -331,10 +371,18 @@ ReadEl2AwflFlags (
     *RawEl2FlagsOut = 0;
   }
 
+  if (El2CppcActiveOut != NULL) {
+    *El2CppcActiveOut = FALSE;
+  }
+
   //
-  // Never probe 0xF4008000 on QEMU virt (falls inside Guest RAM) or profiles without EL2 sensors.
+  // Never probe 0xF4008000 on QEMU virt (falls inside Guest RAM) or profiles without EL2 sensors
+  // (allow T8132 M4 so live EL2 CPPC v3 0xF4009000 and VUART0 capability bits are detected).
   //
-  if ((Topo == NULL) || (Topo->el2_sensor.present == 0) || (SocTarget == ASI_SOC_QEMU_VIRT)) {
+  if ((Topo == NULL) ||
+      ((Topo->el2_sensor.present == 0) && (SocTarget != ASI_SOC_T8132)) ||
+      (SocTarget == ASI_SOC_QEMU_VIRT))
+  {
     return 0;
   }
 
@@ -394,7 +442,19 @@ ReadEl2AwflFlags (
   }
 
   //
-  // Dynamic optional-device ACPI bits live in [21:16] so existing --flags 0x7FF WinPE
+  // Probe EL2 Wave 32 CPPC v3 feedback page (0xF4009000, inside the same 16 KiB UC GCD window).
+  // Wave 32 m1n1 returns "CPPC" (0x43505043) at +0x38; older Wave 31 m1n1 returns 0 cleanly.
+  //
+  if ((El2CppcActiveOut != NULL) &&
+      (ASI_EL2_CPPC_MMIO_BASE >= Base) &&
+      ((ASI_EL2_CPPC_MMIO_BASE + ASI_EL2_CPPC_REG_MAGIC + sizeof (UINT32)) <= (Base + Size)))
+  {
+    CppcMagic         = MmioRead32 ((UINTN)(ASI_EL2_CPPC_MMIO_BASE + ASI_EL2_CPPC_REG_MAGIC));
+    *El2CppcActiveOut = (CppcMagic == ASI_EL2_CPPC_MAGIC_VAL);
+  }
+
+  //
+  // Dynamic optional-device ACPI bits live in [23:16] so existing --flags 0x7FF WinPE
   // boots remain 100% safe (Requested == 0) by default.
   //
   Requested = Flgl & ASI_ACPI_AWFL_ALL_OPTIN;
@@ -443,6 +503,19 @@ ReadEl2AwflFlags (
 
   if (((Requested & ASI_ACPI_AWFL_EXT_DP) != 0) && ((Flgl & (1U << 10)) != 0)) {
     Allowed |= ASI_ACPI_AWFL_EXT_DP;
+  }
+
+  //
+  // Wave 32 MED0 (bit 22 = HV_WIN_FLAG_MEDIA) & ANE0 (bit 23 = HV_WIN_FLAG_ANE):
+  // EL2 Stage-2 MMIO flag and ACPI AWFL opt-in share bits 22/23 directly, so requiring
+  // Flgl to carry the bit blocks NVRAM-only enablement unless EL2 also mapped Stage-2 MMIO.
+  //
+  if (((Requested & ASI_ACPI_AWFL_MEDIA) != 0) && ((Flgl & ASI_ACPI_AWFL_MEDIA) != 0)) {
+    Allowed |= ASI_ACPI_AWFL_MEDIA;
+  }
+
+  if (((Requested & ASI_ACPI_AWFL_ANE) != 0) && ((Flgl & ASI_ACPI_AWFL_ANE) != 0)) {
+    Allowed |= ASI_ACPI_AWFL_ANE;
   }
 
   //
@@ -651,6 +724,20 @@ ApplyDynamicFdtTopology (
         Topo->clusters[2].cluster_id = 2U;
         Topo->clusters[2].ncores     = 4U;
         Topo->clusters[2].mpidr_base = BaseMpidr + 8ULL;
+      } else if (CpuCount == 10U) {
+        UINT32  ECores10;
+
+        ECores10                     = (SocTarget == ASI_SOC_T8132) ? 6U : 4U;
+        Topo->nclusters              = 2U;
+        Topo->clusters[0]            = ETmpl;
+        Topo->clusters[0].cluster_id = 0U;
+        Topo->clusters[0].ncores     = ECores10;
+        Topo->clusters[0].mpidr_base = BaseMpidr + 0ULL;
+
+        Topo->clusters[1]            = PTmpl;
+        Topo->clusters[1].cluster_id = 1U;
+        Topo->clusters[1].ncores     = 10U - ECores10;
+        Topo->clusters[1].mpidr_base = BaseMpidr + (UINT64)ECores10;
       } else if (CpuCount == 8U) {
         Topo->nclusters              = 2U;
         Topo->clusters[0]            = ETmpl;
@@ -1112,8 +1199,14 @@ ReserveAgxDramRangeAsWb (
     }
 
     if (Gcd.GcdMemoryType == EfiGcdMemoryTypeNonExistent) {
+      //
+      // Use EfiGcdMemoryTypeReserved directly so 16 KiB-aligned Apple GPU
+      // carveouts above guest RAM (e.g. 0xBDE544000, 0xBFFF78000) are exported
+      // as EfiReservedMemoryType (WB) in GetMemoryMap() without hitting AArch64
+      // AllocatePages(EfiReservedMemoryType) 64 KiB runtime alignment checks.
+      //
       Status = gDS->AddMemorySpace (
-                      EfiGcdMemoryTypeSystemMemory,
+                      EfiGcdMemoryTypeReserved,
                       Cursor,
                       ChunkSize,
                       EFI_MEMORY_WB
@@ -1122,20 +1215,9 @@ ReserveAgxDramRangeAsWb (
         return Status;
       }
 
-      Addr   = Cursor;
-      Status = gBS->AllocatePages (
-                      AllocateAddress,
-                      EfiReservedMemoryType,
-                      EFI_SIZE_TO_PAGES (ChunkSize),
-                      &Addr
-                      );
-      if (EFI_ERROR (Status)) {
-        gDS->RemoveMemorySpace (Cursor, ChunkSize);
-        return Status;
-      }
-
       Status = gDS->SetMemorySpaceAttributes (Cursor, ChunkSize, EFI_MEMORY_WB);
       if (EFI_ERROR (Status)) {
+        gDS->RemoveMemorySpace (Cursor, ChunkSize);
         return Status;
       }
 
@@ -1143,13 +1225,18 @@ ReserveAgxDramRangeAsWb (
         (VOID)Cpu->SetMemoryAttributes (Cpu, Cursor, ChunkSize, EFI_MEMORY_WB | EFI_MEMORY_XP);
       }
     } else if (Gcd.GcdMemoryType == EfiGcdMemoryTypeSystemMemory) {
-      Addr   = Cursor;
-      Status = gBS->AllocatePages (
-                      AllocateAddress,
-                      EfiReservedMemoryType,
-                      EFI_SIZE_TO_PAGES (ChunkSize),
-                      &Addr
-                      );
+      UINT64  EnvStart;
+      UINT64  EnvEnd;
+
+      EnvStart = Cursor & ~((UINT64)SIZE_64KB - 1ULL);
+      EnvEnd   = ALIGN_VALUE (ChunkEnd, (UINT64)SIZE_64KB);
+      Addr     = EnvStart;
+      Status   = gBS->AllocatePages (
+                        AllocateAddress,
+                        EfiReservedMemoryType,
+                        EFI_SIZE_TO_PAGES (EnvEnd - EnvStart),
+                        &Addr
+                        );
       if (EFI_ERROR (Status)) {
         if (!IsRangeCoveredByReservedMemory (Cursor, ChunkSize)) {
           return Status;
@@ -1245,6 +1332,13 @@ AllocateAgbpBackingPool (
     DEnd         = DStart + DSize;
     ClampedStart = (DStart > GuestMemBase) ? DStart : GuestMemBase;
     ClampedEnd   = (DEnd < GuestMemEnd) ? DEnd : GuestMemEnd;
+    //
+    // Clamp inward to 64 KiB boundaries so the 64 KiB-aligned AArch64
+    // EfiReservedMemoryType envelope around SelectedBase (+0xC000 -> data_base
+    // 64 KiB-aligned) always fits strictly inside EfiConventionalMemory.
+    //
+    ClampedStart = ALIGN_VALUE (ClampedStart, (UINT64)SIZE_64KB);
+    ClampedEnd   = ClampedEnd & ~((UINT64)SIZE_64KB - 1ULL);
     if (ClampedEnd > ClampedStart) {
       ConvRanges[ConvCount].base   = ClampedStart;
       ConvRanges[ConvCount].length = ClampedEnd - ClampedStart;
@@ -1269,15 +1363,22 @@ AllocateAgbpBackingPool (
     return EFI_OUT_OF_RESOURCES;
   }
 
-  Addr   = SelectedBase;
-  Status = gBS->AllocatePages (
-                  AllocateAddress,
-                  EfiReservedMemoryType,
-                  EFI_SIZE_TO_PAGES (ASI_AGBP_V1_RESERVATION_SIZE),
-                  &Addr
-                  );
-  if (EFI_ERROR (Status)) {
-    return Status;
+  {
+    UINT64  EnvBase;
+    UINT64  EnvEnd;
+
+    EnvBase = SelectedBase & ~((UINT64)SIZE_64KB - 1ULL);
+    EnvEnd  = ALIGN_VALUE (SelectedBase + ASI_AGBP_V1_RESERVATION_SIZE, (UINT64)SIZE_64KB);
+    Addr    = EnvBase;
+    Status  = gBS->AllocatePages (
+                     AllocateAddress,
+                     EfiReservedMemoryType,
+                     EFI_SIZE_TO_PAGES (EnvEnd - EnvBase),
+                     &Addr
+                     );
+    if (EFI_ERROR (Status)) {
+      return Status;
+    }
   }
 
   *AgbpBaseOut = SelectedBase;
@@ -1579,7 +1680,7 @@ PrepareT8112AgxWddm (
   ArmDataSynchronizationBarrier ();
 
   //
-  // Build dynamic ACPI 6.5 SSDT ("T8112AGX") defining \_SB.AGX0 (_HID = "APG08112").
+  // Build dynamic ACPI 6.5 SSDT ("T8112AGX") defining \_SB.AGX0 (_HID = "APG28112").
   //
   ZeroMem (&SsdtCfg, sizeof (SsdtCfg));
   CopyMem (SsdtCfg.carveouts, InfoCopy.carveouts, sizeof (SsdtCfg.carveouts));
@@ -1728,6 +1829,8 @@ AsiWinAcpiDxeEntry (
   INT64                    Tpm2Len;
   BOOLEAN                  TpmPatched;
   BOOLEAN                  El2SensorPresent;
+  BOOLEAN                  El2CppcActive;
+  BOOLEAN                  CppcMasked;
   BOOLEAN                  VuartPl011Active;
   UINT32                   El2Scap;
   UINT32                   El2RawFlags;
@@ -1754,6 +1857,9 @@ AsiWinAcpiDxeEntry (
     case ASI_SOC_T8112:
       ProfileName = "t8112-8c";
       break;
+    case ASI_SOC_T8132:
+      ProfileName = "t8132-10c";
+      break;
     default:
       ProfileName = "qemu-m4max";
       break;
@@ -1770,17 +1876,36 @@ AsiWinAcpiDxeEntry (
   ApplyDynamicFdtTopology (FdtBase, BaseProfile, &Topo, SocTarget);
 
   //
-  // Probe EL2 Unified Sensor/Control page (0xF4008000) before emitting DBG2/SPCR/DSDT
-  // so live VUART0 tether state (SCAP bit 8 = SENR_CAP_VUART_PL011) controls PL011 DBG2 + SPCR,
-  // and FLGL/SCAP control dynamic DSDT AWFL optional-device _STA gates (including XHC0).
+  // Probe EL2 Unified Sensor/Control page (0xF4008000) and CPPC v3 page (0xF4009000) before
+  // emitting FADT/DBG2/SPCR/DSDT so live VUART0 tether state (SCAP bit 8 = SENR_CAP_VUART_PL011)
+  // controls PL011 DBG2 + SPCR, FLGL/SCAP control dynamic DSDT AWFL optional-device _STA gates
+  // (including XHC0, MED0, ANE0), and CPPC magic (0x43505043) gates \_SB._OSC CPPC capability.
   //
   El2SensorPresent = FALSE;
+  El2CppcActive    = FALSE;
   El2Scap          = 0;
   El2RawFlags      = 0;
-  AwflMask         = ReadEl2AwflFlags (&Topo, SocTarget, SystemTable, &El2SensorPresent, &El2Scap, &El2RawFlags);
+  AwflMask         = ReadEl2AwflFlags (
+                       &Topo,
+                       SocTarget,
+                       SystemTable,
+                       &El2SensorPresent,
+                       &El2Scap,
+                       &El2RawFlags,
+                       &El2CppcActive
+                       );
   VuartPl011Active = El2SensorPresent && ((El2Scap & SENR_CAP_VUART_PL011) != 0);
   if (VuartPl011Active) {
     asi_topology_set_vuart_pl011 (&Topo);
+  }
+
+  //
+  // Enable Modern Standby S0ix (FADT bit 21 LOW_POWER_S0_IDLE_CAPABLE) on real Apple Silicon SoCs
+  // and record live EL2 CPPC v3 status on Topo.
+  //
+  if (SocTarget != ASI_SOC_QEMU_VIRT) {
+    asi_topology_set_s0ix_enabled (&Topo, true);
+    asi_topology_set_cppc_enabled (&Topo, El2CppcActive ? true : false);
   }
 
   Buf = AllocateZeroPool (ASI_ACPI_BUF_SIZE);
@@ -1889,6 +2014,7 @@ AsiWinAcpiDxeEntry (
   DsdtSize    = 0;
   TpmPatched  = FALSE;
   AwflPatched = FALSE;
+  CppcMasked  = FALSE;
   Status      = GetSectionFromFv (&gAsiWinDsdtFileGuid, EFI_SECTION_RAW, 0, &Dsdt, &DsdtSize);
   if (EFI_ERROR (Status)) {
     AcpiPrintLine ("[ASIWIN-ACPI] ERROR: DSDT AML section not found in FV: %r\r\n", Status);
@@ -1901,9 +2027,16 @@ AsiWinAcpiDxeEntry (
       }
     }
 
+    if ((SocTarget != ASI_SOC_QEMU_VIRT) && !El2CppcActive) {
+      CppcMasked = PatchDsdtCppcDisable (Dsdt, DsdtSize);
+      if (!CppcMasked) {
+        AcpiPrintLine ("[ASIWIN-ACPI] WARNING: CPPF marker not found in DSDT AML\r\n");
+      }
+    }
+
     if (AwflMask != 0) {
       AwflPatched = PatchDsdtAwflFlags (Dsdt, DsdtSize, AwflMask);
-      if (!AwflPatched) {
+      if (!AwflPatched && (Topo.el2_sensor.present != 0)) {
         AcpiPrintLine ("[ASIWIN-ACPI] WARNING: AWFL marker not found in DSDT AML\r\n");
       }
     }
@@ -1933,7 +2066,7 @@ AsiWinAcpiDxeEntry (
       Failed = TRUE;
     } else {
       AcpiPrintLine (
-        "[ASIWIN-ACPI] AGX_WDDM (T8112/G14G cores=%u mask=0x%x): installed SSDT T8112AGX (%uB, _HID=APG08112, GSIV=%u, BootFB=%a 0x%lx+0x%lx), AGBP @ 0x%lx+0x%lx (crc=0x%08x)\r\n",
+        "[ASIWIN-ACPI] AGX_WDDM (T8112/G14G cores=%u mask=0x%x): installed SSDT T8112AGX (%uB, _HID=APG28112, GSIV=%u, BootFB=%a 0x%lx+0x%lx), AGBP @ 0x%lx+0x%lx (crc=0x%08x)\r\n",
         AgxWddm.ActiveCores,
         AgxWddm.HwCoreMask,
         (UINT32)AgxWddm.SsdtLen,
@@ -1965,7 +2098,7 @@ AsiWinAcpiDxeEntry (
 
   if (!Failed) {
     AcpiPrintLine (
-      "[ASIWIN-ACPI] Installed MADT, PPTT, GTDT, FADT, DSDT (MCFG=%ldB, DBG2=%ldB, SPCR=%ldB, TPM2=%ldB%a, AWFL=0x%08x%a el2=%u scap=0x%08x flgl=0x%08x) "
+      "[ASIWIN-ACPI] Installed MADT, PPTT, GTDT, FADT, DSDT (MCFG=%ldB, DBG2=%ldB, SPCR=%ldB, TPM2=%ldB%a, AWFL=0x%08x%a el2=%u scap=0x%08x flgl=0x%08x s0ix=%u cppc=%a) "
       "profile=%a cpus=%u clusters=%u L1/L2-PPTT=%ldB psci=%a gicd=0x%lx gicr=0x%lx\r\n",
       McfgLen,
       Dbg2Len,
@@ -1977,6 +2110,8 @@ AsiWinAcpiDxeEntry (
       El2SensorPresent ? 1U : 0U,
       El2Scap,
       El2RawFlags,
+      (Topo.enable_s0ix != 0) ? 1U : 0U,
+      El2CppcActive ? "el2" : (CppcMasked ? "masked" : "off"),
       ProfileName,
       TotalCpus,
       Topo.nclusters,

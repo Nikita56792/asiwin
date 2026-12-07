@@ -96,6 +96,11 @@ typedef struct {
 #define ASI_GIC_PLAT_GED0_SPI      716u /* EL2 Generic Event Device (ACPI0013) */
 #define ASI_GIC_PLAT_VUART0_SPI    717u /* EL2 Virtual ARM PL011 VUART0 (USB-C CDC-ACM bridge) */
 #define ASI_PLAT_VUART0_SPI        ASI_GIC_PLAT_VUART0_SPI
+#define ASI_GIC_PLAT_GFX_ASC_SPI   718u /* Reserved: T8112 GFX-ASC mailbox (AIC2 712 -> SPI 718) */
+#define ASI_GIC_PLAT_AVD0_SPI      719u /* T8112 MED0 AVD0 (remapped from MSI-colliding AIC2 667..673) */
+#define ASI_GIC_PLAT_AVE0_SPI      720u /* T8112 MED0 AVE0 (remapped from MSI-colliding AIC2 685..692) */
+#define ASI_GIC_PLAT_AJP0_SPI      721u /* T8112 MED0 AJP0/1 (JPEG0/1 + DARTs) */
+#define ASI_GIC_PLAT_ANE0_SPI      722u /* T8112 ANE0 (remapped from MSI-colliding AIC2 520) */
 #define ASI_GIC_PLAT_XHCI0_SPI     740u /* usb-drd0 (standalone cable-free ONLY): 740..743 */
 
 typedef struct ASI_PACKED {
@@ -420,11 +425,32 @@ typedef struct {
 #define ASI_EL2_FLGL_XHCI                  (1u << 1)   /* FLGL bit 1: HV_WIN_FLAG_XHCI Stage-2 enabled */
 #define ASI_EL2_FLGL_STANDALONE            (1u << 11)  /* FLGL bit 11: standalone cable-free boot (no Port 0 tether) */
 
+/* ---- EL2 ACPI 6.5 CPPC v3 Dynamic CPU Frequency Feedback Page (4 KiB @ 0xF4009000) ----
+ * Shares the 16 KiB Stage-2 trap page [0xF4008000, 0xF400C000) with SENR:
+ *   - [0xF4008000..0xF4008FFF]: Unified Sensor/Control page (SENR)
+ *   - [0xF4009000..0xF4009FFF]: Per-CPU CPPC v3 slots (0x40-byte stride, up to 64 CPUs)
+ * Register layout matches m1n1 hv_win_cppc.h byte-for-byte. */
+#define ASI_EL2_CPPC_MMIO_BASE             0x00000000F4009000ULL
+#define ASI_EL2_CPPC_MMIO_SIZE             0x0000000000001000ULL
+#define ASI_EL2_CPPC_CPU_STRIDE            0x40u       /* 64 bytes/CPU */
+#define ASI_EL2_CPPC_REG_DESIRED_PERF      0x00u       /* 32-bit RW: DesiredPerformanceRegister (MHz) */
+#define ASI_EL2_CPPC_REG_CURRENT_PERF      0x04u       /* 32-bit RO: live hardware cluster MHz */
+#define ASI_EL2_CPPC_REG_REF_COUNTER       0x08u       /* 64-bit RO: ReferencePerformanceCounterRegister */
+#define ASI_EL2_CPPC_REG_DELIV_COUNTER     0x10u       /* 64-bit RO: DeliveredPerformanceCounterRegister */
+#define ASI_EL2_CPPC_REG_MIN_PERF          0x28u       /* 32-bit RW: MinimumPerformanceRegister */
+#define ASI_EL2_CPPC_REG_MAX_PERF          0x2Cu       /* 32-bit RW: MaximumPerformanceRegister */
+#define ASI_EL2_CPPC_REG_ENABLE            0x30u       /* 32-bit RW: CPPCEnableRegister */
+#define ASI_EL2_CPPC_REG_PERF_LIMITED      0x34u       /* 32-bit RO: PerformanceLimitedRegister */
+#define ASI_EL2_CPPC_REG_MAGIC             0x38u       /* 32-bit RO: "CPPC" (0x43505043) */
+#define ASI_EL2_CPPC_MAGIC_VAL             0x43505043u /* "CPPC" */
+#define ASI_EL2_CPPC_FLAG_ENABLED          0x43505031u /* "CPP1": patchable DSDT CPPF DWord (CPPC active) */
+#define ASI_EL2_CPPC_FLAG_DISABLED         0x43505030u /* "CPP0": patchable DSDT CPPF DWord (CPPC masked on legacy m1n1) */
+
 /* Dynamic DSDT optional-device _STA gating via patchable DWord Name (AWFL, 0xA5000000).
  * Upper byte 0xA5 guarantees a fixed 10-byte AML DWord encoding (0x08 "AWFL" 0x0C <u32>)
  * so AsiWinAcpiDxe can patch AWFL in-place from EL2 FLGL (+0x40) or UEFI NVRAM.
- * Uses high bits [21:16] so existing --flags 0x7FF WinPE boots remain 100% safe by
- * default (AWFL & 0x003F0000 == 0 -> optional devices stay _STA = 0x00).
+ * Uses high bits [23:16] so existing --flags 0x7FF WinPE boots remain 100% safe by
+ * default (AWFL & 0x00FF0000 == 0 -> optional devices stay _STA = 0x00).
  * ATC0 (USB-C Port 0 debug tether) is NEVER gated on AWFL (permanently 0x00).
  * XHC0 (USB-C Port 0 xHCI) is gated on AWFL bit 21 and hard-locked OFF whenever
  * VUART/tether is active (SENR_CAP_VUART_PL011) or EL2 standalone is absent.
@@ -436,9 +462,12 @@ typedef struct {
 #define ASI_ACPI_AWFL_CAMERA       (1u << 19) /* 0x00080000: CAM0 */
 #define ASI_ACPI_AWFL_EXT_DP       (1u << 20) /* 0x00100000: ATC1 (Port 1 ONLY) */
 #define ASI_ACPI_AWFL_XHC0         (1u << 21) /* 0x00200000: XHC0 (Port 0, standalone cable-free ONLY) */
+#define ASI_ACPI_AWFL_MEDIA        (1u << 22) /* 0x00400000: MED0 (AVD0/AVE0/AJP0/1 hardware media, opt-in) */
+#define ASI_ACPI_AWFL_ANE          (1u << 23) /* 0x00800000: ANE0 (Apple Neural Engine, opt-in) */
 #define ASI_ACPI_AWFL_ALL_OPTIN    (ASI_ACPI_AWFL_AGX | ASI_ACPI_AWFL_POWER | \
                                     ASI_ACPI_AWFL_AUDIO | ASI_ACPI_AWFL_CAMERA | \
-                                    ASI_ACPI_AWFL_EXT_DP | ASI_ACPI_AWFL_XHC0)
+                                    ASI_ACPI_AWFL_EXT_DP | ASI_ACPI_AWFL_XHC0 | \
+                                    ASI_ACPI_AWFL_MEDIA | ASI_ACPI_AWFL_ANE)
 
 typedef struct {
     uint8_t  present; /* 1 = emit SENR OpRegion, AWFL, TZ00, LID0, GED0 in DSDT */
@@ -455,13 +484,23 @@ typedef struct {
 } asi_cache_desc;
 
 typedef struct {
-    uint32_t       cluster_id;
-    uint8_t        efficiency; /* 0 = E-core, 1 = P-core */
-    uint32_t       ncores;
-    uint64_t       mpidr_base; /* Core i receives mpidr_base + i */
-    asi_cache_desc l1i;
-    asi_cache_desc l1d;
-    asi_cache_desc l2;
+    uint32_t highest_perf;          /* MHz-aligned HighestPerformance (e.g. 2424 E / 3492 P on T8112) */
+    uint32_t nominal_perf;          /* MHz-aligned NominalPerformance (matches m1n1 ref_counter rate) */
+    uint32_t lowest_nonlinear_perf; /* MHz-aligned LowestNonlinearPerformance */
+    uint32_t lowest_perf;           /* MHz-aligned LowestPerformance */
+    uint32_t nominal_freq_mhz;      /* NominalFrequency (MHz) */
+    uint32_t lowest_freq_mhz;       /* LowestFrequency (MHz) */
+} asi_cppc_cluster_desc;
+
+typedef struct {
+    uint32_t              cluster_id;
+    uint8_t               efficiency; /* 0 = E-core, 1 = P-core */
+    uint32_t              ncores;
+    uint64_t              mpidr_base; /* Core i receives mpidr_base + i */
+    asi_cache_desc        l1i;
+    asi_cache_desc        l1d;
+    asi_cache_desc        l2;
+    asi_cppc_cluster_desc cppc;
 } asi_cluster_desc;
 
 typedef struct {
@@ -518,12 +557,38 @@ typedef struct {
     uint64_t    mmio5_size;
     uint64_t    mmio6_base;
     uint64_t    mmio6_size;
+    uint64_t    mmio7_base;
+    uint64_t    mmio7_size;
     uint32_t    irq;       /* Primary GSIV (0 = no interrupt) */
     uint32_t    irq2;      /* Optional secondary GSIV (0 = none) */
     uint32_t    awfl_mask; /* Optional ASI_ACPI_AWFL_* bit for dynamic _STA gating when enabled==0 */
     uint8_t     cca;       /* 1 = DMA coherent */
     uint8_t     enabled;   /* 1 -> _STA returns 0x0F; 0 -> dynamic AWFL gate or 0x00 */
 } asi_device_stub;
+
+/* Multi-BAR / multi-IRQ opt-in hardware accelerator node (e.g. MED0, ANE0) */
+#define ASI_ACPI_MAX_ACCEL_BARS 12u
+#define ASI_ACPI_MAX_ACCEL_IRQS 4u
+
+typedef struct {
+    uint64_t base;
+    uint64_t size;
+} asi_mmio_region;
+
+typedef struct {
+    uint8_t         present;   /* 1 = emit device node in DSDT */
+    uint8_t         enabled;   /* 1 -> _STA returns 0x0F; 0 -> dynamic AWFL gate or 0x00 */
+    uint8_t         cca;       /* 1 = DMA coherent */
+    const char     *name;      /* 4-char ASL NameSeg, e.g. "MED0", "ANE0" */
+    const char     *hid;       /* 7/8-char ACPI _HID, e.g. "APM08112", "APN08112" */
+    const char     *cid;       /* Optional ACPI _CID, e.g. "APPL000E", "APPL8900" */
+    uint32_t        uid;
+    uint32_t        awfl_mask; /* ASI_ACPI_AWFL_MEDIA or ASI_ACPI_AWFL_ANE */
+    uint32_t        nbars;
+    asi_mmio_region bars[ASI_ACPI_MAX_ACCEL_BARS];
+    uint32_t        nirqs;
+    uint32_t        irqs[ASI_ACPI_MAX_ACCEL_IRQS];
+} asi_accel_desc;
 
 typedef struct {
     const char      *name;            /* CLI profile name, e.g. "t6041-16c" */
@@ -561,8 +626,15 @@ typedef struct {
     asi_tpm_desc        tpm;
     /* EL2 Unified Sensor/Control page @ 0xF4008000 (SENR OpRegion, TZ00, LID0, GED0, AWFL) */
     asi_el2_sensor_desc el2_sensor;
+    /* Opt-in Hardware Media Engine (MED0: AVD0/AVE0/AJP0/1 + DARTs, gated on ASI_ACPI_AWFL_MEDIA) */
+    asi_accel_desc      media;
+    /* Opt-in Apple Neural Engine (ANE0: ane + dart-ane, gated on ASI_ACPI_AWFL_ANE) */
+    asi_accel_desc      ane;
     /* Modern Standby S0ix (FADT LOW_POWER_S0_IDLE_CAPABLE bit 21 + CPU _LPI states) */
     bool                enable_s0ix;
+    /* ACPI 6.5 CPPC v3 (_CPC on CPU0..N + \_SB._OSC negotiation + EL2 0xF4009000 page) */
+    bool                enable_cppc;
+    uint64_t            cppc_base; /* Default ASI_EL2_CPPC_MMIO_BASE (0xF4009000) */
 } asi_soc_topology;
 
 /* ---- Core Utility API ---- */
@@ -598,6 +670,9 @@ void asi_topology_set_device_enabled(asi_soc_topology *topo, const char *name, b
 
 /* Enable or disable ACPI Modern Standby S0ix (FADT bit 21 + CPU _LPI idle states). */
 void asi_topology_set_s0ix_enabled(asi_soc_topology *topo, bool enabled);
+
+/* Enable or disable ACPI 6.5 CPPC v3 (_CPC on CPUs + \_SB._OSC negotiation). */
+void asi_topology_set_cppc_enabled(asi_soc_topology *topo, bool enabled);
 
 /* Retarget topology UART (DBG2 / SPCR) to EL2 virtual ARM PL011 @ 0xF400C000 (SPI 717). */
 void asi_topology_set_vuart_pl011(asi_soc_topology *topo);

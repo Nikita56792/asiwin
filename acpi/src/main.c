@@ -19,11 +19,12 @@ static void usage(const char *prog)
             "Usage:\n"
             "  %s list\n"
             "  %s emit -p <profile> -d <out_dir> [--psci smc|hvc] [--timers arm|ntasp]"
-            " [--enable-tpm] [--enable-cam] [--enable-s0ix] [--enable-dp-altmode]"
-            " [--enable-atc0-unsafe] [--enable-vuart]\n"
+            " [--enable-tpm] [--enable-cam] [--enable-media] [--enable-ane] [--enable-s0ix]"
+            " [--enable-cppc] [--enable-dp-altmode] [--enable-atc0-unsafe] [--enable-vuart]\n"
             "  %s <madt|pptt|gtdt|fadt|mcfg|dbg2|spcr|tpm2|dsdt> -p <profile> -o <file>"
             " [--psci smc|hvc] [--timers arm|ntasp] [--enable-tpm] [--enable-cam]"
-            " [--enable-s0ix] [--enable-dp-altmode] [--enable-atc0-unsafe] [--enable-vuart]\n",
+            " [--enable-media] [--enable-ane] [--enable-s0ix] [--enable-cppc]"
+            " [--enable-dp-altmode] [--enable-atc0-unsafe] [--enable-vuart]\n",
             prog, prog, prog);
 }
 
@@ -44,7 +45,7 @@ static int write_file_bytes(const char *path, const void *data, size_t len)
 static int emit_one(const char *table, const asi_soc_topology *topo, const char *out_path)
 {
     static uint8_t bin_buf[16384];
-    static char    asl_buf[131072];
+    static char    asl_buf[262144];
     int64_t n = ASI_ACPI_E_INVAL;
 
     if (strcmp(table, "dsdt") == 0) {
@@ -127,7 +128,10 @@ int main(int argc, char **argv)
     const char *tmr_arg    = NULL;
     bool        enable_tpm         = false;
     bool        enable_cam         = false;
+    bool        enable_media       = false;
+    bool        enable_ane         = false;
     bool        enable_s0ix        = false;
+    bool        enable_cppc        = false;
     bool        enable_dp_altmode  = false;
     bool        enable_atc0_unsafe = false;
     bool        enable_vuart       = false;
@@ -147,8 +151,14 @@ int main(int argc, char **argv)
             enable_tpm = true;
         } else if (strcmp(argv[i], "--enable-cam") == 0) {
             enable_cam = true;
+        } else if (strcmp(argv[i], "--enable-media") == 0) {
+            enable_media = true;
+        } else if (strcmp(argv[i], "--enable-ane") == 0) {
+            enable_ane = true;
         } else if (strcmp(argv[i], "--enable-s0ix") == 0) {
             enable_s0ix = true;
+        } else if (strcmp(argv[i], "--enable-cppc") == 0) {
+            enable_cppc = true;
         } else if (strcmp(argv[i], "--enable-dp-altmode") == 0) {
             enable_dp_altmode = true;
         } else if (strcmp(argv[i], "--enable-atc0-unsafe") == 0) {
@@ -197,8 +207,14 @@ int main(int argc, char **argv)
         asi_topology_set_tpm_enabled(&topo, true);
     if (enable_cam)
         asi_topology_set_device_enabled(&topo, "CAM0", true);
+    if (enable_media)
+        asi_topology_set_device_enabled(&topo, "MED0", true);
+    if (enable_ane)
+        asi_topology_set_device_enabled(&topo, "ANE0", true);
     if (enable_s0ix)
         asi_topology_set_s0ix_enabled(&topo, true);
+    if (enable_cppc)
+        asi_topology_set_cppc_enabled(&topo, true);
     if (enable_dp_altmode) {
         /* Defense-in-depth: Port 0 (ATC0) is the USB-C debug tether and stays disabled
          * (_STA = 0x00) by default; only enable Port 1 (ATC1) unless --enable-atc0-unsafe

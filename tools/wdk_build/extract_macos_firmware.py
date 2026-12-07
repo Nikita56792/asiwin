@@ -10,7 +10,7 @@ NVRAM (`.txt`), BT patchram/PTB blobs, and optional Apple ISP Camera & AGX GPU f
 calibration metadata strictly into:
     `/Volumes/w11-dev/images/firmware-pack/`
 
-NEVER writes Apple binaries into the git repository (`/Users/nikitasyzdykov/Desktop/w11/`).
+NEVER writes Apple binaries into the git repository.
 Produces `/Volumes/w11-dev/images/firmware-pack/firmware_manifest.json` with SHA-256
 hashes, `<FW-TAG>`/FWID verification against the active macOS Wi-Fi firmware, graceful
 `not_present_on_host` records when macOS SIP/Preboot sealing hides raw ISP/AGX blobs, and
@@ -32,7 +32,7 @@ import sys
 from pathlib import Path
 from typing import Any
 
-W11_ROOT = Path(os.environ.get("W11_ROOT", "/Users/nikitasyzdykov/Desktop/w11")).resolve()
+W11_ROOT = Path(os.environ.get("W11_ROOT") or Path(__file__).resolve().parent.parent.parent).resolve()
 W11_DEV = Path(os.environ.get("W11_DEV", "/Volumes/w11-dev")).resolve()
 DEFAULT_OUT_DIR = W11_DEV / "images" / "firmware-pack"
 

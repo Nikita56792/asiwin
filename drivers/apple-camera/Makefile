@@ -6,7 +6,8 @@ TEST_DIR := tests
 
 CORE_SRCS := \
 	$(CORE_DIR)/apple_isp_core.c \
-	$(CORE_DIR)/apple_isp_fw.c
+	$(CORE_DIR)/apple_isp_fw.c \
+	$(CORE_DIR)/apple_isp_cisp.c
 
 HOST_CFLAGS := -std=c11 -Wall -Wextra -Werror -Wpedantic -Wshadow -Wsign-conversion \
                -O1 -g -fsanitize=address,undefined -I$(CORE_DIR)

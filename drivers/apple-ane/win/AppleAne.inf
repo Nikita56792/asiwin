@@ -1,0 +1,110 @@
+;
+; AppleAne.inf - Multi-SoC Apple Neural Engine (NPU) KMDF 1.33 Driver (1.0.0.1)
+;
+; Owns the Apple Neural Engine (ANE0 / H13 / H14 / H16) & DART-ANE IOMMU on
+; Windows 11 ARM64 under the official Windows NPU ComputeAccelerator setup class.
+;
+; Safe Phase-1 Operation:
+;   - Eliminates Problem=28 on legacy `ACPI\APPL8900` nodes by entering safe
+;     `STUB_ACPI` mode (0 MMIO reads/writes, 0 foreign IRQ hooks, Problem=0,
+;     exposing `\\.\AppleAne` telemetry).
+;   - When Wave 32 EL2 (`HV_WIN_FLAG_ANE` + `dapf_init("/arm-io/dart-ane", 3)` +
+;     SPI 722) and ACPI `ANE0` (`ACPI\APN08112` / `ACPI\APPL000F`) BARs are active,
+;     brings up DART-T8110 2-level 16 KiB IOMMU + H14 TQ ring with D0<->D3 0 mW
+;     idle power gating.
+;
+; Supported ACPI Hardware IDs:
+;   - ACPI\APPL8900 : Legacy Apple platform stub / transition HID (safe 0-MMIO STUB_ACPI)
+;   - ACPI\APPL000F : Generic Apple Silicon Neural Engine (NPU)
+;   - ACPI\APN08103 : Apple M1 (T8103) H13 16-core Neural Engine (11.0 TOPS)
+;   - ACPI\APN08112 : Apple M2 (T8112, Mac14,2) H14 16-core Neural Engine (15.8 TOPS)
+;   - ACPI\APN06020 : Apple M2 Pro (T6020) H14 16-core Neural Engine (15.8 TOPS)
+;   - ACPI\APN06021 : Apple M2 Max (T6021) H14 16-core Neural Engine (15.8 TOPS)
+;   - ACPI\APN08132 : Apple M4 (T8132) H16 16-core Neural Engine (38.0 TOPS)
+;   - ACPI\APN06041 : Apple M4 Max (T6041, Mac16,5) H16 16-core Neural Engine (38.0 TOPS)
+;
+
+[Version]
+Signature="$WINDOWS NT$"
+Class=ComputeAccelerator
+ClassGuid={f01a9d53-3ff6-48d2-9f97-c8a7004be10c}
+Provider=%ProviderName%
+DriverVer=12/07/2026,1.0.0.1
+CatalogFile=AppleAne.cat
+PnpLockdown=1
+
+[DestinationDirs]
+DefaultDestDir = 13
+
+[Manufacturer]
+%ProviderName%=AppleAneModels,NTarm64.10.0...22000
+
+[AppleAneModels.NTarm64.10.0...22000]
+%AppleAneLegacy.DeviceDesc%=AppleAne_Install,ACPI\APPL8900
+%AppleAneGeneric.DeviceDesc%=AppleAne_Install,ACPI\APPL000F
+%AppleAneT8103.DeviceDesc%=AppleAne_Install,ACPI\APN08103
+%AppleAneT8112.DeviceDesc%=AppleAne_Install,ACPI\APN08112
+%AppleAneT6020.DeviceDesc%=AppleAne_Install,ACPI\APN06020
+%AppleAneT6021.DeviceDesc%=AppleAne_Install,ACPI\APN06021
+%AppleAneT8132.DeviceDesc%=AppleAne_Install,ACPI\APN08132
+%AppleAneT6041.DeviceDesc%=AppleAne_Install,ACPI\APN06041
+
+[AppleAne_Install.NT]
+CopyFiles=AppleAne_CopyFiles
+
+[AppleAne_CopyFiles]
+AppleAne.sys
+
+[AppleAne_Install.NT.HW]
+AddReg=AppleAne_Hw_AddReg
+
+[AppleAne_Hw_AddReg]
+; Opt-in Wave 32 EL2 hardware bring-up gates (default 0 = SError-safe STUB/HW_GATED)
+HKR,,El2AneGateEnabled,0x00010001,0
+HKR,,AllowPmgrPowerOn,0x00010001,0
+
+[AppleAne_Install.NT.Services]
+AddService=AppleAne,0x00000002,AppleAne_Service
+
+[AppleAne_Service]
+DisplayName=%AppleAne.ServiceDesc%
+ServiceType=1
+StartType=3
+ErrorControl=1
+ServiceBinary=%13%\AppleAne.sys
+
+[AppleAne_Install.NT.Wdf]
+KmdfService=AppleAne,AppleAne_Wdf
+
+[AppleAne_Wdf]
+KmdfLibraryVersion=1.33
+
+[AppleAne_Install.NT.Interfaces]
+AddInterface=%GUID_DEVINTERFACE_APPLE_ANE%,,AppleAne_Interface
+
+[AppleAne_Interface]
+AddReg=AppleAne_Interface_AddReg
+
+[AppleAne_Interface_AddReg]
+HKR,,FriendlyName,,%AppleAne.FriendlyName%
+
+[SourceDisksFiles]
+AppleAne.sys=1
+
+[SourceDisksNames]
+1=%DiskName%,,,
+
+[Strings]
+ProviderName="Apple Silicon Windows 11 Project"
+DiskName="Apple Neural Engine (NPU) Driver"
+GUID_DEVINTERFACE_APPLE_ANE="{A4E1D220-6B47-4E91-9C2F-811241414E45}"
+AppleAne.FriendlyName="Apple Neural Engine (NPU Compute Accelerator)"
+AppleAneLegacy.DeviceDesc="Apple Neural Engine (Phase-1 ACPI Stub / NPU)"
+AppleAneGeneric.DeviceDesc="Apple Silicon Neural Engine (NPU)"
+AppleAneT8103.DeviceDesc="Apple M1 Neural Engine (T8103 H13 16-Core, 11.0 TOPS)"
+AppleAneT8112.DeviceDesc="Apple M2 Neural Engine (T8112 H14 16-Core, 15.8 TOPS)"
+AppleAneT6020.DeviceDesc="Apple M2 Pro Neural Engine (T6020 H14 16-Core, 15.8 TOPS)"
+AppleAneT6021.DeviceDesc="Apple M2 Max Neural Engine (T6021 H14 16-Core, 15.8 TOPS)"
+AppleAneT8132.DeviceDesc="Apple M4 Neural Engine (T8132 H16 16-Core, 38.0 TOPS)"
+AppleAneT6041.DeviceDesc="Apple M4 Max Neural Engine (T6041 H16 16-Core, 38.0 TOPS)"
+AppleAne.ServiceDesc="Apple Neural Engine (ANE / DART-T8110 NPU) KMDF Driver"

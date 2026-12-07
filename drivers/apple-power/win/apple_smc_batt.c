@@ -23,6 +23,28 @@ DEFINE_GUID(GUID_DEVINTERFACE_APPLE_POWER_SMC,
             0x7a4e9c21, 0xb804, 0x4f62,
             0x9d, 0x1a, 0x5e, 0x3c, 0x20, 0x26, 0xa0, 0x07);
 
+/*
+ * Explicit local GUID definitions for PoRegisterPowerSettingCallback so we
+ * never depend on wdmguid.lib or SDK-version-gated ntpoapi.h declarations:
+ *   - GUID_LOW_POWER_EPOCH:          {E1233993-E566-4F43-9EF8-FCC730DFF69B}
+ *   - GUID_CONSOLE_DISPLAY_STATE:    {6FE69556-704A-47A0-8F24-C28D936FDA47}
+ *   - GUID_LIDSWITCH_STATE_CHANGE:   {BA3E0F4D-B817-4094-A2D1-D56379E6A0F3}
+ */
+static const GUID APPLE_GUID_LOW_POWER_EPOCH = {
+    0xe1233993u, 0xe566u, 0x4f43u,
+    { 0x9eu, 0xf8u, 0xfcu, 0xc7u, 0x30u, 0xdfu, 0xf6u, 0x9bu }
+};
+
+static const GUID APPLE_GUID_CONSOLE_DISPLAY_STATE = {
+    0x6fe69556u, 0x704au, 0x47a0u,
+    { 0x8fu, 0x24u, 0xc2u, 0x8du, 0x93u, 0x6fu, 0xdau, 0x47u }
+};
+
+static const GUID APPLE_GUID_LIDSWITCH_STATE_CHANGE = {
+    0xba3e0f4du, 0xb817u, 0x4094u,
+    { 0xa2u, 0xd1u, 0xd5u, 0x63u, 0x79u, 0xe6u, 0xa0u, 0xf3u }
+};
+
 /* Apple ASC v4/v6 Mailbox register offsets relative to MailboxBase */
 #define APPLE_ASC_MBOX_A2I_CTRL     0x110u
 #define APPLE_ASC_MBOX_I2A_CTRL     0x114u
@@ -38,9 +60,12 @@ DEFINE_GUID(GUID_DEVINTERFACE_APPLE_POWER_SMC,
 #define APPLE_SMC_SEND_FAST_POLLS   10u   /*   10 * 10 us = 100 us fast spin, then yield */
 #define APPLE_SMC_SEND_MAX_YIELDS   25u   /*   25 *  1 ms =  25 ms max total */
 #define APPLE_SMC_RECV_FAST_POLLS   8u    /*    8 * 10 us =  80 us fast spin, then event wait */
-#define APPLE_SMC_RECV_WAIT_100NS   (-10000LL) /* 1 ms relative event/sleep timeout */
-#define APPLE_SMC_THERMAL_PERIOD_MS 1000u
-#define APPLE_SMC_DEFAULT_SRAM_SIZE 0x4000u
+#define APPLE_SMC_RECV_WAIT_100NS           (-10000LL) /* 1 ms relative event/sleep timeout */
+#define APPLE_SMC_PWRBTN_POLL_PERIOD_MS     250u       /* 250 ms live bHLD edge poll cadence */
+#define APPLE_SMC_SUBTICKS_PER_SEC          4u         /* 4 * 250 ms = 1000 ms thermal/battery tick */
+#define APPLE_SMC_THERMAL_PERIOD_MS         1000u
+#define APPLE_SMC_STANDBY_THERMAL_PERIOD_MS 10000u     /* 10 s low-wakeup cadence during DRIPS */
+#define APPLE_SMC_DEFAULT_SRAM_SIZE        0x4000u
 #define APPLE_EL2_BL_MMIO_PA        0xF4008000ULL
 #define APPLE_EL2_BL_MMIO_SIZE      0x1000u
 #define APPLE_EL2_BL_OFF_DISPLAY    0x00u
@@ -115,6 +140,18 @@ typedef struct _APPLE_SMC_BATT_CONTEXT {
     uint32_t                 LastAlsLux;
     BOOLEAN                  AlsValid;
     BOOLEAN                  AutoBacklightEnabled;
+    apple_kbd_auto_bl_t      KbdAutoBl;
+    uint32_t                 LastWrittenKbdBl;
+
+    /* Touch ID mechanical power button (0x720106xx + bHLD -> EL2 OP 5 PWRB) */
+    apple_smc_pwrbtn_t       PwrBtn;
+    volatile LONG            PendingTouchIdPress;
+    volatile LONG            PendingTouchIdRelease;
+    volatile LONG            LastAsyncTouchIdState;
+    ULONG                    PollSubtick;
+
+    /* Battery 80% Charge Limit (CH0C) & MagSafe 3 LED (ACLC) */
+    apple_charge_limit_t     ChargeLimit;
 
     /* Windows Battery Miniclass state */
     PVOID                    BattClassHandle;
@@ -124,9 +161,256 @@ typedef struct _APPLE_SMC_BATT_CONTEXT {
     BOOLEAN                  BattCacheValid;
     BOOLEAN                  ThermCacheValid;
     volatile LONG            PendingBattNotify;
+
+    /* Modern Standby (S0ix / DRIPS) & Lid-Closed Sleep Engine */
+    apple_sleep_engine_t     SleepEngine;
+    PVOID                    PowerCbLowPowerEpoch;
+    PVOID                    PowerCbDisplayState;
+    PVOID                    PowerCbLidSwitch;
+    WDFWORKITEM              SleepEpochWorkItem;
+    volatile LONG            PendingLowPowerEpoch; /* -1=none, 0=exit, 1=enter */
+    volatile LONG            PendingLidNoteCode;   /* 0=none, else 0x7201xxxx */
+    BOOLEAN                  SleepRegPublished;
+    uint32_t                 LastRegSleepState;
+    uint32_t                 LastRegDripsCount;
+    uint32_t                 LastRegLidCloseCount;
+    uint32_t                 LastRegWakeReason;
+    uint32_t                 LastRegAvgMw;
+    uint32_t                 LastRegEl2Caps;
 } APPLE_SMC_BATT_CONTEXT, *PAPPLE_SMC_BATT_CONTEXT;
 
 WDF_DECLARE_CONTEXT_TYPE_WITH_NAME(APPLE_SMC_BATT_CONTEXT, AppleSmcGetContext)
+
+static PAPPLE_SMC_BATT_CONTEXT g_ActiveSmcCtx = NULL;
+
+static uint64_t
+AppleSmcNowMs(void)
+{
+    return (uint64_t)(KeQueryInterruptTime() / 10000ULL);
+}
+
+static VOID
+AppleSmcBuildBattSampleLocked(
+    _In_  const APPLE_SMC_BATT_CONTEXT *Dev,
+    _Out_ apple_sleep_batt_sample_t    *OutSample
+)
+{
+    RtlZeroMemory(OutSample, sizeof(*OutSample));
+    if (Dev == NULL || !Dev->BattCacheValid) {
+        return;
+    }
+    OutSample->remaining_mah = Dev->LastBatt.remaining_mah;
+    OutSample->remaining_mwh = Dev->LastBatt.capacity_mwh;
+    OutSample->voltage_mv    = Dev->LastBatt.voltage_mv;
+    OutSample->current_ma    = Dev->LastBatt.current_ma;
+    OutSample->rate_mw       = Dev->LastBatt.rate_mw;
+    OutSample->ac_online     = Dev->LastBatt.ac_online;
+    OutSample->valid         = true;
+}
+
+static VOID
+AppleSmcPublishSleepRegistry(
+    _Inout_ PAPPLE_SMC_BATT_CONTEXT        Dev,
+    _In_    const apple_sleep_telemetry_t *Telem
+)
+{
+    if (Dev == NULL || Telem == NULL || Dev->Device == NULL ||
+        KeGetCurrentIrql() != PASSIVE_LEVEL) {
+        return;
+    }
+    if (Dev->SleepRegPublished &&
+        Dev->LastRegSleepState    == Telem->state &&
+        Dev->LastRegDripsCount    == Telem->drips_enter_count &&
+        Dev->LastRegLidCloseCount == Telem->lid_close_count &&
+        Dev->LastRegWakeReason    == Telem->last_wake_reason &&
+        Dev->LastRegAvgMw         == Telem->standby_avg_mw &&
+        Dev->LastRegEl2Caps       == Telem->el2_caps) {
+        return;
+    }
+
+    WDFKEY hKey = NULL;
+    NTSTATUS st = WdfDeviceOpenRegistryKey(Dev->Device,
+                                           PLUGPLAY_REGKEY_DEVICE,
+                                           KEY_SET_VALUE,
+                                           WDF_NO_OBJECT_ATTRIBUTES,
+                                           &hKey);
+    if (!NT_SUCCESS(st) || hKey == NULL) {
+        return;
+    }
+
+    UNICODE_STRING name;
+    RtlInitUnicodeString(&name, L"SleepState");
+    (void)WdfRegistryAssignULong(hKey, &name, (ULONG)Telem->state);
+
+    RtlInitUnicodeString(&name, L"SleepDripsCount");
+    (void)WdfRegistryAssignULong(hKey, &name, (ULONG)Telem->drips_enter_count);
+
+    RtlInitUnicodeString(&name, L"SleepLidCloseCount");
+    (void)WdfRegistryAssignULong(hKey, &name, (ULONG)Telem->lid_close_count);
+
+    RtlInitUnicodeString(&name, L"SleepLastWakeReason");
+    (void)WdfRegistryAssignULong(hKey, &name, (ULONG)Telem->last_wake_reason);
+
+    RtlInitUnicodeString(&name, L"SleepLastAvgMw");
+    (void)WdfRegistryAssignULong(hKey, &name, (ULONG)Telem->standby_avg_mw);
+
+    RtlInitUnicodeString(&name, L"SleepEl2Caps");
+    (void)WdfRegistryAssignULong(hKey, &name, (ULONG)Telem->el2_caps);
+
+    WdfRegistryClose(hKey);
+
+    Dev->SleepRegPublished    = TRUE;
+    Dev->LastRegSleepState    = Telem->state;
+    Dev->LastRegDripsCount    = Telem->drips_enter_count;
+    Dev->LastRegLidCloseCount = Telem->lid_close_count;
+    Dev->LastRegWakeReason    = Telem->last_wake_reason;
+    Dev->LastRegAvgMw         = Telem->standby_avg_mw;
+    Dev->LastRegEl2Caps       = Telem->el2_caps;
+}
+
+static BOOLEAN
+AppleSmcQueryRegDword(
+    _In_  PAPPLE_SMC_BATT_CONTEXT Dev,
+    _In_  PCWSTR                  ValueName,
+    _Out_ PULONG                  OutValue
+)
+{
+    if (OutValue != NULL) {
+        *OutValue = 0u;
+    }
+    if (Dev == NULL || Dev->Device == NULL || ValueName == NULL || OutValue == NULL ||
+        KeGetCurrentIrql() != PASSIVE_LEVEL) {
+        return FALSE;
+    }
+
+    UNICODE_STRING name;
+    RtlInitUnicodeString(&name, ValueName);
+
+    WDFKEY hKey = NULL;
+    NTSTATUS st = WdfDeviceOpenRegistryKey(Dev->Device,
+                                           PLUGPLAY_REGKEY_DEVICE,
+                                           KEY_READ,
+                                           WDF_NO_OBJECT_ATTRIBUTES,
+                                           &hKey);
+    if (NT_SUCCESS(st) && hKey != NULL) {
+        ULONG val = 0u;
+        st = WdfRegistryQueryULong(hKey, &name, &val);
+        WdfRegistryClose(hKey);
+        if (NT_SUCCESS(st)) {
+            *OutValue = val;
+            return TRUE;
+        }
+    }
+
+    WDFDRIVER driver = WdfDeviceGetDriver(Dev->Device);
+    if (driver != NULL) {
+        hKey = NULL;
+        st = WdfDriverOpenParametersRegistryKey(driver,
+                                                KEY_READ,
+                                                WDF_NO_OBJECT_ATTRIBUTES,
+                                                &hKey);
+        if (NT_SUCCESS(st) && hKey != NULL) {
+            ULONG val = 0u;
+            st = WdfRegistryQueryULong(hKey, &name, &val);
+            WdfRegistryClose(hKey);
+            if (NT_SUCCESS(st)) {
+                *OutValue = val;
+                return TRUE;
+            }
+        }
+    }
+
+    return FALSE;
+}
+
+static VOID
+AppleSmcPersistChargeLimitRegistry(
+    _In_ PAPPLE_SMC_BATT_CONTEXT Dev,
+    _In_ uint32_t                LimitPct
+)
+{
+    if (Dev == NULL || Dev->Device == NULL || KeGetCurrentIrql() != PASSIVE_LEVEL) {
+        return;
+    }
+
+    WDFKEY hKey = NULL;
+    NTSTATUS st = WdfDeviceOpenRegistryKey(Dev->Device,
+                                           PLUGPLAY_REGKEY_DEVICE,
+                                           KEY_SET_VALUE,
+                                           WDF_NO_OBJECT_ATTRIBUTES,
+                                           &hKey);
+    if (!NT_SUCCESS(st) || hKey == NULL) {
+        return;
+    }
+
+    UNICODE_STRING name;
+    RtlInitUnicodeString(&name, L"ChargeLimitPct");
+    (void)WdfRegistryAssignULong(hKey, &name, (ULONG)LimitPct);
+    WdfRegistryClose(hKey);
+}
+
+static VOID
+AppleSmcArmPollTimer(
+    _In_ PAPPLE_SMC_BATT_CONTEXT Dev,
+    _In_ BOOLEAN                 InStandby
+)
+{
+    if (Dev == NULL || !Dev->HardwareReady ||
+        InterlockedCompareExchange(&Dev->InD0, 0, 0) == 0 ||
+        Dev->ThermalTimer == NULL) {
+        return;
+    }
+
+    ULONG periodMs;
+    if (InStandby) {
+        periodMs = APPLE_SMC_STANDBY_THERMAL_PERIOD_MS;
+    } else if (Dev->SmcReady && Dev->PwrBtn.enabled && !Dev->Smc.bhld_absent) {
+        periodMs = APPLE_SMC_PWRBTN_POLL_PERIOD_MS;
+    } else {
+        periodMs = APPLE_SMC_THERMAL_PERIOD_MS;
+    }
+    WdfTimerStart(Dev->ThermalTimer, WDF_REL_TIMEOUT_IN_MS(periodMs));
+}
+
+static VOID
+AppleSmcProcessPendingTouchIdLocked(
+    _Inout_ PAPPLE_SMC_BATT_CONTEXT Dev
+)
+{
+    LONG sawPress   = InterlockedExchange(&Dev->PendingTouchIdPress, 0);
+    LONG sawRelease = InterlockedExchange(&Dev->PendingTouchIdRelease, 0);
+    LONG lastState  = InterlockedCompareExchange(&Dev->LastAsyncTouchIdState, 0, 0);
+
+    if (sawPress == 0 && sawRelease == 0) {
+        return;
+    }
+
+    uint64_t nowMs = AppleSmcNowMs();
+    if (sawPress != 0 && sawRelease != 0) {
+        if (lastState != 0) {
+            /* Sequence was release -> press */
+            (void)apple_smc_pwrbtn_update(&Dev->PwrBtn, false, nowMs);
+            if (apple_smc_pwrbtn_update(&Dev->PwrBtn, true, nowMs) &&
+                Dev->SleepEngine.initialized) {
+                (void)apple_sleep_pulse_pwrbtn(&Dev->SleepEngine);
+            }
+        } else {
+            /* Sequence was press -> release (quick tap) */
+            if (apple_smc_pwrbtn_update(&Dev->PwrBtn, true, nowMs) &&
+                Dev->SleepEngine.initialized) {
+                (void)apple_sleep_pulse_pwrbtn(&Dev->SleepEngine);
+            }
+            (void)apple_smc_pwrbtn_update(&Dev->PwrBtn, false, nowMs);
+        }
+    } else if (sawPress != 0) {
+        if (apple_smc_pwrbtn_update(&Dev->PwrBtn, true, nowMs) &&
+            Dev->SleepEngine.initialized) {
+            (void)apple_sleep_pulse_pwrbtn(&Dev->SleepEngine);
+        }
+    } else {
+        (void)apple_smc_pwrbtn_update(&Dev->PwrBtn, false, nowMs);
+    }
+}
 
 /* ==========================================================================
  * ASC Mailbox + SRAM Transport Ops for core/apple_smc_core.c (Bounds-Checked)
@@ -365,16 +649,39 @@ AppleSmcOnNotification(
     if (dev == NULL) {
         return;
     }
-    if (((NotificationCode >> 16) & 0xFFFFu) == APPLE_SMC_NOTE_LID_PREFIX) {
-        dev->LidClosed = ((NotificationCode & 0xFFu) != 0u) ? TRUE : FALSE;
+
+    bool lidClosed = false;
+    uint8_t btnSubtype = 0u;
+    bool btnPressed = false;
+
+    if (apple_smc_decode_lid_notification(NotificationCode, &lidClosed)) {
+        dev->LidClosed = lidClosed ? TRUE : FALSE;
         if (dev->BlMmioValid && dev->BlMmioBase != NULL) {
             WRITE_REGISTER_ULONG((PULONG)((PUCHAR)dev->BlMmioBase + APPLE_EL2_BL_OFF_LID_CLOSED),
                                  dev->LidClosed ? 1u : 0u);
         }
+        /* Defer sleep-engine transition to PASSIVE_LEVEL (AppleSmcEvtIrqWorkItem)
+         * because AppleSmcOnNotification may run at DISPATCH_LEVEL in the DPC. */
+        (void)InterlockedExchange(&dev->PendingLidNoteCode, (LONG)NotificationCode);
+        (void)InterlockedExchange(&dev->PendingBattNotify, 1);
+    } else if (apple_smc_decode_btn_notification(NotificationCode, &btnSubtype, &btnPressed)) {
+        if (btnSubtype == APPLE_SMC_BTN_TOUCHID || btnSubtype == APPLE_SMC_BTN_POWER) {
+            (void)InterlockedExchange(&dev->LastAsyncTouchIdState, btnPressed ? 1 : 0);
+            if (btnPressed) {
+                (void)InterlockedExchange(&dev->PendingTouchIdPress, 1);
+            } else {
+                (void)InterlockedExchange(&dev->PendingTouchIdRelease, 1);
+            }
+            if (dev->IrqWorkItem != NULL &&
+                InterlockedCompareExchange(&dev->InD0, 0, 0) != 0) {
+                WdfWorkItemEnqueue(dev->IrqWorkItem);
+            }
+        }
+    } else {
+        /* Defer BatteryClassStatusNotify until SmcLock is released (prevents re-entrant deadlock
+         * and synchronizes against BatteryClassUnload under ClassInitLock). */
+        (void)InterlockedExchange(&dev->PendingBattNotify, 1);
     }
-    /* Defer BatteryClassStatusNotify until SmcLock is released (prevents re-entrant deadlock
-     * and synchronizes against BatteryClassUnload under ClassInitLock). */
-    (void)InterlockedExchange(&dev->PendingBattNotify, 1);
 }
 
 /* ==========================================================================
@@ -528,11 +835,39 @@ AppleSmcEvtIrqWorkItem(
         return;
     }
 
+    apple_sleep_telemetry_t sleepTelem;
+    BOOLEAN publishSleep = FALSE;
+    BOOLEAN wokeFromStandby = FALSE;
+
     WdfWaitLockAcquire(dev->SmcLock, NULL);
     if (dev->SmcReady) {
         (void)apple_smc_drain_notifications(&dev->Smc, NULL);
     }
+    AppleSmcProcessPendingTouchIdLocked(dev);
+    LONG lidNote = InterlockedExchange(&dev->PendingLidNoteCode, 0);
+    if (lidNote != 0 && dev->SleepEngine.initialized) {
+        BOOLEAN wasStandby = apple_sleep_is_in_standby(&dev->SleepEngine) ? TRUE : FALSE;
+        apple_sleep_batt_sample_t battSample;
+        AppleSmcBuildBattSampleLocked(dev, &battSample);
+        (void)apple_sleep_on_smc_lid_event(&dev->SleepEngine,
+                                           (uint32_t)lidNote,
+                                           AppleSmcNowMs(),
+                                           &battSample);
+        apple_sleep_get_telemetry(&dev->SleepEngine, &sleepTelem);
+        publishSleep = TRUE;
+        if (wasStandby && !apple_sleep_is_in_standby(&dev->SleepEngine)) {
+            wokeFromStandby = TRUE;
+        }
+    }
     WdfWaitLockRelease(dev->SmcLock);
+
+    if (publishSleep) {
+        AppleSmcPublishSleepRegistry(dev, &sleepTelem);
+    }
+    if (wokeFromStandby) {
+        dev->PollSubtick = 0u;
+        AppleSmcArmPollTimer(dev, FALSE);
+    }
 
     AppleSmcFlushBattNotify(dev);
 }
@@ -792,7 +1127,20 @@ AppleSmcSetKbdBacklightWithEl2Fallback(
         WRITE_REGISTER_ULONG((PULONG)((PUCHAR)Dev->BlMmioBase + APPLE_EL2_BL_OFF_KBD), (ULONG)Level);
         Dev->Smc.kbd_bl_level       = Level;
         Dev->Smc.kbd_bl_level_valid = true;
+        Dev->LastWrittenKbdBl       = (uint32_t)Level;
+        if (Dev->AutoBacklightEnabled) {
+            apple_kbd_auto_bl_record_write(&Dev->KbdAutoBl, Level);
+        }
         return APPLE_SMC_OK;
+    }
+    if (st == APPLE_SMC_OK && Dev->AutoBacklightEnabled &&
+        Dev->BlMmioValid && Dev->BlMmioBase != NULL) {
+        ULONG raw = READ_REGISTER_ULONG((PULONG)((PUCHAR)Dev->BlMmioBase + APPLE_EL2_BL_OFF_KBD));
+        if (raw != 0xFFFFFFFFu) {
+            uint8_t snap = (raw > 255u) ? (uint8_t)255u : (uint8_t)raw;
+            Dev->LastWrittenKbdBl = (uint32_t)snap;
+            apple_kbd_auto_bl_record_write(&Dev->KbdAutoBl, snap);
+        }
     }
     return st;
 }
@@ -842,6 +1190,10 @@ AppleSmcResumeKbdBacklightWithEl2Fallback(
                              (ULONG)restoreLvl);
         Dev->Smc.kbd_bl_level       = restoreLvl;
         Dev->Smc.kbd_bl_level_valid = true;
+        Dev->LastWrittenKbdBl       = (uint32_t)restoreLvl;
+        if (Dev->AutoBacklightEnabled) {
+            apple_kbd_auto_bl_record_write(&Dev->KbdAutoBl, restoreLvl);
+        }
         return APPLE_SMC_OK;
     }
     return st;
@@ -858,6 +1210,260 @@ AppleSmcSyncLidBacklightWithEl2Fallback(
         return AppleSmcSuspendKbdBacklightWithEl2Fallback(Dev, FadeMs);
     }
     return AppleSmcResumeKbdBacklightWithEl2Fallback(Dev, FadeMs);
+}
+
+/* ==========================================================================
+ * Modern Standby (S0ix / DRIPS) Platform Ops & Power Setting Callbacks
+ * ========================================================================== */
+
+static uint64_t
+AppleSleepOpHvcCall(
+    _In_ void    *Ctx,
+    _In_ uint64_t Fid,
+    _In_ uint64_t Op,
+    _In_ uint64_t Arg1,
+    _In_ uint64_t Arg2
+)
+{
+    UNREFERENCED_PARAMETER(Ctx);
+#if defined(_M_ARM64)
+    return ApplePowerHvcCall4(Fid, Op, Arg1, Arg2);
+#else
+    UNREFERENCED_PARAMETER(Fid);
+    UNREFERENCED_PARAMETER(Op);
+    UNREFERENCED_PARAMETER(Arg1);
+    UNREFERENCED_PARAMETER(Arg2);
+    return APPLE_SLEEP_SMCCC_NOT_SUPPORTED;
+#endif
+}
+
+static void
+AppleSleepOpSetKbdBacklight(
+    _In_ void    *Ctx,
+    _In_ bool     Suspend,
+    _In_ uint16_t FadeMs
+)
+{
+    PAPPLE_SMC_BATT_CONTEXT dev = (PAPPLE_SMC_BATT_CONTEXT)Ctx;
+    if (dev == NULL) {
+        return;
+    }
+    (void)AppleSmcSyncLidBacklightWithEl2Fallback(dev, Suspend ? TRUE : FALSE, FadeMs);
+}
+
+static void
+AppleSleepOpSetDvfsFloor(
+    _In_ void *Ctx,
+    _In_ bool  ClampFloor
+)
+{
+    UNREFERENCED_PARAMETER(Ctx);
+    ApplePepSetStandbyFloor(ClampFloor ? TRUE : FALSE);
+}
+
+static int32_t
+AppleSleepOpGetDisplayBl(
+    _In_ void *Ctx
+)
+{
+    PAPPLE_SMC_BATT_CONTEXT dev = (PAPPLE_SMC_BATT_CONTEXT)Ctx;
+    if (dev == NULL || !dev->BlMmioValid || dev->BlMmioBase == NULL) {
+        return -1;
+    }
+    ULONG raw = READ_REGISTER_ULONG((PULONG)((PUCHAR)dev->BlMmioBase + APPLE_EL2_BL_OFF_DISPLAY));
+    if (raw == 0xFFFFFFFFu || raw > 100u) {
+        return -1;
+    }
+    return (int32_t)raw;
+}
+
+static void
+AppleSleepOpSetDisplayBl(
+    _In_ void    *Ctx,
+    _In_ uint32_t Pct
+)
+{
+    PAPPLE_SMC_BATT_CONTEXT dev = (PAPPLE_SMC_BATT_CONTEXT)Ctx;
+    if (dev == NULL || !dev->BlMmioValid || dev->BlMmioBase == NULL) {
+        return;
+    }
+    ULONG val = (Pct > 100u) ? 100u : (ULONG)Pct;
+    WRITE_REGISTER_ULONG((PULONG)((PUCHAR)dev->BlMmioBase + APPLE_EL2_BL_OFF_DISPLAY), val);
+}
+
+static VOID
+AppleSmcFillSleepStateIoctl(
+    _In_  const apple_sleep_telemetry_t *Telem,
+    _Out_ PAPPLE_POWER_SLEEP_STATE       OutState
+)
+{
+    RtlZeroMemory(OutState, sizeof(*OutState));
+    OutState->Version             = APPLE_POWER_SLEEP_STATE_VERSION;
+    OutState->State               = Telem->state;
+    OutState->StandbyLevel        = Telem->standby_level;
+    OutState->El2Caps             = Telem->el2_caps;
+    OutState->PolicyFlags         = Telem->policy_flags;
+    OutState->WakeMask            = Telem->wake_mask;
+    OutState->LastWakeReason      = Telem->last_wake_reason;
+    OutState->DripsEnterCount     = Telem->drips_enter_count;
+    OutState->LightStandbyCount   = Telem->light_standby_count;
+    OutState->LidCloseCount       = Telem->lid_close_count;
+    OutState->LidOpenCount        = Telem->lid_open_count;
+    OutState->EntryBattMah        = Telem->entry_batt_mah;
+    OutState->ExitBattMah         = Telem->exit_batt_mah;
+    OutState->StandbyAvgMw        = Telem->standby_avg_mw;
+    OutState->ActiveAvgMw         = Telem->active_avg_mw;
+    OutState->StandbyDurationMs   = Telem->standby_duration_ms;
+    OutState->TotalStandbyMs      = Telem->total_standby_ms;
+    OutState->LastEl2ResidencyUs  = Telem->last_el2_residency_us;
+    OutState->TotalEl2ResidencyUs = Telem->total_el2_residency_us;
+
+    if (Telem->lid_closed) {
+        OutState->Flags |= APPLE_POWER_SLEEP_FLAG_LID_CLOSED;
+    }
+    if (Telem->display_off) {
+        OutState->Flags |= APPLE_POWER_SLEEP_FLAG_DISPLAY_OFF;
+    }
+    if (Telem->low_power_epoch) {
+        OutState->Flags |= APPLE_POWER_SLEEP_FLAG_LOW_POWER_EPOCH;
+    }
+    if (Telem->dvfs_clamped) {
+        OutState->Flags |= APPLE_POWER_SLEEP_FLAG_DVFS_CLAMPED;
+    }
+    if (Telem->kbd_bl_suspended) {
+        OutState->Flags |= APPLE_POWER_SLEEP_FLAG_KBD_BL_SUSPENDED;
+    }
+    if (Telem->el2_supported) {
+        OutState->Flags |= APPLE_POWER_SLEEP_FLAG_EL2_SUPPORTED;
+    }
+    if (Telem->el2_fallback_active) {
+        OutState->Flags |= APPLE_POWER_SLEEP_FLAG_EL2_FALLBACK;
+    }
+    if (Telem->ac_online) {
+        OutState->Flags |= APPLE_POWER_SLEEP_FLAG_AC_ONLINE;
+    }
+}
+
+static NTSTATUS
+AppleSmcPowerSettingCallback(
+    _In_ LPCGUID                      SettingGuid,
+    _In_reads_bytes_(ValueLength) PVOID Value,
+    _In_ ULONG                        ValueLength,
+    _Inout_opt_ PVOID                 Context
+)
+{
+    PAPPLE_SMC_BATT_CONTEXT dev = (PAPPLE_SMC_BATT_CONTEXT)Context;
+    if (dev == NULL || SettingGuid == NULL || Value == NULL ||
+        ValueLength < sizeof(ULONG) || KeGetCurrentIrql() != PASSIVE_LEVEL) {
+        return STATUS_SUCCESS;
+    }
+
+    ULONG settingVal = *(PULONG)Value;
+    apple_sleep_telemetry_t sleepTelem;
+    BOOLEAN publishSleep = FALSE;
+    BOOLEAN wokeFromStandby = FALSE;
+
+    WdfWaitLockAcquire(dev->SmcLock, NULL);
+    if (dev->SleepEngine.initialized) {
+        BOOLEAN wasStandby = apple_sleep_is_in_standby(&dev->SleepEngine) ? TRUE : FALSE;
+        apple_sleep_batt_sample_t battSample;
+        AppleSmcBuildBattSampleLocked(dev, &battSample);
+        uint64_t nowMs = AppleSmcNowMs();
+
+        if (RtlEqualMemory(SettingGuid, &APPLE_GUID_LOW_POWER_EPOCH, sizeof(GUID))) {
+            (void)apple_sleep_on_low_power_epoch(&dev->SleepEngine,
+                                                 (settingVal != 0u),
+                                                 nowMs,
+                                                 &battSample);
+            publishSleep = TRUE;
+        } else if (RtlEqualMemory(SettingGuid, &APPLE_GUID_CONSOLE_DISPLAY_STATE, sizeof(GUID))) {
+            (void)apple_sleep_on_display_state(&dev->SleepEngine,
+                                               (uint32_t)settingVal,
+                                               nowMs,
+                                               &battSample);
+            publishSleep = TRUE;
+        } else if (RtlEqualMemory(SettingGuid, &APPLE_GUID_LIDSWITCH_STATE_CHANGE, sizeof(GUID))) {
+            /* Windows LIDSWITCH uses ACPI _LID polarity: 1 = open, 0 = closed */
+            (void)apple_sleep_on_os_lid_change(&dev->SleepEngine,
+                                               (settingVal != 0u),
+                                               nowMs,
+                                               &battSample);
+            publishSleep = TRUE;
+        }
+
+        if (publishSleep) {
+            apple_sleep_get_telemetry(&dev->SleepEngine, &sleepTelem);
+            if (wasStandby && !apple_sleep_is_in_standby(&dev->SleepEngine)) {
+                wokeFromStandby = TRUE;
+            }
+        }
+    }
+    WdfWaitLockRelease(dev->SmcLock);
+
+    if (publishSleep) {
+        AppleSmcPublishSleepRegistry(dev, &sleepTelem);
+    }
+    if (wokeFromStandby) {
+        dev->PollSubtick = 0u;
+        AppleSmcArmPollTimer(dev, FALSE);
+    }
+    return STATUS_SUCCESS;
+}
+
+static VOID
+AppleSmcEvtSleepEpochWorkItem(
+    _In_ WDFWORKITEM WorkItem
+)
+{
+    WDFDEVICE device = (WDFDEVICE)WdfWorkItemGetParentObject(WorkItem);
+    PAPPLE_SMC_BATT_CONTEXT dev = AppleSmcGetContext(device);
+    LONG pending = InterlockedExchange(&dev->PendingLowPowerEpoch, -1);
+    if (pending < 0) {
+        return;
+    }
+
+    apple_sleep_telemetry_t sleepTelem;
+    BOOLEAN publishSleep = FALSE;
+    BOOLEAN wokeFromStandby = FALSE;
+
+    WdfWaitLockAcquire(dev->SmcLock, NULL);
+    if (dev->SleepEngine.initialized) {
+        BOOLEAN wasStandby = apple_sleep_is_in_standby(&dev->SleepEngine) ? TRUE : FALSE;
+        apple_sleep_batt_sample_t battSample;
+        AppleSmcBuildBattSampleLocked(dev, &battSample);
+        (void)apple_sleep_on_low_power_epoch(&dev->SleepEngine,
+                                             (pending != 0),
+                                             AppleSmcNowMs(),
+                                             &battSample);
+        apple_sleep_get_telemetry(&dev->SleepEngine, &sleepTelem);
+        publishSleep = TRUE;
+        if (wasStandby && !apple_sleep_is_in_standby(&dev->SleepEngine)) {
+            wokeFromStandby = TRUE;
+        }
+    }
+    WdfWaitLockRelease(dev->SmcLock);
+
+    if (publishSleep) {
+        AppleSmcPublishSleepRegistry(dev, &sleepTelem);
+    }
+    if (wokeFromStandby) {
+        dev->PollSubtick = 0u;
+        AppleSmcArmPollTimer(dev, FALSE);
+    }
+}
+
+VOID
+AppleSmcNotifyLowPowerEpoch(
+    _In_ BOOLEAN EnteringLowPower
+)
+{
+    PAPPLE_SMC_BATT_CONTEXT dev = (PAPPLE_SMC_BATT_CONTEXT)InterlockedCompareExchangePointer(
+        (volatile PVOID *)&g_ActiveSmcCtx, NULL, NULL);
+    if (dev == NULL || dev->SleepEpochWorkItem == NULL) {
+        return;
+    }
+    (void)InterlockedExchange(&dev->PendingLowPowerEpoch, EnteringLowPower ? 1 : 0);
+    WdfWorkItemEnqueue(dev->SleepEpochWorkItem);
 }
 
 static apple_smc_status_t
@@ -973,6 +1579,42 @@ AppleSmcThermalTimerFunc(
     BOOLEAN sensorFailed = FALSE;
 
     WdfWaitLockAcquire(dev->SmcLock, NULL);
+    /* Fast-cadence (250 ms) Touch ID mechanical power button poll (bHLD bit 0) + async flush.
+     * Rising edge 0 -> 1 triggers ONE EL2 HV_WIN_HVC_SLEEP_CTRL OP 5 -> ACPI PWRB 0x80 pulse;
+     * sustained holds are ignored so hardware long-hold force-off is never disturbed. */
+    BOOLEAN inStandbyPre = (dev->SleepEngine.initialized &&
+                            apple_sleep_is_in_standby(&dev->SleepEngine))
+                               ? TRUE
+                               : FALSE;
+    if (dev->SmcReady) {
+        AppleSmcProcessPendingTouchIdLocked(dev);
+        if (dev->PwrBtn.enabled && !dev->Smc.bhld_absent) {
+            bool btnHeld = false;
+            if (apple_smc_read_pwrbtn_held(&dev->Smc, &btnHeld) == APPLE_SMC_OK) {
+                if (apple_smc_pwrbtn_update(&dev->PwrBtn, btnHeld, AppleSmcNowMs()) &&
+                    dev->SleepEngine.initialized) {
+                    (void)apple_sleep_pulse_pwrbtn(&dev->SleepEngine);
+                }
+            }
+        }
+    }
+
+    BOOLEAN fastPollMode = (dev->SmcReady && dev->PwrBtn.enabled && !dev->Smc.bhld_absent)
+                               ? TRUE
+                               : FALSE;
+    BOOLEAN runFullTick = (!fastPollMode || inStandbyPre || (dev->PollSubtick == 0u))
+                              ? TRUE
+                              : FALSE;
+    dev->PollSubtick = (fastPollMode && !inStandbyPre)
+                           ? ((dev->PollSubtick + 1u) % APPLE_SMC_SUBTICKS_PER_SEC)
+                           : 0u;
+    if (!runFullTick) {
+        WdfWaitLockRelease(dev->SmcLock);
+        AppleSmcFlushBattNotify(dev);
+        AppleSmcArmPollTimer(dev, FALSE);
+        return;
+    }
+
     if (dev->SmcReady && dev->FanCtrlReady) {
         apple_smc_status_t st = apple_fan_ctrl_step(&dev->FanCtrl, &dev->Smc, &tmpTherm);
         if (st == APPLE_SMC_OK) {
@@ -1034,9 +1676,16 @@ AppleSmcThermalTimerFunc(
             WRITE_REGISTER_ULONG((PULONG)((PUCHAR)dev->BlMmioBase + APPLE_EL2_BL_OFF_AC_ONLINE),
                                  dev->LastBatt.ac_online ? 1u : 0u);
         }
+        /* Evaluate Battery 80% Charge Limit (CH0C) & MagSafe 3 LED (ACLC) hysteresis */
+        if (dev->BattCacheValid) {
+            (void)apple_charge_limit_update(&dev->ChargeLimit,
+                                            &dev->Smc,
+                                            dev->LastBatt.ac_online,
+                                            dev->LastBatt.soc_pct);
+        }
     }
 
-    /* Best-effort lid switch poll (SMC MSLD or EL2 LID_CLOSED) -> dim/restore kbd backlight */
+    /* Best-effort lid switch poll (SMC MSLD or EL2 LID_CLOSED) -> sleep engine & kbd backlight */
     BOOLEAN lidValid = FALSE;
     if (dev->SmcReady) {
         bool lidClosed = (dev->LidClosed != FALSE);
@@ -1057,7 +1706,29 @@ AppleSmcThermalTimerFunc(
             lidValid       = TRUE;
         }
     }
-    if (lidValid) {
+
+    /* Feed live battery power, AC adapter edges, and debounced lid state into SleepEngine */
+    apple_sleep_telemetry_t sleepTelem;
+    BOOLEAN publishSleep = FALSE;
+    BOOLEAN inStandby = FALSE;
+    if (dev->SleepEngine.initialized) {
+        apple_sleep_batt_sample_t battSample;
+        AppleSmcBuildBattSampleLocked(dev, &battSample);
+        uint64_t nowMs = AppleSmcNowMs();
+        if (battSample.valid) {
+            apple_sleep_record_power_sample(&dev->SleepEngine, &battSample);
+            (void)apple_sleep_on_ac_change(&dev->SleepEngine, battSample.ac_online, nowMs, &battSample);
+        }
+        if (lidValid) {
+            (void)apple_sleep_on_lid_poll(&dev->SleepEngine,
+                                          (dev->LidClosed != FALSE),
+                                          nowMs,
+                                          &battSample);
+        }
+        apple_sleep_get_telemetry(&dev->SleepEngine, &sleepTelem);
+        inStandby    = apple_sleep_is_in_standby(&dev->SleepEngine) ? TRUE : FALSE;
+        publishSleep = TRUE;
+    } else if (lidValid) {
         uint16_t lidFadeMs = dev->LidClosed
                                  ? (uint16_t)APPLE_SMC_KBD_BL_SLEEP_FADE_MS
                                  : (uint16_t)APPLE_SMC_KBD_BL_WAKE_FADE_MS;
@@ -1071,7 +1742,7 @@ AppleSmcThermalTimerFunc(
      * - Push SMC ALS lux to +0x08 ONLY if SMC returned valid lux AND EL2 ALS_LIVE (bit 2) is 0. */
     uint32_t alsLux = 0u;
     BOOLEAN alsFromSmc = FALSE;
-    if (AppleSmcReadAlsWithEl2Fallback(dev, &alsLux, &alsFromSmc) == APPLE_SMC_OK) {
+    if (!inStandby && AppleSmcReadAlsWithEl2Fallback(dev, &alsLux, &alsFromSmc) == APPLE_SMC_OK) {
         dev->LastAlsLux = alsLux;
         dev->AlsValid   = TRUE;
         if (alsFromSmc && dev->BlMmioValid && dev->BlMmioBase != NULL) {
@@ -1082,26 +1753,47 @@ AppleSmcThermalTimerFunc(
             }
         }
         if (dev->AutoBacklightEnabled && !dev->LidClosed && !dev->Smc.kbd_bl_suspended) {
-            uint8_t autoKbd = apple_smc_compute_auto_kbd_level(alsLux);
-            if (!dev->Smc.kbd_bl_level_valid || dev->Smc.kbd_bl_level != autoKbd) {
-                (void)AppleSmcSetKbdBacklightWithEl2Fallback(dev,
-                                                             autoKbd,
-                                                             (uint16_t)APPLE_SMC_KBD_BL_DEFAULT_FADE_MS);
+            /* Yield auto-backlight automatically if user manually pressed F5/F6 via AppleInput
+             * (detected when EL2 0xF4008004 differs from LastWrittenKbdBl). */
+            BOOLEAN manualYielded = FALSE;
+            if (dev->BlMmioValid && dev->BlMmioBase != NULL &&
+                dev->KbdAutoBl.last_written_valid) {
+                ULONG curHwKbdBl = READ_REGISTER_ULONG(
+                    (PULONG)((PUCHAR)dev->BlMmioBase + APPLE_EL2_BL_OFF_KBD));
+                if (apple_kbd_auto_bl_check_yield(&dev->KbdAutoBl, (uint32_t)curHwKbdBl)) {
+                    dev->AutoBacklightEnabled = FALSE;
+                    manualYielded = TRUE;
+                }
+            }
+            if (!manualYielded) {
+                uint8_t autoKbd = apple_smc_compute_auto_kbd_level(alsLux);
+                if (!dev->KbdAutoBl.last_written_valid ||
+                    !dev->Smc.kbd_bl_level_valid ||
+                    dev->Smc.kbd_bl_level != autoKbd) {
+                    (void)AppleSmcSetKbdBacklightWithEl2Fallback(
+                        dev,
+                        autoKbd,
+                        (uint16_t)APPLE_SMC_KBD_BL_DEFAULT_FADE_MS);
+                }
             }
         }
     }
     WdfWaitLockRelease(dev->SmcLock);
     AppleSmcFlushBattNotify(dev);
 
+    if (publishSleep) {
+        AppleSmcPublishSleepRegistry(dev, &sleepTelem);
+    }
+
     /* Coordinate thermal guardrails (95C/105C hysteresis + fanless/active curve) */
     if (haveThermAction) {
         ApplePepApplyThermalTemp(peakDeciC, sensorFailed, dvfsCeiling);
     }
 
-    if (dev->HardwareReady && InterlockedCompareExchange(&dev->InD0, 0, 0) != 0 &&
-        dev->ThermalTimer != NULL) {
-        WdfTimerStart(dev->ThermalTimer, WDF_REL_TIMEOUT_IN_MS(APPLE_SMC_THERMAL_PERIOD_MS));
+    if (inStandby) {
+        dev->PollSubtick = 0u;
     }
+    AppleSmcArmPollTimer(dev, inStandby);
 }
 
 /* ==========================================================================
@@ -1273,9 +1965,11 @@ AppleSmcEvtIoDeviceControl(
             WdfWaitLockAcquire(dev->SmcLock, NULL);
             if ((flags & APPLE_POWER_BL_SET_FLAG_ENABLE_AUTO) != 0u) {
                 dev->AutoBacklightEnabled = TRUE;
+                apple_kbd_auto_bl_set_enabled(&dev->KbdAutoBl, true);
             }
             if ((flags & APPLE_POWER_BL_SET_FLAG_DISABLE_AUTO) != 0u) {
                 dev->AutoBacklightEnabled = FALSE;
+                apple_kbd_auto_bl_set_enabled(&dev->KbdAutoBl, false);
             }
             if ((flags & APPLE_POWER_BL_SET_FLAG_AUTO_FROM_ALS) != 0u) {
                 uint32_t lux = 0u;
@@ -1473,6 +2167,257 @@ AppleSmcEvtIoDeviceControl(
             return;
         }
 
+        case IOCTL_APPLE_POWER_GET_SLEEP_STATE: {
+            if (OutputBufferLength < sizeof(APPLE_POWER_SLEEP_STATE)) {
+                WdfRequestComplete(Request, STATUS_BUFFER_TOO_SMALL);
+                return;
+            }
+            PAPPLE_POWER_SLEEP_STATE outSleep = NULL;
+            NTSTATUS st = WdfRequestRetrieveOutputBuffer(Request,
+                                                         sizeof(APPLE_POWER_SLEEP_STATE),
+                                                         (PVOID *)&outSleep,
+                                                         NULL);
+            if (!NT_SUCCESS(st)) {
+                WdfRequestComplete(Request, st);
+                return;
+            }
+            apple_sleep_telemetry_t telem;
+            WdfWaitLockAcquire(dev->SmcLock, NULL);
+            if (dev->SleepEngine.initialized) {
+                apple_sleep_get_telemetry(&dev->SleepEngine, &telem);
+            } else {
+                RtlZeroMemory(&telem, sizeof(telem));
+            }
+            WdfWaitLockRelease(dev->SmcLock);
+
+            AppleSmcFillSleepStateIoctl(&telem, outSleep);
+            WdfRequestCompleteWithInformation(Request,
+                                              STATUS_SUCCESS,
+                                              sizeof(APPLE_POWER_SLEEP_STATE));
+            return;
+        }
+
+        case IOCTL_APPLE_POWER_SET_SLEEP_POLICY: {
+            if (InputBufferLength < sizeof(APPLE_POWER_SLEEP_POLICY_REQUEST)) {
+                WdfRequestComplete(Request, STATUS_BUFFER_TOO_SMALL);
+                return;
+            }
+            PAPPLE_POWER_SLEEP_POLICY_REQUEST inPol = NULL;
+            NTSTATUS st = WdfRequestRetrieveInputBuffer(Request,
+                                                        sizeof(APPLE_POWER_SLEEP_POLICY_REQUEST),
+                                                        (PVOID *)&inPol,
+                                                        NULL);
+            if (!NT_SUCCESS(st)) {
+                WdfRequestComplete(Request, st);
+                return;
+            }
+
+            apple_sleep_telemetry_t telem;
+            BOOLEAN publish = FALSE;
+            NTSTATUS opStatus = STATUS_SUCCESS;
+
+            WdfWaitLockAcquire(dev->SmcLock, NULL);
+            if (!dev->SleepEngine.initialized) {
+                opStatus = STATUS_DEVICE_NOT_READY;
+            } else if (inPol->Operation == APPLE_POWER_SLEEP_POLICY_OP_UPDATE) {
+                apple_sleep_policy_t pol;
+                pol.flags           = inPol->PolicyFlags;
+                pol.wake_mask       = inPol->WakeMask;
+                pol.lid_debounce_ms = inPol->LidDebounceMs;
+                pol.sleep_fade_ms   = inPol->SleepFadeMs;
+                pol.wake_fade_ms    = inPol->WakeFadeMs;
+                if (apple_sleep_set_policy(&dev->SleepEngine, &pol) != APPLE_SLEEP_OK) {
+                    opStatus = STATUS_INVALID_PARAMETER;
+                }
+            } else if (inPol->Operation == APPLE_POWER_SLEEP_POLICY_OP_RESET) {
+                apple_sleep_policy_t defPol;
+                apple_sleep_default_policy(&defPol);
+                (void)apple_sleep_set_policy(&dev->SleepEngine, &defPol);
+            } else if (inPol->Operation == APPLE_POWER_SLEEP_POLICY_OP_FORCE_WAKE) {
+                apple_sleep_batt_sample_t battSample;
+                AppleSmcBuildBattSampleLocked(dev, &battSample);
+                (void)apple_sleep_trigger_wake(&dev->SleepEngine,
+                                               APPLE_SLEEP_WAKE_HOST_REQUEST,
+                                               AppleSmcNowMs(),
+                                               &battSample);
+            } else {
+                opStatus = STATUS_INVALID_PARAMETER;
+            }
+
+            if (NT_SUCCESS(opStatus) && dev->SleepEngine.initialized) {
+                apple_sleep_get_telemetry(&dev->SleepEngine, &telem);
+                publish = TRUE;
+            }
+            WdfWaitLockRelease(dev->SmcLock);
+
+            if (publish) {
+                AppleSmcPublishSleepRegistry(dev, &telem);
+            }
+            WdfRequestCompleteWithInformation(Request, opStatus, 0);
+            return;
+        }
+
+        case IOCTL_APPLE_POWER_SET_CHARGE_LIMIT: {
+            if (!dev->SmcReady) {
+                WdfRequestComplete(Request, STATUS_DEVICE_NOT_READY);
+                return;
+            }
+            if (InputBufferLength < sizeof(APPLE_POWER_CHARGE_LIMIT_REQ)) {
+                WdfRequestComplete(Request, STATUS_BUFFER_TOO_SMALL);
+                return;
+            }
+            PAPPLE_POWER_CHARGE_LIMIT_REQ inReq = NULL;
+            NTSTATUS st = WdfRequestRetrieveInputBuffer(Request,
+                                                        sizeof(APPLE_POWER_CHARGE_LIMIT_REQ),
+                                                        (PVOID *)&inReq,
+                                                        NULL);
+            if (!NT_SUCCESS(st)) {
+                WdfRequestComplete(Request, st);
+                return;
+            }
+            if (inReq->Version != APPLE_POWER_CHARGE_LIMIT_VERSION) {
+                WdfRequestComplete(Request, STATUS_INVALID_PARAMETER);
+                return;
+            }
+            if (inReq->LimitPct != 0u &&
+                (inReq->LimitPct < APPLE_SMC_CHARGE_LIMIT_MIN_PCT ||
+                 inReq->LimitPct > APPLE_SMC_CHARGE_LIMIT_MAX_PCT)) {
+                WdfRequestComplete(Request, STATUS_INVALID_PARAMETER);
+                return;
+            }
+
+            apple_smc_status_t cfgSt;
+            uint32_t persistLimit = 0u;
+            WdfWaitLockAcquire(dev->SmcLock, NULL);
+            cfgSt = apple_charge_limit_configure(&dev->ChargeLimit,
+                                                 &dev->Smc,
+                                                 inReq->LimitPct,
+                                                 inReq->HysteresisPct,
+                                                 inReq->Flags);
+            if (cfgSt == APPLE_SMC_OK && dev->ChargeLimit.limit_pct > 0u) {
+                if (!dev->BattCacheValid) {
+                    apple_battery_status_t tmpBatt;
+                    if (apple_smc_read_battery(&dev->Smc, &tmpBatt) == APPLE_SMC_OK) {
+                        dev->LastBatt = tmpBatt;
+                        dev->BattCacheValid = TRUE;
+                    }
+                }
+                if (dev->BattCacheValid) {
+                    cfgSt = apple_charge_limit_update(&dev->ChargeLimit,
+                                                      &dev->Smc,
+                                                      dev->LastBatt.ac_online,
+                                                      dev->LastBatt.soc_pct);
+                }
+            }
+            persistLimit = dev->ChargeLimit.limit_pct;
+            WdfWaitLockRelease(dev->SmcLock);
+            AppleSmcFlushBattNotify(dev);
+
+            if (cfgSt == APPLE_SMC_OK) {
+                AppleSmcPersistChargeLimitRegistry(dev, persistLimit);
+                WdfRequestCompleteWithInformation(Request, STATUS_SUCCESS, 0);
+            } else if (cfgSt == APPLE_SMC_ERR_INVALID_ARG) {
+                WdfRequestComplete(Request, STATUS_INVALID_PARAMETER);
+            } else {
+                WdfRequestComplete(Request, STATUS_DEVICE_DATA_ERROR);
+            }
+            return;
+        }
+
+        case IOCTL_APPLE_POWER_GET_CHARGE_LIMIT: {
+            if (OutputBufferLength < sizeof(APPLE_POWER_CHARGE_LIMIT_STATUS)) {
+                WdfRequestComplete(Request, STATUS_BUFFER_TOO_SMALL);
+                return;
+            }
+            PAPPLE_POWER_CHARGE_LIMIT_STATUS outSt = NULL;
+            NTSTATUS st = WdfRequestRetrieveOutputBuffer(Request,
+                                                         sizeof(APPLE_POWER_CHARGE_LIMIT_STATUS),
+                                                         (PVOID *)&outSt,
+                                                         NULL);
+            if (!NT_SUCCESS(st)) {
+                WdfRequestComplete(Request, st);
+                return;
+            }
+            RtlZeroMemory(outSt, sizeof(*outSt));
+
+            WdfWaitLockAcquire(dev->SmcLock, NULL);
+            if (dev->SmcReady) {
+                if (!dev->ChargeLimit.aclc_probed) {
+                    apple_charge_limit_probe_hw(&dev->ChargeLimit, &dev->Smc);
+                }
+                if (!dev->BattCacheValid) {
+                    apple_battery_status_t tmpBatt;
+                    if (apple_smc_read_battery(&dev->Smc, &tmpBatt) == APPLE_SMC_OK) {
+                        dev->LastBatt = tmpBatt;
+                        dev->BattCacheValid = TRUE;
+                        dev->ChargeLimit.last_soc_pct = tmpBatt.soc_pct;
+                        if (!dev->ChargeLimit.ch0c_modified) {
+                            dev->ChargeLimit.ch0c_raw = tmpBatt.charge_inhibit;
+                        }
+                    }
+                }
+            }
+            outSt->Version       = APPLE_POWER_CHARGE_LIMIT_VERSION;
+            outSt->LimitPct      = dev->ChargeLimit.limit_pct;
+            outSt->HysteresisPct = dev->ChargeLimit.hysteresis_pct;
+            outSt->Flags         = dev->ChargeLimit.flags;
+            outSt->Inhibiting    = dev->ChargeLimit.inhibiting ? 1u : 0u;
+            outSt->Ch0cRaw       = (uint32_t)dev->ChargeLimit.ch0c_raw;
+            outSt->AclcRaw       = (uint32_t)dev->ChargeLimit.aclc_raw;
+            outSt->SocPct        = dev->BattCacheValid
+                                       ? dev->LastBatt.soc_pct
+                                       : dev->ChargeLimit.last_soc_pct;
+            WdfWaitLockRelease(dev->SmcLock);
+            AppleSmcFlushBattNotify(dev);
+
+            WdfRequestCompleteWithInformation(Request,
+                                              STATUS_SUCCESS,
+                                              sizeof(APPLE_POWER_CHARGE_LIMIT_STATUS));
+            return;
+        }
+
+        case IOCTL_APPLE_POWER_SET_MAGSAFE_LED: {
+            if (!dev->SmcReady) {
+                WdfRequestComplete(Request, STATUS_DEVICE_NOT_READY);
+                return;
+            }
+            if (InputBufferLength < sizeof(APPLE_POWER_MAGSAFE_LED_REQ)) {
+                WdfRequestComplete(Request, STATUS_BUFFER_TOO_SMALL);
+                return;
+            }
+            PAPPLE_POWER_MAGSAFE_LED_REQ inReq = NULL;
+            NTSTATUS st = WdfRequestRetrieveInputBuffer(Request,
+                                                        sizeof(APPLE_POWER_MAGSAFE_LED_REQ),
+                                                        (PVOID *)&inReq,
+                                                        NULL);
+            if (!NT_SUCCESS(st)) {
+                WdfRequestComplete(Request, st);
+                return;
+            }
+            if (inReq->Version != APPLE_POWER_MAGSAFE_LED_VERSION ||
+                inReq->Mode > APPLE_POWER_MAGSAFE_LED_ERROR_BLINK) {
+                WdfRequestComplete(Request, STATUS_INVALID_PARAMETER);
+                return;
+            }
+
+            apple_smc_status_t ledSt;
+            WdfWaitLockAcquire(dev->SmcLock, NULL);
+            ledSt = apple_charge_limit_set_magsafe_led(&dev->ChargeLimit, &dev->Smc, inReq->Mode);
+            WdfWaitLockRelease(dev->SmcLock);
+            AppleSmcFlushBattNotify(dev);
+
+            if (ledSt == APPLE_SMC_OK) {
+                WdfRequestCompleteWithInformation(Request, STATUS_SUCCESS, 0);
+            } else if (ledSt == APPLE_SMC_ERR_KEY_NOT_FND) {
+                WdfRequestComplete(Request, STATUS_NOT_SUPPORTED);
+            } else if (ledSt == APPLE_SMC_ERR_INVALID_ARG) {
+                WdfRequestComplete(Request, STATUS_INVALID_PARAMETER);
+            } else {
+                WdfRequestComplete(Request, STATUS_DEVICE_DATA_ERROR);
+            }
+            return;
+        }
+
         default:
             WdfRequestComplete(Request, STATUS_INVALID_DEVICE_REQUEST);
             return;
@@ -1601,9 +2546,40 @@ AppleSmcEvtPrepareHardware(
     dev->BatteryTag        = BATTERY_TAG_INVALID;
     dev->LastAlsLux        = 0u;
     dev->AlsValid          = FALSE;
+    dev->LastWrittenKbdBl  = 0u;
+    dev->PollSubtick       = 0u;
+    (void)InterlockedExchange(&dev->PendingTouchIdPress, 0);
+    (void)InterlockedExchange(&dev->PendingTouchIdRelease, 0);
+    (void)InterlockedExchange(&dev->LastAsyncTouchIdState, 0);
     RtlZeroMemory(&dev->Smc, sizeof(dev->Smc));
     RtlZeroMemory(&dev->FanCtrl, sizeof(dev->FanCtrl));
     apple_fan_ctrl_default_config(&dev->FanCtrl.cfg);
+    apple_kbd_auto_bl_init(&dev->KbdAutoBl, dev->AutoBacklightEnabled != FALSE);
+
+    /* Load optional registry settings:
+     *   - TouchIdPowerButton DWORD (default 1 = enabled)
+     *   - ChargeLimitPct     DWORD (default 0 = disabled / standard 100%) */
+    ULONG touchIdReg = 1u;
+    ULONG regTmp = 0u;
+    if (AppleSmcQueryRegDword(dev, L"TouchIdPowerButton", &regTmp)) {
+        touchIdReg = regTmp;
+    }
+    apple_smc_pwrbtn_init(&dev->PwrBtn,
+                          (touchIdReg != 0u),
+                          APPLE_SMC_PWRBTN_DEFAULT_DEBOUNCE_MS);
+
+    apple_charge_limit_init(&dev->ChargeLimit);
+    ULONG regChargeLimit = 0u;
+    if (AppleSmcQueryRegDword(dev, L"ChargeLimitPct", &regChargeLimit) &&
+        (regChargeLimit == 0u ||
+         (regChargeLimit >= APPLE_SMC_CHARGE_LIMIT_MIN_PCT &&
+          regChargeLimit <= APPLE_SMC_CHARGE_LIMIT_MAX_PCT))) {
+        (void)apple_charge_limit_configure(&dev->ChargeLimit,
+                                           NULL,
+                                           (uint32_t)regChargeLimit,
+                                           APPLE_SMC_CHARGE_LIMIT_DEFAULT_HYST_PCT,
+                                           APPLE_SMC_CHARGE_LIMIT_FLAG_SYNC_LED);
+    }
 
     /* 1. Map Unified EL2 Sensor & Control Page @ 0xF4008000 FIRST (BEFORE SMC attach!).
      *    Provides live SMC shmem PA (+0x38/+0x3C) AND ensures EL2 FPWM1 keyboard backlight,
@@ -1753,6 +2729,15 @@ AppleSmcEvtPrepareHardware(
             ApplePepApplyGlobalThermalCeiling(APPLE_SMC_ATTACH_FAIL_CEILING_PCT);
         }
 
+        /* Enable SMC async HID/button/lid notifications (NTAP = 1), probe CH0C/ACLC,
+         * and seed initial Touch ID bHLD baseline so boot-hold never fires a spurious PWRB. */
+        (void)apple_smc_enable_notifications(&dev->Smc);
+        apple_charge_limit_probe_hw(&dev->ChargeLimit, &dev->Smc);
+        bool initBtnHeld = false;
+        if (apple_smc_read_pwrbtn_held(&dev->Smc, &initBtnHeld) == APPLE_SMC_OK) {
+            apple_smc_pwrbtn_seed_baseline(&dev->PwrBtn, initBtnHeld);
+        }
+
         /* 4. Connect optional WDFINTERRUPT ONLY when ACPI provides a valid I2A recv-not-empty
          *    IRQ (e.g. T8112 SPI 502 / T6041 SPI 999). Legacy DSDTs that pass IRQ_BASE (499/996,
          *    which is A2I send-empty — permanently level-high when idle!) MUST NOT be connected,
@@ -1775,6 +2760,53 @@ AppleSmcEvtPrepareHardware(
     }
 
     dev->HardwareReady = (dev->SmcReady || dev->BlMmioValid) ? TRUE : FALSE;
+
+    /* 5. Initialize Modern Standby (S0ix / DRIPS) & Lid-Closed Sleep Engine
+     *    BEFORE PoRegisterPowerSettingCallback (which delivers an initial sync callback). */
+    {
+        apple_sleep_platform_ops_t sleepOps;
+        RtlZeroMemory(&sleepOps, sizeof(sleepOps));
+        sleepOps.hvc_call                  = AppleSleepOpHvcCall;
+        sleepOps.set_kbd_backlight_suspend = AppleSleepOpSetKbdBacklight;
+        sleepOps.set_dvfs_standby_floor    = AppleSleepOpSetDvfsFloor;
+        sleepOps.get_display_bl            = AppleSleepOpGetDisplayBl;
+        sleepOps.set_display_bl            = AppleSleepOpSetDisplayBl;
+        sleepOps.ctx                       = dev;
+
+        apple_sleep_telemetry_t initTelem;
+        WdfWaitLockAcquire(dev->SmcLock, NULL);
+        (void)apple_sleep_init(&dev->SleepEngine, &sleepOps, NULL);
+        apple_sleep_get_telemetry(&dev->SleepEngine, &initTelem);
+        WdfWaitLockRelease(dev->SmcLock);
+
+        (void)InterlockedExchangePointer((volatile PVOID *)&g_ActiveSmcCtx, dev);
+        AppleSmcPublishSleepRegistry(dev, &initTelem);
+
+        PDEVICE_OBJECT wdmDev = WdfDeviceWdmGetDeviceObject(Device);
+        if (wdmDev != NULL) {
+            if (dev->PowerCbLowPowerEpoch == NULL) {
+                (void)PoRegisterPowerSettingCallback(wdmDev,
+                                                     &APPLE_GUID_LOW_POWER_EPOCH,
+                                                     AppleSmcPowerSettingCallback,
+                                                     dev,
+                                                     &dev->PowerCbLowPowerEpoch);
+            }
+            if (dev->PowerCbDisplayState == NULL) {
+                (void)PoRegisterPowerSettingCallback(wdmDev,
+                                                     &APPLE_GUID_CONSOLE_DISPLAY_STATE,
+                                                     AppleSmcPowerSettingCallback,
+                                                     dev,
+                                                     &dev->PowerCbDisplayState);
+            }
+            if (dev->PowerCbLidSwitch == NULL) {
+                (void)PoRegisterPowerSettingCallback(wdmDev,
+                                                     &APPLE_GUID_LIDSWITCH_STATE_CHANGE,
+                                                     AppleSmcPowerSettingCallback,
+                                                     dev,
+                                                     &dev->PowerCbLidSwitch);
+            }
+        }
+    }
 
     if (dev->SmcReady) {
         dev->BatteryTag = 1u;
@@ -1821,6 +2853,11 @@ AppleSmcEvtD0Entry(
         /* Refresh lid state and smoothly restore saved keyboard backlight if lid is open */
         WdfWaitLockAcquire(dev->SmcLock, NULL);
         if (dev->SmcReady) {
+            (void)apple_smc_enable_notifications(&dev->Smc);
+            bool resumeBtnHeld = false;
+            if (apple_smc_read_pwrbtn_held(&dev->Smc, &resumeBtnHeld) == APPLE_SMC_OK) {
+                apple_smc_pwrbtn_seed_baseline(&dev->PwrBtn, resumeBtnHeld);
+            }
             bool lidClosed = (dev->LidClosed != FALSE);
             if (apple_smc_read_lid_state(&dev->Smc, &lidClosed) == APPLE_SMC_OK) {
                 dev->LidClosed = lidClosed ? TRUE : FALSE;
@@ -1836,14 +2873,31 @@ AppleSmcEvtD0Entry(
             }
         }
         if (!dev->LidClosed) {
-            (void)AppleSmcResumeKbdBacklightWithEl2Fallback(
-                dev, (uint16_t)APPLE_SMC_KBD_BL_WAKE_FADE_MS);
+            if (dev->SleepEngine.initialized && apple_sleep_is_in_standby(&dev->SleepEngine)) {
+                apple_sleep_batt_sample_t battSample;
+                AppleSmcBuildBattSampleLocked(dev, &battSample);
+                (void)apple_sleep_trigger_wake(&dev->SleepEngine,
+                                               APPLE_SLEEP_WAKE_LID_OPEN,
+                                               AppleSmcNowMs(),
+                                               &battSample);
+            } else {
+                (void)AppleSmcResumeKbdBacklightWithEl2Fallback(
+                    dev, (uint16_t)APPLE_SMC_KBD_BL_WAKE_FADE_MS);
+            }
+        }
+        apple_sleep_telemetry_t sleepTelem;
+        BOOLEAN publishSleep = FALSE;
+        if (dev->SleepEngine.initialized) {
+            apple_sleep_get_telemetry(&dev->SleepEngine, &sleepTelem);
+            publishSleep = TRUE;
         }
         WdfWaitLockRelease(dev->SmcLock);
-
-        if (dev->ThermalTimer != NULL) {
-            WdfTimerStart(dev->ThermalTimer, WDF_REL_TIMEOUT_IN_MS(APPLE_SMC_THERMAL_PERIOD_MS));
+        if (publishSleep) {
+            AppleSmcPublishSleepRegistry(dev, &sleepTelem);
         }
+
+        dev->PollSubtick = 0u;
+        AppleSmcArmPollTimer(dev, FALSE);
     }
     return STATUS_SUCCESS;
 }
@@ -1867,13 +2921,20 @@ AppleSmcEvtD0Exit(
     if (dev->IrqWorkItem != NULL) {
         WdfWorkItemFlush(dev->IrqWorkItem);
     }
+    if (dev->SleepEpochWorkItem != NULL) {
+        WdfWorkItemFlush(dev->SleepEpochWorkItem);
+    }
 
-    /* Save & smoothly fade keyboard backlight to 0 and return active fans to SMC
+    /* Save & smoothly fade keyboard backlight to 0, fail-safe restore CH0C=0 & ACLC=0
+     * (so MacBook can NEVER be left unable to charge!), and return active fans to SMC
      * firmware automatic control before D3 sleep/shutdown (NEVER resets SMC ASC CPU). */
     if (dev->HardwareReady) {
         WdfWaitLockAcquire(dev->SmcLock, NULL);
         (void)AppleSmcSuspendKbdBacklightWithEl2Fallback(
             dev, (uint16_t)APPLE_SMC_KBD_BL_SLEEP_FADE_MS);
+        if (dev->SmcReady) {
+            (void)apple_charge_limit_failsafe_restore(&dev->ChargeLimit, &dev->Smc);
+        }
         if (dev->SmcReady && dev->FanCtrlReady) {
             (void)apple_fan_ctrl_restore_auto(&dev->FanCtrl, &dev->Smc);
         }
@@ -1892,6 +2953,20 @@ AppleSmcEvtReleaseHardware(
 
     PAPPLE_SMC_BATT_CONTEXT dev = AppleSmcGetContext(Device);
     (void)InterlockedExchange(&dev->InD0, 0);
+    (void)InterlockedCompareExchangePointer((volatile PVOID *)&g_ActiveSmcCtx, NULL, dev);
+
+    if (dev->PowerCbLowPowerEpoch != NULL) {
+        (void)PoUnregisterPowerSettingCallback(dev->PowerCbLowPowerEpoch);
+        dev->PowerCbLowPowerEpoch = NULL;
+    }
+    if (dev->PowerCbDisplayState != NULL) {
+        (void)PoUnregisterPowerSettingCallback(dev->PowerCbDisplayState);
+        dev->PowerCbDisplayState = NULL;
+    }
+    if (dev->PowerCbLidSwitch != NULL) {
+        (void)PoUnregisterPowerSettingCallback(dev->PowerCbLidSwitch);
+        dev->PowerCbLidSwitch = NULL;
+    }
 
     if (dev->ThermalTimer != NULL) {
         /* Double-stop after clearing InD0 eliminates one-shot re-arm race cleanly. */
@@ -1901,11 +2976,20 @@ AppleSmcEvtReleaseHardware(
     if (dev->IrqWorkItem != NULL) {
         WdfWorkItemFlush(dev->IrqWorkItem);
     }
+    if (dev->SleepEpochWorkItem != NULL) {
+        WdfWorkItemFlush(dev->SleepEpochWorkItem);
+    }
+
+    /* Release any active PEP DVFS standby floor clamp before unloading */
+    ApplePepSetStandbyFloor(FALSE);
 
     if (dev->HardwareReady) {
         WdfWaitLockAcquire(dev->SmcLock, NULL);
         (void)AppleSmcSuspendKbdBacklightWithEl2Fallback(
             dev, (uint16_t)APPLE_SMC_KBD_BL_SLEEP_FADE_MS);
+        if (dev->SmcReady) {
+            (void)apple_charge_limit_failsafe_restore(&dev->ChargeLimit, &dev->Smc);
+        }
         if (dev->SmcReady && dev->FanCtrlReady) {
             (void)apple_fan_ctrl_restore_auto(&dev->FanCtrl, &dev->Smc);
         }
@@ -1986,8 +3070,12 @@ AppleSmcBattDeviceAdd(
     AsiWinVlinkOnPnpDeviceCreated(Driver);
 
     PAPPLE_SMC_BATT_CONTEXT dev = AppleSmcGetContext(device);
-    dev->Device     = device;
-    dev->BatteryTag = BATTERY_TAG_INVALID;
+    dev->Device               = device;
+    dev->BatteryTag           = BATTERY_TAG_INVALID;
+    dev->PendingLowPowerEpoch = -1;
+    apple_smc_pwrbtn_init(&dev->PwrBtn, true, APPLE_SMC_PWRBTN_DEFAULT_DEBOUNCE_MS);
+    apple_charge_limit_init(&dev->ChargeLimit);
+    apple_kbd_auto_bl_init(&dev->KbdAutoBl, false);
     KeInitializeEvent(&dev->RxEvent, SynchronizationEvent, FALSE);
 
     WDF_WORKITEM_CONFIG wiCfg;
@@ -1996,6 +3084,16 @@ AppleSmcBattDeviceAdd(
     WDF_OBJECT_ATTRIBUTES_INIT(&wiAttrs);
     wiAttrs.ParentObject = device;
     status = WdfWorkItemCreate(&wiCfg, &wiAttrs, &dev->IrqWorkItem);
+    if (!NT_SUCCESS(status)) {
+        return status;
+    }
+
+    WDF_WORKITEM_CONFIG sleepWiCfg;
+    WDF_WORKITEM_CONFIG_INIT(&sleepWiCfg, AppleSmcEvtSleepEpochWorkItem);
+    WDF_OBJECT_ATTRIBUTES sleepWiAttrs;
+    WDF_OBJECT_ATTRIBUTES_INIT(&sleepWiAttrs);
+    sleepWiAttrs.ParentObject = device;
+    status = WdfWorkItemCreate(&sleepWiCfg, &sleepWiAttrs, &dev->SleepEpochWorkItem);
     if (!NT_SUCCESS(status)) {
         return status;
     }

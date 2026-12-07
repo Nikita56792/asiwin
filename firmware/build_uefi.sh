@@ -1,12 +1,13 @@
 #!/usr/bin/env bash
 # Native macOS ARM64 LLVM (CLANGDWARF) build script for AsiWinPkg -> ASI_WIN_EFI.fd
 # Usage:
-#   ./build_uefi.sh [--soc qemu-virt|t6041|t8112] [--pl011|--hvc] [--no-selftest] [DEBUG|RELEASE]
+#   ./build_uefi.sh [--soc qemu-virt|t6041|t8112|t8132] [--pl011|--hvc] [--no-selftest] [DEBUG|RELEASE]
 set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-# shellcheck source=/Users/nikitasyzdykov/Desktop/w11/tools/env.sh
-source /Users/nikitasyzdykov/Desktop/w11/tools/env.sh
+REPO_ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
+# shellcheck source=../tools/env.sh
+source "$REPO_ROOT/tools/env.sh"
 
 SOC="QEMU_VIRT"
 CONSOLE_MODE=""
@@ -21,14 +22,15 @@ while [ $# -gt 0 ]; do
                 qemu-virt|QEMU_VIRT) SOC="QEMU_VIRT" ;;
                 t6041|T6041|m4-max)  SOC="T6041" ;;
                 t8112|T8112|m2)      SOC="T8112" ;;
-                *) echo "ERROR: unknown --soc '$1' (expected qemu-virt|t6041|t8112)" >&2; exit 2 ;;
+                t8132|T8132|m4)      SOC="T8132" ;;
+                *) echo "ERROR: unknown --soc '$1' (expected qemu-virt|t6041|t8112|t8132)" >&2; exit 2 ;;
             esac
             ;;
         --pl011)       CONSOLE_MODE="TRUE" ;;
         --hvc)         CONSOLE_MODE="FALSE" ;;
         --no-selftest) SELFTEST="FALSE" ;;
         DEBUG|RELEASE|NOOPT) TARGET="$1" ;;
-        *) echo "Usage: $0 [--soc qemu-virt|t6041|t8112] [--pl011|--hvc] [--no-selftest] [DEBUG|RELEASE]" >&2; exit 2 ;;
+        *) echo "Usage: $0 [--soc qemu-virt|t6041|t8112|t8132] [--pl011|--hvc] [--no-selftest] [DEBUG|RELEASE]" >&2; exit 2 ;;
     esac
     shift
 done

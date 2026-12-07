@@ -349,7 +349,7 @@ static void test_gtdt_and_fadt_variants(void)
 static void test_mcfg_dbg2_and_dynamic_sku(void)
 {
     uint8_t buf[8192];
-    char asl[65536];
+    static char asl[131072];
 
     /* Build a custom runtime 20-core Ultra-like topology (4E + 8P + 8P) */
     asi_soc_topology dyn = *asi_profile_find("t6041-16c");
@@ -448,21 +448,24 @@ static void test_mcfg_dbg2_and_dynamic_sku(void)
         CHECK(strstr(asl, "If ((Local0 < 2732) || (Local0 > 4032))") != NULL &&
               strstr(asl, "Return (3082)") != NULL,
               "TZ00._TMP implements 2732..4032 (0..130C) safety clamp above _CRT (3832 / 110C)");
-        /* LID0, ADP0 & GED0 (events 0x01 LID, 0x02 AC, 0x04 THERM_TRIP) */
+        /* LID0, PWRB, ADP0 & GED0 (events 0x01 LID, 0x02 AC, 0x04 THERM_TRIP, 0x08 PWRB) */
         CHECK(strstr(asl, "Device (LID0)") != NULL && strstr(asl, "Name (_HID, \"PNP0C0D\")") != NULL &&
               strstr(asl, "If (\\_SB.LIDC == 1)") != NULL,
               "T8112 DSDT emits LID0 (PNP0C0D) reading LIDC");
+        CHECK(strstr(asl, "Device (PWRB)") != NULL && strstr(asl, "Name (_HID, \"PNP0C0C\")") != NULL,
+              "T8112 DSDT emits PWRB (PNP0C0C) power button for S0ix wake");
         CHECK(strstr(asl, "Device (ADP0)") != NULL && strstr(asl, "Name (_HID, \"ACPI0003\")") != NULL &&
               strstr(asl, "Method (_PSR, 0, NotSerialized)") != NULL &&
               strstr(asl, "If (\\_SB.ACON != 0)") != NULL,
               "T8112 DSDT emits ADP0 (ACPI0003) reading ACON");
         CHECK(strstr(asl, "Device (GED0)") != NULL && strstr(asl, "Name (_HID, \"ACPI0013\")") != NULL &&
-              strstr(asl, "Interrupt (ResourceConsumer, Edge, ActiveHigh, Exclusive) { 716 }") != NULL &&
+              strstr(asl, "Interrupt (ResourceConsumer, Edge, ActiveHigh, ExclusiveAndWake) { 716 }") != NULL &&
               strstr(asl, "Notify (\\_SB.LID0, 0x80)") != NULL &&
               strstr(asl, "Notify (\\_SB.ADP0, 0x80)") != NULL &&
               strstr(asl, "Notify (\\_SB.SMC0, 0x80)") != NULL &&
-              strstr(asl, "Notify (\\_SB.TZ00, 0x80)") != NULL,
-              "T8112 DSDT emits GED0 dispatching 0x01 LID0, 0x02 ADP0/SMC0, 0x04 TZ00");
+              strstr(asl, "Notify (\\_SB.TZ00, 0x80)") != NULL &&
+              strstr(asl, "Notify (\\_SB.PWRB, 0x80)") != NULL,
+              "T8112 DSDT emits wake-capable GED0 dispatching 0x01 LID0, 0x02 ADP0/SMC0, 0x04 TZ00, 0x08 PWRB");
         /* PEP0 0x80000 E/P-cluster DVFS MMIO, AGX0 SGX+gfx-asc, ATC1 +atc-phy1, UCM0 _UPC/_PLD, XHC0 */
         const char *xhc0_pos = strstr(asl, "Device (XHC0)");
         const char *xhc1_pos = strstr(asl, "Device (XHC1)");
@@ -492,6 +495,12 @@ static void test_mcfg_dbg2_and_dynamic_sku(void)
         }
         const char *ucm0_pos = strstr(asl, "Device (UCM0)");
         const char *cam0_pos_chk = strstr(asl, "Device (CAM0)");
+        if (smc0_pos_chk && ucm0_pos) {
+            CHECK(strstr(smc0_pos_chk, "{ 501 }") != NULL &&
+                  strstr(smc0_pos_chk, "{ 501 }") < ucm0_pos &&
+                  (strstr(smc0_pos_chk, "{ 502 }") == NULL || strstr(smc0_pos_chk, "{ 502 }") > ucm0_pos),
+                  "T8112 SMC0 uses I2A recv-not-empty SPI 501 (NOT recv-empty 502)");
+        }
         if (ucm0_pos && cam0_pos_chk) {
             CHECK(strstr(ucm0_pos, "Name (_UPC,") < cam0_pos_chk &&
                   strstr(ucm0_pos, "Name (_PLD,") < cam0_pos_chk &&
@@ -529,17 +538,91 @@ static void test_mcfg_dbg2_and_dynamic_sku(void)
             CHECK(strstr(aud0_pos, "\\_SB.AWFL & 0x00040000") < pep0_pos,
                   "T8112 AUD0 _STA dynamically gated on AWFL bit 18 (0x00040000)");
         }
-        /* CAM0 dart-isp explicit BAR */
+        /* CAM0 BAR0..6 (isp, pmgr, gpio, CISP mbox, 3x DART-ISP T8110) + AWFL gating */
         const char *cam0_pos = strstr(asl, "Device (CAM0)");
         const char *atc0_pos_def = strstr(asl, "Device (ATC0)");
         CHECK(cam0_pos != NULL && atc0_pos_def != NULL && cam0_pos < atc0_pos_def,
               "T8112 emits CAM0 before ATC0");
         if (cam0_pos && atc0_pos_def) {
-            CHECK(strstr(cam0_pos, "0x000000022C4A8000") < atc0_pos_def,
-                  "T8112 CAM0 explicitly exposes dart-isp (0x22C4A8000)");
+            CHECK(strstr(cam0_pos, "0x000000022A000000") < atc0_pos_def &&
+                  strstr(cam0_pos, "0x000000023B700000") < atc0_pos_def &&
+                  strstr(cam0_pos, "0x000000023C260000") < atc0_pos_def &&
+                  strstr(cam0_pos, "0x000000022C4C4000") < atc0_pos_def &&
+                  strstr(cam0_pos, "0x000000022C4A8000") < atc0_pos_def &&
+                  strstr(cam0_pos, "0x000000022C4B4000") < atc0_pos_def &&
+                  strstr(cam0_pos, "0x000000022C4BC000") < atc0_pos_def,
+                  "T8112 CAM0 exposes BAR0..6: isp, pmgr, gpio, CISP mbox (0x22C4C4000), and 3x dart-isp (0x22C4A8000/B4000/BC000)");
             CHECK(strstr(cam0_pos, "\\_SB.AWFL & 0x00080000") < atc0_pos_def,
                   "T8112 CAM0 _STA dynamically gated on AWFL bit 19 (0x00080000)");
         }
+        /* Opt-in MED0 (APM08112 / APPL000E) & ANE0 (APN08112 / APPL8900) gated on AWFL bits 22 & 23 */
+        const char *med0_pos = strstr(asl, "Device (MED0)");
+        const char *ane0_pos = strstr(asl, "Device (ANE0)");
+        const char *tpm0_pos_w32 = strstr(asl, "Device (TPM0)");
+        CHECK(med0_pos != NULL && ane0_pos != NULL && tpm0_pos_w32 != NULL &&
+              med0_pos < ane0_pos && ane0_pos < tpm0_pos_w32,
+              "T8112 emits opt-in MED0 and ANE0 before TPM0");
+        if (med0_pos && ane0_pos) {
+            CHECK(strstr(med0_pos, "Name (_HID, \"APM08112\")") < ane0_pos &&
+                  strstr(med0_pos, "Name (_CID, \"APPL000E\")") < ane0_pos,
+                  "T8112 MED0 declares _HID=APM08112 and _CID=APPL000E");
+            CHECK(strstr(med0_pos, "0x0000000268000000") < ane0_pos &&
+                  strstr(med0_pos, "0x0000000269010000") < ane0_pos &&
+                  strstr(med0_pos, "0x0000000269014000") < ane0_pos &&
+                  strstr(med0_pos, "0x0000000267100000") < ane0_pos &&
+                  strstr(med0_pos, "0x0000000267800000") < ane0_pos &&
+                  strstr(med0_pos, "0x0000000267050000") < ane0_pos &&
+                  strstr(med0_pos, "0x0000000267030000") < ane0_pos &&
+                  strstr(med0_pos, "0x0000000267040000") < ane0_pos &&
+                  strstr(med0_pos, "0x0000000265000000") < ane0_pos &&
+                  strstr(med0_pos, "0x0000000265004000") < ane0_pos &&
+                  strstr(med0_pos, "0x0000000265008000") < ane0_pos &&
+                  strstr(med0_pos, "0x000000026500C000") < ane0_pos,
+                  "T8112 MED0 exposes non-overlapping AVD0, DART-AVD, AVE0, DART-AVE, and AJP0/1+DARTs");
+            CHECK(strstr(med0_pos, "{ 719 }") < ane0_pos &&
+                  strstr(med0_pos, "{ 720 }") < ane0_pos &&
+                  strstr(med0_pos, "{ 721 }") < ane0_pos,
+                  "T8112 MED0 uses non-colliding SPIs 719, 720, 721 (leaving 718 for GFX-ASC)");
+            CHECK(strstr(med0_pos, "{ 718 }") == NULL || strstr(med0_pos, "{ 718 }") > ane0_pos,
+                  "T8112 MED0 does NOT use reserved GFX-ASC SPI 718");
+            CHECK(strstr(med0_pos, "\\_SB.AWFL & 0x00400000") < ane0_pos,
+                  "T8112 MED0 _STA dynamically gated on opt-in AWFL bit 22 (0x00400000)");
+        }
+        if (ane0_pos && tpm0_pos_w32) {
+            CHECK(strstr(ane0_pos, "Name (_HID, \"APN08112\")") < tpm0_pos_w32 &&
+                  strstr(ane0_pos, "Name (_CID, \"APPL8900\")") < tpm0_pos_w32,
+                  "T8112 ANE0 declares _HID=APN08112 and _CID=APPL8900");
+            CHECK(strstr(ane0_pos, "0x000000026A000000") < tpm0_pos_w32 &&
+                  strstr(ane0_pos, "0x000000026B800000") < tpm0_pos_w32 &&
+                  strstr(ane0_pos, "0x000000026B810000") < tpm0_pos_w32 &&
+                  strstr(ane0_pos, "0x000000026B820000") < tpm0_pos_w32 &&
+                  strstr(ane0_pos, "0x000000026B804000") < tpm0_pos_w32 &&
+                  strstr(ane0_pos, "0x000000023B724000") < tpm0_pos_w32,
+                  "T8112 ANE0 exposes trimmed /arm-io/ane + 4x /arm-io/dart-ane + aux reg[2]");
+            CHECK(strstr(ane0_pos, "{ 722 }") < tpm0_pos_w32,
+                  "T8112 ANE0 uses remapped SPI 722 (outside PCIe MSI [512..703])");
+            CHECK(strstr(ane0_pos, "\\_SB.AWFL & 0x00800000") < tpm0_pos_w32,
+                  "T8112 ANE0 _STA dynamically gated on opt-in AWFL bit 23 (0x00800000)");
+        }
+        /* Opt-in enablement toggle for MED0 and ANE0 */
+        asi_soc_topology t8112_opt = *t8112_def;
+        asi_topology_set_device_enabled(&t8112_opt, "MED0", true);
+        asi_topology_set_device_enabled(&t8112_opt, "ANE0", true);
+        int64_t tn_opt = asi_build_dsdt_asl(asl, sizeof asl, &t8112_opt);
+        CHECK(tn_opt > 0, "T8112 opt-in MED0+ANE0 DSDT builds");
+        {
+            const char *m_pos = strstr(asl, "Device (MED0)");
+            const char *a_pos = strstr(asl, "Device (ANE0)");
+            const char *t_pos = strstr(asl, "Device (TPM0)");
+            CHECK(m_pos && a_pos && t_pos &&
+                  strstr(m_pos, "Method (_STA, 0, NotSerialized) { Return (0x0F) }") < a_pos &&
+                  strstr(a_pos, "Method (_STA, 0, NotSerialized) { Return (0x0F) }") < t_pos,
+                  "Opt-in MED0 and ANE0 enablement emits _STA returning 0x0F");
+        }
+        /* Restore default T8112 ASL in buffer for subsequent checks */
+        tn_def = asi_build_dsdt_asl(asl, sizeof asl, t8112_def);
+        CHECK(tn_def > 0, "T8112 default DSDT rebuilds cleanly");
+        atc0_pos_def = strstr(asl, "Device (ATC0)");
         /* Dynamic AWFL marker & ATC0 tether protection */
         CHECK(strstr(asl, "Name (AWFL, 0xA5000000)") != NULL,
               "T8112 DSDT emits patchable AWFL marker 0xA5000000");
@@ -556,19 +639,56 @@ static void test_mcfg_dbg2_and_dynamic_sku(void)
         }
     }
 
-    /* S0ix (_LPI) + DP Alt-Mode (Port 1 ATC1 enabled, Port 0 tether ATC0 stays protected) */
+    /* S0ix (_LPI) + CPPC v3 (_CPC + \_SB._OSC) + DP Alt-Mode (Port 1 ATC1 enabled, Port 0 tether ATC0 stays protected) */
     asi_soc_topology s0ix = *asi_profile_find("t8112-8c");
+    CHECK(!s0ix.enable_cppc, "enable_cppc defaults to false");
     asi_topology_set_s0ix_enabled(&s0ix, true);
+    asi_topology_set_cppc_enabled(&s0ix, true);
     asi_topology_set_device_enabled(&s0ix, "ATC1", true);
     an = asi_build_dsdt_asl(asl, sizeof asl, &s0ix);
-    CHECK(an > 0, "T8112 DSDT with S0ix + DP Alt-Mode builds");
+    CHECK(an > 0, "T8112 DSDT with S0ix + CPPC v3 + DP Alt-Mode builds");
     CHECK(strstr(asl, "Name (_LPI, Package ()") != NULL, "S0ix DSDT emits _LPI on CPU devices");
-    CHECK(strstr(asl, "0x0000000000000001") != NULL, "S0ix _LPI emits LPI 1 PSCI standby 0x00000001");
-    CHECK(strstr(asl, "0x0000000000010001") != NULL, "S0ix _LPI emits LPI 2 PSCI retention 0x00010001");
+    CHECK(strstr(asl, "0x0000000000000001") != NULL, "S0ix _LPI emits State 0 PSCI standby 0x00000001");
+    CHECK(strstr(asl, "0x0000000000000002") != NULL, "S0ix _LPI emits State 1 PSCI CYC_OVRD core retention 0x00000002 (StateType=0)");
+    CHECK(strstr(asl, "0x0000000000010001") == NULL, "S0ix _LPI no longer uses legacy StateType=1 power-down 0x00010001");
     CHECK(strstr(asl, "\"WFI Standby\"") != NULL, "S0ix _LPI emits WFI Standby state name");
     CHECK(strstr(asl, "\"Core Retention\"") != NULL, "S0ix _LPI emits Core Retention state name");
-    const char *lpi2_pos = strstr(asl, "1000,\n                            100,\n                            1,\n                            1,");
-    CHECK(lpi2_pos != NULL, "S0ix _LPI State 2 (PSCI StateType=1 power-down) sets Arch. Context Lost Flags=1");
+    const char *lpi2_pos = strstr(asl, "100,\n                            40,\n                            1,\n                            0,");
+    CHECK(lpi2_pos != NULL, "S0ix _LPI State 1 (PSCI StateType=0 Core Retention) sets MinRes=100, WakeLat=40, ArchContextLost=0");
+    /* CPPC v3 \_SB._OSC + patchable CPPF marker + per-CPU _CPC Rev 3 (0xF4009000 + uid * 0x40) */
+    CHECK(strstr(asl, "Name (CPPF, 0x43505031)") != NULL, "CPPC DSDT emits patchable CPPF=0x43505031");
+    CHECK(strstr(asl, "0811B06E-4A27-44F9-8D60-3CBBC22E7B48") != NULL, "DSDT emits Platform-Wide \\_SB._OSC UUID");
+    CHECK(strstr(asl, "CDW2 &= 0xFFFFFEFF") != NULL && strstr(asl, "CDW2 &= 0xFFFFAF9F") != NULL,
+          "\\_SB._OSC masks OS-Initiated LPI (bit 8) and gates CPPC bits (5/6/12/14) on CPPF");
+    {
+        const char *cpu0_pos = strstr(asl, "Device (CPU0)");
+        const char *cpu1_pos = strstr(asl, "Device (CPU1)");
+        const char *cpu4_pos = strstr(asl, "Device (CPU4)");
+        const char *cpu7_pos = strstr(asl, "Device (CPU7)");
+        const char *com0_pos = strstr(asl, "Device (COM0)");
+        CHECK(cpu0_pos && cpu1_pos && cpu4_pos && cpu7_pos && com0_pos, "All CPU0..CPU7 present before COM0");
+        if (cpu0_pos && cpu1_pos && cpu4_pos && cpu7_pos && com0_pos) {
+            CHECK(strstr(cpu0_pos, "Name (_CPC, Package ()") < cpu1_pos &&
+                  strstr(cpu0_pos, "0x00000000F4009000, 0x03") < cpu1_pos &&
+                  strstr(cpu0_pos, "0x00000000F4009008, 0x04") < cpu1_pos &&
+                  strstr(cpu0_pos, "0x00000000F4009010, 0x04") < cpu1_pos &&
+                  strstr(cpu0_pos, "0x00000000F4009028, 0x03") < cpu1_pos &&
+                  strstr(cpu0_pos, "0x00000000F400902C, 0x03") < cpu1_pos &&
+                  strstr(cpu0_pos, "0x00000000F4009030, 0x03") < cpu1_pos &&
+                  strstr(cpu0_pos, "0x00000000F4009034, 0x03") < cpu1_pos,
+                  "T8112 CPU0 _CPC maps all 7 EL2 CPPC v3 registers at 0xF4009000 + {00,08,10,28,2C,30,34}");
+            CHECK(strstr(cpu1_pos, "0x00000000F4009040, 0x03") < cpu4_pos,
+                  "T8112 CPU1 _CPC uses 0x40-byte stride (0xF4009040)");
+            CHECK(strstr(cpu4_pos, "3492,") < cpu7_pos &&
+                  strstr(cpu4_pos, "0x00000000F4009100, 0x03") < cpu7_pos &&
+                  strstr(cpu4_pos, "0x00000000F4009108, 0x04") < cpu7_pos &&
+                  strstr(cpu4_pos, "0x00000000F4009110, 0x04") < cpu7_pos,
+                  "T8112 CPU4 (P-core) _CPC declares HighestPerf=3492 at 0xF4009100");
+            CHECK(strstr(cpu7_pos, "0x00000000F40091C0, 0x03") < com0_pos &&
+                  strstr(cpu7_pos, "0x00000000F40091F4, 0x03") < com0_pos,
+                  "T8112 CPU7 (P-core) _CPC maps Desired=0xF40091C0 & PerfLimited=0xF40091F4");
+        }
+    }
     const char *atc0_pos = strstr(asl, "Device (ATC0)");
     const char *atc1_pos = strstr(asl, "Device (ATC1)");
     CHECK(atc0_pos != NULL && atc1_pos != NULL && atc0_pos < atc1_pos,
@@ -605,6 +725,13 @@ static void test_mcfg_dbg2_and_dynamic_sku(void)
         CHECK(SENR_CAP_VUART_PL011 == (1u << 8), "SENR_CAP_VUART_PL011 == BIT(8)");
         CHECK(SENR_CAP_STANDALONE_XHC0 == (1u << 9), "SENR_CAP_STANDALONE_XHC0 == BIT(9)");
         CHECK(ASI_ACPI_AWFL_XHC0 == (1u << 21), "ASI_ACPI_AWFL_XHC0 == BIT(21)");
+        CHECK(ASI_ACPI_AWFL_MEDIA == (1u << 22), "ASI_ACPI_AWFL_MEDIA == BIT(22)");
+        CHECK(ASI_ACPI_AWFL_ANE == (1u << 23), "ASI_ACPI_AWFL_ANE == BIT(23)");
+        CHECK(ASI_GIC_PLAT_GFX_ASC_SPI == 718u, "ASI_GIC_PLAT_GFX_ASC_SPI == 718");
+        CHECK(ASI_GIC_PLAT_AVD0_SPI == 719u, "ASI_GIC_PLAT_AVD0_SPI == 719");
+        CHECK(ASI_GIC_PLAT_AVE0_SPI == 720u, "ASI_GIC_PLAT_AVE0_SPI == 720");
+        CHECK(ASI_GIC_PLAT_AJP0_SPI == 721u, "ASI_GIC_PLAT_AJP0_SPI == 721");
+        CHECK(ASI_GIC_PLAT_ANE0_SPI == 722u, "ASI_GIC_PLAT_ANE0_SPI == 722");
 
         asi_soc_topology vu = *asi_profile_find("t8112-8c");
         asi_topology_set_vuart_pl011(&vu);
@@ -644,7 +771,7 @@ static void test_mcfg_dbg2_and_dynamic_sku(void)
 static void test_all_builtin_profiles(void)
 {
     uint8_t buf[16384];
-    char asl[65536];
+    static char asl[131072];
     CHECK(asi_profile_count() == 7, "7 built-in profiles registered");
 
     for (size_t i = 0; i < asi_profile_count(); i++) {
@@ -711,18 +838,48 @@ static void test_no_mmio_overlaps_all_profiles(void)
 
         for (uint32_t s = 0; s < p->nstubs && s < ASI_ACPI_MAX_STUBS; s++) {
             const asi_device_stub *st = &p->stubs[s];
-            const uint64_t bases[6] = {
+            const uint64_t bases[7] = {
                 st->mmio_base, st->mmio2_base, st->mmio3_base,
-                st->mmio4_base, st->mmio5_base, st->mmio6_base
+                st->mmio4_base, st->mmio5_base, st->mmio6_base,
+                st->mmio7_base
             };
-            const uint64_t sizes[6] = {
+            const uint64_t sizes[7] = {
                 st->mmio_size, st->mmio2_size, st->mmio3_size,
-                st->mmio4_size, st->mmio5_size, st->mmio6_size
+                st->mmio4_size, st->mmio5_size, st->mmio6_size,
+                st->mmio7_size
             };
-            for (int r = 0; r < 6; r++) {
+            for (int r = 0; r < 7; r++) {
                 if (sizes[r] > 0) {
                     CHECK(bases[r] <= UINT64_MAX - sizes[r], "Stub MMIO does not overflow 64-bit");
                     spans[nspans++] = (mmio_span){ bases[r], bases[r] + sizes[r] - 1ULL, st->name };
+                }
+            }
+        }
+
+        if (p->media.present) {
+            for (uint32_t r = 0; r < p->media.nbars && r < ASI_ACPI_MAX_ACCEL_BARS; r++) {
+                if (p->media.bars[r].size > 0) {
+                    CHECK(p->media.bars[r].base <= UINT64_MAX - p->media.bars[r].size,
+                          "MED0 MMIO does not overflow 64-bit");
+                    spans[nspans++] = (mmio_span){
+                        p->media.bars[r].base,
+                        p->media.bars[r].base + p->media.bars[r].size - 1ULL,
+                        p->media.name ? p->media.name : "MED0"
+                    };
+                }
+            }
+        }
+
+        if (p->ane.present) {
+            for (uint32_t r = 0; r < p->ane.nbars && r < ASI_ACPI_MAX_ACCEL_BARS; r++) {
+                if (p->ane.bars[r].size > 0) {
+                    CHECK(p->ane.bars[r].base <= UINT64_MAX - p->ane.bars[r].size,
+                          "ANE0 MMIO does not overflow 64-bit");
+                    spans[nspans++] = (mmio_span){
+                        p->ane.bars[r].base,
+                        p->ane.bars[r].base + p->ane.bars[r].size - 1ULL,
+                        p->ane.name ? p->ane.name : "ANE0"
+                    };
                 }
             }
         }
@@ -771,7 +928,7 @@ static void test_no_irq_msi_collisions_all_profiles(void)
 
     for (size_t i = 0; i < asi_profile_count(); i++) {
         const asi_soc_topology *p = asi_profile_at(i);
-        irq_entry irqs[ASI_ACPI_MAX_STUBS * 2u + 4u];
+        irq_entry irqs[ASI_ACPI_MAX_STUBS * 2u + ASI_ACPI_MAX_ACCEL_IRQS * 2u + 8u];
         size_t nirqs = 0;
 
         bool has_msi = (p->msi_doorbell != 0ULL && p->msi_spi_count > 0u);
@@ -786,6 +943,24 @@ static void test_no_irq_msi_collisions_all_profiles(void)
                                                      : ASI_GIC_PLAT_GED0_SPI;
             irqs[nirqs++] = (irq_entry){ ged_irq, "GED0" };
             irqs[nirqs++] = (irq_entry){ ASI_PLAT_VUART0_SPI, "VUART0" };
+            if (strcmp(p->name, "t8112-8c") == 0) {
+                /* SPI 718 is reserved by T8112 GFX-ASC WDDM mailbox and must never collide */
+                irqs[nirqs++] = (irq_entry){ ASI_GIC_PLAT_GFX_ASC_SPI, "GFX_ASC_RESERVED" };
+            }
+        }
+
+        if (p->media.present) {
+            for (uint32_t r = 0; r < p->media.nirqs && r < ASI_ACPI_MAX_ACCEL_IRQS; r++) {
+                if (p->media.irqs[r] != 0u)
+                    irqs[nirqs++] = (irq_entry){ p->media.irqs[r], p->media.name ? p->media.name : "MED0" };
+            }
+        }
+
+        if (p->ane.present) {
+            for (uint32_t r = 0; r < p->ane.nirqs && r < ASI_ACPI_MAX_ACCEL_IRQS; r++) {
+                if (p->ane.irqs[r] != 0u)
+                    irqs[nirqs++] = (irq_entry){ p->ane.irqs[r], p->ane.name ? p->ane.name : "ANE0" };
+            }
         }
 
         /* Inspect ALL stubs regardless of enabled/_STA state (enabled AND disabled). */
@@ -799,6 +974,15 @@ static void test_no_irq_msi_collisions_all_profiles(void)
             if (strcmp(p->name, "t8112-8c") == 0 && st->name && strcmp(st->name, "AGX0") == 0) {
                 CHECK(st->irq == ASI_GIC_PLAT_AGX0_SPI,
                       "t8112-8c AGX0 IRQ remapped to ASI_GIC_PLAT_AGX0_SPI (714)");
+            }
+            if (strcmp(p->name, "t8112-8c") == 0 && st->name && strcmp(st->name, "SMC0") == 0) {
+                CHECK(st->irq == 501u,
+                      "t8112-8c SMC0 uses I2A recv-not-empty SPI 501 (NOT recv-empty 502)");
+            }
+            if ((strcmp(p->name, "t6041-16c") == 0 || strcmp(p->name, "t6041-14c") == 0) &&
+                st->name && strcmp(st->name, "SMC0") == 0) {
+                CHECK(st->irq == 999u,
+                      "t6041 SMC0 uses I2A recv-not-empty SPI 999 (NOT legacy 996)");
             }
             if ((strcmp(p->name, "t6041-16c") == 0 || strcmp(p->name, "t6041-14c") == 0) &&
                 st->name && strcmp(st->name, "CAM0") == 0) {

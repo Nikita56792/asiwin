@@ -264,6 +264,11 @@ apple_dvfs_status_t apple_dvfs_init(apple_dvfs_pep_t *pep,
                                     apple_soc_id_t soc_id,
                                     const apple_dvfs_mmio_ops_t *ops);
 
+/* Passively attach to clusters without writing CLUSTER_PSTATE (for EL2 CPPC v3 coexistence). */
+apple_dvfs_status_t apple_dvfs_init_passive(apple_dvfs_pep_t *pep,
+                                            apple_soc_id_t soc_id,
+                                            const apple_dvfs_mmio_ops_t *ops);
+
 /* Pure mapping helpers: Windows PoFx 0..100% <-> hardware P-state & exact OPP MHz. */
 uint32_t apple_dvfs_perf_pct_to_pstate(const apple_cluster_desc_t *desc, uint32_t perf_pct);
 uint32_t apple_dvfs_pstate_to_perf_pct(const apple_cluster_desc_t *desc, uint32_t pstate);
@@ -354,10 +359,24 @@ apple_dvfs_status_t apple_dvfs_set_cluster_thermal_ceiling(apple_dvfs_pep_t *pep
 apple_dvfs_status_t apple_dvfs_set_global_thermal_ceiling(apple_dvfs_pep_t *pep,
                                                           uint32_t ceiling_pct);
 
+/*
+ * Downward-only thermal ceiling enforcement for EL2 CPPC v3 coexistence:
+ *   - ceiling_pct >= 100%: zero MMIO accesses (leaves CLUSTER_PSTATE owned by EL2 CPPC v3).
+ *   - ceiling_pct <  100%: clamps any cluster currently running above cap_pstate downward,
+ *                          never boosting an idle cluster upward.
+ */
+apple_dvfs_status_t apple_dvfs_clamp_thermal_ceiling(apple_dvfs_pep_t *pep,
+                                                     uint32_t ceiling_pct);
+
 /* Two-tier thermal guardrail (>= 95 C soft throttle, >= 105 C hard guard, hysteresis). */
 apple_dvfs_status_t apple_dvfs_apply_thermal_temp(apple_dvfs_pep_t *pep,
                                                   int32_t temp_deci_c,
                                                   bool sensor_failed);
+
+/* Evaluate two-tier thermal guardrail hysteresis state and return ceiling_pct without MMIO writes. */
+uint32_t apple_dvfs_eval_thermal_temp(apple_dvfs_pep_t *pep,
+                                      int32_t temp_deci_c,
+                                      bool sensor_failed);
 
 /* WFI / Deep-Idle C-state coordination for Windows PoFx PEP. */
 apple_cstate_t apple_dvfs_select_cstate(uint32_t latency_limit_100ns,

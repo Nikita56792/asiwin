@@ -25,16 +25,18 @@ jobs:
       - name: Install ACPICA (iasl)
         run: brew install acpica
 
-      - name: Run all 8 driver test suites (ASan + UBSan + aarch64-pc-windows-msvc)
+      - name: Run all 10 driver test suites (ASan + UBSan + aarch64-pc-windows-msvc)
         run: |
           set -euo pipefail
           for drv in \
             apple-ans \
             apple-agx \
             apple-agx-vk \
+            apple-ane \
             apple-audio \
             apple-camera \
             apple-input \
+            apple-media \
             apple-power \
             apple-wlan-bt; do
             echo "::group::drivers/$drv"

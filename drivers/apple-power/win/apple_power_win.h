@@ -22,8 +22,10 @@
 
 #include "apple_dvfs_pep.h"
 #include "apple_smc_core.h"
+#include "apple_sleep_core.h"
 #include "apple_atc_phy.h"
 #include "apple_ucm_pd.h"
+#include "apple_power_ioctl.h"
 #include "asiwin_vlink_ioctl.h"
 
 #define APPLE_POWER_POOL_TAG            'rwPA'
@@ -52,6 +54,12 @@
 
 #define IOCTL_APPLE_POWER_GET_DP_ALTMODE \
     CTL_CODE(FILE_DEVICE_APPLE_POWER, 0x804u, METHOD_BUFFERED, FILE_READ_ACCESS)
+
+#define IOCTL_APPLE_POWER_GET_SLEEP_STATE \
+    CTL_CODE(FILE_DEVICE_APPLE_POWER, 0x805u, METHOD_BUFFERED, FILE_READ_ACCESS)
+
+#define IOCTL_APPLE_POWER_SET_SLEEP_POLICY \
+    CTL_CODE(FILE_DEVICE_APPLE_POWER, 0x806u, METHOD_BUFFERED, FILE_WRITE_ACCESS)
 
 #define APPLE_POWER_BL_FLAG_AUTO_ENABLED    0x00000001u
 #define APPLE_POWER_BL_FLAG_LID_SUSPENDED   0x00000002u
@@ -112,6 +120,60 @@ typedef struct _APPLE_POWER_TELEMETRY {
     uint32_t AutoKbdLevel;       /* Recommended keyboard backlight from ALS curve (0..255) */
 } APPLE_POWER_TELEMETRY, *PAPPLE_POWER_TELEMETRY;
 
+/* ==========================================================================
+ * Modern Standby (S0ix / DRIPS) & Lid-Closed Sleep IOCTL Contract
+ * ========================================================================== */
+#define APPLE_POWER_SLEEP_STATE_VERSION         1u
+#define APPLE_POWER_SLEEP_FLAG_LID_CLOSED       0x00000001u
+#define APPLE_POWER_SLEEP_FLAG_DISPLAY_OFF      0x00000002u
+#define APPLE_POWER_SLEEP_FLAG_LOW_POWER_EPOCH  0x00000004u
+#define APPLE_POWER_SLEEP_FLAG_DVFS_CLAMPED     0x00000008u
+#define APPLE_POWER_SLEEP_FLAG_KBD_BL_SUSPENDED 0x00000010u
+#define APPLE_POWER_SLEEP_FLAG_EL2_SUPPORTED    0x00000020u
+#define APPLE_POWER_SLEEP_FLAG_EL2_FALLBACK     0x00000040u
+#define APPLE_POWER_SLEEP_FLAG_AC_ONLINE        0x00000080u
+
+typedef struct _APPLE_POWER_SLEEP_STATE {
+    uint32_t Version;                /* APPLE_POWER_SLEEP_STATE_VERSION (1) */
+    uint32_t State;                  /* apple_sleep_state_t (0..4) */
+    uint32_t StandbyLevel;           /* APPLE_SLEEP_LEVEL_* (0..3) */
+    uint32_t Flags;                  /* Bitmask of APPLE_POWER_SLEEP_FLAG_* */
+    uint32_t El2Caps;                /* APPLE_SLEEP_CAP_* bitmask from EL2 GET_CAPS */
+    uint32_t PolicyFlags;            /* Active APPLE_SLEEP_POLICY_* */
+    uint32_t WakeMask;               /* Active APPLE_SLEEP_WAKE_* */
+    uint32_t LastWakeReason;         /* APPLE_SLEEP_WAKE_* of most recent wake */
+    uint32_t DripsEnterCount;        /* Count of STANDBY_DRIPS entries */
+    uint32_t LightStandbyCount;      /* Count of STANDBY_LIGHT entries */
+    uint32_t LidCloseCount;          /* Count of debounced lid-close edges */
+    uint32_t LidOpenCount;           /* Count of debounced lid-open edges */
+    uint32_t EntryBattMah;           /* Battery mAh at start of current/last standby */
+    uint32_t ExitBattMah;            /* Battery mAh at end of last standby */
+    uint32_t StandbyAvgMw;           /* Average discharge power during last standby (mW) */
+    uint32_t ActiveAvgMw;            /* Smoothed active discharge power (mW) */
+    uint64_t StandbyDurationMs;      /* Duration of last standby (ms) */
+    uint64_t TotalStandbyMs;         /* Cumulative standby duration (ms) */
+    uint64_t LastEl2ResidencyUs;     /* EL2 deep-idle residency of last standby (us) */
+    uint64_t TotalEl2ResidencyUs;    /* Cumulative EL2 deep-idle residency (us) */
+} APPLE_POWER_SLEEP_STATE, *PAPPLE_POWER_SLEEP_STATE;
+
+C_ASSERT(sizeof(APPLE_POWER_SLEEP_STATE) == 96u);
+
+#define APPLE_POWER_SLEEP_POLICY_OP_UPDATE      0u
+#define APPLE_POWER_SLEEP_POLICY_OP_RESET       1u
+#define APPLE_POWER_SLEEP_POLICY_OP_FORCE_WAKE  2u
+
+typedef struct _APPLE_POWER_SLEEP_POLICY_REQUEST {
+    uint32_t Operation;              /* APPLE_POWER_SLEEP_POLICY_OP_* */
+    uint32_t PolicyFlags;            /* Bitmask of APPLE_SLEEP_POLICY_* */
+    uint32_t WakeMask;               /* Bitmask of APPLE_SLEEP_WAKE_* */
+    uint32_t LidDebounceMs;          /* Polled MSLD debounce window (0..5000 ms) */
+    uint16_t SleepFadeMs;            /* Keyboard backlight fade-off duration (ms) */
+    uint16_t WakeFadeMs;             /* Keyboard backlight fade-on duration (ms) */
+    uint32_t Reserved;               /* Reserved, must be 0 */
+} APPLE_POWER_SLEEP_POLICY_REQUEST, *PAPPLE_POWER_SLEEP_POLICY_REQUEST;
+
+C_ASSERT(sizeof(APPLE_POWER_SLEEP_POLICY_REQUEST) == 24u);
+
 typedef enum _APPLE_POWER_DEV_ROLE {
     ApplePowerRoleUnknown = 0,
     ApplePowerRolePep,
@@ -147,14 +209,27 @@ uint32_t AppleUcmAckUsbRecycle(_In_ uint32_t PortIdx);
 uint32_t AppleUcmGetUsbRecycleCount(_In_ uint32_t PortIdx);
 
 /*
- * Thermal -> PEP coordination hooks:
- * Called by apple_smc_batt.c when dual-fan fail-safe or fanless M2 Air
- * thermal throttling updates the CPU DVFS ceiling or reports die temperature.
+ * Thermal & Modern Standby -> PEP coordination hooks:
+ * Called by apple_smc_batt.c for thermal guardrails and Modern Standby P1 floor clamp.
  */
 VOID ApplePepApplyGlobalThermalCeiling(_In_ uint32_t CeilingPct);
 VOID ApplePepApplyThermalTemp(_In_ int32_t PeakDeciC,
                               _In_ BOOLEAN SensorFailed,
                               _In_ uint32_t FanCtrlCeilingPct);
+VOID ApplePepSetStandbyFloor(_In_ BOOLEAN ClampFloor);
+
+/*
+ * PEP -> SMC Modern Standby low-power epoch bridge (asynchronous work item).
+ */
+VOID AppleSmcNotifyLowPowerEpoch(_In_ BOOLEAN EnteringLowPower);
+
+/*
+ * ARM64 SMCCC64 4-argument EL2 HVC leaf helper (asiwin_vlink_hvc.asm).
+ */
+uint64_t ApplePowerHvcCall4(_In_ uint64_t Fid,
+                            _In_ uint64_t Arg1,
+                            _In_ uint64_t Arg2,
+                            _In_ uint64_t Arg3);
 
 /*
  * Wave 1 \\.\AsiWinLink EL2 VLink Kernel Conduit lifecycle hooks (asiwin_vlink.c).

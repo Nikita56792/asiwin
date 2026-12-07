@@ -1,6 +1,6 @@
 /** @file
   AsiWinAgxWddmCore.h: Freestanding C11 Phase-2 Apple M2 (T8112 / G14G)
-  UEFI/ACPI contract builder for Borealis AppleAgxWddm (ACPI\APG08112) +
+  UEFI/ACPI contract builder for Borealis AppleAgxWddm (ACPI\APG28112) +
   1 GiB AGBP Backing Pool handoff.
 
   Contract parity:
@@ -326,7 +326,7 @@ asi_agx_patch_dsdt_rename_legacy_agx0 (
   size_t   dsdt_size
   );
 
-/* Build the complete ACPI 6.5 SSDT ("T8112AGX") defining \_SB.AGX0 (_HID = "APG08112")
+/* Build the complete ACPI 6.5 SSDT ("T8112AGX") defining \_SB.AGX0 (_HID = "APG28112")
  * with strict _CRS order [0..9] (+ optional [10] BootFB) and exactly 1 IRQ (gfx-asc).
  * Returns total SSDT byte length (> 0) on success, or negative ASI_AGX_WDDM_ERR_*. */
 int64_t

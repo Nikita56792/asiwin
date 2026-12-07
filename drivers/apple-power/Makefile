@@ -6,17 +6,17 @@ CC := clang
 endif
 BUILD ?= build
 
-CORE_HDRS := core/apple_dvfs_pep.h core/apple_smc_core.h core/apple_atc_phy.h core/apple_ucm_pd.h
-CORE_SRCS := core/apple_dvfs_pep.c core/apple_smc_core.c core/apple_atc_phy.c core/apple_ucm_pd.c
+CORE_HDRS := core/apple_dvfs_pep.h core/apple_smc_core.h core/apple_sleep_core.h core/apple_atc_phy.h core/apple_ucm_pd.h
+CORE_SRCS := core/apple_dvfs_pep.c core/apple_smc_core.c core/apple_sleep_core.c core/apple_atc_phy.c core/apple_ucm_pd.c
 TEST_SRC  := tests/test_apple_power.c
 TEST_BIN  := $(BUILD)/test_apple_power
 
 HOST_CFLAGS := -std=c11 -Wall -Wextra -Werror -Wpedantic -Wshadow -Wsign-conversion -O1 -g \
                -fsanitize=address,undefined -fno-omit-frame-pointer \
-               -Icore
+               -Icore -Iinclude
 
 MSVC_CFLAGS := --target=aarch64-pc-windows-msvc -std=c11 -ffreestanding -fno-builtin -mgeneral-regs-only \
-               -Wall -Wextra -Werror -Wpedantic -Wshadow -Wsign-conversion -Icore
+               -Wall -Wextra -Werror -Wpedantic -Wshadow -Wsign-conversion -Icore -Iinclude
 
 MSVC_OBJS := $(patsubst core/%.c,$(BUILD)/msvc/%.obj,$(CORE_SRCS))
 
@@ -30,7 +30,7 @@ $(BUILD):
 $(BUILD)/msvc:
 	@mkdir -p $(BUILD)/msvc
 
-$(TEST_BIN): $(CORE_SRCS) $(CORE_HDRS) $(TEST_SRC) win/asiwin_vlink_ioctl.h | $(BUILD)
+$(TEST_BIN): $(CORE_SRCS) $(CORE_HDRS) $(TEST_SRC) include/apple_power_ioctl.h win/asiwin_vlink_ioctl.h | $(BUILD)
 	$(CC) $(HOST_CFLAGS) $(CORE_SRCS) $(TEST_SRC) -o $@
 
 $(BUILD)/msvc/%.obj: core/%.c $(CORE_HDRS) | $(BUILD)/msvc

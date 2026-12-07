@@ -37,16 +37,21 @@
       <ExternalWarningLevel>TurnOffAllWarnings</ExternalWarningLevel>
       <LanguageStandard_C>stdc11</LanguageStandard_C>
     </ClCompile>
+    <Link>
+      <AdditionalDependencies>$(DDK_LIB_PATH)\ks.lib;%(AdditionalDependencies)</AdditionalDependencies>
+    </Link>
   </ItemDefinitionGroup>
   <ItemGroup>
     <ClCompile Include="apple_camera_kmdf.c" />
     <ClCompile Include="..\core\apple_isp_core.c" />
     <ClCompile Include="..\core\apple_isp_fw.c" />
+    <ClCompile Include="..\core\apple_isp_cisp.c" />
   </ItemGroup>
   <ItemGroup>
     <ClInclude Include="apple_camera_kmdf.h" />
     <ClInclude Include="..\core\apple_isp_core.h" />
     <ClInclude Include="..\core\apple_isp_fw.h" />
+    <ClInclude Include="..\core\apple_isp_cisp.h" />
   </ItemGroup>
   <ItemGroup>
     <Inf Include="AppleCamera.inf" />

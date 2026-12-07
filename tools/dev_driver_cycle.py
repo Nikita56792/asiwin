@@ -35,13 +35,16 @@ BRINGUP_DIR = W11_ROOT / "bringup"
 DRIVERS_ROOT = W11_ROOT / "drivers"
 WDK_BUILDER = TOOLS_DIR / "wdk_build" / "build_wdk_parallels.py"
 DEFAULT_SIGNED_ROOT = Path("/Volumes/w11-dev/drivers-build/wdk-signed")
-DEFAULT_VLINK_DEV = "/dev/cu.usbmodemJYP7XYVJC93"
-DEFAULT_PROXY_DEV = "/dev/cu.usbmodemJYP7XYVJC91"
 
 if str(TOOLS_DIR) not in sys.path:
     sys.path.insert(0, str(TOOLS_DIR))
 
 import asiwin_win_ctl as vlink_ctl  # noqa: E402
+
+DEFAULT_VLINK_DEV = vlink_ctl.DEFAULT_VLINK_DEV
+DEFAULT_PROXY_DEV = vlink_ctl.discover_usbmodem_dev(
+    "ASIWIN_M1N1_DEV", "1", "/dev/cu.usbmodemASIWIN0001"
+)
 
 # Canonical mapping from driver target name -> (driver_dir_name, is_boot_critical)
 DRIVER_CATALOG: dict[str, tuple[str | None, bool]] = {

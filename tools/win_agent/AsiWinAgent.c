@@ -43,6 +43,16 @@
  *       Queries IOCTL_ASIWIN_USB_HOTPLUG_STATE and prints Port 0 & Port 1 status.
  *   AsiWinAgent.exe --recycle-usb <0|1> [--device \\.\AsiWinLink]
  *       Safely quiesces xHCI, recycles EL2 USB PHY+DWC3, and restarts xHCI on demand.
+ *   AsiWinAgent.exe --power-status
+ *       Queries \\.\ApplePowerSMC telemetry, keyboard backlight, Modern Standby, and charge limit state.
+ *   AsiWinAgent.exe --kbd-backlight <0..255|auto|auto-on|auto-off> [--fade-ms <ms>]
+ *       Sets MacBook keyboard backlight level or ALS auto-backlight mode via \\.\ApplePowerSMC.
+ *   AsiWinAgent.exe --charge-limit <off|50..100> [--hysteresis <1..20>] [--no-magsafe-sync]
+ *       Configures SMC battery charge limit (CH0C) via \\.\ApplePowerSMC and prints JSON status.
+ *   AsiWinAgent.exe --magsafe-led <auto|off|green|amber|blink>
+ *       Configures MagSafe 3 LED mode (ACLC) via \\.\ApplePowerSMC and prints JSON status.
+ *   AsiWinAgent.exe --fn-mode <mac|standard> [--globe-switch <on|off>]
+ *       Configures AppleInput FnMode and optional GlobeLayoutSwitch registry parameters (JSON).
  */
 
 #ifndef _CRT_SECURE_NO_WARNINGS
@@ -95,7 +105,10 @@
 #define VLINK_MAGIC             0x4B4E4C56u /* "VLNK" little-endian */
 #define VLINK_HDR_SIZE          20u
 #define VLINK_MAX_PAYLOAD       (4u * 1024u * 1024u) /* 4 MiB max payload */
-#define VLINK_IOCTL_CHUNK       4096u
+/* Match kernel ASIWIN_VLINK_MAX_TRANSFER & EL2 HV_WIN_VLINK_MAX_XFER (16 KiB) */
+#define VLINK_IOCTL_CHUNK       16384u
+#define VLINK_RX_INIT_CAP       (256u * 1024u)
+#define VLINK_RX_DRAIN_MAX_OPS  4u
 #define VLINK_EXEC_MAX_OUTPUT   (2u * 1024u * 1024u) /* 2 MiB stdout+stderr capture cap */
 #define VLINK_EXEC_DEFAULT_MS   60000u
 #define VLINK_DL_DEFAULT_CHUNK  (256u * 1024u)
@@ -418,6 +431,62 @@ static void json_escape_append(char *dst, size_t dst_cap, size_t *pos, const cha
  * \\.\AsiWinLink IOCTL Transport Layer (Buffered Stream Reassembly)
  * ============================================================================ */
 
+/* Dynamic winmm.dll timer boost: only armed during >=4 KiB bulk frame transfers
+ * so idle Modern Standby (S0ix/DRIPS) residency is unaffected while eliminating
+ * 15.625 ms default-tick stalls between USB-C CDC bulk URBs. */
+typedef UINT (WINAPI *PFN_timeBeginPeriod)(UINT uPeriod);
+typedef UINT (WINAPI *PFN_timeEndPeriod)(UINT uPeriod);
+
+typedef struct _WINMM_TIMER_API {
+    HMODULE             hmod;
+    PFN_timeBeginPeriod BeginPeriod;
+    PFN_timeEndPeriod   EndPeriod;
+    int                 loaded;
+} WINMM_TIMER_API;
+
+static INIT_ONCE       g_winmm_init_once = INIT_ONCE_STATIC_INIT;
+static WINMM_TIMER_API g_winmm;
+
+static BOOL CALLBACK winmm_init_once_cb(PINIT_ONCE init_once, PVOID param, PVOID *ctx)
+{
+    HMODULE h;
+    (void)init_once;
+    (void)param;
+    (void)ctx;
+
+    memset(&g_winmm, 0, sizeof(g_winmm));
+    h = LoadLibraryW(L"winmm.dll");
+    if (!h) {
+        return TRUE;
+    }
+    g_winmm.hmod        = h;
+    g_winmm.BeginPeriod = (PFN_timeBeginPeriod)GetProcAddress(h, "timeBeginPeriod");
+    g_winmm.EndPeriod   = (PFN_timeEndPeriod)GetProcAddress(h, "timeEndPeriod");
+    if (g_winmm.BeginPeriod && g_winmm.EndPeriod) {
+        g_winmm.loaded = 1;
+    } else {
+        FreeLibrary(h);
+        memset(&g_winmm, 0, sizeof(g_winmm));
+    }
+    return TRUE;
+}
+
+static int vlink_timer_boost_begin(void)
+{
+    InitOnceExecuteOnce(&g_winmm_init_once, winmm_init_once_cb, NULL, NULL);
+    if (g_winmm.loaded && g_winmm.BeginPeriod(1u) == 0u) {
+        return 1;
+    }
+    return 0;
+}
+
+static void vlink_timer_boost_end(int active)
+{
+    if (active && g_winmm.loaded) {
+        g_winmm.EndPeriod(1u);
+    }
+}
+
 typedef struct _VLINK_TRANSPORT {
     HANDLE   hdev;
     uint8_t *rx_buf;
@@ -438,7 +507,7 @@ static int vlink_transport_init(VLINK_TRANSPORT *vt)
 {
     memset(vt, 0, sizeof(*vt));
     vt->hdev = INVALID_HANDLE_VALUE;
-    vt->rx_cap = 128u * 1024u;
+    vt->rx_cap = VLINK_RX_INIT_CAP;
     vt->rx_buf = (uint8_t *)malloc(vt->rx_cap);
     return vt->rx_buf != NULL;
 }
@@ -514,10 +583,14 @@ static int vlink_query_status(VLINK_TRANSPORT *vt, VLINK_STATUS_INFO *out_status
 static int vlink_write_all(VLINK_TRANSPORT *vt, const uint8_t *data, size_t len)
 {
     size_t sent = 0;
+    unsigned busy_retries = 0;
+    int boosted = (len >= 4096u) ? vlink_timer_boost_begin() : 0;
+
     while (sent < len) {
         DWORD chunk = (DWORD)((len - sent) > VLINK_IOCTL_CHUNK ? VLINK_IOCTL_CHUNK : (len - sent));
         DWORD written = 0;
         if (vlink_is_stopping()) {
+            vlink_timer_boost_end(boosted);
             return 0;
         }
         if (!DeviceIoControl(
@@ -531,12 +604,21 @@ static int vlink_write_all(VLINK_TRANSPORT *vt, const uint8_t *data, size_t len)
                 NULL)) {
             DWORD err = GetLastError();
             if (err == ERROR_BUSY || err == ERROR_NOT_READY || err == ERROR_IO_PENDING) {
-                Sleep(5);
+                busy_retries++;
+                if (busy_retries <= 8u) {
+                    SwitchToThread();
+                } else if (busy_retries <= 32u) {
+                    Sleep(1);
+                } else {
+                    Sleep(5);
+                }
                 continue;
             }
             agent_log("IOCTL_ASIWIN_VLINK_WRITE failed (err=%lu)", (unsigned long)err);
+            vlink_timer_boost_end(boosted);
             return 0;
         }
+        busy_retries = 0;
         if (written == 0) {
             /* Driver may report 0 bytes written via Information when METHOD_BUFFERED accepts full chunk */
             sent += chunk;
@@ -544,26 +626,32 @@ static int vlink_write_all(VLINK_TRANSPORT *vt, const uint8_t *data, size_t len)
             sent += written;
         }
     }
+    vlink_timer_boost_end(boosted);
     return 1;
 }
 
 static int vlink_rx_refill(VLINK_TRANSPORT *vt)
 {
-    uint8_t tmp[VLINK_IOCTL_CHUNK];
-    DWORD got = 0;
-    size_t avail = vt->rx_tail - vt->rx_head;
+    size_t total_got = 0;
+    unsigned op;
 
-    if (vt->rx_head > 0) {
-        if (avail > 0) {
-            memmove(vt->rx_buf, vt->rx_buf + vt->rx_head, avail);
-        }
+    if (vt->rx_head == vt->rx_tail) {
+        vt->rx_head = 0;
+        vt->rx_tail = 0;
+    } else if (vt->rx_head > 0 && (vt->rx_cap - vt->rx_tail) < VLINK_IOCTL_CHUNK) {
+        size_t avail = vt->rx_tail - vt->rx_head;
+        memmove(vt->rx_buf, vt->rx_buf + vt->rx_head, avail);
         vt->rx_head = 0;
         vt->rx_tail = avail;
     }
 
-    if (vt->rx_cap - vt->rx_tail < sizeof(tmp)) {
+    if ((vt->rx_cap - vt->rx_tail) < VLINK_IOCTL_CHUNK) {
         size_t new_cap = vt->rx_cap * 2u;
-        uint8_t *grown = (uint8_t *)realloc(vt->rx_buf, new_cap);
+        uint8_t *grown;
+        if (new_cap < vt->rx_tail + VLINK_IOCTL_CHUNK) {
+            new_cap = vt->rx_tail + VLINK_IOCTL_CHUNK;
+        }
+        grown = (uint8_t *)realloc(vt->rx_buf, new_cap);
         if (!grown) {
             return -1;
         }
@@ -571,40 +659,64 @@ static int vlink_rx_refill(VLINK_TRANSPORT *vt)
         vt->rx_cap = new_cap;
     }
 
-    if (!DeviceIoControl(
-            vt->hdev,
-            IOCTL_ASIWIN_VLINK_READ,
-            NULL,
-            0,
-            tmp,
-            (DWORD)sizeof(tmp),
-            &got,
-            NULL)) {
-        DWORD err = GetLastError();
-        if (err == ERROR_NO_MORE_ITEMS || err == ERROR_SEM_TIMEOUT || err == ERROR_TIMEOUT) {
-            return 0;
+    /* Drain directly into vt->rx_buf (zero intermediate copy); batch up to
+     * VLINK_RX_DRAIN_MAX_OPS consecutive full 16 KiB IOCTLs when FIFO is saturated. */
+    for (op = 0; op < VLINK_RX_DRAIN_MAX_OPS; op++) {
+        DWORD got = 0;
+        size_t room = vt->rx_cap - vt->rx_tail;
+        DWORD req_sz = (room >= VLINK_IOCTL_CHUNK) ? (DWORD)VLINK_IOCTL_CHUNK : (DWORD)room;
+        if (req_sz == 0u) {
+            break;
         }
-        agent_log("IOCTL_ASIWIN_VLINK_READ failed (err=%lu)", (unsigned long)err);
-        return -1;
+        if (!DeviceIoControl(
+                vt->hdev,
+                IOCTL_ASIWIN_VLINK_READ,
+                NULL,
+                0,
+                vt->rx_buf + vt->rx_tail,
+                req_sz,
+                &got,
+                NULL)) {
+            DWORD err = GetLastError();
+            if (err == ERROR_NO_MORE_ITEMS || err == ERROR_SEM_TIMEOUT || err == ERROR_TIMEOUT) {
+                break;
+            }
+            if (total_got > 0u) {
+                break;
+            }
+            agent_log("IOCTL_ASIWIN_VLINK_READ failed (err=%lu)", (unsigned long)err);
+            return -1;
+        }
+        if (got == 0u) {
+            break;
+        }
+        vt->rx_tail += got;
+        total_got += got;
+        if (got < req_sz) {
+            break;
+        }
     }
 
-    if (got > 0) {
-        memcpy(vt->rx_buf + vt->rx_tail, tmp, got);
-        vt->rx_tail += got;
-    }
-    return (int)got;
+    return (int)total_got;
 }
 
-static int vlink_read_exact(VLINK_TRANSPORT *vt, uint8_t *dst, size_t need)
+static int vlink_read_exact_ex(VLINK_TRANSPORT *vt, uint8_t *dst, size_t need, int active_burst)
 {
     size_t copied = 0;
+    unsigned empty_polls = 0;
+
     while (copied < need) {
         size_t avail = vt->rx_tail - vt->rx_head;
         if (avail > 0) {
             size_t take = (need - copied) < avail ? (need - copied) : avail;
             memcpy(dst + copied, vt->rx_buf + vt->rx_head, take);
             vt->rx_head += take;
+            if (vt->rx_head == vt->rx_tail) {
+                vt->rx_head = 0;
+                vt->rx_tail = 0;
+            }
             copied += take;
+            empty_polls = 0;
             continue;
         }
         if (vlink_is_stopping()) {
@@ -615,8 +727,23 @@ static int vlink_read_exact(VLINK_TRANSPORT *vt, uint8_t *dst, size_t need)
             if (r < 0) {
                 return 0;
             }
-            if (r == 0) {
-                Sleep(10);
+            if (r > 0) {
+                empty_polls = 0;
+            } else {
+                if (!active_burst) {
+                    /* Idle link: preserve low-power 10 ms poll cadence */
+                    Sleep(10);
+                } else {
+                    /* Active frame in flight: fast adaptive backoff avoids 15.625 ms tick stalls */
+                    empty_polls++;
+                    if (empty_polls <= 32u) {
+                        SwitchToThread();
+                    } else if (empty_polls <= 96u) {
+                        Sleep(1);
+                    } else {
+                        Sleep(10);
+                    }
+                }
             }
         }
     }
@@ -666,7 +793,7 @@ static int vlink_recv_frame(VLINK_TRANSPORT *vt, VLINK_FRAME_HDR *out_hdr, uint8
     /* Scan stream until exact 4-byte "VLNK" magic aligns */
     while (matched < 4u) {
         uint8_t b = 0;
-        if (!vlink_read_exact(vt, &b, 1u)) {
+        if (!vlink_read_exact_ex(vt, &b, 1u, (matched > 0u) ? 1 : 0)) {
             return 0;
         }
         if (b == magic_bytes[matched]) {
@@ -680,7 +807,7 @@ static int vlink_recv_frame(VLINK_TRANSPORT *vt, VLINK_FRAME_HDR *out_hdr, uint8
     }
 
     memcpy(&out_hdr->magic, window, 4u);
-    if (!vlink_read_exact(vt, ((uint8_t *)out_hdr) + 4u, sizeof(*out_hdr) - 4u)) {
+    if (!vlink_read_exact_ex(vt, ((uint8_t *)out_hdr) + 4u, sizeof(*out_hdr) - 4u, 1)) {
         return 0;
     }
 
@@ -692,11 +819,16 @@ static int vlink_recv_frame(VLINK_TRANSPORT *vt, VLINK_FRAME_HDR *out_hdr, uint8
 
     if (out_hdr->payload_len > 0u) {
         uint8_t *buf = (uint8_t *)malloc(out_hdr->payload_len + 1u);
+        int boosted;
+        int ok_read;
         if (!buf) {
             vlink_send_error(vt, out_hdr->cmd, out_hdr->seq, "out of memory");
             return 0;
         }
-        if (!vlink_read_exact(vt, buf, out_hdr->payload_len)) {
+        boosted = (out_hdr->payload_len >= 4096u) ? vlink_timer_boost_begin() : 0;
+        ok_read = vlink_read_exact_ex(vt, buf, out_hdr->payload_len, 1);
+        vlink_timer_boost_end(boosted);
+        if (!ok_read) {
             free(buf);
             return 0;
         }
@@ -1234,7 +1366,7 @@ static int enable_shutdown_privilege(void)
     if (!OpenProcessToken(GetCurrentProcess(), TOKEN_ADJUST_PRIVILEGES | TOKEN_QUERY, &htok)) {
         return 0;
     }
-    if (!LookupPrivilegeValueW(NULL, SE_SHUTDOWN_NAME, &tp.Privileges[0].Luid)) {
+    if (!LookupPrivilegeValueW(NULL, L"SeShutdownPrivilege", &tp.Privileges[0].Luid)) {
         CloseHandle(htok);
         return 0;
     }
@@ -2572,6 +2704,743 @@ static int uninstall_service(void)
 }
 
 /* ============================================================================
+ * ApplePower SMC & AppleInput CLI Controls
+ * (--power-status, --kbd-backlight, --charge-limit, --magsafe-led, --fn-mode)
+ * Matches drivers/apple-power/win/apple_power_win.h (\\.\ApplePowerSMC)
+ * and AppleInput 1.0.0.12 HKLM\...\Services\AppleInput\Parameters
+ * ============================================================================ */
+
+#define ASIWIN_POWER_SMC_DEVICE_PATH          L"\\\\.\\ApplePowerSMC"
+#define ASIWIN_APPLE_INPUT_PARAMS_KEY         L"SYSTEM\\CurrentControlSet\\Services\\AppleInput\\Parameters"
+#define ASIWIN_FILE_DEVICE_APPLE_POWER        0x8000u
+
+#define ASIWIN_IOCTL_POWER_GET_BACKLIGHT \
+    CTL_CODE(ASIWIN_FILE_DEVICE_APPLE_POWER, 0x801u, METHOD_BUFFERED, FILE_READ_ACCESS)
+#define ASIWIN_IOCTL_POWER_SET_BACKLIGHT \
+    CTL_CODE(ASIWIN_FILE_DEVICE_APPLE_POWER, 0x802u, METHOD_BUFFERED, FILE_WRITE_ACCESS)
+#define ASIWIN_IOCTL_POWER_GET_TELEMETRY \
+    CTL_CODE(ASIWIN_FILE_DEVICE_APPLE_POWER, 0x803u, METHOD_BUFFERED, FILE_READ_ACCESS)
+#define ASIWIN_IOCTL_POWER_GET_SLEEP_STATE \
+    CTL_CODE(ASIWIN_FILE_DEVICE_APPLE_POWER, 0x805u, METHOD_BUFFERED, FILE_READ_ACCESS)
+
+/* ApplePower 1.0.0.15 Charge Limit & MagSafe LED IOCTL ABI (exact byte-for-byte contract) */
+#define IOCTL_APPLE_POWER_SET_CHARGE_LIMIT \
+    CTL_CODE(FILE_DEVICE_UNKNOWN, 0x807, METHOD_BUFFERED, FILE_ANY_ACCESS)
+#define IOCTL_APPLE_POWER_GET_CHARGE_LIMIT \
+    CTL_CODE(FILE_DEVICE_UNKNOWN, 0x808, METHOD_BUFFERED, FILE_ANY_ACCESS)
+#define IOCTL_APPLE_POWER_SET_MAGSAFE_LED \
+    CTL_CODE(FILE_DEVICE_UNKNOWN, 0x809, METHOD_BUFFERED, FILE_ANY_ACCESS)
+
+#define APPLE_POWER_CHARGE_LIMIT_VERSION       1u
+#define APPLE_POWER_CHARGE_LIMIT_FLAG_SYNC_LED 0x00000001u
+
+#define APPLE_POWER_MAGSAFE_LED_VERSION        1u
+#define APPLE_POWER_MAGSAFE_LED_AUTO           0u
+#define APPLE_POWER_MAGSAFE_LED_OFF            1u
+#define APPLE_POWER_MAGSAFE_LED_GREEN          2u
+#define APPLE_POWER_MAGSAFE_LED_AMBER          3u
+#define APPLE_POWER_MAGSAFE_LED_ERROR_BLINK    4u
+
+#define ASIWIN_BL_FLAG_AUTO_ENABLED           0x00000001u
+#define ASIWIN_BL_FLAG_LID_SUSPENDED          0x00000002u
+#define ASIWIN_BL_FLAG_HW_SUPPORTED           0x00000004u
+
+#define ASIWIN_BL_SET_AUTO_FROM_ALS           0x00000001u
+#define ASIWIN_BL_SET_ENABLE_AUTO             0x00000002u
+#define ASIWIN_BL_SET_DISABLE_AUTO            0x00000004u
+
+#define ASIWIN_TELEM_FLAG_BATT_VALID          0x00000001u
+#define ASIWIN_TELEM_FLAG_THERM_VALID         0x00000002u
+#define ASIWIN_TELEM_FLAG_LID_VALID           0x00000004u
+#define ASIWIN_TELEM_FLAG_LID_CLOSED          0x00000008u
+#define ASIWIN_TELEM_FLAG_ALS_VALID           0x00000010u
+#define ASIWIN_TELEM_FLAG_KBD_BL_VALID        0x00000020u
+#define ASIWIN_TELEM_FLAG_AC_ONLINE           0x00000040u
+
+typedef struct _ASIWIN_POWER_BACKLIGHT_STATE {
+    uint32_t Level;
+    uint32_t SavedLevel;
+    uint32_t RecommendedAutoLvl;
+    uint32_t Flags;
+} ASIWIN_POWER_BACKLIGHT_STATE;
+
+typedef struct _ASIWIN_POWER_BACKLIGHT_SET_REQ {
+    uint32_t Level;
+    uint32_t FadeMs;
+    uint32_t Flags;
+} ASIWIN_POWER_BACKLIGHT_SET_REQ;
+
+typedef struct _ASIWIN_POWER_TELEMETRY {
+    uint32_t Version;
+    uint32_t Flags;
+    uint32_t BatteryPowerState;
+    uint32_t BatterySocPct;
+    uint32_t BatteryVoltageMv;
+    int32_t  BatteryCurrentMa;
+    int32_t  BatteryRateMw;
+    uint32_t BatteryCycleCount;
+    int32_t  CpuTempDeciC;
+    int32_t  GpuTempDeciC;
+    int32_t  BatteryTempDeciC;
+    int32_t  PeakTempDeciC;
+    uint32_t FanCount;
+    uint32_t Fan0ActualRpm;
+    uint32_t Fan1ActualRpm;
+    uint32_t DvfsCeilingPct;
+    uint32_t KbdBacklightLevel;
+    uint32_t AlsLux;
+    uint32_t AutoKbdLevel;
+} ASIWIN_POWER_TELEMETRY;
+
+typedef struct _ASIWIN_POWER_SLEEP_STATE {
+    uint32_t Version;
+    uint32_t State;
+    uint32_t StandbyLevel;
+    uint32_t Flags;
+    uint32_t El2Caps;
+    uint32_t PolicyFlags;
+    uint32_t WakeMask;
+    uint32_t LastWakeReason;
+    uint32_t DripsEnterCount;
+    uint32_t LightStandbyCount;
+    uint32_t LidCloseCount;
+    uint32_t LidOpenCount;
+    uint32_t EntryBattMah;
+    uint32_t ExitBattMah;
+    uint32_t StandbyAvgMw;
+    uint32_t ActiveAvgMw;
+    uint64_t StandbyDurationMs;
+    uint64_t TotalStandbyMs;
+    uint64_t LastEl2ResidencyUs;
+    uint64_t TotalEl2ResidencyUs;
+} ASIWIN_POWER_SLEEP_STATE;
+
+typedef struct _APPLE_POWER_CHARGE_LIMIT_REQ {
+    uint32_t Version;        /* 1 */
+    uint32_t LimitPct;       /* 0 = disabled, or 50..100 (e.g. 80) */
+    uint32_t HysteresisPct;  /* 0 -> default 5 */
+    uint32_t Flags;          /* bit 0 = sync MagSafe LED (1) */
+} APPLE_POWER_CHARGE_LIMIT_REQ;
+
+typedef struct _APPLE_POWER_CHARGE_LIMIT_STATUS {
+    uint32_t Version;        /* 1 */
+    uint32_t LimitPct;
+    uint32_t HysteresisPct;
+    uint32_t Flags;
+    uint32_t Inhibiting;
+    uint32_t Ch0cRaw;
+    uint32_t AclcRaw;
+    uint32_t SocPct;
+} APPLE_POWER_CHARGE_LIMIT_STATUS;
+
+typedef struct _APPLE_POWER_MAGSAFE_LED_REQ {
+    uint32_t Version;        /* 1 */
+    uint32_t Mode;           /* 0=auto, 1=off, 2=green, 3=amber, 4=error_blink */
+} APPLE_POWER_MAGSAFE_LED_REQ;
+
+C_ASSERT(sizeof(ASIWIN_POWER_BACKLIGHT_STATE) == 16);
+C_ASSERT(sizeof(ASIWIN_POWER_BACKLIGHT_SET_REQ) == 12);
+C_ASSERT(sizeof(ASIWIN_POWER_TELEMETRY) == 76);
+C_ASSERT(sizeof(ASIWIN_POWER_SLEEP_STATE) == 96);
+C_ASSERT((uint32_t)IOCTL_APPLE_POWER_SET_CHARGE_LIMIT == 0x0022201Cu);
+C_ASSERT((uint32_t)IOCTL_APPLE_POWER_GET_CHARGE_LIMIT == 0x00222020u);
+C_ASSERT((uint32_t)IOCTL_APPLE_POWER_SET_MAGSAFE_LED  == 0x00222024u);
+C_ASSERT(sizeof(APPLE_POWER_CHARGE_LIMIT_REQ) == 16);
+C_ASSERT(sizeof(APPLE_POWER_CHARGE_LIMIT_STATUS) == 32);
+C_ASSERT(sizeof(APPLE_POWER_MAGSAFE_LED_REQ) == 8);
+
+static const char *magsafe_led_mode_label(uint32_t mode)
+{
+    switch (mode) {
+        case APPLE_POWER_MAGSAFE_LED_AUTO:        return "auto";
+        case APPLE_POWER_MAGSAFE_LED_OFF:         return "off";
+        case APPLE_POWER_MAGSAFE_LED_GREEN:       return "green";
+        case APPLE_POWER_MAGSAFE_LED_AMBER:       return "amber";
+        case APPLE_POWER_MAGSAFE_LED_ERROR_BLINK: return "blink";
+        default:                                  return "unknown";
+    }
+}
+
+static const char *sleep_state_label(uint32_t st)
+{
+    switch (st) {
+        case 0u: return "ACTIVE";
+        case 1u: return "DISPLAY_OFF";
+        case 2u: return "STANDBY_LIGHT";
+        case 3u: return "STANDBY_DRIPS";
+        case 4u: return "RESUMING";
+        default: return "UNKNOWN";
+    }
+}
+
+static HANDLE open_apple_power_smc(DWORD access)
+{
+    return CreateFileW(
+        ASIWIN_POWER_SMC_DEVICE_PATH,
+        access,
+        FILE_SHARE_READ | FILE_SHARE_WRITE,
+        NULL,
+        OPEN_EXISTING,
+        FILE_ATTRIBUTE_NORMAL,
+        NULL
+    );
+}
+
+static int run_power_status_cli(void)
+{
+    HANDLE hSmc;
+    ASIWIN_POWER_TELEMETRY telem;
+    ASIWIN_POWER_BACKLIGHT_STATE bl;
+    ASIWIN_POWER_SLEEP_STATE slp;
+    APPLE_POWER_CHARGE_LIMIT_STATUS cl;
+    DWORD br = 0;
+    int got_any = 0;
+
+    hSmc = open_apple_power_smc(GENERIC_READ);
+    if (hSmc == INVALID_HANDLE_VALUE) {
+        fprintf(stderr, "[AsiWinAgent] Failed to open %ls (err=%lu) - ensure ApplePower.sys is running.\n",
+                ASIWIN_POWER_SMC_DEVICE_PATH, (unsigned long)GetLastError());
+        return 1;
+    }
+
+    printf("AsiWinAgent %s - ApplePower SMC Telemetry & Modern Standby Status\n", ASIWIN_AGENT_VERSION);
+
+    memset(&telem, 0, sizeof(telem));
+    if (DeviceIoControl(hSmc, ASIWIN_IOCTL_POWER_GET_TELEMETRY, NULL, 0,
+                        &telem, (DWORD)sizeof(telem), &br, NULL) && br >= sizeof(telem)) {
+        got_any = 1;
+        printf("  Battery        : %s | SoC=%u%% | %u mV | %d mA | %d mW | cycles=%u | AC=%s\n",
+               (telem.Flags & ASIWIN_TELEM_FLAG_BATT_VALID) ? "VALID" : "UNAVAILABLE",
+               (unsigned)telem.BatterySocPct,
+               (unsigned)telem.BatteryVoltageMv,
+               (int)telem.BatteryCurrentMa,
+               (int)telem.BatteryRateMw,
+               (unsigned)telem.BatteryCycleCount,
+               (telem.Flags & ASIWIN_TELEM_FLAG_AC_ONLINE) ? "ONLINE" : "BATTERY");
+        printf("  Thermal        : %s | CPU=%.1fC GPU=%.1fC Batt=%.1fC Peak=%.1fC | Fans=%u (%u/%u RPM) | DVFS ceiling=%u%%\n",
+               (telem.Flags & ASIWIN_TELEM_FLAG_THERM_VALID) ? "VALID" : "UNAVAILABLE",
+               (double)telem.CpuTempDeciC / 10.0,
+               (double)telem.GpuTempDeciC / 10.0,
+               (double)telem.BatteryTempDeciC / 10.0,
+               (double)telem.PeakTempDeciC / 10.0,
+               (unsigned)telem.FanCount,
+               (unsigned)telem.Fan0ActualRpm,
+               (unsigned)telem.Fan1ActualRpm,
+               (unsigned)telem.DvfsCeilingPct);
+        printf("  Lid / ALS      : lid=%s | ALS=%u lux (%s) | auto_kbd=%u/255\n",
+               (telem.Flags & ASIWIN_TELEM_FLAG_LID_VALID)
+                   ? ((telem.Flags & ASIWIN_TELEM_FLAG_LID_CLOSED) ? "CLOSED" : "OPEN")
+                   : "UNAVAILABLE",
+               (unsigned)telem.AlsLux,
+               (telem.Flags & ASIWIN_TELEM_FLAG_ALS_VALID) ? "valid" : "stale",
+               (unsigned)telem.AutoKbdLevel);
+    } else {
+        printf("  Telemetry      : IOCTL 0x803 unavailable (err=%lu)\n", (unsigned long)GetLastError());
+    }
+
+    memset(&bl, 0, sizeof(bl));
+    if (DeviceIoControl(hSmc, ASIWIN_IOCTL_POWER_GET_BACKLIGHT, NULL, 0,
+                        &bl, (DWORD)sizeof(bl), &br, NULL) && br >= sizeof(bl)) {
+        got_any = 1;
+        printf("  Kbd Backlight  : level=%u/255 saved=%u/255 auto_rec=%u/255 hw=%s auto=%s lid_susp=%s\n",
+               (unsigned)bl.Level,
+               (unsigned)bl.SavedLevel,
+               (unsigned)bl.RecommendedAutoLvl,
+               (bl.Flags & ASIWIN_BL_FLAG_HW_SUPPORTED) ? "YES" : "NO",
+               (bl.Flags & ASIWIN_BL_FLAG_AUTO_ENABLED) ? "ON" : "OFF",
+               (bl.Flags & ASIWIN_BL_FLAG_LID_SUSPENDED) ? "YES" : "NO");
+    }
+
+    memset(&slp, 0, sizeof(slp));
+    if (DeviceIoControl(hSmc, ASIWIN_IOCTL_POWER_GET_SLEEP_STATE, NULL, 0,
+                        &slp, (DWORD)sizeof(slp), &br, NULL) && br >= sizeof(slp)) {
+        got_any = 1;
+        printf("  Modern Standby : state=%s(%u) level=%u flags=0x%08X el2_caps=0x%X\n",
+               sleep_state_label(slp.State),
+               (unsigned)slp.State,
+               (unsigned)slp.StandbyLevel,
+               (unsigned)slp.Flags,
+               (unsigned)slp.El2Caps);
+        printf("  Sleep Counters : DRIPS=%u light=%u lid_close=%u lid_open=%u | standby_avg=%u mW active_avg=%u mW\n",
+               (unsigned)slp.DripsEnterCount,
+               (unsigned)slp.LightStandbyCount,
+               (unsigned)slp.LidCloseCount,
+               (unsigned)slp.LidOpenCount,
+               (unsigned)slp.StandbyAvgMw,
+               (unsigned)slp.ActiveAvgMw);
+        printf("  Standby Time   : last=%llu ms total=%llu ms | EL2 residency=%llu ms\n",
+               (unsigned long long)slp.StandbyDurationMs,
+               (unsigned long long)slp.TotalStandbyMs,
+               (unsigned long long)(slp.TotalEl2ResidencyUs / 1000ULL));
+    } else {
+        printf("  Modern Standby : IOCTL 0x805 unavailable (err=%lu)\n", (unsigned long)GetLastError());
+    }
+
+    memset(&cl, 0, sizeof(cl));
+    if (DeviceIoControl(hSmc, IOCTL_APPLE_POWER_GET_CHARGE_LIMIT, NULL, 0,
+                        &cl, (DWORD)sizeof(cl), &br, NULL) && br >= (DWORD)sizeof(cl)) {
+        got_any = 1;
+        if (cl.LimitPct == 0u) {
+            printf("  Charge Limit   : OFF | hysteresis=%u%% | inhibiting=%s | CH0C=0x%02X | ACLC=0x%02X (%s) | SoC=%u%% | magsafe_sync=%s\n",
+                   (unsigned)cl.HysteresisPct,
+                   cl.Inhibiting ? "YES" : "NO",
+                   (unsigned)cl.Ch0cRaw,
+                   (unsigned)cl.AclcRaw,
+                   magsafe_led_mode_label(cl.AclcRaw),
+                   (unsigned)cl.SocPct,
+                   (cl.Flags & APPLE_POWER_CHARGE_LIMIT_FLAG_SYNC_LED) ? "ON" : "OFF");
+        } else {
+            printf("  Charge Limit   : %u%% (hysteresis=%u%%) | inhibiting=%s | CH0C=0x%02X | ACLC=0x%02X (%s) | SoC=%u%% | magsafe_sync=%s\n",
+                   (unsigned)cl.LimitPct,
+                   (unsigned)cl.HysteresisPct,
+                   cl.Inhibiting ? "YES" : "NO",
+                   (unsigned)cl.Ch0cRaw,
+                   (unsigned)cl.AclcRaw,
+                   magsafe_led_mode_label(cl.AclcRaw),
+                   (unsigned)cl.SocPct,
+                   (cl.Flags & APPLE_POWER_CHARGE_LIMIT_FLAG_SYNC_LED) ? "ON" : "OFF");
+        }
+    } else {
+        DWORD cl_err = GetLastError();
+        if (cl_err != ERROR_INVALID_FUNCTION && cl_err != ERROR_NOT_SUPPORTED) {
+            printf("  Charge Limit   : IOCTL 0x808 unavailable (err=%lu)\n", (unsigned long)cl_err);
+        }
+    }
+
+    CloseHandle(hSmc);
+    return got_any ? 0 : 1;
+}
+
+static int run_kbd_backlight_cli(const wchar_t *arg_val, uint32_t fade_ms)
+{
+    HANDLE hSmc;
+    ASIWIN_POWER_BACKLIGHT_SET_REQ req;
+    ASIWIN_POWER_BACKLIGHT_STATE bl;
+    DWORD br = 0;
+
+    memset(&req, 0, sizeof(req));
+    req.FadeMs = (fade_ms > 65535u) ? 65535u : fade_ms;
+
+    if (_wcsicmp(arg_val, L"auto") == 0 || _wcsicmp(arg_val, L"auto-on") == 0) {
+        req.Flags = ASIWIN_BL_SET_AUTO_FROM_ALS | ASIWIN_BL_SET_ENABLE_AUTO;
+    } else if (_wcsicmp(arg_val, L"auto-off") == 0) {
+        req.Flags = ASIWIN_BL_SET_DISABLE_AUTO;
+    } else {
+        wchar_t *endp = NULL;
+        unsigned long v;
+        if (arg_val[0] == L'\0' || arg_val[0] == L'-') {
+            fprintf(stderr, "[AsiWinAgent] Invalid --kbd-backlight value '%ls' (expected 0..255, auto, auto-on, auto-off).\n",
+                    arg_val);
+            return 1;
+        }
+        v = wcstoul(arg_val, &endp, 10);
+        if (endp == arg_val || *endp != L'\0' || v > 255ul) {
+            fprintf(stderr, "[AsiWinAgent] Invalid --kbd-backlight value '%ls' (expected 0..255, auto, auto-on, auto-off).\n",
+                    arg_val);
+            return 1;
+        }
+        req.Level = (uint32_t)v;
+        req.Flags = ASIWIN_BL_SET_DISABLE_AUTO;
+    }
+
+    hSmc = open_apple_power_smc(GENERIC_READ | GENERIC_WRITE);
+    if (hSmc == INVALID_HANDLE_VALUE) {
+        fprintf(stderr, "[AsiWinAgent] Failed to open %ls for write (err=%lu) - run elevated.\n",
+                ASIWIN_POWER_SMC_DEVICE_PATH, (unsigned long)GetLastError());
+        return 1;
+    }
+
+    if (_wcsicmp(arg_val, L"auto-off") == 0) {
+        memset(&bl, 0, sizeof(bl));
+        if (DeviceIoControl(hSmc, ASIWIN_IOCTL_POWER_GET_BACKLIGHT, NULL, 0,
+                            &bl, (DWORD)sizeof(bl), &br, NULL) && br >= sizeof(bl)) {
+            req.Level = bl.Level;
+        }
+    }
+
+    if (!DeviceIoControl(hSmc, ASIWIN_IOCTL_POWER_SET_BACKLIGHT,
+                         &req, (DWORD)sizeof(req), NULL, 0, &br, NULL)) {
+        fprintf(stderr, "[AsiWinAgent] IOCTL_APPLE_POWER_SET_BACKLIGHT failed (err=%lu).\n",
+                (unsigned long)GetLastError());
+        CloseHandle(hSmc);
+        return 1;
+    }
+
+    memset(&bl, 0, sizeof(bl));
+    if (DeviceIoControl(hSmc, ASIWIN_IOCTL_POWER_GET_BACKLIGHT, NULL, 0,
+                        &bl, (DWORD)sizeof(bl), &br, NULL) && br >= sizeof(bl)) {
+        printf("[AsiWinAgent] Keyboard backlight updated: level=%u/255 auto=%s auto_rec=%u/255 fade=%u ms\n",
+               (unsigned)bl.Level,
+               (bl.Flags & ASIWIN_BL_FLAG_AUTO_ENABLED) ? "ON" : "OFF",
+               (unsigned)bl.RecommendedAutoLvl,
+               (unsigned)req.FadeMs);
+    } else {
+        printf("[AsiWinAgent] Keyboard backlight command applied.\n");
+    }
+
+    CloseHandle(hSmc);
+    return 0;
+}
+
+static int parse_u32_decimal_range(const wchar_t *s, uint32_t min_val, uint32_t max_val, uint32_t *out_val)
+{
+    wchar_t *endp = NULL;
+    unsigned long v;
+
+    if (!s || !out_val || s[0] == L'\0' || s[0] == L'-' || s[0] == L'+') {
+        return 0;
+    }
+    v = wcstoul(s, &endp, 10);
+    if (endp == s || *endp != L'\0' || v < (unsigned long)min_val || v > (unsigned long)max_val) {
+        return 0;
+    }
+    *out_val = (uint32_t)v;
+    return 1;
+}
+
+static int run_charge_limit_cli(const wchar_t *limit_arg, uint32_t hysteresis_pct, int magsafe_sync)
+{
+    HANDLE hSmc;
+    APPLE_POWER_CHARGE_LIMIT_REQ req;
+    APPLE_POWER_CHARGE_LIMIT_STATUS st;
+    DWORD br = 0;
+    uint32_t limit_pct = 0u;
+    int have_status = 0;
+
+    if (!limit_arg || limit_arg[0] == L'\0') {
+        fprintf(stderr, "[AsiWinAgent] --charge-limit requires <status|off|50..100>.\n");
+        return 1;
+    }
+
+    if (_wcsicmp(limit_arg, L"status") == 0) {
+        DWORD br_get = 0;
+        hSmc = open_apple_power_smc(GENERIC_READ);
+        if (hSmc == INVALID_HANDLE_VALUE) {
+            fprintf(stderr, "[AsiWinAgent] Failed to open %ls for read (err=%lu).\n",
+                    ASIWIN_POWER_SMC_DEVICE_PATH, (unsigned long)GetLastError());
+            return 1;
+        }
+        memset(&st, 0, sizeof(st));
+        if (!DeviceIoControl(hSmc, IOCTL_APPLE_POWER_GET_CHARGE_LIMIT,
+                             NULL, 0, &st, (DWORD)sizeof(st), &br_get, NULL) ||
+            br_get < (DWORD)sizeof(st)) {
+            DWORD err = GetLastError();
+            fprintf(stderr, "[AsiWinAgent] IOCTL_APPLE_POWER_GET_CHARGE_LIMIT (0x%08lX) failed (err=%lu).\n",
+                    (unsigned long)IOCTL_APPLE_POWER_GET_CHARGE_LIMIT, (unsigned long)err);
+            CloseHandle(hSmc);
+            return 1;
+        }
+        CloseHandle(hSmc);
+        printf("{\"ok\":true,\"command\":\"charge-limit-status\",\"version\":%u,\"enabled\":%s,"
+               "\"limit_pct\":%u,\"hysteresis_pct\":%u,\"flags\":%u,\"magsafe_sync\":%s,"
+               "\"inhibiting\":%s,\"ch0c_raw\":%u,\"aclc_raw\":%u,\"soc_pct\":%u}\n",
+               (unsigned)st.Version,
+               (st.LimitPct != 0u) ? "true" : "false",
+               (unsigned)st.LimitPct,
+               (unsigned)st.HysteresisPct,
+               (unsigned)st.Flags,
+               (st.Flags & APPLE_POWER_CHARGE_LIMIT_FLAG_SYNC_LED) ? "true" : "false",
+               (st.Inhibiting != 0u) ? "true" : "false",
+               (unsigned)st.Ch0cRaw,
+               (unsigned)st.AclcRaw,
+               (unsigned)st.SocPct);
+        return 0;
+    }
+
+    if (_wcsicmp(limit_arg, L"off") == 0) {
+        limit_pct = 0u;
+    } else if (!parse_u32_decimal_range(limit_arg, 50u, 100u, &limit_pct)) {
+        fprintf(stderr, "[AsiWinAgent] Invalid --charge-limit value '%ls' (expected off or 50..100).\n",
+                limit_arg);
+        return 1;
+    }
+
+    if (hysteresis_pct != 0u && (hysteresis_pct < 1u || hysteresis_pct > 20u)) {
+        fprintf(stderr, "[AsiWinAgent] Invalid --hysteresis value %u (expected 1..20).\n",
+                (unsigned)hysteresis_pct);
+        return 1;
+    }
+
+    memset(&req, 0, sizeof(req));
+    req.Version       = APPLE_POWER_CHARGE_LIMIT_VERSION;
+    req.LimitPct      = limit_pct;
+    req.HysteresisPct = hysteresis_pct;
+    req.Flags         = magsafe_sync ? APPLE_POWER_CHARGE_LIMIT_FLAG_SYNC_LED : 0u;
+
+    hSmc = open_apple_power_smc(GENERIC_READ | GENERIC_WRITE);
+    if (hSmc == INVALID_HANDLE_VALUE) {
+        fprintf(stderr, "[AsiWinAgent] Failed to open %ls for write (err=%lu) - run elevated.\n",
+                ASIWIN_POWER_SMC_DEVICE_PATH, (unsigned long)GetLastError());
+        return 1;
+    }
+
+    memset(&st, 0, sizeof(st));
+    if (!DeviceIoControl(hSmc, IOCTL_APPLE_POWER_SET_CHARGE_LIMIT,
+                         &req, (DWORD)sizeof(req),
+                         &st, (DWORD)sizeof(st), &br, NULL)) {
+        DWORD err = GetLastError();
+        fprintf(stderr, "[AsiWinAgent] IOCTL_APPLE_POWER_SET_CHARGE_LIMIT (0x%08lX) failed (err=%lu).\n",
+                (unsigned long)IOCTL_APPLE_POWER_SET_CHARGE_LIMIT, (unsigned long)err);
+        CloseHandle(hSmc);
+        return 1;
+    }
+
+    if (br >= (DWORD)sizeof(st)) {
+        have_status = 1;
+    } else {
+        DWORD br_get = 0;
+        memset(&st, 0, sizeof(st));
+        if (DeviceIoControl(hSmc, IOCTL_APPLE_POWER_GET_CHARGE_LIMIT,
+                            NULL, 0,
+                            &st, (DWORD)sizeof(st), &br_get, NULL) &&
+            br_get >= (DWORD)sizeof(st)) {
+            have_status = 1;
+        }
+    }
+
+    CloseHandle(hSmc);
+
+    if (have_status) {
+        printf("{\"ok\":true,\"command\":\"charge-limit\",\"version\":%u,\"enabled\":%s,"
+               "\"limit_pct\":%u,\"hysteresis_pct\":%u,\"flags\":%u,\"magsafe_sync\":%s,"
+               "\"inhibiting\":%s,\"ch0c_raw\":%u,\"aclc_raw\":%u,\"soc_pct\":%u,"
+               "\"status_queried\":true}\n",
+               (unsigned)st.Version,
+               (st.LimitPct != 0u) ? "true" : "false",
+               (unsigned)st.LimitPct,
+               (unsigned)st.HysteresisPct,
+               (unsigned)st.Flags,
+               (st.Flags & APPLE_POWER_CHARGE_LIMIT_FLAG_SYNC_LED) ? "true" : "false",
+               (st.Inhibiting != 0u) ? "true" : "false",
+               (unsigned)st.Ch0cRaw,
+               (unsigned)st.AclcRaw,
+               (unsigned)st.SocPct);
+    } else {
+        uint32_t eff_hyst = (req.HysteresisPct != 0u) ? req.HysteresisPct : 5u;
+        printf("{\"ok\":true,\"command\":\"charge-limit\",\"version\":%u,\"enabled\":%s,"
+               "\"limit_pct\":%u,\"hysteresis_pct\":%u,\"flags\":%u,\"magsafe_sync\":%s,"
+               "\"inhibiting\":false,\"ch0c_raw\":0,\"aclc_raw\":0,\"soc_pct\":0,"
+               "\"status_queried\":false}\n",
+               (unsigned)req.Version,
+               (req.LimitPct != 0u) ? "true" : "false",
+               (unsigned)req.LimitPct,
+               (unsigned)eff_hyst,
+               (unsigned)req.Flags,
+               (req.Flags & APPLE_POWER_CHARGE_LIMIT_FLAG_SYNC_LED) ? "true" : "false");
+    }
+    return 0;
+}
+
+static int run_magsafe_led_cli(const wchar_t *mode_arg)
+{
+    HANDLE hSmc;
+    APPLE_POWER_MAGSAFE_LED_REQ req;
+    APPLE_POWER_CHARGE_LIMIT_STATUS st;
+    DWORD br = 0;
+    uint32_t mode = 0u;
+    int have_status = 0;
+
+    if (!mode_arg || mode_arg[0] == L'\0') {
+        fprintf(stderr, "[AsiWinAgent] --magsafe-led requires <auto|off|green|amber|blink>.\n");
+        return 1;
+    }
+
+    if (_wcsicmp(mode_arg, L"auto") == 0) {
+        mode = APPLE_POWER_MAGSAFE_LED_AUTO;
+    } else if (_wcsicmp(mode_arg, L"off") == 0) {
+        mode = APPLE_POWER_MAGSAFE_LED_OFF;
+    } else if (_wcsicmp(mode_arg, L"green") == 0) {
+        mode = APPLE_POWER_MAGSAFE_LED_GREEN;
+    } else if (_wcsicmp(mode_arg, L"amber") == 0) {
+        mode = APPLE_POWER_MAGSAFE_LED_AMBER;
+    } else if (_wcsicmp(mode_arg, L"blink") == 0 || _wcsicmp(mode_arg, L"error_blink") == 0) {
+        mode = APPLE_POWER_MAGSAFE_LED_ERROR_BLINK;
+    } else {
+        fprintf(stderr, "[AsiWinAgent] Invalid --magsafe-led value '%ls' (expected auto, off, green, amber, or blink).\n",
+                mode_arg);
+        return 1;
+    }
+
+    memset(&req, 0, sizeof(req));
+    req.Version = APPLE_POWER_MAGSAFE_LED_VERSION;
+    req.Mode    = mode;
+
+    hSmc = open_apple_power_smc(GENERIC_READ | GENERIC_WRITE);
+    if (hSmc == INVALID_HANDLE_VALUE) {
+        fprintf(stderr, "[AsiWinAgent] Failed to open %ls for write (err=%lu) - run elevated.\n",
+                ASIWIN_POWER_SMC_DEVICE_PATH, (unsigned long)GetLastError());
+        return 1;
+    }
+
+    if (!DeviceIoControl(hSmc, IOCTL_APPLE_POWER_SET_MAGSAFE_LED,
+                         &req, (DWORD)sizeof(req),
+                         NULL, 0, &br, NULL)) {
+        DWORD err = GetLastError();
+        fprintf(stderr, "[AsiWinAgent] IOCTL_APPLE_POWER_SET_MAGSAFE_LED (0x%08lX) failed (err=%lu).\n",
+                (unsigned long)IOCTL_APPLE_POWER_SET_MAGSAFE_LED, (unsigned long)err);
+        CloseHandle(hSmc);
+        return 1;
+    }
+
+    memset(&st, 0, sizeof(st));
+    if (DeviceIoControl(hSmc, IOCTL_APPLE_POWER_GET_CHARGE_LIMIT,
+                        NULL, 0,
+                        &st, (DWORD)sizeof(st), &br, NULL) &&
+        br >= (DWORD)sizeof(st)) {
+        have_status = 1;
+    }
+
+    CloseHandle(hSmc);
+
+    printf("{\"ok\":true,\"command\":\"magsafe-led\",\"version\":%u,\"mode\":%u,"
+           "\"mode_name\":\"%s\",\"aclc_raw\":%u,\"status_queried\":%s}\n",
+           (unsigned)req.Version,
+           (unsigned)req.Mode,
+           magsafe_led_mode_label(req.Mode),
+           (unsigned)(have_status ? st.AclcRaw : req.Mode),
+           have_status ? "true" : "false");
+    return 0;
+}
+
+static int reg_read_dword_opt(HKEY hkey, const wchar_t *name, DWORD *out_val)
+{
+    DWORD type = 0;
+    DWORD sz = (DWORD)sizeof(DWORD);
+    DWORD val = 0;
+
+    if (RegQueryValueExW(hkey, name, NULL, &type, (LPBYTE)&val, &sz) == ERROR_SUCCESS &&
+        type == REG_DWORD && sz == (DWORD)sizeof(DWORD)) {
+        *out_val = val;
+        return 1;
+    }
+    return 0;
+}
+
+static int run_fn_mode_cli(const wchar_t *fn_mode_arg, const wchar_t *globe_arg)
+{
+    HKEY hkey = NULL;
+    LONG rc;
+    int set_fn = 0;
+    int set_globe = 0;
+    DWORD fn_val = 0u;
+    DWORD globe_val = 0u;
+    DWORD cur_fn = 0u;
+    DWORD cur_globe = 0u;
+    int have_fn = 0;
+    int have_globe = 0;
+    char fn_json[32];
+    char fn_name_json[32];
+    char globe_json[32];
+    char globe_name_json[32];
+
+    if (fn_mode_arg != NULL) {
+        if (_wcsicmp(fn_mode_arg, L"mac") == 0) {
+            fn_val = 1u;
+            set_fn = 1;
+        } else if (_wcsicmp(fn_mode_arg, L"standard") == 0) {
+            fn_val = 0u;
+            set_fn = 1;
+        } else {
+            fprintf(stderr, "[AsiWinAgent] Invalid --fn-mode value '%ls' (expected mac or standard).\n",
+                    fn_mode_arg);
+            return 1;
+        }
+    }
+
+    if (globe_arg != NULL) {
+        if (_wcsicmp(globe_arg, L"on") == 0) {
+            globe_val = 1u;
+            set_globe = 1;
+        } else if (_wcsicmp(globe_arg, L"off") == 0) {
+            globe_val = 0u;
+            set_globe = 1;
+        } else {
+            fprintf(stderr, "[AsiWinAgent] Invalid --globe-switch value '%ls' (expected on or off).\n",
+                    globe_arg);
+            return 1;
+        }
+    }
+
+    if (!set_fn && !set_globe) {
+        fprintf(stderr, "[AsiWinAgent] --fn-mode requires <mac|standard> (and optional --globe-switch <on|off>).\n");
+        return 1;
+    }
+
+    rc = RegCreateKeyExW(
+        HKEY_LOCAL_MACHINE,
+        ASIWIN_APPLE_INPUT_PARAMS_KEY,
+        0,
+        NULL,
+        REG_OPTION_NON_VOLATILE,
+        KEY_READ | KEY_WRITE,
+        NULL,
+        &hkey,
+        NULL
+    );
+    if (rc != ERROR_SUCCESS) {
+        fprintf(stderr, "[AsiWinAgent] RegCreateKeyExW(AppleInput\\Parameters) failed (rc=%ld) - run elevated.\n",
+                (long)rc);
+        return 1;
+    }
+
+    if (set_fn) {
+        rc = RegSetValueExW(hkey, L"FnMode", 0, REG_DWORD, (const BYTE *)&fn_val, (DWORD)sizeof(fn_val));
+        if (rc != ERROR_SUCCESS) {
+            fprintf(stderr, "[AsiWinAgent] RegSetValueExW(FnMode) failed (rc=%ld).\n", (long)rc);
+            RegCloseKey(hkey);
+            return 1;
+        }
+    }
+
+    if (set_globe) {
+        rc = RegSetValueExW(hkey, L"GlobeLayoutSwitch", 0, REG_DWORD, (const BYTE *)&globe_val, (DWORD)sizeof(globe_val));
+        if (rc != ERROR_SUCCESS) {
+            fprintf(stderr, "[AsiWinAgent] RegSetValueExW(GlobeLayoutSwitch) failed (rc=%ld).\n", (long)rc);
+            RegCloseKey(hkey);
+            return 1;
+        }
+    }
+
+    have_fn    = reg_read_dword_opt(hkey, L"FnMode", &cur_fn);
+    have_globe = reg_read_dword_opt(hkey, L"GlobeLayoutSwitch", &cur_globe);
+    RegCloseKey(hkey);
+
+    if (have_fn) {
+        _snprintf(fn_json, sizeof(fn_json) - 1, "%lu", (unsigned long)cur_fn);
+        fn_json[sizeof(fn_json) - 1] = '\0';
+        _snprintf(fn_name_json, sizeof(fn_name_json) - 1, "\"%s\"",
+                  (cur_fn != 0u) ? "mac" : "standard");
+        fn_name_json[sizeof(fn_name_json) - 1] = '\0';
+    } else {
+        strcpy(fn_json, "null");
+        strcpy(fn_name_json, "null");
+    }
+
+    if (have_globe) {
+        _snprintf(globe_json, sizeof(globe_json) - 1, "%lu", (unsigned long)cur_globe);
+        globe_json[sizeof(globe_json) - 1] = '\0';
+        _snprintf(globe_name_json, sizeof(globe_name_json) - 1, "\"%s\"",
+                  (cur_globe != 0u) ? "on" : "off");
+        globe_name_json[sizeof(globe_name_json) - 1] = '\0';
+    } else {
+        strcpy(globe_json, "null");
+        strcpy(globe_name_json, "null");
+    }
+
+    printf("{\"ok\":true,\"command\":\"fn-mode\","
+           "\"registry_path\":\"HKLM\\\\SYSTEM\\\\CurrentControlSet\\\\Services\\\\AppleInput\\\\Parameters\","
+           "\"fn_mode\":%s,\"fn_mode_name\":%s,\"fn_mode_updated\":%s,"
+           "\"globe_layout_switch\":%s,\"globe_switch_name\":%s,\"globe_switch_updated\":%s}\n",
+           fn_json,
+           fn_name_json,
+           set_fn ? "true" : "false",
+           globe_json,
+           globe_name_json,
+           set_globe ? "true" : "false");
+    return 0;
+}
+
+/* ============================================================================
  * Win32 Service Entrypoints & Console Handler
  * ============================================================================ */
 
@@ -2677,6 +3546,19 @@ int wmain(int argc, wchar_t **argv)
     int mode_uninstall = 0;
     int mode_usb_status = 0;
     int mode_recycle_usb = 0;
+    int mode_power_status = 0;
+    int mode_kbd_backlight = 0;
+    int mode_charge_limit = 0;
+    int mode_magsafe_led = 0;
+    int mode_fn_mode = 0;
+    const wchar_t *kbd_bl_arg = NULL;
+    const wchar_t *charge_limit_arg = NULL;
+    const wchar_t *magsafe_led_arg = NULL;
+    const wchar_t *fn_mode_arg = NULL;
+    const wchar_t *globe_switch_arg = NULL;
+    uint32_t charge_hysteresis = 0u;
+    int charge_magsafe_sync = 1;
+    uint32_t kbd_fade_ms = 200u;
     uint32_t recycle_port_idx = 0;
     int no_start = 0;
 
@@ -2693,6 +3575,57 @@ int wmain(int argc, wchar_t **argv)
             mode_service = 1;
         } else if (_wcsicmp(argv[i], L"--usb-status") == 0) {
             mode_usb_status = 1;
+        } else if (_wcsicmp(argv[i], L"--power-status") == 0) {
+            mode_power_status = 1;
+        } else if (_wcsicmp(argv[i], L"--kbd-backlight") == 0) {
+            if ((i + 1) >= argc) {
+                fprintf(stderr, "[AsiWinAgent] --kbd-backlight requires <0..255|auto|auto-on|auto-off>.\n");
+                return 1;
+            }
+            mode_kbd_backlight = 1;
+            kbd_bl_arg = argv[++i];
+        } else if (_wcsicmp(argv[i], L"--fade-ms") == 0 && (i + 1) < argc) {
+            kbd_fade_ms = (uint32_t)wcstoul(argv[++i], NULL, 10);
+        } else if (_wcsicmp(argv[i], L"--charge-limit") == 0) {
+            if ((i + 1) >= argc) {
+                fprintf(stderr, "[AsiWinAgent] --charge-limit requires <off|50..100>.\n");
+                return 1;
+            }
+            mode_charge_limit = 1;
+            charge_limit_arg = argv[++i];
+        } else if (_wcsicmp(argv[i], L"--hysteresis") == 0) {
+            if ((i + 1) >= argc) {
+                fprintf(stderr, "[AsiWinAgent] --hysteresis requires <1..20>.\n");
+                return 1;
+            }
+            i++;
+            if (!parse_u32_decimal_range(argv[i], 1u, 20u, &charge_hysteresis)) {
+                fprintf(stderr, "[AsiWinAgent] Invalid --hysteresis value '%ls' (expected 1..20).\n", argv[i]);
+                return 1;
+            }
+        } else if (_wcsicmp(argv[i], L"--no-magsafe-sync") == 0) {
+            charge_magsafe_sync = 0;
+        } else if (_wcsicmp(argv[i], L"--magsafe-led") == 0) {
+            if ((i + 1) >= argc) {
+                fprintf(stderr, "[AsiWinAgent] --magsafe-led requires <auto|off|green|amber|blink>.\n");
+                return 1;
+            }
+            mode_magsafe_led = 1;
+            magsafe_led_arg = argv[++i];
+        } else if (_wcsicmp(argv[i], L"--fn-mode") == 0) {
+            if ((i + 1) >= argc) {
+                fprintf(stderr, "[AsiWinAgent] --fn-mode requires <mac|standard>.\n");
+                return 1;
+            }
+            mode_fn_mode = 1;
+            fn_mode_arg = argv[++i];
+        } else if (_wcsicmp(argv[i], L"--globe-switch") == 0) {
+            if ((i + 1) >= argc) {
+                fprintf(stderr, "[AsiWinAgent] --globe-switch requires <on|off>.\n");
+                return 1;
+            }
+            mode_fn_mode = 1;
+            globe_switch_arg = argv[++i];
         } else if (_wcsicmp(argv[i], L"--recycle-usb") == 0) {
             wchar_t *endp = NULL;
             unsigned long v;
@@ -2715,6 +3648,9 @@ int wmain(int argc, wchar_t **argv)
         } else if (_wcsicmp(argv[i], L"--device") == 0 && (i + 1) < argc) {
             wcsncpy(g_device_path, argv[++i], (sizeof(g_device_path) / sizeof(g_device_path[0])) - 1);
             g_device_path[(sizeof(g_device_path) / sizeof(g_device_path[0])) - 1] = L'\0';
+        } else if (_wcsicmp(argv[i], L"--charge-limit-status") == 0) {
+            mode_charge_limit = 1;
+            charge_limit_arg = L"status";
         } else if (_wcsicmp(argv[i], L"--help") == 0 || _wcsicmp(argv[i], L"-h") == 0) {
             printf("AsiWinAgent %s (Host <-> Windows EL2 VLink & USB-C Hot-Plug Agent)\n"
                    "Usage:\n"
@@ -2723,9 +3659,18 @@ int wmain(int argc, wchar_t **argv)
                    "  AsiWinAgent.exe --console [--device \\\\.\\AsiWinLink]\n"
                    "  AsiWinAgent.exe --service\n"
                    "  AsiWinAgent.exe --usb-status [--device \\\\.\\AsiWinLink]\n"
-                   "  AsiWinAgent.exe --recycle-usb <0|1> [--device \\\\.\\AsiWinLink]\n",
+                   "  AsiWinAgent.exe --recycle-usb <0|1> [--device \\\\.\\AsiWinLink]\n"
+                   "  AsiWinAgent.exe --power-status\n"
+                   "  AsiWinAgent.exe --kbd-backlight <0..255|auto|auto-on|auto-off> [--fade-ms <ms>]\n"
+                   "  AsiWinAgent.exe --charge-limit <status|off|50..100> [--hysteresis <1..20>] [--no-magsafe-sync]\n"
+                   "  AsiWinAgent.exe --charge-limit-status\n"
+                   "  AsiWinAgent.exe --magsafe-led <auto|off|green|amber|blink>\n"
+                   "  AsiWinAgent.exe --fn-mode <mac|standard> [--globe-switch <on|off>]\n",
                    ASIWIN_AGENT_VERSION);
             return 0;
+        } else {
+            fprintf(stderr, "[AsiWinAgent] Unknown argument '%ls'. Run with --help.\n", argv[i]);
+            return 2;
         }
     }
 
@@ -2740,6 +3685,21 @@ int wmain(int argc, wchar_t **argv)
     }
     if (mode_recycle_usb) {
         return run_recycle_usb_cli(recycle_port_idx);
+    }
+    if (mode_power_status) {
+        return run_power_status_cli();
+    }
+    if (mode_kbd_backlight) {
+        return run_kbd_backlight_cli(kbd_bl_arg, kbd_fade_ms);
+    }
+    if (mode_charge_limit) {
+        return run_charge_limit_cli(charge_limit_arg, charge_hysteresis, charge_magsafe_sync);
+    }
+    if (mode_magsafe_led) {
+        return run_magsafe_led_cli(magsafe_led_arg);
+    }
+    if (mode_fn_mode) {
+        return run_fn_mode_cli(fn_mode_arg, globe_switch_arg);
     }
     if (mode_console) {
         return run_console_mode();

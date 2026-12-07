@@ -2,7 +2,7 @@
 
 This document describes how to integrate the `agx_device_win32` winsys layer into a **copied** Mesa build tree (`/Volumes/w11-dev/mesa-win/`) to compile the full Mesa **Honeykrisp** Vulkan 1.3/1.4 ICD (`vulkan_asahi.dll`) for Windows 11 ARM64 targeting `AppleAgx.sys`.
 
-> **Read-Only Source Rule:** NEVER modify `/Users/nikitasyzdykov/Desktop/w11/source/mesa-main/`. Always copy it to `/Volumes/w11-dev/mesa-win/` (or run `scripts/build_mesa_honeykrisp_win.py`, which enforces this automatically).
+> **Read-Only Source Rule:** NEVER modify `<repo-root>/source/mesa-main/`. Always copy it to `/Volumes/w11-dev/mesa-win/` (or run `scripts/build_mesa_honeykrisp_win.py`, which enforces this automatically).
 
 ---
 

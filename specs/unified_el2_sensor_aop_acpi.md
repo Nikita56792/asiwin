@@ -9,7 +9,7 @@
 - **Статус:** `FROZEN`
 - **Целевые SoC:** `T8103 (M1)` / `T8112 (M2)` / `T6020/T6021 (M2 Pro/Max)` / `T8132 (M4)` / `T6041 (M4 Max)`
 - **Затронутые слои:** `[x] EL2 (m1n1)` `[x] EDK2/ACPI` `[x] INF` `[x] Kernel Driver (.sys)` `[ ] Usermode (.dll/ICD)` `[x] Tooling/Scripts`
-- **Контракты SSOT:** [hardware_contracts.json](file:///Users/nikitasyzdykov/Desktop/w11/specs/hardware_contracts.json) + [verify_specs.py](file:///Users/nikitasyzdykov/Desktop/w11/tools/verify_specs.py)
+- **Контракты SSOT:** [hardware_contracts.json](./hardware_contracts.json) + [verify_specs.py](../tools/verify_specs.py)
 
 ---
 

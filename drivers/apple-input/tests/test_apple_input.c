@@ -1240,6 +1240,7 @@ static void test_keyboard_fn_consumer_and_leds(void)
 {
     asi_kbd_state_t kbd;
     asi_kbd_state_init(&kbd);
+    asi_kbd_set_fn_mode(&kbd, ASI_FN_MODE_STANDARD);
     uint8_t krep[ASI_KBD_HID_REPORT_SIZE];
     uint8_t crep[ASI_CONSUMER_HID_REPORT_SIZE];
 
@@ -1621,6 +1622,7 @@ static void test_keyboard_fn_release_order_and_rollover(void)
 {
     asi_kbd_state_t kbd;
     asi_kbd_state_init(&kbd);
+    asi_kbd_set_fn_mode(&kbd, ASI_FN_MODE_STANDARD);
     uint8_t krep[ASI_KBD_HID_REPORT_SIZE];
     uint8_t crep[ASI_CONSUMER_HID_REPORT_SIZE];
 
@@ -1937,6 +1939,7 @@ static void test_sleep_teardown_release_contract(void)
     asi_mtp75_output_t out;
 
     asi_kbd_state_init(&kbd);
+    asi_kbd_set_fn_mode(&kbd, ASI_FN_MODE_STANDARD);
     asi_mtp75_init(&tp);
     asi_mt_tracker_reset(&tracker);
 
@@ -1958,6 +1961,7 @@ static void test_sleep_teardown_release_contract(void)
     CHECK(ptp_neutral[0] == ASI_PTP_REPORT_INPUT && ptp_neutral[33] == 0u && ptp_neutral[34] == 0u);
 
     asi_kbd_state_init(&kbd);
+    asi_kbd_set_fn_mode(&kbd, ASI_FN_MODE_STANDARD);
     asi_mtp75_init(&tp);
     asi_mt_tracker_reset(&tracker);
 
@@ -2101,9 +2105,13 @@ static void sim_kmdf_reset_input_states(sim_kmdf_s0ix_dev_t *dev, bool emit_rele
         }
     }
 
-    uint8_t saved_leds = dev->kbd.led_state;
+    uint8_t saved_leds    = dev->kbd.led_state;
+    bool    saved_fn_mode = dev->kbd.fn_media_default;
+    bool    saved_globe   = dev->kbd.globe_layout_switch;
     asi_kbd_state_init(&dev->kbd);
-    dev->kbd.led_state = saved_leds;
+    dev->kbd.led_state           = saved_leds;
+    dev->kbd.fn_media_default    = saved_fn_mode;
+    dev->kbd.globe_layout_switch = saved_globe;
 
     asi_mtp75_init(&dev->mtp75);
     dev->tp_prev_buttons = 0u;
@@ -2293,6 +2301,7 @@ static void test_s0ix_vhf_lifecycle_sleep_wake_contract(void)
     sim_kmdf_s0ix_dev_t dev;
     CHECK(sim_kmdf_prepare_hardware(&dev, ASI_TRANSPORT_DOCKCHANNEL_MTP,
                                     &dc_hw, NULL) == ASI_OK);
+    asi_kbd_set_fn_mode(&dev.kbd, ASI_FN_MODE_STANDARD);
     CHECK(dev.kbd_vhf.alive && dev.kbd_vhf.create_count == 1u &&
           dev.kbd_vhf.delete_count == 0u);
     CHECK(!dev.io_active && !dev.dc_poll_active && !dev.irq_enabled);
@@ -2350,6 +2359,7 @@ static void test_s0ix_vhf_lifecycle_sleep_wake_contract(void)
         /* VHF stays ALIVE across S0ix (0 VhfDelete calls!) */
         CHECK(dev.kbd_vhf.alive && dev.kbd_vhf.delete_count == 0u);
         CHECK(dev.kbd.led_state == ASI_HID_LED_CAPS_LOCK);
+        CHECK(!dev.kbd.fn_media_default && dev.kbd.globe_layout_switch);
 
         /* D0Exit quiesces transport without deleting VHF or duplicating releases */
         sim_dc_push_rx_bytes(&dc_hw, stale_bytes, 8u);
@@ -2910,16 +2920,19 @@ static void test_j413_trackpad_dims_and_dock_led_packet(void)
     CHECK(asi_get_le32(ptp_desc + 68u) == 453u);
     CHECK(asi_get_le32(ptp_desc + 89u) == 299u);
 
-    /* 2. Real Apple DockChannel-HID 24-byte Caps Lock LED TX packet & checksum */
+    /* 2. Real Apple DockChannel-HID 24-byte Caps Lock LED TX packet & checksum
+     *    (Asahi Linux dockchannel-hid.c: ch=0x11 CMD, sub_flags=0x40 OUT|SET) */
     uint8_t pkt[ASI_REAL_DCHID_LED_PKT_SIZE];
     CHECK(asi_dchid_build_real_led_packet(ASI_HID_LED_CAPS_LOCK | 0xE0u, pkt) == ASI_OK);
-    CHECK(pkt[0] == 8u);                   /* hdr_len */
-    CHECK(pkt[1] == 0x12u);                /* channel REPORT */
-    CHECK(asi_get_le16(pkt + 2u) == 12u);  /* pkt_len = 8 sub_hdr + 4 aligned payload */
-    CHECK(pkt[5] == 2u);                   /* iface KEYBOARD */
-    CHECK(asi_get_le16(pkt + 10u) == 2u);  /* sub_len = 2 */
-    CHECK(pkt[16] == ASI_KBD_REPORT_ID);   /* Report ID 0x01 */
-    CHECK(pkt[17] == ASI_HID_LED_CAPS_LOCK); /* Stray high bits masked */
+    CHECK(pkt[0] == 8u);                                /* hdr_len */
+    CHECK(pkt[1] == ASI_REAL_DCHID_CH_CMD);             /* channel 0x11 CMD */
+    CHECK(asi_get_le16(pkt + 2u) == 12u);               /* pkt_len = 8 sub_hdr + 4 aligned payload */
+    CHECK(pkt[4] == 0u);                                /* seq = 0 */
+    CHECK(pkt[5] == ASI_REAL_DCHID_IF_KBD);             /* iface 2 KEYBOARD */
+    CHECK(pkt[8] == ASI_REAL_DCHID_FLAGS_SET_OUTPUT);   /* flags = 0x40 (HID_OUTPUT_REPORT<<6 | SET) */
+    CHECK(asi_get_le16(pkt + 10u) == 2u);               /* sub_len = 2 */
+    CHECK(pkt[16] == ASI_KBD_REPORT_ID);                /* Report ID 0x01 */
+    CHECK(pkt[17] == ASI_HID_LED_CAPS_LOCK);            /* Stray high bits masked */
 
     /* Verify ones'-complement LE32 word sum across all 24 bytes == 0xFFFFFFFF */
     uint32_t word_sum = 0u;
@@ -2930,6 +2943,8 @@ static void test_j413_trackpad_dims_and_dock_led_packet(void)
 
     /* Caps Lock OFF packet also validates checksum */
     CHECK(asi_dchid_build_real_led_packet(0u, pkt) == ASI_OK);
+    CHECK(pkt[1] == ASI_REAL_DCHID_CH_CMD);
+    CHECK(pkt[8] == ASI_REAL_DCHID_FLAGS_SET_OUTPUT);
     CHECK(pkt[17] == 0u);
     word_sum = 0u;
     for (size_t i = 0u; i < sizeof(pkt); i += 4u) {
@@ -3048,6 +3063,7 @@ static void test_mtp75_to_5finger_ptp_translation_and_kbd_backlight(void)
     /* --- Part B: Fn+F5/F6 -> Keyboard Backlight BLKB (0..100% in 10% steps) --- */
     asi_kbd_state_t kbd;
     asi_kbd_state_init(&kbd);
+    asi_kbd_set_fn_mode(&kbd, ASI_FN_MODE_STANDARD);
     uint8_t krep[ASI_KBD_HID_REPORT_SIZE];
 
     /* Plain F5 / F6 without Fn pass through as F5/F6 with ZERO backlight step */
@@ -3519,6 +3535,767 @@ static void test_real_dockchannel_streaming_rx_d9_query_and_zero_stall(void)
     CHECK(parsed_dims.min_y == -180 && parsed_dims.max_y == 7020);
 }
 
+/* ==========================================================================
+ * Test 25: Mac14,2 (J413) Caps Lock Green LED — Descriptor, Wire Packet,
+ *          TX FIFO MMIO Sequence, TX-Full Fail-Safe & MTP CMD ACK
+ * ========================================================================== */
+
+typedef struct {
+    uint64_t data_base;
+    uint32_t tx_free;
+    uint8_t  tx_bytes[128];
+    size_t   tx_len;
+    uint32_t tx32_writes;
+    uint32_t bad_addr_accesses;
+} sim_real_dc_tx_t;
+
+static uint32_t sim_real_dc_mmio_rd32(void *ctx, uint64_t addr)
+{
+    sim_real_dc_tx_t *sim = (sim_real_dc_tx_t *)ctx;
+    if (addr == sim->data_base + ASI_REAL_DC_DATA_TX_FREE) {
+        return sim->tx_free;
+    }
+    sim->bad_addr_accesses++;
+    return 0xFFFFFFFFu;
+}
+
+static void sim_real_dc_mmio_wr32(void *ctx, uint64_t addr, uint32_t val)
+{
+    sim_real_dc_tx_t *sim = (sim_real_dc_tx_t *)ctx;
+    if (addr == sim->data_base + ASI_REAL_DC_DATA_TX32) {
+        if (sim->tx_len + 4u <= sizeof(sim->tx_bytes)) {
+            asi_put_le32(sim->tx_bytes + sim->tx_len, val);
+            sim->tx_len += 4u;
+        }
+        if (sim->tx_free >= 4u && sim->tx_free != 0xFFFFFFFFu) {
+            sim->tx_free -= 4u;
+        }
+        sim->tx32_writes++;
+        return;
+    }
+    sim->bad_addr_accesses++;
+}
+
+static bool desc_contains_seq(const uint8_t *desc, size_t desc_len,
+                              const uint8_t *seq, size_t seq_len)
+{
+    if (!desc || !seq || seq_len == 0u || seq_len > desc_len) {
+        return false;
+    }
+    for (size_t i = 0u; i + seq_len <= desc_len; ++i) {
+        if (memcmp(desc + i, seq, seq_len) == 0) {
+            return true;
+        }
+    }
+    return false;
+}
+
+static void test_caps_lock_led_descriptor_wire_tx_ack_and_failsafe(void)
+{
+    /* 1. Verify Keyboard HID Report Descriptors (standalone, MTP core, MTP combo)
+     *    declare Report ID 0x01 + Usage Page (LEDs 0x08) Output Report (5 bits + 3 pad) */
+    static const uint8_t k_kbd_id1_seq[] = {
+        0x05u, 0x01u, 0x09u, 0x06u, 0xA1u, 0x01u, 0x85u, 0x01u
+    };
+    static const uint8_t k_led_out_seq[] = {
+        0x95u, 0x05u, /* Report Count (5) */
+        0x75u, 0x01u, /* Report Size (1) */
+        0x05u, 0x08u, /* Usage Page (LEDs) */
+        0x19u, 0x01u, /* Usage Minimum (Num Lock) */
+        0x29u, 0x05u, /* Usage Maximum (Kana) */
+        0x91u, 0x02u, /* Output (Data,Var,Abs) */
+        0x95u, 0x01u, /* Report Count (1) */
+        0x75u, 0x03u, /* Report Size (3) */
+        0x91u, 0x01u  /* Output (Const) */
+    };
+
+    size_t kbd_len = 0u, mtp_core_len = 0u, mtp_combo_len = 0u;
+    const uint8_t *kbd_desc       = asi_hid_kbd_get_descriptor(&kbd_len);
+    const uint8_t *mtp_core_desc  = asi_hid_mtp_core_get_descriptor(&mtp_core_len);
+    const uint8_t *mtp_combo_desc = asi_hid_mtp_combo_get_descriptor(&mtp_combo_len);
+
+    CHECK(desc_contains_seq(kbd_desc, kbd_len, k_kbd_id1_seq, sizeof(k_kbd_id1_seq)));
+    CHECK(desc_contains_seq(kbd_desc, kbd_len, k_led_out_seq, sizeof(k_led_out_seq)));
+    CHECK(desc_contains_seq(mtp_core_desc, mtp_core_len, k_kbd_id1_seq, sizeof(k_kbd_id1_seq)));
+    CHECK(desc_contains_seq(mtp_core_desc, mtp_core_len, k_led_out_seq, sizeof(k_led_out_seq)));
+    CHECK(desc_contains_seq(mtp_combo_desc, mtp_combo_len, k_kbd_id1_seq, sizeof(k_kbd_id1_seq)));
+    CHECK(desc_contains_seq(mtp_combo_desc, mtp_combo_len, k_led_out_seq, sizeof(k_led_out_seq)));
+
+    /* 2. Verify Windows VHF LED Output Report parsing (Report ID 0x01, Caps Lock bit 0x02) */
+    asi_kbd_state_t kbd;
+    asi_kbd_state_init(&kbd);
+    uint8_t leds = 0xFFu;
+
+    const uint8_t rep_caps_on[2]  = { ASI_KBD_REPORT_ID, ASI_HID_LED_CAPS_LOCK };
+    const uint8_t rep_caps_off[2] = { ASI_KBD_REPORT_ID, 0x00u };
+    const uint8_t rep_zero_id[2]  = { 0x00u, ASI_HID_LED_NUM_LOCK | ASI_HID_LED_CAPS_LOCK };
+    const uint8_t rep_1byte[1]    = { ASI_HID_LED_CAPS_LOCK | 0xE0u };
+    const uint8_t rep_bad_id[2]   = { 0x05u, ASI_HID_LED_CAPS_LOCK };
+
+    CHECK(asi_hid_kbd_parse_leds_with_id(&kbd, ASI_KBD_REPORT_ID, rep_caps_on, 2u, &leds) == ASI_OK);
+    CHECK(leds == ASI_HID_LED_CAPS_LOCK && kbd.led_state == ASI_HID_LED_CAPS_LOCK);
+
+    CHECK(asi_hid_kbd_parse_leds_with_id(&kbd, ASI_KBD_REPORT_ID, rep_caps_off, 2u, &leds) == ASI_OK);
+    CHECK(leds == 0x00u && kbd.led_state == 0x00u);
+
+    /* Zero-prefixed buffer with out-of-band reportId=0x01 (VHF edge case) */
+    CHECK(asi_hid_kbd_parse_leds_with_id(&kbd, ASI_KBD_REPORT_ID, rep_zero_id, 2u, &leds) == ASI_OK);
+    CHECK(leds == (ASI_HID_LED_NUM_LOCK | ASI_HID_LED_CAPS_LOCK));
+    CHECK((leds & ASI_HID_LED_CAPS_LOCK) == ASI_HID_LED_CAPS_LOCK);
+
+    /* 1-byte stripped buffer masks padding bits [7:5] */
+    CHECK(asi_hid_kbd_parse_leds_with_id(&kbd, ASI_KBD_REPORT_ID, rep_1byte, 1u, &leds) == ASI_OK);
+    CHECK(leds == ASI_HID_LED_CAPS_LOCK);
+
+    /* Unrelated TLC Report ID (0x02 Mouse) rejected with ASI_ERR_PROTO, preserving kbd.led_state */
+    CHECK(asi_hid_kbd_parse_leds_with_id(&kbd, 0x02u, rep_caps_off, 2u, &leds) == ASI_ERR_PROTO);
+    CHECK(kbd.led_state == ASI_HID_LED_CAPS_LOCK);
+
+    /* Mismatched inline ID byte rejected with ASI_ERR_LENGTH */
+    CHECK(asi_hid_kbd_parse_leds_with_id(&kbd, ASI_KBD_REPORT_ID, rep_bad_id, 2u, &leds) == ASI_ERR_LENGTH);
+
+    /* 3. Exact 24-byte DockChannel MTP wire packets (verified 1:1 against Asahi dockchannel-hid.c) */
+    static const uint8_t k_expected_caps_on[ASI_REAL_DCHID_LED_PKT_SIZE] = {
+        0x08u, 0x11u, 0x0Cu, 0x00u, /* hdr_len=8, ch=0x11 CMD, pkt_len=12 LE */
+        0x00u, 0x02u, 0x00u, 0x00u, /* seq=0, iface=2 (kbd), pad=0 */
+        0x40u, 0x00u, 0x02u, 0x00u, /* flags=0x40 (OUT|SET), unk=0, sub_len=2 LE */
+        0x00u, 0x00u, 0x00u, 0x00u, /* retcode=0 */
+        0x01u, 0x02u, 0x00u, 0x00u, /* Report ID=0x01, Caps Lock=0x02, 2B pad */
+        0xB6u, 0xEAu, 0xF1u, 0xFFu  /* 0xFFFFFFFF - 0x000E1549 = 0xFFF1EAB6 LE */
+    };
+    static const uint8_t k_expected_caps_off[ASI_REAL_DCHID_LED_PKT_SIZE] = {
+        0x08u, 0x11u, 0x0Cu, 0x00u, /* hdr_len=8, ch=0x11 CMD, pkt_len=12 LE */
+        0x01u, 0x02u, 0x00u, 0x00u, /* seq=1, iface=2 (kbd), pad=0 */
+        0x40u, 0x00u, 0x02u, 0x00u, /* flags=0x40 (OUT|SET), unk=0, sub_len=2 LE */
+        0x00u, 0x00u, 0x00u, 0x00u, /* retcode=0 */
+        0x01u, 0x00u, 0x00u, 0x00u, /* Report ID=0x01, Caps Lock=0x00, 2B pad */
+        0xB5u, 0xECu, 0xF1u, 0xFFu  /* 0xFFFFFFFF - 0x000E134A = 0xFFF1ECB5 LE */
+    };
+
+    uint8_t pkt_on[ASI_REAL_DCHID_LED_PKT_SIZE];
+    uint8_t pkt_off[ASI_REAL_DCHID_LED_PKT_SIZE];
+    CHECK(asi_dchid_build_real_led_packet_ex(ASI_REAL_DCHID_IF_KBD, 0u,
+                                             ASI_HID_LED_CAPS_LOCK, pkt_on) == ASI_OK);
+    CHECK(memcmp(pkt_on, k_expected_caps_on, sizeof(pkt_on)) == 0);
+
+    CHECK(asi_dchid_build_real_led_packet_ex(ASI_REAL_DCHID_IF_KBD, 1u,
+                                             0x00u, pkt_off) == ASI_OK);
+    CHECK(memcmp(pkt_off, k_expected_caps_off, sizeof(pkt_off)) == 0);
+
+    /* Reject out-of-range interface & NULL buffer */
+    CHECK(asi_dchid_build_real_led_packet_ex(ASI_REAL_DCHID_MAX_IFACES, 0u, 0x02u, pkt_on) == ASI_ERR_ARG);
+    CHECK(asi_dchid_build_real_led_packet_ex(ASI_REAL_DCHID_IF_KBD, 0u, 0x02u, NULL) == ASI_ERR_ARG);
+
+    /* Round-trip our TX packet through the real DockChannel streaming parser */
+    {
+        asi_real_dchid_rx_t rx;
+        asi_real_dchid_pkt_t parsed;
+        size_t consumed = 0u;
+        memset(&rx, 0, sizeof(rx));
+        asi_real_dchid_rx_reset(&rx);
+        CHECK(asi_real_dchid_rx_feed(&rx, pkt_on, sizeof(pkt_on), &consumed, &parsed) == ASI_COMPLETE);
+        CHECK(consumed == sizeof(pkt_on));
+        CHECK(rx.checksum_errors == 0u && rx.resync_count == 0u);
+        CHECK(parsed.channel == ASI_REAL_DCHID_CH_CMD);
+        CHECK(parsed.seq == 0u && parsed.iface == ASI_REAL_DCHID_IF_KBD);
+        CHECK(parsed.sub_flags == ASI_REAL_DCHID_FLAGS_SET_OUTPUT);
+        CHECK(parsed.sub_len == 2u);
+        CHECK(parsed.payload[0] == ASI_KBD_REPORT_ID && parsed.payload[1] == ASI_HID_LED_CAPS_LOCK);
+    }
+
+    /* 4. Real M2 DockChannel TX FIFO MMIO write sequence + TX-full fail-safe */
+    sim_real_dc_tx_t sim;
+    memset(&sim, 0, sizeof(sim));
+    sim.data_base = 0x24EB34000ULL;
+    sim.tx_free   = 64u;
+
+    asi_mmio_ops_t mmio = {
+        .read32  = sim_real_dc_mmio_rd32,
+        .write32 = sim_real_dc_mmio_wr32,
+        .read64  = NULL,
+        .write64 = NULL,
+        .ctx     = &sim
+    };
+
+    CHECK(asi_real_dc_tx_write_packet(&mmio, sim.data_base, pkt_on, sizeof(pkt_on)) == ASI_OK);
+    CHECK(sim.bad_addr_accesses == 0u);
+    CHECK(sim.tx32_writes == 6u);
+    CHECK(sim.tx_len == sizeof(pkt_on));
+    CHECK(sim.tx_free == 40u);
+    CHECK(memcmp(sim.tx_bytes, k_expected_caps_on, sizeof(k_expected_caps_on)) == 0);
+
+    /* Second packet (Caps Lock OFF) succeeds cleanly when 40B free */
+    CHECK(asi_real_dc_tx_write_packet(&mmio, sim.data_base, pkt_off, sizeof(pkt_off)) == ASI_OK);
+    CHECK(sim.tx32_writes == 12u);
+    CHECK(sim.tx_len == 48u);
+    CHECK(sim.tx_free == 16u);
+    CHECK(memcmp(sim.tx_bytes + 24u, k_expected_caps_off, sizeof(k_expected_caps_off)) == 0);
+
+    /* TX-full fail-safe: only 16B free (< 24B) -> ASI_ERR_FULL, 0 partial writes! */
+    CHECK(asi_real_dc_tx_write_packet(&mmio, sim.data_base, pkt_on, sizeof(pkt_on)) == ASI_ERR_FULL);
+    CHECK(sim.tx32_writes == 12u && sim.tx_len == 48u);
+
+    /* Boundary check: 23B free -> still ASI_ERR_FULL, 0 writes */
+    sim.tx_free = 23u;
+    CHECK(asi_real_dc_tx_write_packet(&mmio, sim.data_base, pkt_on, sizeof(pkt_on)) == ASI_ERR_FULL);
+    CHECK(sim.tx32_writes == 12u);
+
+    /* Dead/unclocked MMIO (0xFFFFFFFF) -> ASI_ERR_FULL, 0 writes */
+    sim.tx_free = 0xFFFFFFFFu;
+    CHECK(asi_real_dc_tx_write_packet(&mmio, sim.data_base, pkt_on, sizeof(pkt_on)) == ASI_ERR_FULL);
+    CHECK(sim.tx32_writes == 12u);
+
+    /* Invalid arguments (unaligned length, zero length, NULL) -> ASI_ERR_ARG */
+    sim.tx_free = 64u;
+    CHECK(asi_real_dc_tx_write_packet(&mmio, sim.data_base, pkt_on, 22u) == ASI_ERR_ARG);
+    CHECK(asi_real_dc_tx_write_packet(&mmio, sim.data_base, pkt_on, 0u) == ASI_ERR_ARG);
+    CHECK(asi_real_dc_tx_write_packet(NULL, sim.data_base, pkt_on, sizeof(pkt_on)) == ASI_ERR_ARG);
+
+    /* 5. MTP Keyboard LED CMD ACK recognition (retcode=0 OK & non-zero error) */
+    {
+        uint8_t ack_wire[64];
+        uint8_t ack_pay[1] = { ASI_KBD_REPORT_ID };
+        asi_real_dchid_rx_t rx;
+        asi_real_dchid_pkt_t pkt;
+        size_t consumed = 0u;
+        size_t alen;
+
+        memset(&rx, 0, sizeof(rx));
+        asi_real_dchid_rx_reset(&rx);
+
+        alen = build_real_dchid_wire_pkt(ASI_REAL_DCHID_CH_CMD, 0u, ASI_REAL_DCHID_IF_KBD,
+                                         ASI_REAL_DCHID_FLAGS_SET_OUTPUT, 0u,
+                                         ack_pay, 1u, ack_wire, sizeof(ack_wire));
+        CHECK(alen == 24u);
+        CHECK(asi_real_dchid_rx_feed(&rx, ack_wire, alen, &consumed, &pkt) == ASI_COMPLETE);
+        CHECK(asi_dchid_is_real_led_ack(&pkt, ASI_REAL_DCHID_IF_KBD));
+        CHECK(!asi_dchid_is_real_led_ack(&pkt, ASI_REAL_DCHID_IF_MT));
+        CHECK(pkt.retcode == 0u && pkt.seq == 0u);
+
+        /* Non-zero retcode ACK still identified as LED ACK so error counter increments */
+        alen = build_real_dchid_wire_pkt(ASI_REAL_DCHID_CH_CMD, 1u, ASI_REAL_DCHID_IF_KBD,
+                                         ASI_REAL_DCHID_FLAGS_SET_OUTPUT, 0xE00002BCu,
+                                         ack_pay, 1u, ack_wire, sizeof(ack_wire));
+        CHECK(asi_real_dchid_rx_feed(&rx, ack_wire, alen, &consumed, &pkt) == ASI_COMPLETE);
+        CHECK(asi_dchid_is_real_led_ack(&pkt, ASI_REAL_DCHID_IF_KBD));
+        CHECK(pkt.retcode == 0xE00002BCu && pkt.seq == 1u);
+
+        /* Non-LED packets (GET_FEATURE 0xD9 ACK & normal keyboard input report) -> false */
+        uint8_t d9_id[1] = { 0xD9u };
+        alen = build_real_dchid_wire_pkt(ASI_REAL_DCHID_CH_CMD, 0u, ASI_REAL_DCHID_IF_MT,
+                                         ASI_REAL_DCHID_FLAGS_GET_FEATURE, 0u,
+                                         d9_id, 1u, ack_wire, sizeof(ack_wire));
+        CHECK(asi_real_dchid_rx_feed(&rx, ack_wire, alen, &consumed, &pkt) == ASI_COMPLETE);
+        CHECK(!asi_dchid_is_real_led_ack(&pkt, ASI_REAL_DCHID_IF_KBD));
+
+        uint8_t kbd_in[10] = { ASI_KBD_REPORT_ID, 0, 0, ASI_HID_KEY_CAPS_LOCK, 0, 0, 0, 0, 0, 0 };
+        alen = build_real_dchid_wire_pkt(ASI_REAL_DCHID_CH_REPORT, 2u, ASI_REAL_DCHID_IF_KBD,
+                                         0x00u, 0u, kbd_in, (uint16_t)sizeof(kbd_in),
+                                         ack_wire, sizeof(ack_wire));
+        CHECK(asi_real_dchid_rx_feed(&rx, ack_wire, alen, &consumed, &pkt) == ASI_COMPLETE);
+        CHECK(!asi_dchid_is_real_led_ack(&pkt, ASI_REAL_DCHID_IF_KBD));
+    }
+}
+
+/* ==========================================================================
+ * Test 26: Block 2 UX — FnMode=1 (Mac Media-First) & FnMode=0 (Standard)
+ *          F1..F12 Hotkeys (Brightness, Win+Tab, Win+S, BLKB, Media/Volume)
+ *          + Per-Key Release-Order Latching Safety
+ * ========================================================================== */
+
+static void test_block2_fn_mode_mac_media_and_standard_hotkeys(void)
+{
+    asi_kbd_state_t kbd;
+    uint8_t krep[ASI_KBD_HID_REPORT_SIZE];
+    uint8_t crep[ASI_CONSUMER_HID_REPORT_SIZE];
+    uint8_t gp[ASI_KBD_HID_REPORT_SIZE];
+    uint8_t gr[ASI_KBD_HID_REPORT_SIZE];
+    const uint8_t empty[10] = { 0x01u, 0, 0, 0, 0, 0, 0, 0, 0, 0x00u };
+
+    /* 1. Default init is FnMode=1 (Mac media-first) + GlobeLayoutSwitch=1 */
+    asi_kbd_state_init(&kbd);
+    CHECK(kbd.fn_media_default);
+    CHECK(kbd.globe_layout_switch);
+    CHECK(asi_kbd_get_fn_mode(&kbd) == ASI_FN_MODE_MAC_MEDIA);
+
+    /* 2. FnMode=1: Bare F1/F2 -> Display Brightness -/+ (Consumer 0x70 / 0x6F) */
+    {
+        const uint8_t f1[10] = { 0x01u, 0, 0, ASI_HID_KEY_F1, 0, 0, 0, 0, 0, 0x00u };
+        const uint8_t f2[10] = { 0x01u, 0, 0, ASI_HID_KEY_F2, 0, 0, 0, 0, 0, 0x00u };
+        CHECK(asi_hid_kbd_translate(&kbd, f1, sizeof(f1), krep) == ASI_OK);
+        CHECK(krep[1] == 0u && krep[3] == ASI_HID_KEY_NONE);
+        CHECK(asi_hid_kbd_build_consumer_report(&kbd, crep));
+        CHECK(crep[0] == ASI_CONSUMER_REPORT_ID && crep[1] == 0u &&
+              crep[2] == ASI_CONSUMER_B2_BRIGHT_DOWN);
+
+        CHECK(asi_hid_kbd_translate(&kbd, f2, sizeof(f2), krep) == ASI_OK);
+        CHECK(krep[1] == 0u && krep[3] == ASI_HID_KEY_NONE);
+        CHECK(asi_hid_kbd_build_consumer_report(&kbd, crep));
+        CHECK(crep[1] == 0u && crep[2] == ASI_CONSUMER_B2_BRIGHT_UP);
+
+        CHECK(asi_hid_kbd_translate(&kbd, empty, sizeof(empty), krep) == ASI_OK);
+        CHECK(asi_hid_kbd_build_consumer_report(&kbd, crep));
+        CHECK(crep[1] == 0u && crep[2] == 0u);
+    }
+
+    /* 3. FnMode=1: Bare F3 -> Win+Tab (Task View / Mission Control),
+     *              Bare F4 -> Win+S   (Windows Search / Spotlight) */
+    {
+        const uint8_t f3[10] = { 0x01u, 0, 0, ASI_HID_KEY_F3, 0, 0, 0, 0, 0, 0x00u };
+        const uint8_t f4[10] = { 0x01u, 0, 0, ASI_HID_KEY_F4, 0, 0, 0, 0, 0, 0x00u };
+
+        CHECK(asi_hid_kbd_translate(&kbd, f3, sizeof(f3), krep) == ASI_OK);
+        CHECK(krep[0] == ASI_KBD_REPORT_ID);
+        CHECK(krep[1] == ASI_HID_MOD_LGUI);
+        CHECK(krep[3] == ASI_HID_KEY_TAB);
+        CHECK(!asi_hid_kbd_build_consumer_report(&kbd, crep));
+
+        /* Release F3 cleanly clears both Left GUI and Tab */
+        CHECK(asi_hid_kbd_translate(&kbd, empty, sizeof(empty), krep) == ASI_OK);
+        CHECK(krep[1] == 0u && krep[3] == ASI_HID_KEY_NONE);
+
+        CHECK(asi_hid_kbd_translate(&kbd, f4, sizeof(f4), krep) == ASI_OK);
+        CHECK(krep[0] == ASI_KBD_REPORT_ID);
+        CHECK(krep[1] == ASI_HID_MOD_LGUI);
+        CHECK(krep[3] == ASI_HID_KEY_S);
+        CHECK(!asi_hid_kbd_build_consumer_report(&kbd, crep));
+
+        /* Release F4 cleanly clears both Left GUI and S */
+        CHECK(asi_hid_kbd_translate(&kbd, empty, sizeof(empty), krep) == ASI_OK);
+        CHECK(krep[1] == 0u && krep[3] == ASI_HID_KEY_NONE);
+    }
+
+    /* 4. FnMode=1: Bare F5/F6 -> Keyboard Backlight -/+ (rising edge, suppressed key) */
+    {
+        const uint8_t f5[10] = { 0x01u, 0, 0, ASI_HID_KEY_F5, 0, 0, 0, 0, 0, 0x00u };
+        const uint8_t f6[10] = { 0x01u, 0, 0, ASI_HID_KEY_F6, 0, 0, 0, 0, 0, 0x00u };
+
+        CHECK(asi_hid_kbd_translate(&kbd, f5, sizeof(f5), krep) == ASI_OK);
+        CHECK(krep[3] == ASI_HID_KEY_NONE);
+        CHECK(asi_hid_kbd_take_backlight_step(&kbd) == ASI_KBD_BL_STEP_DOWN);
+        CHECK(asi_hid_kbd_take_backlight_step(&kbd) == ASI_KBD_BL_STEP_NONE);
+        /* Holding F5 does not re-step */
+        CHECK(asi_hid_kbd_translate(&kbd, f5, sizeof(f5), krep) == ASI_OK);
+        CHECK(asi_hid_kbd_take_backlight_step(&kbd) == ASI_KBD_BL_STEP_NONE);
+        CHECK(asi_hid_kbd_translate(&kbd, empty, sizeof(empty), krep) == ASI_OK);
+
+        CHECK(asi_hid_kbd_translate(&kbd, f6, sizeof(f6), krep) == ASI_OK);
+        CHECK(krep[3] == ASI_HID_KEY_NONE);
+        CHECK(asi_hid_kbd_take_backlight_step(&kbd) == ASI_KBD_BL_STEP_UP);
+        CHECK(asi_hid_kbd_take_backlight_step(&kbd) == ASI_KBD_BL_STEP_NONE);
+        CHECK(asi_hid_kbd_translate(&kbd, empty, sizeof(empty), krep) == ASI_OK);
+    }
+
+    /* 5. FnMode=1: Bare F7..F12 -> Media Prev/Play/Next + Mute/Vol-/Vol+ */
+    {
+        const uint8_t f7_12[10] = {
+            0x01u, 0, 0,
+            ASI_HID_KEY_F7, ASI_HID_KEY_F8, ASI_HID_KEY_F9,
+            ASI_HID_KEY_F10, ASI_HID_KEY_F11, ASI_HID_KEY_F12,
+            0x00u
+        };
+        CHECK(asi_hid_kbd_translate(&kbd, f7_12, sizeof(f7_12), krep) == ASI_OK);
+        for (size_t i = 0u; i < ASI_KBD_MAX_KEYS; ++i) {
+            CHECK(krep[3u + i] == ASI_HID_KEY_NONE);
+        }
+        CHECK(asi_hid_kbd_build_consumer_report(&kbd, crep));
+        CHECK(crep[1] == (ASI_CONSUMER_B1_PREV_TRACK | ASI_CONSUMER_B1_PLAY_PAUSE |
+                          ASI_CONSUMER_B1_NEXT_TRACK | ASI_CONSUMER_B1_MUTE |
+                          ASI_CONSUMER_B1_VOL_DOWN | ASI_CONSUMER_B1_VOL_UP));
+        CHECK(crep[2] == 0u);
+        CHECK(asi_hid_kbd_translate(&kbd, empty, sizeof(empty), krep) == ASI_OK);
+        CHECK(asi_hid_kbd_build_consumer_report(&kbd, crep));
+        CHECK(crep[1] == 0u && crep[2] == 0u);
+    }
+
+    /* 6. FnMode=1: Fn+F1..F12 -> Standard F1..F12 (no Consumer, no LGUI, no BLKB) */
+    {
+        const uint8_t fn_f1_6[10] = {
+            0x01u, 0, 0,
+            ASI_HID_KEY_F1, ASI_HID_KEY_F2, ASI_HID_KEY_F3,
+            ASI_HID_KEY_F4, ASI_HID_KEY_F5, ASI_HID_KEY_F6,
+            0x01u
+        };
+        const uint8_t fn_f7_12[10] = {
+            0x01u, 0, 0,
+            ASI_HID_KEY_F7, ASI_HID_KEY_F8, ASI_HID_KEY_F9,
+            ASI_HID_KEY_F10, ASI_HID_KEY_F11, ASI_HID_KEY_F12,
+            0x01u
+        };
+        CHECK(asi_hid_kbd_translate(&kbd, fn_f1_6, sizeof(fn_f1_6), krep) == ASI_OK);
+        CHECK(krep[1] == 0u);
+        CHECK(krep[3] == ASI_HID_KEY_F1 && krep[4] == ASI_HID_KEY_F2 &&
+              krep[5] == ASI_HID_KEY_F3 && krep[6] == ASI_HID_KEY_F4 &&
+              krep[7] == ASI_HID_KEY_F5 && krep[8] == ASI_HID_KEY_F6);
+        CHECK(!asi_hid_kbd_build_consumer_report(&kbd, crep));
+        CHECK(asi_hid_kbd_take_backlight_step(&kbd) == ASI_KBD_BL_STEP_NONE);
+
+        CHECK(asi_hid_kbd_translate(&kbd, fn_f7_12, sizeof(fn_f7_12), krep) == ASI_OK);
+        CHECK(krep[1] == 0u);
+        CHECK(krep[3] == ASI_HID_KEY_F7 && krep[4] == ASI_HID_KEY_F8 &&
+              krep[5] == ASI_HID_KEY_F9 && krep[6] == ASI_HID_KEY_F10 &&
+              krep[7] == ASI_HID_KEY_F11 && krep[8] == ASI_HID_KEY_F12);
+        CHECK(!asi_hid_kbd_build_consumer_report(&kbd, crep));
+
+        CHECK(asi_hid_kbd_translate(&kbd, empty, sizeof(empty), krep) == ASI_OK);
+        CHECK(!asi_hid_kbd_take_globe_tap(&kbd, gp, gr));
+    }
+
+    /* 7. FnMode=1: Navigation keys still require Fn (FnMode only inverts F1..F12) */
+    {
+        const uint8_t bare_bs[10] = { 0x01u, 0, 0, ASI_HID_KEY_BACKSPACE, ASI_HID_KEY_LEFT, 0, 0, 0, 0, 0x00u };
+        const uint8_t fn_bs[10]   = { 0x01u, 0, 0, ASI_HID_KEY_BACKSPACE, ASI_HID_KEY_LEFT, 0, 0, 0, 0, 0x01u };
+        CHECK(asi_hid_kbd_translate(&kbd, bare_bs, sizeof(bare_bs), krep) == ASI_OK);
+        CHECK(krep[3] == ASI_HID_KEY_BACKSPACE && krep[4] == ASI_HID_KEY_LEFT);
+        CHECK(asi_hid_kbd_translate(&kbd, empty, sizeof(empty), krep) == ASI_OK);
+
+        CHECK(asi_hid_kbd_translate(&kbd, fn_bs, sizeof(fn_bs), krep) == ASI_OK);
+        CHECK(krep[3] == ASI_HID_KEY_DELETE && krep[4] == ASI_HID_KEY_HOME);
+        CHECK(asi_hid_kbd_translate(&kbd, empty, sizeof(empty), krep) == ASI_OK);
+    }
+
+    /* 8. FnMode=1 release-order & mid-hold latching:
+     *    - Press Fn+F4 (standard F4), release Fn first -> stays F4 (NO spurious Win+S!)
+     *    - Press bare F3 (Win+Tab), press Fn mid-hold -> stays Win+Tab (NO flip to F3!)
+     *    - Rollover while F4 (Win+S) held preserves synthetic LGUI + S cleanly */
+    {
+        const uint8_t fn_f4[10]   = { 0x01u, 0, 0, ASI_HID_KEY_F4, 0, 0, 0, 0, 0, 0x01u };
+        const uint8_t f4_nofn[10] = { 0x01u, 0, 0, ASI_HID_KEY_F4, 0, 0, 0, 0, 0, 0x00u };
+        CHECK(asi_hid_kbd_translate(&kbd, fn_f4, sizeof(fn_f4), krep) == ASI_OK);
+        CHECK(krep[1] == 0u && krep[3] == ASI_HID_KEY_F4);
+        CHECK(asi_hid_kbd_translate(&kbd, f4_nofn, sizeof(f4_nofn), krep) == ASI_OK);
+        CHECK(krep[1] == 0u && krep[3] == ASI_HID_KEY_F4);
+        CHECK(asi_hid_kbd_translate(&kbd, empty, sizeof(empty), krep) == ASI_OK);
+        CHECK(krep[1] == 0u && krep[3] == ASI_HID_KEY_NONE);
+
+        const uint8_t f3_nofn[10] = { 0x01u, 0, 0, ASI_HID_KEY_F3, 0, 0, 0, 0, 0, 0x00u };
+        const uint8_t f3_fn[10]   = { 0x01u, 0, 0, ASI_HID_KEY_F3, 0, 0, 0, 0, 0, 0x01u };
+        CHECK(asi_hid_kbd_translate(&kbd, f3_nofn, sizeof(f3_nofn), krep) == ASI_OK);
+        CHECK(krep[1] == ASI_HID_MOD_LGUI && krep[3] == ASI_HID_KEY_TAB);
+        CHECK(asi_hid_kbd_translate(&kbd, f3_fn, sizeof(f3_fn), krep) == ASI_OK);
+        CHECK(krep[1] == ASI_HID_MOD_LGUI && krep[3] == ASI_HID_KEY_TAB);
+        CHECK(asi_hid_kbd_translate(&kbd, empty, sizeof(empty), krep) == ASI_OK);
+        CHECK(krep[1] == 0u && krep[3] == ASI_HID_KEY_NONE);
+
+        /* Phantom rollover while Win+S is held preserves LGUI + S and releases cleanly */
+        const uint8_t f4_down[10] = { 0x01u, 0, 0, ASI_HID_KEY_F4, 0, 0, 0, 0, 0, 0x00u };
+        const uint8_t ov[10]      = { 0x01u, 0, 0, ASI_HID_KEY_ERR_ROLLOVER, 1, 1, 1, 1, 1, 0x00u };
+        CHECK(asi_hid_kbd_translate(&kbd, f4_down, sizeof(f4_down), krep) == ASI_OK);
+        CHECK(krep[1] == ASI_HID_MOD_LGUI && krep[3] == ASI_HID_KEY_S);
+        CHECK(asi_hid_kbd_translate(&kbd, ov, sizeof(ov), krep) == ASI_OK);
+        CHECK(krep[1] == ASI_HID_MOD_LGUI && krep[3] == ASI_HID_KEY_S);
+        CHECK(asi_hid_kbd_translate(&kbd, empty, sizeof(empty), krep) == ASI_OK);
+        CHECK(krep[1] == 0u && krep[3] == ASI_HID_KEY_NONE);
+    }
+
+    /* 9. FnMode=0 (Standard): Bare F3/F4 = standard F3/F4; Fn+F3 = Win+Tab, Fn+F4 = Win+S
+     *    + releasing Fn before F3 keeps Win+Tab latched and releases LGUI cleanly */
+    asi_kbd_set_fn_mode(&kbd, ASI_FN_MODE_STANDARD);
+    CHECK(asi_kbd_get_fn_mode(&kbd) == ASI_FN_MODE_STANDARD);
+    {
+        const uint8_t bare_f34[10] = { 0x01u, 0, 0, ASI_HID_KEY_F3, ASI_HID_KEY_F4, 0, 0, 0, 0, 0x00u };
+        CHECK(asi_hid_kbd_translate(&kbd, bare_f34, sizeof(bare_f34), krep) == ASI_OK);
+        CHECK(krep[1] == 0u && krep[3] == ASI_HID_KEY_F3 && krep[4] == ASI_HID_KEY_F4);
+        CHECK(asi_hid_kbd_translate(&kbd, empty, sizeof(empty), krep) == ASI_OK);
+
+        const uint8_t fn_f3[10] = { 0x01u, 0, 0, ASI_HID_KEY_F3, 0, 0, 0, 0, 0, 0x01u };
+        const uint8_t f3_up[10] = { 0x01u, 0, 0, ASI_HID_KEY_F3, 0, 0, 0, 0, 0, 0x00u };
+        CHECK(asi_hid_kbd_translate(&kbd, fn_f3, sizeof(fn_f3), krep) == ASI_OK);
+        CHECK(krep[1] == ASI_HID_MOD_LGUI && krep[3] == ASI_HID_KEY_TAB);
+        /* Release Fn first while F3 still held -> stays Win+Tab, no spurious F3 */
+        CHECK(asi_hid_kbd_translate(&kbd, f3_up, sizeof(f3_up), krep) == ASI_OK);
+        CHECK(krep[1] == ASI_HID_MOD_LGUI && krep[3] == ASI_HID_KEY_TAB);
+        /* Release F3 -> both LGUI and Tab release cleanly */
+        CHECK(asi_hid_kbd_translate(&kbd, empty, sizeof(empty), krep) == ASI_OK);
+        CHECK(krep[1] == 0u && krep[3] == ASI_HID_KEY_NONE);
+
+        const uint8_t fn_f4[10] = { 0x01u, 0, 0, ASI_HID_KEY_F4, 0, 0, 0, 0, 0, 0x01u };
+        CHECK(asi_hid_kbd_translate(&kbd, fn_f4, sizeof(fn_f4), krep) == ASI_OK);
+        CHECK(krep[1] == ASI_HID_MOD_LGUI && krep[3] == ASI_HID_KEY_S);
+        CHECK(asi_hid_kbd_translate(&kbd, empty, sizeof(empty), krep) == ASI_OK);
+        CHECK(krep[1] == 0u && krep[3] == ASI_HID_KEY_NONE);
+        CHECK(!asi_hid_kbd_take_globe_tap(&kbd, gp, gr));
+    }
+}
+
+/* ==========================================================================
+ * Test 27: Block 2 UX — Fn+Esc Live Fn-Lock Toggle, Esc Swallowing,
+ *          Edge Detection & Mid-Hold Invariance
+ * ========================================================================== */
+
+static void test_block2_fn_esc_live_toggle_and_persistence_contract(void)
+{
+    asi_kbd_state_t kbd;
+    uint8_t krep[ASI_KBD_HID_REPORT_SIZE];
+    uint8_t gp[ASI_KBD_HID_REPORT_SIZE];
+    uint8_t gr[ASI_KBD_HID_REPORT_SIZE];
+    bool new_media = true;
+
+    const uint8_t empty[10]     = { 0x01u, 0, 0, 0, 0, 0, 0, 0, 0, 0x00u };
+    const uint8_t fn_only[10]   = { 0x01u, 0, 0, 0, 0, 0, 0, 0, 0, 0x01u };
+    const uint8_t bare_esc[10]  = { 0x01u, 0, 0, ASI_HID_KEY_ESC, 0, 0, 0, 0, 0, 0x00u };
+    const uint8_t fn_esc[10]    = { 0x01u, 0, 0, ASI_HID_KEY_ESC, 0, 0, 0, 0, 0, 0x01u };
+    const uint8_t bare_f3[10]   = { 0x01u, 0, 0, ASI_HID_KEY_F3,  0, 0, 0, 0, 0, 0x00u };
+    const uint8_t bare_f4[10]   = { 0x01u, 0, 0, ASI_HID_KEY_F4,  0, 0, 0, 0, 0, 0x00u };
+
+    asi_kbd_state_init(&kbd);
+    CHECK(kbd.fn_media_default);
+    CHECK(!asi_hid_kbd_take_fn_mode_changed(&kbd, &new_media));
+
+    /* 1. Bare Esc passes through normally and never flips FnMode */
+    CHECK(asi_hid_kbd_translate(&kbd, bare_esc, sizeof(bare_esc), krep) == ASI_OK);
+    CHECK(krep[3] == ASI_HID_KEY_ESC);
+    CHECK(kbd.fn_media_default);
+    CHECK(!asi_hid_kbd_take_fn_mode_changed(&kbd, &new_media));
+    CHECK(asi_hid_kbd_translate(&kbd, empty, sizeof(empty), krep) == ASI_OK);
+
+    /* 2. Pressing Esc FIRST then Fn -> Esc stays plain Esc, NO Fn-Lock toggle */
+    CHECK(asi_hid_kbd_translate(&kbd, bare_esc, sizeof(bare_esc), krep) == ASI_OK);
+    CHECK(krep[3] == ASI_HID_KEY_ESC);
+    CHECK(asi_hid_kbd_translate(&kbd, fn_esc, sizeof(fn_esc), krep) == ASI_OK);
+    CHECK(krep[3] == ASI_HID_KEY_ESC);
+    CHECK(kbd.fn_media_default);
+    CHECK(!asi_hid_kbd_take_fn_mode_changed(&kbd, &new_media));
+    CHECK(asi_hid_kbd_translate(&kbd, empty, sizeof(empty), krep) == ASI_OK);
+    CHECK(!asi_hid_kbd_take_globe_tap(&kbd, gp, gr));
+
+    /* 3. Fn+Esc rising edge flips FnMode 1 -> 0, swallows Esc, notifies once */
+    CHECK(asi_hid_kbd_translate(&kbd, fn_only, sizeof(fn_only), krep) == ASI_OK);
+    CHECK(asi_hid_kbd_translate(&kbd, fn_esc, sizeof(fn_esc), krep) == ASI_OK);
+    CHECK(krep[1] == 0u && krep[3] == ASI_HID_KEY_NONE);
+    CHECK(!kbd.fn_media_default);
+    CHECK(asi_kbd_get_fn_mode(&kbd) == ASI_FN_MODE_STANDARD);
+    CHECK(asi_hid_kbd_take_fn_mode_changed(&kbd, &new_media));
+    CHECK(!new_media);
+    CHECK(!asi_hid_kbd_take_fn_mode_changed(&kbd, &new_media));
+
+    /* Holding Fn+Esc across repeated reports does NOT double-toggle */
+    CHECK(asi_hid_kbd_translate(&kbd, fn_esc, sizeof(fn_esc), krep) == ASI_OK);
+    CHECK(krep[3] == ASI_HID_KEY_NONE && !kbd.fn_media_default);
+    CHECK(!asi_hid_kbd_take_fn_mode_changed(&kbd, &new_media));
+
+    /* Releasing Fn FIRST while Esc is still held keeps Esc swallowed & no re-toggle */
+    CHECK(asi_hid_kbd_translate(&kbd, bare_esc, sizeof(bare_esc), krep) == ASI_OK);
+    CHECK(krep[3] == ASI_HID_KEY_NONE && !kbd.fn_media_default);
+    CHECK(!asi_hid_kbd_take_fn_mode_changed(&kbd, &new_media));
+    CHECK(!asi_hid_kbd_take_globe_tap(&kbd, gp, gr));
+
+    CHECK(asi_hid_kbd_translate(&kbd, empty, sizeof(empty), krep) == ASI_OK);
+    CHECK(!asi_hid_kbd_take_globe_tap(&kbd, gp, gr));
+
+    /* Bare F3 now sends standard F3 (FnMode=0 active) */
+    CHECK(asi_hid_kbd_translate(&kbd, bare_f3, sizeof(bare_f3), krep) == ASI_OK);
+    CHECK(krep[1] == 0u && krep[3] == ASI_HID_KEY_F3);
+    CHECK(asi_hid_kbd_translate(&kbd, empty, sizeof(empty), krep) == ASI_OK);
+
+    /* 4. Hold Fn and tap Esc twice -> flips 0 -> 1 -> 0 cleanly, no Globe tap on release */
+    CHECK(asi_hid_kbd_translate(&kbd, fn_only, sizeof(fn_only), krep) == ASI_OK);
+    CHECK(asi_hid_kbd_translate(&kbd, fn_esc, sizeof(fn_esc), krep) == ASI_OK);
+    CHECK(krep[3] == ASI_HID_KEY_NONE && kbd.fn_media_default);
+    CHECK(asi_hid_kbd_take_fn_mode_changed(&kbd, &new_media) && new_media);
+
+    CHECK(asi_hid_kbd_translate(&kbd, fn_only, sizeof(fn_only), krep) == ASI_OK);
+    CHECK(asi_hid_kbd_translate(&kbd, fn_esc, sizeof(fn_esc), krep) == ASI_OK);
+    CHECK(krep[3] == ASI_HID_KEY_NONE && !kbd.fn_media_default);
+    CHECK(asi_hid_kbd_take_fn_mode_changed(&kbd, &new_media) && !new_media);
+
+    CHECK(asi_hid_kbd_translate(&kbd, fn_only, sizeof(fn_only), krep) == ASI_OK);
+    CHECK(asi_hid_kbd_translate(&kbd, empty, sizeof(empty), krep) == ASI_OK);
+    CHECK(!asi_hid_kbd_take_globe_tap(&kbd, gp, gr));
+
+    /* Toggle back to FnMode=1 */
+    CHECK(asi_hid_kbd_translate(&kbd, fn_esc, sizeof(fn_esc), krep) == ASI_OK);
+    CHECK(kbd.fn_media_default && asi_hid_kbd_take_fn_mode_changed(&kbd, &new_media) && new_media);
+    CHECK(asi_hid_kbd_translate(&kbd, empty, sizeof(empty), krep) == ASI_OK);
+
+    /* Bare F4 now sends Win+S again */
+    CHECK(asi_hid_kbd_translate(&kbd, bare_f4, sizeof(bare_f4), krep) == ASI_OK);
+    CHECK(krep[1] == ASI_HID_MOD_LGUI && krep[3] == ASI_HID_KEY_S);
+    CHECK(asi_hid_kbd_translate(&kbd, empty, sizeof(empty), krep) == ASI_OK);
+
+    /* 5. Mid-hold invariance: hold bare F3 (Win+Tab in FnMode=1), press Fn+Esc to flip
+     *    to FnMode=0 while F3 stays held -> F3 stays Win+Tab until released cleanly */
+    {
+        const uint8_t f3_plus_fn_esc[10] = {
+            0x01u, 0, 0, ASI_HID_KEY_F3, ASI_HID_KEY_ESC, 0, 0, 0, 0, 0x01u
+        };
+        CHECK(asi_hid_kbd_translate(&kbd, bare_f3, sizeof(bare_f3), krep) == ASI_OK);
+        CHECK(krep[1] == ASI_HID_MOD_LGUI && krep[3] == ASI_HID_KEY_TAB);
+        CHECK(asi_hid_kbd_translate(&kbd, f3_plus_fn_esc, sizeof(f3_plus_fn_esc), krep) == ASI_OK);
+        CHECK(krep[1] == ASI_HID_MOD_LGUI && krep[3] == ASI_HID_KEY_TAB && krep[4] == ASI_HID_KEY_NONE);
+        CHECK(!kbd.fn_media_default);
+        CHECK(asi_hid_kbd_take_fn_mode_changed(&kbd, &new_media) && !new_media);
+        CHECK(asi_hid_kbd_translate(&kbd, empty, sizeof(empty), krep) == ASI_OK);
+        CHECK(krep[1] == 0u && krep[3] == ASI_HID_KEY_NONE);
+    }
+}
+
+/* ==========================================================================
+ * Test 28: Block 2 UX — Standalone Globe/Fn Tap -> Win+Space, Chorded
+ *          Suppression (Keys, Mods, Consumer, Trackpad) & Caps Lock LED Regression
+ * ========================================================================== */
+
+static void test_block2_globe_standalone_tap_chord_suppression_and_caps_led_regression(void)
+{
+    asi_kbd_state_t kbd;
+    uint8_t krep[ASI_KBD_HID_REPORT_SIZE];
+    uint8_t crep[ASI_CONSUMER_HID_REPORT_SIZE];
+    uint8_t press[ASI_KBD_HID_REPORT_SIZE];
+    uint8_t release[ASI_KBD_HID_REPORT_SIZE];
+
+    const uint8_t empty[10]   = { 0x01u, 0, 0, 0, 0, 0, 0, 0, 0, 0x00u };
+    const uint8_t fn_b0[10]   = { 0x01u, 0, 0, 0, 0, 0, 0, 0, 0, 0x01u };
+    const uint8_t fn_b1[10]   = { 0x01u, 0, 0, 0, 0, 0, 0, 0, 0, 0x02u };
+    const uint8_t expected_press[ASI_KBD_HID_REPORT_SIZE] = {
+        ASI_KBD_REPORT_ID, ASI_HID_MOD_LGUI, 0x00u, ASI_HID_KEY_SPACE, 0, 0, 0, 0, 0
+    };
+    const uint8_t expected_release[ASI_KBD_HID_REPORT_SIZE] = {
+        ASI_KBD_REPORT_ID, 0x00u, 0x00u, 0x00u, 0, 0, 0, 0, 0
+    };
+
+    asi_kbd_state_init(&kbd);
+
+    /* 1. Standalone Globe/Fn tap (bit 0 = 0x01) -> clean Win+Space press + release */
+    CHECK(asi_hid_kbd_translate(&kbd, fn_b0, sizeof(fn_b0), krep) == ASI_OK);
+    CHECK(!asi_hid_kbd_take_globe_tap(&kbd, press, release));
+    /* Duplicate keepalive report while Globe held does not clear or fire early */
+    CHECK(asi_hid_kbd_translate(&kbd, fn_b0, sizeof(fn_b0), krep) == ASI_OK);
+    CHECK(!asi_hid_kbd_take_globe_tap(&kbd, press, release));
+    /* Clean release synthesizes Win+Space tap */
+    CHECK(asi_hid_kbd_translate(&kbd, empty, sizeof(empty), krep) == ASI_OK);
+    CHECK(asi_hid_kbd_take_globe_tap(&kbd, press, release));
+    CHECK(memcmp(press, expected_press, sizeof(expected_press)) == 0);
+    CHECK(memcmp(release, expected_release, sizeof(expected_release)) == 0);
+    /* Consumed once */
+    CHECK(!asi_hid_kbd_take_globe_tap(&kbd, press, release));
+
+    /* 2. Standalone Globe/Fn tap with bit 1 = 0x02 also triggers Win+Space */
+    CHECK(asi_hid_kbd_translate(&kbd, fn_b1, sizeof(fn_b1), krep) == ASI_OK);
+    CHECK(asi_hid_kbd_translate(&kbd, empty, sizeof(empty), krep) == ASI_OK);
+    CHECK(asi_hid_kbd_take_globe_tap(&kbd, press, release));
+    CHECK(memcmp(press, expected_press, sizeof(expected_press)) == 0);
+    CHECK(memcmp(release, expected_release, sizeof(expected_release)) == 0);
+
+    /* 3. Globe chorded with regular key (Fn + A -> release A -> release Fn): NO Win+Space */
+    {
+        const uint8_t fn_a[10] = { 0x01u, 0, 0, ASI_HID_KEY_A, 0, 0, 0, 0, 0, 0x01u };
+        CHECK(asi_hid_kbd_translate(&kbd, fn_b0, sizeof(fn_b0), krep) == ASI_OK);
+        CHECK(asi_hid_kbd_translate(&kbd, fn_a, sizeof(fn_a), krep) == ASI_OK);
+        CHECK(krep[3] == ASI_HID_KEY_A);
+        CHECK(asi_hid_kbd_translate(&kbd, fn_b0, sizeof(fn_b0), krep) == ASI_OK);
+        CHECK(asi_hid_kbd_translate(&kbd, empty, sizeof(empty), krep) == ASI_OK);
+        CHECK(!asi_hid_kbd_take_globe_tap(&kbd, press, release));
+    }
+
+    /* 4. Globe chorded with modifier (Fn + LShift -> release LShift -> release Fn): NO Win+Space */
+    {
+        const uint8_t fn_sh[10] = { 0x01u, ASI_HID_MOD_LSHIFT, 0, 0, 0, 0, 0, 0, 0, 0x01u };
+        CHECK(asi_hid_kbd_translate(&kbd, fn_b0, sizeof(fn_b0), krep) == ASI_OK);
+        CHECK(asi_hid_kbd_translate(&kbd, fn_sh, sizeof(fn_sh), krep) == ASI_OK);
+        CHECK(asi_hid_kbd_translate(&kbd, fn_b0, sizeof(fn_b0), krep) == ASI_OK);
+        CHECK(asi_hid_kbd_translate(&kbd, empty, sizeof(empty), krep) == ASI_OK);
+        CHECK(!asi_hid_kbd_take_globe_tap(&kbd, press, release));
+    }
+
+    /* 5. Key held BEFORE Fn pressed (A down -> Fn down -> A up -> Fn up): NO Win+Space */
+    {
+        const uint8_t key_a[10] = { 0x01u, 0, 0, ASI_HID_KEY_A, 0, 0, 0, 0, 0, 0x00u };
+        const uint8_t fn_a[10]  = { 0x01u, 0, 0, ASI_HID_KEY_A, 0, 0, 0, 0, 0, 0x01u };
+        CHECK(asi_hid_kbd_translate(&kbd, key_a, sizeof(key_a), krep) == ASI_OK);
+        CHECK(asi_hid_kbd_translate(&kbd, fn_a, sizeof(fn_a), krep) == ASI_OK);
+        CHECK(asi_hid_kbd_translate(&kbd, fn_b0, sizeof(fn_b0), krep) == ASI_OK);
+        CHECK(asi_hid_kbd_translate(&kbd, empty, sizeof(empty), krep) == ASI_OK);
+        CHECK(!asi_hid_kbd_take_globe_tap(&kbd, press, release));
+    }
+
+    /* 6. Trackpad click/gesture while Globe held cancels standalone Globe tap */
+    CHECK(asi_hid_kbd_translate(&kbd, fn_b0, sizeof(fn_b0), krep) == ASI_OK);
+    asi_hid_kbd_notify_external_activity(&kbd);
+    CHECK(asi_hid_kbd_translate(&kbd, empty, sizeof(empty), krep) == ASI_OK);
+    CHECK(!asi_hid_kbd_take_globe_tap(&kbd, press, release));
+
+    /* External activity while Globe NOT held must NOT taint the next standalone tap */
+    asi_hid_kbd_notify_external_activity(&kbd);
+    CHECK(asi_hid_kbd_translate(&kbd, fn_b0, sizeof(fn_b0), krep) == ASI_OK);
+    CHECK(asi_hid_kbd_translate(&kbd, empty, sizeof(empty), krep) == ASI_OK);
+    CHECK(asi_hid_kbd_take_globe_tap(&kbd, press, release));
+
+    /* 7. Hardware 0x52 consumer report while Globe held cancels standalone Globe tap */
+    {
+        const uint8_t hw52_on[2]  = { ASI_CONSUMER_REPORT_ID, ASI_CONSUMER_B1_PLAY_PAUSE };
+        const uint8_t hw52_off[2] = { ASI_CONSUMER_REPORT_ID, 0x00u };
+        CHECK(asi_hid_kbd_translate(&kbd, fn_b0, sizeof(fn_b0), krep) == ASI_OK);
+        CHECK(asi_hid_kbd_update_hw_consumer(&kbd, hw52_on, sizeof(hw52_on), crep));
+        CHECK(asi_hid_kbd_update_hw_consumer(&kbd, hw52_off, sizeof(hw52_off), crep));
+        CHECK(asi_hid_kbd_translate(&kbd, empty, sizeof(empty), krep) == ASI_OK);
+        CHECK(!asi_hid_kbd_take_globe_tap(&kbd, press, release));
+    }
+
+    /* 8. Simultaneous Fn release + key press in same report suppresses Globe tap */
+    {
+        const uint8_t key_a[10] = { 0x01u, 0, 0, ASI_HID_KEY_A, 0, 0, 0, 0, 0, 0x00u };
+        CHECK(asi_hid_kbd_translate(&kbd, fn_b0, sizeof(fn_b0), krep) == ASI_OK);
+        CHECK(asi_hid_kbd_translate(&kbd, key_a, sizeof(key_a), krep) == ASI_OK);
+        CHECK(krep[3] == ASI_HID_KEY_A);
+        CHECK(!asi_hid_kbd_take_globe_tap(&kbd, press, release));
+        CHECK(asi_hid_kbd_translate(&kbd, empty, sizeof(empty), krep) == ASI_OK);
+    }
+
+    /* 9. GlobeLayoutSwitch = 0 disables standalone Globe -> Win+Space cleanly */
+    asi_kbd_set_globe_layout_switch(&kbd, false);
+    CHECK(asi_hid_kbd_translate(&kbd, fn_b0, sizeof(fn_b0), krep) == ASI_OK);
+    CHECK(asi_hid_kbd_translate(&kbd, empty, sizeof(empty), krep) == ASI_OK);
+    CHECK(!asi_hid_kbd_take_globe_tap(&kbd, press, release));
+
+    asi_kbd_set_globe_layout_switch(&kbd, true);
+    CHECK(asi_hid_kbd_translate(&kbd, fn_b0, sizeof(fn_b0), krep) == ASI_OK);
+    CHECK(asi_hid_kbd_translate(&kbd, empty, sizeof(empty), krep) == ASI_OK);
+    CHECK(asi_hid_kbd_take_globe_tap(&kbd, press, release));
+
+    /* 10. Caps Lock Green LED (1.0.0.11) regression alongside Block 2 UX */
+    {
+        const uint8_t led_on[2]  = { ASI_KBD_REPORT_ID, ASI_HID_LED_CAPS_LOCK };
+        const uint8_t led_off[2] = { ASI_KBD_REPORT_ID, 0x00u };
+        const uint8_t bare_f3[10] = { 0x01u, 0, 0, ASI_HID_KEY_F3, 0, 0, 0, 0, 0, 0x00u };
+        const uint8_t fn_esc[10]  = { 0x01u, 0, 0, ASI_HID_KEY_ESC, 0, 0, 0, 0, 0, 0x01u };
+        uint8_t leds = 0u;
+        uint8_t led_pkt[ASI_REAL_DCHID_LED_PKT_SIZE];
+
+        CHECK(asi_hid_kbd_parse_leds_with_id(&kbd, ASI_KBD_REPORT_ID, led_on, sizeof(led_on), &leds) == ASI_OK);
+        CHECK(leds == ASI_HID_LED_CAPS_LOCK && kbd.led_state == ASI_HID_LED_CAPS_LOCK);
+        CHECK(asi_dchid_build_real_led_packet_ex(ASI_REAL_DCHID_IF_KBD, 0u, leds, led_pkt) == ASI_OK);
+        CHECK(led_pkt[16] == ASI_KBD_REPORT_ID && led_pkt[17] == ASI_HID_LED_CAPS_LOCK);
+
+        /* Run F3->Win+Tab, Fn+Esc toggle, and Globe tap -> LED state remains intact */
+        CHECK(asi_hid_kbd_translate(&kbd, bare_f3, sizeof(bare_f3), krep) == ASI_OK);
+        CHECK(krep[1] == ASI_HID_MOD_LGUI && krep[3] == ASI_HID_KEY_TAB);
+        CHECK(asi_hid_kbd_translate(&kbd, empty, sizeof(empty), krep) == ASI_OK);
+        CHECK(asi_hid_kbd_translate(&kbd, fn_esc, sizeof(fn_esc), krep) == ASI_OK);
+        CHECK(asi_hid_kbd_translate(&kbd, empty, sizeof(empty), krep) == ASI_OK);
+        CHECK(asi_hid_kbd_translate(&kbd, fn_b0, sizeof(fn_b0), krep) == ASI_OK);
+        CHECK(asi_hid_kbd_translate(&kbd, empty, sizeof(empty), krep) == ASI_OK);
+        CHECK(asi_hid_kbd_take_globe_tap(&kbd, press, release));
+        CHECK(kbd.led_state == ASI_HID_LED_CAPS_LOCK);
+
+        /* Caps Lock OFF preserves FnMode and GlobeLayoutSwitch */
+        bool saved_fn = kbd.fn_media_default;
+        bool saved_gl = kbd.globe_layout_switch;
+        CHECK(asi_hid_kbd_parse_leds_with_id(&kbd, ASI_KBD_REPORT_ID, led_off, sizeof(led_off), &leds) == ASI_OK);
+        CHECK(leds == 0x00u && kbd.led_state == 0x00u);
+        CHECK(kbd.fn_media_default == saved_fn && kbd.globe_layout_switch == saved_gl);
+    }
+
+    /* Null safety checks on new API helpers */
+    CHECK(asi_kbd_get_fn_mode(NULL) == ASI_FN_MODE_DEFAULT);
+    CHECK(!asi_hid_kbd_take_fn_mode_changed(NULL, NULL));
+    CHECK(!asi_hid_kbd_take_globe_tap(NULL, press, release));
+    CHECK(!asi_hid_kbd_take_globe_tap(&kbd, NULL, release));
+    CHECK(!asi_hid_kbd_take_globe_tap(&kbd, press, NULL));
+    asi_kbd_set_fn_mode(NULL, ASI_FN_MODE_STANDARD);
+    asi_kbd_set_globe_layout_switch(NULL, false);
+    asi_hid_kbd_notify_external_activity(NULL);
+}
+
 int main(void)
 {
     printf("=== AppleInput Multi-Transport Tier 1 Host Unit Tests ===\n");
@@ -3546,6 +4323,10 @@ int main(void)
     RUN_TEST(test_mtp75_to_5finger_ptp_translation_and_kbd_backlight);
     RUN_TEST(test_ptp_j413_upward_reswipe_lift_scantime_and_descriptor);
     RUN_TEST(test_real_dockchannel_streaming_rx_d9_query_and_zero_stall);
+    RUN_TEST(test_caps_lock_led_descriptor_wire_tx_ack_and_failsafe);
+    RUN_TEST(test_block2_fn_mode_mac_media_and_standard_hotkeys);
+    RUN_TEST(test_block2_fn_esc_live_toggle_and_persistence_contract);
+    RUN_TEST(test_block2_globe_standalone_tap_chord_suppression_and_caps_led_regression);
 
     printf("\nSummary: %d/%d test suites passed.\n",
            g_tests_run - g_tests_failed, g_tests_run);

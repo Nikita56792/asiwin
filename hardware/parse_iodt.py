@@ -22,6 +22,7 @@ import re
 import struct
 import sys
 from dataclasses import dataclass, field
+from pathlib import Path
 from typing import Any
 
 
@@ -1447,12 +1448,12 @@ def main() -> int:
     )
     parser.add_argument(
         "--json",
-        default="/Users/nikitasyzdykov/Desktop/w11/hardware/t6041_mac16_5.json",
+        default=str(Path(__file__).resolve().parent / "t6041_mac16_5.json"),
         help="Output path for structured JSON manifest",
     )
     parser.add_argument(
         "--header",
-        default="/Users/nikitasyzdykov/Desktop/w11/hardware/t6041_mac16_5.h",
+        default=str(Path(__file__).resolve().parent / "t6041_mac16_5.h"),
         help="Output path for freestanding C11 header",
     )
     parser.add_argument(

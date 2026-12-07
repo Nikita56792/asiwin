@@ -76,8 +76,8 @@ class TestCheck12SafetyAndReadOnly(unittest.TestCase):
 
     def test_safe_tty_whitelist(self) -> None:
         self.assertEqual(
-            probe.assert_safe_tty("/dev/cu.usbmodemJYP7XYVJC91"),
-            "/dev/cu.usbmodemJYP7XYVJC91",
+            probe.assert_safe_tty("/dev/cu.usbmodemASIWIN0001"),
+            "/dev/cu.usbmodemASIWIN0001",
         )
         for bad in (
             "/dev/disk0",

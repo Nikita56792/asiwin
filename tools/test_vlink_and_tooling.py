@@ -1142,11 +1142,11 @@ class TestVLinkProtocolAndCli:
         for argv in cases:
             ns = ap.parse_args(argv)
             assert ns.subcmd == argv[0]
-            assert ns.dev == "/dev/cu.usbmodemJYP7XYVJC93"
+            assert ns.dev == ctl.DEFAULT_VLINK_DEV
 
         with pytest.raises(ValueError, match="REFUSED"):
             ctl.assert_safe_tty("/dev/disk0")
-        assert ctl.assert_safe_tty("/dev/cu.usbmodemJYP7XYVJC93") == "/dev/cu.usbmodemJYP7XYVJC93"
+        assert ctl.assert_safe_tty("/dev/cu.usbmodemASIWIN0003") == "/dev/cu.usbmodemASIWIN0003"
 
 
 # ============================================================================

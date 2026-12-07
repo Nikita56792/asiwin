@@ -5964,7 +5964,7 @@ static void test_wcc_10020_native_80211_flowring_delete_wpa2_and_msi(void)
             size_t rd = fread(inf, 1U, (size_t)fsz, inff);
             fclose(inff);
             inf[rd] = '\0';
-            CHECK(strstr(inf, "12/07/2026,1.0.0.21") != NULL);
+            CHECK(strstr(inf, "12/07/2026,1.0.0.22") != NULL);
             free(inf);
         }
     }
@@ -6584,7 +6584,7 @@ static void test_wcc_10021_fw_sup_quirk_trap_detect_recovery_and_console(void)
             size_t rd = fread(inf, 1U, (size_t)fsz, inff);
             fclose(inff);
             inf[rd] = '\0';
-            CHECK(strstr(inf, "12/07/2026,1.0.0.21") != NULL);
+            CHECK(strstr(inf, "12/07/2026,1.0.0.22") != NULL);
             free(inf);
         }
     }
@@ -6592,6 +6592,470 @@ static void test_wcc_10021_fw_sup_quirk_trap_detect_recovery_and_console(void)
     free(hw.tcm);
     free(dma_slab);
     printf("  [PASS] 1.0.0.21 wlc_sup quirk patch, trap detect, recovery limiter & 2KB console verified.\n");
+}
+
+/* ==========================================================================
+ * Test 22: AppleWlanBt 1.0.0.22 - WPA2 4-Way Handshake (EAPOL 0x888E),
+ *          Real assoc_info/assoc_req_ies/assoc_resp_ies, Early M1 Deferral,
+ *          Negotiated MFP/BIP Accuracy, TKIP MIC & Telemetry Verification
+ * ========================================================================== */
+
+static bool test_find_wdi_tlv(const uint8_t *buf, size_t len, uint16_t want_type,
+                              const uint8_t **out_val, uint16_t *out_len)
+{
+    size_t pos = 0U;
+    while (pos + 4U <= len) {
+        uint16_t t = brcm_get_le16(buf + pos);
+        uint16_t l = brcm_get_le16(buf + pos + 2U);
+        pos += 4U;
+        if ((size_t)l > (len - pos)) {
+            return false;
+        }
+        if (t == want_type) {
+            if (out_val != NULL) { *out_val = buf + pos; }
+            if (out_len != NULL) { *out_len = l; }
+            return true;
+        }
+        pos += (size_t)l;
+    }
+    return false;
+}
+
+static void test_wcc_10022_wpa2_eapol_assoc_ies_deferral_and_keys(void)
+{
+    printf("[TEST 22] 1.0.0.22: WPA2 EAPOL 4-way, real assoc_*_ies, M1 deferral, MFP/BIP & TKIP MIC...\n");
+
+    const size_t dma_bytes = 512U * 1024U;
+    uint8_t *dma_slab = (uint8_t *)alloc_dart_aligned(dma_bytes);
+
+    mock_wlan_hw_t hw;
+    memset(&hw, 0, sizeof(hw));
+    hw.chip_id            = BRCM_CHIP_ID_4387;
+    hw.chip_rev           = 7U;
+    hw.tcm_base           = 0x00740000U;
+    hw.tcm_size           = 0x00260000U;
+    hw.tcm                = (uint8_t *)calloc(1U, hw.tcm_size);
+    hw.host_dma           = dma_slab;
+    hw.host_iova_base     = MOCK_IOVA_BASE;
+    hw.host_dma_size      = dma_bytes;
+    hw.auto_boot_fw       = true;
+    hw.msgbuf_sim_enabled = true;
+    CHECK(hw.tcm != NULL);
+
+    brcm_device_t dev;
+    CHECK(brcm_device_init(&dev, BRCM_PCI_VENDOR_ID, BRCM_PCI_DEV_BCM4387_WLAN,
+                           0x10000U, 0x1000000U, &g_mock_wlan_ops, &hw) == BRCM_OK);
+    uint8_t raw_fw[64];
+    memset(raw_fw, 0x55, sizeof(raw_fw));
+    brcm_put_le32(raw_fw, 0xEA000008U);
+    brcm_fw_image_t fw_img;
+    CHECK(brcm_fw_parse_image(raw_fw, sizeof(raw_fw), &fw_img) == BRCM_OK);
+    uint8_t nv_blob[128];
+    size_t nv_len = 0U;
+    CHECK(brcm_nvram_encode("macaddr=56:b3:9f:e8:62:54\n", 26U, nv_blob, sizeof(nv_blob), &nv_len, NULL) == BRCM_OK);
+    brcm_pcie_shared_info_t shared;
+    CHECK(brcm_fw_upload_and_boot(&dev, &fw_img, nv_blob, nv_len, 50U, &shared) == BRCM_OK);
+    brcm_dma_pool_t pool;
+    CHECK(brcm_dma_pool_init(&pool, dma_slab, hw.host_iova_base, dma_bytes) == BRCM_OK);
+    brcm_msgbuf_t mb;
+    CHECK(brcm_msgbuf_init(&mb, &dev, &shared, &pool, NULL) == BRCM_OK);
+
+    const uint8_t *req_slot0 = (const uint8_t *)mb.ioctl_req_dma.vaddr;
+    const uint8_t *h2d_ctrl  = (const uint8_t *)mb.rings[BRCM_RING_H2D_CTRL_SUBMIT].dma.vaddr;
+    uint16_t tid = 0U;
+    brcm_ioctl_result_t ires;
+
+    /* 1. event_msgs enables BRCM_EV_ASSOC_REQ_IE (87) & BRCM_EV_ASSOC_RESP_IE (88) */
+    CHECK(brcm_msgbuf_enable_events(&mb, 0U, &tid) == BRCM_OK);
+    CHECK(strcmp((const char *)req_slot0, "event_msgs") == 0);
+    CHECK((req_slot0[11U + (BRCM_EV_ASSOC_REQ_IE / 8U)] & (1U << (BRCM_EV_ASSOC_REQ_IE % 8U))) != 0U);
+    CHECK((req_slot0[11U + (BRCM_EV_ASSOC_RESP_IE / 8U)] & (1U << (BRCM_EV_ASSOC_RESP_IE % 8U))) != 0U);
+    CHECK(brcm_msgbuf_ioctl_poll_complete(&mb, &ires, NULL, 0U) == BRCM_OK && ires.trans_id == tid);
+
+    /* 2. Large WLC_GET_VAR (> 64B, e.g. 512B/1024B for assoc_req_ies) works without stack bloat */
+    CHECK(brcm_msgbuf_iovar_get(&mb, 0U, "assoc_req_ies", 1024U, &tid) == BRCM_OK);
+    {
+        uint16_t idx = (uint16_t)((mb.rings[BRCM_RING_H2D_CTRL_SUBMIT].w_ptr +
+                                   mb.rings[BRCM_RING_H2D_CTRL_SUBMIT].depth - 1U) %
+                                  mb.rings[BRCM_RING_H2D_CTRL_SUBMIT].depth);
+        const uint8_t *it = h2d_ctrl + ((size_t)idx * BRCM_RING_ITEM_H2D_CTRL);
+        CHECK(brcm_get_le32(it + 8U) == BRCM_WLC_GET_VAR);
+        CHECK(brcm_get_le16(it + 14U) == 1024U);
+        CHECK(brcm_get_le16(it + 16U) == 1024U);
+        CHECK(strcmp((const char *)req_slot0, "assoc_req_ies") == 0);
+        CHECK(req_slot0[14] == 0U && req_slot0[1023] == 0U);
+    }
+    CHECK(brcm_msgbuf_ioctl_poll_complete(&mb, &ires, NULL, 0U) == BRCM_OK && ires.trans_id == tid);
+    CHECK(brcm_msgbuf_iovar_get(&mb, 0U, "assoc_req_ies", BRCM_MSGBUF_MAX_IOCTL_BYTES + 1U, &tid) == BRCM_ERR_INVALID_ARG);
+
+    /* 3. assoc_info parsing & IE chain trimming (handles +4/+6 wl_assoc_info padding & truncation) */
+    {
+        uint8_t raw_info[28];
+        memset(raw_info, 0, sizeof(raw_info));
+        brcm_put_le32(raw_info + 0U, 31U);     /* req_len (e.g. 27B IEs + 4B fixed hdr) */
+        brcm_put_le32(raw_info + 4U, 16U);     /* resp_len (10B IEs + 6B fixed hdr) */
+        brcm_put_le32(raw_info + 8U, 0U);      /* flags = Assoc */
+        brcm_put_le16(raw_info + 12U, 0x1431U); /* req_cap */
+        brcm_put_le16(raw_info + 14U, 0x0014U); /* req_listen */
+        brcm_put_le16(raw_info + 22U, 0x1511U); /* resp_cap */
+        brcm_put_le16(raw_info + 24U, 0x0000U); /* resp_status */
+        brcm_put_le16(raw_info + 26U, 0xC007U); /* resp_aid */
+
+        brcm_assoc_info_t info;
+        CHECK(brcm_msgbuf_parse_assoc_info(raw_info, sizeof(raw_info), &info) == BRCM_OK);
+        CHECK(info.valid && info.req_raw_len == 31U && info.resp_raw_len == 16U);
+        CHECK(info.req_cap == 0x1431U && info.req_listen == 0x0014U);
+        CHECK(info.resp_cap == 0x1511U && info.resp_aid == 0xC007U);
+
+        /* AssocReq IEs: SSID("S25", 5B) + RSN(22B, cap=0x000C) = 27B followed by zero padding */
+        uint8_t req_buf[64];
+        memset(req_buf, 0, sizeof(req_buf));
+        req_buf[0] = 0U; req_buf[1] = 3U; req_buf[2] = 'S'; req_buf[3] = '2'; req_buf[4] = '5';
+        static const uint8_t kBcmRsnNoMfp[22] = {
+            48U, 20U, 0x01U, 0x00U,
+            0x00U, 0x0FU, 0xACU, 0x04U,
+            0x01U, 0x00U, 0x00U, 0x0FU, 0xACU, 0x04U,
+            0x01U, 0x00U, 0x00U, 0x0FU, 0xACU, 0x02U,
+            0x0CU, 0x00U /* PTKSA Replay Counter=16, MFPC=0 (exact Broadcom firmware value!) */
+        };
+        memcpy(req_buf + 5U, kBcmRsnNoMfp, sizeof(kBcmRsnNoMfp));
+        CHECK(brcm_msgbuf_trim_assoc_ies(req_buf, sizeof(req_buf), 31U, false) == 27U);
+        CHECK(brcm_msgbuf_trim_assoc_ies(req_buf, sizeof(req_buf), 27U, false) == 27U);
+        CHECK(brcm_msgbuf_trim_assoc_ies(req_buf, sizeof(req_buf), 64U, false) == 27U);
+        /* Truncated final IE must be trimmed cleanly */
+        CHECK(brcm_msgbuf_trim_assoc_ies(req_buf, sizeof(req_buf), 20U, false) == 5U);
+
+        /* AssocResp IEs: Supported Rates (10B) followed by zero padding */
+        uint8_t resp_buf[32];
+        memset(resp_buf, 0, sizeof(resp_buf));
+        resp_buf[0] = 1U; resp_buf[1] = 8U;
+        resp_buf[2] = 0x82U; resp_buf[3] = 0x84U; resp_buf[4] = 0x8BU; resp_buf[5] = 0x96U;
+        resp_buf[6] = 0x24U; resp_buf[7] = 0x30U; resp_buf[8] = 0x48U; resp_buf[9] = 0x6CU;
+        CHECK(brcm_msgbuf_trim_assoc_ies(resp_buf, sizeof(resp_buf), 16U, true) == 10U);
+        CHECK(brcm_msgbuf_trim_assoc_ies(resp_buf, sizeof(resp_buf), 32U, true) == 10U);
+    }
+
+    /* 4. Exact S25 scenario: brcm_wdi_build_assoc_result_with_ies embeds REAL AssocReq/AssocResp IEs
+     *    and derives MulticastMgmtCipherAlgorithm strictly from negotiated AssocReq MFP (no false BIP!) */
+    {
+        const uint8_t s25_bssid[6] = { 0xEEU, 0xF9U, 0xF2U, 0x67U, 0x3AU, 0x40U };
+        /* AP Beacon IEs: SSID "S25" + RSN with MFPC=1 (0x0080) */
+        const uint8_t s25_beacon_ies[] = {
+            0U, 3U, 'S', '2', '5',
+            48U, 20U, 0x01U, 0x00U,
+            0x00U, 0x0FU, 0xACU, 0x04U,
+            0x01U, 0x00U, 0x00U, 0x0FU, 0xACU, 0x04U,
+            0x01U, 0x00U, 0x00U, 0x0FU, 0xACU, 0x02U,
+            0x80U, 0x00U /* Beacon advertises MFPC=1 */
+        };
+        /* Real BCM4387 AssocReq IEs with MFPC=0, PTKSA=16 (0x000C) */
+        const uint8_t fw_req_ies_nomfp[] = {
+            0U, 3U, 'S', '2', '5',
+            48U, 20U, 0x01U, 0x00U,
+            0x00U, 0x0FU, 0xACU, 0x04U,
+            0x01U, 0x00U, 0x00U, 0x0FU, 0xACU, 0x04U,
+            0x01U, 0x00U, 0x00U, 0x0FU, 0xACU, 0x02U,
+            0x0CU, 0x00U /* Exact over-the-air Broadcom RSNE (MFPC=0) */
+        };
+        const uint8_t fw_resp_ies[] = {
+            1U, 4U, 0x82U, 0x84U, 0x8BU, 0x96U
+        };
+
+        brcm_wdi_assoc_ies_t aies;
+        memset(&aies, 0, sizeof(aies));
+        aies.assoc_req_ies      = fw_req_ies_nomfp;
+        aies.assoc_req_ies_len  = sizeof(fw_req_ies_nomfp);
+        aies.assoc_resp_ies     = fw_resp_ies;
+        aies.assoc_resp_ies_len = sizeof(fw_resp_ies);
+        aies.req_cap            = 0x1431U;
+        aies.req_listen         = 0x000AU;
+        aies.resp_cap           = 0x1511U;
+        aies.resp_aid           = 0xC003U;
+        aies.negotiated_mfp     = BRCM_MFP_NONE;
+        aies.has_negotiated_mfp = true;
+
+        uint8_t out_buf[4096];
+        size_t out_len = 0U;
+        CHECK(brcm_wdi_build_assoc_result_with_ies(s25_bssid, (const uint8_t *)"S25", 3U,
+                                                   s25_beacon_ies, sizeof(s25_beacon_ies),
+                                                   100U, 0x1411U, &aies,
+                                                   0U, 0U, BRCM_WDI_AUTH_RSNA_PSK,
+                                                   BRCM_WDI_CIPHER_CCMP, BRCM_WDI_BAND_ID_5000, 10U,
+                                                   out_buf, sizeof(out_buf), &out_len) == BRCM_OK);
+        CHECK(brcm_get_le16(out_buf) == BRCM_WDI_TLV_ASSOCIATION_RESULT);
+        const uint8_t *inner = out_buf + 4U;
+        size_t inner_len = out_len - 4U;
+
+        /* Case A: MulticastMgmtCipherAlgorithm MUST be 0 (NO false BIP!) & ReqFrame MUST match verbatim */
+        const uint8_t *v = NULL;
+        uint16_t vl = 0U;
+        CHECK(test_find_wdi_tlv(inner, inner_len, BRCM_WDI_TLV_ASSOC_RESULT_PARAMETERS, &v, &vl));
+        CHECK(vl == 48U);
+        CHECK(brcm_get_le32(v + 13U) == BRCM_WDI_CIPHER_CCMP);
+        CHECK(brcm_get_le32(v + 17U) == BRCM_WDI_CIPHER_CCMP);
+        CHECK(brcm_get_le32(v + 21U) == 0U); /* NO false BIP! */
+        CHECK(v[26] == 0U); /* PortAuthorized=0 for WPA2 until 4-way keys */
+
+        CHECK(test_find_wdi_tlv(inner, inner_len, BRCM_WDI_TLV_ASSOC_REQUEST_FRAME, &v, &vl));
+        CHECK(vl == (uint16_t)(4U + sizeof(fw_req_ies_nomfp)));
+        CHECK(brcm_get_le16(v + 0U) == 0x1431U);
+        CHECK(memcmp(v + 4U, fw_req_ies_nomfp, sizeof(fw_req_ies_nomfp)) == 0);
+
+        CHECK(test_find_wdi_tlv(inner, inner_len, BRCM_WDI_TLV_ASSOC_RESPONSE_FRAME, &v, &vl));
+        CHECK(vl == (uint16_t)(6U + sizeof(fw_resp_ies)));
+        CHECK(brcm_get_le16(v + 0U) == 0x1511U && brcm_get_le16(v + 4U) == 0xC003U);
+        CHECK(memcmp(v + 6U, fw_resp_ies, sizeof(fw_resp_ies)) == 0);
+
+        /* Case B: Real AssocReq WITH MFPC=1 (0x008C) + BIP suite + mixed TKIP group cipher */
+        const uint8_t fw_req_ies_mfp_tkipgrp[] = {
+            0U, 3U, 'S', '2', '5',
+            48U, 26U, 0x01U, 0x00U,
+            0x00U, 0x0FU, 0xACU, 0x02U, /* Group Data = TKIP */
+            0x01U, 0x00U, 0x00U, 0x0FU, 0xACU, 0x04U,
+            0x01U, 0x00U, 0x00U, 0x0FU, 0xACU, 0x02U,
+            0x8CU, 0x00U,               /* PTKSA=16 + MFPC=1 */
+            0x00U, 0x00U,               /* PMKID count = 0 */
+            0x00U, 0x0FU, 0xACU, 0x06U  /* BIP-CMAC-128 */
+        };
+        aies.assoc_req_ies     = fw_req_ies_mfp_tkipgrp;
+        aies.assoc_req_ies_len = sizeof(fw_req_ies_mfp_tkipgrp);
+        aies.negotiated_mfp    = BRCM_MFP_CAPABLE;
+        CHECK(brcm_wdi_build_assoc_result_with_ies(s25_bssid, (const uint8_t *)"S25", 3U,
+                                                   s25_beacon_ies, sizeof(s25_beacon_ies),
+                                                   100U, 0x1411U, &aies,
+                                                   0U, 0U, BRCM_WDI_AUTH_RSNA_PSK,
+                                                   BRCM_WDI_CIPHER_CCMP, BRCM_WDI_BAND_ID_5000, 10U,
+                                                   out_buf, sizeof(out_buf), &out_len) == BRCM_OK);
+        inner = out_buf + 4U;
+        inner_len = out_len - 4U;
+        CHECK(test_find_wdi_tlv(inner, inner_len, BRCM_WDI_TLV_ASSOC_RESULT_PARAMETERS, &v, &vl));
+        CHECK(brcm_get_le32(v + 13U) == BRCM_WDI_CIPHER_CCMP);
+        CHECK(brcm_get_le32(v + 17U) == BRCM_WDI_CIPHER_TKIP); /* Mixed group cipher! */
+        CHECK(brcm_get_le32(v + 21U) == BRCM_WDI_CIPHER_BIP);  /* Genuine negotiated BIP! */
+        CHECK(test_find_wdi_tlv(inner, inner_len, BRCM_WDI_TLV_ASSOC_REQUEST_FRAME, &v, &vl));
+        CHECK(vl == (uint16_t)(4U + sizeof(fw_req_ies_mfp_tkipgrp)));
+        CHECK(memcmp(v + 4U, fw_req_ies_mfp_tkipgrp, sizeof(fw_req_ies_mfp_tkipgrp)) == 0);
+
+        /* Case C: Fallback (no assoc_req_ies) with negotiated_mfp=0 MUST NOT emit BIP */
+        memset(&aies, 0, sizeof(aies));
+        aies.negotiated_mfp     = BRCM_MFP_NONE;
+        aies.has_negotiated_mfp = true;
+        CHECK(brcm_wdi_build_assoc_result_with_ies(s25_bssid, (const uint8_t *)"S25", 3U,
+                                                   s25_beacon_ies, sizeof(s25_beacon_ies),
+                                                   100U, 0x1411U, &aies,
+                                                   0U, 0U, BRCM_WDI_AUTH_RSNA_PSK,
+                                                   BRCM_WDI_CIPHER_CCMP, BRCM_WDI_BAND_ID_5000, 10U,
+                                                   out_buf, sizeof(out_buf), &out_len) == BRCM_OK);
+        inner = out_buf + 4U;
+        inner_len = out_len - 4U;
+        CHECK(test_find_wdi_tlv(inner, inner_len, BRCM_WDI_TLV_ASSOC_RESULT_PARAMETERS, &v, &vl));
+        CHECK(brcm_get_le32(v + 21U) == 0U);
+    }
+
+    /* 5. EAPOL (0x888E) Key-Info parser & pre-association RX deferral FIFO (M1/M2/M3/M4) */
+    {
+        const uint8_t sta_mac[6] = { 0x56U, 0xB3U, 0x9FU, 0xE8U, 0x62U, 0x54U };
+        const uint8_t ap_mac[6]  = { 0xEEU, 0xF9U, 0xF2U, 0x67U, 0x3AU, 0x40U };
+
+        uint8_t m1_eth[113];
+        memset(m1_eth, 0, sizeof(m1_eth));
+        memcpy(m1_eth + 0U, sta_mac, 6U);
+        memcpy(m1_eth + 6U, ap_mac, 6U);
+        m1_eth[12] = 0x88U; m1_eth[13] = 0x8EU;
+        m1_eth[14] = 0x02U; m1_eth[15] = 0x03U; /* EAPOL v2, Type=Key(3) */
+        m1_eth[16] = 0x00U; m1_eth[17] = 0x5FU;
+        m1_eth[18] = 0x02U;                     /* RSN Key Descriptor */
+        m1_eth[19] = 0x00U; m1_eth[20] = 0x8AU; /* M1 Key Info = 0x008A */
+
+        uint16_t ki = 0U;
+        CHECK(brcm_eapol_parse_eth_key_info(m1_eth, sizeof(m1_eth), &ki) && ki == 0x008AU);
+
+        uint8_t m3_eth[151];
+        memcpy(m3_eth, m1_eth, sizeof(m1_eth));
+        m3_eth[19] = 0x13U; m3_eth[20] = 0xCAU; /* M3 Key Info = 0x13CA */
+        CHECK(brcm_eapol_parse_eth_key_info(m3_eth, sizeof(m3_eth), &ki) && ki == 0x13CAU);
+
+        /* Non-EAPOL IPv4 frame must return false */
+        uint8_t ipv4_eth[32];
+        memset(ipv4_eth, 0, sizeof(ipv4_eth));
+        ipv4_eth[12] = 0x08U; ipv4_eth[13] = 0x00U;
+        CHECK(!brcm_eapol_parse_eth_key_info(ipv4_eth, sizeof(ipv4_eth), &ki) && ki == 0U);
+
+        /* Pre-assoc deferral queue: buffer M1 + M3, test small pop cap, FIFO drain, overflow */
+        brcm_eapol_rx_queue_t eq;
+        brcm_eapol_rx_queue_init(&eq);
+        CHECK(brcm_eapol_rx_queue_push(&eq, m1_eth, sizeof(m1_eth)));
+        CHECK(brcm_eapol_rx_queue_push(&eq, m3_eth, sizeof(m3_eth)));
+        CHECK(eq.count == 2U && eq.buffered_total == 2U && eq.dropped_overflow == 0U);
+
+        uint8_t small_buf[16];
+        size_t pop_len = 0U;
+        CHECK(!brcm_eapol_rx_queue_pop(&eq, small_buf, sizeof(small_buf), &pop_len));
+        CHECK(eq.count == 2U); /* Must NOT lose frame when caller buffer is too small */
+
+        uint8_t pop_buf[BRCM_EAPOL_RX_MAX_FRAME];
+        CHECK(brcm_eapol_rx_queue_pop(&eq, pop_buf, sizeof(pop_buf), &pop_len));
+        CHECK(pop_len == sizeof(m1_eth) && memcmp(pop_buf, m1_eth, sizeof(m1_eth)) == 0);
+        CHECK(brcm_eapol_rx_queue_pop(&eq, pop_buf, sizeof(pop_buf), &pop_len));
+        CHECK(pop_len == sizeof(m3_eth) && memcmp(pop_buf, m3_eth, sizeof(m3_eth)) == 0);
+        CHECK(eq.count == 0U);
+
+        /* Fill to capacity (8 slots) + 9th push increments dropped_overflow */
+        for (uint32_t i = 0U; i < BRCM_EAPOL_RX_QUEUE_SLOTS; i++) {
+            CHECK(brcm_eapol_rx_queue_push(&eq, m1_eth, sizeof(m1_eth)));
+        }
+        CHECK(!brcm_eapol_rx_queue_push(&eq, m1_eth, sizeof(m1_eth)));
+        CHECK(eq.dropped_overflow == 1U);
+        brcm_eapol_rx_queue_clear(&eq);
+        CHECK(eq.count == 0U);
+
+        /* 6. End-to-end 802.11 <-> 802.3 EAPOL M1 RX & M2/M4 TX framing */
+        uint8_t m1_dot11[256];
+        size_t m1_dot11_len = 0U;
+        CHECK(brcm_msgbuf_eth_to_dot11_rx(m1_eth, sizeof(m1_eth), ap_mac, 42U,
+                                          m1_dot11, sizeof(m1_dot11), &m1_dot11_len) == BRCM_OK);
+        CHECK(m1_dot11_len == (sizeof(m1_eth) - 14U + 24U + 8U));
+        CHECK(brcm_get_le16(m1_dot11 + 0U) == 0x0208U); /* FromDS=1 Data */
+        CHECK(memcmp(m1_dot11 + 4U, sta_mac, 6U) == 0);
+        CHECK(memcmp(m1_dot11 + 10U, ap_mac, 6U) == 0);
+        CHECK(memcmp(m1_dot11 + 16U, ap_mac, 6U) == 0);
+        CHECK(m1_dot11[30] == 0x88U && m1_dot11[31] == 0x8EU);
+        CHECK(m1_dot11[37] == 0x00U && m1_dot11[38] == 0x8AU);
+
+        /* TX EAPOL M2 as QoS Data ToDS (0x0188, 26B hdr + 8B LLC + payload) */
+        uint8_t m2_dot11[160];
+        memset(m2_dot11, 0, sizeof(m2_dot11));
+        m2_dot11[0] = 0x88U; m2_dot11[1] = 0x01U; /* QoS Data, ToDS=1 */
+        memcpy(m2_dot11 + 4U, ap_mac, 6U);        /* A1 = BSSID */
+        memcpy(m2_dot11 + 10U, sta_mac, 6U);      /* A2 = SA */
+        memcpy(m2_dot11 + 16U, ap_mac, 6U);       /* A3 = DA */
+        m2_dot11[26] = 0xAAU; m2_dot11[27] = 0xAAU; m2_dot11[28] = 0x03U;
+        m2_dot11[29] = 0x00U; m2_dot11[30] = 0x00U; m2_dot11[31] = 0x00U;
+        m2_dot11[32] = 0x88U; m2_dot11[33] = 0x8EU;
+        m2_dot11[34] = 0x01U; m2_dot11[35] = 0x03U; /* EAPOL v1, Key */
+        m2_dot11[38] = 0x02U; m2_dot11[39] = 0x01U; m2_dot11[40] = 0x0AU; /* M2 = 0x010A */
+
+        brcm_tx_frame_plan_t txp;
+        CHECK(brcm_msgbuf_plan_tx_frame(m2_dot11, BRCM_MSGBUF_TX_PREFIX_LEN,
+                                        sizeof(m2_dot11), &txp) == BRCM_OK);
+        CHECK(txp.kind == BRCM_TX_FRAME_NATIVE_WIFI);
+        CHECK(txp.payload_offset == 34U);
+        CHECK(txp.ethernet_length == (14U + sizeof(m2_dot11) - 34U));
+        CHECK(memcmp(txp.ethernet_header + 0U, ap_mac, 6U) == 0);
+        CHECK(memcmp(txp.ethernet_header + 6U, sta_mac, 6U) == 0);
+        CHECK(txp.ethernet_header[12] == 0x88U && txp.ethernet_header[13] == 0x8EU);
+
+        uint8_t m2_eth[160];
+        memcpy(m2_eth, txp.ethernet_header, 14U);
+        memcpy(m2_eth + 14U, m2_dot11 + txp.payload_offset, txp.ethernet_length - 14U);
+        CHECK(brcm_eapol_parse_eth_key_info(m2_eth, txp.ethernet_length, &ki) && ki == 0x010AU);
+
+        /* Protected=1 QoS Data ToDS (0x4188, e.g. M4/rekey) must also plan cleanly */
+        m2_dot11[1] = 0x41U;
+        m2_dot11[39] = 0x03U; m2_dot11[40] = 0x0AU; /* M4 = 0x030A */
+        CHECK(brcm_msgbuf_plan_tx_frame(m2_dot11, BRCM_MSGBUF_TX_PREFIX_LEN,
+                                        sizeof(m2_dot11), &txp) == BRCM_OK);
+        CHECK(txp.kind == BRCM_TX_FRAME_NATIVE_WIFI);
+        memcpy(m2_eth, txp.ethernet_header, 14U);
+        memcpy(m2_eth + 14U, m2_dot11 + txp.payload_offset, txp.ethernet_length - 14U);
+        CHECK(brcm_eapol_parse_eth_key_info(m2_eth, txp.ethernet_length, &ki) && ki == 0x030AU);
+    }
+
+    /* 7. WDI_SET_ADD_CIPHER_KEYS TKIP 32-byte key+MIC container (0x004B -> 0x0049 + 0x004A) */
+    {
+        uint8_t tkip_sub[64], kc[128], req_buf[160];
+        uint8_t tk_key[16], tk_mic[16];
+        memset(tk_key, 0xA1, sizeof(tk_key));
+        memset(tk_mic, 0xB2, sizeof(tk_mic));
+        size_t tp = 0U;
+        tp = test_append_wdi_tlv(tkip_sub, sizeof(tkip_sub), tp, BRCM_WDI_TLV_CIPHER_KEY_TKIP_KEY, tk_key, 16U);
+        tp = test_append_wdi_tlv(tkip_sub, sizeof(tkip_sub), tp, BRCM_WDI_TLV_CIPHER_KEY_TKIP_MIC, tk_mic, 16U);
+
+        uint8_t kt13[13];
+        memset(kt13, 0, sizeof(kt13));
+        brcm_put_le32(kt13 + 0U, BRCM_WDI_CIPHER_TKIP);
+        brcm_put_le32(kt13 + 4U, BRCM_WDI_KEY_DIR_INBOUND);
+        brcm_put_le32(kt13 + 9U, BRCM_WDI_KEY_TYPE_GROUP);
+        uint8_t kid[4];
+        brcm_put_le32(kid, 1U);
+
+        size_t kp = 0U;
+        kp = test_append_wdi_tlv(kc, sizeof(kc), kp, BRCM_WDI_TLV_CIPHER_KEY_TYPE_INFO, kt13, 13U);
+        kp = test_append_wdi_tlv(kc, sizeof(kc), kp, BRCM_WDI_TLV_CIPHER_KEY_ID, kid, 4U);
+        kp = test_append_wdi_tlv(kc, sizeof(kc), kp, BRCM_WDI_TLV_CIPHER_KEY_TKIP_INFO, tkip_sub, (uint16_t)tp);
+        size_t rp = test_append_wdi_tlv(req_buf, sizeof(req_buf), 0U, BRCM_WDI_TLV_SET_CIPHER_KEY_INFO, kc, (uint16_t)kp);
+
+        brcm_wsec_key_t kout[2];
+        size_t kcnt = 0U;
+        CHECK(brcm_wdi_parse_cipher_keys_req(req_buf, rp, false, kout, 2U, &kcnt) == BRCM_OK);
+        CHECK(kcnt == 1U && kout[0].algo == BRCM_CRYPTO_ALGO_TKIP && kout[0].key_index == 1U);
+        CHECK(kout[0].key_len == 32U);
+        CHECK(memcmp(kout[0].key_data + 0U, tk_key, 16U) == 0);
+        CHECK(memcmp(kout[0].key_data + 16U, tk_mic, 16U) == 0);
+    }
+
+    /* 8. Static source & INF verification for AppleWlanBt 1.0.0.22 */
+    {
+        FILE *wf = fopen("win/apple_wlan_wificx.c", "rb");
+        if (wf != NULL) {
+            CHECK(fseek(wf, 0, SEEK_END) == 0);
+            long fsz = ftell(wf);
+            CHECK(fsz > 0 && fsz < 1024L * 1024L);
+            rewind(wf);
+            char *src = (char *)malloc((size_t)fsz + 1U);
+            CHECK(src != NULL);
+            size_t rd = fread(src, 1U, (size_t)fsz, wf);
+            fclose(wf);
+            src[rd] = '\0';
+
+            CHECK(strstr(src, "WlanQueryAssocIesPassive") != NULL);
+            CHECK(strstr(src, "brcm_wdi_build_assoc_result_with_ies") != NULL);
+            CHECK(strstr(src, "\"assoc_info\"") != NULL);
+            CHECK(strstr(src, "\"assoc_req_ies\"") != NULL);
+            CHECK(strstr(src, "\"assoc_resp_ies\"") != NULL);
+            CHECK(strstr(src, "\"eap_restrict\"") != NULL);
+            CHECK(strstr(src, "BRCM_EV_ASSOC_REQ_IE") != NULL);
+            CHECK(strstr(src, "BRCM_EV_ASSOC_RESP_IE") != NULL);
+            CHECK(strstr(src, "AssocIndicated") != NULL);
+            CHECK(strstr(src, "EapolRxHold") != NULL);
+            CHECK(strstr(src, "L\"WlanEapolRxCount\"") != NULL);
+            CHECK(strstr(src, "L\"WlanEapolTxCount\"") != NULL);
+            CHECK(strstr(src, "L\"WlanEapolRxFirstKeyInfo\"") != NULL);
+            CHECK(strstr(src, "L\"WlanEapolTxFirstKeyInfo\"") != NULL);
+            CHECK(strstr(src, "L\"WlanEapolRxDroppedPreAssoc\"") != NULL);
+            CHECK(strstr(src, "L\"WlanEapolRxBufferedPreAssoc\"") != NULL);
+            CHECK(strstr(src, "L\"WlanLastSecConnectSsid\"") != NULL);
+            CHECK(strstr(src, "L\"WlanLastSecWsec\"") != NULL);
+            CHECK(strstr(src, "L\"WlanLastSecWpaAuth\"") != NULL);
+            CHECK(strstr(src, "L\"WlanLastSecMfp\"") != NULL);
+            CHECK(strstr(src, "L\"WlanLastSecWpaIeLen\"") != NULL);
+            CHECK(strstr(src, "L\"WlanLastSecAssocReqIeLen\"") != NULL);
+            CHECK(strstr(src, "L\"WlanLastSecAssocRespIeLen\"") != NULL);
+            CHECK(strstr(src, "L\"WlanWsecKeyLastErr\"") != NULL);
+            CHECK(strstr(src, "L\"WlanWsecKeyCountOk\"") != NULL);
+            CHECK(strstr(src, "L\"WlanWsecKeyCountFail\"") != NULL);
+            free(src);
+        }
+
+        FILE *inff = fopen("win/AppleWlanBt.inf", "rb");
+        if (inff != NULL) {
+            CHECK(fseek(inff, 0, SEEK_END) == 0);
+            long fsz = ftell(inff);
+            CHECK(fsz > 0 && fsz < 65536L);
+            rewind(inff);
+            char *inf = (char *)malloc((size_t)fsz + 1U);
+            CHECK(inf != NULL);
+            size_t rd = fread(inf, 1U, (size_t)fsz, inff);
+            fclose(inff);
+            inf[rd] = '\0';
+            CHECK(strstr(inf, "12/07/2026,1.0.0.22") != NULL);
+            free(inf);
+        }
+    }
+
+    free(hw.tcm);
+    free(dma_slab);
+    printf("  [PASS] 1.0.0.22 WPA2 EAPOL 4-way, real assoc_*_ies, M1 deferral, MFP/BIP & TKIP MIC verified.\n");
 }
 
 int main(void)
@@ -6618,6 +7082,7 @@ int main(void)
     test_wcc_10020_native_80211_flowring_delete_wpa2_and_msi();
     test_bt_10019_quirks_evtq_overflow_footer_acl_and_resilience();
     test_wcc_10021_fw_sup_quirk_trap_detect_recovery_and_console();
-    printf("=== ALL TESTS PASSED (21/21 suites, 0 errors) ===\n");
+    test_wcc_10022_wpa2_eapol_assoc_ies_deferral_and_keys();
+    printf("=== ALL TESTS PASSED (22/22 suites, 0 errors) ===\n");
     return 0;
 }

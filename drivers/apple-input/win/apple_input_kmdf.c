@@ -249,12 +249,243 @@ static void AsiKmSpiCsReset(void *Opaque)
  * EL2 Sensor MMIO Read Helper & Real DockChannel MTP LED TX Helper
  * ========================================================================== */
 
-#define ASI_REAL_DC_DATA_TX8      0x04u
-#define ASI_REAL_DC_DATA_TX32     0x10u
-#define ASI_REAL_DC_DATA_TX_FREE  0x14u
+#define ASI_DC_LED_ACK_TIMEOUT_MS    100ULL
+#define ASI_DC_LED_RETRY_BACKOFF_MS  100ULL
 
 static ULONG AsiDcRead32(PASI_DEVICE_CONTEXT Ctx, ULONG BankIdx, ULONG Offset);
 static VOID  AsiDcWrite32(PASI_DEVICE_CONTEXT Ctx, ULONG BankIdx, ULONG Offset, ULONG Val);
+
+static uint32_t AsiDcBank2Read32(void *Opaque, uint64_t Addr)
+{
+    PASI_DEVICE_CONTEXT ctx = (PASI_DEVICE_CONTEXT)Opaque;
+    return (uint32_t)AsiDcRead32(ctx, 2u, (ULONG)Addr);
+}
+
+static void AsiDcBank2Write32(void *Opaque, uint64_t Addr, uint32_t Val)
+{
+    PASI_DEVICE_CONTEXT ctx = (PASI_DEVICE_CONTEXT)Opaque;
+    AsiDcWrite32(ctx, 2u, (ULONG)Addr, (ULONG)Val);
+}
+
+static VOID AsiAssignDiagRegUlong(WDFKEY Key, PCWSTR Name, ULONG Value)
+{
+    UNICODE_STRING u_name;
+    RtlInitUnicodeString(&u_name, Name);
+    (VOID)WdfRegistryAssignULong(Key, &u_name, Value);
+}
+
+static BOOLEAN AsiQueryRegUlongOptional(WDFKEY Key, PCWSTR Name, PULONG OutVal)
+{
+    UNICODE_STRING u_name;
+    ULONG val = 0u;
+
+    if (!Key || !Name || !OutVal) {
+        return FALSE;
+    }
+    RtlInitUnicodeString(&u_name, Name);
+    if (NT_SUCCESS(WdfRegistryQueryULong(Key, &u_name, &val))) {
+        *OutVal = val;
+        return TRUE;
+    }
+    return FALSE;
+}
+
+static VOID AsiPersistServiceParamUlong(WDFDEVICE Device, PCWSTR Name, ULONG Value)
+{
+    WDFDRIVER driver;
+    WDFKEY params_key = NULL;
+    NTSTATUS status;
+
+    if (!Device || !Name || KeGetCurrentIrql() != PASSIVE_LEVEL) {
+        return;
+    }
+
+    driver = WdfDeviceGetDriver(Device);
+    if (!driver) {
+        return;
+    }
+
+    status = WdfDriverOpenParametersRegistryKey(driver,
+                                                KEY_SET_VALUE,
+                                                WDF_NO_OBJECT_ATTRIBUTES,
+                                                &params_key);
+    if (!NT_SUCCESS(status) || params_key == NULL) {
+        PCWSTR svc_path = WdfDriverGetRegistryPath(driver);
+        if (svc_path != NULL) {
+            UNICODE_STRING u_svc;
+            WDFKEY svc_key = NULL;
+
+            RtlInitUnicodeString(&u_svc, svc_path);
+            status = WdfRegistryOpenKey(NULL,
+                                        &u_svc,
+                                        KEY_CREATE_SUB_KEY,
+                                        WDF_NO_OBJECT_ATTRIBUTES,
+                                        &svc_key);
+            if (NT_SUCCESS(status) && svc_key != NULL) {
+                DECLARE_CONST_UNICODE_STRING(u_params, L"Parameters");
+                status = WdfRegistryCreateKey(svc_key,
+                                              &u_params,
+                                              KEY_SET_VALUE,
+                                              REG_OPTION_NON_VOLATILE,
+                                              NULL,
+                                              WDF_NO_OBJECT_ATTRIBUTES,
+                                              &params_key);
+                WdfRegistryClose(svc_key);
+            }
+        }
+    }
+
+    if (NT_SUCCESS(status) && params_key != NULL) {
+        AsiAssignDiagRegUlong(params_key, Name, Value);
+        WdfRegistryClose(params_key);
+    }
+}
+
+/*
+ * Load optional Block 2 UX REG_DWORD settings at PrepareHardware (PASSIVE_LEVEL):
+ *   - FnMode            (default 1 = Mac media-first; 0 = standard F1-F12)
+ *   - GlobeLayoutSwitch (default 1 = standalone Globe/Fn tap -> Win+Space)
+ * Checks both device hardware Parameters (PLUGPLAY_REGKEY_DEVICE) and service
+ * Parameters (HKLM\SYSTEM\CurrentControlSet\Services\AppleInput\Parameters),
+ * with service Parameters taking priority so `AsiWinAgent --fn-mode` and
+ * live Fn+Esc persistence override device defaults cleanly.
+ */
+static VOID AsiLoadKbdRegistryConfig(WDFDEVICE Device, PASI_DEVICE_CONTEXT Ctx)
+{
+    ULONG fn_mode      = ASI_FN_MODE_DEFAULT;
+    ULONG globe_switch = ASI_GLOBE_LAYOUT_SWITCH_DEFAULT;
+    ULONG val          = 0u;
+    WDFKEY dev_key     = NULL;
+    WDFKEY svc_key     = NULL;
+    NTSTATUS status;
+
+    if (!Device || !Ctx || KeGetCurrentIrql() != PASSIVE_LEVEL) {
+        return;
+    }
+
+    status = WdfDeviceOpenRegistryKey(Device,
+                                      PLUGPLAY_REGKEY_DEVICE,
+                                      KEY_READ,
+                                      WDF_NO_OBJECT_ATTRIBUTES,
+                                      &dev_key);
+    if (NT_SUCCESS(status) && dev_key != NULL) {
+        if (AsiQueryRegUlongOptional(dev_key, L"FnMode", &val)) {
+            fn_mode = (val != 0u) ? ASI_FN_MODE_MAC_MEDIA : ASI_FN_MODE_STANDARD;
+        }
+        if (AsiQueryRegUlongOptional(dev_key, L"GlobeLayoutSwitch", &val)) {
+            globe_switch = (val != 0u) ? 1u : 0u;
+        }
+        WdfRegistryClose(dev_key);
+    }
+
+    status = WdfDriverOpenParametersRegistryKey(WdfDeviceGetDriver(Device),
+                                                KEY_READ,
+                                                WDF_NO_OBJECT_ATTRIBUTES,
+                                                &svc_key);
+    if (NT_SUCCESS(status) && svc_key != NULL) {
+        if (AsiQueryRegUlongOptional(svc_key, L"FnMode", &val)) {
+            fn_mode = (val != 0u) ? ASI_FN_MODE_MAC_MEDIA : ASI_FN_MODE_STANDARD;
+        }
+        if (AsiQueryRegUlongOptional(svc_key, L"GlobeLayoutSwitch", &val)) {
+            globe_switch = (val != 0u) ? 1u : 0u;
+        }
+        WdfRegistryClose(svc_key);
+    }
+
+    asi_kbd_set_fn_mode(&Ctx->KbdState, fn_mode);
+    asi_kbd_set_globe_layout_switch(&Ctx->KbdState, globe_switch != 0u);
+    Ctx->InputFnMode            = fn_mode;
+    Ctx->InputGlobeLayoutSwitch = globe_switch;
+    Ctx->InputFnToggleCount     = 0u;
+    Ctx->InputGlobeTapCount     = 0u;
+    Ctx->PendingPersistFnMode   = FALSE;
+
+    DbgPrintEx(DPFLTR_IHVDRIVER_ID, DPFLTR_INFO_LEVEL,
+               "AppleInput: FnMode=%lu (%s) GlobeLayoutSwitch=%lu\n",
+               fn_mode,
+               (fn_mode != 0u) ? "mac-media" : "standard",
+               globe_switch);
+}
+
+VOID AsiEvtDiagRegWorkItem(WDFWORKITEM WorkItem)
+{
+    PASI_DEVICE_CONTEXT ctx = AsiGetDeviceContext((WDFDEVICE)WdfWorkItemGetParentObject(WorkItem));
+    WDFKEY hkey = NULL;
+    NTSTATUS status;
+    KIRQL old_irql;
+    ULONG writes;
+    ULONG state;
+    ULONG errors;
+    ULONG acks;
+    ULONG last_retcode;
+    ULONG led_mask;
+    ULONG kbd_writes;
+    ULONG fn_mode;
+    ULONG globe_switch;
+    ULONG fn_toggles;
+    ULONG globe_taps;
+    BOOLEAN persist_fn;
+
+    if (!ctx || !ctx->Device || KeGetCurrentIrql() != PASSIVE_LEVEL) {
+        return;
+    }
+
+    KeAcquireSpinLock(&ctx->KbdLedLock, &old_irql);
+    writes       = ctx->InputCapsLedWrites;
+    state        = ctx->InputCapsLedState;
+    errors       = ctx->InputCapsLedErrors;
+    acks         = ctx->DcLedAckCount;
+    last_retcode = ctx->DcLedLastRetcode;
+    led_mask     = (ULONG)ctx->KbdState.led_state;
+    fn_mode      = ctx->InputFnMode;
+    globe_switch = ctx->InputGlobeLayoutSwitch;
+    fn_toggles   = ctx->InputFnToggleCount;
+    globe_taps   = ctx->InputGlobeTapCount;
+    persist_fn   = ctx->PendingPersistFnMode;
+    ctx->PendingPersistFnMode = FALSE;
+    KeReleaseSpinLock(&ctx->KbdLedLock, old_irql);
+
+    kbd_writes = (ULONG)InterlockedCompareExchange(
+        (volatile LONG *)&ctx->KbdWriteReportCount, 0, 0);
+
+    if (persist_fn) {
+        DbgPrintEx(DPFLTR_IHVDRIVER_ID, DPFLTR_INFO_LEVEL,
+                   "AppleInput: Fn+Esc Fn-Lock toggled -> FnMode=%lu (%s) toggles=%lu\n",
+                   fn_mode,
+                   (fn_mode != 0u) ? "mac-media" : "standard",
+                   fn_toggles);
+        AsiPersistServiceParamUlong(ctx->Device, L"FnMode", fn_mode);
+    }
+
+    status = WdfDeviceOpenRegistryKey(ctx->Device,
+                                      PLUGPLAY_REGKEY_DEVICE,
+                                      KEY_SET_VALUE,
+                                      WDF_NO_OBJECT_ATTRIBUTES,
+                                      &hkey);
+    if (!NT_SUCCESS(status) || hkey == NULL) {
+        return;
+    }
+
+    AsiAssignDiagRegUlong(hkey, L"InputCapsLedWrites",      writes);
+    AsiAssignDiagRegUlong(hkey, L"InputCapsLedState",       state);
+    AsiAssignDiagRegUlong(hkey, L"InputCapsLedErrors",      errors);
+    AsiAssignDiagRegUlong(hkey, L"InputCapsLedAcks",        acks);
+    AsiAssignDiagRegUlong(hkey, L"InputCapsLedLastRetcode", last_retcode);
+    AsiAssignDiagRegUlong(hkey, L"InputKbdLedMask",         led_mask);
+    AsiAssignDiagRegUlong(hkey, L"InputKbdWriteReports",    kbd_writes);
+    AsiAssignDiagRegUlong(hkey, L"InputFnMode",             fn_mode);
+    AsiAssignDiagRegUlong(hkey, L"InputGlobeLayoutSwitch",  globe_switch);
+    AsiAssignDiagRegUlong(hkey, L"InputFnToggleCount",      fn_toggles);
+    AsiAssignDiagRegUlong(hkey, L"InputGlobeTapCount",      globe_taps);
+    WdfRegistryClose(hkey);
+}
+
+static VOID AsiScheduleDiagRegPublish(PASI_DEVICE_CONTEXT Ctx)
+{
+    if (Ctx && Ctx->DiagRegWorkItem) {
+        WdfWorkItemEnqueue(Ctx->DiagRegWorkItem);
+    }
+}
 
 static uint32_t AsiReadEl2SensorReg(PASI_DEVICE_CONTEXT Ctx, ULONG Offset)
 {
@@ -312,34 +543,102 @@ static VOID AsiStepKbdBacklight(PASI_DEVICE_CONTEXT Ctx, int8_t StepDir)
  * Safe best-effort Caps Lock / Keyboard LED TX over real Apple DockChannel MTP
  * (ACPI\APPL0004). Caller holds KbdLedLock at <= DISPATCH_LEVEL. Never blocks,
  * spins, or faults even if FIFO is full or device is in D3/S0ix.
+ *
+ * Wire format (verified against Asahi Linux dockchannel-hid.c dchid_set_report):
+ *   24-byte CMD packet on channel 0x11, iface 2 (keyboard), monotonic tx_seq,
+ *   sub_flags=0x40 ((HID_OUTPUT_REPORT=1 << 6) | REQ_SET_REPORT=0), sub_len=2,
+ *   payload={0x01, caps_on ? 0x02 : 0x00, 0, 0}, trailing ones'-complement LE32 sum.
  */
-static BOOLEAN asi_dock_mtp_send_led(PASI_DEVICE_CONTEXT Ctx, uint8_t LedMask)
+static BOOLEAN asi_dock_mtp_send_led(PASI_DEVICE_CONTEXT Ctx,
+                                     uint8_t LedMask,
+                                     ULONGLONG NowMs)
 {
     uint8_t pkt[ASI_REAL_DCHID_LED_PKT_SIZE];
-    ULONG tx_free;
+    asi_mmio_ops_t mmio;
+    uint8_t iface_id;
+    uint8_t seq;
+    uint8_t wire_mask;
+    asi_status_t st;
 
-    if (!Ctx || !Ctx->IoActive ||
+    if (!Ctx || !Ctx->LedTxEnabled ||
         Ctx->TransportKind != ASI_TRANSPORT_DOCKCHANNEL_MTP ||
         Ctx->MmioCount < 3u || !Ctx->Mmio[2].VirtBase ||
         Ctx->Mmio[2].Length < (ASI_REAL_DC_DATA_TX_FREE + sizeof(ULONG))) {
         return FALSE;
     }
 
-    if (asi_dchid_build_real_led_packet(LedMask, pkt) != ASI_OK) {
+    iface_id  = (uint8_t)((Ctx->DcKbdIface < ASI_REAL_DCHID_MAX_IFACES)
+                              ? Ctx->DcKbdIface
+                              : ASI_REAL_DCHID_IF_KBD);
+    seq       = Ctx->DcKbdTxSeq;
+    wire_mask = (uint8_t)(LedMask & ASI_HID_LED_CAPS_LOCK);
+
+    if (asi_dchid_build_real_led_packet_ex(iface_id, seq, wire_mask, pkt) != ASI_OK) {
+        Ctx->InputCapsLedErrors++;
+        Ctx->DcLedRetryAfterMs = NowMs + ASI_DC_LED_RETRY_BACKOFF_MS;
         return FALSE;
     }
 
-    tx_free = AsiDcRead32(Ctx, 2u, ASI_REAL_DC_DATA_TX_FREE);
-    if (tx_free == 0xFFFFFFFFu || tx_free < sizeof(pkt)) {
+    mmio.read32  = AsiDcBank2Read32;
+    mmio.write32 = AsiDcBank2Write32;
+    mmio.read64  = NULL;
+    mmio.write64 = NULL;
+    mmio.ctx     = Ctx;
+
+    st = asi_real_dc_tx_write_packet(&mmio, 0u, pkt, sizeof(pkt));
+    if (st != ASI_OK) {
+        Ctx->InputCapsLedErrors++;
+        Ctx->DcLedRetryAfterMs = NowMs + ASI_DC_LED_RETRY_BACKOFF_MS;
         return FALSE;
     }
 
-    for (ULONG off = 0u; off < sizeof(pkt); off += 4u) {
-        ULONG word = asi_get_le32(pkt + off);
-        AsiDcWrite32(Ctx, 2u, ASI_REAL_DC_DATA_TX32, word);
-    }
-
+    Ctx->DcKbdTxSeq          = (uint8_t)(seq + 1u);
+    Ctx->DcLedAckPending     = TRUE;
+    Ctx->DcLedAckSeq         = seq;
+    Ctx->DcLedAckDeadlineMs  = NowMs + ASI_DC_LED_ACK_TIMEOUT_MS;
+    Ctx->DcLedRetryAfterMs   = 0ULL;
+    Ctx->HwLedState          = wire_mask;
+    Ctx->HwLedKnown          = TRUE;
     Ctx->DcLedTxCount++;
+    Ctx->InputCapsLedWrites++;
+    Ctx->InputCapsLedState   = (wire_mask != 0u) ? 1u : 0u;
+    return TRUE;
+}
+
+/*
+ * Synchronize hardware Caps Lock LED to Ctx->KbdState.led_state if out of sync.
+ * Caller holds KbdLedLock at <= DISPATCH_LEVEL. Returns TRUE if TX or error
+ * updated diagnostic telemetry and registry publication should be scheduled.
+ */
+static BOOLEAN asi_dock_mtp_try_sync_led_locked(PASI_DEVICE_CONTEXT Ctx,
+                                                ULONGLONG NowMs,
+                                                BOOLEAN ForceImmediate)
+{
+    uint8_t desired;
+
+    if (!Ctx || !Ctx->LedTxEnabled ||
+        Ctx->TransportKind != ASI_TRANSPORT_DOCKCHANNEL_MTP) {
+        return FALSE;
+    }
+
+    if (Ctx->DcLedAckPending) {
+        if (!ForceImmediate && NowMs < Ctx->DcLedAckDeadlineMs) {
+            return FALSE;
+        }
+        Ctx->DcLedAckPending = FALSE;
+    }
+
+    if (!ForceImmediate && Ctx->DcLedRetryAfterMs != 0ULL &&
+        NowMs < Ctx->DcLedRetryAfterMs) {
+        return FALSE;
+    }
+
+    desired = (uint8_t)(Ctx->KbdState.led_state & ASI_HID_LED_CAPS_LOCK);
+    if (Ctx->HwLedKnown && Ctx->HwLedState == desired) {
+        return FALSE;
+    }
+
+    (VOID)asi_dock_mtp_send_led(Ctx, desired, NowMs);
     return TRUE;
 }
 
@@ -354,37 +653,55 @@ VOID AsiKbdVhfWriteReport(PVOID VhfClientContext,
 {
     PASI_DEVICE_CONTEXT ctx = (PASI_DEVICE_CONTEXT)VhfClientContext;
     uint8_t leds = 0u;
+    BOOLEAN publish_diag = FALSE;
 
     UNREFERENCED_PARAMETER(VhfOperationContext);
 
-    /* Runs at <= DISPATCH_LEVEL and may be called while !IoActive during S0ix/D3
+    /* Runs at <= DISPATCH_LEVEL and may be called while !LedTxEnabled during S0ix/D3
      * because KeyboardVhf stays alive across power transitions. Never acquire
      * TransportLock or touch powered-down hardware here — update led_state under
-     * KbdLedLock and (when IoActive on APPL0004 and Caps Lock changed) perform a
-     * non-blocking best-effort DockChannel TX. */
+     * KbdLedLock and (when LedTxEnabled on APPL0004) perform a non-blocking
+     * DockChannel CMD SET_REPORT(Output) TX. */
     if (ctx && HidTransferPacket) {
         (VOID)InterlockedIncrement((volatile LONG *)&ctx->KbdWriteReportCount);
         ctx->LastKbdWriteLen = HidTransferPacket->reportBufferLen;
         if (HidTransferPacket->reportBuffer && HidTransferPacket->reportBufferLen > 0u) {
             asi_kbd_state_t tmp_state;
+            asi_status_t parse_st;
+
             asi_kbd_state_init(&tmp_state);
-            if (asi_hid_kbd_parse_leds(
-                    &tmp_state, HidTransferPacket->reportBuffer,
-                    HidTransferPacket->reportBufferLen, &leds) == ASI_OK) {
+            parse_st = asi_hid_kbd_parse_leds_with_id(
+                &tmp_state,
+                HidTransferPacket->reportId,
+                HidTransferPacket->reportBuffer,
+                HidTransferPacket->reportBufferLen,
+                &leds);
+            if (parse_st == ASI_OK) {
                 KIRQL old_irql;
+                ULONGLONG now_ms = AsiComputeTimeMs(ctx);
+
                 KeAcquireSpinLock(&ctx->KbdLedLock, &old_irql);
                 {
                     uint8_t prev_leds = ctx->KbdState.led_state;
                     ctx->KbdState.led_state = leds;
-                    if (ctx->IoActive &&
-                        ctx->TransportKind == ASI_TRANSPORT_DOCKCHANNEL_MTP &&
-                        ((prev_leds ^ leds) & ASI_HID_LED_CAPS_LOCK) != 0u) {
-                        (VOID)asi_dock_mtp_send_led(ctx, leds);
+                    if (asi_dock_mtp_try_sync_led_locked(ctx, now_ms, FALSE) ||
+                        prev_leds != leds) {
+                        publish_diag = TRUE;
                     }
                 }
                 KeReleaseSpinLock(&ctx->KbdLedLock, old_irql);
+            } else if (parse_st == ASI_ERR_LENGTH) {
+                KIRQL old_irql;
+                KeAcquireSpinLock(&ctx->KbdLedLock, &old_irql);
+                ctx->InputCapsLedErrors++;
+                KeReleaseSpinLock(&ctx->KbdLedLock, old_irql);
+                publish_diag = TRUE;
             }
         }
+    }
+
+    if (publish_diag) {
+        AsiScheduleDiagRegPublish(ctx);
     }
 
     /* Always complete LED output reports with STATUS_SUCCESS so kbdhid.sys never
@@ -640,12 +957,6 @@ Done:
 #define ASI_REAL_DC_IRQ_FLAG      0x04u
 #define ASI_REAL_DC_IRQ_RX_BIT    (1u << 3)
 #define ASI_REAL_DC_CFG_RX_THRESH 0x04u
-#define ASI_REAL_DC_DATA_RX8      0x1Cu
-#define ASI_REAL_DC_DATA_RX32     0x28u
-#define ASI_REAL_DC_DATA_RX_COUNT 0x2Cu
-
-#define ASI_REAL_DCHID_IF_MT      1u
-#define ASI_REAL_DCHID_IF_KBD     2u
 
 #define ASI_DC_POLL_ACTIVE_MS     4u
 #define ASI_DC_POLL_IDLE_MS       8u
@@ -682,6 +993,75 @@ static VOID AsiSubmitConsumerReport(PASI_DEVICE_CONTEXT Ctx,
     pkt.reportBufferLen = ASI_CONSUMER_HID_REPORT_SIZE;
     pkt.reportId        = ASI_CONSUMER_REPORT_ID;
     (VOID)VhfReadReportSubmit(Ctx->KeyboardVhf, &pkt);
+}
+
+static NTSTATUS AsiSubmitKbdReport(PASI_DEVICE_CONTEXT Ctx,
+                                   UCHAR Report[ASI_KBD_HID_REPORT_SIZE])
+{
+    HID_XFER_PACKET pkt;
+
+    if (!Ctx->KeyboardRunning || !Ctx->KeyboardVhf) {
+        return STATUS_DEVICE_NOT_READY;
+    }
+    RtlZeroMemory(&pkt, sizeof(pkt));
+    pkt.reportBuffer    = Report;
+    pkt.reportBufferLen = ASI_KBD_HID_REPORT_SIZE;
+    pkt.reportId        = ASI_KBD_REPORT_ID;
+    return VhfReadReportSubmit(Ctx->KeyboardVhf, &pkt);
+}
+
+static VOID AsiHandleTranslatedKbdEvents(PASI_DEVICE_CONTEXT Ctx,
+                                         UCHAR Krep[ASI_KBD_HID_REPORT_SIZE],
+                                         BOOLEAN TrackDcStats)
+{
+    int8_t bl_step;
+    bool new_fn_media = false;
+    BOOLEAN publish_diag = FALSE;
+    UCHAR globe_press[ASI_KBD_HID_REPORT_SIZE];
+    UCHAR globe_release[ASI_KBD_HID_REPORT_SIZE];
+
+    bl_step = asi_hid_kbd_take_backlight_step(&Ctx->KbdState);
+    if (bl_step != ASI_KBD_BL_STEP_NONE) {
+        AsiStepKbdBacklight(Ctx, bl_step);
+    }
+
+    if (asi_hid_kbd_take_fn_mode_changed(&Ctx->KbdState, &new_fn_media)) {
+        KIRQL led_irql;
+        KeAcquireSpinLock(&Ctx->KbdLedLock, &led_irql);
+        Ctx->InputFnMode          = new_fn_media ? ASI_FN_MODE_MAC_MEDIA : ASI_FN_MODE_STANDARD;
+        Ctx->InputFnToggleCount++;
+        Ctx->PendingPersistFnMode = TRUE;
+        KeReleaseSpinLock(&Ctx->KbdLedLock, led_irql);
+        publish_diag = TRUE;
+    }
+
+    if (asi_hid_kbd_take_globe_tap(&Ctx->KbdState, globe_press, globe_release)) {
+        NTSTATUS st1 = AsiSubmitKbdReport(Ctx, globe_press);
+        NTSTATUS st2 = AsiSubmitKbdReport(Ctx, globe_release);
+        if (TrackDcStats) {
+            Ctx->LastKbdVhfStatus = NT_SUCCESS(st2) ? st1 : st2;
+            Ctx->DcKbd01Count    += 2u;
+            Ctx->DcKbdReports    += 2u;
+        }
+        {
+            KIRQL led_irql;
+            KeAcquireSpinLock(&Ctx->KbdLedLock, &led_irql);
+            Ctx->InputGlobeTapCount++;
+            KeReleaseSpinLock(&Ctx->KbdLedLock, led_irql);
+        }
+        publish_diag = TRUE;
+    } else {
+        NTSTATUS st = AsiSubmitKbdReport(Ctx, Krep);
+        if (TrackDcStats) {
+            Ctx->LastKbdVhfStatus = st;
+            Ctx->DcKbd01Count++;
+            Ctx->DcKbdReports++;
+        }
+    }
+
+    if (publish_diag) {
+        AsiScheduleDiagRegPublish(Ctx);
+    }
 }
 
 static VOID AsiSyncMtp75Telemetry(PASI_DEVICE_CONTEXT Ctx)
@@ -754,12 +1134,16 @@ static VOID AsiResetInputStates(PASI_DEVICE_CONTEXT Ctx, BOOLEAN EmitRelease)
         }
     }
 
-    /* Preserve host-managed LED indicator state across S0ix/D3 resets */
+    /* Preserve host-managed LED indicator state and Fn/Globe config across S0ix/D3 resets */
     KeAcquireSpinLock(&Ctx->KbdLedLock, &old_irql);
     {
-        uint8_t saved_leds = Ctx->KbdState.led_state;
+        uint8_t saved_leds    = Ctx->KbdState.led_state;
+        bool    saved_fn_mode = Ctx->KbdState.fn_media_default;
+        bool    saved_globe   = Ctx->KbdState.globe_layout_switch;
         asi_kbd_state_init(&Ctx->KbdState);
-        Ctx->KbdState.led_state = saved_leds;
+        Ctx->KbdState.led_state           = saved_leds;
+        Ctx->KbdState.fn_media_default    = saved_fn_mode;
+        Ctx->KbdState.globe_layout_switch = saved_globe;
     }
     KeReleaseSpinLock(&Ctx->KbdLedLock, old_irql);
 
@@ -976,6 +1360,9 @@ static BOOLEAN AsiSubmitPtpFrame(PASI_DEVICE_CONTEXT Ctx,
     if (st != ASI_OK) {
         return FALSE;
     }
+    if (mt_frame.count > 0u || mt_frame.button) {
+        asi_hid_kbd_notify_external_activity(&Ctx->KbdState);
+    }
     if (asi_mt_tracker_update(&Ctx->MtTracker, &mt_frame, &ptp_frame) != ASI_OK) {
         return FALSE;
     }
@@ -1044,7 +1431,21 @@ static VOID AsiDcHidDispatchPacketLocked(PASI_DEVICE_CONTEXT Ctx,
     UCHAR iface_id  = Pkt->iface;
 
     if (Pkt->channel == ASI_REAL_DCHID_CH_CMD) {
-        (VOID)AsiDcTryApplyD9Dims(Ctx, Pkt);
+        if (!AsiDcTryApplyD9Dims(Ctx, Pkt) &&
+            asi_dchid_is_real_led_ack(Pkt, Ctx->DcKbdIface)) {
+            KIRQL old_irql;
+            KeAcquireSpinLock(&Ctx->KbdLedLock, &old_irql);
+            Ctx->DcLedAckPending  = FALSE;
+            Ctx->DcLedLastRetcode = Pkt->retcode;
+            if (Pkt->retcode == 0u) {
+                Ctx->DcLedAckCount++;
+            } else {
+                Ctx->InputCapsLedErrors++;
+            }
+            (VOID)asi_dock_mtp_try_sync_led_locked(Ctx, NowMs, FALSE);
+            KeReleaseSpinLock(&Ctx->KbdLedLock, old_irql);
+            AsiScheduleDiagRegPublish(Ctx);
+        }
         return;
     }
 
@@ -1053,7 +1454,7 @@ static VOID AsiDcHidDispatchPacketLocked(PASI_DEVICE_CONTEXT Ctx,
         return;
     }
 
-    if (iface_id == ASI_REAL_DCHID_IF_KBD && Ctx->KeyboardRunning) {
+    if (iface_id == Ctx->DcKbdIface && Ctx->KeyboardRunning) {
         ULONG raw_copy = (sub_len < sizeof(Ctx->LastKbdRaw))
                              ? (ULONG)sub_len
                              : (ULONG)sizeof(Ctx->LastKbdRaw);
@@ -1064,22 +1465,10 @@ static VOID AsiDcHidDispatchPacketLocked(PASI_DEVICE_CONTEXT Ctx,
         if (pay[0] == ASI_KBD_REPORT_ID && sub_len >= ASI_KBD_HID_REPORT_SIZE) {
             UCHAR krep[ASI_KBD_HID_REPORT_SIZE];
             UCHAR crep[ASI_CONSUMER_HID_REPORT_SIZE];
-            HID_XFER_PACKET pkt;
 
             if (asi_hid_kbd_translate(&Ctx->KbdState, pay,
                                       (size_t)sub_len, krep) == ASI_OK) {
-                int8_t bl_step = asi_hid_kbd_take_backlight_step(&Ctx->KbdState);
-                if (bl_step != ASI_KBD_BL_STEP_NONE) {
-                    AsiStepKbdBacklight(Ctx, bl_step);
-                }
-
-                RtlZeroMemory(&pkt, sizeof(pkt));
-                pkt.reportBuffer    = krep;
-                pkt.reportBufferLen = sizeof(krep);
-                pkt.reportId        = ASI_KBD_REPORT_ID;
-                Ctx->LastKbdVhfStatus = VhfReadReportSubmit(Ctx->KeyboardVhf, &pkt);
-                Ctx->DcKbd01Count++;
-                Ctx->DcKbdReports++;
+                AsiHandleTranslatedKbdEvents(Ctx, krep, TRUE);
 
                 if (asi_hid_kbd_build_consumer_report(&Ctx->KbdState, crep)) {
                     AsiSubmitConsumerReport(Ctx, crep);
@@ -1108,6 +1497,11 @@ static VOID AsiDcHidDispatchPacketLocked(PASI_DEVICE_CONTEXT Ctx,
         }
 
         if (pay[0] == ASI_MTP75_MOUSE_REPORT_ID && sub_len >= 4u) {
+            if ((pay[1] & 0x07u) != 0u || pay[2] != 0u || pay[3] != 0u ||
+                (sub_len >= 5u && pay[4] != 0u) ||
+                (sub_len >= 6u && pay[5] != 0u)) {
+                asi_hid_kbd_notify_external_activity(&Ctx->KbdState);
+            }
             if (!ptp_active || !Ctx->Mtp75Seen) {
                 UCHAR mrep[ASI_MTP75_MOUSE_REPORT_SIZE];
                 RtlZeroMemory(mrep, sizeof(mrep));
@@ -1148,6 +1542,11 @@ static VOID AsiDcHidDispatchPacketLocked(PASI_DEVICE_CONTEXT Ctx,
                     asi_mtp75_output_t mtp_out;
                     if (asi_mtp75_process(&Ctx->Mtp75State, pay, (size_t)sub_len,
                                           (uint64_t)NowMs, &mtp_out) == ASI_OK) {
+                        if (mtp_out.count > 0u ||
+                            Ctx->Mtp75State.prev_active_cnt > 0u ||
+                            Ctx->Mtp75State.prev_raw_click) {
+                            asi_hid_kbd_notify_external_activity(&Ctx->KbdState);
+                        }
                         for (uint8_t ri = 0u; ri < mtp_out.count; ++ri) {
                             AsiSubmitMouseReport(Ctx, mtp_out.reports[ri]);
                         }
@@ -1288,8 +1687,24 @@ static VOID AsiQuiesceTransportLocked(PASI_DEVICE_CONTEXT Ctx,
                                       BOOLEAN ClearInit)
 {
     KIRQL old_irql;
+    BOOLEAN led_off_sent = FALSE;
 
     KeAcquireSpinLock(&Ctx->DcLock, &old_irql);
+    {
+        KIRQL led_irql;
+        ULONGLONG now_ms = AsiComputeTimeMs(Ctx);
+        KeAcquireSpinLock(&Ctx->KbdLedLock, &led_irql);
+        if (Ctx->LedTxEnabled &&
+            Ctx->TransportKind == ASI_TRANSPORT_DOCKCHANNEL_MTP &&
+            (!Ctx->HwLedKnown || (Ctx->HwLedState & ASI_HID_LED_CAPS_LOCK) != 0u)) {
+            led_off_sent = asi_dock_mtp_send_led(Ctx, 0u, now_ms);
+        }
+        Ctx->LedTxEnabled    = FALSE;
+        Ctx->HwLedKnown      = FALSE;
+        Ctx->HwLedState      = 0u;
+        Ctx->DcLedAckPending = FALSE;
+        KeReleaseSpinLock(&Ctx->KbdLedLock, led_irql);
+    }
     Ctx->IoActive     = FALSE;
     Ctx->DcPollActive = FALSE;
     Ctx->IrqEnabled   = FALSE;
@@ -1306,6 +1721,10 @@ static VOID AsiQuiesceTransportLocked(PASI_DEVICE_CONTEXT Ctx,
     }
     AsiResetInputStates(Ctx, EmitRelease);
     KeReleaseSpinLock(&Ctx->DcLock, old_irql);
+
+    if (led_off_sent) {
+        AsiScheduleDiagRegPublish(Ctx);
+    }
 }
 
 static VOID AsiActivateDockChannelD0Locked(PASI_DEVICE_CONTEXT Ctx)
@@ -1327,12 +1746,24 @@ static VOID AsiActivateDockChannelD0Locked(PASI_DEVICE_CONTEXT Ctx)
     Ctx->TransportInitialized = TRUE;
     Ctx->IoActive             = TRUE;
     Ctx->LastActivityMs       = AsiComputeTimeMs(Ctx);
+    {
+        KIRQL led_irql;
+        KeAcquireSpinLock(&Ctx->KbdLedLock, &led_irql);
+        Ctx->LedTxEnabled      = TRUE;
+        Ctx->HwLedKnown        = FALSE;
+        Ctx->DcLedAckPending   = FALSE;
+        Ctx->DcLedRetryAfterMs = 0ULL;
+        (VOID)asi_dock_mtp_try_sync_led_locked(Ctx, Ctx->LastActivityMs, TRUE);
+        KeReleaseSpinLock(&Ctx->KbdLedLock, led_irql);
+    }
     Ctx->DcPollActive         = TRUE;
     if (Ctx->PollTimer) {
         (VOID)WdfTimerStart(Ctx->PollTimer,
                             WDF_REL_TIMEOUT_IN_MS(ASI_DC_POLL_ACTIVE_MS));
     }
     KeReleaseSpinLock(&Ctx->DcLock, old_irql);
+
+    AsiScheduleDiagRegPublish(Ctx);
 }
 
 static VOID AsiEnableDockChannelIrqLocked(PASI_DEVICE_CONTEXT Ctx)
@@ -1506,21 +1937,10 @@ static NTSTATUS AsiVhfStartAll(PASI_DEVICE_CONTEXT Ctx)
 static VOID AsiDispatchRxEvent(PASI_DEVICE_CONTEXT Ctx, const asi_rx_event_t *Ev)
 {
     if (Ev->subdev == ASI_SUBDEV_KEYBOARD && Ctx->KeyboardRunning && Ctx->KeyboardVhf) {
-        uint8_t kbd_report[ASI_KBD_HID_REPORT_SIZE];
+        UCHAR kbd_report[ASI_KBD_HID_REPORT_SIZE];
         if (asi_hid_kbd_translate(&Ctx->KbdState, Ev->payload, Ev->length,
                                   kbd_report) == ASI_OK) {
-            int8_t bl_step = asi_hid_kbd_take_backlight_step(&Ctx->KbdState);
-            if (bl_step != ASI_KBD_BL_STEP_NONE) {
-                AsiStepKbdBacklight(Ctx, bl_step);
-            }
-            {
-                HID_XFER_PACKET pkt;
-                RtlZeroMemory(&pkt, sizeof(pkt));
-                pkt.reportBuffer    = kbd_report;
-                pkt.reportBufferLen = sizeof(kbd_report);
-                pkt.reportId        = ASI_KBD_REPORT_ID;
-                (VOID)VhfReadReportSubmit(Ctx->KeyboardVhf, &pkt);
-            }
+            AsiHandleTranslatedKbdEvents(Ctx, kbd_report, FALSE);
         }
         return;
     }
@@ -1754,6 +2174,16 @@ VOID AsiEvtPollTimer(WDFTIMER Timer)
     AsiDcHidDrainFifoLocked(ctx);
 
     now_ms = AsiComputeTimeMs(ctx);
+    {
+        BOOLEAN led_updated = FALSE;
+        KIRQL led_irql;
+        KeAcquireSpinLock(&ctx->KbdLedLock, &led_irql);
+        led_updated = asi_dock_mtp_try_sync_led_locked(ctx, now_ms, FALSE);
+        KeReleaseSpinLock(&ctx->KbdLedLock, led_irql);
+        if (led_updated) {
+            AsiScheduleDiagRegPublish(ctx);
+        }
+    }
     if (ctx->KeyboardRunning &&
         asi_mtp75_tick(&ctx->Mtp75State, (uint64_t)now_ms, tap_rep)) {
         AsiSubmitMouseReport(ctx, tap_rep);
@@ -1861,6 +2291,7 @@ NTSTATUS AsiEvtDevicePrepareHardware(WDFDEVICE Device,
     }
 
     asi_kbd_state_init(&ctx->KbdState);
+    AsiLoadKbdRegistryConfig(Device, ctx);
     asi_mtp75_init(&ctx->Mtp75State);
     AsiSyncMtp75Telemetry(ctx);
     if (ctx->TransportKind == ASI_TRANSPORT_DOCKCHANNEL_MTP &&
@@ -1890,6 +2321,20 @@ NTSTATUS AsiEvtDevicePrepareHardware(WDFDEVICE Device,
     ctx->ActiveSensorMask     = ASI_SENSOR_MASK_NONE;
     ctx->DcPtpReports         = 0u;
     ctx->Mtp75Seen            = FALSE;
+    ctx->LedTxEnabled         = FALSE;
+    ctx->HwLedKnown           = FALSE;
+    ctx->HwLedState           = 0u;
+    ctx->DcKbdIface           = (UCHAR)ASI_REAL_DCHID_IF_KBD;
+    ctx->DcKbdTxSeq           = 0u;
+    ctx->DcLedAckPending      = FALSE;
+    ctx->DcLedAckSeq          = 0u;
+    ctx->DcLedAckDeadlineMs   = 0ULL;
+    ctx->DcLedRetryAfterMs    = 0ULL;
+    ctx->InputCapsLedWrites   = 0u;
+    ctx->InputCapsLedState    = 0u;
+    ctx->InputCapsLedErrors   = 0u;
+    ctx->DcLedAckCount        = 0u;
+    ctx->DcLedLastRetcode     = 0u;
     ctx->AlsLastPollMs        = 0ULL;
     ctx->HingeLastPollMs      = 0ULL;
     ctx->StartQpc             = KeQueryPerformanceCounter(&ctx->QpcFreq);
@@ -1983,6 +2428,10 @@ NTSTATUS AsiEvtDeviceReleaseHardware(WDFDEVICE Device,
 
     AsiVhfStopAll(ctx);
 
+    if (ctx->DiagRegWorkItem) {
+        WdfWorkItemFlush(ctx->DiagRegWorkItem);
+    }
+
     {
         PVOID sensor_va = AsiDetachSensorMmioVa(ctx);
         if (sensor_va != NULL) {
@@ -2036,6 +2485,9 @@ NTSTATUS AsiEvtDeviceD0Entry(WDFDEVICE Device,
         KeReleaseSpinLock(&ctx->DcLock, old_irql);
     }
     WdfWaitLockRelease(ctx->TransportLock);
+    if (st == ASI_OK) {
+        AsiScheduleDiagRegPublish(ctx);
+    }
     return AsiStatusToNt(st);
 }
 
@@ -2074,6 +2526,9 @@ NTSTATUS AsiEvtDeviceD0ExitPreIrq(WDFDEVICE Device,
     if (ctx->SpiIrqWorkItem) {
         WdfWorkItemFlush(ctx->SpiIrqWorkItem);
     }
+    if (ctx->DiagRegWorkItem) {
+        WdfWorkItemFlush(ctx->DiagRegWorkItem);
+    }
     return STATUS_SUCCESS;
 }
 
@@ -2092,6 +2547,9 @@ NTSTATUS AsiEvtDeviceD0Exit(WDFDEVICE Device,
     if (ctx->SpiIrqWorkItem) {
         WdfWorkItemFlush(ctx->SpiIrqWorkItem);
     }
+    if (ctx->DiagRegWorkItem) {
+        WdfWorkItemFlush(ctx->DiagRegWorkItem);
+    }
 
     WdfWaitLockAcquire(ctx->TransportLock, NULL);
     AsiQuiesceTransportLocked(ctx, TRUE, TRUE, FALSE);
@@ -2099,6 +2557,9 @@ NTSTATUS AsiEvtDeviceD0Exit(WDFDEVICE Device,
         (void)asi_transport_reset(&ctx->Transport);
     }
     WdfWaitLockRelease(ctx->TransportLock);
+    if (ctx->DiagRegWorkItem) {
+        WdfWorkItemFlush(ctx->DiagRegWorkItem);
+    }
     return STATUS_SUCCESS;
 }
 
@@ -2152,6 +2613,18 @@ NTSTATUS AsiEvtDriverDeviceAdd(WDFDRIVER Driver, PWDFDEVICE_INIT DeviceInit)
         WDF_OBJECT_ATTRIBUTES_INIT(&wi_attrs);
         wi_attrs.ParentObject = device;
         status = WdfWorkItemCreate(&wi_cfg, &wi_attrs, &ctx->SpiIrqWorkItem);
+        if (!NT_SUCCESS(status)) {
+            return status;
+        }
+    }
+
+    {
+        WDF_WORKITEM_CONFIG diag_cfg;
+        WDF_OBJECT_ATTRIBUTES diag_attrs;
+        WDF_WORKITEM_CONFIG_INIT(&diag_cfg, AsiEvtDiagRegWorkItem);
+        WDF_OBJECT_ATTRIBUTES_INIT(&diag_attrs);
+        diag_attrs.ParentObject = device;
+        status = WdfWorkItemCreate(&diag_cfg, &diag_attrs, &ctx->DiagRegWorkItem);
         if (!NT_SUCCESS(status)) {
             return status;
         }

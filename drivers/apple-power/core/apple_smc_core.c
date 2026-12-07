@@ -204,15 +204,60 @@ uint32_t apple_smc_dc_to_deci_kelvin(int32_t deci_c)
  * (Prevents RTKit IOP firmware stalls during warm attach & runtime)
  * ========================================================================== */
 
+bool apple_smc_decode_lid_notification(uint32_t note, bool *out_lid_closed)
+{
+    uint32_t prefix  = (note >> 16) & 0xFFFFu;
+    uint32_t subtype = (note >> 8) & 0xFFu;
+
+    /* Real Apple Silicon SMC emits 0x7203xxxx (SMC_EV_LID) for Hall lid switch.
+     * Preserve legacy 0x720100xx (subtype 0x00) decoding for existing callers/tests
+     * while never misclassifying 0x720106xx (BTN_TOUCHID) as a lid transition. */
+    if (prefix == APPLE_SMC_NOTE_LID_EVENT_PREFIX ||
+        (prefix == APPLE_SMC_NOTE_LID_PREFIX && subtype == 0u)) {
+        if (out_lid_closed != NULL) {
+            *out_lid_closed = ((note & 0xFFu) != 0u);
+        }
+        return true;
+    }
+    return false;
+}
+
+bool apple_smc_decode_btn_notification(uint32_t note, uint8_t *out_subtype, bool *out_pressed)
+{
+    uint32_t prefix  = (note >> 16) & 0xFFFFu;
+    uint32_t subtype = (note >> 8) & 0xFFu;
+
+    if (prefix == APPLE_SMC_NOTE_BTN_PREFIX && subtype != 0u) {
+        if (out_subtype != NULL) {
+            *out_subtype = (uint8_t)subtype;
+        }
+        if (out_pressed != NULL) {
+            *out_pressed = ((note & 0xFFu) != 0u);
+        }
+        return true;
+    }
+    return false;
+}
+
 static void smc_dispatch_notification(apple_smc_dev_t *smc, uint32_t note)
 {
     smc->last_notification = note;
     smc->notification_count++;
 
-    /* Track async lid open/close event notifications (0x72010000=open, 0x72010001=closed) */
-    if (((note >> 16) & 0xFFFFu) == APPLE_SMC_NOTE_LID_PREFIX) {
-        smc->lid_closed = ((note & 0xFFu) != 0u);
+    bool lid_closed = false;
+    uint8_t btn_subtype = 0u;
+    bool btn_pressed = false;
+    if (apple_smc_decode_lid_notification(note, &lid_closed)) {
+        smc->lid_closed = lid_closed;
         smc->lid_valid = true;
+    } else if (apple_smc_decode_btn_notification(note, &btn_subtype, &btn_pressed)) {
+        if (btn_subtype == APPLE_SMC_BTN_TOUCHID || btn_subtype == APPLE_SMC_BTN_POWER) {
+            smc->pwrbtn_pressed = btn_pressed;
+            smc->pwrbtn_valid = true;
+            if (btn_pressed) {
+                smc->pwrbtn_press_count++;
+            }
+        }
     }
 
     if (smc->ops.on_notification != NULL) {
@@ -882,7 +927,14 @@ apple_smc_status_t apple_smc_read_battery(apple_smc_dev_t *smc, apple_battery_st
         b0st = 0u;
     }
     if (smc_read_u8(smc, APPLE_SMC_KEY_CH0C, &ch0c) != APPLE_SMC_OK) {
-        ch0c = 0u;
+        uint8_t chte[4] = {0u, 0u, 0u, 0u};
+        size_t chte_len = 0u;
+        if (apple_smc_read_key(smc, APPLE_SMC_KEY_CHTE, chte, sizeof(chte), &chte_len) == APPLE_SMC_OK &&
+            chte_len >= 1u) {
+            ch0c = (chte[0] != 0u || (chte_len >= 4u && chte[3] != 0u)) ? 1u : 0u;
+        } else if (smc_read_u8(smc, APPLE_SMC_KEY_CH0B, &ch0c) != APPLE_SMC_OK) {
+            ch0c = 0u;
+        }
     }
     if (smc_read_u8(smc, APPLE_SMC_KEY_CH0I, &ch0i) != APPLE_SMC_OK) {
         ch0i = 0u;
@@ -2079,13 +2131,530 @@ bool apple_smc_is_valid_rx_irq(uint64_t asc_or_mbox_pa, uint32_t raw_irq_vector)
         return (raw_irq_vector == APPLE_SMC_T6041_IRQ_RECV_NOT_EMPTY);
     }
 
-    /* Even with an unknown/unmatched BAR, never connect known send-empty/recv-empty storm lines. */
+    /* Even with an unknown/unmatched BAR, never connect known send-empty/recv-empty storm lines:
+     *   T8112: [499, 500, 502] are non-RX/storm lines (only 501 is I2A recv-not-empty).
+     *   T6041: [996, 997, 998] are non-RX/storm lines (only 999 is I2A recv-not-empty). */
     if ((raw_irq_vector >= APPLE_SMC_T8112_IRQ_BASE &&
-         raw_irq_vector < APPLE_SMC_T8112_IRQ_RECV_NOT_EMPTY) ||
+         raw_irq_vector <= 502u &&
+         raw_irq_vector != APPLE_SMC_T8112_IRQ_RECV_NOT_EMPTY) ||
         (raw_irq_vector >= APPLE_SMC_T6041_IRQ_BASE &&
          raw_irq_vector < APPLE_SMC_T6041_IRQ_RECV_NOT_EMPTY)) {
         return false;
     }
 
     return true;
+}
+
+/* ==========================================================================
+ * Touch ID Mechanical Power Button (NTAP, bHLD, 0x720106xx) & Debounce Engine
+ * ========================================================================== */
+
+apple_smc_status_t apple_smc_enable_notifications(apple_smc_dev_t *smc)
+{
+    if (smc == NULL || !smc->initialized) {
+        return APPLE_SMC_ERR_NOT_INIT;
+    }
+    if (smc->ntap_absent) {
+        return APPLE_SMC_ERR_KEY_NOT_FND;
+    }
+
+    uint8_t en = 1u;
+    apple_smc_status_t st = apple_smc_write_key(smc, APPLE_SMC_KEY_NTAP, &en, 1u);
+    if (st == APPLE_SMC_ERR_KEY_NOT_FND) {
+        smc->ntap_absent = true;
+    }
+    return st;
+}
+
+apple_smc_status_t apple_smc_read_pwrbtn_held(apple_smc_dev_t *smc, bool *out_held)
+{
+    if (smc == NULL || !smc->initialized) {
+        return APPLE_SMC_ERR_NOT_INIT;
+    }
+    if (out_held == NULL) {
+        return APPLE_SMC_ERR_INVALID_ARG;
+    }
+    if (smc->bhld_absent) {
+        return APPLE_SMC_ERR_KEY_NOT_FND;
+    }
+
+    uint8_t raw[4] = { 0u, 0u, 0u, 0u };
+    size_t n = 0u;
+    apple_smc_status_t st = apple_smc_read_key(smc, APPLE_SMC_KEY_BHLD, raw, sizeof(raw), &n);
+    if (st == APPLE_SMC_ERR_KEY_NOT_FND) {
+        smc->bhld_absent = true;
+        return st;
+    }
+    if (st == APPLE_SMC_ERR_PROTO || st == APPLE_SMC_ERR_BAD_DATA) {
+        /* Fallback if firmware exposes bHLD as 1-byte or 2-byte key */
+        apple_smc_key_info_t info;
+        if (apple_smc_get_key_info(smc, APPLE_SMC_KEY_BHLD, &info) != APPLE_SMC_OK ||
+            info.size == 0u || info.size > sizeof(raw)) {
+            return st;
+        }
+        st = apple_smc_read_key(smc, APPLE_SMC_KEY_BHLD, raw, info.size, &n);
+        if (st == APPLE_SMC_ERR_KEY_NOT_FND) {
+            smc->bhld_absent = true;
+            return st;
+        }
+    }
+    if (st != APPLE_SMC_OK) {
+        return st;
+    }
+
+    uint32_t val = 0u;
+    if (n >= 4u) {
+        val = rd_le32(raw);
+    } else if (n >= 2u) {
+        val = (uint32_t)rd_le16(raw);
+    } else if (n == 1u) {
+        val = (uint32_t)raw[0];
+    } else {
+        return APPLE_SMC_ERR_BAD_DATA;
+    }
+
+    bool held = ((val & 0x01u) != 0u);
+    smc->pwrbtn_pressed = held;
+    smc->pwrbtn_valid = true;
+    *out_held = held;
+    return APPLE_SMC_OK;
+}
+
+void apple_smc_pwrbtn_init(apple_smc_pwrbtn_t *pb, bool enabled, uint32_t debounce_ms)
+{
+    if (pb == NULL) {
+        return;
+    }
+    zero_bytes(pb, sizeof(*pb));
+    pb->enabled     = enabled;
+    pb->debounce_ms = (debounce_ms == 0u) ? APPLE_SMC_PWRBTN_DEFAULT_DEBOUNCE_MS : debounce_ms;
+    pb->initialized = true;
+}
+
+void apple_smc_pwrbtn_seed_baseline(apple_smc_pwrbtn_t *pb, bool initial_held)
+{
+    if (pb == NULL || !pb->initialized) {
+        return;
+    }
+    pb->held         = initial_held;
+    pb->has_baseline = true;
+}
+
+bool apple_smc_pwrbtn_update(apple_smc_pwrbtn_t *pb, bool is_held, uint64_t now_ms)
+{
+    if (pb == NULL || !pb->initialized) {
+        return false;
+    }
+
+    bool prev_held = pb->held;
+    pb->held         = is_held;
+    pb->has_baseline = true;
+
+    /* Only fire on rising press edge (0 -> 1); sustained hold (1 -> 1) and release (1 -> 0)
+     * produce zero extra pulses so long-hold hardware force-off is never disrupted. */
+    if (!prev_held && is_held) {
+        if (!pb->enabled) {
+            return false;
+        }
+        if (pb->has_triggered) {
+            uint64_t elapsed = (now_ms >= pb->last_trigger_ms)
+                                   ? (now_ms - pb->last_trigger_ms)
+                                   : 0ULL;
+            if (elapsed < (uint64_t)pb->debounce_ms) {
+                pb->debounced_count++;
+                return false;
+            }
+        }
+        pb->has_triggered   = true;
+        pb->last_trigger_ms = now_ms;
+        pb->pulse_count++;
+        return true;
+    }
+
+    return false;
+}
+
+bool apple_smc_pwrbtn_on_notification(apple_smc_pwrbtn_t *pb, uint32_t note, uint64_t now_ms)
+{
+    uint8_t subtype = 0u;
+    bool pressed = false;
+    if (!apple_smc_decode_btn_notification(note, &subtype, &pressed)) {
+        return false;
+    }
+    if (subtype != APPLE_SMC_BTN_TOUCHID && subtype != APPLE_SMC_BTN_POWER) {
+        return false;
+    }
+    return apple_smc_pwrbtn_update(pb, pressed, now_ms);
+}
+
+/* ==========================================================================
+ * Battery Charge Limit (CH0C) & MagSafe 3 LED (ACLC) Hysteresis State Machine
+ * ========================================================================== */
+
+static uint32_t clim_normalize_hyst(uint32_t hysteresis_pct)
+{
+    if (hysteresis_pct == 0u) {
+        return APPLE_SMC_CHARGE_LIMIT_DEFAULT_HYST_PCT;
+    }
+    if (hysteresis_pct < APPLE_SMC_CHARGE_LIMIT_MIN_HYST_PCT) {
+        return APPLE_SMC_CHARGE_LIMIT_MIN_HYST_PCT;
+    }
+    if (hysteresis_pct > APPLE_SMC_CHARGE_LIMIT_MAX_HYST_PCT) {
+        return APPLE_SMC_CHARGE_LIMIT_MAX_HYST_PCT;
+    }
+    return hysteresis_pct;
+}
+
+static void clim_probe_aclc(apple_charge_limit_t *clim, apple_smc_dev_t *smc)
+{
+    if (clim->aclc_probed || smc == NULL || !smc->initialized) {
+        return;
+    }
+    uint8_t aclc = 0u;
+    apple_smc_status_t st = smc_read_u8(smc, APPLE_SMC_KEY_ACLC, &aclc);
+    if (st == APPLE_SMC_OK) {
+        clim->aclc_probed    = true;
+        clim->aclc_supported = true;
+        clim->aclc_raw       = aclc;
+    } else if (st == APPLE_SMC_ERR_KEY_NOT_FND) {
+        clim->aclc_probed    = true;
+        clim->aclc_supported = false;
+        clim->aclc_raw       = APPLE_SMC_MAGSAFE_LED_UNSUPPORTED;
+    }
+}
+
+static apple_smc_status_t clim_write_ch0c(apple_charge_limit_t *clim,
+                                          apple_smc_dev_t *smc,
+                                          uint8_t val)
+{
+    apple_smc_status_t st = APPLE_SMC_ERR_KEY_NOT_FND;
+
+    /* Tahoe/Sequoia Apple Silicon SMC firmware (e.g. Mac14,2 M2) replaces 1-byte
+     * CH0C with 4-byte CHTE ({0x01,0,0,0} inhibit / {0,0,0,0} allow); older Macs
+     * use CH0C or CH0B. Try the probed key first, then cascade cleanly. */
+    if (clim->chte_mode) {
+        uint8_t chte[4] = { (uint8_t)(val ? 1u : 0u), 0u, 0u, 0u };
+        st = apple_smc_write_key(smc, APPLE_SMC_KEY_CHTE, chte, sizeof(chte));
+    } else if (clim->ch0b_mode) {
+        st = apple_smc_write_key(smc, APPLE_SMC_KEY_CH0B, &val, 1u);
+    } else {
+        st = apple_smc_write_key(smc, APPLE_SMC_KEY_CH0C, &val, 1u);
+        if (st != APPLE_SMC_OK) {
+            uint8_t chte[4] = { (uint8_t)(val ? 1u : 0u), 0u, 0u, 0u };
+            apple_smc_status_t st_chte =
+                apple_smc_write_key(smc, APPLE_SMC_KEY_CHTE, chte, sizeof(chte));
+            if (st_chte == APPLE_SMC_OK) {
+                clim->chte_mode = true;
+                st = APPLE_SMC_OK;
+            } else {
+                apple_smc_status_t st_ch0b =
+                    apple_smc_write_key(smc, APPLE_SMC_KEY_CH0B, &val, 1u);
+                if (st_ch0b == APPLE_SMC_OK) {
+                    clim->ch0b_mode = true;
+                    st = APPLE_SMC_OK;
+                }
+            }
+        }
+    }
+    if (st == APPLE_SMC_OK) {
+        clim->ch0c_raw      = val;
+        clim->inhibiting    = (val != 0u);
+        clim->ch0c_modified = (val != 0u);
+    }
+    return st;
+}
+
+static apple_smc_status_t clim_write_aclc(apple_charge_limit_t *clim,
+                                          apple_smc_dev_t *smc,
+                                          uint8_t val,
+                                          bool manual)
+{
+    apple_smc_status_t st = apple_smc_write_key(smc, APPLE_SMC_KEY_ACLC, &val, 1u);
+    if (st == APPLE_SMC_OK) {
+        clim->aclc_probed    = true;
+        clim->aclc_supported = true;
+        clim->aclc_raw       = val;
+        clim->aclc_modified  = (val != APPLE_SMC_MAGSAFE_LED_AUTO);
+        if (manual) {
+            clim->aclc_manual = (val != APPLE_SMC_MAGSAFE_LED_AUTO);
+        }
+    } else if (st == APPLE_SMC_ERR_KEY_NOT_FND) {
+        clim->aclc_probed    = true;
+        clim->aclc_supported = false;
+        clim->aclc_modified  = false;
+        clim->aclc_manual    = false;
+        clim->aclc_raw       = APPLE_SMC_MAGSAFE_LED_UNSUPPORTED;
+    }
+    return st;
+}
+
+void apple_charge_limit_init(apple_charge_limit_t *clim)
+{
+    if (clim == NULL) {
+        return;
+    }
+    zero_bytes(clim, sizeof(*clim));
+    clim->limit_pct      = 0u; /* Disabled by default -> standard 100% until opted in */
+    clim->hysteresis_pct = APPLE_SMC_CHARGE_LIMIT_DEFAULT_HYST_PCT;
+    clim->flags          = APPLE_SMC_CHARGE_LIMIT_FLAG_SYNC_LED;
+    clim->ch0c_raw       = 0u;
+    clim->aclc_raw       = APPLE_SMC_MAGSAFE_LED_UNSUPPORTED;
+    clim->initialized    = true;
+}
+
+void apple_charge_limit_probe_hw(apple_charge_limit_t *clim, apple_smc_dev_t *smc)
+{
+    if (clim == NULL || !clim->initialized || smc == NULL || !smc->initialized) {
+        return;
+    }
+    uint8_t ch0c = 0u;
+    uint8_t chte[4] = {0u, 0u, 0u, 0u};
+    size_t chte_len = 0u;
+    if (smc_read_u8(smc, APPLE_SMC_KEY_CH0C, &ch0c) == APPLE_SMC_OK) {
+        clim->ch0c_raw  = ch0c;
+        clim->chte_mode = false;
+        clim->ch0b_mode = false;
+    } else if (apple_smc_read_key(smc, APPLE_SMC_KEY_CHTE, chte, sizeof(chte), &chte_len) == APPLE_SMC_OK &&
+               chte_len >= 1u) {
+        clim->chte_mode = true;
+        clim->ch0b_mode = false;
+        clim->ch0c_raw  = (chte[0] != 0u || (chte_len >= 4u && chte[3] != 0u)) ? 1u : 0u;
+    } else if (smc_read_u8(smc, APPLE_SMC_KEY_CH0B, &ch0c) == APPLE_SMC_OK) {
+        clim->chte_mode = false;
+        clim->ch0b_mode = true;
+        clim->ch0c_raw  = ch0c;
+    }
+    clim_probe_aclc(clim, smc);
+}
+
+apple_smc_status_t apple_charge_limit_configure(apple_charge_limit_t *clim,
+                                                apple_smc_dev_t *smc,
+                                                uint32_t limit_pct,
+                                                uint32_t hysteresis_pct,
+                                                uint32_t flags)
+{
+    if (clim == NULL || !clim->initialized) {
+        return APPLE_SMC_ERR_INVALID_ARG;
+    }
+    if (limit_pct != 0u &&
+        (limit_pct < APPLE_SMC_CHARGE_LIMIT_MIN_PCT ||
+         limit_pct > APPLE_SMC_CHARGE_LIMIT_MAX_PCT)) {
+        return APPLE_SMC_ERR_INVALID_ARG;
+    }
+
+    uint32_t norm_hyst  = clim_normalize_hyst(hysteresis_pct);
+    uint32_t norm_flags = flags & APPLE_SMC_CHARGE_LIMIT_FLAG_SYNC_LED;
+
+    clim->limit_pct      = limit_pct;
+    clim->hysteresis_pct = norm_hyst;
+    clim->flags          = norm_flags;
+
+    if (limit_pct == 0u) {
+        /* Disabling charge limit: immediately clear CH0C=0x00 and restore ACLC=0x00 (auto) */
+        if (smc != NULL && smc->initialized) {
+            apple_smc_status_t first_err = APPLE_SMC_OK;
+            if (clim->inhibiting || clim->ch0c_modified) {
+                apple_smc_status_t cst = clim_write_ch0c(clim, smc, 0x00u);
+                if (cst != APPLE_SMC_OK) {
+                    clim->inhibiting = false;
+                    first_err = cst;
+                }
+            }
+            if (clim->aclc_modified) {
+                apple_smc_status_t lst = clim_write_aclc(clim, smc, APPLE_SMC_MAGSAFE_LED_AUTO, false);
+                clim->aclc_manual = false;
+                if (lst != APPLE_SMC_OK && lst != APPLE_SMC_ERR_KEY_NOT_FND &&
+                    first_err == APPLE_SMC_OK) {
+                    first_err = lst;
+                }
+            }
+            return first_err;
+        }
+        clim->inhibiting = false;
+        return APPLE_SMC_OK;
+    }
+
+    /* If SYNC_MAGSAFE_LED was turned off while we had forced green, restore ACLC to auto */
+    if ((norm_flags & APPLE_SMC_CHARGE_LIMIT_FLAG_SYNC_LED) == 0u &&
+        !clim->aclc_manual && clim->aclc_modified &&
+        smc != NULL && smc->initialized) {
+        (void)clim_write_aclc(clim, smc, APPLE_SMC_MAGSAFE_LED_AUTO, false);
+    }
+
+    return APPLE_SMC_OK;
+}
+
+apple_smc_status_t apple_charge_limit_update(apple_charge_limit_t *clim,
+                                             apple_smc_dev_t *smc,
+                                             bool ac_online,
+                                             uint32_t soc_pct)
+{
+    if (clim == NULL || !clim->initialized) {
+        return APPLE_SMC_ERR_INVALID_ARG;
+    }
+    clim->last_soc_pct = (soc_pct > 100u) ? 100u : soc_pct;
+
+    if (smc == NULL || !smc->initialized) {
+        return APPLE_SMC_ERR_NOT_INIT;
+    }
+
+    if (clim->limit_pct == 0u) {
+        /* Disabled: ensure any lingering inhibition/LED override is cleared */
+        apple_smc_status_t first_err = APPLE_SMC_OK;
+        if (clim->inhibiting || clim->ch0c_modified) {
+            apple_smc_status_t cst = clim_write_ch0c(clim, smc, 0x00u);
+            if (cst != APPLE_SMC_OK) {
+                first_err = cst;
+            }
+        }
+        if (!clim->aclc_manual && clim->aclc_modified) {
+            apple_smc_status_t lst = clim_write_aclc(clim, smc, APPLE_SMC_MAGSAFE_LED_AUTO, false);
+            if (lst != APPLE_SMC_OK && lst != APPLE_SMC_ERR_KEY_NOT_FND &&
+                first_err == APPLE_SMC_OK) {
+                first_err = lst;
+            }
+        }
+        return first_err;
+    }
+
+    uint32_t resume_pct = (clim->limit_pct > clim->hysteresis_pct)
+                              ? (clim->limit_pct - clim->hysteresis_pct)
+                              : 0u;
+    bool sync_led = ((clim->flags & APPLE_SMC_CHARGE_LIMIT_FLAG_SYNC_LED) != 0u);
+
+    if (ac_online && clim->last_soc_pct >= clim->limit_pct) {
+        /* Engage charge inhibit (CH0C = 0x01) + optional MagSafe green LED (ACLC = 0x02) */
+        if (!clim->inhibiting || clim->ch0c_raw != 0x01u) {
+            apple_smc_status_t cst = clim_write_ch0c(clim, smc, 0x01u);
+            if (cst != APPLE_SMC_OK) {
+                return cst;
+            }
+        }
+        if (sync_led && !clim->aclc_manual) {
+            clim_probe_aclc(clim, smc);
+            if (clim->aclc_supported && clim->aclc_raw != APPLE_SMC_MAGSAFE_LED_GREEN) {
+                (void)clim_write_aclc(clim, smc, APPLE_SMC_MAGSAFE_LED_GREEN, false);
+            }
+        }
+        return APPLE_SMC_OK;
+    }
+
+    if (!ac_online || clim->last_soc_pct <= resume_pct) {
+        /* Release charge inhibit (CH0C = 0x00) and restore MagSafe LED to auto (ACLC = 0x00) */
+        apple_smc_status_t first_err = APPLE_SMC_OK;
+        if (clim->inhibiting || clim->ch0c_modified) {
+            apple_smc_status_t cst = clim_write_ch0c(clim, smc, 0x00u);
+            if (cst != APPLE_SMC_OK) {
+                first_err = cst;
+            }
+        }
+        if (!clim->aclc_manual && clim->aclc_modified) {
+            apple_smc_status_t lst = clim_write_aclc(clim, smc, APPLE_SMC_MAGSAFE_LED_AUTO, false);
+            if (lst != APPLE_SMC_OK && lst != APPLE_SMC_ERR_KEY_NOT_FND &&
+                first_err == APPLE_SMC_OK) {
+                first_err = lst;
+            }
+        }
+        return first_err;
+    }
+
+    /* Deadband (resume_pct < soc_pct < limit_pct while AC online): hold current state cleanly */
+    return APPLE_SMC_OK;
+}
+
+apple_smc_status_t apple_charge_limit_set_magsafe_led(apple_charge_limit_t *clim,
+                                                      apple_smc_dev_t *smc,
+                                                      uint32_t mode)
+{
+    if (clim == NULL || !clim->initialized || mode > APPLE_SMC_MAGSAFE_LED_ERROR_BLINK) {
+        return APPLE_SMC_ERR_INVALID_ARG;
+    }
+    if (smc == NULL || !smc->initialized) {
+        return APPLE_SMC_ERR_NOT_INIT;
+    }
+    if (clim->aclc_probed && !clim->aclc_supported) {
+        return APPLE_SMC_ERR_KEY_NOT_FND;
+    }
+    return clim_write_aclc(clim, smc, (uint8_t)mode, true);
+}
+
+apple_smc_status_t apple_charge_limit_failsafe_restore(apple_charge_limit_t *clim,
+                                                       apple_smc_dev_t *smc)
+{
+    if (clim == NULL || !clim->initialized) {
+        return APPLE_SMC_ERR_INVALID_ARG;
+    }
+    if (smc == NULL || !smc->initialized) {
+        return APPLE_SMC_ERR_NOT_INIT;
+    }
+
+    /* CRITICAL SAFETY INVARIANT: on unload / D0Exit / ReleaseHardware, ALWAYS restore
+     * CH0C=0x00 and ACLC=0x00 if we modified them so the MacBook can never be left unable
+     * to charge! Preserve limit_pct so D0Entry cleanly re-applies policy after resume. */
+    apple_smc_status_t first_err = APPLE_SMC_OK;
+    if (clim->inhibiting || clim->ch0c_modified) {
+        apple_smc_status_t cst = clim_write_ch0c(clim, smc, 0x00u);
+        clim->inhibiting = false;
+        if (cst != APPLE_SMC_OK) {
+            first_err = cst;
+        }
+    }
+    if (clim->aclc_modified) {
+        apple_smc_status_t lst = clim_write_aclc(clim, smc, APPLE_SMC_MAGSAFE_LED_AUTO, false);
+        clim->aclc_manual = false;
+        if (lst != APPLE_SMC_OK && lst != APPLE_SMC_ERR_KEY_NOT_FND &&
+            first_err == APPLE_SMC_OK) {
+            first_err = lst;
+        }
+    }
+    return first_err;
+}
+
+/* ==========================================================================
+ * Keyboard Auto-Backlight Manual Override (F5/F6) Yield Tracker
+ * ========================================================================== */
+
+void apple_kbd_auto_bl_init(apple_kbd_auto_bl_t *bl, bool auto_enabled)
+{
+    if (bl == NULL) {
+        return;
+    }
+    zero_bytes(bl, sizeof(*bl));
+    bl->auto_enabled = auto_enabled;
+}
+
+void apple_kbd_auto_bl_set_enabled(apple_kbd_auto_bl_t *bl, bool auto_enabled)
+{
+    if (bl == NULL) {
+        return;
+    }
+    bl->auto_enabled       = auto_enabled;
+    bl->last_written_valid = false;
+}
+
+void apple_kbd_auto_bl_record_write(apple_kbd_auto_bl_t *bl, uint8_t written_level)
+{
+    if (bl == NULL) {
+        return;
+    }
+    bl->last_written_level = written_level;
+    bl->last_written_valid = true;
+}
+
+bool apple_kbd_auto_bl_check_yield(apple_kbd_auto_bl_t *bl, uint32_t current_hw_raw)
+{
+    if (bl == NULL || !bl->auto_enabled || !bl->last_written_valid) {
+        return false;
+    }
+    if (current_hw_raw == 0xFFFFFFFFu) {
+        return false;
+    }
+    uint8_t cur_lvl = (current_hw_raw > 255u) ? 255u : (uint8_t)current_hw_raw;
+    if (cur_lvl != bl->last_written_level) {
+        bl->auto_enabled       = false;
+        bl->last_written_valid = false;
+        bl->manual_yield_count++;
+        return true;
+    }
+    return false;
 }

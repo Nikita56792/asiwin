@@ -975,18 +975,19 @@ uint32_t brcm_msgbuf_read_mb_mask(const brcm_msgbuf_t *mb)
  * IOCTL Request / Response Engine
  * ========================================================================== */
 
-static brcm_status_t brcm_msgbuf_ioctl_submit_parts(brcm_msgbuf_t *mb,
-                                                    uint8_t        ifidx,
-                                                    uint32_t       cmd,
-                                                    bool           is_set,
-                                                    const void    *p1,
-                                                    size_t         len1,
-                                                    const void    *p2,
-                                                    size_t         len2,
-                                                    const void    *p3,
-                                                    size_t         len3,
-                                                    uint16_t      *out_trans_id,
-                                                    uint32_t      *out_req_id)
+static brcm_status_t brcm_msgbuf_ioctl_submit_parts_ex(brcm_msgbuf_t *mb,
+                                                       uint8_t        ifidx,
+                                                       uint32_t       cmd,
+                                                       bool           is_set,
+                                                       const void    *p1,
+                                                       size_t         len1,
+                                                       const void    *p2,
+                                                       size_t         len2,
+                                                       const void    *p3,
+                                                       size_t         len3,
+                                                       size_t         min_total_len,
+                                                       uint16_t      *out_trans_id,
+                                                       uint32_t      *out_req_id)
 {
     if (mb == NULL || !mb->initialized) {
         return BRCM_ERR_NOT_READY;
@@ -998,10 +999,12 @@ static brcm_status_t brcm_msgbuf_ioctl_submit_parts(brcm_msgbuf_t *mb,
     }
     if (len1 > BRCM_MSGBUF_MAX_IOCTL_BYTES ||
         len2 > (BRCM_MSGBUF_MAX_IOCTL_BYTES - len1) ||
-        len3 > (BRCM_MSGBUF_MAX_IOCTL_BYTES - len1 - len2)) {
+        len3 > (BRCM_MSGBUF_MAX_IOCTL_BYTES - len1 - len2) ||
+        min_total_len > BRCM_MSGBUF_MAX_IOCTL_BYTES) {
         return BRCM_ERR_INVALID_ARG;
     }
-    size_t payload_len = len1 + len2 + len3;
+    size_t copy_len = len1 + len2 + len3;
+    size_t payload_len = (min_total_len > copy_len) ? min_total_len : copy_len;
 
     /* Reserve a pending IOCTL tracking slot */
     int slot = -1;
@@ -1041,6 +1044,10 @@ static brcm_status_t brcm_msgbuf_ioctl_submit_parts(brcm_msgbuf_t *mb,
     }
     if (len3 > 0U) {
         brcm_memcpy(dst + off, p3, len3);
+        off += len3;
+    }
+    if (payload_len > off) {
+        brcm_memzero(dst + off, payload_len - off);
     }
 
     /*
@@ -1109,6 +1116,24 @@ static brcm_status_t brcm_msgbuf_ioctl_submit_parts(brcm_msgbuf_t *mb,
     }
 
     return brcm_msgbuf_ring_doorbell(mb, 1U);
+}
+
+static brcm_status_t brcm_msgbuf_ioctl_submit_parts(brcm_msgbuf_t *mb,
+                                                    uint8_t        ifidx,
+                                                    uint32_t       cmd,
+                                                    bool           is_set,
+                                                    const void    *p1,
+                                                    size_t         len1,
+                                                    const void    *p2,
+                                                    size_t         len2,
+                                                    const void    *p3,
+                                                    size_t         len3,
+                                                    uint16_t      *out_trans_id,
+                                                    uint32_t      *out_req_id)
+{
+    return brcm_msgbuf_ioctl_submit_parts_ex(mb, ifidx, cmd, is_set,
+                                             p1, len1, p2, len2, p3, len3,
+                                             0U, out_trans_id, out_req_id);
 }
 
 brcm_status_t brcm_msgbuf_ioctl_submit(brcm_msgbuf_t *mb,
@@ -1614,7 +1639,9 @@ brcm_status_t brcm_msgbuf_enable_events(brcm_msgbuf_t *mb,
         BRCM_EV_SCAN_COMPLETE,
         BRCM_EV_PSK_SUP,
         BRCM_EV_IF,
-        BRCM_EV_ESCAN_RESULT
+        BRCM_EV_ESCAN_RESULT,
+        BRCM_EV_ASSOC_REQ_IE,
+        BRCM_EV_ASSOC_RESP_IE
     };
     for (size_t i = 0U; i < (sizeof(kEvents) / sizeof(kEvents[0])); i++) {
         uint8_t ev = kEvents[i];
@@ -1654,14 +1681,17 @@ brcm_status_t brcm_msgbuf_iovar_get(brcm_msgbuf_t *mb,
     }
     size_t name_with_nul = name_len + 1U;
     size_t total_len = (min_resp_bytes > name_with_nul) ? min_resp_bytes : name_with_nul;
-    if (total_len > 64U) {
+    if (total_len > BRCM_MSGBUF_MAX_IOCTL_BYTES) {
         return BRCM_ERR_INVALID_ARG;
     }
-    uint8_t buf[64];
-    brcm_memzero(buf, total_len);
-    brcm_memcpy(buf, iovar_name, name_with_nul);
-    return brcm_msgbuf_ioctl_submit(mb, ifidx, BRCM_WLC_GET_VAR, false,
-                                    buf, total_len, out_trans_id, NULL);
+    /* Zero-pad directly in slot's 4 KiB DMA buffer to support up to 4 KiB WLC_GET_VAR
+     * responses (e.g. assoc_info / assoc_req_ies / assoc_resp_ies) with zero stack bloat. */
+    return brcm_msgbuf_ioctl_submit_parts_ex(mb, ifidx, BRCM_WLC_GET_VAR, false,
+                                             iovar_name, name_with_nul,
+                                             NULL, 0U,
+                                             NULL, 0U,
+                                             total_len,
+                                             out_trans_id, NULL);
 }
 
 brcm_status_t brcm_msgbuf_iovar_set(brcm_msgbuf_t *mb,
@@ -3650,14 +3680,30 @@ static bool brcm_wdi_parse_one_key_container(const uint8_t   *buf,
             size_t ipos = 0U;
             uint16_t it = 0U, il = 0U;
             const uint8_t *iv = NULL;
+            size_t tkip_key_len = 0U;
+            size_t tkip_mic_len = 0U;
+            uint8_t tkip_mic[16];
+            brcm_memzero(tkip_mic, sizeof(tkip_mic));
             while (brcm_wdi_next_tlv(v, l, &ipos, &it, &iv, &il)) {
                 if (it == BRCM_WDI_TLV_CIPHER_KEY_TKIP_KEY && il > 0U && il <= BRCM_WSEC_MAX_KEY_LEN) {
                     brcm_memcpy(out_key->key_data, iv, il);
-                    out_key->key_len = (uint32_t)il;
+                    tkip_key_len = (size_t)il;
                     if (out_key->algo == BRCM_CRYPTO_ALGO_OFF) {
                         out_key->algo = BRCM_CRYPTO_ALGO_TKIP;
                     }
                     saw_key_field = true;
+                } else if (it == BRCM_WDI_TLV_CIPHER_KEY_TKIP_MIC && il > 0U && il <= sizeof(tkip_mic)) {
+                    brcm_memcpy(tkip_mic, iv, il);
+                    tkip_mic_len = (size_t)il;
+                }
+            }
+            if (tkip_key_len > 0U) {
+                if (tkip_key_len == 16U && tkip_mic_len > 0U &&
+                    (tkip_key_len + tkip_mic_len) <= BRCM_WSEC_MAX_KEY_LEN) {
+                    brcm_memcpy(out_key->key_data + 16U, tkip_mic, tkip_mic_len);
+                    out_key->key_len = (uint32_t)(tkip_key_len + tkip_mic_len);
+                } else {
+                    out_key->key_len = (uint32_t)tkip_key_len;
                 }
             }
         } else if (t == BRCM_WDI_TLV_CIPHER_KEY_BIP_KEY && l > 0U && l <= BRCM_WSEC_MAX_KEY_LEN) {
@@ -3899,26 +3945,124 @@ static bool brcm_find_rsn_group_cipher(const uint8_t *ies, size_t ies_len, uint8
     return false;
 }
 
-brcm_status_t brcm_wdi_build_assoc_result_ex(const uint8_t  bssid[6],
-                                             const uint8_t *ssid,
-                                             uint8_t        ssid_len,
-                                             const uint8_t *beacon_ies,
-                                             size_t         beacon_ies_len,
-                                             uint16_t       beacon_period,
-                                             uint16_t       capability,
-                                             uint32_t       assoc_status,
-                                             uint32_t       status_code,
-                                             uint32_t       auth_algo,
-                                             uint32_t       cipher_algo,
-                                             uint32_t       band_id,
-                                             uint32_t       phy_type,
-                                             uint8_t       *out_buf,
-                                             size_t         out_cap,
-                                             size_t        *out_len)
+static uint32_t brcm_rsn_suite_to_wdi_cipher(const uint8_t suite[4], uint32_t fallback)
+{
+    if (suite[0] == 0x00U && suite[1] == 0x0FU && suite[2] == 0xACU) {
+        switch (suite[3]) {
+        case 0x01U: return BRCM_WDI_CIPHER_WEP40;
+        case 0x02U: return BRCM_WDI_CIPHER_TKIP;
+        case 0x04U: return BRCM_WDI_CIPHER_CCMP;
+        case 0x05U: return BRCM_WDI_CIPHER_WEP104;
+        case 0x08U: return BRCM_WDI_CIPHER_GCMP;
+        case 0x09U: return BRCM_WDI_CIPHER_GCMP_256;
+        case 0x0AU: return BRCM_WDI_CIPHER_CCMP_256;
+        default:    break;
+        }
+    }
+    return fallback;
+}
+
+brcm_status_t brcm_msgbuf_parse_assoc_info(const uint8_t     *buf,
+                                           size_t             len,
+                                           brcm_assoc_info_t *out_info)
+{
+    if (out_info == NULL) {
+        return BRCM_ERR_INVALID_ARG;
+    }
+    brcm_memzero(out_info, sizeof(*out_info));
+    if (buf == NULL || len < 8U) {
+        return BRCM_ERR_INVALID_ARG;
+    }
+
+    uint32_t req_len  = brcm_get_le32(buf + 0U);
+    uint32_t resp_len = brcm_get_le32(buf + 4U);
+    if (req_len > BRCM_MSGBUF_MAX_IOCTL_BYTES && resp_len > BRCM_MSGBUF_MAX_IOCTL_BYTES) {
+        return BRCM_ERR_BAD_FORMAT;
+    }
+    if (req_len > BRCM_MSGBUF_MAX_IOCTL_BYTES) {
+        req_len = 0U;
+    }
+    if (resp_len > BRCM_MSGBUF_MAX_IOCTL_BYTES) {
+        resp_len = 0U;
+    }
+
+    out_info->valid        = true;
+    out_info->req_raw_len  = req_len;
+    out_info->resp_raw_len = resp_len;
+    if (len >= 12U) {
+        out_info->flags = brcm_get_le32(buf + 8U);
+    }
+    if (len >= 16U) {
+        out_info->req_cap    = brcm_get_le16(buf + 12U);
+        out_info->req_listen = brcm_get_le16(buf + 14U);
+    }
+    if (len >= 28U) {
+        out_info->resp_cap    = brcm_get_le16(buf + 22U);
+        out_info->resp_status = brcm_get_le16(buf + 24U);
+        out_info->resp_aid    = brcm_get_le16(buf + 26U);
+    }
+    return BRCM_OK;
+}
+
+size_t brcm_msgbuf_trim_assoc_ies(const uint8_t *buf,
+                                  size_t         buf_len,
+                                  size_t         hint_len,
+                                  bool           is_resp)
+{
+    if (buf == NULL || buf_len < 2U) {
+        return 0U;
+    }
+    size_t limit = buf_len;
+    if (hint_len > 0U && hint_len < limit) {
+        limit = hint_len;
+    }
+    if (limit > BRCM_BSS_MAX_IE_BYTES) {
+        limit = BRCM_BSS_MAX_IE_BYTES;
+    }
+
+    size_t pos = 0U;
+    while (pos + 2U <= limit) {
+        uint8_t id   = buf[pos];
+        uint8_t elen = buf[pos + 1U];
+        /* Stop at trailing zero-padding (00 00): SSID tag 0 len 0 is never valid in AssocResp
+         * and never appears after offset 0 in an AssocReq IE list. */
+        if (id == 0U && elen == 0U && (is_resp || pos > 0U)) {
+            break;
+        }
+        if ((size_t)elen > (limit - pos - 2U)) {
+            break;
+        }
+        pos += 2U + (size_t)elen;
+    }
+    return pos;
+}
+
+brcm_status_t brcm_wdi_build_assoc_result_with_ies(const uint8_t             bssid[6],
+                                                   const uint8_t            *ssid,
+                                                   uint8_t                   ssid_len,
+                                                   const uint8_t            *beacon_ies,
+                                                   size_t                    beacon_ies_len,
+                                                   uint16_t                  beacon_period,
+                                                   uint16_t                  capability,
+                                                   const brcm_wdi_assoc_ies_t *assoc_ies,
+                                                   uint32_t                  assoc_status,
+                                                   uint32_t                  status_code,
+                                                   uint32_t                  auth_algo,
+                                                   uint32_t                  cipher_algo,
+                                                   uint32_t                  band_id,
+                                                   uint32_t                  phy_type,
+                                                   uint8_t                  *out_buf,
+                                                   size_t                    out_cap,
+                                                   size_t                   *out_len)
 {
     if (bssid == NULL || out_buf == NULL || out_len == NULL ||
         (ssid_len > 0U && ssid == NULL) || ssid_len > BRCM_MSGBUF_MAX_SSID_LEN ||
         (beacon_ies_len > 0U && beacon_ies == NULL)) {
+        return BRCM_ERR_INVALID_ARG;
+    }
+    if (assoc_ies != NULL &&
+        ((assoc_ies->assoc_req_ies_len > 0U && assoc_ies->assoc_req_ies == NULL) ||
+         (assoc_ies->assoc_resp_ies_len > 0U && assoc_ies->assoc_resp_ies == NULL))) {
         return BRCM_ERR_INVALID_ARG;
     }
     if (out_cap < BRCM_WDI_TLV_HDR_SIZE) {
@@ -3931,6 +4075,87 @@ brcm_status_t brcm_wdi_build_assoc_result_ex(const uint8_t  bssid[6],
     if (!brcm_wdi_append_tlv(out_buf, out_cap, &inner_pos,
                              BRCM_WDI_TLV_BSSID, bssid, 6U)) {
         return BRCM_ERR_NO_SPACE;
+    }
+
+    /* Inspect real AP Beacon RSN IE (if available) */
+    bool beacon_has_rsn = false;
+    uint8_t beacon_mfp  = (uint8_t)BRCM_MFP_NONE;
+    if (beacon_ies != NULL && beacon_ies_len > 0U) {
+        const uint8_t *bcn_sec_ie = NULL;
+        size_t bcn_sec_len = 0U;
+        if (brcm_ie_run_find_security_ie(beacon_ies, beacon_ies_len, &bcn_sec_ie, &bcn_sec_len) &&
+            bcn_sec_ie[0] == 48U) {
+            beacon_has_rsn = true;
+            uint8_t parsed_mfp = 0U;
+            if (brcm_rsn_ie_parse_mfp_bip(bcn_sec_ie, bcn_sec_len, &parsed_mfp, NULL, NULL)) {
+                beacon_mfp = parsed_mfp;
+            }
+        }
+    }
+
+    /* Inspect real over-the-air STA AssocReq IEs from BCM4387 (if available) */
+    const uint8_t *real_req_ies  = NULL;
+    size_t         real_req_len  = 0U;
+    const uint8_t *real_resp_ies = NULL;
+    size_t         real_resp_len = 0U;
+    if (assoc_ies != NULL) {
+        if (assoc_ies->assoc_req_ies != NULL && assoc_ies->assoc_req_ies_len > 0U) {
+            real_req_len = brcm_msgbuf_trim_assoc_ies(assoc_ies->assoc_req_ies,
+                                                      assoc_ies->assoc_req_ies_len,
+                                                      assoc_ies->assoc_req_ies_len,
+                                                      false);
+            if (real_req_len > 0U) {
+                real_req_ies = assoc_ies->assoc_req_ies;
+            }
+        }
+        if (assoc_ies->assoc_resp_ies != NULL && assoc_ies->assoc_resp_ies_len > 0U) {
+            real_resp_len = brcm_msgbuf_trim_assoc_ies(assoc_ies->assoc_resp_ies,
+                                                       assoc_ies->assoc_resp_ies_len,
+                                                       assoc_ies->assoc_resp_ies_len,
+                                                       true);
+            if (real_resp_len > 0U) {
+                real_resp_ies = assoc_ies->assoc_resp_ies;
+            }
+        }
+    }
+
+    /*
+     * Determine ACTUAL negotiated 802.11w MFP (never blindly trust AP Beacon MFPC=1 when
+     * BCM4387 associated with mfp=0 — reporting BIP when firmware did not negotiate MFP
+     * breaks nwifi.sys 4-way handshake M1/M3/IGTK validation!).
+     */
+    uint8_t effective_mfp = (uint8_t)BRCM_MFP_NONE;
+    if (cipher_algo != BRCM_WDI_CIPHER_NONE) {
+        if (real_req_ies != NULL && real_req_len > 0U) {
+            const uint8_t *req_sec_ie = NULL;
+            size_t req_sec_len = 0U;
+            if (brcm_ie_run_find_security_ie(real_req_ies, real_req_len, &req_sec_ie, &req_sec_len) &&
+                req_sec_ie[0] == 48U) {
+                uint8_t req_mfp = (uint8_t)BRCM_MFP_NONE;
+                if (brcm_rsn_ie_parse_mfp_bip(req_sec_ie, req_sec_len, &req_mfp, NULL, NULL) &&
+                    req_mfp != (uint8_t)BRCM_MFP_NONE &&
+                    (!beacon_has_rsn || beacon_mfp != (uint8_t)BRCM_MFP_NONE)) {
+                    effective_mfp = req_mfp;
+                }
+            }
+        } else if (assoc_ies != NULL && assoc_ies->has_negotiated_mfp) {
+            if (assoc_ies->negotiated_mfp != (uint8_t)BRCM_MFP_NONE &&
+                (!beacon_has_rsn || beacon_mfp != (uint8_t)BRCM_MFP_NONE)) {
+                effective_mfp = assoc_ies->negotiated_mfp;
+            }
+        } else {
+            effective_mfp = beacon_mfp;
+        }
+    }
+
+    /* Derive MulticastDataCipherAlgorithm from actual RSN group cipher suite if available */
+    uint32_t mcast_data_cipher = cipher_algo;
+    if (cipher_algo != BRCM_WDI_CIPHER_NONE) {
+        uint8_t grp_suite[4];
+        if ((real_req_ies != NULL && brcm_find_rsn_group_cipher(real_req_ies, real_req_len, grp_suite)) ||
+            (beacon_ies != NULL && brcm_find_rsn_group_cipher(beacon_ies, beacon_ies_len, grp_suite))) {
+            mcast_data_cipher = brcm_rsn_suite_to_wdi_cipher(grp_suite, cipher_algo);
+        }
     }
 
     /*
@@ -3952,19 +4177,6 @@ brcm_status_t brcm_wdi_build_assoc_result_ex(const uint8_t  bssid[6],
      *   [40..43] IHVAssociationStatus (0)
      *   [44..47] DisableDataPathOffloadsScenario (0)
      */
-    uint8_t beacon_mfp = (uint8_t)BRCM_MFP_NONE;
-    if (beacon_ies != NULL && beacon_ies_len > 0U) {
-        const uint8_t *bcn_sec_ie = NULL;
-        size_t bcn_sec_len = 0U;
-        if (brcm_ie_run_find_security_ie(beacon_ies, beacon_ies_len, &bcn_sec_ie, &bcn_sec_len) &&
-            bcn_sec_ie[0] == 48U) {
-            uint8_t parsed_mfp = 0U;
-            if (brcm_rsn_ie_parse_mfp_bip(bcn_sec_ie, bcn_sec_len, &parsed_mfp, NULL, NULL)) {
-                beacon_mfp = parsed_mfp;
-            }
-        }
-    }
-
     uint8_t params[48];
     brcm_memzero(params, sizeof(params));
     brcm_put_le32(params + 0U, assoc_status);
@@ -3972,9 +4184,9 @@ brcm_status_t brcm_wdi_build_assoc_result_ex(const uint8_t  bssid[6],
     params[8] = 0U;
     brcm_put_le32(params + 9U, auth_algo);
     brcm_put_le32(params + 13U, cipher_algo);
-    brcm_put_le32(params + 17U, cipher_algo);
+    brcm_put_le32(params + 17U, mcast_data_cipher);
     brcm_put_le32(params + 21U,
-                  (cipher_algo != BRCM_WDI_CIPHER_NONE && beacon_mfp != (uint8_t)BRCM_MFP_NONE)
+                  (cipher_algo != BRCM_WDI_CIPHER_NONE && effective_mfp != (uint8_t)BRCM_MFP_NONE)
                       ? BRCM_WDI_CIPHER_BIP
                       : 0U);
     params[25] = 0U;
@@ -3986,60 +4198,98 @@ brcm_status_t brcm_wdi_build_assoc_result_ex(const uint8_t  bssid[6],
         return BRCM_ERR_NO_SPACE;
     }
 
-    /* 3. WDI_TLV_ASSOCIATION_REQUEST_FRAME (0x002E): Cap(2)+ListenInt(2)+SSID IE[+RSN IE] */
-    uint8_t req_frame[4U + 2U + BRCM_MSGBUF_MAX_SSID_LEN + 22U];
     uint16_t eff_cap = (capability != 0U)
                            ? capability
                            : ((auth_algo == BRCM_WDI_AUTH_OPEN && cipher_algo == BRCM_WDI_CIPHER_NONE)
                                   ? 0x0401U
                                   : 0x0411U);
-    brcm_put_le16(req_frame + 0U, eff_cap);
-    brcm_put_le16(req_frame + 2U, 0x000AU);
-    req_frame[4] = 0U;
-    req_frame[5] = ssid_len;
-    if (ssid_len > 0U) {
-        brcm_memcpy(req_frame + 6U, ssid, ssid_len);
-    }
-    size_t req_len = 6U + (size_t)ssid_len;
-    if (auth_algo != BRCM_WDI_AUTH_OPEN && auth_algo != BRCM_WDI_AUTH_SHARED_KEY &&
-        cipher_algo != BRCM_WDI_CIPHER_NONE) {
-        uint8_t group_suite[4] = { 0x00U, 0x0FU, 0xACU, 0x04U };
-        (void)brcm_find_rsn_group_cipher(beacon_ies, beacon_ies_len, group_suite);
-        uint8_t pw_type = (cipher_algo == BRCM_WDI_CIPHER_TKIP) ? 0x02U
-                          : ((cipher_algo == BRCM_WDI_CIPHER_GCMP) ? 0x08U
-                          : ((cipher_algo == BRCM_WDI_CIPHER_GCMP_256) ? 0x09U : 0x04U));
-        uint8_t akm_type = (auth_algo == BRCM_WDI_AUTH_WPA3_SAE) ? 0x08U
-                           : ((auth_algo == BRCM_WDI_AUTH_RSNA || auth_algo == BRCM_WDI_AUTH_WPA3_ENT) ? 0x01U : 0x02U);
-        uint16_t rsn_cap = (auth_algo == BRCM_WDI_AUTH_WPA3_SAE || beacon_mfp == (uint8_t)BRCM_MFP_REQUIRED)
-                               ? 0x00C0U
-                               : ((beacon_mfp == (uint8_t)BRCM_MFP_CAPABLE) ? 0x0080U : 0x0000U);
-        uint8_t *rsn = req_frame + req_len;
-        rsn[0]  = 48U;   /* RSN IE tag */
-        rsn[1]  = 20U;   /* length */
-        rsn[2]  = 0x01U; rsn[3]  = 0x00U; /* Version 1 */
-        brcm_memcpy(rsn + 4U, group_suite, 4U);
-        rsn[8]  = 0x01U; rsn[9]  = 0x00U; /* Pairwise count = 1 */
-        rsn[10] = 0x00U; rsn[11] = 0x0FU; rsn[12] = 0xACU; rsn[13] = pw_type;
-        rsn[14] = 0x01U; rsn[15] = 0x00U; /* AKM count = 1 */
-        rsn[16] = 0x00U; rsn[17] = 0x0FU; rsn[18] = 0xACU; rsn[19] = akm_type;
-        brcm_put_le16(rsn + 20U, rsn_cap);
-        req_len += 22U;
-    }
-    if (!brcm_wdi_append_tlv(out_buf, out_cap, &inner_pos,
-                             BRCM_WDI_TLV_ASSOC_REQUEST_FRAME,
-                             req_frame, (uint16_t)req_len)) {
-        return BRCM_ERR_NO_SPACE;
+
+    /*
+     * 3. WDI_TLV_ASSOCIATION_REQUEST_FRAME (0x002E): Cap(2)+ListenInt(2)+IEs.
+     *    CRITICAL for WPA2 4-way handshake: Windows nwifi.sys copies the RSN IE from this TLV
+     *    verbatim into EAPOL M2 Key Data, and hostapd enforces byte-for-byte equality with
+     *    the RSN IE BCM4387 transmitted over the air in the 802.11 Association Request!
+     */
+    uint16_t req_cap    = (assoc_ies != NULL && assoc_ies->req_cap != 0U) ? assoc_ies->req_cap : eff_cap;
+    uint16_t req_listen = (assoc_ies != NULL && assoc_ies->req_listen != 0U) ? assoc_ies->req_listen : 0x000AU;
+    if (real_req_ies != NULL && real_req_len > 0U) {
+        size_t req_body_len = 4U + real_req_len;
+        size_t req_tlv_need = BRCM_WDI_TLV_HDR_SIZE + req_body_len;
+        if (req_body_len > 0xFFFFU || req_tlv_need > (out_cap - inner_pos)) {
+            return BRCM_ERR_NO_SPACE;
+        }
+        brcm_put_le16(out_buf + inner_pos, BRCM_WDI_TLV_ASSOC_REQUEST_FRAME);
+        brcm_put_le16(out_buf + inner_pos + 2U, (uint16_t)req_body_len);
+        uint8_t *req_dst = out_buf + inner_pos + BRCM_WDI_TLV_HDR_SIZE;
+        brcm_put_le16(req_dst + 0U, req_cap);
+        brcm_put_le16(req_dst + 2U, req_listen);
+        brcm_memcpy(req_dst + 4U, real_req_ies, real_req_len);
+        inner_pos += req_tlv_need;
+    } else {
+        uint8_t req_frame[4U + 2U + BRCM_MSGBUF_MAX_SSID_LEN + 28U];
+        brcm_put_le16(req_frame + 0U, req_cap);
+        brcm_put_le16(req_frame + 2U, req_listen);
+        req_frame[4] = 0U;
+        req_frame[5] = ssid_len;
+        if (ssid_len > 0U) {
+            brcm_memcpy(req_frame + 6U, ssid, ssid_len);
+        }
+        size_t req_len = 6U + (size_t)ssid_len;
+        if (auth_algo != BRCM_WDI_AUTH_OPEN && auth_algo != BRCM_WDI_AUTH_SHARED_KEY &&
+            cipher_algo != BRCM_WDI_CIPHER_NONE) {
+            uint8_t group_suite[4] = { 0x00U, 0x0FU, 0xACU, 0x04U };
+            (void)brcm_find_rsn_group_cipher(beacon_ies, beacon_ies_len, group_suite);
+            uint8_t pw_type = (cipher_algo == BRCM_WDI_CIPHER_TKIP) ? 0x02U
+                              : ((cipher_algo == BRCM_WDI_CIPHER_GCMP) ? 0x08U
+                              : ((cipher_algo == BRCM_WDI_CIPHER_GCMP_256) ? 0x09U : 0x04U));
+            uint8_t akm_type = (auth_algo == BRCM_WDI_AUTH_WPA3_SAE) ? 0x08U
+                               : ((auth_algo == BRCM_WDI_AUTH_RSNA || auth_algo == BRCM_WDI_AUTH_WPA3_ENT) ? 0x01U : 0x02U);
+            uint16_t rsn_cap = (auth_algo == BRCM_WDI_AUTH_WPA3_SAE || effective_mfp == (uint8_t)BRCM_MFP_REQUIRED)
+                                   ? 0x00C0U
+                                   : ((effective_mfp == (uint8_t)BRCM_MFP_CAPABLE) ? 0x0080U : 0x0000U);
+            bool add_bip = (effective_mfp != (uint8_t)BRCM_MFP_NONE);
+            uint8_t *rsn = req_frame + req_len;
+            rsn[0]  = 48U;   /* RSN IE tag */
+            rsn[1]  = add_bip ? 26U : 20U;
+            rsn[2]  = 0x01U; rsn[3]  = 0x00U; /* Version 1 */
+            brcm_memcpy(rsn + 4U, group_suite, 4U);
+            rsn[8]  = 0x01U; rsn[9]  = 0x00U; /* Pairwise count = 1 */
+            rsn[10] = 0x00U; rsn[11] = 0x0FU; rsn[12] = 0xACU; rsn[13] = pw_type;
+            rsn[14] = 0x01U; rsn[15] = 0x00U; /* AKM count = 1 */
+            rsn[16] = 0x00U; rsn[17] = 0x0FU; rsn[18] = 0xACU; rsn[19] = akm_type;
+            brcm_put_le16(rsn + 20U, rsn_cap);
+            req_len += 22U;
+            if (add_bip) {
+                rsn[22] = 0x00U; rsn[23] = 0x00U; /* PMKID count = 0 */
+                rsn[24] = 0x00U; rsn[25] = 0x0FU; rsn[26] = 0xACU; rsn[27] = 0x06U; /* BIP-CMAC-128 */
+                req_len += 6U;
+            }
+        }
+        if (!brcm_wdi_append_tlv(out_buf, out_cap, &inner_pos,
+                                 BRCM_WDI_TLV_ASSOC_REQUEST_FRAME,
+                                 req_frame, (uint16_t)req_len)) {
+            return BRCM_ERR_NO_SPACE;
+        }
     }
 
-    /* 4. Minimal WDI_TLV_ASSOCIATION_RESPONSE_FRAME (0x002F): Cap(2)+Status(2)+AID(2) */
-    uint8_t resp_frame[6];
-    brcm_put_le16(resp_frame + 0U, eff_cap);
-    brcm_put_le16(resp_frame + 2U, (uint16_t)(status_code & 0xFFFFU));
-    brcm_put_le16(resp_frame + 4U, 0xC001U);
-    if (!brcm_wdi_append_tlv(out_buf, out_cap, &inner_pos,
-                             BRCM_WDI_TLV_ASSOC_RESPONSE_FRAME, resp_frame, sizeof(resp_frame))) {
+    /* 4. WDI_TLV_ASSOCIATION_RESPONSE_FRAME (0x002F): Cap(2)+Status(2)+AID(2)[+real AssocResp IEs] */
+    uint16_t resp_cap = (assoc_ies != NULL && assoc_ies->resp_cap != 0U) ? assoc_ies->resp_cap : eff_cap;
+    uint16_t resp_aid = (assoc_ies != NULL && assoc_ies->resp_aid != 0U) ? assoc_ies->resp_aid : 0xC001U;
+    size_t resp_body_len = 6U + real_resp_len;
+    size_t resp_tlv_need = BRCM_WDI_TLV_HDR_SIZE + resp_body_len;
+    if (resp_body_len > 0xFFFFU || resp_tlv_need > (out_cap - inner_pos)) {
         return BRCM_ERR_NO_SPACE;
     }
+    brcm_put_le16(out_buf + inner_pos, BRCM_WDI_TLV_ASSOC_RESPONSE_FRAME);
+    brcm_put_le16(out_buf + inner_pos + 2U, (uint16_t)resp_body_len);
+    uint8_t *resp_dst = out_buf + inner_pos + BRCM_WDI_TLV_HDR_SIZE;
+    brcm_put_le16(resp_dst + 0U, resp_cap);
+    brcm_put_le16(resp_dst + 2U, (uint16_t)(status_code & 0xFFFFU));
+    brcm_put_le16(resp_dst + 4U, resp_aid);
+    if (real_resp_ies != NULL && real_resp_len > 0U) {
+        brcm_memcpy(resp_dst + 6U, real_resp_ies, real_resp_len);
+    }
+    inner_pos += resp_tlv_need;
 
     /* 5. WDI_TLV_BEACON_PROBE_RESPONSE (0x0030): Timestamp(8)+Int(2)+Cap(2)+real AP Beacon IEs */
     size_t bcn_ie_len = (beacon_ies != NULL && beacon_ies_len > 0U && beacon_ies_len <= BRCM_BSS_MAX_IE_BYTES)
@@ -4084,6 +4334,42 @@ brcm_status_t brcm_wdi_build_assoc_result_ex(const uint8_t  bssid[6],
     brcm_put_le16(out_buf + 2U, (uint16_t)body_len);
     *out_len = inner_pos;
     return BRCM_OK;
+}
+
+brcm_status_t brcm_wdi_build_assoc_result_ex(const uint8_t  bssid[6],
+                                             const uint8_t *ssid,
+                                             uint8_t        ssid_len,
+                                             const uint8_t *beacon_ies,
+                                             size_t         beacon_ies_len,
+                                             uint16_t       beacon_period,
+                                             uint16_t       capability,
+                                             uint32_t       assoc_status,
+                                             uint32_t       status_code,
+                                             uint32_t       auth_algo,
+                                             uint32_t       cipher_algo,
+                                             uint32_t       band_id,
+                                             uint32_t       phy_type,
+                                             uint8_t       *out_buf,
+                                             size_t         out_cap,
+                                             size_t        *out_len)
+{
+    return brcm_wdi_build_assoc_result_with_ies(bssid,
+                                                ssid,
+                                                ssid_len,
+                                                beacon_ies,
+                                                beacon_ies_len,
+                                                beacon_period,
+                                                capability,
+                                                NULL,
+                                                assoc_status,
+                                                status_code,
+                                                auth_algo,
+                                                cipher_algo,
+                                                band_id,
+                                                phy_type,
+                                                out_buf,
+                                                out_cap,
+                                                out_len);
 }
 
 brcm_status_t brcm_wdi_build_assoc_result(const uint8_t  bssid[6],
@@ -4760,4 +5046,92 @@ brcm_status_t brcm_dot11_to_eth(const uint8_t *dot11_frame,
 
     *out_len = total_len;
     return BRCM_OK;
+}
+
+/* ==========================================================================
+ * EAPOL (0x888E) Key-Info Inspection & Pre-Association RX Deferral Queue
+ * ========================================================================== */
+
+bool brcm_eapol_parse_eth_key_info(const uint8_t *eth_frame,
+                                   size_t         eth_len,
+                                   uint16_t      *out_key_info)
+{
+    if (out_key_info != NULL) {
+        *out_key_info = 0U;
+    }
+    if (eth_frame == NULL || eth_len < BRCM_MSGBUF_ETH_HDR_LEN) {
+        return false;
+    }
+    if (brcm_get_be16(eth_frame + 12U) != BRCM_ETHERTYPE_EAPOL) {
+        return false;
+    }
+    /* Ethernet(14) + EAPOL hdr(4: ver, type, len[2]) + KeyDesc(1: type) + KeyInfo(2 BE) = 21B */
+    if (out_key_info != NULL && eth_len >= 21U && eth_frame[15U] == 0x03U) {
+        *out_key_info = brcm_get_be16(eth_frame + 19U);
+    }
+    return true;
+}
+
+void brcm_eapol_rx_queue_init(brcm_eapol_rx_queue_t *q)
+{
+    if (q == NULL) {
+        return;
+    }
+    brcm_memzero(q, sizeof(*q));
+}
+
+void brcm_eapol_rx_queue_clear(brcm_eapol_rx_queue_t *q)
+{
+    if (q == NULL) {
+        return;
+    }
+    q->head  = 0U;
+    q->tail  = 0U;
+    q->count = 0U;
+}
+
+bool brcm_eapol_rx_queue_push(brcm_eapol_rx_queue_t *q,
+                              const uint8_t         *eth_frame,
+                              size_t                 eth_len)
+{
+    if (q == NULL || eth_frame == NULL || eth_len < BRCM_MSGBUF_ETH_HDR_LEN ||
+        eth_len > BRCM_EAPOL_RX_MAX_FRAME) {
+        if (q != NULL) {
+            q->dropped_overflow++;
+        }
+        return false;
+    }
+    if (q->count >= BRCM_EAPOL_RX_QUEUE_SLOTS) {
+        q->dropped_overflow++;
+        return false;
+    }
+    brcm_eapol_rx_slot_t *slot = &q->slots[q->tail];
+    slot->len = (uint16_t)eth_len;
+    brcm_memcpy(slot->data, eth_frame, eth_len);
+    q->tail = (q->tail + 1U) % BRCM_EAPOL_RX_QUEUE_SLOTS;
+    q->count++;
+    q->buffered_total++;
+    return true;
+}
+
+bool brcm_eapol_rx_queue_pop(brcm_eapol_rx_queue_t *q,
+                             uint8_t               *out_buf,
+                             size_t                 out_cap,
+                             size_t                *out_len)
+{
+    if (out_len != NULL) {
+        *out_len = 0U;
+    }
+    if (q == NULL || out_buf == NULL || out_len == NULL || q->count == 0U) {
+        return false;
+    }
+    const brcm_eapol_rx_slot_t *slot = &q->slots[q->head];
+    if ((size_t)slot->len > out_cap) {
+        return false;
+    }
+    brcm_memcpy(out_buf, slot->data, slot->len);
+    *out_len = (size_t)slot->len;
+    q->head  = (q->head + 1U) % BRCM_EAPOL_RX_QUEUE_SLOTS;
+    q->count--;
+    return true;
 }

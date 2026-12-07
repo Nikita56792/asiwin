@@ -115,10 +115,10 @@ static const apple_soc_dvfs_profile_t g_soc_profiles[] = {
                   0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u }
             },
             {
-                /* Exact Mac14,2 T8112 live ADT voltage-states5-sram P1..P15 (P16=3408/P17=3504 boost). */
-                "PCPU", APPLE_CLUSTER_P0_BASE, 4u, true,  1u, 15u, 1u, 15u, 660u, 3324u, 15u,
+                /* Exact Mac14,2 T8112 live ADT voltage-states5-sram P1..P17 (P16=3408/P17=3492 boost). */
+                "PCPU", APPLE_CLUSTER_P0_BASE, 4u, true,  1u, 17u, 1u, 17u, 660u, 3492u, 17u,
                 { 660u, 924u, 1188u, 1452u, 1704u, 1968u, 2208u, 2400u, 2568u, 2724u,
-                  2868u, 2988u, 3096u, 3204u, 3324u, 0u, 0u, 0u, 0u, 0u }
+                  2868u, 2988u, 3096u, 3204u, 3324u, 3408u, 3492u, 0u, 0u, 0u }
             },
             { NULL, 0ULL, 0u, false, 0u, 0u, 0u, 0u, 0u, 0u, 0u, { 0u } },
             { NULL, 0ULL, 0u, false, 0u, 0u, 0u, 0u, 0u, 0u, 0u, { 0u } }
@@ -511,9 +511,10 @@ uint32_t apple_dvfs_pstate_to_freq_mhz(const apple_cluster_desc_t *desc, uint32_
     return desc->min_freq_mhz + ((pstate - desc->min_pstate) * fspan) / span;
 }
 
-apple_dvfs_status_t apple_dvfs_init(apple_dvfs_pep_t *pep,
-                                    apple_soc_id_t soc_id,
-                                    const apple_dvfs_mmio_ops_t *ops)
+static apple_dvfs_status_t dvfs_init_internal(apple_dvfs_pep_t *pep,
+                                              apple_soc_id_t soc_id,
+                                              const apple_dvfs_mmio_ops_t *ops,
+                                              bool passive_attach)
 {
     if (pep == NULL || ops == NULL || ops->read64 == NULL || ops->write64 == NULL) {
         return APPLE_DVFS_ERR_INVALID_ARG;
@@ -566,6 +567,19 @@ apple_dvfs_status_t apple_dvfs_init(apple_dvfs_pep_t *pep,
         bool apsc_running = ((init_val & apsc_dis_bit) == 0ULL) &&
                             ((init_val & APPLE_CLUSTER_PSTATE_FIXED_FREQ_PLL) != 0ULL) &&
                             (cur_ps >= cl->desc.min_pstate && cur_ps <= cl->desc.max_pstate);
+
+        if (passive_attach) {
+            /* Passive EL2 CPPC v3 coexistence: snapshot live hardware P-state without
+             * writing CLUSTER_PSTATE or any DVFS boot registers. */
+            cl->warm_attached = apsc_running;
+            cl->current_pstate = (cur_ps >= cl->desc.min_pstate && cur_ps <= cl->desc.max_pstate)
+                                     ? cur_ps
+                                     : cl->desc.default_pstate;
+            cl->target_pstate = cl->current_pstate;
+            cl->requested_perf_pct = apple_dvfs_pstate_to_perf_pct(&cl->desc, cl->current_pstate);
+            cl->effective_perf_pct = cl->requested_perf_pct;
+            continue;
+        }
 
         if (apsc_running) {
             cl->warm_attached = true;
@@ -625,6 +639,20 @@ apple_dvfs_status_t apple_dvfs_init(apple_dvfs_pep_t *pep,
 
     pep->initialized = true;
     return APPLE_DVFS_OK;
+}
+
+apple_dvfs_status_t apple_dvfs_init(apple_dvfs_pep_t *pep,
+                                    apple_soc_id_t soc_id,
+                                    const apple_dvfs_mmio_ops_t *ops)
+{
+    return dvfs_init_internal(pep, soc_id, ops, false);
+}
+
+apple_dvfs_status_t apple_dvfs_init_passive(apple_dvfs_pep_t *pep,
+                                            apple_soc_id_t soc_id,
+                                            const apple_dvfs_mmio_ops_t *ops)
+{
+    return dvfs_init_internal(pep, soc_id, ops, true);
 }
 
 apple_dvfs_status_t apple_dvfs_set_pstate_raw(apple_dvfs_pep_t *pep,
@@ -1100,12 +1128,63 @@ apple_dvfs_status_t apple_dvfs_set_global_thermal_ceiling(apple_dvfs_pep_t *pep,
     return first_err;
 }
 
-apple_dvfs_status_t apple_dvfs_apply_thermal_temp(apple_dvfs_pep_t *pep,
-                                                  int32_t temp_deci_c,
-                                                  bool sensor_failed)
+apple_dvfs_status_t apple_dvfs_clamp_thermal_ceiling(apple_dvfs_pep_t *pep,
+                                                     uint32_t ceiling_pct)
 {
     if (pep == NULL || !pep->initialized) {
         return APPLE_DVFS_ERR_NOT_INIT;
+    }
+    if (ceiling_pct > 100u) {
+        ceiling_pct = 100u;
+    }
+
+    pep->global_thermal_ceiling_pct = ceiling_pct;
+    if (ceiling_pct >= 100u) {
+        /* Unthrottled: do not read or write CLUSTER_PSTATE so EL2 CPPC v3 owns DVFS exclusively. */
+        return APPLE_DVFS_OK;
+    }
+
+    apple_dvfs_status_t first_err = APPLE_DVFS_OK;
+    for (uint32_t i = 0u; i < pep->profile.cluster_count; i++) {
+        apple_cluster_state_t *cl = &pep->clusters[i];
+        uint32_t eff_ceiling = cl->thermal_ceiling_pct;
+        if (ceiling_pct < eff_ceiling) {
+            eff_ceiling = ceiling_pct;
+        }
+        if (eff_ceiling >= 100u || cl->in_deep_idle) {
+            continue;
+        }
+
+        uint32_t cap_pstate = apple_dvfs_perf_pct_to_pstate(&cl->desc, eff_ceiling);
+        if (!cl->mmio_available) {
+            if (cl->current_pstate > cap_pstate) {
+                cl->current_pstate = cap_pstate;
+                cl->transition_count++;
+            }
+            continue;
+        }
+
+        uint64_t val = pep->ops.read64(pep->ops.ctx, i, APPLE_CLUSTER_PSTATE_OFF);
+        uint32_t hw_ps = dvfs_extract_pstate(val);
+        if (hw_ps >= cl->desc.min_pstate && hw_ps <= cl->desc.max_pstate) {
+            cl->current_pstate = hw_ps;
+        }
+        if (hw_ps > cap_pstate) {
+            apple_dvfs_status_t st = dvfs_program_pstate(pep, i, cap_pstate);
+            if (st != APPLE_DVFS_OK && first_err == APPLE_DVFS_OK) {
+                first_err = st;
+            }
+        }
+    }
+    return first_err;
+}
+
+uint32_t apple_dvfs_eval_thermal_temp(apple_dvfs_pep_t *pep,
+                                      int32_t temp_deci_c,
+                                      bool sensor_failed)
+{
+    if (pep == NULL || !pep->initialized) {
+        return 100u;
     }
 
     pep->last_temp_dc = temp_deci_c;
@@ -1115,7 +1194,8 @@ apple_dvfs_status_t apple_dvfs_apply_thermal_temp(apple_dvfs_pep_t *pep,
         uint32_t safe_pct = pep->profile.has_active_cooling
                                 ? 50u
                                 : APPLE_DVFS_FANLESS_SENSOR_LOSS_PCT;
-        return apple_dvfs_set_global_thermal_ceiling(pep, safe_pct);
+        pep->global_thermal_ceiling_pct = safe_pct;
+        return safe_pct;
     }
 
     /* Two-tier thermal guardrail with 5.0 C hysteresis:
@@ -1165,6 +1245,19 @@ apple_dvfs_status_t apple_dvfs_apply_thermal_temp(apple_dvfs_pep_t *pep,
         ceiling_pct = 100u;
     }
 
+    pep->global_thermal_ceiling_pct = ceiling_pct;
+    return ceiling_pct;
+}
+
+apple_dvfs_status_t apple_dvfs_apply_thermal_temp(apple_dvfs_pep_t *pep,
+                                                  int32_t temp_deci_c,
+                                                  bool sensor_failed)
+{
+    if (pep == NULL || !pep->initialized) {
+        return APPLE_DVFS_ERR_NOT_INIT;
+    }
+
+    uint32_t ceiling_pct = apple_dvfs_eval_thermal_temp(pep, temp_deci_c, sensor_failed);
     return apple_dvfs_set_global_thermal_ceiling(pep, ceiling_pct);
 }
 

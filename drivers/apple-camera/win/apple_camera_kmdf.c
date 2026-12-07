@@ -1,567 +1,536 @@
 /* SPDX-License-Identifier: BSD-2-Clause-Patent */
 /*
- * apple_camera_kmdf.c - Apple Silicon Camera ISP Windows 11 ARM64 KMDF Driver
+ * apple_camera_kmdf.c - Windows 11 ARM64 AVStream + KMDF 1.33 Apple ISP Camera Driver
  *
- * Bridges Windows 11 ARM64 KMDF 1.33 PnP/Power, MMIO, Interrupts, 64-bit DMA,
- * and KS-compatible Video Capture IOCTLs to the freestanding Apple ISP core.
+ * Exposes Apple Silicon FaceTime HD cameras (T8112 / Mac14,2 J413 IMX558 1080p,
+ * T8103, T6020/T6021, T8132, T6041) as native Windows 11 AVStream capture cameras
+ * (KSCATEGORY_VIDEO_CAMERA / KSCATEGORY_CAPTURE / KSCATEGORY_VIDEO) consumable by
+ * Windows 11 FrameServer (FrameServer.dll) and the Windows Camera app.
+ *
+ * Architecture:
+ *   - Uses the official Microsoft KMDF Miniport pattern
+ *     (WdfDriverInitNoDispatchOverride + KsInitializeDriver + WdfDriverMiniportUnload)
+ *     so AppleCamera.sys links WDF 1.33 cleanly while delegating all PnP, Filter,
+ *     Pin, and KS streaming IRPs to ks.sys.
+ *   - Wires KSDEVICE PnP Start/Stop/Remove + KSPIN Create/SetFormat/SetState/Process
+ *     directly to the real freestanding T8112 ASC7 CISP + Multi-DART-T8110 core
+ *     (core/apple_isp_cisp.c + core/apple_isp_core.c).
+ *   - Publishes complete live hardware & protocol diagnostics under the device's
+ *     Device Parameters registry key (CamInitStage, CamIspHwReady, CamIspFwVersion,
+ *     CamBarCount, CamHasMboxBar, CamDartMask, CamEl2FwInfoValid, CamIrqConnected,
+ *     CamIrqCount, CamIpcCmdSent, CamIpcCmdAck, CamFramesCaptured, CamLastError,
+ *     CamSensorModel).
+ *   - Strictly fail-closed: if the live platform is missing the CISP mbox BAR or
+ *     EL2 firmware segment map, the AVStream camera still enumerates cleanly for
+ *     diagnostics and returns STATUS_DEVICE_NOT_READY on KSSTATE_RUN with zero BSOD.
+ *
+ * Zero FPU usage, zero banned libc calls, WDK 10.0.28000 ARM64 /W4 /WX clean.
  */
 
-#include "apple_camera_kmdf.h"
+#include <ntddk.h>
+#ifndef APPCAM_COMPILE_CHECK_NO_WDF
+#include <wdf.h>
+#include <wdfminiport.h>
+#endif
+#include <windef.h>
+#include <ntstrsafe.h>
+#include <ks.h>
+#include <ksmedia.h>
 
-#ifdef ALLOC_PRAGMA
-#pragma alloc_text(INIT, DriverEntry)
-#pragma alloc_text(PAGE, AppCamEvtDriverDeviceAdd)
-#pragma alloc_text(PAGE, AppCamEvtDevicePrepareHardware)
-#pragma alloc_text(PAGE, AppCamEvtDeviceReleaseHardware)
+#if defined(_MSC_VER) && defined(_M_ARM64)
+#include <intrin.h>
 #endif
 
-static const GUID g_AppCamKsCategoryVideoCamera = APPCAM_GUID_KSCATEGORY_VIDEO_CAMERA_INIT;
-static const GUID g_AppCamKsCategoryCapture     = APPCAM_GUID_KSCATEGORY_CAPTURE_INIT;
-static const GUID g_AppCamDevIfVideoCapture     = APPCAM_GUID_DEVINTERFACE_VIDEO_CAPTURE_INIT;
-static const GUID g_AppCamControlGuid           = APPCAM_GUID_APPLE_CAMERA_INIT;
-
-/* DEVPKEY_DeviceInterface_FriendlyName {026E516E-B814-414B-83CD-856D6FEF4822}, 2 */
-static const DEVPROPKEY g_AppCamPkeyFriendlyName = {
-    { 0x026E516Eu, 0xB814u, 0x414Bu, { 0x83u, 0xCDu, 0x85u, 0x6Du, 0x6Fu, 0xEFu, 0x48u, 0x22u } },
-    2u
-};
+#include "apple_isp_core.h"
+#include "apple_isp_cisp.h"
+#include "apple_camera_kmdf.h"
 
 /* ==========================================================================
- * Small Kernel Helpers (No CRT Deprecations, Strict Bounds)
+ * Driver-Global Unload Hook (KMDF Miniport + AVStream Coexistence)
  * ========================================================================== */
 
-static NTSTATUS AppCamStatusToNt(apple_isp_status_t St)
+static PDRIVER_UNLOAD g_AppCamKsDriverUnload = NULL;
+
+/* ==========================================================================
+ * AVStream GUID Definitions (Pure C11 Safe — No C++ __uuidof Dependencies)
+ * ========================================================================== */
+
+static const GUID g_AppCamGuidKsNameFilter = {
+    STATIC_KSNAME_Filter
+};
+
+static const GUID g_AppCamGuidPinCategoryCapture = {
+    STATIC_PINNAME_VIDEO_CAPTURE
+};
+
+static const GUID g_AppCamGuidPinNameCapture = {
+    STATIC_PINNAME_VIDEO_CAPTURE
+};
+
+static const GUID g_AppCamGuidVideoInfoSpecifier = {
+    STATIC_KSDATAFORMAT_SPECIFIER_VIDEOINFO
+};
+
+static const GUID g_AppCamGuidSubtypeNv12 = {
+    0x3231564Eu, 0x0000u, 0x0010u,
+    { 0x80u, 0x00u, 0x00u, 0xAAu, 0x00u, 0x38u, 0x9Bu, 0x71u }
+};
+
+static const GUID g_AppCamGuidSubtypeYuy2 = {
+    0x32595559u, 0x0000u, 0x0010u,
+    { 0x80u, 0x00u, 0x00u, 0xAAu, 0x00u, 0x38u, 0x9Bu, 0x71u }
+};
+
+#define APPCAM_STATIC_SUBTYPE_NV12 \
+    0x3231564Eu, 0x0000u, 0x0010u, 0x80u, 0x00u, 0x00u, 0xAAu, 0x00u, 0x38u, 0x9Bu, 0x71u
+
+#define APPCAM_STATIC_SUBTYPE_YUY2 \
+    0x32595559u, 0x0000u, 0x0010u, 0x80u, 0x00u, 0x00u, 0xAAu, 0x00u, 0x38u, 0x9Bu, 0x71u
+
+/* ==========================================================================
+ * Device & Pin Context Structures
+ * ========================================================================== */
+
+typedef struct _APPCAM_BAR_ENTRY {
+    PHYSICAL_ADDRESS PhysBase;
+    ULONG            Length;
+    PVOID            Va;
+} APPCAM_BAR_ENTRY, *PAPPCAM_BAR_ENTRY;
+
+typedef struct _APPCAM_DMA_RECORD {
+    BOOLEAN InUse;
+    PVOID   RawVa;
+    PVOID   AlignedVa;
+    ULONG64 AlignedPa;
+    SIZE_T  RawSize;
+} APPCAM_DMA_RECORD, *PAPPCAM_DMA_RECORD;
+
+typedef struct _APPCAM_DEVICE_CONTEXT {
+    PKSDEVICE                       KsDevice;
+    PKSFILTERFACTORY                FilterFactory;
+    const apple_isp_soc_profile_t  *Profile;
+    apple_isp_soc_id_t              SocId;
+
+    /* Mapped ACPI _CRS MMIO BARs */
+    APPCAM_BAR_ENTRY                Bars[APPCAM_MAX_BARS];
+    ULONG                           BarCount;
+
+    /* Resolved hardware register bank base virtual addresses */
+    volatile UCHAR                 *BankVa[7];
+    ULONG                           BankLen[7];
+    BOOLEAN                         HasPmgr;
+    BOOLEAN                         HasMbox;
+    ULONG                           DartMask;
+
+    /* Hardware interrupt + DPC */
+    PKINTERRUPT                     InterruptObject;
+    KDPC                            IrqDpc;
+    BOOLEAN                         IrqConnected;
+    ULONG                           IrqVector;
+    KIRQL                           IrqIrql;
+    KAFFINITY                       IrqAffinity;
+    KINTERRUPT_MODE                 IrqMode;
+    BOOLEAN                         IrqShare;
+    BOOLEAN                         HasIrqResource;
+
+    /* Synchronization & active pin handle */
+    KSPIN_LOCK                      CispLock;
+    KSPIN_LOCK                      DmaListLock;
+    PKSPIN                          ActivePin;
+    BOOLEAN                         DpcServiceEnabled;
+    BOOLEAN                         HardwareStarted;
+
+    /* EL2 HVC boot-info & optional calibration setfile */
+    apple_isp_el2_cam_info_t        El2Info;
+    BOOLEAN                         El2InfoValid;
+    PUCHAR                          SetfileBuf;
+    ULONG                           SetfileSize;
+
+    /* Real T8112 ASC7 CISP + Multi-DART-T8110 Core */
+    apple_isp_cisp_t                Cisp;
+
+    /* 16 KiB-aligned contiguous DMA allocation tracker */
+    APPCAM_DMA_RECORD               DmaRecords[APPCAM_MAX_DMA_ALLOCS];
+} APPCAM_DEVICE_CONTEXT, *PAPPCAM_DEVICE_CONTEXT;
+
+typedef struct _APPCAM_PIN_CONTEXT {
+    PAPPCAM_DEVICE_CONTEXT DevCtx;
+    PKSPIN                 Pin;
+    ULONG                  Width;
+    ULONG                  Height;
+    ULONG                  FourCc;
+    ULONG                  FrameSize;
+    LONGLONG               AvgTimePerFrame;
+    ULONG64                FrameNumber;
+    ULONG64                DroppedFrames;
+    KSSTATE                CurrentState;
+    BOOLEAN                StreamActive;
+} APPCAM_PIN_CONTEXT, *PAPPCAM_PIN_CONTEXT;
+
+/* ==========================================================================
+ * Small Safe Helpers (Zero libc, Zero FPU)
+ * ========================================================================== */
+
+static BOOLEAN AppCamGuidsEqual(const GUID *a, const GUID *b)
 {
-    switch (St) {
-    case APPLE_ISP_OK:
-        return STATUS_SUCCESS;
-    case APPLE_ISP_EMPTY:
-        return STATUS_NO_MORE_ENTRIES;
-    case APPLE_ISP_ERR_ARG:
-        return STATUS_INVALID_PARAMETER;
-    case APPLE_ISP_ERR_UNSUPPORTED:
-        return STATUS_NOT_SUPPORTED;
-    case APPLE_ISP_ERR_NOMEM:
-        return STATUS_INSUFFICIENT_RESOURCES;
-    case APPLE_ISP_ERR_TIMEOUT:
-        return STATUS_IO_TIMEOUT;
-    case APPLE_ISP_ERR_PROTO:
-        return STATUS_DEVICE_PROTOCOL_ERROR;
-    case APPLE_ISP_ERR_STATE:
-        return STATUS_INVALID_DEVICE_STATE;
-    case APPLE_ISP_ERR_BOUNDS:
-        return STATUS_BUFFER_TOO_SMALL;
-    case APPLE_ISP_ERR_BUSY:
-        return STATUS_DEVICE_BUSY;
-    case APPLE_ISP_ERR_CRASHED:
-        return STATUS_DEVICE_HARDWARE_ERROR;
-    case APPLE_ISP_ERR_NO_HW:
-        return STATUS_DEVICE_DOES_NOT_EXIST;
-    default:
-        return STATUS_UNSUCCESSFUL;
-    }
+    return (RtlCompareMemory(a, b, sizeof(GUID)) == sizeof(GUID)) ? TRUE : FALSE;
 }
 
-static VOID AppCamCopyAscii(CHAR *Dst, SIZE_T DstCap, const char *Src)
+static VOID AppCamAsciiToWide(const char *src, WCHAR *dst, SIZE_T dstChars)
 {
     SIZE_T i = 0u;
-    if (Dst == NULL || DstCap == 0u) {
+    if (dst == NULL || dstChars == 0u) {
         return;
     }
-    if (Src != NULL) {
-        while ((i + 1u) < DstCap && Src[i] != '\0') {
-            Dst[i] = Src[i];
+    if (src != NULL) {
+        while (i + 1u < dstChars && src[i] != '\0') {
+            UCHAR ch = (UCHAR)src[i];
+            dst[i] = (ch >= 0x20u && ch < 0x7Fu) ? (WCHAR)ch : L'?';
             i++;
         }
     }
-    Dst[i] = '\0';
+    dst[i] = L'\0';
 }
 
-static WCHAR AppCamToUpperW(WCHAR Ch)
+static VOID AppCamRegWriteDword(HANDLE hKey, const WCHAR *name, ULONG value)
 {
-    if (Ch >= L'a' && Ch <= L'z') {
-        return (WCHAR)(Ch - (L'a' - L'A'));
-    }
-    return Ch;
+    UNICODE_STRING uName;
+    RtlInitUnicodeString(&uName, name);
+    (VOID)ZwSetValueKey(hKey, &uName, 0u, REG_DWORD, &value, sizeof(value));
 }
 
-static BOOLEAN AppCamWstrContainsAscii(const WCHAR *Hay, SIZE_T HayChars, const char *Needle)
+static VOID AppCamRegWriteString(HANDLE hKey, const WCHAR *name, const WCHAR *str)
 {
-    SIZE_T needle_len = 0u;
+    UNICODE_STRING uName;
+    SIZE_T len = 0u;
+    ULONG byteLen;
 
-    if (Hay == NULL || Needle == NULL || HayChars == 0u) {
-        return FALSE;
+    if (str == NULL) {
+        return;
     }
-    while (Needle[needle_len] != '\0') {
-        needle_len++;
+    while (len < 255u && str[len] != L'\0') {
+        len++;
     }
-    if (needle_len == 0u || needle_len > HayChars) {
-        return FALSE;
-    }
-
-    for (SIZE_T i = 0u; i + needle_len <= HayChars; ++i) {
-        SIZE_T j = 0u;
-        while (j < needle_len) {
-            WCHAR hw = AppCamToUpperW(Hay[i + j]);
-            WCHAR nw = AppCamToUpperW((WCHAR)(UCHAR)Needle[j]);
-            if (hw != nw) {
-                break;
-            }
-            j++;
-        }
-        if (j == needle_len) {
-            return TRUE;
-        }
-    }
-    return FALSE;
+    byteLen = (ULONG)((len + 1u) * sizeof(WCHAR));
+    RtlInitUnicodeString(&uName, name);
+    (VOID)ZwSetValueKey(hKey, &uName, 0u, REG_SZ, (PVOID)str, byteLen);
 }
 
-static SIZE_T AppCamAlignUpSize(SIZE_T Val, SIZE_T Align)
+static VOID AppCamPublishTelemetry(PAPPCAM_DEVICE_CONTEXT ctx)
 {
-    SIZE_T mask = Align - 1u;
-    if (Val > (~(SIZE_T)0) - mask) {
-        return 0u;
-    }
-    return (Val + mask) & ~mask;
-}
-
-static VOID AppCamSetInterfaceFriendlyName(WDFDEVICE Device,
-                                           const GUID *InterfaceGuid,
-                                           PCWSTR FriendlyName)
-{
-    WDF_OBJECT_ATTRIBUTES strAttrs;
-    WDFSTRING wdfStr = NULL;
-    UNICODE_STRING symLink;
-    WCHAR nameBuf[96];
-    SIZE_T chars = 0u;
+    HANDLE hKey = NULL;
     NTSTATUS status;
+    WCHAR stageW[64];
+    WCHAR sensorW[64];
+    WCHAR socW[64];
 
-    if (Device == NULL || InterfaceGuid == NULL || FriendlyName == NULL) {
-        return;
-    }
-    if (KeGetCurrentIrql() != PASSIVE_LEVEL) {
-        return;
-    }
-
-    while (chars + 1u < ARRAYSIZE(nameBuf) && FriendlyName[chars] != L'\0') {
-        nameBuf[chars] = FriendlyName[chars];
-        chars++;
-    }
-    nameBuf[chars] = L'\0';
-
-    WDF_OBJECT_ATTRIBUTES_INIT(&strAttrs);
-    strAttrs.ParentObject = Device;
-    status = WdfStringCreate(NULL, &strAttrs, &wdfStr);
-    if (!NT_SUCCESS(status)) {
+    if (ctx == NULL || ctx->KsDevice == NULL ||
+        ctx->KsDevice->PhysicalDeviceObject == NULL ||
+        KeGetCurrentIrql() != PASSIVE_LEVEL) {
         return;
     }
 
-    status = WdfDeviceRetrieveDeviceInterfaceString(Device, InterfaceGuid, NULL, wdfStr);
-    if (NT_SUCCESS(status)) {
-        WdfStringGetUnicodeString(wdfStr, &symLink);
-        (void)IoSetDeviceInterfacePropertyData(&symLink,
-                                               &g_AppCamPkeyFriendlyName,
-                                               LOCALE_NEUTRAL,
-                                               0u,
-                                               DEVPROP_TYPE_STRING,
-                                               (ULONG)((chars + 1u) * sizeof(WCHAR)),
-                                               nameBuf);
+    status = IoOpenDeviceRegistryKey(ctx->KsDevice->PhysicalDeviceObject,
+                                     PLUGPLAY_REGKEY_DEVICE,
+                                     KEY_SET_VALUE,
+                                     &hKey);
+    if (!NT_SUCCESS(status) || hKey == NULL) {
+        return;
     }
 
-    WdfObjectDelete(wdfStr);
-}
+    AppCamAsciiToWide(apple_isp_cisp_stage_name(ctx->Cisp.stage), stageW,
+                      sizeof(stageW) / sizeof(stageW[0]));
+    AppCamAsciiToWide(apple_isp_cisp_sensor_name(ctx->Cisp.sensor_version), sensorW,
+                      sizeof(sensorW) / sizeof(sensorW[0]));
+    AppCamAsciiToWide((ctx->Profile != NULL && ctx->Profile->soc_name != NULL)
+                          ? ctx->Profile->soc_name
+                          : "T8112",
+                      socW, sizeof(socW) / sizeof(socW[0]));
 
-static PCWSTR AppCamFriendlyNameForProfile(const apple_isp_soc_profile_t *Prof)
-{
-    if (Prof == NULL) {
-        return L"Apple Silicon FaceTime HD Camera";
-    }
-    switch (Prof->soc_id) {
-    case APPLE_ISP_SOC_T8103:
-        return L"Apple M1 FaceTime HD 720p Camera";
-    case APPLE_ISP_SOC_T8112:
-        return L"Apple M2 FaceTime HD 1080p Camera";
-    case APPLE_ISP_SOC_T6020:
-        return L"Apple M2 Pro FaceTime HD 1080p Camera";
-    case APPLE_ISP_SOC_T6021:
-        return L"Apple M2 Max FaceTime HD 1080p Camera";
-    case APPLE_ISP_SOC_T8132:
-        return L"Apple M4 12MP Center Stage Camera";
-    case APPLE_ISP_SOC_T6041:
-        return L"Apple M4 Max 12MP Center Stage Camera";
-    default:
-        return L"Apple Silicon FaceTime HD Camera";
-    }
-}
+    AppCamRegWriteString(hKey, APPCAM_REG_DRIVER_VERSION, APPCAM_DRIVER_VERSION_STR);
+    AppCamRegWriteString(hKey, APPCAM_REG_INIT_STAGE, stageW);
+    AppCamRegWriteDword(hKey, APPCAM_REG_INIT_STAGE_CODE, (ULONG)ctx->Cisp.stage);
+    AppCamRegWriteDword(hKey, APPCAM_REG_ISP_HW_READY,
+                        (ctx->Cisp.stage >= APPLE_ISP_STAGE_READY &&
+                         ctx->Cisp.stage <= APPLE_ISP_STAGE_STREAMING) ? 1u : 0u);
+    AppCamRegWriteDword(hKey, APPCAM_REG_ISP_FW_VERSION, ctx->Cisp.asc_version);
+    AppCamRegWriteDword(hKey, APPCAM_REG_BAR_COUNT, ctx->BarCount);
+    AppCamRegWriteDword(hKey, APPCAM_REG_HAS_MBOX_BAR, ctx->HasMbox ? 1u : 0u);
+    AppCamRegWriteDword(hKey, APPCAM_REG_DART_MASK, ctx->DartMask);
+    AppCamRegWriteDword(hKey, APPCAM_REG_EL2_INFO_VALID, ctx->El2InfoValid ? 1u : 0u);
+    AppCamRegWriteDword(hKey, APPCAM_REG_IRQ_CONNECTED, ctx->IrqConnected ? 1u : 0u);
+    AppCamRegWriteDword(hKey, APPCAM_REG_IRQ_COUNT, ctx->Cisp.irq_count);
+    AppCamRegWriteDword(hKey, APPCAM_REG_IPC_CMD_SENT, ctx->Cisp.ipc_cmd_sent);
+    AppCamRegWriteDword(hKey, APPCAM_REG_IPC_CMD_ACK, ctx->Cisp.ipc_cmd_ack);
+    AppCamRegWriteDword(hKey, APPCAM_REG_FRAMES_CAPTURED, ctx->Cisp.frames_captured);
+    AppCamRegWriteDword(hKey, APPCAM_REG_FRAMES_DROPPED, ctx->Cisp.frames_dropped);
+    AppCamRegWriteDword(hKey, APPCAM_REG_LAST_ERROR, (ULONG)(INT32)ctx->Cisp.last_error);
+    AppCamRegWriteString(hKey, APPCAM_REG_SENSOR_MODEL, sensorW);
+    AppCamRegWriteDword(hKey, APPCAM_REG_SENSOR_VERSION, ctx->Cisp.sensor_version);
+    AppCamRegWriteDword(hKey, APPCAM_REG_SETFILE_LOADED, ctx->Cisp.setfile_loaded ? 1u : 0u);
+    AppCamRegWriteString(hKey, APPCAM_REG_SOC_NAME, socW);
 
-static PCWSTR AppCamSetfilePathForSoc(apple_isp_soc_id_t SocId)
-{
-    switch (SocId) {
-    case APPLE_ISP_SOC_T8103:
-        return APPCAM_FW_DIR_PATH L"isp-setfile-j313.bin";
-    case APPLE_ISP_SOC_T8112:
-        return APPCAM_FW_DIR_PATH L"isp-setfile-j413.bin";
-    case APPLE_ISP_SOC_T6020:
-        return APPCAM_FW_DIR_PATH L"isp-setfile-j414.bin";
-    case APPLE_ISP_SOC_T6021:
-        return APPCAM_FW_DIR_PATH L"isp-setfile-j416.bin";
-    case APPLE_ISP_SOC_T8132:
-        return APPCAM_FW_DIR_PATH L"isp-setfile-j613.bin";
-    case APPLE_ISP_SOC_T6041:
-        return APPCAM_FW_DIR_PATH L"isp-setfile-j616.bin";
-    default:
-        return APPCAM_FW_DIR_PATH L"isp-setfile-generic.bin";
-    }
-}
-
-static BOOLEAN AppCamIsSlotInCaptureQueue(const apple_isp_frame_queue_t *Q, uint32_t SlotId)
-{
-    uint32_t count;
-
-    if (Q == NULL) {
-        return FALSE;
-    }
-    count = apple_isp_frame_queue_count(Q);
-    for (uint32_t i = 0u; i < count && i < APPLE_ISP_CAPTURE_QUEUE_SLOTS; ++i) {
-        uint32_t idx = (Q->cons_idx + i) & APPLE_ISP_CAPTURE_QUEUE_MASK;
-        if (Q->entries[idx].valid && Q->entries[idx].slot_id == SlotId) {
-            return TRUE;
-        }
-    }
-    return FALSE;
-}
-
-static VOID AppCamFillVideoFormat(const apple_isp_video_mode_t *Src, PAPPCAM_VIDEO_FORMAT Dst)
-{
-    RtlZeroMemory(Dst, sizeof(*Dst));
-    Dst->ModeIndex            = Src->mode_index;
-    Dst->Width                = Src->width;
-    Dst->Height               = Src->height;
-    Dst->Fps                  = Src->fps;
-    Dst->PixelFormat          = (UINT32)Src->format;
-    Dst->FourCC               = Src->fourcc;
-    Dst->BitsPerPixel         = Src->bits_per_pixel;
-    Dst->StrideBytes          = Src->stride_bytes;
-    Dst->FrameBytes           = Src->frame_bytes;
-    Dst->RequiresSwConvert    = Src->requires_sw_convert ? 1u : 0u;
-    Dst->AvgTimePerFrame100Ns = Src->avg_time_per_frame_100ns;
+    ZwClose(hKey);
 }
 
 /* ==========================================================================
- * MMIO Bank Dispatch (ISP / ASC / DART / AUX)
+ * Core MMIO & 16 KiB-Aligned DMA Callbacks
  * ========================================================================== */
 
-static PVOID AppCamResolveMmio(PAPPCAM_DEVICE_CONTEXT Ctx,
-                               uint32_t Bank,
-                               uint32_t Offset,
-                               SIZE_T AccessBytes)
+static uint32_t AppCamMmioRead32(void *vctx, uint32_t bank, uint32_t offset)
 {
-    ULONG idx = 0u;
-    APPCAM_MMIO_REGION *reg;
+    PAPPCAM_DEVICE_CONTEXT ctx = (PAPPCAM_DEVICE_CONTEXT)vctx;
+    if (ctx == NULL || bank >= 7u || ctx->BankVa[bank] == NULL ||
+        offset > ctx->BankLen[bank] || (ctx->BankLen[bank] - offset) < 4u) {
+        return 0xFFFFFFFFu;
+    }
+    return READ_REGISTER_ULONG((volatile ULONG *)(ctx->BankVa[bank] + offset));
+}
 
-    if (Ctx == NULL || Ctx->MmioCount == 0u) {
-        return NULL;
+static void AppCamMmioWrite32(void *vctx, uint32_t bank, uint32_t offset, uint32_t val)
+{
+    PAPPCAM_DEVICE_CONTEXT ctx = (PAPPCAM_DEVICE_CONTEXT)vctx;
+    if (ctx == NULL || bank >= 7u || ctx->BankVa[bank] == NULL ||
+        offset > ctx->BankLen[bank] || (ctx->BankLen[bank] - offset) < 4u) {
+        return;
     }
+    WRITE_REGISTER_ULONG((volatile ULONG *)(ctx->BankVa[bank] + offset), val);
+}
 
-    switch (Bank) {
-    case APPLE_ISP_BANK_ISP:
-        idx = Ctx->IspRegionIdx;
-        break;
-    case APPLE_ISP_BANK_ASC:
-        idx = Ctx->HasAscRegion ? Ctx->AscRegionIdx : Ctx->IspRegionIdx;
-        break;
-    case APPLE_ISP_BANK_DART:
-        if (!Ctx->HasDartRegion || !Ctx->DartHwOnline) {
-            return NULL;
-        }
-        idx = Ctx->DartRegionIdx;
-        break;
-    case APPLE_ISP_BANK_AUX:
-        if (!Ctx->HasAuxRegion) {
-            return NULL;
-        }
-        idx = Ctx->AuxRegionIdx;
-        break;
-    case APPLE_ISP_BANK_CISP_MBOX:
-        if (!Ctx->HasCispMboxRegion) {
-            return NULL;
-        }
-        idx = Ctx->CispMboxRegionIdx;
-        break;
-    default:
-        return NULL;
-    }
+static uint64_t AppCamMmioRead64(void *vctx, uint32_t bank, uint32_t offset)
+{
+    uint32_t lo = AppCamMmioRead32(vctx, bank, offset);
+    uint32_t hi = AppCamMmioRead32(vctx, bank, offset + 4u);
+    return (uint64_t)lo | ((uint64_t)hi << 32u);
+}
 
-    if (idx >= Ctx->MmioCount) {
-        return NULL;
+static void AppCamMmioWrite64(void *vctx, uint32_t bank, uint32_t offset, uint64_t val)
+{
+    AppCamMmioWrite32(vctx, bank, offset, (uint32_t)(val & 0xFFFFFFFFULL));
+    AppCamMmioWrite32(vctx, bank, offset + 4u, (uint32_t)(val >> 32u));
+}
+
+static void AppCamUdelay(void *vctx, uint32_t us)
+{
+    UNREFERENCED_PARAMETER(vctx);
+    if (us == 0u) {
+        return;
     }
-    reg = &Ctx->Mmio[idx];
-    if (reg->VirtBase == NULL) {
-        return NULL;
-    }
-    {
-        SIZE_T effective_off = (SIZE_T)Offset;
-        if (Bank == APPLE_ISP_BANK_CISP_MBOX) {
-            if (Ctx->CispMboxOffset > reg->Length ||
-                effective_off > (reg->Length - Ctx->CispMboxOffset)) {
-                return NULL;
-            }
-            effective_off += Ctx->CispMboxOffset;
-        }
-        if (effective_off > reg->Length || AccessBytes > (reg->Length - effective_off)) {
-            return NULL;
-        }
-        return (PUCHAR)reg->VirtBase + effective_off;
+    if (us >= 1000u && KeGetCurrentIrql() == PASSIVE_LEVEL) {
+        LARGE_INTEGER interval;
+        interval.QuadPart = -((LONGLONG)us * 10LL);
+        (VOID)KeDelayExecutionThread(KernelMode, FALSE, &interval);
+    } else {
+        ULONG chunk = (us > 50u) ? 50u : us;
+        KeStallExecutionProcessor(chunk);
     }
 }
 
-static uint32_t AppCamMmioRead32(void *Opaque, uint32_t Bank, uint32_t Offset)
+static uint32_t AppCamBarProbe32(void *vctx, uint32_t barIdx, uint32_t offset)
 {
-    PAPPCAM_DEVICE_CONTEXT ctx = (PAPPCAM_DEVICE_CONTEXT)Opaque;
-    PVOID va = AppCamResolveMmio(ctx, Bank, Offset, sizeof(ULONG));
-    if (va == NULL) {
-        return 0u;
+    PAPPCAM_DEVICE_CONTEXT ctx = (PAPPCAM_DEVICE_CONTEXT)vctx;
+    if (ctx == NULL || barIdx >= ctx->BarCount || ctx->Bars[barIdx].Va == NULL ||
+        offset > ctx->Bars[barIdx].Length || (ctx->Bars[barIdx].Length - offset) < 4u) {
+        return 0xFFFFFFFFu;
     }
-    return (uint32_t)READ_REGISTER_ULONG((volatile ULONG *)va);
+    return READ_REGISTER_ULONG((volatile ULONG *)(((volatile UCHAR *)ctx->Bars[barIdx].Va) + offset));
 }
 
-static void AppCamMmioWrite32(void *Opaque, uint32_t Bank, uint32_t Offset, uint32_t Val)
+static bool AppCamDmaAlloc(void *vctx, size_t size, void **virtOut, uint64_t *paOut)
 {
-    PAPPCAM_DEVICE_CONTEXT ctx = (PAPPCAM_DEVICE_CONTEXT)Opaque;
-    PVOID va = AppCamResolveMmio(ctx, Bank, Offset, sizeof(ULONG));
-    if (va != NULL) {
-        WRITE_REGISTER_ULONG((volatile ULONG *)va, (ULONG)Val);
+    PAPPCAM_DEVICE_CONTEXT ctx = (PAPPCAM_DEVICE_CONTEXT)vctx;
+    PHYSICAL_ADDRESS low;
+    PHYSICAL_ADDRESS high;
+    PHYSICAL_ADDRESS boundary;
+    SIZE_T rawSize;
+    PVOID rawVa;
+    ULONG64 rawPa;
+    ULONG64 alignedPa;
+    SIZE_T delta;
+    PVOID alignedVa;
+    KIRQL oldIrql;
+    ULONG slot = APPCAM_MAX_DMA_ALLOCS;
+
+    if (ctx == NULL || virtOut == NULL || paOut == NULL || size == 0u) {
+        return false;
+    }
+    if (size > (64u * 1024u * 1024u)) {
+        return false;
+    }
+
+    /* Over-allocate by 16 KiB so we always obtain a 16 KiB physically aligned slice */
+    rawSize = ((size + (APPLE_ISP_PAGE_SIZE - 1u)) & ~((SIZE_T)APPLE_ISP_PAGE_SIZE - 1u)) +
+              APPLE_ISP_PAGE_SIZE;
+
+    low.QuadPart      = 0LL;
+    high.QuadPart     = 0x00000FFFFFFFFFFFLL; /* 44-bit DART2 hardware OAS */
+    boundary.QuadPart = 0LL;
+
+    rawVa = MmAllocateContiguousMemorySpecifyCache(rawSize, low, high, boundary, MmCached);
+    if (rawVa == NULL) {
+        return false;
+    }
+    RtlZeroMemory(rawVa, rawSize);
+
+    rawPa     = (ULONG64)MmGetPhysicalAddress(rawVa).QuadPart;
+    alignedPa = (rawPa + (ULONG64)(APPLE_ISP_PAGE_SIZE - 1u)) &
+                ~((ULONG64)APPLE_ISP_PAGE_SIZE - 1u);
+    delta     = (SIZE_T)(alignedPa - rawPa);
+    alignedVa = (PVOID)(((PUCHAR)rawVa) + delta);
+
+    KeAcquireSpinLock(&ctx->DmaListLock, &oldIrql);
+    for (ULONG i = 0u; i < APPCAM_MAX_DMA_ALLOCS; ++i) {
+        if (!ctx->DmaRecords[i].InUse) {
+            slot = i;
+            ctx->DmaRecords[i].InUse     = TRUE;
+            ctx->DmaRecords[i].RawVa     = rawVa;
+            ctx->DmaRecords[i].AlignedVa = alignedVa;
+            ctx->DmaRecords[i].AlignedPa = alignedPa;
+            ctx->DmaRecords[i].RawSize   = rawSize;
+            break;
+        }
+    }
+    KeReleaseSpinLock(&ctx->DmaListLock, oldIrql);
+
+    if (slot == APPCAM_MAX_DMA_ALLOCS) {
+        MmFreeContiguousMemorySpecifyCache(rawVa, rawSize, MmCached);
+        return false;
+    }
+
+    *virtOut = alignedVa;
+    *paOut   = alignedPa;
+    return true;
+}
+
+static void AppCamDmaFree(void *vctx, void *virt, uint64_t pa, size_t size)
+{
+    PAPPCAM_DEVICE_CONTEXT ctx = (PAPPCAM_DEVICE_CONTEXT)vctx;
+    PVOID rawVa = NULL;
+    SIZE_T rawSize = 0u;
+    KIRQL oldIrql;
+
+    UNREFERENCED_PARAMETER(pa);
+    UNREFERENCED_PARAMETER(size);
+
+    if (ctx == NULL || virt == NULL) {
+        return;
+    }
+
+    KeAcquireSpinLock(&ctx->DmaListLock, &oldIrql);
+    for (ULONG i = 0u; i < APPCAM_MAX_DMA_ALLOCS; ++i) {
+        if (ctx->DmaRecords[i].InUse && ctx->DmaRecords[i].AlignedVa == virt) {
+            rawVa   = ctx->DmaRecords[i].RawVa;
+            rawSize = ctx->DmaRecords[i].RawSize;
+            ctx->DmaRecords[i].InUse     = FALSE;
+            ctx->DmaRecords[i].RawVa     = NULL;
+            ctx->DmaRecords[i].AlignedVa = NULL;
+            ctx->DmaRecords[i].AlignedPa = 0ULL;
+            ctx->DmaRecords[i].RawSize   = 0u;
+            break;
+        }
+    }
+    KeReleaseSpinLock(&ctx->DmaListLock, oldIrql);
+
+    if (rawVa != NULL) {
+        MmFreeContiguousMemorySpecifyCache(rawVa, rawSize, MmCached);
     }
 }
 
-static uint64_t AppCamMmioRead64(void *Opaque, uint32_t Bank, uint32_t Offset)
+static void AppCamBarrier(void *vctx)
 {
-    PAPPCAM_DEVICE_CONTEXT ctx = (PAPPCAM_DEVICE_CONTEXT)Opaque;
-    PVOID va = AppCamResolveMmio(ctx, Bank, Offset, sizeof(ULONG64));
-    if (va == NULL) {
+    UNREFERENCED_PARAMETER(vctx);
+    KeMemoryBarrier();
+}
+
+static uint64_t AppCamTimeUs(void *vctx)
+{
+    LARGE_INTEGER freq;
+    LARGE_INTEGER cnt;
+
+    UNREFERENCED_PARAMETER(vctx);
+    cnt = KeQueryPerformanceCounter(&freq);
+    if (freq.QuadPart <= 0LL) {
         return 0ULL;
     }
-    return (uint64_t)READ_REGISTER_ULONG64((volatile ULONG64 *)va);
-}
-
-static void AppCamMmioWrite64(void *Opaque, uint32_t Bank, uint32_t Offset, uint64_t Val)
-{
-    PAPPCAM_DEVICE_CONTEXT ctx = (PAPPCAM_DEVICE_CONTEXT)Opaque;
-    PVOID va = AppCamResolveMmio(ctx, Bank, Offset, sizeof(ULONG64));
-    if (va != NULL) {
-        WRITE_REGISTER_ULONG64((volatile ULONG64 *)va, (ULONG64)Val);
-    }
-}
-
-static void AppCamMmioUdelay(void *Opaque, uint32_t Us)
-{
-    UNREFERENCED_PARAMETER(Opaque);
-    if (Us > 0u) {
-        ULONG clamped = (Us > 1000u) ? 1000u : (ULONG)Us;
-        KeStallExecutionProcessor(clamped);
-    }
+    return ((uint64_t)cnt.QuadPart * 1000000ULL) / (uint64_t)freq.QuadPart;
 }
 
 /* ==========================================================================
- * 64-bit WDF Common Buffer DMA Helpers
+ * EL2 HVC Camera Info Query & Optional Calibration Setfile Loader
  * ========================================================================== */
 
-static NTSTATUS AppCamAllocDmaBuffer(PAPPCAM_DEVICE_CONTEXT Ctx,
-                                     SIZE_T Length,
-                                     PAPPCAM_DMA_ALLOC Out)
+static BOOLEAN AppCamQueryEl2Info(apple_isp_el2_cam_info_t *outInfo)
 {
-    WDF_COMMON_BUFFER_CONFIG cb_cfg;
-    NTSTATUS status;
-    SIZE_T aligned_len;
+    PVOID pageBuf;
+    PHYSICAL_ADDRESS phys;
+    BOOLEAN ok = FALSE;
 
-    if (Ctx == NULL || Ctx->DmaEnabler == NULL || Out == NULL || Length == 0u) {
-        return STATUS_INVALID_PARAMETER;
+    if (outInfo == NULL) {
+        return FALSE;
     }
+    RtlZeroMemory(outInfo, sizeof(*outInfo));
 
-    aligned_len = AppCamAlignUpSize(Length, APPLE_ISP_PAGE_SIZE);
-    if (aligned_len == 0u) {
-        return STATUS_INTEGER_OVERFLOW;
+    pageBuf = ExAllocatePool2(POOL_FLAG_NON_PAGED, PAGE_SIZE, APPCAM_POOL_TAG);
+    if (pageBuf == NULL) {
+        return FALSE;
     }
+    RtlZeroMemory(pageBuf, PAGE_SIZE);
+    phys = MmGetPhysicalAddress(pageBuf);
 
-    RtlZeroMemory(Out, sizeof(*Out));
-
+    KeMemoryBarrier();
+#if defined(_MSC_VER) && defined(_M_ARM64)
     /*
-     * In KMDF, a WDFCOMMONBUFFER is automatically parented to its WDFDMAENABLER;
-     * assigning attrs.ParentObject returns STATUS_WDF_PARENT_ASSIGNMENT_NOT_ALLOWED
-     * (0xC020020F). Pass WDF_NO_OBJECT_ATTRIBUTES so ParentObject stays NULL.
+     * Invoke EL2 HV_WIN_HVC_CAM_INFO (0xC6000036):
+     *   X0 = 0xC6000036
+     *   X1 = guest PA of zeroed apple_isp_el2_cam_info_t
+     *   X2 = sizeof(apple_isp_el2_cam_info_t) (0x70)
+     * NOTE: MSVC ARM64 __hvc() reads its return value from X8 (Hyper-V ABI),
+     * not X0. Therefore we validate the struct written to guest RAM ("CAM1")
+     * rather than relying on the intrinsic return value.
      */
-    WDF_COMMON_BUFFER_CONFIG_INIT(&cb_cfg, APPLE_ISP_PAGE_SIZE - 1u);
-    status = WdfCommonBufferCreateWithConfig(Ctx->DmaEnabler,
-                                             aligned_len,
-                                             &cb_cfg,
-                                             WDF_NO_OBJECT_ATTRIBUTES,
-                                             &Out->CommonBuffer);
-    if (NT_SUCCESS(status)) {
-        Out->VirtAddr = WdfCommonBufferGetAlignedVirtualAddress(Out->CommonBuffer);
-        Out->PhysAddr = WdfCommonBufferGetAlignedLogicalAddress(Out->CommonBuffer);
-        Out->Length   = aligned_len;
+    (VOID)__hvc(0u,
+                APPLE_ISP_EL2_HVC_CAM_INFO,
+                (ULONG64)phys.QuadPart,
+                (ULONG64)sizeof(apple_isp_el2_cam_info_t));
+#else
+    UNREFERENCED_PARAMETER(phys);
+#endif
+    KeMemoryBarrier();
 
-        if (Out->VirtAddr != NULL &&
-            Out->PhysAddr.QuadPart != 0LL &&
-            (((ULONGLONG)Out->PhysAddr.QuadPart & APPLE_ISP_PAGE_MASK) == 0ULL)) {
-            RtlZeroMemory(Out->VirtAddr, aligned_len);
-            return STATUS_SUCCESS;
-        }
+    RtlCopyMemory(outInfo, pageBuf, sizeof(*outInfo));
+    ok = apple_isp_el2_cam_info_valid(outInfo) ? TRUE : FALSE;
 
-        WdfObjectDelete(Out->CommonBuffer);
-        RtlZeroMemory(Out, sizeof(*Out));
-    }
-
-    /*
-     * Fallback for 4 KiB-page Windows ARM64 HAL paths where 16 KiB common-buffer
-     * config fails or returns 4 KiB alignment: over-allocate by 16 KiB with PAGE_SIZE
-     * alignment and manually advance (VA, PA) to the next 16 KiB DART page boundary.
-     */
-    if (aligned_len > (~(SIZE_T)0) - APPLE_ISP_PAGE_SIZE) {
-        return STATUS_INTEGER_OVERFLOW;
-    }
-
-    WDF_COMMON_BUFFER_CONFIG_INIT(&cb_cfg, PAGE_SIZE - 1u);
-    status = WdfCommonBufferCreateWithConfig(Ctx->DmaEnabler,
-                                             aligned_len + APPLE_ISP_PAGE_SIZE,
-                                             &cb_cfg,
-                                             WDF_NO_OBJECT_ATTRIBUTES,
-                                             &Out->CommonBuffer);
-    if (!NT_SUCCESS(status)) {
-        RtlZeroMemory(Out, sizeof(*Out));
-        return status;
-    }
-
-    {
-        PUCHAR raw_va = (PUCHAR)WdfCommonBufferGetAlignedVirtualAddress(Out->CommonBuffer);
-        PHYSICAL_ADDRESS raw_pa = WdfCommonBufferGetAlignedLogicalAddress(Out->CommonBuffer);
-        ULONGLONG raw_pa_u64;
-        ULONGLONG align_delta;
-
-        if (raw_va == NULL || raw_pa.QuadPart == 0LL) {
-            WdfObjectDelete(Out->CommonBuffer);
-            RtlZeroMemory(Out, sizeof(*Out));
-            return STATUS_INSUFFICIENT_RESOURCES;
-        }
-
-        raw_pa_u64  = (ULONGLONG)raw_pa.QuadPart;
-        align_delta = ((ULONGLONG)APPLE_ISP_PAGE_SIZE - (raw_pa_u64 & APPLE_ISP_PAGE_MASK)) &
-                      APPLE_ISP_PAGE_MASK;
-
-        Out->VirtAddr          = raw_va + (SIZE_T)align_delta;
-        Out->PhysAddr.QuadPart = (LONGLONG)(raw_pa_u64 + align_delta);
-        Out->Length            = aligned_len;
-
-        if (((ULONGLONG)Out->PhysAddr.QuadPart & APPLE_ISP_PAGE_MASK) != 0ULL) {
-            WdfObjectDelete(Out->CommonBuffer);
-            RtlZeroMemory(Out, sizeof(*Out));
-            return STATUS_DATATYPE_MISALIGNMENT;
-        }
-    }
-
-    RtlZeroMemory(Out->VirtAddr, aligned_len);
-    return STATUS_SUCCESS;
+    ExFreePoolWithTag(pageBuf, APPCAM_POOL_TAG);
+    return ok;
 }
 
-static VOID AppCamFreeDmaBuffer(PAPPCAM_DMA_ALLOC Alloc)
+static VOID AppCamTryLoadSetfile(PAPPCAM_DEVICE_CONTEXT ctx)
 {
-    if (Alloc != NULL && Alloc->CommonBuffer != NULL) {
-        WdfObjectDelete(Alloc->CommonBuffer);
-        RtlZeroMemory(Alloc, sizeof(*Alloc));
-    }
-}
+    static const WCHAR *const kPaths[2] = {
+        L"\\SystemRoot\\System32\\drivers\\isp_1921_01XX.dat",
+        L"\\SystemRoot\\System32\\drivers\\AppleCamera\\isp_1921_01XX.dat"
+    };
 
-static void *AppCamRtkitAllocDma(void *Opaque, uint64_t Size, uint64_t *PaOut)
-{
-    PAPPCAM_DEVICE_CONTEXT ctx = (PAPPCAM_DEVICE_CONTEXT)Opaque;
-    NTSTATUS status;
-    PAPPCAM_DMA_ALLOC slot = NULL;
-    ULONG slotIdx = APPCAM_MAX_RTKIT_DMA_BUFS;
-
-    if (ctx == NULL || PaOut == NULL || Size == 0ULL || Size > (uint64_t)APPCAM_MAX_DMA_TRANSFER) {
-        return NULL;
-    }
-
-    for (ULONG i = 0u; i < APPCAM_MAX_RTKIT_DMA_BUFS; ++i) {
-        if (ctx->RtkitBufs[i].CommonBuffer == NULL) {
-            slot = &ctx->RtkitBufs[i];
-            slotIdx = i;
-            break;
-        }
-    }
-    if (slot == NULL) {
-        return NULL;
-    }
-
-    status = AppCamAllocDmaBuffer(ctx, (SIZE_T)Size, slot);
-    if (!NT_SUCCESS(status)) {
-        return NULL;
-    }
-
-    if ((slotIdx + 1u) > ctx->RtkitBufCount) {
-        ctx->RtkitBufCount = slotIdx + 1u;
-    }
-    *PaOut = (uint64_t)slot->PhysAddr.QuadPart;
-    return slot->VirtAddr;
-}
-
-static void AppCamRtkitFreeDma(void *Opaque, void *Va, uint64_t Pa, uint64_t Size)
-{
-    PAPPCAM_DEVICE_CONTEXT ctx = (PAPPCAM_DEVICE_CONTEXT)Opaque;
-    UNREFERENCED_PARAMETER(Pa);
-    UNREFERENCED_PARAMETER(Size);
-
-    if (ctx == NULL || Va == NULL) {
+    if (ctx == NULL || KeGetCurrentIrql() != PASSIVE_LEVEL) {
         return;
     }
-    for (ULONG i = 0u; i < APPCAM_MAX_RTKIT_DMA_BUFS; ++i) {
-        if (ctx->RtkitBufs[i].VirtAddr == Va) {
-            AppCamFreeDmaBuffer(&ctx->RtkitBufs[i]);
-            break;
-        }
-    }
-}
 
-/* ==========================================================================
- * ISP Firmware & Per-Sensor Calibration Loader (ZwCreateFile / ZwReadFile)
- * Non-fatal: missing or corrupt blobs NEVER bugcheck and record diagnostics.
- * ========================================================================== */
+    for (ULONG i = 0u; i < 2u; ++i) {
+        UNICODE_STRING uPath;
+        OBJECT_ATTRIBUTES oa;
+        IO_STATUS_BLOCK iosb;
+        HANDLE hFile = NULL;
+        FILE_STANDARD_INFORMATION fsi;
+        NTSTATUS st;
+        ULONG sz;
+        PUCHAR buf;
 
-static NTSTATUS AppCamReadFirmwareFile(PCWSTR Path,
-                                       SIZE_T MaxBytes,
-                                       PUCHAR *OutBuf,
-                                       SIZE_T *OutLen)
-{
-    UNICODE_STRING filePath;
-    OBJECT_ATTRIBUTES objAttr;
-    IO_STATUS_BLOCK iosb;
-    HANDLE fileHandle = NULL;
-    FILE_STANDARD_INFORMATION fileInfo;
-    NTSTATUS status;
-    SIZE_T byteLen;
-    PUCHAR buf;
-    SIZE_T totalRead = 0u;
-
-    *OutBuf = NULL;
-    *OutLen = 0u;
-
-    if (KeGetCurrentIrql() != PASSIVE_LEVEL) {
-        return STATUS_INVALID_LEVEL;
-    }
-    if (Path == NULL || MaxBytes == 0u) {
-        return STATUS_INVALID_PARAMETER;
-    }
-
-    RtlInitUnicodeString(&filePath, Path);
-    InitializeObjectAttributes(&objAttr,
-                               &filePath,
-                               OBJ_CASE_INSENSITIVE | OBJ_KERNEL_HANDLE,
-                               NULL,
-                               NULL);
-
-    status = ZwCreateFile(&fileHandle,
+        RtlInitUnicodeString(&uPath, kPaths[i]);
+        InitializeObjectAttributes(&oa, &uPath, OBJ_CASE_INSENSITIVE | OBJ_KERNEL_HANDLE,
+                                   NULL, NULL);
+        st = ZwCreateFile(&hFile,
                           GENERIC_READ | SYNCHRONIZE,
-                          &objAttr,
+                          &oa,
                           &iosb,
                           NULL,
                           FILE_ATTRIBUTE_NORMAL,
@@ -570,1412 +539,1277 @@ static NTSTATUS AppCamReadFirmwareFile(PCWSTR Path,
                           FILE_SYNCHRONOUS_IO_NONALERT | FILE_NON_DIRECTORY_FILE,
                           NULL,
                           0u);
-    if (!NT_SUCCESS(status)) {
-        return status;
-    }
-
-    status = ZwQueryInformationFile(fileHandle,
-                                    &iosb,
-                                    &fileInfo,
-                                    (ULONG)sizeof(fileInfo),
-                                    FileStandardInformation);
-    if (!NT_SUCCESS(status) || fileInfo.EndOfFile.QuadPart <= 0 ||
-        (ULONGLONG)fileInfo.EndOfFile.QuadPart > (ULONGLONG)MaxBytes) {
-        (void)ZwClose(fileHandle);
-        return NT_SUCCESS(status) ? STATUS_FILE_TOO_LARGE : status;
-    }
-
-    byteLen = (SIZE_T)fileInfo.EndOfFile.QuadPart;
-    buf = (PUCHAR)ExAllocatePool2(POOL_FLAG_NON_PAGED, byteLen, APPCAM_POOL_TAG);
-    if (buf == NULL) {
-        (void)ZwClose(fileHandle);
-        return STATUS_INSUFFICIENT_RESOURCES;
-    }
-
-    while (totalRead < byteLen) {
-        LARGE_INTEGER offset;
-        SIZE_T remain = byteLen - totalRead;
-        ULONG chunk = (remain > 0x00100000u) ? 0x00100000u : (ULONG)remain;
-
-        offset.QuadPart = (LONGLONG)totalRead;
-        status = ZwReadFile(fileHandle,
-                            NULL,
-                            NULL,
-                            NULL,
-                            &iosb,
-                            buf + totalRead,
-                            chunk,
-                            &offset,
-                            NULL);
-        if (!NT_SUCCESS(status)) {
-            if (status == STATUS_END_OF_FILE && totalRead > 0u) {
-                status = STATUS_SUCCESS;
-                break;
-            }
-            ExFreePoolWithTag(buf, APPCAM_POOL_TAG);
-            (void)ZwClose(fileHandle);
-            return status;
+        if (!NT_SUCCESS(st) || hFile == NULL) {
+            continue;
         }
-        if (iosb.Information == 0u) {
-            break;
+
+        RtlZeroMemory(&fsi, sizeof(fsi));
+        st = ZwQueryInformationFile(hFile, &iosb, &fsi, sizeof(fsi), FileStandardInformation);
+        if (!NT_SUCCESS(st) ||
+            fsi.EndOfFile.QuadPart < 16LL ||
+            fsi.EndOfFile.QuadPart > (LONGLONG)ISP_CISP_DATA_SURF_SIZE) {
+            ZwClose(hFile);
+            continue;
         }
-        totalRead += iosb.Information;
-    }
 
-    (void)ZwClose(fileHandle);
+        sz  = (ULONG)fsi.EndOfFile.QuadPart;
+        buf = (PUCHAR)ExAllocatePool2(POOL_FLAG_NON_PAGED, sz, APPCAM_POOL_TAG);
+        if (buf == NULL) {
+            ZwClose(hFile);
+            continue;
+        }
 
-    if (totalRead == 0u) {
+        st = ZwReadFile(hFile, NULL, NULL, NULL, &iosb, buf, sz, NULL, NULL);
+        ZwClose(hFile);
+        if (NT_SUCCESS(st) && iosb.Information == sz) {
+            ctx->SetfileBuf  = buf;
+            ctx->SetfileSize = sz;
+            return;
+        }
         ExFreePoolWithTag(buf, APPCAM_POOL_TAG);
-        return STATUS_END_OF_FILE;
+    }
+}
+
+/* ==========================================================================
+ * Interrupt Service Routine (DIRQL) & DPC (DISPATCH_LEVEL)
+ * ========================================================================== */
+
+static BOOLEAN AppCamIsr(_In_ PKINTERRUPT Interrupt, _In_ PVOID ServiceContext)
+{
+    PAPPCAM_DEVICE_CONTEXT ctx = (PAPPCAM_DEVICE_CONTEXT)ServiceContext;
+    UNREFERENCED_PARAMETER(Interrupt);
+
+    if (ctx == NULL || !ctx->HasMbox) {
+        return FALSE;
+    }
+    if (apple_isp_cisp_isr(&ctx->Cisp)) {
+        (VOID)KeInsertQueueDpc(&ctx->IrqDpc, NULL, NULL);
+        return TRUE;
+    }
+    return FALSE;
+}
+
+static VOID AppCamIrqDpc(_In_ PKDPC Dpc,
+                         _In_opt_ PVOID DeferredContext,
+                         _In_opt_ PVOID SystemArgument1,
+                         _In_opt_ PVOID SystemArgument2)
+{
+    PAPPCAM_DEVICE_CONTEXT ctx = (PAPPCAM_DEVICE_CONTEXT)DeferredContext;
+    PKSPIN activePin = NULL;
+    KIRQL oldIrql;
+
+    UNREFERENCED_PARAMETER(Dpc);
+    UNREFERENCED_PARAMETER(SystemArgument1);
+    UNREFERENCED_PARAMETER(SystemArgument2);
+
+    if (ctx == NULL) {
+        return;
     }
 
-    *OutBuf = buf;
-    *OutLen = totalRead;
+    KeAcquireSpinLock(&ctx->CispLock, &oldIrql);
+    if (ctx->DpcServiceEnabled && ctx->Cisp.fw_booted) {
+        (VOID)apple_isp_cisp_service_t2h(&ctx->Cisp);
+        activePin = ctx->ActivePin;
+    }
+    KeReleaseSpinLock(&ctx->CispLock, oldIrql);
+
+    if (activePin != NULL) {
+        KsPinAttemptProcessing(activePin, TRUE);
+    }
+}
+
+/* ==========================================================================
+ * ACPI _CRS Resource Mapping & Cleanup
+ * ========================================================================== */
+
+static VOID AppCamUnmapResources(PAPPCAM_DEVICE_CONTEXT ctx)
+{
+    KIRQL oldIrql;
+
+    if (ctx == NULL) {
+        return;
+    }
+
+    KeAcquireSpinLock(&ctx->CispLock, &oldIrql);
+    ctx->DpcServiceEnabled = FALSE;
+    ctx->ActivePin         = NULL;
+    KeReleaseSpinLock(&ctx->CispLock, oldIrql);
+
+    if (ctx->IrqConnected && ctx->InterruptObject != NULL) {
+        IO_DISCONNECT_INTERRUPT_PARAMETERS disc;
+        RtlZeroMemory(&disc, sizeof(disc));
+        disc.Version = CONNECT_FULLY_SPECIFIED;
+        disc.ConnectionContext.InterruptObject = ctx->InterruptObject;
+        IoDisconnectInterruptEx(&disc);
+        ctx->InterruptObject = NULL;
+        ctx->IrqConnected    = FALSE;
+    }
+
+    (VOID)KeFlushQueuedDpcs();
+
+    apple_isp_cisp_destroy(&ctx->Cisp);
+
+    if (ctx->SetfileBuf != NULL) {
+        ExFreePoolWithTag(ctx->SetfileBuf, APPCAM_POOL_TAG);
+        ctx->SetfileBuf  = NULL;
+        ctx->SetfileSize = 0u;
+    }
+
+    for (ULONG i = 0u; i < APPCAM_MAX_BARS; ++i) {
+        if (ctx->Bars[i].Va != NULL) {
+            MmUnmapIoSpace(ctx->Bars[i].Va, ctx->Bars[i].Length);
+            ctx->Bars[i].Va     = NULL;
+            ctx->Bars[i].Length = 0u;
+        }
+    }
+    ctx->BarCount = 0u;
+    for (ULONG b = 0u; b < ARRAYSIZE(ctx->BankVa); ++b) {
+        ctx->BankVa[b] = NULL;
+    }
+    RtlZeroMemory(ctx->BankLen, sizeof(ctx->BankLen));
+    ctx->HasPmgr  = FALSE;
+    ctx->HasMbox  = FALSE;
+    ctx->DartMask = 0u;
+}
+
+static VOID AppCamClassifyBars(PAPPCAM_DEVICE_CONTEXT ctx)
+{
+    apple_isp_mmio_desc_t descs[APPCAM_MAX_BARS];
+    uint32_t dartIdx = 0u;
+    uint64_t ispBase = 0ULL;
+    uint64_t dart0Base = 0ULL;
+    uint32_t dart0Size = 0u;
+
+    RtlZeroMemory(descs, sizeof(descs));
+    for (ULONG b = 0u; b < ARRAYSIZE(ctx->BankVa); ++b) {
+        ctx->BankVa[b] = NULL;
+    }
+    RtlZeroMemory(ctx->BankLen, sizeof(ctx->BankLen));
+    ctx->HasPmgr  = FALSE;
+    ctx->HasMbox  = FALSE;
+    ctx->DartMask = 0u;
+
+    for (ULONG i = 0u; i < ctx->BarCount; ++i) {
+        ULONG64 pa = (ULONG64)ctx->Bars[i].PhysBase.QuadPart;
+        ULONG len  = ctx->Bars[i].Length;
+
+        descs[i].phys_base = pa;
+        descs[i].length    = (uint64_t)len;
+
+        if (i == 0u || pa == 0x22A000000ULL || pa == 0x38A000000ULL ||
+            pa == 0x480000000ULL || pa == 0x580000000ULL) {
+            ctx->BankVa[APPLE_ISP_BANK_ISP]  = (volatile UCHAR *)ctx->Bars[i].Va;
+            ctx->BankLen[APPLE_ISP_BANK_ISP] = len;
+            ispBase = pa;
+
+            /* Support untrimmed raw ADT reg[0] (>= 0x24C5000) containing mbox/gpio/mbox2 */
+            if (pa == 0x22A000000ULL && len >= (ISP_CISP_MBOX_BAR0_OFFSET + 0x1000u)) {
+                ctx->BankVa[APPLE_ISP_BANK_CISP_MBOX] =
+                    ((volatile UCHAR *)ctx->Bars[i].Va) + ISP_CISP_MBOX_BAR0_OFFSET;
+                ctx->BankLen[APPLE_ISP_BANK_CISP_MBOX] = len - ISP_CISP_MBOX_BAR0_OFFSET;
+                ctx->HasMbox = TRUE;
+            }
+        } else if (pa == 0x23B700000ULL || pa == 0x290280000ULL || pa == 0x2D0700000ULL) {
+            ctx->BankVa[APPLE_ISP_BANK_AUX]  = (volatile UCHAR *)ctx->Bars[i].Va;
+            ctx->BankLen[APPLE_ISP_BANK_AUX] = len;
+            ctx->HasPmgr = TRUE;
+        } else if (pa == ISP_CISP_MBOX_PHYS_T8112 || pa == 0x38C4C4000ULL) {
+            ctx->BankVa[APPLE_ISP_BANK_CISP_MBOX]  = (volatile UCHAR *)ctx->Bars[i].Va;
+            ctx->BankLen[APPLE_ISP_BANK_CISP_MBOX] = len;
+            ctx->HasMbox = TRUE;
+        } else if (pa == ISP_CISP_DART0_PHYS_T8112 || pa == 0x38C4A8000ULL ||
+                   pa == 0x4828C0000ULL || pa == 0x5828C0000ULL) {
+            ctx->BankVa[APPLE_ISP_BANK_DART]  = (volatile UCHAR *)ctx->Bars[i].Va;
+            ctx->BankLen[APPLE_ISP_BANK_DART] = len;
+            ctx->DartMask |= APPLE_ISP_MDART_MASK_DART0;
+            dart0Base = pa;
+            dart0Size = len;
+        } else if (pa == ISP_CISP_DART1_PHYS_T8112 || pa == 0x38C4B4000ULL) {
+            ctx->BankVa[APPLE_ISP_BANK_DART1]  = (volatile UCHAR *)ctx->Bars[i].Va;
+            ctx->BankLen[APPLE_ISP_BANK_DART1] = len;
+            ctx->DartMask |= APPLE_ISP_MDART_MASK_DART1;
+        } else if (pa == ISP_CISP_DART2_PHYS_T8112 || pa == 0x38C4BC000ULL) {
+            ctx->BankVa[APPLE_ISP_BANK_DART2]  = (volatile UCHAR *)ctx->Bars[i].Va;
+            ctx->BankLen[APPLE_ISP_BANK_DART2] = len;
+            ctx->DartMask |= APPLE_ISP_MDART_MASK_DART2;
+        }
+    }
+
+    /* Resolve SoC profile from physical MMIO bases */
+    ctx->Profile = apple_isp_find_profile_by_base(ispBase, dart0Base, dart0Size);
+    if (ctx->Profile == NULL) {
+        ctx->Profile = apple_isp_find_profile_by_chip_id(APPLE_ISP_SOC_T8112);
+    }
+    ctx->SocId = (ctx->Profile != NULL) ? ctx->Profile->soc_id : APPLE_ISP_SOC_T8112;
+
+    /* Fallback signature probe for dart0 if not matched by physical base */
+    if ((ctx->DartMask & APPLE_ISP_MDART_MASK_DART0) == 0u && ctx->BarCount >= 2u) {
+        if (apple_isp_find_dart_bar(ctx->Profile, descs, ctx->BarCount,
+                                    AppCamBarProbe32, ctx, &dartIdx) == APPLE_ISP_OK &&
+            dartIdx < ctx->BarCount) {
+            ctx->BankVa[APPLE_ISP_BANK_DART]  = (volatile UCHAR *)ctx->Bars[dartIdx].Va;
+            ctx->BankLen[APPLE_ISP_BANK_DART] = ctx->Bars[dartIdx].Length;
+            ctx->DartMask |= APPLE_ISP_MDART_MASK_DART0;
+        }
+    }
+}
+
+static NTSTATUS AppCamMapResources(PAPPCAM_DEVICE_CONTEXT ctx,
+                                   PCM_RESOURCE_LIST translatedResources)
+{
+    PCM_FULL_RESOURCE_DESCRIPTOR full;
+    PCM_PARTIAL_RESOURCE_LIST list;
+
+    if (ctx == NULL || translatedResources == NULL || translatedResources->Count == 0u) {
+        return STATUS_SUCCESS;
+    }
+
+    full = &translatedResources->List[0];
+    list = &full->PartialResourceList;
+
+    for (ULONG i = 0u; i < list->Count; ++i) {
+        PCM_PARTIAL_RESOURCE_DESCRIPTOR desc = &list->PartialDescriptors[i];
+
+        if (desc->Type == CmResourceTypeMemory || desc->Type == CmResourceTypeMemoryLarge) {
+            ULONG len = desc->u.Memory.Length;
+            PVOID va;
+
+            if (desc->Type == CmResourceTypeMemoryLarge) {
+                ULONGLONG largeLen = RtlCmDecodeMemIoResource(desc, NULL);
+                if (largeLen > 0x08000000ULL) {
+                    continue;
+                }
+                len = (ULONG)largeLen;
+            }
+            if (len == 0u || ctx->BarCount >= APPCAM_MAX_BARS) {
+                continue;
+            }
+
+            va = MmMapIoSpaceEx(desc->u.Memory.Start, len, PAGE_READWRITE | PAGE_NOCACHE);
+            if (va == NULL) {
+                continue;
+            }
+            ctx->Bars[ctx->BarCount].PhysBase = desc->u.Memory.Start;
+            ctx->Bars[ctx->BarCount].Length   = len;
+            ctx->Bars[ctx->BarCount].Va       = va;
+            ctx->BarCount++;
+        } else if (desc->Type == CmResourceTypeInterrupt && !ctx->HasIrqResource) {
+            ctx->HasIrqResource = TRUE;
+            ctx->IrqVector      = desc->u.Interrupt.Vector;
+            ctx->IrqIrql        = (KIRQL)desc->u.Interrupt.Level;
+            ctx->IrqAffinity    = desc->u.Interrupt.Affinity;
+            ctx->IrqMode        = ((desc->Flags & CM_RESOURCE_INTERRUPT_LATCHED) != 0u)
+                                ? Latched
+                                : LevelSensitive;
+            ctx->IrqShare       = (desc->ShareDisposition == CmResourceShareShared)
+                                ? TRUE
+                                : FALSE;
+        }
+    }
+
+    AppCamClassifyBars(ctx);
+
+    if (ctx->HasIrqResource && ctx->KsDevice != NULL &&
+        ctx->KsDevice->PhysicalDeviceObject != NULL) {
+        IO_CONNECT_INTERRUPT_PARAMETERS conn;
+        NTSTATUS irqStatus;
+
+        RtlZeroMemory(&conn, sizeof(conn));
+        conn.Version = CONNECT_FULLY_SPECIFIED;
+        conn.FullySpecified.PhysicalDeviceObject = ctx->KsDevice->PhysicalDeviceObject;
+        conn.FullySpecified.InterruptObject      = &ctx->InterruptObject;
+        conn.FullySpecified.ServiceRoutine       = AppCamIsr;
+        conn.FullySpecified.ServiceContext       = ctx;
+        conn.FullySpecified.SpinLock             = NULL;
+        conn.FullySpecified.SynchronizeIrql      = ctx->IrqIrql;
+        conn.FullySpecified.FloatingSave         = FALSE;
+        conn.FullySpecified.ShareVector          = ctx->IrqShare;
+        conn.FullySpecified.Vector               = ctx->IrqVector;
+        conn.FullySpecified.Irql                 = ctx->IrqIrql;
+        conn.FullySpecified.InterruptMode        = ctx->IrqMode;
+        conn.FullySpecified.ProcessorEnableMask  = ctx->IrqAffinity;
+
+        irqStatus = IoConnectInterruptEx(&conn);
+        if (NT_SUCCESS(irqStatus)) {
+            ctx->IrqConnected = TRUE;
+        }
+    }
+
     return STATUS_SUCCESS;
 }
 
-static VOID AppCamLoadFirmwareAndCalibration(PAPPCAM_DEVICE_CONTEXT Ctx)
-{
-    PUCHAR fwBuf = NULL;
-    SIZE_T fwLen = 0u;
-    PUCHAR calBuf = NULL;
-    SIZE_T calLen = 0u;
-    PCWSTR fwPath = APPCAM_FW_DIR_PATH L"isp-fw.bin";
-    PCWSTR calPath;
-
-    if (Ctx == NULL || KeGetCurrentIrql() != PASSIVE_LEVEL) {
-        return;
-    }
-
-    calPath = AppCamSetfilePathForSoc((Ctx->Profile != NULL)
-                                          ? Ctx->Profile->soc_id
-                                          : APPLE_ISP_SOC_UNKNOWN);
-
-    (void)AppCamReadFirmwareFile(fwPath, APPLE_ISP_FW_MAX_BYTES, &fwBuf, &fwLen);
-    if (!NT_SUCCESS(AppCamReadFirmwareFile(calPath, APPLE_ISP_SETFILE_MAX_BYTES, &calBuf, &calLen)) &&
-        Ctx->Profile != NULL &&
-        Ctx->Profile->soc_id == APPLE_ISP_SOC_T8112) {
-        /* Fallback to raw macOS J413 sensor setfile staged under AppleFirmware\isp\raw\ */
-        (void)AppCamReadFirmwareFile(APPCAM_FW_DIR_PATH L"raw\\isp_1921_01XX.dat",
-                                     APPLE_ISP_SETFILE_MAX_BYTES,
-                                     &calBuf,
-                                     &calLen);
-    }
-
-    (void)apple_isp_fw_evaluate(Ctx->Profile, fwBuf, fwLen, calBuf, calLen, &Ctx->FwDiag);
-
-    /* When isp-fw.bin is absent on disk (normal on Apple Silicon Macs where iBoot loads
-     * Apple's signed ISP firmware into RAM), safely probe the live hardware ISP state via
-     * PMGR + ISP_ASC_VERSION + ISP_COPROC_CONTROL to detect an EL2/iBoot pre-booted ISP. */
-    if (!Ctx->FwDiag.fw_present && Ctx->Profile != NULL) {
-        (void)apple_isp_hw_probe_state(Ctx->Profile,
-                                       &Ctx->Isp.rtk.mmio,
-                                       Ctx->HasAuxRegion ? true : false,
-                                       &Ctx->HwProbe);
-        (void)apple_isp_fw_apply_preboot_probe(Ctx->Profile, &Ctx->HwProbe, &Ctx->FwDiag);
-        DbgPrintEx(DPFLTR_IHVVIDEO_ID, DPFLTR_INFO_LEVEL,
-                   "AppleCamera: Live ISP probe pmgr=0x%08X->0x%08X ver=0x%08X ctrl=0x%08X st=0x%08X warm=%u state=%u(%s) cal=%u(%uB)\n",
-                   Ctx->HwProbe.pmgr_reg_before,
-                   Ctx->HwProbe.pmgr_reg_after,
-                   Ctx->HwProbe.asc_version,
-                   Ctx->HwProbe.coproc_control,
-                   Ctx->HwProbe.coproc_status,
-                   Ctx->HwProbe.warm_running ? 1u : 0u,
-                   (UINT32)Ctx->FwDiag.state,
-                   apple_isp_fw_state_name(Ctx->FwDiag.state),
-                   Ctx->FwDiag.cal_valid ? 1u : 0u,
-                   Ctx->FwDiag.cal_size);
-    }
-
-    /* Stage validated per-sensor setfile into 16 KiB-aligned 64-bit DMA buffer for CISP */
-    if (calBuf != NULL && calLen > 0u && Ctx->FwDiag.cal_valid && Ctx->DmaEnabler != NULL) {
-        if (Ctx->SetfileDmaBuf.CommonBuffer != NULL &&
-            Ctx->SetfilePayloadBytes == (UINT32)calLen &&
-            Ctx->SetfileDmaBuf.VirtAddr != NULL) {
-            RtlCopyMemory(Ctx->SetfileDmaBuf.VirtAddr, calBuf, calLen);
-        } else {
-            if (Ctx->SetfileDmaBuf.CommonBuffer != NULL) {
-                AppCamFreeDmaBuffer(&Ctx->SetfileDmaBuf);
-                Ctx->SetfilePayloadBytes = 0u;
-            }
-            if (NT_SUCCESS(AppCamAllocDmaBuffer(Ctx, calLen, &Ctx->SetfileDmaBuf))) {
-                RtlCopyMemory(Ctx->SetfileDmaBuf.VirtAddr, calBuf, calLen);
-                Ctx->SetfilePayloadBytes = (UINT32)calLen;
-            }
-        }
-    }
-
-    if (fwBuf != NULL) {
-        ExFreePoolWithTag(fwBuf, APPCAM_POOL_TAG);
-    }
-    if (calBuf != NULL) {
-        ExFreePoolWithTag(calBuf, APPCAM_POOL_TAG);
-    }
-}
-
-static VOID AppCamTryPushSetfileToIsp(PAPPCAM_DEVICE_CONTEXT Ctx)
-{
-    if (Ctx == NULL || Ctx->Isp.setfile_loaded) {
-        return;
-    }
-    if (Ctx->SetfileDmaBuf.VirtAddr != NULL && Ctx->SetfilePayloadBytes > 0u &&
-        Ctx->Isp.rtk.state == APPLE_ISP_RTKIT_BOOTED) {
-        (void)apple_isp_cmd_set_file_load(&Ctx->Isp,
-                                          (uint64_t)Ctx->SetfileDmaBuf.PhysAddr.QuadPart,
-                                          Ctx->SetfilePayloadBytes);
-    }
-}
-
-static apple_isp_status_t AppCamTryBootAndStageSetfile(PAPPCAM_DEVICE_CONTEXT Ctx)
-{
-    apple_isp_status_t st;
-
-    if (Ctx == NULL || !Ctx->FwDiag.fw_valid) {
-        return APPLE_ISP_ERR_NO_HW;
-    }
-
-    /* Never cold-boot a pre-booted RAM firmware path if ASC START bit is not live */
-    if (Ctx->FwDiag.fw_info.format == APPLE_ISP_FW_FMT_PREBOOT && !Ctx->HwProbe.warm_running) {
-        return APPLE_ISP_ERR_STATE;
-    }
-
-    if (Ctx->Isp.stream_state == APPLE_ISP_STREAM_POWERED_OFF) {
-        st = apple_isp_dev_boot(&Ctx->Isp, true);
-        if (st != APPLE_ISP_OK) {
-            Ctx->FwDiag.fw_status = st;
-            return st;
-        }
-        if (!Ctx->HasCispMboxRegion) {
-            uint32_t i2a_ctrl = AppCamMmioRead32(Ctx, APPLE_ISP_BANK_ASC,
-                                                 Ctx->Isp.rtk.mbox_offset + APPLE_ISP_MBOX_I2A_CONTROL);
-            Ctx->RtkitMboxVerified = (i2a_ctrl != 0u && i2a_ctrl != 0xFFFFFFFFu) ? TRUE : FALSE;
-        }
-    }
-
-    AppCamTryPushSetfileToIsp(Ctx);
-    return APPLE_ISP_OK;
-}
-
 /* ==========================================================================
- * Hardware ID & MMIO Profile Detection
+ * AVStream Capture Pin Data Ranges (1080p NV12, 720p NV12, 720p YUY2 @ 30fps)
  * ========================================================================== */
 
-static VOID AppCamDetectProfileFromHid(PAPPCAM_DEVICE_CONTEXT Ctx, WDFDEVICE Device)
-{
-    WDFMEMORY hwid_mem = NULL;
-    NTSTATUS status;
-    PWSTR buf;
-    SIZE_T buf_bytes = 0u;
-    SIZE_T chars;
-
-    Ctx->Profile               = apple_isp_find_profile_by_chip_id(APPLE_ISP_SOC_T8112);
-    Ctx->ProfileFromGenericHid = TRUE;
-
-    status = WdfDeviceAllocAndQueryProperty(
-        Device, DevicePropertyHardwareID, NonPagedPoolNx,
-        WDF_NO_OBJECT_ATTRIBUTES, &hwid_mem);
-    if (!NT_SUCCESS(status) || hwid_mem == NULL) {
-        return;
-    }
-
-    buf = (PWSTR)WdfMemoryGetBuffer(hwid_mem, &buf_bytes);
-    chars = buf_bytes / sizeof(WCHAR);
-    if (buf != NULL && chars >= 8u) {
-        size_t count = apple_isp_profile_count();
-        for (size_t i = 0u; i < count; ++i) {
-            const apple_isp_soc_profile_t *prof = apple_isp_profile_at(i);
-            if (prof != NULL && AppCamWstrContainsAscii(buf, chars, prof->acpi_hid)) {
-                Ctx->Profile               = prof;
-                Ctx->ProfileFromGenericHid = FALSE;
-                break;
-            }
+static const KS_DATARANGE_VIDEO g_AppCamFormat1080pNv12 = {
+    {
+        sizeof(KS_DATARANGE_VIDEO),
+        0u,
+        APPCAM_FHD_NV12_BYTES,
+        0u,
+        { STATIC_KSDATAFORMAT_TYPE_VIDEO },
+        { APPCAM_STATIC_SUBTYPE_NV12 },
+        { STATIC_KSDATAFORMAT_SPECIFIER_VIDEOINFO }
+    },
+    TRUE,
+    FALSE,
+    0u,
+    0u,
+    {
+        { STATIC_KSDATAFORMAT_SPECIFIER_VIDEOINFO },
+        KS_AnalogVideo_None,
+        { APPCAM_FHD_WIDTH, APPCAM_FHD_HEIGHT },
+        { APPCAM_FHD_WIDTH, APPCAM_FHD_HEIGHT },
+        { APPCAM_FHD_WIDTH, APPCAM_FHD_HEIGHT },
+        8, 1, 8, 1,
+        { APPCAM_FHD_WIDTH, APPCAM_FHD_HEIGHT },
+        { APPCAM_FHD_WIDTH, APPCAM_FHD_HEIGHT },
+        8, 1, 0, 0, 0, 0,
+        APPCAM_FRAME_INTERVAL_30,
+        APPCAM_FRAME_INTERVAL_MAX,
+        APPCAM_FHD_NV12_BYTES * 8u * 30u,
+        APPCAM_FHD_NV12_BYTES * 8u * 30u
+    },
+    {
+        { 0, 0, 0, 0 },
+        { 0, 0, 0, 0 },
+        APPCAM_FHD_NV12_BYTES * 8u * 30u,
+        0u,
+        APPCAM_FRAME_INTERVAL_30,
+        {
+            sizeof(KS_BITMAPINFOHEADER),
+            APPCAM_FHD_WIDTH,
+            APPCAM_FHD_HEIGHT,
+            1u,
+            12u,
+            APPCAM_FOURCC_NV12,
+            APPCAM_FHD_NV12_BYTES,
+            0, 0, 0u, 0u
         }
     }
+};
 
-    WdfObjectDelete(hwid_mem);
-}
-
-static uint32_t AppCamProbeBar32(void *Opaque, uint32_t BarIdx, uint32_t Offset)
-{
-    PAPPCAM_DEVICE_CONTEXT ctx = (PAPPCAM_DEVICE_CONTEXT)Opaque;
-    APPCAM_MMIO_REGION *reg;
-
-    if (ctx == NULL || BarIdx >= ctx->MmioCount) {
-        return 0u;
-    }
-    reg = &ctx->Mmio[BarIdx];
-    if (reg->VirtBase == NULL ||
-        (SIZE_T)Offset > reg->Length ||
-        sizeof(ULONG) > (reg->Length - (SIZE_T)Offset)) {
-        return 0u;
-    }
-    return (uint32_t)READ_REGISTER_ULONG((volatile ULONG *)((PUCHAR)reg->VirtBase + (SIZE_T)Offset));
-}
-
-static VOID AppCamClassifyMmioRegions(PAPPCAM_DEVICE_CONTEXT Ctx)
-{
-    apple_isp_mmio_desc_t bars[APPCAM_MAX_MMIO_REGIONS];
-    uint32_t dart_idx = 0u;
-
-    Ctx->IspRegionIdx      = 0u;
-    Ctx->AscRegionIdx      = 0u;
-    Ctx->DartRegionIdx     = 0u;
-    Ctx->AuxRegionIdx      = 0u;
-    Ctx->CispMboxRegionIdx = 0u;
-    Ctx->CispMboxOffset    = 0u;
-    Ctx->HasAscRegion      = FALSE;
-    Ctx->HasDartRegion     = FALSE;
-    Ctx->HasAuxRegion      = FALSE;
-    Ctx->HasCispMboxRegion = FALSE;
-    Ctx->RtkitMboxVerified = FALSE;
-
-    if (Ctx->MmioCount == 0u) {
-        return;
-    }
-
-    /* Region 0 is always ISP main aperture (with embedded ASC mailbox unless split) */
-    Ctx->IspRegionIdx = 0u;
-
-    ULONG bar_count = (Ctx->MmioCount < APPCAM_MAX_MMIO_REGIONS)
-                          ? Ctx->MmioCount
-                          : APPCAM_MAX_MMIO_REGIONS;
-    for (ULONG i = 0u; i < bar_count; ++i) {
-        bars[i].phys_base = (uint64_t)Ctx->Mmio[i].PhysBase.QuadPart;
-        bars[i].length    = (uint64_t)Ctx->Mmio[i].Length;
-    }
-
-    /* Explicitly match dart-isp by known PA+size (e.g. 0x22C4A8000 / 0x4000 at BAR4)
-     * or validated read-only T8110/T8020 DART register signature.
-     * NEVER blindly fall back to MmioCount - 1 (e.g. 0x23C300000)! */
-    if (apple_isp_find_dart_bar(Ctx->Profile,
-                                bars,
-                                (uint32_t)bar_count,
-                                AppCamProbeBar32,
-                                Ctx,
-                                &dart_idx) == APPLE_ISP_OK) {
-        Ctx->DartRegionIdx = (ULONG)dart_idx;
-        Ctx->HasDartRegion = TRUE;
-    }
-
-    /* On all Apple Silicon ISP layouts (T8103/T8112/T6020/T6021/T8132/T6041),
-     * the ASC coprocessor/mailbox lives inside BAR0 (IspRegionIdx = 0).
-     * BAR1..BAR3 are PMGR (e.g. 0x23B700000 on T8112) and ISP aux apertures —
-     * NEVER classify PMGR or aux BARs as AscRegionIdx! */
-    for (ULONG i = 1u; i < Ctx->MmioCount; ++i) {
-        if (Ctx->HasDartRegion && i == Ctx->DartRegionIdx) {
-            continue;
-        }
-        if (Ctx->Profile != NULL &&
-            (uint64_t)Ctx->Mmio[i].PhysBase.QuadPart == Ctx->Profile->aux_pmgr_base) {
-            Ctx->AuxRegionIdx = i;
-            Ctx->HasAuxRegion = TRUE;
-            break;
+static const KS_DATARANGE_VIDEO g_AppCamFormat720pNv12 = {
+    {
+        sizeof(KS_DATARANGE_VIDEO),
+        0u,
+        APPCAM_HD_NV12_BYTES,
+        0u,
+        { STATIC_KSDATAFORMAT_TYPE_VIDEO },
+        { APPCAM_STATIC_SUBTYPE_NV12 },
+        { STATIC_KSDATAFORMAT_SPECIFIER_VIDEOINFO }
+    },
+    TRUE,
+    FALSE,
+    0u,
+    0u,
+    {
+        { STATIC_KSDATAFORMAT_SPECIFIER_VIDEOINFO },
+        KS_AnalogVideo_None,
+        { APPCAM_HD_WIDTH, APPCAM_HD_HEIGHT },
+        { APPCAM_HD_WIDTH, APPCAM_HD_HEIGHT },
+        { APPCAM_HD_WIDTH, APPCAM_HD_HEIGHT },
+        8, 1, 8, 1,
+        { APPCAM_HD_WIDTH, APPCAM_HD_HEIGHT },
+        { APPCAM_HD_WIDTH, APPCAM_HD_HEIGHT },
+        8, 1, 0, 0, 0, 0,
+        APPCAM_FRAME_INTERVAL_30,
+        APPCAM_FRAME_INTERVAL_MAX,
+        APPCAM_HD_NV12_BYTES * 8u * 30u,
+        APPCAM_HD_NV12_BYTES * 8u * 30u
+    },
+    {
+        { 0, 0, 0, 0 },
+        { 0, 0, 0, 0 },
+        APPCAM_HD_NV12_BYTES * 8u * 30u,
+        0u,
+        APPCAM_FRAME_INTERVAL_30,
+        {
+            sizeof(KS_BITMAPINFOHEADER),
+            APPCAM_HD_WIDTH,
+            APPCAM_HD_HEIGHT,
+            1u,
+            12u,
+            APPCAM_FOURCC_NV12,
+            APPCAM_HD_NV12_BYTES,
+            0, 0, 0u, 0u
         }
     }
-    if (!Ctx->HasAuxRegion) {
-        for (ULONG i = 1u; i < Ctx->MmioCount; ++i) {
-            if (Ctx->HasDartRegion && i == Ctx->DartRegionIdx) {
-                continue;
-            }
-            Ctx->AuxRegionIdx = i;
-            Ctx->HasAuxRegion = TRUE;
-            break;
-        }
-    }
+};
 
-    /* Detect real Asahi CISP mbox/gpio/mbox2 aperture (0x22C4C4000 on T8103/T8112)
-     * either as a dedicated ACPI _CRS BAR or inside an untrimmed BAR0. */
-    for (ULONG i = 0u; i < Ctx->MmioCount; ++i) {
-        uint64_t pa = (uint64_t)Ctx->Mmio[i].PhysBase.QuadPart;
-        SIZE_T len  = Ctx->Mmio[i].Length;
-        if (Ctx->Profile != NULL &&
-            (Ctx->Profile->soc_id == APPLE_ISP_SOC_T8103 ||
-             Ctx->Profile->soc_id == APPLE_ISP_SOC_T8112)) {
-            if (pa <= APPLE_ISP_CISP_MBOX_PHYS_T8112 &&
-                len >= (SIZE_T)(APPLE_ISP_CISP_MBOX_PHYS_T8112 - pa) + 0x500u) {
-                Ctx->CispMboxRegionIdx = i;
-                Ctx->CispMboxOffset    = (SIZE_T)(APPLE_ISP_CISP_MBOX_PHYS_T8112 - pa);
-                Ctx->HasCispMboxRegion = TRUE;
-                break;
-            }
+static const KS_DATARANGE_VIDEO g_AppCamFormat720pYuy2 = {
+    {
+        sizeof(KS_DATARANGE_VIDEO),
+        0u,
+        APPCAM_HD_YUY2_BYTES,
+        0u,
+        { STATIC_KSDATAFORMAT_TYPE_VIDEO },
+        { APPCAM_STATIC_SUBTYPE_YUY2 },
+        { STATIC_KSDATAFORMAT_SPECIFIER_VIDEOINFO }
+    },
+    TRUE,
+    FALSE,
+    0u,
+    0u,
+    {
+        { STATIC_KSDATAFORMAT_SPECIFIER_VIDEOINFO },
+        KS_AnalogVideo_None,
+        { APPCAM_HD_WIDTH, APPCAM_HD_HEIGHT },
+        { APPCAM_HD_WIDTH, APPCAM_HD_HEIGHT },
+        { APPCAM_HD_WIDTH, APPCAM_HD_HEIGHT },
+        8, 1, 8, 1,
+        { APPCAM_HD_WIDTH, APPCAM_HD_HEIGHT },
+        { APPCAM_HD_WIDTH, APPCAM_HD_HEIGHT },
+        8, 1, 0, 0, 0, 0,
+        APPCAM_FRAME_INTERVAL_30,
+        APPCAM_FRAME_INTERVAL_MAX,
+        APPCAM_HD_YUY2_BYTES * 8u * 30u,
+        APPCAM_HD_YUY2_BYTES * 8u * 30u
+    },
+    {
+        { 0, 0, 0, 0 },
+        { 0, 0, 0, 0 },
+        APPCAM_HD_YUY2_BYTES * 8u * 30u,
+        0u,
+        APPCAM_FRAME_INTERVAL_30,
+        {
+            sizeof(KS_BITMAPINFOHEADER),
+            APPCAM_HD_WIDTH,
+            APPCAM_HD_HEIGHT,
+            1u,
+            16u,
+            APPCAM_FOURCC_YUY2,
+            APPCAM_HD_YUY2_BYTES,
+            0, 0, 0u, 0u
         }
     }
-}
+};
+
+static const PKSDATARANGE g_AppCamPinDataRanges[3] = {
+    (PKSDATARANGE)&g_AppCamFormat1080pNv12,
+    (PKSDATARANGE)&g_AppCamFormat720pNv12,
+    (PKSDATARANGE)&g_AppCamFormat720pYuy2
+};
 
 /* ==========================================================================
- * Interrupt ISR & Passive WorkItem (Mailbox + Frame Completion)
+ * AVStream Capture Pin Callbacks
  * ========================================================================== */
 
-BOOLEAN AppCamEvtInterruptIsr(WDFINTERRUPT Interrupt, ULONG MessageID)
+static BOOLEAN AppCamValidateVideoFormat(const KS_DATAFORMAT_VIDEOINFOHEADER *fmt,
+                                         ULONG *wOut,
+                                         ULONG *hOut,
+                                         ULONG *fourCcOut,
+                                         ULONG *sizeOut)
 {
-    WDFDEVICE device = WdfInterruptGetDevice(Interrupt);
-    PAPPCAM_DEVICE_CONTEXT ctx = AppCamGetDeviceContext(device);
-    uint32_t ctrl_off;
-    uint32_t recv0_off;
-    uint32_t recv1_off;
-    uint32_t ctrl;
-    ULONG drained = 0u;
+    LONG w;
+    LONG h;
+    ULONG comp;
+    ULONG expectedSize;
 
-    UNREFERENCED_PARAMETER(MessageID);
-
-    /* Never touch mailbox MMIO unless ISP firmware is booted and active */
-    if (ctx == NULL || !ctx->HardwareReady ||
-        ctx->Isp.rtk.state != APPLE_ISP_RTKIT_BOOTED) {
+    if (fmt == NULL) {
+        return FALSE;
+    }
+    if (fmt->DataFormat.FormatSize < sizeof(KS_DATAFORMAT_VIDEOINFOHEADER)) {
+        return FALSE;
+    }
+    if (!AppCamGuidsEqual(&fmt->DataFormat.Specifier, &g_AppCamGuidVideoInfoSpecifier)) {
         return FALSE;
     }
 
-    /* Real Asahi apple-isp CISP interrupt/ack path (ISP_MBOX_IRQ_INTERRUPT -> ISP_MBOX2_IRQ_ACK) */
-    if (ctx->HasCispMboxRegion) {
-        uint32_t irq_st = AppCamMmioRead32(ctx, APPLE_ISP_BANK_CISP_MBOX,
-                                           APPLE_ISP_MBOX_IRQ_INTERRUPT);
-        if (irq_st == 0u || irq_st == 0xFFFFFFFFu) {
-            return FALSE;
-        }
-        AppCamMmioWrite32(ctx, APPLE_ISP_BANK_CISP_MBOX,
-                          APPLE_ISP_CISP_MBOX2_OFF + APPLE_ISP_MBOX2_IRQ_ACK,
-                          irq_st);
-        ctx->IrqCount++;
-        (VOID)WdfInterruptQueueWorkItemForIsr(Interrupt);
-        return TRUE;
+    w = fmt->VideoInfoHeader.bmiHeader.biWidth;
+    h = fmt->VideoInfoHeader.bmiHeader.biHeight;
+    if (h < 0) {
+        h = -h;
     }
+    comp = fmt->VideoInfoHeader.bmiHeader.biCompression;
 
-    /* RTKit mailbox path: require verified non-zero/non-0xFFFFFFFF mailbox control register
-     * so unmapped/non-RTKit BAR0 offsets can never trigger an interrupt storm on real silicon. */
-    if (!ctx->RtkitMboxVerified) {
+    if (w == (LONG)APPCAM_FHD_WIDTH && h == (LONG)APPCAM_FHD_HEIGHT &&
+        comp == APPCAM_FOURCC_NV12 &&
+        AppCamGuidsEqual(&fmt->DataFormat.SubFormat, &g_AppCamGuidSubtypeNv12)) {
+        expectedSize = APPCAM_FHD_NV12_BYTES;
+    } else if (w == (LONG)APPCAM_HD_WIDTH && h == (LONG)APPCAM_HD_HEIGHT &&
+               comp == APPCAM_FOURCC_NV12 &&
+               AppCamGuidsEqual(&fmt->DataFormat.SubFormat, &g_AppCamGuidSubtypeNv12)) {
+        expectedSize = APPCAM_HD_NV12_BYTES;
+    } else if (w == (LONG)APPCAM_HD_WIDTH && h == (LONG)APPCAM_HD_HEIGHT &&
+               comp == APPCAM_FOURCC_YUY2 &&
+               AppCamGuidsEqual(&fmt->DataFormat.SubFormat, &g_AppCamGuidSubtypeYuy2)) {
+        expectedSize = APPCAM_HD_YUY2_BYTES;
+    } else {
         return FALSE;
     }
 
-    ctrl_off  = ctx->Isp.rtk.mbox_offset + APPLE_ISP_MBOX_I2A_CONTROL;
-    recv0_off = ctx->Isp.rtk.mbox_offset + APPLE_ISP_MBOX_I2A_RECV0;
-    recv1_off = ctx->Isp.rtk.mbox_offset + APPLE_ISP_MBOX_I2A_RECV1;
-
-    ctrl = AppCamMmioRead32(ctx, APPLE_ISP_BANK_ASC, ctrl_off);
-    if (ctrl == 0u || ctrl == 0xFFFFFFFFu || (ctrl & APPLE_ISP_MBOX_CTRL_EMPTY) != 0u) {
-        return FALSE;
-    }
-
-    /* Drain pending I2A FIFO entries at DIRQL so level-triggered IRQ deasserts cleanly */
-    while (drained < APPCAM_ISR_MBOX_RING_SIZE) {
-        uint64_t msg0 = AppCamMmioRead64(ctx, APPLE_ISP_BANK_ASC, recv0_off);
-        uint32_t msg1 = AppCamMmioRead32(ctx, APPLE_ISP_BANK_ASC, recv1_off);
-
-        if (ctx->IsrMboxCount < APPCAM_ISR_MBOX_RING_SIZE) {
-            ctx->IsrMboxRing[ctx->IsrMboxTail].Msg0     = msg0;
-            ctx->IsrMboxRing[ctx->IsrMboxTail].Msg1     = msg1;
-            ctx->IsrMboxRing[ctx->IsrMboxTail].Reserved = 0u;
-            ctx->IsrMboxTail = (ctx->IsrMboxTail + 1u) % APPCAM_ISR_MBOX_RING_SIZE;
-            ctx->IsrMboxCount++;
-        }
-        drained++;
-
-        ctrl = AppCamMmioRead32(ctx, APPLE_ISP_BANK_ASC, ctrl_off);
-        if (ctrl == 0u || ctrl == 0xFFFFFFFFu || (ctrl & APPLE_ISP_MBOX_CTRL_EMPTY) != 0u) {
-            break;
-        }
-    }
-
-    ctx->IrqCount++;
-    (VOID)WdfInterruptQueueWorkItemForIsr(Interrupt);
+    if (wOut != NULL)      *wOut      = (ULONG)w;
+    if (hOut != NULL)      *hOut      = (ULONG)h;
+    if (fourCcOut != NULL) *fourCcOut = comp;
+    if (sizeOut != NULL)   *sizeOut   = expectedSize;
     return TRUE;
 }
 
-VOID AppCamEvtInterruptWorkItem(WDFINTERRUPT Interrupt, WDFOBJECT AssociatedObject)
+static NTSTATUS AppCamPinIntersectHandler(_In_ PVOID Context,
+                                          _In_ PIRP Irp,
+                                          _In_ PKSP_PIN PinInstance,
+                                          _In_ PKSDATARANGE CallerDataRange,
+                                          _In_ PKSDATARANGE DescriptorDataRange,
+                                          _In_ ULONG BufferSize,
+                                          _Out_writes_bytes_to_opt_(BufferSize, *DataSize) PVOID Data,
+                                          _Out_ PULONG DataSize)
 {
-    WDFDEVICE device = (WDFDEVICE)AssociatedObject;
-    PAPPCAM_DEVICE_CONTEXT ctx = AppCamGetDeviceContext(device);
-    APPCAM_ISR_MBOX_MSG batch[APPCAM_ISR_MBOX_RING_SIZE];
-    ULONG batch_count = 0u;
-    uint32_t processed = 0u;
+    const KS_DATARANGE_VIDEO *callerRange;
+    const KS_DATARANGE_VIDEO *descRange;
+    ULONG videoHdrSize;
+    ULONG rangeTotalSize;
+    ULONG formatSize;
+    PKS_DATAFORMAT_VIDEOINFOHEADER outFmt;
 
-    if (ctx == NULL || !ctx->HardwareReady) {
-        return;
+    UNREFERENCED_PARAMETER(Context);
+    UNREFERENCED_PARAMETER(Irp);
+    UNREFERENCED_PARAMETER(PinInstance);
+
+    if (CallerDataRange == NULL || DescriptorDataRange == NULL || DataSize == NULL) {
+        return STATUS_INVALID_PARAMETER;
+    }
+    if (!AppCamGuidsEqual(&CallerDataRange->Specifier, &g_AppCamGuidVideoInfoSpecifier) ||
+        CallerDataRange->FormatSize < sizeof(KS_DATARANGE_VIDEO)) {
+        return STATUS_NO_MATCH;
     }
 
-    WdfWaitLockAcquire(ctx->IspLock, NULL);
-    if (!ctx->HardwareReady || ctx->Isp.rtk.state != APPLE_ISP_RTKIT_BOOTED) {
-        WdfWaitLockRelease(ctx->IspLock);
-        return;
+    callerRange = (const KS_DATARANGE_VIDEO *)CallerDataRange;
+    descRange   = (const KS_DATARANGE_VIDEO *)DescriptorDataRange;
+
+    if (callerRange->bFixedSizeSamples != descRange->bFixedSizeSamples ||
+        callerRange->bTemporalCompression != descRange->bTemporalCompression ||
+        callerRange->StreamDescriptionFlags != descRange->StreamDescriptionFlags ||
+        callerRange->MemoryAllocationFlags != descRange->MemoryAllocationFlags ||
+        RtlCompareMemory(&callerRange->ConfigCaps, &descRange->ConfigCaps,
+                         sizeof(KS_VIDEO_STREAM_CONFIG_CAPS)) !=
+            sizeof(KS_VIDEO_STREAM_CONFIG_CAPS)) {
+        return STATUS_NO_MATCH;
     }
 
-    /* Snapshot ISR-drained mailbox entries without holding DIRQL spinlock during dispatch */
-    WdfInterruptAcquireLock(Interrupt);
-    while (ctx->IsrMboxCount > 0u && batch_count < APPCAM_ISR_MBOX_RING_SIZE) {
-        batch[batch_count++] = ctx->IsrMboxRing[ctx->IsrMboxHead];
-        ctx->IsrMboxHead = (ctx->IsrMboxHead + 1u) % APPCAM_ISR_MBOX_RING_SIZE;
-        ctx->IsrMboxCount--;
-    }
-    WdfInterruptReleaseLock(Interrupt);
-
-    for (ULONG i = 0u; i < batch_count; ++i) {
-        (void)apple_isp_rtkit_process_msg(&ctx->Isp.rtk, batch[i].Msg0, batch[i].Msg1);
-    }
-
-    if (ctx->RtkitMboxVerified) {
-        (void)apple_isp_rtkit_poll(&ctx->Isp.rtk, 32u, &processed);
-    }
-
-    for (uint32_t i = 0u; i < APPCAM_FRAME_RING_SLOTS; ++i) {
-        uint32_t slot_id = 0u;
-        apple_isp_frame_meta_t meta;
-        apple_isp_status_t st = apple_isp_cmd_poll_frame(&ctx->Isp, &slot_id, &meta);
-        if (st != APPLE_ISP_OK) {
-            break;
-        }
-        /* Re-queue idle slots not currently pinned in the 4-slot capture queue */
-        if (ctx->Isp.stream_state == APPLE_ISP_STREAM_STREAMING) {
-            for (uint32_t s = 0u; s < APPCAM_FRAME_RING_SLOTS; ++s) {
-                if (s != slot_id &&
-                    ctx->Isp.slots[s].registered &&
-                    !ctx->Isp.slots[s].inflight &&
-                    !AppCamIsSlotInCaptureQueue(&ctx->Isp.capture_queue, s)) {
-                    (void)apple_isp_cmd_queue_buffer(&ctx->Isp, s);
-                }
-            }
-        }
-    }
-
-    WdfWaitLockRelease(ctx->IspLock);
-}
-
-/* ==========================================================================
- * IOCTL Handlers (GET_CAPS, START_STREAM, STOP_STREAM, READ_FRAME, SET_CONTROL)
- * ========================================================================== */
-
-static NTSTATUS AppCamHandleGetCaps(PAPPCAM_DEVICE_CONTEXT Ctx,
-                                    WDFREQUEST Request,
-                                    SIZE_T *BytesOut)
-{
-    PAPPCAM_CAPS caps = NULL;
-    SIZE_T out_len = 0u;
-    NTSTATUS status;
-    uint32_t flags;
-
-    status = WdfRequestRetrieveOutputBuffer(Request, sizeof(APPCAM_CAPS), (PVOID *)&caps, &out_len);
-    if (!NT_SUCCESS(status)) {
-        return status;
-    }
-
-    RtlZeroMemory(caps, sizeof(*caps));
-    caps->StructSize = (UINT32)sizeof(APPCAM_CAPS);
-
-    if (Ctx->Profile != NULL) {
-        caps->ChipId           = (UINT32)Ctx->Profile->soc_id;
-        caps->FwGen            = (UINT32)Ctx->Profile->fw_gen;
-        caps->MaxWidth         = Ctx->Profile->max_width;
-        caps->MaxHeight        = Ctx->Profile->max_height;
-        caps->MaxFps           = Ctx->Profile->max_fps;
-        caps->SensorMegapixels = Ctx->Profile->sensor_mp;
-        AppCamCopyAscii(caps->SocName, sizeof(caps->SocName), Ctx->Profile->soc_name);
-        AppCamCopyAscii(caps->SensorDesc, sizeof(caps->SensorDesc), Ctx->Profile->sensor_desc);
-    }
-
-    flags = APPCAM_CAPS_FLAG_NV12 | APPCAM_CAPS_FLAG_YUY2 | APPCAM_CAPS_FLAG_BGRA32;
-    if (Ctx->Profile != NULL && Ctx->Profile->has_center_stage) {
-        flags |= APPCAM_CAPS_FLAG_CENTER_STAGE;
-    }
-    if (Ctx->Isp.stream_state == APPLE_ISP_STREAM_STREAMING) {
-        flags |= APPCAM_CAPS_FLAG_STREAMING;
-    }
-    if (Ctx->Isp.privacy_led_active) {
-        flags |= APPCAM_CAPS_FLAG_PRIVACY_LED;
-    }
-    if (Ctx->FwDiag.state == APPLE_ISP_FW_READY) {
-        flags |= APPCAM_CAPS_FLAG_FW_READY;
-    } else if (Ctx->FwDiag.state == APPLE_ISP_FW_LOADED_NO_CAL) {
-        flags |= APPCAM_CAPS_FLAG_FW_LOADED_NO_CAL;
-    }
-
-    caps->Flags              = flags;
-    caps->ActiveWidth        = (Ctx->Isp.active_width != 0u)
-                                   ? Ctx->Isp.active_width
-                                   : Ctx->Isp.negotiated_mode.width;
-    caps->ActiveHeight       = (Ctx->Isp.active_height != 0u)
-                                   ? Ctx->Isp.active_height
-                                   : Ctx->Isp.negotiated_mode.height;
-    caps->ActiveFps          = (Ctx->Isp.active_fps != 0u)
-                                   ? Ctx->Isp.active_fps
-                                   : Ctx->Isp.negotiated_mode.fps;
-    caps->ActiveOutputFormat = (UINT32)Ctx->RequestedOutputFormat;
-    caps->FramesCompleted    = Ctx->Isp.frames_completed;
-    caps->FramesDropped      = Ctx->Isp.frames_dropped + Ctx->Isp.capture_queue.overrun_drops;
-
-    *BytesOut = sizeof(APPCAM_CAPS);
-    return STATUS_SUCCESS;
-}
-
-static NTSTATUS AppCamHandleEnumFormats(PAPPCAM_DEVICE_CONTEXT Ctx,
-                                        WDFREQUEST Request,
-                                        SIZE_T *BytesOut)
-{
-    PAPPCAM_FORMAT_LIST list = NULL;
-    SIZE_T out_len = 0u;
-    NTSTATUS status;
-    apple_isp_video_mode_t modes[APPLE_ISP_MAX_VIDEO_MODES];
-    size_t count;
-
-    status = WdfRequestRetrieveOutputBuffer(Request, sizeof(APPCAM_FORMAT_LIST),
-                                            (PVOID *)&list, &out_len);
-    if (!NT_SUCCESS(status)) {
-        return status;
-    }
-
-    RtlZeroMemory(list, sizeof(*list));
-    list->StructSize      = (UINT32)sizeof(APPCAM_FORMAT_LIST);
-    list->ActiveModeIndex = Ctx->Isp.negotiated_mode.mode_index;
-
-    count = apple_isp_enum_video_modes(Ctx->Profile, modes, APPLE_ISP_MAX_VIDEO_MODES);
-    list->FormatCount = (UINT32)count;
-    for (size_t i = 0u; i < count && i < APPLE_ISP_MAX_VIDEO_MODES; ++i) {
-        AppCamFillVideoFormat(&modes[i], &list->Formats[i]);
-    }
-
-    *BytesOut = sizeof(APPCAM_FORMAT_LIST);
-    return STATUS_SUCCESS;
-}
-
-static NTSTATUS AppCamHandleSetFormat(PAPPCAM_DEVICE_CONTEXT Ctx,
-                                      WDFREQUEST Request,
-                                      SIZE_T OutputBufferLength,
-                                      SIZE_T *BytesOut)
-{
-    PAPPCAM_SET_FORMAT_REQ req = NULL;
-    SIZE_T in_len = 0u;
-    NTSTATUS status;
-    apple_isp_video_mode_t applied;
-    apple_isp_status_t st;
-
-    status = WdfRequestRetrieveInputBuffer(Request, sizeof(APPCAM_SET_FORMAT_REQ),
-                                           (PVOID *)&req, &in_len);
-    if (!NT_SUCCESS(status)) {
-        return status;
-    }
-    if (req->StructSize != sizeof(APPCAM_SET_FORMAT_REQ)) {
+    videoHdrSize   = KS_SIZE_VIDEOHEADER(&callerRange->VideoInfoHeader);
+    rangeTotalSize = FIELD_OFFSET(KS_DATARANGE_VIDEO, VideoInfoHeader) + videoHdrSize;
+    if (videoHdrSize < callerRange->VideoInfoHeader.bmiHeader.biSize ||
+        rangeTotalSize < videoHdrSize ||
+        rangeTotalSize > callerRange->DataRange.FormatSize) {
         return STATUS_INVALID_PARAMETER;
     }
 
-    st = apple_isp_dev_set_format(&Ctx->Isp,
-                                  req->Width,
-                                  req->Height,
-                                  req->Fps,
-                                  (apple_isp_pixel_format_t)req->PixelFormat,
-                                  &applied);
-    if (st != APPLE_ISP_OK) {
-        return AppCamStatusToNt(st);
+    formatSize = sizeof(KSDATAFORMAT) + videoHdrSize;
+    *DataSize  = formatSize;
+
+    if (BufferSize == 0u) {
+        return STATUS_BUFFER_OVERFLOW;
     }
-
-    Ctx->RequestedOutputFormat = applied.format;
-
-    if (OutputBufferLength > 0u) {
-        if (OutputBufferLength < sizeof(APPCAM_VIDEO_FORMAT)) {
-            return STATUS_BUFFER_TOO_SMALL;
-        }
-        PAPPCAM_VIDEO_FORMAT out_fmt = NULL;
-        SIZE_T out_len = 0u;
-        status = WdfRequestRetrieveOutputBuffer(Request, sizeof(APPCAM_VIDEO_FORMAT),
-                                                (PVOID *)&out_fmt, &out_len);
-        if (!NT_SUCCESS(status)) {
-            return status;
-        }
-        AppCamFillVideoFormat(&applied, out_fmt);
-        *BytesOut = sizeof(APPCAM_VIDEO_FORMAT);
+    if (BufferSize < formatSize) {
+        return STATUS_BUFFER_TOO_SMALL;
     }
-
-    return STATUS_SUCCESS;
-}
-
-static NTSTATUS AppCamHandleGetFwDiag(PAPPCAM_DEVICE_CONTEXT Ctx,
-                                      WDFREQUEST Request,
-                                      SIZE_T *BytesOut)
-{
-    PAPPCAM_FW_DIAG diag = NULL;
-    SIZE_T out_len = 0u;
-    NTSTATUS status;
-
-    status = WdfRequestRetrieveOutputBuffer(Request, sizeof(APPCAM_FW_DIAG),
-                                            (PVOID *)&diag, &out_len);
-    if (!NT_SUCCESS(status)) {
-        return status;
-    }
-
-    RtlZeroMemory(diag, sizeof(*diag));
-    diag->StructSize         = (UINT32)sizeof(APPCAM_FW_DIAG);
-    diag->FwState            = (UINT32)Ctx->FwDiag.state;
-    diag->FwFormat           = (UINT32)Ctx->FwDiag.fw_info.format;
-    diag->FwPresent          = Ctx->FwDiag.fw_present ? 1u : 0u;
-    diag->FwValid            = Ctx->FwDiag.fw_valid ? 1u : 0u;
-    diag->FwSizeBytes        = Ctx->FwDiag.fw_info.total_size;
-    diag->FwPayloadOffset    = Ctx->FwDiag.fw_info.payload_offset;
-    diag->FwPayloadSize      = Ctx->FwDiag.fw_info.payload_size;
-    diag->FwCrc32            = Ctx->FwDiag.fw_info.payload_crc32;
-    diag->FwErrorCode        = (INT32)Ctx->FwDiag.fw_status;
-    diag->CalPresent         = Ctx->FwDiag.cal_present ? 1u : 0u;
-    diag->CalValid           = Ctx->FwDiag.cal_valid ? 1u : 0u;
-    diag->CalSizeBytes       = Ctx->FwDiag.cal_size;
-    diag->CalCrc32           = Ctx->FwDiag.cal_crc32;
-    diag->CalErrorCode       = (INT32)Ctx->FwDiag.cal_status;
-    diag->SensorNativeWidth  = Ctx->FwDiag.cal.native_width;
-    diag->SensorNativeHeight = Ctx->FwDiag.cal.native_height;
-    diag->SensorMaxFps       = Ctx->FwDiag.cal.max_fps;
-    diag->TlvCount           = Ctx->FwDiag.cal.tlv_count;
-    diag->HasLensShading     = Ctx->FwDiag.cal.lens_shading.present ? 1u : 0u;
-    diag->HasAwbCal          = Ctx->FwDiag.cal.awb.present ? 1u : 0u;
-    diag->HasBlackLevel      = Ctx->FwDiag.cal.black_level.present ? 1u : 0u;
-    diag->AwbGainR_Q12       = Ctx->FwDiag.cal.awb.gain_r_q12;
-    diag->AwbGainGr_Q12      = Ctx->FwDiag.cal.awb.gain_gr_q12;
-    diag->AwbGainGb_Q12      = Ctx->FwDiag.cal.awb.gain_gb_q12;
-    diag->AwbGainB_Q12       = Ctx->FwDiag.cal.awb.gain_b_q12;
-    diag->BlackLevelR        = Ctx->FwDiag.cal.black_level.offset_r;
-    diag->BlackLevelGr       = Ctx->FwDiag.cal.black_level.offset_gr;
-    diag->BlackLevelGb       = Ctx->FwDiag.cal.black_level.offset_gb;
-    diag->BlackLevelB        = Ctx->FwDiag.cal.black_level.offset_b;
-    diag->QueuePushed        = Ctx->Isp.capture_queue.total_pushed;
-    diag->QueuePopped        = Ctx->Isp.capture_queue.total_popped;
-    diag->QueueOverrunDrops  = Ctx->Isp.capture_queue.overrun_drops;
-    diag->QueueErrorDrops    = Ctx->Isp.capture_queue.error_drops;
-    diag->LastPts100Ns       = Ctx->Isp.capture_queue.last_pts_100ns;
-    RtlCopyMemory(diag->FwSha256, Ctx->FwDiag.fw_info.payload_sha256, APPLE_ISP_SHA256_BYTES);
-    RtlCopyMemory(diag->CalSha256, Ctx->FwDiag.cal_sha256, APPLE_ISP_SHA256_BYTES);
-    AppCamCopyAscii(diag->StateName, sizeof(diag->StateName),
-                    apple_isp_fw_state_name(Ctx->FwDiag.state));
-    AppCamCopyAscii(diag->BoardId, sizeof(diag->BoardId), Ctx->FwDiag.cal.board_id);
-
-    *BytesOut = sizeof(APPCAM_FW_DIAG);
-    return STATUS_SUCCESS;
-}
-
-static NTSTATUS AppCamHandleStartStream(PAPPCAM_DEVICE_CONTEXT Ctx, WDFREQUEST Request)
-{
-    PAPPCAM_START_STREAM_REQ req = NULL;
-    SIZE_T in_len = 0u;
-    NTSTATUS status;
-    apple_isp_pixel_format_t out_fmt;
-    uint32_t width;
-    uint32_t height;
-    uint32_t fps;
-    apple_isp_status_t st;
-
-    status = WdfRequestRetrieveInputBuffer(Request, sizeof(APPCAM_START_STREAM_REQ),
-                                           (PVOID *)&req, &in_len);
-    if (!NT_SUCCESS(status)) {
-        return status;
-    }
-    if (req->StructSize != sizeof(APPCAM_START_STREAM_REQ)) {
+    if (Data == NULL) {
         return STATUS_INVALID_PARAMETER;
     }
 
-    width   = (req->Width == 0u) ? Ctx->Isp.negotiated_mode.width : req->Width;
-    height  = (req->Height == 0u) ? Ctx->Isp.negotiated_mode.height : req->Height;
-    fps     = (req->Fps == 0u) ? Ctx->Isp.negotiated_mode.fps : req->Fps;
-    out_fmt = (req->OutputFormat == 0u)
-                  ? Ctx->Isp.negotiated_mode.format
-                  : (apple_isp_pixel_format_t)req->OutputFormat;
+    outFmt = (PKS_DATAFORMAT_VIDEOINFOHEADER)Data;
+    RtlCopyMemory(&outFmt->DataFormat, &descRange->DataRange, sizeof(KSDATAFORMAT));
+    outFmt->DataFormat.FormatSize = formatSize;
+    RtlCopyMemory(&outFmt->VideoInfoHeader, &callerRange->VideoInfoHeader, videoHdrSize);
 
-    if (out_fmt != APPLE_ISP_FMT_NV12 &&
-        out_fmt != APPLE_ISP_FMT_YUY2 &&
-        out_fmt != APPLE_ISP_FMT_BGRA32) {
-        return STATUS_INVALID_PARAMETER;
-    }
-
-    /* Retry loading firmware/setfile gracefully if previously missing (non-fatal) */
-    if (!Ctx->FwDiag.fw_valid || !Ctx->FwDiag.cal_valid) {
-        AppCamLoadFirmwareAndCalibration(Ctx);
-    }
-    if (!Ctx->FwDiag.fw_valid) {
-        return STATUS_DEVICE_NOT_READY;
-    }
-    st = AppCamTryBootAndStageSetfile(Ctx);
-    if (st != APPLE_ISP_OK) {
-        return AppCamStatusToNt(st);
-    }
-
-    st = apple_isp_cmd_start_stream(&Ctx->Isp, width, height, fps);
-    if (st != APPLE_ISP_OK) {
-        return AppCamStatusToNt(st);
-    }
-
-    Ctx->RequestedOutputFormat = out_fmt;
-
-    /* Submit initial capture buffers into BUF_H2T ring */
-    for (uint32_t s = 0u; s < APPCAM_FRAME_RING_SLOTS; ++s) {
-        if (Ctx->Isp.slots[s].registered && !Ctx->Isp.slots[s].inflight) {
-            (void)apple_isp_cmd_queue_buffer(&Ctx->Isp, s);
-        }
-    }
-
+    /* Ensure biSizeImage & SampleSize match our exact frame payload */
+    outFmt->VideoInfoHeader.bmiHeader.biSizeImage = descRange->VideoInfoHeader.bmiHeader.biSizeImage;
+    outFmt->DataFormat.SampleSize                 = descRange->DataRange.SampleSize;
     return STATUS_SUCCESS;
 }
 
-static NTSTATUS AppCamHandleStopStream(PAPPCAM_DEVICE_CONTEXT Ctx)
+static NTSTATUS AppCamPinSetDataFormat(_In_ PKSPIN Pin,
+                                       _In_opt_ PKSDATAFORMAT OldFormat,
+                                       _In_opt_ PKSMULTIPLE_ITEM OldAttributeList,
+                                       _In_ const KSDATARANGE *DataRange,
+                                       _In_opt_ const KSATTRIBUTE_LIST *AttributeRange)
 {
-    apple_isp_status_t st = apple_isp_cmd_stop_stream(&Ctx->Isp);
-    return AppCamStatusToNt(st);
-}
+    ULONG w = 0u;
+    ULONG h = 0u;
+    ULONG fourCc = 0u;
+    ULONG frameSz = 0u;
 
-static NTSTATUS AppCamHandleSetControl(PAPPCAM_DEVICE_CONTEXT Ctx, WDFREQUEST Request)
-{
-    PAPPCAM_CONTROL_REQ req = NULL;
-    SIZE_T in_len = 0u;
-    NTSTATUS status;
-    apple_isp_controls_t ctrl;
-    apple_isp_status_t st;
+    UNREFERENCED_PARAMETER(OldFormat);
+    UNREFERENCED_PARAMETER(OldAttributeList);
+    UNREFERENCED_PARAMETER(DataRange);
+    UNREFERENCED_PARAMETER(AttributeRange);
 
-    status = WdfRequestRetrieveInputBuffer(Request, sizeof(APPCAM_CONTROL_REQ),
-                                           (PVOID *)&req, &in_len);
-    if (!NT_SUCCESS(status)) {
-        return status;
-    }
-    if (req->StructSize != sizeof(APPCAM_CONTROL_REQ)) {
+    if (Pin == NULL || Pin->ConnectionFormat == NULL) {
         return STATUS_INVALID_PARAMETER;
     }
-
-    RtlZeroMemory(&ctrl, sizeof(ctrl));
-    ctrl.ae_enable           = (req->AeEnable != 0u);
-    ctrl.exposure_us         = req->ExposureUs;
-    ctrl.iso_gain            = req->IsoGain;
-    ctrl.awb_enable          = (req->AwbEnable != 0u);
-    ctrl.wb_temp_kelvin      = req->WbTempKelvin;
-    ctrl.wb_tint             = req->WbTint;
-    ctrl.brightness          = req->Brightness;
-    ctrl.contrast            = req->Contrast;
-    ctrl.saturation          = req->Saturation;
-    ctrl.center_stage_enable = (req->CenterStageEnable != 0u);
-
-    st = apple_isp_cmd_set_controls(&Ctx->Isp, &ctrl);
-    return AppCamStatusToNt(st);
-}
-
-static NTSTATUS AppCamHandleReadFrame(PAPPCAM_DEVICE_CONTEXT Ctx,
-                                      WDFREQUEST Request,
-                                      SIZE_T *BytesOut)
-{
-    PUCHAR out_buf = NULL;
-    SIZE_T out_len = 0u;
-    NTSTATUS status;
-    apple_isp_frame_layout_t dst_layout;
-    apple_isp_status_t st;
-    PAPPCAM_FRAME_HEADER hdr;
-    apple_isp_queued_frame_t queued;
-    uint32_t target_slot = 0u;
-    apple_isp_frame_meta_t meta;
-    const apple_isp_frame_slot_t *slot;
-    const uint8_t *y_plane;
-    const uint8_t *uv_plane;
-    uint8_t *pixel_dst;
-    SIZE_T pixel_cap;
-    BOOLEAN dequeued = FALSE;
-
-    /* Strictly bounded active poll before dequeuing (covers polled/no-IRQ capture cleanly) */
-    if (Ctx->Isp.stream_state == APPLE_ISP_STREAM_STREAMING &&
-        Ctx->Isp.rtk.state == APPLE_ISP_RTKIT_BOOTED) {
-        if (Ctx->RtkitMboxVerified) {
-            uint32_t polled_msgs = 0u;
-            (void)apple_isp_rtkit_poll(&Ctx->Isp.rtk, 16u, &polled_msgs);
-        }
-        for (uint32_t p = 0u; p < APPCAM_FRAME_RING_SLOTS; ++p) {
-            uint32_t done_slot = 0u;
-            apple_isp_frame_meta_t done_meta;
-            if (apple_isp_cmd_poll_frame(&Ctx->Isp, &done_slot, &done_meta) != APPLE_ISP_OK) {
-                break;
-            }
-        }
+    if (!AppCamValidateVideoFormat((const KS_DATAFORMAT_VIDEOINFOHEADER *)Pin->ConnectionFormat,
+                                   &w, &h, &fourCc, &frameSz)) {
+        return STATUS_NO_MATCH;
     }
 
-    /* Prefer popping next frame from 4-slot circular capture queue; fall back to latest */
-    if (apple_isp_dequeue_frame(&Ctx->Isp, &queued) == APPLE_ISP_OK &&
-        queued.slot_id < APPLE_ISP_MAX_FRAME_BUFS) {
-        target_slot = queued.slot_id;
-        meta        = queued.meta;
-        dequeued    = TRUE;
-    } else if (Ctx->Isp.has_latest_frame && Ctx->Isp.latest_slot < APPLE_ISP_MAX_FRAME_BUFS) {
-        target_slot = Ctx->Isp.latest_slot;
-        meta        = Ctx->Isp.slots[target_slot].meta;
-    } else {
+    if (Pin->Context != NULL) {
+        PAPPCAM_PIN_CONTEXT pinCtx = (PAPPCAM_PIN_CONTEXT)Pin->Context;
+        pinCtx->Width     = w;
+        pinCtx->Height    = h;
+        pinCtx->FourCc    = fourCc;
+        pinCtx->FrameSize = frameSz;
+    }
+    return STATUS_SUCCESS;
+}
+
+static VOID AppCamPinCleanup(_In_ PVOID Context)
+{
+    if (Context != NULL) {
+        ExFreePoolWithTag(Context, APPCAM_POOL_TAG);
+    }
+}
+
+static NTSTATUS AppCamPinCreate(_In_ PKSPIN Pin, _In_ PIRP Irp)
+{
+    PKSDEVICE ksDev;
+    PAPPCAM_DEVICE_CONTEXT devCtx;
+    PAPPCAM_PIN_CONTEXT pinCtx;
+    ULONG w = APPCAM_FHD_WIDTH;
+    ULONG h = APPCAM_FHD_HEIGHT;
+    ULONG fourCc = APPCAM_FOURCC_NV12;
+    ULONG frameSz = APPCAM_FHD_NV12_BYTES;
+    NTSTATUS status;
+
+    UNREFERENCED_PARAMETER(Irp);
+
+    if (Pin == NULL) {
+        return STATUS_INVALID_PARAMETER;
+    }
+    ksDev  = KsPinGetDevice(Pin);
+    devCtx = (ksDev != NULL) ? (PAPPCAM_DEVICE_CONTEXT)ksDev->Context : NULL;
+    if (devCtx == NULL) {
         return STATUS_DEVICE_NOT_READY;
     }
 
-    slot = &Ctx->Isp.slots[target_slot];
-    if (!slot->registered || slot->va == NULL) {
-        status = STATUS_DEVICE_NOT_READY;
-        goto cleanup;
-    }
-
-    st = apple_isp_calc_frame_layout(Ctx->RequestedOutputFormat,
-                                     meta.width, meta.height, &dst_layout);
-    if (st != APPLE_ISP_OK) {
-        status = AppCamStatusToNt(st);
-        goto cleanup;
-    }
-
-    /* Validate source NV12 slot geometry & capacity before touching pixel planes */
-    if (meta.width != Ctx->Isp.active_width ||
-        meta.height != Ctx->Isp.active_height ||
-        Ctx->Isp.active_layout.total_bytes == 0u ||
-        slot->capacity_bytes < Ctx->Isp.active_layout.total_bytes ||
-        meta.y_stride < meta.width ||
-        meta.uv_stride < meta.width ||
-        (SIZE_T)dst_layout.total_bytes > (((SIZE_T)-1) - sizeof(APPCAM_FRAME_HEADER))) {
-        status = STATUS_DATA_ERROR;
-        goto cleanup;
-    }
-
-    status = WdfRequestRetrieveOutputBuffer(Request,
-                                            sizeof(APPCAM_FRAME_HEADER) + (SIZE_T)dst_layout.total_bytes,
-                                            (PVOID *)&out_buf, &out_len);
-    if (!NT_SUCCESS(status)) {
-        goto cleanup;
-    }
-
-    hdr       = (PAPPCAM_FRAME_HEADER)out_buf;
-    pixel_dst = out_buf + sizeof(APPCAM_FRAME_HEADER);
-    pixel_cap = out_len - sizeof(APPCAM_FRAME_HEADER);
-
-    y_plane  = (const uint8_t *)slot->va;
-    uv_plane = y_plane + (SIZE_T)Ctx->Isp.active_layout.y_plane_bytes;
-
-    if (Ctx->RequestedOutputFormat == APPLE_ISP_FMT_NV12) {
-        if (pixel_cap < (SIZE_T)dst_layout.total_bytes ||
-            slot->capacity_bytes < dst_layout.total_bytes) {
-            status = STATUS_BUFFER_TOO_SMALL;
-            goto cleanup;
+    if (Pin->ConnectionFormat != NULL) {
+        if (!AppCamValidateVideoFormat((const KS_DATAFORMAT_VIDEOINFOHEADER *)Pin->ConnectionFormat,
+                                       &w, &h, &fourCc, &frameSz)) {
+            return STATUS_NO_MATCH;
         }
-        RtlCopyMemory(pixel_dst, y_plane, (SIZE_T)dst_layout.total_bytes);
-        st = APPLE_ISP_OK;
-    } else if (Ctx->RequestedOutputFormat == APPLE_ISP_FMT_YUY2) {
-        st = apple_isp_nv12_to_yuy2(y_plane, uv_plane,
-                                    meta.y_stride, meta.uv_stride,
-                                    meta.width, meta.height,
-                                    pixel_dst, dst_layout.y_stride, pixel_cap);
-    } else {
-        st = apple_isp_nv12_to_bgra32(y_plane, uv_plane,
-                                      meta.y_stride, meta.uv_stride,
-                                      meta.width, meta.height,
-                                      pixel_dst, dst_layout.y_stride, pixel_cap);
     }
 
-    if (st != APPLE_ISP_OK) {
-        status = AppCamStatusToNt(st);
-        goto cleanup;
+    pinCtx = (PAPPCAM_PIN_CONTEXT)ExAllocatePool2(POOL_FLAG_NON_PAGED,
+                                                  sizeof(APPCAM_PIN_CONTEXT),
+                                                  APPCAM_POOL_TAG);
+    if (pinCtx == NULL) {
+        return STATUS_INSUFFICIENT_RESOURCES;
     }
+    RtlZeroMemory(pinCtx, sizeof(*pinCtx));
+    pinCtx->DevCtx          = devCtx;
+    pinCtx->Pin             = Pin;
+    pinCtx->Width           = w;
+    pinCtx->Height          = h;
+    pinCtx->FourCc          = fourCc;
+    pinCtx->FrameSize       = frameSz;
+    pinCtx->AvgTimePerFrame = APPCAM_FRAME_INTERVAL_30;
+    pinCtx->CurrentState    = KSSTATE_STOP;
 
-    RtlZeroMemory(hdr, sizeof(*hdr));
-    hdr->StructSize     = (UINT32)sizeof(APPCAM_FRAME_HEADER);
-    hdr->Width          = dst_layout.width;
-    hdr->Height         = dst_layout.height;
-    hdr->OutputFormat   = (UINT32)dst_layout.format;
-    hdr->StrideBytes    = dst_layout.y_stride;
-    hdr->PayloadBytes   = dst_layout.total_bytes;
-    hdr->Flags          = meta.flags;
-    hdr->ExposureUs     = meta.exposure_us;
-    hdr->IsoGain        = meta.iso_gain;
-    hdr->WbTempKelvin   = meta.wb_temp_kelvin;
-    hdr->Sequence       = meta.sequence;
-    hdr->TimestampNs    = meta.timestamp_ns;
-    hdr->Timestamp100Ns = meta.timestamp_100ns;
+    status = KsAddItemToObjectBag(Pin->Bag, pinCtx, AppCamPinCleanup);
+    if (!NT_SUCCESS(status)) {
+        ExFreePoolWithTag(pinCtx, APPCAM_POOL_TAG);
+        return status;
+    }
+    Pin->Context = pinCtx;
 
-    *BytesOut = sizeof(APPCAM_FRAME_HEADER) + (SIZE_T)dst_layout.total_bytes;
-    status = STATUS_SUCCESS;
-
-cleanup:
-    /* Always re-queue a dequeued slot back to ISP BUF_H2T ring even on caller buffer error */
-    if (dequeued &&
-        Ctx->Isp.stream_state == APPLE_ISP_STREAM_STREAMING &&
-        !Ctx->Isp.slots[target_slot].inflight &&
-        !AppCamIsSlotInCaptureQueue(&Ctx->Isp.capture_queue, target_slot)) {
-        (void)apple_isp_cmd_queue_buffer(&Ctx->Isp, target_slot);
+    /* Update allocator framing to exact frame size for FrameServer buffer allocation */
+    status = KsEdit(Pin, &Pin->Descriptor, APPCAM_POOL_TAG);
+    if (NT_SUCCESS(status)) {
+        status = KsEdit(Pin, &Pin->Descriptor->AllocatorFraming, APPCAM_POOL_TAG);
+        if (NT_SUCCESS(status)) {
+            PKSALLOCATOR_FRAMING_EX framing =
+                (PKSALLOCATOR_FRAMING_EX)Pin->Descriptor->AllocatorFraming;
+            framing->FramingItem[0].Frames = APPCAM_CAPTURE_SLOT_COUNT;
+            framing->FramingItem[0].PhysicalRange.MinFrameSize = frameSz;
+            framing->FramingItem[0].PhysicalRange.MaxFrameSize = frameSz;
+            framing->FramingItem[0].PhysicalRange.Stepping     = 0u;
+            framing->FramingItem[0].FramingRange.Range.MinFrameSize = frameSz;
+            framing->FramingItem[0].FramingRange.Range.MaxFrameSize = frameSz;
+            framing->FramingItem[0].FramingRange.Range.Stepping     = 0u;
+        }
+    }
+    if (NT_SUCCESS(status)) {
+        Pin->StreamHeaderSize = sizeof(KSSTREAM_HEADER) + sizeof(KS_FRAME_INFO);
     }
     return status;
 }
 
-VOID AppCamEvtIoDeviceControl(WDFQUEUE Queue,
-                              WDFREQUEST Request,
-                              SIZE_T OutputBufferLength,
-                              SIZE_T InputBufferLength,
-                              ULONG IoControlCode)
+static NTSTATUS AppCamPinClose(_In_ PKSPIN Pin, _In_ PIRP Irp)
 {
-    WDFDEVICE device = WdfIoQueueGetDevice(Queue);
-    PAPPCAM_DEVICE_CONTEXT ctx = AppCamGetDeviceContext(device);
-    NTSTATUS status = STATUS_INVALID_DEVICE_REQUEST;
-    SIZE_T bytes_out = 0u;
+    PAPPCAM_PIN_CONTEXT pinCtx = (Pin != NULL) ? (PAPPCAM_PIN_CONTEXT)Pin->Context : NULL;
 
-    UNREFERENCED_PARAMETER(InputBufferLength);
+    UNREFERENCED_PARAMETER(Irp);
 
-    if (ctx == NULL || !ctx->HardwareReady) {
-        WdfRequestComplete(Request, STATUS_DEVICE_NOT_READY);
-        return;
-    }
+    if (pinCtx != NULL && pinCtx->DevCtx != NULL) {
+        PAPPCAM_DEVICE_CONTEXT devCtx = pinCtx->DevCtx;
+        KIRQL oldIrql;
 
-    WdfWaitLockAcquire(ctx->IspLock, NULL);
-    if (!ctx->HardwareReady) {
-        WdfWaitLockRelease(ctx->IspLock);
-        WdfRequestComplete(Request, STATUS_DEVICE_NOT_READY);
-        return;
-    }
-
-    switch (IoControlCode) {
-    case IOCTL_APPCAM_GET_CAPS:
-        status = AppCamHandleGetCaps(ctx, Request, &bytes_out);
-        break;
-    case IOCTL_APPCAM_START_STREAM:
-        status = AppCamHandleStartStream(ctx, Request);
-        break;
-    case IOCTL_APPCAM_STOP_STREAM:
-        status = AppCamHandleStopStream(ctx);
-        break;
-    case IOCTL_APPCAM_READ_FRAME:
-        status = AppCamHandleReadFrame(ctx, Request, &bytes_out);
-        break;
-    case IOCTL_APPCAM_SET_CONTROL:
-        status = AppCamHandleSetControl(ctx, Request);
-        break;
-    case IOCTL_APPCAM_ENUM_FORMATS:
-        status = AppCamHandleEnumFormats(ctx, Request, &bytes_out);
-        break;
-    case IOCTL_APPCAM_SET_FORMAT:
-        status = AppCamHandleSetFormat(ctx, Request, OutputBufferLength, &bytes_out);
-        break;
-    case IOCTL_APPCAM_GET_FW_DIAG:
-        status = AppCamHandleGetFwDiag(ctx, Request, &bytes_out);
-        break;
-    default:
-        status = STATUS_INVALID_DEVICE_REQUEST;
-        break;
-    }
-
-    WdfWaitLockRelease(ctx->IspLock);
-    WdfRequestCompleteWithInformation(Request, status, bytes_out);
-}
-
-/* ==========================================================================
- * PnP & Power Lifecycle (PrepareHardware / ReleaseHardware / D0Entry / D0Exit)
- * ========================================================================== */
-
-static VOID AppCamCleanupHardwareResources(PAPPCAM_DEVICE_CONTEXT Ctx)
-{
-    if (Ctx == NULL) {
-        return;
-    }
-
-    /* Synchronize with DIRQL ISR FIRST before unmapping any MMIO BARs */
-    if (Ctx->Interrupt != NULL && Ctx->HardwareReady) {
-        WdfInterruptAcquireLock(Ctx->Interrupt);
-        Ctx->HardwareReady = FALSE;
-        Ctx->IsrMboxHead   = 0u;
-        Ctx->IsrMboxTail   = 0u;
-        Ctx->IsrMboxCount  = 0u;
-        WdfInterruptReleaseLock(Ctx->Interrupt);
-    } else {
-        Ctx->HardwareReady = FALSE;
-        Ctx->IsrMboxHead   = 0u;
-        Ctx->IsrMboxTail   = 0u;
-        Ctx->IsrMboxCount  = 0u;
-    }
-    Ctx->DartHwOnline = FALSE;
-
-    for (ULONG i = 0u; i < APPCAM_MAX_RTKIT_DMA_BUFS; ++i) {
-        AppCamFreeDmaBuffer(&Ctx->RtkitBufs[i]);
-    }
-    Ctx->RtkitBufCount = 0u;
-
-    AppCamFreeDmaBuffer(&Ctx->SetfileDmaBuf);
-    Ctx->SetfilePayloadBytes = 0u;
-
-    for (ULONG i = 0u; i < APPCAM_FRAME_RING_SLOTS; ++i) {
-        AppCamFreeDmaBuffer(&Ctx->FrameBufs[i]);
-    }
-    AppCamFreeDmaBuffer(&Ctx->IpcRingBuf);
-    AppCamFreeDmaBuffer(&Ctx->DartPteBuf);
-
-    for (ULONG i = 0u; i < Ctx->MmioCount; ++i) {
-        if (Ctx->Mmio[i].VirtBase != NULL) {
-            MmUnmapIoSpace(Ctx->Mmio[i].VirtBase, Ctx->Mmio[i].Length);
-            Ctx->Mmio[i].VirtBase = NULL;
+        KeAcquireSpinLock(&devCtx->CispLock, &oldIrql);
+        if (devCtx->ActivePin == Pin) {
+            devCtx->ActivePin         = NULL;
+            devCtx->DpcServiceEnabled = FALSE;
         }
-    }
-    Ctx->MmioCount = 0u;
-}
+        KeReleaseSpinLock(&devCtx->CispLock, oldIrql);
+        (VOID)KeFlushQueuedDpcs();
 
-NTSTATUS AppCamEvtDevicePrepareHardware(WDFDEVICE Device,
-                                        WDFCMRESLIST ResourcesRaw,
-                                        WDFCMRESLIST ResourcesTranslated)
-{
-    PAPPCAM_DEVICE_CONTEXT ctx = AppCamGetDeviceContext(Device);
-    ULONG count = WdfCmResourceListGetCount(ResourcesTranslated);
-    NTSTATUS status;
-    apple_isp_mmio_ops_t mmio_ops;
-    apple_isp_rtkit_alloc_ops_t alloc_ops;
-    apple_isp_frame_layout_t max_layout;
-    apple_isp_status_t st;
-
-    PAGED_CODE();
-    UNREFERENCED_PARAMETER(ResourcesRaw);
-
-    ctx->MmioCount     = 0u;
-    ctx->HardwareReady = FALSE;
-
-    for (ULONG i = 0u; i < count; ++i) {
-        PCM_PARTIAL_RESOURCE_DESCRIPTOR desc =
-            WdfCmResourceListGetDescriptor(ResourcesTranslated, i);
-        if (desc == NULL) {
-            continue;
+        if (pinCtx->StreamActive) {
+            (VOID)apple_isp_cisp_stop_streaming(&devCtx->Cisp);
+            pinCtx->StreamActive = FALSE;
+            AppCamPublishTelemetry(devCtx);
         }
-        if (desc->Type == CmResourceTypeMemory &&
-            desc->u.Memory.Length > 0u &&
-            ctx->MmioCount < APPCAM_MAX_MMIO_REGIONS) {
-            SIZE_T len = (SIZE_T)desc->u.Memory.Length;
-            PVOID va = MmMapIoSpaceEx(desc->u.Memory.Start, len, PAGE_READWRITE | PAGE_NOCACHE);
-            if (va == NULL) {
-                AppCamCleanupHardwareResources(ctx);
-                return STATUS_INSUFFICIENT_RESOURCES;
-            }
-            ctx->Mmio[ctx->MmioCount].PhysBase = desc->u.Memory.Start;
-            ctx->Mmio[ctx->MmioCount].Length   = len;
-            ctx->Mmio[ctx->MmioCount].VirtBase = va;
-            ctx->MmioCount++;
-        }
-    }
-
-    if (ctx->MmioCount == 0u) {
-        return STATUS_DEVICE_CONFIGURATION_ERROR;
-    }
-
-    AppCamDetectProfileFromHid(ctx, Device);
-    AppCamClassifyMmioRegions(ctx);
-
-    /* Safety gate: refuse to program DART registers if no validated dart-isp BAR was found */
-    if (!ctx->HasDartRegion) {
-        DbgPrintEx(DPFLTR_IHVVIDEO_ID, DPFLTR_ERROR_LEVEL,
-                   "AppleCamera: No valid dart-isp BAR found among %lu MMIO regions; refusing to write DART registers.\n",
-                   ctx->MmioCount);
-        AppCamCleanupHardwareResources(ctx);
-        return STATUS_DEVICE_CONFIGURATION_ERROR;
-    }
-
-    /* Refine generic ACPI\APPL000B using mapped BAR0/DART physical base */
-    if (ctx->ProfileFromGenericHid) {
-        uint64_t isp_pa  = (uint64_t)ctx->Mmio[ctx->IspRegionIdx].PhysBase.QuadPart;
-        uint64_t dart_pa = ctx->HasDartRegion
-                               ? (uint64_t)ctx->Mmio[ctx->DartRegionIdx].PhysBase.QuadPart
-                               : 0ULL;
-        uint32_t dart_sz = ctx->HasDartRegion
-                               ? (uint32_t)ctx->Mmio[ctx->DartRegionIdx].Length
-                               : 0u;
-        const apple_isp_soc_profile_t *refined =
-            apple_isp_find_profile_by_base(isp_pa, dart_pa, dart_sz);
-        if (refined != NULL) {
-            ctx->Profile = refined;
-        }
-    }
-
-    if (ctx->Profile == NULL) {
-        AppCamCleanupHardwareResources(ctx);
-        return STATUS_DEVICE_CONFIGURATION_ERROR;
-    }
-
-    /* Create 64-bit Packet DMA Enabler in PrepareHardware (matches proven M2 ACPI DMA path) */
-    if (ctx->DmaEnabler == NULL) {
-        WDF_DMA_ENABLER_CONFIG dma_cfg;
-        WDF_DMA_ENABLER_CONFIG_INIT(&dma_cfg, WdfDmaProfilePacket64, APPCAM_MAX_DMA_TRANSFER);
-        status = WdfDmaEnablerCreate(Device, &dma_cfg, WDF_NO_OBJECT_ATTRIBUTES, &ctx->DmaEnabler);
-        if (!NT_SUCCESS(status)) {
-            AppCamCleanupHardwareResources(ctx);
-            return status;
-        }
-    }
-
-    /* Allocate 64-bit DMA common buffers (16 KiB aligned via WdfCommonBufferCreateWithConfig) */
-    status = AppCamAllocDmaBuffer(ctx, APPCAM_DART_PTE_COUNT * sizeof(uint64_t), &ctx->DartPteBuf);
-    if (!NT_SUCCESS(status)) {
-        AppCamCleanupHardwareResources(ctx);
-        return status;
-    }
-
-    status = AppCamAllocDmaBuffer(ctx, APPLE_ISP_IPC_TOTAL_RING_BYTES, &ctx->IpcRingBuf);
-    if (!NT_SUCCESS(status)) {
-        AppCamCleanupHardwareResources(ctx);
-        return status;
-    }
-
-    st = apple_isp_calc_frame_layout(APPLE_ISP_FMT_NV12,
-                                     ctx->Profile->max_width,
-                                     ctx->Profile->max_height,
-                                     &max_layout);
-    if (st != APPLE_ISP_OK) {
-        AppCamCleanupHardwareResources(ctx);
-        return AppCamStatusToNt(st);
-    }
-
-    for (ULONG s = 0u; s < APPCAM_FRAME_RING_SLOTS; ++s) {
-        status = AppCamAllocDmaBuffer(ctx, (SIZE_T)max_layout.total_bytes, &ctx->FrameBufs[s]);
-        if (!NT_SUCCESS(status)) {
-            AppCamCleanupHardwareResources(ctx);
-            return status;
-        }
-    }
-
-    /* Non-invasive read-only probe of dart-isp PARAMS1 before programming DART registers */
-    {
-        uint32_t dart_p1 = AppCamProbeBar32(ctx, ctx->DartRegionIdx, APPLE_DART_PARAMS1);
-        ctx->DartHwOnline = (dart_p1 != 0u && dart_p1 != 0xFFFFFFFFu);
-        if (!ctx->DartHwOnline) {
-            DbgPrintEx(DPFLTR_IHVVIDEO_ID, DPFLTR_WARNING_LEVEL,
-                       "AppleCamera: dart-isp BAR%lu PARAMS1=0x%08X (clock-gated/offline); using SW DART shadow mode.\n",
-                       ctx->DartRegionIdx, dart_p1);
-        }
-    }
-
-    RtlZeroMemory(&mmio_ops, sizeof(mmio_ops));
-    mmio_ops.ctx     = ctx;
-    mmio_ops.read32  = AppCamMmioRead32;
-    mmio_ops.write32 = AppCamMmioWrite32;
-    mmio_ops.read64  = AppCamMmioRead64;
-    mmio_ops.write64 = AppCamMmioWrite64;
-    mmio_ops.udelay  = AppCamMmioUdelay;
-
-    RtlZeroMemory(&alloc_ops, sizeof(alloc_ops));
-    alloc_ops.ctx       = ctx;
-    alloc_ops.alloc_dma = AppCamRtkitAllocDma;
-    alloc_ops.free_dma  = AppCamRtkitFreeDma;
-
-    st = apple_isp_dev_init(&ctx->Isp,
-                            ctx->Profile,
-                            &mmio_ops,
-                            &alloc_ops,
-                            (uint64_t *)ctx->DartPteBuf.VirtAddr,
-                            APPCAM_DART_PTE_COUNT,
-                            (uint64_t)ctx->DartPteBuf.PhysAddr.QuadPart,
-                            ctx->IpcRingBuf.VirtAddr,
-                            (uint64_t)ctx->IpcRingBuf.PhysAddr.QuadPart,
-                            ctx->IpcRingBuf.Length);
-    if (st == APPLE_ISP_ERR_TIMEOUT && ctx->DartHwOnline) {
-        DbgPrintEx(DPFLTR_IHVVIDEO_ID, DPFLTR_WARNING_LEVEL,
-                   "AppleCamera: dart-isp TLB flush timed out during PrepareHardware; retrying in SW DART shadow mode.\n");
-        ctx->DartHwOnline = FALSE;
-        st = apple_isp_dev_init(&ctx->Isp,
-                                ctx->Profile,
-                                &mmio_ops,
-                                &alloc_ops,
-                                (uint64_t *)ctx->DartPteBuf.VirtAddr,
-                                APPCAM_DART_PTE_COUNT,
-                                (uint64_t)ctx->DartPteBuf.PhysAddr.QuadPart,
-                                ctx->IpcRingBuf.VirtAddr,
-                                (uint64_t)ctx->IpcRingBuf.PhysAddr.QuadPart,
-                                ctx->IpcRingBuf.Length);
-    }
-    if (st != APPLE_ISP_OK) {
-        AppCamCleanupHardwareResources(ctx);
-        return AppCamStatusToNt(st);
-    }
-
-    for (uint32_t s = 0u; s < APPCAM_FRAME_RING_SLOTS; ++s) {
-        st = apple_isp_register_frame_slot(&ctx->Isp,
-                                           s,
-                                           ctx->FrameBufs[s].VirtAddr,
-                                           (uint64_t)ctx->FrameBufs[s].PhysAddr.QuadPart,
-                                           (uint32_t)ctx->FrameBufs[s].Length);
-        if (st != APPLE_ISP_OK) {
-            AppCamCleanupHardwareResources(ctx);
-            return AppCamStatusToNt(st);
-        }
-    }
-
-    ctx->RequestedOutputFormat = APPLE_ISP_FMT_NV12;
-
-    /* Load ISP firmware & per-sensor calibration blobs gracefully (non-fatal if absent) */
-    AppCamLoadFirmwareAndCalibration(ctx);
-
-    /* Update camera device interface friendly names with exact detected SoC camera name */
-    {
-        PCWSTR friendly = AppCamFriendlyNameForProfile(ctx->Profile);
-        AppCamSetInterfaceFriendlyName(Device, &g_AppCamKsCategoryVideoCamera, friendly);
-        AppCamSetInterfaceFriendlyName(Device, &g_AppCamKsCategoryCapture, friendly);
-        AppCamSetInterfaceFriendlyName(Device, &g_AppCamDevIfVideoCapture, friendly);
-    }
-
-    ctx->HardwareReady = TRUE;
-    return STATUS_SUCCESS;
-}
-
-NTSTATUS AppCamEvtDeviceReleaseHardware(WDFDEVICE Device, WDFCMRESLIST ResourcesTranslated)
-{
-    PAPPCAM_DEVICE_CONTEXT ctx = AppCamGetDeviceContext(Device);
-
-    PAGED_CODE();
-    UNREFERENCED_PARAMETER(ResourcesTranslated);
-
-    if (ctx != NULL) {
-        WdfWaitLockAcquire(ctx->IspLock, NULL);
-        if (ctx->HardwareReady) {
-            (void)apple_isp_cmd_stop_stream(&ctx->Isp);
-            (void)apple_isp_cmd_power_down(&ctx->Isp);
-        }
-        AppCamCleanupHardwareResources(ctx);
-        WdfWaitLockRelease(ctx->IspLock);
     }
     return STATUS_SUCCESS;
 }
 
-NTSTATUS AppCamEvtDeviceD0Entry(WDFDEVICE Device, WDF_POWER_DEVICE_STATE PreviousState)
+static NTSTATUS AppCamPinSetDeviceState(_In_ PKSPIN Pin,
+                                        _In_ KSSTATE ToState,
+                                        _In_ KSSTATE FromState)
 {
-    PAPPCAM_DEVICE_CONTEXT ctx = AppCamGetDeviceContext(Device);
-    apple_isp_status_t st = APPLE_ISP_OK;
+    PAPPCAM_PIN_CONTEXT pinCtx = (Pin != NULL) ? (PAPPCAM_PIN_CONTEXT)Pin->Context : NULL;
+    PAPPCAM_DEVICE_CONTEXT devCtx;
+    NTSTATUS status = STATUS_SUCCESS;
 
-    UNREFERENCED_PARAMETER(PreviousState);
-
-    if (ctx == NULL || !ctx->HardwareReady) {
+    if (pinCtx == NULL || pinCtx->DevCtx == NULL) {
         return STATUS_DEVICE_NOT_READY;
     }
+    devCtx = pinCtx->DevCtx;
 
-    WdfWaitLockAcquire(ctx->IspLock, NULL);
-    if (!ctx->FwDiag.fw_valid) {
-        /* Graceful degradation when ISP firmware blob is absent/invalid on M2:
-         * NEVER probe or cold-boot an uninitialized/power-gated ISP ASC in D0Entry
-         * (m1n1 leaves ISP_PMGR power-gated and touching unpowered BAR0 risks SError
-         * or Code-10). Stay cleanly in POWERED_OFF with Problem=0 (OK) so GET_CAPS
-         * and GET_FW_DIAG work immediately.
+    switch (ToState) {
+    case KSSTATE_STOP:
+        if (pinCtx->StreamActive) {
+            KIRQL oldIrql;
+            KeAcquireSpinLock(&devCtx->CispLock, &oldIrql);
+            if (devCtx->ActivePin == Pin) {
+                devCtx->ActivePin         = NULL;
+                devCtx->DpcServiceEnabled = FALSE;
+            }
+            KeReleaseSpinLock(&devCtx->CispLock, oldIrql);
+            (VOID)KeFlushQueuedDpcs();
+
+            (VOID)apple_isp_cisp_stop_streaming(&devCtx->Cisp);
+            pinCtx->StreamActive = FALSE;
+        }
+        pinCtx->FrameNumber   = 0ULL;
+        pinCtx->DroppedFrames = 0ULL;
+        AppCamPublishTelemetry(devCtx);
+        break;
+
+    case KSSTATE_ACQUIRE:
+        break;
+
+    case KSSTATE_PAUSE:
+        if (FromState == KSSTATE_RUN && pinCtx->StreamActive) {
+            KIRQL oldIrql;
+            KeAcquireSpinLock(&devCtx->CispLock, &oldIrql);
+            if (devCtx->ActivePin == Pin) {
+                devCtx->ActivePin         = NULL;
+                devCtx->DpcServiceEnabled = FALSE;
+            }
+            KeReleaseSpinLock(&devCtx->CispLock, oldIrql);
+            (VOID)KeFlushQueuedDpcs();
+
+            (VOID)apple_isp_cisp_stop_streaming(&devCtx->Cisp);
+            pinCtx->StreamActive = FALSE;
+            AppCamPublishTelemetry(devCtx);
+        }
+        break;
+
+    case KSSTATE_RUN:
+    {
+        apple_isp_status_t ispSt;
+        KIRQL oldIrql;
+
+        /* Keep DPC servicing disabled during synchronous boot/configure/start */
+        KeAcquireSpinLock(&devCtx->CispLock, &oldIrql);
+        devCtx->DpcServiceEnabled = FALSE;
+        devCtx->ActivePin         = NULL;
+        KeReleaseSpinLock(&devCtx->CispLock, oldIrql);
+        (VOID)KeFlushQueuedDpcs();
+
+        /*
+         * Start real T8112 ASC7 CISP capture stream.
+         * Fail-closed: if mbox BAR or EL2 firmware segments are unavailable,
+         * returns STATUS_DEVICE_NOT_READY and publishes exact CamInitStage.
          */
-        WdfWaitLockRelease(ctx->IspLock);
-        return STATUS_SUCCESS;
+        ispSt = apple_isp_cisp_start_streaming(&devCtx->Cisp,
+                                               pinCtx->Width,
+                                               pinCtx->Height,
+                                               APPCAM_CAPTURE_SLOT_COUNT);
+        if (ispSt != APPLE_ISP_OK) {
+            pinCtx->StreamActive = FALSE;
+            status = STATUS_DEVICE_NOT_READY;
+        } else {
+            pinCtx->StreamActive = TRUE;
+            KeAcquireSpinLock(&devCtx->CispLock, &oldIrql);
+            devCtx->ActivePin         = Pin;
+            devCtx->DpcServiceEnabled = TRUE;
+            KeReleaseSpinLock(&devCtx->CispLock, oldIrql);
+            status = STATUS_SUCCESS;
+        }
+        AppCamPublishTelemetry(devCtx);
+        break;
     }
 
-    /* Firmware is present & verified (disk blob or EL2/iBoot pre-booted RAM firmware):
-     * prefer warm attach, push setfile, and NEVER fail D0Entry with Code 10 if CISP/RTKit
-     * handshake times out on live silicon — preserve Problem=0 (OK) so diagnostics stay live. */
-    st = AppCamTryBootAndStageSetfile(ctx);
-    if (st != APPLE_ISP_OK) {
-        DbgPrintEx(DPFLTR_IHVVIDEO_ID, DPFLTR_WARNING_LEVEL,
-                   "AppleCamera: D0Entry ISP warm-attach/boot returned %d; staying in POWERED_OFF (Problem=0 OK).\n",
-                   (int)st);
-        ctx->Isp.stream_state = APPLE_ISP_STREAM_POWERED_OFF;
+    default:
+        break;
     }
-    WdfWaitLockRelease(ctx->IspLock);
 
-    return STATUS_SUCCESS;
+    if (NT_SUCCESS(status)) {
+        pinCtx->CurrentState = ToState;
+    }
+    return status;
 }
 
-NTSTATUS AppCamEvtDeviceD0Exit(WDFDEVICE Device, WDF_POWER_DEVICE_STATE TargetState)
+static NTSTATUS AppCamPinProcess(_In_ PKSPIN Pin)
 {
-    PAPPCAM_DEVICE_CONTEXT ctx = AppCamGetDeviceContext(Device);
+    PAPPCAM_PIN_CONTEXT pinCtx = (Pin != NULL) ? (PAPPCAM_PIN_CONTEXT)Pin->Context : NULL;
+    PAPPCAM_DEVICE_CONTEXT devCtx;
+    PKSSTREAM_POINTER leading;
+    KIRQL oldIrql;
+    int32_t slotIdx;
+    uint32_t seq = 0u;
+    uint64_t tsUs = 0ULL;
+    bool frameErr = false;
+    ULONG bytesWritten = 0u;
 
-    UNREFERENCED_PARAMETER(TargetState);
-
-    if (ctx != NULL && ctx->HardwareReady) {
-        WdfWaitLockAcquire(ctx->IspLock, NULL);
-        /* Automatically stop stream, power down ISP sensor, and turn privacy LED OFF on D3/Stop */
-        (void)apple_isp_cmd_stop_stream(&ctx->Isp);
-        (void)apple_isp_cmd_power_down(&ctx->Isp);
-        WdfWaitLockRelease(ctx->IspLock);
+    if (pinCtx == NULL || pinCtx->DevCtx == NULL || !pinCtx->StreamActive) {
+        return STATUS_PENDING;
     }
+    devCtx = pinCtx->DevCtx;
+
+    leading = KsPinGetLeadingEdgeStreamPointer(Pin, KSSTREAM_POINTER_STATE_LOCKED);
+    if (leading == NULL) {
+        return STATUS_PENDING;
+    }
+
+    KeAcquireSpinLock(&devCtx->CispLock, &oldIrql);
+    (VOID)apple_isp_cisp_service_t2h(&devCtx->Cisp);
+    slotIdx = apple_isp_cisp_pop_completed_frame(&devCtx->Cisp, &seq, &tsUs, &frameErr);
+    if (slotIdx >= 0 && (uint32_t)slotIdx < devCtx->Cisp.slot_count) {
+        const apple_isp_cisp_surf_t *srcSurf = &devCtx->Cisp.slots[slotIdx].surf;
+        PUCHAR dst = leading->OffsetOut.Data;
+        ULONG dstCap = leading->OffsetOut.Remaining;
+
+        if (!frameErr && srcSurf->virt != NULL && dst != NULL && dstCap >= pinCtx->FrameSize) {
+            if (pinCtx->FourCc == APPCAM_FOURCC_NV12) {
+                RtlCopyMemory(dst, srcSurf->virt, pinCtx->FrameSize);
+                bytesWritten = pinCtx->FrameSize;
+            } else if (pinCtx->FourCc == APPCAM_FOURCC_YUY2) {
+                const uint8_t *yPlane  = (const uint8_t *)srcSurf->virt;
+                const uint8_t *uvPlane = yPlane + (size_t)devCtx->Cisp.active_preset.plane_size[0];
+                if (apple_isp_nv12_to_yuy2(yPlane,
+                                           uvPlane,
+                                           devCtx->Cisp.active_preset.strides[0],
+                                           devCtx->Cisp.active_preset.strides[1],
+                                           pinCtx->Width,
+                                           pinCtx->Height,
+                                           (uint8_t *)dst,
+                                           pinCtx->Width * 2u,
+                                           (size_t)dstCap) == APPLE_ISP_OK) {
+                    bytesWritten = pinCtx->FrameSize;
+                }
+            }
+        } else {
+            pinCtx->DroppedFrames++;
+        }
+
+        (VOID)apple_isp_cisp_requeue_frame(&devCtx->Cisp, (uint32_t)slotIdx);
+        (VOID)apple_isp_cisp_submit_buffers(&devCtx->Cisp);
+    }
+    KeReleaseSpinLock(&devCtx->CispLock, oldIrql);
+
+    if (slotIdx < 0) {
+        KsStreamPointerUnlock(leading, FALSE);
+        return STATUS_PENDING;
+    }
+
+    pinCtx->FrameNumber++;
+    if (leading->StreamHeader != NULL) {
+        leading->StreamHeader->DataUsed                     = bytesWritten;
+        leading->StreamHeader->Duration                     = pinCtx->AvgTimePerFrame;
+        leading->StreamHeader->PresentationTime.Time        = (LONGLONG)(tsUs * 10ULL);
+        leading->StreamHeader->PresentationTime.Numerator   = 1;
+        leading->StreamHeader->PresentationTime.Denominator = 1;
+        leading->StreamHeader->OptionsFlags =
+            KSSTREAM_HEADER_OPTIONSF_TIMEVALID |
+            KSSTREAM_HEADER_OPTIONSF_DURATIONVALID |
+            KSSTREAM_HEADER_OPTIONSF_SPLICEPOINT;
+
+        if (leading->StreamHeader->Size >= sizeof(KSSTREAM_HEADER) + sizeof(KS_FRAME_INFO)) {
+            PKS_FRAME_INFO fi = (PKS_FRAME_INFO)(leading->StreamHeader + 1);
+            fi->ExtendedHeaderSize = sizeof(KS_FRAME_INFO);
+            fi->dwFrameFlags       = KS_VIDEO_FLAG_FRAME;
+            fi->PictureNumber      = (LONGLONG)pinCtx->FrameNumber;
+            fi->DropCount          = (LONGLONG)pinCtx->DroppedFrames;
+        }
+    }
+
+    KsStreamPointerAdvanceOffsetsAndUnlock(leading, 0u, bytesWritten, TRUE);
     return STATUS_SUCCESS;
 }
 
 /* ==========================================================================
- * DriverEntry & EvtDriverDeviceAdd
+ * AVStream Filter & Pin Descriptor Tables
  * ========================================================================== */
 
-NTSTATUS AppCamEvtDriverDeviceAdd(WDFDRIVER Driver, PWDFDEVICE_INIT DeviceInit)
+static const KSPIN_DISPATCH g_AppCamPinDispatch = {
+    AppCamPinCreate,        /* Create */
+    AppCamPinClose,         /* Close */
+    AppCamPinProcess,       /* Process */
+    NULL,                   /* Reset */
+    AppCamPinSetDataFormat, /* SetDataFormat */
+    AppCamPinSetDeviceState,/* SetDeviceState */
+    NULL,                   /* Connect */
+    NULL,                   /* Disconnect */
+    NULL,                   /* Clock */
+    NULL                    /* Allocator */
+};
+
+DECLARE_SIMPLE_FRAMING_EX(
+    g_AppCamPinAllocatorFraming,
+    STATIC_KSMEMORY_TYPE_KERNEL_NONPAGED,
+    KSALLOCATOR_REQUIREMENTF_SYSTEM_MEMORY | KSALLOCATOR_REQUIREMENTF_PREFERENCES_ONLY,
+    APPCAM_CAPTURE_SLOT_COUNT,
+    0u,
+    APPCAM_HD_NV12_BYTES,
+    APPCAM_FHD_NV12_BYTES
+);
+
+static const KSPIN_DESCRIPTOR_EX g_AppCamPinDescriptors[1] = {
+    {
+        &g_AppCamPinDispatch,
+        NULL,
+        {
+            0u,
+            NULL,
+            0u,
+            NULL,
+            SIZEOF_ARRAY(g_AppCamPinDataRanges),
+            g_AppCamPinDataRanges,
+            KSPIN_DATAFLOW_OUT,
+            KSPIN_COMMUNICATION_BOTH,
+            &g_AppCamGuidPinCategoryCapture,
+            &g_AppCamGuidPinNameCapture,
+            { 0u }
+        },
+        KSPIN_FLAG_PROCESS_IN_RUN_STATE_ONLY | KSPIN_FLAG_DO_NOT_INITIATE_PROCESSING,
+        1u,
+        1u,
+        &g_AppCamPinAllocatorFraming,
+        AppCamPinIntersectHandler
+    }
+};
+
+static const GUID g_AppCamFilterCategories[3] = {
+    { STATIC_KSCATEGORY_VIDEO },
+    { STATIC_KSCATEGORY_CAPTURE },
+    { STATIC_KSCATEGORY_VIDEO_CAMERA }
+};
+
+static NTSTATUS AppCamFilterCreate(_In_ PKSFILTER Filter, _In_ PIRP Irp)
 {
-    WDF_PNPPOWER_EVENT_CALLBACKS pnp;
-    WDF_OBJECT_ATTRIBUTES dev_attrs;
-    WDF_OBJECT_ATTRIBUTES lock_attrs;
-    WDF_OBJECT_ATTRIBUTES queue_attrs;
-    WDF_INTERRUPT_CONFIG irq_cfg;
-    WDF_IO_QUEUE_CONFIG queue_cfg;
-    UNICODE_STRING dos_link;
-    WDFDEVICE device;
+    UNREFERENCED_PARAMETER(Filter);
+    UNREFERENCED_PARAMETER(Irp);
+    return STATUS_SUCCESS;
+}
+
+static const KSFILTER_DISPATCH g_AppCamFilterDispatch = {
+    AppCamFilterCreate,
+    NULL,
+    NULL,
+    NULL
+};
+
+static const KSFILTER_DESCRIPTOR g_AppCamFilterDescriptor = {
+    &g_AppCamFilterDispatch,
+    NULL,
+    KSFILTER_DESCRIPTOR_VERSION,
+    0u,
+    &g_AppCamGuidKsNameFilter,
+    DEFINE_KSFILTER_PIN_DESCRIPTORS(g_AppCamPinDescriptors),
+    DEFINE_KSFILTER_CATEGORIES(g_AppCamFilterCategories),
+    0u,
+    sizeof(KSNODE_DESCRIPTOR),
+    NULL,
+    0u,
+    NULL,
+    NULL
+};
+
+/* ==========================================================================
+ * AVStream Device PnP / Power Callbacks
+ * ========================================================================== */
+
+static VOID AppCamDeviceCleanup(_In_ PVOID Context)
+{
+    PAPPCAM_DEVICE_CONTEXT ctx = (PAPPCAM_DEVICE_CONTEXT)Context;
+    if (ctx != NULL) {
+        AppCamUnmapResources(ctx);
+        ExFreePoolWithTag(ctx, APPCAM_POOL_TAG);
+    }
+}
+
+static NTSTATUS AppCamDeviceAdd(_In_ PKSDEVICE Device)
+{
     PAPPCAM_DEVICE_CONTEXT ctx;
     NTSTATUS status;
 
-    PAGED_CODE();
-    UNREFERENCED_PARAMETER(Driver);
-
-    WDF_PNPPOWER_EVENT_CALLBACKS_INIT(&pnp);
-    pnp.EvtDevicePrepareHardware = AppCamEvtDevicePrepareHardware;
-    pnp.EvtDeviceReleaseHardware = AppCamEvtDeviceReleaseHardware;
-    pnp.EvtDeviceD0Entry         = AppCamEvtDeviceD0Entry;
-    pnp.EvtDeviceD0Exit          = AppCamEvtDeviceD0Exit;
-    WdfDeviceInitSetPnpPowerEventCallbacks(DeviceInit, &pnp);
-
-    WDF_OBJECT_ATTRIBUTES_INIT_CONTEXT_TYPE(&dev_attrs, APPCAM_DEVICE_CONTEXT);
-    status = WdfDeviceCreate(&DeviceInit, &dev_attrs, &device);
-    if (!NT_SUCCESS(status)) {
-        return status;
+    if (Device == NULL) {
+        return STATUS_INVALID_PARAMETER;
     }
 
-    ctx = AppCamGetDeviceContext(device);
+    ctx = (PAPPCAM_DEVICE_CONTEXT)ExAllocatePool2(POOL_FLAG_NON_PAGED,
+                                                  sizeof(APPCAM_DEVICE_CONTEXT),
+                                                  APPCAM_POOL_TAG);
+    if (ctx == NULL) {
+        return STATUS_INSUFFICIENT_RESOURCES;
+    }
     RtlZeroMemory(ctx, sizeof(*ctx));
-    ctx->Device                = device;
-    ctx->RequestedOutputFormat = APPLE_ISP_FMT_NV12;
+    ctx->KsDevice = Device;
+    KeInitializeSpinLock(&ctx->CispLock);
+    KeInitializeSpinLock(&ctx->DmaListLock);
+    KeInitializeDpc(&ctx->IrqDpc, AppCamIrqDpc, ctx);
 
-    /* Enforce 16 KiB DMA buffer alignment for Apple DART-ISP */
-    WdfDeviceSetAlignmentRequirement(device, APPLE_ISP_PAGE_SIZE - 1u);
-
-    WDF_OBJECT_ATTRIBUTES_INIT(&lock_attrs);
-    lock_attrs.ParentObject = device;
-    status = WdfWaitLockCreate(&lock_attrs, &ctx->IspLock);
+    status = KsAddItemToObjectBag(Device->Bag, ctx, AppCamDeviceCleanup);
     if (!NT_SUCCESS(status)) {
+        ExFreePoolWithTag(ctx, APPCAM_POOL_TAG);
         return status;
     }
-
-    /* ISP Mailbox Interrupt: DIRQL ISR (drains I2A FIFO) + Passive WorkItem */
-    WDF_INTERRUPT_CONFIG_INIT(&irq_cfg, AppCamEvtInterruptIsr, NULL);
-    irq_cfg.EvtInterruptWorkItem   = AppCamEvtInterruptWorkItem;
-    irq_cfg.AutomaticSerialization = FALSE;
-    status = WdfInterruptCreate(device, &irq_cfg, WDF_NO_OBJECT_ATTRIBUTES, &ctx->Interrupt);
-    if (!NT_SUCCESS(status)) {
-        return status;
-    }
-
-    /* Default IOCTL Queue (MUST be PASSIVE_LEVEL because IOCTLs acquire WdfWaitLock
-     * and may load firmware/setfile blobs via ZwCreateFile/ZwReadFile).
-     */
-    WDF_IO_QUEUE_CONFIG_INIT_DEFAULT_QUEUE(&queue_cfg, WdfIoQueueDispatchParallel);
-    queue_cfg.EvtIoDeviceControl = AppCamEvtIoDeviceControl;
-    WDF_OBJECT_ATTRIBUTES_INIT(&queue_attrs);
-    queue_attrs.ExecutionLevel = WdfExecutionLevelPassive;
-    status = WdfIoQueueCreate(device, &queue_cfg, &queue_attrs, &ctx->IoQueue);
-    if (!NT_SUCCESS(status)) {
-        return status;
-    }
-
-    /* Register standard Windows Camera / Video Capture & AppleCamera Control Interfaces */
-    status = WdfDeviceCreateDeviceInterface(device, &g_AppCamKsCategoryVideoCamera, NULL);
-    if (!NT_SUCCESS(status)) {
-        return status;
-    }
-    status = WdfDeviceCreateDeviceInterface(device, &g_AppCamKsCategoryCapture, NULL);
-    if (!NT_SUCCESS(status)) {
-        return status;
-    }
-    status = WdfDeviceCreateDeviceInterface(device, &g_AppCamDevIfVideoCapture, NULL);
-    if (!NT_SUCCESS(status)) {
-        return status;
-    }
-    status = WdfDeviceCreateDeviceInterface(device, &g_AppCamControlGuid, NULL);
-    if (!NT_SUCCESS(status)) {
-        return status;
-    }
-
-    /* Non-fatal Win32 fallback symlink (\\.\AppleCamera) for diagnostics */
-    RtlInitUnicodeString(&dos_link, APPCAM_DOS_DEVICE_NAME);
-    (void)WdfDeviceCreateSymbolicLink(device, &dos_link);
-
-    /* Set default camera FriendlyName property on all standard camera interfaces */
-    {
-        PCWSTR defaultName = AppCamFriendlyNameForProfile(NULL);
-        AppCamSetInterfaceFriendlyName(device, &g_AppCamKsCategoryVideoCamera, defaultName);
-        AppCamSetInterfaceFriendlyName(device, &g_AppCamKsCategoryCapture, defaultName);
-        AppCamSetInterfaceFriendlyName(device, &g_AppCamDevIfVideoCapture, defaultName);
-    }
-
+    Device->Context = ctx;
     return STATUS_SUCCESS;
 }
 
-NTSTATUS DriverEntry(PDRIVER_OBJECT DriverObject, PUNICODE_STRING RegistryPath)
+static NTSTATUS AppCamDevicePnpStart(_In_ PKSDEVICE Device,
+                                     _In_ PIRP Irp,
+                                     _In_opt_ PCM_RESOURCE_LIST TranslatedResourceList,
+                                     _In_opt_ PCM_RESOURCE_LIST UntranslatedResourceList)
 {
-    WDF_DRIVER_CONFIG config;
+    PAPPCAM_DEVICE_CONTEXT ctx = (Device != NULL) ? (PAPPCAM_DEVICE_CONTEXT)Device->Context : NULL;
+    apple_isp_mmio_ops_t mmioOps;
+    apple_isp_cisp_dma_ops_t dmaOps;
+    NTSTATUS status;
 
-    WDF_DRIVER_CONFIG_INIT(&config, AppCamEvtDriverDeviceAdd);
-    config.DriverPoolTag = APPCAM_POOL_TAG;
-    return WdfDriverCreate(DriverObject, RegistryPath, WDF_NO_OBJECT_ATTRIBUTES,
-                           &config, WDF_NO_HANDLE);
+    UNREFERENCED_PARAMETER(Irp);
+    UNREFERENCED_PARAMETER(UntranslatedResourceList);
+
+    if (ctx == NULL) {
+        return STATUS_DEVICE_NOT_READY;
+    }
+
+    /* Re-start safety: tear down prior mappings before applying new resources */
+    if (ctx->HardwareStarted) {
+        AppCamUnmapResources(ctx);
+        ctx->HardwareStarted = FALSE;
+    }
+
+    status = AppCamMapResources(ctx, TranslatedResourceList);
+    if (!NT_SUCCESS(status)) {
+        return status;
+    }
+
+    ctx->El2InfoValid = AppCamQueryEl2Info(&ctx->El2Info);
+    AppCamTryLoadSetfile(ctx);
+
+    RtlZeroMemory(&mmioOps, sizeof(mmioOps));
+    mmioOps.ctx     = ctx;
+    mmioOps.read32  = AppCamMmioRead32;
+    mmioOps.write32 = AppCamMmioWrite32;
+    mmioOps.read64  = AppCamMmioRead64;
+    mmioOps.write64 = AppCamMmioWrite64;
+    mmioOps.udelay  = AppCamUdelay;
+
+    RtlZeroMemory(&dmaOps, sizeof(dmaOps));
+    dmaOps.ctx       = ctx;
+    dmaOps.alloc_dma = AppCamDmaAlloc;
+    dmaOps.free_dma  = AppCamDmaFree;
+    dmaOps.wmb       = AppCamBarrier;
+    dmaOps.rmb       = AppCamBarrier;
+    dmaOps.time_us   = AppCamTimeUs;
+
+    (VOID)apple_isp_cisp_init(&ctx->Cisp,
+                              ctx->SocId,
+                              &mmioOps,
+                              &dmaOps,
+                              ctx->DartMask,
+                              ctx->HasPmgr ? true : false,
+                              ctx->HasMbox ? true : false,
+                              ctx->El2InfoValid ? &ctx->El2Info : NULL);
+
+    if (ctx->SetfileBuf != NULL && ctx->SetfileSize > 0u) {
+        (VOID)apple_isp_cisp_set_calibration(&ctx->Cisp, ctx->SetfileBuf, ctx->SetfileSize);
+    }
+
+    /*
+     * If live mbox BAR + EL2 firmware segments + DART are all ready, probe and
+     * detect the sensor immediately during Start (then cleanly suspend until
+     * FrameServer transitions Pin 0 to KSSTATE_RUN, matching Asahi probe!).
+     */
+    if (ctx->Cisp.stage == APPLE_ISP_STAGE_DART_READY) {
+        if (apple_isp_cisp_boot(&ctx->Cisp) == APPLE_ISP_OK) {
+            (VOID)apple_isp_cisp_detect_camera(&ctx->Cisp);
+            (VOID)apple_isp_cisp_shutdown(&ctx->Cisp);
+            if (ctx->Cisp.sensor_version != 0u) {
+                ctx->Cisp.stage = APPLE_ISP_STAGE_READY;
+            }
+        }
+    }
+
+    /* Register the AVStream filter factory under RefString "GLOBAL" to match INF */
+    if (!Device->Started && ctx->FilterFactory == NULL) {
+        KsAcquireDevice(Device);
+        status = KsCreateFilterFactory(Device->FunctionalDeviceObject,
+                                       &g_AppCamFilterDescriptor,
+                                       L"GLOBAL",
+                                       NULL,
+                                       KSCREATE_ITEM_FREEONSTOP,
+                                       NULL,
+                                       NULL,
+                                       &ctx->FilterFactory);
+        KsReleaseDevice(Device);
+        if (!NT_SUCCESS(status)) {
+            AppCamUnmapResources(ctx);
+            return status;
+        }
+    }
+
+    ctx->HardwareStarted = TRUE;
+    AppCamPublishTelemetry(ctx);
+    return STATUS_SUCCESS;
+}
+
+static VOID AppCamDevicePnpStop(_In_ PKSDEVICE Device, _In_ PIRP Irp)
+{
+    PAPPCAM_DEVICE_CONTEXT ctx = (Device != NULL) ? (PAPPCAM_DEVICE_CONTEXT)Device->Context : NULL;
+
+    UNREFERENCED_PARAMETER(Irp);
+
+    if (ctx != NULL) {
+        AppCamUnmapResources(ctx);
+        ctx->FilterFactory   = NULL;
+        ctx->HardwareStarted = FALSE;
+        AppCamPublishTelemetry(ctx);
+    }
+}
+
+static VOID AppCamDevicePnpRemove(_In_ PKSDEVICE Device, _In_ PIRP Irp)
+{
+    AppCamDevicePnpStop(Device, Irp);
+}
+
+static VOID AppCamDeviceSurpriseRemoval(_In_ PKSDEVICE Device, _In_ PIRP Irp)
+{
+    AppCamDevicePnpStop(Device, Irp);
+}
+
+static VOID AppCamDeviceSetPower(_In_ PKSDEVICE Device,
+                                 _In_ PIRP Irp,
+                                 _In_ DEVICE_POWER_STATE To,
+                                 _In_ DEVICE_POWER_STATE From)
+{
+    PAPPCAM_DEVICE_CONTEXT ctx = (Device != NULL) ? (PAPPCAM_DEVICE_CONTEXT)Device->Context : NULL;
+
+    UNREFERENCED_PARAMETER(Irp);
+
+    if (ctx == NULL) {
+        return;
+    }
+    if (To != PowerDeviceD0 && From == PowerDeviceD0) {
+        KIRQL oldIrql;
+        KeAcquireSpinLock(&ctx->CispLock, &oldIrql);
+        ctx->DpcServiceEnabled = FALSE;
+        ctx->ActivePin         = NULL;
+        KeReleaseSpinLock(&ctx->CispLock, oldIrql);
+        (VOID)KeFlushQueuedDpcs();
+
+        if (ctx->Cisp.streaming) {
+            (VOID)apple_isp_cisp_stop_streaming(&ctx->Cisp);
+        }
+        if (ctx->Cisp.fw_booted) {
+            (VOID)apple_isp_cisp_shutdown(&ctx->Cisp);
+        }
+        AppCamPublishTelemetry(ctx);
+    }
+}
+
+static const KSDEVICE_DISPATCH g_AppCamKsDeviceDispatch = {
+    AppCamDeviceAdd,            /* Add */
+    AppCamDevicePnpStart,       /* Start */
+    NULL,                       /* PostStart */
+    NULL,                       /* QueryStop */
+    NULL,                       /* CancelStop */
+    AppCamDevicePnpStop,        /* Stop */
+    NULL,                       /* QueryRemove */
+    NULL,                       /* CancelRemove */
+    AppCamDevicePnpRemove,      /* Remove */
+    NULL,                       /* QueryCapabilities */
+    AppCamDeviceSurpriseRemoval,/* SurpriseRemoval */
+    NULL,                       /* QueryPower */
+    AppCamDeviceSetPower,       /* SetPower */
+    NULL                        /* QueryInterface */
+};
+
+static const KSDEVICE_DESCRIPTOR g_AppCamKsDeviceDescriptor = {
+    &g_AppCamKsDeviceDispatch,
+    0u,
+    NULL,
+    KSDEVICE_DESCRIPTOR_VERSION,
+    0u
+};
+
+/* ==========================================================================
+ * DriverEntry & Unload (KMDF 1.33 Miniport + AVStream KsInitializeDriver)
+ * ========================================================================== */
+
+static VOID AppCamDriverUnload(_In_ PDRIVER_OBJECT DriverObject)
+{
+    if (g_AppCamKsDriverUnload != NULL) {
+        g_AppCamKsDriverUnload(DriverObject);
+        g_AppCamKsDriverUnload = NULL;
+    }
+#ifndef APPCAM_COMPILE_CHECK_NO_WDF
+    if (WdfGetDriver() != NULL) {
+        WdfDriverMiniportUnload(WdfGetDriver());
+    }
+#endif
+}
+
+DRIVER_INITIALIZE DriverEntry;
+
+NTSTATUS DriverEntry(_In_ PDRIVER_OBJECT DriverObject,
+                     _In_ PUNICODE_STRING RegistryPath)
+{
+    NTSTATUS status;
+
+#ifndef APPCAM_COMPILE_CHECK_NO_WDF
+    WDF_DRIVER_CONFIG wdfCfg;
+    WDF_DRIVER_CONFIG_INIT(&wdfCfg, WDF_NO_EVENT_CALLBACK);
+    wdfCfg.DriverInitFlags |= WdfDriverInitNoDispatchOverride;
+    wdfCfg.DriverPoolTag    = APPCAM_POOL_TAG;
+
+    status = WdfDriverCreate(DriverObject,
+                             RegistryPath,
+                             WDF_NO_OBJECT_ATTRIBUTES,
+                             &wdfCfg,
+                             WDF_NO_HANDLE);
+    if (!NT_SUCCESS(status)) {
+        return status;
+    }
+#endif
+
+    status = KsInitializeDriver(DriverObject,
+                                RegistryPath,
+                                &g_AppCamKsDeviceDescriptor);
+    if (!NT_SUCCESS(status)) {
+#ifndef APPCAM_COMPILE_CHECK_NO_WDF
+        if (WdfGetDriver() != NULL) {
+            WdfDriverMiniportUnload(WdfGetDriver());
+        }
+#endif
+        return status;
+    }
+
+    g_AppCamKsDriverUnload     = DriverObject->DriverUnload;
+    DriverObject->DriverUnload = AppCamDriverUnload;
+    return STATUS_SUCCESS;
 }

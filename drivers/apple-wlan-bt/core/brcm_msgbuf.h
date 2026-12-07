@@ -151,8 +151,9 @@ typedef enum brcm_ring_id {
 /* Broadcom CLM / TxCap chunk size (1024-byte chunks per wl_dload_data_t) */
 #define BRCM_DLOAD_CHUNK_BYTES          1024U
 
-/* Broadcom FullMAC asynchronous event framing (EtherType 0x886C) */
+/* Broadcom FullMAC asynchronous event framing (EtherType 0x886C) & EAPOL (0x888E) */
 #define BRCM_ETHERTYPE_BCM_EVENT        0x886CU
+#define BRCM_ETHERTYPE_EAPOL            0x888EU
 #define BRCM_EV_SET_SSID                0U
 #define BRCM_EV_DEAUTH                  5U
 #define BRCM_EV_DEAUTH_IND              6U
@@ -163,6 +164,8 @@ typedef enum brcm_ring_id {
 #define BRCM_EV_PSK_SUP                 46U
 #define BRCM_EV_IF                      54U
 #define BRCM_EV_ESCAN_RESULT            69U
+#define BRCM_EV_ASSOC_REQ_IE            87U
+#define BRCM_EV_ASSOC_RESP_IE           88U
 /* Upstream Linux brcmfmac/wcc/core.c: BRCMF_WCC_E_LAST = 213 -> DIV_ROUND_UP(213, 8) = 27.
  * BCM4387/4388 WCC firmware enforces a minimum length check on event_msgs (>= 27 bytes). */
 #define BRCM_EVENTING_MASK_LEN          27U
@@ -206,6 +209,7 @@ typedef enum brcm_ring_id {
 #define BRCM_WDI_TLV_CONNECTION_SETTINGS        0x003FU
 #define BRCM_WDI_TLV_EXTRA_ASSOC_REQ_IES        0x0040U
 #define BRCM_WDI_TLV_CIPHER_KEY_TKIP_KEY        0x0049U
+#define BRCM_WDI_TLV_CIPHER_KEY_TKIP_MIC        0x004AU
 #define BRCM_WDI_TLV_CIPHER_KEY_TKIP_INFO       0x004BU
 #define BRCM_WDI_TLV_PEER_MAC_ADDRESS           0x004CU
 #define BRCM_WDI_TLV_CIPHER_KEY_ID              0x004DU
@@ -857,6 +861,59 @@ brcm_status_t brcm_wdi_build_bss_entry_list_range(const brcm_bss_cache_t *cache,
                                                   uint32_t               *out_next_idx);
 
 /* Freestanding Windows WDI async indication TLV builders (dot11wificxtypes.hpp) */
+typedef struct brcm_assoc_info {
+    bool     valid;
+    uint32_t req_raw_len;   /* wl_assoc_info.req_len */
+    uint32_t resp_raw_len;  /* wl_assoc_info.resp_len */
+    uint32_t flags;         /* bit 0 = reassoc */
+    uint16_t req_cap;
+    uint16_t req_listen;
+    uint16_t resp_cap;
+    uint16_t resp_status;
+    uint16_t resp_aid;
+} brcm_assoc_info_t;
+
+typedef struct brcm_wdi_assoc_ies {
+    const uint8_t *assoc_req_ies;
+    size_t         assoc_req_ies_len;
+    const uint8_t *assoc_resp_ies;
+    size_t         assoc_resp_ies_len;
+    uint16_t       req_cap;             /* 0 = default from capability */
+    uint16_t       req_listen;          /* 0 = default 0x000A */
+    uint16_t       resp_cap;            /* 0 = default from capability */
+    uint16_t       resp_aid;            /* 0 = default 0xC001 */
+    uint8_t        negotiated_mfp;      /* BRCM_MFP_NONE/CAPABLE/REQUIRED sent to FW */
+    bool           has_negotiated_mfp;  /* true when negotiated_mfp is authoritative */
+} brcm_wdi_assoc_ies_t;
+
+/* Parse Broadcom WLC_GET_VAR("assoc_info") response & validate 802.11 IE chains */
+brcm_status_t brcm_msgbuf_parse_assoc_info(const uint8_t     *buf,
+                                           size_t             len,
+                                           brcm_assoc_info_t *out_info);
+
+size_t brcm_msgbuf_trim_assoc_ies(const uint8_t *buf,
+                                  size_t         buf_len,
+                                  size_t         hint_len,
+                                  bool           is_resp);
+
+brcm_status_t brcm_wdi_build_assoc_result_with_ies(const uint8_t             bssid[6],
+                                                   const uint8_t            *ssid,
+                                                   uint8_t                   ssid_len,
+                                                   const uint8_t            *beacon_ies,
+                                                   size_t                    beacon_ies_len,
+                                                   uint16_t                  beacon_period,
+                                                   uint16_t                  capability,
+                                                   const brcm_wdi_assoc_ies_t *assoc_ies,
+                                                   uint32_t                  assoc_status,
+                                                   uint32_t                  status_code,
+                                                   uint32_t                  auth_algo,
+                                                   uint32_t                  cipher_algo,
+                                                   uint32_t                  band_id,
+                                                   uint32_t                  phy_type,
+                                                   uint8_t                  *out_buf,
+                                                   size_t                    out_cap,
+                                                   size_t                   *out_len);
+
 brcm_status_t brcm_wdi_build_assoc_result_ex(const uint8_t  bssid[6],
                                              const uint8_t *ssid,
                                              uint8_t        ssid_len,
@@ -1009,6 +1066,44 @@ brcm_status_t brcm_dot11_to_eth(const uint8_t *dot11_frame,
                                 uint8_t       *out_eth,
                                 size_t         out_cap,
                                 size_t        *out_len);
+
+/* EAPOL (0x888E) Key-Info inspection & pre-association RX deferral FIFO */
+#define BRCM_EAPOL_RX_QUEUE_SLOTS       8U
+#define BRCM_EAPOL_RX_MAX_FRAME         512U
+
+typedef struct brcm_eapol_rx_slot {
+    uint16_t len;
+    uint8_t  data[BRCM_EAPOL_RX_MAX_FRAME];
+} brcm_eapol_rx_slot_t;
+
+typedef struct brcm_eapol_rx_queue {
+    brcm_eapol_rx_slot_t slots[BRCM_EAPOL_RX_QUEUE_SLOTS];
+    uint32_t             head;
+    uint32_t             tail;
+    uint32_t             count;
+    uint32_t             buffered_total;
+    uint32_t             dropped_overflow;
+} brcm_eapol_rx_queue_t;
+
+/*
+ * Returns true iff eth_frame is an Ethernet-II EAPOL (EtherType 0x888E) frame.
+ * When EAPOL Packet Type == 3 (EAPOL-Key) and length >= 21 bytes, extracts the
+ * big-endian 16-bit Key Information word (e.g. M1=0x008A, M2=0x010A, M3=0x13CA,
+ * M4=0x030A) into *out_key_info; otherwise sets *out_key_info = 0.
+ */
+bool brcm_eapol_parse_eth_key_info(const uint8_t *eth_frame,
+                                   size_t         eth_len,
+                                   uint16_t      *out_key_info);
+
+void brcm_eapol_rx_queue_init(brcm_eapol_rx_queue_t *q);
+void brcm_eapol_rx_queue_clear(brcm_eapol_rx_queue_t *q);
+bool brcm_eapol_rx_queue_push(brcm_eapol_rx_queue_t *q,
+                              const uint8_t         *eth_frame,
+                              size_t                 eth_len);
+bool brcm_eapol_rx_queue_pop(brcm_eapol_rx_queue_t *q,
+                             uint8_t               *out_buf,
+                             size_t                 out_cap,
+                             size_t                *out_len);
 
 #ifdef __cplusplus
 }

@@ -47,7 +47,7 @@ from typing import Any
 # Constants & Canonical Paths
 # ---------------------------------------------------------------------------
 
-W11_ROOT = Path(os.environ.get("W11_ROOT", "/Users/nikitasyzdykov/Desktop/w11"))
+W11_ROOT = Path(os.environ.get("W11_ROOT") or Path(__file__).resolve().parent.parent)
 W11_DEV = Path(os.environ.get("W11_DEV", "/Volumes/w11-dev"))
 W11_IMAGES = Path(os.environ.get("W11_IMAGES", str(W11_DEV / "images")))
 W11_RUNS = Path(os.environ.get("W11_RUNS", str(W11_DEV / "runs")))

@@ -85,6 +85,8 @@ AsiSocName (
       return L"Apple M4 Max (T6041)";
     case ASI_SOC_T8112:
       return L"Apple M2 (T8112)";
+    case ASI_SOC_T8132:
+      return L"Apple M4 (T8132)";
     default:
       return L"QEMU virt EL2";
   }

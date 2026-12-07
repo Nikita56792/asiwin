@@ -11,6 +11,7 @@
 
 #include "apple_isp_core.h"
 #include "apple_isp_fw.h"
+#include "apple_isp_cisp.h"
 
 /* ==========================================================================
  * Test Harness & Mock Hardware (DART + ASC/RTKit v12 Firmware Simulator)
@@ -448,7 +449,7 @@ static void test_dart_64bit_iova(void)
     uint64_t iova1 = 0ULL, iova2 = 0ULL, iova_sg = 0ULL, iova_reuse = 0ULL;
     uint64_t pa_out = 0ULL;
 
-    /* PTE round-trip above 32 GiB, above 1 TB, and up to 45-bit PA */
+    /* PTE round-trip above 32 GiB, above 1 TB, and up to 44-bit DART2 max (16 TB) */
     {
         const uint64_t test_pas[] = {
             0x000080004000ULL, /* > 32 GiB (M1/M2 DRAM) */
@@ -456,13 +457,22 @@ static void test_dart_64bit_iova(void)
             0x010000000000ULL, /* Exact 1 TB (M4 Max DRAM base) */
             0x0108ABCD4000ULL, /* > 1 TB + 34 GiB */
             0x03FF12348000ULL, /* ~4 TB (42-bit max range) */
-            0x12345678C000ULL  /* 45-bit PA (>18 TB) */
+            0x0FFF5678C000ULL  /* 44-bit DART2 hardware OAS (~16 TB) */
         };
         for (size_t i = 0u; i < sizeof(test_pas) / sizeof(test_pas[0]); ++i) {
             uint64_t pte_8110 = apple_isp_dart_encode_pte(APPLE_ISP_DART_T8110,
                                                           test_pas[i], APPLE_DART_PROT_RW);
             uint64_t dec_8110 = apple_isp_dart_decode_pte(APPLE_ISP_DART_T8110, pte_8110);
             CHECK(dec_8110 == test_pas[i]);
+            /* Verify bit-exact Apple DART2 silicon format (m1n1/Linux io-pgtable-dart.c) */
+            CHECK((pte_8110 & 0xFULL) == APPLE_DART_T8110_PTE_VALID);
+            CHECK(((pte_8110 >> 40u) & 0xFFFULL) == 0xFFFULL);
+            CHECK(((pte_8110 & APPLE_DART_T8110_PTE_PADDR_MASK) << 4u) == test_pas[i]);
+
+            uint64_t pte_ro = apple_isp_dart_encode_pte(APPLE_ISP_DART_T8110,
+                                                        test_pas[i], APPLE_DART_PROT_READ);
+            CHECK((pte_ro & APPLE_DART_T8110_PTE_NO_WRITE) != 0ULL);
+            CHECK((pte_ro & APPLE_DART_T8110_PTE_NO_READ) == 0ULL);
 
             uint64_t pte_8020 = apple_isp_dart_encode_pte(APPLE_ISP_DART_T8020,
                                                           test_pas[i], APPLE_DART_PROT_RW);
@@ -1947,6 +1957,820 @@ static void test_el2_preboot_warm_attach_and_asahi_cisp(void)
     printf("[PASS] test_el2_preboot_warm_attach_and_asahi_cisp (PMGR SError gate, warm-attach, Asahi opcodes, 0xFFFFFFFF guard)\n");
 }
 
+/* ==========================================================================
+ * Test 12-14: Real T8112 Multi-DART2 + ASC7 CISP Firmware Mock + Fail-Closed
+ * ========================================================================== */
+
+typedef struct cisp_mock_alloc {
+    bool     in_use;
+    void    *ptr;
+    uint64_t pa;
+    size_t   size;
+} cisp_mock_alloc_t;
+
+typedef struct cisp_mock_hw {
+    /* 3 T8110 DARTs (dart0, dart1, dart2) */
+    uint32_t dart_protect[3];
+    uint32_t dart_enable[3];
+    uint32_t dart_tcr[3];
+    uint32_t dart_ttbr[3];
+    uint32_t dart_tlb_flushes[3];
+
+    /* PMGR 14 T8112 domains (index by offset: 0x358, 0x438, 0x4000..0x4060) */
+    uint32_t pmgr_rmx1;
+    uint32_t pmgr_isp_sys;
+    uint32_t pmgr_sub[16];
+    uint32_t pmgr_set1_reset_seen;
+    uint32_t pmgr_set2_reset_seen;
+
+    /* Coprocessor + CISP MBOX/GPIO/MBOX2 */
+    uint32_t asc_version;
+    uint32_t coproc_control;
+    uint32_t coproc_status;
+    uint32_t gpio[8];
+    uint32_t gpio_clock_en;
+    uint32_t mbox_irq_status;
+    uint32_t mbox_irq_enable;
+    uint32_t mbox2_doorbell_count;
+    uint32_t mbox2_ack_count;
+    bool     dead_all_ones;
+    bool     stall_stage1;
+    bool     stall_stage2;
+    bool     stall_stage3;
+
+    /* Reactive mock firmware state */
+    apple_isp_cisp_t *cisp_ref;
+    uint64_t          next_pa;
+    uint64_t          clock_us;
+    uint32_t          active_allocs;
+    cisp_mock_alloc_t allocs[256];
+
+    /* Captured bootargs & command audit */
+    apple_isp_cisp_bootargs_t captured_bootargs;
+    bool     bootargs_ok;
+    uint32_t cmds_seen[64];
+    uint32_t cmd_count;
+    uint64_t seen_pmu_base;
+    uint64_t seen_dsid_base;
+    uint32_t seen_out_w;
+    uint32_t seen_out_h;
+    uint32_t seen_setfile_sz;
+    uint32_t seen_buflist_count;
+    uint32_t ch_started;
+    uint32_t ch_stopped;
+    uint32_t ch_buf_returned;
+    bool     sm_sent_log_and_misc;
+    bool     tm_sent_hello;
+    uint32_t log_cb_hits;
+    uint32_t frame_cb_hits;
+    uint32_t unpowered_asc_reads;
+    uint64_t last_submitted_frame_iovas[8];
+    uint32_t last_submitted_frame_count;
+} cisp_mock_hw_t;
+
+static bool cisp_mock_alloc_dma(void *vctx, size_t size, void **virt_out, uint64_t *pa_out)
+{
+    cisp_mock_hw_t *m = (cisp_mock_hw_t *)vctx;
+    void *p;
+    if (size == 0u) {
+        return false;
+    }
+    p = calloc(1u, size);
+    if (p == NULL) {
+        return false;
+    }
+    for (size_t i = 0u; i < 256u; ++i) {
+        if (!m->allocs[i].in_use) {
+            m->allocs[i].in_use = true;
+            m->allocs[i].ptr    = p;
+            m->allocs[i].pa     = m->next_pa;
+            m->allocs[i].size   = size;
+            m->next_pa += ((uint64_t)size + APPLE_ISP_PAGE_SIZE - 1ULL) & ~APPLE_ISP_PAGE_MASK;
+            m->active_allocs++;
+            *virt_out = p;
+            *pa_out   = m->allocs[i].pa;
+            return true;
+        }
+    }
+    free(p);
+    return false;
+}
+
+static void cisp_mock_free_dma(void *vctx, void *virt, uint64_t pa, size_t size)
+{
+    cisp_mock_hw_t *m = (cisp_mock_hw_t *)vctx;
+    (void)pa;
+    (void)size;
+    for (size_t i = 0u; i < 256u; ++i) {
+        if (m->allocs[i].in_use && m->allocs[i].ptr == virt) {
+            free(m->allocs[i].ptr);
+            memset(&m->allocs[i], 0, sizeof(m->allocs[i]));
+            m->active_allocs--;
+            return;
+        }
+    }
+    CHECK(false); /* Double-free or unknown pointer! */
+}
+
+static void cisp_mock_barrier(void *vctx)
+{
+    (void)vctx;
+}
+
+static uint64_t cisp_mock_time_us(void *vctx)
+{
+    cisp_mock_hw_t *m = (cisp_mock_hw_t *)vctx;
+    m->clock_us += 33333ULL;
+    return m->clock_us;
+}
+
+static void cisp_mock_on_log(void *vctx, const char *msg, size_t len)
+{
+    cisp_mock_hw_t *m = (cisp_mock_hw_t *)vctx;
+    if (msg != NULL && len > 0u) {
+        m->log_cb_hits++;
+    }
+}
+
+static void cisp_mock_on_frame(void *vctx, uint32_t slot, uint32_t seq,
+                               uint64_t ts, bool err)
+{
+    cisp_mock_hw_t *m = (cisp_mock_hw_t *)vctx;
+    (void)slot;
+    (void)seq;
+    (void)ts;
+    if (!err) {
+        m->frame_cb_hits++;
+    }
+}
+
+static void *cisp_mock_iova_to_host(cisp_mock_hw_t *m, uint64_t iova)
+{
+    uint64_t pa = 0ULL;
+    if (m->cisp_ref == NULL ||
+        apple_isp_mdart_walk(&m->cisp_ref->mdart, iova, &pa) != APPLE_ISP_OK) {
+        return NULL;
+    }
+    for (size_t i = 0u; i < 256u; ++i) {
+        if (m->allocs[i].in_use && pa >= m->allocs[i].pa &&
+            pa < m->allocs[i].pa + m->allocs[i].size) {
+            return ((uint8_t *)m->allocs[i].ptr) + (size_t)(pa - m->allocs[i].pa);
+        }
+    }
+    return NULL;
+}
+
+static void cisp_mock_push_t2h(apple_isp_cisp_chan_t *ch, uint32_t slot,
+                               uint64_t a0, uint64_t a1, uint64_t a2)
+{
+    apple_isp_cisp_msg_t msg;
+    memset(&msg, 0, sizeof(msg));
+    msg.arg0 = a0;
+    msg.arg1 = a1;
+    msg.arg2 = a2;
+    memcpy(ch->virt + ((size_t)slot * ISP_CISP_IPC_MSG_SIZE), &msg, sizeof(msg));
+}
+
+static void cisp_mock_handle_doorbell(cisp_mock_hw_t *m, uint32_t doorbell)
+{
+    apple_isp_cisp_t *cisp = m->cisp_ref;
+    if (cisp == NULL || !cisp->ipc_surf.allocated) {
+        return;
+    }
+
+    /* Check IO command channel */
+    if (cisp->idx_io >= 0 && (doorbell & cisp->chans[cisp->idx_io].doorbell) != 0u) {
+        apple_isp_cisp_chan_t *io = &cisp->chans[cisp->idx_io];
+        apple_isp_cisp_msg_t req;
+        uint8_t *cmd_buf;
+        uint64_t opcode_raw = 0ULL;
+        uint32_t op;
+
+        memcpy(&req, io->virt + ((size_t)io->cursor * ISP_CISP_IPC_MSG_SIZE), sizeof(req));
+        if ((req.arg0 & ISP_CISP_IPC_FLAG_ACK) == 0ULL) {
+            cmd_buf = (uint8_t *)cisp_mock_iova_to_host(m, req.arg0);
+            CHECK(cmd_buf != NULL);
+            memcpy(&opcode_raw, cmd_buf, sizeof(opcode_raw));
+            op = (uint32_t)(opcode_raw >> 32u);
+            if (m->cmd_count < 64u) {
+                m->cmds_seen[m->cmd_count++] = op;
+            }
+
+            if (op == CISP_OP_SET_ISP_PMU_BASE) {
+                cisp_cmd_set_pmu_base_t a;
+                memcpy(&a, cmd_buf, sizeof(a));
+                m->seen_pmu_base = a.pmu_base;
+            } else if (op == CISP_OP_SET_DSID_CLR_REG_BASE) {
+                cisp_cmd_set_dsid_base_t a;
+                memcpy(&a, cmd_buf, sizeof(a));
+                m->seen_dsid_base = a.dsid_clr_base;
+            } else if (op == CISP_OP_START && !m->sm_sent_log_and_misc) {
+                /* Simulate real T8112 FW issuing SHAREDMALLOC("LOG" & "MISC" 0xC000) during START */
+                apple_isp_cisp_chan_t *sm = &cisp->chans[cisp->idx_sm];
+                cisp_mock_push_t2h(sm, 0u, 0ULL, 0x4000ULL, 0x4C4F47ULL);           /* "LOG" */
+                cisp_mock_push_t2h(sm, 1u, 0ULL, ISP_CISP_BT_SURF_SIZE, 0x4D495343ULL); /* "MISC" */
+                m->sm_sent_log_and_misc = true;
+            } else if (op == CISP_OP_CONFIG_GET) {
+                cisp_cmd_config_get_t a;
+                memcpy(&a, cmd_buf, sizeof(a));
+                a.timestamp_freq = 24000000u;
+                a.num_channels   = 1u;
+                memcpy(cmd_buf, &a, sizeof(a));
+            } else if (op == CISP_OP_CH_INFO_GET) {
+                cisp_cmd_ch_info_t a;
+                memcpy(&a, cmd_buf, sizeof(a));
+                a.version        = ISP_CISP_SENSOR_IMX558;
+                a.num_presets    = 2u;
+                a.timestamp_freq = 24000000u;
+                memcpy(a.module_sn, "J413IMX558TEST001\0\0\0", 20u);
+                memcpy(cmd_buf, &a, sizeof(a));
+            } else if (op == CISP_OP_CH_SET_FILE_LOAD) {
+                cisp_cmd_ch_set_file_load64_t a;
+                memcpy(&a, cmd_buf, sizeof(a));
+                m->seen_setfile_sz = a.size;
+            } else if (op == CISP_OP_CH_OUTPUT_CONFIG_SET) {
+                cisp_cmd_ch_output_config_set_t a;
+                memcpy(&a, cmd_buf, sizeof(a));
+                m->seen_out_w = a.width;
+                m->seen_out_h = a.height;
+            } else if (op == CISP_OP_CH_START) {
+                m->ch_started++;
+                /* Emit a TERMINAL log message using allocated log_surf */
+                if (!m->tm_sent_hello && cisp->log_surf != NULL && cisp->idx_tm >= 0) {
+                    const char *hello = "ISPASC: IMX558 stream online\n";
+                    memcpy(cisp->log_surf->virt, hello, strlen(hello));
+                    cisp_mock_push_t2h(&cisp->chans[cisp->idx_tm], 0u,
+                                       cisp->log_surf->iova, strlen(hello), 0ULL);
+                    m->tm_sent_hello = true;
+                }
+            } else if (op == CISP_OP_CH_STOP) {
+                m->ch_stopped++;
+            } else if (op == CISP_OP_CH_BUFFER_RETURN) {
+                m->ch_buf_returned++;
+            } else if (op == CISP_OP_SUSPEND) {
+                m->gpio[0] = ISP_CISP_BOOT_MAGIC_FW_READY;
+            }
+
+            /* ACK the IO command */
+            req.arg0 |= ISP_CISP_IPC_FLAG_ACK;
+            memcpy(io->virt + ((size_t)io->cursor * ISP_CISP_IPC_MSG_SIZE), &req, sizeof(req));
+            m->mbox_irq_status |= io->doorbell;
+        }
+    }
+
+    /* Check BUF_H2T submission channel */
+    if (cisp->idx_bh >= 0 && (doorbell & cisp->chans[cisp->idx_bh].doorbell) != 0u) {
+        apple_isp_cisp_chan_t *bh = &cisp->chans[cisp->idx_bh];
+        apple_isp_cisp_msg_t req;
+        uint8_t *bl_raw;
+        apple_isp_cisp_buflist_hdr_t hdr;
+
+        memcpy(&req, bh->virt + ((size_t)bh->cursor * ISP_CISP_IPC_MSG_SIZE), sizeof(req));
+        if ((req.arg0 & ISP_CISP_IPC_FLAG_ACK) == 0ULL) {
+            bl_raw = (uint8_t *)cisp_mock_iova_to_host(m, req.arg0);
+            CHECK(bl_raw != NULL);
+            memcpy(&hdr, bl_raw, sizeof(hdr));
+            m->seen_buflist_count = (uint32_t)hdr.num_buffers;
+            m->last_submitted_frame_count = 0u;
+            for (uint64_t i = 0ULL; i < hdr.num_buffers; ++i) {
+                apple_isp_cisp_buflist_entry_t ent;
+                memcpy(&ent, bl_raw + sizeof(hdr) + ((size_t)i * sizeof(ent)), sizeof(ent));
+                if (ent.pool_type == CISP_POOL_RENDERED &&
+                    m->last_submitted_frame_count < 8u) {
+                    m->last_submitted_frame_iovas[m->last_submitted_frame_count++] = ent.iovas[0];
+                }
+            }
+            req.arg0 |= ISP_CISP_IPC_FLAG_ACK;
+            memcpy(bh->virt + ((size_t)bh->cursor * ISP_CISP_IPC_MSG_SIZE), &req, sizeof(req));
+            m->mbox_irq_status |= bh->doorbell;
+        }
+    }
+}
+
+static uint32_t cisp_mock_r32(void *vctx, uint32_t bank, uint32_t off)
+{
+    cisp_mock_hw_t *m = (cisp_mock_hw_t *)vctx;
+    if (m->dead_all_ones) {
+        return 0xFFFFFFFFu;
+    }
+    if (bank == APPLE_ISP_BANK_ISP) {
+        if (off == ISP_CISP_COPROC_ASC_VERSION) {
+            /* Enforce live T8112 silicon rule: reading 0x22B800000 while ps_rmx1,
+             * ps_isp_sys, or ps_isp_fe (0x4018 == pmgr_sub[3]) is power-gated causes
+             * a hardware Synchronous External Abort (ESR_EL2=0x92000010)! */
+            uint32_t rmx_ps = (m->pmgr_rmx1 & ISP_CISP_PMGR_PS_ACTUAL_MASK) >> ISP_CISP_PMGR_PS_ACTUAL_SHIFT;
+            uint32_t sys_ps = (m->pmgr_isp_sys & ISP_CISP_PMGR_PS_ACTUAL_MASK) >> ISP_CISP_PMGR_PS_ACTUAL_SHIFT;
+            uint32_t fe_ps  = (m->pmgr_sub[3] & ISP_CISP_PMGR_PS_ACTUAL_MASK) >> ISP_CISP_PMGR_PS_ACTUAL_SHIFT;
+            if (rmx_ps != ISP_CISP_PMGR_PS_ACTIVE ||
+                sys_ps != ISP_CISP_PMGR_PS_ACTIVE ||
+                fe_ps  != ISP_CISP_PMGR_PS_ACTIVE) {
+                m->unpowered_asc_reads++;
+                return 0xFFFFFFFFu;
+            }
+            return m->asc_version;
+        }
+        if (off == ISP_CISP_COPROC_STATUS)      return m->coproc_status;
+        if (off == ISP_CISP_COPROC_CONTROL)     return m->coproc_control;
+        return 0u;
+    }
+    if (bank == APPLE_ISP_BANK_AUX) {
+        if (off == ISP_CISP_PMGR_T8112_RMX1)    return m->pmgr_rmx1;
+        if (off == ISP_CISP_PMGR_T8112_ISP_SYS) return m->pmgr_isp_sys;
+        if (off >= 0x4000u && off <= 0x4060u && ((off - 0x4000u) % 8u) == 0u) {
+            return m->pmgr_sub[(off - 0x4000u) / 8u];
+        }
+        return 0u;
+    }
+    if (bank == APPLE_ISP_BANK_CISP_MBOX) {
+        if (off == ISP_CISP_MBOX_IRQ_INTERRUPT) return m->mbox_irq_status;
+        if (off == ISP_CISP_MBOX_IRQ_ENABLE)    return m->mbox_irq_enable;
+        if (off >= ISP_CISP_GPIO_0 && off <= ISP_CISP_GPIO_7) {
+            return m->gpio[(off - ISP_CISP_GPIO_0) / 4u];
+        }
+        if (off == ISP_CISP_GPIO_CLOCK_EN) return m->gpio_clock_en;
+        return 0u;
+    }
+    if (bank == APPLE_ISP_BANK_DART || bank == APPLE_ISP_BANK_DART1 || bank == APPLE_ISP_BANK_DART2) {
+        uint32_t d = (bank == APPLE_ISP_BANK_DART) ? 0u : (bank == APPLE_ISP_BANK_DART1 ? 1u : 2u);
+        if (off == APPLE_DART_T8110_PROTECT) return m->dart_protect[d];
+        if (off == APPLE_DART_T8110_TLB_OP)  return 0u; /* Not busy */
+        return 0u;
+    }
+    return 0u;
+}
+
+static void cisp_mock_w32(void *vctx, uint32_t bank, uint32_t off, uint32_t val)
+{
+    cisp_mock_hw_t *m = (cisp_mock_hw_t *)vctx;
+    if (m->dead_all_ones) {
+        return;
+    }
+    if (bank == APPLE_ISP_BANK_AUX) {
+        uint32_t target = val & ISP_CISP_PMGR_PS_TARGET_MASK;
+        uint32_t next = (val & ~ISP_CISP_PMGR_PS_ACTUAL_MASK) |
+                        (target << ISP_CISP_PMGR_PS_ACTUAL_SHIFT);
+        if (off == ISP_CISP_PMGR_T8112_RMX1) {
+            m->pmgr_rmx1 = next;
+        } else if (off == ISP_CISP_PMGR_T8112_ISP_SYS) {
+            m->pmgr_isp_sys = next;
+        } else if (off >= 0x4000u && off <= 0x4060u && ((off - 0x4000u) % 8u) == 0u) {
+            uint32_t idx = (off - 0x4000u) / 8u;
+            if (idx == 1u && (val & ISP_CISP_PMGR_RESET) != 0u) m->pmgr_set1_reset_seen++;
+            if (idx == 2u && (val & ISP_CISP_PMGR_RESET) != 0u) m->pmgr_set2_reset_seen++;
+            m->pmgr_sub[idx] = next;
+        }
+        return;
+    }
+    if (bank == APPLE_ISP_BANK_DART || bank == APPLE_ISP_BANK_DART1 || bank == APPLE_ISP_BANK_DART2) {
+        uint32_t d = (bank == APPLE_ISP_BANK_DART) ? 0u : (bank == APPLE_ISP_BANK_DART1 ? 1u : 2u);
+        if (off == APPLE_DART_T8110_ENABLE_STREAMS) m->dart_enable[d] |= val;
+        if (off == APPLE_DART_T8110_TCR_BASE)       m->dart_tcr[d] = val;
+        if (off == APPLE_DART_T8110_TTBR_BASE)      m->dart_ttbr[d] = val;
+        if (off == APPLE_DART_T8110_TLB_OP)         m->dart_tlb_flushes[d]++;
+        return;
+    }
+    if (bank == APPLE_ISP_BANK_ISP) {
+        if (off == ISP_CISP_COPROC_CONTROL) {
+            m->coproc_control = val;
+            if (val == 0x10u && !m->stall_stage1) {
+                /* Stage 1 FW ready: advertise 7 IPC channels, args_offset=0x100, extra=0x20000 */
+                m->gpio[0] = 7u;
+                m->gpio[1] = 0x100u;
+                m->gpio[3] = 0x20000u;
+                m->gpio[7] = ISP_CISP_BOOT_MAGIC_FW_READY;
+            }
+        }
+        return;
+    }
+    if (bank == APPLE_ISP_BANK_CISP_MBOX) {
+        if (off == ISP_CISP_MBOX_IRQ_ENABLE) {
+            m->mbox_irq_enable = val;
+        } else if (off == ISP_CISP_GPIO_CLOCK_EN) {
+            m->gpio_clock_en = val;
+        } else if (off == ISP_CISP_MBOX2_IRQ_ACK) {
+            m->mbox_irq_status &= ~val;
+            m->mbox2_ack_count++;
+        } else if (off == ISP_CISP_MBOX2_IRQ_DOORBELL) {
+            m->mbox2_doorbell_count++;
+            cisp_mock_handle_doorbell(m, val);
+        } else if (off >= ISP_CISP_GPIO_0 && off <= ISP_CISP_GPIO_7) {
+            uint32_t idx = (off - ISP_CISP_GPIO_0) / 4u;
+            m->gpio[idx] = val;
+
+            /* Stage 2 handshake: host wrote 0xF7FBDFF9 to GPIO_7 */
+            if (idx == 7u && val == ISP_CISP_BOOT_MAGIC_HOST_GO && !m->stall_stage2 &&
+                m->cisp_ref != NULL) {
+                uint64_t args_iova = (uint64_t)m->gpio[0] | ((uint64_t)m->gpio[1] << 32u);
+                uint8_t *args_p = (uint8_t *)cisp_mock_iova_to_host(m, args_iova);
+                CHECK(args_p != NULL);
+                memcpy(&m->captured_bootargs, args_p, sizeof(m->captured_bootargs));
+                m->bootargs_ok = (m->captured_bootargs.platform_id == 14u &&
+                                  m->captured_bootargs.ipc_size == ISP_CISP_IPC_SURF_SIZE);
+
+                /* Populate 7 isp_chan_desc entries at ipc_surf + 0x4000, rings at +0x5000.. */
+                {
+                    static const char *const names[7] = {
+                        "TERMINAL", "IO", "DEBUG", "BUF_H2T", "BUF_T2H", "SHAREDMALLOC", "IO_T2H"
+                    };
+                    static const uint32_t types[7] = {
+                        ISP_CISP_IPC_CHAN_REPORT, ISP_CISP_IPC_CHAN_CMD, ISP_CISP_IPC_CHAN_REPORT,
+                        ISP_CISP_IPC_CHAN_CMD, ISP_CISP_IPC_CHAN_REPORT, ISP_CISP_IPC_CHAN_REPLY,
+                        ISP_CISP_IPC_CHAN_REPORT
+                    };
+                    uint64_t tbl_iova = m->cisp_ref->ipc_surf.iova + 0x4000ULL;
+                    uint8_t *tbl_p    = ((uint8_t *)m->cisp_ref->ipc_surf.virt) + 0x4000u;
+
+                    for (uint32_t c = 0u; c < 7u; ++c) {
+                        apple_isp_cisp_chan_desc_t d;
+                        uint64_t ring_off = 0x5000ULL + ((uint64_t)c * 0x1000ULL);
+                        memset(&d, 0, sizeof(d));
+                        memcpy(d.name, names[c], strlen(names[c]) + 1u);
+                        d.type = types[c];
+                        d.src  = c;
+                        d.num  = 16u;
+                        d.iova = m->cisp_ref->ipc_surf.iova + ring_off;
+                        memcpy(tbl_p + ((size_t)c * sizeof(d)), &d, sizeof(d));
+
+                        /* Pre-mark T2H report/reply rings with ACK so rx_done=true initially */
+                        if (d.type != ISP_CISP_IPC_CHAN_CMD) {
+                            uint8_t *rp = ((uint8_t *)m->cisp_ref->ipc_surf.virt) + (size_t)ring_off;
+                            for (uint32_t s = 0u; s < d.num; ++s) {
+                                apple_isp_cisp_msg_t init_m;
+                                memset(&init_m, 0, sizeof(init_m));
+                                init_m.arg0 = ISP_CISP_IPC_FLAG_ACK;
+                                memcpy(rp + ((size_t)s * ISP_CISP_IPC_MSG_SIZE), &init_m, sizeof(init_m));
+                            }
+                        }
+                    }
+                    m->gpio[0] = (uint32_t)(tbl_iova & 0xFFFFFFFFULL);
+                    m->gpio[1] = (uint32_t)(tbl_iova >> 32u);
+                    m->gpio[7] = ISP_CISP_BOOT_MAGIC_FW_READY;
+                }
+            }
+
+            /* Stage 3 handshake: host wrote 0x08042006 to GPIO_3 */
+            if (idx == 3u && val == ISP_CISP_BOOT_MAGIC_FW_READY && !m->stall_stage3) {
+                m->gpio[3] = 0u;
+            }
+        }
+    }
+}
+
+static void cisp_mock_udelay(void *vctx, uint32_t us)
+{
+    (void)vctx;
+    (void)us;
+}
+
+static apple_isp_el2_cam_info_t cisp_make_live_m2_el2_info(void)
+{
+    apple_isp_el2_cam_info_t info;
+    memset(&info, 0, sizeof(info));
+    info.magic       = APPLE_ISP_EL2_CAM_INFO_MAGIC;
+    info.version     = APPLE_ISP_EL2_CAM_INFO_VER;
+    info.flags       = APPLE_ISP_EL2_FLAG_FW_LOADED | APPLE_ISP_EL2_FLAG_DAPF_INIT;
+    info.platform_id = 14u; /* Mac14,2 J413 sensor-type = 0xe */
+    /* Live M2 ADT /arm-io/isp segment-ranges + m1n1 cached heap */
+    info.seg0_phys   = 0x000800A04000ULL;
+    info.seg0_iova   = 0x000000000000ULL;
+    info.seg0_size   = 0x000000A6C000ULL;
+    info.seg1_phys   = 0x000801A94000ULL;
+    info.seg1_iova   = 0x000000A6C000ULL;
+    info.seg1_size   = 0x000000430000ULL;
+    info.heap_phys   = 0x000BDE404000ULL;
+    info.heap_iova   = 0x000000E9C000ULL;
+    info.heap_size   = 0x000000164000ULL;
+    info.heap_top    = 0x000001000000ULL;
+    info.vm_size     = ISP_CISP_DEFAULT_VM_SIZE;
+    info.dart_count  = 3u;
+    return info;
+}
+
+static void test_cisp_mdart2_three_darts(void)
+{
+    cisp_mock_hw_t m;
+    apple_isp_mmio_ops_t mmio;
+    apple_isp_cisp_dma_ops_t dma;
+    apple_isp_mdart_t mdart;
+    apple_isp_el2_cam_info_t info = cisp_make_live_m2_el2_info();
+    uint64_t iova_a = 0ULL, iova_b = 0ULL, iova_c = 0ULL, pa = 0ULL;
+
+    memset(&m, 0, sizeof(m));
+    m.next_pa = 0x000810000000ULL;
+    m.dart_protect[1] = APPLE_DART_T8110_PROTECT_TTBR_TCR; /* Lock DART1 TTBR/TCR */
+
+    memset(&mmio, 0, sizeof(mmio));
+    mmio.ctx     = &m;
+    mmio.read32  = cisp_mock_r32;
+    mmio.write32 = cisp_mock_w32;
+    mmio.udelay  = cisp_mock_udelay;
+
+    memset(&dma, 0, sizeof(dma));
+    dma.ctx       = &m;
+    dma.alloc_dma = cisp_mock_alloc_dma;
+    dma.free_dma  = cisp_mock_free_dma;
+    dma.wmb       = cisp_mock_barrier;
+    dma.rmb       = cisp_mock_barrier;
+
+    CHECK(apple_isp_el2_cam_info_valid(&info));
+    CHECK(apple_isp_mdart_init(&mdart, &mmio, &dma, APPLE_ISP_MDART_MASK_ALL_T8112,
+                               0u, info.heap_top, info.vm_size) == APPLE_ISP_OK);
+
+    /* Map fixed M2 firmware segments __TEXT, __DATA, Heap */
+    CHECK(apple_isp_mdart_map_fixed(&mdart, info.seg0_iova, info.seg0_phys,
+                                    info.seg0_size, APPLE_DART_PROT_RW) == APPLE_ISP_OK);
+    CHECK(apple_isp_mdart_map_fixed(&mdart, info.seg1_iova, info.seg1_phys,
+                                    info.seg1_size, APPLE_DART_PROT_RW) == APPLE_ISP_OK);
+    CHECK(apple_isp_mdart_map_fixed(&mdart, info.heap_iova, info.heap_phys,
+                                    info.heap_size, APPLE_DART_PROT_RW) == APPLE_ISP_OK);
+    CHECK(apple_isp_mdart_activate(&mdart) == APPLE_ISP_OK);
+
+    /* Verify DART0 + DART2 programmed, DART1 respected PROTECT lock, all 3 flushed */
+    CHECK(m.dart_enable[0] == 1u && m.dart_enable[1] == 1u && m.dart_enable[2] == 1u);
+    CHECK(m.dart_tcr[0] == APPLE_DART_T8110_TCR_TRANSLATE_EN);
+    CHECK(m.dart_tcr[1] == 0u);
+    CHECK(m.dart_tcr[2] == APPLE_DART_T8110_TCR_TRANSLATE_EN);
+    CHECK((mdart.locked_mask & APPLE_ISP_MDART_MASK_DART1) != 0u);
+    CHECK(m.dart_tlb_flushes[0] == 1u && m.dart_tlb_flushes[1] == 1u && m.dart_tlb_flushes[2] == 1u);
+
+    /* Walk fixed firmware segments via real 2-level L1->L2 page tables */
+    CHECK(apple_isp_mdart_walk(&mdart, 0x000000001234ULL, &pa) == APPLE_ISP_OK &&
+          pa == info.seg0_phys + 0x1234ULL);
+    CHECK(apple_isp_mdart_walk(&mdart, info.seg1_iova + 0x4000ULL, &pa) == APPLE_ISP_OK &&
+          pa == info.seg1_phys + 0x4000ULL);
+    CHECK(apple_isp_mdart_walk(&mdart, info.heap_iova + 0x160000ULL, &pa) == APPLE_ISP_OK &&
+          pa == info.heap_phys + 0x160000ULL);
+
+    /* Dynamic bottom-up allocation crossing the 32 MiB L2 boundary (spawns L2[1]!) */
+    CHECK(apple_isp_mdart_map_alloc(&mdart, 0x000C10000000ULL, 18u * 1024u * 1024u,
+                                    APPLE_DART_PROT_RW, &iova_a) == APPLE_ISP_OK);
+    CHECK(iova_a == info.heap_top);
+    CHECK(mdart.l2_count == 2u); /* L2[0] (0..32M) + L2[1] (32M..64M) */
+    CHECK(apple_isp_mdart_walk(&mdart, 0x02000000ULL + 0x234ULL, &pa) == APPLE_ISP_OK &&
+          pa == 0x000C10000000ULL + (0x02000000ULL - info.heap_top) + 0x234ULL);
+
+    /* Test unmap & bottom-up slot reuse */
+    CHECK(apple_isp_mdart_map_alloc(&mdart, 0x010012340000ULL, 0x40000ULL,
+                                    APPLE_DART_PROT_RW, &iova_b) == APPLE_ISP_OK);
+    CHECK(apple_isp_mdart_unmap(&mdart, iova_a) == APPLE_ISP_OK);
+    CHECK(apple_isp_mdart_walk(&mdart, iova_a, &pa) == APPLE_ISP_ERR_BOUNDS);
+    CHECK(apple_isp_mdart_map_alloc(&mdart, 0x0FFF12340000ULL, 0x80000ULL,
+                                    APPLE_DART_PROT_RW, &iova_c) == APPLE_ISP_OK);
+    CHECK(iova_c == info.heap_top);
+    CHECK(apple_isp_mdart_walk(&mdart, iova_c + 0x4000ULL, &pa) == APPLE_ISP_OK &&
+          pa == 0x0FFF12344000ULL);
+
+    apple_isp_mdart_destroy(&mdart);
+    CHECK(m.active_allocs == 0u);
+    printf("[PASS] test_cisp_mdart2_three_darts (3x T8110 DARTs, 2-level L1->L2 walk, PROTECT lock, 44-bit PA)\n");
+}
+
+static void test_cisp_t8112_full_live_mock_stream(void)
+{
+    cisp_mock_hw_t m;
+    apple_isp_mmio_ops_t mmio;
+    apple_isp_cisp_dma_ops_t dma;
+    apple_isp_cisp_t cisp;
+    apple_isp_el2_cam_info_t info = cisp_make_live_m2_el2_info();
+    uint8_t *fake_setfile;
+    uint8_t *yuy2_out;
+
+    memset(&m, 0, sizeof(m));
+    m.asc_version   = 0x000C1090u;
+    m.coproc_status = ISP_CISP_COPROC_IN_WFI;
+    m.next_pa       = 0x000820000000ULL;
+    m.cisp_ref      = &cisp;
+
+    memset(&mmio, 0, sizeof(mmio));
+    mmio.ctx     = &m;
+    mmio.read32  = cisp_mock_r32;
+    mmio.write32 = cisp_mock_w32;
+    mmio.udelay  = cisp_mock_udelay;
+
+    memset(&dma, 0, sizeof(dma));
+    dma.ctx       = &m;
+    dma.alloc_dma = cisp_mock_alloc_dma;
+    dma.free_dma  = cisp_mock_free_dma;
+    dma.wmb       = cisp_mock_barrier;
+    dma.rmb       = cisp_mock_barrier;
+    dma.time_us   = cisp_mock_time_us;
+    dma.on_frame  = cisp_mock_on_frame;
+    dma.on_log    = cisp_mock_on_log;
+
+    CHECK(apple_isp_cisp_init(&cisp, APPLE_ISP_SOC_T8112, &mmio, &dma,
+                              APPLE_ISP_MDART_MASK_ALL_T8112, true, true, &info) == APPLE_ISP_OK);
+    CHECK(cisp.stage == APPLE_ISP_STAGE_DART_READY);
+    CHECK(m.unpowered_asc_reads == 0u);
+    CHECK(cisp.asc_version == 0x000C1090u);
+    /* Verify ps_isp_fe (0x4018 == pmgr_sub[3]) was restored back to PWRGATE after probe */
+    CHECK(((m.pmgr_sub[3] & ISP_CISP_PMGR_PS_ACTUAL_MASK) >> ISP_CISP_PMGR_PS_ACTUAL_SHIFT) == 0u);
+
+    /* Attach valid J413 IMX558 calibration setfile (BE magic 0x19210106, size 0xAD40) */
+    fake_setfile = (uint8_t *)calloc(1u, ISP_CISP_SETFILE_J413_SIZE);
+    CHECK(fake_setfile != NULL);
+    fake_setfile[0] = 0x19u;
+    fake_setfile[1] = 0x21u;
+    fake_setfile[2] = 0x01u;
+    fake_setfile[3] = 0x06u;
+    CHECK(apple_isp_cisp_set_calibration(&cisp, fake_setfile, ISP_CISP_SETFILE_J413_SIZE) ==
+          APPLE_ISP_OK);
+
+    /* Full boot + IMX558 detection + 1920x1080 capture start */
+    CHECK(apple_isp_cisp_start_streaming(&cisp, 1920u, 1080u, 4u) == APPLE_ISP_OK);
+    CHECK(cisp.stage == APPLE_ISP_STAGE_STREAMING);
+    CHECK(cisp.fw_booted && cisp.streaming && cisp.pds_active);
+    CHECK(m.bootargs_ok);
+    CHECK(m.seen_pmu_base == 0x23B704000ULL);
+    CHECK(m.seen_dsid_base == 0x200F14000ULL);
+    CHECK(cisp.sensor_version == ISP_CISP_SENSOR_IMX558);
+    CHECK(strcmp(cisp.module_sn, "J413IMX558TEST001") == 0);
+    CHECK(cisp.setfile_loaded && m.seen_setfile_sz == ISP_CISP_SETFILE_J413_SIZE);
+    CHECK(m.seen_out_w == 1920u && m.seen_out_h == 1080u);
+    CHECK(cisp.log_surf != NULL && cisp.bt_surf != NULL);
+    CHECK(m.seen_buflist_count == ISP_CISP_META_BUF_COUNT + 4u);
+    CHECK(m.last_submitted_frame_count == 4u);
+    CHECK(m.ch_started == 1u);
+
+    /* Simulate 3 live 1920x1080 NV12 hardware frames delivered via IRQ + BUF_T2H */
+    for (uint32_t f = 0u; f < 3u; ++f) {
+        uint64_t frame_iova = m.last_submitted_frame_iovas[f];
+        uint8_t *frame_p    = (uint8_t *)cisp_mock_iova_to_host(&m, frame_iova);
+        uint8_t *bt_p       = (uint8_t *)cisp.bt_surf->virt;
+        apple_isp_cisp_buflist_hdr_t hdr;
+        apple_isp_cisp_buflist_entry_t ent[2];
+        int32_t slot_idx;
+        uint32_t seq = 0u;
+        uint64_t ts  = 0ULL;
+        bool err     = true;
+
+        CHECK(frame_p != NULL && bt_p != NULL);
+        /* Paint distinct NV12 Y/UV pattern for frame f */
+        memset(frame_p, (int)(0x40u + f * 0x20u), 1920u * 1080u);
+        memset(frame_p + (1920u * 1080u), 0x80, 1920u * 540u);
+
+        memset(&hdr, 0, sizeof(hdr));
+        memset(ent, 0, sizeof(ent));
+        hdr.type        = 1ULL;
+        hdr.num_buffers = 2ULL;
+        ent[0].pool_type  = CISP_POOL_META;
+        ent[0].num_planes = 1u;
+        ent[0].iovas[0]   = cisp.meta_surfs[f].iova;
+        ent[1].pool_type  = CISP_POOL_RENDERED;
+        ent[1].num_planes = 2u;
+        ent[1].iovas[0]   = frame_iova;
+        memcpy(bt_p, &hdr, sizeof(hdr));
+        memcpy(bt_p + sizeof(hdr), ent, sizeof(ent));
+
+        cisp_mock_push_t2h(&cisp.chans[cisp.idx_bt], f,
+                           cisp.bt_surf->iova,
+                           sizeof(hdr) + sizeof(ent),
+                           ISP_CISP_BUFEXC_FLAG_RENDER);
+        m.mbox_irq_status = cisp.chans[cisp.idx_bt].doorbell;
+
+        CHECK(apple_isp_cisp_isr(&cisp));
+        CHECK(m.mbox_irq_status == 0u);
+        CHECK(apple_isp_cisp_service_t2h(&cisp) == APPLE_ISP_OK);
+
+        slot_idx = apple_isp_cisp_pop_completed_frame(&cisp, &seq, &ts, &err);
+        CHECK(slot_idx == (int32_t)f && seq == (f + 1u) && ts > 0ULL && !err);
+        CHECK(((uint8_t *)cisp.slots[slot_idx].surf.virt)[0] == (uint8_t)(0x40u + f * 0x20u));
+        CHECK(!cisp.meta_surfs[f].submitted);
+
+        CHECK(apple_isp_cisp_requeue_frame(&cisp, (uint32_t)slot_idx) == APPLE_ISP_OK);
+        CHECK(apple_isp_cisp_submit_buffers(&cisp) == APPLE_ISP_OK);
+    }
+
+    CHECK(cisp.frames_captured == 3u && m.frame_cb_hits == 3u && m.log_cb_hits == 1u);
+    CHECK(cisp.irq_count == 3u && m.mbox2_ack_count == 3u);
+
+    /* Verify NV12 -> YUY2 zero-FPU conversion on a captured 1280x720 slot */
+    CHECK(apple_isp_cisp_stop_streaming(&cisp) == APPLE_ISP_OK);
+    CHECK(m.ch_stopped == 1u && m.ch_buf_returned == 1u);
+    CHECK(apple_isp_cisp_start_streaming(&cisp, 1280u, 720u, 2u) == APPLE_ISP_OK);
+    CHECK(m.seen_out_w == 1280u && m.seen_out_h == 720u);
+
+    yuy2_out = (uint8_t *)calloc(1u, 1280u * 720u * 2u);
+    CHECK(yuy2_out != NULL);
+    memset(cisp.slots[0].surf.virt, 0x60, 1280u * 720u);
+    memset(((uint8_t *)cisp.slots[0].surf.virt) + (1280u * 720u), 0x80, 1280u * 360u);
+    CHECK(apple_isp_nv12_to_yuy2((const uint8_t *)cisp.slots[0].surf.virt,
+                                 ((const uint8_t *)cisp.slots[0].surf.virt) + (1280u * 720u),
+                                 1280u, 1280u, 1280u, 720u,
+                                 yuy2_out, 1280u * 2u, 1280u * 720u * 2u) == APPLE_ISP_OK);
+    CHECK(yuy2_out[0] == 0x60u && yuy2_out[1] == 0x80u &&
+          yuy2_out[2] == 0x60u && yuy2_out[3] == 0x80u);
+    free(yuy2_out);
+
+    /* Clean shutdown + full PMGR subdomain power-down + zero DMA leaks */
+    CHECK(apple_isp_cisp_shutdown(&cisp) == APPLE_ISP_OK);
+    CHECK(!cisp.fw_booted && !cisp.pds_active);
+    CHECK(m.gpio[1] == ISP_CISP_BOOT_MAGIC_SHUTDOWN);
+    CHECK(m.pmgr_set1_reset_seen >= 1u && m.pmgr_set2_reset_seen >= 1u);
+
+    apple_isp_cisp_destroy(&cisp);
+    CHECK(m.active_allocs == 0u);
+    free(fake_setfile);
+    printf("[PASS] test_cisp_t8112_full_live_mock_stream (14-domain PMGR, 3-stage boot, SHAREDMALLOC, IMX558, setfile, 1080p/720p BUF_T2H, shutdown)\n");
+}
+
+static void test_cisp_fail_closed_negative_paths(void)
+{
+    cisp_mock_hw_t m;
+    apple_isp_mmio_ops_t mmio;
+    apple_isp_cisp_dma_ops_t dma;
+    apple_isp_cisp_t cisp;
+    apple_isp_el2_cam_info_t info = cisp_make_live_m2_el2_info();
+
+    memset(&mmio, 0, sizeof(mmio));
+    mmio.ctx     = &m;
+    mmio.read32  = cisp_mock_r32;
+    mmio.write32 = cisp_mock_w32;
+    mmio.udelay  = cisp_mock_udelay;
+
+    memset(&dma, 0, sizeof(dma));
+    dma.ctx       = &m;
+    dma.alloc_dma = cisp_mock_alloc_dma;
+    dma.free_dma  = cisp_mock_free_dma;
+    dma.wmb       = cisp_mock_barrier;
+    dma.rmb       = cisp_mock_barrier;
+
+    /* 1. Missing CISP mbox BAR (exact live unpatched M2 ACPI state!) */
+    memset(&m, 0, sizeof(m));
+    m.asc_version = 0x000C1090u;
+    CHECK(apple_isp_cisp_init(&cisp, APPLE_ISP_SOC_T8112, &mmio, &dma,
+                              APPLE_ISP_MDART_MASK_DART0, true, false, &info) == APPLE_ISP_OK);
+    CHECK(cisp.stage == APPLE_ISP_STAGE_NO_MBOX_BAR);
+    /* Must NOT touch ISP_CISP_COPROC_ASC_VERSION (0x22B800000) before ps_isp_sys power-on */
+    CHECK(cisp.asc_version == 0u);
+    CHECK(apple_isp_cisp_start_streaming(&cisp, 1920u, 1080u, 4u) == APPLE_ISP_ERR_NO_HW);
+    apple_isp_cisp_destroy(&cisp);
+    CHECK(m.active_allocs == 0u);
+
+    /* 2. Present mbox BAR, missing EL2 FW segment handoff */
+    memset(&m, 0, sizeof(m));
+    m.asc_version = 0x000C1090u;
+    CHECK(apple_isp_cisp_init(&cisp, APPLE_ISP_SOC_T8112, &mmio, &dma,
+                              APPLE_ISP_MDART_MASK_ALL_T8112, true, true, NULL) == APPLE_ISP_OK);
+    CHECK(cisp.stage == APPLE_ISP_STAGE_NO_FW_SEGMENTS);
+    CHECK(apple_isp_cisp_boot(&cisp) == APPLE_ISP_ERR_NO_HW);
+    apple_isp_cisp_destroy(&cisp);
+    CHECK(m.active_allocs == 0u);
+
+    /* 3. Corrupt EL2 info magic rejected */
+    {
+        apple_isp_el2_cam_info_t bad = info;
+        bad.magic = 0xDEADBEEFu;
+        CHECK(!apple_isp_el2_cam_info_valid(&bad));
+    }
+
+    /* 4. Stage 1 boot timeout (bounded poll, zero hang, zero leak) */
+    memset(&m, 0, sizeof(m));
+    m.asc_version   = 0x000C1090u;
+    m.coproc_status = ISP_CISP_COPROC_IN_WFI;
+    m.next_pa       = 0x000830000000ULL;
+    m.stall_stage1  = true;
+    CHECK(apple_isp_cisp_init(&cisp, APPLE_ISP_SOC_T8112, &mmio, &dma,
+                              APPLE_ISP_MDART_MASK_ALL_T8112, true, true, &info) == APPLE_ISP_OK);
+    cisp.boot_poll_limit = 5u;
+    CHECK(apple_isp_cisp_boot(&cisp) == APPLE_ISP_ERR_TIMEOUT);
+    CHECK(cisp.stage == APPLE_ISP_STAGE_BOOT_STAGE1_TIMEOUT);
+    apple_isp_cisp_destroy(&cisp);
+    CHECK(m.active_allocs == 0u);
+
+    /* 5. Dead all-ones MMIO (0xFFFFFFFF) during init & ISR */
+    memset(&m, 0, sizeof(m));
+    m.dead_all_ones = true;
+    m.next_pa       = 0x000840000000ULL;
+    CHECK(apple_isp_cisp_init(&cisp, APPLE_ISP_SOC_T8112, &mmio, &dma,
+                              APPLE_ISP_MDART_MASK_ALL_T8112, true, true, &info) ==
+          APPLE_ISP_ERR_NO_HW);
+    CHECK(!apple_isp_cisp_isr(&cisp));
+    apple_isp_cisp_destroy(&cisp);
+    CHECK(m.active_allocs == 0u);
+
+    /* 6. Corrupt BUF_T2H length / overflow rejected cleanly */
+    memset(&m, 0, sizeof(m));
+    m.asc_version   = 0x000C1090u;
+    m.coproc_status = ISP_CISP_COPROC_IN_WFI;
+    m.next_pa       = 0x000850000000ULL;
+    m.cisp_ref      = &cisp;
+    CHECK(apple_isp_cisp_init(&cisp, APPLE_ISP_SOC_T8112, &mmio, &dma,
+                              APPLE_ISP_MDART_MASK_ALL_T8112, true, true, &info) == APPLE_ISP_OK);
+    CHECK(apple_isp_cisp_boot(&cisp) == APPLE_ISP_OK);
+    /* Inject bogus BUF_T2H message with arg1 < header size */
+    cisp_mock_push_t2h(&cisp.chans[cisp.idx_bt], 0u, cisp.bt_surf->iova, 4ULL,
+                       ISP_CISP_BUFEXC_FLAG_RENDER);
+    CHECK(apple_isp_cisp_service_t2h(&cisp) == APPLE_ISP_ERR_PROTO);
+    /* Inject bogus BUF_T2H with out-of-bounds iova */
+    cisp_mock_push_t2h(&cisp.chans[cisp.idx_bt], 0u, 0x99990000ULL, 0x80ULL,
+                       ISP_CISP_BUFEXC_FLAG_RENDER);
+    CHECK(apple_isp_cisp_service_t2h(&cisp) == APPLE_ISP_ERR_BOUNDS);
+    apple_isp_cisp_destroy(&cisp);
+    CHECK(m.active_allocs == 0u);
+
+    printf("[PASS] test_cisp_fail_closed_negative_paths (no mbox BAR, no EL2 FW, Stage 1 timeout, 0xFFFFFFFF dead MMIO, corrupt BUF_T2H)\n");
+}
+
 int main(void)
 {
     test_soc_profiles();
@@ -1960,6 +2784,9 @@ int main(void)
     test_parser_security_fuzz_and_rtkit_safety();
     test_dart_isp_bar_safety();
     test_el2_preboot_warm_attach_and_asahi_cisp();
-    printf("[ALL PASS] AppleCamera ISP unit test suite: 11/11 suites passed\n");
+    test_cisp_mdart2_three_darts();
+    test_cisp_t8112_full_live_mock_stream();
+    test_cisp_fail_closed_negative_paths();
+    printf("[ALL PASS] AppleCamera ISP unit test suite: 14/14 suites passed\n");
     return 0;
 }

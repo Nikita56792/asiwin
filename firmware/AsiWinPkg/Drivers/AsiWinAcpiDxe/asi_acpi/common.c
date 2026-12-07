@@ -222,6 +222,12 @@ void asi_topology_set_device_enabled(asi_soc_topology *topo, const char *name, b
             topo->stubs[i].enabled = enabled ? 1u : 0u;
         }
     }
+    if (topo->media.present && topo->media.name && asi_strcmp(topo->media.name, name) == 0) {
+        topo->media.enabled = enabled ? 1u : 0u;
+    }
+    if (topo->ane.present && topo->ane.name && asi_strcmp(topo->ane.name, name) == 0) {
+        topo->ane.enabled = enabled ? 1u : 0u;
+    }
 }
 
 void asi_topology_set_s0ix_enabled(asi_soc_topology *topo, bool enabled)
@@ -233,6 +239,15 @@ void asi_topology_set_s0ix_enabled(asi_soc_topology *topo, bool enabled)
         topo->fadt.flags |= ASI_FADT_LOW_POWER_S0;
     else
         topo->fadt.flags &= ~ASI_FADT_LOW_POWER_S0;
+}
+
+void asi_topology_set_cppc_enabled(asi_soc_topology *topo, bool enabled)
+{
+    if (!topo)
+        return;
+    topo->enable_cppc = enabled;
+    if (enabled && topo->cppc_base == 0ULL)
+        topo->cppc_base = ASI_EL2_CPPC_MMIO_BASE;
 }
 
 void asi_topology_set_vuart_pl011(asi_soc_topology *topo)

@@ -1,6 +1,6 @@
 /** @file
   AsiWinSmbiosDxe: Complete SMBIOS 3.4 tables (Types 0, 1, 2, 3, 4, 7, 16, 17,
-  19, 32) for Native Windows 11 ARM64 on Apple Silicon (T8112 M2 / T6041 M4 Max).
+  19, 32) for Native Windows 11 ARM64 on Apple Silicon (T8112 M2 / T8132 M4 / T6041 M4 Max).
 
   Derives a deterministic RFC 4122 UUIDv5 (SHA-1) System UUID from the real Mac's
   FDT /serial-number (with deterministic /chosen or /compatible+/model fallback;
@@ -599,8 +599,11 @@ DiscoverSystemMemory (
   }
 
   if (TotalSize == 0) {
-    if (SocTarget == ASI_SOC_T8112) {
+    if ((SocTarget == ASI_SOC_T8112) || FdtRootHasCompatible (FdtBase, "apple,t8103")) {
       LowestBase = 0x800000000ULL;
+      TotalSize  = 16ULL * SIZE_1GB;
+    } else if ((SocTarget == ASI_SOC_T8132) || FdtRootHasCompatible (FdtBase, "apple,t8132")) {
+      LowestBase = 0x10000000000ULL;
       TotalSize  = 16ULL * SIZE_1GB;
     } else {
       LowestBase = 0x10000000000ULL;
@@ -789,8 +792,12 @@ AsiWinSmbiosEntry (
   CONST CHAR8             *CpuPartNumber;
   CONST CHAR8             *MemPartNumber;
   CONST CHAR8             *FallbackSerial;
-  UINT16                  CpuSpeedMHz;
+  BOOLEAN                 IsT8103;
+  BOOLEAN                 IsT8132;
+  UINT16                  CpuMaxSpeedMHz;
+  UINT16                  CpuCurrentSpeedMHz;
   UINT16                  CpuFamily2;
+  UINT8                   MemType;
   UINT16                  MemSpeedMTs;
   UINT16                  MemBusWidth;
   CHAR8                   SerialBuf[MAX_SERIAL_CHARS];
@@ -823,15 +830,55 @@ AsiWinSmbiosEntry (
 
   FdtBase      = GetFdtBase ();
   SocTarget    = FixedPcdGet32 (PcdAsiWinSocTarget);
+  IsT8103      = FdtRootHasCompatible (FdtBase, "apple,t8103");
+  IsT8132      = (SocTarget == ASI_SOC_T8132) || FdtRootHasCompatible (FdtBase, "apple,t8132");
   DefaultCores = FixedPcdGet32 (PcdAsiWinDefaultCoreCount);
   if (DefaultCores == 0) {
-    DefaultCores = (SocTarget == ASI_SOC_T8112) ? 8U : 16U;
+    if (IsT8132) {
+      DefaultCores = 10U;
+    } else if ((SocTarget == ASI_SOC_T8112) || IsT8103) {
+      DefaultCores = 8U;
+    } else {
+      DefaultCores = 16U;
+    }
   }
 
   CoreCount = DiscoverFdtCoreCount (FdtBase, DefaultCores);
   DiscoverSystemMemory (FdtBase, SocTarget, &MemBase, &MemSize);
 
-  if (SocTarget == ASI_SOC_T8112) {
+  if (IsT8103) {
+    //
+    // Apple M1 (T8103): 4E (Icestorm up to 2064 MHz) + 4P (Firestorm up to 3204 MHz).
+    //
+    if (FdtRootHasCompatible (FdtBase, "apple,j293")) {
+      ProductName    = "MacBook Pro (13-inch, M1, 2020)";
+      ModelId        = "MacBookPro17,1";
+      SkuNumber      = "J293";
+      FamilyName     = "MacBook Pro";
+      FallbackSerial = "ASI8103J2931";
+    } else {
+      ProductName    = "MacBook Air (M1, 2020)";
+      ModelId        = "MacBookAir10,1";
+      SkuNumber      = "J313";
+      FamilyName     = "MacBook Air";
+      FallbackSerial = "ASI8103M1001";
+    }
+
+    BoardProduct       = "T8103";
+    BoardVersion       = "Apple M1";
+    CpuVersion         = "Apple M1";
+    CpuPartNumber      = "APL1102";
+    CpuMaxSpeedMHz     = 3204U;
+    CpuCurrentSpeedMHz = 2064U;
+    CpuFamily2         = ProcessorFamilyARMv8;
+    MemType            = MemoryTypeLpddr4;
+    MemSpeedMTs        = 4266U;
+    MemBusWidth        = 128U;
+    MemPartNumber      = "LPDDR4X-4266";
+  } else if (SocTarget == ASI_SOC_T8112) {
+    //
+    // Apple M2 (T8112): 4E (Blizzard up to 2424 MHz) + 4P (Avalanche up to 3492 MHz).
+    //
     if (FdtRootHasCompatible (FdtBase, "apple,j415")) {
       ProductName    = "MacBook Air (15-inch, M2, 2023)";
       ModelId        = "Mac14,15";
@@ -844,40 +891,89 @@ AsiWinSmbiosEntry (
       FallbackSerial = "ASI8112M2001";
     }
 
-    FamilyName    = "MacBook Air";
-    BoardProduct  = "T8112";
-    BoardVersion  = "Apple M2";
-    CpuVersion    = "Apple M2";
-    CpuPartNumber = "APL1109";
-    CpuSpeedMHz   = 3492U;
-    CpuFamily2    = ProcessorFamilyARMv8;
-    MemSpeedMTs   = 6400U;
-    MemBusWidth   = 128U;
-    MemPartNumber = "LPDDR5-6400";
+    FamilyName         = "MacBook Air";
+    BoardProduct       = "T8112";
+    BoardVersion       = "Apple M2";
+    CpuVersion         = "Apple M2";
+    CpuPartNumber      = "APL1109";
+    CpuMaxSpeedMHz     = 3492U;
+    CpuCurrentSpeedMHz = 2424U;
+    CpuFamily2         = ProcessorFamilyARMv8;
+    MemType            = MemoryTypeLpddr5;
+    MemSpeedMTs        = 6400U;
+    MemBusWidth        = 128U;
+    MemPartNumber      = "LPDDR5-6400";
+  } else if (IsT8132) {
+    //
+    // Apple M4 (T8132 / Donan): 6E (up to 2890 MHz) + 4P (up to 4408 MHz).
+    //
+    if (FdtRootHasCompatible (FdtBase, "apple,j623") || FdtRootHasCompatible (FdtBase, "apple,j624")) {
+      ProductName    = "iMac (24-inch, M4, 2024)";
+      ModelId        = "Mac16,3";
+      SkuNumber      = "J624";
+      FamilyName     = "iMac";
+      FallbackSerial = "ASI8132J6241";
+    } else if (FdtRootHasCompatible (FdtBase, "apple,j773g")) {
+      ProductName    = "Mac mini (M4, 2024)";
+      ModelId        = "Mac16,10";
+      SkuNumber      = "J773g";
+      FamilyName     = "Mac mini";
+      FallbackSerial = "ASI8132J7731";
+    } else if (FdtRootHasCompatible (FdtBase, "apple,j713") || FdtRootHasCompatible (FdtBase, "apple,j715")) {
+      ProductName    = "MacBook Air (M4, 2025)";
+      ModelId        = "Mac16,12";
+      SkuNumber      = "J713";
+      FamilyName     = "MacBook Air";
+      FallbackSerial = "ASI8132J7131";
+    } else {
+      ProductName    = "MacBook Pro (14-inch, M4)";
+      ModelId        = "Mac16,1";
+      SkuNumber      = "J604";
+      FamilyName     = "MacBook Pro";
+      FallbackSerial = "ASI8132M4001";
+    }
+
+    BoardProduct       = "T8132";
+    BoardVersion       = "Apple M4";
+    CpuVersion         = "Apple M4";
+    CpuPartNumber      = "APL1124";
+    CpuMaxSpeedMHz     = 4408U;
+    CpuCurrentSpeedMHz = 2890U;
+    CpuFamily2         = ProcessorFamilyARMv9;
+    MemType            = MemoryTypeLpddr5;
+    MemSpeedMTs        = 7500U;
+    MemBusWidth        = 128U;
+    MemPartNumber      = "LPDDR5X-7500";
   } else {
     //
-    // T6041 (M4 Max) — also used for virtual bench builds (zero "QEMU" strings).
+    // T6041 (M4 Max): 4E (up to 2890 MHz) + 12P (up to 4512 MHz) —
+    // also used for virtual bench builds (zero "QEMU" strings).
     //
-    ProductName    = "MacBook Pro (M4 Max)";
-    ModelId        = "Mac16,5";
-    SkuNumber      = "J616";
-    FamilyName     = "MacBook Pro";
-    BoardProduct   = "T6041";
-    BoardVersion   = "Apple M4 Max";
-    CpuVersion     = "Apple M4 Max";
-    CpuPartNumber  = "APL1126";
-    CpuSpeedMHz    = 4512U;
-    CpuFamily2     = ProcessorFamilyARMv9;
-    MemSpeedMTs    = 8533U;
-    MemBusWidth    = 512U;
-    MemPartNumber  = "LPDDR5X-8533";
-    FallbackSerial = "ASI6041M4001";
+    ProductName        = "MacBook Pro (M4 Max)";
+    ModelId            = "Mac16,5";
+    SkuNumber          = "J616";
+    FamilyName         = "MacBook Pro";
+    BoardProduct       = "T6041";
+    BoardVersion       = "Apple M4 Max";
+    CpuVersion         = "Apple M4 Max";
+    CpuPartNumber      = "APL1126";
+    CpuMaxSpeedMHz     = 4512U;
+    CpuCurrentSpeedMHz = 2890U;
+    CpuFamily2         = ProcessorFamilyARMv9;
+    MemType            = MemoryTypeLpddr5;
+    MemSpeedMTs        = 8533U;
+    MemBusWidth        = 512U;
+    MemPartNumber      = "LPDDR5X-8533";
+    FallbackSerial     = "ASI6041M4001";
   }
 
   //
   // Compute aggregate Apple Silicon cache sizes for Type 7.
   //
-  if (CoreCount >= 4U) {
+  if (IsT8132 && (CoreCount >= 8U)) {
+    PCores = 4U;
+    ECores = CoreCount - 4U; // 6E+4P (10c), 5E+4P (9c), 4E+4P (8c)
+  } else if (CoreCount >= 4U) {
     ECores = 4U;
     PCores = CoreCount - 4U;
   } else {
@@ -887,7 +983,9 @@ AsiWinSmbiosEntry (
 
   L1iKiB = (ECores * 128U) + (PCores * 192U);
   L1dKiB = (ECores * 64U) + (PCores * 128U);
-  if (SocTarget == ASI_SOC_T8112) {
+  if (IsT8103) {
+    L2KiB = (4U + ((PCores > 0) ? 12U : 0U)) * 1024U; // 4 MiB E + 12 MiB P = 16 MiB
+  } else if ((SocTarget == ASI_SOC_T8112) || IsT8132) {
     L2KiB = (4U + ((PCores > 0) ? 16U : 0U)) * 1024U; // 4 MiB E + 16 MiB P = 20 MiB
   } else {
     UINT32  PClusters;
@@ -1098,8 +1196,8 @@ AsiWinSmbiosEntry (
   VoltageByte              = 0x89; // 0.9V (legacy bit 7 | 9 * 0.1V)
   CopyMem (&T4.Voltage, &VoltageByte, sizeof (T4.Voltage));
   T4.ExternalClock         = 24U; // Apple Silicon 24 MHz reference crystal
-  T4.MaxSpeed              = CpuSpeedMHz;
-  T4.CurrentSpeed          = CpuSpeedMHz;
+  T4.MaxSpeed              = CpuMaxSpeedMHz;
+  T4.CurrentSpeed          = CpuCurrentSpeedMHz;
   T4.Status                = 0x41; // Socket populated (0x40) | CPU enabled (0x01)
   T4.ProcessorUpgrade      = ProcessorUpgradeNone;
   T4.L1CacheHandle         = L1dHandle;
@@ -1193,7 +1291,7 @@ AsiWinSmbiosEntry (
   T17.DeviceSet                                    = 0;
   T17.DeviceLocator                                = 1;
   T17.BankLocator                                  = 2;
-  T17.MemoryType                                   = MemoryTypeLpddr5;
+  T17.MemoryType                                   = MemType;
   T17.TypeDetail.Synchronous                       = 1;
   T17.TypeDetail.Unbuffered                        = 1;
   T17.Speed                                        = MemSpeedMTs;
@@ -1221,7 +1319,7 @@ AsiWinSmbiosEntry (
   S[1]   = "SoC Package";
   S[2]   = "Apple Inc.";
   S[3]   = SerialBuf;
-  S[4]   = "Unified LPDDR5";
+  S[4]   = IsT8103 ? "Unified LPDDR4X" : "Unified LPDDR5";
   S[5]   = MemPartNumber;
   S[6]   = "1.0";
   Status = AddRecord (
@@ -1282,13 +1380,14 @@ AsiWinSmbiosEntry (
              LogLine,
              sizeof (LogLine),
              "[ASIWIN-SMBIOS] Installed SMBIOS 3.4 (Types 0,1,2,3,4,7,16,17,19,32) "
-             "product=\"%a\" model=\"%a\" sku=\"%a\" cpu=\"%a\" %uC@%uMHz ram=%luMiB uuid=%g src=%a\r\n",
+             "product=\"%a\" model=\"%a\" sku=\"%a\" cpu=\"%a\" %uC@%u/%uMHz ram=%luMiB uuid=%g src=%a\r\n",
              ProductName,
              ModelId,
              SkuNumber,
              CpuVersion,
              CoreCount,
-             CpuSpeedMHz,
+             CpuCurrentSpeedMHz,
+             CpuMaxSpeedMHz,
              MemMiB,
              &SystemUuid,
              UuidSource

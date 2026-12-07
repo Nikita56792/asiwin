@@ -3,7 +3,7 @@
 - **Audit Scope (Read-Only):**
   - `/Volumes/w11-dev/m1n1/unified-m1n1-win/src/hv/`: `hv.c`, `hv.h`, `hv_exc.c`, `hv_vm.c`, `hv_asm.S`, `hv_sprr.c`, `hv_aic.c`, `hv_amcc.c`, `hv_cpu_power.c`, `hv_win_vgic.c`, `hv_win_vgic.h`, `hv_win_psci.c`, `hv_win_psci.h`, `hv_win_pcie.c`, `hv_win_pcie.h`, `hv_win_xhci.c`, `hv_win_xhci.h`, `hv_win_vmid.c`, `hv_win_vmid.h`, `hv_win_msi.c`, `hv_win_msi.h`
   - Supporting bare-metal drivers: `src/pmgr.c`, `src/pcie.c`, `src/usb.c`, `src/usb_dwc3.c`, `src/dart.c`, `src/aic.c`, `src/smp.c`, `src/chickens.c`, `src/memory.c`, `src/exception.c`, `src/uartproxy.c`
-  - Platform manifests & ACPI generator: `/Users/nikitasyzdykov/Desktop/w11/hardware/t8112_mac14_2.h`, `hardware/t6041_mac16_5.h`, `hardware/t8112_mac14_2.json`, `hardware/t6041_mac16_5.json`, `acpi/src/dsdt_gen.c`, `acpi/src/profiles.c`, `acpi/src/madt.c`, `acpi/include/asi_acpi.h`, `firmware/AsiWinPkg/Drivers/AsiWinAcpiDxe/AsiWinAcpiDxe.c`
+  - Platform manifests & ACPI generator: `hardware/t8112_mac14_2.h`, `hardware/t6041_mac16_5.h`, `hardware/t8112_mac14_2.json`, `hardware/t6041_mac16_5.json`, `acpi/src/dsdt_gen.c`, `acpi/src/profiles.c`, `acpi/src/madt.c`, `acpi/include/asi_acpi.h`, `firmware/AsiWinPkg/Drivers/AsiWinAcpiDxe/AsiWinAcpiDxe.c`
 - **Target Platforms:** Apple M2 (`T8112` / `Mac14,2`, 36-bit PA, 8 cores `4E+4P`, AIC2) and Apple M4 Max (`T6041` / `Mac16,5`, 42-bit PA, 16 cores `4E+6P+6P`, AIC3, 1 TB DRAM base `0x10000000000`).
 - **Safety Invariant:** Zero modifications made to `/Volumes/w11-dev/m1n1/unified-m1n1-win/` or `/dev/cu.usbmodem*`.
 

@@ -1,6 +1,6 @@
 /** @file
   AsiWinAgxWddmCore.c: Freestanding C11 implementation of the Phase-2 Apple M2
-  (T8112 / G14G) UEFI/ACPI AGX0 (APG08112) + 1 GiB AGBP Backing Pool contract.
+  (T8112 / G14G) UEFI/ACPI AGX0 (APG28112) + 1 GiB AGBP Backing Pool contract.
 
   Zero heap allocations, zero libc calls, zero EDK2 header dependencies.
 
@@ -612,14 +612,14 @@ asi_agx_build_wddm_ssdt (
   size_t                off;
 
   /* Fixed Name/Method AML snippets inside Device (AGX0):
-   *   Name (_HID, "APG08112") -> 08 '_''H''I''D' 0D 'A''P''G''0''8''1''1''2' 00 (15B)
+   *   Name (_HID, "APG28112") -> 08 '_''H''I''D' 0D 'A''P''G''2''8''1''1''2' 00 (15B)
    *   Name (_UID, Zero)       -> 08 '_''U''I''D' 00                             (6B)
    *   Name (_CCA, One)        -> 08 '_''C''C''A' 01                             (6B)
    *   Method (_STA, 0, NotSerialized) { Return (0x0F) }
    *                           -> 14 09 '_''S''T''A' 00 A4 0A 0F                 (10B)
    */
   static const uint8_t  kHidUidCca[27] = {
-    0x08U, '_', 'H', 'I', 'D', 0x0DU, 'A', 'P', 'G', '0', '8', '1', '1', '2', 0x00U,
+    0x08U, '_', 'H', 'I', 'D', 0x0DU, 'A', 'P', 'G', '2', '8', '1', '1', '2', 0x00U,
     0x08U, '_', 'U', 'I', 'D', 0x00U,
     0x08U, '_', 'C', 'C', 'A', 0x01U
   };
@@ -760,7 +760,7 @@ asi_agx_build_wddm_ssdt (
   buf[off++] = 'X';
   buf[off++] = '0';
 
-  /* Name (_HID, "APG08112"), Name (_UID, 0), Name (_CCA, 1) */
+  /* Name (_HID, "APG28112"), Name (_UID, 0), Name (_CCA, 1) */
   agx_memcpy (buf + off, kHidUidCca, sizeof (kHidUidCca));
   off += sizeof (kHidUidCca);
 

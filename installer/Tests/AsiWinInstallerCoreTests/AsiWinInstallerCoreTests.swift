@@ -343,7 +343,7 @@ struct AsiWinInstallerCoreTests {
         controller.dryRunStepDelayMs = 5
         controller.hardware = HardwareSnapshot(
             modelIdentifier: "Mac14,2",
-            serialNumber: "JYP7XYVJC9",
+            serialNumber: "C02EXAMPLE",
             cpuBrand: "Apple M2",
             architecture: "arm64",
             ramBytes: 16 * gib,

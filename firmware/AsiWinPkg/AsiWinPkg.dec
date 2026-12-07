@@ -1,6 +1,6 @@
 ## @file
 #  AsiWinPkg: Multi-SoC EDK2 UEFI platform package for Native Windows 11 ARM64
-#  on Apple Silicon (QEMU virt EL2 bench, M4 Max T6041, M2 T8112).
+#  on Apple Silicon (QEMU virt EL2 bench, M4 Max T6041, M2 T8112, M4 T8132).
 #
 #  SPDX-License-Identifier: BSD-2-Clause-Patent
 ##
@@ -36,6 +36,7 @@
   #    0 = QEMU_VIRT (QEMU virt EL2 / HVF bench)
   #    1 = T6041     (Apple M4 Max, 16 cores)
   #    2 = T8112     (Apple M2, 8 cores)
+  #    3 = T8132     (Apple M4, 10 cores)
   gAsiWinTokenSpaceGuid.PcdAsiWinSocTarget|0|UINT32|0x00000001
 
   ## Physical base address of the PL011 UART when ASI_CONSOLE_PL011=TRUE (0 = HVC console only).

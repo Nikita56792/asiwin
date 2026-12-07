@@ -102,6 +102,10 @@ static void w_cpu_name(asl_writer *w, uint32_t uid)
 
 static void w_cpu_lpi(asl_writer *w)
 {
+    /* ACPI 6.5 Section 8.4.5 _LPI states matching Wave 32 m1n1 hv_win_psci.c:
+     *   State 0 ("WFI Standby"):    PSCI StateType=0, StateID=1 (0x00000001) -> shallow clock-gate WFI (1 us)
+     *   State 1 ("Core Retention"): PSCI StateType=0, StateID=2 (0x00000002) -> Apple CYC_OVRD_WFI_MODE(3)
+     *                               deep_wfi() core retention with ArchContextLost=0 (no EL1 MMU teardown!). */
     w_puts(w, "                    Name (_LPI, Package ()\n");
     w_puts(w, "                    {\n");
     w_puts(w, "                        0,\n");
@@ -109,8 +113,8 @@ static void w_cpu_lpi(asl_writer *w)
     w_puts(w, "                        2,\n");
     w_puts(w, "                        Package ()\n");
     w_puts(w, "                        {\n");
-    w_puts(w, "                            100,\n");
-    w_puts(w, "                            10,\n");
+    w_puts(w, "                            1,\n");
+    w_puts(w, "                            1,\n");
     w_puts(w, "                            1,\n");
     w_puts(w, "                            0,\n");
     w_puts(w, "                            0,\n");
@@ -122,18 +126,119 @@ static void w_cpu_lpi(asl_writer *w)
     w_puts(w, "                        },\n");
     w_puts(w, "                        Package ()\n");
     w_puts(w, "                        {\n");
-    w_puts(w, "                            1000,\n");
     w_puts(w, "                            100,\n");
-    w_puts(w, "                            1,\n");
+    w_puts(w, "                            40,\n");
     w_puts(w, "                            1,\n");
     w_puts(w, "                            0,\n");
     w_puts(w, "                            0,\n");
-    w_puts(w, "                            ResourceTemplate () { Register (FFixedHW, 0x20, 0x00, 0x0000000000010001, 0x03) },\n");
+    w_puts(w, "                            0,\n");
+    w_puts(w, "                            ResourceTemplate () { Register (FFixedHW, 0x20, 0x00, 0x0000000000000002, 0x03) },\n");
     w_puts(w, "                            ResourceTemplate () { Register (SystemMemory, 0x00, 0x00, 0x0000000000000000, ) },\n");
     w_puts(w, "                            ResourceTemplate () { Register (SystemMemory, 0x00, 0x00, 0x0000000000000000, ) },\n");
     w_puts(w, "                            \"Core Retention\"\n");
     w_puts(w, "                        }\n");
     w_puts(w, "                    })\n");
+}
+
+static void w_cpc_reg(asl_writer *w, uint8_t bit_width, uint64_t addr, uint8_t access_size,
+                      bool trailing_comma)
+{
+    w_puts(w, "                        ResourceTemplate () { Register (SystemMemory, ");
+    w_hex(w, bit_width, 2);
+    w_puts(w, ", 0x00, ");
+    w_hex(w, addr, 16);
+    if (access_size == 0u) {
+        w_puts(w, ", ) }");
+    } else {
+        w_puts(w, ", ");
+        w_hex(w, access_size, 2);
+        w_puts(w, ") }");
+    }
+    w_puts(w, trailing_comma ? ",\n" : "\n");
+}
+
+static void w_cpu_cpc(asl_writer *w, uint32_t cpu_uid, uint64_t cppc_base,
+                      const asi_cppc_cluster_desc *c)
+{
+    if (!c || c->highest_perf == 0u || c->nominal_perf == 0u || c->lowest_perf == 0u)
+        return;
+
+    uint64_t slot = (cppc_base ? cppc_base : ASI_EL2_CPPC_MMIO_BASE) +
+                    (uint64_t)cpu_uid * (uint64_t)ASI_EL2_CPPC_CPU_STRIDE;
+    uint32_t nom_freq = c->nominal_freq_mhz ? c->nominal_freq_mhz : c->nominal_perf;
+    uint32_t low_freq = c->lowest_freq_mhz ? c->lowest_freq_mhz : c->lowest_perf;
+    uint32_t low_nl   = c->lowest_nonlinear_perf ? c->lowest_nonlinear_perf : c->lowest_perf;
+
+    /* ACPI 6.5 Section 8.4.7.1 _CPC Revision 3 (23-element package).
+     * Registers map into EL2 4 KiB CPPC feedback page (0xF4009000 + cpu_uid * 0x40),
+     * matching m1n1 hv_win_cppc.h byte-for-byte. */
+    w_puts(w, "                    Name (_CPC, Package ()\n");
+    w_puts(w, "                    {\n");
+    w_puts(w, "                        23,\n");
+    w_puts(w, "                        3,\n");
+    w_puts(w, "                        "); w_dec(w, c->highest_perf); w_puts(w, ",\n");
+    w_puts(w, "                        "); w_dec(w, c->nominal_perf); w_puts(w, ",\n");
+    w_puts(w, "                        "); w_dec(w, low_nl);          w_puts(w, ",\n");
+    w_puts(w, "                        "); w_dec(w, c->lowest_perf);  w_puts(w, ",\n");
+    w_cpc_reg(w, 0x00u, 0ULL, 0u, true);                                                        /* [6]  GuaranteedPerformance */
+    w_cpc_reg(w, 0x20u, slot + ASI_EL2_CPPC_REG_DESIRED_PERF, 0x03u, true);                     /* [7]  DesiredPerformance */
+    w_cpc_reg(w, 0x20u, slot + ASI_EL2_CPPC_REG_MIN_PERF, 0x03u, true);                         /* [8]  MinimumPerformance */
+    w_cpc_reg(w, 0x20u, slot + ASI_EL2_CPPC_REG_MAX_PERF, 0x03u, true);                         /* [9]  MaximumPerformance */
+    w_cpc_reg(w, 0x00u, 0ULL, 0u, true);                                                        /* [10] PerformanceReductionTolerance */
+    w_cpc_reg(w, 0x00u, 0ULL, 0u, true);                                                        /* [11] TimeWindow */
+    w_cpc_reg(w, 0x00u, 0ULL, 0u, true);                                                        /* [12] CounterWraparoundTime (64-bit) */
+    w_cpc_reg(w, 0x40u, slot + ASI_EL2_CPPC_REG_REF_COUNTER, 0x04u, true);                      /* [13] ReferencePerformanceCounter */
+    w_cpc_reg(w, 0x40u, slot + ASI_EL2_CPPC_REG_DELIV_COUNTER, 0x04u, true);                    /* [14] DeliveredPerformanceCounter */
+    w_cpc_reg(w, 0x20u, slot + ASI_EL2_CPPC_REG_PERF_LIMITED, 0x03u, true);                     /* [15] PerformanceLimited */
+    w_cpc_reg(w, 0x20u, slot + ASI_EL2_CPPC_REG_ENABLE, 0x03u, true);                           /* [16] CPPCEnable */
+    w_puts(w, "                        0,\n");                                                  /* [17] AutonomousSelectionEnable */
+    w_cpc_reg(w, 0x00u, 0ULL, 0u, true);                                                        /* [18] AutonomousActivityWindow */
+    w_cpc_reg(w, 0x00u, 0ULL, 0u, true);                                                        /* [19] EnergyPerformancePreference */
+    w_puts(w, "                        "); w_dec(w, c->nominal_perf); w_puts(w, ",\n");         /* [20] ReferencePerformance */
+    w_puts(w, "                        "); w_dec(w, low_freq);        w_puts(w, ",\n");         /* [21] LowestFrequency (MHz) */
+    w_puts(w, "                        "); w_dec(w, nom_freq);        w_puts(w, "\n");          /* [22] NominalFrequency (MHz) */
+    w_puts(w, "                    })\n");
+}
+
+static void w_sb_osc(asl_writer *w, bool cppc_enabled)
+{
+    /* ACPI 6.5 Section 6.2.11.2 Platform-Wide OSPM Capabilities (\_SB._OSC).
+     * Patchable CPPF DWord ("CPP1" = 0x43505031 active, "CPP0" = 0x43505030 masked) allows
+     * AsiWinAcpiDxe to gracefully disable CPPC negotiation if booted on a legacy m1n1 without
+     * the 0xF4009000 CPPC v3 feedback page, while defaulting to active on Wave 32 m1n1. */
+    w_puts(w, "        Name (CPPF, ");
+    w_hex(w, cppc_enabled ? ASI_EL2_CPPC_FLAG_ENABLED : ASI_EL2_CPPC_FLAG_DISABLED, 8);
+    w_puts(w, ")\n");
+    w_puts(w, "        Method (_OSC, 4, Serialized)\n");
+    w_puts(w, "        {\n");
+    w_puts(w, "            CreateDWordField (Arg3, 0, CDW1)\n");
+    w_puts(w, "            If (Arg0 == ToUUID (\"0811B06E-4A27-44F9-8D60-3CBBC22E7B48\"))\n");
+    w_puts(w, "            {\n");
+    w_puts(w, "                If (Arg1 != 1)\n");
+    w_puts(w, "                {\n");
+    w_puts(w, "                    CDW1 |= 0x08\n");
+    w_puts(w, "                }\n");
+    w_puts(w, "                ElseIf (SizeOf (Arg3) >= 8)\n");
+    w_puts(w, "                {\n");
+    w_puts(w, "                    CreateDWordField (Arg3, 4, CDW2)\n");
+    w_puts(w, "                    Local0 = CDW2\n");
+    w_puts(w, "                    CDW2 &= 0xFFFFFEFF\n");
+    w_puts(w, "                    If (CPPF != 0x43505031)\n");
+    w_puts(w, "                    {\n");
+    w_puts(w, "                        CDW2 &= 0xFFFFAF9F\n");
+    w_puts(w, "                    }\n");
+    w_puts(w, "                    If (Local0 != CDW2)\n");
+    w_puts(w, "                    {\n");
+    w_puts(w, "                        CDW1 |= 0x10\n");
+    w_puts(w, "                    }\n");
+    w_puts(w, "                }\n");
+    w_puts(w, "            }\n");
+    w_puts(w, "            Else\n");
+    w_puts(w, "            {\n");
+    w_puts(w, "                CDW1 |= 0x04\n");
+    w_puts(w, "            }\n");
+    w_puts(w, "            Return (Arg3)\n");
+    w_puts(w, "        }\n\n");
 }
 
 static void w_usbc_upc_pld(asl_writer *w, const char *indent,
@@ -458,6 +563,79 @@ static void emit_oem_trimmed(asl_writer *w, const char *src, size_t max_len,
         w_putn(w, src, len);
 }
 
+static void w_accel_device(asl_writer *w, const asi_soc_topology *topo, const asi_accel_desc *dev)
+{
+    if (!dev || !dev->present || !dev->name || !dev->hid)
+        return;
+    w_puts(w, "\n        Device (");
+    w_puts(w, dev->name);
+    w_puts(w, ")\n        {\n");
+    w_puts(w, "            Name (_HID, \"");
+    w_puts(w, dev->hid);
+    w_puts(w, "\")\n");
+    if (dev->cid && dev->cid[0]) {
+        w_puts(w, "            Name (_CID, \"");
+        w_puts(w, dev->cid);
+        w_puts(w, "\")\n");
+    }
+    w_puts(w, "            Name (_UID, ");
+    w_dec(w, dev->uid);
+    w_puts(w, ")\n");
+    w_puts(w, "            Name (_CCA, ");
+    w_dec(w, dev->cca ? 1u : 0u);
+    w_puts(w, ")\n");
+
+    bool has_crs = false;
+    for (uint32_t i = 0; i < dev->nbars && i < ASI_ACPI_MAX_ACCEL_BARS; i++) {
+        if (dev->bars[i].size > 0) {
+            has_crs = true;
+            break;
+        }
+    }
+    if (!has_crs) {
+        for (uint32_t i = 0; i < dev->nirqs && i < ASI_ACPI_MAX_ACCEL_IRQS; i++) {
+            if (dev->irqs[i] != 0) {
+                has_crs = true;
+                break;
+            }
+        }
+    }
+
+    if (has_crs) {
+        w_puts(w, "            Name (_CRS, ResourceTemplate ()\n            {\n");
+        for (uint32_t i = 0; i < dev->nbars && i < ASI_ACPI_MAX_ACCEL_BARS; i++) {
+            if (dev->bars[i].size > 0) {
+                w_qword_mem(w, "                ", "ResourceConsumer",
+                            dev->bars[i].base, 0, dev->bars[i].size);
+            }
+        }
+        for (uint32_t i = 0; i < dev->nirqs && i < ASI_ACPI_MAX_ACCEL_IRQS; i++) {
+            if (dev->irqs[i] != 0) {
+                w_puts(w, "                Interrupt (ResourceConsumer, Level, ActiveHigh, Exclusive) { ");
+                w_dec(w, dev->irqs[i]);
+                w_puts(w, " }\n");
+            }
+        }
+        w_puts(w, "            })\n");
+    }
+
+    if (dev->enabled) {
+        w_puts(w, "            Method (_STA, 0, NotSerialized) { Return (0x0F) }\n");
+    } else if (topo->el2_sensor.present && dev->awfl_mask != 0) {
+        w_puts(w, "            Method (_STA, 0, NotSerialized)\n            {\n");
+        w_puts(w, "                If ((\\_SB.AWFL & ");
+        w_hex(w, dev->awfl_mask, 8);
+        w_puts(w, ") == 0)\n                {\n");
+        w_puts(w, "                    Return (0x00)\n");
+        w_puts(w, "                }\n");
+        w_puts(w, "                Return (0x0F)\n");
+        w_puts(w, "            }\n");
+    } else {
+        w_puts(w, "            Method (_STA, 0, NotSerialized) { Return (0x00) }\n");
+    }
+    w_puts(w, "        }\n");
+}
+
 int64_t asi_build_dsdt_asl(char *buf, size_t cap, const asi_soc_topology *topo)
 {
     if (!buf || cap < 2u || !topo)
@@ -527,6 +705,12 @@ int64_t asi_build_dsdt_asl(char *buf, size_t cap, const asi_soc_topology *topo)
         w_puts(&w, "        }\n\n");
     }
 
+    /* Platform-Wide OSPM Capabilities (\_SB._OSC): grants CPPC v2/v3 (bits 5/6/12/14)
+     * and Platform-Coordinated LPI (bit 7), while masking OS-Initiated LPI (bit 8). */
+    if (topo->enable_s0ix || topo->enable_cppc) {
+        w_sb_osc(&w, topo->enable_cppc);
+    }
+
     /* Processor container hierarchy: DIE0 -> CLU0..N -> CPU0..F */
     w_puts(&w, "        Device (DIE0)\n        {\n");
     w_puts(&w, "            Name (_HID, \"ACPI0010\")\n");
@@ -554,6 +738,8 @@ int64_t asi_build_dsdt_asl(char *buf, size_t cap, const asi_soc_topology *topo)
             w_puts(&w, "                    Method (_STA, 0, NotSerialized) { Return (0x0F) }\n");
             if (topo->enable_s0ix)
                 w_cpu_lpi(&w);
+            if (topo->enable_cppc)
+                w_cpu_cpc(&w, cpus[i].uid, topo->cppc_base, &topo->clusters[c].cppc);
             w_puts(&w, "                }\n");
         }
         w_puts(&w, "            }\n");
@@ -697,6 +883,7 @@ int64_t asi_build_dsdt_asl(char *buf, size_t cap, const asi_soc_topology *topo)
         if (st->mmio_size > 0 || st->mmio2_size > 0 ||
             st->mmio3_size > 0 || st->mmio4_size > 0 ||
             st->mmio5_size > 0 || st->mmio6_size > 0 ||
+            st->mmio7_size > 0 ||
             st->irq != 0 || st->irq2 != 0) {
             w_puts(&w, "            Name (_CRS, ResourceTemplate ()\n            {\n");
             if (st->mmio_size > 0) {
@@ -722,6 +909,10 @@ int64_t asi_build_dsdt_asl(char *buf, size_t cap, const asi_soc_topology *topo)
             if (st->mmio6_size > 0) {
                 w_qword_mem(&w, "                ", "ResourceConsumer",
                             st->mmio6_base, 0, st->mmio6_size);
+            }
+            if (st->mmio7_size > 0) {
+                w_qword_mem(&w, "                ", "ResourceConsumer",
+                            st->mmio7_base, 0, st->mmio7_size);
             }
             if (st->irq != 0) {
                 w_puts(&w, "                Interrupt (ResourceConsumer, Level, ActiveHigh, Exclusive) { ");
@@ -754,6 +945,10 @@ int64_t asi_build_dsdt_asl(char *buf, size_t cap, const asi_soc_topology *topo)
         }
         w_puts(&w, "        }\n");
     }
+
+    /* Opt-in Hardware Media Engine (MED0) & Apple Neural Engine (ANE0) */
+    w_accel_device(&w, topo, &topo->media);
+    w_accel_device(&w, topo, &topo->ane);
 
     /* CRB fTPM 2.0 (TPM0): _STA dynamically controlled by DWord TPMF (0x54504D30=off, 0x54504D31=on)
      * so AsiWinAcpiDxe can enable TPM0 in-place when FDT exposes tpm@f4000000 without breaking
@@ -826,6 +1021,12 @@ int64_t asi_build_dsdt_asl(char *buf, size_t cap, const asi_soc_topology *topo)
         w_puts(&w, "            }\n");
         w_puts(&w, "        }\n");
 
+        w_puts(&w, "\n        Device (PWRB)\n        {\n");
+        w_puts(&w, "            Name (_HID, \"PNP0C0C\")\n");
+        w_puts(&w, "            Name (_UID, 0)\n");
+        w_puts(&w, "            Method (_STA, 0, NotSerialized) { Return (0x0F) }\n");
+        w_puts(&w, "        }\n");
+
         w_puts(&w, "\n        Device (ADP0)\n        {\n");
         w_puts(&w, "            Name (_HID, \"ACPI0003\")\n");
         w_puts(&w, "            Name (_UID, 0)\n");
@@ -843,7 +1044,7 @@ int64_t asi_build_dsdt_asl(char *buf, size_t cap, const asi_soc_topology *topo)
         w_puts(&w, "            Name (_HID, \"ACPI0013\")\n");
         w_puts(&w, "            Name (_UID, 0)\n");
         w_puts(&w, "            Name (_CRS, ResourceTemplate ()\n            {\n");
-        w_puts(&w, "                Interrupt (ResourceConsumer, Edge, ActiveHigh, Exclusive) { ");
+        w_puts(&w, "                Interrupt (ResourceConsumer, Edge, ActiveHigh, ExclusiveAndWake) { ");
         w_dec(&w, ged_irq);
         w_puts(&w, " }\n");
         w_puts(&w, "            })\n");
@@ -873,6 +1074,9 @@ int64_t asi_build_dsdt_asl(char *buf, size_t cap, const asi_soc_topology *topo)
         w_puts(&w, "                    }\n");
         w_puts(&w, "                    If ((Local0 & 0x04) != 0)\n                    {\n");
         w_puts(&w, "                        Notify (\\_SB.TZ00, 0x80)\n");
+        w_puts(&w, "                    }\n");
+        w_puts(&w, "                    If ((Local0 & 0x08) != 0)\n                    {\n");
+        w_puts(&w, "                        Notify (\\_SB.PWRB, 0x80)\n");
         w_puts(&w, "                    }\n");
         w_puts(&w, "                }\n");
         w_puts(&w, "            }\n");

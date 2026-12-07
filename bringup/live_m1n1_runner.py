@@ -25,7 +25,7 @@ import sys
 import time
 import zlib
 
-W11_ROOT = pathlib.Path("/Users/nikitasyzdykov/Desktop/w11")
+W11_ROOT = pathlib.Path(__file__).resolve().parent.parent
 W11_DEV = pathlib.Path("/Volumes/w11-dev")
 M1N1_PROXYCLIENT = W11_DEV / "m1n1/asahi-m1n1/proxyclient"
 UNIFIED_M1N1_MACHO = W11_DEV / "m1n1/unified-m1n1-win/build/m1n1.macho"

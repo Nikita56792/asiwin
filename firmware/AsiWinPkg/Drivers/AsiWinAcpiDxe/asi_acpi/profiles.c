@@ -11,6 +11,20 @@
  */
 #include "internal.h"
 
+/* Per-SoC ACPI 6.5 CPPC v3 cluster OPP tables (aligned with m1n1 hv_win_cppc.c & SMBIOS Type 4).
+ * NominalPerformance == NominalFrequency == ReferencePerformance across E & P clusters so
+ * Windows ppm.sys computes exact live MHz from EL2 Reference/Delivered counters (0xF4009000). */
+#define CPPC_T8103_E { .highest_perf = 2064u, .nominal_perf = 2064u, .lowest_nonlinear_perf = 972u,  .lowest_perf = 600u, .nominal_freq_mhz = 2064u, .lowest_freq_mhz = 600u }
+#define CPPC_T8103_P { .highest_perf = 3204u, .nominal_perf = 2064u, .lowest_nonlinear_perf = 1284u, .lowest_perf = 600u, .nominal_freq_mhz = 2064u, .lowest_freq_mhz = 600u }
+#define CPPC_T8112_E { .highest_perf = 2424u, .nominal_perf = 2424u, .lowest_nonlinear_perf = 1284u, .lowest_perf = 600u, .nominal_freq_mhz = 2424u, .lowest_freq_mhz = 600u }
+#define CPPC_T8112_P { .highest_perf = 3492u, .nominal_perf = 2424u, .lowest_nonlinear_perf = 1452u, .lowest_perf = 660u, .nominal_freq_mhz = 2424u, .lowest_freq_mhz = 660u }
+#define CPPC_T6021_E { .highest_perf = 2424u, .nominal_perf = 2424u, .lowest_nonlinear_perf = 1284u, .lowest_perf = 600u, .nominal_freq_mhz = 2424u, .lowest_freq_mhz = 600u }
+#define CPPC_T6021_P { .highest_perf = 3504u, .nominal_perf = 2424u, .lowest_nonlinear_perf = 1452u, .lowest_perf = 702u, .nominal_freq_mhz = 2424u, .lowest_freq_mhz = 702u }
+#define CPPC_T8132_E { .highest_perf = 2890u, .nominal_perf = 2890u, .lowest_nonlinear_perf = 1320u, .lowest_perf = 700u, .nominal_freq_mhz = 2890u, .lowest_freq_mhz = 700u }
+#define CPPC_T8132_P { .highest_perf = 4408u, .nominal_perf = 2890u, .lowest_nonlinear_perf = 1668u, .lowest_perf = 700u, .nominal_freq_mhz = 2890u, .lowest_freq_mhz = 700u }
+#define CPPC_T6041_E { .highest_perf = 2890u, .nominal_perf = 2890u, .lowest_nonlinear_perf = 1320u, .lowest_perf = 700u, .nominal_freq_mhz = 2890u, .lowest_freq_mhz = 700u }
+#define CPPC_T6041_P { .highest_perf = 4512u, .nominal_perf = 2890u, .lowest_nonlinear_perf = 1668u, .lowest_perf = 700u, .nominal_freq_mhz = 2890u, .lowest_freq_mhz = 700u }
+
 /* Standard Apple Silicon cache geometries */
 #define CACHE_E_L1I  { .size = 128u * 1024u, .associativity = 8u,  .line_size = 64u  }
 #define CACHE_E_L1D  { .size = 64u  * 1024u, .associativity = 8u,  .line_size = 64u  }
@@ -174,10 +188,10 @@
           .mmio2_base = 0x211E00000ULL, .mmio2_size = 0x40000ULL,                   \
           .mmio3_base = 0x212E00000ULL, .mmio3_size = 0x40000ULL,                   \
           .irq = 0u, .awfl_mask = ASI_ACPI_AWFL_POWER, .cca = 1u, .enabled = 0u },  \
-        /* SMC Battery / Thermal / Fan */                                           \
+        /* SMC Battery / Thermal / Fan (I2A recv-not-empty = irqs[3] = SPI 999, NOT 996 send-empty!) */ \
         { .name = "SMC0", .hid = "APPL0007", .cid = NULL, .uid = 0,                 \
           .mmio_base = 0x50C600000ULL, .mmio_size = 0x88000ULL,                     \
-          .irq = 996u, .awfl_mask = ASI_ACPI_AWFL_POWER, .cca = 1u, .enabled = 0u }, \
+          .irq = 999u, .awfl_mask = ASI_ACPI_AWFL_POWER, .cca = 1u, .enabled = 0u }, \
         /* USB-C PD (UCM) */                                                        \
         { .name = "UCM0", .hid = "APPL0008", .cid = NULL, .uid = 0,                 \
           .mmio_base = 0ULL, .mmio_size = 0ULL,                                     \
@@ -222,11 +236,11 @@ static const asi_soc_topology profiles[] = {
         .nclusters       = 3u,
         .clusters        = {
             { .cluster_id = 0, .efficiency = 0, .ncores = 4, .mpidr_base = 0x00000ULL,
-              .l1i = CACHE_E_L1I, .l1d = CACHE_E_L1D, .l2 = CACHE_E_L2 },
+              .l1i = CACHE_E_L1I, .l1d = CACHE_E_L1D, .l2 = CACHE_E_L2, .cppc = CPPC_T6041_E },
             { .cluster_id = 1, .efficiency = 1, .ncores = 6, .mpidr_base = 0x10100ULL,
-              .l1i = CACHE_P_L1I, .l1d = CACHE_P_L1D, .l2 = CACHE_P_L2_16 },
+              .l1i = CACHE_P_L1I, .l1d = CACHE_P_L1D, .l2 = CACHE_P_L2_16, .cppc = CPPC_T6041_P },
             { .cluster_id = 2, .efficiency = 1, .ncores = 6, .mpidr_base = 0x10200ULL,
-              .l1i = CACHE_P_L1I, .l1d = CACHE_P_L1D, .l2 = CACHE_P_L2_16 },
+              .l1i = CACHE_P_L1I, .l1d = CACHE_P_L1D, .l2 = CACHE_P_L2_16, .cppc = CPPC_T6041_P },
         },
         .boot_cpu_index  = 0u,
         .gtdt            = GTDT_ARM_STANDARD,
@@ -259,11 +273,11 @@ static const asi_soc_topology profiles[] = {
         .nclusters       = 3u,
         .clusters        = {
             { .cluster_id = 0, .efficiency = 0, .ncores = 4, .mpidr_base = 0x00000ULL,
-              .l1i = CACHE_E_L1I, .l1d = CACHE_E_L1D, .l2 = CACHE_E_L2 },
+              .l1i = CACHE_E_L1I, .l1d = CACHE_E_L1D, .l2 = CACHE_E_L2, .cppc = CPPC_T6041_E },
             { .cluster_id = 1, .efficiency = 1, .ncores = 5, .mpidr_base = 0x10100ULL,
-              .l1i = CACHE_P_L1I, .l1d = CACHE_P_L1D, .l2 = CACHE_P_L2_16 },
+              .l1i = CACHE_P_L1I, .l1d = CACHE_P_L1D, .l2 = CACHE_P_L2_16, .cppc = CPPC_T6041_P },
             { .cluster_id = 2, .efficiency = 1, .ncores = 5, .mpidr_base = 0x10200ULL,
-              .l1i = CACHE_P_L1I, .l1d = CACHE_P_L1D, .l2 = CACHE_P_L2_16 },
+              .l1i = CACHE_P_L1I, .l1d = CACHE_P_L1D, .l2 = CACHE_P_L2_16, .cppc = CPPC_T6041_P },
         },
         .boot_cpu_index  = 0u,
         .gtdt            = GTDT_ARM_STANDARD,
@@ -296,9 +310,9 @@ static const asi_soc_topology profiles[] = {
         .nclusters       = 2u,
         .clusters        = {
             { .cluster_id = 0, .efficiency = 0, .ncores = 6, .mpidr_base = 0x00000ULL,
-              .l1i = CACHE_E_L1I, .l1d = CACHE_E_L1D, .l2 = CACHE_E_L2 },
+              .l1i = CACHE_E_L1I, .l1d = CACHE_E_L1D, .l2 = CACHE_E_L2, .cppc = CPPC_T8132_E },
             { .cluster_id = 1, .efficiency = 1, .ncores = 4, .mpidr_base = 0x10100ULL,
-              .l1i = CACHE_P_L1I, .l1d = CACHE_P_L1D, .l2 = CACHE_P_L2_16 },
+              .l1i = CACHE_P_L1I, .l1d = CACHE_P_L1D, .l2 = CACHE_P_L2_16, .cppc = CPPC_T8132_P },
         },
         .boot_cpu_index  = 0u,
         .gtdt            = GTDT_ARM_STANDARD,
@@ -362,9 +376,9 @@ static const asi_soc_topology profiles[] = {
         .nclusters       = 2u,
         .clusters        = {
             { .cluster_id = 0, .efficiency = 0, .ncores = 4, .mpidr_base = 0x00000ULL,
-              .l1i = CACHE_E_L1I, .l1d = CACHE_E_L1D, .l2 = CACHE_E_L2 },
+              .l1i = CACHE_E_L1I, .l1d = CACHE_E_L1D, .l2 = CACHE_E_L2, .cppc = CPPC_T8112_E },
             { .cluster_id = 1, .efficiency = 1, .ncores = 4, .mpidr_base = 0x10100ULL,
-              .l1i = CACHE_P_L1I, .l1d = CACHE_P_L1D, .l2 = CACHE_P_L2_16 },
+              .l1i = CACHE_P_L1I, .l1d = CACHE_P_L1D, .l2 = CACHE_P_L2_16, .cppc = CPPC_T8112_P },
         },
         .boot_cpu_index  = 0u,
         .gtdt            = GTDT_ARM_STANDARD,
@@ -432,7 +446,7 @@ static const asi_soc_topology profiles[] = {
               .mmio3_base = 0x235014000ULL, .mmio3_size = 0x4000ULL,
               .mmio4_base = 0x23501C000ULL, .mmio4_size = 0x4000ULL,
               .mmio5_base = 0x24A980000ULL, .mmio5_size = 0x34000ULL,
-              .mmio6_base = 0x238300000ULL, .mmio6_size = 0x10000ULL,
+              .mmio6_base = 0x238300000ULL, .mmio6_size = 0x30000ULL,
               .irq = 760u, .irq2 = 359u, .awfl_mask = ASI_ACPI_AWFL_AUDIO,
               .cca = 1u, .enabled = 0u },
             /* Power PEP DVFS clusters: E + P (0x80000 exposes M2 +0x440F8 and +0x78000 P-state tables) */
@@ -440,22 +454,29 @@ static const asi_soc_topology profiles[] = {
               .mmio_base  = 0x210E00000ULL, .mmio_size  = 0x80000ULL,
               .mmio2_base = 0x211E00000ULL, .mmio2_size = 0x80000ULL,
               .irq = 0u, .awfl_mask = ASI_ACPI_AWFL_POWER, .cca = 1u, .enabled = 0u },
-            /* SMC Battery / Thermal / Fan */
+            /* SMC Battery / Thermal / Fan (live T8112 ADT irqs=[500,499,502,501]: irqs[3] = SPI 501 I2A recv-not-empty!) */
             { .name = "SMC0", .hid = "APPL0007", .cid = NULL, .uid = 0,
               .mmio_base = 0x23E400000ULL, .mmio_size = 0x6C000ULL,
-              .irq = 499u, .awfl_mask = ASI_ACPI_AWFL_POWER, .cca = 1u, .enabled = 0u },
+              .irq = 501u, .awfl_mask = ASI_ACPI_AWFL_POWER, .cca = 1u, .enabled = 0u },
             /* USB-C PD (CD3217 on i2c0) */
             { .name = "UCM0", .hid = "APPL0008", .cid = NULL, .uid = 0,
               .mmio_base = 0x235010000ULL, .mmio_size = 0x4000ULL,
               .irq = 761u, .awfl_mask = ASI_ACPI_AWFL_POWER, .cca = 1u, .enabled = 0u },
-            /* Apple ISP Camera (isp + explicit dart-isp 0x22C4A8000 from hardware/t8112_mac14_2.json;
-             * BAR0 trimmed to 0x24A8000 [0x22A000000..0x22C4A7FFF] so dart-isp BAR4 is non-overlapping) */
+            /* Apple ISP Camera (live ADT hardware/t8112_mac14_2.json + apple_isp_cisp.h):
+             *   BAR0: isp coprocessor (trimmed to 0x24A8000 [0x22A000000..0x22C4A7FFF], non-overlapping)
+             *   BAR1: pmgr (0x23B700000+0x18000)
+             *   BAR2: isp ADT reg[2] aux/gpio (0x23C260000+0x4000)
+             *   BAR3: CISP mbox/gpio/mbox2 (0x22C4C4000+0x4000, ISP_CISP_MBOX_PHYS_T8112)
+             *   BAR4..6: 3x DART-ISP T8110 (0x22C4A8000, 0x22C4B4000, 0x22C4BC000, 16 KiB each)
+             * Cleanly gated behind AWFL camera bit (0x00080000): invisible when camera is off or AGX_WDDM owns PMGR. */
             { .name = "CAM0", .hid = "APC08112", .cid = "APPL000B", .uid = 0,
               .mmio_base  = 0x22A000000ULL, .mmio_size  = 0x24A8000ULL,
               .mmio2_base = 0x23B700000ULL, .mmio2_size = 0x18000ULL,
               .mmio3_base = 0x23C260000ULL, .mmio3_size = 0x4000ULL,
-              .mmio4_base = 0x23C300000ULL, .mmio4_size = 0x24000ULL,
+              .mmio4_base = 0x22C4C4000ULL, .mmio4_size = 0x4000ULL,
               .mmio5_base = 0x22C4A8000ULL, .mmio5_size = 0x4000ULL,
+              .mmio6_base = 0x22C4B4000ULL, .mmio6_size = 0x4000ULL,
+              .mmio7_base = 0x22C4BC000ULL, .mmio7_size = 0x4000ULL,
               .irq = 269u, .awfl_mask = ASI_ACPI_AWFL_CAMERA, .cca = 1u, .enabled = 0u },
             /* USB-C Port 0 ATC-PHY + LPDPTX + DP Crossbar (Port 0 tether: NEVER gated on AWFL) */
             { .name = "ATC0", .hid = "APPL000C", .cid = NULL, .uid = 0,
@@ -473,6 +494,69 @@ static const asi_soc_topology profiles[] = {
         },
         .tpm             = TPM_CRB_DEFAULT,
         .el2_sensor      = EL2_SENSOR_DEFAULT,
+        /* Opt-in Hardware Media Engine (MED0: AVD0 + DART-AVD + AVE0 + DART-AVE + AJP0/1).
+         * Live ADT verified against hardware/t8112_mac14_2.json & apple_media_soc.c.
+         * AVD0 is split cleanly around DART-AVD (0x269010000+0x4000) so zero MMIO overlap occurs.
+         * SPIs 719 (AVD0), 720 (AVE0), 721 (AJP0/1) avoid MSI [512..703] and reserved GFX-ASC SPI 718.
+         * Gated behind opt-in AWFL bit 22 (ASI_ACPI_AWFL_MEDIA, default 0 -> _STA = 0x00). */
+        .media           = {
+            .present   = 1u,
+            .enabled   = 0u,
+            .cca       = 1u,
+            .name      = "MED0",
+            .hid       = "APM08112",
+            .cid       = "APPL000E",
+            .uid       = 0u,
+            .awfl_mask = ASI_ACPI_AWFL_MEDIA,
+            .nbars     = 12u,
+            .bars      = {
+                { 0x268000000ULL, 0x01010000ULL }, /* [0]  AVD0 low aperture [0x268000000..0x26900FFFF] */
+                { 0x269010000ULL, 0x00004000ULL }, /* [1]  DART-AVD (dart,t8110, dart-id 20) */
+                { 0x269014000ULL, 0x003F0000ULL }, /* [2]  AVD0 high aperture (PIODMA/CM3 code/SRAM/MBOX/CTRL) */
+                { 0x267100000ULL, 0x0045C000ULL }, /* [3]  AVE0 core registers (ave2 reg[0]) */
+                { 0x267800000ULL, 0x00800000ULL }, /* [4]  AVE0 SRAM / FW window (ave2 reg[1]) */
+                { 0x267050000ULL, 0x00008000ULL }, /* [5]  AVE0 ASC/AKF mailbox (ave2 reg[2]) */
+                { 0x267030000ULL, 0x00004000ULL }, /* [6]  DART-AVE (dart-ave reg[0], dart-id 19) */
+                { 0x267040000ULL, 0x00004000ULL }, /* [7]  DART-AVE CPUDART (dart-ave reg[1]) */
+                { 0x265000000ULL, 0x00004000ULL }, /* [8]  AJP0 (jpeg0 reg[0]) */
+                { 0x265004000ULL, 0x00004000ULL }, /* [9]  DART-AJP0 (dart-jpeg0 reg[0], dart-id 17) */
+                { 0x265008000ULL, 0x00004000ULL }, /* [10] AJP1 (jpeg1 reg[0]) */
+                { 0x26500C000ULL, 0x00004000ULL }, /* [11] DART-AJP1 (dart-jpeg1 reg[0], dart-id 18) */
+            },
+            .nirqs     = 3u,
+            .irqs      = {
+                ASI_GIC_PLAT_AVD0_SPI, /* 719 */
+                ASI_GIC_PLAT_AVE0_SPI, /* 720 */
+                ASI_GIC_PLAT_AJP0_SPI, /* 721 */
+            },
+        },
+        /* Opt-in Apple Neural Engine (ANE0: /arm-io/ane + /arm-io/dart-ane from hardware/t8112_mac14_2.json).
+         * ANE reg[0] trimmed to 0x1800000 [0x26A000000..0x26B7FFFFF] so dart-ane reg[0..3] are non-overlapping.
+         * SPI 722 remaps MSI-colliding AIC2 IRQ 520 outside [512..703].
+         * Gated behind opt-in AWFL bit 23 (ASI_ACPI_AWFL_ANE, default 0 -> _STA = 0x00). */
+        .ane             = {
+            .present   = 1u,
+            .enabled   = 0u,
+            .cca       = 1u,
+            .name      = "ANE0",
+            .hid       = "APN08112",
+            .cid       = "APPL8900",
+            .uid       = 0u,
+            .awfl_mask = ASI_ACPI_AWFL_ANE,
+            .nbars     = 6u,
+            .bars      = {
+                { 0x26A000000ULL, 0x01800000ULL }, /* [0] /arm-io/ane reg[0] trimmed before dart-ane */
+                { 0x26B800000ULL, 0x00004000ULL }, /* [1] /arm-io/dart-ane reg[0] */
+                { 0x26B810000ULL, 0x00004000ULL }, /* [2] /arm-io/dart-ane reg[1] */
+                { 0x26B820000ULL, 0x00004000ULL }, /* [3] /arm-io/dart-ane reg[2] */
+                { 0x26B804000ULL, 0x00004000ULL }, /* [4] /arm-io/dart-ane reg[3] */
+                { 0x23B724000ULL, 0x00004000ULL }, /* [5] /arm-io/ane reg[2] (aux, disjoint from PMGR 0x23B700000) */
+            },
+            .nirqs     = 1u,
+            .irqs      = {
+                ASI_GIC_PLAT_ANE0_SPI, /* 722 (remapped from AIC2 520) */
+            },
+        },
     },
 
     /* 5. M2 Max (T6021) 12-core: 4E + 4P + 4P (4E+8P across 3 clusters), 42-bit PA */
@@ -493,11 +577,11 @@ static const asi_soc_topology profiles[] = {
         .nclusters       = 3u,
         .clusters        = {
             { .cluster_id = 0, .efficiency = 0, .ncores = 4, .mpidr_base = 0x00000ULL,
-              .l1i = CACHE_E_L1I, .l1d = CACHE_E_L1D, .l2 = CACHE_E_L2 },
+              .l1i = CACHE_E_L1I, .l1d = CACHE_E_L1D, .l2 = CACHE_E_L2, .cppc = CPPC_T6021_E },
             { .cluster_id = 1, .efficiency = 1, .ncores = 4, .mpidr_base = 0x10100ULL,
-              .l1i = CACHE_P_L1I, .l1d = CACHE_P_L1D, .l2 = CACHE_P_L2_16 },
+              .l1i = CACHE_P_L1I, .l1d = CACHE_P_L1D, .l2 = CACHE_P_L2_16, .cppc = CPPC_T6021_P },
             { .cluster_id = 2, .efficiency = 1, .ncores = 4, .mpidr_base = 0x10200ULL,
-              .l1i = CACHE_P_L1I, .l1d = CACHE_P_L1D, .l2 = CACHE_P_L2_16 },
+              .l1i = CACHE_P_L1I, .l1d = CACHE_P_L1D, .l2 = CACHE_P_L2_16, .cppc = CPPC_T6021_P },
         },
         .boot_cpu_index  = 0u,
         .gtdt            = GTDT_ARM_STANDARD,
@@ -562,9 +646,9 @@ static const asi_soc_topology profiles[] = {
         .nclusters       = 2u,
         .clusters        = {
             { .cluster_id = 0, .efficiency = 0, .ncores = 4, .mpidr_base = 0x00000ULL,
-              .l1i = CACHE_E_L1I, .l1d = CACHE_E_L1D, .l2 = CACHE_E_L2 },
+              .l1i = CACHE_E_L1I, .l1d = CACHE_E_L1D, .l2 = CACHE_E_L2, .cppc = CPPC_T8103_E },
             { .cluster_id = 1, .efficiency = 1, .ncores = 4, .mpidr_base = 0x10100ULL,
-              .l1i = CACHE_P_L1I, .l1d = CACHE_P_L1D, .l2 = CACHE_P_L2_M1 },
+              .l1i = CACHE_P_L1I, .l1d = CACHE_P_L1D, .l2 = CACHE_P_L2_M1, .cppc = CPPC_T8103_P },
         },
         .boot_cpu_index  = 0u,
         .gtdt            = GTDT_ARM_STANDARD,
@@ -630,11 +714,11 @@ static const asi_soc_topology profiles[] = {
         .nclusters       = 3u,
         .clusters        = {
             { .cluster_id = 0, .efficiency = 0, .ncores = 4, .mpidr_base = 0x00000ULL,
-              .l1i = CACHE_E_L1I, .l1d = CACHE_E_L1D, .l2 = CACHE_E_L2 },
+              .l1i = CACHE_E_L1I, .l1d = CACHE_E_L1D, .l2 = CACHE_E_L2, .cppc = CPPC_T6041_E },
             { .cluster_id = 1, .efficiency = 1, .ncores = 6, .mpidr_base = 0x10100ULL,
-              .l1i = CACHE_P_L1I, .l1d = CACHE_P_L1D, .l2 = CACHE_P_L2_16 },
+              .l1i = CACHE_P_L1I, .l1d = CACHE_P_L1D, .l2 = CACHE_P_L2_16, .cppc = CPPC_T6041_P },
             { .cluster_id = 2, .efficiency = 1, .ncores = 6, .mpidr_base = 0x10200ULL,
-              .l1i = CACHE_P_L1I, .l1d = CACHE_P_L1D, .l2 = CACHE_P_L2_16 },
+              .l1i = CACHE_P_L1I, .l1d = CACHE_P_L1D, .l2 = CACHE_P_L2_16, .cppc = CPPC_T6041_P },
         },
         .boot_cpu_index  = 0u,
         .gtdt            = GTDT_ARM_STANDARD,

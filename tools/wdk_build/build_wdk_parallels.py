@@ -7,7 +7,7 @@ Modes:
                   discovered `.vcxproj`/`.inf` driver projects, `AsiWinDrivers.sln`,
                   and `SignAndStage.ps1`. NEVER starts, stops, or modifies the VM.
   --generate-sln  Generates/refreshes `AsiWinDrivers.sln` from all `.vcxproj`
-                  files discovered under `/Users/nikitasyzdykov/Desktop/w11/drivers/`.
+                  files discovered under `<repo>/drivers/`.
   --build         Stages `drivers/` + `AsiWinDrivers.sln` + `SignAndStage.ps1`
                   into the Parallels Windows 11 ARM64 VM, invokes `MSBuild`
                   (`/p:Platform=ARM64 /p:Configuration=Release`) + `inf2cat` +
@@ -32,17 +32,19 @@ import xml.etree.ElementTree as ET
 from pathlib import Path
 from typing import Any
 
-W11_ROOT = Path(os.environ.get("W11_ROOT", "/Users/nikitasyzdykov/Desktop/w11"))
+SCRIPT_DIR = Path(__file__).resolve().parent
+W11_ROOT = Path(os.environ.get("W11_ROOT", str(SCRIPT_DIR.parent.parent)))
 W11_DEV = Path(os.environ.get("W11_DEV", "/Volumes/w11-dev"))
 DRIVERS_ROOT = W11_ROOT / "drivers"
 WIN_AGENT_ROOT = W11_ROOT / "tools" / "win_agent"
-SCRIPT_DIR = Path(__file__).resolve().parent
 SLN_PATH = SCRIPT_DIR / "AsiWinDrivers.sln"
 PS1_PATH = SCRIPT_DIR / "SignAndStage.ps1"
 SIGNED_OUT_DIR = W11_DEV / "drivers-build" / "wdk-signed"
 CHECK_REPORT_PATH = W11_DEV / "drivers-build" / "wdk-parallels-check.json"
 
 SPECIAL_USERMODE_TARGETS = {"asiwinagent": "AsiWinAgent"}
+# Kernel driver packages whose INF bundles a companion user-mode DLL project that must be built first
+COMPANION_TARGETS = {"applemedia": ["AppleMediaMft"]}
 SYNC_IGNORE_NAMES = {"build", "out", "ARM64", "x64", "Debug", "Release", ".vs", "__pycache__"}
 SYNC_IGNORE_SUFFIXES = (".dSYM", ".obj", ".o", ".pdb", ".tlog", ".log")
 
@@ -405,8 +407,11 @@ def parse_driver_selection(
     by_key: dict[str, dict[str, Any]] = {}
     for p in projects:
         by_key[p["name"].lower()] = p
-        by_key[p["driver_dir"].lower()] = p
         by_key[Path(p["vcxproj"]).stem.lower()] = p
+        ddir_key = p["driver_dir"].lower()
+        # Prefer kernel INF project when a driver dir also contains a companion DLL project
+        if ddir_key not in by_key or p.get("inf_files"):
+            by_key[ddir_key] = p
 
     selected_projects: list[dict[str, Any]] = []
     seen_proj_names: set[str] = set()
@@ -423,6 +428,13 @@ def parse_driver_selection(
                 selected_names.append(canon)
         elif low in by_key:
             proj = by_key[low]
+            # Auto-prepend companion DLL projects (e.g. AppleMediaMft before AppleMedia)
+            for comp_name in COMPANION_TARGETS.get(proj["name"].lower(), []):
+                comp_proj = by_key.get(comp_name.lower())
+                if comp_proj and comp_proj["name"] not in seen_proj_names:
+                    seen_proj_names.add(comp_proj["name"])
+                    selected_projects.append(comp_proj)
+                    selected_names.append(comp_proj["name"])
             if proj["name"] not in seen_proj_names:
                 seen_proj_names.add(proj["name"])
                 selected_projects.append(proj)
@@ -711,7 +723,22 @@ def cmd_build(args: argparse.Namespace) -> int:
         return exec_proc.returncode
 
     SIGNED_OUT_DIR.mkdir(parents=True, exist_ok=True)
+    host_manifest_p = SIGNED_OUT_DIR / "wdk_build_manifest.json"
+    prev_host_manifest: dict[str, Any] | None = None
+    if use_incremental and host_manifest_p.is_file():
+        try:
+            prev_host_manifest = json.loads(host_manifest_p.read_text(encoding="utf-8-sig"))
+        except Exception:
+            prev_host_manifest = None
+
+    selected_dir_names = {p["name"] for p in selection["kernel_projects"]}
+    if selection["build_agent"]:
+        selected_dir_names.add("AsiWinAgent")
+
     for item in stage_out.iterdir():
+        if selection["filtered"] and item.is_dir() and item.name not in selected_dir_names:
+            # Do not overwrite unrelated already-signed packages in filtered incremental mode
+            continue
         dst = SIGNED_OUT_DIR / item.name
         if dst.exists():
             if dst.is_dir():
@@ -722,6 +749,22 @@ def cmd_build(args: argparse.Namespace) -> int:
             shutil.copytree(item, dst)
         else:
             shutil.copy2(item, dst)
+
+    if use_incremental and prev_host_manifest is not None and host_manifest_p.is_file():
+        # Preserve all previously signed host packages and merge newly built ones cleanly
+        new_manifest = json.loads(host_manifest_p.read_text(encoding="utf-8-sig"))
+        merged_pkgs: dict[str, dict[str, Any]] = {}
+        for pkg in prev_host_manifest.get("packages", []):
+            t = pkg.get("target_name")
+            if t:
+                merged_pkgs[t] = pkg
+        for pkg in new_manifest.get("packages", []):
+            t = pkg.get("target_name")
+            if t and (not selection["filtered"] or t in selected_dir_names):
+                merged_pkgs[t] = pkg
+        new_manifest["packages"] = list(merged_pkgs.values())
+        new_manifest["package_count"] = len(new_manifest["packages"])
+        host_manifest_p.write_text(json.dumps(new_manifest, indent=4) + "\n", encoding="utf-8")
 
     enrich_wdk_manifest(SIGNED_OUT_DIR)
     elapsed = time.monotonic() - t_start
@@ -795,6 +838,30 @@ def enrich_wdk_manifest(signed_dir: Path) -> None:
                 "exe_file": "AsiWinAgent.exe",
                 "exe_bytes": len(exe_bytes),
                 "exe_sha256": hashlib.sha256(exe_bytes).hexdigest(),
+                "signed": True,
+                "cert_sha1": manifest.get("cert_thumbprint", ""),
+            }
+        )
+
+    mft_dir = signed_dir / "AppleMedia"
+    mft_dll = mft_dir / "AppleMediaMft.dll"
+    if mft_dll.is_file():
+        mft_bytes = mft_dll.read_bytes()
+        mft_req_exports = [
+            "DllCanUnloadNow",
+            "DllGetClassObject",
+            "DllRegisterServer",
+            "DllUnregisterServer",
+        ]
+        mft_found_exports = [sym for sym in mft_req_exports if sym.encode("ascii") in mft_bytes]
+        usermode_components.append(
+            {
+                "target_name": "AppleMediaMft",
+                "package_dir": str(mft_dir),
+                "dll_file": "AppleMediaMft.dll",
+                "dll_bytes": len(mft_bytes),
+                "dll_sha256": hashlib.sha256(mft_bytes).hexdigest(),
+                "exports": mft_found_exports,
                 "signed": True,
                 "cert_sha1": manifest.get("cert_thumbprint", ""),
             }

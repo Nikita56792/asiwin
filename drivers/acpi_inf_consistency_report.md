@@ -133,14 +133,14 @@ Prepare a dedicated, non-destructive helper (e.g. `tools/prepare_l4_media.py` wo
 
 Only changes that do **not** break `check_stack.py` or interfere with the live M2 test were applied directly:
 
-1. [`drivers/apple-ans/win/AppleAns.inf`](file:///Users/nikitasyzdykov/Desktop/w11/drivers/apple-ans/win/AppleAns.inf):
+1. [`drivers/apple-ans/win/AppleAns.inf`](./apple-ans/win/AppleAns.inf):
    - Normalized `[Manufacturer]` decoration from `NTarm64.10.0...26100` to `NTarm64.10.0...22000` (matching the other 5 INFs).
    - Split `ACPI\APPL0003` -> `[AppleAnsInstall_Generic.NT]` (no hardcoded `ChipId=0x8103, SartVersion=2` override, preventing T6041/T8112 misconfiguration when DSDT emits generic `APPL0003`) and added explicit `ACPI\APPL8103` -> `[AppleAnsInstall_T8103.NT]`.
-2. [`drivers/apple-ans/core/ans_soc.c`](file:///Users/nikitasyzdykov/Desktop/w11/drivers/apple-ans/core/ans_soc.c):
+2. [`drivers/apple-ans/core/ans_soc.c`](./apple-ans/core/ans_soc.c):
    - Updated T8112 profile from stale M1 values to live `t8112_mac14_2.json` values: `nvme_size=0x60000`, `nvmmu_size=0x60000`, `asc_size=0x6C000`, `sart_size=0xC000`, `nvme_irq=724`, `mbox_irq_base=717`.
-3. [`drivers/apple-agx/core/agx_hw_profile.c`](file:///Users/nikitasyzdykov/Desktop/w11/drivers/apple-agx/core/agx_hw_profile.c):
+3. [`drivers/apple-agx/core/agx_hw_profile.c`](./apple-agx/core/agx_hw_profile.c):
    - Updated T8112 profile from stale M1 values to live `t8112_mac14_2.json` values: `perf_state_count=9`, `sgx_aux.size=0x20000`, `irqs={697, 713, 5, 4}`.
-4. [`drivers/apple-audio/core/apple_audio_hal.h`](file:///Users/nikitasyzdykov/Desktop/w11/drivers/apple-audio/core/apple_audio_hal.h):
+4. [`drivers/apple-audio/core/apple_audio_hal.h`](./apple-audio/core/apple_audio_hal.h):
    - Updated `APPLE_T8112_ADMAC_IRQ` from `626U` (M1) to `760U` (`admac-sio` in live `t8112_mac14_2.json`) and corrected the J413 CS42L84 bus comment (`i2c3 0x4B`).
 
 **Verification run:** All 6 driver Tier-1 host test suites (`apple-ans` 8087/8087, `apple-input` 7/7, `apple-agx` 9/9, `apple-wlan-bt` 4/4, `apple-audio` 8/8, `apple-power` 4/4), `acpi` (`make test`: 1079 C assertions + 7/7 profiles), and `tools/wdk_build/build_drivers_macos.py` (6/6 ARM64 PE32+ `.sys` binaries) **PASSED with 0 errors**.

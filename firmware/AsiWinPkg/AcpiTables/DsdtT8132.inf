@@ -1,0 +1,19 @@
+## @file
+#  DSDT AML for Apple M4 (T8132, 10-core). Compiled with iasl into a raw
+#  FV section under gAsiWinDsdtFileGuid and installed by AsiWinAcpiDxe.
+#
+#  SPDX-License-Identifier: BSD-2-Clause-Patent
+##
+
+[Defines]
+  INF_VERSION                    = 0x0001001A
+  BASE_NAME                      = AsiWinDsdtT8132
+  FILE_GUID                      = 5a8e2c14-7b39-4d61-9f02-c481e7a53d90
+  MODULE_TYPE                    = USER_DEFINED
+  VERSION_STRING                 = 1.0
+
+[Sources]
+  DsdtT8132.asl
+
+[Packages]
+  MdePkg/MdePkg.dec

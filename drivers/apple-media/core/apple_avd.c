@@ -1,0 +1,1810 @@
+/* SPDX-License-Identifier: BSD-2-Clause-Patent */
+/*
+ * apple_avd.c - Freestanding C11 Apple Video Decoder (AVD) Core Engine
+ *
+ * Zero libc dependencies, zero FPU operations, strict bounds checking on
+ * every bitstream read, Exp-Golomb decode, DART mapping, and MMIO loop.
+ */
+
+#include "apple_avd.h"
+
+/* ==========================================================================
+ * Freestanding Internal Helpers (Zero libc)
+ * ========================================================================== */
+
+static void avd_memzero(void *dst, size_t len)
+{
+    uint8_t *p = (uint8_t *)dst;
+    for (size_t i = 0u; i < len; ++i) {
+        p[i] = 0u;
+    }
+}
+
+static uint64_t avd_align_up_u64(uint64_t val, uint64_t align)
+{
+    uint64_t mask = align - 1ULL;
+    if (align == 0ULL || val > (UINT64_MAX - mask)) {
+        return 0ULL;
+    }
+    return (val + mask) & ~mask;
+}
+
+static uint32_t avd_mmio_r32(const apple_media_mmio_ops_t *mmio, uint32_t bank, uint32_t off)
+{
+    if (mmio == NULL || mmio->read32 == NULL) {
+        return 0u;
+    }
+    return mmio->read32(mmio->ctx, bank, off);
+}
+
+static void avd_mmio_w32(const apple_media_mmio_ops_t *mmio,
+                         uint32_t bank,
+                         uint32_t off,
+                         uint32_t val)
+{
+    if (mmio != NULL && mmio->write32 != NULL) {
+        mmio->write32(mmio->ctx, bank, off, val);
+    }
+}
+
+static void avd_udelay(const apple_media_mmio_ops_t *mmio, uint32_t us)
+{
+    if (mmio != NULL && mmio->udelay != NULL) {
+        mmio->udelay(mmio->ctx, us);
+    }
+}
+
+static uint32_t avd_fnv1a_words(const uint32_t *words, uint32_t count)
+{
+    uint32_t h = 2166136261u;
+    for (uint32_t i = 0u; i < count; ++i) {
+        uint32_t w = words[i];
+        for (uint32_t b = 0u; b < 4u; ++b) {
+            h ^= (w >> (b * 8u)) & 0xFFu;
+            h *= 16777619u;
+        }
+    }
+    return h;
+}
+
+/* ==========================================================================
+ * 1. Reusable DART-T8110 / DART-T8020 16 KiB IOMMU Implementation
+ * ========================================================================== */
+
+bool apple_media_dart_validate_signature(apple_media_dart_ver_t ver,
+                                         uint32_t p1, uint32_t p2,
+                                         uint32_t p3, uint32_t p4)
+{
+    uint32_t ps;
+    if (p1 == 0u || p1 == 0xFFFFFFFFu || p2 == 0xFFFFFFFFu) {
+        return false;
+    }
+    ps = (p1 & AMED_DART_PARAMS1_PS_MASK) >> AMED_DART_PARAMS1_PS_SHIFT;
+    if (ps != AMED_DART_PARAMS1_16K_PS) {
+        return false;
+    }
+    if (ver == APPLE_MEDIA_DART_T8020) {
+        return (p2 & ~0x000000FFu) == 0u;
+    }
+    if (p3 == 0u || p3 == 0xFFFFFFFFu || p4 == 0u || p4 == 0xFFFFFFFFu) {
+        return false;
+    }
+    {
+        uint32_t pa_w = (p3 >> AMED_DART_T8110_P3_PA_SHIFT) & 0x3Fu;
+        uint32_t va_w = (p3 >> AMED_DART_T8110_P3_VA_SHIFT) & 0x3Fu;
+        uint32_t maj  = (p3 >> AMED_DART_T8110_P3_MAJ_SHIFT) & 0xFu;
+        uint32_t sids = p4 & AMED_DART_T8110_P4_SIDS_MASK;
+        if (pa_w < 32u || pa_w > 48u || va_w < 32u || va_w > 48u ||
+            maj < 1u || maj > 15u || sids < 1u || sids > 256u) {
+            return false;
+        }
+    }
+    return true;
+}
+
+uint64_t apple_media_dart_encode_pte(apple_media_dart_ver_t ver, uint64_t pa, uint32_t prot)
+{
+    uint64_t pte;
+    if ((pa & AMED_DART_PAGE_MASK) != 0ULL) {
+        return 0ULL;
+    }
+    if (ver == APPLE_MEDIA_DART_T8110) {
+        /*
+         * Exact Apple DART2 (T8110 / T8112 / T6041) 16 KiB PTE layout:
+         *   bit  0       = VALID (1)
+         *   bit  1       = NO_CACHE (0 = cache-coherent)
+         *   bit  2       = NO_WRITE
+         *   bit  3       = NO_READ
+         *   bits [39:10] = PA[43:14] = (pa >> 4) & 0x000000FFFFFFFC00ULL
+         *   bits [51:40] = 0xFFF (subpage end = full 16 KiB page)
+         *   bits [63:52] = 0x000 (subpage start = 0)
+         */
+        pte = AMED_DART_T8110_PTE_VALID |
+              ((pa >> AMED_DART_T8110_PADDR_SHIFT) & AMED_DART_T8110_PADDR_MASK) |
+              AMED_DART_T8110_SUBPAGE_FULL;
+        if ((prot & AMED_DART_PROT_WRITE) == 0u) {
+            pte |= AMED_DART_T8110_NO_WRITE;
+        }
+        if ((prot & AMED_DART_PROT_READ) == 0u) {
+            pte |= AMED_DART_T8110_NO_READ;
+        }
+    } else {
+        /* T8020 (DART1) 16 KiB PTE: PA[39:14] in bits [39:14] */
+        pte = (pa & 0x00000FFFFFFFC000ULL) | AMED_DART_PTE_VALID;
+        if ((prot & AMED_DART_PROT_WRITE) == 0u) {
+            pte |= AMED_DART_T8020_NO_WRITE;
+        }
+        if ((prot & AMED_DART_PROT_READ) == 0u) {
+            pte |= AMED_DART_T8020_NO_READ;
+        }
+    }
+    return pte;
+}
+
+uint64_t apple_media_dart_decode_pte(apple_media_dart_ver_t ver, uint64_t pte)
+{
+    if (ver == APPLE_MEDIA_DART_T8110) {
+        if ((pte & AMED_DART_T8110_PTE_VALID) == 0ULL) {
+            return 0ULL;
+        }
+        return (pte & AMED_DART_T8110_PADDR_MASK) << AMED_DART_T8110_PADDR_SHIFT;
+    }
+    if ((pte & AMED_DART_PTE_VALID) != AMED_DART_PTE_VALID) {
+        return 0ULL;
+    }
+    return pte & 0x00000FFFFFFFC000ULL;
+}
+
+uint32_t apple_media_dart_encode_ttbr(apple_media_dart_ver_t ver, uint64_t l1_pa)
+{
+    if ((l1_pa & AMED_DART_PAGE_MASK) != 0ULL) {
+        return 0u;
+    }
+    if (ver == APPLE_MEDIA_DART_T8110) {
+        return (uint32_t)(((l1_pa >> AMED_DART_PAGE_SHIFT) << AMED_DART_T8110_TTBR_SHIFT) |
+                          AMED_DART_T8110_TTBR_VALID);
+    }
+    return (uint32_t)((l1_pa >> 12u) | AMED_DART_T8020_TTBR_VALID);
+}
+
+apple_media_status_t apple_media_dart_init(apple_media_dart_t *dart,
+                                           const apple_media_dart_desc_t *desc,
+                                           const apple_media_mmio_ops_t *mmio,
+                                           uint32_t mmio_bank,
+                                           uint64_t *pte_table,
+                                           size_t pte_count,
+                                           uint64_t l1_table_pa)
+{
+    if (dart == NULL || desc == NULL || mmio == NULL) {
+        return APPLE_MEDIA_ERR_INVALID_ARG;
+    }
+    if ((l1_table_pa & AMED_DART_PAGE_MASK) != 0ULL) {
+        return APPLE_MEDIA_ERR_MISALIGNED;
+    }
+    if (pte_table != NULL && pte_count == 0u) {
+        return APPLE_MEDIA_ERR_INVALID_ARG;
+    }
+
+    avd_memzero(dart, sizeof(*dart));
+    dart->mmio        = *mmio;
+    dart->mmio_bank   = mmio_bank;
+    dart->version     = desc->version;
+    dart->sid_count   = (desc->sid_count > 0u) ? desc->sid_count : 16u;
+    dart->pa_bits     = AMED_DART_MAX_PA_BITS;
+    dart->iova_base   = (desc->vm_base >= AMED_DART_PAGE_SIZE) ? desc->vm_base : AMED_DART_PAGE_SIZE;
+    if (pte_table != NULL) {
+        uint64_t table_span = (uint64_t)pte_count * (uint64_t)AMED_DART_PAGE_SIZE;
+        dart->iova_limit = dart->iova_base + table_span;
+        avd_memzero(pte_table, pte_count * sizeof(uint64_t));
+    } else {
+        uint64_t span = (desc->vm_size > 0ULL && desc->vm_size < 0x100000000ULL)
+                        ? desc->vm_size : 0x40000000ULL;
+        dart->iova_limit = dart->iova_base + span;
+    }
+    dart->pte_table   = pte_table;
+    dart->pte_count   = pte_count;
+    dart->l1_table_pa = l1_table_pa;
+    dart->initialized = true;
+
+    /* Clear any stale T8110 DART error flags */
+    if (dart->version == APPLE_MEDIA_DART_T8110) {
+        uint32_t err = avd_mmio_r32(&dart->mmio, dart->mmio_bank, AMED_DART_T8110_ERROR);
+        if (err != 0u) {
+            avd_mmio_w32(&dart->mmio, dart->mmio_bank, AMED_DART_T8110_ERROR, err);
+        }
+    }
+    return APPLE_MEDIA_OK;
+}
+
+apple_media_status_t apple_media_dart_enable_sid(apple_media_dart_t *dart, uint32_t sid)
+{
+    uint32_t ttbr_val;
+
+    if (dart == NULL || !dart->initialized) {
+        return APPLE_MEDIA_ERR_STATE;
+    }
+    if (sid >= dart->sid_count || sid >= 32u) {
+        return APPLE_MEDIA_ERR_OUT_OF_RANGE;
+    }
+
+    ttbr_val = apple_media_dart_encode_ttbr(dart->version, dart->l1_table_pa);
+
+    if (dart->version == APPLE_MEDIA_DART_T8110) {
+        avd_mmio_w32(&dart->mmio, dart->mmio_bank,
+                     AMED_DART_T8110_TTBR_BASE + (sid * 4u), ttbr_val);
+        avd_mmio_w32(&dart->mmio, dart->mmio_bank,
+                     AMED_DART_T8110_TCR_BASE + (sid * 4u), AMED_DART_T8110_TCR_XLAT_EN);
+        dart->enabled_sid_mask |= (1u << sid);
+        avd_mmio_w32(&dart->mmio, dart->mmio_bank,
+                     AMED_DART_T8110_ENABLE_STREAMS, dart->enabled_sid_mask);
+    } else {
+        avd_mmio_w32(&dart->mmio, dart->mmio_bank,
+                     AMED_DART_T8020_TTBR_BASE + (sid * AMED_DART_T8020_TTBR_STRIDE), ttbr_val);
+        avd_mmio_w32(&dart->mmio, dart->mmio_bank,
+                     AMED_DART_T8020_TCR_BASE + (sid * 4u), AMED_DART_T8020_TCR_XLAT_EN);
+        dart->enabled_sid_mask |= (1u << sid);
+    }
+
+    return apple_media_dart_flush_tlb(dart, sid);
+}
+
+apple_media_status_t apple_media_dart_flush_tlb(apple_media_dart_t *dart, uint32_t sid)
+{
+    if (dart == NULL || !dart->initialized) {
+        return APPLE_MEDIA_ERR_STATE;
+    }
+    if (sid >= dart->sid_count) {
+        return APPLE_MEDIA_ERR_OUT_OF_RANGE;
+    }
+
+    if (dart->version == APPLE_MEDIA_DART_T8110) {
+        uint32_t cmd = AMED_DART_T8110_TLB_FLUSH_SID | (sid & AMED_DART_T8110_TLB_SID_MASK);
+        avd_mmio_w32(&dart->mmio, dart->mmio_bank, AMED_DART_T8110_TLB_OP, cmd);
+        for (uint32_t i = 0u; i < AMED_DART_TLB_POLL_MAX; ++i) {
+            uint32_t st = avd_mmio_r32(&dart->mmio, dart->mmio_bank, AMED_DART_T8110_TLB_OP);
+            if ((st & AMED_DART_T8110_TLB_BUSY) == 0u) {
+                dart->tlb_flushes++;
+                return APPLE_MEDIA_OK;
+            }
+            avd_udelay(&dart->mmio, 1u);
+        }
+        return APPLE_MEDIA_ERR_TIMEOUT;
+    }
+
+    avd_mmio_w32(&dart->mmio, dart->mmio_bank, AMED_DART_T8020_TLB_SIDMASK, (1u << sid));
+    avd_mmio_w32(&dart->mmio, dart->mmio_bank, AMED_DART_T8020_TLB_OP, AMED_DART_T8020_TLB_OP_FLUSH);
+    for (uint32_t i = 0u; i < AMED_DART_TLB_POLL_MAX; ++i) {
+        uint32_t st = avd_mmio_r32(&dart->mmio, dart->mmio_bank, AMED_DART_T8020_TLB_OP);
+        if ((st & AMED_DART_T8020_TLB_OP_BUSY) == 0u) {
+            dart->tlb_flushes++;
+            return APPLE_MEDIA_OK;
+        }
+        avd_udelay(&dart->mmio, 1u);
+    }
+    return APPLE_MEDIA_ERR_TIMEOUT;
+}
+
+static bool dart_range_overlaps(const apple_media_dart_t *dart, uint64_t start, uint64_t size)
+{
+    uint64_t end = start + size;
+    for (uint32_t i = 0u; i < AMED_DART_MAX_MAPPINGS; ++i) {
+        if (!dart->mappings[i].in_use) {
+            continue;
+        }
+        uint64_t m_start = dart->mappings[i].iova;
+        uint64_t m_end   = m_start + dart->mappings[i].size;
+        if (start < m_end && m_start < end) {
+            return true;
+        }
+    }
+    return false;
+}
+
+static apple_media_status_t dart_alloc_iova(const apple_media_dart_t *dart,
+                                            uint64_t aligned_size,
+                                            uint64_t *out_iova)
+{
+    uint64_t cursor = dart->iova_base;
+    /* Guard page between allocations to catch DMA overruns */
+    uint64_t guard = AMED_DART_PAGE_SIZE;
+
+    while (cursor <= dart->iova_limit && (dart->iova_limit - cursor) >= aligned_size) {
+        if (!dart_range_overlaps(dart, cursor, aligned_size)) {
+            *out_iova = cursor;
+            return APPLE_MEDIA_OK;
+        }
+        /* Advance past overlapping mapping */
+        uint64_t next = cursor + AMED_DART_PAGE_SIZE;
+        for (uint32_t i = 0u; i < AMED_DART_MAX_MAPPINGS; ++i) {
+            if (!dart->mappings[i].in_use) {
+                continue;
+            }
+            uint64_t m_start = dart->mappings[i].iova;
+            uint64_t m_end   = m_start + dart->mappings[i].size;
+            if (cursor < m_end && m_start < (cursor + aligned_size)) {
+                if (m_end + guard > next) {
+                    next = m_end + guard;
+                }
+            }
+        }
+        if (next <= cursor) {
+            break;
+        }
+        cursor = next;
+    }
+    return APPLE_MEDIA_ERR_NO_MEMORY;
+}
+
+static apple_media_status_t dart_commit_mapping(apple_media_dart_t *dart,
+                                                uint32_t sid,
+                                                const uint64_t *page_pas,
+                                                uint64_t contig_pa,
+                                                uint32_t page_count,
+                                                uint32_t prot,
+                                                bool contiguous,
+                                                uint64_t *iova_out)
+{
+    uint64_t size_bytes;
+    uint64_t iova = 0ULL;
+    uint32_t slot = AMED_DART_MAX_MAPPINGS;
+    apple_media_status_t st;
+
+    if (dart == NULL || !dart->initialized || iova_out == NULL || page_count == 0u) {
+        return APPLE_MEDIA_ERR_INVALID_ARG;
+    }
+    if (sid >= dart->sid_count) {
+        return APPLE_MEDIA_ERR_OUT_OF_RANGE;
+    }
+    if ((prot & AMED_DART_PROT_RW) == 0u) {
+        return APPLE_MEDIA_ERR_INVALID_ARG;
+    }
+
+    size_bytes = (uint64_t)page_count * (uint64_t)AMED_DART_PAGE_SIZE;
+
+    for (uint32_t i = 0u; i < AMED_DART_MAX_MAPPINGS; ++i) {
+        if (!dart->mappings[i].in_use) {
+            slot = i;
+            break;
+        }
+    }
+    if (slot == AMED_DART_MAX_MAPPINGS) {
+        return APPLE_MEDIA_ERR_NO_MEMORY;
+    }
+
+    st = dart_alloc_iova(dart, size_bytes, &iova);
+    if (st != APPLE_MEDIA_OK) {
+        return st;
+    }
+
+    /* Validate all PAs before mutating PTE table */
+    for (uint32_t p = 0u; p < page_count; ++p) {
+        uint64_t pa = contiguous
+                      ? (contig_pa + ((uint64_t)p * (uint64_t)AMED_DART_PAGE_SIZE))
+                      : page_pas[p];
+        if ((pa & AMED_DART_PAGE_MASK) != 0ULL) {
+            return APPLE_MEDIA_ERR_MISALIGNED;
+        }
+        if ((pa >> dart->pa_bits) != 0ULL) {
+            return APPLE_MEDIA_ERR_OUT_OF_RANGE;
+        }
+    }
+
+    if (dart->pte_table != NULL) {
+        uint64_t base_idx = (iova - dart->iova_base) >> AMED_DART_PAGE_SHIFT;
+        if (base_idx + (uint64_t)page_count > (uint64_t)dart->pte_count) {
+            return APPLE_MEDIA_ERR_NO_MEMORY;
+        }
+        for (uint32_t p = 0u; p < page_count; ++p) {
+            uint64_t pa = contiguous
+                          ? (contig_pa + ((uint64_t)p * (uint64_t)AMED_DART_PAGE_SIZE))
+                          : page_pas[p];
+            dart->pte_table[base_idx + p] = apple_media_dart_encode_pte(dart->version, pa, prot);
+        }
+    }
+
+    dart->mappings[slot].in_use     = true;
+    dart->mappings[slot].sid        = sid;
+    dart->mappings[slot].iova       = iova;
+    dart->mappings[slot].pa_first   = contiguous ? contig_pa : page_pas[0];
+    dart->mappings[slot].size       = size_bytes;
+    dart->mappings[slot].page_count = page_count;
+    dart->mappings[slot].prot       = prot;
+    dart->mappings[slot].contiguous = contiguous;
+    dart->active_mappings++;
+    dart->mapped_bytes += size_bytes;
+
+    st = apple_media_dart_flush_tlb(dart, sid);
+    if (st != APPLE_MEDIA_OK) {
+        /* Roll back cleanly on TLB flush timeout */
+        if (dart->pte_table != NULL) {
+            uint64_t base_idx = (iova - dart->iova_base) >> AMED_DART_PAGE_SHIFT;
+            for (uint32_t p = 0u; p < page_count; ++p) {
+                dart->pte_table[base_idx + p] = 0ULL;
+            }
+        }
+        dart->mappings[slot].in_use = false;
+        dart->active_mappings--;
+        dart->mapped_bytes -= size_bytes;
+        return st;
+    }
+
+    *iova_out = iova;
+    return APPLE_MEDIA_OK;
+}
+
+apple_media_status_t apple_media_dart_map(apple_media_dart_t *dart,
+                                          uint32_t sid,
+                                          uint64_t pa,
+                                          uint64_t size,
+                                          uint32_t prot,
+                                          uint64_t *iova_out)
+{
+    uint64_t aligned;
+    if (size == 0ULL) {
+        return APPLE_MEDIA_ERR_INVALID_ARG;
+    }
+    aligned = avd_align_up_u64(size, AMED_DART_PAGE_SIZE);
+    if (aligned == 0ULL || (aligned >> AMED_DART_PAGE_SHIFT) > 0x100000ULL) {
+        return APPLE_MEDIA_ERR_OUT_OF_RANGE;
+    }
+    return dart_commit_mapping(dart, sid, NULL, pa,
+                               (uint32_t)(aligned >> AMED_DART_PAGE_SHIFT),
+                               prot, true, iova_out);
+}
+
+apple_media_status_t apple_media_dart_map_sg(apple_media_dart_t *dart,
+                                             uint32_t sid,
+                                             const uint64_t *page_pas,
+                                             uint32_t page_count,
+                                             uint32_t prot,
+                                             uint64_t *iova_out)
+{
+    if (page_pas == NULL || page_count == 0u) {
+        return APPLE_MEDIA_ERR_INVALID_ARG;
+    }
+    return dart_commit_mapping(dart, sid, page_pas, 0ULL, page_count, prot, false, iova_out);
+}
+
+apple_media_status_t apple_media_dart_unmap(apple_media_dart_t *dart, uint64_t iova)
+{
+    if (dart == NULL || !dart->initialized) {
+        return APPLE_MEDIA_ERR_STATE;
+    }
+    for (uint32_t i = 0u; i < AMED_DART_MAX_MAPPINGS; ++i) {
+        if (!dart->mappings[i].in_use || dart->mappings[i].iova != iova) {
+            continue;
+        }
+        uint32_t sid = dart->mappings[i].sid;
+        if (dart->pte_table != NULL) {
+            uint64_t base_idx = (iova - dart->iova_base) >> AMED_DART_PAGE_SHIFT;
+            for (uint32_t p = 0u; p < dart->mappings[i].page_count; ++p) {
+                if ((base_idx + p) < (uint64_t)dart->pte_count) {
+                    dart->pte_table[base_idx + p] = 0ULL;
+                }
+            }
+        }
+        dart->mapped_bytes -= dart->mappings[i].size;
+        dart->active_mappings--;
+        dart->mappings[i].in_use = false;
+        return apple_media_dart_flush_tlb(dart, sid);
+    }
+    return APPLE_MEDIA_ERR_INVALID_HANDLE;
+}
+
+apple_media_status_t apple_media_dart_translate(const apple_media_dart_t *dart,
+                                                uint32_t sid,
+                                                uint64_t iova,
+                                                uint64_t *pa_out)
+{
+    if (dart == NULL || !dart->initialized || pa_out == NULL) {
+        return APPLE_MEDIA_ERR_INVALID_ARG;
+    }
+    for (uint32_t i = 0u; i < AMED_DART_MAX_MAPPINGS; ++i) {
+        const apple_media_dart_mapping_t *m = &dart->mappings[i];
+        if (!m->in_use || m->sid != sid) {
+            continue;
+        }
+        if (iova >= m->iova && iova < (m->iova + m->size)) {
+            uint64_t offset = iova - m->iova;
+            if (dart->pte_table != NULL) {
+                uint64_t pte_idx = (iova - dart->iova_base) >> AMED_DART_PAGE_SHIFT;
+                if (pte_idx >= (uint64_t)dart->pte_count) {
+                    return APPLE_MEDIA_ERR_OUT_OF_RANGE;
+                }
+                uint64_t page_pa = apple_media_dart_decode_pte(dart->version,
+                                                               dart->pte_table[pte_idx]);
+                if (page_pa == 0ULL) {
+                    return APPLE_MEDIA_ERR_HW_FAULT;
+                }
+                *pa_out = page_pa | (iova & AMED_DART_PAGE_MASK);
+                return APPLE_MEDIA_OK;
+            }
+            if (m->contiguous) {
+                *pa_out = m->pa_first + offset;
+                return APPLE_MEDIA_OK;
+            }
+            return APPLE_MEDIA_ERR_UNSUPPORTED;
+        }
+    }
+    return APPLE_MEDIA_ERR_INVALID_HANDLE;
+}
+
+/* ==========================================================================
+ * 2. Strict Bounds-Checked RBSP Bitreader (Zero UB, Zero Out-of-Bounds)
+ * ========================================================================== */
+
+/* Clean cached-byte RBSP bitreader */
+typedef struct avd_rbsp_br {
+    const uint8_t *data;
+    size_t         len;
+    size_t         byte_pos;
+    uint8_t        cur_byte;
+    uint8_t        bits_left;  /* 0..8 bits remaining in cur_byte */
+    uint8_t        zero_count;
+    bool           unescape;
+    bool           overrun;
+} avd_rbsp_br_t;
+
+static void rbr_init(avd_rbsp_br_t *br, const uint8_t *data, size_t len, bool unescape)
+{
+    br->data       = data;
+    br->len        = len;
+    br->byte_pos   = 0u;
+    br->cur_byte   = 0u;
+    br->bits_left  = 0u;
+    br->zero_count = 0u;
+    br->unescape   = unescape;
+    br->overrun    = false;
+}
+
+static bool rbr_refill(avd_rbsp_br_t *br)
+{
+    while (br->byte_pos < br->len) {
+        uint8_t b = br->data[br->byte_pos++];
+        if (br->unescape && br->zero_count >= 2u && b == 0x03u) {
+            br->zero_count = 0u;
+            continue;
+        }
+        if (b == 0x00u) {
+            if (br->zero_count < 255u) {
+                br->zero_count++;
+            }
+        } else {
+            br->zero_count = 0u;
+        }
+        br->cur_byte  = b;
+        br->bits_left = 8u;
+        return true;
+    }
+    br->overrun = true;
+    return false;
+}
+
+static uint32_t rbr_read_bits(avd_rbsp_br_t *br, uint32_t n)
+{
+    uint32_t val = 0u;
+    if (n == 0u) {
+        return 0u;
+    }
+    if (n > 32u || br->overrun) {
+        br->overrun = true;
+        return 0u;
+    }
+    for (uint32_t i = 0u; i < n; ++i) {
+        if (br->bits_left == 0u) {
+            if (!rbr_refill(br)) {
+                return 0u;
+            }
+        }
+        br->bits_left--;
+        val = (val << 1u) | (uint32_t)((br->cur_byte >> br->bits_left) & 1u);
+    }
+    return val;
+}
+
+static void rbr_skip_bits(avd_rbsp_br_t *br, uint32_t n)
+{
+    for (uint32_t i = 0u; i < n && !br->overrun; ++i) {
+        (void)rbr_read_bits(br, 1u);
+    }
+}
+
+static uint32_t rbr_read_ue(avd_rbsp_br_t *br)
+{
+    uint32_t zeros = 0u;
+    while (!br->overrun && zeros < 31u) {
+        if (rbr_read_bits(br, 1u) == 1u) {
+            break;
+        }
+        zeros++;
+    }
+    if (br->overrun || zeros >= 31u) {
+        br->overrun = true;
+        return 0u;
+    }
+    if (zeros == 0u) {
+        return 0u;
+    }
+    {
+        uint32_t suffix = rbr_read_bits(br, zeros);
+        if (br->overrun) {
+            return 0u;
+        }
+        return ((1u << zeros) - 1u) + suffix;
+    }
+}
+
+static int32_t rbr_read_se(avd_rbsp_br_t *br)
+{
+    uint32_t code = rbr_read_ue(br);
+    if (br->overrun) {
+        return 0;
+    }
+    if ((code & 1u) != 0u) {
+        return (int32_t)((code + 1u) >> 1u);
+    }
+    return -(int32_t)(code >> 1u);
+}
+
+static bool rbr_has_more_bits(const avd_rbsp_br_t *br)
+{
+    return !br->overrun && (br->bits_left > 0u || br->byte_pos < br->len);
+}
+
+/* ==========================================================================
+ * 3. Annex-B Scanner & H.264 / HEVC / VP9 Bitstream Parsers
+ * ========================================================================== */
+
+apple_media_status_t apple_avd_scan_annexb(const uint8_t *buf,
+                                           size_t len,
+                                           bool is_hevc,
+                                           avd_nal_span_t *out_nals,
+                                           uint32_t max_nals,
+                                           uint32_t *out_count)
+{
+    uint32_t count = 0u;
+    size_t i = 0u;
+
+    if (buf == NULL || len < 4u || out_nals == NULL || max_nals == 0u || out_count == NULL) {
+        return APPLE_MEDIA_ERR_INVALID_ARG;
+    }
+
+    while (i + 3u < len && count < max_nals) {
+        size_t sc_len = 0u;
+        if (buf[i] == 0x00u && buf[i + 1u] == 0x00u && buf[i + 2u] == 0x01u) {
+            sc_len = 3u;
+        } else if (i + 4u < len &&
+                   buf[i] == 0x00u && buf[i + 1u] == 0x00u &&
+                   buf[i + 2u] == 0x00u && buf[i + 3u] == 0x01u) {
+            sc_len = 4u;
+        }
+        if (sc_len == 0u) {
+            i++;
+            continue;
+        }
+
+        size_t nal_start = i + sc_len;
+        if (nal_start >= len) {
+            break;
+        }
+        /* Find next start code */
+        size_t j = nal_start;
+        while (j + 2u < len) {
+            if (buf[j] == 0x00u && buf[j + 1u] == 0x00u &&
+                (buf[j + 2u] == 0x01u || (j + 3u < len && buf[j + 2u] == 0x00u && buf[j + 3u] == 0x01u))) {
+                break;
+            }
+            j++;
+        }
+        if (j + 2u >= len) {
+            j = len;
+        }
+        /* Strip trailing zero padding bytes */
+        size_t nal_end = j;
+        while (nal_end > nal_start && buf[nal_end - 1u] == 0x00u) {
+            nal_end--;
+        }
+        if (nal_end > nal_start) {
+            uint8_t h0 = buf[nal_start];
+            out_nals[count].offset = (uint32_t)nal_start;
+            out_nals[count].length = (uint32_t)(nal_end - nal_start);
+            if (is_hevc) {
+                if ((nal_end - nal_start) < 2u) {
+                    return APPLE_MEDIA_ERR_BITSTREAM;
+                }
+                out_nals[count].nal_type    = (uint8_t)((h0 >> 1u) & 0x3Fu);
+                out_nals[count].nal_ref_idc = (uint8_t)(buf[nal_start + 1u] & 0x07u);
+            } else {
+                out_nals[count].nal_type    = (uint8_t)(h0 & 0x1Fu);
+                out_nals[count].nal_ref_idc = (uint8_t)((h0 >> 5u) & 0x03u);
+            }
+            out_nals[count].reserved[0] = 0u;
+            out_nals[count].reserved[1] = 0u;
+            count++;
+        }
+        i = j;
+    }
+
+    *out_count = count;
+    return (count > 0u) ? APPLE_MEDIA_OK : APPLE_MEDIA_ERR_BITSTREAM;
+}
+
+static void h264_skip_scaling_list(avd_rbsp_br_t *br, uint32_t size)
+{
+    int32_t last_scale = 8;
+    int32_t next_scale = 8;
+    for (uint32_t j = 0u; j < size && !br->overrun; ++j) {
+        if (next_scale != 0) {
+            int32_t delta = rbr_read_se(br);
+            next_scale = (last_scale + delta + 256) % 256;
+        }
+        last_scale = (next_scale == 0) ? last_scale : next_scale;
+    }
+}
+
+apple_media_status_t apple_avd_parse_h264_sps(const uint8_t *nal,
+                                              size_t nal_len,
+                                              avd_h264_sps_t *out_sps)
+{
+    avd_rbsp_br_t br;
+    uint32_t sps_id;
+    uint32_t log2_mfn_m4;
+    uint32_t poc_type;
+    uint32_t pic_w_mbs_m1;
+    uint32_t pic_h_map_m1;
+    uint32_t crop_flag;
+    uint32_t crop_l = 0u, crop_r = 0u, crop_t = 0u, crop_b = 0u;
+
+    if (nal == NULL || nal_len < 4u || out_sps == NULL) {
+        return APPLE_MEDIA_ERR_INVALID_ARG;
+    }
+    if ((nal[0] & 0x1Fu) != AVD_H264_NAL_SPS || (nal[0] & 0x80u) != 0u) {
+        return APPLE_MEDIA_ERR_BITSTREAM;
+    }
+
+    avd_memzero(out_sps, sizeof(*out_sps));
+    rbr_init(&br, nal + 1u, nal_len - 1u, true);
+
+    out_sps->profile_idc      = (uint8_t)rbr_read_bits(&br, 8u);
+    out_sps->constraint_flags = (uint8_t)rbr_read_bits(&br, 8u);
+    out_sps->level_idc        = (uint8_t)rbr_read_bits(&br, 8u);
+    sps_id                    = rbr_read_ue(&br);
+    if (br.overrun || sps_id > 31u) {
+        return APPLE_MEDIA_ERR_BITSTREAM;
+    }
+    out_sps->sps_id            = (uint8_t)sps_id;
+    out_sps->chroma_format_idc = 1u; /* Default 4:2:0 */
+    out_sps->bit_depth_luma    = 8u;
+    out_sps->bit_depth_chroma  = 8u;
+
+    /* High profile family carries chroma format, bit depth, and optional scaling matrices */
+    if (out_sps->profile_idc == 100u || out_sps->profile_idc == 110u ||
+        out_sps->profile_idc == 122u || out_sps->profile_idc == 244u ||
+        out_sps->profile_idc == 44u  || out_sps->profile_idc == 83u  ||
+        out_sps->profile_idc == 86u  || out_sps->profile_idc == 118u ||
+        out_sps->profile_idc == 128u) {
+        uint32_t cf = rbr_read_ue(&br);
+        if (br.overrun || cf > 3u) {
+            return APPLE_MEDIA_ERR_BITSTREAM;
+        }
+        out_sps->chroma_format_idc = (uint8_t)cf;
+        if (cf == 3u) {
+            (void)rbr_read_bits(&br, 1u); /* separate_colour_plane_flag */
+        }
+        uint32_t bd_l = rbr_read_ue(&br);
+        uint32_t bd_c = rbr_read_ue(&br);
+        if (br.overrun || bd_l > 6u || bd_c > 6u) {
+            return APPLE_MEDIA_ERR_BITSTREAM;
+        }
+        out_sps->bit_depth_luma   = (uint8_t)(8u + bd_l);
+        out_sps->bit_depth_chroma = (uint8_t)(8u + bd_c);
+        (void)rbr_read_bits(&br, 1u); /* qpprime_y_zero_transform_bypass_flag */
+        if (rbr_read_bits(&br, 1u) != 0u) {
+            uint32_t sl_cnt = (cf != 3u) ? 8u : 12u;
+            for (uint32_t i = 0u; i < sl_cnt && !br.overrun; ++i) {
+                if (rbr_read_bits(&br, 1u) != 0u) {
+                    h264_skip_scaling_list(&br, (i < 6u) ? 16u : 64u);
+                }
+            }
+        }
+    }
+
+    log2_mfn_m4 = rbr_read_ue(&br);
+    poc_type    = rbr_read_ue(&br);
+    if (br.overrun || log2_mfn_m4 > 12u || poc_type > 2u) {
+        return APPLE_MEDIA_ERR_BITSTREAM;
+    }
+    out_sps->log2_max_frame_num = (uint8_t)(log2_mfn_m4 + 4u);
+    out_sps->poc_type           = (uint8_t)poc_type;
+
+    if (poc_type == 0u) {
+        uint32_t poc_m4 = rbr_read_ue(&br);
+        if (br.overrun || poc_m4 > 12u) {
+            return APPLE_MEDIA_ERR_BITSTREAM;
+        }
+        out_sps->log2_max_poc_lsb = (uint8_t)(poc_m4 + 4u);
+    } else if (poc_type == 1u) {
+        (void)rbr_read_bits(&br, 1u);
+        (void)rbr_read_se(&br);
+        (void)rbr_read_se(&br);
+        uint32_t cycle = rbr_read_ue(&br);
+        if (br.overrun || cycle > 255u) {
+            return APPLE_MEDIA_ERR_BITSTREAM;
+        }
+        for (uint32_t i = 0u; i < cycle && !br.overrun; ++i) {
+            (void)rbr_read_se(&br);
+        }
+    }
+
+    {
+        uint32_t refs = rbr_read_ue(&br);
+        if (br.overrun || refs > 16u) {
+            return APPLE_MEDIA_ERR_BITSTREAM;
+        }
+        out_sps->max_num_ref_frames = (uint8_t)refs;
+    }
+    (void)rbr_read_bits(&br, 1u); /* gaps_in_frame_num_value_allowed_flag */
+
+    pic_w_mbs_m1 = rbr_read_ue(&br);
+    pic_h_map_m1 = rbr_read_ue(&br);
+    out_sps->frame_mbs_only = (uint8_t)rbr_read_bits(&br, 1u);
+    if (br.overrun || pic_w_mbs_m1 > 511u || pic_h_map_m1 > 511u) {
+        return APPLE_MEDIA_ERR_BITSTREAM;
+    }
+    if (out_sps->frame_mbs_only == 0u) {
+        (void)rbr_read_bits(&br, 1u); /* mb_adaptive_frame_field_flag */
+    }
+    out_sps->direct_8x8_inference = (uint8_t)rbr_read_bits(&br, 1u);
+
+    crop_flag = rbr_read_bits(&br, 1u);
+    if (crop_flag != 0u) {
+        crop_l = rbr_read_ue(&br);
+        crop_r = rbr_read_ue(&br);
+        crop_t = rbr_read_ue(&br);
+        crop_b = rbr_read_ue(&br);
+    }
+    if (br.overrun) {
+        return APPLE_MEDIA_ERR_BITSTREAM;
+    }
+
+    out_sps->mb_width  = pic_w_mbs_m1 + 1u;
+    out_sps->mb_height = (pic_h_map_m1 + 1u) * (2u - (uint32_t)out_sps->frame_mbs_only);
+    {
+        uint32_t coded_w = out_sps->mb_width * 16u;
+        uint32_t coded_h = out_sps->mb_height * 16u;
+        uint32_t unit_x  = (out_sps->chroma_format_idc == 1u || out_sps->chroma_format_idc == 2u) ? 2u : 1u;
+        uint32_t unit_y  = ((out_sps->chroma_format_idc == 1u) ? 2u : 1u) * (2u - (uint32_t)out_sps->frame_mbs_only);
+        uint32_t sub_x   = (crop_l + crop_r) * unit_x;
+        uint32_t sub_y   = (crop_t + crop_b) * unit_y;
+        if (sub_x >= coded_w || sub_y >= coded_h) {
+            return APPLE_MEDIA_ERR_BITSTREAM;
+        }
+        out_sps->width  = coded_w - sub_x;
+        out_sps->height = coded_h - sub_y;
+    }
+    out_sps->valid = true;
+    return APPLE_MEDIA_OK;
+}
+
+apple_media_status_t apple_avd_parse_h264_pps(const uint8_t *nal,
+                                              size_t nal_len,
+                                              uint8_t sps_chroma_format,
+                                              avd_h264_pps_t *out_pps)
+{
+    avd_rbsp_br_t br;
+    uint32_t pps_id, sps_id, slice_groups, l0, l1;
+    int32_t init_qp_m26, chroma_qp;
+
+    (void)sps_chroma_format;
+    if (nal == NULL || nal_len < 2u || out_pps == NULL) {
+        return APPLE_MEDIA_ERR_INVALID_ARG;
+    }
+    if ((nal[0] & 0x1Fu) != AVD_H264_NAL_PPS || (nal[0] & 0x80u) != 0u) {
+        return APPLE_MEDIA_ERR_BITSTREAM;
+    }
+
+    avd_memzero(out_pps, sizeof(*out_pps));
+    rbr_init(&br, nal + 1u, nal_len - 1u, true);
+
+    pps_id = rbr_read_ue(&br);
+    sps_id = rbr_read_ue(&br);
+    if (br.overrun || pps_id > 255u || sps_id > 31u) {
+        return APPLE_MEDIA_ERR_BITSTREAM;
+    }
+    out_pps->pps_id                      = (uint8_t)pps_id;
+    out_pps->sps_id                      = (uint8_t)sps_id;
+    out_pps->cabac_flag                  = (uint8_t)rbr_read_bits(&br, 1u);
+    out_pps->bottom_field_pic_order_flag = (uint8_t)rbr_read_bits(&br, 1u);
+    slice_groups                         = rbr_read_ue(&br);
+    if (br.overrun || slice_groups > 0u) {
+        /* FMO (num_slice_groups_minus1 > 0) is unsupported in hardware Baseline/Main/High decoders */
+        return APPLE_MEDIA_ERR_BITSTREAM;
+    }
+
+    l0 = rbr_read_ue(&br);
+    l1 = rbr_read_ue(&br);
+    if (br.overrun || l0 > 31u || l1 > 31u) {
+        return APPLE_MEDIA_ERR_BITSTREAM;
+    }
+    out_pps->num_ref_idx_l0_active  = (uint8_t)(l0 + 1u);
+    out_pps->num_ref_idx_l1_active  = (uint8_t)(l1 + 1u);
+    out_pps->weighted_pred_flag     = (uint8_t)rbr_read_bits(&br, 1u);
+    out_pps->weighted_bipred_idc    = (uint8_t)rbr_read_bits(&br, 2u);
+    init_qp_m26                     = rbr_read_se(&br);
+    (void)rbr_read_se(&br); /* pic_init_qs_minus26 */
+    chroma_qp                       = rbr_read_se(&br);
+    if (br.overrun || init_qp_m26 < -26 || init_qp_m26 > 25 || chroma_qp < -12 || chroma_qp > 12) {
+        return APPLE_MEDIA_ERR_BITSTREAM;
+    }
+    out_pps->pic_init_qp            = (int8_t)(26 + init_qp_m26);
+    out_pps->chroma_qp_index_offset = (int8_t)chroma_qp;
+    out_pps->deblocking_filter_ctrl = (uint8_t)rbr_read_bits(&br, 1u);
+    out_pps->constrained_intra_pred = (uint8_t)rbr_read_bits(&br, 1u);
+    (void)rbr_read_bits(&br, 1u); /* redundant_pic_cnt_present_flag */
+    if (br.overrun) {
+        return APPLE_MEDIA_ERR_BITSTREAM;
+    }
+    /* Optional High-profile transform_8x8_mode_flag if more RBSP bits remain before trailing stop bit */
+    if (rbr_has_more_bits(&br) && (br.byte_pos < br.len || br.bits_left > 1u)) {
+        out_pps->transform_8x8_mode = (uint8_t)rbr_read_bits(&br, 1u);
+    }
+    out_pps->valid = true;
+    return APPLE_MEDIA_OK;
+}
+
+apple_media_status_t apple_avd_parse_h264_slice_hdr(const uint8_t *nal,
+                                                    size_t nal_len,
+                                                    const avd_h264_sps_t *sps,
+                                                    const avd_h264_pps_t *pps,
+                                                    avd_h264_slice_hdr_t *out_slice)
+{
+    avd_rbsp_br_t br;
+    uint8_t nal_type;
+    uint32_t first_mb, stype, pps_id;
+
+    if (nal == NULL || nal_len < 2u || sps == NULL || !sps->valid ||
+        pps == NULL || !pps->valid || out_slice == NULL) {
+        return APPLE_MEDIA_ERR_INVALID_ARG;
+    }
+
+    nal_type = (uint8_t)(nal[0] & 0x1Fu);
+    if ((nal_type != AVD_H264_NAL_SLICE && nal_type != AVD_H264_NAL_IDR_SLICE) ||
+        (nal[0] & 0x80u) != 0u) {
+        return APPLE_MEDIA_ERR_BITSTREAM;
+    }
+
+    avd_memzero(out_slice, sizeof(*out_slice));
+    rbr_init(&br, nal + 1u, nal_len - 1u, true);
+
+    out_slice->is_idr      = (nal_type == AVD_H264_NAL_IDR_SLICE);
+    out_slice->nal_ref_idc = (uint8_t)((nal[0] >> 5u) & 0x03u);
+
+    first_mb = rbr_read_ue(&br);
+    stype    = rbr_read_ue(&br);
+    pps_id   = rbr_read_ue(&br);
+    if (br.overrun || stype > 9u || pps_id != pps->pps_id) {
+        return APPLE_MEDIA_ERR_BITSTREAM;
+    }
+    if (first_mb >= (sps->mb_width * sps->mb_height)) {
+        return APPLE_MEDIA_ERR_BITSTREAM;
+    }
+
+    out_slice->first_mb_in_slice = first_mb;
+    out_slice->slice_type        = (uint8_t)(stype % 5u);
+    out_slice->pps_id            = (uint8_t)pps_id;
+    out_slice->frame_num         = (uint16_t)rbr_read_bits(&br, sps->log2_max_frame_num);
+
+    if (sps->frame_mbs_only == 0u) {
+        if (rbr_read_bits(&br, 1u) != 0u) {
+            (void)rbr_read_bits(&br, 1u);
+        }
+    }
+    if (out_slice->is_idr) {
+        uint32_t idr_id = rbr_read_ue(&br);
+        if (br.overrun || idr_id > 65535u) {
+            return APPLE_MEDIA_ERR_BITSTREAM;
+        }
+        out_slice->idr_pic_id = (uint16_t)idr_id;
+    }
+    if (sps->poc_type == 0u) {
+        out_slice->poc_lsb = (uint16_t)rbr_read_bits(&br, sps->log2_max_poc_lsb);
+        if (pps->bottom_field_pic_order_flag != 0u) {
+            (void)rbr_read_se(&br);
+        }
+    }
+    if (br.overrun) {
+        return APPLE_MEDIA_ERR_BITSTREAM;
+    }
+    out_slice->valid = true;
+    return APPLE_MEDIA_OK;
+}
+
+apple_media_status_t apple_avd_parse_hevc_sps(const uint8_t *nal,
+                                              size_t nal_len,
+                                              avd_hevc_sps_t *out_sps)
+{
+    avd_rbsp_br_t br;
+    uint8_t nal_type;
+    uint32_t max_sub_m1;
+    uint32_t sps_id, cf, w, h, conf_flag;
+    uint32_t crop_l = 0u, crop_r = 0u, crop_t = 0u, crop_b = 0u;
+    uint32_t bd_l, bd_c, poc_m4, min_cb_m3, diff_cb;
+
+    if (nal == NULL || nal_len < 16u || out_sps == NULL) {
+        return APPLE_MEDIA_ERR_INVALID_ARG;
+    }
+    nal_type = (uint8_t)((nal[0] >> 1u) & 0x3Fu);
+    if ((nal[0] & 0x80u) != 0u || nal_type != AVD_HEVC_NAL_SPS) {
+        return APPLE_MEDIA_ERR_BITSTREAM;
+    }
+
+    avd_memzero(out_sps, sizeof(*out_sps));
+    /* HEVC NAL header is 2 bytes */
+    rbr_init(&br, nal + 2u, nal_len - 2u, true);
+
+    out_sps->vps_id = (uint8_t)rbr_read_bits(&br, 4u);
+    max_sub_m1      = rbr_read_bits(&br, 3u);
+    (void)rbr_read_bits(&br, 1u); /* sps_temporal_id_nesting_flag */
+    if (br.overrun || max_sub_m1 > 6u) {
+        return APPLE_MEDIA_ERR_BITSTREAM;
+    }
+    out_sps->max_sub_layers = (uint8_t)(max_sub_m1 + 1u);
+
+    /* profile_tier_level(1, max_sub_m1) — ITU-T H.265 7.3.3 */
+    (void)rbr_read_bits(&br, 2u); /* general_profile_space */
+    out_sps->general_tier_flag   = (uint8_t)rbr_read_bits(&br, 1u);
+    out_sps->general_profile_idc = (uint8_t)rbr_read_bits(&br, 5u);
+    rbr_skip_bits(&br, 32u);      /* general_profile_compatibility_flag[32] */
+    rbr_skip_bits(&br, 48u);      /* constraint indicators + reserved 44 bits */
+    out_sps->general_level_idc   = (uint8_t)rbr_read_bits(&br, 8u);
+
+    if (max_sub_m1 > 0u) {
+        uint8_t sub_prof[8] = { 0u };
+        uint8_t sub_lvl[8]  = { 0u };
+        for (uint32_t i = 0u; i < max_sub_m1; ++i) {
+            sub_prof[i] = (uint8_t)rbr_read_bits(&br, 1u);
+            sub_lvl[i]  = (uint8_t)rbr_read_bits(&br, 1u);
+        }
+        for (uint32_t i = max_sub_m1; i < 8u; ++i) {
+            rbr_skip_bits(&br, 2u);
+        }
+        for (uint32_t i = 0u; i < max_sub_m1; ++i) {
+            if (sub_prof[i] != 0u) {
+                rbr_skip_bits(&br, 88u);
+            }
+            if (sub_lvl[i] != 0u) {
+                rbr_skip_bits(&br, 8u);
+            }
+        }
+    }
+
+    sps_id = rbr_read_ue(&br);
+    cf     = rbr_read_ue(&br);
+    if (br.overrun || sps_id > 15u || cf > 3u) {
+        return APPLE_MEDIA_ERR_BITSTREAM;
+    }
+    out_sps->sps_id            = (uint8_t)sps_id;
+    out_sps->chroma_format_idc = (uint8_t)cf;
+    if (cf == 3u) {
+        (void)rbr_read_bits(&br, 1u); /* separate_colour_plane_flag */
+    }
+
+    w = rbr_read_ue(&br);
+    h = rbr_read_ue(&br);
+    if (br.overrun || w < 16u || w > 8192u || h < 16u || h > 4320u) {
+        return APPLE_MEDIA_ERR_BITSTREAM;
+    }
+    out_sps->coded_width  = w;
+    out_sps->coded_height = h;
+
+    conf_flag = rbr_read_bits(&br, 1u);
+    if (conf_flag != 0u) {
+        crop_l = rbr_read_ue(&br);
+        crop_r = rbr_read_ue(&br);
+        crop_t = rbr_read_ue(&br);
+        crop_b = rbr_read_ue(&br);
+    }
+
+    bd_l   = rbr_read_ue(&br);
+    bd_c   = rbr_read_ue(&br);
+    poc_m4 = rbr_read_ue(&br);
+    if (br.overrun || bd_l > 4u || bd_c > 4u || poc_m4 > 12u) {
+        return APPLE_MEDIA_ERR_BITSTREAM;
+    }
+    out_sps->bit_depth_luma   = (uint8_t)(8u + bd_l);
+    out_sps->bit_depth_chroma = (uint8_t)(8u + bd_c);
+    out_sps->log2_max_poc_lsb = (uint8_t)(4u + poc_m4);
+
+    /* Skip sub_layer_ordering_info */
+    {
+        uint32_t ord_present = rbr_read_bits(&br, 1u);
+        uint32_t start_i = (ord_present != 0u) ? 0u : max_sub_m1;
+        for (uint32_t i = start_i; i <= max_sub_m1 && !br.overrun; ++i) {
+            (void)rbr_read_ue(&br); /* max_dec_pic_buffering_minus1 */
+            (void)rbr_read_ue(&br); /* max_num_reorder_pics */
+            (void)rbr_read_ue(&br); /* max_latency_increase_plus1 */
+        }
+    }
+
+    min_cb_m3 = rbr_read_ue(&br);
+    diff_cb   = rbr_read_ue(&br);
+    if (br.overrun || min_cb_m3 > 3u || (min_cb_m3 + 3u + diff_cb) > 6u) {
+        return APPLE_MEDIA_ERR_BITSTREAM;
+    }
+    out_sps->ctb_size = (uint8_t)(1u << (min_cb_m3 + 3u + diff_cb));
+
+    {
+        uint32_t sub_w = (cf == 1u || cf == 2u) ? 2u : 1u;
+        uint32_t sub_h = (cf == 1u) ? 2u : 1u;
+        uint32_t dx    = (crop_l + crop_r) * sub_w;
+        uint32_t dy    = (crop_t + crop_b) * sub_h;
+        if (dx >= w || dy >= h) {
+            return APPLE_MEDIA_ERR_BITSTREAM;
+        }
+        out_sps->width  = w - dx;
+        out_sps->height = h - dy;
+    }
+    out_sps->valid = true;
+    return APPLE_MEDIA_OK;
+}
+
+apple_media_status_t apple_avd_parse_vp9_hdr(const uint8_t *frame,
+                                             size_t frame_len,
+                                             avd_vp9_frame_hdr_t *out_hdr)
+{
+    avd_rbsp_br_t br;
+    uint32_t marker, prof_lo, prof_hi, prof;
+
+    if (frame == NULL || frame_len < 6u || out_hdr == NULL) {
+        return APPLE_MEDIA_ERR_INVALID_ARG;
+    }
+
+    avd_memzero(out_hdr, sizeof(*out_hdr));
+    /* VP9 uncompressed header does NOT use H.264/HEVC RBSP emulation prevention */
+    rbr_init(&br, frame, frame_len, false);
+
+    marker = rbr_read_bits(&br, 2u);
+    if (marker != 2u) {
+        return APPLE_MEDIA_ERR_BITSTREAM;
+    }
+    prof_lo = rbr_read_bits(&br, 1u);
+    prof_hi = rbr_read_bits(&br, 1u);
+    prof    = (prof_hi << 1u) | prof_lo;
+    if (prof == 3u) {
+        if (rbr_read_bits(&br, 1u) != 0u) {
+            return APPLE_MEDIA_ERR_BITSTREAM; /* reserved_zero */
+        }
+    }
+    out_hdr->profile   = (uint8_t)prof;
+    out_hdr->bit_depth = (prof >= 2u) ? 10u : 8u;
+
+    if (rbr_read_bits(&br, 1u) != 0u) {
+        out_hdr->show_existing_frame = true;
+        out_hdr->frame_to_show_idx   = (uint8_t)rbr_read_bits(&br, 3u);
+        if (br.overrun) {
+            return APPLE_MEDIA_ERR_BITSTREAM;
+        }
+        out_hdr->valid = true;
+        return APPLE_MEDIA_OK;
+    }
+
+    out_hdr->is_keyframe     = (rbr_read_bits(&br, 1u) == 0u);
+    out_hdr->show_frame      = (rbr_read_bits(&br, 1u) != 0u);
+    out_hdr->error_resilient = (rbr_read_bits(&br, 1u) != 0u);
+
+    if (out_hdr->is_keyframe) {
+        uint32_t sync0 = rbr_read_bits(&br, 8u);
+        uint32_t sync1 = rbr_read_bits(&br, 8u);
+        uint32_t sync2 = rbr_read_bits(&br, 8u);
+        if (br.overrun || sync0 != 0x49u || sync1 != 0x83u || sync2 != 0x42u) {
+            return APPLE_MEDIA_ERR_BITSTREAM;
+        }
+        /* color_config() */
+        if (prof >= 2u) {
+            out_hdr->bit_depth = (rbr_read_bits(&br, 1u) != 0u) ? 12u : 10u;
+        }
+        out_hdr->color_space = (uint8_t)rbr_read_bits(&br, 3u);
+        if (out_hdr->color_space != 7u) { /* != CS_RGB */
+            (void)rbr_read_bits(&br, 1u); /* color_range */
+            if (prof == 1u || prof == 3u) {
+                (void)rbr_read_bits(&br, 2u); /* subsampling x/y */
+                (void)rbr_read_bits(&br, 1u); /* reserved_zero */
+            }
+        } else if (prof == 1u || prof == 3u) {
+            (void)rbr_read_bits(&br, 1u);
+        }
+
+        /* frame_size() */
+        out_hdr->width  = rbr_read_bits(&br, 16u) + 1u;
+        out_hdr->height = rbr_read_bits(&br, 16u) + 1u;
+        if (br.overrun || out_hdr->width < 16u || out_hdr->width > 8192u ||
+            out_hdr->height < 16u || out_hdr->height > 4320u) {
+            return APPLE_MEDIA_ERR_BITSTREAM;
+        }
+        /* render_size() */
+        if (rbr_read_bits(&br, 1u) != 0u) {
+            rbr_skip_bits(&br, 32u);
+        }
+    } else {
+        if (!out_hdr->show_frame) {
+            out_hdr->intra_only = (rbr_read_bits(&br, 1u) != 0u);
+        }
+        if (!out_hdr->error_resilient) {
+            rbr_skip_bits(&br, 2u); /* reset_frame_context */
+        }
+        if (out_hdr->intra_only) {
+            uint32_t sync0 = rbr_read_bits(&br, 8u);
+            uint32_t sync1 = rbr_read_bits(&br, 8u);
+            uint32_t sync2 = rbr_read_bits(&br, 8u);
+            if (br.overrun || sync0 != 0x49u || sync1 != 0x83u || sync2 != 0x42u) {
+                return APPLE_MEDIA_ERR_BITSTREAM;
+            }
+            if (prof > 0u) {
+                if (prof >= 2u) {
+                    out_hdr->bit_depth = (rbr_read_bits(&br, 1u) != 0u) ? 12u : 10u;
+                }
+                out_hdr->color_space = (uint8_t)rbr_read_bits(&br, 3u);
+                if (out_hdr->color_space != 7u) {
+                    (void)rbr_read_bits(&br, 1u);
+                    if (prof == 1u || prof == 3u) {
+                        rbr_skip_bits(&br, 3u);
+                    }
+                } else if (prof == 1u || prof == 3u) {
+                    (void)rbr_read_bits(&br, 1u);
+                }
+            }
+            rbr_skip_bits(&br, 8u); /* refresh_frame_flags */
+            out_hdr->width  = rbr_read_bits(&br, 16u) + 1u;
+            out_hdr->height = rbr_read_bits(&br, 16u) + 1u;
+            if (br.overrun) {
+                return APPLE_MEDIA_ERR_BITSTREAM;
+            }
+        }
+    }
+
+    out_hdr->valid = !br.overrun;
+    return out_hdr->valid ? APPLE_MEDIA_OK : APPLE_MEDIA_ERR_BITSTREAM;
+}
+
+/* ==========================================================================
+ * 4. AVD CM3 Instruction Stream Builders (`cm3_h264`, `cm3_h265`, `cm3_vp9`)
+ * ========================================================================== */
+
+static bool avd_validate_job_io(const avd_decode_job_io_t *io, uint32_t width, bool is_10bit)
+{
+    uint32_t min_row;
+    if (io == NULL || io->bitstream_iova == 0ULL || io->bitstream_len == 0u ||
+        io->output_y_iova == 0ULL || io->output_uv_iova == 0ULL) {
+        return false;
+    }
+    if (io->ref_count > APPLE_MEDIA_MAX_DPB_REFS) {
+        return false;
+    }
+    if ((io->output_stride & (APPLE_MEDIA_STRIDE_ALIGN - 1u)) != 0u) {
+        return false;
+    }
+    min_row = is_10bit ? (width * 2u) : width;
+    if (io->output_stride < min_row) {
+        return false;
+    }
+    return true;
+}
+
+static void inst_push(avd_cm3_inst_stream_t *s, uint32_t word)
+{
+    if (s->word_count < AVD_CM3_MAX_INST_WORDS) {
+        s->words[s->word_count++] = word;
+    }
+}
+
+apple_media_status_t apple_avd_build_cm3_h264_inst(const avd_h264_sps_t *sps,
+                                                   const avd_h264_pps_t *pps,
+                                                   const avd_h264_slice_hdr_t *slice,
+                                                   const avd_decode_job_io_t *io,
+                                                   avd_cm3_inst_stream_t *out_inst)
+{
+    if (sps == NULL || !sps->valid || pps == NULL || !pps->valid ||
+        slice == NULL || !slice->valid || out_inst == NULL) {
+        return APPLE_MEDIA_ERR_INVALID_ARG;
+    }
+    if (!avd_validate_job_io(io, sps->width, (sps->bit_depth_luma > 8u) || io->output_p010)) {
+        return APPLE_MEDIA_ERR_MISALIGNED;
+    }
+
+    avd_memzero(out_inst, sizeof(*out_inst));
+    out_inst->codec = APPLE_MEDIA_CODEC_H264;
+
+    /* Word 0..1: Header magic & codec/profile word */
+    inst_push(out_inst, AVD_CM3_INST_MAGIC);
+    inst_push(out_inst, ((uint32_t)APPLE_MEDIA_CODEC_H264 << 24u) |
+                        ((uint32_t)sps->profile_idc << 16u) |
+                        ((uint32_t)sps->level_idc << 8u) |
+                        ((uint32_t)sps->bit_depth_luma & 0xFFu));
+    /* Word 2..3: Coded MB dims + display dims */
+    inst_push(out_inst, (sps->mb_width & 0xFFFFu) | ((sps->mb_height & 0xFFFFu) << 16u));
+    inst_push(out_inst, (sps->width & 0xFFFFu) | ((sps->height & 0xFFFFu) << 16u));
+    /* Word 4: SPS/PPS hardware flags */
+    inst_push(out_inst, ((uint32_t)pps->cabac_flag << 0u) |
+                        ((uint32_t)pps->transform_8x8_mode << 1u) |
+                        ((uint32_t)pps->weighted_pred_flag << 2u) |
+                        ((uint32_t)(pps->weighted_bipred_idc & 3u) << 3u) |
+                        ((uint32_t)sps->frame_mbs_only << 5u) |
+                        ((uint32_t)sps->direct_8x8_inference << 6u) |
+                        ((uint32_t)pps->deblocking_filter_ctrl << 7u) |
+                        ((uint32_t)pps->constrained_intra_pred << 8u) |
+                        ((uint32_t)(sps->max_num_ref_frames & 0x1Fu) << 12u) |
+                        ((uint32_t)(uint8_t)pps->pic_init_qp << 20u));
+    /* Word 5: Slice descriptor */
+    inst_push(out_inst, ((uint32_t)(slice->is_idr ? 1u : 0u) << 0u) |
+                        ((uint32_t)(slice->slice_type & 7u) << 1u) |
+                        ((uint32_t)(slice->nal_ref_idc & 3u) << 4u) |
+                        ((uint32_t)slice->frame_num << 16u));
+    inst_push(out_inst, ((uint32_t)slice->poc_lsb) | ((uint32_t)slice->idr_pic_id << 16u));
+    /* Bitstream & output surface IOVAs */
+    inst_push(out_inst, (uint32_t)(io->bitstream_iova & 0xFFFFFFFFULL));
+    inst_push(out_inst, (uint32_t)(io->bitstream_iova >> 32u));
+    inst_push(out_inst, io->bitstream_len);
+    inst_push(out_inst, io->output_stride | (io->output_p010 ? (1u << 31u) : 0u));
+    inst_push(out_inst, (uint32_t)(io->output_y_iova & 0xFFFFFFFFULL));
+    inst_push(out_inst, (uint32_t)(io->output_y_iova >> 32u));
+    inst_push(out_inst, (uint32_t)(io->output_uv_iova & 0xFFFFFFFFULL));
+    inst_push(out_inst, (uint32_t)(io->output_uv_iova >> 32u));
+    inst_push(out_inst, (uint32_t)(io->ads_scratch_iova & 0xFFFFFFFFULL));
+    inst_push(out_inst, (uint32_t)(io->ads_scratch_iova >> 32u));
+    /* DPB reference list */
+    inst_push(out_inst, io->ref_count);
+    for (uint32_t r = 0u; r < io->ref_count; ++r) {
+        inst_push(out_inst, (uint32_t)(io->ref_iovas[r] & 0xFFFFFFFFULL));
+        inst_push(out_inst, (uint32_t)(io->ref_iovas[r] >> 32u));
+    }
+    /* End-of-frame commit sentinel */
+    inst_push(out_inst, AVD_CM3_INST_COMMIT_SENTINEL);
+    out_inst->checksum = avd_fnv1a_words(out_inst->words, out_inst->word_count);
+    return APPLE_MEDIA_OK;
+}
+
+apple_media_status_t apple_avd_build_cm3_h265_inst(const avd_hevc_sps_t *sps,
+                                                   const avd_decode_job_io_t *io,
+                                                   avd_cm3_inst_stream_t *out_inst)
+{
+    bool is_10bit;
+    if (sps == NULL || !sps->valid || out_inst == NULL) {
+        return APPLE_MEDIA_ERR_INVALID_ARG;
+    }
+    is_10bit = (sps->bit_depth_luma > 8u) || io->output_p010;
+    if (!avd_validate_job_io(io, sps->width, is_10bit)) {
+        return APPLE_MEDIA_ERR_MISALIGNED;
+    }
+
+    avd_memzero(out_inst, sizeof(*out_inst));
+    out_inst->codec = APPLE_MEDIA_CODEC_HEVC;
+
+    inst_push(out_inst, AVD_CM3_INST_MAGIC);
+    inst_push(out_inst, ((uint32_t)APPLE_MEDIA_CODEC_HEVC << 24u) |
+                        ((uint32_t)sps->general_profile_idc << 16u) |
+                        ((uint32_t)sps->general_level_idc << 8u) |
+                        ((uint32_t)sps->bit_depth_luma & 0xFFu));
+    inst_push(out_inst, (sps->coded_width & 0xFFFFu) | ((sps->coded_height & 0xFFFFu) << 16u));
+    inst_push(out_inst, (sps->width & 0xFFFFu) | ((sps->height & 0xFFFFu) << 16u));
+    inst_push(out_inst, ((uint32_t)sps->ctb_size) |
+                        ((uint32_t)sps->chroma_format_idc << 8u) |
+                        ((uint32_t)sps->log2_max_poc_lsb << 12u) |
+                        ((uint32_t)(is_10bit ? 1u : 0u) << 20u));
+    inst_push(out_inst, ((uint32_t)((io->tile_cols > 0u) ? io->tile_cols : 1u)) |
+                        ((uint32_t)((io->tile_rows > 0u) ? io->tile_rows : 1u) << 16u));
+    inst_push(out_inst, (uint32_t)(io->bitstream_iova & 0xFFFFFFFFULL));
+    inst_push(out_inst, (uint32_t)(io->bitstream_iova >> 32u));
+    inst_push(out_inst, io->bitstream_len);
+    inst_push(out_inst, io->output_stride | (is_10bit ? (1u << 31u) : 0u));
+    inst_push(out_inst, (uint32_t)(io->output_y_iova & 0xFFFFFFFFULL));
+    inst_push(out_inst, (uint32_t)(io->output_y_iova >> 32u));
+    inst_push(out_inst, (uint32_t)(io->output_uv_iova & 0xFFFFFFFFULL));
+    inst_push(out_inst, (uint32_t)(io->output_uv_iova >> 32u));
+    inst_push(out_inst, (uint32_t)(io->ads_scratch_iova & 0xFFFFFFFFULL));
+    inst_push(out_inst, (uint32_t)(io->ads_scratch_iova >> 32u));
+    inst_push(out_inst, io->ref_count);
+    for (uint32_t r = 0u; r < io->ref_count; ++r) {
+        inst_push(out_inst, (uint32_t)(io->ref_iovas[r] & 0xFFFFFFFFULL));
+        inst_push(out_inst, (uint32_t)(io->ref_iovas[r] >> 32u));
+    }
+    inst_push(out_inst, AVD_CM3_INST_COMMIT_SENTINEL);
+    out_inst->checksum = avd_fnv1a_words(out_inst->words, out_inst->word_count);
+    return APPLE_MEDIA_OK;
+}
+
+apple_media_status_t apple_avd_build_cm3_vp9_inst(const avd_vp9_frame_hdr_t *hdr,
+                                                  const avd_decode_job_io_t *io,
+                                                  avd_cm3_inst_stream_t *out_inst)
+{
+    bool is_10bit;
+    uint32_t w, h;
+    if (hdr == NULL || !hdr->valid || out_inst == NULL) {
+        return APPLE_MEDIA_ERR_INVALID_ARG;
+    }
+    w        = (hdr->width > 0u) ? hdr->width : 64u;
+    h        = (hdr->height > 0u) ? hdr->height : 64u;
+    is_10bit = (hdr->bit_depth > 8u) || io->output_p010;
+    if (!avd_validate_job_io(io, w, is_10bit)) {
+        return APPLE_MEDIA_ERR_MISALIGNED;
+    }
+
+    avd_memzero(out_inst, sizeof(*out_inst));
+    out_inst->codec = APPLE_MEDIA_CODEC_VP9;
+
+    inst_push(out_inst, AVD_CM3_INST_MAGIC);
+    inst_push(out_inst, ((uint32_t)APPLE_MEDIA_CODEC_VP9 << 24u) |
+                        ((uint32_t)hdr->profile << 16u) |
+                        ((uint32_t)hdr->bit_depth << 8u) |
+                        ((uint32_t)hdr->color_space & 0x7u));
+    inst_push(out_inst, (w & 0xFFFFu) | ((h & 0xFFFFu) << 16u));
+    inst_push(out_inst, ((uint32_t)(hdr->is_keyframe ? 1u : 0u) << 0u) |
+                        ((uint32_t)(hdr->show_frame ? 1u : 0u) << 1u) |
+                        ((uint32_t)(hdr->error_resilient ? 1u : 0u) << 2u) |
+                        ((uint32_t)(hdr->intra_only ? 1u : 0u) << 3u) |
+                        ((uint32_t)hdr->tile_cols_log2 << 8u) |
+                        ((uint32_t)hdr->tile_rows_log2 << 12u));
+    inst_push(out_inst, (uint32_t)(io->bitstream_iova & 0xFFFFFFFFULL));
+    inst_push(out_inst, (uint32_t)(io->bitstream_iova >> 32u));
+    inst_push(out_inst, io->bitstream_len);
+    inst_push(out_inst, io->output_stride | (is_10bit ? (1u << 31u) : 0u));
+    inst_push(out_inst, (uint32_t)(io->output_y_iova & 0xFFFFFFFFULL));
+    inst_push(out_inst, (uint32_t)(io->output_y_iova >> 32u));
+    inst_push(out_inst, (uint32_t)(io->output_uv_iova & 0xFFFFFFFFULL));
+    inst_push(out_inst, (uint32_t)(io->output_uv_iova >> 32u));
+    inst_push(out_inst, io->ref_count);
+    for (uint32_t r = 0u; r < io->ref_count; ++r) {
+        inst_push(out_inst, (uint32_t)(io->ref_iovas[r] & 0xFFFFFFFFULL));
+        inst_push(out_inst, (uint32_t)(io->ref_iovas[r] >> 32u));
+    }
+    inst_push(out_inst, AVD_CM3_INST_COMMIT_SENTINEL);
+    out_inst->checksum = avd_fnv1a_words(out_inst->words, out_inst->word_count);
+    return APPLE_MEDIA_OK;
+}
+
+/* ==========================================================================
+ * 5. AVD Power-On, Firmware Load, Submission Ring & Watchdog Recovery
+ * ========================================================================== */
+
+apple_media_status_t apple_avd_init(apple_avd_engine_t *avd,
+                                    const apple_media_soc_profile_t *soc,
+                                    const apple_media_mmio_ops_t *mmio,
+                                    uint64_t *dart_pte_table,
+                                    size_t dart_pte_count,
+                                    uint64_t dart_l1_pa)
+{
+    apple_media_status_t st;
+    if (avd == NULL || soc == NULL || mmio == NULL) {
+        return APPLE_MEDIA_ERR_INVALID_ARG;
+    }
+
+    avd_memzero(avd, sizeof(*avd));
+    avd->soc        = soc;
+    avd->mmio       = *mmio;
+    avd->state      = APPLE_AVD_STATE_OFF;
+    avd->next_fence = 1ULL;
+
+    st = apple_media_dart_init(&avd->dart, &soc->avd.dart, mmio,
+                               APPLE_MEDIA_BANK_DART_AVD,
+                               dart_pte_table, dart_pte_count, dart_l1_pa);
+    return st;
+}
+
+apple_media_status_t apple_avd_power_on(apple_avd_engine_t *avd)
+{
+    apple_media_status_t st;
+    if (avd == NULL || avd->soc == NULL) {
+        return APPLE_MEDIA_ERR_INVALID_ARG;
+    }
+
+    /* 1. Power up PMGR chain: MMX -> AVD_SYS */
+    st = apple_media_pmgr_power_chain(&avd->mmio, avd->soc->avd.pmgr,
+                                      avd->soc->avd.pmgr_count, true);
+    if (st != APPLE_MEDIA_OK) {
+        return st;
+    }
+
+    /* 2. Enable all active DART-AVD streams (SID 0: avd, SID 1: piodma, SID 2: adsbuf) */
+    for (uint32_t i = 0u; i < avd->soc->avd.dart.active_sid_count; ++i) {
+        st = apple_media_dart_enable_sid(&avd->dart, avd->soc->avd.dart.active_sids[i]);
+        if (st != APPLE_MEDIA_OK) {
+            return st;
+        }
+    }
+
+    /* 3. Soft-reset PIODMA & CTRL pipe, unmask CM3 mailbox/flag IRQs */
+    avd_mmio_w32(&avd->mmio, APPLE_MEDIA_BANK_AVD_PIODMA, AVD_REG_PIODMA_CTRL, AVD_PIODMA_CTRL_RESET);
+    avd_udelay(&avd->mmio, 5u);
+    avd_mmio_w32(&avd->mmio, APPLE_MEDIA_BANK_AVD_PIODMA, AVD_REG_PIODMA_CTRL, AVD_PIODMA_CTRL_ENABLE);
+    avd_mmio_w32(&avd->mmio, APPLE_MEDIA_BANK_AVD_PIODMA, AVD_REG_PIODMA_IRQ_MASK,
+                 AVD_PIODMA_IRQ_DONE | AVD_PIODMA_IRQ_ERR);
+
+    avd_mmio_w32(&avd->mmio, APPLE_MEDIA_BANK_AVD_CTRL, AVD_REG_CTRL_RESET, AVD_CTRL_RESET_SOFT);
+    avd_udelay(&avd->mmio, 5u);
+    avd_mmio_w32(&avd->mmio, APPLE_MEDIA_BANK_AVD_CTRL, AVD_REG_CTRL_RESET, 0u);
+
+    avd_mmio_w32(&avd->mmio, APPLE_MEDIA_BANK_AVD_MBOX, AVD_REG_MBOX_IRQ_CLEAR, AVD_MBOX_IRQ_ALL);
+    avd_mmio_w32(&avd->mmio, APPLE_MEDIA_BANK_AVD_MBOX, AVD_REG_MBOX_IRQ_MASK, AVD_MBOX_IRQ_ALL);
+
+    avd->state = avd->cm3_fw_loaded ? APPLE_AVD_STATE_READY : APPLE_AVD_STATE_POWERED;
+    return APPLE_MEDIA_OK;
+}
+
+apple_media_status_t apple_avd_power_off(apple_avd_engine_t *avd)
+{
+    if (avd == NULL || avd->soc == NULL) {
+        return APPLE_MEDIA_ERR_INVALID_ARG;
+    }
+    avd_mmio_w32(&avd->mmio, APPLE_MEDIA_BANK_AVD_MBOX, AVD_REG_MBOX_IRQ_MASK, 0u);
+    avd_mmio_w32(&avd->mmio, APPLE_MEDIA_BANK_AVD_MBOX, AVD_REG_MBOX_CTRL, AVD_MBOX_CTRL_CM3_RESET);
+    avd_mmio_w32(&avd->mmio, APPLE_MEDIA_BANK_AVD_PIODMA, AVD_REG_PIODMA_CTRL, 0u);
+    avd->state = APPLE_AVD_STATE_OFF;
+    return apple_media_pmgr_power_chain(&avd->mmio, avd->soc->avd.pmgr,
+                                        avd->soc->avd.pmgr_count, false);
+}
+
+apple_media_status_t apple_avd_load_cm3_firmware(apple_avd_engine_t *avd,
+                                                 const uint32_t *fw_words,
+                                                 uint32_t word_count)
+{
+    uint32_t byte_len;
+    if (avd == NULL || avd->soc == NULL || fw_words == NULL || word_count == 0u) {
+        return APPLE_MEDIA_ERR_INVALID_ARG;
+    }
+    if (avd->state == APPLE_AVD_STATE_OFF) {
+        return APPLE_MEDIA_ERR_STATE;
+    }
+    if (word_count > (avd->soc->avd.code_size / 4u)) {
+        return APPLE_MEDIA_ERR_OUT_OF_RANGE;
+    }
+    byte_len = word_count * 4u;
+
+    /* Hold CM3 in reset while writing code RAM */
+    avd_mmio_w32(&avd->mmio, APPLE_MEDIA_BANK_AVD_MBOX, AVD_REG_MBOX_CTRL, AVD_MBOX_CTRL_CM3_RESET);
+    for (uint32_t i = 0u; i < word_count; ++i) {
+        avd_mmio_w32(&avd->mmio, APPLE_MEDIA_BANK_AVD_CODE, i * 4u, fw_words[i]);
+    }
+    /* Release reset & boot CM3 */
+    avd_mmio_w32(&avd->mmio, APPLE_MEDIA_BANK_AVD_MBOX, AVD_REG_MBOX_CTRL, AVD_MBOX_CTRL_CM3_START);
+
+    avd->cm3_fw_loaded = true;
+    avd->cm3_fw_bytes  = byte_len;
+    avd->state         = APPLE_AVD_STATE_READY;
+    return APPLE_MEDIA_OK;
+}
+
+apple_media_status_t apple_avd_submit(apple_avd_engine_t *avd,
+                                      uint32_t session_id,
+                                      const avd_cm3_inst_stream_t *inst,
+                                      uint64_t now_ms,
+                                      uint64_t *out_fence)
+{
+    apple_avd_ring_entry_t *slot;
+    uint64_t fence;
+
+    if (avd == NULL || inst == NULL || out_fence == NULL || inst->word_count == 0u ||
+        inst->word_count > AVD_CM3_MAX_INST_WORDS) {
+        return APPLE_MEDIA_ERR_INVALID_ARG;
+    }
+    if (avd->state != APPLE_AVD_STATE_READY) {
+        return (avd->state == APPLE_AVD_STATE_FAULTED) ? APPLE_MEDIA_ERR_HW_FAULT : APPLE_MEDIA_ERR_STATE;
+    }
+    if (!apple_media_soc_supports_codec(avd->soc, inst->codec, APPLE_MEDIA_DIR_DECODE)) {
+        return APPLE_MEDIA_ERR_UNSUPPORTED;
+    }
+    if (inst->words[0] != AVD_CM3_INST_MAGIC ||
+        inst->words[inst->word_count - 1u] != AVD_CM3_INST_COMMIT_SENTINEL) {
+        return APPLE_MEDIA_ERR_BITSTREAM;
+    }
+    if (avd->in_flight >= APPLE_AVD_RING_DEPTH) {
+        return APPLE_MEDIA_ERR_BUSY;
+    }
+
+    /* Stream instructions sequentially through AVD CTRL single-register FIFO with bounded poll */
+    for (uint32_t i = 0u; i < inst->word_count; ++i) {
+        bool ready = false;
+        for (uint32_t poll = 0u; poll < APPLE_AVD_CTRL_POLL_MAX; ++poll) {
+            uint32_t st = avd_mmio_r32(&avd->mmio, APPLE_MEDIA_BANK_AVD_CTRL, AVD_REG_CTRL_STATUS);
+            if ((st & AVD_CTRL_STATUS_FAULT) != 0u) {
+                return APPLE_MEDIA_ERR_HW_FAULT;
+            }
+            if ((st & AVD_CTRL_STATUS_FIFO_FULL) == 0u) {
+                ready = true;
+                break;
+            }
+            avd_udelay(&avd->mmio, 1u);
+        }
+        if (!ready) {
+            return APPLE_MEDIA_ERR_TIMEOUT;
+        }
+        avd_mmio_w32(&avd->mmio, APPLE_MEDIA_BANK_AVD_CTRL, AVD_REG_CTRL_CMD_FIFO, inst->words[i]);
+    }
+
+    fence = avd->next_fence++;
+    slot  = &avd->ring[avd->head];
+    slot->active         = true;
+    slot->completed      = false;
+    slot->failed         = false;
+    slot->session_id     = session_id;
+    slot->codec          = inst->codec;
+    slot->fence          = fence;
+    slot->submit_time_ms = now_ms;
+    slot->inst_words     = inst->word_count;
+    slot->inst_checksum  = inst->checksum;
+
+    avd->head = (avd->head + 1u) % APPLE_AVD_RING_DEPTH;
+    avd->in_flight++;
+    avd->frames_submitted++;
+
+    /* Ring CM3 mailbox doorbell with fence tag */
+    avd_mmio_w32(&avd->mmio, APPLE_MEDIA_BANK_AVD_MBOX, AVD_REG_MBOX_TX_MSG0,
+                 (uint32_t)(fence & 0xFFFFFFFFULL));
+    avd_mmio_w32(&avd->mmio, APPLE_MEDIA_BANK_AVD_MBOX, AVD_REG_MBOX_TX_MSG1,
+                 (uint32_t)(fence >> 32u));
+    avd_mmio_w32(&avd->mmio, APPLE_MEDIA_BANK_AVD_MBOX, AVD_REG_MBOX_DOORBELL, 1u);
+
+    *out_fence = fence;
+    return APPLE_MEDIA_OK;
+}
+
+apple_media_status_t apple_avd_handle_irq(apple_avd_engine_t *avd, uint32_t *out_completed)
+{
+    uint32_t mbox_stat;
+    uint32_t flag_stat;
+    uint32_t piodma_stat;
+    uint32_t completed = 0u;
+
+    if (avd == NULL) {
+        return APPLE_MEDIA_ERR_INVALID_ARG;
+    }
+
+    mbox_stat   = avd_mmio_r32(&avd->mmio, APPLE_MEDIA_BANK_AVD_MBOX, AVD_REG_MBOX_IRQ_STAT);
+    flag_stat   = avd_mmio_r32(&avd->mmio, APPLE_MEDIA_BANK_AVD_MBOX, AVD_REG_MBOX_FLAG_STAT);
+    piodma_stat = avd_mmio_r32(&avd->mmio, APPLE_MEDIA_BANK_AVD_PIODMA, AVD_REG_PIODMA_IRQ_STAT);
+
+    if (mbox_stat == 0u && flag_stat == 0u && piodma_stat == 0u) {
+        if (out_completed != NULL) {
+            *out_completed = 0u;
+        }
+        return APPLE_MEDIA_OK;
+    }
+
+    avd->irqs_serviced++;
+
+    if (mbox_stat != 0u) {
+        avd_mmio_w32(&avd->mmio, APPLE_MEDIA_BANK_AVD_MBOX, AVD_REG_MBOX_IRQ_CLEAR, mbox_stat);
+    }
+    if (flag_stat != 0u) {
+        avd_mmio_w32(&avd->mmio, APPLE_MEDIA_BANK_AVD_MBOX, AVD_REG_MBOX_FLAG_CLEAR, flag_stat);
+    }
+    if (piodma_stat != 0u) {
+        avd_mmio_w32(&avd->mmio, APPLE_MEDIA_BANK_AVD_PIODMA, AVD_REG_PIODMA_IRQ_STAT, piodma_stat);
+    }
+
+    if ((flag_stat & AVD_MBOX_FLAG_DECODE_ERR) != 0u || (piodma_stat & AVD_PIODMA_IRQ_ERR) != 0u) {
+        if (avd->in_flight > 0u) {
+            apple_avd_ring_entry_t *e = &avd->ring[avd->tail];
+            e->active    = false;
+            e->failed    = true;
+            e->completed = true;
+            avd->completed_fence = e->fence;
+            avd->tail = (avd->tail + 1u) % APPLE_AVD_RING_DEPTH;
+            avd->in_flight--;
+        }
+        if (out_completed != NULL) {
+            *out_completed = 0u;
+        }
+        return APPLE_MEDIA_ERR_HW_FAULT;
+    }
+
+    if (((flag_stat & AVD_MBOX_FLAG_DECODE_DONE) != 0u ||
+         (mbox_stat & (AVD_MBOX_IRQ_MBOX0 | AVD_MBOX_IRQ_FLAG0)) != 0u) &&
+        avd->in_flight > 0u) {
+        uint64_t rx_lo = (uint64_t)avd_mmio_r32(&avd->mmio, APPLE_MEDIA_BANK_AVD_MBOX, AVD_REG_MBOX_RX_MSG0);
+        uint64_t rx_hi = (uint64_t)avd_mmio_r32(&avd->mmio, APPLE_MEDIA_BANK_AVD_MBOX, AVD_REG_MBOX_RX_MSG1);
+        uint64_t target_fence = rx_lo | (rx_hi << 32u);
+
+        while (avd->in_flight > 0u) {
+            apple_avd_ring_entry_t *e = &avd->ring[avd->tail];
+            if (target_fence != 0ULL && e->fence > target_fence) {
+                break;
+            }
+            e->active    = false;
+            e->completed = true;
+            avd->completed_fence = e->fence;
+            avd->tail = (avd->tail + 1u) % APPLE_AVD_RING_DEPTH;
+            avd->in_flight--;
+            avd->frames_completed++;
+            avd->consec_resets = 0u;
+            completed++;
+            if (target_fence == 0ULL) {
+                break; /* Complete one frame if RX_MSG fence register is unused */
+            }
+        }
+    }
+
+    if (out_completed != NULL) {
+        *out_completed = completed;
+    }
+    return APPLE_MEDIA_OK;
+}
+
+apple_media_status_t apple_avd_check_fence(const apple_avd_engine_t *avd,
+                                           uint64_t fence,
+                                           bool *out_signaled)
+{
+    if (avd == NULL || out_signaled == NULL || fence == 0ULL) {
+        return APPLE_MEDIA_ERR_INVALID_ARG;
+    }
+    *out_signaled = (avd->completed_fence >= fence);
+    return APPLE_MEDIA_OK;
+}
+
+apple_media_status_t apple_avd_watchdog_check(apple_avd_engine_t *avd, uint64_t now_ms)
+{
+    if (avd == NULL) {
+        return APPLE_MEDIA_ERR_INVALID_ARG;
+    }
+    if (avd->in_flight == 0u) {
+        return APPLE_MEDIA_OK;
+    }
+    {
+        const apple_avd_ring_entry_t *oldest = &avd->ring[avd->tail];
+        if (oldest->active && now_ms >= oldest->submit_time_ms &&
+            (now_ms - oldest->submit_time_ms) >= APPLE_AVD_WATCHDOG_TIMEOUT_MS) {
+            return apple_avd_recover(avd);
+        }
+    }
+    return APPLE_MEDIA_OK;
+}
+
+apple_media_status_t apple_avd_recover(apple_avd_engine_t *avd)
+{
+    apple_media_status_t st;
+    if (avd == NULL || avd->soc == NULL) {
+        return APPLE_MEDIA_ERR_INVALID_ARG;
+    }
+
+    avd->state = APPLE_AVD_STATE_RECOVERING;
+    avd->watchdog_resets++;
+    avd->consec_resets++;
+
+    /* Drain all stuck in-flight ring entries as failed so waiting threads unblock */
+    while (avd->in_flight > 0u) {
+        apple_avd_ring_entry_t *e = &avd->ring[avd->tail];
+        e->active    = false;
+        e->failed    = true;
+        e->completed = true;
+        if (e->fence > avd->completed_fence) {
+            avd->completed_fence = e->fence;
+        }
+        avd->tail = (avd->tail + 1u) % APPLE_AVD_RING_DEPTH;
+        avd->in_flight--;
+    }
+
+    /* Hardware soft reset via AVD CTRL + PMGR AVD_SYS reset pulse */
+    avd_mmio_w32(&avd->mmio, APPLE_MEDIA_BANK_AVD_CTRL, AVD_REG_CTRL_RESET, AVD_CTRL_RESET_SOFT);
+    avd_udelay(&avd->mmio, 10u);
+    avd_mmio_w32(&avd->mmio, APPLE_MEDIA_BANK_AVD_CTRL, AVD_REG_CTRL_RESET, 0u);
+    if (avd->soc->avd.pmgr_count > 0u) {
+        (void)apple_media_pmgr_reset_domain(&avd->mmio,
+                                            &avd->soc->avd.pmgr[avd->soc->avd.pmgr_count - 1u]);
+    }
+
+    /* Flush DART-AVD TLBs for all active SIDs */
+    for (uint32_t i = 0u; i < avd->soc->avd.dart.active_sid_count; ++i) {
+        st = apple_media_dart_flush_tlb(&avd->dart, avd->soc->avd.dart.active_sids[i]);
+        if (st != APPLE_MEDIA_OK) {
+            avd->state = APPLE_AVD_STATE_FAULTED;
+            return APPLE_MEDIA_ERR_HW_FAULT;
+        }
+    }
+
+    /* Storm protection (matching AppleAgx TDR guard) */
+    if (avd->consec_resets >= APPLE_AVD_MAX_CONSEC_RESETS) {
+        avd->state = APPLE_AVD_STATE_FAULTED;
+        return APPLE_MEDIA_ERR_HW_FAULT;
+    }
+
+    avd->state = avd->cm3_fw_loaded ? APPLE_AVD_STATE_READY : APPLE_AVD_STATE_POWERED;
+    return APPLE_MEDIA_ERR_TIMEOUT;
+}

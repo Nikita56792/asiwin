@@ -1,8 +1,9 @@
 #!/usr/bin/env bash
 # Unified environment for Native Windows 11 ARM64 on Apple Silicon (M4 Max / M2)
-# Usage: source /Users/nikitasyzdykov/Desktop/w11/tools/env.sh
+# Usage: source tools/env.sh
 
-export W11_ROOT="/Users/nikitasyzdykov/Desktop/w11"
+_ENV_SH_DIR="$(cd "$(dirname "${BASH_SOURCE[0]:-$0}")" && pwd)"
+export W11_ROOT="$(cd "$_ENV_SH_DIR/.." && pwd)"
 export W11_SOURCE="$W11_ROOT/source"
 export W11_VENV="$W11_ROOT/.venv"
 export W11_DEV="/Volumes/w11-dev"

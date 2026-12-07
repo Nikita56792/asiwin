@@ -41,6 +41,7 @@
 
 #include <ctype.h>
 #include <stdarg.h>
+#include <stddef.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -65,6 +66,7 @@ static BOOL   g_opt_no_tone   = FALSE;
 static BOOL   g_opt_no_bl     = FALSE;
 static BOOL   g_opt_hw_media  = FALSE;
 static BOOL   g_opt_hold_ram  = FALSE;
+static BOOL   g_opt_gpu_wddm  = FALSE;
 static const char *g_opt_wav_path  = "X:\\Windows\\Media\\cold_air_15s.wav";
 static uint32_t    g_opt_vol_pct   = 60u;
 static const char *g_opt_wifi_ssid = "DOS-WIFI-FREE";
@@ -367,6 +369,11 @@ static BOOL pnp_matches_target(const char *inst_id, const char *hwid_joined)
         "APC0",
         "APA0",
         "APG0",
+        "APG2",
+        "APM0",
+        "APN0",
+        "AURA",
+        "APPLEANE",
         "VEN_14E4",
         "PNP0C0D",
         "ACPI0013",
@@ -388,7 +395,7 @@ static const char *pnp_expected_winpe_note(const char *inst_id, ULONG dev_proble
     if (str_icontains(inst_id, "APPL8900") && (dev_problem == 28u || dev_problem == 1u)) {
         return "expected_winpe: Apple Neural Engine stub ACPI node (no Windows driver by design)";
     }
-    if (str_icontains(inst_id, "APG08112") && dev_problem == 18u) {
+    if ((str_icontains(inst_id, "APG08112") || str_icontains(inst_id, "APG28112")) && dev_problem == 18u) {
         return "expected_winpe: WinPE BasicDisplay (Display class not auto-installed in WinPE)";
     }
     return NULL;
@@ -974,6 +981,17 @@ static DIAG_RESULT check_03_sensors_hid(void)
  * [4/11] POWER_BL_PD: ApplePower Telemetry, FPWM1 Backlight Pulse & CD3217 PD
  * ========================================================================== */
 
+typedef struct _DIAG_PROC_PWR_INFO {
+    ULONG Number;
+    ULONG MaxMhz;
+    ULONG CurrentMhz;
+    ULONG MhzLimit;
+    ULONG MaxIdleState;
+    ULONG CurrentIdleState;
+} DIAG_PROC_PWR_INFO;
+
+C_ASSERT(sizeof(DIAG_PROC_PWR_INFO) == 24);
+
 static DIAG_RESULT check_04_power_bl_pd(void)
 {
     HANDLE h = INVALID_HANDLE_VALUE;
@@ -1116,6 +1134,104 @@ static DIAG_RESULT check_04_power_bl_pd(void)
         }
     }
 
+    /* 4. Modern Standby (S0ix / DRIPS) Sleep State & Live CPU DVFS Clocks */
+    {
+        APPLE_POWER_SLEEP_STATE slp;
+        memset(&slp, 0, sizeof(slp));
+        bytes_ret = 0;
+        if (DeviceIoControl(h, IOCTL_APPLE_POWER_GET_SLEEP_STATE,
+                            NULL, 0, &slp, sizeof(slp), &bytes_ret, NULL) &&
+            bytes_ret >= sizeof(slp)) {
+            static const char *const kSleepNames[] = {
+                "ACTIVE", "DISPLAY_OFF", "STANDBY_LIGHT", "STANDBY_DRIPS", "WAKING"
+            };
+            const char *sname = (slp.State < 5u) ? kSleepNames[slp.State] : "UNKNOWN";
+            ok_ops++;
+            diag_printf("[POWER] Sleep v%u: State=%u(%s) Level=%u Flags=0x%08X EL2Caps=0x%08X (EL2=%u Fallback=%u)\n",
+                        slp.Version, slp.State, sname, slp.StandbyLevel,
+                        slp.Flags, slp.El2Caps,
+                        (slp.Flags & APPLE_POWER_SLEEP_FLAG_EL2_SUPPORTED) ? 1u : 0u,
+                        (slp.Flags & APPLE_POWER_SLEEP_FLAG_EL2_FALLBACK) ? 1u : 0u);
+            diag_printf("[POWER] Sleep Stats: DRIPS=%u Light=%u LidClose=%u LidOpen=%u LastWake=0x%X AvgMw(Stby=%u Act=%u) EL2ResUs=%llu\n",
+                        slp.DripsEnterCount, slp.LightStandbyCount,
+                        slp.LidCloseCount, slp.LidOpenCount,
+                        slp.LastWakeReason, slp.StandbyAvgMw, slp.ActiveAvgMw,
+                        (unsigned long long)slp.TotalEl2ResidencyUs);
+        } else {
+            DWORD err = GetLastError();
+            if (err == ERROR_INVALID_FUNCTION || err == ERROR_NOT_SUPPORTED) {
+                diag_printf("[POWER] Sleep IOCTL 0x805 not exposed by current ApplePower build (<=1.0.0.13)\n");
+            } else {
+                diag_printf("[POWER] IOCTL_APPLE_POWER_GET_SLEEP_STATE returned err=%lu\n", (unsigned long)err);
+            }
+        }
+    }
+
+    /* 5. Dynamic powrprof.dll: Windows Modern Standby (AoAc) & live CPU DVFS MHz */
+    {
+        typedef LONG (WINAPI *PFN_CallNtPowerInformation)(
+            ULONG InformationLevel,
+            PVOID InputBuffer,
+            ULONG InputBufferLength,
+            PVOID OutputBuffer,
+            ULONG OutputBufferLength
+        );
+        HMODULE hpowr = LoadLibraryW(L"powrprof.dll");
+        if (hpowr) {
+            PFN_CallNtPowerInformation pCallNtPwr =
+                (PFN_CallNtPowerInformation)GetProcAddress(hpowr, "CallNtPowerInformation");
+            if (pCallNtPwr) {
+                SYSTEM_POWER_CAPABILITIES spc;
+                SYSTEM_INFO sysi;
+                DIAG_PROC_PWR_INFO pinfo[64];
+                DWORD ncpu;
+
+                memset(&spc, 0, sizeof(spc));
+                if (pCallNtPwr(4u /* SystemPowerCapabilities */, NULL, 0, &spc, (ULONG)sizeof(spc)) == 0) {
+                    /* Byte 20 = AoAc (Modern Standby S0ix), Byte 23 = AoAcConnectivitySupported (MSVC + MinGW safe) */
+                    const uint8_t *spc_raw = (const uint8_t *)&spc;
+                    unsigned aoac = (spc_raw[20] != 0u) ? 1u : 0u;
+                    unsigned aoac_conn = (spc_raw[23] != 0u) ? 1u : 0u;
+                    diag_printf("[POWER] OS Sleep Caps: ModernStandby(AoAc)=%s(conn=%u) S1=%u S2=%u S3=%u S4=%u HiberFile=%u\n",
+                                aoac ? "YES(S0ix)" : "NO",
+                                aoac_conn,
+                                spc.SystemS1 ? 1u : 0u,
+                                spc.SystemS2 ? 1u : 0u,
+                                spc.SystemS3 ? 1u : 0u,
+                                spc.SystemS4 ? 1u : 0u,
+                                spc.HiberFilePresent ? 1u : 0u);
+                }
+
+                GetSystemInfo(&sysi);
+                ncpu = sysi.dwNumberOfProcessors;
+                if (ncpu == 0u) ncpu = 1u;
+                if (ncpu > 64u) ncpu = 64u;
+                memset(pinfo, 0, sizeof(pinfo));
+                if (pCallNtPwr(11u /* ProcessorInformation */, NULL, 0,
+                               pinfo, (ULONG)(ncpu * sizeof(DIAG_PROC_PWR_INFO))) == 0) {
+                    ULONG min_cur = 0xFFFFFFFFu, max_cur = 0u, max_cap = 0u;
+                    DWORD ci;
+                    for (ci = 0u; ci < ncpu; ++ci) {
+                        if (pinfo[ci].CurrentMhz < min_cur) min_cur = pinfo[ci].CurrentMhz;
+                        if (pinfo[ci].CurrentMhz > max_cur) max_cur = pinfo[ci].CurrentMhz;
+                        if (pinfo[ci].MaxMhz > max_cap)     max_cap = pinfo[ci].MaxMhz;
+                    }
+                    diag_printf("[POWER] CPU DVFS Live (%lu CPUs): CurMhz=[%lu..%lu] MaxMhz=%lu (CPU0=%lu/%lu MHz, CPU%lu=%lu/%lu MHz)\n",
+                                (unsigned long)ncpu,
+                                (unsigned long)(min_cur == 0xFFFFFFFFu ? 0u : min_cur),
+                                (unsigned long)max_cur,
+                                (unsigned long)max_cap,
+                                (unsigned long)pinfo[0].CurrentMhz,
+                                (unsigned long)pinfo[0].MaxMhz,
+                                (unsigned long)(ncpu - 1u),
+                                (unsigned long)pinfo[ncpu - 1u].CurrentMhz,
+                                (unsigned long)pinfo[ncpu - 1u].MaxMhz);
+                }
+            }
+            FreeLibrary(hpowr);
+        }
+    }
+
     CloseHandle(h);
     if (ok_ops == 0) {
         return DIAG_FAIL;
@@ -1124,16 +1240,457 @@ static DIAG_RESULT check_04_power_bl_pd(void)
 }
 
 /* ==========================================================================
- * [5/11] DISPLAY_AGX: Retina Display Adapter, Resolution & 32-bpp Mode
+ * [5/11] DISPLAY_AGX: Retina Display, WDDM 3D (APG28112 vs APG08112),
+ *                     DXGI / D3D11 & Khronos Vulkan ICD Verification
  * ========================================================================== */
+
+#define DIAG_DXGI_ADAPTER_FLAG_SOFTWARE  2u
+#define DIAG_DXGI_ERROR_NOT_FOUND        ((HRESULT)0x887A0002L)
+#define DIAG_D3D_DRIVER_TYPE_HARDWARE    1u
+#define DIAG_D3D_DRIVER_TYPE_WARP        5u
+#define DIAG_D3D11_SDK_VERSION           7u
+
+typedef struct _DIAG_DXGI_ADAPTER_DESC1 {
+    WCHAR  Description[128];
+    UINT   VendorId;
+    UINT   DeviceId;
+    UINT   SubSysId;
+    UINT   Revision;
+    SIZE_T DedicatedVideoMemory;
+    SIZE_T DedicatedSystemMemory;
+    SIZE_T SharedSystemMemory;
+    LUID   AdapterLuid;
+    UINT   Flags;
+} DIAG_DXGI_ADAPTER_DESC1;
+
+typedef struct _DIAG_COM_IUNKNOWN DIAG_COM_IUNKNOWN;
+typedef struct _DIAG_COM_IUNKNOWN_VTBL {
+    HRESULT (WINAPI *QueryInterface)(DIAG_COM_IUNKNOWN *This, const GUID *riid, void **ppv);
+    ULONG   (WINAPI *AddRef)(DIAG_COM_IUNKNOWN *This);
+    ULONG   (WINAPI *Release)(DIAG_COM_IUNKNOWN *This);
+} DIAG_COM_IUNKNOWN_VTBL;
+
+struct _DIAG_COM_IUNKNOWN {
+    const DIAG_COM_IUNKNOWN_VTBL *lpVtbl;
+};
+
+typedef struct _DIAG_DXGI_ADAPTER1 DIAG_DXGI_ADAPTER1;
+typedef struct _DIAG_DXGI_ADAPTER1_VTBL {
+    HRESULT (WINAPI *QueryInterface)(DIAG_DXGI_ADAPTER1 *This, const GUID *riid, void **ppv);
+    ULONG   (WINAPI *AddRef)(DIAG_DXGI_ADAPTER1 *This);
+    ULONG   (WINAPI *Release)(DIAG_DXGI_ADAPTER1 *This);
+    void   *SetPrivateData;
+    void   *SetPrivateDataInterface;
+    void   *GetPrivateData;
+    void   *GetParent;
+    void   *EnumOutputs;
+    void   *GetDesc;
+    void   *CheckInterfaceSupport;
+    HRESULT (WINAPI *GetDesc1)(DIAG_DXGI_ADAPTER1 *This, DIAG_DXGI_ADAPTER_DESC1 *pDesc);
+} DIAG_DXGI_ADAPTER1_VTBL;
+
+struct _DIAG_DXGI_ADAPTER1 {
+    const DIAG_DXGI_ADAPTER1_VTBL *lpVtbl;
+};
+
+typedef struct _DIAG_DXGI_FACTORY1 DIAG_DXGI_FACTORY1;
+typedef struct _DIAG_DXGI_FACTORY1_VTBL {
+    HRESULT (WINAPI *QueryInterface)(DIAG_DXGI_FACTORY1 *This, const GUID *riid, void **ppv);
+    ULONG   (WINAPI *AddRef)(DIAG_DXGI_FACTORY1 *This);
+    ULONG   (WINAPI *Release)(DIAG_DXGI_FACTORY1 *This);
+    void   *SetPrivateData;
+    void   *SetPrivateDataInterface;
+    void   *GetPrivateData;
+    void   *GetParent;
+    void   *EnumAdapters;
+    void   *MakeWindowAssociation;
+    void   *GetWindowAssociation;
+    void   *CreateSwapChain;
+    void   *CreateSoftwareAdapter;
+    HRESULT (WINAPI *EnumAdapters1)(DIAG_DXGI_FACTORY1 *This, UINT Adapter, DIAG_DXGI_ADAPTER1 **ppAdapter);
+    BOOL    (WINAPI *IsCurrent)(DIAG_DXGI_FACTORY1 *This);
+} DIAG_DXGI_FACTORY1_VTBL;
+
+struct _DIAG_DXGI_FACTORY1 {
+    const DIAG_DXGI_FACTORY1_VTBL *lpVtbl;
+};
+
+C_ASSERT(sizeof(DIAG_DXGI_ADAPTER1_VTBL) == 11u * sizeof(void *));
+C_ASSERT(sizeof(DIAG_DXGI_FACTORY1_VTBL) == 14u * sizeof(void *));
+
+typedef struct _DIAG_GPU_PROBE_SUMMARY {
+    uint32_t display_pnp_ok;
+    BOOL     has_apg2_wddm;
+    BOOL     has_apg0_kmdod;
+    uint32_t dxgi_hw_adapters;
+    uint32_t dxgi_sw_adapters;
+    BOOL     d3d11_hw_ok;
+    BOOL     d3d11_warp_ok;
+    UINT     d3d11_hw_fl;
+    UINT     d3d11_warp_fl;
+    BOOL     vk_asahi_d3dkmt_reg;
+    BOOL     vk_asahi_d3dkmt_file;
+    BOOL     vk_apple_agx_reg;
+    uint32_t vk_enabled_count;
+} DIAG_GPU_PROBE_SUMMARY;
+
+static const char *d3d_feature_level_name(UINT fl)
+{
+    switch (fl) {
+        case 0xC200u: return "12_2";
+        case 0xC100u: return "12_1";
+        case 0xC000u: return "12_0";
+        case 0xB100u: return "11_1";
+        case 0xB000u: return "11_0";
+        case 0xA100u: return "10_1";
+        case 0xA000u: return "10_0";
+        case 0x9300u: return "9_3";
+        case 0x9200u: return "9_2";
+        case 0x9100u: return "9_1";
+        default:      return "unknown";
+    }
+}
+
+static void diag_com_release(void *iface)
+{
+    if (!iface) {
+        return;
+    }
+    {
+        DIAG_COM_IUNKNOWN *unk = (DIAG_COM_IUNKNOWN *)iface;
+        if (unk->lpVtbl && unk->lpVtbl->Release) {
+            (void)unk->lpVtbl->Release(unk);
+        }
+    }
+}
+
+static void diag_probe_dxgi_and_d3d11(const char *tag, DIAG_GPU_PROBE_SUMMARY *out_sum)
+{
+    typedef HRESULT (WINAPI *PFN_CreateDXGIFactory1)(const GUID *riid, void **ppFactory);
+    typedef HRESULT (WINAPI *PFN_D3D11CreateDevice)(
+        void *pAdapter,
+        UINT DriverType,
+        HMODULE Software,
+        UINT Flags,
+        const UINT *pFeatureLevels,
+        UINT FeatureLevels,
+        UINT SDKVersion,
+        void **ppDevice,
+        UINT *pFeatureLevel,
+        void **ppImmediateContext
+    );
+    static const GUID kIidDxgiFactory1 = {
+        0x770AAE78u, 0xF26Fu, 0x4DBAu,
+        { 0xA8u, 0x29u, 0x25u, 0x3Cu, 0x83u, 0xD1u, 0xB3u, 0x87u }
+    };
+    static const UINT kLevels[] = {
+        0xC100u, 0xC000u, 0xB100u, 0xB000u, 0xA100u, 0xA000u, 0x9300u
+    };
+    HMODULE hdxgi;
+    HMODULE hd3d11;
+
+    hdxgi = LoadLibraryW(L"dxgi.dll");
+    if (hdxgi) {
+        PFN_CreateDXGIFactory1 pCreate =
+            (PFN_CreateDXGIFactory1)GetProcAddress(hdxgi, "CreateDXGIFactory1");
+        if (pCreate) {
+            DIAG_DXGI_FACTORY1 *fac = NULL;
+            HRESULT hr = pCreate(&kIidDxgiFactory1, (void **)&fac);
+            if (SUCCEEDED(hr) && fac != NULL) {
+                UINT idx;
+                for (idx = 0u; idx < 16u; ++idx) {
+                    DIAG_DXGI_ADAPTER1 *adp = NULL;
+                    HRESULT ehr = fac->lpVtbl->EnumAdapters1(fac, idx, &adp);
+                    if (ehr == DIAG_DXGI_ERROR_NOT_FOUND || FAILED(ehr) || adp == NULL) {
+                        break;
+                    }
+                    {
+                        DIAG_DXGI_ADAPTER_DESC1 desc;
+                        memset(&desc, 0, sizeof(desc));
+                        if (SUCCEEDED(adp->lpVtbl->GetDesc1(adp, &desc))) {
+                            char desc_u[256];
+                            BOOL is_sw = ((desc.Flags & DIAG_DXGI_ADAPTER_FLAG_SOFTWARE) != 0u) ||
+                                         (desc.VendorId == 0x1414u && desc.DeviceId == 0x008Cu);
+                            uint64_t ded_mb = (uint64_t)desc.DedicatedVideoMemory / (1024ULL * 1024ULL);
+                            uint64_t shr_mb = (uint64_t)desc.SharedSystemMemory / (1024ULL * 1024ULL);
+                            wide_to_utf8(desc.Description, desc_u, sizeof(desc_u));
+                            if (is_sw) {
+                                if (out_sum) out_sum->dxgi_sw_adapters++;
+                            } else {
+                                if (out_sum) out_sum->dxgi_hw_adapters++;
+                            }
+                            diag_printf("[%s] DXGI[%u]: \"%s\" | VEN=%04X DEV=%04X | Type=%s | DedVRAM=%llu MiB Shared=%llu MiB Flags=0x%X\n",
+                                        tag, idx, desc_u[0] ? desc_u : "-",
+                                        desc.VendorId, desc.DeviceId,
+                                        is_sw ? "SOFTWARE/WARP" : "HARDWARE",
+                                        (unsigned long long)ded_mb,
+                                        (unsigned long long)shr_mb,
+                                        desc.Flags);
+                        }
+                    }
+                    adp->lpVtbl->Release(adp);
+                }
+                fac->lpVtbl->Release(fac);
+            } else {
+                diag_printf("[%s] DXGI: CreateDXGIFactory1 failed (hr=0x%08lX)\n",
+                            tag, (unsigned long)hr);
+            }
+        }
+        FreeLibrary(hdxgi);
+    } else {
+        diag_printf("[%s] DXGI: dxgi.dll absent (expected in minimal WinPE)\n", tag);
+    }
+
+    hd3d11 = LoadLibraryW(L"d3d11.dll");
+    if (hd3d11) {
+        PFN_D3D11CreateDevice pD3d =
+            (PFN_D3D11CreateDevice)GetProcAddress(hd3d11, "D3D11CreateDevice");
+        if (pD3d) {
+            void *dev = NULL;
+            void *ctx = NULL;
+            UINT fl = 0u;
+            HRESULT hr_hw = pD3d(NULL, DIAG_D3D_DRIVER_TYPE_HARDWARE, NULL, 0u,
+                                 kLevels, (UINT)(sizeof(kLevels) / sizeof(kLevels[0])),
+                                 DIAG_D3D11_SDK_VERSION, &dev, &fl, &ctx);
+            if (SUCCEEDED(hr_hw) && dev != NULL) {
+                if (out_sum) {
+                    out_sum->d3d11_hw_ok = TRUE;
+                    out_sum->d3d11_hw_fl = fl;
+                }
+                diag_printf("[%s] D3D11 HARDWARE: OK (FeatureLevel=0x%04X / %s)\n",
+                            tag, fl, d3d_feature_level_name(fl));
+                diag_com_release(ctx);
+                diag_com_release(dev);
+            } else {
+                diag_printf("[%s] D3D11 HARDWARE: hr=0x%08lX (normal in Session 0 or KMDOD-only mode)\n",
+                            tag, (unsigned long)hr_hw);
+            }
+
+            dev = NULL;
+            ctx = NULL;
+            fl = 0u;
+            {
+                HRESULT hr_warp = pD3d(NULL, DIAG_D3D_DRIVER_TYPE_WARP, NULL, 0u,
+                                       kLevels, (UINT)(sizeof(kLevels) / sizeof(kLevels[0])),
+                                       DIAG_D3D11_SDK_VERSION, &dev, &fl, &ctx);
+                if (SUCCEEDED(hr_warp) && dev != NULL) {
+                    if (out_sum) {
+                        out_sum->d3d11_warp_ok = TRUE;
+                        out_sum->d3d11_warp_fl = fl;
+                    }
+                    diag_printf("[%s] D3D11 WARP: OK (FeatureLevel=0x%04X / %s)\n",
+                                tag, fl, d3d_feature_level_name(fl));
+                    diag_com_release(ctx);
+                    diag_com_release(dev);
+                } else {
+                    diag_printf("[%s] D3D11 WARP: hr=0x%08lX\n", tag, (unsigned long)hr_warp);
+                }
+            }
+        }
+        FreeLibrary(hd3d11);
+    } else {
+        diag_printf("[%s] D3D11: d3d11.dll absent (expected in minimal WinPE)\n", tag);
+    }
+}
+
+static void diag_probe_vulkan_icds(const char *tag, DIAG_GPU_PROBE_SUMMARY *out_sum)
+{
+    HKEY hk = NULL;
+    LONG rc = RegOpenKeyExW(HKEY_LOCAL_MACHINE,
+                            L"SOFTWARE\\Khronos\\Vulkan\\Drivers",
+                            0, KEY_READ, &hk);
+    if (rc != ERROR_SUCCESS || hk == NULL) {
+        diag_printf("[%s] Vulkan ICD Registry: HKLM\\SOFTWARE\\Khronos\\Vulkan\\Drivers absent (rc=%ld)\n",
+                    tag, (long)rc);
+        return;
+    }
+
+    {
+        DWORD idx;
+        uint32_t total = 0u;
+        for (idx = 0u; idx < 64u; ++idx) {
+            wchar_t name_w[512];
+            DWORD name_len = (DWORD)(sizeof(name_w) / sizeof(name_w[0]));
+            DWORD vtype = 0u;
+            DWORD vdata = 0u;
+            DWORD vdata_sz = sizeof(vdata);
+            LONG er = RegEnumValueW(hk, idx, name_w, &name_len, NULL,
+                                    &vtype, (LPBYTE)&vdata, &vdata_sz);
+            if (er == ERROR_NO_MORE_ITEMS) {
+                break;
+            }
+            if (er != ERROR_SUCCESS) {
+                continue;
+            }
+            {
+                char path_u[512];
+                BOOL enabled = (vtype == REG_DWORD && vdata == 0u);
+                DWORD attrs = GetFileAttributesW(name_w);
+                BOOL exists = (attrs != INVALID_FILE_ATTRIBUTES &&
+                               (attrs & FILE_ATTRIBUTE_DIRECTORY) == 0u);
+                wide_to_utf8(name_w, path_u, sizeof(path_u));
+                total++;
+                if (enabled && out_sum) {
+                    out_sum->vk_enabled_count++;
+                }
+                if (str_icontains(path_u, "asahi_d3dkmt_icd.json")) {
+                    if (out_sum) {
+                        out_sum->vk_asahi_d3dkmt_reg = enabled;
+                        out_sum->vk_asahi_d3dkmt_file = exists;
+                    }
+                }
+                if (str_icontains(path_u, "apple_agx_icd.json")) {
+                    if (out_sum) {
+                        out_sum->vk_apple_agx_reg = enabled;
+                    }
+                }
+                diag_printf("[%s] Vulkan ICD[%u]: %s | Enabled=%s(val=%lu) File=%s\n",
+                            tag, total - 1u, path_u,
+                            enabled ? "YES" : "NO",
+                            (unsigned long)vdata,
+                            exists ? "EXISTS" : "MISSING");
+            }
+        }
+        if (total == 0u) {
+            diag_printf("[%s] Vulkan ICD Registry: key present but 0 ICDs registered\n", tag);
+        }
+    }
+    RegCloseKey(hk);
+}
+
+static void diag_probe_display_pnp(const char *tag,
+                                   uint32_t *io_active_displays,
+                                   BOOL *io_valid_mode,
+                                   DIAG_GPU_PROBE_SUMMARY *out_sum)
+{
+    static const GUID kDisplayClassGuid =
+        { 0x4D36E968u, 0xE325u, 0x11CEu, { 0xBFu, 0xC1u, 0x08u, 0x00u, 0x2Bu, 0xE1u, 0x03u, 0x18u } };
+    HDEVINFO hd = SetupDiGetClassDevsW(&kDisplayClassGuid, NULL, NULL, DIGCF_PRESENT);
+    if (hd == INVALID_HANDLE_VALUE) {
+        return;
+    }
+
+    {
+        SP_DEVINFO_DATA did;
+        DWORD di;
+        memset(&did, 0, sizeof(did));
+        did.cbSize = sizeof(did);
+        for (di = 0u; SetupDiEnumDeviceInfo(hd, di, &did); ++di) {
+            ULONG st = 0u, prob = 0u;
+            wchar_t inst_w[256], desc_w[256], svc_w[128];
+            char inst_u[256], desc_u[256], svc_u[128], ver_u[128];
+            const char *mode_tag = "OTHER";
+            HKEY hdrv;
+            DWORD w = 0u, h = 0u, pres = 0u, comm = 0u, fail_ddi = 0u, fail_st = 0u;
+            BOOL has_kmdod_reg = FALSE;
+
+            if (CM_Get_DevNode_Status(&st, &prob, did.DevInst, 0) != CR_SUCCESS) {
+                continue;
+            }
+            if (CM_Get_Device_IDW(did.DevInst, inst_w, 256, 0) != CR_SUCCESS) {
+                continue;
+            }
+            desc_w[0] = L'\0';
+            svc_w[0]  = L'\0';
+            (void)SetupDiGetDeviceRegistryPropertyW(hd, &did, SPDRP_DEVICEDESC, NULL,
+                                                    (PBYTE)desc_w, sizeof(desc_w) - sizeof(wchar_t), NULL);
+            (void)SetupDiGetDeviceRegistryPropertyW(hd, &did, SPDRP_SERVICE, NULL,
+                                                    (PBYTE)svc_w, sizeof(svc_w) - sizeof(wchar_t), NULL);
+            wide_to_utf8(inst_w, inst_u, sizeof(inst_u));
+            wide_to_utf8(desc_w, desc_u, sizeof(desc_u));
+            wide_to_utf8(svc_w, svc_u, sizeof(svc_u));
+
+            strcpy(ver_u, "n/a");
+            hdrv = SetupDiOpenDevRegKey(hd, &did, DICS_FLAG_GLOBAL, 0, DIREG_DRV, KEY_READ);
+            if (hdrv != INVALID_HANDLE_VALUE) {
+                wchar_t ver_w[128];
+                DWORD vb = sizeof(ver_w) - sizeof(wchar_t);
+                DWORD vt = 0u;
+                memset(ver_w, 0, sizeof(ver_w));
+                if (RegQueryValueExW(hdrv, L"DriverVersion", NULL, &vt, (LPBYTE)ver_w, &vb) == ERROR_SUCCESS &&
+                    vt == REG_SZ) {
+                    wide_to_utf8(ver_w, ver_u, sizeof(ver_u));
+                }
+                RegCloseKey(hdrv);
+            }
+
+            if (str_icontains(inst_u, "APG28112") || str_icontains(svc_u, "AppleAgxWddm")) {
+                mode_tag = "WDDM-3D(AppleAgxWddm/APG28112)";
+                if (prob == 0u && out_sum) {
+                    out_sum->has_apg2_wddm = TRUE;
+                }
+            } else if (str_icontains(inst_u, "APG08112") || str_icontains(svc_u, "AppleAgx")) {
+                mode_tag = "KMDOD(AppleAgx/APG08112)";
+                if (prob == 0u && out_sum) {
+                    out_sum->has_apg0_kmdod = TRUE;
+                }
+            } else if (str_icontains(svc_u, "BasicDisplay")) {
+                mode_tag = "BASIC_DISPLAY";
+            }
+
+            {
+                wchar_t reg_path[384];
+                HKEY hk = NULL;
+                _snwprintf(reg_path, 384, L"SYSTEM\\CurrentControlSet\\Enum\\%ls\\Device Parameters", inst_w);
+                reg_path[383] = L'\0';
+                if (RegOpenKeyExW(HKEY_LOCAL_MACHINE, reg_path, 0, KEY_READ, &hk) == ERROR_SUCCESS) {
+                    DWORD sz = sizeof(DWORD);
+                    if (RegQueryValueExW(hk, L"AgxPostDispW", NULL, NULL, (LPBYTE)&w, &sz) == ERROR_SUCCESS) {
+                        has_kmdod_reg = TRUE;
+                    }
+                    sz = sizeof(DWORD); (void)RegQueryValueExW(hk, L"AgxPostDispH", NULL, NULL, (LPBYTE)&h, &sz);
+                    sz = sizeof(DWORD); (void)RegQueryValueExW(hk, L"AgxPresentCount", NULL, NULL, (LPBYTE)&pres, &sz);
+                    sz = sizeof(DWORD); (void)RegQueryValueExW(hk, L"AgxCommitCount", NULL, NULL, (LPBYTE)&comm, &sz);
+                    sz = sizeof(DWORD); (void)RegQueryValueExW(hk, L"AgxFailDdi", NULL, NULL, (LPBYTE)&fail_ddi, &sz);
+                    sz = sizeof(DWORD); (void)RegQueryValueExW(hk, L"AgxFailStatus", NULL, NULL, (LPBYTE)&fail_st, &sz);
+                    RegCloseKey(hk);
+                }
+            }
+
+            if (prob == 0u) {
+                if (out_sum) {
+                    out_sum->display_pnp_ok++;
+                }
+                if (io_active_displays && *io_active_displays == 0u) {
+                    (*io_active_displays)++;
+                }
+                if (io_valid_mode) {
+                    if (has_kmdod_reg && w >= 1024u && h >= 768u && fail_ddi == 0u) {
+                        *io_valid_mode = TRUE;
+                    } else if (str_icontains(inst_u, "APG28112") || str_icontains(svc_u, "AppleAgxWddm")) {
+                        *io_valid_mode = TRUE;
+                    }
+                }
+            }
+
+            if (has_kmdod_reg) {
+                diag_printf("[%s] Display-PnP [%s]: Desc=\"%s\" ID=\"%s\" Svc=%s Ver=%s Problem=%lu(%s) | Mode=%lux%lu Commits=%lu Presents=%lu FailDdi=%lu(0x%08lX)\n",
+                            tag, mode_tag, desc_u[0] ? desc_u : "-", inst_u,
+                            svc_u[0] ? svc_u : "-", ver_u,
+                            (unsigned long)prob, cm_problem_name(prob),
+                            (unsigned long)w, (unsigned long)h,
+                            (unsigned long)comm, (unsigned long)pres,
+                            (unsigned long)fail_ddi, (unsigned long)fail_st);
+            } else {
+                diag_printf("[%s] Display-PnP [%s]: Desc=\"%s\" ID=\"%s\" Svc=%s Ver=%s Problem=%lu(%s)\n",
+                            tag, mode_tag, desc_u[0] ? desc_u : "-", inst_u,
+                            svc_u[0] ? svc_u : "-", ver_u,
+                            (unsigned long)prob, cm_problem_name(prob));
+            }
+        }
+    }
+    SetupDiDestroyDeviceInfoList(hd);
+}
 
 static DIAG_RESULT check_05_display_agx(void)
 {
     DWORD dev_num;
     uint32_t active_displays = 0;
     BOOL valid_32bpp = FALSE;
+    DIAG_GPU_PROBE_SUMMARY gpu_sum;
 
-    diag_printf("\n=== [5/11] DISPLAY_AGX: Display Adapter & Retina Mode Verification ===\n");
+    memset(&gpu_sum, 0, sizeof(gpu_sum));
+    diag_printf("\n=== [5/11] DISPLAY_AGX: Display Adapter (APG08112/APG28112), DXGI & Vulkan ICD ===\n");
 
     for (dev_num = 0; dev_num < 16u; ++dev_num) {
         DISPLAY_DEVICEW dd;
@@ -1177,60 +1734,20 @@ static DIAG_RESULT check_05_display_agx(void)
         }
     }
 
-    /* Session-0 fallback (e.g. AsiWinAgent VLink service): User32 EnumDisplayDevicesW
-     * returns 0 in non-interactive Session 0 on Full Windows 11. Query Display class
-     * PnP devnodes + AppleAgx Device Parameters telemetry directly. */
-    if (active_displays == 0) {
-        static const GUID kDisplayClassGuid =
-            { 0x4D36E968u, 0xE325u, 0x11CEu, { 0xBFu, 0xC1u, 0x08u, 0x00u, 0x2Bu, 0xE1u, 0x03u, 0x18u } };
-        HDEVINFO hd = SetupDiGetClassDevsW(&kDisplayClassGuid, NULL, NULL, DIGCF_PRESENT);
-        if (hd != INVALID_HANDLE_VALUE) {
-            SP_DEVINFO_DATA did;
-            memset(&did, 0, sizeof(did));
-            did.cbSize = sizeof(did);
-            for (DWORD di = 0; SetupDiEnumDeviceInfo(hd, di, &did); ++di) {
-                ULONG st = 0, prob = 0;
-                wchar_t inst_w[256], desc_w[256];
-                if (CM_Get_DevNode_Status(&st, &prob, did.DevInst, 0) != CR_SUCCESS || prob != 0) {
-                    continue;
-                }
-                if (CM_Get_Device_IDW(did.DevInst, inst_w, 256, 0) != CR_SUCCESS) {
-                    continue;
-                }
-                desc_w[0] = L'\0';
-                (void)SetupDiGetDeviceRegistryPropertyW(hd, &did, SPDRP_DEVICEDESC, NULL,
-                                                        (PBYTE)desc_w, sizeof(desc_w), NULL);
-                wchar_t reg_path[384];
-                _snwprintf(reg_path, 384, L"SYSTEM\\CurrentControlSet\\Enum\\%ls\\Device Parameters", inst_w);
-                reg_path[383] = L'\0';
-                HKEY hk = NULL;
-                DWORD w = 0, h = 0, pres = 0, comm = 0, fail_ddi = 0, fail_st = 0;
-                DWORD sz = sizeof(DWORD);
-                if (RegOpenKeyExW(HKEY_LOCAL_MACHINE, reg_path, 0, KEY_READ, &hk) == ERROR_SUCCESS) {
-                    sz = sizeof(DWORD); (void)RegQueryValueExW(hk, L"AgxPostDispW", NULL, NULL, (LPBYTE)&w, &sz);
-                    sz = sizeof(DWORD); (void)RegQueryValueExW(hk, L"AgxPostDispH", NULL, NULL, (LPBYTE)&h, &sz);
-                    sz = sizeof(DWORD); (void)RegQueryValueExW(hk, L"AgxPresentCount", NULL, NULL, (LPBYTE)&pres, &sz);
-                    sz = sizeof(DWORD); (void)RegQueryValueExW(hk, L"AgxCommitCount", NULL, NULL, (LPBYTE)&comm, &sz);
-                    sz = sizeof(DWORD); (void)RegQueryValueExW(hk, L"AgxFailDdi", NULL, NULL, (LPBYTE)&fail_ddi, &sz);
-                    sz = sizeof(DWORD); (void)RegQueryValueExW(hk, L"AgxFailStatus", NULL, NULL, (LPBYTE)&fail_st, &sz);
-                    RegCloseKey(hk);
-                }
-                char inst_u[256], desc_u[256];
-                wide_to_utf8(inst_w, inst_u, sizeof(inst_u));
-                wide_to_utf8(desc_w, desc_u, sizeof(desc_u));
-                active_displays++;
-                if (w >= 1024u && h >= 768u && fail_ddi == 0u) {
-                    valid_32bpp = TRUE;
-                }
-                diag_printf("[DISPLAY] Session0-PnP: Adapter=\"%s\" ID=\"%s\" Problem=0 | Mode=%lux%lu Commits=%lu Presents=%lu FailDdi=%lu(0x%08lX)\n",
-                            desc_u[0] ? desc_u : "-", inst_u,
-                            (unsigned long)w, (unsigned long)h,
-                            (unsigned long)comm, (unsigned long)pres,
-                            (unsigned long)fail_ddi, (unsigned long)fail_st);
-            }
-            SetupDiDestroyDeviceInfoList(hd);
-        }
-    }
+    /* Always inspect Display class PnP (distinguishes APG28112 AppleAgxWddm vs
+     * APG08112 AppleAgx KMDOD and also provides Session-0 coverage under VLink). */
+    diag_probe_display_pnp("DISPLAY", &active_displays, &valid_32bpp, &gpu_sum);
+    diag_probe_dxgi_and_d3d11("DISPLAY", &gpu_sum);
+    diag_probe_vulkan_icds("DISPLAY", &gpu_sum);
+
+    diag_printf("[DISPLAY] Summary: stack=%s dxgi_hw=%u dxgi_sw=%u d3d11_hw=%s vk_asahi_d3dkmt=%s(file=%s) vk_enabled=%u\n",
+                gpu_sum.has_apg2_wddm ? "WDDM-3D(APG28112)" :
+                (gpu_sum.has_apg0_kmdod ? "KMDOD(APG08112)" : "BASIC/OTHER"),
+                gpu_sum.dxgi_hw_adapters, gpu_sum.dxgi_sw_adapters,
+                gpu_sum.d3d11_hw_ok ? d3d_feature_level_name(gpu_sum.d3d11_hw_fl) : "no/session0",
+                gpu_sum.vk_asahi_d3dkmt_reg ? "REG" : "ABSENT",
+                gpu_sum.vk_asahi_d3dkmt_file ? "OK" : "MISSING",
+                gpu_sum.vk_enabled_count);
 
     if (active_displays == 0) {
         diag_printf("[DISPLAY] No active display adapters reported\n");
@@ -2917,9 +3434,322 @@ static int run_hw_media_test_mode(void)
     return (fail_cnt == 0u) ? 0 : 1;
 }
 
+/* ==========================================================================
+ * Standalone --gpu-wddm Mode: WDDM 3D, Vulkan ICD, AppleMedia, AppleAne,
+ *                             Modern Standby (powercfg /a) & Live CPU Clock
+ * ========================================================================== */
+
+static void diag_run_powercfg_a(void)
+{
+    SECURITY_ATTRIBUTES sa;
+    HANDLE h_read = NULL, h_write = NULL;
+    STARTUPINFOW si;
+    PROCESS_INFORMATION pi;
+    wchar_t cmd[] = L"powercfg.exe /a";
+    char buf[4096];
+    size_t total = 0u;
+    DWORD avail = 0u;
+
+    memset(&sa, 0, sizeof(sa));
+    sa.nLength = sizeof(sa);
+    sa.bInheritHandle = TRUE;
+    if (!CreatePipe(&h_read, &h_write, &sa, 0)) {
+        return;
+    }
+    SetHandleInformation(h_read, HANDLE_FLAG_INHERIT, 0);
+
+    memset(&si, 0, sizeof(si));
+    memset(&pi, 0, sizeof(pi));
+    si.cb = sizeof(si);
+    si.dwFlags = STARTF_USESTDHANDLES | STARTF_USESHOWWINDOW;
+    si.wShowWindow = SW_HIDE;
+    si.hStdOutput = h_write;
+    si.hStdError  = h_write;
+
+    if (!CreateProcessW(NULL, cmd, NULL, NULL, TRUE, CREATE_NO_WINDOW, NULL, NULL, &si, &pi)) {
+        diag_printf("[WDDM-SLEEP] powercfg.exe /a unavailable (err=%lu; expected in WinPE)\n",
+                    (unsigned long)GetLastError());
+        CloseHandle(h_read);
+        CloseHandle(h_write);
+        return;
+    }
+    CloseHandle(h_write);
+    h_write = NULL;
+
+    (void)WaitForSingleObject(pi.hProcess, 3000u);
+    while (total + 1u < sizeof(buf) && PeekNamedPipe(h_read, NULL, 0, NULL, &avail, NULL) && avail > 0u) {
+        DWORD got = 0u;
+        DWORD want = (DWORD)(sizeof(buf) - 1u - total);
+        if (want > avail) want = avail;
+        if (!ReadFile(h_read, buf + total, want, &got, NULL) || got == 0u) {
+            break;
+        }
+        total += got;
+    }
+    buf[total] = '\0';
+
+    CloseHandle(h_read);
+    CloseHandle(pi.hThread);
+    CloseHandle(pi.hProcess);
+
+    if (total > 0u) {
+        char *p = buf;
+        while (*p != '\0') {
+            char *eol = p;
+            while (*eol != '\0' && *eol != '\r' && *eol != '\n') {
+                eol++;
+            }
+            if (eol > p) {
+                char saved = *eol;
+                *eol = '\0';
+                while (*p == ' ' || *p == '\t') p++;
+                if (*p != '\0') {
+                    diag_printf("[POWERCFG] %s\n", p);
+                }
+                *eol = saved;
+            }
+            p = eol;
+            while (*p == '\r' || *p == '\n') p++;
+        }
+    }
+}
+
+static DIAG_RESULT diag_wddm_check_media_and_ane(void)
+{
+    HDEVINFO hdev;
+    SP_DEVINFO_DATA did;
+    DWORD idx;
+    uint32_t media_pnp = 0u;
+    uint32_t media_ok = 0u;
+    uint32_t ane_pnp = 0u;
+    uint32_t ane_ok = 0u;
+    HANDLE h_med;
+    HANDLE h_ane;
+    HKEY hk_mft = NULL;
+
+    diag_printf("\n=== [WDDM 4/5] MEDIA_ANE: AppleMedia (AVD/AVE/AJP) & AppleAne (NPU) ===\n");
+
+    hdev = SetupDiGetClassDevsW(NULL, NULL, NULL, DIGCF_ALLCLASSES | DIGCF_PRESENT);
+    if (hdev != INVALID_HANDLE_VALUE) {
+        memset(&did, 0, sizeof(did));
+        did.cbSize = sizeof(did);
+        for (idx = 0u; SetupDiEnumDeviceInfo(hdev, idx, &did); ++idx) {
+            wchar_t inst_w[256], desc_w[256], svc_w[128];
+            char inst_u[256], desc_u[256], svc_u[128];
+            ULONG st = 0u, prob = 0u;
+            CONFIGRET cr;
+            BOOL is_media, is_ane;
+
+            if (!SetupDiGetDeviceInstanceIdW(hdev, &did, inst_w, 256u, NULL)) {
+                continue;
+            }
+            wide_to_utf8(inst_w, inst_u, sizeof(inst_u));
+            is_media = str_icontains(inst_u, "APM0") || str_icontains(inst_u, "APPL000E");
+            is_ane   = str_icontains(inst_u, "APN0") || str_icontains(inst_u, "APPL000F") ||
+                       str_icontains(inst_u, "APPL8900") || str_icontains(inst_u, "APPLEANE") ||
+                       str_icontains(inst_u, "AURA8145") || str_icontains(inst_u, "AURA6035");
+            if (!is_media && !is_ane) {
+                continue;
+            }
+            desc_w[0] = L'\0';
+            svc_w[0]  = L'\0';
+            (void)SetupDiGetDeviceRegistryPropertyW(hdev, &did, SPDRP_DEVICEDESC, NULL,
+                                                    (PBYTE)desc_w, sizeof(desc_w) - sizeof(wchar_t), NULL);
+            (void)SetupDiGetDeviceRegistryPropertyW(hdev, &did, SPDRP_SERVICE, NULL,
+                                                    (PBYTE)svc_w, sizeof(svc_w) - sizeof(wchar_t), NULL);
+            wide_to_utf8(desc_w, desc_u, sizeof(desc_u));
+            wide_to_utf8(svc_w, svc_u, sizeof(svc_u));
+            cr = CM_Get_DevNode_Status(&st, &prob, did.DevInst, 0);
+            if (is_media) {
+                media_pnp++;
+                if (cr == CR_SUCCESS && prob == 0u) media_ok++;
+                diag_printf("[MEDIA] PnP: %s | Desc=\"%s\" Svc=%s Problem=%lu(%s)\n",
+                            inst_u, desc_u[0] ? desc_u : "-", svc_u[0] ? svc_u : "-",
+                            (unsigned long)prob, (cr == CR_SUCCESS) ? cm_problem_name(prob) : "CM_ERR");
+            } else {
+                ane_pnp++;
+                if (cr == CR_SUCCESS && prob == 0u) ane_ok++;
+                diag_printf("[ANE]   PnP: %s | Desc=\"%s\" Svc=%s Problem=%lu(%s)\n",
+                            inst_u, desc_u[0] ? desc_u : "-", svc_u[0] ? svc_u : "-",
+                            (unsigned long)prob, (cr == CR_SUCCESS) ? cm_problem_name(prob) : "CM_ERR");
+            }
+        }
+        SetupDiDestroyDeviceInfoList(hdev);
+    }
+
+    h_med = CreateFileW(L"\\\\.\\AppleMedia", GENERIC_READ | GENERIC_WRITE,
+                        FILE_SHARE_READ | FILE_SHARE_WRITE, NULL, OPEN_EXISTING,
+                        FILE_ATTRIBUTE_NORMAL, NULL);
+    if (h_med != INVALID_HANDLE_VALUE) {
+        DIAG_APPLE_MEDIA_QUERY_CAPS caps;
+        DWORD br = 0u;
+        memset(&caps, 0, sizeof(caps));
+        caps.hdr.magic       = DIAG_APPLE_MEDIA_IOCTL_MAGIC;
+        caps.hdr.abi_version = DIAG_APPLE_MEDIA_ABI_VERSION;
+        caps.hdr.struct_size = (uint32_t)sizeof(caps);
+        if (DeviceIoControl(h_med, IOCTL_APPLE_MEDIA_QUERY_CAPS,
+                            &caps, (DWORD)sizeof(caps),
+                            &caps, (DWORD)sizeof(caps), &br, NULL) &&
+            br >= sizeof(caps) && caps.hdr.status == 0) {
+            media_ok++;
+            diag_printf("[MEDIA] \\\\.\\AppleMedia Caps: SoC=0x%04X avd_ver=%u caps=0x%016llX (H264=%u HEVC=%u VP9=%u AV1=%u Enc=%u ProRes=%u)\n",
+                        caps.soc_id, caps.avd_version, (unsigned long long)caps.cap_flags,
+                        (caps.cap_flags & DIAG_APPLE_MEDIA_CAP_AVD_H264_DEC) ? 1u : 0u,
+                        (caps.cap_flags & DIAG_APPLE_MEDIA_CAP_AVD_HEVC_DEC) ? 1u : 0u,
+                        (caps.cap_flags & DIAG_APPLE_MEDIA_CAP_AVD_VP9_DEC) ? 1u : 0u,
+                        (caps.cap_flags & DIAG_APPLE_MEDIA_CAP_AVD_AV1_DEC) ? 1u : 0u,
+                        (caps.cap_flags & DIAG_APPLE_MEDIA_CAP_AVE_H264_ENC) ? 1u : 0u,
+                        (caps.cap_flags & DIAG_APPLE_MEDIA_CAP_APR_PRORES) ? 1u : 0u);
+            diag_printf("[MEDIA] Limits: MaxDec=%ux%u MaxEnc=%ux%u Engines(AVD=%u AVE=%u AJP=%u APR=%u) HwReady=0x%X\n",
+                        caps.max_decode_width, caps.max_decode_height,
+                        caps.max_encode_width, caps.max_encode_height,
+                        caps.avd_engine_count, caps.ave_engine_count,
+                        caps.ajp_engine_count, caps.apr_engine_count,
+                        caps.hw_ready_mask);
+        } else {
+            diag_printf("[MEDIA] \\\\.\\AppleMedia opened but QUERY_CAPS failed (err=%lu status=%ld)\n",
+                        (unsigned long)GetLastError(), (long)caps.hdr.status);
+        }
+        CloseHandle(h_med);
+    } else {
+        diag_printf("[MEDIA] \\\\.\\AppleMedia absent (err=%lu; expected until ACPI APM08112/APPL000E enabled)\n",
+                    (unsigned long)GetLastError());
+    }
+
+    if (RegOpenKeyExW(HKEY_LOCAL_MACHINE,
+                      L"SOFTWARE\\Classes\\CLSID\\{A4E1D211-6B47-4E91-9C2F-8112414D4544}\\InprocServer32",
+                      0, KEY_READ, &hk_mft) == ERROR_SUCCESS && hk_mft != NULL) {
+        wchar_t dll_w[260];
+        DWORD sz = sizeof(dll_w) - sizeof(wchar_t);
+        char dll_u[260];
+        memset(dll_w, 0, sizeof(dll_w));
+        if (RegQueryValueExW(hk_mft, NULL, NULL, NULL, (LPBYTE)dll_w, &sz) == ERROR_SUCCESS) {
+            wide_to_utf8(dll_w, dll_u, sizeof(dll_u));
+            diag_printf("[MEDIA] AppleMediaMft COM Decoder CLSID registered: %s\n", dll_u);
+        }
+        RegCloseKey(hk_mft);
+    } else {
+        diag_printf("[MEDIA] AppleMediaMft COM Decoder CLSID not registered (run regsvr32 AppleMediaMft.dll)\n");
+    }
+
+    h_ane = CreateFileW(L"\\\\.\\AppleAne", GENERIC_READ | GENERIC_WRITE,
+                        FILE_SHARE_READ | FILE_SHARE_WRITE, NULL, OPEN_EXISTING,
+                        FILE_ATTRIBUTE_NORMAL, NULL);
+    if (h_ane != INVALID_HANDLE_VALUE) {
+        DIAG_APPLE_ANE_GET_CAPS acaps;
+        DWORD br = 0u;
+        memset(&acaps, 0, sizeof(acaps));
+        acaps.hdr.magic       = DIAG_APPLE_ANE_IOCTL_MAGIC;
+        acaps.hdr.abi_version = DIAG_APPLE_ANE_ABI_VERSION;
+        acaps.hdr.struct_size = (uint32_t)sizeof(acaps);
+        ane_ok++;
+        if (DeviceIoControl(h_ane, IOCTL_APPLE_ANE_GET_CAPS,
+                            &acaps, (DWORD)sizeof(acaps),
+                            &acaps, (DWORD)sizeof(acaps), &br, NULL) &&
+            br >= sizeof(acaps) && acaps.hdr.status == 0) {
+            diag_printf("[ANE]   \\\\.\\AppleAne Caps: SoC=0x%04X gen=H%u type=0x%X cores=%u peak=%.1f TOPS state=%u caps=0x%016llX sram=%u KiB spi=%u bars=0x%X\n",
+                        acaps.soc_id, acaps.ane_gen, acaps.ane_type, acaps.core_count,
+                        (double)acaps.peak_tops_x10 / 10.0, acaps.hw_state,
+                        (unsigned long long)acaps.cap_flags,
+                        acaps.sram_size_kib, acaps.remapped_spi, acaps.bars_mapped_mask);
+        } else {
+            diag_printf("[ANE]   \\\\.\\AppleAne OPEN (GET_CAPS err=%lu status=%ld)\n",
+                        (unsigned long)GetLastError(), (long)acaps.hdr.status);
+        }
+        CloseHandle(h_ane);
+    } else {
+        diag_printf("[ANE]   \\\\.\\AppleAne absent (err=%lu; install AppleAne.inf for ACPI\\APN08112 / APPL000F / APPL8900)\n",
+                    (unsigned long)GetLastError());
+    }
+
+    diag_printf("[MEDIA_ANE] Summary: AppleMedia(pnp=%u ok=%u) AppleAne(pnp=%u ok=%u)\n",
+                media_pnp, media_ok, ane_pnp, ane_ok);
+    return (media_ok > 0u || ane_ok > 0u) ? DIAG_PASS : DIAG_WARN;
+}
+
+static int run_gpu_wddm_mode(void)
+{
+    DIAG_GPU_PROBE_SUMMARY gpu_sum;
+    uint32_t active_displays = 0u;
+    BOOL valid_mode = FALSE;
+    DIAG_RESULT r_disp, r_dxgi, r_vk, r_med, r_pwr;
+    uint32_t pass_cnt = 0u, warn_cnt = 0u, fail_cnt = 0u;
+    DIAG_RESULT res[5];
+    uint32_t i;
+    SYSTEMTIME st;
+
+    memset(&gpu_sum, 0, sizeof(gpu_sum));
+    diag_open_sinks("X:\\asiwin_diag.log");
+    GetSystemTime(&st);
+
+    diag_printf("========================================================================\n");
+    diag_printf(" AsiWin Native ARM64 WDDM 3D / Vulkan / Media / ANE / Sleep & DVFS Audit\n");
+    diag_printf(" UTC: %04u-%02u-%02u %02u:%02u:%02u | COM1=%s | Log=%s\n",
+                st.wYear, st.wMonth, st.wDay, st.wHour, st.wMinute, st.wSecond,
+                (g_com1_handle != INVALID_HANDLE_VALUE) ? "OPEN(115200 8N1)" : "ABSENT",
+                g_log_file ? "OPEN" : "NONE");
+    diag_printf("========================================================================\n");
+
+    diag_printf("\n=== [WDDM 1/5] DISPLAY_GPU_PNP: APG28112 (AppleAgxWddm) vs APG08112 (AppleAgx) ===\n");
+    diag_probe_display_pnp("WDDM-PNP", &active_displays, &valid_mode, &gpu_sum);
+    r_disp = (gpu_sum.display_pnp_ok > 0u) ? DIAG_PASS : DIAG_FAIL;
+    diag_printf("[WDDM 1/5] DISPLAY_GPU_PNP => %s (WDDM3D=%u KMDOD=%u)\n",
+                result_str(r_disp), gpu_sum.has_apg2_wddm ? 1u : 0u, gpu_sum.has_apg0_kmdod ? 1u : 0u);
+
+    diag_printf("\n=== [WDDM 2/5] DXGI_D3D11: Hardware Adapter vs WARP ===\n");
+    diag_probe_dxgi_and_d3d11("WDDM-3D", &gpu_sum);
+    r_dxgi = (gpu_sum.dxgi_hw_adapters > 0u || gpu_sum.d3d11_hw_ok) ? DIAG_PASS :
+             (gpu_sum.dxgi_sw_adapters > 0u || gpu_sum.d3d11_warp_ok ? DIAG_WARN : DIAG_FAIL);
+    diag_printf("[WDDM 2/5] DXGI_D3D11 => %s (hw_adapters=%u sw_adapters=%u d3d11_hw=%u)\n",
+                result_str(r_dxgi), gpu_sum.dxgi_hw_adapters, gpu_sum.dxgi_sw_adapters,
+                gpu_sum.d3d11_hw_ok ? 1u : 0u);
+
+    diag_printf("\n=== [WDDM 3/5] VULKAN_ICD: Khronos Registry & asahi_d3dkmt_icd.json ===\n");
+    diag_probe_vulkan_icds("WDDM-VK", &gpu_sum);
+    r_vk = (gpu_sum.vk_asahi_d3dkmt_reg && gpu_sum.vk_asahi_d3dkmt_file) ? DIAG_PASS : DIAG_WARN;
+    diag_printf("[WDDM 3/5] VULKAN_ICD => %s (asahi_d3dkmt=%u file=%u apple_agx=%u total_enabled=%u)\n",
+                result_str(r_vk),
+                gpu_sum.vk_asahi_d3dkmt_reg ? 1u : 0u,
+                gpu_sum.vk_asahi_d3dkmt_file ? 1u : 0u,
+                gpu_sum.vk_apple_agx_reg ? 1u : 0u,
+                gpu_sum.vk_enabled_count);
+
+    r_med = diag_wddm_check_media_and_ane();
+    diag_printf("[WDDM 4/5] MEDIA_ANE => %s\n", result_str(r_med));
+
+    diag_printf("\n=== [WDDM 5/5] SLEEP_DVFS: Modern Standby (powercfg /a), ApplePower Sleep & CPU Clock ===\n");
+    {
+        BOOL prev_no_bl = g_opt_no_bl;
+        g_opt_no_bl = TRUE;
+        r_pwr = check_04_power_bl_pd();
+        g_opt_no_bl = prev_no_bl;
+    }
+    diag_run_powercfg_a();
+    diag_printf("[WDDM 5/5] SLEEP_DVFS => %s\n", result_str(r_pwr));
+
+    res[0] = r_disp;
+    res[1] = r_dxgi;
+    res[2] = r_vk;
+    res[3] = r_med;
+    res[4] = r_pwr;
+    for (i = 0u; i < 5u; ++i) {
+        if (res[i] == DIAG_PASS) pass_cnt++;
+        else if (res[i] == DIAG_WARN) warn_cnt++;
+        else fail_cnt++;
+    }
+
+    diag_printf("\n========================================================================\n");
+    diag_printf("[ASIWIN-WDDM-SUMMARY] PASS=%u WARN=%u FAIL=%u\n", pass_cnt, warn_cnt, fail_cnt);
+    diag_printf("========================================================================\n");
+
+    diag_close_sinks();
+    return (fail_cnt == 0u) ? 0 : 1;
+}
+
 static void print_usage(void)
 {
     printf("Usage: asiwin_diag.exe [--all] [--only <1..11|NAME>] [--no-tone] [--no-backlight-pulse]\n");
+    printf("       asiwin_diag.exe --gpu-wddm\n");
     printf("       asiwin_diag.exe --hw-media-test [--wav <path>] [--volume <0..100>] [--wifi-ssid <ssid>] [--hold-ram]\n");
 }
 
@@ -2947,6 +3777,8 @@ int main(int argc, char **argv)
             only_filter = argv[++i];
         } else if (strcmp(argv[i], "--hw-media-test") == 0) {
             g_opt_hw_media = TRUE;
+        } else if (strcmp(argv[i], "--gpu-wddm") == 0) {
+            g_opt_gpu_wddm = TRUE;
         } else if (strcmp(argv[i], "--hold-ram") == 0) {
             g_opt_hold_ram = TRUE;
         } else if (strcmp(argv[i], "--wav") == 0 && i + 1 < argc) {
@@ -2960,6 +3792,9 @@ int main(int argc, char **argv)
 
     if (g_opt_hw_media) {
         return run_hw_media_test_mode();
+    }
+    if (g_opt_gpu_wddm) {
+        return run_gpu_wddm_mode();
     }
 
     diag_open_sinks("X:\\asiwin_diag.log");

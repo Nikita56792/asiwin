@@ -41,7 +41,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
-W11_ROOT = Path(os.environ.get("W11_ROOT", "/Users/nikitasyzdykov/Desktop/w11"))
+W11_ROOT = Path(os.environ.get("W11_ROOT") or Path(__file__).resolve().parent.parent.parent)
 W11_DEV = Path(os.environ.get("W11_DEV", "/Volumes/w11-dev"))
 DRIVERS_ROOT = W11_ROOT / "drivers"
 WDK_SIGNED_DIR = W11_DEV / "drivers-build" / "wdk-signed"

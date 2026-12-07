@@ -902,26 +902,32 @@ asi_status_t asi_dockchannel_mtp_transport_bind(asi_dockchannel_mtp_t *ctx,
     return ASI_OK;
 }
 
-asi_status_t asi_dchid_build_real_led_packet(uint8_t led_mask,
-                                             uint8_t out_pkt[ASI_REAL_DCHID_LED_PKT_SIZE])
+asi_status_t asi_dchid_build_real_led_packet_ex(uint8_t iface_id,
+                                                uint8_t seq,
+                                                uint8_t led_mask,
+                                                uint8_t out_pkt[ASI_REAL_DCHID_LED_PKT_SIZE])
 {
     uint32_t sum = 0u;
 
-    if (!out_pkt) {
+    if (!out_pkt || iface_id >= ASI_REAL_DCHID_MAX_IFACES) {
         return ASI_ERR_ARG;
     }
 
     asi_memzero(out_pkt, ASI_REAL_DCHID_LED_PKT_SIZE);
 
-    /* 8-byte real DockChannel-HID outer header:
-     *   [0]=hdr_len (8), [1]=channel (0x12 REPORT), [2..3]=pkt_len (12 LE),
-     *   [4]=0, [5]=iface_id (2 KEYBOARD), [6..7]=0 */
+    /* 8-byte real DockChannel-HID outer header (Asahi Linux dockchannel-hid.c):
+     *   [0]=hdr_len (8), [1]=channel (0x11 CMD), [2..3]=pkt_len (12 LE),
+     *   [4]=seq, [5]=iface_id (2 KEYBOARD on J413), [6..7]=0 */
     out_pkt[0] = 8u;
-    out_pkt[1] = 0x12u;
+    out_pkt[1] = ASI_REAL_DCHID_CH_CMD;
     asi_put_le16(out_pkt + 2u, 12u);
-    out_pkt[5] = 2u;
+    out_pkt[4] = seq;
+    out_pkt[5] = iface_id;
 
-    /* 8-byte sub-header: [0]=flags (0), [2..3]=sub_len (2 LE) */
+    /* 8-byte sub-header:
+     *   [8]=flags (0x40 = (HID_OUTPUT_REPORT=1 << 6) | REQ_SET_REPORT=0),
+     *   [9]=0, [10..11]=sub_len (2 LE), [12..15]=retcode (0) */
+    out_pkt[8] = ASI_REAL_DCHID_FLAGS_SET_OUTPUT;
     asi_put_le16(out_pkt + 10u, 2u);
 
     /* 4-byte aligned HID output report payload: [0]=Report ID 0x01, [1]=LED mask */
@@ -934,6 +940,49 @@ asi_status_t asi_dchid_build_real_led_packet(uint8_t led_mask,
     }
     asi_put_le32(out_pkt + 20u, 0xFFFFFFFFu - sum);
     return ASI_OK;
+}
+
+asi_status_t asi_dchid_build_real_led_packet(uint8_t led_mask,
+                                             uint8_t out_pkt[ASI_REAL_DCHID_LED_PKT_SIZE])
+{
+    return asi_dchid_build_real_led_packet_ex(ASI_REAL_DCHID_IF_KBD, 0u,
+                                              led_mask, out_pkt);
+}
+
+asi_status_t asi_real_dc_tx_write_packet(const asi_mmio_ops_t *mmio,
+                                         uint64_t data_base,
+                                         const uint8_t *pkt,
+                                         size_t pkt_len)
+{
+    uint32_t tx_free;
+
+    if (!mmio || !mmio->read32 || !mmio->write32 || !pkt ||
+        pkt_len == 0u || (pkt_len & 3u) != 0u) {
+        return ASI_ERR_ARG;
+    }
+
+    tx_free = mmio->read32(mmio->ctx, data_base + ASI_REAL_DC_DATA_TX_FREE);
+    if (tx_free == 0xFFFFFFFFu || tx_free < (uint32_t)pkt_len) {
+        return ASI_ERR_FULL;
+    }
+
+    for (size_t off = 0u; off < pkt_len; off += 4u) {
+        mmio->write32(mmio->ctx, data_base + ASI_REAL_DC_DATA_TX32,
+                      asi_get_le32(pkt + off));
+    }
+    return ASI_OK;
+}
+
+bool asi_dchid_is_real_led_ack(const asi_real_dchid_pkt_t *pkt,
+                               uint8_t kbd_iface)
+{
+    return pkt != NULL &&
+           pkt->channel == ASI_REAL_DCHID_CH_CMD &&
+           pkt->iface == kbd_iface &&
+           pkt->sub_flags == ASI_REAL_DCHID_FLAGS_SET_OUTPUT &&
+           pkt->sub_len >= 1u &&
+           pkt->payload != NULL &&
+           pkt->payload[0] == 0x01u;
 }
 
 asi_status_t asi_dchid_build_real_get_feature_packet(uint8_t iface_id,

@@ -1,6 +1,6 @@
 /** @file
   Host C11 ASan/UBSan contract test for AsiWinAgxWddmCore (Phase-2 Mac14,2 /
-  T8112 / G14G UEFI AGBP 1 GiB backing pool + ACPI AGX0/APG08112 SSDT +
+  T8112 / G14G UEFI AGBP 1 GiB backing pool + ACPI AGX0/APG28112 SSDT +
   legacy DSDT rename).
 
   Links directly against Borealis Glass's unmodified C validators:
@@ -595,9 +595,9 @@ parse_ssdt_crs_into_glass (
 
   pos += 4U;
 
-  /* Name (_HID, "APG08112"), Name (_UID, Zero), Name (_CCA, One) */
+  /* Name (_HID, "APG28112"), Name (_UID, Zero), Name (_CCA, One) */
   static const uint8_t  kExpectedPrefix[27] = {
-    0x08U, '_', 'H', 'I', 'D', 0x0DU, 'A', 'P', 'G', '0', '8', '1', '1', '2', 0x00U,
+    0x08U, '_', 'H', 'I', 'D', 0x0DU, 'A', 'P', 'G', '2', '8', '1', '1', '2', 0x00U,
     0x08U, '_', 'U', 'I', 'D', 0x00U,
     0x08U, '_', 'C', 'C', 'A', 0x01U
   };
@@ -787,6 +787,29 @@ maybe_dump_file (
   }
 }
 
+static bool
+aml_contains_bytes (
+  const uint8_t  *haystack,
+  size_t         haystack_len,
+  const char     *needle,
+  size_t         needle_len
+  )
+{
+  size_t  i;
+
+  if (needle_len > haystack_len) {
+    return false;
+  }
+
+  for (i = 0U; i + needle_len <= haystack_len; i++) {
+    if (memcmp (haystack + i, needle, needle_len) == 0) {
+      return true;
+    }
+  }
+
+  return false;
+}
+
 static void
 test_wddm_ssdt_crs_against_glass (
   const char  *dump_dir
@@ -810,6 +833,11 @@ test_wddm_ssdt_crs_against_glass (
 
   len = asi_agx_build_wddm_ssdt (aml, sizeof (aml), &cfg);
   check (len > 36 && len < (int64_t)sizeof (aml), "10-resource T8112AGX SSDT builds");
+  check (
+    aml_contains_bytes (aml, (size_t)len, "APG28112", 8U) &&
+    !aml_contains_bytes (aml, (size_t)len, "APG08112", 8U),
+    "10-resource T8112AGX SSDT emits _HID APG28112 (distinct from legacy KMDOD APG08112)"
+    );
   maybe_dump_file (dump_dir, "ssdt_t8112_10res.aml", aml, (size_t)len);
 
   check (
@@ -840,6 +868,11 @@ test_wddm_ssdt_crs_against_glass (
 
   len = asi_agx_build_wddm_ssdt (aml, sizeof (aml), &cfg);
   check (len > 36 && len < (int64_t)sizeof (aml), "11-resource T8112AGX SSDT builds");
+  check (
+    aml_contains_bytes (aml, (size_t)len, "APG28112", 8U) &&
+    !aml_contains_bytes (aml, (size_t)len, "APG08112", 8U),
+    "11-resource T8112AGX SSDT emits _HID APG28112 (distinct from legacy KMDOD APG08112)"
+    );
   maybe_dump_file (dump_dir, "ssdt_t8112_11res.aml", aml, (size_t)len);
 
   check (

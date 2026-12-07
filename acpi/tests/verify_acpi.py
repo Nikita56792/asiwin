@@ -67,9 +67,21 @@ class ProfileContract:
     pm_profile: int = 1
     has_el2_sensor: bool = False
     cam_dart_base: int = 0
+    cam_expected_bars: tuple[tuple[int, int], ...] = ()
+    med_hid: str | None = None
+    med_cid: str | None = None
+    med_expected_bars: tuple[tuple[int, int], ...] = ()
+    med_irqs: tuple[int, ...] = ()
+    ane_hid: str | None = None
+    ane_cid: str | None = None
+    ane_expected_bars: tuple[tuple[int, int], ...] = ()
+    ane_irqs: tuple[int, ...] = ()
+    reserved_spis: tuple[int, ...] = ()
     aud_expected_bars: int = 0
     aud_aop_base: int = 0
     aud_irqs: tuple[int, ...] = ()
+    smc_irq: int | None = None
+    cppc_clusters: tuple[tuple[int, int, int, int, int, int], ...] = ()
 
 
 PROFILES: dict[str, ProfileContract] = {
@@ -120,6 +132,12 @@ PROFILES: dict[str, ProfileContract] = {
         max_irq_1019=True,
         pm_profile=2,
         has_el2_sensor=True,
+        smc_irq=999,
+        cppc_clusters=(
+            (2890, 2890, 1320, 700, 700, 2890),
+            (4512, 2890, 1668, 700, 700, 2890),
+            (4512, 2890, 1668, 700, 700, 2890),
+        ),
     ),
     "t6041-14c": ProfileContract(
         name="Apple M4 Max (T6041, 14-core 4E+5P+5P)",
@@ -168,6 +186,12 @@ PROFILES: dict[str, ProfileContract] = {
         max_irq_1019=True,
         pm_profile=2,
         has_el2_sensor=True,
+        smc_irq=999,
+        cppc_clusters=(
+            (2890, 2890, 1320, 700, 700, 2890),
+            (4512, 2890, 1668, 700, 700, 2890),
+            (4512, 2890, 1668, 700, 700, 2890),
+        ),
     ),
     "t8132-10c": ProfileContract(
         name="Apple M4 (T8132, 10-core 6E+4P)",
@@ -232,7 +256,7 @@ PROFILES: dict[str, ProfileContract] = {
         agx_cid="APPL0002",
         ans_hid="APPL8112",
         ans_cid="APPL0003",
-        extra_devices=("XHC0", "XHC1", "AUD0", "PEP0", "SMC0", "UCM0", "CON0", "CON1", "CAM0", "ATC0", "ATC1"),
+        extra_devices=("XHC0", "XHC1", "AUD0", "PEP0", "SMC0", "UCM0", "CON0", "CON1", "CAM0", "ATC0", "ATC1", "MED0", "ANE0"),
         xhc1_base=0x502280000,
         xhc1_irq=704,
         cam_hid="APC08112",
@@ -246,9 +270,52 @@ PROFILES: dict[str, ProfileContract] = {
         pm_profile=2,
         has_el2_sensor=True,
         cam_dart_base=0x22C4A8000,
+        cam_expected_bars=(
+            (0x22A000000, 0x24A8000),
+            (0x23B700000, 0x18000),
+            (0x23C260000, 0x4000),
+            (0x22C4C4000, 0x4000),
+            (0x22C4A8000, 0x4000),
+            (0x22C4B4000, 0x4000),
+            (0x22C4BC000, 0x4000),
+        ),
+        med_hid="APM08112",
+        med_cid="APPL000E",
+        med_expected_bars=(
+            (0x268000000, 0x01010000),
+            (0x269010000, 0x00004000),
+            (0x269014000, 0x003F0000),
+            (0x267100000, 0x0045C000),
+            (0x267800000, 0x00800000),
+            (0x267050000, 0x00008000),
+            (0x267030000, 0x00004000),
+            (0x267040000, 0x00004000),
+            (0x265000000, 0x00004000),
+            (0x265004000, 0x00004000),
+            (0x265008000, 0x00004000),
+            (0x26500C000, 0x00004000),
+        ),
+        med_irqs=(719, 720, 721),
+        ane_hid="APN08112",
+        ane_cid="APPL8900",
+        ane_expected_bars=(
+            (0x26A000000, 0x01800000),
+            (0x26B800000, 0x00004000),
+            (0x26B810000, 0x00004000),
+            (0x26B820000, 0x00004000),
+            (0x26B804000, 0x00004000),
+            (0x23B724000, 0x00004000),
+        ),
+        ane_irqs=(722,),
+        reserved_spis=(718,),
         aud_expected_bars=6,
         aud_aop_base=0x24A980000,
         aud_irqs=(760, 359),
+        smc_irq=501,
+        cppc_clusters=(
+            (2424, 2424, 1284, 600, 600, 2424),
+            (3492, 2424, 1452, 660, 660, 2424),
+        ),
     ),
     "t6021-12c": ProfileContract(
         name="Apple M2 Max (T6021, 12-core 4E+4P+4P)",
@@ -842,6 +909,69 @@ def check_lpi_aml(data: bytes, dev: dict, cname: str, ck: Checker) -> None:
                          f"DSDT: {cname} _LPI[{sidx}] PSCI standby (0x{addr:x}) declares ArchContextLost == 0")
 
 
+def check_cpc_aml(
+    data: bytes,
+    dev: dict,
+    cname: str,
+    uid: int,
+    exp: tuple[int, int, int, int, int, int],
+    ck: Checker,
+) -> None:
+    """Strictly validate ACPI 6.5 Section 8.4.7.1 _CPC Rev 3 (23-element package & EL2 0xF4009000 GAS)."""
+    off = data.find(b"\x08_CPC", dev["name_end"], dev["end"])
+    if not ck.check(off >= 0, f"DSDT: {cname} defines Name (_CPC, ...)"):
+        return
+    try:
+        kind, elems, _ = aml_parse_object(data, off + 5)
+    except (IndexError, ValueError) as exc:
+        ck.check(False, f"DSDT: {cname} _CPC AML parse failed: {exc}")
+        return
+
+    if not ck.check(kind == "pkg" and len(elems) == 23,
+                    f"DSDT: {cname} _CPC is a 23-element ACPI 6.5 Rev 3 Package (len={len(elems)})"):
+        return
+
+    highest, nominal, low_nl, lowest, low_freq, nom_freq = exp
+    ck.check(elems[0] == ("int", 23), f"DSDT: {cname} _CPC NumEntries == 23")
+    ck.check(elems[1] == ("int", 3), f"DSDT: {cname} _CPC Revision == 3")
+    ck.check(elems[2] == ("int", highest), f"DSDT: {cname} _CPC HighestPerformance == {highest}")
+    ck.check(elems[3] == ("int", nominal), f"DSDT: {cname} _CPC NominalPerformance == {nominal}")
+    ck.check(elems[4] == ("int", low_nl), f"DSDT: {cname} _CPC LowestNonlinearPerformance == {low_nl}")
+    ck.check(elems[5] == ("int", lowest), f"DSDT: {cname} _CPC LowestPerformance == {lowest}")
+    ck.check(elems[17] == ("int", 0), f"DSDT: {cname} _CPC AutonomousSelectionEnable == 0")
+    ck.check(elems[20] == ("int", nominal), f"DSDT: {cname} _CPC ReferencePerformance == {nominal}")
+    ck.check(elems[21] == ("int", low_freq), f"DSDT: {cname} _CPC LowestFrequency == {low_freq} MHz")
+    ck.check(elems[22] == ("int", nom_freq), f"DSDT: {cname} _CPC NominalFrequency == {nom_freq} MHz")
+
+    slot = 0xF4009000 + uid * 0x40
+    reg_specs = {
+        7: ("DesiredPerformance", 0x20, 0x03, slot + 0x00),
+        8: ("MinimumPerformance", 0x20, 0x03, slot + 0x28),
+        9: ("MaximumPerformance", 0x20, 0x03, slot + 0x2C),
+        13: ("ReferencePerformanceCounter", 0x40, 0x04, slot + 0x08),
+        14: ("DeliveredPerformanceCounter", 0x40, 0x04, slot + 0x10),
+        15: ("PerformanceLimited", 0x20, 0x03, slot + 0x34),
+        16: ("CPPCEnable", 0x20, 0x03, slot + 0x30),
+    }
+    null_reg_indices = (6, 10, 11, 12, 18, 19)
+
+    for idx in (*reg_specs.keys(), *null_reg_indices):
+        rkind, rbuf = elems[idx]
+        if not ck.check(rkind == "buf" and len(rbuf) == 17 and rbuf[0] == 0x82
+                        and rbuf[1] == 12 and rbuf[2] == 0
+                        and rbuf[15] == 0x79 and rbuf[16] == 0x00,
+                        f"DSDT: {cname} _CPC[{idx}] valid 17B GAS ResourceTemplate"):
+            continue
+        asid, bw, bo, acc, addr = struct.unpack_from("<BBBBQ", rbuf, 3)
+        if idx in reg_specs:
+            rname, want_bw, want_acc, want_addr = reg_specs[idx]
+            ck.check((asid, bw, bo, acc, addr) == (0x00, want_bw, 0x00, want_acc, want_addr),
+                     f"DSDT: {cname} _CPC[{idx}] {rname} == SystemMemory({want_bw}b, acc={want_acc}) @ 0x{want_addr:x}")
+        else:
+            ck.check((asid, bw, bo, acc, addr) == (0x00, 0x00, 0x00, 0x00, 0),
+                     f"DSDT: {cname} _CPC[{idx}] Null SystemMemory GAS")
+
+
 def aml_resources(data: bytes, dev: dict, name: str):
     """Parse ResourceTemplate returning (memories, mem_cacheability, gsivs, buses)."""
     marker = b"\x08" + name.encode("ascii")
@@ -885,8 +1015,12 @@ def check_dsdt_and_roundtrip(
     prof: ProfileContract,
     ck: Checker,
     expect_s0ix: bool = False,
+    expect_cppc: bool = False,
     expect_dp_altmode: bool = False,
     expect_atc0_unsafe: bool = False,
+    expect_cam: bool = False,
+    expect_media: bool = False,
+    expect_ane: bool = False,
 ) -> None:
     iasl = shutil.which("iasl")
     if not ck.check(iasl is not None, "iasl compiler is available in PATH"):
@@ -917,7 +1051,7 @@ def check_dsdt_and_roundtrip(
             [cpu_asl_name(i) for i in range(ncpus)]
             + [f"CLU{i}" for i in range(len(runs))]
             + ["DIE0", "COM0", "PCI0", "RES0", "AINP", "AGX0", "ANS0", "TPM0"]
-            + (["LID0", "ADP0", "GED0"] if prof.has_el2_sensor else [])
+            + (["LID0", "PWRB", "ADP0", "GED0"] if prof.has_el2_sensor else [])
             + list(prof.extra_devices)
         )
         missing = [n for n in expected_names if n not in found]
@@ -952,9 +1086,24 @@ def check_dsdt_and_roundtrip(
                              f"DSDT: {cname} _LPI defines WFI Standby & Core Retention")
                     # Generic Register Descriptor (0x82, 0x0C, 0x00, ASID=0x7F, width=0x20, off=0x00, access=0x03, addr)
                     reg_lpi1 = struct.pack("<BHBBBBQ", 0x82, 12, 0x7F, 0x20, 0x00, 0x03, 0x00000001)
-                    reg_lpi2 = struct.pack("<BHBBBBQ", 0x82, 12, 0x7F, 0x20, 0x00, 0x03, 0x00010001)
+                    reg_lpi2 = struct.pack("<BHBBBBQ", 0x82, 12, 0x7F, 0x20, 0x00, 0x03, 0x00000002)
                     ck.check(reg_lpi1 in cpu_slice and reg_lpi2 in cpu_slice,
-                             f"DSDT: {cname} _LPI has PSCI standby 0x00000001 & retention 0x00010001 GAS")
+                             f"DSDT: {cname} _LPI has PSCI standby 0x00000001 & core-retention 0x00000002 (StateType=0) GAS")
+                has_cpc = data.find(b"\x08_CPC", found[cname]["name_end"], found[cname]["end"]) >= 0
+                want_cpc = expect_cppc and bool(prof.cppc_clusters)
+                ck.check(has_cpc == want_cpc, f"DSDT: {cname} _CPC present == {want_cpc}")
+                if want_cpc:
+                    check_cpc_aml(data, found[cname], cname, uid, prof.cppc_clusters[ridx], ck)
+
+        if expect_s0ix or expect_cppc:
+            # Verify Platform-Wide \_SB._OSC UUID 0811B06E-4A27-44F9-8D60-3CBBC22E7B48
+            sb_osc_uuid = bytes.fromhex("6eb01108274af9448d603cbbc22e7b48")
+            ck.check(sb_osc_uuid in data,
+                     "DSDT: \\_SB._OSC encodes Platform-Wide Capabilities UUID 0811B06E-4A27-44F9-8D60-3CBBC22E7B48")
+            if expect_cppc:
+                cppf_pat = bytes([0x08, ord("C"), ord("P"), ord("P"), ord("F"), 0x0C, 0x31, 0x50, 0x50, 0x43])
+                ck.check(data.count(cppf_pat) == 1,
+                         "DSDT: patchable CPPF DWord marker (0x43505031) occurs exactly once in AML")
 
         # COM0 checks
         com = found["COM0"]
@@ -1054,12 +1203,18 @@ def check_dsdt_and_roundtrip(
 
         if prof.cam_hid is not None:
             cam0 = found["CAM0"]
+            want_cam_sta = 0x0F if expect_cam else 0x00
             ck.check(aml_string(data, cam0, "_HID") == prof.cam_hid,
                      f"DSDT: CAM0 _HID == {prof.cam_hid!r}")
             ck.check(aml_string(data, cam0, "_CID") == "APPL000B", "DSDT: CAM0 _CID == 'APPL000B'")
             ck.check(aml_property(data, cam0, "_UID") == 0, "DSDT: CAM0 _UID == 0")
             ck.check(aml_property(data, cam0, "_CCA") == 1, "DSDT: CAM0 _CCA == 1")
-            ck.check(aml_method_return(data, cam0, "_STA") == 0x00, "DSDT: CAM0 _STA == 0x00")
+            ck.check(aml_method_return(data, cam0, "_STA") == want_cam_sta,
+                     f"DSDT: CAM0 _STA == 0x{want_cam_sta:02X}")
+            if not expect_cam and prof.has_el2_sensor:
+                cam_slice = data[cam0["name_end"]:cam0["end"]]
+                ck.check(b"AWFL" in cam_slice and struct.pack("<I", 0x00080000) in cam_slice,
+                         "DSDT: CAM0 _STA gated on AWFL camera bit (0x00080000)")
             cmems_cam, ccache_cam, cgsivs_cam, _ = aml_resources(data, cam0, "_CRS")
             ck.check(len(cmems_cam) >= 3 and cmems_cam[0] == (prof.cam_base, prof.cam_base + prof.cam_size - 1, 0, prof.cam_size),
                      f"DSDT: CAM0 primary ISP aperture == 0x{prof.cam_base:x}+0x{prof.cam_size:x}")
@@ -1070,6 +1225,60 @@ def check_dsdt_and_roundtrip(
                 dart_tuple = (prof.cam_dart_base, prof.cam_dart_base + 0x3FFF, 0, 0x4000)
                 ck.check(dart_tuple in cmems_cam,
                          f"DSDT: CAM0 explicitly includes dart-isp 0x{prof.cam_dart_base:x}+0x4000")
+            if prof.cam_expected_bars:
+                want_cam = [(b, b + s - 1, 0, s) for b, s in prof.cam_expected_bars]
+                ck.check(cmems_cam == want_cam,
+                         f"DSDT: CAM0 BAR0..{len(want_cam) - 1} exact match (isp+pmgr+gpio+mbox+3x dart-isp)")
+
+        if prof.med_hid is not None:
+            med0 = found["MED0"]
+            want_med_sta = 0x0F if expect_media else 0x00
+            ck.check(aml_string(data, med0, "_HID") == prof.med_hid,
+                     f"DSDT: MED0 _HID == {prof.med_hid!r}")
+            if prof.med_cid is not None:
+                ck.check(aml_string(data, med0, "_CID") == prof.med_cid,
+                         f"DSDT: MED0 _CID == {prof.med_cid!r}")
+            ck.check(aml_property(data, med0, "_UID") == 0, "DSDT: MED0 _UID == 0")
+            ck.check(aml_property(data, med0, "_CCA") == 1, "DSDT: MED0 _CCA == 1")
+            ck.check(aml_method_return(data, med0, "_STA") == want_med_sta,
+                     f"DSDT: MED0 _STA == 0x{want_med_sta:02X}")
+            if not expect_media and prof.has_el2_sensor:
+                med_slice = data[med0["name_end"]:med0["end"]]
+                ck.check(b"AWFL" in med_slice and struct.pack("<I", 0x00400000) in med_slice,
+                         "DSDT: MED0 _STA gated on AWFL media bit (0x00400000)")
+            mmems, mcache, mgsivs, _ = aml_resources(data, med0, "_CRS")
+            want_med = [(b, b + s - 1, 0, s) for b, s in prof.med_expected_bars]
+            ck.check(mmems == want_med,
+                     f"DSDT: MED0 exposes all {len(want_med)} non-overlapping AVD/AVE/AJP/DART BARs")
+            ck.check(all(c == 0 for c in mcache) and len(mcache) == len(want_med),
+                     "DSDT: MED0 _CRS is NonCacheable (nGnRE-safe)")
+            ck.check(mgsivs == list(prof.med_irqs),
+                     f"DSDT: MED0 IRQs {mgsivs} == {list(prof.med_irqs)}")
+
+        if prof.ane_hid is not None:
+            ane0 = found["ANE0"]
+            want_ane_sta = 0x0F if expect_ane else 0x00
+            ck.check(aml_string(data, ane0, "_HID") == prof.ane_hid,
+                     f"DSDT: ANE0 _HID == {prof.ane_hid!r}")
+            if prof.ane_cid is not None:
+                ck.check(aml_string(data, ane0, "_CID") == prof.ane_cid,
+                         f"DSDT: ANE0 _CID == {prof.ane_cid!r}")
+            ck.check(aml_property(data, ane0, "_UID") == 0, "DSDT: ANE0 _UID == 0")
+            ck.check(aml_property(data, ane0, "_CCA") == 1, "DSDT: ANE0 _CCA == 1")
+            ck.check(aml_method_return(data, ane0, "_STA") == want_ane_sta,
+                     f"DSDT: ANE0 _STA == 0x{want_ane_sta:02X}")
+            if not expect_ane and prof.has_el2_sensor:
+                ane_slice = data[ane0["name_end"]:ane0["end"]]
+                ck.check(b"AWFL" in ane_slice and struct.pack("<I", 0x00800000) in ane_slice,
+                         "DSDT: ANE0 _STA gated on AWFL ANE bit (0x00800000)")
+            amems_ane, acache_ane, agsivs_ane, _ = aml_resources(data, ane0, "_CRS")
+            want_ane = [(b, b + s - 1, 0, s) for b, s in prof.ane_expected_bars]
+            ck.check(amems_ane == want_ane,
+                     f"DSDT: ANE0 exposes all {len(want_ane)} non-overlapping ANE/DART-ANE BARs")
+            ck.check(all(c == 0 for c in acache_ane) and len(acache_ane) == len(want_ane),
+                     "DSDT: ANE0 _CRS is NonCacheable (nGnRE-safe)")
+            ck.check(agsivs_ane == list(prof.ane_irqs),
+                     f"DSDT: ANE0 IRQs {agsivs_ane} == {list(prof.ane_irqs)}")
 
         if prof.aud_expected_bars:
             aud0 = found["AUD0"]
@@ -1085,6 +1294,11 @@ def check_dsdt_and_roundtrip(
                 ck.check(agsivs_aud == list(prof.aud_irqs),
                          f"DSDT: AUD0 IRQs {agsivs_aud} == {list(prof.aud_irqs)}")
 
+        if prof.smc_irq is not None and "SMC0" in found:
+            _, _, smc_gsivs, _ = aml_resources(data, found["SMC0"], "_CRS")
+            ck.check(smc_gsivs == [prof.smc_irq],
+                     f"DSDT: SMC0 I2A recv-not-empty IRQ {smc_gsivs} == [{prof.smc_irq}]")
+
         if prof.has_el2_sensor:
             # Verify 10-byte patchable AWFL marker (0x08 'A' 'W' 'F' 'L' 0x0C <0xA5000000 LE>)
             awfl_pat = bytes([0x08, ord("A"), ord("W"), ord("F"), ord("L"), 0x0C, 0x00, 0x00, 0x00, 0xA5])
@@ -1098,11 +1312,15 @@ def check_dsdt_and_roundtrip(
             tz_idx = data.find(b"TZ00")
             ck.check(tz_idx >= 2 and data.find(b"\x5B\x85", max(36, tz_idx - 6), tz_idx) >= 0,
                      "DSDT: ThermalZone (TZ00) present in AML")
-            # Verify LID0 (PNP0C0D), ADP0 (ACPI0003), and GED0 (ACPI0013, IRQ 716)
+            # Verify LID0 (PNP0C0D), PWRB (PNP0C0C), ADP0 (ACPI0003), and wake-capable GED0 (ACPI0013, IRQ 716)
             lid0 = found["LID0"]
             ck.check(aml_string(data, lid0, "_HID") == "PNP0C0D", "DSDT: LID0 _HID == 'PNP0C0D'")
             ck.check(aml_property(data, lid0, "_UID") == 0, "DSDT: LID0 _UID == 0")
             ck.check(aml_method_return(data, lid0, "_STA") == 0x0F, "DSDT: LID0 _STA == 0x0F")
+            pwrb = found["PWRB"]
+            ck.check(aml_string(data, pwrb, "_HID") == "PNP0C0C", "DSDT: PWRB _HID == 'PNP0C0C'")
+            ck.check(aml_property(data, pwrb, "_UID") == 0, "DSDT: PWRB _UID == 0")
+            ck.check(aml_method_return(data, pwrb, "_STA") == 0x0F, "DSDT: PWRB _STA == 0x0F")
             adp0 = found["ADP0"]
             ck.check(aml_string(data, adp0, "_HID") == "ACPI0003", "DSDT: ADP0 _HID == 'ACPI0003'")
             ck.check(aml_property(data, adp0, "_UID") == 0, "DSDT: ADP0 _UID == 0")
@@ -1113,6 +1331,13 @@ def check_dsdt_and_roundtrip(
             ck.check(aml_method_return(data, ged0, "_STA") == 0x0F, "DSDT: GED0 _STA == 0x0F")
             _, _, ggsivs, _ = aml_resources(data, ged0, "_CRS")
             ck.check(ggsivs == [716], f"DSDT: GED0 IRQ {ggsivs} == [716]")
+            ged_slice = data[ged0["name_end"]:ged0["end"]]
+            # Extended Interrupt Descriptor (0x89, len=6, flags=0x13: Consumer|Edge|ActiveHigh|ExclusiveAndWake, count=1, gsiv=716)
+            ged_wake_desc = struct.pack("<BHBB I", 0x89, 6, 0x13, 1, 716)
+            ck.check(ged_wake_desc in ged_slice,
+                     "DSDT: GED0 _CRS Extended Interrupt declares ExclusiveAndWake (flags=0x13) on GSIV 716")
+            ck.check(b"PWRB" in ged_slice,
+                     "DSDT: GED0 _EVT dispatches bit 0x08 to Notify (\\_SB.PWRB, 0x80)")
             # Verify NO duplicate BAT0 (PNP0C0A) and NO ACPI0008
             ck.check(b"PNP0C0A\x00" not in data, "DSDT: does not emit duplicate BAT0 (PNP0C0A)")
             ck.check(b"ACPI0008\x00" not in data, "DSDT: does not emit ACPI0008")
@@ -1155,6 +1380,9 @@ def check_dsdt_and_roundtrip(
                 if prof.max_irq_1019:
                     ck.check(GIC_FIRST_SPI <= g <= GIC_LAST_SPI,
                              f"DSDT: {dname} GSIV {g} within architectural SPI [{GIC_FIRST_SPI}..{GIC_LAST_SPI}]")
+        for rspi in prof.reserved_spis:
+            ck.check(rspi not in seen_gsivs,
+                     f"DSDT: reserved SPI {rspi} (e.g. GFX-ASC) not claimed by DSDT (owner={seen_gsivs.get(rspi)})")
 
         # Global zero-MMIO-overlap invariant (both cross-device AND intra-device + GICD/GICR/MSI/SENR)
         all_mmio: list[tuple[int, int, str]] = [
@@ -1206,8 +1434,12 @@ def verify_profile(
     table_dir: str,
     quiet: bool = False,
     expect_s0ix: bool = False,
+    expect_cppc: bool = False,
     expect_dp_altmode: bool = False,
     expect_atc0_unsafe: bool = False,
+    expect_cam: bool = False,
+    expect_media: bool = False,
+    expect_ane: bool = False,
 ) -> int:
     prof = PROFILES.get(profile_name)
     if prof is None:
@@ -1252,8 +1484,12 @@ def verify_profile(
             prof,
             ck,
             expect_s0ix=expect_s0ix,
+            expect_cppc=expect_cppc,
             expect_dp_altmode=expect_dp_altmode,
             expect_atc0_unsafe=expect_atc0_unsafe,
+            expect_cam=expect_cam,
+            expect_media=expect_media,
+            expect_ane=expect_ane,
         )
 
     if ck.failures:
@@ -1271,18 +1507,30 @@ def main() -> int:
     parser.add_argument("--quiet", action="store_true", help="Only print failures and summary")
     parser.add_argument("--expect-s0ix", action="store_true",
                         help="Expect FADT bit 21 (LOW_POWER_S0_IDLE_CAPABLE) and CPU _LPI")
+    parser.add_argument("--expect-cppc", action="store_true",
+                        help="Expect ACPI 6.5 CPPC v3 _CPC on CPUs and \\_SB._OSC CPPC negotiation")
     parser.add_argument("--expect-dp-altmode", action="store_true",
                         help="Expect Port 1 ATC1 _STA == 0x0F and Port 0 tether ATC0 _STA == 0x00 (unless --expect-atc0-unsafe)")
     parser.add_argument("--expect-atc0-unsafe", action="store_true",
                         help="Expect Port 0 tether ATC0 _STA == 0x0F")
+    parser.add_argument("--expect-cam", action="store_true",
+                        help="Expect CAM0 _STA == 0x0F")
+    parser.add_argument("--expect-media", action="store_true",
+                        help="Expect MED0 _STA == 0x0F")
+    parser.add_argument("--expect-ane", action="store_true",
+                        help="Expect ANE0 _STA == 0x0F")
     args = parser.parse_args()
     return verify_profile(
         args.profile,
         args.dir,
         quiet=args.quiet,
         expect_s0ix=args.expect_s0ix,
+        expect_cppc=args.expect_cppc,
         expect_dp_altmode=args.expect_dp_altmode,
         expect_atc0_unsafe=args.expect_atc0_unsafe,
+        expect_cam=args.expect_cam,
+        expect_media=args.expect_media,
+        expect_ane=args.expect_ane,
     )
 
 

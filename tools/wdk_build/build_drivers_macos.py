@@ -2,7 +2,7 @@
 """
 Tier A — Instant Native macOS PE32+ ARM64 Kernel Driver Core Cross-Builder.
 
-Discovers every driver under `/Users/nikitasyzdykov/Desktop/w11/drivers/`
+Discovers every driver under `<repo-root>/drivers/`
 (`core/*.c` and optional `render3d/*.c`), cross-compiles each portable C11 core
 with Homebrew LLVM `clang --target=aarch64-pc-windows-msvc -ffreestanding -std=c11
 -O2 -Wall -Wextra -Werror`, links each with a minimal freestanding Windows ARM64
@@ -28,7 +28,7 @@ import xml.etree.ElementTree as ET
 from pathlib import Path
 from typing import Any
 
-W11_ROOT = Path(os.environ.get("W11_ROOT", "/Users/nikitasyzdykov/Desktop/w11"))
+W11_ROOT = Path(os.environ.get("W11_ROOT") or Path(__file__).resolve().parent.parent.parent)
 W11_DEV = Path(os.environ.get("W11_DEV", "/Volumes/w11-dev"))
 DRIVERS_ROOT = W11_ROOT / "drivers"
 SCRIPT_DIR = Path(__file__).resolve().parent
