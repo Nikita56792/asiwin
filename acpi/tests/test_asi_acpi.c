@@ -1,0 +1,846 @@
+/* SPDX-License-Identifier: MIT
+ *
+ * test_asi_acpi.c — Comprehensive C11 unit tests & ABI layout _Static_asserts
+ * for the freestanding asi_acpi dynamic multi-SoC ACPI table generator.
+ */
+#include <stddef.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+#include "asi_acpi.h"
+
+/* ---- Compile-time ACPI 6.5 binary layout verification ---- */
+_Static_assert(sizeof(asi_acpi_sdt_header)     == 36,  "SDT header must be 36 bytes");
+_Static_assert(offsetof(asi_acpi_sdt_header, checksum) == 9, "SDT checksum offset");
+_Static_assert(sizeof(asi_acpi_madt_header)    == 44,  "MADT header must be 44 bytes");
+_Static_assert(sizeof(asi_acpi_gicc)           == 82,  "GICC rev 6 must be 82 bytes");
+_Static_assert(offsetof(asi_acpi_gicc, acpi_processor_uid)               == 8,  "GICC UID offset");
+_Static_assert(offsetof(asi_acpi_gicc, vgic_maintenance_interrupt)       == 56, "GICC vGIC maint offset");
+_Static_assert(offsetof(asi_acpi_gicc, gicr_base_address)                == 60, "GICC GICR offset");
+_Static_assert(offsetof(asi_acpi_gicc, mpidr)                            == 68, "GICC MPIDR offset");
+_Static_assert(offsetof(asi_acpi_gicc, processor_power_efficiency_class) == 76, "GICC efficiency offset");
+_Static_assert(sizeof(asi_acpi_gicd)           == 24,  "GICD must be 24 bytes");
+_Static_assert(offsetof(asi_acpi_gicd, physical_base_address)            == 8,  "GICD base offset");
+_Static_assert(sizeof(asi_acpi_gicr)           == 16,  "GICR must be 16 bytes");
+_Static_assert(offsetof(asi_acpi_gicr, discovery_range_base)             == 4,  "GICR base offset");
+_Static_assert(offsetof(asi_acpi_gicr, discovery_range_length)           == 12, "GICR length offset");
+_Static_assert(sizeof(asi_acpi_gic_msi)        == 24,  "GIC MSI Frame must be 24 bytes");
+_Static_assert(offsetof(asi_acpi_gic_msi, physical_base_address)         == 8,  "MSI base offset");
+_Static_assert(offsetof(asi_acpi_gic_msi, spi_count)                     == 20, "MSI spi_count offset");
+_Static_assert(offsetof(asi_acpi_gic_msi, spi_base)                      == 22, "MSI spi_base offset");
+_Static_assert(sizeof(asi_acpi_gtdt)           == 104, "GTDT rev 3 must be 104 bytes");
+_Static_assert(offsetof(asi_acpi_gtdt, nonsecure_pl1_gsiv)               == 56, "GTDT NS EL1 offset");
+_Static_assert(offsetof(asi_acpi_gtdt, virtual_timer_gsiv)               == 64, "GTDT virt timer offset");
+_Static_assert(offsetof(asi_acpi_gtdt, platform_timer_count)             == 88, "GTDT plat timers offset");
+_Static_assert(sizeof(asi_acpi_pptt_processor) == 20,  "PPTT processor node must be 20 bytes");
+_Static_assert(sizeof(asi_acpi_pptt_cache)     == 28,  "PPTT cache node rev 3 must be 28 bytes");
+_Static_assert(offsetof(asi_acpi_pptt_cache, next_level_of_cache)        == 8,  "PPTT cache next_level offset");
+_Static_assert(offsetof(asi_acpi_pptt_cache, cache_id)                   == 24, "PPTT cache_id offset");
+_Static_assert(sizeof(asi_acpi_mcfg_header)    == 44,  "MCFG header must be 44 bytes");
+_Static_assert(sizeof(asi_acpi_mcfg_entry)     == 16,  "MCFG entry must be 16 bytes");
+_Static_assert(sizeof(asi_acpi_gas)            == 12,  "GAS must be 12 bytes");
+_Static_assert(sizeof(asi_acpi_dbg2_header)    == 44,  "DBG2 header must be 44 bytes");
+_Static_assert(sizeof(asi_acpi_dbg2_dev_info)  == 22,  "DBG2 dev_info must be 22 bytes");
+_Static_assert(sizeof(asi_acpi_spcr)           == 80,  "SPCR rev 2 must be 80 bytes");
+_Static_assert(offsetof(asi_acpi_spcr, interface_type)          == 36, "SPCR interface_type offset");
+_Static_assert(offsetof(asi_acpi_spcr, base_address)            == 40, "SPCR base_address offset");
+_Static_assert(offsetof(asi_acpi_spcr, interrupt_type)          == 52, "SPCR interrupt_type offset");
+_Static_assert(offsetof(asi_acpi_spcr, irq)                     == 53, "SPCR irq offset");
+_Static_assert(offsetof(asi_acpi_spcr, global_system_interrupt) == 54, "SPCR gsiv offset");
+_Static_assert(offsetof(asi_acpi_spcr, baud_rate)               == 58, "SPCR baud_rate offset");
+_Static_assert(offsetof(asi_acpi_spcr, terminal_type)           == 62, "SPCR terminal_type offset");
+_Static_assert(offsetof(asi_acpi_spcr, pci_device_id)           == 64, "SPCR pci_device_id offset");
+_Static_assert(offsetof(asi_acpi_spcr, pci_vendor_id)           == 66, "SPCR pci_vendor_id offset");
+_Static_assert(sizeof(asi_acpi_tpm2)           == 64,  "TPM2 rev 4 CRB table must be 64 bytes");
+_Static_assert(offsetof(asi_acpi_tpm2, platform_class)       == 36, "TPM2 platform_class offset");
+_Static_assert(offsetof(asi_acpi_tpm2, control_area_address) == 40, "TPM2 control_area_address offset");
+_Static_assert(offsetof(asi_acpi_tpm2, start_method)         == 48, "TPM2 start_method offset");
+_Static_assert(offsetof(asi_acpi_tpm2, start_method_params)  == 52, "TPM2 start_method_params offset");
+
+static int tests_run    = 0;
+static int tests_failed = 0;
+
+#define CHECK(cond, msg)                                                          \
+    do {                                                                          \
+        tests_run++;                                                              \
+        if (!(cond)) {                                                            \
+            fprintf(stderr, "FAIL [%s:%d]: %s\n", __FILE__, __LINE__, (msg));     \
+            tests_failed++;                                                       \
+        }                                                                         \
+    } while (0)
+
+static uint16_t rd16(const uint8_t *p)
+{
+    uint16_t v;
+    memcpy(&v, p, sizeof v);
+    return v;
+}
+
+static uint32_t rd32(const uint8_t *p)
+{
+    uint32_t v;
+    memcpy(&v, p, sizeof v);
+    return v;
+}
+
+static uint64_t rd64(const uint8_t *p)
+{
+    uint64_t v;
+    memcpy(&v, p, sizeof v);
+    return v;
+}
+
+static void test_gicv3_window_selection(void)
+{
+    uint64_t d = 0, r = 0;
+    asi_acpi_resolve_gicv3_window(36, &d, &r);
+    CHECK(d == 0xF00000000ULL, "36-bit GICD base == 0xF00000000");
+    CHECK(r == 0xF10000000ULL, "36-bit GICR base == 0xF10000000");
+
+    asi_acpi_resolve_gicv3_window(32, &d, &r);
+    CHECK(d == 0xF00000000ULL && r == 0xF10000000ULL, "<=36-bit selects low window");
+
+    asi_acpi_resolve_gicv3_window(40, &d, &r);
+    CHECK(d == 0x5000000000ULL, "40-bit GICD base == 0x5000000000");
+    CHECK(r == 0x5100000000ULL, "40-bit GICR base == 0x5100000000");
+
+    asi_acpi_resolve_gicv3_window(42, &d, &r);
+    CHECK(d == 0x5000000000ULL && r == 0x5100000000ULL, "42-bit selects high window");
+}
+
+static void test_madt_invariants_and_errors(void)
+{
+    uint8_t buf[8192];
+    const asi_soc_topology *p16 = asi_profile_find("t6041-16c");
+    const asi_soc_topology *p14 = asi_profile_find("t6041-14c");
+    CHECK(p16 != NULL && p14 != NULL, "t6041-16c and t6041-14c profiles exist");
+
+    int64_t n16 = asi_build_madt(buf, sizeof buf, p16);
+    CHECK(n16 > 0, "t6041-16c MADT builds");
+    CHECK(memcmp(buf, "APIC", 4) == 0, "MADT signature is APIC");
+    CHECK(buf[8] == 6, "MADT revision is 6");
+    CHECK(asi_acpi_checksum(buf, (size_t)n16) == 0, "MADT checksum valid");
+
+    int64_t n14 = asi_build_madt(buf, sizeof buf, p14);
+    CHECK(n14 > 0, "t6041-14c MADT builds");
+    CHECK(n16 - n14 == (int64_t)(2 * sizeof(asi_acpi_gicc)),
+          "16c vs 14c MADT differs by exactly 2 GICCs (164 bytes)");
+
+    /* Buffer too small */
+    CHECK(asi_build_madt(buf, (size_t)n14 - 1, p14) == ASI_ACPI_E_SMALL,
+          "MADT rejects undersized buffer");
+
+    /* Duplicate MPIDR rejection */
+    asi_soc_topology bad = *p16;
+    bad.clusters[2].mpidr_base = bad.clusters[1].mpidr_base;
+    CHECK(asi_build_madt(buf, sizeof buf, &bad) == ASI_ACPI_E_INVAL,
+          "MADT rejects duplicate MPIDRs across clusters");
+
+    /* MSI SPI window out of architectural range (> 1019) */
+    bad = *p16;
+    bad.msi_spi_base  = 900;
+    bad.msi_spi_count = 121; /* 900 + 121 - 1 = 1020 > 1019 */
+    CHECK(asi_build_madt(buf, sizeof buf, &bad) == ASI_ACPI_E_INVAL,
+          "MADT rejects MSI window exceeding SPI 1019");
+
+    /* MSI SPI base < 32 */
+    bad = *p16;
+    bad.msi_spi_base  = 16;
+    bad.msi_spi_count = 32;
+    CHECK(asi_build_madt(buf, sizeof buf, &bad) == ASI_ACPI_E_INVAL,
+          "MADT rejects MSI SPI base < 32");
+
+    /* Boot CPU index out of range */
+    bad = *p16;
+    bad.boot_cpu_index = 16;
+    CHECK(asi_build_madt(buf, sizeof buf, &bad) == ASI_ACPI_E_INVAL,
+          "MADT rejects boot_cpu_index >= ncpus");
+
+    /* Non-zero boot_cpu_index places boot CPU first */
+    bad = *p14;
+    bad.boot_cpu_index = 4;
+    int64_t nb = asi_build_madt(buf, sizeof buf, &bad);
+    CHECK(nb == n14 && asi_acpi_checksum(buf, (size_t)nb) == 0,
+          "MADT builds with non-zero boot_cpu_index");
+    /* GICD is first (24B at off 44), so first GICC is at 44 + 24 = 68 */
+    CHECK(rd32(buf + 68 + 8) == 4, "First GICC has boot_cpu_index UID == 4");
+}
+
+static void test_pptt_caches_and_hierarchy(void)
+{
+    uint8_t buf[8192];
+    const asi_soc_topology *p16 = asi_profile_find("t6041-16c");
+    int64_t len = asi_build_pptt(buf, sizeof buf, p16);
+    CHECK(len > 0, "t6041-16c PPTT builds");
+    CHECK(memcmp(buf, "PPTT", 4) == 0, "PPTT signature is PPTT");
+    CHECK(buf[8] == 3, "PPTT revision is 3");
+    CHECK(asi_acpi_checksum(buf, (size_t)len) == 0, "PPTT checksum valid");
+
+    /* Walk every node and validate processor hierarchy + L1I/L1D/L2 caches */
+    size_t off = 36;
+    int proc_nodes = 0, cache_nodes = 0;
+    int l1i_cnt = 0, l1d_cnt = 0, l2_cnt = 0;
+    uint32_t seen_cache_ids[64];
+    size_t n_cache_ids = 0;
+
+    while (off < (size_t)len) {
+        uint8_t type = buf[off];
+        uint8_t nlen = buf[off + 1];
+        CHECK(nlen >= 20 && off + nlen <= (size_t)len, "PPTT node bounds valid");
+        if (type == ASI_PPTT_TYPE_PROCESSOR) {
+            proc_nodes++;
+            uint32_t parent = rd32(buf + off + 8);
+            uint32_t npriv  = rd32(buf + off + 16);
+            CHECK(nlen == 20 + 4 * npriv, "PPTT proc length matches private resource count");
+            if (proc_nodes == 1) {
+                CHECK(parent == 0, "Root package has parent == 0");
+                CHECK(npriv == 0, "Root package has 0 private resources");
+            } else {
+                CHECK(parent >= 36 && parent < (uint32_t)len, "Proc parent offset in bounds");
+                CHECK(buf[parent] == ASI_PPTT_TYPE_PROCESSOR, "Proc parent is processor node");
+            }
+            for (uint32_t r = 0; r < npriv; r++) {
+                uint32_t roff = rd32(buf + off + 20 + 4 * r);
+                CHECK(roff >= 36 && roff < (uint32_t)len, "Private resource offset in bounds");
+                CHECK(buf[roff] == ASI_PPTT_TYPE_CACHE, "Private resource is cache node");
+            }
+        } else if (type == ASI_PPTT_TYPE_CACHE) {
+            cache_nodes++;
+            CHECK(nlen == 28, "PPTT rev 3 cache node is 28 bytes");
+            uint32_t flags = rd32(buf + off + 4);
+            uint32_t next  = rd32(buf + off + 8);
+            uint32_t csize = rd32(buf + off + 12);
+            uint32_t sets  = rd32(buf + off + 16);
+            uint8_t  assoc = buf[off + 20];
+            uint8_t  attr  = buf[off + 21];
+            uint16_t line  = rd16(buf + off + 22);
+            uint32_t cid   = rd32(buf + off + 24);
+            CHECK(flags == ASI_PPTT_CACHE_ALL_VALID, "Cache node has all rev 3 flags valid");
+            CHECK(csize == sets * assoc * line, "Cache size == sets * assoc * line_size");
+            CHECK(cid != 0, "Cache ID is non-zero");
+            for (size_t j = 0; j < n_cache_ids; j++)
+                CHECK(seen_cache_ids[j] != cid, "Cache ID is unique");
+            if (n_cache_ids < 64)
+                seen_cache_ids[n_cache_ids++] = cid;
+
+            uint8_t ctype = (attr >> 2) & 0x3u;
+            if (ctype == 1) {
+                l1i_cnt++;
+                CHECK(next != 0 && buf[next] == ASI_PPTT_TYPE_CACHE, "L1I points to L2 cache");
+            } else if (ctype == 0) {
+                l1d_cnt++;
+                CHECK(next != 0 && buf[next] == ASI_PPTT_TYPE_CACHE, "L1D points to L2 cache");
+            } else if (ctype == 2) {
+                l2_cnt++;
+                CHECK(next == 0, "L2 has next_level == 0");
+            }
+        } else {
+            CHECK(0, "Unexpected PPTT node type");
+        }
+        off += nlen;
+    }
+
+    CHECK(proc_nodes == 1 + 3 + 16, "t6041-16c PPTT has 20 processor nodes (1+3+16)");
+    CHECK(l2_cnt == 3, "t6041-16c PPTT has 3 shared L2 cache nodes");
+    CHECK(l1i_cnt == 16, "t6041-16c PPTT has 16 private L1I cache nodes");
+    CHECK(l1d_cnt == 16, "t6041-16c PPTT has 16 private L1D cache nodes");
+    CHECK(cache_nodes == 35, "t6041-16c PPTT has 35 total cache nodes");
+
+    /* Invalid cache geometry rejected */
+    asi_soc_topology bad = *p16;
+    bad.clusters[0].l2.size = 1000; /* Not divisible by 16 * 128 = 2048 */
+    CHECK(asi_build_pptt(buf, sizeof buf, &bad) == ASI_ACPI_E_INVAL,
+          "PPTT rejects non-divisible cache geometry");
+}
+
+static void test_gtdt_and_fadt_variants(void)
+{
+    uint8_t buf[512];
+    asi_soc_topology topo = *asi_profile_find("t6041-16c");
+
+    /* Standard ARM PPIs */
+    asi_topology_set_timer_preset(&topo, ASI_TIMER_STANDARD_ARM);
+    int64_t gn = asi_build_gtdt(buf, sizeof buf, &topo);
+    CHECK(gn == 104 && asi_acpi_checksum(buf, (size_t)gn) == 0, "GTDT rev 3 104B valid");
+    CHECK(rd32(buf + 48) == 29, "GTDT standard Sec EL1 == 29");
+    CHECK(rd32(buf + 56) == 30, "GTDT standard NS EL1 == 30");
+    CHECK((rd32(buf + 60) & ASI_GTDT_TIMER_ALWAYS_ON) != 0, "GTDT NS EL1 ALWAYS_ON set");
+    CHECK(rd32(buf + 64) == 27, "GTDT standard Virt == 27");
+    CHECK(rd32(buf + 72) == 26, "GTDT standard NS EL2 == 26");
+
+    /* NTASP timer convention */
+    asi_topology_set_timer_preset(&topo, ASI_TIMER_NTASP);
+    gn = asi_build_gtdt(buf, sizeof buf, &topo);
+    CHECK(gn == 104 && asi_acpi_checksum(buf, (size_t)gn) == 0, "GTDT NTASP valid");
+    CHECK(rd32(buf + 56) == 17, "GTDT NTASP NS EL1 == 17");
+    CHECK(rd32(buf + 64) == 18, "GTDT NTASP Virt == 18");
+
+    /* FADT PSCI SMC vs HVC + enforced HW_REDUCED_ACPI */
+    topo.fadt.flags = 0; /* Builder must still set HW_REDUCED_ACPI */
+    asi_topology_set_psci_conduit(&topo, ASI_PSCI_SMC);
+    int64_t fn = asi_build_fadt(buf, sizeof buf, &topo);
+    CHECK(fn == 276 && asi_acpi_checksum(buf, (size_t)fn) == 0, "FADT SMC 276B valid");
+    CHECK(buf[8] == 6 && buf[131] == 5, "FADT rev 6.5");
+    CHECK((rd32(buf + 112) & ASI_FADT_HW_REDUCED_ACPI) != 0, "FADT enforces HW_REDUCED_ACPI");
+    CHECK(rd16(buf + 129) == ASI_FADT_ARM_PSCI_COMPLIANT, "FADT SMC conduit clears HVC bit");
+
+    asi_topology_set_psci_conduit(&topo, ASI_PSCI_HVC);
+    fn = asi_build_fadt(buf, sizeof buf, &topo);
+    CHECK(fn == 276 && asi_acpi_checksum(buf, (size_t)fn) == 0, "FADT HVC 276B valid");
+    CHECK(rd16(buf + 129) == (ASI_FADT_ARM_PSCI_COMPLIANT | ASI_FADT_ARM_PSCI_USE_HVC),
+          "FADT HVC conduit sets PSCI_COMPLIANT | PSCI_USE_HVC");
+
+    /* S0ix Modern Standby (LOW_POWER_S0_IDLE_CAPABLE bit 21) */
+    CHECK(!topo.enable_s0ix, "enable_s0ix defaults to false");
+    CHECK((rd32(buf + 112) & ASI_FADT_LOW_POWER_S0) == 0,
+          "FADT LOW_POWER_S0_IDLE_CAPABLE clear by default");
+
+    /* Direct enable_s0ix = true sets bit 21 in fadt.c */
+    topo.enable_s0ix = true;
+    fn = asi_build_fadt(buf, sizeof buf, &topo);
+    CHECK(fn == 276 && asi_acpi_checksum(buf, (size_t)fn) == 0, "FADT S0ix 276B valid");
+    CHECK((rd32(buf + 112) & ASI_FADT_HW_REDUCED_ACPI) != 0,
+          "FADT S0ix preserves HW_REDUCED_ACPI");
+    CHECK((rd32(buf + 112) & ASI_FADT_LOW_POWER_S0) != 0,
+          "FADT S0ix sets LOW_POWER_S0_IDLE_CAPABLE (bit 21)");
+
+    /* Helper toggle back off clears bit 21 */
+    asi_topology_set_s0ix_enabled(&topo, false);
+    fn = asi_build_fadt(buf, sizeof buf, &topo);
+    CHECK(fn == 276 && asi_acpi_checksum(buf, (size_t)fn) == 0, "FADT S0ix-off 276B valid");
+    CHECK((rd32(buf + 112) & ASI_FADT_LOW_POWER_S0) == 0,
+          "FADT S0ix disabled clears LOW_POWER_S0_IDLE_CAPABLE");
+
+    /* FADT PM Profile checks: Mobile (2) for MacBook profiles, Desktop (1) for Desktop/QEMU */
+    {
+        static const char *mobile_profiles[] = {
+            "t8112-8c", "t6041-16c", "t6041-14c", "t6021-12c", "t8103-8c"
+        };
+        static const char *desktop_profiles[] = {
+            "t8132-10c", "qemu-m4max"
+        };
+        for (size_t i = 0; i < sizeof(mobile_profiles) / sizeof(mobile_profiles[0]); i++) {
+            const asi_soc_topology *mp = asi_profile_find(mobile_profiles[i]);
+            CHECK(mp != NULL, "Mobile profile exists");
+            if (mp) {
+                int64_t mfn = asi_build_fadt(buf, sizeof buf, mp);
+                CHECK(mfn == 276 && asi_acpi_checksum(buf, (size_t)mfn) == 0,
+                      "Mobile profile FADT valid");
+                CHECK(buf[45] == ASI_FADT_PM_MOBILE,
+                      "MacBook profile FADT preferred_pm_profile == ASI_FADT_PM_MOBILE (2)");
+            }
+        }
+        for (size_t i = 0; i < sizeof(desktop_profiles) / sizeof(desktop_profiles[0]); i++) {
+            const asi_soc_topology *dp = asi_profile_find(desktop_profiles[i]);
+            CHECK(dp != NULL, "Desktop/QEMU profile exists");
+            if (dp) {
+                int64_t dfn = asi_build_fadt(buf, sizeof buf, dp);
+                CHECK(dfn == 276 && asi_acpi_checksum(buf, (size_t)dfn) == 0,
+                      "Desktop/QEMU profile FADT valid");
+                CHECK(buf[45] == ASI_FADT_PM_DESKTOP,
+                      "Desktop/QEMU profile FADT preferred_pm_profile == ASI_FADT_PM_DESKTOP (1)");
+            }
+        }
+    }
+}
+
+static void test_mcfg_dbg2_and_dynamic_sku(void)
+{
+    uint8_t buf[8192];
+    char asl[65536];
+
+    /* Build a custom runtime 20-core Ultra-like topology (4E + 8P + 8P) */
+    asi_soc_topology dyn = *asi_profile_find("t6041-16c");
+    dyn.name = "custom-20c";
+    dyn.clusters[1].ncores = 8;
+    dyn.clusters[2].ncores = 8;
+    CHECK(asi_topology_cpu_count(&dyn) == 20, "Dynamic 20c topology reports 20 CPUs");
+
+    int64_t mn = asi_build_madt(buf, sizeof buf, &dyn);
+    CHECK(mn > 0 && asi_acpi_checksum(buf, (size_t)mn) == 0, "Dynamic 20c MADT builds");
+    /* Verify GICR length == 20 * 0x20000 = 0x280000 */
+    size_t gicr_off = 44 + 24 + 20 * 82;
+    CHECK(buf[gicr_off] == ASI_MADT_TYPE_GICR, "20c GICR entry at expected offset");
+    CHECK(rd32(buf + gicr_off + 12) == 20u * 0x20000u, "20c GICR length == 0x280000");
+
+    int64_t pn = asi_build_pptt(buf, sizeof buf, &dyn);
+    CHECK(pn > 0 && asi_acpi_checksum(buf, (size_t)pn) == 0, "Dynamic 20c PPTT builds");
+
+    int64_t an = asi_build_dsdt_asl(asl, sizeof asl, &dyn);
+    CHECK(an > 0, "Dynamic 20c DSDT ASL builds");
+    CHECK(strstr(asl, "Device (CP13)") != NULL, "20c DSDT emits 4-char CP13 for CPU 19");
+    CHECK(strstr(asl, "Device (XHC1)") != NULL, "T6041 DSDT emits XHC1 (PNP0D10)");
+    CHECK(strstr(asl, "Name (_CID, \"APPL0003\")") != NULL, "T6041 DSDT emits ANS0 _CID APPL0003");
+    CHECK(strstr(asl, "Device (AUD0)") != NULL, "T6041 DSDT emits AUD0");
+    CHECK(strstr(asl, "Device (PEP0)") != NULL, "T6041 DSDT emits PEP0");
+    CHECK(strstr(asl, "Device (SMC0)") != NULL, "T6041 DSDT emits SMC0");
+    CHECK(strstr(asl, "Device (UCM0)") != NULL, "T6041 DSDT emits UCM0");
+    CHECK(strstr(asl, "Device (CAM0)") != NULL, "T6041 DSDT emits CAM0");
+    CHECK(strstr(asl, "Name (_HID, \"APC06041\")") != NULL, "T6041 CAM0 _HID is APC06041");
+    CHECK(strstr(asl, "Name (_CID, \"APPL000B\")") != NULL, "T6041 CAM0 _CID is APPL000B");
+    CHECK(strstr(asl, "Device (ATC0)") != NULL, "T6041 DSDT emits ATC0");
+    CHECK(strstr(asl, "Device (ATC1)") != NULL, "T6041 DSDT emits ATC1");
+    CHECK(strstr(asl, "Name (_HID, \"APPL000C\")") != NULL, "T6041 ATC0/ATC1 _HID is APPL000C");
+    CHECK(strstr(asl, "0x0000000382A90000") != NULL, "T6041 ATC0 has real atc-phy0 MMIO 0x382A90000");
+    CHECK(strstr(asl, "0x000000038AA90000") != NULL, "T6041 ATC1 has real atc-phy1 MMIO 0x38AA90000");
+    CHECK(strstr(asl, "Name (_LPI,") == NULL, "Default DSDT omits _LPI when enable_s0ix is false");
+    CHECK(strstr(asl, "Device (TPM0)") != NULL, "T6041 DSDT emits TPM0");
+    CHECK(strstr(asl, "Name (_HID, \"MSFT0101\")") != NULL, "TPM0 _HID is MSFT0101");
+    CHECK(strstr(asl, "Name (TPMF, 0x54504D30)") != NULL, "TPM0 defaults to disabled TPMF=0x54504D30");
+    CHECK(strstr(asl, "Method (_DSM, 4, Serialized)") != NULL, "TPM0 emits _DSM method");
+    CHECK(strstr(asl, "3DDDFAA6-361B-4EB4-A424-8D10089D1653") != NULL, "TPM0 _DSM implements TCG PPI UUID");
+    CHECK(strstr(asl, "376054ED-CC13-4675-901C-4756D7F2D45D") != NULL, "TPM0 _DSM implements TCG Memory Clear UUID");
+    CHECK(strstr(asl, "CF8E16A5-C1E8-4E25-B712-4F54A96702C8") != NULL, "TPM0 _DSM implements TCG HINF UUID");
+    CHECK(strstr(asl, "Return (\"1.3\")") != NULL, "TPM0 _DSM reports TCG PPI version 1.3");
+    CHECK(dyn.msi_spi_base == 512u && dyn.msi_spi_count == 192u,
+          "T6041 MADT MSI frame shrunk to 192 SPIs [512..703]");
+
+    /* TPM2 table + --enable-tpm / --enable-cam toggle checks */
+    asi_soc_topology t8112 = *asi_profile_find("t8112-8c");
+    int64_t tn = asi_build_tpm2(buf, sizeof buf, &t8112);
+    CHECK(tn == 64 && memcmp(buf, "TPM2", 4) == 0 && buf[8] == 4, "TPM2 rev 4 64B header valid");
+    CHECK(asi_acpi_checksum(buf, (size_t)tn) == 0, "TPM2 checksum valid");
+    CHECK(rd16(buf + 36) == 0 && rd16(buf + 38) == 0, "TPM2 platform_class=0 reserved=0");
+    CHECK(rd64(buf + 40) == 0x00000000F4000040ULL, "TPM2 control_area_address == 0xF4000040");
+    CHECK(rd32(buf + 48) == 7u, "TPM2 start_method == 7 (CRB)");
+    CHECK(asi_build_tpm2(buf, 63, &t8112) == ASI_ACPI_E_SMALL, "TPM2 rejects undersized buffer");
+    asi_topology_set_tpm_enabled(&t8112, true);
+    asi_topology_set_device_enabled(&t8112, "CAM0", true);
+    an = asi_build_dsdt_asl(asl, sizeof asl, &t8112);
+    CHECK(an > 0, "T8112 DSDT with TPM0 + CAM0 enabled builds");
+    CHECK(strstr(asl, "Name (TPMF, 0x54504D31)") != NULL, "TPM0 enabled sets TPMF=0x54504D31");
+    CHECK(strstr(asl, "Name (_HID, \"APC08112\")") != NULL, "T8112 CAM0 _HID is APC08112");
+    CHECK(strstr(asl, "Device (ATC0)") != NULL, "T8112 DSDT emits ATC0");
+    CHECK(strstr(asl, "Device (ATC1)") != NULL, "T8112 DSDT emits ATC1");
+    CHECK(strstr(asl, "0x0000000382A90000") != NULL, "T8112 ATC0 has real atc-phy0 MMIO 0x382A90000");
+    CHECK(strstr(asl, "0x0000000502A90000") != NULL, "T8112 ATC1 has real atc-phy1 MMIO 0x502A90000");
+
+    /* T8112 AUD0 6-BAR + 2-IRQ, CAM0 dart-isp, SENR @ 0xF4008000, TZ00, LID0, GED0, AWFL dynamic _STA */
+    {
+        const asi_soc_topology *t8112_def = asi_profile_find("t8112-8c");
+        int64_t tn_def = asi_build_dsdt_asl(asl, sizeof asl, t8112_def);
+        CHECK(tn_def > 0, "T8112 default DSDT builds");
+        /* SENR OperationRegion & all 15 EL2 sensor fields */
+        CHECK(strstr(asl, "OperationRegion (SENR, SystemMemory, 0x00000000F4008000, 0x00000100)") != NULL,
+              "T8112 DSDT emits SENR OperationRegion @ 0xF4008000 size 0x100");
+        CHECK(strstr(asl, "BLDP,   32,") != NULL && strstr(asl, "BLKB,   32,") != NULL &&
+              strstr(asl, "ALSL,   32,") != NULL && strstr(asl, "SCAP,   32,") != NULL &&
+              strstr(asl, "LIDC,   32,") != NULL && strstr(asl, "HANG,   32,") != NULL &&
+              strstr(asl, "TMPC,   32,") != NULL && strstr(asl, "TMPG,   32,") != NULL &&
+              strstr(asl, "TMPB,   32,") != NULL && strstr(asl, "ACON,   32,") != NULL &&
+              strstr(asl, "EVTS,   32,") != NULL && strstr(asl, "Offset (0x30),") != NULL &&
+              strstr(asl, "AMIC,   32,") != NULL && strstr(asl, "ASTS,   32,") != NULL &&
+              strstr(asl, "Offset (0x40),") != NULL && strstr(asl, "FLGL,   32,") != NULL &&
+              strstr(asl, "FLGH,   32") != NULL,
+              "T8112 SENR defines all 15 DWord fields at exact offsets +0x00..+0x44");
+        /* TZ00 ThermalZone with mandatory _TMP safety clamp */
+        CHECK(strstr(asl, "ThermalZone (TZ00)") != NULL, "T8112 DSDT emits ThermalZone TZ00");
+        CHECK(strstr(asl, "Name (_TZP, 50)") != NULL &&
+              strstr(asl, "Name (_CRT, 3832)") != NULL &&
+              strstr(asl, "Name (_HOT, 3782)") != NULL &&
+              strstr(asl, "Name (_PSV, 3682)") != NULL &&
+              strstr(asl, "Name (_TC1, 1)") != NULL &&
+              strstr(asl, "Name (_TC2, 2)") != NULL &&
+              strstr(asl, "Name (_TSP, 50)") != NULL,
+              "TZ00 defines _TZP/_CRT/_HOT/_PSV/_TC1/_TC2/_TSP");
+        CHECK(strstr(asl, "If ((Local0 < 2732) || (Local0 > 4032))") != NULL &&
+              strstr(asl, "Return (3082)") != NULL,
+              "TZ00._TMP implements 2732..4032 (0..130C) safety clamp above _CRT (3832 / 110C)");
+        /* LID0, ADP0 & GED0 (events 0x01 LID, 0x02 AC, 0x04 THERM_TRIP) */
+        CHECK(strstr(asl, "Device (LID0)") != NULL && strstr(asl, "Name (_HID, \"PNP0C0D\")") != NULL &&
+              strstr(asl, "If (\\_SB.LIDC == 1)") != NULL,
+              "T8112 DSDT emits LID0 (PNP0C0D) reading LIDC");
+        CHECK(strstr(asl, "Device (ADP0)") != NULL && strstr(asl, "Name (_HID, \"ACPI0003\")") != NULL &&
+              strstr(asl, "Method (_PSR, 0, NotSerialized)") != NULL &&
+              strstr(asl, "If (\\_SB.ACON != 0)") != NULL,
+              "T8112 DSDT emits ADP0 (ACPI0003) reading ACON");
+        CHECK(strstr(asl, "Device (GED0)") != NULL && strstr(asl, "Name (_HID, \"ACPI0013\")") != NULL &&
+              strstr(asl, "Interrupt (ResourceConsumer, Edge, ActiveHigh, Exclusive) { 716 }") != NULL &&
+              strstr(asl, "Notify (\\_SB.LID0, 0x80)") != NULL &&
+              strstr(asl, "Notify (\\_SB.ADP0, 0x80)") != NULL &&
+              strstr(asl, "Notify (\\_SB.SMC0, 0x80)") != NULL &&
+              strstr(asl, "Notify (\\_SB.TZ00, 0x80)") != NULL,
+              "T8112 DSDT emits GED0 dispatching 0x01 LID0, 0x02 ADP0/SMC0, 0x04 TZ00");
+        /* PEP0 0x80000 E/P-cluster DVFS MMIO, AGX0 SGX+gfx-asc, ATC1 +atc-phy1, UCM0 _UPC/_PLD, XHC0 */
+        const char *xhc0_pos = strstr(asl, "Device (XHC0)");
+        const char *xhc1_pos = strstr(asl, "Device (XHC1)");
+        CHECK(xhc0_pos != NULL && xhc1_pos != NULL && xhc0_pos < xhc1_pos, "T8112 emits XHC0 before XHC1");
+        if (xhc0_pos && xhc1_pos) {
+            CHECK(strstr(xhc0_pos, "0x0000000382280000") < xhc1_pos &&
+                  strstr(xhc0_pos, "{ 740 }") < xhc1_pos &&
+                  strstr(xhc0_pos, "\\_SB.AWFL & 0x00200000") < xhc1_pos,
+                  "T8112 XHC0 exposes 0x382280000, IRQ 740, gated by AWFL_XHC0 (bit 21, tethered=_STA 0x00)");
+        }
+        const char *agx0_pos = strstr(asl, "Device (AGX0)");
+        const char *aud0_pos_chk = strstr(asl, "Device (AUD0)");
+        CHECK(agx0_pos != NULL && aud0_pos_chk != NULL && agx0_pos < aud0_pos_chk, "T8112 emits AGX0 before AUD0");
+        if (agx0_pos && aud0_pos_chk) {
+            const char *sgx_m = strstr(agx0_pos, "0x0000000204000000");
+            const char *asc_m = strstr(agx0_pos, "0x0000000206400000");
+            CHECK(sgx_m != NULL && asc_m != NULL && sgx_m < asc_m && asc_m < aud0_pos_chk,
+                  "T8112 AGX0 keeps SGX 0x204000000 at BAR0 and adds gfx-asc 0x206400000 at BAR1");
+        }
+        const char *pep0_pos_chk = strstr(asl, "Device (PEP0)");
+        const char *smc0_pos_chk = strstr(asl, "Device (SMC0)");
+        if (pep0_pos_chk && smc0_pos_chk) {
+            CHECK(strstr(pep0_pos_chk, "0x0000000210E7FFFF") < smc0_pos_chk &&
+                  strstr(pep0_pos_chk, "0x0000000211E7FFFF") < smc0_pos_chk &&
+                  strstr(pep0_pos_chk, "0x0000000000080000") < smc0_pos_chk,
+                  "T8112 PEP0 expands E-cluster and P-cluster MMIO to 0x80000");
+        }
+        const char *ucm0_pos = strstr(asl, "Device (UCM0)");
+        const char *cam0_pos_chk = strstr(asl, "Device (CAM0)");
+        if (ucm0_pos && cam0_pos_chk) {
+            CHECK(strstr(ucm0_pos, "Name (_UPC,") < cam0_pos_chk &&
+                  strstr(ucm0_pos, "Name (_PLD,") < cam0_pos_chk &&
+                  strstr(ucm0_pos, "Device (CON0)") < cam0_pos_chk &&
+                  strstr(ucm0_pos, "Device (CON1)") < cam0_pos_chk,
+                  "T8112 UCM0 defines _UPC/_PLD and child Type-C connectors CON0 & CON1");
+        }
+        const char *atc1_pos_chk = strstr(asl, "Device (ATC1)");
+        const char *tpm0_pos_chk = strstr(asl, "Device (TPM0)");
+        if (atc1_pos_chk && tpm0_pos_chk) {
+            CHECK(strstr(atc1_pos_chk, "0x0000000503000000") < tpm0_pos_chk &&
+                  strstr(atc1_pos_chk, "0x000000050303FFFF") < tpm0_pos_chk,
+                  "T8112 ATC1 adds non-overlapping atc-phy1 core 0x503000000 (size 0x40000)");
+        }
+        /* Must NOT emit duplicate BAT0 (PNP0C0A) or ACPI0008 */
+        CHECK(strstr(asl, "PNP0C0A") == NULL && strstr(asl, "Device (BAT0)") == NULL,
+              "DSDT does not emit duplicate BAT0 / PNP0C0A");
+        CHECK(strstr(asl, "ACPI0008") == NULL,
+              "DSDT does not emit ACPI0008 (ALS owned by AppleInput VHF HID Sensor)");
+        /* AUD0 6 BARs + 2 IRQs (760 + 359) */
+        const char *aud0_pos = strstr(asl, "Device (AUD0)");
+        const char *pep0_pos = strstr(asl, "Device (PEP0)");
+        CHECK(aud0_pos != NULL && pep0_pos != NULL && aud0_pos < pep0_pos, "T8112 emits AUD0 before PEP0");
+        if (aud0_pos && pep0_pos) {
+            CHECK(strstr(aud0_pos, "0x0000000238200000") < pep0_pos &&
+                  strstr(aud0_pos, "0x0000000238400000") < pep0_pos &&
+                  strstr(aud0_pos, "0x0000000235014000") < pep0_pos &&
+                  strstr(aud0_pos, "0x000000023501C000") < pep0_pos &&
+                  strstr(aud0_pos, "0x000000024A980000") < pep0_pos &&
+                  strstr(aud0_pos, "0x0000000238300000") < pep0_pos,
+                  "T8112 AUD0 exposes all 6 BARs including admac-aop-audio (0x24A980000) and mca-switch-dma (0x238300000)");
+            CHECK(strstr(aud0_pos, "{ 760 }") < pep0_pos &&
+                  strstr(aud0_pos, "{ 359 }") < pep0_pos,
+                  "T8112 AUD0 exposes both IRQ 760 (admac-sio) and IRQ 359 (admac-aop-audio)");
+            CHECK(strstr(aud0_pos, "\\_SB.AWFL & 0x00040000") < pep0_pos,
+                  "T8112 AUD0 _STA dynamically gated on AWFL bit 18 (0x00040000)");
+        }
+        /* CAM0 dart-isp explicit BAR */
+        const char *cam0_pos = strstr(asl, "Device (CAM0)");
+        const char *atc0_pos_def = strstr(asl, "Device (ATC0)");
+        CHECK(cam0_pos != NULL && atc0_pos_def != NULL && cam0_pos < atc0_pos_def,
+              "T8112 emits CAM0 before ATC0");
+        if (cam0_pos && atc0_pos_def) {
+            CHECK(strstr(cam0_pos, "0x000000022C4A8000") < atc0_pos_def,
+                  "T8112 CAM0 explicitly exposes dart-isp (0x22C4A8000)");
+            CHECK(strstr(cam0_pos, "\\_SB.AWFL & 0x00080000") < atc0_pos_def,
+                  "T8112 CAM0 _STA dynamically gated on AWFL bit 19 (0x00080000)");
+        }
+        /* Dynamic AWFL marker & ATC0 tether protection */
+        CHECK(strstr(asl, "Name (AWFL, 0xA5000000)") != NULL,
+              "T8112 DSDT emits patchable AWFL marker 0xA5000000");
+        CHECK(strstr(asl, "\\_SB.AWFL & 0x00010000") != NULL &&
+              strstr(asl, "\\_SB.AWFL & 0x00020000") != NULL &&
+              strstr(asl, "\\_SB.AWFL & 0x00100000") != NULL,
+              "T8112 DSDT gates AGX0 (bit 16), PEP0/SMC0/UCM0 (bit 17), ATC1 (bit 20) on AWFL");
+        if (atc0_pos_def) {
+            const char *atc1_pos_def = strstr(asl, "Device (ATC1)");
+            CHECK(atc1_pos_def != NULL && atc0_pos_def < atc1_pos_def, "ATC0 precedes ATC1");
+            const char *atc0_awfl = strstr(atc0_pos_def, "AWFL");
+            CHECK(atc0_awfl == NULL || atc0_awfl > atc1_pos_def,
+                  "ATC0 (Port 0 debug tether) is NEVER gated on AWFL");
+        }
+    }
+
+    /* S0ix (_LPI) + DP Alt-Mode (Port 1 ATC1 enabled, Port 0 tether ATC0 stays protected) */
+    asi_soc_topology s0ix = *asi_profile_find("t8112-8c");
+    asi_topology_set_s0ix_enabled(&s0ix, true);
+    asi_topology_set_device_enabled(&s0ix, "ATC1", true);
+    an = asi_build_dsdt_asl(asl, sizeof asl, &s0ix);
+    CHECK(an > 0, "T8112 DSDT with S0ix + DP Alt-Mode builds");
+    CHECK(strstr(asl, "Name (_LPI, Package ()") != NULL, "S0ix DSDT emits _LPI on CPU devices");
+    CHECK(strstr(asl, "0x0000000000000001") != NULL, "S0ix _LPI emits LPI 1 PSCI standby 0x00000001");
+    CHECK(strstr(asl, "0x0000000000010001") != NULL, "S0ix _LPI emits LPI 2 PSCI retention 0x00010001");
+    CHECK(strstr(asl, "\"WFI Standby\"") != NULL, "S0ix _LPI emits WFI Standby state name");
+    CHECK(strstr(asl, "\"Core Retention\"") != NULL, "S0ix _LPI emits Core Retention state name");
+    const char *lpi2_pos = strstr(asl, "1000,\n                            100,\n                            1,\n                            1,");
+    CHECK(lpi2_pos != NULL, "S0ix _LPI State 2 (PSCI StateType=1 power-down) sets Arch. Context Lost Flags=1");
+    const char *atc0_pos = strstr(asl, "Device (ATC0)");
+    const char *atc1_pos = strstr(asl, "Device (ATC1)");
+    CHECK(atc0_pos != NULL && atc1_pos != NULL && atc0_pos < atc1_pos,
+          "DSDT emits ATC0 before ATC1");
+    if (atc0_pos && atc1_pos) {
+        const char *atc0_sta = strstr(atc0_pos, "Return (0x00)");
+        CHECK(atc0_sta != NULL && atc0_sta < atc1_pos,
+              "DP Alt-Mode safe default keeps Port 0 tether ATC0 _STA = 0x00");
+        CHECK(strstr(atc1_pos, "Return (0x0F)") != NULL,
+              "DP Alt-Mode enabled sets Port 1 ATC1 _STA = 0x0F");
+    }
+
+    /* MCFG single & invalid checks */
+    int64_t cn = asi_build_mcfg(buf, sizeof buf, &dyn);
+    CHECK(cn == 60 && asi_acpi_checksum(buf, (size_t)cn) == 0, "MCFG 1 entry == 60 bytes");
+    CHECK(rd64(buf + 44) == 0x1CB0000000ULL, "MCFG ECAM == 0x1CB0000000");
+
+    dyn.pcie[0].bus_min = 5;
+    dyn.pcie[0].bus_max = 4;
+    CHECK(asi_build_mcfg(buf, sizeof buf, &dyn) == ASI_ACPI_E_INVAL,
+          "MCFG rejects bus_min > bus_max");
+
+    /* DBG2 PL011 check on qemu-m4max */
+    const asi_soc_topology *q = asi_profile_find("qemu-m4max");
+    int64_t dn = asi_build_dbg2(buf, sizeof buf, q);
+    CHECK(dn > 0 && asi_acpi_checksum(buf, (size_t)dn) == 0, "DBG2 builds for qemu-m4max");
+    CHECK(rd16(buf + 44 + 14) == ASI_DBG2_SUBTYPE_PL011, "qemu-m4max DBG2 subtype is PL011");
+    CHECK(rd64(buf + 44 + 22 + 4) == 0x09000000ULL, "qemu-m4max DBG2 GAS base == 0x09000000");
+
+    /* SPCR + PL011 DBG2 for Wave 1 EL2 VUART0 @ 0xF400C000 (SPI 717) */
+    {
+        CHECK(ASI_PLAT_VUART0_SPI == 717u, "ASI_PLAT_VUART0_SPI == 717");
+        CHECK(ASI_VUART0_BASE == 0xF400C000ULL, "ASI_VUART0_BASE == 0xF400C000");
+        CHECK(SENR_CAP_VUART_PL011 == (1u << 8), "SENR_CAP_VUART_PL011 == BIT(8)");
+        CHECK(SENR_CAP_STANDALONE_XHC0 == (1u << 9), "SENR_CAP_STANDALONE_XHC0 == BIT(9)");
+        CHECK(ASI_ACPI_AWFL_XHC0 == (1u << 21), "ASI_ACPI_AWFL_XHC0 == BIT(21)");
+
+        asi_soc_topology vu = *asi_profile_find("t8112-8c");
+        asi_topology_set_vuart_pl011(&vu);
+        int64_t sn = asi_build_spcr(buf, sizeof buf, &vu);
+        CHECK(sn == 80, "SPCR rev 2 is 80 bytes");
+        CHECK(memcmp(buf, "SPCR", 4) == 0 && buf[8] == 2, "SPCR signature & rev 2 valid");
+        CHECK(asi_acpi_checksum(buf, (size_t)sn) == 0, "SPCR checksum valid");
+        CHECK(buf[36] == ASI_SPCR_IFACE_PL011, "SPCR interface type is 0x03 (ARM PL011)");
+        CHECK(buf[40] == 0 && buf[41] == 32 && buf[42] == 0 && buf[43] == 3,
+              "SPCR GAS is 32-bit DWORD SystemMemory");
+        CHECK(rd64(buf + 44) == 0xF400C000ULL, "SPCR GAS base == 0xF400C000");
+        CHECK(buf[52] == ASI_SPCR_INT_ARMH_GIC && buf[53] == 0, "SPCR uses ARMH GIC interrupt (IRQ=0)");
+        CHECK(rd32(buf + 54) == 717u, "SPCR GSIV == 717");
+        CHECK(buf[58] == 7u && buf[59] == 0u && buf[60] == 1u && buf[61] == 0u && buf[62] == 1u,
+              "SPCR is 115200 8N1 no-flow VT100+");
+        CHECK(rd16(buf + 64) == 0xFFFFu && rd16(buf + 66) == 0xFFFFu,
+              "SPCR marks non-PCI device (0xFFFF/0xFFFF)");
+        CHECK(asi_build_spcr(buf, 79, &vu) == ASI_ACPI_E_SMALL, "SPCR rejects undersized buffer");
+
+        int64_t vdn = asi_build_dbg2(buf, sizeof buf, &vu);
+        CHECK(vdn > 44 && asi_acpi_checksum(buf, (size_t)vdn) == 0, "VUART DBG2 builds & checksums");
+        CHECK(rd16(buf + 44 + 14) == ASI_DBG2_SUBTYPE_PL011, "VUART DBG2 subtype is PL011 (0x0003)");
+        CHECK(rd64(buf + 44 + 22 + 4) == 0xF400C000ULL, "VUART DBG2 GAS base == 0xF400C000");
+        CHECK(rd32(buf + 44 + 34) == ASI_VUART0_SIZE, "VUART DBG2 address size == 0x1000");
+    }
+
+    /* DSDT rejects invalid mmio32_host < mmio32_bus */
+    asi_soc_topology bad_pci = *asi_profile_find("t6041-16c");
+    bad_pci.pcie[0].mmio32_host = 0x10000000ULL;
+    bad_pci.pcie[0].mmio32_bus  = 0x80000000ULL;
+    CHECK(asi_build_dsdt_asl(asl, sizeof asl, &bad_pci) == ASI_ACPI_E_INVAL,
+          "DSDT rejects negative PCIe _TRA (host < bus)");
+    CHECK(asi_build_dsdt_asl(asl, 64, q) == ASI_ACPI_E_SMALL,
+          "DSDT rejects undersized ASL buffer");
+}
+
+static void test_all_builtin_profiles(void)
+{
+    uint8_t buf[16384];
+    char asl[65536];
+    CHECK(asi_profile_count() == 7, "7 built-in profiles registered");
+
+    for (size_t i = 0; i < asi_profile_count(); i++) {
+        const asi_soc_topology *p = asi_profile_at(i);
+        CHECK(p != NULL && p->name != NULL, "Profile entry valid");
+        CHECK(asi_profile_find(p->name) == p, "Profile lookup by name works");
+
+        int64_t n;
+        n = asi_build_madt(buf, sizeof buf, p);
+        CHECK(n > 0 && asi_acpi_checksum(buf, (size_t)n) == 0, "Profile MADT ok");
+        n = asi_build_pptt(buf, sizeof buf, p);
+        CHECK(n > 0 && asi_acpi_checksum(buf, (size_t)n) == 0, "Profile PPTT ok");
+        n = asi_build_gtdt(buf, sizeof buf, p);
+        CHECK(n == 104 && asi_acpi_checksum(buf, (size_t)n) == 0, "Profile GTDT ok");
+        n = asi_build_fadt(buf, sizeof buf, p);
+        CHECK(n == 276 && asi_acpi_checksum(buf, (size_t)n) == 0, "Profile FADT ok");
+        n = asi_build_mcfg(buf, sizeof buf, p);
+        CHECK(n >= 60 && asi_acpi_checksum(buf, (size_t)n) == 0, "Profile MCFG ok");
+        n = asi_build_dbg2(buf, sizeof buf, p);
+        CHECK(n > 44 && asi_acpi_checksum(buf, (size_t)n) == 0, "Profile DBG2 ok");
+        n = asi_build_tpm2(buf, sizeof buf, p);
+        CHECK(n == 64 && asi_acpi_checksum(buf, (size_t)n) == 0, "Profile TPM2 ok");
+        n = asi_build_dsdt_asl(asl, sizeof asl, p);
+        CHECK(n > 0, "Profile DSDT ASL ok");
+    }
+}
+
+static void test_no_mmio_overlaps_all_profiles(void)
+{
+    typedef struct {
+        uint64_t    base;
+        uint64_t    end;
+        const char *owner;
+    } mmio_span;
+
+    for (size_t i = 0; i < asi_profile_count(); i++) {
+        const asi_soc_topology *p = asi_profile_at(i);
+        mmio_span spans[128];
+        size_t nspans = 0;
+
+        uint64_t gicd = 0, gicr = 0;
+        asi_acpi_resolve_gicv3_window(p->vaddr_bits, &gicd, &gicr);
+        if (p->gicd_override) gicd = p->gicd_override;
+        if (p->gicr_override) gicr = p->gicr_override;
+        uint32_t ncpus = asi_topology_cpu_count(p);
+        uint32_t stride = p->gicr_stride ? p->gicr_stride : ASI_GICR_STRIDE_DEFAULT;
+
+        spans[nspans++] = (mmio_span){ gicd, gicd + 0x10000ULL - 1ULL, "GICD" };
+        spans[nspans++] = (mmio_span){ gicr, gicr + (uint64_t)ncpus * stride - 1ULL, "GICR" };
+        if (p->msi_doorbell)
+            spans[nspans++] = (mmio_span){ p->msi_doorbell, p->msi_doorbell + 0x1000ULL - 1ULL, "MSI" };
+
+        if (p->has_uart && p->uart.size)
+            spans[nspans++] = (mmio_span){ p->uart.base, p->uart.base + p->uart.size - 1ULL, "COM0" };
+
+        for (uint32_t k = 0; k < p->npcie; k++) {
+            const asi_pcie_desc *pc = &p->pcie[k];
+            spans[nspans++] = (mmio_span){ pc->ecam_base, pc->ecam_base + pc->ecam_size - 1ULL, "PCI_ECAM" };
+            if (pc->mmio32_size)
+                spans[nspans++] = (mmio_span){ pc->mmio32_host, pc->mmio32_host + pc->mmio32_size - 1ULL, "PCI_MMIO32" };
+            if (pc->mmio64_size)
+                spans[nspans++] = (mmio_span){ pc->mmio64_base, pc->mmio64_base + pc->mmio64_size - 1ULL, "PCI_MMIO64" };
+        }
+
+        for (uint32_t s = 0; s < p->nstubs && s < ASI_ACPI_MAX_STUBS; s++) {
+            const asi_device_stub *st = &p->stubs[s];
+            const uint64_t bases[6] = {
+                st->mmio_base, st->mmio2_base, st->mmio3_base,
+                st->mmio4_base, st->mmio5_base, st->mmio6_base
+            };
+            const uint64_t sizes[6] = {
+                st->mmio_size, st->mmio2_size, st->mmio3_size,
+                st->mmio4_size, st->mmio5_size, st->mmio6_size
+            };
+            for (int r = 0; r < 6; r++) {
+                if (sizes[r] > 0) {
+                    CHECK(bases[r] <= UINT64_MAX - sizes[r], "Stub MMIO does not overflow 64-bit");
+                    spans[nspans++] = (mmio_span){ bases[r], bases[r] + sizes[r] - 1ULL, st->name };
+                }
+            }
+        }
+
+        if (p->tpm.present) {
+            uint64_t tbase = p->tpm.base ? p->tpm.base : ASI_TPM2_DEFAULT_BASE;
+            uint64_t tsize = p->tpm.size ? p->tpm.size : ASI_TPM2_DEFAULT_SIZE;
+            spans[nspans++] = (mmio_span){ tbase, tbase + tsize - 1ULL, "TPM0" };
+        }
+
+        if (p->el2_sensor.present) {
+            uint64_t sbase = p->el2_sensor.base ? p->el2_sensor.base : ASI_EL2_SENSOR_MMIO_BASE;
+            uint64_t ssize = p->el2_sensor.size ? p->el2_sensor.size : ASI_EL2_SENSOR_MMIO_SIZE;
+            spans[nspans++] = (mmio_span){ sbase, sbase + ssize - 1ULL, "SENR" };
+            spans[nspans++] = (mmio_span){ ASI_VUART0_BASE, ASI_VUART0_BASE + 0x4000ULL - 1ULL, "VUART0" };
+        }
+
+        for (size_t a = 0; a < nspans; a++) {
+            for (size_t b = a + 1; b < nspans; b++) {
+                bool overlap = (spans[a].base <= spans[b].end) && (spans[b].base <= spans[a].end);
+                if (overlap) {
+                    fprintf(stderr, "OVERLAP in %s: %s [0x%llx..0x%llx] <-> %s [0x%llx..0x%llx]\n",
+                            p->name, spans[a].owner,
+                            (unsigned long long)spans[a].base, (unsigned long long)spans[a].end,
+                            spans[b].owner,
+                            (unsigned long long)spans[b].base, (unsigned long long)spans[b].end);
+                }
+                CHECK(!overlap, "Profile has zero cross-device and intra-device MMIO overlaps");
+            }
+        }
+    }
+}
+
+static void test_no_irq_msi_collisions_all_profiles(void)
+{
+    typedef struct {
+        uint32_t    irq;
+        const char *owner;
+    } irq_entry;
+
+    CHECK(ASI_GIC_PLAT_AGX0_SPI == 714u, "ASI_GIC_PLAT_AGX0_SPI == 714");
+    CHECK(ASI_GIC_PLAT_CAM0_SPI == 715u, "ASI_GIC_PLAT_CAM0_SPI == 715");
+    CHECK(ASI_GIC_PLAT_GED0_SPI == 716u, "ASI_GIC_PLAT_GED0_SPI == 716");
+    CHECK(ASI_PLAT_VUART0_SPI == 717u, "ASI_PLAT_VUART0_SPI == 717");
+    CHECK(ASI_GIC_PLAT_XHCI0_SPI == 740u, "ASI_GIC_PLAT_XHCI0_SPI == 740");
+
+    for (size_t i = 0; i < asi_profile_count(); i++) {
+        const asi_soc_topology *p = asi_profile_at(i);
+        irq_entry irqs[ASI_ACPI_MAX_STUBS * 2u + 4u];
+        size_t nirqs = 0;
+
+        bool has_msi = (p->msi_doorbell != 0ULL && p->msi_spi_count > 0u);
+        uint32_t msi_lo = p->msi_spi_base;
+        uint32_t msi_hi = (uint32_t)p->msi_spi_base + (uint32_t)p->msi_spi_count - 1u;
+
+        if (p->has_uart && p->uart.irq != 0u)
+            irqs[nirqs++] = (irq_entry){ p->uart.irq, "COM0" };
+
+        if (p->el2_sensor.present) {
+            uint32_t ged_irq = p->el2_sensor.ged_irq ? p->el2_sensor.ged_irq
+                                                     : ASI_GIC_PLAT_GED0_SPI;
+            irqs[nirqs++] = (irq_entry){ ged_irq, "GED0" };
+            irqs[nirqs++] = (irq_entry){ ASI_PLAT_VUART0_SPI, "VUART0" };
+        }
+
+        /* Inspect ALL stubs regardless of enabled/_STA state (enabled AND disabled). */
+        for (uint32_t s = 0; s < p->nstubs && s < ASI_ACPI_MAX_STUBS; s++) {
+            const asi_device_stub *st = &p->stubs[s];
+            if (st->irq != 0u)
+                irqs[nirqs++] = (irq_entry){ st->irq, st->name ? st->name : "STUB" };
+            if (st->irq2 != 0u)
+                irqs[nirqs++] = (irq_entry){ st->irq2, st->name ? st->name : "STUB" };
+
+            if (strcmp(p->name, "t8112-8c") == 0 && st->name && strcmp(st->name, "AGX0") == 0) {
+                CHECK(st->irq == ASI_GIC_PLAT_AGX0_SPI,
+                      "t8112-8c AGX0 IRQ remapped to ASI_GIC_PLAT_AGX0_SPI (714)");
+            }
+            if ((strcmp(p->name, "t6041-16c") == 0 || strcmp(p->name, "t6041-14c") == 0) &&
+                st->name && strcmp(st->name, "CAM0") == 0) {
+                CHECK(st->irq == ASI_GIC_PLAT_CAM0_SPI,
+                      "t6041 CAM0 IRQ remapped to ASI_GIC_PLAT_CAM0_SPI (715)");
+            }
+        }
+
+        for (size_t a = 0; a < nirqs; a++) {
+            if (has_msi) {
+                bool collides = (irqs[a].irq >= msi_lo && irqs[a].irq <= msi_hi);
+                if (collides) {
+                    fprintf(stderr,
+                            "IRQ-MSI COLLISION in %s: %s IRQ %u overlaps PCIe MSI frame [%u..%u]\n",
+                            p->name, irqs[a].owner, irqs[a].irq, msi_lo, msi_hi);
+                }
+                CHECK(!collides,
+                      "Platform device IRQ (enabled or disabled) does not collide with PCIe MSI frame");
+            }
+            for (size_t b = a + 1; b < nirqs; b++) {
+                bool dup = (irqs[a].irq == irqs[b].irq);
+                if (dup) {
+                    fprintf(stderr, "DUPLICATE IRQ in %s: %s and %s share IRQ %u\n",
+                            p->name, irqs[a].owner, irqs[b].owner, irqs[a].irq);
+                }
+                CHECK(!dup, "Profile platform device IRQs are unique");
+            }
+        }
+    }
+}
+
+int main(void)
+{
+    test_gicv3_window_selection();
+    test_madt_invariants_and_errors();
+    test_pptt_caches_and_hierarchy();
+    test_gtdt_and_fadt_variants();
+    test_mcfg_dbg2_and_dynamic_sku();
+    test_all_builtin_profiles();
+    test_no_mmio_overlaps_all_profiles();
+    test_no_irq_msi_collisions_all_profiles();
+
+    printf("C unit tests: %d assertions, %d failed\n", tests_run, tests_failed);
+    return tests_failed ? 1 : 0;
+}

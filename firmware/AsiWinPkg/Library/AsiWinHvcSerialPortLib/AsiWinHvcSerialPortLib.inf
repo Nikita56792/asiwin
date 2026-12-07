@@ -1,0 +1,20 @@
+## @file
+#  SerialPortLib over EL2 SMCCC vendor hypercall (WEL2_CONSOLE_WRITE 0xC6000004)
+#  for bare-metal Apple Silicon EL2 builds without a PL011 UART.
+#
+#  SPDX-License-Identifier: BSD-2-Clause-Patent
+##
+
+[Defines]
+  INF_VERSION                    = 0x0001001A
+  BASE_NAME                      = AsiWinHvcSerialPortLib
+  FILE_GUID                      = 1e7a5c32-6b90-4f84-a312-7d0e9b5c14f2
+  MODULE_TYPE                    = BASE
+  VERSION_STRING                 = 1.0
+  LIBRARY_CLASS                  = SerialPortLib
+
+[Sources]
+  AsiWinHvcSerialPortLib.c
+
+[Packages]
+  MdePkg/MdePkg.dec

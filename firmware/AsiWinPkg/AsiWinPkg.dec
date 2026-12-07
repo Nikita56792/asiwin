@@ -1,0 +1,58 @@
+## @file
+#  AsiWinPkg: Multi-SoC EDK2 UEFI platform package for Native Windows 11 ARM64
+#  on Apple Silicon (QEMU virt EL2 bench, M4 Max T6041, M2 T8112).
+#
+#  SPDX-License-Identifier: BSD-2-Clause-Patent
+##
+
+[Defines]
+  DEC_SPECIFICATION              = 0x0001001A
+  PACKAGE_NAME                   = AsiWinPkg
+  PACKAGE_GUID                   = 8c4e1b90-7a3f-4e12-b8d5-19a4f30c6e21
+  PACKAGE_VERSION                = 0.2
+
+[Includes]
+  Include
+
+[Guids]
+  gAsiWinTokenSpaceGuid          = { 0x6f1a9c42, 0x3b84, 0x4d7e, { 0x91, 0x2c, 0x58, 0xe0, 0x4b, 0x73, 0xa1, 0x19 } }
+
+  ## Vendor device-path GUID installed alongside EFI_BLOCK_IO_PROTOCOL by AppleAnsDxe
+  #  so PartitionDxe / DiskIoDxe bind cleanly to discover GPT partitions and the Windows ESP.
+  gAsiWinAnsDevicePathGuid       = { 0x4a7b2e10, 0x9d51, 0x4f3c, { 0x82, 0x64, 0x1e, 0x9b, 0xc3, 0x05, 0x7a, 0x88 } }
+
+  ## Raw FV section GUID containing the compiled DSDT AML for the active SoC profile.
+  gAsiWinDsdtFileGuid            = { 0x5a8e2c14, 0x7b39, 0x4d61, { 0x9f, 0x02, 0xc4, 0x81, 0xe7, 0xa5, 0x3d, 0x90 } }
+
+  ## Vendor device-path GUID for AsiWinSimpleFbDxe GOP handle.
+  gAsiWinSimpleFbDevicePathGuid  = { 0x9c3f1d82, 0x4e7a, 0x4b15, { 0xa2, 0x18, 0x6d, 0x5c, 0x09, 0xe4, 0x72, 0xb1 } }
+
+[Protocols]
+  ## Protocol installed by AsiWinNvVarsDxe for on-demand ESP NVRAM synchronization.
+  gAsiWinNvVarsProtocolGuid      = { 0x7d3b9a41, 0x2e6c, 0x4f85, { 0x9b, 0x14, 0x62, 0xc8, 0x3a, 0x51, 0xe9, 0x07 } }
+
+[PcdsFixedAtBuild]
+  ## SoC target selector:
+  #    0 = QEMU_VIRT (QEMU virt EL2 / HVF bench)
+  #    1 = T6041     (Apple M4 Max, 16 cores)
+  #    2 = T8112     (Apple M2, 8 cores)
+  gAsiWinTokenSpaceGuid.PcdAsiWinSocTarget|0|UINT32|0x00000001
+
+  ## Physical base address of the PL011 UART when ASI_CONSOLE_PL011=TRUE (0 = HVC console only).
+  gAsiWinTokenSpaceGuid.PcdAsiWinBenchUartBase|0x09000000|UINT64|0x00000002
+
+  ## Fallback core count when FDT does not provide /cpus nodes (dynamic FDT count takes precedence).
+  gAsiWinTokenSpaceGuid.PcdAsiWinDefaultCoreCount|4|UINT32|0x00000003
+
+  ## Apple Silicon PCIe MMIO memory attribute flag:
+  #    1 = Device-nGnRE (required on Apple Silicon PCIe bridges; nGnRnE stalls/aborts posted PCIe writes)
+  gAsiWinTokenSpaceGuid.PcdAsiWinPciMmioNonGatheringRe|TRUE|BOOLEAN|0x00000004
+
+  ## Report 10-bit x2r10g10b10 simple-framebuffer panels as 8-bit BGR8 for Windows bootmgr compatibility.
+  gAsiWinTokenSpaceGuid.PcdAsiWinFbReportBgr8|FALSE|BOOLEAN|0x00000005
+
+  ## EFI_MEMORY_TYPE used by AsiWinRamDiskDxe (0 = EfiReservedMemoryType so RamDiskDxe publishes NFIT/NVDIMM SSDT).
+  gAsiWinTokenSpaceGuid.PcdAsiWinRamDiskType|0|UINT32|0x00000006
+
+  ## Verify CRC-32 trailer in AsiWinRamDiskDxe when a WRAMDSK1 trailer is present.
+  gAsiWinTokenSpaceGuid.PcdAsiWinRamDiskVerify|TRUE|BOOLEAN|0x00000007

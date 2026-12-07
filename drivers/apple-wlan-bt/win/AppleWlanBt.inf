@@ -1,0 +1,145 @@
+;
+; AppleWlanBt.inf - Multi-SoC Apple Silicon Broadcom Wi-Fi (WiFiCx) &
+;                   Bluetooth PCIe Transport Driver for Windows 11 ARM64
+;
+; Note: Dedicated Class=Bluetooth BTHX packaging is provided in AppleBt.inf
+;       (ClassGuid={e0cbf06c-cd8b-4647-bb8a-263b43f0f974}) for native BTHPORT.SYS
+;       binding on full Windows 11; DEV_5F69/5F71/5F72 fallback entries remain
+;       listed here for unified WinPE / SSOT contract compatibility.
+;
+; Matches:
+;   - PCI\VEN_14E4&DEV_4425 : Broadcom BCM4378 B1 WLAN (M1 / M1 Pro / M1 Max)
+;   - PCI\VEN_14E4&DEV_4433 : Broadcom BCM4387 C2 WLAN (M2 Air Mac14,2 / M1-M2 Pro/Max)
+;   - PCI\VEN_14E4&DEV_4434 : Broadcom BCM4388 WLAN    (M2 / M3 / M4 Max Mac16,5)
+;   - PCI\VEN_14E4&DEV_5F69 : Broadcom BCM4378 Bluetooth PCIe (M1)
+;   - PCI\VEN_14E4&DEV_5F71 : Broadcom BCM4387 Bluetooth PCIe (M2 Air / Pro / Max)
+;   - PCI\VEN_14E4&DEV_5F72 : Broadcom BCM4388 Bluetooth PCIe (M2 / M3 / M4 Max Mac16,5)
+;   - ACPI\APPL000A / ACPI\BCM4378* / ACPI\BCM4387* / ACPI\BCM4388* : ACPI/UART fallbacks
+;
+
+[Version]
+Signature   = "$WINDOWS NT$"
+Class       = Net
+ClassGuid   = {4d36e972-e325-11ce-bfc1-08002be10318}
+Provider    = %ProviderName%
+DriverVer   = 12/07/2026,1.0.0.21
+CatalogFile = AppleWlanBt.cat
+PnpLockdown = 1
+
+[DestinationDirs]
+DefaultDestDir = 13
+
+[SourceDisksNames]
+1 = %DiskName%,,,
+
+[SourceDisksFiles]
+AppleWlanBt.sys = 1
+
+[Manufacturer]
+%ProviderName% = AppleWlanBtModels,NTarm64.10.0...22000
+
+[AppleWlanBtModels.NTarm64.10.0...22000]
+%Bcm4378Wlan.DeviceDesc% = AppleWlan_Install.ndi, PCI\VEN_14E4&DEV_4425
+%Bcm4387Wlan.DeviceDesc% = AppleWlan_Install.ndi, PCI\VEN_14E4&DEV_4433
+%Bcm4388Wlan.DeviceDesc% = AppleWlan_Install.ndi, PCI\VEN_14E4&DEV_4434
+%Bcm4378Bt.DeviceDesc%   = AppleBt_Install,       PCI\VEN_14E4&DEV_5F69
+%Bcm4387Bt.DeviceDesc%   = AppleBt_Install,       PCI\VEN_14E4&DEV_5F71
+%Bcm4388Bt.DeviceDesc%   = AppleBt_Install,       PCI\VEN_14E4&DEV_5F72
+%BcmGenWlan.DeviceDesc%  = AppleWlan_Install.ndi, ACPI\APPL000A
+%Bcm4378Wlan.DeviceDesc% = AppleWlan_Install.ndi, ACPI\BCM4378
+%Bcm4387Wlan.DeviceDesc% = AppleWlan_Install.ndi, ACPI\BCM4387
+%Bcm4388Wlan.DeviceDesc% = AppleWlan_Install.ndi, ACPI\BCM4388
+%Bcm4378Bt.DeviceDesc%   = AppleBt_Install,       ACPI\BCM4378BT
+%Bcm4387Bt.DeviceDesc%   = AppleBt_Install,       ACPI\BCM4387BT
+%Bcm4388Bt.DeviceDesc%   = AppleBt_Install,       ACPI\BCM4388BT
+
+; ==========================================================================
+; WLAN WiFiCx / NetAdapterCx Install Section
+; ==========================================================================
+
+[AppleWlan_Install.ndi.NT]
+CopyFiles           = AppleWlanBt_CopyFiles
+Characteristics     = 0x84           ; NCF_HAS_UI | NCF_PHYSICAL
+BusType             = 5              ; PCI
+AddReg              = AppleWlan_Ndi.Reg
+*IfType             = 71             ; IF_TYPE_IEEE80211
+*MediaType          = 16             ; NdisMediumNative802_11
+*PhysicalMediaType  = 9              ; NdisPhysicalMediumNative802_11
+*IfConnectorPresent = 1              ; TRUE
+*ConnectionType     = 1              ; NET_IF_CONNECTION_DEDICATED
+*DirectionType      = 0              ; NET_IF_DIRECTION_SENDRECEIVE
+*AccessType         = 2              ; NET_IF_ACCESS_BROADCAST
+*HardwareLoopback   = 0              ; FALSE
+
+[AppleWlan_Install.ndi.NT.HW]
+AddReg = AppleWlanBt_Msi.Reg
+
+[AppleWlan_Install.ndi.NT.Services]
+AddService = AppleWlanBt,0x00000002,AppleWlanBt_Service
+
+[AppleWlan_Install.ndi.NT.Wdf]
+KmdfService = AppleWlanBt,AppleWlanBt_Wdf
+
+[AppleWlan_Ndi.Reg]
+HKR, Ndi,            Service,    0, "AppleWlanBt"
+HKR, Ndi\Interfaces, UpperRange, 0, "ndis5"
+HKR, Ndi\Interfaces, LowerRange, 0, "wlan,ethernet"
+
+; ==========================================================================
+; Bluetooth PCIe HCI Transport Install Section
+; ==========================================================================
+
+[AppleBt_Install.NT]
+CopyFiles       = AppleWlanBt_CopyFiles
+Characteristics = 0x0C               ; NCF_PHYSICAL | NCF_HIDDEN
+BusType         = 5                  ; PCI
+AddReg          = AppleBt_Ndi.Reg
+
+[AppleBt_Install.NT.HW]
+AddReg = AppleWlanBt_Msi.Reg
+
+[AppleBt_Install.NT.Services]
+AddService = AppleWlanBt,0x00000002,AppleWlanBt_Service
+
+[AppleBt_Install.NT.Wdf]
+KmdfService = AppleWlanBt,AppleWlanBt_Wdf
+
+[AppleBt_Ndi.Reg]
+HKR, Ndi,            Service,    0, "AppleWlanBt"
+HKR, Ndi\Interfaces, UpperRange, 0, "noupper"
+HKR, Ndi\Interfaces, LowerRange, 0, "nolower"
+
+; ==========================================================================
+; Shared Service, WDF, CopyFiles, and MSI Configuration
+; ==========================================================================
+
+[AppleWlanBt_CopyFiles]
+AppleWlanBt.sys
+
+[AppleWlanBt_Msi.Reg]
+HKR, "Interrupt Management", 0x00000010
+HKR, "Interrupt Management\MessageSignaledInterruptProperties", 0x00000010
+HKR, "Interrupt Management\MessageSignaledInterruptProperties", MSISupported, 0x00010001, 1
+HKR, "Interrupt Management\MessageSignaledInterruptProperties", MessageNumberLimit, 0x00010001, 1
+
+[AppleWlanBt_Service]
+DisplayName   = %AppleWlanBt.ServiceDesc%
+ServiceType   = 1                   ; SERVICE_KERNEL_DRIVER
+StartType     = 3                   ; SERVICE_DEMAND_START
+ErrorControl  = 1                   ; SERVICE_ERROR_NORMAL
+ServiceBinary = %13%\AppleWlanBt.sys
+
+[AppleWlanBt_Wdf]
+KmdfLibraryVersion = 1.33
+
+[Strings]
+ProviderName            = "Apple Silicon Windows 11 Project"
+DiskName                = "Apple Silicon Broadcom Wi-Fi & Bluetooth PCIe Driver"
+BcmGenWlan.DeviceDesc   = "Apple Silicon Broadcom Wi-Fi 6E Adapter (WiFiCx)"
+Bcm4387Wlan.DeviceDesc  = "Apple Broadcom BCM4387 Wi-Fi 6E PCIe Adapter (WiFiCx)"
+Bcm4388Wlan.DeviceDesc  = "Apple Broadcom BCM4388 Wi-Fi 6E PCIe Adapter (WiFiCx)"
+Bcm4378Wlan.DeviceDesc  = "Apple Broadcom BCM4378 Wi-Fi 6 PCIe Adapter (WiFiCx)"
+Bcm4387Bt.DeviceDesc    = "Apple Broadcom BCM4387 Bluetooth PCIe/UART HCI Transport"
+Bcm4388Bt.DeviceDesc    = "Apple Broadcom BCM4388 Bluetooth PCIe/UART HCI Transport"
+Bcm4378Bt.DeviceDesc    = "Apple Broadcom BCM4378 Bluetooth PCIe/UART HCI Transport"
+AppleWlanBt.ServiceDesc = "Apple Silicon Broadcom WLAN (WiFiCx) & Bluetooth PCIe Driver"

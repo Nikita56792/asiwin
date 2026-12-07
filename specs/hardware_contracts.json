@@ -1,0 +1,516 @@
+{
+  "schema_version": 1,
+  "project": "Native Windows 11 ARM64 on Apple Silicon (M1 / M2 / M4 / M4 Max)",
+  "description": "Single Source of Truth (SSOT) for cross-layer High-Assurance & Specification-Driven Development (HASE+SDD) contracts enforced by tools/verify_specs.py.",
+  "inf_global_policy": {
+    "required_signature": "$WINDOWS NT$",
+    "required_pnp_lockdown": 1,
+    "required_target_arch_decoration": "NTarm64.10.0...22000",
+    "required_ddinstall_suffix": ".NT",
+    "forbidden_undecorated_ddinstall": true,
+    "allowed_dest_dirs": [13]
+  },
+  "drivers": [
+    {
+      "name": "AppleAns",
+      "dir": "drivers/apple-ans",
+      "inf_path": "drivers/apple-ans/win/AppleAns.inf",
+      "vcxproj_path": "drivers/apple-ans/win/AppleAns.vcxproj",
+      "sys_file": "AppleAns.sys",
+      "class": "SCSIAdapter",
+      "start_type": 0,
+      "pnp_lockdown": 1,
+      "is_storport": true,
+      "expected_hids": [
+        "ACPI\\APPL0003",
+        "ACPI\\APPL8103",
+        "ACPI\\APPL8112",
+        "ACPI\\APPL6020",
+        "ACPI\\APPL6021",
+        "ACPI\\APPL8132",
+        "ACPI\\APPL6041"
+      ],
+      "required_inf_entries": [
+        "HKR,Parameters\\PnpInterface,0,0x00010001,1",
+        "HKR,Parameters\\PnpInterface,5,0x00010001,1",
+        "HKR,Parameters\\PnpInterface,15,0x00010001,1",
+        "HKR,Parameters\\PnpInterface,17,0x00010001,1",
+        "HKR,Parameters,BusType,0x00010001,0x00000011",
+        "HKR,Parameters\\Device,DmaIdentityOnly,0x00010001,1"
+      ],
+      "forbidden_inf_patterns": [
+        "StartType\\s*=\\s*3"
+      ]
+    },
+    {
+      "name": "AppleInput",
+      "dir": "drivers/apple-input",
+      "inf_path": "drivers/apple-input/win/AppleInput.inf",
+      "vcxproj_path": "drivers/apple-input/win/AppleInput.vcxproj",
+      "sys_file": "AppleInput.sys",
+      "class": "HIDClass",
+      "start_type": 3,
+      "pnp_lockdown": 1,
+      "kmdf_version": "1.33",
+      "expected_hids": [
+        "ACPI\\APPL0001",
+        "ACPI\\APPL0004"
+      ],
+      "required_inf_entries": [
+        "HKR,,LowerFilters,0x00010000,\"Vhf\"",
+        "KmdfLibraryVersion=1.33"
+      ],
+      "forbidden_inf_patterns": []
+    },
+    {
+      "name": "AppleAgx",
+      "dir": "drivers/apple-agx",
+      "inf_path": "drivers/apple-agx/win/AppleAgx.inf",
+      "vcxproj_path": "drivers/apple-agx/win/AppleAgx.vcxproj",
+      "sys_file": "AppleAgx.sys",
+      "class": "Display",
+      "start_type": 3,
+      "pnp_lockdown": 1,
+      "expected_hids": [
+        "ACPI\\APPL0002",
+        "ACPI\\APG08103",
+        "ACPI\\APG08112",
+        "ACPI\\APG06020",
+        "ACPI\\APG06021",
+        "ACPI\\APG08132",
+        "ACPI\\APG06041"
+      ],
+      "required_inf_entries": [
+        "HKR,MemoryManager,Supports64KBPages,%REG_DWORD%,1",
+        "HKR,,DcpPixelFormat,%REG_DWORD%,0",
+        "HKR,,RequireGuestVmid1,%REG_DWORD%,1"
+      ],
+      "forbidden_inf_patterns": []
+    },
+    {
+      "name": "AppleAudio",
+      "dir": "drivers/apple-audio",
+      "inf_path": "drivers/apple-audio/win/AppleAudio.inf",
+      "vcxproj_path": "drivers/apple-audio/win/AppleAudio.vcxproj",
+      "sys_file": "AppleAudio.sys",
+      "class": "MEDIA",
+      "start_type": 3,
+      "pnp_lockdown": 1,
+      "kmdf_version": "1.33",
+      "expected_hids": [
+        "ACPI\\APPL0005",
+        "ACPI\\APA08103",
+        "ACPI\\APA08112",
+        "ACPI\\APA06020",
+        "ACPI\\APA06021",
+        "ACPI\\APA08132",
+        "ACPI\\APA06041"
+      ],
+      "required_inf_entries": [
+        "KmdfLibraryVersion=1.33"
+      ],
+      "forbidden_inf_patterns": []
+    },
+    {
+      "name": "ApplePower",
+      "dir": "drivers/apple-power",
+      "inf_path": "drivers/apple-power/win/ApplePower.inf",
+      "vcxproj_path": "drivers/apple-power/win/ApplePower.vcxproj",
+      "sys_file": "ApplePower.sys",
+      "class": "System",
+      "start_type": 3,
+      "pnp_lockdown": 1,
+      "kmdf_version": "1.33",
+      "expected_hids": [
+        "ACPI\\APPL0006",
+        "ACPI\\APPL0007",
+        "ACPI\\APPL0008",
+        "ACPI\\APPL000C"
+      ],
+      "required_inf_entries": [
+        "KmdfLibraryVersion=1.33"
+      ],
+      "forbidden_inf_patterns": []
+    },
+    {
+      "name": "AppleWlanBt",
+      "dir": "drivers/apple-wlan-bt",
+      "inf_path": "drivers/apple-wlan-bt/win/AppleWlanBt.inf",
+      "vcxproj_path": "drivers/apple-wlan-bt/win/AppleWlanBt.vcxproj",
+      "sys_file": "AppleWlanBt.sys",
+      "class": "Net",
+      "start_type": 3,
+      "pnp_lockdown": 1,
+      "kmdf_version": "1.33",
+      "expected_hids": [
+        "PCI\\VEN_14E4&DEV_4425",
+        "PCI\\VEN_14E4&DEV_4433",
+        "PCI\\VEN_14E4&DEV_4434",
+        "PCI\\VEN_14E4&DEV_5F69",
+        "PCI\\VEN_14E4&DEV_5F71",
+        "PCI\\VEN_14E4&DEV_5F72",
+        "ACPI\\APPL000A"
+      ],
+      "required_inf_entries": [
+        "HKR, \"Interrupt Management\\MessageSignaledInterruptProperties\", MSISupported, 0x00010001, 1",
+        "KmdfLibraryVersion = 1.33"
+      ],
+      "forbidden_inf_patterns": []
+    },
+    {
+      "name": "AppleBt",
+      "dir": "drivers/apple-wlan-bt",
+      "inf_path": "drivers/apple-wlan-bt/win_bt/AppleBt.inf",
+      "vcxproj_path": "drivers/apple-wlan-bt/win_bt/AppleBt.vcxproj",
+      "sys_file": "AppleBt.sys",
+      "class": "Bluetooth",
+      "start_type": 3,
+      "pnp_lockdown": 1,
+      "kmdf_version": "1.33",
+      "expected_hids": [
+        "PCI\\VEN_14E4&DEV_5F69",
+        "PCI\\VEN_14E4&DEV_5F71",
+        "PCI\\VEN_14E4&DEV_5F72"
+      ],
+      "required_inf_entries": [
+        "HKR, \"Interrupt Management\\MessageSignaledInterruptProperties\", MSISupported, 0x00010001, 1",
+        "KmdfLibraryVersion = 1.33"
+      ],
+      "forbidden_inf_patterns": []
+    },
+    {
+      "name": "AppleCamera",
+      "dir": "drivers/apple-camera",
+      "inf_path": "drivers/apple-camera/win/AppleCamera.inf",
+      "vcxproj_path": "drivers/apple-camera/win/AppleCamera.vcxproj",
+      "sys_file": "AppleCamera.sys",
+      "class": "Camera",
+      "start_type": 3,
+      "pnp_lockdown": 1,
+      "kmdf_version": "1.33",
+      "expected_hids": [
+        "ACPI\\APPL000B",
+        "ACPI\\APC08103",
+        "ACPI\\APC08112",
+        "ACPI\\APC06020",
+        "ACPI\\APC06021",
+        "ACPI\\APC08132",
+        "ACPI\\APC06041"
+      ],
+      "required_inf_entries": [
+        "HKR,,EnableFrameServerMode,0x00010001,0x1",
+        "KmdfLibraryVersion=1.33"
+      ],
+      "forbidden_inf_patterns": []
+    }
+  ],
+  "usermode_components": [
+    {
+      "name": "AppleAgxVkIcd",
+      "dir": "drivers/apple-agx-vk",
+      "vcxproj_path": "drivers/apple-agx-vk/icd/AppleAgxVkIcd.vcxproj",
+      "icd_json_path": "drivers/apple-agx-vk/icd/apple_agx_icd.json",
+      "def_path": "drivers/apple-agx-vk/icd/AppleAgxVkIcd.def",
+      "dll_file": "AppleAgxVkIcd.dll",
+      "expected_file_format_version": "1.0.1",
+      "expected_api_version": "1.3.295",
+      "expected_is_portability_driver": false,
+      "required_exports": [
+        "vk_icdNegotiateLoaderICDInterfaceVersion",
+        "vk_icdGetInstanceProcAddr",
+        "vk_icdGetPhysicalDeviceProcAddr",
+        "vk_icdEnumerateAdapterPhysicalDevices"
+      ]
+    }
+  ],
+  "cross_layer_abi": {
+    "agx_kmd_vk_icd": {
+      "canonical_header": "drivers/apple-agx/render3d/agx_drm_uapi.h",
+      "consumer_header": "drivers/apple-agx-vk/winsys/asahi_drm_win32_uapi.h",
+      "kmd_dispatch_source": "drivers/apple-agx/render3d/agx_drm_bridge.c",
+      "icd_winsys_source": "drivers/apple-agx-vk/winsys/agx_device_win32.c",
+      "required_include_pattern": "apple-agx/render3d/agx_drm_uapi.h",
+      "magic_macro": "ASI_AGX_ESC_MAGIC",
+      "magic_value": "0x58474153",
+      "uapi_version_macro": "ASI_AGX_UAPI_VERSION",
+      "uapi_version": 1,
+      "header_struct": "asi_agx_escape_hdr_t",
+      "header_size_bytes": 32,
+      "zero_userptr_enforced": true,
+      "opcodes": {
+        "ASI_AGX_OP_GET_PARAMS": 1,
+        "ASI_AGX_OP_VM_CREATE": 2,
+        "ASI_AGX_OP_VM_DESTROY": 3,
+        "ASI_AGX_OP_BO_CREATE": 4,
+        "ASI_AGX_OP_BO_DESTROY": 5,
+        "ASI_AGX_OP_BO_GET_INFO": 6,
+        "ASI_AGX_OP_VM_BIND": 7,
+        "ASI_AGX_OP_QUEUE_CREATE": 8,
+        "ASI_AGX_OP_QUEUE_DESTROY": 9,
+        "ASI_AGX_OP_SUBMIT": 10,
+        "ASI_AGX_OP_SYNCOBJ_WAIT": 11
+      },
+      "wire_struct_sizes": {
+        "asi_agx_escape_hdr_t": 32,
+        "asi_agx_params_global_t": 608,
+        "asi_agx_vm_create_t": 32,
+        "asi_agx_vm_destroy_t": 8,
+        "asi_agx_bo_create_t": 40,
+        "asi_agx_bo_destroy_t": 8,
+        "asi_agx_bo_get_info_t": 40,
+        "asi_agx_vm_bind_op_t": 32,
+        "asi_agx_vm_bind_t": 536,
+        "asi_agx_queue_create_t": 24,
+        "asi_agx_queue_destroy_t": 8,
+        "asi_agx_sync_item_t": 16,
+        "asi_agx_submit_cmd_t": 48,
+        "asi_agx_submit_t": 1088,
+        "asi_agx_syncobj_wait_t": 136
+      }
+    }
+  },
+  "safety_and_self_healing_invariants": {
+    "apple_ans_pa_alignment_and_diag": {
+      "file": "drivers/apple-ans/win/appleans_storport.c",
+      "required_symbols": [
+        "g_ans_diag",
+        "ANS_QUEUE_ALIGN",
+        "StorPortGetPhysicalAddress",
+        "StorPortAllocateContiguousMemorySpecifyCacheNode",
+        "PNPBus",
+        "WEL2_ANS_RESET_ID"
+      ]
+    },
+    "apple_audio_q31_speaker_protection": {
+      "header": "drivers/apple-audio/core/apple_speaker_dsp.h",
+      "source": "drivers/apple-audio/core/apple_speaker_dsp.c",
+      "codecs_header": "drivers/apple-audio/core/apple_codecs.h",
+      "required_header_symbols": [
+        "APPLE_DSP_Q31_MAX",
+        "SPEAKER_TRIP_OVER_TEMP",
+        "SPEAKER_TRIP_DC_FAULT",
+        "SPEAKER_TRIP_AMP_FAULT",
+        "peak_ceiling_q31",
+        "excursion_limit_q31",
+        "apple_speaker_dsp_init",
+        "apple_speaker_dsp_process_channel_sample",
+        "apple_dsp_f32_bits_to_q31"
+      ],
+      "required_codec_symbols": [
+        "emergency_muted",
+        "SN012776_REG_LIM_CFG0"
+      ]
+    },
+    "apple_power_pep_440f8_guard": {
+      "core_source": "drivers/apple-power/core/apple_dvfs_pep.c",
+      "win_source": "drivers/apple-power/win/apple_pep.c",
+      "required_core_symbols": [
+        "skip_misc_440f8"
+      ],
+      "required_win_symbols": [
+        "0x440F8"
+      ]
+    },
+    "apple_agx_tdr_self_healing": {
+      "source": "drivers/apple-agx/render3d/agx_fw_queue.c",
+      "required_symbols": [
+        "AGX_TDR_HEALTHY",
+        "AGX_TDR_HANG_DETECTED",
+        "AGX_TDR_FATAL_ADAPTER_REMOVED",
+        "agx_fw_tdr_recover",
+        "AGX_FW_MAX_CONSECUTIVE_TDR"
+      ]
+    },
+    "windows_update_boot_guard": {
+      "script": "tools/wdk_build/harden_windows_update.ps1",
+      "required_tokens": [
+        "AsiWinBootGuard",
+        "AsiWinBootGuard.ps1",
+        "EnableVirtualizationBasedSecurity",
+        "HypervisorEnforcedCodeIntegrity",
+        "AllowUpgradesWithUnsupportedTPMOrCPU",
+        "hypervisorlaunchtype",
+        "vsmlaunchtype"
+      ]
+    },
+    "m1n1_xhci_port0_protection": {
+      "file": "/Volumes/w11-dev/m1n1/unified-m1n1-win/src/hv/hv_win_xhci.c",
+      "required_patterns": [
+        "u32\\s+skip_mask\\s*=\\s*1u\\s*;",
+        "uartproxy_iodev\\s*>=\\s*IODEV_USB0",
+        "skip_mask\\s*\\|=\\s*\\(1u\\s*<<\\s*\\(u32\\)\\(uartproxy_iodev\\s*-\\s*IODEV_USB0\\)\\)"
+      ],
+      "forbidden_patterns": [
+        "u32\\s+skip_mask\\s*=\\s*0u\\s*;"
+      ]
+    },
+    "bringup_pmu_zero_write_guard": {
+      "scripts": [
+        "bringup/asiwin_tether.py",
+        "bringup/m2_live_l2.py",
+        "bringup/m2_win_inspect.py",
+        "bringup/m2_l1_probe.py",
+        "bringup/live_m1n1_runner.py"
+      ],
+      "banned_imports": [
+        "m1n1.setup",
+        "m1n1.hw.pmu"
+      ]
+    },
+    "s0ix_and_port0_tether_invariants": {
+      "hv_win_psci_source": "/Volumes/w11-dev/m1n1/unified-m1n1-win/src/hv/hv_win_psci.c",
+      "psci_quiesce_function": "hw_system_quiesce",
+      "psci_required_calls": [
+        "hv_win_xhci_suspend_soft"
+      ],
+      "psci_forbidden_calls": [
+        "hv_win_xhci_quiesce"
+      ],
+      "hv_win_header": "/Volumes/w11-dev/m1n1/unified-m1n1-win/src/hv/hv_win.h",
+      "hv_win_required_symbols": [
+        "HV_WIN_FLAG_POWER",
+        "HV_WIN_FLAG_AUDIO",
+        "HV_WIN_FLAG_CAMERA",
+        "HV_WIN_FLAG_EXT_DP",
+        "hv_win_ext_dp_addr_allowed"
+      ],
+      "acpi_main_source": "acpi/src/main.c",
+      "acpi_dp_altmode_flag": "--enable-dp-altmode",
+      "acpi_atc0_unsafe_flag": "--enable-atc0-unsafe",
+      "apple_input_kmdf_source": "drivers/apple-input/win/apple_input_kmdf.c",
+      "input_release_function": "AsiEvtDeviceReleaseHardware",
+      "input_d0exit_functions": [
+        "AsiEvtDeviceD0Exit",
+        "AsiEvtDeviceD0ExitPreIrq"
+      ],
+      "input_vhf_stop_symbol": "AsiVhfStopAll"
+    },
+    "smbios_spb_and_ftpm_hello_contracts": {
+      "m2_live_l2_script": "bringup/m2_live_l2.py",
+      "m2_live_l2_required_functions": [
+        "extract_adt_serial_number",
+        "render_guest_dts"
+      ],
+      "m2_live_l2_required_dts_property": "serial-number",
+      "hv_win_tpm_source": "/Volumes/w11-dev/m1n1/unified-m1n1-win/src/hv/hv_win_tpm.c",
+      "tpm_hello_commands": {
+        "TPM2_CreatePrimary": "TPM_CC_CREATE_PRIMARY",
+        "TPM2_ReadPublic": "TPM_CC_READ_PUBLIC",
+        "TPM2_NV_ReadPublic": "TPM_CC_NV_READ_PUBLIC",
+        "TPM2_StartAuthSession": "TPM_CC_START_AUTH_SESSION",
+        "TPM2_EvictControl": "TPM_CC_EVICT_CONTROL"
+      },
+      "apple_audio_acx_source": "drivers/apple-audio/win/apple_audio_acx.c",
+      "audio_required_symbols": [
+        "RESOURCE_HUB_CREATE_PATH_FROM_ID",
+        "WdfIoTargetOpen",
+        "apple_sn012776_lock_unready_array",
+        "emergency_muted"
+      ]
+    }
+  },
+  "kernel_code_safety": {
+    "scan_root": "drivers",
+    "exclude_path_substrings": [
+      "/tests/",
+      "/umd/",
+      "apple-agx-vk"
+    ],
+    "forbidden_fpu_keywords": [
+      "float",
+      "double"
+    ],
+    "forbidden_unsafe_c_calls": [
+      "gets",
+      "strcpy",
+      "strcat",
+      "sprintf",
+      "vsprintf"
+    ]
+  },
+  "acpi_soc_contracts": {
+    "profiles_source": "acpi/src/profiles.c",
+    "header_source": "acpi/include/asi_acpi.h",
+    "expected_profiles": [
+      "t6041-16c",
+      "t6041-14c",
+      "t8132-10c",
+      "t8112-8c",
+      "t6021-12c",
+      "t8103-8c",
+      "qemu-m4max"
+    ],
+    "inbox_or_non_driver_hids": [
+      "PNP0D10",
+      "PNP0A08",
+      "PNP0A03",
+      "PNP0C02",
+      "APPL8900",
+      "ARMH0011",
+      "MSFT0101",
+      "ACPI0007",
+      "ACPI0010",
+      "PNP0C0D",
+      "ACPI0013"
+    ],
+    "gic_spi_min": 32,
+    "gic_spi_max_strict_profiles": [
+      "t6041-16c",
+      "t6041-14c",
+      "t8112-8c",
+      "t8103-8c",
+      "qemu-m4max"
+    ],
+    "gic_spi_max": 1019,
+    "el2_msi_header": "/Volumes/w11-dev/m1n1/unified-m1n1-win/src/hv/hv_win_msi.h",
+    "platform_spi_parity": {
+      "AGX0": {
+        "acpi_macro": "ASI_GIC_PLAT_AGX0_SPI",
+        "el2_macro": "HV_WIN_PLAT_AGX0_SPI",
+        "expected_spi": 714
+      },
+      "CAM0": {
+        "acpi_macro": "ASI_GIC_PLAT_CAM0_SPI",
+        "el2_macro": "HV_WIN_PLAT_CAM0_SPI",
+        "expected_spi": 715
+      }
+    },
+    "el2_sensor_mmio_contract": {
+      "base_macro": "ASI_EL2_SENSOR_MMIO_BASE",
+      "size_macro": "ASI_EL2_SENSOR_MMIO_SIZE",
+      "expected_base": "0xF4008000",
+      "expected_size": "0x4000",
+      "forbidden_legacy_base": "0xF4004000",
+      "tpm0_reserved_end": "0xF4008000",
+      "ged_spi_macro": "ASI_GIC_PLAT_GED0_SPI",
+      "expected_ged_spi": 716,
+      "aop_epic_services": [
+        "aop-audio",
+        "als",
+        "las"
+      ],
+      "vhf_sensor_usages": {
+        "ambient_light": "0x41",
+        "hinge_angle": "0xE4"
+      }
+    }
+  },
+  "build_and_protected_paths": {
+    "sln_path": "tools/wdk_build/AsiWinDrivers.sln",
+    "wdk_manifest_path": "/Volumes/w11-dev/drivers-build/wdk-signed/wdk_build_manifest.json",
+    "readonly_source_dir": "source",
+    "expected_source_entries": [
+      "SiliconCamp-main",
+      "WatariBoot-main",
+      "Windows-driver-samples-main",
+      "apple-silicon-windows-aic-main",
+      "mesa-main",
+      "windows-on-m1-main"
+    ],
+    "protected_base_images": {
+      "winram_img": "/Volumes/w11-dev/images/winram.img",
+      "winram_sha256_file": "/Volumes/w11-dev/images/winram.img.sha256",
+      "base_qcow2": "/Volumes/w11-dev/images/win11-arm64-base.qcow2"
+    }
+  }
+}

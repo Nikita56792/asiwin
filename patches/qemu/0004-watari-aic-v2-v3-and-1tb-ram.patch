@@ -1,0 +1,763 @@
+Subject: [PATCH 4/4] hw/intc/watari_aic, hw/arm/virt: add AICv2/AICv3 (M2/M4 Max) and 1 TB high-PA ram-base support
+
+Add aic-version=<1|2|3> machine property to virt (default 1, 100% backward-compatible
+with existing WatariBoot M1 tests):
+  - Version 1: existing AICv1 behavior (watari,aic-v1, 128 IRQs, 0x8000 MMIO).
+  - Version 2: AICv2 register map (apple,aic2, 4096 IRQs, INFO1/INFO3/CONFIG,
+    IRQ_CFG at 0x2000, SW/MASK/HW_STATE at 0x6000..0x6A00, EVENT at +0xC000,
+    dual core/event reg entries in FDT).
+  - Version 3: M4 Max T6041 AICv3 register map (compatible "apple,t6041-aic3",
+    "apple,aic2", 4096 IRQs, EVENT block at +0x40000, dual core/event reg
+    entries in FDT).
+
+Also raise WATARI_AIC_MAX_CPUS to 32 (supporting 16-core M4 Max) and ensure
+ram-base=0x10000000000 (1 TB, 42-bit+ PA) boots cleanly with default CPU auto-
+selection to max on TCG and overflow-safe highmem/memmap bounds checks.
+
+SPDX-License-Identifier: GPL-2.0-or-later
+---
+--- a/include/hw/intc/watari_aic.h
++++ b/include/hw/intc/watari_aic.h
+@@ -1,10 +1,11 @@
+ /*
+- * Watari AIC: a minimal model of the Apple Interrupt Controller, version 1 register layout
+- * (Apple M1, t8103), written for the Watari Boot project (issue #42) from public
+- * documentation only: the Asahi Linux "Apple Interrupt Controller" notes and the Linux DT
+- * binding apple,aic. It is a test bench for the Watari EL2 layer, not a faithful copy of the
+- * silicon: see the list of simplifications at the top of hw/intc/watari_aic.c.
++ * Watari AIC: Apple Interrupt Controller model (AICv1 t8103, AICv2 t8112/t600x,
++ * AICv3 t6041 M4 Max) for QEMU.
+  *
++ * Written for the Watari Boot project (issue #42) from public documentation only:
++ * the Asahi Linux "Apple Interrupt Controller" notes, the Linux DT bindings
++ * apple,aic / apple,aic2, and m1n1's public register definitions.
++ *
+  * SPDX-License-Identifier: GPL-2.0-or-later
+  */
+ #ifndef HW_INTC_WATARI_AIC_H
+@@ -16,26 +17,44 @@
+ #define TYPE_WATARI_AIC "watari-aic"
+ OBJECT_DECLARE_SIMPLE_TYPE(WatariAICState, WATARI_AIC)
+ 
+-#define WATARI_AIC_MAX_IRQ    1024
+-#define WATARI_AIC_MAX_CPUS   8
+-#define WATARI_AIC_MMIO_SIZE  0x8000
++#define WATARI_AIC_V1_MAX_IRQ        1024
++#define WATARI_AIC_MAX_IRQ           4096
++#define WATARI_AIC_MAX_CPUS          32
+ 
+-/* Register offsets (t8103 layout, see wel2_aic.h in the Watari Boot repository) */
+-#define WATARI_AIC_REV        0x0000
+-#define WATARI_AIC_INFO       0x0004
+-#define WATARI_AIC_WHOAMI     0x2000
+-#define WATARI_AIC_EVENT      0x2004
+-#define WATARI_AIC_IPI_SEND   0x2008
+-#define WATARI_AIC_IPI_ACK    0x200c
++#define WATARI_AIC_MMIO_SIZE         0x8000
++#define WATARI_AIC_V1_MMIO_SIZE      0x8000
++#define WATARI_AIC_EVENT_REGION_SIZE 0x4000
++#define WATARI_AIC_V2_EVENT_OFF      0xC000
++#define WATARI_AIC_V3_EVENT_OFF      0x40000
++#define WATARI_AIC_V2_MMIO_SIZE      (WATARI_AIC_V2_EVENT_OFF + WATARI_AIC_EVENT_REGION_SIZE)
++#define WATARI_AIC_V3_MMIO_SIZE      (WATARI_AIC_V3_EVENT_OFF + WATARI_AIC_EVENT_REGION_SIZE)
++
++/* AICv1 register offsets (t8103 layout, see wel2_aic.h in the Watari Boot repository) */
++#define WATARI_AIC_REV          0x0000
++#define WATARI_AIC_INFO         0x0004
++#define WATARI_AIC_WHOAMI       0x2000
++#define WATARI_AIC_EVENT        0x2004
++#define WATARI_AIC_IPI_SEND     0x2008
++#define WATARI_AIC_IPI_ACK      0x200c
+ #define WATARI_AIC_IPI_MASK_SET 0x2024
+ #define WATARI_AIC_IPI_MASK_CLR 0x2028
+-#define WATARI_AIC_TARGET_CPU 0x3000   /* + 4 * irq */
+-#define WATARI_AIC_SW_SET     0x4000   /* + 4 * (irq / 32) */
+-#define WATARI_AIC_SW_CLR     0x4080
+-#define WATARI_AIC_MASK_SET   0x4100
+-#define WATARI_AIC_MASK_CLR   0x4180
+-#define WATARI_AIC_HW_STATE   0x4200
++#define WATARI_AIC_TARGET_CPU   0x3000   /* + 4 * irq */
++#define WATARI_AIC_SW_SET       0x4000   /* + 4 * (irq / 32) */
++#define WATARI_AIC_SW_CLR       0x4080
++#define WATARI_AIC_MASK_SET     0x4100
++#define WATARI_AIC_MASK_CLR     0x4180
++#define WATARI_AIC_HW_STATE     0x4200
+ 
++/* AICv2 / AICv3 register offsets (t8112 / t600x / t6041 layout) */
++#define WATARI_AIC2_VERSION       0x0000
++#define WATARI_AIC2_INFO1         0x0004 /* [15:0] NR_IRQ, [27:24] LAST_DIE */
++#define WATARI_AIC2_INFO2         0x0008
++#define WATARI_AIC2_INFO3         0x000c /* [15:0] MAX_IRQ, [27:24] MAX_DIE */
++#define WATARI_AIC2_RESET         0x0010 /* bit 0 = soft reset */
++#define WATARI_AIC2_CONFIG        0x0014 /* bit 0 = enable */
++#define WATARI_AIC2_CONFIG_ENABLE (1u << 0)
++#define WATARI_AIC2_IRQ_CFG       0x2000 /* + 4 * irq; followed by SW/MASK/HW_STATE */
++
+ #define WATARI_AIC_EVENT_TYPE_HW  1
+ #define WATARI_AIC_EVENT_TYPE_IPI 4
+ #define WATARI_AIC_IPI_OTHER      (1u << 0)
+@@ -48,14 +67,25 @@
+     qemu_irq cpu_irq[WATARI_AIC_MAX_CPUS];      /* one output per core */
+     bool cpu_level[WATARI_AIC_MAX_CPUS];        /* last level driven on cpu_irq */
+ 
++    uint32_t version;                           /* property: 1, 2, or 3 */
+     uint32_t num_irq;                           /* property, multiple of 32 */
+     uint32_t num_cpu;                           /* property */
++    uint32_t event_offset;                      /* property, 0 = default for version */
+ 
++    /* Computed register block offsets */
++    uint32_t irq_cfg_off;
++    uint32_t sw_set_off;
++    uint32_t sw_clr_off;
++    uint32_t mask_set_off;
++    uint32_t mask_clr_off;
++    uint32_t hw_state_off;
++
++    uint32_t config;                            /* AICv2/v3 CONFIG register */
+     uint32_t hw[WATARI_AIC_MAX_IRQ / 32];       /* level of the input lines */
+     uint32_t sw[WATARI_AIC_MAX_IRQ / 32];       /* SW_SET / SW_CLR bits */
+     uint32_t mask[WATARI_AIC_MAX_IRQ / 32];     /* 1 = masked */
+-    uint32_t target[WATARI_AIC_MAX_IRQ];        /* bit n = deliver to core n */
+-    uint32_t ipi_pending[WATARI_AIC_MAX_CPUS];  /* bit 0 other, bit 31 self */
++    uint32_t target[WATARI_AIC_MAX_IRQ];        /* v1: core bitmask; v2/v3: IRQ_CFG */
++    uint32_t ipi_pending[WATARI_AIC_MAX_CPUS];  /* v1: bit 0 other, bit 31 self */
+     uint32_t ipi_mask[WATARI_AIC_MAX_CPUS];
+ };
+ 
+--- a/hw/intc/watari_aic.c
++++ b/hw/intc/watari_aic.c
+@@ -52,6 +52,14 @@
+ /* Lowest source that is deliverable to core c, or -1. */
+ static int aic_find_irq(WatariAICState *s, unsigned c)
+ {
++    uint32_t tgt_mask;
++
++    if (s->version >= 2 && !(s->config & WATARI_AIC2_CONFIG_ENABLE)) {
++        return -1;
++    }
++
++    tgt_mask = (s->num_cpu > 16) ? 0x1fu : 0x0fu;
++
+     for (unsigned w = 0; w < s->num_irq / 32; w++) {
+         uint32_t live = (s->hw[w] | s->sw[w]) & ~s->mask[w];
+ 
+@@ -59,8 +67,18 @@
+             unsigned b = ctz32(live);
+             unsigned irq = w * 32 + b;
+ 
+-            if (s->target[irq] & (1u << c)) {
+-                return irq;
++            if (s->version == 1) {
++                if (s->target[irq] & (1u << c)) {
++                    return irq;
++                }
++            } else {
++                uint32_t tgt = s->target[irq] & tgt_mask;
++                if (tgt >= s->num_cpu) {
++                    tgt = 0;
++                }
++                if (tgt == c) {
++                    return irq;
++                }
+             }
+             live &= live - 1;
+         }
+@@ -70,7 +88,10 @@
+ 
+ static bool aic_core_pending(WatariAICState *s, unsigned c)
+ {
+-    return (s->ipi_pending[c] & ~s->ipi_mask[c]) || aic_find_irq(s, c) >= 0;
++    if (s->version == 1 && (s->ipi_pending[c] & ~s->ipi_mask[c])) {
++        return true;
++    }
++    return aic_find_irq(s, c) >= 0;
+ }
+ 
+ static void aic_update(WatariAICState *s)
+@@ -99,65 +120,92 @@
+ 
+ static uint32_t aic_event_read(WatariAICState *s, unsigned c)
+ {
+-    uint32_t ipi = s->ipi_pending[c] & ~s->ipi_mask[c];
+     int irq = aic_find_irq(s, c);
+     uint32_t ev = 0;
+ 
+     if (irq >= 0) {
+         s->mask[WORD_OF(irq)] |= BIT_OF(irq);     /* the delivered source is masked */
+         ev = (WATARI_AIC_EVENT_TYPE_HW << 16) | irq;
+-    } else if (ipi & WATARI_AIC_IPI_SELF) {
+-        s->ipi_mask[c] |= WATARI_AIC_IPI_SELF;
+-        ev = (WATARI_AIC_EVENT_TYPE_IPI << 16) | 2;
+-    } else if (ipi & WATARI_AIC_IPI_OTHER) {
+-        s->ipi_mask[c] |= WATARI_AIC_IPI_OTHER;
+-        ev = (WATARI_AIC_EVENT_TYPE_IPI << 16) | 1;
++    } else if (s->version == 1) {
++        uint32_t ipi = s->ipi_pending[c] & ~s->ipi_mask[c];
++
++        if (ipi & WATARI_AIC_IPI_SELF) {
++            s->ipi_mask[c] |= WATARI_AIC_IPI_SELF;
++            ev = (WATARI_AIC_EVENT_TYPE_IPI << 16) | 2;
++        } else if (ipi & WATARI_AIC_IPI_OTHER) {
++            s->ipi_mask[c] |= WATARI_AIC_IPI_OTHER;
++            ev = (WATARI_AIC_EVENT_TYPE_IPI << 16) | 1;
++        }
+     }
+     aic_update(s);
+     return ev;
+ }
+ 
++static void aic_reset(DeviceState *dev);
++
+ static uint64_t aic_read(void *opaque, hwaddr off, unsigned size)
+ {
+     WatariAICState *s = opaque;
+     unsigned c = aic_this_cpu(s);
+ 
+-    switch (off) {
+-    case WATARI_AIC_REV:
+-        return 1;
+-    case WATARI_AIC_INFO:
+-        return s->num_irq;                         /* NR_IRQ in [15:0] */
+-    case WATARI_AIC_WHOAMI:
+-        return c;
+-    case WATARI_AIC_EVENT:
+-        return aic_event_read(s, c);
+-    case WATARI_AIC_IPI_MASK_SET:
+-    case WATARI_AIC_IPI_MASK_CLR:
+-        return s->ipi_mask[c];
+-    case WATARI_AIC_IPI_ACK:
+-        return s->ipi_pending[c];
+-    default:
+-        break;
++    if (s->version == 1) {
++        switch (off) {
++        case WATARI_AIC_REV:
++            return 1;
++        case WATARI_AIC_INFO:
++            return s->num_irq;                     /* NR_IRQ in [15:0] */
++        case WATARI_AIC_WHOAMI:
++            return c;
++        case WATARI_AIC_EVENT:
++            return aic_event_read(s, c);
++        case WATARI_AIC_IPI_MASK_SET:
++        case WATARI_AIC_IPI_MASK_CLR:
++            return s->ipi_mask[c];
++        case WATARI_AIC_IPI_ACK:
++            return s->ipi_pending[c];
++        default:
++            break;
++        }
++    } else {
++        if (off == s->event_offset) {
++            return aic_event_read(s, c);
++        }
++        switch (off) {
++        case WATARI_AIC2_VERSION:
++            return s->version;
++        case WATARI_AIC2_INFO1:
++            return s->num_irq & 0xffffu;           /* NR_IRQ in [15:0], LAST_DIE = 0 */
++        case WATARI_AIC2_INFO2:
++            return 0;
++        case WATARI_AIC2_INFO3:
++            return (1u << 24) | (s->num_irq & 0xffffu); /* MAX_DIE = 1, MAX_IRQ in [15:0] */
++        case WATARI_AIC2_RESET:
++            return 0;
++        case WATARI_AIC2_CONFIG:
++            return s->config;
++        default:
++            break;
++        }
+     }
+ 
+-    if (off >= WATARI_AIC_TARGET_CPU &&
+-        off < WATARI_AIC_TARGET_CPU + 4 * s->num_irq) {
+-        return s->target[(off - WATARI_AIC_TARGET_CPU) / 4];
++    if (off >= s->irq_cfg_off &&
++        off < s->irq_cfg_off + 4 * s->num_irq) {
++        return s->target[(off - s->irq_cfg_off) / 4];
+     }
+-    if (off >= WATARI_AIC_SW_SET && off < WATARI_AIC_SW_SET + s->num_irq / 8) {
+-        return s->sw[(off - WATARI_AIC_SW_SET) / 4];
++    if (off >= s->sw_set_off && off < s->sw_set_off + s->num_irq / 8) {
++        return s->sw[(off - s->sw_set_off) / 4];
+     }
+-    if (off >= WATARI_AIC_SW_CLR && off < WATARI_AIC_SW_CLR + s->num_irq / 8) {
+-        return s->sw[(off - WATARI_AIC_SW_CLR) / 4];
++    if (off >= s->sw_clr_off && off < s->sw_clr_off + s->num_irq / 8) {
++        return s->sw[(off - s->sw_clr_off) / 4];
+     }
+-    if (off >= WATARI_AIC_MASK_SET && off < WATARI_AIC_MASK_SET + s->num_irq / 8) {
+-        return s->mask[(off - WATARI_AIC_MASK_SET) / 4];
++    if (off >= s->mask_set_off && off < s->mask_set_off + s->num_irq / 8) {
++        return s->mask[(off - s->mask_set_off) / 4];
+     }
+-    if (off >= WATARI_AIC_MASK_CLR && off < WATARI_AIC_MASK_CLR + s->num_irq / 8) {
+-        return s->mask[(off - WATARI_AIC_MASK_CLR) / 4];
++    if (off >= s->mask_clr_off && off < s->mask_clr_off + s->num_irq / 8) {
++        return s->mask[(off - s->mask_clr_off) / 4];
+     }
+-    if (off >= WATARI_AIC_HW_STATE && off < WATARI_AIC_HW_STATE + s->num_irq / 8) {
+-        return s->hw[(off - WATARI_AIC_HW_STATE) / 4];
++    if (off >= s->hw_state_off && off < s->hw_state_off + s->num_irq / 8) {
++        return s->hw[(off - s->hw_state_off) / 4];
+     }
+     qemu_log_mask(LOG_UNIMP, "watari-aic: read of unknown register 0x%" HWADDR_PRIx "\n", off);
+     return 0;
+@@ -169,49 +217,75 @@
+     unsigned c = aic_this_cpu(s);
+     uint32_t v = val;
+ 
+-    switch (off) {
+-    case WATARI_AIC_IPI_SEND:
+-        for (unsigned t = 0; t < s->num_cpu; t++) {
+-            if (v & (1u << t)) {
+-                s->ipi_pending[t] |= WATARI_AIC_IPI_OTHER;
++    if (s->version == 1) {
++        switch (off) {
++        case WATARI_AIC_IPI_SEND:
++            for (unsigned t = 0; t < s->num_cpu; t++) {
++                if (v & (1u << t)) {
++                    s->ipi_pending[t] |= WATARI_AIC_IPI_OTHER;
++                }
+             }
+-        }
+-        if (v & WATARI_AIC_IPI_SELF) {
+-            s->ipi_pending[c] |= WATARI_AIC_IPI_SELF;
++            if (v & WATARI_AIC_IPI_SELF) {
++                s->ipi_pending[c] |= WATARI_AIC_IPI_SELF;
++            }
++            aic_update(s);
++            return;
++        case WATARI_AIC_IPI_ACK:
++            s->ipi_pending[c] &= ~v;
++            aic_update(s);
++            return;
++        case WATARI_AIC_IPI_MASK_SET:
++            s->ipi_mask[c] |= v;
++            aic_update(s);
++            return;
++        case WATARI_AIC_IPI_MASK_CLR:
++            s->ipi_mask[c] &= ~v;
++            aic_update(s);
++            return;
++        default:
++            break;
+         }
+-        break;
+-    case WATARI_AIC_IPI_ACK:
+-        s->ipi_pending[c] &= ~v;
+-        break;
+-    case WATARI_AIC_IPI_MASK_SET:
+-        s->ipi_mask[c] |= v;
+-        break;
+-    case WATARI_AIC_IPI_MASK_CLR:
+-        s->ipi_mask[c] &= ~v;
+-        break;
+-    default:
+-        if (off >= WATARI_AIC_TARGET_CPU &&
+-            off < WATARI_AIC_TARGET_CPU + 4 * s->num_irq) {
+-            s->target[(off - WATARI_AIC_TARGET_CPU) / 4] =
+-                v & MAKE_64BIT_MASK(0, s->num_cpu);
+-        } else if (off >= WATARI_AIC_SW_SET &&
+-                   off < WATARI_AIC_SW_SET + s->num_irq / 8) {
+-            s->sw[(off - WATARI_AIC_SW_SET) / 4] |= v;
+-        } else if (off >= WATARI_AIC_SW_CLR &&
+-                   off < WATARI_AIC_SW_CLR + s->num_irq / 8) {
+-            s->sw[(off - WATARI_AIC_SW_CLR) / 4] &= ~v;
+-        } else if (off >= WATARI_AIC_MASK_SET &&
+-                   off < WATARI_AIC_MASK_SET + s->num_irq / 8) {
+-            s->mask[(off - WATARI_AIC_MASK_SET) / 4] |= v;
+-        } else if (off >= WATARI_AIC_MASK_CLR &&
+-                   off < WATARI_AIC_MASK_CLR + s->num_irq / 8) {
+-            s->mask[(off - WATARI_AIC_MASK_CLR) / 4] &= ~v;
++    } else {
++        switch (off) {
++        case WATARI_AIC2_RESET:
++            if (v & 1u) {
++                aic_reset(DEVICE(s));
++            }
++            return;
++        case WATARI_AIC2_CONFIG:
++            s->config = v;
++            aic_update(s);
++            return;
++        default:
++            break;
++        }
++    }
++
++    if (off >= s->irq_cfg_off &&
++        off < s->irq_cfg_off + 4 * s->num_irq) {
++        uint32_t idx = (off - s->irq_cfg_off) / 4;
++
++        if (s->version == 1) {
++            s->target[idx] = v & MAKE_64BIT_MASK(0, s->num_cpu);
+         } else {
+-            qemu_log_mask(LOG_UNIMP,
+-                          "watari-aic: write of unknown register 0x%" HWADDR_PRIx
+-                          " = 0x%x\n", off, v);
++            s->target[idx] = v;
+         }
+-        break;
++    } else if (off >= s->sw_set_off &&
++               off < s->sw_set_off + s->num_irq / 8) {
++        s->sw[(off - s->sw_set_off) / 4] |= v;
++    } else if (off >= s->sw_clr_off &&
++               off < s->sw_clr_off + s->num_irq / 8) {
++        s->sw[(off - s->sw_clr_off) / 4] &= ~v;
++    } else if (off >= s->mask_set_off &&
++               off < s->mask_set_off + s->num_irq / 8) {
++        s->mask[(off - s->mask_set_off) / 4] |= v;
++    } else if (off >= s->mask_clr_off &&
++               off < s->mask_clr_off + s->num_irq / 8) {
++        s->mask[(off - s->mask_clr_off) / 4] &= ~v;
++    } else {
++        qemu_log_mask(LOG_UNIMP,
++                      "watari-aic: write of unknown register 0x%" HWADDR_PRIx
++                      " = 0x%x\n", off, v);
+     }
+     aic_update(s);
+ }
+@@ -222,6 +296,10 @@
+     .endianness = DEVICE_LITTLE_ENDIAN,
+     .valid = {
+         .min_access_size = 4,
++        .max_access_size = 8,
++    },
++    .impl = {
++        .min_access_size = 4,
+         .max_access_size = 4,
+     },
+ };
+@@ -236,11 +314,12 @@
+         s->mask[i] = 0xffffffffu;
+     }
+     for (unsigned i = 0; i < WATARI_AIC_MAX_IRQ; i++) {
+-        s->target[i] = 1;
++        s->target[i] = (s->version == 1) ? 1u : 0u;
+     }
+     for (unsigned c = 0; c < WATARI_AIC_MAX_CPUS; c++) {
+         s->ipi_mask[c] = WATARI_AIC_IPI_OTHER | WATARI_AIC_IPI_SELF;
+     }
++    s->config = (s->version >= 2) ? WATARI_AIC2_CONFIG_ENABLE : 0u;
+     aic_update(s);
+ }
+ 
+@@ -248,20 +327,59 @@
+ {
+     WatariAICState *s = WATARI_AIC(dev);
+     SysBusDevice *sbd = SYS_BUS_DEVICE(dev);
++    uint32_t max_irq;
++    uint64_t mmio_size;
+ 
+-    if (s->num_irq < 32 || s->num_irq > WATARI_AIC_MAX_IRQ || s->num_irq % 32) {
+-        error_setg(errp, "watari-aic: num-irq must be a multiple of 32 in 32..%d",
+-                   WATARI_AIC_MAX_IRQ);
++    if (s->version < 1 || s->version > 3) {
++        error_setg(errp, "watari-aic: version must be 1, 2, or 3");
+         return;
+     }
++
++    max_irq = (s->version == 1) ? WATARI_AIC_V1_MAX_IRQ : WATARI_AIC_MAX_IRQ;
++    if (s->num_irq < 32 || s->num_irq > max_irq || s->num_irq % 32) {
++        error_setg(errp, "watari-aic: num-irq must be a multiple of 32 in 32..%u",
++                   max_irq);
++        return;
++    }
+     if (s->num_cpu < 1 || s->num_cpu > WATARI_AIC_MAX_CPUS) {
+         error_setg(errp, "watari-aic: num-cpu must be in 1..%d",
+                    WATARI_AIC_MAX_CPUS);
+         return;
+     }
+ 
++    if (s->version == 1) {
++        s->irq_cfg_off = WATARI_AIC_TARGET_CPU;
++        s->sw_set_off = WATARI_AIC_SW_SET;
++        s->sw_clr_off = WATARI_AIC_SW_CLR;
++        s->mask_set_off = WATARI_AIC_MASK_SET;
++        s->mask_clr_off = WATARI_AIC_MASK_CLR;
++        s->hw_state_off = WATARI_AIC_HW_STATE;
++        s->event_offset = WATARI_AIC_EVENT;
++        mmio_size = WATARI_AIC_V1_MMIO_SIZE;
++    } else {
++        uint32_t bank_bytes = s->num_irq / 8;
++
++        s->irq_cfg_off = WATARI_AIC2_IRQ_CFG;
++        s->sw_set_off = s->irq_cfg_off + 4 * s->num_irq;
++        s->sw_clr_off = s->sw_set_off + bank_bytes;
++        s->mask_set_off = s->sw_clr_off + bank_bytes;
++        s->mask_clr_off = s->mask_set_off + bank_bytes;
++        s->hw_state_off = s->mask_clr_off + bank_bytes;
++
++        if (!s->event_offset) {
++            s->event_offset = (s->version == 3) ? WATARI_AIC_V3_EVENT_OFF
++                                                : WATARI_AIC_V2_EVENT_OFF;
++        }
++        if (s->event_offset < s->hw_state_off + bank_bytes) {
++            error_setg(errp, "watari-aic: event-offset 0x%x overlaps register bank",
++                       s->event_offset);
++            return;
++        }
++        mmio_size = (uint64_t)s->event_offset + WATARI_AIC_EVENT_REGION_SIZE;
++    }
++
+     memory_region_init_io(&s->iomem, OBJECT(dev), &aic_ops, s, "watari-aic",
+-                          WATARI_AIC_MMIO_SIZE);
++                          mmio_size);
+     sysbus_init_mmio(sbd, &s->iomem);
+     qdev_init_gpio_in(dev, aic_set_irq, s->num_irq);
+     for (unsigned c = 0; c < s->num_cpu; c++) {
+@@ -270,15 +388,18 @@
+ }
+ 
+ static const Property aic_properties[] = {
++    DEFINE_PROP_UINT32("version", WatariAICState, version, 1),
+     DEFINE_PROP_UINT32("num-irq", WatariAICState, num_irq, 128),
+     DEFINE_PROP_UINT32("num-cpu", WatariAICState, num_cpu, 1),
++    DEFINE_PROP_UINT32("event-offset", WatariAICState, event_offset, 0),
+ };
+ 
+ static const VMStateDescription vmstate_aic = {
+     .name = "watari-aic",
+-    .version_id = 1,
+-    .minimum_version_id = 1,
++    .version_id = 2,
++    .minimum_version_id = 2,
+     .fields = (const VMStateField[]) {
++        VMSTATE_UINT32(config, WatariAICState),
+         VMSTATE_UINT32_ARRAY(hw, WatariAICState, WATARI_AIC_MAX_IRQ / 32),
+         VMSTATE_UINT32_ARRAY(sw, WatariAICState, WATARI_AIC_MAX_IRQ / 32),
+         VMSTATE_UINT32_ARRAY(mask, WatariAICState, WATARI_AIC_MAX_IRQ / 32),
+@@ -298,7 +419,7 @@
+     device_class_set_legacy_reset(dc, aic_reset);
+     device_class_set_props(dc, aic_properties);
+     dc->vmsd = &vmstate_aic;
+-    dc->desc = "Watari AIC (Apple Interrupt Controller v1, test bench)";
++    dc->desc = "Watari AIC (Apple Interrupt Controller v1/v2/v3, test bench)";
+     set_bit(DEVICE_CATEGORY_MISC, dc->categories);
+ }
+ 
+--- a/include/hw/arm/virt.h
++++ b/include/hw/arm/virt.h
+@@ -177,6 +177,7 @@
+     bool virt;
+     uint64_t ram_base;      /* Watari: RAM base override, 0 = default 1 GiB */
+     bool aic;               /* Watari: an Apple-style AIC next to the GIC (aic=on) */
++    uint32_t aic_version;   /* Watari: AIC version (1, 2, or 3; default 1) */
+     uint32_t aic_routes;    /* Watari: devices wired to the AIC instead of the GIC */
+     DeviceState *aic_dev;
+     bool ras;
+--- a/hw/arm/virt.c
++++ b/hw/arm/virt.c
+@@ -1290,6 +1290,7 @@
+  * OR gate per CPU.
+  */
+ #define NUM_AIC_IRQS 128
++#define NUM_AIC_V23_IRQS 4096
+ enum {
+     AIC_ROUTE_RTC   = 1 << 0,
+     AIC_ROUTE_UART0 = 1 << 1,
+@@ -1309,14 +1310,23 @@
+     MachineState *ms = MACHINE(vms);
+     hwaddr base = vms->memmap[VIRT_WATARI_AIC].base;
+     hwaddr size = vms->memmap[VIRT_WATARI_AIC].size;
++    uint32_t ver = vms->aic_version;
++    uint32_t num_irq = (ver == 1) ? NUM_AIC_IRQS : NUM_AIC_V23_IRQS;
++    uint32_t event_off = (ver == 3) ? WATARI_AIC_V3_EVENT_OFF :
++                         (ver == 2) ? WATARI_AIC_V2_EVENT_OFF :
++                                      WATARI_AIC_EVENT;
+     uint32_t irqs[2];
+     unsigned n = 0;
+     char *nodename;
+     SysBusDevice *s;
+ 
+     vms->aic_dev = qdev_new(TYPE_WATARI_AIC);
+-    qdev_prop_set_uint32(vms->aic_dev, "num-irq", NUM_AIC_IRQS);
++    qdev_prop_set_uint32(vms->aic_dev, "version", ver);
++    qdev_prop_set_uint32(vms->aic_dev, "num-irq", num_irq);
+     qdev_prop_set_uint32(vms->aic_dev, "num-cpu", ms->smp.cpus);
++    if (ver >= 2) {
++        qdev_prop_set_uint32(vms->aic_dev, "event-offset", event_off);
++    }
+     s = SYS_BUS_DEVICE(vms->aic_dev);
+     sysbus_realize_and_unref(s, &error_fatal);
+     sysbus_mmio_map(s, 0, base);
+@@ -1330,9 +1340,47 @@
+ 
+     nodename = g_strdup_printf("/watari-aic@%" PRIx64, base);
+     qemu_fdt_add_subnode(ms->fdt, nodename);
+-    qemu_fdt_setprop_string(ms->fdt, nodename, "compatible", "watari,aic-v1");
+-    qemu_fdt_setprop_sized_cells(ms->fdt, nodename, "reg", 2, base, 2, size);
+-    qemu_fdt_setprop_cell(ms->fdt, nodename, "watari,num-irq", NUM_AIC_IRQS);
++    if (ver == 1) {
++        qemu_fdt_setprop_string(ms->fdt, nodename, "compatible",
++                                "watari,aic-v1");
++        qemu_fdt_setprop_sized_cells(ms->fdt, nodename, "reg",
++                                     2, base, 2, size);
++    } else if (ver == 2) {
++        static const char compat_v2[] = "apple,aic2\0watari,aic-v2";
++        static const char reg_names[] = "core\0event";
++
++        qemu_fdt_setprop(ms->fdt, nodename, "compatible",
++                         compat_v2, sizeof(compat_v2));
++        qemu_fdt_setprop_sized_cells(ms->fdt, nodename, "reg",
++                                     2, base, 2, (uint64_t)event_off,
++                                     2, base + event_off,
++                                     2, (uint64_t)WATARI_AIC_EVENT_REGION_SIZE);
++        qemu_fdt_setprop(ms->fdt, nodename, "reg-names",
++                         reg_names, sizeof(reg_names));
++        qemu_fdt_setprop(ms->fdt, nodename, "interrupt-controller", NULL, 0);
++        qemu_fdt_setprop_cell(ms->fdt, nodename, "#interrupt-cells", 4);
++        qemu_fdt_setprop_cell(ms->fdt, nodename, "watari,aic-version", ver);
++        qemu_fdt_setprop_cell(ms->fdt, nodename, "watari,event-offset",
++                              event_off);
++    } else {
++        static const char compat_v3[] = "apple,t6041-aic3\0apple,aic2";
++        static const char reg_names[] = "core\0event";
++
++        qemu_fdt_setprop(ms->fdt, nodename, "compatible",
++                         compat_v3, sizeof(compat_v3));
++        qemu_fdt_setprop_sized_cells(ms->fdt, nodename, "reg",
++                                     2, base, 2, (uint64_t)event_off,
++                                     2, base + event_off,
++                                     2, (uint64_t)WATARI_AIC_EVENT_REGION_SIZE);
++        qemu_fdt_setprop(ms->fdt, nodename, "reg-names",
++                         reg_names, sizeof(reg_names));
++        qemu_fdt_setprop(ms->fdt, nodename, "interrupt-controller", NULL, 0);
++        qemu_fdt_setprop_cell(ms->fdt, nodename, "#interrupt-cells", 4);
++        qemu_fdt_setprop_cell(ms->fdt, nodename, "watari,aic-version", ver);
++        qemu_fdt_setprop_cell(ms->fdt, nodename, "watari,event-offset",
++                              event_off);
++    }
++    qemu_fdt_setprop_cell(ms->fdt, nodename, "watari,num-irq", num_irq);
+     qemu_fdt_setprop_cell(ms->fdt, nodename, "watari,num-cpu", ms->smp.cpus);
+     if (n) {
+         qemu_fdt_setprop(ms->fdt, nodename, "watari,routed-irqs", irqs,
+@@ -2601,7 +2649,9 @@
+          *
+          * For each device that doesn't fit, disable it.
+          */
+-        fits = (region_base + region_size) <= BIT_ULL(pa_bits);
++        fits = (region_base >= base) &&
++               (region_base <= UINT64_MAX - region_size) &&
++               (pa_bits >= 64 || (region_base + region_size) <= BIT_ULL(pa_bits));
+         *region_enabled &= fits;
+         if (vms->highmem_compact && !*region_enabled) {
+             continue;
+@@ -2624,9 +2674,14 @@
+ 
+     for (i = 0; i < ARRAY_SIZE(base_memmap); i++) {
+         vms->memmap[i] = base_memmap[i];
++    }
++    if (vms->aic_version == 2) {
++        vms->memmap[VIRT_WATARI_AIC].size = WATARI_AIC_V2_MMIO_SIZE;
++    } else if (vms->aic_version == 3) {
++        vms->memmap[VIRT_WATARI_AIC].size = WATARI_AIC_V3_MMIO_SIZE;
+     }
+     if (vms->ram_base) {
+-        /* Watari: guest RAM at an M1-like base (all M1 RAM is above 4 GiB) */
++        /* Watari: guest RAM at an Apple Silicon-like base (e.g. 0x8_0000_0000 or 0x100_0000_0000) */
+         vms->memmap[VIRT_MEM].base = vms->ram_base;
+     }
+ 
+@@ -2644,6 +2699,11 @@
+         pa_bits = 32;
+     }
+ 
++    if (vms->memmap[VIRT_MEM].base > UINT64_MAX - ms->ram_size) {
++        error_report("ram-base + ram size overflows 64-bit physical address space");
++        exit(EXIT_FAILURE);
++    }
++
+     /*
+      * We compute the base of the high IO region depending on the
+      * amount of initial and device memory. The device memory start/size
+@@ -2653,6 +2713,10 @@
+      */
+     device_memory_base =
+         ROUND_UP(vms->memmap[VIRT_MEM].base + ms->ram_size, GiB);
++    if (device_memory_base < vms->memmap[VIRT_MEM].base + ms->ram_size) {
++        error_report("ram-base + ram size overflows 64-bit physical address space");
++        exit(EXIT_FAILURE);
++    }
+     device_memory_size = ms->maxram_size - ms->ram_size + ms->ram_slots * GiB;
+ 
+     /* Base address of the high IO region */
+@@ -3788,6 +3852,33 @@
+     VirtMachineState *vms = VIRT_MACHINE(obj);
+ 
+     vms->aic = value;
++}
++
++static void virt_get_aic_version(Object *obj, Visitor *v, const char *name,
++                                 void *opaque, Error **errp)
++{
++    VirtMachineState *vms = VIRT_MACHINE(obj);
++    uint32_t val = vms->aic_version;
++
++    visit_type_uint32(v, name, &val, errp);
++}
++
++static void virt_set_aic_version(Object *obj, Visitor *v, const char *name,
++                                 void *opaque, Error **errp)
++{
++    VirtMachineState *vms = VIRT_MACHINE(obj);
++    uint32_t val;
++
++    if (!visit_type_uint32(v, name, &val, errp)) {
++        return;
++    }
++    if (val < 1 || val > 3) {
++        error_setg(errp, "Invalid aic-version value %u", val);
++        error_append_hint(errp, "Valid values are 1 (M1 AICv1), "
++                          "2 (M2 AICv2), and 3 (M4 Max T6041 AICv3).\n");
++        return;
++    }
++    vms->aic_version = val;
+ }
+ 
+ static char *virt_get_aic_routes(Object *obj, Error **errp)
+@@ -4293,8 +4384,20 @@
+ 
+ static const char *virt_get_default_cpu_type(const MachineState *ms)
+ {
+-    return tcg_enabled() ? ARM_CPU_TYPE_NAME("cortex-a15")
+-                         : ARM_CPU_TYPE_NAME("max");
++    const VirtMachineState *vms = VIRT_MACHINE(ms);
++
++    if (tcg_enabled()) {
++        /*
++         * High-PA Apple Silicon memory maps (e.g. M4 Max ram-base=0x10000000000)
++         * and AICv2/v3 require an AArch64 CPU with >40-bit PA support.
++         */
++        if (target_aarch64() && (vms->ram_base >= BIT_ULL(40) ||
++                                 (vms->aic && vms->aic_version >= 2))) {
++            return ARM_CPU_TYPE_NAME("max");
++        }
++        return ARM_CPU_TYPE_NAME("cortex-a15");
++    }
++    return ARM_CPU_TYPE_NAME("max");
+ }
+ 
+ static GPtrArray *virt_get_valid_cpu_types(const MachineState *ms)
+@@ -4464,6 +4567,12 @@
+     object_class_property_set_description(oc, "aic",
+                                           "Watari: add an Apple-style AIC next to "
+                                           "the GICv3 and wire selected devices to it");
++    object_class_property_add(oc, "aic-version", "uint32",
++                              virt_get_aic_version, virt_set_aic_version,
++                              NULL, NULL);
++    object_class_property_set_description(oc, "aic-version",
++                                          "Watari: AIC register version when aic=on "
++                                          "(1 = M1 AICv1, 2 = M2 AICv2, 3 = M4 Max T6041 AICv3)");
+     object_class_property_add_str(oc, "aic-routes", virt_get_aic_routes,
+                                   virt_set_aic_routes);
+     object_class_property_set_description(oc, "aic-routes",
+@@ -4553,6 +4662,7 @@
+     /* EL2 is also disabled by default, for similar reasons */
+     vms->virt = false;
+     vms->aic = false;
++    vms->aic_version = 1;
+     vms->aic_routes = AIC_ROUTE_RTC | AIC_ROUTE_UART0;
+ 
+     /* High memory is enabled by default */

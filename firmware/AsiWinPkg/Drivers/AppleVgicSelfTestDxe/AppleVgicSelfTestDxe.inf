@@ -1,0 +1,62 @@
+## @file
+#  AppleVgicSelfTestDxe: Architectural GICv3 / vGIC conformance self-test for
+#  AsiWinPkg (QEMU virt EL2 bench + Apple M4 Max T6041 + Apple M2 T8112).
+#
+#  Runs after ArmGicDxe (consumes gHardwareInterruptProtocolGuid) and before
+#  TimerDxe (so virtual timer PPI 27 is free to claim and verify).
+#
+#  SPDX-License-Identifier: BSD-2-Clause-Patent
+##
+
+[Defines]
+  INF_VERSION                    = 0x0001001A
+  BASE_NAME                      = AppleVgicSelfTestDxe
+  FILE_GUID                      = 7b1f0a52-4c3e-4a8d-9f60-2d5c1e8b7a31
+  MODULE_TYPE                    = DXE_DRIVER
+  VERSION_STRING                 = 1.1
+  ENTRY_POINT                    = AppleVgicSelfTestInitialize
+
+[Sources]
+  AppleVgicSelfTestDxe.c
+
+[Packages]
+  MdePkg/MdePkg.dec
+  MdeModulePkg/MdeModulePkg.dec
+  EmbeddedPkg/EmbeddedPkg.dec
+  ArmPkg/ArmPkg.dec
+  OvmfPkg/OvmfPkg.dec
+  AsiWinPkg/AsiWinPkg.dec
+
+[LibraryClasses]
+  ArmLib
+  BaseLib
+  BaseMemoryLib
+  DebugLib
+  FdtLib
+  HobLib
+  IoLib
+  MapMmioLib
+  PcdLib
+  PrintLib
+  SerialPortLib
+  TimerLib
+  UefiBootServicesTableLib
+  UefiDriverEntryPoint
+
+[Guids]
+  gFdtHobGuid
+
+[Protocols]
+  gEfiCpuArchProtocolGuid          ## CONSUMES
+  gHardwareInterruptProtocolGuid   ## CONSUMES
+
+[Pcd]
+  gArmTokenSpaceGuid.PcdGicDistributorBase
+  gArmTokenSpaceGuid.PcdGicRedistributorsBase
+  gArmTokenSpaceGuid.PcdArmArchTimerVirtIntrNum
+
+[FixedPcd]
+  gAsiWinTokenSpaceGuid.PcdAsiWinDefaultCoreCount
+
+[Depex]
+  gEfiCpuArchProtocolGuid AND gHardwareInterruptProtocolGuid

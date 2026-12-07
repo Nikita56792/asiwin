@@ -1,0 +1,76 @@
+<?xml version="1.0" encoding="utf-8"?>
+<Project DefaultTargets="Build" xmlns="http://schemas.microsoft.com/developer/msbuild/2003">
+  <ItemGroup Label="ProjectConfigurations">
+    <ProjectConfiguration Include="Debug|ARM64">
+      <Configuration>Debug</Configuration>
+      <Platform>ARM64</Platform>
+    </ProjectConfiguration>
+    <ProjectConfiguration Include="Release|ARM64">
+      <Configuration>Release</Configuration>
+      <Platform>ARM64</Platform>
+    </ProjectConfiguration>
+  </ItemGroup>
+  <PropertyGroup Label="Globals">
+    <ProjectGuid>{9A4B2E17-6041-4812-A991-000600070008}</ProjectGuid>
+    <Keyword>Win32Proj</Keyword>
+    <RootNamespace>ApplePower</RootNamespace>
+    <TargetName>ApplePower</TargetName>
+    <WindowsTargetPlatformVersion>10.0.28000.0</WindowsTargetPlatformVersion>
+  </PropertyGroup>
+  <Import Project="$(VCTargetsPath)\Microsoft.Cpp.Default.props" />
+  <PropertyGroup>
+    <ConfigurationType>Driver</ConfigurationType>
+    <DriverType>KMDF</DriverType>
+    <KMDF_VERSION_MAJOR>1</KMDF_VERSION_MAJOR>
+    <KMDF_VERSION_MINOR>33</KMDF_VERSION_MINOR>
+    <PlatformToolset>WindowsKernelModeDriver10.0</PlatformToolset>
+    <TargetVersion>Windows10</TargetVersion>
+  </PropertyGroup>
+  <Import Project="$(VCTargetsPath)\Microsoft.Cpp.props" />
+  <ImportGroup Label="ExtensionSettings">
+    <Import Project="$(VCTargetsPath)\BuildCustomizations\marmasm.props" />
+  </ImportGroup>
+  <ItemDefinitionGroup>
+    <ClCompile>
+      <AdditionalIncludeDirectories>.;..\core;$(DDK_INC_PATH)\UcmTcpci\1.0;%(AdditionalIncludeDirectories)</AdditionalIncludeDirectories>
+      <PreprocessorDefinitions>APPLE_POWER_KERNEL_MODE;%(PreprocessorDefinitions)</PreprocessorDefinitions>
+      <WarningLevel>Level4</WarningLevel>
+      <TreatWarningAsError>true</TreatWarningAsError>
+      <TreatAngleIncludeAsExternal>true</TreatAngleIncludeAsExternal>
+      <ExternalWarningLevel>TurnOffAllWarnings</ExternalWarningLevel>
+      <LanguageStandard_C>stdc11</LanguageStandard_C>
+    </ClCompile>
+    <Link>
+      <AdditionalDependencies>battc.lib;UcmTcpci\1.0\UcmTcpciCxStub.lib;%(AdditionalDependencies)</AdditionalDependencies>
+    </Link>
+  </ItemDefinitionGroup>
+  <ItemGroup>
+    <ClCompile Include="apple_pep.c" />
+    <ClCompile Include="apple_smc_batt.c" />
+    <ClCompile Include="apple_ucm_pd_kmdf.c" />
+    <ClCompile Include="asiwin_vlink.c" />
+    <ClCompile Include="..\core\apple_dvfs_pep.c" />
+    <ClCompile Include="..\core\apple_smc_core.c" />
+    <ClCompile Include="..\core\apple_atc_phy.c" />
+    <ClCompile Include="..\core\apple_ucm_pd.c" />
+  </ItemGroup>
+  <ItemGroup>
+    <MARMASM Include="asiwin_vlink_hvc.asm" />
+  </ItemGroup>
+  <ItemGroup>
+    <ClInclude Include="apple_power_win.h" />
+    <ClInclude Include="asiwin_vlink_ioctl.h" />
+    <ClInclude Include="..\core\apple_dvfs_pep.h" />
+    <ClInclude Include="..\core\apple_smc_core.h" />
+    <ClInclude Include="..\core\apple_atc_phy.h" />
+    <ClInclude Include="..\core\apple_ucm_pd.h" />
+  </ItemGroup>
+  <ItemGroup>
+    <Inf Include="ApplePower.inf" />
+    <FilesToPackage Include="$(TargetPath)" Condition="'$(ConfigurationType)'=='Driver'" />
+  </ItemGroup>
+  <Import Project="$(VCTargetsPath)\Microsoft.Cpp.targets" />
+  <ImportGroup Label="ExtensionTargets">
+    <Import Project="$(VCTargetsPath)\BuildCustomizations\marmasm.targets" />
+  </ImportGroup>
+</Project>

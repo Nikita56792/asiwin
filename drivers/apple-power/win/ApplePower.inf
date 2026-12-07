@@ -1,0 +1,68 @@
+;
+; ApplePower.inf — Multi-SoC Apple Silicon Power, PEP DVFS, SMC Battery/Thermal/Fans,
+; and CD3217/ACE USB-C PD (UcmTcpciCx) Driver Suite for Windows 11 ARM64
+;
+; Hardware Matches:
+;   - ACPI\APPL0006 : Apple Silicon PoFx PEP & Cluster DVFS Controller (T6041, T8132, T8112, T602x, T8103)
+;   - ACPI\APPL0007 : Apple Silicon SMC Battery Miniclass, Thermal Zone, Lid & Dual-Fan PID Controller
+;   - ACPI\APPL0008 : Apple Silicon CD3217 / ACE USB-C Power Delivery Controller (UcmTcpciCx)
+;   - ACPI\APPL000C : Apple Silicon ATC-PHY USB-C Crossbar & DisplayPort 1.4 Alt-Mode Controller
+;
+
+[Version]
+Signature="$WINDOWS NT$"
+Class=System
+ClassGuid={4D36E97D-E325-11CE-BFC1-08002BE10318}
+Provider=%ProviderName%
+DriverVer=12/07/2026,1.0.0.13
+CatalogFile=ApplePower.cat
+PnpLockdown=1
+
+[DestinationDirs]
+DefaultDestDir = 13
+
+[Manufacturer]
+%ProviderName%=ApplePowerModels,NTarm64.10.0...22000
+
+[ApplePowerModels.NTarm64.10.0...22000]
+%ApplePep.DeviceDesc%=ApplePower_Install,ACPI\APPL0006
+%AppleSmcBatt.DeviceDesc%=ApplePower_Install,ACPI\APPL0007
+%AppleUcmPd.DeviceDesc%=ApplePower_Install,ACPI\APPL0008
+%AppleAtcPhy.DeviceDesc%=ApplePower_Install,ACPI\APPL000C
+
+[ApplePower_Install.NT]
+CopyFiles=ApplePower_CopyFiles
+
+[ApplePower_CopyFiles]
+ApplePower.sys
+
+[ApplePower_Install.NT.Services]
+AddService=ApplePower,0x00000002,ApplePower_Service
+
+[ApplePower_Service]
+DisplayName=%ApplePower.ServiceDesc%
+ServiceType=1
+StartType=3
+ErrorControl=1
+ServiceBinary=%13%\ApplePower.sys
+
+[ApplePower_Install.NT.Wdf]
+KmdfService=ApplePower,ApplePower_Wdf
+
+[ApplePower_Wdf]
+KmdfLibraryVersion=1.33
+
+[SourceDisksFiles]
+ApplePower.sys=1
+
+[SourceDisksNames]
+1=%DiskName%,,,
+
+[Strings]
+ProviderName="Apple Silicon Windows 11 Project"
+DiskName="Apple Silicon Power, DVFS, SMC & USB-C PD Driver Suite"
+ApplePep.DeviceDesc="Apple Silicon PoFx PEP & Multi-Cluster DVFS Controller"
+AppleSmcBatt.DeviceDesc="Apple Silicon SMC Battery, Thermal, Backlight, ALS & Dual-Fan Controller"
+AppleUcmPd.DeviceDesc="Apple Silicon CD3217 / ACE USB-C Power Delivery Controller"
+AppleAtcPhy.DeviceDesc="Apple Silicon ATC-PHY USB-C Crossbar & DisplayPort 1.4 Alt-Mode Controller"
+ApplePower.ServiceDesc="Apple Silicon Power Management Suite (PEP / SMC / UcmTcpciCx / ATC-PHY)"

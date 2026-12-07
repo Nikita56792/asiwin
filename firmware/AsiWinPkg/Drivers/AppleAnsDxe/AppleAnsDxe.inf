@@ -1,0 +1,62 @@
+## @file
+#  AppleAnsDxe: Apple NAND Storage (ANS2) UEFI BlockIo driver skeleton for
+#  Apple Silicon M4 Max (T6041) and M2 (T8112).
+#
+#  Fixes SiliconCamp's AppleNANDStorageDxe PartitionDxe bug by installing BOTH
+#  gEfiBlockIoProtocolGuid AND gEfiDevicePathProtocolGuid on the controller
+#  handle, and enforces Device-nGnRE attributes for Apple PCIe/NVMe MMIO windows.
+#
+#  SPDX-License-Identifier: BSD-2-Clause-Patent
+##
+
+[Defines]
+  INF_VERSION                    = 0x0001001A
+  BASE_NAME                      = AppleAnsDxe
+  FILE_GUID                      = 4d2f8a16-7e3c-4b91-9a54-8c1e6f0b23d7
+  MODULE_TYPE                    = DXE_DRIVER
+  VERSION_STRING                 = 0.1
+  ENTRY_POINT                    = AppleAnsDxeInitialize
+
+[Sources]
+  AppleAnsDxe.h
+  AppleAnsDxe.c
+
+[Packages]
+  MdePkg/MdePkg.dec
+  MdeModulePkg/MdeModulePkg.dec
+  ArmPkg/ArmPkg.dec
+  EmbeddedPkg/EmbeddedPkg.dec
+  OvmfPkg/OvmfPkg.dec
+  AsiWinPkg/AsiWinPkg.dec
+
+[LibraryClasses]
+  ArmHvcLib
+  BaseLib
+  BaseMemoryLib
+  CacheMaintenanceLib
+  DebugLib
+  DevicePathLib
+  IoLib
+  MapMmioLib
+  MemoryAllocationLib
+  PcdLib
+  TimerLib
+  UefiBootServicesTableLib
+  UefiDriverEntryPoint
+  UefiLib
+
+[Guids]
+  gAsiWinAnsDevicePathGuid
+  gEfiEventExitBootServicesGuid
+
+[Protocols]
+  gFdtClientProtocolGuid          ## CONSUMES
+  gEfiBlockIoProtocolGuid         ## PRODUCES
+  gEfiDevicePathProtocolGuid      ## PRODUCES
+
+[FixedPcd]
+  gAsiWinTokenSpaceGuid.PcdAsiWinSocTarget
+  gAsiWinTokenSpaceGuid.PcdAsiWinPciMmioNonGatheringRe
+
+[Depex]
+  gFdtClientProtocolGuid

@@ -1,0 +1,48 @@
+## @file
+#  AsiWinSimpleFbDxe: FDT simple-framebuffer UEFI GOP driver for AsiWinPkg.
+#
+#  SPDX-License-Identifier: BSD-2-Clause-Patent
+##
+
+[Defines]
+  INF_VERSION                    = 0x0001001A
+  BASE_NAME                      = AsiWinSimpleFbDxe
+  FILE_GUID                      = 7e4d91a0-5b23-4c88-a7e1-19b4f20c6d35
+  MODULE_TYPE                    = DXE_DRIVER
+  VERSION_STRING                 = 1.0
+  ENTRY_POINT                    = AsiWinSimpleFbEntry
+
+[Sources]
+  AsiWinSimpleFbDxe.c
+
+[Packages]
+  EmbeddedPkg/EmbeddedPkg.dec
+  MdeModulePkg/MdeModulePkg.dec
+  MdePkg/MdePkg.dec
+  AsiWinPkg/AsiWinPkg.dec
+
+[LibraryClasses]
+  BaseLib
+  BaseMemoryLib
+  DebugLib
+  DevicePathLib
+  DxeServicesTableLib
+  FrameBufferBltLib
+  MemoryAllocationLib
+  PcdLib
+  UefiBootServicesTableLib
+  UefiDriverEntryPoint
+
+[Protocols]
+  gFdtClientProtocolGuid           ## CONSUMES
+  gEfiDevicePathProtocolGuid       ## PRODUCES
+  gEfiGraphicsOutputProtocolGuid   ## PRODUCES
+
+[Guids]
+  gAsiWinSimpleFbDevicePathGuid    ## CONSUMES
+
+[FixedPcd]
+  gAsiWinTokenSpaceGuid.PcdAsiWinFbReportBgr8
+
+[Depex]
+  gFdtClientProtocolGuid

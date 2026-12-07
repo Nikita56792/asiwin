@@ -1,0 +1,93 @@
+;
+; AppleCamera.inf — Multi-SoC Apple Silicon Camera ISP KMDF Driver (1.0.0.6)
+; Supports:
+;   - ACPI\APPL000B : Generic Apple Silicon Camera ISP
+;   - ACPI\APC08103 : Apple M1 (T8103) 720p FaceTime HD Camera ISP
+;   - ACPI\APC08112 : Apple M2 (T8112) 1080p FaceTime HD Camera ISP
+;   - ACPI\APC06020 : Apple M2 Pro (T6020) 1080p FaceTime HD Camera ISP
+;   - ACPI\APC06021 : Apple M2 Max (T6021) 1080p FaceTime HD Camera ISP
+;   - ACPI\APC08132 : Apple M4 (T8132) 12MP Center Stage Camera ISP
+;   - ACPI\APC06041 : Apple M4 Max (T6041) 12MP Center Stage Camera ISP
+;
+
+[Version]
+Signature="$WINDOWS NT$"
+Class=Camera
+ClassGuid={ca3e7ab9-b4c3-4ae6-8251-579ef933890f}
+Provider=%ProviderName%
+DriverVer=12/04/2026,1.0.0.7
+CatalogFile=AppleCamera.cat
+PnpLockdown=1
+
+[DestinationDirs]
+DefaultDestDir = 13
+
+[Manufacturer]
+%ProviderName%=AppleCameraModels,NTarm64.10.0...22000
+
+[AppleCameraModels.NTarm64.10.0...22000]
+%AppleCamGeneric.DeviceDesc%=AppleCamera_Install,ACPI\APPL000B
+%AppleCamT8103.DeviceDesc%=AppleCamera_Install,ACPI\APC08103
+%AppleCamT8112.DeviceDesc%=AppleCamera_Install,ACPI\APC08112
+%AppleCamT6020.DeviceDesc%=AppleCamera_Install,ACPI\APC06020
+%AppleCamT6021.DeviceDesc%=AppleCamera_Install,ACPI\APC06021
+%AppleCamT8132.DeviceDesc%=AppleCamera_Install,ACPI\APC08132
+%AppleCamT6041.DeviceDesc%=AppleCamera_Install,ACPI\APC06041
+
+[AppleCamera_Install.NT]
+CopyFiles=AppleCamera_CopyFiles
+
+[AppleCamera_CopyFiles]
+AppleCamera.sys
+
+[AppleCamera_Install.NT.Services]
+AddService=AppleCamera,0x00000002,AppleCamera_Service
+
+[AppleCamera_Service]
+DisplayName=%AppleCamera.ServiceDesc%
+ServiceType=1
+StartType=3
+ErrorControl=1
+ServiceBinary=%13%\AppleCamera.sys
+
+[AppleCamera_Install.NT.Wdf]
+KmdfService=AppleCamera,AppleCamera_Wdf
+
+[AppleCamera_Wdf]
+KmdfLibraryVersion=1.33
+
+[AppleCamera_Install.NT.Interfaces]
+AddInterface=%KSCATEGORY_VIDEO_CAMERA%,,AppleCamera_Interface
+AddInterface=%KSCATEGORY_CAPTURE%,,AppleCamera_Interface
+AddInterface=%GUID_DEVINTERFACE_VIDEO_CAPTURE%,,AppleCamera_Interface
+
+[AppleCamera_Interface]
+AddReg=AppleCamera_Interface_AddReg
+
+[AppleCamera_Interface_AddReg]
+HKR,,CLSID,,%Proxy.CLSID%
+HKR,,FriendlyName,,%AppleCamera.FriendlyName%
+HKR,,EnableFrameServerMode,0x00010001,0x1
+
+[SourceDisksFiles]
+AppleCamera.sys=1
+
+[SourceDisksNames]
+1=%DiskName%,,,
+
+[Strings]
+ProviderName="Apple Silicon Windows 11 Project"
+DiskName="Apple Silicon Camera ISP Driver"
+Proxy.CLSID="{17CCA71B-ECD7-11D0-B908-00A0C9223196}"
+KSCATEGORY_VIDEO_CAMERA="{E5323777-F976-4F5B-9B55-B94699C46E44}"
+KSCATEGORY_CAPTURE="{65E8773D-8F56-11D0-A3B9-00A0C9223196}"
+GUID_DEVINTERFACE_VIDEO_CAPTURE="{6994AD05-93EF-11D0-A3CC-00A0C9223196}"
+AppleCamera.FriendlyName="Apple Silicon FaceTime HD Camera"
+AppleCamGeneric.DeviceDesc="Apple Silicon Camera ISP"
+AppleCamT8103.DeviceDesc="Apple M1 FaceTime HD Camera (T8103 ISP)"
+AppleCamT8112.DeviceDesc="Apple M2 FaceTime HD 1080p Camera (T8112 ISP)"
+AppleCamT6020.DeviceDesc="Apple M2 Pro FaceTime HD 1080p Camera (T6020 ISP)"
+AppleCamT6021.DeviceDesc="Apple M2 Max FaceTime HD 1080p Camera (T6021 ISP)"
+AppleCamT8132.DeviceDesc="Apple M4 12MP Center Stage Camera (T8132 ISP)"
+AppleCamT6041.DeviceDesc="Apple M4 Max 12MP Center Stage Camera (T6041 ISP)"
+AppleCamera.ServiceDesc="Apple Silicon Camera ISP Driver (RTKit v12 / DART-ISP)"

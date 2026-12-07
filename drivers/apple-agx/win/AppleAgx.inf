@@ -1,0 +1,112 @@
+; SPDX-License-Identifier: BSD-2-Clause-Patent
+;
+; AppleAgx.inf -- Multi-Generation Apple AGX GPU (G13G/G14G/G14S/G14C/G16G/G16X)
+; WDDM KMDOD & DCP Retina Display Miniport Driver for Windows 11 ARM64
+;
+
+[Version]
+Signature   = "$WINDOWS NT$"
+Class       = Display
+ClassGuid   = {4d36e968-e325-11ce-bfc1-08002be10318}
+Provider    = %ProviderName%
+DriverVer   = 12/06/2026,1.0.0.10
+CatalogFile = AppleAgx.cat
+PnpLockdown = 1
+
+[DestinationDirs]
+AppleAgx.KmdCopyFiles = 13
+
+[SourceDisksNames]
+1 = %DiskName%,,,
+
+[SourceDisksFiles]
+AppleAgx.sys = 1
+
+[Manufacturer]
+%ManufacturerName% = AppleAgxModels,NTarm64.10.0...22000
+
+[AppleAgxModels.NTarm64.10.0...22000]
+%DeviceName.G13G% = AppleAgx_Inst, ACPI\APPL0002
+%DeviceName.G13G% = AppleAgx_Inst, ACPI\APG08103
+%DeviceName.G14G% = AppleAgx_Inst, ACPI\APG08112
+%DeviceName.G14G% = AppleAgx_Inst, ACPI\APPL8112_GPU
+%DeviceName.G14S% = AppleAgx_Inst, ACPI\APG06020
+%DeviceName.G14S% = AppleAgx_Inst, ACPI\APPL6020_GPU
+%DeviceName.G14C% = AppleAgx_Inst, ACPI\APG06021
+%DeviceName.G14C% = AppleAgx_Inst, ACPI\APPL6021_GPU
+%DeviceName.G16G% = AppleAgx_Inst, ACPI\APG08132
+%DeviceName.G16G% = AppleAgx_Inst, ACPI\APPL8132_GPU
+%DeviceName.G16X% = AppleAgx_Inst, ACPI\APG06041
+%DeviceName.G16X% = AppleAgx_Inst, ACPI\APPL6041_GPU
+
+[AppleAgx_Inst.NT]
+FeatureScore = F9
+CopyFiles    = AppleAgx.KmdCopyFiles
+AddReg       = AppleAgx.SoftwareSettings
+
+[AppleAgx_Inst.NT.Services]
+AddService = AppleAgx, 0x00000002, AppleAgx_Service, AppleAgx_EventLog
+
+[AppleAgx_Service]
+DisplayName   = %ServiceName%
+ServiceType   = %SERVICE_KERNEL_DRIVER%
+StartType     = %SERVICE_DEMAND_START%
+ErrorControl  = %SERVICE_ERROR_IGNORE%
+ServiceBinary = %13%\AppleAgx.sys
+
+[AppleAgx_EventLog]
+AddReg = AppleAgx_EventLog.AddReg
+
+[AppleAgx_EventLog.AddReg]
+HKR,,EventMessageFile,%REG_EXPAND_SZ%,"%%SystemRoot%%\System32\IoLogMsg.dll"
+HKR,,TypesSupported,%REG_DWORD%,7
+
+[AppleAgx.KmdCopyFiles]
+AppleAgx.sys
+
+[AppleAgx.SoftwareSettings]
+; Apple DCP pixel format (default 0 = B8G8R8X8 matching UEFI GOP / EL2 hv_win_fb_shadow):
+; 0 = B8G8R8X8 passthrough (EL2 converts to 10-bit Retina + brightness LUT),
+; 1 = X2R10G10B10 (direct 10-bit DCP scanout), 2 = X2B10G10R10
+HKR,,DcpPixelFormat,%REG_DWORD%,0
+
+; Enforce EL2 VMID 1 guest isolation so Windows CPU TLBIs never evict GPU ASIDs on VMID 0
+HKR,,RequireGuestVmid1,%REG_DWORD%,1
+
+; Unlock ASC firmware P-max OPP tables & dynamic workload boost governor (95-100% turbo)
+HKR,,EnableGpuBoost,%REG_DWORD%,1
+
+; Enable zero-copy DirectFlip / ProMotion VRR scanout & 2 MiB/32 MiB UAT large pages
+HKR,,EnableDirectFlip,%REG_DWORD%,1
+HKR,,EnableLargePages,%REG_DWORD%,1
+
+; Let dxgkrnl simulate KMDOD VSync cleanly (0) until hardware Apple DCP VSync IRQ is wired.
+HKR,,EnableVsyncPacing,%REG_DWORD%,0
+
+; Advertise 64 KiB page support for future VidMm/UAT 16 KiB-aligned GPU mappings (harmless on KMDOD)
+HKR,MemoryManager,Supports64KBPages,%REG_DWORD%,1
+
+; Strictly clean Kernel-Mode Display-Only Driver (KMDOD) registration:
+; no UserModeDriverName / InstalledDisplayDrivers / Vulkan ICD registry keys.
+
+[Strings]
+ProviderName      = "Windows 11 on Apple Silicon Project"
+ManufacturerName  = "Windows 11 on Apple Silicon Project"
+DiskName          = "Apple AGX WDDM KMDOD / DCP Display Driver Package"
+ServiceName       = "Apple AGX Display & GPU Miniport Driver"
+
+DeviceName.G13G   = "Apple AGX G13G (M1 / T8103) Display & GPU Adapter"
+DeviceName.G14G   = "Apple AGX G14G (M2 / T8112) Display & GPU Adapter"
+DeviceName.G14S   = "Apple AGX G14S (M2 Pro / T6020) Display & GPU Adapter"
+DeviceName.G14C   = "Apple AGX G14C (M2 Max / T6021) Display & GPU Adapter"
+DeviceName.G16G   = "Apple AGX G16G (M4 / T8132) Display & GPU Adapter"
+DeviceName.G16X   = "Apple AGX G16X (M4 Max / T6041) Display & GPU Adapter"
+
+SERVICE_KERNEL_DRIVER = 0x00000001
+SERVICE_DEMAND_START  = 0x00000003
+SERVICE_ERROR_IGNORE  = 0x00000000
+SERVICE_ERROR_NORMAL  = 0x00000001
+
+REG_MULTI_SZ  = 0x00010000
+REG_EXPAND_SZ = 0x00020000
+REG_DWORD     = 0x00010001

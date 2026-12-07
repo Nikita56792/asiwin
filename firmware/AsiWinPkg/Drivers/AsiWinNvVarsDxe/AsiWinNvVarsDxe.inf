@@ -1,0 +1,48 @@
+## @file
+#  AsiWinNvVarsDxe: ESP file-backed UEFI NVRAM persistence driver (\EFI\ASIWIN\NvVars.bin).
+#
+#  SPDX-License-Identifier: BSD-2-Clause-Patent
+##
+
+[Defines]
+  INF_VERSION                    = 0x0001001A
+  BASE_NAME                      = AsiWinNvVarsDxe
+  FILE_GUID                      = 3e91b6c4-5d28-4a73-8f19-b4d2c70e615a
+  MODULE_TYPE                    = DXE_DRIVER
+  VERSION_STRING                 = 1.0
+  ENTRY_POINT                    = AsiWinNvVarsEntry
+
+[Sources]
+  AsiWinNvVarsDxe.c
+  AsiWinNvVarsFormat.h
+  AsiWinNvVarsFormat.c
+
+[Packages]
+  MdePkg/MdePkg.dec
+  MdeModulePkg/MdeModulePkg.dec
+  AsiWinPkg/AsiWinPkg.dec
+
+[LibraryClasses]
+  BaseLib
+  BaseMemoryLib
+  DebugLib
+  DevicePathLib
+  MemoryAllocationLib
+  UefiBootServicesTableLib
+  UefiDriverEntryPoint
+  UefiLib
+  UefiRuntimeServicesTableLib
+
+[Protocols]
+  gAsiWinNvVarsProtocolGuid         ## PRODUCES
+  gEfiDevicePathProtocolGuid        ## CONSUMES
+  gEfiResetNotificationProtocolGuid ## SOMETIMES_CONSUMES
+  gEfiSimpleFileSystemProtocolGuid  ## CONSUMES
+
+[Guids]
+  gEfiEventExitBootServicesGuid     ## CONSUMES
+  gEfiEventReadyToBootGuid          ## CONSUMES
+  gEfiFileInfoGuid                  ## CONSUMES
+
+[Depex]
+  gEfiVariableArchProtocolGuid AND gEfiVariableWriteArchProtocolGuid

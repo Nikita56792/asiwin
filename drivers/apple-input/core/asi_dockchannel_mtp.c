@@ -1,0 +1,1091 @@
+/* SPDX-License-Identifier: BSD-2-Clause-Patent */
+/*
+ * Transport B — Apple DockChannel MTP (dockchannel,t8002 + iop,ascwrap-v6 RTKit)
+ */
+
+#include "asi_dockchannel_mtp.h"
+
+/* ==========================================================================
+ * IEEE CRC-32 (0xEDB88320)
+ * ========================================================================== */
+
+uint32_t asi_crc32_ieee(uint32_t seed, const void *data, size_t size)
+{
+    const uint8_t *bytes = (const uint8_t *)data;
+    uint32_t crc;
+
+    if (!data || size == 0u) {
+        return seed;
+    }
+
+    crc = ~seed;
+    while (size--) {
+        crc ^= (uint32_t)(*bytes++);
+        for (unsigned int bit = 0; bit < 8u; ++bit) {
+            if ((crc & 1u) != 0u) {
+                crc = (crc >> 1) ^ 0xEDB88320u;
+            } else {
+                crc >>= 1;
+            }
+        }
+    }
+    return ~crc;
+}
+
+/* ==========================================================================
+ * Default T6041 (M4 Max / Mac16,5) Config & MMIO Helpers
+ * ========================================================================== */
+
+void asi_dockchannel_cfg_t6041_defaults(asi_dockchannel_cfg_t *cfg,
+                                        const asi_mmio_ops_t *mmio)
+{
+    if (!cfg) {
+        return;
+    }
+    asi_memzero(cfg, sizeof(*cfg));
+    cfg->irq_base     = ASI_T6041_DC_MTP_IRQ_BASE;
+    cfg->cfg_base     = ASI_T6041_DC_MTP_CFG_BASE;
+    cfg->data_base    = ASI_T6041_DC_MTP_DATA_BASE;
+    cfg->asc_base     = ASI_T6041_MTP_ASC_BASE;
+    cfg->rx_threshold = 1u;
+    cfg->tx_threshold = 4u;
+    cfg->mtp_app_ep   = ASI_RTKIT_EP_MTP_DEFAULT;
+    if (mmio) {
+        cfg->mmio = *mmio;
+    }
+}
+
+static inline uint32_t dc_rd32(const asi_dockchannel_mtp_t *ctx, uint64_t addr)
+{
+    return ctx->cfg.mmio.read32(ctx->cfg.mmio.ctx, addr);
+}
+
+static inline void dc_wr32(const asi_dockchannel_mtp_t *ctx, uint64_t addr, uint32_t val)
+{
+    ctx->cfg.mmio.write32(ctx->cfg.mmio.ctx, addr, val);
+}
+
+static inline uint64_t dc_rd64(const asi_dockchannel_mtp_t *ctx, uint64_t addr)
+{
+    if (ctx->cfg.mmio.read64) {
+        return ctx->cfg.mmio.read64(ctx->cfg.mmio.ctx, addr);
+    }
+    uint64_t lo = dc_rd32(ctx, addr);
+    uint64_t hi = dc_rd32(ctx, addr + 4u);
+    return lo | (hi << 32);
+}
+
+static inline void dc_wr64(const asi_dockchannel_mtp_t *ctx, uint64_t addr, uint64_t val)
+{
+    if (ctx->cfg.mmio.write64) {
+        ctx->cfg.mmio.write64(ctx->cfg.mmio.ctx, addr, val);
+        return;
+    }
+    dc_wr32(ctx, addr, (uint32_t)(val & 0xFFFFFFFFu));
+    dc_wr32(ctx, addr + 4u, (uint32_t)(val >> 32));
+}
+
+/* ==========================================================================
+ * DockChannel (t8002) FIFO Ring MMIO Engine
+ * ========================================================================== */
+
+uint32_t asi_dc_fifo_rx_count(const asi_dockchannel_mtp_t *ctx)
+{
+    if (!ctx || !ctx->cfg.mmio.read32) {
+        return 0u;
+    }
+    return dc_rd32(ctx, ctx->cfg.data_base + ASI_DC_DATA_RX_COUNT);
+}
+
+uint32_t asi_dc_fifo_tx_free(const asi_dockchannel_mtp_t *ctx)
+{
+    if (!ctx || !ctx->cfg.mmio.read32) {
+        return 0u;
+    }
+    return dc_rd32(ctx, ctx->cfg.data_base + ASI_DC_DATA_TX_FREE);
+}
+
+size_t asi_dc_fifo_read(asi_dockchannel_mtp_t *ctx, uint8_t *dst, size_t max_len)
+{
+    size_t read_bytes = 0u;
+    uint32_t avail;
+
+    if (!ctx || !dst || max_len == 0u || !ctx->cfg.mmio.read32) {
+        return 0u;
+    }
+
+    avail = asi_dc_fifo_rx_count(ctx);
+    if (avail == 0u) {
+        return 0u;
+    }
+    if ((size_t)avail > max_len) {
+        avail = (uint32_t)max_len;
+    }
+
+    /* Use 32-bit FIFO pops for bulk 4-byte chunks */
+    while (avail >= 4u) {
+        uint32_t w = dc_rd32(ctx, ctx->cfg.data_base + ASI_DC_DATA_RX32);
+        asi_put_le32(dst + read_bytes, w);
+        read_bytes += 4u;
+        avail -= 4u;
+    }
+
+    /* Remaining 1..3 bytes via RX8 register: bits [15:8] = byte, bit 0 = valid */
+    while (avail > 0u) {
+        uint32_t raw = dc_rd32(ctx, ctx->cfg.data_base + ASI_DC_DATA_RX8);
+        if ((raw & ASI_DC_RX8_VALID_BIT) == 0u) {
+            break;
+        }
+        dst[read_bytes++] = (uint8_t)((raw >> 8) & 0xFFu);
+        avail--;
+    }
+
+    return read_bytes;
+}
+
+size_t asi_dc_fifo_write(asi_dockchannel_mtp_t *ctx, const uint8_t *src, size_t len)
+{
+    size_t written = 0u;
+    uint32_t free_bytes;
+
+    if (!ctx || !src || len == 0u || !ctx->cfg.mmio.read32 || !ctx->cfg.mmio.write32) {
+        return 0u;
+    }
+
+    free_bytes = asi_dc_fifo_tx_free(ctx);
+    if (free_bytes == 0u) {
+        return 0u;
+    }
+    if ((size_t)free_bytes > len) {
+        free_bytes = (uint32_t)len;
+    }
+
+    while (free_bytes >= 4u) {
+        uint32_t w = asi_get_le32(src + written);
+        dc_wr32(ctx, ctx->cfg.data_base + ASI_DC_DATA_TX32, w);
+        written += 4u;
+        free_bytes -= 4u;
+    }
+
+    while (free_bytes > 0u) {
+        dc_wr32(ctx, ctx->cfg.data_base + ASI_DC_DATA_TX8, (uint32_t)src[written]);
+        written++;
+        free_bytes--;
+    }
+
+    return written;
+}
+
+void asi_dc_irq_set_mask(asi_dockchannel_mtp_t *ctx, uint32_t mask)
+{
+    if (!ctx || !ctx->cfg.mmio.write32) {
+        return;
+    }
+    dc_wr32(ctx, ctx->cfg.irq_base + ASI_DC_IRQ_MASK, mask);
+}
+
+uint32_t asi_dc_irq_read_and_ack(asi_dockchannel_mtp_t *ctx)
+{
+    uint32_t flags;
+
+    if (!ctx || !ctx->cfg.mmio.read32 || !ctx->cfg.mmio.write32) {
+        return 0u;
+    }
+    flags = dc_rd32(ctx, ctx->cfg.irq_base + ASI_DC_IRQ_FLAG);
+    if (flags != 0u) {
+        dc_wr32(ctx, ctx->cfg.irq_base + ASI_DC_IRQ_FLAG, flags);
+    }
+    return flags;
+}
+
+/* ==========================================================================
+ * DockChannel-HID Packet Framing & Sub-Device Routing
+ * ========================================================================== */
+
+asi_subdev_t asi_dchid_subdev_decode(uint8_t wire_subdev)
+{
+    switch (wire_subdev) {
+    case ASI_DCHID_SUBDEV_MGMT:
+        return ASI_SUBDEV_MGMT;
+    case ASI_DCHID_SUBDEV_KEYBOARD:
+        return ASI_SUBDEV_KEYBOARD;
+    case ASI_DCHID_SUBDEV_TRACKPAD:
+        return ASI_SUBDEV_TRACKPAD;
+    case ASI_DCHID_SUBDEV_STM:
+        return ASI_SUBDEV_STM;
+    case ASI_DCHID_SUBDEV_ACTUATOR:
+        return ASI_SUBDEV_ACTUATOR;
+    case ASI_DCHID_SUBDEV_ACCEL:
+        return ASI_SUBDEV_ACCEL;
+    default:
+        return ASI_SUBDEV_UNKNOWN;
+    }
+}
+
+uint8_t asi_dchid_subdev_encode(asi_subdev_t subdev)
+{
+    switch (subdev) {
+    case ASI_SUBDEV_MGMT:
+        return ASI_DCHID_SUBDEV_MGMT;
+    case ASI_SUBDEV_KEYBOARD:
+        return ASI_DCHID_SUBDEV_KEYBOARD;
+    case ASI_SUBDEV_TRACKPAD:
+        return ASI_DCHID_SUBDEV_TRACKPAD;
+    case ASI_SUBDEV_STM:
+        return ASI_DCHID_SUBDEV_STM;
+    case ASI_SUBDEV_ACTUATOR:
+        return ASI_DCHID_SUBDEV_ACTUATOR;
+    case ASI_SUBDEV_ACCEL:
+        return ASI_DCHID_SUBDEV_ACCEL;
+    default:
+        return ASI_DCHID_SUBDEV_MGMT;
+    }
+}
+
+static bool dchid_hdr_parse(const uint8_t raw[ASI_DCHID_HDR_SIZE],
+                            asi_dchid_hdr_t *out)
+{
+    out->magic     = asi_get_le16(raw + 0u);
+    out->hdr_len   = asi_get_le16(raw + 2u);
+    out->subdev    = raw[4];
+    out->msg_type  = raw[5];
+    out->report_id = raw[6];
+    out->flags     = raw[7];
+    out->length    = asi_get_le32(raw + 8u);
+    out->seq       = asi_get_le32(raw + 12u);
+
+    if (out->magic != ASI_DCHID_MAGIC ||
+        out->hdr_len != ASI_DCHID_HDR_SIZE ||
+        out->length > ASI_DCHID_MAX_PAYLOAD) {
+        return false;
+    }
+    return true;
+}
+
+asi_status_t asi_dchid_packet_encode(uint8_t wire_subdev, uint8_t msg_type,
+                                     uint8_t report_id, uint8_t flags,
+                                     uint32_t seq,
+                                     const uint8_t *payload, uint32_t payload_len,
+                                     uint8_t *out_buf, size_t out_cap,
+                                     size_t *out_len)
+{
+    size_t total;
+    uint32_t crc;
+
+    if (!out_buf || !out_len || (payload_len > 0u && !payload)) {
+        return ASI_ERR_ARG;
+    }
+    if (payload_len > ASI_DCHID_MAX_PAYLOAD) {
+        return ASI_ERR_LENGTH;
+    }
+    total = (size_t)ASI_DCHID_HDR_SIZE + (size_t)payload_len + (size_t)ASI_DCHID_CRC_SIZE;
+    if (total > out_cap) {
+        return ASI_ERR_LENGTH;
+    }
+
+    asi_put_le16(out_buf + 0u, ASI_DCHID_MAGIC);
+    asi_put_le16(out_buf + 2u, ASI_DCHID_HDR_SIZE);
+    out_buf[4] = wire_subdev;
+    out_buf[5] = msg_type;
+    out_buf[6] = report_id;
+    out_buf[7] = flags;
+    asi_put_le32(out_buf + 8u, payload_len);
+    asi_put_le32(out_buf + 12u, seq);
+
+    if (payload_len > 0u) {
+        asi_memcpy(out_buf + ASI_DCHID_HDR_SIZE, payload, payload_len);
+    }
+
+    crc = asi_crc32_ieee(0u, out_buf, ASI_DCHID_HDR_SIZE + (size_t)payload_len);
+    asi_put_le32(out_buf + ASI_DCHID_HDR_SIZE + (size_t)payload_len, crc);
+    *out_len = total;
+    return ASI_OK;
+}
+
+asi_status_t asi_dchid_packet_decode(const uint8_t *raw, size_t raw_len,
+                                     asi_dchid_hdr_t *out_hdr,
+                                     const uint8_t **out_payload)
+{
+    asi_dchid_hdr_t hdr;
+    size_t expected;
+    uint32_t computed;
+    uint32_t wire_crc;
+
+    if (!raw || !out_hdr || !out_payload) {
+        return ASI_ERR_ARG;
+    }
+    if (raw_len < ASI_DCHID_HDR_SIZE + ASI_DCHID_CRC_SIZE) {
+        return ASI_ERR_LENGTH;
+    }
+    if (!dchid_hdr_parse(raw, &hdr)) {
+        return ASI_ERR_PROTO;
+    }
+
+    expected = (size_t)ASI_DCHID_HDR_SIZE + (size_t)hdr.length + (size_t)ASI_DCHID_CRC_SIZE;
+    if (raw_len != expected) {
+        return ASI_ERR_LENGTH;
+    }
+
+    computed = asi_crc32_ieee(0u, raw, ASI_DCHID_HDR_SIZE + (size_t)hdr.length);
+    wire_crc = asi_get_le32(raw + ASI_DCHID_HDR_SIZE + (size_t)hdr.length);
+    if (computed != wire_crc) {
+        return ASI_ERR_CRC;
+    }
+
+    *out_hdr = hdr;
+    *out_payload = raw + ASI_DCHID_HDR_SIZE;
+    return ASI_OK;
+}
+
+/* ==========================================================================
+ * RTKit MTP Endpoint Bring-Up State Machine (iop,ascwrap-v6)
+ * ========================================================================== */
+
+static bool asc_can_send(const asi_dockchannel_mtp_t *ctx)
+{
+    uint64_t mbox = ctx->cfg.asc_base + ASI_T6041_MTP_ASC_MBOX_OFFSET;
+    uint32_t ctrl = dc_rd32(ctx, mbox + ASI_ASC_MBOX_A2I_CONTROL);
+    return (ctrl & ASI_ASC_MBOX_CTRL_FULL) == 0u;
+}
+
+static bool asc_can_recv(const asi_dockchannel_mtp_t *ctx)
+{
+    uint64_t mbox = ctx->cfg.asc_base + ASI_T6041_MTP_ASC_MBOX_OFFSET;
+    uint32_t ctrl = dc_rd32(ctx, mbox + ASI_ASC_MBOX_I2A_CONTROL);
+    return (ctrl & ASI_ASC_MBOX_CTRL_EMPTY) == 0u;
+}
+
+static asi_status_t asc_send_msg(asi_dockchannel_mtp_t *ctx, uint8_t ep, uint64_t msg0)
+{
+    uint64_t mbox = ctx->cfg.asc_base + ASI_T6041_MTP_ASC_MBOX_OFFSET;
+
+    if (!asc_can_send(ctx)) {
+        return ASI_ERR_FULL;
+    }
+    dc_wr64(ctx, mbox + ASI_ASC_MBOX_A2I_SEND0, msg0);
+    dc_wr64(ctx, mbox + ASI_ASC_MBOX_A2I_SEND1, (uint64_t)ep);
+    ctx->rtkit.msgs_tx++;
+    return ASI_OK;
+}
+
+static asi_status_t asc_recv_msg(asi_dockchannel_mtp_t *ctx, uint8_t *out_ep, uint64_t *out_msg0)
+{
+    uint64_t mbox = ctx->cfg.asc_base + ASI_T6041_MTP_ASC_MBOX_OFFSET;
+
+    if (!asc_can_recv(ctx)) {
+        return ASI_ERR_EMPTY;
+    }
+    *out_msg0 = dc_rd64(ctx, mbox + ASI_ASC_MBOX_I2A_RECV0);
+    *out_ep   = (uint8_t)(dc_rd64(ctx, mbox + ASI_ASC_MBOX_I2A_RECV1) & 0xFFu);
+    ctx->rtkit.msgs_rx++;
+    return ASI_OK;
+}
+
+static inline uint64_t rtkit_mgmt_msg(uint8_t type, uint64_t payload)
+{
+    return (((uint64_t)type & ASI_RTKIT_MGMT_TYPE_MASK) << ASI_RTKIT_MGMT_TYPE_SHIFT) | payload;
+}
+
+asi_status_t asi_rtkit_mtp_start(asi_dockchannel_mtp_t *ctx)
+{
+    uint32_t cpu_ctrl;
+    asi_status_t st;
+
+    if (!ctx) {
+        return ASI_ERR_ARG;
+    }
+    asi_memzero(&ctx->rtkit, sizeof(ctx->rtkit));
+    ctx->rtkit.mtp_ep = ctx->cfg.mtp_app_ep ? ctx->cfg.mtp_app_ep : ASI_RTKIT_EP_MTP_DEFAULT;
+
+    if (ctx->cfg.asc_base == 0u) {
+        /* RTKit managed externally (e.g., bootloader/firmware already brought up MTP) */
+        ctx->rtkit.state = ASI_RTKIT_STATE_READY;
+        ctx->rtkit.iop_power = ASI_RTKIT_PWR_ON;
+        return ASI_OK;
+    }
+    if (!ctx->cfg.mmio.read32 || !ctx->cfg.mmio.write32) {
+        ctx->rtkit.state = ASI_RTKIT_STATE_ERROR;
+        return ASI_ERR_ARG;
+    }
+
+    /* Start ASC CPU core if not already running */
+    cpu_ctrl = dc_rd32(ctx, ctx->cfg.asc_base + ASI_ASC_CPU_CONTROL);
+    if ((cpu_ctrl & ASI_ASC_CPU_CONTROL_START) == 0u) {
+        dc_wr32(ctx, ctx->cfg.asc_base + ASI_ASC_CPU_CONTROL,
+                cpu_ctrl | ASI_ASC_CPU_CONTROL_START);
+    }
+
+    /* Send IOP_PWR_STATE(INIT) wakeup on EP 0 */
+    st = asc_send_msg(ctx, ASI_RTKIT_EP_MGMT,
+                      rtkit_mgmt_msg(ASI_RTKIT_MGMT_IOP_PWR_STATE, ASI_RTKIT_PWR_INIT));
+    if (st != ASI_OK) {
+        ctx->rtkit.state = ASI_RTKIT_STATE_ERROR;
+        return st;
+    }
+
+    ctx->rtkit.state = ASI_RTKIT_STATE_WAIT_HELLO;
+    return ASI_OK;
+}
+
+asi_status_t asi_rtkit_mtp_step(asi_dockchannel_mtp_t *ctx)
+{
+    uint8_t ep = 0u;
+    uint64_t msg0 = 0u;
+    uint8_t msg_type;
+    asi_status_t st;
+
+    if (!ctx) {
+        return ASI_ERR_ARG;
+    }
+    if (ctx->rtkit.state == ASI_RTKIT_STATE_READY) {
+        return ASI_COMPLETE;
+    }
+    if (ctx->rtkit.state == ASI_RTKIT_STATE_CRASHED ||
+        ctx->rtkit.state == ASI_RTKIT_STATE_ERROR) {
+        return ASI_ERR_STATE;
+    }
+    if (ctx->cfg.asc_base == 0u || !ctx->cfg.mmio.read32 || !ctx->cfg.mmio.write32) {
+        return ASI_ERR_ARG;
+    }
+
+    /* If we are in START_EPS state, emit START_EP messages + IOP_PWR_ON */
+    if (ctx->rtkit.state == ASI_RTKIT_STATE_START_EPS) {
+        static const uint8_t k_sys_eps[] = {
+            ASI_RTKIT_EP_CRASHLOG,
+            ASI_RTKIT_EP_SYSLOG,
+            ASI_RTKIT_EP_DEBUG,
+            ASI_RTKIT_EP_IOREPORT,
+            ASI_RTKIT_EP_OSLOG
+        };
+
+        for (size_t i = 0; i < sizeof(k_sys_eps); ++i) {
+            uint8_t sep = k_sys_eps[i];
+            if ((ctx->rtkit.sys_ep_bitmap & (1ULL << sep)) != 0u) {
+                uint64_t body = ASI_RTKIT_START_EP_FLAG | ((uint64_t)sep << 32);
+                st = asc_send_msg(ctx, ASI_RTKIT_EP_MGMT,
+                                  rtkit_mgmt_msg(ASI_RTKIT_MGMT_START_EP, body));
+                if (st != ASI_OK) {
+                    return st;
+                }
+            }
+        }
+
+        /* Start MTP application endpoint (e.g. 0x20) */
+        {
+            uint64_t body = ASI_RTKIT_START_EP_FLAG | ((uint64_t)ctx->rtkit.mtp_ep << 32);
+            st = asc_send_msg(ctx, ASI_RTKIT_EP_MGMT,
+                              rtkit_mgmt_msg(ASI_RTKIT_MGMT_START_EP, body));
+            if (st != ASI_OK) {
+                return st;
+            }
+        }
+
+        /* Request IOP power ON */
+        st = asc_send_msg(ctx, ASI_RTKIT_EP_MGMT,
+                          rtkit_mgmt_msg(ASI_RTKIT_MGMT_IOP_PWR_STATE, ASI_RTKIT_PWR_ON));
+        if (st != ASI_OK) {
+            return st;
+        }
+        ctx->rtkit.state = ASI_RTKIT_STATE_WAIT_IOP_PWR;
+        return ASI_OK;
+    }
+
+    /* Poll I2A mailbox */
+    st = asc_recv_msg(ctx, &ep, &msg0);
+    if (st == ASI_ERR_EMPTY) {
+        return ASI_OK;
+    }
+    if (st != ASI_OK) {
+        return st;
+    }
+
+    if (ep == ASI_RTKIT_EP_CRASHLOG) {
+        ctx->rtkit.state = ASI_RTKIT_STATE_CRASHED;
+        return ASI_ERR_PROTO;
+    }
+    if (ep != ASI_RTKIT_EP_MGMT) {
+        /* Ignore non-mgmt chatter during boot */
+        return ASI_OK;
+    }
+
+    msg_type = (uint8_t)((msg0 >> ASI_RTKIT_MGMT_TYPE_SHIFT) & ASI_RTKIT_MGMT_TYPE_MASK);
+
+    switch (ctx->rtkit.state) {
+    case ASI_RTKIT_STATE_WAIT_HELLO: {
+        uint16_t min_ver;
+        uint16_t max_ver;
+        uint16_t want_ver;
+        uint64_t reply;
+
+        if (msg_type != ASI_RTKIT_MGMT_HELLO) {
+            return ASI_ERR_PROTO;
+        }
+        min_ver = (uint16_t)(msg0 & 0xFFFFu);
+        max_ver = (uint16_t)((msg0 >> 16) & 0xFFFFu);
+        if (min_ver > ASI_RTKIT_MAX_VERSION || max_ver < ASI_RTKIT_MIN_VERSION) {
+            ctx->rtkit.state = ASI_RTKIT_STATE_ERROR;
+            return ASI_ERR_PROTO;
+        }
+        want_ver = (max_ver < ASI_RTKIT_MAX_VERSION) ? max_ver : ASI_RTKIT_MAX_VERSION;
+        ctx->rtkit.negotiated_ver = want_ver;
+
+        reply = rtkit_mgmt_msg(ASI_RTKIT_MGMT_HELLO_ACK,
+                               (uint64_t)want_ver | ((uint64_t)want_ver << 16));
+        st = asc_send_msg(ctx, ASI_RTKIT_EP_MGMT, reply);
+        if (st != ASI_OK) {
+            return st;
+        }
+        ctx->rtkit.state = ASI_RTKIT_STATE_WAIT_EPMAP;
+        return ASI_OK;
+    }
+
+    case ASI_RTKIT_STATE_WAIT_EPMAP: {
+        uint32_t bitmap;
+        uint32_t base;
+        bool done;
+        uint64_t reply;
+
+        if (msg_type != ASI_RTKIT_MGMT_EPMAP) {
+            return ASI_ERR_PROTO;
+        }
+        bitmap = (uint32_t)(msg0 & 0xFFFFFFFFu);
+        base   = (uint32_t)((msg0 >> 32) & 0x7u);
+        done   = (msg0 & ASI_RTKIT_EPMAP_DONE) != 0u;
+
+        if (base == 0u) {
+            ctx->rtkit.sys_ep_bitmap |= (uint64_t)bitmap;
+        } else if (base == 1u) {
+            ctx->rtkit.app_ep_bitmap |= (uint64_t)bitmap;
+            /* Auto-select first advertised app endpoint if configured as 0 */
+            if (ctx->cfg.mtp_app_ep == 0u && bitmap != 0u) {
+                for (uint8_t b = 0u; b < 32u; ++b) {
+                    if ((bitmap & (1u << b)) != 0u) {
+                        ctx->rtkit.mtp_ep = (uint8_t)(32u + b);
+                        break;
+                    }
+                }
+            }
+        }
+
+        reply = rtkit_mgmt_msg(ASI_RTKIT_MGMT_EPMAP_REPLY,
+                               ((uint64_t)base << 32) |
+                               (done ? ASI_RTKIT_EPMAP_DONE : ASI_RTKIT_EPMAP_REPLY_MORE));
+        st = asc_send_msg(ctx, ASI_RTKIT_EP_MGMT, reply);
+        if (st != ASI_OK) {
+            return st;
+        }
+        if (done) {
+            ctx->rtkit.state = ASI_RTKIT_STATE_START_EPS;
+        }
+        return ASI_OK;
+    }
+
+    case ASI_RTKIT_STATE_WAIT_IOP_PWR: {
+        if (msg_type != ASI_RTKIT_MGMT_IOP_PWR_ACK) {
+            return ASI_OK;
+        }
+        ctx->rtkit.iop_power = (uint32_t)(msg0 & 0xFFFFu);
+        if (ctx->rtkit.iop_power == ASI_RTKIT_PWR_ON) {
+            ctx->rtkit.state = ASI_RTKIT_STATE_READY;
+            return ASI_COMPLETE;
+        }
+        return ASI_OK;
+    }
+
+    default:
+        return ASI_ERR_STATE;
+    }
+}
+
+bool asi_rtkit_mtp_is_ready(const asi_dockchannel_mtp_t *ctx)
+{
+    return ctx && ctx->rtkit.state == ASI_RTKIT_STATE_READY;
+}
+
+/* ==========================================================================
+ * Streaming RX State Machine & Unified Transport Vtable
+ * ========================================================================== */
+
+static void dc_rx_reset(asi_dockchannel_mtp_t *ctx)
+{
+    ctx->rx_phase = ASI_DC_RX_SEEK_MAGIC;
+    ctx->hdr_pos = 0u;
+    ctx->payload_pos = 0u;
+    ctx->crc_pos = 0u;
+    asi_memzero(&ctx->cur_hdr, sizeof(ctx->cur_hdr));
+}
+
+static asi_status_t dc_mtp_v_init(void *impl)
+{
+    asi_dockchannel_mtp_t *ctx = (asi_dockchannel_mtp_t *)impl;
+    asi_status_t st;
+
+    if (!ctx || !ctx->cfg.mmio.read32 || !ctx->cfg.mmio.write32) {
+        return ASI_ERR_ARG;
+    }
+
+    dc_rx_reset(ctx);
+    ctx->tx_seq = 0u;
+    ctx->rx_packets = 0u;
+    ctx->tx_packets = 0u;
+    ctx->crc_errors = 0u;
+    ctx->resync_count = 0u;
+
+    /* Program DockChannel FIFO thresholds and unmask RX IRQ */
+    if (ctx->cfg.cfg_base != 0u) {
+        dc_wr32(ctx, ctx->cfg.cfg_base + ASI_DC_CFG_TX_THRESH,
+                ctx->cfg.tx_threshold ? ctx->cfg.tx_threshold : 4u);
+        dc_wr32(ctx, ctx->cfg.cfg_base + ASI_DC_CFG_RX_THRESH,
+                ctx->cfg.rx_threshold ? ctx->cfg.rx_threshold : 1u);
+    }
+
+    /* Clear any stale IRQ flags and enable RX watermark interrupt */
+    (void)asi_dc_irq_read_and_ack(ctx);
+    asi_dc_irq_set_mask(ctx, ASI_DC_IRQ_RX);
+
+    /* Kick off RTKit MTP bring-up if ASC is configured */
+    st = asi_rtkit_mtp_start(ctx);
+    if (st != ASI_OK) {
+        return st;
+    }
+
+    ctx->initialized = true;
+    return ASI_OK;
+}
+
+static asi_status_t dc_mtp_v_poll_rx(void *impl, asi_rx_event_t *out_event)
+{
+    asi_dockchannel_mtp_t *ctx = (asi_dockchannel_mtp_t *)impl;
+    size_t budget = ASI_DC_POLL_MAX_BYTES;
+
+    if (!ctx || !out_event) {
+        return ASI_ERR_ARG;
+    }
+    if (!ctx->initialized) {
+        return ASI_ERR_STATE;
+    }
+    if (asi_dc_fifo_rx_count(ctx) == 0u) {
+        return ASI_ERR_EMPTY;
+    }
+
+    while (budget > 0u && asi_dc_fifo_rx_count(ctx) > 0u) {
+        switch (ctx->rx_phase) {
+        case ASI_DC_RX_SEEK_MAGIC: {
+            uint8_t byte = 0u;
+            if (asi_dc_fifo_read(ctx, &byte, 1u) != 1u) {
+                return ASI_OK;
+            }
+            budget--;
+            if (ctx->hdr_pos == 0u) {
+                if (byte == (uint8_t)(ASI_DCHID_MAGIC & 0xFFu)) {
+                    ctx->hdr_buf[0] = byte;
+                    ctx->hdr_pos = 1u;
+                } else {
+                    ctx->resync_count++;
+                }
+            } else {
+                if (byte == (uint8_t)((ASI_DCHID_MAGIC >> 8) & 0xFFu)) {
+                    ctx->hdr_buf[1] = byte;
+                    ctx->hdr_pos = 2u;
+                    ctx->rx_phase = ASI_DC_RX_HDR_REST;
+                } else if (byte == (uint8_t)(ASI_DCHID_MAGIC & 0xFFu)) {
+                    ctx->hdr_buf[0] = byte;
+                    ctx->hdr_pos = 1u;
+                    ctx->resync_count++;
+                } else {
+                    ctx->hdr_pos = 0u;
+                    ctx->resync_count++;
+                }
+            }
+            break;
+        }
+
+        case ASI_DC_RX_HDR_REST: {
+            size_t need = ASI_DCHID_HDR_SIZE - ctx->hdr_pos;
+            size_t got = asi_dc_fifo_read(ctx, ctx->hdr_buf + ctx->hdr_pos, need);
+            if (got == 0u) {
+                return ASI_OK;
+            }
+            budget = (got >= budget) ? 0u : (budget - got);
+            ctx->hdr_pos += got;
+            if (ctx->hdr_pos < ASI_DCHID_HDR_SIZE) {
+                return ASI_OK;
+            }
+            if (!dchid_hdr_parse(ctx->hdr_buf, &ctx->cur_hdr)) {
+                ctx->resync_count++;
+                dc_rx_reset(ctx);
+                return ASI_ERR_PROTO;
+            }
+            ctx->payload_pos = 0u;
+            ctx->crc_pos = 0u;
+            ctx->rx_phase = (ctx->cur_hdr.length > 0u)
+                                ? ASI_DC_RX_PAYLOAD
+                                : ASI_DC_RX_CRC;
+            break;
+        }
+
+        case ASI_DC_RX_PAYLOAD: {
+            size_t need = (size_t)ctx->cur_hdr.length - ctx->payload_pos;
+            size_t got = asi_dc_fifo_read(ctx, ctx->payload_buf + ctx->payload_pos, need);
+            if (got == 0u) {
+                return ASI_OK;
+            }
+            budget = (got >= budget) ? 0u : (budget - got);
+            ctx->payload_pos += got;
+            if (ctx->payload_pos < (size_t)ctx->cur_hdr.length) {
+                return ASI_OK;
+            }
+            ctx->rx_phase = ASI_DC_RX_CRC;
+            break;
+        }
+
+        case ASI_DC_RX_CRC: {
+            size_t need = ASI_DCHID_CRC_SIZE - ctx->crc_pos;
+            size_t got = asi_dc_fifo_read(ctx, ctx->crc_buf + ctx->crc_pos, need);
+            if (got == 0u) {
+                return ASI_OK;
+            }
+            budget = (got >= budget) ? 0u : (budget - got);
+            ctx->crc_pos += got;
+            if (ctx->crc_pos < ASI_DCHID_CRC_SIZE) {
+                return ASI_OK;
+            }
+
+            {
+                uint32_t crc = asi_crc32_ieee(0u, ctx->hdr_buf, ASI_DCHID_HDR_SIZE);
+                if (ctx->cur_hdr.length > 0u) {
+                    crc = asi_crc32_ieee(crc, ctx->payload_buf, ctx->cur_hdr.length);
+                }
+                uint32_t wire_crc = asi_get_le32(ctx->crc_buf);
+                if (crc != wire_crc) {
+                    ctx->crc_errors++;
+                    dc_rx_reset(ctx);
+                    return ASI_ERR_CRC;
+                }
+            }
+
+            asi_memzero(out_event, sizeof(*out_event));
+            out_event->subdev    = asi_dchid_subdev_decode(ctx->cur_hdr.subdev);
+            out_event->msg_type  = ctx->cur_hdr.msg_type;
+            out_event->report_id = ctx->cur_hdr.report_id;
+            out_event->flags     = ctx->cur_hdr.flags;
+            out_event->length    = (uint16_t)ctx->cur_hdr.length;
+            if (ctx->cur_hdr.length > 0u) {
+                asi_memcpy(out_event->payload, ctx->payload_buf, ctx->cur_hdr.length);
+            }
+
+            ctx->rx_packets++;
+            dc_rx_reset(ctx);
+            return ASI_COMPLETE;
+        }
+        }
+    }
+
+    /* If we exhausted the per-call byte budget while still seeking magic,
+     * report ASI_ERR_PROTO so a stuck/noisy FIFO can never livelock CPU. */
+    if (budget == 0u && ctx->rx_phase == ASI_DC_RX_SEEK_MAGIC) {
+        dc_rx_reset(ctx);
+        return ASI_ERR_PROTO;
+    }
+
+    return ASI_OK;
+}
+
+static asi_status_t dc_mtp_v_send_tx(void *impl, asi_subdev_t subdev,
+                                     uint8_t msg_type, const uint8_t *data,
+                                     size_t len)
+{
+    asi_dockchannel_mtp_t *ctx = (asi_dockchannel_mtp_t *)impl;
+    size_t frame_len = 0u;
+    size_t written;
+    uint8_t wire_subdev;
+    uint8_t report_id;
+    asi_status_t st;
+
+    if (!ctx || (len > 0u && !data)) {
+        return ASI_ERR_ARG;
+    }
+    if (!ctx->initialized) {
+        return ASI_ERR_STATE;
+    }
+    if (len > ASI_DCHID_MAX_PAYLOAD) {
+        return ASI_ERR_LENGTH;
+    }
+
+    wire_subdev = asi_dchid_subdev_encode(subdev);
+    report_id   = (len > 0u) ? data[0] : 0u;
+    st = asi_dchid_packet_encode(wire_subdev, msg_type, report_id, 0u,
+                                 ++ctx->tx_seq, data, (uint32_t)len,
+                                 ctx->tx_frame_buf, sizeof(ctx->tx_frame_buf),
+                                 &frame_len);
+    if (st != ASI_OK) {
+        return st;
+    }
+
+    if (asi_dc_fifo_tx_free(ctx) < (uint32_t)frame_len) {
+        return ASI_ERR_FULL;
+    }
+
+    written = asi_dc_fifo_write(ctx, ctx->tx_frame_buf, frame_len);
+    if (written != frame_len) {
+        return ASI_ERR_FULL;
+    }
+
+    ctx->tx_packets++;
+    return ASI_OK;
+}
+
+static asi_status_t dc_mtp_v_ack_irq(void *impl, uint32_t *out_irq_status)
+{
+    asi_dockchannel_mtp_t *ctx = (asi_dockchannel_mtp_t *)impl;
+    uint32_t flags;
+
+    if (!ctx) {
+        return ASI_ERR_ARG;
+    }
+    flags = asi_dc_irq_read_and_ack(ctx);
+    if (out_irq_status) {
+        *out_irq_status = flags;
+    }
+    return ASI_OK;
+}
+
+static asi_status_t dc_mtp_v_reset(void *impl)
+{
+    asi_dockchannel_mtp_t *ctx = (asi_dockchannel_mtp_t *)impl;
+    uint8_t drain[64];
+    size_t drained = 0u;
+
+    if (!ctx) {
+        return ASI_ERR_ARG;
+    }
+    dc_rx_reset(ctx);
+    /* Bounded drain of stale RX FIFO bytes so a stuck FIFO can never livelock */
+    while (drained < ASI_DC_RESET_MAX_DRAIN_BYTES && asi_dc_fifo_rx_count(ctx) > 0u) {
+        size_t chunk = ASI_DC_RESET_MAX_DRAIN_BYTES - drained;
+        if (chunk > sizeof(drain)) {
+            chunk = sizeof(drain);
+        }
+        size_t got = asi_dc_fifo_read(ctx, drain, chunk);
+        if (got == 0u) {
+            break;
+        }
+        drained += got;
+    }
+    (void)asi_dc_irq_read_and_ack(ctx);
+    return ASI_OK;
+}
+
+static const asi_transport_ops_t k_dc_mtp_ops = {
+    .init    = dc_mtp_v_init,
+    .poll_rx = dc_mtp_v_poll_rx,
+    .send_tx = dc_mtp_v_send_tx,
+    .ack_irq = dc_mtp_v_ack_irq,
+    .reset   = dc_mtp_v_reset
+};
+
+asi_status_t asi_dockchannel_mtp_transport_bind(asi_dockchannel_mtp_t *ctx,
+                                                const asi_dockchannel_cfg_t *cfg,
+                                                asi_transport_t *out_transport)
+{
+    if (!ctx || !cfg || !cfg->mmio.read32 || !cfg->mmio.write32 || !out_transport) {
+        return ASI_ERR_ARG;
+    }
+
+    asi_memzero(ctx, sizeof(*ctx));
+    ctx->cfg = *cfg;
+    dc_rx_reset(ctx);
+
+    out_transport->kind = ASI_TRANSPORT_DOCKCHANNEL_MTP;
+    out_transport->ops  = &k_dc_mtp_ops;
+    out_transport->impl = ctx;
+    return ASI_OK;
+}
+
+asi_status_t asi_dchid_build_real_led_packet(uint8_t led_mask,
+                                             uint8_t out_pkt[ASI_REAL_DCHID_LED_PKT_SIZE])
+{
+    uint32_t sum = 0u;
+
+    if (!out_pkt) {
+        return ASI_ERR_ARG;
+    }
+
+    asi_memzero(out_pkt, ASI_REAL_DCHID_LED_PKT_SIZE);
+
+    /* 8-byte real DockChannel-HID outer header:
+     *   [0]=hdr_len (8), [1]=channel (0x12 REPORT), [2..3]=pkt_len (12 LE),
+     *   [4]=0, [5]=iface_id (2 KEYBOARD), [6..7]=0 */
+    out_pkt[0] = 8u;
+    out_pkt[1] = 0x12u;
+    asi_put_le16(out_pkt + 2u, 12u);
+    out_pkt[5] = 2u;
+
+    /* 8-byte sub-header: [0]=flags (0), [2..3]=sub_len (2 LE) */
+    asi_put_le16(out_pkt + 10u, 2u);
+
+    /* 4-byte aligned HID output report payload: [0]=Report ID 0x01, [1]=LED mask */
+    out_pkt[16] = 0x01u;
+    out_pkt[17] = (uint8_t)(led_mask & 0x1Fu);
+
+    /* Trailing 32-bit word checksum so sum of all 6 LE32 words == 0xFFFFFFFF */
+    for (size_t i = 0u; i < 20u; i += 4u) {
+        sum += asi_get_le32(out_pkt + i);
+    }
+    asi_put_le32(out_pkt + 20u, 0xFFFFFFFFu - sum);
+    return ASI_OK;
+}
+
+asi_status_t asi_dchid_build_real_get_feature_packet(uint8_t iface_id,
+                                                     uint8_t report_id,
+                                                     uint8_t seq,
+                                                     uint8_t out_pkt[ASI_REAL_DCHID_CMD_PKT_SIZE])
+{
+    uint32_t sum = 0u;
+
+    if (!out_pkt || iface_id >= ASI_REAL_DCHID_MAX_IFACES) {
+        return ASI_ERR_ARG;
+    }
+
+    asi_memzero(out_pkt, ASI_REAL_DCHID_CMD_PKT_SIZE);
+
+    /* 8-byte outer header: hdr_len=8, channel=0x11 CMD, length=12 (8 sub + 4 aligned pay) */
+    out_pkt[0] = 8u;
+    out_pkt[1] = ASI_REAL_DCHID_CH_CMD;
+    asi_put_le16(out_pkt + 2u, 12u);
+    out_pkt[4] = seq;
+    out_pkt[5] = iface_id;
+
+    /* 8-byte sub-header: flags=(HID_FEATURE_REPORT<<6)|REQ_GET_REPORT (0x81), length=1 */
+    out_pkt[8] = ASI_REAL_DCHID_FLAGS_GET_FEATURE;
+    asi_put_le16(out_pkt + 10u, 1u);
+
+    /* 4-byte padded payload: [0]=report_id */
+    out_pkt[16] = report_id;
+
+    for (size_t i = 0u; i < 20u; i += 4u) {
+        sum += asi_get_le32(out_pkt + i);
+    }
+    asi_put_le32(out_pkt + 20u, 0xFFFFFFFFu - sum);
+    return ASI_OK;
+}
+
+static uint32_t real_dchid_sum_words(const uint8_t *buf, size_t len)
+{
+    uint32_t sum = 0u;
+    for (size_t i = 0u; i + 4u <= len; i += 4u) {
+        sum += asi_get_le32(buf + i);
+    }
+    return sum;
+}
+
+void asi_real_dchid_rx_reset(asi_real_dchid_rx_t *rx)
+{
+    if (!rx) {
+        return;
+    }
+    rx->hdr_pos   = 0u;
+    rx->body_pos  = 0u;
+    rx->body_need = 0u;
+    rx->pkt_len   = 0u;
+    rx->channel   = 0u;
+    rx->seq       = 0u;
+    rx->iface     = 0u;
+}
+
+asi_status_t asi_real_dchid_rx_feed(asi_real_dchid_rx_t *rx,
+                                    const uint8_t *src, size_t src_len,
+                                    size_t *out_consumed,
+                                    asi_real_dchid_pkt_t *out_pkt)
+{
+    size_t pos = 0u;
+
+    if (!rx || (!src && src_len > 0u) || !out_consumed || !out_pkt) {
+        return ASI_ERR_ARG;
+    }
+    *out_consumed = 0u;
+    asi_memzero(out_pkt, sizeof(*out_pkt));
+
+    while (pos < src_len) {
+        if (rx->body_need == 0u) {
+            /* Phase 1: collect and validate 8-byte outer DockChannel-HID header */
+            while (rx->hdr_pos < 8u && pos < src_len) {
+                rx->hdr[rx->hdr_pos++] = src[pos++];
+            }
+            if (rx->hdr_pos < 8u) {
+                break;
+            }
+
+            uint8_t  ch      = rx->hdr[1];
+            uint16_t pkt_len = asi_get_le16(rx->hdr + 2u);
+            uint8_t  iface   = rx->hdr[5];
+            if (rx->hdr[0] != 8u ||
+                (ch != ASI_REAL_DCHID_CH_CMD && ch != ASI_REAL_DCHID_CH_REPORT) ||
+                iface >= ASI_REAL_DCHID_MAX_IFACES ||
+                pkt_len < 8u ||
+                (pkt_len & 3u) != 0u ||
+                ((uint32_t)pkt_len + 4u) > ASI_REAL_DCHID_RX_BUF_SIZE) {
+                /* Slide header window by 1 byte to resync without flushing FIFO */
+                for (uint32_t k = 0u; k < 7u; ++k) {
+                    rx->hdr[k] = rx->hdr[k + 1u];
+                }
+                rx->hdr_pos = 7u;
+                rx->resync_count++;
+                continue;
+            }
+
+            rx->channel   = ch;
+            rx->pkt_len   = pkt_len;
+            rx->seq       = rx->hdr[4];
+            rx->iface     = iface;
+            rx->body_pos  = 0u;
+            rx->body_need = (uint32_t)pkt_len + 4u;
+        }
+
+        /* Phase 2: collect body + 4-byte ones'-complement checksum */
+        size_t need_left = (size_t)(rx->body_need - rx->body_pos);
+        size_t avail     = src_len - pos;
+        size_t take      = (avail < need_left) ? avail : need_left;
+
+        asi_memcpy(rx->body + rx->body_pos, src + pos, take);
+        rx->body_pos += (uint32_t)take;
+        pos          += take;
+
+        if (rx->body_pos == rx->body_need) {
+            uint32_t csum = real_dchid_sum_words(rx->hdr, 8u) +
+                            real_dchid_sum_words(rx->body, (size_t)rx->body_need);
+            uint16_t pkt_len = rx->pkt_len;
+            uint8_t  channel = rx->channel;
+            uint8_t  seq     = rx->seq;
+            uint8_t  iface   = rx->iface;
+
+            asi_real_dchid_rx_reset(rx);
+            *out_consumed = pos;
+
+            if (csum != 0xFFFFFFFFu) {
+                rx->checksum_errors++;
+                return ASI_ERR_CRC;
+            }
+
+            uint8_t  sub_flags = rx->body[0];
+            uint16_t sub_len   = asi_get_le16(rx->body + 2u);
+            uint32_t retcode   = asi_get_le32(rx->body + 4u);
+            if ((uint32_t)sub_len + 8u > (uint32_t)pkt_len) {
+                rx->resync_count++;
+                return ASI_ERR_PROTO;
+            }
+
+            out_pkt->channel   = channel;
+            out_pkt->seq       = seq;
+            out_pkt->iface     = iface;
+            out_pkt->sub_flags = sub_flags;
+            out_pkt->sub_len   = sub_len;
+            out_pkt->retcode   = retcode;
+            out_pkt->payload   = rx->body + 8u;
+            return ASI_COMPLETE;
+        }
+    }
+
+    *out_consumed = pos;
+    return ASI_ERR_EMPTY;
+}

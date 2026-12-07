@@ -1,0 +1,2919 @@
+  +-o device-tree  <class IOPlatformExpertDevice, id 0x1000002ed, registered, matched, active, busy 0 (133661 ms), retain 40>
+    |   "name" = <"device-tree">
+    |   "compatible" = <"J616cAP","Mac16,5","AppleARM">
+    |   "clock-frequency" = <00366e01>
+    |   "model" = <"Mac16,5">
+    |   "device_type" = <"bootrom">
+
+    +-o chosen  <class IOService, id 0x100000101, !registered, !matched, active, busy 0, retain 25>
+    | |   "name" = <"chosen">
+
+    | +-o manifest-properties  <class IOService, id 0x100000102, !registered, !matched, active, busy 0, retain 6>
+    | |     "name" = <"manifest-properties">
+
+    | +-o manifest-object-properties  <class IOService, id 0x100000103, !registered, !matched, active, busy 0, retain 4>
+    | |     "name" = <"manifest-object-properties">
+
+    | +-o boot-object-manifests  <class IOService, id 0x100000104, !registered, !matched, active, busy 0, retain 4>
+    | |     "name" = <"boot-object-manifests">
+
+    | +-o secure-boot-hashes  <class IOService, id 0x100000105, !registered, !matched, active, busy 0, retain 4>
+    | |     "name" = <"secure-boot-hashes">
+
+    | +-o dynamic-object-map  <class IOService, id 0x100000106, !registered, !matched, active, busy 0, retain 4>
+    | |     "name" = <"dynamic-object-map">
+
+    | +-o memory-map  <class IOService, id 0x100000107, !registered, !matched, active, busy 0, retain 4>
+    | |     "name" = <>
+
+    | +-o carveout-memory-map  <class IOService, id 0x100000108, !registered, !matched, active, busy 0, retain 4>
+    | |     "name" = <"carveout-memory-map">
+
+    | +-o lock-regs  <class IOService, id 0x100000109, !registered, !matched, active, busy 0, retain 5>
+    | | |   "name" = <"lock-regs">
+
+    | | +-o amcc  <class IOService, id 0x10000010a, !registered, !matched, active, busy 0, retain 8>
+    | |   |   "name" = <"amcc">
+
+    | |   +-o amcc-ctrr-a  <class IOService, id 0x10000010b, !registered, !matched, active, busy 0, retain 4>
+    | |   |     "name" = <"amcc-ctrr-a">
+
+    | |   +-o amcc-ctrr-b  <class IOService, id 0x10000010c, !registered, !matched, active, busy 0, retain 4>
+    | |   |     "name" = <"amcc-ctrr-b">
+
+    | |   +-o amcc-ctrr-c  <class IOService, id 0x10000010d, !registered, !matched, active, busy 0, retain 4>
+    | |   |     "name" = <"amcc-ctrr-c">
+
+    | |   +-o amcc-ctrr-d  <class IOService, id 0x10000010e, !registered, !matched, active, busy 0, retain 4>
+    | |         "name" = <"amcc-ctrr-d">
+
+    | +-o iBoot  <class IOService, id 0x10000010f, !registered, !matched, active, busy 0, retain 4>
+    | |     "name" = <"iBoot">
+
+    | +-o memory-report  <class IOService, id 0x100000110, !registered, !matched, active, busy 0, retain 5>
+    | | |   "name" = <"memory-report">
+
+    | | +-o zeroization-report  <class IOService, id 0x100000111, !registered, !matched, active, busy 0, retain 4>
+    | |       "name" = <"zeroization-report">
+
+    | +-o asmb  <class IOService, id 0x100000112, !registered, !matched, active, busy 0, retain 7>
+    | |     "name" = <"asmb">
+
+    | +-o handoff  <class IOService, id 0x100000113, !registered, !matched, active, busy 0, retain 4>
+    | |     "name" = <"handoff">
+
+    | +-o hibernation  <class IOService, id 0x100000114, !registered, !matched, active, busy 0, retain 4>
+    | |     "name" = <"hibernation">
+
+    | +-o exclave-memory-map  <class IOService, id 0x100000115, !registered, !matched, active, busy 0, retain 6>
+    | | |   "name" = <"exclave-memory-map">
+
+    | | +-o ExclaveOSIntegrityCatalog  <class IOService, id 0x100000116, !registered, !matched, active, busy 0, retain 4>
+    | | |     "name" = <"ExclaveOSIntegrityCatalog">
+
+    | | +-o ExclaveOSTrustCache  <class IOService, id 0x100000117, !registered, !matched, active, busy 0, retain 4>
+    | |       "name" = <"ExclaveOSTrustCache">
+
+    | +-o exclave-misc  <class IOService, id 0x100000118, !registered, !matched, active, busy 0, retain 4>
+    |       "name" = <"exclave-misc">
+
+    +-o aliases  <class IOService, id 0x10000012b, !registered, !matched, active, busy 0, retain 4>
+    |     "name" = <"aliases">
+
+    +-o memory@0  <class IOService, id 0x10000012c, !registered, !matched, active, busy 0, retain 4>
+    |     "reg" = <0000000000000000>
+    |     "name" = <"memory">
+    |     "device_type" = <"memory">
+
+    +-o options  <class IODTNVRAM, id 0x1000002ee, registered, matched, active, busy 0 (42 ms), retain 22>
+
+    +-o cpus  <class IOPlatformDevice, id 0x100000329, registered, matched, active, busy 0 (51 ms), retain 22>
+    | |   "name" = <"cpus">
+
+    | +-o cpu0@0  <class IOPlatformDevice, id 0x100000315, registered, matched, active, busy 0 (0 ms), retain 8>
+    | |     "cluster-type" = <"E">
+    | |     "cpu-id" = <00000000>
+    | |     "compatible" = <"apple,sawtooth","ARM,v8">
+    | |     "interrupts" = <33000000>
+    | |     "name" = <"cpu0">
+    | |     "device_type" = <"cpu">
+    | |     "reg" = <00000000>
+
+    | +-o cpu1@1  <class IOPlatformDevice, id 0x100000316, registered, matched, active, busy 0 (45 ms), retain 8>
+    | |     "cluster-type" = <"E">
+    | |     "cpu-id" = <01000000>
+    | |     "compatible" = <"apple,sawtooth","ARM,v8">
+    | |     "interrupts" = <36000000>
+    | |     "name" = <"cpu1">
+    | |     "device_type" = <"cpu">
+    | |     "reg" = <01000000>
+
+    | +-o cpu2@2  <class IOPlatformDevice, id 0x100000318, registered, matched, active, busy 0 (50 ms), retain 8>
+    | |     "cluster-type" = <"E">
+    | |     "cpu-id" = <02000000>
+    | |     "compatible" = <"apple,sawtooth","ARM,v8">
+    | |     "interrupts" = <39000000>
+    | |     "name" = <"cpu2">
+    | |     "device_type" = <"cpu">
+    | |     "reg" = <02000000>
+
+    | +-o cpu3@3  <class IOPlatformDevice, id 0x100000319, registered, matched, active, busy 0 (48 ms), retain 8>
+    | |     "cluster-type" = <"E">
+    | |     "cpu-id" = <03000000>
+    | |     "compatible" = <"apple,sawtooth","ARM,v8">
+    | |     "interrupts" = <3c000000>
+    | |     "name" = <"cpu3">
+    | |     "device_type" = <"cpu">
+    | |     "reg" = <03000000>
+
+    | +-o cpu4@100  <class IOPlatformDevice, id 0x10000031a, registered, matched, active, busy 0 (0 ms), retain 8>
+    | |     "clock-frequency" = <00366e0100000000>
+    | |     "interrupts" = <57000000>
+    | |     "cpu-id" = <04000000>
+    | |     "name" = <"cpu4">
+    | |     "cluster-type" = <"P">
+    | |     "device_type" = <"cpu">
+    | |     "compatible" = <"apple,everest","ARM,v8">
+    | |     "reg" = <00010000>
+
+    | +-o cpu5@101  <class IOPlatformDevice, id 0x10000031b, registered, matched, active, busy 0 (48 ms), retain 8>
+    | |     "cluster-type" = <"P">
+    | |     "cpu-id" = <05000000>
+    | |     "compatible" = <"apple,everest","ARM,v8">
+    | |     "interrupts" = <5a000000>
+    | |     "name" = <"cpu5">
+    | |     "device_type" = <"cpu">
+    | |     "reg" = <01010000>
+
+    | +-o cpu6@102  <class IOPlatformDevice, id 0x10000031d, registered, matched, active, busy 0 (52 ms), retain 8>
+    | |     "cluster-type" = <"P">
+    | |     "cpu-id" = <06000000>
+    | |     "compatible" = <"apple,everest","ARM,v8">
+    | |     "interrupts" = <5d000000>
+    | |     "name" = <"cpu6">
+    | |     "device_type" = <"cpu">
+    | |     "reg" = <02010000>
+
+    | +-o cpu7@103  <class IOPlatformDevice, id 0x10000031e, registered, matched, active, busy 0 (60 ms), retain 8>
+    | |     "cluster-type" = <"P">
+    | |     "cpu-id" = <07000000>
+    | |     "compatible" = <"apple,everest","ARM,v8">
+    | |     "interrupts" = <60000000>
+    | |     "name" = <"cpu7">
+    | |     "device_type" = <"cpu">
+    | |     "reg" = <03010000>
+
+    | +-o cpu8@104  <class IOPlatformDevice, id 0x10000031f, registered, matched, active, busy 0 (59 ms), retain 8>
+    | |     "cluster-type" = <"P">
+    | |     "cpu-id" = <08000000>
+    | |     "compatible" = <"apple,everest","ARM,v8">
+    | |     "interrupts" = <63000000>
+    | |     "name" = <"cpu8">
+    | |     "device_type" = <"cpu">
+    | |     "reg" = <04010000>
+
+    | +-o cpu9@105  <class IOPlatformDevice, id 0x100000320, registered, matched, active, busy 0 (25 ms), retain 8>
+    | |     "cluster-type" = <"P">
+    | |     "cpu-id" = <09000000>
+    | |     "compatible" = <"apple,everest","ARM,v8">
+    | |     "interrupts" = <66000000>
+    | |     "name" = <"cpu9">
+    | |     "device_type" = <"cpu">
+    | |     "reg" = <05010000>
+
+    | +-o cpu10@200  <class IOPlatformDevice, id 0x100000321, registered, matched, active, busy 0 (23 ms), retain 8>
+    | |     "cluster-type" = <"P">
+    | |     "cpu-id" = <0a000000>
+    | |     "compatible" = <"apple,everest","ARM,v8">
+    | |     "interrupts" = <82000000>
+    | |     "name" = <"cpu10">
+    | |     "device_type" = <"cpu">
+    | |     "reg" = <00020000>
+
+    | +-o cpu11@201  <class IOPlatformDevice, id 0x100000322, registered, matched, active, busy 0 (54 ms), retain 8>
+    | |     "cluster-type" = <"P">
+    | |     "cpu-id" = <0b000000>
+    | |     "compatible" = <"apple,everest","ARM,v8">
+    | |     "interrupts" = <85000000>
+    | |     "name" = <"cpu11">
+    | |     "device_type" = <"cpu">
+    | |     "reg" = <01020000>
+
+    | +-o cpu12@202  <class IOPlatformDevice, id 0x100000323, registered, matched, active, busy 0 (0 ms), retain 8>
+    | |     "cluster-type" = <"P">
+    | |     "cpu-id" = <0c000000>
+    | |     "compatible" = <"apple,everest","ARM,v8">
+    | |     "interrupts" = <88000000>
+    | |     "name" = <"cpu12">
+    | |     "device_type" = <"cpu">
+    | |     "reg" = <02020000>
+
+    | +-o cpu13@203  <class IOPlatformDevice, id 0x100000324, registered, matched, active, busy 0 (53 ms), retain 8>
+    | |     "cluster-type" = <"P">
+    | |     "cpu-id" = <0d000000>
+    | |     "compatible" = <"apple,everest","ARM,v8">
+    | |     "interrupts" = <8b000000>
+    | |     "name" = <"cpu13">
+    | |     "device_type" = <"cpu">
+    | |     "reg" = <03020000>
+
+    | +-o cpu14@204  <class IOPlatformDevice, id 0x100000326, registered, matched, active, busy 0 (56 ms), retain 8>
+    | |     "cluster-type" = <"P">
+    | |     "cpu-id" = <0e000000>
+    | |     "compatible" = <"apple,everest","ARM,v8">
+    | |     "interrupts" = <8e000000>
+    | |     "name" = <"cpu14">
+    | |     "device_type" = <"cpu">
+    | |     "reg" = <04020000>
+
+    | +-o cpu15@205  <class IOPlatformDevice, id 0x100000327, registered, matched, active, busy 0 (0 ms), retain 8>
+    |       "cluster-type" = <"P">
+    |       "cpu-id" = <0f000000>
+    |       "compatible" = <"apple,everest","ARM,v8">
+    |       "interrupts" = <91000000>
+    |       "name" = <"cpu15">
+    |       "device_type" = <"cpu">
+    |       "reg" = <05020000>
+
+    +-o pram@D9B58000  <class IOPlatformDevice, id 0x10000032a, registered, matched, active, busy 0 (18 ms), retain 6>
+    |     "reg" = <0080b5d90b0100000080180000000000>
+    |     "name" = <"pram">
+    |     "device_type" = <"pram">
+
+    +-o vram@D1474000  <class IOPlatformDevice, id 0x10000032b, registered, matched, active, busy 0 (11 ms), retain 7>
+    |     "reg" = <004047d10b01000000402c0700000000>
+    |     "name" = <"vram">
+    |     "device_type" = <"vram">
+
+    +-o socd-trace-ram@DE83014  <class IOPlatformDevice, id 0x10000032c, registered, matched, active, busy 0 (0 ms), retain 6>
+    |     "reg" = <1430e80d050000001803000000000000>
+    |     "name" = <"socd-trace-ram">
+    |     "device_type" = <"socd-trace-ram">
+
+    +-o hibernate@1  <class IOPlatformDevice, id 0x10000032d, registered, matched, active, busy 0 (10 ms), retain 6>
+    |     "reg" = <01000000000000040100000000000000190000003c0700040906000000000000>
+    |     "device_type" = <"hibernate">
+    |     "name" = <"hibernate">
+
+    +-o amfm  <class IOPlatformDevice, id 0x10000032e, registered, matched, active, busy 0 (672 ms), retain 7>
+    |     "name" = <"amfm">
+    |     "device_type" = <"amfm">
+
+    +-o arm-io@10F00000  <class IOPlatformDevice, id 0x10000032f, registered, matched, active, busy 0 (93934 ms), retain 186>
+    | |   "name" = <"arm-io">
+    | |   "compatible" = <"arm-io,t6041">
+    | |   "ranges" = <000000000000000000000000020000000000008004000000000000000800000000000000080000000000000002000000000000000c000000000000000c0000000000000002
+    | |   "device_type" = <"t604x-io">
+    | |   "reg" = <0000f0100200000088000400000000000000f0110200000088000400000000000000f012020000008800040000000000>
+
+    | +-o displaymanager  <class AppleARMIODevice, id 0x100000344, registered, matched, active, busy 0 (17 ms), retain 8>
+    | |     "device_type" = <"display-manager">
+    | |     "name" = <"displaymanager">
+    | |     "compatible" = <"dispmgr">
+
+    | +-o i2c1@29014000  <class AppleARMIODevice, id 0x100000345, registered, matched, active, busy 0 (1584 ms), retain 11>
+    | | |   "name" = <"i2c1">
+    | | |   "compatible" = <"i2c,t8101","i2c,s5l8940x","iic,soft">
+    | | |   "interrupts" = <28060000>
+    | | |   "device_type" = <"i2c">
+    | | |   "reg" = <00400129020000000040000000000000>
+
+    | | +-o audio-speaker@38  <class AppleARMIICDevice, id 0x10000059b, registered, matched, active, busy 0 (1204 ms), retain 9>
+    | | |     "name" = <"audio-speaker">
+    | | |     "compatible" = <"audio-control,sn012776">
+    | | |     "interrupts" = <3700000001000000>
+    | | |     "device_type" = <"audio-control">
+    | | |     "reg" = <38000000c40900000000000000000000>
+
+    | | +-o audio-speaker-left-woofer-2@39  <class AppleARMIICDevice, id 0x10000059c, registered, matched, active, busy 0 (5 ms), retain 8>
+    | | |     "device_type" = <"audio-control">
+    | | |     "reg" = <39000000c40900000000000000000000>
+    | | |     "name" = <"audio-speaker-left-woofer-2">
+    | | |     "compatible" = <"audio-control,sn012776">
+
+    | | +-o audio-speaker-left-tweeter@3A  <class AppleARMIICDevice, id 0x10000059d, registered, matched, active, busy 0 (5 ms), retain 8>
+    | |       "device_type" = <"audio-control">
+    | |       "reg" = <3a000000c40900000000000000000000>
+    | |       "name" = <"audio-speaker-left-tweeter">
+    | |       "compatible" = <"audio-control,sn012776">
+
+    | +-o i2c2@29018000  <class AppleARMIODevice, id 0x100000346, registered, matched, active, busy 0 (1720 ms), retain 9>
+    | | |   "name" = <"i2c2">
+    | | |   "compatible" = <"i2c,t8101","i2c,s5l8940x","iic,soft">
+    | | |   "interrupts" = <29060000>
+    | | |   "device_type" = <"i2c">
+    | | |   "reg" = <00800129020000000040000000000000>
+
+    | | +-o audio-codec-output@4B  <class AppleARMIICDevice, id 0x100000599, registered, matched, active, busy 0 (1339 ms), retain 8>
+    | |       "name" = <"audio-codec-output">
+    | |       "compatible" = <"audio-control,cs42l84">
+    | |       "interrupts" = <6a00000001000000>
+    | |       "device_type" = <"audio-control">
+    | |       "reg" = <4b000000c40900000000000000000000>
+
+    | +-o i2c3@2901C000  <class AppleARMIODevice, id 0x100000347, registered, matched, active, busy 0 (497 ms), retain 11>
+    | | |   "name" = <"i2c3">
+    | | |   "compatible" = <"i2c,t8101","i2c,s5l8940x","iic,soft">
+    | | |   "interrupts" = <2a060000>
+    | | |   "device_type" = <"i2c">
+    | | |   "reg" = <00c00129020000000040000000000000>
+
+    | | +-o audio-speaker-right-woofer-1@3B  <class AppleARMIICDevice, id 0x10000077d, registered, matched, active, busy 0 (19 ms), retain 8>
+    | | |     "device_type" = <"audio-control">
+    | | |     "reg" = <3b000000c40900000000000000000000>
+    | | |     "name" = <"audio-speaker-right-woofer-1">
+    | | |     "compatible" = <"audio-control,sn012776">
+
+    | | +-o audio-speaker-right-woofer-2@3C  <class AppleARMIICDevice, id 0x10000077f, registered, matched, active, busy 0 (18 ms), retain 8>
+    | | |     "device_type" = <"audio-control">
+    | | |     "reg" = <3c000000c40900000000000000000000>
+    | | |     "name" = <"audio-speaker-right-woofer-2">
+    | | |     "compatible" = <"audio-control,sn012776">
+
+    | | +-o audio-speaker-right-tweeter@3D  <class AppleARMIICDevice, id 0x100000780, registered, matched, active, busy 0 (1 ms), retain 8>
+    | |       "device_type" = <"audio-control">
+    | |       "reg" = <3d000000c40900000000000000000000>
+    | |       "name" = <"audio-speaker-right-tweeter">
+    | |       "compatible" = <"audio-control,sn012776">
+
+    | +-o iop-voicetrigger-controller  <class AppleARMIODevice, id 0x100000348, registered, matched, active, busy 0 (51 ms), retain 9>
+    | | |   "device_type" = <"iop-voicetrigger-controller">
+    | | |   "name" = <"iop-voicetrigger-controller">
+    | | |   "compatible" = <"iop-audio,controller">
+
+    | | +-o audio-vt-device  <class IOPAudioNode, id 0x10000038e, registered, matched, active, busy 0 (5 ms), retain 10>
+    | |       "compatible" = <"iop-audio,vt-device">
+    | |       "device_type" = <"iop-nub">
+    | |       "name" = <"audio-vt-device">
+
+    | +-o i2c4@29020000  <class AppleARMIODevice, id 0x100000349, registered, matched, active, busy 0 (427 ms), retain 9>
+    | | |   "name" = <"i2c4">
+    | | |   "compatible" = <"i2c,t8101","i2c,s5l8940x","iic,soft">
+    | | |   "interrupts" = <2b060000>
+    | | |   "device_type" = <"i2c">
+    | | |   "reg" = <00000229020000000040000000000000>
+
+    | | +-o sd-card@20  <class AppleARMIICDevice, id 0x10000059e, registered, matched, active, busy 0 (22 ms), retain 7>
+    | |       "reg" = <20000000102700000000000000000000>
+    | |       "name" = <"sd-card">
+
+    | +-o i2c6@29028000  <class AppleARMIODevice, id 0x10000034a, registered, matched, active, busy 0 (512 ms), retain 11>
+    | | |   "name" = <"i2c6">
+    | | |   "compatible" = <"i2c,t8101","i2c,s5l8940x","iic,soft">
+    | | |   "interrupts" = <2d060000>
+    | | |   "device_type" = <"i2c">
+    | | |   "reg" = <00800229020000000040000000000000>
+
+    | | +-o uatcrt0@18  <class AppleARMIICDevice, id 0x1000006cb, registered, matched, active, busy 0 (20 ms), retain 9>
+    | | | |   "reg" = <18000000000b00000000000000000000>
+    | | | |   "name" = <"uatcrt0">
+    | | | |   "compatible" = <"atcrt">
+
+    | | | +-o AppleTypeCRetimer  <class AppleTypeCRetimer, id 0x100000702, registered, matched, active, busy 0 (0 ms), retain 6>
+
+    | | +-o uatcrt1@19  <class AppleARMIICDevice, id 0x1000006cc, registered, matched, active, busy 0 (24 ms), retain 9>
+    | | | |   "reg" = <19000000000b00000000000000000000>
+    | | | |   "name" = <"uatcrt1">
+    | | | |   "compatible" = <"atcrt">
+
+    | | | +-o AppleTypeCRetimer  <class AppleTypeCRetimer, id 0x1000006f5, registered, matched, active, busy 0 (15 ms), retain 6>
+
+    | | +-o uatcrt2@1A  <class AppleARMIICDevice, id 0x1000006cd, registered, matched, active, busy 0 (56 ms), retain 9>
+    | |   |   "reg" = <1a000000000b00000000000000000000>
+    | |   |   "name" = <"uatcrt2">
+    | |   |   "compatible" = <"atcrt">
+
+    | |   +-o AppleTypeCRetimer  <class AppleTypeCRetimer, id 0x100000876, registered, matched, active, busy 0 (1 ms), retain 6>
+
+    | +-o i2c8@29030000  <class AppleARMIODevice, id 0x10000034d, registered, matched, active, busy 0 (427 ms), retain 9>
+    | | |   "name" = <"i2c8">
+    | | |   "compatible" = <"i2c,t8101","i2c,s5l8940x","iic,soft">
+    | | |   "interrupts" = <2f060000>
+    | | |   "device_type" = <"i2c">
+    | | |   "reg" = <00000329020000000040000000000000>
+
+    | | +-o pcon0@8  <class AppleARMIICDevice, id 0x1000005ae, registered, matched, active, busy 0 (13 ms), retain 7>
+    | |       "reg" = <08000000102700000000000000000000>
+    | |       "name" = <"pcon0">
+
+    | +-o spi2@29108000  <class AppleARMIODevice, id 0x100000352, registered, matched, active, busy 0 (679 ms), retain 9>
+    | | |   "name" = <"spi2">
+    | | |   "compatible" = <"spi-1,spimc">
+    | | |   "interrupts" = <21060000>
+    | | |   "device_type" = <"spi">
+    | | |   "reg" = <00801029020000000040000000000000>
+
+    | | +-o mesa@0  <class AppleARMSPIDevice, id 0x10000085c, registered, matched, active, busy 0 (160 ms), retain 8>
+    | |       "name" = <"mesa">
+    | |       "compatible" = <"biosensor,mesa">
+    | |       "interrupts" = <7400000003000000>
+    | |       "device_type" = <"mesa">
+    | |       "reg" = <00000000f4010000000101080000000014000000000000000000000000000000>
+
+    | +-o spi4@29110000  <class AppleARMIODevice, id 0x100000353, registered, matched, active, busy 0 (415 ms), retain 12>
+    | | |   "compatible" = <"spi-1,spimc">
+    | | |   "interrupts" = <23060000>
+    | | |   "reg" = <00001129020000000040000000000000>
+    | | |   "device_type" = <"spi">
+    | | |   "name" = <"spi4">
+
+    | | +-o dp855@0  <class AppleARMSPIDevice, id 0x100000446, registered, matched, active, busy 0 (104 ms), retain 14>
+    | | | |   "compatible" = <"parade,DP855">
+    | | | |   "reg" = <0000000053000000000001080000000014000000000000000000000000000000>
+    | | | |   "device_type" = <"tcon">
+    | | | |   "name" = <"dp855">
+
+    | | | +-o lcd-pmicwp@4F  <class IOService, id 0x10000014c, !registered, !matched, active, busy 0, retain 4>
+    | | | |     "name" = <"lcd-pmicwp">
+    | | | |     "device_type" = <"lcd-i2c-component">
+    | | | |     "reg" = <4f00000010000000>
+
+    | | | +-o lcd-pmic@74  <class IOService, id 0x10000014d, !registered, !matched, active, busy 0, retain 4>
+    | | | |     "name" = <"lcd-pmic">
+    | | | |     "device_type" = <"lcd-i2c-component">
+    | | | |     "reg" = <7400000000010000>
+
+    | | | +-o lcd-sswp@71  <class IOService, id 0x10000014e, !registered, !matched, active, busy 0, retain 4>
+    | | | |     "name" = <"lcd-sswp">
+    | | | |     "device_type" = <"lcd-i2c-component">
+    | | | |     "reg" = <7100000010000000>
+
+    | | | +-o lcd-ss@40  <class IOService, id 0x10000014f, !registered, !matched, active, busy 0, retain 4>
+    | | | |     "name" = <"lcd-ss">
+    | | | |     "device_type" = <"lcd-i2c-component">
+    | | | |     "reg" = <4000000000010000>
+
+    | | | +-o tcon-registers@0  <class IOService, id 0x100000150, !registered, !matched, active, busy 0, retain 4>
+    | | | |     "reg" = <0000000000010000>
+    | | | |     "name" = <"tcon-registers">
+    | | | |     "device_type" = <"tcon-registers">
+
+    | | | +-o lcd-eeprom@0  <class IOService, id 0x100000151, !registered, !matched, active, busy 0, retain 4>
+    | | |       "reg" = <0000000000000200>
+    | | |       "device_type" = <"lcd-spi-component">
+    | | |       "name" = <"lcd-eeprom">
+
+    | | +-o display-temp-sens1@70  <class AppleARMSPIDevice, id 0x1000004e4, !registered, !matched, active, busy 0, retain 4>
+    | | |     "device_type" = <"display-temp-sens">
+    | | |     "compatible" = <"temperature,tmp103">
+    | | |     "reg" = <70000000c40900000000000000000000>
+    | | |     "name" = <"display-temp-sens1">
+
+    | | +-o display-temp-sens2@71  <class AppleARMSPIDevice, id 0x1000004e5, !registered, !matched, active, busy 0, retain 4>
+    | | |     "device_type" = <"display-temp-sens">
+    | | |     "compatible" = <"temperature,tmp103">
+    | | |     "reg" = <71000000c40900000000000000000000>
+    | | |     "name" = <"display-temp-sens2">
+
+    | | +-o display-temp-sens3@72  <class AppleARMSPIDevice, id 0x1000004e6, !registered, !matched, active, busy 0, retain 4>
+    | |       "device_type" = <"display-temp-sens">
+    | |       "compatible" = <"temperature,tmp103">
+    | |       "reg" = <72000000c40900000000000000000000>
+    | |       "name" = <"display-temp-sens3">
+
+    | +-o isp0@80000000  <class AppleARMIODevice, id 0x100000354, registered, matched, active, busy 0 (871 ms), retain 8>
+    | |     "interrupts" = <86020000870200008802000089020000>
+    | |     "name" = <"isp0">
+    | |     "device_type" = <"isp">
+    | |     "compatible" = <"isp,isp-generic-1","isp,s5l8960x">
+    | |     "reg" = <00000080030000000000ff030000000000002802030000002c4000000000000000002a02030000000040000000000000>
+
+    | +-o dart-isp0@828C0000  <class AppleARMIODevice, id 0x100000355, registered, matched, active, busy 0 (410 ms), retain 9>
+    | | |   "interrupts" = <98020000>
+    | | |   "name" = <"dart-isp0">
+    | | |   "device_type" = <"dart">
+    | | |   "compatible" = <"dart,t8110">
+    | | |   "reg" = <00008c820300000000c000000000000000008e820300000000c0000000000000000090820300000000c000000000000000408f8203000000004000000000000000409182030
+
+    | | +-o mapper-isp0@0  <class IODARTMapperNub, id 0x100000539, registered, matched, active, busy 0 (45 ms), retain 8>
+    | |       "name" = <"mapper-isp0">
+    | |       "compatible" = <"iommu-mapper">
+    | |       "device_type" = <"dart-mapper">
+    | |       "reg" = <00000000>
+
+    | +-o pwm0@29040000  <class AppleARMIODevice, id 0x100000356, registered, matched, active, busy 0 (6 ms), retain 9>
+    | | |   "compatible" = <"fpwm,s5l8920x">
+    | | |   "reg" = <00000429020000000040000000000000>
+    | | |   "interrupts" = <30060000>
+    | | |   "device_type" = <"pwm">
+    | | |   "name" = <"pwm0">
+
+    | | +-o kbd-backlight@0  <class AppleARMPWMDevice, id 0x10000035b, registered, matched, active, busy 0 (0 ms), retain 7>
+    | |       "reg" = <00000000>
+    | |       "device_type" = <"pwm0">
+    | |       "name" = <"kbd-backlight">
+
+    | +-o apcie0@B0000000  <class AppleARMIODevice, id 0x100000357, registered, matched, active, busy 0 (9269 ms), retain 12>
+    | | |   "interrupts" = <bb060000c4060000cd060000d6060000>
+    | | |   "ranges" = <00000043000000c00b000000000000c00b0000000000002000000000000000020000008000000000000000800b0000000000004000000000>
+    | | |   "name" = <"apcie0">
+    | | |   "device_type" = <"pci">
+    | | |   "compatible" = <"apcie,t6040">
+    | | |   "reg" = <000000b01c000000000000100000000000000014020000000040000000000000000000170200000000000400000000000000041702000000008002000000000000000016020
+
+    | | +-o pci-bridge0@00000000  <class IOService, id 0x10000015b, !registered, !matched, active, busy 0, retain 7>
+    | | | |   "name" = <"pci-bridge0">
+    | | | |   "compatible" = <"apcie-bridge">
+
+    | | | +-o wlan@00000000  <class IOService, id 0x10000015c, !registered, !matched, active, busy 0, retain 5>
+    | | | |     "compatible" = <"wlan-pcie,bcm4387","wlan-pcie,bcm">
+    | | | |     "device_type" = <"pcie-device">
+    | | | |     "name" = <"wlan">
+
+    | | | +-o bluetooth-pcie@00000001  <class IOService, id 0x10000015d, !registered, !matched, active, busy 0, retain 5>
+    | | |       "compatible" = <"wlan-pcie,bcm4387","wlan-pcie,bcm">
+    | | |       "device_type" = <"pcie-device">
+    | | |       "name" = <"bluetooth-pcie">
+
+    | | +-o pci-bridge1@00010000  <class IOService, id 0x10000015e, !registered, !matched, active, busy 0, retain 6>
+    | | | |   "name" = <"pci-bridge1">
+    | | | |   "compatible" = <"apcie-bridge">
+
+    | | | +-o pcie-sdreader@00000000  <class IOService, id 0x10000015f, !registered, !matched, active, busy 0, retain 5>
+    | | |       "interrupts" = <09000000>
+    | | |       "name" = <"pcie-sdreader">
+    | | |       "device_type" = <"pcie-device">
+
+    | | +-o pci-bridge0@0  <class IOPCIDevice, id 0x100000895, registered, matched, active, busy 0 (8180 ms), retain 12>
+    | | | |   "reg" = <0000000000000000000000000000000000000000>
+    | | | |   "ranges" = <0000008200000081000000000000008200000081000000000000100200000000000000c20000000000000000000000c200000000000000000000000000000000000000
+    | | | |   "name" = <"pci-bridge0">
+    | | | |   "compatible" = <"apcie-bridge">
+
+    | | | +-o wlan@0  <class IOPCIDevice, id 0x100000c51, registered, matched, active, busy 0 (8173 ms), retain 20>
+    | | | |     "name" = <"wlan">
+    | | | |     "device_type" = <"pcie-device">
+    | | | |     "compatible" = <"wlan-pcie,bcm4387","wlan-pcie,bcm">
+    | | | |     "reg" = <000002000000000000000000000000000000000010000202000000000000000000000100000000001800020200000000000000000000000100000000>
+
+    | | | +-o bluetooth-pcie@0,1  <class IOPCIDevice, id 0x100000c52, registered, matched, active, busy 0 (4 ms), retain 16>
+    | | |       "name" = <"bluetooth-pcie">
+    | | |       "device_type" = <"pcie-device">
+    | | |       "compatible" = <"wlan-pcie,bcm4387","wlan-pcie,bcm">
+    | | |       "reg" = <000102000000000000000000000000000000000010010202000000000000000000800000000000001801020200000000000000000000000100000000>
+
+    | | +-o pci-bridge1@1  <class IOPCIDevice, id 0x100000898, registered, matched, active, busy 0 (483 ms), retain 11>
+    | |   |   "reg" = <0008000000000000000000000000000000000000>
+    | |   |   "ranges" = <0000008200000080000000000000008200000080000000000000100000000000000000c20000000000000000000000c200000000000000000000000000000000000000
+    | |   |   "name" = <"pci-bridge1">
+    | |   |   "compatible" = <"apcie-bridge">
+
+    | |   +-o pcie-sdreader@0  <class IOPCIDevice, id 0x100000c30, registered, matched, active, busy 0 (479 ms), retain 17>
+    | |     |   "reg" = <00000100000000000000000000000000000000001000010200000000000000000010000000000000>
+    | |     |   "name" = <"pcie-sdreader">
+    | |     |   "compatible" = <"pci17a0,9755","pciclass,080501","pcie-sdreader">
+    | |     |   "interrupts" = <09000000>
+    | |     |   "device_type" = <"pcie-device">
+
+    | |     +-o @1:0  <class IOMedia, id 0x10003ae0d, registered, matched, active, busy 0 (9 ms), retain 12>
+
+    | |     +-o @1:1  <class IOMedia, id 0x10003ae14, registered, matched, active, busy 0 (4 ms), retain 11>
+
+    | +-o dart-apcie0@10000000  <class AppleARMIODevice, id 0x100000359, registered, matched, active, busy 0 (514 ms), retain 11>
+    | | |   "name" = <"dart-apcie0">
+    | | |   "compatible" = <"dart,t8110">
+    | | |   "interrupts" = <bc060000>
+    | | |   "device_type" = <"dart">
+    | | |   "reg" = <0000001002000000000002000000000000805700030000000040000000000000>
+
+    | | +-o mapper-apcie0-wlan  <class IODARTMapperNub, id 0x100000511, registered, matched, active, busy 0 (61 ms), retain 8>
+    | | |     "device_type" = <"dart-mapper">
+    | | |     "reg" = <01000000>
+    | | |     "name" = <"mapper-apcie0-wlan">
+    | | |     "compatible" = <"iommu-mapper">
+
+    | | +-o mapper-apcie0-bt  <class IODARTMapperNub, id 0x100000512, registered, matched, active, busy 0 (180 ms), retain 8>
+    | | |     "device_type" = <"dart-mapper">
+    | | |     "reg" = <02000000>
+    | | |     "name" = <"mapper-apcie0-bt">
+    | | |     "compatible" = <"iommu-mapper">
+
+    | | +-o mapper-apcie0-piodma@11  <class IODARTMapperNub, id 0x100000513, registered, matched, active, busy 0 (8 ms), retain 8>
+    | |       "device_type" = <"dart-mapper">
+    | |       "reg" = <11000000>
+    | |       "name" = <"mapper-apcie0-piodma">
+    | |       "compatible" = <"iommu-mapper">
+
+    | +-o apcie0-piodma@10030000  <class AppleARMIODevice, id 0x100000366, registered, matched, active, busy 0 (353 ms), retain 8>
+    | |     "name" = <"apcie0-piodma">
+    | |     "compatible" = <"pcie-apiodma,t6020">
+    | |     "interrupts" = <bd060000>
+    | |     "device_type" = <"apcie0-piodma">
+    | |     "reg" = <000003100200000000400000000000000040031002000000004000000000000000800310020000000040000000000000>
+
+    | +-o dart-apcie1@11000000  <class AppleARMIODevice, id 0x100000367, registered, matched, active, busy 0 (484 ms), retain 10>
+    | | |   "name" = <"dart-apcie1">
+    | | |   "compatible" = <"dart,t8110">
+    | | |   "interrupts" = <c5060000>
+    | | |   "device_type" = <"dart">
+    | | |   "reg" = <0000001102000000000002000000000000805700030000000040000000000000>
+
+    | | +-o mapper-apcie1  <class IODARTMapperNub, id 0x100000477, registered, matched, active, busy 0 (119 ms), retain 8>
+    | | |     "device_type" = <"dart-mapper">
+    | | |     "reg" = <01000000>
+    | | |     "name" = <"mapper-apcie1">
+    | | |     "compatible" = <"iommu-mapper">
+
+    | | +-o mapper-apcie1-piodma@11  <class IODARTMapperNub, id 0x100000478, registered, matched, active, busy 0 (266 ms), retain 8>
+    | |       "device_type" = <"dart-mapper">
+    | |       "reg" = <11000000>
+    | |       "name" = <"mapper-apcie1-piodma">
+    | |       "compatible" = <"iommu-mapper">
+
+    | +-o apcie1-piodma@11030000  <class AppleARMIODevice, id 0x100000368, registered, matched, active, busy 0 (435 ms), retain 8>
+    | |     "name" = <"apcie1-piodma">
+    | |     "compatible" = <"pcie-apiodma,t6020">
+    | |     "interrupts" = <c6060000>
+    | |     "device_type" = <"apcie1-piodma">
+    | |     "reg" = <000003110200000000400000000000000040031102000000004000000000000000800311020000000040000000000000>
+
+    | +-o acio-phy-cpu0@83148000  <class AppleARMIODevice, id 0x10000036a, registered, matched, active, busy 0 (361 ms), retain 9>
+    | | |   "compatible" = <"iop,mxwrap">
+    | | |   "interrupts" = <ab030000aa030000ad030000ac030000>
+    | | |   "reg" = <0080148301000000004000000000000000001483010000000040000000000000>
+    | | |   "device_type" = <"acio-phy-cpu">
+    | | |   "name" = <"acio-phy-cpu0">
+
+    | | +-o iop-aciophy0-nub  <class AppleA7IOPNub, id 0x10000054a, registered, matched, active, busy 0 (22 ms), retain 7>
+    | |       "compatible" = <"iop-nub,rtbuddy-v2">
+    | |       "name" = <"iop-aciophy0-nub">
+
+    | +-o acio-phy-cpu1@8B148000  <class AppleARMIODevice, id 0x10000036b, registered, matched, active, busy 0 (411 ms), retain 9>
+    | | |   "compatible" = <"iop,mxwrap">
+    | | |   "interrupts" = <b5030000b4030000b7030000b6030000>
+    | | |   "reg" = <0080148b0100000000400000000000000000148b010000000040000000000000>
+    | | |   "device_type" = <"acio-phy-cpu">
+    | | |   "name" = <"acio-phy-cpu1">
+
+    | | +-o iop-aciophy1-nub  <class AppleA7IOPNub, id 0x10000052a, registered, matched, active, busy 0 (84 ms), retain 7>
+    | |       "compatible" = <"iop-nub,rtbuddy-v2">
+    | |       "name" = <"iop-aciophy1-nub">
+
+    | +-o acio-phy-cpu2@93148000  <class AppleARMIODevice, id 0x10000036c, registered, matched, active, busy 0 (366 ms), retain 9>
+    | | |   "compatible" = <"iop,mxwrap">
+    | | |   "interrupts" = <bf030000be030000c1030000c0030000>
+    | | |   "reg" = <0080149301000000004000000000000000001493010000000040000000000000>
+    | | |   "device_type" = <"acio-phy-cpu">
+    | | |   "name" = <"acio-phy-cpu2">
+
+    | | +-o iop-aciophy2-nub  <class AppleA7IOPNub, id 0x1000004ce, registered, matched, active, busy 0 (88 ms), retain 7>
+    | |       "compatible" = <"iop-nub,rtbuddy-v2">
+    | |       "name" = <"iop-aciophy2-nub">
+
+    | +-o acio-phy-cpu3@9B148000  <class AppleARMIODevice, id 0x10000036d, registered, matched, active, busy 0 (504 ms), retain 9>
+    | | |   "compatible" = <"iop,mxwrap">
+    | | |   "interrupts" = <c9030000c8030000cb030000ca030000>
+    | | |   "reg" = <0080149b0100000000400000000000000000149b010000000040000000000000>
+    | | |   "device_type" = <"acio-phy-cpu">
+    | | |   "name" = <"acio-phy-cpu3">
+
+    | | +-o iop-aciophy3-nub  <class AppleA7IOPNub, id 0x10000051e, registered, matched, active, busy 0 (180 ms), retain 7>
+    | |       "compatible" = <"iop-nub,rtbuddy-v2">
+    | |       "name" = <"iop-aciophy3-nub">
+
+    | +-o dockchannel-mtp@14B00000  <class AppleARMIODevice, id 0x10000036e, registered, matched, active, busy 0 (1396 ms), retain 9>
+    | | |   "compatible" = <"dockchannel,t8002">
+    | | |   "interrupts" = <08030000>
+    | | |   "reg" = <0000b0140300000000100000000000000040b1140300000000100000000000000000b3140300000000100000000000000040b3140300000000100000000000000080b214030
+    | | |   "device_type" = <"dockchannel-mtp">
+    | | |   "name" = <"dockchannel-mtp">
+
+    | | +-o mtp-transport  <class AppleDockChannelDevice, id 0x100000459, registered, matched, active, busy 0 (1196 ms), retain 19>
+    | |   |   "compatible" = <"aht-hibernator">
+    | |   |   "device_type" = <"mtp-transport">
+    | |   |   "name" = <"mtp-transport">
+
+    | |   +-o multi-touch  <class AppleHIDTransportInterface, id 0x1000345a9, registered, matched, active, busy 0 (11 ms), retain 17>
+    | |   |     "name" = <"multi-touch">
+    | |   |     "device_type" = <"multi-touch">
+
+    | |   +-o keyboard  <class AppleHIDTransportInterface, id 0x10003469d, registered, matched, active, busy 0 (368 ms), retain 10>
+    | |   |     "device_type" = <"keyboard">
+    | |   |     "name" = <"keyboard">
+
+    | |   +-o stm  <class AppleHIDTransportInterface, id 0x10003469e, registered, matched, active, busy 0 (372 ms), retain 16>
+    | |   |     "name" = <"stm">
+    | |   |     "device_type" = <"stm">
+
+    | |   +-o tp-accel  <class AppleHIDTransportInterface, id 0x1000346bd, registered, matched, active, busy 0 (82 ms), retain 10>
+    | |   |     "device_type" = <"tp-accel">
+    | |   |     "name" = <"tp-accel">
+
+    | |   +-o actuator  <class AppleHIDTransportInterface, id 0x1000346bf, registered, matched, active, busy 0 (81 ms), retain 10>
+    | |         "device_type" = <"actuator">
+    | |         "name" = <"actuator">
+
+    | +-o mtp@14600000  <class AppleARMIODevice, id 0x10000036f, registered, matched, active, busy 0 (482 ms), retain 9>
+    | | |   "name" = <"mtp">
+    | | |   "compatible" = <"iop,ascwrap-v6">
+    | | |   "interrupts" = <19030000180300001b0300001a030000>
+    | | |   "device_type" = <"mtp">
+    | | |   "reg" = <0000601403000000008008000000000000000514030000000040000000000000>
+
+    | | +-o iop-mtp-nub  <class AppleA7IOPNub, id 0x1000007a6, registered, matched, active, busy 0 (21 ms), retain 8>
+    | |       "compatible" = <"iop-nub,rtbuddy-v2">
+    | |       "name" = <"iop-mtp-nub">
+
+    | +-o dart-mtp@14800000  <class AppleARMIODevice, id 0x100000370, registered, matched, active, busy 0 (501 ms), retain 9>
+    | | |   "name" = <"dart-mtp">
+    | | |   "compatible" = <"dart,t8110">
+    | | |   "interrupts" = <07030000>
+    | | |   "device_type" = <"dart">
+    | | |   "reg" = <000080140300000000c00000000000000000811403000000004000000000000000c0af08030000000040000000000000>
+
+    | | +-o mapper-mtp@0  <class IODARTMapperNub, id 0x10000067b, registered, matched, active, busy 0 (97 ms), retain 8>
+    | |       "device_type" = <"dart-mapper">
+    | |       "reg" = <00000000>
+    | |       "name" = <"mapper-mtp">
+    | |       "compatible" = <"iommu-mapper">
+
+    | +-o mtp-aop-mux  <class AppleARMIODevice, id 0x100000371, registered, matched, active, busy 0 (347 ms), retain 7>
+    | |     "device_type" = <"mtp-aop-mux">
+    | |     "name" = <"mtp-aop-mux">
+    | |     "compatible" = <"hid-transport,mux">
+
+    | +-o secure-repair@81E4000  <class AppleARMIODevice, id 0x100000372, registered, matched, active, busy 0 (408 ms), retain 8>
+    | |     "compatible" = <"secure-repair,1">
+    | |     "interrupts" = <33030000340300003503000036030000370300003803000039030000>
+    | |     "device_type" = <"secure-repair">
+    | |     "reg" = <00401e08030000000040000000000000>
+    | |     "name" = <"secure-repair">
+
+    | +-o dynamic-pil  <class AppleARMIODevice, id 0x100000373, registered, matched, active, busy 0 (29 ms), retain 8>
+    | | |   "name" = <"dynamic-pil">
+    | | |   "device_type" = <"dynamic-pil">
+
+    | | +-o cil  <class IOService, id 0x10000017f, !registered, !matched, active, busy 0, retain 4>
+    | |       "name" = <"cil">
+
+    | +-o aod2  <class AppleARMIODevice, id 0x100000374, registered, matched, active, busy 0 (1 ms), retain 7>
+    | |     "compatible" = <"aod,t8101","aod,s5l8960x">
+    | |     "device_type" = <"aod">
+    | |     "name" = <"aod2">
+
+    | +-o apciec0@50000000  <class AppleARMIODevice, id 0x100000375, registered, matched, active, busy 0 (618 ms), retain 10>
+    | | |   "interrupts" = <4506000048060000490600004a0600004b0600004c060000>
+    | | |   "ranges" = <00000043000000000800000000000000080000000000000002000000000000020000100000000000000010000a0000000000f03f00000000000000420000004000000000
+    | | |   "name" = <"apciec0">
+    | | |   "device_type" = <"pci-c">
+    | | |   "compatible" = <"apciec,t6040">
+    | | |   "reg" = <000000501c000000000000100000000000400384010000000040000000000000000002840100000000800000000000000080038401000000004000000000000000000684010
+
+    | | +-o pcic0-bridge@00000000  <class IOService, id 0x100000182, !registered, !matched, active, busy 0, retain 5>
+    | | |     "name" = <"pcic0-bridge">
+    | | |     "compatible" = <"pciec-bridge">
+
+    | | +-o pcic0-bridge@0  <class IOPCIDevice, id 0x1000009e5, registered, matched, active, busy 0 (17 ms), retain 12>
+    | |       "reg" = <0000000000000000000000000000000000000000>
+    | |       "ranges" = <0000008200001000000000000000008200001000000000000000f03f00000000000000c20000004000000000000000c200000040000000000000004000000000000000
+    | |       "name" = <"pcic0-bridge">
+    | |       "compatible" = <"pciec-bridge">
+
+    | +-o dart-apciec0@84000000  <class AppleARMIODevice, id 0x100000376, registered, matched, active, busy 0 (397 ms), retain 9>
+    | | |   "reg" = <0000008401000000000002000000000000805700030000000040000000000000>
+    | | |   "name" = <"dart-apciec0">
+    | | |   "compatible" = <"dart,t8110">
+    | | |   "interrupts" = <46060000>
+    | | |   "device_type" = <"dart">
+
+    | | +-o mapper-apciec0-piodma@FE  <class IODARTMapperNub, id 0x1000005ad, registered, matched, active, busy 0 (40 ms), retain 8>
+    | |       "device_type" = <"dart-mapper">
+    | |       "reg" = <fe000000>
+    | |       "name" = <"mapper-apciec0-piodma">
+    | |       "compatible" = <"iommu-mapper">
+
+    | +-o apciec0-piodma@84068000  <class AppleARMIODevice, id 0x100000377, registered, matched, active, busy 0 (440 ms), retain 8>
+    | |     "name" = <"apciec0-piodma">
+    | |     "compatible" = <"pciec-apiodma,t6020">
+    | |     "interrupts" = <47060000>
+    | |     "device_type" = <"apciec0-piodma">
+    | |     "reg" = <0080068401000000004000000000000000c006840100000000400000000000000000078401000000004000000000000000c00384010000000040000000000000>
+
+    | +-o acio0@81F00000  <class AppleARMIODevice, id 0x100000378, registered, matched, active, busy 0 (601 ms), retain 9>
+    | |     "interrupts" = <ee060000ef060000f0060000f1060000f2060000f3060000f4060000f5060000f6060000f7060000f8060000f9060000e2060000e3060000e4060000e5060000e606
+    | |     "name" = <"acio0">
+    | |     "device_type" = <"acio">
+    | |     "compatible" = <"acio,v2">
+    | |     "reg" = <0000f0810100000000001000000000000000ac810100000000400000000000000040ac810100000000400000000000000080ac810100000000400000000000000040e481010
+
+    | +-o dart-acio0@81A80000  <class AppleARMIODevice, id 0x10000037a, registered, matched, active, busy 0 (437 ms), retain 32>
+    | | |   "name" = <"dart-acio0">
+    | | |   "compatible" = <"dart,t8110">
+    | | |   "interrupts" = <fd060000>
+    | | |   "device_type" = <"dart">
+    | | |   "reg" = <0000a8810100000000c000000000000000805700030000000040000000000000>
+
+    | | +-o mapper-acio0-tx-0@0  <class IODARTMapperNub, id 0x1000004a6, registered, matched, active, busy 0 (110 ms), retain 8>
+    | | |     "name" = <"mapper-acio0-tx-0">
+    | | |     "compatible" = <"iommu-mapper">
+    | | |     "device_type" = <"dart-mapper">
+    | | |     "reg" = <00000000>
+
+    | | +-o mapper-acio0-tx-1@1  <class IODARTMapperNub, id 0x1000004a7, registered, matched, active, busy 0 (55 ms), retain 8>
+    | | |     "name" = <"mapper-acio0-tx-1">
+    | | |     "compatible" = <"iommu-mapper">
+    | | |     "device_type" = <"dart-mapper">
+    | | |     "reg" = <01000000>
+
+    | | +-o mapper-acio0-tx-2@2  <class IODARTMapperNub, id 0x1000004a8, registered, matched, active, busy 0 (138 ms), retain 8>
+    | | |     "name" = <"mapper-acio0-tx-2">
+    | | |     "compatible" = <"iommu-mapper">
+    | | |     "device_type" = <"dart-mapper">
+    | | |     "reg" = <02000000>
+
+    | | +-o mapper-acio0-tx-3@3  <class IODARTMapperNub, id 0x1000004d2, registered, matched, active, busy 0 (121 ms), retain 8>
+    | | |     "name" = <"mapper-acio0-tx-3">
+    | | |     "compatible" = <"iommu-mapper">
+    | | |     "device_type" = <"dart-mapper">
+    | | |     "reg" = <03000000>
+
+    | | +-o mapper-acio0-tx-4@4  <class IODARTMapperNub, id 0x1000005d8, registered, matched, active, busy 0 (14 ms), retain 8>
+    | | |     "name" = <"mapper-acio0-tx-4">
+    | | |     "compatible" = <"iommu-mapper">
+    | | |     "device_type" = <"dart-mapper">
+    | | |     "reg" = <04000000>
+
+    | | +-o mapper-acio0-tx-5@5  <class IODARTMapperNub, id 0x1000005e0, registered, matched, active, busy 0 (23 ms), retain 8>
+    | | |     "name" = <"mapper-acio0-tx-5">
+    | | |     "compatible" = <"iommu-mapper">
+    | | |     "device_type" = <"dart-mapper">
+    | | |     "reg" = <05000000>
+
+    | | +-o mapper-acio0-tx-6@6  <class IODARTMapperNub, id 0x1000005e1, registered, matched, active, busy 0 (19 ms), retain 8>
+    | | |     "name" = <"mapper-acio0-tx-6">
+    | | |     "compatible" = <"iommu-mapper">
+    | | |     "device_type" = <"dart-mapper">
+    | | |     "reg" = <06000000>
+
+    | | +-o mapper-acio0-tx-7@7  <class IODARTMapperNub, id 0x1000005e3, registered, matched, active, busy 0 (22 ms), retain 8>
+    | | |     "name" = <"mapper-acio0-tx-7">
+    | | |     "compatible" = <"iommu-mapper">
+    | | |     "device_type" = <"dart-mapper">
+    | | |     "reg" = <07000000>
+
+    | | +-o mapper-acio0-tx-8@8  <class IODARTMapperNub, id 0x1000005e7, registered, matched, active, busy 0 (11 ms), retain 8>
+    | | |     "name" = <"mapper-acio0-tx-8">
+    | | |     "compatible" = <"iommu-mapper">
+    | | |     "device_type" = <"dart-mapper">
+    | | |     "reg" = <08000000>
+
+    | | +-o mapper-acio0-tx-9@9  <class IODARTMapperNub, id 0x1000005e8, registered, matched, active, busy 0 (24 ms), retain 8>
+    | | |     "name" = <"mapper-acio0-tx-9">
+    | | |     "compatible" = <"iommu-mapper">
+    | | |     "device_type" = <"dart-mapper">
+    | | |     "reg" = <09000000>
+
+    | | +-o mapper-acio0-tx-10@A  <class IODARTMapperNub, id 0x1000005f1, registered, matched, active, busy 0 (7 ms), retain 8>
+    | | |     "name" = <"mapper-acio0-tx-10">
+    | | |     "compatible" = <"iommu-mapper">
+    | | |     "device_type" = <"dart-mapper">
+    | | |     "reg" = <0a000000>
+
+    | | +-o mapper-acio0-tx-11@B  <class IODARTMapperNub, id 0x1000005f3, registered, matched, active, busy 0 (9 ms), retain 8>
+    | | |     "name" = <"mapper-acio0-tx-11">
+    | | |     "compatible" = <"iommu-mapper">
+    | | |     "device_type" = <"dart-mapper">
+    | | |     "reg" = <0b000000>
+
+    | | +-o mapper-acio0-rx-0@10  <class IODARTMapperNub, id 0x1000005f4, registered, matched, active, busy 0 (48 ms), retain 8>
+    | | |     "name" = <"mapper-acio0-rx-0">
+    | | |     "compatible" = <"iommu-mapper">
+    | | |     "device_type" = <"dart-mapper">
+    | | |     "reg" = <10000000>
+
+    | | +-o mapper-acio0-rx-1@11  <class IODARTMapperNub, id 0x1000005f5, registered, matched, active, busy 0 (29 ms), retain 8>
+    | | |     "name" = <"mapper-acio0-rx-1">
+    | | |     "compatible" = <"iommu-mapper">
+    | | |     "device_type" = <"dart-mapper">
+    | | |     "reg" = <11000000>
+
+    | | +-o mapper-acio0-rx-2@12  <class IODARTMapperNub, id 0x1000005f6, registered, matched, active, busy 0 (16 ms), retain 8>
+    | | |     "name" = <"mapper-acio0-rx-2">
+    | | |     "compatible" = <"iommu-mapper">
+    | | |     "device_type" = <"dart-mapper">
+    | | |     "reg" = <12000000>
+
+    | | +-o mapper-acio0-rx-3@13  <class IODARTMapperNub, id 0x1000005f7, registered, matched, active, busy 0 (16 ms), retain 8>
+    | | |     "name" = <"mapper-acio0-rx-3">
+    | | |     "compatible" = <"iommu-mapper">
+    | | |     "device_type" = <"dart-mapper">
+    | | |     "reg" = <13000000>
+
+    | | +-o mapper-acio0-rx-4@14  <class IODARTMapperNub, id 0x1000005f8, registered, matched, active, busy 0 (17 ms), retain 8>
+    | | |     "name" = <"mapper-acio0-rx-4">
+    | | |     "compatible" = <"iommu-mapper">
+    | | |     "device_type" = <"dart-mapper">
+    | | |     "reg" = <14000000>
+
+    | | +-o mapper-acio0-rx-5@15  <class IODARTMapperNub, id 0x10000061a, registered, matched, active, busy 0 (10 ms), retain 8>
+    | | |     "name" = <"mapper-acio0-rx-5">
+    | | |     "compatible" = <"iommu-mapper">
+    | | |     "device_type" = <"dart-mapper">
+    | | |     "reg" = <15000000>
+
+    | | +-o mapper-acio0-rx-6@16  <class IODARTMapperNub, id 0x10000061b, registered, matched, active, busy 0 (22 ms), retain 8>
+    | | |     "name" = <"mapper-acio0-rx-6">
+    | | |     "compatible" = <"iommu-mapper">
+    | | |     "device_type" = <"dart-mapper">
+    | | |     "reg" = <16000000>
+
+    | | +-o mapper-acio0-rx-7@17  <class IODARTMapperNub, id 0x100000620, registered, matched, active, busy 0 (31 ms), retain 8>
+    | | |     "name" = <"mapper-acio0-rx-7">
+    | | |     "compatible" = <"iommu-mapper">
+    | | |     "device_type" = <"dart-mapper">
+    | | |     "reg" = <17000000>
+
+    | | +-o mapper-acio0-rx-8@18  <class IODARTMapperNub, id 0x100000621, registered, matched, active, busy 0 (10 ms), retain 8>
+    | | |     "name" = <"mapper-acio0-rx-8">
+    | | |     "compatible" = <"iommu-mapper">
+    | | |     "device_type" = <"dart-mapper">
+    | | |     "reg" = <18000000>
+
+    | | +-o mapper-acio0-rx-9@19  <class IODARTMapperNub, id 0x100000634, registered, matched, active, busy 0 (10 ms), retain 8>
+    | | |     "name" = <"mapper-acio0-rx-9">
+    | | |     "compatible" = <"iommu-mapper">
+    | | |     "device_type" = <"dart-mapper">
+    | | |     "reg" = <19000000>
+
+    | | +-o mapper-acio0-rx-10@1A  <class IODARTMapperNub, id 0x100000643, registered, matched, active, busy 0 (11 ms), retain 8>
+    | | |     "name" = <"mapper-acio0-rx-10">
+    | | |     "compatible" = <"iommu-mapper">
+    | | |     "device_type" = <"dart-mapper">
+    | | |     "reg" = <1a000000>
+
+    | | +-o mapper-acio0-rx-11@1B  <class IODARTMapperNub, id 0x100000644, registered, matched, active, busy 0 (4 ms), retain 8>
+    | |       "name" = <"mapper-acio0-rx-11">
+    | |       "compatible" = <"iommu-mapper">
+    | |       "device_type" = <"dart-mapper">
+    | |       "reg" = <1b000000>
+
+    | +-o acio-cpu0@81108000  <class AppleARMIODevice, id 0x1000003a6, registered, matched, active, busy 0 (172 ms), retain 9>
+    | | |   "compatible" = <"iop,mxwrap-acio">
+    | | |   "interrupts" = <a7030000a6030000a9030000a8030000>
+    | | |   "reg" = <0080108101000000004000000000000000001081010000000040000000000000>
+    | | |   "device_type" = <"acio-cpu">
+    | | |   "name" = <"acio-cpu0">
+
+    | | +-o iop-acio0-nub  <class AppleA7IOPNub, id 0x100000465, registered, matched, active, busy 0 (2 ms), retain 7>
+    | |       "compatible" = <"iop-nub,rtbuddy-v2">
+    | |       "name" = <"iop-acio0-nub">
+
+    | +-o apciec1@60000000  <class AppleARMIODevice, id 0x1000003a7, registered, matched, active, busy 0 (586 ms), retain 10>
+    | | |   "interrupts" = <6506000068060000690600006a0600006b0600006c060000>
+    | | |   "ranges" = <00000043000000000c000000000000000c0000000000000002000000000000020000100000000000000010000e0000000000f03f00000000000000420000004000000000
+    | | |   "name" = <"apciec1">
+    | | |   "device_type" = <"pci-c">
+    | | |   "compatible" = <"apciec,t6040">
+    | | |   "reg" = <000000601c00000000000010000000000040038c0100000000400000000000000000028c0100000000800000000000000080038c0100000000400000000000000000068c010
+
+    | | +-o pcic1-bridge@00000000  <class IOService, id 0x1000001a3, !registered, !matched, active, busy 0, retain 5>
+    | | |     "name" = <"pcic1-bridge">
+    | | |     "compatible" = <"pciec-bridge">
+
+    | | +-o pcic1-bridge@0  <class IOPCIDevice, id 0x100000aa4, registered, matched, active, busy 0 (7 ms), retain 12>
+    | |       "reg" = <0000000000000000000000000000000000000000>
+    | |       "ranges" = <0000008200001000000000000000008200001000000000000000f03f00000000000000c20000004000000000000000c200000040000000000000004000000000000000
+    | |       "name" = <"pcic1-bridge">
+    | |       "compatible" = <"pciec-bridge">
+
+    | +-o dart-apciec1@8C000000  <class AppleARMIODevice, id 0x1000003a8, registered, matched, active, busy 0 (295 ms), retain 9>
+    | | |   "reg" = <0000008c01000000000002000000000000805700030000000040000000000000>
+    | | |   "name" = <"dart-apciec1">
+    | | |   "compatible" = <"dart,t8110">
+    | | |   "interrupts" = <66060000>
+    | | |   "device_type" = <"dart">
+
+    | | +-o mapper-apciec1-piodma@FE  <class IODARTMapperNub, id 0x100000462, registered, matched, active, busy 0 (123 ms), retain 8>
+    | |       "device_type" = <"dart-mapper">
+    | |       "reg" = <fe000000>
+    | |       "name" = <"mapper-apciec1-piodma">
+    | |       "compatible" = <"iommu-mapper">
+
+    | +-o apciec1-piodma@8C068000  <class AppleARMIODevice, id 0x1000003aa, registered, matched, active, busy 0 (419 ms), retain 8>
+    | |     "name" = <"apciec1-piodma">
+    | |     "compatible" = <"pciec-apiodma,t6020">
+    | |     "interrupts" = <67060000>
+    | |     "device_type" = <"apciec1-piodma">
+    | |     "reg" = <0080068c01000000004000000000000000c0068c0100000000400000000000000000078c01000000004000000000000000c0038c010000000040000000000000>
+
+    | +-o acio1@89F00000  <class AppleARMIODevice, id 0x1000003ab, registered, matched, active, busy 0 (571 ms), retain 9>
+    | |     "interrupts" = <1e0700001f07000020070000210700002207000023070000240700002507000026070000270700002807000029070000120700001307000014070000150700001607
+    | |     "name" = <"acio1">
+    | |     "device_type" = <"acio">
+    | |     "compatible" = <"acio,v2">
+    | |     "reg" = <0000f0890100000000001000000000000000ac890100000000400000000000000040ac890100000000400000000000000080ac890100000000400000000000000040e489010
+
+    | +-o dart-acio1@89A80000  <class AppleARMIODevice, id 0x1000003ac, registered, matched, active, busy 0 (480 ms), retain 32>
+    | | |   "name" = <"dart-acio1">
+    | | |   "compatible" = <"dart,t8110">
+    | | |   "interrupts" = <2d070000>
+    | | |   "device_type" = <"dart">
+    | | |   "reg" = <0000a8890100000000c000000000000000805700030000000040000000000000>
+
+    | | +-o mapper-acio1-tx-0@0  <class IODARTMapperNub, id 0x1000004e8, registered, matched, active, busy 0 (109 ms), retain 8>
+    | | |     "name" = <"mapper-acio1-tx-0">
+    | | |     "compatible" = <"iommu-mapper">
+    | | |     "device_type" = <"dart-mapper">
+    | | |     "reg" = <00000000>
+
+    | | +-o mapper-acio1-tx-1@1  <class IODARTMapperNub, id 0x1000004e9, registered, matched, active, busy 0 (59 ms), retain 8>
+    | | |     "name" = <"mapper-acio1-tx-1">
+    | | |     "compatible" = <"iommu-mapper">
+    | | |     "device_type" = <"dart-mapper">
+    | | |     "reg" = <01000000>
+
+    | | +-o mapper-acio1-tx-2@2  <class IODARTMapperNub, id 0x1000004ea, registered, matched, active, busy 0 (61 ms), retain 8>
+    | | |     "name" = <"mapper-acio1-tx-2">
+    | | |     "compatible" = <"iommu-mapper">
+    | | |     "device_type" = <"dart-mapper">
+    | | |     "reg" = <02000000>
+
+    | | +-o mapper-acio1-tx-3@3  <class IODARTMapperNub, id 0x1000004eb, registered, matched, active, busy 0 (10 ms), retain 8>
+    | | |     "name" = <"mapper-acio1-tx-3">
+    | | |     "compatible" = <"iommu-mapper">
+    | | |     "device_type" = <"dart-mapper">
+    | | |     "reg" = <03000000>
+
+    | | +-o mapper-acio1-tx-4@4  <class IODARTMapperNub, id 0x1000004ec, registered, matched, active, busy 0 (48 ms), retain 8>
+    | | |     "name" = <"mapper-acio1-tx-4">
+    | | |     "compatible" = <"iommu-mapper">
+    | | |     "device_type" = <"dart-mapper">
+    | | |     "reg" = <04000000>
+
+    | | +-o mapper-acio1-tx-5@5  <class IODARTMapperNub, id 0x1000004ed, registered, matched, active, busy 0 (29 ms), retain 8>
+    | | |     "name" = <"mapper-acio1-tx-5">
+    | | |     "compatible" = <"iommu-mapper">
+    | | |     "device_type" = <"dart-mapper">
+    | | |     "reg" = <05000000>
+
+    | | +-o mapper-acio1-tx-6@6  <class IODARTMapperNub, id 0x1000004ee, registered, matched, active, busy 0 (54 ms), retain 8>
+    | | |     "name" = <"mapper-acio1-tx-6">
+    | | |     "compatible" = <"iommu-mapper">
+    | | |     "device_type" = <"dart-mapper">
+    | | |     "reg" = <06000000>
+
+    | | +-o mapper-acio1-tx-7@7  <class IODARTMapperNub, id 0x1000004ef, registered, matched, active, busy 0 (128 ms), retain 8>
+    | | |     "name" = <"mapper-acio1-tx-7">
+    | | |     "compatible" = <"iommu-mapper">
+    | | |     "device_type" = <"dart-mapper">
+    | | |     "reg" = <07000000>
+
+    | | +-o mapper-acio1-tx-8@8  <class IODARTMapperNub, id 0x1000004fd, registered, matched, active, busy 0 (156 ms), retain 8>
+    | | |     "name" = <"mapper-acio1-tx-8">
+    | | |     "compatible" = <"iommu-mapper">
+    | | |     "device_type" = <"dart-mapper">
+    | | |     "reg" = <08000000>
+
+    | | +-o mapper-acio1-tx-9@9  <class IODARTMapperNub, id 0x1000004ff, registered, matched, active, busy 0 (74 ms), retain 8>
+    | | |     "name" = <"mapper-acio1-tx-9">
+    | | |     "compatible" = <"iommu-mapper">
+    | | |     "device_type" = <"dart-mapper">
+    | | |     "reg" = <09000000>
+
+    | | +-o mapper-acio1-tx-10@A  <class IODARTMapperNub, id 0x100000500, registered, matched, active, busy 0 (71 ms), retain 8>
+    | | |     "name" = <"mapper-acio1-tx-10">
+    | | |     "compatible" = <"iommu-mapper">
+    | | |     "device_type" = <"dart-mapper">
+    | | |     "reg" = <0a000000>
+
+    | | +-o mapper-acio1-tx-11@B  <class IODARTMapperNub, id 0x100000501, registered, matched, active, busy 0 (178 ms), retain 8>
+    | | |     "name" = <"mapper-acio1-tx-11">
+    | | |     "compatible" = <"iommu-mapper">
+    | | |     "device_type" = <"dart-mapper">
+    | | |     "reg" = <0b000000>
+
+    | | +-o mapper-acio1-rx-0@10  <class IODARTMapperNub, id 0x100000502, registered, matched, active, busy 0 (169 ms), retain 8>
+    | | |     "name" = <"mapper-acio1-rx-0">
+    | | |     "compatible" = <"iommu-mapper">
+    | | |     "device_type" = <"dart-mapper">
+    | | |     "reg" = <10000000>
+
+    | | +-o mapper-acio1-rx-1@11  <class IODARTMapperNub, id 0x100000503, registered, matched, active, busy 0 (133 ms), retain 8>
+    | | |     "name" = <"mapper-acio1-rx-1">
+    | | |     "compatible" = <"iommu-mapper">
+    | | |     "device_type" = <"dart-mapper">
+    | | |     "reg" = <11000000>
+
+    | | +-o mapper-acio1-rx-2@12  <class IODARTMapperNub, id 0x100000505, registered, matched, active, busy 0 (23 ms), retain 8>
+    | | |     "name" = <"mapper-acio1-rx-2">
+    | | |     "compatible" = <"iommu-mapper">
+    | | |     "device_type" = <"dart-mapper">
+    | | |     "reg" = <12000000>
+
+    | | +-o mapper-acio1-rx-3@13  <class IODARTMapperNub, id 0x10000050b, registered, matched, active, busy 0 (16 ms), retain 8>
+    | | |     "name" = <"mapper-acio1-rx-3">
+    | | |     "compatible" = <"iommu-mapper">
+    | | |     "device_type" = <"dart-mapper">
+    | | |     "reg" = <13000000>
+
+    | | +-o mapper-acio1-rx-4@14  <class IODARTMapperNub, id 0x10000050c, registered, matched, active, busy 0 (50 ms), retain 8>
+    | | |     "name" = <"mapper-acio1-rx-4">
+    | | |     "compatible" = <"iommu-mapper">
+    | | |     "device_type" = <"dart-mapper">
+    | | |     "reg" = <14000000>
+
+    | | +-o mapper-acio1-rx-5@15  <class IODARTMapperNub, id 0x10000050d, registered, matched, active, busy 0 (35 ms), retain 8>
+    | | |     "name" = <"mapper-acio1-rx-5">
+    | | |     "compatible" = <"iommu-mapper">
+    | | |     "device_type" = <"dart-mapper">
+    | | |     "reg" = <15000000>
+
+    | | +-o mapper-acio1-rx-6@16  <class IODARTMapperNub, id 0x10000050e, registered, matched, active, busy 0 (34 ms), retain 8>
+    | | |     "name" = <"mapper-acio1-rx-6">
+    | | |     "compatible" = <"iommu-mapper">
+    | | |     "device_type" = <"dart-mapper">
+    | | |     "reg" = <16000000>
+
+    | | +-o mapper-acio1-rx-7@17  <class IODARTMapperNub, id 0x100000516, registered, matched, active, busy 0 (78 ms), retain 8>
+    | | |     "name" = <"mapper-acio1-rx-7">
+    | | |     "compatible" = <"iommu-mapper">
+    | | |     "device_type" = <"dart-mapper">
+    | | |     "reg" = <17000000>
+
+    | | +-o mapper-acio1-rx-8@18  <class IODARTMapperNub, id 0x10000065a, registered, matched, active, busy 0 (42 ms), retain 8>
+    | | |     "name" = <"mapper-acio1-rx-8">
+    | | |     "compatible" = <"iommu-mapper">
+    | | |     "device_type" = <"dart-mapper">
+    | | |     "reg" = <18000000>
+
+    | | +-o mapper-acio1-rx-9@19  <class IODARTMapperNub, id 0x10000065d, registered, matched, active, busy 0 (7 ms), retain 8>
+    | | |     "name" = <"mapper-acio1-rx-9">
+    | | |     "compatible" = <"iommu-mapper">
+    | | |     "device_type" = <"dart-mapper">
+    | | |     "reg" = <19000000>
+
+    | | +-o mapper-acio1-rx-10@1A  <class IODARTMapperNub, id 0x10000066c, registered, matched, active, busy 0 (12 ms), retain 8>
+    | | |     "name" = <"mapper-acio1-rx-10">
+    | | |     "compatible" = <"iommu-mapper">
+    | | |     "device_type" = <"dart-mapper">
+    | | |     "reg" = <1a000000>
+
+    | | +-o mapper-acio1-rx-11@1B  <class IODARTMapperNub, id 0x100000672, registered, matched, active, busy 0 (9 ms), retain 8>
+    | |       "name" = <"mapper-acio1-rx-11">
+    | |       "compatible" = <"iommu-mapper">
+    | |       "device_type" = <"dart-mapper">
+    | |       "reg" = <1b000000>
+
+    | +-o acio-cpu1@89108000  <class AppleARMIODevice, id 0x1000003ad, registered, matched, active, busy 0 (317 ms), retain 9>
+    | | |   "compatible" = <"iop,mxwrap-acio">
+    | | |   "interrupts" = <b1030000b0030000b3030000b2030000>
+    | | |   "reg" = <0080108901000000004000000000000000001089010000000040000000000000>
+    | | |   "device_type" = <"acio-cpu">
+    | | |   "name" = <"acio-cpu1">
+
+    | | +-o iop-acio1-nub  <class AppleA7IOPNub, id 0x1000004e2, registered, matched, active, busy 0 (70 ms), retain 7>
+    | |       "compatible" = <"iop-nub,rtbuddy-v2">
+    | |       "name" = <"iop-acio1-nub">
+
+    | +-o apciec2@70000000  <class AppleARMIODevice, id 0x1000003ae, registered, matched, active, busy 0 (582 ms), retain 10>
+    | | |   "interrupts" = <8506000088060000890600008a0600008b0600008c060000>
+    | | |   "ranges" = <0000004300000000100000000000000010000000000000000200000000000002000010000000000000001000120000000000f03f00000000000000420000004000000000
+    | | |   "name" = <"apciec2">
+    | | |   "device_type" = <"pci-c">
+    | | |   "compatible" = <"apciec,t6040">
+    | | |   "reg" = <000000701c000000000000100000000000400394010000000040000000000000000002940100000000800000000000000080039401000000004000000000000000000694010
+
+    | | +-o pcic2-bridge@00000000  <class IOService, id 0x1000001c4, !registered, !matched, active, busy 0, retain 5>
+    | | |     "name" = <"pcic2-bridge">
+    | | |     "compatible" = <"pciec-bridge">
+
+    | | +-o pcic2-bridge@0  <class IOPCIDevice, id 0x100000a19, registered, matched, active, busy 0 (13 ms), retain 12>
+    | |       "reg" = <0000000000000000000000000000000000000000>
+    | |       "ranges" = <0000008200001000000000000000008200001000000000000000f03f00000000000000c20000004000000000000000c200000040000000000000004000000000000000
+    | |       "name" = <"pcic2-bridge">
+    | |       "compatible" = <"pciec-bridge">
+
+    | +-o dart-apciec2@94000000  <class AppleARMIODevice, id 0x1000003af, registered, matched, active, busy 0 (365 ms), retain 9>
+    | | |   "reg" = <0000009401000000000002000000000000805700030000000040000000000000>
+    | | |   "name" = <"dart-apciec2">
+    | | |   "compatible" = <"dart,t8110">
+    | | |   "interrupts" = <86060000>
+    | | |   "device_type" = <"dart">
+
+    | | +-o mapper-apciec2-piodma@FE  <class IODARTMapperNub, id 0x100000574, registered, matched, active, busy 0 (56 ms), retain 8>
+    | |       "device_type" = <"dart-mapper">
+    | |       "reg" = <fe000000>
+    | |       "name" = <"mapper-apciec2-piodma">
+    | |       "compatible" = <"iommu-mapper">
+
+    | +-o apciec2-piodma@94068000  <class AppleARMIODevice, id 0x1000003b1, registered, matched, active, busy 0 (396 ms), retain 8>
+    | |     "name" = <"apciec2-piodma">
+    | |     "compatible" = <"pciec-apiodma,t6020">
+    | |     "interrupts" = <87060000>
+    | |     "device_type" = <"apciec2-piodma">
+    | |     "reg" = <0080069401000000004000000000000000c006940100000000400000000000000000079401000000004000000000000000c00394010000000040000000000000>
+
+    | +-o acio2@91F00000  <class AppleARMIODevice, id 0x1000003b2, registered, matched, active, busy 0 (553 ms), retain 9>
+    | |     "interrupts" = <4e0700004f07000050070000510700005207000053070000540700005507000056070000570700005807000059070000420700004307000044070000450700004607
+    | |     "name" = <"acio2">
+    | |     "device_type" = <"acio">
+    | |     "compatible" = <"acio,v2">
+    | |     "reg" = <0000f0910100000000001000000000000000ac910100000000400000000000000040ac910100000000400000000000000080ac910100000000400000000000000040e491010
+
+    | +-o dart-acio2@91A80000  <class AppleARMIODevice, id 0x1000003b3, registered, matched, active, busy 0 (484 ms), retain 32>
+    | | |   "name" = <"dart-acio2">
+    | | |   "compatible" = <"dart,t8110">
+    | | |   "interrupts" = <5d070000>
+    | | |   "device_type" = <"dart">
+    | | |   "reg" = <0000a8910100000000c000000000000000805700030000000040000000000000>
+
+    | | +-o mapper-acio2-tx-0@0  <class IODARTMapperNub, id 0x1000004f7, registered, matched, active, busy 0 (161 ms), retain 8>
+    | | |     "name" = <"mapper-acio2-tx-0">
+    | | |     "compatible" = <"iommu-mapper">
+    | | |     "device_type" = <"dart-mapper">
+    | | |     "reg" = <00000000>
+
+    | | +-o mapper-acio2-tx-1@1  <class IODARTMapperNub, id 0x1000004f8, registered, matched, active, busy 0 (52 ms), retain 8>
+    | | |     "name" = <"mapper-acio2-tx-1">
+    | | |     "compatible" = <"iommu-mapper">
+    | | |     "device_type" = <"dart-mapper">
+    | | |     "reg" = <01000000>
+
+    | | +-o mapper-acio2-tx-2@2  <class IODARTMapperNub, id 0x1000004f9, registered, matched, active, busy 0 (1 ms), retain 8>
+    | | |     "name" = <"mapper-acio2-tx-2">
+    | | |     "compatible" = <"iommu-mapper">
+    | | |     "device_type" = <"dart-mapper">
+    | | |     "reg" = <02000000>
+
+    | | +-o mapper-acio2-tx-3@3  <class IODARTMapperNub, id 0x1000004fa, registered, matched, active, busy 0 (43 ms), retain 8>
+    | | |     "name" = <"mapper-acio2-tx-3">
+    | | |     "compatible" = <"iommu-mapper">
+    | | |     "device_type" = <"dart-mapper">
+    | | |     "reg" = <03000000>
+
+    | | +-o mapper-acio2-tx-4@4  <class IODARTMapperNub, id 0x10000051c, registered, matched, active, busy 0 (76 ms), retain 8>
+    | | |     "name" = <"mapper-acio2-tx-4">
+    | | |     "compatible" = <"iommu-mapper">
+    | | |     "device_type" = <"dart-mapper">
+    | | |     "reg" = <04000000>
+
+    | | +-o mapper-acio2-tx-5@5  <class IODARTMapperNub, id 0x100000538, registered, matched, active, busy 0 (76 ms), retain 8>
+    | | |     "name" = <"mapper-acio2-tx-5">
+    | | |     "compatible" = <"iommu-mapper">
+    | | |     "device_type" = <"dart-mapper">
+    | | |     "reg" = <05000000>
+
+    | | +-o mapper-acio2-tx-6@6  <class IODARTMapperNub, id 0x10000053a, registered, matched, active, busy 0 (70 ms), retain 8>
+    | | |     "name" = <"mapper-acio2-tx-6">
+    | | |     "compatible" = <"iommu-mapper">
+    | | |     "device_type" = <"dart-mapper">
+    | | |     "reg" = <06000000>
+
+    | | +-o mapper-acio2-tx-7@7  <class IODARTMapperNub, id 0x100000546, registered, matched, active, busy 0 (15 ms), retain 8>
+    | | |     "name" = <"mapper-acio2-tx-7">
+    | | |     "compatible" = <"iommu-mapper">
+    | | |     "device_type" = <"dart-mapper">
+    | | |     "reg" = <07000000>
+
+    | | +-o mapper-acio2-tx-8@8  <class IODARTMapperNub, id 0x100000548, registered, matched, active, busy 0 (68 ms), retain 8>
+    | | |     "name" = <"mapper-acio2-tx-8">
+    | | |     "compatible" = <"iommu-mapper">
+    | | |     "device_type" = <"dart-mapper">
+    | | |     "reg" = <08000000>
+
+    | | +-o mapper-acio2-tx-9@9  <class IODARTMapperNub, id 0x100000551, registered, matched, active, busy 0 (139 ms), retain 8>
+    | | |     "name" = <"mapper-acio2-tx-9">
+    | | |     "compatible" = <"iommu-mapper">
+    | | |     "device_type" = <"dart-mapper">
+    | | |     "reg" = <09000000>
+
+    | | +-o mapper-acio2-tx-10@A  <class IODARTMapperNub, id 0x10000057f, registered, matched, active, busy 0 (20 ms), retain 8>
+    | | |     "name" = <"mapper-acio2-tx-10">
+    | | |     "compatible" = <"iommu-mapper">
+    | | |     "device_type" = <"dart-mapper">
+    | | |     "reg" = <0a000000>
+
+    | | +-o mapper-acio2-tx-11@B  <class IODARTMapperNub, id 0x100000580, registered, matched, active, busy 0 (22 ms), retain 8>
+    | | |     "name" = <"mapper-acio2-tx-11">
+    | | |     "compatible" = <"iommu-mapper">
+    | | |     "device_type" = <"dart-mapper">
+    | | |     "reg" = <0b000000>
+
+    | | +-o mapper-acio2-rx-0@10  <class IODARTMapperNub, id 0x100000582, registered, matched, active, busy 0 (59 ms), retain 8>
+    | | |     "name" = <"mapper-acio2-rx-0">
+    | | |     "compatible" = <"iommu-mapper">
+    | | |     "device_type" = <"dart-mapper">
+    | | |     "reg" = <10000000>
+
+    | | +-o mapper-acio2-rx-1@11  <class IODARTMapperNub, id 0x100000584, registered, matched, active, busy 0 (22 ms), retain 8>
+    | | |     "name" = <"mapper-acio2-rx-1">
+    | | |     "compatible" = <"iommu-mapper">
+    | | |     "device_type" = <"dart-mapper">
+    | | |     "reg" = <11000000>
+
+    | | +-o mapper-acio2-rx-2@12  <class IODARTMapperNub, id 0x100000593, registered, matched, active, busy 0 (146 ms), retain 8>
+    | | |     "name" = <"mapper-acio2-rx-2">
+    | | |     "compatible" = <"iommu-mapper">
+    | | |     "device_type" = <"dart-mapper">
+    | | |     "reg" = <12000000>
+
+    | | +-o mapper-acio2-rx-3@13  <class IODARTMapperNub, id 0x1000005b1, registered, matched, active, busy 0 (85 ms), retain 8>
+    | | |     "name" = <"mapper-acio2-rx-3">
+    | | |     "compatible" = <"iommu-mapper">
+    | | |     "device_type" = <"dart-mapper">
+    | | |     "reg" = <13000000>
+
+    | | +-o mapper-acio2-rx-4@14  <class IODARTMapperNub, id 0x10000070c, registered, matched, active, busy 0 (52 ms), retain 8>
+    | | |     "name" = <"mapper-acio2-rx-4">
+    | | |     "compatible" = <"iommu-mapper">
+    | | |     "device_type" = <"dart-mapper">
+    | | |     "reg" = <14000000>
+
+    | | +-o mapper-acio2-rx-5@15  <class IODARTMapperNub, id 0x10000070d, registered, matched, active, busy 0 (28 ms), retain 8>
+    | | |     "name" = <"mapper-acio2-rx-5">
+    | | |     "compatible" = <"iommu-mapper">
+    | | |     "device_type" = <"dart-mapper">
+    | | |     "reg" = <15000000>
+
+    | | +-o mapper-acio2-rx-6@16  <class IODARTMapperNub, id 0x10000077c, registered, matched, active, busy 0 (19 ms), retain 8>
+    | | |     "name" = <"mapper-acio2-rx-6">
+    | | |     "compatible" = <"iommu-mapper">
+    | | |     "device_type" = <"dart-mapper">
+    | | |     "reg" = <16000000>
+
+    | | +-o mapper-acio2-rx-7@17  <class IODARTMapperNub, id 0x10000078b, registered, matched, active, busy 0 (3 ms), retain 8>
+    | | |     "name" = <"mapper-acio2-rx-7">
+    | | |     "compatible" = <"iommu-mapper">
+    | | |     "device_type" = <"dart-mapper">
+    | | |     "reg" = <17000000>
+
+    | | +-o mapper-acio2-rx-8@18  <class IODARTMapperNub, id 0x10000078d, registered, matched, active, busy 0 (3 ms), retain 8>
+    | | |     "name" = <"mapper-acio2-rx-8">
+    | | |     "compatible" = <"iommu-mapper">
+    | | |     "device_type" = <"dart-mapper">
+    | | |     "reg" = <18000000>
+
+    | | +-o mapper-acio2-rx-9@19  <class IODARTMapperNub, id 0x10000078e, registered, matched, active, busy 0 (67 ms), retain 8>
+    | | |     "name" = <"mapper-acio2-rx-9">
+    | | |     "compatible" = <"iommu-mapper">
+    | | |     "device_type" = <"dart-mapper">
+    | | |     "reg" = <19000000>
+
+    | | +-o mapper-acio2-rx-10@1A  <class IODARTMapperNub, id 0x100000798, registered, matched, active, busy 0 (5 ms), retain 8>
+    | | |     "name" = <"mapper-acio2-rx-10">
+    | | |     "compatible" = <"iommu-mapper">
+    | | |     "device_type" = <"dart-mapper">
+    | | |     "reg" = <1a000000>
+
+    | | +-o mapper-acio2-rx-11@1B  <class IODARTMapperNub, id 0x10000079a, registered, matched, active, busy 0 (11 ms), retain 8>
+    | |       "name" = <"mapper-acio2-rx-11">
+    | |       "compatible" = <"iommu-mapper">
+    | |       "device_type" = <"dart-mapper">
+    | |       "reg" = <1b000000>
+
+    | +-o acio-cpu2@91108000  <class AppleARMIODevice, id 0x1000003b4, registered, matched, active, busy 0 (435 ms), retain 9>
+    | | |   "compatible" = <"iop,mxwrap-acio">
+    | | |   "interrupts" = <bb030000ba030000bd030000bc030000>
+    | | |   "reg" = <0080109101000000004000000000000000001091010000000040000000000000>
+    | | |   "device_type" = <"acio-cpu">
+    | | |   "name" = <"acio-cpu2">
+
+    | | +-o iop-acio2-nub  <class AppleA7IOPNub, id 0x10000056b, registered, matched, active, busy 0 (128 ms), retain 7>
+    | |       "compatible" = <"iop-nub,rtbuddy-v2">
+    | |       "name" = <"iop-acio2-nub">
+
+    | +-o wlan  <class AppleARMIODevice, id 0x1000003b5, registered, matched, active, busy 0 (1036 ms), retain 9>
+    | |     "interrupts" = <2700000002000000>
+    | |     "device_type" = <"wlan">
+    | |     "name" = <"wlan">
+
+    | +-o bluetooth  <class AppleARMIODevice, id 0x1000003b6, registered, matched, active, busy 0 (3084 ms), retain 8>
+    | |     "name" = <"bluetooth">
+    | |     "compatible" = <"bluetooth,n88">
+    | |     "interrupts" = <2800000002000002>
+    | |     "device_type" = <"bluetooth">
+
+    | +-o display-crossbar0  <class AppleARMIODevice, id 0x1000003b7, registered, matched, active, busy 0 (400 ms), retain 8>
+    | |     "compatible" = <"display-crossbar,t603x">
+    | |     "device_type" = <"AAPL,display-crossbar">
+    | |     "name" = <"display-crossbar0">
+
+    | +-o atc0-dpxbar@8324C000  <class AppleARMIODevice, id 0x1000003b8, registered, matched, active, busy 0 (265 ms), retain 8>
+    | |     "device_type" = <"AAPL,atc-dpxbar">
+    | |     "reg" = <00c02483010000000040000000000000>
+    | |     "name" = <"atc0-dpxbar">
+    | |     "compatible" = <"atc-dpxbar,t604x">
+
+    | +-o atc0-dpphy  <class AppleARMIODevice, id 0x1000003b9, registered, matched, active, busy 0 (548 ms), retain 8>
+    | |     "compatible" = <"atc-dpphy,t602x">
+    | |     "device_type" = <"AAPL,atc-dpphy">
+    | |     "name" = <"atc0-dpphy">
+
+    | +-o atc0-dpin0@81E50000  <class AppleARMIODevice, id 0x1000003ba, registered, matched, active, busy 0 (550 ms), retain 8>
+    | |     "name" = <"atc0-dpin0">
+    | |     "compatible" = <"atc-dpin,t602x">
+    | |     "interrupts" = <fa060000>
+    | |     "device_type" = <"AAPL,atc-dpin">
+    | |     "reg" = <0000e581010000000040000000000000>
+
+    | +-o atc0-dpin1@81E58000  <class AppleARMIODevice, id 0x1000003bb, registered, matched, active, busy 0 (516 ms), retain 8>
+    | |     "name" = <"atc0-dpin1">
+    | |     "compatible" = <"atc-dpin,t602x">
+    | |     "interrupts" = <fb060000>
+    | |     "device_type" = <"AAPL,atc-dpin">
+    | |     "reg" = <0080e581010000000040000000000000>
+
+    | +-o atc1-dpxbar@8B24C000  <class AppleARMIODevice, id 0x1000003bc, registered, matched, active, busy 0 (41 ms), retain 8>
+    | |     "device_type" = <"AAPL,atc-dpxbar">
+    | |     "reg" = <00c0248b010000000040000000000000>
+    | |     "name" = <"atc1-dpxbar">
+    | |     "compatible" = <"atc-dpxbar,t604x">
+
+    | +-o atc1-dpphy  <class AppleARMIODevice, id 0x1000003bd, registered, matched, active, busy 0 (487 ms), retain 8>
+    | |     "compatible" = <"atc-dpphy,t602x">
+    | |     "device_type" = <"AAPL,atc-dpphy">
+    | |     "name" = <"atc1-dpphy">
+
+    | +-o atc1-dpin0@89E50000  <class AppleARMIODevice, id 0x1000003be, registered, matched, active, busy 0 (560 ms), retain 8>
+    | |     "name" = <"atc1-dpin0">
+    | |     "compatible" = <"atc-dpin,t602x">
+    | |     "interrupts" = <2a070000>
+    | |     "device_type" = <"AAPL,atc-dpin">
+    | |     "reg" = <0000e589010000000040000000000000>
+
+    | +-o atc1-dpin1@89E58000  <class AppleARMIODevice, id 0x1000003bf, registered, matched, active, busy 0 (560 ms), retain 8>
+    | |     "name" = <"atc1-dpin1">
+    | |     "compatible" = <"atc-dpin,t602x">
+    | |     "interrupts" = <2b070000>
+    | |     "device_type" = <"AAPL,atc-dpin">
+    | |     "reg" = <0080e589010000000040000000000000>
+
+    | +-o atc2-dpxbar@9324C000  <class AppleARMIODevice, id 0x1000003c0, registered, matched, active, busy 0 (42 ms), retain 8>
+    | |     "device_type" = <"AAPL,atc-dpxbar">
+    | |     "reg" = <00c02493010000000040000000000000>
+    | |     "name" = <"atc2-dpxbar">
+    | |     "compatible" = <"atc-dpxbar,t604x">
+
+    | +-o atc2-dpphy  <class AppleARMIODevice, id 0x1000003c1, registered, matched, active, busy 0 (498 ms), retain 8>
+    | |     "compatible" = <"atc-dpphy,t602x">
+    | |     "device_type" = <"AAPL,atc-dpphy">
+    | |     "name" = <"atc2-dpphy">
+
+    | +-o atc2-dpin0@91E50000  <class AppleARMIODevice, id 0x1000003c2, registered, matched, active, busy 0 (514 ms), retain 8>
+    | |     "name" = <"atc2-dpin0">
+    | |     "compatible" = <"atc-dpin,t602x">
+    | |     "interrupts" = <5a070000>
+    | |     "device_type" = <"AAPL,atc-dpin">
+    | |     "reg" = <0000e591010000000040000000000000>
+
+    | +-o atc2-dpin1@91E58000  <class AppleARMIODevice, id 0x1000003c3, registered, matched, active, busy 0 (515 ms), retain 8>
+    | |     "name" = <"atc2-dpin1">
+    | |     "compatible" = <"atc-dpin,t602x">
+    | |     "interrupts" = <5b070000>
+    | |     "device_type" = <"AAPL,atc-dpin">
+    | |     "reg" = <0080e591010000000040000000000000>
+
+    | +-o atc3-dpxbar@9B24C000  <class AppleARMIODevice, id 0x1000003c4, registered, matched, active, busy 0 (148 ms), retain 8>
+    | |     "device_type" = <"AAPL,atc-dpxbar">
+    | |     "reg" = <00c0249b010000000040000000000000>
+    | |     "name" = <"atc3-dpxbar">
+    | |     "compatible" = <"atc-dpxbar,t604x">
+
+    | +-o atc3-dpphy  <class AppleARMIODevice, id 0x1000003c5, registered, matched, active, busy 0 (663 ms), retain 8>
+    | |     "compatible" = <"atc-dpphy,t602x">
+    | |     "device_type" = <"AAPL,atc-dpphy">
+    | |     "name" = <"atc3-dpphy">
+
+    | +-o mcc@2820000  <class AppleARMIODevice, id 0x1000003c6, registered, matched, active, busy 0 (165 ms), retain 8>
+    | |     "name" = <"mcc">
+    | |     "compatible" = <"mcc,t6041">
+    | |     "device_type" = <"mcc">
+    | |     "reg" = <0000820203000000004000000000000000004d00030000009c140000000000000000506d0000000000800000000000000000506e0000000000800000000000000000506f000
+
+    | +-o aic@2400000  <class AppleARMIODevice, id 0x1000003c7, registered, matched, active, busy 0 (46 ms), retain 12>
+    | |     "name" = <"aic">
+    | |     "device_type" = <"interrupt-controller">
+    | |     "compatible" = <"aic,3">
+    | |     "reg" = <000040020300000000c01c0000000000>
+
+    | +-o aic-timebase@2580000  <class AppleARMIODevice, id 0x1000003c8, registered, matched, active, busy 0 (137 ms), retain 7>
+    | |     "reg" = <00005802030000000010000000000000>
+    | |     "name" = <"aic-timebase">
+    | |     "device_type" = <"timer">
+
+    | +-o wdt@836C000  <class AppleARMIODevice, id 0x1000003c9, registered, matched, active, busy 0 (431 ms), retain 8>
+    | |     "name" = <"wdt">
+    | |     "compatible" = <"wdt,t8101","wdt,s5l8960x">
+    | |     "interrupts" = <3b03000000000000>
+    | |     "device_type" = <"wdt">
+    | |     "reg" = <00c0360803000000004000000000000060823308030000000400000000000000080033080300000004000000000000002c00330803000000040000000000000020003308030
+
+    | +-o error-handler@4E00000  <class AppleARMIODevice, id 0x1000003ca, registered, matched, active, busy 0 (149 ms), retain 8>
+    | |     "interrupts" = <a3020000ac020000a2020000a9020000a7020000a5020000a6020000aa020000a80200009b010000e7010000ea010000ed010000f0010000f3010000f6010000f901
+    | |     "name" = <"error-handler">
+    | |     "device_type" = <"error-handler">
+    | |     "compatible" = <"error-handler,t6041">
+    | |     "reg" = <0000e0040200000000000400000000000000a00402000000008000000000000000000000030000000000080000000000000080020300000000001e000000000000403708030
+
+    | +-o dwi@29B0000  <class AppleARMIODevice, id 0x1000003cb, registered, matched, active, busy 0 (411 ms), retain 8>
+    | |     "compatible" = <"dwi,t8101","dwi,s8000">
+    | |     "interrupts" = <11010000>
+    | |     "reg" = <00009b02030000000040000000000000>
+    | |     "device_type" = <"dwi">
+    | |     "name" = <"dwi">
+
+    | +-o aes@2900C000  <class AppleARMIODevice, id 0x1000003cc, registered, matched, active, busy 0 (655 ms), retain 8>
+    | |     "name" = <"aes">
+    | |     "compatible" = <"aes,s8000">
+    | |     "interrupts" = <26060000>
+    | |     "device_type" = <"aes">
+    | |     "reg" = <00c000290200000000400000000000000000340803000000008000000000000000000908030000000040000000000000>
+
+    | +-o gpio0@1C000000  <class AppleARMIODevice, id 0x1000003cd, registered, matched, active, busy 0 (175 ms), retain 8>
+    | |     "compatible" = <"gpio,t8101">
+    | |     "interrupts" = <de010000df010000e0010000e1010000e2010000e3010000e4010000>
+    | |     "reg" = <0000001c030000000040000000000000>
+    | |     "device_type" = <"interrupt-controller">
+    | |     "name" = <"gpio0">
+
+    | +-o aop-gpio0@10824000  <class AppleARMIODevice, id 0x1000003ce, registered, matched, active, busy 0 (346 ms), retain 8>
+    | |     "name" = <"aop-gpio0">
+    | |     "compatible" = <"gpio,t8101">
+    | |     "interrupts" = <bc020000bd020000be020000bf020000c0020000c1020000c2020000>
+    | |     "device_type" = <"interrupt-controller">
+    | |     "reg" = <00408210030000000040000000000000>
+
+    | +-o nub-gpio0@81E4000  <class AppleARMIODevice, id 0x1000003cf, registered, matched, active, busy 0 (306 ms), retain 8>
+    | |     "compatible" = <"gpio,t8101">
+    | |     "interrupts" = <33030000340300003503000036030000370300003803000039030000>
+    | |     "reg" = <00401e08030000000040000000000000>
+    | |     "device_type" = <"interrupt-controller">
+    | |     "name" = <"nub-gpio0">
+
+    | +-o smc-gpio0@C824000  <class AppleARMIODevice, id 0x1000003d0, registered, matched, active, busy 0 (152 ms), retain 8>
+    | |     "name" = <"smc-gpio0">
+    | |     "compatible" = <"gpio,t8101">
+    | |     "interrupts" = <d9030000da030000db030000dc030000dd030000de030000df030000>
+    | |     "device_type" = <"interrupt-controller">
+    | |     "reg" = <0040820c030000000040000000000000>
+
+    | +-o aop@10600000  <class AppleARMIODevice, id 0x1000003d1, registered, matched, active, busy 0 (502 ms), retain 9>
+    | | |   "name" = <"aop">
+    | | |   "compatible" = <"iop,ascwrap-v6">
+    | | |   "interrupts" = <c7020000c6020000c9020000c8020000cb020000ca020000cd020000cc020000>
+    | | |   "device_type" = <"aop">
+    | | |   "reg" = <00006010030000000080080000000000000005100300000000400000000000000000c0100300000000002f000000000000803208030000002400000000000000>
+
+    | | +-o iop-aop-nub  <class AppleA7IOPNub, id 0x1000004cf, registered, matched, active, busy 0 (273 ms), retain 13>
+    | |   |   "compatible" = <"iop-nub,rtbuddy-v2">
+    | |   |   "name" = <"iop-aop-nub">
+
+    | |   +-o accel  <class AppleSPUHIDInterface, id 0x100000c6a, registered, matched, active, busy 0 (37 ms), retain 10>
+    | |   |     "device_type" = <"accel">
+    | |   |     "name" = <"accel">
+
+    | |   +-o gyro  <class AppleSPUHIDInterface, id 0x100000c6d, registered, matched, active, busy 0 (37 ms), retain 10>
+    | |   |     "device_type" = <"gyro">
+    | |   |     "name" = <"gyro">
+
+    | |   +-o als  <class AppleSPUHIDInterface, id 0x100000c74, registered, matched, active, busy 0 (40 ms), retain 10>
+    | |   |     "device_type" = <"als">
+    | |   |     "name" = <"als">
+
+    | |   +-o aop-voicetrigger  <class AppleSPUAppInterface, id 0x100000c79, registered, matched, active, busy 0 (1 ms), retain 11>
+    | |   |     "compatible" = <"iop-audio,aop-service">
+    | |   |     "device_type" = <"aop-voicetrigger">
+    | |   |     "name" = <"aop-voicetrigger">
+
+    | |   +-o aop-audio  <class AppleSPUAppInterface, id 0x100000c7e, registered, matched, active, busy 0 (1 ms), retain 11>
+    | |         "compatible" = <"iop-audio,aop-service">
+    | |         "device_type" = <"aop-audio">
+    | |         "name" = <"aop-audio">
+
+    | +-o dart-aop@10F00000  <class AppleARMIODevice, id 0x1000003d2, registered, matched, active, busy 0 (173 ms), retain 13>
+    | | |   "name" = <"dart-aop">
+    | | |   "compatible" = <"dart,t8110">
+    | | |   "interrupts" = <de020000>
+    | | |   "device_type" = <"dart">
+    | | |   "reg" = <0000f0100300000000c00000000000000000f11003000000004000000000000000c0af08030000000040000000000000>
+
+    | | +-o mapper-aop@0  <class IODARTMapperNub, id 0x10000044b, registered, matched, active, busy 0 (24 ms), retain 8>
+    | | |     "device_type" = <"dart-mapper">
+    | | |     "reg" = <00000000>
+    | | |     "name" = <"mapper-aop">
+    | | |     "compatible" = <"iommu-mapper">
+
+    | | +-o mapper-admac-base-ns@8  <class IODARTMapperNub, id 0x10000044c, registered, matched, active, busy 0 (17 ms), retain 8>
+    | | |     "compatible" = <"iommu-mapper">
+    | | |     "reg" = <08000000>
+    | | |     "name" = <"mapper-admac-base-ns">
+    | | |     "device_type" = <"dart-mapper">
+
+    | | +-o mapper-admac-base-s@9  <class IODARTMapperNub, id 0x10000044d, registered, matched, active, busy 0 (1 ms), retain 8>
+    | | |     "device_type" = <"dart-mapper">
+    | | |     "reg" = <09000000>
+    | | |     "name" = <"mapper-admac-base-s">
+    | | |     "compatible" = <"iommu-mapper">
+
+    | | +-o mapper-admac-leap-ns@A  <class IODARTMapperNub, id 0x10000044e, registered, matched, active, busy 0 (5 ms), retain 8>
+    | | |     "compatible" = <"iommu-mapper">
+    | | |     "reg" = <0a000000>
+    | | |     "name" = <"mapper-admac-leap-ns">
+    | | |     "device_type" = <"dart-mapper">
+
+    | | +-o mapper-admac-leap-s@B  <class IODARTMapperNub, id 0x100000452, registered, matched, active, busy 0 (0 ms), retain 8>
+    | |       "device_type" = <"dart-mapper">
+    | |       "reg" = <0b000000>
+    | |       "name" = <"mapper-admac-leap-s">
+    | |       "compatible" = <"iommu-mapper">
+
+    | +-o pmgr@2800000  <class AppleARMIODevice, id 0x1000003d3, registered, matched, active, busy 0 (831 ms), retain 12>
+    | | |   "reg" = <000080020300000000001e000000000000003008030000000000080000000000000028020300000000001000000000000000000003000000000008000000000000002008030
+    | | |   "compatible" = <"pmgr1,t6041">
+    | | |   "name" = <"pmgr">
+    | | |   "interrupts" = <3201000033010000d301000035010000>
+    | | |   "device_type" = <"pmgr">
+
+    | | +-o soc-tuner  <class ApplePMGRNub, id 0x1000004f2, registered, matched, active, busy 0 (50 ms), retain 8>
+    | | |     "compatible" = <"soc-tuner,t6041">
+    | | |     "device_type" = <"soc-tuner">
+    | | |     "name" = <"soc-tuner">
+
+    | | +-o clpc  <class ApplePMGRNub, id 0x1000004f3, registered, matched, active, busy 0 (554 ms), retain 8>
+    | | |     "name" = <"clpc">
+    | | |     "compatible" = <"clpc,t6041">
+    | | |     "interrupts" = <ae01000000000000ac0100005254307052543170725430707254317052543073>
+    | | |     "device_type" = <"clpc">
+
+    | | +-o ppm  <class ApplePMGRNub, id 0x1000004f4, registered, matched, active, busy 0 (83 ms), retain 8>
+    | |       "name" = <"ppm">
+    | |       "compatible" = <"ppm,passthrough">
+    | |       "interrupts" = <af01000000000000>
+    | |       "device_type" = <"ppm">
+
+    | +-o event-log-handler@2838000  <class AppleARMIODevice, id 0x1000003d4, registered, matched, active, busy 0 (233 ms), retain 8>
+    | |     "compatible" = <"event-log-handler,t8101">
+    | |     "reg" = <008083020300000000400000000000000000840203000000000001000000000000008e020300000000400000000000000000850203000000004000000000000000008802030
+    | |     "interrupts" = <190000001a0000001b000000250000008301000091010000d7010000da010000db010000dc010000600100005a0100005b010000730300001104000019040000e505
+    | |     "device_type" = <"event-log-handler">
+    | |     "name" = <"event-log-handler">
+
+    | +-o sio@29E00000  <class AppleARMIODevice, id 0x1000003d5, registered, matched, active, busy 0 (447 ms), retain 9>
+    | | |   "name" = <"sio">
+    | | |   "compatible" = <"iop,ascwrap-v6">
+    | | |   "interrupts" = <38060000370600003a06000039060000>
+    | | |   "device_type" = <"sio">
+    | | |   "reg" = <0000e02902000000008008000000000000008529020000000040000000000000>
+
+    | | +-o iop-sio-nub  <class AppleA7IOPNub, id 0x1000005db, registered, matched, active, busy 0 (126 ms), retain 8>
+    | |   |   "compatible" = <"iop-nub,rtbuddy-v2">
+    | |   |   "name" = <"iop-sio-nub">
+
+    | |   +-o sio-dma  <class AppleSmartIODMANub, id 0x1000006e2, registered, matched, active, busy 0 (65 ms), retain 8>
+    | |         "device_type" = <"sio-dma">
+    | |         "name" = <"sio-dma">
+    | |         "compatible" = <"sio-dma-controller">
+
+    | +-o dart-sio@29060000  <class AppleARMIODevice, id 0x1000003d6, registered, matched, active, busy 0 (352 ms), retain 10>
+    | | |   "name" = <"dart-sio">
+    | | |   "compatible" = <"dart,t8110">
+    | | |   "interrupts" = <33060000>
+    | | |   "device_type" = <"dart">
+    | | |   "reg" = <0000062902000000000002000000000000805700030000000040000000000000>
+
+    | | +-o mapper-sio@0  <class IODARTMapperNub, id 0x10000047b, registered, matched, active, busy 0 (66 ms), retain 8>
+    | | |     "compatible" = <"iommu-mapper">
+    | | |     "reg" = <00000000>
+    | | |     "name" = <"mapper-sio">
+    | | |     "device_type" = <"dart-mapper">
+
+    | | +-o mapper-aes@1  <class IODARTMapperNub, id 0x10000047c, registered, matched, active, busy 0 (186 ms), retain 8>
+    | |       "compatible" = <"iommu-mapper">
+    | |       "reg" = <01000000>
+    | |       "name" = <"mapper-aes">
+    | |       "device_type" = <"dart-mapper">
+
+    | +-o pmp@E00000  <class AppleARMIODevice, id 0x1000003d7, registered, matched, active, busy 0 (389 ms), retain 9>
+    | | |   "name" = <"pmp">
+    | | |   "compatible" = <"iop,ascwrap-v6">
+    | | |   "interrupts" = <9f0100009e010000a1010000a0010000>
+    | | |   "device_type" = <"pmp">
+    | | |   "reg" = <0000e00003000000008008000000000000008500030000000040000000000000000070000300000000000e000000000000003d00030000000020000000000000>
+
+    | | +-o iop-pmp-nub  <class AppleA7IOPNub, id 0x100000594, registered, matched, active, busy 0 (85 ms), retain 7>
+    | |       "compatible" = <"iop-nub,rtbuddy-v2">
+    | |       "name" = <"iop-pmp-nub">
+
+    | +-o dart-pmp@300000  <class AppleARMIODevice, id 0x1000003d8, registered, matched, active, busy 0 (304 ms), retain 10>
+    | | |   "interrupts" = <85010000>
+    | | |   "name" = <"dart-pmp">
+    | | |   "device_type" = <"dart">
+    | | |   "compatible" = <"dart,t8110">
+    | | |   "reg" = <000030000300000000c000000000000000805700030000000040000000000000>
+
+    | | +-o mapper-pmp@0  <class IODARTMapperNub, id 0x100000469, registered, matched, active, busy 0 (148 ms), retain 8>
+    | | |     "device_type" = <"dart-mapper">
+    | | |     "reg" = <00000000>
+    | | |     "name" = <"mapper-pmp">
+    | | |     "compatible" = <"iommu-mapper">
+
+    | | +-o mapper-pmp-ptd-fwd@1  <class IODARTMapperNub, id 0x10000046a, registered, matched, active, busy 0 (118 ms), retain 8>
+    | |       "device_type" = <"dart-mapper">
+    | |       "reg" = <01000000>
+    | |       "name" = <"mapper-pmp-ptd-fwd">
+    | |       "compatible" = <"iommu-mapper">
+
+    | +-o sep@6600000  <class AppleARMIODevice, id 0x1000003d9, registered, matched, active, busy 0 (413 ms), retain 9>
+    | | |   "reg" = <0000600602000000008008000000000000000506020000000040000000000000>
+    | | |   "name" = <"sep">
+    | | |   "compatible" = <"iop-sep,ascwrap-v6">
+    | | |   "interrupts" = <9b0200009a0200009d0200009c020000>
+    | | |   "device_type" = <"sep">
+
+    | | +-o iop-sep-nub  <class AppleA7IOPNub, id 0x100000463, registered, matched, active, busy 0 (259 ms), retain 10>
+    | |   |   "compatible" = <"iop-nub,sep">
+    | |   |   "name" = <"iop-sep-nub">
+
+    | |   +-o Ocelot  <class IOService, id 0x10000021f, !registered, !matched, active, busy 0, retain 4>
+    | |   |     "name" = <"Ocelot">
+
+    | |   +-o xART  <class IOService, id 0x100000220, !registered, !matched, active, busy 0, retain 4>
+    | |   |     "name" = <"xART">
+
+    | |   +-o InvalidateHmac  <class IOService, id 0x100000221, !registered, !matched, active, busy 0, retain 4>
+    | |         "name" = <"InvalidateHmac">
+
+    | +-o dart-sep@4C80000  <class AppleARMIODevice, id 0x1000003da, registered, matched, active, busy 0 (158 ms), retain 9>
+    | | |   "name" = <"dart-sep">
+    | | |   "compatible" = <"dart,t8110">
+    | | |   "interrupts" = <a4020000>
+    | | |   "device_type" = <"dart">
+    | | |   "reg" = <0000c80402000000000002000000000000805700030000000040000000000000>
+
+    | | +-o mapper-sep@0  <class IODARTMapperNub, id 0x100000457, registered, matched, active, busy 0 (0 ms), retain 8>
+    | |       "device_type" = <"dart-mapper">
+    | |       "reg" = <00000000>
+    | |       "name" = <"mapper-sep">
+    | |       "compatible" = <"iommu-mapper">
+
+    | +-o ans@9600000  <class AppleARMIODevice, id 0x1000003db, registered, matched, active, busy 0 (613 ms), retain 286>
+    | | |   "name" = <"ans">
+    | | |   "compatible" = <"iop,ascwrap-v6">
+    | | |   "interrupts" = <fb050000fa050000fd050000fc050000170a0000>
+    | | |   "device_type" = <"ans">
+    | | |   "reg" = <0000600902000000008008000000000000000509020000000040000000000000000000000000000000000000000000000000cc0d0200000010000600000000000000000b020
+
+    | | +-o iop-ans-nub  <class AppleA7IOPNub, id 0x1000004d7, registered, matched, active, busy 0 (384 ms), retain 8>
+    | | | |   "compatible" = <"iop-nub,rtbuddy-v2">
+    | | | |   "name" = <"iop-ans-nub">
+
+    | | | +-o AppleANS3CGv2Controller  <class AppleANS3CGv2Controller, id 0x100000632, registered, matched, active, busy 0 (65 ms), retain 21>
+
+    | | |   +-o @1:0  <class IOMedia, id 0x100000ab2, registered, matched, active, busy 0 (30 ms), retain 12>
+
+    | | |   +-o @1:1  <class IOMedia, id 0x100000ae4, registered, matched, active, busy 0 (8 ms), retain 12>
+
+    | | |   +-o @1:2  <class IOMedia, id 0x100000ae5, registered, matched, active, busy 0 (23 ms), retain 12>
+
+    | | |   +-o @1:3  <class IOMedia, id 0x100000ae6, registered, matched, active, busy 0 (9 ms), retain 11>
+
+    | | +-o ans-pcie  <class AppleA7IOPNub, id 0x1000004d8, registered, matched, active, busy 0 (84 ms), retain 6>
+    | |       "name" = <"ans-pcie">
+    | |       "compatible" = <"apciec,t8103">
+    | |       "device_type" = <"pci">
+
+    | +-o sart-ans@DC50000  <class AppleARMIODevice, id 0x1000003dc, registered, matched, active, busy 0 (151 ms), retain 8>
+    | |     "name" = <"sart-ans">
+    | |     "compatible" = <"sart,coastguard">
+    | |     "device_type" = <"sart">
+    | |     "reg" = <0000c50d0200000000c00000000000000040d40d0200000000400000000000000000cc0d020000000040000000000000>
+
+    | +-o smc@C600000  <class AppleARMIODevice, id 0x1000003dd, registered, matched, active, busy 0 (3982 ms), retain 9>
+    | | |   "compatible" = <"iop,ascwrap-v6">
+    | | |   "interrupts" = <e5030000e4030000e7030000e6030000>
+    | | |   "reg" = <0000600c0300000000800800000000000000050c0300000000400000000000000000810c030000000001000000000000>
+    | | |   "device_type" = <"smc">
+    | | |   "name" = <"smc">
+
+    | | +-o iop-smc-nub  <class AppleA7IOPNub, id 0x10000046d, registered, matched, active, busy 0 (3828 ms), retain 12>
+    | |   |   "compatible" = <"iop-nub,rtbuddy-v2">
+    | |   |   "name" = <"iop-smc-nub">
+
+    | |   +-o smc-pmu  <class AppleSMCInterface, id 0x100000bcd, registered, matched, active, busy 0 (7 ms), retain 9>
+    | |   |     "name" = <"smc-pmu">
+    | |   |     "compatible" = <"smc-pmu">
+    | |   |     "device_type" = <"interrupt-controller">
+
+    | |   +-o smc-charger-util-0  <class AppleSMCInterface, id 0x100000bce, registered, matched, active, busy 0 (1 ms), retain 9>
+    | |   |     "name" = <"smc-charger-util-0">
+    | |   |     "compatible" = <"smc-charger-util">
+    | |   |     "device_type" = <"smc-charger-util">
+
+    | |   +-o smc-charger-util-1  <class AppleSMCInterface, id 0x100000bcf, registered, matched, active, busy 0 (1 ms), retain 9>
+    | |   |     "name" = <"smc-charger-util-1">
+    | |   |     "compatible" = <"smc-charger-util">
+    | |   |     "device_type" = <"smc-charger-util">
+
+    | |   +-o smc-charger-util-2  <class AppleSMCInterface, id 0x100000bd0, registered, matched, active, busy 0 (1 ms), retain 9>
+    | |   |     "name" = <"smc-charger-util-2">
+    | |   |     "compatible" = <"smc-charger-util">
+    | |   |     "device_type" = <"smc-charger-util">
+
+    | |   +-o smc-charger-util  <class AppleSMCInterface, id 0x100000bd1, registered, matched, active, busy 0 (4 ms), retain 9>
+    | |         "name" = <"smc-charger-util">
+    | |         "device_type" = <"smc-charger-util">
+
+    | +-o aon-ptd@CDC0000  <class AppleARMIODevice, id 0x1000003de, registered, matched, active, busy 0 (304 ms), retain 8>
+    | |     "name" = <"aon-ptd">
+    | |     "compatible" = <"ptd,v1">
+    | |     "interrupts" = <e9030000ea030000eb030000ec030000ed030000ee030000ef030000f0030000f1030000f2030000f3030000f4030000f5030000f6030000f7030000f8030000f903
+    | |     "device_type" = <"interrupt-controller">
+    | |     "reg" = <0000dc0c0300000000400000000000000000dd0c0300000000400000000000000080dd0c0300000000400000000000000000de0c030000000040000000000000>
+
+    | +-o pmgrtools  <class AppleARMIODevice, id 0x1000003df, registered, matched, active, busy 0 (73 ms), retain 7>
+    | |     "compatible" = <"pmgrtools">
+    | |     "interrupts" = <"ETSOYD1LYD1F">
+    | |     "device_type" = <"pmgrtools">
+    | |     "name" = <"pmgrtools">
+
+    | +-o uart0@29200000  <class AppleARMIODevice, id 0x1000003e0, registered, matched, active, busy 0 (500 ms), retain 9>
+    | | |   "compatible" = <"uart-1,samsung">
+    | | |   "interrupts" = <17060000>
+    | | |   "reg" = <00002029020000000040000000000000>
+    | | |   "device_type" = <"uart">
+    | | |   "name" = <"uart0">
+
+    | | +-o debug-console  <class AppleSimpleUARTSync, id 0x100000575, registered, matched, active, busy 0 (185 ms), retain 10>
+    | |       "name" = <"debug-console">
+
+    | +-o dockchannel-uart@8828000  <class AppleARMIODevice, id 0x1000003e1, registered, matched, active, busy 0 (128 ms), retain 8>
+    | |     "compatible" = <"aapl,dock-channels">
+    | |     "interrupts" = <68010000>
+    | |     "reg" = <0080820803000000040001000000000000c08008030000001800000000000000>
+    | |     "device_type" = <"dockchannel">
+    | |     "name" = <"dockchannel-uart">
+
+    | +-o qspi@29118000  <class AppleARMIODevice, id 0x1000003e2, registered, matched, active, busy 0 (448 ms), retain 9>
+    | | |   "compatible" = <"qspi,qspimc">
+    | | |   "interrupts" = <25060000>
+    | | |   "reg" = <0080112902000000004000000000000000881129020000000040000000000000>
+    | | |   "device_type" = <"qspi">
+    | | |   "name" = <"qspi">
+
+    | | +-o spinor@0  <class AppleARMQuadSPIDevice, id 0x1000005a7, registered, matched, active, busy 0 (142 ms), retain 11>
+    | |   |   "ranges" = <000000000000000000001000>
+    | |   |   "compatible" = <"nor-flash,spi">
+    | |   |   "reg" = <0000000019000000000001080000000014000000000000000000000000000000>
+    | |   |   "name" = <"spinor">
+    | |   |   "device_type" = <"spinor">
+
+    | |   +-o firmware@0  <class AppleARMNORFlashDevice, id 0x10000069a, registered, matched, active, busy 0 (92 ms), retain 8>
+    | |   |     "device_type" = <"firmware">
+    | |   |     "reg" = <000000000000020000000200000033000000350000003300>
+    | |   |     "name" = <"firmware">
+    | |   |     "compatible" = <"iboot,boot">
+
+    | |   +-o anvram@700000  <class AppleARMNORFlashDevice, id 0x10000069b, registered, matched, active, busy 0 (54 ms), retain 8>
+    | |   |     "device_type" = <"anvram">
+    | |   |     "reg" = <0000700000001000>
+    | |   |     "name" = <"anvram">
+    | |   |     "compatible" = <"nvram,nor">
+
+    | |   +-o syscfg@680000  <class AppleARMNORFlashDevice, id 0x10000069c, registered, matched, active, busy 0 (27 ms), retain 8>
+    | |         "device_type" = <"syscfg">
+    | |         "reg" = <00006800002000000040680000000200>
+    | |         "name" = <"syscfg">
+    | |         "compatible" = <"diagnostic-data,format1">
+
+    | +-o dp2hdmi-gpio0  <class AppleARMIODevice, id 0x1000003e3, registered, matched, active, busy 0 (295 ms), retain 8>
+    | |     "interrupts" = <2400000004000005>
+    | |     "device_type" = <"dp2hdmi-gpio">
+    | |     "name" = <"dp2hdmi-gpio0">
+
+    | +-o atc-phy0@82A90000  <class AppleARMIODevice, id 0x1000003e4, registered, matched, active, busy 0 (471 ms), retain 9>
+    | |     "name" = <"atc-phy0">
+    | |     "compatible" = <"atc-phy,t6040">
+    | |     "device_type" = <"atc-phy">
+    | |     "reg" = <0000a98201000000004000000000000000008082010000000040000000000000000000830100000000400000000000000004008301000000004000000000000000080083010
+
+    | +-o dart-usb0@82F00000  <class AppleARMIODevice, id 0x1000003e5, registered, matched, active, busy 0 (307 ms), retain 9>
+    | | |   "name" = <"dart-usb0">
+    | | |   "compatible" = <"dart,t8110">
+    | | |   "interrupts" = <57060000>
+    | | |   "device_type" = <"dart">
+    | | |   "reg" = <0000f0820100000000c00000000000000000f8820100000000c00000000000000080570003000000004000000000000000c0af08030000000040000000000000>
+
+    | | +-o mapper-usb0@1  <class IODARTMapperNub, id 0x100000479, registered, matched, active, busy 0 (148 ms), retain 8>
+    | |       "compatible" = <"iommu-mapper">
+    | |       "reg" = <01000000>
+    | |       "name" = <"mapper-usb0">
+    | |       "device_type" = <"dart-mapper">
+
+    | +-o usb-drd0@82280000  <class AppleARMIODevice, id 0x1000003e6, registered, matched, active, busy 0 (6938 ms), retain 14>
+    | | |   "interrupts" = <53060000540600005506000056060000>
+    | | |   "name" = <"usb-drd0">
+    | | |   "device_type" = <"usb-drd">
+    | | |   "compatible" = <"usb-drd,t6040","usb-drd,t8132">
+    | | |   "reg" = <000028820100000000180100000000000000208201000000004000000000000000c028820100000000580000000000000040a88201000000004000000000000000008082010
+
+    | | +-o usb-drd0-port-hs@00100000  <class AppleUSB20XHCIARMPort, id 0x100000a10, registered, matched, active, busy 0 (322 ms), retain 13>
+    | | |     "name" = <"usb-drd0-port-hs">
+    | | |     "device_type" = <"usb-drd0-port-hs">
+
+    | | +-o usb-drd0-port-ss@00200000  <class AppleUSB30XHCIARMPort, id 0x100000a14, registered, matched, active, busy 0 (6068 ms), retain 11>
+    | |       "name" = <"usb-drd0-port-ss">
+    | |       "device_type" = <"usb-drd0-port-ss">
+
+    | +-o atc-phy1@8AA90000  <class AppleARMIODevice, id 0x1000003e7, registered, matched, active, busy 0 (466 ms), retain 9>
+    | |     "name" = <"atc-phy1">
+    | |     "compatible" = <"atc-phy,t6040">
+    | |     "device_type" = <"atc-phy">
+    | |     "reg" = <0000a98a0100000000400000000000000000808a0100000000400000000000000000008b0100000000400000000000000004008b0100000000400000000000000008008b010
+
+    | +-o dart-usb1@8AF00000  <class AppleARMIODevice, id 0x1000003e8, registered, matched, active, busy 0 (350 ms), retain 9>
+    | | |   "name" = <"dart-usb1">
+    | | |   "compatible" = <"dart,t8110">
+    | | |   "interrupts" = <77060000>
+    | | |   "device_type" = <"dart">
+    | | |   "reg" = <0000f08a0100000000c00000000000000000f88a0100000000c00000000000000080570003000000004000000000000000c0af08030000000040000000000000>
+
+    | | +-o mapper-usb1@1  <class IODARTMapperNub, id 0x10000054b, registered, matched, active, busy 0 (68 ms), retain 8>
+    | |       "compatible" = <"iommu-mapper">
+    | |       "reg" = <01000000>
+    | |       "name" = <"mapper-usb1">
+    | |       "device_type" = <"dart-mapper">
+
+    | +-o usb-drd1@8A280000  <class AppleARMIODevice, id 0x1000003e9, registered, matched, active, busy 0 (30216 ms), retain 14>
+    | | |   "interrupts" = <73060000740600007506000076060000af030000>
+    | | |   "name" = <"usb-drd1">
+    | | |   "device_type" = <"usb-drd">
+    | | |   "compatible" = <"usb-drd,t6040","usb-drd,t8132">
+    | | |   "reg" = <0000288a0100000000180100000000000000208a01000000004000000000000000c0288a0100000000580000000000000040a88a0100000000400000000000000000808a010
+
+    | | +-o usb-drd1-port-hs@01100000  <class AppleUSB20XHCIARMPort, id 0x100000acf, registered, matched, active, busy 0 (972 ms), retain 13>
+    | | |     "name" = <"usb-drd1-port-hs">
+    | | |     "device_type" = <"usb-drd1-port-hs">
+
+    | | +-o usb-drd1-port-ss@01200000  <class AppleUSB30XHCIARMPort, id 0x100000ad4, registered, matched, active, busy 0 (28690 ms), retain 11>
+    | |       "name" = <"usb-drd1-port-ss">
+    | |       "device_type" = <"usb-drd1-port-ss">
+
+    | +-o atc-phy2@92A90000  <class AppleARMIODevice, id 0x1000003ea, registered, matched, active, busy 0 (469 ms), retain 9>
+    | |     "name" = <"atc-phy2">
+    | |     "compatible" = <"atc-phy,t6040">
+    | |     "device_type" = <"atc-phy">
+    | |     "reg" = <0000a99201000000004000000000000000008092010000000040000000000000000000930100000000400000000000000004009301000000004000000000000000080093010
+
+    | +-o dart-usb2@92F00000  <class AppleARMIODevice, id 0x1000003eb, registered, matched, active, busy 0 (445 ms), retain 9>
+    | | |   "name" = <"dart-usb2">
+    | | |   "compatible" = <"dart,t8110">
+    | | |   "interrupts" = <97060000>
+    | | |   "device_type" = <"dart">
+    | | |   "reg" = <0000f0920100000000c00000000000000000f8920100000000c00000000000000080570003000000004000000000000000c0af08030000000040000000000000>
+
+    | | +-o mapper-usb2@1  <class IODARTMapperNub, id 0x1000005a9, registered, matched, active, busy 0 (142 ms), retain 8>
+    | |       "compatible" = <"iommu-mapper">
+    | |       "reg" = <01000000>
+    | |       "name" = <"mapper-usb2">
+    | |       "device_type" = <"dart-mapper">
+
+    | +-o usb-drd2@92280000  <class AppleARMIODevice, id 0x1000003ec, registered, matched, active, busy 0 (1789 ms), retain 14>
+    | | |   "interrupts" = <93060000940600009506000096060000b9030000>
+    | | |   "name" = <"usb-drd2">
+    | | |   "device_type" = <"usb-drd">
+    | | |   "compatible" = <"usb-drd,t6040","usb-drd,t8132">
+    | | |   "reg" = <000028920100000000180100000000000000209201000000004000000000000000c028920100000000580000000000000040a89201000000004000000000000000008092010
+
+    | | +-o usb-drd2-port-hs@02100000  <class AppleUSB20XHCIARMPort, id 0x100000a20, registered, matched, active, busy 0 (383 ms), retain 22>
+    | | |     "name" = <"usb-drd2-port-hs">
+    | | |     "device_type" = <"usb-drd2-port-hs">
+
+    | | +-o usb-drd2-port-ss@02200000  <class AppleUSB30XHCIARMPort, id 0x100000a27, registered, matched, active, busy 0 (886 ms), retain 19>
+    | |   |   "name" = <"usb-drd2-port-ss">
+    | |   |   "device_type" = <"usb-drd2-port-ss">
+
+    | |   +-o @4:0  <class IOMedia, id 0x10003b228, registered, matched, active, busy 0 (20 ms), retain 12>
+
+    | |   +-o @4:1  <class IOMedia, id 0x10003b25d, registered, matched, active, busy 0 (4 ms), retain 10>
+
+    | |   +-o @4:2  <class IOMedia, id 0x10003b25e, registered, matched, active, busy 0 (8 ms), retain 11>
+
+    | +-o atc-phy3@9AA90000  <class AppleARMIODevice, id 0x1000003ed, registered, matched, active, busy 0 (414 ms), retain 9>
+    | |     "name" = <"atc-phy3">
+    | |     "compatible" = <"atc-phy,t6040">
+    | |     "device_type" = <"atc-phy">
+    | |     "reg" = <0000a99a0100000000400000000000000000809a0100000000400000000000000000009b0100000000400000000000000004009b0100000000400000000000000008009b010
+
+    | +-o nub-spmi0@9014000  <class AppleARMIODevice, id 0x1000003ee, registered, matched, active, busy 0 (593 ms), retain 10>
+    | | |   "name" = <"nub-spmi0">
+    | | |   "compatible" = <"aapl,spmi">
+    | | |   "interrupts" = <000100004003000019010000040100000501000008010000090100000a0100000c0100000d01000017010000180100001a0100001b0100001c0100001d0100001001
+    | | |   "device_type" = <"interrupt-controller">
+    | | |   "reg" = <004001090300000000400000000000000040000903000000004000000000000000000009030000000040000000000000>
+
+    | | +-o spmi-chapelL1-b@B  <class AppleARMSPMIDevice, id 0x10000055c, registered, matched, active, busy 0 (299 ms), retain 9>
+    | | |     "reg" = <0b0000000300000000000000040000000000000000000000>
+    | | |     "compatible" = <"pmu,spmi","pmu,chapel">
+    | | |     "name" = <"spmi-chapelL1-b">
+    | | |     "interrupts" = <020000003e000000>
+
+    | | +-o btm@B  <class AppleARMSPMIDevice, id 0x100000be9, registered, matched, active, busy 0 (9 ms), retain 8>
+    | |       "compatible" = <"btm">
+    | |       "reg" = <0b0000000300000000000000040000000000000000000000>
+    | |       "interrupts" = <"0mtb1mtb">
+    | |       "device_type" = <"btm">
+    | |       "name" = <"btm">
+
+    | +-o nub-spmi1@9054000  <class AppleARMIODevice, id 0x1000003ef, registered, matched, active, busy 0 (439 ms), retain 10>
+    | | |   "name" = <"nub-spmi1">
+    | | |   "compatible" = <"aapl,spmi">
+    | | |   "interrupts" = <000100004503000019010000040100000501000008010000090100000a0100000c0100000d01000017010000180100001a0100001b0100001c0100001d0100001001
+    | | |   "device_type" = <"interrupt-controller">
+    | | |   "reg" = <004005090300000000400000000000000040040903000000004000000000000000000409030000000040000000000000>
+
+    | | +-o spmi-chapelF1-b@B  <class AppleARMSPMIDevice, id 0x100000578, registered, matched, active, busy 0 (148 ms), retain 9>
+    | | |     "reg" = <0b0000000300000000000000040000000000000000000000>
+    | | |     "compatible" = <"pmu,spmi","pmu,chapel">
+    | | |     "name" = <"spmi-chapelF1-b">
+    | | |     "interrupts" = <3e000000>
+
+    | | +-o spmi-spitfireE1-9@9  <class AppleARMSPMIDevice, id 0x1000008ea, registered, matched, active, busy 0 (0 ms), retain 8>
+    | |       "reg" = <090000000300000000000000040000000000000000000000>
+    | |       "name" = <"spmi-spitfireE1-9">
+    | |       "compatible" = <"pmu,spmi","pmu,spitfire">
+    | |       "interrupts" = <4f000000>
+
+    | +-o nub-spmi2@9094000  <class AppleARMIODevice, id 0x1000003f0, registered, matched, active, busy 0 (338 ms), retain 10>
+    | | |   "name" = <"nub-spmi2">
+    | | |   "compatible" = <"aapl,spmi">
+    | | |   "interrupts" = <000100004a03000019010000040100000501000008010000090100000a0100000c0100000d01000017010000180100001a0100001b0100001c0100001d0100001001
+    | | |   "device_type" = <"interrupt-controller">
+    | | |   "reg" = <004009090300000000400000000000000040080903000000004000000000000000000809030000000040000000000000>
+
+    | | +-o spmi-portierC4-b@B  <class AppleARMSPMIDevice, id 0x1000005a0, registered, matched, active, busy 0 (13 ms), retain 8>
+    | | |     "interrupts" = <3e000000>
+    | | |     "name" = <"spmi-portierC4-b">
+    | | |     "compatible" = <"pmu,spmi","pmu,portier">
+    | | |     "reg" = <0b0000000300000000000000040000000000000000000000>
+
+    | | +-o spmi-portierC2-a@A  <class AppleARMSPMIDevice, id 0x1000005df, registered, matched, active, busy 0 (24 ms), retain 8>
+    | |       "interrupts" = <7e000000>
+    | |       "name" = <"spmi-portierC2-a">
+    | |       "compatible" = <"pmu,spmi","pmu,portier">
+    | |       "reg" = <0a0000000300000000000000040000000000000000000000>
+
+    | +-o nub-spmi3@90D4000  <class AppleARMIODevice, id 0x1000003f1, registered, matched, active, busy 0 (335 ms), retain 10>
+    | | |   "name" = <"nub-spmi3">
+    | | |   "compatible" = <"aapl,spmi">
+    | | |   "interrupts" = <000100004f03000019010000040100000501000008010000090100000a0100000c0100000d01000017010000180100001a0100001b0100001c0100001d0100001001
+    | | |   "device_type" = <"interrupt-controller">
+    | | |   "reg" = <00400d0903000000004000000000000000400c0903000000004000000000000000000c09030000000040000000000000>
+
+    | | +-o spmi-portierC3-b@B  <class AppleARMSPMIDevice, id 0x100000570, registered, matched, active, busy 0 (7 ms), retain 8>
+    | | |     "interrupts" = <3e000000>
+    | | |     "name" = <"spmi-portierC3-b">
+    | | |     "compatible" = <"pmu,spmi","pmu,portier">
+    | | |     "reg" = <0b0000000300000000000000040000000000000000000000>
+
+    | | +-o spmi-portierC1-a@A  <class AppleARMSPMIDevice, id 0x1000005a3, registered, matched, active, busy 0 (35 ms), retain 8>
+    | |       "interrupts" = <7e000000>
+    | |       "name" = <"spmi-portierC1-a">
+    | |       "compatible" = <"pmu,spmi","pmu,portier">
+    | |       "reg" = <0a0000000300000000000000040000000000000000000000>
+
+    | +-o nub-spmi4@9114000  <class AppleARMIODevice, id 0x1000003f2, registered, matched, active, busy 0 (353 ms), retain 9>
+    | | |   "name" = <"nub-spmi4">
+    | | |   "compatible" = <"aapl,spmi">
+    | | |   "interrupts" = <000100005403000019010000040100000501000008010000090100000a0100000c0100000d01000017010000180100001a0100001b0100001c0100001d0100001001
+    | | |   "device_type" = <"interrupt-controller">
+    | | |   "reg" = <004011090300000000400000000000000040100903000000004000000000000000001009030000000040000000000000>
+
+    | | +-o spmi-portierC0-b@B  <class AppleARMSPMIDevice, id 0x1000005c8, registered, matched, active, busy 0 (30 ms), retain 8>
+    | |       "interrupts" = <3e000000>
+    | |       "name" = <"spmi-portierC0-b">
+    | |       "compatible" = <"pmu,spmi","pmu,portier">
+    | |       "reg" = <0b0000000300000000000000040000000000000000000000>
+
+    | +-o nub-spmi-a0@9188000  <class AppleARMIODevice, id 0x1000003f3, registered, matched, active, busy 0 (1521 ms), retain 11>
+    | | |   "name" = <"nub-spmi-a0">
+    | | |   "compatible" = <"aapl,spmi">
+    | | |   "interrupts" = <000100006203000019010000040100000501000008010000090100000a0100000c0100000d01000017010000180100001a0100001b0100001c0100001d0100001001
+    | | |   "device_type" = <"interrupt-controller">
+    | | |   "reg" = <008018090300000000400000000000000040180903000000004000000000000000001809030000000040000000000000>
+
+    | | +-o hpm0@C  <class AppleARMSPMIDevice, id 0x100000533, registered, matched, active, busy 0 (408 ms), retain 9>
+    | | |     "reg" = <0c0000000300000000000000040000000000000000000000>
+    | | |     "name" = <"hpm0">
+    | | |     "compatible" = <"usbc,sn201202x,spmi">
+    | | |     "interrupts" = <0b0000001100000013000000>
+
+    | | +-o hpm1@A  <class AppleARMSPMIDevice, id 0x100000536, registered, matched, active, busy 0 (651 ms), retain 9>
+    | | |     "name" = <"hpm1">
+    | | |     "compatible" = <"usbc,sn201202x,spmi">
+    | | |     "interrupts" = <250000002b0000002d000000>
+    | | |     "reg" = <0a0000000300000000000000040000000000000000000000>
+
+    | | +-o hpm5@8  <class AppleARMSPMIDevice, id 0x10000057d, registered, matched, active, busy 0 (501 ms), retain 9>
+    | |       "name" = <"hpm5">
+    | |       "compatible" = <"usbc,sn201202x,spmi">
+    | |       "interrupts" = <3f0000004500000047000000>
+    | |       "reg" = <080000000300000000000000040000000000000000000000>
+
+    | +-o nub-spmi-a1@9198000  <class AppleARMIODevice, id 0x1000003f4, registered, matched, active, busy 0 (2045 ms), retain 9>
+    | | |   "name" = <"nub-spmi-a1">
+    | | |   "compatible" = <"aapl,spmi">
+    | | |   "interrupts" = <000100006403000019010000040100000501000008010000090100000a0100000c0100000d01000017010000180100001a0100001b0100001c0100001d0100001001
+    | | |   "device_type" = <"interrupt-controller">
+    | | |   "reg" = <008019090300000000400000000000000040190903000000004000000000000000001909030000000040000000000000>
+
+    | | +-o hpm2@C  <class AppleARMSPMIDevice, id 0x10000052d, registered, matched, active, busy 0 (1776 ms), retain 9>
+    | |       "reg" = <0c0000000300000000000000040000000000000000000000>
+    | |       "name" = <"hpm2">
+    | |       "compatible" = <"usbc,sn201202x,spmi">
+    | |       "interrupts" = <0b0000001100000013000000>
+
+    | +-o aop-spmi0@10914000  <class AppleARMIODevice, id 0x1000003f5, registered, matched, active, busy 0 (618 ms), retain 10>
+    | | |   "name" = <"aop-spmi0">
+    | | |   "compatible" = <"aapl,spmi">
+    | | |   "interrupts" = <00010000e202000019010000040100000501000008010000090100000a0100000c0100000d01000017010000180100001a0100001b0100001c0100001d0100001001
+    | | |   "device_type" = <"interrupt-controller">
+    | | |   "reg" = <004091100300000000400000000000000040901003000000004000000000000000009010030000000040000000000000>
+
+    | | +-o stockholm-spmi@9  <class AppleARMSPMIDevice, id 0x1000005dd, registered, matched, active, busy 0 (307 ms), retain 10>
+    | | | |   "compatible" = <"nfc,primary,spmi">
+    | | | |   "interrupts" = <e0000000e1000000e2000000e3000000e4000000e5000000e6000000>
+    | | | |   "reg" = <090000000300000000000000040000000000000000000000>
+    | | | |   "device_type" = <"stockholm-spmi">
+    | | | |   "name" = <"stockholm-spmi">
+
+    | | | +-o stockholm  <class AppleStockholmControlConfig, id 0x1000009c4, registered, matched, active, busy 0 (142 ms), retain 8>
+    | | |       "device_type" = <"stockholm">
+    | | |       "name" = <"stockholm">
+    | | |       "compatible" = <"nfc,primary,gpio">
+
+    | | +-o spmi-wifibt@E  <class AppleARMSPMIDevice, id 0x100000c03, registered, matched, active, busy 0 (0 ms), retain 7>
+    | |       "reg" = <0e0000000300000000000000040000000000000000000000>
+    | |       "name" = <"spmi-wifibt">
+
+    | +-o disp0@0  <class AppleARMIODevice, id 0x1000003f6, registered, matched, active, busy 0 (1514 ms), retain 9>
+    | |     "name" = <"disp0">
+    | |     "compatible" = <"disp0,t604x">
+    | |     "interrupts" = <3904000038040000390400003a0400003b0400003c0400003d0400003e0400003f04000040040000410400004c040000>
+    | |     "reg" = <000000000200000000000004000000000000240202000000000001000000000000803a020200000000400000000000000000800202000000000080000000000000008004030
+    | |     "device_type" = <"display-subsystem">
+
+    | +-o dart-disp0@2300000  <class AppleARMIODevice, id 0x1000003f7, registered, matched, active, busy 0 (341 ms), retain 10>
+    | | |   "interrupts" = <42040000>
+    | | |   "name" = <"dart-disp0">
+    | | |   "device_type" = <"dart">
+    | | |   "compatible" = <"dart,t8110">
+    | | |   "reg" = <000030020200000000c00000000000000040310202000000004000000000000000805700030000000040000000000000>
+
+    | | +-o mapper-disp0@0  <class IODARTMapperNub, id 0x100000553, registered, matched, active, busy 0 (24 ms), retain 8>
+    | | |     "name" = <"mapper-disp0">
+    | | |     "compatible" = <"iommu-mapper">
+    | | |     "device_type" = <"dart-mapper">
+    | | |     "reg" = <00000000>
+
+    | | +-o mapper-disp0-piodma@10  <class IODARTMapperNub, id 0x1000005ac, registered, matched, active, busy 0 (41 ms), retain 8>
+    | |       "name" = <"mapper-disp0-piodma">
+    | |       "compatible" = <"iommu-mapper">
+    | |       "device_type" = <"dart-mapper">
+    | |       "reg" = <10000000>
+
+    | +-o dcp0-expert@23A8050  <class AppleARMIODevice, id 0x1000003f8, registered, matched, active, busy 0 (342 ms), retain 8>
+    | |     "compatible" = <"dcp-expert-v1">
+    | |     "interrupts" = <3d040000>
+    | |     "reg" = <50803a020200000004000000000000000040370202000000400000000000000000003702020000004000000000000000>
+    | |     "device_type" = <"dcp-expert">
+    | |     "name" = <"dcp0-expert">
+
+    | +-o dcp@2E00000  <class AppleARMIODevice, id 0x1000003f9, registered, matched, active, busy 0 (2112 ms), retain 9>
+    | | |   "name" = <"dcp">
+    | | |   "compatible" = <"iop,ascwrap-v6">
+    | | |   "interrupts" = <78040000770400007a040000790400007c0400007b0400007e0400007d040000>
+    | | |   "device_type" = <"dcp">
+    | | |   "reg" = <0000e00202000000008008000000000000008502020000000040000000000000>
+
+    | | +-o iop-dcp-nub  <class AppleA7IOPNub, id 0x1000005c9, registered, matched, active, busy 0 (1808 ms), retain 7>
+    | |       "compatible" = <"iop-nub,rtbuddy-v2">
+    | |       "name" = <"iop-dcp-nub">
+
+    | +-o dart-dcp@2340000  <class AppleARMIODevice, id 0x1000003fa, registered, matched, active, busy 0 (313 ms), retain 9>
+    | | |   "name" = <"dart-dcp">
+    | | |   "compatible" = <"dart,t8110">
+    | | |   "interrupts" = <42040000>
+    | | |   "device_type" = <"dart">
+    | | |   "reg" = <0000340202000000000002000000000000805700030000000040000000000000>
+
+    | | +-o mapper-dcp@17  <class IODARTMapperNub, id 0x100000508, registered, matched, active, busy 0 (44 ms), retain 8>
+    | |       "name" = <"mapper-dcp">
+    | |       "compatible" = <"iommu-mapper">
+    | |       "device_type" = <"dart-mapper">
+    | |       "reg" = <17000000>
+
+    | +-o dcp0-sac-controller  <class AppleARMIODevice, id 0x1000003fb, registered, matched, active, busy 0 (289 ms), retain 8>
+    | |     "compatible" = <"dcp-sac-controller">
+    | |     "device_type" = <"dcp-sac-controller">
+    | |     "name" = <"dcp0-sac-controller">
+
+    | +-o dp-audio0  <class AppleARMIODevice, id 0x1000003fc, registered, matched, active, busy 0 (452 ms), retain 8>
+    | |     "device_type" = <"dp-audio0">
+    | |     "name" = <"dp-audio0">
+
+    | +-o dispext0@A0000000  <class AppleARMIODevice, id 0x1000003fd, registered, matched, active, busy 0 (572 ms), retain 9>
+    | |     "name" = <"dispext0">
+    | |     "compatible" = <"dispext0,t604x">
+    | |     "interrupts" = <840400008304000084040000860400008704000088040000890400008a0400008b0400008c04000097040000>
+    | |     "device_type" = <"ext-display-subsystem">
+    | |     "reg" = <000000a0010000000000000400000000000024a201000000000001000000000000803aa2010000000040000000000000000080a201000000000080000000000000008004030
+
+    | +-o dcpext0-expert@A23A8050  <class AppleARMIODevice, id 0x1000003fe, registered, matched, active, busy 0 (425 ms), retain 8>
+    | |     "compatible" = <"dcp-expert-v1">
+    | |     "interrupts" = <88040000>
+    | |     "reg" = <50803aa2010000000400000000000000004037a2010000004000000000000000000037a2010000004000000000000000>
+    | |     "device_type" = <"dcp-expert">
+    | |     "name" = <"dcpext0-expert">
+
+    | +-o dcpext0@A2E00000  <class AppleARMIODevice, id 0x1000003ff, registered, matched, active, busy 0 (2418 ms), retain 9>
+    | | |   "name" = <"dcpext0">
+    | | |   "compatible" = <"iop,ascwrap-v6">
+    | | |   "interrupts" = <c3040000c2040000c5040000c4040000c7040000c6040000c9040000c8040000>
+    | | |   "device_type" = <"dcp">
+    | | |   "reg" = <0000e0a2010000000080080000000000000085a2010000000040000000000000>
+
+    | | +-o iop-dcpext0-nub  <class AppleA7IOPNub, id 0x100000715, registered, matched, active, busy 0 (2035 ms), retain 7>
+    | |       "compatible" = <"iop-nub,rtbuddy-v2">
+    | |       "name" = <"iop-dcpext0-nub">
+
+    | +-o dart-dcpext0@A2340000  <class AppleARMIODevice, id 0x100000400, registered, matched, active, busy 0 (342 ms), retain 9>
+    | | |   "name" = <"dart-dcpext0">
+    | | |   "compatible" = <"dart,t8110">
+    | | |   "interrupts" = <8d040000>
+    | | |   "device_type" = <"dart">
+    | | |   "reg" = <000034a201000000000002000000000000805700030000000040000000000000>
+
+    | | +-o mapper-dcpext0@17  <class IODARTMapperNub, id 0x10000051f, registered, matched, active, busy 0 (70 ms), retain 8>
+    | |       "name" = <"mapper-dcpext0">
+    | |       "compatible" = <"iommu-mapper">
+    | |       "device_type" = <"dart-mapper">
+    | |       "reg" = <17000000>
+
+    | +-o dart-dispext0@A2300000  <class AppleARMIODevice, id 0x100000401, registered, matched, active, busy 0 (414 ms), retain 10>
+    | | |   "interrupts" = <8d040000>
+    | | |   "name" = <"dart-dispext0">
+    | | |   "device_type" = <"dart">
+    | | |   "compatible" = <"dart,t8110">
+    | | |   "reg" = <000030a20100000000c0000000000000004031a201000000004000000000000000805700030000000040000000000000>
+
+    | | +-o mapper-dispext0@0  <class IODARTMapperNub, id 0x100000577, registered, matched, active, busy 0 (55 ms), retain 8>
+    | | |     "name" = <"mapper-dispext0">
+    | | |     "compatible" = <"iommu-mapper">
+    | | |     "device_type" = <"dart-mapper">
+    | | |     "reg" = <00000000>
+
+    | | +-o mapper-dispext0-piodma@10  <class IODARTMapperNub, id 0x100000579, registered, matched, active, busy 0 (126 ms), retain 8>
+    | |       "name" = <"mapper-dispext0-piodma">
+    | |       "compatible" = <"iommu-mapper">
+    | |       "device_type" = <"dart-mapper">
+    | |       "reg" = <10000000>
+
+    | +-o dp-audio1  <class AppleARMIODevice, id 0x100000402, registered, matched, active, busy 0 (440 ms), retain 8>
+    | |     "device_type" = <"dp-audio1">
+    | |     "name" = <"dp-audio1">
+
+    | +-o dispext1@0  <class AppleARMIODevice, id 0x100000403, registered, matched, active, busy 0 (565 ms), retain 9>
+    | |     "name" = <"dispext1">
+    | |     "compatible" = <"dispext1,t604x">
+    | |     "interrupts" = <cc040000cb040000cc040000ce040000cf040000d0040000d1040000d2040000d3040000d4040000df040000>
+    | |     "device_type" = <"ext-display-subsystem">
+    | |     "reg" = <000000000400000000000004000000000000240204000000000001000000000000803a020400000000400000000000000000800204000000000080000000000000008004030
+
+    | +-o dcpext1-expert@23A8050  <class AppleARMIODevice, id 0x100000404, registered, matched, active, busy 0 (411 ms), retain 8>
+    | |     "compatible" = <"dcp-expert-v1">
+    | |     "interrupts" = <d0040000>
+    | |     "reg" = <50803a020400000004000000000000000040370204000000400000000000000000003702040000004000000000000000>
+    | |     "device_type" = <"dcp-expert">
+    | |     "name" = <"dcpext1-expert">
+
+    | +-o dcpext1@2E00000  <class AppleARMIODevice, id 0x100000405, registered, matched, active, busy 0 (975 ms), retain 9>
+    | | |   "name" = <"dcpext1">
+    | | |   "compatible" = <"iop,ascwrap-v6">
+    | | |   "interrupts" = <0b0500000a0500000d0500000c0500000f0500000e0500001105000010050000>
+    | | |   "device_type" = <"dcp">
+    | | |   "reg" = <0000e00204000000008008000000000000008502040000000040000000000000>
+
+    | | +-o iop-dcpext1-nub  <class AppleA7IOPNub, id 0x1000007a5, registered, matched, active, busy 0 (579 ms), retain 7>
+    | |       "compatible" = <"iop-nub,rtbuddy-v2">
+    | |       "name" = <"iop-dcpext1-nub">
+
+    | +-o dart-dcpext1@2340000  <class AppleARMIODevice, id 0x100000406, registered, matched, active, busy 0 (396 ms), retain 9>
+    | | |   "name" = <"dart-dcpext1">
+    | | |   "compatible" = <"dart,t8110">
+    | | |   "interrupts" = <d5040000>
+    | | |   "device_type" = <"dart">
+    | | |   "reg" = <000034020400000000c000000000000000805700030000000040000000000000>
+
+    | | +-o mapper-dcpext1@17  <class IODARTMapperNub, id 0x10000046c, registered, matched, active, busy 0 (253 ms), retain 8>
+    | |       "name" = <"mapper-dcpext1">
+    | |       "compatible" = <"iommu-mapper">
+    | |       "device_type" = <"dart-mapper">
+    | |       "reg" = <17000000>
+
+    | +-o dart-dispext1@2300000  <class AppleARMIODevice, id 0x100000407, registered, matched, active, busy 0 (344 ms), retain 10>
+    | | |   "interrupts" = <d5040000>
+    | | |   "name" = <"dart-dispext1">
+    | | |   "device_type" = <"dart">
+    | | |   "compatible" = <"dart,t8110">
+    | | |   "reg" = <000030020400000000c00000000000000040310204000000004000000000000000805700030000000040000000000000>
+
+    | | +-o mapper-dispext1@0  <class IODARTMapperNub, id 0x1000005eb, registered, matched, active, busy 0 (23 ms), retain 8>
+    | | |     "name" = <"mapper-dispext1">
+    | | |     "compatible" = <"iommu-mapper">
+    | | |     "device_type" = <"dart-mapper">
+    | | |     "reg" = <00000000>
+
+    | | +-o mapper-dispext1-piodma@10  <class IODARTMapperNub, id 0x1000005ee, registered, matched, active, busy 0 (35 ms), retain 8>
+    | |       "name" = <"mapper-dispext1-piodma">
+    | |       "compatible" = <"iommu-mapper">
+    | |       "device_type" = <"dart-mapper">
+    | |       "reg" = <10000000>
+
+    | +-o dp-audio2  <class AppleARMIODevice, id 0x100000408, registered, matched, active, busy 0 (416 ms), retain 8>
+    | |     "device_type" = <"dp-audio2">
+    | |     "name" = <"dp-audio2">
+
+    | +-o dispext2@4000000  <class AppleARMIODevice, id 0x100000409, registered, matched, active, busy 0 (579 ms), retain 9>
+    | |     "name" = <"dispext2">
+    | |     "compatible" = <"dispext2,t604x">
+    | |     "interrupts" = <140500001305000014050000160500001705000018050000190500001a0500001b0500001c05000027050000>
+    | |     "device_type" = <"ext-display-subsystem">
+    | |     "reg" = <000000040400000000000004000000000000240604000000000001000000000000803a060400000000400000000000000000800604000000000080000000000000008004030
+
+    | +-o dcpext2-expert@63A8050  <class AppleARMIODevice, id 0x10000040a, registered, matched, active, busy 0 (460 ms), retain 8>
+    | |     "compatible" = <"dcp-expert-v1">
+    | |     "interrupts" = <18050000>
+    | |     "reg" = <50803a060400000004000000000000000040370604000000400000000000000000003706040000004000000000000000>
+    | |     "device_type" = <"dcp-expert">
+    | |     "name" = <"dcpext2-expert">
+
+    | +-o dcpext2@6E00000  <class AppleARMIODevice, id 0x10000040b, registered, matched, active, busy 0 (977 ms), retain 9>
+    | | |   "name" = <"dcpext2">
+    | | |   "compatible" = <"iop,ascwrap-v6">
+    | | |   "interrupts" = <5305000052050000550500005405000057050000560500005905000058050000>
+    | | |   "device_type" = <"dcp">
+    | | |   "reg" = <0000e00604000000008008000000000000008506040000000040000000000000>
+
+    | | +-o iop-dcpext2-nub  <class AppleA7IOPNub, id 0x1000006a7, registered, matched, active, busy 0 (630 ms), retain 7>
+    | |       "compatible" = <"iop-nub,rtbuddy-v2">
+    | |       "name" = <"iop-dcpext2-nub">
+
+    | +-o dart-dcpext2@6340000  <class AppleARMIODevice, id 0x10000040c, registered, matched, active, busy 0 (344 ms), retain 9>
+    | | |   "name" = <"dart-dcpext2">
+    | | |   "compatible" = <"dart,t8110">
+    | | |   "interrupts" = <1d050000>
+    | | |   "device_type" = <"dart">
+    | | |   "reg" = <000034060400000000c000000000000000805700030000000040000000000000>
+
+    | | +-o mapper-dcpext2@17  <class IODARTMapperNub, id 0x1000005f2, registered, matched, active, busy 0 (35 ms), retain 8>
+    | |       "name" = <"mapper-dcpext2">
+    | |       "compatible" = <"iommu-mapper">
+    | |       "device_type" = <"dart-mapper">
+    | |       "reg" = <17000000>
+
+    | +-o dart-dispext2@6300000  <class AppleARMIODevice, id 0x10000040d, registered, matched, active, busy 0 (330 ms), retain 10>
+    | | |   "interrupts" = <1d050000>
+    | | |   "name" = <"dart-dispext2">
+    | | |   "device_type" = <"dart">
+    | | |   "compatible" = <"dart,t8110">
+    | | |   "reg" = <000030060400000000c00000000000000040310604000000004000000000000000805700030000000040000000000000>
+
+    | | +-o mapper-dispext2@0  <class IODARTMapperNub, id 0x1000005da, registered, matched, active, busy 0 (2 ms), retain 8>
+    | | |     "name" = <"mapper-dispext2">
+    | | |     "compatible" = <"iommu-mapper">
+    | | |     "device_type" = <"dart-mapper">
+    | | |     "reg" = <00000000>
+
+    | | +-o mapper-dispext2-piodma@10  <class IODARTMapperNub, id 0x1000005dc, registered, matched, active, busy 0 (24 ms), retain 8>
+    | |       "name" = <"mapper-dispext2-piodma">
+    | |       "compatible" = <"iommu-mapper">
+    | |       "device_type" = <"dart-mapper">
+    | |       "reg" = <10000000>
+
+    | +-o dp-audio3  <class AppleARMIODevice, id 0x10000040e, registered, matched, active, busy 0 (375 ms), retain 8>
+    | |     "device_type" = <"dp-audio3">
+    | |     "name" = <"dp-audio3">
+
+    | +-o dispext3@4000000  <class AppleARMIODevice, id 0x10000040f, registered, matched, active, busy 0 (572 ms), retain 9>
+    | |     "name" = <"dispext3">
+    | |     "compatible" = <"dispext3,t604x">
+    | |     "interrupts" = <5c0500005b0500005c0500005e0500005f05000060050000610500006205000063050000640500006f050000>
+    | |     "device_type" = <"ext-display-subsystem">
+    | |     "reg" = <000000040100000000000004000000000000240601000000000001000000000000803a060100000000400000000000000000800601000000000080000000000000008004030
+
+    | +-o dcpext3-expert@63A8050  <class AppleARMIODevice, id 0x100000441, registered, matched, active, busy 0 (322 ms), retain 8>
+    | |     "compatible" = <"dcp-expert-v1">
+    | |     "interrupts" = <60050000>
+    | |     "reg" = <50803a060100000004000000000000000040370601000000400000000000000000003706010000004000000000000000>
+    | |     "device_type" = <"dcp-expert">
+    | |     "name" = <"dcpext3-expert">
+
+    | +-o dcpext3@6E00000  <class AppleARMIODevice, id 0x100000442, registered, matched, active, busy 0 (880 ms), retain 9>
+    | | |   "name" = <"dcpext3">
+    | | |   "compatible" = <"iop,ascwrap-v6">
+    | | |   "interrupts" = <9b0500009a0500009d0500009c0500009f0500009e050000a1050000a0050000>
+    | | |   "device_type" = <"dcp">
+    | | |   "reg" = <0000e00601000000008008000000000000008506010000000040000000000000>
+
+    | | +-o iop-dcpext3-nub  <class AppleA7IOPNub, id 0x1000005e2, registered, matched, active, busy 0 (670 ms), retain 7>
+    | |       "compatible" = <"iop-nub,rtbuddy-v2">
+    | |       "name" = <"iop-dcpext3-nub">
+
+    | +-o dart-dcpext3@6340000  <class AppleARMIODevice, id 0x100000443, registered, matched, active, busy 0 (208 ms), retain 9>
+    | | |   "name" = <"dart-dcpext3">
+    | | |   "compatible" = <"dart,t8110">
+    | | |   "interrupts" = <65050000>
+    | | |   "device_type" = <"dart">
+    | | |   "reg" = <000034060100000000c000000000000000805700030000000040000000000000>
+
+    | | +-o mapper-dcpext3@17  <class IODARTMapperNub, id 0x1000005c1, registered, matched, active, busy 0 (8 ms), retain 8>
+    | |       "name" = <"mapper-dcpext3">
+    | |       "compatible" = <"iommu-mapper">
+    | |       "device_type" = <"dart-mapper">
+    | |       "reg" = <17000000>
+
+    | +-o dart-dispext3@6300000  <class AppleARMIODevice, id 0x10000047f, registered, matched, active, busy 0 (237 ms), retain 10>
+    | | |   "interrupts" = <65050000>
+    | | |   "name" = <"dart-dispext3">
+    | | |   "device_type" = <"dart">
+    | | |   "compatible" = <"dart,t8110">
+    | | |   "reg" = <000030060100000000c00000000000000040310601000000004000000000000000805700030000000040000000000000>
+
+    | | +-o mapper-dispext3@0  <class IODARTMapperNub, id 0x100000738, registered, matched, active, busy 0 (1 ms), retain 8>
+    | | |     "name" = <"mapper-dispext3">
+    | | |     "compatible" = <"iommu-mapper">
+    | | |     "device_type" = <"dart-mapper">
+    | | |     "reg" = <00000000>
+
+    | | +-o mapper-dispext3-piodma@10  <class IODARTMapperNub, id 0x10000073a, registered, matched, active, busy 0 (4 ms), retain 8>
+    | |       "name" = <"mapper-dispext3-piodma">
+    | |       "compatible" = <"iommu-mapper">
+    | |       "device_type" = <"dart-mapper">
+    | |       "reg" = <10000000>
+
+    | +-o dp-audio4  <class AppleARMIODevice, id 0x100000480, registered, matched, active, busy 0 (265 ms), retain 8>
+    | |     "device_type" = <"dp-audio4">
+    | |     "name" = <"dp-audio4">
+
+    | +-o scaler0@21000000  <class AppleARMIODevice, id 0x100000481, registered, matched, active, busy 0 (338 ms), retain 9>
+    | |     "name" = <"scaler0">
+    | |     "compatible" = <"scaler,t8101","scaler,s5l8960x">
+    | |     "interrupts" = <0b0600000d060000>
+    | |     "device_type" = <"scaler">
+    | |     "reg" = <00000021030000000080030000000000000021210300000000400000000000000040202103000000004000000000000000000020030000000080000000000000>
+
+    | +-o dart-scaler0@21260000  <class AppleARMIODevice, id 0x100000482, registered, matched, active, busy 0 (287 ms), retain 10>
+    | | |   "name" = <"dart-scaler0">
+    | | |   "compatible" = <"dart,t8110">
+    | | |   "interrupts" = <0c060000>
+    | | |   "device_type" = <"dart">
+    | | |   "reg" = <000026210300000000c000000000000000805700030000000040000000000000>
+
+    | | +-o mapper-scaler0@0  <class IODARTMapperNub, id 0x100000662, registered, matched, active, busy 0 (101 ms), retain 8>
+    | | |     "name" = <"mapper-scaler0">
+    | | |     "compatible" = <"iommu-mapper">
+    | | |     "device_type" = <"dart-mapper">
+    | | |     "reg" = <00000000>
+
+    | | +-o mapper-scaler-piodma0@1  <class IODARTMapperNub, id 0x100000663, registered, matched, active, busy 0 (100 ms), retain 8>
+    | |       "name" = <"mapper-scaler-piodma0">
+    | |       "compatible" = <"iommu-mapper">
+    | |       "device_type" = <"dart-mapper">
+    | |       "reg" = <01000000>
+
+    | +-o scaler1@87000000  <class AppleARMIODevice, id 0x100000483, registered, matched, active, busy 0 (26311 ms), retain 9>
+    | |     "name" = <"scaler1">
+    | |     "compatible" = <"scaler,t8101","scaler,s5l8960x">
+    | |     "interrupts" = <1106000013060000>
+    | |     "device_type" = <"scaler">
+    | |     "reg" = <00000087030000000080030000000000000021870300000000400000000000000040208703000000004000000000000000000086030000000080000000000000>
+
+    | +-o dart-scaler1@87260000  <class AppleARMIODevice, id 0x100000484, registered, matched, active, busy 0 (285 ms), retain 10>
+    | | |   "name" = <"dart-scaler1">
+    | | |   "compatible" = <"dart,t8110">
+    | | |   "interrupts" = <12060000>
+    | | |   "device_type" = <"dart">
+    | | |   "reg" = <0000268703000000000002000000000000805700030000000040000000000000>
+
+    | | +-o mapper-scaler1@0  <class IODARTMapperNub, id 0x1000004df, registered, matched, active, busy 0 (218 ms), retain 8>
+    | | |     "name" = <"mapper-scaler1">
+    | | |     "compatible" = <"iommu-mapper">
+    | | |     "device_type" = <"dart-mapper">
+    | | |     "reg" = <00000000>
+
+    | | +-o mapper-scaler-piodma1@1  <class IODARTMapperNub, id 0x1000004e0, registered, matched, active, busy 0 (88 ms), retain 8>
+    | |       "name" = <"mapper-scaler-piodma1">
+    | |       "compatible" = <"iommu-mapper">
+    | |       "device_type" = <"dart-mapper">
+    | |       "reg" = <01000000>
+
+    | +-o ave0@83100000  <class AppleARMIODevice, id 0x100000485, registered, matched, active, busy 0 (403 ms), retain 8>
+    | |     "name" = <"ave0">
+    | |     "compatible" = <"ave2">
+    | |     "interrupts" = <b8050000b2050000b1050000b4050000b3050000>
+    | |     "device_type" = <"ave">
+    | |     "reg" = <000010830000000000c045000000000000008083000000000000800000000000000005830000000000400000000000007802800203000000ac7d00000000000000000082000
+
+    | +-o dart-ave0@830A0000  <class AppleARMIODevice, id 0x100000486, registered, matched, active, busy 0 (284 ms), retain 9>
+    | | |   "name" = <"dart-ave0">
+    | | |   "compatible" = <"dart,t8110">
+    | | |   "interrupts" = <b5050000>
+    | | |   "device_type" = <"dart">
+    | | |   "reg" = <00000a830000000000c0000000000000000008830000000000c00000000000000040098300000000004000000000000000000b8300000000004000000000000000805700030
+
+    | | +-o mapper-ave0@0  <class IODARTMapperNub, id 0x100000585, registered, matched, active, busy 0 (149 ms), retain 8>
+    | |       "name" = <"mapper-ave0">
+    | |       "compatible" = <"iommu-mapper">
+    | |       "device_type" = <"dart-mapper">
+    | |       "reg" = <00000000>
+
+    | +-o ave1@85100000  <class AppleARMIODevice, id 0x100000487, registered, matched, active, busy 0 (363 ms), retain 8>
+    | |     "name" = <"ave1">
+    | |     "compatible" = <"ave2">
+    | |     "interrupts" = <c4050000be050000bd050000c0050000bf050000>
+    | |     "device_type" = <"ave">
+    | |     "reg" = <000010850000000000c04500000000000000808500000000000080000000000000000585000000000040000000000000a0028002030000002c0000000000000000000084000
+
+    | +-o dart-ave1@850A0000  <class AppleARMIODevice, id 0x100000488, registered, matched, active, busy 0 (179 ms), retain 9>
+    | | |   "name" = <"dart-ave1">
+    | | |   "compatible" = <"dart,t8110">
+    | | |   "interrupts" = <c1050000>
+    | | |   "device_type" = <"dart">
+    | | |   "reg" = <00000a850000000000c0000000000000000008850000000000c00000000000000040098500000000004000000000000000000b8500000000004000000000000000805700030
+
+    | | +-o mapper-ave1@0  <class IODARTMapperNub, id 0x100000550, registered, matched, active, busy 0 (55 ms), retain 8>
+    | |       "name" = <"mapper-ave1">
+    | |       "compatible" = <"iommu-mapper">
+    | |       "device_type" = <"dart-mapper">
+    | |       "reg" = <00000000>
+
+    | +-o apr0@1000000  <class AppleARMIODevice, id 0x100000489, registered, matched, active, busy 0 (338 ms), retain 9>
+    | |     "compatible" = <"apr,j0">
+    | |     "reg" = <000000010100000000400000000000000000000001000000000000010000000000000c01010000000040000000000000>
+    | |     "interrupts" = <a8070000>
+    | |     "device_type" = <"apr">
+    | |     "name" = <"apr0">
+
+    | +-o dart-apr0@1020000  <class AppleARMIODevice, id 0x10000048a, registered, matched, active, busy 0 (188 ms), retain 9>
+    | | |   "name" = <"dart-apr0">
+    | | |   "compatible" = <"dart,t8110">
+    | | |   "interrupts" = <a7070000>
+    | | |   "device_type" = <"dart">
+    | | |   "reg" = <000002010100000000c000000000000000805700030000000040000000000000>
+
+    | | +-o mapper-apr0@1  <class IODARTMapperNub, id 0x100000552, registered, matched, active, busy 0 (65 ms), retain 8>
+    | |       "name" = <"mapper-apr0">
+    | |       "compatible" = <"iommu-mapper">
+    | |       "device_type" = <"dart-mapper">
+    | |       "reg" = <01000000>
+
+    | +-o apr1@85000000  <class AppleARMIODevice, id 0x10000048b, registered, matched, active, busy 0 (337 ms), retain 9>
+    | |     "compatible" = <"apr,j1">
+    | |     "reg" = <0000008503000000004000000000000000000084030000000000000100000000>
+    | |     "interrupts" = <da070000>
+    | |     "device_type" = <"apr">
+    | |     "name" = <"apr1">
+
+    | +-o dart-apr1@85020000  <class AppleARMIODevice, id 0x10000048c, registered, matched, active, busy 0 (282 ms), retain 9>
+    | | |   "name" = <"dart-apr1">
+    | | |   "compatible" = <"dart,t8110">
+    | | |   "interrupts" = <d7070000>
+    | | |   "device_type" = <"dart">
+    | | |   "reg" = <000002850300000000c000000000000000805700030000000040000000000000>
+
+    | | +-o mapper-apr1@0  <class IODARTMapperNub, id 0x100000540, registered, matched, active, busy 0 (77 ms), retain 8>
+    | |       "name" = <"mapper-apr1">
+    | |       "compatible" = <"iommu-mapper">
+    | |       "device_type" = <"dart-mapper">
+    | |       "reg" = <00000000>
+
+    | +-o jpeg0@87000000  <class AppleARMIODevice, id 0x10000048d, registered, matched, active, busy 0 (616 ms), retain 9>
+    | |     "compatible" = <"jpeg,t8101","jpeg,s5l8920x">
+    | |     "interrupts" = <02060000>
+    | |     "reg" = <00000087020000000040040000000000>
+    | |     "device_type" = <"jpeg">
+    | |     "name" = <"jpeg0">
+
+    | +-o dart-jpeg0@87020000  <class AppleARMIODevice, id 0x10000048e, registered, matched, active, busy 0 (192 ms), retain 9>
+    | | |   "name" = <"dart-jpeg0">
+    | | |   "compatible" = <"dart,t8110">
+    | | |   "interrupts" = <03060000>
+    | | |   "device_type" = <"dart">
+    | | |   "reg" = <000002870200000000c000000000000000805700030000000040000000000000>
+
+    | | +-o mapper-jpeg0@0  <class IODARTMapperNub, id 0x100000661, registered, matched, active, busy 0 (8 ms), retain 8>
+    | |       "device_type" = <"dart-mapper">
+    | |       "reg" = <00000000>
+    | |       "name" = <"mapper-jpeg0">
+    | |       "compatible" = <"iommu-mapper">
+
+    | +-o jpeg1@87060000  <class AppleARMIODevice, id 0x10000048f, registered, matched, active, busy 0 (358 ms), retain 9>
+    | |     "compatible" = <"jpeg,t8101","jpeg,s5l8920x">
+    | |     "interrupts" = <07060000>
+    | |     "reg" = <00000687020000000040040000000000>
+    | |     "device_type" = <"jpeg">
+    | |     "name" = <"jpeg1">
+
+    | +-o dart-jpeg1@87080000  <class AppleARMIODevice, id 0x100000490, registered, matched, active, busy 0 (227 ms), retain 9>
+    | | |   "name" = <"dart-jpeg1">
+    | | |   "compatible" = <"dart,t8110">
+    | | |   "interrupts" = <08060000>
+    | | |   "device_type" = <"dart">
+    | | |   "reg" = <000008870200000000c000000000000000805700030000000040000000000000>
+
+    | | +-o mapper-jpeg1@0  <class IODARTMapperNub, id 0x100000547, registered, matched, active, busy 0 (106 ms), retain 8>
+    | |       "device_type" = <"dart-mapper">
+    | |       "reg" = <00000000>
+    | |       "name" = <"mapper-jpeg1">
+    | |       "compatible" = <"iommu-mapper">
+
+    | +-o ane0@84000000  <class AppleARMIODevice, id 0x100000491, registered, matched, active, busy 0 (1865 ms), retain 8>
+    | |     "name" = <"ane0">
+    | |     "compatible" = <"ane,t8020">
+    | |     "interrupts" = <1e040000>
+    | |     "device_type" = <"ane">
+    | |     "reg" = <000000840200000000000002000000000000280203000000008001000000000000002a0203000000004000000000000000003c0003000000000003000000000000000012000
+
+    | +-o dart-ane0@85800000  <class AppleARMIODevice, id 0x100000492, registered, matched, active, busy 0 (253 ms), retain 10>
+    | | |   "name" = <"dart-ane0">
+    | | |   "compatible" = <"dart,t8110">
+    | | |   "interrupts" = <1f040000>
+    | | |   "device_type" = <"dart">
+    | | |   "reg" = <000080850200000000c0000000000000000082850200000000c0000000000000000084850200000000c00000000000000000818502000000004000000000000000805700030
+
+    | | +-o mapper-ane0@0  <class IODARTMapperNub, id 0x1000005af, registered, matched, active, busy 0 (10 ms), retain 8>
+    | | |     "name" = <"mapper-ane0">
+    | | |     "compatible" = <"iommu-mapper">
+    | | |     "device_type" = <"dart-mapper">
+    | | |     "reg" = <00000000>
+
+    | | +-o mapper-ane0-mpm@B  <class IODARTMapperNub, id 0x1000005b0, registered, matched, active, busy 0 (43 ms), retain 8>
+    | |       "name" = <"mapper-ane0-mpm">
+    | |       "compatible" = <"iommu-mapper">
+    | |       "device_type" = <"dart-mapper">
+    | |       "reg" = <0b000000>
+
+    | +-o avd0@80000000  <class AppleARMIODevice, id 0x100000493, registered, matched, active, busy 0 (5195 ms), retain 9>
+    | |     "name" = <"avd0">
+    | |     "compatible" = <"avd,t8103","avd,t6020">
+    | |     "interrupts" = <a2050000a3050000>
+    | |     "device_type" = <"avd">
+    | |     "reg" = <00000080000000000040400100000000>
+
+    | +-o dart-avd0@81020000  <class AppleARMIODevice, id 0x100000494, registered, matched, active, busy 0 (303 ms), retain 11>
+    | | |   "name" = <"dart-avd0">
+    | | |   "compatible" = <"dart,t8110">
+    | | |   "interrupts" = <a9050000>
+    | | |   "device_type" = <"dart">
+    | | |   "reg" = <000002810000000000c000000000000000805700030000000040000000000000>
+
+    | | +-o mapper-avd0@0  <class IODARTMapperNub, id 0x10000077e, registered, matched, active, busy 0 (34 ms), retain 8>
+    | | |     "name" = <"mapper-avd0">
+    | | |     "compatible" = <"iommu-mapper">
+    | | |     "device_type" = <"dart-mapper">
+    | | |     "reg" = <00000000>
+
+    | | +-o mapper-avd0-piodma@1  <class IODARTMapperNub, id 0x10000080b, registered, matched, active, busy 0 (44 ms), retain 8>
+    | | |     "name" = <"mapper-avd0-piodma">
+    | | |     "compatible" = <"iommu-mapper">
+    | | |     "device_type" = <"dart-mapper">
+    | | |     "reg" = <01000000>
+
+    | | +-o mapper-avd0-adsbuf@2  <class IODARTMapperNub, id 0x10000094a, registered, matched, active, busy 0 (17 ms), retain 8>
+    | |       "name" = <"mapper-avd0-adsbuf">
+    | |       "compatible" = <"iommu-mapper">
+    | |       "device_type" = <"dart-mapper">
+    | |       "reg" = <02000000>
+
+    | +-o sgx@88000000  <class AppleARMIODevice, id 0x100000495, registered, matched, active, busy 0 (6563 ms), retain 9>
+    | |     "reg" = <000000880000000000807503000000000000d0880000000000c0160000000000>
+    | |     "name" = <"sgx">
+    | |     "compatible" = <"gpu,t6041">
+    | |     "interrupts" = <c9050000ca050000cb050000cc050000e1050000e3050000d8050000da050000>
+    | |     "device_type" = <"sgx">
+
+    | +-o gfx-asc@8A600000  <class AppleARMIODevice, id 0x100000496, registered, matched, active, busy 0 (364 ms), retain 9>
+    | | |   "name" = <"gfx-asc">
+    | | |   "compatible" = <"iop,ascwrap-v6">
+    | | |   "interrupts" = <de050000dd050000e0050000df050000>
+    | | |   "device_type" = <"gfx-asc">
+    | | |   "reg" = <0000608a0000000000800800000000000000058a000000000000060000000000>
+
+    | | +-o iop-gfx-nub0  <class AppleA7IOPNub, id 0x100000532, registered, matched, active, busy 0 (252 ms), retain 7>
+    | |       "compatible" = <"iop-nub,rtbuddy-v2">
+    | |       "name" = <"iop-gfx-nub0">
+
+    | +-o mapper-gfx-asc  <class AppleARMIODevice, id 0x100000497, registered, matched, active, busy 0 (108 ms), retain 9>
+    | |     "compatible" = <"iommu-mapper,gfx">
+    | |     "name" = <"mapper-gfx-asc">
+
+    | +-o sapt  <class AppleARMIODevice, id 0x100000498, registered, matched, active, busy 0 (40 ms), retain 7>
+    | |     "name" = <"sapt">
+
+    | +-o iop-audio-controller  <class AppleARMIODevice, id 0x100000499, registered, matched, active, busy 0 (131 ms), retain 17>
+    | | |   "device_type" = <"iop-audio-controller">
+    | | |   "name" = <"iop-audio-controller">
+    | | |   "compatible" = <"iop-audio,controller">
+
+    | | +-o audio-codec-input  <class IOPAudioNode, id 0x100000520, registered, matched, active, busy 0 (23 ms), retain 12>
+    | | | |   "compatible" = <"iop-adma-stream,mca">
+    | | | |   "device_type" = <"iop-audio-ns">
+    | | | |   "name" = <"audio-codec-input">
+
+    | | | +-o audio-codec-input@1301  <class AppleARMIISDevice, id 0x100000ca6, registered, matched, active, busy 0 (2 ms), retain 9>
+    | | |       "compatible" = <"audio-data,cs42l84-input">
+    | | |       "reg" = <011300000220010000000000400001000000000000000000010000000001202000000000>
+    | | |       "device_type" = <"audio-data">
+    | | |       "name" = <"audio-codec-input">
+
+    | | +-o audio-codec-output  <class IOPAudioNode, id 0x100000521, registered, matched, active, busy 0 (22 ms), retain 12>
+    | | | |   "compatible" = <"iop-adma-stream,mca">
+    | | | |   "device_type" = <"iop-audio-ns">
+    | | | |   "name" = <"audio-codec-output">
+
+    | | | +-o audio-codec-output@1301  <class AppleARMIISDevice, id 0x100000ca0, registered, matched, active, busy 0 (5 ms), retain 9>
+    | | |       "device_type" = <"audio-data">
+    | | |       "compatible" = <"audio-data,cs42l84">
+    | | |       "reg" = <011300000220010000000000400001000000000003000000000000000200202000000000>
+    | | |       "name" = <"audio-codec-output">
+
+    | | +-o audio-hp  <class IOPAudioNode, id 0x100000522, registered, matched, active, busy 0 (22 ms), retain 12>
+    | | | |   "compatible" = <"iop-adma-stream,leap">
+    | | | |   "device_type" = <"iop-audio-ns">
+    | | | |   "name" = <"audio-hp">
+
+    | | | +-o audio-hp-mic@4201  <class AppleARMIISDevice, id 0x100000ca2, registered, matched, active, busy 0 (5 ms), retain 9>
+    | | |       "compatible" = <"audio-data,external">
+    | | |       "reg" = <0142000003000100001bb700fa0001003000010000000000070000000003002001000000>
+    | | |       "device_type" = <"leap-audio-data">
+    | | |       "name" = <"audio-hp-mic">
+
+    | | +-o audio-leap-internal-loopback  <class IOPAudioNode, id 0x100000523, registered, matched, active, busy 0 (23 ms), retain 12>
+    | | | |   "compatible" = <"iop-adma-stream,leap">
+    | | | |   "device_type" = <"iop-audio-ns">
+    | | | |   "name" = <"audio-leap-internal-loopback">
+
+    | | | +-o audio-leap-internal-loopback@4201  <class AppleARMIISDevice, id 0x100000ca5, registered, matched, active, busy 0 (4 ms), retain 9>
+    | | |       "compatible" = <"audio-data,external">
+    | | |       "device_type" = <"leap-audio-data">
+    | | |       "name" = <"audio-leap-internal-loopback">
+    | | |       "reg" = <0142000002000100001bb700fa0001003000010003000000030000000202202003000000>
+
+    | | +-o audio-mca-loopback  <class IOPAudioNode, id 0x100000524, registered, matched, active, busy 0 (23 ms), retain 12>
+    | | | |   "compatible" = <"iop-adma-stream,mca">
+    | | | |   "device_type" = <"iop-audio-ns">
+    | | | |   "name" = <"audio-mca-loopback">
+
+    | | | +-o audio-mca-loopback@1201  <class AppleARMIISDevice, id 0x100000ca4, registered, matched, active, busy 0 (3 ms), retain 9>
+    | | |       "compatible" = <"audio-data,audio-loopback">
+    | | |       "reg" = <011200000f100100001bb700fa0001003000010003000000030000000202101000000000>
+    | | |       "device_type" = <"audio-data">
+    | | |       "name" = <"audio-mca-loopback">
+
+    | | +-o audio-speaker  <class IOPAudioNode, id 0x100000525, registered, matched, active, busy 0 (22 ms), retain 12>
+    | | | |   "compatible" = <"iop-adma-stream,mca">
+    | | | |   "device_type" = <"iop-audio-ns">
+    | | | |   "name" = <"audio-speaker">
+
+    | | | +-o audio-speaker@201  <class AppleARMIISDevice, id 0x100000ca7, registered, matched, active, busy 0 (0 ms), retain 9>
+    | | |       "device_type" = <"audio-data">
+    | | |       "compatible" = <"audio-data,sn012776">
+    | | |       "reg" = <010200000c100100001bb700fa000100300001003f000000ff0f0000060c181000002010>
+    | | |       "name" = <"audio-speaker">
+
+    | | +-o lp-mic-device  <class IOPAudioNode, id 0x100000526, registered, matched, active, busy 0 (22 ms), retain 10>
+    | | |     "compatible" = <"iop-audio,lp-mic-device">
+    | | |     "device_type" = <"lp-mic-device">
+    | | |     "name" = <"lp-mic-device">
+
+    | | +-o lp-mic-io-buffer-device  <class IOPAudioNode, id 0x100000527, registered, matched, active, busy 0 (22 ms), retain 10>
+    | | |     "compatible" = <"iop-audio,io-buffer-device">
+    | | |     "device_type" = <"lp-mic-io-buffer-device">
+    | | |     "name" = <"lp-mic-io-buffer-device">
+
+    | | +-o siri-listening-device  <class IOPAudioNode, id 0x100000528, registered, matched, active, busy 0 (4 ms), retain 10>
+    | |       "compatible" = <"iop-audio,client-manager-device">
+    | |       "device_type" = <"siri-listening-device">
+    | |       "name" = <"siri-listening-device">
+
+    | +-o admac-base-ns@13800000  <class AppleARMIODevice, id 0x10000049a, registered, matched, active, busy 0 (248 ms), retain 8>
+    | |     "name" = <"admac-base-ns">
+    | |     "compatible" = <"admac,t604x">
+    | |     "interrupts" = <f2020000>
+    | |     "device_type" = <"admac">
+    | |     "reg" = <0000801303000000004003000000000000803208030000000800000000000000>
+
+    | +-o admac-leap-ns@13300000  <class AppleARMIODevice, id 0x10000049b, registered, matched, active, busy 0 (302 ms), retain 8>
+    | |     "name" = <"admac-leap-ns">
+    | |     "compatible" = <"admac,t604x">
+    | |     "interrupts" = <f5020000>
+    | |     "device_type" = <"admac">
+    | |     "reg" = <0000301303000000004003000000000000803208030000000800000000000000>
+
+    | +-o smctempsensor0  <class AppleARMIODevice, id 0x10000049c, registered, matched, active, busy 0 (416 ms), retain 8>
+    | |     "name" = <"smctempsensor0">
+    | |     "compatible" = <"smc-tempsensor">
+    | |     "device_type" = <"smctempsensor">
+
+    | +-o cpu-debug-interface  <class AppleARMIODevice, id 0x10000049d, registered, matched, active, busy 0 (182 ms), retain 8>
+    | |     "name" = <"cpu-debug-interface">
+    | |     "device_type" = <"cpu-debug-interface">
+
+    | +-o dbgCPU@8700000  <class AppleARMIODevice, id 0x10000049e, registered, matched, active, busy 0 (49 ms), retain 7>
+    | |     "compatible" = <"AppleDebugCPU">
+    | |     "interrupts" = <7b020000>
+    | |     "device_type" = <"dbgCPU">
+    | |     "reg" = <0000700803000000008002000000000000005c08030000000040000000000000>
+    | |     "name" = <"dbgCPU">
+
+    | +-o nub-swd0  <class AppleARMIODevice, id 0x10000049f, registered, matched, active, busy 0 (50 ms), retain 7>
+    | |     "device_type" = <"nub-swd">
+    | |     "name" = <"nub-swd0">
+
+    | +-o pwm1@29040000  <class AppleARMIODevice, id 0x1000004a0, registered, matched, active, busy 0 (186 ms), retain 8>
+    | |     "compatible" = <"pwm,s5l8920x">
+    | |     "reg" = <00000429020000000040000000000000>
+    | |     "interrupts" = <31060000>
+    | |     "device_type" = <"pwm">
+    | |     "name" = <"pwm1">
+
+    | +-o timesync  <class AppleARMIODevice, id 0x1000004a1, registered, matched, active, busy 0 (140 ms), retain 7>
+    | |     "name" = <"timesync">
+
+    | +-o fillmore  <class AppleARMIODevice, id 0x1000004a2, registered, matched, active, busy 0 (53 ms), retain 7>
+    | |     "device_type" = <"fillmore">
+    | |     "name" = <"fillmore">
+    | |     "compatible" = <"fillmore,bt">
+
+    | +-o apple-processor-trace  <class AppleARMIODevice, id 0x1000004a3, registered, matched, active, busy 0 (269 ms), retain 8>
+    | |     "device_type" = <"apple-processor-trace">
+    | |     "name" = <"apple-processor-trace">
+    | |     "compatible" = <"apple-processor-trace,t6040">
+
+    | +-o cpu-debug-interface  <class AppleARMIODevice, id 0x1000004a4, registered, matched, active, busy 0 (107 ms), retain 8>
+    |       "device_type" = <"cpu-debug-interface">
+    |       "name" = <"cpu-debug-interface">
+
+    +-o buttons  <class IOPlatformDevice, id 0x100000331, registered, matched, active, busy 0 (671 ms), retain 8>
+    |     "compatible" = <"buttons">
+    |     "device_type" = <"buttons">
+    |     "name" = <"buttons">
+
+    +-o port-usb-c-1  <class IOPlatformDevice, id 0x100000332, registered, matched, active, busy 0 (1 ms), retain 7>
+    |     "compatible" = <"dock,usb-c">
+    |     "name" = <"port-usb-c-1">
+    |     "device_type" = <"port-component-usb-c">
+
+    +-o port-usb-c-2  <class IOPlatformDevice, id 0x100000333, registered, matched, active, busy 0 (1 ms), retain 7>
+    |     "compatible" = <"dock,usb-c">
+    |     "name" = <"port-usb-c-2">
+    |     "device_type" = <"port-component-usb-c">
+
+    +-o port-usb-c-3  <class IOPlatformDevice, id 0x100000334, registered, matched, active, busy 0 (58 ms), retain 7>
+    |     "compatible" = <"dock,usb-c">
+    |     "name" = <"port-usb-c-3">
+    |     "device_type" = <"port-component-usb-c">
+
+    +-o port-hdmi0  <class IOPlatformDevice, id 0x100000335, registered, matched, active, busy 0 (0 ms), retain 6>
+    |     "device_type" = <"port-component-hdmi">
+    |     "name" = <"port-hdmi0">
+
+    +-o port-magsafe3-1  <class IOPlatformDevice, id 0x100000336, registered, matched, active, busy 0 (9 ms), retain 7>
+    |     "device_type" = <"port-component-magsafe3">
+    |     "name" = <"port-magsafe3-1">
+
+    +-o backlight  <class IOPlatformDevice, id 0x100000337, registered, matched, active, busy 0 (547 ms), retain 8>
+    | |   "name" = <"backlight">
+    | |   "device_type" = <"backlight">
+
+    | +-o twodbl  <class IOService, id 0x1000002e2, !registered, !matched, active, busy 0, retain 4>
+    |       "name" = <"twodbl">
+
+    +-o pcie-sdreader-helper  <class IOPlatformDevice, id 0x100000338, registered, matched, active, busy 0 (890 ms), retain 7>
+    |     "name" = <"pcie-sdreader-helper">
+    |     "device_type" = <"pcie-sdreader-helper">
+
+    +-o sacm  <class IOPlatformDevice, id 0x100000339, registered, matched, active, busy 0 (0 ms), retain 7>
+    |     "compatible" = <"sacm,1">
+    |     "name" = <"sacm">
+
+    +-o defaults  <class IOPlatformDevice, id 0x10000033a, registered, matched, active, busy 0 (854 ms), retain 21>
+    |     "name" = <"defaults">
+
+    +-o product  <class IOPlatformDevice, id 0x10000033b, registered, matched, active, busy 0 (41 ms), retain 22>
+    | |   "name" = <"product">
+
+    | +-o camera  <class IOService, id 0x1000002e7, !registered, !matched, active, busy 0, retain 4>
+    | |     "name" = <"camera">
+
+    | +-o audio  <class IOService, id 0x1000002e8, !registered, !matched, active, busy 0, retain 12>
+    |       "name" = <"audio">
+
+    +-o iboot-syscfg  <class IOPlatformDevice, id 0x10000033c, registered, matched, active, busy 0 (45 ms), retain 7>
+    | |   "name" = <"iboot-syscfg">
+
+    | +-o manifest-entitlements  <class IOService, id 0x1000002ea, !registered, !matched, active, busy 0, retain 4>
+    |       "name" = <"manifest-entitlements">
+
+    +-o filesystems-props  <class IOPlatformDevice, id 0x10000033d, registered, matched, active, busy 0 (53 ms), retain 6>
+          "name" = <"filesystems-props">

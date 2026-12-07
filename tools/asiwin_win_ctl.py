@@ -1,0 +1,939 @@
+#!/usr/bin/env python3
+"""
+AsiWin Live Host <-> Windows 11 ARM64 VLink Controller (`tools/asiwin_win_ctl.py`).
+
+Speaks the length-prefixed "VLNK" framed binary protocol over the EL2 VLink USB-C CDC port
+(`/dev/cu.usbmodemJYP7XYVJC93`) directly to `AsiWinAgent.exe` inside live Windows 11 ARM64.
+
+Wire Protocol ("VLNK", little-endian):
+  struct vlink_hdr {
+      uint32_t magic;        // 0x4B4E4C56 ("VLNK")
+      uint32_t cmd;          // VLINK_CMD_* or (0x80000000|cmd) OK / (0xC0000000|cmd) ERR
+      uint32_t seq;          // Monotonic sequence number echoed by agent
+      uint32_t payload_len;  // <= 4 MiB
+      uint32_t crc32;        // IEEE 802.3 CRC-32 over header[0..16) + payload[0..payload_len)
+  };
+
+Subcommands:
+  ping         Query hostname, OS build, uptime, SafeBoot status, and VLink status
+  exec         Execute a command via cmd.exe /c and return exit code + stdout/stderr
+  upload       Upload a local file to Windows with per-chunk + read-back CRC-32 verification
+  download     Download a file from Windows with per-chunk CRC-32 verification
+  diag         Run asiwin_diag.exe --all (+ optional pnputil problem check) and collect report
+  swap-driver  Upload & install a signed ARM64 driver package (.sys/.inf/.cat) via pnputil
+  test-vhdx    Create/mount a 1-shot Differencing VHDX, optionally inject driver, set bootsequence
+  rollback     Clear bootsequence / remove staged driver / restore Golden {default} boot entry
+  sac          Interact with Windows EMS/SAC serial console (/dev/cu.usbmodemJYP7XYVJC92)
+  kd-bridge    Bridge USB-C KD serial port (/dev/cu.usbmodemJYP7XYVJC92) to local TCP for WinDbg
+"""
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import select
+import socket
+import stat
+import struct
+import sys
+import threading
+import time
+import zlib
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any, Callable
+
+DEFAULT_VLINK_DEV = "/dev/cu.usbmodemJYP7XYVJC93"
+DEFAULT_SAC_DEV = "/dev/cu.usbmodemJYP7XYVJC92"
+DEFAULT_KD_DEV = "/dev/cu.usbmodemJYP7XYVJC92"
+DEFAULT_SIGNED_ROOT = Path("/Volumes/w11-dev/drivers-build/wdk-signed")
+
+VLINK_MAGIC = 0x4B4E4C56  # "VLNK" little-endian
+VLINK_MAGIC_BYTES = b"VLNK"
+VLINK_HDR_FMT = "<5I"
+VLINK_HDR_SIZE = struct.calcsize(VLINK_HDR_FMT)  # 20 bytes
+VLINK_MAX_PAYLOAD = 4 * 1024 * 1024
+VLINK_DEFAULT_CHUNK = 256 * 1024
+
+VLINK_CMD_PING = 0x00000001
+VLINK_CMD_EXEC = 0x00000002
+VLINK_CMD_UPLOAD = 0x00000003
+VLINK_CMD_DOWNLOAD = 0x00000004
+VLINK_CMD_REBOOT = 0x00000005
+
+VLINK_RESP_OK_BIT = 0x80000000
+VLINK_RESP_ERR_BIT = 0xC0000000
+
+VLINK_EXEC_FLAG_TIMEOUT = 0x00000001
+VLINK_EXEC_FLAG_TRUNCATED = 0x00000002
+
+VLINK_UPLOAD_FLAG_APPEND = 0x00000001
+
+VLINK_REBOOT_FLAG_FORCE = 0x00000001
+VLINK_REBOOT_FLAG_POWEROFF = 0x00000002
+
+
+class VLinkError(RuntimeError):
+    """Base error for VLink transport or remote agent failures."""
+
+
+class VLinkProtocolError(VLinkError):
+    """Frame synchronization, header, length, or CRC-32 error."""
+
+
+class VLinkRemoteError(VLinkError):
+    """Remote AsiWinAgent returned VLINK_RESP_ERR."""
+
+    def __init__(self, cmd: int, seq: int, message: str):
+        super().__init__(f"VLink remote error (cmd=0x{cmd:x}, seq={seq}): {message}")
+        self.cmd = cmd
+        self.seq = seq
+        self.remote_message = message
+
+
+@dataclass(frozen=True)
+class VLinkFrame:
+    magic: int
+    cmd: int
+    seq: int
+    payload: bytes
+    crc32: int
+
+    @property
+    def is_response(self) -> bool:
+        return bool(self.cmd & VLINK_RESP_OK_BIT)
+
+    @property
+    def is_error(self) -> bool:
+        return (self.cmd & VLINK_RESP_ERR_BIT) == VLINK_RESP_ERR_BIT
+
+    @property
+    def base_cmd(self) -> int:
+        return self.cmd & 0x3FFFFFFF
+
+
+def assert_safe_tty(device: str) -> str:
+    """Allow ONLY /dev/cu.usbmodem* serial TTYs; refuse disks, block devices, and built-in ports."""
+    norm = os.path.normpath(device)
+    if not norm.startswith("/dev/cu.usbmodem"):
+        raise ValueError(
+            f"REFUSED unsafe serial device {device!r}: only /dev/cu.usbmodem* USB-C CDC TTYs are allowed"
+        )
+    name = os.path.basename(norm)
+    lower = name.lower()
+    if len(name) <= len("cu.usbmodem"):
+        raise ValueError(f"REFUSED incomplete usbmodem device {device!r}")
+    if any(bad in lower for bad in ("disk", "nvme", "rdisk", "null", "zero", "mem", "kmem")):
+        raise ValueError(f"REFUSED unsafe device name {device!r}")
+    if os.path.islink(norm):
+        resolved = os.path.realpath(norm)
+        if not resolved.startswith("/dev/cu.usbmodem"):
+            raise ValueError(f"REFUSED symlinked device {device!r} -> {resolved!r}")
+    if os.path.exists(norm):
+        st = os.stat(norm)
+        if stat.S_ISBLK(st.st_mode):
+            raise ValueError(f"REFUSED block device {device!r}")
+    return norm
+
+
+def crc32_bytes(data: bytes) -> int:
+    """IEEE 802.3 CRC-32 matching AsiWinAgent.c crc32_buf()."""
+    return zlib.crc32(data) & 0xFFFFFFFF
+
+
+def compute_frame_crc(magic: int, cmd: int, seq: int, payload: bytes) -> int:
+    """Compute IEEE 802.3 CRC-32 over header[0..16) + payload."""
+    hdr_prefix = struct.pack("<4I", magic, cmd, seq, len(payload))
+    return crc32_bytes(hdr_prefix + payload)
+
+
+def pack_frame(cmd: int, seq: int, payload: bytes = b"") -> bytes:
+    """Pack a validated VLNK frame into wire bytes."""
+    if len(payload) > VLINK_MAX_PAYLOAD:
+        raise VLinkProtocolError(f"payload length {len(payload)} exceeds VLINK_MAX_PAYLOAD ({VLINK_MAX_PAYLOAD})")
+    crc = compute_frame_crc(VLINK_MAGIC, cmd, seq, payload)
+    header = struct.pack(VLINK_HDR_FMT, VLINK_MAGIC, cmd, seq, len(payload), crc)
+    return header + payload
+
+
+def unpack_frame(raw: bytes) -> VLinkFrame:
+    """Unpack and validate a single VLNK frame from a complete byte buffer."""
+    if len(raw) < VLINK_HDR_SIZE:
+        raise VLinkProtocolError(f"frame too short ({len(raw)} < {VLINK_HDR_SIZE})")
+    magic, cmd, seq, payload_len, crc = struct.unpack_from(VLINK_HDR_FMT, raw, 0)
+    if magic != VLINK_MAGIC:
+        raise VLinkProtocolError(f"invalid VLNK magic 0x{magic:08x} (expected 0x{VLINK_MAGIC:08x})")
+    if payload_len > VLINK_MAX_PAYLOAD:
+        raise VLinkProtocolError(f"oversized VLNK payload_len {payload_len}")
+    if len(raw) < VLINK_HDR_SIZE + payload_len:
+        raise VLinkProtocolError(
+            f"truncated VLNK frame: have {len(raw)} bytes, need {VLINK_HDR_SIZE + payload_len}"
+        )
+    payload = raw[VLINK_HDR_SIZE : VLINK_HDR_SIZE + payload_len]
+    expected_crc = compute_frame_crc(magic, cmd, seq, payload)
+    if crc != expected_crc:
+        raise VLinkProtocolError(
+            f"VLNK frame CRC-32 mismatch (got=0x{crc:08x}, expected=0x{expected_crc:08x})"
+        )
+    return VLinkFrame(magic=magic, cmd=cmd, seq=seq, payload=payload, crc32=crc)
+
+
+def read_frame_from_stream(
+    read_fn: Callable[[int], bytes],
+    timeout_s: float = 15.0,
+) -> VLinkFrame:
+    """Read and synchronize one validated VLNK frame from a streaming byte reader."""
+    deadline = time.monotonic() + timeout_s
+
+    def read_exact(n: int) -> bytes:
+        buf = bytearray()
+        while len(buf) < n:
+            if time.monotonic() > deadline:
+                raise TimeoutError(f"Timed out waiting for {n} bytes on VLink (received {len(buf)})")
+            chunk = read_fn(n - len(buf))
+            if chunk:
+                buf.extend(chunk)
+            else:
+                time.sleep(0.005)
+        return bytes(buf)
+
+    # Synchronize on 4-byte "VLNK" magic, skipping any leading noise
+    matched = 0
+    while matched < 4:
+        b = read_exact(1)
+        if b[0] == VLINK_MAGIC_BYTES[matched]:
+            matched += 1
+        elif b[0] == VLINK_MAGIC_BYTES[0]:
+            matched = 1
+        else:
+            matched = 0
+
+    hdr_rest = read_exact(VLINK_HDR_SIZE - 4)
+    magic, cmd, seq, payload_len, crc = struct.unpack(VLINK_HDR_FMT, VLINK_MAGIC_BYTES + hdr_rest)
+    if payload_len > VLINK_MAX_PAYLOAD:
+        raise VLinkProtocolError(f"oversized VLNK payload_len {payload_len}")
+    payload = read_exact(payload_len) if payload_len > 0 else b""
+    expected_crc = compute_frame_crc(magic, cmd, seq, payload)
+    if crc != expected_crc:
+        raise VLinkProtocolError(
+            f"VLNK stream CRC-32 mismatch on cmd=0x{cmd:x} seq={seq} "
+            f"(got=0x{crc:08x}, expected=0x{expected_crc:08x})"
+        )
+    return VLinkFrame(magic=magic, cmd=cmd, seq=seq, payload=payload, crc32=crc)
+
+
+# ============================================================================
+# Command Payload Encoders / Decoders
+# ============================================================================
+
+
+def encode_exec_request(command: str, timeout_ms: int = 60000) -> bytes:
+    cmd_bytes = command.encode("utf-8")
+    return struct.pack("<II", int(timeout_ms), len(cmd_bytes)) + cmd_bytes
+
+
+def decode_exec_response(payload: bytes) -> dict[str, Any]:
+    if len(payload) < 12:
+        raise VLinkProtocolError(f"EXEC response too short ({len(payload)} < 12)")
+    exit_code_u32, flags, out_len = struct.unpack_from("<III", payload, 0)
+    if 12 + out_len > len(payload):
+        raise VLinkProtocolError(f"EXEC response truncated (out_len={out_len}, payload={len(payload)})")
+    exit_code = struct.unpack("<i", struct.pack("<I", exit_code_u32))[0]
+    output_bytes = payload[12 : 12 + out_len]
+    return {
+        "exit_code": exit_code,
+        "flags": flags,
+        "timed_out": bool(flags & VLINK_EXEC_FLAG_TIMEOUT),
+        "truncated": bool(flags & VLINK_EXEC_FLAG_TRUNCATED),
+        "output_bytes": output_bytes,
+        "output": output_bytes.decode("utf-8", errors="replace"),
+    }
+
+
+def encode_upload_request(remote_path: str, data: bytes, append: bool = False) -> bytes:
+    path_bytes = remote_path.encode("utf-8")
+    flags = VLINK_UPLOAD_FLAG_APPEND if append else 0
+    data_crc = crc32_bytes(data)
+    return struct.pack("<IIII", flags, data_crc, len(path_bytes), len(data)) + path_bytes + data
+
+
+def decode_upload_response(payload: bytes) -> dict[str, Any]:
+    if len(payload) < 12:
+        raise VLinkProtocolError(f"UPLOAD response too short ({len(payload)} < 12)")
+    written, verified_crc, win32_err = struct.unpack_from("<III", payload, 0)
+    return {
+        "bytes_written": written,
+        "verified_crc32": verified_crc,
+        "win32_error": win32_err,
+    }
+
+
+def encode_download_request(remote_path: str, offset: int = 0, max_bytes: int = VLINK_DEFAULT_CHUNK) -> bytes:
+    path_bytes = remote_path.encode("utf-8")
+    return struct.pack("<QII", int(offset), int(max_bytes), len(path_bytes)) + path_bytes
+
+
+def decode_download_response(payload: bytes) -> dict[str, Any]:
+    if len(payload) < 24:
+        raise VLinkProtocolError(f"DOWNLOAD response too short ({len(payload)} < 24)")
+    total_size, offset, data_len, data_crc = struct.unpack_from("<QQII", payload, 0)
+    if 24 + data_len > len(payload):
+        raise VLinkProtocolError(f"DOWNLOAD response truncated (data_len={data_len}, payload={len(payload)})")
+    data = payload[24 : 24 + data_len]
+    actual_crc = crc32_bytes(data)
+    if actual_crc != data_crc:
+        raise VLinkProtocolError(
+            f"DOWNLOAD chunk CRC-32 mismatch @ offset={offset} "
+            f"(got=0x{actual_crc:08x}, expected=0x{data_crc:08x})"
+        )
+    return {
+        "total_size": total_size,
+        "offset": offset,
+        "data_len": data_len,
+        "data_crc32": data_crc,
+        "data": data,
+    }
+
+
+def encode_reboot_request(force: bool = False, poweroff: bool = False, delay_sec: int = 1) -> bytes:
+    flags = 0
+    if force:
+        flags |= VLINK_REBOOT_FLAG_FORCE
+    if poweroff:
+        flags |= VLINK_REBOOT_FLAG_POWEROFF
+    return struct.pack("<II", flags, int(delay_sec))
+
+
+# ============================================================================
+# Serial Transport & VLinkClient
+# ============================================================================
+
+
+class SerialVLinkTransport:
+    """pyserial wrapper for /dev/cu.usbmodem* VLink CDC transport."""
+
+    def __init__(self, device: str, baudrate: int = 115200, timeout: float = 0.25):
+        self.device = assert_safe_tty(device)
+        import serial
+
+        self._ser = serial.Serial(self.device, baudrate=baudrate, timeout=timeout, write_timeout=10.0)
+        try:
+            self._ser.reset_input_buffer()
+        except Exception:
+            pass
+
+    def read(self, n: int) -> bytes:
+        return bytes(self._ser.read(n))
+
+    def write(self, data: bytes) -> int:
+        written = 0
+        view = memoryview(data)
+        while written < len(data):
+            chunk = view[written : written + 16384]
+            w = self._ser.write(chunk)
+            written += w if w else len(chunk)
+        self._ser.flush()
+        return written
+
+    def close(self) -> None:
+        try:
+            self._ser.close()
+        except Exception:
+            pass
+
+    def __enter__(self) -> "SerialVLinkTransport":
+        return self
+
+    def __exit__(self, exc_type: Any, exc: Any, tb: Any) -> None:
+        self.close()
+
+
+class VLinkClient:
+    """High-level VLNK RPC client operating over any read/write byte transport."""
+
+    def __init__(self, transport: Any, default_timeout_s: float = 30.0):
+        self._transport = transport
+        self._seq = 0
+        self._default_timeout_s = default_timeout_s
+
+    def _next_seq(self) -> int:
+        self._seq = (self._seq + 1) & 0xFFFFFFFF
+        if self._seq == 0:
+            self._seq = 1
+        return self._seq
+
+    def request(self, cmd: int, payload: bytes = b"", timeout_s: float | None = None) -> VLinkFrame:
+        seq = self._next_seq()
+        frame_bytes = pack_frame(cmd, seq, payload)
+        self._transport.write(frame_bytes)
+        t_out = timeout_s if timeout_s is not None else self._default_timeout_s
+        deadline = time.monotonic() + t_out
+        while True:
+            rem = max(0.1, deadline - time.monotonic())
+            resp = read_frame_from_stream(self._transport.read, timeout_s=rem)
+            if resp.seq != seq:
+                if time.monotonic() >= deadline:
+                    raise TimeoutError(f"Timed out waiting for reply seq={seq} (last seq={resp.seq})")
+                continue
+            if resp.is_error:
+                msg = resp.payload.decode("utf-8", errors="replace")
+                raise VLinkRemoteError(cmd, seq, msg)
+            if not resp.is_response or resp.base_cmd != cmd:
+                raise VLinkProtocolError(
+                    f"Unexpected VLNK reply cmd=0x{resp.cmd:08x} for request cmd=0x{cmd:08x}"
+                )
+            return resp
+
+    def ping(self, timeout_s: float = 5.0) -> dict[str, Any]:
+        resp = self.request(VLINK_CMD_PING, b"", timeout_s=timeout_s)
+        try:
+            return json.loads(resp.payload.decode("utf-8"))
+        except Exception as exc:
+            raise VLinkProtocolError(f"Invalid PING JSON payload: {exc}") from exc
+
+    def exec(self, command: str, timeout_ms: int = 60000) -> dict[str, Any]:
+        req = encode_exec_request(command, timeout_ms=timeout_ms)
+        resp = self.request(VLINK_CMD_EXEC, req, timeout_s=(timeout_ms / 1000.0) + 15.0)
+        return decode_exec_response(resp.payload)
+
+    def upload_bytes(
+        self, remote_path: str, data: bytes, chunk_size: int = VLINK_DEFAULT_CHUNK
+    ) -> dict[str, Any]:
+        if chunk_size <= 0 or chunk_size > VLINK_MAX_PAYLOAD - 1024:
+            raise ValueError(f"Invalid chunk_size {chunk_size}")
+        total_crc = crc32_bytes(data)
+        if len(data) == 0:
+            req = encode_upload_request(remote_path, b"", append=False)
+            resp = decode_upload_response(self.request(VLINK_CMD_UPLOAD, req).payload)
+            return {
+                "remote_path": remote_path,
+                "bytes_written": resp["bytes_written"],
+                "crc32": total_crc,
+                "chunks": 1,
+            }
+
+        written_total = 0
+        chunks = 0
+        for off in range(0, len(data), chunk_size):
+            part = data[off : off + chunk_size]
+            part_crc = crc32_bytes(part)
+            req = encode_upload_request(remote_path, part, append=(off > 0))
+            resp = decode_upload_response(self.request(VLINK_CMD_UPLOAD, req, timeout_s=30.0).payload)
+            if resp["bytes_written"] != len(part) or resp["verified_crc32"] != part_crc:
+                raise VLinkProtocolError(
+                    f"UPLOAD verification mismatch @ offset={off}: "
+                    f"written={resp['bytes_written']}/{len(part)}, "
+                    f"crc=0x{resp['verified_crc32']:08x}/0x{part_crc:08x}"
+                )
+            written_total += resp["bytes_written"]
+            chunks += 1
+
+        return {
+            "remote_path": remote_path,
+            "bytes_written": written_total,
+            "crc32": total_crc,
+            "chunks": chunks,
+        }
+
+    def upload_file(
+        self, local_path: Path, remote_path: str, chunk_size: int = VLINK_DEFAULT_CHUNK
+    ) -> dict[str, Any]:
+        data = Path(local_path).read_bytes()
+        return self.upload_bytes(remote_path, data, chunk_size=chunk_size)
+
+    def download_bytes(
+        self, remote_path: str, chunk_size: int = VLINK_DEFAULT_CHUNK
+    ) -> tuple[bytes, int]:
+        out = bytearray()
+        offset = 0
+        while True:
+            req = encode_download_request(remote_path, offset=offset, max_bytes=chunk_size)
+            resp = decode_download_response(self.request(VLINK_CMD_DOWNLOAD, req, timeout_s=30.0).payload)
+            out.extend(resp["data"])
+            offset += resp["data_len"]
+            if resp["data_len"] == 0 or offset >= resp["total_size"]:
+                break
+        data = bytes(out)
+        return data, crc32_bytes(data)
+
+    def download_file(
+        self, remote_path: str, local_path: Path, chunk_size: int = VLINK_DEFAULT_CHUNK
+    ) -> dict[str, Any]:
+        data, crc = self.download_bytes(remote_path, chunk_size=chunk_size)
+        dst = Path(local_path)
+        dst.parent.mkdir(parents=True, exist_ok=True)
+        dst.write_bytes(data)
+        return {"remote_path": remote_path, "local_path": str(dst), "bytes": len(data), "crc32": crc}
+
+    def reboot(self, force: bool = False, poweroff: bool = False, delay_sec: int = 1) -> dict[str, Any]:
+        req = encode_reboot_request(force=force, poweroff=poweroff, delay_sec=delay_sec)
+        resp = self.request(VLINK_CMD_REBOOT, req, timeout_s=10.0)
+        try:
+            return json.loads(resp.payload.decode("utf-8"))
+        except Exception:
+            return {"rebooting": True}
+
+
+# ============================================================================
+# Subcommand Implementations
+# ============================================================================
+
+
+def _open_client(dev: str, timeout_s: float = 30.0) -> tuple[SerialVLinkTransport, VLinkClient]:
+    transport = SerialVLinkTransport(dev)
+    return transport, VLinkClient(transport, default_timeout_s=timeout_s)
+
+
+def cmd_ping(args: argparse.Namespace) -> int:
+    with SerialVLinkTransport(args.dev) as tr:
+        ctl = VLinkClient(tr)
+        info = ctl.ping(timeout_s=args.timeout)
+    if args.json:
+        print(json.dumps(info, indent=2))
+    else:
+        up_s = int(info.get("uptime_ms", 0)) / 1000.0
+        print(
+            f"[VLINK-PING] host={info.get('hostname')} | os={info.get('os_build')} | "
+            f"uptime={up_s:.1f}s | safeboot={info.get('safeboot_name')} ({info.get('safeboot')}) | "
+            f"agent={info.get('agent_version')}"
+        )
+    return 0
+
+
+def cmd_exec(args: argparse.Namespace) -> int:
+    cmd_str = " ".join(args.command) if isinstance(args.command, list) else str(args.command)
+    with SerialVLinkTransport(args.dev) as tr:
+        ctl = VLinkClient(tr)
+        res = ctl.exec(cmd_str, timeout_ms=int(args.timeout * 1000))
+    if args.json:
+        out_doc = {k: v for k, v in res.items() if k != "output_bytes"}
+        print(json.dumps(out_doc, indent=2))
+    else:
+        if res["output"]:
+            sys.stdout.write(res["output"])
+            if not res["output"].endswith("\n"):
+                sys.stdout.write("\n")
+            sys.stdout.flush()
+        if res["timed_out"]:
+            print(f"[VLINK-EXEC] TIMED OUT after {args.timeout}s", file=sys.stderr)
+    return 0 if res["exit_code"] == 0 else (res["exit_code"] & 0xFF or 1)
+
+
+def cmd_upload(args: argparse.Namespace) -> int:
+    local_p = Path(args.local_path)
+    if not local_p.is_file():
+        print(f"[ERROR] Local file not found: {local_p}", file=sys.stderr)
+        return 1
+    with SerialVLinkTransport(args.dev) as tr:
+        ctl = VLinkClient(tr)
+        res = ctl.upload_file(local_p, args.remote_path, chunk_size=args.chunk_size)
+    if args.json:
+        print(json.dumps(res, indent=2))
+    else:
+        print(
+            f"[VLINK-UPLOAD] {local_p} -> {res['remote_path']} "
+            f"({res['bytes_written']} B, {res['chunks']} chunk(s), crc32=0x{res['crc32']:08x})"
+        )
+    return 0
+
+
+def cmd_download(args: argparse.Namespace) -> int:
+    if os.path.normpath(str(args.local_path)).startswith("/dev"):
+        raise ValueError(f"REFUSED unsafe local destination: {args.local_path}")
+    with SerialVLinkTransport(args.dev) as tr:
+        ctl = VLinkClient(tr)
+        res = ctl.download_file(args.remote_path, Path(args.local_path), chunk_size=args.chunk_size)
+    if args.json:
+        print(json.dumps(res, indent=2))
+    else:
+        print(
+            f"[VLINK-DOWNLOAD] {res['remote_path']} -> {res['local_path']} "
+            f"({res['bytes']} B, crc32=0x{res['crc32']:08x})"
+        )
+    return 0
+
+
+def cmd_diag(args: argparse.Namespace) -> int:
+    diag_cmd = f'"{args.diag_exe}" --all'
+    if args.full:
+        diag_cmd += " & echo === PNPUTIL-PROBLEM === & pnputil /enum-devices /problem"
+    with SerialVLinkTransport(args.dev) as tr:
+        ctl = VLinkClient(tr)
+        res = ctl.exec(diag_cmd, timeout_ms=int(args.timeout * 1000))
+    if args.out:
+        out_p = Path(args.out)
+        out_p.parent.mkdir(parents=True, exist_ok=True)
+        out_p.write_text(res["output"], encoding="utf-8")
+    if args.json:
+        print(
+            json.dumps(
+                {
+                    "exit_code": res["exit_code"],
+                    "timed_out": res["timed_out"],
+                    "output": res["output"],
+                    "saved_to": args.out,
+                },
+                indent=2,
+            )
+        )
+    else:
+        sys.stdout.write(res["output"])
+        if res["output"] and not res["output"].endswith("\n"):
+            sys.stdout.write("\n")
+    return 0 if res["exit_code"] == 0 else (res["exit_code"] & 0xFF or 1)
+
+
+def resolve_driver_package_files(driver: str, pkg_dir: str | None, signed_root: Path) -> tuple[Path, list[Path]]:
+    """Locate .sys/.inf/.cat files for a driver package."""
+    root = Path(pkg_dir) if pkg_dir else (signed_root / driver)
+    if not root.is_dir():
+        raise FileNotFoundError(f"Signed driver package directory not found: {root}")
+    files = sorted(
+        p for p in root.iterdir()
+        if p.is_file() and p.suffix.lower() in (".sys", ".inf", ".cat", ".dll", ".json")
+    )
+    if not any(p.suffix.lower() == ".inf" for p in files):
+        raise FileNotFoundError(f"No .inf file found in driver package directory: {root}")
+    return root, files
+
+
+def cmd_swap_driver(args: argparse.Namespace) -> int:
+    pkg_root, files = resolve_driver_package_files(args.driver, args.pkg_dir, Path(args.signed_root))
+    inf_file = next(p for p in files if p.suffix.lower() == ".inf")
+    remote_dir = f"{args.stage_dir.rstrip(chr(92))}\\{args.driver}"
+
+    with SerialVLinkTransport(args.dev) as tr:
+        ctl = VLinkClient(tr)
+        uploaded = []
+        for f in files:
+            rpath = f"{remote_dir}\\{f.name}"
+            res = ctl.upload_file(f, rpath)
+            uploaded.append(res)
+            if not args.json:
+                print(f"[SWAP-DRIVER] Uploaded {f.name} -> {rpath} (crc32=0x{res['crc32']:08x})")
+
+        remote_inf = f"{remote_dir}\\{inf_file.name}"
+        install_cmd = f'pnputil /add-driver "{remote_inf}" /install'
+        res_inst = ctl.exec(install_cmd, timeout_ms=90000)
+        res_prob = ctl.exec("pnputil /enum-devices /problem", timeout_ms=30000)
+
+        rebooted = False
+        if args.reboot and res_inst["exit_code"] in (0, 3010):
+            ctl.reboot(force=args.force, delay_sec=1)
+            rebooted = True
+
+    report = {
+        "driver": args.driver,
+        "package_dir": str(pkg_root),
+        "remote_dir": remote_dir,
+        "uploaded": uploaded,
+        "install_exit_code": res_inst["exit_code"],
+        "install_output": res_inst["output"],
+        "problem_devices_output": res_prob["output"],
+        "rebooted": rebooted,
+    }
+    if args.json:
+        print(json.dumps(report, indent=2))
+    else:
+        print(res_inst["output"])
+        print(f"[SWAP-DRIVER] pnputil exit_code={res_inst['exit_code']} (rebooted={rebooted})")
+    return 0 if res_inst["exit_code"] in (0, 3010) else 1
+
+
+def build_test_vhdx_commands(
+    parent_vhdx: str,
+    diff_vhdx: str,
+    bcd_guid: str | None = None,
+    stage_driver_dir: str | None = None,
+) -> list[str]:
+    """Build Windows-side commands to create a 1-shot Differencing VHDX and arm bootsequence."""
+    cmds: list[str] = []
+    # Create differencing VHDX via diskpart script
+    cmds.append(
+        f'del /f /q "{diff_vhdx}" 2>nul & '
+        f'(echo create vdisk file="{diff_vhdx}" parent="{parent_vhdx}"& '
+        f'echo select vdisk file="{diff_vhdx}"& '
+        f'echo attach vdisk& '
+        f'echo exit) > "%TEMP%\\asiwin_mkdiff.dp" & '
+        f'diskpart /s "%TEMP%\\asiwin_mkdiff.dp"'
+    )
+    if stage_driver_dir:
+        cmds.append(
+            f'dism /Image:V:\\ /Add-Driver /Driver:"{stage_driver_dir}" /Recurse /ForceUnsigned'
+        )
+    cmds.append(
+        f'(echo select vdisk file="{diff_vhdx}"& echo detach vdisk& echo exit) > "%TEMP%\\asiwin_detach.dp" & '
+        f'diskpart /s "%TEMP%\\asiwin_detach.dp"'
+    )
+    if bcd_guid:
+        cmds.append(f'bcdedit /bootsequence {bcd_guid}')
+    else:
+        cmds.append(f'C:\\AsiWin\\setup_4entry_bcd.cmd /vhdx "{diff_vhdx}" /oneshot')
+    return cmds
+
+
+def cmd_test_vhdx(args: argparse.Namespace) -> int:
+    stage_dir = None
+    with SerialVLinkTransport(args.dev) as tr:
+        ctl = VLinkClient(tr)
+        if args.driver:
+            _, files = resolve_driver_package_files(args.driver, args.pkg_dir, Path(args.signed_root))
+            stage_dir = f"C:\\AsiWinStage\\{args.driver}"
+            for f in files:
+                ctl.upload_file(f, f"{stage_dir}\\{f.name}")
+
+        cmds = build_test_vhdx_commands(
+            parent_vhdx=args.parent,
+            diff_vhdx=args.diff,
+            bcd_guid=args.bcd_guid,
+            stage_driver_dir=stage_dir,
+        )
+        results = []
+        for c in cmds:
+            r = ctl.exec(c, timeout_ms=120000)
+            results.append({"cmd": c, "exit_code": r["exit_code"], "output": r["output"]})
+            if not args.json:
+                print(f"[TEST-VHDX] rc={r['exit_code']} :: {c}")
+                if r["output"].strip():
+                    print(r["output"].strip())
+            if r["exit_code"] != 0:
+                if args.json:
+                    print(json.dumps({"ok": False, "steps": results}, indent=2))
+                return 1
+
+        if args.reboot:
+            ctl.reboot(force=True, delay_sec=1)
+
+    if args.json:
+        print(json.dumps({"ok": True, "steps": results, "rebooted": bool(args.reboot)}, indent=2))
+    return 0
+
+
+def cmd_rollback(args: argparse.Namespace) -> int:
+    cmds: list[str] = []
+    if args.clear_bootsequence:
+        cmds.append("bcdedit /deletevalue {bootmgr} bootsequence")
+    if args.driver_inf:
+        cmds.append(f'pnputil /delete-driver "{args.driver_inf}" /uninstall /force')
+    if not cmds:
+        cmds.append("bcdedit /deletevalue {bootmgr} bootsequence")
+
+    with SerialVLinkTransport(args.dev) as tr:
+        ctl = VLinkClient(tr)
+        results = []
+        for c in cmds:
+            r = ctl.exec(c, timeout_ms=60000)
+            results.append({"cmd": c, "exit_code": r["exit_code"], "output": r["output"]})
+            if not args.json:
+                print(f"[ROLLBACK] rc={r['exit_code']} :: {c}")
+                if r["output"].strip():
+                    print(r["output"].strip())
+        if args.reboot:
+            ctl.reboot(force=True, delay_sec=1)
+
+    if args.json:
+        print(json.dumps({"ok": True, "steps": results, "rebooted": bool(args.reboot)}, indent=2))
+    return 0
+
+
+def cmd_sac(args: argparse.Namespace) -> int:
+    """Interact with Windows EMS/SAC serial console over USB-C CDC port."""
+    dev = assert_safe_tty(args.sac_dev)
+    import serial
+
+    with serial.Serial(dev, baudrate=args.baud, timeout=0.2) as ser:
+        if args.cmd:
+            payload = (args.cmd + "\r\n").encode("ascii", errors="replace")
+            ser.write(payload)
+            ser.flush()
+            deadline = time.monotonic() + float(args.timeout)
+            collected = bytearray()
+            while time.monotonic() < deadline:
+                chunk = ser.read(4096)
+                if chunk:
+                    collected.extend(chunk)
+                    sys.stdout.write(chunk.decode("utf-8", errors="replace"))
+                    sys.stdout.flush()
+                elif collected:
+                    time.sleep(0.1)
+                    more = ser.read(4096)
+                    if more:
+                        collected.extend(more)
+                        sys.stdout.write(more.decode("utf-8", errors="replace"))
+                        sys.stdout.flush()
+                    else:
+                        break
+            return 0
+
+        print(f"[SAC] Connected to {dev} @ {args.baud} baud. Press Ctrl+] to exit.", file=sys.stderr)
+        stop = threading.Event()
+
+        def reader() -> None:
+            while not stop.is_set():
+                data = ser.read(1024)
+                if data:
+                    sys.stdout.write(data.decode("utf-8", errors="replace"))
+                    sys.stdout.flush()
+
+        t = threading.Thread(target=reader, daemon=True)
+        t.start()
+        try:
+            for line in sys.stdin:
+                if line.startswith("\x1d"):
+                    break
+                ser.write(line.replace("\n", "\r\n").encode("utf-8"))
+                ser.flush()
+        except KeyboardInterrupt:
+            pass
+        finally:
+            stop.set()
+            t.join(timeout=1.0)
+    return 0
+
+
+def parse_listen_addr(listen: str) -> tuple[str, int]:
+    if ":" not in listen:
+        return "127.0.0.1", int(listen)
+    host, port_s = listen.rsplit(":", 1)
+    return (host or "127.0.0.1"), int(port_s)
+
+
+def cmd_kd_bridge(args: argparse.Namespace) -> int:
+    """Bridge USB-C KD serial CDC port <-> local TCP server for WinDbg / KD attachment."""
+    dev = assert_safe_tty(args.kd_dev)
+    host, port = parse_listen_addr(args.listen)
+    import serial
+
+    ser = serial.Serial(dev, baudrate=args.baud, timeout=0.05)
+    srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+    srv.bind((host, port))
+    srv.listen(1)
+    print(f"[KD-BRIDGE] Bridging {dev} ({args.baud} baud) <-> tcp://{host}:{port} (Ctrl+C to stop)")
+
+    try:
+        while True:
+            conn, addr = srv.accept()
+            print(f"[KD-BRIDGE] Debugger connected from {addr[0]}:{addr[1]}")
+            conn.setblocking(False)
+            try:
+                while True:
+                    rlist, _, _ = select.select([conn], [], [], 0.02)
+                    if rlist:
+                        data = conn.recv(4096)
+                        if not data:
+                            break
+                        ser.write(data)
+                        ser.flush()
+                    sdata = ser.read(4096)
+                    if sdata:
+                        conn.sendall(sdata)
+            except (BrokenPipeError, ConnectionResetError, OSError):
+                pass
+            finally:
+                conn.close()
+                print(f"[KD-BRIDGE] Debugger disconnected ({addr[0]}:{addr[1]})")
+    except KeyboardInterrupt:
+        print("\n[KD-BRIDGE] Shutting down.")
+    finally:
+        srv.close()
+        ser.close()
+    return 0
+
+
+# ============================================================================
+# CLI Parser & Entrypoint
+# ============================================================================
+
+
+def build_parser() -> argparse.ArgumentParser:
+    ap = argparse.ArgumentParser(
+        description="AsiWin Host <-> Windows 11 ARM64 VLink Bridge CLI ('VLNK' framed protocol)."
+    )
+    ap.add_argument(
+        "--dev",
+        default=DEFAULT_VLINK_DEV,
+        help=f"VLink USB-C CDC TTY device (default: {DEFAULT_VLINK_DEV})",
+    )
+    ap.add_argument("--json", action="store_true", help="Emit JSON output where supported")
+    sub = ap.add_subparsers(dest="subcmd", required=True)
+
+    p_ping = sub.add_parser("ping", help="Ping live AsiWinAgent over VLink")
+    p_ping.add_argument("--timeout", type=float, default=5.0)
+
+    p_exec = sub.add_parser("exec", help="Execute command inside live Windows via cmd.exe /c")
+    p_exec.add_argument("command", nargs="+", help="Command string to run")
+    p_exec.add_argument("--timeout", type=float, default=60.0, help="Command timeout in seconds")
+
+    p_up = sub.add_parser("upload", help="Upload local file to live Windows with CRC-32 verification")
+    p_up.add_argument("local_path", help="Local source file")
+    p_up.add_argument("remote_path", help="Remote Windows destination path (e.g. C:\\AsiWinStage\\foo.sys)")
+    p_up.add_argument("--chunk-size", type=int, default=VLINK_DEFAULT_CHUNK)
+
+    p_dl = sub.add_parser("download", help="Download remote Windows file with CRC-32 verification")
+    p_dl.add_argument("remote_path", help="Remote Windows file path")
+    p_dl.add_argument("local_path", help="Local destination path")
+    p_dl.add_argument("--chunk-size", type=int, default=VLINK_DEFAULT_CHUNK)
+
+    p_diag = sub.add_parser("diag", help="Run asiwin_diag.exe --all inside live Windows")
+    p_diag.add_argument("--diag-exe", default="C:\\AsiWin\\asiwin_diag.exe")
+    p_diag.add_argument("--full", action="store_true", help="Also run pnputil /enum-devices /problem")
+    p_diag.add_argument("--out", default=None, help="Optional local path to save diagnostic output")
+    p_diag.add_argument("--timeout", type=float, default=90.0)
+
+    p_swap = sub.add_parser("swap-driver", help="Upload and install a signed driver package via pnputil")
+    p_swap.add_argument("driver", help="Driver name (e.g. ApplePower, AppleAgx, AppleAudio)")
+    p_swap.add_argument("--pkg-dir", default=None, help="Explicit directory containing .sys/.inf/.cat")
+    p_swap.add_argument("--signed-root", default=str(DEFAULT_SIGNED_ROOT))
+    p_swap.add_argument("--stage-dir", default="C:\\AsiWinStage")
+    p_swap.add_argument("--reboot", action="store_true", help="Reboot Windows cleanly after install")
+    p_swap.add_argument("--force", action="store_true", help="Force reboot if --reboot is set")
+
+    p_vhdx = sub.add_parser("test-vhdx", help="Create 1-shot Differencing VHDX and arm BCD bootsequence")
+    p_vhdx.add_argument("--parent", default="C:\\AsiWin\\golden.vhdx", help="Golden parent VHDX path")
+    p_vhdx.add_argument("--diff", default="C:\\AsiWin\\test_diff.vhdx", help="1-shot differencing VHDX path")
+    p_vhdx.add_argument("--driver", default=None, help="Optional driver to upload and offline-inject into diff VHDX")
+    p_vhdx.add_argument("--pkg-dir", default=None, help="Explicit driver package dir")
+    p_vhdx.add_argument("--signed-root", default=str(DEFAULT_SIGNED_ROOT))
+    p_vhdx.add_argument("--bcd-guid", default=None, help="Existing {vhdx-test} BCD GUID (otherwise invokes setup_4entry_bcd.cmd)")
+    p_vhdx.add_argument("--reboot", action="store_true", help="Trigger reboot into 1-shot VHDX immediately")
+
+    p_rb = sub.add_parser("rollback", help="Clear 1-shot bootsequence and/or remove staged driver")
+    p_rb.add_argument("--driver-inf", default=None, help="Published OEM INF to uninstall (e.g. oem12.inf)")
+    p_rb.add_argument("--clear-bootsequence", action="store_true", help="Remove {bootmgr} bootsequence")
+    p_rb.add_argument("--reboot", action="store_true", help="Reboot into Golden {default} OS")
+
+    p_sac = sub.add_parser("sac", help="Connect to Windows EMS/SAC serial console")
+    p_sac.add_argument("--sac-dev", default=DEFAULT_SAC_DEV)
+    p_sac.add_argument("--cmd", default=None, help="Send one non-interactive SAC command and print reply")
+    p_sac.add_argument("--timeout", type=float, default=3.0)
+    p_sac.add_argument("--baud", type=int, default=115200)
+
+    p_kd = sub.add_parser("kd-bridge", help="Bridge USB-C KD serial port to local TCP socket for WinDbg")
+    p_kd.add_argument("--kd-dev", default=DEFAULT_KD_DEV)
+    p_kd.add_argument("--listen", default="127.0.0.1:50000", help="Local TCP bind address (host:port)")
+    p_kd.add_argument("--baud", type=int, default=115200)
+
+    return ap
+
+
+def main(argv: list[str] | None = None) -> int:
+    ap = build_parser()
+    args = ap.parse_args(argv)
+    dispatch = {
+        "ping": cmd_ping,
+        "exec": cmd_exec,
+        "upload": cmd_upload,
+        "download": cmd_download,
+        "diag": cmd_diag,
+        "swap-driver": cmd_swap_driver,
+        "test-vhdx": cmd_test_vhdx,
+        "rollback": cmd_rollback,
+        "sac": cmd_sac,
+        "kd-bridge": cmd_kd_bridge,
+    }
+    return dispatch[args.subcmd](args)
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

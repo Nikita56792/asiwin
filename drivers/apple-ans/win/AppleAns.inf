@@ -1,0 +1,154 @@
+; SPDX-License-Identifier: MIT
+; Multi-SoC Apple ANS2 NVMe StorPort Miniport Driver (M1 / M2 / M4 / M4 Max)
+
+[Version]
+Signature="$WINDOWS NT$"
+Class=SCSIAdapter
+ClassGuid={4d36e97b-e325-11ce-bfc1-08002be10318}
+Provider=%Provider%
+DriverVer=12/06/2026,1.0.0.8
+CatalogFile=AppleAns.cat
+PnpLockdown=1
+
+[Manufacturer]
+%Provider%=AppleAnsModels,NTarm64.10.0...22000
+
+[AppleAnsModels.NTarm64.10.0...22000]
+%DeviceDescGeneric%=AppleAnsInstall_Generic,ACPI\APPL0003
+%DeviceDescT8103%=AppleAnsInstall_T8103,ACPI\APPL8103
+%DeviceDescT8112%=AppleAnsInstall_T8112,ACPI\APPL8112
+%DeviceDescT6020%=AppleAnsInstall_T6020,ACPI\APPL6020
+%DeviceDescT6021%=AppleAnsInstall_T6021,ACPI\APPL6021
+%DeviceDescT8132%=AppleAnsInstall_T8132,ACPI\APPL8132
+%DeviceDescT6041%=AppleAnsInstall_T6041,ACPI\APPL6041
+
+[DestinationDirs]
+AppleAnsCopy=13
+
+[SourceDisksNames]
+1=%DiskName%,,,
+
+[SourceDisksFiles]
+AppleAns.sys=1
+
+[AppleAnsCopy]
+AppleAns.sys
+
+; --- Per-SoC Install Sections ---
+
+; Generic ACPI\APPL0003 omits ChipId/SartVersion overrides so AppleAns.sys
+; auto-detects the SoC from BAR0 physical base rather than forcing T8103.
+[AppleAnsInstall_Generic.NT]
+CopyFiles=AppleAnsCopy
+AddReg=AppleAnsReg_Generic
+
+[AppleAnsInstall_Generic.NT.Services]
+AddService=AppleAns,0x00000002,AppleAnsService
+
+[AppleAnsReg_Generic]
+HKR,Parameters\Device,DmaIdentityOnly,0x00010001,1
+
+[AppleAnsInstall_T8103.NT]
+CopyFiles=AppleAnsCopy
+AddReg=AppleAnsReg_T8103
+
+[AppleAnsInstall_T8103.NT.Services]
+AddService=AppleAns,0x00000002,AppleAnsService
+
+[AppleAnsReg_T8103]
+HKR,Parameters\Device,ChipId,0x00010001,0x00008103
+HKR,Parameters\Device,SartVersion,0x00010001,2
+HKR,Parameters\Device,DmaIdentityOnly,0x00010001,1
+
+[AppleAnsInstall_T8112.NT]
+CopyFiles=AppleAnsCopy
+AddReg=AppleAnsReg_T8112
+
+[AppleAnsInstall_T8112.NT.Services]
+AddService=AppleAns,0x00000002,AppleAnsService
+
+[AppleAnsReg_T8112]
+HKR,Parameters\Device,ChipId,0x00010001,0x00008112
+HKR,Parameters\Device,SartVersion,0x00010001,3
+HKR,Parameters\Device,DmaIdentityOnly,0x00010001,1
+
+[AppleAnsInstall_T6020.NT]
+CopyFiles=AppleAnsCopy
+AddReg=AppleAnsReg_T6020
+
+[AppleAnsInstall_T6020.NT.Services]
+AddService=AppleAns,0x00000002,AppleAnsService
+
+[AppleAnsReg_T6020]
+HKR,Parameters\Device,ChipId,0x00010001,0x00006020
+HKR,Parameters\Device,SartVersion,0x00010001,3
+HKR,Parameters\Device,DmaIdentityOnly,0x00010001,1
+
+[AppleAnsInstall_T6021.NT]
+CopyFiles=AppleAnsCopy
+AddReg=AppleAnsReg_T6021
+
+[AppleAnsInstall_T6021.NT.Services]
+AddService=AppleAns,0x00000002,AppleAnsService
+
+[AppleAnsReg_T6021]
+HKR,Parameters\Device,ChipId,0x00010001,0x00006021
+HKR,Parameters\Device,SartVersion,0x00010001,3
+HKR,Parameters\Device,DmaIdentityOnly,0x00010001,1
+
+[AppleAnsInstall_T8132.NT]
+CopyFiles=AppleAnsCopy
+AddReg=AppleAnsReg_T8132
+
+[AppleAnsInstall_T8132.NT.Services]
+AddService=AppleAns,0x00000002,AppleAnsService
+
+[AppleAnsReg_T8132]
+HKR,Parameters\Device,ChipId,0x00010001,0x00008132
+HKR,Parameters\Device,SartVersion,0x00010001,4
+HKR,Parameters\Device,DmaIdentityOnly,0x00010001,1
+
+[AppleAnsInstall_T6041.NT]
+CopyFiles=AppleAnsCopy
+AddReg=AppleAnsReg_T6041
+
+[AppleAnsInstall_T6041.NT.Services]
+AddService=AppleAns,0x00000002,AppleAnsService
+
+[AppleAnsReg_T6041]
+HKR,Parameters\Device,ChipId,0x00010001,0x00006041
+HKR,Parameters\Device,SartVersion,0x00010001,3
+HKR,Parameters\Device,DmaIdentityOnly,0x00010001,1
+
+; --- Service Definition ---
+
+[AppleAnsService]
+DisplayName=%ServiceDesc%
+ServiceType=1
+StartType=0
+ErrorControl=1
+ServiceBinary=%13%\AppleAns.sys
+LoadOrderGroup=SCSI Miniport
+AddReg=AppleAnsService_AddReg
+
+[AppleAnsService_AddReg]
+; StorPort requires PnpInterface bus-type registration for ACPI/Internal miniports:
+;   0 = Internal, 5 = PCIBus, 15 = PNPBus (ACPI), 17 = ACPIBus
+HKR,Parameters\PnpInterface,0,0x00010001,1
+HKR,Parameters\PnpInterface,5,0x00010001,1
+HKR,Parameters\PnpInterface,15,0x00010001,1
+HKR,Parameters\PnpInterface,17,0x00010001,1
+HKR,Parameters,BusType,0x00010001,0x00000011
+HKR,Parameters\Device,DmaIdentityOnly,0x00010001,1
+
+[Strings]
+Provider="Apple Silicon Windows 11 ARM64 Project"
+DeviceDescGeneric="Apple ANS2 NVMe Storage Controller (Generic)"
+DeviceDescT8103="Apple ANS2 NVMe Storage Controller (M1 / T8103)"
+DeviceDescT8112="Apple ANS2 NVMe Storage Controller (M2 / T8112)"
+DeviceDescT6020="Apple ANS2 NVMe Storage Controller (M2 Pro / T6020)"
+DeviceDescT6021="Apple ANS2 NVMe Storage Controller (M2 Max / T6021)"
+DeviceDescT8132="Apple ANS2 NVMe Storage Controller (M4 / T8132)"
+DeviceDescT6041="Apple ANS2 NVMe Storage Controller (M4 Max / T6041)"
+ServiceDesc="Apple ANS2 Multi-SoC NVMe StorPort Miniport"
+DiskName="Apple ANS2 Multi-SoC Driver Package"

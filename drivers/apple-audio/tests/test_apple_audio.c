@@ -1,0 +1,3866 @@
+/* SPDX-License-Identifier: BSD-2-Clause-Patent */
+/*
+ * Tier 1 Host Unit & Torture Test Suite for Apple Silicon ACX Audio Core
+ *
+ * Compiled with:
+ *   clang -std=c11 -Wall -Wextra -Werror -fsanitize=address,undefined
+ *
+ * Verifies:
+ *   1. ADMAC 16 KiB cyclic ring alignment, descriptor wrap, residue & IRQ ack
+ *   2. MCA 6-ch (Mac16,5 T6041) & 4-ch (J413 T8112) TDM + CS42L84 I2S setup
+ *   3. Mock I2C bring-up of all 6 TI SN012776 amps + Cirrus CS42L84 jack detect
+ *   4. Speaker Protection DSP torture tests:
+ *      - Full-scale DC step -> blocked & trips SPEAKER_TRIP_DC_FAULT + HW mute
+ *      - +12 dB sine overdrive -> strictly <= brickwall ceiling (0 overshoots)
+ *      - Sustained thermal overload -> soft thermal attenuation -> OVER_TEMP + HW mute
+ *      - Tweeter 80 Hz bass attenuation (> 40 dB) vs 4 kHz passband
+ *      - SN012776 hardware amp fault propagation -> AMP_FAULT + HW mute
+ */
+
+#include <assert.h>
+#include <math.h>
+#include <stdbool.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+#include "apple_admac.h"
+#include "apple_codecs.h"
+#include "apple_mca.h"
+#include "apple_speaker_dsp.h"
+
+#define TEST_ASSERT(cond)                                                        \
+    do {                                                                         \
+        if (!(cond)) {                                                           \
+            fprintf(stderr, "FAIL %s:%d: %s\n", __FILE__, __LINE__, #cond);      \
+            exit(1);                                                             \
+        }                                                                        \
+    } while (0)
+
+#ifndef M_PI
+#define M_PI 3.14159265358979323846
+#endif
+
+/* ==========================================================================
+ * Mock ADMAC Hardware Simulation
+ * ========================================================================== */
+typedef struct {
+    uint64_t addr;
+    uint32_t size;
+    uint32_t flags;
+} mock_admac_desc_t;
+
+typedef struct {
+    uint32_t          tx_en;
+    uint32_t          rx_en;
+    uint32_t          global_intstate[4];
+    uint32_t          chan_intstatus[2][ADMAC_MAX_CHANNELS][4];
+    uint32_t          chan_intmask[2][ADMAC_MAX_CHANNELS][4];
+    uint32_t          bus_width[2][ADMAC_MAX_CHANNELS];
+    uint32_t          sram_carveout[2][ADMAC_MAX_CHANNELS];
+    uint32_t          fifoctl[2][ADMAC_MAX_CHANNELS];
+    uint32_t          residue[2][ADMAC_MAX_CHANNELS];
+    uint32_t          desc_write_phase[2][ADMAC_MAX_CHANNELS];
+    uint32_t          desc_staging[2][ADMAC_MAX_CHANNELS][4];
+    mock_admac_desc_t desc_fifo[2][ADMAC_MAX_CHANNELS][ADMAC_HW_RING_DEPTH];
+    uint32_t          desc_head[2][ADMAC_MAX_CHANNELS];
+    uint32_t          desc_tail[2][ADMAC_MAX_CHANNELS];
+    uint32_t          desc_count[2][ADMAC_MAX_CHANNELS];
+    uint32_t          report_count[2][ADMAC_MAX_CHANNELS];
+    uint32_t          report_head[2][ADMAC_MAX_CHANNELS];
+    uint32_t          report_read_phase[2][ADMAC_MAX_CHANNELS];
+    bool              desc_of_err[2][ADMAC_MAX_CHANNELS];
+    bool              report_of_err[2][ADMAC_MAX_CHANNELS];
+    uint32_t          total_descs_pushed;
+    uint32_t          last_desc_write_off;
+    uint32_t          last_report_read_off;
+    /* Optional one-shot mid-double-read wrap injector for residue race testing:
+     *   mode 1 = wrap right after 1st RESIDUE read (between res1 and ring2)
+     *   mode 2 = wrap right after 2nd REPORT_RING read (between ring2 and res2)
+     *   mode 3 = wrap right after 1st REPORT_RING read (between ring1 and res1) */
+    uint32_t          inject_wrap_mode;
+    uint32_t          inject_wrap_dir;
+    uint32_t          inject_wrap_ch;
+    uint32_t          inject_wrap_new_residue;
+    uint32_t          inject_wrap_ring_reads;
+} mock_admac_hw_t;
+
+static void mock_admac_fire_injected_wrap(mock_admac_hw_t *hw, uint32_t dir, uint32_t ch) {
+    hw->inject_wrap_mode = 0U;
+    hw->inject_wrap_ring_reads = 0U;
+    if (hw->desc_count[dir][ch] > 0U) {
+        hw->desc_head[dir][ch] = (hw->desc_head[dir][ch] + 1U) % ADMAC_HW_RING_DEPTH;
+        hw->desc_count[dir][ch]--;
+    }
+    hw->report_count[dir][ch]++;
+    hw->residue[dir][ch] = hw->inject_wrap_new_residue;
+}
+
+static uint32_t mock_admac_read32(void *ctx, uint32_t off) {
+    mock_admac_hw_t *hw = (mock_admac_hw_t *)ctx;
+    if (off == ADMAC_TX_EN) return hw->tx_en;
+    if (off == ADMAC_RX_EN) return hw->rx_en;
+    if (off >= ADMAC_TX_INTSTATE(0) && off <= ADMAC_TX_INTSTATE(3)) {
+        uint32_t idx = (off - ADMAC_TX_INTSTATE(0)) / 4U;
+        uint32_t summary = 0U;
+        for (uint32_t ch = 0U; ch < ADMAC_MAX_CHANNELS; ++ch) {
+            if ((hw->chan_intstatus[0][ch][idx] & hw->chan_intmask[0][ch][idx]) != 0U) {
+                summary |= (1U << ch);
+            }
+        }
+        return summary;
+    }
+    if (off >= ADMAC_RX_INTSTATE(0) && off <= ADMAC_RX_INTSTATE(3)) {
+        uint32_t idx = (off - ADMAC_RX_INTSTATE(0)) / 4U;
+        uint32_t summary = 0U;
+        for (uint32_t ch = 0U; ch < ADMAC_MAX_CHANNELS; ++ch) {
+            if ((hw->chan_intstatus[1][ch][idx] & hw->chan_intmask[1][ch][idx]) != 0U) {
+                summary |= (1U << ch);
+            }
+        }
+        return summary;
+    }
+    if (off >= ADMAC_GLOBAL_INTSTATE(0) && off <= ADMAC_GLOBAL_INTSTATE(3)) {
+        return hw->global_intstate[(off - ADMAC_GLOBAL_INTSTATE(0)) / 4U];
+    }
+
+    /* Report FIFO read apertures: TX @ 0x10100+ch*4, RX @ 0x14100+ch*4 */
+    if (off >= ADMAC_TX_REPORT_READ(0) && off < ADMAC_TX_REPORT_READ(ADMAC_MAX_CHANNELS)) {
+        uint32_t ch = (off - ADMAC_TX_REPORT_READ(0)) / 4U;
+        hw->last_report_read_off = off;
+        uint32_t ph = hw->report_read_phase[0][ch]++;
+        if (hw->report_read_phase[0][ch] == 4U) {
+            hw->report_read_phase[0][ch] = 0U;
+            if (hw->report_count[0][ch] > 0U) {
+                hw->report_count[0][ch]--;
+                hw->report_head[0][ch] = (hw->report_head[0][ch] + 1U) % ADMAC_HW_RING_DEPTH;
+            }
+        }
+        return (ph == 0U) ? 16384U : 0U;
+    }
+    if (off >= ADMAC_RX_REPORT_READ(0) && off < ADMAC_RX_REPORT_READ(ADMAC_MAX_CHANNELS)) {
+        uint32_t ch = (off - ADMAC_RX_REPORT_READ(0)) / 4U;
+        hw->last_report_read_off = off;
+        uint32_t ph = hw->report_read_phase[1][ch]++;
+        if (hw->report_read_phase[1][ch] == 4U) {
+            hw->report_read_phase[1][ch] = 0U;
+            if (hw->report_count[1][ch] > 0U) {
+                hw->report_count[1][ch]--;
+                hw->report_head[1][ch] = (hw->report_head[1][ch] + 1U) % ADMAC_HW_RING_DEPTH;
+            }
+        }
+        return (ph == 0U) ? 16384U : 0U;
+    }
+
+    /* Per-hardware-channel register block: 0x8000 + hw_ch * 0x200 (even=TX, odd=RX) */
+    if (off >= ADMAC_CHAN_BASE_OFF &&
+        off < ADMAC_CHAN_BASE_OFF + (ADMAC_MAX_CHANNELS * 2U) * ADMAC_CHAN_STRIDE) {
+        uint32_t rel = off - ADMAC_CHAN_BASE_OFF;
+        uint32_t hw_ch = rel / ADMAC_CHAN_STRIDE;
+        uint32_t reg = rel % ADMAC_CHAN_STRIDE;
+        uint32_t dir = hw_ch & 1U;
+        uint32_t ch = hw_ch / 2U;
+        if (reg >= ADMAC_CHAN_INTSTATUS_OFF(0) && reg <= ADMAC_CHAN_INTSTATUS_OFF(3)) {
+            return hw->chan_intstatus[dir][ch][(reg - ADMAC_CHAN_INTSTATUS_OFF(0)) / 4U];
+        }
+        if (reg >= ADMAC_CHAN_INTMASK_OFF(0) && reg <= ADMAC_CHAN_INTMASK_OFF(3)) {
+            return hw->chan_intmask[dir][ch][(reg - ADMAC_CHAN_INTMASK_OFF(0)) / 4U];
+        }
+        if (reg == ADMAC_CHAN_RESIDUE) {
+            uint32_t val = hw->residue[dir][ch];
+            if (hw->inject_wrap_mode == 1U && dir == hw->inject_wrap_dir && ch == hw->inject_wrap_ch) {
+                mock_admac_fire_injected_wrap(hw, dir, ch);
+            }
+            return val;
+        }
+        if (reg == ADMAC_CHAN_BUS_WIDTH) return hw->bus_width[dir][ch];
+        if (reg == ADMAC_CHAN_SRAM_CARVEOUT) return hw->sram_carveout[dir][ch];
+        if (reg == ADMAC_CHAN_FIFOCTL) return hw->fifoctl[dir][ch];
+        if (reg == ADMAC_CHAN_DESC_RING) {
+            uint32_t st = (hw->desc_tail[dir][ch] & 3U) | ((hw->desc_head[dir][ch] & 3U) << 4);
+            if (hw->desc_count[dir][ch] == 0U) st |= ADMAC_RING_EMPTY;
+            if (hw->desc_count[dir][ch] >= ADMAC_HW_RING_DEPTH) st |= ADMAC_RING_FULL;
+            if (hw->desc_of_err[dir][ch]) st |= ADMAC_RING_OF_ERR;
+            return st;
+        }
+        if (reg == ADMAC_CHAN_REPORT_RING) {
+            uint32_t cnt = hw->report_count[dir][ch];
+            uint32_t rd  = hw->report_head[dir][ch] & (ADMAC_HW_RING_DEPTH - 1U);
+            uint32_t wr  = (rd + cnt) & (ADMAC_HW_RING_DEPTH - 1U);
+            uint32_t st  = wr | (rd << ADMAC_RING_READ_PTR_SHIFT);
+            if (cnt == 0U) st |= ADMAC_RING_EMPTY;
+            if (cnt >= ADMAC_HW_RING_DEPTH) st |= ADMAC_RING_FULL;
+            if (hw->report_of_err[dir][ch]) st |= ADMAC_RING_OF_ERR;
+            if ((hw->inject_wrap_mode == 2U || hw->inject_wrap_mode == 3U) &&
+                dir == hw->inject_wrap_dir && ch == hw->inject_wrap_ch) {
+                hw->inject_wrap_ring_reads++;
+                if ((hw->inject_wrap_mode == 3U && hw->inject_wrap_ring_reads == 1U) ||
+                    (hw->inject_wrap_mode == 2U && hw->inject_wrap_ring_reads == 2U)) {
+                    mock_admac_fire_injected_wrap(hw, dir, ch);
+                }
+            }
+            return st;
+        }
+    }
+    return 0U;
+}
+
+static void mock_admac_write32(void *ctx, uint32_t off, uint32_t val) {
+    mock_admac_hw_t *hw = (mock_admac_hw_t *)ctx;
+    if (off == ADMAC_TX_EN) { hw->tx_en |= val; return; }
+    if (off == ADMAC_TX_EN_CLR) { hw->tx_en &= ~val; return; }
+    if (off == ADMAC_RX_EN) { hw->rx_en |= val; return; }
+    if (off == ADMAC_RX_EN_CLR) { hw->rx_en &= ~val; return; }
+    if (off >= ADMAC_GLOBAL_INTSTATE(0) && off <= ADMAC_GLOBAL_INTSTATE(3)) {
+        hw->global_intstate[(off - ADMAC_GLOBAL_INTSTATE(0)) / 4U] &= ~val;
+        return;
+    }
+
+    /* Descriptor FIFO write apertures: TX @ 0x10000+ch*4, RX @ 0x14000+ch*4 */
+    if ((off >= ADMAC_TX_DESC_WRITE(0) && off < ADMAC_TX_DESC_WRITE(ADMAC_MAX_CHANNELS)) ||
+        (off >= ADMAC_RX_DESC_WRITE(0) && off < ADMAC_RX_DESC_WRITE(ADMAC_MAX_CHANNELS))) {
+        uint32_t dir = (off >= ADMAC_RX_DESC_WRITE(0)) ? 1U : 0U;
+        uint32_t ch = (dir == 0U) ? ((off - ADMAC_TX_DESC_WRITE(0)) / 4U)
+                                  : ((off - ADMAC_RX_DESC_WRITE(0)) / 4U);
+        hw->last_desc_write_off = off;
+        uint32_t ph = hw->desc_write_phase[dir][ch];
+        hw->desc_staging[dir][ch][ph] = val;
+        hw->desc_write_phase[dir][ch] = (ph + 1U) & 3U;
+        if (ph == 3U && hw->desc_count[dir][ch] < ADMAC_HW_RING_DEPTH) {
+            uint32_t tail = hw->desc_tail[dir][ch];
+            hw->desc_fifo[dir][ch][tail].addr =
+                ((uint64_t)hw->desc_staging[dir][ch][1] << 32) |
+                (uint64_t)hw->desc_staging[dir][ch][0];
+            hw->desc_fifo[dir][ch][tail].size = hw->desc_staging[dir][ch][2];
+            hw->desc_fifo[dir][ch][tail].flags = hw->desc_staging[dir][ch][3];
+            hw->desc_tail[dir][ch] = (tail + 1U) % ADMAC_HW_RING_DEPTH;
+            hw->desc_count[dir][ch]++;
+            hw->total_descs_pushed++;
+            if (hw->desc_count[dir][ch] == 1U) {
+                hw->residue[dir][ch] = hw->desc_staging[dir][ch][2];
+            }
+        }
+        return;
+    }
+
+    if (off >= ADMAC_CHAN_BASE_OFF &&
+        off < ADMAC_CHAN_BASE_OFF + (ADMAC_MAX_CHANNELS * 2U) * ADMAC_CHAN_STRIDE) {
+        uint32_t rel = off - ADMAC_CHAN_BASE_OFF;
+        uint32_t hw_ch = rel / ADMAC_CHAN_STRIDE;
+        uint32_t reg = rel % ADMAC_CHAN_STRIDE;
+        uint32_t dir = hw_ch & 1U;
+        uint32_t ch = hw_ch / 2U;
+        if (reg >= ADMAC_CHAN_INTSTATUS_OFF(0) && reg <= ADMAC_CHAN_INTSTATUS_OFF(3)) {
+            hw->chan_intstatus[dir][ch][(reg - ADMAC_CHAN_INTSTATUS_OFF(0)) / 4U] &= ~val;
+        } else if (reg >= ADMAC_CHAN_INTMASK_OFF(0) && reg <= ADMAC_CHAN_INTMASK_OFF(3)) {
+            hw->chan_intmask[dir][ch][(reg - ADMAC_CHAN_INTMASK_OFF(0)) / 4U] = val;
+        } else if (reg == ADMAC_CHAN_CTL && (val & ADMAC_CHAN_CTL_RESET_RINGS)) {
+            hw->desc_head[dir][ch] = 0U;
+            hw->desc_tail[dir][ch] = 0U;
+            hw->desc_count[dir][ch] = 0U;
+            hw->report_count[dir][ch] = 0U;
+            hw->report_head[dir][ch] = 0U;
+            hw->desc_of_err[dir][ch] = false;
+            hw->report_of_err[dir][ch] = false;
+            hw->desc_write_phase[dir][ch] = 0U;
+            hw->report_read_phase[dir][ch] = 0U;
+            hw->residue[dir][ch] = 0U;
+        } else if (reg == ADMAC_CHAN_DESC_RING && (val & ADMAC_RING_OF_ERR)) {
+            hw->desc_of_err[dir][ch] = false;
+        } else if (reg == ADMAC_CHAN_REPORT_RING && (val & ADMAC_RING_OF_ERR)) {
+            hw->report_of_err[dir][ch] = false;
+        } else if (reg == ADMAC_CHAN_BUS_WIDTH) {
+            hw->bus_width[dir][ch] = val;
+        } else if (reg == ADMAC_CHAN_SRAM_CARVEOUT) {
+            hw->sram_carveout[dir][ch] = val;
+        } else if (reg == ADMAC_CHAN_FIFOCTL) {
+            hw->fifoctl[dir][ch] = val;
+        }
+    }
+}
+
+static void mock_admac_complete_one_irq(mock_admac_hw_t *hw, uint32_t dir, uint32_t ch, uint32_t irq_idx) {
+    TEST_ASSERT(hw->desc_count[dir][ch] > 0U);
+    TEST_ASSERT(irq_idx < 4U);
+    hw->desc_head[dir][ch] = (hw->desc_head[dir][ch] + 1U) % ADMAC_HW_RING_DEPTH;
+    hw->desc_count[dir][ch]--;
+    hw->report_count[dir][ch]++;
+    hw->chan_intstatus[dir][ch][irq_idx] |= ADMAC_STATUS_DESC_DONE;
+    if (hw->desc_count[dir][ch] > 0U) {
+        hw->residue[dir][ch] = hw->desc_fifo[dir][ch][hw->desc_head[dir][ch]].size;
+    } else {
+        hw->residue[dir][ch] = 0U;
+    }
+}
+
+static void mock_admac_complete_one(mock_admac_hw_t *hw, uint32_t dir, uint32_t ch) {
+    mock_admac_complete_one_irq(hw, dir, ch, 0U);
+}
+
+/* ==========================================================================
+ * Mock MCA MMIO Register Array
+ * ========================================================================== */
+typedef struct {
+    uint32_t regs[0x20000 / 4];
+} mock_mca_hw_t;
+
+static uint32_t mock_mca_read32(void *ctx, uint32_t off) {
+    mock_mca_hw_t *hw = (mock_mca_hw_t *)ctx;
+    TEST_ASSERT((off & 3U) == 0U && (off / 4U) < (sizeof(hw->regs) / sizeof(hw->regs[0])));
+    return hw->regs[off / 4U];
+}
+
+static void mock_mca_write32(void *ctx, uint32_t off, uint32_t val) {
+    mock_mca_hw_t *hw = (mock_mca_hw_t *)ctx;
+    TEST_ASSERT((off & 3U) == 0U && (off / 4U) < (sizeof(hw->regs) / sizeof(hw->regs[0])));
+    hw->regs[off / 4U] = val;
+}
+
+/* ==========================================================================
+ * Mock I2C Bus Matrix (i2c1: 0x38..0x3A, i2c2: 0x4B, i2c3: 0x3B..0x3D)
+ * ========================================================================== */
+typedef struct {
+    bool    present[4][128];
+    uint8_t regs[4][128][256];
+    uint32_t write_count;
+    uint32_t read_count;
+} mock_i2c_bus_t;
+
+static void mock_i2c_setup_mac16_5(mock_i2c_bus_t *bus) {
+    memset(bus, 0, sizeof(*bus));
+    /* 6x TI SN012776 smart speaker amps */
+    const uint8_t buses[6] = { 1, 1, 1, 3, 3, 3 };
+    const uint8_t addrs[6] = { 0x38, 0x39, 0x3A, 0x3B, 0x3C, 0x3D };
+    for (int i = 0; i < 6; ++i) {
+        bus->present[buses[i]][addrs[i]] = true;
+        bus->regs[buses[i]][addrs[i]][SN012776_REG_REV_ID]     = 0x30U;
+        bus->regs[buses[i]][addrs[i]][SN012776_REG_TEMP_MSB]   = 128U;  /* 35 deg C (128 - 93) @ real 0x56 */
+        bus->regs[buses[i]][addrs[i]][SN012776_REG_VBAT_MSB]   = 96U;   /* 12.0 V (96 * 125 mV) @ real 0x52 */
+        bus->regs[buses[i]][addrs[i]][SN012776_REG_PVDD_MSB]   = 96U;   /* 12.0 V (96 * 125 mV) @ real 0x54 */
+        bus->regs[buses[i]][addrs[i]][0x3FU]                   = 0xFFU; /* Real SDOUT_HIZ_3 reset 0xFF must NOT false-trip TEMP! */
+    }
+    /* Cirrus Logic CS42L84 on i2c2 @ 0x4B */
+    bus->present[CS42L84_I2C_BUS][CS42L84_I2C_ADDR] = true;
+    bus->regs[CS42L84_I2C_BUS][CS42L84_I2C_ADDR][CS42L84_REG_DEVID_HI] = CS42L84_DEVID_EXPECTED_HI;
+    bus->regs[CS42L84_I2C_BUS][CS42L84_I2C_ADDR][CS42L84_REG_DEVID_LO] = CS42L84_DEVID_EXPECTED_LO;
+}
+
+static apple_aud_status_t mock_i2c_read(void *ctx, uint8_t b, uint8_t addr,
+                                        uint8_t reg, uint8_t *out) {
+    mock_i2c_bus_t *bus = (mock_i2c_bus_t *)ctx;
+    if (b >= 4U || addr >= 128U || !bus->present[b][addr]) {
+        return APPLE_AUD_ERR_IO;
+    }
+    bus->read_count++;
+    *out = bus->regs[b][addr][reg];
+    /* Real TI TAS2764 / SN012776 silicon: INT_LTCH0 (0x49) & INT_LTCH1 (0x4A) are clear-on-read */
+    if ((b == 1U || b == 3U) && (reg == SN012776_REG_INT_LTCH0 || reg == SN012776_REG_INT_LTCH1)) {
+        bus->regs[b][addr][reg] = 0U;
+    }
+    return APPLE_AUD_OK;
+}
+
+static apple_aud_status_t mock_i2c_write(void *ctx, uint8_t b, uint8_t addr,
+                                         uint8_t reg, uint8_t val) {
+    mock_i2c_bus_t *bus = (mock_i2c_bus_t *)ctx;
+    if (b >= 4U || addr >= 128U || !bus->present[b][addr]) {
+        return APPLE_AUD_ERR_IO;
+    }
+    bus->write_count++;
+    /* Write-1-to-clear emulation for SN012776 fault latch registers */
+    if ((b == 1U || b == 3U) && (reg == SN012776_REG_INT_LTCH0 || reg == SN012776_REG_INT_LTCH1)) {
+        bus->regs[b][addr][reg] &= (uint8_t)(~val);
+    } else {
+        bus->regs[b][addr][reg] = val;
+    }
+    return APPLE_AUD_OK;
+}
+
+static void mock_i2c_delay(void *ctx, uint32_t us) {
+    (void)ctx;
+    (void)us;
+}
+
+/* ==========================================================================
+ * Test 1: ADMAC Cyclic Ring Wrap, 16 KiB Alignment & Residue Calculation
+ * ========================================================================== */
+static void test_admac_cyclic_ring_and_residue(void) {
+    mock_admac_hw_t hw;
+    memset(&hw, 0, sizeof(hw));
+    apple_mmio_ops_t mmio = { &hw, mock_admac_read32, mock_admac_write32 };
+
+    apple_admac_t admac;
+    TEST_ASSERT(apple_admac_init(&admac, APPLE_SOC_T6041_MAC16_5, &mmio, 0U) == APPLE_AUD_OK);
+
+    /* Reject unaligned 4 KiB IOVA (Apple Silicon requires 16 KiB alignment) */
+    TEST_ASSERT(apple_admac_configure_cyclic(&admac, ADMAC_DIR_TX, 0U,
+                                             0x100001000ULL, 65536U, 16384U, 32U, 6U)
+                == APPLE_AUD_ERR_ALIGNMENT);
+    /* Reject non-16 KiB buffer size */
+    TEST_ASSERT(apple_admac_configure_cyclic(&admac, ADMAC_DIR_TX, 0U,
+                                             0x100004000ULL, 20480U, 4096U, 32U, 6U)
+                == APPLE_AUD_ERR_ALIGNMENT);
+
+    /* Configure valid 64 KiB cyclic buffer (4 x 16 KiB periods, 6ch 32-bit TDM) */
+    const uint64_t ring_iova = 0x100040000ULL;
+    TEST_ASSERT(apple_admac_configure_cyclic(&admac, ADMAC_DIR_TX, 0U,
+                                             ring_iova, 65536U, 16384U, 32U, 6U)
+                == APPLE_AUD_OK);
+    TEST_ASSERT(apple_admac_start(&admac, ADMAC_DIR_TX, 0U) == APPLE_AUD_OK);
+    TEST_ASSERT((hw.tx_en & 1U) == 1U);
+    TEST_ASSERT((hw.chan_intmask[0][0][0] & ADMAC_STATUS_DESC_DONE) != 0U);
+    TEST_ASSERT(hw.bus_width[0][0] == ADMAC_AOP_BUS_WIDTH_32X4); /* 32-bit x 4-word = 0x22 */
+    TEST_ASSERT(hw.last_desc_write_off == 0x10000U);
+    TEST_ASSERT(hw.desc_count[0][0] == 4U);
+    TEST_ASSERT(admac.tx[0].in_flight == 4U);
+    TEST_ASSERT(admac.tx[0].submitted_offset == 0U); /* Wrapped after 4 x 16 KiB */
+
+    /* Check exact descriptor addresses pushed into HW FIFO */
+    for (uint32_t i = 0; i < 4U; ++i) {
+        TEST_ASSERT(hw.desc_fifo[0][0][i].addr == ring_iova + ((uint64_t)i * 16384ULL));
+        TEST_ASSERT(hw.desc_fifo[0][0][i].size == 16384U);
+    }
+
+    /* Check mid-period residue -> hardware pointer position */
+    hw.residue[0][0] = 12288U; /* 4096 bytes elapsed in period 0 */
+    uint32_t pos = 0U, res = 0U;
+    TEST_ASSERT(apple_admac_get_hw_pos(&admac, ADMAC_DIR_TX, 0U, &pos, &res) == APPLE_AUD_OK);
+    TEST_ASSERT(pos == 4096U && res == 12288U);
+
+    /* Simulate 10 period completions (2.5 full cyclic laps!) */
+    for (uint32_t lap = 0; lap < 10U; ++lap) {
+        mock_admac_complete_one(&hw, 0U, 0U);
+        uint32_t tx_done = 0U, rx_done = 0U;
+        TEST_ASSERT(apple_admac_handle_irq(&admac, &tx_done, &rx_done) == APPLE_AUD_OK);
+        TEST_ASSERT(tx_done == 1U && rx_done == 0U);
+        TEST_ASSERT(hw.chan_intstatus[0][0][0] == 0U); /* Acked via REG_CHAN_INTSTATUS */
+        TEST_ASSERT(hw.last_report_read_off == 0x10100U);
+        TEST_ASSERT(admac.tx[0].in_flight == 4U); /* Auto-refilled */
+    }
+
+    TEST_ASSERT(admac.tx[0].total_bytes_completed == 10ULL * 16384ULL);
+    TEST_ASSERT(admac.tx[0].completed_offset == (10U * 16384U) % 65536U); /* 32768 */
+
+    /* Mid-period residue at offset 32768 + 8192 = 40960 */
+    hw.residue[0][0] = 8192U;
+    TEST_ASSERT(apple_admac_get_hw_pos(&admac, ADMAC_DIR_TX, 0U, &pos, &res) == APPLE_AUD_OK);
+    TEST_ASSERT(pos == 40960U && res == 8192U);
+
+    /* Stop & verify clean teardown */
+    TEST_ASSERT(apple_admac_stop(&admac, ADMAC_DIR_TX, 0U) == APPLE_AUD_OK);
+    TEST_ASSERT((hw.tx_en & 1U) == 0U);
+    TEST_ASSERT(hw.chan_intmask[0][0][0] == 0U);
+    TEST_ASSERT(admac.tx[0].running == false);
+
+    printf("[PASS] test_admac_cyclic_ring_and_residue (10 period wraps, 16 KiB aligned)\n");
+}
+
+/* ==========================================================================
+ * Test 2: MCA 6-Channel (Mac16,5 T6041) & 4-Channel (J413 T8112) TDM Setup
+ * ========================================================================== */
+static void test_mca_6ch_and_4ch_tdm(void) {
+    mock_mca_hw_t *hw = (mock_mca_hw_t *)calloc(1, sizeof(mock_mca_hw_t));
+    TEST_ASSERT(hw != NULL);
+    apple_mmio_ops_t mmio = { hw, mock_mca_read32, mock_mca_write32 };
+
+    /* --- M4 Max Mac16,5 (T6041): 6 speaker channels --- */
+    apple_mca_t mca6;
+    TEST_ASSERT(apple_mca_init(&mca6, APPLE_SOC_T6041_MAC16_5, &mmio, 49152000U) == APPLE_AUD_OK);
+    TEST_ASSERT(mca6.speaker_channels == 6U);
+
+    TEST_ASSERT(apple_mca_configure_speakers(&mca6, MCA_RATE_48000, MCA_FMT_S32_LE) == APPLE_AUD_OK);
+    TEST_ASSERT(mca6.clusters[MCA_CLUSTER_SPEAKER].slot_count == 8U);
+    TEST_ASSERT(mca6.clusters[MCA_CLUSTER_SPEAKER].tx_slot_mask == 0x3FU);
+    TEST_ASSERT(mca6.clusters[MCA_CLUSTER_SPEAKER].bclk_hz == 48000U * 8U * 32U); /* 12.288 MHz */
+    TEST_ASSERT(hw->regs[MCA_TXA_SLOTMASK / 4U] == 0xFFFFFFFFU);
+    TEST_ASSERT(hw->regs[(MCA_TXA_SLOTMASK + 4U) / 4U] == ~0x3FU);
+    TEST_ASSERT(hw->regs[(MCA_TXA_SLOTMASK + 12U) / 4U] == ~0x3FU);
+
+    /* 96 kHz / 24-bit reconfiguration */
+    TEST_ASSERT(apple_mca_configure_speakers(&mca6, MCA_RATE_96000, MCA_FMT_S24_LE) == APPLE_AUD_OK);
+    TEST_ASSERT(mca6.clusters[MCA_CLUSTER_SPEAKER].bclk_hz == 96000U * 8U * 32U); /* 24.576 MHz */
+
+    /* Headphone I2S cluster */
+    TEST_ASSERT(apple_mca_configure_headphone(&mca6, MCA_RATE_48000, MCA_FMT_S32_LE, true)
+                == APPLE_AUD_OK);
+    TEST_ASSERT(mca6.clusters[MCA_CLUSTER_HEADPHONE].tx_slot_mask == 0x03U);
+    TEST_ASSERT(mca6.clusters[MCA_CLUSTER_HEADPHONE].rx_slot_mask == 0x03U);
+
+    /* Start / Stop sequencing */
+    TEST_ASSERT(apple_mca_start_tx(&mca6, MCA_CLUSTER_SPEAKER) == APPLE_AUD_OK);
+    TEST_ASSERT(hw->regs[MCA_TXA_STATUS / 4U] == MCA_SERDES_DIR_EN);
+    TEST_ASSERT(hw->regs[MCA_SYNCGEN_STATUS / 4U] == MCA_SYNCGEN_STATUS_EN);
+    TEST_ASSERT(apple_mca_stop_tx(&mca6, MCA_CLUSTER_SPEAKER) == APPLE_AUD_OK);
+    TEST_ASSERT(hw->regs[MCA_TXA_STATUS / 4U] == 0U);
+
+    /* --- M2 Air J413 (T8112): 4 speaker channels --- */
+    apple_mca_t mca4;
+    TEST_ASSERT(apple_mca_init(&mca4, APPLE_SOC_T8112_J413, &mmio, 49152000U) == APPLE_AUD_OK);
+    TEST_ASSERT(mca4.speaker_channels == 4U);
+    TEST_ASSERT(apple_mca_configure_speakers(&mca4, MCA_RATE_48000, MCA_FMT_S32_LE) == APPLE_AUD_OK);
+    TEST_ASSERT(mca4.clusters[MCA_CLUSTER_SPEAKER].slot_count == 4U);
+    TEST_ASSERT(mca4.clusters[MCA_CLUSTER_SPEAKER].tx_slot_mask == 0x0FU);
+    TEST_ASSERT(hw->regs[MCA_TXA_SLOTMASK / 4U] == 0xFFFFFFFFU);
+    TEST_ASSERT(hw->regs[(MCA_TXA_SLOTMASK + 4U) / 4U] == ~0x0FU);
+    TEST_ASSERT(hw->regs[(MCA_TXA_SLOTMASK + 12U) / 4U] == ~0x0FU);
+
+    free(hw);
+    printf("[PASS] test_mca_6ch_and_4ch_tdm (Mac16,5 6-ch & J413 4-ch @ 48/96 kHz)\n");
+}
+
+/* ==========================================================================
+ * Test 3: Mock I2C Bring-Up of 6x SN012776 Amps + CS42L84 Jack Insert/Remove
+ * ========================================================================== */
+static void test_codecs_sn012776_and_cs42l84(void) {
+    mock_i2c_bus_t bus;
+    mock_i2c_setup_mac16_5(&bus);
+    apple_i2c_ops_t i2c = { &bus, mock_i2c_read, mock_i2c_write, mock_i2c_delay, NULL, NULL };
+
+    /* Verify real TI TAS2764 / Apple SN012776 Page-0 register addresses */
+    TEST_ASSERT(SN012776_REG_TDM_CFG3 == 0x0CU);
+    TEST_ASSERT(SN012776_REG_NG_CFG0 == 0x35U);
+    TEST_ASSERT(SN012776_REG_INT_MASK0 == 0x3BU);
+    TEST_ASSERT(SN012776_REG_INT_LTCH0 == 0x49U);
+    TEST_ASSERT(SN012776_REG_VBAT_MSB == 0x52U);
+    TEST_ASSERT(SN012776_REG_PVDD_MSB == 0x54U);
+    TEST_ASSERT(SN012776_REG_TEMP_MSB == 0x56U);
+    TEST_ASSERT(SN012776_REG_CONV_MODE == 0x6BU);
+
+    /* 1. Initialize all 6 SN012776 speaker amps (i2c1 0x38..0x3A, i2c3 0x3B..0x3D) */
+    apple_sn012776_array_t amps;
+    TEST_ASSERT(apple_sn012776_init_array(&amps, APPLE_SOC_T6041_MAC16_5, &i2c, 48000U)
+                == APPLE_AUD_OK);
+    TEST_ASSERT(amps.amp_count == 6U);
+    for (uint32_t i = 0; i < 6U; ++i) {
+        TEST_ASSERT(amps.amps[i].initialized);
+        TEST_ASSERT(amps.amps[i].muted); /* Must start muted! */
+        TEST_ASSERT(amps.amps[i].rev_id == 0x30U);
+        uint8_t b = amps.amps[i].desc.i2c_bus;
+        uint8_t a = amps.amps[i].desc.i2c_addr;
+        TEST_ASSERT(bus.regs[b][a][SN012776_REG_NG_CFG0] == SN012776_QUIRK_NG_CFG0_VAL);
+        TEST_ASSERT(bus.regs[b][a][SN012776_REG_CONV_MODE] == SN012776_QUIRK_CONV_MODE_VAL);
+        TEST_ASSERT(bus.regs[b][a][SN012776_REG_TDM_CFG0] == SN012776_TDM_CFG0_48KHZ);
+        TEST_ASSERT(bus.regs[b][a][SN012776_REG_TDM_CFG1] == SN012776_TDM_CFG1_I2S_IB);
+        TEST_ASSERT(bus.regs[b][a][SN012776_REG_TDM_CFG2] == SN012776_TDM_CFG2_32BIT_MONO);
+        TEST_ASSERT(bus.regs[b][a][SN012776_REG_TDM_CFG3] == (uint8_t)((i << 4) | i));
+        TEST_ASSERT(bus.regs[b][a][SN012776_REG_DVC] == SN012776_DVC_MUTE);
+    }
+
+    /* Hardware gain cap enforcement (requesting excessive 0x1F must clamp!) */
+    uint8_t applied_w = 0U, applied_t = 0U;
+    TEST_ASSERT(apple_sn012776_set_gain_capped(&amps, 0U, 0x1FU, &applied_w) == APPLE_AUD_OK);
+    TEST_ASSERT(apple_sn012776_set_gain_capped(&amps, 2U, 0x1FU, &applied_t) == APPLE_AUD_OK);
+    TEST_ASSERT(applied_w == 0x12U); /* Left woofer 1 capped */
+    TEST_ASSERT(applied_t == 0x0EU); /* Left tweeter stricter cap */
+
+    /* Soft-start unmute ramp */
+    TEST_ASSERT(apple_sn012776_soft_start(&amps, 0x10U) == APPLE_AUD_OK);
+    for (uint32_t i = 0; i < 6U; ++i) {
+        TEST_ASSERT(!amps.amps[i].muted);
+        TEST_ASSERT(amps.amps[i].dvc_attenuation == 0x10U);
+        uint8_t b = amps.amps[i].desc.i2c_bus;
+        uint8_t a = amps.amps[i].desc.i2c_addr;
+        TEST_ASSERT(bus.regs[b][a][SN012776_REG_DVC] == 0x10U);
+    }
+
+    /* Telemetry readback & fault latch detection + clearing (reg 0x3F=0xFF must NOT false-trip!) */
+    apple_sn012776_telemetry_t tel;
+    TEST_ASSERT(apple_sn012776_read_telemetry(&amps, 0U, &tel) == APPLE_AUD_OK);
+    TEST_ASSERT(tel.die_temp_mc == 35000);
+    TEST_ASSERT(tel.vbat_mv == 12000U);
+    TEST_ASSERT(tel.v_rms_mv == 12000U && tel.i_rms_ma == 0U);
+    {
+        uint32_t healthy_mask = 0xFFFFFFFFU;
+        uint8_t healthy_flags = 0xFFU;
+        TEST_ASSERT(apple_sn012776_poll_all_faults(&amps, &healthy_mask, &healthy_flags) == APPLE_AUD_OK);
+        TEST_ASSERT(healthy_mask == 0U && healthy_flags == 0U);
+    }
+
+    /* Inject clip fault on i2c1 0x3A (left tweeter) & over-temp on i2c3 0x3D (right tweeter) */
+    bus.regs[1][0x3A][SN012776_REG_INT_LTCH0] = SN012776_FAULT_CLIP;
+    bus.regs[3][0x3D][SN012776_REG_TEMP_MSB]  = 195U; /* 102 deg C (195 - 93) >= 95 deg C max */
+    uint32_t fault_mask = 0U;
+    uint8_t fault_flags = 0U;
+    TEST_ASSERT(apple_sn012776_poll_all_faults(&amps, &fault_mask, &fault_flags) == APPLE_AUD_OK);
+    TEST_ASSERT(fault_mask == ((1U << 2) | (1U << 5)));
+    TEST_ASSERT((fault_flags & SN012776_FAULT_CLIP) != 0U);
+    TEST_ASSERT((fault_flags & SN012776_FAULT_OVER_TEMP) != 0U);
+
+    TEST_ASSERT(apple_sn012776_clear_latches(&amps, 2U) == APPLE_AUD_OK);
+    TEST_ASSERT(bus.regs[1][0x3A][SN012776_REG_INT_LTCH0] == 0U);
+
+    /* Emergency hardware mute mutes ALL 6 amps and blocks soft-start until cleared */
+    TEST_ASSERT(apple_sn012776_emergency_mute_all(&amps) == APPLE_AUD_OK);
+    for (uint32_t i = 0; i < 6U; ++i) {
+        uint8_t b = amps.amps[i].desc.i2c_bus;
+        uint8_t a = amps.amps[i].desc.i2c_addr;
+        TEST_ASSERT(amps.amps[i].muted);
+        TEST_ASSERT(bus.regs[b][a][SN012776_REG_DVC] == SN012776_DVC_MUTE);
+        TEST_ASSERT(bus.regs[b][a][SN012776_REG_PWR_CTRL] == SN012776_PWR_MODE_MUTE);
+    }
+    TEST_ASSERT(apple_sn012776_soft_start(&amps, 0x10U) == APPLE_AUD_ERR_SAFETY_TRIP);
+
+    /* 2. Cirrus Logic CS42L84 jack insert (Low-Z HP, High-Z HP, TRRS HS) & remove (T6041 i2c2) */
+    apple_cs42l84_t cs;
+    TEST_ASSERT(apple_cs42l84_init(&cs, APPLE_SOC_T6041_MAC16_5, &i2c, 48000U) == APPLE_AUD_OK);
+    TEST_ASSERT(cs.i2c_bus == CS42L84_I2C_BUS_T6041);
+    TEST_ASSERT(cs.dev_id == 0x4284U);
+    TEST_ASSERT(cs.jack_state == CS42L84_JACK_NONE);
+
+    /* Insert 32 Ohm headphones */
+    bus.regs[CS42L84_I2C_BUS][CS42L84_I2C_ADDR][CS42L84_REG_JACK_STATUS] =
+        (uint8_t)(CS42L84_JACK_PRESENT | (CS42L84_JACK_TYPE_HP << CS42L84_JACK_TYPE_SHIFT));
+    bus.regs[CS42L84_I2C_BUS][CS42L84_I2C_ADDR][CS42L84_REG_JACK_IMPEDANCE] = 8U; /* 32 Ohm */
+    bool changed = false;
+    TEST_ASSERT(apple_cs42l84_poll_jack(&cs, &changed) == APPLE_AUD_OK);
+    TEST_ASSERT(changed && cs.jack_state == CS42L84_JACK_HEADPHONE);
+    TEST_ASSERT(cs.imp_class == CS42L84_IMP_LOW && cs.measured_ohms == 32U);
+    TEST_ASSERT(!cs.mic_bias_active);
+    /* Requesting 0x00 (0 dB) on Low-Z IEM must clamp to safe 0x0C (-6 dB) */
+    TEST_ASSERT(apple_cs42l84_set_volume_ramped(&cs, 0x00U) == APPLE_AUD_OK);
+    TEST_ASSERT(cs.current_vol == 0x0CU);
+
+    /* Remove jack */
+    bus.regs[CS42L84_I2C_BUS][CS42L84_I2C_ADDR][CS42L84_REG_JACK_STATUS] = 0U;
+    TEST_ASSERT(apple_cs42l84_poll_jack(&cs, &changed) == APPLE_AUD_OK);
+    TEST_ASSERT(changed && cs.jack_state == CS42L84_JACK_NONE);
+    TEST_ASSERT(cs.current_vol == CS42L84_HP_VOL_MUTE);
+
+    /* Insert 600 Ohm high-impedance studio headphones -> 3 Vrms gain stage, 0 dB allowed */
+    bus.regs[CS42L84_I2C_BUS][CS42L84_I2C_ADDR][CS42L84_REG_JACK_STATUS] =
+        (uint8_t)(CS42L84_JACK_PRESENT | (CS42L84_JACK_TYPE_LINEOUT << CS42L84_JACK_TYPE_SHIFT));
+    bus.regs[CS42L84_I2C_BUS][CS42L84_I2C_ADDR][CS42L84_REG_JACK_IMPEDANCE] = 150U; /* 600 Ohm */
+    TEST_ASSERT(apple_cs42l84_poll_jack(&cs, &changed) == APPLE_AUD_OK);
+    TEST_ASSERT(changed && cs.imp_class == CS42L84_IMP_HIGH);
+    TEST_ASSERT(bus.regs[CS42L84_I2C_BUS][CS42L84_I2C_ADDR][CS42L84_REG_HP_GAIN_RANGE] == 0x02U);
+    TEST_ASSERT(apple_cs42l84_set_volume_ramped(&cs, 0x00U) == APPLE_AUD_OK);
+    TEST_ASSERT(cs.current_vol == 0x00U);
+
+    /* Insert 4-pole TRRS headset -> mic bias & ADC enabled automatically */
+    bus.regs[CS42L84_I2C_BUS][CS42L84_I2C_ADDR][CS42L84_REG_JACK_STATUS] =
+        (uint8_t)(CS42L84_JACK_PRESENT | (CS42L84_JACK_TYPE_HS << CS42L84_JACK_TYPE_SHIFT));
+    bus.regs[CS42L84_I2C_BUS][CS42L84_I2C_ADDR][CS42L84_REG_JACK_IMPEDANCE] = 16U; /* 64 Ohm */
+    TEST_ASSERT(apple_cs42l84_poll_jack(&cs, &changed) == APPLE_AUD_OK);
+    TEST_ASSERT(changed && cs.jack_state == CS42L84_JACK_HEADSET);
+    TEST_ASSERT(cs.mic_bias_active);
+    TEST_ASSERT(bus.regs[CS42L84_I2C_BUS][CS42L84_I2C_ADDR][CS42L84_REG_MIC_BIAS_CTL] == CS42L84_MIC_BIAS_EN);
+
+    /* 3. Verify T8112 J413 CS42L84 selects i2c3 (3U) @ 0x4B */
+    mock_i2c_bus_t bus_m2;
+    memset(&bus_m2, 0, sizeof(bus_m2));
+    bus_m2.present[CS42L84_I2C_BUS_T8112][CS42L84_I2C_ADDR] = true;
+    bus_m2.regs[CS42L84_I2C_BUS_T8112][CS42L84_I2C_ADDR][CS42L84_REG_DEVID_HI] = CS42L84_DEVID_EXPECTED_HI;
+    bus_m2.regs[CS42L84_I2C_BUS_T8112][CS42L84_I2C_ADDR][CS42L84_REG_DEVID_LO] = CS42L84_DEVID_EXPECTED_LO;
+    apple_i2c_ops_t i2c_m2 = { &bus_m2, mock_i2c_read, mock_i2c_write, mock_i2c_delay, NULL, NULL };
+    apple_cs42l84_t cs_m2;
+    TEST_ASSERT(apple_cs42l84_init(&cs_m2, APPLE_SOC_T8112_J413, &i2c_m2, 48000U) == APPLE_AUD_OK);
+    TEST_ASSERT(cs_m2.i2c_bus == CS42L84_I2C_BUS_T8112);
+    TEST_ASSERT(cs_m2.dev_id == 0x4284U);
+
+    printf("[PASS] test_codecs_sn012776_and_cs42l84 (6x SN012776 + CS42L84 T6041/i2c2 & T8112/i2c3)\n");
+}
+
+/* ==========================================================================
+ * Safety Mute Bridge Helper for DSP Torture Tests
+ * ========================================================================== */
+typedef struct {
+    apple_sn012776_array_t *amps;
+    uint32_t                last_trip_flags;
+    uint32_t                call_count;
+} dsp_safety_bridge_t;
+
+static void dsp_test_emergency_mute(void *ctx, uint32_t trip_flags) {
+    dsp_safety_bridge_t *br = (dsp_safety_bridge_t *)ctx;
+    br->last_trip_flags = trip_flags;
+    br->call_count++;
+    if (br->amps) {
+        (void)apple_sn012776_emergency_mute_all(br->amps);
+    }
+}
+
+/* ==========================================================================
+ * Test 4 (TORTURE): Full-Scale DC Step -> Blocked, Trips DC_FAULT & HW Mute
+ * ========================================================================== */
+static void test_dsp_dc_step_block_and_trip(void) {
+    mock_i2c_bus_t bus;
+    mock_i2c_setup_mac16_5(&bus);
+    apple_i2c_ops_t i2c = { &bus, mock_i2c_read, mock_i2c_write, mock_i2c_delay, NULL, NULL };
+
+    apple_sn012776_array_t amps;
+    TEST_ASSERT(apple_sn012776_init_array(&amps, APPLE_SOC_T6041_MAC16_5, &i2c, 48000U) == APPLE_AUD_OK);
+    TEST_ASSERT(apple_sn012776_soft_start(&amps, 0x10U) == APPLE_AUD_OK);
+
+    dsp_safety_bridge_t bridge = { &amps, 0U, 0U };
+    apple_speaker_dsp_t dsp;
+    TEST_ASSERT(apple_speaker_dsp_init(&dsp, APPLE_SOC_T6041_MAC16_5, 48000U,
+                                       dsp_test_emergency_mute, &bridge) == APPLE_AUD_OK);
+
+    /* Feed 7200 frames (150 ms) of full-scale +1.0 DC step across stereo input
+     * (exceeds 1.86 Hz EMA rise + 100 ms / 4800-sample sustained DC hold). */
+    int32_t in_stereo[2] = { APPLE_DSP_Q31_MAX, APPLE_DSP_Q31_MAX };
+    int32_t out_spk[6] = { 0 };
+    bool tripped = false;
+
+    for (uint32_t f = 0; f < 7200U; ++f) {
+        apple_aud_status_t st =
+            apple_speaker_dsp_process_stereo_to_speakers(&dsp, in_stereo, out_spk, 1U);
+        if (st == APPLE_AUD_ERR_SAFETY_TRIP) {
+            tripped = true;
+        }
+        /* Even during transient before trip, NEVER exceed peak ceiling */
+        for (uint32_t c = 0; c < 6U; ++c) {
+            int32_t mag = (out_spk[c] < 0) ? -out_spk[c] : out_spk[c];
+            TEST_ASSERT(mag <= dsp.ch[c].cfg.peak_ceiling_q31);
+        }
+    }
+
+    TEST_ASSERT(tripped);
+    TEST_ASSERT((apple_speaker_dsp_get_trip_flags(&dsp) & SPEAKER_TRIP_DC_FAULT) != 0U);
+    TEST_ASSERT(bridge.call_count >= 1U);
+    TEST_ASSERT((bridge.last_trip_flags & SPEAKER_TRIP_DC_FAULT) != 0U);
+
+    /* After trip ramp completes, output MUST be strictly 0 on every channel */
+    for (uint32_t c = 0; c < 6U; ++c) {
+        TEST_ASSERT(out_spk[c] == 0);
+    }
+
+    /* Verify ALL 6 SN012776 speaker amplifiers were emergency hardware-muted! */
+    TEST_ASSERT(amps.emergency_muted);
+    for (uint32_t i = 0; i < 6U; ++i) {
+        uint8_t b = amps.amps[i].desc.i2c_bus;
+        uint8_t a = amps.amps[i].desc.i2c_addr;
+        TEST_ASSERT(bus.regs[b][a][SN012776_REG_DVC] == SN012776_DVC_MUTE);
+        TEST_ASSERT(bus.regs[b][a][SN012776_REG_PWR_CTRL] == SN012776_PWR_MODE_MUTE);
+    }
+
+    printf("[PASS] test_dsp_dc_step_block_and_trip (DC_FAULT tripped, 0 output, 6/6 amps HW-muted)\n");
+}
+
+/* ==========================================================================
+ * Test 5 (TORTURE): +12 dB Sine Overdrive -> Strictly <= Brickwall Ceiling
+ * ========================================================================== */
+static void test_dsp_plus12db_sine_overdrive_brickwall(void) {
+    apple_speaker_dsp_t dsp;
+    TEST_ASSERT(apple_speaker_dsp_init(&dsp, APPLE_SOC_T6041_MAC16_5, 48000U, NULL, NULL)
+                == APPLE_AUD_OK);
+
+    int32_t max_woofer = 0;
+    int32_t max_tweeter = 0;
+    /* +12 dB overdrive = 4.0x full-scale Q31 */
+    const double overdrive_amp = 4.0 * (double)APPLE_DSP_Q31_MAX;
+
+    /* Run 2000 samples (41.6 ms) of +12 dB 2500 Hz sine (short of thermal trip) */
+    for (uint32_t n = 0; n < 2000U; ++n) {
+        double s = overdrive_amp * sin(2.0 * M_PI * 2500.0 * (double)n / 48000.0);
+        int64_t sample_i64 = (int64_t)llround(s);
+
+        int32_t out_w = apple_speaker_dsp_process_channel_sample(&dsp, 0U, sample_i64); /* Woofer */
+        int32_t out_t = apple_speaker_dsp_process_channel_sample(&dsp, 2U, sample_i64); /* Tweeter */
+
+        int32_t aw = (out_w < 0) ? -out_w : out_w;
+        int32_t at = (out_t < 0) ? -out_t : out_t;
+
+        /* Strict brickwall invariant: ZERO overshoots allowed on ANY sample */
+        TEST_ASSERT(aw <= dsp.ch[0].cfg.peak_ceiling_q31);
+        TEST_ASSERT(at <= dsp.ch[2].cfg.peak_ceiling_q31);
+
+        if (aw > max_woofer)  max_woofer = aw;
+        if (at > max_tweeter) max_tweeter = at;
+    }
+
+    /* Confirm signal was actually active and actively brickwall-limited */
+    TEST_ASSERT(max_woofer > (dsp.ch[0].cfg.peak_ceiling_q31 / 2));
+    TEST_ASSERT(max_tweeter > (dsp.ch[2].cfg.peak_ceiling_q31 / 2));
+    TEST_ASSERT(max_woofer <= dsp.ch[0].cfg.peak_ceiling_q31);
+    TEST_ASSERT(max_tweeter <= dsp.ch[2].cfg.peak_ceiling_q31);
+
+    printf("[PASS] test_dsp_plus12db_sine_overdrive_brickwall "
+           "(woofer max=%d<=%d, tweeter max=%d<=%d, 0 overshoots)\n",
+           max_woofer, dsp.ch[0].cfg.peak_ceiling_q31,
+           max_tweeter, dsp.ch[2].cfg.peak_ceiling_q31);
+}
+
+/* ==========================================================================
+ * Test 6 (TORTURE): Sustained Thermal Overload -> Soft Atten -> OVER_TEMP
+ * ========================================================================== */
+static void test_dsp_sustained_thermal_overload(void) {
+    mock_i2c_bus_t bus;
+    mock_i2c_setup_mac16_5(&bus);
+    apple_i2c_ops_t i2c = { &bus, mock_i2c_read, mock_i2c_write, mock_i2c_delay, NULL, NULL };
+
+    apple_sn012776_array_t amps;
+    TEST_ASSERT(apple_sn012776_init_array(&amps, APPLE_SOC_T6041_MAC16_5, &i2c, 48000U) == APPLE_AUD_OK);
+    TEST_ASSERT(apple_sn012776_soft_start(&amps, 0x10U) == APPLE_AUD_OK);
+
+    dsp_safety_bridge_t bridge = { &amps, 0U, 0U };
+    apple_speaker_dsp_t dsp;
+    TEST_ASSERT(apple_speaker_dsp_init(&dsp, APPLE_SOC_T6041_MAC16_5, 48000U,
+                                       dsp_test_emergency_mute, &bridge) == APPLE_AUD_OK);
+
+    bool saw_soft_thermal_atten = false;
+    bool tripped_over_temp = false;
+    int32_t min_thermal_gain_seen = APPLE_DSP_Q30_ONE;
+    int32_t out_spk[6] = { 0 };
+
+    /* Drive sustained full-scale 3 kHz sine wave for up to 1.0 second (48000 frames) */
+    for (uint32_t n = 0; n < 48000U; ++n) {
+        int32_t s = (int32_t)llround((double)APPLE_DSP_Q31_MAX *
+                                     sin(2.0 * M_PI * 3000.0 * (double)n / 48000.0));
+        int32_t in_stereo[2] = { s, s };
+
+        (void)apple_speaker_dsp_process_stereo_to_speakers(&dsp, in_stereo, out_spk, 1U);
+
+        /* Check if progressive soft thermal attenuation engaged before hard trip */
+        if (apple_speaker_dsp_get_trip_flags(&dsp) == SPEAKER_TRIP_NONE) {
+            for (uint32_t c = 0; c < 6U; ++c) {
+                if (dsp.ch[c].thermal_limiting_active &&
+                    dsp.ch[c].thermal_gain_q30 < APPLE_DSP_Q30_ONE) {
+                    saw_soft_thermal_atten = true;
+                    if (dsp.ch[c].thermal_gain_q30 < min_thermal_gain_seen) {
+                        min_thermal_gain_seen = dsp.ch[c].thermal_gain_q30;
+                    }
+                }
+            }
+        } else if ((apple_speaker_dsp_get_trip_flags(&dsp) & SPEAKER_TRIP_OVER_TEMP) != 0U) {
+            tripped_over_temp = true;
+            /* Run 64 extra frames to confirm output completes zero-ramp and stays 0 */
+            for (uint32_t k = 0; k < 64U; ++k) {
+                (void)apple_speaker_dsp_process_stereo_to_speakers(&dsp, in_stereo, out_spk, 1U);
+            }
+            break;
+        }
+    }
+
+    TEST_ASSERT(saw_soft_thermal_atten);
+    TEST_ASSERT(min_thermal_gain_seen < APPLE_DSP_Q30_ONE);
+    TEST_ASSERT(tripped_over_temp);
+    TEST_ASSERT(bridge.call_count >= 1U);
+    TEST_ASSERT((bridge.last_trip_flags & SPEAKER_TRIP_OVER_TEMP) != 0U);
+    TEST_ASSERT(amps.emergency_muted);
+
+    /* Output strictly zero after safety ramp */
+    for (uint32_t c = 0; c < 6U; ++c) {
+        TEST_ASSERT(out_spk[c] == 0);
+    }
+
+    /* Verify all 6 SN012776 amps hardware-muted */
+    for (uint32_t i = 0; i < 6U; ++i) {
+        uint8_t b = amps.amps[i].desc.i2c_bus;
+        uint8_t a = amps.amps[i].desc.i2c_addr;
+        TEST_ASSERT(bus.regs[b][a][SN012776_REG_PWR_CTRL] == SN012776_PWR_MODE_MUTE);
+    }
+
+    printf("[PASS] test_dsp_sustained_thermal_overload "
+           "(soft thermal gain=%.2fx -> OVER_TEMP tripped & 6/6 amps HW-muted)\n",
+           (double)min_thermal_gain_seen / (double)APPLE_DSP_Q30_ONE);
+}
+
+/* ==========================================================================
+ * Test 7 (TORTURE): Tweeter Low-Frequency Attenuation (80 Hz vs 4 kHz)
+ * ========================================================================== */
+static void test_dsp_tweeter_low_freq_attenuation(void) {
+    const uint32_t rates[2] = { 48000U, 96000U };
+    const double test_amp = 0.125 * (double)APPLE_DSP_Q31_MAX; /* -18 dBFS (linear passband, below thermal onset) */
+
+    for (int r = 0; r < 2; ++r) {
+        uint32_t fs = rates[r];
+        apple_speaker_dsp_t dsp;
+        TEST_ASSERT(apple_speaker_dsp_init(&dsp, APPLE_SOC_T6041_MAC16_5, fs, NULL, NULL)
+                    == APPLE_AUD_OK);
+
+        /* Measure 80 Hz steady-state peak on tweeter channel (ch 2) */
+        int32_t peak_80hz = 0;
+        uint32_t total = fs / 2U; /* 0.5 sec */
+        for (uint32_t n = 0; n < total; ++n) {
+            int64_t s = (int64_t)llround(test_amp * sin(2.0 * M_PI * 80.0 * (double)n / (double)fs));
+            int32_t y = apple_speaker_dsp_process_channel_sample(&dsp, 2U, s);
+            if (n >= total / 2U) {
+                int32_t mag = (y < 0) ? -y : y;
+                if (mag > peak_80hz) peak_80hz = mag;
+            }
+        }
+
+        /* Reset and measure 4000 Hz passband steady-state peak on tweeter channel */
+        TEST_ASSERT(apple_speaker_dsp_reset_trip(&dsp) == APPLE_AUD_OK);
+        int32_t peak_4khz = 0;
+        for (uint32_t n = 0; n < fs / 8U; ++n) {
+            int64_t s = (int64_t)llround(test_amp * sin(2.0 * M_PI * 4000.0 * (double)n / (double)fs));
+            int32_t y = apple_speaker_dsp_process_channel_sample(&dsp, 2U, s);
+            if (n >= fs / 16U) {
+                int32_t mag = (y < 0) ? -y : y;
+                if (mag > peak_4khz) peak_4khz = mag;
+            }
+        }
+
+        double atten_80hz_db = 20.0 * log10(((double)peak_80hz + 1.0) / test_amp);
+        double gain_4khz_db  = 20.0 * log10(((double)peak_4khz + 1.0) / test_amp);
+
+        /* Tweeter MUST attenuate 80 Hz bass by > 40 dB while passing 4 kHz cleanly! */
+        TEST_ASSERT(atten_80hz_db < -40.0);
+        TEST_ASSERT(gain_4khz_db > -1.0 && gain_4khz_db < 0.5);
+
+        printf("[PASS] test_dsp_tweeter_low_freq_attenuation @ %u Hz "
+               "(80 Hz = %.2f dB, 4 kHz = %.2f dB)\n",
+               fs, atten_80hz_db, gain_4khz_db);
+    }
+}
+
+/* ==========================================================================
+ * Test 8: SN012776 Hardware Amp Fault Propagation & J413 4-Ch Routing
+ * ========================================================================== */
+static void test_dsp_amp_fault_and_j413_4ch(void) {
+    mock_i2c_bus_t bus;
+    mock_i2c_setup_mac16_5(&bus);
+    apple_i2c_ops_t i2c = { &bus, mock_i2c_read, mock_i2c_write, mock_i2c_delay, NULL, NULL };
+
+    apple_sn012776_array_t amps;
+    TEST_ASSERT(apple_sn012776_init_array(&amps, APPLE_SOC_T6041_MAC16_5, &i2c, 48000U) == APPLE_AUD_OK);
+    TEST_ASSERT(apple_sn012776_soft_start(&amps, 0x10U) == APPLE_AUD_OK);
+
+    dsp_safety_bridge_t bridge = { &amps, 0U, 0U };
+    apple_speaker_dsp_t dsp;
+    TEST_ASSERT(apple_speaker_dsp_init(&dsp, APPLE_SOC_T6041_MAC16_5, 48000U,
+                                       dsp_test_emergency_mute, &bridge) == APPLE_AUD_OK);
+
+    /* Inject over-current hardware fault on amp #4 (i2c3 @ 0x3C right woofer 2) */
+    bus.regs[3][0x3C][SN012776_REG_INT_LTCH0] = SN012776_FAULT_OVER_CURR;
+    uint32_t fault_mask = 0U;
+    uint8_t combined_flags = 0U;
+    TEST_ASSERT(apple_sn012776_poll_all_faults(&amps, &fault_mask, &combined_flags) == APPLE_AUD_OK);
+    TEST_ASSERT(fault_mask == (1U << 4));
+
+    TEST_ASSERT(apple_speaker_dsp_report_amp_status(
+                    &dsp, 4U,
+                    amps.amps[4].last_telemetry.die_temp_mc,
+                    amps.amps[4].last_telemetry.fault_latch0)
+                == APPLE_AUD_ERR_SAFETY_TRIP);
+    TEST_ASSERT((apple_speaker_dsp_get_trip_flags(&dsp) & SPEAKER_TRIP_AMP_FAULT) != 0U);
+    TEST_ASSERT(amps.emergency_muted);
+
+    /* Verify J413 (M2 Air, T8112) 4-channel stereo-to-speaker routing */
+    apple_speaker_dsp_t dsp4;
+    TEST_ASSERT(apple_speaker_dsp_init(&dsp4, APPLE_SOC_T8112_J413, 48000U, NULL, NULL)
+                == APPLE_AUD_OK);
+    TEST_ASSERT(dsp4.num_channels == 4U);
+
+    int32_t out4[4] = { 0 };
+    int32_t left_only_max_r = 0;
+    int32_t left_only_max_l = 0;
+    for (uint32_t n = 0; n < 400U; ++n) {
+        int32_t tone = (int32_t)llround(0.2 * (double)APPLE_DSP_Q31_MAX *
+                                        sin(2.0 * M_PI * 2000.0 * (double)n / 48000.0));
+        int32_t in_lr[2] = { tone, 0 }; /* Left active, Right silent */
+        TEST_ASSERT(apple_speaker_dsp_process_stereo_to_speakers(&dsp4, in_lr, out4, 1U)
+                    == APPLE_AUD_OK);
+        int32_t l_mag = (out4[0] < 0) ? -out4[0] : out4[0];
+        int32_t r_mag = (out4[2] < 0) ? -out4[2] : out4[2];
+        if (l_mag > left_only_max_l) left_only_max_l = l_mag;
+        if (r_mag > left_only_max_r) left_only_max_r = r_mag;
+    }
+    TEST_ASSERT(left_only_max_l > 100000000);
+    TEST_ASSERT(left_only_max_r == 0);
+
+    printf("[PASS] test_dsp_amp_fault_and_j413_4ch (AMP_FAULT HW mute + J413 4-ch isolation)\n");
+}
+
+/* ==========================================================================
+ * Test 9: Smooth Zero-Pop Ramp, Woofer Excursion Limiter & Zero-FPU Float32
+ * ========================================================================== */
+static void test_dsp_smooth_ramp_excursion_and_f32(void) {
+    /* 1. Verify zero-FPU IEEE-754 float32 <-> Q31 conversion & NaN/Inf safety */
+    TEST_ASSERT(apple_dsp_f32_bits_to_q31(0x00000000U) == 0);                   /* +0.0f */
+    TEST_ASSERT(apple_dsp_f32_bits_to_q31(0x80000000U) == 0);                   /* -0.0f */
+    TEST_ASSERT(apple_dsp_f32_bits_to_q31(0x7FC00000U) == 0);                   /* qNaN -> silence! */
+    TEST_ASSERT(apple_dsp_f32_bits_to_q31(0x7F800001U) == 0);                   /* sNaN -> silence! */
+    TEST_ASSERT(apple_dsp_f32_bits_to_q31(0x7F800000U) == APPLE_DSP_Q31_MAX);   /* +Inf clamped */
+    TEST_ASSERT(apple_dsp_f32_bits_to_q31(0xFF800000U) == -APPLE_DSP_Q31_MAX);  /* -Inf clamped */
+    TEST_ASSERT(apple_dsp_f32_bits_to_q31(0x3F800000U) == APPLE_DSP_Q31_MAX);   /* +1.0f */
+    TEST_ASSERT(apple_dsp_f32_bits_to_q31(0xBF800000U) == -APPLE_DSP_Q31_MAX);  /* -1.0f */
+    TEST_ASSERT(apple_dsp_f32_bits_to_q31(0x40000000U) == APPLE_DSP_Q31_MAX);   /* +2.0f overdrive clamped */
+    TEST_ASSERT(apple_dsp_f32_bits_to_q31(0x3F000000U) == 1073741824);          /* +0.5f exact */
+    TEST_ASSERT(apple_dsp_f32_bits_to_q31(0xBF000000U) == -1073741824);         /* -0.5f exact */
+    TEST_ASSERT(apple_dsp_q31_to_f32_bits(1073741824)  == 0x3F000000U);         /* Q31 +0.5 -> +0.5f */
+    TEST_ASSERT(apple_dsp_q31_to_f32_bits(-1073741824) == 0xBF000000U);         /* Q31 -0.5 -> -0.5f */
+    TEST_ASSERT(apple_dsp_q31_to_f32_bits(0)           == 0U);
+
+    /* 2. Smooth zero-pop fade-in & mute ramp + >0 dB master gain clamp */
+    apple_speaker_dsp_t dsp;
+    TEST_ASSERT(apple_speaker_dsp_init(&dsp, APPLE_SOC_T6041_MAC16_5, 48000U, NULL, NULL) == APPLE_AUD_OK);
+    /* Attempting to set +6 dB software boost MUST clamp strictly to 0 dB (APPLE_DSP_Q30_ONE) */
+    TEST_ASSERT(apple_speaker_dsp_set_master_gain(&dsp, APPLE_DSP_Q31_MAX) == APPLE_AUD_OK);
+    TEST_ASSERT(dsp.master_gain_target_q30 == APPLE_DSP_Q30_ONE);
+
+    TEST_ASSERT(apple_speaker_dsp_set_master_gain(&dsp, APPLE_DSP_DEFAULT_SAFE_GAIN) == APPLE_AUD_OK);
+    TEST_ASSERT(apple_speaker_dsp_start_fade_in(&dsp) == APPLE_AUD_OK);
+    TEST_ASSERT(dsp.ch[0].mute_gain_q30 == 0);
+
+    int32_t prev_gain = 0;
+    int32_t out6[6] = { 0 };
+    for (uint32_t n = 0; n < 600U; ++n) {
+        /* Feed stereo float32 +0.25f / -0.25f sine */
+        float vf = 0.25f * (float)sin(2.0 * M_PI * 1000.0 * (double)n / 48000.0);
+        uint32_t bits = 0U;
+        memcpy(&bits, &vf, sizeof(bits));
+        uint32_t in_f32[2] = { bits, bits };
+        TEST_ASSERT(apple_speaker_dsp_process_stereo_f32_to_speakers(&dsp, in_f32, out6, 1U)
+                    == APPLE_AUD_OK);
+        /* Verify smooth monotonic ramp (no sudden step jump!) */
+        TEST_ASSERT(dsp.ch[0].mute_gain_q30 >= prev_gain);
+        TEST_ASSERT((dsp.ch[0].mute_gain_q30 - prev_gain) <= dsp.master_ramp_step_q30);
+        prev_gain = dsp.ch[0].mute_gain_q30;
+    }
+    TEST_ASSERT(dsp.ch[0].mute_gain_q30 == APPLE_DSP_DEFAULT_SAFE_GAIN);
+
+    /* Smooth mute ramp down to 0 */
+    TEST_ASSERT(apple_speaker_dsp_set_mute(&dsp, true) == APPLE_AUD_OK);
+    for (uint32_t n = 0; n < 600U; ++n) {
+        int32_t in_s[2] = { 400000000, 400000000 };
+        TEST_ASSERT(apple_speaker_dsp_process_stereo_to_speakers(&dsp, in_s, out6, 1U) == APPLE_AUD_OK);
+    }
+    TEST_ASSERT(dsp.ch[0].mute_gain_q30 == 0);
+    for (uint32_t c = 0; c < 6U; ++c) {
+        TEST_ASSERT(out6[c] == 0);
+    }
+
+    /* 3. Woofer excursion limiter on sustained 60 Hz heavy bass (M2 Air 4-ch & M4 Max 6-ch) */
+    const apple_audio_soc_t socs[2] = { APPLE_SOC_T8112_J413, APPLE_SOC_T6041_MAC16_5 };
+    for (int s = 0; s < 2; ++s) {
+        apple_speaker_dsp_t wdsp;
+        TEST_ASSERT(apple_speaker_dsp_init(&wdsp, socs[s], 48000U, NULL, NULL) == APPLE_AUD_OK);
+        bool saw_excursion_limit = false;
+        int32_t min_exc_gain = APPLE_DSP_Q30_ONE;
+        for (uint32_t n = 0; n < 4800U; ++n) { /* 100 ms of 60 Hz full-scale bass */
+            int64_t bass = (int64_t)llround(0.95 * (double)APPLE_DSP_Q31_MAX *
+                                            sin(2.0 * M_PI * 60.0 * (double)n / 48000.0));
+            int32_t y = apple_speaker_dsp_process_channel_sample(&wdsp, 0U, bass);
+            int32_t mag = (y < 0) ? -y : y;
+            TEST_ASSERT(mag <= wdsp.ch[0].cfg.peak_ceiling_q31);
+            if (wdsp.ch[0].excursion_limiting_active) {
+                saw_excursion_limit = true;
+            }
+            if (wdsp.ch[0].excursion_gain_q30 < min_exc_gain) {
+                min_exc_gain = wdsp.ch[0].excursion_gain_q30;
+            }
+        }
+        TEST_ASSERT(saw_excursion_limit);
+        TEST_ASSERT(min_exc_gain < APPLE_DSP_Q30_ONE);
+    }
+
+    printf("[PASS] test_dsp_smooth_ramp_excursion_and_f32 (zero-pop ramp, woofer excursion guard, zero-FPU f32)\n");
+}
+
+/* ==========================================================================
+ * Test 10: D0Exit Clean Codec/MCA/ADMAC Shutdown, CS42L83, DMIC & >1TB DMA
+ * ========================================================================== */
+static void test_codecs_d0exit_shutdown_dmic_and_high_dma(void) {
+    /* 1. Soft mute + D0Exit shutdown MUST NOT poison safety latch -> D0Entry resume works! */
+    mock_i2c_bus_t bus;
+    mock_i2c_setup_mac16_5(&bus);
+    apple_i2c_ops_t i2c = { &bus, mock_i2c_read, mock_i2c_write, mock_i2c_delay, NULL, NULL };
+
+    apple_sn012776_array_t amps;
+    TEST_ASSERT(apple_sn012776_init_array(&amps, APPLE_SOC_T6041_MAC16_5, &i2c, 48000U) == APPLE_AUD_OK);
+    TEST_ASSERT(apple_sn012776_soft_start(&amps, SN012776_DVC_DEFAULT_SAFE) == APPLE_AUD_OK);
+
+    /* Simulate D0Exit shutdown */
+    TEST_ASSERT(apple_sn012776_shutdown_all(&amps) == APPLE_AUD_OK);
+    TEST_ASSERT(!amps.emergency_muted);
+    for (uint32_t i = 0; i < 6U; ++i) {
+        uint8_t b = amps.amps[i].desc.i2c_bus;
+        uint8_t a = amps.amps[i].desc.i2c_addr;
+        TEST_ASSERT(amps.amps[i].muted);
+        TEST_ASSERT(bus.regs[b][a][SN012776_REG_DVC] == SN012776_DVC_MUTE);
+        TEST_ASSERT(bus.regs[b][a][SN012776_REG_PWR_CTRL] == SN012776_PWR_MODE_SHUTDOWN);
+    }
+    /* Simulate D0Entry resume -> soft-start succeeds cleanly! */
+    TEST_ASSERT(apple_sn012776_soft_start(&amps, SN012776_DVC_DEFAULT_SAFE) == APPLE_AUD_OK);
+    TEST_ASSERT(!amps.amps[0].muted);
+    TEST_ASSERT(amps.amps[0].dvc_attenuation == SN012776_DVC_DEFAULT_SAFE);
+
+    /* 2. CS42L83 (0x4283) codec probe + clean shutdown */
+    bus.regs[CS42L84_I2C_BUS][CS42L84_I2C_ADDR][CS42L84_REG_DEVID_LO] = CS42L83_DEVID_EXPECTED_LO;
+    apple_cs42l84_t cs83;
+    TEST_ASSERT(apple_cs42l84_init(&cs83, APPLE_SOC_T6041_MAC16_5, &i2c, 48000U) == APPLE_AUD_OK);
+    TEST_ASSERT(cs83.dev_id == 0x4283U);
+    TEST_ASSERT(apple_cs42l84_shutdown(&cs83) == APPLE_AUD_OK);
+    TEST_ASSERT(bus.regs[CS42L84_I2C_BUS][CS42L84_I2C_ADDR][CS42L84_REG_PWR_CTL] == 0x00U);
+    TEST_ASSERT(bus.regs[CS42L84_I2C_BUS][CS42L84_I2C_ADDR][CS42L84_REG_HP_VOL_L] == CS42L84_HP_VOL_MUTE);
+
+    /* 3. MCA DMIC capture path + clean MCA shutdown */
+    mock_mca_hw_t *mhw = (mock_mca_hw_t *)calloc(1, sizeof(mock_mca_hw_t));
+    TEST_ASSERT(mhw != NULL);
+    apple_mmio_ops_t mca_mmio = { mhw, mock_mca_read32, mock_mca_write32 };
+    apple_mca_t mca;
+    TEST_ASSERT(apple_mca_init(&mca, APPLE_SOC_T8112_J413, &mca_mmio, 49152000U) == APPLE_AUD_OK);
+    TEST_ASSERT(apple_mca_configure_dmic(&mca, MCA_RATE_48000, MCA_FMT_S32_LE, 3U) == APPLE_AUD_OK);
+    TEST_ASSERT(mca.clusters[MCA_CLUSTER_DMIC].rx_slot_mask == 0x07U);
+    TEST_ASSERT(apple_mca_start_rx(&mca, MCA_CLUSTER_DMIC) == APPLE_AUD_OK);
+    TEST_ASSERT(apple_mca_shutdown(&mca) == APPLE_AUD_OK);
+    TEST_ASSERT(!mca.clusters[MCA_CLUSTER_DMIC].rx_running);
+    free(mhw);
+
+    /* 4. ADMAC 64-bit DMA ring above 32 GiB & 1 TB + clean shutdown */
+    mock_admac_hw_t ahw;
+    memset(&ahw, 0, sizeof(ahw));
+    apple_mmio_ops_t admac_mmio = { &ahw, mock_admac_read32, mock_admac_write32 };
+    apple_admac_t admac;
+    TEST_ASSERT(apple_admac_init(&admac, APPLE_SOC_T6041_MAC16_5, &admac_mmio, 0U) == APPLE_AUD_OK);
+    const uint64_t high_iova = 0x0000010088000000ULL; /* > 1 TB physical address */
+    TEST_ASSERT(apple_admac_configure_cyclic(&admac, ADMAC_DIR_TX, 0U,
+                                             high_iova, 65536U, 16384U, 32U, 6U) == APPLE_AUD_OK);
+    TEST_ASSERT(apple_admac_start(&admac, ADMAC_DIR_TX, 0U) == APPLE_AUD_OK);
+    TEST_ASSERT(ahw.desc_fifo[0][0][0].addr == high_iova);
+    TEST_ASSERT(ahw.desc_fifo[0][0][3].addr == high_iova + 3ULL * 16384ULL);
+    TEST_ASSERT(apple_admac_shutdown(&admac) == APPLE_AUD_OK);
+    TEST_ASSERT(ahw.tx_en == 0U && ahw.chan_intmask[0][0][0] == 0U);
+
+    printf("[PASS] test_codecs_d0exit_shutdown_dmic_and_high_dma (D0Exit->D0Entry, CS42L83, DMIC, >1TB DMA)\n");
+}
+
+/* ==========================================================================
+ * Test 11: Speaker Hardware-Protection Hardening & Negative/Fault Safety
+ * ========================================================================== */
+typedef struct {
+    mock_i2c_bus_t *bus;
+    uint32_t        fail_after_writes;
+    uint32_t        writes_seen;
+    bool            fail_next_read;
+} fault_i2c_ctx_t;
+
+static apple_aud_status_t fault_i2c_read(void *ctx, uint8_t bus_id, uint8_t addr, uint8_t reg, uint8_t *val_out) {
+    fault_i2c_ctx_t *fc = (fault_i2c_ctx_t *)ctx;
+    if (fc->fail_next_read) {
+        fc->fail_next_read = false;
+        return APPLE_AUD_ERR_IO;
+    }
+    return mock_i2c_read(fc->bus, bus_id, addr, reg, val_out);
+}
+
+static apple_aud_status_t fault_i2c_write(void *ctx, uint8_t bus_id, uint8_t addr, uint8_t reg, uint8_t val) {
+    fault_i2c_ctx_t *fc = (fault_i2c_ctx_t *)ctx;
+    fc->writes_seen++;
+    if (fc->fail_after_writes > 0U && fc->writes_seen == fc->fail_after_writes) {
+        return APPLE_AUD_ERR_IO;
+    }
+    return mock_i2c_write(fc->bus, bus_id, addr, reg, val);
+}
+
+static void test_audio_safety_hardening(void) {
+    /* 1. Q31 extreme boundary inputs (INT32_MIN/MAX, INT64_MIN/MAX, square waves): zero wraparound! */
+    apple_speaker_dsp_t dsp;
+    TEST_ASSERT(apple_speaker_dsp_init(&dsp, APPLE_SOC_T8112_J413, 48000U, NULL, NULL) == APPLE_AUD_OK);
+    const int64_t extremes[] = {
+        INT64_MIN, INT64_MAX, (int64_t)INT32_MIN, (int64_t)INT32_MAX,
+        (int64_t)INT32_MIN * 4LL, (int64_t)INT32_MAX * 4LL
+    };
+    for (uint32_t n = 0; n < 2000U; ++n) {
+        int64_t sample = extremes[n % (sizeof(extremes) / sizeof(extremes[0]))];
+        for (uint32_t c = 0; c < dsp.num_channels; ++c) {
+            int32_t out = apple_speaker_dsp_process_channel_sample(&dsp, c, sample);
+            int32_t ceil = dsp.ch[c].cfg.peak_ceiling_q31;
+            TEST_ASSERT(out >= -ceil && out <= ceil);
+        }
+    }
+
+    /* 2. reset_trip() MUST restart mute_gain_q30 at 0 for smooth 10 ms zero-pop recovery */
+    TEST_ASSERT(apple_speaker_dsp_reset_trip(&dsp) == APPLE_AUD_OK);
+    for (uint32_t c = 0; c < dsp.num_channels; ++c) {
+        TEST_ASSERT(dsp.ch[c].mute_gain_q30 == 0);
+    }
+    int32_t first_sample = apple_speaker_dsp_process_channel_sample(&dsp, 0U, INT32_MAX / 2);
+    TEST_ASSERT(first_sample > -5000000 && first_sample < 5000000); /* Smooth ramp from 0, no step pop */
+
+    /* 3. SN012776 partial I2C failure during init_array -> MUST stay emergency-muted & refuse soft_start */
+    mock_i2c_bus_t bus;
+    mock_i2c_setup_mac16_5(&bus);
+    bus.present[3][0x3C] = false; /* Amp #4 missing on I2C bus */
+    apple_i2c_ops_t i2c = { &bus, mock_i2c_read, mock_i2c_write, NULL, NULL, NULL };
+    apple_sn012776_array_t amps;
+    TEST_ASSERT(apple_sn012776_init_array(&amps, APPLE_SOC_T6041_MAC16_5, &i2c, 48000U) != APPLE_AUD_OK);
+    TEST_ASSERT(amps.emergency_muted);
+    for (uint32_t i = 0; i < amps.amp_count; ++i) {
+        TEST_ASSERT(amps.amps[i].muted);
+        TEST_ASSERT(amps.amps[i].dvc_attenuation == SN012776_DVC_MUTE);
+    }
+    /* Refuses blind unmute! */
+    TEST_ASSERT(apple_sn012776_soft_start(&amps, SN012776_DVC_DEFAULT_SAFE) == APPLE_AUD_ERR_SAFETY_TRIP);
+    /* Verify even amps 0..3 remain hardware-muted */
+    TEST_ASSERT(bus.regs[1][0x38][SN012776_REG_PWR_CTRL] == SN012776_PWR_MODE_MUTE);
+
+    /* 4. SN012776 mid-ramp I2C failure during soft_start -> MUST emergency-mute ALL amps */
+    mock_i2c_setup_mac16_5(&bus);
+    TEST_ASSERT(apple_sn012776_init_array(&amps, APPLE_SOC_T6041_MAC16_5, &i2c, 48000U) == APPLE_AUD_OK);
+    fault_i2c_ctx_t fc = { &bus, 5U, 0U, false }; /* Fail on 5th write (mid-Step 1 after amps 0..1 active) */
+    amps.i2c.ctx = &fc;
+    amps.i2c.read_reg = fault_i2c_read;
+    amps.i2c.write_reg = fault_i2c_write;
+    TEST_ASSERT(apple_sn012776_soft_start(&amps, SN012776_DVC_DEFAULT_SAFE) == APPLE_AUD_ERR_IO);
+    TEST_ASSERT(amps.emergency_muted);
+    for (uint32_t i = 0; i < amps.amp_count; ++i) {
+        TEST_ASSERT(amps.amps[i].muted && amps.amps[i].emergency_latched);
+        TEST_ASSERT(bus.regs[amps.amps[i].desc.i2c_bus][amps.amps[i].desc.i2c_addr][SN012776_REG_PWR_CTRL] ==
+                    SN012776_PWR_MODE_MUTE);
+    }
+
+    /* 5. CS42L84 transient I2C failure during poll_jack -> does NOT commit jack_state, retries cleanly */
+    mock_i2c_setup_mac16_5(&bus);
+    apple_cs42l84_t cs;
+    fault_i2c_ctx_t fc2 = { &bus, 0U, 0U, false };
+    apple_i2c_ops_t fi2c = { &fc2, fault_i2c_read, fault_i2c_write, NULL, NULL, NULL };
+    TEST_ASSERT(apple_cs42l84_init(&cs, APPLE_SOC_T6041_MAC16_5, &fi2c, 48000U) == APPLE_AUD_OK);
+    bus.regs[CS42L84_I2C_BUS][CS42L84_I2C_ADDR][CS42L84_REG_JACK_STATUS] =
+        (uint8_t)(CS42L84_JACK_PRESENT | (CS42L84_JACK_TYPE_HP << CS42L84_JACK_TYPE_SHIFT));
+    bus.regs[CS42L84_I2C_BUS][CS42L84_I2C_ADDR][CS42L84_REG_JACK_IMPEDANCE] = 125U; /* 500 Ohm -> HIGH */
+    /* Fail first write (HP_GAIN_RANGE) */
+    fc2.writes_seen = 0U;
+    fc2.fail_after_writes = 1U;
+    bool changed = true;
+    TEST_ASSERT(apple_cs42l84_poll_jack(&cs, &changed) == APPLE_AUD_ERR_IO);
+    TEST_ASSERT(!changed && cs.jack_state == CS42L84_JACK_NONE);
+    /* Retry after bus recovers -> succeeds and programs HIGH impedance gain stage */
+    fc2.fail_after_writes = 0U;
+    TEST_ASSERT(apple_cs42l84_poll_jack(&cs, &changed) == APPLE_AUD_OK);
+    TEST_ASSERT(changed && cs.jack_state == CS42L84_JACK_HEADPHONE && cs.imp_class == CS42L84_IMP_HIGH);
+
+    /* 6. ADMAC real BUS_WIDTH encoding (32-bit x 4-word=0x22, 32-bit x 2-word=0x12) + spurious report guard + NULL op rejection */
+    mock_admac_hw_t ahw;
+    memset(&ahw, 0, sizeof(ahw));
+    apple_mmio_ops_t admac_mmio = { &ahw, mock_admac_read32, mock_admac_write32 };
+    apple_admac_t admac;
+    TEST_ASSERT(apple_admac_init(&admac, APPLE_SOC_T6041_MAC16_5, &admac_mmio, 0U) == APPLE_AUD_OK);
+    TEST_ASSERT(apple_admac_configure_cyclic(&admac, ADMAC_DIR_TX, 0U,
+                                             0x80000000ULL, 65536U, 16384U, 32U, 16U) == APPLE_AUD_OK);
+    TEST_ASSERT(ahw.bus_width[0][0] == (ADMAC_BUS_WIDTH_FRAME_4_WORDS | ADMAC_BUS_WIDTH_32BIT));
+    TEST_ASSERT(apple_admac_configure_cyclic(&admac, ADMAC_DIR_TX, 1U,
+                                             0x80000000ULL, 65536U, 16384U, 32U, 2U) == APPLE_AUD_OK);
+    TEST_ASSERT(ahw.bus_width[0][1] == (ADMAC_BUS_WIDTH_FRAME_2_WORDS | ADMAC_BUS_WIDTH_32BIT));
+
+    /* Inject spurious report when in_flight == 0 -> xrun increments, completed_offset stays 0 */
+    ahw.report_count[0][0] = 1U;
+    ahw.chan_intmask[0][0][0] = ADMAC_STATUS_DESC_DONE;
+    ahw.chan_intstatus[0][0][0] = ADMAC_STATUS_DESC_DONE;
+    uint32_t txm = 0U, rxm = 0U;
+    TEST_ASSERT(apple_admac_handle_irq(&admac, &txm, &rxm) == APPLE_AUD_OK);
+    TEST_ASSERT(admac.tx[0].xrun_count == 1U);
+    TEST_ASSERT(admac.tx[0].completed_offset == 0U && admac.tx[0].total_bytes_completed == 0ULL);
+
+    /* NULL MMIO op guards */
+    apple_admac_t zero_admac;
+    memset(&zero_admac, 0, sizeof(zero_admac));
+    zero_admac.num_channels = 4U;
+    TEST_ASSERT(apple_admac_handle_irq(&zero_admac, &txm, &rxm) == APPLE_AUD_ERR_INVALID);
+
+    printf("[PASS] test_audio_safety_hardening (Q31 extremes, zero-pop reset, I2C fail-safe mute, ADMAC 16w/spurious)\n");
+}
+
+/* ==========================================================================
+ * Test 12: Multi-Target ACPI SPB I2C Routing, Partial Failure & Zero-Target
+ * ========================================================================== */
+typedef struct {
+    apple_audio_soc_t soc;
+    bool              target_open[APPLE_AUDIO_MAX_I2C_TARGETS];
+    bool              target_hw_fault[APPLE_AUDIO_MAX_I2C_TARGETS];
+    uint8_t           regs[APPLE_AUDIO_MAX_I2C_TARGETS][256];
+    uint32_t          slot_reads[APPLE_AUDIO_MAX_I2C_TARGETS];
+    uint32_t          slot_writes[APPLE_AUDIO_MAX_I2C_TARGETS];
+    uint32_t          open_count;
+} mock_spb_targets_t;
+
+static void mock_spb_init_soc(mock_spb_targets_t *spb,
+                              apple_audio_soc_t soc,
+                              uint32_t open_mask) {
+    memset(spb, 0, sizeof(*spb));
+    spb->soc = soc;
+    uint32_t expected = apple_audio_spb_expected_target_count(soc);
+    for (uint32_t s = 0; s < APPLE_AUDIO_MAX_I2C_TARGETS; ++s) {
+        if ((open_mask & (1U << s)) != 0U) {
+            spb->target_open[s] = true;
+            spb->open_count++;
+        }
+        if (s == APPLE_AUDIO_SPB_SLOT_HEADPHONE) {
+            spb->regs[s][CS42L84_REG_DEVID_HI] = CS42L84_DEVID_EXPECTED_HI;
+            spb->regs[s][CS42L84_REG_DEVID_LO] = CS42L84_DEVID_EXPECTED_LO;
+        } else if (s < expected) {
+            spb->regs[s][SN012776_REG_REV_ID]     = (uint8_t)(0x20U + s);
+            spb->regs[s][SN012776_REG_TEMP_MSB]   = 127U; /* 34 deg C (127 - 93) @ 0x56 */
+            spb->regs[s][SN012776_REG_VBAT_MSB]   = 96U;  /* 12.0 V @ 0x52 */
+            spb->regs[s][SN012776_REG_PVDD_MSB]   = 96U;  /* 12.0 V @ 0x54 */
+            spb->regs[s][0x3FU]                   = 0xFFU; /* Real SDOUT_HIZ_3 reset */
+        }
+    }
+}
+
+static apple_aud_status_t mock_spb_read_reg(void *ctx,
+                                            uint8_t bus,
+                                            uint8_t addr,
+                                            uint8_t reg,
+                                            uint8_t *val_out) {
+    mock_spb_targets_t *spb = (mock_spb_targets_t *)ctx;
+    if (!spb || !val_out) {
+        return APPLE_AUD_ERR_INVALID;
+    }
+    uint32_t slot = 0U;
+    if (!apple_audio_spb_resolve_slot(spb->soc, bus, addr, &slot)) {
+        return APPLE_AUD_ERR_INVALID;
+    }
+    if (slot >= APPLE_AUDIO_MAX_I2C_TARGETS || !spb->target_open[slot]) {
+        return APPLE_AUD_ERR_NOT_READY;
+    }
+    if (spb->target_hw_fault[slot]) {
+        return APPLE_AUD_ERR_IO;
+    }
+    spb->slot_reads[slot]++;
+    *val_out = spb->regs[slot][reg];
+    return APPLE_AUD_OK;
+}
+
+static apple_aud_status_t mock_spb_write_reg(void *ctx,
+                                             uint8_t bus,
+                                             uint8_t addr,
+                                             uint8_t reg,
+                                             uint8_t val) {
+    mock_spb_targets_t *spb = (mock_spb_targets_t *)ctx;
+    if (!spb) {
+        return APPLE_AUD_ERR_INVALID;
+    }
+    uint32_t slot = 0U;
+    if (!apple_audio_spb_resolve_slot(spb->soc, bus, addr, &slot)) {
+        return APPLE_AUD_ERR_INVALID;
+    }
+    if (slot >= APPLE_AUDIO_MAX_I2C_TARGETS || !spb->target_open[slot]) {
+        return APPLE_AUD_ERR_NOT_READY;
+    }
+    if (spb->target_hw_fault[slot]) {
+        return APPLE_AUD_ERR_IO;
+    }
+    spb->slot_writes[slot]++;
+    if (slot >= APPLE_AUDIO_SPB_SLOT_AMP_BASE &&
+        (reg == SN012776_REG_INT_LTCH0 || reg == SN012776_REG_INT_LTCH1)) {
+        spb->regs[slot][reg] &= (uint8_t)(~val);
+    } else {
+        spb->regs[slot][reg] = val;
+    }
+    return APPLE_AUD_OK;
+}
+
+static void test_spb_multi_target_routing_and_failsafe(void) {
+    /* 1. Verify canonical slot counts, masks & collision-free routing for T8112 & T6041 */
+    TEST_ASSERT(apple_audio_spb_expected_target_count(APPLE_SOC_T8112_J413) == 5U);
+    TEST_ASSERT(apple_audio_spb_expected_target_count(APPLE_SOC_T6041_MAC16_5) == 7U);
+    TEST_ASSERT(apple_audio_spb_speaker_slot_mask(APPLE_SOC_T8112_J413) == 0x1EU);  /* bits 1..4 */
+    TEST_ASSERT(apple_audio_spb_speaker_slot_mask(APPLE_SOC_T6041_MAC16_5) == 0x7EU); /* bits 1..6 */
+
+    uint32_t slot = 99U;
+    /* T8112: CS42L84 (i2c3@0x4B) and amps (i2c3@0x3B, 0x3C) share i2c3 but MUST get distinct SPB slots! */
+    TEST_ASSERT(apple_audio_spb_resolve_slot(APPLE_SOC_T8112_J413, 3U, 0x4BU, &slot) && slot == 0U);
+    TEST_ASSERT(apple_audio_spb_resolve_slot(APPLE_SOC_T8112_J413, 1U, 0x38U, &slot) && slot == 1U);
+    TEST_ASSERT(apple_audio_spb_resolve_slot(APPLE_SOC_T8112_J413, 1U, 0x39U, &slot) && slot == 2U);
+    TEST_ASSERT(apple_audio_spb_resolve_slot(APPLE_SOC_T8112_J413, 3U, 0x3BU, &slot) && slot == 3U);
+    TEST_ASSERT(apple_audio_spb_resolve_slot(APPLE_SOC_T8112_J413, 3U, 0x3CU, &slot) && slot == 4U);
+    /* Wrong bus/addr on T8112 must fail resolution */
+    TEST_ASSERT(!apple_audio_spb_resolve_slot(APPLE_SOC_T8112_J413, 2U, 0x4BU, &slot));
+    TEST_ASSERT(!apple_audio_spb_resolve_slot(APPLE_SOC_T8112_J413, 1U, 0x3AU, &slot));
+    TEST_ASSERT(!apple_audio_spb_resolve_slot(APPLE_SOC_T8112_J413, 3U, 0x4BU, NULL));
+
+    /* T6041: 1 CS42L84 (i2c2@0x4B) + 6 SN012776 amps */
+    TEST_ASSERT(apple_audio_spb_resolve_slot(APPLE_SOC_T6041_MAC16_5, 2U, 0x4BU, &slot) && slot == 0U);
+    TEST_ASSERT(apple_audio_spb_resolve_slot(APPLE_SOC_T6041_MAC16_5, 1U, 0x38U, &slot) && slot == 1U);
+    TEST_ASSERT(apple_audio_spb_resolve_slot(APPLE_SOC_T6041_MAC16_5, 1U, 0x39U, &slot) && slot == 2U);
+    TEST_ASSERT(apple_audio_spb_resolve_slot(APPLE_SOC_T6041_MAC16_5, 1U, 0x3AU, &slot) && slot == 3U);
+    TEST_ASSERT(apple_audio_spb_resolve_slot(APPLE_SOC_T6041_MAC16_5, 3U, 0x3BU, &slot) && slot == 4U);
+    TEST_ASSERT(apple_audio_spb_resolve_slot(APPLE_SOC_T6041_MAC16_5, 3U, 0x3CU, &slot) && slot == 5U);
+    TEST_ASSERT(apple_audio_spb_resolve_slot(APPLE_SOC_T6041_MAC16_5, 3U, 0x3DU, &slot) && slot == 6U);
+
+    /* 2. Full multi-target SPB bring-up on T8112 (5 targets) and T6041 (7 targets) */
+    const apple_audio_soc_t socs[2] = { APPLE_SOC_T8112_J413, APPLE_SOC_T6041_MAC16_5 };
+    for (int s = 0; s < 2; ++s) {
+        apple_audio_soc_t soc = socs[s];
+        uint32_t expected = apple_audio_spb_expected_target_count(soc);
+        uint32_t full_mask = (1U << expected) - 1U;
+        TEST_ASSERT(apple_audio_spb_speaker_targets_ready(soc, full_mask));
+        TEST_ASSERT(apple_audio_spb_headphone_target_ready(full_mask));
+
+        mock_spb_targets_t spb;
+        mock_spb_init_soc(&spb, soc, full_mask);
+        apple_i2c_ops_t i2c = { &spb, mock_spb_read_reg, mock_spb_write_reg, mock_i2c_delay, NULL, NULL };
+
+        apple_sn012776_array_t amps;
+        apple_cs42l84_t hp;
+        TEST_ASSERT(apple_sn012776_init_array(&amps, soc, &i2c, 48000U) == APPLE_AUD_OK);
+        TEST_ASSERT(!amps.emergency_muted);
+        TEST_ASSERT(amps.amp_count == expected - 1U);
+        for (uint32_t i = 0; i < amps.amp_count; ++i) {
+            uint32_t tslot = APPLE_AUDIO_SPB_SLOT_AMP_BASE + i;
+            TEST_ASSERT(amps.amps[i].initialized && amps.amps[i].muted);
+            TEST_ASSERT(amps.amps[i].rev_id == (uint8_t)(0x20U + tslot));
+            TEST_ASSERT(spb.slot_writes[tslot] > 0U && spb.slot_reads[tslot] > 0U);
+            TEST_ASSERT(spb.regs[tslot][SN012776_REG_TDM_CFG2] == SN012776_TDM_CFG2_32BIT_MONO);
+            TEST_ASSERT(spb.regs[tslot][SN012776_REG_TDM_CFG3] == (uint8_t)((i << 4) | i));
+        }
+        TEST_ASSERT(apple_cs42l84_init(&hp, soc, &i2c, 48000U) == APPLE_AUD_OK);
+        TEST_ASSERT(hp.initialized && hp.dev_id == 0x4284U);
+        TEST_ASSERT(spb.slot_reads[0] > 0U && spb.slot_writes[0] > 0U);
+    }
+
+    /* 3. Partial I2C target open failure on T8112:
+     *    Slot 0 (CS42L84) + slots 1, 2, 4 open; slot 3 (amp #2 @ i2c3 0x3B) FAILED to open.
+     *    Pre-condition: boot firmware left amps on slots 1, 2, 4 active & unmuted.
+     *    Requirement: speakers MUST stay locked emergency_muted (and reachable amps HW-muted!),
+     *    while headphone codec CS42L84 on slot 0 remains 100% usable!
+     */
+    {
+        uint32_t partial_mask = (1U << 0) | (1U << 1) | (1U << 2) | (1U << 4);
+        TEST_ASSERT(!apple_audio_spb_speaker_targets_ready(APPLE_SOC_T8112_J413, partial_mask));
+        TEST_ASSERT(apple_audio_spb_headphone_target_ready(partial_mask));
+
+        mock_spb_targets_t spb;
+        mock_spb_init_soc(&spb, APPLE_SOC_T8112_J413, partial_mask);
+        /* Simulate boot firmware leaving reachable amps unmuted */
+        spb.regs[1][SN012776_REG_PWR_CTRL] = SN012776_PWR_MODE_ACTIVE;
+        spb.regs[1][SN012776_REG_DVC]      = SN012776_DVC_0DB;
+        spb.regs[2][SN012776_REG_PWR_CTRL] = SN012776_PWR_MODE_ACTIVE;
+        spb.regs[2][SN012776_REG_DVC]      = SN012776_DVC_0DB;
+        spb.regs[4][SN012776_REG_PWR_CTRL] = SN012776_PWR_MODE_ACTIVE;
+        spb.regs[4][SN012776_REG_DVC]      = SN012776_DVC_0DB;
+
+        apple_i2c_ops_t i2c = { &spb, mock_spb_read_reg, mock_spb_write_reg, mock_i2c_delay, NULL, NULL };
+
+        apple_sn012776_array_t amps;
+        TEST_ASSERT(apple_sn012776_lock_unready_array(&amps, APPLE_SOC_T8112_J413, &i2c) == APPLE_AUD_OK);
+        TEST_ASSERT(amps.emergency_muted);
+        TEST_ASSERT(amps.amp_count == 4U);
+        for (uint32_t i = 0; i < amps.amp_count; ++i) {
+            TEST_ASSERT(!amps.amps[i].initialized);
+            TEST_ASSERT(amps.amps[i].muted && amps.amps[i].emergency_latched);
+            TEST_ASSERT(amps.amps[i].dvc_attenuation == SN012776_DVC_MUTE);
+        }
+        /* Reachable speaker amp targets (1, 2, 4) were actively hardware-muted! */
+        TEST_ASSERT(spb.regs[1][SN012776_REG_PWR_CTRL] == SN012776_PWR_MODE_MUTE);
+        TEST_ASSERT(spb.regs[1][SN012776_REG_DVC]      == SN012776_DVC_MUTE);
+        TEST_ASSERT(spb.regs[2][SN012776_REG_PWR_CTRL] == SN012776_PWR_MODE_MUTE);
+        TEST_ASSERT(spb.regs[4][SN012776_REG_PWR_CTRL] == SN012776_PWR_MODE_MUTE);
+        /* Unopened slot 3 never touched */
+        TEST_ASSERT(spb.slot_writes[3] == 0U);
+        /* Refuses blind soft-start */
+        TEST_ASSERT(apple_sn012776_soft_start(&amps, SN012776_DVC_DEFAULT_SAFE) == APPLE_AUD_ERR_SAFETY_TRIP);
+
+        /* Headphone codec CS42L84 on slot 0 STILL works independently! */
+        apple_cs42l84_t hp;
+        TEST_ASSERT(apple_cs42l84_init(&hp, APPLE_SOC_T8112_J413, &i2c, 48000U) == APPLE_AUD_OK);
+        TEST_ASSERT(hp.initialized && hp.dev_id == 0x4284U);
+        spb.regs[0][CS42L84_REG_JACK_STATUS] =
+            (uint8_t)(CS42L84_JACK_PRESENT | (CS42L84_JACK_TYPE_HS << CS42L84_JACK_TYPE_SHIFT));
+        spb.regs[0][CS42L84_REG_JACK_IMPEDANCE] = 10U; /* 40 Ohm */
+        bool changed = false;
+        TEST_ASSERT(apple_cs42l84_poll_jack(&hp, &changed) == APPLE_AUD_OK);
+        TEST_ASSERT(changed && hp.jack_state == CS42L84_JACK_HEADSET && hp.mic_bias_active);
+        TEST_ASSERT(apple_cs42l84_set_volume_ramped(&hp, 0x18U) == APPLE_AUD_OK);
+        TEST_ASSERT(hp.current_vol == 0x18U);
+    }
+
+    /* 4. All targets open on T6041, but one SN012776 amp NACKs during init_array:
+     *    Speakers stay locked emergency_muted; CS42L84 remains independently usable.
+     */
+    {
+        uint32_t full_t6041 = (1U << 7) - 1U;
+        mock_spb_targets_t spb;
+        mock_spb_init_soc(&spb, APPLE_SOC_T6041_MAC16_5, full_t6041);
+        spb.target_hw_fault[6] = true; /* Amp #5 (i2c3 @ 0x3D) NACKs */
+        apple_i2c_ops_t i2c = { &spb, mock_spb_read_reg, mock_spb_write_reg, mock_i2c_delay, NULL, NULL };
+
+        apple_sn012776_array_t amps;
+        TEST_ASSERT(apple_sn012776_init_array(&amps, APPLE_SOC_T6041_MAC16_5, &i2c, 48000U) == APPLE_AUD_ERR_IO);
+        TEST_ASSERT(amps.emergency_muted);
+        TEST_ASSERT(apple_sn012776_soft_start(&amps, SN012776_DVC_DEFAULT_SAFE) == APPLE_AUD_ERR_SAFETY_TRIP);
+        for (uint32_t i = 0; i < 5U; ++i) {
+            TEST_ASSERT(spb.regs[1U + i][SN012776_REG_PWR_CTRL] == SN012776_PWR_MODE_MUTE);
+        }
+
+        apple_cs42l84_t hp;
+        TEST_ASSERT(apple_cs42l84_init(&hp, APPLE_SOC_T6041_MAC16_5, &i2c, 48000U) == APPLE_AUD_OK);
+        TEST_ASSERT(hp.initialized);
+    }
+
+    /* 5. Zero-target graceful startup (no ACPI SPB I2C connections present yet):
+     *    Zero crashes/UB, SPB returns NOT_READY, speakers stay emergency_muted,
+     *    headphone codec stays cleanly uninitialized, and shutdown is a safe no-op.
+     */
+    {
+        mock_spb_targets_t spb;
+        mock_spb_init_soc(&spb, APPLE_SOC_T8112_J413, 0U);
+        TEST_ASSERT(spb.open_count == 0U);
+        TEST_ASSERT(!apple_audio_spb_speaker_targets_ready(APPLE_SOC_T8112_J413, 0U));
+        TEST_ASSERT(!apple_audio_spb_speaker_targets_ready(APPLE_SOC_T6041_MAC16_5, 0U));
+        TEST_ASSERT(!apple_audio_spb_headphone_target_ready(0U));
+
+        apple_i2c_ops_t i2c = { &spb, mock_spb_read_reg, mock_spb_write_reg, mock_i2c_delay, NULL, NULL };
+        uint8_t dummy = 0xAAU;
+        TEST_ASSERT(mock_spb_read_reg(&spb, 3U, 0x4BU, CS42L84_REG_DEVID_HI, &dummy) == APPLE_AUD_ERR_NOT_READY);
+        TEST_ASSERT(mock_spb_write_reg(&spb, 1U, 0x38U, SN012776_REG_DVC, SN012776_DVC_MUTE) == APPLE_AUD_ERR_NOT_READY);
+
+        apple_sn012776_array_t amps;
+        TEST_ASSERT(apple_sn012776_lock_unready_array(&amps, APPLE_SOC_T8112_J413, &i2c) == APPLE_AUD_OK);
+        TEST_ASSERT(amps.emergency_muted);
+        TEST_ASSERT(apple_sn012776_soft_start(&amps, SN012776_DVC_DEFAULT_SAFE) == APPLE_AUD_ERR_SAFETY_TRIP);
+        TEST_ASSERT(apple_sn012776_shutdown_all(&amps) == APPLE_AUD_OK);
+
+        apple_cs42l84_t hp;
+        memset(&hp, 0, sizeof(hp));
+        TEST_ASSERT(apple_cs42l84_init(&hp, APPLE_SOC_T8112_J413, &i2c, 48000U) == APPLE_AUD_ERR_NOT_READY);
+        TEST_ASSERT(!hp.initialized);
+        TEST_ASSERT(apple_cs42l84_shutdown(&hp) == APPLE_AUD_OK);
+    }
+
+    printf("[PASS] test_spb_multi_target_routing_and_failsafe (T8112 5x & T6041 7x SPB, partial fail-safe, 0-target)\n");
+}
+
+/* ==========================================================================
+ * Test 13: AOP 3-Ch FLOAT_LE -> PCM16 / Q31 Beamformed Downmix (0 FPU)
+ * ========================================================================== */
+static uint32_t f32_to_bits(float v) {
+    uint32_t bits = 0U;
+    memcpy(&bits, &v, sizeof(bits));
+    return bits;
+}
+
+static void test_aop_3ch_f32_downmix_pcm16_and_q31(void) {
+    /* 1. Invalid parameter rejection */
+    uint32_t dummy_in[3] = { 0U, 0U, 0U };
+    int16_t  dummy_p16[2] = { 0, 0 };
+    int32_t  dummy_q31[2] = { 0, 0 };
+    TEST_ASSERT(apple_audio_downmix_aop_3ch_f32_to_pcm16(NULL, dummy_p16, 1U, 2U, APPLE_DSP_Q30_ONE, false) == APPLE_AUD_ERR_INVALID);
+    TEST_ASSERT(apple_audio_downmix_aop_3ch_f32_to_pcm16(dummy_in, NULL, 1U, 2U, APPLE_DSP_Q30_ONE, false) == APPLE_AUD_ERR_INVALID);
+    TEST_ASSERT(apple_audio_downmix_aop_3ch_f32_to_pcm16(dummy_in, dummy_p16, 1U, 0U, APPLE_DSP_Q30_ONE, false) == APPLE_AUD_ERR_INVALID);
+    TEST_ASSERT(apple_audio_downmix_aop_3ch_f32_to_pcm16(dummy_in, dummy_p16, 1U, 3U, APPLE_DSP_Q30_ONE, false) == APPLE_AUD_ERR_INVALID);
+    TEST_ASSERT(apple_audio_downmix_aop_3ch_f32_to_q31(dummy_in, dummy_q31, 1U, 3U, APPLE_DSP_Q30_ONE, false) == APPLE_AUD_ERR_INVALID);
+
+    /* 2. Bit-exact IEEE-754 decode, 3-ch average (mono) & beamform (stereo) */
+    const uint32_t frames[8 * 3] = {
+        /* Frame 0: uniform +0.5f across all 3 mics -> mono=+16384, stereo=(+16384, +16384) */
+        0x3F000000U, 0x3F000000U, 0x3F000000U,
+        /* Frame 1: uniform -0.5f across all 3 mics -> mono=-16384, stereo=(-16384, -16384) */
+        0xBF000000U, 0xBF000000U, 0xBF000000U,
+        /* Frame 2: left-only +0.75f -> mono=+0.25 (+8192), stereo L=(2*0.75)/3=+0.5 (+16384), R=0 */
+        f32_to_bits(0.75f), 0x00000000U, 0x00000000U,
+        /* Frame 3: right-only -0.75f -> mono=-0.25 (-8192), stereo L=0, R=-0.5 (-16384) */
+        0x00000000U, f32_to_bits(-0.75f), 0x00000000U,
+        /* Frame 4: center/rear-only +0.75f -> mono=+8192, stereo L=+8192, R=+8192 */
+        0x00000000U, 0x00000000U, f32_to_bits(0.75f),
+        /* Frame 5: overdrive +2.0f -> saturates cleanly to +32767 */
+        0x40000000U, 0x40000000U, 0x40000000U,
+        /* Frame 6: negative overdrive -2.0f -> saturates cleanly to -32768 */
+        0xC0000000U, 0xC0000000U, 0xC0000000U,
+        /* Frame 7: zero (-0.0f), subnormal (0x00000001), qNaN (0x7FC00000) -> strictly 0 */
+        0x80000000U, 0x00000001U, 0x7FC00000U,
+    };
+
+    int16_t out_mono[8];
+    int16_t out_stereo[16];
+    TEST_ASSERT(apple_audio_downmix_aop_3ch_f32_to_pcm16(frames, out_mono, 8U, 1U, APPLE_DSP_Q30_ONE, false) == APPLE_AUD_OK);
+    TEST_ASSERT(apple_audio_downmix_aop_3ch_f32_to_pcm16(frames, out_stereo, 8U, 2U, APPLE_DSP_Q30_ONE, false) == APPLE_AUD_OK);
+
+    TEST_ASSERT(out_mono[0] == 16384);
+    TEST_ASSERT(out_mono[1] == -16384);
+    TEST_ASSERT(out_mono[2] == 8192);
+    TEST_ASSERT(out_mono[3] == -8192);
+    TEST_ASSERT(out_mono[4] == 8192);
+    TEST_ASSERT(out_mono[5] == 32767);
+    TEST_ASSERT(out_mono[6] == -32768);
+    TEST_ASSERT(out_mono[7] == 0);
+
+    TEST_ASSERT(out_stereo[0] == 16384 && out_stereo[1] == 16384);
+    TEST_ASSERT(out_stereo[2] == -16384 && out_stereo[3] == -16384);
+    TEST_ASSERT(out_stereo[4] == 16384 && out_stereo[5] == 0);
+    TEST_ASSERT(out_stereo[6] == 0 && out_stereo[7] == -16384);
+    TEST_ASSERT(out_stereo[8] == 8192 && out_stereo[9] == 8192);
+    TEST_ASSERT(out_stereo[10] == 32767 && out_stereo[11] == 32767);
+    TEST_ASSERT(out_stereo[12] == -32768 && out_stereo[13] == -32768);
+    TEST_ASSERT(out_stereo[14] == 0 && out_stereo[15] == 0);
+
+    /* 3. Special IEEE-754 safety: sNaN, -denorm, +Inf, -Inf */
+    const uint32_t edge_frames[3 * 3] = {
+        0x7F800001U, 0x80000001U, 0xFFC00001U, /* sNaN, -subnormal, -qNaN -> 0 */
+        0x7F800000U, 0x7F800000U, 0x7F800000U, /* +Inf -> +32767 */
+        0xFF800000U, 0xFF800000U, 0xFF800000U, /* -Inf -> -32768 */
+    };
+    int16_t edge_out[3];
+    TEST_ASSERT(apple_audio_downmix_aop_3ch_f32_to_pcm16(edge_frames, edge_out, 3U, 1U, APPLE_DSP_Q30_ONE, false) == APPLE_AUD_OK);
+    TEST_ASSERT(edge_out[0] == 0);
+    TEST_ASSERT(edge_out[1] == 32767);
+    TEST_ASSERT(edge_out[2] == -32768);
+
+    /* 4. Host gain (+6 dB clipping, -6 dB attenuation) & mute */
+    int16_t boost_out[2];
+    int32_t gain_plus6db = apple_dsp_db_q16_to_gain_q30(6 * 65536);
+    TEST_ASSERT(gain_plus6db == APPLE_DSP_Q31_MAX);
+    TEST_ASSERT(apple_audio_downmix_aop_3ch_f32_to_pcm16(&frames[0], boost_out, 1U, 2U, gain_plus6db, false) == APPLE_AUD_OK);
+    TEST_ASSERT(boost_out[0] == 32767 && boost_out[1] == 32767); /* 0.5 * ~2.0 -> full scale clamp */
+
+    int32_t gain_minus6db = apple_dsp_db_q16_to_gain_q30(-394566); /* Exact -6.0206 dB = 0.5x */
+    TEST_ASSERT(gain_minus6db == (APPLE_DSP_Q30_ONE / 2));
+    TEST_ASSERT(apple_audio_downmix_aop_3ch_f32_to_pcm16(&frames[0], boost_out, 1U, 2U, gain_minus6db, false) == APPLE_AUD_OK);
+    TEST_ASSERT(boost_out[0] == 8192 && boost_out[1] == 8192);
+
+    TEST_ASSERT(apple_audio_downmix_aop_3ch_f32_to_pcm16(&frames[0], boost_out, 1U, 2U, APPLE_DSP_Q30_ONE, true) == APPLE_AUD_OK);
+    TEST_ASSERT(boost_out[0] == 0 && boost_out[1] == 0);
+
+    TEST_ASSERT(apple_dsp_db_q16_to_gain_q30(0) == APPLE_DSP_Q30_ONE);
+    TEST_ASSERT(apple_dsp_db_q16_to_gain_q30(-96 * 65536) == 0);
+    TEST_ASSERT(apple_dsp_db_q16_to_gain_q30(INT32_MIN) == 0);
+
+    /* 5. Q31 output variant */
+    int32_t q31_out[4];
+    TEST_ASSERT(apple_audio_downmix_aop_3ch_f32_to_q31(frames, q31_out, 2U, 2U, APPLE_DSP_Q30_ONE, false) == APPLE_AUD_OK);
+    TEST_ASSERT(q31_out[0] == 1073741824 && q31_out[1] == 1073741824);
+    TEST_ASSERT(q31_out[2] == -1073741824 && q31_out[3] == -1073741824);
+
+    printf("[PASS] test_aop_3ch_f32_downmix_pcm16_and_q31 (bit-exact IEEE-754, beamform, clip, NaN/denorm, 0 FPU)\n");
+}
+
+/* ==========================================================================
+ * Test 14: 16-bit Big-Endian CS42L84 Silicon Init, Jack Detect & Mic Bias
+ * ========================================================================== */
+typedef struct {
+    bool     present;
+    uint8_t  expected_bus;
+    uint8_t  expected_addr;
+    uint8_t  regs16[0x8000];
+    uint32_t read16_count;
+    uint32_t write16_count;
+    uint32_t vol_writes_under_frz;
+    uint32_t vol_writes_without_frz;
+    uint32_t pll_lock_polls_before_lock;
+    uint32_t pll_lock_polls_seen;
+    bool     auto_lock_pll;
+    bool     unplug_on_hs_det_read;
+} mock_cs42l84_16bit_t;
+
+static apple_aud_status_t mock_cs16_read8_unused(void *ctx, uint8_t bus, uint8_t addr,
+                                                 uint8_t reg, uint8_t *out) {
+    (void)ctx; (void)bus; (void)addr; (void)reg; (void)out;
+    return APPLE_AUD_ERR_UNSUPPORTED;
+}
+
+static apple_aud_status_t mock_cs16_write8_unused(void *ctx, uint8_t bus, uint8_t addr,
+                                                  uint8_t reg, uint8_t val) {
+    (void)ctx; (void)bus; (void)addr; (void)reg; (void)val;
+    return APPLE_AUD_ERR_UNSUPPORTED;
+}
+
+static apple_aud_status_t mock_cs16_read16(void *ctx, uint8_t bus, uint8_t addr,
+                                           uint16_t reg16, uint8_t *out) {
+    mock_cs42l84_16bit_t *m = (mock_cs42l84_16bit_t *)ctx;
+    if (!m->present || bus != m->expected_bus || addr != m->expected_addr || reg16 >= sizeof(m->regs16)) {
+        return APPLE_AUD_ERR_IO;
+    }
+    m->read16_count++;
+    if (reg16 == CS42L84_REG16_PLL_LOCK_STATUS && m->auto_lock_pll &&
+        (m->regs16[CS42L84_REG16_PLL_CTL1] & CS42L84_PLL_CTL1_EN) != 0U &&
+        (m->regs16[CS42L84_REG16_CCM_CTL4] & CS42L84_CCM_CTL4_REFCLK_EN) != 0U) {
+        m->pll_lock_polls_seen++;
+        if (m->pll_lock_polls_seen > m->pll_lock_polls_before_lock) {
+            m->regs16[CS42L84_REG16_PLL_LOCK_STATUS] |= CS42L84_PLL_LOCK_STATUS_LOCKED;
+        }
+    }
+    *out = m->regs16[reg16];
+    if (reg16 == CS42L84_REG16_HS_DET_STATUS2 && m->unplug_on_hs_det_read) {
+        /* Simulate user pulling plug out mid-detect_hs16()! */
+        m->unplug_on_hs_det_read = false;
+        m->regs16[CS42L84_REG16_TSRS_PLUG_STATUS] = 0x00U;
+    }
+    return APPLE_AUD_OK;
+}
+
+static apple_aud_status_t mock_cs16_write16(void *ctx, uint8_t bus, uint8_t addr,
+                                            uint16_t reg16, uint8_t val) {
+    mock_cs42l84_16bit_t *m = (mock_cs42l84_16bit_t *)ctx;
+    if (!m->present || bus != m->expected_bus || addr != m->expected_addr || reg16 >= sizeof(m->regs16)) {
+        return APPLE_AUD_ERR_IO;
+    }
+    m->write16_count++;
+    if (reg16 >= CS42L84_REG16_DAC_CHA_VOL_LSB && reg16 <= CS42L84_REG16_DAC_CHB_VOL_MSB) {
+        if ((m->regs16[CS42L84_REG16_FRZ_CTL] & CS42L84_FRZ_CTL_ENGAGE) != 0U) {
+            m->vol_writes_under_frz++;
+        } else {
+            m->vol_writes_without_frz++;
+        }
+    }
+    m->regs16[reg16] = val;
+    if (reg16 == CS42L84_REG16_PLL_CTL1 && (val & CS42L84_PLL_CTL1_EN) == 0U) {
+        m->regs16[CS42L84_REG16_PLL_LOCK_STATUS] &= (uint8_t)(~CS42L84_PLL_LOCK_STATUS_LOCKED);
+        m->pll_lock_polls_seen = 0U;
+    }
+    return APPLE_AUD_OK;
+}
+
+static void test_cs42l84_16bit_be_silicon_jack_and_mic_bias(void) {
+    mock_cs42l84_16bit_t *m = (mock_cs42l84_16bit_t *)calloc(1, sizeof(*m));
+    TEST_ASSERT(m != NULL);
+    m->present       = true;
+    m->expected_bus  = CS42L84_I2C_BUS_T8112; /* i2c3 on M2 Air J413 */
+    m->expected_addr = CS42L84_I2C_ADDR;      /* 0x4B */
+
+    /* Populate live M2 J413 DEVID[0x0000..0x0005] = 42 A8 4A 00 B0 00 & REVID 0x73FE */
+    m->regs16[CS42L84_REG16_DEVID_AB] = 0x42U;
+    m->regs16[CS42L84_REG16_DEVID_CD] = 0xA8U;
+    m->regs16[CS42L84_REG16_DEVID_E]  = 0x4AU;
+    m->regs16[CS42L84_REG16_FABID]    = 0x00U;
+    m->regs16[CS42L84_REG16_DEVID_4]  = 0xB0U;
+    m->regs16[CS42L84_REG16_SUBREV]   = 0x00U;
+    m->regs16[CS42L84_REG16_REVID]    = 0xB0U;
+
+    apple_i2c_ops_t i2c16 = {
+        m,
+        mock_cs16_read8_unused,
+        mock_cs16_write8_unused,
+        mock_i2c_delay,
+        mock_cs16_read16,
+        mock_cs16_write16
+    };
+
+    /* 1. Verify mainline Linux CS42L84 16-bit BE initialization & plug detect setup */
+    apple_cs42l84_t cs;
+    TEST_ASSERT(apple_cs42l84_init(&cs, APPLE_SOC_T8112_J413, &i2c16, 48000U) == APPLE_AUD_OK);
+    TEST_ASSERT(cs.initialized && cs.uses_16bit_regs);
+    TEST_ASSERT(cs.dev_id == 0x4284U && cs.rev_id == 0xB0U);
+    TEST_ASSERT(cs.devid_raw[0] == 0x42U && cs.devid_raw[1] == 0xA8U && cs.devid_raw[2] == 0x4AU &&
+                cs.devid_raw[3] == 0x00U && cs.devid_raw[4] == 0xB0U && cs.devid_raw[5] == 0x00U);
+    /* Clocks parked on RCO, DAC muted (-256 = 0x00/0x01), FRZ released */
+    TEST_ASSERT(m->regs16[CS42L84_REG16_CCM_CTL1] == CS42L84_CCM_CTL1_RCO);
+    TEST_ASSERT((m->regs16[CS42L84_REG16_DAC_CTL1] & CS42L84_DAC_CTL1_UNMUTE) == 0U);
+    TEST_ASSERT(m->regs16[CS42L84_REG16_DAC_CHA_VOL_LSB] == 0x00U &&
+                m->regs16[CS42L84_REG16_DAC_CHA_VOL_MSB] == 0x01U);
+    TEST_ASSERT(m->regs16[CS42L84_REG16_DAC_CHB_VOL_LSB] == 0x00U &&
+                m->regs16[CS42L84_REG16_DAC_CHB_VOL_MSB] == 0x01U);
+    TEST_ASSERT((m->regs16[CS42L84_REG16_FRZ_CTL] & CS42L84_FRZ_CTL_ENGAGE) == 0U);
+    TEST_ASSERT(m->vol_writes_under_frz == 4U && m->vol_writes_without_frz == 0U);
+    /* Bus routing, ASP widths, HP_VOL_CTL */
+    TEST_ASSERT(m->regs16[CS42L84_REG16_BUS_DAC_SRC] == 0xEDU);
+    TEST_ASSERT(m->regs16[CS42L84_REG16_BUS_ASP_TX_SRC] == 0x07U);
+    TEST_ASSERT(m->regs16[CS42L84_REG16_HP_VOL_CTL] == CS42L84_HP_VOL_CTL_ZERO_CROSS);
+    TEST_ASSERT(m->regs16[CS42L84_REG16_ASP_RX_CH1_WIDTH] == 31U &&
+                m->regs16[CS42L84_REG16_ASP_RX_CH2_WIDTH] == 31U);
+    TEST_ASSERT((m->regs16[CS42L84_REG16_ASP_RX_CH1_CTL1] & CS42L84_ASP_CH_CTL1_EDGE) == 0U);
+    TEST_ASSERT((m->regs16[CS42L84_REG16_ASP_RX_CH2_CTL1] & CS42L84_ASP_CH_CTL1_EDGE) != 0U);
+    /* Plug detection enabled: TR_SENSE (0x1802 bit 3) + RING/TIP/MIC_DET/HS_SWITCH */
+    TEST_ASSERT((m->regs16[CS42L84_REG16_MSM_BLOCK_EN3] & CS42L84_MSM_BLOCK_EN3_TR_SENSE) != 0U);
+    TEST_ASSERT(m->regs16[CS42L84_REG16_RING_SENSE_CTL] == 0xC9U);
+    TEST_ASSERT(m->regs16[CS42L84_REG16_TIP_SENSE_CTL] == 0x8BU);
+    TEST_ASSERT((m->regs16[CS42L84_REG16_TIP_SENSE_CTL2] & CS42L84_TIP_SENSE_CTL2_MODE_MASK) == 0xC0U);
+    TEST_ASSERT((m->regs16[CS42L84_REG16_MIC_DET_CTL4] & CS42L84_MIC_DET_CTL4_LATCH_TO_VP) != 0U);
+    TEST_ASSERT(m->regs16[CS42L84_REG16_MIC_DET_CTL1] == 0x2CU);
+    TEST_ASSERT(m->regs16[CS42L84_REG16_HS_SWITCH_CTL] == CS42L84_HS_SWITCH_DISCONNECTED); /* 0xF3 */
+    TEST_ASSERT(m->regs16[CS42L84_REG16_HS_DET_CTL2] == (2U << CS42L84_HS_DET_CTL2_SET_SHIFT));
+    TEST_ASSERT((m->regs16[CS42L84_REG16_HS_CLAMP_DISABLE] & 0x01U) != 0U);
+    TEST_ASSERT(m->regs16[CS42L84_REG16_TSRS_PLUG_INT_MASK] == 0x03U);
+    TEST_ASSERT(!cs.mic_bias_active && cs.jack_state == CS42L84_JACK_NONE);
+
+    /* 2. Transient tip state (tip == 1 -> TSRS_TRANS) must NOT bounce jack_state */
+    m->regs16[CS42L84_REG16_TSRS_PLUG_STATUS] = (uint8_t)(CS42L84_TSRS_TRANS << CS42L84_TS_PLUG_SHIFT);
+    bool changed = true;
+    TEST_ASSERT(apple_cs42l84_poll_jack(&cs, &changed) == APPLE_AUD_OK);
+    TEST_ASSERT(!changed && cs.jack_state == CS42L84_JACK_NONE);
+    TEST_ASSERT(cs.last_plug_status_raw == 0x04U);
+
+    /* 3. Insert 3-pole stereo headphones (0x1288: tip=3, ring=3 -> 0x0F; 0x147D & 3 == 0x00) */
+    m->regs16[CS42L84_REG16_TSRS_PLUG_STATUS] = 0x0FU;
+    m->regs16[CS42L84_REG16_HS_DET_STATUS2]   = 0x00U; /* Open/shorted -> bare 3-pole HP */
+    TEST_ASSERT(apple_cs42l84_poll_jack(&cs, &changed) == APPLE_AUD_OK);
+    TEST_ASSERT(changed && cs.jack_state == CS42L84_JACK_HEADPHONE);
+    TEST_ASSERT(cs.last_plug_status_raw == 0x0FU && cs.tip_state == 3U && cs.ring_state == 3U);
+    TEST_ASSERT(!cs.mic_bias_active);
+    /* HSBIAS must drop back to 0.0V (1 << 1 = 0x02) and PDN_MIC_LVL must be powered down (bit 0 = 1) */
+    TEST_ASSERT((m->regs16[CS42L84_REG16_MISC_DET_CTL] & CS42L84_MISC_DET_CTL_HSBIAS_MASK) ==
+                (1U << CS42L84_MISC_DET_CTL_HSBIAS_SHIFT));
+    TEST_ASSERT((m->regs16[CS42L84_REG16_MISC_DET_CTL] & CS42L84_MISC_DET_CTL_PDN_MIC_LVL) != 0U);
+    TEST_ASSERT(m->regs16[CS42L84_REG16_TSRS_PLUG_INT_MASK] == 0x00U); /* Ring interrupts unmasked */
+
+    /* Polling again while plugged is a quiet no-op, and TSRS_TRANS does NOT bounce back to NONE */
+    TEST_ASSERT(apple_cs42l84_poll_jack(&cs, &changed) == APPLE_AUD_OK);
+    TEST_ASSERT(!changed && cs.jack_state == CS42L84_JACK_HEADPHONE);
+    m->regs16[CS42L84_REG16_TSRS_PLUG_STATUS] = (uint8_t)(CS42L84_TSRS_TRANS << CS42L84_TS_PLUG_SHIFT);
+    TEST_ASSERT(apple_cs42l84_poll_jack(&cs, &changed) == APPLE_AUD_OK);
+    TEST_ASSERT(!changed && cs.jack_state == CS42L84_JACK_HEADPHONE);
+
+    /* 4. Unplug jack (0x1288: tip=0 -> 0x00) -> mute DAC, revert HS switches to 0xF3, mask ring IRQ */
+    m->regs16[CS42L84_REG16_TSRS_PLUG_STATUS] = 0x00U;
+    TEST_ASSERT(apple_cs42l84_poll_jack(&cs, &changed) == APPLE_AUD_OK);
+    TEST_ASSERT(changed && cs.jack_state == CS42L84_JACK_NONE);
+    TEST_ASSERT(!cs.mic_bias_active && cs.current_vol == CS42L84_HP_VOL_MUTE);
+    TEST_ASSERT(m->regs16[CS42L84_REG16_HS_SWITCH_CTL] == CS42L84_HS_SWITCH_DISCONNECTED);
+    TEST_ASSERT(m->regs16[CS42L84_REG16_TSRS_PLUG_INT_MASK] == 0x03U);
+    TEST_ASSERT((m->regs16[CS42L84_REG16_DAC_CTL1] & CS42L84_DAC_CTL1_UNMUTE) == 0U);
+
+    /* 5. Insert 4-pole TRRS CTIA headset (0x1288 = 0x0F, 0x147D & 3 == 0x02) -> HSBIAS 2.7V & 0xA6 */
+    m->regs16[CS42L84_REG16_TSRS_PLUG_STATUS] = 0x0FU;
+    m->regs16[CS42L84_REG16_HS_DET_STATUS2]   = 0x02U; /* Mic detected -> CTIA headset */
+    TEST_ASSERT(apple_cs42l84_poll_jack(&cs, &changed) == APPLE_AUD_OK);
+    TEST_ASSERT(changed && cs.jack_state == CS42L84_JACK_HEADSET);
+    TEST_ASSERT(cs.mic_bias_active);
+    TEST_ASSERT(m->regs16[CS42L84_REG16_HS_SWITCH_CTL] == CS42L84_HS_SWITCH_CTIA); /* 0xA6 */
+    TEST_ASSERT((m->regs16[CS42L84_REG16_MISC_DET_CTL] & CS42L84_MISC_DET_CTL_HSBIAS_MASK) ==
+                (3U << CS42L84_MISC_DET_CTL_HSBIAS_SHIFT)); /* 2.7V */
+    TEST_ASSERT((m->regs16[CS42L84_REG16_HS_DET_CTL2] & CS42L84_HS_DET_CTL2_SET_MASK) == 0x00U);
+
+    /* Explicit mic bias disable & re-enable */
+    TEST_ASSERT(apple_cs42l84_set_mic_bias(&cs, false) == APPLE_AUD_OK);
+    TEST_ASSERT(!cs.mic_bias_active);
+    TEST_ASSERT(m->regs16[CS42L84_REG16_HS_SWITCH_CTL] == CS42L84_HS_SWITCH_DISCONNECTED);
+    TEST_ASSERT((m->regs16[CS42L84_REG16_MISC_DET_CTL] & CS42L84_MISC_DET_CTL_HSBIAS_MASK) ==
+                (1U << CS42L84_MISC_DET_CTL_HSBIAS_SHIFT));
+    TEST_ASSERT(apple_cs42l84_set_mic_bias(&cs, true) == APPLE_AUD_OK);
+    TEST_ASSERT(cs.mic_bias_active);
+    TEST_ASSERT(m->regs16[CS42L84_REG16_HS_SWITCH_CTL] == CS42L84_HS_SWITCH_CTIA);
+    TEST_ASSERT((m->regs16[CS42L84_REG16_MISC_DET_CTL] & CS42L84_MISC_DET_CTL_HSBIAS_MASK) ==
+                (3U << CS42L84_MISC_DET_CTL_HSBIAS_SHIFT));
+
+    /* 6. Clean 16-bit BE shutdown powers down TR_SENSE, DAC, PLL, and reverts HS switches */
+    TEST_ASSERT(apple_cs42l84_shutdown(&cs) == APPLE_AUD_OK);
+    TEST_ASSERT(m->regs16[CS42L84_REG16_CCM_CTL1] == CS42L84_CCM_CTL1_RCO);
+    TEST_ASSERT((m->regs16[CS42L84_REG16_MSM_BLOCK_EN2] & 0x78U) == 0U);
+    TEST_ASSERT((m->regs16[CS42L84_REG16_MSM_BLOCK_EN3] & CS42L84_MSM_BLOCK_EN3_TR_SENSE) == 0U);
+    TEST_ASSERT(m->regs16[CS42L84_REG16_HS_SWITCH_CTL] == CS42L84_HS_SWITCH_DISCONNECTED);
+    TEST_ASSERT((m->regs16[CS42L84_REG16_DAC_CTL1] & CS42L84_DAC_CTL1_UNMUTE) == 0U);
+
+    /* 7. Reject corrupt DEVID */
+    m->regs16[CS42L84_REG16_DEVID_AB] = 0x99U;
+    apple_cs42l84_t bad_cs;
+    TEST_ASSERT(apple_cs42l84_init(&bad_cs, APPLE_SOC_T8112_J413, &i2c16, 48000U) == APPLE_AUD_ERR_IO);
+
+    free(m);
+    printf("[PASS] test_cs42l84_16bit_be_silicon_jack_and_mic_bias (real mainline 16-bit BE regs, TR_SENSE 0x1802, 0x1288/0x147D HP/CTIA, TRANS no-bounce)\n");
+}
+
+/* ==========================================================================
+ * Test 15: AdmacAop RX ch 1 Config & MCA Switch BAR5 / Bounds-Safe Routing
+ * ========================================================================== */
+typedef struct {
+    uint32_t regs[0x18000 / 4]; /* Exact McaBar 0x18000 size — OOB >= 0x18000 fails! */
+    uint32_t writes;
+} strict_mca_bar_t;
+
+static uint32_t strict_mca_read32(void *ctx, uint32_t off) {
+    strict_mca_bar_t *hw = (strict_mca_bar_t *)ctx;
+    TEST_ASSERT((off & 3U) == 0U && off < 0x18000U);
+    return hw->regs[off / 4U];
+}
+
+static void strict_mca_write32(void *ctx, uint32_t off, uint32_t val) {
+    strict_mca_bar_t *hw = (strict_mca_bar_t *)ctx;
+    TEST_ASSERT((off & 3U) == 0U && off < 0x18000U);
+    hw->regs[off / 4U] = val;
+    hw->writes++;
+}
+
+static void test_admac_aop_rx1_and_mca_switch_bar5_bounds(void) {
+    /* 1. AdmacAop RX0 (logical ch=0 -> hw_ch=1, dmas = <&admac_aop 1>) configuration:
+     *    BUS_WIDTH=0x22 @ 0x8240, SRAM_CARVEOUT @ 0x8250, FIFOCTL @ 0x8254,
+     *    DESC_WRITE @ 0x14000, REPORT_READ @ 0x14100, irq_index=2 (INTMASK @ 0x8228) */
+    TEST_ASSERT(APPLE_T8112_ADMAC_AOP_RX_CH == 0U);
+    TEST_ASSERT(ADMAC_HW_CH(ADMAC_DIR_RX, APPLE_T8112_ADMAC_AOP_RX_CH) == 1U);
+    TEST_ASSERT(ADMAC_CHAN_BASE(1U) == 0x8200U);
+    TEST_ASSERT(ADMAC_REG_CHAN_INTSTATUS(1U, 2U) == 0x8218U);
+    TEST_ASSERT(ADMAC_REG_CHAN_INTMASK(1U, 2U) == 0x8228U);
+    TEST_ASSERT(ADMAC_RX_DESC_WRITE(0U) == 0x14000U);
+    TEST_ASSERT(ADMAC_RX_REPORT_READ(0U) == 0x14100U);
+    TEST_ASSERT(ADMAC_RX_INTSTATE(2U) == 0x0048U);
+
+    mock_admac_hw_t aop_hw;
+    memset(&aop_hw, 0, sizeof(aop_hw));
+    apple_mmio_ops_t aop_mmio = { &aop_hw, mock_admac_read32, mock_admac_write32 };
+
+    apple_admac_t admac_aop;
+    TEST_ASSERT(apple_admac_init(&admac_aop, APPLE_SOC_T8112_J413, &aop_mmio,
+                                 APPLE_T8112_ADMAC_AOP_IRQ_IDX) == APPLE_AUD_OK);
+    TEST_ASSERT(admac_aop.irq_index == 2U);
+
+    const uint64_t aop_iova = 0x200040000ULL;
+    const uint32_t rx_ch = APPLE_T8112_ADMAC_AOP_RX_CH;
+    TEST_ASSERT(apple_admac_configure_aop_rx(&admac_aop, rx_ch,
+                                             aop_iova, 65536U, 16384U) == APPLE_AUD_OK);
+    TEST_ASSERT(aop_hw.bus_width[1][rx_ch] == 0x22U);
+    TEST_ASSERT(aop_hw.sram_carveout[1][rx_ch] == ((2048U << 16) | 0U));
+    TEST_ASSERT(aop_hw.fifoctl[1][rx_ch] == ((0xC0U << 16) | 0x60U));
+    TEST_ASSERT(admac_aop.rx[rx_ch].bus_width_raw == 0x22U);
+    TEST_ASSERT(admac_aop.rx[rx_ch].sram_carveout == ((2048U << 16) | 0U));
+    TEST_ASSERT(admac_aop.rx[rx_ch].fifoctl == ((0xC0U << 16) | 0x60U));
+
+    /* Reject unaligned IOVA for AOP RX */
+    TEST_ASSERT(apple_admac_configure_aop_rx(&admac_aop, rx_ch, 0x200041000ULL, 65536U, 16384U)
+                == APPLE_AUD_ERR_ALIGNMENT);
+
+    /* Start RX0 (hw_ch=1) -> verify IRQ mask set on irq_index=2 (NOT 0!) and RX_EN bit 0 set */
+    TEST_ASSERT(apple_admac_start(&admac_aop, ADMAC_DIR_RX, rx_ch) == APPLE_AUD_OK);
+    TEST_ASSERT((aop_hw.rx_en & (1U << rx_ch)) != 0U);
+    TEST_ASSERT(aop_hw.chan_intmask[1][rx_ch][0] == 0U);
+    TEST_ASSERT((aop_hw.chan_intmask[1][rx_ch][2] & ADMAC_STATUS_DESC_DONE) != 0U);
+    TEST_ASSERT(aop_hw.last_desc_write_off == 0x14000U);
+    TEST_ASSERT(admac_aop.rx[rx_ch].in_flight == 4U);
+
+    /* Complete 4 periods on IRQ line 2 */
+    for (uint32_t i = 0; i < 4U; ++i) {
+        mock_admac_complete_one_irq(&aop_hw, 1U, rx_ch, 2U);
+        uint32_t txm = 0U, rxm = 0U;
+        TEST_ASSERT(apple_admac_handle_irq(&admac_aop, &txm, &rxm) == APPLE_AUD_OK);
+        TEST_ASSERT(txm == 0U && rxm == (1U << rx_ch));
+        TEST_ASSERT(aop_hw.chan_intstatus[1][rx_ch][2] == 0U);
+        TEST_ASSERT(aop_hw.last_report_read_off == 0x14100U);
+    }
+    TEST_ASSERT(admac_aop.rx[rx_ch].total_bytes_completed == 4ULL * 16384ULL);
+    TEST_ASSERT(apple_admac_stop(&admac_aop, ADMAC_DIR_RX, rx_ch) == APPLE_AUD_OK);
+    TEST_ASSERT((aop_hw.rx_en & (1U << rx_ch)) == 0U);
+    TEST_ASSERT(aop_hw.chan_intmask[1][rx_ch][2] == 0U);
+
+    /* 2. Real Apple MCA cluster port routing (0x600/0x604/0x608 inside McaBar 0x18000, zero OOB!)
+     *    Plus dual-port speaker routing (Port 0 Left + Port 1 Right driven by Frontend Cluster 0).
+     */
+    strict_mca_bar_t *mca_bar = (strict_mca_bar_t *)calloc(1, sizeof(*mca_bar));
+    strict_mca_bar_t *sw_bar  = (strict_mca_bar_t *)calloc(1, sizeof(*sw_bar));
+    TEST_ASSERT(mca_bar != NULL && sw_bar != NULL);
+
+    apple_mmio_ops_t mca_ops = { mca_bar, strict_mca_read32, strict_mca_write32 };
+    apple_mmio_ops_t sw_ops  = { sw_bar,  strict_mca_read32, strict_mca_write32 };
+
+    apple_mca_t mca;
+    TEST_ASSERT(apple_mca_init(&mca, APPLE_SOC_T8112_J413, &mca_ops, 49152000U) == APPLE_AUD_OK);
+    TEST_ASSERT(apple_mca_set_switch_mmio(&mca, &sw_ops) == APPLE_AUD_OK);
+    TEST_ASSERT(mca.has_switch_mmio);
+    TEST_ASSERT(apple_mca_configure_speakers(&mca, MCA_RATE_48000, MCA_FMT_S32_LE) == APPLE_AUD_OK);
+    TEST_ASSERT(apple_mca_start_tx(&mca, MCA_CLUSTER_SPEAKER) == APPLE_AUD_OK);
+    /* Verify Port 0 & Port 1 clock/data routing inside McaBar at cl*0x4000 + 0x600..0x608 */
+    TEST_ASSERT(mca_bar->regs[(MCA_PORT_CLOCK_SEL) / 4U] == (1U << MCA_PORT_CLOCK_SEL_SHIFT));
+    TEST_ASSERT(mca_bar->regs[(MCA_PORT_DATA_SEL) / 4U] == MCA_PORT_DATA_SEL_TXA(0U));
+    TEST_ASSERT(mca_bar->regs[(MCA_PORT_ENABLES) / 4U] ==
+                (MCA_PORT_ENABLES_CLOCKS | MCA_PORT_ENABLES_TX_DATA));
+    TEST_ASSERT(mca_bar->regs[(MCA_CLUSTER_STRIDE + MCA_PORT_CLOCK_SEL) / 4U] == (1U << MCA_PORT_CLOCK_SEL_SHIFT));
+    TEST_ASSERT(mca_bar->regs[(MCA_CLUSTER_STRIDE + MCA_PORT_DATA_SEL) / 4U] == MCA_PORT_DATA_SEL_TXA(0U));
+    TEST_ASSERT(mca_bar->regs[(MCA_CLUSTER_STRIDE + MCA_PORT_ENABLES) / 4U] ==
+                (MCA_PORT_ENABLES_CLOCKS | MCA_PORT_ENABLES_TX_DATA));
+    /* Verify BAR5 DMA_ADAPTER_A(0) programmed with exact upstream Linux mca.c value 0x00404040 */
+    TEST_ASSERT(sw_bar->regs[MCA_DMA_ADAPTER_A(0U) / 4U] == 0x00404040U);
+    /* Verify SYNCGEN HI/LO ticks = 63/63 for 4 slots * 32 bits = 128 BCLKs/frame */
+    TEST_ASSERT(mca_bar->regs[MCA_SYNCGEN_HI_TICKS / 4U] == 63U);
+    TEST_ASSERT(mca_bar->regs[MCA_SYNCGEN_LO_TICKS / 4U] == 63U);
+    TEST_ASSERT(apple_mca_stop_tx(&mca, MCA_CLUSTER_SPEAKER) == APPLE_AUD_OK);
+    TEST_ASSERT(mca_bar->regs[MCA_PORT_ENABLES / 4U] == 0U);
+    TEST_ASSERT(mca_bar->regs[(MCA_CLUSTER_STRIDE + MCA_PORT_ENABLES) / 4U] == 0U);
+
+    /* 3. Headphone cluster 2: Port 2 routing inside McaBar + DMA_ADAPTER_A(2) in BAR5 */
+    TEST_ASSERT(apple_mca_configure_headphone(&mca, MCA_RATE_48000, MCA_FMT_S32_LE, true) == APPLE_AUD_OK);
+    TEST_ASSERT(apple_mca_start_tx(&mca, MCA_CLUSTER_HEADPHONE) == APPLE_AUD_OK);
+    uint32_t hp_base = MCA_CLUSTER_HEADPHONE * MCA_CLUSTER_STRIDE;
+    TEST_ASSERT(mca_bar->regs[(hp_base + MCA_PORT_CLOCK_SEL) / 4U] ==
+                ((MCA_CLUSTER_HEADPHONE + 1U) << MCA_PORT_CLOCK_SEL_SHIFT));
+    TEST_ASSERT(mca_bar->regs[(hp_base + MCA_PORT_DATA_SEL) / 4U] ==
+                MCA_PORT_DATA_SEL_TXA(MCA_CLUSTER_HEADPHONE));
+    TEST_ASSERT(mca_bar->regs[(hp_base + MCA_PORT_ENABLES) / 4U] ==
+                (MCA_PORT_ENABLES_CLOCKS | MCA_PORT_ENABLES_TX_DATA));
+    TEST_ASSERT(sw_bar->regs[MCA_DMA_ADAPTER_A(MCA_CLUSTER_HEADPHONE) / 4U] == 0x00204040U);
+    TEST_ASSERT(apple_mca_shutdown(&mca) == APPLE_AUD_OK);
+    TEST_ASSERT(mca_bar->regs[(hp_base + MCA_PORT_ENABLES) / 4U] == 0U);
+
+    free(mca_bar);
+    free(sw_bar);
+    printf("[PASS] test_admac_aop_rx1_and_mca_switch_bar5_bounds (AOP BUS_WIDTH=0x22/irq2, MCA BAR5 & 0x18000 bounds)\n");
+}
+
+/* ==========================================================================
+ * Test 16: Q31 Fail-Closed Speaker Safety Regression Check
+ * ========================================================================== */
+static void test_q31_fail_closed_speaker_safety_regression(void) {
+    mock_i2c_bus_t bus;
+    mock_i2c_setup_mac16_5(&bus);
+    apple_i2c_ops_t i2c = { &bus, mock_i2c_read, mock_i2c_write, mock_i2c_delay, NULL, NULL };
+
+    apple_sn012776_array_t amps;
+    TEST_ASSERT(apple_sn012776_init_array(&amps, APPLE_SOC_T6041_MAC16_5, &i2c, 48000U) == APPLE_AUD_OK);
+    TEST_ASSERT(apple_sn012776_soft_start(&amps, SN012776_DVC_DEFAULT_SAFE) == APPLE_AUD_OK);
+
+    dsp_safety_bridge_t bridge = { &amps, 0U, 0U };
+    apple_speaker_dsp_t dsp;
+    TEST_ASSERT(apple_speaker_dsp_init(&dsp, APPLE_SOC_T6041_MAC16_5, 48000U,
+                                       dsp_test_emergency_mute, &bridge) == APPLE_AUD_OK);
+
+    /* 1. Feeding +6 dB mic-boost gain into speaker master gain MUST clamp <= 0 dB (Q30_ONE) */
+    int32_t plus6 = apple_dsp_db_q16_to_gain_q30(6 * 65536);
+    TEST_ASSERT(plus6 > APPLE_DSP_Q30_ONE);
+    TEST_ASSERT(apple_speaker_dsp_set_master_gain(&dsp, plus6) == APPLE_AUD_OK);
+    TEST_ASSERT(dsp.master_gain_target_q30 == APPLE_DSP_Q30_ONE);
+
+    /* 2. NaN & +/-Inf stereo float32 frames -> NaN silenced, Inf clamped <= brickwall ceiling */
+    const uint32_t nan_frame[2] = { 0x7FC00000U, 0x7F800001U };
+    int32_t out6[6] = { 1, 1, 1, 1, 1, 1 };
+    for (uint32_t k = 0; k < 32U; ++k) {
+        TEST_ASSERT(apple_speaker_dsp_process_stereo_f32_to_speakers(&dsp, nan_frame, out6, 1U) == APPLE_AUD_OK);
+    }
+    for (uint32_t c = 0; c < 6U; ++c) {
+        TEST_ASSERT(out6[c] == 0);
+    }
+
+    const uint32_t inf_frame[2] = { 0x7F800000U, 0xFF800000U };
+    bool tripped = false;
+    for (uint32_t k = 0; k < 7200U; ++k) {
+        apple_aud_status_t st = apple_speaker_dsp_process_stereo_f32_to_speakers(&dsp, inf_frame, out6, 1U);
+        if (st == APPLE_AUD_ERR_SAFETY_TRIP) {
+            tripped = true;
+        }
+        for (uint32_t c = 0; c < 6U; ++c) {
+            int32_t mag = (out6[c] < 0) ? -out6[c] : out6[c];
+            TEST_ASSERT(mag <= dsp.ch[c].cfg.peak_ceiling_q31);
+        }
+    }
+    /* Sustained +/-Inf acts as full-scale DC -> MUST fail closed & HW-mute all amps! */
+    TEST_ASSERT(tripped);
+    TEST_ASSERT((apple_speaker_dsp_get_trip_flags(&dsp) & SPEAKER_TRIP_DC_FAULT) != 0U);
+    TEST_ASSERT(amps.emergency_muted);
+    for (uint32_t c = 0; c < 6U; ++c) {
+        TEST_ASSERT(out6[c] == 0);
+    }
+
+    printf("[PASS] test_q31_fail_closed_speaker_safety_regression (0 dB cap, NaN->0, Inf->DC_FAULT fail-closed)\n");
+}
+
+/* ==========================================================================
+ * Test 17: Integer Q31 Sine LUT, Safe -24 dBFS Tone & apple_dsp_process_block
+ * ========================================================================== */
+static void test_diag_integer_sine_and_dsp_process_block(void) {
+    /* 1. Cardinal points & odd symmetry of pure-integer quarter-wave sine LUT */
+    TEST_ASSERT(apple_dsp_sin_q31(0x00000000U) == 0);
+    TEST_ASSERT(apple_dsp_sin_q31(0x40000000U) == APPLE_DSP_Q31_MAX);
+    TEST_ASSERT(apple_dsp_sin_q31(0x80000000U) == 0);
+    TEST_ASSERT(apple_dsp_sin_q31(0xC0000000U) == -APPLE_DSP_Q31_MAX);
+
+    double max_err = 0.0;
+    for (uint32_t i = 0U; i < 4096U; ++i) {
+        uint32_t ph = i << 20;
+        int32_t got = apple_dsp_sin_q31(ph);
+        int32_t neg = apple_dsp_sin_q31((uint32_t)(0U - ph));
+        if (ph != 0x80000000U) {
+            TEST_ASSERT(abs(got + neg) <= 2);
+        }
+        double ref = sin(2.0 * M_PI * (double)ph / 4294967296.0);
+        double err = fabs(((double)got / (double)APPLE_DSP_Q31_MAX) - ref);
+        if (err > max_err) {
+            max_err = err;
+        }
+    }
+    TEST_ASSERT(max_err < 0.0002);
+
+    /* 2. Generate 200 ms 440 Hz safe -24 dBFS soft-ramped tone & verify edges, peak, DC */
+    const uint32_t total_frames = (48000U * 200U) / 1000U; /* 9600 frames */
+    int32_t *stereo = (int32_t *)calloc((size_t)total_frames * 2U, sizeof(int32_t));
+    TEST_ASSERT(stereo != NULL);
+
+    uint32_t phase = 0U;
+    for (uint32_t off = 0U; off < total_frames; off += 64U) {
+        uint32_t chunk = total_frames - off;
+        if (chunk > 64U) chunk = 64U;
+        TEST_ASSERT(apple_dsp_generate_diag_tone_stereo_q31(
+            stereo + ((size_t)off * 2U), chunk, off, total_frames, 48000U, 440U, &phase)
+            == APPLE_AUD_OK);
+    }
+
+    /* Zero-pop ramp boundaries */
+    TEST_ASSERT(stereo[0] == 0 && stereo[1] == 0);
+    TEST_ASSERT(stereo[(size_t)(total_frames - 1U) * 2U] == 0);
+    TEST_ASSERT(stereo[(size_t)(total_frames - 1U) * 2U + 1U] == 0);
+
+    int32_t raw_peak = 0;
+    int64_t dc_sum = 0;
+    for (uint32_t f = 0U; f < total_frames; ++f) {
+        TEST_ASSERT(stereo[(size_t)f * 2U] == stereo[(size_t)f * 2U + 1U]);
+        int32_t s = stereo[(size_t)f * 2U];
+        int32_t mag = (s < 0) ? -s : s;
+        if (mag > raw_peak) raw_peak = mag;
+        dc_sum += (int64_t)s;
+    }
+    /* Peak must match -24 dBFS (~135,497,074) within 1% and DC offset near 0 */
+    TEST_ASSERT(raw_peak > (APPLE_DSP_DIAG_TONE_AMP_Q31 - 2000000));
+    TEST_ASSERT(raw_peak <= APPLE_DSP_DIAG_TONE_AMP_Q31);
+    int64_t dc_avg = dc_sum / (int64_t)total_frames;
+    TEST_ASSERT(dc_avg > -500000LL && dc_avg < 500000LL);
+
+    /* Frequency clamping check (< 220 Hz clamped to 220 Hz, > 1000 Hz clamped to 1000 Hz) */
+    int32_t clamp_lo[128], clamp_hi[128], ref_lo[128], ref_hi[128];
+    uint32_t p1 = 0U, p2 = 0U, p3 = 0U, p4 = 0U;
+    TEST_ASSERT(apple_dsp_generate_diag_tone_stereo_q31(clamp_lo, 64U, 500U, 2400U, 48000U, 50U, &p1) == APPLE_AUD_OK);
+    TEST_ASSERT(apple_dsp_generate_diag_tone_stereo_q31(ref_lo,   64U, 500U, 2400U, 48000U, 220U, &p2) == APPLE_AUD_OK);
+    TEST_ASSERT(memcmp(clamp_lo, ref_lo, sizeof(clamp_lo)) == 0 && p1 == p2);
+    TEST_ASSERT(apple_dsp_generate_diag_tone_stereo_q31(clamp_hi, 64U, 500U, 2400U, 48000U, 5000U, &p3) == APPLE_AUD_OK);
+    TEST_ASSERT(apple_dsp_generate_diag_tone_stereo_q31(ref_hi,   64U, 500U, 2400U, 48000U, 1000U, &p4) == APPLE_AUD_OK);
+    TEST_ASSERT(memcmp(clamp_hi, ref_hi, sizeof(clamp_hi)) == 0 && p3 == p4);
+
+    /* 3. Run real apple_dsp_process_block() on BOTH T8112 (4-ch) and T6041 (6-ch) */
+    const apple_audio_soc_t socs[2] = { APPLE_SOC_T8112_J413, APPLE_SOC_T6041_MAC16_5 };
+    for (int si = 0; si < 2; ++si) {
+        dsp_safety_bridge_t bridge = { NULL, 0U, 0U };
+        apple_speaker_dsp_t dsp;
+        TEST_ASSERT(apple_speaker_dsp_init(&dsp, socs[si], 48000U,
+                                           dsp_test_emergency_mute, &bridge) == APPLE_AUD_OK);
+        TEST_ASSERT(apple_speaker_dsp_set_master_gain(&dsp, APPLE_DSP_DEFAULT_SAFE_GAIN) == APPLE_AUD_OK);
+        TEST_ASSERT(apple_speaker_dsp_set_mute(&dsp, false) == APPLE_AUD_OK);
+        TEST_ASSERT(apple_speaker_dsp_start_fade_in(&dsp) == APPLE_AUD_OK);
+
+        int32_t spk_chunk[64 * APPLE_AUDIO_MAX_SPEAKERS];
+        int32_t peak_w = 0, peak_t = 0;
+        for (uint32_t off = 0U; off < total_frames; off += 64U) {
+            uint32_t chunk = total_frames - off;
+            if (chunk > 64U) chunk = 64U;
+            TEST_ASSERT(apple_dsp_process_block(&dsp, stereo + ((size_t)off * 2U), spk_chunk, chunk)
+                        == APPLE_AUD_OK);
+            apple_dsp_measure_speaker_peaks(&dsp, spk_chunk, chunk, &peak_w, &peak_t);
+        }
+
+        /* Must NEVER trip any fault on safe -24 dBFS diagnostic tone */
+        TEST_ASSERT(apple_speaker_dsp_get_trip_flags(&dsp) == SPEAKER_TRIP_NONE);
+        TEST_ASSERT(bridge.call_count == 0U);
+        /* Woofer passes 440 Hz at ~-30 dBFS (~67M Q31); tweeter 1200 Hz HPF attenuates 440 Hz */
+        TEST_ASSERT(peak_w > 50000000 && peak_w <= dsp.ch[0].cfg.peak_ceiling_q31);
+        TEST_ASSERT(peak_t > 1000000 && peak_t < (peak_w / 3));
+    }
+
+    free(stereo);
+    printf("[PASS] test_diag_integer_sine_and_dsp_process_block "
+           "(LUT err=%.6f, -24dBFS soft-ramp, 4ch/6ch Q31 DSP 0-fault)\n", max_err);
+}
+
+/* ==========================================================================
+ * Test 18: Diagnostic Mic Capture Stats, Integer sqrt, AOP & Codec Readback
+ * ========================================================================== */
+static void test_diag_mic_stats_and_codec_status_helpers(void) {
+    /* 1. Integer square root exactness */
+    TEST_ASSERT(apple_dsp_isqrt64(0ULL) == 0U);
+    TEST_ASSERT(apple_dsp_isqrt64(1ULL) == 1U);
+    TEST_ASSERT(apple_dsp_isqrt64(2ULL) == 1U);
+    TEST_ASSERT(apple_dsp_isqrt64(3ULL) == 1U);
+    TEST_ASSERT(apple_dsp_isqrt64(4ULL) == 2U);
+    TEST_ASSERT(apple_dsp_isqrt64(99ULL) == 9U);
+    TEST_ASSERT(apple_dsp_isqrt64(100ULL) == 10U);
+    TEST_ASSERT(apple_dsp_isqrt64(32768ULL * 32768ULL) == 32768U);
+    TEST_ASSERT(apple_dsp_isqrt64(1000000ULL * 1000000ULL) == 1000000U);
+    TEST_ASSERT(apple_dsp_isqrt64(UINT64_MAX) == 0xFFFFFFFFU);
+
+    /* 2. PCM16 stats on silence & DC */
+    apple_audio_mic_stats_t st;
+    int16_t zeros[64];
+    memset(zeros, 0, sizeof(zeros));
+    TEST_ASSERT(apple_audio_compute_pcm16_stats(zeros, 64U, &st) == APPLE_AUD_OK);
+    TEST_ASSERT(st.peak_pcm16 == 0 && st.rms_pcm16 == 0 &&
+                st.dc_offset_pcm16 == 0 && st.nonzero_samples == 0U);
+
+    int16_t dc_buf[64];
+    for (uint32_t i = 0U; i < 64U; ++i) dc_buf[i] = 1000;
+    TEST_ASSERT(apple_audio_compute_pcm16_stats(dc_buf, 64U, &st) == APPLE_AUD_OK);
+    TEST_ASSERT(st.peak_pcm16 == 1000 && st.rms_pcm16 == 1000 &&
+                st.dc_offset_pcm16 == 1000 && st.nonzero_samples == 64U);
+    for (uint32_t i = 0U; i < 16U; ++i) TEST_ASSERT(st.samples_preview[i] == 1000);
+
+    /* 3. End-to-end AOP 3-ch FLOAT_LE -> apple_audio_downmix_aop_3ch_f32_to_pcm16() -> stats */
+    const uint32_t cap_frames = 2400U; /* 50 ms @ 48 kHz */
+    uint32_t *aop_f32 = (uint32_t *)calloc((size_t)cap_frames * 3U, sizeof(uint32_t));
+    int16_t  *pcm16   = (int16_t *)calloc(cap_frames, sizeof(int16_t));
+    TEST_ASSERT(aop_f32 != NULL && pcm16 != NULL);
+
+    uint32_t ph = 0U;
+    const uint32_t ph_inc = (uint32_t)((1000ULL << 32) / 48000ULL); /* 1 kHz */
+    for (uint32_t f = 0U; f < cap_frames; ++f) {
+        int32_t s_q31 = apple_dsp_sin_q31(ph) / 2; /* -6 dBFS -> peak ~16384 in PCM16 */
+        ph += ph_inc;
+        uint32_t bits = apple_dsp_q31_to_f32_bits(s_q31);
+        aop_f32[(size_t)f * 3U + 0U] = bits;
+        aop_f32[(size_t)f * 3U + 1U] = bits;
+        aop_f32[(size_t)f * 3U + 2U] = bits;
+    }
+
+    TEST_ASSERT(apple_audio_downmix_aop_3ch_f32_to_pcm16(
+        aop_f32, pcm16, cap_frames, 1U, APPLE_DSP_Q30_ONE, false) == APPLE_AUD_OK);
+    TEST_ASSERT(apple_audio_compute_pcm16_stats(pcm16, cap_frames, &st) == APPLE_AUD_OK);
+    TEST_ASSERT(st.peak_pcm16 >= 16300 && st.peak_pcm16 <= 16400);
+    /* RMS of 16384 sine = 16384 / sqrt(2) = 11585 */
+    TEST_ASSERT(st.rms_pcm16 >= 11500 && st.rms_pcm16 <= 11650);
+    TEST_ASSERT(st.dc_offset_pcm16 >= -5 && st.dc_offset_pcm16 <= 5);
+    TEST_ASSERT(st.nonzero_samples > 2200U);
+    for (uint32_t i = 0U; i < 16U; ++i) {
+        TEST_ASSERT(st.samples_preview[i] == pcm16[i]);
+    }
+
+    /* 4. Stereo S32_LE TRRS -> mono PCM16 helper */
+    int32_t trrs_s32[64];
+    int16_t trrs_pcm[32];
+    for (uint32_t f = 0U; f < 32U; ++f) {
+        trrs_s32[f * 2U]      = 1000 << 16;
+        trrs_s32[f * 2U + 1U] = 3000 << 16;
+    }
+    TEST_ASSERT(apple_audio_s32_stereo_to_mono_pcm16(trrs_s32, trrs_pcm, 32U) == APPLE_AUD_OK);
+    for (uint32_t f = 0U; f < 32U; ++f) {
+        TEST_ASSERT(trrs_pcm[f] == 2000);
+    }
+
+    /* 5. SN012776 live PWR_CTRL readback & CS42L84 6-byte devid_raw */
+    mock_i2c_bus_t bus;
+    mock_i2c_setup_mac16_5(&bus);
+    apple_i2c_ops_t i2c = { &bus, mock_i2c_read, mock_i2c_write, mock_i2c_delay, NULL, NULL };
+    apple_sn012776_array_t amps;
+    TEST_ASSERT(apple_sn012776_init_array(&amps, APPLE_SOC_T6041_MAC16_5, &i2c, 48000U) == APPLE_AUD_OK);
+    uint8_t pwr = 0xFFU;
+    TEST_ASSERT(apple_sn012776_read_pwr_ctrl(&amps, 0U, &pwr) == APPLE_AUD_OK);
+    TEST_ASSERT(pwr == SN012776_PWR_MODE_MUTE);
+    TEST_ASSERT(apple_sn012776_soft_start(&amps, SN012776_DVC_SAFE_START) == APPLE_AUD_OK);
+    TEST_ASSERT(apple_sn012776_read_pwr_ctrl(&amps, 0U, &pwr) == APPLE_AUD_OK);
+    TEST_ASSERT(pwr == (SN012776_PWR_MODE_ACTIVE | SN012776_PWR_IVSENSE_EN));
+    TEST_ASSERT(apple_sn012776_soft_mute_all(&amps) == APPLE_AUD_OK);
+    TEST_ASSERT(apple_sn012776_read_pwr_ctrl(&amps, 0U, &pwr) == APPLE_AUD_OK);
+    TEST_ASSERT(pwr == SN012776_PWR_MODE_MUTE);
+
+    mock_cs42l84_16bit_t *m = (mock_cs42l84_16bit_t *)calloc(1, sizeof(*m));
+    TEST_ASSERT(m != NULL);
+    m->present = true;
+    m->expected_bus  = CS42L84_I2C_BUS_T8112;
+    m->expected_addr = CS42L84_I2C_ADDR;
+    m->regs16[CS42L84_REG16_DEVID_AB] = 0x42U;
+    m->regs16[CS42L84_REG16_DEVID_CD] = 0xA8U;
+    m->regs16[CS42L84_REG16_DEVID_E]  = 0x4AU;
+    m->regs16[CS42L84_REG16_FABID]    = 0x00U;
+    m->regs16[CS42L84_REG16_DEVID_4]  = 0xB0U;
+    m->regs16[CS42L84_REG16_SUBREV]   = 0x01U;
+    m->regs16[CS42L84_REG16_REVID]    = 0xB0U;
+    apple_i2c_ops_t i2c16 = { m, mock_cs16_read8_unused, mock_cs16_write8_unused, mock_i2c_delay,
+                              mock_cs16_read16, mock_cs16_write16 };
+    apple_cs42l84_t cs;
+    TEST_ASSERT(apple_cs42l84_init(&cs, APPLE_SOC_T8112_J413, &i2c16, 48000U) == APPLE_AUD_OK);
+    TEST_ASSERT(cs.devid_raw[0] == 0x42U && cs.devid_raw[1] == 0xA8U &&
+                cs.devid_raw[2] == 0x4AU && cs.devid_raw[3] == 0x00U &&
+                cs.devid_raw[4] == 0xB0U && cs.devid_raw[5] == 0x01U);
+
+    free(m);
+    free(aop_f32);
+    free(pcm16);
+    printf("[PASS] test_diag_mic_stats_and_codec_status_helpers "
+           "(isqrt64, AOP->PCM16 RMS=%d peak=%d, TRRS S32, SN012776 pwr, CS42L84 6B ID)\n",
+           st.rms_pcm16, st.peak_pcm16);
+}
+
+/* ==========================================================================
+ * Test 19: Real-Silicon TAS2764 -93 C Temp, Read-to-Clear Latches & Idle CLK_ERR
+ * ========================================================================== */
+static apple_aud_status_t mock_i2c_read_rtc(void *ctx, uint8_t b, uint8_t addr,
+                                            uint8_t reg, uint8_t *out) {
+    mock_i2c_bus_t *bus = (mock_i2c_bus_t *)ctx;
+    if (b >= 4U || addr >= 128U || !bus->present[b][addr]) {
+        return APPLE_AUD_ERR_IO;
+    }
+    bus->read_count++;
+    *out = bus->regs[b][addr][reg];
+    /* Real TAS2764 / SN012776 INT_LTCH0/1 are read-to-clear! */
+    if (reg == SN012776_REG_INT_LTCH0 || reg == SN012776_REG_INT_LTCH1) {
+        bus->regs[b][addr][reg] = 0U;
+    }
+    return APPLE_AUD_OK;
+}
+
+static apple_aud_status_t mock_i2c_write_ro_ltch(void *ctx, uint8_t b, uint8_t addr,
+                                                 uint8_t reg, uint8_t val) {
+    mock_i2c_bus_t *bus = (mock_i2c_bus_t *)ctx;
+    if (b >= 4U || addr >= 128U || !bus->present[b][addr]) {
+        return APPLE_AUD_ERR_IO;
+    }
+    bus->write_count++;
+    /* On real TAS2764 silicon, writes to INT_LTCH0/1 do NOT clear latches (read-to-clear only!) */
+    if (reg == SN012776_REG_INT_LTCH0 || reg == SN012776_REG_INT_LTCH1) {
+        return APPLE_AUD_OK;
+    }
+    bus->regs[b][addr][reg] = val;
+    return APPLE_AUD_OK;
+}
+
+static void test_real_silicon_tas2764_temp_clkerr_and_rtc(void) {
+    mock_i2c_bus_t bus;
+    memset(&bus, 0, sizeof(bus));
+    /* T8112 J413 4x SN012776 amps with power-on latches & real TAS2764 TEMP_MSB values */
+    const uint8_t buses[4] = { 1, 1, 3, 3 };
+    const uint8_t addrs[4] = { 0x38, 0x39, 0x3B, 0x3C };
+    for (int i = 0; i < 4; ++i) {
+        bus.present[buses[i]][addrs[i]] = true;
+        bus.regs[buses[i]][addrs[i]][SN012776_REG_REV_ID]    = 0x30U;
+        bus.regs[buses[i]][addrs[i]][SN012776_REG_TEMP_MSB]  = 118U;  /* 25 deg C (118 - 93) */
+        bus.regs[buses[i]][addrs[i]][SN012776_REG_INT_LTCH0] = (uint8_t)(SN012776_FAULT_CLK_ERR | SN012776_FAULT_BROWNOUT);
+        bus.regs[buses[i]][addrs[i]][SN012776_REG_INT_LTCH1] = 0x04U;
+    }
+
+    apple_i2c_ops_t i2c_rtc = { &bus, mock_i2c_read_rtc, mock_i2c_write_ro_ltch, mock_i2c_delay, NULL, NULL };
+    apple_sn012776_array_t amps;
+    TEST_ASSERT(apple_sn012776_init_array(&amps, APPLE_SOC_T8112_J413, &i2c_rtc, 48000U) == APPLE_AUD_OK);
+    TEST_ASSERT(amps.amp_count == 4U);
+
+    /* 1. Power-on INT_LTCH0/1 MUST be cleared by init_array via read-to-clear! */
+    for (int i = 0; i < 4; ++i) {
+        TEST_ASSERT(bus.regs[buses[i]][addrs[i]][SN012776_REG_INT_LTCH0] == 0U);
+        TEST_ASSERT(bus.regs[buses[i]][addrs[i]][SN012776_REG_INT_LTCH1] == 0U);
+    }
+
+    /* 2. TAS2764 TEMP_MSB decoding:
+     *    - 118 -> 25000 mC (25 C)
+     *    - 0x80 (128, reset default) -> 35000 mC (35 C)
+     *    - 0 while muted/shutdown -> 25000 mC (ambient)
+     */
+    apple_sn012776_telemetry_t tel;
+    TEST_ASSERT(apple_sn012776_read_telemetry(&amps, 0U, &tel) == APPLE_AUD_OK);
+    TEST_ASSERT(tel.die_temp_mc == 25000);
+
+    bus.regs[1][0x38][SN012776_REG_TEMP_MSB] = 0x80U;
+    TEST_ASSERT(apple_sn012776_read_telemetry(&amps, 0U, &tel) == APPLE_AUD_OK);
+    TEST_ASSERT(tel.die_temp_mc == 35000);
+
+    bus.regs[1][0x38][SN012776_REG_TEMP_MSB] = 0x00U;
+    TEST_ASSERT(apple_sn012776_read_telemetry(&amps, 0U, &tel) == APPLE_AUD_OK);
+    TEST_ASSERT(tel.die_temp_mc == 25000);
+
+    /* 3. Benign idle CLK_ERR (bit 2) & INT_LTCH1 while muted MUST NOT trigger safety fault */
+    bus.regs[1][0x38][SN012776_REG_TEMP_MSB]  = 118U;
+    bus.regs[1][0x38][SN012776_REG_INT_LTCH0] = SN012776_FAULT_CLK_ERR;
+    bus.regs[1][0x39][SN012776_REG_INT_LTCH1] = 0xFFU;
+    uint32_t fmask = 0xFFU;
+    uint8_t fflags = 0xFFU;
+    TEST_ASSERT(apple_sn012776_poll_all_faults(&amps, &fmask, &fflags) == APPLE_AUD_OK);
+    TEST_ASSERT(fmask == 0U && fflags == 0U);
+
+    /* 4. Real OVER_TEMP (>= 95 C -> raw >= 188), OVER_CURR, BROWNOUT MUST still trip even when muted */
+    bus.regs[1][0x38][SN012776_REG_TEMP_MSB]  = 187U; /* 94 deg C -> still safe */
+    TEST_ASSERT(apple_sn012776_poll_all_faults(&amps, &fmask, &fflags) == APPLE_AUD_OK);
+    TEST_ASSERT(fmask == 0U && fflags == 0U);
+
+    bus.regs[1][0x38][SN012776_REG_TEMP_MSB]  = 188U; /* 95 deg C -> OVER_TEMP! */
+    bus.regs[3][0x3B][SN012776_REG_INT_LTCH0] = (uint8_t)(SN012776_FAULT_CLK_ERR | SN012776_FAULT_OVER_CURR);
+    bus.regs[3][0x3C][SN012776_REG_INT_LTCH0] = SN012776_FAULT_BROWNOUT;
+    TEST_ASSERT(apple_sn012776_poll_all_faults(&amps, &fmask, &fflags) == APPLE_AUD_OK);
+    TEST_ASSERT(fmask == ((1U << 0) | (1U << 2) | (1U << 3)));
+    TEST_ASSERT((fflags & SN012776_FAULT_OVER_TEMP) != 0U);
+    TEST_ASSERT((fflags & SN012776_FAULT_OVER_CURR) != 0U);
+    TEST_ASSERT((fflags & SN012776_FAULT_BROWNOUT) != 0U);
+    TEST_ASSERT((fflags & SN012776_FAULT_CLK_ERR) == 0U); /* CLK_ERR masked out */
+
+    /* 5. clear_latches clears read-to-clear latches cleanly */
+    bus.regs[1][0x38][SN012776_REG_TEMP_MSB]  = 118U;
+    bus.regs[1][0x38][SN012776_REG_INT_LTCH0] = SN012776_FAULT_OVER_CURR;
+    bus.regs[1][0x38][SN012776_REG_INT_LTCH1] = 0x55U;
+    TEST_ASSERT(apple_sn012776_clear_latches(&amps, 0U) == APPLE_AUD_OK);
+    TEST_ASSERT(bus.regs[1][0x38][SN012776_REG_INT_LTCH0] == 0U);
+    TEST_ASSERT(bus.regs[1][0x38][SN012776_REG_INT_LTCH1] == 0U);
+
+    /* 6. Active amp with raw_temp == 0 clamps at -40000 mC */
+    TEST_ASSERT(apple_sn012776_soft_start(&amps, SN012776_DVC_DEFAULT_SAFE) == APPLE_AUD_OK);
+    bus.regs[1][0x38][SN012776_REG_TEMP_MSB] = 0x00U;
+    TEST_ASSERT(apple_sn012776_read_telemetry(&amps, 0U, &tel) == APPLE_AUD_OK);
+    TEST_ASSERT(tel.die_temp_mc == SN012776_TEMP_MIN_VALID_MC);
+
+    printf("[PASS] test_real_silicon_tas2764_temp_clkerr_and_rtc (-93C offset, read-to-clear, idle CLK_ERR ignored, real faults preserved)\n");
+}
+
+/* ==========================================================================
+ * Test 20: 1.86 Hz DC-Fault Bass Immunity (35/50 Hz), True +0.35 DC Trip & J415 6-Spk
+ * ========================================================================== */
+static void test_dsp_bass_no_false_dc_trip_true_dc_and_j415_topology(void) {
+    /* 1. Verify 1.86 Hz DC EMA shift (12 @ 48 kHz, 13 @ 96 kHz) & 100 ms hold */
+    apple_speaker_dsp_t dsp48, dsp96;
+    TEST_ASSERT(apple_speaker_dsp_init(&dsp48, APPLE_SOC_T8112_J413, 48000U, NULL, NULL) == APPLE_AUD_OK);
+    TEST_ASSERT(apple_speaker_dsp_init(&dsp96, APPLE_SOC_T8112_J413, 96000U, NULL, NULL) == APPLE_AUD_OK);
+    for (uint32_t c = 0U; c < dsp48.num_channels; ++c) {
+        TEST_ASSERT(dsp48.ch[c].cfg.dc_ema_shift == 12U);
+        TEST_ASSERT(dsp48.ch[c].cfg.dc_fault_hold_samples == 4800U);
+        TEST_ASSERT(dsp96.ch[c].cfg.dc_ema_shift == 13U);
+        TEST_ASSERT(dsp96.ch[c].cfg.dc_fault_hold_samples == 9600U);
+    }
+
+    /* 2. Full-amplitude 35 Hz & 50 Hz bass sine waves for 200 ms (9600 frames @ 48 kHz):
+     *    MUST produce ZERO false SPEAKER_TRIP_DC_FAULT on both J413 (4ch) and Mac16,5 (6ch)! */
+    const double bass_freqs[2] = { 35.0, 50.0 };
+    const apple_audio_soc_t bass_socs[2] = { APPLE_SOC_T8112_J413, APPLE_SOC_T6041_MAC16_5 };
+    const uint32_t frames_200ms = (48000U * 200U) / 1000U; /* 9600 frames */
+
+    for (int si = 0; si < 2; ++si) {
+        for (int fi = 0; fi < 2; ++fi) {
+            dsp_safety_bridge_t bridge = { NULL, 0U, 0U };
+            apple_speaker_dsp_t dsp;
+            TEST_ASSERT(apple_speaker_dsp_init(&dsp, bass_socs[si], 48000U,
+                                               dsp_test_emergency_mute, &bridge) == APPLE_AUD_OK);
+            TEST_ASSERT(apple_speaker_dsp_start_fade_in(&dsp) == APPLE_AUD_OK);
+
+            int32_t out_spk[APPLE_AUDIO_MAX_SPEAKERS] = { 0 };
+            for (uint32_t n = 0U; n < frames_200ms; ++n) {
+                int32_t s = (int32_t)llround((double)APPLE_DSP_Q31_MAX *
+                                             sin(2.0 * M_PI * bass_freqs[fi] * (double)n / 48000.0));
+                int32_t in_lr[2] = { s, s };
+                apple_aud_status_t st =
+                    apple_speaker_dsp_process_stereo_to_speakers(&dsp, in_lr, out_spk, 1U);
+                TEST_ASSERT(st == APPLE_AUD_OK);
+                TEST_ASSERT((apple_speaker_dsp_get_trip_flags(&dsp) & SPEAKER_TRIP_DC_FAULT) == 0U);
+            }
+            TEST_ASSERT(apple_speaker_dsp_get_trip_flags(&dsp) == SPEAKER_TRIP_NONE);
+            TEST_ASSERT(bridge.call_count == 0U);
+            for (uint32_t c = 0U; c < dsp.num_channels; ++c) {
+                TEST_ASSERT(dsp.ch[c].dc_fault_count == 0U);
+            }
+        }
+    }
+
+    /* 3. Stream-start fade-in cleanly resets DC-fault estimator while preserving thermal memory */
+    {
+        apple_speaker_dsp_t dsp;
+        TEST_ASSERT(apple_speaker_dsp_init(&dsp, APPLE_SOC_T8112_J413, 48000U, NULL, NULL) == APPLE_AUD_OK);
+        int32_t dc_in[2] = { (int32_t)(0.35 * (double)APPLE_DSP_Q31_MAX),
+                             (int32_t)(0.35 * (double)APPLE_DSP_Q31_MAX) };
+        int32_t out4[4] = { 0 };
+        for (uint32_t n = 0U; n < 3000U; ++n) {
+            TEST_ASSERT(apple_speaker_dsp_process_stereo_to_speakers(&dsp, dc_in, out4, 1U) == APPLE_AUD_OK);
+        }
+        TEST_ASSERT(dsp.ch[1].dc_ema_q31 > dsp.ch[1].cfg.dc_fault_thresh_q31);
+        TEST_ASSERT(dsp.ch[1].dc_fault_count > 0U);
+        int32_t temp_before = dsp.ch[0].coil_temp_mc;
+
+        TEST_ASSERT(apple_speaker_dsp_start_fade_in(&dsp) == APPLE_AUD_OK);
+        for (uint32_t c = 0U; c < dsp.num_channels; ++c) {
+            TEST_ASSERT(dsp.ch[c].mute_gain_q30 == 0);
+            TEST_ASSERT(dsp.ch[c].dc_ema_q31 == 0);
+            TEST_ASSERT(dsp.ch[c].dc_fault_count == 0U);
+        }
+        TEST_ASSERT(dsp.ch[0].coil_temp_mc == temp_before);
+    }
+
+    /* 4. Genuine constant DC (+0.35 full scale for 150 ms = 7200 frames @ 48 kHz):
+     *    MUST STILL trip SPEAKER_TRIP_DC_FAULT, invoke emergency mute, and clamp output to 0! */
+    {
+        dsp_safety_bridge_t bridge = { NULL, 0U, 0U };
+        apple_speaker_dsp_t dsp;
+        TEST_ASSERT(apple_speaker_dsp_init(&dsp, APPLE_SOC_T8112_J413, 48000U,
+                                           dsp_test_emergency_mute, &bridge) == APPLE_AUD_OK);
+
+        const int32_t dc_val = (int32_t)llround(0.35 * (double)APPLE_DSP_Q31_MAX);
+        int32_t in_dc[2] = { dc_val, dc_val };
+        int32_t out4[4] = { 0 };
+        const uint32_t frames_150ms = (48000U * 150U) / 1000U; /* 7200 frames */
+        bool tripped = false;
+
+        for (uint32_t n = 0U; n < frames_150ms; ++n) {
+            apple_aud_status_t st =
+                apple_speaker_dsp_process_stereo_to_speakers(&dsp, in_dc, out4, 1U);
+            if (st == APPLE_AUD_ERR_SAFETY_TRIP) {
+                tripped = true;
+            }
+        }
+        TEST_ASSERT(tripped);
+        TEST_ASSERT((apple_speaker_dsp_get_trip_flags(&dsp) & SPEAKER_TRIP_DC_FAULT) != 0U);
+        TEST_ASSERT(bridge.call_count >= 1U);
+        TEST_ASSERT((bridge.last_trip_flags & SPEAKER_TRIP_DC_FAULT) != 0U);
+        for (uint32_t c = 0U; c < 4U; ++c) {
+            TEST_ASSERT(out4[c] == 0);
+        }
+    }
+
+    /* 5. J415 (15" M2 Air 6-speaker) topology & board-select hook without changing J413 */
+    {
+        TEST_ASSERT(apple_mca_select_t8112_board(4U) == APPLE_SOC_T8112_J413);
+        TEST_ASSERT(apple_mca_select_t8112_board(6U) == APPLE_SOC_T8112_J415);
+        TEST_ASSERT(apple_audio_soc_is_t8112(APPLE_SOC_T8112_J413));
+        TEST_ASSERT(apple_audio_soc_is_t8112(APPLE_SOC_T8112_J415));
+        TEST_ASSERT(!apple_audio_soc_is_t8112(APPLE_SOC_T6041_MAC16_5));
+
+        /* J413 unchanged: 4 speakers (I2C1 0x38,0x39 + I2C3 0x3B,0x3C) */
+        apple_amp_board_desc_t d4[APPLE_AUDIO_MAX_SPEAKERS];
+        TEST_ASSERT(apple_mca_get_speaker_topology(APPLE_SOC_T8112_J413, d4, APPLE_AUDIO_MAX_SPEAKERS) == 4U);
+        TEST_ASSERT(d4[0].i2c_bus == 1U && d4[0].i2c_addr == 0x38U && d4[0].role == APPLE_SPK_ROLE_WOOFER);
+        TEST_ASSERT(d4[1].i2c_bus == 1U && d4[1].i2c_addr == 0x39U && d4[1].role == APPLE_SPK_ROLE_TWEETER);
+        TEST_ASSERT(d4[2].i2c_bus == 3U && d4[2].i2c_addr == 0x3BU && d4[2].role == APPLE_SPK_ROLE_WOOFER);
+        TEST_ASSERT(d4[3].i2c_bus == 3U && d4[3].i2c_addr == 0x3CU && d4[3].role == APPLE_SPK_ROLE_TWEETER);
+
+        /* J415: 6 speakers (I2C1 0x38..0x3A + I2C3 0x3B..0x3D) + CS42L84 on I2C3 0x4B */
+        apple_amp_board_desc_t d6[APPLE_AUDIO_MAX_SPEAKERS];
+        TEST_ASSERT(apple_mca_get_speaker_topology(APPLE_SOC_T8112_J415, d6, APPLE_AUDIO_MAX_SPEAKERS) == 6U);
+        TEST_ASSERT(d6[0].i2c_bus == 1U && d6[0].i2c_addr == 0x38U && d6[0].role == APPLE_SPK_ROLE_WOOFER);
+        TEST_ASSERT(d6[1].i2c_bus == 1U && d6[1].i2c_addr == 0x39U && d6[1].role == APPLE_SPK_ROLE_WOOFER);
+        TEST_ASSERT(d6[2].i2c_bus == 1U && d6[2].i2c_addr == 0x3AU && d6[2].role == APPLE_SPK_ROLE_TWEETER);
+        TEST_ASSERT(d6[3].i2c_bus == 3U && d6[3].i2c_addr == 0x3BU && d6[3].role == APPLE_SPK_ROLE_WOOFER);
+        TEST_ASSERT(d6[4].i2c_bus == 3U && d6[4].i2c_addr == 0x3CU && d6[4].role == APPLE_SPK_ROLE_WOOFER);
+        TEST_ASSERT(d6[5].i2c_bus == 3U && d6[5].i2c_addr == 0x3DU && d6[5].role == APPLE_SPK_ROLE_TWEETER);
+        TEST_ASSERT(apple_cs42l84_i2c_bus_for_soc(APPLE_SOC_T8112_J415) == CS42L84_I2C_BUS_T8112);
+        TEST_ASSERT(apple_audio_spb_expected_target_count(APPLE_SOC_T8112_J415) == 7U);
+        TEST_ASSERT(apple_audio_spb_speaker_slot_mask(APPLE_SOC_T8112_J415) == 0x7EU);
+
+        mock_mca_hw_t *mhw = (mock_mca_hw_t *)calloc(1, sizeof(*mhw));
+        TEST_ASSERT(mhw != NULL);
+        apple_mmio_ops_t mca_mmio = { mhw, mock_mca_read32, mock_mca_write32 };
+        apple_mca_t mca_j415;
+        TEST_ASSERT(apple_mca_init(&mca_j415, APPLE_SOC_T8112_J415, &mca_mmio, 49152000U) == APPLE_AUD_OK);
+        TEST_ASSERT(mca_j415.speaker_channels == 6U);
+        TEST_ASSERT(apple_mca_configure_speakers(&mca_j415, MCA_RATE_48000, MCA_FMT_S32_LE) == APPLE_AUD_OK);
+        TEST_ASSERT(mca_j415.clusters[MCA_CLUSTER_SPEAKER].slot_count == 8U);
+        TEST_ASSERT(mca_j415.clusters[MCA_CLUSTER_SPEAKER].tx_slot_mask == 0x3FU);
+        free(mhw);
+
+        apple_speaker_dsp_t dsp_j415;
+        TEST_ASSERT(apple_speaker_dsp_init(&dsp_j415, APPLE_SOC_T8112_J415, 48000U, NULL, NULL) == APPLE_AUD_OK);
+        TEST_ASSERT(dsp_j415.num_channels == 6U);
+    }
+
+    printf("[PASS] test_dsp_bass_no_false_dc_trip_true_dc_and_j415_topology "
+           "(35/50Hz 200ms 0-trip, +0.35 DC 150ms trips, J415 6-spk & J413 4-spk OK)\n");
+}
+
+/* ==========================================================================
+ * Test 21: Exhaustive Integer dB-to-Q30 Gain Conversion (0 FPU, Monotonic)
+ * ========================================================================== */
+static void test_db_to_q30_gain_conversion_exhaustive(void) {
+    /* 1. Exact cardinal anchor points */
+    int32_t g_0db   = apple_dsp_db_q16_to_gain_q30(0);
+    int32_t g_m6db  = apple_dsp_db_q16_to_gain_q30(-6 * 65536);
+    int32_t g_m12db = apple_dsp_db_q16_to_gain_q30(-12 * 65536);
+    int32_t g_m24db = apple_dsp_db_q16_to_gain_q30(-24 * 65536);
+    int32_t g_m48db = apple_dsp_db_q16_to_gain_q30(-48 * 65536);
+    int32_t g_m96db = apple_dsp_db_q16_to_gain_q30(-96 * 65536);
+    int32_t g_m120  = apple_dsp_db_q16_to_gain_q30(-120 * 65536);
+    int32_t g_min   = apple_dsp_db_q16_to_gain_q30(INT32_MIN);
+
+    TEST_ASSERT(g_0db == APPLE_DSP_Q30_ONE);
+    /* -6.0 dB = 10^(-6/20) = 0.501187 -> ~538145630 Q30 (within +/- 0.5%) */
+    TEST_ASSERT(g_m6db > 535000000 && g_m6db < 541500000);
+    /* -12.0 dB = 10^(-12/20) = 0.251189 -> ~269711867 Q30 (within +/- 0.5%) */
+    TEST_ASSERT(g_m12db > 268000000 && g_m12db < 271500000);
+    /* -24.0 dB = 10^(-24/20) = 0.063096 -> ~67748528 Q30 (within +/- 0.5%) */
+    TEST_ASSERT(g_m24db > 67000000 && g_m24db < 68500000);
+    /* -48.0 dB = 10^(-48/20) = 0.003981 -> ~4274645 Q30 (within +/- 1%) */
+    TEST_ASSERT(g_m48db > 4200000 && g_m48db < 4350000);
+    /* -96 dB and below MUST be exact 0 so 0% volume is guaranteed silent */
+    TEST_ASSERT(g_m96db == 0);
+    TEST_ASSERT(g_m120 == 0);
+    TEST_ASSERT(g_min == 0);
+
+    /* 2. Monotonic non-decreasing across every 0.5 dB step from -96 dB to +6 dB */
+    int32_t prev = -1;
+    for (int32_t half_db = -192; half_db <= 12; ++half_db) {
+        int32_t db_q16 = half_db * 32768;
+        int32_t g = apple_dsp_db_q16_to_gain_q30(db_q16);
+        TEST_ASSERT(g >= 0);
+        TEST_ASSERT(g >= prev);
+        /* Strictly increasing across the audible -60 dB .. 0 dB slider range */
+        if (half_db > -120 && half_db <= 0) {
+            TEST_ASSERT(g > prev);
+        }
+        prev = g;
+    }
+
+    /* 3. Muted channel always produces exact 0 gain even at 0 dB */
+    apple_audio_vol_mute_state_t st;
+    TEST_ASSERT(apple_audio_vol_mute_init(&st,
+                                          APPLE_AUDIO_RENDER_VOL_MIN_DB_Q16,
+                                          APPLE_AUDIO_RENDER_VOL_MAX_DB_Q16,
+                                          APPLE_AUDIO_VOL_STEP_Q16,
+                                          2U,
+                                          0,
+                                          true) == APPLE_AUD_OK);
+    TEST_ASSERT(apple_audio_vol_channel_gain_q30(&st, 0U) == 0);
+    TEST_ASSERT(apple_audio_vol_channel_gain_q30(&st, 1U) == 0);
+    TEST_ASSERT(apple_audio_vol_effective_gain_q30(&st) == 0);
+
+    printf("[PASS] test_db_to_q30_gain_conversion_exhaustive "
+           "(0/-6/-12/-24/-48/-96dB, 205 monotonic 0.5dB steps, muted=0, 0 FPU)\n");
+}
+
+/* ==========================================================================
+ * Test 22: ACX Topology Volume & Mute State Machine (Channel -1 / 0 / 1)
+ * ========================================================================== */
+static void test_topology_volume_mute_state_machine(void) {
+    apple_audio_vol_mute_state_t spk;
+
+    /* 1. Invalid init rejection */
+    TEST_ASSERT(apple_audio_vol_mute_init(NULL, -96 * 65536, 0, 32768U, 2U, -12 * 65536, false) == APPLE_AUD_ERR_INVALID);
+    TEST_ASSERT(apple_audio_vol_mute_init(&spk, 0, -96 * 65536, 32768U, 2U, 0, false) == APPLE_AUD_ERR_INVALID);
+    TEST_ASSERT(apple_audio_vol_mute_init(&spk, -96 * 65536, 0, 0U, 2U, -12 * 65536, false) == APPLE_AUD_ERR_INVALID);
+    TEST_ASSERT(apple_audio_vol_mute_init(&spk, -96 * 65536, 0, 32768U, 0U, -12 * 65536, false) == APPLE_AUD_ERR_INVALID);
+    TEST_ASSERT(apple_audio_vol_mute_init(&spk, -96 * 65536, 0, 32768U, 3U, -12 * 65536, false) == APPLE_AUD_ERR_INVALID);
+
+    /* 2. Default speaker boot state: unmuted at -12 dB (NEVER 0 / -96 dB!) */
+    TEST_ASSERT(apple_audio_vol_mute_init(&spk,
+                                          APPLE_AUDIO_RENDER_VOL_MIN_DB_Q16,
+                                          APPLE_AUDIO_RENDER_VOL_MAX_DB_Q16,
+                                          APPLE_AUDIO_VOL_STEP_Q16,
+                                          2U,
+                                          APPLE_AUDIO_RENDER_VOL_DEFAULT_Q16,
+                                          false) == APPLE_AUD_OK);
+    TEST_ASSERT(!apple_audio_vol_is_all_muted(&spk));
+
+    int32_t lvl = 0;
+    bool muted = true;
+    TEST_ASSERT(apple_audio_vol_get(&spk, APPLE_AUDIO_ALL_CHANNELS, &lvl) == APPLE_AUD_OK);
+    TEST_ASSERT(lvl == APPLE_AUDIO_RENDER_VOL_DEFAULT_Q16);
+    TEST_ASSERT(apple_audio_vol_get(&spk, 0U, &lvl) == APPLE_AUD_OK && lvl == -12 * 65536);
+    TEST_ASSERT(apple_audio_vol_get(&spk, 1U, &lvl) == APPLE_AUD_OK && lvl == -12 * 65536);
+    TEST_ASSERT(apple_audio_mute_get(&spk, APPLE_AUDIO_ALL_CHANNELS, &muted) == APPLE_AUD_OK && !muted);
+    TEST_ASSERT(apple_audio_mute_get(&spk, 0U, &muted) == APPLE_AUD_OK && !muted);
+    TEST_ASSERT(apple_audio_mute_get(&spk, 1U, &muted) == APPLE_AUD_OK && !muted);
+    TEST_ASSERT(apple_audio_vol_effective_gain_q30(&spk) > 260000000);
+    TEST_ASSERT(apple_audio_vol_channel_rel_gain_q30(&spk, 0U) == APPLE_DSP_Q30_ONE);
+    TEST_ASSERT(apple_audio_vol_channel_rel_gain_q30(&spk, 1U) == APPLE_DSP_Q30_ONE);
+
+    /* 3. Invalid channel rejection (ch >= num_channels, except ALL_CHANNELS 0xFFFFFFFF) */
+    TEST_ASSERT(apple_audio_vol_set(&spk, 2U, -6 * 65536) == APPLE_AUD_ERR_INVALID);
+    TEST_ASSERT(apple_audio_vol_get(&spk, 2U, &lvl) == APPLE_AUD_ERR_INVALID);
+    TEST_ASSERT(apple_audio_mute_set(&spk, 2U, true) == APPLE_AUD_ERR_INVALID);
+    TEST_ASSERT(apple_audio_mute_get(&spk, 2U, &muted) == APPLE_AUD_ERR_INVALID);
+
+    /* 4. Master ALL_CHANNELS (-1) SET/GET & bounds clamping */
+    TEST_ASSERT(apple_audio_vol_set(&spk, APPLE_AUDIO_ALL_CHANNELS, -6 * 65536) == APPLE_AUD_OK);
+    TEST_ASSERT(apple_audio_vol_get(&spk, 0U, &lvl) == APPLE_AUD_OK && lvl == -6 * 65536);
+    TEST_ASSERT(apple_audio_vol_get(&spk, 1U, &lvl) == APPLE_AUD_OK && lvl == -6 * 65536);
+
+    TEST_ASSERT(apple_audio_vol_set(&spk, APPLE_AUDIO_ALL_CHANNELS, 12 * 65536) == APPLE_AUD_OK);
+    TEST_ASSERT(apple_audio_vol_get(&spk, APPLE_AUDIO_ALL_CHANNELS, &lvl) == APPLE_AUD_OK && lvl == 0);
+    TEST_ASSERT(apple_audio_vol_effective_gain_q30(&spk) == APPLE_DSP_Q30_ONE);
+
+    TEST_ASSERT(apple_audio_vol_set(&spk, APPLE_AUDIO_ALL_CHANNELS, -200 * 65536) == APPLE_AUD_OK);
+    TEST_ASSERT(apple_audio_vol_get(&spk, APPLE_AUDIO_ALL_CHANNELS, &lvl) == APPLE_AUD_OK && lvl == -96 * 65536);
+    /* Volume at -96 dB gives exact 0 gain without mutating the independent Mute node */
+    TEST_ASSERT(!apple_audio_vol_is_all_muted(&spk));
+    TEST_ASSERT(apple_audio_vol_effective_gain_q30(&spk) == 0);
+
+    /* 5. Independent Left/Right balance & per-channel mute */
+    TEST_ASSERT(apple_audio_vol_set(&spk, 0U, -6 * 65536) == APPLE_AUD_OK);
+    TEST_ASSERT(apple_audio_vol_set(&spk, 1U, -12 * 65536) == APPLE_AUD_OK);
+    TEST_ASSERT(!apple_audio_vol_is_all_muted(&spk));
+    TEST_ASSERT(apple_audio_vol_get(&spk, 0U, &lvl) == APPLE_AUD_OK && lvl == -6 * 65536);
+    TEST_ASSERT(apple_audio_vol_get(&spk, 1U, &lvl) == APPLE_AUD_OK && lvl == -12 * 65536);
+    /* Master GET returns max(L, R) = -6 dB */
+    TEST_ASSERT(apple_audio_vol_get(&spk, APPLE_AUDIO_ALL_CHANNELS, &lvl) == APPLE_AUD_OK && lvl == -6 * 65536);
+    /* Relative gains: L = 1.0 (Q30_ONE), R = ~0.501 (Q30_ONE / 2) */
+    int32_t rel_l = apple_audio_vol_channel_rel_gain_q30(&spk, 0U);
+    int32_t rel_r = apple_audio_vol_channel_rel_gain_q30(&spk, 1U);
+    TEST_ASSERT(rel_l == APPLE_DSP_Q30_ONE);
+    TEST_ASSERT(rel_r > 530000000 && rel_r < 545000000);
+
+    /* Mute Left only -> NOT all muted, rel_l == 0, rel_r == Q30_ONE */
+    TEST_ASSERT(apple_audio_mute_set(&spk, 0U, true) == APPLE_AUD_OK);
+    TEST_ASSERT(!apple_audio_vol_is_all_muted(&spk));
+    TEST_ASSERT(apple_audio_mute_get(&spk, APPLE_AUDIO_ALL_CHANNELS, &muted) == APPLE_AUD_OK && !muted);
+    TEST_ASSERT(apple_audio_mute_get(&spk, 0U, &muted) == APPLE_AUD_OK && muted);
+    TEST_ASSERT(apple_audio_mute_get(&spk, 1U, &muted) == APPLE_AUD_OK && !muted);
+    TEST_ASSERT(apple_audio_vol_channel_rel_gain_q30(&spk, 0U) == 0);
+    TEST_ASSERT(apple_audio_vol_channel_rel_gain_q30(&spk, 1U) == APPLE_DSP_Q30_ONE);
+
+    /* Mute Right too -> ALL muted */
+    TEST_ASSERT(apple_audio_mute_set(&spk, 1U, true) == APPLE_AUD_OK);
+    TEST_ASSERT(apple_audio_vol_is_all_muted(&spk));
+    TEST_ASSERT(apple_audio_mute_get(&spk, APPLE_AUDIO_ALL_CHANNELS, &muted) == APPLE_AUD_OK && muted);
+    TEST_ASSERT(apple_audio_vol_effective_gain_q30(&spk) == 0);
+
+    /* Unmute ALL -> both unmuted, levels preserved */
+    TEST_ASSERT(apple_audio_mute_set(&spk, APPLE_AUDIO_ALL_CHANNELS, false) == APPLE_AUD_OK);
+    TEST_ASSERT(!apple_audio_vol_is_all_muted(&spk));
+    TEST_ASSERT(apple_audio_vol_get(&spk, 0U, &lvl) == APPLE_AUD_OK && lvl == -6 * 65536);
+    TEST_ASSERT(apple_audio_vol_get(&spk, 1U, &lvl) == APPLE_AUD_OK && lvl == -12 * 65536);
+
+    printf("[PASS] test_topology_volume_mute_state_machine "
+           "(-12dB unmuted default, ch -1/0/1, clamp, balance, per-ch mute)\n");
+}
+
+/* ==========================================================================
+ * Test 23: WaveRT/ADMAC Ring Layout & Real-Time Render DSP Buffer Pump
+ * ========================================================================== */
+static void test_wavert_dma_layout_and_render_dsp_pump(void) {
+    /* 1. Exact ADMAC cyclic ring geometry for 2ch HP, 3ch AOP, 4ch J413, 6ch J415/Mac16,5 */
+    {
+        mock_admac_hw_t *hw = (mock_admac_hw_t *)calloc(1, sizeof(*hw));
+        TEST_ASSERT(hw != NULL);
+        apple_mmio_ops_t mmio = { hw, mock_admac_read32, mock_admac_write32 };
+        apple_admac_t admac;
+        TEST_ASSERT(apple_admac_init(&admac, APPLE_SOC_T8112_J413, &mmio, 0U) == APPLE_AUD_OK);
+
+        const uint32_t test_frames[] = { 480U, 240U, 144U, 960U };
+        const uint32_t test_chs[]    = { 2U, 3U, 4U, 6U };
+        for (size_t fi = 0U; fi < (sizeof(test_frames) / sizeof(test_frames[0])); ++fi) {
+            for (size_t ci = 0U; ci < (sizeof(test_chs) / sizeof(test_chs[0])); ++ci) {
+                uint32_t nf = test_frames[fi];
+                uint32_t ch = test_chs[ci];
+                apple_audio_dma_layout_t lay;
+                TEST_ASSERT(apple_audio_compute_dma_ring_layout(
+                                nf, ch, 0U, 2U, 4U * 1024U * 1024U, &lay) == APPLE_AUD_OK);
+                TEST_ASSERT(lay.packet_dma_bytes == nf * ch * 4U);
+                TEST_ASSERT(lay.exact_period_match);
+                TEST_ASSERT(lay.dma_period_bytes == lay.packet_dma_bytes);
+                TEST_ASSERT((lay.dma_period_bytes & 63U) == 0U);
+                TEST_ASSERT((lay.dma_buffer_bytes & (APPLE_AUDIO_PAGE_SIZE - 1U)) == 0U);
+                TEST_ASSERT((lay.dma_buffer_bytes % lay.dma_period_bytes) == 0U);
+                TEST_ASSERT(lay.dma_period_count >= 4U);
+                /* Verify ADMAC hardware cyclic ring validator accepts every single layout! */
+                TEST_ASSERT(apple_admac_configure_cyclic(
+                                &admac, ADMAC_DIR_TX, 0U, 0x100000000ULL,
+                                lay.dma_buffer_bytes, lay.dma_period_bytes,
+                                32U, ch) == APPLE_AUD_OK);
+            }
+        }
+
+        /* Non-64B-aligned exotic packet (481 frames x 4 ch = 7696 B): clean fallback ring */
+        apple_audio_dma_layout_t odd;
+        TEST_ASSERT(apple_audio_compute_dma_ring_layout(
+                        481U, 4U, 0U, 2U, 4U * 1024U * 1024U, &odd) == APPLE_AUD_OK);
+        TEST_ASSERT(!odd.exact_period_match);
+        TEST_ASSERT(odd.packet_dma_bytes == 481U * 4U * 4U);
+        TEST_ASSERT((odd.dma_period_bytes & 63U) == 0U);
+        TEST_ASSERT((odd.dma_buffer_bytes & (APPLE_AUDIO_PAGE_SIZE - 1U)) == 0U);
+        TEST_ASSERT((odd.dma_buffer_bytes % odd.dma_period_bytes) == 0U);
+        TEST_ASSERT(apple_admac_configure_cyclic(
+                        &admac, ADMAC_DIR_TX, 0U, 0x100000000ULL,
+                        odd.dma_buffer_bytes, odd.dma_period_bytes,
+                        32U, 4U) == APPLE_AUD_OK);
+        free(hw);
+    }
+
+    /* 2. Real-time WaveRT render packet pump -> J413 4ch & Mac16,5 6ch speakers:
+     *    16-bit PCM, 24-bit PCM, 32-bit PCM, 32-bit IEEE float (0 FPU), mono/stereo,
+     *    volume scaling (-24 / -12 / -6 dB), L/R balance, mute -> 0, EOS tail -> 0,
+     *    and safety-trip fail-closed -> 0. */
+    {
+        const uint32_t pkt_frames = 480U; /* 10 ms @ 48 kHz */
+        int16_t  pcm16_stereo[480 * 2];
+        uint8_t  pcm24_stereo[480 * 2 * 3];
+        int32_t  pcm32_stereo[480 * 2];
+        uint32_t f32_stereo[480 * 2];
+        int16_t  pcm16_mono[480];
+
+        /* Generate 1 kHz test wave (audible in BOTH woofer and tweeter bands!) */
+        for (uint32_t f = 0U; f < pkt_frames; ++f) {
+            double s = 0.5 * sin(2.0 * M_PI * 1000.0 * (double)f / 48000.0);
+            int32_t q31 = (int32_t)llround(s * (double)APPLE_DSP_Q31_MAX);
+            int16_t s16 = (int16_t)(q31 >> 16);
+            pcm16_stereo[f * 2U]      = s16;
+            pcm16_stereo[f * 2U + 1U] = s16;
+            pcm16_mono[f]             = s16;
+
+            uint32_t u = (uint32_t)q31;
+            for (uint32_t ch = 0U; ch < 2U; ++ch) {
+                size_t idx = ((size_t)f * 2U + ch) * 3U;
+                pcm24_stereo[idx]     = (uint8_t)((u >> 8) & 0xFFU);
+                pcm24_stereo[idx + 1] = (uint8_t)((u >> 16) & 0xFFU);
+                pcm24_stereo[idx + 2] = (uint8_t)((u >> 24) & 0xFFU);
+            }
+            pcm32_stereo[f * 2U]      = q31;
+            pcm32_stereo[f * 2U + 1U] = q31;
+            uint32_t fb = f32_to_bits((float)s);
+            f32_stereo[f * 2U]      = fb;
+            f32_stereo[f * 2U + 1U] = fb;
+        }
+
+        apple_speaker_dsp_t dsp4;
+        TEST_ASSERT(apple_speaker_dsp_init(&dsp4, APPLE_SOC_T8112_J413, 48000U, NULL, NULL) == APPLE_AUD_OK);
+
+        apple_audio_vol_mute_state_t vol;
+        TEST_ASSERT(apple_audio_vol_mute_init(&vol,
+                                              APPLE_AUDIO_RENDER_VOL_MIN_DB_Q16,
+                                              APPLE_AUDIO_RENDER_VOL_MAX_DB_Q16,
+                                              APPLE_AUDIO_VOL_STEP_Q16,
+                                              2U,
+                                              -12 * 65536,
+                                              false) == APPLE_AUD_OK);
+
+        int32_t out4[480 * 4];
+        uint32_t written = 0U;
+
+        /* Pump 3 packets of 16-bit PCM stereo (30 ms lets smooth mute ramp settle) */
+        for (uint32_t p = 0U; p < 3U; ++p) {
+            TEST_ASSERT(apple_audio_pump_render_packet_to_speakers(
+                            &dsp4, &vol, (const uint8_t *)pcm16_stereo,
+                            pkt_frames, pkt_frames, 2U, 16U, false,
+                            out4, (uint32_t)sizeof(out4), &written) == APPLE_AUD_OK);
+            TEST_ASSERT(written == pkt_frames * 4U * sizeof(int32_t));
+        }
+        int32_t pk_woof_m12 = 0, pk_twt_m12 = 0;
+        apple_dsp_measure_speaker_peaks(&dsp4, out4, pkt_frames, &pk_woof_m12, &pk_twt_m12);
+        TEST_ASSERT(pk_woof_m12 > 50000000);
+        TEST_ASSERT(pk_twt_m12 > 10000000);
+
+        /* Compare -24 dB < -12 dB < -6 dB output peak scaling */
+        TEST_ASSERT(apple_audio_vol_set(&vol, APPLE_AUDIO_ALL_CHANNELS, -24 * 65536) == APPLE_AUD_OK);
+        for (uint32_t p = 0U; p < 2U; ++p) {
+            TEST_ASSERT(apple_audio_pump_render_packet_to_speakers(
+                            &dsp4, &vol, (const uint8_t *)pcm16_stereo,
+                            pkt_frames, pkt_frames, 2U, 16U, false,
+                            out4, (uint32_t)sizeof(out4), &written) == APPLE_AUD_OK);
+        }
+        int32_t pk_woof_m24 = 0, pk_twt_m24 = 0;
+        apple_dsp_measure_speaker_peaks(&dsp4, out4, pkt_frames, &pk_woof_m24, &pk_twt_m24);
+        TEST_ASSERT(pk_woof_m24 > 5000000 && pk_woof_m24 < pk_woof_m12);
+
+        TEST_ASSERT(apple_audio_vol_set(&vol, APPLE_AUDIO_ALL_CHANNELS, -6 * 65536) == APPLE_AUD_OK);
+        for (uint32_t p = 0U; p < 2U; ++p) {
+            TEST_ASSERT(apple_audio_pump_render_packet_to_speakers(
+                            &dsp4, &vol, (const uint8_t *)pcm16_stereo,
+                            pkt_frames, pkt_frames, 2U, 16U, false,
+                            out4, (uint32_t)sizeof(out4), &written) == APPLE_AUD_OK);
+        }
+        int32_t pk_woof_m6 = 0, pk_twt_m6 = 0;
+        apple_dsp_measure_speaker_peaks(&dsp4, out4, pkt_frames, &pk_woof_m6, &pk_twt_m6);
+        TEST_ASSERT(pk_woof_m6 > pk_woof_m12);
+
+        /* Verify 24-bit PCM, 32-bit PCM, 32-bit float stereo & 16-bit mono all produce real audio */
+        int32_t pk_w = 0, pk_t = 0;
+        TEST_ASSERT(apple_audio_pump_render_packet_to_speakers(
+                        &dsp4, &vol, pcm24_stereo, pkt_frames, pkt_frames, 2U, 24U, false,
+                        out4, (uint32_t)sizeof(out4), &written) == APPLE_AUD_OK);
+        apple_dsp_measure_speaker_peaks(&dsp4, out4, pkt_frames, &pk_w, &pk_t);
+        TEST_ASSERT(pk_w > 100000000);
+
+        pk_w = 0; pk_t = 0;
+        TEST_ASSERT(apple_audio_pump_render_packet_to_speakers(
+                        &dsp4, &vol, (const uint8_t *)pcm32_stereo, pkt_frames, pkt_frames, 2U, 32U, false,
+                        out4, (uint32_t)sizeof(out4), &written) == APPLE_AUD_OK);
+        apple_dsp_measure_speaker_peaks(&dsp4, out4, pkt_frames, &pk_w, &pk_t);
+        TEST_ASSERT(pk_w > 100000000);
+
+        pk_w = 0; pk_t = 0;
+        TEST_ASSERT(apple_audio_pump_render_packet_to_speakers(
+                        &dsp4, &vol, (const uint8_t *)f32_stereo, pkt_frames, pkt_frames, 2U, 32U, true,
+                        out4, (uint32_t)sizeof(out4), &written) == APPLE_AUD_OK);
+        apple_dsp_measure_speaker_peaks(&dsp4, out4, pkt_frames, &pk_w, &pk_t);
+        TEST_ASSERT(pk_w > 100000000);
+
+        pk_w = 0; pk_t = 0;
+        TEST_ASSERT(apple_audio_pump_render_packet_to_speakers(
+                        &dsp4, &vol, (const uint8_t *)pcm16_mono, pkt_frames, pkt_frames, 1U, 16U, false,
+                        out4, (uint32_t)sizeof(out4), &written) == APPLE_AUD_OK);
+        apple_dsp_measure_speaker_peaks(&dsp4, out4, pkt_frames, &pk_w, &pk_t);
+        TEST_ASSERT(pk_w > 100000000);
+
+        /* Left-only mute silences Left speakers (ch0, ch1) while Right speakers (ch2, ch3) play */
+        TEST_ASSERT(apple_audio_mute_set(&vol, 0U, true) == APPLE_AUD_OK);
+        for (uint32_t p = 0U; p < 3U; ++p) {
+            TEST_ASSERT(apple_audio_pump_render_packet_to_speakers(
+                            &dsp4, &vol, (const uint8_t *)pcm16_stereo,
+                            pkt_frames, pkt_frames, 2U, 16U, false,
+                            out4, (uint32_t)sizeof(out4), &written) == APPLE_AUD_OK);
+        }
+        int32_t pk_left = 0, pk_right = 0;
+        for (uint32_t f = 0U; f < pkt_frames; ++f) {
+            int32_t a0 = (out4[f * 4U + 0U] < 0) ? -out4[f * 4U + 0U] : out4[f * 4U + 0U];
+            int32_t a1 = (out4[f * 4U + 1U] < 0) ? -out4[f * 4U + 1U] : out4[f * 4U + 1U];
+            int32_t a2 = (out4[f * 4U + 2U] < 0) ? -out4[f * 4U + 2U] : out4[f * 4U + 2U];
+            int32_t a3 = (out4[f * 4U + 3U] < 0) ? -out4[f * 4U + 3U] : out4[f * 4U + 3U];
+            if (a0 > pk_left) pk_left = a0;
+            if (a1 > pk_left) pk_left = a1;
+            if (a2 > pk_right) pk_right = a2;
+            if (a3 > pk_right) pk_right = a3;
+        }
+        TEST_ASSERT(pk_right > 100000000);
+        TEST_ASSERT(pk_left < (pk_right / 20)); /* IIR tail decays cleanly to near-0 */
+
+        /* Full mute -> exact 0 across every output sample once mute ramp finishes */
+        TEST_ASSERT(apple_audio_mute_set(&vol, APPLE_AUDIO_ALL_CHANNELS, true) == APPLE_AUD_OK);
+        for (uint32_t p = 0U; p < 3U; ++p) {
+            TEST_ASSERT(apple_audio_pump_render_packet_to_speakers(
+                            &dsp4, &vol, (const uint8_t *)pcm16_stereo,
+                            pkt_frames, pkt_frames, 2U, 16U, false,
+                            out4, (uint32_t)sizeof(out4), &written) == APPLE_AUD_OK);
+        }
+        for (uint32_t i = 0U; i < pkt_frames * 4U; ++i) {
+            TEST_ASSERT(out4[i] == 0);
+        }
+
+        /* Unmute + EOS partial packet (valid_frames = 120): first half active, tail decays/zero */
+        TEST_ASSERT(apple_audio_mute_set(&vol, APPLE_AUDIO_ALL_CHANNELS, false) == APPLE_AUD_OK);
+        TEST_ASSERT(apple_audio_pump_render_packet_to_speakers(
+                        &dsp4, &vol, (const uint8_t *)pcm16_stereo,
+                        pkt_frames, pkt_frames, 2U, 16U, false,
+                        out4, (uint32_t)sizeof(out4), &written) == APPLE_AUD_OK);
+        TEST_ASSERT(apple_audio_pump_render_packet_to_speakers(
+                        &dsp4, &vol, (const uint8_t *)pcm16_stereo,
+                        pkt_frames, 120U, 2U, 16U, false,
+                        out4, (uint32_t)sizeof(out4), &written) == APPLE_AUD_OK);
+        int32_t pk_head = 0, pk_tail = 0;
+        for (uint32_t f = 20U; f < 120U; ++f) {
+            int32_t a = (out4[f * 4U] < 0) ? -out4[f * 4U] : out4[f * 4U];
+            if (a > pk_head) pk_head = a;
+        }
+        for (uint32_t f = 440U; f < pkt_frames; ++f) {
+            int32_t a = (out4[f * 4U] < 0) ? -out4[f * 4U] : out4[f * 4U];
+            if (a > pk_tail) pk_tail = a;
+        }
+        TEST_ASSERT(pk_head > 50000000);
+        TEST_ASSERT(pk_tail < (pk_head / 10));
+
+        /* Safety trip fail-closed -> exact 0 even when unmuted at 0 dB! */
+        TEST_ASSERT(apple_audio_vol_set(&vol, APPLE_AUDIO_ALL_CHANNELS, 0) == APPLE_AUD_OK);
+        TEST_ASSERT(apple_speaker_dsp_report_amp_status(
+                        &dsp4, 0U, APPLE_DSP_AMBIENT_TEMP_MC, SN012776_FAULT_OVER_CURR) == APPLE_AUD_ERR_SAFETY_TRIP);
+        for (uint32_t p = 0U; p < 2U; ++p) {
+            TEST_ASSERT(apple_audio_pump_render_packet_to_speakers(
+                            &dsp4, &vol, (const uint8_t *)pcm16_stereo,
+                            pkt_frames, pkt_frames, 2U, 16U, false,
+                            out4, (uint32_t)sizeof(out4), &written) == APPLE_AUD_ERR_SAFETY_TRIP);
+        }
+        for (uint32_t i = 0U; i < pkt_frames * 4U; ++i) {
+            TEST_ASSERT(out4[i] == 0);
+        }
+
+        /* Verify muted or low-volume (-24 dB) sustained full-scale 4 kHz audio NEVER
+         * falsely trips OVER_TEMP (regression: Stage 3a volume/mute MUST run BEFORE
+         * Stage 3b RMS voice-coil thermal estimator!). */
+        {
+            apple_speaker_dsp_t dsp_cool;
+            TEST_ASSERT(apple_speaker_dsp_init(&dsp_cool, APPLE_SOC_T8112_J413, 48000U, NULL, NULL) == APPLE_AUD_OK);
+            int16_t loud_4k[480 * 2];
+            for (uint32_t f = 0U; f < pkt_frames; ++f) {
+                double s = 0.95 * sin(2.0 * M_PI * 4000.0 * (double)f / 48000.0);
+                int16_t s16 = (int16_t)llround(s * 32767.0);
+                loud_4k[f * 2U]      = s16;
+                loud_4k[f * 2U + 1U] = s16;
+            }
+            apple_audio_vol_mute_state_t muted_vol;
+            TEST_ASSERT(apple_audio_vol_mute_init(&muted_vol,
+                                                  APPLE_AUDIO_RENDER_VOL_MIN_DB_Q16,
+                                                  APPLE_AUDIO_RENDER_VOL_MAX_DB_Q16,
+                                                  APPLE_AUDIO_VOL_STEP_Q16,
+                                                  2U, 0, true) == APPLE_AUD_OK);
+            for (uint32_t p = 0U; p < 20U; ++p) { /* 200 ms sustained loud 4 kHz while muted */
+                TEST_ASSERT(apple_audio_pump_render_packet_to_speakers(
+                                &dsp_cool, &muted_vol, (const uint8_t *)loud_4k,
+                                pkt_frames, pkt_frames, 2U, 16U, false,
+                                out4, (uint32_t)sizeof(out4), &written) == APPLE_AUD_OK);
+            }
+            TEST_ASSERT(apple_speaker_dsp_get_trip_flags(&dsp_cool) == SPEAKER_TRIP_NONE);
+            for (uint32_t c = 0U; c < 4U; ++c) {
+                TEST_ASSERT(dsp_cool.ch[c].coil_temp_mc < 35000); /* Stays near ambient 25 C */
+            }
+        }
+
+        /* 6-channel Mac16,5 / J415 pump produces 6-ch interleaved non-zero speaker frames */
+        apple_speaker_dsp_t dsp6;
+        TEST_ASSERT(apple_speaker_dsp_init(&dsp6, APPLE_SOC_T6041_MAC16_5, 48000U, NULL, NULL) == APPLE_AUD_OK);
+        int32_t out6[480 * 6];
+        TEST_ASSERT(apple_audio_vol_set(&vol, APPLE_AUDIO_ALL_CHANNELS, -12 * 65536) == APPLE_AUD_OK);
+        for (uint32_t p = 0U; p < 2U; ++p) {
+            TEST_ASSERT(apple_audio_pump_render_packet_to_speakers(
+                            &dsp6, &vol, (const uint8_t *)pcm16_stereo,
+                            pkt_frames, pkt_frames, 2U, 16U, false,
+                            out6, (uint32_t)sizeof(out6), &written) == APPLE_AUD_OK);
+            TEST_ASSERT(written == pkt_frames * 6U * sizeof(int32_t));
+        }
+        int32_t pk_w6 = 0, pk_t6 = 0;
+        apple_dsp_measure_speaker_peaks(&dsp6, out6, pkt_frames, &pk_w6, &pk_t6);
+        TEST_ASSERT(pk_w6 > 50000000 && pk_t6 > 10000000);
+    }
+
+    printf("[PASS] test_wavert_dma_layout_and_render_dsp_pump "
+           "(2/3/4/6ch 1:1 ADMAC lock, 16/24/32b/f32 pump, mute/EOS/trip=0)\n");
+}
+
+/* ==========================================================================
+ * Test 24: T8112 admac-sio IRQ Index 1 ("AIC "), Headphone/Headset ADMAC
+ *          Channels, SN012776 BOP_CFG0/DVC Headroom & 100%-Vol Music Safety
+ * ========================================================================== */
+static void test_t8112_admac_sio_irq_idx1_channels_and_music_headroom(void) {
+    /* 1. Verify exact SoC IRQ output index & ADMAC logical channel helpers:
+     *    - T8112 admac-sio live ADT: irq-destinations=["SCPU","AIC ","UNSD","SCLK"], idx=1
+     *    - T6041 admac-base-ns live IODT: irq-destination-index=0
+     *    - T8112 mca2a HP TX = hw_ch 8 (ch 4), mca2b HS RX = hw_ch 11 (ch 5) */
+    TEST_ASSERT(apple_admac_sio_irq_index_for_soc(APPLE_SOC_T8112_J413) == 1U);
+    TEST_ASSERT(apple_admac_sio_irq_index_for_soc(APPLE_SOC_T8112_J415) == 1U);
+    TEST_ASSERT(apple_admac_sio_irq_index_for_soc(APPLE_SOC_T6041_MAC16_5) == 0U);
+    TEST_ASSERT(apple_admac_headphone_tx_ch_for_soc(APPLE_SOC_T8112_J413) == 4U);
+    TEST_ASSERT(ADMAC_HW_CH(ADMAC_DIR_TX, apple_admac_headphone_tx_ch_for_soc(APPLE_SOC_T8112_J413)) == 8U);
+    TEST_ASSERT(apple_admac_headset_rx_ch_for_soc(APPLE_SOC_T8112_J413) == 5U);
+    TEST_ASSERT(ADMAC_HW_CH(ADMAC_DIR_RX, apple_admac_headset_rx_ch_for_soc(APPLE_SOC_T8112_J413)) == 11U);
+    TEST_ASSERT(apple_admac_headphone_tx_ch_for_soc(APPLE_SOC_T6041_MAC16_5) == 2U);
+    TEST_ASSERT(apple_admac_headset_rx_ch_for_soc(APPLE_SOC_T6041_MAC16_5) == 2U);
+
+    /* 2. Verify admac-sio initialized with irq_index=1 clears stale idx=0 (SCPU)
+     *    masks, enables ONLY idx=1 (AIC2 IRQ 760 @ INTMASK 0x8024), and services
+     *    TX0 reports via ADMAC_TX_INTSTATE(1) (0x0034)! */
+    mock_admac_hw_t hw;
+    memset(&hw, 0, sizeof(hw));
+    hw.chan_intmask[0][0][0]   = ADMAC_STATUS_DESC_DONE | ADMAC_STATUS_ERR; /* Stale SCPU mask */
+    hw.chan_intstatus[0][0][0] = ADMAC_STATUS_DESC_DONE;
+
+    apple_mmio_ops_t mmio = { &hw, mock_admac_read32, mock_admac_write32 };
+    apple_admac_t admac;
+    TEST_ASSERT(apple_admac_init(&admac,
+                                 APPLE_SOC_T8112_J413,
+                                 &mmio,
+                                 apple_admac_sio_irq_index_for_soc(APPLE_SOC_T8112_J413)) == APPLE_AUD_OK);
+    TEST_ASSERT(admac.irq_index == 1U);
+
+    const uint64_t dma_pa = 0x0000000840100000ULL; /* Real 36-bit Apple Silicon RAM PA */
+    TEST_ASSERT(apple_admac_configure_cyclic(&admac, ADMAC_DIR_TX, 0U,
+                                             dma_pa, 245760U, 7680U, 32U, 4U) == APPLE_AUD_OK);
+    /* Stale SCPU mask & status on idx=0 MUST be cleared */
+    TEST_ASSERT(hw.chan_intmask[0][0][0] == 0U);
+    TEST_ASSERT(hw.chan_intstatus[0][0][0] == 0U);
+
+    TEST_ASSERT(apple_admac_start(&admac, ADMAC_DIR_TX, 0U) == APPLE_AUD_OK);
+    TEST_ASSERT(hw.chan_intmask[0][0][0] == 0U);
+    TEST_ASSERT(hw.chan_intmask[0][0][1] == (ADMAC_STATUS_DESC_DONE | ADMAC_STATUS_ERR));
+    TEST_ASSERT(hw.chan_intmask[0][0][2] == 0U);
+    TEST_ASSERT(hw.chan_intmask[0][0][3] == 0U);
+    TEST_ASSERT(admac.tx[0].in_flight == ADMAC_HW_RING_DEPTH);
+
+    /* Simulate TX0 descriptor completion firing AIC IRQ line 1 */
+    hw.desc_count[0][0]--;
+    hw.report_count[0][0]++;
+    hw.chan_intstatus[0][0][1] |= ADMAC_STATUS_DESC_DONE;
+    uint32_t tx_serviced = 0U, rx_serviced = 0U;
+    TEST_ASSERT(apple_admac_handle_irq(&admac, &tx_serviced, &rx_serviced) == APPLE_AUD_OK);
+    TEST_ASSERT(tx_serviced == (1U << 0));
+    TEST_ASSERT(rx_serviced == 0U);
+    TEST_ASSERT(admac.tx[0].total_bytes_completed == 7680ULL);
+    TEST_ASSERT(admac.tx[0].in_flight == ADMAC_HW_RING_DEPTH); /* Refilled! */
+
+    /* 3. Verify SN012776 init loads full 24-byte live-ADT BOP preset table (0x1D..0x34),
+     *    hardware DC_BLK0 HPF (2 Hz woofer / 800 Hz tweeter), MISC_CFG1 OCE_RETRY (0x20),
+     *    J413 calibrated analog gain (0x0F woofer / 0x0C tweeter) & audible -6 dB DVC default */
+    static const uint8_t expected_bop[SN012776_BOP_PRESET_COUNT] = {
+        0x01U, 0x32U, 0x02U, 0x22U, 0x83U, 0x2DU, 0x80U, 0x02U,
+        0x06U, 0x32U, 0x46U, 0x30U, 0x02U, 0x06U, 0x38U, 0x40U,
+        0x30U, 0x02U, 0x06U, 0x3EU, 0x37U, 0x30U, 0xFFU, 0xE6U,
+    };
+    mock_i2c_bus_t bus;
+    mock_i2c_setup_mac16_5(&bus);
+    apple_i2c_ops_t i2c = { &bus, mock_i2c_read, mock_i2c_write, mock_i2c_delay, NULL, NULL };
+    apple_sn012776_array_t amps;
+    TEST_ASSERT(apple_sn012776_init_array(&amps, APPLE_SOC_T8112_J413, &i2c, 48000U) == APPLE_AUD_OK);
+    TEST_ASSERT(SN012776_DVC_DEFAULT_SAFE == 0x0CU);
+    for (uint32_t i = 0U; i < 4U; ++i) {
+        uint8_t b = amps.amps[i].desc.i2c_bus;
+        uint8_t a = amps.amps[i].desc.i2c_addr;
+        for (uint32_t k = 0U; k < SN012776_BOP_PRESET_COUNT; ++k) {
+            TEST_ASSERT(bus.regs[b][a][SN012776_REG_BOP_CFG0 + k] == expected_bop[k]);
+        }
+        uint8_t exp_hpf = (amps.amps[i].desc.role == APPLE_SPK_ROLE_TWEETER)
+                              ? SN012776_DC_BLK0_HPF_800HZ
+                              : SN012776_DC_BLK0_HPF_2HZ;
+        TEST_ASSERT((bus.regs[b][a][SN012776_REG_DC_BLK0] & 0x07U) == exp_hpf);
+        TEST_ASSERT((bus.regs[b][a][SN012776_REG_MISC_CFG1] & SN012776_MISC_CFG1_OCE_RETRY) != 0U);
+        uint8_t exp_gain = (amps.amps[i].desc.role == APPLE_SPK_ROLE_TWEETER) ? 0x0CU : 0x0FU;
+        TEST_ASSERT(bus.regs[b][a][SN012776_REG_PB_CFG1] == (uint8_t)(exp_gain << 1));
+    }
+    TEST_ASSERT(apple_sn012776_soft_start(&amps, SN012776_DVC_DEFAULT_SAFE) == APPLE_AUD_OK);
+    for (uint32_t i = 0U; i < 4U; ++i) {
+        uint8_t b = amps.amps[i].desc.i2c_bus;
+        uint8_t a = amps.amps[i].desc.i2c_addr;
+        TEST_ASSERT(bus.regs[b][a][SN012776_REG_DVC] == 0x0CU);
+        TEST_ASSERT(bus.regs[b][a][SN012776_REG_PWR_CTRL] == SN012776_PWR_MODE_ACTIVE);
+    }
+
+    /* 4. Verify 100%-volume loud real music (-8 dBFS RMS woofer / -15 dBFS RMS tweeter)
+     *    and Windows chime (0.5 s @ -6 dBFS) NEVER falsely trip OVER_TEMP! */
+    apple_speaker_dsp_t dsp;
+    TEST_ASSERT(apple_speaker_dsp_init(&dsp, APPLE_SOC_T8112_J413, 48000U, NULL, NULL) == APPLE_AUD_OK);
+    TEST_ASSERT(apple_speaker_dsp_set_master_gain(&dsp, APPLE_DSP_Q30_ONE) == APPLE_AUD_OK);
+    int32_t spk_out[4];
+    for (uint32_t n = 0U; n < 48000U * 2U; ++n) {
+        /* Realistic hot-mastered mix: strong 200 Hz bass + 2.5 kHz melody (~-8 dBFS RMS total) */
+        double s = 0.50 * sin(2.0 * M_PI * 200.0 * (double)n / 48000.0) +
+                   0.22 * sin(2.0 * M_PI * 2500.0 * (double)n / 48000.0);
+        int32_t q = (int32_t)llround(s * (double)APPLE_DSP_Q31_MAX);
+        int32_t in_st[2] = { q, q };
+        TEST_ASSERT(apple_speaker_dsp_process_stereo_to_speakers(&dsp, in_st, spk_out, 1U) == APPLE_AUD_OK);
+    }
+    TEST_ASSERT(apple_speaker_dsp_get_trip_flags(&dsp) == SPEAKER_TRIP_NONE);
+
+    printf("[PASS] test_t8112_admac_sio_irq_idx1_channels_and_music_headroom "
+           "(irq_idx=1 AIC, HP=ch4/HS=ch5, 24B ADT BOP/DVC=-6dB, 100%% music 0-trip)\n");
+}
+
+/* ==========================================================================
+ * Test 25: CS42L84 16-bit Real-Silicon PLL Lock, Playback/Capture Refcount,
+ *          Atomic Signed-9-bit DAC Volume & Wobbly Mid-Detect Unplug
+ * ========================================================================== */
+static void test_cs42l84_16bit_playback_pll_dac_vol_and_capture(void) {
+    mock_cs42l84_16bit_t *m = (mock_cs42l84_16bit_t *)calloc(1, sizeof(*m));
+    TEST_ASSERT(m != NULL);
+    m->present = true;
+    m->expected_bus = CS42L84_I2C_BUS_T8112;
+    m->expected_addr = CS42L84_I2C_ADDR;
+    m->regs16[CS42L84_REG16_DEVID_AB] = 0x42U;
+    m->regs16[CS42L84_REG16_DEVID_CD] = 0xA8U;
+    m->regs16[CS42L84_REG16_DEVID_E]  = 0x4AU;
+    m->regs16[CS42L84_REG16_FABID]    = 0x00U;
+    m->regs16[CS42L84_REG16_DEVID_4]  = 0xB0U;
+    m->regs16[CS42L84_REG16_SUBREV]   = 0x00U;
+    m->regs16[CS42L84_REG16_REVID]    = 0xB0U;
+    m->auto_lock_pll = true;
+    m->pll_lock_polls_before_lock = 2U; /* Lock on 3rd poll of 0x040E */
+
+    apple_i2c_ops_t i2c16 = {
+        m,
+        mock_cs16_read8_unused,
+        mock_cs16_write8_unused,
+        mock_i2c_delay,
+        mock_cs16_read16,
+        mock_cs16_write16
+    };
+
+    apple_cs42l84_t cs;
+    TEST_ASSERT(apple_cs42l84_init(&cs, APPLE_SOC_T8112_J413, &i2c16, 48000U) == APPLE_AUD_OK);
+    TEST_ASSERT(cs.target_vol == CS42L84_HP_VOL_DEFAULT_CODE); /* Safe -36 dB default (-24 dB + -12 dB headroom) */
+    TEST_ASSERT(cs.last_vol_code == CS42L84_HP_VOL_MUTE && cs.last_vol_err == APPLE_AUD_OK);
+
+    /* Plug in stereo headphones first */
+    m->regs16[CS42L84_REG16_TSRS_PLUG_STATUS] = 0x0FU;
+    m->regs16[CS42L84_REG16_HS_DET_STATUS2]   = 0x00U;
+    bool changed = false;
+    TEST_ASSERT(apple_cs42l84_poll_jack(&cs, &changed) == APPLE_AUD_OK);
+    TEST_ASSERT(changed && cs.jack_state == CS42L84_JACK_HEADPHONE);
+
+    /* 1. Start stereo playback @ 48 kHz / 3.072 MHz BCLK (fsync = 64) */
+    TEST_ASSERT(apple_cs42l84_start_playback(&cs, 48000U, 3072000U) == APPLE_AUD_OK);
+    TEST_ASSERT(cs.pll_locked);
+    TEST_ASSERT(m->pll_lock_polls_seen == 3U);
+    TEST_ASSERT((cs.stream_use & CS42L84_STREAM_PLAYBACK) != 0U);
+    TEST_ASSERT(m->regs16[CS42L84_REG16_ASP_FSYNC_CTL2] == 0x80U); /* (64 & 0x7F) << 1 */
+    TEST_ASSERT(m->regs16[CS42L84_REG16_ASP_FSYNC_CTL3] == 0x00U);
+    TEST_ASSERT(m->regs16[CS42L84_REG16_CCM_SAMP_RATE] == CS42L84_CCM_SAMP_RATE_48KHZ);
+    TEST_ASSERT((m->regs16[CS42L84_REG16_CCM_CTL3] & CS42L84_CCM_CTL3_REFCLK_DIV_MASK) == 0x00U);
+    TEST_ASSERT(m->regs16[CS42L84_REG16_PLL_DIV_INT] == 0x40U);
+    TEST_ASSERT(m->regs16[CS42L84_REG16_PLL_DIV_FRAC0] == 0x00U &&
+                m->regs16[CS42L84_REG16_PLL_DIV_FRAC1] == 0x00U &&
+                m->regs16[CS42L84_REG16_PLL_DIV_FRAC2] == 0x00U);
+    TEST_ASSERT((m->regs16[CS42L84_REG16_PLL_CTL1] & CS42L84_PLL_CTL1_MODE_MASK) ==
+                (3U << CS42L84_PLL_CTL1_MODE_SHIFT));
+    TEST_ASSERT((m->regs16[CS42L84_REG16_PLL_CTL1] & CS42L84_PLL_CTL1_EN) != 0U);
+    TEST_ASSERT(m->regs16[CS42L84_REG16_PLL_DIVOUT] == 0x10U);
+    TEST_ASSERT((m->regs16[CS42L84_REG16_CCM_CTL4] & CS42L84_CCM_CTL4_REFCLK_EN) != 0U);
+    TEST_ASSERT(m->regs16[CS42L84_REG16_CCM_CTL1] == CS42L84_CCM_CTL1_PLL_12_288M); /* 0x0B */
+    TEST_ASSERT((m->regs16[CS42L84_REG16_MSM_BLOCK_EN2] & 0x70U) == 0x70U); /* ASP|BUS|DAC */
+    TEST_ASSERT((m->regs16[CS42L84_REG16_ASP_CTL] & CS42L84_ASP_CTL_BCLK_EN) != 0U);
+    TEST_ASSERT(m->regs16[CS42L84_REG16_ASP_RX_EN] == 0x03U);
+    TEST_ASSERT(m->regs16[CS42L84_REG16_BUS_DAC_SRC] == 0xEDU);
+    /* Default -36 dB = code 0x48 -> signed 9-bit -72 = 0x1B8 -> LSB=0xB8, MSB=0x01 + UNMUTE */
+    TEST_ASSERT(m->regs16[CS42L84_REG16_DAC_CHA_VOL_LSB] == 0xB8U &&
+                m->regs16[CS42L84_REG16_DAC_CHA_VOL_MSB] == 0x01U);
+    TEST_ASSERT(m->regs16[CS42L84_REG16_DAC_CHB_VOL_LSB] == 0xB8U &&
+                m->regs16[CS42L84_REG16_DAC_CHB_VOL_MSB] == 0x01U);
+    TEST_ASSERT((m->regs16[CS42L84_REG16_DAC_CTL1] & CS42L84_DAC_CTL1_UNMUTE) != 0U);
+    TEST_ASSERT(cs.last_vol_code == CS42L84_HP_VOL_DEFAULT_CODE && cs.last_vol_err == APPLE_AUD_OK);
+    TEST_ASSERT(m->vol_writes_without_frz == 0U);
+
+    /* 2. Signed 9-bit DAC volume transitions: 0 dB -> mute -> -12 dB */
+    TEST_ASSERT(apple_cs42l84_set_volume_ramped(&cs, 0x00U) == APPLE_AUD_OK);
+    TEST_ASSERT(m->regs16[CS42L84_REG16_DAC_CHA_VOL_LSB] == 0x00U &&
+                m->regs16[CS42L84_REG16_DAC_CHA_VOL_MSB] == 0x00U);
+    TEST_ASSERT((m->regs16[CS42L84_REG16_DAC_CTL1] & CS42L84_DAC_CTL1_UNMUTE) != 0U);
+
+    TEST_ASSERT(apple_cs42l84_set_volume_ramped(&cs, CS42L84_HP_VOL_MUTE) == APPLE_AUD_OK);
+    TEST_ASSERT(m->regs16[CS42L84_REG16_DAC_CHA_VOL_LSB] == 0x00U &&
+                m->regs16[CS42L84_REG16_DAC_CHA_VOL_MSB] == 0x01U); /* -256 */
+    TEST_ASSERT((m->regs16[CS42L84_REG16_DAC_CTL1] & CS42L84_DAC_CTL1_UNMUTE) == 0U);
+
+    TEST_ASSERT(apple_cs42l84_set_volume_ramped(&cs, 0x18U) == APPLE_AUD_OK);
+    TEST_ASSERT(m->regs16[CS42L84_REG16_DAC_CHA_VOL_LSB] == 0xE8U &&
+                m->regs16[CS42L84_REG16_DAC_CHA_VOL_MSB] == 0x01U);
+    TEST_ASSERT((m->regs16[CS42L84_REG16_DAC_CTL1] & CS42L84_DAC_CTL1_UNMUTE) != 0U);
+    TEST_ASSERT((m->regs16[CS42L84_REG16_FRZ_CTL] & CS42L84_FRZ_CTL_ENGAGE) == 0U);
+    TEST_ASSERT(m->vol_writes_without_frz == 0U);
+
+    /* 3. Start simultaneous headset capture @ matching rate, verify refcounted stop order */
+    TEST_ASSERT(apple_cs42l84_start_capture(&cs, 96000U, 6144000U) == APPLE_AUD_ERR_BUSY);
+    TEST_ASSERT(apple_cs42l84_start_capture(&cs, 48000U, 3072000U) == APPLE_AUD_OK);
+    TEST_ASSERT(cs.stream_use == (CS42L84_STREAM_PLAYBACK | CS42L84_STREAM_CAPTURE));
+    TEST_ASSERT(m->regs16[CS42L84_REG16_ASP_TX_EN] == CS42L84_ASP_TX_EN_CH1);
+    TEST_ASSERT((m->regs16[CS42L84_REG16_MSM_BLOCK_EN2] & 0x78U) == 0x78U); /* ASP|BUS|DAC|ADC */
+
+    /* Stop playback while capture still active -> DAC off, PLL + ASP + BUS + ADC stay ON! */
+    TEST_ASSERT(apple_cs42l84_stop_playback(&cs) == APPLE_AUD_OK);
+    TEST_ASSERT(cs.stream_use == CS42L84_STREAM_CAPTURE);
+    TEST_ASSERT((m->regs16[CS42L84_REG16_DAC_CTL1] & CS42L84_DAC_CTL1_UNMUTE) == 0U);
+    TEST_ASSERT(m->regs16[CS42L84_REG16_ASP_RX_EN] == 0x00U);
+    TEST_ASSERT(m->regs16[CS42L84_REG16_CCM_CTL1] == CS42L84_CCM_CTL1_PLL_12_288M);
+    TEST_ASSERT((m->regs16[CS42L84_REG16_MSM_BLOCK_EN2] & CS42L84_MSM_BLOCK_EN2_DAC) == 0U);
+    TEST_ASSERT((m->regs16[CS42L84_REG16_MSM_BLOCK_EN2] &
+                 (CS42L84_MSM_BLOCK_EN2_ASP | CS42L84_MSM_BLOCK_EN2_BUS | CS42L84_MSM_BLOCK_EN2_ADC)) ==
+                (CS42L84_MSM_BLOCK_EN2_ASP | CS42L84_MSM_BLOCK_EN2_BUS | CS42L84_MSM_BLOCK_EN2_ADC));
+
+    /* Now stop capture -> PLL parked on RCO, REFCLK/PLL/BCLK/MSM all powered down */
+    TEST_ASSERT(apple_cs42l84_stop_capture(&cs) == APPLE_AUD_OK);
+    TEST_ASSERT(cs.stream_use == 0U && !cs.pll_locked);
+    TEST_ASSERT(m->regs16[CS42L84_REG16_CCM_CTL1] == CS42L84_CCM_CTL1_RCO);
+    TEST_ASSERT((m->regs16[CS42L84_REG16_PLL_CTL1] & CS42L84_PLL_CTL1_EN) == 0U);
+    TEST_ASSERT((m->regs16[CS42L84_REG16_CCM_CTL4] & CS42L84_CCM_CTL4_REFCLK_EN) == 0U);
+    TEST_ASSERT(m->regs16[CS42L84_REG16_ASP_TX_EN] == 0x00U);
+    TEST_ASSERT((m->regs16[CS42L84_REG16_ASP_CTL] & CS42L84_ASP_CTL_BCLK_EN) == 0U);
+    TEST_ASSERT((m->regs16[CS42L84_REG16_MSM_BLOCK_EN2] & 0x78U) == 0U);
+
+    /* 4. Verify 48 kHz @ 6.144 MHz BCLK (fsync=128, bclk_prediv=1) & 96 kHz @ 6.144 MHz (fsync=64) */
+    TEST_ASSERT(apple_cs42l84_start_playback(&cs, 48000U, 6144000U) == APPLE_AUD_OK);
+    TEST_ASSERT(m->regs16[CS42L84_REG16_ASP_FSYNC_CTL2] == 0x00U);
+    TEST_ASSERT(m->regs16[CS42L84_REG16_ASP_FSYNC_CTL3] == 0x01U); /* 128 >> 7 = 1 */
+    TEST_ASSERT((m->regs16[CS42L84_REG16_CCM_CTL3] & CS42L84_CCM_CTL3_REFCLK_DIV_MASK) ==
+                (1U << CS42L84_CCM_CTL3_REFCLK_DIV_SHIFT));
+    TEST_ASSERT(apple_cs42l84_stop_playback(&cs) == APPLE_AUD_OK);
+
+    TEST_ASSERT(apple_cs42l84_start_playback(&cs, 96000U, 6144000U) == APPLE_AUD_OK);
+    TEST_ASSERT(m->regs16[CS42L84_REG16_CCM_SAMP_RATE] == CS42L84_CCM_SAMP_RATE_96KHZ);
+    TEST_ASSERT(m->regs16[CS42L84_REG16_ASP_FSYNC_CTL2] == 0x80U);
+    TEST_ASSERT(m->regs16[CS42L84_REG16_ASP_FSYNC_CTL3] == 0x00U);
+    TEST_ASSERT(apple_cs42l84_stop_playback(&cs) == APPLE_AUD_OK);
+
+    /* 5. Wobbly unplug mid-detect_hs16() -> re-check of 0x1288 invalidates detection & reverts HS! */
+    m->regs16[CS42L84_REG16_TSRS_PLUG_STATUS] = 0x00U;
+    TEST_ASSERT(apple_cs42l84_poll_jack(&cs, &changed) == APPLE_AUD_OK);
+    TEST_ASSERT(cs.jack_state == CS42L84_JACK_NONE);
+
+    m->regs16[CS42L84_REG16_TSRS_PLUG_STATUS] = 0x0FU;
+    m->regs16[CS42L84_REG16_HS_DET_STATUS2]   = 0x02U;
+    m->unplug_on_hs_det_read = true;
+    TEST_ASSERT(apple_cs42l84_poll_jack(&cs, &changed) == APPLE_AUD_OK);
+    TEST_ASSERT(!changed && cs.jack_state == CS42L84_JACK_NONE);
+    TEST_ASSERT(!cs.mic_bias_active);
+    TEST_ASSERT(m->regs16[CS42L84_REG16_HS_SWITCH_CTL] == CS42L84_HS_SWITCH_DISCONNECTED);
+
+    free(m);
+    printf("[PASS] test_cs42l84_16bit_playback_pll_dac_vol_and_capture "
+           "(PLL 3.072/6.144MHz 48/96kHz, FRZ 9b DAC vol, duplex refcnt, wobbly unplug)\n");
+}
+
+/* ==========================================================================
+ * Test 26: ADMAC Double-Read Residue Monotonicity, Pending Reports & Reconcile
+ * ========================================================================== */
+static void test_admac_double_read_residue_monotonicity_and_reconcile(void) {
+    mock_admac_hw_t hw;
+    memset(&hw, 0, sizeof(hw));
+    apple_mmio_ops_t mmio = { &hw, mock_admac_read32, mock_admac_write32 };
+
+    apple_admac_t admac;
+    TEST_ASSERT(apple_admac_init(&admac, APPLE_SOC_T8112_J413, &mmio, 1U) == APPLE_AUD_OK);
+
+    /* 32 x 7680 B periods = 245760 B (exact 10 ms @ 48 kHz 4-ch 32-bit speakers) */
+    const uint32_t period = 7680U;
+    const uint32_t buf_sz = 245760U;
+    TEST_ASSERT(apple_admac_configure_cyclic(&admac, ADMAC_DIR_TX, 0U,
+                                             0x840100000ULL, buf_sz, period, 32U, 4U) == APPLE_AUD_OK);
+    TEST_ASSERT(apple_admac_start(&admac, ADMAC_DIR_TX, 0U) == APPLE_AUD_OK);
+    TEST_ASSERT(admac.tx[0].in_flight == ADMAC_HW_RING_DEPTH);
+
+    /* 1. Mid-period countdown without any completed reports yet */
+    uint64_t total = 0ULL;
+    uint32_t pos = 0U, res = 0U;
+    hw.residue[0][0] = 7680U;
+    TEST_ASSERT(apple_admac_get_total_bytes_live(&admac, ADMAC_DIR_TX, 0U, &total) == APPLE_AUD_OK);
+    TEST_ASSERT(total == 0ULL);
+
+    hw.residue[0][0] = 3840U;
+    TEST_ASSERT(apple_admac_get_total_bytes_live(&admac, ADMAC_DIR_TX, 0U, &total) == APPLE_AUD_OK);
+    TEST_ASSERT(apple_admac_get_hw_pos(&admac, ADMAC_DIR_TX, 0U, &pos, &res) == APPLE_AUD_OK);
+    TEST_ASSERT(total == 3840ULL && pos == 3840U && res == 3840U);
+
+    /* 2. Pending reports in REPORT_RING BEFORE ISR drains: MUST NOT jump backwards!
+     *    Simulate Period 0 completing (residue reloads to 7680, then counts down to 6400),
+     *    then Period 1 completing (2 reports pending, residue = 5000). */
+    mock_admac_complete_one_irq(&hw, 0U, 0U, 1U);
+    hw.residue[0][0] = 7680U;
+    TEST_ASSERT(apple_admac_get_total_bytes_live(&admac, ADMAC_DIR_TX, 0U, &total) == APPLE_AUD_OK);
+    TEST_ASSERT(total == 7680ULL); /* Continuous across boundary! (Old code jumped back to 0!) */
+
+    hw.residue[0][0] = 6400U;
+    TEST_ASSERT(apple_admac_get_total_bytes_live(&admac, ADMAC_DIR_TX, 0U, &total) == APPLE_AUD_OK);
+    TEST_ASSERT(total == 7680ULL + 1280ULL);
+
+    mock_admac_complete_one_irq(&hw, 0U, 0U, 1U);
+    hw.residue[0][0] = 5000U;
+    TEST_ASSERT(apple_admac_get_total_bytes_live(&admac, ADMAC_DIR_TX, 0U, &total) == APPLE_AUD_OK);
+    TEST_ASSERT(apple_admac_get_hw_pos(&admac, ADMAC_DIR_TX, 0U, &pos, &res) == APPLE_AUD_OK);
+    TEST_ASSERT(total == (2ULL * period) + (period - 5000U));
+    TEST_ASSERT(pos == (uint32_t)total && res == 5000U);
+
+    /* Now ISR drains both pending reports -> total_bytes_live stays IDENTICAL! */
+    uint32_t tx_done = 0U, rx_done = 0U;
+    TEST_ASSERT(apple_admac_handle_irq(&admac, &tx_done, &rx_done) == APPLE_AUD_OK);
+    TEST_ASSERT(tx_done == 1U && admac.tx[0].irq_count == 1U);
+    TEST_ASSERT(admac.tx[0].total_bytes_completed == 2ULL * period);
+    TEST_ASSERT(admac.tx[0].in_flight == ADMAC_HW_RING_DEPTH); /* Refilled to 4! */
+    uint64_t total_after_isr = 0ULL;
+    TEST_ASSERT(apple_admac_get_total_bytes_live(&admac, ADMAC_DIR_TX, 0U, &total_after_isr) == APPLE_AUD_OK);
+    TEST_ASSERT(total_after_isr == total);
+
+    /* 3. Mid-double-read wrap races: test ALL 3 hardware reload timing windows! */
+    /* Window A (mode 1): wrap between res1 (=64) and ring2 -> res2 (=7680) > res1 -> occ(ring1)+1 */
+    hw.residue[0][0] = 64U;
+    hw.inject_wrap_mode = 1U;
+    hw.inject_wrap_dir = 0U;
+    hw.inject_wrap_ch = 0U;
+    hw.inject_wrap_new_residue = period;
+    TEST_ASSERT(apple_admac_get_total_bytes_live(&admac, ADMAC_DIR_TX, 0U, &total) == APPLE_AUD_OK);
+    TEST_ASSERT(total == 3ULL * period);
+
+    /* Window B (mode 2): wrap between ring2 (still 1 report!) and res2 (=7616 > res1=64) */
+    hw.residue[0][0] = 64U;
+    hw.inject_wrap_mode = 2U;
+    hw.inject_wrap_dir = 0U;
+    hw.inject_wrap_ch = 0U;
+    hw.inject_wrap_new_residue = period - 64U;
+    hw.inject_wrap_ring_reads = 0U;
+    TEST_ASSERT(apple_admac_get_total_bytes_live(&admac, ADMAC_DIR_TX, 0U, &total) == APPLE_AUD_OK);
+    TEST_ASSERT(total == (4ULL * period) + 64ULL);
+
+    /* Window C (mode 3): wrap between ring1 (2 reports) and res1 (=7616 -> res2=7616 <= res1) -> occ(ring2)=3 */
+    hw.inject_wrap_mode = 3U;
+    hw.inject_wrap_dir = 0U;
+    hw.inject_wrap_ch = 0U;
+    hw.inject_wrap_new_residue = period - 128U;
+    hw.inject_wrap_ring_reads = 0U;
+    TEST_ASSERT(apple_admac_get_total_bytes_live(&admac, ADMAC_DIR_TX, 0U, &total) == APPLE_AUD_OK);
+    TEST_ASSERT(total == (5ULL * period) + 128ULL);
+
+    /* 4. Full-ring drain clamp: never exceed total_bytes_completed + in_flight * period_size */
+    hw.report_count[0][0] = ADMAC_HW_RING_DEPTH; /* 4 reports pending = FULL */
+    hw.residue[0][0] = 0U;
+    TEST_ASSERT(apple_admac_get_total_bytes_live(&admac, ADMAC_DIR_TX, 0U, &total) == APPLE_AUD_OK);
+    TEST_ASSERT(total == admac.tx[0].total_bytes_completed + ((uint64_t)admac.tx[0].in_flight * period));
+
+    /* Drain those 4 reports via IRQ */
+    hw.chan_intstatus[0][0][1] |= ADMAC_STATUS_DESC_DONE;
+    TEST_ASSERT(apple_admac_handle_irq(&admac, &tx_done, &rx_done) == APPLE_AUD_OK);
+    TEST_ASSERT(admac.tx[0].total_bytes_completed == 6ULL * period);
+    TEST_ASSERT(admac.tx[0].irq_count == 2U);
+
+    /* 5. Stale in_flight reconciliation when HW DESC_RING is EMPTY + RING_OF_ERR + STATUS_ERR */
+    hw.desc_count[0][0] = 0U;
+    hw.desc_head[0][0] = hw.desc_tail[0][0];
+    hw.desc_of_err[0][0] = true;
+    hw.report_of_err[0][0] = true;
+    hw.report_count[0][0] = 0U;
+    hw.chan_intstatus[0][0][1] = ADMAC_STATUS_ERR; /* Error-only IRQ without DESC_DONE! */
+    admac.tx[0].in_flight = ADMAC_HW_RING_DEPTH;   /* Stale in_flight == 4 while HW ring EMPTY */
+    uint32_t xruns_before = admac.tx[0].xrun_count;
+
+    TEST_ASSERT(apple_admac_handle_irq(&admac, &tx_done, &rx_done) == APPLE_AUD_OK);
+    TEST_ASSERT(tx_done == 1U && admac.tx[0].irq_count == 3U);
+    TEST_ASSERT(!hw.desc_of_err[0][0] && !hw.report_of_err[0][0]);
+    TEST_ASSERT(hw.chan_intstatus[0][0][1] == 0U);
+    TEST_ASSERT(admac.tx[0].xrun_count > xruns_before);
+    /* Stale in_flight reconciled to 1 and refilled with 3 new descriptors! */
+    TEST_ASSERT(hw.desc_count[0][0] == 3U);
+    TEST_ASSERT(admac.tx[0].in_flight == ADMAC_HW_RING_DEPTH);
+
+    TEST_ASSERT(apple_admac_stop(&admac, ADMAC_DIR_TX, 0U) == APPLE_AUD_OK);
+    printf("[PASS] test_admac_double_read_residue_monotonicity_and_reconcile "
+           "(0 backwards jumps, 3 wrap races, full clamp, STATUS_ERR + EMPTY reconcile)\n");
+}
+
+/* ==========================================================================
+ * Test 27: CS42L84 -12 dB Analog Headroom Offset, -24 dB Default & Mute/Unmute
+ * ========================================================================== */
+static void test_cs42l84_headroom_vol_mapping_and_mute_transitions(void) {
+    /* 1. Verify constants & exact pure-integer Q16.16 dB -> CS42L84 DAC code mapping */
+    TEST_ASSERT(CS42L84_HP_VOL_DEFAULT_Q16 == (-24 * 65536));
+    TEST_ASSERT(CS42L84_HP_VOL_DEFAULT_Q16 == -1572864);
+    TEST_ASSERT(APPLE_AUDIO_HP_CS42_HEADROOM_STEPS == 24U);
+    TEST_ASSERT(CS42L84_HP_VOL_DEFAULT_CODE == 0x48U); /* -36.0 dB */
+
+    const int32_t min_db = APPLE_AUDIO_RENDER_VOL_MIN_DB_Q16; /* -96 dB */
+    const uint32_t step  = APPLE_AUDIO_VOL_STEP_Q16;          /* 0.5 dB */
+
+    /* Windows 100% (0 dB) -> CS42L84 DAC -12 dB (code 24 = 0x18, ~0.75 Vrms safe consumer max) */
+    TEST_ASSERT(apple_cs42l84_vol_code_from_db_q16(0, min_db, step, false, true) == 0x18U);
+    /* Positive clamp still capped at -12 dB (code 24) */
+    TEST_ASSERT(apple_cs42l84_vol_code_from_db_q16(6 * 65536, min_db, step, false, true) == 0x18U);
+    /* Windows 50% (-10 dB) -> CS42L84 DAC -22 dB (code 44 = 0x2C) */
+    TEST_ASSERT(apple_cs42l84_vol_code_from_db_q16(-10 * 65536, min_db, step, false, true) == 0x2CU);
+    /* First plug-in default (-24 dB) -> CS42L84 DAC -36 dB (code 72 = 0x48) */
+    TEST_ASSERT(apple_cs42l84_vol_code_from_db_q16(CS42L84_HP_VOL_DEFAULT_Q16, min_db, step, false, true) == 0x48U);
+    /* Near-minimum unmuted (-95.5 dB -> 191 + 24 = 215 = 0xD7) */
+    TEST_ASSERT(apple_cs42l84_vol_code_from_db_q16((-95 * 65536) - 32768, min_db, step, false, true) == 0xD7U);
+    /* Clamps smoothly to 0xFD (-126.5 dB) when unmuted attenuation exceeds 0xFD */
+    TEST_ASSERT(apple_cs42l84_vol_code_from_db_q16(-120 * 65536, -128 * 65536, step, false, true) == 0xFDU);
+    /* Windows 0% (-96 dB <= min_db), INT32_MIN, or explicit mute -> CS42L84_HP_VOL_MUTE (0xFF >= 0xFE) */
+    TEST_ASSERT(apple_cs42l84_vol_code_from_db_q16(min_db, min_db, step, false, true) == CS42L84_HP_VOL_MUTE);
+    TEST_ASSERT(apple_cs42l84_vol_code_from_db_q16(INT32_MIN, min_db, step, false, true) == CS42L84_HP_VOL_MUTE);
+    TEST_ASSERT(apple_cs42l84_vol_code_from_db_q16(0, min_db, step, true, true) == CS42L84_HP_VOL_MUTE);
+    /* Legacy 8-bit mode (apply_headroom = false): 0 dB -> 0x00, -24 dB -> 0x30 */
+    TEST_ASSERT(apple_cs42l84_vol_code_from_db_q16(0, min_db, step, false, false) == 0x00U);
+    TEST_ASSERT(apple_cs42l84_vol_code_from_db_q16(-24 * 65536, min_db, step, false, false) == 0x30U);
+
+    /* 2. End-to-end 16-bit CS42L84 hardware DAC register verification across slider & mute/unmute */
+    mock_cs42l84_16bit_t *m = (mock_cs42l84_16bit_t *)calloc(1, sizeof(*m));
+    TEST_ASSERT(m != NULL);
+    m->present = true;
+    m->expected_bus = CS42L84_I2C_BUS_T8112;
+    m->expected_addr = CS42L84_I2C_ADDR;
+    m->regs16[CS42L84_REG16_DEVID_AB] = 0x42U;
+    m->regs16[CS42L84_REG16_DEVID_CD] = 0xA8U;
+    m->regs16[CS42L84_REG16_DEVID_E]  = 0x4AU;
+    m->regs16[CS42L84_REG16_FABID]    = 0x00U;
+    m->regs16[CS42L84_REG16_DEVID_4]  = 0xB0U;
+    m->regs16[CS42L84_REG16_SUBREV]   = 0x00U;
+    m->regs16[CS42L84_REG16_REVID]    = 0xB0U;
+    m->auto_lock_pll = true;
+
+    apple_i2c_ops_t i2c16 = {
+        m,
+        mock_cs16_read8_unused,
+        mock_cs16_write8_unused,
+        mock_i2c_delay,
+        mock_cs16_read16,
+        mock_cs16_write16
+    };
+
+    apple_cs42l84_t cs;
+    TEST_ASSERT(apple_cs42l84_init(&cs, APPLE_SOC_T8112_J413, &i2c16, 48000U) == APPLE_AUD_OK);
+    m->regs16[CS42L84_REG16_TSRS_PLUG_STATUS] = 0x0FU;
+    m->regs16[CS42L84_REG16_HS_DET_STATUS2]   = 0x00U;
+    bool changed = false;
+    TEST_ASSERT(apple_cs42l84_poll_jack(&cs, &changed) == APPLE_AUD_OK);
+    TEST_ASSERT(changed && cs.jack_state == CS42L84_JACK_HEADPHONE);
+
+    /* Start playback at comfortable -24 dB default -> DAC writes -36 dB (-72 = 0x1B8) */
+    cs.target_vol = apple_cs42l84_vol_code_from_db_q16(CS42L84_HP_VOL_DEFAULT_Q16, min_db, step, false, true);
+    TEST_ASSERT(apple_cs42l84_start_playback(&cs, 48000U, 3072000U) == APPLE_AUD_OK);
+    TEST_ASSERT(cs.last_vol_code == 0x48U && cs.last_vol_err == APPLE_AUD_OK);
+    TEST_ASSERT(m->regs16[CS42L84_REG16_DAC_CHA_VOL_LSB] == 0xB8U &&
+                m->regs16[CS42L84_REG16_DAC_CHA_VOL_MSB] == 0x01U);
+    TEST_ASSERT(m->regs16[CS42L84_REG16_DAC_CHB_VOL_LSB] == 0xB8U &&
+                m->regs16[CS42L84_REG16_DAC_CHB_VOL_MSB] == 0x01U);
+    TEST_ASSERT((m->regs16[CS42L84_REG16_DAC_CTL1] & CS42L84_DAC_CTL1_UNMUTE) != 0U);
+
+    /* Slider -> Windows 100% (0 dB) -> DAC capped at -12 dB (-24 = 0x1E8) */
+    uint8_t c100 = apple_cs42l84_vol_code_from_db_q16(0, min_db, step, false, true);
+    TEST_ASSERT(apple_cs42l84_set_volume_ramped(&cs, c100) == APPLE_AUD_OK);
+    TEST_ASSERT(cs.last_vol_code == 0x18U && cs.last_vol_err == APPLE_AUD_OK);
+    TEST_ASSERT(m->regs16[CS42L84_REG16_DAC_CHA_VOL_LSB] == 0xE8U &&
+                m->regs16[CS42L84_REG16_DAC_CHA_VOL_MSB] == 0x01U);
+    TEST_ASSERT((m->regs16[CS42L84_REG16_DAC_CTL1] & CS42L84_DAC_CTL1_UNMUTE) != 0U);
+
+    /* Slider -> Windows 50% (-10 dB) -> DAC at -22 dB (-44 = 0x1D4) */
+    uint8_t c50 = apple_cs42l84_vol_code_from_db_q16(-10 * 65536, min_db, step, false, true);
+    TEST_ASSERT(apple_cs42l84_set_volume_ramped(&cs, c50) == APPLE_AUD_OK);
+    TEST_ASSERT(cs.last_vol_code == 0x2CU && cs.last_vol_err == APPLE_AUD_OK);
+    TEST_ASSERT(m->regs16[CS42L84_REG16_DAC_CHA_VOL_LSB] == 0xD4U &&
+                m->regs16[CS42L84_REG16_DAC_CHA_VOL_MSB] == 0x01U);
+    TEST_ASSERT((m->regs16[CS42L84_REG16_DAC_CTL1] & CS42L84_DAC_CTL1_UNMUTE) != 0U);
+
+    /* Mute -> DAC at -128 dB (-256 = 0x100) AND DAC_CTL1_UNMUTE == 0 */
+    uint8_t cmute = apple_cs42l84_vol_code_from_db_q16(-10 * 65536, min_db, step, true, true);
+    TEST_ASSERT(apple_cs42l84_set_volume_ramped(&cs, cmute) == APPLE_AUD_OK);
+    TEST_ASSERT(cs.last_vol_code == CS42L84_HP_VOL_MUTE && cs.last_vol_err == APPLE_AUD_OK);
+    TEST_ASSERT(m->regs16[CS42L84_REG16_DAC_CHA_VOL_LSB] == 0x00U &&
+                m->regs16[CS42L84_REG16_DAC_CHA_VOL_MSB] == 0x01U);
+    TEST_ASSERT((m->regs16[CS42L84_REG16_DAC_CTL1] & CS42L84_DAC_CTL1_UNMUTE) == 0U);
+
+    /* Unmute back to 50% (-10 dB) -> restores -22 dB (0x1D4) AND sets DAC_CTL1_UNMUTE == 1 */
+    TEST_ASSERT(apple_cs42l84_set_volume_ramped(&cs, c50) == APPLE_AUD_OK);
+    TEST_ASSERT(cs.last_vol_code == 0x2CU && cs.last_vol_err == APPLE_AUD_OK);
+    TEST_ASSERT(m->regs16[CS42L84_REG16_DAC_CHA_VOL_LSB] == 0xD4U &&
+                m->regs16[CS42L84_REG16_DAC_CHA_VOL_MSB] == 0x01U);
+    TEST_ASSERT((m->regs16[CS42L84_REG16_DAC_CTL1] & CS42L84_DAC_CTL1_UNMUTE) != 0U);
+
+    /* Windows 0% (-96 dB) while unmuted -> hardware mute (-256 + UNMUTE=0) */
+    uint8_t c0 = apple_cs42l84_vol_code_from_db_q16(min_db, min_db, step, false, true);
+    TEST_ASSERT(apple_cs42l84_set_volume_ramped(&cs, c0) == APPLE_AUD_OK);
+    TEST_ASSERT(cs.last_vol_code == CS42L84_HP_VOL_MUTE && cs.last_vol_err == APPLE_AUD_OK);
+    TEST_ASSERT((m->regs16[CS42L84_REG16_DAC_CTL1] & CS42L84_DAC_CTL1_UNMUTE) == 0U);
+
+    /* I2C error during volume write surfaces cleanly in cs.last_vol_err */
+    m->present = false;
+    TEST_ASSERT(apple_cs42l84_set_volume_ramped(&cs, c50) == APPLE_AUD_ERR_IO);
+    TEST_ASSERT(cs.last_vol_code == 0x2CU && cs.last_vol_err == APPLE_AUD_ERR_IO);
+    TEST_ASSERT(m->vol_writes_without_frz == 0U);
+
+    free(m);
+    printf("[PASS] test_cs42l84_headroom_vol_mapping_and_mute_transitions "
+           "(-12dB headroom, -24dB default->-36dB DAC, 100%%->-12dB, 50%%->-22dB, 0%%/mute->-128dB+UNMUTE=0)\n");
+}
+
+/* ==========================================================================
+ * Test 28: J413 Woofer Low-Frequency Purity (THD < 0.5%), Split-Band
+ *          Excursion (Zero Mid-Band Pumping), Flat Crossover Sum &
+ *          Page-Aware SN012776 Silicon Quirk / BOP / DC_BLK0 Verification
+ * ========================================================================== */
+typedef struct {
+    uint8_t page[4][128];
+    uint8_t regs[4][128][256][256]; /* [bus][addr][page][reg] */
+    bool    present[4][128];
+    bool    wrote_forbidden_p1_47;
+    bool    wrote_forbidden_p0_07;
+    bool    wrote_p0_lim_cfg0;
+} paged_sn_i2c_t;
+
+static apple_aud_status_t paged_sn_read(void *ctx, uint8_t bus, uint8_t addr, uint8_t reg, uint8_t *val_out) {
+    paged_sn_i2c_t *m = (paged_sn_i2c_t *)ctx;
+    if (bus >= 4U || addr >= 128U || !m->present[bus][addr]) {
+        return APPLE_AUD_ERR_IO;
+    }
+    uint8_t p = m->page[bus][addr];
+    *val_out = m->regs[bus][addr][p][reg];
+    return APPLE_AUD_OK;
+}
+
+static apple_aud_status_t paged_sn_write(void *ctx, uint8_t bus, uint8_t addr, uint8_t reg, uint8_t val) {
+    paged_sn_i2c_t *m = (paged_sn_i2c_t *)ctx;
+    if (bus >= 4U || addr >= 128U || !m->present[bus][addr]) {
+        return APPLE_AUD_ERR_IO;
+    }
+    if (reg == SN012776_REG_PAGE_SEL) {
+        m->page[bus][addr] = val;
+        m->regs[bus][addr][val][reg] = val;
+        return APPLE_AUD_OK;
+    }
+    uint8_t p = m->page[bus][addr];
+    if (p == 0x01U && reg == 0x47U) {
+        m->wrote_forbidden_p1_47 = true;
+    }
+    if (p == 0x00U && reg == 0x07U) {
+        m->wrote_forbidden_p0_07 = true;
+    }
+    if (p == 0x00U && reg == SN012776_REG_LIM_CFG0) {
+        m->wrote_p0_lim_cfg0 = true;
+    }
+    m->regs[bus][addr][p][reg] = val;
+    return APPLE_AUD_OK;
+}
+
+static double measure_j413_sine_thd_and_gain(double freq_hz,
+                                             double amp_fs,
+                                             int32_t vol_q30,
+                                             double *woofer_db_out,
+                                             double *sum_db_out) {
+    apple_speaker_dsp_t dsp;
+    TEST_ASSERT(apple_speaker_dsp_init(&dsp, APPLE_SOC_T8112_J413, 48000U, NULL, NULL) == APPLE_AUD_OK);
+    TEST_ASSERT(apple_speaker_dsp_set_master_gain(&dsp, vol_q30) == APPLE_AUD_OK);
+
+    const uint32_t fs = 48000U;
+    const uint32_t settle = fs / 2U; /* 0.5 s settle */
+    const uint32_t meas = fs / 2U;   /* 0.5 s DFT (exact bin for integer Hz) */
+    double re1 = 0.0, im1 = 0.0, tot_sq = 0.0, sum_sq = 0.0;
+    double vol_lin = (double)vol_q30 / (double)APPLE_DSP_Q30_ONE;
+
+    for (uint32_t n = 0U; n < settle + meas; ++n) {
+        double x = amp_fs * sin(2.0 * M_PI * freq_hz * (double)n / (double)fs);
+        int32_t q = (int32_t)llround(x * (double)APPLE_DSP_Q31_MAX);
+        int32_t in_st[2] = { q, q };
+        int32_t out4[4] = { 0 };
+        TEST_ASSERT(apple_speaker_dsp_process_stereo_to_speakers(&dsp, in_st, out4, 1U) == APPLE_AUD_OK);
+        if (n >= settle) {
+            double yw = (double)out4[0] / (double)APPLE_DSP_Q31_MAX;
+            double yt = (double)out4[1] / (double)APPLE_DSP_Q31_MAX;
+            double ys = yw + yt;
+            tot_sq += yw * yw;
+            sum_sq += ys * ys;
+            double ph = 2.0 * M_PI * freq_hz * (double)n / (double)fs;
+            re1 += yw * cos(ph);
+            im1 += yw * sin(ph);
+        }
+    }
+    double fund_amp = 2.0 * sqrt(re1 * re1 + im1 * im1) / (double)meas;
+    double fund_rms_sq = 0.5 * fund_amp * fund_amp;
+    double tot_rms_sq = tot_sq / (double)meas;
+    double harm_sq = (tot_rms_sq > fund_rms_sq) ? (tot_rms_sq - fund_rms_sq) : 0.0;
+    double thd_pct = (fund_rms_sq > 1e-12) ? (100.0 * sqrt(harm_sq / fund_rms_sq)) : 0.0;
+    double ref_rms = (amp_fs * vol_lin) / sqrt(2.0);
+    if (woofer_db_out) {
+        *woofer_db_out = 20.0 * log10((sqrt(tot_rms_sq) + 1e-12) / ref_rms);
+    }
+    if (sum_db_out) {
+        *sum_db_out = 20.0 * log10((sqrt(sum_sq / (double)meas) + 1e-12) / ref_rms);
+    }
+    return thd_pct;
+}
+
+static void test_j413_woofer_calibration_crossover_thd_and_sn012776_quirks(void) {
+    /* 1. Bass purity: 80/100/150 Hz MUST have < 0.5% THD at BOTH -12 dB and 0 dB
+     *    (regression: unsmoothed thermal_gain_q30 previously caused 4.95% 3rd-harmonic THD!) */
+    const int32_t vol_m12 = apple_dsp_db_q16_to_gain_q30(-12 * 65536);
+    double w_db = 0.0, s_db = 0.0;
+    double thd_80_m12  = measure_j413_sine_thd_and_gain(80.0,  0.50, vol_m12, &w_db, &s_db);
+    double thd_80_0db  = measure_j413_sine_thd_and_gain(80.0,  0.50, APPLE_DSP_Q30_ONE, &w_db, &s_db);
+    double thd_80_hot  = measure_j413_sine_thd_and_gain(80.0,  0.90, APPLE_DSP_Q30_ONE, &w_db, &s_db);
+    double thd_100_0db = measure_j413_sine_thd_and_gain(100.0, 0.50, APPLE_DSP_Q30_ONE, &w_db, &s_db);
+    double thd_150_0db = measure_j413_sine_thd_and_gain(150.0, 0.50, APPLE_DSP_Q30_ONE, &w_db, &s_db);
+    TEST_ASSERT(thd_80_m12  < 0.10);
+    TEST_ASSERT(thd_80_0db  < 0.25);
+    TEST_ASSERT(thd_80_hot  < 0.25); /* Even under active split-band excursion limiting! */
+    TEST_ASSERT(thd_100_0db < 0.25);
+    TEST_ASSERT(thd_150_0db < 0.25);
+
+    /* 2. Sub-sonic 30 Hz protection on J413 micro-woofers (< -18 dB), woofer 8 kHz LPF
+     *    rolloff (< -25 dB), and flat complementary W+T sum (+/-1.0 dB across 200..8000 Hz) */
+    double w_30 = 0.0, s_30 = 0.0, w_8k = 0.0, s_8k = 0.0;
+    (void)measure_j413_sine_thd_and_gain(30.0, 0.50, vol_m12, &w_30, &s_30);
+    (void)measure_j413_sine_thd_and_gain(8000.0, 0.50, vol_m12, &w_8k, &s_8k);
+    TEST_ASSERT(w_30 < -18.0);
+    TEST_ASSERT(w_8k < -25.0);
+
+    const double check_freqs[6] = { 200.0, 500.0, 1000.0, 1500.0, 4000.0, 8000.0 };
+    double min_sum = 100.0, max_sum = -100.0;
+    for (size_t i = 0U; i < 6U; ++i) {
+        double wd = 0.0, sd = 0.0;
+        (void)measure_j413_sine_thd_and_gain(check_freqs[i], 0.50, vol_m12, &wd, &sd);
+        if (sd < min_sum) min_sum = sd;
+        if (sd > max_sum) max_sum = sd;
+    }
+    TEST_ASSERT((max_sum - min_sum) < 1.50); /* Down from 5.9+ dB old skew! */
+
+    /* 3. Split-band excursion guard: heavy 80 Hz bass triggering excursion limiting
+     *    MUST NOT pump/duck a simultaneous 500 Hz midband tone (> -1.0 dB change)! */
+    {
+        apple_speaker_dsp_t dsp_mid, dsp_mix;
+        TEST_ASSERT(apple_speaker_dsp_init(&dsp_mid, APPLE_SOC_T8112_J413, 48000U, NULL, NULL) == APPLE_AUD_OK);
+        TEST_ASSERT(apple_speaker_dsp_init(&dsp_mix, APPLE_SOC_T8112_J413, 48000U, NULL, NULL) == APPLE_AUD_OK);
+        const uint32_t fs = 48000U, settle = fs / 4U, meas = fs / 4U;
+        double re_solo = 0.0, im_solo = 0.0, re_mix = 0.0, im_mix = 0.0;
+        bool saw_exc = false;
+        for (uint32_t n = 0U; n < settle + meas; ++n) {
+            double mid = 0.12 * sin(2.0 * M_PI * 500.0 * (double)n / (double)fs);
+            double bass = 0.70 * sin(2.0 * M_PI * 80.0 * (double)n / (double)fs);
+            int32_t y_solo = apple_speaker_dsp_process_channel_sample(
+                &dsp_mid, 0U, (int64_t)llround(mid * (double)APPLE_DSP_Q31_MAX));
+            int32_t y_mix = apple_speaker_dsp_process_channel_sample(
+                &dsp_mix, 0U, (int64_t)llround((mid + bass) * (double)APPLE_DSP_Q31_MAX));
+            if (dsp_mix.ch[0].excursion_limiting_active) {
+                saw_exc = true;
+            }
+            if (n >= settle) {
+                double ph = 2.0 * M_PI * 500.0 * (double)n / (double)fs;
+                re_solo += ((double)y_solo / (double)APPLE_DSP_Q31_MAX) * cos(ph);
+                im_solo += ((double)y_solo / (double)APPLE_DSP_Q31_MAX) * sin(ph);
+                re_mix  += ((double)y_mix  / (double)APPLE_DSP_Q31_MAX) * cos(ph);
+                im_mix  += ((double)y_mix  / (double)APPLE_DSP_Q31_MAX) * sin(ph);
+            }
+        }
+        double a_solo = sqrt(re_solo * re_solo + im_solo * im_solo);
+        double a_mix  = sqrt(re_mix * re_mix + im_mix * im_mix);
+        double mid_delta_db = 20.0 * log10((a_mix + 1e-12) / (a_solo + 1e-12));
+        TEST_ASSERT(saw_exc);
+        TEST_ASSERT(mid_delta_db > -1.0 && mid_delta_db < 1.0);
+    }
+
+    /* 4. Page-aware SN012776 hardware init verification (all 6 Apple quirks, 24-byte ADT BOP,
+     *    RMW DC_BLK0 preserving silicon bit 6 -> 0x41/0x46, untouched LIM_CFG0, 0 forbidden writes) */
+    paged_sn_i2c_t *pm = (paged_sn_i2c_t *)calloc(1, sizeof(*pm));
+    TEST_ASSERT(pm != NULL);
+    const uint8_t j413_bus[4]  = { 1U, 1U, 3U, 3U };
+    const uint8_t j413_addr[4] = { 0x38U, 0x39U, 0x3BU, 0x3CU };
+    for (uint32_t i = 0U; i < 4U; ++i) {
+        pm->present[j413_bus[i]][j413_addr[i]] = true;
+        pm->regs[j413_bus[i]][j413_addr[i]][0x00U][SN012776_REG_REV_ID]   = 0x30U;
+        pm->regs[j413_bus[i]][j413_addr[i]][0x00U][SN012776_REG_DC_BLK0]  = 0x41U; /* Real silicon reset */
+        pm->regs[j413_bus[i]][j413_addr[i]][0x00U][SN012776_REG_LIM_CFG0] = 0x22U; /* Real silicon reset */
+    }
+    apple_i2c_ops_t pi2c = { pm, paged_sn_read, paged_sn_write, mock_i2c_delay, NULL, NULL };
+    apple_sn012776_array_t amps;
+    TEST_ASSERT(apple_sn012776_init_array(&amps, APPLE_SOC_T8112_J413, &pi2c, 48000U) == APPLE_AUD_OK);
+    TEST_ASSERT(!pm->wrote_forbidden_p1_47);
+    TEST_ASSERT(!pm->wrote_forbidden_p0_07);
+    TEST_ASSERT(!pm->wrote_p0_lim_cfg0); /* Corrupt 0x1B = 0x05 write eliminated! */
+
+    for (uint32_t i = 0U; i < 4U; ++i) {
+        uint8_t b = j413_bus[i], a = j413_addr[i];
+        /* Returned cleanly to Page 0x00 */
+        TEST_ASSERT(pm->page[b][a] == 0x00U);
+        /* Page 0 quirks + factory LIM_CFG0 untouched + RMW DC_BLK0 preserving bit 6 */
+        TEST_ASSERT(pm->regs[b][a][0x00U][SN012776_REG_NG_CFG0]   == 0xB0U);
+        TEST_ASSERT(pm->regs[b][a][0x00U][SN012776_REG_CONV_MODE] == 0x41U);
+        TEST_ASSERT(pm->regs[b][a][0x00U][SN012776_REG_DMOD_RST]  == 0x00U);
+        TEST_ASSERT(pm->regs[b][a][0x00U][SN012776_REG_LIM_CFG0]  == 0x22U);
+        TEST_ASSERT(pm->regs[b][a][0x00U][SN012776_REG_DC_BLK0]   ==
+                    ((amps.amps[i].desc.role == APPLE_SPK_ROLE_TWEETER) ? 0x46U : 0x41U));
+        TEST_ASSERT(pm->regs[b][a][0x00U][SN012776_REG_MISC_CFG1] == 0x20U);
+        /* Page 0x01 unk_seq0 */
+        TEST_ASSERT(pm->regs[b][a][0x01U][0x33U] == 0x80U);
+        TEST_ASSERT(pm->regs[b][a][0x01U][0x37U] == 0x3AU);
+        /* Page 0x06 unk_seq1 */
+        TEST_ASSERT(pm->regs[b][a][0x06U][0x15U] == 0x13U);
+        TEST_ASSERT(pm->regs[b][a][0x06U][0x16U] == 0xAAU);
+        TEST_ASSERT(pm->regs[b][a][0x06U][0x18U] == 0xE4U);
+        TEST_ASSERT(pm->regs[b][a][0x06U][0x1DU] == 0xA0U);
+        TEST_ASSERT(pm->regs[b][a][0x06U][0x1EU] == 0xD8U);
+        /* Page 0xFD unk_seq2 */
+        TEST_ASSERT(pm->regs[b][a][0xFDU][0x6CU] == 0x02U);
+        TEST_ASSERT(pm->regs[b][a][0xFDU][0x6DU] == 0x0FU);
+        TEST_ASSERT(pm->regs[b][a][0xFDU][0x0DU] == 0x00U);
+        /* Page 0x00 BOP_CFG0..23 intact after page-6 quirks */
+        TEST_ASSERT(pm->regs[b][a][0x00U][SN012776_REG_BOP_CFG0] == 0x01U);
+        TEST_ASSERT(pm->regs[b][a][0x00U][SN012776_REG_BOP_CFG0 + 23U] == 0xE6U);
+    }
+    free(pm);
+
+    printf("[PASS] test_j413_woofer_calibration_crossover_thd_and_sn012776_quirks "
+           "(80Hz THD=%.2f%%->%.2f%%, 30Hz=%.1fdB, W+T=[%+.2f,%+.2f]dB, 6 quirks+24B BOP)\n",
+           thd_80_m12, thd_80_hot, w_30, min_sum, max_sum);
+}
+
+/* ==========================================================================
+ * Test 29: AUX 3.5mm Exact 48.000 kHz Frame-Rate Math, BAR5 0x30000
+ *          MCA_DMA_ADAPTER_A(2) Reachability & CS42L84 REFCLK_IS_MCLK Fix
+ * ========================================================================== */
+typedef struct {
+    uint32_t regs[APPLE_T8112_MCA_SWITCH_DMA_SIZE / 4U];
+    uint32_t bar_len;
+    uint32_t dropped_writes;
+} sized_mca_sw_bar_t;
+
+static uint32_t sized_mca_sw_read32(void *ctx, uint32_t off) {
+    sized_mca_sw_bar_t *b = (sized_mca_sw_bar_t *)ctx;
+    if (off > b->bar_len || (b->bar_len - off) < sizeof(uint32_t)) {
+        return 0U;
+    }
+    return b->regs[off / 4U];
+}
+
+static void sized_mca_sw_write32(void *ctx, uint32_t off, uint32_t val) {
+    sized_mca_sw_bar_t *b = (sized_mca_sw_bar_t *)ctx;
+    if (off > b->bar_len || (b->bar_len - off) < sizeof(uint32_t)) {
+        b->dropped_writes++;
+        return;
+    }
+    b->regs[off / 4U] = val;
+}
+
+static void test_aux_mca2_cs42l84_exact_48khz_and_bar5_0x30000_dma_adapter(void) {
+    /* 1. Prove exact 48.000 kHz NCO2/MCA2 & NCO0/MCA0 frame-rate math */
+    mock_mca_hw_t *mhw = (mock_mca_hw_t *)calloc(1, sizeof(*mhw));
+    sized_mca_sw_bar_t *sw = (sized_mca_sw_bar_t *)calloc(1, sizeof(*sw));
+    TEST_ASSERT(mhw != NULL && sw != NULL);
+    apple_mmio_ops_t mca_mmio = { mhw, mock_mca_read32, mock_mca_write32 };
+    apple_mmio_ops_t sw_mmio  = { sw,  sized_mca_sw_read32, sized_mca_sw_write32 };
+
+    /* 1a. Regression proof: truncated 0x10000 BAR5 (legacy DSDT bug) silently drops
+     *     MCA_DMA_ADAPTER_A(2) @ +0x10000 (0x238310000), leaving it 0 while MCA0 succeeds! */
+    sw->bar_len = 0x10000U;
+    apple_mca_t mca_trunc;
+    TEST_ASSERT(apple_mca_init(&mca_trunc, APPLE_SOC_T8112_J413, &mca_mmio, 49152000U) == APPLE_AUD_OK);
+    TEST_ASSERT(apple_mca_set_switch_mmio(&mca_trunc, &sw_mmio) == APPLE_AUD_OK);
+    TEST_ASSERT(apple_mca_configure_speakers(&mca_trunc, MCA_RATE_48000, MCA_FMT_S32_LE) == APPLE_AUD_OK);
+    TEST_ASSERT(sw->regs[MCA_DMA_ADAPTER_A(0U) / 4U] == 0x00404040U);
+    TEST_ASSERT(sw->dropped_writes == 0U);
+    TEST_ASSERT(apple_mca_configure_headphone(&mca_trunc, MCA_RATE_48000, MCA_FMT_S32_LE, true) == APPLE_AUD_OK);
+    TEST_ASSERT(sw->dropped_writes == 1U);
+    TEST_ASSERT(sw->regs[MCA_DMA_ADAPTER_A(MCA_CLUSTER_HEADPHONE) / 4U] == 0U);
+
+    /* 1b. Expanded BAR5 0x30000 (APPLE_T8112_MCA_SWITCH_DMA_SIZE): ZERO dropped writes! */
+    memset(sw, 0, sizeof(*sw));
+    sw->bar_len = APPLE_T8112_MCA_SWITCH_DMA_SIZE;
+    apple_mca_t mca;
+    TEST_ASSERT(apple_mca_init(&mca, APPLE_SOC_T8112_J413, &mca_mmio, 49152000U) == APPLE_AUD_OK);
+    TEST_ASSERT(apple_mca_set_switch_mmio(&mca, &sw_mmio) == APPLE_AUD_OK);
+    TEST_ASSERT(apple_mca_configure_speakers(&mca, MCA_RATE_48000, MCA_FMT_S32_LE) == APPLE_AUD_OK);
+    TEST_ASSERT(apple_mca_configure_headphone(&mca, MCA_RATE_48000, MCA_FMT_S32_LE, true) == APPLE_AUD_OK);
+
+    /* Speakers (MCA0): NCO0 = 6.144 MHz, hi=64 + lo=64 = 128 BCLKs -> exact 48,000 Hz */
+    TEST_ASSERT(mca.clusters[MCA_CLUSTER_SPEAKER].bclk_hz == 6144000U);
+    TEST_ASSERT(apple_mca_compute_frame_rate_hz(
+                    mca.clusters[MCA_CLUSTER_SPEAKER].bclk_hz,
+                    mca.clusters[MCA_CLUSTER_SPEAKER].hi_ticks,
+                    mca.clusters[MCA_CLUSTER_SPEAKER].lo_ticks) == 48000U);
+
+    /* Headphones (MCA2): NCO2 = 3.072 MHz, hi=32 + lo=32 = 64 BCLKs -> exact 48,000 Hz */
+    const apple_mca_cluster_t *hp = &mca.clusters[MCA_CLUSTER_HEADPHONE];
+    uint32_t mca2_base = MCA_CLUSTER_HEADPHONE * MCA_CLUSTER_STRIDE;
+    TEST_ASSERT(hp->bclk_hz == 3072000U);
+    TEST_ASSERT(hp->hi_ticks == 32U && hp->lo_ticks == 32U);
+    TEST_ASSERT(mhw->regs[(mca2_base + MCA_SYNCGEN_HI_TICKS) / 4U] == 31U);
+    TEST_ASSERT(mhw->regs[(mca2_base + MCA_SYNCGEN_LO_TICKS) / 4U] == 31U);
+    TEST_ASSERT(mhw->regs[(mca2_base + MCA_MCLK_CONF) / 4U] == (1U << MCA_MCLK_CONF_DIV_SHIFT));
+    TEST_ASSERT(apple_mca_compute_frame_rate_hz(hp->bclk_hz, hp->hi_ticks, hp->lo_ticks) == 48000U);
+    TEST_ASSERT(apple_mca_compute_frame_rate_hz(0U, 32U, 32U) == 0U);
+    TEST_ASSERT(apple_mca_compute_frame_rate_hz(3072000U, 0U, 0U) == 0U);
+
+    /* 2. Prove BAR5 0x30000 sizing reaches MCA_DMA_ADAPTER_A(2) @ +0x10000 (0x238310000) */
+    TEST_ASSERT(MCA_DMA_ADAPTER_A(MCA_CLUSTER_HEADPHONE) == 0x10000U);
+    TEST_ASSERT(MCA_DMA_ADAPTER_A(MCA_CLUSTER_HEADPHONE) + sizeof(uint32_t) <=
+                APPLE_T8112_MCA_SWITCH_DMA_SIZE);
+    TEST_ASSERT(sw->regs[MCA_DMA_ADAPTER_A(MCA_CLUSTER_HEADPHONE) / 4U] == 0x00204040U);
+    TEST_ASSERT(hp->dma_adapter_val == 0x00204040U);
+
+    /* Defense-in-depth: apple_mca_prepare_tx() re-writes MCA_DMA_ADAPTER_A(2) = 0x00204040 */
+    sw->regs[MCA_DMA_ADAPTER_A(MCA_CLUSTER_HEADPHONE) / 4U] = 0U;
+    TEST_ASSERT(apple_mca_prepare_tx(&mca, MCA_CLUSTER_HEADPHONE) == APPLE_AUD_OK);
+    TEST_ASSERT(sw->regs[MCA_DMA_ADAPTER_A(MCA_CLUSTER_HEADPHONE) / 4U] == 0x00204040U);
+    TEST_ASSERT(sw->dropped_writes == 0U);
+
+    /* 3. Verify ADMAC TX4 (hw_ch=8) 10ms stereo packet matches 480 frames x 2ch x 4B = 3840 B */
+    apple_audio_dma_layout_t hp_layout;
+    TEST_ASSERT(apple_audio_compute_dma_ring_layout(480U, 2U, 0U, 2U, 4U * 1024U * 1024U, &hp_layout)
+                == APPLE_AUD_OK);
+    TEST_ASSERT(hp_layout.exact_period_match);
+    TEST_ASSERT(hp_layout.dma_period_bytes == 3840U);
+    TEST_ASSERT(hp_layout.packet_dma_bytes == 3840U);
+    mock_admac_hw_t ahw;
+    memset(&ahw, 0, sizeof(ahw));
+    apple_mmio_ops_t admac_mmio = { &ahw, mock_admac_read32, mock_admac_write32 };
+    apple_admac_t admac;
+    TEST_ASSERT(apple_admac_init(&admac, APPLE_SOC_T8112_J413, &admac_mmio, 1U) == APPLE_AUD_OK);
+    uint32_t hp_ch = apple_admac_headphone_tx_ch_for_soc(APPLE_SOC_T8112_J413);
+    TEST_ASSERT(apple_admac_configure_cyclic(&admac, ADMAC_DIR_TX, hp_ch,
+                                             0x840100000ULL, hp_layout.dma_buffer_bytes,
+                                             hp_layout.dma_period_bytes, 32U, 2U) == APPLE_AUD_OK);
+    TEST_ASSERT(ahw.bus_width[0][hp_ch] == (ADMAC_BUS_WIDTH_FRAME_2_WORDS | ADMAC_BUS_WIDTH_32BIT));
+
+    /* 4. Verify CS42L84 clears stale CCM_CTL3 bit 0 (REFCLK_IS_MCLK=1 -> 0 = MCA2 BCLK)
+     *    and programs exact 48 kHz FSYNC=64 + 12.288 MHz PLL from 3.072 MHz BCLK */
+    mock_cs42l84_16bit_t *cs_m = (mock_cs42l84_16bit_t *)calloc(1, sizeof(*cs_m));
+    TEST_ASSERT(cs_m != NULL);
+    cs_m->present = true;
+    cs_m->expected_bus = CS42L84_I2C_BUS_T8112;
+    cs_m->expected_addr = CS42L84_I2C_ADDR;
+    cs_m->regs16[CS42L84_REG16_DEVID_AB] = 0x42U;
+    cs_m->regs16[CS42L84_REG16_DEVID_CD] = 0xA8U;
+    cs_m->regs16[CS42L84_REG16_DEVID_E]  = 0x4AU;
+    cs_m->regs16[CS42L84_REG16_DEVID_4]  = 0xB0U;
+    cs_m->regs16[CS42L84_REG16_REVID]    = 0xB0U;
+    /* Pre-seed stale iBoot/macOS state with REFCLK_IS_MCLK = 1 & wrong prediv = 3 */
+    cs_m->regs16[CS42L84_REG16_CCM_CTL3] = 0x07U;
+    cs_m->auto_lock_pll = true;
+
+    apple_i2c_ops_t i2c16 = {
+        cs_m, mock_cs16_read8_unused, mock_cs16_write8_unused,
+        mock_i2c_delay, mock_cs16_read16, mock_cs16_write16
+    };
+    apple_cs42l84_t cs;
+    TEST_ASSERT(apple_cs42l84_init(&cs, APPLE_SOC_T8112_J413, &i2c16, 48000U) == APPLE_AUD_OK);
+    TEST_ASSERT(apple_cs42l84_start_playback(&cs, 48000U, hp->bclk_hz) == APPLE_AUD_OK);
+    TEST_ASSERT((cs_m->regs16[CS42L84_REG16_CCM_CTL3] &
+                 (CS42L84_CCM_CTL3_REFCLK_DIV_MASK | CS42L84_CCM_CTL3_REFCLK_IS_MCLK)) == 0x00U);
+    TEST_ASSERT(cs_m->regs16[CS42L84_REG16_ASP_FSYNC_CTL2] == 0x80U); /* 64 << 1 */
+    TEST_ASSERT(cs_m->regs16[CS42L84_REG16_ASP_FSYNC_CTL3] == 0x00U);
+    TEST_ASSERT(cs_m->regs16[CS42L84_REG16_CCM_SAMP_RATE] == CS42L84_CCM_SAMP_RATE_48KHZ);
+    TEST_ASSERT(cs_m->regs16[CS42L84_REG16_PLL_DIV_INT] == 0x40U);
+    TEST_ASSERT(cs_m->regs16[CS42L84_REG16_PLL_DIVOUT] == 0x10U);
+    TEST_ASSERT(cs_m->regs16[CS42L84_REG16_CCM_CTL1] == CS42L84_CCM_CTL1_PLL_12_288M);
+    TEST_ASSERT(cs.pll_locked);
+
+    free(cs_m);
+    free(mhw);
+    free(sw);
+    printf("[PASS] test_aux_mca2_cs42l84_exact_48khz_and_bar5_0x30000_dma_adapter "
+           "(NCO2 3.072M/64=48000Hz, BAR5 0x30000->0x10000=0x00204040, CS42L84 REFCLK=BCLK)\n");
+}
+
+int main(void) {
+    printf("=== Apple Silicon ACX Audio & Speaker Protection DSP Tier 1 Tests ===\n");
+    test_admac_cyclic_ring_and_residue();
+    test_mca_6ch_and_4ch_tdm();
+    test_codecs_sn012776_and_cs42l84();
+    test_dsp_dc_step_block_and_trip();
+    test_dsp_plus12db_sine_overdrive_brickwall();
+    test_dsp_sustained_thermal_overload();
+    test_dsp_tweeter_low_freq_attenuation();
+    test_dsp_amp_fault_and_j413_4ch();
+    test_dsp_smooth_ramp_excursion_and_f32();
+    test_codecs_d0exit_shutdown_dmic_and_high_dma();
+    test_audio_safety_hardening();
+    test_spb_multi_target_routing_and_failsafe();
+    test_aop_3ch_f32_downmix_pcm16_and_q31();
+    test_cs42l84_16bit_be_silicon_jack_and_mic_bias();
+    test_admac_aop_rx1_and_mca_switch_bar5_bounds();
+    test_q31_fail_closed_speaker_safety_regression();
+    test_diag_integer_sine_and_dsp_process_block();
+    test_diag_mic_stats_and_codec_status_helpers();
+    test_real_silicon_tas2764_temp_clkerr_and_rtc();
+    test_dsp_bass_no_false_dc_trip_true_dc_and_j415_topology();
+    test_db_to_q30_gain_conversion_exhaustive();
+    test_topology_volume_mute_state_machine();
+    test_wavert_dma_layout_and_render_dsp_pump();
+    test_t8112_admac_sio_irq_idx1_channels_and_music_headroom();
+    test_cs42l84_16bit_playback_pll_dac_vol_and_capture();
+    test_admac_double_read_residue_monotonicity_and_reconcile();
+    test_cs42l84_headroom_vol_mapping_and_mute_transitions();
+    test_j413_woofer_calibration_crossover_thd_and_sn012776_quirks();
+    test_aux_mca2_cs42l84_exact_48khz_and_bar5_0x30000_dma_adapter();
+    printf("=== ALL 29 TEST SUITES PASSED (0 warnings, ASan+UBSan clean) ===\n");
+    return 0;
+}

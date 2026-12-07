@@ -1,0 +1,47 @@
+## @file
+#  ArmVirtMemInfoLib for AsiWinPkg: maps System RAM (from FDT), Firmware Volume,
+#  and optional QEMU bench PL011 UART page. Dynamic MMIO (GIC, ANS2, PCIe) is
+#  mapped on demand in DXE with explicit Device-nGnRnE / Device-nGnRE attributes.
+#
+#  SPDX-License-Identifier: BSD-2-Clause-Patent
+##
+
+[Defines]
+  INF_VERSION                    = 0x0001001A
+  BASE_NAME                      = AsiWinMemInfoLib
+  FILE_GUID                      = 3b8e4c19-2d7a-4f05-91c3-a7e60d52b481
+  MODULE_TYPE                    = BASE
+  VERSION_STRING                 = 1.0
+  LIBRARY_CLASS                  = ArmVirtMemInfoLib
+  CONSTRUCTOR                    = AsiWinMemInfoLibConstructor
+
+[Sources]
+  AsiWinMemInfoLib.c
+
+[Packages]
+  ArmPkg/ArmPkg.dec
+  ArmVirtPkg/ArmVirtPkg.dec
+  EmbeddedPkg/EmbeddedPkg.dec
+  MdeModulePkg/MdeModulePkg.dec
+  MdePkg/MdePkg.dec
+  AsiWinPkg/AsiWinPkg.dec
+
+[LibraryClasses]
+  ArmLib
+  BaseMemoryLib
+  DebugLib
+  HobLib
+  MemoryAllocationLib
+
+[Guids]
+  gArmVirtSystemMemorySizeGuid
+
+[Pcd]
+  gArmTokenSpaceGuid.PcdFvBaseAddress
+  gArmTokenSpaceGuid.PcdSystemMemoryBase
+  gArmTokenSpaceGuid.PcdSystemMemorySize
+
+[FixedPcd]
+  gArmTokenSpaceGuid.PcdFvSize
+  gAsiWinTokenSpaceGuid.PcdAsiWinBenchUartBase
+  gAsiWinTokenSpaceGuid.PcdAsiWinSocTarget

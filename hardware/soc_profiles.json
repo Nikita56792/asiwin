@@ -1,0 +1,726 @@
+{
+  "schema_version": 1,
+  "description": "Structured Apple Silicon SoC reference profiles for native Windows 11 ARM64 bring-up",
+  "sources": [
+    "Live Mac16,5 (J616c / T6041) IODeviceTree dump parsed by hardware/parse_iodt.py",
+    "Live Mac14,2 (J413 / T8112) binary ADT dump parsed by hardware/parse_adt.py",
+    "m1n1 (asahi-m1n1/src: soc.h, midr.h, chickens.c, smp.c, aic.c, dart.c, sart.c, nvme.c, pcie.c, kboot_gpu.c, cpufreq.c)",
+    "paulsmir-m1n1-windows (src/hv_vgic.c, src/hv_psci.c)",
+    "SiliconCamp-main (docs/t604x.md, docs/hardware-values.md, docs/pcie.md, docs/ans2.md, patches/)",
+    "WatariBoot-main (el2/include/wel2_aic.h, wel2_v2m.h, el2/tests/fx_j293.h, tools/acpigen/src/t8103_model.c)",
+    "windows-on-m1-main (config/j313-guest-layout.json, config/j313-ans.json)"
+  ],
+  "socs": {
+    "t6041": {
+      "soc": "T6041",
+      "marketing_name": "Apple M4 Max",
+      "codename": "Brava",
+      "family": "T604X",
+      "soc_generation": "H16",
+      "chip_id": "0x6041",
+      "ref_clock_hz": 24000000,
+      "machines": [
+        { "model": "Mac16,5", "product": "J616cAP", "name": "MacBook Pro (16-inch, M4 Max, 2024)" },
+        { "model": "Mac16,6", "product": "J614cAP", "name": "MacBook Pro (14-inch, M4 Max, 2024)" },
+        { "model": "Mac16,9", "product": "J575cAP", "name": "Mac Studio (M4 Max, 2025)" }
+      ],
+      "pa_bits": 42,
+      "dram_base": "0x10000000000",
+      "vgic": {
+        "window_type": "42-bit",
+        "gicd_base": "0x5000000000",
+        "gicr_base": "0x5100000000",
+        "gicr_stride": "0x20000",
+        "gits_base": "0x5200000000"
+      },
+      "cpus": {
+        "max_cores": 16,
+        "shipping_skus": ["16-core (4E+6P+6P)", "14-core (4E+10P)"],
+        "clusters": 3,
+        "e_core_count": 4,
+        "p_core_count": 12,
+        "cluster_layout": [
+          {
+            "cluster_id": 0,
+            "type": "E",
+            "cores": 4,
+            "mpidrs": ["0x0", "0x1", "0x2", "0x3"],
+            "midr_part": "0x58",
+            "dts_compatible": "apple,brava-e",
+            "l2_cache_bytes": 4194304
+          },
+          {
+            "cluster_id": 1,
+            "type": "P",
+            "cores": 6,
+            "mpidrs": ["0x10100", "0x10101", "0x10102", "0x10103", "0x10104", "0x10105"],
+            "midr_part": "0x59",
+            "dts_compatible": "apple,brava-p",
+            "l2_cache_bytes": 16777216
+          },
+          {
+            "cluster_id": 2,
+            "type": "P",
+            "cores": 6,
+            "mpidrs": ["0x10200", "0x10201", "0x10202", "0x10203", "0x10204", "0x10205"],
+            "midr_part": "0x59",
+            "dts_compatible": "apple,brava-p",
+            "l2_cache_bytes": 16777216
+          }
+        ],
+        "features": { "fast_ipi": true, "actlr_el2": true }
+      },
+      "aic": {
+        "version": 3,
+        "compatible": "aic,3",
+        "dts_compatible": "apple,t6041-aic3",
+        "base": "0x502400000",
+        "size": "0x1cc000",
+        "event_base": "0x502440000",
+        "extint_base_offset": "0x10000",
+        "extintrcfg_stride": "0x4a00"
+      },
+      "uart0": {
+        "compatible": "apple,s5l-uart",
+        "base": "0x429200000",
+        "size": "0x4000",
+        "irq": 1559
+      },
+      "pmgr": {
+        "base": "0x502280000",
+        "pmgr1_base": "0x502800000",
+        "cpu_start_offset": "0x88000",
+        "cpu_start_base": "0x502888000"
+      },
+      "watchdog": {
+        "base": "0x50836c000",
+        "size": "0x4000",
+        "irq": 827
+      },
+      "storage": {
+        "nvme_layout": "NVME_T8132",
+        "nvme_secure_bar": true,
+        "ans_asc_base": "0x409600000",
+        "ans_mailbox_base": "0x409608000",
+        "ans_nvmmu_base": "0x40dcc0000",
+        "ans_nvme_base": "0x44dcc0000",
+        "ans_nvme_irq": 2583,
+        "sart_version": 3,
+        "sart_base": "0x40dc50000"
+      },
+      "dart": {
+        "type": "DART_T8110",
+        "compatible": "dart,t8110",
+        "sid_count": 256,
+        "ttbr_per_sid": 1,
+        "tcr_offset": "0x1000",
+        "ttbr_offset": "0x1400"
+      },
+      "pcie0": {
+        "type": "APCIE_T8132",
+        "compatible": "apcie,t6040",
+        "ecam_base": "0x1cb0000000",
+        "ecam_size": "0x10000000",
+        "rc_base": "0x414000000",
+        "bus_range": [0, 8],
+        "mmio32_bus_base": "0x80000000",
+        "mmio32_host_base": "0xb80000000",
+        "mmio32_size": "0x40000000",
+        "mmio32_translation": "0xb00000000",
+        "prefetch_base": "0xbc0000000",
+        "prefetch_size": "0x20000000",
+        "msi_doorbell": "0xfffff000",
+        "msi_aic_base": 2071
+      },
+      "usb": {
+        "controllers": ["0x382280000", "0x38a280000", "0x392280000"],
+        "darts": ["0x382f00000", "0x38af00000", "0x392f00000"],
+        "apciec_ecams": ["0x1c50000000", "0x1c60000000", "0x1c70000000"]
+      },
+      "display": {
+        "disp0_base": "0x400000000",
+        "dcp0_base": "0x402e00000",
+        "dart_disp0_base": "0x402300000",
+        "dart_dcp0_base": "0x402340000",
+        "dispext_bases": ["0x3a0000000", "0x600000000", "0x604000000", "0x304000000"]
+      },
+      "gpu": {
+        "architecture": "AGX G16X",
+        "compatible": "gpu,t6041",
+        "sgx_base": "0x288000000",
+        "gfx_asc_base": "0x28a600000",
+        "max_cores": 40
+      },
+      "detailed_manifest": "t6041_mac16_5.json"
+    },
+
+    "t8132": {
+      "soc": "T8132",
+      "marketing_name": "Apple M4",
+      "codename": "Donan",
+      "family": "T8132",
+      "soc_generation": "H16",
+      "chip_id": "0x8132",
+      "ref_clock_hz": 24000000,
+      "machines": [
+        { "model": "Mac16,1", "product": "J604AP", "name": "MacBook Pro (14-inch, M4, 2024)" },
+        { "model": "Mac16,2", "product": "J623AP", "name": "iMac (24-inch 2-port, M4, 2024)" },
+        { "model": "Mac16,3", "product": "J624AP", "name": "iMac (24-inch 4-port, M4, 2024)" },
+        { "model": "Mac16,10", "product": "J773gAP", "name": "Mac mini (M4, 2024)" },
+        { "model": "Mac16,12", "product": "J713AP", "name": "MacBook Air (13-inch, M4, 2025)" },
+        { "model": "Mac16,13", "product": "J715AP", "name": "MacBook Air (15-inch, M4, 2025)" }
+      ],
+      "pa_bits": 42,
+      "dram_base": "0x10000000000",
+      "vgic": {
+        "window_type": "42-bit",
+        "gicd_base": "0x5000000000",
+        "gicr_base": "0x5100000000",
+        "gicr_stride": "0x20000",
+        "gits_base": "0x5200000000"
+      },
+      "cpus": {
+        "max_cores": 10,
+        "shipping_skus": ["10-core (6E+4P)", "8-core (4E+4P)"],
+        "clusters": 2,
+        "e_core_count": 6,
+        "p_core_count": 4,
+        "cluster_layout": [
+          {
+            "cluster_id": 0,
+            "type": "E",
+            "cores": 6,
+            "mpidrs": ["0x0", "0x1", "0x2", "0x3", "0x4", "0x5"],
+            "midr_part": "0x52",
+            "dts_compatible": "apple,donan-e"
+          },
+          {
+            "cluster_id": 1,
+            "type": "P",
+            "cores": 4,
+            "mpidrs": ["0x10100", "0x10101", "0x10102", "0x10103"],
+            "midr_part": "0x53",
+            "dts_compatible": "apple,donan-p"
+          }
+        ],
+        "features": { "fast_ipi": true, "actlr_el2": true }
+      },
+      "aic": {
+        "version": 3,
+        "compatible": "aic,3",
+        "base": "0x381180000"
+      },
+      "uart0": {
+        "compatible": "apple,s5l-uart",
+        "base": "0x3ad200000",
+        "irq": 1046
+      },
+      "pmgr": {
+        "base": "0x380700000",
+        "cpu_start_offset": "0x34000"
+      },
+      "watchdog": {
+        "base": "0x3882b0000"
+      },
+      "pinctrl_ap": {
+        "base": "0x39a000000"
+      },
+      "storage": {
+        "nvme_layout": "NVME_T8132",
+        "nvme_secure_bar": true,
+        "ans_mailbox_base": "0x81600000",
+        "ans_irqs": [1004, 1003, 1006, 1005, 1018],
+        "sart_version": 4
+      },
+      "dart": {
+        "type": "DART_T8110",
+        "compatible": "dart,t8110",
+        "sid_count": 256,
+        "ttbr_per_sid": 1,
+        "tcr_offset": "0x1000",
+        "ttbr_offset": "0x1400"
+      },
+      "pcie0": {
+        "type": "APCIE_T8132",
+        "ecam_base": "0x1cb0000000",
+        "ecam_size": "0x10000000",
+        "bus_range": [0, 8],
+        "mmio32_bus_base": "0x80000000",
+        "mmio32_host_base": "0xb80000000",
+        "mmio32_size": "0x40000000",
+        "mmio32_translation": "0xb00000000",
+        "prefetch_base": "0xbc0000000",
+        "prefetch_size": "0x20000000",
+        "msi_doorbell": "0xfffff000",
+        "msi_aic_base": 1506,
+        "dart_apcie0": "0x90000000",
+        "dart_apcie2": "0x92000000"
+      },
+      "usb": {
+        "controllers": ["0x2280000", "0xa280000", "0x12280000", "0x1a280000"],
+        "darts": ["0x2f00000", "0xaf00000", "0x12f00000", "0x1af00000"],
+        "apciec_ecam_base_start": "0x1c50000000",
+        "requires_low_1gb_mmio_map": true
+      },
+      "gpu": {
+        "architecture": "AGX G16G",
+        "max_cores": 10
+      }
+    },
+
+    "t8112": {
+      "soc": "T8112",
+      "marketing_name": "Apple M2",
+      "codename": "Staten",
+      "family": "T811X",
+      "soc_generation": "H14",
+      "chip_id": "0x8112",
+      "ref_clock_hz": 24000000,
+      "machines": [
+        { "model": "Mac14,2", "product": "J413AP", "name": "MacBook Air (13-inch, M2, 2022)" },
+        { "model": "Mac14,3", "product": "J473AP", "name": "Mac mini (M2, 2023)" },
+        { "model": "Mac14,7", "product": "J493AP", "name": "MacBook Pro (13-inch, M2, 2022)" },
+        { "model": "Mac14,15", "product": "J415AP", "name": "MacBook Air (15-inch, M2, 2023)" }
+      ],
+      "pa_bits": 36,
+      "dram_base": "0x800000000",
+      "vgic": {
+        "window_type": "36-bit",
+        "gicd_base": "0xf00000000",
+        "gicr_base": "0xf10000000",
+        "gicr_stride": "0x20000",
+        "gits_base": "0xf20000000"
+      },
+      "cpus": {
+        "max_cores": 8,
+        "shipping_skus": ["8-core (4E+4P)"],
+        "clusters": 2,
+        "e_core_count": 4,
+        "p_core_count": 4,
+        "cluster_layout": [
+          {
+            "cluster_id": 0,
+            "type": "E",
+            "cores": 4,
+            "mpidrs": ["0x0", "0x1", "0x2", "0x3"],
+            "midr_part": "0x32",
+            "dts_compatible": "apple,blizzard",
+            "l2_cache_bytes": 4194304
+          },
+          {
+            "cluster_id": 1,
+            "type": "P",
+            "cores": 4,
+            "mpidrs": ["0x10100", "0x10101", "0x10102", "0x10103"],
+            "midr_part": "0x33",
+            "dts_compatible": "apple,avalanche",
+            "l2_cache_bytes": 16777216
+          }
+        ],
+        "features": { "fast_ipi": true, "mmu_sprr": true, "amx": true, "actlr_el2": true }
+      },
+      "aic": {
+        "version": 2,
+        "compatible": "aic,2",
+        "dts_compatible": "apple,t8112-aic2",
+        "base": "0x23b0c0000",
+        "size": "0x20000",
+        "event_offset": "0x8000",
+        "event_base": "0x23b0c8000",
+        "timebase_base": "0x23b0dc000",
+        "irq_cfg_offset": "0x2000",
+        "cap0_offset": "0x4",
+        "maxnumirq_offset": "0xc"
+      },
+      "uart0": {
+        "compatible": "apple,s5l-uart",
+        "base": "0x235200000",
+        "size": "0x4000",
+        "irq": 739
+      },
+      "pmgr": {
+        "base": "0x23b000000",
+        "pmgr1_base": "0x23b700000",
+        "cpu_start_offset": "0x34000",
+        "cpu_start_base": "0x23b734000"
+      },
+      "watchdog": {
+        "base": "0x23d2b0000",
+        "size": "0x4000",
+        "irq": 379
+      },
+      "storage": {
+        "nvme_layout": "NVME_T8103",
+        "nvme_secure_bar": false,
+        "controller_reg_index": 3,
+        "ans_asc_base": "0x277400000",
+        "ans_mailbox_base": "0x277408000",
+        "ans_nvmmu_base": "0x27bcc0000",
+        "ans_nvme_base": "0x27bcc0000",
+        "ans_mailbox_irqs": [718, 717, 720, 719],
+        "ans_nvme_irq": 724,
+        "sart_version": 3,
+        "sart_base": "0x27bc50000"
+      },
+      "dart": {
+        "type": "DART_T8110",
+        "compatible": "dart,t8110",
+        "sid_count": 256,
+        "ttbr_per_sid": 1,
+        "tcr_offset": "0x1000",
+        "ttbr_offset": "0x1400"
+      },
+      "pcie0": {
+        "type": "APCIE_T81XX",
+        "compatible": "apcie,t8112",
+        "ecam_base": "0x690000000",
+        "ecam_size": "0x10000000",
+        "rc_base": "0x680000000",
+        "bus_range": [0, 8],
+        "mmio32_bus_base": "0xc0000000",
+        "mmio32_host_base": "0x6c0000000",
+        "mmio32_size": "0x40000000",
+        "mmio32_translation": "0x600000000",
+        "prefetch_base": "0x6a0000000",
+        "prefetch_size": "0x20000000",
+        "msi_doorbell": "0xfffff000",
+        "msi_aic_base": 793,
+        "dart_apcie0": "0x681008000"
+      },
+      "usb": {
+        "controllers": ["0x382280000", "0x502280000"],
+        "darts": ["0x382f00000", "0x502f00000"],
+        "apciec_ecams": ["0x3b0000000", "0x530000000"]
+      },
+      "display": {
+        "disp0_base": "0x230000000",
+        "dcp0_base": "0x231c00000",
+        "dart_disp0_base": "0x231304000",
+        "dart_dcp0_base": "0x23130c000",
+        "dispext_bases": ["0x270000000"]
+      },
+      "gpu": {
+        "architecture": "AGX G14G",
+        "compatible": "gpu,t8112",
+        "sgx_base": "0x204000000",
+        "gfx_asc_base": "0x206400000",
+        "core_mask_reg_offset": "0xd01500",
+        "max_cores": 10
+      },
+      "detailed_manifest": "t8112_mac14_2.json"
+    },
+
+    "t6020": {
+      "soc": "T6020",
+      "marketing_name": "Apple M2 Pro",
+      "codename": "Rhodes Chop",
+      "family": "T602X",
+      "soc_generation": "H14",
+      "chip_id": "0x6020",
+      "ref_clock_hz": 24000000,
+      "machines": [
+        { "model": "Mac14,9", "product": "J414sAP", "name": "MacBook Pro (14-inch, M2 Pro, 2023)" },
+        { "model": "Mac14,10", "product": "J416sAP", "name": "MacBook Pro (16-inch, M2 Pro, 2023)" },
+        { "model": "Mac14,12", "product": "J474sAP", "name": "Mac mini (M2 Pro, 2023)" }
+      ],
+      "pa_bits": 42,
+      "dram_base": "0x10000000000",
+      "vgic": {
+        "window_type": "42-bit",
+        "gicd_base": "0x5000000000",
+        "gicr_base": "0x5100000000",
+        "gicr_stride": "0x20000",
+        "gits_base": "0x5200000000"
+      },
+      "cpus": {
+        "max_cores": 12,
+        "shipping_skus": ["12-core (4E+4P+4P)", "10-core (4E+3P+3P)"],
+        "clusters": 3,
+        "e_core_count": 4,
+        "p_core_count": 8,
+        "cluster_layout": [
+          {
+            "cluster_id": 0,
+            "type": "E",
+            "cores": 4,
+            "mpidrs": ["0x0", "0x1", "0x2", "0x3"],
+            "midr_part": "0x34",
+            "dts_compatible": "apple,blizzard"
+          },
+          {
+            "cluster_id": 1,
+            "type": "P",
+            "cores": 4,
+            "mpidrs": ["0x10100", "0x10101", "0x10102", "0x10103"],
+            "midr_part": "0x35",
+            "dts_compatible": "apple,avalanche"
+          },
+          {
+            "cluster_id": 2,
+            "type": "P",
+            "cores": 4,
+            "mpidrs": ["0x10200", "0x10201", "0x10202", "0x10203"],
+            "midr_part": "0x35",
+            "dts_compatible": "apple,avalanche"
+          }
+        ],
+        "features": { "fast_ipi": true, "mmu_sprr": true, "amx": true, "actlr_el2": true }
+      },
+      "aic": {
+        "version": 2,
+        "compatible": "aic,2",
+        "irq_cfg_offset": "0x2000",
+        "cap0_offset": "0x4",
+        "maxnumirq_offset": "0xc"
+      },
+      "uart0": {
+        "compatible": "apple,s5l-uart",
+        "base": "0x39b200000"
+      },
+      "pmgr": {
+        "cpu_start_offset": "0x28000"
+      },
+      "storage": {
+        "nvme_layout": "NVME_T8103",
+        "nvme_secure_bar": false,
+        "controller_reg_index": 3,
+        "sart_version": 3
+      },
+      "dart": {
+        "type": "DART_T8110",
+        "compatible": "dart,t8110",
+        "sid_count": 256,
+        "ttbr_per_sid": 1,
+        "tcr_offset": "0x1000",
+        "ttbr_offset": "0x1400"
+      },
+      "pcie0": {
+        "type": "APCIE_T602X",
+        "ecam_base": "0x580000000",
+        "ecam_size": "0x20000000",
+        "mmio32_bus_base": "0xc0000000",
+        "mmio32_host_base": "0x5c0000000",
+        "mmio32_size": "0x40000000",
+        "mmio32_translation": "0x500000000",
+        "prefetch_base": "0x5a0000000",
+        "prefetch_size": "0x20000000",
+        "port_reset_offset": "0x82c",
+        "port_msimap_offset": "0x3800",
+        "msi_doorbell": "0xfffff000"
+      },
+      "gpu": {
+        "architecture": "AGX G14S",
+        "core_mask_reg_offset": "0xe01500",
+        "max_cores": 19
+      }
+    },
+
+    "t6021": {
+      "soc": "T6021",
+      "marketing_name": "Apple M2 Max",
+      "codename": "Rhodes",
+      "family": "T602X",
+      "soc_generation": "H14",
+      "chip_id": "0x6021",
+      "ref_clock_hz": 24000000,
+      "machines": [
+        { "model": "Mac14,5", "product": "J414cAP", "name": "MacBook Pro (14-inch, M2 Max, 2023)" },
+        { "model": "Mac14,6", "product": "J416cAP", "name": "MacBook Pro (16-inch, M2 Max, 2023)" },
+        { "model": "Mac14,13", "product": "J475cAP", "name": "Mac Studio (M2 Max, 2023)" }
+      ],
+      "pa_bits": 42,
+      "dram_base": "0x10000000000",
+      "vgic": {
+        "window_type": "42-bit",
+        "gicd_base": "0x5000000000",
+        "gicr_base": "0x5100000000",
+        "gicr_stride": "0x20000",
+        "gits_base": "0x5200000000"
+      },
+      "cpus": {
+        "max_cores": 12,
+        "shipping_skus": ["12-core (4E+4P+4P)"],
+        "clusters": 3,
+        "e_core_count": 4,
+        "p_core_count": 8,
+        "cluster_layout": [
+          {
+            "cluster_id": 0,
+            "type": "E",
+            "cores": 4,
+            "mpidrs": ["0x0", "0x1", "0x2", "0x3"],
+            "midr_part": "0x38",
+            "dts_compatible": "apple,blizzard"
+          },
+          {
+            "cluster_id": 1,
+            "type": "P",
+            "cores": 4,
+            "mpidrs": ["0x10100", "0x10101", "0x10102", "0x10103"],
+            "midr_part": "0x39",
+            "dts_compatible": "apple,avalanche"
+          },
+          {
+            "cluster_id": 2,
+            "type": "P",
+            "cores": 4,
+            "mpidrs": ["0x10200", "0x10201", "0x10202", "0x10203"],
+            "midr_part": "0x39",
+            "dts_compatible": "apple,avalanche"
+          }
+        ],
+        "features": { "fast_ipi": true, "mmu_sprr": true, "amx": true, "actlr_el2": true }
+      },
+      "aic": {
+        "version": 2,
+        "compatible": "aic,2",
+        "irq_cfg_offset": "0x2000",
+        "cap0_offset": "0x4",
+        "maxnumirq_offset": "0xc"
+      },
+      "uart0": {
+        "compatible": "apple,s5l-uart",
+        "base": "0x39b200000"
+      },
+      "pmgr": {
+        "cpu_start_offset": "0x28000"
+      },
+      "storage": {
+        "nvme_layout": "NVME_T8103",
+        "nvme_secure_bar": false,
+        "controller_reg_index": 3,
+        "sart_version": 3
+      },
+      "dart": {
+        "type": "DART_T8110",
+        "compatible": "dart,t8110",
+        "sid_count": 256,
+        "ttbr_per_sid": 1,
+        "tcr_offset": "0x1000",
+        "ttbr_offset": "0x1400"
+      },
+      "pcie0": {
+        "type": "APCIE_T602X",
+        "ecam_base": "0x580000000",
+        "ecam_size": "0x20000000",
+        "mmio32_bus_base": "0xc0000000",
+        "mmio32_host_base": "0x5c0000000",
+        "mmio32_size": "0x40000000",
+        "mmio32_translation": "0x500000000",
+        "prefetch_base": "0x5a0000000",
+        "prefetch_size": "0x20000000",
+        "port_reset_offset": "0x82c",
+        "port_msimap_offset": "0x3800",
+        "msi_doorbell": "0xfffff000"
+      },
+      "gpu": {
+        "architecture": "AGX G14C",
+        "core_mask_reg_offset": "0xe01500",
+        "max_cores": 38
+      }
+    },
+
+    "t8103": {
+      "soc": "T8103",
+      "marketing_name": "Apple M1",
+      "codename": "Tonga",
+      "family": "T810X",
+      "soc_generation": "H13",
+      "chip_id": "0x8103",
+      "ref_clock_hz": 24000000,
+      "machines": [
+        { "model": "Macmini9,1", "product": "J274AP", "name": "Mac mini (M1, 2020)" },
+        { "model": "MacBookPro17,1", "product": "J293AP", "name": "MacBook Pro (13-inch, M1, 2020)" },
+        { "model": "MacBookAir10,1", "product": "J313AP", "name": "MacBook Air (M1, 2020)" },
+        { "model": "iMac21,1", "product": "J456AP", "name": "iMac (24-inch 4-port, M1, 2021)" },
+        { "model": "iMac21,2", "product": "J457AP", "name": "iMac (24-inch 2-port, M1, 2021)" }
+      ],
+      "pa_bits": 36,
+      "dram_base": "0x800000000",
+      "vgic": {
+        "window_type": "36-bit",
+        "gicd_base": "0xf00000000",
+        "gicr_base": "0xf10000000",
+        "gicr_stride": "0x20000",
+        "gits_base": "0xf20000000"
+      },
+      "cpus": {
+        "max_cores": 8,
+        "shipping_skus": ["8-core (4E+4P)"],
+        "clusters": 2,
+        "e_core_count": 4,
+        "p_core_count": 4,
+        "cluster_layout": [
+          {
+            "cluster_id": 0,
+            "type": "E",
+            "cores": 4,
+            "mpidrs": ["0x0", "0x1", "0x2", "0x3"],
+            "midr_part": "0x22",
+            "dts_compatible": "apple,icestorm"
+          },
+          {
+            "cluster_id": 1,
+            "type": "P",
+            "cores": 4,
+            "mpidrs": ["0x10100", "0x10101", "0x10102", "0x10103"],
+            "midr_part": "0x23",
+            "dts_compatible": "apple,firestorm"
+          }
+        ],
+        "features": { "fast_ipi": true, "mmu_sprr": true, "amx": true, "actlr_el2": false }
+      },
+      "aic": {
+        "version": 1,
+        "compatible": "aic,1",
+        "dts_compatible": "apple,aic",
+        "base": "0x23b100000",
+        "size": "0xc000",
+        "reg1_base": "0x23b108000",
+        "reg1_size": "0x1000",
+        "nr_irq": 896
+      },
+      "uart0": {
+        "compatible": "apple,s5l-uart",
+        "base": "0x235200000",
+        "size": "0x4000"
+      },
+      "pmgr": {
+        "cpu_start_offset": "0x54000"
+      },
+      "watchdog": {
+        "base": "0x23d2b0000",
+        "size": "0x4000"
+      },
+      "storage": {
+        "nvme_layout": "NVME_T8103",
+        "nvme_secure_bar": false,
+        "controller_reg_index": 3,
+        "nvme_irq": 590,
+        "sart_version": 2
+      },
+      "dart": {
+        "type": "DART_T8020",
+        "compatible": "dart,t8020",
+        "sid_count": 32,
+        "ttbr_per_sid": 4,
+        "tcr_offset": "0x100",
+        "ttbr_offset": "0x200"
+      },
+      "pcie0": {
+        "type": "APCIE_T81XX",
+        "ecam_base": "0x690000000",
+        "ecam_size": "0x10000000",
+        "msi_doorbell": "0xfffff000"
+      },
+      "usb": {
+        "xhci_base_j313": "0x502280000"
+      },
+      "gpu": {
+        "architecture": "AGX G13G",
+        "core_mask_reg_offset": "0xd01500",
+        "max_cores": 8
+      }
+    }
+  }
+}

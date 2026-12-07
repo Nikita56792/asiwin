@@ -1,0 +1,51 @@
+## @file
+#  PlatformPeiLib for AsiWinPkg (QEMU virt PL011 serial console variant).
+#
+#  SPDX-License-Identifier: BSD-2-Clause-Patent
+##
+
+[Defines]
+  INF_VERSION                    = 0x0001001A
+  BASE_NAME                      = AsiWinPlatformPeiLibBench
+  FILE_GUID                      = 94c1d7e8-3f52-4a89-b01e-6d2a49f83c70
+  MODULE_TYPE                    = BASE
+  VERSION_STRING                 = 1.0
+  LIBRARY_CLASS                  = PlatformPeiLib
+
+[Sources]
+  AsiWinPlatformPeiLib.c
+
+[Packages]
+  ArmPkg/ArmPkg.dec
+  ArmVirtPkg/ArmVirtPkg.dec
+  MdeModulePkg/MdeModulePkg.dec
+  MdePkg/MdePkg.dec
+  OvmfPkg/OvmfPkg.dec
+
+[LibraryClasses]
+  BaseLib
+  BaseMemoryLib
+  DebugLib
+  HobLib
+  FdtLib
+  FdtSerialPortAddressLib
+  MemoryAllocationLib
+  PcdLib
+
+[FixedPcd]
+  gArmTokenSpaceGuid.PcdFvSize
+  gUefiOvmfPkgTokenSpaceGuid.PcdDeviceTreeAllocationPadding
+
+[Pcd]
+  gArmTokenSpaceGuid.PcdFvBaseAddress
+  gUefiOvmfPkgTokenSpaceGuid.PcdDeviceTreeInitialBaseAddress
+
+[Guids]
+  gFdtHobGuid
+  gEarlyPL011BaseAddressGuid
+
+[BuildOptions]
+  GCC:*_*_*_CC_FLAGS = -DASI_CONSOLE_PL011=1
+
+[Depex]
+  gEfiPeiMemoryDiscoveredPpiGuid

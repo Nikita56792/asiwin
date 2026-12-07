@@ -1,0 +1,758 @@
+#!/usr/bin/env python3
+"""Comprehensive unit test suite for bringup/asiwin_tether.py."""
+from __future__ import annotations
+
+import hashlib
+import json
+import os
+import struct
+import sys
+import tempfile
+import types
+import unittest
+import zlib
+from pathlib import Path
+
+BRINGUP_DIR = Path(__file__).resolve().parent
+if str(BRINGUP_DIR) not in sys.path:
+    sys.path.insert(0, str(BRINGUP_DIR))
+
+import asiwin_tether as tether  # noqa: E402
+
+
+MOCK_PASS_T6041_LOG = """\
+HV WIN vGIC: 16 CPUs, 42-bit PA, GICD=0x5000000000, GICR=0x5100000000 (stride=0x20000)
+HV WIN PSCI: chip 0x6041 -> 16 CPUs (4E + 12P) in 3 cluster(s), cpu_start_off=0x88000
+HV WIN VMID: guest Stage-2 VMID=1 active (VTTBR_EL2=0x10040000000), SPTM_EMULATION enabled
+HV WIN MSI: pcie0 AIC 2071..2102 -> guest SPI 512..543
+HV WIN PCIE: t6041 (0x6041) windows=3(+0 existing, 0 fail) darts=1/1 bypassed
+HV WIN XHCI: t6041 (0x6041) ctrls=3/3 handed-off (skipped=0 fail=0)
+[ASIWIN-ACPI] FADT installed (276 bytes, key 1)
+[ASIWIN-ACPI] Installed MADT, PPTT, GTDT, FADT, DSDT (plus MCFG=60B, DBG2=92B) profile=t6041 cpus=16 clusters=3 L1/L2-PPTT=1556B psci=smc gicd=0x5000000000 gicr=0x5100000000
+[ASIWIN-SMBIOS] Installed SMBIOS 3.0 (Types 0,1,2,3) product=Mac16,5 board=J616cAP
+[VGIC-SELFTEST] ===== AsiWinPkg GICv3/vGIC Conformance Self-Test =====
+vgic: [PASS] dist.intids: GICD_TYPER describes 288 INTIDs (ITLines=8)
+vgic: [PASS] delivery.ppi: virtual timer PPI 27 delivered as INTID 27
+vgic: summary: pass=53 fail=0 gap=0 skip=0 cores=16
+[VGIC-SELFTEST] PASS (checks=53, gaps=0, cores=16, dist=0x5000000000, redist=0x5100000000)
+[ASIWIN-RAMDISK] Registered RAM disk @ 0x10028000000 (735051776 bytes): Success
+Loading files...
+"""
+
+MOCK_GAPS_LOG = """\
+HV WIN vGIC: 8 CPUs, 36-bit PA, GICD=0xf00000000, GICR=0xf10000000 (stride=0x20000)
+HV WIN PSCI: chip 0x8112 -> 8 CPUs (4E + 4P) in 2 cluster(s), cpu_start_off=0x34000
+[ASIWIN-ACPI] Installed MADT, PPTT, GTDT, FADT, DSDT (plus MCFG=60B, DBG2=92B) profile=t8112 cpus=8 clusters=2 L1/L2-PPTT=900B psci=smc gicd=0xf00000000 gicr=0xf10000000
+[ASIWIN-SMBIOS] Installed SMBIOS 3.0 (Types 0,1,2,3) product=Mac14,2 board=J413AP
+vgic: [GAP ] dist.its: ITS optional gap
+vgic: summary: pass=52 fail=0 gap=1 skip=0 cores=8
+[VGIC-SELFTEST] PASS (checks=52, gaps=1, cores=8, dist=0xf00000000, redist=0xf10000000)
+"""
+
+MOCK_FAIL_SELFTEST_LOG = """\
+HV WIN vGIC: 16 CPUs, 42-bit PA, GICD=0x5000000000, GICR=0x5100000000 (stride=0x20000)
+[ASIWIN-ACPI] Installed MADT, PPTT, GTDT, FADT, DSDT (plus MCFG=60B, DBG2=92B) profile=t6041 cpus=16 clusters=3 L1/L2-PPTT=1556B psci=smc gicd=0x5000000000 gicr=0x5100000000
+[ASIWIN-SMBIOS] Installed SMBIOS 3.0 (Types 0,1,2,3) product=Mac16,5 board=J616cAP
+vgic: [FAIL] delivery.sgi: self-SGI 9 timed out
+vgic: summary: pass=52 fail=1 gap=0 skip=0 cores=16
+[VGIC-SELFTEST] FAIL (pass=52, fail=1, gap=0, cores=16)
+"""
+
+MOCK_FAIL_PANIC_LOG = """\
+HV WIN vGIC: 16 CPUs, 42-bit PA, GICD=0x5000000000, GICR=0x5100000000 (stride=0x20000)
+[ASIWIN-ACPI] Installed MADT, PPTT, GTDT, FADT, DSDT (plus MCFG=60B, DBG2=92B) profile=t6041 cpus=16 clusters=3 L1/L2-PPTT=1556B psci=smc gicd=0x5000000000 gicr=0x5100000000
+[ASIWIN-SMBIOS] Installed SMBIOS 3.0 (Types 0,1,2,3) product=Mac16,5 board=J616cAP
+[VGIC-SELFTEST] PASS (checks=53, gaps=0, cores=16, dist=0x5000000000, redist=0x5100000000)
+[ASIWIN-RAMDISK] CRC-32 mismatch (got deadbeef, want 12345678)
+*** STOP: 0x0000005C HAL_INITIALIZATION_FAILED
+"""
+
+MOCK_INCOMPLETE_LOG = """\
+m1n1 v1.6.1 booting...
+Initializing UART...
+"""
+
+
+class TestSafetyGuards(unittest.TestCase):
+    def test_refuses_dev_file_paths(self) -> None:
+        bad_paths = [
+            "/dev/disk0",
+            "/dev/rdisk0s1",
+            "/dev/null",
+            "/dev/zero",
+            "/dev/cu.usbmodem1101",
+            "//dev/disk2",
+            "/dev/../dev/disk0",
+        ]
+        for p in bad_paths:
+            with self.assertRaises(tether.SafetyError, msg=f"Should refuse {p}"):
+                tether.assert_safe_file_path(p, "test")
+
+    def test_refuses_symlink_to_dev(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            link = Path(td) / "sneaky_link"
+            link.symlink_to("/dev/null")
+            with self.assertRaises(tether.SafetyError):
+                tether.assert_safe_file_path(link, "symlink test")
+
+    def test_cli_refuses_dev_paths(self) -> None:
+        rc = tether.main(["plan", "--soc", "t6041", "--out", "/dev/null"])
+        self.assertEqual(rc, 2)
+        rc2 = tether.main(["verdict", "--log", "/dev/disk0", "--no-bundle"])
+        self.assertEqual(rc2, 2)
+
+    def test_serial_device_allowlist(self) -> None:
+        self.assertEqual(
+            tether.assert_safe_serial_device("/dev/cu.usbmodem1101"),
+            "/dev/cu.usbmodem1101",
+        )
+        for bad in (
+            "/dev/disk0",
+            "/dev/rdisk1",
+            "/dev/null",
+            "/dev/cu.debug-console",
+            "/dev/cu.Bluetooth-Incoming-Port",
+            "/dev/cu.disk0",
+            "/tmp/fake_tty",
+        ):
+            with self.assertRaises(tether.SafetyError, msg=f"Should refuse serial {bad}"):
+                tether.assert_safe_serial_device(bad)
+
+    def test_m1n1_setup_ban(self) -> None:
+        self.assertNotIn("m1n1.setup", sys.modules)
+        tether.assert_no_m1n1_setup()
+        dummy = types.ModuleType("m1n1.setup")
+        sys.modules["m1n1.setup"] = dummy
+        try:
+            with self.assertRaises(tether.SafetyError):
+                tether.assert_no_m1n1_setup()
+        finally:
+            sys.modules.pop("m1n1.setup", None)
+
+
+class TestPreflight(unittest.TestCase):
+    def test_preflight_valid_artifacts_and_sidecar(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            img = root / "winram.img"
+            payload = b"WINRAM_TEST_DATA" * 64
+            img.write_bytes(payload)
+            digest = hashlib.sha256(payload).hexdigest()
+            (root / "winram.img.sha256").write_text(f"{digest}  winram.img\n", encoding="utf-8")
+
+            boot = root / "asiwin-t6041-boot.bin"
+            boot.write_bytes(b"\x00" * tether.PAGE_16K + b"ASIBOOT0" + b"\x00" * 128)
+
+            pc = root / "proxyclient"
+            (pc / "m1n1").mkdir(parents=True)
+            (pc / "m1n1" / "proxy.py").write_text("# mock proxy\n", encoding="utf-8")
+
+            overrides = [
+                {"name": "winram.img", "path": img, "check_sidecar": True},
+                {"name": "asiwin-t6041-boot.bin", "path": boot, "check_asiboot": True},
+            ]
+
+            rep_offline = tether.run_preflight(
+                soc="t6041",
+                artifact_overrides=overrides,
+                m1n1_proxyclient_dir=pc,
+                ports_override=[],
+                require_usb=False,
+            )
+            self.assertTrue(rep_offline["ok"])
+            self.assertTrue(rep_offline["ready_offline"])
+            self.assertFalse(rep_offline["ready_for_tether"])
+            self.assertEqual(rep_offline["artifacts"][0]["sidecar_status"], "match")
+            self.assertTrue(rep_offline["artifacts"][1]["asiboot0_magic"])
+
+            # Strict USB fails when no port attached
+            rep_strict = tether.run_preflight(
+                soc="t6041",
+                artifact_overrides=overrides,
+                m1n1_proxyclient_dir=pc,
+                ports_override=[],
+                require_usb=True,
+            )
+            self.assertFalse(rep_strict["ok"])
+
+            # Ready for tether when USB port is present
+            rep_usb = tether.run_preflight(
+                soc="t6041",
+                artifact_overrides=overrides,
+                m1n1_proxyclient_dir=pc,
+                ports_override=[
+                    {"device": "/dev/cu.usbmodem1101", "name": "cu.usbmodem1101", "likely_usb_serial": True}
+                ],
+                require_usb=True,
+            )
+            self.assertTrue(rep_usb["ok"])
+            self.assertTrue(rep_usb["ready_for_tether"])
+
+    def test_preflight_detects_missing_and_sidecar_mismatch(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            img = root / "winram.img"
+            img.write_bytes(b"A" * 4096)
+            (root / "winram.img.sha256").write_text(("0" * 64) + "  winram.img\n", encoding="utf-8")
+
+            pc = root / "proxyclient"
+            (pc / "m1n1").mkdir(parents=True)
+            (pc / "m1n1" / "proxy.py").write_text("# mock\n", encoding="utf-8")
+
+            overrides = [
+                {"name": "winram.img", "path": img, "check_sidecar": True},
+                {"name": "missing.fd", "path": root / "missing.fd"},
+            ]
+            rep = tether.run_preflight(
+                soc="t6041",
+                artifact_overrides=overrides,
+                m1n1_proxyclient_dir=pc,
+                ports_override=[],
+            )
+            self.assertFalse(rep["ok"])
+            self.assertFalse(rep["artifacts_ok"])
+            self.assertEqual(rep["artifacts"][0]["status"], "sidecar-mismatch")
+            self.assertEqual(rep["artifacts"][1]["status"], "missing")
+
+
+class TestLoadPlanAndTrailer(unittest.TestCase):
+    def test_plan_t6041_48gb_at_1tb_selftest_winram_trace(self) -> None:
+        sample_img = b"GPT_RAMDISK_SECTOR_DATA!" * 1024  # 24 KiB, 512-byte aligned
+        crc = zlib.crc32(sample_img) & 0xFFFFFFFF
+        sha = hashlib.sha256(sample_img).hexdigest()
+
+        for mode in ("selftest", "winram", "trace"):
+            plan = tether.build_load_plan(
+                "t6041",
+                mode=mode,
+                dram_gb=48,
+                winram_bytes_override=len(sample_img) if mode == "winram" else None,
+                winram_crc32_override=crc if mode == "winram" else None,
+                winram_sha256_override=sha if mode == "winram" else None,
+            )
+            self.assertTrue(plan["ram_only"])
+            self.assertEqual(plan["target"]["soc"], "T6041")
+            self.assertEqual(plan["target"]["pa_bits"], 42)
+            self.assertEqual(plan["target"]["sptm_mode"], "SPTM_EMULATION")
+            self.assertEqual(plan["dram"]["base"], "0x10000000000")
+            self.assertEqual(plan["dram"]["end"], "0x10c00000000")
+            self.assertEqual(plan["dram"]["size_gb"], 48)
+            self.assertEqual(plan["vgic_mmio"]["gicd_base"], "0x5000000000")
+
+            # Verify every load region is 32 MiB aligned and inside 1 TiB..1 TiB+48 GiB
+            for r in plan["regions"]:
+                base = int(r["base"], 16)
+                end = int(r["end"], 16)
+                self.assertEqual(base % tether.STAGE2_BLOCK, 0, f"{r['name']} not 32 MiB aligned")
+                self.assertGreaterEqual(base, 0x10000000000)
+                self.assertLessEqual(end, 0x10C00000000)
+
+            if mode == "winram":
+                tr = plan["ramdisk_trailer"]
+                self.assertIsNotNone(tr)
+                self.assertEqual(tr["magic"], "WRAMDSK1")
+                self.assertEqual(tr["image_bytes"], len(sample_img))
+                self.assertEqual(tr["crc32"], f"0x{crc:08x}")
+                self.assertEqual(tr["sha256"], sha)
+            elif mode == "trace":
+                names = [r["name"] for r in plan["regions"]]
+                self.assertIn("hv_trace_ring", names)
+
+        # Determinism check
+        p1 = tether.build_load_plan("t6041", mode="selftest")
+        p2 = tether.build_load_plan("t6041", mode="selftest")
+        self.assertEqual(p1["plan_sha256"], p2["plan_sha256"])
+
+    def test_plan_t8112_16gb_at_32gb(self) -> None:
+        sample_img = b"\x55" * (2 * tether.MIB)
+        crc = zlib.crc32(sample_img) & 0xFFFFFFFF
+        sha = hashlib.sha256(sample_img).hexdigest()
+
+        plan = tether.build_load_plan(
+            "t8112",
+            mode="winram",
+            dram_gb=16,
+            winram_bytes_override=len(sample_img),
+            winram_crc32_override=crc,
+            winram_sha256_override=sha,
+        )
+        self.assertEqual(plan["target"]["soc"], "T8112")
+        self.assertEqual(plan["target"]["pa_bits"], 36)
+        self.assertEqual(plan["target"]["cpus"], 8)
+        self.assertEqual(plan["dram"]["base"], "0x800000000")
+        self.assertEqual(plan["dram"]["end"], "0xc00000000")
+        self.assertEqual(plan["dram"]["size_gb"], 16)
+        self.assertEqual(plan["vgic_mmio"]["gicd_base"], "0xf00000000")
+        for r in plan["regions"]:
+            base = int(r["base"], 16)
+            end = int(r["end"], 16)
+            self.assertEqual(base % tether.STAGE2_BLOCK, 0)
+            self.assertGreaterEqual(base, 0x800000000)
+            self.assertLessEqual(end, 0xC00000000)
+
+    def test_wramdsk1_trailer_roundtrip_and_corruption_rejection(self) -> None:
+        data = b"EFI PART" + (b"\xAB" * (4096 - 8))
+        crc = zlib.crc32(data) & 0xFFFFFFFF
+        sha = hashlib.sha256(data).hexdigest()
+
+        trailer = tether.build_wramdsk1_trailer(len(data), crc, sha)
+        self.assertEqual(len(trailer), 4096)
+        self.assertEqual(trailer[:8], b"WRAMDSK1")
+        unpacked_len, unpacked_crc = struct.unpack_from("<QI", trailer, 8)
+        self.assertEqual(unpacked_len, len(data))
+        self.assertEqual(unpacked_crc, crc)
+        self.assertEqual(trailer[20:52], bytes.fromhex(sha))
+        self.assertEqual(trailer[52:], b"\x00" * (4096 - 52))
+
+        parsed = tether.verify_wramdsk1_trailer(
+            trailer,
+            expected_image_bytes=len(data),
+            expected_crc32=crc,
+            expected_sha256=sha,
+        )
+        self.assertEqual(parsed["crc32_int"], crc)
+
+        # Corrupt CRC -> must reject
+        with self.assertRaises(tether.SafetyError):
+            tether.verify_wramdsk1_trailer(trailer, expected_crc32=crc ^ 1)
+
+        # Corrupt magic -> must reject
+        bad_magic = b"BADMAGIC" + trailer[8:]
+        with self.assertRaises(tether.SafetyError):
+            tether.verify_wramdsk1_trailer(bad_magic)
+
+        # Corrupt zero padding -> must reject
+        bad_pad = trailer[:-1] + b"\x01"
+        with self.assertRaises(tether.SafetyError):
+            tether.verify_wramdsk1_trailer(bad_pad)
+
+        # Non-512-byte aligned image -> must reject
+        with self.assertRaises(tether.SafetyError):
+            tether.build_wramdsk1_trailer(1000, crc, sha)
+
+    def test_overlap_and_bounds_rejection(self) -> None:
+        dram_base = 0x10000000000
+        dram_size = 48 * tether.GIB
+
+        # 1. Pairwise overlap between two load blocks
+        r1 = tether.MemoryRegion("a", dram_base + 0x20000000, 0x4000000, tether.STAGE2_BLOCK, "load")
+        r2 = tether.MemoryRegion("b", dram_base + 0x22000000, 0x2000000, tether.STAGE2_BLOCK, "load")
+        with self.assertRaises(tether.SafetyError) as ctx:
+            tether.validate_load_map([r1, r2], dram_base=dram_base, dram_size=dram_size)
+        self.assertIn("OVERLAP", str(ctx.exception))
+
+        # 2. Overlap with reserved VRAM region
+        vram = tether.MemoryRegion("vram", 0x10BD1474000, 0x72C4000, tether.PAGE_16K, "reserve")
+        bad_vram = tether.MemoryRegion("uefi", 0x10BD0000000, 0x4000000, tether.STAGE2_BLOCK, "load")
+        with self.assertRaises(tether.SafetyError) as ctx2:
+            tether.validate_load_map(
+                [bad_vram], dram_base=dram_base, dram_size=dram_size, avoid_regions=[vram]
+            )
+        self.assertIn("OVERLAP", str(ctx2.exception))
+
+        # 3. Unaligned 32 MiB block
+        unaligned = tether.MemoryRegion("uefi", dram_base + 0x20010000, 0x2000000, tether.STAGE2_BLOCK, "load")
+        with self.assertRaises(tether.SafetyError) as ctx3:
+            tether.validate_load_map([unaligned], dram_base=dram_base, dram_size=dram_size)
+        self.assertIn("aligned", str(ctx3.exception))
+
+        # 4. Out-of-DRAM bounds
+        oob = tether.MemoryRegion("oob", dram_base + dram_size, 0x2000000, tether.STAGE2_BLOCK, "load")
+        with self.assertRaises(tether.SafetyError) as ctx4:
+            tether.validate_load_map([oob], dram_base=dram_base, dram_size=dram_size)
+        self.assertIn("outside DRAM", str(ctx4.exception))
+
+
+class TestVerdictAndBundles(unittest.TestCase):
+    def test_verdict_pass_and_tamper_evident_bundle(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            log = root / "pass.log"
+            log.write_text(MOCK_PASS_T6041_LOG, encoding="utf-8")
+
+            rep = tether.judge_uart_log(log, soc="t6041")
+            self.assertTrue(rep["ok"])
+            self.assertEqual(rep["verdict"], "PASS")
+            self.assertTrue(rep["stages"]["hv_win"])
+            self.assertTrue(rep["stages"]["uefi_acpi"])
+            self.assertTrue(rep["stages"]["uefi_smbios"])
+            self.assertTrue(rep["stages"]["vgic_selftest_pass"])
+            self.assertTrue(rep["stages"]["ramdisk_registered"])
+            self.assertTrue(rep["stages"]["windows_loading_files"])
+            self.assertEqual(rep["vgic_selftest"]["pass"], 53)
+            self.assertTrue(rep["hv_win"]["sptm_emulation_seen"])
+            self.assertEqual(rep["hv_win"]["vmid"], 1)
+
+            # Write SHA-256 evidence bundle and verify it
+            out_dir = root / "hw-probes"
+            bundle = tether.write_evidence_bundle(log, rep, out_root=out_dir, label="t6041-pass")
+            bdir = Path(bundle["bundle_dir"])
+            self.assertTrue((bdir / "MANIFEST.json").is_file())
+
+            verified = tether.verify_evidence_bundle(bdir)
+            self.assertTrue(verified["ok"])
+            self.assertEqual(verified["verdict"], "PASS")
+
+            # Tamper with capture.log -> verify must detect SHA-256 mismatch!
+            (bdir / "capture.log").write_text("TAMPERED\n", encoding="utf-8")
+            tampered = tether.verify_evidence_bundle(bdir)
+            self.assertFalse(tampered["ok"])
+            self.assertTrue(any("SHA-256 mismatch" in p for p in tampered["problems"]))
+
+    def test_verdict_pass_with_gaps(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            log = Path(td) / "gaps.log"
+            log.write_text(MOCK_GAPS_LOG, encoding="utf-8")
+            rep = tether.judge_uart_log(log, soc="t8112")
+            self.assertTrue(rep["ok"])
+            self.assertEqual(rep["verdict"], "PASS-WITH-GAPS")
+            self.assertEqual(rep["vgic_selftest"]["gap"], 1)
+
+    def test_verdict_fail_cases(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            # Self-test FAIL
+            log1 = Path(td) / "fail1.log"
+            log1.write_text(MOCK_FAIL_SELFTEST_LOG, encoding="utf-8")
+            rep1 = tether.judge_uart_log(log1, soc="t6041")
+            self.assertFalse(rep1["ok"])
+            self.assertEqual(rep1["verdict"], "FAIL")
+
+            # Bugcheck + RAM disk CRC mismatch
+            log2 = Path(td) / "fail2.log"
+            log2.write_text(MOCK_FAIL_PANIC_LOG, encoding="utf-8")
+            rep2 = tether.judge_uart_log(log2, soc="t6041")
+            self.assertFalse(rep2["ok"])
+            self.assertEqual(rep2["verdict"], "FAIL")
+            self.assertTrue(any("CRC-32" in f for f in rep2["failures"]))
+            self.assertTrue(any("fault/crash" in f for f in rep2["failures"]))
+
+            # Wrong SoC core count mismatch (passing T8112 8-core log against T6041 16-core expectation)
+            log3 = Path(td) / "mismatch.log"
+            log3.write_text(MOCK_GAPS_LOG, encoding="utf-8")
+            rep3 = tether.judge_uart_log(log3, soc="t6041")
+            self.assertFalse(rep3["ok"])
+            self.assertEqual(rep3["verdict"], "FAIL")
+
+    def test_verdict_incomplete_log(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            log = Path(td) / "incomplete.log"
+            log.write_text(MOCK_INCOMPLETE_LOG, encoding="utf-8")
+            rep = tether.judge_uart_log(log, soc="t6041")
+            self.assertFalse(rep["ok"])
+            self.assertEqual(rep["verdict"], "INCOMPLETE")
+
+
+class TestM2SerialNumberAndTtyGuards(unittest.TestCase):
+    def test_extract_adt_serial_number_variants_and_fallbacks(self) -> None:
+        import m2_live_l2 as l2
+
+        # 1. m1n1-like ADT object with root._properties["serial-number"] (NUL-terminated bytes)
+        class FakeRoot:
+            def __init__(self, props: dict[str, object]) -> None:
+                self._properties = props
+
+        class FakeAdt:
+            def __init__(self, root: object) -> None:
+                self._root = root
+
+            def __getitem__(self, key: str) -> object:
+                if key == "/":
+                    return self._root
+                raise KeyError(key)
+
+        adt_bytes = FakeAdt(FakeRoot({"serial-number": b"JYP7XYVJC9\x00\x00"}))
+        self.assertEqual(l2.extract_adt_serial_number(adt_bytes), "JYP7XYVJC9")
+
+        # 2. Attribute access style (adt["/"].serial_number)
+        class AttrRoot:
+            serial_number = "  C02M2AIR1234\x00garbage  "
+
+        self.assertEqual(l2.extract_adt_serial_number(FakeAdt(AttrRoot())), "C02M2AIR1234")
+
+        # 3. Dict-style ADT with control chars and quotes (sanitized safely)
+        self.assertEqual(
+            l2.extract_adt_serial_number({"/": {"serial-number": "AB\x07\x1bCD\"\\EF\n"}}),
+            'ABCD"\\EF',
+        )
+
+        # 4. Graceful fallbacks (missing, None, empty, non-ASCII only, raising ADT) -> None, never crashes
+        self.assertIsNone(l2.extract_adt_serial_number(None))
+        self.assertIsNone(l2.extract_adt_serial_number({}))
+        self.assertIsNone(l2.extract_adt_serial_number({"/": {"serial-number": b"\x00\x00\x01\x02"}}))
+        self.assertIsNone(l2.extract_adt_serial_number({"/": {"serial-number": "\x80\xff"}}))
+
+        class BrokenAdt:
+            def __getitem__(self, _key: str) -> object:
+                raise RuntimeError("boom")
+
+        self.assertIsNone(l2.extract_adt_serial_number(BrokenAdt()))
+
+    def test_render_guest_dts_and_dtb_serial_injection(self) -> None:
+        import m2_live_l2 as l2
+
+        dts = l2.render_guest_dts(
+            guest_ram_base=0x880000000,
+            guest_ram_size=4 * 1024 * 1024 * 1024,
+            fb_base=0xBD0000000,
+            fb_w=2560,
+            fb_h=1664,
+            fb_stride=10240,
+            serial_number='JYP7XY"V\\JC9\x00ignored',
+        )
+        self.assertIn('serial-number = "JYP7XY\\"V\\\\JC9";', dts)
+
+        # Omitted cleanly when serial_number is None or invalid
+        dts_none = l2.render_guest_dts(
+            guest_ram_base=0x880000000,
+            guest_ram_size=4 * 1024 * 1024 * 1024,
+            fb_base=0xBD0000000,
+            fb_w=2560,
+            fb_h=1664,
+            fb_stride=10240,
+            serial_number=None,
+        )
+        self.assertNotIn("serial-number", dts_none)
+
+        # If dtc is installed on host, verify compiled DTB embeds the exact serial-number string
+        if l2.DTC.is_file():
+            dtb = l2.build_guest_dtb(
+                guest_ram_base=0x880000000,
+                guest_ram_size=4 * 1024 * 1024 * 1024,
+                fb_base=0xBD0000000,
+                fb_w=2560,
+                fb_h=1664,
+                fb_stride=10240,
+                serial_number="JYP7XYVJC9",
+            )
+            self.assertEqual(dtb[:4], b"\xd0\x0d\xfe\xed")
+            self.assertIn(b"serial-number\x00", dtb)
+            self.assertIn(b"JYP7XYVJC9\x00", dtb)
+
+    def test_probe_and_inspect_safe_tty_and_lazy_import(self) -> None:
+        import m2_l1_probe as probe
+        import m2_live_l2 as l2
+        import m2_win_inspect as inspect
+
+        for mod in (probe, inspect, l2):
+            self.assertEqual(
+                mod.assert_safe_tty("/dev/cu.usbmodemJYP7XYVJC91"),
+                "/dev/cu.usbmodemJYP7XYVJC91",
+            )
+            for bad in (
+                "/dev/disk0",
+                "/dev/rdisk1",
+                "/dev/null",
+                "/dev/cu.debug-console",
+                "/dev/cu.Bluetooth-Incoming-Port",
+                "/dev/cu.usbmodem",
+                "/dev/cu.usbmodem/../disk0",
+                "/tmp/fake_tty",
+            ):
+                with self.assertRaises(ValueError, msg=f"{mod.__name__} should refuse {bad}"):
+                    mod.assert_safe_tty(bad)
+
+
+class TestM2ExtractAndStage(unittest.TestCase):
+    def test_refuses_unsafe_output_dirs(self) -> None:
+        import m2_extract_and_stage as stage
+
+        repo_source = Path(__file__).resolve().parent.parent / "source"
+        unsafe_targets = [
+            Path("/"),
+            Path("/System"),
+            Path("/System/Library/Firmware"),
+            Path("/Preboot"),
+            Path("/Preboot/test"),
+            Path("/System/Volumes/Preboot/foo"),
+            Path("/Volumes/w11-dev/images/test"),
+            Path("source"),
+            Path("source/nested"),
+            repo_source,
+            repo_source / "nested",
+            Path.home(),
+        ]
+        for bad in unsafe_targets:
+            with self.assertRaises(stage.UnsafeOutputError, msg=f"Should refuse {bad}"):
+                stage.assert_safe_output_dir(bad)
+
+        # Refuse symlink output directory
+        with tempfile.TemporaryDirectory() as td:
+            real_dir = Path(td) / "real"
+            real_dir.mkdir()
+            link_dir = Path(td) / "link"
+            link_dir.symlink_to(real_dir)
+            with self.assertRaises(stage.UnsafeOutputError):
+                stage.assert_safe_output_dir(link_dir)
+
+    def test_dry_run_writes_nothing_and_real_stage_layout(self) -> None:
+        import m2_extract_and_stage as stage
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            fake_wifi = root / "wifi" / "C-4387__s-C2"
+            fake_bt = root / "bluetooth"
+            fake_isp = root / "preboot" / "UUID" / "restore" / "Firmware" / "isp_bni"
+            fake_wifi.mkdir(parents=True)
+            fake_bt.mkdir(parents=True)
+            fake_isp.mkdir(parents=True)
+
+            (fake_wifi / "maldives.trx").write_bytes(b"HDR0_FAKE_TRX_PAYLOAD")
+            (fake_wifi / "P-maldives_M-TPHN.txt").write_bytes(b"manfid=0x2d0\n")
+            (fake_wifi / "maldives.clmb").write_bytes(b"CLMB_DATA")
+            (fake_wifi / "maldives.txcb").write_bytes(b"TXCB_DATA")
+            (fake_bt / "BCM4387C2_MaldivesES2.hcd").write_bytes(b"HCD_BT_FW")
+            (fake_isp / "adc-j413.im4p").write_bytes(b"IM4P_ISP_FW")
+            (fake_isp / "isp-setfile-j413.setfile").write_bytes(b"SETFILE_J413")
+
+            dry_out = root / "dry_stage"
+            rc = stage.main(
+                [
+                    "--dry-run",
+                    "--out",
+                    str(dry_out),
+                    "--search-root",
+                    str(root / "wifi"),
+                    "--search-root",
+                    str(fake_bt),
+                    "--search-root",
+                    str(root / "preboot"),
+                    "--codename",
+                    "maldives",
+                ]
+            )
+            self.assertEqual(rc, 0)
+            self.assertFalse(dry_out.exists(), "--dry-run must NOT create output directory")
+
+            # Now test real staging into temp dir
+            real_out = root / "real_stage"
+            manifest = stage.collect_and_stage(
+                real_out,
+                dry_run=False,
+                search_roots=[root / "wifi", fake_bt, root / "preboot"],
+                codename="maldives",
+            )
+            self.assertTrue((real_out / "brcm" / "brcmfmac4387c2-pcie.trx").is_file())
+            self.assertTrue((real_out / "brcm" / "brcmfmac4387c2-pcie.bin").is_file())
+            self.assertTrue((real_out / "brcm" / "brcmfmac4387c2-pcie.txt").is_file())
+            self.assertTrue((real_out / "brcm" / "brcmfmac4387c2-pcie.clmb").is_file())
+            self.assertTrue((real_out / "brcm" / "brcmfmac4387c2-pcie.txcb").is_file())
+            self.assertTrue((real_out / "brcm" / "brcmbt4387c2-pcie.hcd").is_file())
+            self.assertTrue((real_out / "AppleFirmware" / "brcmfmac4387c2-pcie.trx").is_file())
+            self.assertTrue((real_out / "AppleFirmware" / "isp" / "isp-fw.bin").is_file())
+            self.assertTrue((real_out / "AppleFirmware" / "isp" / "isp-setfile-j413.bin").is_file())
+            self.assertTrue((real_out / "manifest.json").is_file())
+            self.assertTrue((real_out / "Install-M2Firmware.ps1").is_file())
+            self.assertGreaterEqual(manifest["staged_count"], 10)
+
+            # CLI refuses unsafe dir with exit code 2
+            rc_bad = stage.main(["--dry-run", "--out", "/Preboot/bad"])
+            self.assertEqual(rc_bad, 2)
+
+
+class TestPrepareL4MediaRegfAndPs1(unittest.TestCase):
+    @staticmethod
+    def _load_prepare_l4() -> types.ModuleType:
+        tools_dir = str(Path(__file__).resolve().parent.parent / "tools")
+        if tools_dir not in sys.path:
+            sys.path.insert(0, tools_dir)
+        import prepare_l4_media  # type: ignore
+
+        return prepare_l4_media
+
+    @staticmethod
+    def _make_regf_header(root_cell: int, hbin_size: int = 0x1000) -> bytearray:
+        buf = bytearray(0x1000 + hbin_size)
+        buf[0:4] = b"regf"
+        struct.pack_into("<I", buf, 0x24, root_cell)
+        buf[0x1000:0x1004] = b"hbin"
+        return buf
+
+    @staticmethod
+    def _write_nk(
+        buf: bytearray,
+        cell_off: int,
+        name: bytes,
+        *,
+        n_sub: int = 0,
+        sub_off: int = 0xFFFFFFFF,
+        n_val: int = 0,
+        val_off: int = 0xFFFFFFFF,
+        name_len_override: int | None = None,
+    ) -> None:
+        off = 0x1000 + cell_off
+        struct.pack_into("<i", buf, off, -(80 + len(name)))
+        buf[off + 4 : off + 6] = b"nk"
+        struct.pack_into("<H", buf, off + 6, 0x20)  # ASCII name flag
+        struct.pack_into("<I", buf, off + 24, n_sub)
+        struct.pack_into("<I", buf, off + 32, sub_off)
+        struct.pack_into("<I", buf, off + 40, n_val)
+        struct.pack_into("<I", buf, off + 44, val_off)
+        struct.pack_into("<H", buf, off + 76, len(name) if name_len_override is None else name_len_override)
+        buf[off + 80 : off + 80 + len(name)] = name
+
+    def test_parse_regf_hive_malformed_and_cyclic_safety(self) -> None:
+        mod = self._load_prepare_l4()
+
+        # 1. Cyclic nk -> li -> nk (self-cycle) must terminate cleanly
+        buf_nk_cycle = self._make_regf_header(root_cell=0x20)
+        self._write_nk(buf_nk_cycle, 0x20, b"Root", n_sub=1, sub_off=0x100)
+        lo = 0x1000 + 0x100
+        buf_nk_cycle[lo + 4 : lo + 6] = b"li"
+        struct.pack_into("<H", buf_nk_cycle, lo + 6, 1)
+        struct.pack_into("<I", buf_nk_cycle, lo + 8, 0x20)  # points back to Root!
+        tree_cycle = mod.parse_regf_hive(bytes(buf_nk_cycle))
+        self.assertIn("Root", tree_cycle)
+
+        # 2. Cyclic ri -> ri self-referencing index list must terminate cleanly
+        buf_ri_cycle = self._make_regf_header(root_cell=0x20)
+        self._write_nk(buf_ri_cycle, 0x20, b"Root", n_sub=1, sub_off=0x100)
+        lo = 0x1000 + 0x100
+        buf_ri_cycle[lo + 4 : lo + 6] = b"ri"
+        struct.pack_into("<H", buf_ri_cycle, lo + 6, 2)
+        struct.pack_into("<I", buf_ri_cycle, lo + 8, 0x100)
+        struct.pack_into("<I", buf_ri_cycle, lo + 12, 0x100)
+        tree_ri = mod.parse_regf_hive(bytes(buf_ri_cycle))
+        self.assertIn("Root", tree_ri)
+
+        # 3. Huge lcnt=0xFFFF on truncated lf/lh/li/ri must NEVER OOB-read / raise struct.error
+        for sig in (b"lf", b"lh", b"li", b"ri"):
+            buf_oob = self._make_regf_header(root_cell=0x20, hbin_size=0x200)
+            self._write_nk(buf_oob, 0x20, b"Root", n_sub=100, sub_off=0x1F0)
+            lo = 0x1000 + 0x1F0
+            buf_oob[lo + 4 : lo + 6] = sig
+            struct.pack_into("<H", buf_oob, lo + 6, 0xFFFF)
+            tree_oob = mod.parse_regf_hive(bytes(buf_oob))
+            self.assertIn("Root", tree_oob)
+
+        # 4. Huge n_val=0xFFFFFFFF and OOB vk data offset must never hang or OOB-read
+        buf_val = self._make_regf_header(root_cell=0x20, hbin_size=0x200)
+        self._write_nk(buf_val, 0x20, b"Root", n_val=0xFFFFFFFF, val_off=0x100)
+        vlist_off = 0x1000 + 0x100
+        struct.pack_into("<I", buf_val, vlist_off + 4, 0x140)
+        vo = 0x1000 + 0x140
+        buf_val[vo + 4 : vo + 6] = b"vk"
+        struct.pack_into("<H", buf_val, vo + 6, 4)  # vn_len
+        struct.pack_into("<I", buf_val, vo + 8, 0x100000)  # huge OOB data len
+        struct.pack_into("<I", buf_val, vo + 12, 0x180)  # d_off
+        struct.pack_into("<I", buf_val, vo + 16, 3)  # REG_BINARY
+        struct.pack_into("<H", buf_val, vo + 20, 1)  # ASCII flag
+        buf_val[vo + 24 : vo + 28] = b"Test"
+        tree_val = mod.parse_regf_hive(bytes(buf_val))
+        self.assertEqual(tree_val["Root"]["Test"], (3, b""))
+
+        # 5. Truncated nk name_len past end of buffer must not crash
+        buf_trunc = self._make_regf_header(root_cell=0x20, hbin_size=0x100)
+        self._write_nk(buf_trunc, 0x20, b"Hi", name_len_override=0x4000)
+        self.assertEqual(mod.parse_regf_hive(bytes(buf_trunc)), {})
+
+    def test_stage_l4_ps1_template_has_ps51_root_and_hive_unload_fixes(self) -> None:
+        mod = self._load_prepare_l4()
+        ps1 = mod.STAGE_L4_PS1_TEMPLATE
+        self.assertIn("function Normalize-RootPath", ps1)
+        self.assertIn("$TargetRoot = Normalize-RootPath $TargetRoot", ps1)
+        self.assertIn("$created.Dispose()", ps1)
+        self.assertIn("for ($attempt = 1; $attempt -le 6; $attempt++)", ps1)
+
+
+if __name__ == "__main__":
+    unittest.main()

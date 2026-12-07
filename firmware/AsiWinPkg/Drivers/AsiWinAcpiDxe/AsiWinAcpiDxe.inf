@@ -1,0 +1,82 @@
+## @file
+#  AsiWinAcpiDxe: Dynamic Multi-SoC ACPI 6.5 Table Publisher using freestanding
+#  asi_acpi C11 builders + compiled DSDT AML from the firmware volume.
+#
+#  SPDX-License-Identifier: BSD-2-Clause-Patent
+##
+
+[Defines]
+  INF_VERSION                    = 0x0001001A
+  BASE_NAME                      = AsiWinAcpiDxe
+  FILE_GUID                      = 2f7c4a18-6d90-4e3b-a512-90c8b4e31f62
+  MODULE_TYPE                    = DXE_DRIVER
+  VERSION_STRING                 = 1.0
+  ENTRY_POINT                    = AsiWinAcpiDxeEntry
+
+[Sources]
+  AsiWinAcpiDxe.c
+  AsiWinAgxWddmCore.h
+  AsiWinAgxWddmCore.c
+  asi_acpi/asi_acpi.h
+  asi_acpi/internal.h
+  asi_acpi/common.c
+  asi_acpi/madt.c
+  asi_acpi/pptt.c
+  asi_acpi/gtdt.c
+  asi_acpi/fadt.c
+  asi_acpi/mcfg.c
+  asi_acpi/dbg2.c
+  asi_acpi/spcr.c
+  asi_acpi/tpm2.c
+  asi_acpi/profiles.c
+
+[Packages]
+  ArmPkg/ArmPkg.dec
+  MdePkg/MdePkg.dec
+  MdeModulePkg/MdeModulePkg.dec
+  EmbeddedPkg/EmbeddedPkg.dec
+  AsiWinPkg/AsiWinPkg.dec
+
+[LibraryClasses]
+  ArmHvcLib
+  ArmLib
+  BaseLib
+  BaseMemoryLib
+  CacheMaintenanceLib
+  DebugLib
+  DxeServicesLib
+  DxeServicesTableLib
+  FdtLib
+  HobLib
+  IoLib
+  MemoryAllocationLib
+  PcdLib
+  PrintLib
+  SerialPortLib
+  UefiBootServicesTableLib
+  UefiDriverEntryPoint
+  UefiLib
+
+[Protocols]
+  gEfiAcpiTableProtocolGuid     ## CONSUMES
+  gEfiCpuArchProtocolGuid       ## SOMETIMES_CONSUMES
+  gEfiGraphicsOutputProtocolGuid ## SOMETIMES_CONSUMES
+
+[Guids]
+  gAsiWinDsdtFileGuid           ## CONSUMES
+  gAsiWinTokenSpaceGuid         ## CONSUMES
+  gEfiAcpiTableGuid             ## CONSUMES
+  gFdtHobGuid                   ## CONSUMES
+
+[FixedPcd]
+  gAsiWinTokenSpaceGuid.PcdAsiWinSocTarget
+
+[Pcd]
+  gArmTokenSpaceGuid.PcdGicDistributorBase
+  gArmTokenSpaceGuid.PcdGicRedistributorsBase
+
+[BuildOptions]
+  GCC:*_*_*_CC_FLAGS = -Wno-unused-function
+
+[Depex]
+  gEfiAcpiTableProtocolGuid

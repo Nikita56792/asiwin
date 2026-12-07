@@ -1,0 +1,56 @@
+## @file
+#  AsiWinSmbiosDxe: Complete SMBIOS 3.4 driver (Types 0, 1, 2, 3, 4, 7, 16, 17,
+#  19, 32) with deterministic RFC 4122 UUIDv5 identity derived from FDT
+#  /serial-number for Native Windows 11 ARM64 on Apple Silicon.
+#
+#  SPDX-License-Identifier: BSD-2-Clause-Patent
+##
+
+[Defines]
+  INF_VERSION                    = 0x0001001A
+  BASE_NAME                      = AsiWinSmbiosDxe
+  FILE_GUID                      = 3b91e740-2c5d-48a1-96f4-8e2d71a0c53b
+  MODULE_TYPE                    = DXE_DRIVER
+  VERSION_STRING                 = 2.0
+  ENTRY_POINT                    = AsiWinSmbiosEntry
+
+[Sources]
+  AsiWinSmbiosDxe.c
+
+[Packages]
+  ArmPkg/ArmPkg.dec
+  EmbeddedPkg/EmbeddedPkg.dec
+  MdePkg/MdePkg.dec
+  MdeModulePkg/MdeModulePkg.dec
+  AsiWinPkg/AsiWinPkg.dec
+
+[LibraryClasses]
+  ArmLib
+  BaseLib
+  BaseMemoryLib
+  DebugLib
+  FdtLib
+  HobLib
+  MemoryAllocationLib
+  PcdLib
+  PrintLib
+  SerialPortLib
+  UefiBootServicesTableLib
+  UefiDriverEntryPoint
+
+[Protocols]
+  gEfiSmbiosProtocolGuid        ## CONSUMES
+
+[Guids]
+  gFdtHobGuid                   ## CONSUMES
+
+[FixedPcd]
+  gAsiWinTokenSpaceGuid.PcdAsiWinSocTarget
+  gAsiWinTokenSpaceGuid.PcdAsiWinDefaultCoreCount
+
+[Pcd]
+  gArmTokenSpaceGuid.PcdSystemMemoryBase
+  gArmTokenSpaceGuid.PcdSystemMemorySize
+
+[Depex]
+  gEfiSmbiosProtocolGuid

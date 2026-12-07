@@ -1,0 +1,88 @@
+;
+; AppleBt.inf - Dedicated Standalone DCH Class=Bluetooth PCIe BTHX Transport
+;               Driver INF for Apple Silicon Broadcom BCM4378 / BCM4387 / BCM4388
+;               Bluetooth 5.3 Converged IPC Controllers on Windows 11 ARM64.
+;
+; Runs as dedicated KMDF driver AppleBt.sys (Service=AppleBt, isolated from
+; AppleWlanBt.sys WiFiCx/NetAdapterCx) and enumerates a static MS_BTHX_BTHMINI
+; child PDO so Windows BTHMINI.SYS / BTHPORT.SYS binds natively over IOCTL_BTHX_*.
+;
+; Matches:
+;   - PCI\VEN_14E4&DEV_5F69 : Broadcom BCM4378 Bluetooth PCIe (Apple M1)
+;   - PCI\VEN_14E4&DEV_5F71 : Broadcom BCM4387 Bluetooth 5.3 PCIe (M2 Air/Pro/Max)
+;   - PCI\VEN_14E4&DEV_5F72 : Broadcom BCM4388 Bluetooth 5.3 PCIe (M2/M3/M4 Max)
+;   - ACPI\BCM4378BT / ACPI\BCM4387BT / ACPI\BCM4388BT : ACPI fallback IDs
+;
+
+[Version]
+Signature   = "$WINDOWS NT$"
+Class       = Bluetooth
+ClassGuid   = {e0cbf06c-cd8b-4647-bb8a-263b43f0f974}
+Provider    = %ProviderName%
+DriverVer   = 12/07/2026,1.0.0.19
+CatalogFile = AppleBt.cat
+PnpLockdown = 1
+
+[DestinationDirs]
+DefaultDestDir = 13
+
+[SourceDisksNames]
+1 = %DiskName%,,,
+
+[SourceDisksFiles]
+AppleBt.sys = 1
+
+[Manufacturer]
+%ProviderName% = AppleBtModels,NTarm64.10.0...22000
+
+[AppleBtModels.NTarm64.10.0...22000]
+; Exact Apple SUBSYS Hardware IDs (rank 0x00FF0000) so Class=Bluetooth outranks
+; generic DEV_5F* fallback entries in AppleWlanBt.inf when both INFs are staged.
+%Bcm4378Bt.DeviceDesc% = AppleBt_Install, PCI\VEN_14E4&DEV_5F69&SUBSYS_4378106B
+%Bcm4387Bt.DeviceDesc% = AppleBt_Install, PCI\VEN_14E4&DEV_5F71&SUBSYS_4387106B
+%Bcm4388Bt.DeviceDesc% = AppleBt_Install, PCI\VEN_14E4&DEV_5F72&SUBSYS_4388106B
+%Bcm4378Bt.DeviceDesc% = AppleBt_Install, PCI\VEN_14E4&DEV_5F69
+%Bcm4387Bt.DeviceDesc% = AppleBt_Install, PCI\VEN_14E4&DEV_5F71
+%Bcm4388Bt.DeviceDesc% = AppleBt_Install, PCI\VEN_14E4&DEV_5F72
+%Bcm4378Bt.DeviceDesc% = AppleBt_Install, ACPI\BCM4378BT
+%Bcm4387Bt.DeviceDesc% = AppleBt_Install, ACPI\BCM4387BT
+%Bcm4388Bt.DeviceDesc% = AppleBt_Install, ACPI\BCM4388BT
+
+[AppleBt_Install.NT]
+CopyFiles = AppleBt_CopyFiles
+
+[AppleBt_Install.NT.HW]
+AddReg = AppleBt_Msi.Reg
+
+[AppleBt_Install.NT.Services]
+AddService = AppleBt,0x00000002,AppleBt_Service
+
+[AppleBt_Install.NT.Wdf]
+KmdfService = AppleBt,AppleBt_Wdf
+
+[AppleBt_CopyFiles]
+AppleBt.sys
+
+[AppleBt_Msi.Reg]
+HKR, "Interrupt Management", 0x00000010
+HKR, "Interrupt Management\MessageSignaledInterruptProperties", 0x00000010
+HKR, "Interrupt Management\MessageSignaledInterruptProperties", MSISupported, 0x00010001, 1
+HKR, "Interrupt Management\MessageSignaledInterruptProperties", MessageNumberLimit, 0x00010001, 1
+
+[AppleBt_Service]
+DisplayName   = %AppleBt.ServiceDesc%
+ServiceType   = 1                   ; SERVICE_KERNEL_DRIVER
+StartType     = 3                   ; SERVICE_DEMAND_START
+ErrorControl  = 1                   ; SERVICE_ERROR_NORMAL
+ServiceBinary = %13%\AppleBt.sys
+
+[AppleBt_Wdf]
+KmdfLibraryVersion = 1.33
+
+[Strings]
+ProviderName         = "Apple Silicon Windows 11 Project"
+DiskName             = "Apple Silicon Broadcom Bluetooth 5.3 PCIe Driver"
+Bcm4378Bt.DeviceDesc = "Apple Broadcom BCM4378 Bluetooth PCIe Transport (BTHX)"
+Bcm4387Bt.DeviceDesc = "Apple Broadcom BCM4387 Bluetooth 5.3 PCIe Transport (BTHX)"
+Bcm4388Bt.DeviceDesc = "Apple Broadcom BCM4388 Bluetooth 5.3 PCIe Transport (BTHX)"
+AppleBt.ServiceDesc  = "Apple Silicon Broadcom Bluetooth 5.3 PCIe BTHX Transport"

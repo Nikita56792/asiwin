@@ -1,0 +1,81 @@
+MIT License
+
+Copyright (c) 2026 Nikita Syzdykov and AsiWin Contributors
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.
+
+===============================================================================
+THIRD-PARTY ATTRIBUTIONS & COMPONENT LICENSES
+===============================================================================
+
+AsiWin builds on and interoperates with open-source research and projects from
+the Apple Silicon, UEFI, and graphics communities:
+
+1. Asahi Linux / m1n1 (MIT License)
+   https://github.com/AsahiLinux/m1n1
+   Hardware documentation, device-tree conventions, and the upstream EL2
+   hypervisor/bootloader foundation extended by AsiWin Windows mode.
+
+2. TianoCore EDK2 (BSD-2-Clause-Patent License)
+   https://github.com/tianocore/edk2
+   UEFI firmware framework. Files under `firmware/AsiWinPkg/` and select
+   driver modules explicitly carrying `SPDX-License-Identifier: BSD-2-Clause-Patent`
+   are licensed under BSD-2-Clause-Patent for upstream EDK2 compatibility.
+
+3. Aurora Silicon / Borealis Glass
+   Community research and reference WDDM architecture for Apple Silicon GPU
+   enablement on Windows ARM64.
+
+4. Mesa / Honeykrisp & Asahi DRM UAPI (MIT License)
+   https://mesa3d.org
+   Vulkan / DRM UAPI structures and shader-compiler interoperability conventions
+   referenced by `drivers/apple-agx-vk/`.
+
+5. ACPICA (`iasl`)
+   Used as a build/verification tool for compiling and validating generated
+   ACPI DSDT tables.
+
+Where an individual source file includes an explicit `SPDX-License-Identifier`
+header, that identifier governs that file.
+
+===============================================================================
+PROPRIETARY FIRMWARE & OPERATING SYSTEM DISCLAIMER
+===============================================================================
+
+This repository contains ONLY original source code, documentation, scripts,
+ACPI/UEFI definitions, and open-source build/test infrastructure.
+
+- NO proprietary Apple firmware files (including Wi-Fi/Bluetooth `.trxse`,
+  `.trx`, `.clmb`, `.txcb`, `.ptb`, `.bin`, ISP, DCP, or MTP firmware), macOS
+  binaries, or IM4P/IPSW payloads are included in or redistributed by this
+  repository.
+- NO Microsoft Windows operating system images (`.iso`, `.wim`, `.esd`),
+  Windows binaries, or Windows Driver Kit (WDK) proprietary headers/libraries
+  are included in or redistributed by this repository.
+- Any vendor firmware required by Apple Silicon peripherals at runtime must be
+  extracted strictly read-only by the user from their own macOS installation on
+  their own hardware (for example via `tools/wdk_build/extract_macos_firmware.py`).
+- Windows 11 ARM64 must be obtained directly from Microsoft under a valid
+  Windows license.
+
+Apple, Mac, MacBook Air, Apple Silicon, and macOS are trademarks of Apple Inc.
+Microsoft and Windows are trademarks of Microsoft Corporation. Broadcom is a
+trademark of Broadcom Inc. AsiWin is an independent open-source project and is
+not affiliated with, sponsored by, or endorsed by Apple Inc. or Microsoft
+Corporation.

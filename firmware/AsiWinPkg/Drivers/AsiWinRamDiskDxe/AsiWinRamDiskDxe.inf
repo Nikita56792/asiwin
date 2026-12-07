@@ -1,0 +1,47 @@
+## @file
+#  AsiWinRamDiskDxe: FDT-described RAM disk registration driver for AsiWinPkg.
+#
+#  SPDX-License-Identifier: BSD-2-Clause-Patent
+##
+
+[Defines]
+  INF_VERSION                    = 0x0001001A
+  BASE_NAME                      = AsiWinRamDiskDxe
+  FILE_GUID                      = 8a14c5e2-3d97-4b60-9f18-6e2b7d40c3a5
+  MODULE_TYPE                    = DXE_DRIVER
+  VERSION_STRING                 = 1.0
+  ENTRY_POINT                    = AsiWinRamDiskEntry
+
+[Sources]
+  AsiWinRamDiskDxe.c
+
+[Packages]
+  EmbeddedPkg/EmbeddedPkg.dec
+  MdeModulePkg/MdeModulePkg.dec
+  MdePkg/MdePkg.dec
+  AsiWinPkg/AsiWinPkg.dec
+
+[LibraryClasses]
+  BaseLib
+  BaseMemoryLib
+  DebugLib
+  DxeServicesTableLib
+  PcdLib
+  UefiBootServicesTableLib
+  UefiDriverEntryPoint
+
+[Protocols]
+  gFdtClientProtocolGuid           ## CONSUMES
+  gEfiCpuArchProtocolGuid          ## CONSUMES
+  gEfiRamDiskProtocolGuid          ## CONSUMES
+
+[Guids]
+  gEfiVirtualDiskGuid              ## CONSUMES
+
+[FixedPcd]
+  gAsiWinTokenSpaceGuid.PcdAsiWinRamDiskType
+  gAsiWinTokenSpaceGuid.PcdAsiWinRamDiskVerify
+  gEfiMdeModulePkgTokenSpaceGuid.PcdDxeNxMemoryProtectionPolicy
+
+[Depex]
+  gFdtClientProtocolGuid AND gEfiCpuArchProtocolGuid AND gEfiRamDiskProtocolGuid

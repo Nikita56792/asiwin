@@ -1,0 +1,117 @@
+# ============================================================================
+# AsiWin (.gitignore) — Native Bare-Metal Windows 11 ARM64 on Apple Silicon
+# Strictly excludes build outputs, caches, keys/certs, upstream checkouts,
+# and ALL proprietary Apple / Microsoft firmware & OS images.
+# ============================================================================
+
+# --- OS & Editor Metadata ---
+.DS_Store
+._*
+Thumbs.db
+Desktop.ini
+*.swp
+*.swo
+*~
+.idea/
+.vscode/
+
+# --- Compiled Host C Test Binaries (extensionless test_* binaries) ---
+# Must appear before extension-specific ignore rules below.
+test_*
+!test_*.*
+
+# --- Build Outputs, Object Files & Compiled Binaries ---
+build/
+out/
+dist/
+*.o
+*.obj
+*.a
+*.lib
+*.dll
+*.exe
+*.sys
+*.cat
+*.pdb
+*.ilk
+*.exp
+*.so
+*.dylib
+*.dSYM/
+*.map
+*.lst
+
+# --- Python Environments, Bytecode & Test Caches ---
+.venv/
+venv/
+.pytest_cache/
+__pycache__/
+*.py[cod]
+*$py.class
+.mypy_cache/
+.ruff_cache/
+*.egg-info/
+.coverage
+htmlcov/
+
+# --- Signing Certificates, Private Keys & Secrets ---
+*.cer
+*.crt
+*.pfx
+*.p12
+*.key
+*.pem
+*.pvk
+*.spc
+*.snk
+*.jks
+.env
+.env.*
+
+# --- SwiftPM & macOS Installer Bundles / Packages ---
+.swiftpm/
+installer/.build/
+installer/dist/
+installer/*.dmg
+installer/*.app/
+installer/*.pkg
+*.dmg
+*.pkg
+*.app/
+
+# --- Logs & Temporary Files ---
+*.log
+*.tmp
+*.temp
+*.bak
+
+# --- Compiled Firmware, ACPI AML & Disk Images ---
+firmware/build/
+*.fd
+*.efi
+*.aml
+*.img
+*.raw
+*.qcow2
+*.vhdx
+*.vhd
+*.vmdk
+
+# --- Upstream Reference Checkouts (never vendor multi-hundred-MB upstream repos) ---
+/source/
+
+# --- Proprietary Apple & Microsoft Firmware / OS Blobs (NEVER redistribute) ---
+*.trxse
+*.trx
+*.clmb
+*.txcb
+*.ptb
+*.im4p
+*.ipsw
+*.iso
+*.wim
+*.esd
+*.bin
+*.nvram
+firmware-pack/
+wdk-signed/

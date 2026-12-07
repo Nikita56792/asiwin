@@ -1,0 +1,8282 @@
+{
+  "schema_version": 1,
+  "source": "mac14_2_adt_live.bin",
+  "platform": {
+    "model": "Mac14,2",
+    "target_type": "J413",
+    "target_sub_type": "J413AP",
+    "platform_name": "t8112",
+    "marketing_name": "MacBook Air (13-inch, M2)",
+    "soc": "T8112",
+    "chip_id": "0x8112",
+    "board_id": "0x28",
+    "soc_generation": "H14",
+    "chip_revision": "0x11",
+    "fuse_revision": "0x6",
+    "die_count": 1,
+    "pa_bits": 36,
+    "ref_clock_hz": 24000000,
+    "dram": {
+      "base": "0x800000000",
+      "size": "0x400000000",
+      "size_gb": 16,
+      "type": "LPDDR5",
+      "ecc": false
+    },
+    "vram_framebuffer": {
+      "index": 0,
+      "raw_addr": "0xbe18b0000",
+      "base": "0xbe18b0000",
+      "size": "0x3f70000"
+    },
+    "pram": {
+      "index": 0,
+      "raw_addr": "0xbe6c30000",
+      "base": "0xbe6c30000",
+      "size": "0x188000"
+    },
+    "vgic_hypervisor_36bit": {
+      "gicd_base": "0xf00000000",
+      "gicd_size": "0x10000",
+      "gicr_base": "0xf10000000",
+      "gicr_stride": "0x20000",
+      "gits_base": "0xf20000000",
+      "note": "Chosen by m1n1 hypervisor for 36-bit PA SoCs",
+      "gicr_total_size": "0x100000"
+    },
+    "firmware_version": "mBoot-20457.1.29"
+  },
+  "cpu_topology": {
+    "max_cpus": 8,
+    "cluster_count": 2,
+    "e_core_count": 4,
+    "p_core_count": 4,
+    "layout_summary": "4E + 4P (8 cores, 2 clusters)",
+    "clusters": [
+      {
+        "cluster_id": 0,
+        "type": "E",
+        "efficiency_class": 0,
+        "dts_compatible": "apple,blizzard",
+        "midr_part": "0x32",
+        "l2_cache_bytes": 4194304,
+        "l2_cache_mb": 4,
+        "l1i_cache_bytes_arch": 131072,
+        "l1d_cache_bytes_arch": 65536,
+        "cores": [
+          0,
+          1,
+          2,
+          3
+        ],
+        "mpidrs": [
+          "0x0",
+          "0x1",
+          "0x2",
+          "0x3"
+        ],
+        "core_count": 4
+      },
+      {
+        "cluster_id": 1,
+        "type": "P",
+        "efficiency_class": 1,
+        "dts_compatible": "apple,avalanche",
+        "midr_part": "0x33",
+        "l2_cache_bytes": 16777216,
+        "l2_cache_mb": 16,
+        "l1i_cache_bytes_arch": 196608,
+        "l1d_cache_bytes_arch": 131072,
+        "cores": [
+          4,
+          5,
+          6,
+          7
+        ],
+        "mpidrs": [
+          "0x10100",
+          "0x10101",
+          "0x10102",
+          "0x10103"
+        ],
+        "core_count": 4
+      }
+    ],
+    "cpus": [
+      {
+        "cpu_id": 0,
+        "name": "cpu0@0",
+        "die_id": 0,
+        "cluster_id": 0,
+        "cluster_core_id": 0,
+        "cluster_type": "E",
+        "efficiency_class": 0,
+        "adt_reg": "0x0",
+        "mpidr": "0x0",
+        "adt_compatible": [
+          "apple,blizzard",
+          "ARM,v8"
+        ],
+        "dts_compatible": "apple,blizzard",
+        "midr_part": "0x32",
+        "irq": 71,
+        "l2_cache_bytes": 4194304,
+        "cpu_impl_reg": {
+          "base": "0x210050000",
+          "size": "0x9010"
+        },
+        "acc_impl_reg": {
+          "base": "0x210f00000",
+          "size": "0x40088"
+        },
+        "cpm_impl_reg": {
+          "base": "0x210e40000",
+          "size": "0x9010"
+        },
+        "coresight_reg": {
+          "base": "0x210010000",
+          "size": "0x300c8"
+        }
+      },
+      {
+        "cpu_id": 1,
+        "name": "cpu1@1",
+        "die_id": 0,
+        "cluster_id": 0,
+        "cluster_core_id": 1,
+        "cluster_type": "E",
+        "efficiency_class": 0,
+        "adt_reg": "0x1",
+        "mpidr": "0x1",
+        "adt_compatible": [
+          "apple,blizzard",
+          "ARM,v8"
+        ],
+        "dts_compatible": "apple,blizzard",
+        "midr_part": "0x32",
+        "irq": 74,
+        "l2_cache_bytes": 4194304,
+        "cpu_impl_reg": {
+          "base": "0x210150000",
+          "size": "0x9010"
+        },
+        "acc_impl_reg": {
+          "base": "0x210f00000",
+          "size": "0x40088"
+        },
+        "cpm_impl_reg": {
+          "base": "0x210e40000",
+          "size": "0x9010"
+        },
+        "coresight_reg": {
+          "base": "0x210110000",
+          "size": "0x300c8"
+        }
+      },
+      {
+        "cpu_id": 2,
+        "name": "cpu2@2",
+        "die_id": 0,
+        "cluster_id": 0,
+        "cluster_core_id": 2,
+        "cluster_type": "E",
+        "efficiency_class": 0,
+        "adt_reg": "0x2",
+        "mpidr": "0x2",
+        "adt_compatible": [
+          "apple,blizzard",
+          "ARM,v8"
+        ],
+        "dts_compatible": "apple,blizzard",
+        "midr_part": "0x32",
+        "irq": 77,
+        "l2_cache_bytes": 4194304,
+        "cpu_impl_reg": {
+          "base": "0x210250000",
+          "size": "0x9010"
+        },
+        "acc_impl_reg": {
+          "base": "0x210f00000",
+          "size": "0x40088"
+        },
+        "cpm_impl_reg": {
+          "base": "0x210e40000",
+          "size": "0x9010"
+        },
+        "coresight_reg": {
+          "base": "0x210210000",
+          "size": "0x300c8"
+        }
+      },
+      {
+        "cpu_id": 3,
+        "name": "cpu3@3",
+        "die_id": 0,
+        "cluster_id": 0,
+        "cluster_core_id": 3,
+        "cluster_type": "E",
+        "efficiency_class": 0,
+        "adt_reg": "0x3",
+        "mpidr": "0x3",
+        "adt_compatible": [
+          "apple,blizzard",
+          "ARM,v8"
+        ],
+        "dts_compatible": "apple,blizzard",
+        "midr_part": "0x32",
+        "irq": 80,
+        "l2_cache_bytes": 4194304,
+        "cpu_impl_reg": {
+          "base": "0x210350000",
+          "size": "0x9010"
+        },
+        "acc_impl_reg": {
+          "base": "0x210f00000",
+          "size": "0x40088"
+        },
+        "cpm_impl_reg": {
+          "base": "0x210e40000",
+          "size": "0x9010"
+        },
+        "coresight_reg": {
+          "base": "0x210310000",
+          "size": "0x300c8"
+        }
+      },
+      {
+        "cpu_id": 4,
+        "name": "cpu4@100",
+        "die_id": 0,
+        "cluster_id": 1,
+        "cluster_core_id": 0,
+        "cluster_type": "P",
+        "efficiency_class": 1,
+        "adt_reg": "0x100",
+        "mpidr": "0x10100",
+        "adt_compatible": [
+          "apple,avalanche",
+          "ARM,v8"
+        ],
+        "dts_compatible": "apple,avalanche",
+        "midr_part": "0x33",
+        "irq": 102,
+        "l2_cache_bytes": 16777216,
+        "cpu_impl_reg": {
+          "base": "0x211050000",
+          "size": "0x9010"
+        },
+        "acc_impl_reg": {
+          "base": "0x211f00000",
+          "size": "0x40088"
+        },
+        "cpm_impl_reg": {
+          "base": "0x211e40000",
+          "size": "0x9010"
+        },
+        "coresight_reg": {
+          "base": "0x211010000",
+          "size": "0x300c8"
+        }
+      },
+      {
+        "cpu_id": 5,
+        "name": "cpu5@101",
+        "die_id": 0,
+        "cluster_id": 1,
+        "cluster_core_id": 1,
+        "cluster_type": "P",
+        "efficiency_class": 1,
+        "adt_reg": "0x101",
+        "mpidr": "0x10101",
+        "adt_compatible": [
+          "apple,avalanche",
+          "ARM,v8"
+        ],
+        "dts_compatible": "apple,avalanche",
+        "midr_part": "0x33",
+        "irq": 105,
+        "l2_cache_bytes": 16777216,
+        "cpu_impl_reg": {
+          "base": "0x211150000",
+          "size": "0x9010"
+        },
+        "acc_impl_reg": {
+          "base": "0x211f00000",
+          "size": "0x40088"
+        },
+        "cpm_impl_reg": {
+          "base": "0x211e40000",
+          "size": "0x9010"
+        },
+        "coresight_reg": {
+          "base": "0x211110000",
+          "size": "0x300c8"
+        }
+      },
+      {
+        "cpu_id": 6,
+        "name": "cpu6@102",
+        "die_id": 0,
+        "cluster_id": 1,
+        "cluster_core_id": 2,
+        "cluster_type": "P",
+        "efficiency_class": 1,
+        "adt_reg": "0x102",
+        "mpidr": "0x10102",
+        "adt_compatible": [
+          "apple,avalanche",
+          "ARM,v8"
+        ],
+        "dts_compatible": "apple,avalanche",
+        "midr_part": "0x33",
+        "irq": 108,
+        "l2_cache_bytes": 16777216,
+        "cpu_impl_reg": {
+          "base": "0x211250000",
+          "size": "0x9010"
+        },
+        "acc_impl_reg": {
+          "base": "0x211f00000",
+          "size": "0x40088"
+        },
+        "cpm_impl_reg": {
+          "base": "0x211e40000",
+          "size": "0x9010"
+        },
+        "coresight_reg": {
+          "base": "0x211210000",
+          "size": "0x300c8"
+        }
+      },
+      {
+        "cpu_id": 7,
+        "name": "cpu7@103",
+        "die_id": 0,
+        "cluster_id": 1,
+        "cluster_core_id": 3,
+        "cluster_type": "P",
+        "efficiency_class": 1,
+        "adt_reg": "0x103",
+        "mpidr": "0x10103",
+        "adt_compatible": [
+          "apple,avalanche",
+          "ARM,v8"
+        ],
+        "dts_compatible": "apple,avalanche",
+        "midr_part": "0x33",
+        "irq": 111,
+        "l2_cache_bytes": 16777216,
+        "cpu_impl_reg": {
+          "base": "0x211350000",
+          "size": "0x9010"
+        },
+        "acc_impl_reg": {
+          "base": "0x211f00000",
+          "size": "0x40088"
+        },
+        "cpm_impl_reg": {
+          "base": "0x211e40000",
+          "size": "0x9010"
+        },
+        "coresight_reg": {
+          "base": "0x211310000",
+          "size": "0x300c8"
+        }
+      }
+    ]
+  },
+  "arm_io_ranges": [
+    {
+      "child_addr": "0x0",
+      "parent_addr": "0x200000000",
+      "size": "0x100000000"
+    },
+    {
+      "child_addr": "0x380000000",
+      "parent_addr": "0x380000000",
+      "size": "0x180000000"
+    },
+    {
+      "child_addr": "0x500000000",
+      "parent_addr": "0x500000000",
+      "size": "0x180000000"
+    },
+    {
+      "child_addr": "0x400000000",
+      "parent_addr": "0x400000000",
+      "size": "0x80000000"
+    },
+    {
+      "child_addr": "0x480000000",
+      "parent_addr": "0x480000000",
+      "size": "0x80000000"
+    },
+    {
+      "child_addr": "0x580000000",
+      "parent_addr": "0x580000000",
+      "size": "0x80000000"
+    },
+    {
+      "child_addr": "0x600000000",
+      "parent_addr": "0x600000000",
+      "size": "0x80000000"
+    },
+    {
+      "child_addr": "0x680000000",
+      "parent_addr": "0x680000000",
+      "size": "0x80000000"
+    },
+    {
+      "child_addr": "0x6a0000000",
+      "parent_addr": "0x6a0000000",
+      "size": "0x20000000"
+    },
+    {
+      "child_addr": "0x6c0000000",
+      "parent_addr": "0x6c0000000",
+      "size": "0x40000000"
+    },
+    {
+      "child_addr": "0x700000000",
+      "parent_addr": "0x700000000",
+      "size": "0x80000000"
+    }
+  ],
+  "core": {
+    "aic": {
+      "node": "aic",
+      "version": 2,
+      "compatible": [
+        "aic,2"
+      ],
+      "dts_compatible": "apple,t8112-aic2",
+      "base": "0x23b0c0000",
+      "size": "0x20000",
+      "event_offset": "0x8000",
+      "event_base": "0x23b0c8000",
+      "irq_cfg_offset": "0x2000",
+      "cap0_offset": "0x4",
+      "maxnumirq_offset": "0xc",
+      "main_cpus": 8,
+      "shared_timestamps": 16,
+      "timebase": {
+        "index": 0,
+        "raw_addr": "0x23b0dc000",
+        "base": "0x23b0dc000",
+        "size": "0x1000"
+      }
+    },
+    "pmgr": {
+      "node": "pmgr",
+      "compatible": [
+        "pmgr1,t8112"
+      ],
+      "pmgr1_base": "0x23b700000",
+      "pmgr1_size": "0xcc000",
+      "mini_pmgr_base": "0x23d280000",
+      "mini_pmgr_size": "0x7c000",
+      "pmgr_base": "0x23b000000",
+      "pmgr_size": "0x70000",
+      "cpu_start_offset": "0x34000",
+      "cpu_start_base": "0x23b734000",
+      "irqs": [
+        644
+      ],
+      "reg_count": 77,
+      "primary_regs": [
+        {
+          "index": 0,
+          "raw_addr": "0x3b700000",
+          "base": "0x23b700000",
+          "size": "0xcc000"
+        },
+        {
+          "index": 1,
+          "raw_addr": "0x3d280000",
+          "base": "0x23d280000",
+          "size": "0x7c000"
+        },
+        {
+          "index": 2,
+          "raw_addr": "0x3b000000",
+          "base": "0x23b000000",
+          "size": "0x70000"
+        },
+        {
+          "index": 3,
+          "raw_addr": "0x3d200000",
+          "base": "0x23d200000",
+          "size": "0x7c000"
+        },
+        {
+          "index": 4,
+          "raw_addr": "0x3d004000",
+          "base": "0x23d004000",
+          "size": "0x1000"
+        },
+        {
+          "index": 5,
+          "raw_addr": "0x10e20000",
+          "base": "0x210e20000",
+          "size": "0x2000"
+        }
+      ]
+    },
+    "watchdog": {
+      "node": "wdt",
+      "compatible": [
+        "wdt,t8101",
+        "wdt,s5l8960x"
+      ],
+      "base": "0x23d2b0000",
+      "size": "0x4000",
+      "irq": 379,
+      "irqs": [
+        379,
+        0
+      ],
+      "regs": [
+        {
+          "index": 0,
+          "raw_addr": "0x3d2b0000",
+          "base": "0x23d2b0000",
+          "size": "0x4000"
+        },
+        {
+          "index": 1,
+          "raw_addr": "0x3d2bc218",
+          "base": "0x23d2bc218",
+          "size": "0x4"
+        },
+        {
+          "index": 2,
+          "raw_addr": "0x3d2b8008",
+          "base": "0x23d2b8008",
+          "size": "0x4"
+        },
+        {
+          "index": 3,
+          "raw_addr": "0x3d2b800c",
+          "base": "0x23d2b800c",
+          "size": "0x4"
+        },
+        {
+          "index": 4,
+          "raw_addr": "0x3d2b8020",
+          "base": "0x23d2b8020",
+          "size": "0x4"
+        }
+      ]
+    },
+    "uart0": {
+      "node": "uart0",
+      "compatible": [
+        "uart-1,samsung"
+      ],
+      "dts_compatible": "apple,s5l-uart",
+      "base": "0x235200000",
+      "size": "0x4000",
+      "irq": 739
+    },
+    "dockchannel_uart": {
+      "node": "dockchannel-uart",
+      "compatible": [],
+      "regs": [
+        {
+          "index": 0,
+          "raw_addr": "0x3d128000",
+          "base": "0x23d128000",
+          "size": "0x10000"
+        },
+        {
+          "index": 1,
+          "raw_addr": "0x3d10c000",
+          "base": "0x23d10c000",
+          "size": "0x1000"
+        }
+      ],
+      "irqs": [
+        368
+      ]
+    }
+  },
+  "storage": {
+    "ans": {
+      "node": "ans",
+      "compatible": [
+        "iop,ascwrap-v4"
+      ],
+      "dts_compatible": "apple,t8112-nvme-ans2",
+      "nvme_layout": "NVME_T8103",
+      "controller_reg_index": 3,
+      "asc_base": "0x277400000",
+      "asc_size": "0x6c000",
+      "mailbox_base": "0x277408000",
+      "nvmmu_base": "0x27bcc0000",
+      "nvmmu_size": "0x60000",
+      "nvme_base": "0x27bcc0000",
+      "nvme_size": "0x60000",
+      "nvme_secure_bar": false,
+      "mailbox_irqs": [
+        718,
+        717,
+        720,
+        719
+      ],
+      "nvme_irq": 724,
+      "regs": [
+        {
+          "index": 0,
+          "raw_addr": "0x77400000",
+          "base": "0x277400000",
+          "size": "0x6c000"
+        },
+        {
+          "index": 1,
+          "raw_addr": "0x77050000",
+          "base": "0x277050000",
+          "size": "0x4000"
+        },
+        {
+          "index": 2,
+          "raw_addr": "0x0",
+          "base": "0x200000000",
+          "size": "0x0"
+        },
+        {
+          "index": 3,
+          "raw_addr": "0x7bcc0000",
+          "base": "0x27bcc0000",
+          "size": "0x60000"
+        },
+        {
+          "index": 4,
+          "raw_addr": "0x79000000",
+          "base": "0x279000000",
+          "size": "0x1000000"
+        },
+        {
+          "index": 5,
+          "raw_addr": "0x7bb90000",
+          "base": "0x27bb90000",
+          "size": "0xc000"
+        },
+        {
+          "index": 6,
+          "raw_addr": "0x7bd47c00",
+          "base": "0x27bd47c00",
+          "size": "0x4000"
+        }
+      ]
+    },
+    "sart": {
+      "node": "sart-ans",
+      "compatible": [
+        "sart,coastguard"
+      ],
+      "dts_compatible": "apple,t8112-sart",
+      "sart_version": 3,
+      "base": "0x27bc50000",
+      "size": "0xc000",
+      "regs": [
+        {
+          "index": 0,
+          "raw_addr": "0x7bc50000",
+          "base": "0x27bc50000",
+          "size": "0xc000"
+        }
+      ]
+    }
+  },
+  "pcie0": {
+    "node": "apcie",
+    "compatible": [
+      "apcie,t8112"
+    ],
+    "ecam_base": "0x690000000",
+    "ecam_size": "0x10000000",
+    "rc_base": "0x680000000",
+    "rc_size": "0x4000",
+    "phy_base": "0x680080000",
+    "phy_size": "0x90000",
+    "phy_ip_base": "0x6800c0000",
+    "phy_ip_size": "0x28000",
+    "axi_base": "0x68c000000",
+    "axi_size": "0x4000",
+    "refclk_base": "0x23d2c8000",
+    "refclk_size": "0x1100",
+    "bus_range": [
+      0,
+      8
+    ],
+    "num_ports": 4,
+    "msi_address": "0xfffff000",
+    "msi_vector_offset": 793,
+    "irqs": [
+      781,
+      784,
+      787,
+      790
+    ],
+    "ranges": [
+      {
+        "flags": "0x43000000",
+        "space": "mmio64",
+        "prefetchable": true,
+        "bus_addr": "0x6a0000000",
+        "host_addr": "0x6a0000000",
+        "size": "0x20000000",
+        "translation_host_minus_bus": "0x0"
+      },
+      {
+        "flags": "0x2000000",
+        "space": "mmio32",
+        "prefetchable": false,
+        "bus_addr": "0xc0000000",
+        "host_addr": "0x6c0000000",
+        "size": "0x40000000",
+        "translation_host_minus_bus": "0x600000000"
+      }
+    ],
+    "ports": [
+      {
+        "port": 0,
+        "config_base": "0x681000000",
+        "config_size": "0x8000",
+        "ltssm_base": "0x681010000",
+        "ltssm_size": "0x1000",
+        "phy_base": "0x680084000",
+        "phy_size": "0x4000",
+        "phy_ip_base": "0x6800c8000",
+        "phy_ip_size": "0x6000",
+        "aux_base": "0x68100c000",
+        "aux_size": "0x4000"
+      },
+      {
+        "port": 1,
+        "config_base": "0x682000000",
+        "config_size": "0x8000",
+        "ltssm_base": "0x682010000",
+        "ltssm_size": "0x1000",
+        "phy_base": "0x680088000",
+        "phy_size": "0x4000",
+        "phy_ip_base": "0x6800d0000",
+        "phy_ip_size": "0x6000",
+        "aux_base": "0x68200c000",
+        "aux_size": "0x4000"
+      },
+      {
+        "port": 2,
+        "config_base": "0x683000000",
+        "config_size": "0x8000",
+        "ltssm_base": "0x683010000",
+        "ltssm_size": "0x1000",
+        "phy_base": "0x68008c000",
+        "phy_size": "0x4000",
+        "phy_ip_base": "0x6800d8000",
+        "phy_ip_size": "0x6000",
+        "aux_base": "0x68300c000",
+        "aux_size": "0x4000"
+      },
+      {
+        "port": 3,
+        "config_base": "0x684000000",
+        "config_size": "0x8000",
+        "ltssm_base": "0x684010000",
+        "ltssm_size": "0x1000",
+        "phy_base": "0x680090000",
+        "phy_size": "0x4000",
+        "phy_ip_base": "0x6800e0000",
+        "phy_ip_size": "0x6000",
+        "aux_base": "0x68400c000",
+        "aux_size": "0x4000"
+      }
+    ],
+    "darts": [
+      {
+        "node": "dart-apcie0",
+        "compatible": [
+          "dart,t8110"
+        ],
+        "regs": [
+          {
+            "index": 0,
+            "raw_addr": "0x681008000",
+            "base": "0x681008000",
+            "size": "0x4000"
+          }
+        ],
+        "irqs": [
+          782
+        ],
+        "mappers": [
+          "mapper-apcie0-wlan",
+          "mapper-apcie0-bt"
+        ],
+        "mapper_details": [
+          {
+            "node": "mapper-apcie0-wlan",
+            "sid": null,
+            "compatible": [
+              "iommu-mapper"
+            ]
+          },
+          {
+            "node": "mapper-apcie0-bt",
+            "sid": null,
+            "compatible": [
+              "iommu-mapper"
+            ]
+          }
+        ],
+        "sid_count": 3,
+        "vm_base": "0x100000",
+        "vm_size": "0xbfe00000"
+      }
+    ],
+    "piodma": [],
+    "endpoints": [
+      {
+        "bridge": "pci-bridge0",
+        "apcie_port": 0,
+        "bridge_msi_vector_base": 0,
+        "bridge_msi_vectors": 8,
+        "bridge_max_link_speed": 2,
+        "node": "wlan",
+        "unit_string": "00000000",
+        "device_type": "pcie-device",
+        "compatible": [
+          "wlan-pcie,bcm4387",
+          "wlan-pcie,bcm"
+        ]
+      },
+      {
+        "bridge": "pci-bridge0",
+        "apcie_port": 0,
+        "bridge_msi_vector_base": 0,
+        "bridge_msi_vectors": 8,
+        "bridge_max_link_speed": 2,
+        "node": "bluetooth-pcie",
+        "unit_string": "00000001",
+        "device_type": "pcie-device",
+        "compatible": [
+          "wlan-pcie,bcm4387",
+          "wlan-pcie,bcm"
+        ]
+      }
+    ]
+  },
+  "usb4_thunderbolt": {
+    "apciec": [
+      {
+        "index": 0,
+        "node": "apciec0",
+        "compatible": [
+          "apciec,t8103"
+        ],
+        "ecam_base": "0x3b0000000",
+        "ecam_size": "0x10000000",
+        "bus_range": [
+          0,
+          128
+        ],
+        "msi_address": "0xfffff000",
+        "msi_vector_offset": 992,
+        "irqs": [
+          1024
+        ],
+        "ranges": [
+          {
+            "flags": "0x43000000",
+            "space": "mmio64",
+            "prefetchable": true,
+            "bus_addr": "0x400000000",
+            "host_addr": "0x400000000",
+            "size": "0x80000000",
+            "translation_host_minus_bus": "0x0"
+          },
+          {
+            "flags": "0x2000000",
+            "space": "mmio32",
+            "prefetchable": false,
+            "bus_addr": "0x80000000",
+            "host_addr": "0x480000000",
+            "size": "0x40000000",
+            "translation_host_minus_bus": "0x400000000"
+          },
+          {
+            "flags": "0x42000000",
+            "space": "mmio32",
+            "prefetchable": true,
+            "bus_addr": "0xc0000000",
+            "host_addr": "0x4c0000000",
+            "size": "0x40000000",
+            "translation_host_minus_bus": "0x400000000"
+          }
+        ],
+        "regs": [
+          {
+            "index": 0,
+            "raw_addr": "0x3b0000000",
+            "base": "0x3b0000000",
+            "size": "0x10000000"
+          },
+          {
+            "index": 1,
+            "raw_addr": "0x3a0000000",
+            "base": "0x3a0000000",
+            "size": "0x4000"
+          },
+          {
+            "index": 2,
+            "raw_addr": "0x3a1000000",
+            "base": "0x3a1000000",
+            "size": "0x8000"
+          },
+          {
+            "index": 3,
+            "raw_addr": "0x3a0004000",
+            "base": "0x3a0004000",
+            "size": "0x4000"
+          },
+          {
+            "index": 4,
+            "raw_addr": "0x3a0200000",
+            "base": "0x3a0200000",
+            "size": "0x4000"
+          }
+        ],
+        "dart": {
+          "node": "dart-apciec0",
+          "compatible": [
+            "dart,t8110"
+          ],
+          "regs": [
+            {
+              "index": 0,
+              "raw_addr": "0x3a1008000",
+              "base": "0x3a1008000",
+              "size": "0x4000"
+            }
+          ],
+          "irqs": [
+            1025
+          ],
+          "mappers": [
+            "mapper-pciec0-piodma"
+          ],
+          "mapper_details": [
+            {
+              "node": "mapper-pciec0-piodma",
+              "sid": 15,
+              "compatible": [
+                "iommu-mapper"
+              ]
+            }
+          ],
+          "sid_count": 64,
+          "vm_base": "0x0",
+          "vm_size": "0x100000000"
+        },
+        "piodma": {
+          "node": "apciec0-piodma",
+          "compatible": [
+            "pciec-apiodma,t8103"
+          ],
+          "regs": [
+            {
+              "index": 0,
+              "raw_addr": "0x3a2000000",
+              "base": "0x3a2000000",
+              "size": "0x4000"
+            },
+            {
+              "index": 1,
+              "raw_addr": "0x3a2004000",
+              "base": "0x3a2004000",
+              "size": "0x4000"
+            },
+            {
+              "index": 2,
+              "raw_addr": "0x3a2008000",
+              "base": "0x3a2008000",
+              "size": "0x4000"
+            },
+            {
+              "index": 3,
+              "raw_addr": "0x3a0008000",
+              "base": "0x3a0008000",
+              "size": "0x4000"
+            }
+          ],
+          "irqs": [
+            1026
+          ]
+        },
+        "acio": {
+          "node": "acio0",
+          "compatible": [
+            "acio"
+          ],
+          "regs": [
+            {
+              "index": 0,
+              "raw_addr": "0x381f00000",
+              "base": "0x381f00000",
+              "size": "0x100000"
+            },
+            {
+              "index": 1,
+              "raw_addr": "0x381db0000",
+              "base": "0x381db0000",
+              "size": "0x30004"
+            },
+            {
+              "index": 2,
+              "raw_addr": "0x381ac0000",
+              "base": "0x381ac0000",
+              "size": "0x4000"
+            },
+            {
+              "index": 3,
+              "raw_addr": "0x381ac4000",
+              "base": "0x381ac4000",
+              "size": "0x4000"
+            },
+            {
+              "index": 4,
+              "raw_addr": "0x381ac8000",
+              "base": "0x381ac8000",
+              "size": "0x4000"
+            },
+            {
+              "index": 5,
+              "raw_addr": "0x381e44000",
+              "base": "0x381e44000",
+              "size": "0x4000"
+            }
+          ],
+          "irqs": [
+            1050,
+            1051,
+            1052,
+            1053,
+            1054,
+            1055,
+            1056,
+            1057,
+            1058,
+            1059,
+            1060,
+            1061,
+            1038,
+            1039,
+            1040,
+            1041,
+            1042,
+            1043,
+            1044,
+            1045,
+            1046,
+            1047,
+            1048,
+            1049
+          ]
+        },
+        "dart_acio": {
+          "node": "dart-acio0",
+          "compatible": [
+            "dart,t8110"
+          ],
+          "regs": [
+            {
+              "index": 0,
+              "raw_addr": "0x381a80000",
+              "base": "0x381a80000",
+              "size": "0x4000"
+            }
+          ],
+          "irqs": [
+            1065
+          ],
+          "mappers": [
+            "mapper-acio0"
+          ],
+          "mapper_details": [
+            {
+              "node": "mapper-acio0",
+              "sid": 1,
+              "compatible": [
+                "iommu-mapper"
+              ]
+            }
+          ],
+          "sid_count": 16,
+          "vm_base": "0x0",
+          "vm_size": "0xffff0000"
+        },
+        "acio_cpu": {
+          "node": "acio-cpu0",
+          "compatible": [
+            "iop,mxwrap-acio"
+          ],
+          "regs": [
+            {
+              "index": 0,
+              "raw_addr": "0x381108000",
+              "base": "0x381108000",
+              "size": "0x4000"
+            },
+            {
+              "index": 1,
+              "raw_addr": "0x381100000",
+              "base": "0x381100000",
+              "size": "0x4000"
+            }
+          ],
+          "irqs": [
+            1068,
+            1067,
+            1070,
+            1069
+          ]
+        }
+      },
+      {
+        "index": 1,
+        "node": "apciec1",
+        "compatible": [
+          "apciec,t8103"
+        ],
+        "ecam_base": "0x530000000",
+        "ecam_size": "0x10000000",
+        "bus_range": [
+          0,
+          128
+        ],
+        "msi_address": "0xfffff000",
+        "msi_vector_offset": 1073,
+        "irqs": [
+          1105
+        ],
+        "ranges": [
+          {
+            "flags": "0x43000000",
+            "space": "mmio64",
+            "prefetchable": true,
+            "bus_addr": "0x580000000",
+            "host_addr": "0x580000000",
+            "size": "0x80000000",
+            "translation_host_minus_bus": "0x0"
+          },
+          {
+            "flags": "0x2000000",
+            "space": "mmio32",
+            "prefetchable": false,
+            "bus_addr": "0x100000",
+            "host_addr": "0x600100000",
+            "size": "0x3ff00000",
+            "translation_host_minus_bus": "0x600000000"
+          },
+          {
+            "flags": "0x42000000",
+            "space": "mmio32",
+            "prefetchable": true,
+            "bus_addr": "0x40000000",
+            "host_addr": "0x640000000",
+            "size": "0x40000000",
+            "translation_host_minus_bus": "0x600000000"
+          }
+        ],
+        "regs": [
+          {
+            "index": 0,
+            "raw_addr": "0x530000000",
+            "base": "0x530000000",
+            "size": "0x10000000"
+          },
+          {
+            "index": 1,
+            "raw_addr": "0x520000000",
+            "base": "0x520000000",
+            "size": "0x4000"
+          },
+          {
+            "index": 2,
+            "raw_addr": "0x521000000",
+            "base": "0x521000000",
+            "size": "0x8000"
+          },
+          {
+            "index": 3,
+            "raw_addr": "0x520004000",
+            "base": "0x520004000",
+            "size": "0x4000"
+          },
+          {
+            "index": 4,
+            "raw_addr": "0x520200000",
+            "base": "0x520200000",
+            "size": "0x4000"
+          }
+        ],
+        "dart": {
+          "node": "dart-apciec1",
+          "compatible": [
+            "dart,t8110"
+          ],
+          "regs": [
+            {
+              "index": 0,
+              "raw_addr": "0x521008000",
+              "base": "0x521008000",
+              "size": "0x4000"
+            }
+          ],
+          "irqs": [
+            1025
+          ],
+          "mappers": [
+            "mapper-pciec1-piodma"
+          ],
+          "mapper_details": [
+            {
+              "node": "mapper-pciec1-piodma",
+              "sid": 15,
+              "compatible": [
+                "iommu-mapper"
+              ]
+            }
+          ],
+          "sid_count": 64,
+          "vm_base": "0x0",
+          "vm_size": "0x100000000"
+        },
+        "piodma": {
+          "node": "apciec1-piodma",
+          "compatible": [
+            "pciec-apiodma,t8103"
+          ],
+          "regs": [
+            {
+              "index": 0,
+              "raw_addr": "0x522000000",
+              "base": "0x522000000",
+              "size": "0x4000"
+            },
+            {
+              "index": 1,
+              "raw_addr": "0x522004000",
+              "base": "0x522004000",
+              "size": "0x4000"
+            },
+            {
+              "index": 2,
+              "raw_addr": "0x522008000",
+              "base": "0x522008000",
+              "size": "0x4000"
+            },
+            {
+              "index": 3,
+              "raw_addr": "0x520008000",
+              "base": "0x520008000",
+              "size": "0x4000"
+            }
+          ],
+          "irqs": [
+            1107
+          ]
+        },
+        "acio": {
+          "node": "acio1",
+          "compatible": [
+            "acio"
+          ],
+          "regs": [
+            {
+              "index": 0,
+              "raw_addr": "0x501f00000",
+              "base": "0x501f00000",
+              "size": "0x100000"
+            },
+            {
+              "index": 1,
+              "raw_addr": "0x501db0000",
+              "base": "0x501db0000",
+              "size": "0x30004"
+            },
+            {
+              "index": 2,
+              "raw_addr": "0x501ac0000",
+              "base": "0x501ac0000",
+              "size": "0x4000"
+            },
+            {
+              "index": 3,
+              "raw_addr": "0x501ac4000",
+              "base": "0x501ac4000",
+              "size": "0x4000"
+            },
+            {
+              "index": 4,
+              "raw_addr": "0x501ac8000",
+              "base": "0x501ac8000",
+              "size": "0x4000"
+            },
+            {
+              "index": 5,
+              "raw_addr": "0x501e44000",
+              "base": "0x501e44000",
+              "size": "0x4000"
+            }
+          ],
+          "irqs": [
+            1131,
+            1132,
+            1133,
+            1134,
+            1135,
+            1136,
+            1137,
+            1138,
+            1139,
+            1140,
+            1141,
+            1142,
+            1119,
+            1120,
+            1121,
+            1122,
+            1123,
+            1124,
+            1125,
+            1126,
+            1127,
+            1128,
+            1129,
+            1130
+          ]
+        },
+        "dart_acio": {
+          "node": "dart-acio1",
+          "compatible": [
+            "dart,t8110"
+          ],
+          "regs": [
+            {
+              "index": 0,
+              "raw_addr": "0x501a80000",
+              "base": "0x501a80000",
+              "size": "0x4000"
+            }
+          ],
+          "irqs": [
+            1146
+          ],
+          "mappers": [
+            "mapper-acio1"
+          ],
+          "mapper_details": [
+            {
+              "node": "mapper-acio1",
+              "sid": 1,
+              "compatible": [
+                "iommu-mapper"
+              ]
+            }
+          ],
+          "sid_count": 16,
+          "vm_base": "0x0",
+          "vm_size": "0xffff0000"
+        },
+        "acio_cpu": {
+          "node": "acio-cpu1",
+          "compatible": [
+            "iop,mxwrap-acio"
+          ],
+          "regs": [
+            {
+              "index": 0,
+              "raw_addr": "0x501108000",
+              "base": "0x501108000",
+              "size": "0x4000"
+            },
+            {
+              "index": 1,
+              "raw_addr": "0x501100000",
+              "base": "0x501100000",
+              "size": "0x4000"
+            }
+          ],
+          "irqs": [
+            1149,
+            1148,
+            1151,
+            1150
+          ]
+        }
+      }
+    ],
+    "usb_ports": [
+      {
+        "index": 0,
+        "usb_drd": {
+          "node": "usb-drd0",
+          "compatible": [
+            "usb-drd,t8112"
+          ],
+          "dwc3_base": "0x382280000",
+          "dwc3_size": "0x11800",
+          "irqs": [
+            1031,
+            1032,
+            1033,
+            1034,
+            990
+          ],
+          "regs": [
+            {
+              "index": 0,
+              "raw_addr": "0x382280000",
+              "base": "0x382280000",
+              "size": "0x11800"
+            },
+            {
+              "index": 1,
+              "raw_addr": "0x382200000",
+              "base": "0x382200000",
+              "size": "0x4000"
+            },
+            {
+              "index": 2,
+              "raw_addr": "0x38228c000",
+              "base": "0x38228c000",
+              "size": "0x5800"
+            },
+            {
+              "index": 3,
+              "raw_addr": "0x382a84000",
+              "base": "0x382a84000",
+              "size": "0x4000"
+            },
+            {
+              "index": 4,
+              "raw_addr": "0x382800000",
+              "base": "0x382800000",
+              "size": "0x4000"
+            },
+            {
+              "index": 5,
+              "raw_addr": "0x382a80000",
+              "base": "0x382a80000",
+              "size": "0x4000"
+            },
+            {
+              "index": 6,
+              "raw_addr": "0x382000000",
+              "base": "0x382000000",
+              "size": "0x4000"
+            },
+            {
+              "index": 7,
+              "raw_addr": "0x382080000",
+              "base": "0x382080000",
+              "size": "0x4000"
+            },
+            {
+              "index": 8,
+              "raw_addr": "0x38228d000",
+              "base": "0x38228d000",
+              "size": "0x4000"
+            }
+          ]
+        },
+        "dart_usb": {
+          "node": "dart-usb0",
+          "compatible": [
+            "dart,t8110"
+          ],
+          "base": "0x382f00000",
+          "size": "0x4000",
+          "blk_base": "0x382f80000",
+          "blk_size": "0x4000",
+          "irqs": [
+            1035
+          ],
+          "sid_count": 16,
+          "vm_base": "0x0",
+          "vm_size": "0xffff0000",
+          "mappers": [
+            "mapper-usb0"
+          ],
+          "regs": [
+            {
+              "index": 0,
+              "raw_addr": "0x382f00000",
+              "base": "0x382f00000",
+              "size": "0x4000"
+            },
+            {
+              "index": 1,
+              "raw_addr": "0x382f80000",
+              "base": "0x382f80000",
+              "size": "0x4000"
+            }
+          ]
+        },
+        "atc_phy": {
+          "node": "atc-phy0",
+          "compatible": [
+            "atc-phy,t8112"
+          ],
+          "base": "0x382a90000",
+          "size": "0x4000",
+          "reg_count": 29
+        }
+      },
+      {
+        "index": 1,
+        "usb_drd": {
+          "node": "usb-drd1",
+          "compatible": [
+            "usb-drd,t8112"
+          ],
+          "dwc3_base": "0x502280000",
+          "dwc3_size": "0x11800",
+          "irqs": [
+            1112,
+            1113,
+            1114,
+            1115,
+            1071
+          ],
+          "regs": [
+            {
+              "index": 0,
+              "raw_addr": "0x502280000",
+              "base": "0x502280000",
+              "size": "0x11800"
+            },
+            {
+              "index": 1,
+              "raw_addr": "0x502200000",
+              "base": "0x502200000",
+              "size": "0x4000"
+            },
+            {
+              "index": 2,
+              "raw_addr": "0x50228c000",
+              "base": "0x50228c000",
+              "size": "0x5800"
+            },
+            {
+              "index": 3,
+              "raw_addr": "0x502a84000",
+              "base": "0x502a84000",
+              "size": "0x4000"
+            },
+            {
+              "index": 4,
+              "raw_addr": "0x502800000",
+              "base": "0x502800000",
+              "size": "0x4000"
+            },
+            {
+              "index": 5,
+              "raw_addr": "0x502a80000",
+              "base": "0x502a80000",
+              "size": "0x4000"
+            },
+            {
+              "index": 6,
+              "raw_addr": "0x502000000",
+              "base": "0x502000000",
+              "size": "0x4000"
+            },
+            {
+              "index": 7,
+              "raw_addr": "0x502080000",
+              "base": "0x502080000",
+              "size": "0x4000"
+            },
+            {
+              "index": 8,
+              "raw_addr": "0x50228d000",
+              "base": "0x50228d000",
+              "size": "0x4000"
+            }
+          ]
+        },
+        "dart_usb": {
+          "node": "dart-usb1",
+          "compatible": [
+            "dart,t8110"
+          ],
+          "base": "0x502f00000",
+          "size": "0x4000",
+          "blk_base": "0x502f80000",
+          "blk_size": "0x4000",
+          "irqs": [
+            1116
+          ],
+          "sid_count": 16,
+          "vm_base": "0x0",
+          "vm_size": "0xffff0000",
+          "mappers": [
+            "mapper-usb1"
+          ],
+          "regs": [
+            {
+              "index": 0,
+              "raw_addr": "0x502f00000",
+              "base": "0x502f00000",
+              "size": "0x4000"
+            },
+            {
+              "index": 1,
+              "raw_addr": "0x502f80000",
+              "base": "0x502f80000",
+              "size": "0x4000"
+            }
+          ]
+        },
+        "atc_phy": {
+          "node": "atc-phy1",
+          "compatible": [
+            "atc-phy,t8112"
+          ],
+          "base": "0x502a90000",
+          "size": "0x4000",
+          "reg_count": 29
+        }
+      }
+    ],
+    "usb_pd_controllers": [
+      {
+        "i2c_bus": "i2c0",
+        "i2c_bus_base": "0x235010000",
+        "i2c_bus_irq": 761,
+        "manager_node": "hpmBusManager",
+        "manager_i2c_addr": "0x6b",
+        "compatible": [
+          "usbc,manager"
+        ],
+        "gpio_irqs": [
+          8,
+          1
+        ],
+        "ports": [
+          {
+            "node": "hpm0",
+            "compatible": [
+              "usbc,cd3217"
+            ],
+            "i2c_addr": "0x38",
+            "port_number": 1,
+            "port_location": "left-back",
+            "port_type": 2,
+            "rid": 0,
+            "fw_personality": "HPM,46-P01-AP"
+          },
+          {
+            "node": "hpm1",
+            "compatible": [
+              "usbc,cd3217"
+            ],
+            "i2c_addr": "0x3f",
+            "port_number": 2,
+            "port_location": "left-front",
+            "port_type": 2,
+            "rid": 1,
+            "fw_personality": null
+          },
+          {
+            "node": "hpm5",
+            "compatible": [],
+            "i2c_addr": "0x3a",
+            "port_number": 1,
+            "port_location": null,
+            "port_type": 17,
+            "rid": 5,
+            "fw_personality": "HPM,46-P5-AP"
+          }
+        ]
+      }
+    ]
+  },
+  "display": {
+    "internal": {
+      "disp": {
+        "node": "disp0",
+        "compatible": [
+          "disp0,t8112"
+        ],
+        "regs": [
+          {
+            "index": 0,
+            "raw_addr": "0x30000000",
+            "base": "0x230000000",
+            "size": "0x61c000"
+          },
+          {
+            "index": 1,
+            "raw_addr": "0x31320000",
+            "base": "0x231320000",
+            "size": "0x4000"
+          },
+          {
+            "index": 2,
+            "raw_addr": "0x31344000",
+            "base": "0x231344000",
+            "size": "0x4000"
+          },
+          {
+            "index": 3,
+            "raw_addr": "0x31800000",
+            "base": "0x231800000",
+            "size": "0x800000"
+          },
+          {
+            "index": 4,
+            "raw_addr": "0x3b3d0000",
+            "base": "0x23b3d0000",
+            "size": "0x4000"
+          },
+          {
+            "index": 5,
+            "raw_addr": "0x3b730000",
+            "base": "0x23b730000",
+            "size": "0x1000"
+          },
+          {
+            "index": 6,
+            "raw_addr": "0x3bc3c000",
+            "base": "0x23bc3c000",
+            "size": "0x1000"
+          }
+        ],
+        "irqs": [
+          544,
+          563,
+          547,
+          546,
+          545,
+          552,
+          542,
+          556,
+          551
+        ]
+      },
+      "dcp": {
+        "node": "dcp",
+        "compatible": [
+          "iop,ascwrap-v4"
+        ],
+        "regs": [
+          {
+            "index": 0,
+            "raw_addr": "0x31c00000",
+            "base": "0x231c00000",
+            "size": "0x6c000"
+          },
+          {
+            "index": 1,
+            "raw_addr": "0x31850000",
+            "base": "0x231850000",
+            "size": "0x4000"
+          }
+        ],
+        "irqs": [
+          536,
+          535,
+          538,
+          537
+        ]
+      },
+      "dart_disp": {
+        "node": "dart-disp0",
+        "compatible": [
+          "dart,t8110"
+        ],
+        "regs": [
+          {
+            "index": 0,
+            "raw_addr": "0x31304000",
+            "base": "0x231304000",
+            "size": "0x4000"
+          },
+          {
+            "index": 1,
+            "raw_addr": "0x31300000",
+            "base": "0x231300000",
+            "size": "0x4000"
+          }
+        ],
+        "irqs": [
+          553
+        ],
+        "mappers": [
+          "mapper-disp0",
+          "mapper-disp0-piodma"
+        ],
+        "mapper_details": [
+          {
+            "node": "mapper-disp0",
+            "sid": 0,
+            "compatible": [
+              "iommu-mapper"
+            ]
+          },
+          {
+            "node": "mapper-disp0-piodma",
+            "sid": 4,
+            "compatible": [
+              "iommu-mapper"
+            ]
+          }
+        ],
+        "sid_count": 16,
+        "vm_base": "0x0",
+        "vm_size": "0xfffff0000"
+      },
+      "dart_dcp": {
+        "node": "dart-dcp",
+        "compatible": [
+          "dart,t8110"
+        ],
+        "regs": [
+          {
+            "index": 0,
+            "raw_addr": "0x3130c000",
+            "base": "0x23130c000",
+            "size": "0x4000"
+          }
+        ],
+        "irqs": [
+          553
+        ],
+        "mappers": [
+          "mapper-dcp"
+        ],
+        "mapper_details": [
+          {
+            "node": "mapper-dcp",
+            "sid": 5,
+            "compatible": [
+              "iommu-mapper"
+            ]
+          }
+        ],
+        "sid_count": 16,
+        "vm_base": "0x800000000",
+        "vm_size": "0x7ffff0000"
+      },
+      "expert": {
+        "node": "dcp0-expert",
+        "compatible": [
+          "dcp-expert-v1"
+        ],
+        "regs": [],
+        "irqs": []
+      }
+    },
+    "external": [
+      {
+        "disp": {
+          "node": "dispext0",
+          "compatible": [
+            "dispext0,t8112"
+          ],
+          "regs": [
+            {
+              "index": 0,
+              "raw_addr": "0x70000000",
+              "base": "0x270000000",
+              "size": "0x61c000"
+            },
+            {
+              "index": 1,
+              "raw_addr": "0x71320000",
+              "base": "0x271320000",
+              "size": "0x4000"
+            },
+            {
+              "index": 2,
+              "raw_addr": "0x71344000",
+              "base": "0x271344000",
+              "size": "0x4000"
+            },
+            {
+              "index": 3,
+              "raw_addr": "0x71800000",
+              "base": "0x271800000",
+              "size": "0x800000"
+            },
+            {
+              "index": 4,
+              "raw_addr": "0x3b3d0000",
+              "base": "0x23b3d0000",
+              "size": "0x4000"
+            },
+            {
+              "index": 5,
+              "raw_addr": "0x3b730000",
+              "base": "0x23b730000",
+              "size": "0x1000"
+            },
+            {
+              "index": 6,
+              "raw_addr": "0x3bc3c000",
+              "base": "0x23bc3c000",
+              "size": "0x1000"
+            }
+          ],
+          "irqs": [
+            584,
+            587,
+            586,
+            585,
+            592,
+            582,
+            596
+          ]
+        },
+        "dcp": {
+          "node": "dcpext",
+          "compatible": [
+            "iop,ascwrap-v4"
+          ],
+          "regs": [
+            {
+              "index": 0,
+              "raw_addr": "0x71c00000",
+              "base": "0x271c00000",
+              "size": "0x6c000"
+            },
+            {
+              "index": 1,
+              "raw_addr": "0x71850000",
+              "base": "0x271850000",
+              "size": "0x4000"
+            }
+          ],
+          "irqs": [
+            578,
+            578,
+            581,
+            580
+          ]
+        },
+        "dart_disp": {
+          "node": "dart-dispext0",
+          "compatible": [
+            "dart,t8110"
+          ],
+          "regs": [
+            {
+              "index": 0,
+              "raw_addr": "0x71304000",
+              "base": "0x271304000",
+              "size": "0x4000"
+            },
+            {
+              "index": 1,
+              "raw_addr": "0x71300000",
+              "base": "0x271300000",
+              "size": "0x4000"
+            }
+          ],
+          "irqs": [
+            593
+          ],
+          "mappers": [
+            "mapper-dispext0",
+            "mapper-dispext0-piodma"
+          ],
+          "mapper_details": [
+            {
+              "node": "mapper-dispext0",
+              "sid": 0,
+              "compatible": [
+                "iommu-mapper"
+              ]
+            },
+            {
+              "node": "mapper-dispext0-piodma",
+              "sid": 4,
+              "compatible": [
+                "iommu-mapper"
+              ]
+            }
+          ],
+          "sid_count": 16,
+          "vm_base": "0x0",
+          "vm_size": "0xfffff0000"
+        },
+        "dart_dcp": {
+          "node": "dart-dcpext",
+          "compatible": [
+            "dart,t8110"
+          ],
+          "regs": [
+            {
+              "index": 0,
+              "raw_addr": "0x7130c000",
+              "base": "0x27130c000",
+              "size": "0x4000"
+            }
+          ],
+          "irqs": [
+            593
+          ],
+          "mappers": [
+            "mapper-dcpext"
+          ],
+          "mapper_details": [
+            {
+              "node": "mapper-dcpext",
+              "sid": 5,
+              "compatible": [
+                "iommu-mapper"
+              ]
+            }
+          ],
+          "sid_count": 16,
+          "vm_base": "0x800000000",
+          "vm_size": "0x7ffff0000"
+        },
+        "expert": {
+          "node": "dcpext-expert",
+          "compatible": [
+            "dcp-expert-v1"
+          ],
+          "regs": [],
+          "irqs": []
+        }
+      }
+    ],
+    "dpxbar": [
+      {
+        "node": "display-crossbar0",
+        "compatible": [
+          "display-crossbar,t8112"
+        ],
+        "regs": [],
+        "irqs": []
+      },
+      {
+        "node": "atc0-dpxbar",
+        "compatible": [
+          "atc-dpxbar,t8112"
+        ],
+        "regs": [
+          {
+            "index": 0,
+            "raw_addr": "0x38304c000",
+            "base": "0x38304c000",
+            "size": "0x4000"
+          }
+        ],
+        "irqs": []
+      },
+      {
+        "node": "atc1-dpxbar",
+        "compatible": [
+          "atc-dpxbar,t8112"
+        ],
+        "regs": [
+          {
+            "index": 0,
+            "raw_addr": "0x50304c000",
+            "base": "0x50304c000",
+            "size": "0x4000"
+          }
+        ],
+        "irqs": []
+      }
+    ]
+  },
+  "gpu": {
+    "sgx": {
+      "node": "sgx",
+      "compatible": [
+        "gpu,t8112"
+      ],
+      "base": "0x204000000",
+      "size": "0x4000000",
+      "regs": [
+        {
+          "index": 0,
+          "raw_addr": "0x4000000",
+          "base": "0x204000000",
+          "size": "0x4000000"
+        },
+        {
+          "index": 1,
+          "raw_addr": "0x4d00000",
+          "base": "0x204d00000",
+          "size": "0x20000"
+        }
+      ],
+      "irqs": [
+        697,
+        698,
+        699,
+        700,
+        713
+      ],
+      "architecture": "AGX G14G (M2)",
+      "core_mask_reg_offset": "0xd01500",
+      "max_cores": 10,
+      "perf_state_count": 9,
+      "rtkit_private_vm_base": "0xffffff8000000000",
+      "rtkit_private_vm_size": "0x2000000000",
+      "gfx_shared_region_base": "0xbfff78000",
+      "gfx_shared_region_size": "0x40000",
+      "gpu_region_base": "0xbfffb8000",
+      "gpu_region_size": "0x4000"
+    },
+    "gfx_asc": {
+      "node": "gfx-asc",
+      "compatible": [
+        "iop,ascwrap-v4"
+      ],
+      "regs": [
+        {
+          "index": 0,
+          "raw_addr": "0x6400000",
+          "base": "0x206400000",
+          "size": "0x6c000"
+        },
+        {
+          "index": 1,
+          "raw_addr": "0x6050000",
+          "base": "0x206050000",
+          "size": "0x8"
+        }
+      ],
+      "irqs": [
+        710,
+        709,
+        712,
+        711
+      ]
+    }
+  },
+  "input": {
+    "transport": "dockchannel-mtp",
+    "dockchannel_mtp": {
+      "node": "dockchannel-mtp",
+      "compatible": [
+        "dockchannel,t8002"
+      ],
+      "regs": [
+        {
+          "index": 0,
+          "raw_addr": "0x4eb00000",
+          "base": "0x24eb00000",
+          "size": "0x1000"
+        },
+        {
+          "index": 1,
+          "raw_addr": "0x4eb14000",
+          "base": "0x24eb14000",
+          "size": "0x1000"
+        },
+        {
+          "index": 2,
+          "raw_addr": "0x4eb30000",
+          "base": "0x24eb30000",
+          "size": "0x1000"
+        },
+        {
+          "index": 3,
+          "raw_addr": "0x4eb34000",
+          "base": "0x24eb34000",
+          "size": "0x1000"
+        },
+        {
+          "index": 4,
+          "raw_addr": "0x4eb28000",
+          "base": "0x24eb28000",
+          "size": "0x1000"
+        },
+        {
+          "index": 5,
+          "raw_addr": "0x4eb2c000",
+          "base": "0x24eb2c000",
+          "size": "0x1000"
+        }
+      ],
+      "irqs": [
+        850
+      ],
+      "fifo_size": "0x800",
+      "mtp_hid_devices": [
+        {
+          "node": "multi-touch",
+          "device_type": "multi-touch",
+          "hid_merge_personality": "C1FD1,0",
+          "bootloader_type": "CBOR"
+        },
+        {
+          "node": "keyboard",
+          "device_type": "keyboard",
+          "hid_merge_personality": null,
+          "bootloader_type": null
+        },
+        {
+          "node": "stm",
+          "device_type": "stm",
+          "hid_merge_personality": "IPD",
+          "bootloader_type": "HIDDevice"
+        },
+        {
+          "node": "actuator",
+          "device_type": "actuator",
+          "hid_merge_personality": null,
+          "bootloader_type": null
+        },
+        {
+          "node": "tp-accel",
+          "device_type": "tp-accel",
+          "hid_merge_personality": null,
+          "bootloader_type": null
+        }
+      ]
+    },
+    "mtp": {
+      "node": "mtp",
+      "compatible": [
+        "iop,ascwrap-v4"
+      ],
+      "regs": [
+        {
+          "index": 0,
+          "raw_addr": "0x4e400000",
+          "base": "0x24e400000",
+          "size": "0x6c000"
+        },
+        {
+          "index": 1,
+          "raw_addr": "0x4e050000",
+          "base": "0x24e050000",
+          "size": "0x4000"
+        }
+      ],
+      "irqs": [
+        865,
+        864,
+        867,
+        866
+      ]
+    },
+    "dart_mtp": {
+      "node": "dart-mtp",
+      "compatible": [
+        "dart,t8110"
+      ],
+      "regs": [
+        {
+          "index": 0,
+          "raw_addr": "0x4e808000",
+          "base": "0x24e808000",
+          "size": "0x4000"
+        },
+        {
+          "index": 1,
+          "raw_addr": "0x4e80c000",
+          "base": "0x24e80c000",
+          "size": "0x4000"
+        }
+      ],
+      "irqs": [
+        848
+      ],
+      "mappers": [
+        "mapper-mtp"
+      ],
+      "mapper_details": [
+        {
+          "node": "mapper-mtp",
+          "sid": 1,
+          "compatible": [
+            "iommu-mapper"
+          ]
+        }
+      ],
+      "sid_count": 16,
+      "vm_base": "0x4000",
+      "vm_size": "0xffff0000"
+    },
+    "spi": [
+      {
+        "node": "spi1",
+        "compatible": [
+          "spi-1,spimc"
+        ],
+        "regs": [
+          {
+            "index": 0,
+            "raw_addr": "0x35104000",
+            "base": "0x235104000",
+            "size": "0x4000"
+          }
+        ],
+        "irqs": [
+          749
+        ],
+        "children": [
+          {
+            "node": "spinor",
+            "compatible": [
+              "nor-flash,spi"
+            ],
+            "irqs": []
+          }
+        ]
+      },
+      {
+        "node": "spi2",
+        "compatible": [
+          "spi-1,spimc"
+        ],
+        "regs": [
+          {
+            "index": 0,
+            "raw_addr": "0x35108000",
+            "base": "0x235108000",
+            "size": "0x4000"
+          }
+        ],
+        "irqs": [
+          750
+        ],
+        "children": [
+          {
+            "node": "mesa",
+            "compatible": [
+              "biosensor,mesa"
+            ],
+            "irqs": [
+              177,
+              3
+            ]
+          }
+        ]
+      },
+      {
+        "node": "spi4",
+        "compatible": [
+          "spi-1,spimc"
+        ],
+        "regs": [
+          {
+            "index": 0,
+            "raw_addr": "0x35110000",
+            "base": "0x235110000",
+            "size": "0x4000"
+          }
+        ],
+        "irqs": [
+          752
+        ],
+        "children": [
+          {
+            "node": "dp855",
+            "compatible": [
+              "parade,DP855"
+            ],
+            "irqs": []
+          }
+        ]
+      }
+    ],
+    "spmi": [
+      {
+        "node": "nub-spmi0",
+        "compatible": [
+          "spmi,gen2"
+        ],
+        "regs": [
+          {
+            "index": 0,
+            "raw_addr": "0x3d714000",
+            "base": "0x23d714000",
+            "size": "0x4000"
+          },
+          {
+            "index": 1,
+            "raw_addr": "0x3d704000",
+            "base": "0x23d704000",
+            "size": "0x4000"
+          }
+        ],
+        "irqs": [
+          256,
+          384,
+          260,
+          261,
+          262,
+          268,
+          269,
+          279,
+          280,
+          281,
+          282,
+          283,
+          284,
+          285
+        ],
+        "children": [
+          {
+            "node": "pmu-main",
+            "compatible": [
+              "pmu,spmi",
+              "pmu,stowe"
+            ],
+            "irqs": [
+              2
+            ]
+          },
+          {
+            "node": "btm",
+            "compatible": [
+              "btm"
+            ],
+            "irqs": [
+              12
+            ]
+          }
+        ]
+      },
+      {
+        "node": "nub-spmi1",
+        "compatible": [
+          "spmi,gen2"
+        ],
+        "regs": [
+          {
+            "index": 0,
+            "raw_addr": "0x3d794000",
+            "base": "0x23d794000",
+            "size": "0x4000"
+          },
+          {
+            "index": 1,
+            "raw_addr": "0x3d784000",
+            "base": "0x23d784000",
+            "size": "0x4000"
+          }
+        ],
+        "irqs": [
+          256,
+          394,
+          260,
+          261,
+          262,
+          268,
+          269,
+          279,
+          280,
+          281,
+          282,
+          283,
+          284,
+          285
+        ],
+        "children": [
+          {
+            "node": "pmu-aux",
+            "compatible": [
+              "pmu,spmi",
+              "pmu,vale"
+            ],
+            "irqs": [
+              2
+            ]
+          }
+        ]
+      },
+      {
+        "node": "aop-spmi0",
+        "compatible": [
+          "spmi,gen2"
+        ],
+        "regs": [
+          {
+            "index": 0,
+            "raw_addr": "0x4a894000",
+            "base": "0x24a894000",
+            "size": "0x4000"
+          },
+          {
+            "index": 1,
+            "raw_addr": "0x4a884000",
+            "base": "0x24a884000",
+            "size": "0x4000"
+          }
+        ],
+        "irqs": [
+          256,
+          353,
+          260,
+          261,
+          262,
+          268,
+          269,
+          279,
+          280,
+          282,
+          283,
+          284,
+          285
+        ],
+        "children": [
+          {
+            "node": "spmi-wifibt",
+            "compatible": [],
+            "irqs": []
+          }
+        ]
+      },
+      {
+        "node": "aop-spmi1",
+        "compatible": [
+          "spmi,gen2"
+        ],
+        "regs": [
+          {
+            "index": 0,
+            "raw_addr": "0x4a8d4000",
+            "base": "0x24a8d4000",
+            "size": "0x4000"
+          },
+          {
+            "index": 1,
+            "raw_addr": "0x4a8c4000",
+            "base": "0x24a8c4000",
+            "size": "0x4000"
+          }
+        ],
+        "irqs": [
+          256,
+          357,
+          260,
+          261,
+          262,
+          268,
+          269,
+          279,
+          280,
+          282,
+          283,
+          284,
+          285
+        ],
+        "children": [
+          {
+            "node": "stockholm-spmi",
+            "compatible": [
+              "nfc,primary,spmi"
+            ],
+            "irqs": [
+              160,
+              161,
+              162,
+              163,
+              164,
+              165,
+              166
+            ]
+          }
+        ]
+      }
+    ]
+  },
+  "network": {
+    "wlan": {
+      "pcie_endpoint": {
+        "bridge": "pci-bridge0",
+        "apcie_port": 0,
+        "bridge_msi_vector_base": 0,
+        "bridge_msi_vectors": 8,
+        "bridge_max_link_speed": 2,
+        "node": "wlan",
+        "unit_string": "00000000",
+        "device_type": "pcie-device",
+        "compatible": [
+          "wlan-pcie,bcm4387",
+          "wlan-pcie,bcm"
+        ]
+      },
+      "module_instance": "hokkaido",
+      "chip": "Broadcom BCM4387 (wlan-pcie,bcm4387)",
+      "dart": "dart-apcie0 (mapper-apcie0-wlan)"
+    },
+    "bluetooth_pcie": {
+      "pcie_endpoint": {
+        "bridge": "pci-bridge0",
+        "apcie_port": 0,
+        "bridge_msi_vector_base": 0,
+        "bridge_msi_vectors": 8,
+        "bridge_max_link_speed": 2,
+        "node": "bluetooth-pcie",
+        "unit_string": "00000001",
+        "device_type": "pcie-device",
+        "compatible": [
+          "wlan-pcie,bcm4387",
+          "wlan-pcie,bcm"
+        ]
+      },
+      "compatible": [
+        "bluetooth,n88"
+      ],
+      "chip": "Broadcom BCM4387 BT (wlan-pcie,bcm4387)",
+      "dart": "dart-apcie0 (mapper-apcie0-bt)"
+    }
+  },
+  "audio": {
+    "admac": [
+      {
+        "node": "admac-sio",
+        "compatible": [
+          "admac,t8112"
+        ],
+        "regs": [
+          {
+            "index": 0,
+            "raw_addr": "0x38200000",
+            "base": "0x238200000",
+            "size": "0x34000"
+          },
+          {
+            "index": 1,
+            "raw_addr": "0x3d2a8000",
+            "base": "0x23d2a8000",
+            "size": "0x8"
+          }
+        ],
+        "irqs": [
+          760
+        ]
+      },
+      {
+        "node": "admac-aop-audio",
+        "compatible": [
+          "admac,t8112"
+        ],
+        "regs": [
+          {
+            "index": 0,
+            "raw_addr": "0x4a980000",
+            "base": "0x24a980000",
+            "size": "0x34000"
+          },
+          {
+            "index": 1,
+            "raw_addr": "0x3d2a8000",
+            "base": "0x23d2a8000",
+            "size": "0x8"
+          }
+        ],
+        "irqs": [
+          359
+        ]
+      }
+    ],
+    "mca_switch": {
+      "node": "mca-switch",
+      "compatible": [
+        "mca-switch,t8112"
+      ],
+      "regs": [
+        {
+          "index": 0,
+          "raw_addr": "0x38400000",
+          "base": "0x238400000",
+          "size": "0x18000"
+        },
+        {
+          "index": 1,
+          "raw_addr": "0x38300000",
+          "base": "0x238300000",
+          "size": "0x30000"
+        },
+        {
+          "index": 2,
+          "raw_addr": "0x3b0400d4",
+          "base": "0x23b0400d4",
+          "size": "0x18"
+        },
+        {
+          "index": 3,
+          "raw_addr": "0x38500000",
+          "base": "0x238500000",
+          "size": "0x4000"
+        }
+      ],
+      "irqs": []
+    },
+    "mca": [
+      {
+        "node": "mca0",
+        "compatible": [
+          "mcaCluster,t8112"
+        ],
+        "regs": [
+          {
+            "index": 0,
+            "raw_addr": "0x38400000",
+            "base": "0x238400000",
+            "size": "0x4000"
+          },
+          {
+            "index": 1,
+            "raw_addr": "0x38300000",
+            "base": "0x238300000",
+            "size": "0x4000"
+          },
+          {
+            "index": 2,
+            "raw_addr": "0x38304000",
+            "base": "0x238304000",
+            "size": "0x4000"
+          }
+        ],
+        "irqs": [
+          753
+        ],
+        "ports": [
+          {
+            "node": "mca0a",
+            "compatible": [
+              "mca,t8112"
+            ]
+          }
+        ]
+      },
+      {
+        "node": "mca1",
+        "compatible": [
+          "mcaCluster,t8112"
+        ],
+        "regs": [
+          {
+            "index": 0,
+            "raw_addr": "0x38404000",
+            "base": "0x238404000",
+            "size": "0x4000"
+          },
+          {
+            "index": 1,
+            "raw_addr": "0x38308000",
+            "base": "0x238308000",
+            "size": "0x4000"
+          },
+          {
+            "index": 2,
+            "raw_addr": "0x3830c000",
+            "base": "0x23830c000",
+            "size": "0x4000"
+          }
+        ],
+        "irqs": [
+          754
+        ],
+        "ports": [
+          {
+            "node": "mca1a",
+            "compatible": [
+              "mca,t8112"
+            ]
+          }
+        ]
+      },
+      {
+        "node": "mca2",
+        "compatible": [
+          "mcaCluster,t8112"
+        ],
+        "regs": [
+          {
+            "index": 0,
+            "raw_addr": "0x38408000",
+            "base": "0x238408000",
+            "size": "0x4000"
+          },
+          {
+            "index": 1,
+            "raw_addr": "0x38310000",
+            "base": "0x238310000",
+            "size": "0x4000"
+          },
+          {
+            "index": 2,
+            "raw_addr": "0x38314000",
+            "base": "0x238314000",
+            "size": "0x4000"
+          }
+        ],
+        "irqs": [
+          755
+        ],
+        "ports": [
+          {
+            "node": "mca2a",
+            "compatible": [
+              "mca,t8112"
+            ]
+          },
+          {
+            "node": "mca2b",
+            "compatible": [
+              "mca,t8112"
+            ]
+          }
+        ]
+      }
+    ],
+    "alc": {
+      "node": "alc0",
+      "compatible": [
+        "alc,t8112"
+      ],
+      "children": [
+        {
+          "node": "audio-leap-mic",
+          "compatible": [
+            "audio-data,external"
+          ]
+        }
+      ]
+    },
+    "aop": {
+      "node": "aop",
+      "compatible": [
+        "iop,ascwrap-v4"
+      ],
+      "regs": [
+        {
+          "index": 0,
+          "raw_addr": "0x4a400000",
+          "base": "0x24a400000",
+          "size": "0x6c000"
+        },
+        {
+          "index": 1,
+          "raw_addr": "0x4a050000",
+          "base": "0x24a050000",
+          "size": "0x4000"
+        },
+        {
+          "index": 2,
+          "raw_addr": "0x4ac00000",
+          "base": "0x24ac00000",
+          "size": "0x1e0000"
+        },
+        {
+          "index": 3,
+          "raw_addr": "0x3d2a8000",
+          "base": "0x23d2a8000",
+          "size": "0x8"
+        }
+      ],
+      "irqs": [
+        319,
+        318,
+        321,
+        320
+      ]
+    },
+    "i2c_codecs_and_amps": [
+      {
+        "bus": "i2c1",
+        "bus_base": "0x235014000",
+        "node": "audio-speaker",
+        "i2c_addr": "0x38",
+        "compatible": [
+          "audio-control,sn012776"
+        ]
+      },
+      {
+        "bus": "i2c1",
+        "bus_base": "0x235014000",
+        "node": "audio-speaker-left-tweeter",
+        "i2c_addr": "0x39",
+        "compatible": [
+          "audio-control,sn012776"
+        ]
+      },
+      {
+        "bus": "i2c3",
+        "bus_base": "0x23501c000",
+        "node": "audio-speaker-right-woofer",
+        "i2c_addr": "0x3b",
+        "compatible": [
+          "audio-control,sn012776"
+        ]
+      },
+      {
+        "bus": "i2c3",
+        "bus_base": "0x23501c000",
+        "node": "audio-speaker-right-tweeter",
+        "i2c_addr": "0x3c",
+        "compatible": [
+          "audio-control,sn012776"
+        ]
+      },
+      {
+        "bus": "i2c3",
+        "bus_base": "0x23501c000",
+        "node": "audio-codec-output",
+        "i2c_addr": "0x4b",
+        "compatible": [
+          "audio-control,cs42l84"
+        ]
+      }
+    ]
+  },
+  "smc": {
+    "node": "smc",
+    "compatible": [
+      "iop,ascwrap-v4"
+    ],
+    "base": "0x23e400000",
+    "size": "0x6c000",
+    "mailbox_base": "0x23e408000",
+    "irqs": [
+      500,
+      499,
+      502,
+      501
+    ],
+    "regs": [
+      {
+        "index": 0,
+        "raw_addr": "0x3e400000",
+        "base": "0x23e400000",
+        "size": "0x6c000"
+      },
+      {
+        "index": 1,
+        "raw_addr": "0x3e050000",
+        "base": "0x23e050000",
+        "size": "0x4000"
+      },
+      {
+        "index": 2,
+        "raw_addr": "0x3e810000",
+        "base": "0x23e810000",
+        "size": "0x14"
+      }
+    ]
+  },
+  "i2c": [
+    {
+      "node": "i2c0",
+      "compatible": [
+        "i2c,t8101",
+        "i2c,s5l8940x",
+        "iic,soft"
+      ],
+      "regs": [
+        {
+          "index": 0,
+          "raw_addr": "0x35010000",
+          "base": "0x235010000",
+          "size": "0x4000"
+        }
+      ],
+      "irqs": [
+        761
+      ],
+      "slaves": [
+        {
+          "node": "hpmBusManager",
+          "i2c_addr": "0x6b",
+          "compatible": [
+            "usbc,manager"
+          ],
+          "irqs": [
+            8,
+            1
+          ],
+          "ports": [
+            {
+              "node": "hpm0",
+              "compatible": [
+                "usbc,cd3217"
+              ],
+              "i2c_addr": "0x38",
+              "port_number": 1,
+              "port_location": "left-back",
+              "port_type": 2,
+              "rid": 0,
+              "fw_personality": "HPM,46-P01-AP"
+            },
+            {
+              "node": "hpm1",
+              "compatible": [
+                "usbc,cd3217"
+              ],
+              "i2c_addr": "0x3f",
+              "port_number": 2,
+              "port_location": "left-front",
+              "port_type": 2,
+              "rid": 1,
+              "fw_personality": null
+            },
+            {
+              "node": "hpm5",
+              "compatible": [],
+              "i2c_addr": "0x3a",
+              "port_number": 1,
+              "port_location": null,
+              "port_type": 17,
+              "rid": 5,
+              "fw_personality": "HPM,46-P5-AP"
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "node": "i2c1",
+      "compatible": [
+        "i2c,t8101",
+        "i2c,s5l8940x",
+        "iic,soft"
+      ],
+      "regs": [
+        {
+          "index": 0,
+          "raw_addr": "0x35014000",
+          "base": "0x235014000",
+          "size": "0x4000"
+        }
+      ],
+      "irqs": [
+        762
+      ],
+      "slaves": [
+        {
+          "node": "audio-speaker",
+          "i2c_addr": "0x38",
+          "compatible": [
+            "audio-control,sn012776"
+          ],
+          "irqs": [
+            11,
+            1
+          ]
+        },
+        {
+          "node": "audio-speaker-left-tweeter",
+          "i2c_addr": "0x39",
+          "compatible": [
+            "audio-control,sn012776"
+          ],
+          "irqs": []
+        }
+      ]
+    },
+    {
+      "node": "i2c2",
+      "compatible": [
+        "i2c,t8101",
+        "i2c,s5l8940x",
+        "iic,soft"
+      ],
+      "regs": [
+        {
+          "index": 0,
+          "raw_addr": "0x35018000",
+          "base": "0x235018000",
+          "size": "0x4000"
+        }
+      ],
+      "irqs": [
+        763
+      ],
+      "slaves": [
+        {
+          "node": "atcrt0",
+          "i2c_addr": "0x18",
+          "compatible": [
+            "atcrt"
+          ],
+          "irqs": []
+        },
+        {
+          "node": "atcrt1",
+          "i2c_addr": "0x19",
+          "compatible": [
+            "atcrt"
+          ],
+          "irqs": []
+        }
+      ]
+    },
+    {
+      "node": "i2c3",
+      "compatible": [
+        "i2c,t8101",
+        "i2c,s5l8940x",
+        "iic,soft"
+      ],
+      "regs": [
+        {
+          "index": 0,
+          "raw_addr": "0x3501c000",
+          "base": "0x23501c000",
+          "size": "0x4000"
+        }
+      ],
+      "irqs": [
+        764
+      ],
+      "slaves": [
+        {
+          "node": "audio-speaker-right-woofer",
+          "i2c_addr": "0x3b",
+          "compatible": [
+            "audio-control,sn012776"
+          ],
+          "irqs": []
+        },
+        {
+          "node": "audio-speaker-right-tweeter",
+          "i2c_addr": "0x3c",
+          "compatible": [
+            "audio-control,sn012776"
+          ],
+          "irqs": []
+        },
+        {
+          "node": "audio-codec-output",
+          "i2c_addr": "0x4b",
+          "compatible": [
+            "audio-control,cs42l84"
+          ],
+          "irqs": [
+            149,
+            1
+          ]
+        }
+      ]
+    },
+    {
+      "node": "i2c4",
+      "compatible": [
+        "i2c,t8101",
+        "i2c,s5l8940x",
+        "iic,soft"
+      ],
+      "regs": [
+        {
+          "index": 0,
+          "raw_addr": "0x35020000",
+          "base": "0x235020000",
+          "size": "0x4000"
+        }
+      ],
+      "irqs": [
+        765
+      ],
+      "slaves": [
+        {
+          "node": "avellino-pre",
+          "i2c_addr": "0x77",
+          "compatible": [],
+          "irqs": []
+        },
+        {
+          "node": "avellino-post",
+          "i2c_addr": "0x44",
+          "compatible": [],
+          "irqs": []
+        }
+      ]
+    }
+  ],
+  "pinctrl": {
+    "ap": {
+      "node": "gpio",
+      "compatible": [
+        "gpio,t8101"
+      ],
+      "regs": [
+        {
+          "index": 0,
+          "raw_addr": "0x3c100000",
+          "base": "0x23c100000",
+          "size": "0x100000"
+        }
+      ],
+      "irqs": [
+        199,
+        200,
+        201,
+        202,
+        203,
+        204,
+        205
+      ]
+    },
+    "aop": {
+      "node": "aop-gpio",
+      "compatible": [
+        "gpio,t8101"
+      ],
+      "regs": [
+        {
+          "index": 0,
+          "raw_addr": "0x4a820000",
+          "base": "0x24a820000",
+          "size": "0x4000"
+        }
+      ],
+      "irqs": [
+        301,
+        302,
+        303,
+        304,
+        305,
+        306,
+        307
+      ]
+    },
+    "nub": {
+      "node": "nub-gpio",
+      "compatible": [
+        "gpio,t8101"
+      ],
+      "regs": [
+        {
+          "index": 0,
+          "raw_addr": "0x3d1f0000",
+          "base": "0x23d1f0000",
+          "size": "0x4000"
+        }
+      ],
+      "irqs": [
+        371,
+        372,
+        373,
+        374,
+        375,
+        376,
+        377
+      ]
+    },
+    "smc": {
+      "node": "smc-gpio",
+      "compatible": [
+        "gpio,t8101"
+      ],
+      "regs": [
+        {
+          "index": 0,
+          "raw_addr": "0x3e820000",
+          "base": "0x23e820000",
+          "size": "0x4000"
+        }
+      ],
+      "irqs": [
+        490,
+        491,
+        492,
+        493,
+        494,
+        495,
+        496
+      ]
+    }
+  },
+  "darts": [
+    {
+      "node": "dart-apcie0",
+      "compatible": [
+        "dart,t8110"
+      ],
+      "regs": [
+        {
+          "index": 0,
+          "raw_addr": "0x681008000",
+          "base": "0x681008000",
+          "size": "0x4000"
+        }
+      ],
+      "irqs": [
+        782
+      ],
+      "mappers": [
+        "mapper-apcie0-wlan",
+        "mapper-apcie0-bt"
+      ],
+      "mapper_details": [
+        {
+          "node": "mapper-apcie0-wlan",
+          "sid": null,
+          "compatible": [
+            "iommu-mapper"
+          ]
+        },
+        {
+          "node": "mapper-apcie0-bt",
+          "sid": null,
+          "compatible": [
+            "iommu-mapper"
+          ]
+        }
+      ],
+      "sid_count": 3,
+      "vm_base": "0x100000",
+      "vm_size": "0xbfe00000"
+    },
+    {
+      "node": "dart-apciec0",
+      "compatible": [
+        "dart,t8110"
+      ],
+      "regs": [
+        {
+          "index": 0,
+          "raw_addr": "0x3a1008000",
+          "base": "0x3a1008000",
+          "size": "0x4000"
+        }
+      ],
+      "irqs": [
+        1025
+      ],
+      "mappers": [
+        "mapper-pciec0-piodma"
+      ],
+      "mapper_details": [
+        {
+          "node": "mapper-pciec0-piodma",
+          "sid": 15,
+          "compatible": [
+            "iommu-mapper"
+          ]
+        }
+      ],
+      "sid_count": 64,
+      "vm_base": "0x0",
+      "vm_size": "0x100000000"
+    },
+    {
+      "node": "dart-acio0",
+      "compatible": [
+        "dart,t8110"
+      ],
+      "regs": [
+        {
+          "index": 0,
+          "raw_addr": "0x381a80000",
+          "base": "0x381a80000",
+          "size": "0x4000"
+        }
+      ],
+      "irqs": [
+        1065
+      ],
+      "mappers": [
+        "mapper-acio0"
+      ],
+      "mapper_details": [
+        {
+          "node": "mapper-acio0",
+          "sid": 1,
+          "compatible": [
+            "iommu-mapper"
+          ]
+        }
+      ],
+      "sid_count": 16,
+      "vm_base": "0x0",
+      "vm_size": "0xffff0000"
+    },
+    {
+      "node": "dart-apciec1",
+      "compatible": [
+        "dart,t8110"
+      ],
+      "regs": [
+        {
+          "index": 0,
+          "raw_addr": "0x521008000",
+          "base": "0x521008000",
+          "size": "0x4000"
+        }
+      ],
+      "irqs": [
+        1025
+      ],
+      "mappers": [
+        "mapper-pciec1-piodma"
+      ],
+      "mapper_details": [
+        {
+          "node": "mapper-pciec1-piodma",
+          "sid": 15,
+          "compatible": [
+            "iommu-mapper"
+          ]
+        }
+      ],
+      "sid_count": 64,
+      "vm_base": "0x0",
+      "vm_size": "0x100000000"
+    },
+    {
+      "node": "dart-acio1",
+      "compatible": [
+        "dart,t8110"
+      ],
+      "regs": [
+        {
+          "index": 0,
+          "raw_addr": "0x501a80000",
+          "base": "0x501a80000",
+          "size": "0x4000"
+        }
+      ],
+      "irqs": [
+        1146
+      ],
+      "mappers": [
+        "mapper-acio1"
+      ],
+      "mapper_details": [
+        {
+          "node": "mapper-acio1",
+          "sid": 1,
+          "compatible": [
+            "iommu-mapper"
+          ]
+        }
+      ],
+      "sid_count": 16,
+      "vm_base": "0x0",
+      "vm_size": "0xffff0000"
+    },
+    {
+      "node": "dart-aop",
+      "compatible": [
+        "dart,t8110"
+      ],
+      "regs": [
+        {
+          "index": 0,
+          "raw_addr": "0x4a808000",
+          "base": "0x24a808000",
+          "size": "0x4000"
+        },
+        {
+          "index": 1,
+          "raw_addr": "0x4a80c000",
+          "base": "0x24a80c000",
+          "size": "0x4000"
+        }
+      ],
+      "irqs": [
+        338
+      ],
+      "mappers": [
+        "mapper-aop",
+        "mapper-aop-admac",
+        "mapper-scm"
+      ],
+      "mapper_details": [
+        {
+          "node": "mapper-aop",
+          "sid": 0,
+          "compatible": [
+            "iommu-mapper"
+          ]
+        },
+        {
+          "node": "mapper-aop-admac",
+          "sid": 10,
+          "compatible": [
+            "iommu-mapper"
+          ]
+        },
+        {
+          "node": "mapper-scm",
+          "sid": 6,
+          "compatible": [
+            "iommu-mapper"
+          ]
+        }
+      ],
+      "sid_count": 16,
+      "vm_base": "0x34000",
+      "vm_size": "0xfffbc000"
+    },
+    {
+      "node": "dart-pmp",
+      "compatible": [
+        "dart,t8110"
+      ],
+      "regs": [
+        {
+          "index": 0,
+          "raw_addr": "0x3b300000",
+          "base": "0x23b300000",
+          "size": "0x4000"
+        },
+        {
+          "index": 1,
+          "raw_addr": "0x3b304000",
+          "base": "0x23b304000",
+          "size": "0x4000"
+        }
+      ],
+      "irqs": [
+        632
+      ],
+      "mappers": [
+        "mapper-pmp"
+      ],
+      "mapper_details": [
+        {
+          "node": "mapper-pmp",
+          "sid": 0,
+          "compatible": [
+            "iommu-mapper"
+          ]
+        }
+      ],
+      "sid_count": 16,
+      "vm_base": "0x4000",
+      "vm_size": "0xffff0000"
+    },
+    {
+      "node": "dart-sep",
+      "compatible": [
+        "dart,t8110"
+      ],
+      "regs": [
+        {
+          "index": 0,
+          "raw_addr": "0x5d2c0000",
+          "base": "0x25d2c0000",
+          "size": "0x4000"
+        }
+      ],
+      "irqs": [
+        282
+      ],
+      "mappers": [
+        "mapper-sep"
+      ],
+      "mapper_details": [
+        {
+          "node": "mapper-sep",
+          "sid": 0,
+          "compatible": [
+            "iommu-mapper"
+          ]
+        }
+      ],
+      "sid_count": 1,
+      "vm_base": "0x4000",
+      "vm_size": "0xffff0000"
+    },
+    {
+      "node": "dart-sio",
+      "compatible": [
+        "dart,t8110"
+      ],
+      "regs": [
+        {
+          "index": 0,
+          "raw_addr": "0x35004000",
+          "base": "0x235004000",
+          "size": "0x4000"
+        }
+      ],
+      "irqs": [
+        769
+      ],
+      "mappers": [
+        "mapper-sio",
+        "mapper-aes",
+        "mapper-admac"
+      ],
+      "mapper_details": [
+        {
+          "node": "mapper-sio",
+          "sid": 0,
+          "compatible": [
+            "iommu-mapper"
+          ]
+        },
+        {
+          "node": "mapper-aes",
+          "sid": 1,
+          "compatible": [
+            "iommu-mapper"
+          ]
+        },
+        {
+          "node": "mapper-admac",
+          "sid": 2,
+          "compatible": [
+            "iommu-mapper"
+          ]
+        }
+      ],
+      "sid_count": 16,
+      "vm_base": "0x21c000",
+      "vm_size": "0xffdd4000"
+    },
+    {
+      "node": "dart-mtp",
+      "compatible": [
+        "dart,t8110"
+      ],
+      "regs": [
+        {
+          "index": 0,
+          "raw_addr": "0x4e808000",
+          "base": "0x24e808000",
+          "size": "0x4000"
+        },
+        {
+          "index": 1,
+          "raw_addr": "0x4e80c000",
+          "base": "0x24e80c000",
+          "size": "0x4000"
+        }
+      ],
+      "irqs": [
+        848
+      ],
+      "mappers": [
+        "mapper-mtp"
+      ],
+      "mapper_details": [
+        {
+          "node": "mapper-mtp",
+          "sid": 1,
+          "compatible": [
+            "iommu-mapper"
+          ]
+        }
+      ],
+      "sid_count": 16,
+      "vm_base": "0x4000",
+      "vm_size": "0xffff0000"
+    },
+    {
+      "node": "dart-usb0",
+      "compatible": [
+        "dart,t8110"
+      ],
+      "regs": [
+        {
+          "index": 0,
+          "raw_addr": "0x382f00000",
+          "base": "0x382f00000",
+          "size": "0x4000"
+        },
+        {
+          "index": 1,
+          "raw_addr": "0x382f80000",
+          "base": "0x382f80000",
+          "size": "0x4000"
+        }
+      ],
+      "irqs": [
+        1035
+      ],
+      "mappers": [
+        "mapper-usb0"
+      ],
+      "mapper_details": [
+        {
+          "node": "mapper-usb0",
+          "sid": 1,
+          "compatible": [
+            "iommu-mapper"
+          ]
+        }
+      ],
+      "sid_count": 16,
+      "vm_base": "0x0",
+      "vm_size": "0xffff0000"
+    },
+    {
+      "node": "dart-usb1",
+      "compatible": [
+        "dart,t8110"
+      ],
+      "regs": [
+        {
+          "index": 0,
+          "raw_addr": "0x502f00000",
+          "base": "0x502f00000",
+          "size": "0x4000"
+        },
+        {
+          "index": 1,
+          "raw_addr": "0x502f80000",
+          "base": "0x502f80000",
+          "size": "0x4000"
+        }
+      ],
+      "irqs": [
+        1116
+      ],
+      "mappers": [
+        "mapper-usb1"
+      ],
+      "mapper_details": [
+        {
+          "node": "mapper-usb1",
+          "sid": 1,
+          "compatible": [
+            "iommu-mapper"
+          ]
+        }
+      ],
+      "sid_count": 16,
+      "vm_base": "0x0",
+      "vm_size": "0xffff0000"
+    },
+    {
+      "node": "dart-dcp",
+      "compatible": [
+        "dart,t8110"
+      ],
+      "regs": [
+        {
+          "index": 0,
+          "raw_addr": "0x3130c000",
+          "base": "0x23130c000",
+          "size": "0x4000"
+        }
+      ],
+      "irqs": [
+        553
+      ],
+      "mappers": [
+        "mapper-dcp"
+      ],
+      "mapper_details": [
+        {
+          "node": "mapper-dcp",
+          "sid": 5,
+          "compatible": [
+            "iommu-mapper"
+          ]
+        }
+      ],
+      "sid_count": 16,
+      "vm_base": "0x800000000",
+      "vm_size": "0x7ffff0000"
+    },
+    {
+      "node": "dart-disp0",
+      "compatible": [
+        "dart,t8110"
+      ],
+      "regs": [
+        {
+          "index": 0,
+          "raw_addr": "0x31304000",
+          "base": "0x231304000",
+          "size": "0x4000"
+        },
+        {
+          "index": 1,
+          "raw_addr": "0x31300000",
+          "base": "0x231300000",
+          "size": "0x4000"
+        }
+      ],
+      "irqs": [
+        553
+      ],
+      "mappers": [
+        "mapper-disp0",
+        "mapper-disp0-piodma"
+      ],
+      "mapper_details": [
+        {
+          "node": "mapper-disp0",
+          "sid": 0,
+          "compatible": [
+            "iommu-mapper"
+          ]
+        },
+        {
+          "node": "mapper-disp0-piodma",
+          "sid": 4,
+          "compatible": [
+            "iommu-mapper"
+          ]
+        }
+      ],
+      "sid_count": 16,
+      "vm_base": "0x0",
+      "vm_size": "0xfffff0000"
+    },
+    {
+      "node": "dart-dcpext",
+      "compatible": [
+        "dart,t8110"
+      ],
+      "regs": [
+        {
+          "index": 0,
+          "raw_addr": "0x7130c000",
+          "base": "0x27130c000",
+          "size": "0x4000"
+        }
+      ],
+      "irqs": [
+        593
+      ],
+      "mappers": [
+        "mapper-dcpext"
+      ],
+      "mapper_details": [
+        {
+          "node": "mapper-dcpext",
+          "sid": 5,
+          "compatible": [
+            "iommu-mapper"
+          ]
+        }
+      ],
+      "sid_count": 16,
+      "vm_base": "0x800000000",
+      "vm_size": "0x7ffff0000"
+    },
+    {
+      "node": "dart-dispext0",
+      "compatible": [
+        "dart,t8110"
+      ],
+      "regs": [
+        {
+          "index": 0,
+          "raw_addr": "0x71304000",
+          "base": "0x271304000",
+          "size": "0x4000"
+        },
+        {
+          "index": 1,
+          "raw_addr": "0x71300000",
+          "base": "0x271300000",
+          "size": "0x4000"
+        }
+      ],
+      "irqs": [
+        593
+      ],
+      "mappers": [
+        "mapper-dispext0",
+        "mapper-dispext0-piodma"
+      ],
+      "mapper_details": [
+        {
+          "node": "mapper-dispext0",
+          "sid": 0,
+          "compatible": [
+            "iommu-mapper"
+          ]
+        },
+        {
+          "node": "mapper-dispext0-piodma",
+          "sid": 4,
+          "compatible": [
+            "iommu-mapper"
+          ]
+        }
+      ],
+      "sid_count": 16,
+      "vm_base": "0x0",
+      "vm_size": "0xfffff0000"
+    },
+    {
+      "node": "dart-scaler",
+      "compatible": [
+        "dart,t8110"
+      ],
+      "regs": [
+        {
+          "index": 0,
+          "raw_addr": "0x63200000",
+          "base": "0x263200000",
+          "size": "0x4000"
+        }
+      ],
+      "irqs": [
+        734
+      ],
+      "mappers": [
+        "mapper-scaler",
+        "mapper-scaler-piodma"
+      ],
+      "mapper_details": [
+        {
+          "node": "mapper-scaler",
+          "sid": 0,
+          "compatible": [
+            "iommu-mapper"
+          ]
+        },
+        {
+          "node": "mapper-scaler-piodma",
+          "sid": 1,
+          "compatible": [
+            "iommu-mapper"
+          ]
+        }
+      ],
+      "sid_count": 16,
+      "vm_base": "0x4000",
+      "vm_size": "0xfffff0000"
+    },
+    {
+      "node": "dart-jpeg0",
+      "compatible": [
+        "dart,t8110"
+      ],
+      "regs": [
+        {
+          "index": 0,
+          "raw_addr": "0x65004000",
+          "base": "0x265004000",
+          "size": "0x4000"
+        }
+      ],
+      "irqs": [
+        726
+      ],
+      "mappers": [
+        "mapper-jpeg0"
+      ],
+      "mapper_details": [
+        {
+          "node": "mapper-jpeg0",
+          "sid": 0,
+          "compatible": [
+            "iommu-mapper"
+          ]
+        }
+      ],
+      "sid_count": 16,
+      "vm_base": "0x4000",
+      "vm_size": "0xfffff0000"
+    },
+    {
+      "node": "dart-jpeg1",
+      "compatible": [
+        "dart,t8110"
+      ],
+      "regs": [
+        {
+          "index": 0,
+          "raw_addr": "0x6500c000",
+          "base": "0x26500c000",
+          "size": "0x4000"
+        }
+      ],
+      "irqs": [
+        729
+      ],
+      "mappers": [
+        "mapper-jpeg1"
+      ],
+      "mapper_details": [
+        {
+          "node": "mapper-jpeg1",
+          "sid": 0,
+          "compatible": [
+            "iommu-mapper"
+          ]
+        }
+      ],
+      "sid_count": 16,
+      "vm_base": "0x4000",
+      "vm_size": "0xfffff0000"
+    },
+    {
+      "node": "dart-ave",
+      "compatible": [
+        "dart,t8110"
+      ],
+      "regs": [
+        {
+          "index": 0,
+          "raw_addr": "0x67030000",
+          "base": "0x267030000",
+          "size": "0x4000"
+        },
+        {
+          "index": 1,
+          "raw_addr": "0x67040000",
+          "base": "0x267040000",
+          "size": "0x4000"
+        },
+        {
+          "index": 2,
+          "raw_addr": "0x67020000",
+          "base": "0x267020000",
+          "size": "0x4000"
+        },
+        {
+          "index": 3,
+          "raw_addr": "0x67044000",
+          "base": "0x267044000",
+          "size": "0x4000"
+        }
+      ],
+      "irqs": [
+        689
+      ],
+      "mappers": [
+        "mapper-ave"
+      ],
+      "mapper_details": [
+        {
+          "node": "mapper-ave",
+          "sid": 0,
+          "compatible": [
+            "iommu-mapper"
+          ]
+        }
+      ],
+      "sid_count": 16,
+      "vm_base": "0x800000000",
+      "vm_size": "0x7ffff0000"
+    },
+    {
+      "node": "dart-avd",
+      "compatible": [
+        "dart,t8110"
+      ],
+      "regs": [
+        {
+          "index": 0,
+          "raw_addr": "0x69010000",
+          "base": "0x269010000",
+          "size": "0x4000"
+        }
+      ],
+      "irqs": [
+        674
+      ],
+      "mappers": [
+        "mapper-avd",
+        "mapper-avd-piodma",
+        "mapper-avd-adsbuf"
+      ],
+      "mapper_details": [
+        {
+          "node": "mapper-avd",
+          "sid": 0,
+          "compatible": [
+            "iommu-mapper"
+          ]
+        },
+        {
+          "node": "mapper-avd-piodma",
+          "sid": 1,
+          "compatible": [
+            "iommu-mapper"
+          ]
+        },
+        {
+          "node": "mapper-avd-adsbuf",
+          "sid": 2,
+          "compatible": [
+            "iommu-mapper"
+          ]
+        }
+      ],
+      "sid_count": 16,
+      "vm_base": "0x0",
+      "vm_size": "0xfffff0000"
+    },
+    {
+      "node": "dart-apr",
+      "compatible": [
+        "dart,t8110"
+      ],
+      "regs": [
+        {
+          "index": 0,
+          "raw_addr": "0x7d028000",
+          "base": "0x27d028000",
+          "size": "0x4000"
+        },
+        {
+          "index": 1,
+          "raw_addr": "0x7d024000",
+          "base": "0x27d024000",
+          "size": "0x4000"
+        }
+      ],
+      "irqs": [
+        905
+      ],
+      "mappers": [
+        "mapper-apr"
+      ],
+      "mapper_details": [
+        {
+          "node": "mapper-apr",
+          "sid": 0,
+          "compatible": [
+            "iommu-mapper"
+          ]
+        }
+      ],
+      "sid_count": 16,
+      "vm_base": "0x4000",
+      "vm_size": "0xfffe00000"
+    },
+    {
+      "node": "dart-isp",
+      "compatible": [
+        "dart,t8110"
+      ],
+      "regs": [
+        {
+          "index": 0,
+          "raw_addr": "0x2c4a8000",
+          "base": "0x22c4a8000",
+          "size": "0x4000"
+        },
+        {
+          "index": 1,
+          "raw_addr": "0x2c4b4000",
+          "base": "0x22c4b4000",
+          "size": "0x4000"
+        },
+        {
+          "index": 2,
+          "raw_addr": "0x2c4bc000",
+          "base": "0x22c4bc000",
+          "size": "0x4000"
+        },
+        {
+          "index": 3,
+          "raw_addr": "0x2c4b0000",
+          "base": "0x22c4b0000",
+          "size": "0x4000"
+        },
+        {
+          "index": 4,
+          "raw_addr": "0x2c4b8000",
+          "base": "0x22c4b8000",
+          "size": "0x4000"
+        },
+        {
+          "index": 5,
+          "raw_addr": "0x2c4ac000",
+          "base": "0x22c4ac000",
+          "size": "0x4000"
+        }
+      ],
+      "irqs": [
+        274
+      ],
+      "mappers": [
+        "mapper-isp"
+      ],
+      "mapper_details": [
+        {
+          "node": "mapper-isp",
+          "sid": 0,
+          "compatible": [
+            "iommu-mapper"
+          ]
+        }
+      ],
+      "sid_count": 16,
+      "vm_base": "0x0",
+      "vm_size": "0xa0000000"
+    },
+    {
+      "node": "dart-ane",
+      "compatible": [
+        "dart,t8110"
+      ],
+      "regs": [
+        {
+          "index": 0,
+          "raw_addr": "0x6b800000",
+          "base": "0x26b800000",
+          "size": "0x4000"
+        },
+        {
+          "index": 1,
+          "raw_addr": "0x6b810000",
+          "base": "0x26b810000",
+          "size": "0x4000"
+        },
+        {
+          "index": 2,
+          "raw_addr": "0x6b820000",
+          "base": "0x26b820000",
+          "size": "0x4000"
+        },
+        {
+          "index": 3,
+          "raw_addr": "0x6b804000",
+          "base": "0x26b804000",
+          "size": "0x4000"
+        }
+      ],
+      "irqs": [
+        521
+      ],
+      "mappers": [
+        "mapper-ane"
+      ],
+      "mapper_details": [
+        {
+          "node": "mapper-ane",
+          "sid": 0,
+          "compatible": [
+            "iommu-mapper"
+          ]
+        }
+      ],
+      "sid_count": 16,
+      "vm_base": "0x800000000",
+      "vm_size": "0x7ffff0000"
+    }
+  ],
+  "recommended_mmio_windows": [
+    {
+      "name": "MMIO_SOC_CORE_GPU_DISP_AIC_PMGR_ANS",
+      "base": "0x200000000",
+      "size": "0x80000000",
+      "covers": "GPU sgx/gfx-asc (0x204m-0x206m), CPU impl (0x210m-0x211m), disp0/dcp (0x230m-0x231m), I2C/SPI/UART/DART-SIO (0x235m), ADMAC/MCA (0x238m), PMGR/AIC2/WDT/GPIO/SMC (0x23bm-0x23em), AOP/MTP (0x24am-0x24em), dispext0 (0x270m-0x271m), ANS2/SART (0x277m-0x27bm)"
+    },
+    {
+      "name": "MMIO_ATC0_USB0_ACIO0_APCIEC0",
+      "base": "0x380000000",
+      "size": "0x40000000",
+      "covers": "acio0/dart-acio0 (0x381m), usb-drd0/dart-usb0/atc-phy0 (0x382m-0x383m), apciec0 RC/DART (0x3a0m-0x3a2m), apciec0 ECAM (0x3b0m-0x3bfm)"
+    },
+    {
+      "name": "APCIEC0_MMIO64_PREFETCH",
+      "base": "0x400000000",
+      "size": "0x80000000",
+      "covers": "apciec0 (TB/USB4 port 0) 64-bit prefetchable window"
+    },
+    {
+      "name": "APCIEC0_MMIO32_HOST",
+      "base": "0x480000000",
+      "size": "0x80000000",
+      "covers": "apciec0 32-bit non-prefetchable & prefetchable windows"
+    },
+    {
+      "name": "MMIO_ATC1_USB1_ACIO1_APCIEC1",
+      "base": "0x500000000",
+      "size": "0x40000000",
+      "covers": "acio1/dart-acio1 (0x501m), usb-drd1/dart-usb1/atc-phy1 (0x502m-0x503m), apciec1 RC/DART (0x520m-0x522m), apciec1 ECAM (0x530m-0x53fm)"
+    },
+    {
+      "name": "APCIEC1_MMIO64_PREFETCH",
+      "base": "0x580000000",
+      "size": "0x80000000",
+      "covers": "apciec1 (TB/USB4 port 1) 64-bit prefetchable window"
+    },
+    {
+      "name": "APCIEC1_MMIO32_HOST",
+      "base": "0x600000000",
+      "size": "0x80000000",
+      "covers": "apciec1 32-bit non-prefetchable & prefetchable windows"
+    },
+    {
+      "name": "PCIE0_RC_AND_ECAM",
+      "base": "0x680000000",
+      "size": "0x20000000",
+      "covers": "apcie RC/PHY/ports/dart-apcie0 (0x680m-0x68cm) + apcie ECAM (0x690m-0x69fm, buses 0-8)"
+    },
+    {
+      "name": "PCIE0_PREFETCH64",
+      "base": "0x6a0000000",
+      "size": "0x20000000",
+      "covers": "apcie 64-bit prefetchable BAR window (512 MiB)"
+    },
+    {
+      "name": "PCIE0_MMIO32_HOST",
+      "base": "0x6c0000000",
+      "size": "0x40000000",
+      "covers": "apcie 32-bit non-prefetchable BAR window (bus 0xc0000000, translation 0x600000000)"
+    },
+    {
+      "name": "VGIC_GICD",
+      "base": "0xf00000000",
+      "size": "0x10000",
+      "covers": "m1n1 vGICv3 Distributor (36-bit guest PA window)"
+    },
+    {
+      "name": "VGIC_GICR",
+      "base": "0xf10000000",
+      "size": "0x100000",
+      "covers": "m1n1 vGICv3 Redistributors (8 x 128 KiB)"
+    }
+  ],
+  "all_arm_io_devices": [
+    {
+      "node": "spi2",
+      "compatible": [
+        "spi-1,spimc"
+      ],
+      "regs": [
+        {
+          "index": 0,
+          "raw_addr": "0x35108000",
+          "base": "0x235108000",
+          "size": "0x4000"
+        }
+      ],
+      "irqs": [
+        750
+      ]
+    },
+    {
+      "node": "spi4",
+      "compatible": [
+        "spi-1,spimc"
+      ],
+      "regs": [
+        {
+          "index": 0,
+          "raw_addr": "0x35110000",
+          "base": "0x235110000",
+          "size": "0x4000"
+        }
+      ],
+      "irqs": [
+        752
+      ]
+    },
+    {
+      "node": "i2c1",
+      "compatible": [
+        "i2c,t8101",
+        "i2c,s5l8940x",
+        "iic,soft"
+      ],
+      "regs": [
+        {
+          "index": 0,
+          "raw_addr": "0x35014000",
+          "base": "0x235014000",
+          "size": "0x4000"
+        }
+      ],
+      "irqs": [
+        762
+      ]
+    },
+    {
+      "node": "i2c2",
+      "compatible": [
+        "i2c,t8101",
+        "i2c,s5l8940x",
+        "iic,soft"
+      ],
+      "regs": [
+        {
+          "index": 0,
+          "raw_addr": "0x35018000",
+          "base": "0x235018000",
+          "size": "0x4000"
+        }
+      ],
+      "irqs": [
+        763
+      ]
+    },
+    {
+      "node": "i2c3",
+      "compatible": [
+        "i2c,t8101",
+        "i2c,s5l8940x",
+        "iic,soft"
+      ],
+      "regs": [
+        {
+          "index": 0,
+          "raw_addr": "0x3501c000",
+          "base": "0x23501c000",
+          "size": "0x4000"
+        }
+      ],
+      "irqs": [
+        764
+      ]
+    },
+    {
+      "node": "i2c4",
+      "compatible": [
+        "i2c,t8101",
+        "i2c,s5l8940x",
+        "iic,soft"
+      ],
+      "regs": [
+        {
+          "index": 0,
+          "raw_addr": "0x35020000",
+          "base": "0x235020000",
+          "size": "0x4000"
+        }
+      ],
+      "irqs": [
+        765
+      ]
+    },
+    {
+      "node": "fpwm1",
+      "compatible": [
+        "fpwm,t8101",
+        "fpwm,s5l8920x"
+      ],
+      "regs": [
+        {
+          "index": 0,
+          "raw_addr": "0x35044000",
+          "base": "0x235044000",
+          "size": "0x4000"
+        }
+      ],
+      "irqs": [
+        767
+      ]
+    },
+    {
+      "node": "wlan",
+      "compatible": [],
+      "regs": [],
+      "irqs": [
+        55,
+        2
+      ]
+    },
+    {
+      "node": "bluetooth",
+      "compatible": [
+        "bluetooth,n88"
+      ],
+      "regs": [],
+      "irqs": [
+        84,
+        33554434
+      ]
+    },
+    {
+      "node": "apcie",
+      "compatible": [
+        "apcie,t8112"
+      ],
+      "regs": [
+        {
+          "index": 0,
+          "raw_addr": "0x690000000",
+          "base": "0x690000000",
+          "size": "0x10000000"
+        },
+        {
+          "index": 1,
+          "raw_addr": "0x680000000",
+          "base": "0x680000000",
+          "size": "0x4000"
+        },
+        {
+          "index": 2,
+          "raw_addr": "0x680080000",
+          "base": "0x680080000",
+          "size": "0x90000"
+        },
+        {
+          "index": 3,
+          "raw_addr": "0x6800c0000",
+          "base": "0x6800c0000",
+          "size": "0x28000"
+        },
+        {
+          "index": 4,
+          "raw_addr": "0x68c000000",
+          "base": "0x68c000000",
+          "size": "0x4000"
+        },
+        {
+          "index": 5,
+          "raw_addr": "0x3d2c8000",
+          "base": "0x23d2c8000",
+          "size": "0x1100"
+        },
+        {
+          "index": 6,
+          "raw_addr": "0x681000000",
+          "base": "0x681000000",
+          "size": "0x8000"
+        },
+        {
+          "index": 7,
+          "raw_addr": "0x681010000",
+          "base": "0x681010000",
+          "size": "0x1000"
+        },
+        {
+          "index": 8,
+          "raw_addr": "0x680084000",
+          "base": "0x680084000",
+          "size": "0x4000"
+        },
+        {
+          "index": 9,
+          "raw_addr": "0x6800c8000",
+          "base": "0x6800c8000",
+          "size": "0x6000"
+        },
+        {
+          "index": 10,
+          "raw_addr": "0x68100c000",
+          "base": "0x68100c000",
+          "size": "0x4000"
+        },
+        {
+          "index": 11,
+          "raw_addr": "0x682000000",
+          "base": "0x682000000",
+          "size": "0x8000"
+        },
+        {
+          "index": 12,
+          "raw_addr": "0x682010000",
+          "base": "0x682010000",
+          "size": "0x1000"
+        },
+        {
+          "index": 13,
+          "raw_addr": "0x680088000",
+          "base": "0x680088000",
+          "size": "0x4000"
+        },
+        {
+          "index": 14,
+          "raw_addr": "0x6800d0000",
+          "base": "0x6800d0000",
+          "size": "0x6000"
+        },
+        {
+          "index": 15,
+          "raw_addr": "0x68200c000",
+          "base": "0x68200c000",
+          "size": "0x4000"
+        },
+        {
+          "index": 16,
+          "raw_addr": "0x683000000",
+          "base": "0x683000000",
+          "size": "0x8000"
+        },
+        {
+          "index": 17,
+          "raw_addr": "0x683010000",
+          "base": "0x683010000",
+          "size": "0x1000"
+        },
+        {
+          "index": 18,
+          "raw_addr": "0x68008c000",
+          "base": "0x68008c000",
+          "size": "0x4000"
+        },
+        {
+          "index": 19,
+          "raw_addr": "0x6800d8000",
+          "base": "0x6800d8000",
+          "size": "0x6000"
+        },
+        {
+          "index": 20,
+          "raw_addr": "0x68300c000",
+          "base": "0x68300c000",
+          "size": "0x4000"
+        },
+        {
+          "index": 21,
+          "raw_addr": "0x684000000",
+          "base": "0x684000000",
+          "size": "0x8000"
+        },
+        {
+          "index": 22,
+          "raw_addr": "0x684010000",
+          "base": "0x684010000",
+          "size": "0x1000"
+        },
+        {
+          "index": 23,
+          "raw_addr": "0x680090000",
+          "base": "0x680090000",
+          "size": "0x4000"
+        },
+        {
+          "index": 24,
+          "raw_addr": "0x6800e0000",
+          "base": "0x6800e0000",
+          "size": "0x6000"
+        },
+        {
+          "index": 25,
+          "raw_addr": "0x68400c000",
+          "base": "0x68400c000",
+          "size": "0x4000"
+        }
+      ],
+      "irqs": [
+        781,
+        784,
+        787,
+        790
+      ]
+    },
+    {
+      "node": "dart-apcie0",
+      "compatible": [
+        "dart,t8110"
+      ],
+      "regs": [
+        {
+          "index": 0,
+          "raw_addr": "0x681008000",
+          "base": "0x681008000",
+          "size": "0x4000"
+        }
+      ],
+      "irqs": [
+        782
+      ]
+    },
+    {
+      "node": "apciec0",
+      "compatible": [
+        "apciec,t8103"
+      ],
+      "regs": [
+        {
+          "index": 0,
+          "raw_addr": "0x3b0000000",
+          "base": "0x3b0000000",
+          "size": "0x10000000"
+        },
+        {
+          "index": 1,
+          "raw_addr": "0x3a0000000",
+          "base": "0x3a0000000",
+          "size": "0x4000"
+        },
+        {
+          "index": 2,
+          "raw_addr": "0x3a1000000",
+          "base": "0x3a1000000",
+          "size": "0x8000"
+        },
+        {
+          "index": 3,
+          "raw_addr": "0x3a0004000",
+          "base": "0x3a0004000",
+          "size": "0x4000"
+        },
+        {
+          "index": 4,
+          "raw_addr": "0x3a0200000",
+          "base": "0x3a0200000",
+          "size": "0x4000"
+        }
+      ],
+      "irqs": [
+        1024
+      ]
+    },
+    {
+      "node": "dart-apciec0",
+      "compatible": [
+        "dart,t8110"
+      ],
+      "regs": [
+        {
+          "index": 0,
+          "raw_addr": "0x3a1008000",
+          "base": "0x3a1008000",
+          "size": "0x4000"
+        }
+      ],
+      "irqs": [
+        1025
+      ]
+    },
+    {
+      "node": "apciec0-piodma",
+      "compatible": [
+        "pciec-apiodma,t8103"
+      ],
+      "regs": [
+        {
+          "index": 0,
+          "raw_addr": "0x3a2000000",
+          "base": "0x3a2000000",
+          "size": "0x4000"
+        },
+        {
+          "index": 1,
+          "raw_addr": "0x3a2004000",
+          "base": "0x3a2004000",
+          "size": "0x4000"
+        },
+        {
+          "index": 2,
+          "raw_addr": "0x3a2008000",
+          "base": "0x3a2008000",
+          "size": "0x4000"
+        },
+        {
+          "index": 3,
+          "raw_addr": "0x3a0008000",
+          "base": "0x3a0008000",
+          "size": "0x4000"
+        }
+      ],
+      "irqs": [
+        1026
+      ]
+    },
+    {
+      "node": "acio0",
+      "compatible": [
+        "acio"
+      ],
+      "regs": [
+        {
+          "index": 0,
+          "raw_addr": "0x381f00000",
+          "base": "0x381f00000",
+          "size": "0x100000"
+        },
+        {
+          "index": 1,
+          "raw_addr": "0x381db0000",
+          "base": "0x381db0000",
+          "size": "0x30004"
+        },
+        {
+          "index": 2,
+          "raw_addr": "0x381ac0000",
+          "base": "0x381ac0000",
+          "size": "0x4000"
+        },
+        {
+          "index": 3,
+          "raw_addr": "0x381ac4000",
+          "base": "0x381ac4000",
+          "size": "0x4000"
+        },
+        {
+          "index": 4,
+          "raw_addr": "0x381ac8000",
+          "base": "0x381ac8000",
+          "size": "0x4000"
+        },
+        {
+          "index": 5,
+          "raw_addr": "0x381e44000",
+          "base": "0x381e44000",
+          "size": "0x4000"
+        }
+      ],
+      "irqs": [
+        1050,
+        1051,
+        1052,
+        1053,
+        1054,
+        1055,
+        1056,
+        1057,
+        1058,
+        1059,
+        1060,
+        1061,
+        1038,
+        1039,
+        1040,
+        1041,
+        1042,
+        1043,
+        1044,
+        1045,
+        1046,
+        1047,
+        1048,
+        1049
+      ]
+    },
+    {
+      "node": "dart-acio0",
+      "compatible": [
+        "dart,t8110"
+      ],
+      "regs": [
+        {
+          "index": 0,
+          "raw_addr": "0x381a80000",
+          "base": "0x381a80000",
+          "size": "0x4000"
+        }
+      ],
+      "irqs": [
+        1065
+      ]
+    },
+    {
+      "node": "acio-cpu0",
+      "compatible": [
+        "iop,mxwrap-acio"
+      ],
+      "regs": [
+        {
+          "index": 0,
+          "raw_addr": "0x381108000",
+          "base": "0x381108000",
+          "size": "0x4000"
+        },
+        {
+          "index": 1,
+          "raw_addr": "0x381100000",
+          "base": "0x381100000",
+          "size": "0x4000"
+        }
+      ],
+      "irqs": [
+        1068,
+        1067,
+        1070,
+        1069
+      ]
+    },
+    {
+      "node": "apciec1",
+      "compatible": [
+        "apciec,t8103"
+      ],
+      "regs": [
+        {
+          "index": 0,
+          "raw_addr": "0x530000000",
+          "base": "0x530000000",
+          "size": "0x10000000"
+        },
+        {
+          "index": 1,
+          "raw_addr": "0x520000000",
+          "base": "0x520000000",
+          "size": "0x4000"
+        },
+        {
+          "index": 2,
+          "raw_addr": "0x521000000",
+          "base": "0x521000000",
+          "size": "0x8000"
+        },
+        {
+          "index": 3,
+          "raw_addr": "0x520004000",
+          "base": "0x520004000",
+          "size": "0x4000"
+        },
+        {
+          "index": 4,
+          "raw_addr": "0x520200000",
+          "base": "0x520200000",
+          "size": "0x4000"
+        }
+      ],
+      "irqs": [
+        1105
+      ]
+    },
+    {
+      "node": "dart-apciec1",
+      "compatible": [
+        "dart,t8110"
+      ],
+      "regs": [
+        {
+          "index": 0,
+          "raw_addr": "0x521008000",
+          "base": "0x521008000",
+          "size": "0x4000"
+        }
+      ],
+      "irqs": [
+        1025
+      ]
+    },
+    {
+      "node": "apciec1-piodma",
+      "compatible": [
+        "pciec-apiodma,t8103"
+      ],
+      "regs": [
+        {
+          "index": 0,
+          "raw_addr": "0x522000000",
+          "base": "0x522000000",
+          "size": "0x4000"
+        },
+        {
+          "index": 1,
+          "raw_addr": "0x522004000",
+          "base": "0x522004000",
+          "size": "0x4000"
+        },
+        {
+          "index": 2,
+          "raw_addr": "0x522008000",
+          "base": "0x522008000",
+          "size": "0x4000"
+        },
+        {
+          "index": 3,
+          "raw_addr": "0x520008000",
+          "base": "0x520008000",
+          "size": "0x4000"
+        }
+      ],
+      "irqs": [
+        1107
+      ]
+    },
+    {
+      "node": "acio1",
+      "compatible": [
+        "acio"
+      ],
+      "regs": [
+        {
+          "index": 0,
+          "raw_addr": "0x501f00000",
+          "base": "0x501f00000",
+          "size": "0x100000"
+        },
+        {
+          "index": 1,
+          "raw_addr": "0x501db0000",
+          "base": "0x501db0000",
+          "size": "0x30004"
+        },
+        {
+          "index": 2,
+          "raw_addr": "0x501ac0000",
+          "base": "0x501ac0000",
+          "size": "0x4000"
+        },
+        {
+          "index": 3,
+          "raw_addr": "0x501ac4000",
+          "base": "0x501ac4000",
+          "size": "0x4000"
+        },
+        {
+          "index": 4,
+          "raw_addr": "0x501ac8000",
+          "base": "0x501ac8000",
+          "size": "0x4000"
+        },
+        {
+          "index": 5,
+          "raw_addr": "0x501e44000",
+          "base": "0x501e44000",
+          "size": "0x4000"
+        }
+      ],
+      "irqs": [
+        1131,
+        1132,
+        1133,
+        1134,
+        1135,
+        1136,
+        1137,
+        1138,
+        1139,
+        1140,
+        1141,
+        1142,
+        1119,
+        1120,
+        1121,
+        1122,
+        1123,
+        1124,
+        1125,
+        1126,
+        1127,
+        1128,
+        1129,
+        1130
+      ]
+    },
+    {
+      "node": "dart-acio1",
+      "compatible": [
+        "dart,t8110"
+      ],
+      "regs": [
+        {
+          "index": 0,
+          "raw_addr": "0x501a80000",
+          "base": "0x501a80000",
+          "size": "0x4000"
+        }
+      ],
+      "irqs": [
+        1146
+      ]
+    },
+    {
+      "node": "acio-cpu1",
+      "compatible": [
+        "iop,mxwrap-acio"
+      ],
+      "regs": [
+        {
+          "index": 0,
+          "raw_addr": "0x501108000",
+          "base": "0x501108000",
+          "size": "0x4000"
+        },
+        {
+          "index": 1,
+          "raw_addr": "0x501100000",
+          "base": "0x501100000",
+          "size": "0x4000"
+        }
+      ],
+      "irqs": [
+        1149,
+        1148,
+        1151,
+        1150
+      ]
+    },
+    {
+      "node": "atc0-dpxbar",
+      "compatible": [
+        "atc-dpxbar,t8112"
+      ],
+      "regs": [
+        {
+          "index": 0,
+          "raw_addr": "0x38304c000",
+          "base": "0x38304c000",
+          "size": "0x4000"
+        }
+      ],
+      "irqs": []
+    },
+    {
+      "node": "atc0-dpin0",
+      "compatible": [
+        "atc-dpin,t8112"
+      ],
+      "regs": [
+        {
+          "index": 0,
+          "raw_addr": "0x381e50000",
+          "base": "0x381e50000",
+          "size": "0x4000"
+        }
+      ],
+      "irqs": [
+        1062
+      ]
+    },
+    {
+      "node": "atc0-dpin1",
+      "compatible": [
+        "atc-dpin,t8112"
+      ],
+      "regs": [
+        {
+          "index": 0,
+          "raw_addr": "0x381e58000",
+          "base": "0x381e58000",
+          "size": "0x4000"
+        }
+      ],
+      "irqs": [
+        1063
+      ]
+    },
+    {
+      "node": "atc1-dpxbar",
+      "compatible": [
+        "atc-dpxbar,t8112"
+      ],
+      "regs": [
+        {
+          "index": 0,
+          "raw_addr": "0x50304c000",
+          "base": "0x50304c000",
+          "size": "0x4000"
+        }
+      ],
+      "irqs": []
+    },
+    {
+      "node": "atc1-dpin0",
+      "compatible": [
+        "atc-dpin,t8112"
+      ],
+      "regs": [
+        {
+          "index": 0,
+          "raw_addr": "0x501e50000",
+          "base": "0x501e50000",
+          "size": "0x4000"
+        }
+      ],
+      "irqs": [
+        1143
+      ]
+    },
+    {
+      "node": "atc1-dpin1",
+      "compatible": [
+        "atc-dpin,t8112"
+      ],
+      "regs": [
+        {
+          "index": 0,
+          "raw_addr": "0x501e58000",
+          "base": "0x501e58000",
+          "size": "0x4000"
+        }
+      ],
+      "irqs": [
+        1144
+      ]
+    },
+    {
+      "node": "mcc",
+      "compatible": [
+        "mcc,t8112"
+      ],
+      "regs": [
+        {
+          "index": 0,
+          "raw_addr": "0x100000",
+          "base": "0x200100000",
+          "size": "0x80000"
+        },
+        {
+          "index": 1,
+          "raw_addr": "0x0",
+          "base": "0x200000000",
+          "size": "0x100000"
+        },
+        {
+          "index": 2,
+          "raw_addr": "0x1000000",
+          "base": "0x201000000",
+          "size": "0x2000000"
+        },
+        {
+          "index": 3,
+          "raw_addr": "0xf00000",
+          "base": "0x200f00000",
+          "size": "0x100000"
+        },
+        {
+          "index": 4,
+          "raw_addr": "0x3b3c0000",
+          "base": "0x23b3c0000",
+          "size": "0x20000"
+        }
+      ],
+      "irqs": []
+    },
+    {
+      "node": "aic",
+      "compatible": [
+        "aic,2"
+      ],
+      "regs": [
+        {
+          "index": 0,
+          "raw_addr": "0x3b0c0000",
+          "base": "0x23b0c0000",
+          "size": "0x20000"
+        }
+      ],
+      "irqs": []
+    },
+    {
+      "node": "aic-timebase",
+      "compatible": [],
+      "regs": [
+        {
+          "index": 0,
+          "raw_addr": "0x23b0dc000",
+          "base": "0x23b0dc000",
+          "size": "0x1000"
+        }
+      ],
+      "irqs": []
+    },
+    {
+      "node": "wdt",
+      "compatible": [
+        "wdt,t8101",
+        "wdt,s5l8960x"
+      ],
+      "regs": [
+        {
+          "index": 0,
+          "raw_addr": "0x3d2b0000",
+          "base": "0x23d2b0000",
+          "size": "0x4000"
+        },
+        {
+          "index": 1,
+          "raw_addr": "0x3d2bc218",
+          "base": "0x23d2bc218",
+          "size": "0x4"
+        },
+        {
+          "index": 2,
+          "raw_addr": "0x3d2b8008",
+          "base": "0x23d2b8008",
+          "size": "0x4"
+        },
+        {
+          "index": 3,
+          "raw_addr": "0x3d2b800c",
+          "base": "0x23d2b800c",
+          "size": "0x4"
+        },
+        {
+          "index": 4,
+          "raw_addr": "0x3d2b8020",
+          "base": "0x23d2b8020",
+          "size": "0x4"
+        }
+      ],
+      "irqs": [
+        379,
+        0
+      ]
+    },
+    {
+      "node": "error-handler",
+      "compatible": [
+        "error-handler,t8112"
+      ],
+      "regs": [
+        {
+          "index": 0,
+          "raw_addr": "0x100000",
+          "base": "0x200100000",
+          "size": "0x100000"
+        },
+        {
+          "index": 1,
+          "raw_addr": "0x0",
+          "base": "0x200000000",
+          "size": "0x1000"
+        },
+        {
+          "index": 2,
+          "raw_addr": "0x1c000",
+          "base": "0x20001c000",
+          "size": "0xc000"
+        },
+        {
+          "index": 3,
+          "raw_addr": "0x4000",
+          "base": "0x200004000",
+          "size": "0x18000"
+        },
+        {
+          "index": 4,
+          "raw_addr": "0x40000",
+          "base": "0x200040000",
+          "size": "0x1000"
+        },
+        {
+          "index": 5,
+          "raw_addr": "0x5c000",
+          "base": "0x20005c000",
+          "size": "0xc000"
+        },
+        {
+          "index": 6,
+          "raw_addr": "0x44000",
+          "base": "0x200044000",
+          "size": "0x18000"
+        },
+        {
+          "index": 7,
+          "raw_addr": "0x80000",
+          "base": "0x200080000",
+          "size": "0x1000"
+        },
+        {
+          "index": 8,
+          "raw_addr": "0x9c000",
+          "base": "0x20009c000",
+          "size": "0xc000"
+        },
+        {
+          "index": 9,
+          "raw_addr": "0x84000",
+          "base": "0x200084000",
+          "size": "0x18000"
+        },
+        {
+          "index": 10,
+          "raw_addr": "0xc0000",
+          "base": "0x2000c0000",
+          "size": "0x1000"
+        },
+        {
+          "index": 11,
+          "raw_addr": "0xdc000",
+          "base": "0x2000dc000",
+          "size": "0xc000"
+        },
+        {
+          "index": 12,
+          "raw_addr": "0xc4000",
+          "base": "0x2000c4000",
+          "size": "0x18000"
+        },
+        {
+          "index": 13,
+          "raw_addr": "0x5d440000",
+          "base": "0x25d440000",
+          "size": "0x40000"
+        },
+        {
+          "index": 14,
+          "raw_addr": "0x5d400000",
+          "base": "0x25d400000",
+          "size": "0x40000"
+        },
+        {
+          "index": 15,
+          "raw_addr": "0x3b000000",
+          "base": "0x23b000000",
+          "size": "0x70000"
+        },
+        {
+          "index": 16,
+          "raw_addr": "0x3b728000",
+          "base": "0x23b728000",
+          "size": "0x4000"
+        },
+        {
+          "index": 17,
+          "raw_addr": "0x1000000",
+          "base": "0x201000000",
+          "size": "0x2000000"
+        }
+      ],
+      "irqs": [
+        213,
+        280,
+        281,
+        219,
+        223,
+        227,
+        231,
+        235,
+        239,
+        243,
+        247,
+        222,
+        226,
+        230,
+        234,
+        238,
+        242,
+        246,
+        250
+      ]
+    },
+    {
+      "node": "dwi",
+      "compatible": [
+        "dwi,t8101",
+        "dwi,s8000"
+      ],
+      "regs": [
+        {
+          "index": 0,
+          "raw_addr": "0x3b200000",
+          "base": "0x23b200000",
+          "size": "0x4000"
+        }
+      ],
+      "irqs": [
+        17
+      ]
+    },
+    {
+      "node": "pwm",
+      "compatible": [
+        "pwm,t8101",
+        "pwm,s5l8920x"
+      ],
+      "regs": [
+        {
+          "index": 0,
+          "raw_addr": "0x35040000",
+          "base": "0x235040000",
+          "size": "0x4000"
+        }
+      ],
+      "irqs": [
+        766
+      ]
+    },
+    {
+      "node": "aes",
+      "compatible": [
+        "aes,s8000"
+      ],
+      "regs": [
+        {
+          "index": 0,
+          "raw_addr": "0x3500c000",
+          "base": "0x23500c000",
+          "size": "0x4000"
+        },
+        {
+          "index": 1,
+          "raw_addr": "0x3d2dc000",
+          "base": "0x23d2dc000",
+          "size": "0x8000"
+        }
+      ],
+      "irqs": [
+        759
+      ]
+    },
+    {
+      "node": "gpio",
+      "compatible": [
+        "gpio,t8101"
+      ],
+      "regs": [
+        {
+          "index": 0,
+          "raw_addr": "0x3c100000",
+          "base": "0x23c100000",
+          "size": "0x100000"
+        }
+      ],
+      "irqs": [
+        199,
+        200,
+        201,
+        202,
+        203,
+        204,
+        205
+      ]
+    },
+    {
+      "node": "aop-gpio",
+      "compatible": [
+        "gpio,t8101"
+      ],
+      "regs": [
+        {
+          "index": 0,
+          "raw_addr": "0x4a820000",
+          "base": "0x24a820000",
+          "size": "0x4000"
+        }
+      ],
+      "irqs": [
+        301,
+        302,
+        303,
+        304,
+        305,
+        306,
+        307
+      ]
+    },
+    {
+      "node": "nub-gpio",
+      "compatible": [
+        "gpio,t8101"
+      ],
+      "regs": [
+        {
+          "index": 0,
+          "raw_addr": "0x3d1f0000",
+          "base": "0x23d1f0000",
+          "size": "0x4000"
+        }
+      ],
+      "irqs": [
+        371,
+        372,
+        373,
+        374,
+        375,
+        376,
+        377
+      ]
+    },
+    {
+      "node": "smc-gpio",
+      "compatible": [
+        "gpio,t8101"
+      ],
+      "regs": [
+        {
+          "index": 0,
+          "raw_addr": "0x3e820000",
+          "base": "0x23e820000",
+          "size": "0x4000"
+        }
+      ],
+      "irqs": [
+        490,
+        491,
+        492,
+        493,
+        494,
+        495,
+        496
+      ]
+    },
+    {
+      "node": "aop",
+      "compatible": [
+        "iop,ascwrap-v4"
+      ],
+      "regs": [
+        {
+          "index": 0,
+          "raw_addr": "0x4a400000",
+          "base": "0x24a400000",
+          "size": "0x6c000"
+        },
+        {
+          "index": 1,
+          "raw_addr": "0x4a050000",
+          "base": "0x24a050000",
+          "size": "0x4000"
+        },
+        {
+          "index": 2,
+          "raw_addr": "0x4ac00000",
+          "base": "0x24ac00000",
+          "size": "0x1e0000"
+        },
+        {
+          "index": 3,
+          "raw_addr": "0x3d2a8000",
+          "base": "0x23d2a8000",
+          "size": "0x8"
+        }
+      ],
+      "irqs": [
+        319,
+        318,
+        321,
+        320
+      ]
+    },
+    {
+      "node": "dart-aop",
+      "compatible": [
+        "dart,t8110"
+      ],
+      "regs": [
+        {
+          "index": 0,
+          "raw_addr": "0x4a808000",
+          "base": "0x24a808000",
+          "size": "0x4000"
+        },
+        {
+          "index": 1,
+          "raw_addr": "0x4a80c000",
+          "base": "0x24a80c000",
+          "size": "0x4000"
+        }
+      ],
+      "irqs": [
+        338
+      ]
+    },
+    {
+      "node": "pmgr",
+      "compatible": [
+        "pmgr1,t8112"
+      ],
+      "regs": [
+        {
+          "index": 0,
+          "raw_addr": "0x3b700000",
+          "base": "0x23b700000",
+          "size": "0xcc000"
+        },
+        {
+          "index": 1,
+          "raw_addr": "0x3d280000",
+          "base": "0x23d280000",
+          "size": "0x7c000"
+        },
+        {
+          "index": 2,
+          "raw_addr": "0x3b000000",
+          "base": "0x23b000000",
+          "size": "0x70000"
+        },
+        {
+          "index": 3,
+          "raw_addr": "0x3d200000",
+          "base": "0x23d200000",
+          "size": "0x7c000"
+        },
+        {
+          "index": 4,
+          "raw_addr": "0x3d004000",
+          "base": "0x23d004000",
+          "size": "0x1000"
+        },
+        {
+          "index": 5,
+          "raw_addr": "0x10e20000",
+          "base": "0x210e20000",
+          "size": "0x2000"
+        },
+        {
+          "index": 6,
+          "raw_addr": "0x10050000",
+          "base": "0x210050000",
+          "size": "0xef1000"
+        },
+        {
+          "index": 7,
+          "raw_addr": "0x10e40000",
+          "base": "0x210e40000",
+          "size": "0x9000"
+        },
+        {
+          "index": 8,
+          "raw_addr": "0x10e50000",
+          "base": "0x210e50000",
+          "size": "0xe81000"
+        },
+        {
+          "index": 9,
+          "raw_addr": "0x10e70000",
+          "base": "0x210e70000",
+          "size": "0x1000"
+        },
+        {
+          "index": 10,
+          "raw_addr": "0x10050000",
+          "base": "0x210050000",
+          "size": "0x10000"
+        },
+        {
+          "index": 11,
+          "raw_addr": "0x10150000",
+          "base": "0x210150000",
+          "size": "0x10000"
+        },
+        {
+          "index": 12,
+          "raw_addr": "0x10250000",
+          "base": "0x210250000",
+          "size": "0x10000"
+        },
+        {
+          "index": 13,
+          "raw_addr": "0x10350000",
+          "base": "0x210350000",
+          "size": "0x10000"
+        },
+        {
+          "index": 14,
+          "raw_addr": "0x11e20000",
+          "base": "0x211e20000",
+          "size": "0x2000"
+        },
+        {
+          "index": 15,
+          "raw_addr": "0x11050000",
+          "base": "0x211050000",
+          "size": "0xef1000"
+        },
+        {
+          "index": 16,
+          "raw_addr": "0x11e40000",
+          "base": "0x211e40000",
+          "size": "0xb000"
+        },
+        {
+          "index": 17,
+          "raw_addr": "0x11e50000",
+          "base": "0x211e50000",
+          "size": "0xe81000"
+        },
+        {
+          "index": 18,
+          "raw_addr": "0x11e70000",
+          "base": "0x211e70000",
+          "size": "0x1000"
+        },
+        {
+          "index": 19,
+          "raw_addr": "0x11050000",
+          "base": "0x211050000",
+          "size": "0x10000"
+        },
+        {
+          "index": 20,
+          "raw_addr": "0x11150000",
+          "base": "0x211150000",
+          "size": "0x10000"
+        },
+        {
+          "index": 21,
+          "raw_addr": "0x11250000",
+          "base": "0x211250000",
+          "size": "0x10000"
+        },
+        {
+          "index": 22,
+          "raw_addr": "0x11350000",
+          "base": "0x211350000",
+          "size": "0x10000"
+        },
+        {
+          "index": 23,
+          "raw_addr": "0x3b280000",
+          "base": "0x23b280000",
+          "size": "0x8000"
+        },
+        {
+          "index": 24,
+          "raw_addr": "0x3d700000",
+          "base": "0x23d700000",
+          "size": "0x4000"
+        },
+        {
+          "index": 25,
+          "raw_addr": "0x3d100000",
+          "base": "0x23d100000",
+          "size": "0x98000"
+        },
+        {
+          "index": 26,
+          "raw_addr": "0x6b8f4000",
+          "base": "0x26b8f4000",
+          "size": "0x4000"
+        },
+        {
+          "index": 27,
+          "raw_addr": "0x6b8f8000",
+          "base": "0x26b8f8000",
+          "size": "0x4000"
+        },
+        {
+          "index": 28,
+          "raw_addr": "0x6b90c000",
+          "base": "0x26b90c000",
+          "size": "0x4000"
+        },
+        {
+          "index": 29,
+          "raw_addr": "0x3b208000",
+          "base": "0x23b208000",
+          "size": "0x8000"
+        },
+        {
+          "index": 30,
+          "raw_addr": "0x3b700000",
+          "base": "0x23b700000",
+          "size": "0x18000"
+        },
+        {
+          "index": 31,
+          "raw_addr": "0x3b728000",
+          "base": "0x23b728000",
+          "size": "0x4000"
+        },
+        {
+          "index": 32,
+          "raw_addr": "0x3b724000",
+          "base": "0x23b724000",
+          "size": "0x4000"
+        },
+        {
+          "index": 33,
+          "raw_addr": "0x3b764000",
+          "base": "0x23b764000",
+          "size": "0x4000"
+        },
+        {
+          "index": 34,
+          "raw_addr": "0x3b780000",
+          "base": "0x23b780000",
+          "size": "0x4000"
+        },
+        {
+          "index": 35,
+          "raw_addr": "0x3b760000",
+          "base": "0x23b760000",
+          "size": "0x4000"
+        },
+        {
+          "index": 36,
+          "raw_addr": "0x3d2c8000",
+          "base": "0x23d2c8000",
+          "size": "0x4000"
+        },
+        {
+          "index": 37,
+          "raw_addr": "0x3d2b8000",
+          "base": "0x23d2b8000",
+          "size": "0x10000"
+        },
+        {
+          "index": 38,
+          "raw_addr": "0x3d2d0000",
+          "base": "0x23d2d0000",
+          "size": "0x8000"
+        },
+        {
+          "index": 39,
+          "raw_addr": "0x3b3c0000",
+          "base": "0x23b3c0000",
+          "size": "0x20000"
+        },
+        {
+          "index": 40,
+          "raw_addr": "0x3b730000",
+          "base": "0x23b730000",
+          "size": "0x14000"
+        },
+        {
+          "index": 41,
+          "raw_addr": "0x3b78c000",
+          "base": "0x23b78c000",
+          "size": "0xc000"
+        },
+        {
+          "index": 42,
+          "raw_addr": "0x11000000",
+          "base": "0x211000000",
+          "size": "0xf74000"
+        },
+        {
+          "index": 43,
+          "raw_addr": "0x6b8ec000",
+          "base": "0x26b8ec000",
+          "size": "0x4000"
+        },
+        {
+          "index": 44,
+          "raw_addr": "0x3b21c000",
+          "base": "0x23b21c000",
+          "size": "0x4000"
+        },
+        {
+          "index": 45,
+          "raw_addr": "0x62000000",
+          "base": "0x262000000",
+          "size": "0x1000000"
+        },
+        {
+          "index": 46,
+          "raw_addr": "0x64000000",
+          "base": "0x264000000",
+          "size": "0x1000000"
+        },
+        {
+          "index": 47,
+          "raw_addr": "0x66000000",
+          "base": "0x266000000",
+          "size": "0x1000000"
+        },
+        {
+          "index": 48,
+          "raw_addr": "0x68000000",
+          "base": "0x268000000",
+          "size": "0x1000000"
+        },
+        {
+          "index": 49,
+          "raw_addr": "0x6a000000",
+          "base": "0x26a000000",
+          "size": "0x1000000"
+        },
+        {
+          "index": 50,
+          "raw_addr": "0x2a000000",
+          "base": "0x22a000000",
+          "size": "0x1000000"
+        },
+        {
+          "index": 51,
+          "raw_addr": "0x32000000",
+          "base": "0x232000000",
+          "size": "0x1000000"
+        },
+        {
+          "index": 52,
+          "raw_addr": "0x5000000",
+          "base": "0x205000000",
+          "size": "0x1000000"
+        },
+        {
+          "index": 53,
+          "raw_addr": "0x68c000000",
+          "base": "0x68c000000",
+          "size": "0x1000000"
+        },
+        {
+          "index": 54,
+          "raw_addr": "0x380000000",
+          "base": "0x380000000",
+          "size": "0x1000000"
+        },
+        {
+          "index": 55,
+          "raw_addr": "0x500000000",
+          "base": "0x500000000",
+          "size": "0x1000000"
+        },
+        {
+          "index": 56,
+          "raw_addr": "0x72000000",
+          "base": "0x272000000",
+          "size": "0x1000000"
+        },
+        {
+          "index": 57,
+          "raw_addr": "0x29000000",
+          "base": "0x229000000",
+          "size": "0x1000000"
+        },
+        {
+          "index": 58,
+          "raw_addr": "0x34000000",
+          "base": "0x234000000",
+          "size": "0x1000000"
+        },
+        {
+          "index": 59,
+          "raw_addr": "0x79000000",
+          "base": "0x279000000",
+          "size": "0x1000000"
+        },
+        {
+          "index": 60,
+          "raw_addr": "0x25000000",
+          "base": "0x225000000",
+          "size": "0x4000"
+        },
+        {
+          "index": 61,
+          "raw_addr": "0x25004000",
+          "base": "0x225004000",
+          "size": "0x4000"
+        },
+        {
+          "index": 62,
+          "raw_addr": "0x25008000",
+          "base": "0x225008000",
+          "size": "0x4000"
+        },
+        {
+          "index": 63,
+          "raw_addr": "0x26000000",
+          "base": "0x226000000",
+          "size": "0x4000"
+        },
+        {
+          "index": 64,
+          "raw_addr": "0x26004000",
+          "base": "0x226004000",
+          "size": "0x4000"
+        },
+        {
+          "index": 65,
+          "raw_addr": "0x26008000",
+          "base": "0x226008000",
+          "size": "0x4000"
+        },
+        {
+          "index": 66,
+          "raw_addr": "0x22000000",
+          "base": "0x222000000",
+          "size": "0x4000"
+        },
+        {
+          "index": 67,
+          "raw_addr": "0x22004000",
+          "base": "0x222004000",
+          "size": "0x4000"
+        },
+        {
+          "index": 68,
+          "raw_addr": "0x22008000",
+          "base": "0x222008000",
+          "size": "0x4000"
+        },
+        {
+          "index": 69,
+          "raw_addr": "0x23000000",
+          "base": "0x223000000",
+          "size": "0x4000"
+        },
+        {
+          "index": 70,
+          "raw_addr": "0x23004000",
+          "base": "0x223004000",
+          "size": "0x4000"
+        },
+        {
+          "index": 71,
+          "raw_addr": "0x23008000",
+          "base": "0x223008000",
+          "size": "0x4000"
+        },
+        {
+          "index": 72,
+          "raw_addr": "0x27000000",
+          "base": "0x227000000",
+          "size": "0x4000"
+        },
+        {
+          "index": 73,
+          "raw_addr": "0x27004000",
+          "base": "0x227004000",
+          "size": "0x4000"
+        },
+        {
+          "index": 74,
+          "raw_addr": "0x27008000",
+          "base": "0x227008000",
+          "size": "0x4000"
+        },
+        {
+          "index": 75,
+          "raw_addr": "0x7c000000",
+          "base": "0x27c000000",
+          "size": "0x1000000"
+        },
+        {
+          "index": 76,
+          "raw_addr": "0x5f000000",
+          "base": "0x25f000000",
+          "size": "0x1000000"
+        }
+      ],
+      "irqs": [
+        644
+      ]
+    },
+    {
+      "node": "nco",
+      "compatible": [
+        "nco,t8101",
+        "nco,s5l8960x"
+      ],
+      "regs": [
+        {
+          "index": 0,
+          "raw_addr": "0x3b044000",
+          "base": "0x23b044000",
+          "size": "0x14000"
+        }
+      ],
+      "irqs": []
+    },
+    {
+      "node": "event-log-handler",
+      "compatible": [
+        "event-log-handler,t8101"
+      ],
+      "regs": [
+        {
+          "index": 0,
+          "raw_addr": "0x3b700000",
+          "base": "0x23b700000",
+          "size": "0xcc000"
+        },
+        {
+          "index": 1,
+          "raw_addr": "0x3d280000",
+          "base": "0x23d280000",
+          "size": "0x7c000"
+        },
+        {
+          "index": 2,
+          "raw_addr": "0x3b000000",
+          "base": "0x23b000000",
+          "size": "0x70000"
+        },
+        {
+          "index": 3,
+          "raw_addr": "0x3d200000",
+          "base": "0x23d200000",
+          "size": "0x7c000"
+        },
+        {
+          "index": 4,
+          "raw_addr": "0x3b290000",
+          "base": "0x23b290000",
+          "size": "0x4000"
+        },
+        {
+          "index": 5,
+          "raw_addr": "0x3b294000",
+          "base": "0x23b294000",
+          "size": "0x4000"
+        },
+        {
+          "index": 6,
+          "raw_addr": "0x3b298000",
+          "base": "0x23b298000",
+          "size": "0x4000"
+        },
+        {
+          "index": 7,
+          "raw_addr": "0x3b29c000",
+          "base": "0x23b29c000",
+          "size": "0x4000"
+        },
+        {
+          "index": 8,
+          "raw_addr": "0x3b2a0000",
+          "base": "0x23b2a0000",
+          "size": "0x4000"
+        },
+        {
+          "index": 9,
+          "raw_addr": "0x3b2a4000",
+          "base": "0x23b2a4000",
+          "size": "0x4000"
+        },
+        {
+          "index": 10,
+          "raw_addr": "0x3b28c000",
+          "base": "0x23b28c000",
+          "size": "0x4000"
+        },
+        {
+          "index": 11,
+          "raw_addr": "0x3b280000",
+          "base": "0x23b280000",
+          "size": "0x8000"
+        },
+        {
+          "index": 12,
+          "raw_addr": "0x6b868000",
+          "base": "0x26b868000",
+          "size": "0x4000"
+        },
+        {
+          "index": 13,
+          "raw_addr": "0x6b838000",
+          "base": "0x26b838000",
+          "size": "0x8000"
+        },
+        {
+          "index": 14,
+          "raw_addr": "0x3b340000",
+          "base": "0x23b340000",
+          "size": "0xc000"
+        },
+        {
+          "index": 15,
+          "raw_addr": "0x3b350000",
+          "base": "0x23b350000",
+          "size": "0xc000"
+        }
+      ],
+      "irqs": [
+        171,
+        172,
+        196,
+        211,
+        23,
+        26,
+        29,
+        32,
+        35,
+        38,
+        43,
+        44,
+        516,
+        508,
+        180,
+        182
+      ]
+    },
+    {
+      "node": "pmp",
+      "compatible": [
+        "iop,ascwrap-v4"
+      ],
+      "regs": [
+        {
+          "index": 0,
+          "raw_addr": "0x3bc00000",
+          "base": "0x23bc00000",
+          "size": "0x6c000"
+        },
+        {
+          "index": 1,
+          "raw_addr": "0x3b850000",
+          "base": "0x23b850000",
+          "size": "0x4000"
+        },
+        {
+          "index": 2,
+          "raw_addr": "0x3b500000",
+          "base": "0x23b500000",
+          "size": "0x80000"
+        },
+        {
+          "index": 3,
+          "raw_addr": "0x3b3d0000",
+          "base": "0x23b3d0000",
+          "size": "0x4000"
+        }
+      ],
+      "irqs": [
+        629,
+        628,
+        631,
+        630
+      ]
+    },
+    {
+      "node": "dart-pmp",
+      "compatible": [
+        "dart,t8110"
+      ],
+      "regs": [
+        {
+          "index": 0,
+          "raw_addr": "0x3b300000",
+          "base": "0x23b300000",
+          "size": "0x4000"
+        },
+        {
+          "index": 1,
+          "raw_addr": "0x3b304000",
+          "base": "0x23b304000",
+          "size": "0x4000"
+        }
+      ],
+      "irqs": [
+        632
+      ]
+    },
+    {
+      "node": "sep",
+      "compatible": [
+        "iop-sep,ascwrap-v4"
+      ],
+      "regs": [
+        {
+          "index": 0,
+          "raw_addr": "0x5e400000",
+          "base": "0x25e400000",
+          "size": "0x6c000"
+        },
+        {
+          "index": 1,
+          "raw_addr": "0x5e050000",
+          "base": "0x25e050000",
+          "size": "0x60000"
+        }
+      ],
+      "irqs": [
+        277,
+        276,
+        279,
+        278
+      ]
+    },
+    {
+      "node": "dart-sep",
+      "compatible": [
+        "dart,t8110"
+      ],
+      "regs": [
+        {
+          "index": 0,
+          "raw_addr": "0x5d2c0000",
+          "base": "0x25d2c0000",
+          "size": "0x4000"
+        }
+      ],
+      "irqs": [
+        282
+      ]
+    },
+    {
+      "node": "sio",
+      "compatible": [
+        "iop,ascwrap-v4"
+      ],
+      "regs": [
+        {
+          "index": 0,
+          "raw_addr": "0x36400000",
+          "base": "0x236400000",
+          "size": "0x6c000"
+        },
+        {
+          "index": 1,
+          "raw_addr": "0x36050000",
+          "base": "0x236050000",
+          "size": "0x4000"
+        }
+      ],
+      "irqs": [
+        775,
+        774,
+        777,
+        776
+      ]
+    },
+    {
+      "node": "dart-sio",
+      "compatible": [
+        "dart,t8110"
+      ],
+      "regs": [
+        {
+          "index": 0,
+          "raw_addr": "0x35004000",
+          "base": "0x235004000",
+          "size": "0x4000"
+        }
+      ],
+      "irqs": [
+        769
+      ]
+    },
+    {
+      "node": "ans",
+      "compatible": [
+        "iop,ascwrap-v4"
+      ],
+      "regs": [
+        {
+          "index": 0,
+          "raw_addr": "0x77400000",
+          "base": "0x277400000",
+          "size": "0x6c000"
+        },
+        {
+          "index": 1,
+          "raw_addr": "0x77050000",
+          "base": "0x277050000",
+          "size": "0x4000"
+        },
+        {
+          "index": 2,
+          "raw_addr": "0x0",
+          "base": "0x200000000",
+          "size": "0x0"
+        },
+        {
+          "index": 3,
+          "raw_addr": "0x7bcc0000",
+          "base": "0x27bcc0000",
+          "size": "0x60000"
+        },
+        {
+          "index": 4,
+          "raw_addr": "0x79000000",
+          "base": "0x279000000",
+          "size": "0x1000000"
+        },
+        {
+          "index": 5,
+          "raw_addr": "0x7bb90000",
+          "base": "0x27bb90000",
+          "size": "0xc000"
+        },
+        {
+          "index": 6,
+          "raw_addr": "0x7bd47c00",
+          "base": "0x27bd47c00",
+          "size": "0x4000"
+        }
+      ],
+      "irqs": [
+        718,
+        717,
+        720,
+        719,
+        724
+      ]
+    },
+    {
+      "node": "sart-ans",
+      "compatible": [
+        "sart,coastguard"
+      ],
+      "regs": [
+        {
+          "index": 0,
+          "raw_addr": "0x7bc50000",
+          "base": "0x27bc50000",
+          "size": "0xc000"
+        }
+      ],
+      "irqs": []
+    },
+    {
+      "node": "smc",
+      "compatible": [
+        "iop,ascwrap-v4"
+      ],
+      "regs": [
+        {
+          "index": 0,
+          "raw_addr": "0x3e400000",
+          "base": "0x23e400000",
+          "size": "0x6c000"
+        },
+        {
+          "index": 1,
+          "raw_addr": "0x3e050000",
+          "base": "0x23e050000",
+          "size": "0x4000"
+        },
+        {
+          "index": 2,
+          "raw_addr": "0x3e810000",
+          "base": "0x23e810000",
+          "size": "0x14"
+        }
+      ],
+      "irqs": [
+        500,
+        499,
+        502,
+        501
+      ]
+    },
+    {
+      "node": "uart0",
+      "compatible": [
+        "uart-1,samsung"
+      ],
+      "regs": [
+        {
+          "index": 0,
+          "raw_addr": "0x35200000",
+          "base": "0x235200000",
+          "size": "0x4000"
+        }
+      ],
+      "irqs": [
+        739
+      ]
+    },
+    {
+      "node": "dockchannel-uart",
+      "compatible": [],
+      "regs": [
+        {
+          "index": 0,
+          "raw_addr": "0x3d128000",
+          "base": "0x23d128000",
+          "size": "0x10000"
+        },
+        {
+          "index": 1,
+          "raw_addr": "0x3d10c000",
+          "base": "0x23d10c000",
+          "size": "0x1000"
+        }
+      ],
+      "irqs": [
+        368
+      ]
+    },
+    {
+      "node": "dockchannel-mtp",
+      "compatible": [
+        "dockchannel,t8002"
+      ],
+      "regs": [
+        {
+          "index": 0,
+          "raw_addr": "0x4eb00000",
+          "base": "0x24eb00000",
+          "size": "0x1000"
+        },
+        {
+          "index": 1,
+          "raw_addr": "0x4eb14000",
+          "base": "0x24eb14000",
+          "size": "0x1000"
+        },
+        {
+          "index": 2,
+          "raw_addr": "0x4eb30000",
+          "base": "0x24eb30000",
+          "size": "0x1000"
+        },
+        {
+          "index": 3,
+          "raw_addr": "0x4eb34000",
+          "base": "0x24eb34000",
+          "size": "0x1000"
+        },
+        {
+          "index": 4,
+          "raw_addr": "0x4eb28000",
+          "base": "0x24eb28000",
+          "size": "0x1000"
+        },
+        {
+          "index": 5,
+          "raw_addr": "0x4eb2c000",
+          "base": "0x24eb2c000",
+          "size": "0x1000"
+        }
+      ],
+      "irqs": [
+        850
+      ]
+    },
+    {
+      "node": "mtp",
+      "compatible": [
+        "iop,ascwrap-v4"
+      ],
+      "regs": [
+        {
+          "index": 0,
+          "raw_addr": "0x4e400000",
+          "base": "0x24e400000",
+          "size": "0x6c000"
+        },
+        {
+          "index": 1,
+          "raw_addr": "0x4e050000",
+          "base": "0x24e050000",
+          "size": "0x4000"
+        }
+      ],
+      "irqs": [
+        865,
+        864,
+        867,
+        866
+      ]
+    },
+    {
+      "node": "dart-mtp",
+      "compatible": [
+        "dart,t8110"
+      ],
+      "regs": [
+        {
+          "index": 0,
+          "raw_addr": "0x4e808000",
+          "base": "0x24e808000",
+          "size": "0x4000"
+        },
+        {
+          "index": 1,
+          "raw_addr": "0x4e80c000",
+          "base": "0x24e80c000",
+          "size": "0x4000"
+        }
+      ],
+      "irqs": [
+        848
+      ]
+    },
+    {
+      "node": "spi1",
+      "compatible": [
+        "spi-1,spimc"
+      ],
+      "regs": [
+        {
+          "index": 0,
+          "raw_addr": "0x35104000",
+          "base": "0x235104000",
+          "size": "0x4000"
+        }
+      ],
+      "irqs": [
+        749
+      ]
+    },
+    {
+      "node": "i2c0",
+      "compatible": [
+        "i2c,t8101",
+        "i2c,s5l8940x",
+        "iic,soft"
+      ],
+      "regs": [
+        {
+          "index": 0,
+          "raw_addr": "0x35010000",
+          "base": "0x235010000",
+          "size": "0x4000"
+        }
+      ],
+      "irqs": [
+        761
+      ]
+    },
+    {
+      "node": "admac-sio",
+      "compatible": [
+        "admac,t8112"
+      ],
+      "regs": [
+        {
+          "index": 0,
+          "raw_addr": "0x38200000",
+          "base": "0x238200000",
+          "size": "0x34000"
+        },
+        {
+          "index": 1,
+          "raw_addr": "0x3d2a8000",
+          "base": "0x23d2a8000",
+          "size": "0x8"
+        }
+      ],
+      "irqs": [
+        760
+      ]
+    },
+    {
+      "node": "admac-aop-audio",
+      "compatible": [
+        "admac,t8112"
+      ],
+      "regs": [
+        {
+          "index": 0,
+          "raw_addr": "0x4a980000",
+          "base": "0x24a980000",
+          "size": "0x34000"
+        },
+        {
+          "index": 1,
+          "raw_addr": "0x3d2a8000",
+          "base": "0x23d2a8000",
+          "size": "0x8"
+        }
+      ],
+      "irqs": [
+        359
+      ]
+    },
+    {
+      "node": "atc-phy0",
+      "compatible": [
+        "atc-phy,t8112"
+      ],
+      "regs": [
+        {
+          "index": 0,
+          "raw_addr": "0x382a90000",
+          "base": "0x382a90000",
+          "size": "0x4000"
+        },
+        {
+          "index": 1,
+          "raw_addr": "0x382800000",
+          "base": "0x382800000",
+          "size": "0x4000"
+        },
+        {
+          "index": 2,
+          "raw_addr": "0x383020000",
+          "base": "0x383020000",
+          "size": "0x4000"
+        },
+        {
+          "index": 3,
+          "raw_addr": "0x383000000",
+          "base": "0x383000000",
+          "size": "0x4000"
+        },
+        {
+          "index": 4,
+          "raw_addr": "0x383002000",
+          "base": "0x383002000",
+          "size": "0x4000"
+        },
+        {
+          "index": 5,
+          "raw_addr": "0x383002200",
+          "base": "0x383002200",
+          "size": "0x4000"
+        },
+        {
+          "index": 6,
+          "raw_addr": "0x383002800",
+          "base": "0x383002800",
+          "size": "0x4000"
+        },
+        {
+          "index": 7,
+          "raw_addr": "0x383002a00",
+          "base": "0x383002a00",
+          "size": "0x4000"
+        },
+        {
+          "index": 8,
+          "raw_addr": "0x383007000",
+          "base": "0x383007000",
+          "size": "0x4000"
+        },
+        {
+          "index": 9,
+          "raw_addr": "0x383000a00",
+          "base": "0x383000a00",
+          "size": "0x4000"
+        },
+        {
+          "index": 10,
+          "raw_addr": "0x383000800",
+          "base": "0x383000800",
+          "size": "0x4000"
+        },
+        {
+          "index": 11,
+          "raw_addr": "0x38300d000",
+          "base": "0x38300d000",
+          "size": "0x4000"
+        },
+        {
+          "index": 12,
+          "raw_addr": "0x383014000",
+          "base": "0x383014000",
+          "size": "0x4000"
+        },
+        {
+          "index": 13,
+          "raw_addr": "0x38300c000",
+          "base": "0x38300c000",
+          "size": "0x4000"
+        },
+        {
+          "index": 14,
+          "raw_addr": "0x383013000",
+          "base": "0x383013000",
+          "size": "0x4000"
+        },
+        {
+          "index": 15,
+          "raw_addr": "0x38300b000",
+          "base": "0x38300b000",
+          "size": "0x4000"
+        },
+        {
+          "index": 16,
+          "raw_addr": "0x383012000",
+          "base": "0x383012000",
+          "size": "0x4000"
+        },
+        {
+          "index": 17,
+          "raw_addr": "0x383009000",
+          "base": "0x383009000",
+          "size": "0x4000"
+        },
+        {
+          "index": 18,
+          "raw_addr": "0x383010000",
+          "base": "0x383010000",
+          "size": "0x4000"
+        },
+        {
+          "index": 19,
+          "raw_addr": "0x383001000",
+          "base": "0x383001000",
+          "size": "0x4000"
+        },
+        {
+          "index": 20,
+          "raw_addr": "0x383050000",
+          "base": "0x383050000",
+          "size": "0x4000"
+        },
+        {
+          "index": 21,
+          "raw_addr": "0x383050200",
+          "base": "0x383050200",
+          "size": "0x4000"
+        },
+        {
+          "index": 22,
+          "raw_addr": "0x383054000",
+          "base": "0x383054000",
+          "size": "0x4000"
+        },
+        {
+          "index": 23,
+          "raw_addr": "0x3d2c8000",
+          "base": "0x23d2c8000",
+          "size": "0x1100"
+        },
+        {
+          "index": 24,
+          "raw_addr": "0x380000000",
+          "base": "0x380000000",
+          "size": "0x1000000"
+        },
+        {
+          "index": 25,
+          "raw_addr": "0x383045000",
+          "base": "0x383045000",
+          "size": "0x4000"
+        },
+        {
+          "index": 26,
+          "raw_addr": "0x38300a000",
+          "base": "0x38300a000",
+          "size": "0x4000"
+        },
+        {
+          "index": 27,
+          "raw_addr": "0x383011000",
+          "base": "0x383011000",
+          "size": "0x4000"
+        },
+        {
+          "index": 28,
+          "raw_addr": "0x38304c000",
+          "base": "0x38304c000",
+          "size": "0x4000"
+        }
+      ],
+      "irqs": []
+    },
+    {
+      "node": "dart-usb0",
+      "compatible": [
+        "dart,t8110"
+      ],
+      "regs": [
+        {
+          "index": 0,
+          "raw_addr": "0x382f00000",
+          "base": "0x382f00000",
+          "size": "0x4000"
+        },
+        {
+          "index": 1,
+          "raw_addr": "0x382f80000",
+          "base": "0x382f80000",
+          "size": "0x4000"
+        }
+      ],
+      "irqs": [
+        1035
+      ]
+    },
+    {
+      "node": "usb-drd0",
+      "compatible": [
+        "usb-drd,t8112"
+      ],
+      "regs": [
+        {
+          "index": 0,
+          "raw_addr": "0x382280000",
+          "base": "0x382280000",
+          "size": "0x11800"
+        },
+        {
+          "index": 1,
+          "raw_addr": "0x382200000",
+          "base": "0x382200000",
+          "size": "0x4000"
+        },
+        {
+          "index": 2,
+          "raw_addr": "0x38228c000",
+          "base": "0x38228c000",
+          "size": "0x5800"
+        },
+        {
+          "index": 3,
+          "raw_addr": "0x382a84000",
+          "base": "0x382a84000",
+          "size": "0x4000"
+        },
+        {
+          "index": 4,
+          "raw_addr": "0x382800000",
+          "base": "0x382800000",
+          "size": "0x4000"
+        },
+        {
+          "index": 5,
+          "raw_addr": "0x382a80000",
+          "base": "0x382a80000",
+          "size": "0x4000"
+        },
+        {
+          "index": 6,
+          "raw_addr": "0x382000000",
+          "base": "0x382000000",
+          "size": "0x4000"
+        },
+        {
+          "index": 7,
+          "raw_addr": "0x382080000",
+          "base": "0x382080000",
+          "size": "0x4000"
+        },
+        {
+          "index": 8,
+          "raw_addr": "0x38228d000",
+          "base": "0x38228d000",
+          "size": "0x4000"
+        }
+      ],
+      "irqs": [
+        1031,
+        1032,
+        1033,
+        1034,
+        990
+      ]
+    },
+    {
+      "node": "atc-phy1",
+      "compatible": [
+        "atc-phy,t8112"
+      ],
+      "regs": [
+        {
+          "index": 0,
+          "raw_addr": "0x502a90000",
+          "base": "0x502a90000",
+          "size": "0x4000"
+        },
+        {
+          "index": 1,
+          "raw_addr": "0x502800000",
+          "base": "0x502800000",
+          "size": "0x4000"
+        },
+        {
+          "index": 2,
+          "raw_addr": "0x503020000",
+          "base": "0x503020000",
+          "size": "0x4000"
+        },
+        {
+          "index": 3,
+          "raw_addr": "0x503000000",
+          "base": "0x503000000",
+          "size": "0x4000"
+        },
+        {
+          "index": 4,
+          "raw_addr": "0x503002000",
+          "base": "0x503002000",
+          "size": "0x4000"
+        },
+        {
+          "index": 5,
+          "raw_addr": "0x503002200",
+          "base": "0x503002200",
+          "size": "0x4000"
+        },
+        {
+          "index": 6,
+          "raw_addr": "0x503002800",
+          "base": "0x503002800",
+          "size": "0x4000"
+        },
+        {
+          "index": 7,
+          "raw_addr": "0x503002a00",
+          "base": "0x503002a00",
+          "size": "0x4000"
+        },
+        {
+          "index": 8,
+          "raw_addr": "0x503007000",
+          "base": "0x503007000",
+          "size": "0x4000"
+        },
+        {
+          "index": 9,
+          "raw_addr": "0x503000a00",
+          "base": "0x503000a00",
+          "size": "0x4000"
+        },
+        {
+          "index": 10,
+          "raw_addr": "0x503000800",
+          "base": "0x503000800",
+          "size": "0x4000"
+        },
+        {
+          "index": 11,
+          "raw_addr": "0x50300d000",
+          "base": "0x50300d000",
+          "size": "0x4000"
+        },
+        {
+          "index": 12,
+          "raw_addr": "0x503014000",
+          "base": "0x503014000",
+          "size": "0x4000"
+        },
+        {
+          "index": 13,
+          "raw_addr": "0x50300c000",
+          "base": "0x50300c000",
+          "size": "0x4000"
+        },
+        {
+          "index": 14,
+          "raw_addr": "0x503013000",
+          "base": "0x503013000",
+          "size": "0x4000"
+        },
+        {
+          "index": 15,
+          "raw_addr": "0x50300b000",
+          "base": "0x50300b000",
+          "size": "0x4000"
+        },
+        {
+          "index": 16,
+          "raw_addr": "0x503012000",
+          "base": "0x503012000",
+          "size": "0x4000"
+        },
+        {
+          "index": 17,
+          "raw_addr": "0x503009000",
+          "base": "0x503009000",
+          "size": "0x4000"
+        },
+        {
+          "index": 18,
+          "raw_addr": "0x503010000",
+          "base": "0x503010000",
+          "size": "0x4000"
+        },
+        {
+          "index": 19,
+          "raw_addr": "0x503001000",
+          "base": "0x503001000",
+          "size": "0x4000"
+        },
+        {
+          "index": 20,
+          "raw_addr": "0x503050000",
+          "base": "0x503050000",
+          "size": "0x4000"
+        },
+        {
+          "index": 21,
+          "raw_addr": "0x503050200",
+          "base": "0x503050200",
+          "size": "0x4000"
+        },
+        {
+          "index": 22,
+          "raw_addr": "0x503054000",
+          "base": "0x503054000",
+          "size": "0x4000"
+        },
+        {
+          "index": 23,
+          "raw_addr": "0x3d2c8000",
+          "base": "0x23d2c8000",
+          "size": "0x1100"
+        },
+        {
+          "index": 24,
+          "raw_addr": "0x500000000",
+          "base": "0x500000000",
+          "size": "0x1000000"
+        },
+        {
+          "index": 25,
+          "raw_addr": "0x503045000",
+          "base": "0x503045000",
+          "size": "0x4000"
+        },
+        {
+          "index": 26,
+          "raw_addr": "0x50300a000",
+          "base": "0x50300a000",
+          "size": "0x4000"
+        },
+        {
+          "index": 27,
+          "raw_addr": "0x503011000",
+          "base": "0x503011000",
+          "size": "0x4000"
+        },
+        {
+          "index": 28,
+          "raw_addr": "0x50304c000",
+          "base": "0x50304c000",
+          "size": "0x4000"
+        }
+      ],
+      "irqs": []
+    },
+    {
+      "node": "dart-usb1",
+      "compatible": [
+        "dart,t8110"
+      ],
+      "regs": [
+        {
+          "index": 0,
+          "raw_addr": "0x502f00000",
+          "base": "0x502f00000",
+          "size": "0x4000"
+        },
+        {
+          "index": 1,
+          "raw_addr": "0x502f80000",
+          "base": "0x502f80000",
+          "size": "0x4000"
+        }
+      ],
+      "irqs": [
+        1116
+      ]
+    },
+    {
+      "node": "usb-drd1",
+      "compatible": [
+        "usb-drd,t8112"
+      ],
+      "regs": [
+        {
+          "index": 0,
+          "raw_addr": "0x502280000",
+          "base": "0x502280000",
+          "size": "0x11800"
+        },
+        {
+          "index": 1,
+          "raw_addr": "0x502200000",
+          "base": "0x502200000",
+          "size": "0x4000"
+        },
+        {
+          "index": 2,
+          "raw_addr": "0x50228c000",
+          "base": "0x50228c000",
+          "size": "0x5800"
+        },
+        {
+          "index": 3,
+          "raw_addr": "0x502a84000",
+          "base": "0x502a84000",
+          "size": "0x4000"
+        },
+        {
+          "index": 4,
+          "raw_addr": "0x502800000",
+          "base": "0x502800000",
+          "size": "0x4000"
+        },
+        {
+          "index": 5,
+          "raw_addr": "0x502a80000",
+          "base": "0x502a80000",
+          "size": "0x4000"
+        },
+        {
+          "index": 6,
+          "raw_addr": "0x502000000",
+          "base": "0x502000000",
+          "size": "0x4000"
+        },
+        {
+          "index": 7,
+          "raw_addr": "0x502080000",
+          "base": "0x502080000",
+          "size": "0x4000"
+        },
+        {
+          "index": 8,
+          "raw_addr": "0x50228d000",
+          "base": "0x50228d000",
+          "size": "0x4000"
+        }
+      ],
+      "irqs": [
+        1112,
+        1113,
+        1114,
+        1115,
+        1071
+      ]
+    },
+    {
+      "node": "nub-spmi0",
+      "compatible": [
+        "spmi,gen2"
+      ],
+      "regs": [
+        {
+          "index": 0,
+          "raw_addr": "0x3d714000",
+          "base": "0x23d714000",
+          "size": "0x4000"
+        },
+        {
+          "index": 1,
+          "raw_addr": "0x3d704000",
+          "base": "0x23d704000",
+          "size": "0x4000"
+        }
+      ],
+      "irqs": [
+        256,
+        384,
+        260,
+        261,
+        262,
+        268,
+        269,
+        279,
+        280,
+        281,
+        282,
+        283,
+        284,
+        285
+      ]
+    },
+    {
+      "node": "nub-spmi1",
+      "compatible": [
+        "spmi,gen2"
+      ],
+      "regs": [
+        {
+          "index": 0,
+          "raw_addr": "0x3d794000",
+          "base": "0x23d794000",
+          "size": "0x4000"
+        },
+        {
+          "index": 1,
+          "raw_addr": "0x3d784000",
+          "base": "0x23d784000",
+          "size": "0x4000"
+        }
+      ],
+      "irqs": [
+        256,
+        394,
+        260,
+        261,
+        262,
+        268,
+        269,
+        279,
+        280,
+        281,
+        282,
+        283,
+        284,
+        285
+      ]
+    },
+    {
+      "node": "aop-spmi0",
+      "compatible": [
+        "spmi,gen2"
+      ],
+      "regs": [
+        {
+          "index": 0,
+          "raw_addr": "0x4a894000",
+          "base": "0x24a894000",
+          "size": "0x4000"
+        },
+        {
+          "index": 1,
+          "raw_addr": "0x4a884000",
+          "base": "0x24a884000",
+          "size": "0x4000"
+        }
+      ],
+      "irqs": [
+        256,
+        353,
+        260,
+        261,
+        262,
+        268,
+        269,
+        279,
+        280,
+        282,
+        283,
+        284,
+        285
+      ]
+    },
+    {
+      "node": "aop-spmi1",
+      "compatible": [
+        "spmi,gen2"
+      ],
+      "regs": [
+        {
+          "index": 0,
+          "raw_addr": "0x4a8d4000",
+          "base": "0x24a8d4000",
+          "size": "0x4000"
+        },
+        {
+          "index": 1,
+          "raw_addr": "0x4a8c4000",
+          "base": "0x24a8c4000",
+          "size": "0x4000"
+        }
+      ],
+      "irqs": [
+        256,
+        357,
+        260,
+        261,
+        262,
+        268,
+        269,
+        279,
+        280,
+        282,
+        283,
+        284,
+        285
+      ]
+    },
+    {
+      "node": "disp0",
+      "compatible": [
+        "disp0,t8112"
+      ],
+      "regs": [
+        {
+          "index": 0,
+          "raw_addr": "0x30000000",
+          "base": "0x230000000",
+          "size": "0x61c000"
+        },
+        {
+          "index": 1,
+          "raw_addr": "0x31320000",
+          "base": "0x231320000",
+          "size": "0x4000"
+        },
+        {
+          "index": 2,
+          "raw_addr": "0x31344000",
+          "base": "0x231344000",
+          "size": "0x4000"
+        },
+        {
+          "index": 3,
+          "raw_addr": "0x31800000",
+          "base": "0x231800000",
+          "size": "0x800000"
+        },
+        {
+          "index": 4,
+          "raw_addr": "0x3b3d0000",
+          "base": "0x23b3d0000",
+          "size": "0x4000"
+        },
+        {
+          "index": 5,
+          "raw_addr": "0x3b730000",
+          "base": "0x23b730000",
+          "size": "0x1000"
+        },
+        {
+          "index": 6,
+          "raw_addr": "0x3bc3c000",
+          "base": "0x23bc3c000",
+          "size": "0x1000"
+        }
+      ],
+      "irqs": [
+        544,
+        563,
+        547,
+        546,
+        545,
+        552,
+        542,
+        556,
+        551
+      ]
+    },
+    {
+      "node": "dcp",
+      "compatible": [
+        "iop,ascwrap-v4"
+      ],
+      "regs": [
+        {
+          "index": 0,
+          "raw_addr": "0x31c00000",
+          "base": "0x231c00000",
+          "size": "0x6c000"
+        },
+        {
+          "index": 1,
+          "raw_addr": "0x31850000",
+          "base": "0x231850000",
+          "size": "0x4000"
+        }
+      ],
+      "irqs": [
+        536,
+        535,
+        538,
+        537
+      ]
+    },
+    {
+      "node": "dart-dcp",
+      "compatible": [
+        "dart,t8110"
+      ],
+      "regs": [
+        {
+          "index": 0,
+          "raw_addr": "0x3130c000",
+          "base": "0x23130c000",
+          "size": "0x4000"
+        }
+      ],
+      "irqs": [
+        553
+      ]
+    },
+    {
+      "node": "dart-disp0",
+      "compatible": [
+        "dart,t8110"
+      ],
+      "regs": [
+        {
+          "index": 0,
+          "raw_addr": "0x31304000",
+          "base": "0x231304000",
+          "size": "0x4000"
+        },
+        {
+          "index": 1,
+          "raw_addr": "0x31300000",
+          "base": "0x231300000",
+          "size": "0x4000"
+        }
+      ],
+      "irqs": [
+        553
+      ]
+    },
+    {
+      "node": "dispext0",
+      "compatible": [
+        "dispext0,t8112"
+      ],
+      "regs": [
+        {
+          "index": 0,
+          "raw_addr": "0x70000000",
+          "base": "0x270000000",
+          "size": "0x61c000"
+        },
+        {
+          "index": 1,
+          "raw_addr": "0x71320000",
+          "base": "0x271320000",
+          "size": "0x4000"
+        },
+        {
+          "index": 2,
+          "raw_addr": "0x71344000",
+          "base": "0x271344000",
+          "size": "0x4000"
+        },
+        {
+          "index": 3,
+          "raw_addr": "0x71800000",
+          "base": "0x271800000",
+          "size": "0x800000"
+        },
+        {
+          "index": 4,
+          "raw_addr": "0x3b3d0000",
+          "base": "0x23b3d0000",
+          "size": "0x4000"
+        },
+        {
+          "index": 5,
+          "raw_addr": "0x3b730000",
+          "base": "0x23b730000",
+          "size": "0x1000"
+        },
+        {
+          "index": 6,
+          "raw_addr": "0x3bc3c000",
+          "base": "0x23bc3c000",
+          "size": "0x1000"
+        }
+      ],
+      "irqs": [
+        584,
+        587,
+        586,
+        585,
+        592,
+        582,
+        596
+      ]
+    },
+    {
+      "node": "dcpext",
+      "compatible": [
+        "iop,ascwrap-v4"
+      ],
+      "regs": [
+        {
+          "index": 0,
+          "raw_addr": "0x71c00000",
+          "base": "0x271c00000",
+          "size": "0x6c000"
+        },
+        {
+          "index": 1,
+          "raw_addr": "0x71850000",
+          "base": "0x271850000",
+          "size": "0x4000"
+        }
+      ],
+      "irqs": [
+        578,
+        578,
+        581,
+        580
+      ]
+    },
+    {
+      "node": "dart-dcpext",
+      "compatible": [
+        "dart,t8110"
+      ],
+      "regs": [
+        {
+          "index": 0,
+          "raw_addr": "0x7130c000",
+          "base": "0x27130c000",
+          "size": "0x4000"
+        }
+      ],
+      "irqs": [
+        593
+      ]
+    },
+    {
+      "node": "dart-dispext0",
+      "compatible": [
+        "dart,t8110"
+      ],
+      "regs": [
+        {
+          "index": 0,
+          "raw_addr": "0x71304000",
+          "base": "0x271304000",
+          "size": "0x4000"
+        },
+        {
+          "index": 1,
+          "raw_addr": "0x71300000",
+          "base": "0x271300000",
+          "size": "0x4000"
+        }
+      ],
+      "irqs": [
+        593
+      ]
+    },
+    {
+      "node": "scaler0",
+      "compatible": [
+        "scaler,t8101",
+        "scaler,s5l8960x"
+      ],
+      "regs": [
+        {
+          "index": 0,
+          "raw_addr": "0x63000000",
+          "base": "0x263000000",
+          "size": "0x28000"
+        },
+        {
+          "index": 1,
+          "raw_addr": "0x63210000",
+          "base": "0x263210000",
+          "size": "0x4000"
+        },
+        {
+          "index": 2,
+          "raw_addr": "0x63204000",
+          "base": "0x263204000",
+          "size": "0x4000"
+        }
+      ],
+      "irqs": [
+        733,
+        735
+      ]
+    },
+    {
+      "node": "dart-scaler",
+      "compatible": [
+        "dart,t8110"
+      ],
+      "regs": [
+        {
+          "index": 0,
+          "raw_addr": "0x63200000",
+          "base": "0x263200000",
+          "size": "0x4000"
+        }
+      ],
+      "irqs": [
+        734
+      ]
+    },
+    {
+      "node": "jpeg0",
+      "compatible": [
+        "jpeg,t8101",
+        "jpeg,s5l8920x"
+      ],
+      "regs": [
+        {
+          "index": 0,
+          "raw_addr": "0x65000000",
+          "base": "0x265000000",
+          "size": "0x4000"
+        }
+      ],
+      "irqs": [
+        725
+      ]
+    },
+    {
+      "node": "dart-jpeg0",
+      "compatible": [
+        "dart,t8110"
+      ],
+      "regs": [
+        {
+          "index": 0,
+          "raw_addr": "0x65004000",
+          "base": "0x265004000",
+          "size": "0x4000"
+        }
+      ],
+      "irqs": [
+        726
+      ]
+    },
+    {
+      "node": "jpeg1",
+      "compatible": [
+        "jpeg,t8101",
+        "jpeg,s5l8920x"
+      ],
+      "regs": [
+        {
+          "index": 0,
+          "raw_addr": "0x65008000",
+          "base": "0x265008000",
+          "size": "0x4000"
+        }
+      ],
+      "irqs": [
+        728
+      ]
+    },
+    {
+      "node": "dart-jpeg1",
+      "compatible": [
+        "dart,t8110"
+      ],
+      "regs": [
+        {
+          "index": 0,
+          "raw_addr": "0x6500c000",
+          "base": "0x26500c000",
+          "size": "0x4000"
+        }
+      ],
+      "irqs": [
+        729
+      ]
+    },
+    {
+      "node": "ave",
+      "compatible": [
+        "ave2"
+      ],
+      "regs": [
+        {
+          "index": 0,
+          "raw_addr": "0x67100000",
+          "base": "0x267100000",
+          "size": "0x45c000"
+        },
+        {
+          "index": 1,
+          "raw_addr": "0x67800000",
+          "base": "0x267800000",
+          "size": "0x800000"
+        },
+        {
+          "index": 2,
+          "raw_addr": "0x67050000",
+          "base": "0x267050000",
+          "size": "0x8000"
+        },
+        {
+          "index": 3,
+          "raw_addr": "0x3b708000",
+          "base": "0x23b708000",
+          "size": "0x4000"
+        },
+        {
+          "index": 4,
+          "raw_addr": "0x66000000",
+          "base": "0x266000000",
+          "size": "0x1000000"
+        }
+      ],
+      "irqs": [
+        692,
+        686,
+        685,
+        688,
+        687
+      ]
+    },
+    {
+      "node": "dart-ave",
+      "compatible": [
+        "dart,t8110"
+      ],
+      "regs": [
+        {
+          "index": 0,
+          "raw_addr": "0x67030000",
+          "base": "0x267030000",
+          "size": "0x4000"
+        },
+        {
+          "index": 1,
+          "raw_addr": "0x67040000",
+          "base": "0x267040000",
+          "size": "0x4000"
+        },
+        {
+          "index": 2,
+          "raw_addr": "0x67020000",
+          "base": "0x267020000",
+          "size": "0x4000"
+        },
+        {
+          "index": 3,
+          "raw_addr": "0x67044000",
+          "base": "0x267044000",
+          "size": "0x4000"
+        }
+      ],
+      "irqs": [
+        689
+      ]
+    },
+    {
+      "node": "avd",
+      "compatible": [
+        "avd,t8103",
+        "avd,t8112"
+      ],
+      "regs": [
+        {
+          "index": 0,
+          "raw_addr": "0x68000000",
+          "base": "0x268000000",
+          "size": "0x1404000"
+        }
+      ],
+      "irqs": [
+        667,
+        668
+      ]
+    },
+    {
+      "node": "dart-avd",
+      "compatible": [
+        "dart,t8110"
+      ],
+      "regs": [
+        {
+          "index": 0,
+          "raw_addr": "0x69010000",
+          "base": "0x269010000",
+          "size": "0x4000"
+        }
+      ],
+      "irqs": [
+        674
+      ]
+    },
+    {
+      "node": "apr",
+      "compatible": [
+        "apr,c0"
+      ],
+      "regs": [
+        {
+          "index": 0,
+          "raw_addr": "0x7d000000",
+          "base": "0x27d000000",
+          "size": "0x4000"
+        },
+        {
+          "index": 1,
+          "raw_addr": "0x7c000000",
+          "base": "0x27c000000",
+          "size": "0x4000"
+        }
+      ],
+      "irqs": [
+        906,
+        943
+      ]
+    },
+    {
+      "node": "dart-apr",
+      "compatible": [
+        "dart,t8110"
+      ],
+      "regs": [
+        {
+          "index": 0,
+          "raw_addr": "0x7d028000",
+          "base": "0x27d028000",
+          "size": "0x4000"
+        },
+        {
+          "index": 1,
+          "raw_addr": "0x7d024000",
+          "base": "0x27d024000",
+          "size": "0x4000"
+        }
+      ],
+      "irqs": [
+        905
+      ]
+    },
+    {
+      "node": "isp",
+      "compatible": [
+        "isp,h13-generic",
+        "isp,s5l8960x"
+      ],
+      "regs": [
+        {
+          "index": 0,
+          "raw_addr": "0x2a000000",
+          "base": "0x22a000000",
+          "size": "0x4000000"
+        },
+        {
+          "index": 1,
+          "raw_addr": "0x3b700000",
+          "base": "0x23b700000",
+          "size": "0x18000"
+        },
+        {
+          "index": 2,
+          "raw_addr": "0x3c260000",
+          "base": "0x23c260000",
+          "size": "0x4000"
+        },
+        {
+          "index": 3,
+          "raw_addr": "0x3c300000",
+          "base": "0x23c300000",
+          "size": "0x24000"
+        }
+      ],
+      "irqs": [
+        269,
+        270,
+        271,
+        272
+      ]
+    },
+    {
+      "node": "dart-isp",
+      "compatible": [
+        "dart,t8110"
+      ],
+      "regs": [
+        {
+          "index": 0,
+          "raw_addr": "0x2c4a8000",
+          "base": "0x22c4a8000",
+          "size": "0x4000"
+        },
+        {
+          "index": 1,
+          "raw_addr": "0x2c4b4000",
+          "base": "0x22c4b4000",
+          "size": "0x4000"
+        },
+        {
+          "index": 2,
+          "raw_addr": "0x2c4bc000",
+          "base": "0x22c4bc000",
+          "size": "0x4000"
+        },
+        {
+          "index": 3,
+          "raw_addr": "0x2c4b0000",
+          "base": "0x22c4b0000",
+          "size": "0x4000"
+        },
+        {
+          "index": 4,
+          "raw_addr": "0x2c4b8000",
+          "base": "0x22c4b8000",
+          "size": "0x4000"
+        },
+        {
+          "index": 5,
+          "raw_addr": "0x2c4ac000",
+          "base": "0x22c4ac000",
+          "size": "0x4000"
+        }
+      ],
+      "irqs": [
+        274
+      ]
+    },
+    {
+      "node": "ane",
+      "compatible": [
+        "ane,t8020"
+      ],
+      "regs": [
+        {
+          "index": 0,
+          "raw_addr": "0x6a000000",
+          "base": "0x26a000000",
+          "size": "0x2000000"
+        },
+        {
+          "index": 1,
+          "raw_addr": "0x3b700000",
+          "base": "0x23b700000",
+          "size": "0x18000"
+        },
+        {
+          "index": 2,
+          "raw_addr": "0x3b724000",
+          "base": "0x23b724000",
+          "size": "0x4000"
+        }
+      ],
+      "irqs": [
+        520
+      ]
+    },
+    {
+      "node": "dart-ane",
+      "compatible": [
+        "dart,t8110"
+      ],
+      "regs": [
+        {
+          "index": 0,
+          "raw_addr": "0x6b800000",
+          "base": "0x26b800000",
+          "size": "0x4000"
+        },
+        {
+          "index": 1,
+          "raw_addr": "0x6b810000",
+          "base": "0x26b810000",
+          "size": "0x4000"
+        },
+        {
+          "index": 2,
+          "raw_addr": "0x6b820000",
+          "base": "0x26b820000",
+          "size": "0x4000"
+        },
+        {
+          "index": 3,
+          "raw_addr": "0x6b804000",
+          "base": "0x26b804000",
+          "size": "0x4000"
+        }
+      ],
+      "irqs": [
+        521
+      ]
+    },
+    {
+      "node": "sgx",
+      "compatible": [
+        "gpu,t8112"
+      ],
+      "regs": [
+        {
+          "index": 0,
+          "raw_addr": "0x4000000",
+          "base": "0x204000000",
+          "size": "0x4000000"
+        },
+        {
+          "index": 1,
+          "raw_addr": "0x4d00000",
+          "base": "0x204d00000",
+          "size": "0x20000"
+        }
+      ],
+      "irqs": [
+        697,
+        698,
+        699,
+        700,
+        713
+      ]
+    },
+    {
+      "node": "gfx-asc",
+      "compatible": [
+        "iop,ascwrap-v4"
+      ],
+      "regs": [
+        {
+          "index": 0,
+          "raw_addr": "0x6400000",
+          "base": "0x206400000",
+          "size": "0x6c000"
+        },
+        {
+          "index": 1,
+          "raw_addr": "0x6050000",
+          "base": "0x206050000",
+          "size": "0x8"
+        }
+      ],
+      "irqs": [
+        710,
+        709,
+        712,
+        711
+      ]
+    },
+    {
+      "node": "mca-switch",
+      "compatible": [
+        "mca-switch,t8112"
+      ],
+      "regs": [
+        {
+          "index": 0,
+          "raw_addr": "0x38400000",
+          "base": "0x238400000",
+          "size": "0x18000"
+        },
+        {
+          "index": 1,
+          "raw_addr": "0x38300000",
+          "base": "0x238300000",
+          "size": "0x30000"
+        },
+        {
+          "index": 2,
+          "raw_addr": "0x3b0400d4",
+          "base": "0x23b0400d4",
+          "size": "0x18"
+        },
+        {
+          "index": 3,
+          "raw_addr": "0x38500000",
+          "base": "0x238500000",
+          "size": "0x4000"
+        }
+      ],
+      "irqs": []
+    },
+    {
+      "node": "mca0",
+      "compatible": [
+        "mcaCluster,t8112"
+      ],
+      "regs": [
+        {
+          "index": 0,
+          "raw_addr": "0x38400000",
+          "base": "0x238400000",
+          "size": "0x4000"
+        },
+        {
+          "index": 1,
+          "raw_addr": "0x38300000",
+          "base": "0x238300000",
+          "size": "0x4000"
+        },
+        {
+          "index": 2,
+          "raw_addr": "0x38304000",
+          "base": "0x238304000",
+          "size": "0x4000"
+        }
+      ],
+      "irqs": [
+        753
+      ]
+    },
+    {
+      "node": "mca1",
+      "compatible": [
+        "mcaCluster,t8112"
+      ],
+      "regs": [
+        {
+          "index": 0,
+          "raw_addr": "0x38404000",
+          "base": "0x238404000",
+          "size": "0x4000"
+        },
+        {
+          "index": 1,
+          "raw_addr": "0x38308000",
+          "base": "0x238308000",
+          "size": "0x4000"
+        },
+        {
+          "index": 2,
+          "raw_addr": "0x3830c000",
+          "base": "0x23830c000",
+          "size": "0x4000"
+        }
+      ],
+      "irqs": [
+        754
+      ]
+    },
+    {
+      "node": "mca2",
+      "compatible": [
+        "mcaCluster,t8112"
+      ],
+      "regs": [
+        {
+          "index": 0,
+          "raw_addr": "0x38408000",
+          "base": "0x238408000",
+          "size": "0x4000"
+        },
+        {
+          "index": 1,
+          "raw_addr": "0x38310000",
+          "base": "0x238310000",
+          "size": "0x4000"
+        },
+        {
+          "index": 2,
+          "raw_addr": "0x38314000",
+          "base": "0x238314000",
+          "size": "0x4000"
+        }
+      ],
+      "irqs": [
+        755
+      ]
+    },
+    {
+      "node": "aft",
+      "compatible": [
+        "aft,t8110"
+      ],
+      "regs": [
+        {
+          "index": 0,
+          "raw_addr": "0x110000",
+          "base": "0x200110000",
+          "size": "0x10000"
+        }
+      ],
+      "irqs": []
+    }
+  ]
+}

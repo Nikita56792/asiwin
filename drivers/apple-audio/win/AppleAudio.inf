@@ -1,0 +1,146 @@
+;
+; AppleAudio.inf — Multi-SoC Apple Silicon ACX Audio & Speaker Protection Driver
+; Supports:
+;   - ACPI\APPL0005      : Apple Silicon MCA/ADMAC Audio Controller (Generic)
+;   - ACPI\APA08103      : M1 (T8103) Apple Silicon Audio Controller
+;   - ACPI\APA08112      : M2 Air J413    (T8112: 4x SN012776 + CS42L84)
+;   - ACPI\APA06020      : M2 Pro (T6020) 6-Speaker & CS42L84 ACX Audio
+;   - ACPI\APA06021      : M2 Max (T6021) 6-Speaker & CS42L84 ACX Audio
+;   - ACPI\APA08132      : M4 (T8132) Apple Silicon Audio Controller
+;   - ACPI\APA06041      : M4 Max Mac16,5 (T6041: 6x SN012776 + CS42L84)
+;
+
+[Version]
+Signature="$WINDOWS NT$"
+Class=MEDIA
+ClassGuid={4d36e96c-e325-11ce-bfc1-08002be10318}
+Provider=%ProviderName%
+DriverVer=12/07/2026,1.0.0.15
+CatalogFile=AppleAudio.cat
+PnpLockdown=1
+
+[DestinationDirs]
+DefaultDestDir = 13
+
+[Manufacturer]
+%ProviderName%=AppleAudioModels,NTarm64.10.0...22000
+
+[AppleAudioModels.NTarm64.10.0...22000]
+%AppleAudioGen.DeviceDesc%=AppleAudio_Install,ACPI\APPL0005
+%AppleAudioT8103.DeviceDesc%=AppleAudio_Install,ACPI\APA08103
+%AppleAudioT8112.DeviceDesc%=AppleAudio_Install,ACPI\APA08112
+%AppleAudioT8112.DeviceDesc%=AppleAudio_Install,ACPI\APPL8112_AUD
+%AppleAudioT6020.DeviceDesc%=AppleAudio_Install,ACPI\APA06020
+%AppleAudioT6021.DeviceDesc%=AppleAudio_Install,ACPI\APA06021
+%AppleAudioT8132.DeviceDesc%=AppleAudio_Install,ACPI\APA08132
+%AppleAudioT6041.DeviceDesc%=AppleAudio_Install,ACPI\APA06041
+%AppleAudioT6041.DeviceDesc%=AppleAudio_Install,ACPI\APPL6041_AUD
+
+[AppleAudio_Install.NT]
+CopyFiles=AppleAudio_CopyFiles
+
+[AppleAudio_CopyFiles]
+AppleAudio.sys
+
+[AppleAudio_Install.NT.HW]
+AddReg=AppleAudio_Affinity.AddReg
+
+[AppleAudio_Affinity.AddReg]
+HKR, "Interrupt Management", 0x00000010
+HKR, "Interrupt Management\Affinity Policy", 0x00000010
+HKR, "Interrupt Management\Affinity Policy", DevicePolicy, 0x00010001, 4
+HKR, "Interrupt Management\Affinity Policy", AssignmentSetOverride, 0x00000001, F0,00,00,00,00,00,00,00
+
+[AppleAudio_Install.NT.Services]
+AddService=AppleAudio,%SPSVCINST_ASSOCSERVICE%,AppleAudio_Service
+
+[AppleAudio_Service]
+DisplayName=%AppleAudio.ServiceDesc%
+ServiceType=1
+StartType=3
+ErrorControl=1
+ServiceBinary=%13%\AppleAudio.sys
+
+[AppleAudio_Install.NT.Wdf]
+KmdfService=AppleAudio,AppleAudio_Wdf
+
+[AppleAudio_Wdf]
+KmdfLibraryVersion=1.33
+
+[AppleAudio_Install.NT.Interfaces]
+AddInterface=%KSCATEGORY_AUDIO%,    %KSNAME_Speaker%,    AppleAudio.I.Speaker
+AddInterface=%KSCATEGORY_RENDER%,   %KSNAME_Speaker%,    AppleAudio.I.Speaker
+AddInterface=%KSCATEGORY_REALTIME%, %KSNAME_Speaker%,    AppleAudio.I.Speaker
+AddInterface=%KSCATEGORY_TOPOLOGY%, %KSNAME_Speaker%,    AppleAudio.I.Speaker
+AddInterface=%KSCATEGORY_AUDIO%,    %KSNAME_Headphone%,  AppleAudio.I.Headphone
+AddInterface=%KSCATEGORY_RENDER%,   %KSNAME_Headphone%,  AppleAudio.I.Headphone
+AddInterface=%KSCATEGORY_REALTIME%, %KSNAME_Headphone%,  AppleAudio.I.Headphone
+AddInterface=%KSCATEGORY_TOPOLOGY%, %KSNAME_Headphone%,  AppleAudio.I.Headphone
+AddInterface=%KSCATEGORY_AUDIO%,    %KSNAME_Microphone%, AppleAudio.I.Microphone
+AddInterface=%KSCATEGORY_CAPTURE%,  %KSNAME_Microphone%, AppleAudio.I.Microphone
+AddInterface=%KSCATEGORY_REALTIME%, %KSNAME_Microphone%, AppleAudio.I.Microphone
+AddInterface=%KSCATEGORY_TOPOLOGY%, %KSNAME_Microphone%, AppleAudio.I.Microphone
+
+[AppleAudio.I.Speaker]
+AddReg=AppleAudio.I.Speaker.AddReg
+
+[AppleAudio.I.Speaker.AddReg]
+HKR,,CLSID,,%Proxy.CLSID%
+HKR,,FriendlyName,,%AppleAudio.Speaker.FriendlyName%
+HKR,EP\0,%PKEY_AudioEndpoint_Association%,,%KSNODETYPE_ANY%
+HKR,EP\0,%PKEY_AudioEndpoint_Supports_EventDriven_Mode%,0x00010001,0x1
+
+[AppleAudio.I.Headphone]
+AddReg=AppleAudio.I.Headphone.AddReg
+
+[AppleAudio.I.Headphone.AddReg]
+HKR,,CLSID,,%Proxy.CLSID%
+HKR,,FriendlyName,,%AppleAudio.Headphone.FriendlyName%
+HKR,EP\0,%PKEY_AudioEndpoint_Association%,,%KSNODETYPE_ANY%
+HKR,EP\0,%PKEY_AudioEndpoint_Supports_EventDriven_Mode%,0x00010001,0x1
+
+[AppleAudio.I.Microphone]
+AddReg=AppleAudio.I.Microphone.AddReg
+
+[AppleAudio.I.Microphone.AddReg]
+HKR,,CLSID,,%Proxy.CLSID%
+HKR,,FriendlyName,,%AppleAudio.Mic.FriendlyName%
+HKR,EP\0,%PKEY_AudioEndpoint_Association%,,%KSNODETYPE_ANY%
+HKR,EP\0,%PKEY_AudioEndpoint_Supports_EventDriven_Mode%,0x00010001,0x1
+
+[SourceDisksFiles]
+AppleAudio.sys=1
+
+[SourceDisksNames]
+1=%DiskName%,,,
+
+[Strings]
+SPSVCINST_ASSOCSERVICE = 0x00000002
+ProviderName           = "Apple Silicon Windows 11 Project"
+DiskName               = "Apple Silicon ACX Audio Driver Disk"
+
+KSNAME_Speaker         = "AppleSpeakerRender0"
+KSNAME_Headphone       = "AppleHeadphoneRender0"
+KSNAME_Microphone      = "AppleMicCapture0"
+Proxy.CLSID            = "{17CCA71B-ECD7-11D0-B908-00A0C9223196}"
+KSCATEGORY_AUDIO       = "{6994AD04-93EF-11D0-A3CC-00A0C9223196}"
+KSCATEGORY_RENDER      = "{65E8773E-8F56-11D0-A3B9-00A0C9223196}"
+KSCATEGORY_CAPTURE     = "{65E8773D-8F56-11D0-A3B9-00A0C9223196}"
+KSCATEGORY_REALTIME    = "{EB115FFC-10C8-4964-831D-6DCB02E6F23F}"
+KSCATEGORY_TOPOLOGY    = "{DDA54A40-1E4C-11D1-A050-405705C10000}"
+KSNODETYPE_ANY         = "{00000000-0000-0000-0000-000000000000}"
+
+PKEY_AudioEndpoint_Association               = "{1DA5D803-D492-4EDD-8C23-E0C0FFEE7F0E},2"
+PKEY_AudioEndpoint_Supports_EventDriven_Mode = "{1DA5D803-D492-4EDD-8C23-E0C0FFEE7F0E},7"
+
+AppleAudioGen.DeviceDesc       = "Apple Silicon MCA/ADMAC Audio Controller"
+AppleAudioT8103.DeviceDesc     = "Apple M1 (T8103) Speaker & CS42L83/84 ACX Audio"
+AppleAudioT8112.DeviceDesc     = "Apple M2 (T8112) 4-Speaker & CS42L84 ACX Audio"
+AppleAudioT6020.DeviceDesc     = "Apple M2 Pro (T6020) 6-Speaker & CS42L84 ACX Audio"
+AppleAudioT6021.DeviceDesc     = "Apple M2 Max (T6021) 6-Speaker & CS42L84 ACX Audio"
+AppleAudioT8132.DeviceDesc     = "Apple M4 (T8132) Speaker & CS42L84 ACX Audio"
+AppleAudioT6041.DeviceDesc     = "Apple M4 Max (T6041) 6-Speaker & CS42L84 ACX Audio"
+AppleAudio.ServiceDesc         = "Apple Silicon ACX Audio Driver with Speaker Protection DSP"
+AppleAudio.Speaker.FriendlyName   = "MacBook Speakers (Apple Silicon)"
+AppleAudio.Headphone.FriendlyName = "MacBook 3.5mm Headphones (CS42L84)"
+AppleAudio.Mic.FriendlyName       = "MacBook Microphone Array / Headset Mic (Apple Silicon)"

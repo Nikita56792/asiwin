@@ -1,0 +1,117 @@
+name: AsiWin CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  c-drivers-and-acpi:
+    name: C11 ASan/UBSan Driver Tests, ARM64 MSVC Cross-Check & ACPI
+    runs-on: macos-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install ACPICA (iasl)
+        run: brew install acpica
+
+      - name: Run all 8 driver test suites (ASan + UBSan + aarch64-pc-windows-msvc)
+        run: |
+          set -euo pipefail
+          for drv in \
+            apple-ans \
+            apple-agx \
+            apple-agx-vk \
+            apple-audio \
+            apple-camera \
+            apple-input \
+            apple-power \
+            apple-wlan-bt; do
+            echo "::group::drivers/$drv"
+            make -C "drivers/$drv" test
+            echo "::endgroup::"
+          done
+
+      - name: Run multi-SoC ACPI generator tests (7 profiles + iasl)
+        run: make -C acpi test
+
+      - name: Run UEFI AsiWinNvVarsFormat C11 ASan/UBSan tests
+        run: |
+          clang -std=c11 -Wall -Wextra -Werror -Wpedantic \
+            -fsanitize=address,undefined -O1 -g \
+            firmware/AsiWinPkg/Drivers/AsiWinNvVarsDxe/AsiWinNvVarsFormat.c \
+            firmware/AsiWinPkg/Drivers/AsiWinNvVarsDxe/test_nvvars_format.c \
+            -o /tmp/test_nvvars_format
+          /tmp/test_nvvars_format
+
+  python-tests-and-contracts:
+    name: Python Tooling Tests & Hardware Contract Verification
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Ensure clang is installed (used by VLink C-harness tests)
+        run: |
+          if ! command -v clang >/dev/null 2>&1; then
+            sudo apt-get update && sudo apt-get install -y clang
+          fi
+          clang --version
+
+      - name: Install Python test dependencies
+        run: python3 -m pip install --upgrade pip pytest pillow
+
+      - name: Run pure Python tooling and bring-up pytest suites
+        run: |
+          python3 -m pytest -v \
+            tools/boot_entry/test_setup_win11_boot_entry.py \
+            bringup/test_m2_agx_probe.py \
+            bringup/test_m2_dynamic_ram_and_inspect.py \
+            hypervisor/tests/test_pack_boot_bin.py \
+            tools/test_vlink_and_tooling.py
+
+      - name: Verify hardware/ABI/safety contracts (specs/hardware_contracts.json)
+        run: |
+          python3 - <<'PY'
+          import sys
+          sys.path.insert(0, "tools")
+          import verify_specs as vs
+
+          ok, results, elapsed = vs.run_all()
+          failed = []
+          for idx, r in enumerate(results, 1):
+              # Check 15 verifies local-only upstream reference repos in source/ (gitignored in CI).
+              if (
+                  r.check_id == "wdk_manifest_and_protected_paths"
+                  and not r.ok
+                  and all("source/" in err for err in r.errors)
+              ):
+                  print(f"[SKIP] {idx:02d}. {r.check_id:35s} - local-only source/ checkout gitignored in CI")
+                  continue
+              tag = "PASS" if r.ok else "FAIL"
+              print(f"[{tag}] {idx:02d}. {r.check_id:35s} ({r.seconds * 1000:5.1f} ms) - {r.summary}")
+              for w in r.warnings:
+                  print(f"       WARN: {w}")
+              for e in r.errors:
+                  print(f"       ERROR: {e}")
+              if not r.ok:
+                  failed.append(r.check_id)
+
+          print(f"\nPortable contract verification completed in {elapsed:.3f}s (failed={len(failed)})")
+          sys.exit(1 if failed else 0)
+          PY

@@ -1,0 +1,2700 @@
+import Foundation
+import Testing
+@testable import AsiWinInstallerCore
+
+@Suite("AsiWinInstallerCoreTests")
+struct AsiWinInstallerCoreTests {
+
+    private let gib: UInt64 = 1_073_741_824
+    private let mib: UInt64 = 1_048_576
+
+    private func makeContainer(totalGiB: UInt64, freeGiB: UInt64) -> DiskContainerInfo {
+        let total = totalGiB * gib
+        let free = freeGiB * gib
+        return DiskContainerInfo(
+            physicalDisk: "disk0",
+            containerDisk: "disk3",
+            apfsPhysicalStore: "disk0s2",
+            volumeName: "Macintosh HD",
+            totalBytes: total,
+            usedBytes: total - free,
+            freeBytes: free,
+            isInternal: true
+        )
+    }
+
+    // MARK: - 1. Partition Math & 25 GiB macOS Free Reserve Floor (Two-Stage Native GPT: ASIWIN_TMP + WINESP + WIN11 + AsiWin APFS Stub)
+
+    @Test("Partition plan rejects insufficient free space (< 75.8 GiB with 8 GiB ASIWIN_TMP + 2.5 GiB AsiWin Stub)")
+    func partitionPlanRejectsInsufficientSpace() {
+        let tight50 = makeContainer(totalGiB: 256, freeGiB: 50)
+        #expect(SafetyPolicy.maxSafeWindowsGiB(for: tight50) < 40.0)
+        #expect(SafetyPolicy.computeAutoPartitionPlan(container: tight50, requestedWinGiB: nil, autoSelect: true) == nil)
+        #expect(SafetyPolicy.computeAutoPartitionPlan(container: tight50, requestedWinGiB: 40.0, autoSelect: false) == nil)
+
+        // 74 GiB free is NOT enough once 25 GiB macOS reserve + 8 GiB ASIWIN_TMP + 300 MiB WINESP + 40 GiB WIN11 + 2.5 GiB AsiWin Stub = 75.79 GiB
+        let tight74 = makeContainer(totalGiB: 256, freeGiB: 74)
+        #expect(SafetyPolicy.maxSafeWindowsGiB(for: tight74, stagingBytes: 8 * gib) < 40.0)
+        #expect(SafetyPolicy.computeAutoPartitionPlan(container: tight74, requestedWinGiB: 40.0, autoSelect: false, stagingBytes: 8 * gib) == nil)
+
+        // With 10 GiB staging (large ISO), 77 GiB free is NOT enough (needs 77.79 GiB), while 79 GiB IS enough
+        let tight77 = makeContainer(totalGiB: 256, freeGiB: 77)
+        #expect(SafetyPolicy.computeAutoPartitionPlan(container: tight77, requestedWinGiB: 40.0, autoSelect: false, stagingBytes: 10 * gib) == nil)
+
+        let justEnough79 = makeContainer(totalGiB: 256, freeGiB: 79)
+        let okPlan = SafetyPolicy.computeAutoPartitionPlan(container: justEnough79, requestedWinGiB: 40.0, autoSelect: false, stagingBytes: 10 * gib)
+        #expect(okPlan != nil)
+        #expect((okPlan?.macOSRemainingFreeBytes ?? 0) >= PartitionPlan.minMacOSFreeReserveBytes)
+        #expect(okPlan?.stagingBytes == 10 * gib)
+        #expect(okPlan?.stubOsBytes == PartitionPlan.defaultStubOsBytes)
+    }
+
+    @Test("Partition auto-select picks optimal sweet spots while keeping >= 25 GiB macOS reserve with ASIWIN_TMP + AsiWin Stub")
+    func partitionAutoSelectOptimalSizing() throws {
+        // Case A: maxSafe >= 90 GiB -> picks 64 GiB sweet spot + 8 GiB ASIWIN_TMP + 2.5 GiB AsiWin Stub
+        let large = makeContainer(totalGiB: 500, freeGiB: 200)
+        let planA = try #require(SafetyPolicy.computeAutoPartitionPlan(container: large, requestedWinGiB: nil, autoSelect: true))
+        #expect(planA.win11Bytes == 64 * gib)
+        #expect(planA.winEspBytes == 300 * mib)
+        #expect(planA.stagingBytes == 8 * gib)
+        #expect(planA.stubOsBytes == PartitionPlan.defaultStubOsBytes)
+        #expect(planA.stagingVolumeName == "ASIWIN_TMP")
+        #expect(planA.stubOsVolumeName == "AsiWin")
+        #expect(planA.macOSRemainingFreeBytes >= PartitionPlan.minMacOSFreeReserveBytes)
+        #expect(planA.macOSFreeAfterReclaimBytes == planA.macOSRemainingFreeBytes + planA.stagingBytes)
+        #expect(planA.isAutoSelected)
+
+        // Case B: maxSafe in [60, 89] -> picks 55 GiB sweet spot (105 - 25 - 8 - 0.293 - 2.5 = 69 GiB maxSafe)
+        let medium = makeContainer(totalGiB: 256, freeGiB: 105)
+        let planB = try #require(SafetyPolicy.computeAutoPartitionPlan(container: medium, requestedWinGiB: nil, autoSelect: true))
+        #expect(planB.win11Bytes == 55 * gib)
+        #expect(planB.stagingBytes == 8 * gib)
+        #expect(planB.stubOsBytes == PartitionPlan.defaultStubOsBytes)
+        #expect(planB.macOSRemainingFreeBytes >= PartitionPlan.minMacOSFreeReserveBytes)
+
+        // Case C: maxSafe in [40, 59] -> picks floor(maxSafe) (86 - 25 - 8 - 0.293 - 2.5 = 50 GiB maxSafe)
+        let modest = makeContainer(totalGiB: 256, freeGiB: 86)
+        let planC = try #require(SafetyPolicy.computeAutoPartitionPlan(container: modest, requestedWinGiB: nil, autoSelect: true))
+        #expect(planC.win11Bytes == 50 * gib)
+        #expect(planC.stagingBytes == 8 * gib)
+        #expect(planC.macOSRemainingFreeBytes >= PartitionPlan.minMacOSFreeReserveBytes)
+
+        // Verify staging auto-sizing across image types (8 GiB QCOW2/base ISO, 9 GiB 5.5 GiB ISO, 10 GiB >6 GiB ISO)
+        let qcowImg = WindowsImageInfo(path: "/tmp/win11-arm64-l4-installed.qcow2", fileName: "win11-arm64-l4-installed.qcow2", kind: .qcow2, fileSizeBytes: 11 * gib, isARM64Verified: true, magicSummary: "QCOW2")
+        let medIso = WindowsImageInfo(path: "/tmp/win11_arm64.iso", fileName: "win11_arm64.iso", kind: .iso, fileSizeBytes: 5_500 * mib, isARM64Verified: true, magicSummary: "ISO")
+        let bigIso = WindowsImageInfo(path: "/tmp/Windows11_Client_arm64.iso", fileName: "Windows11_Client_arm64.iso", kind: .iso, fileSizeBytes: 8 * gib, isARM64Verified: true, magicSummary: "ISO")
+        #expect(SafetyPolicy.computeStagingPartitionBytes(for: qcowImg) == 8 * gib)
+        #expect(SafetyPolicy.computeStagingPartitionBytes(for: medIso) == 9 * gib)
+        #expect(SafetyPolicy.computeStagingPartitionBytes(for: bigIso) == 10 * gib)
+    }
+
+    @Test("Custom slider clamping enforces 40 GiB..1.8 TiB bounds and 25 GiB macOS free reserve floor with ASIWIN_TMP + AsiWin Stub")
+    func partitionCustomSliderClampingEnforcesFloor() throws {
+        let container = makeContainer(totalGiB: 256, freeGiB: 96) // maxSafe with 8 GiB staging + 2.5 GiB stub = floor(96 - 25 - 8 - 0.293 - 2.5) = 60 GiB
+
+        let tooSmall = try #require(SafetyPolicy.computeAutoPartitionPlan(container: container, requestedWinGiB: 16.0, autoSelect: false))
+        #expect(tooSmall.win11Bytes == 40 * gib)
+        #expect(tooSmall.macOSRemainingFreeBytes >= PartitionPlan.minMacOSFreeReserveBytes)
+
+        let tooLarge = try #require(SafetyPolicy.computeAutoPartitionPlan(container: container, requestedWinGiB: 90.0, autoSelect: false))
+        #expect(tooLarge.win11Bytes == 60 * gib)
+        #expect(tooLarge.stagingBytes == 8 * gib)
+        #expect(tooLarge.stubOsBytes == PartitionPlan.defaultStubOsBytes)
+        #expect(tooLarge.macOSRemainingFreeBytes >= PartitionPlan.minMacOSFreeReserveBytes)
+        #expect(tooLarge.targetMacOSContainerBytes + tooLarge.totalCarvedBytes == container.totalBytes)
+    }
+
+    // MARK: - 2. Command Safety Injection & Protected Path Blocking
+
+    @Test("Command safety rejects shell metacharacters, path traversal, and protected paths")
+    func commandSafetyBlocksInjectionAndProtectedPaths() {
+        let badCommands: [PlannedCommand] = [
+            PlannedCommand(stage: .partition, description: "semicolon", executable: "/usr/sbin/diskutil", arguments: ["list; rm -rf /"], destructive: false),
+            PlannedCommand(stage: .partition, description: "pipe", executable: "/usr/sbin/diskutil", arguments: ["list", "|", "cat"], destructive: false),
+            PlannedCommand(stage: .partition, description: "subshell", executable: "/bin/cp", arguments: ["$(whoami)", "/tmp/x"], destructive: true),
+            PlannedCommand(stage: .partition, description: "shell wrapper", executable: "/bin/sh", arguments: ["-c", "echo hi"], destructive: false),
+            PlannedCommand(stage: .injectDrivers, description: "traversal", executable: "/bin/cp", arguments: ["/tmp/a", "/Volumes/WIN11/../../etc/passwd"], destructive: true),
+            PlannedCommand(stage: .partition, description: "system root", executable: "/bin/rm", arguments: ["-rf", "/System/Library"], destructive: true),
+            PlannedCommand(stage: .stageBootStub, description: "preboot root", executable: "/bin/cp", arguments: ["/tmp/boot.bin", "/Preboot/boot.bin"], destructive: true),
+            PlannedCommand(stage: .deployImage, description: "winram overwrite", executable: "/bin/cp", arguments: ["/tmp/x", "/Volumes/w11-dev/images/winram.img"], destructive: true),
+            PlannedCommand(stage: .deployImage, description: "golden qcow2 overwrite", executable: "/bin/dd", arguments: ["if=/dev/zero", "of=/Volumes/w11-dev/images/win11-arm64-installed.qcow2"], destructive: true),
+            PlannedCommand(stage: .injectDrivers, description: "source dir write", executable: "/bin/cp", arguments: ["/tmp/x", "/Users/test/Desktop/w11/source/file.c"], destructive: true),
+            PlannedCommand(stage: .injectDrivers, description: "relative source write", executable: "/bin/cp", arguments: ["/tmp/x", "source/file.c"], destructive: true),
+            PlannedCommand(stage: .verify, description: "relative exe", executable: "diskutil", arguments: ["list"], destructive: false)
+        ]
+
+        for bad in badCommands {
+            #expect(
+                !SafetyPolicy.validateCommandSafety(bad),
+                "Expected SafetyPolicy to reject unsafe command: \(bad.description) -> \(bad.renderedCommandLine)"
+            )
+        }
+    }
+
+    @Test("All generated execution plan commands pass SafetyPolicy across ISO, WIM, QCOW2, and RAW")
+    func executionPlanCommandsAllPassSafetyPolicy() throws {
+        let soc = HardwareInspector.mapSoCProfile(modelIdentifier: "Mac14,2", cpuBrand: "Apple M2")
+        let container = makeContainer(totalGiB: 500, freeGiB: 200)
+        let hw = HardwareSnapshot(
+            modelIdentifier: "Mac14,2",
+            serialNumber: "TESTSERIAL1",
+            cpuBrand: "Apple M2",
+            architecture: "arm64",
+            ramBytes: 16 * gib,
+            macOSVersion: "15.2",
+            macOSBuild: "24C101",
+            socProfile: soc,
+            sipStatus: "enabled",
+            fileVaultEnabled: false,
+            onACPower: true,
+            batteryPercent: 100,
+            localSnapshotsCount: 0,
+            primaryContainer: container,
+            wimlibPath: "/opt/homebrew/bin/wimlib-imagex",
+            qemuImgPath: "/opt/homebrew/bin/qemu-img"
+        )
+        let plan = try #require(SafetyPolicy.computeAutoPartitionPlan(container: container, requestedWinGiB: nil, autoSelect: true))
+        let assets = AssetInventory(
+            repoRoot: "/tmp/repo",
+            bootBinPath: "/Volumes/w11-dev/images/asiwin-t8112-boot.bin",
+            bootBinValid: true,
+            bootBinSummary: "ASIBOOT0 OK",
+            signedDriversDir: "/Volumes/w11-dev/drivers-build/wdk-signed",
+            signedDriverCount: 8,
+            signedDriverNames: AssetInventory.expectedSignedDriverBundles,
+            signedInfCount: 8,
+            appleBtInfPresent: true,
+            appleBtBundlePresent: true,
+            vulkanIcdPresent: true,
+            bootGuardScriptPath: "/tmp/repo/tools/wdk_build/harden_windows_update.ps1",
+            firmwareCollectorPath: "/tmp/repo/bringup/m2_extract_and_stage.py"
+        )
+        let opts = InstallOptions()
+
+        let images: [WindowsImageInfo] = [
+            WindowsImageInfo(path: "/Volumes/w11-dev/images/Windows11_arm64.iso", fileName: "Windows11_arm64.iso", kind: .iso, fileSizeBytes: 6 * gib, isARM64Verified: true, magicSummary: "ISO-9660"),
+            WindowsImageInfo(path: "/Volumes/w11-dev/images/install_arm64.wim", fileName: "install_arm64.wim", kind: .wim, fileSizeBytes: 5 * gib, isARM64Verified: true, magicSummary: "MSWIM"),
+            WindowsImageInfo(path: "/Volumes/w11-dev/images/win11-arm64-installed.qcow2", fileName: "win11-arm64-installed.qcow2", kind: .qcow2, fileSizeBytes: 12 * gib, isARM64Verified: true, magicSummary: "QCOW2"),
+            WindowsImageInfo(path: "/Volumes/w11-dev/images/win11-arm64-disk.img", fileName: "win11-arm64-disk.img", kind: .rawImg, fileSizeBytes: 16 * gib, isARM64Verified: true, magicSummary: "GPT")
+        ]
+
+        for img in images {
+            let cmds = SafetyPolicy.buildExecutionPlan(hardware: hw, image: img, plan: plan, assets: assets, options: opts)
+            #expect(cmds.count >= 12)
+            #expect(cmds.contains { $0.stage == .partition && $0.arguments.contains("ASIWIN_TMP") })
+            #expect(cmds.contains { $0.stage == .stageBootStub && $0.executable == "/bin/launchctl" })
+            for cmd in cmds {
+                #expect(
+                    SafetyPolicy.validateCommandSafety(cmd),
+                    "Generated command failed SafetyPolicy for \(img.kind): \(cmd.renderedCommandLine)"
+                )
+            }
+        }
+    }
+
+    // MARK: - 3. Image Magic & ASIBOOT0 Validation
+
+    @Test("Image magic detection (ISO CD001, WIM MSWIM, QCOW2 QFI, ASIBOOT0 header)")
+    func imageMagicDetectionSyntheticFixtures() throws {
+        let tmp = FileManager.default.temporaryDirectory.appendingPathComponent("asiwin-tests-\(UUID().uuidString)")
+        try FileManager.default.createDirectory(at: tmp, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tmp) }
+
+        // Synthetic ISO with CD001 at 0x8001
+        let isoURL = tmp.appendingPathComponent("Windows11_arm64_test.iso")
+        var isoBytes = Data(repeating: 0, count: 0x9000)
+        isoBytes.replaceSubrange(0x8001..<(0x8001 + 5), with: Data("CD001".utf8))
+        try isoBytes.write(to: isoURL)
+        let isoInfo = ImageInspector.inspectImage(at: isoURL)
+        #expect(isoInfo.kind == .iso)
+        #expect(isoInfo.isARM64Verified)
+        #expect(isoInfo.sha256Prefix != nil)
+
+        // Synthetic WIM with MSWIM\0\0\0
+        let wimURL = tmp.appendingPathComponent("install_arm64.wim")
+        var wimBytes = Data(repeating: 0, count: 256)
+        wimBytes.replaceSubrange(0..<8, with: Data([0x4D, 0x53, 0x57, 0x49, 0x4D, 0x00, 0x00, 0x00]))
+        try wimBytes.write(to: wimURL)
+        let wimInfo = ImageInspector.inspectImage(at: wimURL)
+        #expect(wimInfo.kind == .wim)
+        #expect(wimInfo.isARM64Verified)
+
+        // Synthetic QCOW2 with QFI\xfb + version 3
+        let qcowURL = tmp.appendingPathComponent("win11-arm64-l4-installed.qcow2")
+        var qcowBytes = Data(repeating: 0, count: 256)
+        qcowBytes.replaceSubrange(0..<8, with: Data([0x51, 0x46, 0x49, 0xFB, 0x00, 0x00, 0x00, 0x03]))
+        try qcowBytes.write(to: qcowURL)
+        let qcowInfo = ImageInspector.inspectImage(at: qcowURL)
+        #expect(qcowInfo.kind == .qcow2)
+        #expect(qcowInfo.isARM64Verified)
+        #expect(qcowInfo.isRecommended)
+
+        // Synthetic x64 ISO must NOT pass ARM64 check
+        let x64URL = tmp.appendingPathComponent("Windows11_x64.iso")
+        try isoBytes.write(to: x64URL)
+        let x64Info = ImageInspector.inspectImage(at: x64URL)
+        #expect(x64Info.kind == .iso)
+        #expect(!x64Info.isARM64Verified)
+
+        // Synthetic ASIBOOT0 at non-zero offset (mirrors real m1n1+UEFI+ASIBOOT0 layout)
+        let bootURL = tmp.appendingPathComponent("asiwin-t8112-boot.bin")
+        var bootBytes = Data(repeating: 0, count: 4096)
+        let off = 512
+        bootBytes.replaceSubrange(off..<(off + 8), with: Data("ASIBOOT0".utf8))
+        bootBytes[off + 8] = 0x01
+        bootBytes[off + 9] = 0x00
+        bootBytes[off + 10] = 0xA0 // 160 bytes header
+        bootBytes[off + 11] = 0x00
+        bootBytes.replaceSubrange((off + 20)..<(off + 25), with: Data("t8112".utf8))
+        try bootBytes.write(to: bootURL)
+
+        let validBoot = ImageInspector.validateBootBin(at: bootURL)
+        #expect(validBoot.isValid)
+        #expect(validBoot.magicOffset == off)
+        #expect(validBoot.headerSize == 160)
+        #expect(validBoot.embeddedSoC == "t8112")
+        #expect(validBoot.sha256Prefix != nil)
+
+        // Real host boot.bin check when available
+        let realBootPath = "/Volumes/w11-dev/images/asiwin-t8112-boot.bin"
+        if FileManager.default.fileExists(atPath: realBootPath) {
+            let realCheck = ImageInspector.validateBootBin(at: URL(fileURLWithPath: realBootPath))
+            #expect(realCheck.isValid)
+            #expect(realCheck.embeddedSoC == "t8112")
+            #expect(realCheck.headerSize == 160)
+            #expect((realCheck.magicOffset ?? -1) % 16384 == 0)
+        }
+
+        // Corrupt boot bin rejected
+        let badBootURL = tmp.appendingPathComponent("bad-boot.bin")
+        try Data(repeating: 0xAB, count: 1024).write(to: badBootURL)
+        #expect(!ImageInspector.validateBootBin(at: badBootURL).isValid)
+
+        // WIM info parser test
+        let sampleWimText = """
+        Index:                  1
+        Name:                   Windows 11 Home
+        Architecture:           ARM64
+        Total Bytes:            14234567890
+
+        Index:                  6
+        Name:                   Windows 11 Pro
+        Architecture:           ARM64
+        Total Bytes:            14890123456
+        """
+        let editions = ImageInspector.parseWimInfoText(sampleWimText)
+        #expect(editions.count == 2)
+        #expect(editions[0].index == 1)
+        #expect(editions[1].index == 6)
+        #expect(editions[1].name == "Windows 11 Pro")
+        #expect(editions[1].architecture == "ARM64")
+    }
+
+    // MARK: - 4. Live macOS Read-Only HardwareInspector Smoke Test
+
+    @Test("Live macOS read-only HardwareInspector smoke test")
+    func hardwareInspectorLiveReadOnlySmoke() throws {
+        let snapshot = HardwareInspector.captureSnapshot()
+
+        #expect(snapshot.architecture == "arm64")
+        #expect(!snapshot.modelIdentifier.isEmpty)
+        #expect(!snapshot.serialNumber.isEmpty)
+        #expect(snapshot.ramBytes > 4 * gib)
+        #expect(snapshot.socProfile.supported)
+
+        let container = try #require(snapshot.primaryContainer, "Expected real internal APFS container to be parsed")
+        #expect(container.apfsPhysicalStore.hasPrefix("disk"))
+        #expect(container.containerDisk.hasPrefix("disk"))
+        #expect(container.totalBytes > 50 * gib)
+        #expect(container.freeBytes <= container.totalBytes)
+
+        let m2Air = HardwareInspector.mapSoCProfile(modelIdentifier: "Mac14,2", cpuBrand: "Apple M2")
+        #expect(m2Air.socId == "t8112")
+        #expect(m2Air.liveVerified)
+
+        let m4Max = HardwareInspector.mapSoCProfile(modelIdentifier: "Mac16,5", cpuBrand: "Apple M4 Max")
+        #expect(m4Max.socId == "t6041")
+        #expect(m4Max.supported)
+    }
+
+    // MARK: - 5. End-to-End 6-Stage Dry-Run Pipeline & Trace Bundle Export
+
+    @MainActor
+    @Test("End-to-end 6-stage Dry-Run pipeline execution and JSON/LOG trace export")
+    func endToEndDryRunPipelineAndTraceExport() async throws {
+        let tmp = FileManager.default.temporaryDirectory.appendingPathComponent("asiwin-e2e-\(UUID().uuidString)")
+        try FileManager.default.createDirectory(at: tmp, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tmp) }
+
+        let isoURL = tmp.appendingPathComponent("Windows11_Client_arm64_e2e.iso")
+        var isoBytes = Data(repeating: 0, count: 0x9000)
+        isoBytes.replaceSubrange(0x8001..<(0x8001 + 5), with: Data("CD001".utf8))
+        try isoBytes.write(to: isoURL)
+
+        let bootURL = tmp.appendingPathComponent("asiwin-t8112-boot.bin")
+        var bootBytes = Data(repeating: 0, count: 1024)
+        bootBytes.replaceSubrange(0..<8, with: Data("ASIBOOT0".utf8))
+        bootBytes[8] = 1
+        bootBytes[10] = 0xA0
+        bootBytes.replaceSubrange(20..<25, with: Data("t8112".utf8))
+        try bootBytes.write(to: bootURL)
+
+        let controller = InstallerController()
+        controller.dryRunStepDelayMs = 5
+        controller.hardware = HardwareSnapshot(
+            modelIdentifier: "Mac14,2",
+            serialNumber: "JYP7XYVJC9",
+            cpuBrand: "Apple M2",
+            architecture: "arm64",
+            ramBytes: 16 * gib,
+            macOSVersion: "15.2",
+            macOSBuild: "24C101",
+            socProfile: HardwareInspector.mapSoCProfile(modelIdentifier: "Mac14,2", cpuBrand: "Apple M2"),
+            sipStatus: "enabled",
+            fileVaultEnabled: false,
+            onACPower: true,
+            batteryPercent: 95,
+            localSnapshotsCount: 0,
+            primaryContainer: makeContainer(totalGiB: 500, freeGiB: 200),
+            wimlibPath: "/opt/homebrew/bin/wimlib-imagex",
+            qemuImgPath: "/opt/homebrew/bin/qemu-img"
+        )
+        controller.assets = AssetInventory(
+            repoRoot: tmp.path,
+            bootBinPath: bootURL.path,
+            bootBinValid: true,
+            bootBinSummary: ImageInspector.validateBootBin(at: bootURL).summary,
+            signedDriversDir: tmp.path,
+            signedDriverCount: 8,
+            signedDriverNames: AssetInventory.expectedSignedDriverBundles,
+            signedInfCount: 8,
+            appleBtInfPresent: true,
+            appleBtBundlePresent: true,
+            vulkanIcdPresent: true,
+            bootGuardScriptPath: nil,
+            firmwareCollectorPath: nil
+        )
+        await controller.selectImage(url: isoURL)
+        controller.autoSelectOptimalPartition()
+
+        #expect(controller.canStartInstall)
+        #expect(!controller.hasPreflightBlockers)
+        #expect(controller.options.mode == .dryRun)
+        #expect(!controller.recoveryBootCommand.isEmpty)
+        #expect(!controller.rollbackGuidance.isEmpty)
+
+        await controller.startInstallation()
+
+        #expect(controller.installFinished)
+        #expect(controller.installSucceeded)
+        #expect(!controller.isInstalling)
+        #expect(abs(controller.overallProgress - 1.0) < 0.001)
+        #expect(controller.stageStates.count == 6)
+        for st in controller.stageStates {
+            #expect(st.status == .succeeded, "Stage \(st.stage.rawValue) did not succeed")
+        }
+
+        try await Task.sleep(nanoseconds: 50_000_000)
+        #expect(controller.traceEntries.count > 10)
+        #expect(controller.traceEntries.contains { $0.level == .cmd && $0.message.contains("[DRY-RUN]") })
+        #expect(controller.traceEntries.contains { $0.level == .assert })
+
+        let jsonURL = try #require(controller.exportTraceBundle(to: tmp))
+        let logURL = jsonURL.deletingPathExtension().appendingPathExtension("log")
+
+        #expect(FileManager.default.fileExists(atPath: jsonURL.path))
+        #expect(FileManager.default.fileExists(atPath: logURL.path))
+
+        let jsonData = try Data(contentsOf: jsonURL)
+        let decoder = JSONDecoder()
+        decoder.dateDecodingStrategy = .iso8601
+        let decoded = try decoder.decode(TraceBundleSnapshot.self, from: jsonData)
+        #expect(decoded.hardware?.modelIdentifier == "Mac14,2")
+        #expect(decoded.stageStates.count == 6)
+        #expect(decoded.entries.count > 10)
+
+        let logText = try String(contentsOf: logURL, encoding: .utf8)
+        #expect(logText.contains("AsiWin Installer Trace Report"))
+        #expect(logText.contains("kmutil configure-boot"))
+        #expect(logText.contains("diskutil apfs resizeContainer"))
+    }
+
+    // MARK: - 6. DevTelemetryBridge USB-C / Loopback HTTP+JSON & NDJSON Telemetry
+
+    @MainActor
+    @Test("DevTelemetryBridge serves health, status, plan, events, enforces LIVE confirmation, and writes NDJSON")
+    func devTelemetryBridgeEndpointsControlAndNDJSON() async throws {
+        let tmp = FileManager.default.temporaryDirectory.appendingPathComponent("asiwin-bridge-\(UUID().uuidString)")
+        try FileManager.default.createDirectory(at: tmp, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tmp) }
+
+        let isoURL = tmp.appendingPathComponent("Windows11_Client_arm64_bridge.iso")
+        var isoBytes = Data(repeating: 0, count: 0x9000)
+        isoBytes.replaceSubrange(0x8001..<(0x8001 + 5), with: Data("CD001".utf8))
+        try isoBytes.write(to: isoURL)
+
+        let bootURL = tmp.appendingPathComponent("asiwin-t8112-boot.bin")
+        var bootBytes = Data(repeating: 0, count: 1024)
+        bootBytes.replaceSubrange(0..<8, with: Data("ASIBOOT0".utf8))
+        bootBytes[8] = 1
+        bootBytes[10] = 0xA0
+        bootBytes.replaceSubrange(20..<25, with: Data("t8112".utf8))
+        try bootBytes.write(to: bootURL)
+
+        let controller = InstallerController(autoStartTelemetryBridge: false)
+        controller.dryRunStepDelayMs = 5
+        controller.hardware = HardwareSnapshot(
+            modelIdentifier: "Mac14,2",
+            serialNumber: "BRIDGE001",
+            cpuBrand: "Apple M2",
+            architecture: "arm64",
+            ramBytes: 16 * gib,
+            macOSVersion: "15.2",
+            macOSBuild: "24C101",
+            socProfile: HardwareInspector.mapSoCProfile(modelIdentifier: "Mac14,2", cpuBrand: "Apple M2"),
+            sipStatus: "enabled",
+            fileVaultEnabled: false,
+            onACPower: true,
+            batteryPercent: 90,
+            localSnapshotsCount: 0,
+            primaryContainer: makeContainer(totalGiB: 500, freeGiB: 200),
+            wimlibPath: "/opt/homebrew/bin/wimlib-imagex",
+            qemuImgPath: "/opt/homebrew/bin/qemu-img"
+        )
+        controller.assets = AssetInventory(
+            repoRoot: tmp.path,
+            bootBinPath: bootURL.path,
+            bootBinValid: true,
+            bootBinSummary: ImageInspector.validateBootBin(at: bootURL).summary,
+            signedDriversDir: tmp.path,
+            signedDriverCount: 8,
+            signedDriverNames: AssetInventory.expectedSignedDriverBundles,
+            signedInfCount: 8,
+            appleBtInfPresent: true,
+            appleBtBundlePresent: true,
+            vulkanIcdPresent: true,
+            bootGuardScriptPath: nil,
+            firmwareCollectorPath: nil
+        )
+
+        let bridge = DevTelemetryBridge(
+            controller: controller,
+            preferredPort: 0,
+            enableBonjour: false,
+            logsDirectory: tmp
+        )
+        controller.attachTelemetryBridge(bridge)
+        bridge.start()
+        defer { bridge.stop() }
+
+        // Wait up to 3s for ephemeral port to bind
+        var boundPort: UInt16 = 0
+        for _ in 0..<150 {
+            if let p = bridge.boundPort, p > 0 {
+                boundPort = p
+                break
+            }
+            try await Task.sleep(nanoseconds: 20_000_000)
+        }
+        #expect(boundPort > 0, "DevTelemetryBridge failed to bind an ephemeral port")
+        #expect(bridge.isRunning)
+
+        // Select image to generate trace entries and planned commands
+        await controller.selectImage(url: isoURL)
+        bridge.flushNDJSON()
+
+        // Verify bridge-endpoint.json exists with 0600 permissions
+        let metaURL = bridge.endpointMetadataURL
+        #expect(FileManager.default.fileExists(atPath: metaURL.path))
+        let attrs = try FileManager.default.attributesOfItem(atPath: metaURL.path)
+        let perms = (attrs[.posixPermissions] as? NSNumber)?.intValue
+        #expect(perms == 0o600)
+
+        let decoder = JSONDecoder()
+        decoder.dateDecodingStrategy = .iso8601
+        let meta = try decoder.decode(BridgeEndpointMetadata.self, from: try Data(contentsOf: metaURL))
+        #expect(meta.port == boundPort)
+        #expect(meta.token == bridge.sessionToken)
+        #expect(meta.token.count == 32)
+        #expect(meta.bonjourType == "_asiwin-dev._tcp")
+
+        let baseURL = URL(string: "http://127.0.0.1:\(boundPort)")!
+        let session = URLSession(configuration: .ephemeral)
+        defer { session.invalidateAndCancel() }
+
+        // 1. GET /health
+        let (healthData, healthResp) = try await session.data(from: baseURL.appendingPathComponent("health"))
+        #expect((healthResp as? HTTPURLResponse)?.statusCode == 200)
+        let health = try decoder.decode(BridgeHealthResponse.self, from: healthData)
+        #expect(health.ok)
+        #expect(health.app == "AsiWinInstaller")
+        #expect(health.model == "Mac14,2")
+        #expect(health.port == boundPort)
+        #expect(health.token == bridge.sessionToken)
+
+        // 2. POST /cmd auto_partition
+        var autoReq = URLRequest(url: baseURL.appendingPathComponent("cmd"))
+        autoReq.httpMethod = "POST"
+        autoReq.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        autoReq.setValue(bridge.sessionToken, forHTTPHeaderField: "X-AsiWin-Token")
+        autoReq.httpBody = Data("{\"action\":\"auto_partition\"}".utf8)
+        let (autoData, autoResp) = try await session.data(for: autoReq)
+        #expect((autoResp as? HTTPURLResponse)?.statusCode == 200)
+        let autoDecoded = try decoder.decode(BridgeCommandResponse.self, from: autoData)
+        #expect(autoDecoded.ok)
+        #expect(autoDecoded.windowsSizeGiB == 64.0)
+
+        // 3. POST /cmd set_flags
+        var flagsReq = URLRequest(url: baseURL.appendingPathComponent("cmd"))
+        flagsReq.httpMethod = "POST"
+        flagsReq.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        flagsReq.httpBody = Data("{\"action\":\"set_flags\",\"enablePowerMMIO\":true,\"enableHardwareTSO\":true}".utf8)
+        let (flagsData, flagsResp) = try await session.data(for: flagsReq)
+        #expect((flagsResp as? HTTPURLResponse)?.statusCode == 200)
+        let flagsDecoded = try decoder.decode(BridgeCommandResponse.self, from: flagsData)
+        #expect(flagsDecoded.ok)
+        #expect(flagsDecoded.el2FlagsHex == "0xEF") // 0xF | (1<<5 TPM2) | (1<<6 TSO) | (1<<7 PowerMMIO)
+
+        // 4. GET /status
+        let (statusData, statusResp) = try await session.data(from: baseURL.appendingPathComponent("status"))
+        #expect((statusResp as? HTTPURLResponse)?.statusCode == 200)
+        let status = try decoder.decode(BridgeStatusSnapshot.self, from: statusData)
+        #expect(status.hardware?.modelIdentifier == "Mac14,2")
+        #expect(status.selectedImage?.fileName == "Windows11_Client_arm64_bridge.iso")
+        #expect(status.el2FlagsHex == "0xEF")
+        #expect(status.partitionPlan?.win11Bytes == 64 * gib)
+        #expect(status.stageStates.count == 6)
+        #expect(status.traceCount > 0)
+
+        // 5. GET /plan
+        let (planData, planResp) = try await session.data(from: baseURL.appendingPathComponent("plan"))
+        #expect((planResp as? HTTPURLResponse)?.statusCode == 200)
+        let planDTOs = try decoder.decode([BridgePlannedCommandDTO].self, from: planData)
+        #expect(planDTOs.count >= 8)
+        #expect(planDTOs.allSatisfy { !$0.renderedCommandLine.isEmpty })
+
+        // 6. Switch to LIVE mode & verify POST /cmd start WITHOUT confirm == "INSTALL WIN11" is REJECTED
+        var liveModeReq = URLRequest(url: baseURL.appendingPathComponent("cmd"))
+        liveModeReq.httpMethod = "POST"
+        liveModeReq.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        liveModeReq.httpBody = Data("{\"action\":\"set_mode\",\"mode\":\"LIVE\"}".utf8)
+        let (_, liveModeResp) = try await session.data(for: liveModeReq)
+        #expect((liveModeResp as? HTTPURLResponse)?.statusCode == 200)
+        #expect(controller.options.mode == .live)
+
+        var badStartReq = URLRequest(url: baseURL.appendingPathComponent("cmd"))
+        badStartReq.httpMethod = "POST"
+        badStartReq.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        badStartReq.httpBody = Data("{\"action\":\"start\",\"confirm\":\"WRONG\"}".utf8)
+        let (badStartData, badStartResp) = try await session.data(for: badStartReq)
+        #expect((badStartResp as? HTTPURLResponse)?.statusCode == 400)
+        let badStartDecoded = try decoder.decode(BridgeCommandResponse.self, from: badStartData)
+        #expect(!badStartDecoded.ok)
+        #expect(badStartDecoded.started == false)
+        #expect(!controller.isInstalling)
+
+        // Also reject missing confirm field completely
+        var noConfirmReq = URLRequest(url: baseURL.appendingPathComponent("cmd"))
+        noConfirmReq.httpMethod = "POST"
+        noConfirmReq.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        noConfirmReq.httpBody = Data("{\"action\":\"start\"}".utf8)
+        let (_, noConfirmResp) = try await session.data(for: noConfirmReq)
+        #expect((noConfirmResp as? HTTPURLResponse)?.statusCode == 400)
+        #expect(!controller.isInstalling)
+
+        // 7. POST /cmd export_trace to temp dir
+        var exportReq = URLRequest(url: baseURL.appendingPathComponent("cmd"))
+        exportReq.httpMethod = "POST"
+        exportReq.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        let exportPayload = try JSONSerialization.data(withJSONObject: ["action": "export_trace", "directory": tmp.path])
+        exportReq.httpBody = exportPayload
+        let (exportData, exportResp) = try await session.data(for: exportReq)
+        #expect((exportResp as? HTTPURLResponse)?.statusCode == 200)
+        let exportDecoded = try decoder.decode(BridgeCommandResponse.self, from: exportData)
+        #expect(exportDecoded.ok)
+        let exportedPath = try #require(exportDecoded.exportedPath)
+        #expect(FileManager.default.fileExists(atPath: exportedPath))
+
+        // 8. GET /events?since=0 and incremental polling
+        let (eventsData, eventsResp) = try await session.data(from: URL(string: "http://127.0.0.1:\(boundPort)/events?since=0")!)
+        #expect((eventsResp as? HTTPURLResponse)?.statusCode == 200)
+        let events = try decoder.decode(BridgeEventsResponse.self, from: eventsData)
+        #expect(events.entries.count > 0)
+        #expect(events.nextIndex == events.entries.count)
+
+        let (eventsEmptyData, eventsEmptyResp) = try await session.data(from: URL(string: "http://127.0.0.1:\(boundPort)/events?since=\(events.nextIndex)")!)
+        #expect((eventsEmptyResp as? HTTPURLResponse)?.statusCode == 200)
+        let eventsEmpty = try decoder.decode(BridgeEventsResponse.self, from: eventsEmptyData)
+        #expect(eventsEmpty.entries.isEmpty)
+        #expect(eventsEmpty.nextIndex == events.nextIndex)
+
+        // 9. Verify live-telemetry.ndjson file creation and valid single-line JSON entries
+        bridge.flushNDJSON()
+        let ndjsonURL = bridge.ndjsonFileURL
+        #expect(FileManager.default.fileExists(atPath: ndjsonURL.path))
+        let ndjsonText = try String(contentsOf: ndjsonURL, encoding: .utf8)
+        let ndjsonLines = ndjsonText.split(separator: "\n", omittingEmptySubsequences: true)
+        #expect(ndjsonLines.count >= events.entries.count)
+        for line in ndjsonLines {
+            let entry = try decoder.decode(TraceEntry.self, from: Data(line.utf8))
+            #expect(!entry.message.isEmpty)
+        }
+    }
+
+    // MARK: - 7. Multi-Volume Selector & Image Auto-Discovery (.qcow2, .iso, winram-l4-signed.img)
+
+    @MainActor
+    @Test("Volume selector parses eligible APFS containers, filters auxiliary containers, and switches target volume")
+    func volumeSelectorAndMultiContainerParsing() throws {
+        let apfsPlist: [String: Any] = [
+            "Containers": [
+                // Tiny iSCPreboot container — MUST be excluded
+                [
+                    "ContainerReference": "disk1",
+                    "CapacityCeiling": NSNumber(value: 524 * mib),
+                    "CapacityFree": NSNumber(value: 400 * mib),
+                    "DesignatedPhysicalStore": "disk0s1",
+                    "Volumes": [["Name": "iSCPreboot", "Roles": ["Preboot"]]]
+                ],
+                // Primary internal Macintosh HD
+                [
+                    "ContainerReference": "disk3",
+                    "CapacityCeiling": NSNumber(value: 500 * gib),
+                    "CapacityFree": NSNumber(value: 140 * gib),
+                    "DesignatedPhysicalStore": "disk0s2",
+                    "Volumes": [
+                        ["Name": "Macintosh HD", "Roles": ["System"]],
+                        ["Name": "Data", "Roles": ["Data"]]
+                    ]
+                ],
+                // Secondary eligible APFS volume (e.g. external SSD)
+                [
+                    "ContainerReference": "disk7",
+                    "CapacityCeiling": NSNumber(value: 250 * gib),
+                    "CapacityFree": NSNumber(value: 210 * gib),
+                    "DesignatedPhysicalStore": "disk6s2",
+                    "Volumes": [
+                        ["Name": "ExternalWinSSD", "Roles": []]
+                    ]
+                ],
+                // Simulator runtime image — MUST be excluded
+                [
+                    "ContainerReference": "disk11",
+                    "CapacityCeiling": NSNumber(value: 25 * gib),
+                    "CapacityFree": NSNumber(value: 5 * gib),
+                    "DesignatedPhysicalStore": "disk10s1",
+                    "Volumes": [
+                        ["Name": "iOS 26 Simulator", "Roles": []]
+                    ]
+                ]
+            ]
+        ]
+
+        let diskListPlist: [String: Any] = [
+            "AllDisksAndPartitions": [
+                [
+                    "DeviceIdentifier": "disk0",
+                    "Size": NSNumber(value: 512 * gib),
+                    "Partitions": [
+                        ["DeviceIdentifier": "disk0s2", "VolumeName": "Macintosh HD", "Content": "Apple_APFS", "Size": NSNumber(value: 500 * gib)]
+                    ]
+                ],
+                [
+                    "DeviceIdentifier": "disk6",
+                    "Size": NSNumber(value: 250 * gib),
+                    "Partitions": [
+                        ["DeviceIdentifier": "disk6s2", "VolumeName": "ExternalWinSSD", "Content": "Apple_APFS", "Size": NSNumber(value: 250 * gib)]
+                    ]
+                ]
+            ]
+        ]
+
+        let apfsData = try PropertyListSerialization.data(fromPropertyList: apfsPlist, format: .xml, options: 0)
+        let listData = try PropertyListSerialization.data(fromPropertyList: diskListPlist, format: .xml, options: 0)
+
+        let containers = HardwareInspector.parseAllEligibleAPFSContainers(apfsPlistData: apfsData, diskListPlistData: listData)
+        #expect(containers.count == 2)
+        #expect(containers[0].volumeName == "Macintosh HD")
+        #expect(containers[0].isInternal)
+        #expect(containers[1].volumeName == "ExternalWinSSD")
+        #expect(!containers[1].isInternal)
+
+        // Controller defaults to primary Macintosh HD, then switches cleanly to ExternalWinSSD
+        let controller = InstallerController(autoStartTelemetryBridge: false)
+        controller.hardware = HardwareSnapshot(
+            modelIdentifier: "Mac14,2",
+            serialNumber: "VOLTEST",
+            cpuBrand: "Apple M2",
+            architecture: "arm64",
+            ramBytes: 16 * gib,
+            macOSVersion: "15.2",
+            macOSBuild: "24C101",
+            socProfile: HardwareInspector.mapSoCProfile(modelIdentifier: "Mac14,2", cpuBrand: "Apple M2"),
+            sipStatus: "enabled",
+            fileVaultEnabled: false,
+            onACPower: true,
+            batteryPercent: 100,
+            localSnapshotsCount: 0,
+            primaryContainer: containers[0],
+            eligibleContainers: containers,
+            wimlibPath: "/opt/homebrew/bin/wimlib-imagex",
+            qemuImgPath: "/opt/homebrew/bin/qemu-img"
+        )
+        controller.autoSelectOptimalPartition()
+        #expect(controller.selectedContainer?.volumeName == "Macintosh HD")
+        #expect(controller.partitionPlan?.apfsPhysicalStore == "disk0s2")
+
+        controller.selectTargetContainer(containers[1])
+        #expect(controller.selectedContainer?.volumeName == "ExternalWinSSD")
+        #expect(controller.partitionPlan?.apfsPhysicalStore == "disk6s2")
+        #expect(controller.partitionPlan?.targetVolumeName == "ExternalWinSSD")
+        #expect(controller.plannedCommands.contains { $0.arguments.contains("disk6s2") })
+    }
+
+    @Test("Image selector inspects and auto-detects win11-arm64-l4-installed.qcow2, winram-l4-signed.img, and ARM64 ISO")
+    func imageSelectorAutoDetectsAllSupportedFormats() throws {
+        let tmp = FileManager.default.temporaryDirectory.appendingPathComponent("asiwin-img-disc-\(UUID().uuidString)")
+        try FileManager.default.createDirectory(at: tmp, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tmp) }
+
+        // Inspect synthetic winram-l4-signed.img (GPT EFI PART at 0x200)
+        let winramSignedURL = tmp.appendingPathComponent("winram-l4-signed.img")
+        var imgBytes = Data(repeating: 0, count: 4096)
+        imgBytes[0x1FE] = 0x55
+        imgBytes[0x1FF] = 0xAA
+        imgBytes.replaceSubrange(0x200..<0x208, with: Data("EFI PART".utf8))
+        try imgBytes.write(to: winramSignedURL)
+
+        let signedInfo = ImageInspector.inspectImage(at: winramSignedURL)
+        #expect(signedInfo.kind == .rawImg)
+        #expect(signedInfo.isARM64Verified)
+
+        // When /Volumes/w11-dev/images is mounted on this Mac, verify all 3 target images are auto-discovered and winram.img is excluded
+        if FileManager.default.fileExists(atPath: "/Volumes/w11-dev/images/win11-arm64-l4-installed.qcow2") {
+            let discovered = ImageInspector.discoverImages()
+            let names = Set(discovered.map(\.fileName))
+            #expect(names.contains("win11-arm64-l4-installed.qcow2"))
+            #expect(names.contains("winram-l4-signed.img"))
+            #expect(discovered.contains { $0.kind == .iso && $0.isARM64Verified })
+            #expect(!names.contains("winram.img"))
+            #expect(!names.contains("autounattend.iso"))
+        }
+    }
+
+    // MARK: - 8. ASIWIN_TMP Detection, Reclaim Planning & SafetyPolicy Protection
+
+    @MainActor
+    @Test("ASIWIN_TMP detection, reclaim command planning, SafetyPolicy rejection of protected partitions, and Dry-Run reclaim")
+    func stagingPartitionDetectionReclaimAndSafetyPolicy() async throws {
+        let tmp = FileManager.default.temporaryDirectory.appendingPathComponent("asiwin-reclaim-test-\(UUID().uuidString)")
+        let fakeStagingMount = tmp.appendingPathComponent("ASIWIN_TMP", isDirectory: true)
+        let fakeWinEspMount = tmp.appendingPathComponent("WINESP", isDirectory: true)
+        let fakeHome = tmp.appendingPathComponent("Home", isDirectory: true)
+        try FileManager.default.createDirectory(at: fakeStagingMount, withIntermediateDirectories: true)
+        try FileManager.default.createDirectory(at: fakeWinEspMount, withIntermediateDirectories: true)
+        try FileManager.default.createDirectory(at: fakeHome, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tmp) }
+
+        // Write install state + completion marker on fake ASIWIN_TMP mount
+        try Data("{\"cleanupPending\":true}".utf8).write(to: fakeStagingMount.appendingPathComponent("ASIWIN_INSTALL_STATE.json"))
+        try Data("{\"status\":\"installed\"}".utf8).write(to: fakeStagingMount.appendingPathComponent("ASIWIN_INSTALL_COMPLETE.json"))
+
+        // Create fake LaunchAgent plist so launchAgentInstalled == true
+        let plistURL = StagingReclaimManager.launchAgentPlistURL(homeDirectory: fakeHome)
+        try FileManager.default.createDirectory(at: plistURL.deletingLastPathComponent(), withIntermediateDirectories: true)
+        try Data("<plist/>".utf8).write(to: plistURL)
+
+        let diskListPlist: [String: Any] = [
+            "AllDisksAndPartitions": [
+                [
+                    "DeviceIdentifier": "disk0",
+                    "Partitions": [
+                        ["DeviceIdentifier": "disk0s2", "VolumeName": "Macintosh HD", "Content": "Apple_APFS", "Size": NSNumber(value: 400 * gib)],
+                        ["DeviceIdentifier": "disk0s4", "VolumeName": "WINESP", "Content": "EFI", "Size": NSNumber(value: 300 * mib)],
+                        ["DeviceIdentifier": "disk0s5", "VolumeName": "WIN11", "Content": "Microsoft Basic Data", "Size": NSNumber(value: 64 * gib)],
+                        [
+                            "DeviceIdentifier": "disk0s6",
+                            "VolumeName": "ASIWIN_TMP",
+                            "Content": "Microsoft Basic Data",
+                            "MountPoint": fakeStagingMount.path,
+                            "Size": NSNumber(value: 4 * gib)
+                        ]
+                    ]
+                ]
+            ]
+        ]
+        let listData = try PropertyListSerialization.data(fromPropertyList: diskListPlist, format: .xml, options: 0)
+        let containers = [makeContainer(totalGiB: 400, freeGiB: 100)]
+
+        let detected = try #require(
+            HardwareInspector.parseStagingPartition(
+                diskListPlistData: listData,
+                containers: containers,
+                homeDirectory: fakeHome,
+                winEspMountPoint: fakeWinEspMount.path
+            )
+        )
+        #expect(detected.deviceIdentifier == "disk0s6")
+        #expect(detected.volumeName == "ASIWIN_TMP")
+        #expect(detected.apfsPhysicalStore == "disk0s2")
+        #expect(detected.installStatePresent)
+        #expect(detected.completionMarkerPresent)
+        #expect(detected.launchAgentInstalled)
+
+        // All planned reclaim commands MUST pass validateReclaimCommandSafety
+        let reclaimCmds = SafetyPolicy.buildReclaimPlan(staging: detected, homeDirectory: fakeHome)
+        #expect(reclaimCmds.count == 5)
+        for cmd in reclaimCmds {
+            #expect(
+                SafetyPolicy.validateReclaimCommandSafety(cmd, staging: detected),
+                "Expected valid reclaim command to pass SafetyPolicy: \(cmd.renderedCommandLine)"
+            )
+        }
+
+        // SafetyPolicy MUST REJECT any reclaim targeting WIN11, WINESP, macOS container, whole disk, or unrelated files
+        let badReclaimCommands: [PlannedCommand] = [
+            // Targeting WIN11 partition (disk0s5) instead of ASIWIN_TMP (disk0s6)
+            PlannedCommand(stage: .partition, description: "erase WIN11 slice", executable: "/usr/sbin/diskutil", arguments: ["eraseVolume", "free", "none", "disk0s5"], requiresRoot: true, destructive: true),
+            // Targeting WINESP partition (disk0s4)
+            PlannedCommand(stage: .partition, description: "erase WINESP slice", executable: "/usr/sbin/diskutil", arguments: ["eraseVolume", "free", "none", "disk0s4"], requiresRoot: true, destructive: true),
+            // Targeting macOS APFS physical store (disk0s2)
+            PlannedCommand(stage: .partition, description: "erase macOS APFS store", executable: "/usr/sbin/diskutil", arguments: ["eraseVolume", "free", "none", "disk0s2"], requiresRoot: true, destructive: true),
+            // Targeting by protected volume names
+            PlannedCommand(stage: .partition, description: "erase Macintosh HD", executable: "/usr/sbin/diskutil", arguments: ["eraseVolume", "free", "none", "Macintosh HD"], requiresRoot: true, destructive: true),
+            PlannedCommand(stage: .partition, description: "erase WIN11 by name", executable: "/usr/sbin/diskutil", arguments: ["eraseVolume", "free", "none", "WIN11"], requiresRoot: true, destructive: true),
+            PlannedCommand(stage: .partition, description: "erase WINESP by name", executable: "/usr/sbin/diskutil", arguments: ["eraseVolume", "free", "none", "WINESP"], requiresRoot: true, destructive: true),
+            // Whole disk erase or APFS deleteContainer
+            PlannedCommand(stage: .partition, description: "eraseDisk disk0", executable: "/usr/sbin/diskutil", arguments: ["eraseDisk", "APFS", "X", "disk0"], requiresRoot: true, destructive: true),
+            PlannedCommand(stage: .partition, description: "deleteContainer", executable: "/usr/sbin/diskutil", arguments: ["apfs", "deleteContainer", "disk3"], requiresRoot: true, destructive: true),
+            // Shrinking APFS instead of expanding with "0"
+            PlannedCommand(stage: .partition, description: "non-zero resize", executable: "/usr/sbin/diskutil", arguments: ["apfs", "resizeContainer", "disk0s2", "100G"], requiresRoot: true, destructive: true),
+            // Removing arbitrary file instead of LaunchAgent plist
+            PlannedCommand(stage: .verify, description: "rm arbitrary", executable: "/bin/rm", arguments: ["-f", "/Users/test/important.txt"], requiresRoot: false, destructive: true)
+        ]
+
+        for bad in badReclaimCommands {
+            #expect(
+                !SafetyPolicy.validateReclaimCommandSafety(bad, staging: detected),
+                "SafetyPolicy MUST reject dangerous reclaim command: \(bad.description) -> \(bad.renderedCommandLine)"
+            )
+        }
+
+        // Also reject if StagingPartitionInfo itself tries to spoof WIN11, WINESP, or APFS store
+        let spoofedWin11 = StagingPartitionInfo(deviceIdentifier: "disk0s5", physicalDisk: "disk0", volumeName: "WIN11", sizeBytes: 64 * gib, apfsPhysicalStore: "disk0s2")
+        let spoofedSameAsStore = StagingPartitionInfo(deviceIdentifier: "disk0s2", physicalDisk: "disk0", volumeName: "ASIWIN_TMP", sizeBytes: 4 * gib, apfsPhysicalStore: "disk0s2")
+        let eraseDisk0s5 = PlannedCommand(stage: .partition, description: "spoof", executable: "/usr/sbin/diskutil", arguments: ["eraseVolume", "free", "none", "disk0s5"], requiresRoot: true, destructive: true)
+        let eraseDisk0s2 = PlannedCommand(stage: .partition, description: "spoof2", executable: "/usr/sbin/diskutil", arguments: ["eraseVolume", "free", "none", "disk0s2"], requiresRoot: true, destructive: true)
+        #expect(!SafetyPolicy.validateReclaimCommandSafety(eraseDisk0s5, staging: spoofedWin11))
+        #expect(!SafetyPolicy.validateReclaimCommandSafety(eraseDisk0s2, staging: spoofedSameAsStore))
+
+        // Controller Dry-Run reclaim executes cleanly with 0 mutations
+        let controller = InstallerController(autoStartTelemetryBridge: false)
+        controller.detectedStagingPartition = detected
+        await controller.reclaimStagingPartition(dryRun: true)
+        #expect(!controller.isReclaimingStaging)
+        #expect(controller.reclaimStatusMessage?.contains("Dry-Run") == true)
+        #expect(FileManager.default.fileExists(atPath: plistURL.path))
+    }
+
+    // MARK: - 9. LaunchAgent Plist, Reclaim Script & Staging State Generation
+
+    @Test("LaunchAgent plist, reclaim_staging_partition.sh, and ASIWIN_INSTALL_STATE.json generation are valid")
+    func launchAgentPlistAndReclaimScriptGeneration() throws {
+        let tmp = FileManager.default.temporaryDirectory.appendingPathComponent("asiwin-agent-test-\(UUID().uuidString)")
+        let fakeHome = tmp.appendingPathComponent("Home", isDirectory: true)
+        let stageMeta = tmp.appendingPathComponent("StageMeta", isDirectory: true)
+        try FileManager.default.createDirectory(at: fakeHome, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tmp) }
+
+        let container = makeContainer(totalGiB: 500, freeGiB: 200)
+        let plan = try #require(SafetyPolicy.computeAutoPartitionPlan(container: container, requestedWinGiB: nil, autoSelect: true))
+        let hw = HardwareSnapshot(
+            modelIdentifier: "Mac14,2",
+            serialNumber: "AGENTTEST1",
+            cpuBrand: "Apple M2",
+            architecture: "arm64",
+            ramBytes: 16 * gib,
+            macOSVersion: "15.2",
+            macOSBuild: "24C101",
+            socProfile: HardwareInspector.mapSoCProfile(modelIdentifier: "Mac14,2", cpuBrand: "Apple M2"),
+            sipStatus: "enabled",
+            fileVaultEnabled: false,
+            onACPower: true,
+            batteryPercent: 100,
+            localSnapshotsCount: 0,
+            primaryContainer: container,
+            wimlibPath: nil,
+            qemuImgPath: nil
+        )
+        let opts = InstallOptions()
+
+        let artifacts = try StagingReclaimManager.installSupportArtifacts(
+            hardware: hw,
+            plan: plan,
+            options: opts,
+            homeDirectory: fakeHome,
+            stagingMetaDirectory: stageMeta
+        )
+
+        // 1. Validate LaunchAgent XML plist via PropertyListSerialization
+        let plistData = try Data(contentsOf: artifacts.launchAgentPlistURL)
+        let parsedPlist = try #require(
+            PropertyListSerialization.propertyList(from: plistData, options: [], format: nil) as? [String: Any]
+        )
+        #expect(parsedPlist["Label"] as? String == StagingReclaimManager.launchAgentLabel)
+        #expect(parsedPlist["RunAtLoad"] as? Bool == true)
+        let progArgs = try #require(parsedPlist["ProgramArguments"] as? [String])
+        #expect(progArgs == ["/bin/bash", artifacts.reclaimScriptURL.path, "--auto"])
+
+        // 2. Validate reclaim script content, permissions (0755), and bash syntax (`bash -n`)
+        let scriptAttrs = try FileManager.default.attributesOfItem(atPath: artifacts.reclaimScriptURL.path)
+        let perms = (scriptAttrs[.posixPermissions] as? NSNumber)?.intValue
+        #expect(perms == 0o755)
+
+        let scriptText = try String(contentsOf: artifacts.reclaimScriptURL, encoding: .utf8)
+        #expect(scriptText.contains("STAGING_VOL_NAME=\"ASIWIN_TMP\""))
+        #expect(scriptText.contains("APFS_STORE=\"disk0s2\""))
+        #expect(scriptText.contains("diskutil eraseVolume free none"))
+        #expect(scriptText.contains("diskutil apfs resizeContainer \"$APFS_STORE\" 0"))
+        #expect(scriptText.contains("ASIWIN_INSTALL_COMPLETE.json"))
+        #expect(scriptText.contains("EFI/ASIWIN/install_complete.flag"))
+        #expect(scriptText.contains("launchctl bootout"))
+
+        let syntaxCheck = HardwareInspector.runReadOnlyCommand("/bin/bash", arguments: ["-n", artifacts.reclaimScriptURL.path])
+        #expect(syntaxCheck.exitCode == 0, "Generated reclaim script failed bash -n: \(syntaxCheck.stderr)")
+
+        // 3. Validate ASIWIN_INSTALL_STATE.json & .asiwin_cleanup_pending & PowerShell first-boot script
+        let stateData = try Data(contentsOf: artifacts.stateJSONURL)
+        let decoder = JSONDecoder()
+        decoder.dateDecodingStrategy = .iso8601
+        let decodedState = try decoder.decode(StagingInstallState.self, from: stateData)
+        #expect(decodedState.socId == "t8112")
+        #expect(decodedState.apfsPhysicalStore == "disk0s2")
+        #expect(decodedState.stagingVolumeName == "ASIWIN_TMP")
+        #expect(decodedState.stagingSizeBytes == 8 * gib)
+        #expect(decodedState.cleanupPending)
+
+        #expect(FileManager.default.fileExists(atPath: artifacts.cleanupPendingURL.path))
+        let ps1Text = try String(contentsOf: artifacts.firstBootScriptURL, encoding: .utf8)
+        #expect(ps1Text.contains("ASIWIN_INSTALL_COMPLETE.json"))
+        #expect(ps1Text.contains("install_complete.flag"))
+    }
+
+    // MARK: - 10. Standalone Samsung SSD Bundle & Sibling App Discovery (No /Volumes/w11-dev)
+
+    @Test("Standalone sibling-folder & /Volumes/*/AsiWin-M2-Installer discovery works without /Volumes/w11-dev")
+    func standaloneSiblingAndMountedBundleDiscovery() throws {
+        let fm = FileManager.default
+        let tmp = fm.temporaryDirectory.appendingPathComponent("asiwin-standalone-\(UUID().uuidString)", isDirectory: true)
+        try fm.createDirectory(at: tmp, withIntermediateDirectories: true)
+        defer { try? fm.removeItem(at: tmp) }
+
+        let fakeVolumes = tmp.appendingPathComponent("Volumes", isDirectory: true)
+        let samsungBundle = fakeVolumes
+            .appendingPathComponent("Samsung SSD", isDirectory: true)
+            .appendingPathComponent("AsiWin-M2-Installer", isDirectory: true)
+        let appBundleURL = samsungBundle.appendingPathComponent("AsiWin Installer.app", isDirectory: true)
+        let imagesDir = samsungBundle.appendingPathComponent("images", isDirectory: true)
+        let driversDir = samsungBundle.appendingPathComponent("wdk-signed", isDirectory: true)
+        let fwDir = samsungBundle.appendingPathComponent("firmware-pack", isDirectory: true)
+        let toolsDir = samsungBundle.appendingPathComponent("tools", isDirectory: true)
+
+        for dir in [
+            appBundleURL,
+            imagesDir,
+            driversDir,
+            fwDir.appendingPathComponent("brcm", isDirectory: true),
+            fwDir.appendingPathComponent("AppleFirmware/isp", isDirectory: true),
+            fwDir.appendingPathComponent("j413-vendorfw", isDirectory: true),
+            toolsDir
+        ] {
+            try fm.createDirectory(at: dir, withIntermediateDirectories: true)
+        }
+
+        // 1. Create valid ASIBOOT0 t8112 boot.bin
+        let bootURL = imagesDir.appendingPathComponent("asiwin-t8112-boot.bin")
+        var bootBytes = Data(repeating: 0, count: 4096)
+        bootBytes.replaceSubrange(0..<8, with: Data("ASIBOOT0".utf8))
+        bootBytes[8] = 0x01
+        bootBytes[10] = 0xA0
+        bootBytes.replaceSubrange(20..<25, with: Data("t8112".utf8))
+        try bootBytes.write(to: bootURL)
+
+        // 2. Create synthetic win11-arm64-l4-installed.qcow2 & winram-l4-signed.img
+        let qcowURL = imagesDir.appendingPathComponent("win11-arm64-l4-installed.qcow2")
+        var qcowBytes = Data(repeating: 0, count: 4096)
+        qcowBytes.replaceSubrange(0..<8, with: Data([0x51, 0x46, 0x49, 0xFB, 0x00, 0x00, 0x00, 0x03]))
+        try qcowBytes.write(to: qcowURL)
+
+        let winramURL = imagesDir.appendingPathComponent("winram-l4-signed.img")
+        var winramBytes = Data(repeating: 0, count: 4096)
+        winramBytes[0x1FE] = 0x55
+        winramBytes[0x1FF] = 0xAA
+        winramBytes.replaceSubrange(0x200..<0x208, with: Data("EFI PART".utf8))
+        try winramBytes.write(to: winramURL)
+
+        // 3. Populate all 8 signed ARM64 WDK drivers (incl. standalone AppleBt) + Vulkan ICD + cert + manifest
+        let driverNames = AssetInventory.expectedSignedDriverBundles
+        for name in driverNames {
+            let sub = driversDir.appendingPathComponent(name, isDirectory: true)
+            try fm.createDirectory(at: sub, withIntermediateDirectories: true)
+            try Data("sys".utf8).write(to: sub.appendingPathComponent("\(name).sys"))
+            try Data("inf".utf8).write(to: sub.appendingPathComponent("\(name).inf"))
+            try Data("cat".utf8).write(to: sub.appendingPathComponent("\(name.lowercased()).cat"))
+        }
+        let vkDir = driversDir.appendingPathComponent("AppleAgxVk", isDirectory: true)
+        try fm.createDirectory(at: vkDir, withIntermediateDirectories: true)
+        try Data("vk".utf8).write(to: vkDir.appendingPathComponent("AppleAgxVkIcd.dll"))
+        try Data("cert".utf8).write(to: driversDir.appendingPathComponent("AsiWinTestCert.cer"))
+        try Data("{\"drivers\":8}".utf8).write(to: driversDir.appendingPathComponent("wdk_build_manifest.json"))
+
+        // 4. Populate firmware-pack/ (brcm + AppleFirmware/isp + j413-vendorfw/tpmtfw-j413.bin + manifest)
+        try Data("wifi".utf8).write(to: fwDir.appendingPathComponent("brcm/brcmfmac4387c2-pcie.bin"))
+        try Data("isp".utf8).write(to: fwDir.appendingPathComponent("AppleFirmware/isp/isp-setfile-j413.bin"))
+        try Data("tpmt".utf8).write(to: fwDir.appendingPathComponent("j413-vendorfw/tpmtfw-j413.bin"))
+        try Data("{\"ok\":true}".utf8).write(to: fwDir.appendingPathComponent("firmware_manifest.json"))
+
+        // 5. Populate tools/harden_windows_update.ps1
+        let bootGuardURL = toolsDir.appendingPathComponent("harden_windows_update.ps1")
+        try Data("# boot guard".utf8).write(to: bootGuardURL)
+
+        let m2Hardware = HardwareSnapshot(
+            modelIdentifier: "Mac14,2",
+            serialNumber: "STANDALONE1",
+            cpuBrand: "Apple M2",
+            architecture: "arm64",
+            ramBytes: 16 * gib,
+            macOSVersion: "15.2",
+            macOSBuild: "24C101",
+            socProfile: HardwareInspector.mapSoCProfile(modelIdentifier: "Mac14,2", cpuBrand: "Apple M2"),
+            sipStatus: "enabled",
+            fileVaultEnabled: false,
+            onACPower: true,
+            batteryPercent: 100,
+            localSnapshotsCount: 0,
+            primaryContainer: makeContainer(totalGiB: 500, freeGiB: 200),
+            wimlibPath: "/opt/homebrew/bin/wimlib-imagex",
+            qemuImgPath: "/opt/homebrew/bin/qemu-img"
+        )
+
+        // Scenario A: App launched directly from Samsung SSD sibling folder (empty volumesRoot, NO /Volumes/w11-dev)
+        let emptyVolumes = tmp.appendingPathComponent("EmptyVolumes", isDirectory: true)
+        try fm.createDirectory(at: emptyVolumes, withIntermediateDirectories: true)
+
+        let siblingAssets = ImageInspector.discoverAssets(
+            hardware: m2Hardware,
+            customRepoRoot: nil,
+            bundleURL: appBundleURL,
+            volumesRoot: emptyVolumes,
+            includeSystemFallbacks: false
+        )
+        #expect(siblingAssets.standaloneBundleRoot == samsungBundle.standardizedFileURL.path)
+        #expect(siblingAssets.bootBinPath == bootURL.standardizedFileURL.path)
+        #expect(siblingAssets.bootBinValid)
+        #expect(siblingAssets.signedDriversDir == driversDir.standardizedFileURL.path)
+        #expect(siblingAssets.signedDriverCount == 8)
+        #expect(siblingAssets.signedInfCount == 8)
+        #expect(siblingAssets.signedDriverNames == AssetInventory.expectedSignedDriverBundles)
+        #expect(siblingAssets.appleBtInfPresent)
+        #expect(siblingAssets.appleBtBundlePresent)
+        #expect(siblingAssets.hasCompleteDriverSet)
+        #expect(siblingAssets.missingExpectedDriverBundles.isEmpty)
+        #expect(siblingAssets.vulkanIcdPresent)
+        #expect(siblingAssets.testCertPath == driversDir.appendingPathComponent("AsiWinTestCert.cer").standardizedFileURL.path)
+        #expect(siblingAssets.driverManifestPath == driversDir.appendingPathComponent("wdk_build_manifest.json").standardizedFileURL.path)
+        #expect(siblingAssets.firmwarePackDir == fwDir.standardizedFileURL.path)
+        #expect(siblingAssets.firmwarePackValid)
+        #expect(siblingAssets.bootGuardScriptPath == bootGuardURL.standardizedFileURL.path)
+
+        let siblingImages = ImageInspector.discoverImages(
+            repoRoot: nil,
+            wimlibPath: nil,
+            bundleURL: appBundleURL,
+            volumesRoot: emptyVolumes,
+            includeSystemFallbacks: false,
+            minFileSizeBytes: 1024
+        )
+        #expect(siblingImages.count == 2)
+        #expect(siblingImages[0].fileName == "win11-arm64-l4-installed.qcow2")
+        #expect(siblingImages[0].path == qcowURL.standardizedFileURL.path)
+        #expect(siblingImages[0].isRecommended)
+        #expect(siblingImages[1].fileName == "winram-l4-signed.img")
+        #expect(siblingImages[1].isARM64Verified)
+
+        // Verify execution plan built from Samsung SSD paths (containing space "Samsung SSD") passes SafetyPolicy
+        let plan = try #require(SafetyPolicy.computeAutoPartitionPlan(container: makeContainer(totalGiB: 500, freeGiB: 200), requestedWinGiB: nil, autoSelect: true))
+        let cmds = SafetyPolicy.buildExecutionPlan(
+            hardware: m2Hardware,
+            image: siblingImages[0],
+            plan: plan,
+            assets: siblingAssets,
+            options: InstallOptions()
+        )
+        #expect(cmds.contains { $0.arguments.contains(fwDir.standardizedFileURL.path) })
+        #expect(cmds.contains { $0.arguments.contains(bootURL.standardizedFileURL.path) })
+        for cmd in cmds {
+            #expect(SafetyPolicy.validateCommandSafety(cmd), "Standalone command failed SafetyPolicy: \(cmd.renderedCommandLine)")
+        }
+
+        // Scenario B: App launched from /Applications/AsiWin Installer.app (no siblings), discovers /Volumes/Samsung SSD/AsiWin-M2-Installer
+        let fakeApps = tmp.appendingPathComponent("Applications", isDirectory: true)
+        let installedAppURL = fakeApps.appendingPathComponent("AsiWin Installer.app", isDirectory: true)
+        try fm.createDirectory(at: installedAppURL, withIntermediateDirectories: true)
+
+        let volumeAssets = ImageInspector.discoverAssets(
+            hardware: m2Hardware,
+            customRepoRoot: nil,
+            bundleURL: installedAppURL,
+            volumesRoot: fakeVolumes,
+            includeSystemFallbacks: false
+        )
+        #expect(volumeAssets.standaloneBundleRoot == samsungBundle.standardizedFileURL.path)
+        #expect(volumeAssets.bootBinPath == bootURL.standardizedFileURL.path)
+        #expect(volumeAssets.bootBinValid)
+        #expect(volumeAssets.signedDriverCount == 8)
+        #expect(volumeAssets.appleBtBundlePresent)
+        #expect(volumeAssets.hasCompleteDriverSet)
+        #expect(volumeAssets.firmwarePackValid)
+
+        let volumeImages = ImageInspector.discoverImages(
+            repoRoot: nil,
+            wimlibPath: nil,
+            bundleURL: installedAppURL,
+            volumesRoot: fakeVolumes,
+            includeSystemFallbacks: false,
+            minFileSizeBytes: 1024
+        )
+        #expect(volumeImages.first?.path == qcowURL.standardizedFileURL.path)
+
+        // Scenario C: Sibling bundle next to app ALWAYS takes priority over secondary fallback repo
+        let fallbackRepo = tmp.appendingPathComponent("FallbackRepo", isDirectory: true)
+        try fm.createDirectory(at: fallbackRepo.appendingPathComponent("images", isDirectory: true), withIntermediateDirectories: true)
+        try bootBytes.write(to: fallbackRepo.appendingPathComponent("images/asiwin-t8112-boot.bin"))
+        try qcowBytes.write(to: fallbackRepo.appendingPathComponent("images/win11-arm64-l4-installed.qcow2"))
+
+        let priorityAssets = ImageInspector.discoverAssets(
+            hardware: m2Hardware,
+            customRepoRoot: fallbackRepo.path,
+            bundleURL: appBundleURL,
+            volumesRoot: emptyVolumes,
+            includeSystemFallbacks: false
+        )
+        #expect(priorityAssets.bootBinPath == bootURL.standardizedFileURL.path)
+
+        let priorityImages = ImageInspector.discoverImages(
+            repoRoot: fallbackRepo.path,
+            wimlibPath: nil,
+            bundleURL: appBundleURL,
+            volumesRoot: emptyVolumes,
+            includeSystemFallbacks: false,
+            minFileSizeBytes: 1024
+        )
+        #expect(priorityImages.first?.path == qcowURL.standardizedFileURL.path)
+    }
+
+    // MARK: - 11. Built-In Zero-Homebrew QCOW2 Converter & Live Log Streaming Script
+
+    @Test("Embedded asiwin-qcow2-raw works inside app paths with spaces, passes Preflight without Homebrew, and generates chained partition + live-log script")
+    func embeddedQcow2ConverterAndLiveScriptValidation() throws {
+        let fm = FileManager.default
+        let tmp = fm.temporaryDirectory.appendingPathComponent("asiwin-embedded-qcow2-\(UUID().uuidString)", isDirectory: true)
+        try fm.createDirectory(at: tmp, withIntermediateDirectories: true)
+        defer { try? fm.removeItem(at: tmp) }
+
+        // Simulate app running directly from Samsung SSD path containing spaces
+        let appURL = tmp
+            .appendingPathComponent("Samsung SSD", isDirectory: true)
+            .appendingPathComponent("AsiWin-M2-Installer", isDirectory: true)
+            .appendingPathComponent("AsiWin Installer.app", isDirectory: true)
+        let helperURL = appURL.appendingPathComponent("Contents/Resources/helpers/asiwin-qcow2-raw")
+        try fm.createDirectory(at: helperURL.deletingLastPathComponent(), withIntermediateDirectories: true)
+        try Data("#!/bin/sh\necho ok\n".utf8).write(to: helperURL)
+        try fm.setAttributes([.posixPermissions: 0o755], ofItemAtPath: helperURL.path)
+
+        let discovered = HardwareInspector.locateQcow2Converter(
+            bundleURL: appURL,
+            volumesRoot: tmp,
+            includeSystemFallbacks: false
+        )
+        #expect(discovered == helperURL.standardizedFileURL.path)
+
+        let container = makeContainer(totalGiB: 500, freeGiB: 200)
+        let hwNoBrew = HardwareSnapshot(
+            modelIdentifier: "Mac14,2",
+            serialNumber: "NOBREW1",
+            cpuBrand: "Apple M2",
+            architecture: "arm64",
+            ramBytes: 16 * gib,
+            macOSVersion: "15.2",
+            macOSBuild: "24C101",
+            socProfile: HardwareInspector.mapSoCProfile(modelIdentifier: "Mac14,2", cpuBrand: "Apple M2"),
+            sipStatus: "enabled",
+            fileVaultEnabled: false,
+            onACPower: true,
+            batteryPercent: 100,
+            localSnapshotsCount: 0,
+            primaryContainer: container,
+            wimlibPath: nil,
+            qemuImgPath: discovered
+        )
+
+        // Synthetic QCOW2 with valid 50 GiB virtual size header
+        let qcowURL = tmp.appendingPathComponent("win11-arm64-l4-installed.qcow2")
+        var qcowHdr = Data(repeating: 0, count: 104)
+        qcowHdr.replaceSubrange(0..<8, with: Data([0x51, 0x46, 0x49, 0xFB, 0x00, 0x00, 0x00, 0x03]))
+        let virtualBytes: UInt64 = 50 * gib
+        for b in 0..<8 {
+            qcowHdr[24 + b] = UInt8((virtualBytes >> ((7 - b) * 8)) & 0xFF)
+        }
+        try qcowHdr.write(to: qcowURL)
+
+        let qcowImg = WindowsImageInfo(
+            path: qcowURL.path,
+            fileName: "win11-arm64-l4-installed.qcow2",
+            kind: .qcow2,
+            fileSizeBytes: 9 * gib,
+            isARM64Verified: true,
+            magicSummary: "QCOW2 v3"
+        )
+        let plan = try #require(SafetyPolicy.computeAutoPartitionPlan(container: container, requestedWinGiB: 64.0, autoSelect: false))
+        let assets = AssetInventory(
+            repoRoot: nil,
+            bootBinPath: "/tmp/asiwin-t8112-boot.bin",
+            bootBinValid: true,
+            bootBinSummary: "ASIBOOT0 OK",
+            signedDriversDir: "/tmp/wdk-signed",
+            signedDriverCount: 8,
+            signedDriverNames: AssetInventory.expectedSignedDriverBundles,
+            signedInfCount: 8,
+            appleBtInfPresent: true,
+            appleBtBundlePresent: true,
+            vulkanIcdPresent: true,
+            firmwarePackDir: "/tmp/firmware-pack",
+            firmwarePackValid: true,
+            firmwarePackSummary: "FW OK",
+            bootGuardScriptPath: "/tmp/harden_windows_update.ps1",
+            firmwareCollectorPath: nil
+        )
+        var liveOpts = InstallOptions()
+        liveOpts.mode = .live
+
+        // 1. Preflight MUST pass in LIVE mode with zero Homebrew (no qemu-img blocker)
+        let checks = SafetyPolicy.evaluatePreflight(
+            hardware: hwNoBrew,
+            image: qcowImg,
+            plan: plan,
+            assets: assets,
+            options: liveOpts
+        )
+        let toolCheck = try #require(checks.first { $0.id == "tools" })
+        #expect(toolCheck.severity == .pass)
+        #expect(toolCheck.title.contains("Встроенный конвертер"))
+        #expect(!toolCheck.detail.contains("brew install qemu"))
+        #expect(checks.allSatisfy { $0.severity != .blocker })
+
+        // 2. Plan with 40 GiB WIN11 MUST block for a 50 GiB QCOW2 virtual disk
+        let smallPlan = try #require(SafetyPolicy.computeAutoPartitionPlan(container: container, requestedWinGiB: 40.0, autoSelect: false))
+        let smallChecks = SafetyPolicy.evaluatePreflight(
+            hardware: hwNoBrew,
+            image: qcowImg,
+            plan: smallPlan,
+            assets: assets,
+            options: liveOpts
+        )
+        let spaceCheck = try #require(smallChecks.first { $0.id == "disk_space" })
+        #expect(spaceCheck.severity == .blocker)
+
+        // 3. Execution plan MUST chain ASIWIN_TMP -> WINESP (GPT EFI) -> WIN11 -> AsiWin (2.5 GiB APFS Stub),
+        //    quote executable with spaces, target /Volumes/WIN11 dynamically, and pass SafetyPolicy
+        let cmds = SafetyPolicy.buildExecutionPlan(
+            hardware: hwNoBrew,
+            image: qcowImg,
+            plan: plan,
+            assets: assets,
+            options: liveOpts
+        )
+        let partCmds = cmds.filter { $0.stage == .partition }
+        #expect(partCmds.count == 5)
+        #expect(partCmds[1].arguments == ["addPartition", "disk0s2", "ExFAT", "ASIWIN_TMP", "\(8 * gib)B"])
+        #expect(partCmds[2].arguments == ["addPartition", "/Volumes/ASIWIN_TMP", "%\(PartitionPlan.winEspGptTypeGuid)%", "%noformat%", "\(300 * mib)B"])
+        #expect(partCmds[3].arguments == ["addPartition", "/Volumes/WINESP", "ExFAT", "WIN11", "\(64 * gib)B"])
+        #expect(partCmds[4].arguments == ["addPartition", "/Volumes/WIN11", "APFS", "AsiWin", "0"])
+
+        let deployCmd = try #require(cmds.first { $0.stage == .deployImage })
+        #expect(deployCmd.executable == helperURL.standardizedFileURL.path)
+        #expect(deployCmd.arguments.last == "/Volumes/WIN11")
+        #expect(deployCmd.renderedCommandLine.hasPrefix("'\(helperURL.standardizedFileURL.path)' "))
+
+        // Stage 4 for QCOW2 must NOT attempt writes to unmounted/read-only /Volumes/WIN11
+        let driverCmds = cmds.filter { $0.stage == .injectDrivers }
+        #expect(driverCmds.allSatisfy { !$0.arguments.contains(where: { $0.hasPrefix("/Volumes/WIN11") }) })
+
+        for cmd in cmds {
+            #expect(SafetyPolicy.validateCommandSafety(cmd), "Command failed SafetyPolicy: \(cmd.renderedCommandLine)")
+        }
+
+        // Arbitrary executables with spaces MUST still be rejected!
+        let badSpacedExe = PlannedCommand(
+            stage: .verify,
+            description: "injected space exe",
+            executable: "/bin/rm -rf",
+            arguments: ["/tmp/x"],
+            destructive: true
+        )
+        #expect(!SafetyPolicy.validateCommandSafety(badSpacedExe))
+
+        // 4. Rendered live script MUST redirect stdin/stdout to live log file and pass `bash -n`
+        let script = InstallPipeline.renderPrivilegedScript(
+            plannedCommands: cmds,
+            options: liveOpts,
+            liveLogPath: "/tmp/asiwin-live-test.log"
+        )
+        #expect(script.contains("exec </dev/null"))
+        #expect(script.contains("exec >> '/tmp/asiwin-live-test.log' 2>&1"))
+        #expect(script.contains("/bin/launchctl bootout"))
+
+        let scriptFile = tmp.appendingPathComponent("check_live.sh")
+        try script.write(to: scriptFile, atomically: true, encoding: .utf8)
+        let bashSyntax = HardwareInspector.runReadOnlyCommand("/bin/bash", arguments: ["-n", scriptFile.path])
+        #expect(bashSyntax.exitCode == 0, "Live script failed bash -n: \(bashSyntax.stderr)")
+    }
+
+    // MARK: - 12. Previous Aborted Install Residue Detection, Auto-Cleanup & Cancel-Rollback Script
+
+    @Test("Leftover WINESP/WIN11/ASIWIN_TMP and unallocated free gap count toward available space, auto-clean in Stage 2, and generate valid cancel-rollback trap")
+    func leftoverResidueDetectionAutoCleanupAndCancelRollback() throws {
+        // Simulate MacBook Air M2 256 GiB after a previously cancelled install:
+        // Macintosh HD APFS was shrunk to 180 GiB (only 28 GiB free -> would wrongly fail < 61.3 GiB!),
+        // leaving behind WINESP (300 MiB) + WIN11 (55 GiB) + 10 GiB unallocated free gap = 65+ GiB reclaimable!
+        let apfsPlist: [String: Any] = [
+            "Containers": [
+                [
+                    "ContainerReference": "disk3",
+                    "CapacityCeiling": NSNumber(value: 180 * gib),
+                    "CapacityFree": NSNumber(value: 28 * gib),
+                    "DesignatedPhysicalStore": "disk0s2",
+                    "Volumes": [
+                        ["Name": "Macintosh HD", "Roles": ["System"]],
+                        ["Name": "Data", "Roles": ["Data"]]
+                    ]
+                ]
+            ]
+        ]
+        let diskListPlist: [String: Any] = [
+            "AllDisksAndPartitions": [
+                [
+                    "DeviceIdentifier": "disk0",
+                    "Size": NSNumber(value: 251 * gib),
+                    "Partitions": [
+                        ["DeviceIdentifier": "disk0s1", "VolumeName": "iSCPreboot", "Content": "Apple_APFS_ISC", "Size": NSNumber(value: 524 * mib)],
+                        ["DeviceIdentifier": "disk0s2", "VolumeName": "Macintosh HD", "Content": "Apple_APFS", "Size": NSNumber(value: 180 * gib)],
+                        ["DeviceIdentifier": "disk0s4", "VolumeName": "WINESP", "Content": "Microsoft Basic Data", "Size": NSNumber(value: 300 * mib)],
+                        ["DeviceIdentifier": "disk0s5", "VolumeName": "WIN11", "Content": "Microsoft Basic Data", "Size": NSNumber(value: 55 * gib)],
+                        ["DeviceIdentifier": "disk0s3", "VolumeName": "Recovery", "Content": "Apple_APFS_Recovery", "Size": NSNumber(value: 5 * gib)]
+                    ]
+                ]
+            ]
+        ]
+
+        let apfsData = try PropertyListSerialization.data(fromPropertyList: apfsPlist, format: .xml, options: 0)
+        let listData = try PropertyListSerialization.data(fromPropertyList: diskListPlist, format: .xml, options: 0)
+
+        let containers = HardwareInspector.parseAllEligibleAPFSContainers(apfsPlistData: apfsData, diskListPlistData: listData)
+        #expect(containers.count == 1)
+        let m2Disk = try #require(containers.first)
+        let residue = try #require(m2Disk.residue)
+        #expect(residue.hasResidue)
+        #expect(residue.slices.count == 2)
+        #expect(residue.slices.map(\.deviceIdentifier) == ["disk0s4", "disk0s5"])
+        #expect(residue.unallocatedFreeBytes >= 9 * gib)
+        #expect(m2Disk.effectiveFreeBytesAfterCleanup >= 90 * gib)
+
+        // MUST NOT falsely report "insufficient space"! Computes clean 55-64 GiB plan from effective space
+        let plan = try #require(SafetyPolicy.computeAutoPartitionPlan(container: m2Disk, requestedWinGiB: nil, autoSelect: true))
+        #expect(plan.win11Bytes >= 55 * gib)
+        #expect(plan.macOSRemainingFreeBytes >= PartitionPlan.minMacOSFreeReserveBytes)
+
+        // Cleanup plan must pass SafetyPolicy AND strictly refuse protected slices (disk0s1..3, Macintosh HD)
+        let cleanupCmds = SafetyPolicy.buildLeftoverCleanupPlan(residue: residue)
+        #expect(cleanupCmds.contains { $0.arguments == ["eraseVolume", "free", "none", "disk0s4"] })
+        #expect(cleanupCmds.contains { $0.arguments == ["eraseVolume", "free", "none", "disk0s5"] })
+        #expect(cleanupCmds.contains { $0.arguments == ["apfs", "resizeContainer", "disk0s2", "0"] })
+        for cmd in cleanupCmds {
+            #expect(SafetyPolicy.validateLeftoverCleanupCommandSafety(cmd, residue: residue))
+        }
+        let forbiddenEraseS2 = PlannedCommand(stage: .partition, description: "bad s2", executable: "/usr/sbin/diskutil", arguments: ["eraseVolume", "free", "none", "disk0s2"], requiresRoot: true, destructive: true)
+        let forbiddenEraseS3 = PlannedCommand(stage: .partition, description: "bad s3", executable: "/usr/sbin/diskutil", arguments: ["eraseVolume", "free", "none", "disk0s3"], requiresRoot: true, destructive: true)
+        #expect(!SafetyPolicy.validateCommandSafety(forbiddenEraseS2))
+        #expect(!SafetyPolicy.validateCommandSafety(forbiddenEraseS3))
+        #expect(!SafetyPolicy.validateLeftoverCleanupCommandSafety(forbiddenEraseS2, residue: residue))
+
+        // Stage 2 of execution plan MUST automatically prepend leftover cleanup + APFS expand("0") BEFORE shrinking!
+        let hw = HardwareSnapshot(
+            modelIdentifier: "Mac14,2",
+            serialNumber: "RESIDUE1",
+            cpuBrand: "Apple M2",
+            architecture: "arm64",
+            ramBytes: 16 * gib,
+            macOSVersion: "15.2",
+            macOSBuild: "24C101",
+            socProfile: HardwareInspector.mapSoCProfile(modelIdentifier: "Mac14,2", cpuBrand: "Apple M2"),
+            sipStatus: "enabled",
+            fileVaultEnabled: false,
+            onACPower: true,
+            batteryPercent: 100,
+            localSnapshotsCount: 0,
+            primaryContainer: m2Disk,
+            wimlibPath: nil,
+            qemuImgPath: "/Applications/AsiWin Installer.app/Contents/Resources/helpers/asiwin-qcow2-raw"
+        )
+        let img = WindowsImageInfo(path: "/tmp/win11-arm64-l4-installed.qcow2", fileName: "win11-arm64-l4-installed.qcow2", kind: .qcow2, fileSizeBytes: 9 * gib, isARM64Verified: true, magicSummary: "QCOW2")
+        let cmds = SafetyPolicy.buildExecutionPlan(hardware: hw, image: img, plan: plan, assets: nil, options: InstallOptions(), targetContainer: m2Disk)
+        let partCmds = cmds.filter { $0.stage == .partition }
+        #expect(partCmds.count == 8) // 2 leftover erases + expand(0) + resize + ASIWIN_TMP + WINESP + WIN11 + AsiWin Stub
+        #expect(partCmds[0].arguments == ["eraseVolume", "free", "none", "disk0s4"])
+        #expect(partCmds[1].arguments == ["eraseVolume", "free", "none", "disk0s5"])
+        #expect(partCmds[2].arguments == ["apfs", "resizeContainer", "disk0s2", "0"])
+        for cmd in cmds {
+            #expect(SafetyPolicy.validateCommandSafety(cmd), "Auto-cleanup command failed SafetyPolicy: \(cmd.renderedCommandLine)")
+        }
+
+        // Render full auto-rollback live script and verify `bash -n`
+        let rollbackScript = InstallPipeline.renderPrivilegedScript(
+            plannedCommands: cmds,
+            options: InstallOptions(),
+            liveLogPath: "/tmp/asiwin-live-rb.log",
+            cancelFilePath: "/tmp/asiwin-live-rb.cancel",
+            physicalDisk: "disk0",
+            apfsPhysicalStore: "disk0s2",
+            launchAgentPlistPath: "/tmp/com.asiwin.postinstall-reclaim.plist",
+            reclaimScriptPath: "/tmp/reclaim_staging_partition.sh"
+        )
+        #expect(rollbackScript.contains("asiwin_rollback_on_abort"))
+        #expect(rollbackScript.contains("@@ROLLBACK_START@@"))
+        #expect(rollbackScript.contains("@@ROLLBACK_DONE@@"))
+        #expect(rollbackScript.contains("run_asiwin_cmd 0 /usr/sbin/diskutil"))
+        #expect(rollbackScript.contains("run_asiwin_cmd 1 '/Applications/AsiWin Installer.app/Contents/Resources/helpers/asiwin-qcow2-raw'"))
+
+        let fm = FileManager.default
+        let tmp = fm.temporaryDirectory.appendingPathComponent("asiwin-rb-syntax-\(UUID().uuidString)")
+        try rollbackScript.write(to: tmp, atomically: true, encoding: .utf8)
+        defer { try? fm.removeItem(at: tmp) }
+        let syntax = HardwareInspector.runReadOnlyCommand("/bin/bash", arguments: ["-n", tmp.path])
+        #expect(syntax.exitCode == 0, "Auto-rollback live script failed bash -n: \(syntax.stderr)")
+        #expect(!rollbackScript.contains("/usr/bin/python3"), "Rollback script must NOT invoke /usr/bin/python3 (absent without Xcode CLT)")
+        #expect(rollbackScript.contains("asiwin_expand_apfs_if_possible"))
+    }
+
+    // MARK: - 13. Non-Adjacent Gap Rejection, APFS MinimumSizeNoGuard Enforcement & Zero-Python Reclaim
+
+    @Test("Non-adjacent 8.6 GiB gap is ignored via APFS limits, APFS snapshot shrink limit blocks upfront, and reclaim script has zero python3")
+    func nonAdjacentGapAndAPFSMinShrinkLimitsAndZeroPython() throws {
+        // 1. Non-adjacent 8.6 GiB gap behind Recovery: wholeSize - sum(parts) == 8.6 GiB,
+        //    BUT `diskutil apfs resizeContainer disk0s2 limits -plist` reports MaximumSize == CurrentSize!
+        let apfsPlist: [String: Any] = [
+            "Containers": [
+                [
+                    "ContainerReference": "disk3",
+                    "CapacityCeiling": NSNumber(value: 228 * gib),
+                    "CapacityFree": NSNumber(value: 95 * gib),
+                    "DesignatedPhysicalStore": "disk0s2",
+                    "Volumes": [
+                        ["Name": "Macintosh HD", "Roles": ["System"]],
+                        ["Name": "Data", "Roles": ["Data"]]
+                    ]
+                ]
+            ]
+        ]
+        let diskListPlist: [String: Any] = [
+            "AllDisksAndPartitions": [
+                [
+                    "DeviceIdentifier": "disk0",
+                    "Size": NSNumber(value: 242 * gib), // ~8.6 GiB non-adjacent gap behind Recovery!
+                    "Partitions": [
+                        ["DeviceIdentifier": "disk0s1", "VolumeName": "iSCPreboot", "Content": "Apple_APFS_ISC", "Size": NSNumber(value: 524 * mib)],
+                        ["DeviceIdentifier": "disk0s2", "VolumeName": "Macintosh HD", "Content": "Apple_APFS", "Size": NSNumber(value: 228 * gib)],
+                        ["DeviceIdentifier": "disk0s3", "VolumeName": "Recovery", "Content": "Apple_APFS_Recovery", "Size": NSNumber(value: 5 * gib)]
+                    ]
+                ]
+            ]
+        ]
+        let limitsMaxEqualsCurrent = HardwareInspector.APFSResizeLimits(
+            currentSize: 228 * gib,
+            minimumSizeNoGuard: 140 * gib,
+            minimumSizePreferred: 150 * gib,
+            maximumSize: 228 * gib // 0 bytes adjacent!
+        )
+        let containers = HardwareInspector.parseAllEligibleAPFSContainers(
+            apfsPlistData: try PropertyListSerialization.data(fromPropertyList: apfsPlist, format: .xml, options: 0),
+            diskListPlistData: try PropertyListSerialization.data(fromPropertyList: diskListPlist, format: .xml, options: 0),
+            resizeLimitsByStore: ["disk0s2": limitsMaxEqualsCurrent]
+        )
+        let m2 = try #require(containers.first)
+        #expect(m2.residue == nil, "Non-adjacent 8.6 GiB gap MUST NOT be reported as reclaimable residue")
+        #expect(m2.reclaimableResidueBytes == 0)
+        #expect(m2.apfsMinShrinkBytes == 140 * gib)
+
+        // Plan must compute strictly against real 228 GiB APFS (never inflated by non-adjacent 8.6 GiB!)
+        let goodPlan = try #require(SafetyPolicy.computeAutoPartitionPlan(container: m2, requestedWinGiB: nil, autoSelect: true))
+        #expect(goodPlan.currentContainerBytes == 228 * gib)
+        #expect(goodPlan.targetMacOSContainerBytes >= 140 * gib + gib)
+
+        // 2. APFS snapshot pinning: 95 GiB logically free, but MinimumSizeNoGuard == 215 GiB (only ~12 GiB shrinkable!)
+        let pinnedLimits = HardwareInspector.APFSResizeLimits(
+            currentSize: 228 * gib,
+            minimumSizeNoGuard: 215 * gib,
+            minimumSizePreferred: 220 * gib,
+            maximumSize: 228 * gib
+        )
+        let pinnedContainers = HardwareInspector.parseAllEligibleAPFSContainers(
+            apfsPlistData: try PropertyListSerialization.data(fromPropertyList: apfsPlist, format: .xml, options: 0),
+            diskListPlistData: try PropertyListSerialization.data(fromPropertyList: diskListPlist, format: .xml, options: 0),
+            resizeLimitsByStore: ["disk0s2": pinnedLimits]
+        )
+        let pinnedM2 = try #require(pinnedContainers.first)
+        #expect(SafetyPolicy.maxSafeWindowsGiB(for: pinnedM2) < 32.0)
+        #expect(SafetyPolicy.computeAutoPartitionPlan(container: pinnedM2, requestedWinGiB: nil, autoSelect: true) == nil)
+
+        let pinnedChecks = SafetyPolicy.evaluatePreflight(
+            hardware: nil,
+            image: nil,
+            plan: nil,
+            assets: nil,
+            options: InstallOptions(),
+            targetContainer: pinnedM2
+        )
+        let spaceCheck = try #require(pinnedChecks.first { $0.id == "disk_space" })
+        #expect(spaceCheck.severity == .blocker)
+        #expect(spaceCheck.title.contains("APFS ограничивает сжатие"))
+        #expect(spaceCheck.detail.contains("tmutil thinlocalsnapshots"))
+
+        // 3. Post-install reclaim script must have ZERO python3 dependency and valid bash syntax
+        let reclaimScript = StagingReclaimManager.renderReclaimScript(
+            apfsPhysicalStore: "disk0s2",
+            launchAgentPlistPath: "/tmp/test.plist",
+            logPath: "/tmp/test.log"
+        )
+        #expect(!reclaimScript.contains("/usr/bin/python3"), "reclaim_staging_partition.sh must NOT invoke /usr/bin/python3")
+        let fm = FileManager.default
+        let tmp = fm.temporaryDirectory.appendingPathComponent("asiwin-reclaim-nopy-\(UUID().uuidString).sh")
+        try reclaimScript.write(to: tmp, atomically: true, encoding: .utf8)
+        defer { try? fm.removeItem(at: tmp) }
+        let bashCheck = HardwareInspector.runReadOnlyCommand("/bin/bash", arguments: ["-n", tmp.path])
+        #expect(bashCheck.exitCode == 0, "Zero-python reclaim script failed bash -n: \(bashCheck.stderr)")
+    }
+
+    // MARK: - 14. USB-C Companion Setup Validator, Link-Local Filter & Zero-Python Root Worker
+
+    @Test("UsbSetupValidator blocks protected slices/arbitrary ops, enforces link-local USB-C filter, and root worker passes bash -n without python3")
+    func usbSetupCompanionValidationAndWorkerSyntax() throws {
+        // Link-local USB-C & loopback allowed; Wi-Fi/LAN/public IPs rejected!
+        #expect(UsbSetupValidator.isLinkLocalOrLoopbackHost("127.0.0.1"))
+        #expect(UsbSetupValidator.isLinkLocalOrLoopbackHost("::1"))
+        #expect(UsbSetupValidator.isLinkLocalOrLoopbackHost("169.254.42.17"))
+        #expect(UsbSetupValidator.isLinkLocalOrLoopbackHost("fe80::1a2b:3c4d%bridge0"))
+        #expect(!UsbSetupValidator.isLinkLocalOrLoopbackHost("192.168.1.50"))
+        #expect(!UsbSetupValidator.isLinkLocalOrLoopbackHost("10.0.0.5"))
+        #expect(!UsbSetupValidator.isLinkLocalOrLoopbackHost("8.8.8.8"))
+
+        // Reject arbitrary/unknown ops and protected internal slices disk0s1..3
+        let badOp = UsbSetupOpRequest(op: "shell", store: nil, slice: nil, physicalDisk: nil, targetBytes: nil, afterTarget: nil, fs: nil, label: nil, sizeArg: nil, srcPath: nil, bundleRoot: nil, bootBinPath: nil, thinBytes: nil, confirm: nil)
+        #expect(UsbSetupValidator.validate(badOp) != nil)
+
+        for protectedSlice in ["disk0s1", "disk0s2", "disk0s3"] {
+            let badErase = UsbSetupOpRequest(op: "erase_slice", store: nil, slice: protectedSlice, physicalDisk: nil, targetBytes: nil, afterTarget: nil, fs: nil, label: nil, sizeArg: nil, srcPath: nil, bundleRoot: nil, bootBinPath: nil, thinBytes: nil, confirm: nil)
+            #expect(UsbSetupValidator.validate(badErase) != nil)
+        }
+
+        let goodErase = UsbSetupOpRequest(op: "erase_slice", store: nil, slice: "disk0s5", physicalDisk: nil, targetBytes: nil, afterTarget: nil, fs: nil, label: nil, sizeArg: nil, srcPath: nil, bundleRoot: nil, bootBinPath: nil, thinBytes: nil, confirm: nil)
+        #expect(UsbSetupValidator.validate(goodErase) == nil)
+
+        let goodThin = UsbSetupOpRequest(op: "thin_snapshots", store: nil, slice: nil, physicalDisk: nil, targetBytes: nil, afterTarget: nil, fs: nil, label: nil, sizeArg: nil, srcPath: nil, bundleRoot: nil, bootBinPath: nil, thinBytes: 50_000_000_000, confirm: nil)
+        #expect(UsbSetupValidator.validate(goodThin) == nil)
+
+        // Root worker script must have ZERO python3, include exec branch, and pass bash -n
+        let worker = UsbSetupController.renderRootWorkerScript(
+            sessionDir: "/tmp/asiwin-usb-test",
+            qcow2HelperPath: "/Applications/AsiWin USB Setup.app/Contents/Resources/helpers/asiwin-qcow2-raw",
+            targetUid: getuid()
+        )
+        #expect(!worker.contains("python3"))
+        #expect(worker.contains("asiwin_expand_apfs_if_possible"))
+        #expect(worker.contains("asiwin_safe_erase_slice"))
+        #expect(worker.contains("exec_cmd.sh"))
+        #expect(worker.contains("ASIWIN_QCOW2_HELPER"))
+        let fm = FileManager.default
+        let tmp = fm.temporaryDirectory.appendingPathComponent("asiwin-usb-worker-\(UUID().uuidString).sh")
+        try worker.write(to: tmp, atomically: true, encoding: .utf8)
+        defer { try? fm.removeItem(at: tmp) }
+        let syn = HardwareInspector.runReadOnlyCommand("/bin/bash", arguments: ["-n", tmp.path])
+        #expect(syn.exitCode == 0, "USB worker script failed bash -n: \(syn.stderr)")
+
+        // Private LAN classification for opt-in Wi-Fi fallback
+        #expect(UsbSetupValidator.isPrivateLANHost("192.168.1.42"))
+        #expect(UsbSetupValidator.isPrivateLANHost("10.0.1.9"))
+        #expect(UsbSetupValidator.isPrivateLANHost("172.16.5.4"))
+        #expect(!UsbSetupValidator.isPrivateLANHost("172.32.0.1"))
+        #expect(!UsbSetupValidator.isPrivateLANHost("8.8.8.8"))
+    }
+
+    @Test("UsbSetupController executes arbitrary commands, streams job output, cancels running jobs, and transfers files via /upload and /download")
+    @MainActor
+    func usbSetupRemoteExecAndFileTransfer() async throws {
+        let controller = UsbSetupController(port: 0)
+        controller.start()
+        defer { controller.shutdown() }
+
+        // Wait for ephemeral port to bind
+        for _ in 0..<100 where !controller.serverRunning || controller.boundPort == 0 {
+            try await Task.sleep(nanoseconds: 20_000_000)
+        }
+        #expect(controller.serverRunning)
+        #expect(controller.boundPort > 0)
+
+        let base = "http://127.0.0.1:\(controller.boundPort)"
+        let session = URLSession(configuration: .ephemeral)
+        defer { session.invalidateAndCancel() }
+        let decoder = JSONDecoder()
+        decoder.dateDecodingStrategy = .iso8601
+
+        // 1. GET /health
+        let (hData, hResp) = try await session.data(from: URL(string: "\(base)/health")!)
+        #expect((hResp as? HTTPURLResponse)?.statusCode == 200)
+        let health = try decoder.decode(UsbSetupHealthResponse.self, from: hData)
+        #expect(health.execEnabled)
+        #expect(!health.requiresCode)
+        #expect(health.token == controller.sessionToken)
+
+        // 2. POST /exec (pipe + env + exit code 0)
+        var execReq = URLRequest(url: URL(string: "\(base)/exec")!)
+        execReq.httpMethod = "POST"
+        execReq.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        execReq.setValue(health.token, forHTTPHeaderField: "X-AsiWin-Token")
+        execReq.httpBody = try JSONEncoder().encode(UsbSetupExecRequest(command: "echo 'hello-m2' | tr 'a-z' 'A-Z' && uname -m", asRoot: false))
+        let (eData, eResp) = try await session.data(for: execReq)
+        #expect((eResp as? HTTPURLResponse)?.statusCode == 200)
+        let started = try decoder.decode(UsbSetupExecStartResponse.self, from: eData)
+        let jobId = try #require(started.jobId)
+
+        var snap: UsbSetupJobSnapshot?
+        for _ in 0..<100 {
+            var jReq = URLRequest(url: URL(string: "\(base)/job?id=\(jobId)&offset=0")!)
+            jReq.setValue(health.token, forHTTPHeaderField: "X-AsiWin-Token")
+            let (jData, _) = try await session.data(for: jReq)
+            let s = try decoder.decode(UsbSetupJobSnapshot.self, from: jData)
+            snap = s
+            if !s.running { break }
+            try await Task.sleep(nanoseconds: 50_000_000)
+        }
+        let doneSnap = try #require(snap)
+        #expect(!doneSnap.running)
+        #expect(doneSnap.exitCode == 0)
+        #expect(doneSnap.output.contains("HELLO-M2"))
+
+        // 3. POST /exec long sleep + POST /cancel?id=N
+        var sleepReq = URLRequest(url: URL(string: "\(base)/exec")!)
+        sleepReq.httpMethod = "POST"
+        sleepReq.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        sleepReq.setValue(health.token, forHTTPHeaderField: "X-AsiWin-Token")
+        sleepReq.httpBody = try JSONEncoder().encode(UsbSetupExecRequest(command: "sleep 30", asRoot: false))
+        let (sData, _) = try await session.data(for: sleepReq)
+        let sleepJobId = try #require(try decoder.decode(UsbSetupExecStartResponse.self, from: sData).jobId)
+
+        try await Task.sleep(nanoseconds: 150_000_000)
+        var cancelReq = URLRequest(url: URL(string: "\(base)/cancel?id=\(sleepJobId)")!)
+        cancelReq.httpMethod = "POST"
+        cancelReq.setValue(health.token, forHTTPHeaderField: "X-AsiWin-Token")
+        let (_, cancelResp) = try await session.data(for: cancelReq)
+        #expect((cancelResp as? HTTPURLResponse)?.statusCode == 200)
+
+        var cancelledSnap: UsbSetupJobSnapshot?
+        for _ in 0..<80 {
+            var jReq = URLRequest(url: URL(string: "\(base)/job?id=\(sleepJobId)&offset=0")!)
+            jReq.setValue(health.token, forHTTPHeaderField: "X-AsiWin-Token")
+            let (jData, _) = try await session.data(for: jReq)
+            let s = try decoder.decode(UsbSetupJobSnapshot.self, from: jData)
+            cancelledSnap = s
+            if !s.running { break }
+            try await Task.sleep(nanoseconds: 50_000_000)
+        }
+        #expect(cancelledSnap?.running == false)
+        #expect(cancelledSnap?.cancelled == true)
+
+        // 4. POST /upload?path=... + GET /download?path=... round-trip
+        let tmpFile = FileManager.default.temporaryDirectory.appendingPathComponent("asiwin-usb-xfer-\(UUID().uuidString).bin")
+        defer { try? FileManager.default.removeItem(at: tmpFile) }
+        let payload = Data((0..<4096).map { UInt8($0 & 0xFF) })
+        let encPath = tmpFile.path.addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed)!
+
+        var upReq = URLRequest(url: URL(string: "\(base)/upload?path=\(encPath)")!)
+        upReq.httpMethod = "POST"
+        upReq.setValue(health.token, forHTTPHeaderField: "X-AsiWin-Token")
+        upReq.httpBody = payload
+        let (upData, upResp) = try await session.data(for: upReq)
+        #expect((upResp as? HTTPURLResponse)?.statusCode == 200)
+        let upDecoded = try decoder.decode(UsbSetupUploadResponse.self, from: upData)
+        #expect(upDecoded.ok)
+        #expect(upDecoded.bytes == payload.count)
+
+        var dlReq = URLRequest(url: URL(string: "\(base)/download?path=\(encPath)")!)
+        dlReq.setValue(health.token, forHTTPHeaderField: "X-AsiWin-Token")
+        let (dlData, dlResp) = try await session.data(for: dlReq)
+        #expect((dlResp as? HTTPURLResponse)?.statusCode == 200)
+        #expect(dlData == payload)
+        #expect((dlResp as? HTTPURLResponse)?.value(forHTTPHeaderField: "X-AsiWin-SHA256") == upDecoded.sha256)
+    }
+
+    // MARK: - 15. Mac14,2 (J413 13") & Mac14,15 (J415 15") Hardware Detection & Dynamic 8/16/24 GB RAM Budgets
+
+    @Test("Mac14,2 (J413 13\") and Mac14,15 (J415 15\") board profiles & dynamic 8/16/24 GB guest RAM budgets")
+    func m2Air13And15HardwareDetectionAndDynamicRamBudgets() {
+        // 13-inch MacBook Air M2 (Mac14,2 / J413): 2560x1664, 4 speakers, tpmtfw-j413.bin, hokkaido
+        let soc13 = HardwareInspector.mapSoCProfile(modelIdentifier: "Mac14,2", cpuBrand: "Apple M2")
+        let board13 = HardwareInspector.resolveBoardProfile(modelIdentifier: "Mac14,2")
+        #expect(soc13.socId == "t8112")
+        #expect(soc13.supported)
+        #expect(soc13.bootBinName == "asiwin-t8112-boot.bin")
+        #expect(board13.boardId == "j413")
+        #expect(board13.screenWidth == 2560)
+        #expect(board13.screenHeight == 1664)
+        #expect(board13.speakerCount == 4)
+        #expect(board13.tpmtFirmwareName == "tpmtfw-j413.bin")
+        #expect(board13.defaultWlanBoardCodename == "hokkaido")
+
+        // 15-inch MacBook Air M2 (Mac14,15 / J415): 2880x1864, 6 speakers, tpmtfw-j415.bin, snake
+        let soc15 = HardwareInspector.mapSoCProfile(modelIdentifier: "Mac14,15", cpuBrand: "Apple M2")
+        let board15 = HardwareInspector.resolveBoardProfile(modelIdentifier: "Mac14,15")
+        #expect(soc15.socId == "t8112")
+        #expect(soc15.supported)
+        #expect(soc15.bootBinName == "asiwin-t8112-boot.bin")
+        #expect(board15.boardId == "j415")
+        #expect(board15.screenWidth == 2880)
+        #expect(board15.screenHeight == 1864)
+        #expect(board15.speakerCount == 6)
+        #expect(board15.tpmtFirmwareName == "tpmtfw-j415.bin")
+        #expect(board15.defaultWlanBoardCodename == "snake")
+
+        // Dynamic guest RAM budgets across 8 / 16 / 24 GB (NEVER hardcoded 8 GiB, strictly 32 MiB aligned!)
+        let ram8_13 = HardwareInspector.computeGuestRAMBudget(hostRAMBytes: 8 * gib, boardProfile: board13, isStandalone: true)
+        let ram16_13 = HardwareInspector.computeGuestRAMBudget(hostRAMBytes: 16 * gib, boardProfile: board13, isStandalone: true)
+        let ram24_13 = HardwareInspector.computeGuestRAMBudget(hostRAMBytes: 24 * gib, boardProfile: board13, isStandalone: true)
+
+        #expect(ram8_13.hostRAMGiB == 8)
+        #expect(ram8_13.guestRAMMiB == 7_488)   // 7.3125 GiB (leaves 128 MiB bottom + 576 MiB top)
+        #expect(ram8_13.guestRAMBytes % (32 * mib) == 0)
+        #expect(ram8_13.guestBaseAddress == 0x8_0800_0000)
+
+        #expect(ram16_13.hostRAMGiB == 16)
+        #expect(ram16_13.guestRAMMiB == 15_680) // 15.3125 GiB (exact 0x808000000..0xBDC000000)
+        #expect(ram16_13.guestCeilingAddress == 0xB_DC00_0000)
+        #expect(ram16_13.guestRAMGiB > 15.0 && ram16_13.guestRAMGiB < 15.5)
+
+        #expect(ram24_13.hostRAMGiB == 24)
+        #expect(ram24_13.guestRAMMiB == 23_872) // 23.3125 GiB
+        #expect(ram24_13.guestRAMGiB > 23.0)
+
+        // 15" J415 leaves +32 MiB extra top FB/VRAM carveout for 2880x1864 panel
+        let ram16_15 = HardwareInspector.computeGuestRAMBudget(hostRAMBytes: 16 * gib, boardProfile: board15, isStandalone: true)
+        let ram24_15 = HardwareInspector.computeGuestRAMBudget(hostRAMBytes: 24 * gib, boardProfile: board15, isStandalone: true)
+        #expect(ram16_15.guestRAMMiB == 15_648)
+        #expect(ram24_15.guestRAMMiB == 23_840)
+        #expect(ram16_15.reservedTopMiB == 608)
+        #expect(ram16_15.guestRAMBytes % (32 * mib) == 0)
+
+        // Tethered mode uses 0x810000000 base (15,552 MiB = 15.1875 GiB on 16 GiB J413)
+        let ram16Tethered = HardwareInspector.computeGuestRAMBudget(hostRAMBytes: 16 * gib, boardProfile: board13, isStandalone: false)
+        #expect(ram16Tethered.guestBaseAddress == 0x8_1000_0000)
+        #expect(ram16Tethered.guestRAMMiB == 15_552)
+    }
+
+    // MARK: - 16. Two-Stage Native GPT Layout, Zero FAT32 WIM Copy & AsiWin APFS Stub OS (kmutil -v /Volumes/AsiWin)
+
+    @Test("Two-stage GPT planner places ASIWIN_TMP after Macintosh HD, creates AsiWin 2.5 GiB APFS Stub, eliminates FAT32 WIM copy, and targets /Volumes/AsiWin for kmutil")
+    func twoStageNativeGptLayoutAndAsiWinStubOS() throws {
+        let fm = FileManager.default
+        let tmp = fm.temporaryDirectory.appendingPathComponent("asiwin-stubos-\(UUID().uuidString)", isDirectory: true)
+        try fm.createDirectory(at: tmp, withIntermediateDirectories: true)
+        defer { try? fm.removeItem(at: tmp) }
+
+        let container = makeContainer(totalGiB: 512, freeGiB: 250)
+        let hw15 = HardwareSnapshot(
+            modelIdentifier: "Mac14,15",
+            serialNumber: "J415TEST1",
+            cpuBrand: "Apple M2",
+            architecture: "arm64",
+            ramBytes: 24 * gib,
+            macOSVersion: "15.3",
+            macOSBuild: "24D60",
+            socProfile: HardwareInspector.mapSoCProfile(modelIdentifier: "Mac14,15", cpuBrand: "Apple M2"),
+            sipStatus: "enabled",
+            fileVaultEnabled: false,
+            onACPower: true,
+            batteryPercent: 100,
+            localSnapshotsCount: 0,
+            primaryContainer: container,
+            wimlibPath: nil, // MUST pass Preflight WITHOUT Homebrew wimlib!
+            qemuImgPath: nil
+        )
+
+        // Large 7 GiB Windows 11 ARM64 ISO (> 4 GiB FAT32 limit!)
+        let isoImg = WindowsImageInfo(
+            path: "/Users/test/Downloads/Win11_25H2_English_ARM64.iso",
+            fileName: "Win11_25H2_English_ARM64.iso",
+            kind: .iso,
+            fileSizeBytes: 7 * gib,
+            isARM64Verified: true,
+            magicSummary: "UDF ISO (NSR02 @ 0x8801) OK"
+        )
+        // Also test .esd detection
+        let esdURL = tmp.appendingPathComponent("install_arm64.esd")
+        var esdBytes = Data(repeating: 0, count: 256)
+        esdBytes.replaceSubrange(0..<8, with: Data([0x4D, 0x53, 0x57, 0x49, 0x4D, 0x00, 0x00, 0x00]))
+        try esdBytes.write(to: esdURL)
+        let esdInfo = ImageInspector.inspectImage(at: esdURL)
+        #expect(esdInfo.kind == .esd)
+        #expect(esdInfo.isARM64Verified)
+
+        let stagingBytes = SafetyPolicy.computeStagingPartitionBytes(for: isoImg)
+        #expect(stagingBytes == 10 * gib)
+        let plan = try #require(SafetyPolicy.computeAutoPartitionPlan(
+            container: container,
+            requestedWinGiB: 100.0,
+            autoSelect: false,
+            stagingBytes: stagingBytes
+        ))
+        #expect(plan.stagingBytes == 10 * gib)
+        #expect(plan.winEspBytes == 300 * mib)
+        #expect(plan.win11Bytes == 100 * gib)
+        #expect(plan.stubOsBytes == 2_560 * mib)
+        #expect(plan.macOSRemainingFreeBytes >= PartitionPlan.minMacOSFreeReserveBytes)
+
+        var opts = InstallOptions()
+        opts.mode = .live
+        let assets = AssetInventory(
+            repoRoot: tmp.path,
+            bootBinPath: "/tmp/asiwin-t8112-boot.bin",
+            bootBinValid: true,
+            bootBinSummary: "ASIBOOT0 OK",
+            signedDriversDir: "/tmp/wdk-signed",
+            signedDriverCount: 8,
+            signedDriverNames: AssetInventory.expectedSignedDriverBundles,
+            signedInfCount: 8,
+            appleBtInfPresent: true,
+            appleBtBundlePresent: true,
+            vulkanIcdPresent: true,
+            bootGuardScriptPath: "/tmp/harden_windows_update.ps1",
+            firmwareCollectorPath: nil
+        )
+
+        // Preflight MUST pass in LIVE mode for ISO even with wimlibPath == nil (zero Homebrew!)
+        let checks = SafetyPolicy.evaluatePreflight(hardware: hw15, image: isoImg, plan: plan, assets: assets, options: opts)
+        #expect(checks.allSatisfy { $0.severity != .blocker })
+
+        let cmds = SafetyPolicy.buildExecutionPlan(hardware: hw15, image: isoImg, plan: plan, assets: assets, options: opts)
+        let partCmds = cmds.filter { $0.stage == .partition }
+        #expect(partCmds.count == 5)
+        // Exact order: 0=shrink Macintosh HD, 1=ASIWIN_TMP (immediately after disk0s2!), 2=WINESP (EFI GUID), 3=WIN11, 4=AsiWin (APFS 2.5 GiB Stub)
+        #expect(partCmds[0].arguments.prefix(3) == ["apfs", "resizeContainer", "disk0s2"])
+        #expect(partCmds[1].arguments == ["addPartition", "disk0s2", "ExFAT", "ASIWIN_TMP", "\(10 * gib)B"])
+        #expect(partCmds[2].arguments == ["addPartition", "/Volumes/ASIWIN_TMP", "%C12A7328-F81F-11D2-BA4B-00A0C93EC93B%", "%noformat%", "\(300 * mib)B"])
+        #expect(partCmds[3].arguments == ["addPartition", "/Volumes/WINESP", "ExFAT", "WIN11", "\(100 * gib)B"])
+        #expect(partCmds[4].arguments == ["addPartition", "/Volumes/WIN11", "APFS", "AsiWin", "0"])
+
+        // ZERO FAT32 WIM apply or writes to /Volumes/WIN11 from macOS!
+        #expect(!cmds.contains { $0.executable.contains("wimlib") })
+        #expect(!cmds.contains { $0.stage == .deployImage && $0.arguments.contains("/Volumes/WIN11") })
+        #expect(cmds.contains { $0.stage == .deployImage && $0.arguments.contains("/Volumes/ASIWIN_TMP/AsiWinStaging/") })
+        #expect(cmds.contains { $0.stage == .injectDrivers && $0.arguments.contains("/Volumes/ASIWIN_TMP/ASIWIN_DEPLOY.json") })
+        #expect(cmds.contains { $0.stage == .stageBootStub && $0.arguments.contains("/Volumes/AsiWin/setup_1tr.sh") })
+        #expect(cmds.contains { $0.stage == .stageBootStub && $0.arguments.contains("/Volumes/AsiWin/asiwin-t8112-boot.bin") })
+        #expect(cmds.contains { $0.stage == .stageBootStub && $0.arguments.contains("/Volumes/WINESP/m1n1/boot.bin") })
+
+        for cmd in cmds {
+            #expect(SafetyPolicy.validateCommandSafety(cmd), "Command failed SafetyPolicy: \(cmd.renderedCommandLine)")
+        }
+
+        // kmutil MUST target /Volumes/AsiWin and NEVER /Volumes/WIN11 or /Volumes/Macintosh HD!
+        let recCmd = SafetyPolicy.buildRecoveryBootCommand(hardware: hw15, assets: assets, options: opts)
+        #expect(recCmd.contains("/Volumes/AsiWin/setup_1tr.sh"))
+        #expect(recCmd.contains("-v /Volumes/AsiWin"))
+        #expect(!recCmd.contains("-v /Volumes/WIN11"))
+
+        let badKmutilWin11 = PlannedCommand(
+            stage: .stageBootStub,
+            description: "forbidden kmutil WIN11",
+            executable: "/usr/bin/kmutil",
+            arguments: ["configure-boot", "-c", "/Volumes/AsiWin/asiwin-t8112-boot.bin", "--raw", "--entry-point", "2048", "--lowest-virtual-address", "0", "-v", "/Volumes/WIN11"],
+            requiresRoot: true,
+            destructive: true
+        )
+        let badKmutilMacOS = PlannedCommand(
+            stage: .stageBootStub,
+            description: "forbidden kmutil Macintosh HD",
+            executable: "/usr/bin/kmutil",
+            arguments: ["configure-boot", "-c", "/Volumes/AsiWin/asiwin-t8112-boot.bin", "-v", "/Volumes/Macintosh HD"],
+            requiresRoot: true,
+            destructive: true
+        )
+        let goodKmutilStub = PlannedCommand(
+            stage: .stageBootStub,
+            description: "valid kmutil AsiWin Stub",
+            executable: "/usr/bin/kmutil",
+            arguments: ["configure-boot", "-c", "/Volumes/AsiWin/asiwin-t8112-boot.bin", "--raw", "--entry-point", "2048", "--lowest-virtual-address", "0", "-v", "/Volumes/AsiWin"],
+            requiresRoot: true,
+            destructive: true
+        )
+        #expect(!SafetyPolicy.validateCommandSafety(badKmutilWin11))
+        #expect(!SafetyPolicy.validateCommandSafety(badKmutilMacOS))
+        #expect(SafetyPolicy.validateCommandSafety(goodKmutilStub))
+
+        // Materialize AsiWin APFS Stub OS files and validate SystemVersion.plist, PlatformSupport.plist & setup_1tr.sh (`bash -n`)
+        let stubRoot = tmp.appendingPathComponent("AsiWinStub", isDirectory: true)
+        let stubArtifacts = try StubOSManager.materializeStubOSFiles(
+            at: stubRoot,
+            bootBinName: "asiwin-t8112-boot.bin",
+            macOSVersion: "15.3",
+            macOSBuild: "24D60",
+            supportedModels: ["Mac14,2", "Mac14,15"],
+            winFlagsHex: "0x001F07FF"
+        )
+        let sysVerPlist = try #require(
+            PropertyListSerialization.propertyList(from: try Data(contentsOf: stubArtifacts.systemVersionPlistURL), options: [], format: nil) as? [String: Any]
+        )
+        #expect(sysVerPlist["ProductVersion"] as? String == "15.3")
+        #expect(sysVerPlist["ProductBuildVersion"] as? String == "24D60")
+
+        let platSupPlist = try #require(
+            PropertyListSerialization.propertyList(from: try Data(contentsOf: stubArtifacts.platformSupportPlistURL), options: [], format: nil) as? [String: Any]
+        )
+        let models = try #require(platSupPlist["SupportedModelProperties"] as? [String])
+        #expect(models.contains("Mac14,2"))
+        #expect(models.contains("Mac14,15"))
+
+        let setup1TRText = try String(contentsOf: stubArtifacts.setup1TRScriptURL, encoding: .utf8)
+        #expect(setup1TRText.contains("kmutil configure-boot -c \"${BOOT_BIN}\" --raw --entry-point 2048 --lowest-virtual-address 0 -v \"${STUB_VOL}\""))
+        #expect(setup1TRText.contains("STUB_VOL=\"/Volumes/AsiWin\""))
+        #expect(!setup1TRText.contains("python3"))
+        let bashCheck = HardwareInspector.runReadOnlyCommand("/bin/bash", arguments: ["-n", stubArtifacts.setup1TRScriptURL.path])
+        #expect(bashCheck.exitCode == 0, "setup_1tr.sh failed bash -n: \(bashCheck.stderr)")
+    }
+
+    // MARK: - 17. Dynamic Local vendorfw Extractor (J413 hokkaido & J415 snake, No Hardcoded maldives)
+
+    @Test("Dynamic vendorfw parses IODeviceTree for J413 (hokkaido) and J415 (snake), extracts local blobs + tpmtfw, and packs with --mtp-fw & --win-flags 0x001F07FF")
+    func dynamicVendorFirmwareExtractorJ413AndJ415() throws {
+        let fm = FileManager.default
+        let tmp = fm.temporaryDirectory.appendingPathComponent("asiwin-vendorfw-\(UUID().uuidString)", isDirectory: true)
+        try fm.createDirectory(at: tmp, withIntermediateDirectories: true)
+        defer { try? fm.removeItem(at: tmp) }
+
+        // 1. Mock IODeviceTree output for 13" MacBook Air M2 (Mac14,2 / J413 / hokkaido / X0)
+        //    Hex 5830 = ASCII "X0"
+        let mockIoregJ413 = """
+        +-o Root <class IORegistryEntry>
+          "model" = <"Mac14,2">
+          "compatible" = <"J413AP","Mac14,2","AppleARM">
+          +-o wlan@0
+            "compatible" = <"wlan-pcie,bcm4387","apple,hokkaido">
+            "module-instance" = <"hokkaido">
+            "brcm,board-type" = <"apple,hokkaido">
+            "wifi-antenna-sku-info" = <01000000000000005830000000000000>
+        """
+        let id13 = VendorFirmwareExtractor.parseIODeviceTree(ioregOutput: mockIoregJ413)
+        #expect(id13.hwModel == "Mac14,2")
+        #expect(id13.boardId == "j413")
+        #expect(id13.wlanBoardCodename == "hokkaido")
+        #expect(id13.wlanBoardCodename != "maldives")
+        #expect(id13.antennaSku == "X0")
+        #expect(id13.canonicalWifiPrefix == "brcmfmac4387c2-pcie.apple,hokkaido-X0")
+        #expect(id13.canonicalBtPrefix == "brcmbt4387c2-apple,hokkaido-X0")
+        #expect(id13.tpmtFirmwareFileName == "tpmtfw-j413.bin")
+
+        // 2. Mock IODeviceTree output for 15" MacBook Air M2 (Mac14,15 / J415 / snake / X3)
+        //    Hex 5833 = ASCII "X3"
+        let mockIoregJ415 = """
+        +-o Root <class IORegistryEntry>
+          "model" = <"Mac14,15">
+          "compatible" = <"J415AP","Mac14,15","AppleARM">
+          +-o wlan@0
+            "compatible" = <"wlan-pcie,bcm4387","apple,snake">
+            "module-instance" = <"snake">
+            "wifi-antenna-sku-info" = <01000000000000005833000000000000>
+        """
+        let id15 = VendorFirmwareExtractor.parseIODeviceTree(ioregOutput: mockIoregJ415)
+        #expect(id15.hwModel == "Mac14,15")
+        #expect(id15.boardId == "j415")
+        #expect(id15.wlanBoardCodename == "snake")
+        #expect(id15.wlanBoardCodename != "maldives")
+        #expect(id15.antennaSku == "X3")
+        #expect(id15.canonicalWifiPrefix == "brcmfmac4387c2-pcie.apple,snake-X3")
+        #expect(id15.canonicalBtPrefix == "brcmbt4387c2-apple,snake-X3")
+        #expect(id15.tpmtFirmwareFileName == "tpmtfw-j415.bin")
+
+        // 3. Build mock read-only macOS firmware roots containing maldives (distractor!) + hokkaido-X0 + snake-X3 + Preboot tpmtfw + ISP
+        let wifiDir = tmp.appendingPathComponent("usr/share/firmware/wifi/C-4387__s-C2", isDirectory: true)
+        let btDir = tmp.appendingPathComponent("usr/share/firmware/bluetooth", isDirectory: true)
+        let prebootFwDir = tmp.appendingPathComponent("System/Volumes/Preboot/ABCD-1234/usr/standalone/firmware", isDirectory: true)
+        let prebootIspDir = tmp.appendingPathComponent("System/Volumes/Preboot/ABCD-1234/restore/Firmware/isp_bni", isDirectory: true)
+        for d in [wifiDir, btDir, prebootFwDir, prebootIspDir] {
+            try fm.createDirectory(at: d, withIntermediateDirectories: true)
+        }
+
+        // Distractor maldives blobs MUST NOT be selected for J413 or J415!
+        try Data("WRONG_MALDIVES".utf8).write(to: wifiDir.appendingPathComponent("maldives-X0.trx"))
+        try Data("WRONG_MALDIVES_TXT".utf8).write(to: wifiDir.appendingPathComponent("P-maldives-X0_M-TPHN.txt"))
+
+        // Real J413 hokkaido-X0 blobs
+        try Data("HOKKAIDO_TRX_FW".utf8).write(to: wifiDir.appendingPathComponent("hokkaido-X0.trx"))
+        try Data("HOKKAIDO_NVRAM".utf8).write(to: wifiDir.appendingPathComponent("P-hokkaido-X0_M-TPHN_V-u__m-5.1.txt"))
+        try Data("HOKKAIDO_CLMB".utf8).write(to: wifiDir.appendingPathComponent("hokkaido-X0.clmb"))
+        try Data("HOKKAIDO_TXCB".utf8).write(to: wifiDir.appendingPathComponent("hokkaido-X0.txcb"))
+        try Data("HOKKAIDO_BT_PTB".utf8).write(to: btDir.appendingPathComponent("BCM4387C2_Final_PCIE_macOS_HokkaidoES2.ptb"))
+        try Data("HOKKAIDO_BT_BIN".utf8).write(to: btDir.appendingPathComponent("BCM4387C2_24.2_PCIE_macOS_HokkaidoES2.bin"))
+        try Data("TPMT_J413_BLOB".utf8).write(to: prebootFwDir.appendingPathComponent("tpmtfw-j413.bin"))
+        try Data("ISP_FW_T8112".utf8).write(to: prebootIspDir.appendingPathComponent("adc-t8112-isp.im4p"))
+        try Data("ISP_SETFILE_J413".utf8).write(to: prebootIspDir.appendingPathComponent("isp-setfile-j413.bin"))
+
+        // Real J415 snake-X3 blobs
+        try Data("SNAKE_TRX_FW".utf8).write(to: wifiDir.appendingPathComponent("snake-X3.trx"))
+        try Data("SNAKE_NVRAM".utf8).write(to: wifiDir.appendingPathComponent("P-snake-X3_M-TPHN.txt"))
+        try Data("SNAKE_CLMB".utf8).write(to: wifiDir.appendingPathComponent("snake-X3.clmb"))
+        try Data("SNAKE_TXCB".utf8).write(to: wifiDir.appendingPathComponent("snake-X3.txcb"))
+        try Data("SNAKE_BT_PTB".utf8).write(to: btDir.appendingPathComponent("BCM4387C2_Final_PCIE_macOS_SnakeES2.ptb"))
+        try Data("TPMT_J415_BLOB".utf8).write(to: prebootFwDir.appendingPathComponent("tpmtfw-j415.bin"))
+        try Data("ISP_SETFILE_J415".utf8).write(to: prebootIspDir.appendingPathComponent("isp-setfile-j415.bin"))
+
+        let searchRoots = [
+            tmp.appendingPathComponent("usr/share/firmware/wifi", isDirectory: true),
+            btDir,
+            tmp.appendingPathComponent("System/Volumes/Preboot", isDirectory: true)
+        ]
+
+        let out13 = tmp.appendingPathComponent("stage-j413", isDirectory: true)
+        let manifest13 = try VendorFirmwareExtractor.extractLocalVendorFirmware(identity: id13, to: out13, searchRoots: searchRoots, dryRun: false)
+        #expect(manifest13.extractedLocally)
+        #expect(!manifest13.redistributedAppleBlobs)
+        #expect(manifest13.extractedTpmtFirmwareRelativePath == "j413-vendorfw/tpmtfw-j413.bin")
+        #expect(try String(contentsOf: out13.appendingPathComponent("brcm/brcmfmac4387c2-pcie.apple,hokkaido-X0.bin"), encoding: .utf8) == "HOKKAIDO_TRX_FW")
+        #expect(try String(contentsOf: out13.appendingPathComponent("brcm/brcmfmac4387c2-pcie.apple,hokkaido-X0.txt"), encoding: .utf8) == "HOKKAIDO_NVRAM")
+        #expect(try String(contentsOf: out13.appendingPathComponent("brcm/brcmfmac4387c2-pcie.apple,hokkaido-X0.clmb"), encoding: .utf8) == "HOKKAIDO_CLMB")
+        #expect(try String(contentsOf: out13.appendingPathComponent("brcm/brcmfmac4387c2-pcie.apple,hokkaido-X0.txcap_blob"), encoding: .utf8) == "HOKKAIDO_TXCB")
+        #expect(try String(contentsOf: out13.appendingPathComponent("brcm/brcmbt4387c2-apple,hokkaido-X0.ptb"), encoding: .utf8) == "HOKKAIDO_BT_PTB")
+        #expect(try String(contentsOf: out13.appendingPathComponent("j413-vendorfw/tpmtfw-j413.bin"), encoding: .utf8) == "TPMT_J413_BLOB")
+        #expect(fm.fileExists(atPath: out13.appendingPathComponent("AppleFirmware/isp/isp-fw.bin").path))
+        #expect(fm.fileExists(atPath: out13.appendingPathComponent("AppleFirmware/isp/isp-setfile-j413.bin").path))
+        #expect(fm.fileExists(atPath: out13.appendingPathComponent("vendorfw_manifest.json").path))
+
+        let out15 = tmp.appendingPathComponent("stage-j415", isDirectory: true)
+        let manifest15 = try VendorFirmwareExtractor.extractLocalVendorFirmware(identity: id15, to: out15, searchRoots: searchRoots, dryRun: false)
+        #expect(manifest15.extractedTpmtFirmwareRelativePath == "j415-vendorfw/tpmtfw-j415.bin")
+        #expect(try String(contentsOf: out15.appendingPathComponent("brcm/brcmfmac4387c2-pcie.apple,snake-X3.bin"), encoding: .utf8) == "SNAKE_TRX_FW")
+        #expect(try String(contentsOf: out15.appendingPathComponent("brcm/brcmbt4387c2-apple,snake-X3.ptb"), encoding: .utf8) == "SNAKE_BT_PTB")
+        #expect(try String(contentsOf: out15.appendingPathComponent("j415-vendorfw/tpmtfw-j415.bin"), encoding: .utf8) == "TPMT_J415_BLOB")
+
+        // Verify pack command passes --mtp-fw <extracted tpmtfw> and --win-flags 0x001F07FF and passes SafetyPolicy
+        let packCmd = VendorFirmwareExtractor.buildBootPackCommand(
+            packerScriptPath: "/Users/test/w11/hypervisor/pack_boot_bin.py",
+            m1n1Path: "/tmp/m1n1.bin",
+            uefiFdPath: "/tmp/ASIWIN_EFI.fd",
+            socId: "t8112",
+            mtpFirmwarePath: out15.appendingPathComponent("j415-vendorfw/tpmtfw-j415.bin").path,
+            outputBootBinPath: "/Volumes/AsiWin/asiwin-t8112-boot.bin",
+            winFlagsHex: "0x001F07FF"
+        )
+        #expect(packCmd.arguments.contains("--mtp-fw"))
+        #expect(packCmd.arguments.contains(out15.appendingPathComponent("j415-vendorfw/tpmtfw-j415.bin").path))
+        #expect(packCmd.arguments.contains("--win-flags"))
+        #expect(packCmd.arguments.contains("0x001F07FF"))
+        #expect(SafetyPolicy.validateCommandSafety(packCmd))
+
+        // Verify unsafe output paths are strictly refused
+        #expect(throws: VendorFirmwareError.self) {
+            try VendorFirmwareExtractor.validateSafeOutputDirectory(URL(fileURLWithPath: "/System/Library/VendorFW"))
+        }
+        #expect(throws: VendorFirmwareError.self) {
+            try VendorFirmwareExtractor.validateSafeOutputDirectory(URL(fileURLWithPath: "/Preboot/fw"))
+        }
+    }
+
+    // MARK: - 18. Dynamic Specialize.xml (SpBcd) XML Node Stripper (UTF-8 & UTF-16, Any Win11 Build)
+
+    @Test("Dynamic Specialize.xml patcher removes ONLY spbcd.dll nodes while preserving all other imaging/component nodes and UTF-8/UTF-16 encoding")
+    func dynamicSpecializeXmlSpBcdPatcher() throws {
+        let sampleXml = """
+        <?xml version="1.0" encoding="utf-8"?>
+        <sysprepOrder>
+          <imaging exclude="">
+            <assemblyIdentity name="Microsoft-Windows-BootEnvironment-Core-BootManager" processorArchitecture="arm64" version="10.0.26200.1"/>
+            <sysprepOrder order="0x0600">
+              <sysprepModule methodName="Sysprep_Specialize_Bcd" moduleName="$(runtime.system32)\\spbcd.dll"/>
+            </sysprepOrder>
+          </imaging>
+          <imaging exclude="">
+            <assemblyIdentity name="Microsoft-Windows-Shell-Setup" processorArchitecture="arm64" version="10.0.26200.1"/>
+            <sysprepOrder order="0x1D00">
+              <sysprepModule methodName="Sysprep_Specialize_Shell" moduleName="$(runtime.system32)\\shsetup.dll"/>
+            </sysprepOrder>
+          </imaging>
+          <imaging exclude="">
+            <assemblyIdentity name="Microsoft-Windows-Mixed-Provider" processorArchitecture="arm64" version="10.0.26200.1"/>
+            <sysprepOrder order="0x1E00">
+              <sysprepModule methodName="Sysprep_Specialize_BcdLegacy" moduleName="$(runtime.system32)\\SpBcd.DLL"/>
+              <sysprepModule methodName="Sysprep_Specialize_Net" moduleName="$(runtime.system32)\\spnet.dll"/>
+            </sysprepOrder>
+          </imaging>
+          <component name="Microsoft-Windows-BootCfg-SpBcd">
+            <sysprepModule methodName="SpBcdRun" moduleName="$(runtime.system32)\\spbcd.dll"/>
+          </component>
+          <component name="Microsoft-Windows-Security-SPP">
+            <sysprepModule methodName="SppSpecialize" moduleName="$(runtime.system32)\\sppsvc.dll"/>
+          </component>
+        </sysprepOrder>
+        """
+
+        // 1. UTF-8 test
+        let utf8Res = try SpecializeXmlPatcher.patch(data: Data(sampleXml.utf8))
+        #expect(utf8Res.wasModified)
+        #expect(utf8Res.encoding == .utf8)
+        #expect(utf8Res.removedNodeCount == 3) // dedicated <imaging>, mixed <sysprepModule>, dedicated <component>
+        #expect(utf8Res.preservedNodeCount == 3) // Shell-Setup <imaging>, Mixed-Provider <imaging>, Security-SPP <component>
+        #expect(!utf8Res.patchedXMLString.lowercased().contains("spbcd.dll"))
+        #expect(utf8Res.patchedXMLString.contains("shsetup.dll"))
+        #expect(utf8Res.patchedXMLString.contains("spnet.dll"))
+        #expect(utf8Res.patchedXMLString.contains("sppsvc.dll"))
+        // Strictly valid XML re-parse
+        let reparsedUtf8 = try XMLDocument(data: utf8Res.patchedData, options: [])
+        #expect(reparsedUtf8.rootElement()?.name == "sysprepOrder")
+
+        // Idempotency check: re-patching produces 0 removals
+        let idempotent = try SpecializeXmlPatcher.patch(data: utf8Res.patchedData)
+        #expect(!idempotent.wasModified)
+        #expect(idempotent.removedNodeCount == 0)
+
+        // 2. UTF-16LE with BOM test (common on Windows 11 Sysprep XML files)
+        let utf16Xml = sampleXml.replacingOccurrences(of: "encoding=\"utf-8\"", with: "encoding=\"utf-16\"")
+        var utf16LeData = Data([0xFF, 0xFE])
+        utf16LeData.append(try #require(utf16Xml.data(using: .utf16LittleEndian)))
+
+        let utf16Res = try SpecializeXmlPatcher.patch(data: utf16LeData)
+        #expect(utf16Res.wasModified)
+        #expect(utf16Res.encoding == .utf16LEWithBOM)
+        #expect(utf16Res.removedNodeCount == 3)
+        #expect(utf16Res.patchedData.prefix(2) == Data([0xFF, 0xFE]))
+        #expect(!utf16Res.patchedXMLString.lowercased().contains("spbcd.dll"))
+        #expect(utf16Res.patchedXMLString.contains("shsetup.dll"))
+        #expect(utf16Res.patchedXMLString.contains("spnet.dll"))
+        let reparsedUtf16 = try XMLDocument(data: utf16Res.patchedData, options: [])
+        #expect(reparsedUtf16.rootElement()?.name == "sysprepOrder")
+
+        // 2b. UTF-8 with BOM & UTF-16BE with BOM tests
+        var utf8BomData = Data([0xEF, 0xBB, 0xBF])
+        utf8BomData.append(Data(sampleXml.utf8))
+        let utf8BomRes = try SpecializeXmlPatcher.patch(data: utf8BomData)
+        #expect(utf8BomRes.encoding == .utf8WithBOM)
+        #expect(utf8BomRes.patchedData.prefix(3) == Data([0xEF, 0xBB, 0xBF]))
+        #expect(!utf8BomRes.patchedXMLString.lowercased().contains("spbcd.dll"))
+
+        var utf16BeData = Data([0xFE, 0xFF])
+        utf16BeData.append(try #require(utf16Xml.data(using: .utf16BigEndian)))
+        let utf16BeRes = try SpecializeXmlPatcher.patch(data: utf16BeData)
+        #expect(utf16BeRes.encoding == .utf16BEWithBOM)
+        #expect(utf16BeRes.patchedData.prefix(2) == Data([0xFE, 0xFF]))
+        #expect(!utf16BeRes.patchedXMLString.lowercased().contains("spbcd.dll"))
+
+        // 3. File patching with automatic `.asiwin-orig` backup
+        let tmp = FileManager.default.temporaryDirectory.appendingPathComponent("asiwin-spbcd-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: tmp, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tmp) }
+        let fileURL = tmp.appendingPathComponent("Specialize.xml")
+        try utf16LeData.write(to: fileURL)
+        let fileRes = try SpecializeXmlPatcher.patchFile(at: fileURL, backupOriginal: true)
+        #expect(fileRes.wasModified)
+        #expect(FileManager.default.fileExists(atPath: fileURL.appendingPathExtension("asiwin-orig").path))
+        let diskPatched = try SpecializeXmlPatcher.detectEncodingAndDecode(try Data(contentsOf: fileURL))
+        #expect(diskPatched.encoding == .utf16LEWithBOM)
+        #expect(!diskPatched.text.lowercased().contains("spbcd.dll"))
+    }
+
+    // MARK: - 19. ASIWIN_DEPLOY.json Round-Trip, Phase-2 WinPE Script & StagingReclaimManager GPT GUID Safety
+
+    @Test("ASIWIN_DEPLOY.json round-trips all fields, Phase-2 WinPE script validates GUID/4Kn/DISM/SpBcd/4-entry BCD/chkdsk, and StagingReclaimManager enforces exact GPT GUID safety")
+    func deployJsonRoundTripPhase2ScriptAndReclaimGuidSafety() throws {
+        let win11Guid = "11111111-2222-3333-4444-555555555511"
+        let winEspGuid = "EEEEEEEE-2222-3333-4444-5555555555E5"
+        let tmpGuid = "AAAAAAAA-2222-3333-4444-5555555555AA"
+        let stubGuid = "A51A5100-2222-3333-4444-5555555555A5"
+
+        var opts = InstallOptions()
+        opts.selectedWimIndex = 6
+        opts.adminUser = "NikitaAdmin"
+        opts.timezone = "Europe/Moscow"
+
+        let hw15 = HardwareSnapshot(
+            modelIdentifier: "Mac14,15",
+            serialNumber: "J415DEPLOY",
+            cpuBrand: "Apple M2",
+            architecture: "arm64",
+            ramBytes: 24 * gib,
+            macOSVersion: "15.3",
+            macOSBuild: "24D60",
+            socProfile: HardwareInspector.mapSoCProfile(modelIdentifier: "Mac14,15", cpuBrand: "Apple M2"),
+            sipStatus: "enabled",
+            fileVaultEnabled: false,
+            onACPower: true,
+            batteryPercent: 100,
+            localSnapshotsCount: 0,
+            primaryContainer: makeContainer(totalGiB: 1000, freeGiB: 500),
+            wimlibPath: nil,
+            qemuImgPath: nil
+        )
+        let isoImg = WindowsImageInfo(
+            path: "/tmp/Win11_25H2_ARM64.iso",
+            fileName: "Win11_25H2_ARM64.iso",
+            kind: .iso,
+            fileSizeBytes: 6_500 * mib,
+            isARM64Verified: true,
+            magicSummary: "UDF ISO"
+        )
+        let id15 = IODeviceTreeIdentity(
+            hwModel: "Mac14,15",
+            boardId: "j415",
+            wlanBoardCodename: "snake",
+            antennaSku: "X3"
+        )
+
+        let manifest = Phase2DeployGenerator.makeDeployManifest(
+            hardware: hw15,
+            image: isoImg,
+            options: opts,
+            win11PartitionGuid: "{\(win11Guid.lowercased())}",
+            winEspPartitionGuid: winEspGuid,
+            asiWinTmpPartitionGuid: tmpGuid,
+            asiWinStubPartitionGuid: stubGuid,
+            identity: id15
+        )
+        let jsonStr = try Phase2DeployGenerator.renderDeployManifestJSON(manifest)
+        let decoded = try Phase2DeployGenerator.decodeDeployManifest(from: Data(jsonStr.utf8))
+
+        #expect(decoded.win11PartitionGuid == win11Guid)
+        #expect(decoded.winEspPartitionGuid == winEspGuid)
+        #expect(decoded.asiWinTmpPartitionGuid == tmpGuid)
+        #expect(decoded.asiWinStubPartitionGuid == stubGuid)
+        #expect(decoded.boardModel == "Mac14,15")
+        #expect(decoded.boardId == "j415")
+        #expect(decoded.editionIndex == 6)
+        #expect(decoded.adminUser == "NikitaAdmin")
+        #expect(decoded.timezone == "Russian Standard Time")
+        #expect(decoded.hostRamGiB == 24)
+        #expect(decoded.ramGiB > 23.0)
+        #expect(decoded.screenWidth == 2880)
+        #expect(decoded.screenHeight == 1864)
+        #expect(decoded.speakerCount == 6)
+        #expect(decoded.winFlagsHex == "0x001F07FF")
+        #expect(decoded.tpmtFirmwareName == "tpmtfw-j415.bin")
+        #expect(decoded.wlanBoardCodename == "snake")
+        #expect(decoded.wlanAntennaSku == "X3")
+
+        // Validate generated Phase-2 WinPE script contains every mandatory safety & deployment step
+        let ps1 = Phase2DeployGenerator.renderPhase2WinPEDeployScript(manifest: decoded)
+        #expect(ps1.contains("expectedWin11Guid"))
+        #expect(ps1.contains("format fs=ntfs quick unit=4096 label=\"WIN11\""))
+        #expect(ps1.contains("dism.exe /Apply-Image"))
+        #expect(ps1.contains("Invoke-AsiWinPatchSpecializeXml"))
+        #expect(ps1.contains("AsiWinTestCert.cer"))
+        #expect(ps1.contains("dism.exe /Image:W:\\ /Add-Driver"))
+        #expect(ps1.contains("AppleAgxVkIcd.dll"))
+        #expect(ps1.contains("Windows\\System32\\drivers\\brcm"))
+        #expect(ps1.contains("isp-setfile-j413.bin"))
+        #expect(ps1.contains("Unattend.xml"))
+        #expect(ps1.contains("Windows 11 ARM64 (AsiWin Golden)"))
+        #expect(ps1.contains("hypervisorlaunchtype off"))
+        #expect(ps1.contains("S:\\m1n1\\boot.bin"))
+        #expect(ps1.contains("Windows 11 ARM64 (AsiWin Safe Mode + EMS)"))
+        #expect(ps1.contains("AsiWin Rescue WinPE"))
+        #expect(ps1.contains("chkdsk.exe W: /f /x"))
+        #expect(ps1.contains("NOT Dirty"))
+        #expect(ps1.contains("wpeutil.exe reboot"))
+
+        // Validate generated startnet.cmd guards WinPE-PowerShell cleanly
+        let startnet = Phase2DeployGenerator.renderWinPEStartnetCmd()
+        #expect(startnet.contains("wpeinit"))
+        #expect(startnet.contains("PS_EXE"))
+        #expect(startnet.contains("ASIWIN_DEPLOY.json"))
+
+        // Validate raw macOS Preboot ISP setfiles (isp_1921_01XX.dat / isp_1922_02XX.dat) discovery & T8112 alias staging
+        let fmRaw = FileManager.default
+        let rawTmp = fmRaw.temporaryDirectory.appendingPathComponent("asiwin-raw-isp-\(UUID().uuidString)", isDirectory: true)
+        defer { try? fmRaw.removeItem(at: rawTmp) }
+        let rawIspDir = rawTmp.appendingPathComponent("preboot/usr/standalone/firmware/isp", isDirectory: true)
+        try fmRaw.createDirectory(at: rawIspDir, withIntermediateDirectories: true)
+        try Data("RAW_J413_CISP".utf8).write(to: rawIspDir.appendingPathComponent("isp_1921_01XX.dat"))
+        try Data("RAW_J415_CISP".utf8).write(to: rawIspDir.appendingPathComponent("isp_1922_02XX.dat"))
+        let rawOut15 = rawTmp.appendingPathComponent("out-j415", isDirectory: true)
+        let rawManifest15 = try VendorFirmwareExtractor.extractLocalVendorFirmware(
+            identity: id15,
+            to: rawOut15,
+            searchRoots: [rawTmp.appendingPathComponent("preboot", isDirectory: true)],
+            dryRun: false
+        )
+        #expect(rawManifest15.files.contains { $0.stagedRelativePath == "AppleFirmware/isp/isp-setfile-j415.bin" })
+        #expect(try String(contentsOf: rawOut15.appendingPathComponent("AppleFirmware/isp/isp-setfile-j413.bin"), encoding: .utf8) == "RAW_J415_CISP")
+        #expect(try String(contentsOf: rawOut15.appendingPathComponent("AppleFirmware/isp/raw/isp_1922_02XX.dat"), encoding: .utf8) == "RAW_J415_CISP")
+
+        // Validate Unattend.xml parses as strictly valid XML
+        let unattend = Phase2DeployGenerator.renderUnattendXml(manifest: decoded)
+        let unattendDoc = try XMLDocument(xmlString: unattend, options: [])
+        #expect(unattendDoc.rootElement()?.name == "unattend")
+        #expect(unattend.contains("<Name>NikitaAdmin</Name>"))
+        #expect(unattend.contains("<TimeZone>Russian Standard Time</TimeZone>"))
+
+        // Parse diskutil info GPT UUID
+        let sampleDiskutilInfo = """
+           Volume Name:               ASIWIN_TMP
+           Partition Type:            Microsoft Basic Data
+           Disk / Partition UUID:     \(tmpGuid)
+        """
+        #expect(Phase2DeployGenerator.parseGptPartitionGuid(fromDiskutilInfo: sampleDiskutilInfo) == tmpGuid)
+
+        // StagingReclaimManager GPT GUID safety verification!
+        let protectedGuids: Set<String> = [win11Guid, winEspGuid, stubGuid]
+        let validStaging = StagingPartitionInfo(
+            deviceIdentifier: "disk0s4",
+            physicalDisk: "disk0",
+            volumeName: "ASIWIN_TMP",
+            mountPoint: "/Volumes/ASIWIN_TMP",
+            sizeBytes: 8 * gib,
+            apfsPhysicalStore: "disk0s2",
+            partitionGuid: tmpGuid,
+            installStatePresent: true,
+            completionMarkerPresent: true,
+            launchAgentInstalled: true
+        )
+
+        // 1. Exact matching GUID + completion marker -> SAFE
+        let passCheck = StagingReclaimManager.verifySafeReclaimTarget(
+            staging: validStaging,
+            expectedStagingGuid: tmpGuid,
+            protectedGuids: protectedGuids,
+            requireCompletionMarker: true
+        )
+        #expect(passCheck.isSafeToReclaim)
+        #expect(passCheck.verifiedGuid == tmpGuid)
+
+        // 2. Missing completion marker in auto mode -> DEFER (not safe yet)
+        let noMarkerStaging = StagingPartitionInfo(
+            deviceIdentifier: "disk0s4",
+            physicalDisk: "disk0",
+            volumeName: "ASIWIN_TMP",
+            sizeBytes: 8 * gib,
+            apfsPhysicalStore: "disk0s2",
+            partitionGuid: tmpGuid,
+            completionMarkerPresent: false
+        )
+        #expect(!StagingReclaimManager.verifySafeReclaimTarget(
+            staging: noMarkerStaging,
+            expectedStagingGuid: tmpGuid,
+            protectedGuids: protectedGuids,
+            requireCompletionMarker: true
+        ).isSafeToReclaim)
+
+        // 3. Mismatched GPT GUID -> REFUSED!
+        let wrongGuidStaging = StagingPartitionInfo(
+            deviceIdentifier: "disk0s4",
+            physicalDisk: "disk0",
+            volumeName: "ASIWIN_TMP",
+            sizeBytes: 8 * gib,
+            apfsPhysicalStore: "disk0s2",
+            partitionGuid: "99999999-9999-9999-9999-999999999999",
+            completionMarkerPresent: true
+        )
+        #expect(!StagingReclaimManager.verifySafeReclaimTarget(
+            staging: wrongGuidStaging,
+            expectedStagingGuid: tmpGuid,
+            protectedGuids: protectedGuids,
+            requireCompletionMarker: true
+        ).isSafeToReclaim)
+
+        // 4. Protected GUID collision (e.g. WIN11 or AsiWin Stub GUID) -> REFUSED even if label spoofed!
+        for forbiddenGuid in [win11Guid, winEspGuid, stubGuid] {
+            let spoofed = StagingPartitionInfo(
+                deviceIdentifier: "disk0s4",
+                physicalDisk: "disk0",
+                volumeName: "ASIWIN_TMP",
+                sizeBytes: 8 * gib,
+                apfsPhysicalStore: "disk0s2",
+                partitionGuid: forbiddenGuid,
+                completionMarkerPresent: true
+            )
+            #expect(!StagingReclaimManager.verifySafeReclaimTarget(
+                staging: spoofed,
+                expectedStagingGuid: nil,
+                protectedGuids: protectedGuids,
+                requireCompletionMarker: false
+            ).isSafeToReclaim)
+            let eraseCmd = PlannedCommand(stage: .partition, description: "erase", executable: "/usr/sbin/diskutil", arguments: ["eraseVolume", "free", "none", "disk0s4"], requiresRoot: true, destructive: true)
+            #expect(!SafetyPolicy.validateReclaimCommandSafety(eraseCmd, staging: spoofed, expectedStagingGuid: tmpGuid, protectedGuids: protectedGuids))
+        }
+
+        // 5. Protected volume names (AsiWin / WIN11 / WINESP / Macintosh HD / Recovery) -> REFUSED!
+        for protectedName in ["AsiWin", "WIN11", "WINESP", "Macintosh HD", "Recovery"] {
+            let badLabel = StagingPartitionInfo(
+                deviceIdentifier: "disk0s7",
+                physicalDisk: "disk0",
+                volumeName: protectedName,
+                sizeBytes: 2_560 * mib,
+                apfsPhysicalStore: "disk0s2",
+                partitionGuid: tmpGuid,
+                completionMarkerPresent: true
+            )
+            #expect(!StagingReclaimManager.verifySafeReclaimTarget(
+                staging: badLabel,
+                expectedStagingGuid: tmpGuid,
+                protectedGuids: protectedGuids,
+                requireCompletionMarker: false
+            ).isSafeToReclaim)
+        }
+
+        // 6. Reclaim script verifies GUID, protects AsiWin, has zero python3, and passes bash -n
+        let reclaimSh = StagingReclaimManager.renderReclaimScript(
+            apfsPhysicalStore: "disk0s2",
+            launchAgentPlistPath: "/tmp/reclaim.plist",
+            logPath: "/tmp/reclaim.log",
+            expectedStagingGuid: tmpGuid
+        )
+        #expect(reclaimSh.contains("EXPECTED_STAGING_GUID=\"\(tmpGuid)\""))
+        #expect(reclaimSh.contains("AsiWin"))
+        #expect(reclaimSh.contains("ASIWIN_DEPLOY.json"))
+        #expect(!reclaimSh.contains("python3"))
+        let tmpSh = FileManager.default.temporaryDirectory.appendingPathComponent("asiwin-reclaim-guid-\(UUID().uuidString).sh")
+        try reclaimSh.write(to: tmpSh, atomically: true, encoding: .utf8)
+        defer { try? FileManager.default.removeItem(at: tmpSh) }
+        let syn = HardwareInspector.runReadOnlyCommand("/bin/bash", arguments: ["-n", tmpSh.path])
+        #expect(syn.exitCode == 0, "GUID reclaim script failed bash -n: \(syn.stderr)")
+    }
+
+    @Test("All 8 signed drivers (incl. standalone AppleBt bundle), embedded DMG resources, asiwin_diag staging, and BCM4387C2 BT aliases")
+    func wave24DriverDiscoveryAndBtFirmwareAliases() throws {
+        let fm = FileManager.default
+        let tmp = fm.temporaryDirectory.appendingPathComponent("asiwin-wave4-\(UUID().uuidString)", isDirectory: true)
+        try fm.createDirectory(at: tmp, withIntermediateDirectories: true)
+        defer { try? fm.removeItem(at: tmp) }
+
+        let bundleRoot = tmp.appendingPathComponent("AsiWin-M2-Installer", isDirectory: true)
+        let appURL = bundleRoot.appendingPathComponent("AsiWin Installer.app", isDirectory: true)
+        let imagesDir = bundleRoot.appendingPathComponent("images", isDirectory: true)
+        let driversDir = bundleRoot.appendingPathComponent("wdk-signed", isDirectory: true)
+        let toolsDir = bundleRoot.appendingPathComponent("tools", isDirectory: true)
+        for d in [appURL, imagesDir, driversDir, toolsDir] {
+            try fm.createDirectory(at: d, withIntermediateDirectories: true)
+        }
+
+        // Valid 16 KiB-aligned ASIBOOT0 stub
+        var bootBytes = Data(repeating: 0, count: 32768)
+        let hdrOff = 16384
+        bootBytes.replaceSubrange(hdrOff..<(hdrOff + 8), with: Data("ASIBOOT0".utf8))
+        bootBytes[hdrOff + 8] = 0x01
+        bootBytes[hdrOff + 10] = 0xA0
+        bootBytes.replaceSubrange((hdrOff + 20)..<(hdrOff + 25), with: Data("t8112".utf8))
+        try bootBytes.write(to: imagesDir.appendingPathComponent("asiwin-t8112-boot.bin"))
+
+        // All 8 standalone signed driver bundles (incl. dedicated AppleBt/ with AppleBt.sys + AppleBt.inf + applebt.cat)
+        #expect(AssetInventory.expectedSignedDriverCount == 8)
+        #expect(AssetInventory.expectedSignedDriverBundles == [
+            "AppleAgx", "AppleAns", "AppleAudio", "AppleBt",
+            "AppleCamera", "AppleInput", "ApplePower", "AppleWlanBt"
+        ])
+        for name in AssetInventory.expectedSignedDriverBundles {
+            let sub = driversDir.appendingPathComponent(name, isDirectory: true)
+            try fm.createDirectory(at: sub, withIntermediateDirectories: true)
+            try Data("sys".utf8).write(to: sub.appendingPathComponent("\(name).sys"))
+            try Data("inf".utf8).write(to: sub.appendingPathComponent("\(name).inf"))
+            try Data("cat".utf8).write(to: sub.appendingPathComponent("\(name.lowercased()).cat"))
+        }
+        try Data("cert".utf8).write(to: driversDir.appendingPathComponent("AsiWinTestCert.cer"))
+        try Data("{\"package_count\":8}".utf8).write(to: driversDir.appendingPathComponent("wdk_build_manifest.json"))
+        try Data("diag".utf8).write(to: toolsDir.appendingPathComponent("asiwin_diag.exe"))
+
+        let m2Hw = HardwareSnapshot(
+            modelIdentifier: "Mac14,2",
+            serialNumber: "WAVE4TEST",
+            cpuBrand: "Apple M2",
+            architecture: "arm64",
+            ramBytes: 16 * gib,
+            macOSVersion: "15.2",
+            macOSBuild: "24C101",
+            socProfile: HardwareInspector.mapSoCProfile(modelIdentifier: "Mac14,2", cpuBrand: "Apple M2"),
+            sipStatus: "enabled",
+            fileVaultEnabled: false,
+            onACPower: true,
+            batteryPercent: 100,
+            localSnapshotsCount: 0,
+            primaryContainer: makeContainer(totalGiB: 500, freeGiB: 200),
+            wimlibPath: nil,
+            qemuImgPath: nil
+        )
+
+        let emptyVols = tmp.appendingPathComponent("EmptyVols", isDirectory: true)
+        try fm.createDirectory(at: emptyVols, withIntermediateDirectories: true)
+
+        let inv = ImageInspector.discoverAssets(
+            hardware: m2Hw,
+            customRepoRoot: nil,
+            bundleURL: appURL,
+            volumesRoot: emptyVols,
+            includeSystemFallbacks: false
+        )
+        #expect(inv.bootBinValid)
+        #expect(inv.signedDriverCount == 8)
+        #expect(inv.signedInfCount == 8)
+        #expect(inv.signedDriverNames == AssetInventory.expectedSignedDriverBundles)
+        #expect(inv.appleBtInfPresent)
+        #expect(inv.appleBtBundlePresent)
+        #expect(inv.hasCompleteDriverSet)
+        #expect(inv.missingExpectedDriverBundles.isEmpty)
+        #expect(inv.asiwinDiagPath == toolsDir.appendingPathComponent("asiwin_diag.exe").standardizedFileURL.path)
+
+        let checks = SafetyPolicy.evaluatePreflight(
+            hardware: m2Hw,
+            image: nil,
+            plan: nil,
+            assets: inv,
+            options: InstallOptions()
+        )
+        let bootCheck = try #require(checks.first(where: { $0.id == "boot_assets" }))
+        #expect(bootCheck.severity == .pass)
+        #expect(bootCheck.detail.contains("8/8"))
+        #expect(bootCheck.detail.contains("AppleBt.sys/AppleBt.inf"))
+
+        // Missing standalone AppleBt.sys must be caught as incomplete (7/8, warning naming AppleBt)
+        let incompleteRoot = tmp.appendingPathComponent("IncompleteBundle", isDirectory: true)
+        let incompleteApp = incompleteRoot.appendingPathComponent("AsiWin Installer.app", isDirectory: true)
+        let incompleteImages = incompleteRoot.appendingPathComponent("images", isDirectory: true)
+        let incompleteDrivers = incompleteRoot.appendingPathComponent("wdk-signed", isDirectory: true)
+        for d in [incompleteApp, incompleteImages, incompleteDrivers] {
+            try fm.createDirectory(at: d, withIntermediateDirectories: true)
+        }
+        try bootBytes.write(to: incompleteImages.appendingPathComponent("asiwin-t8112-boot.bin"))
+        for name in AssetInventory.expectedSignedDriverBundles where name != "AppleBt" {
+            let sub = incompleteDrivers.appendingPathComponent(name, isDirectory: true)
+            try fm.createDirectory(at: sub, withIntermediateDirectories: true)
+            try Data("sys".utf8).write(to: sub.appendingPathComponent("\(name).sys"))
+            try Data("inf".utf8).write(to: sub.appendingPathComponent("\(name).inf"))
+            try Data("cat".utf8).write(to: sub.appendingPathComponent("\(name.lowercased()).cat"))
+        }
+        // Create AppleBt folder missing AppleBt.sys to verify strict .sys+.inf+.cat check
+        let brokenBt = incompleteDrivers.appendingPathComponent("AppleBt", isDirectory: true)
+        try fm.createDirectory(at: brokenBt, withIntermediateDirectories: true)
+        try Data("bt-inf".utf8).write(to: brokenBt.appendingPathComponent("AppleBt.inf"))
+        try Data("bt-cat".utf8).write(to: brokenBt.appendingPathComponent("applebt.cat"))
+
+        let incompleteInv = ImageInspector.discoverAssets(
+            hardware: m2Hw,
+            customRepoRoot: nil,
+            bundleURL: incompleteApp,
+            volumesRoot: emptyVols,
+            includeSystemFallbacks: false
+        )
+        #expect(incompleteInv.signedDriverCount == 7)
+        #expect(!incompleteInv.appleBtBundlePresent)
+        #expect(!incompleteInv.hasCompleteDriverSet)
+        #expect(incompleteInv.missingExpectedDriverBundles == ["AppleBt"])
+        let incompleteChecks = SafetyPolicy.evaluatePreflight(
+            hardware: m2Hw,
+            image: nil,
+            plan: nil,
+            assets: incompleteInv,
+            options: InstallOptions()
+        )
+        let incompleteBootCheck = try #require(incompleteChecks.first(where: { $0.id == "boot_assets" }))
+        #expect(incompleteBootCheck.severity == .warning)
+        #expect(incompleteBootCheck.title.contains("7/8"))
+        #expect(incompleteBootCheck.detail.contains("AppleBt"))
+
+        // Universal standalone DMG .app: embedded Contents/Resources/wdk-signed discovered with NO sibling or /Volumes/w11-dev
+        let dmgAppURL = tmp.appendingPathComponent("Applications/AsiWin Installer.app", isDirectory: true)
+        let embeddedDrivers = dmgAppURL.appendingPathComponent("Contents/Resources/wdk-signed", isDirectory: true)
+        let embeddedHelpers = dmgAppURL.appendingPathComponent("Contents/Resources/helpers", isDirectory: true)
+        try fm.createDirectory(at: embeddedDrivers, withIntermediateDirectories: true)
+        try fm.createDirectory(at: embeddedHelpers, withIntermediateDirectories: true)
+        for name in AssetInventory.expectedSignedDriverBundles {
+            let sub = embeddedDrivers.appendingPathComponent(name, isDirectory: true)
+            try fm.createDirectory(at: sub, withIntermediateDirectories: true)
+            try Data("sys".utf8).write(to: sub.appendingPathComponent("\(name).sys"))
+            try Data("inf".utf8).write(to: sub.appendingPathComponent("\(name).inf"))
+            try Data("cat".utf8).write(to: sub.appendingPathComponent("\(name.lowercased()).cat"))
+        }
+        try Data("# guard".utf8).write(to: embeddedHelpers.appendingPathComponent("harden_windows_update.ps1"))
+        let embeddedInv = ImageInspector.discoverAssets(
+            hardware: m2Hw,
+            customRepoRoot: nil,
+            bundleURL: dmgAppURL,
+            volumesRoot: emptyVols,
+            includeSystemFallbacks: false
+        )
+        #expect(embeddedInv.signedDriversDir == embeddedDrivers.standardizedFileURL.path)
+        #expect(embeddedInv.signedDriverCount == 8)
+        #expect(embeddedInv.appleBtBundlePresent)
+        #expect(embeddedInv.hasCompleteDriverSet)
+        #expect(embeddedInv.bootGuardScriptPath == embeddedHelpers.appendingPathComponent("harden_windows_update.ps1").standardizedFileURL.path)
+
+        // Backward-compatible Codable decode of legacy AssetInventory JSON (without signedDriverNames / appleBtBundlePresent)
+        let legacyJson = """
+        {"bootBinValid":true,"bootBinSummary":"OK","signedDriverCount":8,"vulkanIcdPresent":true}
+        """.data(using: .utf8)!
+        let decodedLegacy = try JSONDecoder().decode(AssetInventory.self, from: legacyJson)
+        #expect(decodedLegacy.signedDriverCount == 8)
+        #expect(decodedLegacy.signedDriverNames.isEmpty)
+        #expect(!decodedLegacy.appleBtBundlePresent)
+        #expect(decodedLegacy.hasCompleteDriverSet)
+
+        // Plan must stage asiwin_diag.exe cleanly and pass SafetyPolicy
+        let plan = try #require(SafetyPolicy.computeAutoPartitionPlan(container: makeContainer(totalGiB: 500, freeGiB: 200), requestedWinGiB: nil, autoSelect: true))
+        let cmds = SafetyPolicy.buildExecutionPlan(hardware: m2Hw, image: nil, plan: plan, assets: inv, options: InstallOptions())
+        #expect(cmds.contains { $0.arguments.contains("/Volumes/ASIWIN_TMP/AsiWinStaging/Tools/asiwin_diag.exe") })
+        for cmd in cmds {
+            #expect(SafetyPolicy.validateCommandSafety(cmd), "Wave 4 command failed SafetyPolicy: \(cmd.renderedCommandLine)")
+        }
+
+        // Phase-2 WinPE script stages AsiWinAgent.exe, asiwin_diag.exe, boot.bin, and AppleWlanBt\firmware\brcm
+        let manifest = Phase2DeployGenerator.makeDeployManifest(hardware: m2Hw, image: nil, options: InstallOptions())
+        let ps1 = Phase2DeployGenerator.renderPhase2WinPEDeployScript(manifest: manifest)
+        #expect(ps1.contains("AppleWlanBt\\firmware\\brcm"))
+        #expect(ps1.contains("AppleBt\\AppleBt.inf"))
+        #expect(ps1.contains("W:\\AsiWin\\AsiWinAgent.exe"))
+        #expect(ps1.contains("W:\\AsiWin\\asiwin_diag.exe"))
+
+        // VendorFirmwareExtractor emits BCM4387C2 BT aliases probed by AppleBt (apple_bt_pcie.c)
+        let fwRoot = tmp.appendingPathComponent("fw-root", isDirectory: true)
+        let btDir = fwRoot.appendingPathComponent("bluetooth", isDirectory: true)
+        try fm.createDirectory(at: btDir, withIntermediateDirectories: true)
+        try Data("BTFW".utf8).write(to: btDir.appendingPathComponent("bcm4387c2_snake.bin"))
+        try Data("BTPTB".utf8).write(to: btDir.appendingPathComponent("brcmbt4387c2-apple,snake-X3.ptb"))
+        let fwOut = tmp.appendingPathComponent("fw-out", isDirectory: true)
+        let id15 = IODeviceTreeIdentity(hwModel: "Mac14,15", boardId: "j415", wlanBoardCodename: "snake", antennaSku: "X3")
+        _ = try VendorFirmwareExtractor.extractLocalVendorFirmware(identity: id15, to: fwOut, searchRoots: [fwRoot], dryRun: false)
+        #expect(fm.fileExists(atPath: fwOut.appendingPathComponent("brcm/brcmbt4387c2-apple,hokkaido-u.bin").path))
+        #expect(fm.fileExists(atPath: fwOut.appendingPathComponent("brcm/brcmbt4387c2-apple,hokkaido-u.ptb").path))
+        #expect(fm.fileExists(atPath: fwOut.appendingPathComponent("brcm/brcmfmac4387c2-pcie.ptb").path))
+
+        // Live dev volume check when /Volumes/w11-dev/drivers-build/wdk-signed is mounted
+        let liveWdk = "/Volumes/w11-dev/drivers-build/wdk-signed"
+        if fm.fileExists(atPath: liveWdk) {
+            let liveInv = ImageInspector.discoverAssets(
+                hardware: m2Hw,
+                customRepoRoot: nil,
+                bundleURL: tmp.appendingPathComponent("NoSibling.app"),
+                volumesRoot: emptyVols,
+                includeSystemFallbacks: true
+            )
+            #expect(liveInv.signedDriverCount >= 8)
+            #expect(liveInv.signedInfCount >= 8)
+            #expect(liveInv.appleBtBundlePresent)
+            #expect(liveInv.appleBtInfPresent)
+            #expect(liveInv.hasCompleteDriverSet)
+            #expect(liveInv.missingExpectedDriverBundles.isEmpty)
+            for expected in AssetInventory.expectedSignedDriverBundles {
+                #expect(liveInv.signedDriverNames.contains(expected), "Missing live signed driver bundle: \(expected)")
+            }
+        }
+    }
+}

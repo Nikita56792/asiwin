@@ -1,0 +1,1490 @@
+import Foundation
+
+public enum SafetyPolicy {
+    public static let gibBytes: UInt64 = 1_073_741_824
+    public static let mibBytes: UInt64 = 1_048_576
+    public static let autoMaxWindowsGiB: Double = 128.0
+
+    private static let forbiddenShellTokens: [String] = [
+        ";", "|", "&", "`", "$(", "\n", "\r", ">", "<", "\0"
+    ]
+
+    private static let protectedExactPaths: [String] = [
+        "/Volumes/w11-dev/images/winram.img",
+        "/Volumes/w11-dev/images/win11-arm64-installed.qcow2"
+    ]
+
+    private static let protectedRootPrefixes: [String] = [
+        "/System",
+        "/Preboot"
+    ]
+
+    private static let mutatingExecutables: Set<String> = [
+        "rm", "dd", "cp", "mv", "diskutil", "newfs_msdos", "mkntfs",
+        "kmutil", "chmod", "chown", "touch", "mkdir", "truncate", "rsync",
+        "wimlib-imagex", "qemu-img", "asiwin-qcow2-raw", "tee"
+    ]
+
+    private static let shellExecutables: Set<String> = [
+        "sh", "bash", "zsh", "dash", "fish", "csh", "tcsh"
+    ]
+
+    private static let forbiddenDiskutilSubcommands: Set<String> = [
+        "erasedisk", "zerodisk", "randomdisk", "secureerase", "partitiondisk"
+    ]
+
+    private static let protectedVolumeNames: Set<String> = [
+        "macintosh hd", "win11", "winesp", "asiwin", "preboot", "recovery", "vm", "system", "data"
+    ]
+
+    // MARK: - Partition Sizing Math (HASE 25 GiB Free Reserve Floor + Two-Stage Native GPT Layout)
+
+    public static func computeStagingPartitionBytes(
+        for image: WindowsImageInfo?,
+        assets: AssetInventory? = nil
+    ) -> UInt64 {
+        let _ = assets
+        guard let img = image else {
+            return PartitionPlan.defaultStagingBytes
+        }
+        switch img.kind {
+        case .iso, .wim, .esd:
+            if img.fileSizeBytes > 6 * gibBytes {
+                return 10 * gibBytes
+            } else if img.fileSizeBytes > 5 * gibBytes {
+                return 9 * gibBytes
+            }
+            return PartitionPlan.minStagingBytes
+        case .qcow2, .rawImg, .unknown:
+            return PartitionPlan.defaultStagingBytes
+        }
+    }
+
+    public static func clampedStagingBytes(_ rawBytes: UInt64) -> UInt64 {
+        min(max(rawBytes, PartitionPlan.minStagingBytes), PartitionPlan.maxStagingBytes)
+    }
+
+    public static func maxSafeWindowsGiB(
+        for container: DiskContainerInfo?,
+        stagingBytes: UInt64 = PartitionPlan.defaultStagingBytes
+    ) -> Double {
+        guard let container else { return 0.0 }
+        let effectiveStaging = clampedStagingBytes(stagingBytes)
+        let effectiveFree = container.effectiveFreeBytesAfterCleanup
+        let reserve = PartitionPlan.minMacOSFreeReserveBytes
+        guard effectiveFree > reserve else { return 0.0 }
+        let logicalCarvable = effectiveFree - reserve
+        let physicalCarvable = container.physicalShrinkableBytes ?? logicalCarvable
+        let maxCarvable = min(logicalCarvable, physicalCarvable)
+        let overhead = PartitionPlan.defaultWinEspBytes + effectiveStaging + PartitionPlan.defaultStubOsBytes
+        guard maxCarvable > overhead else { return 0.0 }
+        let availableForWin11 = min(maxCarvable - overhead, PartitionPlan.maxWindowsSizeBytes)
+        return floor(Double(availableForWin11) / Double(gibBytes))
+    }
+
+    public static func computeAutoPartitionPlan(
+        container: DiskContainerInfo,
+        requestedWinGiB: Double?,
+        autoSelect: Bool,
+        stagingBytes: UInt64 = PartitionPlan.defaultStagingBytes
+    ) -> PartitionPlan? {
+        let reserve = PartitionPlan.minMacOSFreeReserveBytes
+        let winEsp = PartitionPlan.defaultWinEspBytes
+        let stubOs = PartitionPlan.defaultStubOsBytes
+        let effectiveStaging = clampedStagingBytes(stagingBytes)
+        let minWin = PartitionPlan.minWindowsSizeBytes
+        let effectiveTotal = container.effectiveTotalBytesAfterCleanup
+        let effectiveFree = container.effectiveFreeBytesAfterCleanup
+
+        guard effectiveFree >= reserve + winEsp + effectiveStaging + stubOs + minWin else {
+            return nil
+        }
+
+        let maxSafeGiB = maxSafeWindowsGiB(for: container, stagingBytes: effectiveStaging)
+        let minSafeGiB = Double(minWin) / Double(gibBytes)
+        guard maxSafeGiB >= minSafeGiB else {
+            return nil
+        }
+
+        let chosenGiB: Double
+        if autoSelect || requestedWinGiB == nil {
+            if maxSafeGiB >= 90.0 {
+                chosenGiB = 64.0
+            } else if maxSafeGiB >= 60.0 {
+                chosenGiB = 55.0
+            } else {
+                chosenGiB = min(max(floor(maxSafeGiB), minSafeGiB), autoMaxWindowsGiB)
+            }
+        } else {
+            let requested = floor(requestedWinGiB ?? minSafeGiB)
+            chosenGiB = min(max(requested, minSafeGiB), maxSafeGiB)
+        }
+
+        let win11Bytes = UInt64(chosenGiB) * gibBytes
+        guard win11Bytes >= minWin, win11Bytes <= PartitionPlan.maxWindowsSizeBytes else { return nil }
+
+        let totalCarved = effectiveStaging + winEsp + win11Bytes + stubOs
+        guard effectiveFree >= totalCarved + reserve,
+              effectiveTotal > totalCarved else {
+            return nil
+        }
+
+        if let physicalCarvable = container.physicalShrinkableBytes, totalCarved > physicalCarvable {
+            return nil
+        }
+
+        let targetMacOSBytes = effectiveTotal - totalCarved
+        let remainingFree = effectiveFree - totalCarved
+        guard remainingFree >= reserve else { return nil }
+
+        return PartitionPlan(
+            apfsPhysicalStore: container.apfsPhysicalStore,
+            targetVolumeName: container.volumeName,
+            currentContainerBytes: effectiveTotal,
+            targetMacOSContainerBytes: targetMacOSBytes,
+            winEspBytes: winEsp,
+            win11Bytes: win11Bytes,
+            stagingBytes: effectiveStaging,
+            stagingVolumeName: PartitionPlan.stagingVolumeName,
+            stagingFormat: PartitionPlan.defaultStagingFormat,
+            stubOsBytes: stubOs,
+            stubOsVolumeName: PartitionPlan.stubOsVolumeName,
+            stubOsFormat: PartitionPlan.stubOsFormat,
+            macOSRemainingFreeBytes: remainingFree,
+            isAutoSelected: autoSelect
+        )
+    }
+
+    // MARK: - Command Safety Validation
+
+    public static func validateCommandSafety(_ cmd: PlannedCommand) -> Bool {
+        let exe = cmd.executable.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !exe.isEmpty, exe.hasPrefix("/") else { return false }
+
+        let exeName = URL(fileURLWithPath: exe).lastPathComponent.lowercased()
+
+        // Reject shell metacharacters, quotes, tabs, and path traversal in executable.
+        // Spaces in parent bundle directories (e.g. "AsiWin Installer.app" or "Samsung SSD")
+        // are allowed ONLY for our embedded first-party helper binary (`asiwin-qcow2-raw`).
+        if containsForbiddenShellToken(exe) || containsPathTraversal(exe) ||
+            exe.contains("'") || exe.contains("\"") || exe.contains("\t") {
+            return false
+        }
+        if exe.contains(" ") && exeName != "asiwin-qcow2-raw" {
+            return false
+        }
+
+        // Disallow raw shell wrappers (`sh -c ...`) in planned commands
+        if shellExecutables.contains(exeName) {
+            return false
+        }
+
+        // Reject shell metacharacters and path traversal in every argument
+        for arg in cmd.arguments {
+            if containsForbiddenShellToken(arg) || containsPathTraversal(arg) {
+                return false
+            }
+        }
+
+        let isMutating = cmd.destructive || mutatingExecutables.contains(exeName)
+
+        // Identify write-target arguments for fine-grained checks
+        let writeTargets = extractWriteTargetArguments(exeName: exeName, arguments: cmd.arguments)
+        for target in writeTargets {
+            if isProtectedPath(target) {
+                return false
+            }
+        }
+
+        // For any destructive or mutating command, also block /System, /Preboot, source/, and winram.img anywhere
+        if isMutating {
+            for arg in cmd.arguments {
+                let candidate = extractPathValue(from: arg)
+                if isStrictlyForbiddenInMutatingCommand(candidate) {
+                    return false
+                }
+                // For commands other than read-source QCOW2 converters, block win11-arm64-installed.qcow2 too
+                if exeName != "qemu-img" && exeName != "asiwin-qcow2-raw" && isProtectedExactFile(candidate) {
+                    return false
+                }
+            }
+        }
+
+        // Even non-destructive commands must never target /System, /Preboot, or source/ via output flags
+        for (idx, arg) in cmd.arguments.enumerated() {
+            if (arg == "--out" || arg == "-o" || arg == "--output"), idx + 1 < cmd.arguments.count {
+                if isProtectedPath(cmd.arguments[idx + 1]) {
+                    return false
+                }
+            }
+            if arg.hasPrefix("of=") {
+                let outPath = String(arg.dropFirst(3))
+                if isProtectedPath(outPath) {
+                    return false
+                }
+            }
+        }
+
+        // Guard kmutil configure-boot: Apple 1TR kmutil REJECTS NTFS (/Volumes/WIN11) and must NEVER target Macintosh HD
+        if exeName == "kmutil" {
+            for (idx, arg) in cmd.arguments.enumerated() where arg == "-v" && idx + 1 < cmd.arguments.count {
+                let targetVol = normalizePath(cmd.arguments[idx + 1])
+                if targetVol != StubOSManager.stubMountPoint {
+                    return false
+                }
+            }
+        }
+
+        // Guard dangerous diskutil operations (whole-disk erasures, APFS deletions, or erasing protected volumes)
+        if exeName == "diskutil", let sub = cmd.arguments.first?.lowercased() {
+            if forbiddenDiskutilSubcommands.contains(sub) {
+                return false
+            }
+            if sub == "apfs", cmd.arguments.count >= 2 {
+                let apfsSub = cmd.arguments[1].lowercased()
+                if apfsSub == "deletecontainer" || apfsSub == "deletevolume" || apfsSub == "deletevolumegroup" {
+                    return false
+                }
+            }
+            if sub == "erasevolume" {
+                for arg in cmd.arguments.dropFirst() {
+                    let norm = normalizePath(arg).lowercased()
+                    let leaf = URL(fileURLWithPath: norm).lastPathComponent.lowercased()
+                    if protectedVolumeNames.contains(norm) || protectedVolumeNames.contains(leaf) {
+                        return false
+                    }
+                    // Never allow erasing Apple Silicon internal macOS system slices (disk0s1..3)
+                    if leaf == "disk0s1" || leaf == "disk0s2" || leaf == "disk0s3" {
+                        return false
+                    }
+                }
+            }
+        }
+
+        return true
+    }
+
+    public static func validateReclaimCommandSafety(
+        _ cmd: PlannedCommand,
+        staging: StagingPartitionInfo,
+        expectedStagingGuid: String? = nil,
+        protectedGuids: Set<String> = []
+    ) -> Bool {
+        guard validateCommandSafety(cmd) else { return false }
+
+        // Staging target MUST be strictly ASIWIN_TMP, pass GUID & protected-partition verification,
+        // and NEVER be the APFS store or any disk0s1..3 system slice.
+        let verification = StagingReclaimManager.verifySafeReclaimTarget(
+            staging: staging,
+            expectedStagingGuid: expectedStagingGuid,
+            protectedGuids: protectedGuids,
+            requireCompletionMarker: false
+        )
+        guard verification.isSafeToReclaim else { return false }
+
+        let exe = cmd.executable.trimmingCharacters(in: .whitespacesAndNewlines)
+        switch exe {
+        case "/usr/sbin/diskutil":
+            guard let sub = cmd.arguments.first else { return false }
+            switch sub {
+            case "info":
+                return cmd.arguments.count == 2 && cmd.arguments[1] == staging.deviceIdentifier
+            case "list":
+                return cmd.arguments.count == 2 && cmd.arguments[1] == staging.physicalDisk
+            case "eraseVolume":
+                // ONLY exact non-destructive-to-macOS free-space erase of the verified ASIWIN_TMP slice
+                return cmd.arguments.count == 4 &&
+                    cmd.arguments[1] == "free" &&
+                    cmd.arguments[2] == "none" &&
+                    cmd.arguments[3] == staging.deviceIdentifier
+            case "apfs":
+                // ONLY expanding the verified APFS container store back to full available space ("0")
+                return cmd.arguments.count == 4 &&
+                    cmd.arguments[1] == "resizeContainer" &&
+                    cmd.arguments[2] == staging.apfsPhysicalStore &&
+                    cmd.arguments[3] == "0"
+            default:
+                return false
+            }
+
+        case "/bin/launchctl":
+            guard cmd.arguments.count == 3,
+                  cmd.arguments[0] == "bootout",
+                  cmd.arguments[1].hasPrefix("gui/") else {
+                return false
+            }
+            let plistPath = normalizePath(cmd.arguments[2])
+            return plistPath.hasSuffix("/\(StagingReclaimManager.launchAgentLabel).plist")
+
+        case "/bin/rm":
+            guard cmd.arguments.count == 2, cmd.arguments[0] == "-f" else { return false }
+            let target = normalizePath(cmd.arguments[1])
+            return target.hasSuffix("/\(StagingReclaimManager.launchAgentLabel).plist") ||
+                target.hasSuffix("/\(StagingReclaimManager.reclaimScriptFileName)")
+
+        default:
+            return false
+        }
+    }
+
+    private static func isPartitionSliceIdentifier(_ dev: String) -> Bool {
+        dev.range(of: #"^disk\d+s\d+$"#, options: .regularExpression) != nil
+    }
+
+    public static func buildReclaimPlan(
+        staging: StagingPartitionInfo,
+        homeDirectory: URL = FileManager.default.homeDirectoryForCurrentUser
+    ) -> [PlannedCommand] {
+        var commands: [PlannedCommand] = []
+        let plistPath = StagingReclaimManager.launchAgentPlistURL(homeDirectory: homeDirectory).path
+
+        commands.append(PlannedCommand(
+            stage: .verify,
+            description: "Проверка временного раздела \(staging.volumeName) (\(staging.deviceIdentifier)) перед очисткой",
+            executable: "/usr/sbin/diskutil",
+            arguments: ["info", staging.deviceIdentifier],
+            requiresRoot: false,
+            destructive: false
+        ))
+        commands.append(PlannedCommand(
+            stage: .partition,
+            description: "Безопасное удаление ТОЛЬКО временного раздела \(staging.volumeName) (\(staging.deviceIdentifier))",
+            executable: "/usr/sbin/diskutil",
+            arguments: ["eraseVolume", "free", "none", staging.deviceIdentifier],
+            requiresRoot: true,
+            destructive: true
+        ))
+        commands.append(PlannedCommand(
+            stage: .partition,
+            description: "Расширение APFS контейнера \(staging.apfsPhysicalStore) для возврата места в macOS",
+            executable: "/usr/sbin/diskutil",
+            arguments: ["apfs", "resizeContainer", staging.apfsPhysicalStore, "0"],
+            requiresRoot: true,
+            destructive: true
+        ))
+
+        if staging.launchAgentInstalled {
+            commands.append(PlannedCommand(
+                stage: .verify,
+                description: "Выгрузка LaunchAgent \(StagingReclaimManager.launchAgentLabel)",
+                executable: "/bin/launchctl",
+                arguments: ["bootout", "gui/\(getuid())", plistPath],
+                requiresRoot: false,
+                destructive: false
+            ))
+            commands.append(PlannedCommand(
+                stage: .verify,
+                description: "Удаление файла LaunchAgent \(StagingReclaimManager.launchAgentLabel).plist",
+                executable: "/bin/rm",
+                arguments: ["-f", plistPath],
+                requiresRoot: false,
+                destructive: true
+            ))
+        }
+
+        return commands
+    }
+
+    // MARK: - Previous Aborted Install Residue Cleanup Plan & Safety Gate
+
+    public static func validateLeftoverCleanupCommandSafety(
+        _ cmd: PlannedCommand,
+        residue: PreviousInstallResidue
+    ) -> Bool {
+        guard validateCommandSafety(cmd) else { return false }
+        guard isPartitionSliceIdentifier(residue.apfsPhysicalStore) else { return false }
+
+        let allowedSlices = Set(residue.slices.map(\.deviceIdentifier)).filter { slice in
+            guard isPartitionSliceIdentifier(slice),
+                  slice != residue.apfsPhysicalStore else { return false }
+            if residue.physicalDisk == "disk0",
+               let num = HardwareInspector.sliceNumber(from: slice),
+               num <= 3 {
+                return false
+            }
+            return true
+        }
+
+        let exe = cmd.executable.trimmingCharacters(in: .whitespacesAndNewlines)
+        switch exe {
+        case "/usr/sbin/diskutil":
+            guard let sub = cmd.arguments.first else { return false }
+            switch sub {
+            case "info":
+                return cmd.arguments.count == 2 && allowedSlices.contains(cmd.arguments[1])
+            case "list":
+                return cmd.arguments.count == 2 && cmd.arguments[1] == residue.physicalDisk
+            case "eraseVolume":
+                return cmd.arguments.count == 4 &&
+                    cmd.arguments[1] == "free" &&
+                    cmd.arguments[2] == "none" &&
+                    allowedSlices.contains(cmd.arguments[3])
+            case "apfs":
+                return cmd.arguments.count == 4 &&
+                    cmd.arguments[1] == "resizeContainer" &&
+                    cmd.arguments[2] == residue.apfsPhysicalStore &&
+                    cmd.arguments[3] == "0"
+            default:
+                return false
+            }
+
+        case "/bin/launchctl":
+            guard cmd.arguments.count == 3,
+                  cmd.arguments[0] == "bootout",
+                  cmd.arguments[1].hasPrefix("gui/") else {
+                return false
+            }
+            let plistPath = normalizePath(cmd.arguments[2])
+            return plistPath.hasSuffix("/\(StagingReclaimManager.launchAgentLabel).plist")
+
+        case "/bin/rm":
+            guard cmd.arguments.count == 2, cmd.arguments[0] == "-f" else { return false }
+            let target = normalizePath(cmd.arguments[1])
+            return target.hasSuffix("/\(StagingReclaimManager.launchAgentLabel).plist") ||
+                target.hasSuffix("/\(StagingReclaimManager.reclaimScriptFileName)")
+
+        default:
+            return false
+        }
+    }
+
+    public static func buildLeftoverCleanupPlan(
+        residue: PreviousInstallResidue,
+        homeDirectory: URL = FileManager.default.homeDirectoryForCurrentUser
+    ) -> [PlannedCommand] {
+        var commands: [PlannedCommand] = []
+        let plistPath = StagingReclaimManager.launchAgentPlistURL(homeDirectory: homeDirectory).path
+        let scriptPath = StagingReclaimManager.reclaimScriptURL(homeDirectory: homeDirectory).path
+
+        for slice in residue.slices {
+            commands.append(PlannedCommand(
+                stage: .partition,
+                description: "Удаление остаточного раздела \(slice.volumeName) (\(slice.deviceIdentifier), \(ByteFormat.gib(slice.sizeBytes)))",
+                executable: "/usr/sbin/diskutil",
+                arguments: ["eraseVolume", "free", "none", slice.deviceIdentifier],
+                requiresRoot: true,
+                destructive: true
+            ))
+        }
+
+        commands.append(PlannedCommand(
+            stage: .partition,
+            description: "Расширение APFS контейнера \(residue.apfsPhysicalStore) для полного возврата места в macOS",
+            executable: "/usr/sbin/diskutil",
+            arguments: ["apfs", "resizeContainer", residue.apfsPhysicalStore, "0"],
+            requiresRoot: true,
+            destructive: true
+        ))
+
+        if FileManager.default.fileExists(atPath: plistPath) {
+            commands.append(PlannedCommand(
+                stage: .verify,
+                description: "Выгрузка LaunchAgent \(StagingReclaimManager.launchAgentLabel)",
+                executable: "/bin/launchctl",
+                arguments: ["bootout", "gui/\(getuid())", plistPath],
+                requiresRoot: false,
+                destructive: false
+            ))
+            commands.append(PlannedCommand(
+                stage: .verify,
+                description: "Удаление файла LaunchAgent \(StagingReclaimManager.launchAgentLabel).plist",
+                executable: "/bin/rm",
+                arguments: ["-f", plistPath],
+                requiresRoot: false,
+                destructive: true
+            ))
+        }
+        if FileManager.default.fileExists(atPath: scriptPath) {
+            commands.append(PlannedCommand(
+                stage: .verify,
+                description: "Удаление скрипта \(StagingReclaimManager.reclaimScriptFileName)",
+                executable: "/bin/rm",
+                arguments: ["-f", scriptPath],
+                requiresRoot: false,
+                destructive: true
+            ))
+        }
+
+        commands.append(PlannedCommand(
+            stage: .verify,
+            description: "Проверка восстановленной таблицы разделов на \(residue.physicalDisk)",
+            executable: "/usr/sbin/diskutil",
+            arguments: ["list", residue.physicalDisk],
+            requiresRoot: false,
+            destructive: false
+        ))
+
+        return commands
+    }
+
+    private static func containsForbiddenShellToken(_ text: String) -> Bool {
+        for token in forbiddenShellTokens where text.contains(token) {
+            return true
+        }
+        return false
+    }
+
+    private static func containsPathTraversal(_ text: String) -> Bool {
+        let candidate = extractPathValue(from: text)
+        if candidate == ".." || candidate.hasPrefix("../") || candidate.hasSuffix("/..") || candidate.contains("/../") {
+            return true
+        }
+        return false
+    }
+
+    private static func extractPathValue(from arg: String) -> String {
+        if arg.hasPrefix("of=") || arg.hasPrefix("if=") {
+            return String(arg.dropFirst(3))
+        }
+        if let eqIdx = arg.firstIndex(of: "="), arg.hasPrefix("--") {
+            return String(arg[arg.index(after: eqIdx)...])
+        }
+        return arg
+    }
+
+    private static func extractWriteTargetArguments(exeName: String, arguments: [String]) -> [String] {
+        var targets: [String] = []
+        switch exeName {
+        case "cp", "mv", "rsync", "qemu-img", "asiwin-qcow2-raw", "wimlib-imagex":
+            if let last = arguments.last {
+                targets.append(last)
+            }
+        case "dd":
+            for arg in arguments where arg.hasPrefix("of=") {
+                targets.append(String(arg.dropFirst(3)))
+            }
+        case "rm", "diskutil", "newfs_msdos", "mkntfs", "kmutil", "chmod", "chown", "touch", "mkdir", "truncate", "tee":
+            targets.append(contentsOf: arguments.filter { !$0.hasPrefix("-") })
+        default:
+            for (idx, arg) in arguments.enumerated() {
+                if (arg == "--out" || arg == "-o" || arg == "--output"), idx + 1 < arguments.count {
+                    targets.append(arguments[idx + 1])
+                }
+            }
+        }
+        return targets
+    }
+
+    private static func isProtectedPath(_ rawPath: String) -> Bool {
+        let normalized = normalizePath(rawPath)
+        if isProtectedExactFile(normalized) { return true }
+        if isStrictlyForbiddenInMutatingCommand(normalized) { return true }
+        return false
+    }
+
+    private static func isProtectedExactFile(_ rawPath: String) -> Bool {
+        let normalized = normalizePath(rawPath)
+        for protected in protectedExactPaths {
+            if normalized == protected || normalized.hasPrefix(protected + "/") {
+                return true
+            }
+        }
+        return false
+    }
+
+    private static func isStrictlyForbiddenInMutatingCommand(_ rawPath: String) -> Bool {
+        let normalized = normalizePath(rawPath)
+        for prefix in protectedRootPrefixes {
+            if normalized == prefix || normalized.hasPrefix(prefix + "/") {
+                return true
+            }
+        }
+        if normalized == "/Volumes/w11-dev/images/winram.img" ||
+            normalized.hasSuffix("/winram.img") {
+            return true
+        }
+        if normalized == "source" ||
+            normalized.hasPrefix("source/") ||
+            normalized.contains("/source/") ||
+            normalized.hasSuffix("/source") {
+            return true
+        }
+        return false
+    }
+
+    private static func normalizePath(_ raw: String) -> String {
+        var cleaned = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        while cleaned.count > 1 && cleaned.hasSuffix("/") {
+            cleaned.removeLast()
+        }
+        return cleaned
+    }
+
+    // MARK: - Preflight Safety Checks
+
+    public static func evaluatePreflight(
+        hardware: HardwareSnapshot?,
+        image: WindowsImageInfo?,
+        plan: PartitionPlan?,
+        assets: AssetInventory?,
+        options: InstallOptions,
+        targetContainer: DiskContainerInfo? = nil
+    ) -> [PreflightCheckResult] {
+        var checks: [PreflightCheckResult] = []
+
+        // 1. Architecture
+        if let hw = hardware {
+            let isArm64 = hw.architecture.lowercased() == "arm64"
+            checks.append(PreflightCheckResult(
+                id: "arch",
+                title: "Архитектура Apple Silicon (ARM64)",
+                detail: isArm64
+                    ? "Обнаружен Apple Silicon (\(hw.architecture), \(hw.cpuBrand))."
+                    : "Неподдерживаемая архитектура: \(hw.architecture). Требуется ARM64.",
+                severity: isArm64 ? .pass : .blocker
+            ))
+
+            // 2. SoC Profile
+            if hw.socProfile.supported {
+                let verifiedNote = hw.socProfile.liveVerified
+                    ? "Подтверждён на реальном железе (L2/L4)."
+                    : "Поддерживаемый профиль (\(hw.socProfile.bootBinName)), рекомендована предварительная проверка в Dry-Run."
+                checks.append(PreflightCheckResult(
+                    id: "soc",
+                    title: "Профиль SoC: \(hw.socProfile.marketingName) (\(hw.socProfile.socId))",
+                    detail: "\(verifiedNote) Wi-Fi/BT: \(hw.socProfile.wifiChip).",
+                    severity: .pass
+                ))
+            } else {
+                checks.append(PreflightCheckResult(
+                    id: "soc",
+                    title: "Профиль SoC",
+                    detail: "Модель \(hw.modelIdentifier) не имеет проверенного профиля загрузчика.",
+                    severity: .blocker
+                ))
+            }
+
+            // 3. AC Power
+            if hw.onACPower {
+                let pct = hw.batteryPercent.map { " (заряд \($0)%)" } ?? ""
+                checks.append(PreflightCheckResult(
+                    id: "power",
+                    title: "Питание от сети",
+                    detail: "Подключён адаптер питания\(pct).",
+                    severity: .pass
+                ))
+            } else {
+                let pct = hw.batteryPercent.map { " (\($0)%)" } ?? ""
+                checks.append(PreflightCheckResult(
+                    id: "power",
+                    title: "Питание от батареи\(pct)",
+                    detail: "Рекомендуется подключить зарядное устройство перед изменением разделов APFS.",
+                    severity: .warning
+                ))
+            }
+
+            // 4. FileVault
+            if hw.fileVaultEnabled {
+                checks.append(PreflightCheckResult(
+                    id: "filevault",
+                    title: "FileVault активен",
+                    detail: "APFS resize поддерживается с FileVault, но операция может занять больше времени.",
+                    severity: .warning
+                ))
+            } else {
+                checks.append(PreflightCheckResult(
+                    id: "filevault",
+                    title: "FileVault отключён",
+                    detail: "Сжатие APFS контейнера пройдёт без дополнительного шифрования.",
+                    severity: .pass
+                ))
+            }
+
+            // 5. Time Machine Local Snapshots
+            if hw.localSnapshotsCount > 0 {
+                checks.append(PreflightCheckResult(
+                    id: "snapshots",
+                    title: "Локальные снимки Time Machine (\(hw.localSnapshotsCount))",
+                    detail: "Локальные снимки могут удерживать место в APFS. При нехватке места выполните `tmutil thinlocalsnapshots / 20000000000 4`.",
+                    severity: .warning
+                ))
+            } else {
+                checks.append(PreflightCheckResult(
+                    id: "snapshots",
+                    title: "Локальные снимки Time Machine",
+                    detail: "Локальных снимков не обнаружено — свободное место APFS доступно сразу.",
+                    severity: .pass
+                ))
+            }
+        } else {
+            checks.append(PreflightCheckResult(
+                id: "hardware_missing",
+                title: "Сканирование оборудования",
+                detail: "Данные о системе ещё не получены. Нажмите «Обновить».",
+                severity: .blocker
+            ))
+        }
+
+        // 6. APFS Free Space Floor (25 GiB hard safety reserve after ASIWIN_TMP + WINESP + WIN11 + AsiWin APFS Stub)
+        let activeContainer = targetContainer ?? hardware?.primaryContainer
+        if let plan = plan {
+            let reserveOK = plan.macOSRemainingFreeBytes >= PartitionPlan.minMacOSFreeReserveBytes
+            let winSizeOK = plan.win11Bytes >= PartitionPlan.minWindowsSizeBytes
+            let stagingOK = plan.stagingBytes >= PartitionPlan.minStagingBytes
+            let stubOK = plan.stubOsBytes >= PartitionPlan.defaultStubOsBytes
+            let qcowVirtualBytes = readQcow2VirtualSizeBytes(for: image)
+            // Account for GPT + APFS partition alignment (~4-16 MiB) by requiring >= 128 MiB headroom above virtual size
+            let fitsQcow2 = qcowVirtualBytes.map { plan.win11Bytes >= $0 + 128 * mibBytes } ?? true
+            if reserveOK && winSizeOK && stagingOK && stubOK && fitsQcow2 {
+                checks.append(PreflightCheckResult(
+                    id: "disk_space",
+                    title: "Резерв свободного места macOS (>= 25 ГБ)",
+                    detail: "Том \(plan.targetVolumeName): \(plan.stagingVolumeName) \(ByteFormat.gib(plan.stagingBytes)) (ExFAT, временный) + WINESP 300 МБ (EFI) + WIN11 \(ByteFormat.gib(plan.win11Bytes)) (4Kn NTFS) + \(plan.stubOsVolumeName) \(ByteFormat.gib(plan.stubOsBytes)) (APFS Stub). Остаток macOS: \(ByteFormat.gib(plan.macOSRemainingFreeBytes)) (после авто-возврата: \(ByteFormat.gib(plan.macOSFreeAfterReclaimBytes))).",
+                    severity: .pass
+                ))
+            } else if !fitsQcow2, let neededBytes = qcowVirtualBytes {
+                let minGiB = Int(ceil(Double(neededBytes + 128 * mibBytes) / Double(gibBytes)))
+                checks.append(PreflightCheckResult(
+                    id: "disk_space",
+                    title: "Раздел WIN11 меньше виртуального размера QCOW2",
+                    detail: "Выбран раздел WIN11 \(ByteFormat.gib(plan.win11Bytes)), а виртуальный размер образа \(image?.fileName ?? "QCOW2") составляет \(ByteFormat.gib(neededBytes)). Увеличьте размер WIN11 минимум до \(minGiB) ГБ.",
+                    severity: options.mode == .live ? .blocker : .warning
+                ))
+            } else {
+                checks.append(PreflightCheckResult(
+                    id: "disk_space",
+                    title: "Нарушен безопасный резерв macOS",
+                    detail: "Остаток свободного места macOS (\(ByteFormat.gib(plan.macOSRemainingFreeBytes))) ниже обязательного порога 25.0 ГБ с учётом ASIWIN_TMP + WINESP + WIN11 + AsiWin Stub.",
+                    severity: .blocker
+                ))
+            }
+        } else {
+            let stagingNeeded = computeStagingPartitionBytes(for: image, assets: assets)
+            let minCarveBytes = PartitionPlan.minWindowsSizeBytes + PartitionPlan.defaultWinEspBytes + stagingNeeded + PartitionPlan.defaultStubOsBytes
+            let minNeededBytes = minCarveBytes + PartitionPlan.minMacOSFreeReserveBytes
+            if let cont = activeContainer,
+               let physShrink = cont.physicalShrinkableBytes,
+               cont.effectiveFreeBytesAfterCleanup >= minNeededBytes,
+               physShrink < minCarveBytes {
+                checks.append(PreflightCheckResult(
+                    id: "disk_space",
+                    title: "APFS ограничивает сжатие тома (снимки Time Machine / кэш)",
+                    detail: "Логически свободно \(ByteFormat.gib(cont.effectiveFreeBytesAfterCleanup)), но ядро APFS сейчас позволяет сжать \(cont.apfsPhysicalStore) только на \(ByteFormat.gib(physShrink)) (нужно минимум \(ByteFormat.gib(minCarveBytes))). Освободите снимки в Терминале: `tmutil thinlocalsnapshots / 50000000000 4` и перезапустите проверку.",
+                    severity: .blocker
+                ))
+            } else {
+                let freeText = activeContainer.map { ByteFormat.gib($0.effectiveFreeBytesAfterCleanup) } ?? "неизвестно"
+                checks.append(PreflightCheckResult(
+                    id: "disk_space",
+                    title: "Недостаточно свободного места в APFS",
+                    detail: "Свободно: \(freeText). Для безопасной установки нужно минимум \(ByteFormat.gib(minNeededBytes)) (40 ГБ WIN11 + 300 МБ WINESP + \(ByteFormat.gib(stagingNeeded)) ASIWIN_TMP + 2.5 ГБ AsiWin Stub + 25 ГБ резерв macOS).",
+                    severity: .blocker
+                ))
+            }
+        }
+
+        // 7. Windows Image Verification
+        if let img = image {
+            if img.kind == .unknown {
+                checks.append(PreflightCheckResult(
+                    id: "image",
+                    title: "Формат образа Windows",
+                    detail: "Файл \(img.fileName) не распознан по сигнатуре (\(img.magicSummary)).",
+                    severity: .blocker
+                ))
+            } else if !img.isARM64Verified {
+                checks.append(PreflightCheckResult(
+                    id: "image",
+                    title: "Архитектура образа Windows",
+                    detail: "Образ \(img.fileName) не подтверждён как Windows 11 ARM64. Установка x64-образа на Apple Silicon невозможна.",
+                    severity: .blocker
+                ))
+            } else {
+                checks.append(PreflightCheckResult(
+                    id: "image",
+                    title: "Образ Windows 11 ARM64 подтверждён",
+                    detail: "\(img.fileName) (\(img.kind.displayBadge), \(ByteFormat.human(img.fileSizeBytes)), \(img.magicSummary)).",
+                    severity: .pass
+                ))
+            }
+        } else {
+            checks.append(PreflightCheckResult(
+                id: "image",
+                title: "Образ Windows 11 не выбран",
+                detail: "Выберите локальный файл .iso, .wim, .qcow2 или .img Windows 11 ARM64.",
+                severity: .blocker
+            ))
+        }
+
+        // 8. ASIBOOT0 & Signed Drivers (all 8 signed ARM64 WDK bundles incl. standalone AppleBt)
+        let expectedDrivers = AssetInventory.expectedSignedDriverCount
+        if let assets = assets {
+            if assets.bootBinValid && assets.hasCompleteDriverSet {
+                let btNote: String
+                if assets.appleBtBundlePresent {
+                    btNote = " (\(max(assets.signedInfCount, expectedDrivers)) INF, вкл. AppleBt.sys/AppleBt.inf)"
+                } else if assets.appleBtInfPresent {
+                    btNote = " (\(max(assets.signedInfCount, expectedDrivers)) INF, вкл. AppleBt.inf)"
+                } else {
+                    btNote = ""
+                }
+                let vkNote = assets.vulkanIcdPresent ? " + Vulkan ICD (AppleAgxVkIcd.dll)" : ""
+                let fwNote = assets.firmwarePackValid ? " + \(assets.firmwarePackSummary)" : ""
+                checks.append(PreflightCheckResult(
+                    id: "boot_assets",
+                    title: "Загрузчик ASIBOOT0 и драйверы готовы",
+                    detail: "\(assets.bootBinSummary). Подписанных драйверов: \(assets.signedDriverCount)/\(expectedDrivers)\(btNote)\(vkNote)\(fwNote).",
+                    severity: .pass
+                ))
+            } else if !assets.bootBinValid {
+                checks.append(PreflightCheckResult(
+                    id: "boot_assets",
+                    title: "Отсутствует валидный ASIBOOT0 boot.bin",
+                    detail: assets.bootBinSummary,
+                    severity: options.mode == .live ? .blocker : .warning
+                ))
+            } else {
+                let missing = assets.missingExpectedDriverBundles
+                let missingNote = missing.isEmpty ? "" : " Отсутствуют: \(missing.joined(separator: ", "))."
+                checks.append(PreflightCheckResult(
+                    id: "boot_assets",
+                    title: "Неполный набор подписанных драйверов (\(assets.signedDriverCount)/\(expectedDrivers))",
+                    detail: "\(assets.bootBinSummary). Рекомендуется полный комплект из \(expectedDrivers) WDK-драйверов.\(missingNote)",
+                    severity: .warning
+                ))
+            }
+        } else {
+            checks.append(PreflightCheckResult(
+                id: "boot_assets",
+                title: "Ассеты загрузчика и драйверов",
+                detail: "Инвентаризация ассетов ещё не завершена.",
+                severity: options.mode == .live ? .blocker : .warning
+            ))
+        }
+
+        // 9. Required CLI Tools
+        if let hw = hardware, let img = image {
+            switch img.kind {
+            case .iso, .wim, .esd:
+                // Two-Stage Native deployment stages ISO/WIM/ESD on ExFAT ASIWIN_TMP using built-in macOS tools
+                // and applies it natively inside Phase-2 WinPE via DISM onto 4Kn NTFS (ZERO FAT32 copy, ZERO Homebrew required!).
+                checks.append(PreflightCheckResult(
+                    id: "tools",
+                    title: "Двухэтапное нативное развёртывание (\(img.kind.rawValue) → ExFAT + Phase-2 WinPE DISM)",
+                    detail: "Используются встроенные утилиты macOS (`diskutil`, `hdiutil`, `cp`, `newfs_msdos`); форматирование 4Kn NTFS и `dism /Apply-Image` выполняются автоматически в Phase-2 WinPE без Homebrew.",
+                    severity: .pass
+                ))
+            case .qcow2:
+                if let path = hw.qemuImgPath {
+                    let isEmbedded = URL(fileURLWithPath: path).lastPathComponent.lowercased() == "asiwin-qcow2-raw"
+                    checks.append(PreflightCheckResult(
+                        id: "tools",
+                        title: isEmbedded ? "Встроенный конвертер QCOW2→RAW готов" : "Конвертер QCOW2→RAW готов (qemu-img)",
+                        detail: isEmbedded
+                            ? "Автоматически встроен в AsiWin Installer (без Homebrew/QEMU): \(path)"
+                            : path,
+                        severity: .pass
+                    ))
+                } else {
+                    checks.append(PreflightCheckResult(
+                        id: "tools",
+                        title: "Отсутствует встроенный конвертер QCOW2",
+                        detail: "В бандле AsiWin Installer не найден asiwin-qcow2-raw. Пересоберите приложение через installer/scripts/build_dmg.sh.",
+                        severity: options.mode == .live ? .blocker : .warning
+                    ))
+                }
+            case .rawImg, .unknown:
+                checks.append(PreflightCheckResult(
+                    id: "tools",
+                    title: "Инструменты развёртывания",
+                    detail: "Используются встроенные системные утилиты macOS (`diskutil`, `dd`).",
+                    severity: .pass
+                ))
+            }
+        }
+
+        // 10. Execution Mode Status
+        switch options.mode {
+        case .dryRun:
+            checks.append(PreflightCheckResult(
+                id: "exec_mode",
+                title: "Режим Dry-Run (без изменения диска)",
+                detail: "Все 6 этапов будут проверены и залогированы без записи на SSD и без изменения разделов macOS. EL2: \(options.computedEl2FlagsHex).",
+                severity: .pass
+            ))
+        case .live:
+            checks.append(PreflightCheckResult(
+                id: "exec_mode",
+                title: "Боевой режим (Live)",
+                detail: "Внимание: будут запрошены права администратора, сжат контейнер APFS и созданы разделы WINESP, WIN11 и временный ASIWIN_TMP (удаляется автоматически после установки). EL2: \(options.computedEl2FlagsHex).",
+                severity: .warning
+            ))
+        }
+
+        return checks
+    }
+
+    // MARK: - Transparent Execution Plan Builder
+
+    public static func buildExecutionPlan(
+        hardware: HardwareSnapshot?,
+        image: WindowsImageInfo?,
+        plan: PartitionPlan?,
+        assets: AssetInventory?,
+        options: InstallOptions,
+        targetContainer: DiskContainerInfo? = nil,
+        homeDirectory: URL = FileManager.default.homeDirectoryForCurrentUser,
+        stagingMetaDirectory: String = "/tmp/asiwin-stage-meta"
+    ) -> [PlannedCommand] {
+        var commands: [PlannedCommand] = []
+
+        let activeContainer = targetContainer ?? hardware?.primaryContainer
+        let physicalDisk = activeContainer?.physicalDisk ?? HardwareInspector.baseWholeDisk(from: plan?.apfsPhysicalStore ?? "disk0s2")
+        let apfsStore = plan?.apfsPhysicalStore ?? activeContainer?.apfsPhysicalStore ?? "disk0s2"
+        let targetMacOSBytes = plan?.targetMacOSContainerBytes ?? 0
+        let win11GiB = plan.map { Int($0.win11Bytes / gibBytes) } ?? Int(options.windowsSizeGiB)
+        let stagingBytes = plan?.stagingBytes ?? computeStagingPartitionBytes(for: image, assets: assets)
+        let stagingGiB = max(4, Int(stagingBytes / gibBytes))
+        let stagingVolName = plan?.stagingVolumeName ?? PartitionPlan.stagingVolumeName
+        let stagingFormat = plan?.stagingFormat ?? PartitionPlan.defaultStagingFormat
+        let win11Device = "/dev/r\(physicalDisk)s5"
+        let bootBinName = hardware?.socProfile.bootBinName ?? "asiwin-t8112-boot.bin"
+        let bootBinPath = assets?.bootBinPath ?? "/Volumes/w11-dev/images/\(bootBinName)"
+        let launchAgentPlistPath = StagingReclaimManager.launchAgentPlistURL(homeDirectory: homeDirectory).path
+
+        // Stage 1: Preflight (read-only)
+        commands.append(PlannedCommand(
+            stage: .preflight,
+            description: "Снимок текущего состояния APFS контейнера",
+            executable: "/usr/sbin/diskutil",
+            arguments: ["apfs", "list"],
+            requiresRoot: false,
+            destructive: false
+        ))
+        commands.append(PlannedCommand(
+            stage: .preflight,
+            description: "Проверка таблицы разделов GPT на \(physicalDisk)",
+            executable: "/usr/sbin/diskutil",
+            arguments: ["list", physicalDisk],
+            requiresRoot: false,
+            destructive: false
+        ))
+
+        let winEspBytes = plan?.winEspBytes ?? PartitionPlan.defaultWinEspBytes
+        let win11Bytes = plan?.win11Bytes ?? (UInt64(max(40, win11GiB)) * gibBytes)
+        let stubVolName = plan?.stubOsVolumeName ?? PartitionPlan.stubOsVolumeName
+        let stubFormat = plan?.stubOsFormat ?? PartitionPlan.stubOsFormat
+        let stubBytes = plan?.stubOsBytes ?? PartitionPlan.defaultStubOsBytes
+
+        // Stage 2: Two-Stage Native GPT Partitioning
+        // Preserves disk0s1 (Apple_APFS_ISC), disk0s2 (Macintosh HD, >= 25 GiB free), and disk0s3 (Recovery).
+        // Exact reclaim-friendly order:
+        //   1. ASIWIN_TMP (ExFAT, 8–10 GiB — immediately after Macintosh HD for seamless APFS reclaim!)
+        //   2. WINESP     (FAT32, 300 MiB, GPT type C12A7328-F81F-11D2-BA4B-00A0C93EC93B EFI System Partition)
+        //   3. WIN11      (Microsoft Basic Data, 40 GiB..1.8 TiB — formatted to native 4Kn NTFS /A:4096 inside Phase-2 WinPE by exact GPT GUID!)
+        //   4. AsiWin     (Apple_APFS, 2.5 GiB — Asahi-style Stub OS APFS container for Apple 1TR kmutil configure-boot!)
+        if let residue = activeContainer?.residue, residue.hasResidue {
+            for slice in residue.slices {
+                commands.append(PlannedCommand(
+                    stage: .partition,
+                    description: "Авто-очистка остаточного раздела прошлой установки \(slice.volumeName) (\(slice.deviceIdentifier))",
+                    executable: "/usr/sbin/diskutil",
+                    arguments: ["eraseVolume", "free", "none", slice.deviceIdentifier],
+                    requiresRoot: true,
+                    destructive: true
+                ))
+            }
+            commands.append(PlannedCommand(
+                stage: .partition,
+                description: "Возврат освобождённого места в APFS контейнер \(apfsStore) перед чистой разметкой",
+                executable: "/usr/sbin/diskutil",
+                arguments: ["apfs", "resizeContainer", apfsStore, "0"],
+                requiresRoot: true,
+                destructive: true
+            ))
+        }
+
+        commands.append(PlannedCommand(
+            stage: .partition,
+            description: "Безопасное сжатие APFS контейнера \(apfsStore) с сохранением резерва >= 25 ГБ",
+            executable: "/usr/sbin/diskutil",
+            arguments: ["apfs", "resizeContainer", apfsStore, "\(targetMacOSBytes)"],
+            requiresRoot: true,
+            destructive: true
+        ))
+        commands.append(PlannedCommand(
+            stage: .partition,
+            description: "Создание временного staging-раздела \(stagingVolName) (\(stagingGiB) ГБ, \(stagingFormat)) сразу после \(plan?.targetVolumeName ?? "Macintosh HD")",
+            executable: "/usr/sbin/diskutil",
+            arguments: ["addPartition", apfsStore, stagingFormat, stagingVolName, "\(stagingBytes)B"],
+            requiresRoot: true,
+            destructive: true
+        ))
+        commands.append(PlannedCommand(
+            stage: .partition,
+            description: "Создание системного EFI-раздела WINESP (300 МБ, GPT EFI \(PartitionPlan.winEspGptTypeGuid))",
+            executable: "/usr/sbin/diskutil",
+            arguments: ["addPartition", "/Volumes/\(stagingVolName)", "%\(PartitionPlan.winEspGptTypeGuid)%", "%noformat%", "\(winEspBytes)B"],
+            requiresRoot: true,
+            destructive: true
+        ))
+        commands.append(PlannedCommand(
+            stage: .partition,
+            description: "Создание раздела WIN11 (\(win11GiB) ГБ, Microsoft Basic Data — нативный 4Kn NTFS /A:4096 в Phase-2 WinPE по GPT GUID)",
+            executable: "/usr/sbin/diskutil",
+            arguments: ["addPartition", "/Volumes/WINESP", "ExFAT", "WIN11", "\(win11Bytes)B"],
+            requiresRoot: true,
+            destructive: true
+        ))
+        commands.append(PlannedCommand(
+            stage: .partition,
+            description: "Создание APFS Stub OS контейнера \(stubVolName) (\(ByteFormat.gib(stubBytes)), \(stubFormat)) для Apple 1TR kmutil",
+            executable: "/usr/sbin/diskutil",
+            arguments: ["addPartition", "/Volumes/WIN11", stubFormat, stubVolName, "0"],
+            requiresRoot: true,
+            destructive: true
+        ))
+
+        // Stage 3: Stage / Deploy Windows 11 ARM64 Image
+        // NEVER copy a >4 GiB install.wim/install.esd onto FAT32! Stage ISO/WIM/ESD cleanly onto ExFAT ASIWIN_TMP.
+        if let img = image {
+            switch img.kind {
+            case .iso:
+                commands.append(PlannedCommand(
+                    stage: .deployImage,
+                    description: "Монтирование ISO-образа Windows 11 ARM64 (только чтение)",
+                    executable: "/usr/bin/hdiutil",
+                    arguments: ["attach", "-readonly", "-nobrowse", "-mountpoint", "/Volumes/ASIWIN_ISO", img.path],
+                    requiresRoot: false,
+                    destructive: false
+                ))
+                commands.append(PlannedCommand(
+                    stage: .deployImage,
+                    description: "Подготовка каталога sources на ExFAT staging-разделе \(stagingVolName)",
+                    executable: "/bin/mkdir",
+                    arguments: ["-p", "/Volumes/\(stagingVolName)/AsiWinStaging/sources"],
+                    requiresRoot: true,
+                    destructive: true
+                ))
+                commands.append(PlannedCommand(
+                    stage: .deployImage,
+                    description: "Копирование sources (install.wim/esd + boot.wim) на ExFAT \(stagingVolName) без ограничения 4 ГБ FAT32",
+                    executable: "/bin/cp",
+                    arguments: ["-R", "/Volumes/ASIWIN_ISO/sources", "/Volumes/\(stagingVolName)/AsiWinStaging/"],
+                    requiresRoot: true,
+                    destructive: true
+                ))
+                commands.append(PlannedCommand(
+                    stage: .deployImage,
+                    description: "Подготовка каталогов Phase-2 WinPE на WINESP",
+                    executable: "/bin/mkdir",
+                    arguments: ["-p", "/Volumes/WINESP/EFI/Boot", "/Volumes/WINESP/EFI/Microsoft/Boot", "/Volumes/WINESP/sources"],
+                    requiresRoot: true,
+                    destructive: true
+                ))
+                commands.append(PlannedCommand(
+                    stage: .deployImage,
+                    description: "Копирование UEFI-загрузчика WinPE (bootaa64.efi) на WINESP",
+                    executable: "/bin/cp",
+                    arguments: ["/Volumes/ASIWIN_ISO/efi/boot/bootaa64.efi", "/Volumes/WINESP/EFI/Boot/bootaa64.efi"],
+                    requiresRoot: true,
+                    destructive: true
+                ))
+                commands.append(PlannedCommand(
+                    stage: .deployImage,
+                    description: "Копирование boot.sdi для Phase-2 WinPE на WINESP",
+                    executable: "/bin/cp",
+                    arguments: ["/Volumes/ASIWIN_ISO/boot/boot.sdi", "/Volumes/WINESP/EFI/Microsoft/Boot/boot.sdi"],
+                    requiresRoot: true,
+                    destructive: true
+                ))
+                commands.append(PlannedCommand(
+                    stage: .deployImage,
+                    description: "Копирование образа Phase-2 WinPE (boot.wim) на WINESP",
+                    executable: "/bin/cp",
+                    arguments: ["/Volumes/ASIWIN_ISO/sources/boot.wim", "/Volumes/WINESP/sources/boot.wim"],
+                    requiresRoot: true,
+                    destructive: true
+                ))
+                commands.append(PlannedCommand(
+                    stage: .deployImage,
+                    description: "Размонтирование ISO-образа",
+                    executable: "/usr/bin/hdiutil",
+                    arguments: ["detach", "/Volumes/ASIWIN_ISO"],
+                    requiresRoot: false,
+                    destructive: false
+                ))
+            case .wim:
+                commands.append(PlannedCommand(
+                    stage: .deployImage,
+                    description: "Подготовка каталога sources на ExFAT staging-разделе \(stagingVolName)",
+                    executable: "/bin/mkdir",
+                    arguments: ["-p", "/Volumes/\(stagingVolName)/AsiWinStaging/sources"],
+                    requiresRoot: true,
+                    destructive: true
+                ))
+                commands.append(PlannedCommand(
+                    stage: .deployImage,
+                    description: "Копирование install.wim (редакция #\(options.selectedWimIndex)) на ExFAT \(stagingVolName) для Phase-2 WinPE DISM",
+                    executable: "/bin/cp",
+                    arguments: [img.path, "/Volumes/\(stagingVolName)/AsiWinStaging/sources/install.wim"],
+                    requiresRoot: true,
+                    destructive: true
+                ))
+            case .esd:
+                commands.append(PlannedCommand(
+                    stage: .deployImage,
+                    description: "Подготовка каталога sources на ExFAT staging-разделе \(stagingVolName)",
+                    executable: "/bin/mkdir",
+                    arguments: ["-p", "/Volumes/\(stagingVolName)/AsiWinStaging/sources"],
+                    requiresRoot: true,
+                    destructive: true
+                ))
+                commands.append(PlannedCommand(
+                    stage: .deployImage,
+                    description: "Копирование install.esd (редакция #\(options.selectedWimIndex)) на ExFAT \(stagingVolName) для Phase-2 WinPE DISM",
+                    executable: "/bin/cp",
+                    arguments: [img.path, "/Volumes/\(stagingVolName)/AsiWinStaging/sources/install.esd"],
+                    requiresRoot: true,
+                    destructive: true
+                ))
+            case .qcow2:
+                let converter = hardware?.qemuImgPath ?? HardwareInspector.locateQcow2Converter() ?? "/opt/homebrew/bin/qemu-img"
+                let isEmbedded = URL(fileURLWithPath: converter).lastPathComponent.lowercased() == "asiwin-qcow2-raw"
+                // Embedded asiwin-qcow2-raw dynamically resolves the exact WIN11 slice via statfs,
+                // safely unmounts /Volumes/WIN11 to prevent EBUSY, verifies capacity, and writes aligned 4 MiB chunks.
+                let targetArg = isEmbedded ? "/Volumes/WIN11" : win11Device
+                commands.append(PlannedCommand(
+                    stage: .deployImage,
+                    description: isEmbedded
+                        ? "Развёртывание QCOW2 образа на раздел WIN11 (встроенный asiwin-qcow2-raw)"
+                        : "Развёртывание предустановленного QCOW2 образа на раздел WIN11",
+                    executable: converter,
+                    arguments: ["convert", "-p", "-f", "qcow2", "-O", "raw", img.path, targetArg],
+                    requiresRoot: true,
+                    destructive: true
+                ))
+            case .rawImg, .unknown:
+                commands.append(PlannedCommand(
+                    stage: .deployImage,
+                    description: "Поблочная запись RAW-образа Windows 11 на раздел WIN11",
+                    executable: "/bin/dd",
+                    arguments: ["if=\(img.path)", "of=\(win11Device)", "bs=4m"],
+                    requiresRoot: true,
+                    destructive: true
+                ))
+            }
+        }
+
+        // Stage 4: Drivers, Local vendorfw, Vulkan ICD, Boot Guard & Phase-2 WinPE Deploy Scripts on ExFAT ASIWIN_TMP
+        // Never writes into /Volumes/WIN11 from macOS: WIN11 is formatted to native 4Kn NTFS (/A:4096) in Phase-2 WinPE.
+        commands.append(PlannedCommand(
+            stage: .injectDrivers,
+            description: "Подготовка каталога staging на временном ExFAT-разделе \(stagingVolName)",
+            executable: "/bin/mkdir",
+            arguments: ["-p", "/Volumes/\(stagingVolName)/AsiWinStaging"],
+            requiresRoot: true,
+            destructive: true
+        ))
+
+        if options.extractMacFirmware {
+            // Prefer locally extracted host vendorfw (zero redistributed Apple blobs); fall back to validated pack if provided.
+            if let fwPackDir = assets?.firmwarePackDir, assets?.firmwarePackValid == true {
+                commands.append(PlannedCommand(
+                    stage: .injectDrivers,
+                    description: "Копирование пакета прошивок firmware-pack в staging-раздел \(stagingVolName)",
+                    executable: "/bin/cp",
+                    arguments: ["-R", fwPackDir, "/Volumes/\(stagingVolName)/AsiWinStaging/Firmware"],
+                    requiresRoot: true,
+                    destructive: true
+                ))
+            } else {
+                commands.append(PlannedCommand(
+                    stage: .injectDrivers,
+                    description: "Копирование локально извлечённых прошивок host Mac (vendorfw) на ExFAT \(stagingVolName)",
+                    executable: "/bin/cp",
+                    arguments: ["-R", "\(stagingMetaDirectory)/vendorfw", "/Volumes/\(stagingVolName)/AsiWinStaging/Firmware"],
+                    requiresRoot: true,
+                    destructive: true
+                ))
+            }
+        }
+
+        if options.injectSignedDrivers, let driversDir = assets?.signedDriversDir {
+            commands.append(PlannedCommand(
+                stage: .injectDrivers,
+                description: "Копирование \(assets?.signedDriverCount ?? AssetInventory.expectedSignedDriverCount) подписанных драйверов Apple Silicon (WDK) в \(stagingVolName)",
+                executable: "/bin/cp",
+                arguments: ["-R", driversDir, "/Volumes/\(stagingVolName)/AsiWinStaging/Drivers"],
+                requiresRoot: true,
+                destructive: true
+            ))
+        }
+
+        if options.injectVulkanICD, let driversDir = assets?.signedDriversDir {
+            let vkDir = URL(fileURLWithPath: driversDir).appendingPathComponent("AppleAgxVk").path
+            commands.append(PlannedCommand(
+                stage: .injectDrivers,
+                description: "Копирование Vulkan ICD (AppleAgxVkIcd.dll) в staging-раздел \(stagingVolName)",
+                executable: "/bin/cp",
+                arguments: ["-R", vkDir, "/Volumes/\(stagingVolName)/AsiWinStaging/VulkanICD"],
+                requiresRoot: true,
+                destructive: true
+            ))
+        }
+
+        if options.installBootGuard, let guardScript = assets?.bootGuardScriptPath {
+            commands.append(PlannedCommand(
+                stage: .injectDrivers,
+                description: "Копирование скрипта защиты Windows Update Boot Guard (harden_windows_update.ps1) в \(stagingVolName)",
+                executable: "/bin/cp",
+                arguments: [guardScript, "/Volumes/\(stagingVolName)/AsiWinStaging/harden_windows_update.ps1"],
+                requiresRoot: true,
+                destructive: true
+            ))
+        }
+
+        if let diagPath = assets?.asiwinDiagPath {
+            commands.append(PlannedCommand(
+                stage: .injectDrivers,
+                description: "Подготовка каталога утилит Tools в staging-разделе \(stagingVolName)",
+                executable: "/bin/mkdir",
+                arguments: ["-p", "/Volumes/\(stagingVolName)/AsiWinStaging/Tools"],
+                requiresRoot: true,
+                destructive: true
+            ))
+            commands.append(PlannedCommand(
+                stage: .injectDrivers,
+                description: "Копирование утилиты диагностики asiwin_diag.exe в \(stagingVolName)",
+                executable: "/bin/cp",
+                arguments: [diagPath, "/Volumes/\(stagingVolName)/AsiWinStaging/Tools/asiwin_diag.exe"],
+                requiresRoot: true,
+                destructive: true
+            ))
+        }
+
+        // Copy ASIWIN_DEPLOY.json + Phase-2 WinPE deploy script + Unattend.xml + startnet.cmd onto ExFAT ASIWIN_TMP
+        commands.append(PlannedCommand(
+            stage: .injectDrivers,
+            description: "Запись манифеста Phase-2 (\(Phase2DeployGenerator.deployManifestFileName) с GPT GUID) на \(stagingVolName)",
+            executable: "/bin/cp",
+            arguments: [
+                "\(stagingMetaDirectory)/\(Phase2DeployGenerator.deployManifestFileName)",
+                "/Volumes/\(stagingVolName)/\(Phase2DeployGenerator.deployManifestFileName)"
+            ],
+            requiresRoot: true,
+            destructive: true
+        ))
+        commands.append(PlannedCommand(
+            stage: .injectDrivers,
+            description: "Копирование скрипта Phase-2 WinPE (\(Phase2DeployGenerator.phase2ScriptFileName)) на \(stagingVolName)",
+            executable: "/bin/cp",
+            arguments: [
+                "\(stagingMetaDirectory)/\(Phase2DeployGenerator.phase2ScriptFileName)",
+                "/Volumes/\(stagingVolName)/AsiWinStaging/\(Phase2DeployGenerator.phase2ScriptFileName)"
+            ],
+            requiresRoot: true,
+            destructive: true
+        ))
+        commands.append(PlannedCommand(
+            stage: .injectDrivers,
+            description: "Копирование Unattend.xml (FinishSetup / OOBE) на \(stagingVolName)",
+            executable: "/bin/cp",
+            arguments: [
+                "\(stagingMetaDirectory)/\(Phase2DeployGenerator.unattendXmlFileName)",
+                "/Volumes/\(stagingVolName)/AsiWinStaging/\(Phase2DeployGenerator.unattendXmlFileName)"
+            ],
+            requiresRoot: true,
+            destructive: true
+        ))
+        commands.append(PlannedCommand(
+            stage: .injectDrivers,
+            description: "Копирование startnet.cmd для автозапуска Phase-2 WinPE на \(stagingVolName)",
+            executable: "/bin/cp",
+            arguments: [
+                "\(stagingMetaDirectory)/\(Phase2DeployGenerator.startnetCmdFileName)",
+                "/Volumes/\(stagingVolName)/AsiWinStaging/\(Phase2DeployGenerator.startnetCmdFileName)"
+            ],
+            requiresRoot: true,
+            destructive: true
+        ))
+
+        // Stage 5: Stage ASIBOOT0 Boot Stub, AsiWin APFS Stub OS (/Volumes/AsiWin + setup_1tr.sh), Install State & Reclaim LaunchAgent
+        commands.append(PlannedCommand(
+            stage: .stageBootStub,
+            description: "Создание каталогов EFI/ASIWIN и m1n1 на разделе WINESP",
+            executable: "/bin/mkdir",
+            arguments: ["-p", "/Volumes/WINESP/EFI/ASIWIN", "/Volumes/WINESP/m1n1"],
+            requiresRoot: true,
+            destructive: true
+        ))
+        commands.append(PlannedCommand(
+            stage: .stageBootStub,
+            description: "Копирование загрузчика ASIBOOT0 (\(bootBinName), WIN_FLAGS=\(options.standaloneWinFlagsHex)) на WINESP",
+            executable: "/bin/cp",
+            arguments: [bootBinPath, "/Volumes/WINESP/EFI/ASIWIN/\(bootBinName)"],
+            requiresRoot: true,
+            destructive: true
+        ))
+        commands.append(PlannedCommand(
+            stage: .stageBootStub,
+            description: "Зеркалирование ASIBOOT0 в /Volumes/WINESP/m1n1/boot.bin для автономного chainload m1n1-dev",
+            executable: "/bin/cp",
+            arguments: [bootBinPath, "/Volumes/WINESP/m1n1/boot.bin"],
+            requiresRoot: true,
+            destructive: true
+        ))
+        commands.append(PlannedCommand(
+            stage: .stageBootStub,
+            description: "Дублирование загрузчика \(bootBinName) в staging-раздел \(stagingVolName)",
+            executable: "/bin/cp",
+            arguments: [bootBinPath, "/Volumes/\(stagingVolName)/AsiWinStaging/\(bootBinName)"],
+            requiresRoot: true,
+            destructive: true
+        ))
+        commands.append(PlannedCommand(
+            stage: .stageBootStub,
+            description: "Подготовка структуры AsiWin APFS Stub OS (/Volumes/\(stubVolName)/System/Library/CoreServices)",
+            executable: "/bin/mkdir",
+            arguments: ["-p", "/Volumes/\(stubVolName)/System/Library/CoreServices"],
+            requiresRoot: true,
+            destructive: true
+        ))
+        commands.append(PlannedCommand(
+            stage: .stageBootStub,
+            description: "Запись SystemVersion.plist в AsiWin APFS Stub OS (/Volumes/\(stubVolName))",
+            executable: "/bin/cp",
+            arguments: [
+                "\(stagingMetaDirectory)/stub/System/Library/CoreServices/SystemVersion.plist",
+                "/Volumes/\(stubVolName)/System/Library/CoreServices/SystemVersion.plist"
+            ],
+            requiresRoot: true,
+            destructive: true
+        ))
+        commands.append(PlannedCommand(
+            stage: .stageBootStub,
+            description: "Копирование загрузчика ASIBOOT0 (\(bootBinName)) в AsiWin APFS Stub OS (/Volumes/\(stubVolName))",
+            executable: "/bin/cp",
+            arguments: [bootBinPath, "/Volumes/\(stubVolName)/\(bootBinName)"],
+            requiresRoot: true,
+            destructive: true
+        ))
+        commands.append(PlannedCommand(
+            stage: .stageBootStub,
+            description: "Установка 1-командного скрипта 1TR (/Volumes/\(stubVolName)/\(StubOSManager.setup1TRScriptFileName))",
+            executable: "/bin/cp",
+            arguments: [
+                "\(stagingMetaDirectory)/stub/\(StubOSManager.setup1TRScriptFileName)",
+                "/Volumes/\(stubVolName)/\(StubOSManager.setup1TRScriptFileName)"
+            ],
+            requiresRoot: true,
+            destructive: true
+        ))
+        commands.append(PlannedCommand(
+            stage: .stageBootStub,
+            description: "Установка прав запуска (0755) на /Volumes/\(stubVolName)/\(StubOSManager.setup1TRScriptFileName)",
+            executable: "/bin/chmod",
+            arguments: ["755", "/Volumes/\(stubVolName)/\(StubOSManager.setup1TRScriptFileName)"],
+            requiresRoot: true,
+            destructive: true
+        ))
+        commands.append(PlannedCommand(
+            stage: .stageBootStub,
+            description: "Запись состояния установки (\(StagingReclaimManager.installStateFileName)) на \(stagingVolName)",
+            executable: "/bin/cp",
+            arguments: [
+                "\(stagingMetaDirectory)/\(StagingReclaimManager.installStateFileName)",
+                "/Volumes/\(stagingVolName)/\(StagingReclaimManager.installStateFileName)"
+            ],
+            requiresRoot: true,
+            destructive: true
+        ))
+        commands.append(PlannedCommand(
+            stage: .stageBootStub,
+            description: "Запись маркера отложенной очистки (\(StagingReclaimManager.cleanupPendingMarkerName)) на \(stagingVolName)",
+            executable: "/bin/cp",
+            arguments: [
+                "\(stagingMetaDirectory)/\(StagingReclaimManager.cleanupPendingMarkerName)",
+                "/Volumes/\(stagingVolName)/\(StagingReclaimManager.cleanupPendingMarkerName)"
+            ],
+            requiresRoot: true,
+            destructive: true
+        ))
+        commands.append(PlannedCommand(
+            stage: .stageBootStub,
+            description: "Копирование скрипта маркера завершения Windows (\(StagingReclaimManager.firstBootScriptFileName)) на \(stagingVolName)",
+            executable: "/bin/cp",
+            arguments: [
+                "\(stagingMetaDirectory)/\(StagingReclaimManager.firstBootScriptFileName)",
+                "/Volumes/\(stagingVolName)/\(StagingReclaimManager.firstBootScriptFileName)"
+            ],
+            requiresRoot: true,
+            destructive: true
+        ))
+        commands.append(PlannedCommand(
+            stage: .stageBootStub,
+            description: "Регистрация LaunchAgent (\(StagingReclaimManager.launchAgentLabel)) для авто-возврата \(stagingVolName) в macOS",
+            executable: "/bin/launchctl",
+            arguments: ["bootstrap", "gui/\(getuid())", launchAgentPlistPath],
+            requiresRoot: false,
+            destructive: false
+        ))
+
+        // Stage 6: Verification (read-only)
+        commands.append(PlannedCommand(
+            stage: .verify,
+            description: "Контрольная сумма SHA-256 загрузчика ASIBOOT0",
+            executable: "/usr/bin/shasum",
+            arguments: ["-a", "256", bootBinPath],
+            requiresRoot: false,
+            destructive: false
+        ))
+        commands.append(PlannedCommand(
+            stage: .verify,
+            description: "Финальная проверка GPT и разделов \(stagingVolName)/WINESP/WIN11/\(stubVolName) на \(physicalDisk)",
+            executable: "/usr/sbin/diskutil",
+            arguments: ["list", physicalDisk],
+            requiresRoot: false,
+            destructive: false
+        ))
+
+        return commands
+    }
+
+    private static func readQcow2VirtualSizeBytes(for image: WindowsImageInfo?) -> UInt64? {
+        guard let img = image, img.kind == .qcow2 else { return nil }
+        guard let fh = FileHandle(forReadingAtPath: img.path) else { return nil }
+        defer { try? fh.close() }
+        guard let hdr = try? fh.read(upToCount: 32), hdr.count >= 32 else { return nil }
+        guard hdr[0] == 0x51, hdr[1] == 0x46, hdr[2] == 0x49, hdr[3] == 0xFB else { return nil }
+        var size: UInt64 = 0
+        for i in 24..<32 {
+            size = (size << 8) | UInt64(hdr[i])
+        }
+        return size > 0 ? size : nil
+    }
+
+    // MARK: - 1TR Recovery & Rollback Guidance (Targets APFS Stub OS /Volumes/AsiWin — NEVER /Volumes/WIN11!)
+
+    public static func buildRecoveryBootCommand(
+        hardware: HardwareSnapshot?,
+        assets: AssetInventory?,
+        options: InstallOptions
+    ) -> String {
+        let bootBinName = hardware?.socProfile.bootBinName ?? "asiwin-t8112-boot.bin"
+        let _ = assets
+        let kmutilCmd = StubOSManager.renderKmutilConfigureBootCommand(bootBinName: bootBinName)
+        return "\(StubOSManager.oneCommand1TRInstruction())  # \(kmutilCmd) [WIN_FLAGS=\(options.standaloneWinFlagsHex), Macintosh HD: Full Security]"
+    }
+
+    public static func buildRollbackGuidance(
+        hardware: HardwareSnapshot?,
+        plan: PartitionPlan?
+    ) -> [String] {
+        let apfsStore = plan?.apfsPhysicalStore ?? hardware?.primaryContainer?.apfsPhysicalStore ?? "disk0s2"
+        let physicalDisk = HardwareInspector.baseWholeDisk(from: apfsStore)
+        return [
+            "1. macOS всегда остаётся на Full Security и полностью нетронутой: удерживайте кнопку питания Mac при включении и выберите «\(plan?.targetVolumeName ?? "Macintosh HD")».",
+            "2. Временный раздел ASIWIN_TMP (сразу после Macintosh HD) удаляется автоматически после первого успешного запуска Windows 11 через LaunchAgent (\(StagingReclaimManager.launchAgentLabel)).",
+            "3. Чтобы удалить разделы Windows 11 (ASIWIN_TMP, WINESP, WIN11 и APFS Stub OS AsiWin) вручную и полностью вернуть место в macOS, выполните:",
+            "   diskutil list \(physicalDisk)  # найдите идентификаторы ASIWIN_TMP, WINESP, WIN11 и APFS-контейнер AsiWin",
+            "   sudo diskutil apfs deleteContainer <ASIWIN_STUB_CONTAINER>  # удаляет ТОЛЬКО 2.5 ГБ Stub OS AsiWin",
+            "   sudo diskutil eraseVolume free none <WIN11_PARTITION>",
+            "   sudo diskutil eraseVolume free none <WINESP_PARTITION>",
+            "   sudo diskutil eraseVolume free none <ASIWIN_TMP_PARTITION>",
+            "4. Расширьте контейнер APFS обратно на весь диск без потери данных:",
+            "   sudo diskutil apfs resizeContainer \(apfsStore) 0",
+            "5. Политика безопасности Macintosh HD не изменялась (Full Security сохранена)."
+        ]
+    }
+}
