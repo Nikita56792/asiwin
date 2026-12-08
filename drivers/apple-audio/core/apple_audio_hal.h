@@ -6,7 +6,13 @@
  * Covers:
  *   - M4 Max Mac16,5 (T6041): 6x TI SN012776 speakers (i2c1 0x38..0x3A,
  *     i2c3 0x3B..0x3D) + Cirrus Logic CS42L84 headphone/mic codec (i2c2 0x4B),
- *     admac-base-ns @ 0x513800000 (IRQ 754), admac-leap-ns @ 0x513300000 (IRQ 757).
+ *     iop-audio-controller: admac-base-ns @ 0x513800000 (IRQ 754),
+ *     admac-leap-ns @ 0x513300000 (IRQ 757).
+ *   - M4 Pro (T6040): 6x TI SN012776/TAS5770L speakers + CS42L84 (i2c2 0x4B),
+ *     iop-audio-controller: admac-base-ns @ 0x513800000 (IRQ 754),
+ *     admac-leap-ns @ 0x513300000 (IRQ 757).
+ *   - M4 (T8132): 4x TI SN012776/TAS5770L speakers + CS42L84 (i2c2 0x4B),
+ *     iop-audio-controller (no AP mca-switch).
  *   - M2 Air J413 (T8112): 4x TI SN012776/TAS2764 speakers (i2c1 0x38..0x39,
  *     i2c3 0x3B..0x3C) + Cirrus Logic CS42L84 headphone/mic codec (i2c3 0x4B),
  *     admac-sio @ 0x238200000 (IRQ 760).
@@ -46,11 +52,27 @@ typedef enum {
 typedef enum {
     APPLE_SOC_T6041_MAC16_5 = 0, /* M4 Max MacBook Pro 16" (6 speakers + CS42L84) */
     APPLE_SOC_T8112_J413    = 1, /* M2 MacBook Air 13" (4 speakers + CS42L84) */
-    APPLE_SOC_T8112_J415    = 2  /* M2 MacBook Air 15" (6 speakers + CS42L84) */
+    APPLE_SOC_T8112_J415    = 2, /* M2 MacBook Air 15" (6 speakers + CS42L84) */
+    APPLE_SOC_T8132         = 3, /* M4 (T8132) Air/MBP (4 speakers + CS42L84, iop-audio-controller) */
+    APPLE_SOC_T6040         = 4  /* M4 Pro (T6040) MBP (6 speakers + CS42L84, iop-audio-controller) */
 } apple_audio_soc_t;
 
 static inline bool apple_audio_soc_is_t8112(apple_audio_soc_t soc) {
     return (soc == APPLE_SOC_T8112_J413 || soc == APPLE_SOC_T8112_J415);
+}
+
+static inline bool apple_audio_soc_is_m4(apple_audio_soc_t soc) {
+    return (soc == APPLE_SOC_T8132 ||
+            soc == APPLE_SOC_T6040 ||
+            soc == APPLE_SOC_T6041_MAC16_5);
+}
+
+static inline bool apple_audio_soc_uses_iop_audio(apple_audio_soc_t soc) {
+    return apple_audio_soc_is_m4(soc);
+}
+
+static inline uint32_t apple_audio_soc_speaker_count(apple_audio_soc_t soc) {
+    return (soc == APPLE_SOC_T8112_J413 || soc == APPLE_SOC_T8132) ? 4U : 6U;
 }
 
 /* Hardware constants from hardware/t6041_mac16_5.h & T8112 ADT */
@@ -83,11 +105,95 @@ static inline uint32_t apple_admac_headset_rx_ch_for_soc(apple_audio_soc_t soc) 
     return apple_audio_soc_is_t8112(soc) ? APPLE_T8112_ADMAC_HS_RX_CH : 2U;
 }
 
+#define APPLE_T6040_ADMAC_BASE_NS_PA   0x513800000ULL
+#define APPLE_T6040_ADMAC_BASE_NS_SIZE 0x34000ULL
+#define APPLE_T6040_ADMAC_BASE_NS_IRQ  754U
+#define APPLE_T6040_ADMAC_LEAP_NS_PA   0x513300000ULL
+#define APPLE_T6040_ADMAC_LEAP_NS_SIZE 0x34000ULL
+#define APPLE_T6040_ADMAC_LEAP_NS_IRQ  757U
+
 #define APPLE_T8112_ADMAC_AOP_PA       0x24A980000ULL
 #define APPLE_T8112_ADMAC_AOP_SIZE     0x34000ULL
 #define APPLE_T8112_ADMAC_AOP_IRQ      359U /* admac-aop-audio AIC2 IRQ (3-mic array) */
 #define APPLE_T8112_ADMAC_AOP_IRQ_IDX  2U   /* AP-visible IRQ output line on admac-aop-audio */
 #define APPLE_T8112_ADMAC_AOP_RX_CH    0U   /* Logical RX ch 0 -> hw_ch = 1 (dmas = <&admac_aop 1>) */
+
+/* Parameterized AOP / LEAP 3-Mic & secondary ADMAC descriptor */
+typedef struct {
+    uint64_t aop_admac_pa;   /* admac-aop-audio (T8112) or admac-leap-ns (T6040/T6041); 0 if absent */
+    uint32_t aop_admac_size; /* MMIO aperture length (0x34000) */
+    uint32_t aop_admac_irq;  /* AIC2/AIC3 IRQ (359 on T8112, 757 on T6040/T6041, 0 if via iop-audio) */
+    uint32_t aop_irq_idx;    /* ADMAC output IRQ line index (2 on T8112, 0 on T6040/T6041) */
+    uint32_t aop_rx_ch;      /* Logical RX channel (0 -> hw_ch 1) */
+} apple_audio_aop_cfg_t;
+
+static inline apple_audio_aop_cfg_t apple_audio_aop_cfg_for_soc(apple_audio_soc_t soc) {
+    apple_audio_aop_cfg_t cfg;
+    if (apple_audio_soc_is_t8112(soc)) {
+        cfg.aop_admac_pa   = APPLE_T8112_ADMAC_AOP_PA;
+        cfg.aop_admac_size = APPLE_T8112_ADMAC_AOP_SIZE;
+        cfg.aop_admac_irq  = APPLE_T8112_ADMAC_AOP_IRQ;
+        cfg.aop_irq_idx    = APPLE_T8112_ADMAC_AOP_IRQ_IDX;
+        cfg.aop_rx_ch      = APPLE_T8112_ADMAC_AOP_RX_CH;
+    } else if (soc == APPLE_SOC_T6040 || soc == APPLE_SOC_T6041_MAC16_5) {
+        cfg.aop_admac_pa   = APPLE_T6041_ADMAC_LEAP_NS_PA;
+        cfg.aop_admac_size = APPLE_T6041_ADMAC_LEAP_NS_SIZE;
+        cfg.aop_admac_irq  = APPLE_T6041_ADMAC_LEAP_NS_IRQ;
+        cfg.aop_irq_idx    = 0U;
+        cfg.aop_rx_ch      = 0U;
+    } else {
+        /* T8132 uses iop-audio-controller lp-mic-device; never hardcode T8112 0x24A980000/359 */
+        cfg.aop_admac_pa   = 0ULL;
+        cfg.aop_admac_size = 0U;
+        cfg.aop_admac_irq  = 0U;
+        cfg.aop_irq_idx    = 0U;
+        cfg.aop_rx_ch      = 0U;
+    }
+    return cfg;
+}
+
+static inline uint32_t apple_admac_aop_irq_index_for_soc(apple_audio_soc_t soc) {
+    return apple_audio_aop_cfg_for_soc(soc).aop_irq_idx;
+}
+
+static inline uint32_t apple_admac_aop_rx_ch_for_soc(apple_audio_soc_t soc) {
+    return apple_audio_aop_cfg_for_soc(soc).aop_rx_ch;
+}
+
+/* HAL hardware-attach descriptor for McaBar vs M4 iop-audio-controller decoupling */
+typedef struct {
+    apple_audio_soc_t soc;
+    bool              has_admac_bar;
+    bool              has_mca_bar;
+    bool              has_aop_or_leap_bar;
+    bool              iop_audio_mode;
+} apple_audio_hal_attach_t;
+
+static inline apple_aud_status_t apple_audio_hal_eval_attach(apple_audio_soc_t soc,
+                                                             bool has_admac_bar,
+                                                             bool has_mca_bar,
+                                                             bool has_aop_or_leap_bar,
+                                                             apple_audio_hal_attach_t *out) {
+    if (!out) {
+        return APPLE_AUD_ERR_INVALID;
+    }
+    out->soc                 = soc;
+    out->has_admac_bar       = has_admac_bar;
+    out->has_mca_bar         = has_mca_bar;
+    out->has_aop_or_leap_bar = has_aop_or_leap_bar;
+    out->iop_audio_mode      = false;
+
+    if (!has_admac_bar) {
+        return APPLE_AUD_ERR_NOT_READY;
+    }
+    if (!has_mca_bar) {
+        if (!apple_audio_soc_uses_iop_audio(soc)) {
+            return APPLE_AUD_ERR_NOT_READY;
+        }
+        out->iop_audio_mode = true;
+    }
+    return APPLE_AUD_OK;
+}
 
 #define APPLE_T8112_MCA_SWITCH_PA      0x238400000ULL
 #define APPLE_T8112_MCA_SWITCH_SIZE    0x18000ULL

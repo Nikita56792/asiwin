@@ -99,6 +99,7 @@ typedef enum apple_isp_soc_id {
     APPLE_ISP_SOC_T6020   = 0x6020u, /* Apple M2 Pro (1080p FaceTime HD) */
     APPLE_ISP_SOC_T6021   = 0x6021u, /* Apple M2 Max (1080p FaceTime HD) */
     APPLE_ISP_SOC_T8132   = 0x8132u, /* Apple M4 (12MP Center Stage) */
+    APPLE_ISP_SOC_T6040   = 0x6040u, /* Apple M4 Pro (12MP Center Stage) */
     APPLE_ISP_SOC_T6041   = 0x6041u  /* Apple M4 Max (12MP Center Stage) */
 } apple_isp_soc_id_t;
 
@@ -374,6 +375,7 @@ apple_isp_status_t apple_isp_dart_translate(const apple_isp_dart_t *dart,
 /* PMGR power-state offsets within BAR1 aux_pmgr_base (m1n1 src/isp.c & pmgr.c) */
 #define APPLE_ISP_PMGR_T8103_OFF           0x00004018u /* T8103 / T8112 / T8122 */
 #define APPLE_ISP_PMGR_T6020_OFF           0x00004008u /* T6020 / T6021 */
+#define APPLE_ISP_PMGR_M4_OFF              0x00004000u /* T8132 / T6040 / T6041 */
 #define APPLE_ISP_PMGR_PS_TARGET_MASK      0x0000000Fu
 #define APPLE_ISP_PMGR_PS_ACTUAL_SHIFT     4u
 #define APPLE_ISP_PMGR_PS_ACTUAL_MASK      0x000000F0u

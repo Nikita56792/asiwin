@@ -585,6 +585,9 @@ ULONG AppleAnsFindAdapter(PVOID DeviceExtension, PVOID HwContext,
     if (sp_read_reg_u32(a, "DmaIdentityOnly", &reg_val) && reg_val != 0) {
         ans_dma_map_init_identity(&a->DmaMap, profile->dram_base, ram_span, profile->pa_bits);
     }
+    if (sp_read_reg_u32(a, "AllowMultiNamespaceWrite", &reg_val) && reg_val != 0) {
+        a->AllowMultiNsWrite = TRUE;
+    }
 
     /*
      * Map ACPI MMIO regions:
@@ -959,6 +962,19 @@ static BOOLEAN sp_hw_init_internal(PAPPLE_ANS_ADAPTER a)
         return FALSE;
     }
 
+    /* Configure NSID=1 write-latch protection (M4 Pro/Max Mac16,5 reports NN=3;
+     * restrict writes/TRIM/Format strictly to NSID==1 unless explicitly overridden). */
+    ans_nvme_configure_nsid_guard(&a->Ctrl,
+                                  a->Namespace.controller_nn,
+                                  a->AllowMultiNsWrite != FALSE);
+    if (a->Namespace.controller_nn > 1u) {
+        StorPortDebugPrint(0,
+                           "AppleAns: IDENTIFY CONTROLLER reports NN=%u; NSID=1 write guard %s\n",
+                           a->Namespace.controller_nn,
+                           a->AllowMultiNsWrite ? "OVERRIDDEN (AllowMultiNamespaceWrite=1)"
+                                                : "ACTIVE (NSID!=1 writes/DSM/Format blocked)");
+    }
+
     a->MaxTransferBytes = a->Namespace.max_transfer_bytes;
     g_ans_diag[ANS_DIAG_MAX_TRANSFER_BYTES] = a->MaxTransferBytes;
 
@@ -1020,6 +1036,10 @@ BOOLEAN AppleAnsPassiveInitialize(PVOID DeviceExtension)
     sp_write_reg_u32(a, "DiagVwcFlags",    a->VwcDiagFlags);
     sp_write_reg_u32(a, "DiagInitIntms",   a->Ctrl.init_intms);
     sp_write_reg_u32(a, "DiagIrqSeenInit", a->IrqSeen ? 1u : 0u);
+    sp_write_reg_u32(a, "DiagControllerNn", a->Namespace.controller_nn);
+    sp_write_reg_u32(a, "DiagNsid1Guard",
+                     (a->Ctrl.nsid1_write_guard && !a->Ctrl.nsid1_write_guard_override &&
+                      a->Namespace.controller_nn > 1u) ? 1u : 0u);
     return TRUE;
 }
 
@@ -1719,9 +1739,17 @@ static BOOLEAN sp_handle_scsi_locked(PAPPLE_ANS_ADAPTER a, PSCSI_REQUEST_BLOCK s
         a->Slots[tag].TransferBytes = x->TransferLength;
 
         uint8_t dma_flags = is_write ? ANS_DMA_TO_DEVICE : ANS_DMA_FROM_DEVICE;
-        if (ans_nvme_submit(&a->Ctrl, ANS_QUEUE_IO, tag, &sqe, dma_flags) != ANS_NVME_OK) {
+        ans_nvme_status_t sub_st = ans_nvme_submit(&a->Ctrl, ANS_QUEUE_IO, tag, &sqe, dma_flags);
+        if (sub_st != ANS_NVME_OK) {
             RtlZeroMemory(&a->Slots[tag], sizeof(a->Slots[tag]));
-            sp_complete_srb(a, srb, SRB_STATUS_ERROR, SCSISTAT_GOOD, 0);
+            if (sub_st == ANS_NVME_PROTECTED) {
+                StorPortDebugPrint(0,
+                                   "AppleAns: Blocked write to protected NSID=%u (NN=%u)\n",
+                                   sqe.nsid, a->Ctrl.controller_nn);
+                sp_complete_sense(a, srb, ANS_SENSE_DATA_PROTECT, 0x27u, 0x00u);
+            } else {
+                sp_complete_srb(a, srb, SRB_STATUS_ERROR, SCSISTAT_GOOD, 0);
+            }
         } else if (was_idle && !a->IrqSeen && !a->TimerFastArmed) {
             a->TimerFastArmed = TRUE;
             if (arm_fast_timer_out) {
@@ -1793,9 +1821,17 @@ static BOOLEAN sp_handle_scsi_locked(PAPPLE_ANS_ADAPTER a, PSCSI_REQUEST_BLOCK s
         a->Slots[tag].Srb           = srb;
         a->Slots[tag].TransferBytes = param_len;
 
-        if (ans_nvme_submit(&a->Ctrl, ANS_QUEUE_IO, tag, &sqe, ANS_DMA_TO_DEVICE) != ANS_NVME_OK) {
+        ans_nvme_status_t dsm_st = ans_nvme_submit(&a->Ctrl, ANS_QUEUE_IO, tag, &sqe, ANS_DMA_TO_DEVICE);
+        if (dsm_st != ANS_NVME_OK) {
             RtlZeroMemory(&a->Slots[tag], sizeof(a->Slots[tag]));
-            sp_complete_srb(a, srb, SRB_STATUS_ERROR, SCSISTAT_GOOD, 0);
+            if (dsm_st == ANS_NVME_PROTECTED) {
+                StorPortDebugPrint(0,
+                                   "AppleAns: Blocked UNMAP/DSM to protected NSID=%u (NN=%u)\n",
+                                   sqe.nsid, a->Ctrl.controller_nn);
+                sp_complete_sense(a, srb, ANS_SENSE_DATA_PROTECT, 0x27u, 0x00u);
+            } else {
+                sp_complete_srb(a, srb, SRB_STATUS_ERROR, SCSISTAT_GOOD, 0);
+            }
         } else if (was_idle && !a->IrqSeen && !a->TimerFastArmed) {
             a->TimerFastArmed = TRUE;
             if (arm_fast_timer_out) {

@@ -54,6 +54,7 @@
     <ClCompile Include="..\core\apple_sleep_core.c" />
     <ClCompile Include="..\core\apple_atc_phy.c" />
     <ClCompile Include="..\core\apple_ucm_pd.c" />
+    <ClCompile Include="..\core\apple_spmi_ace3.c" />
   </ItemGroup>
   <ItemGroup>
     <MARMASM Include="asiwin_vlink_hvc.asm" />
@@ -67,6 +68,7 @@
     <ClInclude Include="..\core\apple_sleep_core.h" />
     <ClInclude Include="..\core\apple_atc_phy.h" />
     <ClInclude Include="..\core\apple_ucm_pd.h" />
+    <ClInclude Include="..\core\apple_spmi_ace3.h" />
   </ItemGroup>
   <ItemGroup>
     <Inf Include="ApplePower.inf" />

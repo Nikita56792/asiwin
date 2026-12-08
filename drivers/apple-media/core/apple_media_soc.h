@@ -32,6 +32,7 @@ typedef enum apple_media_soc_id {
     APPLE_MEDIA_SOC_T6020   = 0x6020u, /* Apple M2 Pro */
     APPLE_MEDIA_SOC_T6021   = 0x6021u, /* Apple M2 Max */
     APPLE_MEDIA_SOC_T8132   = 0x8132u, /* Apple M4 */
+    APPLE_MEDIA_SOC_T6040   = 0x6040u, /* Apple M4 Pro */
     APPLE_MEDIA_SOC_T6041   = 0x6041u  /* Apple M4 Max (Mac16,5 live IODT verified) */
 } apple_media_soc_id_t;
 
@@ -57,6 +58,11 @@ typedef enum apple_media_dart_ver {
 #define APPLE_MEDIA_BANK_DART_AJP1    13u
 #define APPLE_MEDIA_BANK_PMGR         14u
 #define APPLE_MEDIA_BANK_PMGR_VENC    15u
+#define APPLE_MEDIA_BANK_PMGR_SYS     16u
+#define APPLE_MEDIA_BANK_AVE1_CORE    17u
+#define APPLE_MEDIA_BANK_AVE1_SRAM    18u
+#define APPLE_MEDIA_BANK_AVE1_MBOX    19u
+#define APPLE_MEDIA_BANK_DART_AVE1    20u
 
 typedef struct apple_media_mmio_ops {
     void *ctx;
@@ -153,6 +159,14 @@ typedef struct apple_media_ave_desc {
     apple_media_dart_desc_t dart;
     uint32_t pmgr_count;
     apple_media_pmgr_domain_t pmgr[APPLE_MEDIA_MAX_PMGR_DOMAINS];
+    /* Optional secondary AVE unit (ave1@85100000 on T6041) */
+    uint32_t reg1_count;
+    apple_media_mmio_region_t regs1[APPLE_MEDIA_MAX_MMIO_REGS];
+    uint32_t irq1_count;
+    uint32_t irqs1_aic[APPLE_MEDIA_MAX_IRQS];
+    apple_media_dart_desc_t dart1;
+    uint32_t pmgr1_count;
+    apple_media_pmgr_domain_t pmgr1[APPLE_MEDIA_MAX_PMGR_DOMAINS];
 } apple_media_ave_desc_t;
 
 typedef struct apple_media_ajp_unit_desc {
@@ -182,10 +196,20 @@ typedef struct apple_media_apr_desc {
     apple_media_dart_desc_t dart;
     uint32_t pmgr_count;
     apple_media_pmgr_domain_t pmgr[APPLE_MEDIA_MAX_PMGR_DOMAINS];
+    /* Optional secondary APR unit (apr1@85000000 on T6041) */
+    uint64_t apr1_reg0_base;
+    uint32_t apr1_reg0_size;
+    uint64_t apr1_reg1_base;
+    uint32_t apr1_reg1_size;
+    uint32_t apr1_irq_aic;
+    apple_media_dart_desc_t dart1;
+    uint32_t pmgr1_count;
+    apple_media_pmgr_domain_t pmgr1[APPLE_MEDIA_MAX_PMGR_DOMAINS];
 } apple_media_apr_desc_t;
 
 typedef struct apple_media_msr_desc {
     bool     present;
+    uint32_t engine_count; /* 1 on T8112/T8132/T6040, 2 on T6041 */
     uint64_t reg0_base;
     uint32_t reg0_size;
     uint64_t reg1_base;
@@ -198,6 +222,18 @@ typedef struct apple_media_msr_desc {
     apple_media_dart_desc_t dart;
     uint32_t pmgr_count;
     apple_media_pmgr_domain_t pmgr[APPLE_MEDIA_MAX_PMGR_DOMAINS];
+    /* Optional secondary MSR unit (scaler1@87000000 on T6041) */
+    uint64_t msr1_reg0_base;
+    uint32_t msr1_reg0_size;
+    uint64_t msr1_reg1_base;
+    uint32_t msr1_reg1_size;
+    uint64_t msr1_reg2_base;
+    uint32_t msr1_reg2_size;
+    uint32_t msr1_irq_count;
+    uint32_t msr1_irqs_aic[4];
+    apple_media_dart_desc_t dart1;
+    uint32_t pmgr1_count;
+    apple_media_pmgr_domain_t pmgr1[APPLE_MEDIA_MAX_PMGR_DOMAINS];
 } apple_media_msr_desc_t;
 
 typedef struct apple_media_soc_profile {
@@ -209,6 +245,8 @@ typedef struct apple_media_soc_profile {
     uint32_t             pmgr_size;
     uint64_t             pmgr_venc_base;
     uint32_t             pmgr_venc_size;
+    uint64_t             pmgr_sys_base;
+    uint32_t             pmgr_sys_size;
     uint64_t             cap_flags;        /* Honest hardware capability bitmask */
     uint32_t             max_decode_width;
     uint32_t             max_decode_height;

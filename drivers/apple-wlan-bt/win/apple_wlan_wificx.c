@@ -4251,6 +4251,145 @@ static NTSTATUS WlanReadFirstSystemFile(
     return lastStatus;
 }
 
+typedef struct _WLAN_REL_FILE_PROBE_CTX {
+    SIZE_T  MaxBytes;
+    PUCHAR *OutBuf;
+    SIZE_T *OutLen;
+    NTSTATUS LastStatus;
+} WLAN_REL_FILE_PROBE_CTX;
+
+static VOID WlanQueryRegStringAsciiOptional(
+    _In_ WDFKEY Key,
+    _In_ PCWSTR Name,
+    _Out_writes_(OutCap) char *OutAscii,
+    _In_ size_t OutCap)
+{
+    UNICODE_STRING uName;
+    UNICODE_STRING uVal;
+    WCHAR wbuf[64];
+    USHORT byteLen = 0U;
+
+    if (Key == NULL || Name == NULL || OutAscii == NULL || OutCap < 2U) {
+        return;
+    }
+
+    RtlZeroMemory(wbuf, sizeof(wbuf));
+    RtlInitUnicodeString(&uName, Name);
+    uVal.Buffer        = wbuf;
+    uVal.Length        = 0U;
+    uVal.MaximumLength = (USHORT)(sizeof(wbuf) - sizeof(WCHAR));
+
+    if (!NT_SUCCESS(WdfRegistryQueryUnicodeString(Key, &uName, &byteLen, &uVal))) {
+        return;
+    }
+
+    size_t wchars = (size_t)(uVal.Length / sizeof(WCHAR));
+    if (wchars >= (sizeof(wbuf) / sizeof(WCHAR))) {
+        wchars = (sizeof(wbuf) / sizeof(WCHAR)) - 1U;
+    }
+    if (wchars >= OutCap) {
+        wchars = OutCap - 1U;
+    }
+    size_t i = 0U;
+    for (; i < wchars; i++) {
+        WCHAR ch = wbuf[i];
+        if (ch < 0x20 || ch > 0x7E) {
+            break;
+        }
+        OutAscii[i] = (char)ch;
+    }
+    OutAscii[i] = '\0';
+}
+
+static VOID WlanQueryBoardHints(
+    _In_ PAPPLE_WLAN_DEVICE_CONTEXT DevCtx,
+    _Out_writes_(CodenameCap) char *OutRegCodename,
+    _In_ size_t CodenameCap,
+    _Out_writes_(ProdCap) char *OutSmbiosProduct,
+    _In_ size_t ProdCap,
+    _Out_writes_(SkuCap) char *OutSmbiosSku,
+    _In_ size_t SkuCap,
+    _Out_writes_(AcpiCap) char *OutAcpiHint,
+    _In_ size_t AcpiCap)
+{
+    OutRegCodename[0]   = '\0';
+    OutSmbiosProduct[0] = '\0';
+    OutSmbiosSku[0]     = '\0';
+    OutAcpiHint[0]      = '\0';
+
+    if (KeGetCurrentIrql() != PASSIVE_LEVEL) {
+        return;
+    }
+
+    DECLARE_CONST_UNICODE_STRING(
+        uBiosPath,
+        L"\\Registry\\Machine\\HARDWARE\\DESCRIPTION\\System\\BIOS");
+    WDFKEY biosKey = NULL;
+    if (NT_SUCCESS(WdfRegistryOpenKey(NULL, &uBiosPath, KEY_READ,
+                                      WDF_NO_OBJECT_ATTRIBUTES, &biosKey)) &&
+        biosKey != NULL) {
+        WlanQueryRegStringAsciiOptional(biosKey, L"SystemProductName",
+                                        OutSmbiosProduct, ProdCap);
+        WlanQueryRegStringAsciiOptional(biosKey, L"SystemSkuNumber",
+                                        OutSmbiosSku, SkuCap);
+        WdfRegistryClose(biosKey);
+    }
+
+    if (DevCtx != NULL && DevCtx->WdfDevice != NULL) {
+        WDFKEY devKey = NULL;
+        if (NT_SUCCESS(WdfDeviceOpenRegistryKey(DevCtx->WdfDevice,
+                                                PLUGPLAY_REGKEY_DEVICE,
+                                                KEY_READ,
+                                                WDF_NO_OBJECT_ATTRIBUTES,
+                                                &devKey)) &&
+            devKey != NULL) {
+            WlanQueryRegStringAsciiOptional(devKey, L"BoardCodename",
+                                            OutRegCodename, CodenameCap);
+            WlanQueryRegStringAsciiOptional(devKey, L"AcpiBoardHint",
+                                            OutAcpiHint, AcpiCap);
+            WdfRegistryClose(devKey);
+        }
+
+        WDFKEY svcKey = NULL;
+        if (NT_SUCCESS(WdfDriverOpenParametersRegistryKey(
+                WdfDeviceGetDriver(DevCtx->WdfDevice),
+                KEY_READ, WDF_NO_OBJECT_ATTRIBUTES, &svcKey)) &&
+            svcKey != NULL) {
+            if (OutRegCodename[0] == '\0') {
+                WlanQueryRegStringAsciiOptional(svcKey, L"BoardCodename",
+                                                OutRegCodename, CodenameCap);
+            }
+            if (OutAcpiHint[0] == '\0') {
+                WlanQueryRegStringAsciiOptional(svcKey, L"AcpiBoardHint",
+                                                OutAcpiHint, AcpiCap);
+            }
+            WdfRegistryClose(svcKey);
+        }
+    }
+}
+
+static bool WlanProbeDriverRelativeFile(const char *RelPath, void *Ctx)
+{
+    WLAN_REL_FILE_PROBE_CTX *pctx = (WLAN_REL_FILE_PROBE_CTX *)Ctx;
+    static const WCHAR kDriversPrefix[] = L"\\SystemRoot\\System32\\drivers\\";
+    WCHAR ntPath[32 + BRCM_FW_PATH_MAX_CHARS + 1U];
+    size_t prefixLen = (sizeof(kDriversPrefix) / sizeof(WCHAR)) - 1U;
+    size_t pos = prefixLen;
+
+    if (RelPath == NULL || pctx == NULL || pctx->OutBuf == NULL || pctx->OutLen == NULL) {
+        return false;
+    }
+    brcm_memcpy(ntPath, kDriversPrefix, prefixLen * sizeof(WCHAR));
+    for (size_t i = 0U; RelPath[i] != '\0' && pos + 1U < ARRAYSIZE(ntPath); i++) {
+        ntPath[pos++] = (WCHAR)(UCHAR)RelPath[i];
+    }
+    ntPath[pos] = L'\0';
+
+    NTSTATUS st = WlanReadSystemFile(ntPath, pctx->MaxBytes, pctx->OutBuf, pctx->OutLen);
+    pctx->LastStatus = st;
+    return NT_SUCCESS(st) ? true : false;
+}
+
 static NTSTATUS WlanBootChipFirmware(_In_ PAPPLE_WLAN_DEVICE_CONTEXT DevCtx)
 {
     PUCHAR rawFw = NULL;
@@ -4336,74 +4475,116 @@ static NTSTATUS WlanBootChipFirmware(_In_ PAPPLE_WLAN_DEVICE_CONTEXT DevCtx)
         L"\\SystemRoot\\System32\\drivers\\AppleFirmware\\brcmfmac4378b1-pcie.txcb"
     };
 
-    static const PCWSTR kFw4388[] = {
-        L"\\SystemRoot\\System32\\drivers\\AppleWlanBt\\firmware\\brcm\\brcmfmac4388c2-pcie.trx",
-        L"\\SystemRoot\\System32\\drivers\\AppleWlanBt\\firmware\\brcm\\brcmfmac4388a2-pcie.bin",
-        L"\\SystemRoot\\System32\\drivers\\brcm\\brcmfmac4388c2-pcie.trx",
-        L"\\SystemRoot\\System32\\drivers\\brcm\\brcmfmac4388a2-pcie.bin",
-        L"\\SystemRoot\\System32\\drivers\\AppleFirmware\\brcmfmac4388c2-pcie.trx",
-        L"\\SystemRoot\\System32\\drivers\\AppleWlanBt\\firmware\\host-active-bcm4388c2-hostomel\\wifi\\C-4388__s-C2\\hostomel.trx"
-    };
-    static const PCWSTR kNv4388[] = {
-        L"\\SystemRoot\\System32\\drivers\\AppleWlanBt\\firmware\\brcm\\brcmfmac4388c2-pcie.txt",
-        L"\\SystemRoot\\System32\\drivers\\brcm\\brcmfmac4388c2-pcie.txt",
-        L"\\SystemRoot\\System32\\drivers\\AppleFirmware\\brcmfmac4388c2-pcie.txt",
-        L"\\SystemRoot\\System32\\drivers\\AppleWlanBt\\firmware\\host-active-bcm4388c2-hostomel\\wifi\\C-4388__s-C2\\P-hostomel_M-WLMT_V-u__m-4.9.txt"
-    };
-    static const PCWSTR kClm4388[] = {
-        L"\\SystemRoot\\System32\\drivers\\AppleWlanBt\\firmware\\brcm\\brcmfmac4388c2-pcie.clmb",
-        L"\\SystemRoot\\System32\\drivers\\brcm\\brcmfmac4388c2-pcie.clmb",
-        L"\\SystemRoot\\System32\\drivers\\AppleFirmware\\brcmfmac4388c2-pcie.clmb",
-        L"\\SystemRoot\\System32\\drivers\\AppleWlanBt\\firmware\\host-active-bcm4388c2-hostomel\\wifi\\C-4388__s-C2\\hostomel.clmb"
-    };
-    static const PCWSTR kTxCap4388[] = {
-        L"\\SystemRoot\\System32\\drivers\\AppleWlanBt\\firmware\\brcm\\brcmfmac4388c2-pcie.txcb",
-        L"\\SystemRoot\\System32\\drivers\\brcm\\brcmfmac4388c2-pcie.txcb",
-        L"\\SystemRoot\\System32\\drivers\\AppleFirmware\\brcmfmac4388c2-pcie.txcb",
-        L"\\SystemRoot\\System32\\drivers\\AppleWlanBt\\firmware\\host-active-bcm4388c2-hostomel\\wifi\\C-4388__s-C2\\hostomel.txcb"
-    };
+    NTSTATUS fwFileStatus = STATUS_OBJECT_NAME_NOT_FOUND;
+    NTSTATUS nvFileStatus = STATUS_OBJECT_NAME_NOT_FOUND;
 
-    const PCWSTR *fwPaths    = kFw4387;    ULONG fwCnt    = ARRAYSIZE(kFw4387);
-    const PCWSTR *nvPaths    = kNv4387;    ULONG nvCnt    = ARRAYSIZE(kNv4387);
-    const PCWSTR *clmPaths   = kClm4387;   ULONG clmCnt   = ARRAYSIZE(kClm4387);
-    const PCWSTR *txcapPaths = kTxCap4387; ULONG txcapCnt = ARRAYSIZE(kTxCap4387);
+    if (DevCtx->BrcmDev.chip_id == BRCM_CHIP_ID_4388) {
+        char regCodename[64];
+        char smbiosProduct[64];
+        char smbiosSku[64];
+        char acpiHint[64];
+        char matchedPath[BRCM_FW_PATH_MAX_CHARS];
+        WLAN_REL_FILE_PROBE_CTX probeCtx;
 
-    if (DevCtx->BrcmDev.chip_id == BRCM_CHIP_ID_4378) {
-        fwPaths    = kFw4378;    fwCnt    = ARRAYSIZE(kFw4378);
-        nvPaths    = kNv4378;    nvCnt    = ARRAYSIZE(kNv4378);
-        clmPaths   = kClm4378;   clmCnt   = ARRAYSIZE(kClm4378);
-        txcapPaths = kTxCap4378; txcapCnt = ARRAYSIZE(kTxCap4378);
-    } else if (DevCtx->BrcmDev.chip_id == BRCM_CHIP_ID_4388) {
-        fwPaths    = kFw4388;    fwCnt    = ARRAYSIZE(kFw4388);
-        nvPaths    = kNv4388;    nvCnt    = ARRAYSIZE(kNv4388);
-        clmPaths   = kClm4388;   clmCnt   = ARRAYSIZE(kClm4388);
-        txcapPaths = kTxCap4388; txcapCnt = ARRAYSIZE(kTxCap4388);
+        WlanQueryBoardHints(DevCtx,
+                            regCodename, sizeof(regCodename),
+                            smbiosProduct, sizeof(smbiosProduct),
+                            smbiosSku, sizeof(smbiosSku),
+                            acpiHint, sizeof(acpiHint));
+
+        probeCtx.MaxBytes   = APPLE_WLAN_MAX_FW_BYTES;
+        probeCtx.OutBuf     = &rawFw;
+        probeCtx.OutLen     = &rawFwLen;
+        probeCtx.LastStatus = STATUS_OBJECT_NAME_NOT_FOUND;
+        if (brcm_fw_find_4388_candidate(BRCM_FW_BLOB_WLAN_FW, regCodename,
+                                        smbiosProduct, smbiosSku, acpiHint,
+                                        WlanProbeDriverRelativeFile, &probeCtx,
+                                        matchedPath, sizeof(matchedPath))) {
+            fwFileStatus = STATUS_SUCCESS;
+        } else {
+            fwFileStatus = probeCtx.LastStatus;
+            DbgPrintEx(DPFLTR_IHVNETWORK_ID, DPFLTR_WARNING_LEVEL,
+                       "AppleWlanBt: BCM4388 firmware missing (reg=%s, model=%s, sku=%s, status=0x%08X); adapter staying offline cleanly.\n",
+                       regCodename[0] ? regCodename : "<none>",
+                       smbiosProduct[0] ? smbiosProduct : "<none>",
+                       smbiosSku[0] ? smbiosSku : "<none>",
+                       fwFileStatus);
+        }
+
+        probeCtx.MaxBytes   = APPLE_WLAN_MAX_NVRAM_BYTES;
+        probeCtx.OutBuf     = &rawNvramTxt;
+        probeCtx.OutLen     = &rawNvramTxtLen;
+        probeCtx.LastStatus = STATUS_OBJECT_NAME_NOT_FOUND;
+        if (brcm_fw_find_4388_candidate(BRCM_FW_BLOB_WLAN_NVRAM, regCodename,
+                                        smbiosProduct, smbiosSku, acpiHint,
+                                        WlanProbeDriverRelativeFile, &probeCtx,
+                                        matchedPath, sizeof(matchedPath))) {
+            nvFileStatus = STATUS_SUCCESS;
+        } else {
+            nvFileStatus = probeCtx.LastStatus;
+            DbgPrintEx(DPFLTR_IHVNETWORK_ID, DPFLTR_WARNING_LEVEL,
+                       "AppleWlanBt: BCM4388 NVRAM missing (reg=%s, model=%s, sku=%s, status=0x%08X); adapter staying offline cleanly.\n",
+                       regCodename[0] ? regCodename : "<none>",
+                       smbiosProduct[0] ? smbiosProduct : "<none>",
+                       smbiosSku[0] ? smbiosSku : "<none>",
+                       nvFileStatus);
+        }
+
+        probeCtx.MaxBytes   = APPLE_WLAN_MAX_CLM_BYTES;
+        probeCtx.OutBuf     = &rawClm;
+        probeCtx.OutLen     = &rawClmLen;
+        probeCtx.LastStatus = STATUS_OBJECT_NAME_NOT_FOUND;
+        (void)brcm_fw_find_4388_candidate(BRCM_FW_BLOB_WLAN_CLM, regCodename,
+                                          smbiosProduct, smbiosSku, acpiHint,
+                                          WlanProbeDriverRelativeFile, &probeCtx,
+                                          matchedPath, sizeof(matchedPath));
+
+        probeCtx.MaxBytes   = APPLE_WLAN_MAX_CLM_BYTES;
+        probeCtx.OutBuf     = &rawTxCap;
+        probeCtx.OutLen     = &rawTxCapLen;
+        probeCtx.LastStatus = STATUS_OBJECT_NAME_NOT_FOUND;
+        (void)brcm_fw_find_4388_candidate(BRCM_FW_BLOB_WLAN_TXCAP, regCodename,
+                                          smbiosProduct, smbiosSku, acpiHint,
+                                          WlanProbeDriverRelativeFile, &probeCtx,
+                                          matchedPath, sizeof(matchedPath));
+    } else {
+        const PCWSTR *fwPaths    = kFw4387;    ULONG fwCnt    = ARRAYSIZE(kFw4387);
+        const PCWSTR *nvPaths    = kNv4387;    ULONG nvCnt    = ARRAYSIZE(kNv4387);
+        const PCWSTR *clmPaths   = kClm4387;   ULONG clmCnt   = ARRAYSIZE(kClm4387);
+        const PCWSTR *txcapPaths = kTxCap4387; ULONG txcapCnt = ARRAYSIZE(kTxCap4387);
+
+        if (DevCtx->BrcmDev.chip_id == BRCM_CHIP_ID_4378) {
+            fwPaths    = kFw4378;    fwCnt    = ARRAYSIZE(kFw4378);
+            nvPaths    = kNv4378;    nvCnt    = ARRAYSIZE(kNv4378);
+            clmPaths   = kClm4378;   clmCnt   = ARRAYSIZE(kClm4378);
+            txcapPaths = kTxCap4378; txcapCnt = ARRAYSIZE(kTxCap4378);
+        }
+
+        /* Stage firmware (.trx / .bin) + NVRAM (.txt) + optional CLM (.clmb) / TxCap (.txcb) */
+        fwFileStatus = WlanReadFirstSystemFile(fwPaths, fwCnt,
+                                               APPLE_WLAN_MAX_FW_BYTES,
+                                               &rawFw, &rawFwLen);
+        if (!NT_SUCCESS(fwFileStatus)) {
+            DbgPrintEx(DPFLTR_IHVNETWORK_ID, DPFLTR_WARNING_LEVEL,
+                       "AppleWlanBt: Firmware image missing (primary=%ws, status=0x%08X); adapter staying offline cleanly.\n",
+                       fwPaths[0], fwFileStatus);
+        }
+
+        nvFileStatus = WlanReadFirstSystemFile(nvPaths, nvCnt,
+                                               APPLE_WLAN_MAX_NVRAM_BYTES,
+                                               &rawNvramTxt, &rawNvramTxtLen);
+        if (!NT_SUCCESS(nvFileStatus)) {
+            DbgPrintEx(DPFLTR_IHVNETWORK_ID, DPFLTR_WARNING_LEVEL,
+                       "AppleWlanBt: NVRAM calibration missing (primary=%ws, status=0x%08X); adapter staying offline cleanly.\n",
+                       nvPaths[0], nvFileStatus);
+        }
+
+        /* Optional CLM (.clmb) & TxCap (.txcb) regulatory/calibration blobs */
+        (void)WlanReadFirstSystemFile(clmPaths, clmCnt, APPLE_WLAN_MAX_CLM_BYTES,
+                                      &rawClm, &rawClmLen);
+        (void)WlanReadFirstSystemFile(txcapPaths, txcapCnt, APPLE_WLAN_MAX_CLM_BYTES,
+                                      &rawTxCap, &rawTxCapLen);
     }
-
-    /* Stage firmware (.trx / .bin) + NVRAM (.txt) + optional CLM (.clmb) / TxCap (.txcb) */
-    NTSTATUS fwFileStatus = WlanReadFirstSystemFile(fwPaths, fwCnt,
-                                                    APPLE_WLAN_MAX_FW_BYTES,
-                                                    &rawFw, &rawFwLen);
-    if (!NT_SUCCESS(fwFileStatus)) {
-        DbgPrintEx(DPFLTR_IHVNETWORK_ID, DPFLTR_WARNING_LEVEL,
-                   "AppleWlanBt: Firmware image missing (primary=%ws, status=0x%08X); adapter staying offline cleanly.\n",
-                   fwPaths[0], fwFileStatus);
-    }
-
-    NTSTATUS nvFileStatus = WlanReadFirstSystemFile(nvPaths, nvCnt,
-                                                    APPLE_WLAN_MAX_NVRAM_BYTES,
-                                                    &rawNvramTxt, &rawNvramTxtLen);
-    if (!NT_SUCCESS(nvFileStatus)) {
-        DbgPrintEx(DPFLTR_IHVNETWORK_ID, DPFLTR_WARNING_LEVEL,
-                   "AppleWlanBt: NVRAM calibration missing (primary=%ws, status=0x%08X); adapter staying offline cleanly.\n",
-                   nvPaths[0], nvFileStatus);
-    }
-
-    /* Optional CLM (.clmb) & TxCap (.txcb) regulatory/calibration blobs */
-    (void)WlanReadFirstSystemFile(clmPaths, clmCnt, APPLE_WLAN_MAX_CLM_BYTES,
-                                  &rawClm, &rawClmLen);
-    (void)WlanReadFirstSystemFile(txcapPaths, txcapCnt, APPLE_WLAN_MAX_CLM_BYTES,
-                                  &rawTxCap, &rawTxCapLen);
 
     nvramScratch = (PUCHAR)ExAllocatePool2(POOL_FLAG_NON_PAGED,
                                            APPLE_WLAN_MAX_NVRAM_BYTES,

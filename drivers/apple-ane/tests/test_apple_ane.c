@@ -370,7 +370,7 @@ static void host_pt_pool_free(host_pt_pool_t *hp)
 
 static void test_soc_profiles_and_live_adt_truth(void)
 {
-    CHECK(apple_ane_soc_profile_count() == 6u);
+    CHECK(apple_ane_soc_profile_count() == 7u);
 
     /* Primary target: Apple M2 T8112 (Mac14,2 live binary ADT verified) */
     const apple_ane_soc_profile_t *m2 = apple_ane_soc_find_by_id(APPLE_ANE_SOC_T8112);
@@ -421,6 +421,18 @@ static void test_soc_profiles_and_live_adt_truth(void)
     CHECK(m4max->dart.irq_aic == 1055u);
     CHECK(m4max->el2_remapped_spi == 722u);
 
+    /* T6040 (M4 Pro H16 38 TOPS) */
+    const apple_ane_soc_profile_t *m4pro = apple_ane_soc_find_by_id(APPLE_ANE_SOC_T6040);
+    CHECK(m4pro != NULL);
+    CHECK(m4pro->live_adt_verified == false);
+    CHECK(m4pro->ane_gen == APPLE_ANE_GEN_H16);
+    CHECK(m4pro->ane_type == 0x110u);
+    CHECK(m4pro->core_count == 16u);
+    CHECK(m4pro->peak_tops_x10 == 380u);
+    CHECK(m4pro->pa_bits == 42u);
+    CHECK(m4pro->el2_remapped_spi == 722u);
+    CHECK(strcmp(m4pro->acpi_hid, "APN06040") == 0);
+
     /* Verify SPI 722 non-collision across EVERY profile */
     for (size_t i = 0u; i < apple_ane_soc_profile_count(); ++i) {
         const apple_ane_soc_profile_t *p = apple_ane_soc_profile_at(i);
@@ -438,6 +450,7 @@ static void test_soc_profiles_and_live_adt_truth(void)
     CHECK(apple_ane_soc_find_by_hid("ACPI\\APN06020")->soc_id == APPLE_ANE_SOC_T6020);
     CHECK(apple_ane_soc_find_by_hid("ACPI\\APN06021")->soc_id == APPLE_ANE_SOC_T6021);
     CHECK(apple_ane_soc_find_by_hid("ACPI\\APN08132")->soc_id == APPLE_ANE_SOC_T8132);
+    CHECK(apple_ane_soc_find_by_hid("ACPI\\APN06040") == m4pro);
     CHECK(apple_ane_soc_find_by_hid("ACPI\\APPL000F") == m2);
     CHECK(apple_ane_soc_find_by_hid("ACPI\\APPL8900") == m2);
     CHECK(apple_ane_soc_find_by_hid("ACPI\\UNKNOWN0") == NULL);
@@ -453,6 +466,21 @@ static void test_soc_profiles_and_live_adt_truth(void)
     /* Foreign COM0 S5L UART0 BAR on legacy APPL8900 MUST be rejected! */
     CHECK(!apple_ane_soc_match_bar(m2, 0x0235200000ULL, 0x00004000u, &bank));
     CHECK(!apple_ane_soc_match_bar(m2, 0x0204000000ULL, 0x02400000u, &bank)); /* AGX0 */
+
+    /* T6041 & T6040 ane0 reg[3..6] BAR matching (t6041_mac16_5.json) */
+    CHECK(apple_ane_soc_match_bar(m4max, 0x0484000000ULL, 0x01800000u, &bank) && bank == APPLE_ANE_BANK_ENGINE);
+    CHECK(apple_ane_soc_match_bar(m4max, 0x0502280000ULL, 0x00018000u, &bank) && bank == APPLE_ANE_BANK_PMGR);
+    CHECK(apple_ane_soc_match_bar(m4max, 0x05022A0000ULL, 0x00004000u, &bank) && bank == APPLE_ANE_BANK_PMGR_PERF);
+    CHECK(apple_ane_soc_match_bar(m4max, 0x05003C0000ULL, 0x00030000u, &bank) && bank == APPLE_ANE_BANK_AUX0);
+    CHECK(apple_ane_soc_match_bar(m4max, 0x0212000000ULL, 0x00FF4000u, &bank) && bank == APPLE_ANE_BANK_AUX1);
+    CHECK(apple_ane_soc_match_bar(m4max, 0x0522000000ULL, 0x02000000u, &bank) && bank == APPLE_ANE_BANK_AUX2);
+    CHECK(apple_ane_soc_match_bar(m4max, 0x0508374000ULL, 0x00004000u, &bank) && bank == APPLE_ANE_BANK_AUX3);
+    CHECK(apple_ane_soc_match_bar(m4pro, 0x05003C0000ULL, 0x00030000u, &bank) && bank == APPLE_ANE_BANK_AUX0);
+    CHECK(apple_ane_soc_match_bar(m4pro, 0x0212000000ULL, 0x00FF4000u, &bank) && bank == APPLE_ANE_BANK_AUX1);
+    CHECK(apple_ane_soc_match_bar(m4pro, 0x0522000000ULL, 0x02000000u, &bank) && bank == APPLE_ANE_BANK_AUX2);
+    CHECK(apple_ane_soc_match_bar(m4pro, 0x0508374000ULL, 0x00004000u, &bank) && bank == APPLE_ANE_BANK_AUX3);
+    CHECK(!apple_ane_soc_match_bar(m4max, 0x0508374000ULL, 0x00001000u, &bank)); /* Too small */
+    CHECK(!apple_ane_soc_match_bar(m4max, 0x0288000000ULL, 0x01000000u, &bank)); /* AGX0 */
 }
 
 /* ==========================================================================
@@ -1047,6 +1075,102 @@ static void test_dart_locked_ring_backpressure_and_sentinels(void)
     host_pt_pool_free(&hp);
 }
 
+/* ==========================================================================
+ * Test 8: H16 (0x110) T6040/T6041 TQ Descriptor & 42-Bit PA Verification
+ * ========================================================================== */
+
+static void test_h16_t6040_t6041_tq_and_42bit_pa(void)
+{
+    const apple_ane_soc_profile_t *m4pro = apple_ane_soc_find_by_id(APPLE_ANE_SOC_T6040);
+    CHECK(m4pro != NULL);
+    CHECK(m4pro->ane_type == 0x110u && m4pro->pa_bits == 42u);
+
+    mock_ane_hw_t m;
+    mock_init(&m, m4pro);
+    m.tm_info = 0x48313600u | (m4pro->ane_type & 0xFFu); /* H16 */
+    apple_ane_mmio_ops_t ops = mock_make_ops(&m);
+
+    host_pt_pool_t hp;
+    host_pt_pool_init(&hp, 0x01000000000ULL); /* Exact 40-bit/42-bit boundary PA */
+
+    uint32_t full_mask = APPLE_ANE_BANK_BIT(APPLE_ANE_BANK_ENGINE)   |
+                         APPLE_ANE_BANK_BIT(APPLE_ANE_BANK_PMGR)     |
+                         APPLE_ANE_BANK_BIT(APPLE_ANE_BANK_DART_LLT) |
+                         APPLE_ANE_BANK_BIT(APPLE_ANE_BANK_DART_BRD) |
+                         APPLE_ANE_BANK_BIT(APPLE_ANE_BANK_DART_BWR) |
+                         APPLE_ANE_BANK_BIT(APPLE_ANE_BANK_AUX0)     |
+                         APPLE_ANE_BANK_BIT(APPLE_ANE_BANK_AUX1)     |
+                         APPLE_ANE_BANK_BIT(APPLE_ANE_BANK_AUX2)     |
+                         APPLE_ANE_BANK_BIT(APPLE_ANE_BANK_AUX3);
+
+    apple_ane_hw_t hw;
+    apple_ane_hw_config_t cfg = { full_mask, true, true, 0u, 0u };
+    CHECK(apple_ane_hw_init(&hw, m4pro, &ops, &cfg) == APPLE_ANE_OK);
+    CHECK(apple_ane_hw_bringup(&hw, &hp.pool, 100ULL) == APPLE_ANE_OK);
+    CHECK(hw.state == APPLE_ANE_STATE_RUNNING);
+
+    /* Map high 42-bit PAs (starting at exact 0x10000000000ULL = 1 TiB) */
+    uint64_t prog_pa    = 0x01000000000ULL;
+    uint64_t weights_pa = 0x02000000000ULL;
+    uint64_t tensor_pa  = 0x03FFFFFC000ULL; /* Top of 42-bit PA space */
+    uint64_t prog_iova = 0ULL, weights_iova = 0ULL, tensor_iova = 0ULL;
+    CHECK(apple_ane_dart_map(&hw.dart, 0u, prog_pa, 0x8000ULL, AANE_DART_PROT_READ, &prog_iova) == APPLE_ANE_OK);
+    CHECK(apple_ane_dart_map(&hw.dart, 0u, weights_pa, 0x10000ULL, AANE_DART_PROT_READ, &weights_iova) == APPLE_ANE_OK);
+    CHECK(apple_ane_dart_map(&hw.dart, 0u, tensor_pa, 0x4000ULL, AANE_DART_PROT_RW, &tensor_iova) == APPLE_ANE_OK);
+    /* Bit 42 (0x040000000000ULL) MUST be rejected as out-of-range for 42-bit PA */
+    uint64_t bad_iova = 0ULL;
+    CHECK(apple_ane_dart_map(&hw.dart, 0u, 0x040000000000ULL, 0x4000ULL, AANE_DART_PROT_RW, &bad_iova) == APPLE_ANE_ERR_OUT_OF_RANGE);
+
+    uint64_t pa_verify = 0ULL;
+    CHECK(apple_ane_dart_translate(&hw.dart, 0u, prog_iova + 0x100u, &pa_verify) == APPLE_ANE_OK);
+    CHECK(pa_verify == prog_pa + 0x100u);
+    CHECK(apple_ane_dart_translate(&hw.dart, 0u, tensor_iova + 0x80u, &pa_verify) == APPLE_ANE_OK);
+    CHECK(pa_verify == tensor_pa + 0x80u);
+
+    /* Verify H16 TQ descriptor fields and submit on TQ1 */
+    apple_ane_task_params_t tp;
+    memset(&tp, 0, sizeof(tp));
+    tp.queue_id         = 1u;
+    tp.task_flags       = APPLE_ANE_TASK_FLAG_REALTIME | APPLE_ANE_TASK_FLAG_FENCE_IRQ;
+    tp.program_iova     = prog_iova;
+    tp.program_size     = 8192u;
+    tp.weights_iova     = weights_iova;
+    tp.td_count         = 2u;
+    tp.binding_count    = 1u;
+    tp.binding_iovas[0] = tensor_iova;
+
+    apple_ane_td_t td;
+    CHECK(apple_ane_td_build(&td, &tp, 7u) == APPLE_ANE_OK);
+    CHECK((td.queue_and_flags >> 24u) == APPLE_ANE_TD_MAGIC);
+    CHECK((td.queue_and_flags & 0x7u) == 1u);
+    CHECK(((td.queue_and_flags >> 16u) & 0xFFu) == tp.task_flags);
+
+    uint64_t fence = 0ULL;
+    CHECK(apple_ane_hw_submit_task(&hw, &tp, 200ULL, &fence) == APPLE_ANE_OK);
+    CHECK(fence == 1ULL);
+    CHECK(m.tq[1].enqueue_count == 1u);
+    CHECK(((uint64_t)m.tq[1].td_addr_lo | ((uint64_t)m.tq[1].td_addr_hi << 32u)) == prog_iova);
+    CHECK(((uint64_t)m.tq[1].weights_lo | ((uint64_t)m.tq[1].weights_hi << 32u)) == weights_iova);
+    CHECK(((uint64_t)m.tq[1].bar1_lo[0] | ((uint64_t)m.tq[1].bar1_hi[0] << 32u)) == tensor_iova);
+
+    m.tm_completed_tag = 1u;
+    m.tm_irq_status    = ANE_TM_IRQ_TASK_DONE;
+    uint32_t done_cnt  = 0u;
+    CHECK(apple_ane_hw_handle_irq(&hw, 210ULL, &done_cnt) == APPLE_ANE_OK);
+    CHECK(done_cnt == 1u);
+    CHECK(apple_ane_hw_is_fence_signaled(&hw, fence));
+
+    apple_ane_get_caps_t caps;
+    memset(&caps, 0, sizeof(caps));
+    apple_ane_hw_fill_caps(&hw, &caps);
+    CHECK(caps.soc_id == APPLE_ANE_SOC_T6040);
+    CHECK(caps.ane_gen == APPLE_ANE_GEN_H16);
+    CHECK(caps.ane_type == 0x110u);
+    CHECK((caps.cap_flags & APPLE_ANE_CAP_BF16) != 0ULL);
+
+    host_pt_pool_free(&hp);
+}
+
 int main(void)
 {
     printf("=== AppleAne (Apple Neural Engine NPU) Host ASan/UBSan Test Suite ===\n");
@@ -1057,6 +1181,7 @@ int main(void)
     RUN_TEST(test_full_h14_ane_bringup_submit_irq_fence_watchdog_d3);
     RUN_TEST(test_ioctl_caps_and_stats_snapshot);
     RUN_TEST(test_dart_locked_ring_backpressure_and_sentinels);
+    RUN_TEST(test_h16_t6040_t6041_tq_and_42bit_pa);
     printf("=== ALL %u TESTS PASSED (%u assertions, 0 failures) ===\n",
            g_tests_passed, g_assertions);
     return 0;

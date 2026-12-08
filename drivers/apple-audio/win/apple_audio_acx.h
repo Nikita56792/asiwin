@@ -5,6 +5,8 @@
  * Targets:
  *   - ACPI\APPL0005      : Generic Apple Silicon Audio Subsystem
  *   - ACPI\APPL6041_AUD  : M4 Max Mac16,5 (T6041, 6x SN012776 + CS42L84)
+ *   - ACPI\APA06040      : M4 Pro (T6040, 6x SN012776/TAS5770L + CS42L84)
+ *   - ACPI\APA08132      : M4 (T8132, 4x SN012776/TAS5770L + CS42L84)
  *   - ACPI\APPL8112_AUD  : M2 Air J413    (T8112, 4x SN012776 + CS42L84)
  */
 
@@ -264,7 +266,8 @@ typedef struct _APPLE_AUDIO_DEVICE_CONTEXT {
     APPLE_MMIO_BAR          McaSwitchBar;       /* BAR5: mca-switch DMA/port switch (0x238300000, 0x30000) */
     PVOID                   El2CtrlVa;          /* EL2 sensor/AOP control page (0xF4008000, 0x1000) */
     BOOLEAN                 El2CtrlValid;       /* TRUE when EL2 magic 0x424C0000 verified */
-    BOOLEAN                 AopAdmacReady;      /* TRUE when BAR4 admac-aop-audio is mapped & initialized */
+    BOOLEAN                 iop_audio_mode;     /* TRUE on M4 iop-audio-controller (no McaBar MMIO) */
+    BOOLEAN                 AopAdmacReady;      /* TRUE when BAR4 admac-aop-audio / leap-ns is mapped & initialized */
     BOOLEAN                 AopMicPowered;      /* TRUE while EL2 AOP_MIC_CTRL (+0x30) == 1 */
     BOOLEAN                 DirectI2cActive;    /* TRUE when falling back to direct PASemi I2C MMIO */
     WDFINTERRUPT            AdmacInterrupt;     /* IRQ0: admac-sio (IRQ 760) */

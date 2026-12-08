@@ -507,6 +507,10 @@ void asi_trackpad_dims_mac16_5_defaults(asi_trackpad_dims_t *out);
 /* Populate default J413 / Mac14,2 (MacBook Air 13.6" M2) trackpad dimensions */
 void asi_trackpad_dims_j413_defaults(asi_trackpad_dims_t *out);
 
+/* Populate trackpad dimensions from a SoC/board profile descriptor */
+void asi_trackpad_dims_from_profile(const asi_input_board_profile_t *profile,
+                                    asi_trackpad_dims_t *out);
+
 /* Parse Apple SPI-HID 0xD9 trackpad dimension feature report */
 asi_status_t asi_trackpad_dims_parse_d9(const uint8_t *report, size_t length,
                                         asi_trackpad_dims_t *out);

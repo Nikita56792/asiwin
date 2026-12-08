@@ -6,7 +6,7 @@
  * Verified against:
  *  - hardware/t6041_mac16_5.h & hardware/t6041_mac16_5.json (live Mac16,5 IODT)
  *  - hardware/t8112_mac14_2.h & hardware/t8112_mac14_2.json (live Mac14,2 ADT)
- *  - hardware/soc_profiles.json (T8103, T8112, T6020, T6021, T8132, T6041)
+ *  - hardware/soc_profiles.json (T8103, T8112, T6020, T6021, T8132, T6040, T6041)
  *  - source/windows-on-m1-main/drivers/apple-agx/shared/include/j313_agx_g2.generated.h
  *  - source/mesa-main/src/asahi/lib/agx_device.c
  */
@@ -516,6 +516,89 @@ static const agx_hw_profile_t k_agx_profiles[AGX_PROFILE_COUNT] = {
                 { 1578u, 922u, 915u, 67200u }  /* P-max Turbo */
             }
         }
+    },
+    /* AGX_PROFILE_G16S_T6040: Apple M4 Pro (Brava Chop / Mac16,7/Mac16,8/Mac16,11) */
+    {
+        .id                    = AGX_PROFILE_G16S_T6040,
+        .chip_id               = 0x6040u,
+        .soc_name              = "T6040",
+        .arch_name             = "G16S",
+        .marketing_name        = "Apple M4 Pro",
+        .acpi_hwid             = "ACPI\\APPL6040_GPU",
+        .acpi_hwid_alt         = "ACPI\\APG06040",
+        .generation            = AGX_GEN_G16,
+        .variant               = AGX_VARIANT_S,
+        .fw_schema             = AGX_FW_SCHEMA_V15_X,
+        .max_gpu_cores         = 20u,
+        .num_clusters          = 2u,
+        .cores_per_cluster     = 10u,
+        .wave_size             = 32u,
+        .lanes_per_core        = 128u,
+        .uat_va_bits           = 40u,
+        .uat_pa_bits           = 42u,
+        .uat_page_size         = 0x4000u,
+        .uat_context_count     = 64u,
+        .wddm_sm_major         = 6u,
+        .wddm_sm_minor         = 6u,
+        .perf_state_count      = 16u,
+        .core_mask_reg_offset  = 0x00D01500u,
+        .rtkit_private_vm_base = 0xFFFFFC0000000000ULL,
+        .rtkit_private_vm_size = 0x2000000000ULL,
+        .sgx                   = { 0x288000000ULL, 0x3758000ULL },
+        .sgx_aux               = { 0x288D00000ULL, 0x16C000ULL },
+        .gfx_asc               = { 0x28A600000ULL, 0x88000ULL },
+        .gfx_asc_aux           = { 0x28A050000ULL, 0x60000ULL },
+        .irqs                  = { 1481u, 1507u, 8u, 4u },
+        .capabilities          = AGX_CAP_SUPPORTS_64KB_PAGES |
+                                 AGX_CAP_MULTI_CLUSTER |
+                                 AGX_CAP_64BIT_ATOMICS |
+                                 AGX_CAP_SM_6_6 |
+                                 AGX_CAP_DYNAMIC_CACHING |
+                                 AGX_CAP_HW_RAYTRACING |
+                                 AGX_CAP_MESH_SHADERS |
+                                 AGX_CAP_UAT_42BIT_PA |
+                                 AGX_CAP_ASCWRAP_V6 |
+                                 AGX_CAP_UAT_LARGE_PAGES |
+                                 AGX_CAP_COHERENT_UNIFIED_MEM |
+                                 AGX_CAP_PROMOTION_120HZ,
+        .power = {
+            .min_pstate            = 1u,
+            .boot_pstate           = 7u,  /* 942 MHz (~60% of 1578 MHz turbo) */
+            .nominal_pstate        = 11u,
+            .max_pstate            = 15u,
+            .min_freq_mhz          = 338u,
+            .boot_freq_mhz         = 942u,
+            .nominal_freq_mhz      = 1266u,
+            .turbo_freq_mhz        = 1578u,
+            .avg_power_target_mw   = 24000u,
+            .max_power_mw          = 38000u,
+            .ppm_kp_q16            = 0x0000599Au, /* 0.35 */
+            .ppm_ki_q16            = 0x000011EBu, /* 0.07 */
+            .idle_to_off_ms        = 80u,
+            .boost_hold_ms         = 150u,
+            .thermal_throttle_mc   = 96000u,
+            .thermal_critical_mc   = 106000u,
+            .memory_bandwidth_gbps = 273u,
+            .opp_count             = 16u,
+            .opp_table             = {
+                {    0u,   0u,   0u,     0u },
+                {  338u, 550u, 720u,  1400u },
+                {  438u, 566u, 720u,  2100u },
+                {  534u, 584u, 720u,  3000u },
+                {  636u, 604u, 725u,  4200u },
+                {  738u, 626u, 735u,  5800u },
+                {  840u, 650u, 745u,  7700u },
+                {  942u, 676u, 760u, 10000u }, /* Boot */
+                { 1026u, 702u, 775u, 12600u },
+                { 1104u, 730u, 792u, 15500u },
+                { 1188u, 760u, 810u, 18800u },
+                { 1266u, 790u, 828u, 22400u }, /* Nominal */
+                { 1344u, 822u, 848u, 26300u },
+                { 1422u, 854u, 868u, 30300u },
+                { 1500u, 888u, 890u, 34200u },
+                { 1578u, 922u, 915u, 37600u }  /* P-max Turbo */
+            }
+        }
     }
 };
 
@@ -585,7 +668,8 @@ const agx_hw_profile_t *agx_hw_profile_match_hwid(const char *hwid,
         { AGX_PROFILE_G14S_T6020, "APG06020", "VEN_APG0&DEV_6020", "APPL6020_GPU" },
         { AGX_PROFILE_G14C_T6021, "APG06021", "VEN_APG0&DEV_6021", "APPL6021_GPU" },
         { AGX_PROFILE_G16G_T8132, "APG08132", "VEN_APG0&DEV_8132", "APPL8132_GPU" },
-        { AGX_PROFILE_G16X_T6041, "APG06041", "VEN_APG0&DEV_6041", "APPL6041_GPU" }
+        { AGX_PROFILE_G16X_T6041, "APG06041", "VEN_APG0&DEV_6041", "APPL6041_GPU" },
+        { AGX_PROFILE_G16S_T6040, "APG06040", "VEN_APG0&DEV_6040", "APPL6040_GPU" }
     };
 
     if (out_is_generic != NULL) {

@@ -449,4 +449,66 @@ def test_cli_dry_run_and_stage_dir_end_to_end(tmp_path: Path, capsys: pytest.Cap
     assert "kmutil configure-boot -c \"$boot_bin\" --raw --entry-point 2048 --lowest-virtual-address 0" in step2_text
     assert "/Volumes/Macintosh HD" in step2_text
     assert "/Volumes/m1n1-dev" in step2_text
-    assert hashlib.sha256(boot_bin.read_bytes()).hexdigest() in step2_text
+    assert 'actual_md5="$(md5 -q "$boot_bin")"' in step2_text
+    assert hashlib.md5(boot_bin.read_bytes()).hexdigest() in step2_text
+
+    # macOS 26+/27+ 1TR safety: ZERO sha256/shasum/readlink/diff/cmp/awk in any 1TR script
+    for script in (step2_path, launcher_path, root_wrapper):
+        text = script.read_text(encoding="utf-8")
+        for banned_1tr in ("sha256", "shasum", "readlink", "diff", "cmp", "awk"):
+            assert banned_1tr not in text.lower(), f"Banned 1TR token {banned_1tr!r} in {script.name}"
+
+
+def test_macos26_tahoe_hollow_stub_safety_checks(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    # macOS 15 Sequoia allows stub creation
+    info_15 = mod.evaluate_macos_stub_safety("15.4", is_apply=True, strategy="use_free_space")
+    assert info_15["macos_major"] == 15
+    assert info_15["is_tahoe_or_newer"] is False
+    assert info_15["hollow_stub_allowed"] is True
+
+    # macOS 26+ (Tahoe) / 27+ refuses hollow stub creation on --apply
+    for ver in ("26.0", "26.1.1", "27.0"):
+        dry = mod.evaluate_macos_stub_safety(ver, is_apply=False, strategy="shrink_macos")
+        assert dry["is_tahoe_or_newer"] is True
+        assert dry["hollow_stub_allowed"] is False
+        assert dry["warnings"]
+        assert "bsd_init: rootvp not authenticated" in dry["warnings"][0]
+
+        with pytest.raises(mod.SafetyError, match="bsd_init: rootvp not authenticated"):
+            mod.evaluate_macos_stub_safety(ver, is_apply=True, strategy="shrink_macos")
+        with pytest.raises(mod.SafetyError, match="real minimal 2nd macOS volume group"):
+            mod.evaluate_macos_stub_safety(ver, is_apply=True, strategy="use_free_space")
+        with pytest.raises(mod.SafetyError, match="SAFETY REFUSAL"):
+            mod.evaluate_macos_stub_safety(
+                ver, is_apply=True, strategy="use_existing_apfs", confirm_real_macos_vg=False
+            )
+
+        # Only an explicit existing real minimal 2nd macOS VG with --confirm-real-macos-vg is permitted
+        ok = mod.evaluate_macos_stub_safety(
+            ver, is_apply=True, strategy="use_existing_apfs", confirm_real_macos_vg=True
+        )
+        assert ok["is_tahoe_or_newer"] is True
+
+    # Dry-run CLI with --macos-version 26.1 emits warning + macos_compatibility metadata
+    boot_bin = _make_synthetic_asiboot0(tmp_path, soc="t6041")
+    rc = mod.main(
+        [
+            "--dry-run",
+            "--use-m2-reference",
+            "--soc",
+            "t6041",
+            "--macos-version",
+            "26.1",
+            "--boot-bin",
+            str(boot_bin),
+            "--icon",
+            str(BOOT_ENTRY_DIR / "Windows11VolumeIcon.icns"),
+            "--json",
+        ]
+    )
+    assert rc == 0
+    payload = json.loads(capsys.readouterr().out)
+    assert payload["macos_compatibility"]["is_tahoe_or_newer"] is True
+    assert payload["macos_compatibility"]["hollow_stub_allowed"] is False
+    assert any("bsd_init: rootvp not authenticated" in w for w in payload["plan"]["warnings"])
+

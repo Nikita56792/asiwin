@@ -4,29 +4,45 @@ import Foundation
 // MARK: - Live IODeviceTree Identity (Zero Hardcoded Wrong Codename)
 
 public struct IODeviceTreeIdentity: Codable, Equatable, Sendable {
-    public let hwModel: String               // e.g. "Mac14,2" or "Mac14,15"
-    public let boardId: String               // e.g. "j413" or "j415"
-    public let wlanBoardCodename: String     // e.g. "hokkaido" (J413), "snake" (J415) — NEVER hardcoded "maldives"
+    public let hwModel: String               // e.g. "Mac14,2", "Mac16,5", "Mac16,9"
+    public let boardId: String               // e.g. "j413", "j616", "j614", "j613", "j575"
+    public let wlanBoardCodename: String     // e.g. "hokkaido" (J413), "snake" (J415), "hostomel" (J616)
     public let antennaSku: String            // e.g. "X0", "X2", "X3", "ID"
-    public let wifiChipSubdir: String        // e.g. "C-4387__s-C2"
+    public let wifiChipSubdir: String        // e.g. "C-4387__s-C2", "C-4388__s-C2", "C-4378__s-B1"
     public let compatibleTokens: [String]
+
+    public var chipFamilyTag: String {
+        let sub = wifiChipSubdir.lowercased()
+        if sub.contains("4388") { return "4388c2" }
+        if sub.contains("4378") { return "4378b1" }
+        return "4387c2"
+    }
+
+    public var chipNumericId: String {
+        let sub = wifiChipSubdir.lowercased()
+        if sub.contains("4388") { return "4388" }
+        if sub.contains("4378") { return "4378" }
+        return "4387"
+    }
 
     public var canonicalWifiPrefix: String {
         let board = wlanBoardCodename.lowercased()
         let sku = antennaSku.trimmingCharacters(in: .whitespacesAndNewlines)
+        let base = "brcmfmac\(chipFamilyTag)-pcie.apple,\(board)"
         if sku.isEmpty {
-            return "brcmfmac4387c2-pcie.apple,\(board)"
+            return base
         }
-        return "brcmfmac4387c2-pcie.apple,\(board)-\(sku)"
+        return "\(base)-\(sku)"
     }
 
     public var canonicalBtPrefix: String {
         let board = wlanBoardCodename.lowercased()
         let sku = antennaSku.trimmingCharacters(in: .whitespacesAndNewlines)
+        let base = "brcmbt\(chipFamilyTag)-apple,\(board)"
         if sku.isEmpty {
-            return "brcmbt4387c2-apple,\(board)"
+            return base
         }
-        return "brcmbt4387c2-apple,\(board)-\(sku)"
+        return "\(base)-\(sku)"
     }
 
     public var tpmtFirmwareFileName: String {
@@ -210,12 +226,17 @@ public enum VendorFirmwareExtractor {
             arguments: ["-p", "IODeviceTree", "-r", "-n", "wlan", "-l"],
             timeoutSeconds: 6.0
         ).stdout
+        let wlanIO = HardwareInspector.runReadOnlyCommand(
+            "/usr/sbin/ioreg",
+            arguments: ["-p", "IOService", "-r", "-n", "wlan", "-l"],
+            timeoutSeconds: 6.0
+        ).stdout
         let fullWlanProps = HardwareInspector.runReadOnlyCommand(
             "/usr/sbin/ioreg",
             arguments: ["-p", "IODeviceTree", "-l"],
             timeoutSeconds: 8.0
         ).stdout
-        let combined = [rootDT, wlanDT, fullWlanProps].joined(separator: "\n")
+        let combined = [rootDT, wlanDT, wlanIO, fullWlanProps].joined(separator: "\n")
         return parseIODeviceTree(ioregOutput: combined, hwModelFallback: model.isEmpty ? nil : model)
     }
 
@@ -228,7 +249,8 @@ public enum VendorFirmwareExtractor {
         var moduleInstance = ""
         var brcmBoardType = ""
         var antennaSku = ""
-        var wifiChipSubdir = "C-4387__s-C2"
+        var chipSubdirFromPciOrId: String? = nil
+        var chipSubdirFromCompat: String? = nil
 
         let lines = ioregOutput.components(separatedBy: .newlines)
         for rawLine in lines {
@@ -239,6 +261,66 @@ public enum VendorFirmwareExtractor {
             if detectedModel.isEmpty, line.contains("\"model\""), let val = extractFirstQuotedOrAngleToken(from: line, key: "model") {
                 if val.hasPrefix("Mac") {
                     detectedModel = val
+                }
+            }
+
+            // Priority 1: PCI IOName / device-id / subsystem-id / apple,brcm-chip / chip-id
+            // (On Mac16,5 / T6041 live IODT, "compatible" still says "wlan-pcie,bcm4387" while PCI device-id is 0x4434!)
+            if chipSubdirFromPciOrId == nil {
+                if line.contains("\"IOName\""), let ioName = extractFirstQuotedOrAngleToken(from: line, key: "IOName")?.lowercased() {
+                    if ioName.contains("pci14e4,4434") || ioName.contains("pci14e4,5f72") {
+                        chipSubdirFromPciOrId = "C-4388__s-C2"
+                    } else if ioName.contains("pci14e4,4433") || ioName.contains("pci14e4,5f71") {
+                        chipSubdirFromPciOrId = "C-4387__s-C2"
+                    } else if ioName.contains("pci14e4,4425") || ioName.contains("pci14e4,5f69") {
+                        chipSubdirFromPciOrId = "C-4378__s-B1"
+                    }
+                }
+            }
+            if chipSubdirFromPciOrId == nil, line.contains("\"device-id\"") {
+                if let devId = extractUInt32Property(from: line, key: "device-id") {
+                    switch devId {
+                    case 0x4434, 0x5F72:
+                        chipSubdirFromPciOrId = "C-4388__s-C2"
+                    case 0x4433, 0x5F71:
+                        chipSubdirFromPciOrId = "C-4387__s-C2"
+                    case 0x4425, 0x5F69:
+                        chipSubdirFromPciOrId = "C-4378__s-B1"
+                    default:
+                        break
+                    }
+                }
+            }
+            if chipSubdirFromPciOrId == nil, (line.contains("\"apple,brcm-chip\"") || line.contains("\"chip-id\"")) {
+                if let chipStr = extractStringOrHexASCIIValue(from: line, key: line.contains("\"apple,brcm-chip\"") ? "apple,brcm-chip" : "chip-id")?.lowercased() {
+                    if chipStr.contains("4388") {
+                        chipSubdirFromPciOrId = "C-4388__s-C2"
+                    } else if chipStr.contains("4387") {
+                        chipSubdirFromPciOrId = "C-4387__s-C2"
+                    } else if chipStr.contains("4378") {
+                        chipSubdirFromPciOrId = "C-4378__s-B1"
+                    }
+                }
+                if chipSubdirFromPciOrId == nil,
+                   let chipNum = extractUInt32Property(from: line, key: line.contains("\"apple,brcm-chip\"") ? "apple,brcm-chip" : "chip-id") {
+                    if chipNum == 0x4388 {
+                        chipSubdirFromPciOrId = "C-4388__s-C2"
+                    } else if chipNum == 0x4387 {
+                        chipSubdirFromPciOrId = "C-4387__s-C2"
+                    } else if chipNum == 0x4378 {
+                        chipSubdirFromPciOrId = "C-4378__s-B1"
+                    }
+                }
+            }
+            if chipSubdirFromPciOrId == nil, line.contains("\"subsystem-id\"") {
+                if let subId = extractUInt32Property(from: line, key: "subsystem-id") {
+                    if subId == 0x4388 {
+                        chipSubdirFromPciOrId = "C-4388__s-C2"
+                    } else if subId == 0x4387 {
+                        chipSubdirFromPciOrId = "C-4387__s-C2"
+                    } else if subId == 0x4378 {
+                        chipSubdirFromPciOrId = "C-4378__s-B1"
+                    }
                 }
             }
 
@@ -253,12 +335,14 @@ public enum VendorFirmwareExtractor {
                     if detectedModel.isEmpty && (tok.hasPrefix("Mac14,") || tok.hasPrefix("Mac15,") || tok.hasPrefix("Mac16,") || tok.hasPrefix("Mac13,")) {
                         detectedModel = tok
                     }
-                    if low.contains("bcm4388") {
-                        wifiChipSubdir = "C-4388__s-C2"
-                    } else if low.contains("bcm4387") {
-                        wifiChipSubdir = "C-4387__s-C2"
-                    } else if low.contains("bcm4378") {
-                        wifiChipSubdir = "C-4378__s-B1"
+                    if chipSubdirFromCompat == nil {
+                        if low.contains("bcm4388") {
+                            chipSubdirFromCompat = "C-4388__s-C2"
+                        } else if low.contains("bcm4387") {
+                            chipSubdirFromCompat = "C-4387__s-C2"
+                        } else if low.contains("bcm4378") {
+                            chipSubdirFromCompat = "C-4378__s-B1"
+                        }
                     }
                 }
             }
@@ -291,16 +375,35 @@ public enum VendorFirmwareExtractor {
             }
         }
 
-        // Resolve boardId (j413 vs j415) from compatible tokens first, then hw.model
+        // Resolve boardId from compatible tokens first, then hw.model
         let boardId = resolveBoardId(hwModel: detectedModel, compatibleTokens: compatibleTokens)
         if detectedModel.isEmpty {
             if boardId == "j413" {
                 detectedModel = "Mac14,2"
             } else if boardId == "j415" {
                 detectedModel = "Mac14,15"
+            } else if boardId == "j616" {
+                detectedModel = "Mac16,5"
+            } else if boardId == "j614" {
+                detectedModel = "Mac16,6"
+            } else if boardId == "j575" {
+                detectedModel = "Mac16,9"
             } else {
                 detectedModel = "Unknown"
             }
+        }
+
+        // Resolve chip subdir: PCI device-id / IOName / apple,brcm-chip / subsystem-id wins over
+        // legacy "wlan-pcie,bcm4387" compatible string; M3/M4 models default to BCM4388 C2.
+        let wifiChipSubdir: String
+        if let explicit = chipSubdirFromPciOrId {
+            wifiChipSubdir = explicit
+        } else if detectedModel.hasPrefix("Mac15,") || detectedModel.hasPrefix("Mac16,") {
+            wifiChipSubdir = "C-4388__s-C2"
+        } else if let compat = chipSubdirFromCompat {
+            wifiChipSubdir = compat
+        } else {
+            wifiChipSubdir = "C-4387__s-C2"
         }
 
         // Resolve WLAN board codename strictly dynamically:
@@ -316,7 +419,8 @@ public enum VendorFirmwareExtractor {
                 let low = tok.lowercased()
                 if low.hasPrefix("apple,"), !low.contains("arm") {
                     let candidate = sanitizeBoardCodename(String(low.dropFirst("apple,".count)))
-                    if !candidate.isEmpty && candidate != "t8112" && candidate != "t8103" {
+                    if !candidate.isEmpty && candidate != "t8112" && candidate != "t8103" &&
+                       candidate != "t8132" && candidate != "t6040" && candidate != "t6041" {
                         resolvedBoard = candidate
                         break
                     }
@@ -329,8 +433,20 @@ public enum VendorFirmwareExtractor {
                 resolvedBoard = "hokkaido"
             case "j415":
                 resolvedBoard = "snake"
+            case "j616", "j614":
+                resolvedBoard = "hostomel"
+            case "j604", "j613", "j713":
+                resolvedBoard = "bali"
+            case "j615", "j715":
+                resolvedBoard = "bally"
+            case "j623", "j624":
+                resolvedBoard = "kyiv"
+            case "j773":
+                resolvedBoard = "kahului"
+            case "j575":
+                resolvedBoard = "kaikoura"
             default:
-                resolvedBoard = "hokkaido"
+                resolvedBoard = wifiChipSubdir.contains("4388") ? "hostomel" : "hokkaido"
             }
         }
 
@@ -353,12 +469,30 @@ public enum VendorFirmwareExtractor {
             if low.hasPrefix("j473") { return "j473" }
             if low.hasPrefix("j616") { return "j616" }
             if low.hasPrefix("j614") { return "j614" }
+            if low.hasPrefix("j613") { return "j613" }
+            if low.hasPrefix("j615") { return "j615" }
+            if low.hasPrefix("j604") { return "j604" }
+            if low.hasPrefix("j713") { return "j713" }
+            if low.hasPrefix("j715") { return "j715" }
+            if low.hasPrefix("j575") { return "j575" }
+            if low.hasPrefix("j623") { return "j623" }
+            if low.hasPrefix("j624") { return "j624" }
+            if low.hasPrefix("j773") { return "j773" }
         }
         switch hwModel {
         case "Mac14,2": return "j413"
         case "Mac14,15": return "j415"
         case "Mac14,7": return "j493"
         case "Mac14,12": return "j473"
+        case "Mac16,1": return "j604"
+        case "Mac16,2": return "j623"
+        case "Mac16,3": return "j624"
+        case "Mac16,5", "Mac16,7": return "j616"
+        case "Mac16,6", "Mac16,8": return "j614"
+        case "Mac16,9": return "j575"
+        case "Mac16,10", "Mac16,11": return "j773"
+        case "Mac16,12": return "j613"
+        case "Mac16,13": return "j615"
         default:
             if let range = compatibleTokens.first(where: { $0.lowercased().hasPrefix("j") && $0.count >= 4 }) {
                 let cleaned = range.lowercased().replacingOccurrences(of: "ap", with: "").replacingOccurrences(of: "cap", with: "")
@@ -366,6 +500,24 @@ public enum VendorFirmwareExtractor {
             }
             return "j413"
         }
+    }
+
+    private static func extractUInt32Property(from line: String, key: String) -> UInt32? {
+        guard line.contains("\"\(key)\""), let eqIdx = line.firstIndex(of: "=") else { return nil }
+        let rhs = String(line[line.index(after: eqIdx)...])
+        if let hex = extractAngleBracketHex(from: rhs), let raw = decodeHexBytes(hex) {
+            if raw.count >= 4 {
+                return UInt32(raw[0]) | (UInt32(raw[1]) << 8) | (UInt32(raw[2]) << 16) | (UInt32(raw[3]) << 24)
+            }
+            if raw.count == 2 {
+                return (UInt32(raw[0]) << 8) | UInt32(raw[1])
+            }
+        }
+        let trimmed = rhs.trimmingCharacters(in: .whitespacesAndNewlines)
+        if trimmed.hasPrefix("0x") || trimmed.hasPrefix("0X") {
+            return UInt32(trimmed.dropFirst(2), radix: 16)
+        }
+        return UInt32(trimmed)
     }
 
     private static func sanitizeBoardCodename(_ raw: String) -> String {
@@ -476,6 +628,8 @@ public enum VendorFirmwareExtractor {
         let sku = identity.antennaSku.lowercased()
         let boardId = identity.boardId.lowercased()
         let chipSubdirLower = identity.wifiChipSubdir.lowercased()
+        let chipTag = identity.chipFamilyTag
+        let chipNum = identity.chipNumericId
 
         var allFiles: [URL] = []
         var seen: Set<String> = []
@@ -499,14 +653,22 @@ public enum VendorFirmwareExtractor {
             let full = url.path.lowercased()
 
             // Exclude bluetooth files from Wi-Fi candidates
-            if full.contains("/bluetooth/") || name.hasPrefix("brcmbt") || name.hasPrefix("bcm4387c2_") {
+            if full.contains("/bluetooth/") || name.hasPrefix("brcmbt") ||
+               name.hasPrefix("bcm4387c2_") || name.hasPrefix("bcm4388") || name.hasPrefix("bcm4378") {
                 return nil
             }
             // Require matching board codename (NEVER silently grab unrelated board like maldives when board is hokkaido!)
             guard name.contains(board) else { return nil }
 
+            // Avoid matching a different Broadcom chip generation when both exist
+            for other in ["4378", "4387", "4388"] where other != chipNum {
+                if full.contains("c-\(other)") || name.contains(other) {
+                    return nil
+                }
+            }
+
             // Check chip directory / name match
-            let chipMatch = full.contains(chipSubdirLower) || name.contains("4387c2") || name.contains("4387") || full.contains("/wifi/")
+            let chipMatch = full.contains(chipSubdirLower) || name.contains(chipTag) || name.contains(chipNum) || full.contains("/wifi/")
             guard chipMatch else { return nil }
 
             var score = 100
@@ -521,7 +683,7 @@ public enum VendorFirmwareExtractor {
                 }
             } else {
                 // No SKU known -> prefer base board blob (e.g. hokkaido.trx) over regional SKU
-                if name == "\(board).\(ext)" || name == "brcmfmac4387c2-pcie.apple,\(board).\(ext)" {
+                if name == "\(board).\(ext)" || name == "brcmfmac\(chipTag)-pcie.apple,\(board).\(ext)" {
                     score += 25
                 }
             }
@@ -552,13 +714,18 @@ public enum VendorFirmwareExtractor {
             let name = url.lastPathComponent.lowercased()
             let full = url.path.lowercased()
             guard name.contains(board) else { return nil }
-            guard name.contains("4387c2") || name.contains("4387") || full.contains("/bluetooth/") || full.contains("/wifi/") else {
+            for other in ["4378", "4387", "4388"] where other != chipNum {
+                if name.contains(other) {
+                    return nil
+                }
+            }
+            guard name.contains(chipTag) || name.contains(chipNum) || full.contains("/bluetooth/") || full.contains("/wifi/") else {
                 return nil
             }
             var score = 100
             if name.contains("apple,\(board)") { score += 40 }
             if !sku.isEmpty && name.contains("\(board)-\(sku)") { score += 50 }
-            if name.contains("4387c2") { score += 20 }
+            if name.contains(chipTag) { score += 20 } else if name.contains(chipNum) { score += 10 }
             return score
         }
 
@@ -567,21 +734,32 @@ public enum VendorFirmwareExtractor {
             guard ext == "bin" || ext == "hcd" else { return nil }
             let name = url.lastPathComponent.lowercased()
             let full = url.path.lowercased()
-            let isBt = full.contains("/bluetooth/") || name.hasPrefix("brcmbt") || name.hasPrefix("bcm4387c2")
+            for other in ["4378", "4387", "4388"] where other != chipNum {
+                if name.contains(other) {
+                    return nil
+                }
+            }
+            let isBt = full.contains("/bluetooth/") || name.hasPrefix("brcmbt") ||
+                       name.hasPrefix("bcm\(chipTag)") || name.hasPrefix("bcm\(chipNum)")
             guard isBt, name.contains(board) else { return nil }
             var score = 100
-            if name.contains("4387c2") { score += 30 }
+            if name.contains(chipTag) { score += 30 } else if name.contains(chipNum) { score += 15 }
             if !sku.isEmpty && name.contains("\(board)-\(sku)") { score += 40 }
             if ext == "hcd" { score += 5 }
             return score
         }
 
         // Trackpad MTP firmware: /System/Volumes/Preboot/.../usr/standalone/firmware/tpmtfw-<boardId>.bin
+        var tpmtBoardAliases: [String] = [boardId]
+        if boardId == "j713" { tpmtBoardAliases.append("j613") }
+        if boardId == "j715" { tpmtBoardAliases.append("j615") }
         let expectedTpmtName = "tpmtfw-\(boardId).bin"
         let tpmtFw = bestMatch { url -> Int? in
+            guard url.pathExtension.lowercased() == "bin" else { return nil }
             let name = url.lastPathComponent.lowercased()
             let full = url.path.lowercased()
-            guard name == expectedTpmtName || (name.contains("tpmtfw") && name.contains(boardId) && url.pathExtension.lowercased() == "bin") else {
+            let matchedBoard = tpmtBoardAliases.contains { name.contains($0) }
+            guard name == expectedTpmtName || (name.contains("tpmtfw") && matchedBoard) else {
                 return nil
             }
             var score = 100
@@ -592,6 +770,11 @@ public enum VendorFirmwareExtractor {
         }
 
         // AppleISP camera firmware & setfile from Preboot
+        let expectedSocTag: String = {
+            if ["j616", "j614", "j575"].contains(boardId) { return "t6041" }
+            if ["j613", "j615", "j604", "j713", "j715", "j623", "j624", "j773"].contains(boardId) { return "t8132" }
+            return "t8112"
+        }()
         let ispFw = bestMatch { url -> Int? in
             let ext = url.pathExtension.lowercased()
             guard ["im4p", "bin", "fw"].contains(ext) else { return nil }
@@ -602,7 +785,8 @@ public enum VendorFirmwareExtractor {
             let isIsp = full.contains("isp_bni") || full.contains("/isp/") || name.contains("appleisp") || name.contains("isp-fw") || name.contains("isp_fw")
             guard isIsp else { return nil }
             var score = 80
-            if name.contains(boardId) || name.contains("t8112") { score += 50 }
+            if name.contains(boardId) || name.contains(expectedSocTag) { score += 50 }
+            if expectedSocTag == "t6041" && name.contains("t6040") { score += 40 }
             if full.contains("isp_bni") { score += 30 }
             if ext == "im4p" { score += 10 }
             return score
@@ -622,7 +806,7 @@ public enum VendorFirmwareExtractor {
             }()
             guard name.contains("setfile") || ext == "setfile" || isRawBoardSetfile else { return nil }
             var score = 80
-            if name.contains(boardId) || name.contains("t8112") { score += 60 }
+            if name.contains(boardId) || name.contains(expectedSocTag) { score += 60 }
             if boardId == "j413" && name.hasPrefix("isp_1921_") { score += 55 }
             if boardId == "j415" && name.hasPrefix("isp_1922_") { score += 55 }
             if full.contains("isp") || name.contains("isp") { score += 20 }
@@ -730,73 +914,105 @@ public enum VendorFirmwareExtractor {
         let wifiPrefix = identity.canonicalWifiPrefix
         let btPrefix = identity.canonicalBtPrefix
         let boardId = identity.boardId.lowercased()
+        let board = identity.wlanBoardCodename.lowercased()
+        let chipTag = identity.chipFamilyTag
+        let hasSku = !identity.antennaSku.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+
+        var wifiBinAliases = [
+            "brcm/brcmfmac\(chipTag)-pcie.bin",
+            "brcm/brcmfmac\(chipTag)-pcie.trx",
+            "AppleFirmware/brcmfmac\(chipTag)-pcie.trx"
+        ]
+        var wifiNvramAliases = [
+            "brcm/brcmfmac\(chipTag)-pcie.txt",
+            "AppleFirmware/brcmfmac\(chipTag)-pcie.txt"
+        ]
+        var wifiClmbAliases = [
+            "brcm/brcmfmac\(chipTag)-pcie.clmb",
+            "brcm/brcmfmac\(chipTag)-pcie.clm_blob"
+        ]
+        var wifiTxcapAliases = [
+            "brcm/brcmfmac\(chipTag)-pcie.txcb",
+            "brcm/brcmfmac\(chipTag)-pcie.txcap_blob"
+        ]
+        if hasSku {
+            wifiBinAliases.insert("brcm/brcmfmac\(chipTag)-pcie.apple,\(board).bin", at: 0)
+            wifiBinAliases.insert("brcm/brcmfmac\(chipTag)-pcie.apple,\(board).trx", at: 1)
+            wifiNvramAliases.insert("brcm/brcmfmac\(chipTag)-pcie.apple,\(board).txt", at: 0)
+            wifiClmbAliases.insert("brcm/brcmfmac\(chipTag)-pcie.apple,\(board).clmb", at: 0)
+            wifiTxcapAliases.insert("brcm/brcmfmac\(chipTag)-pcie.apple,\(board).txcap_blob", at: 0)
+        }
 
         try stageFile(
             category: "wifi",
             sourcePath: discovery.wifiBinPath,
             primaryRelPath: "brcm/\(wifiPrefix).bin",
-            aliases: [
-                "brcm/brcmfmac4387c2-pcie.bin",
-                "brcm/brcmfmac4387c2-pcie.trx",
-                "AppleFirmware/brcmfmac4387c2-pcie.trx"
-            ]
+            aliases: wifiBinAliases
         )
         try stageFile(
             category: "wifi",
             sourcePath: discovery.wifiNvramPath,
             primaryRelPath: "brcm/\(wifiPrefix).txt",
-            aliases: [
-                "brcm/brcmfmac4387c2-pcie.txt",
-                "AppleFirmware/brcmfmac4387c2-pcie.txt"
-            ]
+            aliases: wifiNvramAliases
         )
         try stageFile(
             category: "wifi",
             sourcePath: discovery.wifiClmbPath,
             primaryRelPath: "brcm/\(wifiPrefix).clmb",
-            aliases: [
-                "brcm/brcmfmac4387c2-pcie.clmb",
-                "brcm/brcmfmac4387c2-pcie.clm_blob"
-            ]
+            aliases: wifiClmbAliases
         )
         try stageFile(
             category: "wifi",
             sourcePath: discovery.wifiTxcapPath,
             primaryRelPath: "brcm/\(wifiPrefix).txcap_blob",
-            aliases: [
-                "brcm/brcmfmac4387c2-pcie.txcb",
-                "brcm/brcmfmac4387c2-pcie.txcap_blob"
-            ]
+            aliases: wifiTxcapAliases
         )
+
+        var btPtbAliases = [
+            "brcm/brcmbt\(chipTag)-pcie.ptb",
+            "brcm/brcmbt\(chipTag)-apple,\(board)-u.ptb",
+            "brcm/brcmbt\(chipTag)-apple,\(board).ptb",
+            "brcm/brcmfmac\(chipTag)-pcie.ptb"
+        ]
+        var btFwAliases = [
+            "brcm/brcmbt\(chipTag)-pcie.bin",
+            "brcm/brcmbt\(chipTag)-apple,\(board)-u.bin",
+            "brcm/brcmbt\(chipTag)-apple,\(board).bin",
+            "brcm/brcmfmac\(chipTag)-pcie.hcd"
+        ]
+        if chipTag == "4387c2" && board != "hokkaido" {
+            btPtbAliases.append("brcm/brcmbt4387c2-apple,hokkaido-u.ptb")
+            btPtbAliases.append("brcm/brcmbt4387c2-apple,hokkaido.ptb")
+            btFwAliases.append("brcm/brcmbt4387c2-apple,hokkaido-u.bin")
+            btFwAliases.append("brcm/brcmbt4387c2-apple,hokkaido.bin")
+        }
+
         try stageFile(
             category: "bluetooth",
             sourcePath: discovery.btPtbPath,
             primaryRelPath: "brcm/\(btPrefix).ptb",
-            aliases: [
-                "brcm/brcmbt4387c2-pcie.ptb",
-                "brcm/brcmbt4387c2-apple,hokkaido-u.ptb",
-                "brcm/brcmbt4387c2-apple,hokkaido.ptb",
-                "brcm/brcmfmac4387c2-pcie.ptb"
-            ]
+            aliases: btPtbAliases
         )
         try stageFile(
             category: "bluetooth",
             sourcePath: discovery.btFirmwarePath,
             primaryRelPath: "brcm/\(btPrefix).bin",
-            aliases: [
-                "brcm/brcmbt4387c2-pcie.bin",
-                "brcm/brcmbt4387c2-apple,hokkaido-u.bin",
-                "brcm/brcmbt4387c2-apple,hokkaido.bin",
-                "brcm/brcmfmac4387c2-pcie.hcd"
-            ]
+            aliases: btFwAliases
         )
 
         let tpmtRelPath = discovery.tpmtFirmwarePath != nil ? "\(boardId)-vendorfw/\(identity.tpmtFirmwareFileName)" : nil
         if let tpmtRelPath {
+            var tpmtAliases: [String] = []
+            if boardId == "j713" {
+                tpmtAliases.append("\(boardId)-vendorfw/tpmtfw-j613.bin")
+            } else if boardId == "j715" {
+                tpmtAliases.append("\(boardId)-vendorfw/tpmtfw-j615.bin")
+            }
             try stageFile(
                 category: "mtp",
                 sourcePath: discovery.tpmtFirmwarePath,
-                primaryRelPath: tpmtRelPath
+                primaryRelPath: tpmtRelPath,
+                aliases: tpmtAliases
             )
         }
         try stageFile(
@@ -808,6 +1024,14 @@ public enum VendorFirmwareExtractor {
         if identity.ispSetfileName != "isp-setfile-j413.bin" && (boardId == "j415" || boardId == "j413") {
             // AppleCamera.sys on T8112 probes isp-setfile-j413.bin first on both 13" (J413) and 15" (J415) M2 Air
             ispSetfileAliases.append("AppleFirmware/isp/isp-setfile-j413.bin")
+        }
+        if identity.ispSetfileName != "isp-setfile-j613.bin" && ["j604", "j615", "j713", "j715"].contains(boardId) {
+            // AppleCamera.sys on T8132 probes isp-setfile-j613.bin
+            ispSetfileAliases.append("AppleFirmware/isp/isp-setfile-j613.bin")
+        }
+        if identity.ispSetfileName != "isp-setfile-j616.bin" && boardId == "j614" {
+            // AppleCamera.sys on T6041 probes isp-setfile-j616.bin
+            ispSetfileAliases.append("AppleFirmware/isp/isp-setfile-j616.bin")
         }
         if let rawSetfilePath = discovery.ispSetfilePath {
             let origName = URL(fileURLWithPath: rawSetfilePath).lastPathComponent

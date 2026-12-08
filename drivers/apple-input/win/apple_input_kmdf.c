@@ -407,6 +407,157 @@ static VOID AsiLoadKbdRegistryConfig(WDFDEVICE Device, PASI_DEVICE_CONTEXT Ctx)
                globe_switch);
 }
 
+static BOOLEAN AsiQueryRegStringAsciiOptional(
+    WDFKEY  Key,
+    PCWSTR  Name,
+    char   *OutAscii,
+    size_t  OutCap)
+{
+    UNICODE_STRING u_name;
+    UNICODE_STRING u_val;
+    WCHAR wbuf[64];
+    USHORT byte_len = 0u;
+    size_t wchars;
+    size_t i;
+
+    if (!Key || !Name || !OutAscii || OutCap < 2u) {
+        return FALSE;
+    }
+
+    OutAscii[0] = '\0';
+    RtlZeroMemory(wbuf, sizeof(wbuf));
+    RtlInitUnicodeString(&u_name, Name);
+    u_val.Buffer        = wbuf;
+    u_val.Length        = 0u;
+    u_val.MaximumLength = (USHORT)(sizeof(wbuf) - sizeof(WCHAR));
+
+    if (!NT_SUCCESS(WdfRegistryQueryUnicodeString(Key, &u_name, &byte_len, &u_val))) {
+        return FALSE;
+    }
+
+    wchars = (size_t)(u_val.Length / sizeof(WCHAR));
+    if (wchars >= (sizeof(wbuf) / sizeof(WCHAR))) {
+        wchars = (sizeof(wbuf) / sizeof(WCHAR)) - 1u;
+    }
+    if (wchars >= OutCap) {
+        wchars = OutCap - 1u;
+    }
+    for (i = 0u; i < wchars; ++i) {
+        WCHAR ch = wbuf[i];
+        OutAscii[i] = (ch >= 0x20 && ch <= 0x7E) ? (char)ch : '\0';
+        if (OutAscii[i] == '\0') {
+            break;
+        }
+    }
+    OutAscii[i] = '\0';
+    return (OutAscii[0] != '\0') ? TRUE : FALSE;
+}
+
+static const asi_input_board_profile_t *AsiResolveBoardProfile(
+    WDFDEVICE            Device,
+    PASI_DEVICE_CONTEXT  Ctx,
+    uint64_t            *OutAscMboxOffset)
+{
+    char board_id[64];
+    char model_id[64];
+    char soc_name[64];
+    ULONG reg_mbox_off = 0u;
+    uint64_t asc_mbox_override = 0ULL;
+    uint32_t midr_part = 0u;
+    uint32_t cpu_count = 0u;
+    uint64_t mmio0_base = 0ULL;
+    WDFKEY bios_key = NULL;
+    WDFKEY dev_key  = NULL;
+    WDFKEY svc_key  = NULL;
+    NTSTATUS status;
+    const asi_input_board_profile_t *prof;
+
+    board_id[0] = '\0';
+    model_id[0] = '\0';
+    soc_name[0] = '\0';
+
+    if (Ctx != NULL && Ctx->MmioCount >= 1u) {
+        mmio0_base = (uint64_t)Ctx->Mmio[0].PhysBase.QuadPart;
+    }
+
+    if (KeGetCurrentIrql() == PASSIVE_LEVEL) {
+        DECLARE_CONST_UNICODE_STRING(
+            u_bios_path,
+            L"\\Registry\\Machine\\HARDWARE\\DESCRIPTION\\System\\BIOS");
+
+        status = WdfRegistryOpenKey(NULL,
+                                    &u_bios_path,
+                                    KEY_READ,
+                                    WDF_NO_OBJECT_ATTRIBUTES,
+                                    &bios_key);
+        if (NT_SUCCESS(status) && bios_key != NULL) {
+            (VOID)AsiQueryRegStringAsciiOptional(bios_key, L"SystemSkuNumber",
+                                                 board_id, sizeof(board_id));
+            (VOID)AsiQueryRegStringAsciiOptional(bios_key, L"SystemProductName",
+                                                 model_id, sizeof(model_id));
+            (VOID)AsiQueryRegStringAsciiOptional(bios_key, L"BaseBoardProduct",
+                                                 soc_name, sizeof(soc_name));
+            WdfRegistryClose(bios_key);
+        }
+
+        if (Device != NULL) {
+            status = WdfDeviceOpenRegistryKey(Device,
+                                              PLUGPLAY_REGKEY_DEVICE,
+                                              KEY_READ,
+                                              WDF_NO_OBJECT_ATTRIBUTES,
+                                              &dev_key);
+            if (NT_SUCCESS(status) && dev_key != NULL) {
+                (VOID)AsiQueryRegStringAsciiOptional(dev_key, L"BoardId",
+                                                     board_id, sizeof(board_id));
+                (VOID)AsiQueryRegStringAsciiOptional(dev_key, L"SocId",
+                                                     soc_name, sizeof(soc_name));
+                if (AsiQueryRegUlongOptional(dev_key, L"AscMboxOffset", &reg_mbox_off) &&
+                    reg_mbox_off != 0u) {
+                    asc_mbox_override = (uint64_t)reg_mbox_off;
+                }
+                WdfRegistryClose(dev_key);
+            }
+
+            status = WdfDriverOpenParametersRegistryKey(WdfDeviceGetDriver(Device),
+                                                        KEY_READ,
+                                                        WDF_NO_OBJECT_ATTRIBUTES,
+                                                        &svc_key);
+            if (NT_SUCCESS(status) && svc_key != NULL) {
+                (VOID)AsiQueryRegStringAsciiOptional(svc_key, L"BoardId",
+                                                     board_id, sizeof(board_id));
+                (VOID)AsiQueryRegStringAsciiOptional(svc_key, L"SocId",
+                                                     soc_name, sizeof(soc_name));
+                if (AsiQueryRegUlongOptional(svc_key, L"AscMboxOffset", &reg_mbox_off) &&
+                    reg_mbox_off != 0u) {
+                    asc_mbox_override = (uint64_t)reg_mbox_off;
+                }
+                WdfRegistryClose(svc_key);
+            }
+        }
+    }
+
+#if defined(_M_ARM64) && defined(ARM64_SYSREG)
+    {
+        uint64_t midr = (uint64_t)_ReadStatusReg(ARM64_SYSREG(3, 0, 0, 0, 0));
+        midr_part = (uint32_t)((midr >> 4) & 0xFFFu);
+    }
+#endif
+    cpu_count = (uint32_t)KeQueryActiveProcessorCountEx(ALL_PROCESSOR_GROUPS);
+
+    prof = asi_input_resolve_board_profile(board_id, model_id, soc_name,
+                                           midr_part, cpu_count, mmio0_base);
+    if (OutAscMboxOffset != NULL) {
+        if (asc_mbox_override != 0ULL) {
+            *OutAscMboxOffset = asc_mbox_override;
+        } else if (prof != NULL && prof->asc_mbox_offset != 0ULL) {
+            *OutAscMboxOffset = prof->asc_mbox_offset;
+        } else {
+            *OutAscMboxOffset = ASI_ASC_MBOX_OFFSET_DEFAULT;
+        }
+    }
+    return prof;
+}
+
 VOID AsiEvtDiagRegWorkItem(WDFWORKITEM WorkItem)
 {
     PASI_DEVICE_CONTEXT ctx = AsiGetDeviceContext((WDFDEVICE)WdfWorkItemGetParentObject(WorkItem));
@@ -2251,56 +2402,56 @@ NTSTATUS AsiEvtDevicePrepareHardware(WDFDEVICE Device,
 
     ctx->TransportKind = AsiDetectTransportFromHardwareId(Device);
 
-    if (ctx->TransportKind == ASI_TRANSPORT_SPI_HID) {
-        asi_spi_bus_ops_t bus_ops;
-        RtlZeroMemory(&bus_ops, sizeof(bus_ops));
-        bus_ops.xfer     = AsiKmSpiXfer;
-        bus_ops.cs_reset = AsiKmSpiCsReset;
-        bus_ops.ctx      = ctx;
+    {
+        uint64_t asc_mbox_offset = ASI_ASC_MBOX_OFFSET_DEFAULT;
+        const asi_input_board_profile_t *board_prof =
+            AsiResolveBoardProfile(Device, ctx, &asc_mbox_offset);
 
-        st = asi_spi_hid_transport_bind(&ctx->SpiImpl, &bus_ops,
-                                        ASI_SPI_CRC_USB, &ctx->Transport);
-    } else {
-        asi_mmio_ops_t mmio;
-        asi_dockchannel_cfg_t dc_cfg;
+        if (ctx->TransportKind == ASI_TRANSPORT_SPI_HID) {
+            asi_spi_bus_ops_t bus_ops;
+            RtlZeroMemory(&bus_ops, sizeof(bus_ops));
+            bus_ops.xfer     = AsiKmSpiXfer;
+            bus_ops.cs_reset = AsiKmSpiCsReset;
+            bus_ops.ctx      = ctx;
 
-        mmio.read32  = AsiKmMmioRead32;
-        mmio.write32 = AsiKmMmioWrite32;
-        mmio.read64  = AsiKmMmioRead64;
-        mmio.write64 = AsiKmMmioWrite64;
-        mmio.ctx     = ctx;
+            st = asi_spi_hid_transport_bind(&ctx->SpiImpl, &bus_ops,
+                                            ASI_SPI_CRC_USB, &ctx->Transport);
+        } else {
+            asi_mmio_ops_t mmio;
+            asi_dockchannel_cfg_t dc_cfg;
 
-        asi_dockchannel_cfg_t6041_defaults(&dc_cfg, &mmio);
-        /* Map discovered ACPI memory regions into DockChannel apertures */
-        dc_cfg.irq_base  = (uint64_t)ctx->Mmio[0].PhysBase.QuadPart;
-        dc_cfg.cfg_base  = (ctx->MmioCount >= 2u)
-                               ? (uint64_t)ctx->Mmio[1].PhysBase.QuadPart : 0u;
-        dc_cfg.data_base = (ctx->MmioCount >= 3u)
-                               ? (uint64_t)ctx->Mmio[2].PhysBase.QuadPart
-                               : dc_cfg.irq_base;
-        dc_cfg.asc_base  = (ctx->MmioCount >= 4u)
-                               ? (uint64_t)ctx->Mmio[3].PhysBase.QuadPart : 0u;
+            mmio.read32  = AsiKmMmioRead32;
+            mmio.write32 = AsiKmMmioWrite32;
+            mmio.read64  = AsiKmMmioRead64;
+            mmio.write64 = AsiKmMmioWrite64;
+            mmio.ctx     = ctx;
 
-        st = asi_dockchannel_mtp_transport_bind(&ctx->DcMtpImpl, &dc_cfg,
-                                                &ctx->Transport);
-    }
+            asi_dockchannel_cfg_from_profile(&dc_cfg, board_prof, &mmio);
+            /* Map discovered ACPI memory regions into DockChannel apertures */
+            dc_cfg.irq_base  = (uint64_t)ctx->Mmio[0].PhysBase.QuadPart;
+            dc_cfg.cfg_base  = (ctx->MmioCount >= 2u)
+                                   ? (uint64_t)ctx->Mmio[1].PhysBase.QuadPart : 0u;
+            dc_cfg.data_base = (ctx->MmioCount >= 3u)
+                                   ? (uint64_t)ctx->Mmio[2].PhysBase.QuadPart
+                                   : dc_cfg.irq_base;
+            dc_cfg.asc_base  = (ctx->MmioCount >= 4u)
+                                   ? (uint64_t)ctx->Mmio[3].PhysBase.QuadPart : 0u;
+            dc_cfg.asc_mbox_offset = asc_mbox_offset;
 
-    if (st != ASI_OK) {
-        (VOID)AsiEvtDeviceReleaseHardware(Device, ResourcesTranslated);
-        return AsiStatusToNt(st);
-    }
+            st = asi_dockchannel_mtp_transport_bind(&ctx->DcMtpImpl, &dc_cfg,
+                                                    &ctx->Transport);
+        }
 
-    asi_kbd_state_init(&ctx->KbdState);
-    AsiLoadKbdRegistryConfig(Device, ctx);
-    asi_mtp75_init(&ctx->Mtp75State);
-    AsiSyncMtp75Telemetry(ctx);
-    if (ctx->TransportKind == ASI_TRANSPORT_DOCKCHANNEL_MTP &&
-        (uint64_t)ctx->Mmio[0].PhysBase.QuadPart < 0x300000000ULL) {
-        /* MacBook Air 13.6" M2 (J413 / Mac14,2, T8112 @ 0x24EB14000): 115mm x 76mm */
-        asi_trackpad_dims_j413_defaults(&ctx->TrackpadDims);
-    } else {
-        /* MacBook Pro 16" M4 Max (Mac16,5 / T6041 @ 0x514B00000) / default */
-        asi_trackpad_dims_mac16_5_defaults(&ctx->TrackpadDims);
+        if (st != ASI_OK) {
+            (VOID)AsiEvtDeviceReleaseHardware(Device, ResourcesTranslated);
+            return AsiStatusToNt(st);
+        }
+
+        asi_kbd_state_init(&ctx->KbdState);
+        AsiLoadKbdRegistryConfig(Device, ctx);
+        asi_mtp75_init(&ctx->Mtp75State);
+        AsiSyncMtp75Telemetry(ctx);
+        asi_trackpad_dims_from_profile(board_prof, &ctx->TrackpadDims);
     }
     (void)asi_trackpad_axes_from_dims(&ctx->TrackpadDims, &ctx->TrackpadAxes);
     ctx->TrackpadDimsFromD9 = FALSE;

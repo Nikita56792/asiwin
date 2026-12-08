@@ -506,16 +506,68 @@ static BOOLEAN AppCamQueryEl2Info(apple_isp_el2_cam_info_t *outInfo)
 
 static VOID AppCamTryLoadSetfile(PAPPCAM_DEVICE_CONTEXT ctx)
 {
-    static const WCHAR *const kPaths[2] = {
+    static const WCHAR *const kJ413Paths[2] = {
         L"\\SystemRoot\\System32\\drivers\\isp_1921_01XX.dat",
         L"\\SystemRoot\\System32\\drivers\\AppleCamera\\isp_1921_01XX.dat"
     };
+    static const WCHAR *const kJ613Paths[2] = {
+        L"\\SystemRoot\\System32\\drivers\\isp-setfile-j613.bin",
+        L"\\SystemRoot\\System32\\drivers\\AppleCamera\\isp-setfile-j613.bin"
+    };
+    static const WCHAR *const kJ614Paths[2] = {
+        L"\\SystemRoot\\System32\\drivers\\isp-setfile-j614.bin",
+        L"\\SystemRoot\\System32\\drivers\\AppleCamera\\isp-setfile-j614.bin"
+    };
+    static const WCHAR *const kJ616Paths[2] = {
+        L"\\SystemRoot\\System32\\drivers\\isp-setfile-j616.bin",
+        L"\\SystemRoot\\System32\\drivers\\AppleCamera\\isp-setfile-j616.bin"
+    };
+    const WCHAR *paths[8];
+    ULONG pathCount = 0u;
 
     if (ctx == NULL || KeGetCurrentIrql() != PASSIVE_LEVEL) {
         return;
     }
 
-    for (ULONG i = 0u; i < 2u; ++i) {
+    if (ctx->SocId == APPLE_ISP_SOC_T8132) {
+        paths[pathCount++] = kJ613Paths[0];
+        paths[pathCount++] = kJ613Paths[1];
+        paths[pathCount++] = kJ614Paths[0];
+        paths[pathCount++] = kJ614Paths[1];
+        paths[pathCount++] = kJ616Paths[0];
+        paths[pathCount++] = kJ616Paths[1];
+        paths[pathCount++] = kJ413Paths[0];
+        paths[pathCount++] = kJ413Paths[1];
+    } else if (ctx->SocId == APPLE_ISP_SOC_T6040) {
+        paths[pathCount++] = kJ614Paths[0];
+        paths[pathCount++] = kJ614Paths[1];
+        paths[pathCount++] = kJ616Paths[0];
+        paths[pathCount++] = kJ616Paths[1];
+        paths[pathCount++] = kJ613Paths[0];
+        paths[pathCount++] = kJ613Paths[1];
+        paths[pathCount++] = kJ413Paths[0];
+        paths[pathCount++] = kJ413Paths[1];
+    } else if (ctx->SocId == APPLE_ISP_SOC_T6041) {
+        paths[pathCount++] = kJ616Paths[0];
+        paths[pathCount++] = kJ616Paths[1];
+        paths[pathCount++] = kJ614Paths[0];
+        paths[pathCount++] = kJ614Paths[1];
+        paths[pathCount++] = kJ613Paths[0];
+        paths[pathCount++] = kJ613Paths[1];
+        paths[pathCount++] = kJ413Paths[0];
+        paths[pathCount++] = kJ413Paths[1];
+    } else {
+        paths[pathCount++] = kJ413Paths[0];
+        paths[pathCount++] = kJ413Paths[1];
+        paths[pathCount++] = kJ613Paths[0];
+        paths[pathCount++] = kJ613Paths[1];
+        paths[pathCount++] = kJ614Paths[0];
+        paths[pathCount++] = kJ614Paths[1];
+        paths[pathCount++] = kJ616Paths[0];
+        paths[pathCount++] = kJ616Paths[1];
+    }
+
+    for (ULONG i = 0u; i < pathCount; ++i) {
         UNICODE_STRING uPath;
         OBJECT_ATTRIBUTES oa;
         IO_STATUS_BLOCK iosb;
@@ -525,7 +577,7 @@ static VOID AppCamTryLoadSetfile(PAPPCAM_DEVICE_CONTEXT ctx)
         ULONG sz;
         PUCHAR buf;
 
-        RtlInitUnicodeString(&uPath, kPaths[i]);
+        RtlInitUnicodeString(&uPath, paths[i]);
         InitializeObjectAttributes(&oa, &uPath, OBJ_CASE_INSENSITIVE | OBJ_KERNEL_HANDLE,
                                    NULL, NULL);
         st = ZwCreateFile(&hFile,
@@ -672,13 +724,50 @@ static VOID AppCamUnmapResources(PAPPCAM_DEVICE_CONTEXT ctx)
     ctx->DartMask = 0u;
 }
 
+static const apple_isp_soc_profile_t *AppCamFindProfileFromPdo(PAPPCAM_DEVICE_CONTEXT ctx)
+{
+    WCHAR hwIdW[128];
+    CHAR  hwIdA[128];
+    ULONG resLen = 0u;
+    NTSTATUS st;
+
+    if (ctx == NULL || ctx->KsDevice == NULL ||
+        ctx->KsDevice->PhysicalDeviceObject == NULL ||
+        KeGetCurrentIrql() != PASSIVE_LEVEL) {
+        return NULL;
+    }
+    RtlZeroMemory(hwIdW, sizeof(hwIdW));
+    RtlZeroMemory(hwIdA, sizeof(hwIdA));
+    st = IoGetDeviceProperty(ctx->KsDevice->PhysicalDeviceObject,
+                             DevicePropertyHardwareID,
+                             sizeof(hwIdW) - sizeof(WCHAR),
+                             hwIdW,
+                             &resLen);
+    if (!NT_SUCCESS(st) && st != STATUS_BUFFER_TOO_SMALL) {
+        return NULL;
+    }
+    ULONG i = 0u;
+    for (; i + 1u < ARRAYSIZE(hwIdA) && i < ARRAYSIZE(hwIdW); ++i) {
+        WCHAR ch = hwIdW[i];
+        if (ch == L'\0') {
+            /* Collapse multi-sz separators to spaces until double-NUL */
+            if (i + 1u < ARRAYSIZE(hwIdW) && hwIdW[i + 1u] == L'\0') {
+                break;
+            }
+            hwIdA[i] = ' ';
+        } else {
+            hwIdA[i] = (ch < 128) ? (CHAR)ch : '?';
+        }
+    }
+    hwIdA[i] = '\0';
+    return apple_isp_find_profile_by_hid(hwIdA);
+}
+
 static VOID AppCamClassifyBars(PAPPCAM_DEVICE_CONTEXT ctx)
 {
     apple_isp_mmio_desc_t descs[APPCAM_MAX_BARS];
+    apple_isp_bar_map_result_t map;
     uint32_t dartIdx = 0u;
-    uint64_t ispBase = 0ULL;
-    uint64_t dart0Base = 0ULL;
-    uint32_t dart0Size = 0u;
 
     RtlZeroMemory(descs, sizeof(descs));
     for (ULONG b = 0u; b < ARRAYSIZE(ctx->BankVa); ++b) {
@@ -690,53 +779,32 @@ static VOID AppCamClassifyBars(PAPPCAM_DEVICE_CONTEXT ctx)
     ctx->DartMask = 0u;
 
     for (ULONG i = 0u; i < ctx->BarCount; ++i) {
-        ULONG64 pa = (ULONG64)ctx->Bars[i].PhysBase.QuadPart;
-        ULONG len  = ctx->Bars[i].Length;
-
-        descs[i].phys_base = pa;
-        descs[i].length    = (uint64_t)len;
-
-        if (i == 0u || pa == 0x22A000000ULL || pa == 0x38A000000ULL ||
-            pa == 0x480000000ULL || pa == 0x580000000ULL) {
-            ctx->BankVa[APPLE_ISP_BANK_ISP]  = (volatile UCHAR *)ctx->Bars[i].Va;
-            ctx->BankLen[APPLE_ISP_BANK_ISP] = len;
-            ispBase = pa;
-
-            /* Support untrimmed raw ADT reg[0] (>= 0x24C5000) containing mbox/gpio/mbox2 */
-            if (pa == 0x22A000000ULL && len >= (ISP_CISP_MBOX_BAR0_OFFSET + 0x1000u)) {
-                ctx->BankVa[APPLE_ISP_BANK_CISP_MBOX] =
-                    ((volatile UCHAR *)ctx->Bars[i].Va) + ISP_CISP_MBOX_BAR0_OFFSET;
-                ctx->BankLen[APPLE_ISP_BANK_CISP_MBOX] = len - ISP_CISP_MBOX_BAR0_OFFSET;
-                ctx->HasMbox = TRUE;
-            }
-        } else if (pa == 0x23B700000ULL || pa == 0x290280000ULL || pa == 0x2D0700000ULL) {
-            ctx->BankVa[APPLE_ISP_BANK_AUX]  = (volatile UCHAR *)ctx->Bars[i].Va;
-            ctx->BankLen[APPLE_ISP_BANK_AUX] = len;
-            ctx->HasPmgr = TRUE;
-        } else if (pa == ISP_CISP_MBOX_PHYS_T8112 || pa == 0x38C4C4000ULL) {
-            ctx->BankVa[APPLE_ISP_BANK_CISP_MBOX]  = (volatile UCHAR *)ctx->Bars[i].Va;
-            ctx->BankLen[APPLE_ISP_BANK_CISP_MBOX] = len;
-            ctx->HasMbox = TRUE;
-        } else if (pa == ISP_CISP_DART0_PHYS_T8112 || pa == 0x38C4A8000ULL ||
-                   pa == 0x4828C0000ULL || pa == 0x5828C0000ULL) {
-            ctx->BankVa[APPLE_ISP_BANK_DART]  = (volatile UCHAR *)ctx->Bars[i].Va;
-            ctx->BankLen[APPLE_ISP_BANK_DART] = len;
-            ctx->DartMask |= APPLE_ISP_MDART_MASK_DART0;
-            dart0Base = pa;
-            dart0Size = len;
-        } else if (pa == ISP_CISP_DART1_PHYS_T8112 || pa == 0x38C4B4000ULL) {
-            ctx->BankVa[APPLE_ISP_BANK_DART1]  = (volatile UCHAR *)ctx->Bars[i].Va;
-            ctx->BankLen[APPLE_ISP_BANK_DART1] = len;
-            ctx->DartMask |= APPLE_ISP_MDART_MASK_DART1;
-        } else if (pa == ISP_CISP_DART2_PHYS_T8112 || pa == 0x38C4BC000ULL) {
-            ctx->BankVa[APPLE_ISP_BANK_DART2]  = (volatile UCHAR *)ctx->Bars[i].Va;
-            ctx->BankLen[APPLE_ISP_BANK_DART2] = len;
-            ctx->DartMask |= APPLE_ISP_MDART_MASK_DART2;
-        }
+        descs[i].phys_base = (ULONG64)ctx->Bars[i].PhysBase.QuadPart;
+        descs[i].length    = (uint64_t)ctx->Bars[i].Length;
     }
 
-    /* Resolve SoC profile from physical MMIO bases */
-    ctx->Profile = apple_isp_find_profile_by_base(ispBase, dart0Base, dart0Size);
+    apple_isp_cisp_classify_bars(descs, ctx->BarCount, &map);
+
+    for (ULONG b = 0u; b < ARRAYSIZE(ctx->BankVa); ++b) {
+        int32_t idx = map.bank_bar_idx[b];
+        if (idx >= 0 && (ULONG)idx < ctx->BarCount) {
+            ULONG off = (b == APPLE_ISP_BANK_CISP_MBOX) ? map.mbox_bar_offset : 0u;
+            if (off < ctx->Bars[idx].Length) {
+                ctx->BankVa[b]  = ((volatile UCHAR *)ctx->Bars[idx].Va) + off;
+                ctx->BankLen[b] = ctx->Bars[idx].Length - off;
+            }
+        }
+    }
+    ctx->HasPmgr  = map.has_pmgr ? TRUE : FALSE;
+    ctx->HasMbox  = map.has_mbox ? TRUE : FALSE;
+    ctx->DartMask = map.dart_mask;
+
+    /* Resolve SoC profile: prefer ACPI HardwareID (distinguishes T6040 vs T6041),
+     * then physical MMIO bases, then fallback to T8112. */
+    ctx->Profile = AppCamFindProfileFromPdo(ctx);
+    if (ctx->Profile == NULL) {
+        ctx->Profile = apple_isp_find_profile_by_base(map.isp_base, map.dart0_base, map.dart0_size);
+    }
     if (ctx->Profile == NULL) {
         ctx->Profile = apple_isp_find_profile_by_chip_id(APPLE_ISP_SOC_T8112);
     }

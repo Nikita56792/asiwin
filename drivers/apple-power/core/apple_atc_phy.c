@@ -189,7 +189,7 @@ static const apple_soc_atc_profile_t g_atc_profiles[] = {
     {
         .soc_id     = APPLE_SOC_T6041,
         .soc_name   = "Apple M4 Max (T6041 / Mac16,5)",
-        .port_count = 3u,
+        .port_count = 4u,
         .ports      = {
             {
                 .port_index       = 0u,
@@ -212,6 +212,14 @@ static const apple_soc_atc_profile_t g_atc_profiles[] = {
                 .core_mmio_base   = APPLE_ATC_T6041_PHY2_BASE,
                 .core_mmio_size   = APPLE_ATC_MMIO_DEFAULT_SIZE,
                 .lpdptx_mmio_base = APPLE_ATC_T6041_LPDPTX2_BASE,
+                .max_dp_link_rate = APPLE_DP_LINK_RATE_HBR3,
+                .supports_dsc     = true
+            },
+            {
+                .port_index       = 3u,
+                .core_mmio_base   = APPLE_ATC_T6041_PHY3_BASE,
+                .core_mmio_size   = APPLE_ATC_MMIO_DEFAULT_SIZE,
+                .lpdptx_mmio_base = APPLE_ATC_T6041_LPDPTX3_BASE,
                 .max_dp_link_rate = APPLE_DP_LINK_RATE_HBR3,
                 .supports_dsc     = true
             }

@@ -931,7 +931,7 @@ static void AppleAudio_SwitchCaptureRoute(_In_ PAPPLE_AUDIO_DEVICE_CONTEXT DevCt
     DevCtx->ActiveCaptureRoute = NewRoute;
     BOOLEAN wantAop = (NewRoute == APPLE_AUD_CAP_DMIC && DevCtx->AopAdmacReady) ? TRUE : FALSE;
     ULONG newAdmacCh = wantAop
-                           ? APPLE_T8112_ADMAC_AOP_RX_CH
+                           ? apple_admac_aop_rx_ch_for_soc(DevCtx->SocProfile)
                            : ((NewRoute == APPLE_AUD_CAP_HEADSET_MIC)
                                   ? apple_admac_headset_rx_ch_for_soc(DevCtx->SocProfile)
                                   : MCA_CLUSTER_DMIC);
@@ -2293,7 +2293,7 @@ static NTSTATUS AppleAudio_EvtCircuitCreateStream(_In_ WDFDEVICE Device,
                              : FALSE;
         sCtx->UseAopAdmac  = useAop;
         sCtx->AdmacChannel = useAop
-                                 ? APPLE_T8112_ADMAC_AOP_RX_CH
+                                 ? apple_admac_aop_rx_ch_for_soc(devCtx->SocProfile)
                                  : ((devCtx->ActiveCaptureRoute == APPLE_AUD_CAP_HEADSET_MIC)
                                         ? apple_admac_headset_rx_ch_for_soc(devCtx->SocProfile)
                                         : MCA_CLUSTER_DMIC);
@@ -4093,14 +4093,15 @@ static VOID AppleAudio_HandleDiagCaptureMic(_In_ PAPPLE_AUDIO_DEVICE_CONTEXT Dev
             if (DevCtx->AopInterrupt != NULL) {
                 WdfInterruptAcquireLock(DevCtx->AopInterrupt);
             }
+            ULONG aopRxCh = apple_admac_aop_rx_ch_for_soc(DevCtx->SocProfile);
             admacSt = apple_admac_configure_aop_rx(
                 &DevCtx->AdmacAop,
-                APPLE_T8112_ADMAC_AOP_RX_CH,
+                aopRxCh,
                 (uint64_t)dmaPa.QuadPart,
                 bufBytes,
                 periodBytes);
             if (admacSt == APPLE_AUD_OK) {
-                admacSt = apple_admac_start(&DevCtx->AdmacAop, ADMAC_DIR_RX, APPLE_T8112_ADMAC_AOP_RX_CH);
+                admacSt = apple_admac_start(&DevCtx->AdmacAop, ADMAC_DIR_RX, aopRxCh);
             }
             if (DevCtx->AopInterrupt != NULL) {
                 WdfInterruptReleaseLock(DevCtx->AopInterrupt);
@@ -4127,7 +4128,7 @@ static VOID AppleAudio_HandleDiagCaptureMic(_In_ PAPPLE_AUDIO_DEVICE_CONTEXT Dev
                 }
                 if (apple_admac_get_total_bytes_live(&DevCtx->AdmacAop,
                                                      ADMAC_DIR_RX,
-                                                     APPLE_T8112_ADMAC_AOP_RX_CH,
+                                                     apple_admac_aop_rx_ch_for_soc(DevCtx->SocProfile),
                                                      &liveTotal) == APPLE_AUD_OK &&
                     liveTotal > totalCapturedBytes) {
                     totalCapturedBytes = liveTotal;
@@ -4147,7 +4148,8 @@ static VOID AppleAudio_HandleDiagCaptureMic(_In_ PAPPLE_AUDIO_DEVICE_CONTEXT Dev
             if (DevCtx->AopInterrupt != NULL) {
                 WdfInterruptAcquireLock(DevCtx->AopInterrupt);
             }
-            (void)apple_admac_stop(&DevCtx->AdmacAop, ADMAC_DIR_RX, APPLE_T8112_ADMAC_AOP_RX_CH);
+            (void)apple_admac_stop(&DevCtx->AdmacAop, ADMAC_DIR_RX,
+                                   apple_admac_aop_rx_ch_for_soc(DevCtx->SocProfile));
             if (DevCtx->AopInterrupt != NULL) {
                 WdfInterruptReleaseLock(DevCtx->AopInterrupt);
             }
@@ -4444,7 +4446,8 @@ static VOID AppleAudio_StopDiagDuplexLocked(_In_ PAPPLE_AUDIO_DEVICE_CONTEXT Dev
             if (DevCtx->AopInterrupt != NULL) {
                 WdfInterruptAcquireLock(DevCtx->AopInterrupt);
             }
-            (void)apple_admac_stop(&DevCtx->AdmacAop, ADMAC_DIR_RX, APPLE_T8112_ADMAC_AOP_RX_CH);
+            (void)apple_admac_stop(&DevCtx->AdmacAop, ADMAC_DIR_RX,
+                                   apple_admac_aop_rx_ch_for_soc(DevCtx->SocProfile));
             if (DevCtx->AopInterrupt != NULL) {
                 WdfInterruptReleaseLock(DevCtx->AopInterrupt);
             }
@@ -4561,7 +4564,8 @@ static VOID AppleAudio_HandleDiagDuplexStart(_In_ PAPPLE_AUDIO_DEVICE_CONTEXT De
         return;
     }
 
-    if (!DevCtx->HardwareReady || DevCtx->AdmacBar.Va == NULL || DevCtx->McaBar.Va == NULL) {
+    if (!DevCtx->HardwareReady || DevCtx->AdmacBar.Va == NULL ||
+        (!DevCtx->iop_audio_mode && DevCtx->McaBar.Va == NULL)) {
         out.status = APPLE_AUD_ERR_NOT_READY;
         RtlCopyMemory(outBuf, &out, sizeof(out));
         WdfRequestCompleteWithInformation(Request, STATUS_SUCCESS, sizeof(out));
@@ -4766,14 +4770,15 @@ static VOID AppleAudio_HandleDiagDuplexStart(_In_ PAPPLE_AUDIO_DEVICE_CONTEXT De
             if (DevCtx->AopInterrupt != NULL) {
                 WdfInterruptAcquireLock(DevCtx->AopInterrupt);
             }
+            ULONG aopRxCh = apple_admac_aop_rx_ch_for_soc(DevCtx->SocProfile);
             rxSt = apple_admac_configure_aop_rx(
                 &DevCtx->AdmacAop,
-                APPLE_T8112_ADMAC_AOP_RX_CH,
+                aopRxCh,
                 (uint64_t)rxPa.QuadPart,
                 ringBytes,
                 periodBytes);
             if (rxSt == APPLE_AUD_OK) {
-                rxSt = apple_admac_start(&DevCtx->AdmacAop, ADMAC_DIR_RX, APPLE_T8112_ADMAC_AOP_RX_CH);
+                rxSt = apple_admac_start(&DevCtx->AdmacAop, ADMAC_DIR_RX, aopRxCh);
             }
             if (DevCtx->AopInterrupt != NULL) {
                 WdfInterruptReleaseLock(DevCtx->AopInterrupt);
@@ -5035,11 +5040,12 @@ static VOID AppleAudio_HandleDiagDuplexStep(_In_ PAPPLE_AUDIO_DEVICE_CONTEXT Dev
         if (DevCtx->AopInterrupt != NULL) {
             WdfInterruptAcquireLock(DevCtx->AopInterrupt);
         }
-        const apple_admac_chan_t *ch = &DevCtx->AdmacAop.rx[APPLE_T8112_ADMAC_AOP_RX_CH];
+        ULONG aopRxCh = apple_admac_aop_rx_ch_for_soc(DevCtx->SocProfile);
+        const apple_admac_chan_t *ch = &DevCtx->AdmacAop.rx[aopRxCh];
         if (ch->running &&
             apple_admac_get_total_bytes_live(&DevCtx->AdmacAop,
                                              ADMAC_DIR_RX,
-                                             APPLE_T8112_ADMAC_AOP_RX_CH,
+                                             aopRxCh,
                                              &liveTotal) == APPLE_AUD_OK) {
             curTotalBytes = liveTotal;
         }
@@ -5297,6 +5303,70 @@ static VOID AppleAudio_DestroyDiagControlDevice(_In_opt_ PAPPLE_AUDIO_DEVICE_CON
  * WDF PnP / Power Callbacks & DriverEntry
  * ========================================================================== */
 
+static BOOLEAN AppleAudio_WcsContainsCi(_In_reads_(HayChars) const WCHAR *Haystack,
+                                          _In_ ULONG HayChars,
+                                          _In_ PCWSTR Needle) {
+    if (Haystack == NULL || Needle == NULL || Needle[0] == L'\0') {
+        return FALSE;
+    }
+    for (ULONG i = 0U; i < HayChars; ++i) {
+        if (Haystack[i] == L'\0') {
+            continue;
+        }
+        ULONG j = 0U;
+        while (Needle[j] != L'\0' && (i + j) < HayChars && Haystack[i + j] != L'\0') {
+            WCHAR a = Haystack[i + j];
+            WCHAR b = Needle[j];
+            if (a >= L'a' && a <= L'z') a = (WCHAR)(a - (L'a' - L'A'));
+            if (b >= L'a' && b <= L'z') b = (WCHAR)(b - (L'a' - L'A'));
+            if (a != b) {
+                break;
+            }
+            j++;
+        }
+        if (Needle[j] == L'\0') {
+            return TRUE;
+        }
+    }
+    return FALSE;
+}
+
+static BOOLEAN AppleAudio_DetectSocFromHardwareId(_In_ WDFDEVICE Device,
+                                                  _Out_ apple_audio_soc_t *SocOut) {
+    WCHAR hwIds[128];
+    ULONG reqLen = 0U;
+
+    if (Device == NULL || SocOut == NULL || KeGetCurrentIrql() != PASSIVE_LEVEL) {
+        return FALSE;
+    }
+    RtlZeroMemory(hwIds, sizeof(hwIds));
+    NTSTATUS st = WdfDeviceQueryProperty(
+        Device,
+        DevicePropertyHardwareID,
+        sizeof(hwIds) - sizeof(WCHAR),
+        hwIds,
+        &reqLen);
+    if (!NT_SUCCESS(st) && st != STATUS_BUFFER_TOO_SMALL) {
+        return FALSE;
+    }
+    ULONG chars = sizeof(hwIds) / sizeof(hwIds[0]);
+    if (AppleAudio_WcsContainsCi(hwIds, chars, L"APA06040") ||
+        AppleAudio_WcsContainsCi(hwIds, chars, L"APPL6040_AUD")) {
+        *SocOut = APPLE_SOC_T6040;
+        return TRUE;
+    }
+    if (AppleAudio_WcsContainsCi(hwIds, chars, L"APA06041") ||
+        AppleAudio_WcsContainsCi(hwIds, chars, L"APPL6041_AUD")) {
+        *SocOut = APPLE_SOC_T6041_MAC16_5;
+        return TRUE;
+    }
+    if (AppleAudio_WcsContainsCi(hwIds, chars, L"APA08132")) {
+        *SocOut = APPLE_SOC_T8132;
+        return TRUE;
+    }
+    return FALSE;
+}
+
 static NTSTATUS AppleAudio_PrepareHardwareLocked(_In_ WDFDEVICE Device,
                                                  _In_ WDFCMRESLIST ResourcesRaw,
                                                  _In_ WDFCMRESLIST ResourcesTranslated) {
@@ -5313,6 +5383,7 @@ static NTSTATUS AppleAudio_PrepareHardwareLocked(_In_ WDFDEVICE Device,
     devCtx->HeadphoneCodecReady = FALSE;
     devCtx->AopAdmacReady       = FALSE;
     devCtx->AopMicPowered       = FALSE;
+    devCtx->iop_audio_mode      = FALSE;
     AppleAudio_CloseAllI2cTargets(devCtx);
 
     ULONG count = WdfCmResourceListGetCount(ResourcesTranslated);
@@ -5351,7 +5422,8 @@ static NTSTATUS AppleAudio_PrepareHardwareLocked(_In_ WDFDEVICE Device,
                 }
 
                 PAPPLE_MMIO_BAR targetBar = NULL;
-                if (pa == APPLE_T8112_ADMAC_AOP_PA && devCtx->AopAdmacBar.Va == NULL) {
+                if ((pa == APPLE_T8112_ADMAC_AOP_PA || pa == APPLE_T6041_ADMAC_LEAP_NS_PA) &&
+                    devCtx->AopAdmacBar.Va == NULL) {
                     targetBar = &devCtx->AopAdmacBar;
                 } else if (pa == APPLE_T8112_MCA_SWITCH_DMA_PA && devCtx->McaSwitchBar.Va == NULL) {
                     targetBar = &devCtx->McaSwitchBar;
@@ -5419,12 +5491,38 @@ static NTSTATUS AppleAudio_PrepareHardwareLocked(_In_ WDFDEVICE Device,
         }
     }
 
-    if (devCtx->AdmacBar.Va == NULL || devCtx->McaBar.Va == NULL) {
+    /* Select SoC & board profile from ADMAC physical address + ACPI HWID before
+     * checking McaBar vs M4 iop-audio-controller mode.
+     *   - T8112 (0x238200000): requires McaBar; selects J413 (4-spk) or J415 (6-spk).
+     *   - M4 (T8132 / T6040 / T6041): uses iop-audio-controller (admac-base-ns +
+     *     admac-leap-ns) with NO AP mca-switch, so McaBar.Va == NULL is valid!
+     */
+    if ((ULONGLONG)devCtx->AdmacBar.Pa.QuadPart == APPLE_T8112_ADMAC_PA) {
+        devCtx->SocProfile = apple_mca_select_t8112_board(
+            (devCtx->I2cConnectionCount >= 7U) ? 6U : 4U);
+    } else {
+        apple_audio_soc_t hidSoc = APPLE_SOC_T6041_MAC16_5;
+        if (AppleAudio_DetectSocFromHardwareId(Device, &hidSoc)) {
+            devCtx->SocProfile = hidSoc;
+        } else if (devCtx->I2cConnectionCount > 0U && devCtx->I2cConnectionCount <= 5U) {
+            devCtx->SocProfile = APPLE_SOC_T8132;
+        } else {
+            devCtx->SocProfile = APPLE_SOC_T6041_MAC16_5;
+        }
+    }
+
+    apple_audio_hal_attach_t attachInfo;
+    if (apple_audio_hal_eval_attach(devCtx->SocProfile,
+                                    (devCtx->AdmacBar.Va != NULL),
+                                    (devCtx->McaBar.Va != NULL),
+                                    (devCtx->AopAdmacBar.Va != NULL),
+                                    &attachInfo) != APPLE_AUD_OK) {
         AppleAudio_RecordFailure(Device, 21U, STATUS_DEVICE_CONFIGURATION_ERROR);
         AppleAudio_UnmapAllBars(devCtx);
         AppleAudio_CloseAllI2cTargets(devCtx);
         return STATUS_DEVICE_CONFIGURATION_ERROR;
     }
+    devCtx->iop_audio_mode = attachInfo.iop_audio_mode ? TRUE : FALSE;
 
     /* Map EL2 sensor/AOP control page (0xF4008000, 0x1000) once & validate magic 0x424C0000 */
     {
@@ -5444,16 +5542,6 @@ static NTSTATUS AppleAudio_PrepareHardwareLocked(_In_ WDFDEVICE Device,
                 MmUnmapIoSpace(el2Va, APPLE_EL2_SENSOR_CTRL_SIZE);
             }
         }
-    }
-
-    /* Select SoC & board profile from ADMAC physical address (T6041 vs T8112 J413/J415).
-     * Default T8112 stays verified J413 (4 speakers: I2C1 0x38,0x39 + I2C3 0x3B,0x3C);
-     * a J415 15" DSDT exposing 7 SPB targets (1 CS42L84 + 6 SN012776) selects J415. */
-    if ((ULONGLONG)devCtx->AdmacBar.Pa.QuadPart == APPLE_T8112_ADMAC_PA) {
-        devCtx->SocProfile = apple_mca_select_t8112_board(
-            (devCtx->I2cConnectionCount >= 7U) ? 6U : 4U);
-    } else {
-        devCtx->SocProfile = APPLE_SOC_T6041_MAC16_5;
     }
     devCtx->SampleRateHz       = APPLE_AUDIO_DEFAULT_RATE;
     devCtx->ActiveRoute        = APPLE_ROUTE_SPEAKERS;
@@ -5496,8 +5584,10 @@ static NTSTATUS AppleAudio_PrepareHardwareLocked(_In_ WDFDEVICE Device,
                            apple_admac_sio_irq_index_for_soc(devCtx->SocProfile));
     /* Only probe/init admac-aop-audio (0x24A980000) while AOP 'hpai' is powered on!
      * On real M2 silicon, AOP ungates admac-aop-audio ONLY when 'hpai' is in pw1/pwrd;
-     * touching 0x24A980000 while 'idle' raises an asynchronous data abort. */
-    if (devCtx->AopAdmacBar.Va != NULL && devCtx->El2CtrlValid) {
+     * touching 0x24A980000 while 'idle' raises an asynchronous data abort.
+     * On M4 (T6040/T6041), admac-leap-ns (0x513300000) uses parameterized irq_idx = 0. */
+    apple_audio_aop_cfg_t aopCfg = apple_audio_aop_cfg_for_soc(devCtx->SocProfile);
+    if (devCtx->AopAdmacBar.Va != NULL && apple_audio_soc_is_t8112(devCtx->SocProfile) && devCtx->El2CtrlValid) {
         ULONG aopCtrl = READ_REGISTER_ULONG(
             (PULONG)((PUCHAR)devCtx->El2CtrlVa + APPLE_EL2_AOP_MIC_CTRL_OFF));
         if ((aopCtrl & (1U << 1)) != 0U) { /* AOP_MIC_READY */
@@ -5506,23 +5596,35 @@ static NTSTATUS AppleAudio_PrepareHardwareLocked(_In_ WDFDEVICE Device,
                 if (apple_admac_init(&devCtx->AdmacAop,
                                      devCtx->SocProfile,
                                      &aopAdmacMmio,
-                                     APPLE_T8112_ADMAC_AOP_IRQ_IDX) == APPLE_AUD_OK) {
+                                     aopCfg.aop_irq_idx) == APPLE_AUD_OK) {
                     devCtx->AopAdmacReady = TRUE;
                 }
             }
             (void)AppleAudio_SetEl2AopMicPower(devCtx, FALSE);
         }
+    } else if (devCtx->AopAdmacBar.Va != NULL && !apple_audio_soc_is_t8112(devCtx->SocProfile)) {
+        apple_mmio_ops_t aopAdmacMmio = { &devCtx->AopAdmacBar, AppleAudio_MmioRead32, AppleAudio_MmioWrite32 };
+        if (apple_admac_init(&devCtx->AdmacAop,
+                             devCtx->SocProfile,
+                             &aopAdmacMmio,
+                             aopCfg.aop_irq_idx) == APPLE_AUD_OK) {
+            devCtx->AopAdmacReady = TRUE;
+        }
     }
 
-    (void)apple_mca_init(&devCtx->Mca, devCtx->SocProfile, &mcaMmio, 0U);
-    if (devCtx->McaSwitchBar.Va != NULL) {
-        /* Route MCA port switch writes to dedicated BAR5 (0x238300000) instead of OOB 0x18000 */
-        apple_mmio_ops_t mcaSwitchMmio = { &devCtx->McaSwitchBar, AppleAudio_MmioRead32, AppleAudio_MmioWrite32 };
-        (void)apple_mca_set_switch_mmio(&devCtx->Mca, &mcaSwitchMmio);
+    if (devCtx->iop_audio_mode) {
+        (void)apple_mca_init_iop_audio(&devCtx->Mca, devCtx->SocProfile);
+    } else {
+        (void)apple_mca_init(&devCtx->Mca, devCtx->SocProfile, &mcaMmio, 0U);
+        if (devCtx->McaSwitchBar.Va != NULL) {
+            /* Route MCA port switch writes to dedicated BAR5 (0x238300000) instead of OOB 0x18000 */
+            apple_mmio_ops_t mcaSwitchMmio = { &devCtx->McaSwitchBar, AppleAudio_MmioRead32, AppleAudio_MmioWrite32 };
+            (void)apple_mca_set_switch_mmio(&devCtx->Mca, &mcaSwitchMmio);
+        }
     }
     (void)apple_mca_configure_speakers(&devCtx->Mca, MCA_RATE_48000, MCA_FMT_S32_LE);
     (void)apple_mca_configure_headphone(&devCtx->Mca, MCA_RATE_48000, MCA_FMT_S32_LE, true);
-    if (!apple_audio_soc_is_t8112(devCtx->SocProfile)) {
+    if (!devCtx->iop_audio_mode && !apple_audio_soc_is_t8112(devCtx->SocProfile)) {
         /* On T8112 J413/J415, built-in 3-mic uses AOP (admac-aop-audio), while MCA Port 1 drives Right speakers! */
         (void)apple_mca_configure_dmic(&devCtx->Mca, MCA_RATE_48000, MCA_FMT_S32_LE, 2U);
     }
@@ -5758,7 +5860,7 @@ NTSTATUS AppleAudio_EvtDeviceD0Entry(_In_ WDFDEVICE Device,
         /* Re-apply MCA TDM/I2S configuration after exiting D3 sleep */
         (void)apple_mca_configure_speakers(&devCtx->Mca, MCA_RATE_48000, MCA_FMT_S32_LE);
         (void)apple_mca_configure_headphone(&devCtx->Mca, MCA_RATE_48000, MCA_FMT_S32_LE, true);
-        if (!apple_audio_soc_is_t8112(devCtx->SocProfile)) {
+        if (!devCtx->iop_audio_mode && !apple_audio_soc_is_t8112(devCtx->SocProfile)) {
             (void)apple_mca_configure_dmic(&devCtx->Mca, MCA_RATE_48000, MCA_FMT_S32_LE, 2U);
         }
         /* Re-enable CS42L84 TR_SENSE plug detect after D3 wake & resync jack state */

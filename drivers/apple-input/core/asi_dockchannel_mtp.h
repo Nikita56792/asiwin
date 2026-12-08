@@ -5,7 +5,7 @@
  * Targets Apple M2 Pro/Max, M3, and M4 Max (T6041 / Mac16,5, ACPI\APPL0004).
  * Implements:
  *   1. DockChannel (t8002) FIFO ring MMIO engine (RX_COUNT, RX_DATA, TX_FREE,
- *      TX_DATA, IRQ mask/ack at 0x514B00000 / 0x514B14000 / 0x514B30000).
+ *      TX_DATA, IRQ mask/ack at 0x514B14000 / 0x514B30000 / 0x514B34000).
  *   2. RTKit MTP ASC (iop,ascwrap-v6 @ 0x514600000) endpoint bring-up state
  *      machine (IOP wake, HELLO/HELLO_ACK, EPMAP discovery, START_EP, PWR ON).
  *   3. DockChannel-HID packet framing with IEEE CRC-32 verification, streaming
@@ -20,37 +20,47 @@
 
 /* ==========================================================================
  * Apple T6041 (M4 Max / Mac16,5) Hardware Addresses & IRQs
- * (Validated against hardware/t6041_mac16_5.h & t6041_mac16_5.json)
+ * (Validated against live IODT reg[1..3] & acpi/src/profiles.c)
  * ========================================================================== */
-#define ASI_T6041_DC_MTP_IRQ_BASE      0x514B00000ULL /* reg[0], 0x1000 */
-#define ASI_T6041_DC_MTP_CFG_BASE      0x514B14000ULL /* reg[1], 0x1000 */
-#define ASI_T6041_DC_MTP_DATA_BASE     0x514B30000ULL /* reg[2], 0x1000 */
+#define ASI_ASC_MBOX_OFFSET_DEFAULT    0x8000ULL
+
+#define ASI_T6041_DC_MTP_IRQ_BASE      0x514B14000ULL /* reg[1], 0x1000 */
+#define ASI_T6041_DC_MTP_CFG_BASE      0x514B30000ULL /* reg[2], 0x1000 */
+#define ASI_T6041_DC_MTP_DATA_BASE     0x514B34000ULL /* reg[3], 0x1000 */
 #define ASI_T6041_DC_MTP_REG_SIZE      0x1000ULL
 #define ASI_T6041_DC_MTP_IRQ           776u
 
 #define ASI_T6041_MTP_ASC_BASE         0x514600000ULL /* reg[0], 0x88000 */
 #define ASI_T6041_MTP_ASC_SIZE         0x88000ULL
-#define ASI_T6041_MTP_ASC_MBOX_OFFSET  0x8000ULL
+#define ASI_T6041_MTP_ASC_MBOX_OFFSET  ASI_ASC_MBOX_OFFSET_DEFAULT
 #define ASI_T6041_MTP_IRQ_BASE         792u           /* 792..795 */
 
 #define ASI_T6041_DART_MTP_BASE        0x514800000ULL /* reg[0], 0xC000 */
 #define ASI_T6041_DART_MTP_SIZE        0xC000ULL
 #define ASI_T6041_DART_MTP_IRQ         775u
 
+/* Apple T8112 (M2 / Mac14,2) DockChannel MTP Addresses & IRQs */
+#define ASI_T8112_DC_MTP_IRQ_BASE      0x24EB14000ULL /* reg[1], 0x1000 */
+#define ASI_T8112_DC_MTP_CFG_BASE      0x24EB30000ULL /* reg[2], 0x1000 */
+#define ASI_T8112_DC_MTP_DATA_BASE     0x24EB34000ULL /* reg[3], 0x1000 */
+#define ASI_T8112_DC_MTP_IRQ           850u
+#define ASI_T8112_MTP_ASC_BASE         0x24E400000ULL
+#define ASI_T8112_MTP_ASC_MBOX_OFFSET  ASI_ASC_MBOX_OFFSET_DEFAULT
+
 /* ==========================================================================
  * DockChannel (t8002) MMIO Register Offsets
  * ========================================================================== */
-/* IRQ aperture (irq_base, 0x514B00000 on T6041) */
+/* IRQ aperture (irq_base, 0x514B14000 on T6041) */
 #define ASI_DC_IRQ_MASK                0x0000u
 #define ASI_DC_IRQ_FLAG                0x0004u
 #define ASI_DC_IRQ_TX                  (1u << 0)
 #define ASI_DC_IRQ_RX                  (1u << 1)
 
-/* Config aperture (cfg_base, 0x514B14000 on T6041) */
+/* Config aperture (cfg_base, 0x514B30000 on T6041) */
 #define ASI_DC_CFG_TX_THRESH           0x000Cu
 #define ASI_DC_CFG_RX_THRESH           0x0010u
 
-/* Data FIFO aperture (data_base, 0x514B30000 on T6041) */
+/* Data FIFO aperture (data_base, 0x514B34000 on T6041) */
 #define ASI_DC_DATA_TX8                0x0004u
 #define ASI_DC_DATA_TX16               0x0008u
 #define ASI_DC_DATA_TX32               0x000Cu
@@ -155,13 +165,14 @@ typedef enum {
 
 /* Hardware MMIO configuration for DockChannel MTP + ASC */
 typedef struct {
-    uint64_t       irq_base;     /* 0x514B00000 on T6041 */
-    uint64_t       cfg_base;     /* 0x514B14000 on T6041 */
-    uint64_t       data_base;    /* 0x514B30000 on T6041 (or irq_base if flat) */
-    uint64_t       asc_base;     /* 0x514600000 on T6041 (0 if RTKit unused) */
-    uint32_t       rx_threshold; /* Default 1 byte */
-    uint32_t       tx_threshold; /* Default 4 bytes */
-    uint8_t        mtp_app_ep;   /* Default 0x20 (auto-discovered if 0) */
+    uint64_t       irq_base;        /* 0x514B14000 on T6041 */
+    uint64_t       cfg_base;        /* 0x514B30000 on T6041 */
+    uint64_t       data_base;       /* 0x514B34000 on T6041 (or irq_base if flat) */
+    uint64_t       asc_base;        /* 0x514600000 on T6041 (0 if RTKit unused) */
+    uint64_t       asc_mbox_offset; /* 0x8000 default (iop,ascwrap-v6) */
+    uint32_t       rx_threshold;    /* Default 1 byte */
+    uint32_t       tx_threshold;    /* Default 4 bytes */
+    uint8_t        mtp_app_ep;      /* Default 0x20 (auto-discovered if 0) */
     asi_mmio_ops_t mmio;
 } asi_dockchannel_cfg_t;
 
@@ -216,6 +227,22 @@ typedef struct {
 
 /* Standard IEEE CRC-32 (0xEDB88320) used for DockChannel-HID packet framing */
 uint32_t asi_crc32_ieee(uint32_t seed, const void *data, size_t size);
+
+/* SoC / Board Descriptor Table API (T8112, T8132, T6040, T6041) */
+const asi_input_board_profile_t *asi_input_get_board_table(size_t *out_count);
+const asi_input_board_profile_t *asi_input_find_board_by_id(const char *board_id);
+const asi_input_board_profile_t *asi_input_resolve_board_profile(
+    const char *board_id,
+    const char *model_id,
+    const char *soc_name,
+    uint32_t    midr_part,
+    uint32_t    cpu_count,
+    uint64_t    mmio0_base);
+
+/* Fill DockChannel MTP config from a SoC/board profile */
+void asi_dockchannel_cfg_from_profile(asi_dockchannel_cfg_t *cfg,
+                                      const asi_input_board_profile_t *profile,
+                                      const asi_mmio_ops_t *mmio);
 
 /* Fill default T6041 (M4 Max / Mac16,5) DockChannel MTP hardware addresses */
 void asi_dockchannel_cfg_t6041_defaults(asi_dockchannel_cfg_t *cfg,

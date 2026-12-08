@@ -33,6 +33,7 @@ import json
 import os
 from pathlib import Path
 import plistlib
+import platform
 import re
 import shlex
 import shutil
@@ -56,6 +57,16 @@ DEFAULT_BOOT_BIN_CANDIDATES: tuple[Path, ...] = (
 
 DEFAULT_STUB_LABEL = "Windows 11"
 DEFAULT_SOC = "t8112"
+MACOS_TAHOE_MAJOR = 26
+MACOS26_REAL_VG_WORKFLOW = (
+    "macOS 26+ (Tahoe/27+) enforces authenticated root volume validation and panics "
+    "with 'bsd_init: rootvp not authenticated' on hollow APFS stub containers. "
+    "Verified macOS 26+ workflow: (1) create a dedicated APFS container/volume and "
+    "install a real minimal 2nd macOS volume group via macOS Recovery / Install macOS; "
+    "(2) boot 1TR paired to that 2nd volume group; (3) run `bputil -nc -v <VGID>` and "
+    "`kmutil configure-boot -c boot.bin --raw --entry-point 2048 --lowest-virtual-address 0 "
+    "-v \"/Volumes/<2nd-macOS-Vol>\"` (leaving Macintosh HD untouched on Full Security)."
+)
 DEFAULT_STUB_SIZE_BYTES = 2_560 * 1024 * 1024  # 2.5 GiB (2,684,354,560 bytes)
 MIN_STUB_SIZE_BYTES = 2_400_000_000  # ~2.4 GB minimum for Recovery arm64eBaseSystem + Preboot
 PART_ALIGN_BYTES = 1024 * 1024  # 1 MiB alignment (matching asahi-installer)
@@ -128,6 +139,7 @@ class BootPayloadReport:
     uefi_uncompressed_size: int
     has_mtp_fw: bool
     mtp_fw_size: int
+    md5: str = ""
     entry_point_offset: int = KMUTIL_ENTRY_POINT
 
 
@@ -228,6 +240,63 @@ def format_gib(num_bytes: int) -> str:
     return f"{num_bytes / (1024 ** 3):.2f} GiB"
 
 
+def detect_macos_version(version_override: str | None = None) -> tuple[str, int | None]:
+    """Return (version_str, major_int) for current macOS host or explicit override."""
+    ver = (version_override or "").strip()
+    if not ver and sys.platform == "darwin":
+        ver = (platform.mac_ver()[0] or "").strip()
+        if not ver:
+            try:
+                proc = subprocess.run(
+                    ["/usr/bin/sw_vers", "-productVersion"],
+                    capture_output=True,
+                    text=True,
+                    timeout=5,
+                    check=False,
+                )
+                if proc.returncode == 0:
+                    ver = proc.stdout.strip()
+            except OSError:
+                ver = ""
+    if not ver:
+        return ("", None)
+    m = re.match(r"^(\d+)(?:\.\d+)*", ver)
+    major = int(m.group(1)) if m else None
+    return (ver, major)
+
+
+def evaluate_macos_stub_safety(
+    version_override: str | None = None,
+    *,
+    is_apply: bool = False,
+    strategy: str = "",
+    confirm_real_macos_vg: bool = False,
+) -> dict[str, Any]:
+    """Enforce macOS 26+ (Tahoe/27+) hollow APFS stub safety policy."""
+    ver_str, major = detect_macos_version(version_override)
+    is_tahoe_or_newer = major is not None and major >= MACOS_TAHOE_MAJOR
+    warnings: list[str] = []
+    if is_tahoe_or_newer:
+        warnings.append(
+            f"macOS {ver_str} (>= {MACOS_TAHOE_MAJOR}) detected: hollow APFS stub containers "
+            "panic with 'bsd_init: rootvp not authenticated'. Use a real minimal 2nd macOS "
+            "volume group instead."
+        )
+        if is_apply and not (strategy == "use_existing_apfs" and confirm_real_macos_vg):
+            raise SafetyError(
+                f"SAFETY REFUSAL on macOS {ver_str} (>= {MACOS_TAHOE_MAJOR}): "
+                "refusing to create a hollow APFS stub container.\n" + MACOS26_REAL_VG_WORKFLOW
+            )
+    return {
+        "macos_version": ver_str or "unknown",
+        "macos_major": major,
+        "is_tahoe_or_newer": is_tahoe_or_newer,
+        "hollow_stub_allowed": not is_tahoe_or_newer,
+        "warnings": warnings,
+        "verified_workflow": MACOS26_REAL_VG_WORKFLOW,
+    }
+
+
 def _load_pack_boot_bin_module() -> Any:
     """Dynamically load hypervisor/pack_boot_bin.py so we reuse its exact ASIBOOT0 verifier."""
     pack_path = REPO_ROOT / "hypervisor" / "pack_boot_bin.py"
@@ -292,6 +361,7 @@ def verify_asiboot0_image(
         )
 
     sha256_hex = hashlib.sha256(data).hexdigest()
+    md5_hex = hashlib.md5(data).hexdigest()
     if expected_sha256 and sha256_hex != expected_sha256.strip().lower():
         raise PayloadError(
             f"SHA-256 mismatch on {path}: got {sha256_hex}, expected {expected_sha256.strip().lower()}"
@@ -339,6 +409,7 @@ def verify_asiboot0_image(
         uefi_uncompressed_size=manifest.uncompressed_size,
         has_mtp_fw=mtp_fw is not None,
         mtp_fw_size=len(mtp_fw) if mtp_fw is not None else 0,
+        md5=md5_hex,
     )
 
 
@@ -680,7 +751,7 @@ def render_step2_script(
     vgid: str,
     preboot_uuid: str,
     stub_label: str = DEFAULT_STUB_LABEL,
-    expected_boot_sha256: str = "",
+    expected_boot_md5: str = "",
     boot_mode: str = "direct",
     protected_macos_vgid: str = "",
     protected_m1n1_dev_vgid: str = "",
@@ -688,8 +759,8 @@ def render_step2_script(
 ) -> str:
     """Render the hardened POSIX /bin/sh 1TR Step-2 authorizer (`step2.sh`).
 
-    Follows AsahiLinux/asahi-installer/src/step2/step2.sh 1TR verification protocol
-    with explicit safety guards refusing to touch Macintosh HD or m1n1-dev.
+    Uses `md5 -q` and pure POSIX sh builtins only (zero sha256/shasum/readlink/diff/cmp)
+    so 1TR scripts run reliably on macOS 15, 26+, and 27+ RecoveryOS.
     """
     if boot_mode not in ("direct", "chainload"):
         raise ValueError(f"Unsupported boot_mode: {boot_mode!r}")
@@ -700,7 +771,7 @@ def render_step2_script(
 
     return f"""#!/bin/sh
 # AsiWin Apple Silicon 1TR Step-2 Authorizer for "{safe_label}" (3rd Startup Options entry)
-# Pure POSIX /bin/sh (zero Python dependency in 1TR RecoveryOS).
+# Pure POSIX /bin/sh + 1TR-safe md5 -q (compatible with macOS 15/26+/27+ 1TR).
 # Macintosh HD stays on Full Security; m1n1-dev (disk0s4/disk0s5) stays 100% untouched.
 
 set -e
@@ -708,7 +779,7 @@ set -e
 DISTRO="{safe_label}"
 VGID="{vgid}"
 PREBOOT="{preboot_uuid}"
-EXPECTED_SHA256="{expected_boot_sha256}"
+EXPECTED_MD5="{expected_boot_md5}"
 EXPECT_ASIBOOT0="{expect_asiboot0}"
 PROTECTED_MACOS_VGID="{protected_macos_vgid}"
 PROTECTED_M1N1_DEV_VGID="{protected_m1n1_dev_vgid}"
@@ -768,15 +839,15 @@ if [ "$EXPECT_ASIBOOT0" = "1" ]; then
     fi
 fi
 
-if [ -n "$EXPECTED_SHA256" ] && command -v shasum >/dev/null 2>&1; then
-    actual_sha="$(shasum -a 256 "$boot_bin" | awk '{{print $1}}')"
-    if [ "$actual_sha" != "$EXPECTED_SHA256" ]; then
-        echo "[ERROR] SHA-256 mismatch on $boot_bin!" >&2
-        echo "  expected: $EXPECTED_SHA256" >&2
-        echo "  actual  : $actual_sha" >&2
+if [ -n "$EXPECTED_MD5" ] && command -v md5 >/dev/null 2>&1; then
+    actual_md5="$(md5 -q "$boot_bin")"
+    if [ "$actual_md5" != "$EXPECTED_MD5" ]; then
+        echo "[ERROR] MD5 mismatch on $boot_bin!" >&2
+        echo "  expected: $EXPECTED_MD5" >&2
+        echo "  actual  : $actual_md5" >&2
         exit 1
     fi
-    echo "[OK] Verified boot.bin SHA-256: $actual_sha"
+    echo "[OK] Verified boot.bin MD5: $actual_md5"
 fi
 
 # --- Verify Paired 1TR RecoveryOS (matching AsahiLinux/asahi-installer) ---
@@ -877,7 +948,8 @@ def stage_stub_tree(
     dest_root: Path,
     *,
     boot_bin_bytes: bytes,
-    boot_bin_sha256: str,
+    boot_bin_sha256: str = "",
+    boot_bin_md5: str | None = None,
     icon_src: Path,
     vgid: str,
     preboot_uuid: str,
@@ -889,6 +961,8 @@ def stage_stub_tree(
     write_placeholder_sysver: bool = False,
 ) -> StagedStubPaths:
     """Materialize the Windows 11 stub app, boot.bin, icon, and 1TR step2.sh under `dest_root`."""
+    _ = boot_bin_sha256  # Host verification uses SHA-256; 1TR step2.sh uses 1TR-safe md5 -q.
+    resolved_md5 = boot_bin_md5 if boot_bin_md5 is not None else hashlib.md5(boot_bin_bytes).hexdigest()
     dest_root = Path(dest_root)
     dest_root.mkdir(parents=True, exist_ok=True)
 
@@ -919,7 +993,7 @@ def stage_stub_tree(
             vgid=vgid,
             preboot_uuid=preboot_uuid,
             stub_label=stub_label,
-            expected_boot_sha256=boot_bin_sha256,
+            expected_boot_md5=resolved_md5,
             boot_mode=boot_mode,
             protected_macos_vgid=protected_macos_vgid,
             protected_m1n1_dev_vgid=protected_m1n1_dev_vgid,
@@ -1312,14 +1386,23 @@ def execute_live_apply(
     plan: AllocationPlan,
     boot_bytes: bytes,
     boot_sha256: str,
+    boot_md5: str | None = None,
     icon_path: Path,
     boot_mode: str,
     admin_user: str,
     keep_macos_default: bool,
     winesp_mount: Path | None = None,
     raw_asiboot0_path: Path | None = None,
+    macos_version: str | None = None,
+    confirm_real_macos_vg: bool = False,
 ) -> dict[str, str]:
     """Execute live macOS Step-1 provisioning (only reached when --apply is passed as root)."""
+    evaluate_macos_stub_safety(
+        macos_version,
+        is_apply=True,
+        strategy=plan.strategy,
+        confirm_real_macos_vg=confirm_real_macos_vg,
+    )
     if sys.platform != "darwin":
         raise SafetyError("--apply can only run on macOS (Apple Silicon M2)")
     if os.geteuid() != 0:
@@ -1435,6 +1518,7 @@ def execute_live_apply(
         new_sys_mount,
         boot_bin_bytes=boot_bytes,
         boot_bin_sha256=boot_sha256,
+        boot_bin_md5=boot_md5,
         icon_src=icon_path,
         vgid=new_vgid,
         preboot_uuid=preboot_uuid,
@@ -1661,6 +1745,16 @@ def build_arg_parser() -> argparse.ArgumentParser:
         help="In --dry-run mode, evaluate against the verified M2 disk0s1..disk0s8 reference table instead of inspecting this host's disk0.",
     )
     parser.add_argument(
+        "--macos-version",
+        default=None,
+        help="Override detected macOS version (e.g. '26.1') for macOS 26+ Tahoe stub safety checks.",
+    )
+    parser.add_argument(
+        "--confirm-real-macos-vg",
+        action="store_true",
+        help="Confirm --target-partition holds a real minimal 2nd macOS volume group on macOS 26+ (never hollow stub).",
+    )
+    parser.add_argument(
         "--json",
         action="store_true",
         help="Emit machine-readable JSON summary.",
@@ -1681,6 +1775,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     if args.boot_mode == "direct":
         signed_boot_bytes = args.boot_bin.read_bytes()
         signed_boot_sha256 = boot_report.sha256
+        signed_boot_md5 = boot_report.md5 or hashlib.md5(signed_boot_bytes).hexdigest()
     else:
         if not args.stage1_m1n1 or not args.winesp_uuid:
             parser.error("--boot-mode chainload requires --stage1-m1n1 and --winesp-uuid")
@@ -1689,6 +1784,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             args.stage1_m1n1.read_bytes(), args.winesp_uuid
         )
         signed_boot_sha256 = hashlib.sha256(signed_boot_bytes).hexdigest()
+        signed_boot_md5 = hashlib.md5(signed_boot_bytes).hexdigest()
 
     # 2. Obtain disk snapshot (live macOS disk0 or M2 reference for offline dry-run).
     if args.use_m2_reference and not is_apply:
@@ -1703,12 +1799,18 @@ def main(argv: Sequence[str] | None = None) -> int:
     else:
         snapshot = m2_reference_snapshot()
 
-    # 3. Compute allocation & safety plan.
+    # 3. Compute allocation & safety plan + evaluate macOS 26+ (Tahoe/27+) stub safety.
     plan = plan_disk_action(
         snapshot,
         stub_label=args.label,
         target_partition=args.target_partition,
         allow_shrink_macos=args.allow_shrink_macos,
+    )
+    macos_compat = evaluate_macos_stub_safety(
+        args.macos_version,
+        is_apply=is_apply,
+        strategy=plan.strategy,
+        confirm_real_macos_vg=bool(args.confirm_real_macos_vg),
     )
 
     staged_info: dict[str, str] | None = None
@@ -1717,6 +1819,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             args.stage_dir,
             boot_bin_bytes=signed_boot_bytes,
             boot_bin_sha256=signed_boot_sha256,
+            boot_bin_md5=signed_boot_md5,
             icon_src=args.icon,
             vgid="PENDING_VGID_AT_APPLY",
             preboot_uuid="PENDING_PREBOOT_AT_APPLY",
@@ -1743,18 +1846,23 @@ def main(argv: Sequence[str] | None = None) -> int:
             plan=plan,
             boot_bytes=signed_boot_bytes,
             boot_sha256=signed_boot_sha256,
+            boot_md5=signed_boot_md5,
             icon_path=args.icon,
             boot_mode=args.boot_mode,
             admin_user=args.admin_user,
             keep_macos_default=keep_macos_default,
             winesp_mount=args.winesp_mount,
             raw_asiboot0_path=args.boot_bin,
+            macos_version=args.macos_version,
+            confirm_real_macos_vg=bool(args.confirm_real_macos_vg),
         )
 
+    all_warnings = list(plan.warnings) + list(macos_compat["warnings"])
     summary = {
         "mode": "apply" if is_apply else "dry-run",
         "boot_mode": args.boot_mode,
         "stub_label": plan.stub_label,
+        "macos_compatibility": macos_compat,
         "icon": {
             "path": str(icon_res.path),
             "size_bytes": icon_res.file_size,
@@ -1764,6 +1872,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             "path": str(boot_report.path),
             "size_bytes": boot_report.size_bytes,
             "sha256": boot_report.sha256,
+            "md5": signed_boot_md5,
             "soc": boot_report.soc_name,
             "chip_id": hex(boot_report.chip_id),
             "manifest_offset": hex(boot_report.manifest_offset),
@@ -1782,7 +1891,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             "donor_stub_partition": plan.donor_stub_partition,
             "block_reason": plan.block_reason,
             "commands_preview": list(plan.commands_preview),
-            "warnings": list(plan.warnings),
+            "warnings": all_warnings,
         },
         "icon_activation": {
             "icon_destination": f"/Volumes/{plan.stub_label}/.VolumeIcon.icns",
@@ -1822,7 +1931,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         print(f"[OK] Donor Stub : {plan.donor_stub_partition} (READ-ONLY source for Apple restore bundle)")
     if plan.block_reason:
         print(f"[INFO] Note     : {plan.block_reason}")
-    for w in plan.warnings:
+    for w in all_warnings:
         print(f"[WARN] {w}")
     if plan.commands_preview:
         print("\nPlanned macOS Step-1 Commands:")

@@ -5,6 +5,7 @@
  */
 
 #include "apple_bt_pcie.h"
+#include "../core/brcm_fw_loader.h"
 
 /* ==========================================================================
  * Global WinPE Diagnostic Control Device State (\\.\AppleBtDiag)
@@ -878,6 +879,145 @@ static NTSTATUS BtReadFirstSystemFile(
     return lastStatus;
 }
 
+typedef struct _BT_REL_FILE_PROBE_CTX {
+    SIZE_T   MaxBytes;
+    PUCHAR  *OutBuf;
+    SIZE_T  *OutLen;
+    NTSTATUS LastStatus;
+} BT_REL_FILE_PROBE_CTX;
+
+static VOID BtQueryRegStringAsciiOptional(
+    _In_ WDFKEY Key,
+    _In_ PCWSTR Name,
+    _Out_writes_(OutCap) char *OutAscii,
+    _In_ size_t OutCap)
+{
+    UNICODE_STRING uName;
+    UNICODE_STRING uVal;
+    WCHAR wbuf[64];
+    USHORT byteLen = 0U;
+
+    if (Key == NULL || Name == NULL || OutAscii == NULL || OutCap < 2U) {
+        return;
+    }
+
+    RtlZeroMemory(wbuf, sizeof(wbuf));
+    RtlInitUnicodeString(&uName, Name);
+    uVal.Buffer        = wbuf;
+    uVal.Length        = 0U;
+    uVal.MaximumLength = (USHORT)(sizeof(wbuf) - sizeof(WCHAR));
+
+    if (!NT_SUCCESS(WdfRegistryQueryUnicodeString(Key, &uName, &byteLen, &uVal))) {
+        return;
+    }
+
+    size_t wchars = (size_t)(uVal.Length / sizeof(WCHAR));
+    if (wchars >= (sizeof(wbuf) / sizeof(WCHAR))) {
+        wchars = (sizeof(wbuf) / sizeof(WCHAR)) - 1U;
+    }
+    if (wchars >= OutCap) {
+        wchars = OutCap - 1U;
+    }
+    size_t i = 0U;
+    for (; i < wchars; i++) {
+        WCHAR ch = wbuf[i];
+        if (ch < 0x20 || ch > 0x7E) {
+            break;
+        }
+        OutAscii[i] = (char)ch;
+    }
+    OutAscii[i] = '\0';
+}
+
+static VOID BtQueryBoardHints(
+    _In_ PAPPLE_BT_DEVICE_CONTEXT DevCtx,
+    _Out_writes_(CodenameCap) char *OutRegCodename,
+    _In_ size_t CodenameCap,
+    _Out_writes_(ProdCap) char *OutSmbiosProduct,
+    _In_ size_t ProdCap,
+    _Out_writes_(SkuCap) char *OutSmbiosSku,
+    _In_ size_t SkuCap,
+    _Out_writes_(AcpiCap) char *OutAcpiHint,
+    _In_ size_t AcpiCap)
+{
+    OutRegCodename[0]   = '\0';
+    OutSmbiosProduct[0] = '\0';
+    OutSmbiosSku[0]     = '\0';
+    OutAcpiHint[0]      = '\0';
+
+    if (KeGetCurrentIrql() != PASSIVE_LEVEL) {
+        return;
+    }
+
+    DECLARE_CONST_UNICODE_STRING(
+        uBiosPath,
+        L"\\Registry\\Machine\\HARDWARE\\DESCRIPTION\\System\\BIOS");
+    WDFKEY biosKey = NULL;
+    if (NT_SUCCESS(WdfRegistryOpenKey(NULL, &uBiosPath, KEY_READ,
+                                      WDF_NO_OBJECT_ATTRIBUTES, &biosKey)) &&
+        biosKey != NULL) {
+        BtQueryRegStringAsciiOptional(biosKey, L"SystemProductName",
+                                      OutSmbiosProduct, ProdCap);
+        BtQueryRegStringAsciiOptional(biosKey, L"SystemSkuNumber",
+                                      OutSmbiosSku, SkuCap);
+        WdfRegistryClose(biosKey);
+    }
+
+    if (DevCtx != NULL && DevCtx->WdfDevice != NULL) {
+        WDFKEY devKey = NULL;
+        if (NT_SUCCESS(WdfDeviceOpenRegistryKey(DevCtx->WdfDevice,
+                                                PLUGPLAY_REGKEY_DEVICE,
+                                                KEY_READ,
+                                                WDF_NO_OBJECT_ATTRIBUTES,
+                                                &devKey)) &&
+            devKey != NULL) {
+            BtQueryRegStringAsciiOptional(devKey, L"BoardCodename",
+                                          OutRegCodename, CodenameCap);
+            BtQueryRegStringAsciiOptional(devKey, L"AcpiBoardHint",
+                                          OutAcpiHint, AcpiCap);
+            WdfRegistryClose(devKey);
+        }
+
+        WDFKEY svcKey = NULL;
+        if (NT_SUCCESS(WdfDriverOpenParametersRegistryKey(
+                WdfDeviceGetDriver(DevCtx->WdfDevice),
+                KEY_READ, WDF_NO_OBJECT_ATTRIBUTES, &svcKey)) &&
+            svcKey != NULL) {
+            if (OutRegCodename[0] == '\0') {
+                BtQueryRegStringAsciiOptional(svcKey, L"BoardCodename",
+                                              OutRegCodename, CodenameCap);
+            }
+            if (OutAcpiHint[0] == '\0') {
+                BtQueryRegStringAsciiOptional(svcKey, L"AcpiBoardHint",
+                                              OutAcpiHint, AcpiCap);
+            }
+            WdfRegistryClose(svcKey);
+        }
+    }
+}
+
+static bool BtProbeDriverRelativeFile(const char *RelPath, void *Ctx)
+{
+    BT_REL_FILE_PROBE_CTX *pctx = (BT_REL_FILE_PROBE_CTX *)Ctx;
+    static const WCHAR kDriversPrefix[] = L"\\SystemRoot\\System32\\drivers\\";
+    WCHAR ntPath[32 + BRCM_FW_PATH_MAX_CHARS + 1U];
+    size_t prefixLen = (sizeof(kDriversPrefix) / sizeof(WCHAR)) - 1U;
+    size_t pos = prefixLen;
+
+    if (RelPath == NULL || pctx == NULL || pctx->OutBuf == NULL || pctx->OutLen == NULL) {
+        return false;
+    }
+    brcm_memcpy(ntPath, kDriversPrefix, prefixLen * sizeof(WCHAR));
+    for (size_t i = 0U; RelPath[i] != '\0' && pos + 1U < ARRAYSIZE(ntPath); i++) {
+        ntPath[pos++] = (WCHAR)(UCHAR)RelPath[i];
+    }
+    ntPath[pos] = L'\0';
+
+    NTSTATUS st = BtReadSystemFile(ntPath, pctx->MaxBytes, pctx->OutBuf, pctx->OutLen);
+    pctx->LastStatus = st;
+    return NT_SUCCESS(st) ? true : false;
+}
+
 static VOID BtStageFirmwareBlobs(_In_ PAPPLE_BT_DEVICE_CONTEXT DevCtx)
 {
     static const PCWSTR kFw4387[] = {
@@ -922,22 +1062,54 @@ static VOID BtStageFirmwareBlobs(_In_ PAPPLE_BT_DEVICE_CONTEXT DevCtx)
         L"\\SystemRoot\\System32\\drivers\\AppleFirmware\\brcmfmac4378b1-pcie.apple,tonga.ptb"
     };
 
-    static const PCWSTR kFw4388[] = {
-        L"\\SystemRoot\\System32\\drivers\\brcm\\brcmbt4388c2-apple,hostomel-u.bin",
-        L"\\SystemRoot\\System32\\drivers\\AppleWlanBt\\firmware\\brcm\\brcmbt4388c2-apple,hostomel-u.bin",
-        L"\\SystemRoot\\System32\\drivers\\brcm\\brcmbt4388c2-apple,bali-u.bin",
-        L"\\SystemRoot\\System32\\drivers\\brcm\\brcmfmac4388c2-pcie.apple,bali.bin",
-        L"\\SystemRoot\\System32\\drivers\\brcm\\brcmfmac4388c2-pcie.hcd",
-        L"\\SystemRoot\\System32\\drivers\\AppleFirmware\\brcmfmac4388c2-pcie.apple,bali.bin"
-    };
-    static const PCWSTR kPtb4388[] = {
-        L"\\SystemRoot\\System32\\drivers\\brcm\\brcmbt4388c2-apple,hostomel-u.ptb",
-        L"\\SystemRoot\\System32\\drivers\\AppleWlanBt\\firmware\\brcm\\brcmbt4388c2-apple,hostomel-u.ptb",
-        L"\\SystemRoot\\System32\\drivers\\brcm\\brcmbt4388c2-apple,bali-u.ptb",
-        L"\\SystemRoot\\System32\\drivers\\brcm\\brcmfmac4388c2-pcie.apple,bali.ptb",
-        L"\\SystemRoot\\System32\\drivers\\brcm\\brcmfmac4388c2-pcie.ptb",
-        L"\\SystemRoot\\System32\\drivers\\AppleFirmware\\brcmfmac4388c2-pcie.apple,bali.ptb"
-    };
+    BtFreeFirmwareBlobs(DevCtx);
+
+    if (DevCtx->DeviceId == BRCM_PCI_DEV_BCM4388_BT) {
+        char regCodename[64];
+        char smbiosProduct[64];
+        char smbiosSku[64];
+        char acpiHint[64];
+        char matchedPath[BRCM_FW_PATH_MAX_CHARS];
+        BT_REL_FILE_PROBE_CTX probeCtx;
+
+        BtQueryBoardHints(DevCtx,
+                          regCodename, sizeof(regCodename),
+                          smbiosProduct, sizeof(smbiosProduct),
+                          smbiosSku, sizeof(smbiosSku),
+                          acpiHint, sizeof(acpiHint));
+
+        probeCtx.MaxBytes   = APPLE_BT_MAX_PATCHRAM_BYTES;
+        probeCtx.OutBuf     = &DevCtx->PatchRamBuf;
+        probeCtx.OutLen     = &DevCtx->PatchRamLen;
+        probeCtx.LastStatus = STATUS_OBJECT_NAME_NOT_FOUND;
+
+        if (!brcm_fw_find_4388_candidate(BRCM_FW_BLOB_BT_FW, regCodename,
+                                         smbiosProduct, smbiosSku, acpiHint,
+                                         BtProbeDriverRelativeFile, &probeCtx,
+                                         matchedPath, sizeof(matchedPath))) {
+            DevCtx->FwStaged  = FALSE;
+            DevCtx->LastError = probeCtx.LastStatus;
+            DbgPrintEx(DPFLTR_IHVDRIVER_ID, DPFLTR_WARNING_LEVEL,
+                       "AppleWlanBt(BT): BCM4388 PatchRAM missing (reg=%s, model=%s, sku=%s, status=0x%08X); continuing with ROM HCI fallback.\n",
+                       regCodename[0] ? regCodename : "<none>",
+                       smbiosProduct[0] ? smbiosProduct : "<none>",
+                       smbiosSku[0] ? smbiosSku : "<none>",
+                       probeCtx.LastStatus);
+        } else {
+            DevCtx->FwStaged  = (DevCtx->PatchRamBuf != NULL && DevCtx->PatchRamLen >= 3U) ? TRUE : FALSE;
+            DevCtx->LastError = STATUS_SUCCESS;
+        }
+
+        probeCtx.MaxBytes   = APPLE_BT_MAX_PTB_BYTES;
+        probeCtx.OutBuf     = &DevCtx->PtbBuf;
+        probeCtx.OutLen     = &DevCtx->PtbLen;
+        probeCtx.LastStatus = STATUS_OBJECT_NAME_NOT_FOUND;
+        (void)brcm_fw_find_4388_candidate(BRCM_FW_BLOB_BT_PTB, regCodename,
+                                          smbiosProduct, smbiosSku, acpiHint,
+                                          BtProbeDriverRelativeFile, &probeCtx,
+                                          matchedPath, sizeof(matchedPath));
+        return;
+    }
 
     const PCWSTR *fwPaths  = kFw4387;  ULONG fwCnt  = ARRAYSIZE(kFw4387);
     const PCWSTR *ptbPaths = kPtb4387; ULONG ptbCnt = ARRAYSIZE(kPtb4387);
@@ -945,12 +1117,7 @@ static VOID BtStageFirmwareBlobs(_In_ PAPPLE_BT_DEVICE_CONTEXT DevCtx)
     if (DevCtx->DeviceId == BRCM_PCI_DEV_BCM4378_BT) {
         fwPaths  = kFw4378;  fwCnt  = ARRAYSIZE(kFw4378);
         ptbPaths = kPtb4378; ptbCnt = ARRAYSIZE(kPtb4378);
-    } else if (DevCtx->DeviceId == BRCM_PCI_DEV_BCM4388_BT) {
-        fwPaths  = kFw4388;  fwCnt  = ARRAYSIZE(kFw4388);
-        ptbPaths = kPtb4388; ptbCnt = ARRAYSIZE(kPtb4388);
     }
-
-    BtFreeFirmwareBlobs(DevCtx);
 
     NTSTATUS st = BtReadFirstSystemFile(fwPaths, fwCnt,
                                         APPLE_BT_MAX_PATCHRAM_BYTES,

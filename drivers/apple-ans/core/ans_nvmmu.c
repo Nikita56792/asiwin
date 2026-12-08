@@ -454,6 +454,8 @@ ans_nvme_status_t ans_nvme_init(ans_nvme_ctrl_t *ctrl,
     ctrl->ops = ops;
     ctrl->ctx = ctx;
     ctrl->rtkit = rtkit;
+    ctrl->nsid1_write_guard = true;
+    ctrl->nsid1_write_guard_override = false;
 
     for (uint32_t i = 0; i < 2u; i++) {
         ctrl->q[i] = queues[i];
@@ -679,6 +681,51 @@ ans_nvme_status_t ans_nvme_create_io_queues(ans_nvme_ctrl_t *ctrl, uint32_t time
     return ANS_NVME_OK;
 }
 
+void ans_nvme_configure_nsid_guard(ans_nvme_ctrl_t *ctrl,
+                                   uint32_t controller_nn,
+                                   bool allow_override)
+{
+    if (!ctrl) {
+        return;
+    }
+    ctrl->controller_nn = controller_nn;
+    ctrl->nsid1_write_guard = true;
+    ctrl->nsid1_write_guard_override = allow_override;
+}
+
+bool ans_nvme_cmd_allowed(const ans_nvme_ctrl_t *ctrl,
+                          uint32_t queue_id,
+                          uint8_t opcode,
+                          uint32_t nsid)
+{
+    if (!ctrl) {
+        return false;
+    }
+    if (!ctrl->nsid1_write_guard || ctrl->nsid1_write_guard_override || ctrl->controller_nn <= 1u) {
+        return true;
+    }
+    if (queue_id == ANS_QUEUE_IO) {
+        bool is_destructive_io = (opcode == ANS_NVME_CMD_WRITE ||
+                                  opcode == ANS_NVME_CMD_WRITE_UNCORR ||
+                                  opcode == ANS_NVME_CMD_WRITE_ZEROES ||
+                                  opcode == ANS_NVME_CMD_DSM);
+        if (is_destructive_io && nsid != ANS_NVME_USER_NSID) {
+            return false;
+        }
+        return true;
+    }
+    if (queue_id == ANS_QUEUE_ADMIN) {
+        if (opcode == ANS_NVME_ADMIN_FORMAT_NVM && nsid != ANS_NVME_USER_NSID) {
+            return false;
+        }
+        if (opcode == ANS_NVME_ADMIN_SANITIZE) {
+            return false;
+        }
+        return true;
+    }
+    return false;
+}
+
 /* ==========================================================================
  * Linear Queue Submission & Completion Queue Draining
  * ========================================================================== */
@@ -724,6 +771,14 @@ ans_nvme_status_t ans_nvme_submit(ans_nvme_ctrl_t *ctrl, uint32_t queue_id, uint
     }
     if ((dma_flags != ANS_DMA_NONE) != (sqe->prp1 != 0)) {
         return ANS_NVME_INVALID;
+    }
+
+    /* Fail-closed NSID=1 write-latch protection: block destructive I/O or Admin
+     * commands targeting non-NSID1 hidden/recovery namespaces when NN > 1 BEFORE
+     * modifying SQ/TCB/outstanding_mask or ringing any hardware doorbell! */
+    if (!ans_nvme_cmd_allowed(ctrl, queue_id, sqe->opcode, sqe->nsid)) {
+        ctrl->stats.write_guard_blocks++;
+        return ANS_NVME_PROTECTED;
     }
 
     /* Direct struct stores on 64 B SQE & stamp Apple linear SQ tag (1-byte CID) */
@@ -1074,6 +1129,7 @@ bool ans_nvme_parse_identify(const uint8_t ctrl_buf[4096],
     out->blocks = nsze;
     out->block_size = 1u << lbads;
     out->nsid = nsid;
+    out->controller_nn = ans_get_le32(ctrl_buf + 516u);
     out->mdts = mdts;
     out->max_transfer_bytes = max_xfer;
     out->write_cache_present = (ctrl_buf[525] & 1u) != 0;

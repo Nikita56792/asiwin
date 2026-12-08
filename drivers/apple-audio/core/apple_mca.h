@@ -154,8 +154,9 @@ typedef struct {
     apple_mmio_ops_t    mmio;           /* Cluster control BAR (0x238400000, 0x18000) */
     apple_mmio_ops_t    switch_mmio;    /* Optional dedicated MCA switch/DMA BAR5 (0x238300000) */
     bool                has_switch_mmio;
+    bool                iop_audio_mode; /* M4 iop-audio-controller: no AP mca-switch MMIO BAR */
     uint32_t            mclk_parent_hz; /* NCO / reference parent clock (e.g. 49152000 Hz) */
-    uint32_t            speaker_channels; /* 6 for Mac16,5 (T6041), 4 for J413 (T8112) */
+    uint32_t            speaker_channels; /* 6 for Mac16,5/T6040, 4 for J413/T8132 */
     apple_mca_cluster_t clusters[MCA_MAX_CLUSTERS];
 } apple_mca_t;
 
@@ -164,6 +165,10 @@ apple_aud_status_t apple_mca_init(apple_mca_t *mca,
                                   apple_audio_soc_t soc,
                                   const apple_mmio_ops_t *mmio,
                                   uint32_t mclk_parent_hz);
+
+/* Initialize virtual/topology MCA state for M4 iop-audio-controller mode (no McaBar MMIO) */
+apple_aud_status_t apple_mca_init_iop_audio(apple_mca_t *mca,
+                                            apple_audio_soc_t soc);
 
 /* Bind optional dedicated MCA switch/DMA BAR (BAR5 @ 0x238300000) so port routing
  * registers write directly to the hardware switch aperture instead of fallback offset.

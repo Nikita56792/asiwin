@@ -147,6 +147,7 @@ typedef struct mock_hw {
     uint64_t dsm_blocks;
     uint32_t iocq_db_writes;
     uint32_t vwc_enabled;
+    uint32_t identify_nn;
     uint8_t  identify_mdts;
     bool     dsm_enabled;
 
@@ -188,6 +189,7 @@ static void mock_hw_init(mock_hw_t *hw, const ans_soc_profile_t *profile, uint64
     hw->q_depth[0] = ANS_ADMIN_QUEUE_DEPTH;
     hw->q_depth[1] = ANS_IO_QUEUE_DEPTH;
     hw->vwc_enabled = 1u;
+    hw->identify_nn = 1u;
     hw->identify_mdts = 8u; /* Real M2 AP0256: 256 pages (1 MiB), capped to 512 KiB ANS_MAX_TRANSFER */
     hw->dsm_enabled = true;
 }
@@ -463,6 +465,7 @@ static void mock_exec_doorbell(mock_hw_t *hw, uint32_t qid, uint32_t tag)
                 memcpy(dst + 24, "APPLE SSD AP2048Z                       ", 40);
                 memcpy(dst + 64, "EXM78A2Q", 8);
                 dst[77] = hw->identify_mdts;
+                ans_put_le32(dst + 516u, (hw->identify_nn > 0u) ? hw->identify_nn : 1u); /* NN */
                 if (hw->dsm_enabled) {
                     ans_put_le16(dst + 520, (1u << 2)); /* ONCS.DSM = 1 */
                 }
@@ -782,7 +785,24 @@ static const ans_mmio_ops_t g_mock_ops_split = {
 
 static void test_soc_profiles(void)
 {
-    CHECK(ans_soc_profile_count() >= 6u);
+    CHECK(ans_soc_profile_count() >= 7u);
+
+    const ans_soc_profile_t *m4pro = ans_soc_lookup_chip_id(0x6040u);
+    CHECK(m4pro != NULL);
+    CHECK(m4pro->soc_id == ANS_SOC_T6040);
+    CHECK(m4pro->nvme_layout == ANS_LAYOUT_SPLIT_T8132);
+    CHECK(m4pro->nvme_secure_bar == true);
+    CHECK(m4pro->needs_ioq_workaround == true);
+    CHECK(m4pro->nvme_base == 0x44DCC0000ULL);
+    CHECK(m4pro->nvmmu_base == 0x40DCC0000ULL);
+    CHECK(m4pro->asc_base == 0x409600000ULL);
+    CHECK(m4pro->mbox_base == 0x409608000ULL);
+    CHECK(m4pro->sart_base == 0x40DC50000ULL);
+    CHECK(m4pro->sart_version == 3u);
+    CHECK(m4pro->nvme_irq == 2583u);
+    CHECK(m4pro->pa_bits == 42u);
+    CHECK(ans_soc_lookup_acpi_hwid("ACPI\\APPL6040") == m4pro);
+    CHECK(ans_soc_lookup_acpi_hwid("appl6040") == m4pro);
 
     const ans_soc_profile_t *m4max = ans_soc_lookup_chip_id(0x6041u);
     CHECK(m4max != NULL);
@@ -1252,6 +1272,7 @@ static void test_nvmmu_all_socs(void)
     run_soc_nvmmu_cycle(ANS_SOC_T8112); /* Apple M2 */
     run_soc_nvmmu_cycle(ANS_SOC_T6021); /* Apple M2 Max */
     run_soc_nvmmu_cycle(ANS_SOC_T8132); /* Apple M4 */
+    run_soc_nvmmu_cycle(ANS_SOC_T6040); /* Apple M4 Pro */
     run_soc_nvmmu_cycle(ANS_SOC_T6041); /* Apple M4 Max */
 }
 
@@ -2213,6 +2234,149 @@ static void test_wave2_perf_optimizations(void)
 }
 
 /* ==========================================================================
+ * Test 13: M4 Pro (ANS_SOC_T6040) & NSID=1 Write-Latch Guard (NN=3 Mac16,5)
+ * ========================================================================== */
+
+static void test_t6040_and_nsid1_write_guard(void)
+{
+    const ans_soc_profile_t *m4pro = ans_soc_get_profile(ANS_SOC_T6040);
+    CHECK(m4pro != NULL && m4pro->chip_id == 0x6040u);
+
+    uint64_t dram_pa_base = m4pro->default_dma_map.low_pa_base;
+    mock_hw_t hw;
+    mock_hw_init(&hw, m4pro, dram_pa_base);
+    hw.identify_nn = 3u; /* Live Mac16,5 M4 Pro/Max exposes NN=3 (NSID 1, 2, 3) */
+
+    ans_rtkit_t rtk;
+    CHECK(ans_rtkit_attach_running(&rtk, &g_mock_ops_split, &hw));
+
+    ans_nvme_queue_t q[2];
+    memset(q, 0, sizeof(q));
+    q[ANS_QUEUE_ADMIN].depth = ANS_ADMIN_QUEUE_DEPTH;
+    q[ANS_QUEUE_ADMIN].sq  = mock_dram_alloc(&hw, 16384u, 16384u, &q[ANS_QUEUE_ADMIN].sq_pa);
+    q[ANS_QUEUE_ADMIN].cq  = mock_dram_alloc(&hw, 16384u, 16384u, &q[ANS_QUEUE_ADMIN].cq_pa);
+    q[ANS_QUEUE_ADMIN].tcb = mock_dram_alloc(&hw, 16384u, 16384u, &q[ANS_QUEUE_ADMIN].tcb_pa);
+    q[ANS_QUEUE_IO].depth = ANS_IO_QUEUE_DEPTH;
+    q[ANS_QUEUE_IO].sq  = mock_dram_alloc(&hw, 16384u, 16384u, &q[ANS_QUEUE_IO].sq_pa);
+    q[ANS_QUEUE_IO].cq  = mock_dram_alloc(&hw, 16384u, 16384u, &q[ANS_QUEUE_IO].cq_pa);
+    q[ANS_QUEUE_IO].tcb = mock_dram_alloc(&hw, 16384u, 16384u, &q[ANS_QUEUE_IO].tcb_pa);
+
+    ans_nvme_ctrl_t ctrl;
+    CHECK(ans_nvme_init(&ctrl, m4pro, &g_mock_ops_split, &hw, &rtk, q) == ANS_NVME_OK);
+    CHECK(ctrl.nsid1_write_guard && !ctrl.nsid1_write_guard_override);
+    CHECK(ans_nvme_enable(&ctrl, 100000u) == ANS_NVME_OK);
+    CHECK(ans_nvme_create_io_queues(&ctrl, 100000u) == ANS_NVME_OK);
+    CHECK(ctrl.ioq_workaround_applied);
+
+    /* Identify Controller reports NN=3 -> parsed into ns.controller_nn == 3 */
+    uint64_t id_ctrl_pa = 0, id_ns_pa = 0;
+    uint8_t *id_ctrl_va = mock_dram_alloc(&hw, 4096u, 4096u, &id_ctrl_pa);
+    uint8_t *id_ns_va   = mock_dram_alloc(&hw, 4096u, 4096u, &id_ns_pa);
+    ans_nvme_sqe_t sqe;
+    ans_nvme_cqe_t cqe;
+    ans_nvme_build_identify_sqe(&sqe, ANS_NVME_CNS_CONTROLLER, 0u, id_ctrl_pa);
+    CHECK(ans_nvme_exec_sync(&ctrl, ANS_QUEUE_ADMIN, 0u, &sqe,
+                             ANS_DMA_FROM_DEVICE, 100000u, &cqe) == ANS_NVME_OK);
+    ans_nvme_build_identify_sqe(&sqe, ANS_NVME_CNS_NAMESPACE, 1u, id_ns_pa);
+    CHECK(ans_nvme_exec_sync(&ctrl, ANS_QUEUE_ADMIN, 0u, &sqe,
+                             ANS_DMA_FROM_DEVICE, 100000u, &cqe) == ANS_NVME_OK);
+
+    ans_ns_info_t ns;
+    CHECK(ans_nvme_parse_identify(id_ctrl_va, id_ns_va, 1u, &ns));
+    CHECK(ns.controller_nn == 3u);
+
+    /* Activate NSID=1 write-latch guard without override */
+    ans_nvme_configure_nsid_guard(&ctrl, ns.controller_nn, false);
+
+    uint64_t io_pa = 0, dsm_pa = 0;
+    uint8_t *io_va  = mock_dram_alloc(&hw, 4096u, 4096u, &io_pa);
+    uint8_t *dsm_va = mock_dram_alloc(&hw, 4096u, 4096u, &dsm_pa);
+    memset(io_va, 0x5Au, 4096u);
+    ans_nvme_dsm_range_t *rng = (ans_nvme_dsm_range_t *)dsm_va;
+    rng[0].cattr = 0u;
+    rng[0].nlb   = 1u;
+    rng[0].slba  = 4ULL;
+
+    /* 1. NSID=1 WRITE and DSM MUST succeed cleanly */
+    uint32_t tag = 0u;
+    CHECK(ans_nvme_alloc_tag(&ctrl, ANS_QUEUE_IO, &tag));
+    ans_nvme_build_rw_sqe(&sqe, true, 1u, 2ULL, 0u, io_pa, 0ULL);
+    CHECK(ans_nvme_exec_sync(&ctrl, ANS_QUEUE_IO, tag, &sqe,
+                             ANS_DMA_TO_DEVICE, 100000u, &cqe) == ANS_NVME_OK);
+
+    CHECK(ans_nvme_alloc_tag(&ctrl, ANS_QUEUE_IO, &tag));
+    ans_nvme_build_dsm_sqe(&sqe, 1u, 1u, dsm_pa);
+    CHECK(ans_nvme_exec_sync(&ctrl, ANS_QUEUE_IO, tag, &sqe,
+                             ANS_DMA_TO_DEVICE, 100000u, &cqe) == ANS_NVME_OK);
+
+    /* 2. NSID=2, NSID=3, and broadcast NSID=0xFFFFFFFF writes/DSM/WriteZeroes/WriteUncorr
+     *    MUST fail closed with ANS_NVME_PROTECTED and ZERO SQ/tag/doorbell side effects! */
+    uint64_t subs_before = ctrl.stats.submissions;
+    uint32_t dsm_before  = hw.dsm_count;
+    const uint32_t blocked_nsids[3] = { 2u, 3u, 0xFFFFFFFFu };
+    for (size_t i = 0u; i < 3u; i++) {
+        uint32_t bad_nsid = blocked_nsids[i];
+
+        /* WRITE (0x01) */
+        ans_nvme_build_rw_sqe(&sqe, true, bad_nsid, 0ULL, 0u, io_pa, 0ULL);
+        CHECK(ans_nvme_submit(&ctrl, ANS_QUEUE_IO, 0u, &sqe, ANS_DMA_TO_DEVICE) == ANS_NVME_PROTECTED);
+
+        /* DSM / TRIM (0x09) */
+        ans_nvme_build_dsm_sqe(&sqe, bad_nsid, 1u, dsm_pa);
+        CHECK(ans_nvme_submit(&ctrl, ANS_QUEUE_IO, 0u, &sqe, ANS_DMA_TO_DEVICE) == ANS_NVME_PROTECTED);
+
+        /* WRITE_ZEROES (0x08) */
+        memset(&sqe, 0, sizeof(sqe));
+        sqe.opcode = ANS_NVME_CMD_WRITE_ZEROES;
+        sqe.nsid   = bad_nsid;
+        CHECK(ans_nvme_submit(&ctrl, ANS_QUEUE_IO, 0u, &sqe, ANS_DMA_NONE) == ANS_NVME_PROTECTED);
+
+        /* WRITE_UNCORR (0x04) */
+        sqe.opcode = ANS_NVME_CMD_WRITE_UNCORR;
+        CHECK(ans_nvme_submit(&ctrl, ANS_QUEUE_IO, 0u, &sqe, ANS_DMA_NONE) == ANS_NVME_PROTECTED);
+    }
+
+    /* 3. Admin FORMAT_NVM (NSID=2 / broadcast 0xFFFFFFFF) & SANITIZE MUST also fail closed! */
+    memset(&sqe, 0, sizeof(sqe));
+    sqe.opcode = ANS_NVME_ADMIN_FORMAT_NVM;
+    sqe.nsid   = 2u;
+    CHECK(ans_nvme_submit(&ctrl, ANS_QUEUE_ADMIN, 0u, &sqe, ANS_DMA_NONE) == ANS_NVME_PROTECTED);
+    sqe.nsid   = 0xFFFFFFFFu;
+    CHECK(ans_nvme_submit(&ctrl, ANS_QUEUE_ADMIN, 0u, &sqe, ANS_DMA_NONE) == ANS_NVME_PROTECTED);
+    sqe.opcode = ANS_NVME_ADMIN_SANITIZE;
+    sqe.nsid   = 0u;
+    CHECK(ans_nvme_submit(&ctrl, ANS_QUEUE_ADMIN, 0u, &sqe, ANS_DMA_NONE) == ANS_NVME_PROTECTED);
+
+    /* Confirm zero leaked tags, zero submissions, and exact block counter (3*4 + 3 = 15) */
+    CHECK(ctrl.stats.submissions == subs_before);
+    CHECK(hw.dsm_count == dsm_before);
+    CHECK(ctrl.q[ANS_QUEUE_IO].outstanding_mask == 0ULL);
+    CHECK(ctrl.q[ANS_QUEUE_ADMIN].outstanding_mask == 0ULL);
+    CHECK(ctrl.stats.write_guard_blocks == 15u);
+
+    /* 4. Non-destructive READ on NSID=2 remains allowed */
+    CHECK(ans_nvme_cmd_allowed(&ctrl, ANS_QUEUE_IO, ANS_NVME_CMD_READ, 2u));
+    CHECK(ans_nvme_alloc_tag(&ctrl, ANS_QUEUE_IO, &tag));
+    ans_nvme_build_rw_sqe(&sqe, false, 2u, 2ULL, 0u, io_pa, 0ULL);
+    CHECK(ans_nvme_exec_sync(&ctrl, ANS_QUEUE_IO, tag, &sqe,
+                             ANS_DMA_FROM_DEVICE, 100000u, &cqe) == ANS_NVME_OK);
+
+    /* 5. Single-namespace controller (NN=1) does not block; explicit override permits NSID=2 write */
+    ans_nvme_configure_nsid_guard(&ctrl, 1u, false);
+    CHECK(ans_nvme_cmd_allowed(&ctrl, ANS_QUEUE_IO, ANS_NVME_CMD_WRITE, 2u));
+
+    ans_nvme_configure_nsid_guard(&ctrl, 3u, true);
+    CHECK(ans_nvme_cmd_allowed(&ctrl, ANS_QUEUE_IO, ANS_NVME_CMD_WRITE, 2u));
+    CHECK(ans_nvme_alloc_tag(&ctrl, ANS_QUEUE_IO, &tag));
+    ans_nvme_build_rw_sqe(&sqe, true, 2u, 3ULL, 0u, io_pa, 0ULL);
+    CHECK(ans_nvme_exec_sync(&ctrl, ANS_QUEUE_IO, tag, &sqe,
+                             ANS_DMA_TO_DEVICE, 100000u, &cqe) == ANS_NVME_OK);
+
+    CHECK(ans_nvme_shutdown(&ctrl, 100000u) == ANS_NVME_OK);
+    mock_hw_destroy(&hw);
+}
+
+/* ==========================================================================
  * Main Entry
  * ========================================================================== */
 
@@ -2231,6 +2395,7 @@ int main(void)
     RUN_TEST(test_prp_sgl_edge_cases);
     RUN_TEST(test_fault_injection_reset_timeout_and_s0ix);
     RUN_TEST(test_wave2_perf_optimizations);
+    RUN_TEST(test_t6040_and_nsid1_write_guard);
     printf("=== ALL %u TESTS PASSED (%u assertions, 0 failures) ===\n",
            g_tests_run, g_assertions);
     return 0;

@@ -2115,25 +2115,111 @@ uint8_t apple_smc_compute_auto_display_level(uint32_t lux)
     return 100u;
 }
 
+static const apple_smc_soc_profile_t g_smc_soc_profiles[] = {
+    {
+        .soc_chip_id          = 0x8112u,
+        .soc_name             = "Apple M2 (T8112)",
+        .asc_base             = APPLE_SMC_T8112_BASE,
+        .asc_size             = APPLE_SMC_T8112_SIZE,
+        .mailbox_base         = APPLE_SMC_T8112_MAILBOX_BASE,
+        .sram_base            = APPLE_SMC_T8112_SRAM_BASE,
+        .sram_size            = APPLE_SMC_T8112_SRAM_SIZE,
+        .shmem_pa_hint        = APPLE_SMC_T8112_SHMEM_PA,
+        .irq_base             = APPLE_SMC_T8112_IRQ_BASE,
+        .irq_recv_not_empty   = APPLE_SMC_T8112_IRQ_RECV_NOT_EMPTY,
+        .irq_el2_remapped_spi = 0u
+    },
+    {
+        .soc_chip_id          = 0x8132u,
+        .soc_name             = "Apple M4 (T8132)",
+        .asc_base             = APPLE_SMC_T8132_BASE,
+        .asc_size             = APPLE_SMC_T8132_SIZE,
+        .mailbox_base         = APPLE_SMC_T8132_MAILBOX_BASE,
+        .sram_base            = APPLE_SMC_T8132_SRAM_BASE,
+        .sram_size            = APPLE_SMC_T8132_SRAM_SIZE,
+        .shmem_pa_hint        = 0ULL,
+        .irq_base             = APPLE_SMC_T8132_IRQ_BASE,
+        .irq_recv_not_empty   = APPLE_SMC_T8132_IRQ_RECV_NOT_EMPTY,
+        .irq_el2_remapped_spi = APPLE_SMC_EL2_REMAPPED_SPI
+    },
+    {
+        .soc_chip_id          = 0x6040u,
+        .soc_name             = "Apple M4 Pro (T6040)",
+        .asc_base             = APPLE_SMC_T6040_BASE,
+        .asc_size             = APPLE_SMC_T6040_SIZE,
+        .mailbox_base         = APPLE_SMC_T6040_MAILBOX_BASE,
+        .sram_base            = APPLE_SMC_T6040_SRAM_BASE,
+        .sram_size            = APPLE_SMC_T6040_SRAM_SIZE,
+        .shmem_pa_hint        = 0ULL,
+        .irq_base             = APPLE_SMC_T6040_IRQ_BASE,
+        .irq_recv_not_empty   = APPLE_SMC_T6040_IRQ_RECV_NOT_EMPTY,
+        .irq_el2_remapped_spi = APPLE_SMC_EL2_REMAPPED_SPI
+    },
+    {
+        .soc_chip_id          = 0x6041u,
+        .soc_name             = "Apple M4 Max (T6041)",
+        .asc_base             = APPLE_SMC_T6041_BASE,
+        .asc_size             = APPLE_SMC_T6041_SIZE,
+        .mailbox_base         = APPLE_SMC_T6041_MAILBOX_BASE,
+        .sram_base            = APPLE_SMC_T6041_SRAM_BASE,
+        .sram_size            = APPLE_SMC_T6041_SRAM_SIZE,
+        .shmem_pa_hint        = 0ULL,
+        .irq_base             = APPLE_SMC_T6041_IRQ_BASE,
+        .irq_recv_not_empty   = APPLE_SMC_T6041_IRQ_RECV_NOT_EMPTY,
+        .irq_el2_remapped_spi = APPLE_SMC_EL2_REMAPPED_SPI
+    }
+};
+
+const apple_smc_soc_profile_t *apple_smc_get_soc_profile(uint32_t soc_chip_id)
+{
+    size_t count = sizeof(g_smc_soc_profiles) / sizeof(g_smc_soc_profiles[0]);
+    for (size_t i = 0u; i < count; i++) {
+        if (g_smc_soc_profiles[i].soc_chip_id == soc_chip_id) {
+            return &g_smc_soc_profiles[i];
+        }
+    }
+    return NULL;
+}
+
+const apple_smc_soc_profile_t *apple_smc_lookup_profile_by_pa(uint64_t asc_or_mbox_pa)
+{
+    if (asc_or_mbox_pa == 0ULL) {
+        return NULL;
+    }
+    size_t count = sizeof(g_smc_soc_profiles) / sizeof(g_smc_soc_profiles[0]);
+    for (size_t i = 0u; i < count; i++) {
+        if (g_smc_soc_profiles[i].asc_base == asc_or_mbox_pa ||
+            g_smc_soc_profiles[i].mailbox_base == asc_or_mbox_pa) {
+            return &g_smc_soc_profiles[i];
+        }
+    }
+    return NULL;
+}
+
 bool apple_smc_is_valid_rx_irq(uint64_t asc_or_mbox_pa, uint32_t raw_irq_vector)
 {
-    if (raw_irq_vector == 0u) {
+    if (raw_irq_vector == 0u || raw_irq_vector > APPLE_SMC_GICV3_MAX_SPI) {
         return false;
     }
 
-    if (asc_or_mbox_pa == APPLE_SMC_T8112_BASE ||
-        asc_or_mbox_pa == APPLE_SMC_T8112_MAILBOX_BASE) {
-        return (raw_irq_vector == APPLE_SMC_T8112_IRQ_RECV_NOT_EMPTY);
+    const apple_smc_soc_profile_t *prof = apple_smc_lookup_profile_by_pa(asc_or_mbox_pa);
+    if (prof != NULL) {
+        if (prof->irq_recv_not_empty != 0u && raw_irq_vector == prof->irq_recv_not_empty) {
+            return true;
+        }
+        if (prof->irq_el2_remapped_spi != 0u && raw_irq_vector == prof->irq_el2_remapped_spi) {
+            return true;
+        }
+        return false;
     }
 
-    if (asc_or_mbox_pa == APPLE_SMC_T6041_BASE ||
-        asc_or_mbox_pa == APPLE_SMC_T6041_MAILBOX_BASE) {
-        return (raw_irq_vector == APPLE_SMC_T6041_IRQ_RECV_NOT_EMPTY);
+    /* Even with an unknown/unmatched BAR, always accept the deterministic EL2 remapped SPI (725),
+     * and never connect known send-empty/recv-empty storm lines:
+     *   T8112:       [499, 500, 502] are non-RX/storm lines (only 501 is I2A recv-not-empty).
+     *   T6040/T6041: [996, 997, 998] are non-RX/storm lines (only 999 is I2A recv-not-empty). */
+    if (raw_irq_vector == APPLE_SMC_EL2_REMAPPED_SPI) {
+        return true;
     }
-
-    /* Even with an unknown/unmatched BAR, never connect known send-empty/recv-empty storm lines:
-     *   T8112: [499, 500, 502] are non-RX/storm lines (only 501 is I2A recv-not-empty).
-     *   T6041: [996, 997, 998] are non-RX/storm lines (only 999 is I2A recv-not-empty). */
     if ((raw_irq_vector >= APPLE_SMC_T8112_IRQ_BASE &&
          raw_irq_vector <= 502u &&
          raw_irq_vector != APPLE_SMC_T8112_IRQ_RECV_NOT_EMPTY) ||
@@ -2143,6 +2229,26 @@ bool apple_smc_is_valid_rx_irq(uint64_t asc_or_mbox_pa, uint32_t raw_irq_vector)
     }
 
     return true;
+}
+
+bool apple_smc_is_valid_rx_irq_for_soc(uint32_t soc_chip_id,
+                                       uint64_t asc_or_mbox_pa,
+                                       uint32_t raw_irq_vector)
+{
+    if (raw_irq_vector == 0u || raw_irq_vector > APPLE_SMC_GICV3_MAX_SPI) {
+        return false;
+    }
+    const apple_smc_soc_profile_t *prof = apple_smc_get_soc_profile(soc_chip_id);
+    if (prof != NULL) {
+        if (prof->irq_recv_not_empty != 0u && raw_irq_vector == prof->irq_recv_not_empty) {
+            return true;
+        }
+        if (prof->irq_el2_remapped_spi != 0u && raw_irq_vector == prof->irq_el2_remapped_spi) {
+            return true;
+        }
+        return false;
+    }
+    return apple_smc_is_valid_rx_irq(asc_or_mbox_pa, raw_irq_vector);
 }
 
 /* ==========================================================================
@@ -2305,9 +2411,43 @@ static uint32_t clim_normalize_hyst(uint32_t hysteresis_pct)
     return hysteresis_pct;
 }
 
+static bool clim_probe_key_size(apple_smc_dev_t *smc,
+                                uint32_t key,
+                                uint8_t min_size,
+                                uint8_t exact_size,
+                                uint8_t *out_size)
+{
+    apple_smc_key_info_t info;
+    apple_smc_status_t st = apple_smc_get_key_info(smc, key, &info);
+    if (st != APPLE_SMC_OK) {
+        return false;
+    }
+    if (info.size == 0u || info.size > 4u) {
+        return false;
+    }
+    if (exact_size != 0u && info.size != exact_size) {
+        return false;
+    }
+    if (info.size < min_size) {
+        return false;
+    }
+    if (out_size != NULL) {
+        *out_size = info.size;
+    }
+    return true;
+}
+
 static void clim_probe_aclc(apple_charge_limit_t *clim, apple_smc_dev_t *smc)
 {
     if (clim->aclc_probed || smc == NULL || !smc->initialized) {
+        return;
+    }
+    apple_smc_key_info_t info;
+    apple_smc_status_t ist = apple_smc_get_key_info(smc, APPLE_SMC_KEY_ACLC, &info);
+    if (ist == APPLE_SMC_OK && info.size == 0u) {
+        clim->aclc_probed    = true;
+        clim->aclc_supported = false;
+        clim->aclc_raw       = APPLE_SMC_MAGSAFE_LED_UNSUPPORTED;
         return;
     }
     uint8_t aclc = 0u;
@@ -2323,45 +2463,89 @@ static void clim_probe_aclc(apple_charge_limit_t *clim, apple_smc_dev_t *smc)
     }
 }
 
+typedef struct {
+    uint32_t key;
+    bool     is_chte;
+    bool     is_ch0b;
+} clim_key_cand_t;
+
+static apple_smc_status_t clim_try_write_candidate(apple_charge_limit_t *clim,
+                                                   apple_smc_dev_t *smc,
+                                                   const clim_key_cand_t *cand,
+                                                   uint8_t val)
+{
+    apple_smc_key_info_t info;
+    apple_smc_status_t ist = apple_smc_get_key_info(smc, cand->key, &info);
+    if (ist != APPLE_SMC_OK) {
+        return ist;
+    }
+    if (cand->is_chte) {
+        if (info.size != 4u) {
+            return APPLE_SMC_ERR_BAD_DATA;
+        }
+        uint8_t chte[4] = { (uint8_t)(val ? 1u : 0u), 0u, 0u, 0u };
+        apple_smc_status_t wst = apple_smc_write_key(smc, cand->key, chte, sizeof(chte));
+        if (wst == APPLE_SMC_OK) {
+            clim->chte_mode = true;
+            clim->ch0b_mode = false;
+        }
+        return wst;
+    }
+
+    if (info.size == 0u || info.size > 4u) {
+        return APPLE_SMC_ERR_BAD_DATA;
+    }
+    uint8_t buf[4] = { val, 0u, 0u, 0u };
+    apple_smc_status_t wst = apple_smc_write_key(smc, cand->key, buf, info.size);
+    if (wst == APPLE_SMC_OK) {
+        clim->chte_mode = false;
+        clim->ch0b_mode = cand->is_ch0b;
+    }
+    return wst;
+}
+
 static apple_smc_status_t clim_write_ch0c(apple_charge_limit_t *clim,
                                           apple_smc_dev_t *smc,
                                           uint8_t val)
 {
-    apple_smc_status_t st = APPLE_SMC_ERR_KEY_NOT_FND;
+    /* System FW 27.0 (Tahoe/macOS 26-27) & M4 Apple Silicon SMC firmware may expose
+     * 1-byte CH0C, 4-byte CHTE ({0x01,0,0,0} inhibit / {0,0,0,0} allow), or 1-byte CH0B,
+     * and legacy keys can appear as zero-size placeholders (DataSize == 0). Try the
+     * active mode first, then cascade cleanly across the remaining candidates if any
+     * write fails or hits a zero-size placeholder. */
+    static const clim_key_cand_t k_order_ch0c[3] = {
+        { APPLE_SMC_KEY_CH0C, false, false },
+        { APPLE_SMC_KEY_CHTE, true,  false },
+        { APPLE_SMC_KEY_CH0B, false, true  }
+    };
+    static const clim_key_cand_t k_order_chte[3] = {
+        { APPLE_SMC_KEY_CHTE, true,  false },
+        { APPLE_SMC_KEY_CH0C, false, false },
+        { APPLE_SMC_KEY_CH0B, false, true  }
+    };
+    static const clim_key_cand_t k_order_ch0b[3] = {
+        { APPLE_SMC_KEY_CH0B, false, true  },
+        { APPLE_SMC_KEY_CHTE, true,  false },
+        { APPLE_SMC_KEY_CH0C, false, false }
+    };
 
-    /* Tahoe/Sequoia Apple Silicon SMC firmware (e.g. Mac14,2 M2) replaces 1-byte
-     * CH0C with 4-byte CHTE ({0x01,0,0,0} inhibit / {0,0,0,0} allow); older Macs
-     * use CH0C or CH0B. Try the probed key first, then cascade cleanly. */
-    if (clim->chte_mode) {
-        uint8_t chte[4] = { (uint8_t)(val ? 1u : 0u), 0u, 0u, 0u };
-        st = apple_smc_write_key(smc, APPLE_SMC_KEY_CHTE, chte, sizeof(chte));
-    } else if (clim->ch0b_mode) {
-        st = apple_smc_write_key(smc, APPLE_SMC_KEY_CH0B, &val, 1u);
-    } else {
-        st = apple_smc_write_key(smc, APPLE_SMC_KEY_CH0C, &val, 1u);
-        if (st != APPLE_SMC_OK) {
-            uint8_t chte[4] = { (uint8_t)(val ? 1u : 0u), 0u, 0u, 0u };
-            apple_smc_status_t st_chte =
-                apple_smc_write_key(smc, APPLE_SMC_KEY_CHTE, chte, sizeof(chte));
-            if (st_chte == APPLE_SMC_OK) {
-                clim->chte_mode = true;
-                st = APPLE_SMC_OK;
-            } else {
-                apple_smc_status_t st_ch0b =
-                    apple_smc_write_key(smc, APPLE_SMC_KEY_CH0B, &val, 1u);
-                if (st_ch0b == APPLE_SMC_OK) {
-                    clim->ch0b_mode = true;
-                    st = APPLE_SMC_OK;
-                }
-            }
+    const clim_key_cand_t *order = clim->chte_mode ? k_order_chte
+                                 : (clim->ch0b_mode ? k_order_ch0b : k_order_ch0c);
+
+    apple_smc_status_t first_err = APPLE_SMC_ERR_KEY_NOT_FND;
+    for (size_t i = 0u; i < 3u; i++) {
+        apple_smc_status_t st = clim_try_write_candidate(clim, smc, &order[i], val);
+        if (st == APPLE_SMC_OK) {
+            clim->ch0c_raw      = val;
+            clim->inhibiting    = (val != 0u);
+            clim->ch0c_modified = (val != 0u);
+            return APPLE_SMC_OK;
+        }
+        if (i == 0u) {
+            first_err = st;
         }
     }
-    if (st == APPLE_SMC_OK) {
-        clim->ch0c_raw      = val;
-        clim->inhibiting    = (val != 0u);
-        clim->ch0c_modified = (val != 0u);
-    }
-    return st;
+    return first_err;
 }
 
 static apple_smc_status_t clim_write_aclc(apple_charge_limit_t *clim,
@@ -2407,22 +2591,30 @@ void apple_charge_limit_probe_hw(apple_charge_limit_t *clim, apple_smc_dev_t *sm
     if (clim == NULL || !clim->initialized || smc == NULL || !smc->initialized) {
         return;
     }
-    uint8_t ch0c = 0u;
-    uint8_t chte[4] = {0u, 0u, 0u, 0u};
-    size_t chte_len = 0u;
-    if (smc_read_u8(smc, APPLE_SMC_KEY_CH0C, &ch0c) == APPLE_SMC_OK) {
-        clim->ch0c_raw  = ch0c;
+    uint8_t raw[4] = { 0u, 0u, 0u, 0u };
+    uint8_t key_size = 0u;
+    size_t read_len = 0u;
+
+    /* System FW 27.0 (Tahoe/macOS 26-27) & M4 SMC audit: check actual readable payload
+     * size (size >= 1 for CH0C/CH0B, size == 4 for CHTE) and ignore zero-size placeholders. */
+    if (clim_probe_key_size(smc, APPLE_SMC_KEY_CH0C, 1u, 0u, &key_size) &&
+        apple_smc_read_key(smc, APPLE_SMC_KEY_CH0C, raw, key_size, &read_len) == APPLE_SMC_OK &&
+        read_len >= 1u) {
+        clim->ch0c_raw  = raw[0];
         clim->chte_mode = false;
         clim->ch0b_mode = false;
-    } else if (apple_smc_read_key(smc, APPLE_SMC_KEY_CHTE, chte, sizeof(chte), &chte_len) == APPLE_SMC_OK &&
-               chte_len >= 1u) {
+    } else if (clim_probe_key_size(smc, APPLE_SMC_KEY_CHTE, 4u, 4u, &key_size) &&
+               apple_smc_read_key(smc, APPLE_SMC_KEY_CHTE, raw, 4u, &read_len) == APPLE_SMC_OK &&
+               read_len == 4u) {
         clim->chte_mode = true;
         clim->ch0b_mode = false;
-        clim->ch0c_raw  = (chte[0] != 0u || (chte_len >= 4u && chte[3] != 0u)) ? 1u : 0u;
-    } else if (smc_read_u8(smc, APPLE_SMC_KEY_CH0B, &ch0c) == APPLE_SMC_OK) {
+        clim->ch0c_raw  = (raw[0] != 0u || raw[3] != 0u) ? 1u : 0u;
+    } else if (clim_probe_key_size(smc, APPLE_SMC_KEY_CH0B, 1u, 0u, &key_size) &&
+               apple_smc_read_key(smc, APPLE_SMC_KEY_CH0B, raw, key_size, &read_len) == APPLE_SMC_OK &&
+               read_len >= 1u) {
         clim->chte_mode = false;
         clim->ch0b_mode = true;
-        clim->ch0c_raw  = ch0c;
+        clim->ch0c_raw  = raw[0];
     }
     clim_probe_aclc(clim, smc);
 }

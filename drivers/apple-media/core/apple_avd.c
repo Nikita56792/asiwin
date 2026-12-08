@@ -1267,6 +1267,745 @@ apple_media_status_t apple_avd_parse_vp9_hdr(const uint8_t *frame,
 }
 
 /* ==========================================================================
+ * 3b. Freestanding AV1 OBU Scanner & Sequence/Frame/Tile-Group Parsers
+ * ========================================================================== */
+
+static uint32_t avd_av1_read_uvlc(avd_rbsp_br_t *br)
+{
+    uint32_t leading_zeros = 0u;
+    while (!br->overrun && leading_zeros < 32u) {
+        if (rbr_read_bits(br, 1u) != 0u) {
+            break;
+        }
+        leading_zeros++;
+    }
+    if (br->overrun) {
+        return 0u;
+    }
+    if (leading_zeros >= 32u) {
+        return 0xFFFFFFFFu;
+    }
+    if (leading_zeros == 0u) {
+        return 0u;
+    }
+    {
+        uint32_t suffix = rbr_read_bits(br, leading_zeros);
+        if (br->overrun) {
+            return 0u;
+        }
+        return suffix + ((1u << leading_zeros) - 1u);
+    }
+}
+
+static uint32_t avd_av1_tile_log2(uint32_t blk_size, uint32_t target)
+{
+    uint32_t k = 0u;
+    while ((blk_size << k) < target && k < 16u) {
+        k++;
+    }
+    return k;
+}
+
+static uint32_t avd_av1_read_ns(avd_rbsp_br_t *br, uint32_t n)
+{
+    uint32_t w = 0u;
+    uint32_t m;
+    uint32_t v;
+    if (n <= 1u) {
+        return 0u;
+    }
+    while ((1u << w) <= n && w < 31u) {
+        w++;
+    }
+    m = (1u << w) - n;
+    v = (w > 1u) ? rbr_read_bits(br, w - 1u) : 0u;
+    if (v < m) {
+        return v;
+    }
+    {
+        uint32_t extra = rbr_read_bits(br, 1u);
+        return (v << 1u) - m + extra;
+    }
+}
+
+static void avd_av1_byte_align(avd_rbsp_br_t *br)
+{
+    br->bits_left = 0u;
+}
+
+apple_media_status_t apple_avd_decode_leb128(const uint8_t *buf,
+                                             size_t len,
+                                             size_t *bytes_read,
+                                             uint64_t *out_val)
+{
+    uint64_t value = 0ULL;
+    if (buf == NULL || bytes_read == NULL || out_val == NULL) {
+        return APPLE_MEDIA_ERR_INVALID_ARG;
+    }
+    if (len == 0u) {
+        return APPLE_MEDIA_ERR_BITSTREAM;
+    }
+
+    for (size_t i = 0u; i < 8u; ++i) {
+        uint8_t byte;
+        if (i >= len) {
+            return APPLE_MEDIA_ERR_BITSTREAM;
+        }
+        byte = buf[i];
+        value |= ((uint64_t)(byte & 0x7Fu) << (i * 7u));
+        if ((byte & 0x80u) == 0u) {
+            if (value > 0xFFFFFFFFULL) {
+                return APPLE_MEDIA_ERR_BITSTREAM;
+            }
+            *bytes_read = i + 1u;
+            *out_val    = value;
+            return APPLE_MEDIA_OK;
+        }
+    }
+    return APPLE_MEDIA_ERR_BITSTREAM;
+}
+
+apple_media_status_t apple_avd_scan_av1_obus(const uint8_t *buf,
+                                             size_t len,
+                                             avd_obu_span_t *out_obus,
+                                             uint32_t max_obus,
+                                             uint32_t *out_count)
+{
+    size_t pos = 0u;
+    uint32_t count = 0u;
+
+    if (buf == NULL || len == 0u || out_obus == NULL || max_obus == 0u || out_count == NULL) {
+        return APPLE_MEDIA_ERR_INVALID_ARG;
+    }
+
+    *out_count = 0u;
+    while (pos < len) {
+        size_t hdr_off = pos;
+        uint8_t hdr = buf[pos++];
+        uint8_t forbidden = (hdr >> 7u) & 1u;
+        uint8_t obu_type  = (hdr >> 3u) & 0x0Fu;
+        bool has_ext      = ((hdr >> 2u) & 1u) != 0u;
+        bool has_size     = ((hdr >> 1u) & 1u) != 0u;
+        uint8_t tid = 0u;
+        uint8_t sid = 0u;
+        uint32_t payload_len = 0u;
+
+        if (forbidden != 0u || obu_type == 0u) {
+            return APPLE_MEDIA_ERR_BITSTREAM;
+        }
+        if (has_ext) {
+            uint8_t ext;
+            if (pos >= len) {
+                return APPLE_MEDIA_ERR_BITSTREAM;
+            }
+            ext = buf[pos++];
+            tid = (ext >> 5u) & 7u;
+            sid = (ext >> 3u) & 3u;
+        }
+        if (has_size) {
+            size_t leb_bytes = 0u;
+            uint64_t obu_size = 0ULL;
+            apple_media_status_t st = apple_avd_decode_leb128(buf + pos, len - pos,
+                                                              &leb_bytes, &obu_size);
+            if (st != APPLE_MEDIA_OK) {
+                return st;
+            }
+            pos += leb_bytes;
+            if (obu_size > (uint64_t)(len - pos)) {
+                return APPLE_MEDIA_ERR_BITSTREAM;
+            }
+            payload_len = (uint32_t)obu_size;
+        } else {
+            size_t rem = len - pos;
+            if (rem > 0xFFFFFFFFu) {
+                return APPLE_MEDIA_ERR_BITSTREAM;
+            }
+            payload_len = (uint32_t)rem;
+        }
+
+        if (count < max_obus) {
+            avd_obu_span_t *span = &out_obus[count];
+            span->header_offset  = (uint32_t)hdr_off;
+            span->payload_offset = (uint32_t)pos;
+            span->payload_length = payload_len;
+            span->obu_type       = obu_type;
+            span->temporal_id    = tid;
+            span->spatial_id     = sid;
+            span->has_extension  = has_ext;
+            span->has_size_field = has_size;
+        }
+        count++;
+        pos += (size_t)payload_len;
+    }
+
+    if (count == 0u) {
+        return APPLE_MEDIA_ERR_BITSTREAM;
+    }
+    *out_count = (count < max_obus) ? count : max_obus;
+    return APPLE_MEDIA_OK;
+}
+
+apple_media_status_t apple_avd_parse_av1_seq_hdr(const uint8_t *payload,
+                                                 size_t len,
+                                                 avd_av1_seq_hdr_t *out_seq)
+{
+    avd_rbsp_br_t br;
+    uint32_t op_cnt;
+
+    if (payload == NULL || out_seq == NULL) {
+        return APPLE_MEDIA_ERR_INVALID_ARG;
+    }
+    avd_memzero(out_seq, sizeof(*out_seq));
+    if (len < 4u) {
+        return APPLE_MEDIA_ERR_BITSTREAM;
+    }
+
+    rbr_init(&br, payload, len, false);
+    out_seq->seq_profile = (uint8_t)rbr_read_bits(&br, 3u);
+    if (br.overrun || out_seq->seq_profile > 2u) {
+        return APPLE_MEDIA_ERR_BITSTREAM;
+    }
+    out_seq->still_picture                = (rbr_read_bits(&br, 1u) != 0u);
+    out_seq->reduced_still_picture_header = (rbr_read_bits(&br, 1u) != 0u);
+
+    if (out_seq->reduced_still_picture_header) {
+        out_seq->seq_level_idx                  = (uint8_t)rbr_read_bits(&br, 5u);
+        out_seq->seq_force_screen_content_tools = 2u;
+        out_seq->seq_force_integer_mv           = 2u;
+    } else {
+        bool timing_info_present = (rbr_read_bits(&br, 1u) != 0u);
+        bool init_disp_present;
+        if (timing_info_present) {
+            rbr_skip_bits(&br, 32u); /* num_units_in_display_tick */
+            rbr_skip_bits(&br, 32u); /* time_scale */
+            if (rbr_read_bits(&br, 1u) != 0u) { /* equal_picture_interval */
+                (void)avd_av1_read_uvlc(&br);
+            }
+            out_seq->decoder_model_info_present = (rbr_read_bits(&br, 1u) != 0u);
+            if (out_seq->decoder_model_info_present) {
+                out_seq->buffer_delay_length = (uint8_t)(rbr_read_bits(&br, 5u) + 1u);
+                rbr_skip_bits(&br, 32u); /* num_units_in_decoding_tick */
+                rbr_skip_bits(&br, 10u); /* buffer_removal_time/frame_presentation_time lengths */
+            }
+        }
+        init_disp_present = (rbr_read_bits(&br, 1u) != 0u);
+        op_cnt = rbr_read_bits(&br, 5u) + 1u;
+        for (uint32_t i = 0u; i < op_cnt && !br.overrun; ++i) {
+            uint32_t op_idc = rbr_read_bits(&br, 12u);
+            uint8_t lvl     = (uint8_t)rbr_read_bits(&br, 5u);
+            uint8_t tier    = 0u;
+            (void)op_idc;
+            if (lvl > 7u) {
+                tier = (uint8_t)rbr_read_bits(&br, 1u);
+            }
+            if (i == 0u) {
+                out_seq->seq_level_idx = lvl;
+                out_seq->seq_tier      = tier;
+            }
+            if (out_seq->decoder_model_info_present) {
+                bool dm_present = (rbr_read_bits(&br, 1u) != 0u);
+                if (i == 0u) {
+                    out_seq->operating_decoder_model_present = dm_present;
+                }
+                if (dm_present) {
+                    rbr_skip_bits(&br, (uint32_t)out_seq->buffer_delay_length * 2u + 1u);
+                }
+            }
+            if (init_disp_present) {
+                if (rbr_read_bits(&br, 1u) != 0u) {
+                    rbr_skip_bits(&br, 4u);
+                }
+            }
+        }
+    }
+
+    out_seq->frame_width_bits  = (uint8_t)(rbr_read_bits(&br, 4u) + 1u);
+    out_seq->frame_height_bits = (uint8_t)(rbr_read_bits(&br, 4u) + 1u);
+    out_seq->max_width         = rbr_read_bits(&br, out_seq->frame_width_bits) + 1u;
+    out_seq->max_height        = rbr_read_bits(&br, out_seq->frame_height_bits) + 1u;
+    if (br.overrun || out_seq->max_width < 16u || out_seq->max_width > 8192u ||
+        out_seq->max_height < 16u || out_seq->max_height > 4320u) {
+        return APPLE_MEDIA_ERR_BITSTREAM;
+    }
+
+    if (!out_seq->reduced_still_picture_header) {
+        out_seq->frame_id_numbers_present = (rbr_read_bits(&br, 1u) != 0u);
+        if (out_seq->frame_id_numbers_present) {
+            out_seq->delta_frame_id_length      = (uint8_t)(rbr_read_bits(&br, 4u) + 2u);
+            out_seq->additional_frame_id_length = (uint8_t)(rbr_read_bits(&br, 3u) + 1u);
+        }
+    }
+
+    out_seq->use_128x128_superblock = (rbr_read_bits(&br, 1u) != 0u);
+    out_seq->enable_filter_intra      = (rbr_read_bits(&br, 1u) != 0u);
+    out_seq->enable_intra_edge_filter = (rbr_read_bits(&br, 1u) != 0u);
+
+    if (!out_seq->reduced_still_picture_header) {
+        out_seq->enable_interintra_compound = (rbr_read_bits(&br, 1u) != 0u);
+        out_seq->enable_masked_compound     = (rbr_read_bits(&br, 1u) != 0u);
+        out_seq->enable_warped_motion       = (rbr_read_bits(&br, 1u) != 0u);
+        out_seq->enable_dual_filter         = (rbr_read_bits(&br, 1u) != 0u);
+        out_seq->enable_order_hint          = (rbr_read_bits(&br, 1u) != 0u);
+        if (out_seq->enable_order_hint) {
+            out_seq->enable_jnt_comp      = (rbr_read_bits(&br, 1u) != 0u);
+            out_seq->enable_ref_frame_mvs = (rbr_read_bits(&br, 1u) != 0u);
+        }
+        if (rbr_read_bits(&br, 1u) != 0u) { /* seq_choose_screen_content_tools */
+            out_seq->seq_force_screen_content_tools = 2u;
+        } else {
+            out_seq->seq_force_screen_content_tools = (uint8_t)rbr_read_bits(&br, 1u);
+        }
+        if (out_seq->seq_force_screen_content_tools > 0u) {
+            if (rbr_read_bits(&br, 1u) != 0u) { /* seq_choose_integer_mv */
+                out_seq->seq_force_integer_mv = 2u;
+            } else {
+                out_seq->seq_force_integer_mv = (uint8_t)rbr_read_bits(&br, 1u);
+            }
+        } else {
+            out_seq->seq_force_integer_mv = 2u;
+        }
+        if (out_seq->enable_order_hint) {
+            out_seq->order_hint_bits = (uint8_t)(rbr_read_bits(&br, 3u) + 1u);
+        }
+    }
+
+    out_seq->enable_superres    = (rbr_read_bits(&br, 1u) != 0u);
+    out_seq->enable_cdef        = (rbr_read_bits(&br, 1u) != 0u);
+    out_seq->enable_restoration = (rbr_read_bits(&br, 1u) != 0u);
+
+    /* color_config() */
+    {
+        bool high_bd = (rbr_read_bits(&br, 1u) != 0u);
+        if (out_seq->seq_profile == 2u && high_bd) {
+            out_seq->bit_depth = (rbr_read_bits(&br, 1u) != 0u) ? 12u : 10u;
+        } else {
+            out_seq->bit_depth = high_bd ? 10u : 8u;
+        }
+        if (out_seq->seq_profile == 1u) {
+            out_seq->mono_chrome = false;
+        } else {
+            out_seq->mono_chrome = (rbr_read_bits(&br, 1u) != 0u);
+        }
+        if (rbr_read_bits(&br, 1u) != 0u) { /* color_description_present_flag */
+            out_seq->color_primaries          = (uint8_t)rbr_read_bits(&br, 8u);
+            out_seq->transfer_characteristics = (uint8_t)rbr_read_bits(&br, 8u);
+            out_seq->matrix_coefficients      = (uint8_t)rbr_read_bits(&br, 8u);
+        } else {
+            out_seq->color_primaries          = 2u;
+            out_seq->transfer_characteristics = 2u;
+            out_seq->matrix_coefficients      = 2u;
+        }
+        if (out_seq->mono_chrome) {
+            (void)rbr_read_bits(&br, 1u); /* color_range */
+            out_seq->subsampling_x = true;
+            out_seq->subsampling_y = true;
+        } else if (out_seq->color_primaries == 1u &&
+                   out_seq->transfer_characteristics == 13u &&
+                   out_seq->matrix_coefficients == 0u) {
+            out_seq->subsampling_x = false;
+            out_seq->subsampling_y = false;
+        } else {
+            (void)rbr_read_bits(&br, 1u); /* color_range */
+            if (out_seq->seq_profile == 0u) {
+                out_seq->subsampling_x = true;
+                out_seq->subsampling_y = true;
+            } else if (out_seq->seq_profile == 1u) {
+                out_seq->subsampling_x = false;
+                out_seq->subsampling_y = false;
+            } else if (out_seq->bit_depth == 12u) {
+                out_seq->subsampling_x = (rbr_read_bits(&br, 1u) != 0u);
+                out_seq->subsampling_y = out_seq->subsampling_x
+                                         ? (rbr_read_bits(&br, 1u) != 0u) : false;
+            } else {
+                out_seq->subsampling_x = true;
+                out_seq->subsampling_y = false;
+            }
+            if (out_seq->subsampling_x && out_seq->subsampling_y) {
+                (void)rbr_read_bits(&br, 2u); /* chroma_sample_position */
+            }
+        }
+        if (!out_seq->mono_chrome) {
+            (void)rbr_read_bits(&br, 1u); /* separate_uv_delta_q */
+        }
+    }
+
+    out_seq->film_grain_params_present = (rbr_read_bits(&br, 1u) != 0u);
+    out_seq->valid = !br.overrun;
+    return out_seq->valid ? APPLE_MEDIA_OK : APPLE_MEDIA_ERR_BITSTREAM;
+}
+
+static void avd_av1_parse_frame_size_and_render(avd_rbsp_br_t *br,
+                                                const avd_av1_seq_hdr_t *seq,
+                                                avd_av1_frame_hdr_t *hdr)
+{
+    if (hdr->frame_size_override_flag) {
+        hdr->width  = rbr_read_bits(br, seq->frame_width_bits) + 1u;
+        hdr->height = rbr_read_bits(br, seq->frame_height_bits) + 1u;
+    } else {
+        hdr->width  = seq->max_width;
+        hdr->height = seq->max_height;
+    }
+    if (seq->enable_superres) {
+        if (rbr_read_bits(br, 1u) != 0u) { /* use_superres */
+            (void)rbr_read_bits(br, 3u);   /* coded_denom */
+        }
+    }
+    if (rbr_read_bits(br, 1u) != 0u) { /* render_and_frame_size_different */
+        hdr->render_width  = rbr_read_bits(br, 16u) + 1u;
+        hdr->render_height = rbr_read_bits(br, 16u) + 1u;
+    } else {
+        hdr->render_width  = hdr->width;
+        hdr->render_height = hdr->height;
+    }
+}
+
+static bool avd_av1_parse_tile_info(avd_rbsp_br_t *br,
+                                    const avd_av1_seq_hdr_t *seq,
+                                    avd_av1_frame_hdr_t *hdr)
+{
+    uint32_t mi_cols = 2u * ((hdr->width + 7u) >> 3u);
+    uint32_t mi_rows = 2u * ((hdr->height + 7u) >> 3u);
+    uint32_t sb_cols = seq->use_128x128_superblock ? ((mi_cols + 31u) >> 5u) : ((mi_cols + 15u) >> 4u);
+    uint32_t sb_rows = seq->use_128x128_superblock ? ((mi_rows + 31u) >> 5u) : ((mi_rows + 15u) >> 4u);
+    uint32_t sb_shift = seq->use_128x128_superblock ? 5u : 4u;
+    uint32_t max_tile_w_sb = 4096u >> (sb_shift + 2u);
+    uint32_t max_tile_area_sb = (4096u * 2304u) >> (2u * sb_shift + 4u);
+    uint32_t min_log2_cols = avd_av1_tile_log2(max_tile_w_sb, sb_cols);
+    uint32_t max_log2_cols = avd_av1_tile_log2(1u, (sb_cols < 64u) ? sb_cols : 64u);
+    uint32_t max_log2_rows = avd_av1_tile_log2(1u, (sb_rows < 64u) ? sb_rows : 64u);
+    uint32_t min_log2_tiles = avd_av1_tile_log2(max_tile_area_sb, sb_rows * sb_cols);
+    uint32_t cols_log2 = min_log2_cols;
+    uint32_t rows_log2;
+
+    if (min_log2_cols > min_log2_tiles) {
+        min_log2_tiles = min_log2_cols;
+    }
+
+    if (rbr_read_bits(br, 1u) != 0u) { /* uniform_tile_spacing_flag */
+        uint32_t tile_w_sb, tile_h_sb, start, cnt;
+        while (cols_log2 < max_log2_cols && !br->overrun) {
+            if (rbr_read_bits(br, 1u) == 0u) {
+                break;
+            }
+            cols_log2++;
+        }
+        tile_w_sb = (sb_cols + (1u << cols_log2) - 1u) >> cols_log2;
+        if (tile_w_sb == 0u) {
+            tile_w_sb = 1u;
+        }
+        cnt = 0u;
+        for (start = 0u; start < sb_cols; start += tile_w_sb) {
+            cnt++;
+        }
+        hdr->tile_cols = (uint16_t)cnt;
+
+        {
+            uint32_t min_log2_rows = (min_log2_tiles > cols_log2) ? (min_log2_tiles - cols_log2) : 0u;
+            rows_log2 = min_log2_rows;
+            while (rows_log2 < max_log2_rows && !br->overrun) {
+                if (rbr_read_bits(br, 1u) == 0u) {
+                    break;
+                }
+                rows_log2++;
+            }
+            tile_h_sb = (sb_rows + (1u << rows_log2) - 1u) >> rows_log2;
+            if (tile_h_sb == 0u) {
+                tile_h_sb = 1u;
+            }
+            cnt = 0u;
+            for (start = 0u; start < sb_rows; start += tile_h_sb) {
+                cnt++;
+            }
+            hdr->tile_rows = (uint16_t)cnt;
+        }
+    } else {
+        uint32_t widest_sb = 0u;
+        uint32_t start = 0u;
+        uint32_t cols = 0u;
+        uint32_t rows = 0u;
+        uint32_t max_h_sb;
+        while (start < sb_cols && cols < 64u && !br->overrun) {
+            uint32_t rem = sb_cols - start;
+            uint32_t mw = (rem < max_tile_w_sb) ? rem : max_tile_w_sb;
+            uint32_t w_sb = avd_av1_read_ns(br, mw) + 1u;
+            if (w_sb > widest_sb) {
+                widest_sb = w_sb;
+            }
+            start += w_sb;
+            cols++;
+        }
+        if (cols == 0u || start < sb_cols) {
+            return false;
+        }
+        if (min_log2_tiles > 0u) {
+            max_h_sb = max_tile_area_sb / ((widest_sb > 0u) ? widest_sb : 1u);
+        } else {
+            max_h_sb = sb_rows;
+        }
+        if (max_h_sb == 0u) {
+            max_h_sb = 1u;
+        }
+        start = 0u;
+        while (start < sb_rows && rows < 64u && !br->overrun) {
+            uint32_t rem = sb_rows - start;
+            uint32_t mh = (rem < max_h_sb) ? rem : max_h_sb;
+            uint32_t h_sb = avd_av1_read_ns(br, mh) + 1u;
+            start += h_sb;
+            rows++;
+        }
+        if (rows == 0u || start < sb_rows) {
+            return false;
+        }
+        hdr->tile_cols = (uint16_t)cols;
+        hdr->tile_rows = (uint16_t)rows;
+        cols_log2 = avd_av1_tile_log2(1u, cols);
+        rows_log2 = avd_av1_tile_log2(1u, rows);
+    }
+
+    hdr->tile_cols_log2 = (uint8_t)cols_log2;
+    hdr->tile_rows_log2 = (uint8_t)rows_log2;
+    if ((cols_log2 + rows_log2) > 0u) {
+        (void)rbr_read_bits(br, cols_log2 + rows_log2); /* context_update_tile_id */
+        hdr->tile_size_bytes = (uint8_t)(rbr_read_bits(br, 2u) + 1u);
+    } else {
+        hdr->tile_size_bytes = 0u;
+    }
+    return !br->overrun && hdr->tile_cols >= 1u && hdr->tile_rows >= 1u;
+}
+
+apple_media_status_t apple_avd_parse_av1_frame_hdr(const uint8_t *payload,
+                                                   size_t len,
+                                                   const avd_av1_seq_hdr_t *seq,
+                                                   avd_av1_frame_hdr_t *out_hdr)
+{
+    avd_rbsp_br_t br;
+    bool frame_is_intra;
+
+    if (payload == NULL || seq == NULL || !seq->valid || out_hdr == NULL) {
+        return APPLE_MEDIA_ERR_INVALID_ARG;
+    }
+    avd_memzero(out_hdr, sizeof(*out_hdr));
+    if (len < 2u) {
+        return APPLE_MEDIA_ERR_BITSTREAM;
+    }
+
+    rbr_init(&br, payload, len, false);
+    if (seq->reduced_still_picture_header) {
+        out_hdr->show_existing_frame = false;
+        out_hdr->frame_type          = AVD_AV1_FRAME_KEY;
+        out_hdr->is_keyframe         = true;
+        out_hdr->intra_only          = true;
+        out_hdr->show_frame          = true;
+        out_hdr->showable_frame      = false;
+        out_hdr->refresh_frame_flags = 0xFFu;
+        frame_is_intra               = true;
+    } else {
+        out_hdr->show_existing_frame = (rbr_read_bits(&br, 1u) != 0u);
+        if (out_hdr->show_existing_frame) {
+            out_hdr->frame_to_show_map_idx = (uint8_t)rbr_read_bits(&br, 3u);
+            if (seq->decoder_model_info_present && !seq->operating_decoder_model_present) {
+                rbr_skip_bits(&br, 1u);
+            }
+            if (seq->frame_id_numbers_present) {
+                rbr_skip_bits(&br, (uint32_t)seq->delta_frame_id_length +
+                                   (uint32_t)seq->additional_frame_id_length);
+            }
+            if (br.overrun) {
+                return APPLE_MEDIA_ERR_BITSTREAM;
+            }
+            out_hdr->show_frame = true;
+            out_hdr->width      = seq->max_width;
+            out_hdr->height     = seq->max_height;
+            out_hdr->tile_cols  = 1u;
+            out_hdr->tile_rows  = 1u;
+            avd_av1_byte_align(&br);
+            out_hdr->header_bytes_consumed = (uint32_t)br.byte_pos;
+            out_hdr->valid                 = true;
+            return APPLE_MEDIA_OK;
+        }
+
+        out_hdr->frame_type  = (uint8_t)rbr_read_bits(&br, 2u);
+        out_hdr->is_keyframe = (out_hdr->frame_type == AVD_AV1_FRAME_KEY);
+        frame_is_intra       = (out_hdr->frame_type == AVD_AV1_FRAME_KEY ||
+                                out_hdr->frame_type == AVD_AV1_FRAME_INTRA_ONLY);
+        out_hdr->intra_only  = frame_is_intra;
+        out_hdr->show_frame  = (rbr_read_bits(&br, 1u) != 0u);
+        if (out_hdr->show_frame) {
+            out_hdr->showable_frame = (out_hdr->frame_type != AVD_AV1_FRAME_KEY);
+        } else {
+            out_hdr->showable_frame = (rbr_read_bits(&br, 1u) != 0u);
+        }
+
+        if (out_hdr->frame_type == AVD_AV1_FRAME_SWITCH ||
+            (out_hdr->frame_type == AVD_AV1_FRAME_KEY && out_hdr->show_frame)) {
+            out_hdr->error_resilient_mode = true;
+        } else {
+            out_hdr->error_resilient_mode = (rbr_read_bits(&br, 1u) != 0u);
+        }
+        out_hdr->disable_cdf_update = (rbr_read_bits(&br, 1u) != 0u);
+
+        if (seq->seq_force_screen_content_tools == 2u) {
+            out_hdr->allow_screen_content_tools = (rbr_read_bits(&br, 1u) != 0u);
+        } else {
+            out_hdr->allow_screen_content_tools = (seq->seq_force_screen_content_tools != 0u);
+        }
+        if (out_hdr->allow_screen_content_tools) {
+            if (seq->seq_force_integer_mv == 2u) {
+                out_hdr->force_integer_mv = (rbr_read_bits(&br, 1u) != 0u);
+            } else {
+                out_hdr->force_integer_mv = (seq->seq_force_integer_mv != 0u);
+            }
+        } else {
+            out_hdr->force_integer_mv = false;
+        }
+
+        if (seq->frame_id_numbers_present) {
+            rbr_skip_bits(&br, (uint32_t)seq->delta_frame_id_length +
+                               (uint32_t)seq->additional_frame_id_length);
+        }
+        if (out_hdr->frame_type == AVD_AV1_FRAME_SWITCH) {
+            out_hdr->frame_size_override_flag = true;
+        } else {
+            out_hdr->frame_size_override_flag = (rbr_read_bits(&br, 1u) != 0u);
+        }
+        if (seq->enable_order_hint) {
+            rbr_skip_bits(&br, seq->order_hint_bits);
+        }
+        if (!frame_is_intra && !out_hdr->error_resilient_mode) {
+            (void)rbr_read_bits(&br, 3u); /* primary_ref_frame */
+        }
+        if (out_hdr->frame_type == AVD_AV1_FRAME_SWITCH ||
+            (out_hdr->frame_type == AVD_AV1_FRAME_KEY && out_hdr->show_frame)) {
+            out_hdr->refresh_frame_flags = 0xFFu;
+        } else {
+            out_hdr->refresh_frame_flags = (uint8_t)rbr_read_bits(&br, 8u);
+        }
+        if ((!frame_is_intra || out_hdr->refresh_frame_flags != 0xFFu) &&
+            out_hdr->error_resilient_mode && seq->enable_order_hint) {
+            rbr_skip_bits(&br, 8u * (uint32_t)seq->order_hint_bits);
+        }
+    }
+
+    if (frame_is_intra) {
+        avd_av1_parse_frame_size_and_render(&br, seq, out_hdr);
+        if (out_hdr->allow_screen_content_tools) {
+            (void)rbr_read_bits(&br, 1u); /* allow_intrabc */
+        }
+    } else {
+        bool short_sig = seq->enable_order_hint ? (rbr_read_bits(&br, 1u) != 0u) : false;
+        if (short_sig) {
+            rbr_skip_bits(&br, 6u); /* last_frame_idx + gold_frame_idx */
+        }
+        for (uint32_t i = 0u; i < 7u; ++i) {
+            if (!short_sig) {
+                rbr_skip_bits(&br, 3u); /* ref_frame_idx */
+            }
+            if (seq->frame_id_numbers_present) {
+                rbr_skip_bits(&br, seq->delta_frame_id_length);
+            }
+        }
+        if (out_hdr->frame_size_override_flag && !out_hdr->error_resilient_mode) {
+            bool found = false;
+            for (uint32_t i = 0u; i < 7u; ++i) {
+                if (rbr_read_bits(&br, 1u) != 0u) {
+                    found = true;
+                    break;
+                }
+            }
+            if (!found) {
+                avd_av1_parse_frame_size_and_render(&br, seq, out_hdr);
+            } else {
+                out_hdr->width         = seq->max_width;
+                out_hdr->height        = seq->max_height;
+                out_hdr->render_width  = seq->max_width;
+                out_hdr->render_height = seq->max_height;
+            }
+        } else {
+            avd_av1_parse_frame_size_and_render(&br, seq, out_hdr);
+        }
+        if (!out_hdr->force_integer_mv) {
+            (void)rbr_read_bits(&br, 1u); /* allow_high_precision_mv */
+        }
+        if (rbr_read_bits(&br, 1u) == 0u) { /* !is_filter_switchable */
+            (void)rbr_read_bits(&br, 2u);
+        }
+        (void)rbr_read_bits(&br, 1u); /* is_motion_mode_switchable */
+        if (!out_hdr->error_resilient_mode && seq->enable_ref_frame_mvs) {
+            (void)rbr_read_bits(&br, 1u); /* use_ref_frame_mvs */
+        }
+    }
+
+    if (!seq->reduced_still_picture_header && !out_hdr->disable_cdf_update) {
+        (void)rbr_read_bits(&br, 1u); /* disable_frame_end_update_cdf */
+    }
+
+    if (br.overrun || out_hdr->width < 16u || out_hdr->width > 8192u ||
+        out_hdr->height < 16u || out_hdr->height > 4320u) {
+        return APPLE_MEDIA_ERR_BITSTREAM;
+    }
+
+    if (!avd_av1_parse_tile_info(&br, seq, out_hdr)) {
+        return APPLE_MEDIA_ERR_BITSTREAM;
+    }
+
+    avd_av1_byte_align(&br);
+    out_hdr->header_bytes_consumed = (uint32_t)br.byte_pos;
+    out_hdr->valid                 = !br.overrun;
+    return out_hdr->valid ? APPLE_MEDIA_OK : APPLE_MEDIA_ERR_BITSTREAM;
+}
+
+apple_media_status_t apple_avd_parse_av1_tile_group(const uint8_t *payload,
+                                                    size_t len,
+                                                    const avd_av1_frame_hdr_t *hdr,
+                                                    avd_av1_tile_group_t *out_tg)
+{
+    avd_rbsp_br_t br;
+    uint32_t num_tiles;
+
+    if (payload == NULL || hdr == NULL || !hdr->valid || out_tg == NULL) {
+        return APPLE_MEDIA_ERR_INVALID_ARG;
+    }
+    avd_memzero(out_tg, sizeof(*out_tg));
+    if (len == 0u || hdr->tile_cols == 0u || hdr->tile_rows == 0u) {
+        return APPLE_MEDIA_ERR_BITSTREAM;
+    }
+
+    num_tiles = (uint32_t)hdr->tile_cols * (uint32_t)hdr->tile_rows;
+    if (num_tiles == 0u || num_tiles > 4096u) {
+        return APPLE_MEDIA_ERR_BITSTREAM;
+    }
+    out_tg->num_tiles = (uint16_t)num_tiles;
+
+    rbr_init(&br, payload, len, false);
+    if (num_tiles > 1u) {
+        out_tg->tile_start_and_end_present = (rbr_read_bits(&br, 1u) != 0u);
+    }
+    if (num_tiles == 1u || !out_tg->tile_start_and_end_present) {
+        out_tg->tg_start = 0u;
+        out_tg->tg_end   = (uint16_t)(num_tiles - 1u);
+    } else {
+        uint32_t tile_bits = (uint32_t)hdr->tile_cols_log2 + (uint32_t)hdr->tile_rows_log2;
+        if (tile_bits == 0u || tile_bits > 16u) {
+            return APPLE_MEDIA_ERR_BITSTREAM;
+        }
+        out_tg->tg_start = (uint16_t)rbr_read_bits(&br, tile_bits);
+        out_tg->tg_end   = (uint16_t)rbr_read_bits(&br, tile_bits);
+        if (br.overrun || out_tg->tg_start > out_tg->tg_end || out_tg->tg_end >= num_tiles) {
+            return APPLE_MEDIA_ERR_BITSTREAM;
+        }
+    }
+
+    avd_av1_byte_align(&br);
+    if (br.overrun || br.byte_pos > len) {
+        return APPLE_MEDIA_ERR_BITSTREAM;
+    }
+    out_tg->payload_offset = (uint32_t)br.byte_pos;
+    out_tg->payload_length = (uint32_t)(len - br.byte_pos);
+    out_tg->valid          = true;
+    return APPLE_MEDIA_OK;
+}
+
+/* ==========================================================================
  * 4. AVD CM3 Instruction Stream Builders (`cm3_h264`, `cm3_h265`, `cm3_vp9`)
  * ========================================================================== */
 
@@ -1451,6 +2190,82 @@ apple_media_status_t apple_avd_build_cm3_vp9_inst(const avd_vp9_frame_hdr_t *hdr
     inst_push(out_inst, (uint32_t)(io->output_y_iova >> 32u));
     inst_push(out_inst, (uint32_t)(io->output_uv_iova & 0xFFFFFFFFULL));
     inst_push(out_inst, (uint32_t)(io->output_uv_iova >> 32u));
+    inst_push(out_inst, io->ref_count);
+    for (uint32_t r = 0u; r < io->ref_count; ++r) {
+        inst_push(out_inst, (uint32_t)(io->ref_iovas[r] & 0xFFFFFFFFULL));
+        inst_push(out_inst, (uint32_t)(io->ref_iovas[r] >> 32u));
+    }
+    inst_push(out_inst, AVD_CM3_INST_COMMIT_SENTINEL);
+    out_inst->checksum = avd_fnv1a_words(out_inst->words, out_inst->word_count);
+    return APPLE_MEDIA_OK;
+}
+
+apple_media_status_t apple_avd_build_cm3_av1_inst(const apple_media_soc_profile_t *soc,
+                                                  const avd_av1_seq_hdr_t *seq,
+                                                  const avd_av1_frame_hdr_t *hdr,
+                                                  const avd_decode_job_io_t *io,
+                                                  avd_cm3_inst_stream_t *out_inst)
+{
+    bool is_10bit;
+    uint32_t tool_flags = 0u;
+    uint32_t t_cols;
+    uint32_t t_rows;
+
+    if (soc == NULL || seq == NULL || !seq->valid || hdr == NULL || !hdr->valid || out_inst == NULL) {
+        return APPLE_MEDIA_ERR_INVALID_ARG;
+    }
+    if (soc->avd.avd_version < 6u || !soc->hw_av1_decode) {
+        return APPLE_MEDIA_ERR_UNSUPPORTED;
+    }
+    is_10bit = (seq->bit_depth > 8u) || io->output_p010;
+    if (!avd_validate_job_io(io, hdr->width, is_10bit)) {
+        return APPLE_MEDIA_ERR_MISALIGNED;
+    }
+
+    avd_memzero(out_inst, sizeof(*out_inst));
+    out_inst->codec = APPLE_MEDIA_CODEC_AV1;
+
+    if (seq->use_128x128_superblock) tool_flags |= (1u << 0u);
+    if (seq->enable_cdef)            tool_flags |= (1u << 1u);
+    if (seq->enable_restoration)     tool_flags |= (1u << 2u);
+    if (seq->enable_warped_motion)   tool_flags |= (1u << 3u);
+    if (seq->enable_order_hint)      tool_flags |= (1u << 4u);
+    if (seq->film_grain_params_present) tool_flags |= (1u << 5u);
+    if (hdr->is_keyframe)            tool_flags |= (1u << 6u);
+    if (hdr->intra_only)             tool_flags |= (1u << 7u);
+    if (hdr->show_frame)             tool_flags |= (1u << 8u);
+    if (hdr->error_resilient_mode)   tool_flags |= (1u << 9u);
+    if (hdr->allow_screen_content_tools) tool_flags |= (1u << 10u);
+    if (hdr->force_integer_mv)       tool_flags |= (1u << 11u);
+    if (is_10bit)                    tool_flags |= (1u << 12u);
+
+    t_cols = (hdr->tile_cols > 0u) ? (uint32_t)hdr->tile_cols
+                                   : ((io->tile_cols > 0u) ? (uint32_t)io->tile_cols : 1u);
+    t_rows = (hdr->tile_rows > 0u) ? (uint32_t)hdr->tile_rows
+                                   : ((io->tile_rows > 0u) ? (uint32_t)io->tile_rows : 1u);
+
+    /* AVD v6 CM3 sequential AV1 command packet */
+    inst_push(out_inst, AVD_CM3_INST_MAGIC);
+    inst_push(out_inst, ((uint32_t)APPLE_MEDIA_CODEC_AV1 << 24u) |
+                        ((uint32_t)(seq->seq_profile & 0x0Fu) << 16u) |
+                        ((uint32_t)(soc->avd.avd_version & 0xFFu) << 8u) |
+                        ((uint32_t)seq->bit_depth & 0xFFu));
+    inst_push(out_inst, AVD_CM3_V6_AV1_CMD_TAG);
+    inst_push(out_inst, (seq->max_width & 0xFFFFu) | ((seq->max_height & 0xFFFFu) << 16u));
+    inst_push(out_inst, (hdr->width & 0xFFFFu) | ((hdr->height & 0xFFFFu) << 16u));
+    inst_push(out_inst, tool_flags | ((uint32_t)hdr->refresh_frame_flags << 16u) |
+                        ((uint32_t)(hdr->frame_type & 0x03u) << 24u));
+    inst_push(out_inst, (t_cols & 0xFFFFu) | ((t_rows & 0xFFFFu) << 16u));
+    inst_push(out_inst, (uint32_t)(io->bitstream_iova & 0xFFFFFFFFULL));
+    inst_push(out_inst, (uint32_t)(io->bitstream_iova >> 32u));
+    inst_push(out_inst, io->bitstream_len);
+    inst_push(out_inst, io->output_stride | (is_10bit ? (1u << 31u) : 0u));
+    inst_push(out_inst, (uint32_t)(io->output_y_iova & 0xFFFFFFFFULL));
+    inst_push(out_inst, (uint32_t)(io->output_y_iova >> 32u));
+    inst_push(out_inst, (uint32_t)(io->output_uv_iova & 0xFFFFFFFFULL));
+    inst_push(out_inst, (uint32_t)(io->output_uv_iova >> 32u));
+    inst_push(out_inst, (uint32_t)(io->ads_scratch_iova & 0xFFFFFFFFULL));
+    inst_push(out_inst, (uint32_t)(io->ads_scratch_iova >> 32u));
     inst_push(out_inst, io->ref_count);
     for (uint32_t r = 0u; r < io->ref_count; ++r) {
         inst_push(out_inst, (uint32_t)(io->ref_iovas[r] & 0xFFFFFFFFULL));

@@ -5964,7 +5964,7 @@ static void test_wcc_10020_native_80211_flowring_delete_wpa2_and_msi(void)
             size_t rd = fread(inf, 1U, (size_t)fsz, inff);
             fclose(inff);
             inf[rd] = '\0';
-            CHECK(strstr(inf, "12/07/2026,1.0.0.22") != NULL);
+            CHECK(strstr(inf, "12/07/2026,1.0.0.23") != NULL);
             free(inf);
         }
     }
@@ -6262,7 +6262,7 @@ static void test_bt_10019_quirks_evtq_overflow_footer_acl_and_resilience(void)
             size_t rd = fread(inf, 1U, (size_t)fsz, inff);
             fclose(inff);
             inf[rd] = '\0';
-            CHECK(strstr(inf, "12/07/2026,1.0.0.19") != NULL);
+            CHECK(strstr(inf, "12/07/2026,1.0.0.20") != NULL);
             free(inf);
         }
     }
@@ -6584,7 +6584,7 @@ static void test_wcc_10021_fw_sup_quirk_trap_detect_recovery_and_console(void)
             size_t rd = fread(inf, 1U, (size_t)fsz, inff);
             fclose(inff);
             inf[rd] = '\0';
-            CHECK(strstr(inf, "12/07/2026,1.0.0.22") != NULL);
+            CHECK(strstr(inf, "12/07/2026,1.0.0.23") != NULL);
             free(inf);
         }
     }
@@ -7048,7 +7048,22 @@ static void test_wcc_10022_wpa2_eapol_assoc_ies_deferral_and_keys(void)
             size_t rd = fread(inf, 1U, (size_t)fsz, inff);
             fclose(inff);
             inf[rd] = '\0';
-            CHECK(strstr(inf, "12/07/2026,1.0.0.22") != NULL);
+            CHECK(strstr(inf, "12/07/2026,1.0.0.23") != NULL);
+            free(inf);
+        }
+
+        FILE *btinff = fopen("win_bt/AppleBt.inf", "rb");
+        if (btinff != NULL) {
+            CHECK(fseek(btinff, 0, SEEK_END) == 0);
+            long fsz = ftell(btinff);
+            CHECK(fsz > 0 && fsz < 65536L);
+            rewind(btinff);
+            char *inf = (char *)malloc((size_t)fsz + 1U);
+            CHECK(inf != NULL);
+            size_t rd = fread(inf, 1U, (size_t)fsz, btinff);
+            fclose(btinff);
+            inf[rd] = '\0';
+            CHECK(strstr(inf, "12/07/2026,1.0.0.20") != NULL);
             free(inf);
         }
     }
@@ -7056,6 +7071,132 @@ static void test_wcc_10022_wpa2_eapol_assoc_ies_deferral_and_keys(void)
     free(hw.tcm);
     free(dma_slab);
     printf("  [PASS] 1.0.0.22 WPA2 EAPOL 4-way, real assoc_*_ies, M1 deferral, MFP/BIP & TKIP MIC verified.\n");
+}
+
+/* ==========================================================================
+ * Test 23: Multi-Board BCM4388 (M4+M3) Codename Resolution & Fallback
+ * ========================================================================== */
+
+typedef struct mock_4388_fs {
+    const char * const *present_paths;
+    size_t              count;
+    size_t              probes;
+} mock_4388_fs_t;
+
+static bool mock_4388_probe(const char *rel_path, void *ctx)
+{
+    mock_4388_fs_t *fs = (mock_4388_fs_t *)ctx;
+    fs->probes++;
+    for (size_t i = 0U; i < fs->count; i++) {
+        if (strcmp(rel_path, fs->present_paths[i]) == 0) {
+            return true;
+        }
+    }
+    return false;
+}
+
+static void test_bcm4388_multi_board_codename_resolution(void)
+{
+    printf("[TEST 23] BCM4388 multi-board codename priority (registry -> ACPI -> SMBIOS -> fallback)...\n");
+
+    /* 1. Verify priority list has all 6 M4+M3 BCM4388 codenames in exact order */
+    size_t n_default = 0U;
+    const char * const *def_list = brcm_fw_4388_codename_list(&n_default);
+    CHECK(def_list != NULL && n_default == 6U);
+    CHECK(strcmp(def_list[0], "hostomel") == 0);
+    CHECK(strcmp(def_list[1], "bali")     == 0);
+    CHECK(strcmp(def_list[2], "bally")    == 0);
+    CHECK(strcmp(def_list[3], "kyiv")     == 0);
+    CHECK(strcmp(def_list[4], "kahului")  == 0);
+    CHECK(strcmp(def_list[5], "kaikoura") == 0);
+    CHECK(strcmp(brcm_fw_chip_prefix(BRCM_CHIP_ID_4388), "brcmfmac4388c2-pcie") == 0);
+
+    /* 2. Registry BoardCodename overrides SMBIOS & ACPI hints (with "apple," strip & sanitization) */
+    char resolved[BRCM_MAX_CODENAME_CANDIDATES][BRCM_CODENAME_MAX_LEN];
+    size_t cnt = brcm_fw_resolve_4388_codenames("apple,Kaikoura", "Mac16,5", "J616c", "apple,bali", resolved);
+    CHECK(cnt == 6U);
+    CHECK(strcmp(resolved[0], "kaikoura") == 0);
+    CHECK(strcmp(resolved[1], "bali")     == 0);
+    CHECK(strcmp(resolved[2], "hostomel") == 0);
+    CHECK(strcmp(resolved[3], "bally")    == 0);
+    CHECK(strcmp(resolved[4], "kyiv")     == 0);
+    CHECK(strcmp(resolved[5], "kahului")  == 0);
+
+    /* 3. SMBIOS hints map M4 Air/Pro/iMac/mini/Studio SKUs without registry override */
+    cnt = brcm_fw_resolve_4388_codenames(NULL, "Mac16,13", "J715AP", NULL, resolved);
+    CHECK(cnt == 6U && strcmp(resolved[0], "bally") == 0);
+    cnt = brcm_fw_resolve_4388_codenames(NULL, "Mac16,10", "J773g", NULL, resolved);
+    CHECK(cnt == 6U && strcmp(resolved[0], "kahului") == 0);
+    cnt = brcm_fw_resolve_4388_codenames(NULL, "Mac16,9", NULL, NULL, resolved);
+    CHECK(cnt == 6U && strcmp(resolved[0], "kaikoura") == 0);
+    cnt = brcm_fw_resolve_4388_codenames(NULL, "Mac16,3", "J624", NULL, resolved);
+    CHECK(cnt == 6U && strcmp(resolved[0], "kyiv") == 0);
+
+    /* 4. Custom BoardCodename not in the static 6-entry list is tried FIRST */
+    cnt = brcm_fw_resolve_4388_codenames("mriya", "Mac16,5", NULL, NULL, resolved);
+    CHECK(cnt == 7U && strcmp(resolved[0], "mriya") == 0 && strcmp(resolved[1], "hostomel") == 0);
+
+    /* 5. Multi-board fallback finds non-hostomel/non-bali M4 blobs automatically (no code edit!) */
+    {
+        static const char * const k_files[] = {
+            "AppleWlanBt\\firmware\\brcm\\brcmfmac4388c2-pcie.apple,kahului.bin",
+            "brcm\\brcmfmac4388c2-pcie.apple,kahului.txt",
+            "brcm\\brcmfmac4388c2-pcie.apple,kahului.clm_blob",
+            "AppleWlanBt\\firmware\\brcm\\brcmfmac4388c2-pcie.apple,kahului.txcap_blob",
+            "brcm\\brcmbt4388c2-apple,kahului-u.bin",
+            "AppleWlanBt\\firmware\\brcm\\brcmbt4388c2-apple,kahului.ptb"
+        };
+        mock_4388_fs_t fs = { k_files, sizeof(k_files) / sizeof(k_files[0]), 0U };
+        char matched[BRCM_FW_PATH_MAX_CHARS];
+
+        CHECK(brcm_fw_find_4388_candidate(BRCM_FW_BLOB_WLAN_FW, NULL, NULL, NULL, NULL,
+                                          mock_4388_probe, &fs, matched, sizeof(matched)));
+        CHECK(strcmp(matched, k_files[0]) == 0);
+        CHECK(brcm_fw_find_4388_candidate(BRCM_FW_BLOB_WLAN_NVRAM, NULL, NULL, NULL, NULL,
+                                          mock_4388_probe, &fs, matched, sizeof(matched)));
+        CHECK(strcmp(matched, k_files[1]) == 0);
+        CHECK(brcm_fw_find_4388_candidate(BRCM_FW_BLOB_WLAN_CLM, NULL, NULL, NULL, NULL,
+                                          mock_4388_probe, &fs, matched, sizeof(matched)));
+        CHECK(strcmp(matched, k_files[2]) == 0);
+        CHECK(brcm_fw_find_4388_candidate(BRCM_FW_BLOB_WLAN_TXCAP, NULL, NULL, NULL, NULL,
+                                          mock_4388_probe, &fs, matched, sizeof(matched)));
+        CHECK(strcmp(matched, k_files[3]) == 0);
+        CHECK(brcm_fw_find_4388_candidate(BRCM_FW_BLOB_BT_FW, NULL, NULL, NULL, NULL,
+                                          mock_4388_probe, &fs, matched, sizeof(matched)));
+        CHECK(strcmp(matched, k_files[4]) == 0);
+        CHECK(brcm_fw_find_4388_candidate(BRCM_FW_BLOB_BT_PTB, NULL, NULL, NULL, NULL,
+                                          mock_4388_probe, &fs, matched, sizeof(matched)));
+        CHECK(strcmp(matched, k_files[5]) == 0);
+    }
+
+    /* 6. Generic brcmfmac4388c2-pcie.* & brcmbt4388c2-pcie.* fallback when no codename matches */
+    {
+        static const char * const k_gen_files[] = {
+            "brcm\\brcmfmac4388c2-pcie.trx",
+            "brcm\\brcmfmac4388c2-pcie.txt",
+            "brcm\\brcmfmac4388c2-pcie.clmb",
+            "brcm\\brcmfmac4388c2-pcie.txcb",
+            "brcm\\brcmbt4388c2-pcie.bin",
+            "brcm\\brcmfmac4388c2-pcie.ptb"
+        };
+        mock_4388_fs_t fs = { k_gen_files, sizeof(k_gen_files) / sizeof(k_gen_files[0]), 0U };
+        char matched[BRCM_FW_PATH_MAX_CHARS];
+
+        CHECK(brcm_fw_find_4388_candidate(BRCM_FW_BLOB_WLAN_FW, NULL, "Mac16,9", NULL, NULL,
+                                          mock_4388_probe, &fs, matched, sizeof(matched)));
+        CHECK(strcmp(matched, k_gen_files[0]) == 0);
+        CHECK(brcm_fw_find_4388_candidate(BRCM_FW_BLOB_WLAN_NVRAM, NULL, "Mac16,9", NULL, NULL,
+                                          mock_4388_probe, &fs, matched, sizeof(matched)));
+        CHECK(strcmp(matched, k_gen_files[1]) == 0);
+        CHECK(brcm_fw_find_4388_candidate(BRCM_FW_BLOB_BT_FW, NULL, "Mac16,9", NULL, NULL,
+                                          mock_4388_probe, &fs, matched, sizeof(matched)));
+        CHECK(strcmp(matched, k_gen_files[4]) == 0);
+        CHECK(brcm_fw_find_4388_candidate(BRCM_FW_BLOB_BT_PTB, NULL, "Mac16,9", NULL, NULL,
+                                          mock_4388_probe, &fs, matched, sizeof(matched)));
+        CHECK(strcmp(matched, k_gen_files[5]) == 0);
+    }
+
+    printf("  [PASS] Multi-board BCM4388 codename resolution & fallback verified.\n");
 }
 
 int main(void)
@@ -7083,6 +7224,7 @@ int main(void)
     test_bt_10019_quirks_evtq_overflow_footer_acl_and_resilience();
     test_wcc_10021_fw_sup_quirk_trap_detect_recovery_and_console();
     test_wcc_10022_wpa2_eapol_assoc_ies_deferral_and_keys();
-    printf("=== ALL TESTS PASSED (22/22 suites, 0 errors) ===\n");
+    test_bcm4388_multi_board_codename_resolution();
+    printf("=== ALL TESTS PASSED (23/23 suites, 0 errors) ===\n");
     return 0;
 }

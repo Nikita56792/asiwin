@@ -43,7 +43,7 @@ static void dsp_load_hpf_coeffs(apple_dsp_biquad_t *bq,
             bq->a1_q28 = -447235677;
             bq->a2_q28 =  187562086;
         }
-    } else if (soc == APPLE_SOC_T8112_J413) {
+    } else if (soc == APPLE_SOC_T8112_J413 || soc == APPLE_SOC_T8132) {
         if (sample_rate_hz == 96000U) {
             /* J413 13" MacBook Air micro-woofer sub-sonic HPF: fc = 100 Hz @ fs = 96 kHz, BW2 */
             bq->b0_q28 =  267196006;
@@ -250,7 +250,7 @@ static void dsp_init_channel_defaults(apple_dsp_chan_t *ch,
         ch->cfg.thermal_soft_start_mc  = 75000;      /* 75.0 deg C soft attenuation start */
         ch->cfg.thermal_hard_trip_mc   = 105000;     /* 105.0 deg C hard safety trip */
         ch->cfg.thermal_min_gain_q30   = 644245094;  /* 0.60x (-4.4 dB soft floor) */
-        if (soc == APPLE_SOC_T8112_J413) {
+        if (soc == APPLE_SOC_T8112_J413 || soc == APPLE_SOC_T8132) {
             /* J413 13" MacBook Air hinge micro-woofers have small Xmax (~0.35 mm):
              * guard low-frequency excursion across <240 Hz with a tighter 0.25 FS (-12 dBFS)
              * ceiling so heavy bass never mechanically knocks/bottoms out the voice coil! */

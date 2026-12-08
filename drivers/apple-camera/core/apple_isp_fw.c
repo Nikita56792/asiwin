@@ -260,6 +260,8 @@ const char *apple_isp_setfile_filename(apple_isp_soc_id_t soc_id)
         return "isp-setfile-j416.bin";
     case APPLE_ISP_SOC_T8132:
         return "isp-setfile-j613.bin";
+    case APPLE_ISP_SOC_T6040:
+        return "isp-setfile-j614.bin";
     case APPLE_ISP_SOC_T6041:
         return "isp-setfile-j616.bin";
     default:
@@ -280,6 +282,8 @@ static const char *fw_board_id_for_soc(apple_isp_soc_id_t soc_id)
         return "j416";
     case APPLE_ISP_SOC_T8132:
         return "j613";
+    case APPLE_ISP_SOC_T6040:
+        return "j614";
     case APPLE_ISP_SOC_T6041:
         return "j616";
     default:

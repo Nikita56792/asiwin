@@ -97,6 +97,35 @@ typedef struct {
     void                      *impl;
 } asi_transport_t;
 
+/* Supported Apple Silicon SoC families for DockChannel MTP & trackpad profiles */
+typedef enum {
+    ASI_INPUT_SOC_UNKNOWN = 0,
+    ASI_INPUT_SOC_T8112   = 0x8112u,
+    ASI_INPUT_SOC_T8132   = 0x8132u,
+    ASI_INPUT_SOC_T6040   = 0x6040u,
+    ASI_INPUT_SOC_T6041   = 0x6041u
+} asi_input_soc_id_t;
+
+/* Per-SoC / per-board DockChannel MTP & trackpad dimension descriptor */
+typedef struct {
+    asi_input_soc_id_t soc_id;
+    const char        *soc_name;
+    const char        *board_id;
+    const char        *model_id;
+    uint64_t           dc_irq_base;
+    uint64_t           dc_cfg_base;
+    uint64_t           dc_data_base;
+    uint64_t           asc_base;
+    uint64_t           asc_mbox_offset;
+    uint32_t           dc_irq;
+    uint32_t           tp_width_hmm;
+    uint32_t           tp_height_hmm;
+    int32_t            tp_min_x;
+    int32_t            tp_max_x;
+    int32_t            tp_min_y;
+    int32_t            tp_max_y;
+} asi_input_board_profile_t;
+
 /* ==========================================================================
  * Freestanding Memory & Endianness Helpers (no libc dependency)
  * ========================================================================== */

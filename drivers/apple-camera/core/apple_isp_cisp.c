@@ -135,6 +135,13 @@ static uint64_t cisp_time_us(const apple_isp_cisp_dma_ops_t *dma)
 
 static const apple_isp_cisp_hw_t g_cisp_hw_t8103 = {
     .soc_id                  = APPLE_ISP_SOC_T8103,
+    .isp_base                = 0x22A000000ULL,
+    .aux_pmgr_base           = 0x23B700000ULL,
+    .dart0_base              = 0x22C4A8000ULL,
+    .dart1_base              = 0ULL,
+    .dart2_base              = 0ULL,
+    .pmgr_sys_off            = APPLE_ISP_PMGR_T8103_OFF,
+    .pmgr_ver_off            = APPLE_ISP_PMGR_T8103_OFF,
     .pmu_base                = 0x23B704000ULL,
     .dsid_count              = 4u,
     .dsid_clr_base0          = 0x200014000ULL,
@@ -164,6 +171,13 @@ static const apple_isp_cisp_hw_t g_cisp_hw_t8103 = {
 
 static const apple_isp_cisp_hw_t g_cisp_hw_t8112 = {
     .soc_id                  = APPLE_ISP_SOC_T8112,
+    .isp_base                = 0x22A000000ULL,
+    .aux_pmgr_base           = 0x23B700000ULL,
+    .dart0_base              = ISP_CISP_DART0_PHYS_T8112,
+    .dart1_base              = ISP_CISP_DART1_PHYS_T8112,
+    .dart2_base              = ISP_CISP_DART2_PHYS_T8112,
+    .pmgr_sys_off            = ISP_CISP_PMGR_T8112_ISP_SYS,
+    .pmgr_ver_off            = APPLE_ISP_PMGR_T8103_OFF,
     .pmu_base                = 0x23B704000ULL,
     .dsid_count              = 1u,
     .dsid_clr_base0          = 0x200F14000ULL,
@@ -193,6 +207,13 @@ static const apple_isp_cisp_hw_t g_cisp_hw_t8112 = {
 
 static const apple_isp_cisp_hw_t g_cisp_hw_t6020 = {
     .soc_id                  = APPLE_ISP_SOC_T6020,
+    .isp_base                = 0x38A000000ULL,
+    .aux_pmgr_base           = 0x290280000ULL,
+    .dart0_base              = 0x38C4A8000ULL,
+    .dart1_base              = 0x38C4B4000ULL,
+    .dart2_base              = 0x38C4BC000ULL,
+    .pmgr_sys_off            = APPLE_ISP_PMGR_T6020_OFF,
+    .pmgr_ver_off            = APPLE_ISP_PMGR_T6020_OFF,
     .pmu_base                = 0x290284000ULL,
     .dsid_count              = 1u,
     .dsid_clr_base0          = 0x200F14000ULL,
@@ -214,6 +235,114 @@ static const apple_isp_cisp_hw_t g_cisp_hw_t6020 = {
     .mbox_irq_enable_off     = ISP_CISP_MBOX_IRQ_ENABLE,
     .meta_size               = ISP_CISP_META_SIZE_T8112,
     .default_platform_id     = 14u,
+    .default_temporal_filter = 0u,
+    .scl1                    = true,
+    .lpdp                    = true,
+    .setfile_64bit           = true
+};
+
+static const apple_isp_cisp_hw_t g_cisp_hw_t8132 = {
+    .soc_id                  = APPLE_ISP_SOC_T8132,
+    .isp_base                = 0x480000000ULL,
+    .aux_pmgr_base           = ISP_CISP_AUX_PMGR_PHYS_T8132,
+    .dart0_base              = ISP_CISP_DART0_PHYS_T8132,
+    .dart1_base              = ISP_CISP_DART1_PHYS_T8132,
+    .dart2_base              = ISP_CISP_DART2_PHYS_T8132,
+    .pmgr_sys_off            = ISP_CISP_PMGR_M4_SYS,
+    .pmgr_ver_off            = APPLE_ISP_PMGR_M4_OFF,
+    .pmu_base                = 0x380704000ULL,
+    .dsid_count              = 0u,
+    .dsid_clr_base0          = 0ULL,
+    .dsid_clr_base1          = 0ULL,
+    .dsid_clr_base2          = 0ULL,
+    .dsid_clr_base3          = 0ULL,
+    .dsid_clr_range0         = 0u,
+    .dsid_clr_range1         = 0u,
+    .dsid_clr_range2         = 0u,
+    .dsid_clr_range3         = 0u,
+    .clock_scratch           = 0ULL,
+    .clock_base              = 0ULL,
+    .clock_bit               = 0u,
+    .clock_size              = 8u,
+    .bandwidth_scratch       = 0ULL,
+    .bandwidth_base          = 0ULL,
+    .bandwidth_bit           = 0u,
+    .bandwidth_size          = 8u,
+    .mbox_irq_enable_off     = ISP_CISP_MBOX_IRQ_ENABLE,
+    .meta_size               = ISP_CISP_META_SIZE_T6031,
+    .default_platform_id     = ISP_CISP_PLATFORM_ID_T6041,
+    .default_temporal_filter = 0u,
+    .scl1                    = true,
+    .lpdp                    = true,
+    .setfile_64bit           = true
+};
+
+static const apple_isp_cisp_hw_t g_cisp_hw_t6040 = {
+    .soc_id                  = APPLE_ISP_SOC_T6040,
+    .isp_base                = 0x580000000ULL,
+    .aux_pmgr_base           = ISP_CISP_AUX_PMGR_PHYS_T6041,
+    .dart0_base              = ISP_CISP_DART0_PHYS_T6041,
+    .dart1_base              = ISP_CISP_DART1_PHYS_T6041,
+    .dart2_base              = ISP_CISP_DART2_PHYS_T6041,
+    .pmgr_sys_off            = ISP_CISP_PMGR_M4_SYS,
+    .pmgr_ver_off            = APPLE_ISP_PMGR_M4_OFF,
+    .pmu_base                = 0x502284000ULL,
+    .dsid_count              = 0u,
+    .dsid_clr_base0          = 0ULL,
+    .dsid_clr_base1          = 0ULL,
+    .dsid_clr_base2          = 0ULL,
+    .dsid_clr_base3          = 0ULL,
+    .dsid_clr_range0         = 0u,
+    .dsid_clr_range1         = 0u,
+    .dsid_clr_range2         = 0u,
+    .dsid_clr_range3         = 0u,
+    .clock_scratch           = 0ULL,
+    .clock_base              = 0ULL,
+    .clock_bit               = 0u,
+    .clock_size              = 8u,
+    .bandwidth_scratch       = 0ULL,
+    .bandwidth_base          = 0ULL,
+    .bandwidth_bit           = 0u,
+    .bandwidth_size          = 8u,
+    .mbox_irq_enable_off     = ISP_CISP_MBOX_IRQ_ENABLE,
+    .meta_size               = ISP_CISP_META_SIZE_T6031,
+    .default_platform_id     = ISP_CISP_PLATFORM_ID_T6041,
+    .default_temporal_filter = 0u,
+    .scl1                    = true,
+    .lpdp                    = true,
+    .setfile_64bit           = true
+};
+
+static const apple_isp_cisp_hw_t g_cisp_hw_t6041 = {
+    .soc_id                  = APPLE_ISP_SOC_T6041,
+    .isp_base                = 0x580000000ULL,
+    .aux_pmgr_base           = ISP_CISP_AUX_PMGR_PHYS_T6041,
+    .dart0_base              = ISP_CISP_DART0_PHYS_T6041,
+    .dart1_base              = ISP_CISP_DART1_PHYS_T6041,
+    .dart2_base              = ISP_CISP_DART2_PHYS_T6041,
+    .pmgr_sys_off            = ISP_CISP_PMGR_M4_SYS,
+    .pmgr_ver_off            = APPLE_ISP_PMGR_M4_OFF,
+    .pmu_base                = 0x502284000ULL,
+    .dsid_count              = 0u,
+    .dsid_clr_base0          = 0ULL,
+    .dsid_clr_base1          = 0ULL,
+    .dsid_clr_base2          = 0ULL,
+    .dsid_clr_base3          = 0ULL,
+    .dsid_clr_range0         = 0u,
+    .dsid_clr_range1         = 0u,
+    .dsid_clr_range2         = 0u,
+    .dsid_clr_range3         = 0u,
+    .clock_scratch           = 0ULL,
+    .clock_base              = 0ULL,
+    .clock_bit               = 0u,
+    .clock_size              = 8u,
+    .bandwidth_scratch       = 0ULL,
+    .bandwidth_base          = 0ULL,
+    .bandwidth_bit           = 0u,
+    .bandwidth_size          = 8u,
+    .mbox_irq_enable_off     = ISP_CISP_MBOX_IRQ_ENABLE,
+    .meta_size               = ISP_CISP_META_SIZE_T6031,
+    .default_platform_id     = ISP_CISP_PLATFORM_ID_T6041,
     .default_temporal_filter = 0u,
     .scl1                    = true,
     .lpdp                    = true,
@@ -243,6 +372,23 @@ static const cisp_pmgr_domain_t g_t8112_pmgr_subdomains[ISP_CISP_PMGR_SUBDOMAIN_
     { 0x4050u, false, false }  /* ps_isp_set12 */
 };
 
+/* M4 (T8132 / T6040 / T6041) ISP sub-domains within aux_pmgr [0x4000..0x402C) */
+static const cisp_pmgr_domain_t g_m4_pmgr_subdomains[ISP_CISP_PMGR_M4_SUBDOMAIN_COUNT] = {
+    { 0x4000u, false, false },
+    { 0x4008u, false, false },
+    { 0x4010u, false, false },
+    { 0x4018u, false, false },
+    { 0x4020u, false, false },
+    { 0x4028u, false, false }
+};
+
+static bool cisp_soc_is_m4(apple_isp_soc_id_t soc_id)
+{
+    return (soc_id == APPLE_ISP_SOC_T8132 ||
+            soc_id == APPLE_ISP_SOC_T6040 ||
+            soc_id == APPLE_ISP_SOC_T6041);
+}
+
 const apple_isp_cisp_hw_t *apple_isp_cisp_get_hw(apple_isp_soc_id_t soc_id)
 {
     switch (soc_id) {
@@ -253,8 +399,79 @@ const apple_isp_cisp_hw_t *apple_isp_cisp_get_hw(apple_isp_soc_id_t soc_id)
     case APPLE_ISP_SOC_T6020:
     case APPLE_ISP_SOC_T6021:
         return &g_cisp_hw_t6020;
+    case APPLE_ISP_SOC_T8132:
+        return &g_cisp_hw_t8132;
+    case APPLE_ISP_SOC_T6040:
+        return &g_cisp_hw_t6040;
+    case APPLE_ISP_SOC_T6041:
+        return &g_cisp_hw_t6041;
     default:
         return &g_cisp_hw_t8112;
+    }
+}
+
+void apple_isp_cisp_classify_bars(const apple_isp_mmio_desc_t *bars,
+                                  uint32_t bar_count,
+                                  apple_isp_bar_map_result_t *out)
+{
+    if (out == NULL) {
+        return;
+    }
+    cisp_memzero(out, sizeof(*out));
+    for (uint32_t b = 0u; b < 7u; ++b) {
+        out->bank_bar_idx[b] = -1;
+    }
+    if (bars == NULL || bar_count == 0u) {
+        return;
+    }
+
+    for (uint32_t i = 0u; i < bar_count && i < ISP_CISP_BAR_MAP_MAX; ++i) {
+        uint64_t pa  = bars[i].phys_base;
+        uint64_t len = bars[i].length;
+
+        if (i == 0u || pa == 0x22A000000ULL || pa == 0x38A000000ULL ||
+            pa == 0x480000000ULL || pa == 0x580000000ULL) {
+            out->bank_bar_idx[APPLE_ISP_BANK_ISP] = (int32_t)i;
+            out->isp_base = pa;
+
+            /* Support untrimmed raw ADT/IODT reg[0] containing CISP MBOX/GPIO/MBOX2 */
+            if (pa == 0x22A000000ULL && len >= (uint64_t)(ISP_CISP_MBOX_BAR0_OFFSET + 0x1000u)) {
+                out->bank_bar_idx[APPLE_ISP_BANK_CISP_MBOX] = (int32_t)i;
+                out->mbox_bar_offset = ISP_CISP_MBOX_BAR0_OFFSET;
+                out->has_mbox = true;
+            } else if ((pa == 0x480000000ULL || pa == 0x580000000ULL) &&
+                       !out->has_mbox &&
+                       len >= (uint64_t)(ISP_CISP_MBOX_BAR0_OFFSET_M4 + 0x1000u)) {
+                out->bank_bar_idx[APPLE_ISP_BANK_CISP_MBOX] = (int32_t)i;
+                out->mbox_bar_offset = ISP_CISP_MBOX_BAR0_OFFSET_M4;
+                out->has_mbox = true;
+            }
+        } else if (pa == 0x23B700000ULL || pa == 0x290280000ULL || pa == 0x2D0700000ULL ||
+                   pa == ISP_CISP_AUX_PMGR_PHYS_T8132 || pa == ISP_CISP_AUX_PMGR_PHYS_T6041) {
+            out->bank_bar_idx[APPLE_ISP_BANK_AUX] = (int32_t)i;
+            out->has_pmgr = true;
+        } else if (pa == ISP_CISP_MBOX_PHYS_T8112 || pa == 0x38C4C4000ULL ||
+                   pa == ISP_CISP_MBOX_PHYS_T8132 || pa == ISP_CISP_MBOX_PHYS_T6041 ||
+                   pa == 0x4828FC000ULL || pa == 0x5828FC000ULL ||
+                   pa == 0x48291C000ULL || pa == 0x58291C000ULL) {
+            out->bank_bar_idx[APPLE_ISP_BANK_CISP_MBOX] = (int32_t)i;
+            out->mbox_bar_offset = 0u;
+            out->has_mbox = true;
+        } else if (pa == ISP_CISP_DART0_PHYS_T8112 || pa == 0x38C4A8000ULL ||
+                   pa == ISP_CISP_DART0_PHYS_T8132 || pa == ISP_CISP_DART0_PHYS_T6041) {
+            out->bank_bar_idx[APPLE_ISP_BANK_DART] = (int32_t)i;
+            out->dart_mask |= APPLE_ISP_MDART_MASK_DART0;
+            out->dart0_base = pa;
+            out->dart0_size = (uint32_t)len;
+        } else if (pa == ISP_CISP_DART1_PHYS_T8112 || pa == 0x38C4B4000ULL ||
+                   pa == ISP_CISP_DART1_PHYS_T8132 || pa == ISP_CISP_DART1_PHYS_T6041) {
+            out->bank_bar_idx[APPLE_ISP_BANK_DART1] = (int32_t)i;
+            out->dart_mask |= APPLE_ISP_MDART_MASK_DART1;
+        } else if (pa == ISP_CISP_DART2_PHYS_T8112 || pa == 0x38C4BC000ULL ||
+                   pa == ISP_CISP_DART2_PHYS_T8132 || pa == ISP_CISP_DART2_PHYS_T6041) {
+            out->bank_bar_idx[APPLE_ISP_BANK_DART2] = (int32_t)i;
+            out->dart_mask |= APPLE_ISP_MDART_MASK_DART2;
+        }
     }
 }
 
@@ -962,6 +1179,9 @@ static apple_isp_status_t cisp_pmgr_set_domain(apple_isp_cisp_t *cisp,
     if (val == 0xFFFFFFFFu) {
         return APPLE_ISP_ERR_NO_HW;
     }
+    if ((val & ISP_CISP_PMGR_PARENT_OFF) != 0u) {
+        return APPLE_ISP_ERR_STATE;
+    }
 
     if (!on && force_reset) {
         val |= ISP_CISP_PMGR_RESET;
@@ -1020,32 +1240,59 @@ apple_isp_status_t apple_isp_cisp_pmgr_power_sys(apple_isp_cisp_t *cisp, bool on
         }
         return cisp_pmgr_set_domain(cisp, ISP_CISP_PMGR_T8112_ISP_SYS, on, false, false);
     }
-    return APPLE_ISP_OK;
+    if (cisp->hw != NULL && cisp->hw->pmgr_sys_off != 0u) {
+        return cisp_pmgr_set_domain(cisp, cisp->hw->pmgr_sys_off, on, false, false);
+    }
+    return APPLE_ISP_ERR_NO_HW;
 }
 
 apple_isp_status_t apple_isp_cisp_pmgr_power_subdomains(apple_isp_cisp_t *cisp, bool on)
 {
+    const cisp_pmgr_domain_t *domains = NULL;
+    uint32_t domain_count = 0u;
+
     if (cisp == NULL) {
         return APPLE_ISP_ERR_ARG;
     }
-    if (!cisp->has_pmgr || cisp->hw == NULL || cisp->hw->soc_id != APPLE_ISP_SOC_T8112) {
+    if (!cisp->has_pmgr || cisp->hw == NULL) {
         cisp->pds_active = on;
         return APPLE_ISP_OK;
     }
+
+    if (cisp->hw->soc_id == APPLE_ISP_SOC_T8112) {
+        domains      = g_t8112_pmgr_subdomains;
+        domain_count = ISP_CISP_PMGR_SUBDOMAIN_COUNT;
+    } else if (cisp_soc_is_m4(cisp->hw->soc_id)) {
+        domains      = g_m4_pmgr_subdomains;
+        domain_count = ISP_CISP_PMGR_M4_SUBDOMAIN_COUNT;
+    } else {
+        uint32_t single_off = (cisp->hw->pmgr_ver_off != 0u)
+                                  ? cisp->hw->pmgr_ver_off
+                                  : cisp->hw->pmgr_sys_off;
+        if (single_off == 0u) {
+            return APPLE_ISP_ERR_NO_HW;
+        }
+        apple_isp_status_t st = cisp_pmgr_set_domain(cisp, single_off, on, false, false);
+        if (st == APPLE_ISP_OK) {
+            cisp->pds_active = on;
+        }
+        return st;
+    }
+
     if (on) {
         if (cisp->pds_active) {
             return APPLE_ISP_OK;
         }
-        for (uint32_t i = 0u; i < ISP_CISP_PMGR_SUBDOMAIN_COUNT; ++i) {
-            const cisp_pmgr_domain_t *d = &g_t8112_pmgr_subdomains[i];
+        for (uint32_t i = 0u; i < domain_count; ++i) {
+            const cisp_pmgr_domain_t *d = &domains[i];
             apple_isp_status_t st = cisp_pmgr_set_domain(cisp, d->offset, true,
                                                          d->force_disable, d->force_reset);
             if (st != APPLE_ISP_OK) {
                 while (i > 0u) {
                     --i;
-                    (void)cisp_pmgr_set_domain(cisp, g_t8112_pmgr_subdomains[i].offset,
-                                               false, g_t8112_pmgr_subdomains[i].force_disable,
-                                               g_t8112_pmgr_subdomains[i].force_reset);
+                    (void)cisp_pmgr_set_domain(cisp, domains[i].offset,
+                                               false, domains[i].force_disable,
+                                               domains[i].force_reset);
                 }
                 return st;
             }
@@ -1057,8 +1304,8 @@ apple_isp_status_t apple_isp_cisp_pmgr_power_subdomains(apple_isp_cisp_t *cisp, 
     if (!cisp->pds_active) {
         return APPLE_ISP_OK;
     }
-    for (uint32_t i = ISP_CISP_PMGR_SUBDOMAIN_COUNT; i > 0u; --i) {
-        const cisp_pmgr_domain_t *d = &g_t8112_pmgr_subdomains[i - 1u];
+    for (uint32_t i = domain_count; i > 0u; --i) {
+        const cisp_pmgr_domain_t *d = &domains[i - 1u];
         (void)cisp_pmgr_set_domain(cisp, d->offset, false, d->force_disable, d->force_reset);
     }
     cisp->pds_active = false;
@@ -1427,7 +1674,7 @@ static apple_isp_status_t cisp_cmd_start_processor(apple_isp_cisp_t *cisp)
         return st;
     }
 
-    {
+    if (hw->pmu_base != 0ULL) {
         cisp_cmd_set_pmu_base_t a;
         a.opcode   = CISP_OPCODE_VAL(CISP_OP_SET_ISP_PMU_BASE);
         a.pmu_base = hw->pmu_base;
@@ -1446,7 +1693,7 @@ static apple_isp_status_t cisp_cmd_start_processor(apple_isp_cisp_t *cisp)
         if (st != APPLE_ISP_OK) {
             return st;
         }
-    } else {
+    } else if (hw->dsid_count > 1u) {
         cisp_cmd_set_dsid_base2_t a;
         a.opcode          = CISP_OPCODE_VAL(CISP_OP_SET_DSID_CLR_REG_BASE2);
         a.dsid_clr_base0  = hw->dsid_clr_base0;
@@ -1833,26 +2080,49 @@ apple_isp_status_t apple_isp_cisp_init(apple_isp_cisp_t *cisp,
         return st;
     }
 
+    /* Strict fail-closed PMGR power-gate guard:
+     * NEVER read ISP_CISP_COPROC_ASC_VERSION unless PMGR is present AND the SoC
+     * version domain is verified PS_ACTUAL == 0xF (avoids ESR=0x92000010!). */
     if (cisp->has_pmgr && cisp->hw != NULL) {
         uint32_t ver_pmgr_off = apple_isp_profile_pmgr_offset(cisp->hw->soc_id);
-        if (ver_pmgr_off != 0u) {
-            uint32_t cur = cisp_mmio_r32(&cisp->mmio, APPLE_ISP_BANK_AUX, ver_pmgr_off);
-            uint32_t actual = (cur & ISP_CISP_PMGR_PS_ACTUAL_MASK) >> ISP_CISP_PMGR_PS_ACTUAL_SHIFT;
-            bool was_active = (cur != 0xFFFFFFFFu && actual == ISP_CISP_PMGR_PS_ACTIVE);
-            apple_isp_status_t vst = was_active
-                ? APPLE_ISP_OK
-                : cisp_pmgr_set_domain(cisp, ver_pmgr_off, true, false, false);
-            if (vst == APPLE_ISP_OK) {
-                cisp->asc_version = cisp_mmio_r32(&cisp->mmio, APPLE_ISP_BANK_ISP,
-                                                  ISP_CISP_COPROC_ASC_VERSION);
-                if (!was_active) {
-                    (void)cisp_pmgr_set_domain(cisp, ver_pmgr_off, false, false, false);
-                }
-            } else {
-                cisp->stage      = APPLE_ISP_STAGE_PMGR_FAILED;
-                cisp->last_error = vst;
-                return vst;
-            }
+        if (ver_pmgr_off == 0u) {
+            cisp->stage      = APPLE_ISP_STAGE_PMGR_FAILED;
+            cisp->last_error = APPLE_ISP_ERR_NO_HW;
+            return APPLE_ISP_ERR_NO_HW;
+        }
+        uint32_t cur = cisp_mmio_r32(&cisp->mmio, APPLE_ISP_BANK_AUX, ver_pmgr_off);
+        if (cur == 0xFFFFFFFFu) {
+            cisp->stage      = APPLE_ISP_STAGE_PMGR_FAILED;
+            cisp->last_error = APPLE_ISP_ERR_NO_HW;
+            return APPLE_ISP_ERR_NO_HW;
+        }
+        if ((cur & ISP_CISP_PMGR_PARENT_OFF) != 0u) {
+            cisp->stage      = APPLE_ISP_STAGE_PMGR_FAILED;
+            cisp->last_error = APPLE_ISP_ERR_STATE;
+            return APPLE_ISP_ERR_STATE;
+        }
+        uint32_t actual = (cur & ISP_CISP_PMGR_PS_ACTUAL_MASK) >> ISP_CISP_PMGR_PS_ACTUAL_SHIFT;
+        bool was_active = (actual == ISP_CISP_PMGR_PS_ACTIVE);
+        apple_isp_status_t vst = was_active
+            ? APPLE_ISP_OK
+            : cisp_pmgr_set_domain(cisp, ver_pmgr_off, true, false, false);
+        if (vst != APPLE_ISP_OK) {
+            cisp->stage      = APPLE_ISP_STAGE_PMGR_FAILED;
+            cisp->last_error = vst;
+            return vst;
+        }
+        uint32_t post = cisp_mmio_r32(&cisp->mmio, APPLE_ISP_BANK_AUX, ver_pmgr_off);
+        uint32_t post_actual = (post & ISP_CISP_PMGR_PS_ACTUAL_MASK) >> ISP_CISP_PMGR_PS_ACTUAL_SHIFT;
+        if (post == 0xFFFFFFFFu || (post & ISP_CISP_PMGR_PARENT_OFF) != 0u ||
+            post_actual != ISP_CISP_PMGR_PS_ACTIVE) {
+            cisp->stage      = APPLE_ISP_STAGE_PMGR_FAILED;
+            cisp->last_error = APPLE_ISP_ERR_STATE;
+            return APPLE_ISP_ERR_STATE;
+        }
+        cisp->asc_version = cisp_mmio_r32(&cisp->mmio, APPLE_ISP_BANK_ISP,
+                                          ISP_CISP_COPROC_ASC_VERSION);
+        if (!was_active) {
+            (void)cisp_pmgr_set_domain(cisp, ver_pmgr_off, false, false, false);
         }
     }
 

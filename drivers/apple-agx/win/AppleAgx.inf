@@ -1,6 +1,6 @@
 ; SPDX-License-Identifier: BSD-2-Clause-Patent
 ;
-; AppleAgx.inf -- Multi-Generation Apple AGX GPU (G13G/G14G/G14S/G14C/G16G/G16X)
+; AppleAgx.inf -- Multi-Generation Apple AGX GPU (G13G/G14G/G14S/G14C/G16G/G16S/G16X)
 ; WDDM KMDOD & DCP Retina Display Miniport Driver for Windows 11 ARM64
 ;
 
@@ -9,7 +9,7 @@ Signature   = "$WINDOWS NT$"
 Class       = Display
 ClassGuid   = {4d36e968-e325-11ce-bfc1-08002be10318}
 Provider    = %ProviderName%
-DriverVer   = 12/06/2026,1.0.0.10
+DriverVer   = 12/07/2026,1.0.0.11
 CatalogFile = AppleAgx.cat
 PnpLockdown = 1
 
@@ -36,6 +36,8 @@ AppleAgx.sys = 1
 %DeviceName.G14C% = AppleAgx_Inst, ACPI\APPL6021_GPU
 %DeviceName.G16G% = AppleAgx_Inst, ACPI\APG08132
 %DeviceName.G16G% = AppleAgx_Inst, ACPI\APPL8132_GPU
+%DeviceName.G16S% = AppleAgx_Inst, ACPI\APG06040
+%DeviceName.G16S% = AppleAgx_Inst, ACPI\APPL6040_GPU
 %DeviceName.G16X% = AppleAgx_Inst, ACPI\APG06041
 %DeviceName.G16X% = AppleAgx_Inst, ACPI\APPL6041_GPU
 
@@ -100,6 +102,7 @@ DeviceName.G14G   = "Apple AGX G14G (M2 / T8112) Display & GPU Adapter"
 DeviceName.G14S   = "Apple AGX G14S (M2 Pro / T6020) Display & GPU Adapter"
 DeviceName.G14C   = "Apple AGX G14C (M2 Max / T6021) Display & GPU Adapter"
 DeviceName.G16G   = "Apple AGX G16G (M4 / T8132) Display & GPU Adapter"
+DeviceName.G16S   = "Apple AGX G16S (M4 Pro / T6040) Display & GPU Adapter"
 DeviceName.G16X   = "Apple AGX G16X (M4 Max / T6041) Display & GPU Adapter"
 
 SERVICE_KERNEL_DRIVER = 0x00000001

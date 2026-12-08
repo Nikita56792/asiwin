@@ -91,19 +91,19 @@ public enum HardwareInspector {
             )
         }
 
-        // Apple M4 Max (t6041)
-        if model == "Mac16,5" || model == "Mac16,6" || cpu.contains("apple m4 max") {
+        // Apple M4 Max (t6041): Mac16,5 (16" MBP), Mac16,6 (14" MBP), Mac16,9 (Mac Studio)
+        if model == "Mac16,5" || model == "Mac16,6" || model == "Mac16,9" || cpu.contains("apple m4 max") {
             return SoCProfileInfo(
                 socId: "t6041",
                 marketingName: "Apple M4 Max",
                 bootBinName: "asiwin-t6041-boot.bin",
                 wifiChip: "bcm4388c2",
                 supported: true,
-                liveVerified: false
+                liveVerified: model == "Mac16,5"
             )
         }
 
-        // Apple M4 Pro (t6040)
+        // Apple M4 Pro (t6040): Mac16,7 (16" MBP), Mac16,8 (14" MBP), Mac16,11 (Mac mini)
         if model == "Mac16,7" || model == "Mac16,8" || model == "Mac16,11" || cpu.contains("apple m4 pro") {
             return SoCProfileInfo(
                 socId: "t6040",
@@ -115,9 +115,10 @@ public enum HardwareInspector {
             )
         }
 
-        // Apple M4 base (t8132)
-        if model == "Mac16,1" || model == "Mac16,2" || model == "Mac16,3" || model == "Mac16,10" ||
-            model == "Mac16,12" || model == "Mac16,13" || cpu.contains("apple m4") {
+        // Apple M4 base (t8132): Mac16,1 (14" MBP), Mac16,2/Mac16,3 (iMac 24"), Mac16,10 (Mac mini), Mac16,12/Mac16,13 (Air 13"/15")
+        if model == "Mac16,1" || model == "Mac16,2" || model == "Mac16,3" || model == "Mac16,4" ||
+            model == "Mac16,10" || model == "Mac16,12" || model == "Mac16,13" ||
+            model.hasPrefix("Mac16,") || cpu.contains("apple m4") {
             return SoCProfileInfo(
                 socId: "t8132",
                 marketingName: "Apple M4",
@@ -294,7 +295,40 @@ public enum HardwareInspector {
             )
         }
 
-        // Fallback profile for other Apple Silicon Macs (e.g. M4 Max Mac16,5)
+        // M4 family board descriptors (Mac16,1..13: T8132 / T6040 / T6041)
+        let m4Profiles: [(models: [String], boardPrefixes: [String], boardId: String, marketing: String, width: Int, height: Int, speakers: Int, codename: String, carveoutMiB: UInt64)] = [
+            (["Mac16,5"], ["j616c"], "j616", "MacBook Pro 16\" (M4 Max)", 3456, 2234, 6, "hostomel", 608),
+            (["Mac16,7"], ["j616s", "j616"], "j616", "MacBook Pro 16\" (M4 Pro)", 3456, 2234, 6, "hostomel", 608),
+            (["Mac16,6"], ["j614c"], "j614", "MacBook Pro 14\" (M4 Max)", 3024, 1964, 6, "hostomel", 608),
+            (["Mac16,8"], ["j614s", "j614"], "j614", "MacBook Pro 14\" (M4 Pro)", 3024, 1964, 6, "hostomel", 608),
+            (["Mac16,1"], ["j604"], "j604", "MacBook Pro 14\" (M4)", 3024, 1964, 6, "bali", 608),
+            (["Mac16,9"], ["j575"], "j575", "Mac Studio (M4 Max)", 2560, 1440, 1, "kaikoura", 608),
+            (["Mac16,11"], ["j773s"], "j773", "Mac mini (M4 Pro)", 2560, 1440, 1, "kahului", 608),
+            (["Mac16,10"], ["j773"], "j773", "Mac mini (M4)", 2560, 1440, 1, "kahului", 608),
+            (["Mac16,12"], ["j613", "j713"], "j613", "MacBook Air 13\" (M4)", 2560, 1664, 4, "bali", 576),
+            (["Mac16,13"], ["j615", "j715"], "j615", "MacBook Air 15\" (M4)", 2880, 1864, 6, "bally", 608),
+            (["Mac16,2"], ["j623"], "j623", "iMac 24\" 2-Port (M4)", 4480, 2520, 6, "kyiv", 608),
+            (["Mac16,3"], ["j624"], "j624", "iMac 24\" 4-Port (M4)", 4480, 2520, 6, "kyiv", 608),
+        ]
+        if let hit = m4Profiles.first(where: { spec in
+            spec.models.contains(model) ||
+                spec.boardPrefixes.contains(where: { pfx in compatLower.contains(where: { $0.hasPrefix(pfx) }) })
+        }) {
+            return MacBoardProfile(
+                modelIdentifier: model.isEmpty ? (hit.models.first ?? "Mac16,5") : model,
+                boardId: hit.boardId,
+                marketingModel: hit.marketing,
+                screenWidth: hit.width,
+                screenHeight: hit.height,
+                speakerCount: hit.speakers,
+                tpmtFirmwareName: "tpmtfw-\(hit.boardId).bin",
+                defaultWlanBoardCodename: hit.codename,
+                ispSetfileName: "isp-setfile-\(hit.boardId).bin",
+                topFirmwareCarveoutMiB: hit.carveoutMiB
+            )
+        }
+
+        // Fallback profile for other Apple Silicon Macs
         let fallbackModel = model.isEmpty ? "Unknown" : model
         return MacBoardProfile(
             modelIdentifier: fallbackModel,

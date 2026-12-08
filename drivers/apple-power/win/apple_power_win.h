@@ -25,6 +25,7 @@
 #include "apple_sleep_core.h"
 #include "apple_atc_phy.h"
 #include "apple_ucm_pd.h"
+#include "apple_spmi_ace3.h"
 #include "apple_power_ioctl.h"
 #include "asiwin_vlink_ioctl.h"
 

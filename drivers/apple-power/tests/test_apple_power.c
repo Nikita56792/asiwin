@@ -15,6 +15,7 @@
 #include "apple_sleep_core.h"
 #include "apple_atc_phy.h"
 #include "apple_ucm_pd.h"
+#include "apple_spmi_ace3.h"
 #include "apple_power_ioctl.h"
 #include "../win/asiwin_vlink_ioctl.h"
 
@@ -425,6 +426,7 @@ typedef struct {
     uint32_t         rx_count;
     bool             inject_sensor_io_fail;
     bool             inject_notification_once;
+    uint32_t         fail_write_key;
     uint32_t         init_cmd_count;
     uint32_t         syslog_echo_count;
     uint32_t         ioreport_echo_count;
@@ -473,7 +475,9 @@ static void mock_smc_set_key(mock_smc_hw_t *hw,
     e->key = key;
     e->type_fourcc = type_fourcc;
     e->size = size;
-    memcpy(e->data, data, size);
+    if (size > 0u && data != NULL) {
+        memcpy(e->data, data, size);
+    }
     e->present = true;
 }
 
@@ -608,6 +612,10 @@ static int mock_smc_send(void *ctx, uint8_t ep, uint64_t msg)
         }
         if (e == NULL) {
             mock_smc_push_rx(hw, ep, 0x84ULL | ((uint64_t)id << 12));
+            return 0;
+        }
+        if (hw->fail_write_key != 0u && key == hw->fail_write_key) {
+            mock_smc_push_rx(hw, ep, 0x85ULL | ((uint64_t)id << 12));
             return 0;
         }
         assert(sz <= sizeof(e->data));
@@ -1525,14 +1533,25 @@ static void test_atc_phy_profiles_modes_hpd_and_caps(void)
     assert(m2p != NULL && m2p->port_count == 3u);
     assert(m2m != NULL && m2m->port_count == 3u);
     assert(m4 != NULL && m4->port_count == 2u);
-    assert(m4m != NULL && m4m->port_count == 3u);
+    assert(m4m != NULL && m4m->port_count == 4u);
     assert(m4m->ports[0].core_mmio_base == 0x383000000ULL);
     assert(m4m->ports[1].core_mmio_base == 0x38B000000ULL);
     assert(m4m->ports[2].core_mmio_base == 0x393000000ULL);
+    assert(m4m->ports[3].core_mmio_base == 0x39B000000ULL);
+    assert(m4m->ports[3].lpdptx_mmio_base == 0x39AA90000ULL);
+    assert(m4m->ports[3].port_index == 3u && m4m->ports[3].supports_dsc);
 
     assert(apple_atc_phy_is_known_mmio_base(0x383000000ULL));
     assert(apple_atc_phy_is_known_mmio_base(0x503000000ULL));
     assert(apple_atc_phy_is_known_mmio_base(0x382A90000ULL));
+    assert(apple_atc_phy_is_known_mmio_base(0x39B000000ULL)); /* T6041 atc-phy3 core */
+    assert(apple_atc_phy_is_known_mmio_base(0x39AA90000ULL)); /* T6041 atc-phy3 LPDPTX */
+    uint8_t resolved_p3 = 0xFFu;
+    bool resolved_core = false;
+    assert(apple_atc_phy_resolve_port_by_mmio_base(APPLE_SOC_T6041, 0x39B000000ULL, &resolved_p3, &resolved_core));
+    assert(resolved_p3 == 3u && resolved_core);
+    assert(apple_atc_phy_resolve_port_by_mmio_base(APPLE_SOC_T6041, 0x39AA90000ULL, &resolved_p3, &resolved_core));
+    assert(resolved_p3 == 3u && !resolved_core);
     assert(!apple_atc_phy_is_known_mmio_base(0x235010000ULL)); /* T8112 i2c0 MUST NOT match! */
     assert(!apple_atc_phy_is_known_mmio_base(0ULL));
 
@@ -4148,6 +4167,637 @@ static void test_dvfs_t8112_3492_and_el2_cppc_coexistence(void)
     printf("[PASS] test_dvfs_t8112_3492_and_el2_cppc_coexistence (T8112 P16=3408/P17=3492, passive init, downward-only thermal clamp)\n");
 }
 
+/* ==========================================================================
+ * 7. Mock Apple SPMI Controller (Gen1 & M4 Gen4) + ACE3 (usbc,sn201202x,spmi)
+ * ========================================================================== */
+
+#define MOCK_SPMI_MAX_SLAVES 16u
+#define MOCK_SPMI_RX_CAP     32u
+
+typedef struct {
+    bool     present;
+    uint8_t  raw_mem[128];              /* Direct SPMI register space (0x0000..0x007F) */
+    uint8_t  ace3_regs[128][64];        /* Logical HPM/ACE3 registers (0x00..0x7F) */
+    uint8_t  ace3_selected;             /* Active logical ACE3 register */
+    uint8_t  ace3_select_busy_polls;    /* Polls before bit7 trigger clears */
+    bool     ace3_stick_select_busy;    /* Inject stuck select trigger timeout */
+    bool     ace3_corrupt_select;       /* Inject corrupt select readback */
+    uint32_t ace3_write_count;
+} mock_spmi_slave_t;
+
+typedef struct {
+    apple_spmi_gen_t  gen;
+    uint64_t          aperture_size;
+    mock_spmi_slave_t slaves[MOCK_SPMI_MAX_SLAVES];
+
+    /* Pending multi-word TX command assembly */
+    bool              tx_in_progress;
+    uint8_t           tx_opc;
+    uint8_t           tx_sid;
+    uint16_t          tx_addr;
+    uint8_t           tx_buf[16];
+    size_t            tx_expected_bytes;
+    size_t            tx_received_bytes;
+
+    /* RX response FIFO */
+    uint32_t          rx_fifo[MOCK_SPMI_RX_CAP];
+    uint32_t          rx_head;
+    uint32_t          rx_tail;
+    uint32_t          rx_count;
+
+    /* Fault injection switches (fail-closed verification) */
+    bool              inject_dead_bus;
+    bool              inject_tx_busy;
+    bool              inject_rx_timeout;
+    bool              inject_nack;
+    bool              inject_bad_parity;
+    bool              inject_short_rsp;
+    bool              inject_wrong_rsp_hdr;
+    bool              inject_dead_rsp_word;
+
+    uint32_t          cmd_words_written;
+    uint32_t          delay_usec_total;
+} mock_spmi_hw_t;
+
+static void mock_spmi_rx_push(mock_spmi_hw_t *hw, uint32_t w)
+{
+    assert(hw->rx_count < MOCK_SPMI_RX_CAP);
+    hw->rx_fifo[hw->rx_tail] = w;
+    hw->rx_tail = (hw->rx_tail + 1u) % MOCK_SPMI_RX_CAP;
+    hw->rx_count++;
+}
+
+static uint32_t mock_spmi_rx_pop(mock_spmi_hw_t *hw)
+{
+    if (hw->rx_count == 0u) {
+        return 0u;
+    }
+    uint32_t w = hw->rx_fifo[hw->rx_head];
+    hw->rx_head = (hw->rx_head + 1u) % MOCK_SPMI_RX_CAP;
+    hw->rx_count--;
+    return w;
+}
+
+static uint64_t mock_spmi_region_size(void *ctx)
+{
+    mock_spmi_hw_t *hw = (mock_spmi_hw_t *)ctx;
+    return hw->aperture_size;
+}
+
+static void mock_spmi_udelay(void *ctx, uint32_t usec)
+{
+    mock_spmi_hw_t *hw = (mock_spmi_hw_t *)ctx;
+    hw->delay_usec_total += usec;
+}
+
+static void mock_spmi_complete_tx(mock_spmi_hw_t *hw)
+{
+    uint8_t opc = hw->tx_opc;
+    uint8_t sid = hw->tx_sid;
+    uint16_t addr = hw->tx_addr;
+    hw->tx_in_progress = false;
+
+    if (hw->inject_rx_timeout) {
+        return;
+    }
+    if (hw->inject_dead_rsp_word) {
+        mock_spmi_rx_push(hw, 0xFFFFFFFFu);
+        return;
+    }
+
+    uint32_t hdr_opc = hw->inject_wrong_rsp_hdr ? (uint32_t)(opc ^ 0x01u) : (uint32_t)opc;
+    uint32_t hdr = hdr_opc | ((uint32_t)sid << APPLE_SPMI_RSP_SID_SHIFT);
+    mock_spmi_slave_t *sl = (sid < MOCK_SPMI_MAX_SLAVES && hw->slaves[sid].present)
+                                ? &hw->slaves[sid]
+                                : NULL;
+
+    /* Determine whether command is read or write */
+    bool is_ext_readl  = ((opc & 0xF8u) == APPLE_SPMI_OPC_EXT_READL);
+    bool is_ext_writel = ((opc & 0xF8u) == APPLE_SPMI_OPC_EXT_WRITEL);
+    bool is_ext_read   = ((opc & 0xF0u) == APPLE_SPMI_OPC_EXT_READ);
+    bool is_ext_write  = ((opc & 0xF0u) == APPLE_SPMI_OPC_EXT_WRITE);
+
+    if (is_ext_readl || is_ext_read) {
+        size_t rlen = is_ext_readl ? (size_t)((opc & 0x07u) + 1u) : (size_t)((opc & 0x0Fu) + 1u);
+        uint32_t parity = (rlen >= 16u) ? 0xFFFFu : ((1u << (uint32_t)rlen) - 1u);
+        if (sl == NULL || hw->inject_bad_parity) {
+            parity &= ~1u; /* Clear parity bit 0 -> fail-closed PARITY error */
+        }
+        hdr |= (parity << APPLE_SPMI_RSP_PARITY_SHIFT);
+        mock_spmi_rx_push(hw, hdr);
+
+        uint8_t rbuf[16];
+        memset(rbuf, 0, sizeof(rbuf));
+        if (sl != NULL) {
+            for (size_t i = 0u; i < rlen; i++) {
+                uint16_t a = (uint16_t)(addr + (uint16_t)i);
+                if (a == APPLE_ACE3_SPMI_REG_SELECT) {
+                    if (sl->ace3_corrupt_select) {
+                        rbuf[i] = 0x5Au;
+                    } else if (sl->ace3_stick_select_busy) {
+                        rbuf[i] = (uint8_t)(sl->ace3_selected | APPLE_ACE3_SELECT_TRIGGER);
+                    } else if (sl->ace3_select_busy_polls > 0u) {
+                        sl->ace3_select_busy_polls--;
+                        rbuf[i] = (uint8_t)(sl->ace3_selected | APPLE_ACE3_SELECT_TRIGGER);
+                    } else {
+                        rbuf[i] = sl->ace3_selected;
+                    }
+                } else if (a >= APPLE_ACE3_SPMI_REG_DATA &&
+                           a < (APPLE_ACE3_SPMI_REG_DATA + APPLE_ACE3_MAX_REG_LEN)) {
+                    uint8_t reg_idx = sl->ace3_selected & 0x7Fu;
+                    size_t off = (size_t)(a - APPLE_ACE3_SPMI_REG_DATA);
+                    rbuf[i] = sl->ace3_regs[reg_idx][off];
+                } else if (a < sizeof(sl->raw_mem)) {
+                    rbuf[i] = sl->raw_mem[a];
+                }
+            }
+        }
+
+        size_t push_bytes = hw->inject_short_rsp ? 0u : rlen;
+        for (size_t i = 0u; i < push_bytes;) {
+            uint32_t word = 0u;
+            for (uint32_t b = 0u; b < 4u && i < push_bytes; b++, i++) {
+                word |= ((uint32_t)rbuf[i]) << (b * 8u);
+            }
+            mock_spmi_rx_push(hw, word);
+        }
+        return;
+    }
+
+    /* Write or slave management command */
+    if (sl != NULL && !hw->inject_nack) {
+        hdr |= APPLE_SPMI_RSP_ACK;
+        if (is_ext_writel || is_ext_write) {
+            for (size_t i = 0u; i < hw->tx_expected_bytes; i++) {
+                uint16_t a = (uint16_t)(addr + (uint16_t)i);
+                uint8_t byte_val = hw->tx_buf[i];
+                if (a == APPLE_ACE3_SPMI_REG_SELECT && (byte_val & APPLE_ACE3_SELECT_TRIGGER) != 0u) {
+                    sl->ace3_selected = (uint8_t)(byte_val & 0x7Fu);
+                    sl->ace3_select_busy_polls = 2u; /* Clear trigger after 2 polls */
+                } else if (a >= APPLE_ACE3_SPMI_REG_DATA &&
+                           a < (APPLE_ACE3_SPMI_REG_DATA + APPLE_ACE3_MAX_REG_LEN)) {
+                    uint8_t reg_idx = sl->ace3_selected & 0x7Fu;
+                    size_t off = (size_t)(a - APPLE_ACE3_SPMI_REG_DATA);
+                    if (reg_idx == APPLE_PD_REG_INT_CLEAR1) {
+                        /* Clear matching bits in INT_EVENT1 */
+                        sl->ace3_regs[APPLE_PD_REG_INT_EVENT1][off] &= (uint8_t)~byte_val;
+                    }
+                    sl->ace3_regs[reg_idx][off] = byte_val;
+                    sl->ace3_write_count++;
+                } else if (a < sizeof(sl->raw_mem)) {
+                    sl->raw_mem[a] = byte_val;
+                }
+            }
+        } else if ((opc & 0x80u) == APPLE_SPMI_OPC_REG0_WRITE) {
+            uint8_t val7 = (uint8_t)(opc & 0x7Fu);
+            sl->raw_mem[0] = val7;
+            sl->ace3_selected = val7;
+            sl->ace3_select_busy_polls = 2u; /* Clear trigger after 2 polls */
+        }
+    }
+    mock_spmi_rx_push(hw, hdr);
+}
+
+static uint32_t mock_spmi_read32(void *ctx, uint32_t offset)
+{
+    mock_spmi_hw_t *hw = (mock_spmi_hw_t *)ctx;
+    if (hw->inject_dead_bus) {
+        return 0xFFFFFFFFu;
+    }
+
+    uint32_t st_off  = (hw->gen == APPLE_SPMI_GEN4) ? APPLE_SPMI_GEN4_STATUS_REG : APPLE_SPMI_GEN1_STATUS_REG;
+    uint32_t rsp_off = (hw->gen == APPLE_SPMI_GEN4) ? APPLE_SPMI_GEN4_RSP_REG    : APPLE_SPMI_GEN1_RSP_REG;
+    uint32_t rx_emp  = (hw->gen == APPLE_SPMI_GEN4) ? APPLE_SPMI_GEN4_STAT_RX_EMPTY : APPLE_SPMI_GEN1_STAT_RX_EMPTY;
+    uint32_t tx_emp  = (hw->gen == APPLE_SPMI_GEN4) ? APPLE_SPMI_GEN4_STAT_TX_EMPTY : APPLE_SPMI_GEN1_STAT_TX_EMPTY;
+
+    if (offset == st_off) {
+        uint32_t st = 0u;
+        if (!hw->inject_tx_busy) {
+            st |= tx_emp;
+        }
+        if (hw->rx_count == 0u) {
+            st |= rx_emp;
+        } else {
+            st |= ((hw->rx_count & 0xFFu) << 16);
+        }
+        return st;
+    }
+    if (offset == rsp_off) {
+        return mock_spmi_rx_pop(hw);
+    }
+    return 0u;
+}
+
+static void mock_spmi_write32(void *ctx, uint32_t offset, uint32_t val)
+{
+    mock_spmi_hw_t *hw = (mock_spmi_hw_t *)ctx;
+    uint32_t cmd_off = (hw->gen == APPLE_SPMI_GEN4) ? APPLE_SPMI_GEN4_CMD_REG : APPLE_SPMI_GEN1_CMD_REG;
+    assert(offset == cmd_off);
+    hw->cmd_words_written++;
+
+    if (!hw->tx_in_progress) {
+        hw->tx_opc  = (uint8_t)(val & APPLE_SPMI_CMD_OPCODE_MASK);
+        hw->tx_sid  = (uint8_t)((val & APPLE_SPMI_CMD_SID_MASK) >> APPLE_SPMI_CMD_SID_SHIFT);
+        hw->tx_addr = (uint16_t)((val & APPLE_SPMI_CMD_ADDR_MASK) >> APPLE_SPMI_CMD_ADDR_SHIFT);
+        hw->tx_received_bytes = 0u;
+        memset(hw->tx_buf, 0, sizeof(hw->tx_buf));
+
+        if ((hw->tx_opc & 0xF8u) == APPLE_SPMI_OPC_EXT_WRITEL) {
+            hw->tx_expected_bytes = (size_t)((hw->tx_opc & 0x07u) + 1u);
+            hw->tx_in_progress = true;
+        } else if ((hw->tx_opc & 0xF0u) == APPLE_SPMI_OPC_EXT_WRITE) {
+            hw->tx_expected_bytes = (size_t)((hw->tx_opc & 0x0Fu) + 1u);
+            hw->tx_in_progress = true;
+        } else {
+            hw->tx_expected_bytes = 0u;
+            mock_spmi_complete_tx(hw);
+        }
+        return;
+    }
+
+    for (uint32_t b = 0u; b < 4u && hw->tx_received_bytes < hw->tx_expected_bytes; b++) {
+        hw->tx_buf[hw->tx_received_bytes++] = (uint8_t)((val >> (b * 8u)) & 0xFFu);
+    }
+    if (hw->tx_received_bytes >= hw->tx_expected_bytes) {
+        mock_spmi_complete_tx(hw);
+    }
+}
+
+static void mock_ace3_set_reg_u32(mock_spmi_slave_t *sl, uint8_t reg, uint32_t val)
+{
+    sl->ace3_regs[reg][0] = (uint8_t)(val & 0xFFu);
+    sl->ace3_regs[reg][1] = (uint8_t)((val >> 8) & 0xFFu);
+    sl->ace3_regs[reg][2] = (uint8_t)((val >> 16) & 0xFFu);
+    sl->ace3_regs[reg][3] = (uint8_t)((val >> 24) & 0xFFu);
+}
+
+static void mock_ace3_set_reg_u64(mock_spmi_slave_t *sl, uint8_t reg, uint64_t val)
+{
+    for (uint32_t i = 0u; i < 8u; i++) {
+        sl->ace3_regs[reg][i] = (uint8_t)((val >> (i * 8u)) & 0xFFu);
+    }
+}
+
+static void test_spmi_ace3_usbc_pd_and_fail_closed(void)
+{
+    /* 1. Verify upstream spmi-apple-controller.c command packing, M4 Gen3 bases & HPM table */
+    assert(apple_spmi_pack_cmd(APPLE_SPMI_OPC_EXT_READL,  0x0Cu, 0x0020u, 4u)  == 0x00208C3Bu);
+    assert(apple_spmi_pack_cmd(APPLE_SPMI_OPC_EXT_WRITEL, 0x0Au, 0x0020u, 8u)  == 0x00208A37u);
+    assert(apple_spmi_pack_cmd(APPLE_SPMI_OPC_EXT_READ,   0x08u, 0x0000u, 1u)  == 0x00008820u);
+    assert(apple_spmi_pack_cmd(APPLE_SPMI_OPC_EXT_WRITE,  0x0Cu, 0x0020u, 16u) == 0x00208C0Fu);
+
+    apple_spmi_gen_t detected_gen = APPLE_SPMI_GEN1;
+    assert(apple_spmi_is_known_mmio_base(APPLE_SPMI_T6041_NUB_A0_BASE, &detected_gen) &&
+           detected_gen == APPLE_SPMI_GEN3);
+    assert(apple_spmi_is_known_mmio_base(APPLE_SPMI_T6041_NUB_A1_BASE, &detected_gen) &&
+           detected_gen == APPLE_SPMI_GEN3);
+    assert(apple_spmi_is_known_mmio_base(APPLE_SPMI_T8132_NUB_A0_BASE, &detected_gen) &&
+           detected_gen == APPLE_SPMI_GEN3);
+    assert(apple_spmi_is_known_mmio_base(APPLE_SPMI_T8132_NUB_A1_BASE, &detected_gen) &&
+           detected_gen == APPLE_SPMI_GEN3);
+    assert(!apple_spmi_is_known_mmio_base(0x235010000ULL, &detected_gen)); /* T8112 i2c0 */
+    assert(!apple_spmi_is_known_mmio_base(0ULL, NULL));
+
+    size_t hpm_cnt = 0u;
+    const apple_ace3_hpm_desc_t *hpms = apple_ace3_get_t604x_hpm_table(&hpm_cnt);
+    assert(hpms != NULL && hpm_cnt == 4u);
+    assert(hpms[0].bus_index == 0u && hpms[0].spmi_sid == 0x0Cu && hpms[0].rid == 0u && !hpms[0].is_magsafe);
+    assert(hpms[1].bus_index == 0u && hpms[1].spmi_sid == 0x0Au && hpms[1].rid == 1u && !hpms[1].is_magsafe);
+    assert(hpms[2].bus_index == 0u && hpms[2].spmi_sid == 0x08u && hpms[2].rid == 5u && hpms[2].is_magsafe);
+    assert(hpms[3].bus_index == 1u && hpms[3].spmi_sid == 0x0Cu && hpms[3].rid == 2u && !hpms[3].is_magsafe);
+
+    assert(apple_ucm_select_transport(APPLE_SOC_T6041, true,  true,  true)  == APPLE_UCM_TRANSPORT_SPMI_ACE3);
+    assert(apple_ucm_select_transport(APPLE_SOC_T8112, false, true,  true)  == APPLE_UCM_TRANSPORT_SPB_I2C);
+    assert(apple_ucm_select_transport(APPLE_SOC_T8112, false, false, true)  == APPLE_UCM_TRANSPORT_PASEMI_I2C);
+    assert(apple_ucm_select_transport(APPLE_SOC_T8112, false, false, false) == APPLE_UCM_TRANSPORT_NONE);
+
+    /* 2. Test Gen1, live M4 Gen3 (0x000/0x004/0x008, BIT(24)), and optional Gen4 (0x200/0x210/0x220) */
+    static const apple_spmi_gen_t k_gens[3] = { APPLE_SPMI_GEN1, APPLE_SPMI_GEN3, APPLE_SPMI_GEN4 };
+    for (size_t g = 0u; g < 3u; g++) {
+        mock_spmi_hw_t hw;
+        memset(&hw, 0, sizeof(hw));
+        hw.gen = k_gens[g];
+        hw.aperture_size = APPLE_SPMI_MMIO_DEFAULT_SIZE;
+        hw.slaves[APPLE_ACE3_SID_HPM0].present = true;
+
+        apple_spmi_mmio_ops_t mmio_ops = {
+            .read32      = mock_spmi_read32,
+            .write32     = mock_spmi_write32,
+            .udelay      = mock_spmi_udelay,
+            .region_size = mock_spmi_region_size,
+            .ctx         = &hw
+        };
+
+        apple_spmi_ctrl_t ctrl;
+        assert(apple_spmi_init(&ctrl, k_gens[g], &mmio_ops) == APPLE_SPMI_OK);
+        assert(ctrl.initialized);
+
+        /* Extended Write Long (0x30) + Extended Read Long (0x38) 8-byte round-trip */
+        const uint8_t tx8[8] = { 0x11u, 0x22u, 0x33u, 0x44u, 0x55u, 0x66u, 0x77u, 0x88u };
+        uint8_t rx8[8] = { 0u };
+        assert(apple_spmi_ext_write_long(&ctrl, APPLE_ACE3_SID_HPM0, 0x0060u, tx8, 8u) == APPLE_SPMI_OK);
+        assert(apple_spmi_ext_read_long(&ctrl, APPLE_ACE3_SID_HPM0, 0x0060u, rx8, 8u) == APPLE_SPMI_OK);
+        assert(memcmp(tx8, rx8, 8u) == 0);
+
+        /* Extended Write (0x00) + Extended Read (0x20) 16-byte round-trip */
+        const uint8_t tx16[16] = { 0u,1u,2u,3u,4u,5u,6u,7u,8u,9u,10u,11u,12u,13u,14u,15u };
+        uint8_t rx16[16] = { 0u };
+        assert(apple_spmi_ext_write(&ctrl, APPLE_ACE3_SID_HPM0, 0x70u, tx16, 16u) == APPLE_SPMI_OK);
+        assert(apple_spmi_ext_read(&ctrl, APPLE_ACE3_SID_HPM0, 0x70u, rx16, 16u) == APPLE_SPMI_OK);
+        assert(memcmp(tx16, rx16, 16u) == 0);
+
+        /* Reg0 Write (0x80) and Wakeup management command */
+        assert(apple_spmi_reg0_write(&ctrl, APPLE_ACE3_SID_HPM0, 0x3Au) == APPLE_SPMI_OK);
+        assert(hw.slaves[APPLE_ACE3_SID_HPM0].raw_mem[0] == 0x3Au);
+        assert(apple_spmi_send_cmd(&ctrl, APPLE_ACE3_SID_HPM0, APPLE_SPMI_OPC_WAKEUP) == APPLE_SPMI_OK);
+        assert(ctrl.tx_count == 6u && ctrl.rx_count == 6u && ctrl.error_count == 0u);
+    }
+
+    /* 3. Full M4 Max (T6041) ACE3 USB-C PD + 4th ATC-PHY Port Integration over live Gen3 SPMI */
+    mock_spmi_hw_t m4_spmi;
+    memset(&m4_spmi, 0, sizeof(m4_spmi));
+    m4_spmi.gen = APPLE_SPMI_GEN3;
+    m4_spmi.aperture_size = APPLE_SPMI_MMIO_DEFAULT_SIZE;
+
+    /* hpm0@0xC: DBMa debug tether (MUST stay read-only, zero ACE3 writes on IRQ!) */
+    mock_spmi_slave_t *hpm0 = &m4_spmi.slaves[APPLE_ACE3_SID_HPM0];
+    hpm0->present = true;
+    memcpy(hpm0->ace3_regs[APPLE_PD_REG_MODE], "DBMa", 4u);
+    mock_ace3_set_reg_u64(hpm0, APPLE_PD_REG_INT_EVENT1, APPLE_PD_INT_PLUG_EVENT);
+    mock_ace3_set_reg_u32(hpm0, APPLE_PD_REG_STATUS, APPLE_PD_STATUS_PLUG_PRESENT);
+    mock_ace3_set_reg_u32(hpm0, APPLE_PD_REG_DATA_STATUS, APPLE_PD_DATA_CONNECTION | APPLE_PD_DATA_USB2);
+
+    /* hpm5@0x8 (Port 3 / atc-phy3): APP mode with 140W EPR (28V/5A) + DP Alt-Mode 4K/6K */
+    mock_spmi_slave_t *hpm5 = &m4_spmi.slaves[APPLE_ACE3_SID_HPM5];
+    hpm5->present = true;
+    memcpy(hpm5->ace3_regs[APPLE_PD_REG_MODE], "APP ", 4u);
+    mock_ace3_set_reg_u64(hpm5, APPLE_PD_REG_INT_EVENT1,
+                          APPLE_PD_INT_PLUG_EVENT |
+                          APPLE_PD_INT_NEW_CONTRACT_CONSUMER |
+                          APPLE_PD_INT_DATA_STATUS_UPDATE);
+    mock_ace3_set_reg_u32(hpm5, APPLE_PD_REG_STATUS,
+                          APPLE_PD_STATUS_PLUG_PRESENT |
+                          APPLE_PD_STATUS_PLUG_UPSIDE_DOWN |
+                          APPLE_PD_STATUS_DATA_ROLE_DFP);
+    hpm5->ace3_regs[APPLE_PD_REG_POWER_STATUS][0] = (uint8_t)APPLE_PD_PWR_CONNECTION;
+    mock_ace3_set_reg_u32(hpm5, APPLE_PD_REG_DATA_STATUS,
+                          (uint32_t)(APPLE_PD_DATA_CONNECTION |
+                                     APPLE_PD_DATA_USB3 |
+                                     APPLE_PD_DATA_DP_CONNECTION |
+                                     ((uint64_t)APPLE_PD_DP_PIN_D_2LANE << APPLE_PD_DATA_DP_PIN_SHIFT) |
+                                     APPLE_PD_DATA_DP_HPD_IRQ));
+    mock_ace3_set_reg_u32(hpm5, APPLE_ACE3_REG_DP_STATUS, 0x0000018Au);
+    /* Active PDO: 28000 mV (560 * 50mV), 5000 mA (500 * 10mA) -> 140W EPR! */
+    mock_ace3_set_reg_u32(hpm5, APPLE_PD_REG_ACTIVE_CONTRACT_PDO, (560u << 10) | 500u);
+    mock_ace3_set_reg_u32(hpm5, APPLE_PD_REG_ACTIVE_CONTRACT_RDO, (1u << 28) | (500u << 10) | 500u);
+
+    apple_spmi_mmio_ops_t m4_mmio = {
+        .read32      = mock_spmi_read32,
+        .write32     = mock_spmi_write32,
+        .udelay      = mock_spmi_udelay,
+        .region_size = mock_spmi_region_size,
+        .ctx         = &m4_spmi
+    };
+    apple_spmi_ctrl_t spmi_a0;
+    assert(apple_spmi_init(&spmi_a0, APPLE_SPMI_GEN3, &m4_mmio) == APPLE_SPMI_OK);
+    assert(spmi_a0.status_off == 0x000u && spmi_a0.cmd_off == 0x004u && spmi_a0.rsp_off == 0x008u);
+
+    /* Direct ACE3 snapshot polling (INT_EVENT1, STATUS, POWER_STATUS, DATA_STATUS, DP_STATUS) */
+    apple_ace3_snapshot_t snap;
+    assert(apple_ace3_poll_snapshot(&spmi_a0, APPLE_ACE3_SID_HPM5, &snap) == APPLE_SPMI_OK);
+    assert(snap.sid == APPLE_ACE3_SID_HPM5);
+    assert((snap.int_event1 & APPLE_PD_INT_NEW_CONTRACT_CONSUMER) != 0ULL);
+    assert((snap.status & APPLE_PD_STATUS_PLUG_PRESENT) != 0ULL);
+    assert((snap.power_status & APPLE_PD_PWR_CONNECTION) != 0u);
+    assert((snap.data_status & APPLE_PD_DATA_DP_CONNECTION) != 0ULL);
+    assert(snap.dp_status_valid && snap.dp_status == 0x0000018Au);
+
+    /* Build drop-in apple_pd_i2c_ops_t over SPMI ACE3 and drive full UCM-PD + ATC-PHY3 stack */
+    apple_pd_i2c_ops_t ace3_pd_ops;
+    assert(apple_ace3_build_pd_ops(&spmi_a0, &ace3_pd_ops) == APPLE_SPMI_OK);
+
+    /* Port 0 (DBMa): zero writes on init & handle_irq */
+    apple_ucm_pd_port_t ucm_p0;
+    assert(apple_ucm_pd_init(&ucm_p0, 0u, APPLE_ACE3_SID_HPM0, &ace3_pd_ops) == APPLE_PD_OK);
+    assert(ucm_p0.mode_fourcc == APPLE_PD_MODE_DBMA);
+    assert(hpm0->ace3_write_count == 0u);
+    assert(apple_ucm_pd_handle_irq(&ucm_p0) == APPLE_PD_OK);
+    assert(hpm0->ace3_write_count == 0u);
+
+    /* Port 3 (hpm5@8 -> T6041 atc-phy3 @ 0x39B000000): 140W EPR + DP Pin D + CC2 flipped */
+    mock_atc_hw_t atc3_hw;
+    memset(&atc3_hw, 0, sizeof(atc3_hw));
+    atc3_hw.aperture_size = APPLE_ATC_MMIO_DEFAULT_SIZE;
+    apple_atc_mmio_ops_t atc3_ops = {
+        .read32      = mock_atc_read32,
+        .write32     = mock_atc_write32,
+        .udelay      = mock_atc_udelay,
+        .region_size = mock_atc_region_size,
+        .ctx         = &atc3_hw
+    };
+    apple_atc_phy_t phy3;
+    assert(apple_atc_phy_init(&phy3, APPLE_SOC_T6041, 3u, &atc3_ops) == APPLE_ATC_OK);
+    assert(phy3.port_desc.core_mmio_base == APPLE_ATC_T6041_PHY3_BASE);
+    assert(phy3.port_desc.lpdptx_mmio_base == APPLE_ATC_T6041_LPDPTX3_BASE);
+
+    apple_ucm_pd_port_t ucm_p3;
+    assert(apple_ucm_pd_init(&ucm_p3, 3u, APPLE_ACE3_SID_HPM5, &ace3_pd_ops) == APPLE_PD_OK);
+    assert(apple_ucm_pd_attach_atc_phy(&ucm_p3, &phy3) == APPLE_PD_OK);
+    assert(apple_ucm_pd_handle_irq(&ucm_p3) == APPLE_PD_OK);
+    assert(ucm_p3.connected && ucm_p3.cc_orientation == APPLE_CC_CC2_FLIPPED);
+    assert(ucm_p3.contract.valid && ucm_p3.contract.is_epr);
+    assert(ucm_p3.contract.voltage_mv == 28000u && ucm_p3.contract.current_ma == 5000u &&
+           ucm_p3.contract.power_mw == 140000u);
+    assert(phy3.powered_on && phy3.mode == APPLE_ATC_MODE_USB3_AND_DP_2LANE &&
+           phy3.orientation == APPLE_ATC_ORIENT_FLIPPED &&
+           phy3.pin_assignment == APPLE_DP_PIN_D);
+
+    /* 4. Fail-closed bus error / NACK / parity / timeout / short-rsp / dead-bus tests */
+    uint8_t sentinel[8] = { 0xA5u, 0xA5u, 0xA5u, 0xA5u, 0xA5u, 0xA5u, 0xA5u, 0xA5u };
+    uint8_t probe_buf[8];
+    const uint8_t wr1[1] = { 0x42u };
+
+    /* 4a. NACK on write (absent SID 0x0E and explicit NACK on present SID) */
+    assert(apple_spmi_ext_write_long(&spmi_a0, 0x0Eu, 0x0060u, wr1, 1u) == APPLE_SPMI_ERR_NACK);
+    m4_spmi.inject_nack = true;
+    assert(apple_spmi_ext_write_long(&spmi_a0, APPLE_ACE3_SID_HPM5, 0x0060u, wr1, 1u) == APPLE_SPMI_ERR_NACK);
+    m4_spmi.inject_nack = false;
+
+    /* 4b. Read parity error -> APPLE_SPMI_ERR_PARITY and rx_buf untouched! */
+    memcpy(probe_buf, sentinel, sizeof(probe_buf));
+    m4_spmi.inject_bad_parity = true;
+    assert(apple_spmi_ext_read_long(&spmi_a0, APPLE_ACE3_SID_HPM5, 0x0060u, probe_buf, 4u) == APPLE_SPMI_ERR_PARITY);
+    assert(memcmp(probe_buf, sentinel, sizeof(probe_buf)) == 0);
+    m4_spmi.inject_bad_parity = false;
+
+    /* 4c. Short response -> APPLE_SPMI_ERR_SHORT_RSP and rx_buf untouched! */
+    memcpy(probe_buf, sentinel, sizeof(probe_buf));
+    m4_spmi.inject_short_rsp = true;
+    assert(apple_spmi_ext_read_long(&spmi_a0, APPLE_ACE3_SID_HPM5, 0x0060u, probe_buf, 4u) == APPLE_SPMI_ERR_SHORT_RSP);
+    assert(memcmp(probe_buf, sentinel, sizeof(probe_buf)) == 0);
+    m4_spmi.inject_short_rsp = false;
+
+    /* 4d. RX timeout -> APPLE_SPMI_ERR_TIMEOUT */
+    m4_spmi.inject_rx_timeout = true;
+    assert(apple_spmi_ext_read_long(&spmi_a0, APPLE_ACE3_SID_HPM5, 0x0060u, probe_buf, 1u) == APPLE_SPMI_ERR_TIMEOUT);
+    m4_spmi.inject_rx_timeout = false;
+
+    /* 4e. TX FIFO stuck busy -> APPLE_SPMI_ERR_TX_BUSY */
+    m4_spmi.inject_tx_busy = true;
+    assert(apple_spmi_ext_write_long(&spmi_a0, APPLE_ACE3_SID_HPM5, 0x0060u, wr1, 1u) == APPLE_SPMI_ERR_TX_BUSY);
+    m4_spmi.inject_tx_busy = false;
+
+    /* 4f. Protocol mismatch (wrong echoed opcode) -> APPLE_SPMI_ERR_PROTO */
+    m4_spmi.inject_wrong_rsp_hdr = true;
+    assert(apple_spmi_ext_write_long(&spmi_a0, APPLE_ACE3_SID_HPM5, 0x0060u, wr1, 1u) == APPLE_SPMI_ERR_PROTO);
+    m4_spmi.inject_wrong_rsp_hdr = false;
+
+    /* 4g. Dead bus 0xFFFFFFFF -> APPLE_SPMI_ERR_BUS_FAULT on both init & xfer */
+    m4_spmi.inject_dead_rsp_word = true;
+    assert(apple_spmi_ext_write_long(&spmi_a0, APPLE_ACE3_SID_HPM5, 0x0060u, wr1, 1u) == APPLE_SPMI_ERR_BUS_FAULT);
+    m4_spmi.inject_dead_rsp_word = false;
+
+    m4_spmi.inject_dead_bus = true;
+    apple_spmi_ctrl_t dead_ctrl;
+    assert(apple_spmi_init(&dead_ctrl, APPLE_SPMI_GEN3, &m4_mmio) == APPLE_SPMI_ERR_BUS_FAULT);
+    assert(!dead_ctrl.initialized);
+    assert(apple_spmi_ext_write_long(&spmi_a0, APPLE_ACE3_SID_HPM5, 0x0060u, wr1, 1u) == APPLE_SPMI_ERR_BUS_FAULT);
+    m4_spmi.inject_dead_bus = false;
+
+    /* 4h. ACE3 select trigger timeout & corrupt select readback */
+    hpm5->ace3_stick_select_busy = true;
+    assert(apple_ace3_read_reg(&spmi_a0, APPLE_ACE3_SID_HPM5, APPLE_PD_REG_STATUS, probe_buf, 4u) == APPLE_SPMI_ERR_TIMEOUT);
+    hpm5->ace3_stick_select_busy = false;
+    hpm5->ace3_corrupt_select = true;
+    assert(apple_ace3_read_reg(&spmi_a0, APPLE_ACE3_SID_HPM5, APPLE_PD_REG_STATUS, probe_buf, 4u) == APPLE_SPMI_ERR_PROTO);
+    hpm5->ace3_corrupt_select = false;
+
+    /* 4i. Invalid args & undersized MMIO aperture */
+    assert(apple_spmi_ext_read_long(&spmi_a0, 16u, 0x0000u, probe_buf, 1u) == APPLE_SPMI_ERR_INVALID_ARG);
+    assert(apple_spmi_ext_read_long(&spmi_a0, APPLE_ACE3_SID_HPM5, 0x0000u, probe_buf, 0u) == APPLE_SPMI_ERR_INVALID_ARG);
+    assert(apple_spmi_ext_read_long(&spmi_a0, APPLE_ACE3_SID_HPM5, 0x0000u, probe_buf, 9u) == APPLE_SPMI_ERR_INVALID_ARG);
+    m4_spmi.aperture_size = 0x100u; /* Too small for Gen4 0x224 */
+    assert(apple_spmi_init(&dead_ctrl, APPLE_SPMI_GEN4, &m4_mmio) == APPLE_SPMI_ERR_INVALID_ARG);
+
+    printf("[PASS] test_spmi_ace3_usbc_pd_and_fail_closed (Gen1/Gen3/Gen4 SPMI 0x38/0x30 + pack_cmd, ACE3 140W EPR + ATC-PHY3, fail-closed NACK/parity/timeout/bus-fault)\n");
+}
+
+static void test_m4_smc_profiles_irq_filter_and_fw27_charge_limit(void)
+{
+    /* 1. Explicit T8112, T8132 (M4), T6040 (M4 Pro), T6041 (M4 Max) SMC Profiles */
+    const apple_smc_soc_profile_t *p_m2  = apple_smc_get_soc_profile(0x8112u);
+    const apple_smc_soc_profile_t *p_m4  = apple_smc_get_soc_profile(0x8132u);
+    const apple_smc_soc_profile_t *p_m4p = apple_smc_get_soc_profile(0x6040u);
+    const apple_smc_soc_profile_t *p_m4m = apple_smc_get_soc_profile(0x6041u);
+    assert(p_m2 != NULL && p_m2->asc_base == APPLE_SMC_T8112_BASE && p_m2->irq_recv_not_empty == 501u);
+    assert(p_m4 != NULL && p_m4->asc_base == APPLE_SMC_T8132_BASE &&
+           p_m4->sram_base == APPLE_SMC_T8132_SRAM_BASE &&
+           p_m4->irq_el2_remapped_spi == APPLE_SMC_EL2_REMAPPED_SPI);
+    assert(p_m4p != NULL && p_m4p->asc_base == APPLE_SMC_T6040_BASE &&
+           p_m4p->sram_base == APPLE_SMC_T6040_SRAM_BASE &&
+           p_m4p->irq_recv_not_empty == 999u &&
+           p_m4p->irq_el2_remapped_spi == 725u);
+    assert(p_m4m != NULL && p_m4m->asc_base == APPLE_SMC_T6041_BASE &&
+           p_m4m->irq_recv_not_empty == 999u && p_m4m->irq_el2_remapped_spi == 725u);
+    assert(apple_smc_get_soc_profile(0x9999u) == NULL);
+
+    /* PA lookup for T8132 & T6040/T6041 ASC and Mailbox BARs */
+    assert(apple_smc_lookup_profile_by_pa(APPLE_SMC_T8132_BASE) == p_m4);
+    assert(apple_smc_lookup_profile_by_pa(APPLE_SMC_T8132_MAILBOX_BASE) == p_m4);
+    assert(apple_smc_lookup_profile_by_pa(APPLE_SMC_T6040_BASE) != NULL);
+    assert(apple_smc_lookup_profile_by_pa(APPLE_SMC_T6040_MAILBOX_BASE) != NULL);
+    assert(apple_smc_lookup_profile_by_pa(0ULL) == NULL);
+
+    /* 2. IRQ filter: T8132 / T6040 / T6041 accept native 999 + EL2 remapped SPI 725, reject storm lines */
+    assert(apple_smc_is_valid_rx_irq(APPLE_SMC_T8132_BASE, 725u));
+    assert(!apple_smc_is_valid_rx_irq(APPLE_SMC_T8132_BASE, 501u));
+    assert(!apple_smc_is_valid_rx_irq(APPLE_SMC_T8132_BASE, 996u));
+    assert(!apple_smc_is_valid_rx_irq(APPLE_SMC_T8132_BASE, 1020u)); /* Out-of-range GICv3 SPI */
+
+    assert(apple_smc_is_valid_rx_irq(APPLE_SMC_T6040_BASE, 999u));
+    assert(apple_smc_is_valid_rx_irq(APPLE_SMC_T6040_BASE, 725u));
+    assert(!apple_smc_is_valid_rx_irq(APPLE_SMC_T6040_BASE, 996u));
+    assert(!apple_smc_is_valid_rx_irq(APPLE_SMC_T6040_BASE, 997u));
+    assert(!apple_smc_is_valid_rx_irq(APPLE_SMC_T6040_BASE, 998u));
+
+    assert(apple_smc_is_valid_rx_irq_for_soc(0x8132u, 0ULL, 725u));
+    assert(!apple_smc_is_valid_rx_irq_for_soc(0x8132u, 0ULL, 999u));
+    assert(apple_smc_is_valid_rx_irq_for_soc(0x6040u, 0ULL, 999u));
+    assert(apple_smc_is_valid_rx_irq_for_soc(0x6040u, 0ULL, 725u));
+    assert(!apple_smc_is_valid_rx_irq_for_soc(0x6040u, 0ULL, 996u));
+    assert(apple_smc_is_valid_rx_irq_for_soc(0x6041u, 0ULL, 725u));
+    assert(!apple_smc_is_valid_rx_irq_for_soc(0x8112u, 0ULL, 725u));
+    assert(apple_smc_is_valid_rx_irq_for_soc(0x8112u, 0ULL, 501u));
+    assert(apple_smc_is_valid_rx_irq(0ULL, 725u)); /* Unknown PA accepts EL2 remapped SPI 725 */
+
+    /* 3. System FW 27.0 (Tahoe/macOS 26-27) & M4 SMC zero-size placeholder & write-cascade audit */
+    mock_smc_hw_t fw27_hw;
+    memset(&fw27_hw, 0, sizeof(fw27_hw));
+    mock_smc_set_u32(&fw27_hw, APPLE_SMC_KEY_NKEY, 400u);
+    /* CH0C & CH0B exist as zero-size placeholders (DataSize == 0); CHTE is 4-byte {0,0,0,1} */
+    mock_smc_set_key(&fw27_hw, APPLE_SMC_KEY_CH0C, APPLE_SMC_TYPE_UI8, NULL, 0u);
+    mock_smc_set_key(&fw27_hw, APPLE_SMC_KEY_CH0B, APPLE_SMC_TYPE_UI8, NULL, 0u);
+    const uint8_t chte_be_on[4] = { 0x00u, 0x00u, 0x00u, 0x01u };
+    mock_smc_set_key(&fw27_hw, APPLE_SMC_KEY_CHTE, APPLE_SMC_TYPE_UI32, chte_be_on, 4u);
+
+    apple_smc_transport_ops_t smc_ops = {
+        .send_msg        = mock_smc_send,
+        .recv_msg        = mock_smc_recv,
+        .shmem_read      = mock_smc_shmem_read,
+        .shmem_write     = mock_smc_shmem_write,
+        .on_notification = mock_smc_on_note,
+        .ctx             = &fw27_hw
+    };
+    apple_smc_dev_t smc;
+    assert(apple_smc_init(&smc, &smc_ops) == APPLE_SMC_OK);
+
+    apple_charge_limit_t clim;
+    apple_charge_limit_init(&clim);
+    apple_charge_limit_probe_hw(&clim, &smc);
+    /* MUST ignore zero-size CH0C/CH0B placeholders and detect 4-byte CHTE ({0,0,0,1} -> raw 1) */
+    assert(clim.chte_mode && !clim.ch0b_mode && clim.ch0c_raw == 1u);
+
+    assert(apple_charge_limit_configure(&clim, &smc, 80u, 5u, 0u) == APPLE_SMC_OK);
+    assert(apple_charge_limit_update(&clim, &smc, true, 85u) == APPLE_SMC_OK);
+    mock_smc_entry_t *chte_e = mock_smc_find(&fw27_hw, APPLE_SMC_KEY_CHTE);
+    assert(chte_e != NULL && chte_e->size == 4u && chte_e->data[0] == 0x01u);
+    assert(apple_charge_limit_failsafe_restore(&clim, &smc) == APPLE_SMC_OK);
+    assert(chte_e->data[0] == 0x00u && !clim.inhibiting);
+
+    /* 3b. Write-failure cascade: CH0C size 1 exists but write fails -> cascades cleanly to CHTE,
+     *     then when CHTE write also fails -> cascades cleanly to CH0B! */
+    mock_smc_hw_t casc_hw;
+    memset(&casc_hw, 0, sizeof(casc_hw));
+    mock_smc_set_u32(&casc_hw, APPLE_SMC_KEY_NKEY, 400u);
+    mock_smc_set_u8(&casc_hw, APPLE_SMC_KEY_CH0C, 0x00u);
+    mock_smc_set_u32(&casc_hw, APPLE_SMC_KEY_CHTE, 0u);
+    mock_smc_set_u8(&casc_hw, APPLE_SMC_KEY_CH0B, 0x00u);
+    casc_hw.fail_write_key = APPLE_SMC_KEY_CH0C;
+
+    smc_ops.ctx = &casc_hw;
+    apple_smc_dev_t casc_smc;
+    assert(apple_smc_init(&casc_smc, &smc_ops) == APPLE_SMC_OK);
+
+    apple_charge_limit_t clim_c;
+    apple_charge_limit_init(&clim_c);
+    apple_charge_limit_probe_hw(&clim_c, &casc_smc);
+    assert(!clim_c.chte_mode && !clim_c.ch0b_mode);
+    assert(apple_charge_limit_configure(&clim_c, &casc_smc, 80u, 5u, 0u) == APPLE_SMC_OK);
+    assert(apple_charge_limit_update(&clim_c, &casc_smc, true, 85u) == APPLE_SMC_OK);
+    /* CH0C write failed -> cascaded cleanly to 4-byte CHTE */
+    assert(clim_c.chte_mode && !clim_c.ch0b_mode && clim_c.inhibiting);
+    assert(mock_smc_find(&casc_hw, APPLE_SMC_KEY_CHTE)->data[0] == 0x01u);
+
+    /* Now inject CHTE write failure and remove CH0C (zero-size) -> cascades cleanly to CH0B! */
+    mock_smc_set_key(&casc_hw, APPLE_SMC_KEY_CH0C, APPLE_SMC_TYPE_UI8, NULL, 0u);
+    casc_hw.fail_write_key = APPLE_SMC_KEY_CHTE;
+    assert(apple_charge_limit_failsafe_restore(&clim_c, &casc_smc) == APPLE_SMC_OK);
+    assert(!clim_c.chte_mode && clim_c.ch0b_mode && !clim_c.inhibiting);
+    assert(mock_smc_find(&casc_hw, APPLE_SMC_KEY_CH0B)->data[0] == 0x00u);
+
+    printf("[PASS] test_m4_smc_profiles_irq_filter_and_fw27_charge_limit (T8132/T6040 profiles, SPI 725/999 filter, FW 27.0 zero-size CH0C/CH0B + CHTE cascade)\n");
+}
+
 int main(void)
 {
     test_dvfs_t6041_and_multisoc();
@@ -4175,6 +4825,8 @@ int main(void)
     test_charge_limit_80_hysteresis_magsafe_aclc_and_failsafe();
     test_kbd_auto_backlight_manual_f5_f6_yield();
     test_dvfs_t8112_3492_and_el2_cppc_coexistence();
+    test_spmi_ace3_usbc_pd_and_fail_closed();
+    test_m4_smc_profiles_irq_filter_and_fw27_charge_limit();
     printf("ALL APPLE-POWER TIER 1 TESTS PASSED.\n");
     return 0;
 }
