@@ -917,7 +917,14 @@ AsiWinSmbiosEntry (
     //
     // Apple M4 (T8132 / Donan): 6E (up to 2890 MHz) + 4P (up to 4408 MHz).
     //
-    if (FdtRootHasCompatible (FdtBase, "apple,j623") || FdtRootHasCompatible (FdtBase, "apple,j624")) {
+    if (FdtRootHasCompatible (FdtBase, "apple,j623")) {
+      ProductName      = "iMac (24-inch, M4, 2024)";
+      ModelId          = "Mac16,2";
+      SkuNumber        = "J623";
+      FamilyName       = "iMac";
+      FallbackSerial   = "ASI8132J6231";
+      IsDesktopChassis = TRUE;
+    } else if (FdtRootHasCompatible (FdtBase, "apple,j624")) {
       ProductName      = "iMac (24-inch, M4, 2024)";
       ModelId          = "Mac16,3";
       SkuNumber        = "J624";
@@ -931,8 +938,14 @@ AsiWinSmbiosEntry (
       FamilyName       = "Mac mini";
       FallbackSerial   = "ASI8132J7731";
       IsDesktopChassis = TRUE;
-    } else if (FdtRootHasCompatible (FdtBase, "apple,j713") || FdtRootHasCompatible (FdtBase, "apple,j715")) {
-      ProductName    = "MacBook Air (M4, 2025)";
+    } else if (FdtRootHasCompatible (FdtBase, "apple,j715")) {
+      ProductName    = "MacBook Air (15-inch, M4, 2025)";
+      ModelId        = "Mac16,13";
+      SkuNumber      = "J715";
+      FamilyName     = "MacBook Air";
+      FallbackSerial = "ASI8132J7151";
+    } else if (FdtRootHasCompatible (FdtBase, "apple,j713")) {
+      ProductName    = "MacBook Air (13-inch, M4, 2025)";
       ModelId        = "Mac16,12";
       SkuNumber      = "J713";
       FamilyName     = "MacBook Air";

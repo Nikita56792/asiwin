@@ -1831,10 +1831,11 @@ TryInstallOptionalBgrt (
   )
 {
   //
-  // Optional lightweight ACPI 6.5 BGRT (Status = NOT_DISPLAYED, BSD-2-Clause-Patent
-  // pattern adapted from OpenBootBootLogoDxe): only activates when EL2 / FDT passes
-  // /chosen/asiwin,bgrt-bmp = <u64 phys_addr, u64 byte_size> pointing to a valid
-  // 24-bit uncompressed bottom-up BMP. Zero overhead no-op on default boots.
+  // Optional lightweight ACPI 6.5 BGRT (Status = NOT_DISPLAYED; pattern referenced
+  // from OpenBootBootLogoDxe, Copyright (c) 2026 Sasha Kot, BSD-2-Clause-Patent):
+  // only activates when EL2 / FDT passes /chosen/asiwin,bgrt-bmp = <u64 phys_addr,
+  // u64 byte_size> pointing to a valid 24-bit uncompressed bottom-up BMP.
+  // Zero overhead no-op on default boots.
   //
   INT32                                        ChosenOffset;
   CONST VOID                                   *Prop;
