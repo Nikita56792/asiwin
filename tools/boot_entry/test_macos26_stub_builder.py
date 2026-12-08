@@ -892,7 +892,7 @@ def test_finalize_bless_verifies_vgid_and_atomically_arms_step2(tmp_path: Path):
         if cmd == ["/usr/sbin/bless", "--getBoot", "--plist"]:
             out = plistlib.dumps({"Boot Volume": "/dev/disk4s2"})
             return subprocess.CompletedProcess(cmd, 0, out, b"")
-        if cmd == ["/usr/sbin/diskutil", "info", "/dev/disk4s2", "-plist"]:
+        if cmd == ["/usr/sbin/diskutil", "info", "-plist", "/dev/disk4s2"]:
             out = plistlib.dumps({"APFSVolumeGroupID": stub_vgid})
             return subprocess.CompletedProcess(cmd, 0, out, b"")
         raise AssertionError(f"Unexpected command: {cmd}")
@@ -955,7 +955,7 @@ def test_finalize_bless_aborts_before_step2_on_vgid_mismatch_and_refuses_macos(t
             return subprocess.CompletedProcess(cmd, 0, b"", b"")
         if cmd == ["/usr/sbin/bless", "--getBoot", "--plist"]:
             return subprocess.CompletedProcess(cmd, 0, plistlib.dumps({"Boot Volume": "/dev/disk3s1"}), b"")
-        if cmd == ["/usr/sbin/diskutil", "info", "/dev/disk3s1", "-plist"]:
+        if cmd == ["/usr/sbin/diskutil", "info", "-plist", "/dev/disk3s1"]:
             return subprocess.CompletedProcess(cmd, 0, plistlib.dumps({"APFSVolumeGroupID": macos_vgid}), b"")
         raise AssertionError(cmd)
 
