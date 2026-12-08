@@ -67,6 +67,10 @@ typedef enum apple_isp_status {
 #define APPLE_ISP_HD720_HEIGHT         720u
 #define APPLE_ISP_FHD1080_WIDTH        1920u
 #define APPLE_ISP_FHD1080_HEIGHT       1080u
+#define APPLE_ISP_QHD1440_WIDTH        2560u
+#define APPLE_ISP_QHD1440_HEIGHT       1440u
+#define APPLE_ISP_MP12_WIDTH           4032u
+#define APPLE_ISP_MP12_HEIGHT          3024u
 #define APPLE_ISP_DEFAULT_FPS          30u
 #define APPLE_ISP_MAX_FRAME_BUFS       8u
 
@@ -719,7 +723,7 @@ typedef enum apple_isp_pixel_format {
 #define APPLE_ISP_FOURCC_YUY2          APPLE_ISP_FOURCC('Y', 'U', 'Y', '2')
 #define APPLE_ISP_FOURCC_BGRA          APPLE_ISP_FOURCC('B', 'G', 'R', 'A')
 
-#define APPLE_ISP_MAX_VIDEO_MODES      3u
+#define APPLE_ISP_MAX_VIDEO_MODES      5u
 #define APPLE_ISP_CAPTURE_QUEUE_SLOTS  4u
 #define APPLE_ISP_CAPTURE_QUEUE_MASK   (APPLE_ISP_CAPTURE_QUEUE_SLOTS - 1u)
 #define APPLE_ISP_100NS_PER_SEC        10000000ULL

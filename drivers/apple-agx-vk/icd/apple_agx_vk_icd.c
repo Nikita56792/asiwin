@@ -2091,6 +2091,16 @@ void agx_vk_icd_set_surface_extent_for_test(VkSurfaceKHR surface,
     surf->height = height;
 }
 
+void agx_vk_icd_set_adapter_luid_for_test(VkInstance instance,
+                                          uint64_t adapter_luid,
+                                          bool valid) {
+    if (instance == NULL) {
+        return;
+    }
+    instance->winsys.adapter_luid       = adapter_luid;
+    instance->winsys.adapter_luid_valid = valid;
+}
+
 VKAPI_ATTR void VKAPI_CALL vkDestroySurfaceKHR(
     VkInstance instance,
     VkSurfaceKHR surface,

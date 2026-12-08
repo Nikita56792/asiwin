@@ -29,6 +29,7 @@
 
 #include "apple_media_mft_com.h"
 
+#include <stdlib.h>
 #include <string.h>
 
 /* ==========================================================================
@@ -55,6 +56,12 @@ const amed_guid_t AMED_MFT_CATEGORY_VIDEO_DECODER = {
 const amed_guid_t AMED_MFT_CATEGORY_VIDEO_ENCODER = {
     0xF79EAC7Du, 0xE545u, 0x4387u,
     { 0xBDu, 0xEEu, 0xD6u, 0x47u, 0xD7u, 0xBDu, 0xE4u, 0x2Au }
+};
+
+/* IID_IMFDXGIDeviceManager: {EB533D5D-2DB6-40F8-97A9-494692014F07} */
+const amed_guid_t AMED_IID_IMFDXGIDeviceManager = {
+    0xEB533D5Du, 0x2DB6u, 0x40F8u,
+    { 0x97u, 0xA9u, 0x49u, 0x46u, 0x92u, 0x01u, 0x4Fu, 0x07u }
 };
 
 /* Standard Windows Media Foundation Video Subtype GUIDs */
@@ -122,7 +129,8 @@ static const amed_guid_t g_dec_reg_inputs[] = {
     { 0x3F40F4F0u, 0x5622u, 0x4FF8u, { 0xB6u, 0xD8u, 0xA1u, 0x7Au, 0x58u, 0x4Bu, 0xEEu, 0x5Eu } }, /* H264_ES */
     { 0x43564548u, 0x0000u, 0x0010u, { 0x80u, 0x00u, 0x00u, 0xAAu, 0x00u, 0x38u, 0x9Bu, 0x71u } }, /* HEVC */
     { 0x53564548u, 0x0000u, 0x0010u, { 0x80u, 0x00u, 0x00u, 0xAAu, 0x00u, 0x38u, 0x9Bu, 0x71u } }, /* HEVC_ES */
-    { 0x30395056u, 0x0000u, 0x0010u, { 0x80u, 0x00u, 0x00u, 0xAAu, 0x00u, 0x38u, 0x9Bu, 0x71u } }  /* VP90 */
+    { 0x30395056u, 0x0000u, 0x0010u, { 0x80u, 0x00u, 0x00u, 0xAAu, 0x00u, 0x38u, 0x9Bu, 0x71u } }, /* VP90 */
+    { 0x31305641u, 0x0000u, 0x0010u, { 0x80u, 0x00u, 0x00u, 0xAAu, 0x00u, 0x38u, 0x9Bu, 0x71u } }  /* AV01 (M3/M4 HW AV1) */
 };
 
 static const amed_guid_t g_dec_reg_outputs[] = {
@@ -147,9 +155,9 @@ static const amed_mft_reg_descriptor_t g_dec_reg_desc = {
     AMED_MFT_DECODER_NAME,
     AMED_MFT_DECODER_HW_URL,
     AMED_MFT_ENUM_FLAG_SYNCMFT,
-    false, /* Synchronous MFT contract in Phase 2 */
+    false, /* Synchronous MFT contract */
     true,  /* MFT_SUPPORT_DYNAMIC_FORMAT_CHANGE */
-    false, /* System-memory buffers in Phase 2 (Phase 3 enables AGX D3D11 zero-copy) */
+    true,  /* MF_SA_D3D11_AWARE (supports IMFDXGIDeviceManager + system-memory fallback) */
     (uint32_t)(sizeof(g_dec_reg_inputs) / sizeof(g_dec_reg_inputs[0])),
     g_dec_reg_inputs,
     (uint32_t)(sizeof(g_dec_reg_outputs) / sizeof(g_dec_reg_outputs[0])),
@@ -165,7 +173,7 @@ static const amed_mft_reg_descriptor_t g_enc_reg_desc = {
     AMED_MFT_ENUM_FLAG_SYNCMFT,
     false,
     true,
-    false,
+    true,
     (uint32_t)(sizeof(g_enc_reg_inputs) / sizeof(g_enc_reg_inputs[0])),
     g_enc_reg_inputs,
     (uint32_t)(sizeof(g_enc_reg_outputs) / sizeof(g_enc_reg_outputs[0])),
@@ -361,7 +369,13 @@ void amed_ioctl_build_create_session(apple_media_create_session_t *req,
     amed_ioctl_init_hdr(&req->hdr, (uint32_t)sizeof(*req), 0u);
 
     if (role == AMED_MFT_ROLE_DECODER) {
-        req->engine      = (uint32_t)APPLE_MEDIA_ENGINE_AVD;
+        if (in_type->codec == APPLE_MEDIA_CODEC_JPEG) {
+            req->engine = (uint32_t)APPLE_MEDIA_ENGINE_AJP;
+        } else if (in_type->codec == APPLE_MEDIA_CODEC_PRORES) {
+            req->engine = (uint32_t)APPLE_MEDIA_ENGINE_APR;
+        } else {
+            req->engine = (uint32_t)APPLE_MEDIA_ENGINE_AVD;
+        }
         req->codec       = (uint32_t)in_type->codec;
         req->direction   = (uint32_t)APPLE_MEDIA_DIR_DECODE;
         req->pixfmt      = (uint32_t)out_type->pixfmt;
@@ -372,7 +386,9 @@ void amed_ioctl_build_create_session(apple_media_create_session_t *req,
         req->profile_idc = in_type->profile_idc;
         req->level_idc   = in_type->level_idc;
     } else {
-        req->engine      = (uint32_t)APPLE_MEDIA_ENGINE_AVE;
+        req->engine      = (out_type->codec == APPLE_MEDIA_CODEC_PRORES)
+                           ? (uint32_t)APPLE_MEDIA_ENGINE_APR
+                           : (uint32_t)APPLE_MEDIA_ENGINE_AVE;
         req->codec       = (uint32_t)out_type->codec;
         req->direction   = (uint32_t)APPLE_MEDIA_DIR_ENCODE;
         req->pixfmt      = (uint32_t)in_type->pixfmt;
@@ -527,6 +543,96 @@ void amed_ioctl_build_get_stats(apple_media_stats_t *req)
     amed_ioctl_init_hdr(&req->hdr, (uint32_t)sizeof(*req), 0u);
 }
 
+void amed_ioctl_build_write_buffer(apple_media_buffer_xfer_t *req,
+                                   uint32_t session_handle,
+                                   uint32_t buf_handle,
+                                   uint64_t offset,
+                                   uint32_t length)
+{
+    if (req == NULL) {
+        return;
+    }
+    memset(req, 0, sizeof(*req));
+    amed_ioctl_init_hdr(&req->hdr, (uint32_t)sizeof(*req), 0u);
+    req->session_handle    = session_handle;
+    req->buf_handle        = buf_handle;
+    req->offset            = offset;
+    req->length            = length;
+    req->bytes_transferred = 0u;
+}
+
+void amed_ioctl_build_read_buffer(apple_media_buffer_xfer_t *req,
+                                  uint32_t session_handle,
+                                  uint32_t buf_handle,
+                                  uint64_t offset,
+                                  uint32_t length)
+{
+    if (req == NULL) {
+        return;
+    }
+    memset(req, 0, sizeof(*req));
+    amed_ioctl_init_hdr(&req->hdr, (uint32_t)sizeof(*req), 0u);
+    req->session_handle    = session_handle;
+    req->buf_handle        = buf_handle;
+    req->offset            = offset;
+    req->length            = length;
+    req->bytes_transferred = 0u;
+}
+
+void amed_ioctl_build_submit_jpeg(apple_media_submit_jpeg_t *req,
+                                  uint32_t session_handle,
+                                  uint32_t bitstream_buf_handle,
+                                  uint32_t bitstream_offset,
+                                  uint32_t bitstream_length,
+                                  uint32_t output_buf_handle,
+                                  uint32_t output_y_offset,
+                                  uint32_t output_uv_offset,
+                                  uint32_t output_stride)
+{
+    if (req == NULL) {
+        return;
+    }
+    memset(req, 0, sizeof(*req));
+    amed_ioctl_init_hdr(&req->hdr, (uint32_t)sizeof(*req), 0u);
+    req->session_handle       = session_handle;
+    req->bitstream_buf_handle = bitstream_buf_handle;
+    req->bitstream_offset     = bitstream_offset;
+    req->bitstream_length     = bitstream_length;
+    req->output_buf_handle    = output_buf_handle;
+    req->output_y_offset      = output_y_offset;
+    req->output_uv_offset     = output_uv_offset;
+    req->output_stride        = output_stride;
+}
+
+void amed_ioctl_build_submit_prores(apple_media_submit_prores_t *req,
+                                    uint32_t session_handle,
+                                    apple_media_direction_t direction,
+                                    uint32_t src_buf_handle,
+                                    uint32_t src_offset,
+                                    uint32_t src_length,
+                                    uint32_t dst_buf_handle,
+                                    uint32_t dst_y_offset,
+                                    uint32_t dst_uv_offset,
+                                    uint32_t stride,
+                                    uint32_t profile)
+{
+    if (req == NULL) {
+        return;
+    }
+    memset(req, 0, sizeof(*req));
+    amed_ioctl_init_hdr(&req->hdr, (uint32_t)sizeof(*req), 0u);
+    req->session_handle = session_handle;
+    req->direction      = (uint32_t)direction;
+    req->src_buf_handle = src_buf_handle;
+    req->src_offset     = src_offset;
+    req->src_length     = src_length;
+    req->dst_buf_handle = dst_buf_handle;
+    req->dst_y_offset   = dst_y_offset;
+    req->dst_uv_offset  = dst_uv_offset;
+    req->stride         = stride;
+    req->profile        = profile;
+}
+
 /* ==========================================================================
  * Hardware Transport Client (`amed_hw_client_t`)
  * ========================================================================== */
@@ -602,6 +708,191 @@ apple_media_status_t amed_hw_client_query_caps(amed_hw_client_t *client)
         }
     }
     return APPLE_MEDIA_OK;
+}
+
+bool amed_hw_client_is_d3d11_aware(const amed_hw_client_t *client)
+{
+    if (client == NULL) {
+        return false;
+    }
+    if (client->d3d11_manager_bound) {
+        return true;
+    }
+    if (client->caps_valid) {
+        return (client->caps.cap_flags & APPLE_MEDIA_CAP_ZERO_COPY_AGX) != 0ULL ||
+               client->caps.hw_ready_mask != 0u;
+    }
+    return true;
+}
+
+apple_media_status_t amed_hw_client_set_d3d_manager(amed_hw_client_t *client,
+                                                    uintptr_t manager_token)
+{
+    bool next_bound;
+    if (client == NULL) {
+        return APPLE_MEDIA_ERR_INVALID_ARG;
+    }
+    next_bound = (manager_token != 0u);
+    if (client->session_open && client->d3d11_manager_bound != next_bound) {
+        amed_hw_client_close_session(client);
+    }
+    client->d3d11_manager_bound = next_bound;
+    client->d3d11_manager_token = manager_token;
+    return APPLE_MEDIA_OK;
+}
+
+apple_media_status_t amed_hw_client_write_buffer(amed_hw_client_t *client,
+                                                 uint32_t buf_handle,
+                                                 uint64_t offset,
+                                                 const uint8_t *src,
+                                                 uint32_t len)
+{
+    uint8_t inline_pkt[sizeof(apple_media_buffer_xfer_t) + AMED_HW_XFER_INLINE_BYTES];
+    uint8_t *heap_pkt = NULL;
+    uint8_t *pkt_buf  = inline_pkt;
+    uint32_t chunk_cap = AMED_HW_XFER_INLINE_BYTES;
+    uint32_t done = 0u;
+    apple_media_status_t st = APPLE_MEDIA_OK;
+
+    if (client == NULL || src == NULL || len == 0u) {
+        return APPLE_MEDIA_ERR_INVALID_ARG;
+    }
+    if (!client->connected || client->ioctl_fn == NULL) {
+        return APPLE_MEDIA_ERR_NO_HW;
+    }
+    if (client->session_handle == 0u || buf_handle == 0u ||
+        buf_handle >= APPLE_MEDIA_MAX_BUFFERS) {
+        return APPLE_MEDIA_ERR_INVALID_HANDLE;
+    }
+    if (offset > (UINT64_MAX - (uint64_t)len)) {
+        return APPLE_MEDIA_ERR_OUT_OF_RANGE;
+    }
+
+    if (len > AMED_HW_XFER_INLINE_BYTES) {
+        chunk_cap = (len < AMED_HW_XFER_CHUNK_BYTES) ? len : AMED_HW_XFER_CHUNK_BYTES;
+        if (chunk_cap > APPLE_MEDIA_MAX_XFER_BYTES) {
+            chunk_cap = APPLE_MEDIA_MAX_XFER_BYTES;
+        }
+        heap_pkt = (uint8_t *)malloc(sizeof(apple_media_buffer_xfer_t) + (size_t)chunk_cap);
+        if (heap_pkt == NULL) {
+            return APPLE_MEDIA_ERR_NO_MEMORY;
+        }
+        pkt_buf = heap_pkt;
+    }
+
+    while (done < len) {
+        uint32_t rem   = len - done;
+        uint32_t chunk = (rem < chunk_cap) ? rem : chunk_cap;
+        uint32_t pkt_sz = (uint32_t)sizeof(apple_media_buffer_xfer_t) + chunk;
+        uint32_t returned = 0u;
+        apple_media_buffer_xfer_t *req = (apple_media_buffer_xfer_t *)(void *)pkt_buf;
+
+        amed_ioctl_build_write_buffer(req, client->session_handle, buf_handle,
+                                      offset + (uint64_t)done, chunk);
+        memcpy(pkt_buf + sizeof(apple_media_buffer_xfer_t), src + done, chunk);
+
+        client->ioctls_issued++;
+        if (!client->ioctl_fn(client->transport_ctx, IOCTL_APPLE_MEDIA_WRITE_BUFFER,
+                              pkt_buf, pkt_sz, &returned)) {
+            client->ioctls_failed++;
+            st = APPLE_MEDIA_ERR_HW_FAULT;
+            break;
+        }
+        st = amed_ioctl_validate_reply(&req->hdr, returned, (uint32_t)sizeof(*req));
+        if (st != APPLE_MEDIA_OK) {
+            client->ioctls_failed++;
+            break;
+        }
+        if (req->bytes_transferred != chunk) {
+            client->ioctls_failed++;
+            st = APPLE_MEDIA_ERR_HW_FAULT;
+            break;
+        }
+        done += chunk;
+        client->bytes_uploaded += (uint64_t)chunk;
+    }
+
+    if (heap_pkt != NULL) {
+        free(heap_pkt);
+    }
+    return st;
+}
+
+apple_media_status_t amed_hw_client_read_buffer(amed_hw_client_t *client,
+                                                uint32_t buf_handle,
+                                                uint64_t offset,
+                                                uint8_t *dst,
+                                                uint32_t len)
+{
+    uint8_t inline_pkt[sizeof(apple_media_buffer_xfer_t) + AMED_HW_XFER_INLINE_BYTES];
+    uint8_t *heap_pkt = NULL;
+    uint8_t *pkt_buf  = inline_pkt;
+    uint32_t chunk_cap = AMED_HW_XFER_INLINE_BYTES;
+    uint32_t done = 0u;
+    apple_media_status_t st = APPLE_MEDIA_OK;
+
+    if (client == NULL || dst == NULL || len == 0u) {
+        return APPLE_MEDIA_ERR_INVALID_ARG;
+    }
+    if (!client->connected || client->ioctl_fn == NULL) {
+        return APPLE_MEDIA_ERR_NO_HW;
+    }
+    if (client->session_handle == 0u || buf_handle == 0u ||
+        buf_handle >= APPLE_MEDIA_MAX_BUFFERS) {
+        return APPLE_MEDIA_ERR_INVALID_HANDLE;
+    }
+    if (offset > (UINT64_MAX - (uint64_t)len)) {
+        return APPLE_MEDIA_ERR_OUT_OF_RANGE;
+    }
+
+    if (len > AMED_HW_XFER_INLINE_BYTES) {
+        chunk_cap = (len < AMED_HW_XFER_CHUNK_BYTES) ? len : AMED_HW_XFER_CHUNK_BYTES;
+        if (chunk_cap > APPLE_MEDIA_MAX_XFER_BYTES) {
+            chunk_cap = APPLE_MEDIA_MAX_XFER_BYTES;
+        }
+        heap_pkt = (uint8_t *)malloc(sizeof(apple_media_buffer_xfer_t) + (size_t)chunk_cap);
+        if (heap_pkt == NULL) {
+            return APPLE_MEDIA_ERR_NO_MEMORY;
+        }
+        pkt_buf = heap_pkt;
+    }
+
+    while (done < len) {
+        uint32_t rem   = len - done;
+        uint32_t chunk = (rem < chunk_cap) ? rem : chunk_cap;
+        uint32_t pkt_sz = (uint32_t)sizeof(apple_media_buffer_xfer_t) + chunk;
+        uint32_t returned = 0u;
+        apple_media_buffer_xfer_t *req = (apple_media_buffer_xfer_t *)(void *)pkt_buf;
+
+        amed_ioctl_build_read_buffer(req, client->session_handle, buf_handle,
+                                     offset + (uint64_t)done, chunk);
+
+        client->ioctls_issued++;
+        if (!client->ioctl_fn(client->transport_ctx, IOCTL_APPLE_MEDIA_READ_BUFFER,
+                              pkt_buf, pkt_sz, &returned)) {
+            client->ioctls_failed++;
+            st = APPLE_MEDIA_ERR_HW_FAULT;
+            break;
+        }
+        st = amed_ioctl_validate_reply(&req->hdr, returned, (uint32_t)sizeof(*req));
+        if (st != APPLE_MEDIA_OK) {
+            client->ioctls_failed++;
+            break;
+        }
+        if (returned < pkt_sz || req->bytes_transferred != chunk) {
+            client->ioctls_failed++;
+            st = APPLE_MEDIA_ERR_BUFFER_TOO_SMALL;
+            break;
+        }
+        memcpy(dst + done, pkt_buf + sizeof(apple_media_buffer_xfer_t), chunk);
+        done += chunk;
+        client->bytes_downloaded += (uint64_t)chunk;
+    }
+
+    if (heap_pkt != NULL) {
+        free(heap_pkt);
+    }
+    return st;
 }
 
 void amed_hw_client_close_session(amed_hw_client_t *client)
@@ -707,12 +998,18 @@ apple_media_status_t amed_hw_client_ensure_session(amed_hw_client_t *client,
         bs_size = (surf_size > (4ULL * 1024ULL * 1024ULL)) ? (4ULL * 1024ULL * 1024ULL) : surf_size;
     }
 
-    if (role == AMED_MFT_ROLE_DECODER) {
-        amed_ioctl_build_alloc_buffer(&ab_in, cs.session_handle, APPLE_MEDIA_BUF_BITSTREAM, bs_size);
-        amed_ioctl_build_alloc_buffer(&ab_out, cs.session_handle, APPLE_MEDIA_BUF_SURFACE, surf_size);
-    } else {
-        amed_ioctl_build_alloc_buffer(&ab_in, cs.session_handle, APPLE_MEDIA_BUF_SURFACE, surf_size);
-        amed_ioctl_build_alloc_buffer(&ab_out, cs.session_handle, APPLE_MEDIA_BUF_BITSTREAM, bs_size);
+    {
+        uint32_t surf_flags = APPLE_MEDIA_BUF_SURFACE |
+                              (client->d3d11_manager_bound ? APPLE_MEDIA_BUF_SHARED_GPU : 0u);
+        if (role == AMED_MFT_ROLE_DECODER) {
+            amed_ioctl_build_alloc_buffer(&ab_in, cs.session_handle, APPLE_MEDIA_BUF_BITSTREAM, bs_size);
+            amed_ioctl_build_alloc_buffer(&ab_out, cs.session_handle, surf_flags, surf_size);
+        } else {
+            amed_ioctl_build_alloc_buffer(&ab_in, cs.session_handle, surf_flags, surf_size);
+            amed_ioctl_build_alloc_buffer(&ab_out, cs.session_handle, APPLE_MEDIA_BUF_BITSTREAM, bs_size);
+        }
+        client->last_alloc_in_flags  = ab_in.usage_flags;
+        client->last_alloc_out_flags = ab_out.usage_flags;
     }
 
     st = amed_hw_call_ioctl(client, IOCTL_APPLE_MEDIA_ALLOC_BUFFER, &ab_in, (uint32_t)sizeof(ab_in));
@@ -787,6 +1084,12 @@ apple_media_status_t amed_hw_client_process_frame(void *ctx,
         return APPLE_MEDIA_ERR_OUT_OF_RANGE;
     }
 
+    /* Upload user-mode input payload into DART-mapped KMDF kernel buffer */
+    st = amed_hw_client_write_buffer(client, client->in_buf_handle, 0ULL, in_data, in_len);
+    if (st != APPLE_MEDIA_OK) {
+        return st;
+    }
+
     if (role == AMED_MFT_ROLE_DECODER) {
         apple_media_submit_decode_t dec;
         uint32_t dflags = 0u;
@@ -833,6 +1136,16 @@ apple_media_status_t amed_hw_client_process_frame(void *ctx,
             uint64_t produced = (wf.output_bytes > 0u) ? (uint64_t)wf.output_bytes : active_bytes;
             if (produced > (uint64_t)out_cap) {
                 return APPLE_MEDIA_ERR_BUFFER_TOO_SMALL;
+            }
+            if (produced > client->out_buf_size) {
+                return APPLE_MEDIA_ERR_OUT_OF_RANGE;
+            }
+            if (produced > 0ULL) {
+                st = amed_hw_client_read_buffer(client, client->out_buf_handle, 0ULL,
+                                                out_data, (uint32_t)produced);
+                if (st != APPLE_MEDIA_OK) {
+                    return st;
+                }
             }
             *out_written     = (uint32_t)produced;
             *out_clean_point = client->active_clean_point;
@@ -890,6 +1203,16 @@ apple_media_status_t amed_hw_client_process_frame(void *ctx,
             uint32_t encoded = (wf.output_bytes > 0u) ? wf.output_bytes : sync_enc_bytes;
             if (encoded > out_cap) {
                 return APPLE_MEDIA_ERR_BUFFER_TOO_SMALL;
+            }
+            if ((uint64_t)encoded > client->out_buf_size) {
+                return APPLE_MEDIA_ERR_OUT_OF_RANGE;
+            }
+            if (encoded > 0u) {
+                st = amed_hw_client_read_buffer(client, client->out_buf_handle, 0ULL,
+                                                out_data, encoded);
+                if (st != APPLE_MEDIA_OK) {
+                    return st;
+                }
             }
             *out_written     = encoded;
             *out_clean_point = (sync_pic_type == 1u) || client->active_clean_point;
@@ -1057,6 +1380,7 @@ typedef struct amed_com_mft {
     CRITICAL_SECTION      lock;
     amed_mft_role_t       role;
     IMFAttributes        *attributes;
+    IUnknown             *d3d_manager;
     amed_win32_device_t   win_dev;
     amed_hw_client_t      hw;
     amed_mft_ctx_t        core;
@@ -1370,6 +1694,10 @@ static ULONG STDMETHODCALLTYPE amed_mft_Release(IMFTransform *This)
             self->win_dev.handle = INVALID_HANDLE_VALUE;
         }
         amed_um_queue_free(self);
+        if (self->d3d_manager != NULL) {
+            IUnknown_Release(self->d3d_manager);
+            self->d3d_manager = NULL;
+        }
         if (self->attributes != NULL) {
             IMFAttributes_Release(self->attributes);
             self->attributes = NULL;
@@ -1869,7 +2197,31 @@ static HRESULT STDMETHODCALLTYPE amed_mft_ProcessMessage(IMFTransform *This,
         st = apple_mft_process_message(&self->core, AMED_MFT_MSG_NOTIFY_END_OF_STREAM, 0u);
         break;
     case MFT_MESSAGE_SET_D3D_MANAGER:
-        st = apple_mft_process_message(&self->core, AMED_MFT_MSG_SET_D3D_MANAGER, (uintptr_t)ulParam);
+        if (ulParam == 0u) {
+            if (self->d3d_manager != NULL) {
+                IUnknown_Release(self->d3d_manager);
+                self->d3d_manager = NULL;
+            }
+            st = apple_mft_process_message(&self->core, AMED_MFT_MSG_SET_D3D_MANAGER, 0u);
+            (void)amed_hw_client_set_d3d_manager(&self->hw, 0u);
+        } else {
+            GUID dxgiMgrIid;
+            IUnknown *mgrUnk = NULL;
+            HRESULT qiHr;
+            amed_guid_to_win(&AMED_IID_IMFDXGIDeviceManager, &dxgiMgrIid);
+            qiHr = IUnknown_QueryInterface((IUnknown *)ulParam, &dxgiMgrIid, (void **)&mgrUnk);
+            if (FAILED(qiHr) || mgrUnk == NULL) {
+                LeaveCriticalSection(&self->lock);
+                return E_NOINTERFACE;
+            }
+            if (self->d3d_manager != NULL) {
+                IUnknown_Release(self->d3d_manager);
+            }
+            self->d3d_manager = mgrUnk;
+            st = apple_mft_process_message(&self->core, AMED_MFT_MSG_SET_D3D_MANAGER,
+                                           (uintptr_t)mgrUnk);
+            (void)amed_hw_client_set_d3d_manager(&self->hw, (uintptr_t)mgrUnk);
+        }
         break;
     case MFT_MESSAGE_DROP_SAMPLES:
         st = apple_mft_process_message(&self->core, AMED_MFT_MSG_COMMAND_FLUSH, 0u);
@@ -2137,7 +2489,7 @@ static HRESULT amed_create_mft_attributes(amed_mft_role_t role, IMFAttributes **
 
     (void)IMFAttributes_SetUINT32(attrs, &MF_TRANSFORM_ASYNC, FALSE);
     (void)IMFAttributes_SetUINT32(attrs, &MFT_SUPPORT_DYNAMIC_FORMAT_CHANGE, TRUE);
-    (void)IMFAttributes_SetUINT32(attrs, &MF_SA_D3D11_AWARE, FALSE);
+    (void)IMFAttributes_SetUINT32(attrs, &MF_SA_D3D11_AWARE, TRUE);
     (void)IMFAttributes_SetUINT32(attrs, &MF_TRANSFORM_FLAGS_Attribute, MFT_ENUM_FLAG_SYNCMFT);
     (void)IMFAttributes_SetGUID(attrs, &MF_TRANSFORM_CATEGORY_Attribute, &catGuid);
     (void)IMFAttributes_SetString(attrs, &MFT_ENUM_HARDWARE_URL_Attribute, hwUrl);
@@ -2364,9 +2716,10 @@ static HRESULT amed_register_mft_role(amed_mft_role_t role,
         amed_guid_to_win(&desc->output_subtypes[i], &outTypes[i].guidSubtype);
     }
 
-    hr = MFCreateAttributes(&attrs, 2u);
+    hr = MFCreateAttributes(&attrs, 3u);
     if (SUCCEEDED(hr)) {
         (void)IMFAttributes_SetString(attrs, &MFT_ENUM_HARDWARE_URL_Attribute, hwUrl);
+        (void)IMFAttributes_SetUINT32(attrs, &MF_SA_D3D11_AWARE, desc->d3d11_aware ? TRUE : FALSE);
         hr = MFTRegister(clsid,
                          category,
                          namePtr,

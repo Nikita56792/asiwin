@@ -808,6 +808,199 @@ bool apple_ane_dart_check_fault(apple_ane_dart_t *dart)
  * 2. Safe Staged Bring-Up State Machine & D0 <-> D3 Idle Gating
  * ========================================================================== */
 
+static apple_ane_status_t aane_rtkit_mbox_exchange(apple_ane_hw_t *hw,
+                                                  uint8_t ep,
+                                                  uint8_t msg_op,
+                                                  uint64_t payload,
+                                                  uint8_t expected_reply_op,
+                                                  uint64_t *reply_payload_out)
+{
+    uint32_t tx_lo = (uint32_t)(payload & 0xFFFFFFFFULL);
+    uint32_t tx_hi = (((uint32_t)ep) & 0xFFu) |
+                     (((uint32_t)((payload >> 32u) & 0xFFULL)) << 8u) |
+                     ((((uint32_t)msg_op) & 0xFFu) << 16u) |
+                     ANE_RTKIT_TX_SEND_BIT;
+
+    aane_w32(&hw->mmio, APPLE_ANE_BANK_ENGINE, ANE_REG_RTKIT_TX_MSG0, tx_lo);
+    aane_w32(&hw->mmio, APPLE_ANE_BANK_ENGINE, ANE_REG_RTKIT_TX_MSG1, tx_hi);
+
+    for (uint32_t iter = 0u; iter < ANE_RTKIT_POLL_MAX; ++iter) {
+        uint32_t st = aane_r32(&hw->mmio, APPLE_ANE_BANK_ENGINE, ANE_REG_RTKIT_STATUS);
+        if (st == 0xFFFFFFFFu) {
+            return APPLE_ANE_ERR_HW_FAULT;
+        }
+        if ((st & ANE_RTKIT_STAT_RX_READY) != 0u) {
+            uint32_t rx0 = aane_r32(&hw->mmio, APPLE_ANE_BANK_ENGINE, ANE_REG_RTKIT_RX_MSG0);
+            uint32_t rx1 = aane_r32(&hw->mmio, APPLE_ANE_BANK_ENGINE, ANE_REG_RTKIT_RX_MSG1);
+            uint8_t  rx_ep = (uint8_t)(rx1 & 0xFFu);
+            uint8_t  rx_op = (uint8_t)((rx1 >> 16u) & 0xFFu);
+            uint64_t rx_pay = (uint64_t)rx0 | (((uint64_t)((rx1 >> 8u) & 0xFFu)) << 32u);
+
+            if (rx_ep == ANE_RTKIT_EP_CRASHLOG || rx_op == ANE_RTKIT_MSG_CRASH) {
+                return APPLE_ANE_ERR_HW_FAULT;
+            }
+            if (rx_ep == ep && rx_op == expected_reply_op) {
+                if (reply_payload_out != NULL) {
+                    *reply_payload_out = rx_pay;
+                }
+                return APPLE_ANE_OK;
+            }
+            return APPLE_ANE_ERR_STATE;
+        }
+        aane_udelay(&hw->mmio, 1u);
+    }
+    return APPLE_ANE_ERR_TIMEOUT;
+}
+
+apple_ane_status_t apple_ane_rtkit_boot(apple_ane_hw_t *hw, uint64_t now_ms)
+{
+    uint32_t tm_info;
+    uint32_t tm_status;
+    uint32_t rtk_stat;
+
+    if (hw == NULL || hw->soc == NULL) {
+        return APPLE_ANE_ERR_INVALID_ARG;
+    }
+    if (hw->state == APPLE_ANE_STATE_STUB_ACPI || hw->state == APPLE_ANE_STATE_HW_GATED) {
+        return APPLE_ANE_ERR_HW_GATED;
+    }
+    if (hw->state == APPLE_ANE_STATE_FAULTED) {
+        return APPLE_ANE_ERR_HW_FAULT;
+    }
+    if (hw->state == APPLE_ANE_STATE_UNINIT) {
+        return APPLE_ANE_ERR_STATE;
+    }
+    if ((hw->bars_mapped_mask & APPLE_ANE_BANK_BIT(APPLE_ANE_BANK_ENGINE)) == 0u) {
+        return APPLE_ANE_ERR_HW_GATED;
+    }
+
+    aane_zero_bytes(&hw->rtkit, sizeof(hw->rtkit));
+
+    /* Probe TM_INFO & TM_STATUS first; reject 0xFFFFFFFF bus sentinel or fault */
+    tm_info = aane_r32(&hw->mmio, APPLE_ANE_BANK_ENGINE, ANE_REG_TM_INFO);
+    tm_status = aane_r32(&hw->mmio, APPLE_ANE_BANK_ENGINE, ANE_REG_TM_STATUS);
+    if (tm_info == 0xFFFFFFFFu || tm_status == 0xFFFFFFFFu ||
+        (tm_status & ANE_TM_STATUS_FAULT) != 0u) {
+        hw->rtkit.mode = APPLE_ANE_RTKIT_FAULT;
+        return APPLE_ANE_ERR_HW_FAULT;
+    }
+    hw->hw_tm_info = tm_info;
+    hw->rtkit.fw_status = tm_status;
+
+    rtk_stat = aane_r32(&hw->mmio, APPLE_ANE_BANK_ENGINE, ANE_REG_RTKIT_STATUS);
+    if (rtk_stat == 0xFFFFFFFFu) {
+        hw->rtkit.mode = APPLE_ANE_RTKIT_FAULT;
+        return APPLE_ANE_ERR_HW_FAULT;
+    }
+
+    if ((rtk_stat & ANE_RTKIT_STAT_MAILBOX_PRESENT) != 0u) {
+        uint64_t ack_pay = 0ULL;
+        apple_ane_status_t st;
+
+        aane_w32(&hw->mmio, APPLE_ANE_BANK_ENGINE, ANE_REG_RTKIT_CTRL, ANE_RTKIT_CTRL_ENABLE);
+
+        /* Step 1: RTKit HELLO -> HELLO_ACK (negotiate protocol version 12) */
+        st = aane_rtkit_mbox_exchange(hw, ANE_RTKIT_EP_MGMT, ANE_RTKIT_MSG_HELLO,
+                                      ((uint64_t)ANE_RTKIT_PROTO_VER << 16u) | ANE_RTKIT_PROTO_VER,
+                                      ANE_RTKIT_MSG_HELLO_ACK, &ack_pay);
+        if (st != APPLE_ANE_OK) {
+            hw->rtkit.mode = APPLE_ANE_RTKIT_FAULT;
+            return st;
+        }
+        hw->rtkit.protocol_ver = (uint16_t)(ack_pay & 0xFFFFu);
+        hw->rtkit.handshake_steps = 1u;
+
+        /* Step 2: Start ANE application endpoint (0x20) */
+        st = aane_rtkit_mbox_exchange(hw, ANE_RTKIT_EP_MGMT, ANE_RTKIT_MSG_EP_START,
+                                      (uint64_t)ANE_RTKIT_EP_ANE_APP,
+                                      ANE_RTKIT_MSG_EP_ACK, &ack_pay);
+        if (st != APPLE_ANE_OK) {
+            hw->rtkit.mode = APPLE_ANE_RTKIT_FAULT;
+            return st;
+        }
+        hw->rtkit.ep_mask = (1ULL << ANE_RTKIT_EP_MGMT) | (1ULL << ANE_RTKIT_EP_ANE_APP);
+        hw->rtkit.handshake_steps = 2u;
+
+        /* Step 3: Transition RTKit power state to D0 active (0x20) */
+        st = aane_rtkit_mbox_exchange(hw, ANE_RTKIT_EP_MGMT, ANE_RTKIT_MSG_PWR_STATE,
+                                      0x20ULL,
+                                      ANE_RTKIT_MSG_PWR_ACK, &ack_pay);
+        if (st != APPLE_ANE_OK) {
+            hw->rtkit.mode = APPLE_ANE_RTKIT_FAULT;
+            return st;
+        }
+        hw->rtkit.handshake_steps = 3u;
+        hw->rtkit.mode            = APPLE_ANE_RTKIT_MAILBOX_ACTIVE;
+        hw->rtkit.booted          = true;
+        hw->rtkit.last_boot_ms    = now_ms;
+        return APPLE_ANE_OK;
+    }
+
+    if (hw->soc->preloaded_fw) {
+        /*
+         * M2 H14 / M4 H16 iBoot/EL2 pre-loaded `__TEXT;__DATA` path:
+         * When RTKit mailbox is already bootstrapped by iBoot/EL2, verify
+         * `ANE_TM_STATUS_FW_READY` before enabling TQ0..TQ7.
+         */
+        if ((tm_status & ANE_TM_STATUS_FW_READY) == 0u) {
+            hw->rtkit.mode = APPLE_ANE_RTKIT_FAULT;
+            return APPLE_ANE_ERR_STATE;
+        }
+        hw->rtkit.mode            = APPLE_ANE_RTKIT_PRELOADED_READY;
+        hw->rtkit.booted          = true;
+        hw->rtkit.protocol_ver    = ANE_RTKIT_PROTO_VER;
+        hw->rtkit.ep_mask         = (1ULL << ANE_RTKIT_EP_MGMT);
+        hw->rtkit.handshake_steps = 1u;
+        hw->rtkit.last_boot_ms    = now_ms;
+        return APPLE_ANE_OK;
+    }
+
+    /* H13 (T8103) direct host TQ submission path */
+    hw->rtkit.mode            = APPLE_ANE_RTKIT_DIRECT_TM;
+    hw->rtkit.booted          = true;
+    hw->rtkit.handshake_steps = 1u;
+    hw->rtkit.last_boot_ms    = now_ms;
+    return APPLE_ANE_OK;
+}
+
+apple_ane_status_t apple_ane_tq_handshake(const apple_ane_hw_t *hw, uint32_t queue_id)
+{
+    uint32_t tm_status;
+    uint32_t tq_ctrl;
+    uint32_t tq_stat;
+
+    if (hw == NULL || hw->soc == NULL) {
+        return APPLE_ANE_ERR_INVALID_ARG;
+    }
+    if (queue_id >= APPLE_ANE_MAX_QUEUES) {
+        return APPLE_ANE_ERR_OUT_OF_RANGE;
+    }
+    if (hw->state == APPLE_ANE_STATE_STUB_ACPI || hw->state == APPLE_ANE_STATE_HW_GATED) {
+        return APPLE_ANE_ERR_HW_GATED;
+    }
+    if (!hw->rtkit.booted || hw->state != APPLE_ANE_STATE_RUNNING) {
+        return APPLE_ANE_ERR_STATE;
+    }
+
+    tm_status = aane_r32(&hw->mmio, APPLE_ANE_BANK_ENGINE, ANE_REG_TM_STATUS);
+    if (tm_status == 0xFFFFFFFFu || (tm_status & ANE_TM_STATUS_FAULT) != 0u) {
+        return APPLE_ANE_ERR_HW_FAULT;
+    }
+
+    tq_ctrl = aane_r32(&hw->mmio, APPLE_ANE_BANK_ENGINE, ANE_TQ_REG(queue_id, ANE_TQ_OFF_CTRL));
+    tq_stat = aane_r32(&hw->mmio, APPLE_ANE_BANK_ENGINE, ANE_TQ_REG(queue_id, ANE_TQ_OFF_STATUS));
+    if (tq_ctrl == 0xFFFFFFFFu || tq_stat == 0xFFFFFFFFu) {
+        return APPLE_ANE_ERR_HW_FAULT;
+    }
+    if ((tq_ctrl & ANE_TQ_CTRL_ENABLE) == 0u) {
+        return APPLE_ANE_ERR_STATE;
+    }
+    if ((tq_stat & ANE_TQ_STATUS_FULL) != 0u) {
+        return APPLE_ANE_ERR_BUSY;
+    }
+    return APPLE_ANE_OK;
+}
+
 static apple_ane_status_t aane_tq_init_hw(apple_ane_hw_t *hw)
 {
     uint32_t info;
@@ -873,6 +1066,7 @@ apple_ane_status_t apple_ane_hw_init(apple_ane_hw_t *hw,
     hw->bars_mapped_mask = cfg->bars_mapped_mask;
     hw->el2_ane_enabled  = cfg->el2_ane_enabled;
     hw->allow_pmgr_power = cfg->allow_pmgr_power;
+    hw->el2_hw_ready     = cfg->el2_hw_ready;
     hw->watchdog_ms      = (cfg->watchdog_ms != 0u) ? cfg->watchdog_ms : APPLE_ANE_WATCHDOG_TIMEOUT_MS;
     hw->idle_d3_ms       = (cfg->idle_d3_ms != 0u) ? cfg->idle_d3_ms : APPLE_ANE_IDLE_D3_TIMEOUT_MS;
     hw->next_task_tag    = 1u;
@@ -937,21 +1131,26 @@ apple_ane_status_t apple_ane_hw_bringup(apple_ane_hw_t *hw,
         hw->state = APPLE_ANE_STATE_HW_GATED;
         return APPLE_ANE_ERR_HW_GATED;
     }
-    if ((hw->bars_mapped_mask & APPLE_ANE_BANK_BIT(APPLE_ANE_BANK_PMGR)) == 0u) {
+    if ((hw->bars_mapped_mask & APPLE_ANE_BANK_BIT(APPLE_ANE_BANK_PMGR)) != 0u) {
+        if (!apple_ane_pmgr_chain_is_active(&hw->mmio, hw->soc)) {
+            if (!hw->allow_pmgr_power) {
+                hw->state = APPLE_ANE_STATE_HW_GATED;
+                return APPLE_ANE_ERR_HW_GATED;
+            }
+            st = apple_ane_pmgr_power_chain(&hw->mmio, hw->soc, true);
+            if (st != APPLE_ANE_OK || !apple_ane_pmgr_chain_is_active(&hw->mmio, hw->soc)) {
+                hw->state = APPLE_ANE_STATE_HW_GATED;
+                return (st == APPLE_ANE_OK) ? APPLE_ANE_ERR_HW_GATED : st;
+            }
+        }
+    } else if (!hw->el2_hw_ready) {
+        /*
+         * When PMGR1 is withheld from the guest (as done by EL2 `hv_win_ane_map_mmio`
+         * so Windows cannot touch shared SoC PMGR1), EL2 must explicitly signal
+         * `el2_hw_ready` confirming ANE & DART-ANE domains are already powered on.
+         */
         hw->state = APPLE_ANE_STATE_HW_GATED;
         return APPLE_ANE_ERR_HW_GATED;
-    }
-
-    if (!apple_ane_pmgr_chain_is_active(&hw->mmio, hw->soc)) {
-        if (!hw->allow_pmgr_power) {
-            hw->state = APPLE_ANE_STATE_HW_GATED;
-            return APPLE_ANE_ERR_HW_GATED;
-        }
-        st = apple_ane_pmgr_power_chain(&hw->mmio, hw->soc, true);
-        if (st != APPLE_ANE_OK || !apple_ane_pmgr_chain_is_active(&hw->mmio, hw->soc)) {
-            hw->state = APPLE_ANE_STATE_HW_GATED;
-            return (st == APPLE_ANE_OK) ? APPLE_ANE_ERR_HW_GATED : st;
-        }
     }
 
     /*
@@ -968,6 +1167,15 @@ apple_ane_status_t apple_ane_hw_bringup(apple_ane_hw_t *hw,
         return st;
     }
     hw->state = APPLE_ANE_STATE_DART_READY;
+
+    /*
+     * STAGE 2.5: RTKit / Preloaded Firmware Boot Handshake
+     */
+    st = apple_ane_rtkit_boot(hw, now_ms);
+    if (st != APPLE_ANE_OK) {
+        hw->state = APPLE_ANE_STATE_HW_GATED;
+        return st;
+    }
 
     /*
      * STAGE 3: TQ_READY (Task Manager & 8-Queue TQ Initialization)
@@ -1039,20 +1247,31 @@ apple_ane_status_t apple_ane_hw_exit_idle_d0(apple_ane_hw_t *hw, uint64_t now_ms
         return APPLE_ANE_ERR_STATE;
     }
 
-    /* Parent-first power-on: MMX -> ANE_SYS -> ANE_CPU */
-    if (!apple_ane_pmgr_chain_is_active(&hw->mmio, hw->soc)) {
-        if (!hw->allow_pmgr_power) {
-            hw->state = APPLE_ANE_STATE_HW_GATED;
-            return APPLE_ANE_ERR_HW_GATED;
+    /* Parent-first power-on: MMX -> ANE_SYS -> ANE_CPU (when PMGR1 BAR is mapped) */
+    if ((hw->bars_mapped_mask & APPLE_ANE_BANK_BIT(APPLE_ANE_BANK_PMGR)) != 0u) {
+        if (!apple_ane_pmgr_chain_is_active(&hw->mmio, hw->soc)) {
+            if (!hw->allow_pmgr_power) {
+                hw->state = APPLE_ANE_STATE_HW_GATED;
+                return APPLE_ANE_ERR_HW_GATED;
+            }
+            st = apple_ane_pmgr_power_chain(&hw->mmio, hw->soc, true);
+            if (st != APPLE_ANE_OK) {
+                return st;
+            }
         }
-        st = apple_ane_pmgr_power_chain(&hw->mmio, hw->soc, true);
-        if (st != APPLE_ANE_OK) {
-            return st;
-        }
+    } else if (!hw->el2_hw_ready) {
+        hw->state = APPLE_ANE_STATE_HW_GATED;
+        return APPLE_ANE_ERR_HW_GATED;
     }
 
     /* Restore DART-ANE TTBR/TCR + TLB flush (preserving all existing L1/L2 mappings) */
     st = apple_ane_dart_restore_hw(&hw->dart);
+    if (st != APPLE_ANE_OK) {
+        return st;
+    }
+
+    /* Re-verify RTKit / preloaded firmware handshake */
+    st = apple_ane_rtkit_boot(hw, now_ms);
     if (st != APPLE_ANE_OK) {
         return st;
     }
@@ -1156,6 +1375,93 @@ apple_ane_status_t apple_ane_td_build(apple_ane_td_t *td_out,
     return APPLE_ANE_OK;
 }
 
+apple_ane_status_t apple_ane_td_validate_for_soc(const apple_ane_soc_profile_t *soc,
+                                                 const apple_ane_task_params_t *params,
+                                                 apple_ane_dtype_t dtype)
+{
+    if (soc == NULL || params == NULL || dtype > APPLE_ANE_DTYPE_BF16) {
+        return APPLE_ANE_ERR_INVALID_ARG;
+    }
+    if (dtype == APPLE_ANE_DTYPE_BF16 && (soc->cap_flags & APPLE_ANE_CAP_BF16) == 0ULL) {
+        /* BF16 neural tiles are native on M4 H16+ only (unsupported on M1 H13 / M2 H14) */
+        return APPLE_ANE_ERR_UNSUPPORTED;
+    }
+    if (soc->ane_gen == APPLE_ANE_GEN_H16) {
+        if (soc->ane_type != 0x110u || soc->pa_bits < 42u) {
+            return APPLE_ANE_ERR_STATE;
+        }
+    }
+    return APPLE_ANE_OK;
+}
+
+apple_ane_status_t apple_ane_td_build_for_soc(apple_ane_td_t *td_out,
+                                              const apple_ane_soc_profile_t *soc,
+                                              const apple_ane_task_params_t *params,
+                                              apple_ane_dtype_t dtype,
+                                              uint32_t task_tag)
+{
+    apple_ane_status_t st = apple_ane_td_validate_for_soc(soc, params, dtype);
+    if (st != APPLE_ANE_OK) {
+        return st;
+    }
+    st = apple_ane_td_build(td_out, params, task_tag);
+    if (st != APPLE_ANE_OK) {
+        return st;
+    }
+    if (soc->ane_gen == APPLE_ANE_GEN_H16) {
+        /* Mark bits [7:3] = 1 (H16 extended descriptor hint) while preserving [31:24] = 0xA4 */
+        td_out->queue_and_flags |= (1u << 3u);
+    }
+    return APPLE_ANE_OK;
+}
+
+apple_ane_status_t apple_ane_h16_td_ext_init(apple_ane_h16_td_ext_t *ext_out,
+                                             const apple_ane_soc_profile_t *soc,
+                                             const apple_ane_task_params_t *params,
+                                             apple_ane_dtype_t dtype,
+                                             uint32_t task_tag)
+{
+    apple_ane_status_t st;
+    uint32_t sid_mask = 0u;
+
+    if (ext_out == NULL || soc == NULL || params == NULL) {
+        return APPLE_ANE_ERR_INVALID_ARG;
+    }
+    if (soc->ane_gen != APPLE_ANE_GEN_H16) {
+        return APPLE_ANE_ERR_UNSUPPORTED;
+    }
+    aane_zero_bytes(ext_out, sizeof(*ext_out));
+    st = apple_ane_td_build_for_soc(&ext_out->base, soc, params, dtype, task_tag);
+    if (st != APPLE_ANE_OK) {
+        return st;
+    }
+
+    for (uint32_t i = 0u; i < soc->dart.active_sid_count && i < APPLE_ANE_MAX_DART_SIDS; ++i) {
+        uint32_t sid = soc->dart.active_sids[i];
+        if (sid < 32u) {
+            sid_mask |= (1u << sid);
+        }
+    }
+
+    ext_out->ext_magic_gen = ((uint32_t)APPLE_ANE_H16_TD_EXT_MAGIC) |
+                             (((uint32_t)soc->ane_gen & 0xFFu) << 8u) |
+                             (((uint32_t)dtype & 0xFFFFu) << 16u);
+    ext_out->mpm_sid_mask     = sid_mask; /* Verified M4 IODT SIDs: bit 0 (ane0) | bit 11 (mpm) */
+    /* Hardware-pending M4 Gate N0 silicon fields (initialized conservatively to 0 / 1x bank): */
+    ext_out->sram_tile_mask   = (soc->sram_size_kib >= 65536u) ? 0x0000FFFFu : 0x000000FFu;
+    ext_out->bf16_tile_cfg    = (dtype == APPLE_ANE_DTYPE_BF16) ? 1u : 0u;
+    {
+        uint32_t aux_mask = 0u;
+        for (uint32_t i = 0u; i < APPLE_ANE_MAX_AUX_REGS; ++i) {
+            if (soc->aux_regs[i].base != 0ULL && soc->aux_regs[i].size != 0u) {
+                aux_mask |= (1u << i);
+            }
+        }
+        ext_out->aux_channel_mask = aux_mask;
+    }
+    return APPLE_ANE_OK;
+}
+
 apple_ane_status_t apple_ane_hw_submit_task(apple_ane_hw_t *hw,
                                             const apple_ane_task_params_t *params,
                                             uint64_t now_ms,
@@ -1164,7 +1470,6 @@ apple_ane_status_t apple_ane_hw_submit_task(apple_ane_hw_t *hw,
     apple_ane_td_t td;
     apple_ane_status_t st;
     uint32_t qid;
-    uint32_t qstat;
     uint32_t slot_idx;
     uint32_t tag;
     uint64_t fence;
@@ -1197,18 +1502,15 @@ apple_ane_status_t apple_ane_hw_submit_task(apple_ane_hw_t *hw,
     if (tag == 0u) {
         tag = 1u;
     }
-    st = apple_ane_td_build(&td, params, tag);
+    st = apple_ane_td_build_for_soc(&td, hw->soc, params, APPLE_ANE_DTYPE_RAW, tag);
     if (st != APPLE_ANE_OK) {
         return st;
     }
 
     qid = params->queue_id;
-    qstat = aane_r32(&hw->mmio, APPLE_ANE_BANK_ENGINE, ANE_TQ_REG(qid, ANE_TQ_OFF_STATUS));
-    if (qstat == 0xFFFFFFFFu) {
-        return APPLE_ANE_ERR_HW_FAULT;
-    }
-    if ((qstat & ANE_TQ_STATUS_FULL) != 0u) {
-        return APPLE_ANE_ERR_BUSY;
+    st = apple_ane_tq_handshake(hw, qid);
+    if (st != APPLE_ANE_OK) {
+        return st;
     }
 
     /* Program TQ_BAR1 surface binding slots [0..binding_count-1] */
@@ -1452,6 +1754,47 @@ apple_ane_status_t apple_ane_validate_ioctl_hdr(const apple_ane_ioctl_hdr_t *hdr
     return APPLE_ANE_OK;
 }
 
+apple_ane_status_t apple_ane_validate_surface_xfer(const apple_ane_surface_xfer_t *xfer,
+                                                   uint64_t surface_bytes,
+                                                   size_t input_bytes,
+                                                   size_t output_bytes,
+                                                   bool is_write)
+{
+    apple_ane_status_t st;
+
+    if (xfer == NULL) {
+        return APPLE_ANE_ERR_INVALID_ARG;
+    }
+    st = apple_ane_validate_ioctl_hdr(&xfer->hdr, input_bytes, sizeof(*xfer));
+    if (st != APPLE_ANE_OK) {
+        return st;
+    }
+    if (output_bytes < sizeof(*xfer)) {
+        return APPLE_ANE_ERR_BUFFER_TOO_SMALL;
+    }
+    if (xfer->hdr.flags != 0u || xfer->reserved != 0u ||
+        xfer->surface_handle == 0u || xfer->length == 0ULL) {
+        return APPLE_ANE_ERR_INVALID_ARG;
+    }
+    if (surface_bytes == 0ULL ||
+        xfer->offset > surface_bytes ||
+        xfer->length > (surface_bytes - xfer->offset)) {
+        return APPLE_ANE_ERR_OUT_OF_RANGE;
+    }
+    if (is_write) {
+        size_t avail_in = input_bytes - sizeof(*xfer);
+        if (xfer->length > (uint64_t)avail_in) {
+            return APPLE_ANE_ERR_BUFFER_TOO_SMALL;
+        }
+    } else {
+        size_t avail_out = output_bytes - sizeof(*xfer);
+        if (xfer->length > (uint64_t)avail_out) {
+            return APPLE_ANE_ERR_BUFFER_TOO_SMALL;
+        }
+    }
+    return APPLE_ANE_OK;
+}
+
 void apple_ane_hw_fill_caps(const apple_ane_hw_t *hw, apple_ane_get_caps_t *caps)
 {
     uint64_t flags;
@@ -1460,7 +1803,10 @@ void apple_ane_hw_fill_caps(const apple_ane_hw_t *hw, apple_ane_get_caps_t *caps
         return;
     }
 
-    flags = hw->soc->cap_flags;
+    flags = hw->soc->cap_flags | APPLE_ANE_CAP_COMPUTE_ONLY;
+    if (hw->rtkit.booted) {
+        flags |= APPLE_ANE_CAP_RTKIT_READY;
+    }
     if (hw->state == APPLE_ANE_STATE_STUB_ACPI) {
         flags |= APPLE_ANE_CAP_STUB_MODE;
     } else if (hw->state == APPLE_ANE_STATE_HW_GATED || !hw->el2_ane_enabled) {

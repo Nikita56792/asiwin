@@ -17,7 +17,7 @@
 #include "../core/ans_scsi.h"
 #include "../core/ans_soc.h"
 
-#define APPLE_ANS_DRIVER_VERSION_HEX    0x01000009u /* 1.0.0.9 */
+#define APPLE_ANS_DRIVER_VERSION_HEX    0x0100000Au /* 1.0.0.10 */
 #define APPLE_ANS_SIGNATURE             0x414E5332u /* "ANS2" */
 #define APPLE_ANS_MAX_ACCESS_RANGES     5u
 #define APPLE_ANS_MBOX_TIMER_PREIRQ_US  1000u       /* 1 ms fast poll while !IrqSeen & IOs active */
@@ -49,22 +49,38 @@
  *   - 16 x 16 KiB RTKit SART-backed buffer pool                = 256 KiB (16 KiB aligned!)
  *   - 2 x 4 KiB Identify Controller + Namespace pages          = 8 KiB
  */
-#define APPLE_ANS_QUEUE_CHUNKS          6u
+#define APPLE_ANS_ADMIN_CHUNKS          3u
+#define APPLE_ANS_PER_IOQ_CHUNKS        3u
+#define APPLE_ANS_QUEUE_CHUNKS          (APPLE_ANS_ADMIN_CHUNKS + APPLE_ANS_PER_IOQ_CHUNKS)
 #define APPLE_ANS_IDENTIFY_PAGES        2u
 #define APPLE_ANS_RTKIT_POOL_BYTES      (256u * 1024u)
-#define APPLE_ANS_COMMON_BYTES          (ANS_QUEUE_ALIGN +                                        \
-                                         (APPLE_ANS_QUEUE_CHUNKS * ANS_QUEUE_ALIGN) +             \
-                                         (ANS_IO_QUEUE_DEPTH * ANS_PRP_PAGE_SIZE) +               \
-                                         (APPLE_ANS_IDENTIFY_PAGES * ANS_PRP_PAGE_SIZE) +         \
-                                         APPLE_ANS_RTKIT_POOL_BYTES)
+#define APPLE_ANS_COMMON_BYTES_FOR_Q(nioq)                                                        \
+    (ANS_QUEUE_ALIGN +                                                                            \
+     ((APPLE_ANS_ADMIN_CHUNKS + ((ULONG)(nioq) * APPLE_ANS_PER_IOQ_CHUNKS)) * ANS_QUEUE_ALIGN) +  \
+     ((ULONG)(nioq) * ANS_IO_QUEUE_DEPTH * ANS_PRP_PAGE_SIZE) +                                   \
+     (APPLE_ANS_IDENTIFY_PAGES * ANS_PRP_PAGE_SIZE) +                                             \
+     APPLE_ANS_RTKIT_POOL_BYTES)
+#define APPLE_ANS_COMMON_BYTES          APPLE_ANS_COMMON_BYTES_FOR_Q(1u)
+
+struct _APPLE_ANS_ADAPTER;
 
 typedef struct _APPLE_ANS_SLOT {
-    BOOLEAN              Busy;
+    volatile LONG        Busy;
     BOOLEAN              IsWrite;
     BOOLEAN              IsShutdown;
     PSCSI_REQUEST_BLOCK  Srb;
     ULONG                TransferBytes;
 } APPLE_ANS_SLOT, *PAPPLE_ANS_SLOT;
+
+typedef struct _APPLE_ANS_IO_QUEUE {
+    struct _APPLE_ANS_ADAPTER *Adapter;
+    ULONG                      QueueId; /* 1..ANS_MAX_IO_QUEUES */
+    KSPIN_LOCK                 Lock;
+    volatile LONG              DrainGuard;
+    PUCHAR                     PrpListVa[ANS_IO_QUEUE_DEPTH];
+    ULONGLONG                  PrpListPa[ANS_IO_QUEUE_DEPTH];
+    APPLE_ANS_SLOT             Slots[ANS_IO_QUEUE_DEPTH];
+} APPLE_ANS_IO_QUEUE, *PAPPLE_ANS_IO_QUEUE;
 
 /* Matches standard WDK SRB_IO_CONTROL (28 bytes) without extra header coupling */
 typedef struct _APPLE_ANS_SRB_IO_CONTROL {
@@ -134,8 +150,11 @@ typedef struct _APPLE_ANS_ADAPTER {
 
     /* Uncached common buffer & sub-allocations */
     PVOID                    CommonBuffer;
-    PUCHAR                   PrpListVa[ANS_IO_QUEUE_DEPTH];
-    ULONGLONG                PrpListPa[ANS_IO_QUEUE_DEPTH];
+    ULONG                    CommonBufferBytes;
+    ULONG                    RequestedIoQueues;
+    ULONG                    ActiveIoQueues;
+    ULONG                    PerfOptsFlags;
+    ULONG                    PerfConcurrentChannels;
     PUCHAR                   IdentifyCtrlVa;
     ULONGLONG                IdentifyCtrlPa;
     PUCHAR                   IdentifyNsVa;
@@ -146,8 +165,8 @@ typedef struct _APPLE_ANS_ADAPTER {
     ULONGLONG                RtkitPoolPa;
     ULONG                    RtkitPoolUsed;
 
-    /* In-flight I/O tracking (indexed by linear SQ tag 0..63) */
-    APPLE_ANS_SLOT           Slots[ANS_IO_QUEUE_DEPTH];
+    /* Scalable per-I/O-queue state (1..ANS_MAX_IO_QUEUES) */
+    APPLE_ANS_IO_QUEUE       IoQueues[ANS_MAX_IO_QUEUES];
 
     /* Last SCSI sense data for REQUEST SENSE */
     UCHAR                    SenseKey;

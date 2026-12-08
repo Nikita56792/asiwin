@@ -230,14 +230,57 @@ apple_ane_status_t apple_ane_dart_translate(const apple_ane_dart_t *dart,
 bool               apple_ane_dart_check_fault(apple_ane_dart_t *dart);
 
 /* ==========================================================================
- * 2. H13 / H14 ANE Task Manager (TM) & Task Queue (TQ) Register Model
+ * 2. H13 / H14 / H16 ANE RTKit Mailbox, Task Manager (TM) & Task Queue (TQ)
  * ==========================================================================
  *
- * Register window offsets inside APPLE_ANE_BANK_ENGINE (`0x026A000000` on T8112).
- * Follows the open-source H13/H14 TM/TQ/BAR1 model (`eiln/ane`, `libane`, `anxd`).
- * Gate N0 (Wave 32 live probe) will verify exact H14 silicon offsets before
- * live submission is enabled on bare metal.
+ * Register window offsets inside APPLE_ANE_BANK_ENGINE (`0x026A000000` on T8112,
+ * `0x0484000000` on T6041).
+ *
+ * Silicon Verification & Hardware-Pending Classification:
+ *   - 100% Live-ADT/IODT Verified:
+ *       * M2 H14 (T8112): engine_base=0x26A000000, ane_type=0x80, preloaded_fw=1,
+ *         dart-id=23, active SID={0}, 32 MiB SRAM, 15.8 TOPS.
+ *       * M4 H16 (T6041): engine_base=0x484000000, ane_type=0x110, preloaded_fw=1,
+ *         dart-id=35, active SID={0, 11(MPM)}, aux_regs[0..3], 64 MiB SRAM, 38.0 TOPS.
+ *   - Clean-Room Modelled / Hardware-Pending Silicon Validation (Gate N0):
+ *       * ASC RTKit mailbox register offsets (+0x001000) and TM/TQ offsets
+ *         (+0x20000 / +0x21000) follow the H13/H14 programming model (`eiln/ane`).
+ *       * On M4 H16 (`ane_type == 0x110`), extended TD fields (`mpm_sid_mask`,
+ *         `sram_tile_mask`, `bf16_tile_cfg`, `aux_channel_mask`) are marked
+ *         HARDWARE-PENDING until captured by live M4 Gate N0 trace.
  */
+
+/* Clean-room ASC / RTKit Firmware Mailbox block (+0x1000 inside ANE engine BAR) */
+#define ANE_RTKIT_MBOX_BASE            0x00001000u
+#define ANE_REG_RTKIT_CTRL             (ANE_RTKIT_MBOX_BASE + 0x0000u)
+#define ANE_REG_RTKIT_TX_MSG0          (ANE_RTKIT_MBOX_BASE + 0x0008u)
+#define ANE_REG_RTKIT_TX_MSG1          (ANE_RTKIT_MBOX_BASE + 0x000Cu)
+#define ANE_REG_RTKIT_RX_MSG0          (ANE_RTKIT_MBOX_BASE + 0x0010u)
+#define ANE_REG_RTKIT_RX_MSG1          (ANE_RTKIT_MBOX_BASE + 0x0014u)
+#define ANE_REG_RTKIT_STATUS           (ANE_RTKIT_MBOX_BASE + 0x0018u)
+
+#define ANE_RTKIT_CTRL_ENABLE          (1u << 0)
+#define ANE_RTKIT_CTRL_RESET           (1u << 1)
+#define ANE_RTKIT_STAT_MAILBOX_PRESENT (1u << 0)
+#define ANE_RTKIT_STAT_TX_EMPTY        (1u << 1)
+#define ANE_RTKIT_STAT_RX_READY        (1u << 2)
+#define ANE_RTKIT_STAT_BOOTED          (1u << 3)
+#define ANE_RTKIT_TX_SEND_BIT          (1u << 31)
+
+#define ANE_RTKIT_EP_MGMT              0x00u
+#define ANE_RTKIT_EP_CRASHLOG          0x01u
+#define ANE_RTKIT_EP_SYSLOG            0x02u
+#define ANE_RTKIT_EP_ANE_APP           0x20u
+
+#define ANE_RTKIT_MSG_HELLO            0x01u
+#define ANE_RTKIT_MSG_HELLO_ACK        0x02u
+#define ANE_RTKIT_MSG_EP_START         0x05u
+#define ANE_RTKIT_MSG_EP_ACK           0x06u
+#define ANE_RTKIT_MSG_PWR_STATE        0x07u
+#define ANE_RTKIT_MSG_PWR_ACK          0x08u
+#define ANE_RTKIT_MSG_CRASH            0x0Fu
+#define ANE_RTKIT_PROTO_VER            0x000Cu
+#define ANE_RTKIT_POLL_MAX             10000u
 
 /* Task Manager (TM) global control & status block (+0x20000) */
 #define ANE_TM_BASE                    0x00020000u
@@ -292,21 +335,72 @@ bool               apple_ane_dart_check_fault(apple_ane_dart_t *dart);
 #define APPLE_ANE_IDLE_D3_TIMEOUT_MS   2000u
 #define APPLE_ANE_MAX_CONSEC_RESETS    5u
 #define APPLE_ANE_TD_MAGIC             0xA4u
+#define APPLE_ANE_H16_TD_EXT_MAGIC     0xA6u
 
 /* ==========================================================================
- * 3. 256-Bit Hardware Task Descriptor (TD) & Submission Engine State
+ * 3. RTKit Handshake, 256-Bit H14 TD & 512-Bit H16 Extended TD Layout
  * ========================================================================== */
 
+typedef enum apple_ane_rtkit_mode {
+    APPLE_ANE_RTKIT_UNINIT          = 0u,
+    APPLE_ANE_RTKIT_MAILBOX_ACTIVE  = 1u, /* Full ASC RTKit HELLO/EP_START/PWR_D0 handshake */
+    APPLE_ANE_RTKIT_PRELOADED_READY = 2u, /* iBoot/EL2 __TEXT;__DATA + TM_STATUS_FW_READY */
+    APPLE_ANE_RTKIT_DIRECT_TM       = 3u, /* H13 direct host TQ mode (preloaded_fw == false) */
+    APPLE_ANE_RTKIT_FAULT           = 4u
+} apple_ane_rtkit_mode_t;
+
+typedef struct apple_ane_rtkit_state {
+    apple_ane_rtkit_mode_t mode;
+    bool                   booted;
+    uint16_t               protocol_ver;
+    uint64_t               ep_mask;
+    uint32_t               fw_status;
+    uint32_t               handshake_steps;
+    uint64_t               last_boot_ms;
+} apple_ane_rtkit_state_t;
+
+/*
+ * Base 256-bit (32-byte) Hardware Task Descriptor (H13 / H14 / H16 common head):
+ *   - queue_and_flags:
+ *       [2:0]   = queue_id (TQ0..TQ7)
+ *       [7:3]   = generation / ext hint (0 for H13/H14 base, 1 when H16 ext paired)
+ *       [15:8]  = binding_count (1..APPLE_ANE_MAX_BIND_SURFACES)
+ *       [23:16] = task_flags (APPLE_ANE_TASK_FLAG_*)
+ *       [31:24] = APPLE_ANE_TD_MAGIC (0xA4)
+ */
 typedef struct apple_ane_td {
     uint64_t prog_iova;         /* Compiled HWX / TD program IOVA (64B aligned) */
     uint64_t weights_iova;      /* Optional model weights IOVA (0 if none) */
     uint32_t prog_size;         /* Program byte size */
     uint32_t td_count;          /* Number of chained TDs (1..256) */
-    uint32_t queue_and_flags;   /* [2:0]=qid, [15:8]=bindings, [23:16]=flags, [31:24]=0xA4 */
+    uint32_t queue_and_flags;   /* [2:0]=qid, [7:3]=gen_hint, [15:8]=bindings, [23:16]=flags, [31:24]=0xA4 */
     uint32_t task_tag;          /* Hardware task correlation tag */
 } apple_ane_td_t;
 
 AANE_STATIC_ASSERT(sizeof(apple_ane_td_t) == 32u, ane_td_256bit_32b);
+
+/*
+ * M4 H16 (ane_type == 0x110) 512-bit Extended Task Descriptor Layout:
+ *   - `base`: shared 256-bit H13/H14/H16 base TD header.
+ *   - `mpm_sid_mask` [LIVE-IODT VERIFIED SID 0 & SID 11]:
+ *       Bitmask of DART SIDs active for H16 task (`1u << 0` = mapper-ane0,
+ *       `1u << 11` = mapper-ane0-mpm).
+ *   - `bf16_tile_cfg`, `sram_tile_mask`, `aux_channel_mask`, `hw_pending_rsvd`:
+ *       [HARDWARE-PENDING M4 SILICON VALIDATION — Gate N0]
+ *       Extrapolated from M4 IODT (`sram=64MiB`, `BF16`, `aux_regs[0..3]`).
+ *       Must be validated via live M4 Mac16,x trace before bare-metal H16 run.
+ */
+typedef struct apple_ane_h16_td_ext {
+    apple_ane_td_t base;             /* 32 bytes: H14-compatible common TD */
+    uint32_t       ext_magic_gen;    /* [7:0]=0xA6, [15:8]=ane_gen (16), [31:16]=dtype */
+    uint32_t       mpm_sid_mask;     /* Bit 0 (ane0) | Bit 11 (ane0-mpm) [IODT-verified SIDs] */
+    uint32_t       sram_tile_mask;   /* [HARDWARE-PENDING M4] 64 MiB SRAM tile allocation mask */
+    uint32_t       bf16_tile_cfg;    /* [HARDWARE-PENDING M4] BF16/FP16 tile precision mode */
+    uint32_t       aux_channel_mask; /* [HARDWARE-PENDING M4] aux_regs[0..3] channel mask */
+    uint32_t       hw_pending_rsvd[3]; /* Reserved / zeroed until M4 Gate N0 trace */
+} apple_ane_h16_td_ext_t;
+
+AANE_STATIC_ASSERT(sizeof(apple_ane_h16_td_ext_t) == 64u, ane_h16_td_512bit_64b);
 
 typedef struct apple_ane_ring_slot {
     bool           in_use;
@@ -336,6 +430,7 @@ typedef struct apple_ane_hw_config {
     bool     allow_pmgr_power;  /* True when driver is allowed to sequence PMGR domains */
     uint32_t watchdog_ms;       /* 0 => default APPLE_ANE_WATCHDOG_TIMEOUT_MS */
     uint32_t idle_d3_ms;        /* 0 => default APPLE_ANE_IDLE_D3_TIMEOUT_MS */
+    bool     el2_hw_ready;      /* True when EL2 HV_WIN_FLAG_ANE pre-powered PMGR & omitted PMGR1 BAR */
 } apple_ane_hw_config_t;
 
 typedef struct apple_ane_hw {
@@ -345,11 +440,13 @@ typedef struct apple_ane_hw {
     uint32_t                       bars_mapped_mask;
     bool                           el2_ane_enabled;
     bool                           allow_pmgr_power;
+    bool                           el2_hw_ready;
     uint32_t                       watchdog_ms;
     uint32_t                       idle_d3_ms;
 
-    /* Embedded 2-level 16 KiB DART-ANE engine */
+    /* Embedded 2-level 16 KiB DART-ANE engine & RTKit handshake state */
     apple_ane_dart_t               dart;
+    apple_ane_rtkit_state_t        rtkit;
 
     /* TQ submission ring & monotonic 64-bit fence tracking */
     apple_ane_ring_slot_t          ring[APPLE_ANE_RING_DEPTH];
@@ -385,10 +482,27 @@ apple_ane_status_t apple_ane_hw_exit_idle_d0(apple_ane_hw_t *hw, uint64_t now_ms
 apple_ane_status_t apple_ane_hw_maybe_idle_d3(apple_ane_hw_t *hw, uint64_t now_ms);
 apple_ane_status_t apple_ane_hw_shutdown(apple_ane_hw_t *hw);
 
-/* 256-bit TD construction, TQ submission, IRQ completion, fence & watchdog */
+/* Clean-room RTKit / preloaded firmware boot & TQ handshake */
+apple_ane_status_t apple_ane_rtkit_boot(apple_ane_hw_t *hw, uint64_t now_ms);
+apple_ane_status_t apple_ane_tq_handshake(const apple_ane_hw_t *hw, uint32_t queue_id);
+
+/* 256-bit H14 TD & 512-bit H16 Extended TD construction, submission, IRQ & watchdog */
 apple_ane_status_t apple_ane_td_build(apple_ane_td_t *td_out,
                                       const apple_ane_task_params_t *params,
                                       uint32_t task_tag);
+apple_ane_status_t apple_ane_td_validate_for_soc(const apple_ane_soc_profile_t *soc,
+                                                 const apple_ane_task_params_t *params,
+                                                 apple_ane_dtype_t dtype);
+apple_ane_status_t apple_ane_td_build_for_soc(apple_ane_td_t *td_out,
+                                              const apple_ane_soc_profile_t *soc,
+                                              const apple_ane_task_params_t *params,
+                                              apple_ane_dtype_t dtype,
+                                              uint32_t task_tag);
+apple_ane_status_t apple_ane_h16_td_ext_init(apple_ane_h16_td_ext_t *ext_out,
+                                             const apple_ane_soc_profile_t *soc,
+                                             const apple_ane_task_params_t *params,
+                                             apple_ane_dtype_t dtype,
+                                             uint32_t task_tag);
 apple_ane_status_t apple_ane_hw_submit_task(apple_ane_hw_t *hw,
                                             const apple_ane_task_params_t *params,
                                             uint64_t now_ms,
@@ -401,10 +515,15 @@ apple_ane_status_t apple_ane_hw_check_watchdog(apple_ane_hw_t *hw,
                                                bool *reset_performed_out);
 bool               apple_ane_hw_is_fence_signaled(const apple_ane_hw_t *hw, uint64_t fence);
 
-/* Shared IOCTL header validator & capability / stats snapshot helpers */
+/* Shared IOCTL header validator, surface transfer bounds check & telemetry snapshots */
 apple_ane_status_t apple_ane_validate_ioctl_hdr(const apple_ane_ioctl_hdr_t *hdr,
                                                 size_t actual_size,
                                                 size_t expected_size);
+apple_ane_status_t apple_ane_validate_surface_xfer(const apple_ane_surface_xfer_t *xfer,
+                                                   uint64_t surface_bytes,
+                                                   size_t input_bytes,
+                                                   size_t output_bytes,
+                                                   bool is_write);
 void               apple_ane_hw_fill_caps(const apple_ane_hw_t *hw,
                                           apple_ane_get_caps_t *caps);
 void               apple_ane_hw_fill_stats(const apple_ane_hw_t *hw,

@@ -8,15 +8,18 @@
  *  2. Honeykrisp agx_win32_drm_ioctl() translation for all Asahi DRM opcodes
  *     (including >16 VM_BIND chunking, GET_TIME 24MHz, GEM_BIND_OBJECT, SYNCOBJ)
  *  3. Vulkan ICD loader negotiation (v5..v7) & ProcAddr dispatch tables
- *  4. Instance & physical-device enumeration across Apple M2 (T8112 G14G)
- *     and Apple M4 Max (T6041 G16X)
+ *  4. Instance & physical-device enumeration across Apple M2 (T8112 G14G),
+ *     Apple M4 (T8132 G16G), Apple M4 Pro (T6040 G16S) & Apple M4 Max (T6041 G16X),
+ *     including adapter LUID filtering (vk_icdEnumerateAdapterPhysicalDevices)
  *  5. End-to-end VkDevice / Queue / BO / MapMemory / VM_BIND / CommandBuffer /
  *     Submit / Fence / Semaphore lifecycle
  *  6. End-to-end Win32 Surface & Swapchain WSI acquire + BLIT/WAIT present
  *  7. REAL Cross-Module Kernel Bridge ABI Integration Test linking
  *     ../../apple-agx/render3d/agx_drm_bridge.c directly behind AppleAgxVkIcd
  *     (verifying live UAT PTEs, P-max turbo boost, real FW packet retirement,
- *      and swapchain present on both M2 G14G and M4 Max G16X!)
+ *      and swapchain present on M2 G14G, M4 G16G, M4 Pro G16S & M4 Max G16X!)
+ * 11. ACPI HWID resolution (APG28112/APG28132/APG26040/APG26041 & APG0*) and
+ *     G16 40-bit vs G14 39-bit VA layout fallback when KMD leaves vm_end == 0
  */
 
 #include <assert.h>
@@ -147,6 +150,79 @@ static void mock_init_profile_m2(mock_apple_agx_backend_t *m) {
     m->params.max_gpu_cores               = 10u;
     m->params.uat_va_bits                 = 39u;
     m->params.uat_pa_bits                 = 40u;
+    m->next_vm_id                         = 1u;
+    m->next_bo_handle                     = 1u;
+    m->next_queue_id                      = 1u;
+    m->next_syncobj_handle                = 1u;
+    m->next_fence                         = 1ULL;
+}
+
+static void mock_init_profile_m4(mock_apple_agx_backend_t *m) {
+    memset(m, 0, sizeof(*m));
+    m->params.features                    = ASI_AGX_FEAT_SOFT_FAULTS |
+                                            ASI_AGX_FEAT_SUPPORTS_64KB_PAGES |
+                                            ASI_AGX_FEAT_SUPPORTS_LARGE_UAT |
+                                            ASI_AGX_FEAT_COHERENT_UNIFIED_MEM |
+                                            ASI_AGX_FEAT_64BIT_ATOMICS |
+                                            ASI_AGX_FEAT_HW_RAYTRACING |
+                                            ASI_AGX_FEAT_MESH_SHADERS |
+                                            ASI_AGX_FEAT_DYNAMIC_CACHING;
+    m->params.gpu_generation              = 16u;
+    m->params.gpu_variant                 = (uint32_t)'G';
+    m->params.gpu_revision                = 0x00u;
+    m->params.chip_id                     = 0x8132u; /* Apple M4 T8132 (Mac16,13) */
+    m->params.num_dies                    = 1u;
+    m->params.num_clusters_total          = 1u;
+    m->params.num_cores_per_cluster       = 10u;
+    m->params.max_frequency_khz           = 1470000u;
+    m->params.core_masks[0]               = 0x3FFULL;
+    m->params.vm_page_size                = ASI_AGX_VM_PAGE_SIZE;
+    m->params.max_commands_per_submission = ASI_AGX_MAX_COMMANDS_LIMIT;
+    m->params.vm_user_start               = 0x100000000ULL;
+    m->params.vm_user_end                 = 1ULL << 40u;
+    m->params.vm_kernel_min_size          = 0x10000000ULL;
+    m->params.timestamp_frequency_hz      = ASI_AGX_TIMESTAMP_FREQ_HZ;
+    m->params.max_attachments             = ASI_AGX_MAX_ATTACHMENTS;
+    m->params.max_gpu_cores               = 10u;
+    m->params.uat_va_bits                 = 40u;
+    m->params.uat_pa_bits                 = 42u;
+    m->next_vm_id                         = 1u;
+    m->next_bo_handle                     = 1u;
+    m->next_queue_id                      = 1u;
+    m->next_syncobj_handle                = 1u;
+    m->next_fence                         = 1ULL;
+}
+
+static void mock_init_profile_m4pro(mock_apple_agx_backend_t *m) {
+    memset(m, 0, sizeof(*m));
+    m->params.features                    = ASI_AGX_FEAT_SOFT_FAULTS |
+                                            ASI_AGX_FEAT_SUPPORTS_64KB_PAGES |
+                                            ASI_AGX_FEAT_SUPPORTS_LARGE_UAT |
+                                            ASI_AGX_FEAT_COHERENT_UNIFIED_MEM |
+                                            ASI_AGX_FEAT_64BIT_ATOMICS |
+                                            ASI_AGX_FEAT_HW_RAYTRACING |
+                                            ASI_AGX_FEAT_MESH_SHADERS |
+                                            ASI_AGX_FEAT_DYNAMIC_CACHING;
+    m->params.gpu_generation              = 16u;
+    m->params.gpu_variant                 = (uint32_t)'S';
+    m->params.gpu_revision                = 0x00u;
+    m->params.chip_id                     = 0x6040u; /* Apple M4 Pro T6040 */
+    m->params.num_dies                    = 1u;
+    m->params.num_clusters_total          = 2u;
+    m->params.num_cores_per_cluster       = 10u;
+    m->params.max_frequency_khz           = 1578000u;
+    m->params.core_masks[0]               = 0x3FFULL;
+    m->params.core_masks[1]               = 0x3FFULL;
+    m->params.vm_page_size                = ASI_AGX_VM_PAGE_SIZE;
+    m->params.max_commands_per_submission = ASI_AGX_MAX_COMMANDS_LIMIT;
+    m->params.vm_user_start               = 0x100000000ULL;
+    m->params.vm_user_end                 = 1ULL << 40u;
+    m->params.vm_kernel_min_size          = 0x10000000ULL;
+    m->params.timestamp_frequency_hz      = ASI_AGX_TIMESTAMP_FREQ_HZ;
+    m->params.max_attachments             = ASI_AGX_MAX_ATTACHMENTS;
+    m->params.max_gpu_cores               = 20u;
+    m->params.uat_va_bits                 = 40u;
+    m->params.uat_pa_bits                 = 42u;
     m->next_vm_id                         = 1u;
     m->next_bo_handle                     = 1u;
     m->next_queue_id                      = 1u;
@@ -797,7 +873,7 @@ static void test_vk_icd_loader_negotiation(void) {
 }
 
 /* =========================================================================
- * Test 4: Instance & Physical Device Enumeration on M2 & M4 Max
+ * Test 4: Instance & Physical Device Enumeration on M2 & M4 Family
  * ========================================================================= */
 
 static void verify_soc_enumeration(const agx_win32_transport_ops_t *ops,
@@ -805,6 +881,7 @@ static void verify_soc_enumeration(const agx_win32_transport_ops_t *ops,
                                    uint32_t expected_device_id,
                                    const char *expected_name,
                                    VkDeviceSize expected_heap_bytes,
+                                   VkDeviceSize expected_sparse_va_bytes,
                                    VkBool32 expected_int64_atomics) {
     agx_vk_icd_set_transport_override(ops, ctx);
 
@@ -824,11 +901,28 @@ static void verify_soc_enumeration(const agx_win32_transport_ops_t *ops,
     assert(vkCreateInstance(&ici, NULL, &inst) == VK_SUCCESS);
     assert(((const VK_LOADER_DATA *)inst)->loaderMagic == ICD_LOADER_MAGIC);
 
+    /* Verify Windows WDDM adapter LUID filtering (vk_icdEnumerateAdapterPhysicalDevices) */
+    const uint64_t synthetic_luid = 0x000000010000A600ULL | (uint64_t)expected_device_id;
+    agx_vk_icd_set_adapter_luid_for_test(inst, synthetic_luid, true);
+
     uint32_t pd_count = 0u;
+    VkPhysicalDevice pd_luid = NULL;
+    assert(vk_icdEnumerateAdapterPhysicalDevices(inst, synthetic_luid ^ 1ULL,
+                                                 &pd_count, NULL) == VK_SUCCESS);
+    assert(pd_count == 0u);
+    assert(vk_icdEnumerateAdapterPhysicalDevices(inst, 0ULL,
+                                                 &pd_count, NULL) == VK_SUCCESS);
+    assert(pd_count == 1u);
+    assert(vk_icdEnumerateAdapterPhysicalDevices(inst, synthetic_luid,
+                                                 &pd_count, &pd_luid) == VK_SUCCESS);
+    assert(pd_count == 1u && pd_luid != NULL);
+
+    pd_count = 0u;
     assert(vkEnumeratePhysicalDevices(inst, &pd_count, NULL) == VK_SUCCESS);
     assert(pd_count == 1u);
     VkPhysicalDevice pd = NULL;
     assert(vkEnumeratePhysicalDevices(inst, &pd_count, &pd) == VK_SUCCESS);
+    assert(pd == pd_luid);
     assert(((const VK_LOADER_DATA *)pd)->loaderMagic == ICD_LOADER_MAGIC);
 
     VkPhysicalDeviceVulkan13Properties p13;
@@ -855,8 +949,13 @@ static void verify_soc_enumeration(const agx_win32_transport_ops_t *ops,
     assert(p2.properties.vendorID == APPLE_VENDOR_ID);
     assert(p2.properties.deviceID == expected_device_id);
     assert(strcmp(p2.properties.deviceName, expected_name) == 0);
+    assert(p2.properties.limits.sparseAddressSpaceSize == expected_sparse_va_bytes);
     assert(drv.driverID == VK_DRIVER_ID_MESA_HONEYKRISP);
     assert(p11.subgroupSize == 32u);
+    assert(p11.deviceLUIDValid == VK_TRUE);
+    uint64_t reported_luid = 0ULL;
+    memcpy(&reported_luid, p11.deviceLUID, sizeof(reported_luid));
+    assert(reported_luid == synthetic_luid);
 
     VkPhysicalDeviceVulkan13Features f13;
     VkPhysicalDeviceVulkan12Features f12;
@@ -874,6 +973,7 @@ static void verify_soc_enumeration(const agx_win32_transport_ops_t *ops,
     assert(f12.descriptorIndexing == VK_TRUE);
     assert(f12.timelineSemaphore == VK_TRUE);
     assert(f12.shaderBufferInt64Atomics == expected_int64_atomics);
+    assert(f12.shaderSharedInt64Atomics == expected_int64_atomics);
     assert(f13.dynamicRendering == VK_TRUE);
     assert(f13.synchronization2 == VK_TRUE);
 
@@ -886,24 +986,45 @@ static void verify_soc_enumeration(const agx_win32_transport_ops_t *ops,
     agx_vk_icd_set_transport_override(NULL, NULL);
 }
 
-static void test_vk_enumeration_m2_and_m4max(void) {
-    printf("[TEST 4] Vulkan enumeration on Apple M2 (T8112 G14G) & M4 Max (T6041 G16X)...\n");
+static void test_vk_enumeration_m2_and_m4_family(void) {
+    printf("[TEST 4] Vulkan enumeration on M2 (T8112), M4 (T8132), M4 Pro (T6040) & M4 Max (T6041)...\n");
+
+    const VkDeviceSize va_39b = (1ULL << 39u) - 0x100000000ULL;
+    const VkDeviceSize va_40b = (1ULL << 40u) - 0x100000000ULL;
 
     mock_apple_agx_backend_t m2;
     mock_init_profile_m2(&m2);
     verify_soc_enumeration(&k_mock_transport, &m2, 0x8112u,
                            "Apple M2 (AGX G14G)",
-                           8ULL * 1024ULL * 1024ULL * 1024ULL, VK_FALSE);
+                           8ULL * 1024ULL * 1024ULL * 1024ULL,
+                           va_39b, VK_FALSE);
     mock_cleanup_backend(&m2);
+
+    mock_apple_agx_backend_t m4;
+    mock_init_profile_m4(&m4);
+    verify_soc_enumeration(&k_mock_transport, &m4, 0x8132u,
+                           "Apple M4 (AGX G16G)",
+                           8ULL * 1024ULL * 1024ULL * 1024ULL,
+                           va_40b, VK_TRUE);
+    mock_cleanup_backend(&m4);
+
+    mock_apple_agx_backend_t m4pro;
+    mock_init_profile_m4pro(&m4pro);
+    verify_soc_enumeration(&k_mock_transport, &m4pro, 0x6040u,
+                           "Apple M4 Pro (AGX G16S)",
+                           16ULL * 1024ULL * 1024ULL * 1024ULL,
+                           va_40b, VK_TRUE);
+    mock_cleanup_backend(&m4pro);
 
     mock_apple_agx_backend_t m4max;
     mock_init_profile_m4max(&m4max);
     verify_soc_enumeration(&k_mock_transport, &m4max, 0x6041u,
                            "Apple M4 Max (AGX G16X)",
-                           32ULL * 1024ULL * 1024ULL * 1024ULL, VK_TRUE);
+                           32ULL * 1024ULL * 1024ULL * 1024ULL,
+                           va_40b, VK_TRUE);
     mock_cleanup_backend(&m4max);
 
-    printf("  PASS\n");
+    printf("  PASS (T8112 G14G + T8132 G16G + T6040 G16S + T6041 G16X + LUID filtering verified)\n");
 }
 
 /* =========================================================================
@@ -1251,7 +1372,10 @@ static const agx_win32_transport_ops_t k_real_kmd_transport = {
 };
 
 static void run_real_kernel_bridge_integration(agx_profile_id_t profile_id,
-                                               const char *expected_vk_name) {
+                                               const char *expected_vk_name,
+                                               uint32_t swapchain_w,
+                                               uint32_t swapchain_h,
+                                               uint32_t expected_va_bits) {
     real_kmd_harness_t *h = (real_kmd_harness_t *)calloc(1u, sizeof(*h));
     assert(h != NULL);
     h->leaf_pool = (agx_uat_leaf_table_t *)calloc(AGX_DRM_DEFAULT_LEAF_POOL,
@@ -1260,6 +1384,7 @@ static void run_real_kernel_bridge_integration(agx_profile_id_t profile_id,
 
     h->profile = agx_hw_profile_by_id(profile_id);
     assert(h->profile != NULL);
+    assert(h->profile->uat_va_bits == expected_va_bits);
     h->now_ms = 1000ULL;
 
     /* 1. Initialize REAL UAT VMID1 + Context Manager */
@@ -1315,6 +1440,8 @@ static void run_real_kernel_bridge_integration(agx_profile_id_t profile_id,
     assert(props.vendorID == APPLE_VENDOR_ID);
     assert(props.deviceID == h->profile->chip_id);
     assert(strcmp(props.deviceName, expected_vk_name) == 0);
+    assert(props.limits.sparseAddressSpaceSize ==
+           ((1ULL << expected_va_bits) - AGX_DRM_USER_VA_START));
 
     float prio = 1.0f;
     VkDeviceQueueCreateInfo qci = {
@@ -1443,6 +1570,7 @@ static void run_real_kernel_bridge_integration(agx_profile_id_t profile_id,
     };
     VkSurfaceKHR surf = VK_NULL_HANDLE;
     assert(vkCreateWin32SurfaceKHR(inst, &wsci, NULL, &surf) == VK_SUCCESS);
+    agx_vk_icd_set_surface_extent_for_test(surf, swapchain_w, swapchain_h);
 
     VkSwapchainCreateInfoKHR scci = {
         .sType            = VK_STRUCTURE_TYPE_SWAPCHAIN_CREATE_INFO_KHR,
@@ -1450,7 +1578,7 @@ static void run_real_kernel_bridge_integration(agx_profile_id_t profile_id,
         .minImageCount    = 2u,
         .imageFormat      = VK_FORMAT_B8G8R8A8_UNORM,
         .imageColorSpace  = VK_COLOR_SPACE_SRGB_NONLINEAR_KHR,
-        .imageExtent      = { 1280u, 720u },
+        .imageExtent      = { swapchain_w, swapchain_h },
         .imageArrayLayers = 1u,
         .imageUsage       = VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT,
         .preTransform     = VK_SURFACE_TRANSFORM_IDENTITY_BIT_KHR,
@@ -1504,9 +1632,11 @@ static void run_real_kernel_bridge_integration(agx_profile_id_t profile_id,
 
 static void test_real_kernel_bridge_end_to_end(void) {
     printf("[TEST 7] REAL Cross-Module ABI Integration (AppleAgxVkIcd <-> agx_drm_bridge.c)...\n");
-    run_real_kernel_bridge_integration(AGX_PROFILE_G14G_T8112, "Apple M2 (AGX G14G)");
-    run_real_kernel_bridge_integration(AGX_PROFILE_G16X_T6041, "Apple M4 Max (AGX G16X)");
-    printf("  PASS (M2 G14G + M4 Max G16X: real UAT PTEs, P-max boost, FW retirement & BLIT present!)\n");
+    run_real_kernel_bridge_integration(AGX_PROFILE_G14G_T8112, "Apple M2 (AGX G14G)",      2560u, 1664u, 39u);
+    run_real_kernel_bridge_integration(AGX_PROFILE_G16G_T8132, "Apple M4 (AGX G16G)",      2880u, 1864u, 40u);
+    run_real_kernel_bridge_integration(AGX_PROFILE_G16S_T6040, "Apple M4 Pro (AGX G16S)",  3024u, 1964u, 40u);
+    run_real_kernel_bridge_integration(AGX_PROFILE_G16X_T6041, "Apple M4 Max (AGX G16X)",  3456u, 2234u, 40u);
+    printf("  PASS (M2 G14G + M4 G16G [2880x1864] + M4 Pro G16S + M4 Max G16X: real UAT PTEs, P-max boost, FW retirement & BLIT present!)\n");
 }
 
 /* =========================================================================
@@ -2062,18 +2192,97 @@ static void test_multithreaded_vulkan_stress(void) {
     printf("  PASS (4 threads x 20 cycles = 160 submits / 80 presents, zero races/leaks)\n");
 }
 
+/* =========================================================================
+ * Test 11: ACPI HWID Resolution (APG2* / APG0*) & G16 40-bit VA Fallback
+ * ========================================================================= */
+
+static void test_soc_hwid_and_g16_va_fallback(void) {
+    printf("[TEST 11] ACPI HWID resolution (APG28112/APG28132/APG26040/APG26041) & G16 40-bit VA fallback...\n");
+
+    assert(agx_win32_soc_info_count() >= 14u);
+    assert(agx_win32_soc_info_at(agx_win32_soc_info_count()) == NULL);
+    assert(agx_win32_soc_info_by_chip_id(0xFFFFu) == NULL);
+    assert(agx_win32_soc_info_by_hwid(NULL) == NULL);
+    assert(agx_win32_soc_info_by_hwid("") == NULL);
+    assert(agx_win32_soc_info_by_hwid("ACPI\\PNP0A08") == NULL);
+
+    /* Verify M2 T8112 + M4 T8132/T6040/T6041 ACPI WDDM (APG2*), KMDOD (APG0*), PnP & legacy HIDs */
+    const agx_win32_soc_info_t *s_m2 = agx_win32_soc_info_by_hwid("ACPI\\APG28112");
+    assert(s_m2 != NULL && s_m2->chip_id == 0x8112u && s_m2->uat_va_bits == 39u && s_m2->uat_pa_bits == 40u);
+    assert(agx_win32_soc_info_by_hwid("acpi\\ven_apg2&dev_8112\\0") == s_m2);
+    assert(agx_win32_soc_info_by_hwid("APG08112") == s_m2);
+    assert(agx_win32_soc_info_by_hwid("ACPI\\APPL8112_GPU") == s_m2);
+
+    const agx_win32_soc_info_t *s_m4 = agx_win32_soc_info_by_hwid("ACPI\\APG28132");
+    assert(s_m4 != NULL && s_m4->chip_id == 0x8132u && s_m4->gpu_generation == 16u &&
+           s_m4->gpu_variant == (uint32_t)'G' && s_m4->uat_va_bits == 40u && s_m4->uat_pa_bits == 42u);
+    assert(agx_win32_soc_info_by_hwid("APG28132") == s_m4);
+    assert(agx_win32_soc_info_by_hwid("ACPI\\VEN_APG2&DEV_8132") == s_m4);
+    assert(agx_win32_soc_info_by_hwid("ACPI\\APG08132") == s_m4);
+    assert(agx_win32_soc_info_by_hwid("ACPI\\APPL8132_GPU") == s_m4);
+
+    const agx_win32_soc_info_t *s_m4pro = agx_win32_soc_info_by_hwid("ACPI\\APG26040");
+    assert(s_m4pro != NULL && s_m4pro->chip_id == 0x6040u && s_m4pro->gpu_generation == 16u &&
+           s_m4pro->gpu_variant == (uint32_t)'S' && s_m4pro->uat_va_bits == 40u && s_m4pro->default_clusters == 2u);
+    assert(agx_win32_soc_info_by_hwid("ACPI\\VEN_APG2&DEV_6040") == s_m4pro);
+    assert(agx_win32_soc_info_by_hwid("APG06040") == s_m4pro);
+
+    const agx_win32_soc_info_t *s_m4max = agx_win32_soc_info_by_hwid("ACPI\\APG26041");
+    assert(s_m4max != NULL && s_m4max->chip_id == 0x6041u && s_m4max->gpu_generation == 16u &&
+           s_m4max->gpu_variant == (uint32_t)'X' && s_m4max->uat_va_bits == 40u && s_m4max->default_clusters == 4u);
+    assert(agx_win32_soc_info_by_hwid("ACPI\\VEN_APG0&DEV_6041") == s_m4max);
+
+    /* Verify G16 40-bit vs G14 39-bit VA layout fallback when KMD reports vm_user_end == 0 */
+    mock_apple_agx_backend_t m4_zero_va;
+    mock_init_profile_m4(&m4_zero_va);
+    m4_zero_va.params.vm_user_start      = 0ULL;
+    m4_zero_va.params.vm_user_end        = 0ULL;
+    m4_zero_va.params.vm_kernel_min_size = 0ULL;
+    m4_zero_va.params.uat_va_bits        = 0u;
+
+    agx_win32_device_t dev_m4;
+    assert(agx_win32_device_open(&dev_m4, &k_mock_transport, &m4_zero_va) == (int)ASI_AGX_OK);
+    assert(dev_m4.kmd_params.uat_va_bits == 40u);
+    assert(dev_m4.params.vm_start == 0x100000000ULL);
+    assert(dev_m4.params.vm_end == (1ULL << 40u));
+    assert(dev_m4.va_kernel_end == (1ULL << 40u));
+    assert(dev_m4.va_kernel_start == (1ULL << 40u) - 0x10000000ULL);
+    assert(dev_m4.va_usc_base == 0x100000000ULL);
+    assert(dev_m4.va_user_base == 0x200000000ULL);
+    agx_win32_device_close(&dev_m4);
+    mock_cleanup_backend(&m4_zero_va);
+
+    mock_apple_agx_backend_t m2_zero_va;
+    mock_init_profile_m2(&m2_zero_va);
+    m2_zero_va.params.vm_user_start      = 0ULL;
+    m2_zero_va.params.vm_user_end        = 0ULL;
+    m2_zero_va.params.vm_kernel_min_size = 0ULL;
+    m2_zero_va.params.uat_va_bits        = 0u;
+
+    agx_win32_device_t dev_m2;
+    assert(agx_win32_device_open(&dev_m2, &k_mock_transport, &m2_zero_va) == (int)ASI_AGX_OK);
+    assert(dev_m2.kmd_params.uat_va_bits == 39u);
+    assert(dev_m2.params.vm_end == (1ULL << 39u));
+    assert(dev_m2.va_kernel_end == (1ULL << 39u));
+    agx_win32_device_close(&dev_m2);
+    mock_cleanup_backend(&m2_zero_va);
+
+    printf("  PASS (APG28112/APG28132/APG26040/APG26041 + G16 40-bit / G14 39-bit VA fallback verified)\n");
+}
+
 int main(void) {
     printf("=== Apple AGX Windows ARM64 Winsys & Vulkan 1.3 ICD Test Suite ===\n");
     test_uapi_abi_layouts();
     test_winsys_drm_ioctl_all_opcodes();
     test_vk_icd_loader_negotiation();
-    test_vk_enumeration_m2_and_m4max();
+    test_vk_enumeration_m2_and_m4_family();
     test_vk_device_bo_vm_bind_submit_fence();
     test_vk_win32_surface_and_swapchain();
     test_real_kernel_bridge_end_to_end();
     test_absent_kmd_graceful_degradation();
     test_edge_cases_null_handles_minimized_overflows();
     test_multithreaded_vulkan_stress();
-    printf("=== ALL 10 TEST SUITES PASSED (0 errors, ASan+UBSan clean, REAL KMD ABI verified) ===\n");
+    test_soc_hwid_and_g16_va_fallback();
+    printf("=== ALL 11 TEST SUITES PASSED (0 errors, ASan+UBSan clean, REAL KMD ABI verified) ===\n");
     return 0;
 }

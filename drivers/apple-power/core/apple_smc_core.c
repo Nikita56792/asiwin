@@ -1334,6 +1334,18 @@ static apple_smc_status_t smc_write_fan_target(apple_smc_dev_t *smc, uint8_t fan
         return st;
     }
 
+    /* Inspect hardware F*Tg key type (flt vs fpe2) with integer bit-packing (ZERO FPU). */
+    apple_smc_key_info_t info;
+    if (apple_smc_get_key_info(smc, tg_key, &info) == APPLE_SMC_OK &&
+        info.type_fourcc == APPLE_SMC_TYPE_FPE2) {
+        uint32_t clamped = (rpm > 16383u) ? 16383u : rpm;
+        uint16_t fpe2_be = (uint16_t)(clamped << 2);
+        uint8_t fpe2_bytes[2];
+        fpe2_bytes[0] = (uint8_t)((fpe2_be >> 8) & 0xFFu);
+        fpe2_bytes[1] = (uint8_t)(fpe2_be & 0xFFu);
+        return apple_smc_write_key(smc, tg_key, fpe2_bytes, sizeof(fpe2_bytes));
+    }
+
     uint8_t flt_bytes[4];
     apple_smc_encode_flt_u32(rpm, flt_bytes);
     return apple_smc_write_key(smc, tg_key, flt_bytes, sizeof(flt_bytes));

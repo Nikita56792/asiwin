@@ -82,6 +82,8 @@ class ProfileContract:
     aud_irqs: tuple[int, ...] = ()
     smc_irq: int | None = None
     cppc_clusters: tuple[tuple[int, int, int, int, int, int], ...] = ()
+    ucm_expected_bars: tuple[tuple[int, int], ...] = ()
+    awfl_core_gated: bool = False
 
 
 PROFILES: dict[str, ProfileContract] = {
@@ -169,6 +171,15 @@ PROFILES: dict[str, ProfileContract] = {
             (4512, 2890, 1668, 700, 700, 2890),
             (4512, 2890, 1668, 700, 700, 2890),
         ),
+        ucm_expected_bars=(
+            (0x509188000, 0x4000),
+            (0x509184000, 0x4000),
+            (0x509180000, 0x4000),
+            (0x509198000, 0x4000),
+            (0x509194000, 0x4000),
+            (0x509190000, 0x4000),
+        ),
+        awfl_core_gated=True,
     ),
     "t6041-14c": ProfileContract(
         name="Apple M4 Max (T6041, 14-core 4E+5P+5P)",
@@ -254,6 +265,15 @@ PROFILES: dict[str, ProfileContract] = {
             (4512, 2890, 1668, 700, 700, 2890),
             (4512, 2890, 1668, 700, 700, 2890),
         ),
+        ucm_expected_bars=(
+            (0x509188000, 0x4000),
+            (0x509184000, 0x4000),
+            (0x509180000, 0x4000),
+            (0x509198000, 0x4000),
+            (0x509194000, 0x4000),
+            (0x509190000, 0x4000),
+        ),
+        awfl_core_gated=True,
     ),
     "t6040-14c": ProfileContract(
         name="Apple M4 Pro (T6040, 14-core 4E+5P+5P)",
@@ -339,6 +359,15 @@ PROFILES: dict[str, ProfileContract] = {
             (4512, 2890, 1668, 700, 700, 2890),
             (4512, 2890, 1668, 700, 700, 2890),
         ),
+        ucm_expected_bars=(
+            (0x509188000, 0x4000),
+            (0x509184000, 0x4000),
+            (0x509180000, 0x4000),
+            (0x509198000, 0x4000),
+            (0x509194000, 0x4000),
+            (0x509190000, 0x4000),
+        ),
+        awfl_core_gated=True,
     ),
     "t6040-12c": ProfileContract(
         name="Apple M4 Pro (T6040, 12-core 4E+4P+4P)",
@@ -424,6 +453,15 @@ PROFILES: dict[str, ProfileContract] = {
             (4512, 2890, 1668, 700, 700, 2890),
             (4512, 2890, 1668, 700, 700, 2890),
         ),
+        ucm_expected_bars=(
+            (0x509188000, 0x4000),
+            (0x509184000, 0x4000),
+            (0x509180000, 0x4000),
+            (0x509198000, 0x4000),
+            (0x509194000, 0x4000),
+            (0x509190000, 0x4000),
+        ),
+        awfl_core_gated=True,
     ),
     "t8132-10c": ProfileContract(
         name="Apple M4 (T8132, 10-core 6E+4P)",
@@ -460,49 +498,49 @@ PROFILES: dict[str, ProfileContract] = {
         ans_hid="APPL8132",
         ans_cid="APPL0003",
         extra_devices=("XHC1", "XHC2", "AUD0", "PEP0", "SMC0", "UCM0", "CON0", "CON1", "CAM0", "ATC0", "ATC1", "MED0", "ANE0"),
-        xhc1_base=0x0A280000,
+        xhc1_base=0x40A280000,
         xhc1_irq=704,
         cam_hid="APC08132",
-        cam_base=0x480000000,
+        cam_base=0x48C000000,
         cam_size=0x28C0000,
         cam_irq=715,
         agx_irq=714,
-        atc0_base=0x382A90000,
-        atc1_base=0x38AA90000,
+        atc0_base=0x402A90000,
+        atc1_base=0x40AA90000,
         max_irq_1019=True,
         pm_profile=2,
         has_el2_sensor=True,
         cam_expected_bars=(
-            (0x480000000, 0x28C0000),
-            (0x380700000, 0x402C),
-            (0x4828C0000, 0xC000),
+            (0x48C000000, 0x28C0000),
+            (0x380700000, 0x18000),
+            (0x48E8C0000, 0xC000),
         ),
         med_hid="APM08132",
         med_cid="APPL000E",
         med_expected_bars=(
-            (0x268000000, 0x01010000),
-            (0x269010000, 0x0000C000),
-            (0x26901C000, 0x003E8000),
-            (0x267100000, 0x0045C000),
-            (0x267800000, 0x00800000),
-            (0x267050000, 0x00008000),
-            (0x267030000, 0x0000C000),
-            (0x267040000, 0x0000C000),
-            (0x265000000, 0x00004000),
-            (0x265004000, 0x00004000),
-            (0x265008000, 0x00004000),
-            (0x26500C000, 0x00004000),
+            (0x3A0000000, 0x01020000),
+            (0x3A1020000, 0x00020000),
+            (0x3A1040000, 0x003C4000),
+            (0x421100000, 0x0045C000),
+            (0x421800000, 0x00800000),
+            (0x421050000, 0x00004000),
+            (0x421080000, 0x0000C000),
+            (0x4210A0000, 0x0000C000),
+            (0x3A5000000, 0x00004000),
+            (0x3A5020000, 0x0000C000),
+            (0x3A5060000, 0x00004000),
+            (0x3A5080000, 0x0000C000),
         ),
         med_irqs=(719, 720, 721),
         ane_hid="APN08132",
         ane_cid="APPL8900",
         ane_expected_bars=(
-            (0x384000000, 0x01800000),
-            (0x385800000, 0x0000C000),
-            (0x385820000, 0x0000C000),
-            (0x385840000, 0x0000C000),
-            (0x385810000, 0x00004000),
-            (0x380720000, 0x00004000),
+            (0x500000000, 0x01800000),
+            (0x501800000, 0x0000C000),
+            (0x501820000, 0x0000C000),
+            (0x501840000, 0x0000C000),
+            (0x501810000, 0x00004000),
+            (0x380724000, 0x00004000),
         ),
         ane_irqs=(722,),
         reserved_spis=(718,),
@@ -511,6 +549,15 @@ PROFILES: dict[str, ProfileContract] = {
             (2890, 2890, 1320, 700, 700, 2890),
             (4408, 2890, 1668, 700, 700, 2890),
         ),
+        ucm_expected_bars=(
+            (0x388908000, 0x4000),
+            (0x388904000, 0x4000),
+            (0x388900000, 0x4000),
+            (0x388A08000, 0x4000),
+            (0x388A04000, 0x4000),
+            (0x388A00000, 0x4000),
+        ),
+        awfl_core_gated=True,
     ),
     "t8112-8c": ProfileContract(
         name="Apple M2 (T8112, 8-core 4E+4P)",
@@ -1589,6 +1636,31 @@ def check_dsdt_and_roundtrip(
             _, _, smc_gsivs, _ = aml_resources(data, found["SMC0"], "_CRS")
             ck.check(smc_gsivs == [prof.smc_irq],
                      f"DSDT: SMC0 I2A recv-not-empty IRQ {smc_gsivs} == [{prof.smc_irq}]")
+
+        if prof.awfl_core_gated and prof.has_el2_sensor:
+            for dname, mask_byte in (("XHC2", 0x02), ("ANS0", 0x04), ("AINP", 0x08)):
+                dev = found[dname]
+                ck.check(aml_method_return(data, dev, "_STA") == 0x00,
+                         f"DSDT: {dname} safe-default _STA == 0x00 (AWFL-gated)")
+                dslice = data[dev["name_end"]:dev["end"]]
+                ck.check(b"AWFL" in dslice and bytes([0x0A, mask_byte]) in dslice,
+                         f"DSDT: {dname} _STA dynamically gated on AWFL bit 0x{mask_byte:02X}")
+
+        if prof.ucm_expected_bars and "UCM0" in found:
+            ucm0 = found["UCM0"]
+            ck.check(aml_string(data, ucm0, "_HID") == "APPL0008", "DSDT: UCM0 _HID == 'APPL0008'")
+            ck.check(aml_method_return(data, ucm0, "_STA") == 0x00,
+                     "DSDT: UCM0 safe-default _STA == 0x00 (AWFL Power-gated)")
+            ucm_slice = data[ucm0["name_end"]:ucm0["end"]]
+            ck.check(b"AWFL" in ucm_slice and struct.pack("<I", 0x00020000) in ucm_slice,
+                     "DSDT: UCM0 _STA gated on AWFL Power bit (0x00020000)")
+            umems, ucache, ugsivs, _ = aml_resources(data, ucm0, "_CRS")
+            want_ucm = [(b, b + s - 1, 0, s) for b, s in prof.ucm_expected_bars]
+            ck.check(umems == want_ucm,
+                     f"DSDT: UCM0 exposes all {len(want_ucm)} SPMI ACE3 BARs")
+            ck.check(all(c == 0 for c in ucache) and len(ucache) == len(want_ucm),
+                     "DSDT: UCM0 _CRS is NonCacheable (nGnRE-safe)")
+            ck.check(ugsivs == [], f"DSDT: UCM0 exposes no colliding IRQ (found {ugsivs})")
 
         if prof.has_el2_sensor:
             # Verify 10-byte patchable AWFL marker (0x08 'A' 'W' 'F' 'L' 0x0C <0xA5000000 LE>)

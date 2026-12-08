@@ -725,6 +725,15 @@ static void test_mcfg_dbg2_and_dynamic_sku(void)
         CHECK(ASI_VUART0_BASE == 0xF400C000ULL, "ASI_VUART0_BASE == 0xF400C000");
         CHECK(SENR_CAP_VUART_PL011 == (1u << 8), "SENR_CAP_VUART_PL011 == BIT(8)");
         CHECK(SENR_CAP_STANDALONE_XHC0 == (1u << 9), "SENR_CAP_STANDALONE_XHC0 == BIT(9)");
+        CHECK(ASI_ACPI_AWFL_XHC2 == (1u << 1), "ASI_ACPI_AWFL_XHC2 == BIT(1)");
+        CHECK(ASI_ACPI_AWFL_ANS == (1u << 2), "ASI_ACPI_AWFL_ANS == BIT(2)");
+        CHECK(ASI_ACPI_AWFL_INPUT == (1u << 3), "ASI_ACPI_AWFL_INPUT == BIT(3)");
+        CHECK(ASI_ACPI_AWFL_CORE_MASK == 0x0000000Eu, "ASI_ACPI_AWFL_CORE_MASK == 0x0E");
+        CHECK(ASI_ACPI_AWFL_ALL_MASK == 0x00FF000Eu, "ASI_ACPI_AWFL_ALL_MASK == 0x00FF000E");
+        CHECK(ASI_EL2_FLGL_XHCI == (1u << 1), "ASI_EL2_FLGL_XHCI == BIT(1)");
+        CHECK(ASI_EL2_FLGL_ANS == (1u << 2), "ASI_EL2_FLGL_ANS == BIT(2)");
+        CHECK(ASI_EL2_FLGL_MTP == (1u << 3), "ASI_EL2_FLGL_MTP == BIT(3)");
+        CHECK(ASI_EL2_FLGL_POWER == (1u << 7), "ASI_EL2_FLGL_POWER == BIT(7)");
         CHECK(ASI_ACPI_AWFL_XHC0 == (1u << 21), "ASI_ACPI_AWFL_XHC0 == BIT(21)");
         CHECK(ASI_ACPI_AWFL_MEDIA == (1u << 22), "ASI_ACPI_AWFL_MEDIA == BIT(22)");
         CHECK(ASI_ACPI_AWFL_ANE == (1u << 23), "ASI_ACPI_AWFL_ANE == BIT(23)");
@@ -806,6 +815,24 @@ static void test_all_builtin_profiles(void)
                   strstr(asl, "Device (GED0)") != NULL &&
                   strstr(asl, "Device (CON0)") != NULL,
                   "t8132-10c DSDT exposes full M4 device parity");
+            CHECK(strstr(asl, "\\_SB.AWFL & 0x00000002") != NULL &&
+                  strstr(asl, "\\_SB.AWFL & 0x00000004") != NULL &&
+                  strstr(asl, "\\_SB.AWFL & 0x00000008") != NULL,
+                  "t8132-10c DSDT gates XHC2 (0x02), ANS0 (0x04), AINP (0x08) dynamically on AWFL");
+            CHECK(strstr(asl, "0x000000040A280000") != NULL &&
+                  strstr(asl, "0x0000000394B14000") != NULL &&
+                  strstr(asl, "0x0000000394600000") != NULL &&
+                  strstr(asl, "0x00000004C5CC0000") != NULL &&
+                  strstr(asl, "0x0000000481600000") != NULL &&
+                  strstr(asl, "0x0000000300000000") != NULL &&
+                  strstr(asl, "0x000000038C600000") != NULL &&
+                  strstr(asl, "0x0000000388908000") != NULL &&
+                  strstr(asl, "0x0000000388A00000") != NULL &&
+                  strstr(asl, "0x000000048C000000") != NULL &&
+                  strstr(asl, "0x0000000402A90000") != NULL &&
+                  strstr(asl, "0x000000040AA90000") != NULL &&
+                  strstr(asl, "0x0000000500000000") != NULL,
+                  "t8132-10c DSDT uses live Mac16,13 verified silicon MMIO addresses (including 6x UCM0 SPMI BARs)");
 
             ln = asi_build_dsdt_asl(asl, sizeof asl, p6040_14);
             CHECK(ln > 0 && strstr(asl, "Name (_HID, \"APPL6040\")") != NULL &&
@@ -814,15 +841,39 @@ static void test_all_builtin_profiles(void)
                   strstr(asl, "Name (_HID, \"APC06040\")") != NULL &&
                   strstr(asl, "Name (_HID, \"APM06040\")") != NULL &&
                   strstr(asl, "Name (_HID, \"APN06040\")") != NULL &&
-                  strstr(asl, "Device (GED0)") != NULL,
-                  "t6040-14c DSDT exposes full M4 Pro device parity");
+                  strstr(asl, "Device (GED0)") != NULL &&
+                  strstr(asl, "\\_SB.AWFL & 0x00000002") != NULL &&
+                  strstr(asl, "\\_SB.AWFL & 0x00000004") != NULL &&
+                  strstr(asl, "\\_SB.AWFL & 0x00000008") != NULL &&
+                  strstr(asl, "0x0000000509188000") != NULL &&
+                  strstr(asl, "0x0000000509190000") != NULL,
+                  "t6040-14c DSDT exposes full M4 Pro device parity, AWFL core gating, and 6x UCM0 SPMI BARs");
 
             ln = asi_build_dsdt_asl(asl, sizeof asl, p6041_16);
             CHECK(ln > 0 && strstr(asl, "Name (_HID, \"APM06041\")") != NULL &&
                   strstr(asl, "Name (_HID, \"APN06041\")") != NULL &&
+                  strstr(asl, "\\_SB.AWFL & 0x00000002") != NULL &&
+                  strstr(asl, "\\_SB.AWFL & 0x00000004") != NULL &&
+                  strstr(asl, "\\_SB.AWFL & 0x00000008") != NULL &&
                   strstr(asl, "\\_SB.AWFL & 0x00400000") != NULL &&
-                  strstr(asl, "\\_SB.AWFL & 0x00800000") != NULL,
-                  "t6041-16c DSDT exposes AWFL-gated MED0 (APM06041) and ANE0 (APN06041)");
+                  strstr(asl, "\\_SB.AWFL & 0x00800000") != NULL &&
+                  strstr(asl, "0x0000000509188000") != NULL &&
+                  strstr(asl, "0x0000000509184000") != NULL &&
+                  strstr(asl, "0x0000000509180000") != NULL &&
+                  strstr(asl, "0x0000000509198000") != NULL &&
+                  strstr(asl, "0x0000000509194000") != NULL &&
+                  strstr(asl, "0x0000000509190000") != NULL,
+                  "t6041-16c DSDT exposes AWFL core gating (XHC2/ANS0/AINP), MED0/ANE0, and 6x Mac16,5 UCM0 SPMI BARs");
+            {
+                const char *atc0_m4 = strstr(asl, "Device (ATC0)");
+                const char *atc1_m4 = strstr(asl, "Device (ATC1)");
+                CHECK(atc0_m4 != NULL && atc1_m4 != NULL && atc0_m4 < atc1_m4, "t6041-16c emits ATC0 before ATC1");
+                if (atc0_m4 && atc1_m4) {
+                    const char *awfl_in_atc0 = strstr(atc0_m4, "AWFL");
+                    CHECK(awfl_in_atc0 == NULL || awfl_in_atc0 > atc1_m4,
+                          "t6041-16c ATC0 (Port 0 debug tether) is NEVER gated on AWFL");
+                }
+            }
         }
     }
 

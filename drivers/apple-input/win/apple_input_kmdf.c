@@ -249,8 +249,9 @@ static void AsiKmSpiCsReset(void *Opaque)
  * EL2 Sensor MMIO Read Helper & Real DockChannel MTP LED TX Helper
  * ========================================================================== */
 
-#define ASI_DC_LED_ACK_TIMEOUT_MS    100ULL
-#define ASI_DC_LED_RETRY_BACKOFF_MS  100ULL
+#define ASI_DC_LED_ACK_TIMEOUT_MS       100ULL
+#define ASI_DC_LED_RETRY_BACKOFF_MS     100ULL
+#define ASI_DC_ACTUATOR_ACK_TIMEOUT_MS  100ULL
 
 static ULONG AsiDcRead32(PASI_DEVICE_CONTEXT Ctx, ULONG BankIdx, ULONG Offset);
 static VOID  AsiDcWrite32(PASI_DEVICE_CONTEXT Ctx, ULONG BankIdx, ULONG Offset, ULONG Val);
@@ -793,6 +794,67 @@ static BOOLEAN asi_dock_mtp_try_sync_led_locked(PASI_DEVICE_CONTEXT Ctx,
     return TRUE;
 }
 
+/*
+ * Non-blocking Force Touch / Taptic Engine Actuator TX over DockChannel MTP
+ * (ASI_REAL_DCHID_IF_ACTUATOR = 4). Caller holds ActuatorLock at <= DISPATCH_LEVEL.
+ */
+static BOOLEAN AsiSendActuatorMtpLocked(PASI_DEVICE_CONTEXT Ctx,
+                                        const asi_actuator_cmd_t *Cmd)
+{
+    uint8_t mrep[ASI_ACTUATOR_MTP_OUTPUT_SIZE];
+    uint8_t pkt[ASI_REAL_DCHID_ACTUATOR_PKT_SIZE];
+    asi_mmio_ops_t mmio;
+    uint8_t iface_id;
+    uint8_t seq;
+    asi_status_t st;
+
+    if (!Ctx || !Cmd || !Ctx->ActuatorState.enabled) {
+        return FALSE;
+    }
+
+    if (asi_actuator_encode_mtp_report(Cmd, Ctx->ActuatorState.gain_pct, mrep) != ASI_OK) {
+        Ctx->ActuatorState.err_count++;
+        return FALSE;
+    }
+
+    if (Ctx->TransportKind != ASI_TRANSPORT_DOCKCHANNEL_MTP ||
+        !Ctx->ActuatorTxEnabled ||
+        Ctx->MmioCount < 3u || !Ctx->Mmio[2].VirtBase ||
+        Ctx->Mmio[2].Length < (ASI_REAL_DC_DATA_TX_FREE + sizeof(ULONG))) {
+        Ctx->ActuatorState.last_waveform      = Cmd->waveform;
+        Ctx->ActuatorState.last_intensity_pct = Cmd->intensity_pct;
+        return FALSE;
+    }
+
+    iface_id = (Ctx->DcActuatorIface < ASI_REAL_DCHID_MAX_IFACES)
+                   ? Ctx->DcActuatorIface
+                   : ASI_REAL_DCHID_IF_ACTUATOR;
+    seq      = Ctx->DcActuatorTxSeq;
+
+    if (asi_dchid_build_real_actuator_packet_ex(iface_id, seq, mrep, pkt) != ASI_OK) {
+        Ctx->ActuatorState.err_count++;
+        return FALSE;
+    }
+
+    mmio.read32  = AsiDcBank2Read32;
+    mmio.write32 = AsiDcBank2Write32;
+    mmio.read64  = NULL;
+    mmio.write64 = NULL;
+    mmio.ctx     = Ctx;
+
+    st = asi_real_dc_tx_write_packet(&mmio, 0u, pkt, sizeof(pkt));
+    if (st != ASI_OK) {
+        Ctx->ActuatorState.err_count++;
+        return FALSE;
+    }
+
+    Ctx->DcActuatorTxSeq                  = (uint8_t)(seq + 1u);
+    Ctx->ActuatorState.trigger_count++;
+    Ctx->ActuatorState.last_waveform      = Cmd->waveform;
+    Ctx->ActuatorState.last_intensity_pct = Cmd->intensity_pct;
+    return TRUE;
+}
+
 /* ==========================================================================
  * VHF Callbacks: Keyboard LED Output, HID Sensors & Precision Touchpad
  * ========================================================================== */
@@ -911,6 +973,17 @@ VOID AsiSensorVhfGetFeature(PVOID VhfClientContext,
         if (NT_SUCCESS(status)) {
             HidTransferPacket->reportBufferLen = (ULONG)produced;
         }
+    } else if (HidTransferPacket->reportId == ASI_MOTION_ACCEL_REPORT_ID ||
+               HidTransferPacket->reportId == ASI_MOTION_GYRO_REPORT_ID) {
+        KeAcquireSpinLock(&ctx->MotionLock, &old_irql);
+        status = AsiStatusToNt(asi_motion_get_feature(
+            &ctx->MotionState, HidTransferPacket->reportId,
+            HidTransferPacket->reportBuffer, HidTransferPacket->reportBufferLen,
+            &produced));
+        KeReleaseSpinLock(&ctx->MotionLock, old_irql);
+        if (NT_SUCCESS(status)) {
+            HidTransferPacket->reportBufferLen = (ULONG)produced;
+        }
     }
 
 Done:
@@ -955,6 +1028,22 @@ VOID AsiSensorVhfSetFeature(PVOID VhfClientContext,
                 local_buf, sizeof(local_buf)));
         }
         KeReleaseSpinLock(&ctx->SensorLock, old_irql);
+    } else if (HidTransferPacket->reportId == ASI_MOTION_ACCEL_REPORT_ID ||
+               HidTransferPacket->reportId == ASI_MOTION_GYRO_REPORT_ID) {
+        uint8_t local_buf[ASI_MOTION_FEATURE_REPORT_SIZE];
+        if (HidTransferPacket->reportBufferLen < ASI_MOTION_FEATURE_REPORT_SIZE) {
+            status = STATUS_INVALID_BUFFER_SIZE;
+            goto Done;
+        }
+        RtlCopyMemory(local_buf, HidTransferPacket->reportBuffer, sizeof(local_buf));
+        if (local_buf[0] == 0u) {
+            local_buf[0] = HidTransferPacket->reportId;
+        }
+        KeAcquireSpinLock(&ctx->MotionLock, &old_irql);
+        status = AsiStatusToNt(asi_motion_set_feature(
+            &ctx->MotionState, HidTransferPacket->reportId,
+            local_buf, sizeof(local_buf)));
+        KeReleaseSpinLock(&ctx->MotionLock, old_irql);
     }
 
 Done:
@@ -1025,10 +1114,195 @@ VOID AsiSensorVhfGetInputReport(PVOID VhfClientContext,
             RtlCopyMemory(HidTransferPacket->reportBuffer, hinge_rep, out_len);
             HidTransferPacket->reportBufferLen = (ULONG)out_len;
         }
+    } else if (HidTransferPacket->reportId == ASI_MOTION_ACCEL_REPORT_ID) {
+        uint8_t accel_rep[ASI_MOTION_ACCEL_INPUT_REPORT_SIZE];
+        size_t produced = 0u;
+        if (HidTransferPacket->reportBufferLen < ASI_MOTION_ACCEL_INPUT_REPORT_SIZE) {
+            status = STATUS_BUFFER_TOO_SMALL;
+            goto Done;
+        }
+        KeAcquireSpinLock(&ctx->MotionLock, &old_irql);
+        status = AsiStatusToNt(asi_motion_build_accel_input(
+            &ctx->MotionState, ctx->MotionState.accel_last_mg,
+            ctx->MotionState.accel_have_sample, ASI_SENSOR_EVENT_POLL_RESPONSE,
+            accel_rep, &produced));
+        KeReleaseSpinLock(&ctx->MotionLock, old_irql);
+        if (NT_SUCCESS(status)) {
+            RtlCopyMemory(HidTransferPacket->reportBuffer, accel_rep, produced);
+            HidTransferPacket->reportBufferLen = (ULONG)produced;
+        }
+    } else if (HidTransferPacket->reportId == ASI_MOTION_GYRO_REPORT_ID) {
+        uint8_t gyro_rep[ASI_MOTION_GYRO_INPUT_REPORT_SIZE];
+        size_t produced = 0u;
+        if (HidTransferPacket->reportBufferLen < ASI_MOTION_GYRO_INPUT_REPORT_SIZE) {
+            status = STATUS_BUFFER_TOO_SMALL;
+            goto Done;
+        }
+        KeAcquireSpinLock(&ctx->MotionLock, &old_irql);
+        status = AsiStatusToNt(asi_motion_build_gyro_input(
+            &ctx->MotionState, ctx->MotionState.gyro_last_mdps,
+            ctx->MotionState.gyro_have_sample, ASI_SENSOR_EVENT_POLL_RESPONSE,
+            gyro_rep, &produced));
+        KeReleaseSpinLock(&ctx->MotionLock, old_irql);
+        if (NT_SUCCESS(status)) {
+            RtlCopyMemory(HidTransferPacket->reportBuffer, gyro_rep, produced);
+            HidTransferPacket->reportBufferLen = (ULONG)produced;
+        }
     }
 
 Done:
     (VOID)VhfAsyncOperationComplete(VhfOperationHandle, status);
+}
+
+VOID AsiActuatorVhfWriteReport(PVOID VhfClientContext,
+                               VHFOPERATIONHANDLE VhfOperationHandle,
+                               PVOID VhfOperationContext,
+                               PHID_XFER_PACKET HidTransferPacket)
+{
+    PASI_DEVICE_CONTEXT ctx = (PASI_DEVICE_CONTEXT)VhfClientContext;
+    NTSTATUS status = STATUS_INVALID_PARAMETER;
+    UNREFERENCED_PARAMETER(VhfOperationContext);
+
+    if (ctx && HidTransferPacket && HidTransferPacket->reportBuffer) {
+        asi_actuator_cmd_t cmd;
+        KIRQL old_irql;
+        uint8_t in_rep[ASI_ACTUATOR_MTP_INPUT_SIZE];
+        size_t in_len = 0u;
+        BOOLEAN emit_in = FALSE;
+
+        KeAcquireSpinLock(&ctx->ActuatorLock, &old_irql);
+        status = AsiStatusToNt(asi_actuator_parse_hid_output(
+            &ctx->ActuatorState, HidTransferPacket->reportId,
+            HidTransferPacket->reportBuffer, HidTransferPacket->reportBufferLen, &cmd));
+        if (NT_SUCCESS(status)) {
+            (VOID)AsiSendActuatorMtpLocked(ctx, &cmd);
+            if (ctx->ActuatorRunning && ctx->ActuatorVhf &&
+                asi_actuator_build_input_report(&ctx->ActuatorState, in_rep, &in_len) == ASI_OK) {
+                emit_in = TRUE;
+            }
+        }
+        KeReleaseSpinLock(&ctx->ActuatorLock, old_irql);
+
+        if (emit_in) {
+            HID_XFER_PACKET pkt;
+            RtlZeroMemory(&pkt, sizeof(pkt));
+            pkt.reportBuffer    = in_rep;
+            pkt.reportBufferLen = (ULONG)in_len;
+            pkt.reportId        = ASI_ACTUATOR_REPORT_ID_INPUT;
+            (VOID)VhfReadReportSubmit(ctx->ActuatorVhf, &pkt);
+        }
+    }
+
+    (VOID)VhfAsyncOperationComplete(VhfOperationHandle, status);
+}
+
+VOID AsiActuatorVhfGetFeature(PVOID VhfClientContext,
+                              VHFOPERATIONHANDLE VhfOperationHandle,
+                              PVOID VhfOperationContext,
+                              PHID_XFER_PACKET HidTransferPacket)
+{
+    PASI_DEVICE_CONTEXT ctx = (PASI_DEVICE_CONTEXT)VhfClientContext;
+    NTSTATUS status = STATUS_INVALID_PARAMETER;
+    size_t produced = 0u;
+    KIRQL old_irql;
+    UNREFERENCED_PARAMETER(VhfOperationContext);
+
+    if (ctx && HidTransferPacket && HidTransferPacket->reportBuffer) {
+        KeAcquireSpinLock(&ctx->ActuatorLock, &old_irql);
+        status = AsiStatusToNt(asi_actuator_get_feature(
+            &ctx->ActuatorState, HidTransferPacket->reportId,
+            HidTransferPacket->reportBuffer, HidTransferPacket->reportBufferLen, &produced));
+        KeReleaseSpinLock(&ctx->ActuatorLock, old_irql);
+        if (NT_SUCCESS(status)) {
+            HidTransferPacket->reportBufferLen = (ULONG)produced;
+        }
+    }
+
+    (VOID)VhfAsyncOperationComplete(VhfOperationHandle, status);
+}
+
+VOID AsiActuatorVhfSetFeature(PVOID VhfClientContext,
+                              VHFOPERATIONHANDLE VhfOperationHandle,
+                              PVOID VhfOperationContext,
+                              PHID_XFER_PACKET HidTransferPacket)
+{
+    PASI_DEVICE_CONTEXT ctx = (PASI_DEVICE_CONTEXT)VhfClientContext;
+    NTSTATUS status = STATUS_INVALID_PARAMETER;
+    KIRQL old_irql;
+    UNREFERENCED_PARAMETER(VhfOperationContext);
+
+    if (ctx && HidTransferPacket && HidTransferPacket->reportBuffer) {
+        uint8_t local_buf[ASI_ACTUATOR_HID_FEATURE_SIZE];
+        if (HidTransferPacket->reportBufferLen < ASI_ACTUATOR_HID_FEATURE_SIZE) {
+            status = STATUS_INVALID_BUFFER_SIZE;
+        } else {
+            RtlCopyMemory(local_buf, HidTransferPacket->reportBuffer, sizeof(local_buf));
+            if (local_buf[0] == 0u) {
+                local_buf[0] = HidTransferPacket->reportId;
+            }
+            KeAcquireSpinLock(&ctx->ActuatorLock, &old_irql);
+            status = AsiStatusToNt(asi_actuator_set_feature(
+                &ctx->ActuatorState, HidTransferPacket->reportId,
+                local_buf, sizeof(local_buf)));
+            KeReleaseSpinLock(&ctx->ActuatorLock, old_irql);
+        }
+    }
+
+    (VOID)VhfAsyncOperationComplete(VhfOperationHandle, status);
+}
+
+VOID AsiActuatorVhfGetInputReport(PVOID VhfClientContext,
+                                  VHFOPERATIONHANDLE VhfOperationHandle,
+                                  PVOID VhfOperationContext,
+                                  PHID_XFER_PACKET HidTransferPacket)
+{
+    PASI_DEVICE_CONTEXT ctx = (PASI_DEVICE_CONTEXT)VhfClientContext;
+    NTSTATUS status = STATUS_INVALID_PARAMETER;
+    KIRQL old_irql;
+    UNREFERENCED_PARAMETER(VhfOperationContext);
+
+    if (ctx && HidTransferPacket && HidTransferPacket->reportBuffer) {
+        uint8_t rep[ASI_ACTUATOR_MTP_INPUT_SIZE];
+        size_t produced = 0u;
+        if (HidTransferPacket->reportBufferLen < ASI_ACTUATOR_MTP_INPUT_SIZE) {
+            status = STATUS_BUFFER_TOO_SMALL;
+        } else {
+            KeAcquireSpinLock(&ctx->ActuatorLock, &old_irql);
+            status = AsiStatusToNt(asi_actuator_build_input_report(
+                &ctx->ActuatorState, rep, &produced));
+            KeReleaseSpinLock(&ctx->ActuatorLock, old_irql);
+            if (NT_SUCCESS(status)) {
+                RtlCopyMemory(HidTransferPacket->reportBuffer, rep, produced);
+                HidTransferPacket->reportBufferLen = (ULONG)produced;
+            }
+        }
+    }
+
+    (VOID)VhfAsyncOperationComplete(VhfOperationHandle, status);
+}
+
+VOID AsiMotionVhfGetFeature(PVOID VhfClientContext,
+                            VHFOPERATIONHANDLE VhfOperationHandle,
+                            PVOID VhfOperationContext,
+                            PHID_XFER_PACKET HidTransferPacket)
+{
+    AsiSensorVhfGetFeature(VhfClientContext, VhfOperationHandle, VhfOperationContext, HidTransferPacket);
+}
+
+VOID AsiMotionVhfSetFeature(PVOID VhfClientContext,
+                            VHFOPERATIONHANDLE VhfOperationHandle,
+                            PVOID VhfOperationContext,
+                            PHID_XFER_PACKET HidTransferPacket)
+{
+    AsiSensorVhfSetFeature(VhfClientContext, VhfOperationHandle, VhfOperationContext, HidTransferPacket);
+}
+
+VOID AsiMotionVhfGetInputReport(PVOID VhfClientContext,
+                                VHFOPERATIONHANDLE VhfOperationHandle,
+                                PVOID VhfOperationContext,
+                                PHID_XFER_PACKET HidTransferPacket)
+{
+    AsiSensorVhfGetInputReport(VhfClientContext, VhfOperationHandle, VhfOperationContext, HidTransferPacket);
 }
 
 VOID AsiPtpVhfGetFeature(PVOID VhfClientContext,
@@ -1568,6 +1842,126 @@ static BOOLEAN AsiSubmitPtpFrame(PASI_DEVICE_CONTEXT Ctx,
     return submitted;
 }
 
+static VOID AsiSubmitMotionSample(PASI_DEVICE_CONTEXT Ctx,
+                                  const uint8_t *Payload,
+                                  size_t Length)
+{
+    asi_motion_sample_t sample;
+    uint8_t accel_rep[ASI_MOTION_ACCEL_INPUT_REPORT_SIZE];
+    uint8_t gyro_rep[ASI_MOTION_GYRO_INPUT_REPORT_SIZE];
+    size_t accel_len = 0u;
+    size_t gyro_len  = 0u;
+    BOOLEAN emit_accel = FALSE;
+    BOOLEAN emit_gyro  = FALSE;
+    KIRQL old_irql;
+
+    if (!Ctx || !Payload || Length == 0u) {
+        return;
+    }
+
+    KeAcquireSpinLock(&Ctx->MotionLock, &old_irql);
+    if (asi_motion_decode_accel_sample(&Ctx->MotionState, Payload, Length, &sample) == ASI_OK) {
+        if (sample.accel_valid &&
+            asi_motion_should_report_accel(&Ctx->MotionState, sample.accel_mg) &&
+            asi_motion_build_accel_input(&Ctx->MotionState, sample.accel_mg, true,
+                                         ASI_SENSOR_EVENT_DATA_UPDATED,
+                                         accel_rep, &accel_len) == ASI_OK &&
+            accel_len == ASI_MOTION_ACCEL_INPUT_REPORT_SIZE) {
+            emit_accel = TRUE;
+        }
+        if (sample.gyro_valid &&
+            asi_motion_should_report_gyro(&Ctx->MotionState, sample.gyro_mdps) &&
+            asi_motion_build_gyro_input(&Ctx->MotionState, sample.gyro_mdps, true,
+                                        ASI_SENSOR_EVENT_DATA_UPDATED,
+                                        gyro_rep, &gyro_len) == ASI_OK &&
+            gyro_len == ASI_MOTION_GYRO_INPUT_REPORT_SIZE) {
+            emit_gyro = TRUE;
+        }
+        Ctx->DcAccelReports++;
+    }
+    KeReleaseSpinLock(&Ctx->MotionLock, old_irql);
+
+    if (Ctx->MotionRunning && Ctx->MotionVhf) {
+        if (emit_accel) {
+            HID_XFER_PACKET apkt;
+            RtlZeroMemory(&apkt, sizeof(apkt));
+            apkt.reportBuffer    = accel_rep;
+            apkt.reportBufferLen = (ULONG)accel_len;
+            apkt.reportId        = ASI_MOTION_ACCEL_REPORT_ID;
+            (VOID)VhfReadReportSubmit(Ctx->MotionVhf, &apkt);
+        }
+        if (emit_gyro) {
+            HID_XFER_PACKET gpkt;
+            RtlZeroMemory(&gpkt, sizeof(gpkt));
+            gpkt.reportBuffer    = gyro_rep;
+            gpkt.reportBufferLen = (ULONG)gyro_len;
+            gpkt.reportId        = ASI_MOTION_GYRO_REPORT_ID;
+            (VOID)VhfReadReportSubmit(Ctx->MotionVhf, &gpkt);
+        }
+    }
+}
+
+static VOID AsiHandleStmReport(PASI_DEVICE_CONTEXT Ctx,
+                               const uint8_t *Payload,
+                               size_t Length)
+{
+    bool is_als = false;
+    bool is_lid = false;
+    bool lid_closed = false;
+    uint32_t als_lux = 0u;
+    KIRQL old_irql;
+
+    if (!Ctx || !Payload || Length == 0u) {
+        return;
+    }
+    if (asi_sensor_decode_stm_als_lid(Payload, Length,
+                                      &is_als, &als_lux,
+                                      &is_lid, &lid_closed) != ASI_OK) {
+        return;
+    }
+
+    KeAcquireSpinLock(&Ctx->SensorLock, &old_irql);
+    if (is_als) {
+        Ctx->SpuAlsValid = (als_lux != ASI_SENSOR_VALUE_INVALID);
+        Ctx->SpuAlsLux   = als_lux;
+    }
+    if (is_lid) {
+        Ctx->SpuLidValid  = TRUE;
+        Ctx->SpuLidClosed = lid_closed;
+    }
+    KeReleaseSpinLock(&Ctx->SensorLock, old_irql);
+}
+
+static VOID AsiEvalTrackpadForceTouch(PASI_DEVICE_CONTEXT Ctx,
+                                      const uint8_t *Payload,
+                                      size_t Length,
+                                      ULONGLONG NowMs)
+{
+    asi_mt_frame_t frame;
+    uint16_t max_press = 0u;
+    asi_actuator_cmd_t cmd;
+    KIRQL old_irql;
+
+    if (!Ctx || !Payload || Length < ASI_MTP75_HEADER_SIZE) {
+        return;
+    }
+    if (asi_mt_decode_mtp75_frame(Payload, Length, &frame) != ASI_OK) {
+        return;
+    }
+    for (uint8_t i = 0u; i < frame.count && i < ASI_APPLE_MT_MAX_CONTACTS; ++i) {
+        if (frame.contacts[i].confident && frame.contacts[i].touch_major > max_press) {
+            max_press = frame.contacts[i].touch_major;
+        }
+    }
+
+    KeAcquireSpinLock(&Ctx->ActuatorLock, &old_irql);
+    if (asi_actuator_eval_pressure(&Ctx->ActuatorState, max_press,
+                                   frame.button, (uint64_t)NowMs, &cmd)) {
+        (VOID)AsiSendActuatorMtpLocked(Ctx, &cmd);
+    }
+    KeReleaseSpinLock(&Ctx->ActuatorLock, old_irql);
+}
+
 /*
  * Dispatch a single validated real DockChannel-HID packet.
  * Caller holds DcLock at DISPATCH_LEVEL (zero blocking, zero KeStallExecutionProcessor).
@@ -1582,20 +1976,31 @@ static VOID AsiDcHidDispatchPacketLocked(PASI_DEVICE_CONTEXT Ctx,
     UCHAR iface_id  = Pkt->iface;
 
     if (Pkt->channel == ASI_REAL_DCHID_CH_CMD) {
-        if (!AsiDcTryApplyD9Dims(Ctx, Pkt) &&
-            asi_dchid_is_real_led_ack(Pkt, Ctx->DcKbdIface)) {
-            KIRQL old_irql;
-            KeAcquireSpinLock(&Ctx->KbdLedLock, &old_irql);
-            Ctx->DcLedAckPending  = FALSE;
-            Ctx->DcLedLastRetcode = Pkt->retcode;
-            if (Pkt->retcode == 0u) {
-                Ctx->DcLedAckCount++;
-            } else {
-                Ctx->InputCapsLedErrors++;
+        if (!AsiDcTryApplyD9Dims(Ctx, Pkt)) {
+            if (asi_dchid_is_real_led_ack(Pkt, Ctx->DcKbdIface)) {
+                KIRQL old_irql;
+                KeAcquireSpinLock(&Ctx->KbdLedLock, &old_irql);
+                Ctx->DcLedAckPending  = FALSE;
+                Ctx->DcLedLastRetcode = Pkt->retcode;
+                if (Pkt->retcode == 0u) {
+                    Ctx->DcLedAckCount++;
+                } else {
+                    Ctx->InputCapsLedErrors++;
+                }
+                (VOID)asi_dock_mtp_try_sync_led_locked(Ctx, NowMs, FALSE);
+                KeReleaseSpinLock(&Ctx->KbdLedLock, old_irql);
+                AsiScheduleDiagRegPublish(Ctx);
+            } else if (asi_dchid_is_real_actuator_ack(Pkt, Ctx->DcActuatorIface)) {
+                KIRQL old_irql;
+                KeAcquireSpinLock(&Ctx->ActuatorLock, &old_irql);
+                Ctx->ActuatorState.last_retcode = Pkt->retcode;
+                if (Pkt->retcode == 0u) {
+                    Ctx->ActuatorState.ack_count++;
+                } else {
+                    Ctx->ActuatorState.err_count++;
+                }
+                KeReleaseSpinLock(&Ctx->ActuatorLock, old_irql);
             }
-            (VOID)asi_dock_mtp_try_sync_led_locked(Ctx, NowMs, FALSE);
-            KeReleaseSpinLock(&Ctx->KbdLedLock, old_irql);
-            AsiScheduleDiagRegPublish(Ctx);
         }
         return;
     }
@@ -1665,6 +2070,7 @@ static VOID AsiDcHidDispatchPacketLocked(PASI_DEVICE_CONTEXT Ctx,
         } else if (pay[0] == ASI_MTP75_REPORT_ID &&
                    sub_len >= ASI_MTP75_HEADER_SIZE) {
             Ctx->Mtp75Seen = TRUE;
+            AsiEvalTrackpadForceTouch(Ctx, pay, (size_t)sub_len, NowMs);
             if (ptp_active) {
                 if (Ctx->Mtp75State.prev_buttons != 0u) {
                     UCHAR mrel[ASI_MTP75_MOUSE_REPORT_SIZE];
@@ -1706,6 +2112,33 @@ static VOID AsiDcHidDispatchPacketLocked(PASI_DEVICE_CONTEXT Ctx,
                 }
             }
         }
+    } else if (iface_id == Ctx->DcActuatorIface) {
+        uint8_t in_rep[ASI_ACTUATOR_MTP_INPUT_SIZE];
+        size_t in_len = 0u;
+        BOOLEAN emit_in = FALSE;
+        KIRQL old_irql;
+
+        KeAcquireSpinLock(&Ctx->ActuatorLock, &old_irql);
+        if (asi_actuator_parse_rx_status(&Ctx->ActuatorState, pay, (size_t)sub_len) == ASI_OK &&
+            Ctx->ActuatorRunning && Ctx->ActuatorVhf &&
+            asi_actuator_build_input_report(&Ctx->ActuatorState, in_rep, &in_len) == ASI_OK) {
+            emit_in = TRUE;
+        }
+        Ctx->DcActuatorReports++;
+        KeReleaseSpinLock(&Ctx->ActuatorLock, old_irql);
+
+        if (emit_in) {
+            HID_XFER_PACKET apkt;
+            RtlZeroMemory(&apkt, sizeof(apkt));
+            apkt.reportBuffer    = in_rep;
+            apkt.reportBufferLen = (ULONG)in_len;
+            apkt.reportId        = ASI_ACTUATOR_REPORT_ID_INPUT;
+            (VOID)VhfReadReportSubmit(Ctx->ActuatorVhf, &apkt);
+        }
+    } else if (iface_id == ASI_REAL_DCHID_IF_ACCEL) {
+        AsiSubmitMotionSample(Ctx, pay, (size_t)sub_len);
+    } else if (iface_id == ASI_REAL_DCHID_IF_STM) {
+        AsiHandleStmReport(Ctx, pay, (size_t)sub_len);
     }
 }
 
@@ -1786,6 +2219,8 @@ static VOID AsiDcHidDrainFifoLocked(PASI_DEVICE_CONTEXT Ctx)
 
 static VOID AsiVhfStopAll(PASI_DEVICE_CONTEXT Ctx)
 {
+    VHFHANDLE motion_vhf = NULL;
+    VHFHANDLE actuator_vhf = NULL;
     VHFHANDLE sensor_vhf = NULL;
     VHFHANDLE mouse_vhf = NULL;
     VHFHANDLE tp_vhf = NULL;
@@ -1799,15 +2234,21 @@ static VOID AsiVhfStopAll(PASI_DEVICE_CONTEXT Ctx)
         WdfWaitLockAcquire(Ctx->TransportLock, NULL);
     }
     KeAcquireSpinLock(&Ctx->DcLock, &old_irql);
+    motion_vhf           = Ctx->MotionVhf;
+    actuator_vhf         = Ctx->ActuatorVhf;
     sensor_vhf           = Ctx->SensorVhf;
     mouse_vhf            = Ctx->MouseVhf;
     tp_vhf               = Ctx->TrackpadVhf;
     kbd_vhf              = Ctx->KeyboardVhf;
+    Ctx->MotionRunning   = FALSE;
+    Ctx->ActuatorRunning = FALSE;
     Ctx->SensorRunning   = FALSE;
     Ctx->MouseRunning    = FALSE;
     Ctx->TrackpadRunning = FALSE;
     Ctx->KeyboardRunning = FALSE;
     Ctx->SensorsEnabled  = FALSE;
+    Ctx->MotionVhf       = NULL;
+    Ctx->ActuatorVhf     = NULL;
     Ctx->SensorVhf       = NULL;
     Ctx->MouseVhf        = NULL;
     Ctx->TrackpadVhf     = NULL;
@@ -1817,6 +2258,12 @@ static VOID AsiVhfStopAll(PASI_DEVICE_CONTEXT Ctx)
         WdfWaitLockRelease(Ctx->TransportLock);
     }
 
+    if (motion_vhf) {
+        VhfDelete(motion_vhf, TRUE);
+    }
+    if (actuator_vhf) {
+        VhfDelete(actuator_vhf, TRUE);
+    }
     if (sensor_vhf) {
         VhfDelete(sensor_vhf, TRUE);
     }
@@ -1856,7 +2303,8 @@ static VOID AsiQuiesceTransportLocked(PASI_DEVICE_CONTEXT Ctx,
         Ctx->DcLedAckPending = FALSE;
         KeReleaseSpinLock(&Ctx->KbdLedLock, led_irql);
     }
-    Ctx->IoActive     = FALSE;
+    Ctx->ActuatorTxEnabled = FALSE;
+    Ctx->IoActive          = FALSE;
     Ctx->DcPollActive = FALSE;
     Ctx->IrqEnabled   = FALSE;
     if (ClearInit) {
@@ -1907,6 +2355,7 @@ static VOID AsiActivateDockChannelD0Locked(PASI_DEVICE_CONTEXT Ctx)
         (VOID)asi_dock_mtp_try_sync_led_locked(Ctx, Ctx->LastActivityMs, TRUE);
         KeReleaseSpinLock(&Ctx->KbdLedLock, led_irql);
     }
+    Ctx->ActuatorTxEnabled    = TRUE;
     Ctx->DcPollActive         = TRUE;
     if (Ctx->PollTimer) {
         (VOID)WdfTimerStart(Ctx->PollTimer,
@@ -2078,6 +2527,76 @@ static NTSTATUS AsiVhfStartAll(PASI_DEVICE_CONTEXT Ctx)
         }
     }
 
+    /* 4. Optional Force Touch / Taptic Engine Actuator VHF PDO (UP 0x0E, IDs 0x3F/0x53/0x54).
+     *    Isolated PDO so Simple Haptics HID consumers never share a collection with Kbd/PTP. */
+    Ctx->ActuatorRunning = FALSE;
+    if (!Ctx->ActuatorVhf) {
+        size_t act_desc_len = 0u;
+        const uint8_t *act_desc = asi_hid_actuator_get_descriptor(&act_desc_len);
+        if (act_desc != NULL && act_desc_len > 0u) {
+            VHF_CONFIG_INIT(&cfg, WdfDeviceWdmGetDeviceObject(Ctx->Device),
+                            (USHORT)act_desc_len, (PUCHAR)act_desc);
+            cfg.VhfClientContext                   = Ctx;
+            cfg.EvtVhfAsyncOperationWriteReport    = AsiActuatorVhfWriteReport;
+            cfg.EvtVhfAsyncOperationGetFeature     = AsiActuatorVhfGetFeature;
+            cfg.EvtVhfAsyncOperationSetFeature     = AsiActuatorVhfSetFeature;
+            cfg.EvtVhfAsyncOperationGetInputReport = AsiActuatorVhfGetInputReport;
+            cfg.VendorID      = ASI_PTP_VENDOR_ID;
+            cfg.ProductID     = (USHORT)(pid + 3u);
+            cfg.VersionNumber = ASI_PTP_VERSION_NUMBER;
+
+            status = VhfCreate(&cfg, &Ctx->ActuatorVhf);
+            if (NT_SUCCESS(status)) {
+                status = VhfStart(Ctx->ActuatorVhf);
+                if (NT_SUCCESS(status)) {
+                    Ctx->ActuatorRunning = TRUE;
+                } else {
+                    VHFHANDLE failed_act = Ctx->ActuatorVhf;
+                    Ctx->ActuatorVhf = NULL;
+                    VhfDelete(failed_act, TRUE);
+                }
+            } else {
+                Ctx->ActuatorVhf = NULL;
+            }
+        }
+    }
+
+    /* 5. Optional Accelerometer 3D & Gyrometer 3D HID Motion Sensor VHF PDO
+     *    (UP 0x20, IDs 0x12 & 0x13) alongside ALS (0x10) & Hinge (0x11). */
+    Ctx->MotionRunning    = FALSE;
+    Ctx->ActiveMotionMask = ASI_MOTION_MASK_NONE;
+    if (!Ctx->MotionVhf && Ctx->TransportKind == ASI_TRANSPORT_DOCKCHANNEL_MTP) {
+        size_t mot_desc_len = 0u;
+        const uint8_t *mot_desc =
+            asi_hid_motion_get_descriptor(ASI_MOTION_MASK_ALL, &mot_desc_len);
+        if (mot_desc != NULL && mot_desc_len > 0u) {
+            VHF_CONFIG_INIT(&cfg, WdfDeviceWdmGetDeviceObject(Ctx->Device),
+                            (USHORT)mot_desc_len, (PUCHAR)mot_desc);
+            cfg.VhfClientContext                   = Ctx;
+            cfg.EvtVhfAsyncOperationGetFeature     = AsiMotionVhfGetFeature;
+            cfg.EvtVhfAsyncOperationSetFeature     = AsiMotionVhfSetFeature;
+            cfg.EvtVhfAsyncOperationGetInputReport = AsiMotionVhfGetInputReport;
+            cfg.VendorID      = ASI_PTP_VENDOR_ID;
+            cfg.ProductID     = (USHORT)(pid + 4u);
+            cfg.VersionNumber = ASI_PTP_VERSION_NUMBER;
+
+            status = VhfCreate(&cfg, &Ctx->MotionVhf);
+            if (NT_SUCCESS(status)) {
+                status = VhfStart(Ctx->MotionVhf);
+                if (NT_SUCCESS(status)) {
+                    Ctx->MotionRunning    = TRUE;
+                    Ctx->ActiveMotionMask = ASI_MOTION_MASK_ALL;
+                } else {
+                    VHFHANDLE failed_mot = Ctx->MotionVhf;
+                    Ctx->MotionVhf = NULL;
+                    VhfDelete(failed_mot, TRUE);
+                }
+            } else {
+                Ctx->MotionVhf = NULL;
+            }
+        }
+    }
+
     return STATUS_SUCCESS;
 }
 
@@ -2098,6 +2617,41 @@ static VOID AsiDispatchRxEvent(PASI_DEVICE_CONTEXT Ctx, const asi_rx_event_t *Ev
 
     if (Ev->subdev == ASI_SUBDEV_TRACKPAD && Ctx->TrackpadRunning && Ctx->TrackpadVhf) {
         (VOID)AsiSubmitPtpFrame(Ctx, Ev->payload, Ev->length);
+        return;
+    }
+
+    if (Ev->subdev == ASI_SUBDEV_ACTUATOR) {
+        uint8_t in_rep[ASI_ACTUATOR_MTP_INPUT_SIZE];
+        size_t in_len = 0u;
+        BOOLEAN emit_in = FALSE;
+        KIRQL old_irql;
+
+        KeAcquireSpinLock(&Ctx->ActuatorLock, &old_irql);
+        if (asi_actuator_parse_rx_status(&Ctx->ActuatorState, Ev->payload, Ev->length) == ASI_OK &&
+            Ctx->ActuatorRunning && Ctx->ActuatorVhf &&
+            asi_actuator_build_input_report(&Ctx->ActuatorState, in_rep, &in_len) == ASI_OK) {
+            emit_in = TRUE;
+        }
+        KeReleaseSpinLock(&Ctx->ActuatorLock, old_irql);
+
+        if (emit_in) {
+            HID_XFER_PACKET apkt;
+            RtlZeroMemory(&apkt, sizeof(apkt));
+            apkt.reportBuffer    = in_rep;
+            apkt.reportBufferLen = (ULONG)in_len;
+            apkt.reportId        = ASI_ACTUATOR_REPORT_ID_INPUT;
+            (VOID)VhfReadReportSubmit(Ctx->ActuatorVhf, &apkt);
+        }
+        return;
+    }
+
+    if (Ev->subdev == ASI_SUBDEV_ACCEL) {
+        AsiSubmitMotionSample(Ctx, Ev->payload, Ev->length);
+        return;
+    }
+
+    if (Ev->subdev == ASI_SUBDEV_STM) {
+        AsiHandleStmReport(Ctx, Ev->payload, Ev->length);
     }
 }
 
@@ -2465,6 +3019,21 @@ NTSTATUS AsiEvtDevicePrepareHardware(WDFDEVICE Device,
     ctx->LastPtpScanTime      = 0u;
     ctx->HavePtpScanTime      = false;
     asi_sensor_init(&ctx->SensorState);
+    asi_actuator_init(&ctx->ActuatorState);
+    asi_motion_init(&ctx->MotionState);
+    ctx->DcActuatorIface      = (UCHAR)ASI_REAL_DCHID_IF_ACTUATOR;
+    ctx->DcActuatorTxSeq      = 0u;
+    ctx->ActuatorTxEnabled    = FALSE;
+    ctx->ActuatorRunning      = FALSE;
+    ctx->MotionRunning        = FALSE;
+    ctx->ActiveMotionMask     = ASI_MOTION_MASK_NONE;
+    ctx->DcActuatorReports    = 0u;
+    ctx->DcAccelReports       = 0u;
+    ctx->SpuAlsValid          = FALSE;
+    ctx->SpuLidValid          = FALSE;
+    ctx->SpuLidClosed         = FALSE;
+    ctx->PreferNativeSensors  = TRUE;
+    ctx->SpuAlsLux            = ASI_SENSOR_VALUE_INVALID;
     ctx->SensorMmioVa         = NULL;
     ctx->SensorMmioValid      = FALSE;
     ctx->SensorsEnabled       = FALSE;
@@ -2714,6 +3283,148 @@ NTSTATUS AsiEvtDeviceD0Exit(WDFDEVICE Device,
     return STATUS_SUCCESS;
 }
 
+VOID AsiEvtIoDeviceControl(WDFQUEUE Queue,
+                           WDFREQUEST Request,
+                           size_t OutputBufferLength,
+                           size_t InputBufferLength,
+                           ULONG IoControlCode)
+{
+    PASI_DEVICE_CONTEXT ctx = AsiGetDeviceContext(WdfIoQueueGetDevice(Queue));
+    NTSTATUS status = STATUS_INVALID_DEVICE_REQUEST;
+    size_t info = 0u;
+
+    UNREFERENCED_PARAMETER(OutputBufferLength);
+    UNREFERENCED_PARAMETER(InputBufferLength);
+
+    switch (IoControlCode) {
+    case IOCTL_APPLE_INPUT_TRIGGER_HAPTIC: {
+        apple_input_haptic_req_t *req = NULL;
+        asi_actuator_cmd_t cmd;
+        KIRQL old_irql;
+        status = WdfRequestRetrieveInputBuffer(Request, sizeof(*req), (PVOID *)&req, NULL);
+        if (!NT_SUCCESS(status)) {
+            break;
+        }
+        if (req->version != 1u) {
+            status = STATUS_INVALID_PARAMETER;
+            break;
+        }
+        RtlZeroMemory(&cmd, sizeof(cmd));
+        cmd.cmd           = (req->waveform == ASI_ACTUATOR_WAVE_NONE || req->intensity_pct == 0u)
+                                ? ASI_ACTUATOR_CMD_STOP
+                                : ASI_ACTUATOR_CMD_TRIGGER;
+        cmd.waveform      = req->waveform;
+        cmd.intensity_pct = req->intensity_pct;
+        cmd.repeat_count  = req->repeat_count;
+        cmd.duration_ms   = req->duration_ms;
+        cmd.flags         = req->flags;
+
+        KeAcquireSpinLock(&ctx->ActuatorLock, &old_irql);
+        cmd.pressure_thresh = ctx->ActuatorState.press_threshold;
+        (VOID)AsiSendActuatorMtpLocked(ctx, &cmd);
+        KeReleaseSpinLock(&ctx->ActuatorLock, old_irql);
+        status = STATUS_SUCCESS;
+        break;
+    }
+
+    case IOCTL_APPLE_INPUT_GET_ACTUATOR_STATUS: {
+        apple_input_actuator_status_t *out = NULL;
+        KIRQL old_irql;
+        status = WdfRequestRetrieveOutputBuffer(Request, sizeof(*out), (PVOID *)&out, NULL);
+        if (!NT_SUCCESS(status)) {
+            break;
+        }
+        KeAcquireSpinLock(&ctx->ActuatorLock, &old_irql);
+        asi_actuator_get_status(&ctx->ActuatorState, out);
+        KeReleaseSpinLock(&ctx->ActuatorLock, old_irql);
+        info   = sizeof(*out);
+        status = STATUS_SUCCESS;
+        break;
+    }
+
+    case IOCTL_APPLE_INPUT_SET_ACTUATOR_CONFIG: {
+        apple_input_actuator_cfg_t *cfg = NULL;
+        KIRQL old_irql;
+        status = WdfRequestRetrieveInputBuffer(Request, sizeof(*cfg), (PVOID *)&cfg, NULL);
+        if (!NT_SUCCESS(status)) {
+            break;
+        }
+        KeAcquireSpinLock(&ctx->ActuatorLock, &old_irql);
+        status = AsiStatusToNt(asi_actuator_set_config(&ctx->ActuatorState, cfg));
+        KeReleaseSpinLock(&ctx->ActuatorLock, old_irql);
+        break;
+    }
+
+    case IOCTL_APPLE_INPUT_GET_MOTION_DATA: {
+        apple_input_motion_data_t *out = NULL;
+        KIRQL old_irql;
+        status = WdfRequestRetrieveOutputBuffer(Request, sizeof(*out), (PVOID *)&out, NULL);
+        if (!NT_SUCCESS(status)) {
+            break;
+        }
+        RtlZeroMemory(out, sizeof(*out));
+        out->version = 1u;
+        KeAcquireSpinLock(&ctx->MotionLock, &old_irql);
+        out->accel_valid = ctx->MotionState.accel_have_sample ? 1u : 0u;
+        out->gyro_valid  = ctx->MotionState.gyro_have_sample ? 1u : 0u;
+        for (size_t i = 0u; i < 3u; ++i) {
+            out->accel_mg[i]  = ctx->MotionState.accel_last_mg[i];
+            out->gyro_mdps[i] = ctx->MotionState.gyro_last_mdps[i];
+        }
+        out->packets_decoded = ctx->MotionState.packets_decoded;
+        out->decode_errors   = ctx->MotionState.decode_errors;
+        KeReleaseSpinLock(&ctx->MotionLock, old_irql);
+        info   = sizeof(*out);
+        status = STATUS_SUCCESS;
+        break;
+    }
+
+    case IOCTL_APPLE_INPUT_GET_SENSOR_TELEMETRY: {
+        apple_input_sensor_telem_t *out = NULL;
+        asi_sensor_arb_input_t arb_in;
+        asi_sensor_arb_result_t arb_out;
+        KIRQL old_irql;
+        status = WdfRequestRetrieveOutputBuffer(Request, sizeof(*out), (PVOID *)&out, NULL);
+        if (!NT_SUCCESS(status)) {
+            break;
+        }
+        RtlZeroMemory(&arb_in, sizeof(arb_in));
+        KeAcquireSpinLock(&ctx->SensorLock, &old_irql);
+        arb_in.prefer_native  = ctx->PreferNativeSensors ? true : false;
+        arb_in.spu_als_valid  = ctx->SpuAlsValid ? true : false;
+        arb_in.spu_als_lux    = ctx->SpuAlsLux;
+        arb_in.spu_lid_valid  = ctx->SpuLidValid ? true : false;
+        arb_in.spu_lid_closed = ctx->SpuLidClosed ? true : false;
+        arb_in.el2_als_lux    = AsiReadEl2SensorReg(ctx, APPLE_EL2_SENSOR_OFF_ALS_LUX);
+        arb_in.el2_lid_raw    = ASI_SENSOR_VALUE_INVALID;
+        arb_in.el2_hinge_ddeg = AsiReadEl2SensorReg(ctx, APPLE_EL2_SENSOR_OFF_HINGE_DDEG);
+        KeReleaseSpinLock(&ctx->SensorLock, old_irql);
+
+        asi_sensor_arbitrate_telemetry(&arb_in, &arb_out);
+        RtlZeroMemory(out, sizeof(*out));
+        out->version            = 1u;
+        out->als_lux            = arb_out.als_lux;
+        out->als_source         = (uint32_t)arb_out.als_source;
+        out->lid_valid          = arb_out.lid_valid ? 1u : 0u;
+        out->lid_closed         = arb_out.lid_closed ? 1u : 0u;
+        out->lid_source         = (uint8_t)arb_out.lid_source;
+        out->prefer_native      = arb_in.prefer_native ? 1u : 0u;
+        out->hinge_ddeg         = arb_out.hinge_ddeg;
+        out->active_sensor_mask = ctx->ActiveSensorMask |
+                                  (ctx->MotionRunning ? (ctx->ActiveMotionMask << 8) : 0u);
+        info   = sizeof(*out);
+        status = STATUS_SUCCESS;
+        break;
+    }
+
+    default:
+        status = STATUS_INVALID_DEVICE_REQUEST;
+        break;
+    }
+
+    WdfRequestCompleteWithInformation(Request, status, info);
+}
+
 NTSTATUS AsiEvtDriverDeviceAdd(WDFDRIVER Driver, PWDFDEVICE_INIT DeviceInit)
 {
     WDF_PNPPOWER_EVENT_CALLBACKS pnp;
@@ -2749,6 +3460,22 @@ NTSTATUS AsiEvtDriverDeviceAdd(WDFDRIVER Driver, PWDFDEVICE_INIT DeviceInit)
     KeInitializeSpinLock(&ctx->PtpFeatureLock);
     KeInitializeSpinLock(&ctx->KbdLedLock);
     KeInitializeSpinLock(&ctx->SensorLock);
+    KeInitializeSpinLock(&ctx->ActuatorLock);
+    KeInitializeSpinLock(&ctx->MotionLock);
+
+    {
+        WDF_IO_QUEUE_CONFIG io_q_cfg;
+        WDF_IO_QUEUE_CONFIG_INIT_DEFAULT_QUEUE(&io_q_cfg, WdfIoQueueDispatchParallel);
+        io_q_cfg.EvtIoDeviceControl = AsiEvtIoDeviceControl;
+        status = WdfIoQueueCreate(device, &io_q_cfg, WDF_NO_OBJECT_ATTRIBUTES, WDF_NO_HANDLE);
+        if (!NT_SUCCESS(status)) {
+            return status;
+        }
+    }
+    {
+        DECLARE_CONST_UNICODE_STRING(sym_name, APPLE_INPUT_DOS_DEVICE_NAME);
+        (VOID)WdfDeviceCreateSymbolicLink(device, &sym_name);
+    }
 
     WDF_OBJECT_ATTRIBUTES_INIT(&lock_attrs);
     lock_attrs.ParentObject = device;

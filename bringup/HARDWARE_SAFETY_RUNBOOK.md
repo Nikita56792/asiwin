@@ -1,8 +1,10 @@
 # Инженерный протокол безопасного аппаратного запуска (Hardware Bring-Up Safety Runbook)
 
 **Целевые платформы:**
-- **MacBook Pro 16" M4 Max** (`Mac16,5` / `J616c` / `T6041`, 48 ГБ LPDDR5, 42-bit PA, DRAM @ `0x10000000000`, 16 ядер `4E+6P+6P`, AIC3, `SPTM_EMULATION`).
-- **MacBook Air 13" M2** (`Mac14,2` / `J413` / `T8112`, 16 ГБ RAM, 36-bit PA, DRAM @ `0x800000000`, 8 ядер `4E+4P`, AIC2) — **с личными файлами, которые должны остаться на 100% нетронутыми**.
+- **MacBook Pro 16" M4 Max** (`Mac16,5` / `J616c` / `T6041`, 48 ГБ LPDDR5, `3456x2234`, 42-bit PA, DRAM @ `0x10000000000`, 16 ядер `4E+6P+6P`, AIC3, `SPTM_EMULATION`).
+- **MacBook Pro 14"/16" M4 Pro** (`Mac16,7` / `J614s` / `T6040`, 24 ГБ LPDDR5, `3024x1964`, 42-bit PA, DRAM @ `0x10000000000`, 14 ядер `4E+5P+5P`, AIC3, `SPTM_EMULATION`).
+- **MacBook Air 15" M4** (`Mac16,13` / `J715AP` / `T8132`, 16 ГБ RAM, `2880x1864`, 42-bit PA, DRAM @ `0x10000000000`, 10 ядер `6E+4P`, AIC3, `SPTM_EMULATION`).
+- **MacBook Air 13" M2** (`Mac14,2` / `J413` / `T8112`, 16 ГБ RAM, `2560x1664`, 36-bit PA, DRAM @ `0x800000000`, 8 ядер `4E+4P`, AIC2) — **с личными файлами, которые должны остаться на 100% нетронутыми**.
 
 ---
 
@@ -45,7 +47,7 @@ source tools/env.sh
    ```bash
    python3 tools/check_stack.py
    ```
-2. Проверить артефакты (`m1n1.macho`, `ASI_WIN_EFI-t6041-hvc.fd`, `ASI_WIN_EFI-t8112-hvc.fd`, `winram.img` + `.sha256`, `asiwin-t6041-boot.bin` + `ASIBOOT0`), `pyserial`/`construct` и порты:
+2. Проверить артефакты (`m1n1.macho`, `ASI_WIN_EFI-t6041-hvc.fd`, `ASI_WIN_EFI-t6040-hvc.fd`, `ASI_WIN_EFI-t8132-hvc.fd`, `ASI_WIN_EFI-t8112-hvc.fd`, `winram.img` + `.sha256`, `asiwin-t6041-boot.bin` + `ASIBOOT0`), `pyserial`/`construct` и порты:
    ```bash
    python3 bringup/asiwin_tether.py preflight
    ```
@@ -53,6 +55,7 @@ source tools/env.sh
    ```bash
    python3 bringup/asiwin_tether.py plan --soc t6041 --mode selftest
    python3 bringup/asiwin_tether.py plan --soc t6041 --mode winram
+   python3 bringup/asiwin_tether.py plan --soc t8132 --mode selftest
    python3 bringup/asiwin_tether.py plan --soc t8112 --mode selftest
    ```
 **Критерий перехода к L1:** `Preflight status: READY OFFLINE` (или `READY FOR LIVE TETHER`), `zero_region_overlaps_verified: true`.

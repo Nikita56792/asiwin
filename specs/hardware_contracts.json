@@ -28,6 +28,7 @@
         "ACPI\\APPL6020",
         "ACPI\\APPL6021",
         "ACPI\\APPL8132",
+        "ACPI\\APPL6040",
         "ACPI\\APPL6041"
       ],
       "required_inf_entries": [
@@ -78,6 +79,7 @@
         "ACPI\\APG06020",
         "ACPI\\APG06021",
         "ACPI\\APG08132",
+        "ACPI\\APG06040",
         "ACPI\\APG06041"
       ],
       "required_inf_entries": [
@@ -104,6 +106,7 @@
         "ACPI\\APA06020",
         "ACPI\\APA06021",
         "ACPI\\APA08132",
+        "ACPI\\APA06040",
         "ACPI\\APA06041"
       ],
       "required_inf_entries": [
@@ -125,7 +128,10 @@
         "ACPI\\APPL0006",
         "ACPI\\APPL0007",
         "ACPI\\APPL0008",
-        "ACPI\\APPL000C"
+        "ACPI\\APPL000C",
+        "ACPI\\APP08132",
+        "ACPI\\APP06040",
+        "ACPI\\APP06041"
       ],
       "required_inf_entries": [
         "KmdfLibraryVersion=1.33"
@@ -170,7 +176,10 @@
       "expected_hids": [
         "PCI\\VEN_14E4&DEV_5F69",
         "PCI\\VEN_14E4&DEV_5F71",
-        "PCI\\VEN_14E4&DEV_5F72"
+        "PCI\\VEN_14E4&DEV_5F72",
+        "ACPI\\BCM4378BT",
+        "ACPI\\BCM4387BT",
+        "ACPI\\BCM4388BT"
       ],
       "required_inf_entries": [
         "HKR, \"Interrupt Management\\MessageSignaledInterruptProperties\", MSISupported, 0x00010001, 1",
@@ -195,6 +204,7 @@
         "ACPI\\APC06020",
         "ACPI\\APC06021",
         "ACPI\\APC08132",
+        "ACPI\\APC06040",
         "ACPI\\APC06041"
       ],
       "required_inf_entries": [
@@ -202,11 +212,99 @@
         "KmdfLibraryVersion=1.33"
       ],
       "forbidden_inf_patterns": []
+    },
+    {
+      "name": "AppleMedia",
+      "dir": "drivers/apple-media",
+      "inf_path": "drivers/apple-media/win/AppleMedia.inf",
+      "vcxproj_path": "drivers/apple-media/win/AppleMedia.vcxproj",
+      "sys_file": "AppleMedia.sys",
+      "companion_dlls": [
+        "AppleMediaMft.dll"
+      ],
+      "class": "MEDIA",
+      "start_type": 3,
+      "pnp_lockdown": 1,
+      "kmdf_version": "1.33",
+      "expected_hids": [
+        "ACPI\\APPL000E",
+        "ACPI\\APM08103",
+        "ACPI\\APM08112",
+        "ACPI\\APM06020",
+        "ACPI\\APM06021",
+        "ACPI\\APM08132",
+        "ACPI\\APM06040",
+        "ACPI\\APM06041"
+      ],
+      "required_inf_entries": [
+        "KmdfLibraryVersion=1.33",
+        "HKR,,MftDllPath,,%13%\\AppleMediaMft.dll"
+      ],
+      "forbidden_inf_patterns": []
+    },
+    {
+      "name": "AppleAne",
+      "dir": "drivers/apple-ane",
+      "inf_path": "drivers/apple-ane/win/AppleAne.inf",
+      "vcxproj_path": "drivers/apple-ane/win/AppleAne.vcxproj",
+      "sys_file": "AppleAne.sys",
+      "class": "ComputeAccelerator",
+      "start_type": 3,
+      "pnp_lockdown": 1,
+      "kmdf_version": "1.33",
+      "expected_hids": [
+        "ACPI\\APPL8900",
+        "ACPI\\APPL000F",
+        "ACPI\\APN08103",
+        "ACPI\\APN08112",
+        "ACPI\\APN06020",
+        "ACPI\\APN06021",
+        "ACPI\\APN08132",
+        "ACPI\\APN06040",
+        "ACPI\\APN06041"
+      ],
+      "required_inf_entries": [
+        "KmdfLibraryVersion=1.33",
+        "HKR,,ComputeOnly,0x00010001,1"
+      ],
+      "forbidden_inf_patterns": []
+    },
+    {
+      "name": "AppleAgxWddm",
+      "optional_external": true,
+      "in_sln": false,
+      "in_wdk_manifest": false,
+      "dir": "/Volumes/w11-dev/borealis-build/Glass-m4/build/apple-agx-wddm",
+      "inf_path": "/Volumes/w11-dev/borealis-build/Glass-m4/build/apple-agx-wddm/AppleAgxWddm.inf",
+      "fallback_inf_paths": [
+        "/Volumes/w11-dev/borealis-build/Glass/build/apple-agx-wddm/AppleAgxWddm.inf"
+      ],
+      "sys_file": "AppleAgxWddm.sys",
+      "class": "Display",
+      "start_type": 3,
+      "pnp_lockdown": 1,
+      "required_target_arch_decoration": "NTarm64.10.0...26100",
+      "expected_hids": [
+        "ACPI\\NTAS0024",
+        "ACPI\\APG28112",
+        "ACPI\\AURA6031",
+        "ACPI\\APG28132",
+        "ACPI\\APG26040",
+        "ACPI\\APG26041",
+        "ACPI\\AURA8171"
+      ],
+      "required_inf_entries": [
+        "HKR,,VulkanDriverName,%REG_SZ%,%13%\\asahi_d3dkmt_icd.json"
+      ],
+      "forbidden_inf_patterns": []
     }
   ],
   "usermode_components": [
     {
       "name": "AppleAgxVkIcd",
+      "component_type": "vulkan_icd",
+      "in_sln": true,
+      "in_wdk_manifest": true,
       "dir": "drivers/apple-agx-vk",
       "vcxproj_path": "drivers/apple-agx-vk/icd/AppleAgxVkIcd.vcxproj",
       "icd_json_path": "drivers/apple-agx-vk/icd/apple_agx_icd.json",
@@ -220,6 +318,52 @@
         "vk_icdGetInstanceProcAddr",
         "vk_icdGetPhysicalDeviceProcAddr",
         "vk_icdEnumerateAdapterPhysicalDevices"
+      ]
+    },
+    {
+      "name": "AppleMediaMft",
+      "component_type": "com_mft",
+      "in_sln": true,
+      "in_wdk_manifest": true,
+      "dir": "drivers/apple-media/mft",
+      "vcxproj_path": "drivers/apple-media/mft/AppleMediaMft.vcxproj",
+      "def_path": "drivers/apple-media/mft/apple_media_mft.def",
+      "dll_file": "AppleMediaMft.dll",
+      "required_exports": [
+        "DllCanUnloadNow",
+        "DllGetClassObject",
+        "DllRegisterServer",
+        "DllUnregisterServer"
+      ]
+    },
+    {
+      "name": "BorealisVulkanIcd",
+      "component_type": "vulkan_icd",
+      "optional_external": true,
+      "in_sln": false,
+      "in_wdk_manifest": false,
+      "icd_json_path": "/Volumes/w11-dev/borealis-build/out/borealis-umd-bundle-t8112/asahi_d3dkmt_icd.json",
+      "dll_file": "vulkan_asahi.dll",
+      "expected_file_format_version": "1.0.0",
+      "expected_api_version": "1.4.354",
+      "required_exports": []
+    },
+    {
+      "name": "BorealisD3DUmds",
+      "component_type": "d3d_umd_bundle",
+      "optional_external": true,
+      "in_sln": false,
+      "in_wdk_manifest": false,
+      "bundle_dir": "/Volumes/w11-dev/borealis-build/out/borealis-umd-bundle-t8112",
+      "required_files": [
+        "AuroraD3D11Triton.dll",
+        "AuroraD3D12.dll",
+        "AuroraD3D12_arm64.dll",
+        "AuroraD3D12_ec.dll",
+        "vulkan_asahi.dll",
+        "dxvk_d3d11.dll",
+        "dxvk_dxgi.dll",
+        "asahi_d3dkmt_icd.json"
       ]
     }
   ],
@@ -495,9 +639,210 @@
       }
     }
   },
+  "silicon_board_profiles": {
+    "Mac14,2": {
+      "marketing_model": "MacBook Air 13\" (M2)",
+      "soc_id": "t8112",
+      "board_id": "j413",
+      "board_ap": "J413AP",
+      "screen_width": 2560,
+      "screen_height": 1664,
+      "speaker_count": 4,
+      "wifi_chip": "bcm4387c2",
+      "wifi_subdir": "C-4387__s-C2",
+      "default_wlan_codename": "hokkaido"
+    },
+    "Mac14,15": {
+      "marketing_model": "MacBook Air 15\" (M2)",
+      "soc_id": "t8112",
+      "board_id": "j415",
+      "board_ap": "J415AP",
+      "screen_width": 2880,
+      "screen_height": 1864,
+      "speaker_count": 6,
+      "wifi_chip": "bcm4387c2",
+      "wifi_subdir": "C-4387__s-C2",
+      "default_wlan_codename": "snake"
+    },
+    "Mac16,1": {
+      "marketing_model": "MacBook Pro 14\" (M4)",
+      "soc_id": "t8132",
+      "board_id": "j604",
+      "board_ap": "J604AP",
+      "screen_width": 3024,
+      "screen_height": 1964,
+      "speaker_count": 6,
+      "wifi_chip": "bcm4388c2",
+      "wifi_subdir": "C-4388__s-C2",
+      "default_wlan_codename": "bali"
+    },
+    "Mac16,2": {
+      "marketing_model": "iMac 24\" 2-Port (M4)",
+      "soc_id": "t8132",
+      "board_id": "j623",
+      "board_ap": "J623AP",
+      "screen_width": 4480,
+      "screen_height": 2520,
+      "speaker_count": 6,
+      "wifi_chip": "bcm4388c2",
+      "wifi_subdir": "C-4388__s-C2",
+      "default_wlan_codename": "kyiv"
+    },
+    "Mac16,3": {
+      "marketing_model": "iMac 24\" 4-Port (M4)",
+      "soc_id": "t8132",
+      "board_id": "j624",
+      "board_ap": "J624AP",
+      "screen_width": 4480,
+      "screen_height": 2520,
+      "speaker_count": 6,
+      "wifi_chip": "bcm4388c2",
+      "wifi_subdir": "C-4388__s-C2",
+      "default_wlan_codename": "kyiv"
+    },
+    "Mac16,5": {
+      "marketing_model": "MacBook Pro 16\" (M4 Max)",
+      "soc_id": "t6041",
+      "board_id": "j616",
+      "board_ap": "J616cAP",
+      "screen_width": 3456,
+      "screen_height": 2234,
+      "speaker_count": 6,
+      "wifi_chip": "bcm4388c2",
+      "wifi_subdir": "C-4388__s-C2",
+      "default_wlan_codename": "hostomel"
+    },
+    "Mac16,6": {
+      "marketing_model": "MacBook Pro 14\" (M4 Max)",
+      "soc_id": "t6041",
+      "board_id": "j614",
+      "board_ap": "J614cAP",
+      "screen_width": 3024,
+      "screen_height": 1964,
+      "speaker_count": 6,
+      "wifi_chip": "bcm4388c2",
+      "wifi_subdir": "C-4388__s-C2",
+      "default_wlan_codename": "hostomel"
+    },
+    "Mac16,7": {
+      "marketing_model": "MacBook Pro 16\" (M4 Pro)",
+      "soc_id": "t6040",
+      "board_id": "j616",
+      "board_ap": "J616sAP",
+      "screen_width": 3456,
+      "screen_height": 2234,
+      "speaker_count": 6,
+      "wifi_chip": "bcm4388c2",
+      "wifi_subdir": "C-4388__s-C2",
+      "default_wlan_codename": "hostomel"
+    },
+    "Mac16,8": {
+      "marketing_model": "MacBook Pro 14\" (M4 Pro)",
+      "soc_id": "t6040",
+      "board_id": "j614",
+      "board_ap": "J614sAP",
+      "screen_width": 3024,
+      "screen_height": 1964,
+      "speaker_count": 6,
+      "wifi_chip": "bcm4388c2",
+      "wifi_subdir": "C-4388__s-C2",
+      "default_wlan_codename": "hostomel"
+    },
+    "Mac16,9": {
+      "marketing_model": "Mac Studio (M4 Max)",
+      "soc_id": "t6041",
+      "board_id": "j575",
+      "board_ap": "J575cAP",
+      "screen_width": 2560,
+      "screen_height": 1440,
+      "speaker_count": 1,
+      "wifi_chip": "bcm4388c2",
+      "wifi_subdir": "C-4388__s-C2",
+      "default_wlan_codename": "kaikoura"
+    },
+    "Mac16,10": {
+      "marketing_model": "Mac mini (M4)",
+      "soc_id": "t8132",
+      "board_id": "j773",
+      "board_ap": "J773gAP",
+      "screen_width": 2560,
+      "screen_height": 1440,
+      "speaker_count": 1,
+      "wifi_chip": "bcm4388c2",
+      "wifi_subdir": "C-4388__s-C2",
+      "default_wlan_codename": "kahului"
+    },
+    "Mac16,11": {
+      "marketing_model": "Mac mini (M4 Pro)",
+      "soc_id": "t6040",
+      "board_id": "j773",
+      "board_ap": "J773sAP",
+      "screen_width": 2560,
+      "screen_height": 1440,
+      "speaker_count": 1,
+      "wifi_chip": "bcm4388c2",
+      "wifi_subdir": "C-4388__s-C2",
+      "default_wlan_codename": "kahului"
+    },
+    "Mac16,12": {
+      "marketing_model": "MacBook Air 13\" (M4, 2025)",
+      "soc_id": "t8132",
+      "board_id": "j713",
+      "board_ap": "J713AP",
+      "screen_width": 2560,
+      "screen_height": 1664,
+      "speaker_count": 4,
+      "wifi_chip": "bcm4388c2",
+      "wifi_subdir": "C-4388__s-C2",
+      "default_wlan_codename": "bali"
+    },
+    "Mac16,13": {
+      "marketing_model": "MacBook Air 15\" (M4, 2025)",
+      "soc_id": "t8132",
+      "board_id": "j715",
+      "board_ap": "J715AP",
+      "board_id_hex": "0x2e",
+      "screen_width": 2880,
+      "screen_height": 1864,
+      "speaker_count": 6,
+      "audio_codecs": "sn012776@0x38..0x3D + cs42l84@0x4B",
+      "cpu_topology": "10c (4P + 6E)",
+      "gpu_cores": 10,
+      "wifi_chip": "bcm4388c2",
+      "wifi_pci_id": "PCI\\VEN_14E4&DEV_4434",
+      "bt_pci_id": "PCI\\VEN_14E4&DEV_5F72",
+      "wifi_subdir": "C-4388__s-C2",
+      "default_wlan_codename": "kos",
+      "default_antenna_sku": "X0",
+      "live_t8132_mmio_anchors": {
+        "aic": "0x381000000",
+        "uart0": "0x3ad200000",
+        "pmgr": "0x380700000",
+        "ans": "0x481600000",
+        "sart_ans": "0x485c50000",
+        "smc": "0x38c600000",
+        "aop": "0x390600000",
+        "mtp": "0x394600000",
+        "dockchannel_mtp": "0x394b00000",
+        "usb_drd0": "0x402280000",
+        "usb_drd1": "0x40a280000",
+        "apcie": "0x1cb0000000",
+        "disp0": "0x308000000",
+        "dcp": "0x30ae00000",
+        "sgx": "0x300000000",
+        "ane": "0x500000000",
+        "dart_ane": "0x501800000",
+        "isp": "0x48c000000",
+        "ave": "0x421100000",
+        "apr": "0x281000000"
+      }
+    }
+  },
   "build_and_protected_paths": {
     "sln_path": "tools/wdk_build/AsiWinDrivers.sln",
     "wdk_manifest_path": "/Volumes/w11-dev/drivers-build/wdk-signed/wdk_build_manifest.json",
+    "m4_stage_wdk_manifest_path": "/Volumes/w11-dev/m4-stage/wdk-signed/wdk_build_manifest.json",
+    "wdk_manifest_env_var": "ASIWIN_WDK_MANIFEST",
     "readonly_source_dir": "source",
     "expected_source_entries": [
       "SiliconCamp-main",

@@ -30,16 +30,22 @@ extern "C" {
 #define AGX_WDDM_MAX_MPO_PLANES  4u
 #define AGX_WDDM_VBLANK_PCT      4u /* ~4% vertical blanking interval */
 
-/* Multi-Target Display Topology (Target 0 = Internal eDP/DCP, Target 1 = USB-C DP Alt-Mode) */
+/* Multi-Target Display Topology (Target 0 = Internal eDP/DCP disp0;
+ * Targets 1..3 = External DP/HDMI outputs dcpext0..2) */
 #ifndef AGX_MAX_TARGETS
-#define AGX_MAX_TARGETS          2u
+#define AGX_MAX_TARGETS          4u
 #endif
 #define AGX_TARGET_INTERNAL_EDP  0u
-#define AGX_TARGET_EXTERNAL_DP   1u
+#define AGX_TARGET_EXTERNAL_DP   1u /* Backward-compat alias for External Target 0 (dcpext0) */
+#define AGX_TARGET_EXTERNAL_0    1u /* dcpext0 (USB-C DP Alt-Mode / HDMI) */
+#define AGX_TARGET_EXTERNAL_1    2u /* dcpext1 (USB-C DP Alt-Mode / HDMI) */
+#define AGX_TARGET_EXTERNAL_2    3u /* dcpext2 (USB-C DP Alt-Mode / HDMI) */
+#define AGX_EXT_TARGET_COUNT     (AGX_MAX_TARGETS - 1u)
 #define AGX_EXT_DP_MAX_WIDTH     3840u
 #define AGX_EXT_DP_MAX_HEIGHT    2160u
 #define AGX_EXT_DP_MAX_HZ        120u
 #define AGX_EXT_DP_MIN_HZ        24u
+#define AGX_EXT_DP_DEFAULT_HZ    60u
 
 /* Display Brightness DDI (DXGK_BRIGHTNESS_INTERFACE v1/v2/v3) constants */
 #define AGX_BRIGHTNESS_MIN_LEVEL      0u
@@ -113,25 +119,34 @@ typedef struct agx_wddm_brightness_state {
 } agx_wddm_brightness_state_t;
 
 typedef enum agx_wddm_target_kind {
-    AGX_TARGET_KIND_INTERNAL_EDP = 0u, /* Built-in Apple DCP Retina / ProMotion panel */
-    AGX_TARGET_KIND_EXTERNAL_DP  = 1u  /* External USB-C DisplayPort Alt-Mode (DCPext/ATC-PHY) */
+    AGX_TARGET_KIND_INTERNAL_EDP  = 0u, /* Built-in Apple DCP Retina / ProMotion panel */
+    AGX_TARGET_KIND_EXTERNAL_DP   = 1u, /* External USB-C DisplayPort Alt-Mode (DCPext/ATC-PHY) */
+    AGX_TARGET_KIND_EXTERNAL_HDMI = 2u  /* External HDMI 2.0/2.1 via DCPext */
 } agx_wddm_target_kind_t;
 
 typedef struct agx_wddm_display_target {
     uint32_t               target_id;
     agx_wddm_target_kind_t kind;
+    bool                   hw_pipe_available; /* True if SoC has a disp/dcp pipe for this target */
     bool                   connected;
     bool                   active;
     bool                   hotplug_capable;
+    bool                   vrr_supported;
+    bool                   hdr_supported;
+    bool                   hdr_active;
+    uint8_t                bpc;               /* Active bits per channel (8 or 10) */
     uint32_t               width;
     uint32_t               height;
     uint32_t               refresh_hz;
+    uint32_t               min_refresh_hz;
     uint32_t               max_width;
     uint32_t               max_height;
     uint32_t               max_refresh_hz;
     uint64_t               hotplug_epoch;
     uint32_t               connect_count;
     uint32_t               disconnect_count;
+    agx_ext_dp_hpd_state_t hpd;
+    agx_dcp_audio_state_t  audio;
 } agx_wddm_display_target_t;
 
 typedef struct agx_wddm_adapter_ctrl {
@@ -142,6 +157,8 @@ typedef struct agx_wddm_adapter_ctrl {
     agx_wddm_vsync_state_t      vsync;
     agx_wddm_brightness_state_t brightness;
     agx_wddm_display_target_t   targets[AGX_MAX_TARGETS];
+    agx_dcp_audio_hooks_t       audio_hooks;
+    uint32_t                    active_target_count;
     bool                        in_d0;
     bool                        source_visible;
     bool                        tdr_reset_in_progress;
@@ -237,12 +254,51 @@ bool agx_wddm_set_power_state(agx_wddm_adapter_ctrl_t *ctrl,
                               uint64_t now_ms,
                               uint64_t now_ns);
 
-/* External USB-C DisplayPort Alt-Mode Target #1 Hotplug State Machine */
+/* Multi-Display (Target 0 disp0 + Targets 1..3 dcpext0..2) HPD, Mode, ProMotion/HDR & Audio */
+bool agx_wddm_notify_target_hotplug(agx_wddm_adapter_ctrl_t *ctrl,
+                                    uint32_t target_id,
+                                    bool connected,
+                                    agx_wddm_target_kind_t kind,
+                                    uint32_t width,
+                                    uint32_t height,
+                                    uint32_t refresh_hz,
+                                    bool vrr_supported,
+                                    bool hdr_supported);
+
 bool agx_wddm_notify_external_display_hotplug(agx_wddm_adapter_ctrl_t *ctrl,
                                               bool connected,
                                               uint32_t width,
                                               uint32_t height,
                                               uint32_t refresh_hz);
+
+bool agx_wddm_set_target_mode(agx_wddm_adapter_ctrl_t *ctrl,
+                              uint32_t target_id,
+                              uint32_t width,
+                              uint32_t height,
+                              uint32_t refresh_hz,
+                              bool enable_hdr);
+
+bool agx_wddm_validate_vidpn_path(const agx_wddm_adapter_ctrl_t *ctrl,
+                                  uint32_t source_id,
+                                  uint32_t target_id);
+
+uint32_t agx_wddm_get_connected_target_count(const agx_wddm_adapter_ctrl_t *ctrl);
+
+bool agx_wddm_get_target_scanline(const agx_wddm_adapter_ctrl_t *ctrl,
+                                  uint32_t target_id,
+                                  uint64_t now_ns,
+                                  bool *out_in_vblank,
+                                  uint32_t *out_scanline);
+
+bool agx_wddm_register_audio_hooks(agx_wddm_adapter_ctrl_t *ctrl,
+                                   const agx_dcp_audio_hooks_t *hooks);
+
+bool agx_wddm_update_target_audio_infoframe(agx_wddm_adapter_ctrl_t *ctrl,
+                                            uint32_t target_id,
+                                            uint32_t sample_rate_hz,
+                                            uint8_t channels,
+                                            uint8_t bits_per_sample,
+                                            uint8_t channel_alloc);
 
 bool agx_wddm_get_target_state(const agx_wddm_adapter_ctrl_t *ctrl,
                                uint32_t target_id,

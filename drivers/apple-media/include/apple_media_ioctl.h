@@ -60,6 +60,10 @@ extern "C" {
 #define IOCTL_APPLE_MEDIA_SUBMIT_ENCODE    APPLE_MEDIA_CTL_CODE(0x806u)
 #define IOCTL_APPLE_MEDIA_WAIT_FENCE       APPLE_MEDIA_CTL_CODE(0x807u)
 #define IOCTL_APPLE_MEDIA_GET_STATS        APPLE_MEDIA_CTL_CODE(0x808u)
+#define IOCTL_APPLE_MEDIA_WRITE_BUFFER     APPLE_MEDIA_CTL_CODE(0x809u)
+#define IOCTL_APPLE_MEDIA_READ_BUFFER      APPLE_MEDIA_CTL_CODE(0x80Au)
+#define IOCTL_APPLE_MEDIA_SUBMIT_JPEG      APPLE_MEDIA_CTL_CODE(0x80Bu)
+#define IOCTL_APPLE_MEDIA_SUBMIT_PRORES    APPLE_MEDIA_CTL_CODE(0x80Cu)
 
 /* Architectural limits enforced across KM <-> UM boundary */
 #define APPLE_MEDIA_MAX_SESSIONS           32u
@@ -68,6 +72,7 @@ extern "C" {
 #define APPLE_MEDIA_MAX_WAIT_TIMEOUT_MS    5000u
 #define APPLE_MEDIA_PAGE_SIZE              16384u /* Apple Silicon 16 KiB DART page */
 #define APPLE_MEDIA_STRIDE_ALIGN           64u    /* 64-byte NV12/P010 hardware pitch align */
+#define APPLE_MEDIA_MAX_XFER_BYTES         (16u * 1024u * 1024u) /* 16 MiB max buffered copy */
 
 /* Status codes written to apple_media_ioctl_hdr_t::status */
 typedef enum apple_media_status {
@@ -347,6 +352,66 @@ typedef struct apple_media_stats {
 } apple_media_stats_t;
 
 AMED_STATIC_ASSERT(sizeof(apple_media_stats_t) == 104u, ioctl_stats_104b);
+
+/* ==========================================================================
+ * 8. IOCTL_APPLE_MEDIA_WRITE_BUFFER / READ_BUFFER (METHOD_BUFFERED Copy)
+ * ========================================================================== */
+
+typedef struct apple_media_buffer_xfer {
+    apple_media_ioctl_hdr_t hdr;
+    uint32_t session_handle;        /* Input: owning session handle */
+    uint32_t buf_handle;            /* Input: active kernel buffer handle (< APPLE_MEDIA_MAX_BUFFERS) */
+    uint64_t offset;                /* Input: byte offset within kernel allocation */
+    uint32_t length;                /* Input: byte count to write or read (1..APPLE_MEDIA_MAX_XFER_BYTES) */
+    uint32_t bytes_transferred;     /* Output: actual byte count copied */
+    /* Trailing payload bytes (`length` bytes) follow immediately in the METHOD_BUFFERED buffer */
+} apple_media_buffer_xfer_t;
+
+AMED_STATIC_ASSERT(sizeof(apple_media_buffer_xfer_t) == 48u, ioctl_buffer_xfer_48b);
+
+/* ==========================================================================
+ * 9. IOCTL_APPLE_MEDIA_SUBMIT_JPEG (AJP0 / AJP1 Dual Hardware JPEG)
+ * ========================================================================== */
+
+typedef struct apple_media_submit_jpeg {
+    apple_media_ioctl_hdr_t hdr;
+    uint32_t session_handle;        /* Input: AJP decode session handle */
+    uint32_t bitstream_buf_handle;  /* Input: compressed JPEG buffer handle */
+    uint32_t bitstream_offset;      /* Input: byte offset within JPEG buffer */
+    uint32_t bitstream_length;      /* Input: valid compressed byte count */
+    uint32_t output_buf_handle;     /* Input: output YUV surface buffer handle */
+    uint32_t output_y_offset;       /* Input: Y plane byte offset */
+    uint32_t output_uv_offset;      /* Input: UV plane byte offset */
+    uint32_t output_stride;         /* Input: 64B-aligned plane stride */
+    uint32_t out_unit_index;        /* Output: selected AJP unit (0=jpeg0, 1=jpeg1) */
+    uint32_t reserved;              /* Must be 0 */
+    uint64_t out_fence_value;       /* Output: monotonic completion fence */
+} apple_media_submit_jpeg_t;
+
+AMED_STATIC_ASSERT(sizeof(apple_media_submit_jpeg_t) == 72u, ioctl_submit_jpeg_72b);
+
+/* ==========================================================================
+ * 10. IOCTL_APPLE_MEDIA_SUBMIT_PRORES (APR Hardware ProRes Decode / Encode)
+ * ========================================================================== */
+
+typedef struct apple_media_submit_prores {
+    apple_media_ioctl_hdr_t hdr;
+    uint32_t session_handle;        /* Input: APR session handle */
+    uint32_t direction;             /* Input: apple_media_direction_t (DECODE or ENCODE) */
+    uint32_t src_buf_handle;        /* Input: bitstream (decode) or surface (encode) handle */
+    uint32_t src_offset;            /* Input: byte offset in src buffer */
+    uint32_t src_length;            /* Input: valid input byte count */
+    uint32_t dst_buf_handle;        /* Input: surface (decode) or bitstream (encode) handle */
+    uint32_t dst_y_offset;          /* Input: Y/packed plane offset (or dst offset for encode) */
+    uint32_t dst_uv_offset;         /* Input: UV plane offset (if semi-planar) */
+    uint32_t stride;                /* Input: 64B-aligned surface stride */
+    uint32_t profile;               /* Input: ProRes profile (0..5) */
+    uint32_t out_bytes;             /* Output: produced byte count (if sync) */
+    uint32_t reserved;              /* Must be 0 */
+    uint64_t out_fence_value;       /* Output: monotonic completion fence */
+} apple_media_submit_prores_t;
+
+AMED_STATIC_ASSERT(sizeof(apple_media_submit_prores_t) == 80u, ioctl_submit_prores_80b);
 
 #ifdef __cplusplus
 }

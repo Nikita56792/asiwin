@@ -1040,6 +1040,28 @@ apple_aud_status_t apple_tas5770l_emergency_mute_all(apple_tas5770l_array_t *arr
     return first_err;
 }
 
+apple_aud_status_t apple_tas5770l_read_pwr_ctrl(const apple_tas5770l_array_t *arr,
+                                                uint32_t amp_idx,
+                                                uint8_t *pwr_out) {
+    if (!arr || !pwr_out || amp_idx >= arr->amp_count) {
+        return APPLE_AUD_ERR_INVALID;
+    }
+    const apple_tas5770l_amp_t *amp = &arr->amps[amp_idx];
+    if (!amp->initialized) {
+        *pwr_out = TAS5770L_PWR_MODE_MUTE;
+        return APPLE_AUD_ERR_NOT_READY;
+    }
+    if (arr->i2c.read_reg) {
+        uint8_t val = 0U;
+        if (tas5770l_read(arr, amp, TAS5770L_REG_PWR_CTRL, &val) == APPLE_AUD_OK) {
+            *pwr_out = val;
+            return APPLE_AUD_OK;
+        }
+    }
+    *pwr_out = amp->pwr_ctrl;
+    return APPLE_AUD_OK;
+}
+
 apple_aud_status_t apple_tas5770l_clear_emergency(apple_tas5770l_array_t *arr) {
     if (!arr) {
         return APPLE_AUD_ERR_INVALID;
@@ -1270,27 +1292,14 @@ static apple_aud_status_t cs42l84_revert_hs16(const apple_cs42l84_t *codec) {
     return st;
 }
 
-static apple_aud_status_t cs42l84_detect_hs16(const apple_cs42l84_t *codec,
-                                              apple_cs42l84_jack_state_t *type_out,
-                                              bool *mic_bias_out) {
-    /* 1. Power up HSBIAS (2.7V = 3, DETECT_MODE = 0) & mic level detector (PDN = 0) */
+static apple_aud_status_t cs42l84_probe_hs_pinout16(const apple_cs42l84_t *codec,
+                                                  uint8_t hs_switch_val,
+                                                  uint8_t *hs_reg_out) {
     apple_aud_status_t st = cs_update_bits16(
-        codec,
-        CS42L84_REG16_MISC_DET_CTL,
-        (uint8_t)(CS42L84_MISC_DET_CTL_HSBIAS_MASK | CS42L84_MISC_DET_CTL_MODE_MASK),
-        (uint8_t)(3U << CS42L84_MISC_DET_CTL_HSBIAS_SHIFT));
-    if (st != APPLE_AUD_OK) return st;
-
-    st = cs_update_bits16(
         codec, CS42L84_REG16_MISC_DET_CTL, CS42L84_MISC_DET_CTL_PDN_MIC_LVL, 0x00U);
     if (st != APPLE_AUD_OK) return st;
 
-    if (codec->i2c.delay_us) {
-        codec->i2c.delay_us(codec->i2c.ctx, 50000U);
-    }
-
-    /* 2. Connect HSBIAS in CTIA wiring (0xA6), HS_DET_CTL2 SET = 0, DETECT_MODE = 3 */
-    st = cs_write16(codec, CS42L84_REG16_HS_SWITCH_CTL, CS42L84_HS_SWITCH_CTIA);
+    st = cs_write16(codec, CS42L84_REG16_HS_SWITCH_CTL, hs_switch_val);
     if (st != APPLE_AUD_OK) return st;
 
     st = cs_update_bits16(codec, CS42L84_REG16_HS_DET_CTL2, CS42L84_HS_DET_CTL2_SET_MASK, 0x00U);
@@ -1307,9 +1316,7 @@ static apple_aud_status_t cs42l84_detect_hs16(const apple_cs42l84_t *codec,
         codec->i2c.delay_us(codec->i2c.ctx, 50000U);
     }
 
-    /* 3. Read HS_DET_STATUS2 (0x147D) & power down mic level detection */
-    uint8_t hs_reg = 0U;
-    st = cs_read16(codec, CS42L84_REG16_HS_DET_STATUS2, &hs_reg);
+    st = cs_read16(codec, CS42L84_REG16_HS_DET_STATUS2, hs_reg_out);
     if (st != APPLE_AUD_OK) return st;
 
     st = cs_update_bits16(
@@ -1317,23 +1324,63 @@ static apple_aud_status_t cs42l84_detect_hs16(const apple_cs42l84_t *codec,
         CS42L84_REG16_MISC_DET_CTL,
         CS42L84_MISC_DET_CTL_PDN_MIC_LVL,
         CS42L84_MISC_DET_CTL_PDN_MIC_LVL);
+    return st;
+}
+
+static apple_aud_status_t cs42l84_detect_hs16(const apple_cs42l84_t *codec,
+                                              apple_cs42l84_jack_state_t *type_out,
+                                              bool *mic_bias_out,
+                                              bool *omtp_out) {
+    *omtp_out = false;
+
+    /* 1. Power up HSBIAS (2.7V = 3, DETECT_MODE = 0) & mic level detector (PDN = 0) */
+    apple_aud_status_t st = cs_update_bits16(
+        codec,
+        CS42L84_REG16_MISC_DET_CTL,
+        (uint8_t)(CS42L84_MISC_DET_CTL_HSBIAS_MASK | CS42L84_MISC_DET_CTL_MODE_MASK),
+        (uint8_t)(3U << CS42L84_MISC_DET_CTL_HSBIAS_SHIFT));
+    if (st != APPLE_AUD_OK) return st;
+
+    if (codec->i2c.delay_us) {
+        codec->i2c.delay_us(codec->i2c.ctx, 50000U);
+    }
+
+    /* 2. Probe CTIA wiring (0xA6: HS3=GND, HS4=MIC) first */
+    uint8_t hs_reg = 0U;
+    st = cs42l84_probe_hs_pinout16(codec, CS42L84_HS_SWITCH_CTIA, &hs_reg);
     if (st != APPLE_AUD_OK) return st;
 
     if ((hs_reg & 0x03U) == 0x02U) {
-        /* Detected TRRS microphone load -> keep HSBIAS 2.7V enabled */
         *type_out = CS42L84_JACK_HEADSET;
         *mic_bias_out = true;
-    } else {
-        /* Open (0b00) or shorted (0b11) -> bare 3-pole headphones, drop HSBIAS to 0.0V */
-        st = cs_update_bits16(
-            codec,
-            CS42L84_REG16_MISC_DET_CTL,
-            CS42L84_MISC_DET_CTL_HSBIAS_MASK,
-            (uint8_t)(1U << CS42L84_MISC_DET_CTL_HSBIAS_SHIFT));
-        if (st != APPLE_AUD_OK) return st;
-        *type_out = CS42L84_JACK_HEADPHONE;
-        *mic_bias_out = false;
+        *omtp_out = false;
+        return APPLE_AUD_OK;
     }
+
+    /* 3. OMTP pinout fallback (0x59: HS4=GND, HS3=MIC) when CTIA probe sees open/shorted */
+    uint8_t hs_reg_omtp = 0U;
+    st = cs42l84_probe_hs_pinout16(codec, CS42L84_HS_SWITCH_OMTP, &hs_reg_omtp);
+    if (st != APPLE_AUD_OK) return st;
+
+    if ((hs_reg_omtp & 0x03U) == 0x02U) {
+        *type_out = CS42L84_JACK_HEADSET;
+        *mic_bias_out = true;
+        *omtp_out = true;
+        return APPLE_AUD_OK;
+    }
+
+    /* 4. Open/shorted on both pinouts -> bare 3-pole headphones, restore CTIA & drop HSBIAS to 0.0V */
+    st = cs_write16(codec, CS42L84_REG16_HS_SWITCH_CTL, CS42L84_HS_SWITCH_CTIA);
+    if (st != APPLE_AUD_OK) return st;
+    st = cs_update_bits16(
+        codec,
+        CS42L84_REG16_MISC_DET_CTL,
+        CS42L84_MISC_DET_CTL_HSBIAS_MASK,
+        (uint8_t)(1U << CS42L84_MISC_DET_CTL_HSBIAS_SHIFT));
+    if (st != APPLE_AUD_OK) return st;
+    *type_out = CS42L84_JACK_HEADPHONE;
+    *mic_bias_out = false;
+    *omtp_out = false;
     return APPLE_AUD_OK;
 }
 
@@ -1543,8 +1590,10 @@ apple_aud_status_t apple_cs42l84_init(apple_cs42l84_t *codec,
         codec->devid_raw[5] = subrev;
         codec->uses_16bit_regs = true;
 
-        /* 1. Park clocks safely on RCO, ensure DAC muted & ASP/MSM audio blocks idle */
+        /* 1. Park clocks safely on RCO, ensure DAC/ADC muted & ASP/MSM audio blocks idle */
         st = cs_update_bits16(codec, CS42L84_REG16_DAC_CTL1, CS42L84_DAC_CTL1_UNMUTE, 0x00U);
+        if (st != APPLE_AUD_OK) return st;
+        st = cs_update_bits16(codec, CS42L84_REG16_ADC_CTL1, CS42L84_ADC_CTL1_UNMUTE, 0x00U);
         if (st != APPLE_AUD_OK) return st;
         st = cs_write16(codec, CS42L84_REG16_CCM_CTL1, CS42L84_CCM_CTL1_RCO);
         if (st != APPLE_AUD_OK) return st;
@@ -1724,6 +1773,9 @@ apple_aud_status_t apple_cs42l84_init(apple_cs42l84_t *codec,
     codec->pll_locked = false;
     codec->imp_class = CS42L84_IMP_LOW;
     codec->mic_bias_active = false;
+    codec->omtp_pinout = false;
+    codec->adc_pga_gain = CS42L84_ADC_PGA_DEFAULT_DB;
+    codec->adc_vol = CS42L84_ADC_VOL_0DB;
     codec->initialized = true;
 
     return APPLE_AUD_OK;
@@ -1882,6 +1934,19 @@ apple_aud_status_t apple_cs42l84_start_capture(apple_cs42l84_t *codec,
         return APPLE_AUD_ERR_BUSY;
     }
 
+    /* Ensure headset mic-bias voltage (2.7V) & CTIA/OMTP HS switch are configured */
+    st = apple_cs42l84_set_mic_bias(codec, true);
+    if (st != APPLE_AUD_OK) return st;
+
+    /* Configure analog input mux (CTIA=HS4 vs OMTP=HS3), ADC PGA gain, ADC volume & unmute */
+    uint8_t mux_val = codec->omtp_pinout ? CS42L84_ADC_MUX_HS3 : CS42L84_ADC_MUX_HS4;
+    st = cs_write16(codec, CS42L84_REG16_ADC_MUX_CTL, mux_val);
+    if (st != APPLE_AUD_OK) return st;
+    st = cs_write16(codec, CS42L84_REG16_ADC_PGA_CTL, (uint8_t)(codec->adc_pga_gain & 0x1FU));
+    if (st != APPLE_AUD_OK) return st;
+    st = cs_write16(codec, CS42L84_REG16_ADC_VOL, codec->adc_vol);
+    if (st != APPLE_AUD_OK) return st;
+
     st = cs_write16(codec, CS42L84_REG16_ASP_TX_CH1_WIDTH, 31U);
     if (st != APPLE_AUD_OK) return st;
     st = cs_write16(codec, CS42L84_REG16_ASP_TX_CH2_WIDTH, 31U);
@@ -1890,6 +1955,8 @@ apple_aud_status_t apple_cs42l84_start_capture(apple_cs42l84_t *codec,
     if (st != APPLE_AUD_OK) return st;
 
     st = cs_update_bits16(codec, CS42L84_REG16_ADC_CTL4, CS42L84_ADC_CTL4_HPF_EN, CS42L84_ADC_CTL4_HPF_EN);
+    if (st != APPLE_AUD_OK) return st;
+    st = cs_update_bits16(codec, CS42L84_REG16_ADC_CTL1, CS42L84_ADC_CTL1_UNMUTE, CS42L84_ADC_CTL1_UNMUTE);
     if (st != APPLE_AUD_OK) return st;
 
     /* Power DAPM capture blocks BEFORE starting PLL */
@@ -1929,6 +1996,10 @@ apple_aud_status_t apple_cs42l84_stop_capture(apple_cs42l84_t *codec) {
     apple_aud_status_t first_err = APPLE_AUD_OK;
     codec->stream_use &= (uint8_t)(0xFFU & ~CS42L84_STREAM_CAPTURE);
 
+    apple_aud_status_t st_adc = cs_update_bits16(
+        codec, CS42L84_REG16_ADC_CTL1, CS42L84_ADC_CTL1_UNMUTE, 0x00U);
+    if (st_adc != APPLE_AUD_OK) first_err = st_adc;
+
     if (codec->stream_use == 0U) {
         apple_aud_status_t st_pll = cs42l84_disable_pll16(codec);
         if (st_pll != APPLE_AUD_OK && first_err == APPLE_AUD_OK) first_err = st_pll;
@@ -1962,14 +2033,16 @@ apple_aud_status_t apple_cs42l84_set_mic_bias(apple_cs42l84_t *codec, bool enabl
     if (codec->uses_16bit_regs) {
         apple_aud_status_t st;
         if (enable) {
-            /* Enable 2.7V HSBIAS (MISC_DET_CTL[2:1]=3) & CTIA wiring (0xA6, SET=0) */
+            /* Enable 2.7V HSBIAS (MISC_DET_CTL[2:1]=3) & CTIA/OMTP HS switch (SET=0) */
             st = cs_update_bits16(
                 codec,
                 CS42L84_REG16_MISC_DET_CTL,
                 CS42L84_MISC_DET_CTL_HSBIAS_MASK,
                 (uint8_t)(3U << CS42L84_MISC_DET_CTL_HSBIAS_SHIFT));
             if (st != APPLE_AUD_OK) return st;
-            st = cs_write16(codec, CS42L84_REG16_HS_SWITCH_CTL, CS42L84_HS_SWITCH_CTIA);
+            st = cs_write16(codec,
+                            CS42L84_REG16_HS_SWITCH_CTL,
+                            codec->omtp_pinout ? CS42L84_HS_SWITCH_OMTP : CS42L84_HS_SWITCH_CTIA);
             if (st != APPLE_AUD_OK) return st;
             st = cs_update_bits16(codec, CS42L84_REG16_HS_DET_CTL2, CS42L84_HS_DET_CTL2_SET_MASK, 0x00U);
             if (st != APPLE_AUD_OK) return st;
@@ -2073,6 +2146,28 @@ apple_aud_status_t apple_cs42l84_set_volume_ramped(apple_cs42l84_t *codec,
     return APPLE_AUD_OK;
 }
 
+static void cs42l84_classify_impedance(uint8_t imp_raw,
+                                       uint32_t *ohms_out,
+                                       apple_cs42l84_imp_class_t *class_out,
+                                       uint8_t *gain_stage_out) {
+    uint32_t measured_ohms = (uint32_t)imp_raw * 4U;
+    apple_cs42l84_imp_class_t imp_class;
+    uint8_t gain_stage;
+    if (measured_ohms > 400U) {
+        imp_class = CS42L84_IMP_HIGH;
+        gain_stage = 0x02U; /* 3 Vrms high-impedance studio mode */
+    } else if (measured_ohms >= 150U) {
+        imp_class = CS42L84_IMP_MED;
+        gain_stage = 0x01U; /* 2 Vrms medium-impedance mode */
+    } else {
+        imp_class = CS42L84_IMP_LOW;
+        gain_stage = 0x00U; /* 1.25 Vrms low-impedance safe mode */
+    }
+    *ohms_out = measured_ohms;
+    *class_out = imp_class;
+    *gain_stage_out = gain_stage;
+}
+
 apple_aud_status_t apple_cs42l84_poll_jack(apple_cs42l84_t *codec,
                                            bool *changed_out) {
     if (!codec || !codec->initialized) {
@@ -2108,7 +2203,8 @@ apple_aud_status_t apple_cs42l84_poll_jack(apple_cs42l84_t *codec,
 
             apple_cs42l84_jack_state_t detected = CS42L84_JACK_NONE;
             bool mic_active = false;
-            st = cs42l84_detect_hs16(codec, &detected, &mic_active);
+            bool omtp_active = false;
+            st = cs42l84_detect_hs16(codec, &detected, &mic_active, &omtp_active);
             if (st != APPLE_AUD_OK) {
                 return st;
             }
@@ -2140,12 +2236,26 @@ apple_aud_status_t apple_cs42l84_poll_jack(apple_cs42l84_t *codec,
                 (void)cs42l84_revert_hs16(codec);
                 detected = CS42L84_JACK_NONE;
                 mic_active = false;
+                omtp_active = false;
                 tip2 = CS42L84_TSRS_UNPLUG;
                 ring2 = CS42L84_TSRS_UNPLUG;
             } else {
                 /* Unmask ring sense interrupts while plugged */
                 (void)cs_update_bits16(codec, CS42L84_REG16_TSRS_PLUG_INT_MASK,
                                        CS42L84_TSRS_PLUG_VAL_MASK, 0x00U);
+
+                /* Measure headphone load impedance (4 Ohm/LSB) & select analog output stage */
+                uint8_t imp_raw16 = 0U;
+                (void)cs_write16(codec, CS42L84_REG16_IMP_SENSE_CTL, 0x01U);
+                if (cs_read16(codec, CS42L84_REG16_IMP_SENSE_VAL, &imp_raw16) == APPLE_AUD_OK) {
+                    uint32_t ohms16 = 0U;
+                    apple_cs42l84_imp_class_t cls16 = CS42L84_IMP_LOW;
+                    uint8_t gain16 = 0U;
+                    cs42l84_classify_impedance(imp_raw16, &ohms16, &cls16, &gain16);
+                    codec->measured_ohms = ohms16;
+                    codec->imp_class = cls16;
+                    (void)cs_write16(codec, CS42L84_REG16_HP_GAIN_CTL, gain16);
+                }
             }
 
             bool changed = (detected != codec->jack_state);
@@ -2153,6 +2263,7 @@ apple_aud_status_t apple_cs42l84_poll_jack(apple_cs42l84_t *codec,
             codec->tip_state = tip2;
             codec->ring_state = ring2;
             codec->mic_bias_active = mic_active;
+            codec->omtp_pinout = omtp_active;
             if (detected != CS42L84_JACK_NONE && codec->target_vol < 0xFEU) {
                 (void)cs42l84_write_dac_vol16(codec, codec->target_vol);
             }
@@ -2191,6 +2302,7 @@ apple_aud_status_t apple_cs42l84_poll_jack(apple_cs42l84_t *codec,
             codec->tip_state = CS42L84_TSRS_UNPLUG;
             codec->ring_state = CS42L84_TSRS_UNPLUG;
             codec->mic_bias_active = false;
+            codec->omtp_pinout = false;
             codec->current_vol = CS42L84_HP_VOL_MUTE;
             codec->measured_ohms = 0U;
             codec->imp_class = CS42L84_IMP_LOW;
@@ -2264,19 +2376,10 @@ apple_aud_status_t apple_cs42l84_poll_jack(apple_cs42l84_t *codec,
         return st;
     }
 
-    uint32_t measured_ohms = (uint32_t)imp_raw * 4U;
-    apple_cs42l84_imp_class_t imp_class;
-    uint8_t gain_stage;
-    if (measured_ohms > 400U) {
-        imp_class = CS42L84_IMP_HIGH;
-        gain_stage = 0x02U; /* 3 Vrms high-impedance studio mode */
-    } else if (measured_ohms >= 150U) {
-        imp_class = CS42L84_IMP_MED;
-        gain_stage = 0x01U; /* 2 Vrms medium-impedance mode */
-    } else {
-        imp_class = CS42L84_IMP_LOW;
-        gain_stage = 0x00U; /* 1.25 Vrms low-impedance safe mode */
-    }
+    uint32_t measured_ohms = 0U;
+    apple_cs42l84_imp_class_t imp_class = CS42L84_IMP_LOW;
+    uint8_t gain_stage = 0x00U;
+    cs42l84_classify_impedance(imp_raw, &measured_ohms, &imp_class, &gain_stage);
 
     st = cs_write(codec, CS42L84_REG_HP_GAIN_RANGE, gain_stage);
     if (st != APPLE_AUD_OK) {

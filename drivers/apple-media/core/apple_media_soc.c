@@ -389,15 +389,16 @@ static const apple_media_soc_profile_t g_apple_media_profiles[] = {
             }
         },
         .ave = {
+            /* Live Mac16,13 (T8132 Apple M4) ADT/IODT verified MMIO */
             .engine_count       = 1u,
             .firmware_preloaded = true,
-            .reg_count          = 5u,
+            .reg_count          = 4u,
             .regs = {
-                { 0x0267100000ULL, 0x0045C000u, 0u },
-                { 0x0267800000ULL, 0x00800000u, 0u },
-                { 0x0267050000ULL, 0x00008000u, 0u },
-                { 0x0380708000ULL, 0x00004000u, 0u },
-                { 0x0266000000ULL, 0x01000000u, 0u },
+                { 0x0421100000ULL, 0x0045C000u, 0u }, /* reg[0]: AVE2 core registers */
+                { 0x0421800000ULL, 0x00800000u, 0u }, /* reg[1]: AVE2 SRAM / FW window */
+                { 0x0421050000ULL, 0x00004000u, 0u }, /* reg[2]: AVE2 ASC/AKF mailbox */
+                { 0x0380708000ULL, 0x00004000u, 0u }, /* reg[3]: PMGR VENC window */
+                { 0ULL, 0u, 0u },
                 { 0ULL, 0u, 0u }
             },
             .irq_count          = 5u,
@@ -407,12 +408,12 @@ static const apple_media_soc_profile_t g_apple_media_profiles[] = {
                 .name             = "dart-ave0",
                 .version          = APPLE_MEDIA_DART_T8110,
                 .dart_id          = 19u,
-                .phys_base        = 0x0267030000ULL,
+                .phys_base        = 0x0421080000ULL,
                 .size             = 0x0000C000u,
-                .cpudart_offset   = 0x00010000u,
-                .cpudart_base     = 0x0267040000ULL,
-                .smmu_base        = 0x0267020000ULL,
-                .dapf_base        = 0x0267044000ULL,
+                .cpudart_offset   = 0x00020000u,
+                .cpudart_base     = 0x04210A0000ULL,
+                .smmu_base        = 0x0421094000ULL,
+                .dapf_base        = 0x04210B0000ULL,
                 .irq_aic          = 1461u,
                 .sid_count        = 16u,
                 .active_sid_count = 2u,
@@ -480,11 +481,12 @@ static const apple_media_soc_profile_t g_apple_media_profiles[] = {
             }
         },
         .apr = {
+            /* Live Mac16,13 (T8132 Apple M4) ADT/IODT verified MMIO (reg[2]=0x02810C0000 sz 0x4000) */
             .present      = true,
             .engine_count = 1u,
-            .reg0_base    = 0x027D000000ULL,
+            .reg0_base    = 0x0281000000ULL,
             .reg0_size    = 0x00004000u,
-            .reg1_base    = 0x027C000000ULL,
+            .reg1_base    = 0x0280000000ULL,
             .reg1_size    = 0x01000000u,
             .irq_count    = 1u,
             .irqs_aic     = { 1960u, 0u, 0u, 0u },
@@ -492,9 +494,9 @@ static const apple_media_soc_profile_t g_apple_media_profiles[] = {
                 .name             = "dart-apr0",
                 .version          = APPLE_MEDIA_DART_T8110,
                 .dart_id          = 21u,
-                .phys_base        = 0x027D028000ULL,
+                .phys_base        = 0x0281020000ULL,
                 .size             = 0x0000C000u,
-                .smmu_base        = 0x027D024000ULL,
+                .smmu_base        = 0ULL,
                 .irq_aic          = 1959u,
                 .sid_count        = 16u,
                 .active_sid_count = 1u,

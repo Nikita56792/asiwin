@@ -455,10 +455,12 @@ ReadEl2AwflFlags (
   }
 
   //
+  // Low bits [3:1] mirror HV_WIN_FLAG_{XHCI,ANS,MTP} directly for M4 dynamic gating
+  // of XHC2, ANS0, and AINP (staying 0x00 for safe RAM-only --flags 0x0 boots).
   // Dynamic optional-device ACPI bits live in [23:16] so existing --flags 0x7FF WinPE
-  // boots remain 100% safe (Requested == 0) by default.
+  // boots remain 100% safe (opt-in bits == 0) by default.
   //
-  Requested = Flgl & ASI_ACPI_AWFL_ALL_OPTIN;
+  Requested = Flgl & ASI_ACPI_AWFL_ALL_MASK;
 
   //
   // Optional UEFI NVRAM override (AsiWinDeviceMask, UINT32 under gAsiWinTokenSpaceGuid).
@@ -477,32 +479,44 @@ ReadEl2AwflFlags (
                                              &NvMask
                                              );
     if (!EFI_ERROR (Status) && (NvSize == sizeof (NvMask))) {
-      Requested |= (NvMask & (ASI_ACPI_AWFL_ALL_OPTIN & ~ASI_ACPI_AWFL_XHC0));
+      Requested |= (NvMask & (ASI_ACPI_AWFL_ALL_MASK & ~ASI_ACPI_AWFL_XHC0));
     }
   }
 
   //
-  // Stage-2 safety interlock: only expose an optional ACPI device when EL2 also mapped
-  // its backing Stage-2 MMIO region (bits 4, 7, 8, 9, 10 in HV_WIN_FLAGS).
+  // Stage-2 safety interlock: only expose a gated ACPI device when EL2 also mapped
+  // its backing Stage-2 MMIO region (bits 1, 2, 3, 4, 7, 8, 9, 10 in HV_WIN_FLAGS).
   //
   Allowed = 0;
-  if (((Requested & ASI_ACPI_AWFL_AGX) != 0) && ((Flgl & (1U << 4)) != 0)) {
+  if (((Requested & ASI_ACPI_AWFL_XHC2) != 0) && ((Flgl & ASI_EL2_FLGL_XHCI) != 0)) {
+    Allowed |= ASI_ACPI_AWFL_XHC2;
+  }
+
+  if (((Requested & ASI_ACPI_AWFL_ANS) != 0) && ((Flgl & ASI_EL2_FLGL_ANS) != 0)) {
+    Allowed |= ASI_ACPI_AWFL_ANS;
+  }
+
+  if (((Requested & ASI_ACPI_AWFL_INPUT) != 0) && ((Flgl & ASI_EL2_FLGL_MTP) != 0)) {
+    Allowed |= ASI_ACPI_AWFL_INPUT;
+  }
+
+  if (((Requested & ASI_ACPI_AWFL_AGX) != 0) && ((Flgl & ASI_EL2_FLGL_AGX) != 0)) {
     Allowed |= ASI_ACPI_AWFL_AGX;
   }
 
-  if (((Requested & ASI_ACPI_AWFL_POWER) != 0) && ((Flgl & (1U << 7)) != 0)) {
+  if (((Requested & ASI_ACPI_AWFL_POWER) != 0) && ((Flgl & ASI_EL2_FLGL_POWER) != 0)) {
     Allowed |= ASI_ACPI_AWFL_POWER;
   }
 
-  if (((Requested & ASI_ACPI_AWFL_AUDIO) != 0) && ((Flgl & (1U << 8)) != 0)) {
+  if (((Requested & ASI_ACPI_AWFL_AUDIO) != 0) && ((Flgl & ASI_EL2_FLGL_AUDIO) != 0)) {
     Allowed |= ASI_ACPI_AWFL_AUDIO;
   }
 
-  if (((Requested & ASI_ACPI_AWFL_CAMERA) != 0) && ((Flgl & (1U << 9)) != 0)) {
+  if (((Requested & ASI_ACPI_AWFL_CAMERA) != 0) && ((Flgl & ASI_EL2_FLGL_CAMERA) != 0)) {
     Allowed |= ASI_ACPI_AWFL_CAMERA;
   }
 
-  if (((Requested & ASI_ACPI_AWFL_EXT_DP) != 0) && ((Flgl & (1U << 10)) != 0)) {
+  if (((Requested & ASI_ACPI_AWFL_EXT_DP) != 0) && ((Flgl & ASI_EL2_FLGL_EXT_DP) != 0)) {
     Allowed |= ASI_ACPI_AWFL_EXT_DP;
   }
 
@@ -574,7 +588,7 @@ PatchDsdtAwflFlags (
     return FALSE;
   }
 
-  NewVal = ASI_ACPI_AWFL_MARKER | (AwflMask & ASI_ACPI_AWFL_ALL_OPTIN);
+  NewVal = ASI_ACPI_AWFL_MARKER | (AwflMask & ASI_ACPI_AWFL_ALL_MASK);
   for (Idx = 36; Idx + sizeof (AwflPattern) <= TableLen; Idx++) {
     if (CompareMem (&Bytes[Idx], AwflPattern, sizeof (AwflPattern)) == 0) {
       WriteUnaligned32 ((UINT32 *)(Bytes + Idx + 6), NewVal);

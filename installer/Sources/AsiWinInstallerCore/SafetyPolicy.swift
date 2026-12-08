@@ -706,6 +706,29 @@ public enum SafetyPolicy {
                     severity: .pass
                 ))
             }
+
+            // 5b. macOS 26+ (Tahoe/27+) Hollow APFS Stub Safety Gate
+            let stubSafety = StubOSManager.evaluateMacOSStubSafety(
+                macOSVersion: hw.macOSVersion,
+                confirmRealVolumeGroup: options.confirmRealMacOSVolumeGroup
+            )
+            if stubSafety.isTahoeOrNewer {
+                if options.confirmRealMacOSVolumeGroup {
+                    checks.append(PreflightCheckResult(
+                        id: "macos_stub_policy",
+                        title: "macOS \(stubSafety.macOSVersion): режим реального 2-го тома macOS",
+                        detail: "Пустой (hollow) APFS-стаб отключён; используются только ASIBOOT0 и setup_1tr.sh поверх подтверждённой реальной 2-й группы томов macOS.",
+                        severity: .pass
+                    ))
+                } else {
+                    checks.append(PreflightCheckResult(
+                        id: "macos_stub_policy",
+                        title: "macOS \(stubSafety.macOSVersion): пустой APFS-стаб запрещён",
+                        detail: stubSafety.guidance,
+                        severity: options.mode == .live ? .blocker : .warning
+                    ))
+                }
+            }
         } else {
             checks.append(PreflightCheckResult(
                 id: "hardware_missing",
@@ -806,24 +829,37 @@ public enum SafetyPolicy {
             ))
         }
 
-        // 8. ASIBOOT0 & Signed Drivers (all 8 signed ARM64 WDK bundles incl. standalone AppleBt)
+        // 8. ASIBOOT0 & Signed Drivers (all 10 signed ARM64 WDK bundles incl. AppleBt, AppleMedia+MFT, AppleAne + optional AppleAgxWddm & Borealis UMDs)
         let expectedDrivers = AssetInventory.expectedSignedDriverCount
         if let assets = assets {
             if assets.bootBinValid && assets.hasCompleteDriverSet {
-                let btNote: String
+                var extras: [String] = []
                 if assets.appleBtBundlePresent {
-                    btNote = " (\(max(assets.signedInfCount, expectedDrivers)) INF, вкл. AppleBt.sys/AppleBt.inf)"
+                    extras.append("AppleBt.sys/AppleBt.inf")
                 } else if assets.appleBtInfPresent {
-                    btNote = " (\(max(assets.signedInfCount, expectedDrivers)) INF, вкл. AppleBt.inf)"
-                } else {
-                    btNote = ""
+                    extras.append("AppleBt.inf")
                 }
-                let vkNote = assets.vulkanIcdPresent ? " + Vulkan ICD (AppleAgxVkIcd.dll)" : ""
+                if assets.appleMediaMftPresent {
+                    extras.append("AppleMediaMft.dll")
+                }
+                if assets.appleAneBundlePresent {
+                    extras.append("AppleAne")
+                }
+                let extraNote = extras.isEmpty ? "" : " (\(max(assets.signedInfCount, expectedDrivers)) INF, вкл. \(extras.joined(separator: ", ")))"
+                let wddmNote = assets.appleAgxWddmPresent ? " + AppleAgxWddm" : ""
+                let vkNote: String
+                if assets.borealisVulkanIcdPresent {
+                    vkNote = " + Borealis UMDs (vulkan_asahi.dll / asahi_d3dkmt_icd.json)"
+                } else if assets.vulkanIcdPresent {
+                    vkNote = " + Vulkan ICD (AppleAgxVkIcd.dll)"
+                } else {
+                    vkNote = ""
+                }
                 let fwNote = assets.firmwarePackValid ? " + \(assets.firmwarePackSummary)" : ""
                 checks.append(PreflightCheckResult(
                     id: "boot_assets",
                     title: "Загрузчик ASIBOOT0 и драйверы готовы",
-                    detail: "\(assets.bootBinSummary). Подписанных драйверов: \(assets.signedDriverCount)/\(expectedDrivers)\(btNote)\(vkNote)\(fwNote).",
+                    detail: "\(assets.bootBinSummary). Подписанных драйверов: \(assets.signedDriverCount)/\(expectedDrivers)\(extraNote)\(wddmNote)\(vkNote)\(fwNote).",
                     severity: .pass
                 ))
             } else if !assets.bootBinValid {
@@ -938,9 +974,10 @@ public enum SafetyPolicy {
         let stagingVolName = plan?.stagingVolumeName ?? PartitionPlan.stagingVolumeName
         let stagingFormat = plan?.stagingFormat ?? PartitionPlan.defaultStagingFormat
         let win11Device = "/dev/r\(physicalDisk)s5"
-        let bootBinName = hardware?.socProfile.bootBinName ?? "asiwin-t8112-boot.bin"
+        let bootBinName = hardware?.socProfile.bootBinName ?? StubOSManager.bootBinName(forSocId: hardware?.socProfile.socId)
         let bootBinPath = assets?.bootBinPath ?? "/Volumes/w11-dev/images/\(bootBinName)"
         let launchAgentPlistPath = StagingReclaimManager.launchAgentPlistURL(homeDirectory: homeDirectory).path
+        let hollowStubBlocked = StubOSManager.isHollowStubBlocked(macOSVersion: hardware?.macOSVersion ?? "15.2")
 
         // Stage 1: Preflight (read-only)
         commands.append(PlannedCommand(
@@ -1026,14 +1063,16 @@ public enum SafetyPolicy {
             requiresRoot: true,
             destructive: true
         ))
-        commands.append(PlannedCommand(
-            stage: .partition,
-            description: "Создание APFS Stub OS контейнера \(stubVolName) (\(ByteFormat.gib(stubBytes)), \(stubFormat)) для Apple 1TR kmutil",
-            executable: "/usr/sbin/diskutil",
-            arguments: ["addPartition", "/Volumes/WIN11", stubFormat, stubVolName, "0"],
-            requiresRoot: true,
-            destructive: true
-        ))
+        if !hollowStubBlocked {
+            commands.append(PlannedCommand(
+                stage: .partition,
+                description: "Создание APFS Stub OS контейнера \(stubVolName) (\(ByteFormat.gib(stubBytes)), \(stubFormat)) для Apple 1TR kmutil",
+                executable: "/usr/sbin/diskutil",
+                arguments: ["addPartition", "/Volumes/WIN11", stubFormat, stubVolName, "0"],
+                requiresRoot: true,
+                destructive: true
+            ))
+        }
 
         // Stage 3: Stage / Deploy Windows 11 ARM64 Image
         // NEVER copy a >4 GiB install.wim/install.esd onto FAT32! Stage ISO/WIM/ESD cleanly onto ExFAT ASIWIN_TMP.
@@ -1211,6 +1250,33 @@ public enum SafetyPolicy {
             ))
         }
 
+        if options.injectSignedDrivers,
+           let wddmDir = assets?.appleAgxWddmDir,
+           assets?.appleAgxWddmPresent == true {
+            let driversPrefix = (assets?.signedDriversDir ?? "").isEmpty ? "" : "\(assets!.signedDriversDir!)/"
+            if driversPrefix.isEmpty || !wddmDir.hasPrefix(driversPrefix) {
+                commands.append(PlannedCommand(
+                    stage: .injectDrivers,
+                    description: "Копирование WDDM 3D драйвера AppleAgxWddm в staging-раздел \(stagingVolName)",
+                    executable: "/bin/cp",
+                    arguments: ["-R", wddmDir, "/Volumes/\(stagingVolName)/AsiWinStaging/AppleAgxWddm"],
+                    requiresRoot: true,
+                    destructive: true
+                ))
+            }
+        }
+
+        if options.injectVulkanICD, let borealisDir = assets?.borealisUmdDir {
+            commands.append(PlannedCommand(
+                stage: .injectDrivers,
+                description: "Копирование Borealis UMDs (AuroraD3D11Triton / AuroraD3D12 / vulkan_asahi / DXVK / asahi_d3dkmt_icd.json) в \(stagingVolName)",
+                executable: "/bin/cp",
+                arguments: ["-R", borealisDir, "/Volumes/\(stagingVolName)/AsiWinStaging/BorealisUMD"],
+                requiresRoot: true,
+                destructive: true
+            ))
+        }
+
         if options.injectVulkanICD, let driversDir = assets?.signedDriversDir {
             let vkDir = URL(fileURLWithPath: driversDir).appendingPathComponent("AppleAgxVk").path
             commands.append(PlannedCommand(
@@ -1332,25 +1398,27 @@ public enum SafetyPolicy {
             requiresRoot: true,
             destructive: true
         ))
-        commands.append(PlannedCommand(
-            stage: .stageBootStub,
-            description: "Подготовка структуры AsiWin APFS Stub OS (/Volumes/\(stubVolName)/System/Library/CoreServices)",
-            executable: "/bin/mkdir",
-            arguments: ["-p", "/Volumes/\(stubVolName)/System/Library/CoreServices"],
-            requiresRoot: true,
-            destructive: true
-        ))
-        commands.append(PlannedCommand(
-            stage: .stageBootStub,
-            description: "Запись SystemVersion.plist в AsiWin APFS Stub OS (/Volumes/\(stubVolName))",
-            executable: "/bin/cp",
-            arguments: [
-                "\(stagingMetaDirectory)/stub/System/Library/CoreServices/SystemVersion.plist",
-                "/Volumes/\(stubVolName)/System/Library/CoreServices/SystemVersion.plist"
-            ],
-            requiresRoot: true,
-            destructive: true
-        ))
+        if !hollowStubBlocked {
+            commands.append(PlannedCommand(
+                stage: .stageBootStub,
+                description: "Подготовка структуры AsiWin APFS Stub OS (/Volumes/\(stubVolName)/System/Library/CoreServices)",
+                executable: "/bin/mkdir",
+                arguments: ["-p", "/Volumes/\(stubVolName)/System/Library/CoreServices"],
+                requiresRoot: true,
+                destructive: true
+            ))
+            commands.append(PlannedCommand(
+                stage: .stageBootStub,
+                description: "Запись SystemVersion.plist в AsiWin APFS Stub OS (/Volumes/\(stubVolName))",
+                executable: "/bin/cp",
+                arguments: [
+                    "\(stagingMetaDirectory)/stub/System/Library/CoreServices/SystemVersion.plist",
+                    "/Volumes/\(stubVolName)/System/Library/CoreServices/SystemVersion.plist"
+                ],
+                requiresRoot: true,
+                destructive: true
+            ))
+        }
         commands.append(PlannedCommand(
             stage: .stageBootStub,
             description: "Копирование загрузчика ASIBOOT0 (\(bootBinName)) в AsiWin APFS Stub OS (/Volumes/\(stubVolName))",
@@ -1461,9 +1529,12 @@ public enum SafetyPolicy {
         assets: AssetInventory?,
         options: InstallOptions
     ) -> String {
-        let bootBinName = hardware?.socProfile.bootBinName ?? "asiwin-t8112-boot.bin"
+        let bootBinName = hardware?.socProfile.bootBinName ?? StubOSManager.bootBinName(forSocId: hardware?.socProfile.socId)
         let _ = assets
-        let kmutilCmd = StubOSManager.renderKmutilConfigureBootCommand(bootBinName: bootBinName)
+        let kmutilCmd = StubOSManager.renderKmutilConfigureBootCommand(
+            bootBinName: bootBinName,
+            socId: hardware?.socProfile.socId
+        )
         return "\(StubOSManager.oneCommand1TRInstruction())  # \(kmutilCmd) [WIN_FLAGS=\(options.standaloneWinFlagsHex), Macintosh HD: Full Security]"
     }
 

@@ -409,16 +409,22 @@ static int agx_win32_native_open(void *ctx, const char *device_hint) {
         nc->fn_close_adapter  = NULL;
     }
 
-    /* Path 2: Fallback direct \\.\AppleAgx0 DeviceIoControl transport */
-    nc->h_device_file = CreateFileW(ASI_AGX_DEVICE_PATH_W,
-                                    GENERIC_READ | GENERIC_WRITE,
-                                    FILE_SHARE_READ | FILE_SHARE_WRITE,
-                                    NULL,
-                                    OPEN_EXISTING,
-                                    FILE_ATTRIBUTE_NORMAL,
-                                    NULL);
-    if (nc->h_device_file != INVALID_HANDLE_VALUE) {
-        return (int)ASI_AGX_OK;
+    /* Path 2: Fallback direct \\.\AppleAgx0 (KMDOD) or \\.\AppleAgxWddm0 (WDDM 3D) IOCTL */
+    static const WCHAR *const k_device_paths[] = {
+        ASI_AGX_DEVICE_PATH_W,
+        ASI_AGX_WDDM_DEVICE_PATH_W
+    };
+    for (size_t p = 0u; p < (sizeof(k_device_paths) / sizeof(k_device_paths[0])); ++p) {
+        nc->h_device_file = CreateFileW(k_device_paths[p],
+                                        GENERIC_READ | GENERIC_WRITE,
+                                        FILE_SHARE_READ | FILE_SHARE_WRITE,
+                                        NULL,
+                                        OPEN_EXISTING,
+                                        FILE_ATTRIBUTE_NORMAL,
+                                        NULL);
+        if (nc->h_device_file != INVALID_HANDLE_VALUE) {
+            return (int)ASI_AGX_OK;
+        }
     }
 
     return (int)ASI_AGX_ERR_NOT_READY;
@@ -569,8 +575,120 @@ static agx_win32_special_obj_t *agx_w32_find_special_obj(agx_win32_device_t *dev
 }
 
 /* =========================================================================
- * Public Helpers: Device Naming & Active Core Count
+ * Public Helpers: SoC / ACPI HWID Metadata, Device Naming & Active Core Count
  * ========================================================================= */
+
+static unsigned char agx_w32_ascii_upper(unsigned char c) {
+    if (c >= (unsigned char)'a' && c <= (unsigned char)'z') {
+        return (unsigned char)(c - (unsigned char)('a' - 'A'));
+    }
+    return c;
+}
+
+static bool agx_w32_contains_ci(const char *haystack, const char *needle) {
+    if (haystack == NULL || needle == NULL || *needle == '\0') {
+        return false;
+    }
+    for (const char *h = haystack; *h != '\0'; ++h) {
+        const char *p = h;
+        const char *q = needle;
+        while (*p != '\0' && *q != '\0' &&
+               agx_w32_ascii_upper((unsigned char)*p) ==
+                   agx_w32_ascii_upper((unsigned char)*q)) {
+            ++p;
+            ++q;
+        }
+        if (*q == '\0') {
+            return true;
+        }
+    }
+    return false;
+}
+
+static void agx_w32_format_hex4_upper(uint32_t value, char out[5]) {
+    static const char k_hex[] = "0123456789ABCDEF";
+    out[0] = k_hex[(value >> 12u) & 0xFu];
+    out[1] = k_hex[(value >> 8u)  & 0xFu];
+    out[2] = k_hex[(value >> 4u)  & 0xFu];
+    out[3] = k_hex[value          & 0xFu];
+    out[4] = '\0';
+}
+
+static const agx_win32_soc_info_t k_agx_win32_socs[] = {
+    { 0x8103u, 13u, (uint32_t)'G', 39u, 40u, 1u,  8u, "T8103", "Apple M1",       "ACPI\\APG28103", "ACPI\\APG08103", "ACPI\\APPL0002"     },
+    { 0x6000u, 13u, (uint32_t)'S', 39u, 42u, 2u,  8u, "T6000", "Apple M1 Pro",   "ACPI\\APG26000", "ACPI\\APG06000", "ACPI\\APPL6000_GPU" },
+    { 0x6001u, 13u, (uint32_t)'C', 39u, 42u, 4u,  8u, "T6001", "Apple M1 Max",   "ACPI\\APG26001", "ACPI\\APG06001", "ACPI\\APPL6001_GPU" },
+    { 0x6002u, 13u, (uint32_t)'D', 39u, 42u, 8u,  8u, "T6002", "Apple M1 Ultra", "ACPI\\APG26002", "ACPI\\APG06002", "ACPI\\APPL6002_GPU" },
+    { 0x8112u, 14u, (uint32_t)'G', 39u, 40u, 1u, 10u, "T8112", "Apple M2",       "ACPI\\APG28112", "ACPI\\APG08112", "ACPI\\APPL8112_GPU" },
+    { 0x6020u, 14u, (uint32_t)'S', 39u, 42u, 2u, 10u, "T6020", "Apple M2 Pro",   "ACPI\\APG26020", "ACPI\\APG06020", "ACPI\\APPL6020_GPU" },
+    { 0x6021u, 14u, (uint32_t)'C', 39u, 42u, 4u, 10u, "T6021", "Apple M2 Max",   "ACPI\\APG26021", "ACPI\\APG06021", "ACPI\\APPL6021_GPU" },
+    { 0x6022u, 14u, (uint32_t)'D', 39u, 42u, 8u, 10u, "T6022", "Apple M2 Ultra", "ACPI\\APG26022", "ACPI\\APG06022", "ACPI\\APPL6022_GPU" },
+    { 0x8122u, 15u, (uint32_t)'G', 39u, 42u, 1u, 10u, "T8122", "Apple M3",       "ACPI\\APG28122", "ACPI\\APG08122", "ACPI\\APPL8122_GPU" },
+    { 0x6030u, 15u, (uint32_t)'S', 39u, 42u, 2u, 10u, "T6030", "Apple M3 Pro",   "ACPI\\APG26030", "ACPI\\APG06030", "ACPI\\APPL6030_GPU" },
+    { 0x6031u, 15u, (uint32_t)'C', 39u, 42u, 4u, 10u, "T6031", "Apple M3 Max",   "ACPI\\APG26031", "ACPI\\APG06031", "ACPI\\APPL6031_GPU" },
+    { 0x8132u, 16u, (uint32_t)'G', 40u, 42u, 1u, 10u, "T8132", "Apple M4",       "ACPI\\APG28132", "ACPI\\APG08132", "ACPI\\APPL8132_GPU" },
+    { 0x6040u, 16u, (uint32_t)'S', 40u, 42u, 2u, 10u, "T6040", "Apple M4 Pro",   "ACPI\\APG26040", "ACPI\\APG06040", "ACPI\\APPL6040_GPU" },
+    { 0x6041u, 16u, (uint32_t)'X', 40u, 42u, 4u, 10u, "T6041", "Apple M4 Max",   "ACPI\\APG26041", "ACPI\\APG06041", "ACPI\\APPL6041_GPU" }
+};
+
+uint32_t agx_win32_soc_info_count(void) {
+    return (uint32_t)(sizeof(k_agx_win32_socs) / sizeof(k_agx_win32_socs[0]));
+}
+
+const agx_win32_soc_info_t *agx_win32_soc_info_at(uint32_t index) {
+    if (index >= agx_win32_soc_info_count()) {
+        return NULL;
+    }
+    return &k_agx_win32_socs[index];
+}
+
+const agx_win32_soc_info_t *agx_win32_soc_info_by_chip_id(uint32_t chip_id) {
+    const uint32_t count = agx_win32_soc_info_count();
+    for (uint32_t i = 0u; i < count; ++i) {
+        if (k_agx_win32_socs[i].chip_id == chip_id) {
+            return &k_agx_win32_socs[i];
+        }
+    }
+    return NULL;
+}
+
+const agx_win32_soc_info_t *agx_win32_soc_info_by_hwid(const char *hwid) {
+    if (hwid == NULL || *hwid == '\0') {
+        return NULL;
+    }
+    const uint32_t count = agx_win32_soc_info_count();
+    for (uint32_t i = 0u; i < count; ++i) {
+        const agx_win32_soc_info_t *info = &k_agx_win32_socs[i];
+        /* Match bare HID (APG28132 / APG08132 / APPL8132_GPU) or full ACPI\... string */
+        if (agx_w32_contains_ci(hwid, info->wddm_hwid + 5u) ||
+            agx_w32_contains_ci(hwid, info->kmdod_hwid + 5u) ||
+            agx_w32_contains_ci(hwid, info->legacy_hwid + 5u)) {
+            return info;
+        }
+        /* Match Windows PnP composite ACPI\VEN_APG2&DEV_XXXX and ACPI\VEN_APG0&DEV_XXXX */
+        char hex4[5];
+        char ven_apg2[24];
+        char ven_apg0[24];
+        agx_w32_format_hex4_upper(info->chip_id, hex4);
+        (void)agx_w32_strlcpy(ven_apg2, "VEN_APG2&DEV_", sizeof(ven_apg2));
+        agx_w32_append_str(ven_apg2, sizeof(ven_apg2), hex4);
+        (void)agx_w32_strlcpy(ven_apg0, "VEN_APG0&DEV_", sizeof(ven_apg0));
+        agx_w32_append_str(ven_apg0, sizeof(ven_apg0), hex4);
+        if (agx_w32_contains_ci(hwid, ven_apg2) ||
+            agx_w32_contains_ci(hwid, ven_apg0)) {
+            return info;
+        }
+    }
+    return NULL;
+}
+
+uint32_t agx_win32_default_uat_va_bits(uint32_t chip_id, uint32_t gpu_generation) {
+    const agx_win32_soc_info_t *info = agx_win32_soc_info_by_chip_id(chip_id);
+    if (info != NULL) {
+        return info->uat_va_bits;
+    }
+    return (gpu_generation >= 16u) ? 40u : 39u;
+}
 
 uint32_t agx_win32_count_active_cores(const struct drm_asahi_params_global *params) {
     if (params == NULL) {
@@ -605,24 +723,8 @@ void agx_win32_format_device_name(const struct drm_asahi_params_global *params,
         return;
     }
 
-    const char *marketing = "Apple Silicon";
-    switch (params->chip_id) {
-        case 0x8103u: marketing = "Apple M1"; break;
-        case 0x6000u: marketing = "Apple M1 Pro"; break;
-        case 0x6001u: marketing = "Apple M1 Max"; break;
-        case 0x6002u: marketing = "Apple M1 Ultra"; break;
-        case 0x8112u: marketing = "Apple M2"; break;
-        case 0x6020u: marketing = "Apple M2 Pro"; break;
-        case 0x6021u: marketing = "Apple M2 Max"; break;
-        case 0x6022u: marketing = "Apple M2 Ultra"; break;
-        case 0x8122u: marketing = "Apple M3"; break;
-        case 0x6030u: marketing = "Apple M3 Pro"; break;
-        case 0x6031u: marketing = "Apple M3 Max"; break;
-        case 0x8132u: marketing = "Apple M4"; break;
-        case 0x6040u: marketing = "Apple M4 Pro"; break;
-        case 0x6041u: marketing = "Apple M4 Max"; break;
-        default: break;
-    }
+    const agx_win32_soc_info_t *info = agx_win32_soc_info_by_chip_id(params->chip_id);
+    const char *marketing = (info != NULL) ? info->marketing_name : "Apple Silicon";
 
     (void)agx_w32_strlcpy(out_buf, marketing, buf_size);
     agx_w32_append_str(out_buf, buf_size, " (AGX G");
@@ -767,7 +869,17 @@ int agx_win32_device_open(agx_win32_device_t *dev,
      *   [va_usc_base .. va_usc_base + 4 GiB)     : 4 GiB USC shader exec region
      *   [va_user_base .. va_kernel_start)        : General buffer/image GPU VA heap
      *   [va_kernel_start .. vm_end)              : Kernel-reserved carveout (top of VA)
+     *
+     * G13-G15 (M1/M2/M3) default to 39-bit UAT VA (512 GiB); G16 (M4 T8132/T6040/T6041)
+     * defaults to 40-bit UAT VA (1 TiB).
      */
+    uint32_t va_bits = dev->kmd_params.uat_va_bits;
+    if (va_bits < 39u || va_bits > 48u) {
+        va_bits = agx_win32_default_uat_va_bits(dev->params.chip_id,
+                                                dev->params.gpu_generation);
+    }
+    const uint64_t default_vm_end = 1ULL << va_bits;
+
     uint64_t vm_start   = dev->params.vm_start;
     uint64_t vm_end     = dev->params.vm_end;
     uint64_t k_min_size = dev->params.vm_kernel_min_size;
@@ -776,7 +888,7 @@ int agx_win32_device_open(agx_win32_device_t *dev,
         vm_start = 0x100000000ULL; /* 4 GiB */
     }
     if (vm_end <= vm_start) {
-        vm_end = 0x8000000000ULL; /* 512 GiB (39-bit UAT) */
+        vm_end = default_vm_end;
     }
     if (k_min_size == 0ULL) {
         k_min_size = 0x10000000ULL; /* 256 MiB */
@@ -786,8 +898,15 @@ int agx_win32_device_open(agx_win32_device_t *dev,
     k_min_size = asi_agx_align_up(k_min_size, ASI_AGX_PAGE_SIZE);
     if (vm_start == 0ULL || vm_end <= vm_start || k_min_size == 0ULL) {
         vm_start   = 0x100000000ULL;
-        vm_end     = 0x8000000000ULL;
+        vm_end     = default_vm_end;
         k_min_size = 0x10000000ULL;
+    }
+
+    dev->params.vm_start           = vm_start;
+    dev->params.vm_end             = vm_end;
+    dev->params.vm_kernel_min_size = k_min_size;
+    if (dev->kmd_params.uat_va_bits == 0u) {
+        dev->kmd_params.uat_va_bits = va_bits;
     }
 
     dev->va_kernel_end   = vm_end;

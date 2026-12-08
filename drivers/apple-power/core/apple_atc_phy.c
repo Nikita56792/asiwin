@@ -134,22 +134,22 @@ static const apple_soc_atc_profile_t g_atc_profiles[] = {
     },
     {
         .soc_id     = APPLE_SOC_T8132,
-        .soc_name   = "Apple M4 (T8132)",
+        .soc_name   = "Apple M4 (T8132 / Mac16,13)",
         .port_count = 2u,
         .ports      = {
             {
                 .port_index       = 0u,
                 .core_mmio_base   = APPLE_ATC_T8132_PHY0_BASE,
-                .core_mmio_size   = APPLE_ATC_MMIO_DEFAULT_SIZE,
-                .lpdptx_mmio_base = APPLE_ATC_T6041_LPDPTX0_BASE,
+                .core_mmio_size   = APPLE_ATC_T8132_CORE_MMIO_SIZE,
+                .lpdptx_mmio_base = APPLE_ATC_T8132_LPDPTX0_BASE,
                 .max_dp_link_rate = APPLE_DP_LINK_RATE_HBR3,
                 .supports_dsc     = true
             },
             {
                 .port_index       = 1u,
                 .core_mmio_base   = APPLE_ATC_T8132_PHY1_BASE,
-                .core_mmio_size   = APPLE_ATC_MMIO_DEFAULT_SIZE,
-                .lpdptx_mmio_base = APPLE_ATC_T6041_LPDPTX1_BASE,
+                .core_mmio_size   = APPLE_ATC_T8132_CORE_MMIO_SIZE,
+                .lpdptx_mmio_base = APPLE_ATC_T8132_LPDPTX1_BASE,
                 .max_dp_link_rate = APPLE_DP_LINK_RATE_HBR3,
                 .supports_dsc     = true
             }
@@ -322,12 +322,17 @@ bool apple_atc_phy_resolve_port_by_mmio_base(apple_soc_id_t soc_id,
 
 static bool atc_hw_active(const apple_atc_phy_t *phy)
 {
+    return (phy != NULL && phy->mmio_available && !phy->mmio_protected && !phy->monitor_only);
+}
+
+static bool atc_hw_can_read(const apple_atc_phy_t *phy)
+{
     return (phy != NULL && phy->mmio_available && !phy->mmio_protected);
 }
 
 static uint32_t atc_rd32(const apple_atc_phy_t *phy, uint32_t offset)
 {
-    if (!atc_hw_active(phy) || phy->ops.read32 == NULL) {
+    if (!atc_hw_can_read(phy) || phy->ops.read32 == NULL) {
         return 0u;
     }
     return phy->ops.read32(phy->ops.ctx, offset);
@@ -565,6 +570,21 @@ static uint32_t atc_encode_crossbar(apple_atc_mode_t mode, bool flipped)
     return val;
 }
 
+static uint32_t atc_encode_pipehandler_mux(apple_atc_mode_t mode)
+{
+    switch (mode) {
+        case APPLE_ATC_MODE_USB3_ONLY:
+            return APPLE_ATC_PIPEHANDLER_MUX_USB3;
+        case APPLE_ATC_MODE_DP_4LANE:
+            return APPLE_ATC_PIPEHANDLER_MUX_DP;
+        case APPLE_ATC_MODE_USB3_AND_DP_2LANE:
+            return APPLE_ATC_PIPEHANDLER_MUX_USB3_DP;
+        case APPLE_ATC_MODE_OFF:
+        default:
+            return APPLE_ATC_PIPEHANDLER_MUX_OFF;
+    }
+}
+
 static uint32_t atc_encode_lane_swap(apple_atc_mode_t mode, bool flipped)
 {
     if (!flipped || mode == APPLE_ATC_MODE_OFF) {
@@ -593,7 +613,8 @@ static apple_atc_status_t atc_phy_init_internal(apple_atc_phy_t *phy,
                                                 apple_soc_id_t soc_id,
                                                 uint8_t port_index,
                                                 const apple_atc_mmio_ops_t *ops,
-                                                bool protected_port)
+                                                bool protected_port,
+                                                bool monitor_only)
 {
     if (phy == NULL) {
         return APPLE_ATC_ERR_INVALID_ARG;
@@ -611,6 +632,7 @@ static apple_atc_status_t atc_phy_init_internal(apple_atc_phy_t *phy,
     phy->soc_id         = soc_id;
     phy->port_desc      = prof->ports[port_index];
     phy->mmio_protected = protected_port;
+    phy->monitor_only   = protected_port || monitor_only;
 
     if (!protected_port && ops != NULL && ops->read32 != NULL && ops->write32 != NULL) {
         phy->ops = *ops;
@@ -636,7 +658,7 @@ apple_atc_status_t apple_atc_phy_init(apple_atc_phy_t *phy,
                                       uint8_t port_index,
                                       const apple_atc_mmio_ops_t *ops)
 {
-    return atc_phy_init_internal(phy, soc_id, port_index, ops, false);
+    return atc_phy_init_internal(phy, soc_id, port_index, ops, false, false);
 }
 
 apple_atc_status_t apple_atc_phy_init_protected(apple_atc_phy_t *phy,
@@ -644,7 +666,15 @@ apple_atc_status_t apple_atc_phy_init_protected(apple_atc_phy_t *phy,
                                                 uint8_t port_index,
                                                 const apple_atc_mmio_ops_t *ops)
 {
-    return atc_phy_init_internal(phy, soc_id, port_index, ops, true);
+    return atc_phy_init_internal(phy, soc_id, port_index, ops, true, true);
+}
+
+apple_atc_status_t apple_atc_phy_init_monitor_only(apple_atc_phy_t *phy,
+                                                   apple_soc_id_t soc_id,
+                                                   uint8_t port_index,
+                                                   const apple_atc_mmio_ops_t *ops)
+{
+    return atc_phy_init_internal(phy, soc_id, port_index, ops, false, true);
 }
 
 apple_atc_status_t apple_atc_phy_set_protected(apple_atc_phy_t *phy,
@@ -654,6 +684,19 @@ apple_atc_status_t apple_atc_phy_set_protected(apple_atc_phy_t *phy,
         return APPLE_ATC_ERR_NOT_INIT;
     }
     phy->mmio_protected = protected_port;
+    if (protected_port) {
+        phy->monitor_only = true;
+    }
+    return APPLE_ATC_OK;
+}
+
+apple_atc_status_t apple_atc_phy_set_monitor_only(apple_atc_phy_t *phy,
+                                                  bool monitor_only)
+{
+    if (phy == NULL || !phy->initialized) {
+        return APPLE_ATC_ERR_NOT_INIT;
+    }
+    phy->monitor_only = phy->mmio_protected || monitor_only;
     return APPLE_ATC_OK;
 }
 
@@ -672,6 +715,7 @@ apple_atc_status_t apple_atc_phy_power_down(apple_atc_phy_t *phy)
         atc_wr32(phy, APPLE_ATC_REG_DP_AUX_CTRL, 0u);
         atc_wr32(phy, APPLE_ATC_REG_LANE_MODE, 0u);
         atc_wr32(phy, APPLE_ATC_REG_CROSSBAR, APPLE_ATC_CROSSBAR_PROTO_OFF);
+        atc_wr32(phy, APPLE_ATC_REG_PIPEHANDLER_MUX_CTRL, APPLE_ATC_PIPEHANDLER_MUX_OFF);
         atc_wr32(phy, APPLE_ATC_REG_LANE_SWAP, 0u);
         atc_wr32(phy, APPLE_ATC_REG_POWER_CTRL, APPLE_ATC_PWR_CLAMP_EN);
     }
@@ -800,13 +844,15 @@ apple_atc_status_t apple_atc_phy_configure(apple_atc_phy_t *phy,
             atc_wr32(phy, APPLE_ATC_REG_DP_AUX_CTRL, 0u);
         }
 
-        /* Step 2: Program lane mode, crossbar mux, and CC1/CC2 orientation swap */
+        /* Step 2: Program lane mode, ACIOPHY crossbar, pipehandler mux, and CC1/CC2 orientation swap */
         uint32_t lane_reg     = atc_encode_lane_mode(cfg->mode, flipped);
         uint32_t crossbar_reg = atc_encode_crossbar(cfg->mode, flipped);
+        uint32_t mux_reg      = atc_encode_pipehandler_mux(cfg->mode);
         uint32_t swap_reg     = atc_encode_lane_swap(cfg->mode, flipped);
 
         atc_wr32(phy, APPLE_ATC_REG_LANE_MODE, lane_reg);
         atc_wr32(phy, APPLE_ATC_REG_CROSSBAR, crossbar_reg);
+        atc_wr32(phy, APPLE_ATC_REG_PIPEHANDLER_MUX_CTRL, mux_reg);
         atc_wr32(phy, APPLE_ATC_REG_LANE_SWAP, swap_reg);
 
         /* Step 3: Program DisplayPort AUX / SBU polarity & DP Link Config */

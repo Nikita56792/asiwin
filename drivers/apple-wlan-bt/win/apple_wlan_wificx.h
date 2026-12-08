@@ -167,23 +167,54 @@ typedef enum _APPLE_WLAN_WORK_KIND {
     APPLE_WLAN_WORK_DELETE_CIPHER_KEYS,
     APPLE_WLAN_WORK_ASSOC_COMPLETE,
     APPLE_WLAN_WORK_DISASSOC_CLEANUP,
-    APPLE_WLAN_WORK_FW_TRAP_RECOVERY
+    APPLE_WLAN_WORK_FW_TRAP_RECOVERY,
+    APPLE_WLAN_WORK_ROAM,
+    APPLE_WLAN_WORK_SAE_AUTH_PARAMS,
+    APPLE_WLAN_WORK_SAE_IND,
+    APPLE_WLAN_WORK_START_AP,
+    APPLE_WLAN_WORK_STOP_AP,
+    APPLE_WLAN_WORK_SEND_AP_ASSOC_RESP,
+    APPLE_WLAN_WORK_P2P_LISTEN,
+    APPLE_WLAN_WORK_SEND_ACTION_FRAME,
+    APPLE_WLAN_WORK_PNO_START,
+    APPLE_WLAN_WORK_PNO_STOP,
+    APPLE_WLAN_WORK_WOL_ADD,
+    APPLE_WLAN_WORK_WOL_REMOVE,
+    APPLE_WLAN_WORK_SET_POWER_DX,
+    APPLE_WLAN_WORK_SET_POWER_D0
 } APPLE_WLAN_WORK_KIND;
+
+typedef struct _APPLE_WLAN_SAE_IND_WORK {
+    UCHAR                 Bssid[6];
+    UINT32                IndType;      /* BRCM_WDI_SAE_IND_* */
+    UINT32                SaeStatus;
+    BOOLEAN               HasRxFrame;
+    brcm_sae_auth_frame_t RxFrame;
+} APPLE_WLAN_SAE_IND_WORK, *PAPPLE_WLAN_SAE_IND_WORK;
 
 typedef struct _APPLE_WLAN_WORK_ENTRY {
     APPLE_WLAN_WORK_KIND Kind;
     UINT16               MsgId;
     UINT16               PortId;
     UINT32               TransactionId;
-    WIFIREQUEST          HeldRequest;   /* M3-deferred property commands (ADD/DELETE CIPHER KEYS) */
+    WIFIREQUEST          HeldRequest;   /* M3-deferred property commands (ADD/DELETE CIPHER KEYS, SAE) */
     BOOLEAN              RadioOn;
     BOOLEAN              AssocSuccess;
     UCHAR                PeerBssid[6];
     size_t               KeyCount;
+    UINT32               PatternId;
     union {
-        brcm_scan_params_t    Scan;
-        brcm_connect_params_t Connect;
-        brcm_wsec_key_t       Keys[APPLE_WLAN_MAX_WDI_KEYS];
+        brcm_scan_params_t         Scan;
+        brcm_connect_params_t      Connect;
+        brcm_wsec_key_t            Keys[APPLE_WLAN_MAX_WDI_KEYS];
+        brcm_wdi_sae_params_t      Sae;
+        APPLE_WLAN_SAE_IND_WORK    SaeInd;
+        brcm_softap_params_t       SoftAp;
+        brcm_ap_assoc_resp_t       ApAssocResp;
+        brcm_p2p_listen_params_t   P2pListen;
+        brcm_action_frame_params_t ActionFrame;
+        brcm_pno_params_t          Pno;
+        brcm_wol_pattern_t         WolPattern;
     } u;
 } APPLE_WLAN_WORK_ENTRY, *PAPPLE_WLAN_WORK_ENTRY;
 
@@ -309,11 +340,33 @@ typedef struct _APPLE_WLAN_DEVICE_CONTEXT {
     BOOLEAN                 DiagPublishRequested;
     UCHAR                   ConnectedBssid[6];
     UINT8                   ConnectedChannel;
+    UINT8                   ConnectedBand;      /* BRCM_BAND_2G / 5G / 6G */
+    UINT16                  ConnectedChanspec;
     INT16                   ConnectedRssi;
     UINT32                  AssocStatus;
     UINT32                  LastDisassocReason;
     UINT32                  EventsSeen;
     UCHAR                   EventScratch[BRCM_MSGBUF_EVENT_BUF_BYTES];
+
+    /* Milestone M7: WPA3-SAE, Roaming, SoftAP, P2P, PNO, WoWLAN & S0ix Retention */
+    BOOLEAN                 SaeInProgress;
+    UCHAR                   SaePeerBssid[6];
+    UINT16                  SaeChanspec;
+    ULONG                   SaeCommitSent;
+    ULONG                   SaeConfirmSent;
+    ULONG                   SaeStatusInds;
+    brcm_roam_policy_t      RoamPolicy;
+    BOOLEAN                 SoftApActive;
+    brcm_softap_params_t    ActiveSoftAp;
+    BOOLEAN                 P2pListening;
+    BOOLEAN                 PnoActive;
+    brcm_pno_params_t       ActivePno;
+    brcm_wol_pattern_t      WolPatterns[BRCM_WOL_MAX_PATTERNS];
+    ULONG                   ActiveWolMask;
+    BOOLEAN                 S0ixRetentionEnabled;
+    BOOLEAN                 S0ixRetained;
+    ULONG                   S0ixWarmResumes;
+    ULONG                   S0ixColdFallbacks;
 
     /* WiFiCx async WDI task tracking & deferred indication flags */
     UINT16                  StationPortId;
@@ -329,6 +382,7 @@ typedef struct _APPLE_WLAN_DEVICE_CONTEXT {
 
     UINT32                  ActiveConnectTxId;
     UINT16                  ActiveConnectPortId;
+    UINT16                  ActiveConnectMsgId;
     BOOLEAN                 ConnectTaskPending;
     NDIS_STATUS             PendingConnectStatus;
     ULONGLONG               ConnectTaskDeadlineTicks;

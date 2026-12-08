@@ -22,9 +22,16 @@
 #define APPLE_UCM_SPB_TIMEOUT_MS    500u
 #define APPLE_UCM_POLL_PERIOD_MS    200u
 
+typedef struct _APPLE_UCM_PORT_TX_STATE {
+    UCMTCPCI_PORT_CONTROLLER_MESSAGE_HEADER_INFO MsgHeaderInfo;
+    UCMTCPCI_PORT_CONTROLLER_TRANSMIT_BUFFER     TxBuf;
+    BOOLEAN                                      HasTxBuf;
+} APPLE_UCM_PORT_TX_STATE, *PAPPLE_UCM_PORT_TX_STATE;
+
 typedef struct _APPLE_UCM_PD_CONTEXT {
     WDFDEVICE              Device;
     UCMTCPCIPORTCONTROLLER PortController;
+    UCMTCPCIPORTCONTROLLER PeerPortControllers[APPLE_UCM_MAX_CONTROLLERS - 1u];
     WDFQUEUE               HwQueue;
     WDFIOTARGET            I2cTarget;
     WDFINTERRUPT           Interrupt;
@@ -36,6 +43,7 @@ typedef struct _APPLE_UCM_PD_CONTEXT {
     BOOLEAN                I2cTargetOpened;
     BOOLEAN                UcmCxReady;
     BOOLEAN                PortControllerStarted;
+    BOOLEAN                PeerPortControllerStarted[APPLE_UCM_MAX_CONTROLLERS - 1u];
     BOOLEAN                HardwareReady;
     volatile LONG          InD0;
     APPLE_MMIO_REGION      AtcMmio;
@@ -52,6 +60,8 @@ typedef struct _APPLE_UCM_PD_CONTEXT {
     apple_atc_phy_t        AtcPhy;
     apple_ucm_pd_port_t    Port;
     apple_ucm_pd_port_t    PeerPorts[APPLE_UCM_MAX_CONTROLLERS - 1u];
+    APPLE_UCM_PORT_TX_STATE PrimaryTxState;
+    APPLE_UCM_PORT_TX_STATE PeerTxStates[APPLE_UCM_MAX_CONTROLLERS - 1u];
     ULONG                  PeerPortCount;
     uint32_t               PollCount;
 } APPLE_UCM_PD_CONTEXT, *PAPPLE_UCM_PD_CONTEXT;
@@ -738,6 +748,131 @@ AppleUcmPollOrHandlePortLocked(
     return apple_ucm_pd_poll_with_time(Port, NowMs);
 }
 
+static BOOLEAN
+AppleUcmReadAllowAtcMmioWrites(
+    _In_ WDFDEVICE Device
+)
+{
+    UNICODE_STRING name;
+    RtlInitUnicodeString(&name, L"AtcPhyAllowMmioWrites");
+
+    WDFKEY hKey = NULL;
+    NTSTATUS st = WdfDeviceOpenRegistryKey(Device,
+                                           PLUGPLAY_REGKEY_DEVICE,
+                                           KEY_READ,
+                                           WDF_NO_OBJECT_ATTRIBUTES,
+                                           &hKey);
+    if (NT_SUCCESS(st) && hKey != NULL) {
+        ULONG val = 0u;
+        st = WdfRegistryQueryULong(hKey, &name, &val);
+        WdfRegistryClose(hKey);
+        if (NT_SUCCESS(st)) {
+            return (val != 0u) ? TRUE : FALSE;
+        }
+    }
+
+    WDFDRIVER driver = WdfDeviceGetDriver(Device);
+    if (driver != NULL) {
+        hKey = NULL;
+        st = WdfDriverOpenParametersRegistryKey(driver,
+                                                KEY_READ,
+                                                WDF_NO_OBJECT_ATTRIBUTES,
+                                                &hKey);
+        if (NT_SUCCESS(st) && hKey != NULL) {
+            ULONG val = 0u;
+            st = WdfRegistryQueryULong(hKey, &name, &val);
+            WdfRegistryClose(hKey);
+            if (NT_SUCCESS(st)) {
+                return (val != 0u) ? TRUE : FALSE;
+            }
+        }
+    }
+    return FALSE;
+}
+
+static BOOLEAN
+AppleUcmIsProtectedPort(
+    _In_opt_ const apple_ucm_pd_port_t *Port
+)
+{
+    /* Preserve Port 0 (DBMa debug tether) protection against role swaps / VDM / resets */
+    return (Port == NULL || !Port->initialized ||
+            Port->port_index == 0u ||
+            Port->mode_fourcc == APPLE_PD_MODE_DBMA) ? TRUE : FALSE;
+}
+
+static VOID
+AppleUcmResolveRequestPortLocked(
+    _Inout_ PAPPLE_UCM_PD_CONTEXT    Dev,
+    _In_opt_ UCMTCPCIPORTCONTROLLER  PortControllerObj,
+    _Out_   apple_ucm_pd_port_t    **OutPort,
+    _Out_   UCMTCPCIPORTCONTROLLER  *OutPortCtrl,
+    _Out_   BOOLEAN                 *OutStarted,
+    _Out_   PAPPLE_UCM_PORT_TX_STATE *OutTxState
+)
+{
+    *OutPort     = &Dev->Port;
+    *OutPortCtrl = Dev->PortController;
+    *OutStarted  = Dev->PortControllerStarted;
+    *OutTxState  = &Dev->PrimaryTxState;
+
+    if (PortControllerObj == NULL || PortControllerObj == Dev->PortController) {
+        return;
+    }
+
+    for (ULONG i = 0u; i < Dev->PeerPortCount && i < (APPLE_UCM_MAX_CONTROLLERS - 1u); i++) {
+        if (Dev->PeerPortControllers[i] == PortControllerObj && Dev->PeerPorts[i].initialized) {
+            *OutPort     = &Dev->PeerPorts[i];
+            *OutPortCtrl = Dev->PeerPortControllers[i];
+            *OutStarted  = Dev->PeerPortControllerStarted[i];
+            *OutTxState  = &Dev->PeerTxStates[i];
+            return;
+        }
+    }
+}
+
+static VOID
+AppleUcmEmitPortAlertsLocked(
+    _In_opt_ UCMTCPCIPORTCONTROLLER PortCtrl,
+    _In_     BOOLEAN                Started,
+    _Inout_  apple_ucm_pd_port_t   *Port
+)
+{
+    if (Port == NULL || !Port->initialized) {
+        return;
+    }
+
+    apple_tcpci_regs_t regs;
+    RtlZeroMemory(&regs, sizeof(regs));
+    apple_pd_status_t regSt = apple_ucm_pd_get_tcpci_regs(Port, &regs);
+
+    apple_ucm_event_t evt;
+    while (apple_ucm_pd_pop_event(Port, &evt)) {
+        if (regSt != APPLE_PD_OK || PortCtrl == NULL || !Started) {
+            continue;
+        }
+
+        UCMTCPCI_PORT_CONTROLLER_ALERT_DATA alertData[2];
+        ULONG alertCount = 0u;
+
+        if ((evt.tcpci_alert_bits & APPLE_TCPCI_ALERT_CC_STATUS) != 0u) {
+            UCMTCPCI_PORT_CONTROLLER_ALERT_DATA_INIT(&alertData[alertCount]);
+            alertData[alertCount].AlertType = UcmTcpciPortControllerAlertCCStatus;
+            alertData[alertCount].CCStatus.AsUInt8 = regs.cc_status;
+            alertCount++;
+        }
+        if ((evt.tcpci_alert_bits & APPLE_TCPCI_ALERT_POWER_STATUS) != 0u && alertCount < 2u) {
+            UCMTCPCI_PORT_CONTROLLER_ALERT_DATA_INIT(&alertData[alertCount]);
+            alertData[alertCount].AlertType = UcmTcpciPortControllerAlertPowerStatus;
+            alertData[alertCount].PowerStatus.AsUInt8 = regs.power_status;
+            alertCount++;
+        }
+        if (alertCount > 0u) {
+            UcmTcpciPortControllerAlert(PortCtrl, alertData, alertCount);
+        }
+    }
+}
+
 static VOID
 AppleUcmServicePortsPassive(
     _In_ PAPPLE_UCM_PD_CONTEXT Dev
@@ -756,43 +891,19 @@ AppleUcmServicePortsPassive(
     }
 
     Dev->PollCount++;
-    apple_pd_status_t st = AppleUcmPollOrHandlePortLocked(&Dev->Port, nowMs);
-    apple_tcpci_regs_t regs;
-    RtlZeroMemory(&regs, sizeof(regs));
-    apple_pd_status_t regSt = apple_ucm_pd_get_tcpci_regs(&Dev->Port, &regs);
-
-    apple_ucm_event_t evt;
-    while (st == APPLE_PD_OK && regSt == APPLE_PD_OK &&
-           apple_ucm_pd_pop_event(&Dev->Port, &evt)) {
-        if (Dev->PortController != NULL && Dev->PortControllerStarted) {
-            UCMTCPCI_PORT_CONTROLLER_ALERT_DATA alertData[2];
-            ULONG alertCount = 0;
-
-            if ((evt.tcpci_alert_bits & APPLE_TCPCI_ALERT_CC_STATUS) != 0u) {
-                UCMTCPCI_PORT_CONTROLLER_ALERT_DATA_INIT(&alertData[alertCount]);
-                alertData[alertCount].AlertType = UcmTcpciPortControllerAlertCCStatus;
-                alertData[alertCount].CCStatus.AsUInt8 = regs.cc_status;
-                alertCount++;
-            }
-            if ((evt.tcpci_alert_bits & APPLE_TCPCI_ALERT_POWER_STATUS) != 0u && alertCount < 2u) {
-                UCMTCPCI_PORT_CONTROLLER_ALERT_DATA_INIT(&alertData[alertCount]);
-                alertData[alertCount].AlertType = UcmTcpciPortControllerAlertPowerStatus;
-                alertData[alertCount].PowerStatus.AsUInt8 = regs.power_status;
-                alertCount++;
-            }
-            if (alertCount > 0u) {
-                UcmTcpciPortControllerAlert(Dev->PortController, alertData, alertCount);
-            }
-        }
+    if (AppleUcmPollOrHandlePortLocked(&Dev->Port, nowMs) == APPLE_PD_OK) {
+        AppleUcmEmitPortAlertsLocked(Dev->PortController,
+                                     Dev->PortControllerStarted,
+                                     &Dev->Port);
     }
 
-    /* Service any peer PD controllers sharing the bus (CD3217 0x3F/0x3A or M4 ACE3 HPMs) */
+    /* Service all peer PD controllers sharing the bus & forward alerts to registered UcmCx ports */
     for (ULONG i = 0u; i < Dev->PeerPortCount && i < (APPLE_UCM_MAX_CONTROLLERS - 1u); i++) {
         if (Dev->PeerPorts[i].initialized && !Dev->PeerPorts[i].stub_mode) {
             if (AppleUcmPollOrHandlePortLocked(&Dev->PeerPorts[i], nowMs) == APPLE_PD_OK) {
-                while (apple_ucm_pd_pop_event(&Dev->PeerPorts[i], &evt)) {
-                    /* Events reflected in PeerPorts[i] state & synced to attached ATC-PHY */
-                }
+                AppleUcmEmitPortAlertsLocked(Dev->PeerPortControllers[i],
+                                             Dev->PeerPortControllerStarted[i],
+                                             &Dev->PeerPorts[i]);
             }
         }
     }
@@ -845,6 +956,26 @@ AppleUcmPollTimerFunc(
  * UcmTcpciCx Hardware Request Queue & DP Alt-Mode Status IOCTLs
  * ========================================================================== */
 
+static apple_dp_pin_assignment_t
+AppleUcmMapWdkDpPin(
+    _In_ UCMTCPCI_PORT_CONTROLLER_DISPLAYPORT_PIN_ASSIGNMENT Pin
+)
+{
+    switch (Pin) {
+        case UcmTcpciPortControllerDFPDPinAssignmentC:
+        case UcmTcpciPortControllerUFPDPinAssignmentC:
+            return APPLE_DP_PIN_C;
+        case UcmTcpciPortControllerDFPDPinAssignmentD:
+        case UcmTcpciPortControllerUFPDPinAssignmentD:
+            return APPLE_DP_PIN_D;
+        case UcmTcpciPortControllerDFPDPinAssignmentE:
+        case UcmTcpciPortControllerUFPDPinAssignmentE:
+            return APPLE_DP_PIN_E;
+        default:
+            return APPLE_DP_PIN_NONE;
+    }
+}
+
 static VOID
 AppleUcmEvtIoDeviceControl(
     _In_ WDFQUEUE   Queue,
@@ -869,14 +1000,30 @@ AppleUcmEvtIoDeviceControl(
                 status = STATUS_BUFFER_TOO_SMALL;
                 break;
             }
+            PUCMTCPCI_PORT_CONTROLLER_GET_STATUS_IN_PARAMS inParams = NULL;
+            UCMTCPCIPORTCONTROLLER pcObj = NULL;
+            if (NT_SUCCESS(WdfRequestRetrieveInputBuffer(Request, sizeof(*inParams),
+                                                         (PVOID *)&inParams, NULL))) {
+                pcObj = inParams->PortControllerObject;
+            }
+            apple_ucm_pd_port_t *port = NULL;
+            UCMTCPCIPORTCONTROLLER targetCtrl = NULL;
+            BOOLEAN targetStarted = FALSE;
+            PAPPLE_UCM_PORT_TX_STATE txState = NULL;
+            AppleUcmResolveRequestPortLocked(dev, pcObj, &port, &targetCtrl,
+                                             &targetStarted, &txState);
+            UNREFERENCED_PARAMETER(targetCtrl);
+            UNREFERENCED_PARAMETER(targetStarted);
+            UNREFERENCED_PARAMETER(txState);
+
             PUCMTCPCI_PORT_CONTROLLER_GET_STATUS_OUT_PARAMS outParams = NULL;
             status = WdfRequestRetrieveOutputBuffer(Request, sizeof(*outParams), (PVOID *)&outParams, NULL);
             if (NT_SUCCESS(status)) {
                 RtlZeroMemory(outParams, sizeof(*outParams));
                 apple_tcpci_regs_t regs;
                 RtlZeroMemory(&regs, sizeof(regs));
-                if (dev->Port.initialized) {
-                    (void)apple_ucm_pd_get_tcpci_regs(&dev->Port, &regs);
+                if (port != NULL && port->initialized) {
+                    (void)apple_ucm_pd_get_tcpci_regs(port, &regs);
                 }
                 outParams->CCStatus.AsUInt8    = regs.cc_status;
                 outParams->PowerStatus.AsUInt8 = regs.power_status;
@@ -891,14 +1038,30 @@ AppleUcmEvtIoDeviceControl(
                 status = STATUS_BUFFER_TOO_SMALL;
                 break;
             }
+            PUCMTCPCI_PORT_CONTROLLER_GET_CONTROL_IN_PARAMS inParams = NULL;
+            UCMTCPCIPORTCONTROLLER pcObj = NULL;
+            if (NT_SUCCESS(WdfRequestRetrieveInputBuffer(Request, sizeof(*inParams),
+                                                         (PVOID *)&inParams, NULL))) {
+                pcObj = inParams->PortControllerObject;
+            }
+            apple_ucm_pd_port_t *port = NULL;
+            UCMTCPCIPORTCONTROLLER targetCtrl = NULL;
+            BOOLEAN targetStarted = FALSE;
+            PAPPLE_UCM_PORT_TX_STATE txState = NULL;
+            AppleUcmResolveRequestPortLocked(dev, pcObj, &port, &targetCtrl,
+                                             &targetStarted, &txState);
+            UNREFERENCED_PARAMETER(targetCtrl);
+            UNREFERENCED_PARAMETER(targetStarted);
+            UNREFERENCED_PARAMETER(txState);
+
             PUCMTCPCI_PORT_CONTROLLER_GET_CONTROL_OUT_PARAMS outParams = NULL;
             status = WdfRequestRetrieveOutputBuffer(Request, sizeof(*outParams), (PVOID *)&outParams, NULL);
             if (NT_SUCCESS(status)) {
                 RtlZeroMemory(outParams, sizeof(*outParams));
                 apple_tcpci_regs_t regs;
                 RtlZeroMemory(&regs, sizeof(regs));
-                if (dev->Port.initialized) {
-                    (void)apple_ucm_pd_get_tcpci_regs(&dev->Port, &regs);
+                if (port != NULL && port->initialized) {
+                    (void)apple_ucm_pd_get_tcpci_regs(port, &regs);
                 }
                 outParams->TCPCControl.AsUInt8  = regs.tcpc_control;
                 outParams->RoleControl.AsUInt8  = regs.role_control;
@@ -908,19 +1071,275 @@ AppleUcmEvtIoDeviceControl(
             break;
         }
 
-        case IOCTL_UCMTCPCI_PORT_CONTROLLER_SET_COMMAND: {
-            PUCMTCPCI_PORT_CONTROLLER_SET_COMMAND_IN_PARAMS inParams = NULL;
+        case IOCTL_UCMTCPCI_PORT_CONTROLLER_SET_CONTROL: {
+            PUCMTCPCI_PORT_CONTROLLER_SET_CONTROL_IN_PARAMS inParams = NULL;
             status = WdfRequestRetrieveInputBuffer(Request, sizeof(*inParams), (PVOID *)&inParams, NULL);
-            if (NT_SUCCESS(status) && dev->Port.initialized && !dev->Port.stub_mode) {
-                if (inParams->Command == UcmTcpciPortControllerCommandEnableSinkVbus) {
-                    (void)apple_ucm_pd_request_power_role_swap(&dev->Port, APPLE_PD_POWER_SINK);
-                } else if (inParams->Command == UcmTcpciPortControllerCommandSourceVbusDefaultVoltage ||
-                           inParams->Command == UcmTcpciPortControllerCommandSourceVbusHighVoltage) {
-                    (void)apple_ucm_pd_request_power_role_swap(&dev->Port, APPLE_PD_POWER_SOURCE);
+            if (NT_SUCCESS(status)) {
+                apple_ucm_pd_port_t *port = NULL;
+                UCMTCPCIPORTCONTROLLER targetCtrl = NULL;
+                BOOLEAN targetStarted = FALSE;
+                PAPPLE_UCM_PORT_TX_STATE txState = NULL;
+                AppleUcmResolveRequestPortLocked(dev, inParams->PortControllerObject,
+                                                 &port, &targetCtrl, &targetStarted, &txState);
+                UNREFERENCED_PARAMETER(targetCtrl);
+                UNREFERENCED_PARAMETER(targetStarted);
+                UNREFERENCED_PARAMETER(txState);
+                if (port != NULL && port->initialized) {
+                    if (inParams->ControlType == UcmTcpciPortControllerTcpcControl) {
+                        port->tcpci.tcpc_control = inParams->TCPCControl.AsUInt8;
+                    } else if (inParams->ControlType == UcmTcpciPortControllerRoleControl) {
+                        port->tcpci.role_control = inParams->RoleControl.AsUInt8;
+                    } else if (inParams->ControlType == UcmTcpciPortControllerPowerControl) {
+                        port->tcpci.power_control = inParams->PowerControl.AsUInt8;
+                    }
                 }
             }
             break;
         }
+
+        case IOCTL_UCMTCPCI_PORT_CONTROLLER_SET_COMMAND: {
+            PUCMTCPCI_PORT_CONTROLLER_SET_COMMAND_IN_PARAMS inParams = NULL;
+            status = WdfRequestRetrieveInputBuffer(Request, sizeof(*inParams), (PVOID *)&inParams, NULL);
+            if (NT_SUCCESS(status)) {
+                apple_ucm_pd_port_t *port = NULL;
+                UCMTCPCIPORTCONTROLLER targetCtrl = NULL;
+                BOOLEAN targetStarted = FALSE;
+                PAPPLE_UCM_PORT_TX_STATE txState = NULL;
+                AppleUcmResolveRequestPortLocked(dev, inParams->PortControllerObject,
+                                                 &port, &targetCtrl, &targetStarted, &txState);
+                UNREFERENCED_PARAMETER(txState);
+                if (port != NULL && port->initialized && !port->stub_mode &&
+                    !AppleUcmIsProtectedPort(port)) {
+                    if (inParams->Command == UcmTcpciPortControllerCommandEnableSinkVbus) {
+                        (void)apple_ucm_pd_request_power_role_swap(port, APPLE_PD_POWER_SINK);
+                    } else if (inParams->Command == UcmTcpciPortControllerCommandSourceVbusDefaultVoltage ||
+                               inParams->Command == UcmTcpciPortControllerCommandSourceVbusHighVoltage) {
+                        (void)apple_ucm_pd_request_power_role_swap(port, APPLE_PD_POWER_SOURCE);
+                    }
+                    AppleUcmEmitPortAlertsLocked(targetCtrl, targetStarted, port);
+                }
+            }
+            break;
+        }
+
+        case IOCTL_UCMTCPCI_PORT_CONTROLLER_SET_MESSAGE_HEADER_INFO: {
+            PUCMTCPCI_PORT_CONTROLLER_SET_MESSAGE_HEADER_INFO_IN_PARAMS inParams = NULL;
+            status = WdfRequestRetrieveInputBuffer(Request, sizeof(*inParams), (PVOID *)&inParams, NULL);
+            if (NT_SUCCESS(status)) {
+                apple_ucm_pd_port_t *port = NULL;
+                UCMTCPCIPORTCONTROLLER targetCtrl = NULL;
+                BOOLEAN targetStarted = FALSE;
+                PAPPLE_UCM_PORT_TX_STATE txState = NULL;
+                AppleUcmResolveRequestPortLocked(dev, inParams->PortControllerObject,
+                                                 &port, &targetCtrl, &targetStarted, &txState);
+                txState->MsgHeaderInfo = inParams->MessageHeaderInfo;
+                if (port != NULL && port->initialized && port->connected && !port->stub_mode &&
+                    !AppleUcmIsProtectedPort(port)) {
+                    apple_pd_data_role_t targetDataRole =
+                        (inParams->MessageHeaderInfo.DataRole != 0u)
+                            ? APPLE_PD_DATA_DFP_HOST
+                            : APPLE_PD_DATA_UFP_DEVICE;
+                    if (port->data_role != targetDataRole) {
+                        (void)apple_ucm_pd_request_data_role_swap(port, targetDataRole);
+                        AppleUcmEmitPortAlertsLocked(targetCtrl, targetStarted, port);
+                    }
+                }
+            }
+            break;
+        }
+
+        case IOCTL_UCMTCPCI_PORT_CONTROLLER_SET_TRANSMIT_BUFFER: {
+            PUCMTCPCI_PORT_CONTROLLER_SET_TRANSMIT_BUFFER_IN_PARAMS inParams = NULL;
+            status = WdfRequestRetrieveInputBuffer(Request, sizeof(*inParams), (PVOID *)&inParams, NULL);
+            if (NT_SUCCESS(status)) {
+                apple_ucm_pd_port_t *port = NULL;
+                UCMTCPCIPORTCONTROLLER targetCtrl = NULL;
+                BOOLEAN targetStarted = FALSE;
+                PAPPLE_UCM_PORT_TX_STATE txState = NULL;
+                AppleUcmResolveRequestPortLocked(dev, inParams->PortControllerObject,
+                                                 &port, &targetCtrl, &targetStarted, &txState);
+                UNREFERENCED_PARAMETER(port);
+                UNREFERENCED_PARAMETER(targetCtrl);
+                UNREFERENCED_PARAMETER(targetStarted);
+                txState->TxBuf    = inParams->TransmitBuffer;
+                txState->HasTxBuf = TRUE;
+            }
+            break;
+        }
+
+        case IOCTL_UCMTCPCI_PORT_CONTROLLER_SET_TRANSMIT: {
+            PUCMTCPCI_PORT_CONTROLLER_SET_TRANSMIT_IN_PARAMS inParams = NULL;
+            status = WdfRequestRetrieveInputBuffer(Request, sizeof(*inParams), (PVOID *)&inParams, NULL);
+            if (NT_SUCCESS(status)) {
+                apple_ucm_pd_port_t *port = NULL;
+                UCMTCPCIPORTCONTROLLER targetCtrl = NULL;
+                BOOLEAN targetStarted = FALSE;
+                PAPPLE_UCM_PORT_TX_STATE txState = NULL;
+                AppleUcmResolveRequestPortLocked(dev, inParams->PortControllerObject,
+                                                 &port, &targetCtrl, &targetStarted, &txState);
+
+                apple_pd_status_t txSt = APPLE_PD_OK;
+                BOOLEAN txOk = TRUE;
+                if (port != NULL && port->initialized && !port->stub_mode &&
+                    !AppleUcmIsProtectedPort(port)) {
+                    if (inParams->Transmit.TransmitSOPMessage == UcmTcpciPortControllerTransmitHardReset) {
+                        txSt = apple_ucm_pd_hard_reset(port);
+                        txOk = (txSt == APPLE_PD_OK) ? TRUE : FALSE;
+                    } else if (inParams->Transmit.TransmitSOPMessage == UcmTcpciPortControllerTransmitSOP &&
+                               txState->HasTxBuf) {
+                        uint16_t pdHdr = (uint16_t)txState->TxBuf.Header[0] |
+                                         ((uint16_t)txState->TxBuf.Header[1] << 8);
+                        uint8_t msgType = (uint8_t)(pdHdr & 0x1Fu);
+                        uint8_t numObjs = (uint8_t)((pdHdr >> 12) & 0x07u);
+
+                        if (numObjs == 0u) {
+                            if (msgType == 0x09u) { /* USB PD Control Message: DR_Swap */
+                                apple_pd_data_role_t nextDr =
+                                    (port->data_role == APPLE_PD_DATA_DFP_HOST)
+                                        ? APPLE_PD_DATA_UFP_DEVICE
+                                        : APPLE_PD_DATA_DFP_HOST;
+                                txSt = apple_ucm_pd_request_data_role_swap(port, nextDr);
+                                txOk = (txSt == APPLE_PD_OK) ? TRUE : FALSE;
+                            } else if (msgType == 0x0Au) { /* USB PD Control Message: PR_Swap */
+                                apple_pd_power_role_t nextPr =
+                                    (port->power_role == APPLE_PD_POWER_SOURCE)
+                                        ? APPLE_PD_POWER_SINK
+                                        : APPLE_PD_POWER_SOURCE;
+                                txSt = apple_ucm_pd_request_power_role_swap(port, nextPr);
+                                txOk = (txSt == APPLE_PD_OK) ? TRUE : FALSE;
+                            }
+                        } else if (msgType == 0x0Fu && /* USB PD Data Message: Vendor Defined (VDM) */
+                                   numObjs >= 1u &&
+                                   numObjs <= (APPLE_PD_VDM_MAX_VDOS + 1u) &&
+                                   (uint32_t)numObjs * 4u <= sizeof(txState->TxBuf.DataObjects)) {
+                            uint32_t vdmHdr = (uint32_t)txState->TxBuf.DataObjects[0] |
+                                              ((uint32_t)txState->TxBuf.DataObjects[1] << 8) |
+                                              ((uint32_t)txState->TxBuf.DataObjects[2] << 16) |
+                                              ((uint32_t)txState->TxBuf.DataObjects[3] << 24);
+                            uint32_t vdos[APPLE_PD_VDM_MAX_VDOS];
+                            RtlZeroMemory(vdos, sizeof(vdos));
+                            uint8_t vdoCnt = (uint8_t)(numObjs - 1u);
+                            for (uint8_t v = 0u; v < vdoCnt; v++) {
+                                size_t off = 4u + ((size_t)v * 4u);
+                                vdos[v] = (uint32_t)txState->TxBuf.DataObjects[off + 0u] |
+                                          ((uint32_t)txState->TxBuf.DataObjects[off + 1u] << 8) |
+                                          ((uint32_t)txState->TxBuf.DataObjects[off + 2u] << 16) |
+                                          ((uint32_t)txState->TxBuf.DataObjects[off + 3u] << 24);
+                            }
+                            txSt = apple_ucm_pd_tx_vdm(port, vdmHdr, vdos, vdoCnt);
+                            txOk = (txSt == APPLE_PD_OK) ? TRUE : FALSE;
+                        }
+                    }
+                    AppleUcmEmitPortAlertsLocked(targetCtrl, targetStarted, port);
+                }
+
+                txState->HasTxBuf = FALSE;
+                if (targetCtrl != NULL && targetStarted) {
+                    UCMTCPCI_PORT_CONTROLLER_ALERT_DATA txAlert;
+                    UCMTCPCI_PORT_CONTROLLER_ALERT_DATA_INIT(&txAlert);
+                    txAlert.AlertType = txOk ? UcmTcpciPortControllerAlertTransmitSOPMessageSuccessful
+                                             : UcmTcpciPortControllerAlertTransmitSOPMessageFailed;
+                    UcmTcpciPortControllerAlert(targetCtrl, &txAlert, 1u);
+                }
+            }
+            break;
+        }
+
+        case IOCTL_UCMTCPCI_PORT_CONTROLLER_SET_RECEIVE_DETECT:
+        case IOCTL_UCMTCPCI_PORT_CONTROLLER_SET_CONFIG_STANDARD_OUTPUT:
+            break;
+
+        case IOCTL_UCMTCPCI_PORT_CONTROLLER_ALTERNATE_MODE_ENTERED:
+        case IOCTL_UCMTCPCI_PORT_CONTROLLER_ALTERNATE_MODE_EXITED: {
+            PUCMTCPCI_PORT_CONTROLLER_ALTERNATE_MODE_ENTERED_IN_PARAMS inParams = NULL;
+            status = WdfRequestRetrieveInputBuffer(Request, sizeof(*inParams), (PVOID *)&inParams, NULL);
+            if (NT_SUCCESS(status)) {
+                apple_ucm_pd_port_t *port = NULL;
+                UCMTCPCIPORTCONTROLLER targetCtrl = NULL;
+                BOOLEAN targetStarted = FALSE;
+                PAPPLE_UCM_PORT_TX_STATE txState = NULL;
+                AppleUcmResolveRequestPortLocked(dev, inParams->PortControllerObject,
+                                                 &port, &targetCtrl, &targetStarted, &txState);
+                UNREFERENCED_PARAMETER(txState);
+                if (port != NULL && port->initialized && port->connected &&
+                    !AppleUcmIsProtectedPort(port) &&
+                    inParams->SVID == APPLE_PD_SVID_DISPLAYPORT) {
+                    uint32_t cmd = (IoControlCode == IOCTL_UCMTCPCI_PORT_CONTROLLER_ALTERNATE_MODE_ENTERED)
+                                       ? APPLE_PD_VDM_CMD_ENTER_MODE
+                                       : APPLE_PD_VDM_CMD_EXIT_MODE;
+                    uint32_t vdmHdr = ((uint32_t)inParams->SVID << APPLE_PD_VDM_SVID_SHIFT) |
+                                      APPLE_PD_VDM_STRUCTURED |
+                                      cmd;
+                    (void)apple_ucm_pd_handle_dp_vdm(port, vdmHdr, inParams->Mode);
+                    AppleUcmEmitPortAlertsLocked(targetCtrl, targetStarted, port);
+                }
+            }
+            break;
+        }
+
+        case IOCTL_UCMTCPCI_PORT_CONTROLLER_DISPLAYPORT_CONFIGURED: {
+            PUCMTCPCI_PORT_CONTROLLER_DISPLAYPORT_CONFIGURED_IN_PARAMS inParams = NULL;
+            status = WdfRequestRetrieveInputBuffer(Request, sizeof(*inParams), (PVOID *)&inParams, NULL);
+            if (NT_SUCCESS(status)) {
+                apple_ucm_pd_port_t *port = NULL;
+                UCMTCPCIPORTCONTROLLER targetCtrl = NULL;
+                BOOLEAN targetStarted = FALSE;
+                PAPPLE_UCM_PORT_TX_STATE txState = NULL;
+                AppleUcmResolveRequestPortLocked(dev, inParams->PortControllerObject,
+                                                 &port, &targetCtrl, &targetStarted, &txState);
+                UNREFERENCED_PARAMETER(txState);
+                if (port != NULL && port->initialized && port->connected &&
+                    !AppleUcmIsProtectedPort(port)) {
+                    apple_dp_pin_assignment_t pin = AppleUcmMapWdkDpPin(inParams->PinAssignment);
+                    uint32_t vdo = (pin == APPLE_DP_PIN_NONE)
+                                       ? APPLE_PD_DP_CFG_SELECT_USB
+                                       : (APPLE_PD_DP_CFG_SELECT_DP_UFP_D |
+                                          (((uint32_t)pin << APPLE_PD_DP_CFG_PIN_SHIFT) &
+                                           APPLE_PD_DP_CFG_PIN_MASK));
+                    uint32_t vdmHdr = ((uint32_t)APPLE_PD_SVID_DISPLAYPORT << APPLE_PD_VDM_SVID_SHIFT) |
+                                      APPLE_PD_VDM_STRUCTURED |
+                                      APPLE_PD_VDM_CMD_DP_CONFIGURE;
+                    if (!port->stub_mode) {
+                        (void)apple_ucm_pd_tx_vdm(port, vdmHdr, &vdo, 1u);
+                    } else {
+                        (void)apple_ucm_pd_handle_dp_vdm(port, vdmHdr, vdo);
+                    }
+                    AppleUcmEmitPortAlertsLocked(targetCtrl, targetStarted, port);
+                }
+            }
+            break;
+        }
+
+        case IOCTL_UCMTCPCI_PORT_CONTROLLER_DISPLAYPORT_HPD_STATUS_CHANGED: {
+            PUCMTCPCI_PORT_CONTROLLER_DISPLAYPORT_HPD_STATUS_CHANGED_IN_PARAMS inParams = NULL;
+            status = WdfRequestRetrieveInputBuffer(Request, sizeof(*inParams), (PVOID *)&inParams, NULL);
+            if (NT_SUCCESS(status)) {
+                apple_ucm_pd_port_t *port = NULL;
+                UCMTCPCIPORTCONTROLLER targetCtrl = NULL;
+                BOOLEAN targetStarted = FALSE;
+                PAPPLE_UCM_PORT_TX_STATE txState = NULL;
+                AppleUcmResolveRequestPortLocked(dev, inParams->PortControllerObject,
+                                                 &port, &targetCtrl, &targetStarted, &txState);
+                UNREFERENCED_PARAMETER(targetCtrl);
+                UNREFERENCED_PARAMETER(targetStarted);
+                UNREFERENCED_PARAMETER(txState);
+                if (port != NULL && port->initialized && port->connected &&
+                    !AppleUcmIsProtectedPort(port)) {
+                    uint32_t vdo = APPLE_PD_DP_STATUS_ENABLED;
+                    if (inParams->HPDStatus == UcmTcpciPortControllerHPDStatusHigh) {
+                        vdo |= APPLE_PD_DP_STATUS_HPD_STATE;
+                    }
+                    uint32_t vdmHdr = ((uint32_t)APPLE_PD_SVID_DISPLAYPORT << APPLE_PD_VDM_SVID_SHIFT) |
+                                      APPLE_PD_VDM_STRUCTURED |
+                                      APPLE_PD_VDM_CMD_DP_STATUS;
+                    (void)apple_ucm_pd_handle_dp_vdm(port, vdmHdr, vdo);
+                }
+            }
+            break;
+        }
+
+        case IOCTL_UCMTCPCI_PORT_CONTROLLER_DISPLAYPORT_DISPLAY_OUT_STATUS_CHANGED:
+            break;
 
         case IOCTL_APPLE_POWER_GET_DP_ALTMODE: {
             if (OutputBufferLength < sizeof(apple_power_dp_altmode_status_t)) {
@@ -975,6 +1394,9 @@ AppleUcmEvtPrepareHardware(
     dev->PeerPortCount         = 0u;
     dev->PollCount             = 0u;
     RtlZeroMemory(dev->PeerPorts, sizeof(dev->PeerPorts));
+    RtlZeroMemory(&dev->PrimaryTxState, sizeof(dev->PrimaryTxState));
+    RtlZeroMemory(dev->PeerTxStates, sizeof(dev->PeerTxStates));
+    RtlZeroMemory(dev->PeerPortControllerStarted, sizeof(dev->PeerPortControllerStarted));
     if (dev->HasAtcMmio && dev->AtcMmio.VirtBase != NULL) {
         MmUnmapIoSpace(dev->AtcMmio.VirtBase, dev->AtcMmio.Length);
     }
@@ -1054,7 +1476,13 @@ AppleUcmEvtPrepareHardware(
                         resolvedCoreBar       = true;
                     }
                 }
+            } else if (apple_spmi_is_aux_mmio_base(memPa)) {
+                /* Companion nub-spmi-a0/a1 reg[1]/reg[2] aux BARs (16 KiB): never misroute to PASemi I2C! */
             } else if (!dev->HasI2cMmio &&
+                       dev->SpmiBusCount == 0u &&
+                       dev->SocId != APPLE_SOC_T8132 &&
+                       dev->SocId != APPLE_SOC_T6040 &&
+                       dev->SocId != APPLE_SOC_T6041 &&
                        desc->u.Memory.Length >= APPLE_PASEMI_I2C_MIN_SIZE &&
                        desc->u.Memory.Length <= 0x10000u) {
                 /* Direct Apple PASemi I2C MMIO BAR fallback (e.g. i2c0 @ 0x235010000, size 0x4000) */
@@ -1075,9 +1503,9 @@ AppleUcmEvtPrepareHardware(
     }
 
     /*
-     * Initialize ATC-PHY in passive/monitor-only protected mode on real hardware:
-     * EL2 owns atomic USB2PHY + ATCPHY + PIPEHANDLER + DWC3 recycle on T8112,
-     * so never write synthetic core/apple_atc_phy.h offsets to real 0x503000000 MMIO.
+     * Port 0 is ALWAYS protected (DBMa / KIS tether). Non-Port-0 starts in
+     * monitor-only mode unless AtcPhyAllowMmioWrites=1 explicitly enables
+     * real +0x20000/+0x20008/+0x2000C ACIOPHY crossbar / pipehandler writes.
      */
     apple_atc_mmio_ops_t atcOps;
     RtlZeroMemory(&atcOps, sizeof(atcOps));
@@ -1087,11 +1515,14 @@ AppleUcmEvtPrepareHardware(
     atcOps.region_size = AppleAtcMmioRegionSize;
     atcOps.ctx         = &dev->AtcMmio;
 
-    (void)apple_atc_phy_init_protected(
-        &dev->AtcPhy,
-        dev->SocId,
-        resolvedPortIdx,
-        (resolvedPortIdx != 0u && resolvedCoreBar && dev->HasAtcMmio) ? &atcOps : NULL);
+    if (resolvedPortIdx != 0u && resolvedCoreBar && dev->HasAtcMmio) {
+        (void)apple_atc_phy_init_monitor_only(&dev->AtcPhy, dev->SocId, resolvedPortIdx, &atcOps);
+        if (AppleUcmReadAllowAtcMmioWrites(Device)) {
+            (void)apple_atc_phy_set_monitor_only(&dev->AtcPhy, false);
+        }
+    } else {
+        (void)apple_atc_phy_init_protected(&dev->AtcPhy, dev->SocId, resolvedPortIdx, NULL);
+    }
 
     apple_pd_i2c_ops_t ops;
     RtlZeroMemory(&ops, sizeof(ops));
@@ -1251,21 +1682,33 @@ AppleUcmEvtPrepareHardware(
         (void)apple_ucm_pd_init_disconnected(&dev->Port, 0u, APPLE_CD3217_ADDR_PORT0);
     }
 
-    /* Bind ATC-PHY crossbar directly to UCM-PD port so DP Alt-Mode negotiation updates PHY */
-    (void)apple_ucm_pd_attach_atc_phy(&dev->Port, &dev->AtcPhy);
+    /* Bind ATC-PHY crossbar to the matching logical port (default primary Port if Port 0) */
+    apple_ucm_pd_port_t *atcBoundPort = AppleUcmFindPortByIndexLocked(dev, (uint32_t)resolvedPortIdx);
+    if (atcBoundPort == NULL) {
+        atcBoundPort = &dev->Port;
+    }
+    (void)apple_ucm_pd_attach_atc_phy(atcBoundPort, &dev->AtcPhy);
 
-    /* Register UcmTcpciCx Port Controller only when UcmTcpciDeviceInitialize succeeded
-     * (requires ACPI _UPC/_PLD connector metadata). When absent (e.g. minimal WinPE DSDT),
-     * continue cleanly in direct CD3217 I2C / ACE3 SPMI + ATC-PHY telemetry mode! */
+    /* Register UcmTcpciCx Port Controllers for primary AND active peer ports when _PLD is present */
     if (dev->UcmCxReady) {
-        if (dev->PortController == NULL) {
+        if (dev->HwQueue == NULL) {
+            WDF_IO_QUEUE_CONFIG qCfg;
+            WDF_IO_QUEUE_CONFIG_INIT(&qCfg, WdfIoQueueDispatchSequential);
+            qCfg.EvtIoDeviceControl = AppleUcmEvtIoDeviceControl;
+            NTSTATUS qSt = WdfIoQueueCreate(Device, &qCfg, WDF_NO_OBJECT_ATTRIBUTES, &dev->HwQueue);
+            if (!NT_SUCCESS(qSt)) {
+                dev->UcmCxReady = FALSE;
+            }
+        }
+
+        if (dev->UcmCxReady && dev->HwQueue != NULL) {
             UCMTCPCI_PORT_CONTROLLER_IDENTIFICATION ident;
             UCMTCPCI_PORT_CONTROLLER_IDENTIFICATION_INIT(&ident);
             ident.VendorId  = 0x05ACu; /* Apple Inc. */
             ident.ProductId = (dev->Transport == APPLE_UCM_TRANSPORT_SPMI_ACE3) ? 0x2012u : 0x3217u;
             ident.DeviceId  = 0x0001u;
-            ident.TypeCRevisionInBcd        = 0x0200u; /* USB Type-C 2.1 */
-            ident.PDRevisionAndVersionInBcd = 0x0310u; /* USB PD 3.1 EPR */
+            ident.TypeCRevisionInBcd                 = 0x0200u; /* USB Type-C 2.1 */
+            ident.PDRevisionAndVersionInBcd          = 0x0310u; /* USB PD 3.1 EPR */
             ident.PDInterfaceRevisionAndVersionInBcd = 0x0200u;
 
             UCMTCPCI_PORT_CONTROLLER_CAPABILITIES caps;
@@ -1280,27 +1723,43 @@ AppleUcmEvtPrepareHardware(
             UCMTCPCI_PORT_CONTROLLER_CONFIG pcCfg;
             UCMTCPCI_PORT_CONTROLLER_CONFIG_INIT(&pcCfg, &ident, &caps);
 
-            NTSTATUS status = UcmTcpciPortControllerCreate(Device, &pcCfg, WDF_NO_OBJECT_ATTRIBUTES,
-                                                           &dev->PortController);
-            if (!NT_SUCCESS(status)) {
-                dev->UcmCxReady = FALSE;
-            } else {
-                WDF_IO_QUEUE_CONFIG qCfg;
-                WDF_IO_QUEUE_CONFIG_INIT(&qCfg, WdfIoQueueDispatchSequential);
-                qCfg.EvtIoDeviceControl = AppleUcmEvtIoDeviceControl;
-                status = WdfIoQueueCreate(Device, &qCfg, WDF_NO_OBJECT_ATTRIBUTES, &dev->HwQueue);
-                if (!NT_SUCCESS(status)) {
+            if (dev->PortController == NULL) {
+                NTSTATUS pcSt = UcmTcpciPortControllerCreate(Device, &pcCfg, WDF_NO_OBJECT_ATTRIBUTES,
+                                                             &dev->PortController);
+                if (!NT_SUCCESS(pcSt)) {
                     dev->UcmCxReady = FALSE;
                 } else {
                     UcmTcpciPortControllerSetHardwareRequestQueue(dev->PortController, dev->HwQueue);
                 }
             }
-        }
+            if (dev->UcmCxReady && dev->PortController != NULL && !dev->PortControllerStarted) {
+                if (NT_SUCCESS(UcmTcpciPortControllerStart(dev->PortController))) {
+                    dev->PortControllerStarted = TRUE;
+                }
+            }
 
-        if (dev->UcmCxReady && dev->PortController != NULL) {
-            NTSTATUS startSt = UcmTcpciPortControllerStart(dev->PortController);
-            if (NT_SUCCESS(startSt)) {
-                dev->PortControllerStarted = TRUE;
+            /* Also register & start UcmTcpciCx PortControllers for all active PeerPorts[] */
+            for (ULONG i = 0u; i < dev->PeerPortCount && i < (APPLE_UCM_MAX_CONTROLLERS - 1u); i++) {
+                if (!dev->PeerPorts[i].initialized) {
+                    continue;
+                }
+                if (dev->PeerPortControllers[i] == NULL) {
+                    UCMTCPCI_PORT_CONTROLLER_IDENTIFICATION peerIdent = ident;
+                    peerIdent.DeviceId = (UINT16)(0x0002u + i);
+                    UCMTCPCI_PORT_CONTROLLER_CONFIG peerCfg;
+                    UCMTCPCI_PORT_CONTROLLER_CONFIG_INIT(&peerCfg, &peerIdent, &caps);
+                    if (NT_SUCCESS(UcmTcpciPortControllerCreate(Device, &peerCfg,
+                                                                WDF_NO_OBJECT_ATTRIBUTES,
+                                                                &dev->PeerPortControllers[i]))) {
+                        UcmTcpciPortControllerSetHardwareRequestQueue(dev->PeerPortControllers[i],
+                                                                      dev->HwQueue);
+                    }
+                }
+                if (dev->PeerPortControllers[i] != NULL && !dev->PeerPortControllerStarted[i]) {
+                    if (NT_SUCCESS(UcmTcpciPortControllerStart(dev->PeerPortControllers[i]))) {
+                        dev->PeerPortControllerStarted[i] = TRUE;
+                    }
+                }
             }
         }
     }
@@ -1398,6 +1857,12 @@ AppleUcmEvtReleaseHardware(
     if (dev->PortController != NULL && dev->PortControllerStarted) {
         UcmTcpciPortControllerStop(dev->PortController);
         dev->PortControllerStarted = FALSE;
+    }
+    for (ULONG i = 0u; i < (APPLE_UCM_MAX_CONTROLLERS - 1u); i++) {
+        if (dev->PeerPortControllers[i] != NULL && dev->PeerPortControllerStarted[i]) {
+            UcmTcpciPortControllerStop(dev->PeerPortControllers[i]);
+            dev->PeerPortControllerStarted[i] = FALSE;
+        }
     }
     if (dev->I2cTarget != NULL && dev->I2cTargetOpened) {
         WdfIoTargetClose(dev->I2cTarget);
@@ -1682,17 +2147,18 @@ AppleAtcEvtPrepareHardware(
     atcOps.ctx         = &dev->Mmio;
 
     /*
-     * Record mapped ATC-PHY resource safely in passive/monitor-only protected mode:
-     * NEVER call apple_atc_phy_power_down() against real T8112 0x503000000 MMIO
-     * because core/apple_atc_phy.h offsets (+0x0000/+0x0050) are synthetic and do
-     * not match real T8103/T8112 ATCPHY (+0x20000/+0x20008); EL2 owns the atomic
-     * USB2PHY + ATCPHY + PIPEHANDLER + DWC3 recycle sequence.
+     * Port 0 is ALWAYS tether-protected (ZERO MMIO reads/writes). Non-Port-0
+     * core BARs start safely in monitor-only mode unless AtcPhyAllowMmioWrites=1
+     * opts into real +0x20000/+0x20008/+0x2000C ACIOPHY / PIPEHANDLER writes.
      */
-    (void)apple_atc_phy_init_protected(
-        &dev->Phy,
-        dev->SocId,
-        resolvedPortIdx,
-        (resolvedPortIdx != 0u && isCoreBar && dev->HasMmio) ? &atcOps : NULL);
+    if (resolvedPortIdx != 0u && isCoreBar && dev->HasMmio) {
+        (void)apple_atc_phy_init_monitor_only(&dev->Phy, dev->SocId, resolvedPortIdx, &atcOps);
+        if (AppleUcmReadAllowAtcMmioWrites(Device)) {
+            (void)apple_atc_phy_set_monitor_only(&dev->Phy, false);
+        }
+    } else {
+        (void)apple_atc_phy_init_protected(&dev->Phy, dev->SocId, resolvedPortIdx, NULL);
+    }
     dev->HardwareReady = TRUE;
     if (resolvedPortIdx < APPLE_ATC_MAX_PORTS) {
         (void)InterlockedExchangePointer((volatile PVOID *)&g_ActiveAtcCtx[resolvedPortIdx], dev);

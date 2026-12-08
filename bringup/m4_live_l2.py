@@ -300,6 +300,22 @@ def detect_m4_soc_from_adt(adt: Any) -> str:
         if cpu_cnt == 14:
             return "t6041-14c"
         return "t6041"
+    # Root model / target-type fallback (e.g. Mac16,13 / J715AP)
+    for root_path in ("/", ""):
+        try:
+            root = adt[root_path]
+        except Exception:
+            continue
+        for k in ("model", "target-type", "target_type"):
+            v = _adt_node_get(root, k)
+            if isinstance(v, (bytes, bytearray)):
+                v = v.decode("ascii", errors="ignore").rstrip("\x00")
+            if isinstance(v, str):
+                u = v.upper()
+                if any(tok in u for tok in ("MAC16,13", "MAC16,12", "MAC16,10", "MAC16,1", "MAC16,2", "MAC16,3", "J715", "J713", "J604")):
+                    return "t8132"
+                if any(tok in u for tok in ("MAC16,7", "MAC16,8", "MAC16,11", "J616S", "J614S")):
+                    return "t6040"
     return "t6041"
 
 
@@ -414,8 +430,12 @@ M4_SOC_SPECS: dict[str, dict[str, Any]] = {
     },
     "t8132": {
         "chip_id": 0x8132,
-        "model": "Apple Mac (M4, T8132, AsiWin EL2)",
-        "compatible": '"apple,j604", "apple,t8132", "linux,dummy-virt"',
+        "machine_model": "Mac16,13",
+        "target_type": "J715AP",
+        "default_dram_gb": 16,
+        "display": {"width": 2880, "height": 1864, "stride": 11520},
+        "model": "Apple MacBook Air 15-inch (Mac16,13, M4, T8132 / J715AP, AsiWin EL2)",
+        "compatible": '"apple,j715", "apple,t8132", "apple,j604", "linux,dummy-virt"',
         "bootargs": "asiwin.soc=t8132",
         "efi_default": Path("/Volumes/w11-dev/edk2/out/ASI_WIN_EFI-t8132-hvc.fd"),
         # 6E + 4P (10 cores)
@@ -423,13 +443,27 @@ M4_SOC_SPECS: dict[str, dict[str, Any]] = {
             0x00000, 0x00001, 0x00002, 0x00003, 0x00004, 0x00005,
             0x10100, 0x10101, 0x10102, 0x10103,
         ],
-        # Split-BAR ANS2 T8132 reference (overridden from live ADT when available)
+        # Split-BAR ANS2 T8132 live-verified on Mac16,13 (J715AP)
         "ans_compat": '"apple,t8132-ans2", "apple,t6041-ans2", "apple,nvme-ans2"',
         "ans_regs": [
-            (0x0C5CC0000, 0x10000),
-            (0x081600000, 0x88000),
-            (0x085CC0000, 0x60010),
+            (0x4C5CC0000, 0x10000),
+            (0x481600000, 0x88000),
+            (0x485CC0000, 0x60000),
         ],
+        # Live Mac16,13 (J715AP) verified CPU-physical MMIO windows
+        "mmio": {
+            "aic": (0x381000000, 0x1CC000),
+            "uart0": (0x3AD200000, 0x4000),
+            "pmgr": (0x380700000, 0xCC000),
+            "sgx": (0x300000000, 0x4000000),
+            "sgx_aux": (0x300D00000, 0x180000),
+            "disp0": (0x308000000, 0xC20000),
+            "dcp": (0x30AE00000, 0x88000),
+            "usb_drd0": (0x402280000, 0x11800),
+            "usb_drd1": (0x40A280000, 0x11800),
+            "apcie": (0x1CB0000000, 0x10000000),
+            "dart_apcie0": (0x490000000, 0x20000),
+        },
     },
 }
 

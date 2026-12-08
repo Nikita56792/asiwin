@@ -1607,3 +1607,215 @@ apple_aud_status_t apple_audio_pump_render_packet_to_speakers(
     }
     return ret;
 }
+
+/* ==========================================================================
+ * Pure-Integer (0 FPU) Apple AOP 3-Mic Delay-and-Sum + Adaptive NLMS Beamformer
+ * ========================================================================== */
+
+void apple_aop_beamformer_reset(apple_aop_beamformer_t *bf) {
+    if (!bf) {
+        return;
+    }
+    apple_aud_memzero(bf->delay_line, sizeof(bf->delay_line));
+    apple_aud_memzero(bf->dc_ema_q31, sizeof(bf->dc_ema_q31));
+    apple_aud_memzero(bf->xref0_hist, sizeof(bf->xref0_hist));
+    apple_aud_memzero(bf->xref1_hist, sizeof(bf->xref1_hist));
+    apple_aud_memzero(bf->w0_q30, sizeof(bf->w0_q30));
+    apple_aud_memzero(bf->w1_q30, sizeof(bf->w1_q30));
+    bf->delay_idx        = 0U;
+    bf->hist_idx         = 0U;
+    bf->frames_processed = 0ULL;
+}
+
+apple_aud_status_t apple_aop_beamformer_init(apple_aop_beamformer_t *bf,
+                                             uint32_t sample_rate_hz) {
+    if (!bf) {
+        return APPLE_AUD_ERR_INVALID;
+    }
+    apple_aud_memzero(bf, sizeof(*bf));
+    bf->sample_rate_hz = (sample_rate_hz != 0U) ? sample_rate_hz : 48000U;
+    bf->delay_samples[0] = 0U;
+    bf->delay_samples[1] = 0U;
+    bf->delay_samples[2] = 0U;
+    bf->nlms_enabled   = true;
+    return APPLE_AUD_OK;
+}
+
+apple_aud_status_t apple_aop_beamformer_set_delays(apple_aop_beamformer_t *bf,
+                                                   uint32_t d0,
+                                                   uint32_t d1,
+                                                   uint32_t d2,
+                                                   bool nlms_enabled) {
+    if (!bf || d0 >= APPLE_AOP_MAX_DELAY || d1 >= APPLE_AOP_MAX_DELAY || d2 >= APPLE_AOP_MAX_DELAY) {
+        return APPLE_AUD_ERR_INVALID;
+    }
+    bf->delay_samples[0] = d0;
+    bf->delay_samples[1] = d1;
+    bf->delay_samples[2] = d2;
+    bf->nlms_enabled     = nlms_enabled;
+    return APPLE_AUD_OK;
+}
+
+static apple_aud_status_t aop_bf_process_internal(apple_aop_beamformer_t *bf,
+                                                  const uint32_t *in_3ch_f32_bits,
+                                                  int16_t *out_pcm16,
+                                                  int32_t *out_q31,
+                                                  uint32_t num_frames,
+                                                  uint32_t out_channels,
+                                                  int32_t gain_q30,
+                                                  bool muted) {
+    if (!bf || !in_3ch_f32_bits || (!out_pcm16 && !out_q31) ||
+        (out_channels != 1U && out_channels != 2U)) {
+        return APPLE_AUD_ERR_INVALID;
+    }
+    if (num_frames == 0U) {
+        return APPLE_AUD_OK;
+    }
+
+    int32_t eff_gain = muted ? 0 : dsp_clamp_i32(gain_q30, 0, APPLE_DSP_Q31_MAX);
+    const int32_t w_limit = APPLE_DSP_Q31_MAX;
+
+    for (uint32_t f = 0U; f < num_frames; ++f) {
+        size_t in_base = (size_t)f * 3U;
+        int32_t aligned[3];
+
+        /* 1. Unpack IEEE-754 float32 bits -> Q31, remove DC via 1-pole EMA, apply steering delays */
+        for (uint32_t ch = 0U; ch < 3U; ++ch) {
+            int32_t raw_q31 = apple_dsp_f32_bits_to_q31(in_3ch_f32_bits[in_base + ch]);
+            int64_t dc_diff = (int64_t)raw_q31 - (int64_t)bf->dc_ema_q31[ch];
+            bf->dc_ema_q31[ch] = dsp_sat_i32((int64_t)bf->dc_ema_q31[ch] + dsp_asr64(dc_diff, 9U));
+            int32_t hp_q31 = dsp_sat_i32((int64_t)raw_q31 - (int64_t)bf->dc_ema_q31[ch]);
+
+            bf->delay_line[ch][bf->delay_idx] = hp_q31;
+            uint32_t d = bf->delay_samples[ch];
+            if (d >= APPLE_AOP_MAX_DELAY) {
+                d = APPLE_AOP_MAX_DELAY - 1U;
+            }
+            uint32_t rd = (bf->delay_idx + APPLE_AOP_MAX_DELAY - d) % APPLE_AOP_MAX_DELAY;
+            aligned[ch] = bf->delay_line[ch][rd];
+        }
+        bf->delay_idx = (bf->delay_idx + 1U) % APPLE_AOP_MAX_DELAY;
+
+        int64_t m0 = (int64_t)aligned[0];
+        int64_t m1 = (int64_t)aligned[1];
+        int64_t m2 = (int64_t)aligned[2];
+
+        /* 2. Delay-and-sum broadside target + GSC differential spatial noise references */
+        int64_t d_mono_q31 = (m0 + m1 + m2) / 3LL;
+        int32_t xref0 = (int32_t)((m0 - m1) >> 1);
+        int32_t xref1 = (int32_t)((((m0 + m1) >> 1) - m2) >> 1);
+
+        int64_t v_hat_q31 = 0LL;
+        if (bf->nlms_enabled) {
+            bf->xref0_hist[bf->hist_idx] = xref0;
+            bf->xref1_hist[bf->hist_idx] = xref1;
+
+            int64_t energy_q30 = (1LL << 18); /* Regularization floor */
+            for (uint32_t k = 0U; k < APPLE_AOP_NLMS_TAPS; ++k) {
+                uint32_t idx = (bf->hist_idx + APPLE_AOP_NLMS_TAPS - k) % APPLE_AOP_NLMS_TAPS;
+                int64_t x0 = (int64_t)bf->xref0_hist[idx];
+                int64_t x1 = (int64_t)bf->xref1_hist[idx];
+
+                v_hat_q31 += dsp_asr64((int64_t)bf->w0_q30[k] * x0, 30U);
+                v_hat_q31 += dsp_asr64((int64_t)bf->w1_q30[k] * x1, 30U);
+
+                int64_t x0_15 = dsp_asr64(x0, 16U);
+                int64_t x1_15 = dsp_asr64(x1, 16U);
+                energy_q30 += (x0_15 * x0_15) + (x1_15 * x1_15);
+            }
+
+            int32_t e_mono_q31 = dsp_sat_i32(d_mono_q31 - v_hat_q31);
+            int64_t e15 = dsp_asr64((int64_t)e_mono_q31, 16U);
+
+            /* Fixed-point NLMS weight update (mu = 1/8, leaky decay) */
+            for (uint32_t k = 0U; k < APPLE_AOP_NLMS_TAPS; ++k) {
+                uint32_t idx = (bf->hist_idx + APPLE_AOP_NLMS_TAPS - k) % APPLE_AOP_NLMS_TAPS;
+                int64_t x0_15 = dsp_asr64((int64_t)bf->xref0_hist[idx], 16U);
+                int64_t x1_15 = dsp_asr64((int64_t)bf->xref1_hist[idx], 16U);
+
+                int64_t dw0 = ((e15 * x0_15) * (1LL << 27)) / energy_q30;
+                int64_t dw1 = ((e15 * x1_15) * (1LL << 27)) / energy_q30;
+
+                int64_t next_w0 = (int64_t)bf->w0_q30[k] - dsp_asr64((int64_t)bf->w0_q30[k], 14U) + dw0;
+                int64_t next_w1 = (int64_t)bf->w1_q30[k] - dsp_asr64((int64_t)bf->w1_q30[k], 14U) + dw1;
+                bf->w0_q30[k] = dsp_clamp_i32((int32_t)dsp_sat_i32(next_w0), -w_limit, w_limit);
+                bf->w1_q30[k] = dsp_clamp_i32((int32_t)dsp_sat_i32(next_w1), -w_limit, w_limit);
+            }
+
+            bf->hist_idx = (bf->hist_idx + 1U) % APPLE_AOP_NLMS_TAPS;
+        }
+
+        bf->frames_processed++;
+
+        if (eff_gain == 0) {
+            if (out_pcm16) {
+                for (uint32_t c = 0U; c < out_channels; ++c) {
+                    out_pcm16[((size_t)f * (size_t)out_channels) + c] = 0;
+                }
+            }
+            if (out_q31) {
+                for (uint32_t c = 0U; c < out_channels; ++c) {
+                    out_q31[((size_t)f * (size_t)out_channels) + c] = 0;
+                }
+            }
+            continue;
+        }
+
+        if (out_channels == 1U) {
+            int32_t clean = dsp_sat_i32(d_mono_q31 - v_hat_q31);
+            int64_t scaled = dsp_asr64((int64_t)clean * (int64_t)eff_gain, 30U);
+            if (out_pcm16) {
+                out_pcm16[f] = dsp_q31_to_pcm16(scaled);
+            }
+            if (out_q31) {
+                out_q31[f] = dsp_sat_i32(scaled);
+            }
+        } else {
+            int64_t left_q31  = ((2LL * m0 + m2) / 3LL) - v_hat_q31;
+            int64_t right_q31 = ((2LL * m1 + m2) / 3LL) - v_hat_q31;
+            int64_t sl = dsp_asr64((int64_t)dsp_sat_i32(left_q31)  * (int64_t)eff_gain, 30U);
+            int64_t sr = dsp_asr64((int64_t)dsp_sat_i32(right_q31) * (int64_t)eff_gain, 30U);
+            size_t out_base = (size_t)f * 2U;
+            if (out_pcm16) {
+                out_pcm16[out_base]      = dsp_q31_to_pcm16(sl);
+                out_pcm16[out_base + 1U] = dsp_q31_to_pcm16(sr);
+            }
+            if (out_q31) {
+                out_q31[out_base]      = dsp_sat_i32(sl);
+                out_q31[out_base + 1U] = dsp_sat_i32(sr);
+            }
+        }
+    }
+
+    return APPLE_AUD_OK;
+}
+
+apple_aud_status_t apple_aop_beamformer_process_f32_to_pcm16(
+    apple_aop_beamformer_t *bf,
+    const uint32_t *in_3ch_f32_bits,
+    int16_t *out_pcm16,
+    uint32_t num_frames,
+    uint32_t out_channels,
+    int32_t gain_q30,
+    bool muted) {
+    if (!out_pcm16) {
+        return APPLE_AUD_ERR_INVALID;
+    }
+    return aop_bf_process_internal(
+        bf, in_3ch_f32_bits, out_pcm16, NULL, num_frames, out_channels, gain_q30, muted);
+}
+
+apple_aud_status_t apple_aop_beamformer_process_f32_to_q31(
+    apple_aop_beamformer_t *bf,
+    const uint32_t *in_3ch_f32_bits,
+    int32_t *out_q31,
+    uint32_t num_frames,
+    uint32_t out_channels,
+    int32_t gain_q30,
+    bool muted) {
+    if (!out_q31) {
+        return APPLE_AUD_ERR_INVALID;
+    }
+    return aop_bf_process_internal(
+        bf, in_3ch_f32_bits, NULL, out_q31, num_frames, out_channels, gain_q30, muted);
+}

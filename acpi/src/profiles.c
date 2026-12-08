@@ -159,24 +159,26 @@
         { .name = "XHC1", .hid = "PNP0D10", .cid = NULL, .uid = 1,                  \
           .mmio_base = 0x38A280000ULL, .mmio_size = 0x10000ULL,                     \
           .irq = ASI_GIC_PLAT_XHCI1_SPI, .cca = 1u, .enabled = 1u },                \
-        /* USB-C Port 2 DWC3 xHCI (disabled until Port-2 handoff enabled) */        \
+        /* USB-C Port 2 DWC3 xHCI (AWFL bit 1 / HV_WIN_FLAG_XHCI) */                \
         { .name = "XHC2", .hid = "PNP0D10", .cid = NULL, .uid = 2,                  \
           .mmio_base = 0x392280000ULL, .mmio_size = 0x10000ULL,                     \
-          .irq = ASI_GIC_PLAT_XHCI2_SPI, .cca = 1u, .enabled = 0u },                \
-        /* DockChannel MTP Keyboard/Trackpad (APPL0004: irq=reg[1], cfg=reg[2], data=reg[3], mtp asc) */ \
+          .irq = ASI_GIC_PLAT_XHCI2_SPI, .awfl_mask = ASI_ACPI_AWFL_XHC2,           \
+          .cca = 1u, .enabled = 0u },                                               \
+        /* DockChannel MTP Keyboard/Trackpad (APPL0004: irq=reg[1], cfg=reg[2], data=reg[3], mtp asc; AWFL bit 3) */ \
         { .name = "AINP", .hid = "APPL0004", .cid = NULL, .uid = 0,                 \
           .mmio_base  = 0x514B14000ULL, .mmio_size  = 0x4000ULL,                    \
           .mmio2_base = 0x514B30000ULL, .mmio2_size = 0x4000ULL,                    \
           .mmio3_base = 0x514B34000ULL, .mmio3_size = 0x4000ULL,                    \
           .mmio4_base = 0x514600000ULL, .mmio4_size = 0x88000ULL,                   \
-          .irq = 776u, .cca = 1u, .enabled = 0u },                                  \
-        /* ANS2 NVMe Split-BAR 4-range: [0]=NVMe, [1]=NVMMU, [2]=ASC+Mbox, [3]=SART */ \
+          .irq = 776u, .awfl_mask = ASI_ACPI_AWFL_INPUT, .cca = 1u, .enabled = 0u }, \
+        /* ANS2 NVMe Split-BAR 4-range: [0]=NVMe, [1]=NVMMU, [2]=ASC+Mbox, [3]=SART (AWFL bit 2) */ \
         { .name = "ANS0", .hid = "APPL6041", .cid = "APPL0003", .uid = 0,           \
           .mmio_base  = 0x44DCC0000ULL, .mmio_size  = 0x10000ULL,                   \
           .mmio2_base = 0x40DCC0000ULL, .mmio2_size = 0x60010ULL,                   \
           .mmio3_base = 0x409600000ULL, .mmio3_size = 0x88000ULL,                   \
           .mmio4_base = 0x40DC50000ULL, .mmio4_size = 0xC000ULL,                    \
-          .irq = ASI_GIC_PLAT_ANS0_SPI, .cca = 1u, .enabled = 0u },                 \
+          .irq = ASI_GIC_PLAT_ANS0_SPI, .awfl_mask = ASI_ACPI_AWFL_ANS,             \
+          .cca = 1u, .enabled = 0u },                                               \
         /* AGX G16X GPU: unified sgx aperture (encloses sgx_aux +0xD00000 & gfx-asc +0x2600000), SPI 714 */ \
         { .name = "AGX0", .hid = "APG06041", .cid = "APPL0002", .uid = 0,           \
           .mmio_base  = 0x288000000ULL, .mmio_size  = 0x3758000ULL,                 \
@@ -198,9 +200,14 @@
         { .name = "SMC0", .hid = "APPL0007", .cid = NULL, .uid = 0,                 \
           .mmio_base = 0x50C600000ULL, .mmio_size = 0x88000ULL,                     \
           .irq = 999u, .awfl_mask = ASI_ACPI_AWFL_POWER, .cca = 1u, .enabled = 0u }, \
-        /* USB-C PD (UCM) */                                                        \
+        /* USB-C PD (UCM0): Mac16,5 live ioreg SPMI ACE3 nub-spmi-a0 + nub-spmi-a1 (AWFL Power) */ \
         { .name = "UCM0", .hid = "APPL0008", .cid = NULL, .uid = 0,                 \
-          .mmio_base = 0ULL, .mmio_size = 0ULL,                                     \
+          .mmio_base  = 0x509188000ULL, .mmio_size  = 0x4000ULL,                    \
+          .mmio2_base = 0x509184000ULL, .mmio2_size = 0x4000ULL,                    \
+          .mmio3_base = 0x509180000ULL, .mmio3_size = 0x4000ULL,                    \
+          .mmio4_base = 0x509198000ULL, .mmio4_size = 0x4000ULL,                    \
+          .mmio5_base = 0x509194000ULL, .mmio5_size = 0x4000ULL,                    \
+          .mmio6_base = 0x509190000ULL, .mmio6_size = 0x4000ULL,                    \
           .irq = 0u, .awfl_mask = ASI_ACPI_AWFL_POWER, .cca = 1u, .enabled = 0u },  \
         /* Apple ISP Camera (isp0@80000000 from hardware/t6041_mac16_5.json; AIC3 646 -> SPI 715) */ \
         { .name = "CAM0", .hid = "APC06041", .cid = "APPL000B", .uid = 0,           \
@@ -449,19 +456,21 @@ static const asi_soc_topology profiles[] = {
               .irq = ASI_GIC_PLAT_XHCI1_SPI, .cca = 1u, .enabled = 1u },
             { .name = "XHC2", .hid = "PNP0D10", .cid = NULL, .uid = 2,
               .mmio_base = 0x392280000ULL, .mmio_size = 0x10000ULL,
-              .irq = ASI_GIC_PLAT_XHCI2_SPI, .cca = 1u, .enabled = 0u },
+              .irq = ASI_GIC_PLAT_XHCI2_SPI, .awfl_mask = ASI_ACPI_AWFL_XHC2,
+              .cca = 1u, .enabled = 0u },
             { .name = "AINP", .hid = "APPL0004", .cid = NULL, .uid = 0,
               .mmio_base  = 0x514B14000ULL, .mmio_size  = 0x4000ULL,
               .mmio2_base = 0x514B30000ULL, .mmio2_size = 0x4000ULL,
               .mmio3_base = 0x514B34000ULL, .mmio3_size = 0x4000ULL,
               .mmio4_base = 0x514600000ULL, .mmio4_size = 0x88000ULL,
-              .irq = 776u, .cca = 1u, .enabled = 0u },
+              .irq = 776u, .awfl_mask = ASI_ACPI_AWFL_INPUT, .cca = 1u, .enabled = 0u },
             { .name = "ANS0", .hid = "APPL6040", .cid = "APPL0003", .uid = 0,
               .mmio_base  = 0x44DCC0000ULL, .mmio_size  = 0x10000ULL,
               .mmio2_base = 0x40DCC0000ULL, .mmio2_size = 0x60010ULL,
               .mmio3_base = 0x409600000ULL, .mmio3_size = 0x88000ULL,
               .mmio4_base = 0x40DC50000ULL, .mmio4_size = 0xC000ULL,
-              .irq = ASI_GIC_PLAT_ANS0_SPI, .cca = 1u, .enabled = 0u },
+              .irq = ASI_GIC_PLAT_ANS0_SPI, .awfl_mask = ASI_ACPI_AWFL_ANS,
+              .cca = 1u, .enabled = 0u },
             { .name = "AGX0", .hid = "APG06040", .cid = "APPL0002", .uid = 0,
               .mmio_base  = 0x288000000ULL, .mmio_size  = 0x3758000ULL,
               .irq = ASI_GIC_PLAT_AGX0_SPI, .awfl_mask = ASI_ACPI_AWFL_AGX,
@@ -480,7 +489,12 @@ static const asi_soc_topology profiles[] = {
               .mmio_base = 0x50C600000ULL, .mmio_size = 0x88000ULL,
               .irq = 999u, .awfl_mask = ASI_ACPI_AWFL_POWER, .cca = 1u, .enabled = 0u },
             { .name = "UCM0", .hid = "APPL0008", .cid = NULL, .uid = 0,
-              .mmio_base = 0ULL, .mmio_size = 0ULL,
+              .mmio_base  = 0x509188000ULL, .mmio_size  = 0x4000ULL,
+              .mmio2_base = 0x509184000ULL, .mmio2_size = 0x4000ULL,
+              .mmio3_base = 0x509180000ULL, .mmio3_size = 0x4000ULL,
+              .mmio4_base = 0x509198000ULL, .mmio4_size = 0x4000ULL,
+              .mmio5_base = 0x509194000ULL, .mmio5_size = 0x4000ULL,
+              .mmio6_base = 0x509190000ULL, .mmio6_size = 0x4000ULL,
               .irq = 0u, .awfl_mask = ASI_ACPI_AWFL_POWER, .cca = 1u, .enabled = 0u },
             { .name = "CAM0", .hid = "APC06040", .cid = "APPL000B", .uid = 0,
               .mmio_base  = 0x580000000ULL, .mmio_size  = 0x3FF0000ULL,
@@ -594,19 +608,21 @@ static const asi_soc_topology profiles[] = {
               .irq = ASI_GIC_PLAT_XHCI1_SPI, .cca = 1u, .enabled = 1u },
             { .name = "XHC2", .hid = "PNP0D10", .cid = NULL, .uid = 2,
               .mmio_base = 0x392280000ULL, .mmio_size = 0x10000ULL,
-              .irq = ASI_GIC_PLAT_XHCI2_SPI, .cca = 1u, .enabled = 0u },
+              .irq = ASI_GIC_PLAT_XHCI2_SPI, .awfl_mask = ASI_ACPI_AWFL_XHC2,
+              .cca = 1u, .enabled = 0u },
             { .name = "AINP", .hid = "APPL0004", .cid = NULL, .uid = 0,
               .mmio_base  = 0x514B14000ULL, .mmio_size  = 0x4000ULL,
               .mmio2_base = 0x514B30000ULL, .mmio2_size = 0x4000ULL,
               .mmio3_base = 0x514B34000ULL, .mmio3_size = 0x4000ULL,
               .mmio4_base = 0x514600000ULL, .mmio4_size = 0x88000ULL,
-              .irq = 776u, .cca = 1u, .enabled = 0u },
+              .irq = 776u, .awfl_mask = ASI_ACPI_AWFL_INPUT, .cca = 1u, .enabled = 0u },
             { .name = "ANS0", .hid = "APPL6040", .cid = "APPL0003", .uid = 0,
               .mmio_base  = 0x44DCC0000ULL, .mmio_size  = 0x10000ULL,
               .mmio2_base = 0x40DCC0000ULL, .mmio2_size = 0x60010ULL,
               .mmio3_base = 0x409600000ULL, .mmio3_size = 0x88000ULL,
               .mmio4_base = 0x40DC50000ULL, .mmio4_size = 0xC000ULL,
-              .irq = ASI_GIC_PLAT_ANS0_SPI, .cca = 1u, .enabled = 0u },
+              .irq = ASI_GIC_PLAT_ANS0_SPI, .awfl_mask = ASI_ACPI_AWFL_ANS,
+              .cca = 1u, .enabled = 0u },
             { .name = "AGX0", .hid = "APG06040", .cid = "APPL0002", .uid = 0,
               .mmio_base  = 0x288000000ULL, .mmio_size  = 0x3758000ULL,
               .irq = ASI_GIC_PLAT_AGX0_SPI, .awfl_mask = ASI_ACPI_AWFL_AGX,
@@ -625,7 +641,12 @@ static const asi_soc_topology profiles[] = {
               .mmio_base = 0x50C600000ULL, .mmio_size = 0x88000ULL,
               .irq = 999u, .awfl_mask = ASI_ACPI_AWFL_POWER, .cca = 1u, .enabled = 0u },
             { .name = "UCM0", .hid = "APPL0008", .cid = NULL, .uid = 0,
-              .mmio_base = 0ULL, .mmio_size = 0ULL,
+              .mmio_base  = 0x509188000ULL, .mmio_size  = 0x4000ULL,
+              .mmio2_base = 0x509184000ULL, .mmio2_size = 0x4000ULL,
+              .mmio3_base = 0x509180000ULL, .mmio3_size = 0x4000ULL,
+              .mmio4_base = 0x509198000ULL, .mmio4_size = 0x4000ULL,
+              .mmio5_base = 0x509194000ULL, .mmio5_size = 0x4000ULL,
+              .mmio6_base = 0x509190000ULL, .mmio6_size = 0x4000ULL,
               .irq = 0u, .awfl_mask = ASI_ACPI_AWFL_POWER, .cca = 1u, .enabled = 0u },
             { .name = "CAM0", .hid = "APC06040", .cid = "APPL000B", .uid = 0,
               .mmio_base  = 0x580000000ULL, .mmio_size  = 0x3FF0000ULL,
@@ -754,28 +775,34 @@ static const asi_soc_topology profiles[] = {
         },
         .nstubs          = 12u,
         .stubs           = {
-            /* USB-C Port 1 DWC3 xHCI (Port 0 0x2280000 reserved for m1n1 debug tether) */
+            /* USB-C Port 1 DWC3 xHCI (live Mac16,13 usb-drd1@A280000; Port 0 0x402280000 reserved for tether) */
             { .name = "XHC1", .hid = "PNP0D10", .cid = NULL, .uid = 1,
-              .mmio_base = 0x0A280000ULL, .mmio_size = 0x10000ULL,
+              .mmio_base = 0x40A280000ULL, .mmio_size = 0x10000ULL,
               .irq = ASI_GIC_PLAT_XHCI1_SPI, .cca = 1u, .enabled = 1u },
-            /* USB-C Port 2 DWC3 xHCI (disabled until Port-2 handoff enabled) */
+            /* USB-C Port 2 DWC3 xHCI (0x410000000 port-2 window + 0x2280000; AWFL bit 1 / HV_WIN_FLAG_XHCI) */
             { .name = "XHC2", .hid = "PNP0D10", .cid = NULL, .uid = 2,
-              .mmio_base = 0x12280000ULL, .mmio_size = 0x10000ULL,
-              .irq = ASI_GIC_PLAT_XHCI2_SPI, .cca = 1u, .enabled = 0u },
-            /* DockChannel MTP Keyboard/Trackpad (APPL0004, AIC3 1047 -> SPI 723) */
+              .mmio_base = 0x412280000ULL, .mmio_size = 0x10000ULL,
+              .irq = ASI_GIC_PLAT_XHCI2_SPI, .awfl_mask = ASI_ACPI_AWFL_XHC2,
+              .cca = 1u, .enabled = 0u },
+            /* DockChannel MTP Keyboard/Trackpad (live Mac16,13 dockchannel-mtp reg[1..3] + mtp asc; AIC3 1093 -> SPI 723; AWFL bit 3) */
             { .name = "AINP", .hid = "APPL0004", .cid = NULL, .uid = 0,
-              .mmio_base = 0x3AD100000ULL, .mmio_size = 0x4000ULL,
-              .irq = ASI_GIC_PLAT_AINP_SPI, .cca = 1u, .enabled = 0u },
-            /* ANS2 NVMe Split-BAR 4-range (ans_soc.c: NVMe, NVMMU, ASC+Mbox, SARTv4; AIC3 1004/1018 -> SPI 712) */
+              .mmio_base  = 0x394B14000ULL, .mmio_size  = 0x4000ULL,
+              .mmio2_base = 0x394B30000ULL, .mmio2_size = 0x4000ULL,
+              .mmio3_base = 0x394B34000ULL, .mmio3_size = 0x4000ULL,
+              .mmio4_base = 0x394600000ULL, .mmio4_size = 0x88000ULL,
+              .irq = ASI_GIC_PLAT_AINP_SPI, .awfl_mask = ASI_ACPI_AWFL_INPUT,
+              .cca = 1u, .enabled = 0u },
+            /* ANS2 NVMe Split-BAR 4-range (live Mac16,13 ans reg[9]/reg[3]/reg[0] + sart-ans reg[0]; AIC3 1004/1018 -> SPI 712; AWFL bit 2) */
             { .name = "ANS0", .hid = "APPL8132", .cid = "APPL0003", .uid = 0,
-              .mmio_base  = 0x0C5CC0000ULL, .mmio_size  = 0x10000ULL,
-              .mmio2_base = 0x085CC0000ULL, .mmio2_size = 0x60010ULL,
-              .mmio3_base = 0x081600000ULL, .mmio3_size = 0x88000ULL,
-              .mmio4_base = 0x085C50000ULL, .mmio4_size = 0xC000ULL,
-              .irq = ASI_GIC_PLAT_ANS0_SPI, .cca = 1u, .enabled = 0u },
-            /* AGX G16G GPU: unified sgx aperture (0x3758000 @ 0x204000000 disambiguates T8132), SPI 714 */
+              .mmio_base  = 0x4C5CC0000ULL, .mmio_size  = 0x10000ULL,
+              .mmio2_base = 0x485CC0000ULL, .mmio2_size = 0x60010ULL,
+              .mmio3_base = 0x481600000ULL, .mmio3_size = 0x88000ULL,
+              .mmio4_base = 0x485C50000ULL, .mmio4_size = 0xC000ULL,
+              .irq = ASI_GIC_PLAT_ANS0_SPI, .awfl_mask = ASI_ACPI_AWFL_ANS,
+              .cca = 1u, .enabled = 0u },
+            /* AGX G16G GPU: live Mac16,13 unified sgx@0 aperture (0x300000000 + 0x4000000, encloses sgx_aux +0xD00000 & gfx-asc), SPI 714 */
             { .name = "AGX0", .hid = "APG08132", .cid = "APPL0002", .uid = 0,
-              .mmio_base  = 0x204000000ULL, .mmio_size  = 0x3758000ULL,
+              .mmio_base  = 0x300000000ULL, .mmio_size  = 0x4000000ULL,
               .irq = ASI_GIC_PLAT_AGX0_SPI, .awfl_mask = ASI_ACPI_AWFL_AGX,
               .cca = 1u, .enabled = 0u },
             /* Audio: M4 T8132 uses iop-audio-controller (MMIO/IRQ supplied by EL2 ADT when AUDIO enabled) */
@@ -787,39 +814,44 @@ static const asi_soc_topology profiles[] = {
               .mmio_base  = 0x210E00000ULL, .mmio_size  = 0x40000ULL,
               .mmio2_base = 0x211E00000ULL, .mmio2_size = 0x40000ULL,
               .irq = 0u, .awfl_mask = ASI_ACPI_AWFL_POWER, .cca = 1u, .enabled = 0u },
-            /* SMC Battery / Thermal / Fan (remapped SPI 725 matches m1n1 HV_WIN_PLAT_SMC0_SPI) */
+            /* SMC Battery / Thermal / Fan (live Mac16,13 smc@8C600000; AIC3 563 remapped to SPI 725 avoiding MSI [512..703]) */
             { .name = "SMC0", .hid = "APPL0007", .cid = NULL, .uid = 0,
-              .mmio_base = 0ULL, .mmio_size = 0ULL,
+              .mmio_base = 0x38C600000ULL, .mmio_size = 0x88000ULL,
               .irq = ASI_GIC_PLAT_SMC0_SPI, .awfl_mask = ASI_ACPI_AWFL_POWER,
               .cca = 1u, .enabled = 0u },
-            /* USB-C PD (UCM) */
+            /* USB-C PD (UCM0): live Mac16,13 SPMI ACE3 nub-spmi-a0 + nub-spmi-a1 (AWFL Power) */
             { .name = "UCM0", .hid = "APPL0008", .cid = NULL, .uid = 0,
-              .mmio_base = 0ULL, .mmio_size = 0ULL,
+              .mmio_base  = 0x388908000ULL, .mmio_size  = 0x4000ULL,
+              .mmio2_base = 0x388904000ULL, .mmio2_size = 0x4000ULL,
+              .mmio3_base = 0x388900000ULL, .mmio3_size = 0x4000ULL,
+              .mmio4_base = 0x388A08000ULL, .mmio4_size = 0x4000ULL,
+              .mmio5_base = 0x388A04000ULL, .mmio5_size = 0x4000ULL,
+              .mmio6_base = 0x388A00000ULL, .mmio6_size = 0x4000ULL,
               .irq = 0u, .awfl_mask = ASI_ACPI_AWFL_POWER, .cca = 1u, .enabled = 0u },
-            /* Apple ISP Camera (apple_isp_core.c: isp0 trimmed before dart-isp0, aux PMGR, dart-isp0; SPI 715) */
+            /* Apple ISP Camera (live Mac16,13 isp@8C000000 trimmed before dart-isp@8E8C0000 + PMGR + dart-isp; SPI 715) */
             { .name = "CAM0", .hid = "APC08132", .cid = "APPL000B", .uid = 0,
-              .mmio_base  = 0x480000000ULL, .mmio_size  = 0x28C0000ULL,
-              .mmio2_base = 0x380700000ULL, .mmio2_size = 0x402CULL,
-              .mmio3_base = 0x4828C0000ULL, .mmio3_size = 0xC000ULL,
+              .mmio_base  = 0x48C000000ULL, .mmio_size  = 0x28C0000ULL,
+              .mmio2_base = 0x380700000ULL, .mmio2_size = 0x18000ULL,
+              .mmio3_base = 0x48E8C0000ULL, .mmio3_size = 0xC000ULL,
               .irq = ASI_GIC_PLAT_CAM0_SPI, .awfl_mask = ASI_ACPI_AWFL_CAMERA,
               .cca = 1u, .enabled = 0u },
-            /* USB-C Port 0 ATC-PHY + LPDPTX + DP Crossbar (Port 0 tether: NEVER gated on AWFL) */
+            /* USB-C Port 0 ATC-PHY + LPDPTX + DP Crossbar (live Mac16,13 atc-phy0 + atc0-dpxbar; Port 0 tether: NEVER gated on AWFL) */
             { .name = "ATC0", .hid = "APPL000C", .cid = NULL, .uid = 0,
-              .mmio_base  = 0x382A90000ULL, .mmio_size  = 0x4000ULL,
-              .mmio2_base = 0x382800000ULL, .mmio2_size = 0x4000ULL,
-              .mmio3_base = 0x38324C000ULL, .mmio3_size = 0x4000ULL,
+              .mmio_base  = 0x402A90000ULL, .mmio_size  = 0x4000ULL,
+              .mmio2_base = 0x402800000ULL, .mmio2_size = 0x4000ULL,
+              .mmio3_base = 0x40304C000ULL, .mmio3_size = 0x4000ULL,
               .irq = 0u, .cca = 1u, .enabled = 0u },
-            /* USB-C Port 1 ATC-PHY + LPDPTX + DP Crossbar (apple_atc_phy.h) */
+            /* USB-C Port 1 ATC-PHY + LPDPTX + DP Crossbar (live Mac16,13 atc-phy1 + atc1-dpxbar) */
             { .name = "ATC1", .hid = "APPL000C", .cid = NULL, .uid = 1,
-              .mmio_base  = 0x38AA90000ULL, .mmio_size  = 0x4000ULL,
-              .mmio2_base = 0x38A800000ULL, .mmio2_size = 0x4000ULL,
-              .mmio3_base = 0x38B24C000ULL, .mmio3_size = 0x4000ULL,
+              .mmio_base  = 0x40AA90000ULL, .mmio_size  = 0x4000ULL,
+              .mmio2_base = 0x40A800000ULL, .mmio2_size = 0x4000ULL,
+              .mmio3_base = 0x40B04C000ULL, .mmio3_size = 0x4000ULL,
               .irq = 0u, .awfl_mask = ASI_ACPI_AWFL_EXT_DP, .cca = 1u, .enabled = 0u },
         },
         .tpm             = TPM_CRB_DEFAULT,
         .el2_sensor      = EL2_SENSOR_DEFAULT,
-        /* Opt-in Hardware Media Engine (MED0: AVD0 + DART-AVD0 + AVE0 + DART-AVE0 + AJP0/1 + DARTs).
-         * Matches apple_media_soc.c T8132 profile with non-overlapping AVD0 split and AJP0/1 windows. */
+        /* Opt-in Hardware Media Engine (MED0: AVD0 + DART-AVD + AVE0 + DART-AVE + AJP0/1 + DARTs).
+         * Live Mac16,13 verified (dart-avd@A1020000, ave@21100000, dart-ave@21080000, jpeg0/1@A5000000/A5060000). */
         .media           = {
             .present   = 1u,
             .enabled   = 0u,
@@ -831,18 +863,18 @@ static const asi_soc_topology profiles[] = {
             .awfl_mask = ASI_ACPI_AWFL_MEDIA,
             .nbars     = 12u,
             .bars      = {
-                { 0x268000000ULL, 0x01010000ULL }, /* [0]  AVD0 low aperture [0x268000000..0x26900FFFF] */
-                { 0x269010000ULL, 0x0000C000ULL }, /* [1]  DART-AVD0 (dart,t8110, dart-id 20) */
-                { 0x26901C000ULL, 0x003E8000ULL }, /* [2]  AVD0 high aperture (PIODMA/CM3/SRAM/MBOX/CTRL) */
-                { 0x267100000ULL, 0x0045C000ULL }, /* [3]  AVE0 core registers */
-                { 0x267800000ULL, 0x00800000ULL }, /* [4]  AVE0 SRAM / FW window */
-                { 0x267050000ULL, 0x00008000ULL }, /* [5]  AVE0 ASC/AKF mailbox */
-                { 0x267030000ULL, 0x0000C000ULL }, /* [6]  DART-AVE0 */
-                { 0x267040000ULL, 0x0000C000ULL }, /* [7]  DART-AVE0 CPUDART */
-                { 0x265000000ULL, 0x00004000ULL }, /* [8]  AJP0 */
-                { 0x265004000ULL, 0x00004000ULL }, /* [9]  DART-AJP0 */
-                { 0x265008000ULL, 0x00004000ULL }, /* [10] AJP1 */
-                { 0x26500C000ULL, 0x00004000ULL }, /* [11] DART-AJP1 */
+                { 0x3A0000000ULL, 0x01020000ULL }, /* [0]  AVD0 low aperture [0x3A0000000..0x3A101FFFF] */
+                { 0x3A1020000ULL, 0x00020000ULL }, /* [1]  DART-AVD0 (dart,t8110, dart-id 0x16) */
+                { 0x3A1040000ULL, 0x003C4000ULL }, /* [2]  AVD0 high aperture (PIODMA/CM3/SRAM/MBOX/CTRL) */
+                { 0x421100000ULL, 0x0045C000ULL }, /* [3]  AVE0 core registers (ave reg[0]) */
+                { 0x421800000ULL, 0x00800000ULL }, /* [4]  AVE0 SRAM / FW window (ave reg[1]) */
+                { 0x421050000ULL, 0x00004000ULL }, /* [5]  AVE0 ASC/AKF mailbox (ave reg[2]) */
+                { 0x421080000ULL, 0x0000C000ULL }, /* [6]  DART-AVE0 (dart-ave reg[0], dart-id 0x15) */
+                { 0x4210A0000ULL, 0x0000C000ULL }, /* [7]  DART-AVE0 CPUDART (dart-ave reg[1]) */
+                { 0x3A5000000ULL, 0x00004000ULL }, /* [8]  AJP0 (jpeg0 reg[0]) */
+                { 0x3A5020000ULL, 0x0000C000ULL }, /* [9]  DART-AJP0 (dart-jpeg0 reg[0]) */
+                { 0x3A5060000ULL, 0x00004000ULL }, /* [10] AJP1 (jpeg1 reg[0]) */
+                { 0x3A5080000ULL, 0x0000C000ULL }, /* [11] DART-AJP1 (dart-jpeg1 reg[0]) */
             },
             .nirqs     = 3u,
             .irqs      = {
@@ -851,8 +883,8 @@ static const asi_soc_topology profiles[] = {
                 ASI_GIC_PLAT_AJP0_SPI, /* 721 */
             },
         },
-        /* Opt-in Apple Neural Engine (ANE0: apple_ane_soc.c T8132 profile, SPI 722).
-         * PMGR perf 0x380720000 is disjoint from CAM0 aux PMGR 0x380700000+0x402C. */
+        /* Opt-in Apple Neural Engine (ANE0: live Mac16,13 ane@0 + dart-ane@1800000, SPI 722).
+         * PMGR perf 0x380724000 is disjoint from CAM0 PMGR 0x380700000+0x18000. */
         .ane             = {
             .present   = 1u,
             .enabled   = 0u,
@@ -864,12 +896,12 @@ static const asi_soc_topology profiles[] = {
             .awfl_mask = ASI_ACPI_AWFL_ANE,
             .nbars     = 6u,
             .bars      = {
-                { 0x384000000ULL, 0x01800000ULL }, /* [0] ane0 reg[0] trimmed before dart-ane0 */
-                { 0x385800000ULL, 0x0000C000ULL }, /* [1] dart-ane0 reg[0] (DARTLLT) */
-                { 0x385820000ULL, 0x0000C000ULL }, /* [2] dart-ane0 reg[1] (DARTBRD) */
-                { 0x385840000ULL, 0x0000C000ULL }, /* [3] dart-ane0 reg[2] (DARTBWR) */
-                { 0x385810000ULL, 0x00004000ULL }, /* [4] dart-ane0 reg[3] (DAPFLLT) */
-                { 0x380720000ULL, 0x00004000ULL }, /* [5] ane0 PMGR perf (disjoint from 0x380700000) */
+                { 0x500000000ULL, 0x01800000ULL }, /* [0] ane reg[0] trimmed before dart-ane */
+                { 0x501800000ULL, 0x0000C000ULL }, /* [1] dart-ane reg[0] (DARTLLT) */
+                { 0x501820000ULL, 0x0000C000ULL }, /* [2] dart-ane reg[1] (DARTBRD) */
+                { 0x501840000ULL, 0x0000C000ULL }, /* [3] dart-ane reg[2] (DARTBWR) */
+                { 0x501810000ULL, 0x00004000ULL }, /* [4] dart-ane reg[3] (DAPFLLT) */
+                { 0x380724000ULL, 0x00004000ULL }, /* [5] ane reg[2] PMGR perf (disjoint from 0x380700000+0x18000) */
             },
             .nirqs     = 1u,
             .irqs      = {

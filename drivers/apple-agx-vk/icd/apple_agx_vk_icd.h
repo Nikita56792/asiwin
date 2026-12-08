@@ -939,6 +939,9 @@ void agx_vk_icd_set_transport_override(const agx_win32_transport_ops_t *ops,
 void agx_vk_icd_set_surface_extent_for_test(VkSurfaceKHR surface,
                                             uint32_t width,
                                             uint32_t height);
+void agx_vk_icd_set_adapter_luid_for_test(VkInstance instance,
+                                          uint64_t adapter_luid,
+                                          bool valid);
 
 /* =========================================================================
  * Exported Khronos Vulkan ICD Loader Entrypoints

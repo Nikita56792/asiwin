@@ -39,6 +39,19 @@ static int  g_tests_failed = 0;
     }                                                                           \
   } while (0)
 
+#define EXPECT_EQ_U64(actual, expected)                                         \
+  do {                                                                          \
+    uint64_t  _a = (uint64_t)(actual);                                          \
+    uint64_t  _e = (uint64_t)(expected);                                        \
+    if (_a != _e) {                                                             \
+      fprintf(stderr, "FAIL %s:%d: %s == 0x%llx, expected 0x%llx\n",            \
+              __FILE__, __LINE__, #actual,                                      \
+              (unsigned long long)_a, (unsigned long long)_e);                  \
+      g_tests_failed++;                                                         \
+      return;                                                                   \
+    }                                                                           \
+  } while (0)
+
 #define RUN_TEST(fn)                                                            \
   do {                                                                          \
     int  _before = g_tests_failed;                                              \
@@ -687,6 +700,643 @@ test_store_cap_enforcement (
   free (out_buf);
 }
 
+/* -------------------------------------------------------------------------- */
+/* Test 9: Runtime SetVariable serialization, monotonic sequence & EL2 flush  */
+/* -------------------------------------------------------------------------- */
+static void
+test_runtime_set_variable_and_mailbox_sequence (
+  void
+  )
+{
+  asi_nvvars_rt_store_t   *store;
+  uint8_t                 *mbox;
+  uint8_t                 *work;
+  uint16_t                n_var1[32];
+  uint16_t                n_var2[32];
+  uint32_t                nb1;
+  uint32_t                nb2;
+  static const uint8_t    d1[]  = { 0x01u, 0x02u, 0x03u, 0x04u };
+  static const uint8_t    d1b[] = { 0xAAu, 0xBBu, 0xCCu, 0xDDu };
+  static const uint8_t    d2[]  = { 0x10u, 0x20u };
+  bool                    changed;
+  uint64_t                seq;
+  uint64_t                dirty_seq;
+  asi_nvvars_mbox_info_t  info;
+
+  store = (asi_nvvars_rt_store_t *)malloc (sizeof (*store));
+  mbox  = (uint8_t *)malloc (ASI_NVVARS_MBOX_TOTAL_SIZE);
+  work  = (uint8_t *)malloc (ASI_NVVARS_MAX_STORE_SIZE);
+  EXPECT_TRUE ((store != NULL) && (mbox != NULL) && (work != NULL));
+
+  asi_nvvars_rt_store_init (store);
+  EXPECT_EQ_U32 (asi_nvvars_mbox_init (mbox, ASI_NVVARS_MBOX_TOTAL_SIZE), ASI_NVVARS_OK);
+  EXPECT_EQ_U32 (asi_nvvars_mbox_validate (mbox, ASI_NVVARS_MBOX_TOTAL_SIZE, &info), ASI_NVVARS_OK);
+  EXPECT_EQ_U64 (info.sequence, 0u);
+  EXPECT_EQ_U32 (info.flags, 0u);
+  EXPECT_EQ_U32 (info.blob_hdr.record_count, 0u);
+  EXPECT_TRUE (!asi_nvvars_mbox_is_dirty (mbox, ASI_NVVARS_MBOX_TOTAL_SIZE, NULL));
+
+  nb1 = ascii_to_u16 ("RuntimeVarA", n_var1, 32u);
+  nb2 = ascii_to_u16 ("RuntimeVarB", n_var2, 32u);
+
+  /* Commit 1: runtime create */
+  changed = false;
+  EXPECT_EQ_U32 (
+    asi_nvvars_rt_store_set (store, n_var1, nb1, &kCustomGuid, kAttrNvBsRt, d1, sizeof (d1), true, work, ASI_NVVARS_MAX_STORE_SIZE, &changed),
+    ASI_NVVARS_OK
+    );
+  EXPECT_TRUE (changed);
+  seq = 0u;
+  EXPECT_EQ_U32 (
+    asi_nvvars_rt_store_commit_mailbox (store, mbox, ASI_NVVARS_MBOX_TOTAL_SIZE, work, ASI_NVVARS_MAX_STORE_SIZE, true, &seq),
+    ASI_NVVARS_OK
+    );
+  EXPECT_EQ_U64 (seq, 1u);
+  EXPECT_TRUE (asi_nvvars_mbox_is_dirty (mbox, ASI_NVVARS_MBOX_TOTAL_SIZE, &dirty_seq));
+  EXPECT_EQ_U64 (dirty_seq, 1u);
+  EXPECT_EQ_U32 (asi_nvvars_mbox_validate (mbox, ASI_NVVARS_MBOX_TOTAL_SIZE, &info), ASI_NVVARS_OK);
+  EXPECT_EQ_U64 (info.sequence, 1u);
+  EXPECT_EQ_U64 (info.commit_count, 1u);
+  EXPECT_EQ_U64 (info.last_flush_seq, 0u);
+  EXPECT_TRUE ((info.flags & (ASI_NVVARS_MBOX_FLAG_DIRTY | ASI_NVVARS_MBOX_FLAG_RUNTIME_WRITE)) ==
+               (ASI_NVVARS_MBOX_FLAG_DIRTY | ASI_NVVARS_MBOX_FLAG_RUNTIME_WRITE));
+  EXPECT_EQ_U32 (info.blob_hdr.record_count, 1u);
+
+  /* Identical write must be a clean no-op (changed == false) */
+  changed = true;
+  EXPECT_EQ_U32 (
+    asi_nvvars_rt_store_set (store, n_var1, nb1, &kCustomGuid, kAttrNvBsRt, d1, sizeof (d1), true, work, ASI_NVVARS_MAX_STORE_SIZE, &changed),
+    ASI_NVVARS_OK
+    );
+  EXPECT_TRUE (!changed);
+
+  /* Simulate EL2 HVC OP_FLUSH ack for seq=1 */
+  EXPECT_EQ_U32 (asi_nvvars_mbox_mark_flushed (mbox, ASI_NVVARS_MBOX_TOTAL_SIZE, 2u), ASI_NVVARS_ERR_INVALID_ARG);
+  EXPECT_EQ_U32 (asi_nvvars_mbox_mark_flushed (mbox, ASI_NVVARS_MBOX_TOTAL_SIZE, 1u), ASI_NVVARS_OK);
+  EXPECT_TRUE (!asi_nvvars_mbox_is_dirty (mbox, ASI_NVVARS_MBOX_TOTAL_SIZE, NULL));
+  EXPECT_EQ_U32 (asi_nvvars_mbox_validate (mbox, ASI_NVVARS_MBOX_TOTAL_SIZE, &info), ASI_NVVARS_OK);
+  EXPECT_EQ_U64 (info.last_flush_seq, 1u);
+  EXPECT_TRUE ((info.flags & ASI_NVVARS_MBOX_FLAG_EL2_SYNCED) != 0u);
+
+  /* Commit 2 & 3: update VarA and add VarB -> sequence strictly increases 1 -> 2 -> 3 */
+  EXPECT_EQ_U32 (
+    asi_nvvars_rt_store_set (store, n_var1, nb1, &kCustomGuid, kAttrNvBsRt, d1b, sizeof (d1b), true, work, ASI_NVVARS_MAX_STORE_SIZE, &changed),
+    ASI_NVVARS_OK
+    );
+  EXPECT_TRUE (changed);
+  EXPECT_EQ_U32 (
+    asi_nvvars_rt_store_commit_mailbox (store, mbox, ASI_NVVARS_MBOX_TOTAL_SIZE, work, ASI_NVVARS_MAX_STORE_SIZE, true, &seq),
+    ASI_NVVARS_OK
+    );
+  EXPECT_EQ_U64 (seq, 2u);
+
+  EXPECT_EQ_U32 (
+    asi_nvvars_rt_store_set (store, n_var2, nb2, &kMsVendorGuid, kAttrNvBsRt, d2, sizeof (d2), true, work, ASI_NVVARS_MAX_STORE_SIZE, &changed),
+    ASI_NVVARS_OK
+    );
+  EXPECT_TRUE (changed);
+  EXPECT_EQ_U32 (
+    asi_nvvars_rt_store_commit_mailbox (store, mbox, ASI_NVVARS_MBOX_TOTAL_SIZE, work, ASI_NVVARS_MAX_STORE_SIZE, true, &seq),
+    ASI_NVVARS_OK
+    );
+  EXPECT_EQ_U64 (seq, 3u);
+
+  /* Stale flush sequence (< last_flush_seq=1) rejected; partial seq=2 keeps DIRTY; seq=3 clears DIRTY */
+  EXPECT_EQ_U32 (asi_nvvars_mbox_mark_flushed (mbox, ASI_NVVARS_MBOX_TOTAL_SIZE, 0u), ASI_NVVARS_ERR_INVALID_ARG);
+  EXPECT_EQ_U32 (asi_nvvars_mbox_mark_flushed (mbox, ASI_NVVARS_MBOX_TOTAL_SIZE, 2u), ASI_NVVARS_OK);
+  EXPECT_TRUE (asi_nvvars_mbox_is_dirty (mbox, ASI_NVVARS_MBOX_TOTAL_SIZE, &dirty_seq));
+  EXPECT_EQ_U64 (dirty_seq, 3u);
+  EXPECT_EQ_U32 (asi_nvvars_mbox_mark_flushed (mbox, ASI_NVVARS_MBOX_TOTAL_SIZE, 3u), ASI_NVVARS_OK);
+  EXPECT_TRUE (!asi_nvvars_mbox_is_dirty (mbox, ASI_NVVARS_MBOX_TOTAL_SIZE, NULL));
+
+  /* Monotonic sequence wrap guard (UINT64_MAX must fail cleanly without corrupting mailbox) */
+  store->sequence = UINT64_MAX;
+  EXPECT_EQ_U32 (
+    asi_nvvars_rt_store_commit_mailbox (store, mbox, ASI_NVVARS_MBOX_TOTAL_SIZE, work, ASI_NVVARS_MAX_STORE_SIZE, true, &seq),
+    ASI_NVVARS_ERR_SEQ_OVERFLOW
+    );
+  EXPECT_EQ_U32 (asi_nvvars_mbox_validate (mbox, ASI_NVVARS_MBOX_TOTAL_SIZE, &info), ASI_NVVARS_OK);
+  EXPECT_EQ_U64 (info.sequence, 3u);
+
+  free (work);
+  free (mbox);
+  free (store);
+}
+
+/* -------------------------------------------------------------------------- */
+/* Test 10: Runtime mailbox header & payload CRC-32 corruption rejection      */
+/* -------------------------------------------------------------------------- */
+static void
+test_runtime_mailbox_crc_and_corruption (
+  void
+  )
+{
+  asi_nvvars_rt_store_t   *store;
+  uint8_t                 *mbox;
+  uint8_t                 *corrupt;
+  uint8_t                 *work;
+  uint16_t                n1[32];
+  static const uint8_t    d1[] = { 0x05u, 0x00u };
+  asi_nvvars_mbox_info_t  info;
+  size_t                  pos;
+  size_t                  total_valid;
+
+  store   = (asi_nvvars_rt_store_t *)malloc (sizeof (*store));
+  mbox    = (uint8_t *)malloc (ASI_NVVARS_MBOX_TOTAL_SIZE);
+  corrupt = (uint8_t *)malloc (ASI_NVVARS_MBOX_TOTAL_SIZE);
+  work    = (uint8_t *)malloc (ASI_NVVARS_MAX_STORE_SIZE);
+  EXPECT_TRUE ((store != NULL) && (mbox != NULL) && (corrupt != NULL) && (work != NULL));
+
+  asi_nvvars_rt_store_init (store);
+  EXPECT_EQ_U32 (asi_nvvars_mbox_init (mbox, ASI_NVVARS_MBOX_TOTAL_SIZE), ASI_NVVARS_OK);
+  EXPECT_EQ_U32 (
+    asi_nvvars_rt_store_set (store, n1, ascii_to_u16 ("BootNext", n1, 32u), &kGlobalGuid, kAttrNvBsRt, d1, sizeof (d1), true, work, ASI_NVVARS_MAX_STORE_SIZE, NULL),
+    ASI_NVVARS_OK
+    );
+  EXPECT_EQ_U32 (
+    asi_nvvars_rt_store_commit_mailbox (store, mbox, ASI_NVVARS_MBOX_TOTAL_SIZE, work, ASI_NVVARS_MAX_STORE_SIZE, true, NULL),
+    ASI_NVVARS_OK
+    );
+  EXPECT_EQ_U32 (asi_nvvars_mbox_validate (mbox, ASI_NVVARS_MBOX_TOTAL_SIZE, &info), ASI_NVVARS_OK);
+  total_valid = ASI_NVVARS_MBOX_HEADER_SIZE + info.payload_len;
+
+  /* Every single byte flip across the 64-byte header AND embedded payload must fail validation */
+  for (pos = 0u; pos < total_valid; pos++) {
+    asi_nvvars_status_t  st;
+
+    memcpy (corrupt, mbox, total_valid);
+    corrupt[pos] ^= 0x01u;
+    st            = asi_nvvars_mbox_validate (corrupt, total_valid, NULL);
+    EXPECT_TRUE (st != ASI_NVVARS_OK);
+  }
+
+  /* Truncated mailbox buffers must be rejected cleanly */
+  for (pos = 0u; pos < total_valid; pos++) {
+    EXPECT_EQ_U32 (asi_nvvars_mbox_validate (mbox, pos, NULL), ASI_NVVARS_ERR_TRUNCATED);
+  }
+
+  /* Corrupted inner ASINV01 magic with forged outer mailbox CRCs must still fail */
+  {
+    uint32_t  forged_pcrc;
+    uint32_t  forged_hcrc;
+    uint8_t   hdr_tmp[ASI_NVVARS_MBOX_HEADER_SIZE];
+
+    memcpy (corrupt, mbox, total_valid);
+    corrupt[ASI_NVVARS_MBOX_HEADER_SIZE] = 'Z'; /* break ASINV01 magic */
+    forged_pcrc = asi_nvvars_crc32 (corrupt + ASI_NVVARS_MBOX_HEADER_SIZE, info.payload_len);
+    write_le32_raw (corrupt + 0x20u, forged_pcrc);
+    memcpy (hdr_tmp, corrupt, ASI_NVVARS_MBOX_HEADER_SIZE);
+    write_le32_raw (hdr_tmp + 0x24u, 0u);
+    forged_hcrc = asi_nvvars_crc32 (hdr_tmp, ASI_NVVARS_MBOX_HEADER_SIZE);
+    write_le32_raw (corrupt + 0x24u, forged_hcrc);
+
+    EXPECT_EQ_U32 (asi_nvvars_mbox_validate (corrupt, total_valid, NULL), ASI_NVVARS_ERR_BAD_MAGIC);
+  }
+
+  free (work);
+  free (corrupt);
+  free (mbox);
+  free (store);
+}
+
+/* -------------------------------------------------------------------------- */
+/* Test 11: Runtime attribute checks, APPEND_WRITE, compaction & cap overflow */
+/* -------------------------------------------------------------------------- */
+static void
+test_runtime_attr_bounds_and_overflow_rejection (
+  void
+  )
+{
+  asi_nvvars_rt_store_t   *store;
+  uint8_t                 *mbox;
+  uint8_t                 *work;
+  uint8_t                 *big;
+  uint16_t                n_tmp[32];
+  uint32_t                nb;
+  bool                    changed;
+  const uint8_t           *got_data;
+  uint32_t                got_size;
+  uint32_t                got_attr;
+  asi_nvvars_mbox_info_t  info;
+  uint32_t                iter;
+
+  store = (asi_nvvars_rt_store_t *)malloc (sizeof (*store));
+  mbox  = (uint8_t *)malloc (ASI_NVVARS_MBOX_TOTAL_SIZE);
+  work  = (uint8_t *)malloc (ASI_NVVARS_MAX_STORE_SIZE);
+  big   = (uint8_t *)malloc (ASI_NVVARS_MAX_VAR_DATA_SIZE + 16u);
+  EXPECT_TRUE ((store != NULL) && (mbox != NULL) && (work != NULL) && (big != NULL));
+  memset (big, 0x3Cu, ASI_NVVARS_MAX_VAR_DATA_SIZE + 16u);
+
+  asi_nvvars_rt_store_init (store);
+  EXPECT_EQ_U32 (asi_nvvars_mbox_init (mbox, ASI_NVVARS_MBOX_TOTAL_SIZE), ASI_NVVARS_OK);
+
+  nb = ascii_to_u16 ("RtCheck", n_tmp, 32u);
+
+  /* At runtime, NV|BS without RT must be rejected with INVALID_ATTR */
+  EXPECT_EQ_U32 (
+    asi_nvvars_rt_store_set (store, n_tmp, nb, &kCustomGuid, ASI_EFI_VAR_NON_VOLATILE | ASI_EFI_VAR_BOOTSERVICE_ACCESS, big, 16u, true, work, ASI_NVVARS_MAX_STORE_SIZE, &changed),
+    ASI_NVVARS_ERR_INVALID_ATTR
+    );
+  EXPECT_TRUE (!changed);
+
+  /* DataSize > 0 with Attributes == 0 rejected */
+  EXPECT_EQ_U32 (
+    asi_nvvars_rt_store_set (store, n_tmp, nb, &kCustomGuid, 0u, big, 4u, true, work, ASI_NVVARS_MAX_STORE_SIZE, &changed),
+    ASI_NVVARS_ERR_INVALID_ATTR
+    );
+
+  /* Volatile and excluded global variables cleanly ignored (OK, changed == false) */
+  EXPECT_EQ_U32 (
+    asi_nvvars_rt_store_set (store, n_tmp, nb, &kCustomGuid, kAttrVolBsRt, big, 8u, true, work, ASI_NVVARS_MAX_STORE_SIZE, &changed),
+    ASI_NVVARS_OK
+    );
+  EXPECT_TRUE (!changed);
+
+  {
+    uint16_t  n_conout[16];
+    uint32_t  nb_co = ascii_to_u16 ("ConOut", n_conout, 16u);
+
+    EXPECT_EQ_U32 (
+      asi_nvvars_rt_store_set (store, n_conout, nb_co, &kGlobalGuid, kAttrNvBsRt, big, 8u, true, work, ASI_NVVARS_MAX_STORE_SIZE, &changed),
+      ASI_NVVARS_OK
+      );
+    EXPECT_TRUE (!changed);
+  }
+
+  /* Oversize (>64 KiB) single variable rejected */
+  EXPECT_EQ_U32 (
+    asi_nvvars_rt_store_set (store, n_tmp, nb, &kCustomGuid, kAttrNvBsRt, big, ASI_NVVARS_MAX_VAR_DATA_SIZE + 1u, true, work, ASI_NVVARS_MAX_STORE_SIZE, &changed),
+    ASI_NVVARS_ERR_TOO_LARGE
+    );
+  EXPECT_TRUE (!changed);
+
+  /* APPEND_WRITE happy path + zero-size APPEND_WRITE non-delete + overflow rejection */
+  {
+    static const uint8_t  part1[] = { 0x11u, 0x22u };
+    static const uint8_t  part2[] = { 0x33u, 0x44u, 0x55u };
+    static const uint8_t  both[]  = { 0x11u, 0x22u, 0x33u, 0x44u, 0x55u };
+
+    EXPECT_EQ_U32 (
+      asi_nvvars_rt_store_set (store, n_tmp, nb, &kCustomGuid, kAttrNvBsRt, part1, sizeof (part1), true, work, ASI_NVVARS_MAX_STORE_SIZE, &changed),
+      ASI_NVVARS_OK
+      );
+    EXPECT_TRUE (changed);
+
+    /* APPEND_WRITE with DataSize == 0 must NOT delete the variable */
+    EXPECT_EQ_U32 (
+      asi_nvvars_rt_store_set (store, n_tmp, nb, &kCustomGuid, kAttrNvBsRt | ASI_EFI_VAR_APPEND_WRITE, NULL, 0u, true, work, ASI_NVVARS_MAX_STORE_SIZE, &changed),
+      ASI_NVVARS_OK
+      );
+    EXPECT_TRUE (!changed);
+
+    EXPECT_EQ_U32 (
+      asi_nvvars_rt_store_set (store, n_tmp, nb, &kCustomGuid, kAttrNvBsRt | ASI_EFI_VAR_APPEND_WRITE, part2, sizeof (part2), true, work, ASI_NVVARS_MAX_STORE_SIZE, &changed),
+      ASI_NVVARS_OK
+      );
+    EXPECT_TRUE (changed);
+
+    EXPECT_EQ_U32 (asi_nvvars_rt_store_get (store, n_tmp, nb, &kCustomGuid, &got_attr, &got_data, &got_size), ASI_NVVARS_OK);
+    EXPECT_EQ_U32 (got_attr, kAttrNvBsRt);
+    EXPECT_EQ_U32 (got_size, sizeof (both));
+    EXPECT_TRUE (memcmp (got_data, both, sizeof (both)) == 0);
+
+    /* Appending 64 KiB onto 5 bytes exceeds 64 KiB limit -> must reject & keep original 5 bytes intact */
+    EXPECT_EQ_U32 (
+      asi_nvvars_rt_store_set (store, n_tmp, nb, &kCustomGuid, kAttrNvBsRt | ASI_EFI_VAR_APPEND_WRITE, big, ASI_NVVARS_MAX_VAR_DATA_SIZE, true, work, ASI_NVVARS_MAX_STORE_SIZE, &changed),
+      ASI_NVVARS_ERR_TOO_LARGE
+      );
+    EXPECT_EQ_U32 (asi_nvvars_rt_store_get (store, n_tmp, nb, &kCustomGuid, &got_attr, &got_data, &got_size), ASI_NVVARS_OK);
+    EXPECT_EQ_U32 (got_size, sizeof (both));
+    EXPECT_TRUE (memcmp (got_data, both, sizeof (both)) == 0);
+  }
+
+  /* Arena compaction stress: 80 overwrites of 8 KiB = 640 KiB churn inside 256 KiB arena */
+  for (iter = 0u; iter < 80u; iter++) {
+    memset (big, (int)(iter & 0xFFu), 8192u);
+    EXPECT_EQ_U32 (
+      asi_nvvars_rt_store_set (store, n_tmp, nb, &kCustomGuid, kAttrNvBsRt, big, 8192u, true, work, ASI_NVVARS_MAX_STORE_SIZE, &changed),
+      ASI_NVVARS_OK
+      );
+    EXPECT_TRUE (changed);
+  }
+  EXPECT_EQ_U32 (asi_nvvars_rt_store_get (store, n_tmp, nb, &kCustomGuid, &got_attr, &got_data, &got_size), ASI_NVVARS_OK);
+  EXPECT_EQ_U32 (got_size, 8192u);
+  EXPECT_EQ_U32 (got_data[0], 79u);
+  EXPECT_EQ_U32 (got_data[8191], 79u);
+
+  /* Total 256 KiB store cap enforcement with atomic rollback (mailbox stays intact!) */
+  asi_nvvars_rt_store_init (store);
+  for (iter = 0u; iter < 4u; iter++) {
+    char  vname[16];
+    snprintf (vname, sizeof (vname), "CapVar%u", iter);
+    nb = ascii_to_u16 (vname, n_tmp, 32u);
+    EXPECT_EQ_U32 (
+      asi_nvvars_rt_store_set (store, n_tmp, nb, &kCustomGuid, kAttrNvBsRt, big, 60u * 1024u, true, work, ASI_NVVARS_MAX_STORE_SIZE, &changed),
+      ASI_NVVARS_OK
+      );
+    EXPECT_TRUE (changed);
+  }
+  EXPECT_EQ_U32 (
+    asi_nvvars_rt_store_commit_mailbox (store, mbox, ASI_NVVARS_MBOX_TOTAL_SIZE, work, ASI_NVVARS_MAX_STORE_SIZE, true, NULL),
+    ASI_NVVARS_OK
+    );
+  /* 5th 20 KiB variable pushes store to ~260 KiB > 256 KiB cap -> must fail cleanly */
+  nb = ascii_to_u16 ("CapOverflow", n_tmp, 32u);
+  EXPECT_EQ_U32 (
+    asi_nvvars_rt_store_set (store, n_tmp, nb, &kCustomGuid, kAttrNvBsRt, big, 20u * 1024u, true, work, ASI_NVVARS_MAX_STORE_SIZE, &changed),
+    ASI_NVVARS_ERR_TOO_LARGE
+    );
+  EXPECT_TRUE (!changed);
+  EXPECT_EQ_U32 (store->entry_count, 4u);
+  EXPECT_EQ_U32 (asi_nvvars_mbox_validate (mbox, ASI_NVVARS_MBOX_TOTAL_SIZE, &info), ASI_NVVARS_OK);
+  EXPECT_EQ_U32 (info.blob_hdr.record_count, 4u);
+
+  free (big);
+  free (work);
+  free (mbox);
+  free (store);
+}
+
+/* -------------------------------------------------------------------------- */
+/* Test 12: Delete-variable tombstones, re-creation & tombstone ring eviction */
+/* -------------------------------------------------------------------------- */
+static void
+test_runtime_delete_variable_tombstones (
+  void
+  )
+{
+  asi_nvvars_rt_store_t   *store;
+  uint8_t                 *mbox;
+  uint8_t                 *work;
+  uint16_t                na[32], nb_u16[32], nc[32];
+  uint32_t                len_a, len_b, len_c;
+  static const uint8_t    da[]  = { 0x01u };
+  static const uint8_t    db[]  = { 0x02u, 0x03u };
+  static const uint8_t    db2[] = { 0x99u, 0x88u, 0x77u };
+  static const uint8_t    dc[]  = { 0x04u, 0x05u, 0x06u };
+  bool                    changed;
+  uint64_t                del_seq;
+  asi_nvvars_mbox_info_t  info;
+  capture_ctx_t           cap;
+  uint32_t                replayed;
+  uint32_t                i;
+
+  store = (asi_nvvars_rt_store_t *)malloc (sizeof (*store));
+  mbox  = (uint8_t *)malloc (ASI_NVVARS_MBOX_TOTAL_SIZE);
+  work  = (uint8_t *)malloc (ASI_NVVARS_MAX_STORE_SIZE);
+  EXPECT_TRUE ((store != NULL) && (mbox != NULL) && (work != NULL));
+
+  asi_nvvars_rt_store_init (store);
+  EXPECT_EQ_U32 (asi_nvvars_mbox_init (mbox, ASI_NVVARS_MBOX_TOTAL_SIZE), ASI_NVVARS_OK);
+
+  len_a = ascii_to_u16 ("VarA", na, 32u);
+  len_b = ascii_to_u16 ("VarB", nb_u16, 32u);
+  len_c = ascii_to_u16 ("VarC", nc, 32u);
+
+  EXPECT_EQ_U32 (asi_nvvars_rt_store_set (store, na, len_a, &kCustomGuid, kAttrNvBsRt, da, sizeof (da), true, work, ASI_NVVARS_MAX_STORE_SIZE, NULL), ASI_NVVARS_OK);
+  EXPECT_EQ_U32 (asi_nvvars_rt_store_set (store, nb_u16, len_b, &kCustomGuid, kAttrNvBsRt, db, sizeof (db), true, work, ASI_NVVARS_MAX_STORE_SIZE, NULL), ASI_NVVARS_OK);
+  EXPECT_EQ_U32 (asi_nvvars_rt_store_set (store, nc, len_c, &kCustomGuid, kAttrNvBsRt, dc, sizeof (dc), true, work, ASI_NVVARS_MAX_STORE_SIZE, NULL), ASI_NVVARS_OK);
+  EXPECT_EQ_U32 (asi_nvvars_rt_store_commit_mailbox (store, mbox, ASI_NVVARS_MBOX_TOTAL_SIZE, work, ASI_NVVARS_MAX_STORE_SIZE, true, NULL), ASI_NVVARS_OK);
+
+  /* Canonical UEFI delete: Attributes=0, DataSize=0, Data=NULL */
+  changed = false;
+  EXPECT_EQ_U32 (
+    asi_nvvars_rt_store_set (store, nb_u16, len_b, &kCustomGuid, 0u, NULL, 0u, true, work, ASI_NVVARS_MAX_STORE_SIZE, &changed),
+    ASI_NVVARS_OK
+    );
+  EXPECT_TRUE (changed);
+  EXPECT_EQ_U32 (asi_nvvars_rt_store_get (store, nb_u16, len_b, &kCustomGuid, NULL, NULL, NULL), ASI_NVVARS_ERR_NOT_FOUND);
+  del_seq = 0u;
+  EXPECT_TRUE (asi_nvvars_rt_store_has_tombstone (store, nb_u16, len_b, &kCustomGuid, &del_seq));
+  EXPECT_EQ_U64 (del_seq, 2u);
+
+  /* Deleting again must return NOT_FOUND with changed == false */
+  changed = true;
+  EXPECT_EQ_U32 (
+    asi_nvvars_rt_store_set (store, nb_u16, len_b, &kCustomGuid, 0u, NULL, 0u, true, work, ASI_NVVARS_MAX_STORE_SIZE, &changed),
+    ASI_NVVARS_ERR_NOT_FOUND
+    );
+  EXPECT_TRUE (!changed);
+
+  /* Delete VarC with explicit NV|BS|RT + DataSize=0 */
+  EXPECT_EQ_U32 (
+    asi_nvvars_rt_store_set (store, nc, len_c, &kCustomGuid, kAttrNvBsRt, NULL, 0u, true, work, ASI_NVVARS_MAX_STORE_SIZE, &changed),
+    ASI_NVVARS_OK
+    );
+  EXPECT_TRUE (changed);
+  EXPECT_EQ_U32 (store->tombstone_count, 2u);
+
+  EXPECT_EQ_U32 (asi_nvvars_rt_store_commit_mailbox (store, mbox, ASI_NVVARS_MBOX_TOTAL_SIZE, work, ASI_NVVARS_MAX_STORE_SIZE, true, NULL), ASI_NVVARS_OK);
+  EXPECT_EQ_U32 (asi_nvvars_mbox_validate (mbox, ASI_NVVARS_MBOX_TOTAL_SIZE, &info), ASI_NVVARS_OK);
+  EXPECT_EQ_U32 (info.tombstone_count, 2u);
+  EXPECT_TRUE ((info.flags & ASI_NVVARS_MBOX_FLAG_HAS_TOMBSTONES) != 0u);
+  EXPECT_EQ_U32 (info.blob_hdr.record_count, 1u);
+
+  /* Re-creating VarB clears VarB's tombstone while preserving VarC's tombstone */
+  EXPECT_EQ_U32 (
+    asi_nvvars_rt_store_set (store, nb_u16, len_b, &kCustomGuid, kAttrNvBsRt, db2, sizeof (db2), true, work, ASI_NVVARS_MAX_STORE_SIZE, &changed),
+    ASI_NVVARS_OK
+    );
+  EXPECT_TRUE (changed);
+  EXPECT_TRUE (!asi_nvvars_rt_store_has_tombstone (store, nb_u16, len_b, &kCustomGuid, NULL));
+  EXPECT_TRUE (asi_nvvars_rt_store_has_tombstone (store, nc, len_c, &kCustomGuid, NULL));
+  EXPECT_EQ_U32 (store->tombstone_count, 1u);
+
+  EXPECT_EQ_U32 (asi_nvvars_rt_store_commit_mailbox (store, mbox, ASI_NVVARS_MBOX_TOTAL_SIZE, work, ASI_NVVARS_MAX_STORE_SIZE, true, NULL), ASI_NVVARS_OK);
+  EXPECT_EQ_U32 (asi_nvvars_mbox_validate (mbox, ASI_NVVARS_MBOX_TOTAL_SIZE, &info), ASI_NVVARS_OK);
+  EXPECT_EQ_U32 (info.blob_hdr.record_count, 2u);
+
+  memset (&cap, 0, sizeof (cap));
+  replayed = 0u;
+  EXPECT_EQ_U32 (
+    asi_nvvars_deserialize (mbox + ASI_NVVARS_MBOX_HEADER_SIZE, info.payload_len, capture_visitor, &cap, &replayed),
+    ASI_NVVARS_OK
+    );
+  EXPECT_EQ_U32 (replayed, 2u);
+  EXPECT_EQ_U32 (cap.items[0].data_size, sizeof (da));
+  EXPECT_EQ_U32 (cap.items[1].data_size, sizeof (db2));
+  EXPECT_TRUE (memcmp (cap.items[1].data, db2, sizeof (db2)) == 0);
+
+  /* Tombstone FIFO ring stress (> ASI_NVVARS_RT_MAX_TOMBSTONES create/delete cycles) */
+  for (i = 0u; i < ASI_NVVARS_RT_MAX_TOMBSTONES + 25u; i++) {
+    char      tmp[24];
+    uint16_t  u16[24];
+    uint32_t  nb_i;
+
+    snprintf (tmp, sizeof (tmp), "TombStress_%03u", i);
+    nb_i = ascii_to_u16 (tmp, u16, 24u);
+    EXPECT_EQ_U32 (asi_nvvars_rt_store_set (store, u16, nb_i, &kCustomGuid, kAttrNvBsRt, da, sizeof (da), true, work, ASI_NVVARS_MAX_STORE_SIZE, NULL), ASI_NVVARS_OK);
+    EXPECT_EQ_U32 (asi_nvvars_rt_store_set (store, u16, nb_i, &kCustomGuid, 0u, NULL, 0u, true, work, ASI_NVVARS_MAX_STORE_SIZE, NULL), ASI_NVVARS_OK);
+  }
+  EXPECT_TRUE (store->tombstone_count <= ASI_NVVARS_RT_MAX_TOMBSTONES);
+  EXPECT_EQ_U32 (store->tombstone_count, ASI_NVVARS_RT_MAX_TOMBSTONES);
+
+  free (work);
+  free (mbox);
+  free (store);
+}
+
+/* -------------------------------------------------------------------------- */
+/* Test 13: bcdedit /bootsequence (BootNext/BootOrder/Boot0001) cold-boot     */
+/*          round-trip persistence & single-shot BootNext consumption         */
+/* -------------------------------------------------------------------------- */
+static void
+test_bcdedit_bootsequence_cold_boot_roundtrip (
+  void
+  )
+{
+  asi_nvvars_rt_store_t   *boot1_store;
+  asi_nvvars_rt_store_t   *boot2_store;
+  uint8_t                 *mbox;
+  uint8_t                 *work;
+  uint8_t                 *boot1_esp_blob;
+  size_t                  boot1_esp_len;
+  uint32_t                boot1_esp_crc;
+
+  uint16_t                n_boot0000[32];
+  uint16_t                n_boot0001[32];
+  uint16_t                n_boot_order[32];
+  uint16_t                n_boot_next[32];
+  uint16_t                n_timeout[32];
+  uint32_t                nb_b0, nb_b1, nb_bo, nb_bn, nb_to;
+
+  static const uint8_t    d_boot0000[] = {
+    0x01u, 0x00u, 0x00u, 0x00u, 0x0Cu, 0x00u,
+    'W', 0, 'i', 0, 'n', 0, '1', 0, '1', 0, 0, 0
+  };
+  static const uint8_t    d_boot0001_v1[] = {
+    0x01u, 0x00u, 0x00u, 0x00u, 0x0Cu, 0x00u,
+    'T', 0, 'e', 0, 's', 0, 't', 0, '1', 0, 0, 0
+  };
+  static const uint8_t    d_boot0001_v2[] = {
+    0x01u, 0x00u, 0x00u, 0x00u, 0x0Eu, 0x00u,
+    'V', 0, 'H', 0, 'D', 0, 'X', 0, 'S', 0, 'b', 0, 0, 0
+  };
+  static const uint8_t    d_order_init[] = { 0x00u, 0x00u };
+  static const uint8_t    d_order_upd[]  = { 0x00u, 0x00u, 0x01u, 0x00u };
+  static const uint8_t    d_boot_next[]  = { 0x01u, 0x00u };
+  static const uint8_t    d_timeout[]    = { 0x03u, 0x00u };
+
+  asi_nvvars_record_t     init_recs[3];
+  asi_nvvars_mbox_info_t  info;
+  uint64_t                seq;
+  bool                    changed;
+  const uint8_t           *got_data;
+  uint32_t                got_size;
+  uint32_t                got_attr;
+
+  boot1_store    = (asi_nvvars_rt_store_t *)malloc (sizeof (*boot1_store));
+  boot2_store    = (asi_nvvars_rt_store_t *)malloc (sizeof (*boot2_store));
+  mbox           = (uint8_t *)malloc (ASI_NVVARS_MBOX_TOTAL_SIZE);
+  work           = (uint8_t *)malloc (ASI_NVVARS_MAX_STORE_SIZE);
+  boot1_esp_blob = (uint8_t *)malloc (ASI_NVVARS_MAX_STORE_SIZE);
+  EXPECT_TRUE ((boot1_store != NULL) && (boot2_store != NULL) && (mbox != NULL) &&
+               (work != NULL) && (boot1_esp_blob != NULL));
+
+  nb_b0 = ascii_to_u16 ("Boot0000", n_boot0000, 32u);
+  nb_b1 = ascii_to_u16 ("Boot0001", n_boot0001, 32u);
+  nb_bo = ascii_to_u16 ("BootOrder", n_boot_order, 32u);
+  nb_bn = ascii_to_u16 ("BootNext", n_boot_next, 32u);
+  nb_to = ascii_to_u16 ("Timeout", n_timeout, 32u);
+
+  /* --- Boot 1 (Boot Services): load baseline \EFI\ASIWIN\NvVars.bin --- */
+  init_recs[0] = (asi_nvvars_record_t){ kGlobalGuid, kAttrNvBsRt, n_boot0000, nb_b0, d_boot0000, sizeof (d_boot0000) };
+  init_recs[1] = (asi_nvvars_record_t){ kGlobalGuid, kAttrNvBsRt, n_boot_order, nb_bo, d_order_init, sizeof (d_order_init) };
+  init_recs[2] = (asi_nvvars_record_t){ kGlobalGuid, kAttrNvBsRt, n_timeout, nb_to, d_timeout, sizeof (d_timeout) };
+
+  boot1_esp_len = 0u;
+  boot1_esp_crc = 0u;
+  EXPECT_EQ_U32 (asi_nvvars_serialize (init_recs, 3u, boot1_esp_blob, ASI_NVVARS_MAX_STORE_SIZE, &boot1_esp_len, &boot1_esp_crc), ASI_NVVARS_OK);
+
+  asi_nvvars_rt_store_init (boot1_store);
+  EXPECT_EQ_U32 (asi_nvvars_mbox_init (mbox, ASI_NVVARS_MBOX_TOTAL_SIZE), ASI_NVVARS_OK);
+  EXPECT_EQ_U32 (asi_nvvars_rt_store_load_blob (boot1_store, boot1_esp_blob, boot1_esp_len), ASI_NVVARS_OK);
+  EXPECT_EQ_U32 (asi_nvvars_rt_store_commit_mailbox (boot1_store, mbox, ASI_NVVARS_MBOX_TOTAL_SIZE, work, ASI_NVVARS_MAX_STORE_SIZE, false, &seq), ASI_NVVARS_OK);
+  EXPECT_EQ_U64 (seq, 1u);
+  EXPECT_EQ_U32 (asi_nvvars_mbox_mark_flushed (mbox, ASI_NVVARS_MBOX_TOTAL_SIZE, seq), ASI_NVVARS_OK);
+
+  /* --- Boot 1 (Post-ExitBootServices Runtime in Windows 11):
+         Simulate `bcdedit /bootsequence {vhdx-test}` writing Boot0001, BootOrder, BootNext --- */
+  EXPECT_EQ_U32 (asi_nvvars_rt_store_set (boot1_store, n_boot0001, nb_b1, &kGlobalGuid, kAttrNvBsRt, d_boot0001_v1, sizeof (d_boot0001_v1), true, work, ASI_NVVARS_MAX_STORE_SIZE, &changed), ASI_NVVARS_OK);
+  EXPECT_TRUE (changed);
+  EXPECT_EQ_U32 (asi_nvvars_rt_store_commit_mailbox (boot1_store, mbox, ASI_NVVARS_MBOX_TOTAL_SIZE, work, ASI_NVVARS_MAX_STORE_SIZE, true, &seq), ASI_NVVARS_OK);
+  EXPECT_EQ_U64 (seq, 2u);
+
+  EXPECT_EQ_U32 (asi_nvvars_rt_store_set (boot1_store, n_boot0001, nb_b1, &kGlobalGuid, kAttrNvBsRt, d_boot0001_v2, sizeof (d_boot0001_v2), true, work, ASI_NVVARS_MAX_STORE_SIZE, &changed), ASI_NVVARS_OK);
+  EXPECT_TRUE (changed);
+  EXPECT_EQ_U32 (asi_nvvars_rt_store_commit_mailbox (boot1_store, mbox, ASI_NVVARS_MBOX_TOTAL_SIZE, work, ASI_NVVARS_MAX_STORE_SIZE, true, &seq), ASI_NVVARS_OK);
+  EXPECT_EQ_U64 (seq, 3u);
+
+  EXPECT_EQ_U32 (asi_nvvars_rt_store_set (boot1_store, n_boot_order, nb_bo, &kGlobalGuid, kAttrNvBsRt, d_order_upd, sizeof (d_order_upd), true, work, ASI_NVVARS_MAX_STORE_SIZE, &changed), ASI_NVVARS_OK);
+  EXPECT_TRUE (changed);
+  EXPECT_EQ_U32 (asi_nvvars_rt_store_commit_mailbox (boot1_store, mbox, ASI_NVVARS_MBOX_TOTAL_SIZE, work, ASI_NVVARS_MAX_STORE_SIZE, true, &seq), ASI_NVVARS_OK);
+  EXPECT_EQ_U64 (seq, 4u);
+
+  EXPECT_EQ_U32 (asi_nvvars_rt_store_set (boot1_store, n_boot_next, nb_bn, &kGlobalGuid, kAttrNvBsRt, d_boot_next, sizeof (d_boot_next), true, work, ASI_NVVARS_MAX_STORE_SIZE, &changed), ASI_NVVARS_OK);
+  EXPECT_TRUE (changed);
+  EXPECT_EQ_U32 (asi_nvvars_rt_store_commit_mailbox (boot1_store, mbox, ASI_NVVARS_MBOX_TOTAL_SIZE, work, ASI_NVVARS_MAX_STORE_SIZE, true, &seq), ASI_NVVARS_OK);
+  EXPECT_EQ_U64 (seq, 5u);
+
+  /* Verify EL2 ENOSYS fallback leaves mailbox DIRTY & valid in RAM before flush */
+  EXPECT_TRUE (asi_nvvars_mbox_is_dirty (mbox, ASI_NVVARS_MBOX_TOTAL_SIZE, NULL));
+  EXPECT_EQ_U32 (asi_nvvars_mbox_validate (mbox, ASI_NVVARS_MBOX_TOTAL_SIZE, &info), ASI_NVVARS_OK);
+  EXPECT_EQ_U64 (info.commit_count, 4u);
+
+  /* Simulate EL2 HVC OP_FLUSH persisting mailbox across cold boot */
+  EXPECT_EQ_U32 (asi_nvvars_mbox_mark_flushed (mbox, ASI_NVVARS_MBOX_TOTAL_SIZE, seq), ASI_NVVARS_OK);
+
+  /* --- Boot 2 (Cold Boot): fresh UEFI instance restores from EL2 mailbox --- */
+  EXPECT_EQ_U32 (asi_nvvars_mbox_validate (mbox, ASI_NVVARS_MBOX_TOTAL_SIZE, &info), ASI_NVVARS_OK);
+  EXPECT_EQ_U64 (info.sequence, 5u);
+  EXPECT_EQ_U64 (info.last_flush_seq, 5u);
+  EXPECT_TRUE ((info.flags & ASI_NVVARS_MBOX_FLAG_RUNTIME_WRITE) != 0u);
+  EXPECT_TRUE ((info.flags & ASI_NVVARS_MBOX_FLAG_EL2_SYNCED) != 0u);
+  EXPECT_EQ_U32 (info.blob_hdr.record_count, 5u);
+
+  asi_nvvars_rt_store_init (boot2_store);
+  EXPECT_EQ_U32 (
+    asi_nvvars_rt_store_load_blob (boot2_store, mbox + ASI_NVVARS_MBOX_HEADER_SIZE, info.payload_len),
+    ASI_NVVARS_OK
+    );
+
+  /* Verify BootNext, BootOrder, Boot0000, Boot0001 (v2), and Timeout survived intact */
+  EXPECT_EQ_U32 (asi_nvvars_rt_store_get (boot2_store, n_boot_next, nb_bn, &kGlobalGuid, &got_attr, &got_data, &got_size), ASI_NVVARS_OK);
+  EXPECT_EQ_U32 (got_size, 2u);
+  EXPECT_TRUE (memcmp (got_data, d_boot_next, 2u) == 0);
+
+  EXPECT_EQ_U32 (asi_nvvars_rt_store_get (boot2_store, n_boot_order, nb_bo, &kGlobalGuid, &got_attr, &got_data, &got_size), ASI_NVVARS_OK);
+  EXPECT_EQ_U32 (got_size, 4u);
+  EXPECT_TRUE (memcmp (got_data, d_order_upd, 4u) == 0);
+
+  EXPECT_EQ_U32 (asi_nvvars_rt_store_get (boot2_store, n_boot0001, nb_b1, &kGlobalGuid, &got_attr, &got_data, &got_size), ASI_NVVARS_OK);
+  EXPECT_EQ_U32 (got_size, sizeof (d_boot0001_v2));
+  EXPECT_TRUE (memcmp (got_data, d_boot0001_v2, sizeof (d_boot0001_v2)) == 0);
+
+  EXPECT_EQ_U32 (asi_nvvars_rt_store_get (boot2_store, n_boot0000, nb_b0, &kGlobalGuid, &got_attr, &got_data, &got_size), ASI_NVVARS_OK);
+  EXPECT_EQ_U32 (got_size, sizeof (d_boot0000));
+  EXPECT_TRUE (memcmp (got_data, d_boot0000, sizeof (d_boot0000)) == 0);
+
+  /* --- Boot 2 BDS consumes BootNext once (UEFI 3.1.2) so Boot 3 returns to Golden --- */
+  boot2_store->sequence = info.sequence;
+  EXPECT_EQ_U32 (
+    asi_nvvars_rt_store_set (boot2_store, n_boot_next, nb_bn, &kGlobalGuid, 0u, NULL, 0u, false, work, ASI_NVVARS_MAX_STORE_SIZE, &changed),
+    ASI_NVVARS_OK
+    );
+  EXPECT_TRUE (changed);
+  EXPECT_TRUE (asi_nvvars_rt_store_has_tombstone (boot2_store, n_boot_next, nb_bn, &kGlobalGuid, NULL));
+  EXPECT_EQ_U32 (asi_nvvars_rt_store_commit_mailbox (boot2_store, mbox, ASI_NVVARS_MBOX_TOTAL_SIZE, work, ASI_NVVARS_MAX_STORE_SIZE, false, &seq), ASI_NVVARS_OK);
+  EXPECT_EQ_U64 (seq, 6u);
+  EXPECT_EQ_U32 (asi_nvvars_mbox_validate (mbox, ASI_NVVARS_MBOX_TOTAL_SIZE, &info), ASI_NVVARS_OK);
+  EXPECT_EQ_U32 (info.blob_hdr.record_count, 4u);
+  EXPECT_EQ_U32 (asi_nvvars_rt_store_get (boot2_store, n_boot_next, nb_bn, &kGlobalGuid, NULL, NULL, NULL), ASI_NVVARS_ERR_NOT_FOUND);
+
+  free (boot1_esp_blob);
+  free (work);
+  free (mbox);
+  free (boot2_store);
+  free (boot1_store);
+}
+
 int
 main (
   void
@@ -700,6 +1350,11 @@ main (
   RUN_TEST (test_truncated_and_trailing_rejection);
   RUN_TEST (test_unchanged_skip_and_canonical_order);
   RUN_TEST (test_store_cap_enforcement);
+  RUN_TEST (test_runtime_set_variable_and_mailbox_sequence);
+  RUN_TEST (test_runtime_mailbox_crc_and_corruption);
+  RUN_TEST (test_runtime_attr_bounds_and_overflow_rejection);
+  RUN_TEST (test_runtime_delete_variable_tombstones);
+  RUN_TEST (test_bcdedit_bootsequence_cold_boot_roundtrip);
 
   printf("\n=== AsiWinNvVarsFormat host unit tests: %d run, %d failed ===\n",
          g_tests_run, g_tests_failed);

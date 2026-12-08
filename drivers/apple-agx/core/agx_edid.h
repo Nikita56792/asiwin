@@ -76,6 +76,21 @@ bool agx_edid_build_retina(uint32_t width,
                            uint32_t refresh_hz,
                            uint8_t out_edid[AGX_EDID_BLOCK_SIZE]);
 
+/*
+ * Generate a checksum-verified 128-byte EDID v1.4 base block for an external
+ * DisplayPort or HDMI monitor attached to DCPext (ext_index 0..2).
+ * Fails closed (returns false) on out-of-range dimensions or refresh rate.
+ * Advertises 10-bit color depth when hdr_10bit is true and VRR range in 0xFD.
+ */
+bool agx_edid_build_external(uint32_t ext_index,
+                             uint32_t width,
+                             uint32_t height,
+                             uint32_t refresh_hz,
+                             uint32_t min_vrr_hz,
+                             bool is_hdmi,
+                             bool hdr_10bit,
+                             uint8_t out_edid[AGX_EDID_BLOCK_SIZE]);
+
 /* Verify EDID v1 header magic (00 FF FF FF FF FF FF 00) */
 bool agx_edid_header_valid(const uint8_t edid[AGX_EDID_BLOCK_SIZE]);
 
@@ -85,6 +100,14 @@ bool agx_edid_checksum_valid(const uint8_t edid[AGX_EDID_BLOCK_SIZE]);
 /* Full validation & decode of a 128-byte EDID v1.4 block */
 bool agx_edid_validate(const uint8_t edid[AGX_EDID_BLOCK_SIZE],
                        agx_edid_parsed_t *out_parsed);
+
+/* Extract Display Range Limits (tag 0xFD) vertical refresh min/max Hz */
+bool agx_edid_extract_vrr_range(const uint8_t edid[AGX_EDID_BLOCK_SIZE],
+                                uint32_t *out_min_hz,
+                                uint32_t *out_max_hz);
+
+/* Decode digital color bit depth from EDID 1.4 byte 20 (returns 6/8/10/12/14/16 or 0) */
+uint8_t agx_edid_get_color_depth_bits(const uint8_t edid[AGX_EDID_BLOCK_SIZE]);
 
 #ifdef __cplusplus
 }

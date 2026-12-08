@@ -1,5 +1,5 @@
 ;
-; AppleAne.inf - Multi-SoC Apple Neural Engine (NPU) KMDF 1.33 Driver (1.0.0.2)
+; AppleAne.inf - Multi-SoC Apple Neural Engine (NPU) KMDF 1.33 Driver (1.0.0.3)
 ;
 ; Owns the Apple Neural Engine (ANE0 / H13 / H14 / H16) & DART-ANE IOMMU on
 ; Windows 11 ARM64 under the official Windows NPU ComputeAccelerator setup class.
@@ -30,7 +30,7 @@ Signature="$WINDOWS NT$"
 Class=ComputeAccelerator
 ClassGuid={f01a9d53-3ff6-48d2-9f97-c8a7004be10c}
 Provider=%ProviderName%
-DriverVer=12/07/2026,1.0.0.2
+DriverVer=12/08/2026,1.0.0.3
 CatalogFile=AppleAne.cat
 PnpLockdown=1
 
@@ -41,7 +41,7 @@ DefaultDestDir = 13
 %ProviderName%=AppleAneModels,NTarm64.10.0...22000
 
 [AppleAneModels.NTarm64.10.0...22000]
-%AppleAneLegacy.DeviceDesc%=AppleAne_Install,ACPI\APPL8900
+%AppleAneLegacy.DeviceDesc%=AppleAne_Stub_Install,ACPI\APPL8900
 %AppleAneGeneric.DeviceDesc%=AppleAne_Install,ACPI\APPL000F
 %AppleAneT8103.DeviceDesc%=AppleAne_Install,ACPI\APN08103
 %AppleAneT8112.DeviceDesc%=AppleAne_Install,ACPI\APN08112
@@ -54,18 +54,35 @@ DefaultDestDir = 13
 [AppleAne_Install.NT]
 CopyFiles=AppleAne_CopyFiles
 
+[AppleAne_Stub_Install.NT]
+CopyFiles=AppleAne_CopyFiles
+
 [AppleAne_CopyFiles]
 AppleAne.sys
+AppleAneEp.dll
 
 [AppleAne_Install.NT.HW]
 AddReg=AppleAne_Hw_AddReg
 
+[AppleAne_Stub_Install.NT.HW]
+AddReg=AppleAne_Stub_Hw_AddReg
+
 [AppleAne_Hw_AddReg]
-; Opt-in Wave 32 EL2 hardware bring-up gates (default 0 = SError-safe STUB/HW_GATED)
+; EL2 bring-up policy:
+;   El2AneGateEnabled: 0 = Force HW_GATED, 1 = Force Enabled, 2 = Auto when ACPI ANE0 / EL2 reports HW_READY
+;   AllowPmgrPowerOn:  1 = Allow PMGR power sequencing if PMGR1 BAR is mapped
+HKR,,El2AneGateEnabled,0x00010001,2
+HKR,,AllowPmgrPowerOn,0x00010001,1
+
+[AppleAne_Stub_Hw_AddReg]
+; Legacy ACPI\APPL8900 stub: strictly fail-closed 0-MMIO STUB_ACPI fallback
 HKR,,El2AneGateEnabled,0x00010001,0
 HKR,,AllowPmgrPowerOn,0x00010001,0
 
 [AppleAne_Install.NT.Services]
+AddService=AppleAne,0x00000002,AppleAne_Service
+
+[AppleAne_Stub_Install.NT.Services]
 AddService=AppleAne,0x00000002,AppleAne_Service
 
 [AppleAne_Service]
@@ -78,10 +95,16 @@ ServiceBinary=%13%\AppleAne.sys
 [AppleAne_Install.NT.Wdf]
 KmdfService=AppleAne,AppleAne_Wdf
 
+[AppleAne_Stub_Install.NT.Wdf]
+KmdfService=AppleAne,AppleAne_Wdf
+
 [AppleAne_Wdf]
 KmdfLibraryVersion=1.33
 
 [AppleAne_Install.NT.Interfaces]
+AddInterface=%GUID_DEVINTERFACE_APPLE_ANE%,,AppleAne_Interface
+
+[AppleAne_Stub_Install.NT.Interfaces]
 AddInterface=%GUID_DEVINTERFACE_APPLE_ANE%,,AppleAne_Interface
 
 [AppleAne_Interface]
@@ -89,9 +112,13 @@ AddReg=AppleAne_Interface_AddReg
 
 [AppleAne_Interface_AddReg]
 HKR,,FriendlyName,,%AppleAne.FriendlyName%
+HKR,,ComputeOnly,0x00010001,1
+HKR,,EpDllName,,AppleAneEp.dll
+HKR,,EpDllPath,,%13%\AppleAneEp.dll
 
 [SourceDisksFiles]
 AppleAne.sys=1
+AppleAneEp.dll=1
 
 [SourceDisksNames]
 1=%DiskName%,,,

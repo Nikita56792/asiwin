@@ -402,7 +402,14 @@ static void test_soc_profiles(void)
     CHECK(m2->isp_irqs[0] == 269u && m2->isp_irqs[3] == 272u && m2->dart_irq == 274u);
     CHECK(m2->max_width == 1920u && m2->max_height == 1080u && !m2->has_center_stage);
 
-    /* Real M4 Max (T6041) IODT hardware addresses */
+    /* Real M4 Max (T6041) IODT & M4 (T8132 Mac16,13) live silicon hardware addresses */
+    CHECK(m4->isp_base == 0x48C000000ULL);
+    CHECK(m4->isp_size == 0x3FF0000u);
+    CHECK(m4->aux_pmgr_base == 0x380700000ULL && m4->aux_pmgr_size == 0x18000u);
+    CHECK(m4->dart_base == 0x48E8C0000ULL && m4->dart_size == 0xC000u);
+    CHECK(m4->max_width == 4032u && m4->max_height == 3024u);
+    CHECK(m4->sensor_mp == 12u && m4->has_center_stage);
+
     CHECK(m4m->isp_base == 0x580000000ULL);
     CHECK(m4m->isp_size == 0x3FF0000u);
     CHECK(m4m->dart_base == 0x5828C0000ULL);
@@ -410,14 +417,20 @@ static void test_soc_profiles(void)
     CHECK(m4m->dart_type == APPLE_ISP_DART_T8110);
     CHECK(m4m->isp_irqs[0] == 646u && m4m->isp_irqs[3] == 649u && m4m->dart_irq == 664u);
     CHECK(m4m->dram_base == 0x10000000000ULL); /* 1 TB */
+    CHECK(m4m->max_width == 4032u && m4m->max_height == 3024u);
     CHECK(m4m->sensor_mp == 12u && m4m->has_center_stage);
 
-    /* M1 720p vs M2/M4 1080p mode gating */
+    /* M1 720p vs M2 1080p vs M4 12MP/1440p mode gating */
     CHECK(apple_isp_profile_supports_mode(m1, 1280u, 720u, 30u));
     CHECK(!apple_isp_profile_supports_mode(m1, 1920u, 1080u, 30u));
     CHECK(apple_isp_profile_supports_mode(m2, 1280u, 720u, 30u));
     CHECK(apple_isp_profile_supports_mode(m2, 1920u, 1080u, 30u));
+    CHECK(!apple_isp_profile_supports_mode(m2, 2560u, 1440u, 30u));
+    CHECK(!apple_isp_profile_supports_mode(m2, 4032u, 3024u, 30u));
     CHECK(apple_isp_profile_supports_mode(m4m, 1920u, 1080u, 30u));
+    CHECK(apple_isp_profile_supports_mode(m4m, 2560u, 1440u, 30u));
+    CHECK(apple_isp_profile_supports_mode(m4m, 4032u, 3024u, 30u));
+    CHECK(apple_isp_profile_supports_mode(m4, 4032u, 3024u, 30u));
     CHECK(!apple_isp_profile_supports_mode(m4m, 1920u, 1080u, 60u));
     CHECK(!apple_isp_profile_supports_mode(m4m, 640u, 480u, 30u));
 
@@ -431,6 +444,7 @@ static void test_soc_profiles(void)
     CHECK(apple_isp_find_profile_by_hid("ACPI\\APC06041") == m4m);
     CHECK(apple_isp_find_profile_by_hid("ACPI\\APPL000B") == m2);
     CHECK(apple_isp_find_profile_by_base(0x580000000ULL, 0x5828C0000ULL, 0xC000u) == m4m);
+    CHECK(apple_isp_find_profile_by_base(0x48C000000ULL, 0x48E8C0000ULL, 0xC000u) == m4);
     CHECK(apple_isp_find_profile_by_base(0x22A000000ULL, 0x22C4A8000ULL, 0x4000u) == m2);
 
     printf("[PASS] test_soc_profiles (7 SoCs: T8103/T8112/T6020/T6021/T8132/T6040/T6041)\n");
@@ -1321,7 +1335,18 @@ static void test_video_mode_negotiation(void)
           modes[2].requires_sw_convert && modes[2].stride_bytes == 2560u &&
           modes[2].frame_bytes == 1280u * 720u * 2u);
 
-    CHECK(apple_isp_enum_video_modes(m4m, modes, APPLE_ISP_MAX_VIDEO_MODES) == 3u);
+    count = apple_isp_enum_video_modes(m4m, modes, APPLE_ISP_MAX_VIDEO_MODES);
+    CHECK(count == 5u);
+    CHECK(modes[3].width == 2560u && modes[3].height == 1440u && modes[3].fps == 30u &&
+          modes[3].format == APPLE_ISP_FMT_NV12 &&
+          modes[3].frame_bytes == 2560u * 1440u * 3u / 2u);
+    CHECK(modes[4].width == 4032u && modes[4].height == 3024u && modes[4].fps == 30u &&
+          modes[4].format == APPLE_ISP_FMT_NV12 &&
+          modes[4].frame_bytes == 4032u * 3024u * 3u / 2u);
+    CHECK(apple_isp_negotiate_video_mode(m4m, 4032u, 3024u, 30u, APPLE_ISP_FMT_NV12, &sel) == APPLE_ISP_OK);
+    CHECK(sel.frame_bytes == 4032u * 3024u * 3u / 2u);
+    CHECK(apple_isp_negotiate_video_mode(m4m, 2560u, 1440u, 30u, APPLE_ISP_FMT_NV12, &sel) == APPLE_ISP_OK);
+    CHECK(sel.frame_bytes == 2560u * 1440u * 3u / 2u);
 
     /* M1 (720p max sensor) exposes 2 modes (720p NV12 + 720p YUY2) and rejects 1080p */
     count = apple_isp_enum_video_modes(m1, modes, APPLE_ISP_MAX_VIDEO_MODES);
@@ -2028,6 +2053,23 @@ typedef struct cisp_mock_hw {
     uint32_t unpowered_asc_reads;
     uint64_t last_submitted_frame_iovas[8];
     uint32_t last_submitted_frame_count;
+    bool     is_m4;
+    uint64_t seen_clock_scratch;
+    uint64_t seen_bw_scratch;
+    uint32_t seen_crop_x;
+    uint32_t seen_crop_y;
+    uint32_t seen_crop_w;
+    uint32_t seen_crop_h;
+    uint32_t crop_cmds_seen;
+    uint32_t prop_writes_seen;
+    uint32_t last_prop_id;
+    int32_t  last_prop_val;
+    uint32_t sync_for_device_hits;
+    uint32_t sync_for_cpu_hits;
+    void    *last_sync_dev_ptr;
+    size_t   last_sync_dev_sz;
+    void    *last_sync_cpu_ptr;
+    size_t   last_sync_cpu_sz;
 } cisp_mock_hw_t;
 
 static bool cisp_mock_alloc_dma(void *vctx, size_t size, void **virt_out, uint64_t *pa_out)
@@ -2077,6 +2119,26 @@ static void cisp_mock_free_dma(void *vctx, void *virt, uint64_t pa, size_t size)
 static void cisp_mock_barrier(void *vctx)
 {
     (void)vctx;
+}
+
+static void cisp_mock_sync_for_device(void *vctx, void *virt, size_t size)
+{
+    cisp_mock_hw_t *m = (cisp_mock_hw_t *)vctx;
+    if (m != NULL && virt != NULL && size > 0u) {
+        m->sync_for_device_hits++;
+        m->last_sync_dev_ptr = virt;
+        m->last_sync_dev_sz  = size;
+    }
+}
+
+static void cisp_mock_sync_for_cpu(void *vctx, void *virt, size_t size)
+{
+    cisp_mock_hw_t *m = (cisp_mock_hw_t *)vctx;
+    if (m != NULL && virt != NULL && size > 0u) {
+        m->sync_for_cpu_hits++;
+        m->last_sync_cpu_ptr = virt;
+        m->last_sync_cpu_sz  = size;
+    }
 }
 
 static uint64_t cisp_mock_time_us(void *vctx)
@@ -2166,6 +2228,11 @@ static void cisp_mock_handle_doorbell(cisp_mock_hw_t *m, uint32_t doorbell)
                 cisp_cmd_set_dsid_base_t a;
                 memcpy(&a, cmd_buf, sizeof(a));
                 m->seen_dsid_base = a.dsid_clr_base;
+            } else if (op == CISP_OP_PMP_CTRL_SET) {
+                cisp_cmd_pmp_ctrl_set_t a;
+                memcpy(&a, cmd_buf, sizeof(a));
+                m->seen_clock_scratch = a.clock_scratch;
+                m->seen_bw_scratch    = a.bandwidth_scratch;
             } else if (op == CISP_OP_START && !m->sm_sent_log_and_misc) {
                 /* Simulate real T8112 FW issuing SHAREDMALLOC("LOG" & "MISC" 0xC000) during START */
                 apple_isp_cisp_chan_t *sm = &cisp->chans[cisp->idx_sm];
@@ -2190,11 +2257,26 @@ static void cisp_mock_handle_doorbell(cisp_mock_hw_t *m, uint32_t doorbell)
                 cisp_cmd_ch_set_file_load64_t a;
                 memcpy(&a, cmd_buf, sizeof(a));
                 m->seen_setfile_sz = a.size;
-            } else if (op == CISP_OP_CH_OUTPUT_CONFIG_SET) {
+            } else if (op == CISP_OP_CH_OUTPUT_CONFIG_SET ||
+                       op == CISP_OP_CH_OUTPUT_CONFIG_SCL1_SET) {
                 cisp_cmd_ch_output_config_set_t a;
                 memcpy(&a, cmd_buf, sizeof(a));
                 m->seen_out_w = a.width;
                 m->seen_out_h = a.height;
+            } else if (op == CISP_OP_CH_CROP_SET || op == CISP_OP_CH_CROP_SCL1_SET) {
+                cisp_cmd_ch_crop_set_t a;
+                memcpy(&a, cmd_buf, sizeof(a));
+                m->seen_crop_x = a.x1;
+                m->seen_crop_y = a.y1;
+                m->seen_crop_w = a.x2;
+                m->seen_crop_h = a.y2;
+                m->crop_cmds_seen++;
+            } else if (op == CISP_OP_CH_PROPERTY_WRITE) {
+                cisp_cmd_ch_property_t a;
+                memcpy(&a, cmd_buf, sizeof(a));
+                m->prop_writes_seen++;
+                m->last_prop_id  = a.prop_id;
+                m->last_prop_val = a.value;
             } else if (op == CISP_OP_CH_START) {
                 m->ch_started++;
                 /* Emit a TERMINAL log message using allocated log_surf */
@@ -2237,7 +2319,8 @@ static void cisp_mock_handle_doorbell(cisp_mock_hw_t *m, uint32_t doorbell)
             for (uint64_t i = 0ULL; i < hdr.num_buffers; ++i) {
                 apple_isp_cisp_buflist_entry_t ent;
                 memcpy(&ent, bl_raw + sizeof(hdr) + ((size_t)i * sizeof(ent)), sizeof(ent));
-                if (ent.pool_type == CISP_POOL_RENDERED &&
+                if ((ent.pool_type == CISP_POOL_RENDERED ||
+                     ent.pool_type == CISP_POOL_RENDERED_SCL1) &&
                     m->last_submitted_frame_count < 8u) {
                     m->last_submitted_frame_iovas[m->last_submitted_frame_count++] = ent.iovas[0];
                 }
@@ -2257,6 +2340,14 @@ static uint32_t cisp_mock_r32(void *vctx, uint32_t bank, uint32_t off)
     }
     if (bank == APPLE_ISP_BANK_ISP) {
         if (off == ISP_CISP_COPROC_ASC_VERSION) {
+            if (m->is_m4) {
+                uint32_t m4_ps = (m->pmgr_sub[0] & ISP_CISP_PMGR_PS_ACTUAL_MASK) >> ISP_CISP_PMGR_PS_ACTUAL_SHIFT;
+                if (m4_ps != ISP_CISP_PMGR_PS_ACTIVE) {
+                    m->unpowered_asc_reads++;
+                    return 0xFFFFFFFFu;
+                }
+                return m->asc_version;
+            }
             /* Enforce live T8112 silicon rule: reading 0x22B800000 while ps_rmx1,
              * ps_isp_sys, or ps_isp_fe (0x4018 == pmgr_sub[3]) is power-gated causes
              * a hardware Synchronous External Abort (ESR_EL2=0x92000010)! */
@@ -2366,7 +2457,8 @@ static void cisp_mock_w32(void *vctx, uint32_t bank, uint32_t off, uint32_t val)
                 uint8_t *args_p = (uint8_t *)cisp_mock_iova_to_host(m, args_iova);
                 CHECK(args_p != NULL);
                 memcpy(&m->captured_bootargs, args_p, sizeof(m->captured_bootargs));
-                m->bootargs_ok = (m->captured_bootargs.platform_id == 14u &&
+                m->bootargs_ok = ((m->captured_bootargs.platform_id == 14u ||
+                                   m->captured_bootargs.platform_id == ISP_CISP_PLATFORM_ID_T6041) &&
                                   m->captured_bootargs.ipc_size == ISP_CISP_IPC_SURF_SIZE);
 
                 /* Populate 7 isp_chan_desc entries at ipc_surf + 0x4000, rings at +0x5000.. */
@@ -2836,20 +2928,29 @@ static void test_m4_cisp_hw_pmgr_guard_and_multi_dart_bars(void)
     const apple_isp_cisp_hw_t *hw_m4m  = apple_isp_cisp_get_hw(APPLE_ISP_SOC_T6041);
 
     CHECK(hw_m4 != hw_m2 && hw_m4p != hw_m2 && hw_m4m != hw_m2);
-    CHECK(hw_m4->soc_id == APPLE_ISP_SOC_T8132 && hw_m4->isp_base == 0x480000000ULL);
+    CHECK(hw_m4->soc_id == APPLE_ISP_SOC_T8132 && hw_m4->isp_base == 0x48C000000ULL);
     CHECK(hw_m4->aux_pmgr_base == 0x380700000ULL && hw_m4->pmu_base == 0x380704000ULL);
-    CHECK(hw_m4->dart0_base == 0x4828C0000ULL && hw_m4->clock_scratch == 0ULL && hw_m4->dsid_count == 0u);
+    CHECK(hw_m4->dart0_base == 0x48E8C0000ULL && hw_m4->dart1_base == 0x48E8E0000ULL &&
+          hw_m4->dart2_base == 0x48E900000ULL);
+    CHECK(hw_m4->dsid_count == 1u && hw_m4->dsid_clr_base0 == 0x48E914000ULL &&
+          hw_m4->dsid_clr_range0 == 0x1000u);
+    CHECK(hw_m4->clock_scratch == 0x380720000ULL && hw_m4->bandwidth_scratch == 0x380720008ULL);
 
     CHECK(hw_m4p->soc_id == APPLE_ISP_SOC_T6040 && hw_m4p->isp_base == 0x580000000ULL);
     CHECK(hw_m4p->aux_pmgr_base == 0x502280000ULL && hw_m4p->pmu_base == 0x502284000ULL);
     CHECK(hw_m4p->dart0_base == 0x5828C0000ULL && hw_m4p->dart1_base == 0x5828E0000ULL &&
           hw_m4p->dart2_base == 0x582900000ULL);
-    CHECK(hw_m4p->clock_scratch == 0ULL && hw_m4p->dsid_count == 0u);
+    CHECK(hw_m4p->dsid_count == 1u && hw_m4p->dsid_clr_base0 == 0x582914000ULL &&
+          hw_m4p->dsid_clr_range0 == 0x1000u);
+    CHECK(hw_m4p->clock_scratch == 0x5022A0000ULL && hw_m4p->bandwidth_scratch == 0x5022A0008ULL);
 
     CHECK(hw_m4m->soc_id == APPLE_ISP_SOC_T6041 && hw_m4m->isp_base == 0x580000000ULL);
     CHECK(hw_m4m->aux_pmgr_base == 0x502280000ULL && hw_m4m->pmu_base == 0x502284000ULL);
     CHECK(hw_m4m->dart0_base == 0x5828C0000ULL && hw_m4m->dart1_base == 0x5828E0000ULL &&
           hw_m4m->dart2_base == 0x582900000ULL);
+    CHECK(hw_m4m->dsid_count == 1u && hw_m4m->dsid_clr_base0 == 0x582914000ULL &&
+          hw_m4m->dsid_clr_range0 == 0x1000u);
+    CHECK(hw_m4m->clock_scratch == 0x5022A0000ULL && hw_m4m->bandwidth_scratch == 0x5022A0008ULL);
     CHECK(hw_m4m->default_platform_id == ISP_CISP_PLATFORM_ID_T6041);
 
     /* 2. PMGR offset lookup for M4 SoCs */
@@ -2948,12 +3049,12 @@ static void test_m4_cisp_hw_pmgr_guard_and_multi_dart_bars(void)
     }
     {
         apple_isp_mmio_desc_t t8132_bars[6] = {
-            { 0x480000000ULL, 0x03FF0000ULL }, /* isp0 */
-            { 0x380700000ULL, 0x0000402CULL }, /* aux_pmgr */
-            { 0x482920000ULL, 0x00004000ULL }, /* M4 MBOX */
-            { 0x4828C0000ULL, 0x0000C000ULL }, /* dart-isp0[0] */
-            { 0x4828E0000ULL, 0x0000C000ULL }, /* dart-isp0[1] */
-            { 0x482900000ULL, 0x0000C000ULL }  /* dart-isp0[2] */
+            { 0x48C000000ULL, 0x03FF0000ULL }, /* isp (Mac16,13 live) */
+            { 0x380700000ULL, 0x00018000ULL }, /* aux_pmgr */
+            { 0x48E920000ULL, 0x00004000ULL }, /* M4 MBOX */
+            { 0x48E8C0000ULL, 0x0000C000ULL }, /* dart-isp[0] */
+            { 0x48E8E0000ULL, 0x0000C000ULL }, /* dart-isp[1] */
+            { 0x48E900000ULL, 0x0000C000ULL }  /* dart-isp[2] */
         };
         apple_isp_bar_map_result_t res;
         apple_isp_cisp_classify_bars(t8132_bars, 6u, &res);
@@ -2965,11 +3066,265 @@ static void test_m4_cisp_hw_pmgr_guard_and_multi_dart_bars(void)
         CHECK(res.bank_bar_idx[APPLE_ISP_BANK_DART2] == 5);
         CHECK(res.has_pmgr && res.has_mbox);
         CHECK(res.dart_mask == APPLE_ISP_MDART_MASK_ALL_T8112);
-        CHECK(res.isp_base == 0x480000000ULL && res.dart0_base == 0x4828C0000ULL);
+        CHECK(res.isp_base == 0x48C000000ULL && res.dart0_base == 0x48E8C0000ULL);
     }
 
     printf("[PASS] test_m4_cisp_hw_pmgr_guard_and_multi_dart_bars "
            "(T8132/T6040/T6041 CISP HW, fail-closed PMGR PS_ACTUAL==0xF, multi-DART BARs)\n");
+}
+
+/* ==========================================================================
+ * Test 16: CISP Controls (CameraControl + VideoProcAmp), PTZ Crop & Cache Coherency
+ * ========================================================================== */
+
+static void test_cisp_controls_ptz_center_stage_and_cache_coherency(void)
+{
+    cisp_mock_hw_t m;
+    apple_isp_mmio_ops_t mmio;
+    apple_isp_cisp_dma_ops_t dma;
+    apple_isp_cisp_t cisp;
+    apple_isp_el2_cam_info_t info = cisp_make_live_m2_el2_info();
+    apple_isp_cisp_controls_t ctrl;
+    apple_isp_cisp_controls_t got;
+    apple_isp_cisp_preset_t preset;
+
+    /* 1. Exposure EV -> us conversion & control bounds validation on M2 vs M4 */
+    CHECK(apple_isp_cisp_exposure_ev_to_us(-6) == 15625);
+    CHECK(apple_isp_cisp_exposure_ev_to_us(-1) == 33333);
+    CHECK(apple_isp_cisp_exposure_ev_to_us(-13) == 122);
+    CHECK(apple_isp_cisp_exposure_ev_to_us(-99) == 122);
+
+    memset(&m, 0, sizeof(m));
+    m.is_m4         = true;
+    m.asc_version   = 0x00101001u;
+    m.coproc_status = ISP_CISP_COPROC_IN_WFI;
+    m.next_pa       = 0x010020000000ULL;
+    m.cisp_ref      = &cisp;
+    info.platform_id = ISP_CISP_PLATFORM_ID_T6041;
+
+    memset(&mmio, 0, sizeof(mmio));
+    mmio.ctx     = &m;
+    mmio.read32  = cisp_mock_r32;
+    mmio.write32 = cisp_mock_w32;
+    mmio.udelay  = cisp_mock_udelay;
+
+    memset(&dma, 0, sizeof(dma));
+    dma.ctx             = &m;
+    dma.alloc_dma       = cisp_mock_alloc_dma;
+    dma.free_dma        = cisp_mock_free_dma;
+    dma.wmb             = cisp_mock_barrier;
+    dma.rmb             = cisp_mock_barrier;
+    dma.time_us         = cisp_mock_time_us;
+    dma.on_frame        = cisp_mock_on_frame;
+    dma.sync_for_device = cisp_mock_sync_for_device;
+    dma.sync_for_cpu    = cisp_mock_sync_for_cpu;
+
+    /* Verify M2 gates Center Stage OFF while M4 permits Center Stage ON */
+    CHECK(apple_isp_cisp_init(&cisp, APPLE_ISP_SOC_T8112, &mmio, &dma,
+                              APPLE_ISP_MDART_MASK_DART0, false, false, NULL) == APPLE_ISP_OK);
+    CHECK(!cisp.has_center_stage);
+    apple_isp_cisp_controls_default(&ctrl);
+    ctrl.center_stage_enable = true;
+    ctrl.brightness          = 999;
+    ctrl.contrast            = -50;
+    ctrl.white_balance       = 99999;
+    ctrl.gain                = 5;
+    ctrl.zoom                = 900;
+    ctrl.pan                 = -200;
+    ctrl.tilt                = 200;
+    ctrl.backlight_comp      = 7;
+    CHECK(apple_isp_cisp_set_controls(&cisp, &ctrl) == APPLE_ISP_OK);
+    CHECK(apple_isp_cisp_get_controls(&cisp, &got) == APPLE_ISP_OK);
+    CHECK(!got.center_stage_enable);
+    CHECK(got.brightness == 100 && got.contrast == 0 && got.white_balance == 10000);
+    CHECK(got.gain == 100 && got.zoom == 400 && got.pan == -45 && got.tilt == 45 &&
+          got.backlight_comp == 1);
+    apple_isp_cisp_destroy(&cisp);
+
+    /* 2. Full M4 (T6041) live mock stream with CameraControl/VideoProcAmp + dynamic PTZ crop */
+    CHECK(apple_isp_cisp_init(&cisp, APPLE_ISP_SOC_T6041, &mmio, &dma,
+                              APPLE_ISP_MDART_MASK_ALL_T8112, true, true, &info) == APPLE_ISP_OK);
+    CHECK(cisp.has_center_stage);
+    CHECK(apple_isp_cisp_start_streaming(&cisp, 2560u, 1440u, 2u) == APPLE_ISP_OK);
+    CHECK(m.seen_dsid_base == 0x582914000ULL);
+    CHECK(m.seen_clock_scratch == 0x5022A0000ULL);
+    CHECK(m.seen_bw_scratch == 0x5022A0008ULL);
+    CHECK(m.seen_out_w == 2560u && m.seen_out_h == 1440u);
+    CHECK(m.prop_writes_seen >= 11u);
+    CHECK(m.sync_for_device_hits > 0u);
+
+    /* Apply Center Stage ON + Zoom 200% + Pan +45 + Tilt -45 + VideoProcAmp updates */
+    apple_isp_cisp_controls_default(&ctrl);
+    ctrl.auto_exposure       = false;
+    ctrl.exposure_ev         = -8;
+    ctrl.exposure_us         = (uint32_t)apple_isp_cisp_exposure_ev_to_us(-8);
+    ctrl.zoom                = 200;
+    ctrl.pan                 = 45;
+    ctrl.tilt                = -45;
+    ctrl.focus               = 128;
+    ctrl.auto_focus          = true;
+    ctrl.center_stage_enable = true;
+    ctrl.brightness          = 25;
+    ctrl.contrast            = 140;
+    ctrl.auto_white_balance  = false;
+    ctrl.white_balance       = 4200;
+    ctrl.gain                = 800;
+    ctrl.backlight_comp      = 1;
+
+    uint32_t prev_crop_cmds = m.crop_cmds_seen;
+    uint32_t prev_prop_writes = m.prop_writes_seen;
+    CHECK(apple_isp_cisp_set_controls(&cisp, &ctrl) == APPLE_ISP_OK);
+    CHECK(cisp.control_updates == 1u);
+    CHECK(m.prop_writes_seen >= prev_prop_writes + 11u);
+    CHECK(m.crop_cmds_seen == prev_crop_cmds + 1u);
+    /* Center Stage 2560x1440 @ 200% zoom -> 1280x720 crop at bottom-right/top-right pan/tilt */
+    CHECK(m.seen_crop_w == 1280u && m.seen_crop_h == 720u);
+    CHECK(m.seen_crop_x == (4032u - 1280u) && m.seen_crop_y == 0u);
+    CHECK((m.seen_crop_x + m.seen_crop_w) <= 4032u);
+    CHECK((m.seen_crop_y + m.seen_crop_h) <= 3024u);
+
+    /* Verify M4 preset & PTZ helper invariants directly */
+    CHECK(apple_isp_cisp_get_m4_preset(1920u, 1080u, true, &preset));
+    CHECK(preset.crop_w == 2560u && preset.crop_h == 1440u &&
+          preset.crop_x == 736u && preset.crop_y == 792u);
+
+    /* Simulate RX frame completion and verify sync_for_cpu cache coherency callback */
+    {
+        uint64_t frame_iova = m.last_submitted_frame_iovas[0];
+        uint8_t *frame_p    = (uint8_t *)cisp_mock_iova_to_host(&m, frame_iova);
+        uint8_t *bt_p       = (uint8_t *)cisp.bt_surf->virt;
+        apple_isp_cisp_buflist_hdr_t hdr;
+        apple_isp_cisp_buflist_entry_t ent;
+        uint32_t prev_cpu_syncs = m.sync_for_cpu_hits;
+        int32_t slot_idx;
+
+        CHECK(frame_p != NULL && bt_p != NULL);
+        memset(frame_p, 0x5Au, 2560u * 1440u);
+        memset(&hdr, 0, sizeof(hdr));
+        memset(&ent, 0, sizeof(ent));
+        hdr.type        = 1ULL;
+        hdr.num_buffers = 1ULL;
+        ent.pool_type   = CISP_POOL_RENDERED_SCL1;
+        ent.num_planes  = 2u;
+        ent.iovas[0]    = frame_iova;
+        memcpy(bt_p, &hdr, sizeof(hdr));
+        memcpy(bt_p + sizeof(hdr), &ent, sizeof(ent));
+
+        cisp_mock_push_t2h(&cisp.chans[cisp.idx_bt], 0u,
+                           cisp.bt_surf->iova, sizeof(hdr) + sizeof(ent),
+                           ISP_CISP_BUFEXC_FLAG_RENDER);
+        CHECK(apple_isp_cisp_service_t2h(&cisp) == APPLE_ISP_OK);
+        CHECK(m.sync_for_cpu_hits > prev_cpu_syncs);
+
+        slot_idx = apple_isp_cisp_pop_completed_frame(&cisp, NULL, NULL, NULL);
+        CHECK(slot_idx == 0);
+        CHECK(m.last_sync_cpu_ptr == cisp.slots[0].surf.virt);
+        CHECK(m.last_sync_cpu_sz == (size_t)cisp.slots[0].surf.size);
+    }
+
+    CHECK(apple_isp_cisp_shutdown(&cisp) == APPLE_ISP_OK);
+    apple_isp_cisp_destroy(&cisp);
+    CHECK(m.active_allocs == 0u);
+    printf("[PASS] test_cisp_controls_ptz_center_stage_and_cache_coherency "
+           "(CameraControl + VideoProcAmp, PTZ crop, Center Stage, sync_for_device/cpu)\n");
+}
+
+/* ==========================================================================
+ * Test 17: M4 12MP Still Pin Mode (4032x3024 NV12) & Preset Gating
+ * ========================================================================== */
+
+static void test_m4_12mp_still_and_center_stage_cisp_stream(void)
+{
+    cisp_mock_hw_t m;
+    apple_isp_mmio_ops_t mmio;
+    apple_isp_cisp_dma_ops_t dma;
+    apple_isp_cisp_t cisp;
+    apple_isp_el2_cam_info_t info = cisp_make_live_m2_el2_info();
+    apple_isp_cisp_preset_t preset;
+
+    /* 1. Preset matrix: J413 rejects 1440p/12MP; M4 accepts 720p/1080p/1440p/12MP */
+    CHECK(!apple_isp_cisp_get_preset(APPLE_ISP_SOC_T8112, 4032u, 3024u, false, &preset));
+    CHECK(!apple_isp_cisp_get_preset(APPLE_ISP_SOC_T8112, 2560u, 1440u, false, &preset));
+    CHECK(apple_isp_cisp_get_preset(APPLE_ISP_SOC_T8112, 1920u, 1080u, false, &preset));
+    CHECK(apple_isp_cisp_get_preset(APPLE_ISP_SOC_T8132, 4032u, 3024u, false, &preset));
+    CHECK(preset.total_size == 4032u * 3024u * 3u / 2u);
+    CHECK(preset.strides[0] == 4032u && preset.strides[1] == 4032u);
+
+    /* 2. Live mock T8132 (Mac16,13) 12MP Still capture (4032x3024 NV12) */
+    memset(&m, 0, sizeof(m));
+    m.is_m4         = true;
+    m.asc_version   = 0x00101001u;
+    m.coproc_status = ISP_CISP_COPROC_IN_WFI;
+    m.next_pa       = 0x010030000000ULL;
+    m.cisp_ref      = &cisp;
+    info.platform_id = ISP_CISP_PLATFORM_ID_T6041;
+
+    memset(&mmio, 0, sizeof(mmio));
+    mmio.ctx     = &m;
+    mmio.read32  = cisp_mock_r32;
+    mmio.write32 = cisp_mock_w32;
+    mmio.udelay  = cisp_mock_udelay;
+
+    memset(&dma, 0, sizeof(dma));
+    dma.ctx             = &m;
+    dma.alloc_dma       = cisp_mock_alloc_dma;
+    dma.free_dma        = cisp_mock_free_dma;
+    dma.wmb             = cisp_mock_barrier;
+    dma.rmb             = cisp_mock_barrier;
+    dma.time_us         = cisp_mock_time_us;
+    dma.on_frame        = cisp_mock_on_frame;
+    dma.sync_for_device = cisp_mock_sync_for_device;
+    dma.sync_for_cpu    = cisp_mock_sync_for_cpu;
+
+    CHECK(apple_isp_cisp_init(&cisp, APPLE_ISP_SOC_T8132, &mmio, &dma,
+                              APPLE_ISP_MDART_MASK_ALL_T8112, true, true, &info) == APPLE_ISP_OK);
+    CHECK(apple_isp_cisp_start_streaming(&cisp, 4032u, 3024u, 1u) == APPLE_ISP_OK);
+    CHECK(cisp.active_preset.total_size == 4032u * 3024u * 3u / 2u);
+    CHECK(m.seen_dsid_base == 0x48E914000ULL);
+    CHECK(m.seen_clock_scratch == 0x380720000ULL);
+    CHECK(m.seen_bw_scratch == 0x380720008ULL);
+    CHECK(m.seen_out_w == 4032u && m.seen_out_h == 3024u);
+    CHECK(m.last_submitted_frame_count == 1u);
+    CHECK(apple_isp_cisp_configure_capture(&cisp, 640u, 480u) == APPLE_ISP_ERR_UNSUPPORTED);
+
+    /* Reap 1x 12MP NV12 Still frame */
+    {
+        uint64_t frame_iova = m.last_submitted_frame_iovas[0];
+        uint8_t *frame_p    = (uint8_t *)cisp_mock_iova_to_host(&m, frame_iova);
+        uint8_t *bt_p       = (uint8_t *)cisp.bt_surf->virt;
+        apple_isp_cisp_buflist_hdr_t hdr;
+        apple_isp_cisp_buflist_entry_t ent;
+        int32_t slot_idx;
+        uint32_t seq = 0u;
+
+        CHECK(frame_p != NULL && bt_p != NULL);
+        frame_p[0] = 0xABu;
+        frame_p[4032u * 3024u] = 0xCDu;
+        memset(&hdr, 0, sizeof(hdr));
+        memset(&ent, 0, sizeof(ent));
+        hdr.type        = 1ULL;
+        hdr.num_buffers = 1ULL;
+        ent.pool_type   = CISP_POOL_RENDERED_SCL1;
+        ent.num_planes  = 2u;
+        ent.iovas[0]    = frame_iova;
+        memcpy(bt_p, &hdr, sizeof(hdr));
+        memcpy(bt_p + sizeof(hdr), &ent, sizeof(ent));
+
+        cisp_mock_push_t2h(&cisp.chans[cisp.idx_bt], 0u,
+                           cisp.bt_surf->iova, sizeof(hdr) + sizeof(ent),
+                           ISP_CISP_BUFEXC_FLAG_RENDER);
+        CHECK(apple_isp_cisp_service_t2h(&cisp) == APPLE_ISP_OK);
+        slot_idx = apple_isp_cisp_pop_completed_frame(&cisp, &seq, NULL, NULL);
+        CHECK(slot_idx == 0 && seq == 1u);
+        CHECK(((uint8_t *)cisp.slots[0].surf.virt)[0] == 0xABu);
+        CHECK(((uint8_t *)cisp.slots[0].surf.virt)[4032u * 3024u] == 0xCDu);
+    }
+
+    CHECK(apple_isp_cisp_shutdown(&cisp) == APPLE_ISP_OK);
+    apple_isp_cisp_destroy(&cisp);
+    CHECK(m.active_allocs == 0u);
+    printf("[PASS] test_m4_12mp_still_and_center_stage_cisp_stream "
+           "(T8132 Mac16,13 live MMIO, 4032x3024 NV12 Still capture, dsid/pmp scratch)\n");
 }
 
 int main(void)
@@ -2989,6 +3344,8 @@ int main(void)
     test_cisp_t8112_full_live_mock_stream();
     test_cisp_fail_closed_negative_paths();
     test_m4_cisp_hw_pmgr_guard_and_multi_dart_bars();
-    printf("[ALL PASS] AppleCamera ISP unit test suite: 15/15 suites passed\n");
+    test_cisp_controls_ptz_center_stage_and_cache_coherency();
+    test_m4_12mp_still_and_center_stage_cisp_stream();
+    printf("[ALL PASS] AppleCamera ISP unit test suite: 17/17 suites passed\n");
     return 0;
 }

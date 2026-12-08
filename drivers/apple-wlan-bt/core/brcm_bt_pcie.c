@@ -828,6 +828,71 @@ brcm_status_t brcm_bt_shutdown(brcm_bt_pcie_t *bt)
     return BRCM_OK;
 }
 
+brcm_status_t brcm_bt_suspend_retain(brcm_bt_pcie_t *bt)
+{
+    if (bt == NULL) {
+        return BRCM_ERR_INVALID_ARG;
+    }
+    if (!bt->initialized || !bt->rings_ready || !bt->rti_booted ||
+        bt->dev == NULL || !bt->dev->initialized || bt->dev->ops == NULL ||
+        bt->dev->profile == NULL) {
+        return BRCM_ERR_NOT_READY;
+    }
+    if (bt->dev->cur_bar0_win != bt->dev->profile->pcie2_core_base) {
+        return BRCM_ERR_NOT_READY;
+    }
+
+    /* Quiesce BT core while preserving Converged IPC rings and BAR0 host windows for warm D0 resume */
+    bt->dev->ops->bar0_write32(bt->dev->ops_ctx,
+                               BRCM_BT_BAR0_SLEEP_CONTROL,
+                               BRCM_BT_SLEEP_QUIESCE);
+    brcm_bt_barrier(bt);
+    return BRCM_OK;
+}
+
+brcm_status_t brcm_bt_resume_check(brcm_bt_pcie_t *bt)
+{
+    if (bt == NULL) {
+        return BRCM_ERR_INVALID_ARG;
+    }
+    if (!bt->initialized || !bt->rings_ready || !bt->rti_booted ||
+        bt->dev == NULL || !bt->dev->initialized || bt->dev->ops == NULL ||
+        bt->dev->profile == NULL) {
+        return BRCM_ERR_NOT_READY;
+    }
+
+    /* 1. Verify PCIe config space liveness (reject 0xFFFFFFFF link-down reads) */
+    uint32_t vid_did = bt->dev->ops->cfg_read32(bt->dev->ops_ctx, BRCM_PCI_CFG_VENDOR_DEVICE_ID);
+    if (vid_did == 0xFFFFFFFFU || (vid_did & 0xFFFFU) != BRCM_PCI_VENDOR_ID) {
+        return BRCM_ERR_NOT_READY;
+    }
+
+    /* 2. Re-verify BAR0/BAR2 PCIe config windows (reprogramming if host bridge reset them) */
+    brcm_status_t st = brcm_bt_verify_windows(bt);
+    if (st != BRCM_OK) {
+        return BRCM_ERR_NOT_READY;
+    }
+
+    /* 3. Verify firmware RTI is still alive at bootstage 2 / RTI 2 in BAR2 */
+    uint32_t bootstage = 0U;
+    uint32_t rti_status = 0U;
+    st = brcm_bt_read_boot_status(bt, &bootstage, &rti_status);
+    if (st != BRCM_OK || bootstage != 2U || rti_status != 2U) {
+        return BRCM_ERR_NOT_READY;
+    }
+
+    /* 4. Unquiesce and wake BT core cleanly */
+    bt->dev->ops->bar0_write32(bt->dev->ops_ctx,
+                               BRCM_BT_BAR0_SLEEP_CONTROL,
+                               BRCM_BT_SLEEP_UNQUIESCE);
+    brcm_bt_barrier(bt);
+    bt->dev->ops->bar0_write32(bt->dev->ops_ctx,
+                               BRCM_BT_BAR0_SLEEP_CONTROL,
+                               BRCM_BT_SLEEP_AWAKE);
+    brcm_bt_barrier(bt);
+    return BRCM_OK;
+}
+
 /* ==========================================================================
  * Converged IPC Doorbell (BAR0 0x0174) & DIRQL-Safe MSI Inspection
  * ========================================================================== */
@@ -866,7 +931,8 @@ bool brcm_bt_has_pending_completions(const brcm_bt_pcie_t *bt)
 
     brcm_bt_barrier(bt);
 
-    if (bt->evt_q_count > 0U || bt->acl_q_count > 0U) {
+    if (bt->evt_q_count > 0U || bt->acl_q_count > 0U ||
+        (bt->sco_enabled && bt->sco_q_count > 0U)) {
         return true;
     }
 
@@ -2126,6 +2192,30 @@ bool brcm_bt_peek_acl_len(brcm_bt_pcie_t *bt, uint16_t *out_len)
         bt->acl_q_tail = (uint16_t)((bt->acl_q_tail + 1U) % BRCM_BT_ACL_Q_DEPTH);
         bt->acl_q_count--;
         bt->acl_bad_format++;
+    }
+    return false;
+}
+
+bool brcm_bt_peek_sco_len(brcm_bt_pcie_t *bt, uint16_t *out_len)
+{
+    if (bt == NULL || !bt->initialized || !bt->sco_enabled) {
+        return false;
+    }
+    (void)brcm_bt_poll_completions(bt);
+    while (bt->sco_q_count > 0U) {
+        const brcm_bt_rx_sco_slot_t *s = &bt->sco_q[bt->sco_q_tail];
+        uint16_t raw_len = s->len;
+        if (raw_len >= 3U && raw_len <= BRCM_BT_SCO_MAX_PAYLOAD) {
+            uint8_t plen = s->data[2];
+            if ((uint16_t)(3U + (uint16_t)plen) == raw_len) {
+                if (out_len != NULL) {
+                    *out_len = raw_len;
+                }
+                return true;
+            }
+        }
+        bt->sco_q_tail = (uint16_t)((bt->sco_q_tail + 1U) % BRCM_BT_SCO_Q_DEPTH);
+        bt->sco_q_count--;
     }
     return false;
 }

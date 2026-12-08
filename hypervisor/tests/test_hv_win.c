@@ -1963,10 +1963,10 @@ static void test_tpm2_crb_emulator(void)
     test_put_be32(cmd + 10, TPM_CAP_COMMANDS);
     test_put_be32(cmd + 14, 0u);
     test_put_be32(cmd + 18, 32u);
-    CHECK(test_tpm_submit(cmd, 22u, rsp, sizeof(rsp)) == 19u + 28u * 4u);
-    CHECK(test_be32(rsp + 15) == 28u);
+    CHECK(test_tpm_submit(cmd, 22u, rsp, sizeof(rsp)) == 19u + 31u * 4u);
+    CHECK(test_be32(rsp + 15) == 31u);
     u32 prev_cc = 0;
-    for (u32 i = 0; i < 28u; i++) {
+    for (u32 i = 0; i < 31u; i++) {
         u32 cc = test_be32(rsp + 19u + i * 4u) & 0xFFFFu;
         CHECK(cc > prev_cc); /* Strictly ascending TPM_CAP_COMMANDS invariant */
         prev_cc = cc;

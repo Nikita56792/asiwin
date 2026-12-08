@@ -829,6 +829,12 @@ static uint32_t mock_wlan_cfg_rd32(void *ctx, uint32_t offset)
     if (hw->link_down) {
         return 0xFFFFFFFFU;
     }
+    if (offset == BRCM_PCI_CFG_VENDOR_DEVICE_ID) {
+        uint16_t did = (hw->chip_id == BRCM_CHIP_ID_4388) ? BRCM_PCI_DEV_BCM4388_WLAN
+                       : ((hw->chip_id == BRCM_CHIP_ID_4378) ? BRCM_PCI_DEV_BCM4378_WLAN
+                          : BRCM_PCI_DEV_BCM4387_WLAN);
+        return (uint32_t)BRCM_PCI_VENDOR_ID | ((uint32_t)did << 16);
+    }
     if (offset == BRCM_PCIE_CFG_BAR0_WIN) {
         return hw->bar0_win;
     }
@@ -5444,8 +5450,9 @@ static void test_wcc_10019_join_ver_v0_first_auth_bssid_rxoff_and_work_kick(void
         CHECK(brcm_msgbuf_ioctl_poll_complete(&mb, &ires, NULL, 0U) == BRCM_OK);
     }
 
-    /* 4. WDI_TLV_AUTH_ALGO_LIST: prefer RSNA_PSK over WPA3_SAE in BOTH orders (transition APs),
-     *    and reject FF:FF:FF:FF:FF:FF in ALLOWED_BSSIDS_LIST so real BSS_ENTRY BSSID wins! */
+    /* 4. WDI_TLV_AUTH_ALGO_LIST: M7 enables SAEAuthenticationSupported = TRUE, so prefer
+     *    WPA3-SAE over RSNA_PSK in BOTH orders on transition APs, and reject FF:FF:FF:FF:FF:FF
+     *    in ALLOWED_BSSIDS_LIST so real BSS_ENTRY BSSID wins! */
     {
         const uint8_t bcast_bssid[6] = { 0xFFU, 0xFFU, 0xFFU, 0xFFU, 0xFFU, 0xFFU };
         const uint8_t real_bssid[6]  = { 0xACU, 0x15U, 0xA2U, 0x99U, 0x68U, 0x5FU };
@@ -5476,10 +5483,11 @@ static void test_wcc_10019_join_ver_v0_first_auth_bssid_rxoff_and_work_kick(void
 
             brcm_connect_params_t parsed;
             CHECK(brcm_wdi_parse_connect_req(req_buf, rp, &parsed) == BRCM_OK);
-            CHECK(parsed.auth_type == 1U);
-            CHECK(parsed.wpa_auth == BRCM_WPA_AUTH_WPA2_PSK);
-            CHECK(parsed.auth_mode == BRCM_AUTH_OPEN);
-            CHECK(parsed.mfp == BRCM_MFP_NONE);
+            CHECK(parsed.auth_type == 2U);
+            CHECK(parsed.wpa_auth == BRCM_WPA_AUTH_SAE);
+            CHECK(parsed.auth_mode == BRCM_AUTH_SAE);
+            CHECK(parsed.wdi_auth_algo == BRCM_WDI_AUTH_WPA3_SAE);
+            CHECK(parsed.mfp == BRCM_MFP_REQUIRED);
             CHECK(parsed.wsec == BRCM_WSEC_AES);
             CHECK(parsed.has_bssid && memcmp(parsed.bssid, real_bssid, 6U) == 0);
         }
@@ -5964,7 +5972,7 @@ static void test_wcc_10020_native_80211_flowring_delete_wpa2_and_msi(void)
             size_t rd = fread(inf, 1U, (size_t)fsz, inff);
             fclose(inff);
             inf[rd] = '\0';
-            CHECK(strstr(inf, "12/07/2026,1.0.0.23") != NULL);
+            CHECK(strstr(inf, "12/08/2026,1.0.0.24") != NULL);
             free(inf);
         }
     }
@@ -6262,7 +6270,7 @@ static void test_bt_10019_quirks_evtq_overflow_footer_acl_and_resilience(void)
             size_t rd = fread(inf, 1U, (size_t)fsz, inff);
             fclose(inff);
             inf[rd] = '\0';
-            CHECK(strstr(inf, "12/07/2026,1.0.0.20") != NULL);
+            CHECK(strstr(inf, "12/08/2026,1.0.0.21") != NULL);
             free(inf);
         }
     }
@@ -6584,7 +6592,7 @@ static void test_wcc_10021_fw_sup_quirk_trap_detect_recovery_and_console(void)
             size_t rd = fread(inf, 1U, (size_t)fsz, inff);
             fclose(inff);
             inf[rd] = '\0';
-            CHECK(strstr(inf, "12/07/2026,1.0.0.23") != NULL);
+            CHECK(strstr(inf, "12/08/2026,1.0.0.24") != NULL);
             free(inf);
         }
     }
@@ -7048,7 +7056,7 @@ static void test_wcc_10022_wpa2_eapol_assoc_ies_deferral_and_keys(void)
             size_t rd = fread(inf, 1U, (size_t)fsz, inff);
             fclose(inff);
             inf[rd] = '\0';
-            CHECK(strstr(inf, "12/07/2026,1.0.0.23") != NULL);
+            CHECK(strstr(inf, "12/08/2026,1.0.0.24") != NULL);
             free(inf);
         }
 
@@ -7063,7 +7071,7 @@ static void test_wcc_10022_wpa2_eapol_assoc_ies_deferral_and_keys(void)
             size_t rd = fread(inf, 1U, (size_t)fsz, btinff);
             fclose(btinff);
             inf[rd] = '\0';
-            CHECK(strstr(inf, "12/07/2026,1.0.0.20") != NULL);
+            CHECK(strstr(inf, "12/08/2026,1.0.0.21") != NULL);
             free(inf);
         }
     }
@@ -7199,6 +7207,849 @@ static void test_bcm4388_multi_board_codename_resolution(void)
     printf("  [PASS] Multi-board BCM4388 codename resolution & fallback verified.\n");
 }
 
+/* ==========================================================================
+ * Test 24: Milestone M7 - Pure WPA3-SAE Commit/Confirm, OWE, WPA3-Enterprise,
+ *          WPA3-Ent-192 & GCMP / GCMP-256 / CCMP-256 / BIP-GMAC Ciphers
+ * ========================================================================== */
+
+static void test_m7_wpa3_sae_owe_wpa3ent_and_modern_ciphers(void)
+{
+    printf("[TEST 24] M7 WPA3-SAE Commit/Confirm, OWE, WPA3-Ent-192 & GCMP-256/BIP-GMAC...\n");
+
+    const size_t dma_bytes = 2U * 1024U * 1024U;
+    uint8_t *dma_slab = (uint8_t *)alloc_dart_aligned(dma_bytes);
+
+    mock_wlan_hw_t hw;
+    memset(&hw, 0, sizeof(hw));
+    hw.chip_id            = BRCM_CHIP_ID_4388;
+    hw.chip_rev           = 2U;
+    hw.tcm_base           = 0x00740000U;
+    hw.tcm_size           = 0x00280000U;
+    hw.tcm                = (uint8_t *)calloc(1U, hw.tcm_size);
+    hw.host_dma           = dma_slab;
+    hw.host_iova_base     = MOCK_IOVA_BASE;
+    hw.host_dma_size      = dma_bytes;
+    hw.auto_boot_fw       = true;
+    hw.msgbuf_sim_enabled = true;
+    CHECK(hw.tcm != NULL);
+
+    brcm_device_t dev;
+    CHECK(brcm_device_init(&dev, BRCM_PCI_VENDOR_ID, BRCM_PCI_DEV_BCM4388_WLAN,
+                           0x10000U, 0x1000000U, &g_mock_wlan_ops, &hw) == BRCM_OK);
+    uint8_t raw_fw[64];
+    memset(raw_fw, 0x55, sizeof(raw_fw));
+    brcm_put_le32(raw_fw, 0xEA000008U);
+    brcm_fw_image_t fw_img;
+    CHECK(brcm_fw_parse_image(raw_fw, sizeof(raw_fw), &fw_img) == BRCM_OK);
+    uint8_t nv_blob[128];
+    size_t nv_len = 0U;
+    CHECK(brcm_nvram_encode("macaddr=56:b3:9f:e8:62:54\n", 26U, nv_blob, sizeof(nv_blob), &nv_len, NULL) == BRCM_OK);
+    brcm_pcie_shared_info_t shared;
+    CHECK(brcm_fw_upload_and_boot(&dev, &fw_img, nv_blob, nv_len, 50U, &shared) == BRCM_OK);
+    brcm_dma_pool_t pool;
+    CHECK(brcm_dma_pool_init(&pool, dma_slab, hw.host_iova_base, dma_bytes) == BRCM_OK);
+    brcm_msgbuf_t mb;
+    CHECK(brcm_msgbuf_init(&mb, &dev, &shared, &pool, NULL) == BRCM_OK);
+
+    const uint8_t *req_slot0 = (const uint8_t *)mb.ioctl_req_dma.vaddr;
+    uint16_t tid = 0U;
+    brcm_ioctl_result_t ires;
+
+    /* 1. event_msgs enables EXT_AUTH_REQ(187), EXT_AUTH_FRAME_RX(188), ASSOC_IND(8),
+     *    ACTION_FRAME(59), and PFN_NET_FOUND(55) */
+    CHECK(brcm_msgbuf_enable_events(&mb, 0U, &tid) == BRCM_OK);
+    CHECK(strcmp((const char *)req_slot0, "event_msgs") == 0);
+    CHECK((req_slot0[11U + (BRCM_EV_EXT_AUTH_REQ / 8U)]      & (1U << (BRCM_EV_EXT_AUTH_REQ % 8U))) != 0U);
+    CHECK((req_slot0[11U + (BRCM_EV_EXT_AUTH_FRAME_RX / 8U)] & (1U << (BRCM_EV_EXT_AUTH_FRAME_RX % 8U))) != 0U);
+    CHECK((req_slot0[11U + (BRCM_EV_ASSOC_IND / 8U)]         & (1U << (BRCM_EV_ASSOC_IND % 8U))) != 0U);
+    CHECK((req_slot0[11U + (BRCM_EV_ACTION_FRAME / 8U)]      & (1U << (BRCM_EV_ACTION_FRAME % 8U))) != 0U);
+    CHECK((req_slot0[11U + (BRCM_EV_PFN_NET_FOUND / 8U)]     & (1U << (BRCM_EV_PFN_NET_FOUND % 8U))) != 0U);
+    CHECK(brcm_msgbuf_ioctl_poll_complete(&mb, &ires, NULL, 0U) == BRCM_OK);
+
+    /* 2. Full SAE Commit + Confirm round-trip:
+     *    BRCM_EV_EXT_AUTH_REQ -> WDI_INDICATION_SAE_AUTH_PARAMS_NEEDED ->
+     *    WDI_SET_SAE_AUTH_PARAMS (Commit) -> mgmt_tx -> peer Commit RX ->
+     *    WDI_SET_SAE_AUTH_PARAMS (Confirm) -> mgmt_tx -> ext_auth_status + sae_password */
+    const uint8_t ap_bssid[6] = { 0xD4U, 0x3DU, 0x7EU, 0x11U, 0x22U, 0x33U };
+    {
+        uint8_t ext_payload[68];
+        memset(ext_payload, 0, sizeof(ext_payload));
+        brcm_put_le16(ext_payload + 0U, 1U);
+        brcm_put_le16(ext_payload + 2U, 68U);
+        brcm_put_le16(ext_payload + 4U, 0U); /* action = start */
+        memcpy(ext_payload + 6U, ap_bssid, 6U);
+        brcm_put_le32(ext_payload + 12U, 8U);
+        memcpy(ext_payload + 16U, "WPA3Only", 8U);
+        brcm_put_le32(ext_payload + 48U, 0x000FAC08U);
+
+        brcm_wl_event_t ev;
+        memset(&ev, 0, sizeof(ev));
+        ev.event_type  = BRCM_EV_EXT_AUTH_REQ;
+        ev.payload     = ext_payload;
+        ev.payload_len = sizeof(ext_payload);
+
+        brcm_ext_auth_req_t req;
+        CHECK(brcm_msgbuf_parse_ext_auth_req(&ev, &req) == BRCM_OK);
+        CHECK(req.action == 0U && req.ssid_len == 8U && memcmp(req.bssid, ap_bssid, 6U) == 0);
+
+        uint8_t ind_buf[512];
+        size_t ind_len = 0U;
+        CHECK(brcm_wdi_build_sae_auth_params_needed(req.bssid,
+                                                    BRCM_WDI_SAE_IND_COMMIT_PARAMS_NEEDED,
+                                                    NULL, 0U,
+                                                    ind_buf, sizeof(ind_buf), &ind_len) == BRCM_OK);
+        const uint8_t *v = NULL;
+        uint16_t vl = 0U;
+        CHECK(test_find_wdi_tlv(ind_buf, ind_len, BRCM_WDI_TLV_BSSID, &v, &vl) &&
+              vl == 6U && memcmp(v, ap_bssid, 6U) == 0);
+        CHECK(test_find_wdi_tlv(ind_buf, ind_len, BRCM_WDI_TLV_SAE_INDICATION_TYPE, &v, &vl) &&
+              vl == 4U && brcm_get_le32(v) == BRCM_WDI_SAE_IND_COMMIT_PARAMS_NEEDED);
+
+        /* Build WDI_SET_SAE_AUTH_PARAMS Commit request (group 19, 32B scalar, 64B element, 16B token) */
+        uint8_t scalar[32], element[64], token[16];
+        for (size_t i = 0U; i < sizeof(scalar); i++) {
+            scalar[i] = (uint8_t)(0x10U + i);
+        }
+        for (size_t i = 0U; i < sizeof(element); i++) {
+            element[i] = (uint8_t)(0x50U + i);
+        }
+        for (size_t i = 0U; i < sizeof(token); i++) {
+            token[i] = (uint8_t)(0xA0U + i);
+        }
+
+        uint8_t c_inner[256], sae_set[320];
+        size_t cp = 0U;
+        uint8_t grp2[2];
+        brcm_put_le16(grp2, 19U);
+        cp = test_append_wdi_tlv(c_inner, sizeof(c_inner), cp, BRCM_WDI_TLV_SAE_FINITE_CYCLIC_GROUP, grp2, 2U);
+        cp = test_append_wdi_tlv(c_inner, sizeof(c_inner), cp, BRCM_WDI_TLV_SAE_SCALAR, scalar, sizeof(scalar));
+        cp = test_append_wdi_tlv(c_inner, sizeof(c_inner), cp, BRCM_WDI_TLV_SAE_ELEMENT, element, sizeof(element));
+        cp = test_append_wdi_tlv(c_inner, sizeof(c_inner), cp, BRCM_WDI_TLV_SAE_ANTI_CLOGGING_TOKEN, token, sizeof(token));
+
+        size_t sp = 0U;
+        uint8_t req_type4[4];
+        brcm_put_le32(req_type4, BRCM_WDI_SAE_REQ_COMMIT);
+        sp = test_append_wdi_tlv(sae_set, sizeof(sae_set), sp, BRCM_WDI_TLV_BSSID, ap_bssid, 6U);
+        sp = test_append_wdi_tlv(sae_set, sizeof(sae_set), sp, BRCM_WDI_TLV_SAE_REQUEST_TYPE, req_type4, 4U);
+        sp = test_append_wdi_tlv(sae_set, sizeof(sae_set), sp, BRCM_WDI_TLV_SAE_COMMIT_PARAMS, c_inner, (uint16_t)cp);
+
+        brcm_wdi_sae_params_t sae_p;
+        CHECK(brcm_wdi_parse_sae_auth_params(sae_set, sp, &sae_p) == BRCM_OK);
+        CHECK(sae_p.has_bssid && memcmp(sae_p.bssid, ap_bssid, 6U) == 0);
+        CHECK(sae_p.request_type == BRCM_WDI_SAE_REQ_COMMIT && sae_p.group_id == 19U);
+        CHECK(sae_p.scalar_len == 32U && sae_p.element_len == 64U && sae_p.token_len == 16U);
+
+        uint8_t commit_frame[256];
+        size_t commit_len = 0U;
+        CHECK(brcm_sae_build_auth_frame(&sae_p, commit_frame, sizeof(commit_frame), &commit_len) == BRCM_OK);
+        CHECK(commit_len == 6U + 2U + 16U + 32U + 64U);
+        CHECK(brcm_get_le16(commit_frame + 0U) == 3U && brcm_get_le16(commit_frame + 2U) == 1U);
+
+        /* Transmit SAE Commit via mgmt_tx iovar */
+        uint16_t cs6g = brcm_chanspec_encode(BRCM_WDI_BAND_ID_6000, 37U, 20U);
+        CHECK(brcm_msgbuf_cmd_mgmt_tx(&mb, 0U, ap_bssid, cs6g, 200U, commit_frame, commit_len, &tid) == BRCM_OK);
+        CHECK(strcmp((const char *)req_slot0, "mgmt_tx") == 0);
+        CHECK(brcm_msgbuf_ioctl_poll_complete(&mb, &ires, NULL, 0U) == BRCM_OK);
+
+        /* Parse peer Commit response & build WDI_TLV_SAE_COMMIT_RESPONSE (0x014D) */
+        brcm_sae_auth_frame_t rx_commit;
+        CHECK(brcm_msgbuf_parse_sae_auth_frame(commit_frame, commit_len, &rx_commit) == BRCM_OK);
+        CHECK(rx_commit.auth_alg == 3U && rx_commit.auth_seq == 1U && rx_commit.group_id == 19U);
+        CHECK(rx_commit.scalar_len == 32U && rx_commit.element_len == 64U && rx_commit.token_len == 16U);
+        CHECK(brcm_wdi_build_sae_auth_params_needed(ap_bssid, BRCM_WDI_SAE_IND_COMMIT_RESPONSE,
+                                                    &rx_commit, 0U,
+                                                    ind_buf, sizeof(ind_buf), &ind_len) == BRCM_OK);
+        CHECK(test_find_wdi_tlv(ind_buf, ind_len, BRCM_WDI_TLV_SAE_COMMIT_RESPONSE, &v, &vl) && vl > 96U);
+
+        /* Build WDI_SET_SAE_AUTH_PARAMS Confirm request (send_confirm=1, 32B confirm) */
+        uint8_t confirm_hash[32];
+        for (size_t i = 0U; i < sizeof(confirm_hash); i++) {
+            confirm_hash[i] = (uint8_t)(0xC0U ^ i);
+        }
+        uint8_t sc2[2];
+        brcm_put_le16(sc2, 1U);
+        cp = 0U;
+        cp = test_append_wdi_tlv(c_inner, sizeof(c_inner), cp, BRCM_WDI_TLV_SAE_SEND_CONFIRM, sc2, 2U);
+        cp = test_append_wdi_tlv(c_inner, sizeof(c_inner), cp, BRCM_WDI_TLV_SAE_CONFIRM, confirm_hash, 32U);
+        sp = 0U;
+        brcm_put_le32(req_type4, BRCM_WDI_SAE_REQ_CONFIRM);
+        sp = test_append_wdi_tlv(sae_set, sizeof(sae_set), sp, BRCM_WDI_TLV_BSSID, ap_bssid, 6U);
+        sp = test_append_wdi_tlv(sae_set, sizeof(sae_set), sp, BRCM_WDI_TLV_SAE_REQUEST_TYPE, req_type4, 4U);
+        sp = test_append_wdi_tlv(sae_set, sizeof(sae_set), sp, BRCM_WDI_TLV_SAE_CONFIRM_PARAMS, c_inner, (uint16_t)cp);
+
+        CHECK(brcm_wdi_parse_sae_auth_params(sae_set, sp, &sae_p) == BRCM_OK);
+        CHECK(sae_p.request_type == BRCM_WDI_SAE_REQ_CONFIRM && sae_p.send_confirm == 1U && sae_p.confirm_len == 32U);
+
+        uint8_t confirm_frame[64];
+        size_t confirm_len = 0U;
+        CHECK(brcm_sae_build_auth_frame(&sae_p, confirm_frame, sizeof(confirm_frame), &confirm_len) == BRCM_OK);
+        CHECK(confirm_len == 6U + 2U + 32U && brcm_get_le16(confirm_frame + 2U) == 2U);
+
+        brcm_sae_auth_frame_t rx_confirm;
+        CHECK(brcm_msgbuf_parse_sae_auth_frame(confirm_frame, confirm_len, &rx_confirm) == BRCM_OK);
+        CHECK(rx_confirm.auth_seq == 2U && rx_confirm.send_confirm == 1U && rx_confirm.confirm_len == 32U);
+        CHECK(brcm_wdi_build_sae_auth_params_needed(ap_bssid, BRCM_WDI_SAE_IND_CONFIRM_RESPONSE,
+                                                    &rx_confirm, 0U,
+                                                    ind_buf, sizeof(ind_buf), &ind_len) == BRCM_OK);
+        CHECK(test_find_wdi_tlv(ind_buf, ind_len, BRCM_WDI_TLV_SAE_CONFIRM_RESPONSE, &v, &vl) && vl >= 36U);
+
+        /* ext_auth_status + sae_password + SAE auth status indication */
+        const uint8_t pmkid[16] = { 1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16 };
+        CHECK(brcm_msgbuf_cmd_ext_auth_status(&mb, 0U, ap_bssid, 0U, pmkid, &tid) == BRCM_OK);
+        CHECK(strcmp((const char *)req_slot0, "ext_auth_status") == 0);
+        CHECK(brcm_msgbuf_ioctl_poll_complete(&mb, &ires, NULL, 0U) == BRCM_OK);
+
+        CHECK(brcm_msgbuf_cmd_set_sae_password(&mb, 0U, (const uint8_t *)"TestWPA3Pass!", 13U, &tid) == BRCM_OK);
+        CHECK(strcmp((const char *)req_slot0, "sae_password") == 0);
+        CHECK(brcm_msgbuf_ioctl_poll_complete(&mb, &ires, NULL, 0U) == BRCM_OK);
+
+        CHECK(brcm_wdi_build_sae_auth_status(ap_bssid, 15U, ind_buf, sizeof(ind_buf), &ind_len) == BRCM_OK);
+        CHECK(test_find_wdi_tlv(ind_buf, ind_len, BRCM_WDI_TLV_SAE_STATUS, &v, &vl) &&
+              vl == 4U && brcm_get_le32(v) == 15U);
+    }
+
+    /* 3. OWE, WPA3-Enterprise & WPA3-Enterprise 192-bit AKM + GCMP-256 / CCMP-256 / BIP-GMAC */
+    {
+        uint8_t buf[192], outer[224];
+        uint8_t a4[4], c4[4];
+        brcm_connect_params_t conn;
+
+        /* OWE must map to BRCM_WPA_AUTH_OWE (NEVER WPA2_PSK!) */
+        brcm_put_le32(a4, BRCM_WDI_AUTH_OWE);
+        brcm_put_le32(c4, BRCM_WDI_CIPHER_GCMP);
+        size_t p = 0U;
+        p = test_append_wdi_tlv(buf, sizeof(buf), p, BRCM_WDI_TLV_SSID, "OpenEnhanced", 12U);
+        p = test_append_wdi_tlv(buf, sizeof(buf), p, BRCM_WDI_TLV_AUTH_ALGO_LIST, a4, 4U);
+        p = test_append_wdi_tlv(buf, sizeof(buf), p, BRCM_WDI_TLV_UNICAST_CIPHER_ALGO_LIST, c4, 4U);
+        size_t op = test_append_wdi_tlv(outer, sizeof(outer), 0U, BRCM_WDI_TLV_CONNECT_PARAMETERS, buf, (uint16_t)p);
+        CHECK(brcm_wdi_parse_connect_req(outer, op, &conn) == BRCM_OK);
+        CHECK(conn.wpa_auth == BRCM_WPA_AUTH_OWE && conn.wpa_auth != BRCM_WPA_AUTH_WPA2_PSK);
+        CHECK(conn.wdi_auth_algo == BRCM_WDI_AUTH_OWE && conn.wdi_cipher_algo == BRCM_WDI_CIPHER_GCMP);
+        CHECK(conn.mfp == BRCM_MFP_REQUIRED && conn.wsec == BRCM_WSEC_AES);
+
+        /* WPA3-Enterprise (SHA256) */
+        brcm_put_le32(a4, BRCM_WDI_AUTH_WPA3_ENT);
+        p = 0U;
+        p = test_append_wdi_tlv(buf, sizeof(buf), p, BRCM_WDI_TLV_SSID, "CorpWPA3", 8U);
+        p = test_append_wdi_tlv(buf, sizeof(buf), p, BRCM_WDI_TLV_AUTH_ALGO_LIST, a4, 4U);
+        op = test_append_wdi_tlv(outer, sizeof(outer), 0U, BRCM_WDI_TLV_CONNECT_PARAMETERS, buf, (uint16_t)p);
+        CHECK(brcm_wdi_parse_connect_req(outer, op, &conn) == BRCM_OK);
+        CHECK((conn.wpa_auth & BRCM_WPA_AUTH_WPA2_1X_SHA256) != 0U);
+        CHECK(conn.wdi_auth_algo == BRCM_WDI_AUTH_WPA3_ENT && conn.mfp == BRCM_MFP_REQUIRED);
+
+        /* WPA3-Enterprise 192-bit + GCMP-256 */
+        brcm_put_le32(a4, BRCM_WDI_AUTH_WPA3_ENT_192);
+        brcm_put_le32(c4, BRCM_WDI_CIPHER_GCMP_256);
+        p = 0U;
+        p = test_append_wdi_tlv(buf, sizeof(buf), p, BRCM_WDI_TLV_SSID, "CNSA192", 7U);
+        p = test_append_wdi_tlv(buf, sizeof(buf), p, BRCM_WDI_TLV_AUTH_ALGO_LIST, a4, 4U);
+        p = test_append_wdi_tlv(buf, sizeof(buf), p, BRCM_WDI_TLV_UNICAST_CIPHER_ALGO_LIST, c4, 4U);
+        op = test_append_wdi_tlv(outer, sizeof(outer), 0U, BRCM_WDI_TLV_CONNECT_PARAMETERS, buf, (uint16_t)p);
+        CHECK(brcm_wdi_parse_connect_req(outer, op, &conn) == BRCM_OK);
+        CHECK(conn.wpa_auth == BRCM_WPA_AUTH_WPA3_ENT_192 && conn.wdi_cipher_algo == BRCM_WDI_CIPHER_GCMP_256);
+
+        /* Assoc result for WPA3-Ent-192 + GCMP-256 reports BIP-GMAC-256 & AKM 0x0C */
+        uint8_t ar_buf[512];
+        size_t ar_len = 0U;
+        brcm_wdi_assoc_ies_t aies;
+        memset(&aies, 0, sizeof(aies));
+        aies.negotiated_mfp     = BRCM_MFP_REQUIRED;
+        aies.has_negotiated_mfp = true;
+        CHECK(brcm_wdi_build_assoc_result_with_ies(ap_bssid, (const uint8_t *)"CNSA192", 7U,
+                                                   NULL, 0U, 100U, 0x0411U, &aies,
+                                                   0U, 0U, BRCM_WDI_AUTH_WPA3_ENT_192,
+                                                   BRCM_WDI_CIPHER_GCMP_256,
+                                                   BRCM_WDI_BAND_ID_6000, 10U,
+                                                   ar_buf, sizeof(ar_buf), &ar_len) == BRCM_OK);
+        const uint8_t *v = NULL;
+        uint16_t vl = 0U;
+        CHECK(test_find_wdi_tlv(ar_buf + 4U, ar_len - 4U, BRCM_WDI_TLV_ASSOC_RESULT_PARAMETERS, &v, &vl));
+        CHECK(brcm_get_le32(v + 9U)  == BRCM_WDI_AUTH_WPA3_ENT_192);
+        CHECK(brcm_get_le32(v + 13U) == BRCM_WDI_CIPHER_GCMP_256);
+        CHECK(brcm_get_le32(v + 21U) == BRCM_WDI_CIPHER_BIP_GMAC_256);
+        CHECK(brcm_get_le32(v + 36U) == BRCM_WDI_BAND_ID_6000);
+    }
+
+    /* 4. Modern 256-bit & BIP-GMAC key container parsing (GCMP-256, CCMP-256, BIP-GMAC-128/256) */
+    {
+        uint8_t k32[32], k16[16];
+        memset(k32, 0x5A, sizeof(k32));
+        memset(k16, 0xA5, sizeof(k16));
+        uint8_t ktype13[13], kid4[4], kinner[128], kouter[160];
+        brcm_wsec_key_t parsed_k[2];
+        size_t kcnt = 0U;
+
+        /* BIP-GMAC-256 via 0x0165 */
+        memset(ktype13, 0, sizeof(ktype13));
+        brcm_put_le32(ktype13 + 0U, BRCM_WDI_CIPHER_BIP_GMAC_256);
+        brcm_put_le32(ktype13 + 4U, BRCM_WDI_KEY_DIR_BOTH);
+        brcm_put_le32(ktype13 + 9U, BRCM_WDI_KEY_TYPE_IGTK);
+        brcm_put_le32(kid4, 4U);
+        size_t kp = 0U;
+        kp = test_append_wdi_tlv(kinner, sizeof(kinner), kp, BRCM_WDI_TLV_CIPHER_KEY_TYPE_INFO, ktype13, 13U);
+        kp = test_append_wdi_tlv(kinner, sizeof(kinner), kp, BRCM_WDI_TLV_CIPHER_KEY_ID, kid4, 4U);
+        kp = test_append_wdi_tlv(kinner, sizeof(kinner), kp, BRCM_WDI_TLV_CIPHER_KEY_BIP_GMAC_256_KEY, k32, 32U);
+        size_t ko = test_append_wdi_tlv(kouter, sizeof(kouter), 0U, BRCM_WDI_TLV_SET_CIPHER_KEY_INFO, kinner, (uint16_t)kp);
+        CHECK(brcm_wdi_parse_cipher_keys_req(kouter, ko, false, parsed_k, 2U, &kcnt) == BRCM_OK && kcnt == 1U);
+        CHECK(parsed_k[0].algo == BRCM_CRYPTO_ALGO_BIP_GMAC_256 && parsed_k[0].key_len == 32U && !parsed_k[0].is_pairwise);
+
+        /* BIP-GMAC-128 via 0x0051 with KEY_TYPE_INFO = BIP_GMAC_128 */
+        brcm_put_le32(ktype13 + 0U, BRCM_WDI_CIPHER_BIP_GMAC_128);
+        kp = 0U;
+        kp = test_append_wdi_tlv(kinner, sizeof(kinner), kp, BRCM_WDI_TLV_CIPHER_KEY_TYPE_INFO, ktype13, 13U);
+        kp = test_append_wdi_tlv(kinner, sizeof(kinner), kp, BRCM_WDI_TLV_CIPHER_KEY_ID, kid4, 4U);
+        kp = test_append_wdi_tlv(kinner, sizeof(kinner), kp, BRCM_WDI_TLV_CIPHER_KEY_BIP_KEY, k16, 16U);
+        ko = test_append_wdi_tlv(kouter, sizeof(kouter), 0U, BRCM_WDI_TLV_SET_CIPHER_KEY_INFO, kinner, (uint16_t)kp);
+        CHECK(brcm_wdi_parse_cipher_keys_req(kouter, ko, false, parsed_k, 2U, &kcnt) == BRCM_OK && kcnt == 1U);
+        CHECK(parsed_k[0].algo == BRCM_CRYPTO_ALGO_BIP_GMAC_128 && parsed_k[0].key_len == 16U);
+
+        /* CCMP-256 via 0x0163 */
+        brcm_put_le32(ktype13 + 0U, BRCM_WDI_CIPHER_CCMP_256);
+        brcm_put_le32(ktype13 + 9U, BRCM_WDI_KEY_TYPE_PAIRWISE);
+        brcm_put_le32(kid4, 0U);
+        kp = 0U;
+        kp = test_append_wdi_tlv(kinner, sizeof(kinner), kp, BRCM_WDI_TLV_CIPHER_KEY_TYPE_INFO, ktype13, 13U);
+        kp = test_append_wdi_tlv(kinner, sizeof(kinner), kp, BRCM_WDI_TLV_CIPHER_KEY_ID, kid4, 4U);
+        kp = test_append_wdi_tlv(kinner, sizeof(kinner), kp, BRCM_WDI_TLV_PEER_MAC_ADDRESS, ap_bssid, 6U);
+        kp = test_append_wdi_tlv(kinner, sizeof(kinner), kp, BRCM_WDI_TLV_CIPHER_KEY_CCMP_256_KEY, k32, 32U);
+        ko = test_append_wdi_tlv(kouter, sizeof(kouter), 0U, BRCM_WDI_TLV_SET_CIPHER_KEY_INFO, kinner, (uint16_t)kp);
+        CHECK(brcm_wdi_parse_cipher_keys_req(kouter, ko, false, parsed_k, 2U, &kcnt) == BRCM_OK && kcnt == 1U);
+        CHECK(parsed_k[0].algo == BRCM_CRYPTO_ALGO_AES_CCM256 && parsed_k[0].key_len == 32U && parsed_k[0].is_pairwise);
+    }
+
+    free(hw.tcm);
+    free(dma_slab);
+    printf("  [PASS] M7 WPA3-SAE Commit/Confirm, OWE, WPA3-Ent-192 & GCMP-256/CCMP-256/BIP-GMAC verified.\n");
+}
+
+/* ==========================================================================
+ * Test 25: Milestone M7 - Wi-Fi 6E 6 GHz (WDI_BAND_ID_6000) Chanspecs & Reports
+ * ========================================================================== */
+
+static void test_m7_wifi6e_6ghz_band_chanspecs_and_indications(void)
+{
+    printf("[TEST 25] M7 Wi-Fi 6E 6 GHz (WDI_BAND_ID_6000) chanspecs, scan, connect & LSC...\n");
+
+    /* 1. 6 GHz UNII-5..8 PSC & 160 MHz chanspec encode/decode round-trip */
+    static const uint8_t k6gPsc[] = { 5U, 21U, 37U, 53U, 69U, 101U, 149U, 197U, 229U, 233U };
+    for (size_t i = 0U; i < sizeof(k6gPsc); i++) {
+        uint16_t cs20  = brcm_chanspec_encode(BRCM_WDI_BAND_ID_6000, k6gPsc[i], 20U);
+        uint16_t cs160 = brcm_chanspec_encode(BRCM_WDI_BAND_ID_6000, k6gPsc[i], 160U);
+        CHECK((cs20  & BRCM_CHSPEC_BAND_MASK) == BRCM_CHSPEC_BAND_6G);
+        CHECK((cs20  & BRCM_CHSPEC_BW_MASK)   == BRCM_CHSPEC_BW_20);
+        CHECK((cs20  & BRCM_CHSPEC_CH_MASK)   == k6gPsc[i]);
+        CHECK((cs160 & BRCM_CHSPEC_BAND_MASK) == BRCM_CHSPEC_BAND_6G);
+        CHECK((cs160 & BRCM_CHSPEC_BW_MASK)   == BRCM_CHSPEC_BW_160);
+        CHECK(brcm_chanspec_to_wdi_band(cs20)  == BRCM_WDI_BAND_ID_6000);
+        CHECK(brcm_chanspec_to_wdi_band(cs160) == BRCM_WDI_BAND_ID_6000);
+    }
+    CHECK(brcm_chanspec_to_wdi_band(brcm_chanspec_encode(BRCM_WDI_BAND_ID_2400, 6U, 20U))  == BRCM_WDI_BAND_ID_2400);
+    CHECK(brcm_chanspec_to_wdi_band(brcm_chanspec_encode(BRCM_WDI_BAND_ID_5000, 36U, 80U)) == BRCM_WDI_BAND_ID_5000);
+    CHECK(brcm_band_to_wdi_band(BRCM_BAND_6G) == BRCM_WDI_BAND_ID_6000);
+
+    /* 2. Scan request with WDI_BAND_ID_6000 encodes BRCM_CHSPEC_BAND_6G channels explicitly */
+    {
+        uint8_t ch_list[12], bc_body[32], scan_tlvs[64];
+        brcm_put_le32(ch_list + 0U, 5U);
+        brcm_put_le32(ch_list + 4U, 37U);
+        brcm_put_le32(ch_list + 8U, 229U);
+        brcm_put_le32(bc_body + 0U, BRCM_WDI_BAND_ID_6000);
+        size_t bcp = test_append_wdi_tlv(bc_body, sizeof(bc_body), 4U,
+                                         BRCM_WDI_TLV_CHANNEL_LIST, ch_list, sizeof(ch_list));
+        size_t sp  = test_append_wdi_tlv(scan_tlvs, sizeof(scan_tlvs), 0U,
+                                         BRCM_WDI_TLV_BAND_CHANNEL, bc_body, (uint16_t)bcp);
+        brcm_scan_params_t scan;
+        CHECK(brcm_wdi_parse_scan_req(scan_tlvs, sp, &scan) == BRCM_OK);
+        CHECK(scan.nchannels == 3U);
+        CHECK(scan.channels[0] == (BRCM_CHSPEC_BAND_6G | BRCM_CHSPEC_BW_20 | 5U));
+        CHECK(scan.channels[1] == (BRCM_CHSPEC_BAND_6G | BRCM_CHSPEC_BW_20 | 37U));
+        CHECK(scan.channels[2] == (BRCM_CHSPEC_BAND_6G | BRCM_CHSPEC_BW_20 | 229U));
+    }
+
+    /* 3. Connect request on 6 GHz channel 5 (overlaps 2.4 GHz channel 5!) preserves 6G band & chanspec */
+    {
+        uint8_t ch_info[8], bss_in[32], conn_in[64], req_buf[128];
+        brcm_put_le32(ch_info + 0U, 5U);
+        brcm_put_le32(ch_info + 4U, BRCM_WDI_BAND_ID_6000);
+        size_t bp = test_append_wdi_tlv(bss_in, sizeof(bss_in), 0U,
+                                        BRCM_WDI_TLV_BSS_ENTRY_CHANNEL_INFO, ch_info, sizeof(ch_info));
+        size_t cp = test_append_wdi_tlv(conn_in, sizeof(conn_in), 0U, BRCM_WDI_TLV_SSID, "WiFi6E", 6U);
+        size_t rp = 0U;
+        rp = test_append_wdi_tlv(req_buf, sizeof(req_buf), rp, BRCM_WDI_TLV_CONNECT_PARAMETERS, conn_in, (uint16_t)cp);
+        rp = test_append_wdi_tlv(req_buf, sizeof(req_buf), rp, BRCM_WDI_TLV_CONNECT_BSS_ENTRY, bss_in, (uint16_t)bp);
+
+        brcm_connect_params_t conn;
+        CHECK(brcm_wdi_parse_connect_req(req_buf, rp, &conn) == BRCM_OK);
+        CHECK(conn.chanspec == (BRCM_CHSPEC_BAND_6G | BRCM_CHSPEC_BW_20 | 5U));
+        CHECK(conn.band == BRCM_BAND_6G);
+    }
+
+    /* 4. LinkStateChangeEx on WDI_BAND_ID_6000 defaults to PSC channel 5 and 160 MHz width */
+    {
+        const uint8_t local_mac[6] = { 0x56U, 0xB3U, 0x9FU, 0xE8U, 0x62U, 0x54U };
+        const uint8_t peer_mac[6]  = { 0x02U, 0x11U, 0x22U, 0x33U, 0x44U, 0x55U };
+        uint8_t lsc_buf[128];
+        size_t lsc_len = 0U;
+        CHECK(brcm_wdi_build_link_state_change_ex(local_mac, peer_mac,
+                                                  2402000U, 2402000U, 95U,
+                                                  0U, BRCM_WDI_BAND_ID_6000, -48, 0U,
+                                                  lsc_buf, sizeof(lsc_buf), &lsc_len) == BRCM_OK);
+        const uint8_t *v = NULL;
+        uint16_t vl = 0U;
+        CHECK(test_find_wdi_tlv(lsc_buf, lsc_len, BRCM_WDI_TLV_LINK_INFO, &v, &vl) && vl == 40U);
+        CHECK(brcm_get_le32(v + 16U) == 5U);
+        CHECK(brcm_get_le32(v + 20U) == BRCM_WDI_BAND_ID_6000);
+        CHECK(brcm_get_le32(v + 28U) == 160U);
+    }
+
+    printf("  [PASS] M7 Wi-Fi 6E 6 GHz chanspecs, scan/connect parsing & LinkStateChangeEx verified.\n");
+}
+
+/* ==========================================================================
+ * Test 26: Milestone M7 - Roaming, SoftAP, P2P, PNO, WoWLAN & S0ix Retention
+ * ========================================================================== */
+
+static void test_m7_roam_softap_p2p_pno_wowl_and_s0ix(void)
+{
+    printf("[TEST 26] M7 Roaming, SoftAP, P2P Listen/Action, PNO, WoWLAN & S0ix fallback...\n");
+
+    const size_t dma_bytes = 2U * 1024U * 1024U;
+    uint8_t *dma_slab = (uint8_t *)alloc_dart_aligned(dma_bytes);
+
+    mock_wlan_hw_t hw;
+    memset(&hw, 0, sizeof(hw));
+    hw.chip_id            = BRCM_CHIP_ID_4387;
+    hw.chip_rev           = 7U;
+    hw.tcm_base           = 0x00740000U;
+    hw.tcm_size           = 0x00260000U;
+    hw.tcm                = (uint8_t *)calloc(1U, hw.tcm_size);
+    hw.host_dma           = dma_slab;
+    hw.host_iova_base     = MOCK_IOVA_BASE;
+    hw.host_dma_size      = dma_bytes;
+    hw.auto_boot_fw       = true;
+    hw.msgbuf_sim_enabled = true;
+    CHECK(hw.tcm != NULL);
+
+    brcm_device_t dev;
+    CHECK(brcm_device_init(&dev, BRCM_PCI_VENDOR_ID, BRCM_PCI_DEV_BCM4387_WLAN,
+                           0x10000U, 0x1000000U, &g_mock_wlan_ops, &hw) == BRCM_OK);
+    uint8_t raw_fw[64];
+    memset(raw_fw, 0x55, sizeof(raw_fw));
+    brcm_put_le32(raw_fw, 0xEA000008U);
+    brcm_fw_image_t fw_img;
+    CHECK(brcm_fw_parse_image(raw_fw, sizeof(raw_fw), &fw_img) == BRCM_OK);
+    uint8_t nv_blob[128];
+    size_t nv_len = 0U;
+    CHECK(brcm_nvram_encode("macaddr=56:b3:9f:e8:62:54\n", 26U, nv_blob, sizeof(nv_blob), &nv_len, NULL) == BRCM_OK);
+    brcm_pcie_shared_info_t shared;
+    CHECK(brcm_fw_upload_and_boot(&dev, &fw_img, nv_blob, nv_len, 50U, &shared) == BRCM_OK);
+    brcm_dma_pool_t pool;
+    CHECK(brcm_dma_pool_init(&pool, dma_slab, hw.host_iova_base, dma_bytes) == BRCM_OK);
+    brcm_msgbuf_t mb;
+    CHECK(brcm_msgbuf_init(&mb, &dev, &shared, &pool, NULL) == BRCM_OK);
+
+    const uint8_t *req_slot0 = (const uint8_t *)mb.ioctl_req_dma.vaddr;
+    uint16_t tid = 0U;
+    uint32_t cmds = 0U;
+    brcm_ioctl_result_t ires;
+
+    /* 1. Configurable Roaming Policy + WDI_TASK_ROAM reassoc */
+    {
+        brcm_roam_policy_t pol;
+        brcm_roam_default_policy(&pol);
+        CHECK(!pol.roam_off && pol.roam_trigger_dbm == -75 && pol.roam_delta_db == 10U);
+        CHECK(brcm_msgbuf_cmd_set_roam_policy(&mb, 0U, &pol, &cmds) == BRCM_OK && cmds == 3U);
+        for (uint32_t i = 0U; i < cmds; i++) {
+            CHECK(brcm_msgbuf_ioctl_poll_complete(&mb, &ires, NULL, 0U) == BRCM_OK);
+        }
+
+        pol.roam_off = true;
+        CHECK(brcm_msgbuf_cmd_set_roam_policy(&mb, 0U, &pol, &cmds) == BRCM_OK && cmds == 1U);
+        CHECK(brcm_msgbuf_ioctl_poll_complete(&mb, &ires, NULL, 0U) == BRCM_OK);
+
+        brcm_connect_params_t roam;
+        memset(&roam, 0, sizeof(roam));
+        memcpy(roam.ssid, "RoamESS", 7U);
+        roam.ssid_len = 7U;
+        roam.has_bssid = true;
+        roam.bssid[0] = 0x02U; roam.bssid[5] = 0x99U;
+        roam.chanspec = brcm_chanspec_encode(BRCM_WDI_BAND_ID_5000, 149U, 20U);
+        CHECK(brcm_msgbuf_cmd_reassoc(&mb, &roam, &tid) == BRCM_OK);
+        CHECK(strcmp((const char *)req_slot0, "reassoc") == 0);
+        CHECK(brcm_msgbuf_ioctl_poll_complete(&mb, &ires, NULL, 0U) == BRCM_OK);
+    }
+
+    /* 2. SoftAP: START_AP, SEND_AP_ASSOCIATION_RESPONSE (accept + reject), STOP_AP */
+    {
+        uint8_t ap_tlvs[128], sp_body[16], ch_info[8], a4[4];
+        memset(sp_body, 0, sizeof(sp_body));
+        brcm_put_le32(sp_body + 0U, 100U); /* beacon_period */
+        brcm_put_le32(sp_body + 4U, 2U);   /* dtim_period */
+        sp_body[8] = 1U;
+        brcm_put_le32(ch_info + 0U, 36U);
+        brcm_put_le32(ch_info + 4U, BRCM_WDI_BAND_ID_5000);
+        brcm_put_le32(a4, BRCM_WDI_AUTH_WPA3_SAE);
+        size_t p = 0U;
+        p = test_append_wdi_tlv(ap_tlvs, sizeof(ap_tlvs), p, BRCM_WDI_TLV_SSID, "AppleHotspot", 12U);
+        p = test_append_wdi_tlv(ap_tlvs, sizeof(ap_tlvs), p, BRCM_WDI_TLV_START_AP_PARAMETERS, sp_body, sizeof(sp_body));
+        p = test_append_wdi_tlv(ap_tlvs, sizeof(ap_tlvs), p, BRCM_WDI_TLV_BSS_ENTRY_CHANNEL_INFO, ch_info, sizeof(ch_info));
+        p = test_append_wdi_tlv(ap_tlvs, sizeof(ap_tlvs), p, BRCM_WDI_TLV_AUTH_ALGO_LIST, a4, 4U);
+
+        brcm_softap_params_t ap;
+        CHECK(brcm_wdi_parse_start_ap_req(ap_tlvs, p, &ap) == BRCM_OK);
+        CHECK(ap.ssid_len == 12U && ap.dtim_period == 2U && ap.channel == 36U && ap.band == BRCM_BAND_5G);
+        CHECK(ap.wpa_auth == BRCM_WPA_AUTH_SAE && ap.wsec == BRCM_WSEC_AES);
+
+        CHECK(brcm_msgbuf_cmd_start_ap(&mb, 0U, &ap, &cmds) == BRCM_OK && cmds >= 8U);
+        for (uint32_t i = 0U; i < cmds; i++) {
+            CHECK(brcm_msgbuf_ioctl_poll_complete(&mb, &ires, NULL, 0U) == BRCM_OK);
+        }
+
+        const uint8_t sta_mac[6] = { 0xAAU, 0xBBU, 0xCCU, 0x01U, 0x02U, 0x03U };
+        uint8_t ar_tlvs[64], ar_frame[8];
+        brcm_put_le16(ar_frame + 0U, 0x0411U);
+        brcm_put_le16(ar_frame + 2U, 0U);      /* accept */
+        brcm_put_le16(ar_frame + 4U, 0xC002U); /* AID */
+        ar_frame[6] = 0x01U; ar_frame[7] = 0x00U;
+        p = 0U;
+        p = test_append_wdi_tlv(ar_tlvs, sizeof(ar_tlvs), p, BRCM_WDI_TLV_PEER_MAC_ADDRESS, sta_mac, 6U);
+        p = test_append_wdi_tlv(ar_tlvs, sizeof(ar_tlvs), p, BRCM_WDI_TLV_ASSOC_RESPONSE_FRAME, ar_frame, sizeof(ar_frame));
+        brcm_ap_assoc_resp_t ap_resp;
+        CHECK(brcm_wdi_parse_ap_assoc_resp_req(ar_tlvs, p, &ap_resp) == BRCM_OK);
+        CHECK(ap_resp.has_peer_mac && ap_resp.status_code == 0U && ap_resp.aid == 0xC002U);
+        CHECK(brcm_msgbuf_cmd_send_ap_assoc_resp(&mb, 0U, &ap_resp, &tid) == BRCM_OK);
+        CHECK(strcmp((const char *)req_slot0, "mgmt_tx") == 0);
+        CHECK(brcm_msgbuf_ioctl_poll_complete(&mb, &ires, NULL, 0U) == BRCM_OK);
+
+        ap_resp.status_code = 17U; /* reject -> SCB deauth */
+        CHECK(brcm_msgbuf_cmd_send_ap_assoc_resp(&mb, 0U, &ap_resp, &tid) == BRCM_OK);
+        CHECK(brcm_msgbuf_ioctl_poll_complete(&mb, &ires, NULL, 0U) == BRCM_OK);
+
+        CHECK(brcm_msgbuf_cmd_stop_ap(&mb, 0U, &cmds) == BRCM_OK && cmds == 3U);
+        for (uint32_t i = 0U; i < cmds; i++) {
+            CHECK(brcm_msgbuf_ioctl_poll_complete(&mb, &ires, NULL, 0U) == BRCM_OK);
+        }
+    }
+
+    /* 3. Wi-Fi Direct (P2P) Listen + Action Frame TX */
+    {
+        uint8_t p2p_tlvs[64], st1 = 1U, ch4[4], dw4[4];
+        brcm_put_le32(ch4, 11U);
+        brcm_put_le32(dw4, 300U);
+        size_t p = 0U;
+        p = test_append_wdi_tlv(p2p_tlvs, sizeof(p2p_tlvs), p, BRCM_WDI_TLV_P2P_LISTEN_STATE, &st1, 1U);
+        p = test_append_wdi_tlv(p2p_tlvs, sizeof(p2p_tlvs), p, BRCM_WDI_TLV_P2P_CHANNEL_NUMBER, ch4, 4U);
+        p = test_append_wdi_tlv(p2p_tlvs, sizeof(p2p_tlvs), p, BRCM_WDI_TLV_SCAN_DWELL_TIME, dw4, 4U);
+
+        brcm_p2p_listen_params_t listen;
+        CHECK(brcm_wdi_parse_p2p_listen_req(p2p_tlvs, p, &listen) == BRCM_OK);
+        CHECK(listen.listen_state == 1U && listen.channel == 11U && listen.dwell_ms == 300U);
+        CHECK(brcm_msgbuf_cmd_p2p_listen(&mb, 0U, &listen, &cmds) == BRCM_OK && cmds == 2U);
+        for (uint32_t i = 0U; i < cmds; i++) {
+            CHECK(brcm_msgbuf_ioctl_poll_complete(&mb, &ires, NULL, 0U) == BRCM_OK);
+        }
+
+        uint8_t af_tlvs[64], af_hdr[12];
+        const uint8_t peer[6] = { 0x12U, 0x34U, 0x56U, 0x78U, 0x9AU, 0xBCU };
+        memcpy(af_hdr, peer, 6U);
+        af_hdr[6] = 7U; /* dialog_token */
+        af_hdr[7] = 0x04U; af_hdr[8] = 0x09U; af_hdr[9] = 0x50U; af_hdr[10] = 0x6FU; af_hdr[11] = 0x9AU;
+        p = 0U;
+        p = test_append_wdi_tlv(af_tlvs, sizeof(af_tlvs), p, BRCM_WDI_TLV_SEND_ACTION_FRAME_PARAMS, af_hdr, sizeof(af_hdr));
+        p = test_append_wdi_tlv(af_tlvs, sizeof(af_tlvs), p, BRCM_WDI_TLV_P2P_CHANNEL_NUMBER, ch4, 4U);
+
+        brcm_action_frame_params_t af;
+        CHECK(brcm_wdi_parse_action_frame_req(af_tlvs, p, false, &af) == BRCM_OK);
+        CHECK(af.has_peer_mac && memcmp(af.peer_mac, peer, 6U) == 0 && af.dialog_token == 7U && af.body_len == 5U);
+        CHECK(brcm_msgbuf_cmd_send_action_frame(&mb, 0U, &af, &tid) == BRCM_OK);
+        CHECK(strcmp((const char *)req_slot0, "mgmt_tx") == 0);
+        CHECK(brcm_msgbuf_ioctl_poll_complete(&mb, &ires, NULL, 0U) == BRCM_OK);
+    }
+
+    /* 4. PNO, WoWLAN Patterns & S0ix Retention + PCIe Link-Drop Cold Fallback */
+    {
+        uint8_t pno_tlvs[96], nlo_cfg[12];
+        brcm_put_le32(nlo_cfg + 0U, 20U);
+        brcm_put_le32(nlo_cfg + 4U, 4U);
+        brcm_put_le32(nlo_cfg + 8U, 90U);
+        size_t p = 0U;
+        p = test_append_wdi_tlv(pno_tlvs, sizeof(pno_tlvs), p, BRCM_WDI_TLV_NLO_CONFIG, nlo_cfg, sizeof(nlo_cfg));
+        p = test_append_wdi_tlv(pno_tlvs, sizeof(pno_tlvs), p, BRCM_WDI_TLV_SSID, "HomeWiFi", 8U);
+        p = test_append_wdi_tlv(pno_tlvs, sizeof(pno_tlvs), p, BRCM_WDI_TLV_SSID, "Office6E", 8U);
+
+        brcm_pno_params_t pno;
+        CHECK(brcm_wdi_parse_pno_req(pno_tlvs, p, &pno) == BRCM_OK);
+        CHECK(pno.enabled && pno.count == 2U && pno.fast_scan_period_s == 20U && pno.slow_scan_period_s == 90U);
+        CHECK(brcm_msgbuf_cmd_pno_start(&mb, 0U, &pno, &cmds) == BRCM_OK && cmds == 5U);
+        for (uint32_t i = 0U; i < cmds; i++) {
+            CHECK(brcm_msgbuf_ioctl_poll_complete(&mb, &ires, NULL, 0U) == BRCM_OK);
+        }
+        CHECK(brcm_msgbuf_cmd_pno_stop(&mb, 0U, &tid) == BRCM_OK);
+        CHECK(brcm_msgbuf_ioctl_poll_complete(&mb, &ires, NULL, 0U) == BRCM_OK);
+
+        /* WoWLAN bitmap pattern + remove + activate + clear */
+        uint8_t wol_body[24], wol_tlv[48];
+        memset(wol_body, 0, sizeof(wol_body));
+        brcm_put_le32(wol_body + 0U, 42U); /* pattern_id */
+        brcm_put_le16(wol_body + 4U, 14U); /* offset */
+        brcm_put_le16(wol_body + 6U, 2U);  /* mask_len */
+        brcm_put_le16(wol_body + 8U, 4U);  /* pattern_len */
+        wol_body[12] = 0xFFU; wol_body[13] = 0x0FU;
+        wol_body[14] = 0xDEU; wol_body[15] = 0xADU; wol_body[16] = 0xBEU; wol_body[17] = 0xEFU;
+        p = test_append_wdi_tlv(wol_tlv, sizeof(wol_tlv), 0U,
+                                BRCM_WDI_TLV_WAKE_PACKET_BITMAP_PATTERN, wol_body, 18U);
+        brcm_wol_pattern_t pat;
+        CHECK(brcm_wdi_parse_wol_pattern_req(wol_tlv, p, &pat) == BRCM_OK);
+        CHECK(pat.active && pat.kind == BRCM_WOL_KIND_BITMAP && pat.pattern_id == 42U &&
+              pat.offset == 14U && pat.mask_len == 2U && pat.pattern_len == 4U);
+        CHECK(brcm_msgbuf_cmd_wowl_add_pattern(&mb, 0U, &pat, &tid) == BRCM_OK);
+        CHECK(strcmp((const char *)req_slot0, "wowl_pattern") == 0);
+        CHECK(brcm_msgbuf_ioctl_poll_complete(&mb, &ires, NULL, 0U) == BRCM_OK);
+
+        uint8_t rm_id[4], rm_tlv[16];
+        brcm_put_le32(rm_id, 42U);
+        p = test_append_wdi_tlv(rm_tlv, sizeof(rm_tlv), 0U, BRCM_WDI_TLV_WAKE_PACKET_PATTERN_REMOVE, rm_id, 4U);
+        uint32_t parsed_rm = 0U;
+        CHECK(brcm_wdi_parse_wol_remove_req(rm_tlv, p, &parsed_rm) == BRCM_OK && parsed_rm == 42U);
+        CHECK(brcm_msgbuf_cmd_wowl_remove_pattern(&mb, 0U, parsed_rm, &tid) == BRCM_OK);
+        CHECK(brcm_msgbuf_ioctl_poll_complete(&mb, &ires, NULL, 0U) == BRCM_OK);
+
+        CHECK(brcm_msgbuf_cmd_wowl_configure(&mb, 0U, BRCM_WOWL_MAGIC_PKT | BRCM_WOWL_NET_PATTERN, &cmds) == BRCM_OK && cmds == 2U);
+        for (uint32_t i = 0U; i < cmds; i++) {
+            CHECK(brcm_msgbuf_ioctl_poll_complete(&mb, &ires, NULL, 0U) == BRCM_OK);
+        }
+        CHECK(brcm_msgbuf_cmd_wowl_clear(&mb, 0U, &cmds) == BRCM_OK && cmds == 2U);
+        for (uint32_t i = 0U; i < cmds; i++) {
+            CHECK(brcm_msgbuf_ioctl_poll_complete(&mb, &ires, NULL, 0U) == BRCM_OK);
+        }
+
+        /* S0ix alive check: true when PCIe link + BAR2 shared healthy, false on link drop */
+        CHECK(brcm_msgbuf_check_s0ix_alive(&mb));
+        hw.link_down = true;
+        CHECK(!brcm_msgbuf_check_s0ix_alive(&mb));
+        hw.link_down = false;
+        CHECK(brcm_msgbuf_check_s0ix_alive(&mb));
+    }
+
+    free(hw.tcm);
+    free(dma_slab);
+    printf("  [PASS] M7 Roaming, SoftAP, P2P, PNO, WoWLAN & S0ix link-drop fallback verified.\n");
+}
+
+/* ==========================================================================
+ * Test 27: Milestone M7 - BT SCO RX (0x03), Warm D0 Retention & 4388c2 Cleanup
+ * ========================================================================== */
+
+static void test_m7_bt_sco_rx_0x03_s0ix_retention_and_4388c2(void)
+{
+    printf("[TEST 27] M7 BT SCO RX (0x03), warm D0 retention, 4388c2 prefix & Mac16,13 kos-X0...\n");
+
+    /* 1. Verify BCM4388 default WLAN prefix is now "brcmfmac4388c2-pcie" (NOT a2!) */
+    const brcm_chip_profile_t *p4388 = brcm_lookup_pci_device(BRCM_PCI_VENDOR_ID, BRCM_PCI_DEV_BCM4388_WLAN);
+    CHECK(p4388 != NULL);
+    CHECK(strcmp(p4388->fw_prefix, "brcmfmac4388c2-pcie") == 0);
+
+    /* 2. Verify live Mac16,13 / J715AP "kos" / "kos-X0" blobs are found automatically */
+    {
+        static const char * const k_kos_files[] = {
+            "AppleWlanBt\\firmware\\brcm\\brcmfmac4388c2-pcie.apple,kos.bin",
+            "AppleWlanBt\\firmware\\brcm\\brcmfmac4388c2-pcie.apple,kos-X0.txt",
+            "AppleWlanBt\\firmware\\brcm\\brcmfmac4388c2-pcie.apple,kos.clmb",
+            "AppleWlanBt\\firmware\\brcm\\brcmfmac4388c2-pcie.apple,kos.txcb"
+        };
+        mock_4388_fs_t fs = { k_kos_files, sizeof(k_kos_files) / sizeof(k_kos_files[0]), 0U };
+        char matched[BRCM_FW_PATH_MAX_CHARS];
+        CHECK(brcm_fw_find_4388_candidate(BRCM_FW_BLOB_WLAN_FW, NULL, "Mac16,13", "J715AP", NULL,
+                                          mock_4388_probe, &fs, matched, sizeof(matched)));
+        CHECK(strcmp(matched, k_kos_files[0]) == 0);
+        CHECK(brcm_fw_find_4388_candidate(BRCM_FW_BLOB_WLAN_NVRAM, NULL, "Mac16,13", "J715AP", NULL,
+                                          mock_4388_probe, &fs, matched, sizeof(matched)));
+        CHECK(strcmp(matched, k_kos_files[1]) == 0);
+    }
+
+    /* 3. BT Converged IPC SCO RX (0x03) + pending check + peek + warm suspend/resume */
+    const size_t dma_bytes = 512U * 1024U;
+    uint8_t *dma_slab = (uint8_t *)alloc_dart_aligned(dma_bytes);
+
+    mock_bt_hw_t bthw;
+    memset(&bthw, 0, sizeof(bthw));
+    bthw.vendor_id       = BRCM_PCI_VENDOR_ID;
+    bthw.device_id       = BRCM_PCI_DEV_BCM4388_BT;
+    bthw.host_dma        = dma_slab;
+    bthw.host_iova_base  = 0x0000000A80000000ULL;
+    bthw.host_dma_size   = dma_bytes;
+    bthw.rti_sim_enabled = true;
+
+    brcm_device_t btdev;
+    CHECK(brcm_device_init(&btdev, BRCM_PCI_VENDOR_ID, BRCM_PCI_DEV_BCM4388_BT,
+                           BRCM_T6041_BT_BAR0_SIZE, BRCM_T6041_BT_BAR2_SIZE,
+                           &g_mock_bt_ops, &bthw) == BRCM_OK);
+    brcm_dma_pool_t pool;
+    CHECK(brcm_dma_pool_init(&pool, dma_slab, bthw.host_iova_base, dma_bytes) == BRCM_OK);
+
+    brcm_bt_config_t cfg;
+    brcm_bt_default_config(&cfg);
+    cfg.enable_sco = true;
+
+    brcm_bt_pcie_t bt;
+    CHECK(brcm_bt_init(&bt, &btdev, &pool, &cfg) == BRCM_OK);
+    uint32_t bs = 0U, rti = 0U;
+    CHECK(brcm_bt_rti_boot(&bt, bthw.host_iova_base + 0x40000U, 4096U, 100U, &bs, &rti) == BRCM_OK);
+    CHECK(bs == 2U && rti == 2U);
+    CHECK(brcm_bt_setup_rings(&bt, 100U) == BRCM_OK);
+
+    /* Inject D2H HFP/SCO audio packet directly into SCO_D2H ring */
+    uint8_t sco_raw[3U + 48U];
+    brcm_put_le16(sco_raw + 0U, 0x0042U); /* SCO connection handle */
+    sco_raw[2] = 48U;
+    for (uint8_t i = 0U; i < 48U; i++) {
+        sco_raw[3U + i] = (uint8_t)(0x30U + i);
+    }
+    mock_bt_deliver_d2h(&bthw, BRCM_BT_XFER_RING_SCO_D2H, sco_raw, (uint16_t)sizeof(sco_raw));
+
+    /* Poll into sco_q, verify brcm_bt_has_pending_completions() & brcm_bt_peek_sco_len()! */
+    CHECK(brcm_bt_poll_completions(&bt) >= 1U);
+    CHECK(bt.sco_q_count == 1U);
+    CHECK(brcm_bt_has_pending_completions(&bt));
+    uint16_t peek_len = 0U;
+    CHECK(brcm_bt_peek_sco_len(&bt, &peek_len) && peek_len == (3U + 48U));
+
+    uint16_t rx_h = 0U;
+    uint8_t  rx_len = 0U;
+    uint8_t  rx_buf[64];
+    CHECK(brcm_bt_sco_rx(&bt, &rx_h, rx_buf, sizeof(rx_buf), &rx_len) == BRCM_OK);
+    CHECK(rx_h == 0x0042U && rx_len == 48U && memcmp(rx_buf, sco_raw + 3U, 48U) == 0);
+    CHECK(!brcm_bt_peek_sco_len(&bt, &peek_len));
+
+    /* Warm D0 retention: suspend_retain -> QUIESCE; resume_check -> OK + AWAKE */
+    CHECK(brcm_bt_suspend_retain(&bt) == BRCM_OK);
+    CHECK(bthw.sleep_ctrl == BRCM_BT_SLEEP_QUIESCE);
+    CHECK(bt.rings_ready);
+    CHECK(brcm_bt_resume_check(&bt) == BRCM_OK);
+    CHECK(bthw.sleep_ctrl == BRCM_BT_SLEEP_AWAKE);
+
+    /* PCIe link drop across Dx -> resume_check returns BRCM_ERR_NOT_READY (triggers cold reload) */
+    bthw.link_down = true;
+    CHECK(brcm_bt_resume_check(&bt) == BRCM_ERR_NOT_READY);
+    bthw.link_down = false;
+
+    /* Firmware RTI reset across Dx -> resume_check returns BRCM_ERR_NOT_READY */
+    bthw.bar2_bootstage = 0U;
+    CHECK(brcm_bt_resume_check(&bt) == BRCM_ERR_NOT_READY);
+    bthw.bar2_bootstage = 2U;
+
+    CHECK(brcm_bt_shutdown(&bt) == BRCM_OK);
+    free(dma_slab);
+    printf("  [PASS] M7 BT SCO RX (0x03), warm D0 retention, 4388c2 prefix & kos-X0 verified.\n");
+}
+
+/* ==========================================================================
+ * Test 28: Milestone M7 - Windows WiFiCx / BTHX / INF / vcxproj Contract Audit
+ * ========================================================================== */
+
+static char *test_slurp_file(const char *rel_path)
+{
+    FILE *f = fopen(rel_path, "rb");
+    if (f == NULL) {
+        char alt[256];
+        int n = snprintf(alt, sizeof(alt), "drivers/apple-wlan-bt/%s", rel_path);
+        if (n > 0 && (size_t)n < sizeof(alt)) {
+            f = fopen(alt, "rb");
+        }
+    }
+    if (f == NULL) {
+        return NULL;
+    }
+    if (fseek(f, 0, SEEK_END) != 0) {
+        fclose(f);
+        return NULL;
+    }
+    long sz = ftell(f);
+    if (sz <= 0 || sz > 2 * 1024 * 1024L) {
+        fclose(f);
+        return NULL;
+    }
+    rewind(f);
+    char *buf = (char *)malloc((size_t)sz + 1U);
+    if (buf == NULL) {
+        fclose(f);
+        return NULL;
+    }
+    size_t rd = fread(buf, 1U, (size_t)sz, f);
+    fclose(f);
+    buf[rd] = '\0';
+    return buf;
+}
+
+static void test_m7_windows_source_and_packaging_contracts(void)
+{
+    printf("[TEST 28] M7 Windows WiFiCx/BTHX capabilities, handlers, INF & vcxproj contracts...\n");
+
+    char *wlan_src = test_slurp_file("win/apple_wlan_wificx.c");
+    CHECK(wlan_src != NULL);
+    CHECK(strstr(wlan_src, "devCaps.SAEAuthenticationSupported  = TRUE;") != NULL);
+    CHECK(strstr(wlan_src, "devCaps.ActionFramesSupported       = TRUE;") != NULL);
+    CHECK(strstr(wlan_src, "DOT11_AUTH_ALGO_WPA3_SAE") != NULL);
+    CHECK(strstr(wlan_src, "DOT11_AUTH_ALGO_WPA3_ENT") != NULL);
+    CHECK(strstr(wlan_src, "DOT11_AUTH_ALGO_WPA3_ENT_192") != NULL);
+    CHECK(strstr(wlan_src, "DOT11_AUTH_ALGO_OWE") != NULL);
+    CHECK(strstr(wlan_src, "DOT11_CIPHER_ALGO_GCMP_256") != NULL);
+    CHECK(strstr(wlan_src, "DOT11_CIPHER_ALGO_CCMP_256") != NULL);
+    CHECK(strstr(wlan_src, "DOT11_CIPHER_ALGO_BIP_GMAC_128") != NULL);
+    CHECK(strstr(wlan_src, "DOT11_CIPHER_ALGO_BIP_GMAC_256") != NULL);
+    CHECK(strstr(wlan_src, "WIFI_BAND_INFO bandList[3];") != NULL);
+    CHECK(strstr(wlan_src, "bandList[2].BandID               = WDI_BAND_ID_6000;") != NULL);
+    CHECK(strstr(wlan_src, "WifiDeviceSetWiFiDirectCapabilities") != NULL);
+    CHECK(strstr(wlan_src, "WDI_SET_SAE_AUTH_PARAMS") != NULL);
+    CHECK(strstr(wlan_src, "WDI_INDICATION_SAE_AUTH_PARAMS_NEEDED") != NULL);
+    CHECK(strstr(wlan_src, "APPLE_WLAN_WORK_ROAM") != NULL);
+    CHECK(strstr(wlan_src, "APPLE_WLAN_WORK_START_AP") != NULL);
+    CHECK(strstr(wlan_src, "APPLE_WLAN_WORK_STOP_AP") != NULL);
+    CHECK(strstr(wlan_src, "APPLE_WLAN_WORK_SEND_AP_ASSOC_RESP") != NULL);
+    CHECK(strstr(wlan_src, "APPLE_WLAN_WORK_P2P_LISTEN") != NULL);
+    CHECK(strstr(wlan_src, "APPLE_WLAN_WORK_SEND_ACTION_FRAME") != NULL);
+    CHECK(strstr(wlan_src, "APPLE_WLAN_WORK_PNO_START") != NULL);
+    CHECK(strstr(wlan_src, "APPLE_WLAN_WORK_WOL_ADD") != NULL);
+    CHECK(strstr(wlan_src, "APPLE_WLAN_WORK_SET_POWER_DX") != NULL);
+    CHECK(strstr(wlan_src, "brcm_msgbuf_check_s0ix_alive") != NULL);
+    free(wlan_src);
+
+    char *bt_src = test_slurp_file("win/apple_bt_pcie.c");
+    CHECK(bt_src != NULL);
+    CHECK(strstr(bt_src, "APPLE_BT_HCI_PKT_SCO_DATA") != NULL);
+    CHECK(strstr(bt_src, "PendingScoReadQueue") != NULL);
+    CHECK(strstr(bt_src, "BtTryCompleteOneScoRead") != NULL);
+    CHECK(strstr(bt_src, "brcm_bt_sco_rx(") != NULL);
+    CHECK(strstr(bt_src, "brcm_bt_suspend_retain(") != NULL);
+    CHECK(strstr(bt_src, "brcm_bt_resume_check(") != NULL);
+    free(bt_src);
+
+    char *wlan_inf = test_slurp_file("win/AppleWlanBt.inf");
+    CHECK(wlan_inf != NULL);
+    CHECK(strstr(wlan_inf, "12/08/2026,1.0.0.24") != NULL);
+    CHECK(strstr(wlan_inf, "PCI\\VEN_14E4&DEV_4434") != NULL);
+    CHECK(strstr(wlan_inf, "PCI\\VEN_14E4&DEV_5F72") != NULL);
+    free(wlan_inf);
+
+    char *wlan_proj = test_slurp_file("win/AppleWlanBt.vcxproj");
+    CHECK(wlan_proj != NULL);
+    CHECK(strstr(wlan_proj, "<TimeStamp>1.0.0.24</TimeStamp>") != NULL);
+    free(wlan_proj);
+
+    char *bt_inf = test_slurp_file("win_bt/AppleBt.inf");
+    CHECK(bt_inf != NULL);
+    CHECK(strstr(bt_inf, "12/08/2026,1.0.0.21") != NULL);
+    CHECK(strstr(bt_inf, "PCI\\VEN_14E4&DEV_5F72") != NULL);
+    free(bt_inf);
+
+    char *bt_proj = test_slurp_file("win_bt/AppleBt.vcxproj");
+    CHECK(bt_proj != NULL);
+    CHECK(strstr(bt_proj, "<TimeStamp>1.0.0.21</TimeStamp>") != NULL);
+    free(bt_proj);
+
+    printf("  [PASS] M7 Windows WiFiCx/BTHX capabilities, handlers, INF & vcxproj contracts verified.\n");
+}
+
 int main(void)
 {
     printf("=== Apple Broadcom BCM4387/BCM4388/BCM4378 WLAN + BT PCIe Driver Core Tests ===\n");
@@ -7225,6 +8076,11 @@ int main(void)
     test_wcc_10021_fw_sup_quirk_trap_detect_recovery_and_console();
     test_wcc_10022_wpa2_eapol_assoc_ies_deferral_and_keys();
     test_bcm4388_multi_board_codename_resolution();
-    printf("=== ALL TESTS PASSED (23/23 suites, 0 errors) ===\n");
+    test_m7_wpa3_sae_owe_wpa3ent_and_modern_ciphers();
+    test_m7_wifi6e_6ghz_band_chanspecs_and_indications();
+    test_m7_roam_softap_p2p_pno_wowl_and_s0ix();
+    test_m7_bt_sco_rx_0x03_s0ix_retention_and_4388c2();
+    test_m7_windows_source_and_packaging_contracts();
+    printf("=== ALL TESTS PASSED (28/28 suites, 0 errors) ===\n");
     return 0;
 }

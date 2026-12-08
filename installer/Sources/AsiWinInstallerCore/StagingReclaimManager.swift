@@ -230,7 +230,7 @@ public enum StagingReclaimManager {
             stagingVolumeName: plan.stagingVolumeName,
             stagingSizeBytes: plan.stagingBytes,
             win11SizeBytes: plan.win11Bytes,
-            bootBinName: hardware?.socProfile.bootBinName ?? "asiwin-t8112-boot.bin",
+            bootBinName: StubOSManager.bootBinName(forSocId: hardware?.socProfile.socId),
             el2FlagsHex: options.computedEl2FlagsHex,
             expectedCompletionMarkerPath: completionMarkerFileName,
             expectedWinEspMarkerPath: winEspCompletionFlagRelativePath,
@@ -512,6 +512,7 @@ public enum StagingReclaimManager {
         options: InstallOptions,
         image: WindowsImageInfo? = nil,
         identity: IODeviceTreeIdentity? = nil,
+        bootBinSourceURL: URL? = nil,
         homeDirectory: URL = FileManager.default.homeDirectoryForCurrentUser,
         stagingMetaDirectory: URL
     ) throws -> InstalledStagingArtifacts {
@@ -561,13 +562,21 @@ public enum StagingReclaimManager {
         let startnetCmd = Phase2DeployGenerator.renderWinPEStartnetCmd()
 
         // Generate AsiWin APFS Stub OS metadata & /Volumes/AsiWin/setup_1tr.sh
+        // (Blocks hollow APFS stub creation on macOS 26+ unless options.confirmRealMacOSVolumeGroup is true.)
+        var supportedModels = StubOSManager.defaultSupportedModels
+        if let model = hardware?.modelIdentifier, !model.isEmpty, !supportedModels.contains(model) {
+            supportedModels.append(model)
+        }
         _ = try StubOSManager.materializeStubOSFiles(
             at: stubMetaDir,
-            bootBinName: hardware?.socProfile.bootBinName ?? "asiwin-t8112-boot.bin",
+            bootBinName: state.bootBinName,
+            socId: state.socId,
             macOSVersion: hardware?.macOSVersion ?? "15.2",
             macOSBuild: hardware?.macOSBuild ?? "24C101",
-            supportedModels: ["Mac14,2", "Mac14,15", hardware?.modelIdentifier ?? "Mac14,2"],
-            winFlagsHex: options.standaloneWinFlagsHex
+            supportedModels: supportedModels,
+            winFlagsHex: options.standaloneWinFlagsHex,
+            bootBinSourceURL: bootBinSourceURL,
+            confirmRealVolumeGroup: options.confirmRealMacOSVolumeGroup
         )
 
         try reclaimScript.write(to: scriptURL, atomically: true, encoding: .utf8)

@@ -6,6 +6,7 @@
  * Verified against:
  *  - hardware/t6041_mac16_5.h & hardware/t6041_mac16_5.json (live Mac16,5 IODT)
  *  - hardware/t8112_mac14_2.h & hardware/t8112_mac14_2.json (live Mac14,2 ADT)
+ *  - Live Mac16,13 (J715AP / T8132 Donan) IODT capture (sgx, disp0/dcp, dispext0..1/dcpext0..1)
  *  - hardware/soc_profiles.json (T8103, T8112, T6020, T6021, T8132, T6040, T6041)
  *  - source/windows-on-m1-main/drivers/apple-agx/shared/include/j313_agx_g2.generated.h
  *  - source/mesa-main/src/asahi/lib/agx_device.c
@@ -102,7 +103,9 @@ static const agx_hw_profile_t k_agx_profiles[AGX_PROFILE_COUNT] = {
         .irqs                  = { 563u, 579u, 5u, 4u },
         .capabilities          = AGX_CAP_SUPPORTS_64KB_PAGES |
                                  AGX_CAP_UAT_LARGE_PAGES |
-                                 AGX_CAP_COHERENT_UNIFIED_MEM,
+                                 AGX_CAP_COHERENT_UNIFIED_MEM |
+                                 AGX_CAP_EXTERNAL_DCP |
+                                 AGX_CAP_DP_AUDIO_INFOFRAME,
         .power = {
             .min_pstate            = 1u,
             .boot_pstate           = 3u, /* 720 MHz (~56% of 1278 MHz turbo) */
@@ -130,6 +133,13 @@ static const agx_hw_profile_t k_agx_profiles[AGX_PROFILE_COUNT] = {
                 {  924u, 718u, 780u,  4200u }, /* P4: Nominal */
                 { 1128u, 793u, 830u,  7100u }, /* P5 */
                 { 1278u, 881u, 900u, 10800u }  /* P6: P-max Turbo */
+            }
+        },
+        .display = {
+            .internal       = { { 0ULL, 0ULL }, { 0ULL, 0ULL }, { 0ULL, 0ULL }, { 0ULL, 0ULL }, 0u, true },
+            .ext_pipe_count = 1u,
+            .ext            = {
+                { { 0ULL, 0ULL }, { 0ULL, 0ULL }, { 0ULL, 0ULL }, { 0ULL, 0ULL }, 0u, true }
             }
         }
     },
@@ -167,7 +177,9 @@ static const agx_hw_profile_t k_agx_profiles[AGX_PROFILE_COUNT] = {
         .irqs                  = { 697u, 714u, 5u, 4u }, /* AIC2 697..713 + EL2 SPI 714 */
         .capabilities          = AGX_CAP_SUPPORTS_64KB_PAGES |
                                  AGX_CAP_UAT_LARGE_PAGES |
-                                 AGX_CAP_COHERENT_UNIFIED_MEM,
+                                 AGX_CAP_COHERENT_UNIFIED_MEM |
+                                 AGX_CAP_EXTERNAL_DCP |
+                                 AGX_CAP_DP_AUDIO_INFOFRAME,
         .power = {
             .min_pstate            = 1u,
             .boot_pstate           = 4u, /* 796 MHz (~57% of 1398 MHz turbo) */
@@ -197,6 +209,28 @@ static const agx_hw_profile_t k_agx_profiles[AGX_PROFILE_COUNT] = {
                 { 1140u, 775u, 830u,  7800u }, /* P6 */
                 { 1270u, 835u, 870u, 10600u }, /* P7 */
                 { 1398u, 905u, 920u, 13600u }  /* P8: P-max Turbo */
+            }
+        },
+        /* Verified live Mac14,2 (T8112) disp0/dcp + dispext0/dcpext MMIO windows */
+        .display = {
+            .internal = {
+                .disp         = { 0x230000000ULL, 0x61C000ULL },
+                .dcp          = { 0x231C00000ULL, 0x6C000ULL },
+                .dart_disp    = { 0x231304000ULL, 0x4000ULL },
+                .dart_dcp     = { 0x23130C000ULL, 0x4000ULL },
+                .dcp_irq_recv = 538u,
+                .present      = true
+            },
+            .ext_pipe_count = 1u,
+            .ext = {
+                {
+                    .disp         = { 0x270000000ULL, 0x61C000ULL },
+                    .dcp          = { 0x271C00000ULL, 0x6C000ULL },
+                    .dart_disp    = { 0x271304000ULL, 0x4000ULL },
+                    .dart_dcp     = { 0x27130C000ULL, 0x4000ULL },
+                    .dcp_irq_recv = 581u,
+                    .present      = true
+                }
             }
         }
     },
@@ -237,7 +271,10 @@ static const agx_hw_profile_t k_agx_profiles[AGX_PROFILE_COUNT] = {
                                  AGX_CAP_UAT_42BIT_PA |
                                  AGX_CAP_UAT_LARGE_PAGES |
                                  AGX_CAP_COHERENT_UNIFIED_MEM |
-                                 AGX_CAP_PROMOTION_120HZ,
+                                 AGX_CAP_PROMOTION_120HZ |
+                                 AGX_CAP_HDR10_PQ |
+                                 AGX_CAP_EXTERNAL_DCP |
+                                 AGX_CAP_DP_AUDIO_INFOFRAME,
         .power = {
             .min_pstate            = 1u,
             .boot_pstate           = 6u, /* 822 MHz (~59% of 1398 MHz turbo) */
@@ -273,6 +310,14 @@ static const agx_hw_profile_t k_agx_profiles[AGX_PROFILE_COUNT] = {
                 { 1272u, 844u, 875u, 21600u },
                 { 1338u, 876u, 900u, 24800u },
                 { 1398u, 910u, 925u, 27500u }  /* P-max Turbo */
+            }
+        },
+        .display = {
+            .internal       = { { 0ULL, 0ULL }, { 0ULL, 0ULL }, { 0ULL, 0ULL }, { 0ULL, 0ULL }, 0u, true },
+            .ext_pipe_count = 2u,
+            .ext            = {
+                { { 0ULL, 0ULL }, { 0ULL, 0ULL }, { 0ULL, 0ULL }, { 0ULL, 0ULL }, 0u, true },
+                { { 0ULL, 0ULL }, { 0ULL, 0ULL }, { 0ULL, 0ULL }, { 0ULL, 0ULL }, 0u, true }
             }
         }
     },
@@ -313,7 +358,10 @@ static const agx_hw_profile_t k_agx_profiles[AGX_PROFILE_COUNT] = {
                                  AGX_CAP_UAT_42BIT_PA |
                                  AGX_CAP_UAT_LARGE_PAGES |
                                  AGX_CAP_COHERENT_UNIFIED_MEM |
-                                 AGX_CAP_PROMOTION_120HZ,
+                                 AGX_CAP_PROMOTION_120HZ |
+                                 AGX_CAP_HDR10_PQ |
+                                 AGX_CAP_EXTERNAL_DCP |
+                                 AGX_CAP_DP_AUDIO_INFOFRAME,
         .power = {
             .min_pstate            = 1u,
             .boot_pstate           = 6u, /* 822 MHz (~59% of 1398 MHz turbo) */
@@ -350,9 +398,23 @@ static const agx_hw_profile_t k_agx_profiles[AGX_PROFILE_COUNT] = {
                 { 1338u, 876u, 900u, 48000u },
                 { 1398u, 910u, 925u, 54000u }  /* P-max Turbo */
             }
+        },
+        .display = {
+            .internal       = { { 0ULL, 0ULL }, { 0ULL, 0ULL }, { 0ULL, 0ULL }, { 0ULL, 0ULL }, 0u, true },
+            .ext_pipe_count = 3u,
+            .ext            = {
+                { { 0ULL, 0ULL }, { 0ULL, 0ULL }, { 0ULL, 0ULL }, { 0ULL, 0ULL }, 0u, true },
+                { { 0ULL, 0ULL }, { 0ULL, 0ULL }, { 0ULL, 0ULL }, { 0ULL, 0ULL }, 0u, true },
+                { { 0ULL, 0ULL }, { 0ULL, 0ULL }, { 0ULL, 0ULL }, { 0ULL, 0ULL }, 0u, true }
+            }
         }
     },
-    /* AGX_PROFILE_G16G_T8132: Apple M4 (Donan / Mac16,1/Mac16,10) */
+    /* AGX_PROFILE_G16G_T8132: Apple M4 (Donan / Mac16,1/Mac16,10/Mac16,12/Mac16,13)
+     * Live Mac16,13 (J715AP) IODT verified MMIO:
+     *   sgx=0x300000000(sz 0x4000000), sgx_aux=0x300D00000(sz 0x180000)
+     *   disp0=0x308000000/dcp=0x30AE00000 (dart-disp0 0x30A300000, dart-dcp 0x30A340000)
+     *   dispext0=0x284000000/dcpext0=0x286E00000 (dart 0x286300000/0x286340000)
+     *   dispext1=0x488000000/dcpext1=0x48AE00000 (dart 0x48A300000/0x48A340000) */
     {
         .id                    = AGX_PROFILE_G16G_T8132,
         .chip_id               = 0x8132u,
@@ -379,11 +441,11 @@ static const agx_hw_profile_t k_agx_profiles[AGX_PROFILE_COUNT] = {
         .core_mask_reg_offset  = 0x00D01500u,
         .rtkit_private_vm_base = 0xFFFFFC0000000000ULL,
         .rtkit_private_vm_size = 0x2000000000ULL,
-        .sgx                   = { 0x204000000ULL, 0x3758000ULL },
-        .sgx_aux               = { 0x204D00000ULL, 0x16C000ULL },
-        .gfx_asc               = { 0x206400000ULL, 0x88000ULL },
-        .gfx_asc_aux           = { 0x206050000ULL, 0x60000ULL },
-        .irqs                  = { 900u, 926u, 8u, 4u },
+        .sgx                   = { 0x300000000ULL, 0x4000000ULL },
+        .sgx_aux               = { 0x300D00000ULL, 0x180000ULL },
+        .gfx_asc               = { 0x302600000ULL, 0x88000ULL },
+        .gfx_asc_aux           = { 0x302050000ULL, 0x60000ULL },
+        .irqs                  = { 975u, 999u, 8u, 4u }, /* Live Mac16,13 sgx AIC3 975..999 */
         .capabilities          = AGX_CAP_SUPPORTS_64KB_PAGES |
                                  AGX_CAP_64BIT_ATOMICS |
                                  AGX_CAP_SM_6_6 |
@@ -394,7 +456,10 @@ static const agx_hw_profile_t k_agx_profiles[AGX_PROFILE_COUNT] = {
                                  AGX_CAP_ASCWRAP_V6 |
                                  AGX_CAP_UAT_LARGE_PAGES |
                                  AGX_CAP_COHERENT_UNIFIED_MEM |
-                                 AGX_CAP_PROMOTION_120HZ,
+                                 AGX_CAP_PROMOTION_120HZ |
+                                 AGX_CAP_HDR10_PQ |
+                                 AGX_CAP_EXTERNAL_DCP |
+                                 AGX_CAP_DP_AUDIO_INFOFRAME,
         .power = {
             .min_pstate            = 1u,
             .boot_pstate           = 7u,  /* 888 MHz (~60% of 1470 MHz turbo) */
@@ -431,6 +496,35 @@ static const agx_hw_profile_t k_agx_profiles[AGX_PROFILE_COUNT] = {
                 { 1326u, 836u, 855u, 12300u },
                 { 1398u, 868u, 875u, 13800u },
                 { 1470u, 902u, 900u, 15200u }  /* P-max Turbo */
+            }
+        },
+        .display = {
+            .internal = {
+                .disp         = { 0x308000000ULL, 0xC20000ULL },
+                .dcp          = { 0x30AE00000ULL, 0x88000ULL },
+                .dart_disp    = { 0x30A300000ULL, 0xC000ULL },
+                .dart_dcp     = { 0x30A340000ULL, 0x20000ULL },
+                .dcp_irq_recv = 656u,
+                .present      = true
+            },
+            .ext_pipe_count = 2u,
+            .ext = {
+                {
+                    .disp         = { 0x284000000ULL, 0xC20000ULL },
+                    .dcp          = { 0x286E00000ULL, 0x88000ULL },
+                    .dart_disp    = { 0x286300000ULL, 0xC000ULL },
+                    .dart_dcp     = { 0x286340000ULL, 0x20000ULL },
+                    .dcp_irq_recv = 734u,
+                    .present      = true
+                },
+                {
+                    .disp         = { 0x488000000ULL, 0xC20000ULL },
+                    .dcp          = { 0x48AE00000ULL, 0x88000ULL },
+                    .dart_disp    = { 0x48A300000ULL, 0xC000ULL },
+                    .dart_dcp     = { 0x48A340000ULL, 0x20000ULL },
+                    .dcp_irq_recv = 806u,
+                    .present      = true
+                }
             }
         }
     },
@@ -477,7 +571,10 @@ static const agx_hw_profile_t k_agx_profiles[AGX_PROFILE_COUNT] = {
                                  AGX_CAP_ASCWRAP_V6 |
                                  AGX_CAP_UAT_LARGE_PAGES |
                                  AGX_CAP_COHERENT_UNIFIED_MEM |
-                                 AGX_CAP_PROMOTION_120HZ,
+                                 AGX_CAP_PROMOTION_120HZ |
+                                 AGX_CAP_HDR10_PQ |
+                                 AGX_CAP_EXTERNAL_DCP |
+                                 AGX_CAP_DP_AUDIO_INFOFRAME,
         .power = {
             .min_pstate            = 1u,
             .boot_pstate           = 7u,  /* 942 MHz (~60% of 1578 MHz turbo) */
@@ -514,6 +611,52 @@ static const agx_hw_profile_t k_agx_profiles[AGX_PROFILE_COUNT] = {
                 { 1422u, 854u, 868u, 54200u },
                 { 1500u, 888u, 890u, 61000u },
                 { 1578u, 922u, 915u, 67200u }  /* P-max Turbo */
+            }
+        },
+        /* Verified live Mac16,5 (T6041) disp0/dcp + dispext0..3/dcpext0..3 MMIO windows */
+        .display = {
+            .internal = {
+                .disp         = { 0x400000000ULL, 0x4000000ULL },
+                .dcp          = { 0x402E00000ULL, 0x88000ULL },
+                .dart_disp    = { 0x402300000ULL, 0xC000ULL },
+                .dart_dcp     = { 0x402340000ULL, 0x20000ULL },
+                .dcp_irq_recv = 0u,
+                .present      = true
+            },
+            .ext_pipe_count = 4u,
+            .ext = {
+                {
+                    .disp         = { 0x3A0000000ULL, 0x4000000ULL },
+                    .dcp          = { 0x3A2E00000ULL, 0x88000ULL },
+                    .dart_disp    = { 0x3A2300000ULL, 0xC000ULL },
+                    .dart_dcp     = { 0x3A2340000ULL, 0x20000ULL },
+                    .dcp_irq_recv = 0u,
+                    .present      = true
+                },
+                {
+                    .disp         = { 0x600000000ULL, 0x4000000ULL },
+                    .dcp          = { 0x602E00000ULL, 0x88000ULL },
+                    .dart_disp    = { 0x602300000ULL, 0xC000ULL },
+                    .dart_dcp     = { 0x602340000ULL, 0x20000ULL },
+                    .dcp_irq_recv = 0u,
+                    .present      = true
+                },
+                {
+                    .disp         = { 0x604000000ULL, 0x4000000ULL },
+                    .dcp          = { 0x606E00000ULL, 0x88000ULL },
+                    .dart_disp    = { 0x606300000ULL, 0xC000ULL },
+                    .dart_dcp     = { 0x606340000ULL, 0x20000ULL },
+                    .dcp_irq_recv = 0u,
+                    .present      = true
+                },
+                {
+                    .disp         = { 0x304000000ULL, 0x4000000ULL },
+                    .dcp          = { 0x306E00000ULL, 0x88000ULL },
+                    .dart_disp    = { 0x306300000ULL, 0xC000ULL },
+                    .dart_dcp     = { 0x306340000ULL, 0x20000ULL },
+                    .dcp_irq_recv = 0u,
+                    .present      = true
+                }
             }
         }
     },
@@ -560,7 +703,10 @@ static const agx_hw_profile_t k_agx_profiles[AGX_PROFILE_COUNT] = {
                                  AGX_CAP_ASCWRAP_V6 |
                                  AGX_CAP_UAT_LARGE_PAGES |
                                  AGX_CAP_COHERENT_UNIFIED_MEM |
-                                 AGX_CAP_PROMOTION_120HZ,
+                                 AGX_CAP_PROMOTION_120HZ |
+                                 AGX_CAP_HDR10_PQ |
+                                 AGX_CAP_EXTERNAL_DCP |
+                                 AGX_CAP_DP_AUDIO_INFOFRAME,
         .power = {
             .min_pstate            = 1u,
             .boot_pstate           = 7u,  /* 942 MHz (~60% of 1578 MHz turbo) */
@@ -597,6 +743,44 @@ static const agx_hw_profile_t k_agx_profiles[AGX_PROFILE_COUNT] = {
                 { 1422u, 854u, 868u, 30300u },
                 { 1500u, 888u, 890u, 34200u },
                 { 1578u, 922u, 915u, 37600u }  /* P-max Turbo */
+            }
+        },
+        /* Brava Chop (T6040): internal + up to 3 external pipes (provisional pending live T6040 ADT) */
+        .display = {
+            .internal = {
+                .disp         = { 0x400000000ULL, 0x4000000ULL },
+                .dcp          = { 0x402E00000ULL, 0x88000ULL },
+                .dart_disp    = { 0x402300000ULL, 0xC000ULL },
+                .dart_dcp     = { 0x402340000ULL, 0x20000ULL },
+                .dcp_irq_recv = 0u,
+                .present      = true
+            },
+            .ext_pipe_count = 3u,
+            .ext = {
+                {
+                    .disp         = { 0x3A0000000ULL, 0x4000000ULL },
+                    .dcp          = { 0x3A2E00000ULL, 0x88000ULL },
+                    .dart_disp    = { 0x3A2300000ULL, 0xC000ULL },
+                    .dart_dcp     = { 0x3A2340000ULL, 0x20000ULL },
+                    .dcp_irq_recv = 0u,
+                    .present      = true
+                },
+                {
+                    .disp         = { 0x600000000ULL, 0x4000000ULL },
+                    .dcp          = { 0x602E00000ULL, 0x88000ULL },
+                    .dart_disp    = { 0x602300000ULL, 0xC000ULL },
+                    .dart_dcp     = { 0x602340000ULL, 0x20000ULL },
+                    .dcp_irq_recv = 0u,
+                    .present      = true
+                },
+                {
+                    .disp         = { 0x604000000ULL, 0x4000000ULL },
+                    .dcp          = { 0x606E00000ULL, 0x88000ULL },
+                    .dart_disp    = { 0x606300000ULL, 0xC000ULL },
+                    .dart_dcp     = { 0x606340000ULL, 0x20000ULL },
+                    .dcp_irq_recv = 0u,
+                    .present      = true
+                }
             }
         }
     }
@@ -737,7 +921,7 @@ const agx_hw_profile_t *agx_hw_profile_detect(
         }
     }
 
-    /* 3. Unique MMIO (base + size) match (disambiguates T8132 0x3758000 at 0x204000000) */
+    /* 3. Unique MMIO (base + size) match (disambiguates T8132 0x300000000 vs T604x 0x288000000) */
     if (mmio_bases != NULL && mmio_sizes != NULL) {
         for (uint32_t i = 0u; i < mmio_count; ++i) {
             const uint64_t base = mmio_bases[i];
@@ -852,6 +1036,32 @@ static bool agx_power_spec_validate(const agx_hw_profile_t *p) {
     return true;
 }
 
+static bool agx_dcp_pipe_validate(const agx_dcp_pipe_hw_t *pipe) {
+    if (pipe == NULL) {
+        return false;
+    }
+    if (!pipe->present) {
+        return true;
+    }
+    if (pipe->disp.size != 0ULL &&
+        (pipe->disp.base == 0ULL || (pipe->disp.base & 0x3FFFULL) != 0ULL)) {
+        return false;
+    }
+    if (pipe->dcp.size != 0ULL &&
+        (pipe->dcp.base == 0ULL || (pipe->dcp.base & 0x3FFFULL) != 0ULL)) {
+        return false;
+    }
+    if (pipe->dart_disp.size != 0ULL &&
+        (pipe->dart_disp.base == 0ULL || (pipe->dart_disp.base & 0x3FFFULL) != 0ULL)) {
+        return false;
+    }
+    if (pipe->dart_dcp.size != 0ULL &&
+        (pipe->dart_dcp.base == 0ULL || (pipe->dart_dcp.base & 0x3FFFULL) != 0ULL)) {
+        return false;
+    }
+    return true;
+}
+
 bool agx_hw_profile_validate(const agx_hw_profile_t *p) {
     if (p == NULL) {
         return false;
@@ -907,6 +1117,16 @@ bool agx_hw_profile_validate(const agx_hw_profile_t *p) {
     if (!agx_power_spec_validate(p)) {
         return false;
     }
+    if (!p->display.internal.present ||
+        p->display.ext_pipe_count > AGX_HW_MAX_EXT_DISPLAY_PIPES ||
+        !agx_dcp_pipe_validate(&p->display.internal)) {
+        return false;
+    }
+    for (uint32_t i = 0u; i < p->display.ext_pipe_count; ++i) {
+        if (!p->display.ext[i].present || !agx_dcp_pipe_validate(&p->display.ext[i])) {
+            return false;
+        }
+    }
     return true;
 }
 
@@ -928,9 +1148,160 @@ bool agx_hw_profile_mmio_contains(const agx_hw_profile_t *p,
            agx_window_contains(&p->gfx_asc_aux, phys_addr, size);
 }
 
+static bool agx_dcp_pipe_contains(const agx_dcp_pipe_hw_t *pipe,
+                                  uint64_t phys_addr, uint64_t size) {
+    if (pipe == NULL || !pipe->present) {
+        return false;
+    }
+    return agx_window_contains(&pipe->disp, phys_addr, size) ||
+           agx_window_contains(&pipe->dcp, phys_addr, size) ||
+           agx_window_contains(&pipe->dart_disp, phys_addr, size) ||
+           agx_window_contains(&pipe->dart_dcp, phys_addr, size);
+}
+
+bool agx_hw_profile_display_mmio_contains(const agx_hw_profile_t *p,
+                                          uint64_t phys_addr, uint64_t size) {
+    if (p == NULL || size == 0ULL) {
+        return false;
+    }
+    if (agx_dcp_pipe_contains(&p->display.internal, phys_addr, size)) {
+        return true;
+    }
+    const uint32_t ext_n = (p->display.ext_pipe_count <= AGX_HW_MAX_EXT_DISPLAY_PIPES)
+                               ? p->display.ext_pipe_count
+                               : AGX_HW_MAX_EXT_DISPLAY_PIPES;
+    for (uint32_t i = 0u; i < ext_n; ++i) {
+        if (agx_dcp_pipe_contains(&p->display.ext[i], phys_addr, size)) {
+            return true;
+        }
+    }
+    return false;
+}
+
+const agx_dcp_pipe_hw_t *agx_hw_profile_get_dcp_pipe(
+    const agx_hw_profile_t *p, uint32_t target_id) {
+    if (p == NULL) {
+        return NULL;
+    }
+    if (target_id == 0u) {
+        return p->display.internal.present ? &p->display.internal : NULL;
+    }
+    const uint32_t ext_idx = target_id - 1u;
+    if (ext_idx >= p->display.ext_pipe_count ||
+        ext_idx >= AGX_HW_MAX_EXT_DISPLAY_PIPES) {
+        return NULL;
+    }
+    return p->display.ext[ext_idx].present ? &p->display.ext[ext_idx] : NULL;
+}
+
 bool agx_hw_profile_irq_in_range(const agx_hw_profile_t *p, uint32_t irq) {
     if (p == NULL) {
         return false;
     }
     return irq >= p->irqs.first_irq && irq <= p->irqs.last_irq;
+}
+
+/* ==========================================================================
+ * CTA-861 DCP Audio InfoFrame Builder/Validator & DP Link Bandwidth Math
+ * ========================================================================== */
+
+static uint8_t agx_cta_sample_freq_code(uint32_t rate_hz) {
+    switch (rate_hz) {
+        case 32000u:  return 1u;
+        case 44100u:  return 2u;
+        case 48000u:  return 3u;
+        case 88200u:  return 4u;
+        case 96000u:  return 5u;
+        case 176400u: return 6u;
+        case 192000u: return 7u;
+        default:      return 0xFFu;
+    }
+}
+
+static uint8_t agx_cta_sample_size_code(uint8_t bits) {
+    switch (bits) {
+        case 16u: return 1u;
+        case 20u: return 2u;
+        case 24u: return 3u;
+        default:  return 0xFFu;
+    }
+}
+
+bool agx_dcp_audio_build_infoframe(uint32_t sample_rate_hz,
+                                   uint8_t channels,
+                                   uint8_t bits_per_sample,
+                                   uint8_t channel_alloc,
+                                   agx_dcp_audio_infoframe_t *out_frame) {
+    if (out_frame == NULL || channels < 2u || channels > 8u) {
+        return false;
+    }
+    const uint8_t sf_code = agx_cta_sample_freq_code(sample_rate_hz);
+    const uint8_t ss_code = agx_cta_sample_size_code(bits_per_sample);
+    if (sf_code == 0xFFu || ss_code == 0xFFu) {
+        return false;
+    }
+
+    for (uint32_t i = 0u; i < AGX_DCP_AUDIO_INFOFRAME_SIZE; ++i) {
+        out_frame->packet[i] = 0u;
+    }
+
+    /* CTA-861-G Audio InfoFrame: HB0=0x84, HB1=0x01, HB2=0x0A, PB0=checksum */
+    out_frame->packet[0] = AGX_DCP_AUDIO_INFOFRAME_TYPE;
+    out_frame->packet[1] = AGX_DCP_AUDIO_INFOFRAME_VER;
+    out_frame->packet[2] = AGX_DCP_AUDIO_INFOFRAME_LEN;
+    /* PB1: CT=1 (LPCM) in [7:4], CC=(channels-1) in [2:0] */
+    out_frame->packet[4] = (uint8_t)((1u << 4u) | ((uint32_t)(channels - 1u) & 0x07u));
+    /* PB2: SF in [4:2], SS in [1:0] */
+    out_frame->packet[5] = (uint8_t)(((uint32_t)sf_code << 2u) | (uint32_t)ss_code);
+    /* PB3: format-specific (0 for LPCM), PB4: speaker channel allocation */
+    out_frame->packet[6] = 0u;
+    out_frame->packet[7] = channel_alloc;
+    /* PB5..PB10: 0 (no downmix inhibit, 0 dB level shift) */
+
+    uint32_t sum = 0u;
+    for (uint32_t i = 0u; i < AGX_DCP_AUDIO_INFOFRAME_SIZE; ++i) {
+        if (i != 3u) {
+            sum += (uint32_t)out_frame->packet[i];
+        }
+    }
+    out_frame->packet[3]          = (uint8_t)((256u - (sum & 0xFFu)) & 0xFFu);
+    out_frame->sample_rate_hz     = sample_rate_hz;
+    out_frame->channels           = channels;
+    out_frame->bits_per_sample    = bits_per_sample;
+    out_frame->channel_allocation = channel_alloc;
+    out_frame->valid              = true;
+    return true;
+}
+
+bool agx_dcp_audio_validate_infoframe(const agx_dcp_audio_infoframe_t *frame) {
+    if (frame == NULL || !frame->valid) {
+        return false;
+    }
+    if (frame->packet[0] != AGX_DCP_AUDIO_INFOFRAME_TYPE ||
+        frame->packet[1] != AGX_DCP_AUDIO_INFOFRAME_VER ||
+        frame->packet[2] != AGX_DCP_AUDIO_INFOFRAME_LEN) {
+        return false;
+    }
+    uint32_t sum = 0u;
+    for (uint32_t i = 0u; i < AGX_DCP_AUDIO_INFOFRAME_SIZE; ++i) {
+        sum += (uint32_t)frame->packet[i];
+    }
+    return (sum & 0xFFu) == 0u;
+}
+
+uint32_t agx_ext_dp_calc_max_pixel_clock_khz(uint8_t lane_count,
+                                             uint32_t link_rate_mbps,
+                                             uint8_t bpc) {
+    if ((lane_count != 1u && lane_count != 2u && lane_count != 4u) ||
+        (link_rate_mbps != (uint32_t)AGX_DP_RATE_RBR &&
+         link_rate_mbps != (uint32_t)AGX_DP_RATE_HBR &&
+         link_rate_mbps != (uint32_t)AGX_DP_RATE_HBR2 &&
+         link_rate_mbps != (uint32_t)AGX_DP_RATE_HBR3) ||
+        (bpc != 8u && bpc != 10u && bpc != 12u)) {
+        return 0u;
+    }
+    /* DP 1.2/1.4 8b/10b effective data rate = 80% of raw link rate; RGB = 3 * bpc bits/px */
+    const uint64_t eff_kbps = (uint64_t)lane_count * (uint64_t)link_rate_mbps * 800ULL;
+    const uint64_t bpp      = (uint64_t)bpc * 3ULL;
+    return (uint32_t)(eff_kbps / bpp);
 }

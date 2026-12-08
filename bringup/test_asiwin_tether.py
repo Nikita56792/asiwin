@@ -2,6 +2,7 @@
 """Comprehensive unit test suite for bringup/asiwin_tether.py."""
 from __future__ import annotations
 
+import ast
 import hashlib
 import json
 import os
@@ -128,6 +129,31 @@ class TestSafetyGuards(unittest.TestCase):
                 tether.assert_no_m1n1_setup()
         finally:
             sys.modules.pop("m1n1.setup", None)
+
+    def test_check12_ast_zero_banned_imports_across_all_bringup_scripts(self) -> None:
+        """Check 12: NEVER import m1n1.setup or m1n1.hw.pmu anywhere in bringup/*.py."""
+        banned = {"m1n1.setup", "m1n1.hw.pmu"}
+        py_files = sorted(BRINGUP_DIR.glob("*.py"))
+        self.assertGreaterEqual(len(py_files), 8)
+        for py_path in py_files:
+            tree = ast.parse(py_path.read_text(encoding="utf-8"), filename=str(py_path))
+            for node in ast.walk(tree):
+                if isinstance(node, ast.Import):
+                    for alias in node.names:
+                        self.assertNotIn(alias.name, banned, f"Banned import in {py_path.name}: {alias.name}")
+                        for b in banned:
+                            self.assertFalse(
+                                alias.name.startswith(b + "."),
+                                f"Banned import in {py_path.name}: {alias.name}",
+                            )
+                elif isinstance(node, ast.ImportFrom):
+                    mod = node.module or ""
+                    self.assertNotIn(mod, banned, f"Banned from-import in {py_path.name}: {mod}")
+                    for b in banned:
+                        self.assertFalse(
+                            mod.startswith(b + "."),
+                            f"Banned from-import in {py_path.name}: {mod}",
+                        )
 
 
 class TestPreflight(unittest.TestCase):
@@ -290,6 +316,54 @@ class TestLoadPlanAndTrailer(unittest.TestCase):
             self.assertGreaterEqual(base, 0x800000000)
             self.assertLessEqual(end, 0xC00000000)
 
+    def test_plan_t8132_mac16_13_16gb_and_t6040(self) -> None:
+        sample_img = b"\xAA" * (2 * tether.MIB)
+        crc = zlib.crc32(sample_img) & 0xFFFFFFFF
+        sha = hashlib.sha256(sample_img).hexdigest()
+
+        for mode in ("selftest", "winram", "trace"):
+            plan = tether.build_load_plan(
+                "t8132",
+                mode=mode,
+                dram_gb=16,
+                winram_bytes_override=len(sample_img) if mode == "winram" else None,
+                winram_crc32_override=crc if mode == "winram" else None,
+                winram_sha256_override=sha if mode == "winram" else None,
+            )
+            self.assertEqual(plan["target"]["soc"], "T8132")
+            self.assertEqual(plan["target"]["model"], "Mac16,13")
+            self.assertEqual(plan["target"]["target_type"], "J715AP")
+            self.assertEqual(plan["target"]["chip_id"], "0x8132")
+            self.assertEqual(plan["target"]["pa_bits"], 42)
+            self.assertEqual(plan["target"]["cpus"], 10)
+            self.assertEqual(plan["target"]["clusters"], 2)
+            self.assertEqual(plan["target"]["cpu_layout"], "6E+4P")
+            self.assertEqual(plan["target"]["sptm_mode"], "SPTM_EMULATION")
+            self.assertEqual(plan["target"]["display"], {"width": 2880, "height": 1864, "stride": 11520})
+            self.assertEqual(plan["target"]["mmio"]["ans_asc"]["base"], "0x481600000")
+            self.assertEqual(plan["target"]["mmio"]["ans_nvmmu"]["base"], "0x485cc0000")
+            self.assertEqual(plan["target"]["mmio"]["ans_nvme"]["base"], "0x4c5cc0000")
+            self.assertEqual(plan["target"]["mmio"]["sgx"]["base"], "0x300000000")
+            self.assertEqual(plan["target"]["mmio"]["disp0"]["base"], "0x308000000")
+            self.assertEqual(plan["target"]["mmio"]["dcp"]["base"], "0x30ae00000")
+            self.assertEqual(plan["dram"]["base"], "0x10000000000")
+            self.assertEqual(plan["dram"]["end"], "0x10400000000")
+            self.assertEqual(plan["dram"]["size_gb"], 16)
+            self.assertEqual(plan["vgic_mmio"]["gicd_base"], "0x5000000000")
+            for r in plan["regions"]:
+                base = int(r["base"], 16)
+                end = int(r["end"], 16)
+                self.assertEqual(base % tether.STAGE2_BLOCK, 0)
+                self.assertGreaterEqual(base, 0x10000000000)
+                self.assertLessEqual(end, 0x10400000000)
+
+        plan_6040 = tether.build_load_plan("t6040", mode="selftest")
+        self.assertEqual(plan_6040["target"]["soc"], "T6040")
+        self.assertEqual(plan_6040["target"]["chip_id"], "0x6040")
+        self.assertEqual(plan_6040["target"]["cpus"], 14)
+        self.assertEqual(plan_6040["target"]["pa_bits"], 42)
+        self.assertEqual(plan_6040["dram"]["size_gb"], 24)
+
     def test_wramdsk1_trailer_roundtrip_and_corruption_rejection(self) -> None:
         data = b"EFI PART" + (b"\xAB" * (4096 - 8))
         crc = zlib.crc32(data) & 0xFFFFFFFF
@@ -440,6 +514,134 @@ class TestVerdictAndBundles(unittest.TestCase):
             rep = tether.judge_uart_log(log, soc="t6041")
             self.assertFalse(rep["ok"])
             self.assertEqual(rep["verdict"], "INCOMPLETE")
+
+    def test_verdict_pass_t8132_mac16_13(self) -> None:
+        mock_t8132_log = """\
+HV WIN vGIC: 10 CPUs, 42-bit PA, GICD=0x5000000000, GICR=0x5100000000 (stride=0x20000)
+HV WIN PSCI: chip 0x8132 -> 10 CPUs (6E + 4P) in 2 cluster(s), cpu_start_off=0x34000
+HV WIN VMID: guest Stage-2 VMID=1 active (VTTBR_EL2=0x10040000000), SPTM_EMULATION enabled
+[ASIWIN-ACPI] Installed MADT, PPTT, GTDT, FADT, DSDT (plus MCFG=60B, DBG2=92B) profile=t8132 cpus=10 clusters=2 L1/L2-PPTT=1024B psci=smc gicd=0x5000000000 gicr=0x5100000000
+[ASIWIN-SMBIOS] Installed SMBIOS 3.0 (Types 0,1,2,3) product=Mac16,13 board=J715AP
+vgic: summary: pass=53 fail=0 gap=0 skip=0 cores=10
+[VGIC-SELFTEST] PASS (checks=53, gaps=0, cores=10, dist=0x5000000000, redist=0x5100000000)
+"""
+        with tempfile.TemporaryDirectory() as td:
+            log = Path(td) / "t8132_pass.log"
+            log.write_text(mock_t8132_log, encoding="utf-8")
+            rep = tether.judge_uart_log(log, soc="t8132")
+            self.assertTrue(rep["ok"])
+            self.assertEqual(rep["verdict"], "PASS")
+            self.assertEqual(rep["smbios"]["product"], "Mac16,13")
+            self.assertEqual(rep["smbios"]["board"], "J715AP")
+            self.assertEqual(rep["vgic_selftest"]["cores"], 10)
+            self.assertTrue(rep["hv_win"]["sptm_emulation_seen"])
+
+
+class TestM4LiveL2AndMac1613Parity(unittest.TestCase):
+    def test_m4_live_l2_t8132_mac16_13_specs_mmio_and_dts(self) -> None:
+        import live_m1n1_runner as runner
+        import m2_l1_probe as l1_probe
+        import m4_live_l2 as m4
+
+        spec = m4.M4_SOC_SPECS["t8132"]
+        self.assertEqual(spec["chip_id"], 0x8132)
+        self.assertEqual(spec["machine_model"], "Mac16,13")
+        self.assertEqual(spec["target_type"], "J715AP")
+        self.assertEqual(spec["default_dram_gb"], 16)
+        self.assertEqual(spec["display"], {"width": 2880, "height": 1864, "stride": 11520})
+        self.assertEqual(len(spec["mpidrs"]), 10)
+        # Live Mac16,13 verified CPU-physical ANS2 Split-BAR MMIO (must include upper 0x4_0000_0000!)
+        self.assertEqual(
+            spec["ans_regs"],
+            [
+                (0x4C5CC0000, 0x10000),
+                (0x481600000, 0x88000),
+                (0x485CC0000, 0x60000),
+            ],
+        )
+        mmio = spec["mmio"]
+        self.assertEqual(mmio["aic"], (0x381000000, 0x1CC000))
+        self.assertEqual(mmio["uart0"], (0x3AD200000, 0x4000))
+        self.assertEqual(mmio["pmgr"], (0x380700000, 0xCC000))
+        self.assertEqual(mmio["sgx"], (0x300000000, 0x4000000))
+        self.assertEqual(mmio["sgx_aux"], (0x300D00000, 0x180000))
+        self.assertEqual(mmio["disp0"], (0x308000000, 0xC20000))
+        self.assertEqual(mmio["dcp"], (0x30AE00000, 0x88000))
+        self.assertEqual(mmio["usb_drd0"], (0x402280000, 0x11800))
+        self.assertEqual(mmio["usb_drd1"], (0x40A280000, 0x11800))
+        self.assertEqual(mmio["apcie"], (0x1CB0000000, 0x10000000))
+        self.assertEqual(mmio["dart_apcie0"], (0x490000000, 0x20000))
+
+        # ADT detection: chip_id and Mac16,13 / J715AP fallback
+        self.assertEqual(m4.detect_m4_soc_from_adt({"/chosen": {"chip-id": 0x8132}}), "t8132")
+        self.assertEqual(m4.detect_m4_soc_from_adt({"/chosen": {"chip-id": 0x6040}}), "t6040")
+        self.assertEqual(m4.detect_m4_soc_from_adt({"/chosen": {"chip-id": 0x6041}}), "t6041")
+        self.assertEqual(
+            m4.detect_m4_soc_from_adt({"/": {"model": b"Mac16,13\x00", "target-type": b"J715AP\x00"}}),
+            "t8132",
+        )
+
+        # Dynamic 42-bit RAM layout for 16 GB Mac16,13 (2880x1864)
+        layout = m4.compute_dynamic_ram_layout(
+            phys_base=0x10000000000,
+            mem_size=16 * 1024**3,
+            heap_top=0x10009000000,
+            fb_width=2880,
+            fb_height=1864,
+            fb_stride=11520,
+            hw_fb_base=0x103FE000000,
+            fb_depth=65566,
+            ram_gb="max",
+        )
+        self.assertEqual(layout["fb_size"], 0x1480000)
+        self.assertEqual(layout["guest_ram_base"], 0x10010000000)
+        self.assertLessEqual(layout["guest_ram_base"] + layout["guest_ram_size"], layout["shadow_fb_base"])
+        self.assertLessEqual(layout["fw_addr"] + 1024 * 1024, layout["ram_end"])
+
+        # Rendered DTS & compiled DTB include live T8132 ANS regs, Mac16,13 geometry, and 10 CPUs
+        dts = m4.render_guest_dts(
+            soc="t8132",
+            guest_ram_base=layout["guest_ram_base"],
+            guest_ram_size=layout["guest_ram_size"],
+            fb_base=layout["fb_base"],
+            fb_w=2880,
+            fb_h=1864,
+            fb_stride=11520,
+            enable_ans_uefi=True,
+            enable_tpm=True,
+        )
+        self.assertIn("Mac16,13", dts)
+        self.assertIn('"apple,j715", "apple,t8132"', dts)
+        self.assertIn("width = <2880>;", dts)
+        self.assertIn("height = <1864>;", dts)
+        self.assertIn("stride = <11520>;", dts)
+        self.assertIn("ans@4c5cc0000", dts)
+        self.assertIn("<0x4 0x81600000 0x0 0x88000>", dts)
+        self.assertIn("<0x4 0x85cc0000 0x0 0x60000>", dts)
+        self.assertEqual(dts.count('device_type = "cpu";'), 10)
+        if m4.DTC.is_file():
+            dtb = m4.build_guest_dtb(
+                soc="t8132",
+                guest_ram_base=layout["guest_ram_base"],
+                guest_ram_size=layout["guest_ram_size"],
+                fb_base=layout["fb_base"],
+                fb_w=2880,
+                fb_h=1864,
+                fb_stride=11520,
+                enable_ans_uefi=True,
+            )
+            self.assertEqual(dtb[:4], b"\xd0\x0d\xfe\xed")
+
+        # L1 probe prefix & runner SoC recognition across Mac14,2 / Mac16,13 / Mac16,7 / Mac16,5
+        self.assertEqual(l1_probe.derive_probe_prefix("Mac16,13", 0x8132), "mac16_13")
+        self.assertEqual(l1_probe.derive_probe_prefix("Mac14,2", 0x8112), "mac14_2")
+        self.assertEqual(l1_probe.derive_probe_prefix("Mac16,5", 0x6041), "mac16_5")
+        self.assertEqual(l1_probe.derive_probe_prefix(None, 0x8132), "t8132")
+        self.assertEqual(runner.identify_soc_profile(chip_id=0x8132, model="Mac16,13"), "t8132")
+        self.assertEqual(runner.identify_soc_profile(model="Mac16,13", compatible=["J715AP"]), "t8132")
+        self.assertEqual(runner.identify_soc_profile(chip_id=0x6040, model="Mac16,7"), "t6040")
+        self.assertEqual(runner.identify_soc_profile(chip_id=0x6041, model="Mac16,5"), "t6041")
+        self.assertEqual(runner.identify_soc_profile(chip_id=0x8112, model="Mac14,2"), "t8112")
 
 
 class TestM2SerialNumberAndTtyGuards(unittest.TestCase):

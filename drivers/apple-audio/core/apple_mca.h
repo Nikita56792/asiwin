@@ -18,6 +18,7 @@
 #define APPLE_MCA_H_
 
 #include "apple_audio_hal.h"
+#include "apple_audio_iop.h"
 
 #ifdef __cplusplus
 extern "C" {
@@ -155,6 +156,7 @@ typedef struct {
     apple_mmio_ops_t    switch_mmio;    /* Optional dedicated MCA switch/DMA BAR5 (0x238300000) */
     bool                has_switch_mmio;
     bool                iop_audio_mode; /* M4 iop-audio-controller: no AP mca-switch MMIO BAR */
+    apple_audio_iop_t   *iop;           /* RTKit/IPC backend when iop_audio_mode is active */
     uint32_t            mclk_parent_hz; /* NCO / reference parent clock (e.g. 49152000 Hz) */
     uint32_t            speaker_channels; /* 6 for Mac16,5/T6040, 4 for J413/T8132 */
     apple_mca_cluster_t clusters[MCA_MAX_CLUSTERS];
@@ -169,6 +171,10 @@ apple_aud_status_t apple_mca_init(apple_mca_t *mca,
 /* Initialize virtual/topology MCA state for M4 iop-audio-controller mode (no McaBar MMIO) */
 apple_aud_status_t apple_mca_init_iop_audio(apple_mca_t *mca,
                                             apple_audio_soc_t soc);
+
+/* Bind RTKit/IPC client for M4 iop-audio-controller stream open/format/start/stop */
+apple_aud_status_t apple_mca_bind_iop(apple_mca_t *mca,
+                                      apple_audio_iop_t *iop);
 
 /* Bind optional dedicated MCA switch/DMA BAR (BAR5 @ 0x238300000) so port routing
  * registers write directly to the hardware switch aperture instead of fallback offset.
@@ -221,6 +227,9 @@ uint32_t apple_mca_get_speaker_topology(apple_audio_soc_t soc,
 
 /* Select T8112 MacBook Air board profile by speaker count (4 -> J413 13", 6 -> J415 15") */
 apple_audio_soc_t apple_mca_select_t8112_board(uint32_t speaker_count);
+
+/* Select T8132 M4 MacBook Air board profile by speaker count (4 -> 13", 6 -> Mac16,13 J715 15") */
+apple_audio_soc_t apple_mca_select_t8132_board(uint32_t speaker_count);
 
 /* Pure-integer frame-rate calculator: returns exact LRCK/FSYNC Hz = bclk_hz / (hi_ticks + lo_ticks) */
 uint32_t apple_mca_compute_frame_rate_hz(uint32_t bclk_hz,

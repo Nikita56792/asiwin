@@ -101,8 +101,9 @@
 
 #define ASI_AGX_T8132_CHIP_ID            0x8132U
 #define ASI_AGX_T8132_GPU_VARIANT        0x47U /* 'G' */
-#define ASI_AGX_T8132_ASC_BASE           0x206400000ULL
-#define ASI_AGX_T8132_SGX_BASE           0x204000000ULL
+/* Live Mac16,13 (J715AP / T8132) verified sgx@0 = 0x300000000 (sz 0x4000000) & pmgr = 0x380700000. */
+#define ASI_AGX_T8132_ASC_BASE           0x302600000ULL
+#define ASI_AGX_T8132_SGX_BASE           0x300000000ULL
 #define ASI_AGX_T8132_PMGR_BASE          0x380700000ULL
 
 #define ASI_AGX_T6040_CHIP_ID            0x6040U

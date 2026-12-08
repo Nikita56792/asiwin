@@ -28,14 +28,19 @@ SKIP_TESTS=0
 COPY_TO_VOLUME=1
 ALLOW_MISSING_DRIVERS=0
 WDK_SIGNED_OVERRIDE=""
+WDDM_DIR_OVERRIDE=""
+BOREALIS_UMD_OVERRIDE=""
+TARGET_SOC="universal"
 
 EXPECTED_WDK_DRIVERS=(
     AppleAgx
+    AppleAne
     AppleAns
     AppleAudio
     AppleBt
     AppleCamera
     AppleInput
+    AppleMedia
     ApplePower
     AppleWlanBt
 )
@@ -47,7 +52,10 @@ Usage: $(basename "$0") [options]
 Options:
   --skip-tests             Skip 'swift test' before building the release binary
   --no-volume-copy         Do not copy the final DMG to $TARGET_VOLUME/dist/
-  --wdk-signed <dir>       Explicit path to signed WDK drivers directory (8 bundles incl. AppleBt)
+  --soc <id>               Target SoC hint: universal (default), t8112, t8132, t6040, t6041
+  --wdk-signed <dir>       Explicit path to signed WDK drivers directory (10 bundles incl. AppleBt, AppleMedia+MFT, AppleAne)
+  --wddm-dir <dir>         Optional path to Borealis AppleAgxWddm driver directory (.sys + .inf)
+  --borealis-umd-dir <dir> Optional path to Borealis UMD bundle (AuroraD3D11Triton/AuroraD3D12/vulkan_asahi/dxvk/asahi_d3dkmt_icd.json)
   --allow-missing-drivers  Allow building DMG without embedding wdk-signed/ if unavailable
   -h, --help               Show this help message
 EOF
@@ -63,9 +71,24 @@ while [[ $# -gt 0 ]]; do
             COPY_TO_VOLUME=0
             shift
             ;;
+        --soc)
+            [[ $# -ge 2 ]] || { echo "[error] --soc requires a value (universal|t8112|t8132|t6040|t6041)" >&2; exit 2; }
+            TARGET_SOC="$2"
+            shift 2
+            ;;
         --wdk-signed)
             [[ $# -ge 2 ]] || { echo "[error] --wdk-signed requires a directory path" >&2; exit 2; }
             WDK_SIGNED_OVERRIDE="$2"
+            shift 2
+            ;;
+        --wddm-dir)
+            [[ $# -ge 2 ]] || { echo "[error] --wddm-dir requires a directory path" >&2; exit 2; }
+            WDDM_DIR_OVERRIDE="$2"
+            shift 2
+            ;;
+        --borealis-umd-dir)
+            [[ $# -ge 2 ]] || { echo "[error] --borealis-umd-dir requires a directory path" >&2; exit 2; }
+            BOREALIS_UMD_OVERRIDE="$2"
             shift 2
             ;;
         --allow-missing-drivers)
@@ -109,7 +132,7 @@ ICON_SCRIPT="$SCRIPT_DIR/generate_icon.swift"
 [[ -f "$INFO_PLIST_SRC" ]] || die "Missing Info.plist at $INFO_PLIST_SRC"
 [[ -f "$ICON_SCRIPT" ]] || die "Missing icon generator at $ICON_SCRIPT"
 
-# Resolve and validate all 8 signed ARM64 WDK driver bundles (incl. standalone AppleBt)
+# Resolve and validate all 10 signed ARM64 WDK driver bundles (incl. AppleBt, AppleMedia+AppleMediaMft.dll, AppleAne)
 validate_wdk_signed_dir() {
     local dir="$1"
     [[ -d "$dir" ]] || die "wdk-signed directory not found: $dir"
@@ -138,6 +161,20 @@ validate_wdk_signed_dir() {
                     die "Missing signed WLAN file $req in $drv_dir"
                 fi
             done
+        elif [[ "$drv" == "AppleMedia" ]]; then
+            local req
+            for req in AppleMedia.inf AppleMedia.sys AppleMediaMft.dll applemedia.cat; do
+                if [[ -z "$(find "$drv_dir" -maxdepth 1 -type f ! -name '._*' -iname "$req" -print -quit)" ]]; then
+                    die "Missing AppleMedia package file $req in $drv_dir"
+                fi
+            done
+        elif [[ "$drv" == "AppleAne" ]]; then
+            local req
+            for req in AppleAne.inf AppleAne.sys appleane.cat; do
+                if [[ -z "$(find "$drv_dir" -maxdepth 1 -type f ! -name '._*' -iname "$req" -print -quit)" ]]; then
+                    die "Missing AppleAne package file $req in $drv_dir"
+                fi
+            done
         fi
     done
     [[ -f "$dir/AsiWinTestCert.cer" ]] || die "Missing test signing certificate: $dir/AsiWinTestCert.cer"
@@ -148,13 +185,59 @@ WDK_SIGNED_SRC=""
 if [[ -n "$WDK_SIGNED_OVERRIDE" ]]; then
     WDK_SIGNED_SRC="$WDK_SIGNED_OVERRIDE"
 else
-    for cand in \
-        "$TARGET_VOLUME/drivers-build/wdk-signed" \
-        "$TARGET_VOLUME/l4-stage/wdk-signed" \
-        "$REPO_ROOT/drivers/wdk-signed" \
-        "$INSTALLER_DIR/Resources/wdk-signed"; do
+    WDK_CANDIDATES=()
+    if [[ "$TARGET_SOC" == "t8132" || "$TARGET_SOC" == "t6040" || "$TARGET_SOC" == "t6041" ]]; then
+        WDK_CANDIDATES+=("$TARGET_VOLUME/m4-stage/wdk-signed")
+    fi
+    WDK_CANDIDATES+=(
+        "$TARGET_VOLUME/drivers-build/wdk-signed"
+        "$TARGET_VOLUME/m4-stage/wdk-signed"
+        "$TARGET_VOLUME/l4-stage/wdk-signed"
+        "$REPO_ROOT/drivers/wdk-signed"
+        "$INSTALLER_DIR/Resources/wdk-signed"
+    )
+    for cand in "${WDK_CANDIDATES[@]}"; do
         if [[ -d "$cand" ]]; then
             WDK_SIGNED_SRC="$cand"
+            break
+        fi
+    done
+fi
+
+# Optional Borealis WDDM 3D driver (`AppleAgxWddm`) + Borealis UMDs discovery
+WDDM_SRC=""
+if [[ -n "$WDDM_DIR_OVERRIDE" ]]; then
+    WDDM_SRC="$WDDM_DIR_OVERRIDE"
+else
+    WDDM_CANDIDATES=()
+    if [[ "$TARGET_SOC" == "t8132" || "$TARGET_SOC" == "t6040" || "$TARGET_SOC" == "t6041" ]]; then
+        WDDM_CANDIDATES+=("$TARGET_VOLUME/borealis-build/Glass-m4/build/apple-agx-wddm")
+    fi
+    WDDM_CANDIDATES+=(
+        "$TARGET_VOLUME/borealis-build/Glass/build/apple-agx-wddm"
+        "$TARGET_VOLUME/borealis-build/Glass-m4/build/apple-agx-wddm"
+        "$INSTALLER_DIR/Resources/AppleAgxWddm"
+    )
+    for cand in "${WDDM_CANDIDATES[@]}"; do
+        if [[ -f "$cand/AppleAgxWddm.sys" && -f "$cand/AppleAgxWddm.inf" ]]; then
+            WDDM_SRC="$cand"
+            break
+        fi
+    done
+fi
+
+BOREALIS_UMD_SRC=""
+if [[ -n "$BOREALIS_UMD_OVERRIDE" ]]; then
+    BOREALIS_UMD_SRC="$BOREALIS_UMD_OVERRIDE"
+else
+    UMD_CANDIDATES=(
+        "$TARGET_VOLUME/borealis-build/out/borealis-umd-bundle-${TARGET_SOC}"
+        "$TARGET_VOLUME/borealis-build/out/borealis-umd-bundle-t8112"
+        "$INSTALLER_DIR/Resources/borealis-umd"
+    )
+    for cand in "${UMD_CANDIDATES[@]}"; do
+        if [[ -d "$cand" && ( -f "$cand/vulkan_asahi.dll" || -f "$cand/AuroraD3D11Triton.dll" ) ]]; then
+            BOREALIS_UMD_SRC="$cand"
             break
         fi
     done
@@ -271,10 +354,12 @@ fi
 BUNDLED_HELPER_NAMES+=("asiwin-qcow2-raw")
 log "Bundled helper: Contents/Resources/helpers/asiwin-qcow2-raw ($(stat -f%z "$QCOW2_HELPER_BIN") bytes, system libz only)"
 
-# Embed all 8 validated signed ARM64 WDK driver bundles (+ Vulkan ICD, AsiWinAgent, cert & manifest)
+# Embed all 10 validated signed ARM64 WDK driver bundles (+ AppleMediaMft.dll, Vulkan ICD, AsiWinAgent, cert & manifest)
 BUNDLED_DRIVERS_JSON="[]"
 BUNDLED_DRIVER_COUNT=0
 BUNDLED_DRIVERS_LABEL="none"
+BUNDLED_WDDM="false"
+BUNDLED_BOREALIS_UMDS_JSON="[]"
 if [[ -n "$WDK_SIGNED_SRC" ]]; then
     WDK_SIGNED_DST="$RESOURCES_DIR/wdk-signed"
     mkdir -p "$WDK_SIGNED_DST"
@@ -296,6 +381,43 @@ if [[ -n "$WDK_SIGNED_SRC" ]]; then
     done
     BUNDLED_DRIVERS_JSON+="]"
     log "Bundled ${BUNDLED_DRIVER_COUNT}/${BUNDLED_DRIVER_COUNT} signed ARM64 WDK drivers into Contents/Resources/wdk-signed/ ($BUNDLED_DRIVERS_LABEL)"
+fi
+
+# Optionally embed Borealis AppleAgxWddm (.sys/.inf/.cat/asahi_d3dkmt_icd.json — excluding .obj/.map build artifacts)
+if [[ -n "$WDDM_SRC" && -f "$WDDM_SRC/AppleAgxWddm.sys" && -f "$WDDM_SRC/AppleAgxWddm.inf" ]]; then
+    WDDM_DST="$RESOURCES_DIR/AppleAgxWddm"
+    mkdir -p "$WDDM_DST"
+    for f in AppleAgxWddm.sys AppleAgxWddm.inf appleagxwddm.cat AppleAgxWddm.cat asahi_d3dkmt_icd.json; do
+        if [[ -f "$WDDM_SRC/$f" ]]; then
+            cp -f "$WDDM_SRC/$f" "$WDDM_DST/$f"
+        fi
+    done
+    BUNDLED_WDDM="true"
+    log "Bundled optional Borealis WDDM 3D driver into Contents/Resources/AppleAgxWddm/ (from $WDDM_SRC)"
+fi
+
+# Optionally embed Borealis UMDs (AuroraD3D11Triton.dll, AuroraD3D12*.dll, vulkan_asahi.dll, dxvk_*.dll, asahi_d3dkmt_icd.json)
+BOREALIS_UMD_NAMES=()
+if [[ -n "$BOREALIS_UMD_SRC" && -d "$BOREALIS_UMD_SRC" ]]; then
+    UMD_DST="$RESOURCES_DIR/borealis-umd"
+    mkdir -p "$UMD_DST"
+    for pat in "AuroraD3D11Triton.dll" "AuroraD3D12.dll" "AuroraD3D12_arm64.dll" "AuroraD3D12_ec.dll" "vulkan_asahi.dll" "dxvk_d3d11.dll" "dxvk_dxgi.dll" "asahi_d3dkmt_icd.json"; do
+        if [[ -f "$BOREALIS_UMD_SRC/$pat" ]]; then
+            cp -f "$BOREALIS_UMD_SRC/$pat" "$UMD_DST/$pat"
+            BOREALIS_UMD_NAMES+=("$pat")
+        fi
+    done
+    if [[ "${#BOREALIS_UMD_NAMES[@]}" -gt 0 ]]; then
+        BUNDLED_BOREALIS_UMDS_JSON="["
+        for idx in "${!BOREALIS_UMD_NAMES[@]}"; do
+            if [[ "$idx" -gt 0 ]]; then
+                BUNDLED_BOREALIS_UMDS_JSON+=","
+            fi
+            BUNDLED_BOREALIS_UMDS_JSON+="\"${BOREALIS_UMD_NAMES[$idx]}\""
+        done
+        BUNDLED_BOREALIS_UMDS_JSON+="]"
+        log "Bundled ${#BOREALIS_UMD_NAMES[@]} Borealis UMD artifacts into Contents/Resources/borealis-umd/ (${BOREALIS_UMD_NAMES[*]})"
+    fi
 fi
 
 BUNDLED_HELPERS_JSON="["
@@ -326,8 +448,8 @@ fi
 META_JSON_PATH="$RESOURCES_DIR/AsiWinMeta.json"
 if command -v python3 >/dev/null 2>&1; then
     python3 - "$META_JSON_PATH" "$BUNDLE_ID" "$BUNDLE_SHORT_VERSION" "$BUNDLE_VERSION" \
-        "$BUILD_TIMESTAMP_UTC" "$GIT_REF" "$GIT_DIRTY" "$REPO_ROOT" "$BUNDLED_HELPERS_JSON" \
-        "$BUNDLED_DRIVERS_JSON" "$BUNDLED_DRIVER_COUNT" <<'PYEOF'
+        "$BUILD_TIMESTAMP_UTC" "$GIT_REF" "$GIT_DIRTY" "$TARGET_SOC" "$BUNDLED_HELPERS_JSON" \
+        "$BUNDLED_DRIVERS_JSON" "$BUNDLED_DRIVER_COUNT" "$BUNDLED_WDDM" "$BUNDLED_BOREALIS_UMDS_JSON" <<'PYEOF'
 import json
 import sys
 
@@ -339,10 +461,12 @@ import sys
     ts_utc,
     git_ref,
     git_dirty,
-    repo_root,
+    target_soc,
     helpers_json,
     drivers_json,
     driver_count,
+    bundled_wddm,
+    borealis_umds_json,
 ) = sys.argv[1:]
 meta = {
     "product": "AsiWin Installer",
@@ -353,19 +477,20 @@ meta = {
     "gitTagOrCommit": git_ref,
     "gitDirty": git_dirty.lower() == "true",
     "architecture": "arm64",
+    "targetSoC": target_soc,
+    "supportedSoCs": ["t8112", "t8132", "t6040", "t6041"],
     "devTraceMode": True,
-    "repoRootHint": repo_root,
     "bundledHelpers": json.loads(helpers_json),
     "bundledDrivers": json.loads(drivers_json),
     "bundledDriverCount": int(driver_count),
+    "bundledAppleAgxWddm": bundled_wddm.lower() == "true",
+    "bundledBorealisUmds": json.loads(borealis_umds_json),
 }
 with open(out_path, "w", encoding="utf-8") as fh:
     json.dump(meta, fh, indent=2, ensure_ascii=False)
     fh.write("\n")
 PYEOF
 else
-    REPO_ROOT_ESC="${REPO_ROOT//\\/\\\\}"
-    REPO_ROOT_ESC="${REPO_ROOT_ESC//\"/\\\"}"
     cat > "$META_JSON_PATH" <<EOF
 {
   "product": "AsiWin Installer",
@@ -376,11 +501,14 @@ else
   "gitTagOrCommit": "$GIT_REF",
   "gitDirty": $GIT_DIRTY,
   "architecture": "arm64",
+  "targetSoC": "$TARGET_SOC",
+  "supportedSoCs": ["t8112", "t8132", "t6040", "t6041"],
   "devTraceMode": true,
-  "repoRootHint": "$REPO_ROOT_ESC",
   "bundledHelpers": $BUNDLED_HELPERS_JSON,
   "bundledDrivers": $BUNDLED_DRIVERS_JSON,
-  "bundledDriverCount": $BUNDLED_DRIVER_COUNT
+  "bundledDriverCount": $BUNDLED_DRIVER_COUNT,
+  "bundledAppleAgxWddm": $BUNDLED_WDDM,
+  "bundledBorealisUmds": $BUNDLED_BOREALIS_UMDS_JSON
 }
 EOF
 fi
@@ -444,11 +572,15 @@ ditto "$APP_BUNDLE" "$DMG_STAGE/$APP_NAME"
 ln -s /Applications "$DMG_STAGE/Applications"
 
 cat > "$DMG_STAGE/ПРОЧТИ_МЕНЯ.txt" <<'EOF'
-AsiWin Installer (Dev) — Быстрый старт на MacBook Air M2
-========================================================
+AsiWin Installer (Dev) — Быстрый старт на Apple Silicon (M2 / M4)
+=================================================================
 
 Требования:
-  - Apple Silicon (arm64), macOS 14 Sonoma или новее.
+  - Apple Silicon (arm64: M2 T8112, M4 T8132, M4 Pro T6040, M4 Max T6041),
+    macOS 14 Sonoma / 15 Sequoia / 26+ (Tahoe/27+).
+  - На macOS 26+ пустые (hollow) APFS-стабы заблокированы (избегает паники
+    'bsd_init: rootvp not authenticated'): используйте реальную минимальную
+    2-ю копию macOS в отдельном APFS-контейнере.
 
 Установка и запуск:
   1. Перетащите «AsiWin Installer.app» в папку «Applications» (Программы)
@@ -458,11 +590,16 @@ AsiWin Installer (Dev) — Быстрый старт на MacBook Air M2
        - ПКМ по приложению -> «Открыть», либо в Терминале:
          xattr -dr com.apple.quarantine "/Applications/AsiWin Installer.app"
 
+Комплект драйверов:
+  - Все 10 подписанных WDK-драйверов ARM64 (AppleAgx, AppleAne, AppleAns,
+    AppleAudio, AppleBt, AppleCamera, AppleInput, AppleMedia + AppleMediaMft.dll,
+    ApplePower, AppleWlanBt), опциональный WDDM 3D AppleAgxWddm и Borealis UMDs.
+
 Безопасность (Dry-Run vs Live):
   - По умолчанию активен безопасный режим Dry-Run (только диагностика и
     симуляция без модификации дисков).
   - Переключение в Live-режим требует явного подтверждения и защищает
-    системные контейнеры macOS/APFS.
+    системные контейнеры macOS/APFS (Macintosh HD остаётся на Full Security).
 
 Отладка и трассировка:
   - Нажмите Cmd+Opt+D (⌘⌥D) внутри приложения, чтобы открыть консоль
@@ -510,6 +647,7 @@ echo " App Bundle : $APP_BUNDLE ($APP_BIN_HUMAN total)"
 echo " Binary     : $APP_BIN_PATH ($APP_BIN_BYTES bytes)"
 echo " Binary SHA : $APP_BIN_SHA256"
 echo " Drivers    : $BUNDLED_DRIVER_COUNT/${#EXPECTED_WDK_DRIVERS[@]} signed ARM64 WDK bundles ($BUNDLED_DRIVERS_LABEL)"
+echo " WDDM / UMD : AppleAgxWddm=$BUNDLED_WDDM | Borealis UMDs=${#BOREALIS_UMD_NAMES[@]}"
 echo "------------------------------------------------------------------------"
 echo " DMG Image  : $DMG_PATH ($DMG_HUMAN, $DMG_BYTES bytes)"
 echo " DMG SHA256 : $DMG_SHA256"

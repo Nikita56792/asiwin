@@ -49,15 +49,33 @@ from typing import Any, Sequence
 SCRIPT_DIR = Path(__file__).resolve().parent
 REPO_ROOT = SCRIPT_DIR.parent.parent
 DEFAULT_ICON_PATH = SCRIPT_DIR / "Windows11VolumeIcon.icns"
-DEFAULT_BOOT_BIN_CANDIDATES: tuple[Path, ...] = (
-    Path("/Volumes/w11-dev/images/asiwin-t8112-boot.bin"),
-    Path("/Volumes/Samsung SSD/AsiWin-M2-Installer/images/asiwin-t8112-boot.bin"),
-    REPO_ROOT / "images" / "asiwin-t8112-boot.bin",
-)
-
 DEFAULT_STUB_LABEL = "Windows 11"
 DEFAULT_SOC = "t8112"
+SUPPORTED_SOCS: tuple[str, ...] = ("t8112", "t8132", "t6040", "t6041")
 MACOS_TAHOE_MAJOR = 26
+
+
+def default_boot_bin_candidates(soc: str = DEFAULT_SOC) -> tuple[Path, ...]:
+    """Return candidate ASIBOOT0 paths in priority order for the requested SoC."""
+    clean_soc = (soc or DEFAULT_SOC).strip().lower()
+    fname = f"asiwin-{clean_soc}-boot.bin"
+    if clean_soc in ("t8132", "t6040", "t6041"):
+        return (
+            Path(f"/Volumes/w11-dev/m4-stage/images/{fname}"),
+            Path(f"/Volumes/w11-dev/images/{fname}"),
+            Path(f"/Volumes/Samsung SSD/AsiWin-M4-Installer/images/{fname}"),
+            Path(f"/Volumes/Samsung SSD/AsiWin-Installer/images/{fname}"),
+            REPO_ROOT / "images" / fname,
+        )
+    return (
+        Path(f"/Volumes/w11-dev/images/{fname}"),
+        Path(f"/Volumes/Samsung SSD/AsiWin-Installer/images/{fname}"),
+        Path(f"/Volumes/Samsung SSD/AsiWin-M2-Installer/images/{fname}"),
+        REPO_ROOT / "images" / fname,
+    )
+
+
+DEFAULT_BOOT_BIN_CANDIDATES: tuple[Path, ...] = default_boot_bin_candidates(DEFAULT_SOC)
 MACOS26_REAL_VG_WORKFLOW = (
     "macOS 26+ (Tahoe/27+) enforces authenticated root volume validation and panics "
     "with 'bsd_init: rootvp not authenticated' on hollow APFS stub containers. "
@@ -475,12 +493,47 @@ def validate_stub_label(label: str) -> str:
     return clean
 
 
-def is_protected_partition(part: PartitionRecord, *, booted_macos_vgid: str = "") -> tuple[bool, str]:
-    """Return (True, reason) if a partition must NEVER be formatted, erased, or targeted by kmutil."""
+def snapshot_has_m1n1_dev(snapshot: DiskSnapshot | None) -> bool:
+    """Return True if the disk snapshot contains a legacy M2 m1n1-dev stub/ESP layout."""
+    if snapshot is None:
+        return False
+    if snapshot.donor_stub_partition or snapshot.donor_stub_vgid:
+        return True
+    for part in snapshot.partitions:
+        if part.free:
+            continue
+        if part.normalized_uuid == M1N1_DEV_ESP_GUID:
+            return True
+        if any(v.strip().lower() in ("m1n1-dev", "efi - m1n1-") for v in part.volume_names):
+            return True
+    return False
+
+
+def is_protected_partition(
+    part: PartitionRecord,
+    *,
+    booted_macos_vgid: str = "",
+    donor_stub_vgid: str = "",
+    allow_secondary_macos_vg: bool = False,
+    enforce_legacy_m2_slices: bool = False,
+) -> tuple[bool, str]:
+    """Return (True, reason) if a partition must NEVER be formatted, erased, or targeted by kmutil.
+
+    Strict GPT UUID / content type / volume label / VGID guards ALWAYS protect:
+      - Macintosh HD (and any booted macOS VGID)
+      - EFI System Partitions, Apple_APFS_ISC, Apple_APFS_Recovery
+      - WIN11, WINESP
+      - m1n1-dev and m1n1-dev ESP GUID (3dbb0a10-4711-4a0a-a6f7-b7b4d83874c6)
+      - Any partition carrying an existing custom boot policy (COIH)
+
+    Legacy hardcoded M2 slice IDs (`disk0s4/5/8`) are ONLY enforced when explicitly
+    requested (`enforce_legacy_m2_slices=True`), so M4 / non-M2 machines with a dedicated
+    2nd macOS APFS volume group on `disk0s4` are never falsely blocked.
+    """
     if part.free:
         return (False, "")
 
-    if part.identifier in PROTECTED_M2_PARTITION_IDS:
+    if enforce_legacy_m2_slices and part.identifier in PROTECTED_M2_PARTITION_IDS:
         return (True, f"protected M2 partition identifier {part.identifier}")
 
     if part.content in PROTECTED_CONTENT_TYPES:
@@ -495,8 +548,8 @@ def is_protected_partition(part: PartitionRecord, *, booted_macos_vgid: str = ""
     if booted_macos_vgid and part.vgid and part.vgid.lower() == booted_macos_vgid.lower():
         return (True, f"matches booted macOS VGID {booted_macos_vgid}")
 
-    if part.is_full_macos:
-        return (True, "full macOS installation")
+    if donor_stub_vgid and part.vgid and part.vgid.lower() == donor_stub_vgid.lower():
+        return (True, f"matches protected m1n1-dev donor VGID {donor_stub_vgid}")
 
     if part.has_custom_boot_policy:
         return (True, "existing custom boot policy (e.g. m1n1-dev)")
@@ -506,12 +559,29 @@ def is_protected_partition(part: PartitionRecord, *, booted_macos_vgid: str = ""
         if low in PROTECTED_VOLUME_NAMES_LOWER:
             return (True, f"protected volume name {name!r}")
 
+    if part.is_full_macos and not allow_secondary_macos_vg:
+        return (
+            True,
+            "full macOS installation (pass --strategy use_existing_apfs --confirm-real-macos-vg "
+            "only if targeting a dedicated non-booted minimal 2nd macOS volume group)",
+        )
+
     return (False, "")
 
 
-def assert_safe_target_partition(part: PartitionRecord, snapshot: DiskSnapshot) -> None:
-    """Validate that an existing partition is safe to initialize as the new Windows 11 stub."""
-    protected, reason = is_protected_partition(part, booted_macos_vgid=snapshot.booted_macos_vgid)
+def assert_safe_target_partition(
+    part: PartitionRecord,
+    snapshot: DiskSnapshot,
+    *,
+    allow_secondary_macos_vg: bool = False,
+) -> None:
+    """Validate that an existing partition is safe to initialize as the new Windows 11 boot target."""
+    protected, reason = is_protected_partition(
+        part,
+        booted_macos_vgid=snapshot.booted_macos_vgid,
+        donor_stub_vgid=snapshot.donor_stub_vgid,
+        allow_secondary_macos_vg=allow_secondary_macos_vg,
+    )
     if protected:
         raise SafetyError(
             f"SAFETY REFUSAL: Partition {part.identifier} ({part.primary_label or part.content}) "
@@ -522,7 +592,7 @@ def assert_safe_target_partition(part: PartitionRecord, snapshot: DiskSnapshot) 
     if part.content != "Apple_APFS":
         raise SafetyError(
             f"SAFETY REFUSAL: Target partition {part.identifier} has type {part.content!r}; "
-            f"Apple 1TR kmutil requires a dedicated Apple_APFS stub container (never NTFS/FAT)."
+            f"Apple 1TR kmutil requires a dedicated Apple_APFS container (never NTFS/FAT)."
         )
     if part.size < MIN_STUB_SIZE_BYTES:
         raise SafetyError(
@@ -560,10 +630,15 @@ def plan_disk_action(
     stub_size_bytes: int = DEFAULT_STUB_SIZE_BYTES,
     target_partition: str | None = None,
     allow_shrink_macos: bool = False,
+    strategy: str = "auto",
+    confirm_real_macos_vg: bool = False,
 ) -> AllocationPlan:
-    """Compute a strictly safe allocation plan for the 2.5 GiB Windows 11 APFS Stub OS container."""
+    """Compute a strictly safe allocation plan for the Windows 11 APFS boot container."""
     clean_label = validate_stub_label(stub_label)
     aligned_stub_size = align_up(max(stub_size_bytes, MIN_STUB_SIZE_BYTES), PART_ALIGN_BYTES)
+
+    if strategy not in ("auto", "use_existing_apfs", "use_free_space", "shrink_macos"):
+        raise ValueError(f"Unsupported strategy: {strategy!r}")
 
     # Sanity check: internal Apple Silicon GPT system disk must begin with Apple_APFS_ISC.
     non_free = [p for p in snapshot.partitions if not p.free]
@@ -580,30 +655,51 @@ def plan_disk_action(
                 raise SafetyError(
                     f"Volume named {clean_label!r} already exists on {p.identifier}. "
                     f"Pass --target-partition {p.identifier} only if it is an empty stub container "
-                    f"you intend to provision, or choose another --label."
+                    f"or dedicated 2nd macOS VG you intend to provision, or choose another --label."
                 )
 
+    is_real_second_macos_vg = bool(confirm_real_macos_vg and target_partition and strategy in ("auto", "use_existing_apfs"))
+
     warnings: list[str] = []
-    if not snapshot.donor_stub_partition:
+    if not snapshot.donor_stub_partition and not is_real_second_macos_vg:
         warnings.append(
             "No read-only donor Asahi stub (e.g. m1n1-dev) detected in snapshot; "
-            "live --apply will require --donor-stub-root or an Apple macOS restore bundle."
+            "live --apply for hollow stubs requires a donor stub, or use "
+            "--strategy use_existing_apfs --target-partition <disk0sN> --confirm-real-macos-vg "
+            "against a real minimal 2nd macOS volume group (required on M4 & macOS 26+)."
         )
 
-    # Strategy 1: Explicit empty APFS partition provided by user.
-    if target_partition:
+    if strategy == "use_existing_apfs" and not target_partition:
+        raise SafetyError(
+            "SAFETY REFUSAL: --strategy use_existing_apfs requires an explicit --target-partition <disk0sN>."
+        )
+
+    # Strategy 1: Explicit APFS partition provided by user (empty stub OR confirmed real 2nd macOS VG).
+    if target_partition and strategy in ("auto", "use_existing_apfs"):
         matches = [p for p in non_free if p.identifier == target_partition]
         if not matches:
             raise SafetyError(f"Requested --target-partition {target_partition!r} not found on {snapshot.system_disk}")
         part = matches[0]
-        assert_safe_target_partition(part, snapshot)
-        cmds = (
-            f"# Reuse verified non-protected APFS partition {part.identifier} ({format_gib(part.size)})",
-            f"diskutil apfs changeVolumeRole <default_vol> D && diskutil rename <default_vol> {shlex.quote(clean_label + ' - Data')}",
-            f"diskutil apfs addVolume {part.container_ref or '<ctref>'} apfs {shlex.quote(clean_label)} -role S -groupWith <data_vol>",
-            f"diskutil apfs addVolume {part.container_ref or '<ctref>'} apfs Preboot -role B",
-            f"diskutil apfs addVolume {part.container_ref or '<ctref>'} apfs Recovery -role R",
+        assert_safe_target_partition(
+            part,
+            snapshot,
+            allow_secondary_macos_vg=bool(confirm_real_macos_vg),
         )
+        if confirm_real_macos_vg:
+            cmds = (
+                f"# Reuse verified non-booted minimal 2nd macOS APFS volume group on {part.identifier} ({format_gib(part.size)})",
+                f"# Preserve Apple's sealed System/Preboot/Recovery volumes untouched (NO donor stub clone, NO role mutation)",
+                f"# Stage .VolumeIcon.icns + Finish Installation.app + boot.bin + step2.sh onto {part.identifier} ({part.primary_label or clean_label})",
+                f"bless --setBoot --device /dev/<sys_vol> # Arm paired 1TR for 2nd macOS VG (Macintosh HD stays untouched)",
+            )
+        else:
+            cmds = (
+                f"# Reuse verified non-protected APFS partition {part.identifier} ({format_gib(part.size)})",
+                f"diskutil apfs changeVolumeRole <default_vol> D && diskutil rename <default_vol> {shlex.quote(clean_label + ' - Data')}",
+                f"diskutil apfs addVolume {part.container_ref or '<ctref>'} apfs {shlex.quote(clean_label)} -role S -groupWith <data_vol>",
+                f"diskutil apfs addVolume {part.container_ref or '<ctref>'} apfs Preboot -role B",
+                f"diskutil apfs addVolume {part.container_ref or '<ctref>'} apfs Recovery -role R",
+            )
         return AllocationPlan(
             strategy="use_existing_apfs",
             target_disk=snapshot.system_disk,
@@ -616,23 +712,38 @@ def plan_disk_action(
             warnings=tuple(warnings),
         )
 
-    # Strategy 2 (Preferred): Use existing unallocated free space >= stub_size_bytes.
-    for p in snapshot.partitions:
-        if p.free and p.size >= aligned_stub_size and p.prev_identifier:
-            cmds = (
-                f"diskutil addPartition {p.prev_identifier} apfs {shlex.quote(clean_label)} {aligned_stub_size}",
-                f"# Configure 4 APFS roles (Data/System/Preboot/Recovery) in new container ONLY",
-            )
+    # Strategy 2 (Preferred for hollow stubs): Use existing unallocated free space >= stub_size_bytes.
+    if strategy in ("auto", "use_free_space"):
+        for p in snapshot.partitions:
+            if p.free and p.size >= aligned_stub_size and p.prev_identifier:
+                cmds = (
+                    f"diskutil addPartition {p.prev_identifier} apfs {shlex.quote(clean_label)} {aligned_stub_size}",
+                    f"# Configure 4 APFS roles (Data/System/Preboot/Recovery) in new container ONLY",
+                )
+                return AllocationPlan(
+                    strategy="use_free_space",
+                    target_disk=snapshot.system_disk,
+                    stub_label=clean_label,
+                    stub_size_bytes=aligned_stub_size,
+                    after_partition=p.prev_identifier,
+                    donor_stub_partition=snapshot.donor_stub_partition,
+                    donor_stub_vgid=snapshot.donor_stub_vgid,
+                    commands_preview=cmds,
+                    warnings=tuple(warnings),
+                )
+        if strategy == "use_free_space":
             return AllocationPlan(
-                strategy="use_free_space",
+                strategy="blocked",
                 target_disk=snapshot.system_disk,
                 stub_label=clean_label,
                 stub_size_bytes=aligned_stub_size,
-                after_partition=p.prev_identifier,
                 donor_stub_partition=snapshot.donor_stub_partition,
                 donor_stub_vgid=snapshot.donor_stub_vgid,
-                commands_preview=cmds,
                 warnings=tuple(warnings),
+                block_reason=(
+                    f"Requested --strategy use_free_space, but no unallocated free gap >= "
+                    f"{format_gib(aligned_stub_size)} was found on {snapshot.system_disk}."
+                ),
             )
 
     # Strategy 3: Safe online APFS shrink of Macintosh HD (ONLY if explicitly opted in!).
@@ -1404,27 +1515,34 @@ def execute_live_apply(
         confirm_real_macos_vg=confirm_real_macos_vg,
     )
     if sys.platform != "darwin":
-        raise SafetyError("--apply can only run on macOS (Apple Silicon M2)")
+        raise SafetyError("--apply can only run on macOS (Apple Silicon)")
     if os.geteuid() != 0:
         raise SafetyError("--apply requires root privileges (run with sudo)")
     if plan.strategy == "blocked":
         raise SafetyError(plan.block_reason)
-    if not plan.donor_stub_partition:
-        raise SafetyError(
-            "Live --apply requires a read-only donor Asahi stub container (e.g. m1n1-dev on disk0s4)."
-        )
 
-    # Identify macOS & donor container refs before mutating partition numbers.
+    is_real_second_macos_vg = (plan.strategy == "use_existing_apfs" and bool(confirm_real_macos_vg))
+
+    # Hollow stub provisioning (macOS <= 15) requires a read-only donor Asahi stub (m1n1-dev);
+    # real minimal 2nd macOS VG provisioning (M4 / macOS 26+) needs NO donor stub at all!
     macos_part = next(
         (p for p in snapshot.partitions if not p.free and (p.is_booted_macos or p.is_full_macos)),
         None,
     )
-    donor_part = next(
-        (p for p in snapshot.partitions if not p.free and p.identifier == plan.donor_stub_partition),
-        None,
-    )
-    if macos_part is None or donor_part is None:
-        raise SafetyError("Could not resolve Macintosh HD or read-only donor m1n1-dev container.")
+    donor_part = None
+    if not is_real_second_macos_vg:
+        if not plan.donor_stub_partition:
+            raise SafetyError(
+                "Live --apply for hollow APFS stubs requires a read-only donor Asahi stub container "
+                "(e.g. m1n1-dev). On M4 or macOS 26+, use a real minimal 2nd macOS volume group with "
+                "--strategy use_existing_apfs --target-partition <disk0sN> --confirm-real-macos-vg."
+            )
+        donor_part = next(
+            (p for p in snapshot.partitions if not p.free and p.identifier == plan.donor_stub_partition),
+            None,
+        )
+        if macos_part is None or donor_part is None:
+            raise SafetyError("Could not resolve Macintosh HD or read-only donor m1n1-dev container.")
 
     # Step 1: Partition allocation
     if plan.strategy == "shrink_macos":
@@ -1459,59 +1577,73 @@ def execute_live_apply(
         )
 
     if new_part is None or not new_part.container_ref:
-        raise RuntimeError("Failed to locate newly created Windows 11 APFS container")
+        raise RuntimeError("Failed to locate target Windows 11 APFS container")
 
-    assert_safe_target_partition(new_part, refreshed)
+    assert_safe_target_partition(
+        new_part,
+        refreshed,
+        allow_secondary_macos_vg=is_real_second_macos_vg,
+    )
     ctref = new_part.container_ref
 
-    # Step 2: Configure exact 4 APFS roles inside the new container ONLY
+    # Step 2: Resolve (and on hollow stubs ONLY, configure) APFS roles inside target container
     state = _resolve_container_volumes(ctref)
     by_role = state["by_role"]
-    if "Data" not in by_role:
-        default_vol = by_role.get("")
-        if not default_vol:
-            raise RuntimeError(f"No default volume in {ctref}")
-        def_dev = default_vol["DeviceIdentifier"]
-        subprocess.run(["/usr/sbin/diskutil", "apfs", "changeVolumeRole", def_dev, "D"], check=True)
-        subprocess.run(["/usr/sbin/diskutil", "rename", def_dev, f"{plan.stub_label} - Data"], check=True)
+    if is_real_second_macos_vg:
+        missing_roles = [r for r in ("System", "Data", "Preboot", "Recovery") if r not in by_role]
+        if missing_roles or not state.get("vgid"):
+            raise SafetyError(
+                f"SAFETY REFUSAL: Target container {ctref} ({new_part.identifier}) is not a complete "
+                f"real 2nd macOS APFS volume group (missing roles={missing_roles}, vgid={state.get('vgid')!r})."
+            )
+    else:
+        if "Data" not in by_role:
+            default_vol = by_role.get("")
+            if not default_vol:
+                raise RuntimeError(f"No default volume in {ctref}")
+            def_dev = default_vol["DeviceIdentifier"]
+            subprocess.run(["/usr/sbin/diskutil", "apfs", "changeVolumeRole", def_dev, "D"], check=True)
+            subprocess.run(["/usr/sbin/diskutil", "rename", def_dev, f"{plan.stub_label} - Data"], check=True)
+            state = _resolve_container_volumes(ctref)
+            by_role = state["by_role"]
+
+        data_dev = by_role["Data"]["DeviceIdentifier"]
+        if "System" not in by_role:
+            subprocess.run(
+                ["/usr/sbin/diskutil", "apfs", "addVolume", ctref, "apfs", plan.stub_label, "-role", "S", "-groupWith", data_dev],
+                check=True,
+            )
+        if "Preboot" not in by_role:
+            subprocess.run(["/usr/sbin/diskutil", "apfs", "addVolume", ctref, "apfs", "Preboot", "-role", "B"], check=True)
+        if "Recovery" not in by_role:
+            subprocess.run(["/usr/sbin/diskutil", "apfs", "addVolume", ctref, "apfs", "Recovery", "-role", "R"], check=True)
+
         state = _resolve_container_volumes(ctref)
         by_role = state["by_role"]
 
-    data_dev = by_role["Data"]["DeviceIdentifier"]
-    if "System" not in by_role:
-        subprocess.run(
-            ["/usr/sbin/diskutil", "apfs", "addVolume", ctref, "apfs", plan.stub_label, "-role", "S", "-groupWith", data_dev],
-            check=True,
-        )
-    if "Preboot" not in by_role:
-        subprocess.run(["/usr/sbin/diskutil", "apfs", "addVolume", ctref, "apfs", "Preboot", "-role", "B"], check=True)
-    if "Recovery" not in by_role:
-        subprocess.run(["/usr/sbin/diskutil", "apfs", "addVolume", ctref, "apfs", "Recovery", "-role", "R"], check=True)
-
-    state = _resolve_container_volumes(ctref)
-    by_role = state["by_role"]
     new_vgid = state["vgid"]
     sys_dev = by_role["System"]["DeviceIdentifier"]
     preboot_uuid = str(by_role["Preboot"]["APFSVolumeUUID"])
 
     new_sys_mount = _mount_volume(sys_dev)
-    new_data_mount = _mount_volume(by_role["Data"]["DeviceIdentifier"])
-    new_pb_mount = _mount_volume(by_role["Preboot"]["DeviceIdentifier"])
-    new_rec_mount = _mount_volume(by_role["Recovery"]["DeviceIdentifier"])
-
     assert_safe_kmutil_target(str(new_sys_mount), new_vgid, refreshed)
 
-    # Step 3: Read-only clone of signed Apple stub restore bundle from donor stub
-    _clone_donor_apple_stub_files(
-        donor_container_ref=donor_part.container_ref,
-        macos_container_ref=macos_part.container_ref,
-        macos_vgid=refreshed.booted_macos_vgid,
-        new_system_mount=new_sys_mount,
-        new_data_mount=new_data_mount,
-        new_preboot_mount=new_pb_mount,
-        new_recovery_mount=new_rec_mount,
-        new_vgid=new_vgid,
-    )
+    # Step 3: Read-only clone of signed Apple stub restore bundle (hollow stubs ONLY — skipped on real 2nd macOS VG)
+    if not is_real_second_macos_vg:
+        assert donor_part is not None and macos_part is not None
+        new_data_mount = _mount_volume(by_role["Data"]["DeviceIdentifier"])
+        new_pb_mount = _mount_volume(by_role["Preboot"]["DeviceIdentifier"])
+        new_rec_mount = _mount_volume(by_role["Recovery"]["DeviceIdentifier"])
+        _clone_donor_apple_stub_files(
+            donor_container_ref=donor_part.container_ref,
+            macos_container_ref=macos_part.container_ref,
+            macos_vgid=refreshed.booted_macos_vgid,
+            new_system_mount=new_sys_mount,
+            new_data_mount=new_data_mount,
+            new_preboot_mount=new_pb_mount,
+            new_recovery_mount=new_rec_mount,
+            new_vgid=new_vgid,
+        )
 
     # Step 4: Stage Windows 11 icon, Finish Installation.app, verified boot.bin, and step2.sh
     staged = stage_stub_tree(
@@ -1541,21 +1673,22 @@ def execute_live_apply(
     # Step 5: Apply Apple Startup Options custom icon FinderInfo flag + APFSIOC_VOL_BOOTABLE
     apply_custom_volume_icon_flags(new_sys_mount)
 
-    # Step 6: Run Apple Bootability personalization via `bless --setBoot` while SystemVersion.plist is active
+    # Step 6: Run Apple Bootability personalization via `bless --setBoot`
     effective_admin = admin_user.strip() or os.environ.get("SUDO_USER", "").strip()
     bless_cmd = ["/usr/sbin/bless", "--setBoot", "--device", f"/dev/{sys_dev}"]
     if effective_admin:
         bless_cmd.extend(["--user", effective_admin])
     subprocess.run(bless_cmd, check=True)
 
-    # Step 7: Asahi prepare_for_step2() dance so 1TR launches Finish Installation.app automatically
-    sv_active = new_sys_mount / "System" / "Library" / "CoreServices" / "SystemVersion.plist"
-    sv_disabled = new_sys_mount / "System" / "Library" / "CoreServices" / "SystemVersion-disabled.plist"
-    if sv_active.exists():
-        os.replace(sv_active, sv_disabled)
-    iapm_active = new_sys_mount / ".IAPhysicalMedia"
-    if staged.iapm_disabled.exists():
-        os.replace(staged.iapm_disabled, iapm_active)
+    # Step 7: Asahi prepare_for_step2() dance (hollow stubs ONLY — NEVER mutate sealed SystemVersion.plist on real 2nd macOS VG!)
+    if not is_real_second_macos_vg:
+        sv_active = new_sys_mount / "System" / "Library" / "CoreServices" / "SystemVersion.plist"
+        sv_disabled = new_sys_mount / "System" / "Library" / "CoreServices" / "SystemVersion-disabled.plist"
+        if sv_active.exists():
+            os.replace(sv_active, sv_disabled)
+        iapm_active = new_sys_mount / ".IAPhysicalMedia"
+        if staged.iapm_disabled.exists():
+            os.replace(staged.iapm_disabled, iapm_active)
 
     return {
         "stub_partition": new_part.identifier,
@@ -1566,6 +1699,7 @@ def execute_live_apply(
         "preboot_uuid": preboot_uuid,
         "step2_sh": str(staged.root_step2_sh),
         "icon_path": str(staged.icon_path),
+        "mode": "real_2nd_macos_vg" if is_real_second_macos_vg else "hollow_stub",
     }
 
 
@@ -1627,11 +1761,58 @@ def m2_reference_snapshot() -> DiskSnapshot:
     )
 
 
-def _find_default_boot_bin() -> Path:
-    for cand in DEFAULT_BOOT_BIN_CANDIDATES:
+def m4_reference_snapshot() -> DiskSnapshot:
+    """Reference Apple M4 (T8132 / T6040 / T6041, macOS 26+) disk with a dedicated 2nd macOS VG on disk0s4 (NO m1n1-dev)."""
+    return DiskSnapshot(
+        system_disk="disk0",
+        total_size=1_000_555_581_440,
+        booted_macos_vgid="M4-MACOS-VGID-PLACEHOLDER",
+        donor_stub_partition="",
+        donor_stub_vgid="",
+        partitions=(
+            PartitionRecord("disk0s1", "Apple_APFS_ISC", 24_576, 524_288_000, volume_names=("iSCPreboot",)),
+            PartitionRecord(
+                "disk0s2",
+                "Apple_APFS",
+                524_312_576,
+                750_000_000_000,
+                volume_names=("Macintosh HD", "Macintosh HD - Data"),
+                container_ref="disk3",
+                capacity_ceiling=750_000_000_000,
+                capacity_free=420_000_000_000,
+                min_resize_preferred=400_000_000_000,
+                vgid="M4-MACOS-VGID-PLACEHOLDER",
+                is_booted_macos=True,
+                is_full_macos=True,
+            ),
+            PartitionRecord("disk0s3", "Apple_APFS_Recovery", 750_524_312_576, 5_368_709_120, volume_names=("Recovery",)),
+            PartitionRecord(
+                "disk0s4",
+                "Apple_APFS",
+                755_893_021_696,
+                21_474_836_480,
+                volume_names=("AsiWinMacOS", "AsiWinMacOS - Data"),
+                container_ref="disk6",
+                capacity_ceiling=21_474_836_480,
+                capacity_free=6_000_000_000,
+                vgid="M4-WIN11-2ND-MACOS-VGID",
+                is_booted_macos=False,
+                is_full_macos=True,
+                is_stub_os=False,
+                has_custom_boot_policy=False,
+            ),
+            PartitionRecord("disk0s5", "Microsoft Basic Data", 777_367_858_176, 128_849_018_880, volume_names=("WIN11",)),
+            PartitionRecord("disk0s6", "Microsoft Basic Data", 906_216_877_056, 1_073_741_824, volume_names=("WINESP",)),
+        ),
+    )
+
+
+def _find_default_boot_bin(soc: str = DEFAULT_SOC) -> Path:
+    candidates = default_boot_bin_candidates(soc)
+    for cand in candidates:
         if cand.is_file():
             return cand
-    return DEFAULT_BOOT_BIN_CANDIDATES[0]
+    return candidates[0]
 
 
 # ---------------------------------------------------------------------------
@@ -1656,13 +1837,13 @@ def build_arg_parser() -> argparse.ArgumentParser:
     mode.add_argument(
         "--apply",
         action="store_true",
-        help="Execute live APFS stub provisioning on the M2 Mac (requires sudo on macOS).",
+        help="Execute live APFS boot-entry provisioning on Apple Silicon macOS (requires sudo).",
     )
     parser.add_argument(
         "--boot-bin",
         type=Path,
-        default=_find_default_boot_bin(),
-        help="Path to verified ASIBOOT0 image (default: asiwin-t8112-boot.bin).",
+        default=None,
+        help="Path to verified ASIBOOT0 image (default: auto-resolved asiwin-<soc>-boot.bin).",
     )
     parser.add_argument(
         "--icon",
@@ -1677,8 +1858,15 @@ def build_arg_parser() -> argparse.ArgumentParser:
     )
     parser.add_argument(
         "--soc",
+        choices=SUPPORTED_SOCS,
         default=DEFAULT_SOC,
-        help=f"Expected SoC inside ASIBOOT0 manifest (default: {DEFAULT_SOC}).",
+        help=f"Expected SoC inside ASIBOOT0 manifest ({', '.join(SUPPORTED_SOCS)}; default: {DEFAULT_SOC}).",
+    )
+    parser.add_argument(
+        "--strategy",
+        choices=("auto", "use_existing_apfs", "use_free_space", "shrink_macos"),
+        default="auto",
+        help="Explicit allocation strategy (use 'use_existing_apfs' with --confirm-real-macos-vg on M4 / macOS 26+).",
     )
     parser.add_argument(
         "--boot-mode",
@@ -1745,6 +1933,11 @@ def build_arg_parser() -> argparse.ArgumentParser:
         help="In --dry-run mode, evaluate against the verified M2 disk0s1..disk0s8 reference table instead of inspecting this host's disk0.",
     )
     parser.add_argument(
+        "--use-m4-reference",
+        action="store_true",
+        help="In --dry-run mode, evaluate against the M4 macOS 26+ reference table (2nd macOS VG on disk0s4, no m1n1-dev).",
+    )
+    parser.add_argument(
         "--macos-version",
         default=None,
         help="Override detected macOS version (e.g. '26.1') for macOS 26+ Tahoe stub safety checks.",
@@ -1767,13 +1960,14 @@ def main(argv: Sequence[str] | None = None) -> int:
     args = parser.parse_args(argv)
     is_apply = bool(args.apply)
     keep_macos_default = not bool(args.win11_default)
+    boot_bin_path = args.boot_bin if args.boot_bin is not None else _find_default_boot_bin(args.soc)
 
     # 1. Verify icon and ASIBOOT0 payload first (always, even in --dry-run).
     icon_res = verify_icon_asset(args.icon)
-    boot_report = verify_asiboot0_image(args.boot_bin, expected_soc=args.soc)
+    boot_report = verify_asiboot0_image(boot_bin_path, expected_soc=args.soc)
 
     if args.boot_mode == "direct":
-        signed_boot_bytes = args.boot_bin.read_bytes()
+        signed_boot_bytes = boot_bin_path.read_bytes()
         signed_boot_sha256 = boot_report.sha256
         signed_boot_md5 = boot_report.md5 or hashlib.md5(signed_boot_bytes).hexdigest()
     else:
@@ -1786,18 +1980,20 @@ def main(argv: Sequence[str] | None = None) -> int:
         signed_boot_sha256 = hashlib.sha256(signed_boot_bytes).hexdigest()
         signed_boot_md5 = hashlib.md5(signed_boot_bytes).hexdigest()
 
-    # 2. Obtain disk snapshot (live macOS disk0 or M2 reference for offline dry-run).
-    if args.use_m2_reference and not is_apply:
+    # 2. Obtain disk snapshot (live macOS disk0 or M2/M4 reference for offline dry-run).
+    if args.use_m4_reference and not is_apply:
+        snapshot = m4_reference_snapshot()
+    elif args.use_m2_reference and not is_apply:
         snapshot = m2_reference_snapshot()
-    elif sys.platform == "darwin" and not args.use_m2_reference:
+    elif sys.platform == "darwin" and not args.use_m2_reference and not args.use_m4_reference:
         try:
             snapshot = inspect_live_disk0()
         except Exception:
             if is_apply:
                 raise
-            snapshot = m2_reference_snapshot()
+            snapshot = m4_reference_snapshot() if args.soc in ("t8132", "t6040", "t6041") else m2_reference_snapshot()
     else:
-        snapshot = m2_reference_snapshot()
+        snapshot = m4_reference_snapshot() if args.soc in ("t8132", "t6040", "t6041") else m2_reference_snapshot()
 
     # 3. Compute allocation & safety plan + evaluate macOS 26+ (Tahoe/27+) stub safety.
     plan = plan_disk_action(
@@ -1805,6 +2001,8 @@ def main(argv: Sequence[str] | None = None) -> int:
         stub_label=args.label,
         target_partition=args.target_partition,
         allow_shrink_macos=args.allow_shrink_macos,
+        strategy=args.strategy,
+        confirm_real_macos_vg=bool(args.confirm_real_macos_vg),
     )
     macos_compat = evaluate_macos_stub_safety(
         args.macos_version,
@@ -1828,7 +2026,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             protected_macos_vgid=snapshot.booted_macos_vgid,
             protected_m1n1_dev_vgid=snapshot.donor_stub_vgid,
             keep_macos_default=keep_macos_default,
-            write_placeholder_sysver=True,
+            write_placeholder_sysver=not bool(args.confirm_real_macos_vg),
         )
         staged_info = {
             "root": str(staged.root),
@@ -1852,7 +2050,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             admin_user=args.admin_user,
             keep_macos_default=keep_macos_default,
             winesp_mount=args.winesp_mount,
-            raw_asiboot0_path=args.boot_bin,
+            raw_asiboot0_path=boot_bin_path,
             macos_version=args.macos_version,
             confirm_real_macos_vg=bool(args.confirm_real_macos_vg),
         )

@@ -1,5 +1,5 @@
 ;
-; AppleCamera.inf — Multi-SoC Apple Silicon Camera ISP AVStream + KMDF Driver (1.0.0.11)
+; AppleCamera.inf — Multi-SoC Apple Silicon Camera ISP AVStream + KMDF Driver (1.0.0.12)
 ; Supports:
 ;   - ACPI\APPL000B : Generic Apple Silicon Camera ISP
 ;   - ACPI\APC08103 : Apple M1 (T8103) 720p FaceTime HD Camera ISP
@@ -16,7 +16,7 @@ Signature="$WINDOWS NT$"
 Class=Camera
 ClassGuid={ca3e7ab9-b4c3-4ae6-8251-579ef933890f}
 Provider=%ProviderName%
-DriverVer=12/08/2026,1.0.0.11
+DriverVer=12/08/2026,1.0.0.12
 CatalogFile=AppleCamera.cat
 PnpLockdown=1
 

@@ -123,6 +123,8 @@ extern "C" {
 #define APPLE_PD_CMD_POWER_ROLE_SWAP      0x72505753u /* "SWPr" */
 #define APPLE_PD_CMD_HARD_RESET           0x54535248u /* "HRST" */
 #define APPLE_PD_CMD_GET_SOURCE_CAPS      0x43725347u /* "GSrC" */
+#define APPLE_PD_CMD_SEND_VDM             0x734D4456u /* "VDMs" */
+#define APPLE_PD_VDM_MAX_VDOS             6u
 
 /* ==========================================================================
  * Enumerations & State Types
@@ -404,6 +406,12 @@ apple_pd_status_t apple_ucm_pd_sync_atc_phy(apple_ucm_pd_port_t *port);
 apple_pd_status_t apple_ucm_pd_handle_dp_vdm(apple_ucm_pd_port_t *port,
                                              uint32_t vdm_header,
                                              uint32_t vdo);
+
+/* Transmit a USB PD Structured/Unstructured VDM via HPM DATA1 + "VDMs" (blocked on DBMa). */
+apple_pd_status_t apple_ucm_pd_tx_vdm(apple_ucm_pd_port_t *port,
+                                      uint32_t vdm_header,
+                                      const uint32_t *vdos,
+                                      uint8_t vdo_count);
 
 /* Query current DisplayPort Alt-Mode status snapshot (for IOCTL_APPLE_POWER_GET_DP_ALTMODE). */
 apple_pd_status_t apple_ucm_pd_get_dp_altmode_status(const apple_ucm_pd_port_t *port,

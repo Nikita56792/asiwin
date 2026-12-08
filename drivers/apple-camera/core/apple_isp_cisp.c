@@ -129,6 +129,42 @@ static uint64_t cisp_time_us(const apple_isp_cisp_dma_ops_t *dma)
     return 0ULL;
 }
 
+static void cisp_sync_for_device(const apple_isp_cisp_dma_ops_t *dma, void *virt, size_t size)
+{
+    if (dma != NULL && dma->sync_for_device != NULL && virt != NULL && size > 0u) {
+        dma->sync_for_device(dma->ctx, virt, size);
+    }
+}
+
+static void cisp_sync_for_cpu(const apple_isp_cisp_dma_ops_t *dma, void *virt, size_t size)
+{
+    if (dma != NULL && dma->sync_for_cpu != NULL && virt != NULL && size > 0u) {
+        dma->sync_for_cpu(dma->ctx, virt, size);
+    }
+}
+
+static int32_t cisp_clamp_i32(int32_t v, int32_t lo, int32_t hi)
+{
+    if (v < lo) {
+        return lo;
+    }
+    if (v > hi) {
+        return hi;
+    }
+    return v;
+}
+
+static uint32_t cisp_clamp_u32(uint32_t v, uint32_t lo, uint32_t hi)
+{
+    if (v < lo) {
+        return lo;
+    }
+    if (v > hi) {
+        return hi;
+    }
+    return v;
+}
+
 /* ==========================================================================
  * Hardware Tables & Presets (Verified vs Asahi isp-drv.c & t8112-j413.dts)
  * ========================================================================== */
@@ -243,7 +279,7 @@ static const apple_isp_cisp_hw_t g_cisp_hw_t6020 = {
 
 static const apple_isp_cisp_hw_t g_cisp_hw_t8132 = {
     .soc_id                  = APPLE_ISP_SOC_T8132,
-    .isp_base                = 0x480000000ULL,
+    .isp_base                = 0x48C000000ULL,
     .aux_pmgr_base           = ISP_CISP_AUX_PMGR_PHYS_T8132,
     .dart0_base              = ISP_CISP_DART0_PHYS_T8132,
     .dart1_base              = ISP_CISP_DART1_PHYS_T8132,
@@ -251,20 +287,20 @@ static const apple_isp_cisp_hw_t g_cisp_hw_t8132 = {
     .pmgr_sys_off            = ISP_CISP_PMGR_M4_SYS,
     .pmgr_ver_off            = APPLE_ISP_PMGR_M4_OFF,
     .pmu_base                = 0x380704000ULL,
-    .dsid_count              = 0u,
-    .dsid_clr_base0          = 0ULL,
+    .dsid_count              = 1u,
+    .dsid_clr_base0          = 0x48E914000ULL,
     .dsid_clr_base1          = 0ULL,
     .dsid_clr_base2          = 0ULL,
     .dsid_clr_base3          = 0ULL,
-    .dsid_clr_range0         = 0u,
+    .dsid_clr_range0         = 0x1000u,
     .dsid_clr_range1         = 0u,
     .dsid_clr_range2         = 0u,
     .dsid_clr_range3         = 0u,
-    .clock_scratch           = 0ULL,
+    .clock_scratch           = 0x380720000ULL,
     .clock_base              = 0ULL,
     .clock_bit               = 0u,
     .clock_size              = 8u,
-    .bandwidth_scratch       = 0ULL,
+    .bandwidth_scratch       = 0x380720008ULL,
     .bandwidth_base          = 0ULL,
     .bandwidth_bit           = 0u,
     .bandwidth_size          = 8u,
@@ -287,20 +323,20 @@ static const apple_isp_cisp_hw_t g_cisp_hw_t6040 = {
     .pmgr_sys_off            = ISP_CISP_PMGR_M4_SYS,
     .pmgr_ver_off            = APPLE_ISP_PMGR_M4_OFF,
     .pmu_base                = 0x502284000ULL,
-    .dsid_count              = 0u,
-    .dsid_clr_base0          = 0ULL,
+    .dsid_count              = 1u,
+    .dsid_clr_base0          = 0x582914000ULL,
     .dsid_clr_base1          = 0ULL,
     .dsid_clr_base2          = 0ULL,
     .dsid_clr_base3          = 0ULL,
-    .dsid_clr_range0         = 0u,
+    .dsid_clr_range0         = 0x1000u,
     .dsid_clr_range1         = 0u,
     .dsid_clr_range2         = 0u,
     .dsid_clr_range3         = 0u,
-    .clock_scratch           = 0ULL,
+    .clock_scratch           = 0x5022A0000ULL,
     .clock_base              = 0ULL,
     .clock_bit               = 0u,
     .clock_size              = 8u,
-    .bandwidth_scratch       = 0ULL,
+    .bandwidth_scratch       = 0x5022A0008ULL,
     .bandwidth_base          = 0ULL,
     .bandwidth_bit           = 0u,
     .bandwidth_size          = 8u,
@@ -323,20 +359,20 @@ static const apple_isp_cisp_hw_t g_cisp_hw_t6041 = {
     .pmgr_sys_off            = ISP_CISP_PMGR_M4_SYS,
     .pmgr_ver_off            = APPLE_ISP_PMGR_M4_OFF,
     .pmu_base                = 0x502284000ULL,
-    .dsid_count              = 0u,
-    .dsid_clr_base0          = 0ULL,
+    .dsid_count              = 1u,
+    .dsid_clr_base0          = 0x582914000ULL,
     .dsid_clr_base1          = 0ULL,
     .dsid_clr_base2          = 0ULL,
     .dsid_clr_base3          = 0ULL,
-    .dsid_clr_range0         = 0u,
+    .dsid_clr_range0         = 0x1000u,
     .dsid_clr_range1         = 0u,
     .dsid_clr_range2         = 0u,
     .dsid_clr_range3         = 0u,
-    .clock_scratch           = 0ULL,
+    .clock_scratch           = 0x5022A0000ULL,
     .clock_base              = 0ULL,
     .clock_bit               = 0u,
     .clock_size              = 8u,
-    .bandwidth_scratch       = 0ULL,
+    .bandwidth_scratch       = 0x5022A0008ULL,
     .bandwidth_base          = 0ULL,
     .bandwidth_bit           = 0u,
     .bandwidth_size          = 8u,
@@ -430,7 +466,7 @@ void apple_isp_cisp_classify_bars(const apple_isp_mmio_desc_t *bars,
         uint64_t len = bars[i].length;
 
         if (i == 0u || pa == 0x22A000000ULL || pa == 0x38A000000ULL ||
-            pa == 0x480000000ULL || pa == 0x580000000ULL) {
+            pa == 0x48C000000ULL || pa == 0x480000000ULL || pa == 0x580000000ULL) {
             out->bank_bar_idx[APPLE_ISP_BANK_ISP] = (int32_t)i;
             out->isp_base = pa;
 
@@ -439,7 +475,7 @@ void apple_isp_cisp_classify_bars(const apple_isp_mmio_desc_t *bars,
                 out->bank_bar_idx[APPLE_ISP_BANK_CISP_MBOX] = (int32_t)i;
                 out->mbox_bar_offset = ISP_CISP_MBOX_BAR0_OFFSET;
                 out->has_mbox = true;
-            } else if ((pa == 0x480000000ULL || pa == 0x580000000ULL) &&
+            } else if ((pa == 0x48C000000ULL || pa == 0x480000000ULL || pa == 0x580000000ULL) &&
                        !out->has_mbox &&
                        len >= (uint64_t)(ISP_CISP_MBOX_BAR0_OFFSET_M4 + 0x1000u)) {
                 out->bank_bar_idx[APPLE_ISP_BANK_CISP_MBOX] = (int32_t)i;
@@ -452,6 +488,7 @@ void apple_isp_cisp_classify_bars(const apple_isp_mmio_desc_t *bars,
             out->has_pmgr = true;
         } else if (pa == ISP_CISP_MBOX_PHYS_T8112 || pa == 0x38C4C4000ULL ||
                    pa == ISP_CISP_MBOX_PHYS_T8132 || pa == ISP_CISP_MBOX_PHYS_T6041 ||
+                   pa == 0x48E8FC000ULL || pa == 0x48E91C000ULL ||
                    pa == 0x4828FC000ULL || pa == 0x5828FC000ULL ||
                    pa == 0x48291C000ULL || pa == 0x58291C000ULL) {
             out->bank_bar_idx[APPLE_ISP_BANK_CISP_MBOX] = (int32_t)i;
@@ -520,6 +557,251 @@ bool apple_isp_cisp_get_j413_preset(uint32_t width, uint32_t height,
         return true;
     }
     return false;
+}
+
+bool apple_isp_cisp_get_m4_preset(uint32_t width, uint32_t height,
+                                  bool center_stage,
+                                  apple_isp_cisp_preset_t *out_preset)
+{
+    if (out_preset == NULL) {
+        return false;
+    }
+    cisp_memzero(out_preset, sizeof(*out_preset));
+
+    if (width == APPLE_ISP_MP12_WIDTH && height == APPLE_ISP_MP12_HEIGHT) {
+        out_preset->config_index  = 0u;
+        out_preset->input_w       = APPLE_ISP_MP12_WIDTH;
+        out_preset->input_h       = APPLE_ISP_MP12_HEIGHT;
+        out_preset->crop_x        = 0u;
+        out_preset->crop_y        = 0u;
+        out_preset->crop_w        = APPLE_ISP_MP12_WIDTH;
+        out_preset->crop_h        = APPLE_ISP_MP12_HEIGHT;
+        out_preset->output_w      = APPLE_ISP_MP12_WIDTH;
+        out_preset->output_h      = APPLE_ISP_MP12_HEIGHT;
+        out_preset->strides[0]    = APPLE_ISP_MP12_WIDTH;
+        out_preset->strides[1]    = APPLE_ISP_MP12_WIDTH;
+        out_preset->strides[2]    = 0u;
+        out_preset->plane_size[0] = APPLE_ISP_MP12_WIDTH * APPLE_ISP_MP12_HEIGHT;
+        out_preset->plane_size[1] = APPLE_ISP_MP12_WIDTH * (APPLE_ISP_MP12_HEIGHT / 2u);
+        out_preset->total_size    = out_preset->plane_size[0] + out_preset->plane_size[1];
+        return true;
+    }
+
+    if (width == APPLE_ISP_QHD1440_WIDTH && height == APPLE_ISP_QHD1440_HEIGHT) {
+        out_preset->config_index  = 0u;
+        out_preset->input_w       = APPLE_ISP_MP12_WIDTH;
+        out_preset->input_h       = APPLE_ISP_MP12_HEIGHT;
+        if (center_stage) {
+            out_preset->crop_w    = APPLE_ISP_QHD1440_WIDTH;
+            out_preset->crop_h    = APPLE_ISP_QHD1440_HEIGHT;
+            out_preset->crop_x    = (APPLE_ISP_MP12_WIDTH - APPLE_ISP_QHD1440_WIDTH) / 2u;  /* 736 */
+            out_preset->crop_y    = (APPLE_ISP_MP12_HEIGHT - APPLE_ISP_QHD1440_HEIGHT) / 2u; /* 792 */
+        } else {
+            out_preset->crop_x    = 0u;
+            out_preset->crop_y    = 378u; /* Centered 16:9 (4032x2268) inside 4032x3024 */
+            out_preset->crop_w    = APPLE_ISP_MP12_WIDTH;
+            out_preset->crop_h    = 2268u;
+        }
+        out_preset->output_w      = APPLE_ISP_QHD1440_WIDTH;
+        out_preset->output_h      = APPLE_ISP_QHD1440_HEIGHT;
+        out_preset->strides[0]    = APPLE_ISP_QHD1440_WIDTH;
+        out_preset->strides[1]    = APPLE_ISP_QHD1440_WIDTH;
+        out_preset->strides[2]    = 0u;
+        out_preset->plane_size[0] = APPLE_ISP_QHD1440_WIDTH * APPLE_ISP_QHD1440_HEIGHT;
+        out_preset->plane_size[1] = APPLE_ISP_QHD1440_WIDTH * (APPLE_ISP_QHD1440_HEIGHT / 2u);
+        out_preset->total_size    = out_preset->plane_size[0] + out_preset->plane_size[1];
+        return true;
+    }
+
+    if (width == APPLE_ISP_FHD1080_WIDTH && height == APPLE_ISP_FHD1080_HEIGHT) {
+        out_preset->config_index  = 0u;
+        out_preset->input_w       = APPLE_ISP_MP12_WIDTH;
+        out_preset->input_h       = APPLE_ISP_MP12_HEIGHT;
+        if (center_stage) {
+            out_preset->crop_w    = APPLE_ISP_QHD1440_WIDTH;
+            out_preset->crop_h    = APPLE_ISP_QHD1440_HEIGHT;
+            out_preset->crop_x    = (APPLE_ISP_MP12_WIDTH - APPLE_ISP_QHD1440_WIDTH) / 2u;
+            out_preset->crop_y    = (APPLE_ISP_MP12_HEIGHT - APPLE_ISP_QHD1440_HEIGHT) / 2u;
+        } else {
+            out_preset->crop_x    = 0u;
+            out_preset->crop_y    = 378u;
+            out_preset->crop_w    = APPLE_ISP_MP12_WIDTH;
+            out_preset->crop_h    = 2268u;
+        }
+        out_preset->output_w      = APPLE_ISP_FHD1080_WIDTH;
+        out_preset->output_h      = APPLE_ISP_FHD1080_HEIGHT;
+        out_preset->strides[0]    = APPLE_ISP_FHD1080_WIDTH;
+        out_preset->strides[1]    = APPLE_ISP_FHD1080_WIDTH;
+        out_preset->strides[2]    = 0u;
+        out_preset->plane_size[0] = APPLE_ISP_FHD1080_WIDTH * APPLE_ISP_FHD1080_HEIGHT;
+        out_preset->plane_size[1] = APPLE_ISP_FHD1080_WIDTH * (APPLE_ISP_FHD1080_HEIGHT / 2u);
+        out_preset->total_size    = out_preset->plane_size[0] + out_preset->plane_size[1];
+        return true;
+    }
+
+    if (width == APPLE_ISP_HD720_WIDTH && height == APPLE_ISP_HD720_HEIGHT) {
+        out_preset->config_index  = 0u;
+        out_preset->input_w       = APPLE_ISP_MP12_WIDTH;
+        out_preset->input_h       = APPLE_ISP_MP12_HEIGHT;
+        if (center_stage) {
+            out_preset->crop_w    = APPLE_ISP_FHD1080_WIDTH;
+            out_preset->crop_h    = APPLE_ISP_FHD1080_HEIGHT;
+            out_preset->crop_x    = (APPLE_ISP_MP12_WIDTH - APPLE_ISP_FHD1080_WIDTH) / 2u;
+            out_preset->crop_y    = (APPLE_ISP_MP12_HEIGHT - APPLE_ISP_FHD1080_HEIGHT) / 2u;
+        } else {
+            out_preset->crop_x    = 0u;
+            out_preset->crop_y    = 378u;
+            out_preset->crop_w    = APPLE_ISP_MP12_WIDTH;
+            out_preset->crop_h    = 2268u;
+        }
+        out_preset->output_w      = APPLE_ISP_HD720_WIDTH;
+        out_preset->output_h      = APPLE_ISP_HD720_HEIGHT;
+        out_preset->strides[0]    = APPLE_ISP_HD720_WIDTH;
+        out_preset->strides[1]    = APPLE_ISP_HD720_WIDTH;
+        out_preset->strides[2]    = 0u;
+        out_preset->plane_size[0] = APPLE_ISP_HD720_WIDTH * APPLE_ISP_HD720_HEIGHT;
+        out_preset->plane_size[1] = APPLE_ISP_HD720_WIDTH * (APPLE_ISP_HD720_HEIGHT / 2u);
+        out_preset->total_size    = out_preset->plane_size[0] + out_preset->plane_size[1];
+        return true;
+    }
+
+    return false;
+}
+
+bool apple_isp_cisp_get_preset(apple_isp_soc_id_t soc_id,
+                               uint32_t width, uint32_t height,
+                               bool center_stage,
+                               apple_isp_cisp_preset_t *out_preset)
+{
+    if (cisp_soc_is_m4(soc_id)) {
+        return apple_isp_cisp_get_m4_preset(width, height, center_stage, out_preset);
+    }
+    return apple_isp_cisp_get_j413_preset(width, height, out_preset);
+}
+
+void apple_isp_cisp_apply_ptz_to_preset(const apple_isp_cisp_controls_t *ctrl,
+                                        apple_isp_cisp_preset_t *preset)
+{
+    uint32_t eff_zoom;
+    int32_t eff_pan;
+    int32_t eff_tilt;
+    uint32_t crop_w;
+    uint32_t crop_h;
+    uint32_t avail_x;
+    uint32_t avail_y;
+    int64_t cx;
+    int64_t cy;
+
+    if (ctrl == NULL || preset == NULL || preset->input_w < 64u || preset->input_h < 64u) {
+        return;
+    }
+
+    eff_zoom = (uint32_t)cisp_clamp_i32(ctrl->zoom, 100, 400);
+    eff_pan  = cisp_clamp_i32(ctrl->pan, -45, 45);
+    eff_tilt = cisp_clamp_i32(ctrl->tilt, -45, 45);
+
+    crop_w = (preset->crop_w != 0u && preset->crop_w <= preset->input_w)
+           ? preset->crop_w
+           : preset->input_w;
+    crop_h = (preset->crop_h != 0u && preset->crop_h <= preset->input_h)
+           ? preset->crop_h
+           : preset->input_h;
+
+    if (eff_zoom > 100u) {
+        crop_w = (crop_w * 100u) / eff_zoom;
+        crop_h = (crop_h * 100u) / eff_zoom;
+    }
+    if (crop_w < 320u) {
+        crop_w = (preset->input_w >= 320u) ? 320u : preset->input_w;
+    }
+    if (crop_h < 180u) {
+        crop_h = (preset->input_h >= 180u) ? 180u : preset->input_h;
+    }
+    crop_w &= ~1u;
+    crop_h &= ~1u;
+    if (crop_w > preset->input_w) {
+        crop_w = preset->input_w & ~1u;
+    }
+    if (crop_h > preset->input_h) {
+        crop_h = preset->input_h & ~1u;
+    }
+
+    avail_x = preset->input_w - crop_w;
+    avail_y = preset->input_h - crop_h;
+
+    cx = (int64_t)(avail_x / 2u) + (((int64_t)eff_pan * (int64_t)(avail_x / 2u)) / 45LL);
+    cy = (int64_t)(avail_y / 2u) + (((int64_t)eff_tilt * (int64_t)(avail_y / 2u)) / 45LL);
+
+    if (cx < 0LL) {
+        cx = 0LL;
+    } else if (cx > (int64_t)avail_x) {
+        cx = (int64_t)avail_x;
+    }
+    if (cy < 0LL) {
+        cy = 0LL;
+    } else if (cy > (int64_t)avail_y) {
+        cy = (int64_t)avail_y;
+    }
+
+    preset->crop_x = ((uint32_t)cx) & ~1u;
+    preset->crop_y = ((uint32_t)cy) & ~1u;
+    preset->crop_w = crop_w;
+    preset->crop_h = crop_h;
+}
+
+int32_t apple_isp_cisp_exposure_ev_to_us(int32_t ev)
+{
+    int32_t clamped = cisp_clamp_i32(ev, -13, -1);
+    uint32_t shift  = (uint32_t)(-clamped);
+    uint32_t us     = 1000000u >> shift;
+    return (int32_t)cisp_clamp_u32(us, 100u, 33333u);
+}
+
+void apple_isp_cisp_controls_default(apple_isp_cisp_controls_t *ctrl)
+{
+    if (ctrl == NULL) {
+        return;
+    }
+    cisp_memzero(ctrl, sizeof(*ctrl));
+    ctrl->exposure_ev         = -6;
+    ctrl->exposure_us         = 16667u;
+    ctrl->auto_exposure       = true;
+    ctrl->zoom                = 100;
+    ctrl->pan                 = 0;
+    ctrl->tilt                = 0;
+    ctrl->focus               = 0;
+    ctrl->auto_focus          = true;
+    ctrl->center_stage_enable = false;
+    ctrl->brightness          = 0;
+    ctrl->contrast            = 100;
+    ctrl->white_balance       = 5500;
+    ctrl->auto_white_balance  = true;
+    ctrl->gain                = 200;
+    ctrl->backlight_comp      = 0;
+}
+
+apple_isp_status_t apple_isp_cisp_validate_controls(const apple_isp_cisp_t *cisp,
+                                                    apple_isp_cisp_controls_t *ctrl)
+{
+    if (ctrl == NULL) {
+        return APPLE_ISP_ERR_ARG;
+    }
+    ctrl->exposure_ev   = cisp_clamp_i32(ctrl->exposure_ev, -13, -1);
+    ctrl->exposure_us   = cisp_clamp_u32(ctrl->exposure_us, 100u, 33333u);
+    ctrl->zoom          = cisp_clamp_i32(ctrl->zoom, 100, 400);
+    ctrl->pan           = cisp_clamp_i32(ctrl->pan, -45, 45);
+    ctrl->tilt          = cisp_clamp_i32(ctrl->tilt, -45, 45);
+    ctrl->focus         = cisp_clamp_i32(ctrl->focus, 0, 255);
+    ctrl->brightness    = cisp_clamp_i32(ctrl->brightness, -100, 100);
+    ctrl->contrast      = cisp_clamp_i32(ctrl->contrast, 0, 200);
+    ctrl->white_balance = cisp_clamp_i32(ctrl->white_balance, 2500, 10000);
+    ctrl->gain          = cisp_clamp_i32(ctrl->gain, 100, 6400);
+    ctrl->backlight_comp = cisp_clamp_i32(ctrl->backlight_comp, 0, 1);
+
+    if (cisp == NULL || !cisp->has_center_stage) {
+        ctrl->center_stage_enable = false;
+    }
+    return APPLE_ISP_OK;
 }
 
 static bool cisp_seg_valid(uint64_t phys, uint64_t iova, uint64_t size, uint64_t vm_size)
@@ -1442,6 +1724,7 @@ static apple_isp_status_t cisp_handle_bt(apple_isp_cisp_t *cisp, apple_isp_cisp_
         return APPLE_ISP_ERR_BOUNDS;
     }
     cisp_rmb(&cisp->dma);
+    cisp_sync_for_cpu(&cisp->dma, cisp->bt_surf->virt, (size_t)cisp->bt_surf->size);
     cisp_memcpy(&hdr, raw, sizeof(hdr));
     max_entries = (ch->req.arg1 - sizeof(apple_isp_cisp_buflist_hdr_t)) /
                   sizeof(apple_isp_cisp_buflist_entry_t);
@@ -1469,6 +1752,7 @@ static apple_isp_status_t cisp_handle_bt(apple_isp_cisp_t *cisp, apple_isp_cisp_
                 apple_isp_cisp_frame_slot_t *slot = &cisp->slots[s];
                 if (slot->state == ISP_CISP_SLOT_SUBMITTED &&
                     (uint32_t)slot->surf.iova == (uint32_t)ent.iovas[0]) {
+                    cisp_sync_for_cpu(&cisp->dma, slot->surf.virt, (size_t)slot->surf.size);
                     slot->state        = ISP_CISP_SLOT_COMPLETED;
                     slot->seq          = ++cisp->frame_seq;
                     slot->timestamp_us = cisp_time_us(&cisp->dma);
@@ -1619,6 +1903,7 @@ static apple_isp_status_t cisp_cmd_send(apple_isp_cisp_t *cisp,
     }
     io = &cisp->chans[cisp->idx_io];
     cisp_memcpy(cisp->cmd_virt, args, insize);
+    cisp_sync_for_device(&cisp->dma, cisp->cmd_virt, insize);
     cisp_wmb(&cisp->dma);
 
     cisp_memzero(&io->req, sizeof(io->req));
@@ -1637,6 +1922,7 @@ static apple_isp_status_t cisp_cmd_send_read(apple_isp_cisp_t *cisp,
         return st;
     }
     cisp_rmb(&cisp->dma);
+    cisp_sync_for_cpu(&cisp->dma, cisp->cmd_virt, size);
     cisp_memcpy(args, cisp->cmd_virt, size);
     return APPLE_ISP_OK;
 }
@@ -1684,7 +1970,7 @@ static apple_isp_status_t cisp_cmd_start_processor(apple_isp_cisp_t *cisp)
         }
     }
 
-    if (hw->dsid_count == 1u) {
+    if (hw->dsid_count == 1u && hw->dsid_clr_base0 != 0ULL && hw->dsid_clr_range0 != 0u) {
         cisp_cmd_set_dsid_base_t a;
         a.opcode         = CISP_OPCODE_VAL(CISP_OP_SET_DSID_CLR_REG_BASE);
         a.dsid_clr_base  = hw->dsid_clr_base0;
@@ -1693,7 +1979,8 @@ static apple_isp_status_t cisp_cmd_start_processor(apple_isp_cisp_t *cisp)
         if (st != APPLE_ISP_OK) {
             return st;
         }
-    } else if (hw->dsid_count > 1u) {
+    } else if (hw->dsid_count > 1u && hw->dsid_count <= 4u &&
+               hw->dsid_clr_base0 != 0ULL && hw->dsid_clr_range0 != 0u) {
         cisp_cmd_set_dsid_base2_t a;
         a.opcode          = CISP_OPCODE_VAL(CISP_OP_SET_DSID_CLR_REG_BASE2);
         a.dsid_clr_base0  = hw->dsid_clr_base0;
@@ -1710,7 +1997,9 @@ static apple_isp_status_t cisp_cmd_start_processor(apple_isp_cisp_t *cisp)
         }
     }
 
-    if (hw->clock_scratch != 0ULL) {
+    if (hw->clock_scratch != 0ULL && hw->bandwidth_scratch != 0ULL &&
+        hw->clock_size > 0u && hw->clock_size <= 8u &&
+        hw->bandwidth_size > 0u && hw->bandwidth_size <= 8u) {
         cisp_cmd_pmp_ctrl_set_t a;
         cisp_memzero(&a, sizeof(a));
         a.opcode            = CISP_OPCODE_VAL(CISP_OP_PMP_CTRL_SET);
@@ -1729,6 +2018,52 @@ static apple_isp_status_t cisp_cmd_start_processor(apple_isp_cisp_t *cisp)
     }
 
     return cisp_cmd_send_u32(cisp, CISP_OP_START, 0u, false);
+}
+
+static apple_isp_status_t cisp_send_property(apple_isp_cisp_t *cisp,
+                                             uint32_t prop_id,
+                                             int32_t value,
+                                             uint32_t flags)
+{
+    cisp_cmd_ch_property_t p;
+    p.opcode  = CISP_OPCODE_VAL(CISP_OP_CH_PROPERTY_WRITE);
+    p.chan    = cisp->current_ch;
+    p.prop_id = prop_id;
+    p.value   = value;
+    p.flags   = flags;
+    return cisp_cmd_send(cisp, &p, (uint32_t)sizeof(p), 0u, true);
+}
+
+static apple_isp_status_t cisp_push_controls_to_fw(apple_isp_cisp_t *cisp)
+{
+    const apple_isp_cisp_controls_t *ctrl = &cisp->controls;
+    uint32_t ae_flags = ctrl->auto_exposure ? ISP_CISP_CTRL_FLAG_AUTO : ISP_CISP_CTRL_FLAG_MANUAL;
+    uint32_t wb_flags = ctrl->auto_white_balance ? ISP_CISP_CTRL_FLAG_AUTO : ISP_CISP_CTRL_FLAG_MANUAL;
+    uint32_t af_flags = ctrl->auto_focus ? ISP_CISP_CTRL_FLAG_AUTO : ISP_CISP_CTRL_FLAG_MANUAL;
+    apple_isp_status_t st;
+
+    st = cisp_send_property(cisp, CISP_PROP_EXPOSURE_US, (int32_t)ctrl->exposure_us, ae_flags);
+    if (st != APPLE_ISP_OK) return st;
+    st = cisp_send_property(cisp, CISP_PROP_ISO_GAIN, ctrl->gain, ISP_CISP_CTRL_FLAG_MANUAL);
+    if (st != APPLE_ISP_OK) return st;
+    st = cisp_send_property(cisp, CISP_PROP_WB_TEMP_KELVIN, ctrl->white_balance, wb_flags);
+    if (st != APPLE_ISP_OK) return st;
+    st = cisp_send_property(cisp, CISP_PROP_BRIGHTNESS, ctrl->brightness, ISP_CISP_CTRL_FLAG_MANUAL);
+    if (st != APPLE_ISP_OK) return st;
+    st = cisp_send_property(cisp, CISP_PROP_CONTRAST, ctrl->contrast, ISP_CISP_CTRL_FLAG_MANUAL);
+    if (st != APPLE_ISP_OK) return st;
+    st = cisp_send_property(cisp, CISP_PROP_BACKLIGHT_COMP, ctrl->backlight_comp, ISP_CISP_CTRL_FLAG_MANUAL);
+    if (st != APPLE_ISP_OK) return st;
+    st = cisp_send_property(cisp, CISP_PROP_ZOOM, ctrl->zoom, ISP_CISP_CTRL_FLAG_MANUAL);
+    if (st != APPLE_ISP_OK) return st;
+    st = cisp_send_property(cisp, CISP_PROP_PAN, ctrl->pan, ISP_CISP_CTRL_FLAG_MANUAL);
+    if (st != APPLE_ISP_OK) return st;
+    st = cisp_send_property(cisp, CISP_PROP_TILT, ctrl->tilt, ISP_CISP_CTRL_FLAG_MANUAL);
+    if (st != APPLE_ISP_OK) return st;
+    st = cisp_send_property(cisp, CISP_PROP_FOCUS, ctrl->focus, af_flags);
+    if (st != APPLE_ISP_OK) return st;
+    return cisp_send_property(cisp, CISP_PROP_CENTER_STAGE,
+                              ctrl->center_stage_enable ? 1 : 0, af_flags);
 }
 
 /* ==========================================================================
@@ -2032,13 +2367,14 @@ apple_isp_status_t apple_isp_cisp_init(apple_isp_cisp_t *cisp,
     if (dma != NULL) {
         cisp->dma         = *dma;
     }
-    cisp->has_pmgr        = has_pmgr;
-    cisp->has_mbox        = has_mbox;
-    cisp->platform_id     = cisp->hw->default_platform_id;
-    cisp->temporal_filter = cisp->hw->default_temporal_filter;
-    cisp->boot_poll_limit = 1000u;
-    cisp->cmd_poll_limit  = 3000u;
-    cisp->poll_delay_us   = 1000u;
+    cisp->has_pmgr         = has_pmgr;
+    cisp->has_mbox         = has_mbox;
+    cisp->has_center_stage = cisp_soc_is_m4(cisp->hw->soc_id);
+    cisp->platform_id      = cisp->hw->default_platform_id;
+    cisp->temporal_filter  = cisp->hw->default_temporal_filter;
+    cisp->boot_poll_limit  = 1000u;
+    cisp->cmd_poll_limit   = 3000u;
+    cisp->poll_delay_us    = 1000u;
     cisp->idx_tm = -1;
     cisp->idx_io = -1;
     cisp->idx_dg = -1;
@@ -2047,7 +2383,9 @@ apple_isp_status_t apple_isp_cisp_init(apple_isp_cisp_t *cisp,
     cisp->idx_sm = -1;
     cisp->idx_it = -1;
 
-    (void)apple_isp_cisp_get_j413_preset(1920u, 1080u, &cisp->active_preset);
+    apple_isp_cisp_controls_default(&cisp->controls);
+    (void)apple_isp_cisp_get_preset(cisp->hw->soc_id, 1920u, 1080u,
+                                    cisp->controls.center_stage_enable, &cisp->active_preset);
 
     cisp->stage = APPLE_ISP_STAGE_BARS_MAPPED;
 
@@ -2359,9 +2697,11 @@ apple_isp_status_t apple_isp_cisp_configure_capture(apple_isp_cisp_t *cisp,
     if (cisp == NULL || !cisp->fw_booted) {
         return APPLE_ISP_ERR_STATE;
     }
-    if (!apple_isp_cisp_get_j413_preset(width, height, &preset)) {
+    if (!apple_isp_cisp_get_preset(cisp->hw->soc_id, width, height,
+                                   cisp->controls.center_stage_enable, &preset)) {
         return APPLE_ISP_ERR_UNSUPPORTED;
     }
+    apple_isp_cisp_apply_ptz_to_preset(&cisp->controls, &preset);
     cisp->active_preset = preset;
     ch = cisp->current_ch;
 
@@ -2383,6 +2723,7 @@ apple_isp_status_t apple_isp_cisp_configure_capture(apple_isp_cisp_t *cisp,
                              ? ISP_CISP_SETFILE_J413_SIZE
                              : cisp->setfile_size;
             cisp_memcpy(cisp->data_surf.virt, cisp->setfile_ptr, load_sz);
+            cisp_sync_for_device(&cisp->dma, cisp->data_surf.virt, load_sz);
             cisp_wmb(&cisp->dma);
             sf.opcode = CISP_OPCODE_VAL(CISP_OP_CH_SET_FILE_LOAD);
             sf.chan   = ch;
@@ -2575,8 +2916,77 @@ apple_isp_status_t apple_isp_cisp_configure_capture(apple_isp_cisp_t *cisp,
         return st;
     }
 
+    st = cisp_push_controls_to_fw(cisp);
+    if (st != APPLE_ISP_OK) {
+        return st;
+    }
+
     cisp->stage      = APPLE_ISP_STAGE_CONFIGURED;
     cisp->last_error = APPLE_ISP_OK;
+    return APPLE_ISP_OK;
+}
+
+apple_isp_status_t apple_isp_cisp_set_controls(apple_isp_cisp_t *cisp,
+                                               const apple_isp_cisp_controls_t *ctrl)
+{
+    apple_isp_cisp_controls_t sanitized;
+    apple_isp_status_t st;
+
+    if (cisp == NULL || ctrl == NULL) {
+        return APPLE_ISP_ERR_ARG;
+    }
+
+    sanitized = *ctrl;
+    (void)apple_isp_cisp_validate_controls(cisp, &sanitized);
+    cisp->controls = sanitized;
+    cisp->control_updates++;
+
+    if (cisp->active_preset.output_w != 0u && cisp->active_preset.output_h != 0u) {
+        apple_isp_cisp_preset_t updated;
+        if (apple_isp_cisp_get_preset(cisp->hw != NULL ? cisp->hw->soc_id : APPLE_ISP_SOC_T8112,
+                                      cisp->active_preset.output_w,
+                                      cisp->active_preset.output_h,
+                                      sanitized.center_stage_enable,
+                                      &updated)) {
+            apple_isp_cisp_apply_ptz_to_preset(&sanitized, &updated);
+            cisp->active_preset = updated;
+        }
+    }
+
+    if (!cisp->fw_booted || !cisp->has_mbox) {
+        return APPLE_ISP_OK;
+    }
+
+    st = cisp_push_controls_to_fw(cisp);
+    if (st != APPLE_ISP_OK) {
+        return st;
+    }
+
+    if (cisp->streaming && cisp->hw != NULL) {
+        cisp_cmd_ch_crop_set_t crop;
+        crop.opcode = CISP_OPCODE_VAL(cisp->hw->scl1 ? CISP_OP_CH_CROP_SCL1_SET
+                                                     : CISP_OP_CH_CROP_SET);
+        crop.chan   = cisp->current_ch;
+        crop.x1     = cisp->active_preset.crop_x;
+        crop.y1     = cisp->active_preset.crop_y;
+        crop.x2     = cisp->active_preset.crop_w;
+        crop.y2     = cisp->active_preset.crop_h;
+        st = cisp_cmd_send(cisp, &crop, (uint32_t)sizeof(crop), 0u, true);
+        if (st != APPLE_ISP_OK) {
+            return st;
+        }
+    }
+
+    return APPLE_ISP_OK;
+}
+
+apple_isp_status_t apple_isp_cisp_get_controls(const apple_isp_cisp_t *cisp,
+                                               apple_isp_cisp_controls_t *ctrl_out)
+{
+    if (cisp == NULL || ctrl_out == NULL) {
+        return APPLE_ISP_ERR_ARG;
+    }
+    *ctrl_out = cisp->controls;
     return APPLE_ISP_OK;
 }
 
@@ -2687,6 +3097,8 @@ apple_isp_status_t apple_isp_cisp_submit_buffers(apple_isp_cisp_t *cisp)
         ent.iovas[1]   = cisp->slots[s].surf.iova + (uint64_t)cisp->active_preset.plane_size[0];
         ent.flags[1]   = ISP_CISP_BUFLIST_FLAG_DEFAULT;
         cisp_memcpy(cisp->cmd_virt + offset, &ent, sizeof(ent));
+        cisp_sync_for_device(&cisp->dma, cisp->slots[s].surf.virt,
+                             (size_t)cisp->slots[s].surf.size);
         offset += sizeof(ent);
         cisp->slots[s].state = ISP_CISP_SLOT_SUBMITTED;
         count++;
@@ -2699,6 +3111,7 @@ apple_isp_status_t apple_isp_cisp_submit_buffers(apple_isp_cisp_t *cisp)
     hdr.type        = 1ULL;
     hdr.num_buffers = (uint64_t)count;
     cisp_memcpy(cisp->cmd_virt, &hdr, sizeof(hdr));
+    cisp_sync_for_device(&cisp->dma, cisp->cmd_virt, offset);
     cisp_wmb(&cisp->dma);
 
     total_len = ((uint64_t)offset < ISP_CISP_BUFEXC_STAT_SIZE)
@@ -2868,6 +3281,8 @@ int32_t apple_isp_cisp_pop_completed_frame(apple_isp_cisp_t *cisp,
         }
     }
     if (best >= 0) {
+        cisp_sync_for_cpu(&cisp->dma, cisp->slots[best].surf.virt,
+                          (size_t)cisp->slots[best].surf.size);
         if (seq_out != NULL) {
             *seq_out = cisp->slots[best].seq;
         }

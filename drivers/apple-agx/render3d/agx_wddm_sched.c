@@ -109,34 +109,56 @@ bool agx_wddm_ctrl_init(agx_wddm_adapter_ctrl_t *ctrl,
     ctrl->brightness.initialized      = true;
 
     /* Target 0: Built-in Apple DCP Retina / ProMotion eDP panel (always connected) */
-    ctrl->targets[AGX_TARGET_INTERNAL_EDP].target_id       = AGX_TARGET_INTERNAL_EDP;
-    ctrl->targets[AGX_TARGET_INTERNAL_EDP].kind            = AGX_TARGET_KIND_INTERNAL_EDP;
-    ctrl->targets[AGX_TARGET_INTERNAL_EDP].connected       = true;
-    ctrl->targets[AGX_TARGET_INTERNAL_EDP].active          = true;
-    ctrl->targets[AGX_TARGET_INTERNAL_EDP].hotplug_capable = false;
-    ctrl->targets[AGX_TARGET_INTERNAL_EDP].width           = width;
-    ctrl->targets[AGX_TARGET_INTERNAL_EDP].height          = height;
-    ctrl->targets[AGX_TARGET_INTERNAL_EDP].refresh_hz      = clamped_hz;
-    ctrl->targets[AGX_TARGET_INTERNAL_EDP].max_width       = width;
-    ctrl->targets[AGX_TARGET_INTERNAL_EDP].max_height      = height;
-    ctrl->targets[AGX_TARGET_INTERNAL_EDP].max_refresh_hz  =
-        agx_hw_profile_has_cap(profile, AGX_CAP_PROMOTION_120HZ)
-            ? AGX_DF_PROMOTION_MAX_HZ
-            : 60u;
+    const bool has_promotion = agx_hw_profile_has_cap(profile, AGX_CAP_PROMOTION_120HZ);
+    const bool has_hdr10     = agx_hw_profile_has_cap(profile, AGX_CAP_HDR10_PQ);
+    agx_wddm_display_target_t *t0 = &ctrl->targets[AGX_TARGET_INTERNAL_EDP];
+    t0->target_id         = AGX_TARGET_INTERNAL_EDP;
+    t0->kind              = AGX_TARGET_KIND_INTERNAL_EDP;
+    t0->hw_pipe_available = (agx_hw_profile_get_dcp_pipe(profile, AGX_TARGET_INTERNAL_EDP) != NULL);
+    t0->connected         = true;
+    t0->active            = true;
+    t0->hotplug_capable   = false;
+    t0->vrr_supported     = has_promotion;
+    t0->hdr_supported     = has_hdr10;
+    t0->hdr_active        = false;
+    t0->bpc               = has_hdr10 ? 10u : 8u;
+    t0->width             = width;
+    t0->height            = height;
+    t0->refresh_hz        = clamped_hz;
+    t0->min_refresh_hz    = has_promotion ? AGX_DF_PROMOTION_MIN_HZ : 60u;
+    t0->max_width         = width;
+    t0->max_height        = height;
+    t0->max_refresh_hz    = has_promotion ? AGX_DF_PROMOTION_MAX_HZ : 60u;
 
-    /* Target 1: External USB-C DisplayPort Alt-Mode via DCPext / ATC-PHY */
-    ctrl->targets[AGX_TARGET_EXTERNAL_DP].target_id       = AGX_TARGET_EXTERNAL_DP;
-    ctrl->targets[AGX_TARGET_EXTERNAL_DP].kind            = AGX_TARGET_KIND_EXTERNAL_DP;
-    ctrl->targets[AGX_TARGET_EXTERNAL_DP].connected       = false;
-    ctrl->targets[AGX_TARGET_EXTERNAL_DP].active          = false;
-    ctrl->targets[AGX_TARGET_EXTERNAL_DP].hotplug_capable = true;
-    ctrl->targets[AGX_TARGET_EXTERNAL_DP].width           = 0u;
-    ctrl->targets[AGX_TARGET_EXTERNAL_DP].height          = 0u;
-    ctrl->targets[AGX_TARGET_EXTERNAL_DP].refresh_hz      = 0u;
-    ctrl->targets[AGX_TARGET_EXTERNAL_DP].max_width       = AGX_EXT_DP_MAX_WIDTH;
-    ctrl->targets[AGX_TARGET_EXTERNAL_DP].max_height      = AGX_EXT_DP_MAX_HEIGHT;
-    ctrl->targets[AGX_TARGET_EXTERNAL_DP].max_refresh_hz  = AGX_EXT_DP_MAX_HZ;
+    /* Targets 1..3: External USB-C DisplayPort Alt-Mode / HDMI via DCPext0..2 */
+    for (uint32_t tid = 1u; tid < AGX_MAX_TARGETS; ++tid) {
+        agx_wddm_display_target_t *ext = &ctrl->targets[tid];
+        const bool pipe_ok = (agx_hw_profile_get_dcp_pipe(profile, tid) != NULL);
+        ext->target_id          = tid;
+        ext->kind               = AGX_TARGET_KIND_EXTERNAL_DP;
+        ext->hw_pipe_available  = pipe_ok;
+        ext->connected          = false;
+        ext->active             = false;
+        ext->hotplug_capable    = pipe_ok;
+        ext->vrr_supported      = false;
+        ext->hdr_supported      = false;
+        ext->hdr_active         = false;
+        ext->bpc                = 8u;
+        ext->width              = 0u;
+        ext->height             = 0u;
+        ext->refresh_hz         = 0u;
+        ext->min_refresh_hz     = AGX_EXT_DP_MIN_HZ;
+        ext->max_width          = AGX_EXT_DP_MAX_WIDTH;
+        ext->max_height         = AGX_EXT_DP_MAX_HEIGHT;
+        ext->max_refresh_hz     = AGX_EXT_DP_MAX_HZ;
+        ext->hpd.target_id      = tid;
+        ext->hpd.dcpext_index   = tid - 1u;
+        ext->hpd.connector      = AGX_EXT_CONN_NONE;
+        ext->hpd.hpd_high       = false;
+        ext->hpd.link_trained   = false;
+    }
 
+    ctrl->active_target_count = 1u;
     ctrl->initialized         = true;
     return true;
 }
@@ -198,6 +220,7 @@ bool agx_wddm_set_refresh_hz(agx_wddm_adapter_ctrl_t *ctrl,
     ctrl->vsync.refresh_hz = clamped;
     ctrl->vsync.period_ns  = AGX_DF_NS_PER_SECOND / (uint64_t)clamped;
     ctrl->vsync.epoch_ns   = now_ns;
+    ctrl->targets[AGX_TARGET_INTERNAL_EDP].refresh_hz = clamped;
 
     if (ctrl->swapchain != NULL && ctrl->swapchain->initialized) {
         (void)agx_df_set_vrr_target_hz(ctrl->swapchain, clamped, NULL, NULL);
@@ -603,42 +626,320 @@ bool agx_wddm_set_power_state(agx_wddm_adapter_ctrl_t *ctrl,
 }
 
 /* ==========================================================================
- * External USB-C DisplayPort Alt-Mode Target #1 Hotplug State Machine
+ * Multi-Display (Target 0 disp0 + Targets 1..3 dcpext0..2) HPD, Mode & Audio
  * ========================================================================== */
+
+static uint32_t agx_wddm_recount_connected(const agx_wddm_adapter_ctrl_t *ctrl) {
+    uint32_t count = 0u;
+    for (uint32_t i = 0u; i < AGX_MAX_TARGETS; ++i) {
+        if (ctrl->targets[i].connected) {
+            ++count;
+        }
+    }
+    return count;
+}
+
+bool agx_wddm_notify_target_hotplug(agx_wddm_adapter_ctrl_t *ctrl,
+                                    uint32_t target_id,
+                                    bool connected,
+                                    agx_wddm_target_kind_t kind,
+                                    uint32_t width,
+                                    uint32_t height,
+                                    uint32_t refresh_hz,
+                                    bool vrr_supported,
+                                    bool hdr_supported) {
+    if (ctrl == NULL || !ctrl->initialized ||
+        target_id == AGX_TARGET_INTERNAL_EDP || target_id >= AGX_MAX_TARGETS) {
+        return false;
+    }
+
+    agx_wddm_display_target_t *ext = &ctrl->targets[target_id];
+
+    if (connected) {
+        if (!ext->hw_pipe_available) {
+            return false;
+        }
+        if (kind != AGX_TARGET_KIND_EXTERNAL_DP &&
+            kind != AGX_TARGET_KIND_EXTERNAL_HDMI) {
+            return false;
+        }
+        if (width == 0u || height == 0u ||
+            width > ext->max_width || height > ext->max_height ||
+            refresh_hz < AGX_EXT_DP_MIN_HZ || refresh_hz > ext->max_refresh_hz) {
+            return false;
+        }
+
+        const bool can_audio = agx_hw_profile_has_cap(
+            ctrl->profile, AGX_CAP_DP_AUDIO_INFOFRAME);
+        const bool can_hdr = hdr_supported;
+        const bool can_vrr = vrr_supported && (refresh_hz > AGX_EXT_DP_MIN_HZ);
+
+        ext->kind           = kind;
+        ext->connected      = true;
+        ext->active         = true;
+        ext->vrr_supported  = can_vrr;
+        ext->hdr_supported  = can_hdr;
+        ext->hdr_active     = false;
+        ext->bpc            = can_hdr ? 10u : 8u;
+        ext->width          = width;
+        ext->height         = height;
+        ext->refresh_hz     = refresh_hz;
+        ext->min_refresh_hz = can_vrr ? AGX_EXT_DP_MIN_HZ : refresh_hz;
+        ext->hotplug_epoch++;
+        ext->connect_count++;
+
+        ext->hpd.target_id      = target_id;
+        ext->hpd.dcpext_index   = target_id - 1u;
+        ext->hpd.connector      = (kind == AGX_TARGET_KIND_EXTERNAL_HDMI)
+                                      ? AGX_EXT_CONN_HDMI
+                                      : AGX_EXT_CONN_DP_ALTMODE;
+        ext->hpd.hpd_high       = true;
+        ext->hpd.link_trained   = true;
+        ext->hpd.lane_count     = 4u;
+        ext->hpd.link_rate_mbps = (width >= 3840u && refresh_hz > 60u)
+                                      ? (uint32_t)AGX_DP_RATE_HBR3
+                                      : (uint32_t)AGX_DP_RATE_HBR2;
+        ext->hpd.audio_capable  = can_audio;
+        ext->hpd.hdr10_capable  = can_hdr;
+        ext->hpd.vrr_capable    = can_vrr;
+        ext->hpd.min_vrr_hz     = ext->min_refresh_hz;
+        ext->hpd.max_vrr_hz     = refresh_hz;
+        ext->hpd.edid_valid     = true;
+        ext->hpd.hpd_irq_count++;
+        ext->hpd.hpd_epoch      = ext->hotplug_epoch;
+
+        ext->audio.sink_audio_capable = can_audio;
+        ext->audio.jack_connected     = can_audio;
+        ext->audio.stream_active      = false;
+        if (can_audio) {
+            if (agx_dcp_audio_build_infoframe(48000u, 2u, 16u, 0x00u,
+                                              &ext->audio.last_infoframe)) {
+                ext->audio.infoframe_updates++;
+                if (ctrl->audio_hooks.on_audio_infoframe != NULL) {
+                    (void)ctrl->audio_hooks.on_audio_infoframe(
+                        ctrl->audio_hooks.ctx, target_id,
+                        &ext->audio.last_infoframe, true);
+                }
+            }
+        }
+    } else {
+        /* Disconnecting an external target leaves Target 0 and other connected targets untouched */
+        ext->connected          = false;
+        ext->active             = false;
+        ext->vrr_supported      = false;
+        ext->hdr_supported      = false;
+        ext->hdr_active         = false;
+        ext->bpc                = 8u;
+        ext->width              = 0u;
+        ext->height             = 0u;
+        ext->refresh_hz         = 0u;
+        ext->min_refresh_hz     = AGX_EXT_DP_MIN_HZ;
+        ext->hotplug_epoch++;
+        ext->disconnect_count++;
+
+        ext->hpd.connector      = AGX_EXT_CONN_NONE;
+        ext->hpd.hpd_high       = false;
+        ext->hpd.link_trained   = false;
+        ext->hpd.lane_count     = 0u;
+        ext->hpd.link_rate_mbps = (uint32_t)AGX_DP_RATE_NONE;
+        ext->hpd.audio_capable  = false;
+        ext->hpd.hdr10_capable  = false;
+        ext->hpd.vrr_capable    = false;
+        ext->hpd.min_vrr_hz     = 0u;
+        ext->hpd.max_vrr_hz     = 0u;
+        ext->hpd.edid_valid     = false;
+        ext->hpd.hpd_irq_count++;
+        ext->hpd.hpd_epoch      = ext->hotplug_epoch;
+
+        ext->audio.sink_audio_capable = false;
+        ext->audio.jack_connected     = false;
+        ext->audio.stream_active      = false;
+        ext->audio.last_infoframe.valid = false;
+        if (ctrl->audio_hooks.on_audio_infoframe != NULL) {
+            (void)ctrl->audio_hooks.on_audio_infoframe(
+                ctrl->audio_hooks.ctx, target_id, NULL, false);
+        }
+    }
+
+    ctrl->active_target_count = agx_wddm_recount_connected(ctrl);
+    return true;
+}
 
 bool agx_wddm_notify_external_display_hotplug(agx_wddm_adapter_ctrl_t *ctrl,
                                               bool connected,
                                               uint32_t width,
                                               uint32_t height,
                                               uint32_t refresh_hz) {
-    if (ctrl == NULL || !ctrl->initialized) {
+    return agx_wddm_notify_target_hotplug(ctrl,
+                                          AGX_TARGET_EXTERNAL_0,
+                                          connected,
+                                          AGX_TARGET_KIND_EXTERNAL_DP,
+                                          width,
+                                          height,
+                                          refresh_hz,
+                                          false,
+                                          false);
+}
+
+bool agx_wddm_set_target_mode(agx_wddm_adapter_ctrl_t *ctrl,
+                              uint32_t target_id,
+                              uint32_t width,
+                              uint32_t height,
+                              uint32_t refresh_hz,
+                              bool enable_hdr) {
+    if (ctrl == NULL || !ctrl->initialized || target_id >= AGX_MAX_TARGETS) {
+        return false;
+    }
+    agx_wddm_display_target_t *t = &ctrl->targets[target_id];
+    if (!t->connected) {
+        return false;
+    }
+    if (width == 0u || height == 0u ||
+        width > t->max_width || height > t->max_height) {
+        return false;
+    }
+    const uint32_t eff_max_hz =
+        (target_id != AGX_TARGET_INTERNAL_EDP && t->hpd.max_vrr_hz > 0u &&
+         t->hpd.max_vrr_hz < t->max_refresh_hz)
+            ? t->hpd.max_vrr_hz
+            : t->max_refresh_hz;
+    if (refresh_hz < t->min_refresh_hz || refresh_hz > eff_max_hz) {
+        return false;
+    }
+    if (enable_hdr && !t->hdr_supported) {
         return false;
     }
 
-    agx_wddm_display_target_t *ext = &ctrl->targets[AGX_TARGET_EXTERNAL_DP];
+    t->width      = width;
+    t->height     = height;
+    t->refresh_hz = refresh_hz;
+    t->hdr_active = enable_hdr;
+    t->bpc        = (enable_hdr || t->hdr_supported) ? 10u : 8u;
 
-    if (connected) {
-        if (width == 0u || height == 0u ||
-            width > ext->max_width || height > ext->max_height ||
-            refresh_hz < AGX_EXT_DP_MIN_HZ || refresh_hz > ext->max_refresh_hz) {
-            return false;
+    if (target_id == AGX_TARGET_INTERNAL_EDP) {
+        ctrl->vsync.active_width  = width;
+        ctrl->vsync.active_height = height;
+        uint64_t vblank_u64 = ((uint64_t)height * (uint64_t)AGX_WDDM_VBLANK_PCT) / 100ULL;
+        if (vblank_u64 < 8ULL) {
+            vblank_u64 = 8ULL;
         }
-        ext->connected  = true;
-        ext->active     = true;
-        ext->width      = width;
-        ext->height     = height;
-        ext->refresh_hz = refresh_hz;
-        ext->hotplug_epoch++;
-        ext->connect_count++;
+        ctrl->vsync.total_lines = height + (uint32_t)vblank_u64;
+        ctrl->vsync.refresh_hz  = refresh_hz;
+        ctrl->vsync.period_ns   = AGX_DF_NS_PER_SECOND / (uint64_t)refresh_hz;
+        if (ctrl->swapchain != NULL && ctrl->swapchain->initialized) {
+            (void)agx_df_set_vrr_target_hz(ctrl->swapchain, refresh_hz, NULL, NULL);
+        }
+    }
+    return true;
+}
+
+bool agx_wddm_validate_vidpn_path(const agx_wddm_adapter_ctrl_t *ctrl,
+                                  uint32_t source_id,
+                                  uint32_t target_id) {
+    if (ctrl == NULL || !ctrl->initialized ||
+        source_id >= AGX_MAX_TARGETS || target_id >= AGX_MAX_TARGETS) {
+        return false;
+    }
+    if (!ctrl->targets[target_id].connected) {
+        return false;
+    }
+    /* Keep single built-in panel default strictly 0 -> 0 when no external display is attached */
+    if (agx_wddm_get_connected_target_count(ctrl) == 1u &&
+        (source_id != AGX_TARGET_INTERNAL_EDP || target_id != AGX_TARGET_INTERNAL_EDP)) {
+        return false;
+    }
+    return true;
+}
+
+uint32_t agx_wddm_get_connected_target_count(const agx_wddm_adapter_ctrl_t *ctrl) {
+    if (ctrl == NULL || !ctrl->initialized) {
+        return 0u;
+    }
+    return agx_wddm_recount_connected(ctrl);
+}
+
+bool agx_wddm_get_target_scanline(const agx_wddm_adapter_ctrl_t *ctrl,
+                                  uint32_t target_id,
+                                  uint64_t now_ns,
+                                  bool *out_in_vblank,
+                                  uint32_t *out_scanline) {
+    if (ctrl == NULL || !ctrl->initialized ||
+        target_id >= AGX_MAX_TARGETS ||
+        out_in_vblank == NULL || out_scanline == NULL) {
+        return false;
+    }
+    const agx_wddm_display_target_t *t = &ctrl->targets[target_id];
+    if (!t->connected) {
+        return false;
+    }
+    if (target_id == AGX_TARGET_INTERNAL_EDP) {
+        return agx_wddm_get_scanline(ctrl, now_ns, out_in_vblank, out_scanline);
+    }
+    if (!ctrl->in_d0 || t->height == 0u || t->refresh_hz == 0u) {
+        *out_in_vblank = true;
+        *out_scanline  = 0u;
+        return true;
+    }
+    const uint64_t period_ns = AGX_DF_NS_PER_SECOND / (uint64_t)t->refresh_hz;
+    uint64_t vblank_u64 = ((uint64_t)t->height * (uint64_t)AGX_WDDM_VBLANK_PCT) / 100ULL;
+    if (vblank_u64 < 8ULL) {
+        vblank_u64 = 8ULL;
+    }
+    const uint32_t total_lines = t->height + (uint32_t)vblank_u64;
+    const uint64_t elapsed = (now_ns >= ctrl->vsync.epoch_ns)
+                                 ? (now_ns - ctrl->vsync.epoch_ns)
+                                 : 0ULL;
+    const uint64_t phase_ns = elapsed % period_ns;
+    const uint32_t line = (uint32_t)((phase_ns * (uint64_t)total_lines) / period_ns);
+    if (line >= t->height) {
+        *out_in_vblank = true;
+        *out_scanline  = 0u;
     } else {
-        /* Disconnecting Target 1 leaves Target 0 internal panel 100% active & untouched */
-        ext->connected  = false;
-        ext->active     = false;
-        ext->width      = 0u;
-        ext->height     = 0u;
-        ext->refresh_hz = 0u;
-        ext->hotplug_epoch++;
-        ext->disconnect_count++;
+        *out_in_vblank = false;
+        *out_scanline  = line;
+    }
+    return true;
+}
+
+bool agx_wddm_register_audio_hooks(agx_wddm_adapter_ctrl_t *ctrl,
+                                   const agx_dcp_audio_hooks_t *hooks) {
+    if (ctrl == NULL || !ctrl->initialized) {
+        return false;
+    }
+    if (hooks == NULL) {
+        ctrl->audio_hooks.ctx                = NULL;
+        ctrl->audio_hooks.on_audio_infoframe = NULL;
+    } else {
+        ctrl->audio_hooks = *hooks;
+    }
+    return true;
+}
+
+bool agx_wddm_update_target_audio_infoframe(agx_wddm_adapter_ctrl_t *ctrl,
+                                            uint32_t target_id,
+                                            uint32_t sample_rate_hz,
+                                            uint8_t channels,
+                                            uint8_t bits_per_sample,
+                                            uint8_t channel_alloc) {
+    if (ctrl == NULL || !ctrl->initialized ||
+        target_id == AGX_TARGET_INTERNAL_EDP || target_id >= AGX_MAX_TARGETS) {
+        return false;
+    }
+    agx_wddm_display_target_t *ext = &ctrl->targets[target_id];
+    if (!ext->connected || !ext->audio.sink_audio_capable) {
+        return false;
+    }
+    agx_dcp_audio_infoframe_t frame;
+    if (!agx_dcp_audio_build_infoframe(sample_rate_hz, channels, bits_per_sample,
+                                       channel_alloc, &frame)) {
+        return false;
+    }
+    ext->audio.last_infoframe = frame;
+    ext->audio.stream_active  = true;
+    ext->audio.infoframe_updates++;
+    if (ctrl->audio_hooks.on_audio_infoframe != NULL) {
+        return ctrl->audio_hooks.on_audio_infoframe(
+            ctrl->audio_hooks.ctx, target_id, &ext->audio.last_infoframe, true);
     }
     return true;
 }

@@ -57,6 +57,82 @@ static void nvmmu_w64(ans_nvme_ctrl_t *ctrl, uint32_t off, uint64_t val)
     ctrl->ops->write64(ctrl->ctx, nvmmu_bank(ctrl), off, val);
 }
 
+static inline uint64_t ans_mask_load(const ans_nvme_ctrl_t *ctrl, const volatile uint64_t *ptr)
+{
+    if (ctrl && ctrl->ops && ctrl->ops->atomic_load64) {
+        return ctrl->ops->atomic_load64(ptr);
+    }
+    return *ptr;
+}
+
+static inline void ans_mask_or(const ans_nvme_ctrl_t *ctrl, volatile uint64_t *ptr, uint64_t mask)
+{
+    if (ctrl && ctrl->ops && ctrl->ops->atomic_or64) {
+        ctrl->ops->atomic_or64(ptr, mask);
+        return;
+    }
+    *ptr |= mask;
+}
+
+static inline void ans_mask_and(const ans_nvme_ctrl_t *ctrl, volatile uint64_t *ptr, uint64_t mask)
+{
+    if (ctrl && ctrl->ops && ctrl->ops->atomic_and64) {
+        ctrl->ops->atomic_and64(ptr, mask);
+        return;
+    }
+    *ptr &= mask;
+}
+
+static inline void ans_stat_inc(const ans_nvme_ctrl_t *ctrl, uint64_t *stat_ptr)
+{
+    if (ctrl && ctrl->ops && ctrl->ops->atomic_inc64) {
+        (void)ctrl->ops->atomic_inc64((volatile uint64_t *)stat_ptr);
+        return;
+    }
+    (*stat_ptr)++;
+}
+
+static inline uint32_t ans_io_queue_cap(const ans_nvme_ctrl_t *ctrl)
+{
+    if (!ctrl) {
+        return 1u;
+    }
+    if (ctrl->active_io_queues >= 1u && ctrl->active_io_queues <= ANS_MAX_IO_QUEUES) {
+        return ctrl->active_io_queues;
+    }
+    if (ctrl->requested_io_queues >= 1u && ctrl->requested_io_queues <= ANS_MAX_IO_QUEUES) {
+        return ctrl->requested_io_queues;
+    }
+    return 1u;
+}
+
+static inline bool ans_queue_id_valid(const ans_nvme_ctrl_t *ctrl, uint32_t queue_id)
+{
+    if (!ctrl) {
+        return false;
+    }
+    if (queue_id == ANS_QUEUE_ADMIN) {
+        return ctrl->q[ANS_QUEUE_ADMIN].sq != NULL && ctrl->q[ANS_QUEUE_ADMIN].cq != NULL;
+    }
+    uint32_t max_ioq = ans_io_queue_cap(ctrl);
+    if (queue_id > max_ioq || queue_id >= ANS_TOTAL_QUEUES) {
+        return false;
+    }
+    return ctrl->q[queue_id].sq != NULL && ctrl->q[queue_id].cq != NULL && ctrl->q[queue_id].tcb != NULL;
+}
+
+static inline uint32_t nvme_sq_doorbell_off(uint32_t queue_id)
+{
+    return (queue_id == ANS_QUEUE_ADMIN) ? ANS_NVME_DB_LINEAR_ASQ
+                                         : ANS_NVME_DB_LINEAR_IOSQ_N(queue_id);
+}
+
+static inline uint32_t nvme_cq_doorbell_off(uint32_t queue_id)
+{
+    return (queue_id == ANS_QUEUE_ADMIN) ? ANS_NVME_DB_ACQ
+                                         : ANS_NVME_DB_IOCQ_N(queue_id);
+}
+
 static inline void nvme_dma_wmb(const ans_nvme_ctrl_t *ctrl)
 {
     if (ctrl->ops->dma_wmb) {
@@ -419,7 +495,7 @@ static bool queue_backing_valid(const ans_nvme_queue_t *q, uint32_t max_depth)
 
 static void nvme_reset_queues(ans_nvme_ctrl_t *ctrl)
 {
-    for (uint32_t i = 0; i < 2u; i++) {
+    for (uint32_t i = 0; i < ANS_TOTAL_QUEUES; i++) {
         ctrl->q[i].cq_head = 0;
         ctrl->q[i].cq_phase = 1u;
         ctrl->q[i].outstanding_mask = 0;
@@ -435,18 +511,21 @@ static void nvme_reset_queues(ans_nvme_ctrl_t *ctrl)
     }
 }
 
-ans_nvme_status_t ans_nvme_init(ans_nvme_ctrl_t *ctrl,
-                                const ans_soc_profile_t *profile,
-                                const ans_mmio_ops_t *ops, void *ctx,
-                                ans_rtkit_t *rtkit,
-                                const ans_nvme_queue_t queues[2])
+ans_nvme_status_t ans_nvme_init_mq(ans_nvme_ctrl_t *ctrl,
+                                   const ans_soc_profile_t *profile,
+                                   const ans_mmio_ops_t *ops, void *ctx,
+                                   ans_rtkit_t *rtkit,
+                                   const ans_nvme_queue_t *queues,
+                                   uint32_t queue_count)
 {
-    if (!ctrl || !profile || !ans_mmio_ops_valid(ops) || !queues) {
+    if (!ctrl || !profile || !ans_mmio_ops_valid(ops) || !queues ||
+        queue_count < 2u || queue_count > ANS_TOTAL_QUEUES) {
         return ANS_NVME_INVALID;
     }
-    if (!queue_backing_valid(&queues[ANS_QUEUE_ADMIN], profile->max_queue_depth) ||
-        !queue_backing_valid(&queues[ANS_QUEUE_IO], profile->max_queue_depth)) {
-        return ANS_NVME_INVALID;
+    for (uint32_t i = 0u; i < queue_count; i++) {
+        if (!queue_backing_valid(&queues[i], profile->max_queue_depth)) {
+            return ANS_NVME_INVALID;
+        }
     }
 
     ans_memzero(ctrl, sizeof(*ctrl));
@@ -454,15 +533,47 @@ ans_nvme_status_t ans_nvme_init(ans_nvme_ctrl_t *ctrl,
     ctrl->ops = ops;
     ctrl->ctx = ctx;
     ctrl->rtkit = rtkit;
+    ctrl->requested_io_queues = queue_count - 1u;
+    ctrl->active_io_queues = 1u;
     ctrl->nsid1_write_guard = true;
     ctrl->nsid1_write_guard_override = false;
 
-    for (uint32_t i = 0; i < 2u; i++) {
+    for (uint32_t i = 0u; i < queue_count; i++) {
         ctrl->q[i] = queues[i];
     }
     nvme_reset_queues(ctrl);
 
     return ANS_NVME_OK;
+}
+
+ans_nvme_status_t ans_nvme_init(ans_nvme_ctrl_t *ctrl,
+                                const ans_soc_profile_t *profile,
+                                const ans_mmio_ops_t *ops, void *ctx,
+                                ans_rtkit_t *rtkit,
+                                const ans_nvme_queue_t queues[2])
+{
+    return ans_nvme_init_mq(ctrl, profile, ops, ctx, rtkit, queues, 2u);
+}
+
+uint32_t ans_nvme_active_io_queues(const ans_nvme_ctrl_t *ctrl)
+{
+    if (!ctrl || !ctrl->io_queues_ready) {
+        return 0u;
+    }
+    return ans_io_queue_cap(ctrl);
+}
+
+uint64_t ans_nvme_total_outstanding(const ans_nvme_ctrl_t *ctrl)
+{
+    if (!ctrl) {
+        return 0ULL;
+    }
+    uint64_t mask = 0ULL;
+    uint32_t max_ioq = ans_io_queue_cap(ctrl);
+    for (uint32_t i = ANS_QUEUE_IO; i <= max_ioq && i < ANS_TOTAL_QUEUES; i++) {
+        mask |= ans_mask_load(ctrl, &ctrl->q[i].outstanding_mask);
+    }
+    return mask;
 }
 
 ans_nvme_status_t ans_nvme_disable(ans_nvme_ctrl_t *ctrl, uint32_t timeout_us)
@@ -479,8 +590,11 @@ ans_nvme_status_t ans_nvme_disable(ans_nvme_ctrl_t *ctrl, uint32_t timeout_us)
 
     /* Recycle any stuck NVMMU TCB slots from in-flight commands after controller halts */
     if (st == ANS_NVME_OK) {
-        uint64_t pending = ctrl->q[ANS_QUEUE_IO].outstanding_mask |
-                           ctrl->q[ANS_QUEUE_ADMIN].outstanding_mask;
+        uint64_t pending = ans_mask_load(ctrl, &ctrl->q[ANS_QUEUE_ADMIN].outstanding_mask);
+        uint32_t max_ioq = ans_io_queue_cap(ctrl);
+        for (uint32_t i = ANS_QUEUE_IO; i <= max_ioq && i < ANS_TOTAL_QUEUES; i++) {
+            pending |= ans_mask_load(ctrl, &ctrl->q[i].outstanding_mask);
+        }
         for (uint32_t tag = 0; tag < ANS_IO_QUEUE_DEPTH && pending != 0ULL; tag++) {
             if ((pending & (1ULL << tag)) != 0ULL) {
                 nvmmu_w32(ctrl, ANS_NVMMU_TCB_INVAL, tag);
@@ -495,6 +609,8 @@ ans_nvme_status_t ans_nvme_disable(ans_nvme_ctrl_t *ctrl, uint32_t timeout_us)
     ctrl->enabled = false;
     ctrl->io_queues_ready = false;
     ctrl->ioq_workaround_applied = false;
+    ctrl->active_io_queues = 1u;
+    ctrl->num_queues_hw = 0u;
     /* Clear SQ/CQ/TCB memory so re-enable after reset/resume never sees stale phase=1 CQEs */
     nvme_reset_queues(ctrl);
 
@@ -551,6 +667,7 @@ ans_nvme_status_t ans_nvme_enable(ans_nvme_ctrl_t *ctrl, uint32_t timeout_us)
     if (mpsmin != 0u || mqes_plus_1 < ctrl->q[ANS_QUEUE_IO].depth) {
         return nvme_fault(ctrl, ANS_NVME_STATE);
     }
+    ctrl->mqes_depth = mqes_plus_1;
 
     uint32_t cap_to_ms = (uint32_t)((cap >> 24) & 0xffu) * 500u;
     if (cap_to_ms == 0) {
@@ -634,9 +751,51 @@ ans_nvme_status_t ans_nvme_create_io_queues(ans_nvme_ctrl_t *ctrl, uint32_t time
         return ANS_NVME_STATE;
     }
 
-    uint32_t io_depth = ctrl->q[ANS_QUEUE_IO].depth;
+    uint32_t target_ioq = (ctrl->requested_io_queues >= 1u &&
+                           ctrl->requested_io_queues <= ANS_MAX_IO_QUEUES)
+                              ? ctrl->requested_io_queues
+                              : 1u;
+
     ans_nvme_sqe_t sqe;
     ans_nvme_cqe_t cqe;
+
+    /* When multiple I/O queues are requested, query NVMe SET_FEATURES(0x07)
+     * Number of Queues & check NVMMU/MQES capability; fall back gracefully to 1
+     * queue whenever hardware reports only 1 queue. */
+    if (target_ioq > 1u) {
+        uint32_t nvmmu_num = nvmmu_r32(ctrl, ANS_NVMMU_NUM);
+        if (ctrl->mqes_depth < 2u || nvmmu_num == 0u) {
+            target_ioq = 1u;
+        } else {
+            uint32_t req_zero = target_ioq - 1u;
+            ans_nvme_build_set_features_sqe(&sqe, ANS_NVME_FEAT_NUM_QUEUES,
+                                            (req_zero << 16) | req_zero);
+            ans_nvme_status_t fq_st = ans_nvme_exec_sync(ctrl, ANS_QUEUE_ADMIN, 0u, &sqe,
+                                                         ANS_DMA_NONE, timeout_us, &cqe);
+            if (fq_st != ANS_NVME_OK || ctrl->faulted) {
+                if (ctrl->faulted) {
+                    return fq_st;
+                }
+                ctrl->num_queues_hw = 1u;
+                target_ioq = 1u;
+            } else {
+                uint32_t hw_sq = (uint32_t)(cqe.result & 0xffffu) + 1u;
+                uint32_t hw_cq = (uint32_t)((cqe.result >> 16) & 0xffffu) + 1u;
+                uint32_t hw_q  = (hw_sq < hw_cq) ? hw_sq : hw_cq;
+                ctrl->num_queues_hw = hw_q;
+                if (hw_q < target_ioq) {
+                    target_ioq = hw_q;
+                }
+                if (target_ioq < 1u) {
+                    target_ioq = 1u;
+                }
+            }
+        }
+    } else {
+        ctrl->num_queues_hw = 1u;
+    }
+
+    uint32_t io_depth = ctrl->q[ANS_QUEUE_IO].depth;
 
     /* Admin 0x05: CREATE_CQ (QID=1, contiguous + interrupts enabled) */
     ans_memzero(&sqe, sizeof(sqe));
@@ -677,6 +836,43 @@ ans_nvme_status_t ans_nvme_create_io_queues(ans_nvme_ctrl_t *ctrl, uint32_t time
         ctrl->ioq_workaround_applied = true;
     }
 
+    uint32_t created_ioq = 1u;
+    for (uint32_t qid = 2u; qid <= target_ioq && qid < ANS_TOTAL_QUEUES; qid++) {
+        const ans_nvme_queue_t *q = &ctrl->q[qid];
+        if (!q->sq || !q->cq || !q->tcb || q->depth < 2u || ctrl->mqes_depth < q->depth) {
+            break;
+        }
+
+        ans_memzero(&sqe, sizeof(sqe));
+        sqe.opcode = ANS_NVME_ADMIN_CREATE_CQ;
+        sqe.prp1   = q->cq_pa;
+        sqe.cdw10  = ((q->depth - 1u) << 16) | qid;
+        sqe.cdw11  = ((qid - 1u) << 16) | 0x3u; /* IV=qid-1, IEN=1, PC=1 */
+        st = ans_nvme_exec_sync(ctrl, ANS_QUEUE_ADMIN, 0u, &sqe,
+                                ANS_DMA_TO_DEVICE, timeout_us, &cqe);
+        if (st != ANS_NVME_OK) {
+            break;
+        }
+
+        ans_memzero(&sqe, sizeof(sqe));
+        sqe.opcode = ANS_NVME_ADMIN_CREATE_SQ;
+        sqe.prp1   = q->sq_pa;
+        sqe.cdw10  = ((q->depth - 1u) << 16) | qid;
+        sqe.cdw11  = (qid << 16) | 1u; /* CQID=qid, PC=1 */
+        st = ans_nvme_exec_sync(ctrl, ANS_QUEUE_ADMIN, 0u, &sqe,
+                                ANS_DMA_TO_DEVICE, timeout_us, &cqe);
+        if (st != ANS_NVME_OK) {
+            ans_memzero(&sqe, sizeof(sqe));
+            sqe.opcode = ANS_NVME_ADMIN_DELETE_CQ;
+            sqe.cdw10  = qid;
+            (void)ans_nvme_exec_sync(ctrl, ANS_QUEUE_ADMIN, 0u, &sqe,
+                                     ANS_DMA_NONE, timeout_us, &cqe);
+            break;
+        }
+        created_ioq = qid;
+    }
+
+    ctrl->active_io_queues = created_ioq;
     ctrl->io_queues_ready = true;
     return ANS_NVME_OK;
 }
@@ -704,7 +900,8 @@ bool ans_nvme_cmd_allowed(const ans_nvme_ctrl_t *ctrl,
     if (!ctrl->nsid1_write_guard || ctrl->nsid1_write_guard_override || ctrl->controller_nn <= 1u) {
         return true;
     }
-    if (queue_id == ANS_QUEUE_IO) {
+    uint32_t max_ioq = ans_io_queue_cap(ctrl);
+    if (queue_id >= ANS_QUEUE_IO && queue_id <= max_ioq && queue_id < ANS_TOTAL_QUEUES) {
         bool is_destructive_io = (opcode == ANS_NVME_CMD_WRITE ||
                                   opcode == ANS_NVME_CMD_WRITE_UNCORR ||
                                   opcode == ANS_NVME_CMD_WRITE_ZEROES ||
@@ -732,14 +929,15 @@ bool ans_nvme_cmd_allowed(const ans_nvme_ctrl_t *ctrl,
 
 bool ans_nvme_alloc_tag(const ans_nvme_ctrl_t *ctrl, uint32_t queue_id, uint32_t *tag_out)
 {
-    if (!ctrl || !tag_out || queue_id > ANS_QUEUE_IO) {
+    if (!ctrl || !tag_out || !ans_queue_id_valid(ctrl, queue_id)) {
         return false;
     }
     const ans_nvme_queue_t *q = &ctrl->q[queue_id];
     /* Cap usable tags to depth - 1 (0..62 for depth 64) to match MAX_PEND=(63<<16)|63 & NVMMU_NUM=63 */
     uint32_t max_tags = (q->depth > 1u) ? (q->depth - 1u) : 0u;
     uint64_t valid_mask = (max_tags >= 64u) ? UINT64_MAX : ((1ULL << max_tags) - 1ULL);
-    uint64_t free_mask = (~q->outstanding_mask) & valid_mask;
+    uint64_t cur_mask = ans_mask_load(ctrl, &q->outstanding_mask);
+    uint64_t free_mask = (~cur_mask) & valid_mask;
     if (free_mask == 0ULL) {
         return false;
     }
@@ -750,13 +948,13 @@ bool ans_nvme_alloc_tag(const ans_nvme_ctrl_t *ctrl, uint32_t queue_id, uint32_t
 ans_nvme_status_t ans_nvme_submit(ans_nvme_ctrl_t *ctrl, uint32_t queue_id, uint32_t tag,
                                   const ans_nvme_sqe_t *sqe, uint8_t dma_flags)
 {
-    if (!ctrl || !sqe || queue_id > ANS_QUEUE_IO || dma_flags > ANS_DMA_TO_DEVICE) {
+    if (!ctrl || !sqe || !ans_queue_id_valid(ctrl, queue_id) || dma_flags > ANS_DMA_TO_DEVICE) {
         return ANS_NVME_INVALID;
     }
     if (!ctrl->enabled || ctrl->faulted) {
         return ANS_NVME_STATE;
     }
-    if (queue_id == ANS_QUEUE_IO && !ctrl->io_queues_ready) {
+    if (queue_id >= ANS_QUEUE_IO && !ctrl->io_queues_ready) {
         return ANS_NVME_STATE;
     }
 
@@ -766,7 +964,7 @@ ans_nvme_status_t ans_nvme_submit(ans_nvme_ctrl_t *ctrl, uint32_t queue_id, uint
     }
 
     uint64_t bit = 1ULL << tag;
-    if ((q->outstanding_mask & bit) != 0) {
+    if ((ans_mask_load(ctrl, &q->outstanding_mask) & bit) != 0) {
         return ANS_NVME_BUSY;
     }
     if ((dma_flags != ANS_DMA_NONE) != (sqe->prp1 != 0)) {
@@ -823,19 +1021,17 @@ ans_nvme_status_t ans_nvme_submit(ans_nvme_ctrl_t *ctrl, uint32_t queue_id, uint
     tcb->aes_unk[6] = 0ULL;
     tcb->aes_unk[7] = 0ULL;
 
-    q->outstanding_mask |= bit;
-    ctrl->stats.submissions++;
+    ans_mask_or(ctrl, &q->outstanding_mask, bit);
+    ans_stat_inc(ctrl, &ctrl->stats.submissions);
 
     nvme_dma_wmb(ctrl);
-    nvmmu_w32(ctrl,
-              (queue_id == ANS_QUEUE_IO) ? ANS_NVME_DB_LINEAR_IOSQ : ANS_NVME_DB_LINEAR_ASQ,
-              tag);
+    nvmmu_w32(ctrl, nvme_sq_doorbell_off(queue_id), tag);
     return ANS_NVME_OK;
 }
 
 bool ans_nvme_peek_cqe(const ans_nvme_ctrl_t *ctrl, uint32_t queue_id)
 {
-    if (!ctrl || !ctrl->enabled || queue_id > ANS_QUEUE_IO) {
+    if (!ctrl || !ctrl->enabled || !ans_queue_id_valid(ctrl, queue_id)) {
         return false;
     }
     const ans_nvme_queue_t *q = &ctrl->q[queue_id];
@@ -845,7 +1041,7 @@ bool ans_nvme_peek_cqe(const ans_nvme_ctrl_t *ctrl, uint32_t queue_id)
 static ans_nvme_status_t nvme_poll_cqe_one(ans_nvme_ctrl_t *ctrl, uint32_t queue_id,
                                            ans_nvme_cqe_t *cqe_out, bool single_mode)
 {
-    if (!ctrl || !cqe_out || queue_id > ANS_QUEUE_IO) {
+    if (!ctrl || !cqe_out || !ans_queue_id_valid(ctrl, queue_id)) {
         return ANS_NVME_INVALID;
     }
     if (!ctrl->enabled || ctrl->faulted) {
@@ -868,7 +1064,7 @@ static ans_nvme_status_t nvme_poll_cqe_one(ans_nvme_ctrl_t *ctrl, uint32_t queue
 
     uint32_t tag = ans_cqe_tag(&cqe);
     if (ans_cqe_phase(&cqe) != q->cq_phase || q->depth < 2u || tag >= q->depth - 1u ||
-        (q->outstanding_mask & (1ULL << tag)) == 0) {
+        (ans_mask_load(ctrl, &q->outstanding_mask) & (1ULL << tag)) == 0) {
         ctrl->stats.invalid_cqes++;
         return nvme_fault(ctrl, ANS_NVME_FAULT);
     }
@@ -887,11 +1083,11 @@ static ans_nvme_status_t nvme_poll_cqe_one(ans_nvme_ctrl_t *ctrl, uint32_t queue
     }
 
     if (single_mode) {
-        nvme_w32(ctrl, (queue_id == ANS_QUEUE_IO) ? ANS_NVME_DB_IOCQ : ANS_NVME_DB_ACQ, q->cq_head);
+        nvme_w32(ctrl, nvme_cq_doorbell_off(queue_id), q->cq_head);
     }
 
-    q->outstanding_mask &= ~(1ULL << tag);
-    ctrl->stats.completions++;
+    ans_mask_and(ctrl, &q->outstanding_mask, ~(1ULL << tag));
+    ans_stat_inc(ctrl, &ctrl->stats.completions);
     *cqe_out = cqe;
     return ANS_NVME_OK;
 }
@@ -909,7 +1105,7 @@ ans_nvme_status_t ans_nvme_drain_cq(ans_nvme_ctrl_t *ctrl, uint32_t queue_id,
     if (drained_out) {
         *drained_out = 0;
     }
-    if (!ctrl || queue_id > ANS_QUEUE_IO) {
+    if (!ctrl || !ans_queue_id_valid(ctrl, queue_id)) {
         return ANS_NVME_INVALID;
     }
 
@@ -938,9 +1134,7 @@ ans_nvme_status_t ans_nvme_drain_cq(ans_nvme_ctrl_t *ctrl, uint32_t queue_id,
     }
 
     if (count > 0) {
-        nvme_w32(ctrl,
-                 (queue_id == ANS_QUEUE_IO) ? ANS_NVME_DB_IOCQ : ANS_NVME_DB_ACQ,
-                 ctrl->q[queue_id].cq_head);
+        nvme_w32(ctrl, nvme_cq_doorbell_off(queue_id), ctrl->q[queue_id].cq_head);
         if (cb) {
             for (uint32_t i = 0; i < count; i++) {
                 cb(cb_ctx, &batch[i]);

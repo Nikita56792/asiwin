@@ -29,6 +29,7 @@
 #include "apple_ane_ioctl.h"
 #include "apple_ane_soc.h"
 #include "apple_ane_hw.h"
+#include "apple_ane_ep.h"
 
 static uint32_t g_tests_passed = 0u;
 static uint32_t g_assertions   = 0u;
@@ -110,7 +111,20 @@ typedef struct mock_ane_hw {
     mock_dart_regs_t  dart[3];
     apple_ane_dart_ver_t dart_ver;
 
-    /* H14 ANE TM + 8x TQ registers */
+    /* H14/H16 ANE RTKit Mailbox + TM + 8x TQ registers */
+    bool              rtkit_mailbox_present;
+    bool              rtkit_no_reply;
+    bool              rtkit_inject_crash;
+    bool              rtkit_bad_reply_op;
+    uint32_t          rtkit_ctrl;
+    uint32_t          rtkit_status;
+    uint32_t          rtkit_rx0;
+    uint32_t          rtkit_rx1;
+    uint32_t          rtkit_tx0_latch;
+    uint32_t          rtkit_tx_count;
+    uint8_t           rtkit_tx_ep_log[8];
+    uint8_t           rtkit_tx_op_log[8];
+    uint64_t          rtkit_tx_pay_log[8];
     uint32_t          tm_info;
     uint32_t          tm_ctrl;
     uint32_t          tm_status;
@@ -203,6 +217,20 @@ static uint32_t mock_read32(void *ctx, uint32_t bank, uint32_t off)
     }
 
     if (bank == APPLE_ANE_BANK_ENGINE) {
+        if (off == ANE_REG_RTKIT_CTRL) return m->rtkit_ctrl;
+        if (off == ANE_REG_RTKIT_STATUS) {
+            uint32_t st = m->rtkit_status;
+            if (m->rtkit_mailbox_present) {
+                st |= ANE_RTKIT_STAT_MAILBOX_PRESENT;
+            }
+            return st;
+        }
+        if (off == ANE_REG_RTKIT_RX_MSG0) return m->rtkit_rx0;
+        if (off == ANE_REG_RTKIT_RX_MSG1) {
+            uint32_t rx1 = m->rtkit_rx1;
+            m->rtkit_status &= ~ANE_RTKIT_STAT_RX_READY;
+            return rx1;
+        }
         if (off == ANE_REG_TM_INFO) return m->tm_info;
         if (off == ANE_REG_TM_CTRL) return m->tm_ctrl;
         if (off == ANE_REG_TM_STATUS) return m->tm_status;
@@ -288,7 +316,52 @@ static void mock_write32(void *ctx, uint32_t bank, uint32_t off, uint32_t val)
     }
 
     if (bank == APPLE_ANE_BANK_ENGINE) {
-        if (off == ANE_REG_TM_CTRL) m->tm_ctrl = val;
+        if (off == ANE_REG_RTKIT_CTRL) {
+            m->rtkit_ctrl = val;
+        } else if (off == ANE_REG_RTKIT_TX_MSG0) {
+            m->rtkit_tx0_latch = val;
+        } else if (off == ANE_REG_RTKIT_TX_MSG1) {
+            if ((val & ANE_RTKIT_TX_SEND_BIT) != 0u) {
+                uint8_t tx_ep  = (uint8_t)(val & 0xFFu);
+                uint8_t tx_op  = (uint8_t)((val >> 16u) & 0xFFu);
+                uint64_t tx_pay = (uint64_t)m->rtkit_tx0_latch |
+                                  (((uint64_t)((val >> 8u) & 0xFFu)) << 32u);
+                if (m->rtkit_tx_count < 8u) {
+                    m->rtkit_tx_ep_log[m->rtkit_tx_count]  = tx_ep;
+                    m->rtkit_tx_op_log[m->rtkit_tx_count]  = tx_op;
+                    m->rtkit_tx_pay_log[m->rtkit_tx_count] = tx_pay;
+                }
+                m->rtkit_tx_count++;
+
+                if (!m->rtkit_no_reply) {
+                    uint8_t rx_ep = tx_ep;
+                    uint8_t rx_op = 0u;
+                    uint64_t rx_pay = tx_pay;
+                    if (m->rtkit_inject_crash) {
+                        rx_ep = ANE_RTKIT_EP_CRASHLOG;
+                        rx_op = ANE_RTKIT_MSG_CRASH;
+                        rx_pay = 0xBAD0ULL;
+                    } else if (m->rtkit_bad_reply_op) {
+                        rx_op = 0x7Fu;
+                    } else if (tx_op == ANE_RTKIT_MSG_HELLO) {
+                        rx_op = ANE_RTKIT_MSG_HELLO_ACK;
+                        rx_pay = (uint64_t)ANE_RTKIT_PROTO_VER;
+                    } else if (tx_op == ANE_RTKIT_MSG_EP_START) {
+                        rx_op = ANE_RTKIT_MSG_EP_ACK;
+                        rx_pay = tx_pay;
+                    } else if (tx_op == ANE_RTKIT_MSG_PWR_STATE) {
+                        rx_op = ANE_RTKIT_MSG_PWR_ACK;
+                        rx_pay = tx_pay;
+                        m->rtkit_status |= ANE_RTKIT_STAT_BOOTED;
+                    }
+                    m->rtkit_rx0 = (uint32_t)(rx_pay & 0xFFFFFFFFULL);
+                    m->rtkit_rx1 = ((uint32_t)rx_ep) |
+                                   (((uint32_t)((rx_pay >> 32u) & 0xFFULL)) << 8u) |
+                                   (((uint32_t)rx_op) << 16u);
+                    m->rtkit_status |= ANE_RTKIT_STAT_RX_READY;
+                }
+            }
+        } else if (off == ANE_REG_TM_CTRL) m->tm_ctrl = val;
         else if (off == ANE_REG_TM_IRQ_MASK) m->tm_irq_mask = val;
         else if (off == ANE_REG_TM_IRQ_CLEAR) m->tm_irq_status &= ~val;
         else if (off >= ANE_TQ_BASE && off < ANE_TQ_BASE + APPLE_ANE_MAX_QUEUES * ANE_TQ_STRIDE) {
@@ -421,6 +494,22 @@ static void test_soc_profiles_and_live_adt_truth(void)
     CHECK(m4max->dart.irq_aic == 1055u);
     CHECK(m4max->el2_remapped_spi == 722u);
 
+    /* T8132 (Apple M4 / Mac16,13 live MMIO verified) */
+    const apple_ane_soc_profile_t *m4 = apple_ane_soc_find_by_id(APPLE_ANE_SOC_T8132);
+    CHECK(m4 != NULL);
+    CHECK(m4->ane_gen == APPLE_ANE_GEN_H16);
+    CHECK(m4->ane_type == 0x110u);
+    CHECK(m4->engine_base == 0x0500000000ULL);
+    CHECK(m4->engine_raw_size == 0x02000000u);
+    CHECK(m4->engine_base + m4->engine_trim_size == m4->dart.llt_base);
+    CHECK(m4->pmgr_base == 0x0380700000ULL);
+    CHECK(m4->pmgr_perf_base == 0x0380724000ULL);
+    CHECK(m4->aux_regs[0].base == 0x03803C0000ULL && m4->aux_regs[0].size == 0x00030000u);
+    CHECK(m4->dart.llt_base == 0x0501800000ULL);
+    CHECK(m4->dart.brd_base == 0x0501820000ULL);
+    CHECK(m4->dart.bwr_base == 0x0501840000ULL);
+    CHECK(m4->dart.dapf_base == 0x0501810000ULL);
+
     /* T6040 (M4 Pro H16 38 TOPS) */
     const apple_ane_soc_profile_t *m4pro = apple_ane_soc_find_by_id(APPLE_ANE_SOC_T6040);
     CHECK(m4pro != NULL);
@@ -481,6 +570,16 @@ static void test_soc_profiles_and_live_adt_truth(void)
     CHECK(apple_ane_soc_match_bar(m4pro, 0x0508374000ULL, 0x00004000u, &bank) && bank == APPLE_ANE_BANK_AUX3);
     CHECK(!apple_ane_soc_match_bar(m4max, 0x0508374000ULL, 0x00001000u, &bank)); /* Too small */
     CHECK(!apple_ane_soc_match_bar(m4max, 0x0288000000ULL, 0x01000000u, &bank)); /* AGX0 */
+
+    /* T8132 Mac16,13 live-silicon BAR matching */
+    CHECK(apple_ane_soc_match_bar(m4, 0x0500000000ULL, 0x01800000u, &bank) && bank == APPLE_ANE_BANK_ENGINE);
+    CHECK(apple_ane_soc_match_bar(m4, 0x0380700000ULL, 0x00018000u, &bank) && bank == APPLE_ANE_BANK_PMGR);
+    CHECK(apple_ane_soc_match_bar(m4, 0x0380724000ULL, 0x00004000u, &bank) && bank == APPLE_ANE_BANK_PMGR_PERF);
+    CHECK(apple_ane_soc_match_bar(m4, 0x03803C0000ULL, 0x00030000u, &bank) && bank == APPLE_ANE_BANK_AUX0);
+    CHECK(apple_ane_soc_match_bar(m4, 0x0501800000ULL, 0x0000C000u, &bank) && bank == APPLE_ANE_BANK_DART_LLT);
+    CHECK(apple_ane_soc_match_bar(m4, 0x0501820000ULL, 0x0000C000u, &bank) && bank == APPLE_ANE_BANK_DART_BRD);
+    CHECK(apple_ane_soc_match_bar(m4, 0x0501840000ULL, 0x0000C000u, &bank) && bank == APPLE_ANE_BANK_DART_BWR);
+    CHECK(apple_ane_soc_match_bar(m4, 0x0501810000ULL, 0x00004000u, &bank) && bank == APPLE_ANE_BANK_DAPF_LLT);
 }
 
 /* ==========================================================================
@@ -708,7 +807,7 @@ static void test_safe_stub_acpi_and_serror_guards(void)
         }
         CHECK(matched_mask == 0u);
         apple_ane_hw_t hw;
-        apple_ane_hw_config_t cfg = { matched_mask, true, true, 0u, 0u };
+        apple_ane_hw_config_t cfg = { matched_mask, true, true, 0u, 0u, false };
         CHECK(apple_ane_hw_init(&hw, m2, &ops, &cfg) == APPLE_ANE_OK);
         CHECK(hw.state == APPLE_ANE_STATE_STUB_ACPI);
         CHECK(apple_ane_hw_bringup(&hw, &hp.pool, 100ULL) == APPLE_ANE_OK);
@@ -725,7 +824,7 @@ static void test_safe_stub_acpi_and_serror_guards(void)
     {
         mock_init(&m, m2);
         apple_ane_hw_t hw;
-        apple_ane_hw_config_t cfg = { full_mask, false, false, 0u, 0u };
+        apple_ane_hw_config_t cfg = { full_mask, false, false, 0u, 0u, false };
         CHECK(apple_ane_hw_init(&hw, m2, &ops, &cfg) == APPLE_ANE_OK);
         CHECK(hw.state == APPLE_ANE_STATE_BARS_MAPPED);
         CHECK(apple_ane_hw_bringup(&hw, &hp.pool, 100ULL) == APPLE_ANE_ERR_HW_GATED);
@@ -738,7 +837,7 @@ static void test_safe_stub_acpi_and_serror_guards(void)
     {
         mock_init(&m, m2);
         apple_ane_hw_t hw;
-        apple_ane_hw_config_t cfg = { full_mask, true, false, 0u, 0u };
+        apple_ane_hw_config_t cfg = { full_mask, true, false, 0u, 0u, false };
         CHECK(apple_ane_hw_init(&hw, m2, &ops, &cfg) == APPLE_ANE_OK);
         CHECK(apple_ane_hw_bringup(&hw, &hp.pool, 100ULL) == APPLE_ANE_ERR_HW_GATED);
         CHECK(hw.state == APPLE_ANE_STATE_HW_GATED);
@@ -755,7 +854,7 @@ static void test_safe_stub_acpi_and_serror_guards(void)
         mock_init(&m, m2);
         m.pmgr[0].return_all_ones = true;
         apple_ane_hw_t hw;
-        apple_ane_hw_config_t cfg = { full_mask, true, true, 0u, 0u };
+        apple_ane_hw_config_t cfg = { full_mask, true, true, 0u, 0u, false };
         CHECK(apple_ane_hw_init(&hw, m2, &ops, &cfg) == APPLE_ANE_OK);
         CHECK(apple_ane_hw_bringup(&hw, &hp.pool, 100ULL) == APPLE_ANE_ERR_HW_GATED);
         CHECK(hw.state == APPLE_ANE_STATE_HW_GATED);
@@ -768,7 +867,7 @@ static void test_safe_stub_acpi_and_serror_guards(void)
         mock_init(&m, m2);
         m.pmgr[2].fail_power_on = true; /* ANE_CPU fails to come up */
         apple_ane_hw_t hw;
-        apple_ane_hw_config_t cfg = { full_mask, true, true, 0u, 0u };
+        apple_ane_hw_config_t cfg = { full_mask, true, true, 0u, 0u, false };
         CHECK(apple_ane_hw_init(&hw, m2, &ops, &cfg) == APPLE_ANE_OK);
         CHECK(apple_ane_hw_bringup(&hw, &hp.pool, 100ULL) == APPLE_ANE_ERR_TIMEOUT);
         CHECK(hw.state == APPLE_ANE_STATE_HW_GATED);
@@ -801,7 +900,7 @@ static void test_full_h14_ane_bringup_submit_irq_fence_watchdog_d3(void)
                          APPLE_ANE_BANK_BIT(APPLE_ANE_BANK_DART_BWR);
 
     apple_ane_hw_t hw;
-    apple_ane_hw_config_t cfg = { full_mask, true, true, 2000u, 2000u };
+    apple_ane_hw_config_t cfg = { full_mask, true, true, 2000u, 2000u, false };
     CHECK(apple_ane_hw_init(&hw, m2, &ops, &cfg) == APPLE_ANE_OK);
     CHECK(hw.state == APPLE_ANE_STATE_BARS_MAPPED);
 
@@ -960,7 +1059,7 @@ static void test_ioctl_caps_and_stats_snapshot(void)
                          APPLE_ANE_BANK_BIT(APPLE_ANE_BANK_DART_LLT);
 
     apple_ane_hw_t hw;
-    apple_ane_hw_config_t cfg = { full_mask, true, true, 0u, 0u };
+    apple_ane_hw_config_t cfg = { full_mask, true, true, 0u, 0u, false };
     CHECK(apple_ane_hw_init(&hw, m2, &ops, &cfg) == APPLE_ANE_OK);
     CHECK(apple_ane_hw_bringup(&hw, &hp.pool, 500ULL) == APPLE_ANE_OK);
 
@@ -1028,7 +1127,7 @@ static void test_dart_locked_ring_backpressure_and_sentinels(void)
     mock_init(&m, m2);
     m.tm_info = 0xFFFFFFFFu;
     apple_ane_hw_t hw;
-    apple_ane_hw_config_t cfg = { full_mask, true, true, 0u, 0u };
+    apple_ane_hw_config_t cfg = { full_mask, true, true, 0u, 0u, false };
     CHECK(apple_ane_hw_init(&hw, m2, &ops, &cfg) == APPLE_ANE_OK);
     CHECK(apple_ane_hw_bringup(&hw, &hp.pool, 100ULL) == APPLE_ANE_ERR_HW_FAULT);
     CHECK(hw.state == APPLE_ANE_STATE_HW_GATED);
@@ -1104,7 +1203,7 @@ static void test_h16_t6040_t6041_tq_and_42bit_pa(void)
                          APPLE_ANE_BANK_BIT(APPLE_ANE_BANK_AUX3);
 
     apple_ane_hw_t hw;
-    apple_ane_hw_config_t cfg = { full_mask, true, true, 0u, 0u };
+    apple_ane_hw_config_t cfg = { full_mask, true, true, 0u, 0u, false };
     CHECK(apple_ane_hw_init(&hw, m4pro, &ops, &cfg) == APPLE_ANE_OK);
     CHECK(apple_ane_hw_bringup(&hw, &hp.pool, 100ULL) == APPLE_ANE_OK);
     CHECK(hw.state == APPLE_ANE_STATE_RUNNING);
@@ -1171,6 +1270,1241 @@ static void test_h16_t6040_t6041_tq_and_42bit_pa(void)
     host_pt_pool_free(&hp);
 }
 
+/* ==========================================================================
+ * Test 9: WRITE_SURFACE / READ_SURFACE Bounds & Negative Overflow Cases
+ * ========================================================================== */
+
+static void test_write_read_surface_bounds_and_negative_cases(void)
+{
+    CHECK(sizeof(apple_ane_surface_xfer_t) == 56u);
+    CHECK((IOCTL_APPLE_ANE_WRITE_SURFACE & 3u) == 0u); /* METHOD_BUFFERED */
+    CHECK((IOCTL_APPLE_ANE_READ_SURFACE & 3u) == 0u);  /* METHOD_BUFFERED */
+    CHECK(((IOCTL_APPLE_ANE_WRITE_SURFACE >> 14u) & 3u) == 3u);
+    CHECK(((IOCTL_APPLE_ANE_READ_SURFACE >> 14u) & 3u) == 3u);
+    CHECK(IOCTL_APPLE_ANE_WRITE_SURFACE != IOCTL_APPLE_ANE_READ_SURFACE);
+    CHECK(IOCTL_APPLE_ANE_WRITE_SURFACE != IOCTL_APPLE_ANE_GET_STATS);
+    CHECK(IOCTL_APPLE_ANE_READ_SURFACE != IOCTL_APPLE_ANE_SUBMIT_TASK);
+
+    apple_ane_surface_xfer_t xfer;
+    const uint64_t surf_sz = 16384ULL;
+
+    /* Valid write at offset 0, middle, and exact tail boundary */
+    memset(&xfer, 0, sizeof(xfer));
+    xfer.hdr.magic       = APPLE_ANE_IOCTL_MAGIC;
+    xfer.hdr.abi_version = APPLE_ANE_ABI_VERSION;
+    xfer.hdr.struct_size = (uint32_t)sizeof(xfer);
+    xfer.surface_handle  = 1u;
+    xfer.offset          = 0ULL;
+    xfer.length          = 256ULL;
+    CHECK(apple_ane_validate_surface_xfer(&xfer, surf_sz, sizeof(xfer) + 256u, sizeof(xfer), true) == APPLE_ANE_OK);
+    CHECK(apple_ane_validate_surface_xfer(&xfer, surf_sz, sizeof(xfer), sizeof(xfer) + 256u, false) == APPLE_ANE_OK);
+
+    xfer.offset = surf_sz - 128ULL;
+    xfer.length = 128ULL;
+    CHECK(apple_ane_validate_surface_xfer(&xfer, surf_sz, sizeof(xfer) + 128u, sizeof(xfer), true) == APPLE_ANE_OK);
+    CHECK(apple_ane_validate_surface_xfer(&xfer, surf_sz, sizeof(xfer), sizeof(xfer) + 128u, false) == APPLE_ANE_OK);
+
+    /* Negative: NULL, short header, bad magic/version/struct_size/flags/reserved */
+    CHECK(apple_ane_validate_surface_xfer(NULL, surf_sz, 128u, 128u, true) == APPLE_ANE_ERR_INVALID_ARG);
+    CHECK(apple_ane_validate_surface_xfer(&xfer, surf_sz, sizeof(xfer) - 1u, sizeof(xfer), true) == APPLE_ANE_ERR_BUFFER_TOO_SMALL);
+    CHECK(apple_ane_validate_surface_xfer(&xfer, surf_sz, sizeof(xfer) + 128u, sizeof(xfer) - 1u, true) == APPLE_ANE_ERR_BUFFER_TOO_SMALL);
+
+    xfer.hdr.magic = 0x12345678u;
+    CHECK(apple_ane_validate_surface_xfer(&xfer, surf_sz, sizeof(xfer) + 128u, sizeof(xfer), true) == APPLE_ANE_ERR_BAD_MAGIC);
+    xfer.hdr.magic = APPLE_ANE_IOCTL_MAGIC;
+
+    xfer.hdr.abi_version = 99u;
+    CHECK(apple_ane_validate_surface_xfer(&xfer, surf_sz, sizeof(xfer) + 128u, sizeof(xfer), true) == APPLE_ANE_ERR_BAD_VERSION);
+    xfer.hdr.abi_version = APPLE_ANE_ABI_VERSION;
+
+    xfer.hdr.flags = 1u;
+    CHECK(apple_ane_validate_surface_xfer(&xfer, surf_sz, sizeof(xfer) + 128u, sizeof(xfer), true) == APPLE_ANE_ERR_INVALID_ARG);
+    xfer.hdr.flags = 0u;
+
+    xfer.reserved = 0xDEADu;
+    CHECK(apple_ane_validate_surface_xfer(&xfer, surf_sz, sizeof(xfer) + 128u, sizeof(xfer), true) == APPLE_ANE_ERR_INVALID_ARG);
+    xfer.reserved = 0u;
+
+    xfer.surface_handle = 0u;
+    CHECK(apple_ane_validate_surface_xfer(&xfer, surf_sz, sizeof(xfer) + 128u, sizeof(xfer), true) == APPLE_ANE_ERR_INVALID_ARG);
+    xfer.surface_handle = 1u;
+
+    xfer.length = 0ULL;
+    CHECK(apple_ane_validate_surface_xfer(&xfer, surf_sz, sizeof(xfer), sizeof(xfer), true) == APPLE_ANE_ERR_INVALID_ARG);
+
+    /* Negative: out-of-range & uint64 wraparound attacks */
+    xfer.offset = surf_sz - 128ULL;
+    xfer.length = 129ULL; /* 1 byte past surface end */
+    CHECK(apple_ane_validate_surface_xfer(&xfer, surf_sz, sizeof(xfer) + 256u, sizeof(xfer), true) == APPLE_ANE_ERR_OUT_OF_RANGE);
+    CHECK(apple_ane_validate_surface_xfer(&xfer, surf_sz, sizeof(xfer), sizeof(xfer) + 256u, false) == APPLE_ANE_ERR_OUT_OF_RANGE);
+
+    xfer.offset = surf_sz;
+    xfer.length = 1ULL;
+    CHECK(apple_ane_validate_surface_xfer(&xfer, surf_sz, sizeof(xfer) + 16u, sizeof(xfer), true) == APPLE_ANE_ERR_OUT_OF_RANGE);
+
+    xfer.offset = UINT64_MAX - 15ULL;
+    xfer.length = 32ULL; /* offset + length wraps around to 16! */
+    CHECK(apple_ane_validate_surface_xfer(&xfer, surf_sz, sizeof(xfer) + 64u, sizeof(xfer), true) == APPLE_ANE_ERR_OUT_OF_RANGE);
+    CHECK(apple_ane_validate_surface_xfer(&xfer, surf_sz, sizeof(xfer), sizeof(xfer) + 64u, false) == APPLE_ANE_ERR_OUT_OF_RANGE);
+
+    xfer.offset = 16ULL;
+    xfer.length = UINT64_MAX - 8ULL; /* offset + length wraps around to 7! */
+    CHECK(apple_ane_validate_surface_xfer(&xfer, surf_sz, sizeof(xfer) + 64u, sizeof(xfer), true) == APPLE_ANE_ERR_OUT_OF_RANGE);
+
+    CHECK(apple_ane_validate_surface_xfer(&xfer, 0ULL, sizeof(xfer) + 64u, sizeof(xfer), true) == APPLE_ANE_ERR_OUT_OF_RANGE);
+
+    /* Negative: wire payload buffer shorter than length by 1 byte */
+    xfer.offset = 0ULL;
+    xfer.length = 256ULL;
+    CHECK(apple_ane_validate_surface_xfer(&xfer, surf_sz, sizeof(xfer) + 255u, sizeof(xfer), true) == APPLE_ANE_ERR_BUFFER_TOO_SMALL);
+    CHECK(apple_ane_validate_surface_xfer(&xfer, surf_sz, sizeof(xfer), sizeof(xfer) + 255u, false) == APPLE_ANE_ERR_BUFFER_TOO_SMALL);
+}
+
+/* ==========================================================================
+ * Test 10: RTKit Boot Handshake, TQ Handshake & EL2 HW_READY Gate
+ * ========================================================================== */
+
+static void test_rtkit_boot_handshake_and_el2_hw_ready(void)
+{
+    const apple_ane_soc_profile_t *m2 = apple_ane_soc_find_by_id(APPLE_ANE_SOC_T8112);
+    const apple_ane_soc_profile_t *m1 = apple_ane_soc_find_by_id(APPLE_ANE_SOC_T8103);
+    mock_ane_hw_t m;
+    apple_ane_mmio_ops_t ops = mock_make_ops(&m);
+    host_pt_pool_t hp;
+    host_pt_pool_init(&hp, 0x000810000000ULL);
+
+    uint32_t full_mask = APPLE_ANE_BANK_BIT(APPLE_ANE_BANK_ENGINE)   |
+                         APPLE_ANE_BANK_BIT(APPLE_ANE_BANK_PMGR)     |
+                         APPLE_ANE_BANK_BIT(APPLE_ANE_BANK_DART_LLT);
+
+    /* Case A: Full 3-step ASC RTKit Mailbox Handshake (HELLO -> EP_START -> PWR_STATE) */
+    {
+        mock_init(&m, m2);
+        m.rtkit_mailbox_present = true;
+        apple_ane_hw_t hw;
+        apple_ane_hw_config_t cfg = { full_mask, true, true, 0u, 0u, false };
+        CHECK(apple_ane_hw_init(&hw, m2, &ops, &cfg) == APPLE_ANE_OK);
+        CHECK(apple_ane_hw_bringup(&hw, &hp.pool, 1000ULL) == APPLE_ANE_OK);
+        CHECK(hw.state == APPLE_ANE_STATE_RUNNING);
+        CHECK(hw.rtkit.booted == true);
+        CHECK(hw.rtkit.mode == APPLE_ANE_RTKIT_MAILBOX_ACTIVE);
+        CHECK(hw.rtkit.protocol_ver == ANE_RTKIT_PROTO_VER);
+        CHECK(hw.rtkit.handshake_steps == 3u);
+        CHECK(hw.rtkit.ep_mask == ((1ULL << ANE_RTKIT_EP_MGMT) | (1ULL << ANE_RTKIT_EP_ANE_APP)));
+        CHECK(hw.rtkit.last_boot_ms == 1000ULL);
+        CHECK(m.rtkit_tx_count == 3u);
+        CHECK(m.rtkit_tx_ep_log[0] == ANE_RTKIT_EP_MGMT && m.rtkit_tx_op_log[0] == ANE_RTKIT_MSG_HELLO);
+        CHECK(m.rtkit_tx_ep_log[1] == ANE_RTKIT_EP_MGMT && m.rtkit_tx_op_log[1] == ANE_RTKIT_MSG_EP_START);
+        CHECK(m.rtkit_tx_pay_log[1] == (uint64_t)ANE_RTKIT_EP_ANE_APP);
+        CHECK(m.rtkit_tx_ep_log[2] == ANE_RTKIT_EP_MGMT && m.rtkit_tx_op_log[2] == ANE_RTKIT_MSG_PWR_STATE);
+        CHECK(m.rtkit_tx_pay_log[2] == 0x20ULL);
+
+        apple_ane_get_caps_t caps;
+        memset(&caps, 0, sizeof(caps));
+        apple_ane_hw_fill_caps(&hw, &caps);
+        CHECK((caps.cap_flags & APPLE_ANE_CAP_COMPUTE_ONLY) != 0ULL);
+        CHECK((caps.cap_flags & APPLE_ANE_CAP_RTKIT_READY) != 0ULL);
+
+        /* TQ handshake checks */
+        CHECK(apple_ane_tq_handshake(&hw, 0u) == APPLE_ANE_OK);
+        CHECK(apple_ane_tq_handshake(&hw, 8u) == APPLE_ANE_ERR_OUT_OF_RANGE);
+        m.tq[0].ctrl = 0u;
+        CHECK(apple_ane_tq_handshake(&hw, 0u) == APPLE_ANE_ERR_STATE);
+        m.tq[0].ctrl = ANE_TQ_CTRL_ENABLE;
+        m.tq[0].status = ANE_TQ_STATUS_FULL;
+        CHECK(apple_ane_tq_handshake(&hw, 0u) == APPLE_ANE_ERR_BUSY);
+        m.tq[0].status = 0u;
+    }
+
+    /* Case B: RTKit Crashlog fault -> APPLE_ANE_ERR_HW_FAULT & HW_GATED */
+    {
+        mock_init(&m, m2);
+        m.rtkit_mailbox_present = true;
+        m.rtkit_inject_crash    = true;
+        apple_ane_hw_t hw;
+        apple_ane_hw_config_t cfg = { full_mask, true, true, 0u, 0u, false };
+        CHECK(apple_ane_hw_init(&hw, m2, &ops, &cfg) == APPLE_ANE_OK);
+        CHECK(apple_ane_hw_bringup(&hw, &hp.pool, 1000ULL) == APPLE_ANE_ERR_HW_FAULT);
+        CHECK(hw.state == APPLE_ANE_STATE_HW_GATED);
+        CHECK(hw.rtkit.mode == APPLE_ANE_RTKIT_FAULT);
+        CHECK(hw.rtkit.booted == false);
+    }
+
+    /* Case C: RTKit timeout & unexpected reply op */
+    {
+        mock_init(&m, m2);
+        m.rtkit_mailbox_present = true;
+        m.rtkit_no_reply        = true;
+        apple_ane_hw_t hw;
+        apple_ane_hw_config_t cfg = { full_mask, true, true, 0u, 0u, false };
+        CHECK(apple_ane_hw_init(&hw, m2, &ops, &cfg) == APPLE_ANE_OK);
+        CHECK(apple_ane_hw_bringup(&hw, &hp.pool, 1000ULL) == APPLE_ANE_ERR_TIMEOUT);
+        CHECK(hw.state == APPLE_ANE_STATE_HW_GATED);
+
+        mock_init(&m, m2);
+        m.rtkit_mailbox_present = true;
+        m.rtkit_bad_reply_op    = true;
+        CHECK(apple_ane_hw_init(&hw, m2, &ops, &cfg) == APPLE_ANE_OK);
+        CHECK(apple_ane_hw_bringup(&hw, &hp.pool, 1000ULL) == APPLE_ANE_ERR_STATE);
+        CHECK(hw.state == APPLE_ANE_STATE_HW_GATED);
+    }
+
+    /* Case D: Preloaded FW without TM_STATUS_FW_READY -> APPLE_ANE_ERR_STATE */
+    {
+        mock_init(&m, m2);
+        m.tm_status = ANE_TM_STATUS_IDLE; /* FW_READY cleared */
+        apple_ane_hw_t hw;
+        apple_ane_hw_config_t cfg = { full_mask, true, true, 0u, 0u, false };
+        CHECK(apple_ane_hw_init(&hw, m2, &ops, &cfg) == APPLE_ANE_OK);
+        CHECK(apple_ane_hw_bringup(&hw, &hp.pool, 1000ULL) == APPLE_ANE_ERR_STATE);
+        CHECK(hw.rtkit.mode == APPLE_ANE_RTKIT_FAULT);
+    }
+
+    /* Case E: H13 (T8103, preloaded_fw=false) -> APPLE_ANE_RTKIT_DIRECT_TM */
+    {
+        mock_init(&m, m1);
+        m.tm_status = ANE_TM_STATUS_IDLE;
+        apple_ane_hw_t hw;
+        apple_ane_hw_config_t cfg = { full_mask, true, true, 0u, 0u, false };
+        CHECK(apple_ane_hw_init(&hw, m1, &ops, &cfg) == APPLE_ANE_OK);
+        CHECK(apple_ane_hw_bringup(&hw, &hp.pool, 1000ULL) == APPLE_ANE_OK);
+        CHECK(hw.state == APPLE_ANE_STATE_RUNNING);
+        CHECK(hw.rtkit.mode == APPLE_ANE_RTKIT_DIRECT_TM);
+        CHECK(hw.rtkit.booted == true);
+    }
+
+    /* Case F: EL2 withheld PMGR1 BAR — el2_hw_ready=false fails closed, true brings up with 0 PMGR MMIO */
+    {
+        uint32_t no_pmgr_mask = APPLE_ANE_BANK_BIT(APPLE_ANE_BANK_ENGINE)   |
+                                APPLE_ANE_BANK_BIT(APPLE_ANE_BANK_DART_LLT) |
+                                APPLE_ANE_BANK_BIT(APPLE_ANE_BANK_DAPF_LLT);
+        mock_init(&m, m2);
+        apple_ane_hw_t hw;
+        apple_ane_hw_config_t cfg_closed = { no_pmgr_mask, true, false, 0u, 0u, false };
+        CHECK(apple_ane_hw_init(&hw, m2, &ops, &cfg_closed) == APPLE_ANE_OK);
+        CHECK(apple_ane_hw_bringup(&hw, &hp.pool, 100ULL) == APPLE_ANE_ERR_HW_GATED);
+        CHECK(m.total_reads == 0u && m.total_writes == 0u);
+
+        apple_ane_hw_config_t cfg_el2 = { no_pmgr_mask, true, false, 0u, 0u, true };
+        CHECK(apple_ane_hw_init(&hw, m2, &ops, &cfg_el2) == APPLE_ANE_OK);
+        CHECK(apple_ane_hw_bringup(&hw, &hp.pool, 200ULL) == APPLE_ANE_OK);
+        CHECK(hw.state == APPLE_ANE_STATE_RUNNING);
+        CHECK(m.read_counts[APPLE_ANE_BANK_PMGR] == 0u);
+        CHECK(m.write_counts[APPLE_ANE_BANK_PMGR] == 0u);
+        CHECK(apple_ane_hw_enter_idle_d3(&hw) == APPLE_ANE_OK);
+        CHECK(apple_ane_hw_exit_idle_d0(&hw, 400ULL) == APPLE_ANE_OK);
+        CHECK(hw.state == APPLE_ANE_STATE_RUNNING);
+    }
+
+    host_pt_pool_free(&hp);
+}
+
+/* ==========================================================================
+ * Test 11: H16 512-Bit Extended TD Fields & Per-SoC Dtype Validation
+ * ========================================================================== */
+
+static void test_h16_extended_td_fields_and_validation(void)
+{
+    const apple_ane_soc_profile_t *m1    = apple_ane_soc_find_by_id(APPLE_ANE_SOC_T8103);
+    const apple_ane_soc_profile_t *m2    = apple_ane_soc_find_by_id(APPLE_ANE_SOC_T8112);
+    const apple_ane_soc_profile_t *m4    = apple_ane_soc_find_by_id(APPLE_ANE_SOC_T8132);
+    const apple_ane_soc_profile_t *m4max = apple_ane_soc_find_by_id(APPLE_ANE_SOC_T6041);
+
+    CHECK(sizeof(apple_ane_h16_td_ext_t) == 64u);
+
+    apple_ane_task_params_t tp;
+    memset(&tp, 0, sizeof(tp));
+    tp.queue_id         = 3u;
+    tp.task_flags       = APPLE_ANE_TASK_FLAG_REALTIME | APPLE_ANE_TASK_FLAG_FENCE_IRQ;
+    tp.program_iova     = 0x010001000000ULL;
+    tp.program_size     = 256u;
+    tp.weights_iova     = 0x010002000000ULL;
+    tp.td_count         = 2u;
+    tp.binding_count    = 2u;
+    tp.binding_iovas[0] = 0x010003000000ULL;
+    tp.binding_iovas[1] = 0x010004000000ULL;
+
+    /* BF16 rejected on H13/H14, accepted on H16 */
+    CHECK(apple_ane_td_validate_for_soc(m1, &tp, APPLE_ANE_DTYPE_BF16) == APPLE_ANE_ERR_UNSUPPORTED);
+    CHECK(apple_ane_td_validate_for_soc(m2, &tp, APPLE_ANE_DTYPE_BF16) == APPLE_ANE_ERR_UNSUPPORTED);
+    CHECK(apple_ane_td_validate_for_soc(m4, &tp, APPLE_ANE_DTYPE_BF16) == APPLE_ANE_OK);
+    CHECK(apple_ane_td_validate_for_soc(m4max, &tp, APPLE_ANE_DTYPE_BF16) == APPLE_ANE_OK);
+    CHECK(apple_ane_td_validate_for_soc(m4max, &tp, (apple_ane_dtype_t)99u) == APPLE_ANE_ERR_INVALID_ARG);
+
+    /* Base TD gen hint: bit 3 clear on H14, bit 3 set on H16, 0xA4 magic preserved */
+    apple_ane_td_t td_h14, td_h16;
+    CHECK(apple_ane_td_build_for_soc(&td_h14, m2, &tp, APPLE_ANE_DTYPE_FP16, 5u) == APPLE_ANE_OK);
+    CHECK((td_h14.queue_and_flags >> 24u) == APPLE_ANE_TD_MAGIC);
+    CHECK(((td_h14.queue_and_flags >> 3u) & 0x1Fu) == 0u);
+    CHECK((td_h14.queue_and_flags & 0x7u) == 3u);
+
+    CHECK(apple_ane_td_build_for_soc(&td_h16, m4max, &tp, APPLE_ANE_DTYPE_BF16, 6u) == APPLE_ANE_OK);
+    CHECK((td_h16.queue_and_flags >> 24u) == APPLE_ANE_TD_MAGIC);
+    CHECK(((td_h16.queue_and_flags >> 3u) & 0x1Fu) == 1u);
+    CHECK((td_h16.queue_and_flags & 0x7u) == 3u);
+
+    /* 512-bit H16 Extended TD: rejected on H14/H13, exact fields on T6041 & T8132 */
+    apple_ane_h16_td_ext_t ext;
+    CHECK(apple_ane_h16_td_ext_init(&ext, m2, &tp, APPLE_ANE_DTYPE_FP16, 1u) == APPLE_ANE_ERR_UNSUPPORTED);
+    CHECK(apple_ane_h16_td_ext_init(&ext, m1, &tp, APPLE_ANE_DTYPE_FP16, 1u) == APPLE_ANE_ERR_UNSUPPORTED);
+
+    CHECK(apple_ane_h16_td_ext_init(&ext, m4max, &tp, APPLE_ANE_DTYPE_BF16, 42u) == APPLE_ANE_OK);
+    CHECK((ext.base.queue_and_flags >> 24u) == APPLE_ANE_TD_MAGIC);
+    CHECK(((ext.base.queue_and_flags >> 3u) & 0x1Fu) == 1u);
+    CHECK(ext.base.task_tag == 42u);
+    CHECK((ext.ext_magic_gen & 0xFFu) == APPLE_ANE_H16_TD_EXT_MAGIC);
+    CHECK(((ext.ext_magic_gen >> 8u) & 0xFFu) == APPLE_ANE_GEN_H16);
+    CHECK(((ext.ext_magic_gen >> 16u) & 0xFFFFu) == APPLE_ANE_DTYPE_BF16);
+    CHECK(ext.mpm_sid_mask == ((1u << 0u) | (1u << 11u)));
+    CHECK(ext.sram_tile_mask == 0x0000FFFFu);
+    CHECK(ext.bf16_tile_cfg == 1u);
+    CHECK(ext.aux_channel_mask == 0x0Fu);
+    CHECK(ext.hw_pending_rsvd[0] == 0u && ext.hw_pending_rsvd[1] == 0u && ext.hw_pending_rsvd[2] == 0u);
+
+    CHECK(apple_ane_h16_td_ext_init(&ext, m4, &tp, APPLE_ANE_DTYPE_FP16, 43u) == APPLE_ANE_OK);
+    CHECK(ext.bf16_tile_cfg == 0u);
+    CHECK(ext.aux_channel_mask == 0x01u); /* Mac16,13 T8132 has 1 aux_reg (reg[3]) */
+    CHECK(ext.mpm_sid_mask == ((1u << 0u) | (1u << 11u)));
+}
+
+/* ==========================================================================
+ * Test 12: UMD 64-Byte ANE SRAM Row Padding & IEEE-754 FP16 Helpers
+ * ========================================================================== */
+
+static void test_umd_64b_padding_and_fp16_helpers(void)
+{
+    CHECK(sizeof(ane_ep_program_header_t) == 64u);
+    CHECK(sizeof(ane_ep_lowered_op_record_t) == 64u);
+
+    /* Non-64B-aligned widths across FP16 and INT8 */
+    const uint32_t widths[] = { 1u, 3u, 17u, 32u, 33u, 64u, 65u };
+    for (size_t wi = 0u; wi < (sizeof(widths) / sizeof(widths[0])); ++wi) {
+        uint32_t w = widths[wi];
+        ane_ep_tensor_layout_t lay;
+
+        /* FP16 [1, 2, 3, w] */
+        CHECK(ane_ep_calc_tensor_layout(1u, 2u, 3u, w, APPLE_ANE_DTYPE_FP16, &lay) == APPLE_ANE_OK);
+        CHECK((lay.row_stride_bytes % ANE_EP_ROW_ALIGN) == 0u);
+        CHECK(lay.row_stride_bytes >= w * 2u);
+        CHECK(lay.row_stride_bytes < w * 2u + ANE_EP_ROW_ALIGN);
+        CHECK((lay.surface_alloc_bytes % APPLE_ANE_PAGE_SIZE) == 0ULL);
+
+        uint8_t *src = (uint8_t *)malloc((size_t)lay.unpadded_total_bytes);
+        uint8_t *pad = (uint8_t *)malloc((size_t)lay.padded_total_bytes);
+        uint8_t *dst = (uint8_t *)malloc((size_t)lay.unpadded_total_bytes);
+        CHECK(src != NULL && pad != NULL && dst != NULL);
+
+        for (size_t i = 0u; i < (size_t)lay.unpadded_total_bytes; ++i) {
+            src[i] = (uint8_t)((i * 37u + wi + 1u) & 0xFFu);
+        }
+        memset(pad, 0xCC, (size_t)lay.padded_total_bytes);
+        memset(dst, 0x00, (size_t)lay.unpadded_total_bytes);
+
+        CHECK(ane_ep_pack_tensor_64b(&lay, src, (size_t)lay.unpadded_total_bytes,
+                                     pad, (size_t)lay.padded_total_bytes) == APPLE_ANE_OK);
+
+        /* Verify every tail padding byte in [row_bytes_unpadded .. row_stride_bytes) is strictly 0 */
+        uint64_t rows = (uint64_t)lay.n * lay.c * lay.h;
+        for (uint64_t r = 0ULL; r < rows; ++r) {
+            const uint8_t *row_ptr = pad + (size_t)(r * lay.row_stride_bytes);
+            for (uint32_t p = lay.row_bytes_unpadded; p < lay.row_stride_bytes; ++p) {
+                CHECK(row_ptr[p] == 0u);
+            }
+        }
+
+        CHECK(ane_ep_unpack_tensor_64b(&lay, pad, (size_t)lay.padded_total_bytes,
+                                       dst, (size_t)lay.unpadded_total_bytes) == APPLE_ANE_OK);
+        CHECK(memcmp(src, dst, (size_t)lay.unpadded_total_bytes) == 0);
+
+        free(src);
+        free(pad);
+        free(dst);
+    }
+
+    /* Negative layout & overflow checks */
+    ane_ep_tensor_layout_t bad_lay;
+    CHECK(ane_ep_calc_tensor_layout(0u, 1u, 1u, 1u, APPLE_ANE_DTYPE_FP16, &bad_lay) == APPLE_ANE_ERR_INVALID_ARG);
+    CHECK(ane_ep_calc_tensor_layout(1u, 1u, 1u, 0xFFFFFFF0u, APPLE_ANE_DTYPE_FP16, &bad_lay) == APPLE_ANE_ERR_OUT_OF_RANGE);
+
+    /* IEEE-754 FP32 <-> FP16 exact checks */
+    CHECK(ane_ep_fp32_to_fp16(0.0f) == 0x0000u);
+    CHECK(ane_ep_fp32_to_fp16(-0.0f) == 0x8000u);
+    CHECK(ane_ep_fp32_to_fp16(1.0f) == 0x3C00u);
+    CHECK(ane_ep_fp32_to_fp16(-2.5f) == 0xC100u);
+    CHECK(ane_ep_fp32_to_fp16(65504.0f) == 0x7BFFu);
+    CHECK(ane_ep_fp32_to_fp16(100000.0f) == 0x7C00u); /* Overflow -> +Inf */
+    CHECK(ane_ep_fp16_to_fp32(0x3C00u) == 1.0f);
+    CHECK(ane_ep_fp16_to_fp32(0xC100u) == -2.5f);
+    CHECK(ane_ep_fp16_to_fp32(0x7BFFu) == 65504.0f);
+    uint16_t nan_h = ane_ep_fp32_to_fp16(0.0f / 0.0f);
+    CHECK((nan_h & 0x7C00u) == 0x7C00u && (nan_h & 0x03FFu) != 0u);
+}
+
+/* ==========================================================================
+ * Test 13: End-to-End UMD `apple_ane_ep.c` -> Mock KMDF -> HW Execute -> ORT
+ * ========================================================================== */
+
+typedef struct mock_kmdf_surface {
+    bool     in_use;
+    uint32_t handle;
+    uint32_t usage_flags;
+    uint32_t dtype;
+    uint32_t dart_sid;
+    uint64_t actual_size;
+    uint64_t iova;
+    uint8_t *cpu_va;
+} mock_kmdf_surface_t;
+
+typedef struct mock_kmdf_dev {
+    const apple_ane_soc_profile_t *soc;
+    mock_ane_hw_t                  mmio_hw;
+    apple_ane_mmio_ops_t           ops;
+    host_pt_pool_t                 pt_pool;
+    apple_ane_hw_t                 hw;
+    uint64_t                       next_pa;
+    uint32_t                       next_handle;
+    uint32_t                       active_surfaces;
+    mock_kmdf_surface_t            surfaces[APPLE_ANE_MAX_SURFACES];
+    uint64_t                       now_ms;
+    uint32_t                       ioctl_write_count;
+    uint32_t                       ioctl_read_count;
+    uint32_t                       ioctl_submit_count;
+    uint32_t                       last_prog_size;
+    uint8_t                        last_prog_snapshot[2048];
+} mock_kmdf_dev_t;
+
+static mock_kmdf_surface_t *mock_kmdf_find_surface(mock_kmdf_dev_t *d, uint32_t h)
+{
+    if (h == 0u) return NULL;
+    for (uint32_t i = 0u; i < APPLE_ANE_MAX_SURFACES; ++i) {
+        if (d->surfaces[i].in_use && d->surfaces[i].handle == h) {
+            return &d->surfaces[i];
+        }
+    }
+    return NULL;
+}
+
+static void mock_kmdf_init(mock_kmdf_dev_t *d,
+                           apple_ane_soc_id_t soc_id,
+                           bool stub_mode,
+                           bool hw_gated_mode)
+{
+    memset(d, 0, sizeof(*d));
+    d->soc = apple_ane_soc_find_by_id(soc_id);
+    CHECK(d->soc != NULL);
+    mock_init(&d->mmio_hw, d->soc);
+    if (!stub_mode && !hw_gated_mode) {
+        d->mmio_hw.rtkit_mailbox_present = true;
+    }
+    d->ops         = mock_make_ops(&d->mmio_hw);
+    d->next_handle = 1u;
+    d->now_ms      = 1000ULL;
+
+    uint64_t pa_base = (d->soc->pa_bits >= 42u) ? 0x010100000000ULL : 0x000810000000ULL;
+    host_pt_pool_init(&d->pt_pool, pa_base);
+    d->next_pa = pa_base + 0x01000000ULL;
+
+    uint32_t bars = stub_mode ? 0u
+                              : (APPLE_ANE_BANK_BIT(APPLE_ANE_BANK_ENGINE)   |
+                                 APPLE_ANE_BANK_BIT(APPLE_ANE_BANK_PMGR)     |
+                                 APPLE_ANE_BANK_BIT(APPLE_ANE_BANK_DART_LLT) |
+                                 APPLE_ANE_BANK_BIT(APPLE_ANE_BANK_DART_BRD) |
+                                 APPLE_ANE_BANK_BIT(APPLE_ANE_BANK_DART_BWR));
+    apple_ane_hw_config_t cfg = {
+        bars,
+        !stub_mode && !hw_gated_mode,
+        !stub_mode && !hw_gated_mode,
+        2000u,
+        2000u,
+        false
+    };
+    CHECK(apple_ane_hw_init(&d->hw, d->soc, &d->ops, &cfg) == APPLE_ANE_OK);
+    apple_ane_status_t bst = apple_ane_hw_bringup(&d->hw, &d->pt_pool.pool, d->now_ms);
+    if (stub_mode) {
+        CHECK(bst == APPLE_ANE_OK && d->hw.state == APPLE_ANE_STATE_STUB_ACPI);
+    } else if (hw_gated_mode) {
+        CHECK(bst == APPLE_ANE_ERR_HW_GATED && d->hw.state == APPLE_ANE_STATE_HW_GATED);
+    } else {
+        CHECK(bst == APPLE_ANE_OK && d->hw.state == APPLE_ANE_STATE_RUNNING);
+    }
+}
+
+static void mock_kmdf_destroy(mock_kmdf_dev_t *d)
+{
+    for (uint32_t i = 0u; i < APPLE_ANE_MAX_SURFACES; ++i) {
+        if (d->surfaces[i].in_use) {
+            free(d->surfaces[i].cpu_va);
+            d->surfaces[i].cpu_va = NULL;
+            d->surfaces[i].in_use = false;
+        }
+    }
+    host_pt_pool_free(&d->pt_pool);
+}
+
+/* Mock ANE hardware execution of lowered 'ANEP' ops on 64-byte row-padded surfaces */
+static void mock_ane_execute_program(mock_kmdf_dev_t *d,
+                                     const mock_kmdf_surface_t *prog,
+                                     const mock_kmdf_surface_t *wts,
+                                     const apple_ane_submit_task_t *req)
+{
+    ane_ep_program_header_t hdr;
+    CHECK(req->program_size >= sizeof(hdr));
+    memcpy(&hdr, prog->cpu_va + req->program_offset, sizeof(hdr));
+    CHECK(hdr.magic == ANE_EP_LOWERED_PROG_MAGIC);
+    CHECK(hdr.version == ANE_EP_LOWERED_PROG_VER);
+    CHECK(hdr.row_align_bytes == ANE_EP_ROW_ALIGN);
+    CHECK(hdr.op_count == req->td_count);
+
+    /* Snapshot lowered program for test inspection */
+    d->last_prog_size = (req->program_size <= sizeof(d->last_prog_snapshot))
+                            ? req->program_size
+                            : (uint32_t)sizeof(d->last_prog_snapshot);
+    memcpy(d->last_prog_snapshot, prog->cpu_va + req->program_offset, d->last_prog_size);
+
+    for (uint32_t op_i = 0u; op_i < hdr.op_count; ++op_i) {
+        ane_ep_lowered_op_record_t rec;
+        memcpy(&rec,
+               prog->cpu_va + req->program_offset + sizeof(hdr) +
+                   ((size_t)op_i * sizeof(rec)),
+               sizeof(rec));
+
+        CHECK(rec.in_binding_idx < req->binding_count);
+        CHECK(rec.out_binding_idx < req->binding_count);
+        const mock_kmdf_surface_t *in_s =
+            mock_kmdf_find_surface(d, req->bindings[rec.in_binding_idx].surface_handle);
+        mock_kmdf_surface_t *out_s =
+            mock_kmdf_find_surface(d, req->bindings[rec.out_binding_idx].surface_handle);
+        CHECK(in_s != NULL && out_s != NULL);
+
+        if (rec.dtype == APPLE_ANE_DTYPE_FP16) {
+            if (rec.op_type == ANE_EP_OP_CONV1X1) {
+                CHECK(wts != NULL);
+                for (uint32_t n = 0u; n < rec.n; ++n) {
+                    for (uint32_t co = 0u; co < rec.c_out; ++co) {
+                        const uint8_t *w_row = wts->cpu_va + ((size_t)co * rec.weight_row_stride);
+                        for (uint32_t h = 0u; h < rec.h; ++h) {
+                            uint8_t *out_row = out_s->cpu_va +
+                                               ((size_t)((n * rec.c_out + co) * rec.h + h) *
+                                                rec.out_row_stride);
+                            for (uint32_t w = 0u; w < rec.w; ++w) {
+                                float acc = 0.0f;
+                                for (uint32_t ci = 0u; ci < rec.c_in; ++ci) {
+                                    const uint8_t *in_row = in_s->cpu_va +
+                                                            ((size_t)((n * rec.c_in + ci) * rec.h + h) *
+                                                             rec.in_row_stride);
+                                    uint16_t xh = 0u, wh = 0u;
+                                    memcpy(&xh, in_row + (size_t)(w * 2u), 2u);
+                                    memcpy(&wh, w_row + (size_t)(ci * 2u), 2u);
+                                    acc += ane_ep_fp16_to_fp32(xh) * ane_ep_fp16_to_fp32(wh);
+                                }
+                                uint16_t yh = ane_ep_fp32_to_fp16(acc);
+                                memcpy(out_row + (size_t)(w * 2u), &yh, 2u);
+                            }
+                        }
+                    }
+                }
+            } else if (rec.op_type == ANE_EP_OP_ELEMWISE_ADD) {
+                CHECK(rec.in2_binding_idx < req->binding_count);
+                const mock_kmdf_surface_t *in2_s =
+                    mock_kmdf_find_surface(d, req->bindings[rec.in2_binding_idx].surface_handle);
+                CHECK(in2_s != NULL);
+                uint32_t rows = rec.n * rec.c_out * rec.h;
+                for (uint32_t r = 0u; r < rows; ++r) {
+                    const uint8_t *a_row = in_s->cpu_va + ((size_t)r * rec.in_row_stride);
+                    const uint8_t *b_row = in2_s->cpu_va + ((size_t)r * rec.in_row_stride);
+                    uint8_t       *o_row = out_s->cpu_va + ((size_t)r * rec.out_row_stride);
+                    for (uint32_t w = 0u; w < rec.w; ++w) {
+                        uint16_t ah = 0u, bh = 0u;
+                        memcpy(&ah, a_row + (size_t)(w * 2u), 2u);
+                        memcpy(&bh, b_row + (size_t)(w * 2u), 2u);
+                        uint16_t yh = ane_ep_fp32_to_fp16(ane_ep_fp16_to_fp32(ah) +
+                                                          ane_ep_fp16_to_fp32(bh));
+                        memcpy(o_row + (size_t)(w * 2u), &yh, 2u);
+                    }
+                }
+            } else if (rec.op_type == ANE_EP_OP_ELEMWISE_RELU) {
+                uint32_t rows = rec.n * rec.c_out * rec.h;
+                for (uint32_t r = 0u; r < rows; ++r) {
+                    const uint8_t *a_row = in_s->cpu_va + ((size_t)r * rec.in_row_stride);
+                    uint8_t       *o_row = out_s->cpu_va + ((size_t)r * rec.out_row_stride);
+                    for (uint32_t w = 0u; w < rec.w; ++w) {
+                        uint16_t ah = 0u;
+                        memcpy(&ah, a_row + (size_t)(w * 2u), 2u);
+                        float v = ane_ep_fp16_to_fp32(ah);
+                        uint16_t yh = ane_ep_fp32_to_fp16((v > 0.0f) ? v : 0.0f);
+                        memcpy(o_row + (size_t)(w * 2u), &yh, 2u);
+                    }
+                }
+            }
+        } else if (rec.dtype == APPLE_ANE_DTYPE_INT8 && rec.op_type == ANE_EP_OP_MATMUL) {
+            CHECK(wts != NULL);
+            for (uint32_t n = 0u; n < rec.n; ++n) {
+                for (uint32_t co = 0u; co < rec.c_out; ++co) {
+                    const int8_t *w_row = (const int8_t *)(wts->cpu_va +
+                                                           ((size_t)co * rec.weight_row_stride));
+                    for (uint32_t h = 0u; h < rec.h; ++h) {
+                        int8_t *out_row = (int8_t *)(out_s->cpu_va +
+                                                     ((size_t)((n * rec.c_out + co) * rec.h + h) *
+                                                      rec.out_row_stride));
+                        for (uint32_t w = 0u; w < rec.w; ++w) {
+                            int32_t acc = 0;
+                            for (uint32_t ci = 0u; ci < rec.c_in; ++ci) {
+                                const int8_t *in_row =
+                                    (const int8_t *)(in_s->cpu_va +
+                                                     ((size_t)((n * rec.c_in + ci) * rec.h + h) *
+                                                      rec.in_row_stride));
+                                acc += (int32_t)in_row[w] * (int32_t)w_row[ci];
+                            }
+                            int64_t scaled = ((int64_t)acc * (int64_t)rec.quant_scale_q16) >> 16;
+                            scaled += rec.quant_zero_point;
+                            if (scaled > 127) scaled = 127;
+                            if (scaled < -128) scaled = -128;
+                            out_row[w] = (int8_t)scaled;
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+static apple_ane_status_t mock_kmdf_open(void *ctx, const char *path, void **handle_out)
+{
+    (void)path;
+    *handle_out = ctx;
+    return APPLE_ANE_OK;
+}
+
+static void mock_kmdf_close(void *ctx, void *handle)
+{
+    (void)ctx;
+    (void)handle;
+}
+
+static apple_ane_status_t mock_kmdf_ioctl(void *ctx,
+                                          void *handle,
+                                          uint32_t ioctl_code,
+                                          const void *in_buf,
+                                          size_t in_size,
+                                          void *out_buf,
+                                          size_t out_size,
+                                          size_t *bytes_returned_out)
+{
+    mock_kmdf_dev_t *d = (mock_kmdf_dev_t *)ctx;
+    apple_ane_status_t ast = APPLE_ANE_OK;
+    size_t ret = 0u;
+    (void)handle;
+
+    if (in_buf == NULL || out_buf == NULL || in_size < sizeof(apple_ane_ioctl_hdr_t) ||
+        out_size < sizeof(apple_ane_ioctl_hdr_t)) {
+        return APPLE_ANE_ERR_BUFFER_TOO_SMALL;
+    }
+
+    /* Copy common input struct into out_buf (simulating METHOD_BUFFERED SystemBuffer) */
+    {
+        size_t copy_n = (in_size < out_size) ? in_size : out_size;
+        if (in_buf != out_buf) {
+            memcpy(out_buf, in_buf, copy_n);
+        }
+    }
+
+    switch (ioctl_code) {
+    case IOCTL_APPLE_ANE_GET_CAPS: {
+        apple_ane_get_caps_t *req = (apple_ane_get_caps_t *)out_buf;
+        if (out_size < sizeof(*req)) return APPLE_ANE_ERR_BUFFER_TOO_SMALL;
+        ast = apple_ane_validate_ioctl_hdr(&req->hdr, in_size, sizeof(*req));
+        if (ast == APPLE_ANE_OK) {
+            apple_ane_hw_fill_caps(&d->hw, req);
+            ret = sizeof(*req);
+        }
+        req->hdr.status = (int32_t)ast;
+        break;
+    }
+    case IOCTL_APPLE_ANE_GET_STATS: {
+        apple_ane_stats_t *req = (apple_ane_stats_t *)out_buf;
+        if (out_size < sizeof(*req)) return APPLE_ANE_ERR_BUFFER_TOO_SMALL;
+        ast = apple_ane_validate_ioctl_hdr(&req->hdr, in_size, sizeof(*req));
+        if (ast == APPLE_ANE_OK) {
+            apple_ane_hw_fill_stats(&d->hw, d->active_surfaces, req);
+            ret = sizeof(*req);
+        }
+        req->hdr.status = (int32_t)ast;
+        break;
+    }
+    case IOCTL_APPLE_ANE_ALLOC_SURFACE: {
+        apple_ane_alloc_surface_t *req = (apple_ane_alloc_surface_t *)out_buf;
+        if (out_size < sizeof(*req)) return APPLE_ANE_ERR_BUFFER_TOO_SMALL;
+        ast = apple_ane_validate_ioctl_hdr(&req->hdr, in_size, sizeof(*req));
+        if (ast == APPLE_ANE_OK) {
+            uint64_t aligned = (req->size_bytes + AANE_DART_PAGE_MASK) & ~AANE_DART_PAGE_MASK;
+            if (req->size_bytes == 0ULL || aligned > (64ULL * 1024ULL * 1024ULL)) {
+                ast = APPLE_ANE_ERR_OUT_OF_RANGE;
+            } else if (d->hw.state == APPLE_ANE_STATE_STUB_ACPI ||
+                       d->hw.state == APPLE_ANE_STATE_HW_GATED) {
+                ast = APPLE_ANE_ERR_HW_GATED;
+            } else {
+                uint32_t prot = ((req->usage_flags & (APPLE_ANE_SURF_OUTPUT_TENSOR |
+                                                      APPLE_ANE_SURF_INTERMEDIATE)) != 0u)
+                                    ? AANE_DART_PROT_RW
+                                    : AANE_DART_PROT_READ;
+                uint64_t iova = 0ULL;
+                uint64_t pa = d->next_pa;
+                d->next_pa += aligned;
+                ast = apple_ane_dart_map(&d->hw.dart, 0u, pa, aligned, prot, &iova);
+                if (ast == APPLE_ANE_OK) {
+                    uint8_t *mem = (uint8_t *)calloc(1u, (size_t)aligned);
+                    if (mem == NULL) {
+                        (void)apple_ane_dart_unmap(&d->hw.dart, iova);
+                        ast = APPLE_ANE_ERR_NO_MEMORY;
+                    } else {
+                        for (uint32_t i = 0u; i < APPLE_ANE_MAX_SURFACES; ++i) {
+                            if (!d->surfaces[i].in_use) {
+                                d->surfaces[i].in_use      = true;
+                                d->surfaces[i].handle      = d->next_handle++;
+                                d->surfaces[i].usage_flags = req->usage_flags;
+                                d->surfaces[i].dtype       = req->dtype;
+                                d->surfaces[i].dart_sid    = 0u;
+                                d->surfaces[i].actual_size = aligned;
+                                d->surfaces[i].iova        = iova;
+                                d->surfaces[i].cpu_va      = mem;
+                                d->active_surfaces++;
+                                req->surface_handle = d->surfaces[i].handle;
+                                req->dart_sid       = 0u;
+                                req->actual_size    = aligned;
+                                req->device_iova    = iova;
+                                break;
+                            }
+                        }
+                    }
+                }
+            }
+            ret = sizeof(*req);
+        }
+        req->hdr.status = (int32_t)ast;
+        break;
+    }
+    case IOCTL_APPLE_ANE_FREE_SURFACE: {
+        apple_ane_free_surface_t *req = (apple_ane_free_surface_t *)out_buf;
+        if (out_size < sizeof(*req)) return APPLE_ANE_ERR_BUFFER_TOO_SMALL;
+        ast = apple_ane_validate_ioctl_hdr(&req->hdr, in_size, sizeof(*req));
+        if (ast == APPLE_ANE_OK) {
+            mock_kmdf_surface_t *s = mock_kmdf_find_surface(d, req->surface_handle);
+            if (s == NULL) {
+                ast = APPLE_ANE_ERR_INVALID_HANDLE;
+            } else {
+                (void)apple_ane_dart_unmap(&d->hw.dart, s->iova);
+                free(s->cpu_va);
+                memset(s, 0, sizeof(*s));
+                if (d->active_surfaces > 0u) d->active_surfaces--;
+            }
+            ret = sizeof(*req);
+        }
+        req->hdr.status = (int32_t)ast;
+        break;
+    }
+    case IOCTL_APPLE_ANE_WRITE_SURFACE: {
+        apple_ane_surface_xfer_t *req = (apple_ane_surface_xfer_t *)out_buf;
+        if (out_size < sizeof(*req)) return APPLE_ANE_ERR_BUFFER_TOO_SMALL;
+        ast = apple_ane_validate_ioctl_hdr(&req->hdr, in_size, sizeof(*req));
+        if (ast == APPLE_ANE_OK) {
+            req->bytes_copied = 0ULL;
+            if (d->hw.state == APPLE_ANE_STATE_STUB_ACPI ||
+                d->hw.state == APPLE_ANE_STATE_HW_GATED) {
+                ast = APPLE_ANE_ERR_HW_GATED;
+            } else {
+                mock_kmdf_surface_t *s = mock_kmdf_find_surface(d, req->surface_handle);
+                if (s == NULL) {
+                    ast = APPLE_ANE_ERR_INVALID_HANDLE;
+                } else {
+                    ast = apple_ane_validate_surface_xfer(req, s->actual_size,
+                                                          in_size, out_size, true);
+                    if (ast == APPLE_ANE_OK) {
+                        memcpy(s->cpu_va + req->offset,
+                               (const uint8_t *)in_buf + sizeof(*req),
+                               (size_t)req->length);
+                        req->bytes_copied = req->length;
+                        d->ioctl_write_count++;
+                    }
+                }
+            }
+            ret = sizeof(*req);
+        }
+        req->hdr.status = (int32_t)ast;
+        break;
+    }
+    case IOCTL_APPLE_ANE_READ_SURFACE: {
+        apple_ane_surface_xfer_t *req = (apple_ane_surface_xfer_t *)out_buf;
+        if (out_size < sizeof(*req)) return APPLE_ANE_ERR_BUFFER_TOO_SMALL;
+        ast = apple_ane_validate_ioctl_hdr(&req->hdr, in_size, sizeof(*req));
+        if (ast == APPLE_ANE_OK) {
+            req->bytes_copied = 0ULL;
+            ret = sizeof(*req);
+            if (d->hw.state == APPLE_ANE_STATE_STUB_ACPI ||
+                d->hw.state == APPLE_ANE_STATE_HW_GATED) {
+                ast = APPLE_ANE_ERR_HW_GATED;
+            } else {
+                mock_kmdf_surface_t *s = mock_kmdf_find_surface(d, req->surface_handle);
+                if (s == NULL) {
+                    ast = APPLE_ANE_ERR_INVALID_HANDLE;
+                } else {
+                    ast = apple_ane_validate_surface_xfer(req, s->actual_size,
+                                                          in_size, out_size, false);
+                    if (ast == APPLE_ANE_OK) {
+                        memcpy((uint8_t *)out_buf + sizeof(*req),
+                               s->cpu_va + req->offset,
+                               (size_t)req->length);
+                        req->bytes_copied = req->length;
+                        ret = sizeof(*req) + (size_t)req->length;
+                        d->ioctl_read_count++;
+                    }
+                }
+            }
+        }
+        req->hdr.status = (int32_t)ast;
+        break;
+    }
+    case IOCTL_APPLE_ANE_SUBMIT_TASK: {
+        apple_ane_submit_task_t *req = (apple_ane_submit_task_t *)out_buf;
+        if (out_size < sizeof(*req)) return APPLE_ANE_ERR_BUFFER_TOO_SMALL;
+        ast = apple_ane_validate_ioctl_hdr(&req->hdr, in_size, sizeof(*req));
+        if (ast == APPLE_ANE_OK) {
+            if (d->hw.state == APPLE_ANE_STATE_STUB_ACPI ||
+                d->hw.state == APPLE_ANE_STATE_HW_GATED) {
+                ast = APPLE_ANE_ERR_HW_GATED;
+            } else {
+                mock_kmdf_surface_t *prog = mock_kmdf_find_surface(d, req->program_handle);
+                mock_kmdf_surface_t *wts  = (req->weights_handle != 0u)
+                                                ? mock_kmdf_find_surface(d, req->weights_handle)
+                                                : NULL;
+                if (prog == NULL || (req->weights_handle != 0u && wts == NULL)) {
+                    ast = APPLE_ANE_ERR_INVALID_HANDLE;
+                } else {
+                    apple_ane_task_params_t tp;
+                    memset(&tp, 0, sizeof(tp));
+                    tp.queue_id      = req->queue_id;
+                    tp.task_flags    = req->task_flags;
+                    tp.program_iova  = prog->iova + req->program_offset;
+                    tp.program_size  = req->program_size;
+                    tp.weights_iova  = (wts != NULL) ? wts->iova : 0ULL;
+                    tp.td_count      = req->td_count;
+                    tp.binding_count = req->binding_count;
+                    for (uint32_t i = 0u; i < req->binding_count; ++i) {
+                        mock_kmdf_surface_t *bs =
+                            mock_kmdf_find_surface(d, req->bindings[i].surface_handle);
+                        if (bs == NULL) {
+                            ast = APPLE_ANE_ERR_INVALID_HANDLE;
+                            break;
+                        }
+                        tp.binding_iovas[i] = bs->iova + req->bindings[i].byte_offset;
+                    }
+                    if (ast == APPLE_ANE_OK) {
+                        uint64_t fence = 0ULL;
+                        d->now_ms += 5ULL;
+                        ast = apple_ane_hw_submit_task(&d->hw, &tp, d->now_ms, &fence);
+                        if (ast == APPLE_ANE_OK) {
+                            req->out_fence_value = fence;
+                            d->ioctl_submit_count++;
+                            /* Execute mock ANE ops & raise hardware completion IRQ */
+                            mock_ane_execute_program(d, prog, wts, req);
+                            d->mmio_hw.tm_completed_tag = d->mmio_hw.tq[req->queue_id].task_tag;
+                            d->mmio_hw.tm_irq_status    = ANE_TM_IRQ_TASK_DONE;
+                            uint32_t done_cnt = 0u;
+                            CHECK(apple_ane_hw_handle_irq(&d->hw, d->now_ms + 1ULL, &done_cnt) == APPLE_ANE_OK);
+                            CHECK(done_cnt == 1u);
+                        }
+                    }
+                }
+            }
+            ret = sizeof(*req);
+        }
+        req->hdr.status = (int32_t)ast;
+        break;
+    }
+    case IOCTL_APPLE_ANE_WAIT_FENCE: {
+        apple_ane_wait_fence_t *req = (apple_ane_wait_fence_t *)out_buf;
+        if (out_size < sizeof(*req)) return APPLE_ANE_ERR_BUFFER_TOO_SMALL;
+        ast = apple_ane_validate_ioctl_hdr(&req->hdr, in_size, sizeof(*req));
+        if (ast == APPLE_ANE_OK) {
+            bool sig = apple_ane_hw_is_fence_signaled(&d->hw, req->fence_value);
+            req->completed_fence = d->hw.completed_fence;
+            req->hw_state        = (uint32_t)d->hw.state;
+            req->signaled        = sig ? 1u : 0u;
+            ast = sig ? APPLE_ANE_OK : APPLE_ANE_ERR_TIMEOUT;
+            ret = sizeof(*req);
+        }
+        req->hdr.status = (int32_t)ast;
+        break;
+    }
+    default:
+        return APPLE_ANE_ERR_UNSUPPORTED;
+    }
+
+    if (bytes_returned_out != NULL) {
+        *bytes_returned_out = ret;
+    }
+    return ast;
+}
+
+static ane_ep_transport_ops_t mock_kmdf_transport(mock_kmdf_dev_t *d)
+{
+    ane_ep_transport_ops_t ops;
+    memset(&ops, 0, sizeof(ops));
+    ops.ctx   = d;
+    ops.open  = mock_kmdf_open;
+    ops.close = mock_kmdf_close;
+    ops.ioctl = mock_kmdf_ioctl;
+    return ops;
+}
+
+static void test_umd_ep_end_to_end_h14_h16_and_ort_fallback(void)
+{
+    /* Scenario A: M2 H14 Active — FP16 (Conv1x1 -> Add -> ReLU) + INT8 MatMul */
+    {
+        mock_kmdf_dev_t dev;
+        mock_kmdf_init(&dev, APPLE_ANE_SOC_T8112, false, false);
+        ane_ep_transport_ops_t xport = mock_kmdf_transport(&dev);
+
+        ane_ep_session_t *sess = NULL;
+        CHECK(ane_ep_open_with_transport("\\\\.\\AppleAne", &xport, &sess) == APPLE_ANE_OK);
+        CHECK(sess != NULL);
+
+        apple_ane_get_caps_t caps;
+        CHECK(ane_ep_query_caps(sess, &caps) == APPLE_ANE_OK);
+        CHECK(caps.soc_id == APPLE_ANE_SOC_T8112 && caps.ane_gen == APPLE_ANE_GEN_H14);
+        CHECK((caps.cap_flags & APPLE_ANE_CAP_RTKIT_READY) != 0ULL);
+
+        ane_ep_mcdm_adapter_info_t mcdm;
+        CHECK(ane_ep_get_mcdm_adapter_info(sess, &mcdm) == APPLE_ANE_OK);
+        CHECK(mcdm.compute_only && mcdm.hw_ready && mcdm.rtkit_ready);
+        CHECK(!mcdm.stub_mode && !mcdm.el2_gated);
+        CHECK(strcmp(mcdm.ep_dll_name, "AppleAneEp.dll") == 0);
+
+        /* Allocate FP16 tensors with non-64B-aligned W=3 -> 64B row padded! */
+        /* Input X: [1, 2, 2, 3], Weights W: [1, 1, 2, 2], Bias B: [1, 2, 2, 3], Interm, Out */
+        ane_ep_surface_t s_in, s_wts, s_bias, s_mid1, s_mid2, s_out;
+        ane_ep_surface_desc_t sd;
+
+        memset(&sd, 0, sizeof(sd));
+        sd.usage_flags = APPLE_ANE_SURF_INPUT_TENSOR;
+        sd.dtype = APPLE_ANE_DTYPE_FP16;
+        sd.dim_n = 1u; sd.dim_c = 2u; sd.dim_h = 2u; sd.dim_w = 3u;
+        CHECK(ane_ep_alloc_surface(sess, &sd, &s_in) == APPLE_ANE_OK);
+        CHECK(s_in.has_layout && s_in.layout.row_stride_bytes == 64u);
+        CHECK(ane_ep_alloc_surface(sess, &sd, &s_bias) == APPLE_ANE_OK);
+
+        sd.usage_flags = APPLE_ANE_SURF_WEIGHTS;
+        sd.dim_n = 1u; sd.dim_c = 1u; sd.dim_h = 2u; sd.dim_w = 2u;
+        CHECK(ane_ep_alloc_surface(sess, &sd, &s_wts) == APPLE_ANE_OK);
+
+        sd.usage_flags = APPLE_ANE_SURF_INTERMEDIATE;
+        sd.dim_n = 1u; sd.dim_c = 2u; sd.dim_h = 2u; sd.dim_w = 3u;
+        CHECK(ane_ep_alloc_surface(sess, &sd, &s_mid1) == APPLE_ANE_OK);
+        CHECK(ane_ep_alloc_surface(sess, &sd, &s_mid2) == APPLE_ANE_OK);
+
+        sd.usage_flags = APPLE_ANE_SURF_OUTPUT_TENSOR;
+        CHECK(ane_ep_alloc_surface(sess, &sd, &s_out) == APPLE_ANE_OK);
+
+        /* Upload X (12 FP16 elems), W (2x2), and Bias B (12 FP16 elems) */
+        const float x_f[12] = {
+            1.0f, -2.0f, 3.0f,  4.0f, -1.0f, 2.0f, /* c=0 */
+            2.0f,  1.0f, -1.0f, 0.5f,  2.0f, -3.0f /* c=1 */
+        };
+        const float w_f[4] = {
+            2.0f, -1.0f, /* co=0: 2*c0 - 1*c1 */
+            1.0f,  3.0f  /* co=1: 1*c0 + 3*c1 */
+        };
+        const float b_f[12] = {
+            -1.0f,  0.5f, -5.0f,  0.0f,  1.0f,  0.0f,
+             0.0f, -2.0f,  0.5f, -1.0f, -3.0f,  5.0f
+        };
+        uint16_t x_h[12], w_h[4], b_h[12], out_h[12];
+        for (uint32_t i = 0u; i < 12u; ++i) {
+            x_h[i] = ane_ep_fp32_to_fp16(x_f[i]);
+            b_h[i] = ane_ep_fp32_to_fp16(b_f[i]);
+        }
+        for (uint32_t i = 0u; i < 4u; ++i) {
+            w_h[i] = ane_ep_fp32_to_fp16(w_f[i]);
+        }
+
+        CHECK(ane_ep_write_tensor(sess, s_in.handle, 0ULL, x_h, sizeof(x_h), &s_in.layout) == APPLE_ANE_OK);
+        CHECK(ane_ep_write_tensor(sess, s_wts.handle, 0ULL, w_h, sizeof(w_h), &s_wts.layout) == APPLE_ANE_OK);
+        CHECK(ane_ep_write_tensor(sess, s_bias.handle, 0ULL, b_h, sizeof(b_h), &s_bias.layout) == APPLE_ANE_OK);
+
+        /* Build 3-node graph: Conv1x1(X, W) -> mid1; Add(mid1, B) -> mid2; ReLU(mid2) -> out */
+        ane_ep_graph_node_t nodes[3];
+        memset(nodes, 0, sizeof(nodes));
+        nodes[0].op              = ANE_EP_OP_CONV1X1;
+        nodes[0].dtype           = APPLE_ANE_DTYPE_FP16;
+        nodes[0].input_surface   = s_in.handle;
+        nodes[0].weights_surface = s_wts.handle;
+        nodes[0].output_surface  = s_mid1.handle;
+        nodes[0].n = 1u; nodes[0].c_in = 2u; nodes[0].c_out = 2u; nodes[0].h = 2u; nodes[0].w = 3u;
+
+        nodes[1].op             = ANE_EP_OP_ELEMWISE_ADD;
+        nodes[1].dtype          = APPLE_ANE_DTYPE_FP16;
+        nodes[1].input_surface  = s_mid1.handle;
+        nodes[1].input2_surface = s_bias.handle;
+        nodes[1].output_surface = s_mid2.handle;
+        nodes[1].n = 1u; nodes[1].c_in = 2u; nodes[1].c_out = 2u; nodes[1].h = 2u; nodes[1].w = 3u;
+
+        nodes[2].op             = ANE_EP_OP_ELEMWISE_RELU;
+        nodes[2].dtype          = APPLE_ANE_DTYPE_FP16;
+        nodes[2].input_surface  = s_mid2.handle;
+        nodes[2].output_surface = s_out.handle;
+        nodes[2].n = 1u; nodes[2].c_in = 2u; nodes[2].c_out = 2u; nodes[2].h = 2u; nodes[2].w = 3u;
+
+        ane_ep_graph_desc_t graph = { nodes, 3u, 0u };
+        uint64_t fence1 = 0ULL;
+        CHECK(ane_ep_submit_graph(sess, &graph, 0u, APPLE_ANE_TASK_FLAG_REALTIME | APPLE_ANE_TASK_FLAG_FENCE_IRQ, &fence1) == APPLE_ANE_OK);
+        CHECK(fence1 == 1ULL);
+
+        bool signaled = false;
+        CHECK(ane_ep_wait_fence(sess, fence1, 1000u, &signaled) == APPLE_ANE_OK);
+        CHECK(signaled == true);
+
+        memset(out_h, 0, sizeof(out_h));
+        CHECK(ane_ep_read_tensor(sess, s_out.handle, 0ULL, out_h, sizeof(out_h), &s_out.layout) == APPLE_ANE_OK);
+
+        /* Verify exact ReLU(Conv1x1(X, W) + B) for every element */
+        for (uint32_t co = 0u; co < 2u; ++co) {
+            for (uint32_t hw = 0u; hw < 6u; ++hw) {
+                float expected = w_f[co * 2u + 0u] * x_f[0u * 6u + hw] +
+                                 w_f[co * 2u + 1u] * x_f[1u * 6u + hw] +
+                                 b_f[co * 6u + hw];
+                if (expected < 0.0f) expected = 0.0f;
+                float got = ane_ep_fp16_to_fp32(out_h[co * 6u + hw]);
+                CHECK(got == expected);
+            }
+        }
+
+        /* Verify INT8 MatMul end-to-end */
+        ane_ep_surface_t si_in, si_wt, si_out;
+        memset(&sd, 0, sizeof(sd));
+        sd.usage_flags = APPLE_ANE_SURF_INPUT_TENSOR;
+        sd.dtype = APPLE_ANE_DTYPE_INT8;
+        sd.dim_n = 1u; sd.dim_c = 2u; sd.dim_h = 2u; sd.dim_w = 2u;
+        CHECK(ane_ep_alloc_surface(sess, &sd, &si_in) == APPLE_ANE_OK);
+        sd.usage_flags = APPLE_ANE_SURF_WEIGHTS;
+        sd.dim_n = 1u; sd.dim_c = 1u; sd.dim_h = 2u; sd.dim_w = 2u;
+        CHECK(ane_ep_alloc_surface(sess, &sd, &si_wt) == APPLE_ANE_OK);
+        sd.usage_flags = APPLE_ANE_SURF_OUTPUT_TENSOR;
+        sd.dim_n = 1u; sd.dim_c = 2u; sd.dim_h = 2u; sd.dim_w = 2u;
+        CHECK(ane_ep_alloc_surface(sess, &sd, &si_out) == APPLE_ANE_OK);
+
+        const int8_t ix[8] = { 3, -2, 4, 1,   1, 5, -2, 2 }; /* c0=[3,-2,4,1], c1=[1,5,-2,2] */
+        const int8_t iw[4] = { 2, 1,   -1, 3 };
+        int8_t iy[8];
+        CHECK(ane_ep_write_tensor(sess, si_in.handle, 0ULL, ix, sizeof(ix), &si_in.layout) == APPLE_ANE_OK);
+        CHECK(ane_ep_write_tensor(sess, si_wt.handle, 0ULL, iw, sizeof(iw), &si_wt.layout) == APPLE_ANE_OK);
+
+        ane_ep_graph_node_t mm_node;
+        memset(&mm_node, 0, sizeof(mm_node));
+        mm_node.op              = ANE_EP_OP_MATMUL;
+        mm_node.dtype           = APPLE_ANE_DTYPE_INT8;
+        mm_node.input_surface   = si_in.handle;
+        mm_node.weights_surface = si_wt.handle;
+        mm_node.output_surface  = si_out.handle;
+        mm_node.n = 1u; mm_node.c_in = 2u; mm_node.c_out = 2u; mm_node.h = 2u; mm_node.w = 2u;
+        mm_node.quant_scale_q16 = 65536; /* 1.0 */
+
+        ane_ep_graph_desc_t mm_graph = { &mm_node, 1u, 0u };
+        uint64_t fence2 = 0ULL;
+        CHECK(ane_ep_submit_graph(sess, &mm_graph, 1u, APPLE_ANE_TASK_FLAG_FENCE_IRQ, &fence2) == APPLE_ANE_OK);
+        CHECK(fence2 == 2ULL);
+        CHECK(ane_ep_wait_fence(sess, fence2, 1000u, &signaled) == APPLE_ANE_OK && signaled);
+        CHECK(ane_ep_read_tensor(sess, si_out.handle, 0ULL, iy, sizeof(iy), &si_out.layout) == APPLE_ANE_OK);
+        /* co=0: 2*c0 + 1*c1 = [7, 1, 6, 4]; co=1: -1*c0 + 3*c1 = [0, 17, -10, 5] */
+        const int8_t expected_iy[8] = { 7, 1, 6, 4,   0, 17, -10, 5 };
+        CHECK(memcmp(iy, expected_iy, sizeof(expected_iy)) == 0);
+
+        /* BF16 rejected cleanly on M2 H14 */
+        mm_node.dtype = APPLE_ANE_DTYPE_BF16;
+        uint64_t bad_fence = 0ULL;
+        CHECK(ane_ep_submit_graph(sess, &mm_graph, 0u, 0u, &bad_fence) == APPLE_ANE_ERR_UNSUPPORTED);
+
+        apple_ane_stats_t stats;
+        CHECK(ane_ep_query_stats(sess, &stats) == APPLE_ANE_OK);
+        CHECK(stats.tasks_submitted == 2ULL && stats.tasks_completed == 2ULL);
+        CHECK(dev.ioctl_write_count >= 7u && dev.ioctl_read_count == 2u && dev.ioctl_submit_count == 2u);
+
+        CHECK(ane_ep_free_surface(sess, s_in.handle) == APPLE_ANE_OK);
+        CHECK(ane_ep_free_surface(sess, s_wts.handle) == APPLE_ANE_OK);
+        CHECK(ane_ep_free_surface(sess, s_bias.handle) == APPLE_ANE_OK);
+        CHECK(ane_ep_free_surface(sess, s_mid1.handle) == APPLE_ANE_OK);
+        CHECK(ane_ep_free_surface(sess, s_mid2.handle) == APPLE_ANE_OK);
+        CHECK(ane_ep_free_surface(sess, s_out.handle) == APPLE_ANE_OK);
+        CHECK(ane_ep_free_surface(sess, si_in.handle) == APPLE_ANE_OK);
+        CHECK(ane_ep_free_surface(sess, si_wt.handle) == APPLE_ANE_OK);
+        CHECK(ane_ep_free_surface(sess, si_out.handle) == APPLE_ANE_OK);
+        ane_ep_close(sess);
+        CHECK(dev.active_surfaces == 0u);
+
+        /* ORT EP C ABI on active M2 H14 */
+        int dummy_ort_opts = 0;
+        OrtSessionOptions *ort_opts = (OrtSessionOptions *)&dummy_ort_opts;
+        ane_ep_ort_options_t ep_opts;
+        memset(&ep_opts, 0, sizeof(ep_opts));
+        ep_opts.struct_size        = (uint32_t)sizeof(ep_opts);
+        ep_opts.preferred_queue_id = 2u;
+        ep_opts.ane_flags          = ANE_EP_ORT_FLAG_USE_FP16 | ANE_EP_ORT_FLAG_USE_INT8;
+        ep_opts.transport          = &xport;
+
+        OrtStatus *ost = OrtSessionOptionsAppendExecutionProvider_AppleAne_V2(ort_opts, &ep_opts);
+        CHECK(ost == NULL);
+        ane_ep_ort_binding_info_t binfo;
+        CHECK(ane_ep_ort_get_binding(ort_opts, &binfo));
+        CHECK(binfo.attached && binfo.hw_ready && !binfo.cpu_fallback_active);
+        CHECK(binfo.preferred_queue_id == 2u && binfo.caps.ane_gen == APPLE_ANE_GEN_H14);
+        ane_ep_ort_detach(ort_opts);
+        CHECK(!ane_ep_ort_get_binding(ort_opts, &binfo));
+
+        /* BF16 flag rejected on M2 H14 */
+        ep_opts.ane_flags |= ANE_EP_ORT_FLAG_USE_BF16;
+        ost = OrtSessionOptionsAppendExecutionProvider_AppleAne_V2(ort_opts, &ep_opts);
+        CHECK(ost != NULL);
+        CHECK(ane_ep_ort_status_code(ost) == APPLE_ANE_ERR_UNSUPPORTED);
+        ane_ep_ort_release_status(ost);
+
+        mock_kmdf_destroy(&dev);
+    }
+
+    /* Scenario B: M4 Max (T6041) H16 Active — BF16 lowering emits 64-byte apple_ane_h16_td_ext_t */
+    {
+        mock_kmdf_dev_t dev;
+        mock_kmdf_init(&dev, APPLE_ANE_SOC_T6041, false, false);
+        ane_ep_transport_ops_t xport = mock_kmdf_transport(&dev);
+
+        ane_ep_session_t *sess = NULL;
+        CHECK(ane_ep_open_with_transport("\\\\.\\AppleAne", &xport, &sess) == APPLE_ANE_OK);
+
+        ane_ep_surface_t s_in, s_out;
+        ane_ep_surface_desc_t sd;
+        memset(&sd, 0, sizeof(sd));
+        sd.usage_flags = APPLE_ANE_SURF_INPUT_TENSOR;
+        sd.dtype = APPLE_ANE_DTYPE_BF16;
+        sd.dim_n = 1u; sd.dim_c = 4u; sd.dim_h = 2u; sd.dim_w = 5u;
+        CHECK(ane_ep_alloc_surface(sess, &sd, &s_in) == APPLE_ANE_OK);
+        sd.usage_flags = APPLE_ANE_SURF_OUTPUT_TENSOR;
+        CHECK(ane_ep_alloc_surface(sess, &sd, &s_out) == APPLE_ANE_OK);
+
+        ane_ep_graph_node_t node;
+        memset(&node, 0, sizeof(node));
+        node.op             = ANE_EP_OP_ELEMWISE_GELU;
+        node.dtype          = APPLE_ANE_DTYPE_BF16;
+        node.input_surface  = s_in.handle;
+        node.output_surface = s_out.handle;
+        node.n = 1u; node.c_in = 4u; node.c_out = 4u; node.h = 2u; node.w = 5u;
+        ane_ep_graph_desc_t graph = { &node, 1u, 0u };
+
+        uint64_t fence = 0ULL;
+        CHECK(ane_ep_submit_graph(sess, &graph, 4u, APPLE_ANE_TASK_FLAG_REALTIME, &fence) == APPLE_ANE_OK);
+        CHECK(fence == 1ULL);
+
+        /* Inspect uploaded H16 program blob directly */
+        ane_ep_program_header_t phdr;
+        apple_ane_h16_td_ext_t td_ext;
+        CHECK(dev.last_prog_size >= sizeof(phdr) + sizeof(ane_ep_lowered_op_record_t) + sizeof(td_ext));
+        memcpy(&phdr, dev.last_prog_snapshot, sizeof(phdr));
+        CHECK(phdr.magic == ANE_EP_LOWERED_PROG_MAGIC && phdr.ane_gen == APPLE_ANE_GEN_H16);
+        CHECK(phdr.td_stride == 64u && phdr.row_align_bytes == 64u);
+        memcpy(&td_ext, dev.last_prog_snapshot + phdr.td_offset, sizeof(td_ext));
+        CHECK((td_ext.base.queue_and_flags >> 24u) == APPLE_ANE_TD_MAGIC);
+        CHECK(((td_ext.base.queue_and_flags >> 3u) & 0x1Fu) == 1u);
+        CHECK((td_ext.base.queue_and_flags & 0x7u) == 4u);
+        CHECK((td_ext.ext_magic_gen & 0xFFu) == APPLE_ANE_H16_TD_EXT_MAGIC);
+        CHECK(((td_ext.ext_magic_gen >> 16u) & 0xFFFFu) == APPLE_ANE_DTYPE_BF16);
+        CHECK(td_ext.mpm_sid_mask == ((1u << 0u) | (1u << 11u)));
+        CHECK(td_ext.bf16_tile_cfg == 1u);
+        CHECK(td_ext.aux_channel_mask == 0x0Fu);
+
+        /* ORT EP C ABI accepts BF16 on M4 H16 */
+        int dummy_ort = 0;
+        OrtSessionOptions *ort_opts = (OrtSessionOptions *)&dummy_ort;
+        ane_ep_ort_options_t ep_opts;
+        memset(&ep_opts, 0, sizeof(ep_opts));
+        ep_opts.struct_size = (uint32_t)sizeof(ep_opts);
+        ep_opts.ane_flags   = ANE_EP_ORT_FLAG_USE_FP16 | ANE_EP_ORT_FLAG_USE_BF16;
+        ep_opts.transport   = &xport;
+        OrtStatus *ost = OrtSessionOptionsAppendExecutionProvider_AppleAne_V2(ort_opts, &ep_opts);
+        CHECK(ost == NULL);
+        ane_ep_ort_detach(ort_opts);
+
+        CHECK(ane_ep_free_surface(sess, s_in.handle) == APPLE_ANE_OK);
+        CHECK(ane_ep_free_surface(sess, s_out.handle) == APPLE_ANE_OK);
+        ane_ep_close(sess);
+        mock_kmdf_destroy(&dev);
+    }
+
+    /* Scenario C: STUB_ACPI & HW_GATED fail-closed & graceful CPU fallback */
+    for (int mode = 0; mode < 2; ++mode) {
+        bool is_stub = (mode == 0);
+        mock_kmdf_dev_t dev;
+        mock_kmdf_init(&dev, APPLE_ANE_SOC_T8112, is_stub, !is_stub);
+        ane_ep_transport_ops_t xport = mock_kmdf_transport(&dev);
+
+        ane_ep_session_t *sess = NULL;
+        CHECK(ane_ep_open_with_transport("\\\\.\\AppleAne", &xport, &sess) == APPLE_ANE_OK);
+
+        ane_ep_mcdm_adapter_info_t mcdm;
+        CHECK(ane_ep_get_mcdm_adapter_info(sess, &mcdm) == APPLE_ANE_OK);
+        CHECK(!mcdm.hw_ready);
+        CHECK(is_stub ? mcdm.stub_mode : mcdm.el2_gated);
+
+        ane_ep_surface_t s;
+        ane_ep_surface_desc_t sd;
+        memset(&sd, 0, sizeof(sd));
+        sd.usage_flags = APPLE_ANE_SURF_INPUT_TENSOR;
+        sd.dtype = APPLE_ANE_DTYPE_FP16;
+        sd.size_bytes = 4096ULL;
+        CHECK(ane_ep_alloc_surface(sess, &sd, &s) == APPLE_ANE_ERR_HW_GATED);
+
+        ane_ep_graph_node_t dummy_node;
+        memset(&dummy_node, 0, sizeof(dummy_node));
+        ane_ep_graph_desc_t dummy_graph = { &dummy_node, 1u, 0u };
+        uint64_t fence = 0ULL;
+        CHECK(ane_ep_submit_graph(sess, &dummy_graph, 0u, 0u, &fence) == APPLE_ANE_ERR_HW_GATED);
+        CHECK(dev.mmio_hw.total_reads == 0u && dev.mmio_hw.total_writes == 0u);
+        ane_ep_close(sess);
+
+        /* ORT EP without fallback flag -> fails closed with APPLE_ANE_ERR_HW_GATED */
+        int dummy_ort = 0;
+        OrtSessionOptions *ort_opts = (OrtSessionOptions *)&dummy_ort;
+        ane_ep_ort_options_t ep_opts;
+        memset(&ep_opts, 0, sizeof(ep_opts));
+        ep_opts.struct_size = (uint32_t)sizeof(ep_opts);
+        ep_opts.ane_flags   = ANE_EP_ORT_FLAG_USE_FP16;
+        ep_opts.transport   = &xport;
+        OrtStatus *ost = OrtSessionOptionsAppendExecutionProvider_AppleAne_V2(ort_opts, &ep_opts);
+        CHECK(ost != NULL);
+        CHECK(ane_ep_ort_status_code(ost) == APPLE_ANE_ERR_HW_GATED);
+        CHECK(strstr(ane_ep_ort_status_message(ost), is_stub ? "STUB_ACPI" : "HW_GATED") != NULL);
+        ane_ep_ort_release_status(ost);
+
+        /* ORT EP with ALLOW_CPU_FALLBACK -> attaches cleanly with cpu_fallback_active=true */
+        ep_opts.ane_flags = ANE_EP_ORT_FLAG_USE_FP16 | ANE_EP_ORT_FLAG_ALLOW_CPU_FALLBACK;
+        ost = OrtSessionOptionsAppendExecutionProvider_AppleAne_V2(ort_opts, &ep_opts);
+        CHECK(ost == NULL);
+        ane_ep_ort_binding_info_t binfo;
+        CHECK(ane_ep_ort_get_binding(ort_opts, &binfo));
+        CHECK(binfo.attached && !binfo.hw_ready && binfo.cpu_fallback_active);
+        ane_ep_ort_detach(ort_opts);
+
+        mock_kmdf_destroy(&dev);
+    }
+
+    /* NULL OrtSessionOptions & host default transport (non-Windows) negative checks */
+    {
+        OrtStatus *ost = OrtSessionOptionsAppendExecutionProvider_AppleAne(NULL, 0u);
+        CHECK(ost != NULL && ane_ep_ort_status_code(ost) == APPLE_ANE_ERR_INVALID_ARG);
+        ane_ep_ort_release_status(ost);
+
+        int dummy_ort = 0;
+        ost = OrtSessionOptionsAppendExecutionProvider_AppleAne((OrtSessionOptions *)&dummy_ort, 0u);
+        CHECK(ost != NULL && ane_ep_ort_status_code(ost) == APPLE_ANE_ERR_NO_HW);
+        ane_ep_ort_release_status(ost);
+    }
+}
+
 int main(void)
 {
     printf("=== AppleAne (Apple Neural Engine NPU) Host ASan/UBSan Test Suite ===\n");
@@ -1182,6 +2516,11 @@ int main(void)
     RUN_TEST(test_ioctl_caps_and_stats_snapshot);
     RUN_TEST(test_dart_locked_ring_backpressure_and_sentinels);
     RUN_TEST(test_h16_t6040_t6041_tq_and_42bit_pa);
+    RUN_TEST(test_write_read_surface_bounds_and_negative_cases);
+    RUN_TEST(test_rtkit_boot_handshake_and_el2_hw_ready);
+    RUN_TEST(test_h16_extended_td_fields_and_validation);
+    RUN_TEST(test_umd_64b_padding_and_fp16_helpers);
+    RUN_TEST(test_umd_ep_end_to_end_h14_h16_and_ort_fallback);
     printf("=== ALL %u TESTS PASSED (%u assertions, 0 failures) ===\n",
            g_tests_passed, g_assertions);
     return 0;

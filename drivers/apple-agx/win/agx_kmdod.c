@@ -422,6 +422,50 @@ static const agx_hw_profile_t *AgxDetectProfileFromResources(
     return detected;
 }
 
+static BOOLEAN AgxIsChildConnected(
+    _In_opt_ const AGX_KMDOD_ADAPTER *Adapter,
+    _In_     ULONG                    ChildUid)
+{
+    if (Adapter == NULL || !Adapter->Started || ChildUid >= AGX_KMDOD_MAX_CHILDREN) {
+        return FALSE;
+    }
+    if (ChildUid == AGX_KMDOD_PANEL_CHILD_UID) {
+        return TRUE;
+    }
+    return (Adapter->Children[ChildUid].Connected &&
+            Adapter->WddmCtrl.initialized &&
+            Adapter->WddmCtrl.targets[ChildUid].connected)
+               ? TRUE
+               : FALSE;
+}
+
+static VOID AgxUnmapChildFramebuffer(
+    _Inout_ PAGX_KMDOD_ADAPTER Adapter,
+    _In_    ULONG              ChildUid)
+{
+    if (Adapter == NULL || ChildUid >= AGX_KMDOD_MAX_CHILDREN) {
+        return;
+    }
+    PAGX_KMDOD_CHILD_STATE child = &Adapter->Children[ChildUid];
+    if (child->FbVirtBase != NULL) {
+        const PVOID va = child->FbVirtBase;
+        const SIZE_T bytes = child->FbMappedBytes;
+        child->FbVirtBase     = NULL;
+        child->FbMappedBytes  = 0u;
+        child->Surface.base   = NULL;
+        if (ChildUid == AGX_KMDOD_PANEL_CHILD_UID && Adapter->PanelVirtBase == va) {
+            Adapter->PanelVirtBase     = NULL;
+            Adapter->PanelMappedBytes  = 0u;
+            Adapter->PanelSurface.base = NULL;
+        } else if (ChildUid == AGX_KMDOD_EXTDP0_CHILD_UID && Adapter->ExtDisplayVirtBase == va) {
+            Adapter->ExtDisplayVirtBase     = NULL;
+            Adapter->ExtDisplayMappedBytes  = 0u;
+            Adapter->ExtDisplaySurface.base = NULL;
+        }
+        MmUnmapIoSpace(va, bytes);
+    }
+}
+
 static VOID AgxUnmapPanelFramebuffer(_Inout_ PAGX_KMDOD_ADAPTER Adapter);
 
 static NTSTATUS AgxMapPanelFramebuffer(_Inout_ PAGX_KMDOD_ADAPTER Adapter)
@@ -462,11 +506,19 @@ static NTSTATUS AgxMapPanelFramebuffer(_Inout_ PAGX_KMDOD_ADAPTER Adapter)
     Adapter->PanelSurface.height       = info->Height;
     Adapter->PanelSurface.stride_bytes = info->Pitch;
     Adapter->PanelSurface.format       = Adapter->PanelFormat;
+
+    Adapter->Children[AGX_KMDOD_PANEL_CHILD_UID].FbPhysBase    = info->PhysicAddress;
+    Adapter->Children[AGX_KMDOD_PANEL_CHILD_UID].FbMappedBytes = fb_bytes;
+    Adapter->Children[AGX_KMDOD_PANEL_CHILD_UID].FbVirtBase    = mapped;
+    Adapter->Children[AGX_KMDOD_PANEL_CHILD_UID].Surface       = Adapter->PanelSurface;
     return STATUS_SUCCESS;
 }
 
 static VOID AgxUnmapPanelFramebuffer(_Inout_ PAGX_KMDOD_ADAPTER Adapter)
 {
+    for (ULONG cid = 0u; cid < AGX_KMDOD_MAX_CHILDREN; ++cid) {
+        AgxUnmapChildFramebuffer(Adapter, cid);
+    }
     if (Adapter->PanelVirtBase != NULL) {
         MmUnmapIoSpace(Adapter->PanelVirtBase, Adapter->PanelMappedBytes);
         Adapter->PanelVirtBase     = NULL;
@@ -613,30 +665,35 @@ static VOID AgxKmdodVsyncTimerDpc(
     if (agx_wddm_process_vsync_irq(&adapter->WddmCtrl, nowNs,
                                    adapter->FwQueueMgr.completed_wddm_fence,
                                    NULL)) {
-        AGX_VSYNC_SYNC_CTX syncCtx;
-        RtlZeroMemory(&syncCtx, sizeof(syncCtx));
-        syncCtx.Adapter = adapter;
-        /* KMDOD MUST report DXGK_INTERRUPT_DISPLAYONLY_VSYNC (not CRTC_VSYNC) */
-        syncCtx.Notify.InterruptType                  = DXGK_INTERRUPT_DISPLAYONLY_VSYNC;
-        syncCtx.Notify.DisplayOnlyVsync.VidPnTargetId = AGX_KMDOD_PANEL_CHILD_UID;
+        BOOLEAN anyNotified = FALSE;
+        for (ULONG cid = 0u; cid < AGX_KMDOD_MAX_CHILDREN; ++cid) {
+            if (!AgxIsChildConnected(adapter, cid) || !adapter->Children[cid].VidPnActive) {
+                continue;
+            }
+            AGX_VSYNC_SYNC_CTX syncCtx;
+            RtlZeroMemory(&syncCtx, sizeof(syncCtx));
+            syncCtx.Adapter = adapter;
+            /* KMDOD MUST report DXGK_INTERRUPT_DISPLAYONLY_VSYNC (not CRTC_VSYNC) */
+            syncCtx.Notify.InterruptType                  = DXGK_INTERRUPT_DISPLAYONLY_VSYNC;
+            syncCtx.Notify.DisplayOnlyVsync.VidPnTargetId = cid;
 
-        /* WDDM requires DxgkCbNotifyInterrupt at DIRQL via DxgkCbSynchronizeExecution
-         * whenever an interrupt object is connected (prevents BugCheck 0x119). */
-        BOOLEAN notified = FALSE;
-        if (adapter->DxgkInterface.DxgkCbSynchronizeExecution != NULL &&
-            adapter->DxgkInterface.DxgkCbNotifyInterrupt != NULL) {
-            BOOLEAN syncRet = FALSE;
-            NTSTATUS syncStatus = adapter->DxgkInterface.DxgkCbSynchronizeExecution(
-                adapter->DxgkInterface.DeviceHandle,
-                AgxKmdodSyncVsyncNotifyRoutine,
-                &syncCtx,
-                0u,
-                &syncRet);
-            if (NT_SUCCESS(syncStatus) && syncRet) {
-                notified = TRUE;
+            /* WDDM requires DxgkCbNotifyInterrupt at DIRQL via DxgkCbSynchronizeExecution
+             * whenever an interrupt object is connected (prevents BugCheck 0x119). */
+            if (adapter->DxgkInterface.DxgkCbSynchronizeExecution != NULL &&
+                adapter->DxgkInterface.DxgkCbNotifyInterrupt != NULL) {
+                BOOLEAN syncRet = FALSE;
+                NTSTATUS syncStatus = adapter->DxgkInterface.DxgkCbSynchronizeExecution(
+                    adapter->DxgkInterface.DeviceHandle,
+                    AgxKmdodSyncVsyncNotifyRoutine,
+                    &syncCtx,
+                    0u,
+                    &syncRet);
+                if (NT_SUCCESS(syncStatus) && syncRet) {
+                    anyNotified = TRUE;
+                }
             }
         }
-        if (notified && adapter->DxgkInterface.DxgkCbNotifyDpc != NULL) {
+        if (anyNotified && adapter->DxgkInterface.DxgkCbNotifyDpc != NULL) {
             adapter->DxgkInterface.DxgkCbNotifyDpc(
                 adapter->DxgkInterface.DeviceHandle);
         }
@@ -762,6 +819,20 @@ NTSTATUS APIENTRY AgxKmdodAddDevice(
     adapter->CurrentBrightnessMillinits =
         agx_wddm_brightness_pct_to_millinits(AGX_BRIGHTNESS_DEFAULT_AC);
     adapter->PowerState                 = PowerDeviceD0;
+    for (ULONG s = 0u; s < AGX_KMDOD_MAX_VIEWS; ++s) {
+        adapter->SourceToTarget[s] = D3DDDI_ID_UNINITIALIZED;
+    }
+    adapter->SourceToTarget[AGX_TARGET_INTERNAL_EDP] = AGX_KMDOD_PANEL_CHILD_UID;
+    for (ULONG c = 0u; c < AGX_KMDOD_MAX_CHILDREN; ++c) {
+        adapter->Children[c].ChildUid      = c;
+        adapter->Children[c].BoundSourceId = D3DDDI_ID_UNINITIALIZED;
+        adapter->Children[c].InterfaceTech = (c == AGX_KMDOD_PANEL_CHILD_UID)
+                                                 ? D3DKMDT_VOT_INTERNAL
+                                                 : D3DKMDT_VOT_DISPLAYPORT_EXTERNAL;
+        adapter->Children[c].HpdAwareness  = (c == AGX_KMDOD_PANEL_CHILD_UID)
+                                                 ? HpdAwarenessAlwaysConnected
+                                                 : HpdAwarenessInterruptible;
+    }
     (void)KeQueryPerformanceCounter(&adapter->QpcFrequency);
     KeInitializeTimer(&adapter->VsyncTimer);
     KeInitializeDpc(&adapter->VsyncDpc, AgxKmdodVsyncTimerDpc, adapter);
@@ -849,7 +920,10 @@ NTSTATUS APIENTRY AgxKmdodStartDevice(
     }
     if (adapter->HwProfile->id == AGX_PROFILE_G14G_T8112) {
         adapter->StartFlags |= AGX_START_FLAG_SOC_T8112;
+    } else if (adapter->HwProfile->id == AGX_PROFILE_G16G_T8132) {
+        adapter->StartFlags |= AGX_START_FLAG_SOC_T8132;
     }
+    adapter->StartFlags |= AGX_START_FLAG_MULTI_CHILD;
 
     /* Non-fatal: register Display Adapter Properties strings in driver key */
     AgxRegisterHardwareInfo(adapter);
@@ -1085,10 +1159,13 @@ NTSTATUS APIENTRY AgxKmdodStartDevice(
     }
 
     /* Synthesize checksum-verified 128-byte EDID v1.4 matching active Retina panel geometry */
+    const uint32_t panelEdidHz = agx_hw_profile_has_cap(adapter->HwProfile, AGX_CAP_PROMOTION_120HZ)
+                                     ? adapter->TargetRefreshHz
+                                     : AGX_PANEL_DEFAULT_HZ;
     adapter->EdidValid = agx_edid_build_retina(
         adapter->PanelSurface.width,
         adapter->PanelSurface.height,
-        AGX_PANEL_DEFAULT_HZ,
+        panelEdidHz,
         adapter->PanelEdid) ? TRUE : FALSE;
 
     adapter->ActiveSrcWidth  = adapter->PanelSurface.width;
@@ -1096,6 +1173,55 @@ NTSTATUS APIENTRY AgxKmdodStartDevice(
     adapter->ActiveScaling   = D3DKMDT_VPPS_IDENTITY;
     adapter->ActiveRotation  = D3DKMDT_VPPR_IDENTITY;
     adapter->VidPnActive     = TRUE;
+
+    /* Initialize per-child state table (Child 0: built-in disp0; Children 1..3: dcpext0..2).
+     * External children start strictly disconnected so single-panel default stays 0 -> 0. */
+    {
+        PAGX_KMDOD_CHILD_STATE c0 = &adapter->Children[AGX_KMDOD_PANEL_CHILD_UID];
+        c0->ChildUid        = AGX_KMDOD_PANEL_CHILD_UID;
+        c0->InterfaceTech   = D3DKMDT_VOT_INTERNAL;
+        c0->HpdAwareness    = HpdAwarenessAlwaysConnected;
+        c0->Surface         = adapter->PanelSurface;
+        c0->FbPhysBase      = adapter->PanelPhysBase;
+        c0->FbMappedBytes   = adapter->PanelMappedBytes;
+        c0->FbVirtBase      = adapter->PanelVirtBase;
+        RtlCopyMemory(c0->Edid, adapter->PanelEdid, AGX_EDID_BLOCK_SIZE);
+        c0->EdidValid       = adapter->EdidValid;
+        c0->Connected       = TRUE;
+        c0->Visible         = TRUE;
+        c0->VidPnActive     = TRUE;
+        c0->VrrSupported    = agx_hw_profile_has_cap(adapter->HwProfile, AGX_CAP_PROMOTION_120HZ)
+                                  ? TRUE : FALSE;
+        c0->HdrSupported    = agx_hw_profile_has_cap(adapter->HwProfile, AGX_CAP_HDR10_PQ)
+                                  ? TRUE : FALSE;
+        c0->HdrActive       = FALSE;
+        c0->NativeWidth     = adapter->PanelSurface.width;
+        c0->NativeHeight    = adapter->PanelSurface.height;
+        c0->NativeRefreshHz = adapter->TargetRefreshHz;
+        c0->ActiveSrcWidth  = adapter->PanelSurface.width;
+        c0->ActiveSrcHeight = adapter->PanelSurface.height;
+        c0->ActiveScaling   = D3DKMDT_VPPS_IDENTITY;
+        c0->ActiveRotation  = D3DKMDT_VPPR_IDENTITY;
+        c0->BoundSourceId   = AGX_TARGET_INTERNAL_EDP;
+
+        for (ULONG cid = 1u; cid < AGX_KMDOD_MAX_CHILDREN; ++cid) {
+            PAGX_KMDOD_CHILD_STATE ext = &adapter->Children[cid];
+            RtlZeroMemory(ext, sizeof(*ext));
+            ext->ChildUid      = cid;
+            ext->InterfaceTech = D3DKMDT_VOT_DISPLAYPORT_EXTERNAL;
+            ext->HpdAwareness  = HpdAwarenessInterruptible;
+            ext->Connected     = FALSE;
+            ext->Visible       = FALSE;
+            ext->VidPnActive   = FALSE;
+            ext->EdidValid     = FALSE;
+            ext->BoundSourceId = D3DDDI_ID_UNINITIALIZED;
+        }
+        for (ULONG s = 0u; s < AGX_KMDOD_MAX_VIEWS; ++s) {
+            adapter->SourceToTarget[s] = D3DDDI_ID_UNINITIALIZED;
+        }
+        adapter->SourceToTarget[AGX_TARGET_INTERNAL_EDP] = AGX_KMDOD_PANEL_CHILD_UID;
+        adapter->ConnectedChildCount = 1u;
+    }
 
     /* Initialize DirectFlip / ProMotion VRR swapchain & WDDM controller */
     agx_df_panel_config_t panelCfg;
@@ -1142,8 +1268,9 @@ NTSTATUS APIENTRY AgxKmdodStartDevice(
     adapter->CurrentBrightnessMillinits =
         agx_wddm_brightness_pct_to_millinits(adapter->WddmCtrl.brightness.current_level);
 
-    adapter->TargetVisible[AGX_TARGET_INTERNAL_EDP] = TRUE;
-    adapter->TargetVisible[AGX_TARGET_EXTERNAL_DP]  = FALSE;
+    for (ULONG cid = 0u; cid < AGX_KMDOD_MAX_CHILDREN; ++cid) {
+        adapter->TargetVisible[cid] = (cid == AGX_TARGET_INTERNAL_EDP) ? TRUE : FALSE;
+    }
     adapter->SourceVisible = TRUE;
     adapter->Started       = TRUE;
 
@@ -1173,8 +1300,21 @@ NTSTATUS APIENTRY AgxKmdodStopDevice(_In_ PVOID MiniportDeviceContext)
         adapter->EdidValid           = FALSE;
         adapter->SystemDisplayActive = FALSE;
         adapter->SourceVisible       = FALSE;
-        adapter->TargetVisible[AGX_TARGET_INTERNAL_EDP] = FALSE;
-        adapter->TargetVisible[AGX_TARGET_EXTERNAL_DP]  = FALSE;
+        adapter->ConnectedChildCount = 0u;
+        for (ULONG cid = 0u; cid < AGX_KMDOD_MAX_CHILDREN; ++cid) {
+            adapter->TargetVisible[cid]       = FALSE;
+            adapter->Children[cid].Visible     = FALSE;
+            adapter->Children[cid].VidPnActive = FALSE;
+            adapter->Children[cid].EdidValid   = FALSE;
+            adapter->Children[cid].HdrActive   = FALSE;
+            if (cid != AGX_KMDOD_PANEL_CHILD_UID) {
+                adapter->Children[cid].Connected     = FALSE;
+                adapter->Children[cid].BoundSourceId = D3DDDI_ID_UNINITIALIZED;
+            }
+        }
+        for (ULONG s = 0u; s < AGX_KMDOD_MAX_VIEWS; ++s) {
+            adapter->SourceToTarget[s] = D3DDDI_ID_UNINITIALIZED;
+        }
         AgxKmdodDisarmVsyncTimer(adapter, TRUE);
         ExAcquireFastMutex(&adapter->DrmBridgeLock);
         agx_drm_bridge_shutdown(&adapter->DrmBridge);
@@ -1232,20 +1372,29 @@ BOOLEAN APIENTRY AgxKmdodInterruptRoutine(
     if (agx_wddm_process_vsync_irq(&adapter->WddmCtrl, nowNs,
                                    adapter->FwQueueMgr.completed_wddm_fence,
                                    NULL)) {
-        DXGKARGCB_NOTIFY_INTERRUPT_DATA notify;
-        RtlZeroMemory(&notify, sizeof(notify));
-        notify.InterruptType                  = DXGK_INTERRUPT_DISPLAYONLY_VSYNC;
-        notify.DisplayOnlyVsync.VidPnTargetId = AGX_KMDOD_PANEL_CHILD_UID;
-        if (adapter->DxgkInterface.DxgkCbNotifyInterrupt != NULL) {
-            adapter->DxgkInterface.DxgkCbNotifyInterrupt(
-                adapter->DxgkInterface.DeviceHandle, &notify);
+        BOOLEAN anyNotified = FALSE;
+        for (ULONG cid = 0u; cid < AGX_KMDOD_MAX_CHILDREN; ++cid) {
+            if (!AgxIsChildConnected(adapter, cid) || !adapter->Children[cid].VidPnActive) {
+                continue;
+            }
+            DXGKARGCB_NOTIFY_INTERRUPT_DATA notify;
+            RtlZeroMemory(&notify, sizeof(notify));
+            notify.InterruptType                  = DXGK_INTERRUPT_DISPLAYONLY_VSYNC;
+            notify.DisplayOnlyVsync.VidPnTargetId = cid;
+            if (adapter->DxgkInterface.DxgkCbNotifyInterrupt != NULL) {
+                adapter->DxgkInterface.DxgkCbNotifyInterrupt(
+                    adapter->DxgkInterface.DeviceHandle, &notify);
+                anyNotified = TRUE;
+            }
         }
 
-        InterlockedExchange(&adapter->PendingVsyncDpc, 1);
-        if (adapter->DxgkInterface.DxgkCbQueueDpc != NULL) {
-            adapter->DxgkInterface.DxgkCbQueueDpc(adapter->DxgkInterface.DeviceHandle);
+        if (anyNotified) {
+            InterlockedExchange(&adapter->PendingVsyncDpc, 1);
+            if (adapter->DxgkInterface.DxgkCbQueueDpc != NULL) {
+                adapter->DxgkInterface.DxgkCbQueueDpc(adapter->DxgkInterface.DeviceHandle);
+            }
+            return TRUE;
         }
-        return TRUE;
     }
     return FALSE;
 }
@@ -1289,17 +1438,29 @@ NTSTATUS APIENTRY AgxKmdodQueryChildRelations(
     /* Zero full buffer so the trailing sentinel DXGK_CHILD_DESCRIPTOR stays zeroed */
     RtlZeroMemory(ChildRelations, ChildRelationsSize);
 
-    /* Target 0: Built-in Apple DCP Retina eDP panel (single-target KMDOD contract;
-     * External DP Target #1 stays unexposed until it has a real backing surface & EDID). */
-    ChildRelations[0].ChildDeviceType = TypeVideoOutput;
-    ChildRelations[0].ChildCapabilities.Type.VideoOutput.InterfaceTechnology =
-        D3DKMDT_VOT_INTERNAL;
-    ChildRelations[0].ChildCapabilities.Type.VideoOutput.MonitorOrientationAwareness =
-        D3DKMDT_MOA_NONE;
-    ChildRelations[0].ChildCapabilities.Type.VideoOutput.SupportsSdtvModes = FALSE;
-    ChildRelations[0].ChildCapabilities.HpdAwareness = HpdAwarenessAlwaysConnected;
-    ChildRelations[0].AcpiUid  = 0u;
-    ChildRelations[0].ChildUid = AGX_KMDOD_PANEL_CHILD_UID;
+    /* Target 0: Built-in Apple DCP Retina/ProMotion eDP panel (disp0/dcp, always connected).
+     * Targets 1..3: External DP/HDMI outputs (dcpext0..2, HpdAwarenessInterruptible; start
+     * disconnected so single built-in panel default remains clean 0 -> 0 until HPD connect). */
+    for (ULONG cid = 0u; cid < AGX_KMDOD_MAX_CHILDREN; ++cid) {
+        const BOOLEAN isInternal = (cid == AGX_KMDOD_PANEL_CHILD_UID) ? TRUE : FALSE;
+        D3DKMDT_VIDEO_OUTPUT_TECHNOLOGY tech = isInternal
+                                                   ? D3DKMDT_VOT_INTERNAL
+                                                   : D3DKMDT_VOT_DISPLAYPORT_EXTERNAL;
+        if (adapter != NULL && !isInternal &&
+            (adapter->Children[cid].InterfaceTech == D3DKMDT_VOT_DISPLAYPORT_EXTERNAL ||
+             adapter->Children[cid].InterfaceTech == D3DKMDT_VOT_HDMI)) {
+            tech = adapter->Children[cid].InterfaceTech;
+        }
+        ChildRelations[cid].ChildDeviceType = TypeVideoOutput;
+        ChildRelations[cid].ChildCapabilities.Type.VideoOutput.InterfaceTechnology = tech;
+        ChildRelations[cid].ChildCapabilities.Type.VideoOutput.MonitorOrientationAwareness =
+            D3DKMDT_MOA_NONE;
+        ChildRelations[cid].ChildCapabilities.Type.VideoOutput.SupportsSdtvModes = FALSE;
+        ChildRelations[cid].ChildCapabilities.HpdAwareness =
+            isInternal ? HpdAwarenessAlwaysConnected : HpdAwarenessInterruptible;
+        ChildRelations[cid].AcpiUid  = 0u;
+        ChildRelations[cid].ChildUid = cid;
+    }
     AgxDiagTraceDdi(adapter, AGX_DDI_QUERY_CHILD_RELATIONS);
     return STATUS_SUCCESS;
 }
@@ -1320,11 +1481,11 @@ NTSTATUS APIENTRY AgxKmdodQueryChildStatus(
 
     AgxDiagTraceDdi(adapter, AGX_DDI_QUERY_CHILD_STATUS);
 
-    if (ChildStatus->ChildUid == AGX_KMDOD_PANEL_CHILD_UID) {
+    if (ChildStatus->ChildUid < AGX_KMDOD_MAX_CHILDREN) {
         switch (ChildStatus->Type) {
             case StatusConnection:
                 ChildStatus->HotPlug.Connected =
-                    (adapter != NULL && adapter->Started) ? TRUE : FALSE;
+                    AgxIsChildConnected(adapter, ChildStatus->ChildUid);
                 return STATUS_SUCCESS;
             case StatusRotation:
                 ChildStatus->Rotation.Angle = 0u;
@@ -1355,13 +1516,16 @@ NTSTATUS APIENTRY AgxKmdodQueryDeviceDescriptor(
         AgxDiagRecordFailure(adapter, AGX_DDI_QUERY_DEVICE_DESC, STATUS_UNSUCCESSFUL);
         return STATUS_UNSUCCESSFUL;
     }
-    if (ChildUid != AGX_KMDOD_PANEL_CHILD_UID || !adapter->EdidValid) {
+    /* Fail-closed for invalid child UIDs, disconnected external outputs, or missing EDID */
+    if (ChildUid >= AGX_KMDOD_MAX_CHILDREN ||
+        !AgxIsChildConnected(adapter, ChildUid) ||
+        !adapter->Children[ChildUid].EdidValid) {
         return STATUS_GRAPHICS_CHILD_DESCRIPTOR_NOT_SUPPORTED;
     }
 
     AgxDiagTraceDdi(adapter, AGX_DDI_QUERY_DEVICE_DESC);
 
-    /* Base 128-byte EDID v1.4 block (2560x1664 294x191mm / 2880x1864 330x214mm);
+    /* Base 128-byte EDID v1.4 block for Target 0 (Retina panel) or Targets 1..3 (dcpext0..2);
      * handle any valid offset < 128 matching viogpudo / WDK contract. */
     if (DeviceDescriptor->DescriptorOffset < AGX_EDID_BLOCK_SIZE) {
         const ULONG avail   = AGX_EDID_BLOCK_SIZE - DeviceDescriptor->DescriptorOffset;
@@ -1370,7 +1534,7 @@ NTSTATUS APIENTRY AgxKmdodQueryDeviceDescriptor(
                 ? DeviceDescriptor->DescriptorLength
                 : avail;
         RtlCopyMemory(DeviceDescriptor->DescriptorBuffer,
-                      adapter->PanelEdid + DeviceDescriptor->DescriptorOffset,
+                      adapter->Children[ChildUid].Edid + DeviceDescriptor->DescriptorOffset,
                       copyLen);
         DeviceDescriptor->DescriptorLength = copyLen;
         return STATUS_SUCCESS;
@@ -1418,14 +1582,12 @@ NTSTATUS APIENTRY AgxKmdodSetPowerState(
         }
 
         /* Per WDDM spec: when returning from D3, visibility resets to FALSE until DWM commits */
-        if (enterD0 && prevState == PowerDeviceD3) {
+        if ((enterD0 && prevState == PowerDeviceD3) || !enterD0) {
             adapter->SourceVisible = FALSE;
-            adapter->TargetVisible[AGX_TARGET_INTERNAL_EDP] = FALSE;
-            adapter->TargetVisible[AGX_TARGET_EXTERNAL_DP]  = FALSE;
-        } else if (!enterD0) {
-            adapter->SourceVisible = FALSE;
-            adapter->TargetVisible[AGX_TARGET_INTERNAL_EDP] = FALSE;
-            adapter->TargetVisible[AGX_TARGET_EXTERNAL_DP]  = FALSE;
+            for (ULONG cid = 0u; cid < AGX_KMDOD_MAX_CHILDREN; ++cid) {
+                adapter->TargetVisible[cid]   = FALSE;
+                adapter->Children[cid].Visible = FALSE;
+            }
         }
 
         if (enterD0) {
@@ -1434,14 +1596,13 @@ NTSTATUS APIENTRY AgxKmdodSetPowerState(
             ExReleaseFastMutex(&adapter->DrmBridgeLock);
             AgxKmdodSyncVsyncTimer(adapter);
         }
-    } else if (HardwareUid == AGX_KMDOD_PANEL_CHILD_UID) {
+    } else if (HardwareUid < AGX_KMDOD_MAX_CHILDREN) {
         if (DevicePowerState != PowerDeviceD0) {
-            adapter->SourceVisible = FALSE;
-            adapter->TargetVisible[AGX_TARGET_INTERNAL_EDP] = FALSE;
-        }
-    } else if (HardwareUid == AGX_KMDOD_EXTDP_CHILD_UID) {
-        if (DevicePowerState != PowerDeviceD0) {
-            adapter->TargetVisible[AGX_TARGET_EXTERNAL_DP] = FALSE;
+            adapter->TargetVisible[HardwareUid]   = FALSE;
+            adapter->Children[HardwareUid].Visible = FALSE;
+            if (HardwareUid == AGX_KMDOD_PANEL_CHILD_UID) {
+                adapter->SourceVisible = FALSE;
+            }
         }
     }
     return STATUS_SUCCESS;
@@ -1648,6 +1809,105 @@ NTSTATUS APIENTRY AgxKmdodEscape(
     return AgxAsiStatusToNtStatus(st);
 }
 
+NTSTATUS APIENTRY AgxKmdodNotifyTargetHotplug(
+    _In_ PVOID                           MiniportDeviceContext,
+    _In_ ULONG                           ChildUid,
+    _In_ BOOLEAN                         Connected,
+    _In_ D3DKMDT_VIDEO_OUTPUT_TECHNOLOGY InterfaceTech,
+    _In_ ULONG                           Width,
+    _In_ ULONG                           Height,
+    _In_ ULONG                           RefreshHz,
+    _In_ BOOLEAN                         VrrSupported,
+    _In_ BOOLEAN                         HdrSupported)
+{
+    PAGX_KMDOD_ADAPTER adapter = (PAGX_KMDOD_ADAPTER)MiniportDeviceContext;
+    if (adapter == NULL || !adapter->WddmCtrl.initialized ||
+        ChildUid == AGX_KMDOD_PANEL_CHILD_UID || ChildUid >= AGX_KMDOD_MAX_CHILDREN) {
+        return STATUS_INVALID_PARAMETER;
+    }
+
+    const BOOLEAN isHdmi = (InterfaceTech == D3DKMDT_VOT_HDMI) ? TRUE : FALSE;
+    const agx_wddm_target_kind_t kind = isHdmi
+                                            ? AGX_TARGET_KIND_EXTERNAL_HDMI
+                                            : AGX_TARGET_KIND_EXTERNAL_DP;
+
+    if (!agx_wddm_notify_target_hotplug(&adapter->WddmCtrl,
+                                        ChildUid,
+                                        Connected != FALSE,
+                                        kind,
+                                        Width,
+                                        Height,
+                                        RefreshHz,
+                                        VrrSupported != FALSE,
+                                        HdrSupported != FALSE)) {
+        return STATUS_INVALID_PARAMETER;
+    }
+
+    PAGX_KMDOD_CHILD_STATE child = &adapter->Children[ChildUid];
+    if (Connected) {
+        const uint32_t minVrrHz = VrrSupported ? AGX_EXT_DP_MIN_HZ : RefreshHz;
+        child->InterfaceTech   = isHdmi ? D3DKMDT_VOT_HDMI : D3DKMDT_VOT_DISPLAYPORT_EXTERNAL;
+        child->EdidValid       = agx_edid_build_external(ChildUid - 1u,
+                                                         Width,
+                                                         Height,
+                                                         RefreshHz,
+                                                         minVrrHz,
+                                                         isHdmi != FALSE,
+                                                         HdrSupported != FALSE,
+                                                         child->Edid)
+                                     ? TRUE
+                                     : FALSE;
+        child->Connected       = TRUE;
+        child->NativeWidth     = Width;
+        child->NativeHeight    = Height;
+        child->NativeRefreshHz = RefreshHz;
+        child->VrrSupported    = VrrSupported;
+        child->HdrSupported    = HdrSupported;
+        child->HdrActive       = FALSE;
+        child->ActiveSrcWidth  = Width;
+        child->ActiveSrcHeight = Height;
+        child->ActiveScaling   = D3DKMDT_VPPS_IDENTITY;
+        child->ActiveRotation  = D3DKMDT_VPPR_IDENTITY;
+    } else {
+        /* Disconnecting an external child leaves Target 0 and other children 100% untouched */
+        child->Connected       = FALSE;
+        child->Visible         = FALSE;
+        child->VidPnActive     = FALSE;
+        child->EdidValid       = FALSE;
+        child->VrrSupported    = FALSE;
+        child->HdrSupported    = FALSE;
+        child->HdrActive       = FALSE;
+        child->NativeWidth     = 0u;
+        child->NativeHeight    = 0u;
+        child->NativeRefreshHz = 0u;
+        child->ActiveSrcWidth  = 0u;
+        child->ActiveSrcHeight = 0u;
+        child->BoundSourceId   = D3DDDI_ID_UNINITIALIZED;
+        adapter->TargetVisible[ChildUid] = FALSE;
+        AgxUnmapChildFramebuffer(adapter, ChildUid);
+        for (ULONG s = 0u; s < AGX_KMDOD_MAX_VIEWS; ++s) {
+            if (adapter->SourceToTarget[s] == ChildUid) {
+                adapter->SourceToTarget[s] = D3DDDI_ID_UNINITIALIZED;
+            }
+        }
+    }
+
+    adapter->ConnectedChildCount = agx_wddm_get_connected_target_count(&adapter->WddmCtrl);
+
+    if (adapter->Started &&
+        adapter->DxgkInterface.DxgkCbIndicateChildStatus != NULL) {
+        DXGK_CHILD_STATUS childStatus;
+        RtlZeroMemory(&childStatus, sizeof(childStatus));
+        childStatus.Type              = StatusConnection;
+        childStatus.ChildUid          = ChildUid;
+        childStatus.HotPlug.Connected = Connected;
+        return adapter->DxgkInterface.DxgkCbIndicateChildStatus(
+            adapter->DxgkInterface.DeviceHandle, &childStatus);
+    }
+
+    return STATUS_SUCCESS;
+}
+
 NTSTATUS APIENTRY AgxKmdodNotifyExternalDisplayHotplug(
     _In_ PVOID   MiniportDeviceContext,
     _In_ BOOLEAN Connected,
@@ -1655,38 +1915,16 @@ NTSTATUS APIENTRY AgxKmdodNotifyExternalDisplayHotplug(
     _In_ ULONG   Height,
     _In_ ULONG   RefreshHz)
 {
-    PAGX_KMDOD_ADAPTER adapter = (PAGX_KMDOD_ADAPTER)MiniportDeviceContext;
-    if (adapter == NULL || !adapter->WddmCtrl.initialized) {
-        return STATUS_INVALID_PARAMETER;
-    }
-
-    if (!agx_wddm_notify_external_display_hotplug(&adapter->WddmCtrl,
-                                                  Connected != FALSE,
-                                                  Width,
-                                                  Height,
-                                                  RefreshHz)) {
-        return STATUS_INVALID_PARAMETER;
-    }
-
-    /* Disconnecting Target 1 leaves Target 0 internal panel 100% active & untouched */
-    if (!Connected) {
-        adapter->TargetVisible[AGX_TARGET_EXTERNAL_DP] = FALSE;
-    }
-
-#if (AGX_KMDOD_MAX_CHILDREN > 1)
-    if (adapter->Started &&
-        adapter->DxgkInterface.DxgkCbIndicateChildStatus != NULL) {
-        DXGK_CHILD_STATUS childStatus;
-        RtlZeroMemory(&childStatus, sizeof(childStatus));
-        childStatus.Type              = StatusConnection;
-        childStatus.ChildUid          = AGX_KMDOD_EXTDP_CHILD_UID;
-        childStatus.HotPlug.Connected = Connected;
-        return adapter->DxgkInterface.DxgkCbIndicateChildStatus(
-            adapter->DxgkInterface.DeviceHandle, &childStatus);
-    }
-#endif
-
-    return STATUS_SUCCESS;
+    return AgxKmdodNotifyTargetHotplug(
+        MiniportDeviceContext,
+        AGX_KMDOD_EXTDP0_CHILD_UID,
+        Connected,
+        D3DKMDT_VOT_DISPLAYPORT_EXTERNAL,
+        Width,
+        Height,
+        RefreshHz,
+        FALSE,
+        FALSE);
 }
 
 /* ==========================================================================
@@ -1705,45 +1943,147 @@ static const AGX_SCALED_MODE_ENTRY k_agx_scaled_modes_16_10[] = {
     { 1280u,  800u }
 };
 
+/* Standard 16:9 scaled modes for external DP/HDMI monitors (dcpext0..2) */
+static const AGX_SCALED_MODE_ENTRY k_agx_scaled_modes_16_9[] = {
+    { 3840u, 2160u },
+    { 2560u, 1440u },
+    { 1920u, 1080u },
+    { 1600u,  900u },
+    { 1280u,  720u }
+};
+
 /* Additional standard Windows fallback source modes (Safe Mode / OOBE / WinRE, bdd_dmm.cxx) */
 static const AGX_SCALED_MODE_ENTRY k_agx_fallback_source_modes[] = {
     { 1024u,  768u },
     {  800u,  600u }
 };
 
-static VOID AgxPopulateVideoSignalInfo(
-    _Out_ D3DKMDT_VIDEO_SIGNAL_INFO *SignalInfo,
-    _In_  UINT                       Width,
-    _In_  UINT                       Height)
+static BOOLEAN AgxGetChildNativeGeometry(
+    _In_  const AGX_KMDOD_ADAPTER        *Adapter,
+    _In_  D3DDDI_VIDEO_PRESENT_TARGET_ID  TargetId,
+    _Out_ UINT                           *OutWidth,
+    _Out_ UINT                           *OutHeight,
+    _Out_ UINT                           *OutStrideBytes,
+    _Out_ UINT                           *OutRefreshHz,
+    _Out_ BOOLEAN                        *OutVrrSupported,
+    _Out_ BOOLEAN                        *OutHdrSupported)
 {
-    /* Per Microsoft WDK ("Saving Energy with VSync Control", bdd_dmm.cxx, viogpudo):
-     * A KMDOD with DxgkDdiControlInterrupt == NULL MUST report
-     * D3DKMDT_FREQUENCY_NOTSPECIFIED for VSyncFreq, HSyncFreq, and PixelRate
-     * and TotalSize == ActiveSize so dxgkrnl simulates VSync and cleanly matches
-     * our EDID timings without pixel-clock rounding mismatches. */
-    RtlZeroMemory(SignalInfo, sizeof(*SignalInfo));
-    SignalInfo->VideoStandard         = D3DKMDT_VSS_OTHER;
-    SignalInfo->TotalSize.cx          = Width;
-    SignalInfo->TotalSize.cy          = Height;
-    SignalInfo->ActiveSize.cx         = Width;
-    SignalInfo->ActiveSize.cy         = Height;
-    SignalInfo->VSyncFreq.Numerator   = D3DKMDT_FREQUENCY_NOTSPECIFIED;
-    SignalInfo->VSyncFreq.Denominator = D3DKMDT_FREQUENCY_NOTSPECIFIED;
-    SignalInfo->HSyncFreq.Numerator   = D3DKMDT_FREQUENCY_NOTSPECIFIED;
-    SignalInfo->HSyncFreq.Denominator = D3DKMDT_FREQUENCY_NOTSPECIFIED;
-    SignalInfo->PixelRate             = (SIZE_T)D3DKMDT_FREQUENCY_NOTSPECIFIED;
-    SignalInfo->ScanLineOrdering      = D3DDDI_VSSLO_PROGRESSIVE;
+    if (Adapter == NULL || TargetId >= AGX_KMDOD_MAX_CHILDREN ||
+        !AgxIsChildConnected(Adapter, TargetId)) {
+        return FALSE;
+    }
+
+    const AGX_KMDOD_CHILD_STATE *child = &Adapter->Children[TargetId];
+    UINT w = 0u;
+    UINT h = 0u;
+    UINT stride = 0u;
+
+    if (TargetId == AGX_KMDOD_PANEL_CHILD_UID) {
+        w = (Adapter->PanelSurface.width > 0u)
+                ? Adapter->PanelSurface.width
+                : ((child->NativeWidth > 0u) ? child->NativeWidth : AGX_PANEL_DEFAULT_WIDTH);
+        h = (Adapter->PanelSurface.height > 0u)
+                ? Adapter->PanelSurface.height
+                : ((child->NativeHeight > 0u) ? child->NativeHeight : AGX_PANEL_DEFAULT_HEIGHT);
+        stride = (Adapter->PanelSurface.stride_bytes >= w * 4u)
+                     ? Adapter->PanelSurface.stride_bytes
+                     : (w * 4u);
+    } else {
+        w = child->NativeWidth;
+        h = child->NativeHeight;
+        if (w == 0u || h == 0u) {
+            return FALSE;
+        }
+        stride = (child->Surface.stride_bytes >= w * 4u)
+                     ? child->Surface.stride_bytes
+                     : (w * 4u);
+    }
+
+    UINT hz = child->NativeRefreshHz;
+    if (hz < AGX_EXT_DP_MIN_HZ || hz > AGX_EXT_DP_MAX_HZ) {
+        hz = (TargetId == AGX_KMDOD_PANEL_CHILD_UID &&
+              Adapter->TargetRefreshHz >= AGX_EXT_DP_MIN_HZ &&
+              Adapter->TargetRefreshHz <= AGX_EXT_DP_MAX_HZ)
+                 ? (UINT)Adapter->TargetRefreshHz
+                 : AGX_EXT_DP_DEFAULT_HZ;
+    }
+
+    *OutWidth        = w;
+    *OutHeight       = h;
+    *OutStrideBytes  = stride;
+    *OutRefreshHz    = hz;
+    *OutVrrSupported = child->VrrSupported;
+    *OutHdrSupported = child->HdrSupported;
+    return TRUE;
 }
 
-static NTSTATUS AgxIsVidPnPathFieldsValid(_In_ CONST D3DKMDT_VIDPN_PRESENT_PATH *Path)
+static VOID AgxPopulateVideoSignalInfo(
+    _In_  const AGX_KMDOD_ADAPTER  *Adapter,
+    _Out_ D3DKMDT_VIDEO_SIGNAL_INFO *SignalInfo,
+    _In_  UINT                       Width,
+    _In_  UINT                       Height,
+    _In_  UINT                       RefreshHz)
+{
+    /* Per Microsoft WDK ("Saving Energy with VSync Control", bdd_dmm.cxx, viogpudo):
+     * A KMDOD without hardware VSync IRQ MUST report D3DKMDT_FREQUENCY_NOTSPECIFIED
+     * for VSyncFreq, HSyncFreq, and PixelRate and TotalSize == ActiveSize so dxgkrnl
+     * simulates VSync cleanly. When a real hardware DCP VSync IRQ is active, report
+     * exact integer refresh timings (including 120 Hz ProMotion / VRR). */
+    RtlZeroMemory(SignalInfo, sizeof(*SignalInfo));
+    SignalInfo->VideoStandard    = D3DKMDT_VSS_OTHER;
+    SignalInfo->TotalSize.cx     = Width;
+    SignalInfo->TotalSize.cy     = Height;
+    SignalInfo->ActiveSize.cx    = Width;
+    SignalInfo->ActiveSize.cy    = Height;
+    SignalInfo->ScanLineOrdering = D3DDDI_VSSLO_PROGRESSIVE;
+
+    if (Adapter != NULL && Adapter->HasHardwareVsyncIrq &&
+        RefreshHz >= AGX_EXT_DP_MIN_HZ && RefreshHz <= AGX_EXT_DP_MAX_HZ) {
+        SignalInfo->VSyncFreq.Numerator   = RefreshHz;
+        SignalInfo->VSyncFreq.Denominator = 1u;
+        SignalInfo->HSyncFreq.Numerator   = RefreshHz * Height;
+        SignalInfo->HSyncFreq.Denominator = 1u;
+        SignalInfo->PixelRate             =
+            (SIZE_T)((ULONGLONG)Width * (ULONGLONG)Height * (ULONGLONG)RefreshHz);
+    } else {
+        SignalInfo->VSyncFreq.Numerator   = D3DKMDT_FREQUENCY_NOTSPECIFIED;
+        SignalInfo->VSyncFreq.Denominator = D3DKMDT_FREQUENCY_NOTSPECIFIED;
+        SignalInfo->HSyncFreq.Numerator   = D3DKMDT_FREQUENCY_NOTSPECIFIED;
+        SignalInfo->HSyncFreq.Denominator = D3DKMDT_FREQUENCY_NOTSPECIFIED;
+        SignalInfo->PixelRate             = (SIZE_T)D3DKMDT_FREQUENCY_NOTSPECIFIED;
+    }
+}
+
+static NTSTATUS AgxIsVidPnPathFieldsValid(
+    _In_ const AGX_KMDOD_ADAPTER          *Adapter,
+    _In_ CONST D3DKMDT_VIDPN_PRESENT_PATH *Path)
 {
     PAGED_CODE();
 
+    if (Adapter == NULL || Path == NULL) {
+        return STATUS_INVALID_PARAMETER;
+    }
     if (Path->VidPnSourceId >= AGX_KMDOD_MAX_VIEWS) {
         return STATUS_GRAPHICS_INVALID_VIDEO_PRESENT_SOURCE;
     }
-    if (Path->VidPnTargetId != AGX_KMDOD_PANEL_CHILD_UID) {
+    if (Path->VidPnTargetId >= AGX_KMDOD_MAX_CHILDREN ||
+        !AgxIsChildConnected(Adapter, Path->VidPnTargetId)) {
         return STATUS_GRAPHICS_INVALID_VIDEO_PRESENT_TARGET;
+    }
+    /* Keep single built-in panel default clean (0 -> 0) when no external display is attached */
+    if (Adapter->ConnectedChildCount <= 1u) {
+        if (Path->VidPnSourceId != AGX_KMDOD_PANEL_CHILD_UID) {
+            return STATUS_GRAPHICS_INVALID_VIDEO_PRESENT_SOURCE;
+        }
+        if (Path->VidPnTargetId != AGX_KMDOD_PANEL_CHILD_UID) {
+            return STATUS_GRAPHICS_INVALID_VIDEO_PRESENT_TARGET;
+        }
+    }
+    if (Adapter->WddmCtrl.initialized &&
+        !agx_wddm_validate_vidpn_path(&Adapter->WddmCtrl,
+                                      Path->VidPnSourceId,
+                                      Path->VidPnTargetId)) {
+        return STATUS_GRAPHICS_VIDPN_TOPOLOGY_NOT_SUPPORTED;
     }
     if (Path->GammaRamp.Type != D3DDDI_GAMMARAMP_DEFAULT &&
         Path->GammaRamp.Type != D3DDDI_GAMMARAMP_UNINITIALIZED) {
@@ -1769,10 +2109,24 @@ static NTSTATUS AgxIsVidPnPathFieldsValid(_In_ CONST D3DKMDT_VIDPN_PRESENT_PATH 
 }
 
 static NTSTATUS AgxIsVidPnSourceModeFieldsValid(
-    _In_ const AGX_KMDOD_ADAPTER        *Adapter,
-    _In_ CONST D3DKMDT_VIDPN_SOURCE_MODE *SourceMode)
+    _In_ const AGX_KMDOD_ADAPTER          *Adapter,
+    _In_ D3DDDI_VIDEO_PRESENT_TARGET_ID    TargetId,
+    _In_ CONST D3DKMDT_VIDPN_SOURCE_MODE  *SourceMode)
 {
     PAGED_CODE();
+
+    UINT nativeW = 0u;
+    UINT nativeH = 0u;
+    UINT nativeStride = 0u;
+    UINT nativeHz = 0u;
+    BOOLEAN vrrSupported = FALSE;
+    BOOLEAN hdrSupported = FALSE;
+
+    if (!AgxGetChildNativeGeometry(Adapter, TargetId, &nativeW, &nativeH,
+                                   &nativeStride, &nativeHz,
+                                   &vrrSupported, &hdrSupported)) {
+        return STATUS_GRAPHICS_INVALID_VIDEO_PRESENT_TARGET;
+    }
 
     if (SourceMode->Type != D3DKMDT_RMT_GRAPHICS) {
         return STATUS_GRAPHICS_INVALID_VIDEO_PRESENT_SOURCE_MODE;
@@ -1785,14 +2139,22 @@ static NTSTATUS AgxIsVidPnSourceModeFieldsValid(
     if (SourceMode->Format.Graphics.PixelValueAccessMode != D3DKMDT_PVAM_DIRECT) {
         return STATUS_GRAPHICS_INVALID_VIDEO_PRESENT_SOURCE_MODE;
     }
-    if (SourceMode->Format.Graphics.PixelFormat != D3DDDIFMT_A8R8G8B8 &&
-        SourceMode->Format.Graphics.PixelFormat != D3DDDIFMT_X8R8G8B8) {
+
+    const D3DDDIFORMAT fmt = SourceMode->Format.Graphics.PixelFormat;
+    const BOOLEAN isSdrFmt = (fmt == D3DDDIFMT_A8R8G8B8 || fmt == D3DDDIFMT_X8R8G8B8)
+                                 ? TRUE
+                                 : FALSE;
+    const BOOLEAN isHdrFmt = (fmt == D3DDDIFMT_A2R10G10B10 || fmt == D3DDDIFMT_A2B10G10R10)
+                                 ? TRUE
+                                 : FALSE;
+    if (!isSdrFmt && !(hdrSupported && isHdrFmt)) {
         return STATUS_GRAPHICS_INVALID_VIDEO_PRESENT_SOURCE_MODE;
     }
+
     if (SourceMode->Format.Graphics.PrimSurfSize.cx == 0u ||
         SourceMode->Format.Graphics.PrimSurfSize.cy == 0u ||
-        SourceMode->Format.Graphics.PrimSurfSize.cx > Adapter->PanelSurface.width ||
-        SourceMode->Format.Graphics.PrimSurfSize.cy > Adapter->PanelSurface.height) {
+        SourceMode->Format.Graphics.PrimSurfSize.cx > nativeW ||
+        SourceMode->Format.Graphics.PrimSurfSize.cy > nativeH) {
         return STATUS_GRAPHICS_INVALID_VIDEO_PRESENT_SOURCE_MODE;
     }
     return STATUS_SUCCESS;
@@ -1803,7 +2165,8 @@ static NTSTATUS AgxAddOneSourceMode(
     _In_ D3DKMDT_HVIDPNSOURCEMODESET              hSourceModeSet,
     _In_ UINT                                     Width,
     _In_ UINT                                     Height,
-    _In_ UINT                                     StrideBytes)
+    _In_ UINT                                     StrideBytes,
+    _In_ D3DDDIFORMAT                             PixelFormat)
 {
     PAGED_CODE();
 
@@ -1819,7 +2182,7 @@ static NTSTATUS AgxAddOneSourceMode(
     modeInfo->Format.Graphics.VisibleRegionSize.cx = Width;
     modeInfo->Format.Graphics.VisibleRegionSize.cy = Height;
     modeInfo->Format.Graphics.Stride               = StrideBytes;
-    modeInfo->Format.Graphics.PixelFormat          = D3DDDIFMT_A8R8G8B8;
+    modeInfo->Format.Graphics.PixelFormat          = PixelFormat;
     modeInfo->Format.Graphics.ColorBasis           = D3DKMDT_CB_SCRGB;
     modeInfo->Format.Graphics.PixelValueAccessMode = D3DKMDT_PVAM_DIRECT;
 
@@ -1836,25 +2199,54 @@ static NTSTATUS AgxAddOneSourceMode(
 
 static NTSTATUS AgxPopulateSourceModeSet(
     _In_ const AGX_KMDOD_ADAPTER                 *Adapter,
+    _In_ D3DDDI_VIDEO_PRESENT_TARGET_ID           TargetId,
     _In_ CONST DXGK_VIDPNSOURCEMODESET_INTERFACE *SourceModeSetIf,
     _In_ D3DKMDT_HVIDPNSOURCEMODESET              hSourceModeSet)
 {
     PAGED_CODE();
 
-    const UINT nativeW = (Adapter->PanelSurface.width > 0u)
-                             ? Adapter->PanelSurface.width
-                             : AGX_PANEL_DEFAULT_WIDTH;
-    const UINT nativeH = (Adapter->PanelSurface.height > 0u)
-                             ? Adapter->PanelSurface.height
-                             : AGX_PANEL_DEFAULT_HEIGHT;
-    const UINT nativeStride = (Adapter->PanelSurface.stride_bytes >= nativeW * 4u)
-                                  ? Adapter->PanelSurface.stride_bytes
-                                  : (nativeW * 4u);
+    UINT nativeW = 0u;
+    UINT nativeH = 0u;
+    UINT nativeStride = 0u;
+    UINT nativeHz = 0u;
+    BOOLEAN vrrSupported = FALSE;
+    BOOLEAN hdrSupported = FALSE;
+
+    if (!AgxGetChildNativeGeometry(Adapter, TargetId, &nativeW, &nativeH,
+                                   &nativeStride, &nativeHz,
+                                   &vrrSupported, &hdrSupported)) {
+        return STATUS_GRAPHICS_INVALID_VIDEO_PRESENT_TARGET;
+    }
 
     NTSTATUS status = AgxAddOneSourceMode(
-        SourceModeSetIf, hSourceModeSet, nativeW, nativeH, nativeStride);
+        SourceModeSetIf, hSourceModeSet, nativeW, nativeH, nativeStride, D3DDDIFMT_A8R8G8B8);
     if (!NT_SUCCESS(status)) {
         return status;
+    }
+
+    /* Advertise 10-bit HDR10/PQ scanout source mode when target supports HDR */
+    if (hdrSupported) {
+        status = AgxAddOneSourceMode(
+            SourceModeSetIf, hSourceModeSet, nativeW, nativeH, nativeStride, D3DDDIFMT_A2B10G10R10);
+        if (!NT_SUCCESS(status)) {
+            return status;
+        }
+    }
+
+    if (TargetId != AGX_KMDOD_PANEL_CHILD_UID) {
+        const UINT modeCount169 = (UINT)(sizeof(k_agx_scaled_modes_16_9) /
+                                         sizeof(k_agx_scaled_modes_16_9[0]));
+        for (UINT i = 0u; i < modeCount169; ++i) {
+            const UINT w = k_agx_scaled_modes_16_9[i].Width;
+            const UINT h = k_agx_scaled_modes_16_9[i].Height;
+            if (w <= nativeW && h <= nativeH && (w != nativeW || h != nativeH)) {
+                status = AgxAddOneSourceMode(
+                    SourceModeSetIf, hSourceModeSet, w, h, w * 4u, D3DDDIFMT_A8R8G8B8);
+                if (!NT_SUCCESS(status)) {
+                    return status;
+                }
+            }
+        }
     }
 
     const UINT modeCount = (UINT)(sizeof(k_agx_scaled_modes_16_10) /
@@ -1863,7 +2255,8 @@ static NTSTATUS AgxPopulateSourceModeSet(
         const UINT w = k_agx_scaled_modes_16_10[i].Width;
         const UINT h = k_agx_scaled_modes_16_10[i].Height;
         if (w <= nativeW && h <= nativeH && (w != nativeW || h != nativeH)) {
-            status = AgxAddOneSourceMode(SourceModeSetIf, hSourceModeSet, w, h, w * 4u);
+            status = AgxAddOneSourceMode(
+                SourceModeSetIf, hSourceModeSet, w, h, w * 4u, D3DDDIFMT_A8R8G8B8);
             if (!NT_SUCCESS(status)) {
                 return status;
             }
@@ -1876,7 +2269,8 @@ static NTSTATUS AgxPopulateSourceModeSet(
         const UINT w = k_agx_fallback_source_modes[i].Width;
         const UINT h = k_agx_fallback_source_modes[i].Height;
         if (w <= nativeW && h <= nativeH && (w != nativeW || h != nativeH)) {
-            status = AgxAddOneSourceMode(SourceModeSetIf, hSourceModeSet, w, h, w * 4u);
+            status = AgxAddOneSourceMode(
+                SourceModeSetIf, hSourceModeSet, w, h, w * 4u, D3DDDIFMT_A8R8G8B8);
             if (!NT_SUCCESS(status)) {
                 return status;
             }
@@ -1886,10 +2280,12 @@ static NTSTATUS AgxPopulateSourceModeSet(
 }
 
 static NTSTATUS AgxAddOneTargetMode(
+    _In_ const AGX_KMDOD_ADAPTER                 *Adapter,
     _In_ CONST DXGK_VIDPNTARGETMODESET_INTERFACE *TargetModeSetIf,
     _In_ D3DKMDT_HVIDPNTARGETMODESET              hTargetModeSet,
     _In_ UINT                                     Width,
     _In_ UINT                                     Height,
+    _In_ UINT                                     RefreshHz,
     _In_ BOOLEAN                                  Preferred)
 {
     PAGED_CODE();
@@ -1900,7 +2296,7 @@ static NTSTATUS AgxAddOneTargetMode(
         return status;
     }
 
-    AgxPopulateVideoSignalInfo(&modeInfo->VideoSignalInfo, Width, Height);
+    AgxPopulateVideoSignalInfo(Adapter, &modeInfo->VideoSignalInfo, Width, Height, RefreshHz);
     modeInfo->Preference = Preferred ? D3DKMDT_MP_PREFERRED : D3DKMDT_MP_NOTPREFERRED;
 
     status = TargetModeSetIf->pfnAddMode(hTargetModeSet, modeInfo);
@@ -1916,18 +2312,26 @@ static NTSTATUS AgxAddOneTargetMode(
 
 static NTSTATUS AgxPopulateTargetModeSet(
     _In_     const AGX_KMDOD_ADAPTER                 *Adapter,
+    _In_     D3DDDI_VIDEO_PRESENT_TARGET_ID           TargetId,
     _In_     CONST DXGK_VIDPNTARGETMODESET_INTERFACE *TargetModeSetIf,
     _In_     D3DKMDT_HVIDPNTARGETMODESET              hTargetModeSet,
     _In_opt_ CONST D3DKMDT_VIDPN_SOURCE_MODE         *PinnedSourceMode)
 {
     PAGED_CODE();
 
-    const UINT nativeW = (Adapter->PanelSurface.width > 0u)
-                             ? Adapter->PanelSurface.width
-                             : AGX_PANEL_DEFAULT_WIDTH;
-    const UINT nativeH = (Adapter->PanelSurface.height > 0u)
-                             ? Adapter->PanelSurface.height
-                             : AGX_PANEL_DEFAULT_HEIGHT;
+    UINT nativeW = 0u;
+    UINT nativeH = 0u;
+    UINT nativeStride = 0u;
+    UINT nativeHz = 0u;
+    BOOLEAN vrrSupported = FALSE;
+    BOOLEAN hdrSupported = FALSE;
+
+    if (!AgxGetChildNativeGeometry(Adapter, TargetId, &nativeW, &nativeH,
+                                   &nativeStride, &nativeHz,
+                                   &vrrSupported, &hdrSupported)) {
+        return STATUS_GRAPHICS_INVALID_VIDEO_PRESENT_TARGET;
+    }
+
     const UINT minW = (PinnedSourceMode != NULL && PinnedSourceMode->Type == D3DKMDT_RMT_GRAPHICS)
                           ? PinnedSourceMode->Format.Graphics.PrimSurfSize.cx
                           : 0u;
@@ -1936,9 +2340,37 @@ static NTSTATUS AgxPopulateTargetModeSet(
                           : 0u;
 
     NTSTATUS status = AgxAddOneTargetMode(
-        TargetModeSetIf, hTargetModeSet, nativeW, nativeH, TRUE);
+        Adapter, TargetModeSetIf, hTargetModeSet, nativeW, nativeH, nativeHz, TRUE);
     if (!NT_SUCCESS(status)) {
         return status;
+    }
+
+    /* For ProMotion / VRR (>60 Hz) hardware-VSync targets, also advertise 60 Hz fallback */
+    if (Adapter->HasHardwareVsyncIrq && vrrSupported && nativeHz > AGX_EXT_DP_DEFAULT_HZ) {
+        status = AgxAddOneTargetMode(
+            Adapter, TargetModeSetIf, hTargetModeSet,
+            nativeW, nativeH, AGX_EXT_DP_DEFAULT_HZ, FALSE);
+        if (!NT_SUCCESS(status)) {
+            return status;
+        }
+    }
+
+    if (TargetId != AGX_KMDOD_PANEL_CHILD_UID) {
+        const UINT modeCount169 = (UINT)(sizeof(k_agx_scaled_modes_16_9) /
+                                         sizeof(k_agx_scaled_modes_16_9[0]));
+        for (UINT i = 0u; i < modeCount169; ++i) {
+            const UINT w = k_agx_scaled_modes_16_9[i].Width;
+            const UINT h = k_agx_scaled_modes_16_9[i].Height;
+            if (w <= nativeW && h <= nativeH &&
+                w >= minW && h >= minH &&
+                (w != nativeW || h != nativeH)) {
+                status = AgxAddOneTargetMode(
+                    Adapter, TargetModeSetIf, hTargetModeSet, w, h, nativeHz, FALSE);
+                if (!NT_SUCCESS(status)) {
+                    return status;
+                }
+            }
+        }
     }
 
     const UINT modeCount = (UINT)(sizeof(k_agx_scaled_modes_16_10) /
@@ -1950,7 +2382,7 @@ static NTSTATUS AgxPopulateTargetModeSet(
             w >= minW && h >= minH &&
             (w != nativeW || h != nativeH)) {
             status = AgxAddOneTargetMode(
-                TargetModeSetIf, hTargetModeSet, w, h, FALSE);
+                Adapter, TargetModeSetIf, hTargetModeSet, w, h, nativeHz, FALSE);
             if (!NT_SUCCESS(status)) {
                 return status;
             }
@@ -1960,9 +2392,12 @@ static NTSTATUS AgxPopulateTargetModeSet(
 }
 
 static NTSTATUS AgxAddOneMonitorMode(
+    _In_ const AGX_KMDOD_ADAPTER             *Adapter,
     _In_ CONST DXGKARG_RECOMMENDMONITORMODES *RecommendMonitorModes,
     _In_ UINT                                 Width,
     _In_ UINT                                 Height,
+    _In_ UINT                                 RefreshHz,
+    _In_ BOOLEAN                              HdrSupported,
     _In_ BOOLEAN                              Preferred)
 {
     PAGED_CODE();
@@ -1975,14 +2410,21 @@ static NTSTATUS AgxAddOneMonitorMode(
         return status;
     }
 
-    AgxPopulateVideoSignalInfo(&monMode->VideoSignalInfo, Width, Height);
-    monMode->Origin                                = D3DKMDT_MCO_DRIVER;
-    monMode->Preference                            = Preferred ? D3DKMDT_MP_PREFERRED : D3DKMDT_MP_NOTPREFERRED;
-    monMode->ColorBasis                            = D3DKMDT_CB_SRGB;
-    monMode->ColorCoeffDynamicRanges.FirstChannel  = 8u;
-    monMode->ColorCoeffDynamicRanges.SecondChannel = 8u;
-    monMode->ColorCoeffDynamicRanges.ThirdChannel  = 8u;
-    monMode->ColorCoeffDynamicRanges.FourthChannel = 8u;
+    AgxPopulateVideoSignalInfo(Adapter, &monMode->VideoSignalInfo, Width, Height, RefreshHz);
+    monMode->Origin     = D3DKMDT_MCO_DRIVER;
+    monMode->Preference = Preferred ? D3DKMDT_MP_PREFERRED : D3DKMDT_MP_NOTPREFERRED;
+    monMode->ColorBasis = D3DKMDT_CB_SRGB;
+    if (HdrSupported) {
+        monMode->ColorCoeffDynamicRanges.FirstChannel  = 10u;
+        monMode->ColorCoeffDynamicRanges.SecondChannel = 10u;
+        monMode->ColorCoeffDynamicRanges.ThirdChannel  = 10u;
+        monMode->ColorCoeffDynamicRanges.FourthChannel = 2u;
+    } else {
+        monMode->ColorCoeffDynamicRanges.FirstChannel  = 8u;
+        monMode->ColorCoeffDynamicRanges.SecondChannel = 8u;
+        monMode->ColorCoeffDynamicRanges.ThirdChannel  = 8u;
+        monMode->ColorCoeffDynamicRanges.FourthChannel = 8u;
+    }
 
     status = RecommendMonitorModes->pMonitorSourceModeSetInterface->pfnAddMode(
         RecommendMonitorModes->hMonitorSourceModeSet, monMode);
@@ -2050,37 +2492,94 @@ NTSTATUS APIENTRY AgxKmdodIsSupportedVidPn(
         pIsSupportedVidPn->IsVidPnSupported = TRUE;
         return STATUS_SUCCESS;
     }
-    if (numPaths > AGX_KMDOD_MAX_CHILDREN) {
+    if (numPaths > AGX_KMDOD_MAX_CHILDREN ||
+        (adapter->ConnectedChildCount > 0u && numPaths > adapter->ConnectedChildCount)) {
         return STATUS_SUCCESS;
     }
 
-    /* Validate single-source (0 -> 0) topology cleanly */
-    SIZE_T numPathsFromSrc = 0u;
-    status = pVidPnTopologyInterface->pfnGetNumPathsFromSource(
-        hVidPnTopology, AGX_TARGET_INTERNAL_EDP, &numPathsFromSrc);
-    if (status == STATUS_GRAPHICS_SOURCE_NOT_IN_TOPOLOGY) {
+    /* Validate all source -> target paths: strict 1:1 non-cloning bijection, fail-closed
+     * on disconnected external children or out-of-range IDs, and enforce clean 0 -> 0
+     * topology whenever only the built-in panel is connected. */
+    BOOLEAN sourceSeen[AGX_KMDOD_MAX_VIEWS];
+    BOOLEAN targetSeen[AGX_KMDOD_MAX_CHILDREN];
+    RtlZeroMemory(sourceSeen, sizeof(sourceSeen));
+    RtlZeroMemory(targetSeen, sizeof(targetSeen));
+
+    CONST D3DKMDT_VIDPN_PRESENT_PATH *pPath = NULL;
+    CONST D3DKMDT_VIDPN_PRESENT_PATH *pPrev = NULL;
+    SIZE_T seenPaths = 0u;
+    BOOLEAN allValid = TRUE;
+
+    status = pVidPnTopologyInterface->pfnAcquireFirstPathInfo(hVidPnTopology, &pPath);
+    if (status == STATUS_GRAPHICS_DATASET_IS_EMPTY ||
+        status == STATUS_GRAPHICS_NO_MORE_ELEMENTS_IN_DATASET) {
+        pIsSupportedVidPn->IsVidPnSupported = TRUE;
         return STATUS_SUCCESS;
     }
     if (!NT_SUCCESS(status)) {
         AgxDiagRecordFailure(adapter, AGX_DDI_IS_SUPPORTED_VIDPN, status);
         return status;
     }
-    if (numPathsFromSrc != 1u) {
-        return STATUS_SUCCESS;
+
+    while (status != STATUS_GRAPHICS_NO_MORE_ELEMENTS_IN_DATASET &&
+           status != STATUS_GRAPHICS_DATASET_IS_EMPTY &&
+           pPath != NULL) {
+        const D3DDDI_VIDEO_PRESENT_SOURCE_ID srcId = pPath->VidPnSourceId;
+        const D3DDDI_VIDEO_PRESENT_TARGET_ID tgtId = pPath->VidPnTargetId;
+
+        if (srcId >= AGX_KMDOD_MAX_VIEWS ||
+            tgtId >= AGX_KMDOD_MAX_CHILDREN ||
+            !AgxIsChildConnected(adapter, tgtId) ||
+            sourceSeen[srcId] ||
+            targetSeen[tgtId]) {
+            allValid = FALSE;
+        } else if (adapter->ConnectedChildCount <= 1u &&
+                   (srcId != AGX_KMDOD_PANEL_CHILD_UID ||
+                    tgtId != AGX_KMDOD_PANEL_CHILD_UID)) {
+            allValid = FALSE;
+        } else if (adapter->WddmCtrl.initialized &&
+                   !agx_wddm_validate_vidpn_path(&adapter->WddmCtrl, srcId, tgtId)) {
+            allValid = FALSE;
+        } else {
+            sourceSeen[srcId] = TRUE;
+            targetSeen[tgtId] = TRUE;
+            seenPaths++;
+        }
+
+        if (!allValid) {
+            (void)pVidPnTopologyInterface->pfnReleasePathInfo(hVidPnTopology, pPath);
+            pPath = NULL;
+            return STATUS_SUCCESS;
+        }
+
+        pPrev = pPath;
+        pPath = NULL;
+        status = pVidPnTopologyInterface->pfnAcquireNextPathInfo(
+            hVidPnTopology, pPrev, &pPath);
+        (void)pVidPnTopologyInterface->pfnReleasePathInfo(hVidPnTopology, pPrev);
+        pPrev = NULL;
+
+        if (status == STATUS_GRAPHICS_NO_MORE_ELEMENTS_IN_DATASET ||
+            status == STATUS_GRAPHICS_DATASET_IS_EMPTY) {
+            status = STATUS_SUCCESS;
+            break;
+        }
+        if (!NT_SUCCESS(status)) {
+            if (pPath != NULL) {
+                (void)pVidPnTopologyInterface->pfnReleasePathInfo(hVidPnTopology, pPath);
+            }
+            AgxDiagRecordFailure(adapter, AGX_DDI_IS_SUPPORTED_VIDPN, status);
+            return status;
+        }
     }
 
-    D3DDDI_VIDEO_PRESENT_TARGET_ID targetId = D3DDDI_ID_UNINITIALIZED;
-    status = pVidPnTopologyInterface->pfnEnumPathTargetsFromSource(
-        hVidPnTopology, AGX_TARGET_INTERNAL_EDP, 0u, &targetId);
-    if (!NT_SUCCESS(status)) {
-        AgxDiagRecordFailure(adapter, AGX_DDI_IS_SUPPORTED_VIDPN, status);
-        return status;
-    }
-    if (targetId != AGX_KMDOD_PANEL_CHILD_UID) {
-        return STATUS_SUCCESS;
+    if (pPath != NULL) {
+        (void)pVidPnTopologyInterface->pfnReleasePathInfo(hVidPnTopology, pPath);
     }
 
-    pIsSupportedVidPn->IsVidPnSupported = TRUE;
+    if (allValid && seenPaths == numPaths) {
+        pIsSupportedVidPn->IsVidPnSupported = TRUE;
+    }
     return STATUS_SUCCESS;
 }
 
@@ -2154,6 +2653,16 @@ NTSTATUS APIENTRY AgxKmdodEnumVidPnCofuncModality(
     while (status != STATUS_GRAPHICS_NO_MORE_ELEMENTS_IN_DATASET &&
            status != STATUS_GRAPHICS_DATASET_IS_EMPTY &&
            pVidPnPresentPath != NULL) {
+        if (pVidPnPresentPath->VidPnSourceId >= AGX_KMDOD_MAX_VIEWS) {
+            status = STATUS_GRAPHICS_INVALID_VIDEO_PRESENT_SOURCE;
+            break;
+        }
+        if (pVidPnPresentPath->VidPnTargetId >= AGX_KMDOD_MAX_CHILDREN ||
+            !AgxIsChildConnected(adapter, pVidPnPresentPath->VidPnTargetId)) {
+            status = STATUS_GRAPHICS_INVALID_VIDEO_PRESENT_TARGET;
+            break;
+        }
+
         /* 1. Acquire source mode set and check pinned source mode */
         status = pVidPnInterface->pfnAcquireSourceModeSet(
             pEnumCofuncModality->hConstrainingVidPn,
@@ -2191,7 +2700,10 @@ NTSTATUS APIENTRY AgxKmdodEnumVidPnCofuncModality(
                 }
 
                 status = AgxPopulateSourceModeSet(
-                    adapter, pVidPnSourceModeSetInterface, hVidPnSourceModeSet);
+                    adapter,
+                    pVidPnPresentPath->VidPnTargetId,
+                    pVidPnSourceModeSetInterface,
+                    hVidPnSourceModeSet);
                 if (!NT_SUCCESS(status)) {
                     break;
                 }
@@ -2244,6 +2756,7 @@ NTSTATUS APIENTRY AgxKmdodEnumVidPnCofuncModality(
 
                 status = AgxPopulateTargetModeSet(
                     adapter,
+                    pVidPnPresentPath->VidPnTargetId,
                     pVidPnTargetModeSetInterface,
                     hVidPnTargetModeSet,
                     pVidPnPinnedSourceModeInfo);
@@ -2420,8 +2933,22 @@ NTSTATUS APIENTRY AgxKmdodSetVidPnSourceVisibility(
     const ULONG endSrc   = (reqSrc == D3DDDI_ID_ALL) ? AGX_KMDOD_MAX_VIEWS : (reqSrc + 1u);
 
     for (ULONG s = startSrc; s < endSrc; ++s) {
-        adapter->TargetVisible[s] = pSetVidPnSourceVisibility->Visible;
-        if (s == AGX_TARGET_INTERNAL_EDP) {
+        D3DDDI_VIDEO_PRESENT_TARGET_ID tid = adapter->SourceToTarget[s];
+        if (tid >= AGX_KMDOD_MAX_CHILDREN) {
+            if (s == AGX_KMDOD_PANEL_CHILD_UID) {
+                tid = AGX_KMDOD_PANEL_CHILD_UID;
+            } else if (s < AGX_KMDOD_MAX_CHILDREN && AgxIsChildConnected(adapter, s)) {
+                tid = s;
+            } else {
+                adapter->TargetVisible[s] = FALSE;
+                continue;
+            }
+        }
+
+        adapter->TargetVisible[tid]    = pSetVidPnSourceVisibility->Visible;
+        adapter->Children[tid].Visible = pSetVidPnSourceVisibility->Visible;
+
+        if (tid == AGX_KMDOD_PANEL_CHILD_UID) {
             adapter->SourceVisible = pSetVidPnSourceVisibility->Visible;
             if (adapter->WddmCtrl.initialized) {
                 adapter->WddmCtrl.source_visible =
@@ -2433,6 +2960,11 @@ NTSTATUS APIENTRY AgxKmdodSetVidPnSourceVisibility(
                 (adapter->PostDisplayAcquired || adapter->CommitCount > 0u)) {
                 RtlZeroMemory(adapter->PanelSurface.base, adapter->PanelMappedBytes);
             }
+        } else if (!pSetVidPnSourceVisibility->Visible &&
+                   adapter->Children[tid].Surface.base != NULL &&
+                   adapter->Children[tid].FbMappedBytes > 0u) {
+            RtlZeroMemory(adapter->Children[tid].Surface.base,
+                          adapter->Children[tid].FbMappedBytes);
         }
     }
     return STATUS_SUCCESS;
@@ -2478,6 +3010,9 @@ NTSTATUS APIENTRY AgxKmdodCommitVidPn(
     CONST DXGK_VIDPNSOURCEMODESET_INTERFACE *pVidPnSourceModeSetInterface = NULL;
     CONST D3DKMDT_VIDPN_PRESENT_PATH        *pVidPnPresentPath = NULL;
     CONST D3DKMDT_VIDPN_SOURCE_MODE         *pPinnedSourceMode = NULL;
+    BOOLEAN                                  committedTargets[AGX_KMDOD_MAX_CHILDREN];
+
+    RtlZeroMemory(committedTargets, sizeof(committedTargets));
 
     status = adapter->DxgkInterface.DxgkCbQueryVidPnInterface(
         pCommitVidPn->hFunctionalVidPn,
@@ -2502,6 +3037,13 @@ NTSTATUS APIENTRY AgxKmdodCommitVidPn(
 
     if (numPaths == 0u) {
         adapter->VidPnActive = FALSE;
+        for (ULONG cid = 0u; cid < AGX_KMDOD_MAX_CHILDREN; ++cid) {
+            adapter->Children[cid].VidPnActive   = FALSE;
+            adapter->Children[cid].BoundSourceId = D3DDDI_ID_UNINITIALIZED;
+        }
+        for (ULONG s = 0u; s < AGX_KMDOD_MAX_VIEWS; ++s) {
+            adapter->SourceToTarget[s] = D3DDDI_ID_UNINITIALIZED;
+        }
         status = STATUS_SUCCESS;
         goto CommitVidPnExit;
     }
@@ -2511,45 +3053,21 @@ NTSTATUS APIENTRY AgxKmdodCommitVidPn(
     }
 
     for (ULONG srcId = startSrc; srcId < endSrc; ++srcId) {
-        status = pVidPnInterface->pfnAcquireSourceModeSet(
-            pCommitVidPn->hFunctionalVidPn,
-            srcId,
-            &hVidPnSourceModeSet,
-            &pVidPnSourceModeSetInterface);
-        if (!NT_SUCCESS(status)) {
-            goto CommitVidPnExit;
-        }
-
-        status = pVidPnSourceModeSetInterface->pfnAcquirePinnedModeInfo(
-            hVidPnSourceModeSet, &pPinnedSourceMode);
-        if (!NT_SUCCESS(status)) {
-            goto CommitVidPnExit;
-        }
-
-        if (pPinnedSourceMode == NULL) {
-            adapter->VidPnActive = FALSE;
-            (void)pVidPnInterface->pfnReleaseSourceModeSet(
-                pCommitVidPn->hFunctionalVidPn, hVidPnSourceModeSet);
-            hVidPnSourceModeSet = 0;
-            continue;
-        }
-
-        status = AgxIsVidPnSourceModeFieldsValid(adapter, pPinnedSourceMode);
-        if (!NT_SUCCESS(status)) {
-            goto CommitVidPnExit;
-        }
-
         SIZE_T numPathsFromSource = 0u;
         status = pVidPnTopologyInterface->pfnGetNumPathsFromSource(
             hVidPnTopology, srcId, &numPathsFromSource);
         if (status == STATUS_GRAPHICS_SOURCE_NOT_IN_TOPOLOGY || numPathsFromSource == 0u) {
-            adapter->VidPnActive = FALSE;
-            (void)pVidPnSourceModeSetInterface->pfnReleaseModeInfo(
-                hVidPnSourceModeSet, pPinnedSourceMode);
-            pPinnedSourceMode = NULL;
-            (void)pVidPnInterface->pfnReleaseSourceModeSet(
-                pCommitVidPn->hFunctionalVidPn, hVidPnSourceModeSet);
-            hVidPnSourceModeSet = 0;
+            const D3DDDI_VIDEO_PRESENT_TARGET_ID prevT = adapter->SourceToTarget[srcId];
+            if (prevT < AGX_KMDOD_MAX_CHILDREN) {
+                adapter->Children[prevT].VidPnActive   = FALSE;
+                adapter->Children[prevT].BoundSourceId = D3DDDI_ID_UNINITIALIZED;
+                if (prevT == AGX_KMDOD_PANEL_CHILD_UID) {
+                    adapter->VidPnActive = FALSE;
+                }
+            } else if (srcId == AGX_KMDOD_PANEL_CHILD_UID) {
+                adapter->VidPnActive = FALSE;
+            }
+            adapter->SourceToTarget[srcId] = D3DDDI_ID_UNINITIALIZED;
             continue;
         }
         if (!NT_SUCCESS(status)) {
@@ -2566,8 +3084,46 @@ NTSTATUS APIENTRY AgxKmdodCommitVidPn(
         if (!NT_SUCCESS(status)) {
             goto CommitVidPnExit;
         }
-        if (targetId != AGX_KMDOD_PANEL_CHILD_UID) {
+        if (targetId >= AGX_KMDOD_MAX_CHILDREN ||
+            !AgxIsChildConnected(adapter, targetId)) {
             status = STATUS_GRAPHICS_INVALID_VIDEO_PRESENT_TARGET;
+            goto CommitVidPnExit;
+        }
+        if (committedTargets[targetId]) {
+            status = STATUS_GRAPHICS_VIDPN_TOPOLOGY_NOT_SUPPORTED;
+            goto CommitVidPnExit;
+        }
+
+        status = pVidPnInterface->pfnAcquireSourceModeSet(
+            pCommitVidPn->hFunctionalVidPn,
+            srcId,
+            &hVidPnSourceModeSet,
+            &pVidPnSourceModeSetInterface);
+        if (!NT_SUCCESS(status)) {
+            goto CommitVidPnExit;
+        }
+
+        status = pVidPnSourceModeSetInterface->pfnAcquirePinnedModeInfo(
+            hVidPnSourceModeSet, &pPinnedSourceMode);
+        if (!NT_SUCCESS(status)) {
+            goto CommitVidPnExit;
+        }
+
+        if (pPinnedSourceMode == NULL) {
+            adapter->Children[targetId].VidPnActive   = FALSE;
+            adapter->Children[targetId].BoundSourceId = D3DDDI_ID_UNINITIALIZED;
+            adapter->SourceToTarget[srcId]            = D3DDDI_ID_UNINITIALIZED;
+            if (targetId == AGX_KMDOD_PANEL_CHILD_UID) {
+                adapter->VidPnActive = FALSE;
+            }
+            (void)pVidPnInterface->pfnReleaseSourceModeSet(
+                pCommitVidPn->hFunctionalVidPn, hVidPnSourceModeSet);
+            hVidPnSourceModeSet = 0;
+            continue;
+        }
+
+        status = AgxIsVidPnSourceModeFieldsValid(adapter, targetId, pPinnedSourceMode);
+        if (!NT_SUCCESS(status)) {
             goto CommitVidPnExit;
         }
 
@@ -2577,24 +3133,60 @@ NTSTATUS APIENTRY AgxKmdodCommitVidPn(
             goto CommitVidPnExit;
         }
 
-        status = AgxIsVidPnPathFieldsValid(pVidPnPresentPath);
+        status = AgxIsVidPnPathFieldsValid(adapter, pVidPnPresentPath);
         if (!NT_SUCCESS(status)) {
             goto CommitVidPnExit;
         }
 
-        /* Commit validated single-source (0 -> 0) active mode */
-        adapter->ActiveSrcWidth  = pPinnedSourceMode->Format.Graphics.PrimSurfSize.cx;
-        adapter->ActiveSrcHeight = pPinnedSourceMode->Format.Graphics.PrimSurfSize.cy;
-        adapter->ActiveScaling   = pVidPnPresentPath->ContentTransformation.Scaling;
-        adapter->ActiveRotation  = pVidPnPresentPath->ContentTransformation.Rotation;
-        adapter->VidPnActive     = TRUE;
+        /* Commit validated per-child mode state (preserving clean 0 -> 0 mirror on Child 0) */
+        const UINT activeW = pPinnedSourceMode->Format.Graphics.PrimSurfSize.cx;
+        const UINT activeH = pPinnedSourceMode->Format.Graphics.PrimSurfSize.cy;
+        const D3DDDIFORMAT pixFmt = pPinnedSourceMode->Format.Graphics.PixelFormat;
+        const BOOLEAN isHdrMode =
+            (pixFmt == D3DDDIFMT_A2R10G10B10 || pixFmt == D3DDDIFMT_A2B10G10R10) ? TRUE : FALSE;
 
-        if (adapter->PanelSurface.base != NULL &&
-            adapter->PanelMappedBytes > 0u &&
-            (adapter->ActiveSrcWidth < adapter->PanelSurface.width ||
-             adapter->ActiveSrcHeight < adapter->PanelSurface.height)) {
-            /* Clear framebuffer border area for centered scaled modes */
-            RtlZeroMemory(adapter->PanelSurface.base, adapter->PanelMappedBytes);
+        PAGX_KMDOD_CHILD_STATE child = &adapter->Children[targetId];
+        child->ActiveSrcWidth  = activeW;
+        child->ActiveSrcHeight = activeH;
+        child->ActiveScaling   = pVidPnPresentPath->ContentTransformation.Scaling;
+        child->ActiveRotation  = pVidPnPresentPath->ContentTransformation.Rotation;
+        child->VidPnActive     = TRUE;
+        child->HdrActive       = isHdrMode;
+        child->BoundSourceId   = srcId;
+
+        adapter->SourceToTarget[srcId] = targetId;
+        committedTargets[targetId]     = TRUE;
+
+        if (adapter->WddmCtrl.initialized) {
+            const UINT commitHz = (child->NativeRefreshHz >= AGX_EXT_DP_MIN_HZ)
+                                      ? child->NativeRefreshHz
+                                      : AGX_EXT_DP_DEFAULT_HZ;
+            (void)agx_wddm_set_target_mode(&adapter->WddmCtrl,
+                                           targetId,
+                                           activeW,
+                                           activeH,
+                                           commitHz,
+                                           isHdrMode != FALSE);
+        }
+
+        if (targetId == AGX_KMDOD_PANEL_CHILD_UID) {
+            adapter->ActiveSrcWidth  = activeW;
+            adapter->ActiveSrcHeight = activeH;
+            adapter->ActiveScaling   = child->ActiveScaling;
+            adapter->ActiveRotation  = child->ActiveRotation;
+            adapter->VidPnActive     = TRUE;
+
+            if (adapter->PanelSurface.base != NULL &&
+                adapter->PanelMappedBytes > 0u &&
+                (adapter->ActiveSrcWidth < adapter->PanelSurface.width ||
+                 adapter->ActiveSrcHeight < adapter->PanelSurface.height)) {
+                /* Clear framebuffer border area for centered scaled modes */
+                RtlZeroMemory(adapter->PanelSurface.base, adapter->PanelMappedBytes);
+            }
+        } else if (child->Surface.base != NULL &&
+                   child->FbMappedBytes > 0u &&
+                   (activeW < child->Surface.width || activeH < child->Surface.height)) {
+            RtlZeroMemory(child->Surface.base, child->FbMappedBytes);
         }
 
         (void)pVidPnTopologyInterface->pfnReleasePathInfo(
@@ -2652,17 +3244,21 @@ NTSTATUS APIENTRY AgxKmdodUpdateActiveVidPnPresentPath(
 
     AgxDiagTraceDdi(adapter, AGX_DDI_UPDATE_ACTIVE_PATH);
 
-    NTSTATUS status = AgxIsVidPnPathFieldsValid(
-        &pUpdateActiveVidPnPresentPath->VidPnPresentPathInfo);
+    CONST D3DKMDT_VIDPN_PRESENT_PATH *pathInfo =
+        &pUpdateActiveVidPnPresentPath->VidPnPresentPathInfo;
+    NTSTATUS status = AgxIsVidPnPathFieldsValid(adapter, pathInfo);
     if (!NT_SUCCESS(status)) {
         AgxDiagRecordFailure(adapter, AGX_DDI_UPDATE_ACTIVE_PATH, status);
         return status;
     }
 
-    adapter->ActiveScaling =
-        pUpdateActiveVidPnPresentPath->VidPnPresentPathInfo.ContentTransformation.Scaling;
-    adapter->ActiveRotation =
-        pUpdateActiveVidPnPresentPath->VidPnPresentPathInfo.ContentTransformation.Rotation;
+    const D3DDDI_VIDEO_PRESENT_TARGET_ID targetId = pathInfo->VidPnTargetId;
+    adapter->Children[targetId].ActiveScaling  = pathInfo->ContentTransformation.Scaling;
+    adapter->Children[targetId].ActiveRotation = pathInfo->ContentTransformation.Rotation;
+    if (targetId == AGX_KMDOD_PANEL_CHILD_UID) {
+        adapter->ActiveScaling  = pathInfo->ContentTransformation.Scaling;
+        adapter->ActiveRotation = pathInfo->ContentTransformation.Rotation;
+    }
     return STATUS_SUCCESS;
 }
 
@@ -2681,7 +3277,19 @@ NTSTATUS APIENTRY AgxKmdodRecommendMonitorModes(
         AgxDiagRecordFailure(adapter, AGX_DDI_RECOMMEND_MON_MODES, STATUS_UNSUCCESSFUL);
         return STATUS_UNSUCCESSFUL;
     }
-    if (pRecommendMonitorModes->VideoPresentTargetId != AGX_KMDOD_PANEL_CHILD_UID) {
+
+    const D3DDDI_VIDEO_PRESENT_TARGET_ID targetId =
+        pRecommendMonitorModes->VideoPresentTargetId;
+    UINT nativeW = 0u;
+    UINT nativeH = 0u;
+    UINT nativeStride = 0u;
+    UINT nativeHz = 0u;
+    BOOLEAN vrrSupported = FALSE;
+    BOOLEAN hdrSupported = FALSE;
+
+    if (!AgxGetChildNativeGeometry(adapter, targetId, &nativeW, &nativeH,
+                                   &nativeStride, &nativeHz,
+                                   &vrrSupported, &hdrSupported)) {
         AgxDiagRecordFailure(adapter, AGX_DDI_RECOMMEND_MON_MODES,
                              STATUS_GRAPHICS_INVALID_VIDEO_PRESENT_TARGET);
         return STATUS_GRAPHICS_INVALID_VIDEO_PRESENT_TARGET;
@@ -2689,22 +3297,43 @@ NTSTATUS APIENTRY AgxKmdodRecommendMonitorModes(
 
     AgxDiagTraceDdi(adapter, AGX_DDI_RECOMMEND_MON_MODES);
 
-    const UINT nativeW = (adapter->PanelSurface.width > 0u)
-                             ? adapter->PanelSurface.width
-                             : AGX_PANEL_DEFAULT_WIDTH;
-    const UINT nativeH = (adapter->PanelSurface.height > 0u)
-                             ? adapter->PanelSurface.height
-                             : AGX_PANEL_DEFAULT_HEIGHT;
-
-    /* 1. Preferred native Retina panel mode (2560x1664 or 2880x1864) */
+    /* 1. Preferred native mode (with ProMotion/VRR & 10-bit HDR capability where supported) */
     NTSTATUS status = AgxAddOneMonitorMode(
-        pRecommendMonitorModes, nativeW, nativeH, TRUE);
+        adapter, pRecommendMonitorModes, nativeW, nativeH, nativeHz, hdrSupported, TRUE);
     if (!NT_SUCCESS(status)) {
         AgxDiagRecordFailure(adapter, AGX_DDI_RECOMMEND_MON_MODES, status);
         return status;
     }
 
-    /* 2. Clean 16:10 scaled modes (1920x1200, 1680x1050, 1440x900, 1280x800) */
+    if (adapter->HasHardwareVsyncIrq && vrrSupported && nativeHz > AGX_EXT_DP_DEFAULT_HZ) {
+        status = AgxAddOneMonitorMode(
+            adapter, pRecommendMonitorModes, nativeW, nativeH,
+            AGX_EXT_DP_DEFAULT_HZ, hdrSupported, FALSE);
+        if (!NT_SUCCESS(status)) {
+            AgxDiagRecordFailure(adapter, AGX_DDI_RECOMMEND_MON_MODES, status);
+            return status;
+        }
+    }
+
+    /* 2. Standard 16:9 scaled modes for external DP/HDMI monitors */
+    if (targetId != AGX_KMDOD_PANEL_CHILD_UID) {
+        const UINT modeCount169 = (UINT)(sizeof(k_agx_scaled_modes_16_9) /
+                                         sizeof(k_agx_scaled_modes_16_9[0]));
+        for (UINT i = 0u; i < modeCount169; ++i) {
+            const UINT w = k_agx_scaled_modes_16_9[i].Width;
+            const UINT h = k_agx_scaled_modes_16_9[i].Height;
+            if (w <= nativeW && h <= nativeH && (w != nativeW || h != nativeH)) {
+                status = AgxAddOneMonitorMode(
+                    adapter, pRecommendMonitorModes, w, h, nativeHz, hdrSupported, FALSE);
+                if (!NT_SUCCESS(status)) {
+                    AgxDiagRecordFailure(adapter, AGX_DDI_RECOMMEND_MON_MODES, status);
+                    return status;
+                }
+            }
+        }
+    }
+
+    /* 3. Clean 16:10 scaled modes (1920x1200, 1680x1050, 1440x900, 1280x800) */
     const UINT modeCount = (UINT)(sizeof(k_agx_scaled_modes_16_10) /
                                   sizeof(k_agx_scaled_modes_16_10[0]));
     for (UINT i = 0u; i < modeCount; ++i) {
@@ -2712,7 +3341,7 @@ NTSTATUS APIENTRY AgxKmdodRecommendMonitorModes(
         const UINT h = k_agx_scaled_modes_16_10[i].Height;
         if (w <= nativeW && h <= nativeH && (w != nativeW || h != nativeH)) {
             status = AgxAddOneMonitorMode(
-                pRecommendMonitorModes, w, h, FALSE);
+                adapter, pRecommendMonitorModes, w, h, nativeHz, hdrSupported, FALSE);
             if (!NT_SUCCESS(status)) {
                 AgxDiagRecordFailure(adapter, AGX_DDI_RECOMMEND_MON_MODES, status);
                 return status;
@@ -2730,7 +3359,7 @@ NTSTATUS APIENTRY AgxKmdodQueryVidPnHWCapability(
     PAGED_CODE();
 
     PAGX_KMDOD_ADAPTER adapter = (PAGX_KMDOD_ADAPTER)hAdapter;
-    if (pVidPnHWCaps == NULL) {
+    if (adapter == NULL || pVidPnHWCaps == NULL) {
         return STATUS_INVALID_PARAMETER;
     }
     if (pVidPnHWCaps->SourceId >= AGX_KMDOD_MAX_VIEWS) {
@@ -2738,7 +3367,8 @@ NTSTATUS APIENTRY AgxKmdodQueryVidPnHWCapability(
                              STATUS_GRAPHICS_INVALID_VIDEO_PRESENT_SOURCE);
         return STATUS_GRAPHICS_INVALID_VIDEO_PRESENT_SOURCE;
     }
-    if (pVidPnHWCaps->TargetId != AGX_KMDOD_PANEL_CHILD_UID) {
+    if (pVidPnHWCaps->TargetId >= AGX_KMDOD_MAX_CHILDREN ||
+        !AgxIsChildConnected(adapter, pVidPnHWCaps->TargetId)) {
         AgxDiagRecordFailure(adapter, AGX_DDI_QUERY_VIDPN_HW_CAPS,
                              STATUS_GRAPHICS_INVALID_VIDEO_PRESENT_TARGET);
         return STATUS_GRAPHICS_INVALID_VIDEO_PRESENT_TARGET;
@@ -2809,42 +3439,117 @@ NTSTATUS APIENTRY AgxKmdodPresentDisplayOnly(
         return STATUS_SUCCESS;
     }
 
-#if (AGX_KMDOD_MAX_VIEWS > 1)
-    /* Target 1 (External USB-C DisplayPort Alt-Mode): keep Target 0 completely untouched */
-    if (pPresentDisplayOnly->VidPnSourceId == AGX_TARGET_EXTERNAL_DP) {
-        if (!adapter->TargetVisible[AGX_TARGET_EXTERNAL_DP] ||
-            !adapter->WddmCtrl.initialized ||
-            !adapter->WddmCtrl.targets[AGX_TARGET_EXTERNAL_DP].connected ||
-            adapter->ExtDisplaySurface.base == NULL ||
-            adapter->ExtDisplaySurface.width == 0u ||
-            adapter->ExtDisplaySurface.height == 0u) {
+    /* Resolve bound target for VidPnSourceId; external outputs (dcpext0..2) stay
+     * strictly isolated from Target 0 built-in panel presentation. */
+    D3DDDI_VIDEO_PRESENT_TARGET_ID targetId =
+        adapter->SourceToTarget[pPresentDisplayOnly->VidPnSourceId];
+    if (targetId >= AGX_KMDOD_MAX_CHILDREN) {
+        targetId = (pPresentDisplayOnly->VidPnSourceId < AGX_KMDOD_MAX_CHILDREN)
+                       ? pPresentDisplayOnly->VidPnSourceId
+                       : AGX_KMDOD_PANEL_CHILD_UID;
+    }
+
+    if (targetId != AGX_KMDOD_PANEL_CHILD_UID) {
+        if (targetId >= AGX_KMDOD_MAX_CHILDREN ||
+            !AgxIsChildConnected(adapter, targetId) ||
+            !adapter->Children[targetId].Visible) {
             return STATUS_SUCCESS;
         }
+
+        const AGX_KMDOD_CHILD_STATE *child = &adapter->Children[targetId];
+        dcp_surface_desc_t dstSurf = child->Surface;
+        if (dstSurf.base == NULL &&
+            targetId == AGX_KMDOD_EXTDP0_CHILD_UID &&
+            adapter->ExtDisplaySurface.base != NULL) {
+            dstSurf = adapter->ExtDisplaySurface;
+        }
+        if (dstSurf.base == NULL || dstSurf.width == 0u || dstSurf.height == 0u) {
+            return STATUS_SUCCESS;
+        }
+
+        const uint32_t extW =
+            (child->VidPnActive && child->ActiveSrcWidth > 0u &&
+             child->ActiveSrcWidth <= dstSurf.width)
+                ? child->ActiveSrcWidth
+                : dstSurf.width;
+        const uint32_t extH =
+            (child->VidPnActive && child->ActiveSrcHeight > 0u &&
+             child->ActiveSrcHeight <= dstSurf.height)
+                ? child->ActiveSrcHeight
+                : dstSurf.height;
+
         if (pPresentDisplayOnly->pSource == NULL ||
             pPresentDisplayOnly->BytesPerPixel != 4u ||
             pPresentDisplayOnly->Pitch <= 0 ||
             ((ULONG)pPresentDisplayOnly->Pitch & 3u) != 0u ||
-            (ULONGLONG)(ULONG)pPresentDisplayOnly->Pitch <
-                (ULONGLONG)adapter->ExtDisplaySurface.width * 4ULL) {
+            (ULONGLONG)(ULONG)pPresentDisplayOnly->Pitch < (ULONGLONG)extW * 4ULL) {
             return STATUS_INVALID_PARAMETER;
         }
+
         dcp_surface_desc_t extSrc;
         extSrc.base         = pPresentDisplayOnly->pSource;
-        extSrc.width        = adapter->ExtDisplaySurface.width;
-        extSrc.height       = adapter->ExtDisplaySurface.height;
+        extSrc.width        = extW;
+        extSrc.height       = extH;
         extSrc.stride_bytes = (uint32_t)pPresentDisplayOnly->Pitch;
         extSrc.format       = DCP_FMT_B8G8R8X8;
+
+        if (extW < dstSurf.width || extH < dstSurf.height) {
+            const uint32_t offX = (dstSurf.width - extW) / 2u;
+            const uint32_t offY = (dstSurf.height - extH) / 2u;
+            dstSurf.base = (PUCHAR)dstSurf.base +
+                           (SIZE_T)offY * (SIZE_T)dstSurf.stride_bytes +
+                           (SIZE_T)offX * 4u;
+            dstSurf.width  = extW;
+            dstSurf.height = extH;
+        }
+
+        const BOOLEAN extHasDirty = (pPresentDisplayOnly->NumDirtyRects > 0u &&
+                                     pPresentDisplayOnly->pDirtyRect != NULL)
+                                        ? TRUE
+                                        : FALSE;
+        const BOOLEAN extHasMoves = (pPresentDisplayOnly->NumMoves > 0u &&
+                                     pPresentDisplayOnly->pMoves != NULL)
+                                        ? TRUE
+                                        : FALSE;
+        const ULONG extNumMoves = extHasMoves ? pPresentDisplayOnly->NumMoves : 0u;
+        const ULONG extNumDirty = extHasDirty ? pPresentDisplayOnly->NumDirtyRects : 0u;
+
+        if ((extNumMoves > 0u || extNumDirty > 0u) &&
+            extNumMoves <= AGX_KMDOD_STACK_MOVES &&
+            extNumDirty <= AGX_KMDOD_STACK_DIRTY) {
+            dcp_move_rect_t moves[AGX_KMDOD_STACK_MOVES];
+            dcp_rect_t      dirty[AGX_KMDOD_STACK_DIRTY];
+            for (ULONG i = 0u; i < extNumMoves; ++i) {
+                const D3DKMT_MOVE_RECT *wm = &pPresentDisplayOnly->pMoves[i];
+                moves[i].src_x = (wm->SourcePoint.x > 0) ? (uint32_t)wm->SourcePoint.x : 0u;
+                moves[i].src_y = (wm->SourcePoint.y > 0) ? (uint32_t)wm->SourcePoint.y : 0u;
+                moves[i].dst   = AgxWinRectToDcp(&wm->DestRect);
+            }
+            for (ULONG i = 0u; i < extNumDirty; ++i) {
+                dirty[i] = AgxWinRectToDcp(&pPresentDisplayOnly->pDirtyRect[i]);
+            }
+            return dcp_blit_present_moves_and_dirty(
+                       &extSrc,
+                       &dstSurf,
+                       (extNumMoves > 0u) ? moves : NULL,
+                       extNumMoves,
+                       (extNumDirty > 0u) ? dirty : NULL,
+                       extNumDirty,
+                       &adapter->BlitStats)
+                       ? STATUS_SUCCESS
+                       : STATUS_INVALID_PARAMETER;
+        }
+
         dcp_rect_t fullRect;
         fullRect.left   = 0u;
         fullRect.top    = 0u;
-        fullRect.right  = adapter->ExtDisplaySurface.width;
-        fullRect.bottom = adapter->ExtDisplaySurface.height;
+        fullRect.right  = extW;
+        fullRect.bottom = extH;
         return dcp_blit_bgra8_to_10bit_rect(
-                   &extSrc, &adapter->ExtDisplaySurface, &fullRect, &adapter->BlitStats)
+                   &extSrc, &dstSurf, &fullRect, &adapter->BlitStats)
                    ? STATUS_SUCCESS
                    : STATUS_INVALID_PARAMETER;
     }
-#endif
 
     if (!adapter->SourceVisible || adapter->PanelSurface.base == NULL ||
         adapter->PanelSurface.width == 0u || adapter->PanelSurface.height == 0u) {
@@ -3195,14 +3900,14 @@ NTSTATUS APIENTRY AgxDdiGetScanLine(
     }
 
     const D3DDDI_VIDEO_PRESENT_TARGET_ID tid = pGetScanLine->VidPnTargetId;
-    if (tid != AGX_KMDOD_PANEL_CHILD_UID) {
+    if (tid >= AGX_KMDOD_MAX_CHILDREN || !AgxIsChildConnected(adapter, tid)) {
         return STATUS_INVALID_PARAMETER;
     }
 
     bool inVblank = true;
     uint32_t scanLine = 0u;
-    if (!agx_wddm_get_scanline(&adapter->WddmCtrl, AgxQueryNowNs(adapter),
-                               &inVblank, &scanLine)) {
+    if (!agx_wddm_get_target_scanline(&adapter->WddmCtrl, tid, AgxQueryNowNs(adapter),
+                                      &inVblank, &scanLine)) {
         return STATUS_UNSUCCESSFUL;
     }
     pGetScanLine->InVerticalBlank = inVblank ? TRUE : FALSE;

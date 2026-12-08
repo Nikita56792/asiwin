@@ -1097,7 +1097,14 @@ DefinitionBlock ("DSDT.aml", "DSDT", 2, "APPLE", "T604014C", 0x6040)
                     0x0000000000010000)
                 Interrupt (ResourceConsumer, Level, ActiveHigh, Exclusive) { 708 }
             })
-            Method (_STA, 0, NotSerialized) { Return (0x00) }
+            Method (_STA, 0, NotSerialized)
+            {
+                If ((\_SB.AWFL & 0x00000002) == 0)
+                {
+                    Return (0x00)
+                }
+                Return (0x0F)
+            }
         }
 
         Device (AINP)
@@ -1133,7 +1140,14 @@ DefinitionBlock ("DSDT.aml", "DSDT", 2, "APPLE", "T604014C", 0x6040)
                     0x0000000000088000)
                 Interrupt (ResourceConsumer, Level, ActiveHigh, Exclusive) { 776 }
             })
-            Method (_STA, 0, NotSerialized) { Return (0x00) }
+            Method (_STA, 0, NotSerialized)
+            {
+                If ((\_SB.AWFL & 0x00000008) == 0)
+                {
+                    Return (0x00)
+                }
+                Return (0x0F)
+            }
         }
 
         Device (ANS0)
@@ -1170,7 +1184,14 @@ DefinitionBlock ("DSDT.aml", "DSDT", 2, "APPLE", "T604014C", 0x6040)
                     0x000000000000C000)
                 Interrupt (ResourceConsumer, Level, ActiveHigh, Exclusive) { 712 }
             })
-            Method (_STA, 0, NotSerialized) { Return (0x00) }
+            Method (_STA, 0, NotSerialized)
+            {
+                If ((\_SB.AWFL & 0x00000004) == 0)
+                {
+                    Return (0x00)
+                }
+                Return (0x0F)
+            }
         }
 
         Device (AGX0)
@@ -1298,6 +1319,45 @@ DefinitionBlock ("DSDT.aml", "DSDT", 2, "APPLE", "T604014C", 0x6040)
             Name (_HID, "APPL0008")
             Name (_UID, 0)
             Name (_CCA, 1)
+            Name (_CRS, ResourceTemplate ()
+            {
+                QWordMemory (ResourceConsumer, PosDecode, MinFixed, MaxFixed, NonCacheable, ReadWrite,
+                    0x0000000000000000,
+                    0x0000000509188000,
+                    0x000000050918BFFF,
+                    0x0000000000000000,
+                    0x0000000000004000)
+                QWordMemory (ResourceConsumer, PosDecode, MinFixed, MaxFixed, NonCacheable, ReadWrite,
+                    0x0000000000000000,
+                    0x0000000509184000,
+                    0x0000000509187FFF,
+                    0x0000000000000000,
+                    0x0000000000004000)
+                QWordMemory (ResourceConsumer, PosDecode, MinFixed, MaxFixed, NonCacheable, ReadWrite,
+                    0x0000000000000000,
+                    0x0000000509180000,
+                    0x0000000509183FFF,
+                    0x0000000000000000,
+                    0x0000000000004000)
+                QWordMemory (ResourceConsumer, PosDecode, MinFixed, MaxFixed, NonCacheable, ReadWrite,
+                    0x0000000000000000,
+                    0x0000000509198000,
+                    0x000000050919BFFF,
+                    0x0000000000000000,
+                    0x0000000000004000)
+                QWordMemory (ResourceConsumer, PosDecode, MinFixed, MaxFixed, NonCacheable, ReadWrite,
+                    0x0000000000000000,
+                    0x0000000509194000,
+                    0x0000000509197FFF,
+                    0x0000000000000000,
+                    0x0000000000004000)
+                QWordMemory (ResourceConsumer, PosDecode, MinFixed, MaxFixed, NonCacheable, ReadWrite,
+                    0x0000000000000000,
+                    0x0000000509190000,
+                    0x0000000509193FFF,
+                    0x0000000000000000,
+                    0x0000000000004000)
+            })
             Method (_STA, 0, NotSerialized)
             {
                 If ((\_SB.AWFL & 0x00020000) == 0)

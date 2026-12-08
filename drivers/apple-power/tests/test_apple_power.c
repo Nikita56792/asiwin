@@ -1009,6 +1009,8 @@ typedef struct {
     uint32_t active_rdo;
     uint32_t cmd1;
     uint32_t last_executed_cmd;
+    uint8_t  data1[64];
+    size_t   data1_len;
 } mock_pd_hw_t;
 
 static int mock_pd_read(void *ctx, uint8_t addr, uint8_t reg, uint8_t *buf, size_t len)
@@ -1058,6 +1060,11 @@ static int mock_pd_write(void *ctx, uint8_t addr, uint8_t reg, const uint8_t *bu
         uint64_t clr = 0ULL;
         memcpy(&clr, buf, 8u);
         hw->int_event1 &= ~clr;
+        return 0;
+    }
+    if (reg == APPLE_PD_REG_DATA1 && len <= sizeof(hw->data1)) {
+        memcpy(hw->data1, buf, len);
+        hw->data1_len = len;
         return 0;
     }
     if (reg == APPLE_PD_REG_CMD1 && len == 4u) {
@@ -1388,6 +1395,7 @@ typedef struct {
     uint32_t power_status;
     uint32_t lane_mode;
     uint32_t crossbar;
+    uint32_t pipehandler_mux_ctrl;
     uint32_t lane_swap;
     uint32_t dp_aux_ctrl;
     uint32_t dp_hpd_ctrl;
@@ -1431,6 +1439,8 @@ static uint32_t mock_atc_read32(void *ctx, uint32_t offset)
             return hw->lane_mode;
         case APPLE_ATC_REG_CROSSBAR:
             return hw->crossbar;
+        case APPLE_ATC_REG_PIPEHANDLER_MUX_CTRL:
+            return hw->pipehandler_mux_ctrl;
         case APPLE_ATC_REG_LANE_SWAP:
             return hw->lane_swap;
         case APPLE_ATC_REG_DP_AUX_CTRL:
@@ -1490,6 +1500,9 @@ static void mock_atc_write32(void *ctx, uint32_t offset, uint32_t val)
             }
             break;
         }
+        case APPLE_ATC_REG_PIPEHANDLER_MUX_CTRL:
+            hw->pipehandler_mux_ctrl = val;
+            break;
         case APPLE_ATC_REG_LANE_SWAP:
             hw->lane_swap = val;
             break;
@@ -1533,6 +1546,11 @@ static void test_atc_phy_profiles_modes_hpd_and_caps(void)
     assert(m2p != NULL && m2p->port_count == 3u);
     assert(m2m != NULL && m2m->port_count == 3u);
     assert(m4 != NULL && m4->port_count == 2u);
+    assert(m4->ports[0].core_mmio_base == 0x403000000ULL &&
+           m4->ports[0].lpdptx_mmio_base == 0x402A90000ULL &&
+           m4->ports[0].core_mmio_size == 0x58000ULL);
+    assert(m4->ports[1].core_mmio_base == 0x40B000000ULL &&
+           m4->ports[1].lpdptx_mmio_base == 0x40AA90000ULL);
     assert(m4m != NULL && m4m->port_count == 4u);
     assert(m4m->ports[0].core_mmio_base == 0x383000000ULL);
     assert(m4m->ports[1].core_mmio_base == 0x38B000000ULL);
@@ -4798,6 +4816,167 @@ static void test_m4_smc_profiles_irq_filter_and_fw27_charge_limit(void)
     printf("[PASS] test_m4_smc_profiles_irq_filter_and_fw27_charge_limit (T8132/T6040 profiles, SPI 725/999 filter, FW 27.0 zero-size CH0C/CH0B + CHTE cascade)\n");
 }
 
+static void test_m8c_atc_monitor_vdm_tx_and_fpe2_fan(void)
+{
+    /* 1. Real +0x20000/+0x20008/+0x2000C AtcPhy offsets + monitor_only write gating + Mac16,13 T8132 bases */
+    assert(APPLE_ATC_REG_POWER_CTRL == 0x20000u);
+    assert(APPLE_ATC_REG_ACIOPHY_CROSSBAR == 0x20008u && APPLE_ATC_REG_CROSSBAR == 0x20008u);
+    assert(APPLE_ATC_REG_PIPEHANDLER_MUX_CTRL == 0x2000Cu);
+    assert(APPLE_ATC_MMIO_MIN_SIZE == 0x20200ULL);
+    assert(APPLE_SPMI_T8132_NUB_A0_BASE == 0x388908000ULL);
+    assert(APPLE_SPMI_T8132_NUB_A1_BASE == 0x388A08000ULL);
+    assert(apple_spmi_is_aux_mmio_base(0x509184000ULL));
+    assert(apple_spmi_is_aux_mmio_base(0x509180000ULL));
+    assert(apple_spmi_is_aux_mmio_base(0x509194000ULL));
+    assert(apple_spmi_is_aux_mmio_base(0x509190000ULL));
+    assert(apple_spmi_is_aux_mmio_base(0x388904000ULL));
+    assert(apple_spmi_is_aux_mmio_base(0x388900000ULL));
+    assert(apple_spmi_is_aux_mmio_base(0x388A04000ULL));
+    assert(apple_spmi_is_aux_mmio_base(0x388A00000ULL));
+    assert(!apple_spmi_is_aux_mmio_base(0x388908000ULL));
+    assert(!apple_spmi_is_aux_mmio_base(0x235010000ULL));
+
+    mock_atc_hw_t hw;
+    memset(&hw, 0, sizeof(hw));
+    hw.aperture_size = APPLE_ATC_T8132_CORE_MMIO_SIZE;
+    apple_atc_mmio_ops_t atc_ops = {
+        .read32      = mock_atc_read32,
+        .write32     = mock_atc_write32,
+        .udelay      = mock_atc_udelay,
+        .region_size = mock_atc_region_size,
+        .ctx         = &hw
+    };
+
+    /* Monitor-only Port 1: zero MMIO writes while monitor_only == true */
+    apple_atc_phy_t phy1;
+    assert(apple_atc_phy_init_monitor_only(&phy1, APPLE_SOC_T8132, 1u, &atc_ops) == APPLE_ATC_OK);
+    assert(phy1.mmio_available && !phy1.mmio_protected && phy1.monitor_only);
+    assert(hw.mmio_ops_count == 0u);
+
+    apple_atc_config_t cfg = {
+        .mode           = APPLE_ATC_MODE_DP_4LANE,
+        .orientation    = APPLE_ATC_ORIENT_NORMAL,
+        .pin_assignment = APPLE_DP_PIN_C,
+        .link_rate      = APPLE_DP_LINK_RATE_HBR3,
+        .enable_aux     = true
+    };
+    assert(apple_atc_phy_configure(&phy1, &cfg) == APPLE_ATC_OK);
+    assert(apple_atc_phy_set_hpd(&phy1, APPLE_DP_HPD_HIGH) == APPLE_ATC_OK);
+    assert(hw.mmio_ops_count == 0u); /* Software-only tracking while monitor_only == true */
+
+    /* Unlock !monitor_only on non-Port-0 -> real +0x20008 ACIOPHY_CROSSBAR & +0x2000C PIPEHANDLER_MUX_CTRL writes */
+    assert(apple_atc_phy_set_monitor_only(&phy1, false) == APPLE_ATC_OK);
+    assert(!phy1.monitor_only);
+    assert(apple_atc_phy_configure(&phy1, &cfg) == APPLE_ATC_OK);
+    assert(hw.mmio_ops_count > 0u);
+    assert(hw.crossbar == (APPLE_ATC_CROSSBAR_PROTO_DP | APPLE_ATC_CROSSBAR_DP_BOTH_LANES));
+    assert(hw.pipehandler_mux_ctrl == APPLE_ATC_PIPEHANDLER_MUX_DP);
+
+    cfg.mode = APPLE_ATC_MODE_USB3_AND_DP_2LANE;
+    cfg.pin_assignment = APPLE_DP_PIN_D;
+    assert(apple_atc_phy_configure(&phy1, &cfg) == APPLE_ATC_OK);
+    assert(hw.pipehandler_mux_ctrl == APPLE_ATC_PIPEHANDLER_MUX_USB3_DP);
+    assert(apple_atc_phy_power_down(&phy1) == APPLE_ATC_OK);
+    assert(hw.pipehandler_mux_ctrl == APPLE_ATC_PIPEHANDLER_MUX_OFF);
+
+    /* Port 0 tether protection MUST remain immune to set_monitor_only(false)! */
+    apple_atc_phy_t phy0;
+    uint32_t ops_before = hw.mmio_ops_count;
+    assert(apple_atc_phy_init_protected(&phy0, APPLE_SOC_T8132, 0u, &atc_ops) == APPLE_ATC_OK);
+    assert(apple_atc_phy_set_monitor_only(&phy0, false) == APPLE_ATC_OK);
+    assert(phy0.mmio_protected && phy0.monitor_only);
+    assert(apple_atc_phy_configure(&phy0, &cfg) == APPLE_ATC_OK);
+    assert(hw.mmio_ops_count == ops_before);
+
+    /* 2. PD VDM Transmit + DBMa tether guard */
+    mock_pd_hw_t pd_hw;
+    memset(&pd_hw, 0, sizeof(pd_hw));
+    pd_hw.mode   = APPLE_PD_MODE_APP;
+    pd_hw.status = APPLE_PD_STATUS_PLUG_PRESENT | APPLE_PD_STATUS_DATA_ROLE_DFP;
+    apple_pd_i2c_ops_t pd_ops = {
+        .read_reg  = mock_pd_read,
+        .write_reg = mock_pd_write,
+        .ctx       = &pd_hw,
+        .udelay    = NULL
+    };
+
+    apple_ucm_pd_port_t port1;
+    assert(apple_ucm_pd_init(&port1, 1u, APPLE_CD3217_ADDR_PORT1, &pd_ops) == APPLE_PD_OK);
+    assert(apple_ucm_pd_attach_atc_phy(&port1, &phy1) == APPLE_PD_OK);
+
+    uint32_t vdm_hdr = ((uint32_t)APPLE_PD_SVID_DISPLAYPORT << APPLE_PD_VDM_SVID_SHIFT) |
+                       APPLE_PD_VDM_STRUCTURED |
+                       APPLE_PD_VDM_CMD_DP_CONFIGURE;
+    uint32_t vdo0 = APPLE_PD_DP_CFG_SELECT_DP_UFP_D | ((uint32_t)APPLE_DP_PIN_C << APPLE_PD_DP_CFG_PIN_SHIFT);
+    assert(apple_ucm_pd_tx_vdm(&port1, vdm_hdr, &vdo0, 1u) == APPLE_PD_OK);
+    assert(pd_hw.last_executed_cmd == APPLE_PD_CMD_SEND_VDM);
+    assert(pd_hw.data1_len == 9u && pd_hw.data1[0] == 0x10u);
+    assert(port1.mux_mode == APPLE_MUX_DP_4LANE && port1.dp_pin_assignment == APPLE_DP_PIN_C);
+
+    /* Reject VDM TX on DBMa tether port */
+    pd_hw.mode = APPLE_PD_MODE_DBMA;
+    apple_ucm_pd_port_t port0;
+    assert(apple_ucm_pd_init(&port0, 0u, APPLE_CD3217_ADDR_PORT0, &pd_ops) == APPLE_PD_OK);
+    assert(apple_ucm_pd_tx_vdm(&port0, vdm_hdr, &vdo0, 1u) == APPLE_PD_ERR_CMD_FAIL);
+
+    /* 3. SMC smc_write_fan_target() type-aware fpe2 vs flt encoding (ZERO FPU) */
+    mock_smc_hw_t fan_hw;
+    memset(&fan_hw, 0, sizeof(fan_hw));
+    mock_smc_set_u8(&fan_hw, APPLE_SMC_FOURCC('F', 'N', 'u', 'm'), 2u);
+    /* Fan 0 uses fpe2 (14.2 BE), Fan 1 uses flt (IEEE-754 LE) */
+    mock_smc_set_key(&fan_hw, APPLE_SMC_FOURCC('F', '0', 'M', 'n'), APPLE_SMC_TYPE_FPE2, NULL, 2u);
+    {
+        mock_smc_entry_t *e = mock_smc_find(&fan_hw, APPLE_SMC_FOURCC('F', '0', 'M', 'n'));
+        e->data[0] = (uint8_t)(((1200u << 2) >> 8) & 0xFFu);
+        e->data[1] = (uint8_t)((1200u << 2) & 0xFFu);
+    }
+    mock_smc_set_key(&fan_hw, APPLE_SMC_FOURCC('F', '0', 'M', 'x'), APPLE_SMC_TYPE_FPE2, NULL, 2u);
+    {
+        mock_smc_entry_t *e = mock_smc_find(&fan_hw, APPLE_SMC_FOURCC('F', '0', 'M', 'x'));
+        e->data[0] = (uint8_t)(((5800u << 2) >> 8) & 0xFFu);
+        e->data[1] = (uint8_t)((5800u << 2) & 0xFFu);
+    }
+    mock_smc_set_key(&fan_hw, APPLE_SMC_FOURCC('F', '0', 'T', 'g'), APPLE_SMC_TYPE_FPE2, NULL, 2u);
+    mock_smc_set_u8(&fan_hw, APPLE_SMC_FOURCC('F', '0', 'M', 'd'), 0u);
+
+    mock_smc_set_flt_f(&fan_hw, APPLE_SMC_FOURCC('F', '1', 'M', 'n'), 1200.0f);
+    mock_smc_set_flt_f(&fan_hw, APPLE_SMC_FOURCC('F', '1', 'M', 'x'), 5800.0f);
+    mock_smc_set_flt_f(&fan_hw, APPLE_SMC_FOURCC('F', '1', 'T', 'g'), 1200.0f);
+    mock_smc_set_u8(&fan_hw, APPLE_SMC_FOURCC('F', '1', 'M', 'd'), 0u);
+
+    /* Critical temperature 96.5 C triggers fail-safe max RPM (5800) write */
+    mock_smc_set_flt_f(&fan_hw, APPLE_SMC_KEY_TP01, 96.5f);
+
+    apple_smc_transport_ops_t smc_ops = {
+        .send_msg        = mock_smc_send,
+        .recv_msg        = mock_smc_recv,
+        .shmem_read      = mock_smc_shmem_read,
+        .shmem_write     = mock_smc_shmem_write,
+        .on_notification = mock_smc_on_note,
+        .ctx             = &fan_hw
+    };
+    apple_smc_dev_t smc;
+    assert(apple_smc_init(&smc, &smc_ops) == APPLE_SMC_OK);
+
+    apple_fan_ctrl_t fctrl;
+    assert(apple_fan_ctrl_init(&fctrl, &smc, NULL) == APPLE_SMC_OK);
+    assert(fctrl.fan_count == 2u);
+    assert(apple_fan_ctrl_step(&fctrl, &smc, NULL) == APPLE_SMC_OK);
+
+    /* Verify F0Tg written as 2-byte fpe2 (5800 << 2 = 23200 = 0x5AA0) */
+    mock_smc_entry_t *f0tg = mock_smc_find(&fan_hw, APPLE_SMC_FOURCC('F', '0', 'T', 'g'));
+    assert(f0tg != NULL && f0tg->size == 2u);
+    assert((((uint16_t)f0tg->data[0] << 8) | f0tg->data[1]) == (uint16_t)(5800u << 2));
+
+    /* Verify F1Tg written as 4-byte IEEE-754 flt (5800) */
+    mock_smc_entry_t *f1tg = mock_smc_find(&fan_hw, APPLE_SMC_FOURCC('F', '1', 'T', 'g'));
+    uint32_t decoded_f1 = 0u;
+    assert(f1tg != NULL && f1tg->size == 4u);
+    assert(apple_smc_decode_flt_u32(f1tg->data, &decoded_f1) && decoded_f1 == 5800u);
+
+    printf("[PASS] test_m8c_atc_monitor_vdm_tx_and_fpe2_fan (AtcPhy +0x20000/+0x20008/+0x2000C, monitor_only, VDM TX, fpe2/flt F*Tg, Mac16,13 T8132 + SPMI aux guard)\n");
+}
+
 int main(void)
 {
     test_dvfs_t6041_and_multisoc();
@@ -4827,6 +5006,7 @@ int main(void)
     test_dvfs_t8112_3492_and_el2_cppc_coexistence();
     test_spmi_ace3_usbc_pd_and_fail_closed();
     test_m4_smc_profiles_irq_filter_and_fw27_charge_limit();
+    test_m8c_atc_monitor_vdm_tx_and_fpe2_fan();
     printf("ALL APPLE-POWER TIER 1 TESTS PASSED.\n");
     return 0;
 }

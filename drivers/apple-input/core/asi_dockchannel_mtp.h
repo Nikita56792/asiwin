@@ -39,6 +39,13 @@
 #define ASI_T6041_DART_MTP_SIZE        0xC000ULL
 #define ASI_T6041_DART_MTP_IRQ         775u
 
+/* Apple T8132 (M4 / Mac16,13) DockChannel MTP Addresses */
+#define ASI_T8132_DC_MTP_IRQ_BASE      0x394B14000ULL /* reg[1], 0x1000 */
+#define ASI_T8132_DC_MTP_CFG_BASE      0x394B30000ULL /* reg[2], 0x1000 */
+#define ASI_T8132_DC_MTP_DATA_BASE     0x394B34000ULL /* reg[3], 0x1000 */
+#define ASI_T8132_MTP_ASC_BASE         0x394600000ULL /* reg[0], 0x88000 */
+#define ASI_T8132_MTP_ASC_MBOX_OFFSET  ASI_ASC_MBOX_OFFSET_DEFAULT
+
 /* Apple T8112 (M2 / Mac14,2) DockChannel MTP Addresses & IRQs */
 #define ASI_T8112_DC_MTP_IRQ_BASE      0x24EB14000ULL /* reg[1], 0x1000 */
 #define ASI_T8112_DC_MTP_CFG_BASE      0x24EB30000ULL /* reg[2], 0x1000 */

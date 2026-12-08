@@ -16,7 +16,7 @@ Signature="$WINDOWS NT$"
 Class=MEDIA
 ClassGuid={4d36e96c-e325-11ce-bfc1-08002be10318}
 Provider=%ProviderName%
-DriverVer=12/08/2026,1.0.0.16
+DriverVer=12/08/2026,1.0.0.17
 CatalogFile=AppleAudio.cat
 PnpLockdown=1
 
@@ -83,6 +83,10 @@ AddInterface=%KSCATEGORY_AUDIO%,    %KSNAME_Microphone%, AppleAudio.I.Microphone
 AddInterface=%KSCATEGORY_CAPTURE%,  %KSNAME_Microphone%, AppleAudio.I.Microphone
 AddInterface=%KSCATEGORY_REALTIME%, %KSNAME_Microphone%, AppleAudio.I.Microphone
 AddInterface=%KSCATEGORY_TOPOLOGY%, %KSNAME_Microphone%, AppleAudio.I.Microphone
+AddInterface=%KSCATEGORY_AUDIO%,    %KSNAME_HdmiAudio%,  AppleAudio.I.Hdmi
+AddInterface=%KSCATEGORY_RENDER%,   %KSNAME_HdmiAudio%,  AppleAudio.I.Hdmi
+AddInterface=%KSCATEGORY_REALTIME%, %KSNAME_HdmiAudio%,  AppleAudio.I.Hdmi
+AddInterface=%KSCATEGORY_TOPOLOGY%, %KSNAME_HdmiAudio%,  AppleAudio.I.Hdmi
 
 [AppleAudio.I.Speaker]
 AddReg=AppleAudio.I.Speaker.AddReg
@@ -111,6 +115,15 @@ HKR,,FriendlyName,,%AppleAudio.Mic.FriendlyName%
 HKR,EP\0,%PKEY_AudioEndpoint_Association%,,%KSNODETYPE_ANY%
 HKR,EP\0,%PKEY_AudioEndpoint_Supports_EventDriven_Mode%,0x00010001,0x1
 
+[AppleAudio.I.Hdmi]
+AddReg=AppleAudio.I.Hdmi.AddReg
+
+[AppleAudio.I.Hdmi.AddReg]
+HKR,,CLSID,,%Proxy.CLSID%
+HKR,,FriendlyName,,%AppleAudio.Hdmi.FriendlyName%
+HKR,EP\0,%PKEY_AudioEndpoint_Association%,,%KSNODETYPE_ANY%
+HKR,EP\0,%PKEY_AudioEndpoint_Supports_EventDriven_Mode%,0x00010001,0x1
+
 [SourceDisksFiles]
 AppleAudio.sys=1
 
@@ -125,6 +138,7 @@ DiskName               = "Apple Silicon ACX Audio Driver Disk"
 KSNAME_Speaker         = "AppleSpeakerRender0"
 KSNAME_Headphone       = "AppleHeadphoneRender0"
 KSNAME_Microphone      = "AppleMicCapture0"
+KSNAME_HdmiAudio       = "AppleHdmiAudioRender0"
 Proxy.CLSID            = "{17CCA71B-ECD7-11D0-B908-00A0C9223196}"
 KSCATEGORY_AUDIO       = "{6994AD04-93EF-11D0-A3CC-00A0C9223196}"
 KSCATEGORY_RENDER      = "{65E8773E-8F56-11D0-A3B9-00A0C9223196}"
@@ -148,3 +162,4 @@ AppleAudio.ServiceDesc         = "Apple Silicon ACX Audio Driver with Speaker Pr
 AppleAudio.Speaker.FriendlyName   = "MacBook Speakers (Apple Silicon)"
 AppleAudio.Headphone.FriendlyName = "MacBook 3.5mm Headphones (CS42L84)"
 AppleAudio.Mic.FriendlyName       = "MacBook Microphone Array / Headset Mic (Apple Silicon)"
+AppleAudio.Hdmi.FriendlyName      = "Apple Silicon HDMI / DisplayPort Audio"

@@ -96,15 +96,32 @@ typedef enum brcm_ring_id {
 /* Broadcom WLC IOCTL command IDs */
 #define BRCM_WLC_UP                     2U
 #define BRCM_WLC_DOWN                   3U
+#define BRCM_WLC_SET_BCNPRD             16U
+#define BRCM_WLC_SET_DTIMPRD            18U
 #define BRCM_WLC_SET_INFRA              20U
 #define BRCM_WLC_SET_AUTH               22U
 #define BRCM_WLC_SET_SSID               26U
 #define BRCM_WLC_DISASSOC               52U
+#define BRCM_WLC_SET_ROAM_TRIGGER       55U
+#define BRCM_WLC_SET_ROAM_DELTA         57U
 #define BRCM_WLC_SET_WSEC               134U
 #define BRCM_WLC_SET_WPA_AUTH           165U
 #define BRCM_WLC_SET_SCAN_CHANNEL_TIME  185U
+#define BRCM_WLC_SCB_DEAUTH_FOR_REASON  201U
 #define BRCM_WLC_GET_VAR                262U
 #define BRCM_WLC_SET_VAR                263U
+
+/* Broadcom D11AC/D11AX chanspec encoding bits */
+#define BRCM_CHSPEC_CH_MASK             0x00FFU
+#define BRCM_CHSPEC_BAND_MASK           0xC000U
+#define BRCM_CHSPEC_BAND_2G             0x0000U
+#define BRCM_CHSPEC_BAND_6G             0x8000U
+#define BRCM_CHSPEC_BAND_5G             0xC000U
+#define BRCM_CHSPEC_BW_MASK             0x3800U
+#define BRCM_CHSPEC_BW_20               0x1000U
+#define BRCM_CHSPEC_BW_40               0x1800U
+#define BRCM_CHSPEC_BW_80               0x2000U
+#define BRCM_CHSPEC_BW_160              0x2800U
 
 /* Broadcom WSEC / WPA_AUTH / MFP / Crypto constants */
 #define BRCM_WSEC_NONE                  0x0000U
@@ -116,7 +133,11 @@ typedef enum brcm_ring_id {
 #define BRCM_WPA_AUTH_WPA_PSK           0x0004U
 #define BRCM_WPA_AUTH_WPA2_UNSPECIFIED  0x0040U
 #define BRCM_WPA_AUTH_WPA2_PSK          0x0080U
+#define BRCM_WPA_AUTH_WPA2_1X_SHA256    0x1000U
+#define BRCM_WPA_AUTH_WPA2_PSK_SHA256   0x8000U
 #define BRCM_WPA_AUTH_SAE               0x40000U
+#define BRCM_WPA_AUTH_OWE               0x100000U
+#define BRCM_WPA_AUTH_WPA3_ENT_192      0x200000U
 
 #define BRCM_MFP_NONE                   0U
 #define BRCM_MFP_CAPABLE                1U
@@ -135,6 +156,9 @@ typedef enum brcm_ring_id {
 #define BRCM_CRYPTO_ALGO_AES_CCM256     12U
 #define BRCM_CRYPTO_ALGO_AES_GCM256     13U
 #define BRCM_CRYPTO_ALGO_BIP_CMAC_128   14U
+#define BRCM_CRYPTO_ALGO_BIP_GMAC_128   15U
+#define BRCM_CRYPTO_ALGO_BIP_GMAC_256   16U
+#define BRCM_CRYPTO_ALGO_BIP_CMAC_256   17U
 
 #define BRCM_WSEC_PRIMARY_KEY           (1U << 1)
 #define BRCM_WSEC_KEY_WIRE_SIZE         164U
@@ -158,14 +182,21 @@ typedef enum brcm_ring_id {
 #define BRCM_EV_DEAUTH                  5U
 #define BRCM_EV_DEAUTH_IND              6U
 #define BRCM_EV_ASSOC                   7U
+#define BRCM_EV_ASSOC_IND               8U
+#define BRCM_EV_REASSOC_IND             10U
 #define BRCM_EV_DISASSOC_IND            12U
 #define BRCM_EV_LINK                    16U
 #define BRCM_EV_SCAN_COMPLETE           26U
 #define BRCM_EV_PSK_SUP                 46U
 #define BRCM_EV_IF                      54U
+#define BRCM_EV_PFN_NET_FOUND           55U
+#define BRCM_EV_ACTION_FRAME            59U
+#define BRCM_EV_ACTION_FRAME_COMPLETE   60U
 #define BRCM_EV_ESCAN_RESULT            69U
 #define BRCM_EV_ASSOC_REQ_IE            87U
 #define BRCM_EV_ASSOC_RESP_IE           88U
+#define BRCM_EV_EXT_AUTH_REQ            187U
+#define BRCM_EV_EXT_AUTH_FRAME_RX       188U
 /* Upstream Linux brcmfmac/wcc/core.c: BRCMF_WCC_E_LAST = 213 -> DIV_ROUND_UP(213, 8) = 27.
  * BCM4387/4388 WCC firmware enforces a minimum length check on event_msgs (>= 27 bytes). */
 #define BRCM_EVENTING_MASK_LEN          27U
@@ -220,15 +251,61 @@ typedef enum brcm_ring_id {
 #define BRCM_WDI_TLV_SET_CIPHER_KEY_INFO        0x0052U
 #define BRCM_WDI_TLV_DELETE_CIPHER_KEY_INFO     0x0053U
 #define BRCM_WDI_TLV_LINK_STATE_CHANGE_PARAMS   0x0056U
+#define BRCM_WDI_TLV_WAKE_PACKET_BITMAP_PATTERN 0x005BU
+#define BRCM_WDI_TLV_WAKE_PACKET_MAGIC_PACKET   0x005CU
+#define BRCM_WDI_TLV_WAKE_PACKET_IPV4_TCP_SYN   0x005DU
+#define BRCM_WDI_TLV_WAKE_PACKET_IPV6_TCP_SYN   0x005EU
+#define BRCM_WDI_TLV_WAKE_PACKET_EAPOL_REQ_ID   0x005FU
+#define BRCM_WDI_TLV_WAKE_PACKET_PATTERN_REMOVE 0x0060U
+#define BRCM_WDI_TLV_P2P_LISTEN_STATE           0x0081U
+#define BRCM_WDI_TLV_P2P_CHANNEL_NUMBER         0x0082U
 #define BRCM_WDI_TLV_SET_RADIO_STATE            0x00A0U
 #define BRCM_WDI_TLV_RADIO_STATE                0x00A1U
+#define BRCM_WDI_TLV_START_AP_PARAMETERS        0x00ABU
 #define BRCM_WDI_TLV_NEED_PEER_CLEANUP          0x00B4U
 #define BRCM_WDI_TLV_DISASSOC_IND_PARAMETERS    0x00BCU
+#define BRCM_WDI_TLV_SEND_ACTION_FRAME_PARAMS   0x00BFU
 #define BRCM_WDI_TLV_ALLOWED_BSSIDS_LIST        0x00C2U
+#define BRCM_WDI_TLV_NLO_CONFIG                 0x00DAU
 #define BRCM_WDI_TLV_CIPHER_KEY_GCMP_KEY        0x012FU
+#define BRCM_WDI_TLV_SAE_INDICATION_TYPE        0x014BU
+#define BRCM_WDI_TLV_SAE_STATUS                 0x014CU
+#define BRCM_WDI_TLV_SAE_COMMIT_RESPONSE        0x014DU
+#define BRCM_WDI_TLV_SAE_CONFIRM_RESPONSE       0x014EU
+#define BRCM_WDI_TLV_SAE_REQUEST_TYPE           0x014FU
+#define BRCM_WDI_TLV_SAE_COMMIT_PARAMS          0x0150U
+#define BRCM_WDI_TLV_SAE_CONFIRM_PARAMS         0x0151U
+#define BRCM_WDI_TLV_SAE_FINITE_CYCLIC_GROUP    0x0152U
+#define BRCM_WDI_TLV_SAE_SCALAR                 0x0153U
+#define BRCM_WDI_TLV_SAE_ELEMENT                0x0154U
+#define BRCM_WDI_TLV_SAE_ANTI_CLOGGING_TOKEN    0x0155U
+#define BRCM_WDI_TLV_SAE_SEND_CONFIRM           0x0156U
+#define BRCM_WDI_TLV_SAE_CONFIRM                0x0157U
+#define BRCM_WDI_TLV_CIPHER_KEY_CCMP_256_KEY    0x0163U
 #define BRCM_WDI_TLV_CIPHER_KEY_GCMP_256_KEY    0x0164U
+#define BRCM_WDI_TLV_CIPHER_KEY_BIP_GMAC_256_KEY 0x0165U
 #define BRCM_WDI_TLV_BAND_CHANNEL_LIST          0x016EU
 #define BRCM_WDI_TLV_LINK_INFO                  0x0204U
+
+/* WDI SAE Indication & Request Types (dot11wdi.h / wditypes.hpp) */
+#define BRCM_WDI_SAE_IND_COMMIT_PARAMS_NEEDED   0U
+#define BRCM_WDI_SAE_IND_COMMIT_RESPONSE        1U
+#define BRCM_WDI_SAE_IND_CONFIRM_RESPONSE       2U
+#define BRCM_WDI_SAE_IND_ERROR                  3U
+
+#define BRCM_WDI_SAE_REQ_COMMIT                 0U
+#define BRCM_WDI_SAE_REQ_CONFIRM                1U
+#define BRCM_WDI_SAE_REQ_FAILURE                2U
+
+/* Broadcom WoWLAN wake bitmasks ("wowl" iovar) */
+#define BRCM_WOWL_MAGIC_PKT                     0x0001U
+#define BRCM_WOWL_NET_PATTERN                   0x0002U
+#define BRCM_WOWL_DISASSOC                      0x0004U
+#define BRCM_WOWL_BCN_LOSS                      0x0010U
+#define BRCM_WOWL_GTK_FAILURE                   0x0040U
+#define BRCM_WOWL_EAP_ID_REQ                    0x0080U
+#define BRCM_WOWL_TCP_SYN                       0x0100U
+#define BRCM_WOWL_PFN_FOUND                     0x0200U
 
 /* WDI Authentication Algorithms (WDI_AUTH_ALGORITHM) */
 #define BRCM_WDI_AUTH_OPEN                      1U
@@ -252,6 +329,9 @@ typedef enum brcm_ring_id {
 #define BRCM_WDI_CIPHER_GCMP                    8U
 #define BRCM_WDI_CIPHER_GCMP_256                9U
 #define BRCM_WDI_CIPHER_CCMP_256                10U
+#define BRCM_WDI_CIPHER_BIP_GMAC_128            11U
+#define BRCM_WDI_CIPHER_BIP_GMAC_256            12U
+#define BRCM_WDI_CIPHER_BIP_CMAC_256            13U
 
 /* WDI Cipher Key Types & Directions */
 #define BRCM_WDI_KEY_TYPE_PAIRWISE              1U
@@ -467,7 +547,164 @@ typedef struct brcm_connect_params {
     uint8_t  mfp_from_rsne;      /* MFP derived directly from RSNE (0/1/2) */
     uint8_t  bip_suite[4];       /* Optional 4-byte group mgmt cipher suite (00:0F:AC:xx) */
     bool     has_bip_suite;
+    uint32_t wdi_auth_algo;      /* Exact BRCM_WDI_AUTH_* selected for connect/roam */
+    uint32_t wdi_cipher_algo;    /* Exact BRCM_WDI_CIPHER_* selected for unicast */
+    uint32_t wdi_mcast_mgmt_cipher; /* Exact BIP cipher (0=none, 6/11/12/13) */
+    uint8_t  band;               /* BRCM_BAND_2G / 5G / 6G (0 = unknown) */
+    bool     is_roam;            /* WDI ConnectionSettings.RoamRequest */
 } brcm_connect_params_t;
+
+/* WPA3-SAE External Auth Request (BRCM_EV_EXT_AUTH_REQ = 187) & Auth Frame (188) */
+#define BRCM_SAE_MAX_SCALAR_BYTES       64U
+#define BRCM_SAE_MAX_ELEMENT_BYTES      128U
+#define BRCM_SAE_MAX_TOKEN_BYTES        64U
+#define BRCM_SAE_MAX_CONFIRM_BYTES      64U
+#define BRCM_SAE_MAX_PASS_BYTES         64U
+#define BRCM_SAE_MAX_FRAME_BYTES        384U
+
+typedef struct brcm_ext_auth_req {
+    uint16_t version;
+    uint16_t action;             /* 0 = start, 1 = abort */
+    uint8_t  bssid[6];
+    uint8_t  ssid[BRCM_MSGBUF_MAX_SSID_LEN];
+    uint8_t  ssid_len;
+    uint32_t akm;
+    uint8_t  pmkid[16];
+    bool     has_pmkid;
+} brcm_ext_auth_req_t;
+
+typedef struct brcm_sae_auth_frame {
+    uint16_t auth_alg;           /* 3 = SAE */
+    uint16_t auth_seq;           /* 1 = Commit, 2 = Confirm */
+    uint16_t status_code;        /* 0 = success, 76 = anti-clogging token required */
+    uint16_t group_id;           /* Commit: e.g. 19 (NIST P-256) */
+    uint16_t send_confirm;       /* Confirm: send-confirm counter */
+    uint8_t  token[BRCM_SAE_MAX_TOKEN_BYTES];
+    uint16_t token_len;
+    uint8_t  scalar[BRCM_SAE_MAX_SCALAR_BYTES];
+    uint16_t scalar_len;
+    uint8_t  element[BRCM_SAE_MAX_ELEMENT_BYTES];
+    uint16_t element_len;
+    uint8_t  confirm[BRCM_SAE_MAX_CONFIRM_BYTES];
+    uint16_t confirm_len;
+} brcm_sae_auth_frame_t;
+
+typedef struct brcm_wdi_sae_params {
+    uint8_t  bssid[6];
+    bool     has_bssid;
+    uint32_t request_type;       /* BRCM_WDI_SAE_REQ_COMMIT / CONFIRM / FAILURE */
+    uint32_t status_code;        /* 802.11 status code or WDI error */
+    uint16_t group_id;           /* Finite cyclic group (e.g. 19) */
+    uint16_t send_confirm;       /* Confirm anti-replay counter */
+    uint8_t  scalar[BRCM_SAE_MAX_SCALAR_BYTES];
+    uint16_t scalar_len;
+    uint8_t  element[BRCM_SAE_MAX_ELEMENT_BYTES];
+    uint16_t element_len;
+    uint8_t  token[BRCM_SAE_MAX_TOKEN_BYTES];
+    uint16_t token_len;
+    uint8_t  confirm[BRCM_SAE_MAX_CONFIRM_BYTES];
+    uint16_t confirm_len;
+    uint8_t  pmkid[16];
+    bool     has_pmkid;
+} brcm_wdi_sae_params_t;
+
+/* Configurable Roaming Policy */
+typedef struct brcm_roam_policy {
+    bool     roam_off;           /* false = autonomous + WDI roaming enabled */
+    int32_t  roam_trigger_dbm;   /* RSSI threshold e.g. -75 dBm */
+    uint32_t roam_delta_db;      /* Minimum candidate RSSI improvement e.g. 10 dB */
+    uint32_t roam_scan_period_s; /* Background roam scan cadence in seconds */
+} brcm_roam_policy_t;
+
+/* SoftAP / Hotspot / Wi-Fi Direct GO Parameters */
+typedef struct brcm_softap_params {
+    uint8_t  ssid[BRCM_MSGBUF_MAX_SSID_LEN];
+    uint8_t  ssid_len;
+    uint32_t beacon_period;      /* Default 100 TU */
+    uint32_t dtim_period;        /* Default 1 */
+    uint16_t chanspec;           /* Target D11AC/AX chanspec */
+    uint8_t  channel;
+    uint8_t  band;               /* BRCM_BAND_2G / 5G / 6G */
+    uint32_t wsec;
+    uint32_t wpa_auth;
+    uint32_t mfp;
+    uint32_t wdi_auth_algo;
+    bool     exclude_unencrypted;
+    bool     allow_11b;
+} brcm_softap_params_t;
+
+typedef struct brcm_ap_assoc_resp {
+    uint8_t  peer_mac[6];
+    bool     has_peer_mac;
+    uint16_t status_code;        /* 0 = accept, non-zero = reject */
+    uint16_t aid;                /* 0xC001.. */
+    uint16_t capability;
+    uint8_t  ies[256];
+    uint16_t ies_len;
+} brcm_ap_assoc_resp_t;
+
+/* Wi-Fi Direct (P2P) Listen & Action Frame TX */
+#define BRCM_ACTION_FRAME_MAX_BODY      512U
+
+typedef struct brcm_p2p_listen_params {
+    uint8_t  listen_state;       /* 0 = off, 1 = listen */
+    uint16_t chanspec;           /* e.g. social channel 1/6/11 (2.4 GHz) */
+    uint8_t  channel;
+    uint8_t  band;
+    uint32_t dwell_ms;           /* Default 200 ms */
+} brcm_p2p_listen_params_t;
+
+typedef struct brcm_action_frame_params {
+    uint8_t  peer_mac[6];
+    uint8_t  bssid[6];
+    bool     has_peer_mac;
+    bool     has_bssid;
+    uint16_t chanspec;
+    uint32_t dwell_ms;
+    uint8_t  dialog_token;
+    bool     is_response;
+    uint8_t  body[BRCM_ACTION_FRAME_MAX_BODY];
+    uint16_t body_len;
+} brcm_action_frame_params_t;
+
+/* Preferred Network Offload (PNO / NLO) & WoWLAN Patterns */
+#define BRCM_PNO_MAX_NETWORKS           8U
+#define BRCM_WOL_MAX_PATTERNS           8U
+#define BRCM_WOL_MAX_MASK_BYTES         32U
+#define BRCM_WOL_MAX_PATTERN_BYTES      128U
+
+#define BRCM_WOL_KIND_BITMAP            1U
+#define BRCM_WOL_KIND_MAGIC             2U
+#define BRCM_WOL_KIND_IPV4_TCP_SYN      3U
+#define BRCM_WOL_KIND_IPV6_TCP_SYN      4U
+#define BRCM_WOL_KIND_EAPOL_REQ_ID      5U
+
+typedef struct brcm_pno_network {
+    uint8_t ssid[BRCM_MSGBUF_MAX_SSID_LEN];
+    uint8_t ssid_len;
+    bool    hidden;
+} brcm_pno_network_t;
+
+typedef struct brcm_pno_params {
+    uint32_t           count;
+    brcm_pno_network_t networks[BRCM_PNO_MAX_NETWORKS];
+    uint32_t           fast_scan_period_s;
+    uint32_t           fast_scan_iterations;
+    uint32_t           slow_scan_period_s;
+    int32_t            min_rssi_dbm;
+    bool               enabled;
+} brcm_pno_params_t;
+
+typedef struct brcm_wol_pattern {
+    uint32_t pattern_id;
+    uint8_t  kind;               /* BRCM_WOL_KIND_* */
+    uint16_t offset;
+    uint16_t mask_len;
+    uint16_t pattern_len;
+    uint8_t  mask[BRCM_WOL_MAX_MASK_BYTES];
+    uint8_t  pattern[BRCM_WOL_MAX_PATTERN_BYTES];
+    bool     active;
+} brcm_wol_pattern_t;
 
 typedef struct brcm_wsec_key {
     uint32_t key_index;
@@ -801,6 +1038,162 @@ brcm_status_t brcm_msgbuf_cmd_configure_wifi6e(brcm_msgbuf_t            *mb,
                                                uint8_t                   ifidx,
                                                const brcm_wifi6e_caps_t *caps,
                                                uint32_t                 *out_cmds_submitted);
+
+/* Chanspec helpers supporting 2.4 GHz, 5 GHz, and Wi-Fi 6E 6 GHz (WDI_BAND_ID_6000) */
+uint16_t brcm_chanspec_encode(uint32_t wdi_band_id, uint8_t channel, uint32_t bw_mhz);
+uint32_t brcm_chanspec_to_wdi_band(uint16_t chanspec);
+uint32_t brcm_band_to_wdi_band(uint8_t band);
+
+/* WPA3-SAE Commit/Confirm, Mgmt TX, External Auth & Passphrase helpers */
+brcm_status_t brcm_msgbuf_parse_ext_auth_req(const brcm_wl_event_t *evt,
+                                             brcm_ext_auth_req_t   *out_req);
+
+brcm_status_t brcm_msgbuf_parse_sae_auth_frame(const uint8_t         *frame,
+                                               size_t                 frame_len,
+                                               brcm_sae_auth_frame_t *out_sae);
+
+brcm_status_t brcm_wdi_parse_sae_auth_params(const uint8_t         *tlv_buf,
+                                             size_t                 tlv_len,
+                                             brcm_wdi_sae_params_t *out_params);
+
+brcm_status_t brcm_sae_build_auth_frame(const brcm_wdi_sae_params_t *params,
+                                        uint8_t                     *out_frame,
+                                        size_t                       out_cap,
+                                        size_t                      *out_len);
+
+brcm_status_t brcm_wdi_build_sae_auth_params_needed(const uint8_t                bssid[6],
+                                                    uint32_t                     ind_type,
+                                                    const brcm_sae_auth_frame_t *rx_frame,
+                                                    uint32_t                     sae_status,
+                                                    uint8_t                     *out_buf,
+                                                    size_t                       out_cap,
+                                                    size_t                      *out_len);
+
+brcm_status_t brcm_wdi_build_sae_auth_status(const uint8_t bssid[6],
+                                             uint32_t      sae_status,
+                                             uint8_t      *out_buf,
+                                             size_t        out_cap,
+                                             size_t       *out_len);
+
+brcm_status_t brcm_msgbuf_cmd_mgmt_tx(brcm_msgbuf_t *mb,
+                                      uint8_t        ifidx,
+                                      const uint8_t  bssid[6],
+                                      uint16_t       chanspec,
+                                      uint32_t       dwell_ms,
+                                      const uint8_t *frame,
+                                      size_t         frame_len,
+                                      uint16_t      *out_trans_id);
+
+brcm_status_t brcm_msgbuf_cmd_ext_auth_status(brcm_msgbuf_t *mb,
+                                              uint8_t        ifidx,
+                                              const uint8_t  bssid[6],
+                                              uint16_t       status_code,
+                                              const uint8_t *pmkid_opt,
+                                              uint16_t      *out_trans_id);
+
+brcm_status_t brcm_msgbuf_cmd_set_sae_password(brcm_msgbuf_t *mb,
+                                               uint8_t        ifidx,
+                                               const uint8_t *password,
+                                               size_t         password_len,
+                                               uint16_t      *out_trans_id);
+
+/* Roaming policy & WDI_TASK_ROAM re-association */
+void brcm_roam_default_policy(brcm_roam_policy_t *policy);
+
+brcm_status_t brcm_msgbuf_cmd_set_roam_policy(brcm_msgbuf_t            *mb,
+                                              uint8_t                   ifidx,
+                                              const brcm_roam_policy_t *policy,
+                                              uint32_t                 *out_cmds_submitted);
+
+brcm_status_t brcm_msgbuf_cmd_reassoc(brcm_msgbuf_t               *mb,
+                                      const brcm_connect_params_t *params,
+                                      uint16_t                    *out_trans_id);
+
+/* SoftAP / Hotspot / Wi-Fi Direct GO state machine */
+brcm_status_t brcm_wdi_parse_start_ap_req(const uint8_t        *tlv_buf,
+                                          size_t                tlv_len,
+                                          brcm_softap_params_t *out_ap);
+
+brcm_status_t brcm_wdi_parse_ap_assoc_resp_req(const uint8_t        *tlv_buf,
+                                               size_t                tlv_len,
+                                               brcm_ap_assoc_resp_t *out_resp);
+
+brcm_status_t brcm_msgbuf_cmd_start_ap(brcm_msgbuf_t              *mb,
+                                       uint8_t                     ifidx,
+                                       const brcm_softap_params_t *ap,
+                                       uint32_t                   *out_cmds_submitted);
+
+brcm_status_t brcm_msgbuf_cmd_stop_ap(brcm_msgbuf_t *mb,
+                                      uint8_t        ifidx,
+                                      uint32_t      *out_cmds_submitted);
+
+brcm_status_t brcm_msgbuf_cmd_send_ap_assoc_resp(brcm_msgbuf_t              *mb,
+                                                 uint8_t                     ifidx,
+                                                 const brcm_ap_assoc_resp_t *resp,
+                                                 uint16_t                   *out_trans_id);
+
+/* Wi-Fi Direct (P2P) Listen & Action Frame TX */
+brcm_status_t brcm_wdi_parse_p2p_listen_req(const uint8_t            *tlv_buf,
+                                            size_t                    tlv_len,
+                                            brcm_p2p_listen_params_t *out_listen);
+
+brcm_status_t brcm_wdi_parse_action_frame_req(const uint8_t              *tlv_buf,
+                                              size_t                      tlv_len,
+                                              bool                        is_response,
+                                              brcm_action_frame_params_t *out_af);
+
+brcm_status_t brcm_msgbuf_cmd_p2p_listen(brcm_msgbuf_t                  *mb,
+                                         uint8_t                         ifidx,
+                                         const brcm_p2p_listen_params_t *listen,
+                                         uint32_t                       *out_cmds_submitted);
+
+brcm_status_t brcm_msgbuf_cmd_send_action_frame(brcm_msgbuf_t                    *mb,
+                                                uint8_t                           ifidx,
+                                                const brcm_action_frame_params_t *af,
+                                                uint16_t                         *out_trans_id);
+
+/* PNO (Preferred Network Offload), WoWLAN patterns & S0ix retention */
+brcm_status_t brcm_wdi_parse_pno_req(const uint8_t     *tlv_buf,
+                                     size_t             tlv_len,
+                                     brcm_pno_params_t *out_pno);
+
+brcm_status_t brcm_wdi_parse_wol_pattern_req(const uint8_t      *tlv_buf,
+                                             size_t              tlv_len,
+                                             brcm_wol_pattern_t *out_pat);
+
+brcm_status_t brcm_wdi_parse_wol_remove_req(const uint8_t *tlv_buf,
+                                            size_t         tlv_len,
+                                            uint32_t      *out_pattern_id);
+
+brcm_status_t brcm_msgbuf_cmd_pno_start(brcm_msgbuf_t           *mb,
+                                        uint8_t                  ifidx,
+                                        const brcm_pno_params_t *pno,
+                                        uint32_t                *out_cmds_submitted);
+
+brcm_status_t brcm_msgbuf_cmd_pno_stop(brcm_msgbuf_t *mb,
+                                       uint8_t        ifidx,
+                                       uint16_t      *out_trans_id);
+
+brcm_status_t brcm_msgbuf_cmd_wowl_add_pattern(brcm_msgbuf_t            *mb,
+                                               uint8_t                   ifidx,
+                                               const brcm_wol_pattern_t *pat,
+                                               uint16_t                 *out_trans_id);
+
+brcm_status_t brcm_msgbuf_cmd_wowl_remove_pattern(brcm_msgbuf_t *mb,
+                                                  uint8_t        ifidx,
+                                                  uint32_t       pattern_id,
+                                                  uint16_t      *out_trans_id);
+
+brcm_status_t brcm_msgbuf_cmd_wowl_configure(brcm_msgbuf_t *mb,
+                                             uint8_t        ifidx,
+                                             uint32_t       wowl_flags,
+                                             uint32_t      *out_cmds_submitted);
+
+brcm_status_t brcm_msgbuf_cmd_wowl_clear(brcm_msgbuf_t *mb,
+                                         uint8_t        ifidx,
+                                         uint32_t      *out_cmds_submitted);
+
+bool brcm_msgbuf_check_s0ix_alive(const brcm_msgbuf_t *mb);
 
 /* Download one chunk or an entire Apple CLM (.clmb) / TxCap (.txcb) blob via SET_VAR */
 brcm_status_t brcm_msgbuf_cmd_download_blob_chunk(brcm_msgbuf_t          *mb,

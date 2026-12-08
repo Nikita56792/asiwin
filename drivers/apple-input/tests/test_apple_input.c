@@ -15,6 +15,7 @@
 #include "asi_spi_hid.h"
 #include "asi_dockchannel_mtp.h"
 #include "asi_hid_ptp.h"
+#include "asi_actuator_accel.h"
 
 static int g_tests_run = 0;
 static int g_tests_failed = 0;
@@ -4395,8 +4396,11 @@ static void test_m4_soc_board_profiles_bars_and_offsets(void)
         asi_input_resolve_board_profile(NULL, "Mac16,1", NULL, 0u, 0u, 0x39EB14000ULL);
     CHECK(p613 != NULL && p613 == p713 && p613->soc_id == ASI_INPUT_SOC_T8132);
     CHECK(p613->asc_mbox_offset == 0x8000ULL);
+    CHECK(p613->dc_irq_base == ASI_T8132_DC_MTP_IRQ_BASE && p613->asc_base == ASI_T8132_MTP_ASC_BASE);
     CHECK(p613->tp_width_hmm == 11500u && p613->tp_height_hmm == 7600u);
     CHECK(p615 != NULL && p615->soc_id == ASI_INPUT_SOC_T8132);
+    CHECK(p615->dc_data_base == ASI_T8132_DC_MTP_DATA_BASE);
+    CHECK(asi_input_resolve_board_profile(NULL, NULL, NULL, 0u, 0u, ASI_T8132_DC_MTP_IRQ_BASE)->soc_id == ASI_INPUT_SOC_T8132);
     CHECK(p615->tp_width_hmm == 13000u && p615->tp_height_hmm == 8100u);
     CHECK(p604 != NULL && p604->soc_id == ASI_INPUT_SOC_T8132);
     CHECK(strcmp(p604->board_id, "j604") == 0);
@@ -4451,6 +4455,194 @@ static void test_m4_soc_board_profiles_bars_and_offsets(void)
     CHECK(sim_asc.a2i_ep == ASI_RTKIT_EP_MGMT);
 }
 
+/* ==========================================================================
+ * Test 30: Force Touch / Taptic Engine Actuator (M8a)
+ * ========================================================================== */
+
+static void test_actuator_haptic_mtp_tx_features_and_pressure(void)
+{
+    size_t desc_len = 0u;
+    const uint8_t *desc = asi_hid_actuator_get_descriptor(&desc_len);
+    CHECK(desc != NULL && desc_len >= 40u);
+    CHECK(desc[0] == 0x05u && desc[1] == 0x0Eu); /* Usage Page (Haptics) */
+
+    asi_actuator_state_t st;
+    asi_actuator_init(&st);
+    CHECK(st.enabled && st.auto_feedback && st.gain_pct == 100u);
+
+    /* Feature Get/Set (Report ID 0x54, 6 bytes) */
+    uint8_t fbuf[ASI_ACTUATOR_HID_FEATURE_SIZE];
+    size_t flen = 0u;
+    CHECK(asi_actuator_get_feature(&st, ASI_ACTUATOR_REPORT_ID_FEATURE, fbuf, sizeof(fbuf), &flen) == ASI_OK);
+    CHECK(flen == ASI_ACTUATOR_HID_FEATURE_SIZE && fbuf[0] == ASI_ACTUATOR_REPORT_ID_FEATURE && fbuf[1] == 100u);
+
+    fbuf[1] = 75u;  /* 75% gain */
+    fbuf[2] = 1u;   /* auto_feedback */
+    asi_put_le16(fbuf + 3u, 150u);
+    fbuf[5] = ASI_ACTUATOR_FLAG_AUTO_FEEDBACK | ASI_ACTUATOR_FLAG_DEEP_DETENT | ASI_ACTUATOR_FLAG_RELEASE_TICK | 0x80u;
+    CHECK(asi_actuator_set_feature(&st, ASI_ACTUATOR_REPORT_ID_FEATURE, fbuf, sizeof(fbuf)) == ASI_OK);
+    CHECK(st.gain_pct == 75u && st.press_threshold == 150u);
+
+    /* HID Haptic Output Report -> MTP actuator command -> 84B DockChannel packet */
+    uint8_t hid_out[ASI_ACTUATOR_HID_OUTPUT_SIZE];
+    hid_out[0] = ASI_ACTUATOR_REPORT_ID_OUTPUT;
+    asi_put_le16(hid_out + 1u, ASI_HAPTIC_HID_WAVE_CLICK);
+    hid_out[3] = 80u; /* intensity 80% */
+    hid_out[4] = 2u;  /* repeat 2 */
+    asi_put_le16(hid_out + 5u, 20u); /* 20 ms */
+
+    asi_actuator_cmd_t cmd;
+    CHECK(asi_actuator_parse_hid_output(&st, ASI_ACTUATOR_REPORT_ID_OUTPUT, hid_out, sizeof(hid_out), &cmd) == ASI_OK);
+    CHECK(cmd.cmd == ASI_ACTUATOR_CMD_TRIGGER && cmd.waveform == ASI_ACTUATOR_WAVE_CLICK &&
+          cmd.intensity_pct == 80u && cmd.repeat_count == 2u && cmd.duration_ms == 20u);
+
+    uint8_t mtp_rep[ASI_ACTUATOR_MTP_OUTPUT_SIZE];
+    CHECK(asi_actuator_encode_mtp_report(&cmd, st.gain_pct, mtp_rep) == ASI_OK);
+    CHECK(mtp_rep[0] == ASI_ACTUATOR_REPORT_ID_OUTPUT && mtp_rep[1] == ASI_ACTUATOR_CMD_TRIGGER);
+    CHECK(mtp_rep[2] == ASI_ACTUATOR_WAVE_CLICK && mtp_rep[3] == 60u); /* 80% * 75% = 60% */
+    CHECK(mtp_rep[4] == 2u && asi_get_le16(mtp_rep + 5u) == 20u);
+
+    uint8_t pkt[ASI_REAL_DCHID_ACTUATOR_PKT_SIZE];
+    CHECK(asi_dchid_build_real_actuator_packet_ex(ASI_REAL_DCHID_IF_ACTUATOR, 9u, mtp_rep, pkt) == ASI_OK);
+    CHECK(pkt[0] == 8u && pkt[1] == ASI_REAL_DCHID_CH_CMD &&
+          asi_get_le16(pkt + 2u) == 72u && pkt[4] == 9u && pkt[5] == ASI_REAL_DCHID_IF_ACTUATOR);
+    CHECK(pkt[8] == ASI_REAL_DCHID_FLAGS_SET_OUTPUT && asi_get_le16(pkt + 10u) == 64u);
+
+    uint32_t sum = 0u;
+    for (size_t i = 0u; i < ASI_REAL_DCHID_ACTUATOR_PKT_SIZE; i += 4u) {
+        sum += asi_get_le32(pkt + i);
+    }
+    CHECK(sum == 0xFFFFFFFFu);
+
+    /* Streaming RX feed of actuator ACK */
+    asi_real_dchid_rx_t rx;
+    asi_real_dchid_rx_reset(&rx);
+    size_t consumed = 0u;
+    asi_real_dchid_pkt_t parsed;
+    CHECK(asi_real_dchid_rx_feed(&rx, pkt, sizeof(pkt), &consumed, &parsed) == ASI_COMPLETE);
+    CHECK(consumed == sizeof(pkt));
+    CHECK(asi_dchid_is_real_actuator_ack(&parsed, ASI_REAL_DCHID_IF_ACTUATOR));
+    CHECK(!asi_dchid_is_real_actuator_ack(&parsed, ASI_REAL_DCHID_IF_KBD));
+
+    /* Force Touch pressure hysteresis (click -> deep press -> release tick) */
+    asi_actuator_cmd_t pcmd;
+    CHECK(!asi_actuator_eval_pressure(&st, 100u, false, 100u, &pcmd));
+    CHECK(asi_actuator_eval_pressure(&st, 160u, true, 120u, &pcmd));
+    CHECK(pcmd.waveform == ASI_ACTUATOR_WAVE_CLICK);
+    st.trigger_count++;
+    CHECK(asi_actuator_eval_pressure(&st, 360u, true, 140u, &pcmd));
+    CHECK(pcmd.waveform == ASI_ACTUATOR_WAVE_DEEP_PRESS);
+    st.trigger_count++;
+    CHECK(asi_actuator_eval_pressure(&st, 50u, false, 160u, &pcmd));
+    CHECK(pcmd.waveform == ASI_ACTUATOR_WAVE_TICK);
+
+    /* Input status report & RX status */
+    uint8_t rx_stat[8] = { ASI_ACTUATOR_REPORT_ID_INPUT, 0x03u, 0xC8u, 0x00u, 0x00u, 0x00u, 0x00u, 0x00u };
+    CHECK(asi_actuator_parse_rx_status(&st, rx_stat, sizeof(rx_stat)) == ASI_OK);
+    CHECK(st.rx_status_count == 1u && st.last_fw_state == 0x03u && st.last_pressure == 200u);
+    uint8_t in_rep[ASI_ACTUATOR_MTP_INPUT_SIZE];
+    size_t in_len = 0u;
+    CHECK(asi_actuator_build_input_report(&st, in_rep, &in_len) == ASI_OK && in_len == ASI_ACTUATOR_MTP_INPUT_SIZE);
+    CHECK(in_rep[0] == ASI_ACTUATOR_REPORT_ID_INPUT && in_rep[2] == 75u);
+}
+
+/* ==========================================================================
+ * Test 31: Accelerometer/Gyrometer HID Sensors & SPU/EL2 Arbitration (M8a)
+ * ========================================================================== */
+
+static void test_motion_sensors_and_telemetry_arbitration(void)
+{
+    size_t mlen = 0u;
+    const uint8_t *m_all   = asi_hid_motion_get_descriptor(ASI_MOTION_MASK_ALL, &mlen);
+    CHECK(m_all != NULL && mlen > 200u && m_all[0] == 0x05u && m_all[1] == 0x20u);
+    const uint8_t *m_accel = asi_hid_motion_get_descriptor(ASI_MOTION_MASK_ACCEL, &mlen);
+    CHECK(m_accel != NULL && mlen > 100u);
+    const uint8_t *m_gyro  = asi_hid_motion_get_descriptor(ASI_MOTION_MASK_GYRO, &mlen);
+    CHECK(m_gyro != NULL && mlen > 100u);
+    CHECK(asi_hid_motion_get_descriptor(ASI_MOTION_MASK_NONE, &mlen) == NULL && mlen == 0u);
+    CHECK(asi_motion_input_report_max_size(ASI_MOTION_MASK_ALL) == ASI_MOTION_ACCEL_INPUT_REPORT_SIZE);
+
+    asi_motion_state_t ms;
+    asi_motion_init(&ms);
+
+    /* Feature Get/Set for Accel (0x12) & Gyro (0x13) */
+    uint8_t fbuf[ASI_MOTION_FEATURE_REPORT_SIZE];
+    size_t flen = 0u;
+    CHECK(asi_motion_get_feature(&ms, ASI_MOTION_ACCEL_REPORT_ID, fbuf, sizeof(fbuf), &flen) == ASI_OK);
+    CHECK(flen == ASI_MOTION_FEATURE_REPORT_SIZE && fbuf[0] == ASI_MOTION_ACCEL_REPORT_ID);
+    asi_put_le32(fbuf + 5u, 20u); /* 20 ms */
+    asi_put_le16(fbuf + 9u, 50u); /* 50 mg sensitivity */
+    CHECK(asi_motion_set_feature(&ms, ASI_MOTION_ACCEL_REPORT_ID, fbuf, sizeof(fbuf)) == ASI_OK);
+    CHECK(ms.accel_report_interval_ms == 20u && ms.accel_change_sens_mg == 50u);
+
+    /* Decode raw 12B sample (0, 0, +4096 LSB = 1000 mg; +1024 LSB gyro = 62500 mdps) */
+    uint8_t raw12[ASI_ACCEL_RAW12_SIZE];
+    memset(raw12, 0, sizeof(raw12));
+    asi_put_le16(raw12 + 4u, 4096u);  /* Z accel = +1.000 G -> 1000 mg */
+    asi_put_le16(raw12 + 6u, 1024u);  /* X gyro = 62500 mdps (62.5 deg/s) */
+    asi_motion_sample_t samp;
+    CHECK(asi_motion_decode_accel_sample(&ms, raw12, sizeof(raw12), &samp) == ASI_OK);
+    CHECK(samp.accel_valid && samp.gyro_valid);
+    CHECK(samp.accel_mg[2] == 1000 && samp.gyro_mdps[0] == 62500);
+
+    /* Decode 0xC1 milli24 sample + 0xC0 tp-accel sample */
+    uint8_t c1[ASI_ACCEL_MILLI24_SIZE];
+    memset(c1, 0, sizeof(c1));
+    c1[0] = ASI_ACCEL_MILLI24_REPORT_ID;
+    asi_put_le32(c1 + 4u, (uint32_t)(-500));
+    asi_put_le32(c1 + 12u, 1000u);
+    asi_put_le32(c1 + 20u, 250000u);
+    CHECK(asi_motion_decode_accel_sample(&ms, c1, sizeof(c1), &samp) == ASI_OK);
+    CHECK(samp.accel_mg[0] == -500 && samp.accel_mg[2] == 1000 && samp.gyro_mdps[1] == 250000);
+
+    /* Input report & sensitivity threshold gating */
+    uint8_t arep[ASI_MOTION_ACCEL_INPUT_REPORT_SIZE];
+    uint8_t grep[ASI_MOTION_GYRO_INPUT_REPORT_SIZE];
+    size_t alen = 0u, glen = 0u;
+    CHECK(asi_motion_should_report_accel(&ms, samp.accel_mg));
+    CHECK(asi_motion_build_accel_input(&ms, samp.accel_mg, true, ASI_SENSOR_EVENT_DATA_UPDATED, arep, &alen) == ASI_OK);
+    CHECK(alen == ASI_MOTION_ACCEL_INPUT_REPORT_SIZE && arep[0] == ASI_MOTION_ACCEL_REPORT_ID && arep[1] == ASI_SENSOR_STATE_READY);
+    CHECK(asi_motion_build_gyro_input(&ms, samp.gyro_mdps, true, ASI_SENSOR_EVENT_DATA_UPDATED, grep, &glen) == ASI_OK);
+    CHECK(glen == ASI_MOTION_GYRO_INPUT_REPORT_SIZE && grep[0] == ASI_MOTION_GYRO_REPORT_ID && grep[1] == ASI_SENSOR_STATE_READY);
+
+    int32_t small_delta[3] = { -490, 0, 1005 }; /* < 50 mg delta -> suppressed */
+    CHECK(!asi_motion_should_report_accel(&ms, small_delta));
+    int32_t big_delta[3] = { -400, 0, 1005 };   /* 100 mg delta >= 50 mg -> emit */
+    CHECK(asi_motion_should_report_accel(&ms, big_delta));
+
+    /* SPU/SMC ALS & Lid decode + 0xF4008000 EL2 fallback arbitration */
+    uint8_t spu_als[5] = { ASI_STM_SPU_REPORT_ALS_ID, 0xA0u, 0x01u, 0x00u, 0x00u }; /* 416 lux */
+    uint8_t spu_lid[2] = { ASI_STM_SPU_REPORT_LID_ID, 1u };
+    bool is_als = false, is_lid = false, lid_closed = false;
+    uint32_t lux = 0u;
+    CHECK(asi_sensor_decode_stm_als_lid(spu_als, sizeof(spu_als), &is_als, &lux, &is_lid, &lid_closed) == ASI_OK);
+    CHECK(is_als && !is_lid && lux == 416u);
+    CHECK(asi_sensor_decode_stm_als_lid(spu_lid, sizeof(spu_lid), &is_als, &lux, &is_lid, &lid_closed) == ASI_OK);
+    CHECK(is_lid && !is_als && lid_closed);
+
+    asi_sensor_arb_input_t arb_in;
+    asi_sensor_arb_result_t arb_out;
+    memset(&arb_in, 0, sizeof(arb_in));
+    arb_in.prefer_native  = true;
+    arb_in.el2_als_lux    = 250u;
+    arb_in.el2_lid_raw    = 0u;
+    arb_in.el2_hinge_ddeg = 1150u;
+    /* Without SPU/SMC, falls back cleanly to 0xF4008000 EL2 shim */
+    asi_sensor_arbitrate_telemetry(&arb_in, &arb_out);
+    CHECK(arb_out.als_source == ASI_SENSOR_SRC_EL2_SHIM && arb_out.als_lux == 250u);
+    CHECK(arb_out.lid_source == ASI_SENSOR_SRC_EL2_SHIM && arb_out.lid_valid && !arb_out.lid_closed);
+    CHECK(arb_out.hinge_ddeg == 1150u);
+
+    /* With SPU valid + prefer_native, promotes SPU native */
+    arb_in.spu_als_valid  = true;
+    arb_in.spu_als_lux    = 416u;
+    arb_in.spu_lid_valid  = true;
+    arb_in.spu_lid_closed = true;
+    asi_sensor_arbitrate_telemetry(&arb_in, &arb_out);
+    CHECK(arb_out.als_source == ASI_SENSOR_SRC_SPU_NATIVE && arb_out.als_lux == 416u);
+    CHECK(arb_out.lid_source == ASI_SENSOR_SRC_SPU_NATIVE && arb_out.lid_closed);
+}
+
 int main(void)
 {
     printf("=== AppleInput Multi-Transport Tier 1 Host Unit Tests ===\n");
@@ -4483,6 +4675,8 @@ int main(void)
     RUN_TEST(test_block2_fn_esc_live_toggle_and_persistence_contract);
     RUN_TEST(test_block2_globe_standalone_tap_chord_suppression_and_caps_led_regression);
     RUN_TEST(test_m4_soc_board_profiles_bars_and_offsets);
+    RUN_TEST(test_actuator_haptic_mtp_tx_features_and_pressure);
+    RUN_TEST(test_motion_sensors_and_telemetry_arbitration);
 
     printf("\nSummary: %d/%d test suites passed.\n",
            g_tests_run - g_tests_failed, g_tests_run);

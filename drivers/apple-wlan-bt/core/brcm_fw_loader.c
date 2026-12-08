@@ -1254,6 +1254,59 @@ bool brcm_fw_find_4388_candidate(
         }
     }
 
+    /* Phase 1b: Live Apple M4 Mac16,13 / J715AP module-instance ("kos" / "kos-X0") fallback */
+    {
+        static const char * const k_m4_mod_instances[] = { "kos", "kos-X0" };
+        for (size_t i = 0U; i < (sizeof(k_m4_mod_instances) / sizeof(k_m4_mod_instances[0])); i++) {
+            const char *c = k_m4_mod_instances[i];
+            switch (kind) {
+            case BRCM_FW_BLOB_WLAN_FW:
+                if (brcm_probe_fmt_1("AppleWlanBt\\firmware\\brcm\\brcmfmac4388c2-pcie.apple,", c, ".bin", probe_fn, probe_ctx, out_matched, out_cap) ||
+                    brcm_probe_fmt_1("AppleWlanBt\\firmware\\brcm\\brcmfmac4388c2-pcie.apple,", c, ".trx", probe_fn, probe_ctx, out_matched, out_cap) ||
+                    brcm_probe_fmt_1("brcm\\brcmfmac4388c2-pcie.apple,", c, ".bin", probe_fn, probe_ctx, out_matched, out_cap) ||
+                    brcm_probe_fmt_5("AppleWlanBt\\firmware\\bcm4388-c2\\wifi\\C-4388__s-C2\\", c, "", "", ".trx", probe_fn, probe_ctx, out_matched, out_cap)) {
+                    return true;
+                }
+                break;
+            case BRCM_FW_BLOB_WLAN_NVRAM:
+                if (brcm_probe_fmt_1("AppleWlanBt\\firmware\\brcm\\brcmfmac4388c2-pcie.apple,", c, ".txt", probe_fn, probe_ctx, out_matched, out_cap) ||
+                    brcm_probe_fmt_1("brcm\\brcmfmac4388c2-pcie.apple,", c, ".txt", probe_fn, probe_ctx, out_matched, out_cap) ||
+                    brcm_probe_fmt_5("AppleWlanBt\\firmware\\bcm4388-c2\\wifi\\C-4388__s-C2\\P-", c, "", "", "_M-WLMT_V-u__m-4.9.txt", probe_fn, probe_ctx, out_matched, out_cap)) {
+                    return true;
+                }
+                break;
+            case BRCM_FW_BLOB_WLAN_CLM:
+                if (brcm_probe_fmt_1("AppleWlanBt\\firmware\\brcm\\brcmfmac4388c2-pcie.apple,", c, ".clmb", probe_fn, probe_ctx, out_matched, out_cap) ||
+                    brcm_probe_fmt_1("AppleWlanBt\\firmware\\brcm\\brcmfmac4388c2-pcie.apple,", c, ".clm_blob", probe_fn, probe_ctx, out_matched, out_cap) ||
+                    brcm_probe_fmt_1("brcm\\brcmfmac4388c2-pcie.apple,", c, ".clmb", probe_fn, probe_ctx, out_matched, out_cap)) {
+                    return true;
+                }
+                break;
+            case BRCM_FW_BLOB_WLAN_TXCAP:
+                if (brcm_probe_fmt_1("AppleWlanBt\\firmware\\brcm\\brcmfmac4388c2-pcie.apple,", c, ".txcb", probe_fn, probe_ctx, out_matched, out_cap) ||
+                    brcm_probe_fmt_1("AppleWlanBt\\firmware\\brcm\\brcmfmac4388c2-pcie.apple,", c, ".txcap_blob", probe_fn, probe_ctx, out_matched, out_cap) ||
+                    brcm_probe_fmt_1("brcm\\brcmfmac4388c2-pcie.apple,", c, ".txcb", probe_fn, probe_ctx, out_matched, out_cap)) {
+                    return true;
+                }
+                break;
+            case BRCM_FW_BLOB_BT_FW:
+                if (brcm_probe_fmt_1("brcm\\brcmbt4388c2-apple,", c, "-u.bin", probe_fn, probe_ctx, out_matched, out_cap) ||
+                    brcm_probe_fmt_1("AppleWlanBt\\firmware\\brcm\\brcmbt4388c2-apple,", c, "-u.bin", probe_fn, probe_ctx, out_matched, out_cap) ||
+                    brcm_probe_fmt_1("brcm\\brcmbt4388c2-apple,", c, ".bin", probe_fn, probe_ctx, out_matched, out_cap)) {
+                    return true;
+                }
+                break;
+            case BRCM_FW_BLOB_BT_PTB:
+                if (brcm_probe_fmt_1("brcm\\brcmbt4388c2-apple,", c, "-u.ptb", probe_fn, probe_ctx, out_matched, out_cap) ||
+                    brcm_probe_fmt_1("AppleWlanBt\\firmware\\brcm\\brcmbt4388c2-apple,", c, "-u.ptb", probe_fn, probe_ctx, out_matched, out_cap) ||
+                    brcm_probe_fmt_1("brcm\\brcmbt4388c2-apple,", c, ".ptb", probe_fn, probe_ctx, out_matched, out_cap)) {
+                    return true;
+                }
+                break;
+            }
+        }
+    }
+
     /* Phase 2: Generic brcmfmac4388c2-pcie.* / brcmbt4388c2-pcie.* fallbacks */
     static const char * const k_gen_wlan_fw[] = {
         "AppleWlanBt\\firmware\\brcm\\brcmfmac4388c2-pcie.bin",

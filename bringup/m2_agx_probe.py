@@ -866,6 +866,16 @@ def parse_sgx_node(adt: AdtNode, chip_id: int | None = None) -> dict[str, Any]:
     rtkit_vm_size = sgx.prop_u64("rtkit-private-vm-region-size")
     interrupts = sgx.prop_u32_list("interrupts")
 
+    # G16 / T8132 optional carveout & firmware metadata (live Mac16,13 IODT)
+    l2_base, l2_size = _extract_region_pair(sgx, "gfx-shared-l2-region-base", "gfx-shared-l2-region-size")
+    data_base, data_size = _extract_region_pair(sgx, "gfx-data-base", "gfx-data-size")
+    ro_base, ro_size = _extract_region_pair(sgx, "gfx-data-shared-ro-base", "gfx-data-shared-ro-size")
+    g16_extra_regions = {
+        "gfx-shared-l2-region": {"base": l2_base, "base_hex": _hex(l2_base), "size": l2_size, "size_hex": _hex(l2_size)},
+        "gfx-data": {"base": data_base, "base_hex": _hex(data_base), "size": data_size, "size_hex": _hex(data_size)},
+        "gfx-data-shared-ro": {"base": ro_base, "base_hex": _hex(ro_base), "size": ro_size, "size_hex": _hex(ro_size)},
+    }
+
     return {
         "present": True,
         "compatible": sgx.prop_str_list("compatible"),
@@ -879,6 +889,8 @@ def parse_sgx_node(adt: AdtNode, chip_id: int | None = None) -> dict[str, Any]:
         "gpu_region_base_hex": _hex(ttbs_base),
         "gpu_region_size": ttbs_size,
         "gptbat_ready": sgx.prop_u32("gptbat-ready"),
+        "has_kf": sgx.prop_u32("has-kf"),
+        "embedded_iop_gfx_nub": sgx.get_child("iop-gfx-nub") is not None,
         "ttbat_phys_addr_base_pfn": ttbat_pfn,
         "ttbat_phys_addr_resolved_hex": _hex(ttbat_pfn_addr),
         "ttbat_pfn_matches_gpu_region_base": ttbat_pfn_consistent,
@@ -889,6 +901,7 @@ def parse_sgx_node(adt: AdtNode, chip_id: int | None = None) -> dict[str, Any]:
         "adt_gpu_core_mask": adt_core_mask,
         "adt_gpu_core_mask_hex": _hex(adt_core_mask),
         "carveouts": carveouts,
+        "g16_extra_regions": g16_extra_regions,
         "iboot_uat_carveouts_complete": all(
             carveouts[k]["base"] is not None and carveouts[k]["size"] is not None
             for k in ("uat-ttbs", "uat-pagetables", "uat-handoff")
@@ -898,10 +911,18 @@ def parse_sgx_node(adt: AdtNode, chip_id: int | None = None) -> dict[str, Any]:
 
 
 def parse_gfx_asc_node(adt: AdtNode) -> dict[str, Any]:
-    """Extract /arm-io/gfx-asc regs, mailbox IRQs (highlighting recv-not-empty vs recv-empty), and segments."""
-    asc = adt.find("/arm-io/gfx-asc")
+    """Extract /arm-io/gfx-asc (or embedded /arm-io/sgx/iop-gfx-nub on T8132) regs, IRQs, and segments."""
+    node_path = "/arm-io/gfx-asc"
+    embedded = False
+    asc = adt.find(node_path)
     if asc is None:
-        return {"present": False, "error": "/arm-io/gfx-asc node not found in ADT"}
+        nub = adt.find("/arm-io/sgx/iop-gfx-nub")
+        if nub is not None:
+            asc = nub
+            node_path = "/arm-io/sgx/iop-gfx-nub"
+            embedded = True
+    if asc is None:
+        return {"present": False, "error": "/arm-io/gfx-asc (and /arm-io/sgx/iop-gfx-nub) node not found in ADT"}
 
     regs = [
         {"index": i, "base": base, "base_hex": hex(base), "size": size, "size_hex": hex(size)}
@@ -942,6 +963,8 @@ def parse_gfx_asc_node(adt: AdtNode) -> dict[str, Any]:
 
     return {
         "present": True,
+        "node_path": node_path,
+        "embedded_under_sgx": embedded,
         "compatible": asc.prop_str_list("compatible"),
         "role": asc.prop_str("role"),
         "iop_version": asc.prop_u32("iop-version"),
@@ -1105,8 +1128,8 @@ def decode_sgx_core_mask(
     chip_id: int | None = None,
     id_counts_1: int | None = None,
 ) -> dict[str, Any]:
-    """Decode GPU active core mask and classify Mac14,2 8-core vs 10-core M2 SKU."""
-    max_cores_per_cluster = 10 if chip_id == 0x8112 else 8
+    """Decode GPU active core mask and classify M2 (T8112) & M4 (T8132/T6040/T6041) SKUs."""
+    max_cores_per_cluster = 10 if chip_id in (0x8112, 0x8132, 0x6040, 0x6041) else 8
     clusters = 1
     if isinstance(id_counts_1, int) and id_counts_1 != 0:
         c_cores = id_counts_1 & 0xFF
@@ -1128,6 +1151,17 @@ def decode_sgx_core_mask(
             sku = "Mac14,2 M2 10-core GPU (G14G full)"
         else:
             sku = f"T8112 G14G ({active_cores}-core active)"
+    elif chip_id == 0x8132:
+        if active_cores == 10:
+            sku = "Mac16,13 M4 10-core GPU (G16G full)"
+        elif active_cores == 8:
+            sku = "Mac16,13 M4 8-core GPU (G16G binned)"
+        else:
+            sku = f"T8132 G16G ({active_cores}-core active)"
+    elif chip_id == 0x6040:
+        sku = f"T6040 M4 Pro GPU (G16S, {active_cores}-core/cluster, {clusters} cluster(s))"
+    elif chip_id == 0x6041:
+        sku = f"Mac16,5 M4 Max GPU (G16X, {active_cores}-core/cluster, {clusters} cluster(s))"
 
     return {
         "raw_core_mask_0": core_mask_0,
@@ -1498,6 +1532,183 @@ def build_mock_t8112_adt(
     return root
 
 
+def build_mock_t8132_adt(
+    *,
+    firmware_version: str = "iBoot-11881.140.96",
+    system_firmware_version: str = "iBoot-11881.140.96",
+    core_mask_prop: int | None = None,
+) -> AdtNode:
+    """Build a realistic synthetic Mac16,13 (J715AP / T8132 / G16G) ADT matching live hardware."""
+    chosen_props: dict[str, bytes] = {
+        "name": _cstr("chosen"),
+        "chip-id": struct.pack("<I", 0x8132),
+        "board-id": struct.pack("<I", 0x2E),
+        "dram-base": struct.pack("<Q", 0x10000000000),
+        "dram-size": struct.pack("<Q", 16 * 1024**3),
+        "dram-type": _cstr("LPDDR5X"),
+        "firmware-version": _cstr(firmware_version, pad_to=256),
+        "system-firmware-version": _cstr(system_firmware_version),
+    }
+    cmap = AdtNode(
+        name="carveout-memory-map",
+        properties={
+            "name": _cstr("carveout-memory-map"),
+            "region-id-8": struct.pack("<QQ", 0x103FFFB8000, 0x4000),
+            "region-id-52": struct.pack("<QQ", 0x103FFF78000, 0x40000),
+            "region-id-56": struct.pack("<QQ", 0x103FFF70000, 0x4000),
+        },
+    )
+    chosen = AdtNode(name="chosen", properties=chosen_props, children=[cmap])
+    cmap.parent = chosen
+
+    product = AdtNode(
+        name="product",
+        properties={
+            "name": _cstr("product"),
+            "product-name": _cstr("MacBook Air (15-inch, M4, 2025)"),
+            "product-soc-name": _cstr("Apple M4"),
+            "graphics-featureset-class": _cstr("APPLE9"),
+        },
+    )
+
+    perf_states = [
+        (0, 125),
+        (338_000_000, 550),
+        (426_000_000, 565),
+        (516_000_000, 582),
+        (606_000_000, 602),
+        (702_000_000, 624),
+        (798_000_000, 648),
+        (888_000_000, 672),
+        (966_000_000, 696),
+        (1_038_000_000, 722),
+        (1_110_000_000, 748),
+        (1_182_000_000, 776),
+        (1_254_000_000, 806),
+        (1_326_000_000, 836),
+        (1_398_000_000, 868),
+        (1_470_000_000, 902),
+    ]
+    perf_sram = [(f, max(720, v)) for f, v in perf_states]
+    iop_gfx_nub = AdtNode(
+        name="iop-gfx-nub",
+        properties={
+            "name": _cstr("iop-gfx-nub"),
+            "compatible": _cstr("iop-nub,rtkit-oslog"),
+            "role": _cstr("GFX"),
+            "iop-version": struct.pack("<I", 2),
+        },
+    )
+    # arm-io translates bus 0x0 -> CPU 0x200000000 (size 0x3A0000000):
+    #   sgx reg[0] = 0x100000000 -> CPU 0x300000000 (sz 0x4000000)
+    #   sgx reg[1] = 0x100D00000 -> CPU 0x300D00000 (sz 0x180000)
+    sgx_props: dict[str, bytes] = {
+        "name": _cstr("sgx"),
+        "compatible": _cstr("gpu,t8132"),
+        "reg": struct.pack("<QQQQ", 0x100000000, 0x04000000, 0x100D00000, 0x00180000),
+        "interrupts": struct.pack("<8I", 975, 976, 977, 978, 997, 999, 990, 992),
+        "has-kf": struct.pack("<I", 1),
+        "gpu-num-perf-states": struct.pack("<I", 15),
+        "perf-state-count": struct.pack("<I", len(perf_states)),
+        "perf-state-table-count": struct.pack("<I", 1),
+        "perf-states": b"".join(struct.pack("<II", f, v) for f, v in perf_states),
+        "perf-states-sram": b"".join(struct.pack("<II", f, v) for f, v in perf_sram),
+        "gpu-region-base": struct.pack("<Q", 0x103FFFB8000),
+        "gpu-region-size": struct.pack("<Q", 0x4000),
+        "gptbat-ready": struct.pack("<I", 1),
+        "ttbat-phys-addr-base": struct.pack("<I", 0x103FFFB8000 >> 14),
+        "gfx-shared-region-base": struct.pack("<Q", 0x103FFF78000),
+        "gfx-shared-region-size": struct.pack("<Q", 0x40000),
+        "gfx-handoff-base": struct.pack("<Q", 0x103FFF70000),
+        "gfx-handoff-size": struct.pack("<Q", 0x4000),
+        "gfx-shared-l2-region-base": struct.pack("<Q", 0x103FFF74000),
+        "gfx-shared-l2-region-size": struct.pack("<Q", 0x4000),
+        "gfx-data-base": struct.pack("<Q", 0x10001E88000),
+        "gfx-data-size": struct.pack("<Q", 0xD0000),
+        "gfx-data-shared-ro-base": struct.pack("<Q", 0x10001F58000),
+        "gfx-data-shared-ro-size": struct.pack("<Q", 0x8000),
+        "rtkit-private-vm-region-base": struct.pack("<Q", 0xFFFFFC0000000000),
+        "rtkit-private-vm-region-size": struct.pack("<Q", 0x2000000000),
+    }
+    if core_mask_prop is not None:
+        sgx_props["gpu-core-mask"] = struct.pack("<I", core_mask_prop)
+    sgx = AdtNode(name="sgx", properties=sgx_props, children=[iop_gfx_nub])
+    iop_gfx_nub.parent = sgx
+
+    def _pmgr_dev(
+        name: str,
+        *,
+        flags: int,
+        id2: int,
+        psreg: int = 0,
+        psidx: int = 0,
+        parent0: int = 0,
+    ) -> bytes:
+        buf = bytearray(PMGR_DEVICE_STRUCT_SIZE)
+        buf[0] = flags
+        struct.pack_into("<HH", buf, 4, parent0, 0)
+        buf[10] = psidx
+        buf[11] = psreg
+        struct.pack_into("<H", buf, 26, id2)
+        nb = name.encode("ascii")[:16]
+        buf[32 : 32 + len(nb)] = nb
+        return bytes(buf)
+
+    ps_regs_list = [(0, 0, 0)] * 10
+    ps_regs_list[9] = (0, 0x400, 0x7FFFFF)
+    # pmgr reg[0] = 0x180700000 -> CPU 0x380700000 (sz 0xCC000), ps_gfx -> 0x380700430
+    pmgr = AdtNode(
+        name="pmgr",
+        properties={
+            "name": _cstr("pmgr"),
+            "compatible": _cstr("pmgr1,t8132"),
+            "reg": struct.pack("<QQQQ", 0x180700000, 0xCC000, 0x188280000, 0x80000),
+            "ps-regs": b"".join(struct.pack("<III", r, o, m) for r, o, m in ps_regs_list),
+            "devices": b"".join(
+                [
+                    _pmgr_dev("DUMMY0", flags=0x00, id2=1),
+                    _pmgr_dev("DUMMY1", flags=0x00, id2=2),
+                    _pmgr_dev("GFX", flags=0xA2, id2=121, psreg=9, psidx=6),
+                    _pmgr_dev("GFX-SGX", flags=PMGR_FLAG_VIRTUAL, id2=357, parent0=121),
+                ]
+            ),
+        },
+    )
+
+    arm_io = AdtNode(
+        name="arm-io",
+        properties={
+            "name": _cstr("arm-io"),
+            "#address-cells": struct.pack("<I", 2),
+            "#size-cells": struct.pack("<I", 2),
+            "ranges": struct.pack("<QQQ", 0x0, 0x200000000, 0x3A0000000),
+        },
+        children=[sgx, pmgr],
+    )
+    for c in arm_io.children:
+        c.parent = arm_io
+
+    root = AdtNode(
+        name="device-tree",
+        properties={
+            "name": _cstr("device-tree"),
+            "#address-cells": struct.pack("<I", 2),
+            "#size-cells": struct.pack("<I", 2),
+            "model": _cstr("Mac16,13"),
+            "target-type": _cstr("J715"),
+            "target-sub-type": _cstr("J715AP"),
+            "platform-name": _cstr("t8132"),
+            "regulatory-model-number": _cstr("A3241"),
+            "serial-number": _cstr("MOCKMAC1613"),
+            "compatible": b"J715AP\x00Mac16,13\x00AppleARM\x00",
+        },
+        children=[chosen, product, arm_io],
+    )
+    for c in root.children:
+        c.parent = root
+    return root
+
+
 def build_mock_mmio_reader(
     *,
     ps_gfx_val: int = 0x000000FF,  # ACTUAL=0xF (ACTIVE), DESIRED=0xF
@@ -1505,25 +1716,28 @@ def build_mock_mmio_reader(
     id_version: int = 0x06021100,   # Gen=6 (G14), Variant=2 (G), Rev=B1
     id_counts_1: int = 0x0001010A,  # 1 die, 1 cluster, 10 max cores/cluster
     id_counts_2: int = 0x00010000,
+    ps_gfx_addr: int = 0x23B700430,
+    sgx_base: int = 0x204000000,
+    sgx_size: int = 0x04000000,
 ) -> Callable[[int], int]:
     """Return a mock read32 function that raises AssertionError on unclocked SGX access."""
     mem: dict[int, int] = {
-        0x23B700430: ps_gfx_val,
-        0x204D01500: core_mask_0,
-        0x204D04000: id_version,
-        0x204D04004: 0x00000000,
-        0x204D04008: 0x00000000,
-        0x204D0400C: 0x00000000,
-        0x204D04010: id_counts_1,
-        0x204D04014: id_counts_2,
-        0x204D04018: 0x00000000,
-        0x204D0401C: 0x00000000,
-        0x204D08024: 0x00000000,
+        ps_gfx_addr: ps_gfx_val,
+        sgx_base + 0xD01500: core_mask_0,
+        sgx_base + 0xD04000: id_version,
+        sgx_base + 0xD04004: 0x00000000,
+        sgx_base + 0xD04008: 0x00000000,
+        sgx_base + 0xD0400C: 0x00000000,
+        sgx_base + 0xD04010: id_counts_1,
+        sgx_base + 0xD04014: id_counts_2,
+        sgx_base + 0xD04018: 0x00000000,
+        sgx_base + 0xD0401C: 0x00000000,
+        sgx_base + 0xD08024: 0x00000000,
     }
     clocked = ((ps_gfx_val >> 4) & 0xF) == PMGR_PS_ACTIVE and not (ps_gfx_val & (1 << 31))
 
     def _read32(addr: int) -> int:
-        if 0x204000000 <= addr < 0x208000000 and not clocked:
+        if sgx_base <= addr < (sgx_base + sgx_size) and not clocked:
             raise AssertionError(
                 f"SAFETY VIOLATION: Attempted SGX MMIO read at {addr:#x} while ps_gfx={ps_gfx_val:#x} is NOT clocked!"
             )
@@ -1732,7 +1946,15 @@ def main(argv: list[str] | None = None) -> int:
     )
     ap.add_argument(
         "--mock-scenario",
-        choices=("green_13_5", "green_13_5_10core", "yellow_12_3", "red_14_x", "red_15_x", "clock_gated"),
+        choices=(
+            "green_13_5",
+            "green_13_5_10core",
+            "yellow_12_3",
+            "red_14_x",
+            "red_15_x",
+            "clock_gated",
+            "t8132_mac16_13",
+        ),
         default="green_13_5",
         help="Scenario to simulate when --mock is set (default: green_13_5).",
     )
@@ -1761,25 +1983,44 @@ def main(argv: list[str] | None = None) -> int:
     args = ap.parse_args(argv)
 
     if args.mock:
-        scenario_cfg = {
-            "green_13_5": ("iBoot-8422.141.2", 0x000000FF, 0x0FF),
-            "green_13_5_10core": ("iBoot-8422.141.2", 0x000000FF, 0x3FF),
-            "yellow_12_3": ("iBoot-7459.101.2", 0x000000FF, 0x0FF),
-            "red_14_x": ("iBoot-10151.140.19", 0x000000FF, 0x0FF),
-            "red_15_x": ("iBoot-11881.81.2", 0x000000FF, 0x0FF),
-            "clock_gated": ("iBoot-8422.141.2", 0x00000300, 0x0FF),  # ACTUAL=0 (PWRGATE)
-        }
-        fw_str, ps_val, core_mask = scenario_cfg[args.mock_scenario]
-        mock_adt = build_mock_t8112_adt(firmware_version=fw_str)
-        # Round-trip through binary parser so --mock exercises the exact same parser as live/dump
-        parsed_adt = parse_adt_binary(build_adt_binary(mock_adt))
-        reader = build_mock_mmio_reader(ps_gfx_val=ps_val, core_mask_0=core_mask)
-        report = probe_from_adt(
-            parsed_adt,
-            read32_fn=reader,
-            mode="mock",
-            source=f"mock:{args.mock_scenario}",
-        )
+        if args.mock_scenario == "t8132_mac16_13":
+            mock_adt = build_mock_t8132_adt()
+            parsed_adt = parse_adt_binary(build_adt_binary(mock_adt))
+            reader = build_mock_mmio_reader(
+                ps_gfx_val=0x000000FF,
+                core_mask_0=0x3FF,
+                id_version=0x10020000,
+                id_counts_1=0x0001010A,
+                ps_gfx_addr=0x380700430,
+                sgx_base=0x300000000,
+                sgx_size=0x04000000,
+            )
+            report = probe_from_adt(
+                parsed_adt,
+                read32_fn=reader,
+                mode="mock",
+                source=f"mock:{args.mock_scenario}",
+            )
+        else:
+            scenario_cfg = {
+                "green_13_5": ("iBoot-8422.141.2", 0x000000FF, 0x0FF),
+                "green_13_5_10core": ("iBoot-8422.141.2", 0x000000FF, 0x3FF),
+                "yellow_12_3": ("iBoot-7459.101.2", 0x000000FF, 0x0FF),
+                "red_14_x": ("iBoot-10151.140.19", 0x000000FF, 0x0FF),
+                "red_15_x": ("iBoot-11881.81.2", 0x000000FF, 0x0FF),
+                "clock_gated": ("iBoot-8422.141.2", 0x00000300, 0x0FF),  # ACTUAL=0 (PWRGATE)
+            }
+            fw_str, ps_val, core_mask = scenario_cfg[args.mock_scenario]
+            mock_adt = build_mock_t8112_adt(firmware_version=fw_str)
+            # Round-trip through binary parser so --mock exercises the exact same parser as live/dump
+            parsed_adt = parse_adt_binary(build_adt_binary(mock_adt))
+            reader = build_mock_mmio_reader(ps_gfx_val=ps_val, core_mask_0=core_mask)
+            report = probe_from_adt(
+                parsed_adt,
+                read32_fn=reader,
+                mode="mock",
+                source=f"mock:{args.mock_scenario}",
+            )
     elif args.adt_dump is not None:
         adt_path = args.adt_dump
         if not adt_path.is_file():

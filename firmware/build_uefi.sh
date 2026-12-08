@@ -13,6 +13,8 @@ source "$REPO_ROOT/tools/env.sh"
 SOC="QEMU_VIRT"
 CONSOLE_MODE=""
 SELFTEST="TRUE"
+SECURE_BOOT="FALSE"
+TPM2_ENABLE="TRUE"
 TARGET="DEBUG"
 OUT_DIR=""
 WS_SUFFIX=""
@@ -33,6 +35,8 @@ while [ $# -gt 0 ]; do
         --pl011)       CONSOLE_MODE="TRUE" ;;
         --hvc)         CONSOLE_MODE="FALSE" ;;
         --no-selftest) SELFTEST="FALSE" ;;
+        --secure-boot) SECURE_BOOT="TRUE" ;;
+        --no-tpm2)     TPM2_ENABLE="FALSE" ;;
         --out-dir)
             shift
             OUT_DIR="${1:-}"

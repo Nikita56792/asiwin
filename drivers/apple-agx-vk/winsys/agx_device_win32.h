@@ -210,11 +210,36 @@ int   agx_win32_present(agx_win32_device_t *dev,
                         uint32_t flags,
                         uint64_t *out_present_id);
 
+/*
+ * Apple Silicon AGX SoC & Windows ACPI HWID metadata (M1..M4 family).
+ * Covers both full WDDM 3D ACPI HIDs (APG2*) and display-only KMDOD HIDs (APG0*),
+ * along with per-generation UAT VA/PA widths (39-bit G13-G15 vs 40-bit G16).
+ */
+typedef struct agx_win32_soc_info {
+    uint32_t    chip_id;
+    uint32_t    gpu_generation;
+    uint32_t    gpu_variant;
+    uint32_t    uat_va_bits;
+    uint32_t    uat_pa_bits;
+    uint32_t    default_clusters;
+    uint32_t    default_cores_per_cluster;
+    const char *soc_name;
+    const char *marketing_name;
+    const char *wddm_hwid;      /* Full WDDM 3D ACPI HID (e.g. ACPI\APG28132) */
+    const char *kmdod_hwid;     /* Display-only KMDOD ACPI HID (e.g. ACPI\APG08132) */
+    const char *legacy_hwid;    /* Legacy APPL*_GPU ACPI HID */
+} agx_win32_soc_info_t;
+
 /* Helper utilities */
 void     agx_win32_format_device_name(const struct drm_asahi_params_global *params,
                                       char *out_buf,
                                       size_t buf_size);
 uint32_t agx_win32_count_active_cores(const struct drm_asahi_params_global *params);
+uint32_t agx_win32_soc_info_count(void);
+const agx_win32_soc_info_t *agx_win32_soc_info_at(uint32_t index);
+const agx_win32_soc_info_t *agx_win32_soc_info_by_chip_id(uint32_t chip_id);
+const agx_win32_soc_info_t *agx_win32_soc_info_by_hwid(const char *hwid);
+uint32_t agx_win32_default_uat_va_bits(uint32_t chip_id, uint32_t gpu_generation);
 
 #ifdef __cplusplus
 }

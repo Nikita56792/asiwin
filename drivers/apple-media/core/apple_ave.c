@@ -95,19 +95,25 @@ apple_media_status_t apple_ave_calc_surface_layout(uint32_t width,
         (width & 1u) != 0u || (height & 1u) != 0u) {
         return APPLE_MEDIA_ERR_OUT_OF_RANGE;
     }
-    if (pixfmt != APPLE_MEDIA_PIXFMT_NV12 && pixfmt != APPLE_MEDIA_PIXFMT_P010) {
+    if (pixfmt != APPLE_MEDIA_PIXFMT_NV12 && pixfmt != APPLE_MEDIA_PIXFMT_P010 &&
+        pixfmt != APPLE_MEDIA_PIXFMT_YUY2 && pixfmt != APPLE_MEDIA_PIXFMT_BGRA8) {
         return APPLE_MEDIA_ERR_UNSUPPORTED;
     }
 
     stride  = apple_ave_align_stride(width, pixfmt);
     y_size  = (uint64_t)stride * (uint64_t)height;
-    uv_size = (uint64_t)stride * (uint64_t)(height / 2u);
+    if (pixfmt == APPLE_MEDIA_PIXFMT_NV12 || pixfmt == APPLE_MEDIA_PIXFMT_P010) {
+        uv_size = (uint64_t)stride * (uint64_t)(height / 2u);
+        *out_uv_offset = (uint32_t)y_size;
+    } else {
+        uv_size = 0ULL;
+        *out_uv_offset = 0u;
+    }
     total   = y_size + uv_size;
     /* Round total backing size up to 16 KiB DART page boundary */
     total   = (total + AMED_DART_PAGE_MASK) & ~AMED_DART_PAGE_MASK;
 
     *out_stride     = stride;
-    *out_uv_offset  = (uint32_t)y_size;
     *out_total_size = total;
     return APPLE_MEDIA_OK;
 }
@@ -916,4 +922,31 @@ apple_media_status_t apple_ajp_handle_irq(apple_ajp_engine_t *ajp,
         *out_completed = false;
     }
     return APPLE_MEDIA_OK;
+}
+
+apple_media_status_t apple_ajp_check_fence(const apple_ajp_engine_t *ajp,
+                                           uint64_t fence,
+                                           bool *out_signaled)
+{
+    if (ajp == NULL || out_signaled == NULL || fence == 0ULL) {
+        return APPLE_MEDIA_ERR_INVALID_ARG;
+    }
+    *out_signaled = (ajp->completed_fence >= fence);
+    return APPLE_MEDIA_OK;
+}
+
+apple_media_status_t apple_ajp_peek_next_unit(const apple_ajp_engine_t *ajp,
+                                              uint32_t *out_unit_idx)
+{
+    if (ajp == NULL || out_unit_idx == NULL || !ajp->powered) {
+        return APPLE_MEDIA_ERR_STATE;
+    }
+    for (uint32_t attempt = 0u; attempt < ajp->unit_count; ++attempt) {
+        uint32_t idx = (ajp->rr_cursor + attempt) % ajp->unit_count;
+        if (!ajp->units[idx].busy) {
+            *out_unit_idx = idx;
+            return APPLE_MEDIA_OK;
+        }
+    }
+    return APPLE_MEDIA_ERR_BUSY;
 }

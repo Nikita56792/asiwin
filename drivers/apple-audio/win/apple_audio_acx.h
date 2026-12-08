@@ -30,6 +30,7 @@
 #include <reshub.h>
 
 #include "apple_audio_hal.h"
+#include "apple_audio_iop.h"
 #include "apple_admac.h"
 #include "apple_mca.h"
 #include "apple_codecs.h"
@@ -56,6 +57,7 @@
 #define APPLE_JACK_KIND_SPEAKER     0U
 #define APPLE_JACK_KIND_HEADPHONE   1U
 #define APPLE_JACK_KIND_MIC         2U
+#define APPLE_JACK_KIND_HDMI_DP     3U
 
 /* Active output route selected by CS42L84/CS42L83 jack detection */
 typedef enum {
@@ -94,6 +96,8 @@ typedef enum {
     CTL_CODE(FILE_DEVICE_UNKNOWN, 0xA05, METHOD_BUFFERED, FILE_READ_ACCESS | FILE_WRITE_ACCESS)
 #define IOCTL_APPLE_AUDIO_DIAG_DUPLEX_STOP \
     CTL_CODE(FILE_DEVICE_UNKNOWN, 0xA06, METHOD_BUFFERED, FILE_READ_ACCESS | FILE_WRITE_ACCESS)
+#define IOCTL_APPLE_AUDIO_DIAG_HDMI_HPD \
+    CTL_CODE(FILE_DEVICE_UNKNOWN, 0xA07, METHOD_BUFFERED, FILE_READ_ACCESS | FILE_WRITE_ACCESS)
 
 #define APPLE_AUDIO_DIAG_DUPLEX_MAX_FRAMES  4800U /* 100 ms @ 48 kHz */
 #define APPLE_AUDIO_DIAG_DUPLEX_MAX_WAIT_MS 120U
@@ -207,6 +211,23 @@ C_ASSERT(sizeof(APPLE_AUDIO_DIAG_DUPLEX_STEP_IN) == 19208);
 C_ASSERT(sizeof(APPLE_AUDIO_DIAG_DUPLEX_STEP_OUT) == 9632);
 C_ASSERT(sizeof(APPLE_AUDIO_DIAG_DUPLEX_STOP_OUT) == 20);
 
+typedef struct _APPLE_AUDIO_DIAG_HDMI_HPD_IN {
+    uint32_t port_index;
+    uint8_t  connected;
+    uint8_t  eld_len;
+    uint8_t  reserved[2];
+    uint8_t  eld_bytes[APPLE_HDMI_MAX_ELD_BYTES];
+} APPLE_AUDIO_DIAG_HDMI_HPD_IN, *PAPPLE_AUDIO_DIAG_HDMI_HPD_IN;
+
+typedef struct _APPLE_AUDIO_DIAG_HDMI_HPD_OUT {
+    int32_t  status;
+    uint8_t  connected;
+    uint8_t  max_channels;
+    uint16_t sample_rate_mask;
+    uint32_t jack_change_count;
+    uint8_t  audio_infoframe[APPLE_HDMI_AUDIO_INFOFRAME_SZ];
+} APPLE_AUDIO_DIAG_HDMI_HPD_OUT, *PAPPLE_AUDIO_DIAG_HDMI_HPD_OUT;
+
 typedef struct _APPLE_STREAM_CONTEXT APPLE_STREAM_CONTEXT, *PAPPLE_STREAM_CONTEXT;
 
 /* MMIO region mapping helper */
@@ -264,9 +285,11 @@ typedef struct _APPLE_AUDIO_DEVICE_CONTEXT {
     APPLE_MMIO_BAR          I2c3Bar;            /* BAR3: Optional direct Apple PASemi i2c3 MMIO (R-Speakers + CS42L84 AUX) */
     APPLE_MMIO_BAR          AopAdmacBar;        /* BAR4: admac-aop-audio (0x24A980000, 0x34000) */
     APPLE_MMIO_BAR          McaSwitchBar;       /* BAR5: mca-switch DMA/port switch (0x238300000, 0x30000) */
+    APPLE_MMIO_BAR          IopAscBar;          /* Optional M4 iop-audio-controller ASC mailbox MMIO */
     PVOID                   El2CtrlVa;          /* EL2 sensor/AOP control page (0xF4008000, 0x1000) */
     BOOLEAN                 El2CtrlValid;       /* TRUE when EL2 magic 0x424C0000 verified */
     BOOLEAN                 iop_audio_mode;     /* TRUE on M4 iop-audio-controller (no McaBar MMIO) */
+    BOOLEAN                 IopAudioReady;      /* TRUE when M4 RTKit IPC + shared ring initialized */
     BOOLEAN                 AopAdmacReady;      /* TRUE when BAR4 admac-aop-audio / leap-ns is mapped & initialized */
     BOOLEAN                 AopMicPowered;      /* TRUE while EL2 AOP_MIC_CTRL (+0x30) == 1 */
     BOOLEAN                 DirectI2cActive;    /* TRUE when falling back to direct PASemi I2C MMIO */
@@ -283,9 +306,20 @@ typedef struct _APPLE_AUDIO_DEVICE_CONTEXT {
     apple_admac_t           Admac;              /* admac-sio (speakers TX, headphone TX, headset mic RX) */
     apple_admac_t           AdmacAop;           /* admac-aop-audio (built-in 3-mic array RX0 -> hw_ch 1, irq_idx=2) */
     apple_mca_t             Mca;
+    apple_iop_asc_mmio_ctx_t IopAscCtx;
+    apple_audio_iop_t       IopAudio;           /* M4 iop-audio-controller RTKit/IPC client */
+    PVOID                   IopRingRawAlloc;
+    SIZE_T                  IopRingRawSize;
+    MEMORY_CACHING_TYPE     IopRingCacheType;
+    PVOID                   IopRingVa;
+    PHYSICAL_ADDRESS        IopRingPa;
     apple_sn012776_array_t  SpeakerAmps;
+    apple_tas5770l_array_t  Tas5770lAmps;
+    apple_amp_model_t       SpeakerAmpModel;
     apple_cs42l84_t         HeadphoneCodec;
     apple_speaker_dsp_t     SpeakerDsp;
+    apple_aop_beamformer_t  AopBeamformer;      /* Fixed-point Q31 3-mic delay-and-sum + NLMS */
+    apple_hdmi_audio_state_t HdmiAudio;         /* HDMI/DP audio ELD & CEA-861 InfoFrame state */
 
     /* Active audio routing & synchronization */
     KSPIN_LOCK              HardwareLock;
@@ -308,9 +342,12 @@ typedef struct _APPLE_AUDIO_DEVICE_CONTEXT {
     LONG                    HeadphoneVolumeDbScaled; /* 3.5mm CS42L84 headphone volume: 1/65536 dB */
     BOOLEAN                 CaptureMutedByUser;
     LONG                    CaptureVolumeDbScaled;   /* Capture volume: 1/65536 dB ACX fixed format */
+    BOOLEAN                 HdmiMutedByUser;
+    LONG                    HdmiVolumeDbScaled;
     apple_audio_vol_mute_state_t SpeakerVolMute;     /* Per-channel + master speaker topology state */
     apple_audio_vol_mute_state_t HeadphoneVolMute;   /* Per-channel + master headphone topology state */
     apple_audio_vol_mute_state_t CaptureVolMute;     /* Per-channel + master capture topology state */
+    apple_audio_vol_mute_state_t HdmiVolMute;        /* Per-channel + master HDMI/DP audio state */
     ULONG                   SafetyIdleTickCount;     /* Throttles idle muted SN012776 I2C polling */
     volatile LONG           PendingTxIrqMask;
     volatile LONG           PendingRxIrqMask;
@@ -327,12 +364,15 @@ typedef struct _APPLE_AUDIO_DEVICE_CONTEXT {
     ACXCIRCUIT              RenderCircuit;
     ACXCIRCUIT              HeadphoneCircuit;
     ACXCIRCUIT              CaptureCircuit;
+    ACXCIRCUIT              HdmiCircuit;
     BOOLEAN                 RenderCircuitAdded;
     BOOLEAN                 HeadphoneCircuitAdded;
     BOOLEAN                 CaptureCircuitAdded;
+    BOOLEAN                 HdmiCircuitAdded;
     ACXJACK                 SpeakerJack;
     ACXJACK                 HeadphoneJack;
     ACXJACK                 MicJack;
+    ACXJACK                 HdmiJack;
 
     /* Live Device Parameters diagnostic telemetry counters */
     volatile LONG           TotalStreamsCreated;
@@ -355,6 +395,7 @@ typedef struct _APPLE_CIRCUIT_CONTEXT {
     WDFDEVICE Device;
     BOOLEAN   IsRender;
     BOOLEAN   IsHeadphone;
+    BOOLEAN   IsHdmi;
     ACXVOLUME VolumeElement;
     ACXMUTE   MuteElement;
 } APPLE_CIRCUIT_CONTEXT, *PAPPLE_CIRCUIT_CONTEXT;
@@ -366,6 +407,7 @@ typedef struct _APPLE_ELEMENT_CONTEXT {
     WDFDEVICE Device;
     BOOLEAN   IsRender;
     BOOLEAN   IsHeadphone;
+    BOOLEAN   IsHdmi;
 } APPLE_ELEMENT_CONTEXT, *PAPPLE_ELEMENT_CONTEXT;
 
 WDF_DECLARE_CONTEXT_TYPE_WITH_NAME(APPLE_ELEMENT_CONTEXT, AppleAudioGetElementContext)
@@ -384,8 +426,12 @@ struct _APPLE_STREAM_CONTEXT {
     ACXSTREAM        Stream;
     BOOLEAN          IsRender;
     BOOLEAN          IsHeadphone;
+    BOOLEAN          IsHdmi;
     BOOLEAN          IsFloat32;
     BOOLEAN          UseAopAdmac;
+    BOOLEAN          UseIopAudio;
+    ULONG            IopStreamId;
+    ULONGLONG        IopFramesAtRunStart;
     BOOLEAN          Running;
     ULONG            SampleRateHz;
     ULONG            BitsPerSample;
@@ -448,5 +494,13 @@ EVT_WDF_WORKITEM                      AppleAudio_EvtEmergencyMuteWorkItem;
 NTSTATUS AppleAudio_CreateRenderCircuit(_In_ WDFDEVICE Device, _Out_ ACXCIRCUIT *CircuitOut);
 NTSTATUS AppleAudio_CreateHeadphoneCircuit(_In_ WDFDEVICE Device, _Out_ ACXCIRCUIT *CircuitOut);
 NTSTATUS AppleAudio_CreateCaptureCircuit(_In_ WDFDEVICE Device, _Out_ ACXCIRCUIT *CircuitOut);
+NTSTATUS AppleAudio_CreateHdmiCircuit(_In_ WDFDEVICE Device, _Out_ ACXCIRCUIT *CircuitOut);
+
+/* HDMI / DisplayPort ELD & HPD jack-state notification bridge (paired with M8d DCP) */
+VOID AppleAudio_UpdateHdmiAudioPresence(_In_ PAPPLE_AUDIO_DEVICE_CONTEXT DevCtx,
+                                        _In_ ULONG PortIndex,
+                                        _In_ BOOLEAN Connected,
+                                        _In_reads_opt_(EldLen) const UCHAR *Eld,
+                                        _In_ ULONG EldLen);
 
 #endif /* APPLE_AUDIO_ACX_H_ */

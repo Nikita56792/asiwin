@@ -16,14 +16,15 @@ This document describes how to integrate the `agx_device_win32` winsys layer int
       Khronos Vulkan Loader (vulkan-1.dll)
                  │
    ┌─────────────┴───────────────────────────────────────────┐
-   │ Option A: AppleAgxVkIcd.dll (Standalonebring-up ICD)    │
+   │ Option A: AppleAgxVkIcd.dll (Standalone bring-up ICD)   │
    │ Option B: vulkan_asahi.dll  (Full Mesa Honeykrisp ICD)  │
    └─────────────┬───────────────────────────────────────────┘
                  │  DRM_IOCTL_ASAHI_* (agx_win32_drm_ioctl)
    ┌─────────────▼───────────────────────────────────────────┐
    │ winsys/agx_device_win32.c  +  asahi_drm_win32_uapi.h    │
    │  - Dynamic gdi32.dll D3DKMTEscape (primary)             │
-   │  - \\.\AppleAgx0 DeviceIoControl  (fallback)            │
+   │  - \\.\AppleAgx0 / \\.\AppleAgxWddm0 IOCTL (fallback)   │
+   │  - M2 (T8112/APG28112) & M4 (T8132/T6040/T6041 APG2*)   │
    └─────────────┬───────────────────────────────────────────┘
                  │  ASI_AGX_ESC_MAGIC = 0x58474153 ('SAGX')
    ┌─────────────▼───────────────────────────────────────────┐

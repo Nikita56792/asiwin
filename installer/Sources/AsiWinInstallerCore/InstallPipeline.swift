@@ -182,27 +182,50 @@ public final class InstallPipeline: @unchecked Sendable {
                     )
                     let scriptPath = StagingReclaimManager.reclaimScriptURL().path
                     let logPath = StagingReclaimManager.reclaimLogURL().path
-                    let bootBinName = hardware?.socProfile.bootBinName ?? "asiwin-t8112-boot.bin"
+                    let socId = hardware?.socProfile.socId
+                    let bootBinName = hardware?.socProfile.bootBinName ?? StubOSManager.bootBinName(forSocId: socId)
+                    let bootMd5 = assets?.bootBinPath.flatMap { try? StubOSManager.computeBootBinDigests(at: URL(fileURLWithPath: $0)).md5 }
                     let setup1TR = StubOSManager.render1TRSetupScript(
                         bootBinName: bootBinName,
-                        winFlagsHex: options.standaloneWinFlagsHex
+                        socId: socId,
+                        winFlagsHex: options.standaloneWinFlagsHex,
+                        expectedBootBinMd5: bootMd5
                     )
+                    let stubSafety = StubOSManager.evaluateMacOSStubSafety(
+                        macOSVersion: hardware?.macOSVersion ?? "15.2",
+                        confirmRealVolumeGroup: options.confirmRealMacOSVolumeGroup
+                    )
+                    let sysVerOk: Bool
+                    if stubSafety.hollowStubAllowed {
+                        if let sysVerXML = try? StubOSManager.renderSystemVersionPlist(
+                            macOSVersion: hardware?.macOSVersion ?? "15.2",
+                            macOSBuild: hardware?.macOSBuild ?? "24C101"
+                        ),
+                           let sysVerData = sysVerXML.data(using: .utf8),
+                           let _ = try? PropertyListSerialization.propertyList(from: sysVerData, options: [], format: nil) as? [String: Any] {
+                            sysVerOk = true
+                        } else {
+                            sysVerOk = false
+                        }
+                    } else {
+                        sysVerOk = true // macOS 26+: hollow SystemVersion.plist intentionally skipped
+                    }
+                    let setup1TROk = (setup1TR.contains("-v \"${STUB_VOL}\"") || setup1TR.contains("-v /Volumes/AsiWin")) &&
+                        setup1TR.contains("STUB_VOL=\"/Volumes/AsiWin\"") &&
+                        !setup1TR.contains("-v /Volumes/WIN11") &&
+                        !setup1TR.contains("shasum") &&
+                        !setup1TR.contains("awk")
                     if let _ = try? StagingReclaimManager.renderInstallStateJSON(state),
                        let _ = try? Phase2DeployGenerator.renderDeployManifestJSON(deployManifest),
-                       let sysVerXML = try? StubOSManager.renderSystemVersionPlist(
-                           macOSVersion: hardware?.macOSVersion ?? "15.2",
-                           macOSBuild: hardware?.macOSBuild ?? "24C101"
-                       ),
-                       let sysVerData = sysVerXML.data(using: .utf8),
-                       let _ = try? PropertyListSerialization.propertyList(from: sysVerData, options: [], format: nil) as? [String: Any],
-                       setup1TR.contains("-v /Volumes/AsiWin"),
-                       !setup1TR.contains("-v /Volumes/WIN11"),
+                       sysVerOk,
+                       setup1TROk,
                        let plistXML = try? StagingReclaimManager.renderLaunchAgentPlist(scriptPath: scriptPath, logPath: logPath),
                        let plistData = plistXML.data(using: .utf8),
                        let _ = try? PropertyListSerialization.propertyList(from: plistData, options: [], format: nil) as? [String: Any] {
+                        let stubModeNote = stubSafety.hollowStubAllowed ? "AsiWin APFS Stub OS" : "macOS 26+ Real 2nd macOS VG 1TR payload"
                         logger.assertLog(
                             stage,
-                            "[DRY-RUN] Проверены в памяти ASIWIN_DEPLOY.json, AsiWin APFS Stub OS (/Volumes/AsiWin/setup_1tr.sh), ASIWIN_INSTALL_STATE.json и LaunchAgent \(StagingReclaimManager.launchAgentLabel).plist (0 записей на диск)."
+                            "[DRY-RUN] Проверены в памяти ASIWIN_DEPLOY.json, \(stubModeNote) (/Volumes/AsiWin/setup_1tr.sh), ASIWIN_INSTALL_STATE.json и LaunchAgent \(StagingReclaimManager.launchAgentLabel).plist (0 записей на диск)."
                         )
                     } else {
                         logger.warn(stage, "[DRY-RUN] Не удалось проверить генерацию артефактов Phase-2 / StubOS в памяти.")
@@ -298,6 +321,7 @@ public final class InstallPipeline: @unchecked Sendable {
             }
         }
 
+        let bootBinURL = assets?.bootBinPath.map { URL(fileURLWithPath: $0) }
         do {
             let artifacts = try StagingReclaimManager.installSupportArtifacts(
                 hardware: hardware,
@@ -305,6 +329,7 @@ public final class InstallPipeline: @unchecked Sendable {
                 options: options,
                 image: image,
                 identity: liveIdentity,
+                bootBinSourceURL: bootBinURL,
                 stagingMetaDirectory: stageMetaDir
             )
             logger.info(
@@ -324,7 +349,7 @@ public final class InstallPipeline: @unchecked Sendable {
         let physicalDisk = HardwareInspector.baseWholeDisk(from: plan.apfsPhysicalStore)
         let launchAgentPlistPath = StagingReclaimManager.launchAgentPlistURL().path
         let reclaimScriptPath = StagingReclaimManager.reclaimScriptURL().path
-        let bootBinName = hardware?.socProfile.bootBinName ?? "asiwin-t8112-boot.bin"
+        let bootBinName = hardware?.socProfile.bootBinName ?? StubOSManager.bootBinName(forSocId: hardware?.socProfile.socId)
         let bootBinPath = assets?.bootBinPath ?? "/Volumes/w11-dev/images/\(bootBinName)"
         let scriptContent = Self.renderPrivilegedScript(
             plannedCommands: plannedCommands,
@@ -759,6 +784,7 @@ public final class InstallPipeline: @unchecked Sendable {
         lines.append("STAGE_META_DIR=\(shQuote(stagingMetaDirectory))")
         lines.append("BOOT_BIN_SRC=\(shQuote(bootBinSourcePath ?? ""))")
         lines.append("BOOT_BIN_NAME=\(shQuote(bootBinName))")
+        lines.append("export ASIWIN_CONFIRM_REAL_MACOS_VG=\(options.confirmRealMacOSVolumeGroup ? "1" : "0")")
         lines.append("")
         lines.append("# Helper: format newly created GPT EFI System Partition (C12A7328-...) as FAT32 WINESP & mount /Volumes/WINESP")
         lines.append("asiwin_format_and_mount_winesp() {")

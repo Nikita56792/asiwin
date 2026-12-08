@@ -388,6 +388,18 @@ public enum VendorFirmwareExtractor {
                 detectedModel = "Mac16,6"
             } else if boardId == "j575" {
                 detectedModel = "Mac16,9"
+            } else if boardId == "j604" {
+                detectedModel = "Mac16,1"
+            } else if boardId == "j623" {
+                detectedModel = "Mac16,2"
+            } else if boardId == "j624" {
+                detectedModel = "Mac16,3"
+            } else if boardId == "j773" {
+                detectedModel = "Mac16,10"
+            } else if boardId == "j713" || boardId == "j613" {
+                detectedModel = "Mac16,12"
+            } else if boardId == "j715" || boardId == "j615" {
+                detectedModel = "Mac16,13"
             } else {
                 detectedModel = "Unknown"
             }
@@ -438,7 +450,7 @@ public enum VendorFirmwareExtractor {
             case "j604", "j613", "j713":
                 resolvedBoard = "bali"
             case "j615", "j715":
-                resolvedBoard = "bally"
+                resolvedBoard = "kos"
             case "j623", "j624":
                 resolvedBoard = "kyiv"
             case "j773":
@@ -491,8 +503,8 @@ public enum VendorFirmwareExtractor {
         case "Mac16,6", "Mac16,8": return "j614"
         case "Mac16,9": return "j575"
         case "Mac16,10", "Mac16,11": return "j773"
-        case "Mac16,12": return "j613"
-        case "Mac16,13": return "j615"
+        case "Mac16,12": return "j713"
+        case "Mac16,13": return "j715"
         default:
             if let range = compatibleTokens.first(where: { $0.lowercased().hasPrefix("j") && $0.count >= 4 }) {
                 let cleaned = range.lowercased().replacingOccurrences(of: "ap", with: "").replacingOccurrences(of: "cap", with: "")

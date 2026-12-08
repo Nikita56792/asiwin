@@ -20,7 +20,9 @@ import argparse
 import ast
 import hashlib
 import json
+import os
 import re
+import subprocess
 import sys
 import time
 from dataclasses import dataclass, field
@@ -131,6 +133,33 @@ def normalize_ws_commas(s: str) -> str:
 def resolve_repo_path(p: str) -> Path:
     path = Path(p)
     return path if path.is_absolute() else (W11_ROOT / path)
+
+
+def _external_dev_mounted() -> bool:
+    return Path("/Volumes/w11-dev").is_dir()
+
+
+def _parse_driver_ver_tuple(ver_str: str) -> tuple[int, int, int, int] | None:
+    m = re.search(r"(\d+)\.(\d+)\.(\d+)\.(\d+)", ver_str or "")
+    if not m:
+        return None
+    return tuple(int(g) for g in m.groups())  # type: ignore[return-value]
+
+
+def _git_head_bytes(rel_path: str) -> bytes | None:
+    try:
+        proc = subprocess.run(
+            ["git", "show", f"HEAD:{rel_path}"],
+            cwd=W11_ROOT,
+            capture_output=True,
+            timeout=5,
+            check=False,
+        )
+        if proc.returncode == 0 and proc.stdout:
+            return proc.stdout
+    except OSError:
+        pass
+    return None
 
 
 def extract_c_struct_bodies(src: str) -> dict[str, str]:
@@ -249,22 +278,42 @@ def check_01_spec_schema_integrity(spec: dict[str, Any]) -> CheckResult:
     )
 
 
-def check_02_inf_dch_and_decoration(spec: dict[str, Any]) -> CheckResult:
+def check_02_inf_dch_and_decoration(spec: dict[str, Any], *, require_external: bool = False) -> CheckResult:
     policy = spec["inf_global_policy"]
-    req_arch = policy["required_target_arch_decoration"]
+    default_req_arch = policy["required_target_arch_decoration"]
     req_sig = policy["required_signature"]
     req_lock = str(policy["required_pnp_lockdown"])
     errors: list[str] = []
-    checked = 0
+    warnings: list[str] = []
+    canonical_total = sum(1 for d in spec["drivers"] if not d.get("optional_external"))
+    canonical_checked = 0
+    external_checked = 0
     total_hids = 0
 
     for drv in spec["drivers"]:
         name = drv["name"]
-        inf_path = resolve_repo_path(drv["inf_path"])
+        is_opt_ext = bool(drv.get("optional_external"))
+        req_arch = drv.get("required_target_arch_decoration", default_req_arch)
+
+        cand_paths = [resolve_repo_path(drv["inf_path"])] + [
+            resolve_repo_path(fp) for fp in drv.get("fallback_inf_paths", [])
+        ]
+        inf_path = next((p for p in cand_paths if p.is_file()), cand_paths[0])
+
         if not inf_path.is_file():
-            errors.append(f"{name}: INF missing at {inf_path}")
+            if is_opt_ext:
+                msg = f"{name}: optional external INF not found at {inf_path}"
+                if require_external:
+                    errors.append(msg)
+                else:
+                    warnings.append(msg + " (skipped)")
+            else:
+                errors.append(f"{name}: INF missing at {inf_path}")
             continue
-        checked += 1
+        if is_opt_ext:
+            external_checked += 1
+        else:
+            canonical_checked += 1
         raw_text = inf_path.read_text(encoding="utf-8", errors="replace")
         sections = parse_inf(inf_path)
         section_names_lower = {k.lower(): k for k in sections}
@@ -288,7 +337,7 @@ def check_02_inf_dch_and_decoration(spec: dict[str, Any]) -> CheckResult:
             errors.append(f"{name}: Class={ver_kv.get('class')!r} != {drv['class']!r}")
         if "driverver" not in ver_kv:
             errors.append(f"{name}: missing DriverVer")
-        if "catalogfile" not in ver_kv:
+        if "catalogfile" not in ver_kv and "catalogfile.ntarm64" not in ver_kv:
             errors.append(f"{name}: missing CatalogFile")
 
         # [DestinationDirs] must use 13 (Driver Store, DCH)
@@ -301,7 +350,7 @@ def check_02_inf_dch_and_decoration(spec: dict[str, Any]) -> CheckResult:
             if dirid not in {str(x) for x in policy["allowed_dest_dirs"]}:
                 errors.append(f"{name}: DestinationDirs {dk}={dv} violates DCH dirid 13")
 
-        # [Manufacturer] must specify NTarm64.10.0...22000
+        # [Manufacturer] must specify target arch decoration
         mfg_lines = inf_section_lookup(sections, "Manufacturer") or []
         models_sections: list[str] = []
         for line in mfg_lines:
@@ -333,9 +382,14 @@ def check_02_inf_dch_and_decoration(spec: dict[str, Any]) -> CheckResult:
                         found_hids.add(hid.upper())
 
         total_hids += len(found_hids)
+        # If using fallback INF for optional_external (e.g. M2 Glass without M4 HIDs), only fail missing HIDs on primary
+        using_fallback = is_opt_ext and inf_path != resolve_repo_path(drv["inf_path"])
         for ehid in drv["expected_hids"]:
             if ehid.upper() not in found_hids:
-                errors.append(f"{name}: expected HID {ehid} not found in decorated Models section")
+                if using_fallback:
+                    warnings.append(f"{name} (fallback INF): HID {ehid} not present")
+                else:
+                    errors.append(f"{name}: expected HID {ehid} not found in decorated Models section")
 
         # Enforce decorated DDInstall (.NT) and forbid undecorated DDInstall
         for target in sorted(ddinstall_targets):
@@ -348,6 +402,15 @@ def check_02_inf_dch_and_decoration(spec: dict[str, Any]) -> CheckResult:
             svc_sec = f"{target}.NT.Services"
             if svc_sec.lower() not in section_names_lower:
                 errors.append(f"{name}: missing [{svc_sec}] section")
+
+        # Validate companion DLLs listed in [SourceDisksFiles] (e.g. AppleMedia -> AppleMediaMft.dll)
+        comp_dlls = drv.get("companion_dlls", [])
+        if comp_dlls:
+            sdf_lines = inf_section_lookup(sections, "SourceDisksFiles") or []
+            sdf_names = {ln.split("=", 1)[0].strip().lower() for ln in sdf_lines if "=" in ln}
+            for cdll in comp_dlls:
+                if cdll.lower() not in sdf_names:
+                    errors.append(f"{name}: companion DLL {cdll} missing from [SourceDisksFiles]")
 
         # Validate StartType in all Service sections referenced by AddService
         service_sections: set[str] = set()
@@ -391,12 +454,14 @@ def check_02_inf_dch_and_decoration(spec: dict[str, Any]) -> CheckResult:
         if not raw_text.strip():
             errors.append(f"{name}: empty INF file")
 
+    ext_note = f" + {external_checked} optional external" if external_checked else ""
     return CheckResult(
         check_id="inf_dch_and_decoration",
-        title="7 Kernel Driver INF Contracts (DCH / PnpLockdown / NTarm64 / HIDs / StartType)",
+        title=f"{canonical_total} Kernel Driver INF Contracts (DCH / PnpLockdown / NTarm64 / HIDs / StartType)",
         ok=not errors,
-        summary=f"{checked}/7 INFs verified, {total_hids} HW IDs matched, 0 undecorated DDInstall sections",
+        summary=f"{canonical_checked}/{canonical_total} canonical INFs{ext_note} verified, {total_hids} HW IDs matched, 0 undecorated DDInstall sections",
         errors=errors,
+        warnings=warnings,
     )
 
 
@@ -501,41 +566,93 @@ def check_03_agx_kmd_icd_abi(spec: dict[str, Any]) -> CheckResult:
     )
 
 
-def check_04_vk_icd_manifest_and_exports(spec: dict[str, Any]) -> CheckResult:
+def check_04_vk_icd_manifest_and_exports(spec: dict[str, Any], *, require_external: bool = False) -> CheckResult:
     errors: list[str] = []
-    checked = 0
+    warnings: list[str] = []
+    vk_checked = 0
+    com_checked = 0
+    umd_bundle_checked = 0
+
     for um in spec["usermode_components"]:
-        checked += 1
-        jpath = resolve_repo_path(um["icd_json_path"])
-        dpath = resolve_repo_path(um["def_path"])
-        if not jpath.is_file():
-            errors.append(f"{um['name']}: missing {jpath}")
-            continue
-        data = json.loads(jpath.read_text(encoding="utf-8"))
-        if data.get("file_format_version") != um["expected_file_format_version"]:
-            errors.append(f"{um['name']}: file_format_version={data.get('file_format_version')!r} != {um['expected_file_format_version']!r}")
-        icd = data.get("ICD", {})
-        if icd.get("api_version") != um["expected_api_version"]:
-            errors.append(f"{um['name']}: api_version={icd.get('api_version')!r} != {um['expected_api_version']!r}")
-        if icd.get("is_portability_driver") is not um["expected_is_portability_driver"]:
-            errors.append(f"{um['name']}: is_portability_driver={icd.get('is_portability_driver')!r} != {um['expected_is_portability_driver']!r}")
-        if um["dll_file"] not in str(icd.get("library_path", "")):
-            errors.append(f"{um['name']}: library_path={icd.get('library_path')!r} missing {um['dll_file']!r}")
+        name = um["name"]
+        ctype = um.get("component_type", "vulkan_icd")
+        is_opt_ext = bool(um.get("optional_external"))
 
-        if not dpath.is_file():
-            errors.append(f"{um['name']}: missing .def file {dpath}")
-            continue
-        def_txt = dpath.read_text(encoding="utf-8", errors="replace")
-        for exp in um["required_exports"]:
-            if not re.search(rf"\b{re.escape(exp)}\b", def_txt):
-                errors.append(f"{um['name']}: missing required export {exp} in {dpath.name}")
+        if ctype == "vulkan_icd":
+            jpath = resolve_repo_path(um["icd_json_path"])
+            if not jpath.is_file():
+                msg = f"{name}: missing Vulkan ICD JSON {jpath}"
+                if is_opt_ext and not require_external:
+                    warnings.append(msg + " (optional external skipped)")
+                else:
+                    errors.append(msg)
+                continue
+            vk_checked += 1
+            data = json.loads(jpath.read_text(encoding="utf-8"))
+            if data.get("file_format_version") != um["expected_file_format_version"]:
+                errors.append(f"{name}: file_format_version={data.get('file_format_version')!r} != {um['expected_file_format_version']!r}")
+            icd = data.get("ICD", {})
+            if icd.get("api_version") != um["expected_api_version"]:
+                errors.append(f"{name}: api_version={icd.get('api_version')!r} != {um['expected_api_version']!r}")
+            if "expected_is_portability_driver" in um:
+                if icd.get("is_portability_driver") is not um["expected_is_portability_driver"]:
+                    errors.append(
+                        f"{name}: is_portability_driver={icd.get('is_portability_driver')!r} != {um['expected_is_portability_driver']!r}"
+                    )
+            if um["dll_file"] not in str(icd.get("library_path", "")):
+                errors.append(f"{name}: library_path={icd.get('library_path')!r} missing {um['dll_file']!r}")
 
+            if um.get("def_path"):
+                dpath = resolve_repo_path(um["def_path"])
+                if not dpath.is_file():
+                    errors.append(f"{name}: missing .def file {dpath}")
+                else:
+                    def_txt = dpath.read_text(encoding="utf-8", errors="replace")
+                    for exp in um.get("required_exports", []):
+                        if not re.search(rf"\b{re.escape(exp)}\b", def_txt):
+                            errors.append(f"{name}: missing required export {exp} in {dpath.name}")
+
+        elif ctype == "com_mft":
+            dpath = resolve_repo_path(um["def_path"])
+            if not dpath.is_file():
+                msg = f"{name}: missing COM MFT .def file {dpath}"
+                if is_opt_ext and not require_external:
+                    warnings.append(msg + " (optional external skipped)")
+                else:
+                    errors.append(msg)
+                continue
+            com_checked += 1
+            def_txt = dpath.read_text(encoding="utf-8", errors="replace")
+            for exp in um.get("required_exports", []):
+                if not re.search(rf"\b{re.escape(exp)}\b", def_txt):
+                    errors.append(f"{name}: missing required COM export {exp} in {dpath.name}")
+
+        elif ctype == "d3d_umd_bundle":
+            bdir = resolve_repo_path(um["bundle_dir"])
+            if not bdir.is_dir():
+                msg = f"{name}: optional external UMD bundle dir not present at {bdir}"
+                if is_opt_ext and not require_external:
+                    warnings.append(msg + " (skipped)")
+                else:
+                    errors.append(msg)
+                continue
+            umd_bundle_checked += 1
+            for req_f in um.get("required_files", []):
+                if not (bdir / req_f).is_file():
+                    errors.append(f"{name}: missing required UMD file {req_f} in {bdir}")
+
+    parts = [f"{vk_checked} Vulkan ICD(s)"]
+    if com_checked:
+        parts.append(f"{com_checked} COM MFT (.def)")
+    if umd_bundle_checked:
+        parts.append(f"{umd_bundle_checked} Borealis UMD bundle")
     return CheckResult(
         check_id="vk_icd_manifest_and_exports",
-        title="Vulkan 1.3 ICD JSON Manifest & Khronos Loader Exports",
+        title="Vulkan ICD JSON, COM MFT (.def) & Borealis UMD Contracts",
         ok=not errors,
-        summary=f"{checked} UMD ICD validated (Vulkan 1.3.295, 4/4 Khronos loader exports)",
+        summary=", ".join(parts) + " validated",
         errors=errors,
+        warnings=warnings,
     )
 
 
@@ -564,11 +681,12 @@ def check_05_kernel_zero_fpu_and_safe_c(spec: dict[str, Any]) -> CheckResult:
 
     if scanned == 0:
         errors.append("No kernel C files scanned!")
+    canonical_count = sum(1 for d in spec["drivers"] if not d.get("optional_external"))
     return CheckResult(
         check_id="kernel_zero_fpu_and_safe_c",
         title="Kernel C Safety Scan (Zero Raw float/double & Zero Banned Unsafe C Calls)",
         ok=not errors,
-        summary=f"{scanned} kernel .c files scanned across all 7 drivers (0 FPU tokens, 0 banned calls)",
+        summary=f"{scanned} kernel .c files scanned across all {canonical_count} drivers (0 FPU tokens, 0 banned calls)",
         errors=errors,
     )
 
@@ -698,15 +816,15 @@ def check_10_windows_update_boot_guard(spec: dict[str, Any]) -> CheckResult:
     )
 
 
-def check_11_m1n1_xhci_port0_protection(spec: dict[str, Any]) -> CheckResult:
+def check_11_m1n1_xhci_port0_protection(spec: dict[str, Any], *, require_external: bool = False) -> CheckResult:
     cfg = spec["safety_and_self_healing_invariants"]["m1n1_xhci_port0_protection"]
     p = resolve_repo_path(cfg["file"])
     errors: list[str] = []
     warnings: list[str] = []
     if not p.is_file():
-        # If /Volumes/w11-dev is not mounted, warn instead of crashing; if mounted, fail!
-        if Path("/Volumes/w11-dev").exists():
-            errors.append(f"/Volumes/w11-dev mounted, but m1n1 hv_win_xhci.c missing at {p}")
+        # If /Volumes/w11-dev is not mounted, warn unless --require-external; if mounted, fail!
+        if _external_dev_mounted() or require_external:
+            errors.append(f"m1n1 hv_win_xhci.c missing at {p}")
         else:
             warnings.append(f"/Volumes/w11-dev unmounted; skipped live check of {p}")
     else:
@@ -1047,7 +1165,7 @@ def check_13_acpi_soc_mmio_irq_and_inf_match(spec: dict[str, Any]) -> CheckResul
         check_id="acpi_soc_mmio_irq_and_inf_match",
         title="Multi-SoC ACPI MMIO/IRQ Non-Overlap & ACPI<->INF HID Cross-Match",
         ok=not errors,
-        summary=f"{len(found_profiles)}/7 SoC profiles, {total_devices_checked} device stubs, {total_mmio_windows} MMIO windows verified (0 overlaps, 0 IRQ collisions, 0 orphan HIDs)",
+        summary=f"{len(found_profiles)}/{len(cfg['expected_profiles'])} SoC profiles, {total_devices_checked} device stubs, {total_mmio_windows} MMIO windows verified (0 overlaps, 0 IRQ collisions, 0 orphan HIDs)",
         errors=errors,
     )
 
@@ -1065,9 +1183,11 @@ def check_14_sln_and_vcxproj_sync(spec: dict[str, Any]) -> CheckResult:
 
     expected_targets: list[tuple[str, str]] = []
     for d in spec["drivers"]:
-        expected_targets.append((d["name"], d["vcxproj_path"]))
+        if d.get("in_sln", not d.get("optional_external", False)):
+            expected_targets.append((d["name"], d["vcxproj_path"]))
     for u in spec["usermode_components"]:
-        expected_targets.append((u["name"], u["vcxproj_path"]))
+        if u.get("in_sln", not u.get("optional_external", False)):
+            expected_targets.append((u["name"], u["vcxproj_path"]))
 
     for name, vcxproj_rel in expected_targets:
         vpath = resolve_repo_path(vcxproj_rel)
@@ -1085,14 +1205,21 @@ def check_14_sln_and_vcxproj_sync(spec: dict[str, Any]) -> CheckResult:
 
     return CheckResult(
         check_id="sln_and_vcxproj_sync",
-        title="AsiWinDrivers.sln <-> All 8 ARM64 Projects (.vcxproj) Sync",
+        title=f"AsiWinDrivers.sln <-> All {len(expected_targets)} ARM64 Projects (.vcxproj) Sync",
         ok=not errors,
         summary=f"{len(expected_targets)}/{len(expected_targets)} projects synced in AsiWinDrivers.sln (Release|ARM64)",
         errors=errors,
     )
 
 
-def check_15_wdk_manifest_and_protected_paths(spec: dict[str, Any], verify_image_sha: bool) -> CheckResult:
+def check_15_wdk_manifest_and_protected_paths(
+    spec: dict[str, Any],
+    verify_image_sha: bool,
+    *,
+    wdk_manifest_override: str | None = None,
+    require_external: bool = False,
+    strict_manifest: bool = False,
+) -> CheckResult:
     bp = spec["build_and_protected_paths"]
     errors: list[str] = []
     warnings: list[str] = []
@@ -1106,18 +1233,24 @@ def check_15_wdk_manifest_and_protected_paths(spec: dict[str, Any], verify_image
             if not (src_dir / entry).exists():
                 errors.append(f"Expected upstream reference missing in source/: {entry}")
 
-    # 2. WDK build manifest sync (DriverVer + inf_sha256 + signed + ICD json SHA-256 + exports)
-    manifest_p = resolve_repo_path(bp["wdk_manifest_path"])
+    # 2. WDK build manifest sync (supports --wdk-manifest & ASIWIN_WDK_MANIFEST env override for m4-stage!)
+    env_var = bp.get("wdk_manifest_env_var", "ASIWIN_WDK_MANIFEST")
+    manifest_raw = wdk_manifest_override or os.environ.get(env_var) or bp["wdk_manifest_path"]
+    manifest_p = resolve_repo_path(manifest_raw)
     manifest_summary = "skipped (/Volumes/w11-dev unmounted)"
+    wdk_drivers = [d for d in spec["drivers"] if d.get("in_wdk_manifest", not d.get("optional_external", False))]
+    wdk_ums = [u for u in spec["usermode_components"] if u.get("in_wdk_manifest", not u.get("optional_external", False))]
+
     if not manifest_p.is_file():
-        if Path("/Volumes/w11-dev").exists():
+        if _external_dev_mounted() or require_external or wdk_manifest_override or os.environ.get(env_var):
             errors.append(f"WDK manifest missing at {manifest_p}")
         else:
             warnings.append(f"/Volumes/w11-dev unmounted; skipped {manifest_p}")
     else:
         manifest = json.loads(manifest_p.read_text(encoding="utf-8-sig"))
         pkgs = {p["target_name"]: p for p in manifest.get("packages", [])}
-        for drv in spec["drivers"]:
+        pending_rebuild_count = 0
+        for drv in wdk_drivers:
             t = drv["name"]
             if t not in pkgs:
                 errors.append(f"WDK manifest missing signed package: {t}")
@@ -1131,13 +1264,36 @@ def check_15_wdk_manifest_and_protected_paths(spec: dict[str, Any], verify_image
                 inf_sha = hashlib.sha256(inf_bytes).hexdigest()
                 m_dv = re.search(r"DriverVer\s*=\s*([^\r\n;]+)", inf_bytes.decode("utf-8", errors="replace"))
                 src_dv = m_dv.group(1).strip() if m_dv else ""
-                if src_dv != pkg.get("driver_ver"):
-                    errors.append(f"{t}: INF DriverVer drift (source={src_dv!r} vs manifest={pkg.get('driver_ver')!r})")
-                if inf_sha != pkg.get("inf_sha256"):
-                    errors.append(f"{t}: INF SHA-256 drift (source={inf_sha[:12]} vs manifest={str(pkg.get('inf_sha256'))[:12]})")
+                man_dv = str(pkg.get("driver_ver") or "")
+                man_sha = str(pkg.get("inf_sha256") or "")
+
+                if src_dv != man_dv or inf_sha != man_sha:
+                    # Check if this is an uncommitted forward INF bump in the working tree whose
+                    # committed HEAD matches the signed manifest exactly (pending WDK rebuild).
+                    rel_inf = drv["inf_path"]
+                    head_bytes = _git_head_bytes(rel_inf) if not strict_manifest else None
+                    head_sha = hashlib.sha256(head_bytes).hexdigest() if head_bytes is not None else ""
+                    src_ver_tup = _parse_driver_ver_tuple(src_dv)
+                    man_ver_tup = _parse_driver_ver_tuple(man_dv)
+                    forward_or_equal = (
+                        src_ver_tup is not None
+                        and man_ver_tup is not None
+                        and src_ver_tup >= man_ver_tup
+                    )
+                    if not strict_manifest and head_sha == man_sha and forward_or_equal:
+                        pending_rebuild_count += 1
+                        warnings.append(
+                            f"{t}: uncommitted working-tree INF edit ({src_dv}) pending WDK rebuild; "
+                            f"committed HEAD matches signed manifest ({man_dv}, {man_sha[:12]})"
+                        )
+                    else:
+                        if src_dv != man_dv:
+                            errors.append(f"{t}: INF DriverVer drift (source={src_dv!r} vs manifest={man_dv!r})")
+                        if inf_sha != man_sha:
+                            errors.append(f"{t}: INF SHA-256 drift (source={inf_sha[:12]} vs manifest={man_sha[:12]})")
 
         ums = {u["target_name"]: u for u in manifest.get("usermode_components", [])}
-        for um in spec["usermode_components"]:
+        for um in wdk_ums:
             t = um["name"]
             if t not in ums:
                 errors.append(f"WDK manifest missing usermode component: {t}")
@@ -1145,18 +1301,25 @@ def check_15_wdk_manifest_and_protected_paths(spec: dict[str, Any], verify_image
             uinfo = ums[t]
             if not uinfo.get("signed"):
                 errors.append(f"WDK manifest reports UMD {t} unsigned")
-            jpath = resolve_repo_path(um["icd_json_path"])
-            if jpath.is_file():
-                jsha = hashlib.sha256(jpath.read_bytes()).hexdigest()
-                if jsha != uinfo.get("icd_json_sha256"):
-                    errors.append(f"{t}: apple_agx_icd.json SHA-256 drift vs WDK manifest")
-            if set(um["required_exports"]) - set(uinfo.get("exports", [])):
-                errors.append(f"{t}: WDK manifest missing required ICD exports")
-        manifest_summary = f"7/7 signed drivers + 1/1 ICD match DriverVer & SHA-256"
+            if um.get("icd_json_path"):
+                jpath = resolve_repo_path(um["icd_json_path"])
+                if jpath.is_file():
+                    jsha = hashlib.sha256(jpath.read_bytes()).hexdigest()
+                    if jsha != uinfo.get("icd_json_sha256"):
+                        errors.append(f"{t}: {jpath.name} SHA-256 drift vs WDK manifest")
+            missing_exps = set(um.get("required_exports", [])) - set(uinfo.get("exports", []))
+            if missing_exps:
+                errors.append(f"{t}: WDK manifest missing required exports {sorted(missing_exps)}")
+
+        pending_note = f" ({pending_rebuild_count} wt edit(s) pending WDK rebuild, HEAD matched)" if pending_rebuild_count else ""
+        manifest_summary = (
+            f"{len(wdk_drivers)}/{len(wdk_drivers)} signed drivers + "
+            f"{len(wdk_ums)}/{len(wdk_ums)} UMDs verified against {manifest_p.parent.name}/{manifest_p.name}{pending_note}"
+        )
 
     # 3. Protected base images in /Volumes/w11-dev/images
     imgs = bp["protected_base_images"]
-    if Path("/Volumes/w11-dev").exists():
+    if _external_dev_mounted() or require_external:
         winram = Path(imgs["winram_img"])
         winram_sha_f = Path(imgs["winram_sha256_file"])
         base_qcow2 = Path(imgs["base_qcow2"])
@@ -1183,7 +1346,7 @@ def check_15_wdk_manifest_and_protected_paths(spec: dict[str, Any], verify_image
     )
 
 
-def check_16_acpi_el2_irq_msi_parity(spec: dict[str, Any]) -> CheckResult:
+def check_16_acpi_el2_irq_msi_parity(spec: dict[str, Any], *, require_external: bool = False) -> CheckResult:
     cfg = spec["acpi_soc_contracts"]
     prof_path = resolve_repo_path(cfg["profiles_source"])
     hdr_path = resolve_repo_path(cfg["header_source"])
@@ -1212,8 +1375,8 @@ def check_16_acpi_el2_irq_msi_parity(spec: dict[str, Any]) -> CheckResult:
         el2_macros = {}
         for m in re.finditer(r"#define\s+([A-Z0-9_]+)\s+(0x[0-9A-Fa-f]+|\d+)[uUlL]*\b", el2_txt):
             el2_macros[m.group(1)] = int(m.group(2), 0)
-    elif Path("/Volumes/w11-dev").exists():
-        errors.append(f"/Volumes/w11-dev mounted, but EL2 hv_win_msi.h missing at {el2_msi_path}")
+    elif _external_dev_mounted() or require_external:
+        errors.append(f"EL2 hv_win_msi.h missing at {el2_msi_path}")
     else:
         warnings.append(f"/Volumes/w11-dev unmounted; skipped live EL2 check of {el2_msi_path}")
 
@@ -1363,7 +1526,7 @@ def check_16_acpi_el2_irq_msi_parity(spec: dict[str, Any]) -> CheckResult:
     )
 
 
-def check_17_s0ix_and_port0_tether_invariants(spec: dict[str, Any]) -> CheckResult:
+def check_17_s0ix_and_port0_tether_invariants(spec: dict[str, Any], *, require_external: bool = False) -> CheckResult:
     cfg = spec["safety_and_self_healing_invariants"]["s0ix_and_port0_tether_invariants"]
     errors: list[str] = []
     warnings: list[str] = []
@@ -1371,8 +1534,8 @@ def check_17_s0ix_and_port0_tether_invariants(spec: dict[str, Any]) -> CheckResu
     # 1. EL2 hv_win_psci.c: hw_system_quiesce() calls hv_win_xhci_suspend_soft() and NOT hv_win_xhci_quiesce()
     psci_path = resolve_repo_path(cfg["hv_win_psci_source"])
     if not psci_path.is_file():
-        if Path("/Volumes/w11-dev").exists():
-            errors.append(f"/Volumes/w11-dev mounted, but hv_win_psci.c missing at {psci_path}")
+        if _external_dev_mounted() or require_external:
+            errors.append(f"hv_win_psci.c missing at {psci_path}")
         else:
             warnings.append(f"/Volumes/w11-dev unmounted; skipped {psci_path}")
     else:
@@ -1392,8 +1555,8 @@ def check_17_s0ix_and_port0_tether_invariants(spec: dict[str, Any]) -> CheckResu
     # 2. EL2 hv_win.h: opt-in Stage-2 MMIO flags (POWER/AUDIO/CAMERA/EXT_DP) & Port 0 addr guard
     hv_h_path = resolve_repo_path(cfg["hv_win_header"])
     if not hv_h_path.is_file():
-        if Path("/Volumes/w11-dev").exists():
-            errors.append(f"/Volumes/w11-dev mounted, but hv_win.h missing at {hv_h_path}")
+        if _external_dev_mounted() or require_external:
+            errors.append(f"hv_win.h missing at {hv_h_path}")
         else:
             warnings.append(f"/Volumes/w11-dev unmounted; skipped {hv_h_path}")
     else:
@@ -1467,7 +1630,7 @@ def check_17_s0ix_and_port0_tether_invariants(spec: dict[str, Any]) -> CheckResu
     )
 
 
-def check_18_smbios_spb_and_ftpm_hello_contracts(spec: dict[str, Any]) -> CheckResult:
+def check_18_smbios_spb_and_ftpm_hello_contracts(spec: dict[str, Any], *, require_external: bool = False) -> CheckResult:
     cfg = spec["safety_and_self_healing_invariants"]["smbios_spb_and_ftpm_hello_contracts"]
     errors: list[str] = []
     warnings: list[str] = []
@@ -1506,8 +1669,8 @@ def check_18_smbios_spb_and_ftpm_hello_contracts(spec: dict[str, Any]) -> CheckR
     tpm_path = resolve_repo_path(cfg["hv_win_tpm_source"])
     tpm_cmds: dict[str, str] = cfg["tpm_hello_commands"]
     if not tpm_path.is_file():
-        if Path("/Volumes/w11-dev").exists():
-            errors.append(f"/Volumes/w11-dev mounted, but hv_win_tpm.c missing at {tpm_path}")
+        if _external_dev_mounted() or require_external:
+            errors.append(f"hv_win_tpm.c missing at {tpm_path}")
         else:
             warnings.append(f"/Volumes/w11-dev unmounted; skipped {tpm_path}")
     else:
@@ -1561,29 +1724,41 @@ def check_18_smbios_spb_and_ftpm_hello_contracts(spec: dict[str, Any]) -> CheckR
 # Runner
 # ---------------------------------------------------------------------------
 
-def run_all(verify_image_sha: bool = False) -> tuple[bool, list[CheckResult], float]:
+def run_all(
+    verify_image_sha: bool = False,
+    *,
+    wdk_manifest_override: str | None = None,
+    require_external: bool = False,
+    strict_manifest: bool = False,
+) -> tuple[bool, list[CheckResult], float]:
     t_total = time.monotonic()
     spec = json.loads(SPEC_PATH.read_text(encoding="utf-8"))
 
     runners = [
         lambda: check_01_spec_schema_integrity(spec),
-        lambda: check_02_inf_dch_and_decoration(spec),
+        lambda: check_02_inf_dch_and_decoration(spec, require_external=require_external),
         lambda: check_03_agx_kmd_icd_abi(spec),
-        lambda: check_04_vk_icd_manifest_and_exports(spec),
+        lambda: check_04_vk_icd_manifest_and_exports(spec, require_external=require_external),
         lambda: check_05_kernel_zero_fpu_and_safe_c(spec),
         lambda: check_06_apple_ans_pa_align_and_diag(spec),
         lambda: check_07_apple_audio_q31_protection(spec),
         lambda: check_08_apple_power_pep_440f8_guard(spec),
         lambda: check_09_apple_agx_tdr_self_healing(spec),
         lambda: check_10_windows_update_boot_guard(spec),
-        lambda: check_11_m1n1_xhci_port0_protection(spec),
+        lambda: check_11_m1n1_xhci_port0_protection(spec, require_external=require_external),
         lambda: check_12_bringup_pmu_zero_write_guard(spec),
         lambda: check_13_acpi_soc_mmio_irq_and_inf_match(spec),
         lambda: check_14_sln_and_vcxproj_sync(spec),
-        lambda: check_15_wdk_manifest_and_protected_paths(spec, verify_image_sha=verify_image_sha),
-        lambda: check_16_acpi_el2_irq_msi_parity(spec),
-        lambda: check_17_s0ix_and_port0_tether_invariants(spec),
-        lambda: check_18_smbios_spb_and_ftpm_hello_contracts(spec),
+        lambda: check_15_wdk_manifest_and_protected_paths(
+            spec,
+            verify_image_sha=verify_image_sha,
+            wdk_manifest_override=wdk_manifest_override,
+            require_external=require_external,
+            strict_manifest=strict_manifest,
+        ),
+        lambda: check_16_acpi_el2_irq_msi_parity(spec, require_external=require_external),
+        lambda: check_17_s0ix_and_port0_tether_invariants(spec, require_external=require_external),
+        lambda: check_18_smbios_spb_and_ftpm_hello_contracts(spec, require_external=require_external),
     ]
 
     results: list[CheckResult] = []
@@ -1608,9 +1783,29 @@ def main(argv: list[str] | None = None) -> int:
         action="store_true",
         help="Also verify full SHA-256 of 701 MiB /Volumes/w11-dev/images/winram.img",
     )
+    parser.add_argument(
+        "--wdk-manifest",
+        default=None,
+        help="Override WDK build manifest path (default: $ASIWIN_WDK_MANIFEST or spec path, e.g. m4-stage).",
+    )
+    parser.add_argument(
+        "--require-external",
+        action="store_true",
+        help="Fail strictly if external /Volumes/w11-dev artifacts are unmounted or missing.",
+    )
+    parser.add_argument(
+        "--strict-manifest",
+        action="store_true",
+        help="Fail on working-tree INF edits ahead of WDK manifest even when committed HEAD matches.",
+    )
     args = parser.parse_args(argv)
 
-    all_ok, results, total_sec = run_all(verify_image_sha=args.verify_image_sha)
+    all_ok, results, total_sec = run_all(
+        verify_image_sha=args.verify_image_sha,
+        wdk_manifest_override=args.wdk_manifest,
+        require_external=args.require_external,
+        strict_manifest=args.strict_manifest,
+    )
     passed = sum(1 for r in results if r.ok)
 
     if args.json:

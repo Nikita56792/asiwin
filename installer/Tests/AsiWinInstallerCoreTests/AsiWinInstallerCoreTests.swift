@@ -1092,11 +1092,12 @@ struct AsiWinInstallerCoreTests {
         #expect(siblingAssets.bootBinPath == bootURL.standardizedFileURL.path)
         #expect(siblingAssets.bootBinValid)
         #expect(siblingAssets.signedDriversDir == driversDir.standardizedFileURL.path)
-        #expect(siblingAssets.signedDriverCount == 8)
-        #expect(siblingAssets.signedInfCount == 8)
+        #expect(siblingAssets.signedDriverCount == AssetInventory.expectedSignedDriverCount)
+        #expect(siblingAssets.signedInfCount == AssetInventory.expectedSignedDriverCount)
         #expect(siblingAssets.signedDriverNames == AssetInventory.expectedSignedDriverBundles)
         #expect(siblingAssets.appleBtInfPresent)
         #expect(siblingAssets.appleBtBundlePresent)
+        #expect(siblingAssets.appleAneBundlePresent)
         #expect(siblingAssets.hasCompleteDriverSet)
         #expect(siblingAssets.missingExpectedDriverBundles.isEmpty)
         #expect(siblingAssets.vulkanIcdPresent)
@@ -1151,8 +1152,9 @@ struct AsiWinInstallerCoreTests {
         #expect(volumeAssets.standaloneBundleRoot == samsungBundle.standardizedFileURL.path)
         #expect(volumeAssets.bootBinPath == bootURL.standardizedFileURL.path)
         #expect(volumeAssets.bootBinValid)
-        #expect(volumeAssets.signedDriverCount == 8)
+        #expect(volumeAssets.signedDriverCount == AssetInventory.expectedSignedDriverCount)
         #expect(volumeAssets.appleBtBundlePresent)
+        #expect(volumeAssets.appleAneBundlePresent)
         #expect(volumeAssets.hasCompleteDriverSet)
         #expect(volumeAssets.firmwarePackValid)
 
@@ -2497,11 +2499,11 @@ struct AsiWinInstallerCoreTests {
         bootBytes.replaceSubrange((hdrOff + 20)..<(hdrOff + 25), with: Data("t8112".utf8))
         try bootBytes.write(to: imagesDir.appendingPathComponent("asiwin-t8112-boot.bin"))
 
-        // All 8 standalone signed driver bundles (incl. dedicated AppleBt/ with AppleBt.sys + AppleBt.inf + applebt.cat)
-        #expect(AssetInventory.expectedSignedDriverCount == 8)
+        // All 10 standalone signed driver bundles (incl. AppleBt, AppleMedia + AppleMediaMft.dll, AppleAne)
+        #expect(AssetInventory.expectedSignedDriverCount == 10)
         #expect(AssetInventory.expectedSignedDriverBundles == [
-            "AppleAgx", "AppleAns", "AppleAudio", "AppleBt",
-            "AppleCamera", "AppleInput", "ApplePower", "AppleWlanBt"
+            "AppleAgx", "AppleAne", "AppleAns", "AppleAudio", "AppleBt",
+            "AppleCamera", "AppleInput", "AppleMedia", "ApplePower", "AppleWlanBt"
         ])
         for name in AssetInventory.expectedSignedDriverBundles {
             let sub = driversDir.appendingPathComponent(name, isDirectory: true)
@@ -2509,9 +2511,12 @@ struct AsiWinInstallerCoreTests {
             try Data("sys".utf8).write(to: sub.appendingPathComponent("\(name).sys"))
             try Data("inf".utf8).write(to: sub.appendingPathComponent("\(name).inf"))
             try Data("cat".utf8).write(to: sub.appendingPathComponent("\(name.lowercased()).cat"))
+            if name == "AppleMedia" {
+                try Data("mft-dll".utf8).write(to: sub.appendingPathComponent("AppleMediaMft.dll"))
+            }
         }
         try Data("cert".utf8).write(to: driversDir.appendingPathComponent("AsiWinTestCert.cer"))
-        try Data("{\"package_count\":8}".utf8).write(to: driversDir.appendingPathComponent("wdk_build_manifest.json"))
+        try Data("{\"package_count\":10}".utf8).write(to: driversDir.appendingPathComponent("wdk_build_manifest.json"))
         try Data("diag".utf8).write(to: toolsDir.appendingPathComponent("asiwin_diag.exe"))
 
         let m2Hw = HardwareSnapshot(
@@ -2544,11 +2549,13 @@ struct AsiWinInstallerCoreTests {
             includeSystemFallbacks: false
         )
         #expect(inv.bootBinValid)
-        #expect(inv.signedDriverCount == 8)
-        #expect(inv.signedInfCount == 8)
+        #expect(inv.signedDriverCount == 10)
+        #expect(inv.signedInfCount == 10)
         #expect(inv.signedDriverNames == AssetInventory.expectedSignedDriverBundles)
         #expect(inv.appleBtInfPresent)
         #expect(inv.appleBtBundlePresent)
+        #expect(inv.appleMediaMftPresent)
+        #expect(inv.appleAneBundlePresent)
         #expect(inv.hasCompleteDriverSet)
         #expect(inv.missingExpectedDriverBundles.isEmpty)
         #expect(inv.asiwinDiagPath == toolsDir.appendingPathComponent("asiwin_diag.exe").standardizedFileURL.path)
@@ -2562,8 +2569,10 @@ struct AsiWinInstallerCoreTests {
         )
         let bootCheck = try #require(checks.first(where: { $0.id == "boot_assets" }))
         #expect(bootCheck.severity == .pass)
-        #expect(bootCheck.detail.contains("8/8"))
+        #expect(bootCheck.detail.contains("10/10"))
         #expect(bootCheck.detail.contains("AppleBt.sys/AppleBt.inf"))
+        #expect(bootCheck.detail.contains("AppleMediaMft.dll"))
+        #expect(bootCheck.detail.contains("AppleAne"))
 
         // Missing standalone AppleBt.sys must be caught as incomplete (7/8, warning naming AppleBt)
         let incompleteRoot = tmp.appendingPathComponent("IncompleteBundle", isDirectory: true)
@@ -2594,7 +2603,7 @@ struct AsiWinInstallerCoreTests {
             volumesRoot: emptyVols,
             includeSystemFallbacks: false
         )
-        #expect(incompleteInv.signedDriverCount == 7)
+        #expect(incompleteInv.signedDriverCount == 9)
         #expect(!incompleteInv.appleBtBundlePresent)
         #expect(!incompleteInv.hasCompleteDriverSet)
         #expect(incompleteInv.missingExpectedDriverBundles == ["AppleBt"])
@@ -2607,7 +2616,7 @@ struct AsiWinInstallerCoreTests {
         )
         let incompleteBootCheck = try #require(incompleteChecks.first(where: { $0.id == "boot_assets" }))
         #expect(incompleteBootCheck.severity == .warning)
-        #expect(incompleteBootCheck.title.contains("7/8"))
+        #expect(incompleteBootCheck.title.contains("9/10"))
         #expect(incompleteBootCheck.detail.contains("AppleBt"))
 
         // Universal standalone DMG .app: embedded Contents/Resources/wdk-signed discovered with NO sibling or /Volumes/w11-dev
@@ -2632,20 +2641,30 @@ struct AsiWinInstallerCoreTests {
             includeSystemFallbacks: false
         )
         #expect(embeddedInv.signedDriversDir == embeddedDrivers.standardizedFileURL.path)
-        #expect(embeddedInv.signedDriverCount == 8)
+        #expect(embeddedInv.signedDriverCount == 10)
         #expect(embeddedInv.appleBtBundlePresent)
+        #expect(embeddedInv.appleAneBundlePresent)
         #expect(embeddedInv.hasCompleteDriverSet)
         #expect(embeddedInv.bootGuardScriptPath == embeddedHelpers.appendingPathComponent("harden_windows_update.ps1").standardizedFileURL.path)
 
-        // Backward-compatible Codable decode of legacy AssetInventory JSON (without signedDriverNames / appleBtBundlePresent)
-        let legacyJson = """
+        // Backward-compatible Codable decode of legacy AssetInventory JSON (without signedDriverNames / new M2e fields)
+        let legacyJson8 = """
         {"bootBinValid":true,"bootBinSummary":"OK","signedDriverCount":8,"vulkanIcdPresent":true}
         """.data(using: .utf8)!
-        let decodedLegacy = try JSONDecoder().decode(AssetInventory.self, from: legacyJson)
-        #expect(decodedLegacy.signedDriverCount == 8)
-        #expect(decodedLegacy.signedDriverNames.isEmpty)
-        #expect(!decodedLegacy.appleBtBundlePresent)
-        #expect(decodedLegacy.hasCompleteDriverSet)
+        let decodedLegacy8 = try JSONDecoder().decode(AssetInventory.self, from: legacyJson8)
+        #expect(decodedLegacy8.signedDriverCount == 8)
+        #expect(decodedLegacy8.signedDriverNames.isEmpty)
+        #expect(!decodedLegacy8.appleBtBundlePresent)
+        #expect(!decodedLegacy8.appleMediaMftPresent)
+        #expect(!decodedLegacy8.appleAgxWddmPresent)
+        #expect(!decodedLegacy8.hasCompleteDriverSet)
+
+        let legacyJson10 = """
+        {"bootBinValid":true,"bootBinSummary":"OK","signedDriverCount":10,"vulkanIcdPresent":true}
+        """.data(using: .utf8)!
+        let decodedLegacy10 = try JSONDecoder().decode(AssetInventory.self, from: legacyJson10)
+        #expect(decodedLegacy10.signedDriverCount == 10)
+        #expect(decodedLegacy10.hasCompleteDriverSet)
 
         // Plan must stage asiwin_diag.exe cleanly and pass SafetyPolicy
         let plan = try #require(SafetyPolicy.computeAutoPartitionPlan(container: makeContainer(totalGiB: 500, freeGiB: 200), requestedWinGiB: nil, autoSelect: true))
@@ -2834,8 +2853,8 @@ struct AsiWinInstallerCoreTests {
             ("Mac16,9",  "Apple M4 Max", "t6041", "j575", "kaikoura"),
             ("Mac16,10", "Apple M4",     "t8132", "j773", "kahului"),
             ("Mac16,11", "Apple M4 Pro", "t6040", "j773", "kahului"),
-            ("Mac16,12", "Apple M4",     "t8132", "j613", "bali"),
-            ("Mac16,13", "Apple M4",     "t8132", "j615", "bally"),
+            ("Mac16,12", "Apple M4",     "t8132", "j713", "bali"),
+            ("Mac16,13", "Apple M4",     "t8132", "j715", "kos"),
         ]
 
         for sku in expectedSkus {
@@ -2846,9 +2865,38 @@ struct AsiWinInstallerCoreTests {
 
             let board = HardwareInspector.resolveBoardProfile(modelIdentifier: sku.model)
             #expect(board.boardId == sku.board, "Unexpected boardId for \(sku.model)")
+            #expect(board.boardId != "generic", "M4 model \(sku.model) must never fall back to generic")
+            #expect(board.ispSetfileName == "isp-setfile-\(sku.board).bin", "M4 model \(sku.model) must not fall back to j413 ISP setfile")
             #expect(board.defaultWlanBoardCodename == sku.codename, "Unexpected codename for \(sku.model)")
             #expect(board.tpmtFirmwareName == "tpmtfw-\(sku.board).bin")
         }
+
+        // Live-silicon verified Mac16,13 (MacBook Air 15" M4 2025, J715AP, T8132) & Mac16,12 (J713AP)
+        let air15M4 = HardwareInspector.resolveBoardProfile(modelIdentifier: "Mac16,13")
+        #expect(air15M4.boardId == "j715")
+        #expect(air15M4.screenWidth == 2880)
+        #expect(air15M4.screenHeight == 1864)
+        #expect(air15M4.speakerCount == 6)
+        #expect(air15M4.defaultWlanBoardCodename == "kos")
+        #expect(air15M4.ispSetfileName == "isp-setfile-j715.bin")
+        #expect(air15M4.tpmtFirmwareName == "tpmtfw-j715.bin")
+
+        let air13M4 = HardwareInspector.resolveBoardProfile(modelIdentifier: "Mac16,12")
+        #expect(air13M4.boardId == "j713")
+        #expect(air13M4.screenWidth == 2560)
+        #expect(air13M4.screenHeight == 1664)
+        #expect(air13M4.speakerCount == 4)
+
+        // Compatible-token fallback when modelIdentifier is empty (live ioreg format)
+        let ioregSample = """
+        "compatible" = <"J715AP","Mac16,13","AppleARM">
+        """
+        let tokens = HardwareInspector.parseCompatibleTokens(fromIoreg: ioregSample)
+        #expect(tokens.contains("J715AP"))
+        #expect(tokens.contains("Mac16,13"))
+        let fromCompat = HardwareInspector.resolveBoardProfile(modelIdentifier: "", compatibleTokens: tokens)
+        #expect(fromCompat.boardId == "j715")
+        #expect(fromCompat.speakerCount == 6)
 
         // Explicit Mac16,9 check even with empty CPU brand string
         let studioM4Max = HardwareInspector.mapSoCProfile(modelIdentifier: "Mac16,9", cpuBrand: "")
@@ -2856,5 +2904,248 @@ struct AsiWinInstallerCoreTests {
         #expect(studioM4Max.marketingName == "Apple M4 Max")
         #expect(studioM4Max.bootBinName == "asiwin-t6041-boot.bin")
         #expect(studioM4Max.wifiChip == "bcm4388c2")
+    }
+
+    @Test("M2e: macOS 26+ hollow APFS stub block, zero shasum/awk/python3 in 1TR script, CryptoKit digests, and dynamic M2/M4 board IDs")
+    func m2eMacOS26StubSafetyAnd1TRScriptParity() throws {
+        let fm = FileManager.default
+        let tmp = fm.temporaryDirectory.appendingPathComponent("asiwin-m2e-stub-\(UUID().uuidString)", isDirectory: true)
+        try fm.createDirectory(at: tmp, withIntermediateDirectories: true)
+        defer { try? fm.removeItem(at: tmp) }
+
+        // 1. Hollow stub creation MUST throw on macOS 26+ when confirmRealVolumeGroup == false
+        let blockedDir = tmp.appendingPathComponent("blocked-26", isDirectory: true)
+        var threwBlocked = false
+        do {
+            _ = try StubOSManager.materializeStubOSFiles(
+                at: blockedDir,
+                socId: "t6041",
+                macOSVersion: "26.2",
+                macOSBuild: "26C100",
+                confirmRealVolumeGroup: false
+            )
+        } catch StubOSError.hollowStubBlockedOnMacOS26 {
+            threwBlocked = true
+        }
+        #expect(threwBlocked, "macOS 26+ hollow stub materialization must throw when real VG is not confirmed")
+
+        // 2. Confirmed real 2nd macOS VG on macOS 26+ succeeds, skips hollow SystemVersion.plist, and embeds CryptoKit MD5
+        let bootBinURL = tmp.appendingPathComponent("asiwin-t6041-boot.bin")
+        try Data("ASIBOOT0_M4_MAX_PAYLOAD".utf8).write(to: bootBinURL)
+        let digests = try StubOSManager.computeBootBinDigests(at: bootBinURL)
+        #expect(digests.md5.count == 32)
+        #expect(digests.sha256.count == 64)
+
+        let allowedDir = tmp.appendingPathComponent("allowed-26", isDirectory: true)
+        let artifacts = try StubOSManager.materializeStubOSFiles(
+            at: allowedDir,
+            socId: "t6041",
+            macOSVersion: "26.2",
+            macOSBuild: "26C100",
+            bootBinSourceURL: bootBinURL,
+            confirmRealVolumeGroup: true
+        )
+        #expect(!fm.fileExists(atPath: artifacts.systemVersionPlistURL.path), "macOS 26+ must NEVER write hollow SystemVersion.plist")
+        #expect(!fm.fileExists(atPath: artifacts.platformSupportPlistURL.path), "macOS 26+ must NEVER write hollow PlatformSupport.plist")
+        #expect(fm.fileExists(atPath: artifacts.setup1TRScriptURL.path))
+
+        let script1TR = try String(contentsOf: artifacts.setup1TRScriptURL, encoding: .utf8)
+        #expect(script1TR.contains("asiwin-t6041-boot.bin"))
+        #expect(script1TR.contains("md5 -q"))
+        #expect(script1TR.contains(digests.md5))
+        #expect(!script1TR.contains("shasum"), "1TR script must NEVER call shasum (absent in 1TR)")
+        #expect(!script1TR.contains("awk"), "1TR script must NEVER call awk (absent in 1TR)")
+        #expect(!script1TR.contains("python3"), "1TR script must NEVER call python3 (absent in 1TR)")
+
+        // 3. Dynamic PlatformSupport.plist includes M2 & M4 board IDs (incl. J715AP for Mac16,13)
+        let plistXML = try StubOSManager.renderPlatformSupportPlist(
+            supportedModels: ["Mac14,2", "Mac16,5", "Mac16,12", "Mac16,13"],
+            socId: "t8132"
+        )
+        #expect(plistXML.contains("J413AP"))
+        #expect(plistXML.contains("J616cAP"))
+        #expect(plistXML.contains("J713AP"))
+        #expect(plistXML.contains("J715AP"))
+
+        // 4. SafetyPolicy blocks LIVE install on macOS 26+ without confirmRealMacOSVolumeGroup, passes when confirmed, and skips hollow APFS stub
+        let m4Hw = HardwareSnapshot(
+            modelIdentifier: "Mac16,13",
+            serialNumber: "M4TEST26",
+            cpuBrand: "Apple M4",
+            architecture: "arm64",
+            ramBytes: 24 * gib,
+            macOSVersion: "26.2",
+            macOSBuild: "26C100",
+            socProfile: HardwareInspector.mapSoCProfile(modelIdentifier: "Mac16,13", cpuBrand: "Apple M4"),
+            sipStatus: "enabled",
+            fileVaultEnabled: false,
+            onACPower: true,
+            batteryPercent: 100,
+            localSnapshotsCount: 0,
+            primaryContainer: makeContainer(totalGiB: 500, freeGiB: 200),
+            wimlibPath: nil,
+            qemuImgPath: nil
+        )
+        var liveUnconfirmed = InstallOptions()
+        liveUnconfirmed.mode = .live
+        liveUnconfirmed.confirmRealMacOSVolumeGroup = false
+        let unconfirmedLive = SafetyPolicy.evaluatePreflight(
+            hardware: m4Hw,
+            image: nil,
+            plan: nil,
+            assets: nil,
+            options: liveUnconfirmed
+        )
+        let stubCheckBlocked = try #require(unconfirmedLive.first(where: { $0.id == "macos_stub_policy" }))
+        #expect(stubCheckBlocked.severity == .blocker)
+
+        var liveConfirmed = InstallOptions()
+        liveConfirmed.mode = .live
+        liveConfirmed.confirmRealMacOSVolumeGroup = true
+        let confirmedLive = SafetyPolicy.evaluatePreflight(
+            hardware: m4Hw,
+            image: nil,
+            plan: nil,
+            assets: nil,
+            options: liveConfirmed
+        )
+        let stubCheckPass = try #require(confirmedLive.first(where: { $0.id == "macos_stub_policy" }))
+        #expect(stubCheckPass.severity == .pass)
+
+        let plan26 = try #require(SafetyPolicy.computeAutoPartitionPlan(container: makeContainer(totalGiB: 500, freeGiB: 200), requestedWinGiB: nil, autoSelect: true))
+        let cmds26 = SafetyPolicy.buildExecutionPlan(
+            hardware: m4Hw,
+            image: nil,
+            plan: plan26,
+            assets: nil,
+            options: liveConfirmed
+        )
+        #expect(!cmds26.contains { $0.arguments.contains("APFS") && $0.arguments.contains("AsiWin") }, "macOS 26+ plan must skip hollow APFS AsiWin stub creation")
+        #expect(!cmds26.contains { $0.arguments.contains("/Volumes/AsiWin/System/Library/CoreServices/SystemVersion.plist") })
+    }
+
+    @Test("M2e: AsiWin-M4-Installer / AsiWin-Installer discovery, AppleAgxWddm + Borealis UMDs, AppleMediaMft regsvr32, and single-entry Khronos Vulkan ICD")
+    func m2eM4BundleWddmBorealisAndPhase2Parity() throws {
+        let fm = FileManager.default
+        let tmp = fm.temporaryDirectory.appendingPathComponent("asiwin-m2e-m4-\(UUID().uuidString)", isDirectory: true)
+        let vols = tmp.appendingPathComponent("Volumes", isDirectory: true)
+        let m4Bundle = vols.appendingPathComponent("Samsung SSD/AsiWin-M4-Installer", isDirectory: true)
+        let appDir = tmp.appendingPathComponent("Applications/AsiWin Installer.app", isDirectory: true)
+        let imagesDir = m4Bundle.appendingPathComponent("images", isDirectory: true)
+        let driversDir = m4Bundle.appendingPathComponent("wdk-signed", isDirectory: true)
+        let wddmDir = m4Bundle.appendingPathComponent("AppleAgxWddm", isDirectory: true)
+        let umdDir = m4Bundle.appendingPathComponent("BorealisUMD", isDirectory: true)
+        let fwDir = m4Bundle.appendingPathComponent("firmware-pack", isDirectory: true)
+
+        for d in [
+            appDir, imagesDir, driversDir, wddmDir, umdDir,
+            fwDir.appendingPathComponent("brcm", isDirectory: true),
+            fwDir.appendingPathComponent("AppleFirmware/isp", isDirectory: true),
+            fwDir.appendingPathComponent("j715-vendorfw", isDirectory: true),
+        ] {
+            try fm.createDirectory(at: d, withIntermediateDirectories: true)
+        }
+        defer { try? fm.removeItem(at: tmp) }
+
+        // Create valid ASIBOOT0 t8132 boot.bin
+        var bootBytes = Data(repeating: 0, count: 0x4100)
+        let hdrOff = 0x4000
+        bootBytes.replaceSubrange(hdrOff..<(hdrOff + 8), with: Data("ASIBOOT0".utf8))
+        bootBytes[hdrOff + 8] = 0x01
+        bootBytes[hdrOff + 10] = 0xA0
+        bootBytes.replaceSubrange((hdrOff + 20)..<(hdrOff + 25), with: Data("t8132".utf8))
+        try bootBytes.write(to: imagesDir.appendingPathComponent("asiwin-t8132-boot.bin"))
+
+        // Populate all 10 WDK drivers + AppleMediaMft.dll
+        for name in AssetInventory.expectedSignedDriverBundles {
+            let sub = driversDir.appendingPathComponent(name, isDirectory: true)
+            try fm.createDirectory(at: sub, withIntermediateDirectories: true)
+            try Data("sys".utf8).write(to: sub.appendingPathComponent("\(name).sys"))
+            try Data("inf".utf8).write(to: sub.appendingPathComponent("\(name).inf"))
+            try Data("cat".utf8).write(to: sub.appendingPathComponent("\(name.lowercased()).cat"))
+            if name == "AppleMedia" {
+                try Data("mft-dll".utf8).write(to: sub.appendingPathComponent("AppleMediaMft.dll"))
+            }
+        }
+
+        // Populate optional AppleAgxWddm + Borealis UMDs
+        try Data("wddm-sys".utf8).write(to: wddmDir.appendingPathComponent("AppleAgxWddm.sys"))
+        try Data("wddm-inf".utf8).write(to: wddmDir.appendingPathComponent("AppleAgxWddm.inf"))
+        for umd in AssetInventory.expectedBorealisUmdFiles {
+            try Data("umd".utf8).write(to: umdDir.appendingPathComponent(umd))
+        }
+
+        // Populate M4 firmware pack (j715-vendorfw)
+        try Data("wifi".utf8).write(to: fwDir.appendingPathComponent("brcm/brcmfmac4388c2-pcie.bin"))
+        try Data("isp".utf8).write(to: fwDir.appendingPathComponent("AppleFirmware/isp/isp-setfile-j715.bin"))
+        try Data("tpmt".utf8).write(to: fwDir.appendingPathComponent("j715-vendorfw/tpmtfw-j715.bin"))
+        try Data("{\"ok\":true}".utf8).write(to: fwDir.appendingPathComponent("firmware_manifest.json"))
+
+        let m4Hw = HardwareSnapshot(
+            modelIdentifier: "Mac16,13",
+            serialNumber: "M4BUNDLE",
+            cpuBrand: "Apple M4",
+            architecture: "arm64",
+            ramBytes: 24 * gib,
+            macOSVersion: "15.4",
+            macOSBuild: "24E248",
+            socProfile: HardwareInspector.mapSoCProfile(modelIdentifier: "Mac16,13", cpuBrand: "Apple M4"),
+            sipStatus: "enabled",
+            fileVaultEnabled: false,
+            onACPower: true,
+            batteryPercent: 100,
+            localSnapshotsCount: 0,
+            primaryContainer: makeContainer(totalGiB: 500, freeGiB: 200),
+            wimlibPath: nil,
+            qemuImgPath: nil
+        )
+
+        let inv = ImageInspector.discoverAssets(
+            hardware: m4Hw,
+            customRepoRoot: nil,
+            bundleURL: appDir,
+            volumesRoot: vols,
+            includeSystemFallbacks: false
+        )
+        #expect(inv.standaloneBundleRoot == m4Bundle.standardizedFileURL.path)
+        #expect(inv.bootBinValid)
+        #expect(inv.bootBinPath?.hasSuffix("asiwin-t8132-boot.bin") == true)
+        #expect(inv.signedDriverCount == 10)
+        #expect(inv.appleMediaMftPresent)
+        #expect(inv.appleAneBundlePresent)
+        #expect(inv.appleAgxWddmPresent)
+        #expect(inv.borealisVulkanIcdPresent)
+        #expect(inv.borealisUmdFiles.contains("AuroraD3D11Triton.dll"))
+        #expect(inv.borealisUmdFiles.contains("AuroraD3D12.dll"))
+        #expect(inv.borealisUmdFiles.contains("vulkan_asahi.dll"))
+        #expect(inv.borealisUmdFiles.contains("dxvk_d3d11.dll"))
+        #expect(inv.borealisUmdFiles.contains("asahi_d3dkmt_icd.json"))
+        #expect(inv.hasAnyVulkanIcd)
+        #expect(inv.firmwarePackValid)
+
+        // Execution plan stages AppleAgxWddm and BorealisUMD safely
+        let plan = try #require(SafetyPolicy.computeAutoPartitionPlan(container: makeContainer(totalGiB: 500, freeGiB: 200), requestedWinGiB: nil, autoSelect: true))
+        let cmds = SafetyPolicy.buildExecutionPlan(hardware: m4Hw, image: nil, plan: plan, assets: inv, options: InstallOptions())
+        #expect(cmds.contains { $0.arguments.contains("/Volumes/ASIWIN_TMP/AsiWinStaging/AppleAgxWddm") })
+        #expect(cmds.contains { $0.arguments.contains("/Volumes/ASIWIN_TMP/AsiWinStaging/BorealisUMD") })
+        for cmd in cmds {
+            #expect(SafetyPolicy.validateCommandSafety(cmd), "M4 command failed SafetyPolicy: \(cmd.renderedCommandLine)")
+        }
+
+        // Phase-2 WinPE script + Unattend.xml: AppleMediaMft.dll regsvr32, WDDM, Borealis UMDs, single-entry Khronos Vulkan ICD
+        let manifest = Phase2DeployGenerator.makeDeployManifest(hardware: m4Hw, image: nil, options: InstallOptions())
+        #expect(manifest.bootBinName == "asiwin-t8132-boot.bin")
+        let deployJSON = try Phase2DeployGenerator.renderDeployManifestJSON(manifest)
+        #expect(deployJSON.contains("asiwin-t8132-boot.bin"))
+        let ps1 = Phase2DeployGenerator.renderPhase2WinPEDeployScript(manifest: manifest)
+        #expect(ps1.contains("AppleMediaMft.dll"))
+        #expect(ps1.contains("AppleAgxWddm"))
+        #expect(ps1.contains("AuroraD3D11Triton.dll"))
+        #expect(ps1.contains("asahi_d3dkmt_icd.json"))
+        #expect(ps1.contains("Remove-ItemProperty -Path $vkDriversReg -Name $staleIcd"))
+        #expect(ps1.contains("$cfg.bootBinName"))
+
+        let unattend = Phase2DeployGenerator.renderUnattendXml(manifest: manifest)
+        #expect(unattend.contains("regsvr32.exe /s C:\\AsiWin\\AppleMediaMft.dll"))
     }
 }
