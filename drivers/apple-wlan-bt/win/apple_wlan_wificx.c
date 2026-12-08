@@ -565,16 +565,25 @@ static BOOLEAN WlanIngestWlEventLocked(
                 if (cached->channel != 0U) {
                     DevCtx->ConnectedChannel = cached->channel;
                 }
+                if (cached->band != 0U) {
+                    DevCtx->ConnectedBand = cached->band;
+                }
+                if (cached->chanspec != 0U) {
+                    DevCtx->ConnectedChanspec = cached->chanspec;
+                }
                 if (cached->rssi != 0) {
                     DevCtx->ConnectedRssi = cached->rssi;
                 }
             }
+            DevCtx->SaeInProgress        = FALSE;
             DevCtx->PendingConnectStatus = NDIS_STATUS_SUCCESS;
             /* Offload FlowRing creation + wait + WifiAdapterAddPeer + ASSOC_RESULT +
              * MediaConnectState + LINK_STATE_CHANGE + CONNECT M4 to PASSIVE_LEVEL WdiWorkItem. */
             if (!WlanEnqueueSimpleWorkLocked(DevCtx,
                                              APPLE_WLAN_WORK_ASSOC_COMPLETE,
-                                             WDI_TASK_CONNECT,
+                                             (DevCtx->ActiveConnectMsgId != 0U)
+                                                 ? DevCtx->ActiveConnectMsgId
+                                                 : WDI_TASK_CONNECT,
                                              (DevCtx->ActiveConnectPortId != 0U)
                                                  ? DevCtx->ActiveConnectPortId
                                                  : DevCtx->StationPortId,
@@ -589,10 +598,13 @@ static BOOLEAN WlanIngestWlEventLocked(
         } else {
             DevCtx->Connected            = FALSE;
             DevCtx->AssocFailed          = TRUE;
+            DevCtx->SaeInProgress        = FALSE;
             DevCtx->PendingConnectStatus = NDIS_STATUS_FAILURE;
             if (!WlanEnqueueSimpleWorkLocked(DevCtx,
                                              APPLE_WLAN_WORK_ASSOC_COMPLETE,
-                                             WDI_TASK_CONNECT,
+                                             (DevCtx->ActiveConnectMsgId != 0U)
+                                                 ? DevCtx->ActiveConnectMsgId
+                                                 : WDI_TASK_CONNECT,
                                              (DevCtx->ActiveConnectPortId != 0U)
                                                  ? DevCtx->ActiveConnectPortId
                                                  : DevCtx->StationPortId,
@@ -685,6 +697,70 @@ static BOOLEAN WlanIngestWlEventLocked(
         if (DevCtx->DisconnectTaskPending) {
             DevCtx->PendingWdiIndFlags |= APPLE_WLAN_IND_DISCONNECT_COMPLETE;
         }
+    } else if (wlEvt.event_type == BRCM_EV_EXT_AUTH_REQ) {
+        /* Firmware requests external WPA3-SAE Commit parameters from Windows OS */
+        brcm_ext_auth_req_t extReq;
+        if (brcm_msgbuf_parse_ext_auth_req(&wlEvt, &extReq) == BRCM_OK &&
+            DevCtx->WorkQueueCount < APPLE_WLAN_WORK_QUEUE_DEPTH) {
+            PAPPLE_WLAN_WORK_ENTRY slot = &DevCtx->WorkQueue[DevCtx->WorkQueueTail];
+            RtlZeroMemory(slot, sizeof(*slot));
+            slot->Kind   = APPLE_WLAN_WORK_SAE_IND;
+            slot->PortId = (DevCtx->ActiveConnectPortId != 0U)
+                               ? DevCtx->ActiveConnectPortId
+                               : DevCtx->StationPortId;
+            if (WlanDiagHasNonZeroMac(extReq.bssid)) {
+                RtlCopyMemory(slot->u.SaeInd.Bssid, extReq.bssid, 6U);
+                RtlCopyMemory(DevCtx->SaePeerBssid, extReq.bssid, 6U);
+            } else {
+                RtlCopyMemory(slot->u.SaeInd.Bssid, DevCtx->ConnectedBssid, 6U);
+                RtlCopyMemory(DevCtx->SaePeerBssid, DevCtx->ConnectedBssid, 6U);
+            }
+            DevCtx->SaeInProgress = (extReq.action == 0U) ? TRUE : FALSE;
+            slot->u.SaeInd.IndType = (extReq.action == 0U)
+                                         ? BRCM_WDI_SAE_IND_COMMIT_PARAMS_NEEDED
+                                         : BRCM_WDI_SAE_IND_ERROR;
+            slot->u.SaeInd.SaeStatus = (extReq.action == 0U) ? 0U : 1U;
+            DevCtx->WorkQueueTail = (DevCtx->WorkQueueTail + 1U) % APPLE_WLAN_WORK_QUEUE_DEPTH;
+            DevCtx->WorkQueueCount++;
+        }
+    } else if (wlEvt.event_type == BRCM_EV_EXT_AUTH_FRAME_RX) {
+        /* Peer AP returned an IEEE 802.11 SAE Commit (seq=1) or Confirm (seq=2) auth frame */
+        brcm_sae_auth_frame_t saeRx;
+        if (wlEvt.payload != NULL && wlEvt.payload_len >= 6U &&
+            brcm_msgbuf_parse_sae_auth_frame(wlEvt.payload, wlEvt.payload_len, &saeRx) == BRCM_OK &&
+            DevCtx->WorkQueueCount < APPLE_WLAN_WORK_QUEUE_DEPTH) {
+            PAPPLE_WLAN_WORK_ENTRY slot = &DevCtx->WorkQueue[DevCtx->WorkQueueTail];
+            RtlZeroMemory(slot, sizeof(*slot));
+            slot->Kind   = APPLE_WLAN_WORK_SAE_IND;
+            slot->PortId = (DevCtx->ActiveConnectPortId != 0U)
+                               ? DevCtx->ActiveConnectPortId
+                               : DevCtx->StationPortId;
+            if (WlanDiagHasNonZeroMac(wlEvt.addr)) {
+                RtlCopyMemory(slot->u.SaeInd.Bssid, wlEvt.addr, 6U);
+            } else {
+                RtlCopyMemory(slot->u.SaeInd.Bssid, DevCtx->SaePeerBssid, 6U);
+            }
+            slot->u.SaeInd.HasRxFrame = TRUE;
+            slot->u.SaeInd.RxFrame    = saeRx;
+            slot->u.SaeInd.SaeStatus  = (UINT32)saeRx.status_code;
+            if (saeRx.auth_seq == 1U) {
+                slot->u.SaeInd.IndType = BRCM_WDI_SAE_IND_COMMIT_RESPONSE;
+            } else if (saeRx.auth_seq == 2U) {
+                slot->u.SaeInd.IndType = BRCM_WDI_SAE_IND_CONFIRM_RESPONSE;
+            } else {
+                slot->u.SaeInd.IndType = BRCM_WDI_SAE_IND_ERROR;
+            }
+            DevCtx->WorkQueueTail = (DevCtx->WorkQueueTail + 1U) % APPLE_WLAN_WORK_QUEUE_DEPTH;
+            DevCtx->WorkQueueCount++;
+        }
+    } else if (wlEvt.event_type == BRCM_EV_PFN_NET_FOUND) {
+        /* Preferred Network Offload matched a saved SSID during low-power scan */
+        DevCtx->EventsSeen++;
+    } else if (wlEvt.event_type == BRCM_EV_ACTION_FRAME ||
+               wlEvt.event_type == BRCM_EV_ASSOC_IND ||
+               wlEvt.event_type == BRCM_EV_REASSOC_IND) {
+        /* P2P Action Frame / SoftAP client association request event recorded */
+        DevCtx->EventsSeen++;
     }
 
     return TRUE;
@@ -1211,6 +1287,155 @@ static brcm_status_t WlanSubmitDeleteWsecKey(
                                        OutTransId);
 }
 
+typedef struct _WLAN_MGMT_TX_ARG {
+    const uint8_t *Bssid;
+    uint16_t       Chanspec;
+    uint32_t       DwellMs;
+    const uint8_t *Frame;
+    size_t         FrameLen;
+} WLAN_MGMT_TX_ARG;
+
+static brcm_status_t WlanSubmitMgmtTx(
+    _In_ PAPPLE_WLAN_DEVICE_CONTEXT DevCtx,
+    _In_opt_ const VOID *Ctx,
+    _Out_ uint16_t *OutTransId)
+{
+    const WLAN_MGMT_TX_ARG *arg = (const WLAN_MGMT_TX_ARG *)Ctx;
+    *OutTransId = 0U;
+    if (arg == NULL || arg->Bssid == NULL || arg->Frame == NULL) {
+        return BRCM_ERR_INVALID_ARG;
+    }
+    return brcm_msgbuf_cmd_mgmt_tx(&DevCtx->MsgBuf, 0U, arg->Bssid, arg->Chanspec,
+                                   arg->DwellMs, arg->Frame, arg->FrameLen, OutTransId);
+}
+
+typedef struct _WLAN_EXT_AUTH_ST_ARG {
+    const uint8_t *Bssid;
+    uint16_t       StatusCode;
+    const uint8_t *PmkidOpt;
+} WLAN_EXT_AUTH_ST_ARG;
+
+static brcm_status_t WlanSubmitExtAuthStatus(
+    _In_ PAPPLE_WLAN_DEVICE_CONTEXT DevCtx,
+    _In_opt_ const VOID *Ctx,
+    _Out_ uint16_t *OutTransId)
+{
+    const WLAN_EXT_AUTH_ST_ARG *arg = (const WLAN_EXT_AUTH_ST_ARG *)Ctx;
+    *OutTransId = 0U;
+    if (arg == NULL || arg->Bssid == NULL) {
+        return BRCM_ERR_INVALID_ARG;
+    }
+    return brcm_msgbuf_cmd_ext_auth_status(&DevCtx->MsgBuf, 0U, arg->Bssid,
+                                           arg->StatusCode, arg->PmkidOpt, OutTransId);
+}
+
+static brcm_status_t WlanSubmitReassoc(
+    _In_ PAPPLE_WLAN_DEVICE_CONTEXT DevCtx,
+    _In_opt_ const VOID *Ctx,
+    _Out_ uint16_t *OutTransId)
+{
+    const brcm_connect_params_t *conn = (const brcm_connect_params_t *)Ctx;
+    *OutTransId = 0U;
+    if (conn == NULL) {
+        return BRCM_ERR_INVALID_ARG;
+    }
+    return brcm_msgbuf_cmd_reassoc(&DevCtx->MsgBuf, conn, OutTransId);
+}
+
+static brcm_status_t WlanSubmitRawIoctlU32Pair(
+    _In_ PAPPLE_WLAN_DEVICE_CONTEXT DevCtx,
+    _In_opt_ const VOID *Ctx,
+    _Out_ uint16_t *OutTransId)
+{
+    const uint32_t *arg = (const uint32_t *)Ctx; /* [0]=cmd, [1]=val0, [2]=val1 */
+    *OutTransId = 0U;
+    if (arg == NULL) {
+        return BRCM_ERR_INVALID_ARG;
+    }
+    uint8_t body[8];
+    body[0] = (uint8_t)(arg[1] & 0xFFU);
+    body[1] = (uint8_t)((arg[1] >> 8) & 0xFFU);
+    body[2] = (uint8_t)((arg[1] >> 16) & 0xFFU);
+    body[3] = (uint8_t)((arg[1] >> 24) & 0xFFU);
+    body[4] = (uint8_t)(arg[2] & 0xFFU);
+    body[5] = (uint8_t)((arg[2] >> 8) & 0xFFU);
+    body[6] = (uint8_t)((arg[2] >> 16) & 0xFFU);
+    body[7] = (uint8_t)((arg[2] >> 24) & 0xFFU);
+    return brcm_msgbuf_ioctl_submit(&DevCtx->MsgBuf, 0U, arg[0], true,
+                                    body, sizeof(body), OutTransId, NULL);
+}
+
+static brcm_status_t WlanSubmitRawIoctlU32(
+    _In_ PAPPLE_WLAN_DEVICE_CONTEXT DevCtx,
+    _In_opt_ const VOID *Ctx,
+    _Out_ uint16_t *OutTransId)
+{
+    const uint32_t *arg = (const uint32_t *)Ctx; /* [0]=cmd, [1]=val */
+    *OutTransId = 0U;
+    if (arg == NULL) {
+        return BRCM_ERR_INVALID_ARG;
+    }
+    uint8_t body[4];
+    body[0] = (uint8_t)(arg[1] & 0xFFU);
+    body[1] = (uint8_t)((arg[1] >> 8) & 0xFFU);
+    body[2] = (uint8_t)((arg[1] >> 16) & 0xFFU);
+    body[3] = (uint8_t)((arg[1] >> 24) & 0xFFU);
+    return brcm_msgbuf_ioctl_submit(&DevCtx->MsgBuf, 0U, arg[0], true,
+                                    body, sizeof(body), OutTransId, NULL);
+}
+
+static brcm_status_t WlanSubmitSendApAssocResp(
+    _In_ PAPPLE_WLAN_DEVICE_CONTEXT DevCtx,
+    _In_opt_ const VOID *Ctx,
+    _Out_ uint16_t *OutTransId)
+{
+    const brcm_ap_assoc_resp_t *resp = (const brcm_ap_assoc_resp_t *)Ctx;
+    *OutTransId = 0U;
+    if (resp == NULL) {
+        return BRCM_ERR_INVALID_ARG;
+    }
+    return brcm_msgbuf_cmd_send_ap_assoc_resp(&DevCtx->MsgBuf, 0U, resp, OutTransId);
+}
+
+static brcm_status_t WlanSubmitSendActionFrame(
+    _In_ PAPPLE_WLAN_DEVICE_CONTEXT DevCtx,
+    _In_opt_ const VOID *Ctx,
+    _Out_ uint16_t *OutTransId)
+{
+    const brcm_action_frame_params_t *af = (const brcm_action_frame_params_t *)Ctx;
+    *OutTransId = 0U;
+    if (af == NULL) {
+        return BRCM_ERR_INVALID_ARG;
+    }
+    return brcm_msgbuf_cmd_send_action_frame(&DevCtx->MsgBuf, 0U, af, OutTransId);
+}
+
+static brcm_status_t WlanSubmitWolAddPattern(
+    _In_ PAPPLE_WLAN_DEVICE_CONTEXT DevCtx,
+    _In_opt_ const VOID *Ctx,
+    _Out_ uint16_t *OutTransId)
+{
+    const brcm_wol_pattern_t *pat = (const brcm_wol_pattern_t *)Ctx;
+    *OutTransId = 0U;
+    if (pat == NULL) {
+        return BRCM_ERR_INVALID_ARG;
+    }
+    return brcm_msgbuf_cmd_wowl_add_pattern(&DevCtx->MsgBuf, 0U, pat, OutTransId);
+}
+
+static brcm_status_t WlanSubmitWolRemovePattern(
+    _In_ PAPPLE_WLAN_DEVICE_CONTEXT DevCtx,
+    _In_opt_ const VOID *Ctx,
+    _Out_ uint16_t *OutTransId)
+{
+    const uint32_t *id = (const uint32_t *)Ctx;
+    *OutTransId = 0U;
+    if (id == NULL) {
+        return BRCM_ERR_INVALID_ARG;
+    }
+    return brcm_msgbuf_cmd_wowl_remove_pattern(&DevCtx->MsgBuf, 0U, *id, OutTransId);
+}
+
 static brcm_status_t WlanSyncIovarSetU32(
     _In_ PAPPLE_WLAN_DEVICE_CONTEXT DevCtx,
     _In_z_ const char *Name,
@@ -1416,6 +1641,77 @@ static brcm_status_t WlanSyncSetRadioState(
     return st;
 }
 
+static VOID WlanLoadConfigurablePolicies(_In_ PAPPLE_WLAN_DEVICE_CONTEXT DevCtx)
+{
+    if (DevCtx == NULL || DevCtx->WdfDevice == WDF_NO_HANDLE ||
+        KeGetCurrentIrql() != PASSIVE_LEVEL) {
+        return;
+    }
+
+    WDFKEY regKey = WDF_NO_HANDLE;
+    NTSTATUS st = WdfDeviceOpenRegistryKey(DevCtx->WdfDevice,
+                                           PLUGPLAY_REGKEY_DEVICE,
+                                           KEY_QUERY_VALUE,
+                                           WDF_NO_OBJECT_ATTRIBUTES,
+                                           &regKey);
+    if (!NT_SUCCESS(st) || regKey == WDF_NO_HANDLE) {
+        return;
+    }
+
+    ULONG val = 0UL;
+    DECLARE_CONST_UNICODE_STRING(uRoamOff, L"RoamOff");
+    if (NT_SUCCESS(WdfRegistryQueryULong(regKey, &uRoamOff, &val))) {
+        DevCtx->RoamPolicy.roam_off = (val != 0UL) ? true : false;
+    }
+
+    DECLARE_CONST_UNICODE_STRING(uRoamTrig, L"RoamTriggerDbm");
+    if (NT_SUCCESS(WdfRegistryQueryULong(regKey, &uRoamTrig, &val))) {
+        LONG trig = (LONG)val;
+        if (trig <= -40 && trig >= -95) {
+            DevCtx->RoamPolicy.roam_trigger_dbm = (int32_t)trig;
+        }
+    }
+
+    DECLARE_CONST_UNICODE_STRING(uRoamDelta, L"RoamDeltaDb");
+    if (NT_SUCCESS(WdfRegistryQueryULong(regKey, &uRoamDelta, &val)) &&
+        val >= 3UL && val <= 40UL) {
+        DevCtx->RoamPolicy.roam_delta_db = (uint32_t)val;
+    }
+
+    DECLARE_CONST_UNICODE_STRING(uS0ixRetain, L"EnableS0ixRetention");
+    if (NT_SUCCESS(WdfRegistryQueryULong(regKey, &uS0ixRetain, &val))) {
+        DevCtx->S0ixRetentionEnabled = (val != 0UL) ? TRUE : FALSE;
+    }
+
+    WdfRegistryClose(regKey);
+}
+
+static VOID WlanApplyRoamPolicySync(_In_ PAPPLE_WLAN_DEVICE_CONTEXT DevCtx)
+{
+    int16_t fwSt = 0;
+    (void)WlanSyncIovarSetU32(DevCtx,
+                              "roam_off",
+                              DevCtx->RoamPolicy.roam_off ? 1U : 0U,
+                              APPLE_WLAN_STARTUP_IOCTL_MS,
+                              &fwSt);
+    if (!DevCtx->RoamPolicy.roam_off) {
+        uint32_t trigArg[3] = {
+            BRCM_WLC_SET_ROAM_TRIGGER,
+            (uint32_t)DevCtx->RoamPolicy.roam_trigger_dbm,
+            0U
+        };
+        uint32_t deltaArg[3] = {
+            BRCM_WLC_SET_ROAM_DELTA,
+            (DevCtx->RoamPolicy.roam_delta_db != 0U) ? DevCtx->RoamPolicy.roam_delta_db : 10U,
+            0U
+        };
+        (void)WlanExecIoctlSync(DevCtx, WlanSubmitRawIoctlU32Pair, trigArg,
+                                APPLE_WLAN_STARTUP_IOCTL_MS, &fwSt, NULL, 0U, NULL);
+        (void)WlanExecIoctlSync(DevCtx, WlanSubmitRawIoctlU32Pair, deltaArg,
+                                APPLE_WLAN_STARTUP_IOCTL_MS, &fwSt, NULL, 0U, NULL);
+    }
+}
+
 /* Strictly 1-IOCTL-at-a-time post-init firmware configuration (shared by PrepareHardware & D0Entry). */
 static VOID WlanConfigureFirmwareAfterInit(_In_ PAPPLE_WLAN_DEVICE_CONTEXT DevCtx)
 {
@@ -1425,18 +1721,21 @@ static VOID WlanConfigureFirmwareAfterInit(_In_ PAPPLE_WLAN_DEVICE_CONTEXT DevCt
     bw5g.Band = BRCM_BAND_5G;
     bw5g.Mask = BRCM_BW_CAP_ALL_160MHZ;
 
+    WlanLoadConfigurablePolicies(DevCtx);
+
     (void)WlanExecIoctlSync(DevCtx, WlanSubmitEnableEvents, NULL,
                             APPLE_WLAN_STARTUP_IOCTL_MS, &fwSt, NULL, 0U, NULL);
     (void)WlanExecIoctlSync(DevCtx, WlanSubmitSetInfra, &infraOn,
                             APPLE_WLAN_STARTUP_IOCTL_MS, &fwSt, NULL, 0U, NULL);
-    (void)WlanSyncIovarSetU32(DevCtx, "roam_off", 1U, APPLE_WLAN_STARTUP_IOCTL_MS, &fwSt);
+    WlanApplyRoamPolicySync(DevCtx);
     (void)WlanSyncIovarSetU32(DevCtx, "he", 1U, APPLE_WLAN_STARTUP_IOCTL_MS, &fwSt);
     (void)WlanExecIoctlSync(DevCtx, WlanSubmitSetBwCap, &bw5g,
                             APPLE_WLAN_STARTUP_IOCTL_MS, &fwSt, NULL, 0U, NULL);
 
-    /* Only BCM4388 (Wi-Fi 6E) supports 6 GHz; skip 6G bw_cap on dual-band BCM4378/BCM4387
-     * to avoid BCME_BADBAND (-11) noise on startup. */
-    if (DevCtx->BrcmDev.chip_id == BRCM_CHIP_ID_4388) {
+    /* Enable 6 GHz 160 MHz capability on Wi-Fi 6E chips (BCM4387 C2 & BCM4388);
+     * skip on dual-band BCM4378 to avoid BCME_BADBAND (-11) noise on startup. */
+    if (DevCtx->BrcmDev.chip_id == BRCM_CHIP_ID_4388 ||
+        DevCtx->BrcmDev.chip_id == BRCM_CHIP_ID_4387) {
         WLAN_BW_CAP_ARG bw6g;
         bw6g.Band = BRCM_BAND_6G;
         bw6g.Mask = BRCM_BW_CAP_ALL_160MHZ;
@@ -1759,14 +2058,19 @@ static VOID WlanEmitAssocResultPassive(
     uint16_t beaconPeriod = 100U;
     uint16_t beaconCap = 0x0401U;
     UINT8 effChannel = Channel;
+    UINT8 effBand = 0U;
     brcm_wdi_assoc_ies_t assocIes;
     RtlZeroMemory(&assocIes, sizeof(assocIes));
 
     WdfSpinLockAcquire(DevCtx->HwLock);
+    effBand = DevCtx->ConnectedBand;
     const brcm_bss_entry_t *cached = WlanFindCachedBssLocked(DevCtx, Bssid, Ssid, SsidLen);
     if (cached != NULL) {
         if (effChannel == 0U && cached->channel != 0U) {
             effChannel = cached->channel;
+        }
+        if (effBand == 0U && cached->band != 0U) {
+            effBand = cached->band;
         }
         if (cached->beacon_period != 0U) {
             beaconPeriod = cached->beacon_period;
@@ -1812,7 +2116,9 @@ static VOID WlanEmitAssocResultPassive(
                                                  APPLE_WLAN_POOL_TAG);
     if (assocTlvBuf != NULL) {
         size_t tlvLen = 0U;
-        uint32_t bandId = (effChannel >= 36U) ? BRCM_WDI_BAND_ID_5000 : BRCM_WDI_BAND_ID_2400;
+        uint32_t bandId = (effBand != 0U)
+                              ? brcm_band_to_wdi_band(effBand)
+                              : ((effChannel >= 36U) ? BRCM_WDI_BAND_ID_5000 : BRCM_WDI_BAND_ID_2400);
         uint32_t wdiAssocSt = (AssocStatus == BRCM_E_STATUS_SUCCESS) ? 0U : 1U;
         if (brcm_wdi_build_assoc_result_with_ies(Bssid,
                                                  Ssid,
@@ -1863,23 +2169,32 @@ static VOID WlanEmitLinkStateChangePassive(
     }
 
     UCHAR localMac[6];
+    UINT8 connBand = 0U;
     WdfSpinLockAcquire(DevCtx->HwLock);
     RtlCopyMemory(localMac, DevCtx->MacAddress, 6U);
+    connBand = DevCtx->ConnectedBand;
     UINT32 nonce = ++DevCtx->LinkStateNonce;
     WdfSpinLockRelease(DevCtx->HwLock);
 
     /* Rotate link speed & quality slightly per indication so WiFiCx 26100's change-gate
      * always raises NDIS_STATUS_LINK_STATE and opens the controlled port for EAPOL/data. */
-    uint32_t speedKbps = LinkUp ? (1201000U + (nonce & 63U)) : 0U;
+    uint32_t bandId    = (connBand != 0U)
+                             ? brcm_band_to_wdi_band(connBand)
+                             : ((Channel >= 36U) ? BRCM_WDI_BAND_ID_5000 : BRCM_WDI_BAND_ID_2400);
+    uint32_t baseSpeed = (bandId == BRCM_WDI_BAND_ID_6000) ? 2402000U : 1201000U;
+    uint32_t speedKbps = LinkUp ? (baseSpeed + (nonce & 63U)) : 0U;
     uint32_t baseQual  = (Rssi <= -95) ? 10U : ((Rssi >= -40) ? 96U
                          : (uint32_t)(((int32_t)(Rssi + 95) * 86) / 55) + 10U);
     uint32_t quality   = LinkUp ? (baseQual + (nonce & 3U)) : 0U;
     if (quality > 100U) {
         quality = 100U;
     }
-    uint32_t effChan   = (Channel != 0U) ? (uint32_t)Channel : 36U;
-    uint32_t bandId    = (effChan >= 36U) ? BRCM_WDI_BAND_ID_5000 : BRCM_WDI_BAND_ID_2400;
-    uint32_t bwMhz     = (effChan >= 36U) ? 80U : 20U;
+    uint32_t effChan   = (Channel != 0U)
+                             ? (uint32_t)Channel
+                             : ((bandId == BRCM_WDI_BAND_ID_6000) ? 5U
+                                : ((bandId == BRCM_WDI_BAND_ID_5000) ? 36U : 6U));
+    uint32_t bwMhz     = (bandId == BRCM_WDI_BAND_ID_6000) ? 160U
+                         : ((bandId == BRCM_WDI_BAND_ID_5000) ? 80U : 20U);
 
     uint8_t tlvBuf[96];
     size_t tlvLen = 0U;
@@ -2022,10 +2337,13 @@ static brcm_status_t WlanExecConnectSequencePassive(
         }
     }
 
-    /* 2. WLC_SET_AUTH (22) = 0 (Open-System 802.11 authentication) */
+    /* 2. WLC_SET_AUTH (22) = 0 (Open), 1 (Shared), or 3 (SAE for WPA3-Personal) */
     {
         WlanSetConnectStepName(DevCtx, "auth");
-        uint32_t authVal = BRCM_AUTH_OPEN;
+        uint32_t authVal = (Conn->auth_mode == BRCM_AUTH_SAE ||
+                            Conn->auth_mode == BRCM_AUTH_SHARED)
+                               ? Conn->auth_mode
+                               : BRCM_AUTH_OPEN;
         st = WlanExecIoctlSync(DevCtx, WlanSubmitSetAuth, &authVal,
                                APPLE_WLAN_SYNC_IOCTL_MS, &fwSt, NULL, 0U, NULL);
         if (st != BRCM_OK) {
@@ -2109,6 +2427,21 @@ static brcm_status_t WlanExecConnectSequencePassive(
         WlanSetConnectStepName(DevCtx, "eap_restrict");
         int16_t eapFwSt = 0;
         (void)WlanSyncIovarSetU32(DevCtx, "eap_restrict", 0U, APPLE_WLAN_STARTUP_IOCTL_MS, &eapFwSt);
+    }
+
+    /* 6c. For WPA3-SAE, enable external SAE authentication in firmware so BRCM_EV_EXT_AUTH_REQ
+     *     drives Windows WiFiCx SAE Commit/Confirm exchange cleanly. */
+    if (Conn->wpa_auth == BRCM_WPA_AUTH_SAE || Conn->wdi_auth_algo == BRCM_WDI_AUTH_WPA3_SAE) {
+        WlanSetConnectStepName(DevCtx, "sae_ext");
+        int16_t saeFwSt = 0;
+        (void)WlanSyncIovarSetU32(DevCtx, "sae_ext", 1U, APPLE_WLAN_STARTUP_IOCTL_MS, &saeFwSt);
+        WdfSpinLockAcquire(DevCtx->HwLock);
+        DevCtx->SaeInProgress = TRUE;
+        DevCtx->SaeChanspec   = Conn->chanspec;
+        if (Conn->has_bssid) {
+            RtlCopyMemory(DevCtx->SaePeerBssid, Conn->bssid, 6U);
+        }
+        WdfSpinLockRelease(DevCtx->HwLock);
     }
 
     /* 7. Negotiated join sequence: */
@@ -2676,7 +3009,8 @@ VOID AppleWlanEvtWdiWorkItem(WDFWORKITEM WorkItem)
                 WlanSetAdapterMediaStatePassive(devCtx, TRUE, APPLE_WLAN_WIFI6E_MAX_BPS);
                 WlanEmitLinkStateChangePassive(devCtx, connPort, TRUE, bssid, channel, rssi);
                 if (connTxId != 0U) {
-                    WlanSendWdiIndication(devCtx, WDI_TASK_CONNECT, connPort, connTxId,
+                    UINT16 m4Msg = (entry->MsgId != 0U) ? entry->MsgId : WDI_TASK_CONNECT;
+                    WlanSendWdiIndication(devCtx, m4Msg, connPort, connTxId,
                                           NDIS_STATUS_SUCCESS, NULL, 0U);
                     devCtx->ConnectStepMask |= APPLE_WLAN_CSTEP_M4_SENT;
                 }
@@ -2703,7 +3037,8 @@ VOID AppleWlanEvtWdiWorkItem(WDFWORKITEM WorkItem)
                                            (assocStatus != 0U) ? assocStatus : BRCM_E_STATUS_FAIL,
                                            channel);
                 if (connTxId != 0U) {
-                    WlanSendWdiIndication(devCtx, WDI_TASK_CONNECT, connPort, connTxId,
+                    UINT16 m4Msg = (entry->MsgId != 0U) ? entry->MsgId : WDI_TASK_CONNECT;
+                    WlanSendWdiIndication(devCtx, m4Msg, connPort, connTxId,
                                           NDIS_STATUS_FAILURE, NULL, 0U);
                 }
             }
@@ -2868,6 +3203,445 @@ VOID AppleWlanEvtWdiWorkItem(WDFWORKITEM WorkItem)
                                   (rst == BRCM_OK) ? NDIS_STATUS_SUCCESS : NDIS_STATUS_FAILURE,
                                   NULL, 0U);
             WlanPublishDiagRegistry(devCtx);
+            break;
+        }
+
+        case APPLE_WLAN_WORK_ROAM: {
+            int16_t fwSt = 0;
+            brcm_status_t rst = WlanExecIoctlSync(devCtx, WlanSubmitReassoc, &entry->u.Connect,
+                                                  APPLE_WLAN_SYNC_IOCTL_MS, &fwSt, NULL, 0U, NULL);
+            if (rst != BRCM_OK || fwSt != 0) {
+                /* Graceful fallback to full serialized join when firmware rejects fast reassoc */
+                rst = WlanExecConnectSequencePassive(devCtx, &entry->u.Connect);
+            }
+            if (rst != BRCM_OK) {
+                WdfSpinLockAcquire(devCtx->HwLock);
+                if (devCtx->ConnectTaskPending &&
+                    devCtx->ActiveConnectTxId == entry->TransactionId) {
+                    devCtx->ConnectTaskPending       = FALSE;
+                    devCtx->ActiveConnectTxId        = 0U;
+                    devCtx->ConnectTaskDeadlineTicks = 0ULL;
+                }
+                WdfSpinLockRelease(devCtx->HwLock);
+                WlanSendWdiIndication(devCtx, entry->MsgId, entry->PortId,
+                                      entry->TransactionId, NDIS_STATUS_FAILURE, NULL, 0U);
+            }
+            WlanPublishDiagRegistry(devCtx);
+            break;
+        }
+
+        case APPLE_WLAN_WORK_SAE_IND: {
+#ifdef WDI_INDICATION_SAE_AUTH_PARAMS_NEEDED
+            uint8_t *saeIndBuf = (uint8_t *)ExAllocatePool2(POOL_FLAG_NON_PAGED,
+                                                            512U,
+                                                            APPLE_WLAN_POOL_TAG);
+            if (saeIndBuf != NULL) {
+                size_t saeIndLen = 0U;
+                const brcm_sae_auth_frame_t *rxPtr =
+                    entry->u.SaeInd.HasRxFrame ? &entry->u.SaeInd.RxFrame : NULL;
+                if (brcm_wdi_build_sae_auth_params_needed(entry->u.SaeInd.Bssid,
+                                                          entry->u.SaeInd.IndType,
+                                                          rxPtr,
+                                                          entry->u.SaeInd.SaeStatus,
+                                                          saeIndBuf,
+                                                          512U,
+                                                          &saeIndLen) == BRCM_OK) {
+                    WlanSendWdiIndication(devCtx,
+                                          WDI_INDICATION_SAE_AUTH_PARAMS_NEEDED,
+                                          entry->PortId,
+                                          0U,
+                                          NDIS_STATUS_SUCCESS,
+                                          saeIndBuf,
+                                          (SIZE_T)saeIndLen);
+                }
+                ExFreePoolWithTag(saeIndBuf, APPLE_WLAN_POOL_TAG);
+            }
+#endif
+            break;
+        }
+
+        case APPLE_WLAN_WORK_SAE_AUTH_PARAMS: {
+            NDIS_STATUS saeWdiSt = NDIS_STATUS_SUCCESS;
+            UCHAR peerMac[6];
+            UINT16 saeCs = 0U;
+            WdfSpinLockAcquire(devCtx->HwLock);
+            if (entry->u.Sae.has_bssid) {
+                RtlCopyMemory(peerMac, entry->u.Sae.bssid, 6U);
+            } else if (WlanDiagHasNonZeroMac(devCtx->SaePeerBssid)) {
+                RtlCopyMemory(peerMac, devCtx->SaePeerBssid, 6U);
+            } else {
+                RtlCopyMemory(peerMac, devCtx->ConnectedBssid, 6U);
+            }
+            saeCs = (devCtx->SaeChanspec != 0U) ? devCtx->SaeChanspec : devCtx->ConnectedChanspec;
+            WdfSpinLockRelease(devCtx->HwLock);
+
+            int16_t fwSt = 0;
+            if (entry->u.Sae.request_type == BRCM_WDI_SAE_REQ_COMMIT ||
+                entry->u.Sae.request_type == BRCM_WDI_SAE_REQ_CONFIRM) {
+                uint8_t *authFrame = (uint8_t *)ExAllocatePool2(POOL_FLAG_NON_PAGED,
+                                                                BRCM_SAE_MAX_FRAME_BYTES,
+                                                                APPLE_WLAN_POOL_TAG);
+                if (authFrame == NULL) {
+                    saeWdiSt = NDIS_STATUS_RESOURCES;
+                } else {
+                    size_t authLen = 0U;
+                    brcm_status_t bst = brcm_sae_build_auth_frame(&entry->u.Sae,
+                                                                  authFrame,
+                                                                  BRCM_SAE_MAX_FRAME_BYTES,
+                                                                  &authLen);
+                    if (bst == BRCM_OK && authLen > 0U) {
+                        WLAN_MGMT_TX_ARG txArg;
+                        txArg.Bssid    = peerMac;
+                        txArg.Chanspec = saeCs;
+                        txArg.DwellMs  = 200U;
+                        txArg.Frame    = authFrame;
+                        txArg.FrameLen = authLen;
+                        brcm_status_t tst = WlanExecIoctlSync(devCtx, WlanSubmitMgmtTx, &txArg,
+                                                              APPLE_WLAN_SYNC_IOCTL_MS, &fwSt,
+                                                              NULL, 0U, NULL);
+                        if (tst != BRCM_OK) {
+                            saeWdiSt = NDIS_STATUS_FAILURE;
+                        } else if (entry->u.Sae.request_type == BRCM_WDI_SAE_REQ_COMMIT) {
+                            devCtx->SaeCommitSent++;
+                        } else {
+                            devCtx->SaeConfirmSent++;
+                            /* Notify firmware external SAE auth succeeded so it advances to AssocReq */
+                            WLAN_EXT_AUTH_ST_ARG extArg;
+                            extArg.Bssid      = peerMac;
+                            extArg.StatusCode = 0U;
+                            extArg.PmkidOpt   = entry->u.Sae.has_pmkid ? entry->u.Sae.pmkid : NULL;
+                            (void)WlanExecIoctlSync(devCtx, WlanSubmitExtAuthStatus, &extArg,
+                                                    APPLE_WLAN_SYNC_IOCTL_MS, &fwSt, NULL, 0U, NULL);
+                        }
+                    } else {
+                        saeWdiSt = NDIS_STATUS_INVALID_DATA;
+                    }
+                    ExFreePoolWithTag(authFrame, APPLE_WLAN_POOL_TAG);
+                }
+            } else {
+                /* BRCM_WDI_SAE_REQ_FAILURE: abort firmware external auth and emit SAE status */
+                WLAN_EXT_AUTH_ST_ARG extArg;
+                extArg.Bssid      = peerMac;
+                extArg.StatusCode = (entry->u.Sae.status_code != 0U)
+                                        ? (uint16_t)(entry->u.Sae.status_code & 0xFFFFU)
+                                        : 1U;
+                extArg.PmkidOpt   = NULL;
+                (void)WlanExecIoctlSync(devCtx, WlanSubmitExtAuthStatus, &extArg,
+                                        APPLE_WLAN_SYNC_IOCTL_MS, &fwSt, NULL, 0U, NULL);
+                devCtx->SaeInProgress = FALSE;
+                devCtx->SaeStatusInds++;
+#if defined(WDI_INDICATION_SAE_AUTH_STATUS) || defined(WDI_INDICATION_SAE_AUTH_PARAMS_NEEDED)
+                uint8_t stBuf[64];
+                size_t stLen = 0U;
+                if (brcm_wdi_build_sae_auth_status(peerMac,
+                                                   (uint32_t)extArg.StatusCode,
+                                                   stBuf, sizeof(stBuf), &stLen) == BRCM_OK) {
+#ifdef WDI_INDICATION_SAE_AUTH_STATUS
+                    UINT16 saeStatusMsgId = WDI_INDICATION_SAE_AUTH_STATUS;
+#else
+                    UINT16 saeStatusMsgId = WDI_INDICATION_SAE_AUTH_PARAMS_NEEDED;
+#endif
+                    WlanSendWdiIndication(devCtx, saeStatusMsgId, entry->PortId, 0U,
+                                          NDIS_STATUS_SUCCESS, stBuf, (SIZE_T)stLen);
+                }
+#endif
+            }
+
+            if (entry->HeldRequest != WDF_NO_HANDLE) {
+                WlanCompleteHeldWdiRequest(entry->HeldRequest, saeWdiSt);
+                entry->HeldRequest = WDF_NO_HANDLE;
+            }
+            break;
+        }
+
+        case APPLE_WLAN_WORK_START_AP: {
+            int16_t fwSt = 0;
+            const brcm_softap_params_t *ap = &entry->u.SoftAp;
+            if (!devCtx->RadioBroughtUp) {
+                (void)WlanSyncSetRadioState(devCtx, TRUE);
+            }
+            WlanRemoveWifiPeerPassive(devCtx);
+            WlanTeardownTxFlowRingSyncPassive(devCtx, APPLE_WLAN_FLOWRING_DELETE_WAIT_MS);
+
+            brcm_status_t ast = WlanSyncIovarSetU32(devCtx, "ap", 1U, APPLE_WLAN_SYNC_IOCTL_MS, &fwSt);
+            if (ast == BRCM_OK) {
+                uint32_t csVal = (ap->chanspec != 0U)
+                                     ? (uint32_t)ap->chanspec
+                                     : (uint32_t)brcm_chanspec_encode(BRCM_WDI_BAND_ID_2400, 6U, 20U);
+                (void)WlanSyncIovarSetU32(devCtx, "chanspec", csVal, APPLE_WLAN_SYNC_IOCTL_MS, &fwSt);
+                uint32_t bcnArg[2]  = { BRCM_WLC_SET_BCNPRD, (ap->beacon_period != 0U) ? ap->beacon_period : 100U };
+                uint32_t dtimArg[2] = { BRCM_WLC_SET_DTIMPRD, (ap->dtim_period != 0U) ? ap->dtim_period : 1U };
+                (void)WlanExecIoctlSync(devCtx, WlanSubmitRawIoctlU32, bcnArg,
+                                        APPLE_WLAN_SYNC_IOCTL_MS, &fwSt, NULL, 0U, NULL);
+                (void)WlanExecIoctlSync(devCtx, WlanSubmitRawIoctlU32, dtimArg,
+                                        APPLE_WLAN_SYNC_IOCTL_MS, &fwSt, NULL, 0U, NULL);
+                uint32_t wsecVal = ap->wsec;
+                (void)WlanExecIoctlSync(devCtx, WlanSubmitSetWsec, &wsecVal,
+                                        APPLE_WLAN_SYNC_IOCTL_MS, &fwSt, NULL, 0U, NULL);
+                (void)WlanSyncIovarSetU32(devCtx, "wpa_auth", ap->wpa_auth, APPLE_WLAN_SYNC_IOCTL_MS, &fwSt);
+                (void)WlanSyncIovarSetU32(devCtx, "mfp", ap->mfp, APPLE_WLAN_SYNC_IOCTL_MS, &fwSt);
+
+                uint8_t ssidBody[4U + BRCM_MSGBUF_MAX_SSID_LEN];
+                RtlZeroMemory(ssidBody, sizeof(ssidBody));
+                ssidBody[0] = (uint8_t)(ap->ssid_len & 0xFFU);
+                if (ap->ssid_len > 0U && ap->ssid_len <= BRCM_MSGBUF_MAX_SSID_LEN) {
+                    RtlCopyMemory(ssidBody + 4U, ap->ssid, ap->ssid_len);
+                }
+                (void)WlanSyncIovarSetBlob(devCtx, "ssid", ssidBody, sizeof(ssidBody),
+                                           APPLE_WLAN_SYNC_IOCTL_MS, &fwSt);
+                (void)WlanSyncIovarSetU32(devCtx, "bss", 1U, APPLE_WLAN_SYNC_IOCTL_MS, &fwSt);
+
+                WdfSpinLockAcquire(devCtx->HwLock);
+                devCtx->SoftApActive = TRUE;
+                devCtx->ActiveSoftAp = *ap;
+                WdfSpinLockRelease(devCtx->HwLock);
+            }
+            WlanSendWdiIndication(devCtx, entry->MsgId, entry->PortId, entry->TransactionId,
+                                  (ast == BRCM_OK) ? NDIS_STATUS_SUCCESS : NDIS_STATUS_FAILURE,
+                                  NULL, 0U);
+            break;
+        }
+
+        case APPLE_WLAN_WORK_STOP_AP: {
+            int16_t fwSt = 0;
+            uint32_t infraOn = 1U;
+            (void)WlanSyncIovarSetU32(devCtx, "bss", 0U, APPLE_WLAN_SYNC_IOCTL_MS, &fwSt);
+            (void)WlanSyncIovarSetU32(devCtx, "ap", 0U, APPLE_WLAN_SYNC_IOCTL_MS, &fwSt);
+            (void)WlanExecIoctlSync(devCtx, WlanSubmitSetInfra, &infraOn,
+                                    APPLE_WLAN_SYNC_IOCTL_MS, &fwSt, NULL, 0U, NULL);
+            WdfSpinLockAcquire(devCtx->HwLock);
+            devCtx->SoftApActive = FALSE;
+            WdfSpinLockRelease(devCtx->HwLock);
+            WlanSendWdiIndication(devCtx, entry->MsgId, entry->PortId, entry->TransactionId,
+                                  NDIS_STATUS_SUCCESS, NULL, 0U);
+            break;
+        }
+
+        case APPLE_WLAN_WORK_SEND_AP_ASSOC_RESP: {
+            int16_t fwSt = 0;
+            brcm_status_t rst = BRCM_OK;
+            if (entry->u.ApAssocResp.has_peer_mac) {
+                rst = WlanExecIoctlSync(devCtx, WlanSubmitSendApAssocResp, &entry->u.ApAssocResp,
+                                        APPLE_WLAN_SYNC_IOCTL_MS, &fwSt, NULL, 0U, NULL);
+            }
+            WlanSendWdiIndication(devCtx, entry->MsgId, entry->PortId, entry->TransactionId,
+                                  (rst == BRCM_OK) ? NDIS_STATUS_SUCCESS : NDIS_STATUS_FAILURE,
+                                  NULL, 0U);
+            break;
+        }
+
+        case APPLE_WLAN_WORK_P2P_LISTEN: {
+            int16_t fwSt = 0;
+            const brcm_p2p_listen_params_t *lp = &entry->u.P2pListen;
+            if (!devCtx->RadioBroughtUp && lp->listen_state != 0U) {
+                (void)WlanSyncSetRadioState(devCtx, TRUE);
+            }
+            (void)WlanSyncIovarSetU32(devCtx, "p2p_disc", (lp->listen_state != 0U) ? 1U : 0U,
+                                      APPLE_WLAN_SYNC_IOCTL_MS, &fwSt);
+            uint8_t stateBuf[8];
+            RtlZeroMemory(stateBuf, sizeof(stateBuf));
+            stateBuf[0] = (lp->listen_state != 0U) ? 1U : 0U;
+            uint16_t cs = (lp->chanspec != 0U)
+                              ? lp->chanspec
+                              : brcm_chanspec_encode(BRCM_WDI_BAND_ID_2400, 6U, 20U);
+            uint16_t dw = (uint16_t)((lp->dwell_ms != 0U) ? lp->dwell_ms : 200U);
+            stateBuf[2] = (uint8_t)(cs & 0xFFU);
+            stateBuf[3] = (uint8_t)((cs >> 8) & 0xFFU);
+            stateBuf[4] = (uint8_t)(dw & 0xFFU);
+            stateBuf[5] = (uint8_t)((dw >> 8) & 0xFFU);
+            (void)WlanSyncIovarSetBlob(devCtx, "p2p_state", stateBuf, sizeof(stateBuf),
+                                       APPLE_WLAN_SYNC_IOCTL_MS, &fwSt);
+            WdfSpinLockAcquire(devCtx->HwLock);
+            devCtx->P2pListening = (lp->listen_state != 0U) ? TRUE : FALSE;
+            WdfSpinLockRelease(devCtx->HwLock);
+            WlanSendWdiIndication(devCtx, entry->MsgId, entry->PortId, entry->TransactionId,
+                                  NDIS_STATUS_SUCCESS, NULL, 0U);
+            break;
+        }
+
+        case APPLE_WLAN_WORK_SEND_ACTION_FRAME: {
+            int16_t fwSt = 0;
+            brcm_status_t ast = WlanExecIoctlSync(devCtx, WlanSubmitSendActionFrame,
+                                                  &entry->u.ActionFrame,
+                                                  APPLE_WLAN_SYNC_IOCTL_MS, &fwSt,
+                                                  NULL, 0U, NULL);
+            WlanSendWdiIndication(devCtx, entry->MsgId, entry->PortId, entry->TransactionId,
+                                  (ast == BRCM_OK) ? NDIS_STATUS_SUCCESS : NDIS_STATUS_FAILURE,
+                                  NULL, 0U);
+            break;
+        }
+
+        case APPLE_WLAN_WORK_PNO_START: {
+            int16_t fwSt = 0;
+            const brcm_pno_params_t *pno = &entry->u.Pno;
+            (void)WlanSyncIovarSetU32(devCtx, "pfn_clear", 0U, APPLE_WLAN_STARTUP_IOCTL_MS, &fwSt);
+            uint8_t cfg[20];
+            RtlZeroMemory(cfg, sizeof(cfg));
+            cfg[0] = 2U; /* version = 2 */
+            uint32_t fastP = (pno->fast_scan_period_s != 0U) ? pno->fast_scan_period_s : 30U;
+            uint32_t fastI = (pno->fast_scan_iterations != 0U) ? pno->fast_scan_iterations : 3U;
+            uint32_t slowP = (pno->slow_scan_period_s != 0U) ? pno->slow_scan_period_s : 120U;
+            uint32_t rssiU = (uint32_t)pno->min_rssi_dbm;
+            RtlCopyMemory(cfg + 4U, &fastP, 4U);
+            RtlCopyMemory(cfg + 8U, &fastI, 4U);
+            RtlCopyMemory(cfg + 12U, &slowP, 4U);
+            RtlCopyMemory(cfg + 16U, &rssiU, 4U);
+            (void)WlanSyncIovarSetBlob(devCtx, "pfn_set", cfg, sizeof(cfg),
+                                       APPLE_WLAN_STARTUP_IOCTL_MS, &fwSt);
+            uint32_t lim = (pno->count <= BRCM_PNO_MAX_NETWORKS) ? pno->count : BRCM_PNO_MAX_NETWORKS;
+            for (uint32_t i = 0U; i < lim; i++) {
+                if (pno->networks[i].ssid_len == 0U ||
+                    pno->networks[i].ssid_len > BRCM_MSGBUF_MAX_SSID_LEN) {
+                    continue;
+                }
+                uint8_t netBuf[40];
+                RtlZeroMemory(netBuf, sizeof(netBuf));
+                uint32_t sl = (uint32_t)pno->networks[i].ssid_len;
+                RtlCopyMemory(netBuf + 0U, &sl, 4U);
+                RtlCopyMemory(netBuf + 4U, pno->networks[i].ssid, pno->networks[i].ssid_len);
+                (void)WlanSyncIovarSetBlob(devCtx, "pfn_add", netBuf, sizeof(netBuf),
+                                           APPLE_WLAN_STARTUP_IOCTL_MS, &fwSt);
+            }
+            (void)WlanSyncIovarSetU32(devCtx, "pfn", 1U, APPLE_WLAN_STARTUP_IOCTL_MS, &fwSt);
+            WdfSpinLockAcquire(devCtx->HwLock);
+            devCtx->PnoActive  = TRUE;
+            devCtx->ActivePno  = *pno;
+            devCtx->ActiveWolMask |= BRCM_WOWL_PFN_FOUND;
+            WdfSpinLockRelease(devCtx->HwLock);
+            if (entry->HeldRequest != WDF_NO_HANDLE) {
+                WlanCompleteHeldWdiRequest(entry->HeldRequest, NDIS_STATUS_SUCCESS);
+                entry->HeldRequest = WDF_NO_HANDLE;
+            } else if (entry->TransactionId != 0U) {
+                WlanSendWdiIndication(devCtx, entry->MsgId, entry->PortId, entry->TransactionId,
+                                      NDIS_STATUS_SUCCESS, NULL, 0U);
+            }
+            break;
+        }
+
+        case APPLE_WLAN_WORK_PNO_STOP: {
+            int16_t fwSt = 0;
+            (void)WlanSyncIovarSetU32(devCtx, "pfn", 0U, APPLE_WLAN_STARTUP_IOCTL_MS, &fwSt);
+            WdfSpinLockAcquire(devCtx->HwLock);
+            devCtx->PnoActive = FALSE;
+            devCtx->ActiveWolMask &= ~((ULONG)BRCM_WOWL_PFN_FOUND);
+            WdfSpinLockRelease(devCtx->HwLock);
+            WlanSendWdiIndication(devCtx, entry->MsgId, entry->PortId, entry->TransactionId,
+                                  NDIS_STATUS_SUCCESS, NULL, 0U);
+            break;
+        }
+
+        case APPLE_WLAN_WORK_WOL_ADD: {
+            int16_t fwSt = 0;
+            const brcm_wol_pattern_t *pat = &entry->u.WolPattern;
+            WdfSpinLockAcquire(devCtx->HwLock);
+            for (size_t i = 0U; i < BRCM_WOL_MAX_PATTERNS; i++) {
+                if (!devCtx->WolPatterns[i].active ||
+                    devCtx->WolPatterns[i].pattern_id == pat->pattern_id) {
+                    devCtx->WolPatterns[i] = *pat;
+                    break;
+                }
+            }
+            if (pat->kind == BRCM_WOL_KIND_MAGIC) {
+                devCtx->ActiveWolMask |= BRCM_WOWL_MAGIC_PKT;
+            } else if (pat->kind == BRCM_WOL_KIND_IPV4_TCP_SYN ||
+                       pat->kind == BRCM_WOL_KIND_IPV6_TCP_SYN) {
+                devCtx->ActiveWolMask |= BRCM_WOWL_TCP_SYN;
+            } else if (pat->kind == BRCM_WOL_KIND_EAPOL_REQ_ID) {
+                devCtx->ActiveWolMask |= BRCM_WOWL_EAP_ID_REQ;
+            } else {
+                devCtx->ActiveWolMask |= BRCM_WOWL_NET_PATTERN;
+            }
+            WdfSpinLockRelease(devCtx->HwLock);
+            if (pat->kind == BRCM_WOL_KIND_BITMAP) {
+                (void)WlanExecIoctlSync(devCtx, WlanSubmitWolAddPattern, pat,
+                                        APPLE_WLAN_STARTUP_IOCTL_MS, &fwSt, NULL, 0U, NULL);
+            }
+            if (entry->HeldRequest != WDF_NO_HANDLE) {
+                WlanCompleteHeldWdiRequest(entry->HeldRequest, NDIS_STATUS_SUCCESS);
+                entry->HeldRequest = WDF_NO_HANDLE;
+            }
+            break;
+        }
+
+        case APPLE_WLAN_WORK_WOL_REMOVE: {
+            int16_t fwSt = 0;
+            uint32_t patId = entry->PatternId;
+            WdfSpinLockAcquire(devCtx->HwLock);
+            ULONG recomputedMask = devCtx->PnoActive ? (ULONG)BRCM_WOWL_PFN_FOUND : 0UL;
+            for (size_t i = 0U; i < BRCM_WOL_MAX_PATTERNS; i++) {
+                if (devCtx->WolPatterns[i].active &&
+                    devCtx->WolPatterns[i].pattern_id == patId) {
+                    devCtx->WolPatterns[i].active = false;
+                }
+                if (devCtx->WolPatterns[i].active) {
+                    if (devCtx->WolPatterns[i].kind == BRCM_WOL_KIND_MAGIC) {
+                        recomputedMask |= BRCM_WOWL_MAGIC_PKT;
+                    } else if (devCtx->WolPatterns[i].kind == BRCM_WOL_KIND_IPV4_TCP_SYN ||
+                               devCtx->WolPatterns[i].kind == BRCM_WOL_KIND_IPV6_TCP_SYN) {
+                        recomputedMask |= BRCM_WOWL_TCP_SYN;
+                    } else if (devCtx->WolPatterns[i].kind == BRCM_WOL_KIND_EAPOL_REQ_ID) {
+                        recomputedMask |= BRCM_WOWL_EAP_ID_REQ;
+                    } else {
+                        recomputedMask |= BRCM_WOWL_NET_PATTERN;
+                    }
+                }
+            }
+            devCtx->ActiveWolMask = recomputedMask;
+            WdfSpinLockRelease(devCtx->HwLock);
+            (void)WlanExecIoctlSync(devCtx, WlanSubmitWolRemovePattern, &patId,
+                                    APPLE_WLAN_STARTUP_IOCTL_MS, &fwSt, NULL, 0U, NULL);
+            if (entry->HeldRequest != WDF_NO_HANDLE) {
+                WlanCompleteHeldWdiRequest(entry->HeldRequest, NDIS_STATUS_SUCCESS);
+                entry->HeldRequest = WDF_NO_HANDLE;
+            }
+            break;
+        }
+
+        case APPLE_WLAN_WORK_SET_POWER_DX: {
+            int16_t fwSt = 0;
+            ULONG wolMask = 0UL;
+            WdfSpinLockAcquire(devCtx->HwLock);
+            wolMask = devCtx->ActiveWolMask;
+            if (devCtx->Connected) {
+                wolMask |= (ULONG)(BRCM_WOWL_DISASSOC | BRCM_WOWL_BCN_LOSS | BRCM_WOWL_GTK_FAILURE);
+            }
+            WdfSpinLockRelease(devCtx->HwLock);
+            if (wolMask != 0UL) {
+                (void)WlanSyncIovarSetU32(devCtx, "wowl", (uint32_t)wolMask,
+                                          APPLE_WLAN_STARTUP_IOCTL_MS, &fwSt);
+                (void)WlanSyncIovarSetU32(devCtx, "wowl_activate", 1U,
+                                          APPLE_WLAN_STARTUP_IOCTL_MS, &fwSt);
+            }
+            WdfSpinLockAcquire(devCtx->HwLock);
+            devCtx->S0ixRetained = (devCtx->S0ixRetentionEnabled && devCtx->FwReady) ? TRUE : FALSE;
+            WdfSpinLockRelease(devCtx->HwLock);
+            WlanSendWdiIndication(devCtx, entry->MsgId, entry->PortId, entry->TransactionId,
+                                  NDIS_STATUS_SUCCESS, NULL, 0U);
+            break;
+        }
+
+        case APPLE_WLAN_WORK_SET_POWER_D0: {
+            int16_t fwSt = 0;
+            if (devCtx->S0ixRetained) {
+                if (brcm_msgbuf_check_s0ix_alive(&devCtx->MsgBuf)) {
+                    (void)WlanSyncIovarSetU32(devCtx, "wowl_clear", 1U,
+                                              APPLE_WLAN_STARTUP_IOCTL_MS, &fwSt);
+                    (void)WlanSyncIovarSetU32(devCtx, "wowl", 0U,
+                                              APPLE_WLAN_STARTUP_IOCTL_MS, &fwSt);
+                    (void)brcm_msgbuf_ack_and_rearm_msi(&devCtx->MsgBuf);
+                    devCtx->S0ixWarmResumes++;
+                    devCtx->S0ixRetained = FALSE;
+                } else {
+                    /* PCIe link dropped or FW halted during Dx: graceful cold reload fallback */
+                    devCtx->S0ixColdFallbacks++;
+                    devCtx->S0ixRetained = FALSE;
+                    (void)brcm_msgbuf_quiesce(&devCtx->MsgBuf);
+                    devCtx->FwReady = FALSE;
+                    (void)WlanBringUpFirmwareAndRx(devCtx);
+                }
+            }
+            WlanSendWdiIndication(devCtx, entry->MsgId, entry->PortId, entry->TransactionId,
+                                  NDIS_STATUS_SUCCESS, NULL, 0U);
             break;
         }
 
@@ -4856,6 +5630,8 @@ NTSTATUS AppleWlanInitDevice(_Inout_ PWDFDEVICE_INIT DeviceInit)
     KeInitializeEvent(&devCtx->IoctlCompleteEvent, NotificationEvent, FALSE);
     KeInitializeEvent(&devCtx->FlowRingEvent, NotificationEvent, FALSE);
     brcm_fw_trap_recovery_init(&devCtx->TrapRecovery);
+    brcm_roam_default_policy(&devCtx->RoamPolicy);
+    devCtx->S0ixRetentionEnabled = TRUE;
 
     /* Dedicated PASSIVE_LEVEL WDI work item (serializes Connect / Keys / Scan / Assoc / Reset) */
     WDF_WORKITEM_CONFIG wiCfg;
@@ -5001,9 +5777,9 @@ static NTSTATUS WlanRegisterWificxCapabilities(
     devCaps.NumRxStreams                = 2U;
     devCaps.NumTxStreams                = 2U;
     devCaps.BluetoothCoexistenceSupport = WDI_BLUETOOTH_COEXISTENCE_PERFORMANCE_MAINTAINED;
-    /* Disable unimplemented WPA3-SAE offload so Windows connects cleanly to WPA2 and
-     * WPA2/WPA3-transition APs via WPA2-PSK (RSNA_PSK + CCMP + 802.11w MFP/BIP). */
-    devCaps.SAEAuthenticationSupported  = FALSE;
+    devCaps.ActionFramesSupported       = TRUE;
+    /* Enable full WPA3-SAE Commit/Confirm + external auth exchange */
+    devCaps.SAEAuthenticationSupported  = TRUE;
     status = WifiDeviceSetDeviceCapabilities(Device, &devCaps);
     if (!NT_SUCCESS(status)) {
         DbgPrintEx(DPFLTR_IHVNETWORK_ID, DPFLTR_WARNING_LEVEL,
@@ -5011,19 +5787,46 @@ static NTSTATUS WlanRegisterWificxCapabilities(
         return status;
     }
 
-    /* 2. Station (STA) Capabilities */
+    /* 2. Station (STA) Capabilities (WPA2, WPA3-SAE, WPA3-Ent, WPA3-Ent-192, OWE & modern ciphers) */
     static DOT11_AUTH_CIPHER_PAIR kUnicastPairs[] = {
-        { DOT11_AUTH_ALGO_80211_OPEN, DOT11_CIPHER_ALGO_NONE },
-        { DOT11_AUTH_ALGO_WPA_PSK,    DOT11_CIPHER_ALGO_TKIP },
-        { DOT11_AUTH_ALGO_WPA_PSK,    DOT11_CIPHER_ALGO_CCMP },
-        { DOT11_AUTH_ALGO_RSNA_PSK,   DOT11_CIPHER_ALGO_CCMP },
-        { DOT11_AUTH_ALGO_RSNA_PSK,   DOT11_CIPHER_ALGO_TKIP },
-        { DOT11_AUTH_ALGO_RSNA,       DOT11_CIPHER_ALGO_CCMP },
-        { DOT11_AUTH_ALGO_RSNA,       DOT11_CIPHER_ALGO_TKIP }
+        { DOT11_AUTH_ALGO_80211_OPEN,    DOT11_CIPHER_ALGO_NONE },
+        { DOT11_AUTH_ALGO_WPA_PSK,       DOT11_CIPHER_ALGO_TKIP },
+        { DOT11_AUTH_ALGO_WPA_PSK,       DOT11_CIPHER_ALGO_CCMP },
+        { DOT11_AUTH_ALGO_RSNA_PSK,      DOT11_CIPHER_ALGO_CCMP },
+        { DOT11_AUTH_ALGO_RSNA_PSK,      DOT11_CIPHER_ALGO_TKIP },
+        { DOT11_AUTH_ALGO_RSNA_PSK,      DOT11_CIPHER_ALGO_GCMP },
+        { DOT11_AUTH_ALGO_RSNA,          DOT11_CIPHER_ALGO_CCMP },
+        { DOT11_AUTH_ALGO_RSNA,          DOT11_CIPHER_ALGO_TKIP },
+        { DOT11_AUTH_ALGO_RSNA,          DOT11_CIPHER_ALGO_GCMP },
+        { DOT11_AUTH_ALGO_WPA3_SAE,      DOT11_CIPHER_ALGO_CCMP },
+        { DOT11_AUTH_ALGO_WPA3_SAE,      DOT11_CIPHER_ALGO_GCMP },
+        { DOT11_AUTH_ALGO_WPA3_SAE,      DOT11_CIPHER_ALGO_GCMP_256 },
+        { DOT11_AUTH_ALGO_WPA3_SAE,      DOT11_CIPHER_ALGO_CCMP_256 },
+        { DOT11_AUTH_ALGO_WPA3_ENT,      DOT11_CIPHER_ALGO_CCMP },
+        { DOT11_AUTH_ALGO_WPA3_ENT,      DOT11_CIPHER_ALGO_GCMP },
+        { DOT11_AUTH_ALGO_WPA3_ENT_192,  DOT11_CIPHER_ALGO_GCMP_256 },
+        { DOT11_AUTH_ALGO_WPA3_ENT_192,  DOT11_CIPHER_ALGO_CCMP_256 },
+        { DOT11_AUTH_ALGO_OWE,           DOT11_CIPHER_ALGO_CCMP },
+        { DOT11_AUTH_ALGO_OWE,           DOT11_CIPHER_ALGO_GCMP },
+        { DOT11_AUTH_ALGO_OWE,           DOT11_CIPHER_ALGO_GCMP_256 }
     };
     static DOT11_AUTH_CIPHER_PAIR kMcastMgmtPairs[] = {
-        { DOT11_AUTH_ALGO_RSNA_PSK, DOT11_CIPHER_ALGO_BIP },
-        { DOT11_AUTH_ALGO_RSNA,     DOT11_CIPHER_ALGO_BIP }
+        { DOT11_AUTH_ALGO_RSNA_PSK,      DOT11_CIPHER_ALGO_BIP },
+        { DOT11_AUTH_ALGO_RSNA_PSK,      DOT11_CIPHER_ALGO_BIP_GMAC_128 },
+        { DOT11_AUTH_ALGO_RSNA_PSK,      DOT11_CIPHER_ALGO_BIP_GMAC_256 },
+        { DOT11_AUTH_ALGO_RSNA,          DOT11_CIPHER_ALGO_BIP },
+        { DOT11_AUTH_ALGO_RSNA,          DOT11_CIPHER_ALGO_BIP_GMAC_128 },
+        { DOT11_AUTH_ALGO_RSNA,          DOT11_CIPHER_ALGO_BIP_GMAC_256 },
+        { DOT11_AUTH_ALGO_WPA3_SAE,      DOT11_CIPHER_ALGO_BIP },
+        { DOT11_AUTH_ALGO_WPA3_SAE,      DOT11_CIPHER_ALGO_BIP_GMAC_128 },
+        { DOT11_AUTH_ALGO_WPA3_SAE,      DOT11_CIPHER_ALGO_BIP_GMAC_256 },
+        { DOT11_AUTH_ALGO_WPA3_ENT,      DOT11_CIPHER_ALGO_BIP },
+        { DOT11_AUTH_ALGO_WPA3_ENT,      DOT11_CIPHER_ALGO_BIP_GMAC_128 },
+        { DOT11_AUTH_ALGO_WPA3_ENT,      DOT11_CIPHER_ALGO_BIP_GMAC_256 },
+        { DOT11_AUTH_ALGO_WPA3_ENT_192,  DOT11_CIPHER_ALGO_BIP_GMAC_256 },
+        { DOT11_AUTH_ALGO_OWE,           DOT11_CIPHER_ALGO_BIP },
+        { DOT11_AUTH_ALGO_OWE,           DOT11_CIPHER_ALGO_BIP_GMAC_128 },
+        { DOT11_AUTH_ALGO_OWE,           DOT11_CIPHER_ALGO_BIP_GMAC_256 }
     };
 
     WIFI_STATION_CAPABILITIES staCaps;
@@ -5089,12 +5892,15 @@ static NTSTATUS WlanRegisterWificxCapabilities(
         return status;
     }
 
-    /* 4. Band Capabilities (2.4 GHz + 5 GHz baseline; 6 GHz enabled via CLM) */
+    /* 4. Band Capabilities (2.4 GHz + 5 GHz + Wi-Fi 6E 6 GHz UNII-5..8 PSC / 160 MHz) */
     static WDI_PHY_TYPE kBand2gPhys[] = {
         WDI_PHY_TYPE_ERP, WDI_PHY_TYPE_HT, WDI_PHY_TYPE_HE
     };
     static WDI_PHY_TYPE kBand5gPhys[] = {
         WDI_PHY_TYPE_OFDM, WDI_PHY_TYPE_HT, WDI_PHY_TYPE_VHT, WDI_PHY_TYPE_HE
+    };
+    static WDI_PHY_TYPE kBand6gPhys[] = {
+        WDI_PHY_TYPE_HE
     };
     static WDI_CHANNEL_MAPPING_ENTRY kBand2gChans[] = {
         {  1U, 2412U }, {  2U, 2417U }, {  3U, 2422U }, {  4U, 2427U },
@@ -5111,10 +5917,19 @@ static NTSTATUS WlanRegisterWificxCapabilities(
         { 149U, 5745U }, { 153U, 5765U }, { 157U, 5785U }, { 161U, 5805U },
         { 165U, 5825U }
     };
+    /* Wi-Fi 6E 6 GHz UNII-5..8 Preferred Scanning Channels (PSC: 5 + 16k) + primary anchors */
+    static WDI_CHANNEL_MAPPING_ENTRY kBand6gChans[] = {
+        {   1U, 5955U }, {   5U, 5975U }, {   9U, 5995U }, {  13U, 6015U },
+        {  17U, 6035U }, {  21U, 6055U }, {  37U, 6135U }, {  53U, 6215U },
+        {  69U, 6295U }, {  85U, 6375U }, { 101U, 6455U }, { 117U, 6535U },
+        { 133U, 6615U }, { 149U, 6695U }, { 165U, 6775U }, { 181U, 6855U },
+        { 197U, 6935U }, { 213U, 7015U }, { 229U, 7095U }, { 233U, 7115U }
+    };
     static UINT32 kBand2gWidths[] = { 20U, 40U };
     static UINT32 kBand5gWidths[] = { 20U, 40U, 80U, 160U };
+    static UINT32 kBand6gWidths[] = { 20U, 40U, 80U, 160U };
 
-    WIFI_BAND_INFO bandList[2];
+    WIFI_BAND_INFO bandList[3];
     RtlZeroMemory(bandList, sizeof(bandList));
 
     bandList[0].BandID               = WDI_BAND_ID_2400;
@@ -5135,6 +5950,15 @@ static NTSTATUS WlanRegisterWificxCapabilities(
     bandList[1].NumChannelWidths     = ARRAYSIZE(kBand5gWidths);
     bandList[1].ChannelWidthList     = kBand5gWidths;
 
+    bandList[2].BandID               = WDI_BAND_ID_6000;
+    bandList[2].BandState            = TRUE;
+    bandList[2].NumValidPhyTypes     = ARRAYSIZE(kBand6gPhys);
+    bandList[2].ValidPhyTypeList     = kBand6gPhys;
+    bandList[2].NumValidChannelTypes = ARRAYSIZE(kBand6gChans);
+    bandList[2].ValidChannelTypes    = kBand6gChans;
+    bandList[2].NumChannelWidths     = ARRAYSIZE(kBand6gWidths);
+    bandList[2].ChannelWidthList     = kBand6gWidths;
+
     WIFI_BAND_CAPABILITIES bandCaps;
     WIFI_BAND_CAPABILITIES_INIT(&bandCaps);
     bandCaps.NumBands     = ARRAYSIZE(bandList);
@@ -5144,6 +5968,20 @@ static NTSTATUS WlanRegisterWificxCapabilities(
         DbgPrintEx(DPFLTR_IHVNETWORK_ID, DPFLTR_WARNING_LEVEL,
                    "AppleWlanBt: WifiDeviceSetBandCapabilities failed (0x%08X)\n", status);
         return status;
+    }
+
+    /* 5. Wi-Fi Direct (P2P) / SoftAP Capabilities */
+    WIFI_WIFIDIRECT_CAPABILITIES wfdCaps;
+    WIFI_WIFIDIRECT_CAPABILITIES_INIT(&wfdCaps);
+    wfdCaps.WFDRoleCount              = 2U;
+    wfdCaps.ConcurrentGOCount         = 1U;
+    wfdCaps.ConcurrentClientCount     = 1U;
+    wfdCaps.ServiceDiscoverySupported = TRUE;
+    status = WifiDeviceSetWiFiDirectCapabilities(Device, &wfdCaps);
+    if (!NT_SUCCESS(status)) {
+        DbgPrintEx(DPFLTR_IHVNETWORK_ID, DPFLTR_WARNING_LEVEL,
+                   "AppleWlanBt: WifiDeviceSetWiFiDirectCapabilities failed (0x%08X) - continuing\n",
+                   status);
     }
 
     UNREFERENCED_PARAMETER(DevCtx);
@@ -5583,8 +6421,30 @@ NTSTATUS AppleWlanEvtD0Entry(WDFDEVICE Device, WDF_POWER_DEVICE_STATE PreviousSt
         devCtx->BrcmDev.cur_wrap_win = 0xFFFFFFFFU;
         devCtx->BrcmDev.bar2_synced  = false;
         (void)brcm_pcie_sync_bar2_config(&devCtx->BrcmDev);
-        if (!devCtx->FwReady) {
-            /* Reload firmware & rebuild MsgBuf rings cleanly after D3 / S0ix */
+
+        if (devCtx->S0ixRetained) {
+            /* S0ix warm-resume probe: retain live firmware & FlowRings if PCIe link stayed up,
+             * or gracefully fall back to a full cold reload if PCIe link dropped / FW halted. */
+            if (brcm_msgbuf_check_s0ix_alive(&devCtx->MsgBuf)) {
+                int16_t fwSt = 0;
+                devCtx->FwReady      = TRUE;
+                devCtx->S0ixRetained = FALSE;
+                devCtx->S0ixWarmResumes++;
+                (void)brcm_msgbuf_ack_and_rearm_msi(&devCtx->MsgBuf);
+                (void)WlanSyncIovarSetU32(devCtx, "wowl_clear", 1U,
+                                          APPLE_WLAN_STARTUP_IOCTL_MS, &fwSt);
+                (void)WlanSyncIovarSetU32(devCtx, "wowl", 0U,
+                                          APPLE_WLAN_STARTUP_IOCTL_MS, &fwSt);
+            } else {
+                devCtx->S0ixColdFallbacks++;
+                devCtx->S0ixRetained = FALSE;
+                (void)brcm_msgbuf_quiesce(&devCtx->MsgBuf);
+                devCtx->FwReady        = FALSE;
+                devCtx->RadioBroughtUp = FALSE;
+                (void)WlanBringUpFirmwareAndRx(devCtx);
+            }
+        } else if (!devCtx->FwReady) {
+            /* Reload firmware & rebuild MsgBuf rings cleanly after D3 / cold sleep */
             (void)WlanBringUpFirmwareAndRx(devCtx);
         }
         if (devCtx->FwReady && devCtx->MsgBuf.initialized) {
@@ -5598,10 +6458,45 @@ NTSTATUS AppleWlanEvtD0Entry(WDFDEVICE Device, WDF_POWER_DEVICE_STATE PreviousSt
 _Use_decl_annotations_
 NTSTATUS AppleWlanEvtD0Exit(WDFDEVICE Device, WDF_POWER_DEVICE_STATE TargetState)
 {
-    UNREFERENCED_PARAMETER(TargetState);
-
     PAPPLE_WLAN_DEVICE_CONTEXT devCtx = AppleWlanGetDeviceContext(Device);
     BOOLEAN wasQuiesced = devCtx->DeviceQuiesced;
+    BOOLEAN wasFwActive = (devCtx->FwReady || devCtx->MsgBuf.initialized) ? TRUE : FALSE;
+
+    /* S0ix / connected-standby retention: when entering non-final Dx with WoWLAN/PNO/link
+     * active and retention enabled, arm WoWLAN and keep firmware/MsgBuf live for warm resume. */
+    if (TargetState != WdfPowerDeviceD3Final &&
+        devCtx->S0ixRetentionEnabled &&
+        !wasQuiesced &&
+        wasFwActive &&
+        (devCtx->S0ixRetained || devCtx->ActiveWolMask != 0UL ||
+         devCtx->PnoActive || devCtx->Connected)) {
+        int16_t fwSt = 0;
+        ULONG wolMask = devCtx->ActiveWolMask;
+        if (devCtx->Connected) {
+            wolMask |= (ULONG)(BRCM_WOWL_DISASSOC | BRCM_WOWL_BCN_LOSS | BRCM_WOWL_GTK_FAILURE);
+        }
+        if (wolMask != 0UL && !devCtx->S0ixRetained) {
+            (void)WlanSyncIovarSetU32(devCtx, "wowl", (uint32_t)wolMask,
+                                      APPLE_WLAN_STARTUP_IOCTL_MS, &fwSt);
+            (void)WlanSyncIovarSetU32(devCtx, "wowl_activate", 1U,
+                                      APPLE_WLAN_STARTUP_IOCTL_MS, &fwSt);
+        }
+        devCtx->DeviceQuiesced = TRUE;
+        devCtx->S0ixRetained   = TRUE;
+        if (devCtx->TaskWatchdogTimer != WDF_NO_HANDLE) {
+            (void)WdfTimerStop(devCtx->TaskWatchdogTimer, TRUE);
+        }
+        if (devCtx->Interrupt != WDF_NO_HANDLE) {
+            WdfInterruptAcquireLock(devCtx->Interrupt);
+            brcm_msgbuf_irq_disable(&devCtx->MsgBuf);
+            WdfInterruptReleaseLock(devCtx->Interrupt);
+        } else {
+            brcm_msgbuf_irq_disable(&devCtx->MsgBuf);
+        }
+        return STATUS_SUCCESS;
+    }
+
+    devCtx->S0ixRetained = FALSE;
 
     /* Mark quiesced & wake any blocked synchronous IOCTL / FlowRing waiters first */
     devCtx->DeviceQuiesced = TRUE;
@@ -5625,8 +6520,6 @@ NTSTATUS AppleWlanEvtD0Exit(WDFDEVICE Device, WDF_POWER_DEVICE_STATE TargetState
         (void)WdfWaitLockAcquire(g_WlanDiagLock, NULL);
         WdfWaitLockRelease(g_WlanDiagLock);
     }
-
-    BOOLEAN wasFwActive = (devCtx->FwReady || devCtx->MsgBuf.initialized) ? TRUE : FALSE;
 
     if (!wasQuiesced && wasFwActive) {
         WlanTeardownTxFlowRingSyncPassive(devCtx, 100U);
@@ -5879,7 +6772,7 @@ static VOID WlanFlushPendingWdiIndications(_In_ PAPPLE_WLAN_DEVICE_CONTEXT DevCt
 
     ULONG flags = 0UL;
     UINT32 scanTxId = 0U, connTxId = 0U, discTxId = 0U;
-    UINT16 scanPort = 0U, scanMsgId = WDI_TASK_SCAN, connPort = 0U, discPort = 0U;
+    UINT16 scanPort = 0U, scanMsgId = WDI_TASK_SCAN, connPort = 0U, connMsgId = WDI_TASK_CONNECT, discPort = 0U;
     NDIS_STATUS scanSt = NDIS_STATUS_SUCCESS;
     NDIS_STATUS connSt = NDIS_STATUS_SUCCESS;
     UCHAR bssid[6];
@@ -5945,9 +6838,10 @@ static VOID WlanFlushPendingWdiIndications(_In_ PAPPLE_WLAN_DEVICE_CONTEXT DevCt
         }
     }
     if ((flags & APPLE_WLAN_IND_CONNECT_COMPLETE) != 0UL) {
-        connTxId = DevCtx->ActiveConnectTxId;
-        connPort = DevCtx->ActiveConnectPortId;
-        connSt   = DevCtx->PendingConnectStatus;
+        connTxId  = DevCtx->ActiveConnectTxId;
+        connPort  = DevCtx->ActiveConnectPortId;
+        connMsgId = (DevCtx->ActiveConnectMsgId != 0U) ? DevCtx->ActiveConnectMsgId : WDI_TASK_CONNECT;
+        connSt    = DevCtx->PendingConnectStatus;
         DevCtx->ConnectTaskPending       = FALSE;
         DevCtx->ActiveConnectTxId        = 0U;
         DevCtx->ConnectIoctlTransId      = 0U;
@@ -6001,9 +6895,9 @@ static VOID WlanFlushPendingWdiIndications(_In_ PAPPLE_WLAN_DEVICE_CONTEXT DevCt
     }
 
     if ((flags & APPLE_WLAN_IND_CONNECT_COMPLETE) != 0UL && connTxId != 0U) {
-        /* WiFiCx M4 task completion for WDI_TASK_CONNECT */
+        /* WiFiCx M4 task completion for WDI_TASK_CONNECT / WDI_TASK_ROAM */
         WlanSendWdiIndication(DevCtx,
-                              WDI_TASK_CONNECT,
+                              connMsgId,
                               connPort,
                               connTxId,
                               connSt,
@@ -6280,12 +7174,32 @@ VOID AppleWlanEvtWificxSendCommand(WDFDEVICE Device, WIFIREQUEST SendRequest)
 #ifdef WDI_TASK_DELETE_PORT
         case WDI_TASK_DELETE_PORT:
 #endif
-#ifdef WDI_TASK_SET_POWER_DX
-        case WDI_TASK_SET_POWER_DX:
-#endif
             WlanAbortPendingWdiTasksLocked(devCtx, NDIS_STATUS_REQUEST_ABORTED);
             immIndMsgId = msgId;
             break;
+
+#ifdef WDI_TASK_SET_POWER_DX
+        case WDI_TASK_SET_POWER_DX:
+            WlanAbortPendingWdiTasksLocked(devCtx, NDIS_STATUS_REQUEST_ABORTED);
+            if (WlanEnqueueSimpleWorkLocked(devCtx, APPLE_WLAN_WORK_SET_POWER_DX,
+                                            msgId, portId, wdiTxId, FALSE, NULL)) {
+                kickWork = TRUE;
+            } else {
+                immIndMsgId = msgId;
+            }
+            break;
+#endif
+
+#ifdef WDI_TASK_SET_POWER_D0
+        case WDI_TASK_SET_POWER_D0:
+            if (WlanEnqueueSimpleWorkLocked(devCtx, APPLE_WLAN_WORK_SET_POWER_D0,
+                                            msgId, portId, wdiTxId, TRUE, NULL)) {
+                kickWork = TRUE;
+            } else {
+                immIndMsgId = msgId;
+            }
+            break;
+#endif
 
 #ifdef WDI_SET_POWER_STATE
         case WDI_SET_POWER_STATE:
@@ -6318,30 +7232,81 @@ VOID AppleWlanEvtWificxSendCommand(WDFDEVICE Device, WIFIREQUEST SendRequest)
             break;
 #endif
 
-#ifdef WDI_TASK_CREATE_PORT
-        case WDI_TASK_CREATE_PORT:
-#endif
-#ifdef WDI_TASK_CHANGE_OPERATION_MODE
-        case WDI_TASK_CHANGE_OPERATION_MODE:
-#endif
 #ifdef WDI_TASK_START_AP
-        case WDI_TASK_START_AP:
+        case WDI_TASK_START_AP: {
+            if (devCtx->WorkQueueCount >= APPLE_WLAN_WORK_QUEUE_DEPTH) {
+                wdiStatus = NDIS_STATUS_RESOURCES;
+            } else {
+                PAPPLE_WLAN_WORK_ENTRY slot = &devCtx->WorkQueue[devCtx->WorkQueueTail];
+                RtlZeroMemory(slot, sizeof(*slot));
+                (void)brcm_wdi_parse_start_ap_req(tlvBuf, tlvLen, &slot->u.SoftAp);
+                slot->Kind          = APPLE_WLAN_WORK_START_AP;
+                slot->MsgId         = msgId;
+                slot->PortId        = portId;
+                slot->TransactionId = wdiTxId;
+                devCtx->WorkQueueTail = (devCtx->WorkQueueTail + 1U) % APPLE_WLAN_WORK_QUEUE_DEPTH;
+                devCtx->WorkQueueCount++;
+                kickWork = TRUE;
+            }
+            break;
+        }
 #endif
+
 #ifdef WDI_TASK_STOP_AP
         case WDI_TASK_STOP_AP:
+            if (WlanEnqueueSimpleWorkLocked(devCtx, APPLE_WLAN_WORK_STOP_AP,
+                                            msgId, portId, wdiTxId, FALSE, NULL)) {
+                kickWork = TRUE;
+            } else {
+                immIndMsgId = msgId;
+            }
+            break;
 #endif
-#ifdef WDI_TASK_ROAM
-        case WDI_TASK_ROAM:
+
+#ifdef WDI_TASK_SEND_AP_ASSOCIATION_RESPONSE
+        case WDI_TASK_SEND_AP_ASSOCIATION_RESPONSE: {
+            if (devCtx->WorkQueueCount >= APPLE_WLAN_WORK_QUEUE_DEPTH) {
+                wdiStatus = NDIS_STATUS_RESOURCES;
+            } else {
+                PAPPLE_WLAN_WORK_ENTRY slot = &devCtx->WorkQueue[devCtx->WorkQueueTail];
+                RtlZeroMemory(slot, sizeof(*slot));
+                (void)brcm_wdi_parse_ap_assoc_resp_req(tlvBuf, tlvLen, &slot->u.ApAssocResp);
+                slot->Kind          = APPLE_WLAN_WORK_SEND_AP_ASSOC_RESP;
+                slot->MsgId         = msgId;
+                slot->PortId        = portId;
+                slot->TransactionId = wdiTxId;
+                devCtx->WorkQueueTail = (devCtx->WorkQueueTail + 1U) % APPLE_WLAN_WORK_QUEUE_DEPTH;
+                devCtx->WorkQueueCount++;
+                kickWork = TRUE;
+            }
+            break;
+        }
 #endif
-#ifdef WDI_TASK_DELETE_PEER_STATE
-        case WDI_TASK_DELETE_PEER_STATE:
-#endif
-#ifdef WDI_TASK_SET_POWER_D0
-        case WDI_TASK_SET_POWER_D0:
-#endif
+
 #ifdef WDI_TASK_P2P_LISTEN
-        case WDI_TASK_P2P_LISTEN:
+        case WDI_TASK_P2P_LISTEN: {
+            if (devCtx->WorkQueueCount >= APPLE_WLAN_WORK_QUEUE_DEPTH) {
+                wdiStatus = NDIS_STATUS_RESOURCES;
+            } else {
+                PAPPLE_WLAN_WORK_ENTRY slot = &devCtx->WorkQueue[devCtx->WorkQueueTail];
+                RtlZeroMemory(slot, sizeof(*slot));
+                (void)brcm_wdi_parse_p2p_listen_req(tlvBuf, tlvLen, &slot->u.P2pListen);
+                slot->Kind          = APPLE_WLAN_WORK_P2P_LISTEN;
+                slot->MsgId         = msgId;
+                slot->PortId        = portId;
+                slot->TransactionId = wdiTxId;
+                devCtx->WorkQueueTail = (devCtx->WorkQueueTail + 1U) % APPLE_WLAN_WORK_QUEUE_DEPTH;
+                devCtx->WorkQueueCount++;
+                kickWork = TRUE;
+            }
+            break;
+        }
 #endif
+
+#if defined(WDI_TASK_P2P_SEND_REQUEST_ACTION_FRAME) || \
+    defined(WDI_TASK_P2P_SEND_RESPONSE_ACTION_FRAME) || \
+    defined(WDI_TASK_SEND_REQUEST_ACTION_FRAME) || \
+    defined(WDI_TASK_SEND_RESPONSE_ACTION_FRAME)
 #ifdef WDI_TASK_P2P_SEND_REQUEST_ACTION_FRAME
         case WDI_TASK_P2P_SEND_REQUEST_ACTION_FRAME:
 #endif
@@ -6354,23 +7319,177 @@ VOID AppleWlanEvtWificxSendCommand(WDFDEVICE Device, WIFIREQUEST SendRequest)
 #ifdef WDI_TASK_SEND_RESPONSE_ACTION_FRAME
         case WDI_TASK_SEND_RESPONSE_ACTION_FRAME:
 #endif
+        {
+            BOOLEAN isResp = FALSE;
+#ifdef WDI_TASK_P2P_SEND_RESPONSE_ACTION_FRAME
+            if (msgId == WDI_TASK_P2P_SEND_RESPONSE_ACTION_FRAME) {
+                isResp = TRUE;
+            }
+#endif
+#ifdef WDI_TASK_SEND_RESPONSE_ACTION_FRAME
+            if (msgId == WDI_TASK_SEND_RESPONSE_ACTION_FRAME) {
+                isResp = TRUE;
+            }
+#endif
+            if (devCtx->WorkQueueCount >= APPLE_WLAN_WORK_QUEUE_DEPTH) {
+                wdiStatus = NDIS_STATUS_RESOURCES;
+            } else {
+                PAPPLE_WLAN_WORK_ENTRY slot = &devCtx->WorkQueue[devCtx->WorkQueueTail];
+                RtlZeroMemory(slot, sizeof(*slot));
+                (void)brcm_wdi_parse_action_frame_req(tlvBuf, tlvLen,
+                                                      isResp ? true : false,
+                                                      &slot->u.ActionFrame);
+                slot->Kind          = APPLE_WLAN_WORK_SEND_ACTION_FRAME;
+                slot->MsgId         = msgId;
+                slot->PortId        = portId;
+                slot->TransactionId = wdiTxId;
+                devCtx->WorkQueueTail = (devCtx->WorkQueueTail + 1U) % APPLE_WLAN_WORK_QUEUE_DEPTH;
+                devCtx->WorkQueueCount++;
+                kickWork = TRUE;
+            }
+            break;
+        }
+#endif
+
+#if defined(WDI_TASK_PNO) || defined(WDI_TASK_START_PNO) || defined(WDI_SET_NETWORK_LIST_OFFLOAD)
 #ifdef WDI_TASK_PNO
         case WDI_TASK_PNO:
 #endif
 #ifdef WDI_TASK_START_PNO
         case WDI_TASK_START_PNO:
 #endif
+#ifdef WDI_SET_NETWORK_LIST_OFFLOAD
+        case WDI_SET_NETWORK_LIST_OFFLOAD:
+#endif
+        {
+            BOOLEAN isSetProp = FALSE;
+#ifdef WDI_SET_NETWORK_LIST_OFFLOAD
+            if (msgId == WDI_SET_NETWORK_LIST_OFFLOAD) {
+                isSetProp = TRUE;
+            }
+#endif
+            if (devCtx->WorkQueueCount >= APPLE_WLAN_WORK_QUEUE_DEPTH) {
+                wdiStatus = NDIS_STATUS_RESOURCES;
+            } else {
+                PAPPLE_WLAN_WORK_ENTRY slot = &devCtx->WorkQueue[devCtx->WorkQueueTail];
+                RtlZeroMemory(slot, sizeof(*slot));
+                (void)brcm_wdi_parse_pno_req(tlvBuf, tlvLen, &slot->u.Pno);
+                slot->Kind          = APPLE_WLAN_WORK_PNO_START;
+                slot->MsgId         = msgId;
+                slot->PortId        = portId;
+                slot->TransactionId = isSetProp ? 0U : wdiTxId;
+                if (isSetProp) {
+                    slot->HeldRequest    = SendRequest;
+                    deferRequestComplete = TRUE;
+                }
+                devCtx->WorkQueueTail = (devCtx->WorkQueueTail + 1U) % APPLE_WLAN_WORK_QUEUE_DEPTH;
+                devCtx->WorkQueueCount++;
+                kickWork = TRUE;
+            }
+            break;
+        }
+#endif
+
 #ifdef WDI_TASK_STOP_PNO
         case WDI_TASK_STOP_PNO:
+            if (WlanEnqueueSimpleWorkLocked(devCtx, APPLE_WLAN_WORK_PNO_STOP,
+                                            msgId, portId, wdiTxId, FALSE, NULL)) {
+                kickWork = TRUE;
+            } else {
+                immIndMsgId = msgId;
+            }
+            break;
+#endif
+
+#ifdef WDI_SET_ADD_WOL_PATTERN
+        case WDI_SET_ADD_WOL_PATTERN: {
+            if (devCtx->WorkQueueCount >= APPLE_WLAN_WORK_QUEUE_DEPTH) {
+                wdiStatus = NDIS_STATUS_RESOURCES;
+            } else {
+                PAPPLE_WLAN_WORK_ENTRY slot = &devCtx->WorkQueue[devCtx->WorkQueueTail];
+                RtlZeroMemory(slot, sizeof(*slot));
+                if (brcm_wdi_parse_wol_pattern_req(tlvBuf, tlvLen, &slot->u.WolPattern) == BRCM_OK) {
+                    slot->Kind          = APPLE_WLAN_WORK_WOL_ADD;
+                    slot->MsgId         = msgId;
+                    slot->PortId        = portId;
+                    slot->TransactionId = wdiTxId;
+                    slot->HeldRequest   = SendRequest;
+                    devCtx->WorkQueueTail = (devCtx->WorkQueueTail + 1U) % APPLE_WLAN_WORK_QUEUE_DEPTH;
+                    devCtx->WorkQueueCount++;
+                    kickWork             = TRUE;
+                    deferRequestComplete = TRUE;
+                } else {
+                    wdiStatus = NDIS_STATUS_INVALID_DATA;
+                }
+            }
+            break;
+        }
+#endif
+
+#ifdef WDI_SET_REMOVE_WOL_PATTERN
+        case WDI_SET_REMOVE_WOL_PATTERN: {
+            if (devCtx->WorkQueueCount >= APPLE_WLAN_WORK_QUEUE_DEPTH) {
+                wdiStatus = NDIS_STATUS_RESOURCES;
+            } else {
+                uint32_t patId = 0U;
+                if (brcm_wdi_parse_wol_remove_req(tlvBuf, tlvLen, &patId) == BRCM_OK) {
+                    PAPPLE_WLAN_WORK_ENTRY slot = &devCtx->WorkQueue[devCtx->WorkQueueTail];
+                    RtlZeroMemory(slot, sizeof(*slot));
+                    slot->Kind          = APPLE_WLAN_WORK_WOL_REMOVE;
+                    slot->MsgId         = msgId;
+                    slot->PortId        = portId;
+                    slot->TransactionId = wdiTxId;
+                    slot->PatternId     = patId;
+                    slot->HeldRequest   = SendRequest;
+                    devCtx->WorkQueueTail = (devCtx->WorkQueueTail + 1U) % APPLE_WLAN_WORK_QUEUE_DEPTH;
+                    devCtx->WorkQueueCount++;
+                    kickWork             = TRUE;
+                    deferRequestComplete = TRUE;
+                }
+            }
+            break;
+        }
+#endif
+
+#ifdef WDI_SET_SAE_AUTH_PARAMS
+        case WDI_SET_SAE_AUTH_PARAMS: {
+            if (devCtx->WorkQueueCount >= APPLE_WLAN_WORK_QUEUE_DEPTH) {
+                wdiStatus = NDIS_STATUS_RESOURCES;
+            } else {
+                PAPPLE_WLAN_WORK_ENTRY slot = &devCtx->WorkQueue[devCtx->WorkQueueTail];
+                RtlZeroMemory(slot, sizeof(*slot));
+                if (brcm_wdi_parse_sae_auth_params(tlvBuf, tlvLen, &slot->u.Sae) == BRCM_OK) {
+                    slot->Kind          = APPLE_WLAN_WORK_SAE_AUTH_PARAMS;
+                    slot->MsgId         = msgId;
+                    slot->PortId        = portId;
+                    slot->TransactionId = wdiTxId;
+                    slot->HeldRequest   = SendRequest;
+                    devCtx->WorkQueueTail = (devCtx->WorkQueueTail + 1U) % APPLE_WLAN_WORK_QUEUE_DEPTH;
+                    devCtx->WorkQueueCount++;
+                    kickWork             = TRUE;
+                    deferRequestComplete = TRUE;
+                } else {
+                    wdiStatus = NDIS_STATUS_INVALID_DATA;
+                }
+            }
+            break;
+        }
+#endif
+
+#ifdef WDI_TASK_CREATE_PORT
+        case WDI_TASK_CREATE_PORT:
+#endif
+#ifdef WDI_TASK_CHANGE_OPERATION_MODE
+        case WDI_TASK_CHANGE_OPERATION_MODE:
+#endif
+#ifdef WDI_TASK_DELETE_PEER_STATE
+        case WDI_TASK_DELETE_PEER_STATE:
 #endif
 #ifdef WDI_TASK_UPDATE_CONNECTION_STATE
         case WDI_TASK_UPDATE_CONNECTION_STATE:
 #endif
 #ifdef WDI_TASK_SET_ADAPTER_CAPABILITIES
         case WDI_TASK_SET_ADAPTER_CAPABILITIES:
-#endif
-#ifdef WDI_TASK_SEND_AP_ASSOCIATION_RESPONSE
-        case WDI_TASK_SEND_AP_ASSOCIATION_RESPONSE:
 #endif
 #ifdef WDI_TASK_SEND_COMPLETE_INDICATION
         case WDI_TASK_SEND_COMPLETE_INDICATION:
@@ -6439,7 +7558,17 @@ VOID AppleWlanEvtWificxSendCommand(WDFDEVICE Device, WIFIREQUEST SendRequest)
             break;
         }
 
-        case WDI_TASK_CONNECT: {
+        case WDI_TASK_CONNECT:
+#ifdef WDI_TASK_ROAM
+        case WDI_TASK_ROAM:
+#endif
+        {
+            BOOLEAN isRoamTask = FALSE;
+#ifdef WDI_TASK_ROAM
+            if (msgId == WDI_TASK_ROAM) {
+                isRoamTask = TRUE;
+            }
+#endif
             if (devCtx->WorkQueueCount >= APPLE_WLAN_WORK_QUEUE_DEPTH) {
                 wdiStatus = NDIS_STATUS_RESOURCES;
             } else {
@@ -6447,6 +7576,14 @@ VOID AppleWlanEvtWificxSendCommand(WDFDEVICE Device, WIFIREQUEST SendRequest)
                 RtlZeroMemory(slot, sizeof(*slot));
                 brcm_connect_params_t *conn = &slot->u.Connect;
                 brcm_status_t pst = brcm_wdi_parse_connect_req(tlvBuf, tlvLen, conn);
+                if (pst != BRCM_OK && isRoamTask && devCtx->TargetSsidLen > 0U &&
+                    devCtx->TargetSsidLen <= BRCM_MSGBUF_MAX_SSID_LEN) {
+                    /* WDI_TASK_ROAM may omit SSID TLV when roaming within current ESS */
+                    RtlCopyMemory(conn->ssid, devCtx->TargetSsid, devCtx->TargetSsidLen);
+                    conn->ssid_len = devCtx->TargetSsidLen;
+                    conn->is_roam  = true;
+                    pst            = BRCM_OK;
+                }
                 if (pst != BRCM_OK) {
                     wdiStatus = NDIS_STATUS_INVALID_DATA;
                 } else {
@@ -6465,10 +7602,12 @@ VOID AppleWlanEvtWificxSendCommand(WDFDEVICE Device, WIFIREQUEST SendRequest)
                         conn->has_bssid = false;
                     }
                     RtlZeroMemory(devCtx->ConnectedBssid, sizeof(devCtx->ConnectedBssid));
-                    devCtx->ConnectedChannel = (UINT8)(conn->chanspec & 0xFFU);
-                    devCtx->ConnectedRssi    = 0;
+                    devCtx->ConnectedChannel  = (UINT8)(conn->chanspec & 0xFFU);
+                    devCtx->ConnectedBand     = conn->band;
+                    devCtx->ConnectedChanspec = conn->chanspec;
+                    devCtx->ConnectedRssi     = 0;
 
-                    /* Enrich BSSID / chanspec from our scanned BSS cache (strongest RSSI) when WDI omits them */
+                    /* Enrich BSSID / chanspec / band from scanned BSS cache when WDI omits them */
                     const brcm_bss_entry_t *cachedBss = WlanFindCachedBssLocked(
                         devCtx,
                         conn->has_bssid ? conn->bssid : NULL,
@@ -6481,9 +7620,14 @@ VOID AppleWlanEvtWificxSendCommand(WDFDEVICE Device, WIFIREQUEST SendRequest)
                         }
                         if (conn->chanspec == 0U && cachedBss->chanspec != 0U) {
                             conn->chanspec = cachedBss->chanspec;
+                            devCtx->ConnectedChanspec = cachedBss->chanspec;
                         }
                         if (cachedBss->channel != 0U) {
                             devCtx->ConnectedChannel = cachedBss->channel;
+                        }
+                        if (cachedBss->band != 0U) {
+                            conn->band            = cachedBss->band;
+                            devCtx->ConnectedBand = cachedBss->band;
                         }
                         devCtx->ConnectedRssi = cachedBss->rssi;
                     }
@@ -6505,16 +7649,30 @@ VOID AppleWlanEvtWificxSendCommand(WDFDEVICE Device, WIFIREQUEST SendRequest)
                     if (conn->ssid_len > 0U && conn->ssid_len <= BRCM_MSGBUF_MAX_SSID_LEN) {
                         RtlCopyMemory(devCtx->TargetSsid, conn->ssid, conn->ssid_len);
                     }
-                    if (conn->wpa_auth == BRCM_WPA_AUTH_WPA_PSK) {
+                    /* Preserve exact WDI auth & cipher algorithms (WPA3-SAE, WPA3-Ent,
+                     * WPA3-Ent-192, OWE, GCMP, GCMP-256, CCMP-256) without lossy collapse. */
+                    if (conn->wdi_auth_algo != 0U) {
+                        devCtx->TargetAuthAlgo = conn->wdi_auth_algo;
+                    } else if (conn->wpa_auth == BRCM_WPA_AUTH_SAE) {
+                        devCtx->TargetAuthAlgo = BRCM_WDI_AUTH_WPA3_SAE;
+                    } else if (conn->wpa_auth == BRCM_WPA_AUTH_OWE) {
+                        devCtx->TargetAuthAlgo = BRCM_WDI_AUTH_OWE;
+                    } else if (conn->wpa_auth == BRCM_WPA_AUTH_WPA3_ENT_192) {
+                        devCtx->TargetAuthAlgo = BRCM_WDI_AUTH_WPA3_ENT_192;
+                    } else if ((conn->wpa_auth & BRCM_WPA_AUTH_WPA2_1X_SHA256) != 0U) {
+                        devCtx->TargetAuthAlgo = BRCM_WDI_AUTH_WPA3_ENT;
+                    } else if (conn->wpa_auth == BRCM_WPA_AUTH_WPA_PSK) {
                         devCtx->TargetAuthAlgo = BRCM_WDI_AUTH_WPA_PSK;
                     } else if (conn->wpa_auth == BRCM_WPA_AUTH_WPA2_UNSPECIFIED) {
                         devCtx->TargetAuthAlgo = BRCM_WDI_AUTH_RSNA;
-                    } else if (conn->auth_type == 1U || conn->wpa_auth != BRCM_WPA_AUTH_DISABLED) {
+                    } else if (conn->auth_type != 0U || conn->wpa_auth != BRCM_WPA_AUTH_DISABLED) {
                         devCtx->TargetAuthAlgo = BRCM_WDI_AUTH_RSNA_PSK;
                     } else {
                         devCtx->TargetAuthAlgo = BRCM_WDI_AUTH_OPEN;
                     }
-                    if (conn->wsec == BRCM_WSEC_TKIP) {
+                    if (conn->wdi_cipher_algo != BRCM_WDI_CIPHER_NONE) {
+                        devCtx->TargetCipherAlgo = conn->wdi_cipher_algo;
+                    } else if (conn->wsec == BRCM_WSEC_TKIP) {
                         devCtx->TargetCipherAlgo = BRCM_WDI_CIPHER_TKIP;
                     } else if (conn->wsec != BRCM_WSEC_NONE) {
                         devCtx->TargetCipherAlgo = BRCM_WDI_CIPHER_CCMP;
@@ -6522,7 +7680,7 @@ VOID AppleWlanEvtWificxSendCommand(WDFDEVICE Device, WIFIREQUEST SendRequest)
                         devCtx->TargetCipherAlgo = BRCM_WDI_CIPHER_NONE;
                     }
 
-                    slot->Kind          = APPLE_WLAN_WORK_CONNECT;
+                    slot->Kind          = isRoamTask ? APPLE_WLAN_WORK_ROAM : APPLE_WLAN_WORK_CONNECT;
                     slot->MsgId         = msgId;
                     slot->PortId        = portId;
                     slot->TransactionId = wdiTxId;
@@ -6532,6 +7690,7 @@ VOID AppleWlanEvtWificxSendCommand(WDFDEVICE Device, WIFIREQUEST SendRequest)
 
                     devCtx->ActiveConnectTxId        = wdiTxId;
                     devCtx->ActiveConnectPortId      = portId;
+                    devCtx->ActiveConnectMsgId       = msgId;
                     devCtx->ConnectIoctlTransId      = 0U;
                     devCtx->ConnectTaskDeadlineTicks = KeQueryInterruptTime() +
                                                        ((ULONGLONG)APPLE_WLAN_WDI_CONN_DEADLINE_MS * 10000ULL);

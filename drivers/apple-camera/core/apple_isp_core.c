@@ -268,12 +268,12 @@ static const apple_isp_soc_profile_t g_apple_isp_profiles[] = {
         .marketing_name   = "Apple M4",
         .acpi_hid         = "APC08132",
         .sensor_desc      = "12MP Center Stage Camera",
-        .isp_base         = 0x480000000ULL,
+        .isp_base         = 0x48C000000ULL,   /* Mac16,13 T8132 live isp@8C000000 reg[0] */
         .isp_size         = 0x03FF0000u,
         .asc_mbox_offset  = 0x00008000u,
         .aux_pmgr_base    = 0x380700000ULL,
-        .aux_pmgr_size    = 0x0000402Cu,
-        .dart_base        = 0x4828C0000ULL,
+        .aux_pmgr_size    = 0x00018000u,
+        .dart_base        = 0x48E8C0000ULL,   /* Mac16,13 T8132 live dart-isp@8E8C0000 reg[0] */
         .dart_size        = 0x0000C000u,
         .dart_type        = APPLE_ISP_DART_T8110,
         .dart_sid_count   = 256u,
@@ -284,8 +284,8 @@ static const apple_isp_soc_profile_t g_apple_isp_profiles[] = {
         .dram_base        = 0x10000000000ULL, /* 1 TB */
         .iova_base        = 0x00018000000ULL,
         .iova_size        = 0x00060000000ULL,
-        .max_width        = APPLE_ISP_FHD1080_WIDTH,
-        .max_height       = APPLE_ISP_FHD1080_HEIGHT,
+        .max_width        = APPLE_ISP_MP12_WIDTH,
+        .max_height       = APPLE_ISP_MP12_HEIGHT,
         .max_fps          = 30u,
         .sensor_mp        = 12u,
         .has_center_stage = true
@@ -314,8 +314,8 @@ static const apple_isp_soc_profile_t g_apple_isp_profiles[] = {
         .dram_base        = 0x10000000000ULL, /* 1 TB */
         .iova_base        = 0x00018000000ULL,
         .iova_size        = 0x00060000000ULL,
-        .max_width        = APPLE_ISP_FHD1080_WIDTH,
-        .max_height       = APPLE_ISP_FHD1080_HEIGHT,
+        .max_width        = APPLE_ISP_MP12_WIDTH,
+        .max_height       = APPLE_ISP_MP12_HEIGHT,
         .max_fps          = 30u,
         .sensor_mp        = 12u,
         .has_center_stage = true
@@ -344,8 +344,8 @@ static const apple_isp_soc_profile_t g_apple_isp_profiles[] = {
         .dram_base        = 0x10000000000ULL, /* 1 TB */
         .iova_base        = 0x00018000000ULL,
         .iova_size        = 0x00060000000ULL,
-        .max_width        = APPLE_ISP_FHD1080_WIDTH,
-        .max_height       = APPLE_ISP_FHD1080_HEIGHT,
+        .max_width        = APPLE_ISP_MP12_WIDTH,
+        .max_height       = APPLE_ISP_MP12_HEIGHT,
         .max_fps          = 30u,
         .sensor_mp        = 12u,
         .has_center_stage = true
@@ -401,7 +401,8 @@ const apple_isp_soc_profile_t *apple_isp_find_profile_by_base(uint64_t isp_base,
     if (isp_base == 0x580000000ULL || dart_base == 0x5828C0000ULL) {
         return apple_isp_find_profile_by_chip_id(APPLE_ISP_SOC_T6041);
     }
-    if (isp_base == 0x480000000ULL || dart_base == 0x4828C0000ULL) {
+    if (isp_base == 0x48C000000ULL || dart_base == 0x48E8C0000ULL ||
+        isp_base == 0x480000000ULL || dart_base == 0x4828C0000ULL) {
         return apple_isp_find_profile_by_chip_id(APPLE_ISP_SOC_T8132);
     }
     if (isp_base == 0x38A000000ULL || dart_base == 0x38C4A8000ULL) {
@@ -428,6 +429,10 @@ bool apple_isp_profile_supports_mode(const apple_isp_soc_profile_t *prof,
     if (width == APPLE_ISP_HD720_WIDTH && height == APPLE_ISP_HD720_HEIGHT) {
         res_ok = true;
     } else if (width == APPLE_ISP_FHD1080_WIDTH && height == APPLE_ISP_FHD1080_HEIGHT) {
+        res_ok = true;
+    } else if (width == APPLE_ISP_QHD1440_WIDTH && height == APPLE_ISP_QHD1440_HEIGHT) {
+        res_ok = true;
+    } else if (width == APPLE_ISP_MP12_WIDTH && height == APPLE_ISP_MP12_HEIGHT) {
         res_ok = true;
     }
     if (!res_ok) {
@@ -571,7 +576,7 @@ apple_isp_status_t apple_isp_find_dart_bar(const apple_isp_soc_profile_t *prof,
     }
 
     /* Pass 2: Explicit match against any known Apple Silicon dart-isp PA & size
-     * (e.g. M2 0x22C4A8000/0x4000 at BAR4, M2 Pro/Max 0x38C4A8000, M4 0x4828C0000, M4 Max 0x5828C0000) */
+     * (e.g. M2 0x22C4A8000/0x4000 at BAR4, M2 Pro/Max 0x38C4A8000, M4 0x48E8C0000, M4 Max 0x5828C0000) */
     for (uint32_t i = 1u; i < bar_count; ++i) {
         if (!isp_is_valid_dart_bar_size(bars[i].length)) {
             continue;
@@ -2113,11 +2118,13 @@ size_t apple_isp_enum_video_modes(const apple_isp_soc_profile_t *prof,
         apple_isp_pixel_format_t format;
     } mode_spec_t;
 
-    /* 3 standard Windows camera modes (Windows Camera, Zoom, Meet, Discord) */
+    /* Standard Windows camera modes + M4 1440p Center Stage & 12MP 4032x3024 */
     static const mode_spec_t k_standard_modes[APPLE_ISP_MAX_VIDEO_MODES] = {
         { APPLE_ISP_FHD1080_WIDTH, APPLE_ISP_FHD1080_HEIGHT, APPLE_ISP_DEFAULT_FPS, APPLE_ISP_FMT_NV12 },
         { APPLE_ISP_HD720_WIDTH,   APPLE_ISP_HD720_HEIGHT,   APPLE_ISP_DEFAULT_FPS, APPLE_ISP_FMT_NV12 },
-        { APPLE_ISP_HD720_WIDTH,   APPLE_ISP_HD720_HEIGHT,   APPLE_ISP_DEFAULT_FPS, APPLE_ISP_FMT_YUY2 }
+        { APPLE_ISP_HD720_WIDTH,   APPLE_ISP_HD720_HEIGHT,   APPLE_ISP_DEFAULT_FPS, APPLE_ISP_FMT_YUY2 },
+        { APPLE_ISP_QHD1440_WIDTH, APPLE_ISP_QHD1440_HEIGHT, APPLE_ISP_DEFAULT_FPS, APPLE_ISP_FMT_NV12 },
+        { APPLE_ISP_MP12_WIDTH,    APPLE_ISP_MP12_HEIGHT,    APPLE_ISP_DEFAULT_FPS, APPLE_ISP_FMT_NV12 }
     };
 
     size_t count = 0u;

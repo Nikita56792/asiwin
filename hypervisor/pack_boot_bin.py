@@ -6,10 +6,13 @@ Layout (16 KiB aligned, modeled on windows-on-m1/standalone_image.py):
   [m1n1_size .. manifest_offset)       Zero padding to 16 KiB (0x4000) boundary
   [manifest_offset .. +160)            ASIBOOT0 manifest header (CRC32 + SHA256 + explicit_win_flags)
   [+160 .. +232)                       Optional 72-byte MTPFW000 extension header (iff FLAG_MTP_FW)
-  [+160/+232 .. manifest_offset+0x4000)Zero padding to 16 KiB boundary
+  [+160/+232 .. +232/+304)             Optional 72-byte BGRTBMP0 extension header (iff FLAG_BGRT_BMP)
+  [header_end .. manifest_offset+0x4000) Zero padding to 16 KiB boundary
   [manifest_offset + 0x4000 .. +comp)  XZ-compressed UEFI .fd payload
   [+comp .. mtp_start)                 Optional zero padding to 16 KiB boundary (iff FLAG_MTP_FW)
-  [mtp_start .. EOF)                   Optional XZ-compressed MTP trackpad firmware (iff FLAG_MTP_FW)
+  [mtp_start .. mtp_end)               Optional XZ-compressed MTP trackpad firmware (iff FLAG_MTP_FW)
+  [prev_end .. bgrt_start)             Optional zero padding to 16 KiB boundary (iff FLAG_BGRT_BMP)
+  [bgrt_start .. EOF)                  Optional XZ-compressed 24-bit BGRT BMP logo (iff FLAG_BGRT_BMP)
 
 Strictly file-to-file: refuses block/character devices and any /dev/ path.
 """
@@ -33,6 +36,11 @@ IMAGE_ALIGNMENT = 0x4000  # 16 KiB Apple Silicon page alignment
 MANIFEST_SIZE = 160
 MTP_EXT_MAGIC = b"MTPFW000"
 MTP_EXT_SIZE = 72
+BGRT_EXT_MAGIC = b"BGRTBMP0"
+BGRT_EXT_SIZE = 72
+BGRT_BMP_HEADER_SIZE = 54
+BGRT_BMP_MAX_SIZE = 4 * 1024 * 1024  # Matches AsiWinAcpiDxe TryInstallOptionalBgrt 4 MiB cap
+BGRT_BMP_MAX_DIM = 0xFFFF
 
 # Little-endian 160-byte naturally aligned manifest header:
 #   magic(8), format_version(H), header_size(H), flags(I), chip_id(I),
@@ -53,16 +61,31 @@ _MTP_EXT_CRC32_OFFSET = struct.calcsize("<8sQQQI")
 assert _MTP_EXT.size == MTP_EXT_SIZE
 assert _MTP_EXT_CRC32_OFFSET == 36
 
-# Manifest feature flags
+# Optional 72-byte naturally aligned BGRT boot-logo extension placed immediately after
+# manifest (+160) or MTPFW000 (+232) iff FLAG_BGRT_BMP is set:
+#   magic(8), bgrt_offset(Q), bgrt_size(Q), bgrt_compressed_size(Q),
+#   bgrt_crc32(I), ext_crc32(I), bgrt_sha256(32s)
+_BGRT_EXT = struct.Struct("<8sQQQII32s")
+_BGRT_EXT_CRC32_OFFSET = struct.calcsize("<8sQQQI")
+assert _BGRT_EXT.size == BGRT_EXT_SIZE
+assert _BGRT_EXT_CRC32_OFFSET == 36
+
+_BMP_FILE_HDR = struct.Struct("<2sIHHI")
+_BMP_DIB_HDR = struct.Struct("<IiiHHIIIIII")
+assert _BMP_FILE_HDR.size + _BMP_DIB_HDR.size == BGRT_BMP_HEADER_SIZE
+
+# Manifest feature flags (bits [15:0] only; [31:16] are reserved for legacy explicit win_flags)
 FLAG_DISPLAY_PHYSICAL = 1 << 0
 FLAG_DISPLAY_VIRTUAL = 1 << 1
 FLAG_DEBUG_UART = 1 << 2
 FLAG_VMID1_ISOLATION = 1 << 8
 FLAG_PCIE_HANDOFF = 1 << 9
 FLAG_XHCI_HANDOFF = 1 << 10
+FLAG_BGRT_XZ = 1 << 11
 FLAG_XZ_PAYLOAD = 1 << 12
 FLAG_MTP_FW = 1 << 13
 FLAG_MTP_XZ = 1 << 14
+FLAG_BGRT_BMP = 1 << 15
 
 DEFAULT_FLAGS = (
     FLAG_DISPLAY_PHYSICAL
@@ -84,6 +107,15 @@ SOC_TABLE: dict[str, tuple[int, str, int]] = {
 
 class BootImageError(ValueError):
     """Raised when an ASIBOOT0 image fails format, bounds, CRC32, or SHA256 checks."""
+
+
+@dataclass(frozen=True)
+class BgrtBmpInfo:
+    width: int
+    height: int
+    file_size: int
+    row_bytes: int
+    pixel_bytes: int
 
 
 @dataclass(frozen=True)
@@ -111,6 +143,98 @@ class AsiBootManifest:
     mtp_fw_crc32: int = 0
     mtp_fw_ext_crc32: int = 0
     mtp_fw_sha256: bytes = b""
+    bgrt_offset: int = 0
+    bgrt_size: int = 0
+    bgrt_compressed_size: int = 0
+    bgrt_crc32: int = 0
+    bgrt_ext_crc32: int = 0
+    bgrt_sha256: bytes = b""
+    bgrt_width: int = 0
+    bgrt_height: int = 0
+
+
+def validate_bgrt_bmp(bmp_data: bytes) -> BgrtBmpInfo:
+    """Validate an ACPI 6.5 BGRT 24-bit uncompressed bottom-up BMP payload.
+
+    Enforces the exact bounds and BITMAPINFOHEADER contract checked by
+    AsiWinAcpiDxe::TryInstallOptionalBgrt() before exposing a BGRT table.
+    """
+    if not bmp_data:
+        raise BootImageError("BGRT BMP image is empty")
+    size = len(bmp_data)
+    if size < BGRT_BMP_HEADER_SIZE:
+        raise BootImageError(
+            f"BGRT BMP too small: {size} bytes (minimum {BGRT_BMP_HEADER_SIZE})"
+        )
+    if size > BGRT_BMP_MAX_SIZE:
+        raise BootImageError(
+            f"BGRT BMP exceeds 4 MiB ACPI reclaim limit: {size:,} bytes"
+        )
+
+    sig, bf_size, _res1, _res2, bf_off_bits = _BMP_FILE_HDR.unpack_from(bmp_data, 0)
+    if sig != b"BM":
+        raise BootImageError(f"invalid BGRT BMP signature {sig!r} (expected b'BM')")
+    if bf_size != size:
+        raise BootImageError(
+            f"BGRT BMP declared file size {bf_size} does not match actual size {size}"
+        )
+    if bf_off_bits != BGRT_BMP_HEADER_SIZE:
+        raise BootImageError(
+            f"BGRT BMP pixel offset {bf_off_bits} unsupported (expected {BGRT_BMP_HEADER_SIZE})"
+        )
+
+    (
+        bi_size,
+        bi_width,
+        bi_height,
+        bi_planes,
+        bi_bit_count,
+        bi_compression,
+        _bi_size_image,
+        _bi_x_ppm,
+        _bi_y_ppm,
+        _bi_clr_used,
+        _bi_clr_important,
+    ) = _BMP_DIB_HDR.unpack_from(bmp_data, _BMP_FILE_HDR.size)
+
+    if bi_size != 40:
+        raise BootImageError(
+            f"BGRT BMP DIB header size {bi_size} unsupported (expected 40-byte BITMAPINFOHEADER)"
+        )
+    if bi_planes != 1:
+        raise BootImageError(f"BGRT BMP planes={bi_planes} invalid (expected 1)")
+    if bi_bit_count != 24:
+        raise BootImageError(
+            f"BGRT BMP bit depth {bi_bit_count} unsupported (expected 24-bit RGB)"
+        )
+    if bi_compression != 0:
+        raise BootImageError(
+            f"BGRT BMP compression={bi_compression} unsupported (expected 0 / BI_RGB)"
+        )
+    if bi_width <= 0 or bi_height <= 0:
+        raise BootImageError(
+            f"BGRT BMP dimensions {bi_width}x{bi_height} invalid (must be positive bottom-up)"
+        )
+    if bi_width > BGRT_BMP_MAX_DIM or bi_height > BGRT_BMP_MAX_DIM:
+        raise BootImageError(
+            f"BGRT BMP dimensions {bi_width}x{bi_height} exceed {BGRT_BMP_MAX_DIM} limit"
+        )
+
+    row_bytes = ((bi_width * 3) + 3) & ~3
+    pixel_bytes = row_bytes * bi_height
+    if BGRT_BMP_HEADER_SIZE + pixel_bytes > size:
+        raise BootImageError(
+            f"BGRT BMP truncated pixel payload: need {BGRT_BMP_HEADER_SIZE + pixel_bytes} bytes, "
+            f"got {size}"
+        )
+
+    return BgrtBmpInfo(
+        width=bi_width,
+        height=bi_height,
+        file_size=size,
+        row_bytes=row_bytes,
+        pixel_bytes=pixel_bytes,
+    )
 
 
 def _align_up(value: int, alignment: int = IMAGE_ALIGNMENT) -> int:
@@ -191,6 +315,26 @@ def _pack_mtp_ext_bytes(
     )
 
 
+def _pack_bgrt_ext_bytes(
+    *,
+    bgrt_offset: int,
+    bgrt_size: int,
+    bgrt_compressed_size: int,
+    bgrt_crc32: int,
+    ext_crc32: int,
+    bgrt_sha256: bytes,
+) -> bytes:
+    return _BGRT_EXT.pack(
+        BGRT_EXT_MAGIC,
+        bgrt_offset,
+        bgrt_size,
+        bgrt_compressed_size,
+        bgrt_crc32,
+        ext_crc32,
+        bgrt_sha256,
+    )
+
+
 def pack_boot_image(
     m1n1: bytes,
     uefi_fd: bytes,
@@ -199,8 +343,9 @@ def pack_boot_image(
     *,
     win_flags: int = 0,
     mtp_fw: bytes | None = None,
+    bgrt_bmp: bytes | None = None,
 ) -> tuple[bytes, AsiBootManifest]:
-    """Bundle m1n1.bin + UEFI .fd + optional MTP FW + SoC metadata into an ASIBOOT0 image."""
+    """Bundle m1n1.bin + UEFI .fd + optional MTP FW / BGRT BMP + SoC metadata into ASIBOOT0."""
     if not m1n1:
         raise BootImageError("m1n1 image is empty")
     if not uefi_fd:
@@ -210,14 +355,22 @@ def pack_boot_image(
     if not (0 <= win_flags <= 0xFFFFFFFFFFFFFFFF):
         raise BootImageError(f"win_flags out of 64-bit unsigned range: {win_flags:#x}")
 
+    effective_flags = flags
     if mtp_fw is not None:
         if not mtp_fw:
             raise BootImageError("MTP firmware image is empty")
-        effective_flags = flags | FLAG_MTP_FW | FLAG_MTP_XZ
+        effective_flags |= FLAG_MTP_FW | FLAG_MTP_XZ
     else:
         if flags & (FLAG_MTP_FW | FLAG_MTP_XZ):
             raise BootImageError("FLAG_MTP_FW/FLAG_MTP_XZ requires an MTP firmware payload")
-        effective_flags = flags
+
+    bgrt_info: BgrtBmpInfo | None = None
+    if bgrt_bmp is not None:
+        bgrt_info = validate_bgrt_bmp(bgrt_bmp)
+        effective_flags |= FLAG_BGRT_BMP | FLAG_BGRT_XZ
+    else:
+        if flags & (FLAG_BGRT_BMP | FLAG_BGRT_XZ):
+            raise BootImageError("FLAG_BGRT_BMP/FLAG_BGRT_XZ requires a BGRT BMP payload")
 
     soc_key = soc.lower().strip()
     if soc_key not in SOC_TABLE:
@@ -306,7 +459,55 @@ def pack_boot_image(
         assert len(mtp_ext_bytes) == MTP_EXT_SIZE
         mtp_pad_bytes = b"\0" * (mtp_fw_offset - (payload_offset + len(compressed)))
 
-    header_block = header + mtp_ext_bytes
+    bgrt_ext_bytes = b""
+    bgrt_pad_bytes = b""
+    bgrt_compressed = b""
+    bgrt_offset = 0
+    bgrt_size = 0
+    bgrt_compressed_size = 0
+    bgrt_crc32 = 0
+    bgrt_ext_crc32 = 0
+    bgrt_sha256 = b""
+    bgrt_width = 0
+    bgrt_height = 0
+
+    if bgrt_bmp is not None:
+        assert bgrt_info is not None
+        bgrt_compressed = lzma.compress(bgrt_bmp, format=lzma.FORMAT_XZ, preset=6)
+        prev_rel_end = (
+            (mtp_fw_offset + len(mtp_compressed))
+            if mtp_fw is not None
+            else (payload_offset + len(compressed))
+        )
+        bgrt_offset = _align_up(prev_rel_end)
+        bgrt_size = len(bgrt_bmp)
+        bgrt_compressed_size = len(bgrt_compressed)
+        bgrt_crc32 = binascii.crc32(bgrt_bmp) & 0xFFFFFFFF
+        bgrt_sha256 = hashlib.sha256(bgrt_bmp).digest()
+        bgrt_width = bgrt_info.width
+        bgrt_height = bgrt_info.height
+
+        bgrt_zero_crc = _pack_bgrt_ext_bytes(
+            bgrt_offset=bgrt_offset,
+            bgrt_size=bgrt_size,
+            bgrt_compressed_size=bgrt_compressed_size,
+            bgrt_crc32=bgrt_crc32,
+            ext_crc32=0,
+            bgrt_sha256=bgrt_sha256,
+        )
+        bgrt_ext_crc32 = binascii.crc32(bgrt_zero_crc) & 0xFFFFFFFF
+        bgrt_ext_bytes = _pack_bgrt_ext_bytes(
+            bgrt_offset=bgrt_offset,
+            bgrt_size=bgrt_size,
+            bgrt_compressed_size=bgrt_compressed_size,
+            bgrt_crc32=bgrt_crc32,
+            ext_crc32=bgrt_ext_crc32,
+            bgrt_sha256=bgrt_sha256,
+        )
+        assert len(bgrt_ext_bytes) == BGRT_EXT_SIZE
+        bgrt_pad_bytes = b"\0" * (bgrt_offset - prev_rel_end)
+
+    header_block = header + mtp_ext_bytes + bgrt_ext_bytes
     image = b"".join(
         (
             m1n1,
@@ -316,6 +517,8 @@ def pack_boot_image(
             compressed,
             mtp_pad_bytes,
             mtp_compressed,
+            bgrt_pad_bytes,
+            bgrt_compressed,
         )
     )
 
@@ -343,6 +546,14 @@ def pack_boot_image(
         mtp_fw_crc32=mtp_fw_crc32,
         mtp_fw_ext_crc32=mtp_fw_ext_crc32,
         mtp_fw_sha256=mtp_fw_sha256,
+        bgrt_offset=bgrt_offset,
+        bgrt_size=bgrt_size,
+        bgrt_compressed_size=bgrt_compressed_size,
+        bgrt_crc32=bgrt_crc32,
+        bgrt_ext_crc32=bgrt_ext_crc32,
+        bgrt_sha256=bgrt_sha256,
+        bgrt_width=bgrt_width,
+        bgrt_height=bgrt_height,
     )
     return image, manifest
 
@@ -355,8 +566,10 @@ def _find_manifest_offsets(image: bytes) -> list[int]:
     ]
 
 
-def verify_and_unpack_all(image: bytes) -> tuple[AsiBootManifest, bytes, bytes, bytes | None]:
-    """Fully verify an ASIBOOT0 image (structure, CRC32s, SHA256s, optional MTP FW) and unpack it."""
+def verify_and_unpack_full(
+    image: bytes,
+) -> tuple[AsiBootManifest, bytes, bytes, bytes | None, bytes | None]:
+    """Fully verify an ASIBOOT0 image (structure, CRC32s, SHA256s, MTP FW, BGRT BMP) and unpack."""
     offsets = _find_manifest_offsets(image)
     if not offsets:
         raise BootImageError("ASIBOOT0 manifest header not found at any 16 KiB boundary")
@@ -449,6 +662,10 @@ def verify_and_unpack_all(image: bytes) -> tuple[AsiBootManifest, bytes, bytes, 
     if (flags & FLAG_MTP_XZ) and not has_mtp_fw:
         raise BootImageError("FLAG_MTP_XZ set without FLAG_MTP_FW")
 
+    has_bgrt_bmp = bool(flags & FLAG_BGRT_BMP)
+    if (flags & FLAG_BGRT_XZ) and not has_bgrt_bmp:
+        raise BootImageError("FLAG_BGRT_XZ set without FLAG_BGRT_BMP")
+
     mtp_fw_offset = 0
     mtp_fw_size = 0
     mtp_fw_compressed_size = 0
@@ -456,6 +673,16 @@ def verify_and_unpack_all(image: bytes) -> tuple[AsiBootManifest, bytes, bytes, 
     mtp_fw_ext_crc32 = 0
     mtp_fw_sha256 = b""
     mtp_fw_data: bytes | None = None
+
+    bgrt_offset = 0
+    bgrt_size = 0
+    bgrt_compressed_size = 0
+    bgrt_crc32 = 0
+    bgrt_ext_crc32 = 0
+    bgrt_sha256 = b""
+    bgrt_width = 0
+    bgrt_height = 0
+    bgrt_bmp_data: bytes | None = None
 
     header_end = manifest_offset + header_size
     payload_start = manifest_offset + payload_offset
@@ -487,8 +714,34 @@ def verify_and_unpack_all(image: bytes) -> tuple[AsiBootManifest, bytes, bytes, 
             )
         header_end += MTP_EXT_SIZE
 
+    if has_bgrt_bmp:
+        if payload_offset < (header_end - manifest_offset) + BGRT_EXT_SIZE:
+            raise BootImageError("payload_offset too small for BGRTBMP0 extension header")
+        if len(image) < header_end + BGRT_EXT_SIZE:
+            raise BootImageError("BGRTBMP0 extension header is truncated")
+        (
+            bgrt_magic,
+            bgrt_offset,
+            bgrt_size,
+            bgrt_compressed_size,
+            bgrt_crc32,
+            bgrt_ext_crc32,
+            bgrt_sha256,
+        ) = _BGRT_EXT.unpack_from(image, header_end)
+        if bgrt_magic != BGRT_EXT_MAGIC:
+            raise BootImageError(f"invalid BGRTBMP extension magic {bgrt_magic!r}")
+        raw_bext = bytearray(image[header_end : header_end + BGRT_EXT_SIZE])
+        raw_bext[_BGRT_EXT_CRC32_OFFSET : _BGRT_EXT_CRC32_OFFSET + 4] = b"\0\0\0\0"
+        actual_bext_crc = binascii.crc32(raw_bext) & 0xFFFFFFFF
+        if actual_bext_crc != bgrt_ext_crc32:
+            raise BootImageError(
+                f"BGRTBMP extension CRC32 mismatch: got {actual_bext_crc:#010x}, "
+                f"expected {bgrt_ext_crc32:#010x}"
+            )
+        header_end += BGRT_EXT_SIZE
+
     if payload_start > len(image) or payload_end > len(image) or (
-        not has_mtp_fw and payload_end != len(image)
+        not has_mtp_fw and not has_bgrt_bmp and payload_end != len(image)
     ):
         raise BootImageError(
             f"payload bounds [{payload_start:#x}, {payload_end:#x}) do not match image size "
@@ -535,7 +788,12 @@ def verify_and_unpack_all(image: bytes) -> tuple[AsiBootManifest, bytes, bytes, 
             raise BootImageError("MTP firmware size is zero")
         mtp_start = manifest_offset + mtp_fw_offset
         mtp_end = mtp_start + mtp_fw_compressed_size
-        if mtp_start < payload_end or mtp_start > len(image) or mtp_end != len(image):
+        if (
+            mtp_start < payload_end
+            or mtp_start > len(image)
+            or mtp_end > len(image)
+            or (not has_bgrt_bmp and mtp_end != len(image))
+        ):
             raise BootImageError(
                 f"MTP firmware bounds [{mtp_start:#x}, {mtp_end:#x}) do not match image size "
                 f"{len(image):#x}"
@@ -576,6 +834,67 @@ def verify_and_unpack_all(image: bytes) -> tuple[AsiBootManifest, bytes, bytes, 
         if actual_mtp_sha != mtp_fw_sha256:
             raise BootImageError("MTP firmware SHA256 digest mismatch")
 
+    if has_bgrt_bmp:
+        prev_rel_end = (
+            (mtp_fw_offset + mtp_fw_compressed_size)
+            if has_mtp_fw
+            else (payload_offset + compressed_size)
+        )
+        prev_abs_end = manifest_offset + prev_rel_end
+        if bgrt_offset < prev_rel_end or (bgrt_offset % IMAGE_ALIGNMENT) != 0:
+            raise BootImageError(
+                f"bgrt_offset {bgrt_offset:#x} invalid or not 16 KiB aligned"
+            )
+        if bgrt_size == 0 or bgrt_size > BGRT_BMP_MAX_SIZE or bgrt_compressed_size == 0:
+            raise BootImageError(
+                f"BGRT BMP size out of bounds (size={bgrt_size}, comp={bgrt_compressed_size})"
+            )
+        bgrt_start = manifest_offset + bgrt_offset
+        bgrt_end = bgrt_start + bgrt_compressed_size
+        if bgrt_start < prev_abs_end or bgrt_start > len(image) or bgrt_end != len(image):
+            raise BootImageError(
+                f"BGRT BMP bounds [{bgrt_start:#x}, {bgrt_end:#x}) do not match image size "
+                f"{len(image):#x}"
+            )
+        if any(image[prev_abs_end:bgrt_start]):
+            raise BootImageError("non-zero padding bytes before BGRT BMP payload")
+
+        raw_bgrt_blob = image[bgrt_start:bgrt_end]
+        if flags & FLAG_BGRT_XZ:
+            try:
+                bdecomp = lzma.LZMADecompressor(format=lzma.FORMAT_XZ)
+                bgrt_bmp_data = bdecomp.decompress(raw_bgrt_blob, max_length=bgrt_size + 1)
+                if not bdecomp.eof:
+                    raise BootImageError(
+                        "XZ BGRT BMP exceeds declared bgrt_size or is truncated"
+                    )
+                if bdecomp.unused_data:
+                    raise BootImageError("trailing unverified bytes after XZ BGRT BMP stream")
+            except lzma.LZMAError as exc:
+                raise BootImageError(f"XZ BGRT BMP decompression failed: {exc}") from exc
+        else:
+            if bgrt_compressed_size != bgrt_size:
+                raise BootImageError("raw BGRT BMP size mismatch")
+            bgrt_bmp_data = raw_bgrt_blob
+
+        if len(bgrt_bmp_data) != bgrt_size:
+            raise BootImageError(
+                f"uncompressed BGRT BMP size mismatch: got {len(bgrt_bmp_data)}, "
+                f"expected {bgrt_size}"
+            )
+        actual_bgrt_crc = binascii.crc32(bgrt_bmp_data) & 0xFFFFFFFF
+        if actual_bgrt_crc != bgrt_crc32:
+            raise BootImageError(
+                f"BGRT BMP CRC32 mismatch: got {actual_bgrt_crc:#010x}, expected {bgrt_crc32:#010x}"
+            )
+        actual_bgrt_sha = hashlib.sha256(bgrt_bmp_data).digest()
+        if actual_bgrt_sha != bgrt_sha256:
+            raise BootImageError("BGRT BMP SHA256 digest mismatch")
+
+        bgrt_info = validate_bgrt_bmp(bgrt_bmp_data)
+        bgrt_width = bgrt_info.width
+        bgrt_height = bgrt_info.height
+
     manifest = AsiBootManifest(
         manifest_offset=manifest_offset,
         format_version=format_version,
@@ -600,21 +919,36 @@ def verify_and_unpack_all(image: bytes) -> tuple[AsiBootManifest, bytes, bytes, 
         mtp_fw_crc32=mtp_fw_crc32,
         mtp_fw_ext_crc32=mtp_fw_ext_crc32,
         mtp_fw_sha256=mtp_fw_sha256,
+        bgrt_offset=bgrt_offset,
+        bgrt_size=bgrt_size,
+        bgrt_compressed_size=bgrt_compressed_size,
+        bgrt_crc32=bgrt_crc32,
+        bgrt_ext_crc32=bgrt_ext_crc32,
+        bgrt_sha256=bgrt_sha256,
+        bgrt_width=bgrt_width,
+        bgrt_height=bgrt_height,
     )
+    return manifest, m1n1, uefi_fd, mtp_fw_data, bgrt_bmp_data
+
+
+def verify_and_unpack_all(image: bytes) -> tuple[AsiBootManifest, bytes, bytes, bytes | None]:
+    """Fully verify an ASIBOOT0 image (structure, CRC32s, SHA256s, optional MTP FW) and unpack."""
+    manifest, m1n1, uefi_fd, mtp_fw_data, _ = verify_and_unpack_full(image)
     return manifest, m1n1, uefi_fd, mtp_fw_data
 
 
 def verify_and_unpack(image: bytes) -> tuple[AsiBootManifest, bytes, bytes]:
     """Fully verify an ASIBOOT0 image (structure, CRC32s, SHA256s) and unpack (manifest, m1n1, uefi)."""
-    manifest, m1n1, uefi_fd, _ = verify_and_unpack_all(image)
+    manifest, m1n1, uefi_fd, _, _ = verify_and_unpack_full(image)
     return manifest, m1n1, uefi_fd
 
 
 def _print_manifest(path: Path, total_size: int, m: AsiBootManifest) -> None:
     ratio = (100.0 * m.compressed_size / m.uncompressed_size) if m.uncompressed_size else 0.0
+    pa_bits = SOC_TABLE[m.soc_name][2]
     print(f"ASIBOOT0 VERIFIED: {path}")
     print(f"  Total image size : {total_size:,} bytes ({total_size / (1024 * 1024):.2f} MiB)")
-    print(f"  SoC / Chip ID    : {m.soc_name} (0x{m.chip_id:04x})")
+    print(f"  SoC / Chip ID    : {m.soc_name} (0x{m.chip_id:04x}, {pa_bits}-bit PA)")
     print(f"  Format / Layout  : v{m.format_version} / layout v{m.layout_version} (hdr {m.header_size} B)")
     print(f"  Flags            : 0x{m.flags:08x}")
     if m.explicit_win_flags:
@@ -637,11 +971,23 @@ def _print_manifest(path: Path, total_size: int, m: AsiBootManifest) -> None:
             f"({mratio:.1f}%) @ +0x{m.mtp_fw_offset:x} | CRC32=0x{m.mtp_fw_crc32:08x}"
         )
         print(f"  MTP fw SHA256    : {m.mtp_fw_sha256.hex()}")
+    if m.bgrt_size:
+        bratio = 100.0 * m.bgrt_compressed_size / m.bgrt_size
+        benc = "XZ" if (m.flags & FLAG_BGRT_XZ) else "RAW"
+        print(
+            f"  BGRT boot logo   : {m.bgrt_width}x{m.bgrt_height} 24-bit BMP, "
+            f"{m.bgrt_size:,} bytes -> {m.bgrt_compressed_size:,} bytes {benc} "
+            f"({bratio:.1f}%) @ +0x{m.bgrt_offset:x} | CRC32=0x{m.bgrt_crc32:08x}"
+        )
+        print(f"  BGRT BMP SHA256  : {m.bgrt_sha256.hex()}")
 
 
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(
-        description="Pack or verify a standalone ASIBOOT0 (m1n1 + UEFI FD + optional MTP FW) boot image."
+        description=(
+            "Pack, inspect, or verify a standalone ASIBOOT0 "
+            "(m1n1 + UEFI FD + optional MTP FW / BGRT BMP) boot image."
+        )
     )
     parser.add_argument("--m1n1", type=Path, help="Input raw m1n1.bin path")
     parser.add_argument("--uefi", type=Path, help="Input UEFI .fd firmware path")
@@ -650,6 +996,12 @@ def main(argv: list[str] | None = None) -> int:
         type=Path,
         default=None,
         help="Optional input MTP trackpad firmware blob (e.g. tpmtfw-j413.bin)",
+    )
+    parser.add_argument(
+        "--bgrt-bmp",
+        type=Path,
+        default=None,
+        help="Optional input 24-bit uncompressed bottom-up BMP logo for ACPI 6.5 BGRT",
     )
     parser.add_argument(
         "--soc",
@@ -676,6 +1028,13 @@ def main(argv: list[str] | None = None) -> int:
         default=None,
         help="Verify packed image (with --output) or verify an existing boot.bin path",
     )
+    parser.add_argument(
+        "--inspect",
+        nargs="?",
+        const="__SELF__",
+        default=None,
+        help="Inspect and verify an existing boot.bin path (or packed image with --output)",
+    )
     parser.add_argument("--extract-m1n1", type=Path, help="Optional output path to unpack m1n1.bin")
     parser.add_argument("--extract-uefi", type=Path, help="Optional output path to unpack UEFI .fd")
     parser.add_argument(
@@ -683,15 +1042,33 @@ def main(argv: list[str] | None = None) -> int:
         type=Path,
         help="Optional output path to unpack embedded MTP trackpad firmware",
     )
+    parser.add_argument(
+        "--extract-bgrt-bmp",
+        type=Path,
+        help="Optional output path to unpack embedded BGRT boot logo BMP",
+    )
     args = parser.parse_args(argv)
 
     try:
-        # Standalone verify mode: --verify <path> without packing inputs
-        if args.verify and args.verify != "__SELF__" and not args.output:
-            img_path = Path(args.verify)
-            _assert_safe_regular_path(img_path, "verify input")
+        if (
+            args.verify
+            and args.inspect
+            and args.verify != "__SELF__"
+            and args.inspect != "__SELF__"
+            and Path(args.verify) != Path(args.inspect)
+        ):
+            raise BootImageError(
+                f"conflicting paths for --verify ({args.verify}) and --inspect ({args.inspect})"
+            )
+
+        inspect_target = args.inspect if args.inspect is not None else args.verify
+
+        # Standalone verify / inspect mode: --verify <path> or --inspect <path> without packing
+        if inspect_target and inspect_target != "__SELF__" and not args.output:
+            img_path = Path(inspect_target)
+            _assert_safe_regular_path(img_path, "inspect input")
             raw = img_path.read_bytes()
-            manifest, m1n1, uefi_fd, mtp_fw = verify_and_unpack_all(raw)
+            manifest, m1n1, uefi_fd, mtp_fw, bgrt_bmp = verify_and_unpack_full(raw)
             _print_manifest(img_path, len(raw), manifest)
             if args.extract_m1n1:
                 _assert_safe_regular_path(args.extract_m1n1, "extract-m1n1")
@@ -704,13 +1081,18 @@ def main(argv: list[str] | None = None) -> int:
                     raise BootImageError("image does not contain embedded MTP firmware")
                 _assert_safe_regular_path(args.extract_mtp_fw, "extract-mtp-fw")
                 args.extract_mtp_fw.write_bytes(mtp_fw)
+            if args.extract_bgrt_bmp:
+                if bgrt_bmp is None:
+                    raise BootImageError("image does not contain embedded BGRT BMP logo")
+                _assert_safe_regular_path(args.extract_bgrt_bmp, "extract-bgrt-bmp")
+                args.extract_bgrt_bmp.write_bytes(bgrt_bmp)
             return 0
 
         # Pack mode
         if not (args.m1n1 and args.uefi and args.soc and args.output):
             parser.error(
                 "packing requires --m1n1, --uefi, --soc, and --output "
-                "(or use --verify <boot.bin> to inspect an existing image)"
+                "(or use --inspect / --verify <boot.bin> to inspect an existing image)"
             )
 
         _assert_safe_regular_path(args.m1n1, "m1n1")
@@ -723,6 +1105,10 @@ def main(argv: list[str] | None = None) -> int:
         if args.mtp_fw is not None:
             _assert_safe_regular_path(args.mtp_fw, "mtp-fw")
             mtp_fw_bytes = args.mtp_fw.read_bytes()
+        bgrt_bmp_bytes: bytes | None = None
+        if args.bgrt_bmp is not None:
+            _assert_safe_regular_path(args.bgrt_bmp, "bgrt-bmp")
+            bgrt_bmp_bytes = args.bgrt_bmp.read_bytes()
 
         image, manifest = pack_boot_image(
             m1n1_bytes,
@@ -731,17 +1117,23 @@ def main(argv: list[str] | None = None) -> int:
             flags=args.flags,
             win_flags=args.win_flags,
             mtp_fw=mtp_fw_bytes,
+            bgrt_bmp=bgrt_bmp_bytes,
         )
         args.output.parent.mkdir(parents=True, exist_ok=True)
         args.output.write_bytes(image)
 
-        # Always run post-write integrity verification when --verify is requested (or readback check)
-        if args.verify is not None:
-            verify_path = args.output if args.verify == "__SELF__" else Path(args.verify)
+        # Always run post-write integrity verification when --verify or --inspect is requested
+        if inspect_target is not None:
+            verify_path = args.output if inspect_target == "__SELF__" else Path(inspect_target)
             _assert_safe_regular_path(verify_path, "verify")
             readback = verify_path.read_bytes()
-            v_manifest, v_m1n1, v_uefi, v_mtp_fw = verify_and_unpack_all(readback)
-            if v_m1n1 != m1n1_bytes or v_uefi != uefi_bytes or v_mtp_fw != mtp_fw_bytes:
+            v_manifest, v_m1n1, v_uefi, v_mtp_fw, v_bgrt_bmp = verify_and_unpack_full(readback)
+            if (
+                v_m1n1 != m1n1_bytes
+                or v_uefi != uefi_bytes
+                or v_mtp_fw != mtp_fw_bytes
+                or v_bgrt_bmp != bgrt_bmp_bytes
+            ):
                 raise BootImageError("round-trip byte comparison failed after write")
             _print_manifest(verify_path, len(readback), v_manifest)
         else:

@@ -21,7 +21,7 @@ static const brcm_chip_profile_t g_brcm_chip_profiles[] = {
         .func            = BRCM_FUNC_WLAN,
         .cpu_type        = BRCM_CPU_ARMCA7,
         .name            = "Broadcom BCM4388 Wi-Fi 6E WLAN (Apple M2/M3/M4)",
-        .fw_prefix       = "brcmfmac4388a2-pcie",
+        .fw_prefix       = "brcmfmac4388c2-pcie",
         .bar0_min_size   = BRCM_T6041_WLAN_BAR0_SIZE, /* 64 KiB */
         .bar2_min_size   = 0x400000U,  /* >= 4 MiB (TCM is 2.5 MiB; 16 MiB on T6041) */
         .cc_base         = 0x18000000U,

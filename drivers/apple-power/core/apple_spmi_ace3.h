@@ -36,10 +36,18 @@ extern "C" {
  * ========================================================================== */
 #define APPLE_SPMI_T6041_NUB_A0_BASE      0x509188000ULL /* nub-spmi-a0 (gen=3: hpm0@C, hpm1@A, hpm5@8) */
 #define APPLE_SPMI_T6041_NUB_A1_BASE      0x509198000ULL /* nub-spmi-a1 (gen=3: hpm2@C) */
+#define APPLE_SPMI_T6041_NUB_A0_AUX1_BASE 0x509184000ULL /* nub-spmi-a0 reg[1] aux */
+#define APPLE_SPMI_T6041_NUB_A0_AUX2_BASE 0x509180000ULL /* nub-spmi-a0 reg[2] aux */
+#define APPLE_SPMI_T6041_NUB_A1_AUX1_BASE 0x509194000ULL /* nub-spmi-a1 reg[1] aux */
+#define APPLE_SPMI_T6041_NUB_A1_AUX2_BASE 0x509190000ULL /* nub-spmi-a1 reg[2] aux */
 #define APPLE_SPMI_T6040_NUB_A0_BASE      0x509188000ULL
 #define APPLE_SPMI_T6040_NUB_A1_BASE      0x509198000ULL
-#define APPLE_SPMI_T8132_NUB_A0_BASE      0x389188000ULL /* M4 Donan NUB SPMI-A0 */
-#define APPLE_SPMI_T8132_NUB_A1_BASE      0x389198000ULL /* M4 Donan NUB SPMI-A1 */
+#define APPLE_SPMI_T8132_NUB_A0_BASE      0x388908000ULL /* Live Mac16,13 M4 Donan nub-spmi-a0 */
+#define APPLE_SPMI_T8132_NUB_A1_BASE      0x388A08000ULL /* Live Mac16,13 M4 Donan nub-spmi-a1 */
+#define APPLE_SPMI_T8132_NUB_A0_AUX1_BASE 0x388904000ULL /* Live Mac16,13 nub-spmi-a0 reg[1] aux */
+#define APPLE_SPMI_T8132_NUB_A0_AUX2_BASE 0x388900000ULL /* Live Mac16,13 nub-spmi-a0 reg[2] aux */
+#define APPLE_SPMI_T8132_NUB_A1_AUX1_BASE 0x388A04000ULL /* Live Mac16,13 nub-spmi-a1 reg[1] aux */
+#define APPLE_SPMI_T8132_NUB_A1_AUX2_BASE 0x388A00000ULL /* Live Mac16,13 nub-spmi-a1 reg[2] aux */
 #define APPLE_SPMI_MMIO_DEFAULT_SIZE      0x4000u
 
 /* ACE3 (usbc,sn201202x,spmi) 4-bit SPMI Slave IDs on live Mac16,5 (T6041) */
@@ -233,6 +241,9 @@ typedef struct {
 
 /* Identify known M4 nub-spmi-a0/a1 MMIO bases and return expected controller gen (GEN3). */
 bool apple_spmi_is_known_mmio_base(uint64_t phys_base, apple_spmi_gen_t *out_gen);
+
+/* Identify companion nub-spmi-a0/a1 aux BARs (reg[1]/reg[2]) so KMDF never misroutes them to PASemi I2C. */
+bool apple_spmi_is_aux_mmio_base(uint64_t phys_base);
 
 /* Return live Mac16,5 (T604x) ACE3 HPM descriptor table (hpm0@C, hpm1@A, hpm5@8, hpm2@C). */
 const apple_ace3_hpm_desc_t *apple_ace3_get_t604x_hpm_table(size_t *out_count);

@@ -230,7 +230,7 @@ public enum Phase2DeployGenerator {
             screenHeight: board.screenHeight,
             speakerCount: board.speakerCount,
             winFlagsHex: options.standaloneWinFlagsHex,
-            bootBinName: hardware?.socProfile.bootBinName ?? "asiwin-t8112-boot.bin",
+            bootBinName: hardware?.socProfile.bootBinName ?? StubOSManager.bootBinName(forSocId: hardware?.socProfile.socId),
             tpmtFirmwareName: board.tpmtFirmwareName,
             wlanBoardCodename: identity?.wlanBoardCodename ?? board.defaultWlanBoardCodename,
             wlanAntennaSku: identity?.antennaSku ?? ""
@@ -344,6 +344,11 @@ public enum Phase2DeployGenerator {
                   <Order>2</Order>
                   <CommandLine>powershell.exe -NoProfile -ExecutionPolicy Bypass -File C:\\AsiWin\\harden_windows_update.ps1</CommandLine>
                   <Description>Install AsiWinBootGuard Windows Update protection</Description>
+                </SynchronousCommand>
+                <SynchronousCommand wcm:action="add">
+                  <Order>3</Order>
+                  <CommandLine>cmd.exe /c if exist C:\\AsiWin\\AppleMediaMft.dll regsvr32.exe /s C:\\AsiWin\\AppleMediaMft.dll</CommandLine>
+                  <Description>Register AppleMediaMft.dll Media Foundation COM MFT (DCH)</Description>
                 </SynchronousCommand>
               </FirstLogonCommands>
             </component>
@@ -469,12 +474,14 @@ public enum Phase2DeployGenerator {
         [void](Invoke-AsiWinPatchSpecializeXml -Path $specializeXml)
 
         # ---------------------------------------------------------------------------
-        # 5. Inject Signed Apple Silicon WDK Drivers (8 bundles incl. standalone AppleBt) + Test Signing Cert + Vulkan ICD
+        # 5. Inject Signed Apple Silicon WDK Drivers (10 bundles: AppleAgx/Ane/Ans/Audio/Bt/Camera/Input/Media+MFT/Power/WlanBt)
+        #    + Optional AppleAgxWddm + Borealis UMDs + Single-Entry Khronos Vulkan ICD Registry Registration
         # ---------------------------------------------------------------------------
         $driversDir = Join-Path $stageRoot "Drivers"
+        $swHive = "W:\\Windows\\System32\\config\\SOFTWARE"
+        New-Item -ItemType Directory -Path "W:\\AsiWin" -Force | Out-Null
         if (Test-Path -LiteralPath $driversDir) {
             $certPath = Join-Path $driversDir "AsiWinTestCert.cer"
-            $swHive = "W:\\Windows\\System32\\config\\SOFTWARE"
             if ((Test-Path -LiteralPath $certPath) -and (Test-Path -LiteralPath $swHive)) {
                 Write-Step "Injecting AsiWinTestCert.cer into offline ROOT and TrustedPublisher trust stores..."
                 $cert = New-Object System.Security.Cryptography.X509Certificates.X509Certificate2($certPath)
@@ -514,16 +521,93 @@ public enum Phase2DeployGenerator {
                     }
                 }
             }
-            Write-Step "Injecting 8 signed Apple Silicon ARM64 driver bundles via DISM (/Recurse covers standalone AppleBt\\AppleBt.inf)..."
+            Write-Step "Injecting 10 signed Apple Silicon ARM64 driver bundles via DISM (/Recurse covers AppleBt\\AppleBt.inf, AppleMedia\\AppleMedia.inf, AppleAne\\AppleAne.inf)..."
             & dism.exe /Image:W:\\ /Add-Driver /Driver:"$driversDir" /Recurse /ForceUnsigned
             if ($LASTEXITCODE -ne 0) { throw "dism /Add-Driver failed (rc=$LASTEXITCODE)." }
+
+            # Stage AppleMediaMft.dll for FirstLogon regsvr32 /s Media Foundation COM registration
+            $mftDllSrc = Join-Path $driversDir "AppleMedia\\AppleMediaMft.dll"
+            if (Test-Path -LiteralPath $mftDllSrc) {
+                Write-Step "Staging AppleMediaMft.dll -> W:\\AsiWin\\AppleMediaMft.dll (registered via regsvr32 /s at FirstLogon)..."
+                Copy-Item -LiteralPath $mftDllSrc -Destination "W:\\AsiWin\\AppleMediaMft.dll" -Force
+            }
         }
+
+        # Optional Borealis WDDM 3D driver (`AppleAgxWddm`)
+        $wddmDir = Join-Path $stageRoot "AppleAgxWddm"
+        if (-not (Test-Path -LiteralPath $wddmDir)) {
+            $wddmDir = Join-Path $driversDir "AppleAgxWddm"
+        }
+        if ((Test-Path -LiteralPath $wddmDir) -and (Test-Path -LiteralPath (Join-Path $wddmDir "AppleAgxWddm.inf"))) {
+            Write-Step "Injecting optional Borealis WDDM 3D driver (AppleAgxWddm.inf) via DISM..."
+            & dism.exe /Image:W:\\ /Add-Driver /Driver:"$wddmDir" /ForceUnsigned
+            if ($LASTEXITCODE -ne 0) { Write-Warning "Optional AppleAgxWddm DISM injection returned rc=$LASTEXITCODE" }
+        }
+
+        # Stage Borealis UMDs (`AuroraD3D11Triton.dll`, `AuroraD3D12*.dll`, `vulkan_asahi.dll`, `dxvk_*.dll`, `asahi_d3dkmt_icd.json`)
+        # and/or legacy `AppleAgxVkIcd.dll`, then register STRICTLY ONE Khronos Vulkan ICD entry in offline SOFTWARE hive!
+        $activeVulkanIcdJsonPath = $null
+        $borealisDir = Join-Path $stageRoot "BorealisUMD"
+        if (-not (Test-Path -LiteralPath $borealisDir)) {
+            $borealisDir = Join-Path $driversDir "BorealisUMD"
+        }
+        if (Test-Path -LiteralPath $borealisDir) {
+            Write-Step "Staging Borealis UMDs (AuroraD3D11Triton / AuroraD3D12 / vulkan_asahi / DXVK / asahi_d3dkmt_icd.json)..."
+            New-Item -ItemType Directory -Path "W:\\AsiWin\\BorealisUMD" -Force | Out-Null
+            $umdPatterns = @("AuroraD3D11Triton.dll", "AuroraD3D12*.dll", "vulkan_asahi.dll", "dxvk_*.dll", "asahi_d3dkmt_icd.json")
+            foreach ($pat in $umdPatterns) {
+                Get-ChildItem -Path $borealisDir -Filter $pat -File -ErrorAction SilentlyContinue | ForEach-Object {
+                    Copy-Item -LiteralPath $_.FullName -Destination (Join-Path "W:\\Windows\\System32" $_.Name) -Force
+                    Copy-Item -LiteralPath $_.FullName -Destination (Join-Path "W:\\AsiWin\\BorealisUMD" $_.Name) -Force
+                }
+            }
+            if ((Test-Path -LiteralPath "W:\\Windows\\System32\\vulkan_asahi.dll") -and (Test-Path -LiteralPath "W:\\Windows\\System32\\asahi_d3dkmt_icd.json")) {
+                $activeVulkanIcdJsonPath = "C:\\Windows\\System32\\asahi_d3dkmt_icd.json"
+            }
+        }
+
         $vkDir = Join-Path $stageRoot "VulkanICD"
         if (Test-Path -LiteralPath $vkDir) {
             $vkDll = Join-Path $vkDir "AppleAgxVkIcd.dll"
             if (Test-Path -LiteralPath $vkDll) {
                 Write-Step "Staging AppleAgx Vulkan ICD -> W:\\Windows\\System32\\AppleAgxVkIcd.dll..."
                 Copy-Item -LiteralPath $vkDll -Destination "W:\\Windows\\System32\\AppleAgxVkIcd.dll" -Force
+            }
+            $vkJson = Join-Path $vkDir "apple_agx_icd.json"
+            if (Test-Path -LiteralPath $vkJson) {
+                Copy-Item -LiteralPath $vkJson -Destination "W:\\Windows\\System32\\apple_agx_icd.json" -Force
+                if (-not $activeVulkanIcdJsonPath) {
+                    $activeVulkanIcdJsonPath = "C:\\Windows\\System32\\apple_agx_icd.json"
+                }
+            }
+        }
+
+        if ($activeVulkanIcdJsonPath -and (Test-Path -LiteralPath $swHive)) {
+            Write-Step "Registering single-entry Khronos Vulkan ICD in offline SOFTWARE hive: $activeVulkanIcdJsonPath ..."
+            $vkHiveKey = "HKLM\\ASIWIN_OFFLINE_VK"
+            $vkHiveLoaded = $false
+            try {
+                & reg.exe load $vkHiveKey $swHive | Out-Null
+                if ($LASTEXITCODE -eq 0) {
+                    $vkHiveLoaded = $true
+                    $vkDriversReg = "Registry::$vkHiveKey\\Khronos\\Vulkan\\Drivers"
+                    New-Item -Path $vkDriversReg -Force | Out-Null
+                    # Single-entry Khronos Vulkan ICD invariant: remove competing ICD registrations before writing active ICD
+                    foreach ($staleIcd in @("C:\\Windows\\System32\\asahi_d3dkmt_icd.json", "C:\\Windows\\System32\\apple_agx_icd.json")) {
+                        Remove-ItemProperty -Path $vkDriversReg -Name $staleIcd -ErrorAction SilentlyContinue
+                    }
+                    New-ItemProperty -Path $vkDriversReg -Name $activeVulkanIcdJsonPath -Value 0 -PropertyType DWord -Force | Out-Null
+                }
+            } finally {
+                if ($vkHiveLoaded) {
+                    for ($a = 1; $a -le 6; $a++) {
+                        [GC]::Collect()
+                        [GC]::WaitForPendingFinalizers()
+                        Start-Sleep -Milliseconds (200 * $a)
+                        & reg.exe unload $vkHiveKey 2>&1 | Out-Null
+                        if ($LASTEXITCODE -eq 0) { break }
+                    }
+                }
             }
         }
 

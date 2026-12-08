@@ -19,6 +19,7 @@
 #include "asi_spi_hid.h"
 #include "asi_dockchannel_mtp.h"
 #include "asi_hid_ptp.h"
+#include "asi_actuator_accel.h"
 
 #define ASI_KMDF_POOL_TAG            'pIsA'
 #define ASI_KMDF_MAX_MMIO_REGIONS    6u
@@ -55,6 +56,8 @@ typedef struct _ASI_DEVICE_CONTEXT {
     KSPIN_LOCK              PtpFeatureLock;
     KSPIN_LOCK              KbdLedLock;
     KSPIN_LOCK              SensorLock;
+    KSPIN_LOCK              ActuatorLock;
+    KSPIN_LOCK              MotionLock;
 
     /* Detected hardware transport */
     asi_transport_kind_t    TransportKind;
@@ -71,10 +74,18 @@ typedef struct _ASI_DEVICE_CONTEXT {
     VHFHANDLE               TrackpadVhf;
     VHFHANDLE               MouseVhf;
     VHFHANDLE               SensorVhf;
+    VHFHANDLE               ActuatorVhf;
+    VHFHANDLE               MotionVhf;
     BOOLEAN                 KeyboardRunning;
     BOOLEAN                 TrackpadRunning;
     BOOLEAN                 MouseRunning;
     BOOLEAN                 SensorRunning;
+    BOOLEAN                 ActuatorRunning;
+    BOOLEAN                 MotionRunning;
+    BOOLEAN                 ActuatorTxEnabled;
+    UCHAR                   DcActuatorIface;
+    UCHAR                   DcActuatorTxSeq;
+    UCHAR                   ActuatorPad;
     BOOLEAN                 IoActive;
     BOOLEAN                 DcPollActive;
     BOOLEAN                 IrqEnabled;
@@ -153,6 +164,18 @@ typedef struct _ASI_DEVICE_CONTEXT {
     ULONGLONG               HingeLastPollMs;
     ULONG                   SensorAlsReports;
     ULONG                   SensorHingeReports;
+    ULONG                   DcActuatorReports;
+    ULONG                   DcAccelReports;
+
+    /* Force Touch / Taptic Engine Actuator & Accel/Gyro Motion State */
+    asi_actuator_state_t    ActuatorState;
+    asi_motion_state_t      MotionState;
+    uint32_t                ActiveMotionMask;
+    BOOLEAN                 SpuAlsValid;
+    BOOLEAN                 SpuLidValid;
+    BOOLEAN                 SpuLidClosed;
+    BOOLEAN                 PreferNativeSensors;
+    uint32_t                SpuAlsLux;
 
     /* Scratch RX buffer (guarded by TransportLock at PASSIVE_LEVEL) */
     asi_rx_event_t          RxScratch;
@@ -182,5 +205,13 @@ EVT_VHF_ASYNC_OPERATION                   AsiKbdVhfWriteReport;
 EVT_VHF_ASYNC_OPERATION                   AsiSensorVhfGetFeature;
 EVT_VHF_ASYNC_OPERATION                   AsiSensorVhfSetFeature;
 EVT_VHF_ASYNC_OPERATION                   AsiSensorVhfGetInputReport;
+EVT_VHF_ASYNC_OPERATION                   AsiActuatorVhfWriteReport;
+EVT_VHF_ASYNC_OPERATION                   AsiActuatorVhfGetFeature;
+EVT_VHF_ASYNC_OPERATION                   AsiActuatorVhfSetFeature;
+EVT_VHF_ASYNC_OPERATION                   AsiActuatorVhfGetInputReport;
+EVT_VHF_ASYNC_OPERATION                   AsiMotionVhfGetFeature;
+EVT_VHF_ASYNC_OPERATION                   AsiMotionVhfSetFeature;
+EVT_VHF_ASYNC_OPERATION                   AsiMotionVhfGetInputReport;
+EVT_WDF_IO_QUEUE_IO_DEVICE_CONTROL        AsiEvtIoDeviceControl;
 
 #endif /* APPLE_INPUT_KMDF_H_ */

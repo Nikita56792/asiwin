@@ -313,6 +313,11 @@ apple_media_status_t apple_ajp_submit_decode(apple_ajp_engine_t *ajp,
 apple_media_status_t apple_ajp_handle_irq(apple_ajp_engine_t *ajp,
                                           uint32_t unit_idx,
                                           bool *out_completed);
+apple_media_status_t apple_ajp_check_fence(const apple_ajp_engine_t *ajp,
+                                           uint64_t fence,
+                                           bool *out_signaled);
+apple_media_status_t apple_ajp_peek_next_unit(const apple_ajp_engine_t *ajp,
+                                              uint32_t *out_unit_idx);
 
 #ifdef __cplusplus
 }

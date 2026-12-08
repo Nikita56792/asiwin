@@ -1,6 +1,7 @@
+import CryptoKit
 import Foundation
 
-// MARK: - AsiWin APFS Stub OS Manager (Asahi-Style 2.5 GiB APFS Container for Apple 1TR kmutil)
+// MARK: - AsiWin APFS Stub OS Manager (Multi-SoC M2/M4 + macOS 26+ Safe 1TR)
 
 public struct StubOSArtifacts: Equatable, Sendable {
     public let systemVersionPlistURL: URL
@@ -21,6 +22,52 @@ public struct StubOSArtifacts: Equatable, Sendable {
     }
 }
 
+public struct BootBinDigests: Equatable, Sendable {
+    public let sha256: String
+    public let md5: String
+
+    public init(sha256: String, md5: String) {
+        self.sha256 = sha256
+        self.md5 = md5
+    }
+}
+
+public struct MacOSStubSafetyPolicy: Equatable, Sendable {
+    public let macOSVersion: String
+    public let macOSMajor: Int?
+    public let isTahoeOrNewer: Bool
+    public let hollowStubAllowed: Bool
+    public let requiresRealVolumeGroup: Bool
+    public let guidance: String
+
+    public init(
+        macOSVersion: String,
+        macOSMajor: Int?,
+        isTahoeOrNewer: Bool,
+        hollowStubAllowed: Bool,
+        requiresRealVolumeGroup: Bool,
+        guidance: String
+    ) {
+        self.macOSVersion = macOSVersion
+        self.macOSMajor = macOSMajor
+        self.isTahoeOrNewer = isTahoeOrNewer
+        self.hollowStubAllowed = hollowStubAllowed
+        self.requiresRealVolumeGroup = requiresRealVolumeGroup
+        self.guidance = guidance
+    }
+}
+
+public enum StubOSError: Error, LocalizedError, Equatable {
+    case hollowStubBlockedOnMacOS26(version: String, guidance: String)
+
+    public var errorDescription: String? {
+        switch self {
+        case .hollowStubBlockedOnMacOS26(let version, let guidance):
+            return "SAFETY REFUSAL (macOS \(version)): создание пустого APFS-стаба заблокировано во избежание паники 'bsd_init: rootvp not authenticated'. \(guidance)"
+        }
+    }
+}
+
 public enum StubOSManager {
     public static let stubVolumeName = "AsiWin"
     public static let stubMountPoint = "/Volumes/AsiWin"
@@ -29,16 +76,167 @@ public enum StubOSManager {
     public static let setup1TRCommandPath = "/Volumes/AsiWin/setup_1tr.sh"
     public static let kmutilEntryPoint = 2048
     public static let kmutilLowestVirtualAddress = 0
+    public static let macOSTahoeMajor = 26
+
+    public static let macOS26RealVolumeGroupWorkflow =
+        "macOS 26+ (Tahoe/27+) проверяет подлинность корневого APFS-тома и падает с 'bsd_init: rootvp not authenticated' на пустых (hollow) APFS-стабах. Установите минимальную 2-ю копию macOS в отдельный APFS-контейнер/том, загрузитесь в 1TR для этого тома и выполните `bputil -nc -v <VGID>` + `kmutil configure-boot` (основной Macintosh HD остаётся на Full Security)."
+
+    // MARK: - Multi-SoC Boot Binary & Board ID Tables (M2 T8112 + M4 T8132 / T6040 / T6041)
+
+    public static let supportedSoCIds: [String] = [
+        "t8112",
+        "t8132",
+        "t6040",
+        "t6041"
+    ]
+
+    public static let defaultBootBinBySoC: [String: String] = [
+        "t8112": "asiwin-t8112-boot.bin",
+        "t8132": "asiwin-t8132-boot.bin",
+        "t6040": "asiwin-t6040-boot.bin",
+        "t6041": "asiwin-t6041-boot.bin",
+        "t8103": "asiwin-t8103-boot.bin",
+        "t6020": "asiwin-t6020-boot.bin",
+        "t6021": "asiwin-t6021-boot.bin",
+        "t8122": "asiwin-t8122-boot.bin",
+        "t6030": "asiwin-t6030-boot.bin",
+        "t6031": "asiwin-t6031-boot.bin",
+        "t6000": "asiwin-t6000-boot.bin",
+        "t6001": "asiwin-t6001-boot.bin"
+    ]
+
+    public static let supportedModelsBySoC: [String: [String]] = [
+        "t8112": ["Mac14,2", "Mac14,15", "Mac14,7", "Mac14,12"],
+        "t8132": ["Mac16,1", "Mac16,2", "Mac16,3", "Mac16,10", "Mac16,12", "Mac16,13"],
+        "t6040": ["Mac16,7", "Mac16,8", "Mac16,11"],
+        "t6041": ["Mac16,5", "Mac16,6", "Mac16,9"]
+    ]
+
+    public static let boardIdsByModel: [String: [String]] = [
+        // M2 (T8112)
+        "Mac14,2": ["J413AP"],
+        "Mac14,15": ["J415AP"],
+        "Mac14,7": ["J493AP"],
+        "Mac14,12": ["J473AP"],
+        // M4 (T8132)
+        "Mac16,1": ["J604AP"],
+        "Mac16,2": ["J623AP"],
+        "Mac16,3": ["J624AP"],
+        "Mac16,10": ["J773AP"],
+        "Mac16,12": ["J713AP", "J613AP"],
+        "Mac16,13": ["J715AP", "J615AP"],
+        // M4 Pro (T6040)
+        "Mac16,7": ["J616sAP"],
+        "Mac16,8": ["J614sAP"],
+        "Mac16,11": ["J773sAP"],
+        // M4 Max (T6041)
+        "Mac16,5": ["J616cAP"],
+        "Mac16,6": ["J614cAP"],
+        "Mac16,9": ["J575AP"]
+    ]
+
+    public static let defaultSupportedModels: [String] = [
+        "Mac14,2", "Mac14,15", "Mac14,7", "Mac14,12",
+        "Mac16,1", "Mac16,2", "Mac16,3",
+        "Mac16,5", "Mac16,6", "Mac16,7", "Mac16,8", "Mac16,9",
+        "Mac16,10", "Mac16,11", "Mac16,12", "Mac16,13"
+    ]
+
+    public static let defaultSupportedBoardIds: [String] = [
+        "J413AP", "J415AP", "J493AP", "J473AP",
+        "J604AP", "J623AP", "J624AP",
+        "J616cAP", "J614cAP", "J616sAP", "J614sAP",
+        "J575AP", "J773AP", "J773sAP",
+        "J713AP", "J613AP", "J715AP", "J615AP"
+    ]
+
+    public static func bootBinName(forSocId socId: String?) -> String {
+        let norm = (socId ?? "").trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        if let known = defaultBootBinBySoC[norm] {
+            return known
+        }
+        if norm.hasPrefix("t") && norm.count >= 5 && norm.allSatisfy({ $0.isLetter || $0.isNumber }) {
+            return "asiwin-\(norm)-boot.bin"
+        }
+        return "asiwin-t8112-boot.bin"
+    }
+
+    public static func resolvedBoardIds(forModels models: [String], socId: String? = nil) -> [String] {
+        var result: [String] = []
+        func appendUnique(_ boardId: String) {
+            if !result.contains(boardId) {
+                result.append(boardId)
+            }
+        }
+        for model in models {
+            if let mapped = boardIdsByModel[model] {
+                mapped.forEach(appendUnique)
+            }
+        }
+        if let soc = socId?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased(),
+           let socModels = supportedModelsBySoC[soc] {
+            for model in socModels {
+                boardIdsByModel[model]?.forEach(appendUnique)
+            }
+        }
+        return result.isEmpty ? defaultSupportedBoardIds : result
+    }
+
+    // MARK: - macOS 26+ (Tahoe/27+) Hollow Stub Safety Gate
+
+    public static func parseMacOSMajorVersion(_ macOSVersion: String) -> Int? {
+        let trimmed = macOSVersion.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty, trimmed.lowercased() != "unknown" else { return nil }
+        let firstComponent = trimmed.split(separator: ".").first.map(String.init) ?? ""
+        return Int(firstComponent)
+    }
+
+    public static func evaluateMacOSStubSafety(
+        macOSVersion: String,
+        confirmRealVolumeGroup: Bool = false
+    ) -> MacOSStubSafetyPolicy {
+        let major = parseMacOSMajorVersion(macOSVersion)
+        let isTahoeOrNewer = (major ?? 0) >= macOSTahoeMajor
+        let hollowAllowed = !isTahoeOrNewer
+        let cleanVer = macOSVersion.trimmingCharacters(in: .whitespacesAndNewlines)
+        return MacOSStubSafetyPolicy(
+            macOSVersion: cleanVer.isEmpty ? "unknown" : cleanVer,
+            macOSMajor: major,
+            isTahoeOrNewer: isTahoeOrNewer,
+            hollowStubAllowed: hollowAllowed,
+            requiresRealVolumeGroup: isTahoeOrNewer && !confirmRealVolumeGroup,
+            guidance: macOS26RealVolumeGroupWorkflow
+        )
+    }
+
+    public static func isHollowStubBlocked(macOSVersion: String) -> Bool {
+        evaluateMacOSStubSafety(macOSVersion: macOSVersion).isTahoeOrNewer
+    }
+
+    // MARK: - Swift CryptoKit Digests (Zero Shell shasum/awk)
+
+    public static func computeBootBinDigests(data: Data) -> BootBinDigests {
+        let sha = SHA256.hash(data: data).map { String(format: "%02x", $0) }.joined()
+        let md5 = Insecure.MD5.hash(data: data).map { String(format: "%02x", $0) }.joined()
+        return BootBinDigests(sha256: sha, md5: md5)
+    }
+
+    public static func computeBootBinDigests(at url: URL) throws -> BootBinDigests {
+        let data = try Data(contentsOf: url, options: .mappedIfSafe)
+        return computeBootBinDigests(data: data)
+    }
 
     // MARK: - 1TR kmutil Command & User Instruction
 
-    /// Exact kmutil configure-boot command targeting the AsiWin APFS Stub OS volume.
+    /// Exact kmutil configure-boot command targeting the AsiWin APFS volume.
     /// NEVER targets NTFS (`/Volumes/WIN11`) or `Macintosh HD` (keeping Macintosh HD on Full Security!).
     public static func renderKmutilConfigureBootCommand(
-        bootBinName: String = "asiwin-t8112-boot.bin",
+        bootBinName: String? = nil,
+        socId: String? = nil,
         stubMountPoint: String = StubOSManager.stubMountPoint
     ) -> String {
-        let safeBin = URL(fileURLWithPath: bootBinName).lastPathComponent
+        let resolvedName = bootBinName ?? Self.bootBinName(forSocId: socId)
+        let safeBin = URL(fileURLWithPath: resolvedName).lastPathComponent
         return "kmutil configure-boot -c \(stubMountPoint)/\(safeBin) --raw --entry-point \(kmutilEntryPoint) --lowest-virtual-address \(kmutilLowestVirtualAddress) -v \(stubMountPoint)"
     }
 
@@ -47,7 +245,7 @@ public enum StubOSManager {
         setup1TRCommandPath
     }
 
-    // MARK: - Minimal macOS Stub OS Metadata Plists (Asahi-Style)
+    // MARK: - Minimal macOS Stub OS Metadata Plists (macOS <= 15 Only)
 
     public static func renderSystemVersionPlist(
         macOSVersion: String = "15.2",
@@ -72,7 +270,9 @@ public enum StubOSManager {
     }
 
     public static func renderPlatformSupportPlist(
-        supportedModels: [String] = ["Mac14,2", "Mac14,15", "Mac14,7", "Mac14,12"]
+        supportedModels: [String] = StubOSManager.defaultSupportedModels,
+        supportedBoardIds: [String]? = nil,
+        socId: String? = nil
     ) throws -> String {
         var uniqueModels: [String] = []
         for m in supportedModels {
@@ -81,8 +281,18 @@ public enum StubOSManager {
                 uniqueModels.append(trimmed)
             }
         }
+        if let soc = socId?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased(),
+           let socModels = supportedModelsBySoC[soc] {
+            for m in socModels where !uniqueModels.contains(m) {
+                uniqueModels.append(m)
+            }
+        }
+        if uniqueModels.isEmpty {
+            uniqueModels = defaultSupportedModels
+        }
+        let boardIds = supportedBoardIds ?? resolvedBoardIds(forModels: uniqueModels, socId: socId)
         let dict: [String: Any] = [
-            "SupportedBoardIds": ["J413AP", "J415AP", "J493AP", "J473AP"],
+            "SupportedBoardIds": boardIds,
             "SupportedModelProperties": uniqueModels
         ]
         let data = try PropertyListSerialization.data(fromPropertyList: dict, format: .xml, options: 0)
@@ -92,27 +302,32 @@ public enum StubOSManager {
         return xml
     }
 
-    // MARK: - /Volumes/AsiWin/setup_1tr.sh Generator (Pure POSIX/Bash, Zero Python)
+    // MARK: - /Volumes/AsiWin/setup_1tr.sh Generator (Pure POSIX /bin/sh + 1TR-Safe md5 -q, ZERO shasum/awk)
 
     public static func render1TRSetupScript(
-        bootBinName: String = "asiwin-t8112-boot.bin",
+        bootBinName: String? = nil,
+        socId: String? = nil,
         winFlagsHex: String = VendorFirmwareExtractor.defaultStandaloneWinFlagsHex,
+        expectedBootBinMd5: String? = nil,
         expectedBootBinSha256: String? = nil
     ) -> String {
-        let safeBin = URL(fileURLWithPath: bootBinName).lastPathComponent
-        let shaLine = expectedBootBinSha256 ?? ""
+        _ = expectedBootBinSha256 // 1TR RecoveryOS lacks shasum/awk; 1TR verifies md5 -q (CryptoKit SHA-256 runs on host).
+        let resolvedName = bootBinName ?? Self.bootBinName(forSocId: socId)
+        let safeBin = URL(fileURLWithPath: resolvedName).lastPathComponent
+        let md5Line = (expectedBootBinMd5 ?? "").trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
         return """
-        #!/bin/bash
-        set -euo pipefail
+        #!/bin/sh
+        set -eu
 
-        # AsiWin 1-Command Apple 1TR Boot Policy Authorizer
-        # Target: APFS Stub OS volume /Volumes/AsiWin (NEVER NTFS /Volumes/WIN11, NEVER Macintosh HD!)
+        # AsiWin 1-Command Apple 1TR Boot Policy Authorizer (macOS 14/15/26+/27+ 1TR-safe)
+        # Pure POSIX /bin/sh + 1TR-native `md5 -q` (minimal RecoveryOS binary set only).
+        # Target: APFS boot volume /Volumes/AsiWin (NEVER NTFS /Volumes/WIN11, NEVER Macintosh HD!)
         # Macintosh HD remains untouched on Apple Full Security.
 
         STUB_VOL="/Volumes/AsiWin"
         BOOT_BIN_NAME="\(safeBin)"
         BOOT_BIN="${STUB_VOL}/${BOOT_BIN_NAME}"
-        EXPECTED_SHA256="\(shaLine)"
+        EXPECTED_MD5="\(md5Line)"
         WIN_FLAGS="\(winFlagsHex)"
 
         echo "========================================================================"
@@ -120,23 +335,25 @@ public enum StubOSManager {
         echo " Macintosh HD stays on Full Security (untouched)"
         echo "========================================================================"
 
-        if [[ "$STUB_VOL" == "/Volumes/WIN11" || "$STUB_VOL" == "/Volumes/Macintosh HD" ]]; then
-            echo "[ERROR] SAFETY REFUSAL: kmutil must target APFS Stub OS /Volumes/AsiWin, never WIN11 or Macintosh HD." >&2
-            exit 1
-        fi
+        case "$STUB_VOL" in
+            "/Volumes/WIN11"|"/Volumes/Macintosh HD"|"/Volumes/Macintosh HD - Data"|"/")
+                echo "[ERROR] SAFETY REFUSAL: kmutil must target APFS volume /Volumes/AsiWin, never WIN11 or Macintosh HD." >&2
+                exit 1
+                ;;
+        esac
 
-        if [[ ! -d "$STUB_VOL" ]]; then
-            echo "[INFO] Mounting AsiWin APFS Stub OS volume..."
+        if [ ! -d "$STUB_VOL" ]; then
+            echo "[INFO] Mounting AsiWin APFS volume..."
             /usr/sbin/diskutil mount "AsiWin" >/dev/null 2>&1 || true
         fi
 
-        if [[ ! -d "$STUB_VOL" ]]; then
-            echo "[ERROR] APFS Stub OS volume not mounted at ${STUB_VOL}." >&2
+        if [ ! -d "$STUB_VOL" ]; then
+            echo "[ERROR] APFS boot volume not mounted at ${STUB_VOL}." >&2
             echo "Run: diskutil list   and mount the 'AsiWin' APFS volume first." >&2
             exit 1
         fi
 
-        if [[ ! -f "$BOOT_BIN" ]]; then
+        if [ ! -f "$BOOT_BIN" ]; then
             echo "[ERROR] Missing ASIBOOT0 payload: ${BOOT_BIN}" >&2
             exit 1
         fi
@@ -147,25 +364,25 @@ public enum StubOSManager {
             exit 1
         fi
 
-        if [[ -n "$EXPECTED_SHA256" ]] && command -v shasum >/dev/null 2>&1; then
-            ACTUAL_SHA256="$(/usr/bin/shasum -a 256 "$BOOT_BIN" | /usr/bin/awk '{print $1}')"
-            if [[ "$ACTUAL_SHA256" != "$EXPECTED_SHA256" ]]; then
-                echo "[ERROR] SHA-256 mismatch on ${BOOT_BIN}!" >&2
-                echo "  expected: $EXPECTED_SHA256" >&2
-                echo "  actual  : $ACTUAL_SHA256" >&2
+        if [ -n "$EXPECTED_MD5" ] && command -v md5 >/dev/null 2>&1; then
+            ACTUAL_MD5="$(md5 -q "$BOOT_BIN")"
+            if [ "$ACTUAL_MD5" != "$EXPECTED_MD5" ]; then
+                echo "[ERROR] MD5 mismatch on ${BOOT_BIN}!" >&2
+                echo "  expected: $EXPECTED_MD5" >&2
+                echo "  actual  : $ACTUAL_MD5" >&2
                 exit 1
             fi
-            echo "[OK] Verified ASIBOOT0 SHA-256: ${ACTUAL_SHA256}"
+            echo "[OK] Verified ASIBOOT0 MD5: ${ACTUAL_MD5}"
         fi
 
-        echo "[INFO] Configuring custom boot object on APFS Stub OS (${STUB_VOL}) [WIN_FLAGS=${WIN_FLAGS}]..."
+        echo "[INFO] Configuring custom boot object on APFS volume (${STUB_VOL}) [WIN_FLAGS=${WIN_FLAGS}]..."
         echo "[CMD]  kmutil configure-boot -c ${BOOT_BIN} --raw --entry-point \(kmutilEntryPoint) --lowest-virtual-address \(kmutilLowestVirtualAddress) -v ${STUB_VOL}"
 
         kmutil configure-boot -c "${BOOT_BIN}" --raw --entry-point \(kmutilEntryPoint) --lowest-virtual-address \(kmutilLowestVirtualAddress) -v "${STUB_VOL}"
 
         echo ""
         echo "========================================================================"
-        echo " SUCCESS! AsiWin APFS Stub OS is authorized in Apple SEP/LocalPolicy."
+        echo " SUCCESS! AsiWin APFS boot volume is authorized in Apple SEP/LocalPolicy."
         echo " Macintosh HD remains on Full Security."
         echo " Next step: type 'reboot' (Phase-2 WinPE will deploy Windows 11 automatically)."
         echo " To return to macOS anytime: hold the Power button -> select Macintosh HD."
@@ -173,39 +390,68 @@ public enum StubOSManager {
         """
     }
 
-    // MARK: - Materialize Stub OS Files (Used in Live Staging & Unit Tests)
+    // MARK: - Materialize Stub OS Files (Blocks Hollow Stubs on macOS 26+ Unless Real VG Confirmed)
 
     public static func materializeStubOSFiles(
         at stubRoot: URL,
-        bootBinName: String = "asiwin-t8112-boot.bin",
+        bootBinName: String? = nil,
+        socId: String? = nil,
         macOSVersion: String = "15.2",
         macOSBuild: String = "24C101",
-        supportedModels: [String] = ["Mac14,2", "Mac14,15"],
+        supportedModels: [String] = StubOSManager.defaultSupportedModels,
         winFlagsHex: String = VendorFirmwareExtractor.defaultStandaloneWinFlagsHex,
-        expectedBootBinSha256: String? = nil
+        expectedBootBinMd5: String? = nil,
+        expectedBootBinSha256: String? = nil,
+        bootBinSourceURL: URL? = nil,
+        confirmRealVolumeGroup: Bool = false
     ) throws -> StubOSArtifacts {
+        let safety = evaluateMacOSStubSafety(
+            macOSVersion: macOSVersion,
+            confirmRealVolumeGroup: confirmRealVolumeGroup
+        )
+        if !safety.hollowStubAllowed && !confirmRealVolumeGroup {
+            throw StubOSError.hollowStubBlockedOnMacOS26(
+                version: safety.macOSVersion,
+                guidance: safety.guidance
+            )
+        }
+
+        let resolvedBootName = bootBinName ?? Self.bootBinName(forSocId: socId)
+        var resolvedMd5 = expectedBootBinMd5
+        if resolvedMd5 == nil, let srcURL = bootBinSourceURL, FileManager.default.fileExists(atPath: srcURL.path) {
+            resolvedMd5 = try? computeBootBinDigests(at: srcURL).md5
+        }
+
         let fm = FileManager.default
         let coreServicesDir = stubRoot
             .appendingPathComponent("System", isDirectory: true)
             .appendingPathComponent("Library", isDirectory: true)
             .appendingPathComponent("CoreServices", isDirectory: true)
-        try fm.createDirectory(at: coreServicesDir, withIntermediateDirectories: true)
 
         let sysVerURL = coreServicesDir.appendingPathComponent("SystemVersion.plist")
         let platSupURL = coreServicesDir.appendingPathComponent("PlatformSupport.plist")
         let setupScriptURL = stubRoot.appendingPathComponent(setup1TRScriptFileName)
-        let bootDestURL = stubRoot.appendingPathComponent(URL(fileURLWithPath: bootBinName).lastPathComponent)
+        let bootDestURL = stubRoot.appendingPathComponent(URL(fileURLWithPath: resolvedBootName).lastPathComponent)
 
-        let sysVerXML = try renderSystemVersionPlist(macOSVersion: macOSVersion, macOSBuild: macOSBuild)
-        let platSupXML = try renderPlatformSupportPlist(supportedModels: supportedModels)
+        try fm.createDirectory(at: stubRoot, withIntermediateDirectories: true)
+
+        // Only write minimal SystemVersion/PlatformSupport metadata on macOS <= 15 hollow stubs.
+        // On macOS 26+ with a confirmed real minimal 2nd macOS VG, NEVER fabricate/overwrite Apple's sealed SystemVersion.plist!
+        if safety.hollowStubAllowed {
+            try fm.createDirectory(at: coreServicesDir, withIntermediateDirectories: true)
+            let sysVerXML = try renderSystemVersionPlist(macOSVersion: macOSVersion, macOSBuild: macOSBuild)
+            let platSupXML = try renderPlatformSupportPlist(supportedModels: supportedModels, socId: socId)
+            try sysVerXML.write(to: sysVerURL, atomically: true, encoding: .utf8)
+            try platSupXML.write(to: platSupURL, atomically: true, encoding: .utf8)
+        }
+
         let setupScript = render1TRSetupScript(
-            bootBinName: bootBinName,
+            bootBinName: resolvedBootName,
+            socId: socId,
             winFlagsHex: winFlagsHex,
+            expectedBootBinMd5: resolvedMd5,
             expectedBootBinSha256: expectedBootBinSha256
         )
-
-        try sysVerXML.write(to: sysVerURL, atomically: true, encoding: .utf8)
-        try platSupXML.write(to: platSupURL, atomically: true, encoding: .utf8)
         try setupScript.write(to: setupScriptURL, atomically: true, encoding: .utf8)
         try fm.setAttributes([.posixPermissions: 0o755], ofItemAtPath: setupScriptURL.path)
 
@@ -217,14 +463,35 @@ public enum StubOSManager {
         )
     }
 
-    // MARK: - Preboot Binding Helper Shell Function for Privileged Live Script
+    // MARK: - Preboot Binding Helper Shell Function for Privileged Live Script (Zero awk/shasum/python3)
 
-    /// Returns a self-contained bash function `asiwin_provision_apfs_stub` (zero python3)
-    /// that binds Preboot/Recovery roles inside the newly created 2.5 GiB `AsiWin` APFS container
-    /// (NEVER touching `Macintosh HD`'s container!), installs the minimal SystemVersion stub layout,
-    /// copies `asiwin-t8112-boot.bin`, and writes executable `/Volumes/AsiWin/setup_1tr.sh`.
+    /// Returns a self-contained POSIX/bash function `asiwin_provision_apfs_stub` (zero python3, zero awk)
+    /// that enforces the macOS 26+ hollow-stub block (unless `ASIWIN_CONFIRM_REAL_MACOS_VG=1`),
+    /// binds Preboot/Recovery roles inside the newly created 2.5 GiB `AsiWin` APFS container on macOS <= 15
+    /// (NEVER touching `Macintosh HD`'s container!), copies the SoC-specific boot binary (`asiwin-{soc}-boot.bin`),
+    /// and writes executable `/Volumes/AsiWin/setup_1tr.sh`.
     public static func renderProvisioningShellFunction() -> String {
         #"""
+        asiwin_extract_diskutil_field() {
+          local info_text="$1"
+          local field_label="$2"
+          local line=""
+          while IFS= read -r line; do
+            case "$line" in
+              *"${field_label}:"*)
+                local val="${line#*:}"
+                val="${val#"${val%%[![:space:]]*}"}"
+                val="${val%"${val##*[![:space:]]}"}"
+                printf '%s\n' "$val"
+                return 0
+                ;;
+            esac
+          done <<EOF
+        $info_text
+        EOF
+          return 0
+        }
+
         asiwin_provision_apfs_stub() {
           local stub_mount="$1"
           local meta_stub_dir="$2"
@@ -237,11 +504,19 @@ public enum StubOSManager {
             return 1
           fi
 
+          local host_ver host_major
+          host_ver="$(/usr/bin/sw_vers -productVersion 2>/dev/null || echo "15.0")"
+          host_major="${host_ver%%.*}"
+          if [[ "${host_major:-0}" -ge 26 && "${ASIWIN_CONFIRM_REAL_MACOS_VG:-0}" != "1" ]]; then
+            echo "[STUB] SAFETY REFUSAL (macOS ${host_ver}): hollow APFS stub panics with 'bsd_init: rootvp not authenticated'. Use a real minimal 2nd macOS volume group." >&2
+            return 1
+          fi
+
           local stub_info stub_dev stub_parent_container stub_phys_store
           stub_info="$(/usr/sbin/diskutil info "$stub_mount" 2>/dev/null || true)"
-          stub_dev="$(printf '%s\n' "$stub_info" | /usr/bin/awk -F':' '/Device Identifier:/ {sub(/^[ \t]+/, "", $2); print $2; exit}')"
-          stub_parent_container="$(printf '%s\n' "$stub_info" | /usr/bin/awk -F':' '/APFS Container:/ {sub(/^[ \t]+/, "", $2); print $2; exit}')"
-          stub_phys_store="$(printf '%s\n' "$stub_info" | /usr/bin/awk -F':' '/APFS Physical Store:/ {sub(/^[ \t]+/, "", $2); print $2; exit}')"
+          stub_dev="$(asiwin_extract_diskutil_field "$stub_info" "Device Identifier")"
+          stub_parent_container="$(asiwin_extract_diskutil_field "$stub_info" "APFS Container")"
+          stub_phys_store="$(asiwin_extract_diskutil_field "$stub_info" "APFS Physical Store")"
 
           if [[ -z "$stub_dev" || -z "$stub_parent_container" ]]; then
             echo "[STUB] Could not resolve AsiWin APFS container at $stub_mount." >&2
@@ -252,7 +527,16 @@ public enum StubOSManager {
             return 1
           fi
 
-          # Ensure Preboot (role B) and Recovery (role R) auxiliary volumes exist inside the AsiWin APFS container
+          if [[ "${host_major:-0}" -ge 26 ]]; then
+            # macOS 26+ real minimal 2nd macOS volume group: do NOT synthesize hollow SystemVersion/PlatformSupport plists.
+            /bin/cp "$boot_bin_src" "$stub_mount/$boot_bin_name"
+            /bin/cp "$meta_stub_dir/setup_1tr.sh" "$stub_mount/setup_1tr.sh"
+            /bin/chmod 755 "$stub_mount/setup_1tr.sh"
+            echo "[STUB] AsiWin real macOS VG 1TR payload staged at $stub_mount (container=$stub_parent_container, store=$stub_phys_store)."
+            return 0
+          fi
+
+          # Ensure Preboot (role B) and Recovery (role R) auxiliary volumes exist inside the AsiWin APFS container (macOS <= 15)
           local container_list
           container_list="$(/usr/sbin/diskutil apfs list "$stub_parent_container" 2>/dev/null || true)"
           if ! printf '%s\n' "$container_list" | /usr/bin/grep -q "Role:.*Preboot"; then
@@ -262,7 +546,7 @@ public enum StubOSManager {
             /usr/sbin/diskutil apfs addVolume "$stub_parent_container" APFS Recovery -role R >/dev/null 2>&1 || true
           fi
 
-          # Install minimal Asahi-style SystemVersion stub layout & boot binary & 1TR script
+          # Install minimal SystemVersion stub layout & boot binary & 1TR script
           /bin/mkdir -p "$stub_mount/System/Library/CoreServices"
           /bin/cp "$meta_stub_dir/System/Library/CoreServices/SystemVersion.plist" "$stub_mount/System/Library/CoreServices/SystemVersion.plist"
           /bin/cp "$meta_stub_dir/System/Library/CoreServices/PlatformSupport.plist" "$stub_mount/System/Library/CoreServices/PlatformSupport.plist"

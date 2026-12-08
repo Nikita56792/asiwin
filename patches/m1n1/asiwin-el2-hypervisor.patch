@@ -287,7 +287,7 @@ index 71fee7b..4ba67f1 100644
  const display_config_t *display_get_config(void);
  
 diff --git a/src/hv/hv.c b/src/hv/hv.c
-index 62724b8..0b6154e 100644
+index 62724b8..5007bf3 100644
 --- a/src/hv/hv.c
 +++ b/src/hv/hv.c
 @@ -2,15 +2,39 @@
@@ -2183,7 +2183,7 @@ index 62724b8..0b6154e 100644
              spin_unlock(&bhl);
              smp_wait(i);
              spin_lock(&bhl);
-@@ -307,8 +2064,37 @@ void hv_start(void *entry, u64 regs[4])
+@@ -307,8 +2064,38 @@ void hv_start(void *entry, u64 regs[4])
          }
      }
  
@@ -2203,6 +2203,7 @@ index 62724b8..0b6154e 100644
 +        hv_win_xhci_quiesce();
 +        hv_win_mtp_quiesce();
 +        hv_win_ans_quiesce();
++        (void)hv_win_tpm_flush_backing_store();
 +        hv_win_tpm_reset();
 +        if (hv_win_tso_enabled) {
 +            exc_guard = GUARD_SKIP;
@@ -2221,7 +2222,7 @@ index 62724b8..0b6154e 100644
  }
  
  static void hv_init_secondary(struct hv_secondary_info_t *info)
-@@ -323,6 +2109,7 @@ static void hv_init_secondary(struct hv_secondary_info_t *info)
+@@ -323,6 +2110,7 @@ static void hv_init_secondary(struct hv_secondary_info_t *info)
      msr(HACR_EL2, info->hacr);
      msr(VTCR_EL2, info->vtcr);
      msr(VTTBR_EL2, info->vttbr);
@@ -2229,7 +2230,7 @@ index 62724b8..0b6154e 100644
      msr(MDCR_EL2, info->mdcr);
      msr(MDSCR_EL1, info->mdscr);
  
-@@ -353,10 +2140,16 @@ static void hv_init_secondary(struct hv_secondary_info_t *info)
+@@ -353,10 +2141,16 @@ static void hv_init_secondary(struct hv_secondary_info_t *info)
          msr(SYS_IMP_APL_AVNCR_EL2, &anvMem[smp_id()]);
      }
  
@@ -2248,7 +2249,7 @@ index 62724b8..0b6154e 100644
  
      // For M3 and up, CNTHCTL_EL2 must be written after the counter redirection
      sysop("isb");
-@@ -365,28 +2158,62 @@ static void hv_init_secondary(struct hv_secondary_info_t *info)
+@@ -365,28 +2159,62 @@ static void hv_init_secondary(struct hv_secondary_info_t *info)
      if (gxf_enabled())
          gl2_call(hv_set_gxf_vbar, 0, 0, 0, 0);
  
@@ -2313,7 +2314,7 @@ index 62724b8..0b6154e 100644
      if (hv_sptm_mode == SPTM_EMULATION)
          hv_sprr_init_secondary(cpu);
  
-@@ -398,7 +2225,7 @@ void hv_start_secondary(int cpu, void *entry, u64 regs[4])
+@@ -398,7 +2226,7 @@ void hv_start_secondary(int cpu, void *entry, u64 regs[4])
  
      printf("HV: Entering guest secondary %d at %p\n", cpu, entry);
      hv_started_cpus[cpu] = true;
@@ -2322,7 +2323,7 @@ index 62724b8..0b6154e 100644
  
      iodev_console_flush();
      smp_call4(cpu, hv_enter_secondary, (u64)entry, (u64)regs, 0, 0);
-@@ -408,17 +2235,30 @@ void hv_exit_cpu(int cpu)
+@@ -408,17 +2236,30 @@ void hv_exit_cpu(int cpu)
  {
      if (cpu == -1)
          cpu = smp_id();
@@ -2357,7 +2358,7 @@ index 62724b8..0b6154e 100644
  
      /* IPI all CPUs. This might result in spurious IPIs to the guest... */
      for (int i = 0; i < MAX_CPUS; i++) {
-@@ -427,11 +2267,30 @@ void hv_rendezvous(void)
+@@ -427,11 +2268,30 @@ void hv_rendezvous(void)
          }
      }
  
@@ -2390,7 +2391,7 @@ index 62724b8..0b6154e 100644
      hv_panic("HV: Failed to rendezvous, missing CPUs: 0x%lx (current: %d)\n",
               __atomic_load_n(&hv_cpus_in_guest, __ATOMIC_ACQUIRE), smp_id());
  }
-@@ -537,14 +2396,28 @@ void hv_arm_tick(bool secondary)
+@@ -537,14 +2397,28 @@ void hv_arm_tick(bool secondary)
  
  void hv_maybe_exit(void)
  {
@@ -3184,10 +3185,10 @@ index 870f63b..7d0cfe2 100644
      return hv_map(from, to | FIELD_PREP(SPTE_TYPE, SPTE_MAP), size, 1);
 diff --git a/src/hv/hv_win.h b/src/hv/hv_win.h
 new file mode 100644
-index 0000000..7f7dd25
+index 0000000..1caa390
 --- /dev/null
 +++ b/src/hv/hv_win.h
-@@ -0,0 +1,1335 @@
+@@ -0,0 +1,1519 @@
 +/* SPDX-License-Identifier: GPL-2.0-or-later OR MIT */
 +
 +#ifndef HV_WIN_H
@@ -4428,13 +4429,22 @@ index 0000000..7f7dd25
 +#define ASIBOOT0_FLAG_VMID1_ISOLATION  (1u << 8)
 +#define ASIBOOT0_FLAG_PCIE_HANDOFF     (1u << 9)
 +#define ASIBOOT0_FLAG_XHCI_HANDOFF     (1u << 10)
++#define ASIBOOT0_FLAG_BGRT_XZ          (1u << 11)
 +#define ASIBOOT0_FLAG_XZ_PAYLOAD       (1u << 12)
 +#define ASIBOOT0_FLAG_MTP_FW           (1u << 13)
 +#define ASIBOOT0_FLAG_MTP_XZ           (1u << 14)
++#define ASIBOOT0_FLAG_BGRT_BMP         (1u << 15)
 +
 +#define ASIBOOT0_MTP_EXT_MAGIC         "MTPFW000"
 +#define ASIBOOT0_MTP_EXT_SIZE          72u
 +#define ASIBOOT0_MTP_EXT_CRC32_OFF     36u
++
++#define ASIBOOT0_BGRT_EXT_MAGIC        "BGRTBMP0"
++#define ASIBOOT0_BGRT_EXT_SIZE         72u
++#define ASIBOOT0_BGRT_EXT_CRC32_OFF    36u
++#define ASIBOOT0_BGRT_BMP_HDR_SIZE     54u
++#define ASIBOOT0_BGRT_BMP_MAX_SIZE     (4ULL << 20)
++#define ASIBOOT0_BGRT_BMP_MAX_DIM      0xFFFFu
 +
 +struct asiboot0_manifest {
 +    u8 magic[8];
@@ -4473,6 +4483,21 @@ index 0000000..7f7dd25
 +    u8 mtp_fw_sha256[32];       /* SHA256 of uncompressed MTP firmware */
 +} __attribute__((packed));
 +
++/*
++ * Optional 72-byte BGRT boot-logo extension placed immediately after manifest (+160)
++ * or MTPFW000 (+232) iff ASIBOOT0_FLAG_BGRT_BMP is set in manifest.flags.
++ * Matches hypervisor/pack_boot_bin.py (_BGRT_EXT) and AsiWinAcpiDxe::TryInstallOptionalBgrt().
++ */
++struct asiboot0_bgrt_ext {
++    u8 magic[8];                 /* "BGRTBMP0" */
++    u64 bgrt_offset;             /* Relative to manifest_offset, 16 KiB aligned */
++    u64 bgrt_size;               /* Uncompressed 24-bit bottom-up BMP size in bytes */
++    u64 bgrt_compressed_size;    /* Stored payload size in image (== bgrt_size if uncompressed) */
++    u32 bgrt_crc32;              /* CRC32 of uncompressed BMP */
++    u32 ext_crc32;               /* CRC32 of this 72-byte header with ext_crc32 zeroed */
++    u8 bgrt_sha256[32];          /* SHA256 of uncompressed BMP */
++} __attribute__((packed));
++
 +_Static_assert(sizeof(struct asiboot0_manifest) == ASIBOOT0_MANIFEST_SIZE,
 +               "asiboot0_manifest must be exactly 160 bytes");
 +_Static_assert(offsetof(struct asiboot0_manifest, header_crc32) == ASIBOOT0_HEADER_CRC32_OFF,
@@ -4483,6 +4508,166 @@ index 0000000..7f7dd25
 +               "asiboot0_mtp_ext must be exactly 72 bytes");
 +_Static_assert(offsetof(struct asiboot0_mtp_ext, ext_crc32) == ASIBOOT0_MTP_EXT_CRC32_OFF,
 +               "asiboot0_mtp_ext ext_crc32 must be at offset 36");
++_Static_assert(sizeof(struct asiboot0_bgrt_ext) == ASIBOOT0_BGRT_EXT_SIZE,
++               "asiboot0_bgrt_ext must be exactly 72 bytes");
++_Static_assert(offsetof(struct asiboot0_bgrt_ext, ext_crc32) == ASIBOOT0_BGRT_EXT_CRC32_OFF,
++               "asiboot0_bgrt_ext ext_crc32 must be at offset 36");
++
++struct hv_win_bgrt_bmp_info {
++    u32 width;
++    u32 height;
++    u64 file_size;
++    u64 row_bytes;
++    u64 pixel_bytes;
++};
++
++static inline u16 hv_win_le16_read(const u8 *p)
++{
++    return (u16)((u16)p[0] | ((u16)p[1] << 8));
++}
++
++static inline u32 hv_win_le32_read(const u8 *p)
++{
++    return (u32)p[0] | ((u32)p[1] << 8) | ((u32)p[2] << 16) | ((u32)p[3] << 24);
++}
++
++static inline void hv_win_le16_write(u8 *p, u16 v)
++{
++    p[0] = (u8)(v & 0xFFu);
++    p[1] = (u8)((v >> 8) & 0xFFu);
++}
++
++static inline void hv_win_le32_write(u8 *p, u32 v)
++{
++    p[0] = (u8)(v & 0xFFu);
++    p[1] = (u8)((v >> 8) & 0xFFu);
++    p[2] = (u8)((v >> 16) & 0xFFu);
++    p[3] = (u8)((v >> 24) & 0xFFu);
++}
++
++static inline u64 hv_win_bgrt_ext_offset(u32 manifest_flags)
++{
++    u64 off = ASIBOOT0_MANIFEST_SIZE;
++    if (manifest_flags & ASIBOOT0_FLAG_MTP_FW)
++        off += ASIBOOT0_MTP_EXT_SIZE;
++    return off;
++}
++
++static inline size_t hv_win_bgrt_bmp24_size(u32 width, u32 height)
++{
++    if (width == 0u || height == 0u || width > ASIBOOT0_BGRT_BMP_MAX_DIM ||
++        height > ASIBOOT0_BGRT_BMP_MAX_DIM) {
++        return 0u;
++    }
++    u64 row_bytes = (((u64)width * 3ULL) + 3ULL) & ~3ULL;
++    u64 total = (u64)ASIBOOT0_BGRT_BMP_HDR_SIZE + row_bytes * (u64)height;
++    if (total > ASIBOOT0_BGRT_BMP_MAX_SIZE)
++        return 0u;
++    return (size_t)total;
++}
++
++/*
++ * Validate an ACPI 6.5 BGRT 24-bit uncompressed bottom-up BMP payload.
++ * Enforces the exact BITMAPFILEHEADER + BITMAPINFOHEADER contract required by
++ * AsiWinAcpiDxe::TryInstallOptionalBgrt() before emitting /chosen/asiwin,bgrt-bmp.
++ */
++static inline bool hv_win_bgrt_validate_bmp(const u8 *bmp, size_t size,
++                                            struct hv_win_bgrt_bmp_info *info_out)
++{
++    if (!bmp || size < ASIBOOT0_BGRT_BMP_HDR_SIZE || (u64)size > ASIBOOT0_BGRT_BMP_MAX_SIZE)
++        return false;
++    if (bmp[0] != 'B' || bmp[1] != 'M')
++        return false;
++
++    u32 bf_size = hv_win_le32_read(bmp + 2u);
++    u32 bf_off_bits = hv_win_le32_read(bmp + 10u);
++    u32 bi_size = hv_win_le32_read(bmp + 14u);
++    s32 bi_width = (s32)hv_win_le32_read(bmp + 18u);
++    s32 bi_height = (s32)hv_win_le32_read(bmp + 22u);
++    u16 bi_planes = hv_win_le16_read(bmp + 26u);
++    u16 bi_bit_count = hv_win_le16_read(bmp + 28u);
++    u32 bi_compression = hv_win_le32_read(bmp + 30u);
++
++    if ((u64)bf_size != (u64)size || bf_off_bits != ASIBOOT0_BGRT_BMP_HDR_SIZE || bi_size != 40u ||
++        bi_planes != 1u || bi_bit_count != 24u || bi_compression != 0u || bi_width <= 0 ||
++        bi_height <= 0 || (u32)bi_width > ASIBOOT0_BGRT_BMP_MAX_DIM ||
++        (u32)bi_height > ASIBOOT0_BGRT_BMP_MAX_DIM) {
++        return false;
++    }
++
++    u64 row_bytes = (((u64)(u32)bi_width * 3ULL) + 3ULL) & ~3ULL;
++    u64 pixel_bytes = row_bytes * (u64)(u32)bi_height;
++    if ((u64)ASIBOOT0_BGRT_BMP_HDR_SIZE + pixel_bytes > (u64)size)
++        return false;
++
++    if (info_out) {
++        info_out->width = (u32)bi_width;
++        info_out->height = (u32)bi_height;
++        info_out->file_size = (u64)size;
++        info_out->row_bytes = row_bytes;
++        info_out->pixel_bytes = pixel_bytes;
++    }
++    return true;
++}
++
++/*
++ * Encode a top-down 32-bit RGBX/RGBA8888 image ([R, G, B, X], matching m1n1 bootlogo_*)
++ * into an ACPI 6.5 BGRT-compliant 24-bit uncompressed bottom-up BMP ([B, G, R]).
++ */
++static inline bool hv_win_bgrt_encode_rgbx_to_bmp24(const u8 *rgbx_topdown, u32 width, u32 height,
++                                                    u8 *out_bmp, size_t out_cap, size_t *out_len)
++{
++    if (!rgbx_topdown || !out_bmp)
++        return false;
++
++    size_t total = hv_win_bgrt_bmp24_size(width, height);
++    if (total == 0u || total > out_cap)
++        return false;
++
++    u32 row_bytes = (u32)((((u64)width * 3ULL) + 3ULL) & ~3ULL);
++    u32 pixel_bytes = row_bytes * height;
++
++    /* 14-byte BITMAPFILEHEADER */
++    out_bmp[0] = 'B';
++    out_bmp[1] = 'M';
++    hv_win_le32_write(out_bmp + 2u, (u32)total);
++    hv_win_le16_write(out_bmp + 6u, 0u);
++    hv_win_le16_write(out_bmp + 8u, 0u);
++    hv_win_le32_write(out_bmp + 10u, ASIBOOT0_BGRT_BMP_HDR_SIZE);
++
++    /* 40-byte BITMAPINFOHEADER */
++    hv_win_le32_write(out_bmp + 14u, 40u);
++    hv_win_le32_write(out_bmp + 18u, width);
++    hv_win_le32_write(out_bmp + 22u, height); /* positive = bottom-up */
++    hv_win_le16_write(out_bmp + 26u, 1u);     /* planes */
++    hv_win_le16_write(out_bmp + 28u, 24u);    /* 24-bit RGB */
++    hv_win_le32_write(out_bmp + 30u, 0u);     /* BI_RGB (uncompressed) */
++    hv_win_le32_write(out_bmp + 34u, pixel_bytes);
++    hv_win_le32_write(out_bmp + 38u, 2835u); /* 72 DPI */
++    hv_win_le32_write(out_bmp + 42u, 2835u);
++    hv_win_le32_write(out_bmp + 46u, 0u);
++    hv_win_le32_write(out_bmp + 50u, 0u);
++
++    /* Bottom-up 24-bit BGR rows with 4-byte zero padding */
++    u8 *dst = out_bmp + ASIBOOT0_BGRT_BMP_HDR_SIZE;
++    u32 pad_bytes = row_bytes - width * 3u;
++    for (u32 row = 0u; row < height; row++) {
++        u32 src_y = height - 1u - row;
++        const u8 *src_row = rgbx_topdown + (size_t)src_y * (size_t)width * 4u;
++        for (u32 x = 0u; x < width; x++) {
++            dst[0] = src_row[x * 4u + 2u]; /* B */
++            dst[1] = src_row[x * 4u + 1u]; /* G */
++            dst[2] = src_row[x * 4u + 0u]; /* R */
++            dst += 3u;
++        }
++        for (u32 p = 0u; p < pad_bytes; p++)
++            *dst++ = 0u;
++    }
++
++    if (out_len)
++        *out_len = total;
++    return true;
++}
 +
 +static inline u64 hv_win_asiboot0_derive_flags(u32 manifest_flags)
 +{
@@ -10780,10 +10965,10 @@ index 0000000..8c7f5f4
 +#endif /* HV_WIN_MTP_H */
 diff --git a/src/hv/hv_win_pcie.c b/src/hv/hv_win_pcie.c
 new file mode 100644
-index 0000000..e9a0452
+index 0000000..8e55339
 --- /dev/null
 +++ b/src/hv/hv_win_pcie.c
-@@ -0,0 +1,2370 @@
+@@ -0,0 +1,2541 @@
 +/* SPDX-License-Identifier: GPL-2.0-or-later OR MIT */
 +
 +#include "hv_win_pcie.h"
@@ -10967,7 +11152,7 @@ index 0000000..e9a0452
 +        .shared_regs = 7u,
 +        .ecam_base = 0x1CB0000000ULL,
 +        .ecam_size = 0x10000000ULL,
-+        .rc_base = 0x094000000ULL,
++        .rc_base = 0x494000000ULL,
 +        .rc_size = 0x4000ULL,
 +        .mmio32_base = 0xB80000000ULL,
 +        .mmio32_size = 0x40000000ULL,
@@ -10980,9 +11165,9 @@ index 0000000..e9a0452
 +        .dart_type = HV_WIN_DART_T8110,
 +        .dart_count = 3u,
 +        .dart_bases = {
-+            0x090000000ULL,
-+            0x091000000ULL,
-+            0x092000000ULL,
++            0x490000000ULL,
++            0x491000000ULL,
++            0x492000000ULL,
 +        },
 +    },
 +    {
@@ -12552,10 +12737,9 @@ index 0000000..e9a0452
 +    return HV_WIN_PCIE_RID2SID_VALID | ((u32)sid << HV_WIN_PCIE_RID2SID_SID_SHIFT) | rid;
 +}
 +
-+#ifndef HV_WIN_HOST_TEST
-+#define HV_WIN_ECAM_MSI_MAX_FNS 4u
-+
 +struct hv_win_ecam_msi_fn {
++    bool used;
++    u16 bdf; /* (bus << 8) | (dev << 3) | fn */
 +    bool probed;
 +    u16 msi_cap;
 +    bool is_64bit;
@@ -12566,29 +12750,155 @@ index 0000000..e9a0452
 +    bool logged;
 +};
 +
-+static u64 g_ecam_msi_hook_base;
++static u64 g_ecam_msi_base;
++static u64 g_ecam_msi_size;
++static u32 g_ecam_msi_max_bus;
 +static u32 g_ecam_msi_doorbell_lo = 0xFFFFF000u;
-+static struct hv_win_ecam_msi_fn g_ecam_msi_fns[HV_WIN_ECAM_MSI_MAX_FNS];
++static struct hv_win_ecam_msi_fn g_ecam_msi_slots[HV_WIN_ECAM_MSI_MAX_SLOTS];
++static u32 g_ecam_msi_slot_count;
 +
-+static void hv_win_ecam_msi_probe_fn(u32 fn, u64 fn_base)
++static u32 ecam_read32(u64 addr)
 +{
-+    struct hv_win_ecam_msi_fn *st = &g_ecam_msi_fns[fn];
-+    if (st->probed)
++    const struct hv_win_pcie_ops *ops = active_ops();
++    if (ops && ops->read32)
++        return ops->read32(addr);
++    return ~0u;
++}
++
++static void ecam_write32(u64 addr, u32 val)
++{
++    const struct hv_win_pcie_ops *ops = active_ops();
++    if (ops && ops->write32)
++        ops->write32(addr, val);
++}
++
++static bool ecam_raw_read(struct exc_info *ctx, u64 addr, u64 *val, int width)
++{
++#ifndef HV_WIN_HOST_TEST
++    return hv_pa_read(ctx, addr, val, width);
++#else
++    (void)ctx;
++    if (!val || width < 0 || width > 3)
++        return false;
++    u32 size = 1u << width;
++    u64 out = 0ULL;
++    for (u32 b = 0u; b < size; b++) {
++        u64 a = addr + (u64)b;
++        u32 dw = ecam_read32(a & ~3ULL);
++        u32 byte = (dw >> ((u32)(a & 3ULL) * 8u)) & 0xFFu;
++        out |= ((u64)byte << (b * 8u));
++    }
++    *val = out;
++    return true;
++#endif
++}
++
++static bool ecam_raw_write(struct exc_info *ctx, u64 addr, u64 *val, int width)
++{
++#ifndef HV_WIN_HOST_TEST
++    return hv_pa_write(ctx, addr, val, width);
++#else
++    (void)ctx;
++    if (!val || width < 0 || width > 3)
++        return false;
++    u32 size = 1u << width;
++    u64 in = *val;
++    u64 start = addr & ~3ULL;
++    u64 end = (addr + (u64)size + 3ULL) & ~3ULL;
++    for (u64 dw_addr = start; dw_addr < end; dw_addr += 4ULL) {
++        u32 mask = 0u;
++        u32 ins = 0u;
++        for (u32 i = 0u; i < 4u; i++) {
++            u64 a = dw_addr + (u64)i;
++            if (a >= addr && a < addr + (u64)size) {
++                u32 shift = i * 8u;
++                u32 src_b = (u32)(a - addr);
++                u32 byte = (u32)((in >> (src_b * 8u)) & 0xFFu);
++                mask |= (0xFFu << shift);
++                ins |= (byte << shift);
++            }
++        }
++        if (mask == 0xFFFFFFFFu) {
++            ecam_write32(dw_addr, ins);
++        } else if (mask != 0u) {
++            u32 cur = ecam_read32(dw_addr);
++            ecam_write32(dw_addr, (cur & ~mask) | ins);
++        }
++    }
++    return true;
++#endif
++}
++
++static bool ecam_raw_rw(struct exc_info *ctx, u64 addr, u64 *val, bool write, int width)
++{
++#ifndef HV_WIN_HOST_TEST
++    return hv_pa_rw(ctx, addr, val, write, width);
++#else
++    return write ? ecam_raw_write(ctx, addr, val, width) : ecam_raw_read(ctx, addr, val, width);
++#endif
++}
++
++void hv_win_pcie_ecam_msi_init(u64 ecam_base, u64 ecam_size, u32 max_bus, u32 doorbell_lo)
++{
++    memset(g_ecam_msi_slots, 0, sizeof(g_ecam_msi_slots));
++    g_ecam_msi_slot_count = 0u;
++    g_ecam_msi_base = 0ULL;
++    g_ecam_msi_size = 0ULL;
++    g_ecam_msi_max_bus = 0u;
++    g_ecam_msi_doorbell_lo = doorbell_lo ? doorbell_lo : 0xFFFFF000u;
++
++    if (ecam_base == 0ULL || ecam_size < 0x104000ULL || max_bus == 0u)
 +        return;
 +
-+    u32 id = hw_read32(fn_base + 0x00u);
-+    if (id == 0u || id == 0xFFFFFFFFu)
-+        return;
++    if (max_bus > HV_WIN_ECAM_MSI_MAX_BUS)
++        max_bus = HV_WIN_ECAM_MSI_MAX_BUS;
 +
-+    u32 status_cmd = hw_read32(fn_base + 0x04u);
-+    if (!((status_cmd >> 16) & (1u << 4))) {
-+        st->probed = true;
-+        return;
++    while (max_bus >= 2u && (((u64)(max_bus + 1u) << 20) > ecam_size))
++        max_bus--;
++
++    g_ecam_msi_base = ecam_base;
++    g_ecam_msi_size = ecam_size;
++    g_ecam_msi_max_bus = max_bus;
++}
++
++u32 hv_win_pcie_ecam_msi_get_max_bus(void)
++{
++    return g_ecam_msi_max_bus;
++}
++
++u32 hv_win_pcie_ecam_msi_get_slot_count(void)
++{
++    return g_ecam_msi_slot_count;
++}
++
++static struct hv_win_ecam_msi_fn *hv_win_ecam_msi_lookup_or_probe(u16 bdf, u64 fn_base)
++{
++    for (u32 i = 0u; i < g_ecam_msi_slot_count; i++) {
++        if (g_ecam_msi_slots[i].used && g_ecam_msi_slots[i].bdf == bdf)
++            return &g_ecam_msi_slots[i];
 +    }
 +
-+    u32 cap = hw_read32(fn_base + 0x34u) & 0xFCu;
++    u32 id = ecam_read32(fn_base + 0x00u);
++    if (id == 0u || id == 0xFFFFFFFFu)
++        return NULL;
++
++    if (g_ecam_msi_slot_count >= HV_WIN_ECAM_MSI_MAX_SLOTS)
++        return NULL;
++
++    struct hv_win_ecam_msi_fn *st = &g_ecam_msi_slots[g_ecam_msi_slot_count++];
++    memset(st, 0, sizeof(*st));
++    st->used = true;
++    st->bdf = bdf;
++
++    u32 status_cmd = ecam_read32(fn_base + 0x04u);
++    if (!((status_cmd >> 16) & (1u << 4))) {
++        st->probed = true;
++        return st;
++    }
++
++    u32 cap = ecam_read32(fn_base + 0x34u) & 0xFCu;
 +    for (u32 hops = 0; hops < 48u && cap >= 0x40u && cap < 0xFCu; hops++) {
-+        u32 hdr = hw_read32(fn_base + cap);
++        u32 hdr = ecam_read32(fn_base + cap);
 +        if (hdr == 0u || hdr == 0xFFFFFFFFu)
 +            break;
 +        if ((hdr & 0xFFu) == 0x05u) {
@@ -12602,27 +12912,38 @@ index 0000000..e9a0452
 +        cap = next;
 +    }
 +    st->probed = true;
++    return st;
 +}
 +
-+static bool hv_win_pcie_ecam_msi_hook(struct exc_info *ctx, u64 addr, u64 *val, bool write,
-+                                      int width)
++bool hv_win_pcie_ecam_msi_access(struct exc_info *ctx, u64 addr, u64 *val, bool write, int width)
 +{
-+    if (!val || width < 0 || width > 3 || g_ecam_msi_hook_base == 0 ||
-+        addr < g_ecam_msi_hook_base ||
-+        addr >= g_ecam_msi_hook_base + (HV_WIN_ECAM_MSI_MAX_FNS * 0x1000ULL)) {
-+        return hv_pa_rw(ctx, addr, val, write, width);
++    if (!val || width < 0 || width > 3 || g_ecam_msi_base == 0ULL || addr < g_ecam_msi_base ||
++        addr >= g_ecam_msi_base + g_ecam_msi_size) {
++        return ecam_raw_rw(ctx, addr, val, write, width);
 +    }
 +
-+    u32 rel = (u32)(addr - g_ecam_msi_hook_base);
-+    u32 fn = rel >> 12;
-+    u32 off = rel & 0xFFFu;
++    u64 rel = addr - g_ecam_msi_base;
++    u32 bus = (u32)(rel >> 20);
++    u32 dev = (u32)((rel >> 15) & 0x1Fu);
++    u32 fn = (u32)((rel >> 12) & 0x7u);
++    u32 off = (u32)(rel & 0xFFFu);
 +    u32 size = 1u << width;
-+    u64 fn_base = g_ecam_msi_hook_base + ((u64)fn << 12);
 +
-+    hv_win_ecam_msi_probe_fn(fn, fn_base);
-+    struct hv_win_ecam_msi_fn *st = &g_ecam_msi_fns[fn];
-+    if (st->msi_cap == 0u)
-+        return hv_pa_rw(ctx, addr, val, write, width);
++    /* Never intercept Bus 0 Root Ports or buses past the configured multi-bus ceiling. */
++    if (bus == 0u || bus > g_ecam_msi_max_bus)
++        return ecam_raw_rw(ctx, addr, val, write, width);
++
++    /* MSI capability registers reside strictly at offset >= 0x44 (cap >= 0x40, ADDR_LO at +0x04).
++     * Fast-path standard Type 0/1 header accesses so bus enumeration never triggers extra probes. */
++    if (off + size <= 0x44u)
++        return ecam_raw_rw(ctx, addr, val, write, width);
++
++    u16 bdf = (u16)((bus << 8) | (dev << 3) | fn);
++    u64 fn_base = g_ecam_msi_base + ((u64)bus << 20) + ((u64)dev << 15) + ((u64)fn << 12);
++
++    struct hv_win_ecam_msi_fn *st = hv_win_ecam_msi_lookup_or_probe(bdf, fn_base);
++    if (!st || st->msi_cap == 0u)
++        return ecam_raw_rw(ctx, addr, val, write, width);
 +
 +    u32 addr_lo_off = (u32)st->msi_cap + 0x04u;
 +    u32 data_off = (u32)st->msi_cap + (st->is_64bit ? 0x0Cu : 0x08u);
@@ -12630,7 +12951,7 @@ index 0000000..e9a0452
 +    bool hit_addr = (off < addr_lo_off + 4u) && (off + size > addr_lo_off);
 +    bool hit_data = (off < data_off + 2u) && (off + size > data_off);
 +    if (!hit_addr && !hit_data)
-+        return hv_pa_rw(ctx, addr, val, write, width);
++        return ecam_raw_rw(ctx, addr, val, write, width);
 +
 +    const struct hv_win_pcie_status *pst = hv_win_pcie_get_status();
 +    u32 spi_base = (pst && pst->msi_registered && pst->msi_spi_base) ? pst->msi_spi_base
@@ -12638,7 +12959,7 @@ index 0000000..e9a0452
 +    u32 spi_count = (pst && pst->msi_registered && pst->msi_spi_count) ? pst->msi_spi_count : 32u;
 +
 +    if (!write) {
-+        if (!hv_pa_read(ctx, addr, val, width))
++        if (!ecam_raw_read(ctx, addr, val, width))
 +            return false;
 +        u64 out = *val;
 +        for (u32 b = 0; b < size; b++) {
@@ -12658,7 +12979,7 @@ index 0000000..e9a0452
 +    /* Handle guest writes overlapping MSI_ADDR_LO (+0x04) and/or MSI_DATA (+0x08/+0x0C). */
 +    u64 in = *val;
 +    if (hit_addr) {
-+        u32 cur_lo = st->addr_xlat ? st->guest_addr_lo : hw_read32(fn_base + addr_lo_off);
++        u32 cur_lo = st->addr_xlat ? st->guest_addr_lo : ecam_read32(fn_base + addr_lo_off);
 +        for (u32 b = 0; b < size; b++) {
 +            u32 boff = off + b;
 +            if (boff >= addr_lo_off && boff < addr_lo_off + 4u) {
@@ -12670,12 +12991,12 @@ index 0000000..e9a0452
 +        u32 hw_lo = hv_win_pcie_msi_guest_addr_to_hw(cur_lo, g_ecam_msi_doorbell_lo);
 +        st->addr_xlat = (hw_lo != cur_lo);
 +        st->guest_addr_lo = cur_lo;
-+        hw_write32(fn_base + addr_lo_off, hw_lo);
++        ecam_write32(fn_base + addr_lo_off, hw_lo);
 +
 +        /* If an 8-byte write spanned MSI_ADDR_LO + MSI_ADDR_HI, forward the high dword too. */
 +        if (off + size > addr_lo_off + 4u && !hit_data) {
 +            u32 hi_off = addr_lo_off + 4u;
-+            u32 cur_hi = hw_read32(fn_base + hi_off);
++            u32 cur_hi = ecam_read32(fn_base + hi_off);
 +            for (u32 b = 0; b < size; b++) {
 +                u32 boff = off + b;
 +                if (boff >= hi_off && boff < hi_off + 4u) {
@@ -12684,12 +13005,12 @@ index 0000000..e9a0452
 +                    cur_hi = (cur_hi & ~(0xFFu << shift)) | (gb << shift);
 +                }
 +            }
-+            hw_write32(fn_base + hi_off, cur_hi);
++            ecam_write32(fn_base + hi_off, cur_hi);
 +        }
 +    }
 +
 +    if (hit_data) {
-+        u32 hw_word = hw_read32(fn_base + data_off);
++        u32 hw_word = ecam_read32(fn_base + data_off);
 +        u32 cur_word =
 +            st->data_xlat ? ((hw_word & 0xFFFF0000u) | (u32)st->guest_data) : hw_word;
 +        for (u32 b = 0; b < size; b++) {
@@ -12706,21 +13027,30 @@ index 0000000..e9a0452
 +        st->guest_data = guest_d;
 +        if (width == 1 && off == data_off) {
 +            u64 v16 = (u64)hw_d;
-+            (void)hv_pa_write(ctx, fn_base + data_off, &v16, 1);
++            (void)ecam_raw_write(ctx, fn_base + data_off, &v16, 1);
 +        } else {
-+            hw_write32(fn_base + data_off, (cur_word & 0xFFFF0000u) | (u32)hw_d);
++            ecam_write32(fn_base + data_off, (cur_word & 0xFFFF0000u) | (u32)hw_d);
 +        }
 +        if (!st->logged && (st->addr_xlat || st->data_xlat)) {
 +            st->logged = true;
-+            printf("HV WIN PCIE: ECAM 01:00.%u MSI translate cap=0x%02x(64b=%u) "
++#ifndef HV_WIN_HOST_TEST
++            printf("HV WIN PCIE: ECAM %02x:%02x.%u MSI translate cap=0x%02x(64b=%u) "
 +                   "addr=0x%08x->0x%08x data=%u->%u\n",
-+                   fn, st->msi_cap, st->is_64bit ? 1u : 0u, st->guest_addr_lo,
++                   bus, dev, fn, st->msi_cap, st->is_64bit ? 1u : 0u, st->guest_addr_lo,
 +                   hv_win_pcie_msi_guest_addr_to_hw(st->guest_addr_lo, g_ecam_msi_doorbell_lo),
 +                   st->guest_data, hw_d);
++#endif
 +        }
 +    }
 +
 +    return true;
++}
++
++#ifndef HV_WIN_HOST_TEST
++static bool hv_win_pcie_ecam_msi_hook(struct exc_info *ctx, u64 addr, u64 *val, bool write,
++                                      int width)
++{
++    return hv_win_pcie_ecam_msi_access(ctx, addr, val, write, width);
 +}
 +struct apcie_adt_layout {
 +    const char *compat;
@@ -12952,6 +13282,7 @@ index 0000000..e9a0452
 +    struct hv_win_pcie_profile prof;
 +    u64 port_bases[HV_WIN_PCIE_MAX_PORTS];
 +    u32 num_ports = 0;
++    u32 discovered_max_bus = 1u;
 +
 +    memset(&prof, 0, sizeof(prof));
 +    memset(port_bases, 0, sizeof(port_bases));
@@ -13016,6 +13347,11 @@ index 0000000..e9a0452
 +                    shared = (int)prof.shared_regs;
 +                if (shared > 0)
 +                    prof.shared_regs = (u32)shared;
++
++                u32 br_len = 0u;
++                const u32 *br = adt_getprop(adt, arm_io, "bus-range", &br_len);
++                if (br && br_len >= 2u * sizeof(u32) && br[1] > discovered_max_bus)
++                    discovered_max_bus = br[1];
 +
 +                /* Discover all populated pci-bridge<p> ports on BOTH Gen1 (T8103/T8112, shared=6)
 +                 * and Gen2 (T602x/T603x/T8122/T8132/T604x, shared>=7) so port MSI registers are
@@ -13125,20 +13461,40 @@ index 0000000..e9a0452
 +               g_dart_xlate.active_sids, g_dart_xlate.dart_count);
 +    }
 +
-+    /* Install EL2 Bus-1 ECAM MSI translator (01:00.0..01:00.3): Windows GICv2m programs
-+     * MSI_ADDR=0xFFFFF040 and MSI_DATA=512+k while Apple APCIE expects 0xFFFFF000 and k. */
++    /* Install EL2 multi-bus ECAM MSI translator:
++     *   - Bus 1 (01:00.0..01:00.3, 16 KiB @ ecam+0x100000): Wi-Fi/BT (byte-for-byte preserved)
++     *   - Buses 2..max_bus (1 MiB each @ ecam+(bus<<20)): multi-port devices behind
++     *     pci-bridge1..N (M2 Pro/Max & M4 SDXC/Ethernet).
++     * Windows GICv2m programs MSI_ADDR=0xFFFFF040 and MSI_DATA=512+k while Apple APCIE expects
++     * 0xFFFFF000 and k. */
 +    if (prof.ecam_base && prof.ecam_size >= 0x104000ULL && st.msi_registered) {
-+        memset(g_ecam_msi_fns, 0, sizeof(g_ecam_msi_fns));
-+        g_ecam_msi_hook_base = prof.ecam_base + 0x100000ULL;
-+        g_ecam_msi_doorbell_lo = (u32)(prof.msi_doorbell ? prof.msi_doorbell : 0xFFFFF000ULL);
-+        if (hv_map_hook(g_ecam_msi_hook_base, hv_win_pcie_ecam_msi_hook, 0x4000ULL) < 0) {
++        u32 hook_max_bus = discovered_max_bus;
++        if (hook_max_bus < 2u && (num_ports >= 2u || prof.shared_regs >= 7u))
++            hook_max_bus = 8u;
++        u32 doorbell_lo = (u32)(prof.msi_doorbell ? prof.msi_doorbell : 0xFFFFF000ULL);
++        hv_win_pcie_ecam_msi_init(prof.ecam_base, prof.ecam_size, hook_max_bus, doorbell_lo);
++
++        u32 buses_hooked = 0u;
++        u64 bus1_base = prof.ecam_base + 0x100000ULL;
++        if (hv_map_hook(bus1_base, hv_win_pcie_ecam_msi_hook, 0x4000ULL) < 0) {
 +            printf("HV WIN PCIE: WARNING failed to install ECAM Bus-1 MSI hook at 0x%lx\n",
-+                   g_ecam_msi_hook_base);
-+            g_ecam_msi_hook_base = 0;
++                   bus1_base);
++            hv_win_pcie_ecam_msi_init(0ULL, 0ULL, 0u, 0u);
 +        } else {
-+            printf("HV WIN PCIE: ECAM Bus-1 MSI translator active at 0x%lx (0x%08x+0x40->0x%08x, "
-+                   "SPI %u+%u->0..%u)\n",
-+                   g_ecam_msi_hook_base, g_ecam_msi_doorbell_lo, g_ecam_msi_doorbell_lo,
++            buses_hooked = 1u;
++            u32 eff_max = hv_win_pcie_ecam_msi_get_max_bus();
++            for (u32 bus = 2u; bus <= eff_max; bus++) {
++                u64 bus_base = prof.ecam_base + ((u64)bus << 20);
++                if (hv_map_hook(bus_base, hv_win_pcie_ecam_msi_hook, 0x100000ULL) < 0) {
++                    printf("HV WIN PCIE: WARNING failed to install ECAM Bus-%u MSI hook at 0x%lx\n",
++                           bus, bus_base);
++                    break;
++                }
++                buses_hooked = bus;
++            }
++            printf("HV WIN PCIE: ECAM Bus 1..%u MSI translator active at 0x%lx "
++                   "(0x%08x+0x40->0x%08x, SPI %u+%u->0..%u)\n",
++                   buses_hooked, prof.ecam_base, g_ecam_msi_doorbell_lo, g_ecam_msi_doorbell_lo,
 +                   st.msi_spi_base, st.msi_spi_count,
 +                   st.msi_spi_count ? st.msi_spi_count - 1u : 0u);
 +        }
@@ -13156,10 +13512,10 @@ index 0000000..e9a0452
 +#endif
 diff --git a/src/hv/hv_win_pcie.h b/src/hv/hv_win_pcie.h
 new file mode 100644
-index 0000000..e67a50c
+index 0000000..6e097ef
 --- /dev/null
 +++ b/src/hv/hv_win_pcie.h
-@@ -0,0 +1,365 @@
+@@ -0,0 +1,374 @@
 +/* SPDX-License-Identifier: GPL-2.0-or-later OR MIT */
 +
 +#ifndef HV_WIN_PCIE_H
@@ -13493,6 +13849,15 @@ index 0000000..e67a50c
 + */
 +u32 hv_win_pcie_make_rid2sid(u8 bus, u8 dev, u8 fn, u16 sid);
 +
++/* Multi-bus ECAM MSI translator (Bus 1 Wi-Fi/BT + Bus 2+ behind pci-bridge1..N). */
++#define HV_WIN_ECAM_MSI_MAX_BUS   15u
++#define HV_WIN_ECAM_MSI_MAX_SLOTS 64u
++
++void hv_win_pcie_ecam_msi_init(u64 ecam_base, u64 ecam_size, u32 max_bus, u32 doorbell_lo);
++bool hv_win_pcie_ecam_msi_access(struct exc_info *ctx, u64 addr, u64 *val, bool write, int width);
++u32 hv_win_pcie_ecam_msi_get_max_bus(void);
++u32 hv_win_pcie_ecam_msi_get_slot_count(void);
++
 +/*
 + * Put every implemented stream of a T8110 DART instance into verified 16 KiB
 + * 2-level page-table translation mode (TCR = TRANSLATE_ENABLE, shared L1 TTBR),
@@ -13527,10 +13892,10 @@ index 0000000..e67a50c
 +#endif /* HV_WIN_PCIE_H */
 diff --git a/src/hv/hv_win_psci.c b/src/hv/hv_win_psci.c
 new file mode 100644
-index 0000000..82dd521
+index 0000000..64b4f7b
 --- /dev/null
 +++ b/src/hv/hv_win_psci.c
-@@ -0,0 +1,1476 @@
+@@ -0,0 +1,1480 @@
 +/* SPDX-License-Identifier: GPL-2.0-or-later OR MIT */
 +
 +#include "hv_win_psci.h"
@@ -13585,6 +13950,7 @@ index 0000000..82dd521
 +#include "hv_win_aop.h"
 +#include "hv_win_mtp.h"
 +#include "hv_win_sleep.h"
++#include "hv_win_tpm.h"
 +#include "hv_win_vgic.h"
 +#include "hv_win_vuart.h"
 +#include "hv_win_xhci.h"
@@ -13726,6 +14092,7 @@ index 0000000..82dd521
 +        hv_win_xhci_quiesce();
 +        hv_win_mtp_quiesce();
 +        hv_win_ans_quiesce();
++        (void)hv_win_tpm_flush_backing_store();
 +        iodev_console_flush();
 +
 +        smc_dev_t *smc = hv_win_get_shared_smc();
@@ -13774,6 +14141,7 @@ index 0000000..82dd521
 +        hv_win_xhci_quiesce();
 +        hv_win_mtp_quiesce();
 +        hv_win_ans_quiesce();
++        (void)hv_win_tpm_flush_backing_store();
 +        printf("HV WIN PSCI: devices quiesced; triggering hardware WDT reboot\n");
 +        flush_and_reboot();
 +    }
@@ -14090,6 +14458,7 @@ index 0000000..82dd521
 +    hv_win_xhci_suspend_soft();
 +    hv_win_mtp_quiesce();
 +    hv_win_ans_suspend();
++    (void)hv_win_tpm_flush_backing_store();
 +
 +    /* Blank display & keyboard backlight cleanly during S0ix without breaking DCP:
 +     *   - Always save/zero keyboard backlight and blank 30-bit HW FB (guest shadow BGRX8 stays intact).
@@ -15936,10 +16305,10 @@ index 0000000..de6d986
 +#endif /* HV_WIN_SLEEP_H */
 diff --git a/src/hv/hv_win_tpm.c b/src/hv/hv_win_tpm.c
 new file mode 100644
-index 0000000..82581ef
+index 0000000..3d70e80
 --- /dev/null
 +++ b/src/hv/hv_win_tpm.c
-@@ -0,0 +1,4289 @@
+@@ -0,0 +1,5556 @@
 +/* SPDX-License-Identifier: GPL-2.0-or-later OR MIT */
 +
 +#include "hv_win_tpm.h"
@@ -15947,8 +16316,10 @@ index 0000000..82581ef
 +#ifdef HV_WIN_HOST_TEST
 +#include <string.h>
 +#else
++#include "adt.h"
 +#include "cpu_regs.h"
 +#include "hv.h"
++#include "memory.h"
 +#include "string.h"
 +#include "utils.h"
 +#endif
@@ -15981,10 +16352,36 @@ index 0000000..82581ef
 +    p[3] = (u8)(v & 0xFFu);
 +}
 +
++static inline u64 tpm_be64_read(const u8 *p)
++{
++    return ((u64)tpm_be32_read(p) << 32) | (u64)tpm_be32_read(p + 4);
++}
++
 +static inline void tpm_be64_write(u8 *p, u64 v)
 +{
 +    tpm_be32_write(p, (u32)(v >> 32));
 +    tpm_be32_write(p + 4, (u32)(v & 0xFFFFFFFFu));
++}
++
++/* Self-contained IEEE 802.3 CRC32 (matches tinf_crc32 / zlib.crc32 bit-for-bit). */
++static const u32 k_tpm_crc32_tab[16] = {
++    0x00000000u, 0x1DB71064u, 0x3B6E20C8u, 0x26D930ACu, 0x76DC4190u, 0x6B6B51F4u,
++    0x4DB26158u, 0x5005713Cu, 0xEDB88320u, 0xF00F9344u, 0xD6D6A3E8u, 0xCB61B38Cu,
++    0x9B64C2B0u, 0x86D3D2D4u, 0xA00AE278u, 0xBDBDF21Cu,
++};
++
++u32 hv_win_tpm_crc32(const void *data, size_t len)
++{
++    const u8 *p = (const u8 *)data;
++    u32 crc = 0xFFFFFFFFu;
++    if (!p && len > 0u)
++        return 0u;
++    for (size_t i = 0; i < len; i++) {
++        crc ^= (u32)p[i];
++        crc = k_tpm_crc32_tab[crc & 0x0Fu] ^ (crc >> 4);
++        crc = k_tpm_crc32_tab[crc & 0x0Fu] ^ (crc >> 4);
++    }
++    return crc ^ 0xFFFFFFFFu;
 +}
 +
 +/* ============================================================================
@@ -16669,12 +17066,15 @@ index 0000000..82581ef
 +    u16 auth_len;
 +    u8 auth[64];
 +    u8 auth_policy[HV_WIN_TPM_MAX_NV_POLICY];
++    u8 data[HV_WIN_TPM_MAX_NV_DATA];
 +};
 +
 +struct hv_win_tpm_state {
 +    bool started;
 +    bool self_test_done;
 +    bool loc_assigned;
++    bool machine_id_bound;
++    bool nv_dirty;
 +    u32 active_loc;
 +    u32 seized_mask;
 +
@@ -16700,6 +17100,7 @@ index 0000000..82581ef
 +    u64 init_ticks;
 +    u64 prng_state;
 +    u64 prng_counter;
++    u64 nv_generation;
 +
 +    u8 owner_auth[64];
 +    u16 owner_auth_len;
@@ -16710,7 +17111,10 @@ index 0000000..82581ef
 +    u8 platform_auth[64];
 +    u16 platform_auth_len;
 +
-+    u8 device_seed[HV_WIN_TPM_SHA256_SIZE];
++    u8 ek_seed[HV_WIN_TPM_SHA256_SIZE];       /* Endorsement Primary Seed (EPS, machine-bound) */
++    u8 device_seed[HV_WIN_TPM_SHA256_SIZE];   /* Storage Primary Seed (SPS, rotates on Clear) */
++    u8 platform_seed[HV_WIN_TPM_SHA256_SIZE]; /* Platform Primary Seed (PPS) */
++    u8 null_seed[HV_WIN_TPM_SHA256_SIZE];     /* Ephemeral Null Hierarchy Seed (rotates on Startup) */
 +    u8 pcr[HV_WIN_TPM_PCR_COUNT][HV_WIN_TPM_SHA256_SIZE];
 +    struct tpm_session_slot sessions[HV_WIN_TPM_MAX_SESSIONS];
 +    struct tpm_object_slot transient[HV_WIN_TPM_MAX_TRANSIENT];
@@ -16721,7 +17125,23 @@ index 0000000..82581ef
 +    u8 data_buf[HV_WIN_TPM_DATA_BUF_SIZE];
 +};
 +
++struct tpm_saved_machine_id {
++    u64 ecid;
++    u32 chip_id;
++    u32 board_id;
++    u64 midr;
++    u8 serial[HV_WIN_TPM_MAX_ID_STR];
++    size_t serial_len;
++    u8 extra[HV_WIN_TPM_MAX_ID_STR];
++    size_t extra_len;
++};
++
 +static struct hv_win_tpm_state g_tpm;
++static bool g_has_machine_id;
++static struct tpm_saved_machine_id g_saved_machine_id;
++static u64 g_tpm_backing_pa;
++static u64 g_tpm_backing_size;
++static u64 g_ephemeral_seed_nonce;
 +#ifndef HV_WIN_HOST_TEST
 +static DECLARE_SPINLOCK(g_tpm_lock);
 +#endif
@@ -16785,9 +17205,740 @@ index 0000000..82581ef
 +    return s * 0x2545F4914F6CDD1DULL;
 +}
 +
++static bool tpm_machine_id_has_entropy(const struct hv_win_tpm_machine_id *id)
++{
++    if (!id)
++        return false;
++    if (id->ecid != 0ULL || id->chip_id != 0u || id->board_id != 0u || id->midr != 0ULL)
++        return true;
++    if (id->serial && id->serial_len > 0u)
++        return true;
++    if (id->extra && id->extra_len > 0u)
++        return true;
++    return false;
++}
++
++int hv_win_tpm_derive_machine_seed(const struct hv_win_tpm_machine_id *id,
++                                   u8 out_ek_seed[HV_WIN_TPM_SHA256_SIZE],
++                                   u8 out_sps_seed[HV_WIN_TPM_SHA256_SIZE],
++                                   u8 out_pps_seed[HV_WIN_TPM_SHA256_SIZE])
++{
++    if (!tpm_machine_id_has_entropy(id))
++        return -1;
++    if ((id->serial_len > 0u && !id->serial) || (id->extra_len > 0u && !id->extra))
++        return -1;
++
++    static const u8 k_salt[] = "ASiW-fTPM-2.0-HWID-EXTRACT-V2";
++    static const u8 k_info_eps[] = "ASiW-fTPM-EPS-V2\x01";
++    static const u8 k_info_sps[] = "ASiW-fTPM-SPS-V2\x01";
++    static const u8 k_info_pps[] = "ASiW-fTPM-PPS-V2\x01";
++
++    size_t ser_len = id->serial_len;
++    if (ser_len > HV_WIN_TPM_MAX_ID_STR)
++        ser_len = HV_WIN_TPM_MAX_ID_STR;
++    size_t ext_len = id->extra_len;
++    if (ext_len > HV_WIN_TPM_MAX_ID_STR)
++        ext_len = HV_WIN_TPM_MAX_ID_STR;
++
++    /* HKDF-Extract: PRK = HMAC-SHA256(salt, canonical framed machine identity) */
++    u8 hdr[32];
++    tpm_be64_write(hdr + 0u, id->ecid);
++    tpm_be32_write(hdr + 8u, id->chip_id);
++    tpm_be32_write(hdr + 12u, id->board_id);
++    tpm_be64_write(hdr + 16u, id->midr);
++    tpm_be32_write(hdr + 24u, (u32)ser_len);
++    tpm_be32_write(hdr + 28u, (u32)ext_len);
++
++    u8 prk[HV_WIN_TPM_SHA256_SIZE];
++    struct tpm_hmac_ctx mctx;
++    tpm_hmac_init(&mctx, TPM_ALG_SHA256, k_salt, sizeof(k_salt) - 1u);
++    tpm_hmac_update(&mctx, hdr, sizeof(hdr));
++    if (ser_len > 0u)
++        tpm_hmac_update(&mctx, id->serial, ser_len);
++    if (ext_len > 0u)
++        tpm_hmac_update(&mctx, id->extra, ext_len);
++    tpm_hmac_final(&mctx, prk);
++
++    /* HKDF-Expand: domain-separated EPS (Endorsement), SPS (Storage), PPS (Platform) */
++    if (out_ek_seed) {
++        tpm_hmac_init(&mctx, TPM_ALG_SHA256, prk, sizeof(prk));
++        tpm_hmac_update(&mctx, k_info_eps, sizeof(k_info_eps) - 1u);
++        tpm_hmac_final(&mctx, out_ek_seed);
++    }
++    if (out_sps_seed) {
++        tpm_hmac_init(&mctx, TPM_ALG_SHA256, prk, sizeof(prk));
++        tpm_hmac_update(&mctx, k_info_sps, sizeof(k_info_sps) - 1u);
++        tpm_hmac_final(&mctx, out_sps_seed);
++    }
++    if (out_pps_seed) {
++        tpm_hmac_init(&mctx, TPM_ALG_SHA256, prk, sizeof(prk));
++        tpm_hmac_update(&mctx, k_info_pps, sizeof(k_info_pps) - 1u);
++        tpm_hmac_final(&mctx, out_pps_seed);
++    }
++
++    memset(prk, 0, sizeof(prk));
++    return 0;
++}
++
++static void tpm_refresh_null_seed(void)
++{
++    u8 raw[32];
++    tpm_be64_write(raw + 0u, tpm_prng_next64());
++    tpm_be64_write(raw + 8u, tpm_prng_next64());
++    tpm_be64_write(raw + 16u, tpm_read_ticks());
++    tpm_be64_write(raw + 24u, ++g_ephemeral_seed_nonce);
++    hv_win_tpm_sha256(raw, sizeof(raw), g_tpm.null_seed);
++}
++
++static void tpm_derive_ephemeral_seeds(void)
++{
++    u8 entropy[48];
++    tpm_be64_write(entropy + 0u, g_tpm.init_ticks);
++    tpm_be64_write(entropy + 8u, tpm_prng_next64());
++    tpm_be64_write(entropy + 16u, tpm_prng_next64());
++    tpm_be64_write(entropy + 24u, ++g_ephemeral_seed_nonce);
++    tpm_be64_write(entropy + 32u, g_tpm.prng_state);
++    tpm_be64_write(entropy + 40u, tpm_read_ticks());
++
++    struct hv_win_tpm_machine_id ephem;
++    memset(&ephem, 0, sizeof(ephem));
++    ephem.ecid = tpm_prng_next64() | 1ULL;
++    ephem.extra = entropy;
++    ephem.extra_len = sizeof(entropy);
++    (void)hv_win_tpm_derive_machine_seed(&ephem, g_tpm.ek_seed, g_tpm.device_seed,
++                                         g_tpm.platform_seed);
++    g_tpm.machine_id_bound = false;
++}
++
++#ifndef HV_WIN_HOST_TEST
++static size_t tpm_trim_adt_str(const u8 *raw, u32 raw_len, u8 out[HV_WIN_TPM_MAX_ID_STR])
++{
++    if (!raw || raw_len == 0u)
++        return 0u;
++    size_t n = (raw_len > HV_WIN_TPM_MAX_ID_STR) ? HV_WIN_TPM_MAX_ID_STR : (size_t)raw_len;
++    while (n > 0u && raw[n - 1u] == 0u)
++        n--;
++    if (n > 0u)
++        memcpy(out, raw, n);
++    return n;
++}
++
++static bool tpm_bind_from_live_adt(void)
++{
++    struct tpm_saved_machine_id hw;
++    memset(&hw, 0, sizeof(hw));
++
++    hw.chip_id = chip_id;
++    hw.board_id = board_id;
++    hw.midr = mrs(MIDR_EL1);
++
++    if (adt) {
++        int chosen = adt_path_offset(adt, "/chosen");
++        if (chosen >= 0) {
++            u64 ecid = 0ULL;
++            if (ADT_GETPROP(adt, chosen, "unique-chip-id", &ecid) == sizeof(ecid))
++                hw.ecid = ecid;
++            u32 cid = 0u, bid = 0u;
++            if (ADT_GETPROP(adt, chosen, "chip-id", &cid) == sizeof(cid) && cid != 0u)
++                hw.chip_id = cid;
++            if (ADT_GETPROP(adt, chosen, "board-id", &bid) == sizeof(bid) && bid != 0u)
++                hw.board_id = bid;
++        }
++        u32 slen = 0u;
++        const u8 *ser = (const u8 *)adt_getprop(adt, 0, "serial-number", &slen);
++        hw.serial_len = tpm_trim_adt_str(ser, slen, hw.serial);
++
++        u32 elen = 0u;
++        const u8 *ext = (const u8 *)adt_getprop(adt, 0, "mlb-serial-number", &elen);
++        if (!ext || elen == 0u)
++            ext = (const u8 *)adt_getprop(adt, 0, "model", &elen);
++        hw.extra_len = tpm_trim_adt_str(ext, elen, hw.extra);
++    }
++
++    struct hv_win_tpm_machine_id view = {
++        .ecid = hw.ecid,
++        .chip_id = hw.chip_id,
++        .board_id = hw.board_id,
++        .midr = hw.midr,
++        .serial = hw.serial_len ? hw.serial : NULL,
++        .serial_len = hw.serial_len,
++        .extra = hw.extra_len ? hw.extra : NULL,
++        .extra_len = hw.extra_len,
++    };
++    if (hv_win_tpm_derive_machine_seed(&view, g_tpm.ek_seed, g_tpm.device_seed,
++                                       g_tpm.platform_seed) == 0) {
++        g_tpm.machine_id_bound = (hw.ecid != 0ULL || hw.serial_len > 0u);
++        return true;
++    }
++    return false;
++}
++#endif
++
++int hv_win_tpm_set_machine_identity(const struct hv_win_tpm_machine_id *id)
++{
++    if (!id) {
++        g_has_machine_id = false;
++        memset(&g_saved_machine_id, 0, sizeof(g_saved_machine_id));
++        tpm_derive_ephemeral_seeds();
++        return 0;
++    }
++    if (!tpm_machine_id_has_entropy(id))
++        return -1;
++    if ((id->serial_len > 0u && !id->serial) || (id->extra_len > 0u && !id->extra))
++        return -1;
++
++    struct tpm_saved_machine_id saved;
++    memset(&saved, 0, sizeof(saved));
++    saved.ecid = id->ecid;
++    saved.chip_id = id->chip_id;
++    saved.board_id = id->board_id;
++    saved.midr = id->midr;
++    saved.serial_len =
++        (id->serial_len > HV_WIN_TPM_MAX_ID_STR) ? HV_WIN_TPM_MAX_ID_STR : id->serial_len;
++    if (saved.serial_len > 0u)
++        memcpy(saved.serial, id->serial, saved.serial_len);
++    saved.extra_len =
++        (id->extra_len > HV_WIN_TPM_MAX_ID_STR) ? HV_WIN_TPM_MAX_ID_STR : id->extra_len;
++    if (saved.extra_len > 0u)
++        memcpy(saved.extra, id->extra, saved.extra_len);
++
++    struct hv_win_tpm_machine_id view = {
++        .ecid = saved.ecid,
++        .chip_id = saved.chip_id,
++        .board_id = saved.board_id,
++        .midr = saved.midr,
++        .serial = saved.serial_len ? saved.serial : NULL,
++        .serial_len = saved.serial_len,
++        .extra = saved.extra_len ? saved.extra : NULL,
++        .extra_len = saved.extra_len,
++    };
++    if (hv_win_tpm_derive_machine_seed(&view, g_tpm.ek_seed, g_tpm.device_seed,
++                                       g_tpm.platform_seed) != 0) {
++        return -1;
++    }
++    g_saved_machine_id = saved;
++    g_has_machine_id = true;
++    g_tpm.machine_id_bound = true;
++    return 0;
++}
++
++bool hv_win_tpm_is_machine_bound(void)
++{
++    return g_tpm.machine_id_bound;
++}
++
++#ifdef HV_WIN_HOST_TEST
++void hv_win_tpm_get_seeds_for_test(u8 out_ek[HV_WIN_TPM_SHA256_SIZE],
++                                   u8 out_sps[HV_WIN_TPM_SHA256_SIZE],
++                                   u8 out_pps[HV_WIN_TPM_SHA256_SIZE])
++{
++    if (out_ek)
++        memcpy(out_ek, g_tpm.ek_seed, HV_WIN_TPM_SHA256_SIZE);
++    if (out_sps)
++        memcpy(out_sps, g_tpm.device_seed, HV_WIN_TPM_SHA256_SIZE);
++    if (out_pps)
++        memcpy(out_pps, g_tpm.platform_seed, HV_WIN_TPM_SHA256_SIZE);
++}
++#endif
++
++static const u8 *tpm_hierarchy_seed(u32 hierarchy)
++{
++    switch (hierarchy) {
++        case TPM_RH_ENDORSEMENT:
++            return g_tpm.ek_seed;
++        case TPM_RH_PLATFORM:
++            return g_tpm.platform_seed;
++        case TPM_RH_NULL:
++            return g_tpm.null_seed;
++        case TPM_RH_OWNER:
++        default:
++            return g_tpm.device_seed;
++    }
++}
++
++bool hv_win_tpm_is_dirty(void)
++{
++    return g_tpm.nv_dirty;
++}
++
++void hv_win_tpm_clear_dirty(void)
++{
++    g_tpm.nv_dirty = false;
++}
++
++u64 hv_win_tpm_get_generation(void)
++{
++    return g_tpm.nv_generation;
++}
++
++int hv_win_tpm_set_backing_store(u64 phys_addr, u64 size)
++{
++    if (phys_addr == 0ULL) {
++        g_tpm_backing_pa = 0ULL;
++        g_tpm_backing_size = 0ULL;
++        return 0;
++    }
++    if (size < HV_WIN_TPM_SNAP_HDR_SIZE || size > (1ULL << 20))
++        return -1;
++    g_tpm_backing_pa = phys_addr;
++    g_tpm_backing_size = size;
++    return 0;
++}
++
++static void tpm_compute_snap_machine_tag(const u8 ek_seed[HV_WIN_TPM_SHA256_SIZE],
++                                         u8 out_tag[HV_WIN_TPM_SHA256_SIZE])
++{
++    static const u8 k_tag_dom[] = "ASiW-fTPM-SNAP-BIND-V1";
++    struct tpm_hmac_ctx mctx;
++    tpm_hmac_init(&mctx, TPM_ALG_SHA256, k_tag_dom, sizeof(k_tag_dom) - 1u);
++    tpm_hmac_update(&mctx, ek_seed, HV_WIN_TPM_SHA256_SIZE);
++    tpm_hmac_final(&mctx, out_tag);
++}
++
++size_t hv_win_tpm_snapshot_size(void)
++{
++    size_t payload = 0u;
++    payload += HV_WIN_TPM_SHA256_SIZE * 3u; /* ek_seed + device_seed + platform_seed */
++    payload += 24u; /* permanent, lockout_counter, max_auth_fail, interval, recovery, reset_count */
++    payload += 2u + (size_t)g_tpm.owner_auth_len;
++    payload += 2u + (size_t)g_tpm.endorsement_auth_len;
++    payload += 2u + (size_t)g_tpm.lockout_auth_len;
++    payload += 4u; /* pers_count (2) + nv_count (2) */
++
++    for (u32 i = 0u; i < HV_WIN_TPM_MAX_PERSISTENT; i++) {
++        const struct tpm_object_slot *o = &g_tpm.persistent[i];
++        if (!o->in_use)
++            continue;
++        payload += 18u + (size_t)o->auth_len + (size_t)o->pub_size + (size_t)o->name_size +
++                   (size_t)o->qname_size;
++    }
++    for (u32 i = 0u; i < HV_WIN_TPM_MAX_NV; i++) {
++        const struct tpm_nv_slot *nv = &g_tpm.nv_slots[i];
++        if (!nv->in_use)
++            continue;
++        payload += 16u + (size_t)nv->policy_len + (size_t)nv->auth_len + (size_t)nv->data_size;
++    }
++    return (size_t)HV_WIN_TPM_SNAP_HDR_SIZE + payload;
++}
++
++int hv_win_tpm_snapshot_save(u8 *out_buf, size_t out_cap, size_t *out_len)
++{
++    if (!out_buf || !out_len)
++        return -1;
++
++    size_t total = hv_win_tpm_snapshot_size();
++    if (total > HV_WIN_TPM_SNAP_MAX_SIZE || total > out_cap)
++        return -1;
++
++    size_t pos = HV_WIN_TPM_SNAP_HDR_SIZE;
++    memcpy(out_buf + pos, g_tpm.ek_seed, HV_WIN_TPM_SHA256_SIZE);
++    pos += HV_WIN_TPM_SHA256_SIZE;
++    memcpy(out_buf + pos, g_tpm.device_seed, HV_WIN_TPM_SHA256_SIZE);
++    pos += HV_WIN_TPM_SHA256_SIZE;
++    memcpy(out_buf + pos, g_tpm.platform_seed, HV_WIN_TPM_SHA256_SIZE);
++    pos += HV_WIN_TPM_SHA256_SIZE;
++
++    tpm_be32_write(out_buf + pos, g_tpm.permanent);
++    pos += 4u;
++    tpm_be32_write(out_buf + pos, g_tpm.lockout_counter);
++    pos += 4u;
++    tpm_be32_write(out_buf + pos, g_tpm.max_auth_fail);
++    pos += 4u;
++    tpm_be32_write(out_buf + pos, g_tpm.lockout_interval);
++    pos += 4u;
++    tpm_be32_write(out_buf + pos, g_tpm.lockout_recovery);
++    pos += 4u;
++    tpm_be32_write(out_buf + pos, g_tpm.reset_count);
++    pos += 4u;
++
++    tpm_be16_write(out_buf + pos, g_tpm.owner_auth_len);
++    pos += 2u;
++    if (g_tpm.owner_auth_len > 0u) {
++        memcpy(out_buf + pos, g_tpm.owner_auth, g_tpm.owner_auth_len);
++        pos += g_tpm.owner_auth_len;
++    }
++    tpm_be16_write(out_buf + pos, g_tpm.endorsement_auth_len);
++    pos += 2u;
++    if (g_tpm.endorsement_auth_len > 0u) {
++        memcpy(out_buf + pos, g_tpm.endorsement_auth, g_tpm.endorsement_auth_len);
++        pos += g_tpm.endorsement_auth_len;
++    }
++    tpm_be16_write(out_buf + pos, g_tpm.lockout_auth_len);
++    pos += 2u;
++    if (g_tpm.lockout_auth_len > 0u) {
++        memcpy(out_buf + pos, g_tpm.lockout_auth, g_tpm.lockout_auth_len);
++        pos += g_tpm.lockout_auth_len;
++    }
++
++    u16 pers_cnt = 0u, nv_cnt = 0u;
++    for (u32 i = 0u; i < HV_WIN_TPM_MAX_PERSISTENT; i++)
++        pers_cnt += g_tpm.persistent[i].in_use ? 1u : 0u;
++    for (u32 i = 0u; i < HV_WIN_TPM_MAX_NV; i++)
++        nv_cnt += g_tpm.nv_slots[i].in_use ? 1u : 0u;
++
++    tpm_be16_write(out_buf + pos, pers_cnt);
++    pos += 2u;
++    tpm_be16_write(out_buf + pos, nv_cnt);
++    pos += 2u;
++
++    for (u32 i = 0u; i < HV_WIN_TPM_MAX_PERSISTENT; i++) {
++        const struct tpm_object_slot *o = &g_tpm.persistent[i];
++        if (!o->in_use)
++            continue;
++        tpm_be32_write(out_buf + pos, o->handle);
++        pos += 4u;
++        tpm_be32_write(out_buf + pos, o->hierarchy);
++        pos += 4u;
++        tpm_be16_write(out_buf + pos, o->name_alg);
++        pos += 2u;
++        tpm_be16_write(out_buf + pos, o->auth_len);
++        pos += 2u;
++        tpm_be16_write(out_buf + pos, o->pub_size);
++        pos += 2u;
++        tpm_be16_write(out_buf + pos, o->name_size);
++        pos += 2u;
++        tpm_be16_write(out_buf + pos, o->qname_size);
++        pos += 2u;
++        if (o->auth_len > 0u) {
++            memcpy(out_buf + pos, o->auth, o->auth_len);
++            pos += o->auth_len;
++        }
++        if (o->pub_size > 0u) {
++            memcpy(out_buf + pos, o->pub_area, o->pub_size);
++            pos += o->pub_size;
++        }
++        if (o->name_size > 0u) {
++            memcpy(out_buf + pos, o->name, o->name_size);
++            pos += o->name_size;
++        }
++        if (o->qname_size > 0u) {
++            memcpy(out_buf + pos, o->qname, o->qname_size);
++            pos += o->qname_size;
++        }
++    }
++
++    for (u32 i = 0u; i < HV_WIN_TPM_MAX_NV; i++) {
++        const struct tpm_nv_slot *nv = &g_tpm.nv_slots[i];
++        if (!nv->in_use)
++            continue;
++        tpm_be32_write(out_buf + pos, nv->nv_index);
++        pos += 4u;
++        tpm_be16_write(out_buf + pos, nv->name_alg);
++        pos += 2u;
++        tpm_be32_write(out_buf + pos, nv->attributes);
++        pos += 4u;
++        tpm_be16_write(out_buf + pos, nv->policy_len);
++        pos += 2u;
++        tpm_be16_write(out_buf + pos, nv->auth_len);
++        pos += 2u;
++        tpm_be16_write(out_buf + pos, nv->data_size);
++        pos += 2u;
++        if (nv->policy_len > 0u) {
++            memcpy(out_buf + pos, nv->auth_policy, nv->policy_len);
++            pos += nv->policy_len;
++        }
++        if (nv->auth_len > 0u) {
++            memcpy(out_buf + pos, nv->auth, nv->auth_len);
++            pos += nv->auth_len;
++        }
++        if (nv->data_size > 0u) {
++            memcpy(out_buf + pos, nv->data, nv->data_size);
++            pos += nv->data_size;
++        }
++    }
++
++    if (pos != total)
++        return -1;
++
++    u32 payload_size = (u32)(total - HV_WIN_TPM_SNAP_HDR_SIZE);
++    u32 flags = g_tpm.machine_id_bound ? HV_WIN_TPM_SNAP_FLAG_MACHINE_BOUND : 0u;
++    memcpy(out_buf + 0u, HV_WIN_TPM_SNAP_MAGIC, 8u);
++    tpm_be16_write(out_buf + 8u, HV_WIN_TPM_SNAP_VERSION);
++    tpm_be16_write(out_buf + 10u, HV_WIN_TPM_SNAP_HDR_SIZE);
++    tpm_be32_write(out_buf + 12u, flags);
++    tpm_be32_write(out_buf + 16u, payload_size);
++    tpm_be32_write(out_buf + 20u, 0u); /* CRC32 placeholder */
++    tpm_be64_write(out_buf + 24u, g_tpm.nv_generation);
++    tpm_compute_snap_machine_tag(g_tpm.ek_seed, out_buf + 32u);
++
++    u32 crc = hv_win_tpm_crc32(out_buf, total);
++    tpm_be32_write(out_buf + 20u, crc);
++    *out_len = total;
++    return 0;
++}
++
++static int tpm_snap_parse_pass(const u8 *in_buf, size_t in_len, bool apply)
++{
++    size_t pos = HV_WIN_TPM_SNAP_HDR_SIZE;
++    if (in_len - pos < HV_WIN_TPM_SHA256_SIZE * 3u + 24u)
++        return -3;
++
++    const u8 *ek_p = in_buf + pos;
++    pos += HV_WIN_TPM_SHA256_SIZE;
++    const u8 *sps_p = in_buf + pos;
++    pos += HV_WIN_TPM_SHA256_SIZE;
++    const u8 *pps_p = in_buf + pos;
++    pos += HV_WIN_TPM_SHA256_SIZE;
++
++    u8 exp_tag[HV_WIN_TPM_SHA256_SIZE];
++    tpm_compute_snap_machine_tag(ek_p, exp_tag);
++    if (memcmp(exp_tag, in_buf + 32u, HV_WIN_TPM_SHA256_SIZE) != 0)
++        return -3;
++
++    u32 permanent = tpm_be32_read(in_buf + pos);
++    pos += 4u;
++    u32 lockout_counter = tpm_be32_read(in_buf + pos);
++    pos += 4u;
++    u32 max_auth_fail = tpm_be32_read(in_buf + pos);
++    pos += 4u;
++    u32 lockout_interval = tpm_be32_read(in_buf + pos);
++    pos += 4u;
++    u32 lockout_recovery = tpm_be32_read(in_buf + pos);
++    pos += 4u;
++    u32 reset_count = tpm_be32_read(in_buf + pos);
++    pos += 4u;
++
++    if (in_len - pos < 2u)
++        return -3;
++    u16 owner_len = tpm_be16_read(in_buf + pos);
++    pos += 2u;
++    if (owner_len > 64u || owner_len > in_len - pos)
++        return -3;
++    const u8 *owner_p = in_buf + pos;
++    pos += owner_len;
++
++    if (in_len - pos < 2u)
++        return -3;
++    u16 end_len = tpm_be16_read(in_buf + pos);
++    pos += 2u;
++    if (end_len > 64u || end_len > in_len - pos)
++        return -3;
++    const u8 *end_p = in_buf + pos;
++    pos += end_len;
++
++    if (in_len - pos < 2u)
++        return -3;
++    u16 lock_len = tpm_be16_read(in_buf + pos);
++    pos += 2u;
++    if (lock_len > 64u || lock_len > in_len - pos)
++        return -3;
++    const u8 *lock_p = in_buf + pos;
++    pos += lock_len;
++
++    if (in_len - pos < 4u)
++        return -3;
++    u16 pers_cnt = tpm_be16_read(in_buf + pos);
++    pos += 2u;
++    u16 nv_cnt = tpm_be16_read(in_buf + pos);
++    pos += 2u;
++    if (pers_cnt > HV_WIN_TPM_MAX_PERSISTENT || nv_cnt > HV_WIN_TPM_MAX_NV)
++        return -3;
++
++    if (apply) {
++        u32 flags = tpm_be32_read(in_buf + 12u);
++        memcpy(g_tpm.ek_seed, ek_p, HV_WIN_TPM_SHA256_SIZE);
++        memcpy(g_tpm.device_seed, sps_p, HV_WIN_TPM_SHA256_SIZE);
++        memcpy(g_tpm.platform_seed, pps_p, HV_WIN_TPM_SHA256_SIZE);
++        g_tpm.machine_id_bound = (flags & HV_WIN_TPM_SNAP_FLAG_MACHINE_BOUND) != 0u;
++        g_tpm.permanent = permanent;
++        g_tpm.lockout_counter = lockout_counter;
++        g_tpm.max_auth_fail = max_auth_fail ? max_auth_fail : 32u;
++        g_tpm.lockout_interval = lockout_interval ? lockout_interval : 1000u;
++        g_tpm.lockout_recovery = lockout_recovery ? lockout_recovery : 1000u;
++        g_tpm.reset_count = reset_count;
++        g_tpm.nv_generation = tpm_be64_read(in_buf + 24u);
++
++        memset(g_tpm.owner_auth, 0, sizeof(g_tpm.owner_auth));
++        g_tpm.owner_auth_len = owner_len;
++        if (owner_len > 0u)
++            memcpy(g_tpm.owner_auth, owner_p, owner_len);
++        memset(g_tpm.endorsement_auth, 0, sizeof(g_tpm.endorsement_auth));
++        g_tpm.endorsement_auth_len = end_len;
++        if (end_len > 0u)
++            memcpy(g_tpm.endorsement_auth, end_p, end_len);
++        memset(g_tpm.lockout_auth, 0, sizeof(g_tpm.lockout_auth));
++        g_tpm.lockout_auth_len = lock_len;
++        if (lock_len > 0u)
++            memcpy(g_tpm.lockout_auth, lock_p, lock_len);
++
++        memset(g_tpm.persistent, 0, sizeof(g_tpm.persistent));
++        memset(g_tpm.nv_slots, 0, sizeof(g_tpm.nv_slots));
++    }
++
++    for (u16 i = 0u; i < pers_cnt; i++) {
++        if (in_len - pos < 18u)
++            return -3;
++        u32 handle = tpm_be32_read(in_buf + pos);
++        pos += 4u;
++        u32 hierarchy = tpm_be32_read(in_buf + pos);
++        pos += 4u;
++        u16 name_alg = tpm_be16_read(in_buf + pos);
++        pos += 2u;
++        u16 auth_len = tpm_be16_read(in_buf + pos);
++        pos += 2u;
++        u16 pub_size = tpm_be16_read(in_buf + pos);
++        pos += 2u;
++        u16 name_size = tpm_be16_read(in_buf + pos);
++        pos += 2u;
++        u16 qname_size = tpm_be16_read(in_buf + pos);
++        pos += 2u;
++
++        if (((handle >> 24) & 0xFFu) != TPM_HT_PERSISTENT ||
++            (name_alg != TPM_ALG_SHA256 && name_alg != TPM_ALG_SHA1) || auth_len > 64u ||
++            pub_size == 0u || pub_size > HV_WIN_TPM_MAX_PUB_AREA ||
++            name_size > HV_WIN_TPM_MAX_NAME_SIZE || qname_size > HV_WIN_TPM_MAX_NAME_SIZE) {
++            return -3;
++        }
++        size_t need = (size_t)auth_len + (size_t)pub_size + (size_t)name_size + (size_t)qname_size;
++        if (need > in_len - pos)
++            return -3;
++
++        if (apply) {
++            struct tpm_object_slot *o = &g_tpm.persistent[i];
++            o->in_use = true;
++            o->handle = handle;
++            o->hierarchy = hierarchy;
++            o->name_alg = name_alg;
++            o->auth_len = auth_len;
++            o->pub_size = pub_size;
++            o->name_size = name_size;
++            o->qname_size = qname_size;
++            if (auth_len > 0u)
++                memcpy(o->auth, in_buf + pos, auth_len);
++            memcpy(o->pub_area, in_buf + pos + auth_len, pub_size);
++            if (name_size > 0u)
++                memcpy(o->name, in_buf + pos + auth_len + pub_size, name_size);
++            if (qname_size > 0u)
++                memcpy(o->qname, in_buf + pos + auth_len + pub_size + name_size, qname_size);
++        }
++        pos += need;
++    }
++
++    for (u16 i = 0u; i < nv_cnt; i++) {
++        if (in_len - pos < 16u)
++            return -3;
++        u32 nv_index = tpm_be32_read(in_buf + pos);
++        pos += 4u;
++        u16 name_alg = tpm_be16_read(in_buf + pos);
++        pos += 2u;
++        u32 attributes = tpm_be32_read(in_buf + pos);
++        pos += 4u;
++        u16 policy_len = tpm_be16_read(in_buf + pos);
++        pos += 2u;
++        u16 auth_len = tpm_be16_read(in_buf + pos);
++        pos += 2u;
++        u16 data_size = tpm_be16_read(in_buf + pos);
++        pos += 2u;
++
++        if (((nv_index >> 24) & 0xFFu) != TPM_HT_NV_INDEX ||
++            (name_alg != TPM_ALG_SHA256 && name_alg != TPM_ALG_SHA1) ||
++            policy_len > HV_WIN_TPM_MAX_NV_POLICY || auth_len > 64u || data_size == 0u ||
++            data_size > HV_WIN_TPM_MAX_NV_DATA) {
++            return -3;
++        }
++        size_t need = (size_t)policy_len + (size_t)auth_len + (size_t)data_size;
++        if (need > in_len - pos)
++            return -3;
++
++        if (apply) {
++            struct tpm_nv_slot *nv = &g_tpm.nv_slots[i];
++            nv->in_use = true;
++            nv->nv_index = nv_index;
++            nv->name_alg = name_alg;
++            nv->attributes = attributes;
++            nv->policy_len = policy_len;
++            nv->auth_len = auth_len;
++            nv->data_size = data_size;
++            if (policy_len > 0u)
++                memcpy(nv->auth_policy, in_buf + pos, policy_len);
++            if (auth_len > 0u)
++                memcpy(nv->auth, in_buf + pos + policy_len, auth_len);
++            memcpy(nv->data, in_buf + pos + policy_len + auth_len, data_size);
++        }
++        pos += need;
++    }
++
++    if (pos != in_len)
++        return -3;
++    if (apply)
++        g_tpm.nv_dirty = false;
++    return 0;
++}
++
++int hv_win_tpm_snapshot_load(const u8 *in_buf, size_t in_len)
++{
++    if (!in_buf || in_len < HV_WIN_TPM_SNAP_HDR_SIZE || in_len > HV_WIN_TPM_SNAP_MAX_SIZE)
++        return -1;
++    if (memcmp(in_buf, HV_WIN_TPM_SNAP_MAGIC, 8u) != 0)
++        return -1;
++
++    u16 version = tpm_be16_read(in_buf + 8u);
++    u16 hdr_sz = tpm_be16_read(in_buf + 10u);
++    u32 payload_sz = tpm_be32_read(in_buf + 16u);
++    u32 stored_crc = tpm_be32_read(in_buf + 20u);
++    if (version != HV_WIN_TPM_SNAP_VERSION || hdr_sz != HV_WIN_TPM_SNAP_HDR_SIZE ||
++        (size_t)hdr_sz + (size_t)payload_sz != in_len) {
++        return -1;
++    }
++
++    /* Verify IEEE 802.3 CRC32 over header (with crc32 zeroed) + payload without mutating in_buf */
++    u8 hdr_zero[HV_WIN_TPM_SNAP_HDR_SIZE];
++    memcpy(hdr_zero, in_buf, HV_WIN_TPM_SNAP_HDR_SIZE);
++    tpm_be32_write(hdr_zero + 20u, 0u);
++
++    u32 crc = 0xFFFFFFFFu;
++    for (size_t i = 0u; i < HV_WIN_TPM_SNAP_HDR_SIZE; i++) {
++        crc ^= (u32)hdr_zero[i];
++        crc = k_tpm_crc32_tab[crc & 0x0Fu] ^ (crc >> 4);
++        crc = k_tpm_crc32_tab[crc & 0x0Fu] ^ (crc >> 4);
++    }
++    for (size_t i = HV_WIN_TPM_SNAP_HDR_SIZE; i < in_len; i++) {
++        crc ^= (u32)in_buf[i];
++        crc = k_tpm_crc32_tab[crc & 0x0Fu] ^ (crc >> 4);
++        crc = k_tpm_crc32_tab[crc & 0x0Fu] ^ (crc >> 4);
++    }
++    crc ^= 0xFFFFFFFFu;
++    if (crc != stored_crc)
++        return -2;
++
++    /* Pass 1: full structural validation with zero mutation of g_tpm */
++    int rc = tpm_snap_parse_pass(in_buf, in_len, false);
++    if (rc != 0)
++        return rc;
++
++    /* Pass 2: atomic commit (guaranteed infallible after pass 1) */
++    return tpm_snap_parse_pass(in_buf, in_len, true);
++}
++
++int hv_win_tpm_flush_backing_store(void)
++{
++    if (g_tpm_backing_pa == 0ULL || g_tpm_backing_size < HV_WIN_TPM_SNAP_HDR_SIZE)
++        return 0;
++    if (!g_tpm.nv_dirty)
++        return 0;
++
++    u8 *dst = (u8 *)(uintptr_t)g_tpm_backing_pa;
++    size_t written = 0u;
++    int rc = hv_win_tpm_snapshot_save(dst, (size_t)g_tpm_backing_size, &written);
++    if (rc != 0)
++        return rc;
++
++#ifndef HV_WIN_HOST_TEST
++    dc_cvau_range(dst, written);
++#endif
++    g_tpm.nv_dirty = false;
++    return 0;
++}
++
++static void tpm_mark_persistent_dirty(void)
++{
++    g_tpm.nv_generation++;
++    g_tpm.nv_dirty = true;
++    (void)hv_win_tpm_flush_backing_store();
++}
++
 +void hv_win_tpm_reset(void)
 +{
-+    static const u8 k_seed_domain[] = "ASiW-fTPM-2.0-PRIMARY-SEED-V1";
 +    memset(&g_tpm, 0, sizeof(g_tpm));
 +    g_tpm.permanent = 0x00000400u;     /* TPMA_PERMANENT.tpmGeneratedEPS */
 +    g_tpm.startup_clear = 0x8000000Fu; /* phEnable | shEnable | ehEnable | phEnableNV | orderly */
@@ -16798,7 +17949,33 @@ index 0000000..82581ef
 +    g_tpm.prng_state = tpm_splitmix64(g_tpm.init_ticks ^ 0x4150504C41536957ULL);
 +    if (g_tpm.prng_state == 0)
 +        g_tpm.prng_state = 0x5A17C0FFEE123456ULL;
-+    hv_win_tpm_sha256(k_seed_domain, sizeof(k_seed_domain) - 1u, g_tpm.device_seed);
++
++    if (g_has_machine_id) {
++        struct hv_win_tpm_machine_id view = {
++            .ecid = g_saved_machine_id.ecid,
++            .chip_id = g_saved_machine_id.chip_id,
++            .board_id = g_saved_machine_id.board_id,
++            .midr = g_saved_machine_id.midr,
++            .serial = g_saved_machine_id.serial_len ? g_saved_machine_id.serial : NULL,
++            .serial_len = g_saved_machine_id.serial_len,
++            .extra = g_saved_machine_id.extra_len ? g_saved_machine_id.extra : NULL,
++            .extra_len = g_saved_machine_id.extra_len,
++        };
++        if (hv_win_tpm_derive_machine_seed(&view, g_tpm.ek_seed, g_tpm.device_seed,
++                                           g_tpm.platform_seed) == 0) {
++            g_tpm.machine_id_bound = true;
++        } else {
++            tpm_derive_ephemeral_seeds();
++        }
++    } else {
++#ifndef HV_WIN_HOST_TEST
++        if (!tpm_bind_from_live_adt())
++            tpm_derive_ephemeral_seeds();
++#else
++        tpm_derive_ephemeral_seeds();
++#endif
++    }
++    tpm_refresh_null_seed();
 +}
 +
 +int hv_win_tpm_define_nv_index(u32 nv_index, u16 name_alg, u32 attributes, const u8 *auth_policy,
@@ -16811,6 +17988,8 @@ index 0000000..82581ef
 +    if (policy_len > HV_WIN_TPM_MAX_NV_POLICY)
 +        return -1;
 +    if (policy_len > 0 && !auth_policy)
++        return -1;
++    if (data_size == 0u || data_size > HV_WIN_TPM_MAX_NV_DATA)
 +        return -1;
 +
 +    struct tpm_nv_slot *free_slot = NULL;
@@ -16834,6 +18013,7 @@ index 0000000..82581ef
 +    free_slot->data_size = data_size;
 +    if (policy_len > 0)
 +        memcpy(free_slot->auth_policy, auth_policy, policy_len);
++    tpm_mark_persistent_dirty();
 +    return 0;
 +}
 +
@@ -16846,11 +18026,14 @@ index 0000000..82581ef
 +static const u32 k_tpm_commands[] = {
 +    TPM_CC_EVICT_CONTROL | (1u << 22) | (2u << 25),
 +    TPM_CC_HIERARCHY_CONTROL | (1u << 22) | (1u << 25),
++    TPM_CC_NV_UNDEFINE_SPACE | (1u << 22) | (2u << 25),
 +    TPM_CC_CLEAR | (1u << 22) | (1u << 25),
 +    TPM_CC_CLEAR_CONTROL | (1u << 22) | (1u << 25),
 +    TPM_CC_HIERARCHY_CHANGE_AUTH | (1u << 22) | (1u << 25),
++    TPM_CC_NV_DEFINE_SPACE | (1u << 22) | (1u << 25),
 +    TPM_CC_SET_PRIMARY_POLICY | (1u << 22) | (1u << 25),
 +    TPM_CC_CREATE_PRIMARY | (1u << 25) | (1u << 28),
++    TPM_CC_NV_WRITE | (1u << 22) | (2u << 25),
 +    TPM_CC_DICTIONARY_ATTACK_LOCK_RESET | (1u << 22) | (1u << 25),
 +    TPM_CC_DICTIONARY_ATTACK_PARAMETERS | (1u << 22) | (1u << 25),
 +    TPM_CC_INCREMENTAL_SELF_TEST,
@@ -17074,6 +18257,7 @@ index 0000000..82581ef
 +        g_tpm.platform_auth_len = 0u;
 +        g_tpm.pcr_update_counter = 0;
 +        g_tpm.reset_count++;
++        tpm_refresh_null_seed();
 +    } else {
 +        g_tpm.restart_count++;
 +    }
@@ -17098,6 +18282,7 @@ index 0000000..82581ef
 +    }
 +    g_tpm.last_shutdown_type = su;
 +    g_tpm.started = false;
++    (void)hv_win_tpm_flush_backing_store();
 +    tpm_write_ok_hdr(TPM_ST_NO_SESSIONS, 10u);
 +}
 +
@@ -18701,11 +19886,12 @@ index 0000000..82581ef
 +        return;
 +    }
 +
-+    /* Build deterministic outPublic in g_tpm.scratch_pub from device_seed + hierarchy + template */
++    /* Build deterministic outPublic in g_tpm.scratch_pub from per-hierarchy seed + template */
 +    memcpy(g_tpm.scratch_pub, buf + pub_start, prefix_len);
 +
++    const u8 *hier_seed = tpm_hierarchy_seed(primary_handle);
 +    u32 hlen = 0;
-+    memcpy(g_tpm.scratch_hash + hlen, g_tpm.device_seed, HV_WIN_TPM_SHA256_SIZE);
++    memcpy(g_tpm.scratch_hash + hlen, hier_seed, HV_WIN_TPM_SHA256_SIZE);
 +    hlen += HV_WIN_TPM_SHA256_SIZE;
 +    tpm_be32_write(g_tpm.scratch_hash + hlen, primary_handle);
 +    hlen += 4u;
@@ -18825,7 +20011,7 @@ index 0000000..82581ef
 +    if (primary_handle != TPM_RH_NULL) {
 +        u8 ticket_in[HV_WIN_TPM_SHA256_SIZE * 2u + HV_WIN_TPM_MAX_NAME_SIZE];
 +        u32 tlen = 0;
-+        memcpy(ticket_in + tlen, g_tpm.device_seed, HV_WIN_TPM_SHA256_SIZE);
++        memcpy(ticket_in + tlen, hier_seed, HV_WIN_TPM_SHA256_SIZE);
 +        tlen += HV_WIN_TPM_SHA256_SIZE;
 +        memcpy(ticket_in + tlen, creation_hash, chash_len);
 +        tlen += chash_len;
@@ -19048,6 +20234,7 @@ index 0000000..82581ef
 +        }
 +        *dst = *src;
 +        dst->handle = persistent_handle;
++        tpm_mark_persistent_dirty();
 +    } else if (obj_ht == TPM_HT_PERSISTENT) {
 +        if (object_handle != persistent_handle) {
 +            tpm_write_error(TPM_RC_HANDLE_2);
@@ -19059,6 +20246,7 @@ index 0000000..82581ef
 +            return;
 +        }
 +        memset(existing, 0, sizeof(*existing));
++        tpm_mark_persistent_dirty();
 +    } else {
 +        tpm_write_error(TPM_RC_HANDLE_2);
 +        return;
@@ -19279,10 +20467,18 @@ index 0000000..82581ef
 +                                           g_tpm.persistent[i].hierarchy == TPM_RH_ENDORSEMENT))
 +            memset(&g_tpm.persistent[i], 0, sizeof(g_tpm.persistent[i]));
 +    }
++    /* TPM 2.0 Part 3 Section 24.5.1: clear Owner-created NV indices; keep PLATFORMCREATE NV. */
++    for (u32 i = 0; i < HV_WIN_TPM_MAX_NV; i++) {
++        if (g_tpm.nv_slots[i].in_use &&
++            (g_tpm.nv_slots[i].attributes & TPMA_NV_PLATFORMCREATE) == 0u)
++            memset(&g_tpm.nv_slots[i], 0, sizeof(g_tpm.nv_slots[i]));
++    }
++    /* Rotate Storage Primary Seed (SPS); Endorsement Primary Seed (EPS) remains machine-bound. */
 +    u8 reseed[HV_WIN_TPM_SHA256_SIZE + 8u];
 +    memcpy(reseed, g_tpm.device_seed, HV_WIN_TPM_SHA256_SIZE);
 +    tpm_be64_write(reseed + HV_WIN_TPM_SHA256_SIZE, tpm_prng_next64());
 +    hv_win_tpm_sha256(reseed, sizeof(reseed), g_tpm.device_seed);
++    tpm_mark_persistent_dirty();
 +
 +    /* Unbound sessions use the cleared (empty) authValue in response HMAC; bound sessions
 +     * retain their sessionKey unchanged per TPM 2.0 Part 1 Section 19.6.5. */
@@ -19421,6 +20617,8 @@ index 0000000..82581ef
 +    parsed_auth.auth_val_len = eff_len;
 +    if (eff_len > 0u)
 +        memcpy(parsed_auth.auth_val, buf + pos, eff_len);
++    if (auth != TPM_RH_PLATFORM)
++        tpm_mark_persistent_dirty();
 +    tpm_write_empty_session_ok(tag, TPM_CC_HIERARCHY_CHANGE_AUTH, &parsed_auth);
 +}
 +
@@ -19600,7 +20798,299 @@ index 0000000..82581ef
 +    tpm_write_ok_hdr(TPM_ST_NO_SESSIONS, 10u);
 +}
 +
-+static void tpm_cmd_nv_read(u16 tag, u32 cmd_size)
++static u32 tpm_nv_check_access(const struct tpm_nv_slot *nv, u32 auth_handle, u16 tag,
++                               const struct tpm_parsed_auth *parsed_auth, bool is_write)
++{
++    bool is_policy = (tag == TPM_ST_SESSIONS && parsed_auth && parsed_auth->count > 0u &&
++                      ((parsed_auth->handles[0] >> 24) & 0xFFu) == TPM_HT_POLICY_SESS);
++
++    if (auth_handle == TPM_RH_PLATFORM) {
++        if ((g_tpm.startup_clear & (1u << 0)) == 0u)
++            return TPM_RC_HIERARCHY;
++        u32 req = is_write ? TPMA_NV_PPWRITE : TPMA_NV_PPREAD;
++        return (nv->attributes & req) ? TPM_RC_SUCCESS : TPM_RC_NV_AUTHORIZATION;
++    }
++    if (auth_handle == TPM_RH_OWNER) {
++        if ((g_tpm.startup_clear & (1u << 1)) == 0u)
++            return TPM_RC_HIERARCHY;
++        u32 req = is_write ? TPMA_NV_OWNERWRITE : TPMA_NV_OWNERREAD;
++        return (nv->attributes & req) ? TPM_RC_SUCCESS : TPM_RC_NV_AUTHORIZATION;
++    }
++    if (auth_handle == nv->nv_index) {
++        if (is_policy) {
++            u32 req = is_write ? TPMA_NV_POLICYWRITE : TPMA_NV_POLICYREAD;
++            if ((nv->attributes & req) == 0u)
++                return TPM_RC_NV_AUTHORIZATION;
++            const struct tpm_session_slot *s = tpm_find_session(parsed_auth->handles[0]);
++            if (!s)
++                return TPM_RC_HANDLE_S1;
++            if (nv->policy_len > 0u) {
++                if (s->policy_digest_len != nv->policy_len ||
++                    memcmp(s->policy_digest, nv->auth_policy, nv->policy_len) != 0)
++                    return TPM_RC_NV_AUTHORIZATION;
++            }
++            return TPM_RC_SUCCESS;
++        }
++        u32 req = is_write ? TPMA_NV_AUTHWRITE : TPMA_NV_AUTHREAD;
++        return (nv->attributes & req) ? TPM_RC_SUCCESS : TPM_RC_NV_AUTHORIZATION;
++    }
++    return TPM_RC_NV_AUTHORIZATION;
++}
++
++static void tpm_cmd_nv_define_space(u16 tag, u32 cmd_size)
++{
++    if (!g_tpm.started) {
++        tpm_write_error(TPM_RC_INITIALIZE);
++        return;
++    }
++    if (cmd_size < 18u) {
++        tpm_write_error(TPM_RC_COMMAND_SIZE);
++        return;
++    }
++    const u8 *buf = g_tpm.data_buf;
++    u32 pos = 10u;
++    u32 auth_handle = tpm_be32_read(buf + pos);
++    pos += 4u;
++
++    if (auth_handle != TPM_RH_OWNER && auth_handle != TPM_RH_PLATFORM) {
++        tpm_write_error(TPM_RC_HANDLE);
++        return;
++    }
++    if (auth_handle == TPM_RH_OWNER && (g_tpm.startup_clear & (1u << 1)) == 0u) {
++        tpm_write_error(TPM_RC_HIERARCHY);
++        return;
++    }
++    if (auth_handle == TPM_RH_PLATFORM && (g_tpm.startup_clear & (1u << 0)) == 0u) {
++        tpm_write_error(TPM_RC_HIERARCHY);
++        return;
++    }
++
++    const u8 *exp_auth = NULL;
++    u16 exp_auth_len = 0u;
++    tpm_lookup_handle_auth(auth_handle, &exp_auth, &exp_auth_len);
++    struct tpm_parsed_auth parsed_auth;
++    memset(&parsed_auth, 0, sizeof(parsed_auth));
++    if (tag == TPM_ST_SESSIONS) {
++        u32 rc =
++            tpm_parse_auth_area(cmd_size, &pos, auth_handle, exp_auth, exp_auth_len, &parsed_auth);
++        if (rc != TPM_RC_SUCCESS) {
++            tpm_write_error(rc);
++            return;
++        }
++    } else if (exp_auth_len != 0u) {
++        tpm_write_error(TPM_RC_AUTH_FAIL);
++        return;
++    }
++
++    /* Param 1: TPM2B_AUTH auth */
++    if (2u > cmd_size - pos) {
++        tpm_write_error(TPM_RC_COMMAND_SIZE);
++        return;
++    }
++    u16 nv_auth_len = tpm_be16_read(buf + pos);
++    pos += 2u;
++    if (nv_auth_len > 64u) {
++        tpm_write_error(TPM_RC_SIZE);
++        return;
++    }
++    if ((u32)nv_auth_len > cmd_size - pos) {
++        tpm_write_error(TPM_RC_COMMAND_SIZE);
++        return;
++    }
++    const u8 *nv_auth_ptr = buf + pos;
++    pos += nv_auth_len;
++
++    /* Param 2: TPM2B_NV_PUBLIC publicInfo */
++    if (2u > cmd_size - pos) {
++        tpm_write_error(TPM_RC_COMMAND_SIZE);
++        return;
++    }
++    u16 pub_sz = tpm_be16_read(buf + pos);
++    pos += 2u;
++    if (pub_sz < 14u) {
++        tpm_write_error(TPM_RC_SIZE);
++        return;
++    }
++    if ((u32)pub_sz != cmd_size - pos) {
++        tpm_write_error(TPM_RC_COMMAND_SIZE);
++        return;
++    }
++
++    u32 ppos = pos;
++    u32 pend = pos + (u32)pub_sz;
++    u32 nv_index = tpm_be32_read(buf + ppos);
++    ppos += 4u;
++    u16 name_alg = tpm_be16_read(buf + ppos);
++    ppos += 2u;
++    u32 attributes = tpm_be32_read(buf + ppos);
++    ppos += 4u;
++    u16 policy_len = tpm_be16_read(buf + ppos);
++    ppos += 2u;
++
++    if (((nv_index >> 24) & 0xFFu) != TPM_HT_NV_INDEX) {
++        tpm_write_error(TPM_RC_VALUE);
++        return;
++    }
++    u32 digest_sz = tpm_hash_digest_size(name_alg);
++    if (name_alg != TPM_ALG_SHA256 && name_alg != TPM_ALG_SHA1) {
++        tpm_write_error(TPM_RC_HASH);
++        return;
++    }
++    u16 eff_nv_auth_len = tpm_auth_strip_zeros(nv_auth_ptr, nv_auth_len);
++    if ((u32)eff_nv_auth_len > digest_sz) {
++        tpm_write_error(TPM_RC_SIZE);
++        return;
++    }
++    if (policy_len > HV_WIN_TPM_MAX_NV_POLICY ||
++        (policy_len != 0u && (u32)policy_len != digest_sz)) {
++        tpm_write_error(TPM_RC_SIZE);
++        return;
++    }
++    if ((u32)policy_len + 2u != pend - ppos) {
++        tpm_write_error(TPM_RC_COMMAND_SIZE);
++        return;
++    }
++    const u8 *policy_ptr = buf + ppos;
++    ppos += policy_len;
++    u16 data_size = tpm_be16_read(buf + ppos);
++
++    if (data_size == 0u || data_size > HV_WIN_TPM_MAX_NV_DATA) {
++        tpm_write_error(TPM_RC_SIZE);
++        return;
++    }
++
++    /* Validate TPMA_NV attribute invariants per TPM 2.0 Part 3 Section 31.3 */
++    if ((attributes & (TPMA_NV_WRITTEN | TPMA_NV_WRITELOCKED | TPMA_NV_READLOCKED)) != 0u) {
++        tpm_write_error(TPM_RC_ATTRIBUTES);
++        return;
++    }
++    if (auth_handle == TPM_RH_OWNER && (attributes & TPMA_NV_PLATFORMCREATE) != 0u) {
++        tpm_write_error(TPM_RC_ATTRIBUTES);
++        return;
++    }
++    if (auth_handle == TPM_RH_PLATFORM && (attributes & TPMA_NV_PLATFORMCREATE) == 0u) {
++        tpm_write_error(TPM_RC_ATTRIBUTES);
++        return;
++    }
++    if ((attributes & (TPMA_NV_PPWRITE | TPMA_NV_OWNERWRITE | TPMA_NV_AUTHWRITE |
++                       TPMA_NV_POLICYWRITE)) == 0u ||
++        (attributes &
++         (TPMA_NV_PPREAD | TPMA_NV_OWNERREAD | TPMA_NV_AUTHREAD | TPMA_NV_POLICYREAD)) == 0u) {
++        tpm_write_error(TPM_RC_ATTRIBUTES);
++        return;
++    }
++    u32 nv_type = (attributes & TPMA_NV_NT_MASK) >> TPMA_NV_NT_SHIFT;
++    if (nv_type == TPMA_NV_NT_COUNTER || nv_type == TPMA_NV_NT_BITS) {
++        if (data_size != 8u) {
++            tpm_write_error(TPM_RC_SIZE);
++            return;
++        }
++    } else if (nv_type == TPMA_NV_NT_EXTEND) {
++        if ((u32)data_size != digest_sz) {
++            tpm_write_error(TPM_RC_SIZE);
++            return;
++        }
++    } else if (nv_type != TPMA_NV_NT_ORDINARY) {
++        tpm_write_error(TPM_RC_ATTRIBUTES);
++        return;
++    }
++
++    if (tpm_find_nv(nv_index) != NULL) {
++        tpm_write_error(TPM_RC_NV_DEFINED);
++        return;
++    }
++
++    struct tpm_nv_slot *slot = NULL;
++    for (u32 i = 0u; i < HV_WIN_TPM_MAX_NV; i++) {
++        if (!g_tpm.nv_slots[i].in_use) {
++            slot = &g_tpm.nv_slots[i];
++            break;
++        }
++    }
++    if (!slot) {
++        tpm_write_error(TPM_RC_NV_SPACE);
++        return;
++    }
++
++    memset(slot, 0, sizeof(*slot));
++    slot->in_use = true;
++    slot->nv_index = nv_index;
++    slot->name_alg = name_alg;
++    slot->attributes = attributes;
++    slot->policy_len = policy_len;
++    slot->data_size = data_size;
++    slot->auth_len = eff_nv_auth_len;
++    if (eff_nv_auth_len > 0u)
++        memcpy(slot->auth, nv_auth_ptr, eff_nv_auth_len);
++    if (policy_len > 0u)
++        memcpy(slot->auth_policy, policy_ptr, policy_len);
++
++    tpm_mark_persistent_dirty();
++    tpm_write_empty_session_ok(tag, TPM_CC_NV_DEFINE_SPACE, &parsed_auth);
++}
++
++static void tpm_cmd_nv_undefine_space(u16 tag, u32 cmd_size)
++{
++    if (!g_tpm.started) {
++        tpm_write_error(TPM_RC_INITIALIZE);
++        return;
++    }
++    if (cmd_size < 18u) {
++        tpm_write_error(TPM_RC_COMMAND_SIZE);
++        return;
++    }
++    const u8 *buf = g_tpm.data_buf;
++    u32 pos = 10u;
++    u32 auth_handle = tpm_be32_read(buf + pos);
++    pos += 4u;
++    u32 nv_index = tpm_be32_read(buf + pos);
++    pos += 4u;
++
++    if (auth_handle != TPM_RH_OWNER && auth_handle != TPM_RH_PLATFORM) {
++        tpm_write_error(TPM_RC_HANDLE);
++        return;
++    }
++    if (((nv_index >> 24) & 0xFFu) != TPM_HT_NV_INDEX) {
++        tpm_write_error(TPM_RC_HANDLE_2);
++        return;
++    }
++    struct tpm_nv_slot *nv = tpm_find_nv(nv_index);
++    if (!nv) {
++        tpm_write_error(TPM_RC_HANDLE_2);
++        return;
++    }
++    if ((nv->attributes & TPMA_NV_PLATFORMCREATE) != 0u && auth_handle != TPM_RH_PLATFORM) {
++        tpm_write_error(TPM_RC_NV_AUTHORIZATION);
++        return;
++    }
++
++    const u8 *exp_auth = NULL;
++    u16 exp_auth_len = 0u;
++    tpm_lookup_handle_auth(auth_handle, &exp_auth, &exp_auth_len);
++    struct tpm_parsed_auth parsed_auth;
++    memset(&parsed_auth, 0, sizeof(parsed_auth));
++    if (tag == TPM_ST_SESSIONS) {
++        u32 rc =
++            tpm_parse_auth_area(cmd_size, &pos, auth_handle, exp_auth, exp_auth_len, &parsed_auth);
++        if (rc != TPM_RC_SUCCESS) {
++            tpm_write_error(rc);
++            return;
++        }
++    } else if (exp_auth_len != 0u) {
++        tpm_write_error(TPM_RC_AUTH_FAIL);
++        return;
++    }
++    if (pos != cmd_size) {
++        tpm_write_error(TPM_RC_COMMAND_SIZE);
++        return;
++    }
++
++    memset(nv, 0, sizeof(*nv));
++    tpm_mark_persistent_dirty();
++    tpm_write_empty_session_ok(tag, TPM_CC_NV_UNDEFINE_SPACE, &parsed_auth);
++}
++
++static void tpm_cmd_nv_write(u16 tag, u32 cmd_size)
 +{
 +    if (!g_tpm.started) {
 +        tpm_write_error(TPM_RC_INITIALIZE);
@@ -19616,6 +21106,17 @@ index 0000000..82581ef
 +    pos += 4u;
 +    u32 nv_index = tpm_be32_read(buf + pos);
 +    pos += 4u;
++
++    if (((nv_index >> 24) & 0xFFu) != TPM_HT_NV_INDEX) {
++        tpm_write_error(TPM_RC_HANDLE_2);
++        return;
++    }
++    struct tpm_nv_slot *nv = tpm_find_nv(nv_index);
++    if (!nv) {
++        tpm_write_error(TPM_RC_HANDLE_2);
++        return;
++    }
++
 +    const u8 *exp_auth = NULL;
 +    u16 exp_auth_len = 0u;
 +    if (!tpm_lookup_handle_auth(auth_handle, &exp_auth, &exp_auth_len)) {
@@ -19635,19 +21136,123 @@ index 0000000..82581ef
 +        tpm_write_error(TPM_RC_AUTH_FAIL);
 +        return;
 +    }
++
++    u32 acc_rc = tpm_nv_check_access(nv, auth_handle, tag, &parsed_auth, true);
++    if (acc_rc != TPM_RC_SUCCESS) {
++        tpm_write_error(acc_rc);
++        return;
++    }
++
++    if (2u > cmd_size - pos) {
++        tpm_write_error(TPM_RC_COMMAND_SIZE);
++        return;
++    }
++    u16 wr_size = tpm_be16_read(buf + pos);
++    pos += 2u;
++    if (wr_size > HV_WIN_TPM_MAX_NV_BUFFER) {
++        tpm_write_error(TPM_RC_NV_SIZE);
++        return;
++    }
++    if ((u32)wr_size + 2u != cmd_size - pos) {
++        tpm_write_error(TPM_RC_COMMAND_SIZE);
++        return;
++    }
++    const u8 *wr_data = buf + pos;
++    pos += wr_size;
++    u16 wr_off = tpm_be16_read(buf + pos);
++
++    if ((nv->attributes & TPMA_NV_WRITELOCKED) != 0u) {
++        tpm_write_error(TPM_RC_NV_LOCKED);
++        return;
++    }
++    if ((nv->attributes & TPMA_NV_WRITEALL) != 0u && (wr_off != 0u || wr_size != nv->data_size)) {
++        tpm_write_error(TPM_RC_NV_SIZE);
++        return;
++    }
++    if ((u32)nv->data_size > HV_WIN_TPM_MAX_NV_DATA ||
++        (u32)wr_off + (u32)wr_size > (u32)nv->data_size) {
++        tpm_write_error(TPM_RC_NV_RANGE);
++        return;
++    }
++
++    if (wr_size > 0u)
++        memcpy(nv->data + wr_off, wr_data, wr_size);
++    nv->attributes |= TPMA_NV_WRITTEN;
++
++    tpm_mark_persistent_dirty();
++    tpm_write_empty_session_ok(tag, TPM_CC_NV_WRITE, &parsed_auth);
++}
++
++static void tpm_cmd_nv_read(u16 tag, u32 cmd_size)
++{
++    if (!g_tpm.started) {
++        tpm_write_error(TPM_RC_INITIALIZE);
++        return;
++    }
++    if (cmd_size < 22u) {
++        tpm_write_error(TPM_RC_COMMAND_SIZE);
++        return;
++    }
++    const u8 *buf = g_tpm.data_buf;
++    u32 pos = 10u;
++    u32 auth_handle = tpm_be32_read(buf + pos);
++    pos += 4u;
++    u32 nv_index = tpm_be32_read(buf + pos);
++    pos += 4u;
++    if (((nv_index >> 24) & 0xFFu) != TPM_HT_NV_INDEX) {
++        tpm_write_error(TPM_RC_HANDLE_2);
++        return;
++    }
++    const struct tpm_nv_slot *nv = tpm_find_nv(nv_index);
++    if (!nv) {
++        tpm_write_error(TPM_RC_HANDLE_2);
++        return;
++    }
++    const u8 *exp_auth = NULL;
++    u16 exp_auth_len = 0u;
++    if (!tpm_lookup_handle_auth(auth_handle, &exp_auth, &exp_auth_len)) {
++        tpm_write_error(TPM_RC_HANDLE);
++        return;
++    }
++    struct tpm_parsed_auth parsed_auth;
++    memset(&parsed_auth, 0, sizeof(parsed_auth));
++    if (tag == TPM_ST_SESSIONS) {
++        u32 rc =
++            tpm_parse_auth_area(cmd_size, &pos, auth_handle, exp_auth, exp_auth_len, &parsed_auth);
++        if (rc != TPM_RC_SUCCESS) {
++            tpm_write_error(rc);
++            return;
++        }
++    } else if (exp_auth_len != 0u) {
++        tpm_write_error(TPM_RC_AUTH_FAIL);
++        return;
++    }
++    u32 acc_rc = tpm_nv_check_access(nv, auth_handle, tag, &parsed_auth, false);
++    if (acc_rc != TPM_RC_SUCCESS) {
++        tpm_write_error(acc_rc);
++        return;
++    }
 +    if (pos + 4u != cmd_size) {
 +        tpm_write_error(TPM_RC_COMMAND_SIZE);
 +        return;
 +    }
 +    u16 rd_size = tpm_be16_read(buf + pos);
 +    u16 rd_off = tpm_be16_read(buf + pos + 2u);
-+    const struct tpm_nv_slot *nv = tpm_find_nv(nv_index);
-+    if (!nv) {
-+        tpm_write_error(TPM_RC_HANDLE_2);
++    if ((nv->attributes & TPMA_NV_READLOCKED) != 0u) {
++        tpm_write_error(TPM_RC_NV_LOCKED);
 +        return;
 +    }
-+    if ((u32)rd_off + (u32)rd_size > (u32)nv->data_size || rd_size > 1024u) {
-+        tpm_write_error(TPM_RC_VALUE);
++    if ((nv->attributes & TPMA_NV_WRITTEN) == 0u) {
++        tpm_write_error(TPM_RC_NV_UNINITIALIZED);
++        return;
++    }
++    if (rd_size > HV_WIN_TPM_MAX_NV_BUFFER) {
++        tpm_write_error(TPM_RC_NV_SIZE);
++        return;
++    }
++    if ((u32)nv->data_size > HV_WIN_TPM_MAX_NV_DATA ||
++        (u32)rd_off + (u32)rd_size > (u32)nv->data_size) {
++        tpm_write_error(TPM_RC_NV_RANGE);
 +        return;
 +    }
 +    u8 *out = g_tpm.data_buf;
@@ -19660,7 +21265,7 @@ index 0000000..82581ef
 +    tpm_be16_write(out + rpos, rd_size);
 +    rpos += 2u;
 +    if (rd_size > 0u) {
-+        memset(out + rpos, 0, rd_size);
++        memcpy(out + rpos, nv->data + rd_off, rd_size);
 +        rpos += rd_size;
 +    }
 +    if (tag == TPM_ST_SESSIONS) {
@@ -19848,7 +21453,9 @@ index 0000000..82581ef
 +        cmd_code != TPM_CC_HIERARCHY_CONTROL && cmd_code != TPM_CC_CLEAR &&
 +        cmd_code != TPM_CC_CLEAR_CONTROL && cmd_code != TPM_CC_HIERARCHY_CHANGE_AUTH &&
 +        cmd_code != TPM_CC_SET_PRIMARY_POLICY && cmd_code != TPM_CC_DICTIONARY_ATTACK_LOCK_RESET &&
-+        cmd_code != TPM_CC_DICTIONARY_ATTACK_PARAMETERS && cmd_code != TPM_CC_NV_READ) {
++        cmd_code != TPM_CC_DICTIONARY_ATTACK_PARAMETERS && cmd_code != TPM_CC_NV_DEFINE_SPACE &&
++        cmd_code != TPM_CC_NV_UNDEFINE_SPACE && cmd_code != TPM_CC_NV_WRITE &&
++        cmd_code != TPM_CC_NV_READ) {
 +        tpm_write_error(TPM_RC_BAD_TAG);
 +        tpm_scrub_data_tail();
 +        return;
@@ -19861,6 +21468,9 @@ index 0000000..82581ef
 +        case TPM_CC_HIERARCHY_CONTROL:
 +            tpm_cmd_hierarchy_control(tag, cmd_size);
 +            break;
++        case TPM_CC_NV_UNDEFINE_SPACE:
++            tpm_cmd_nv_undefine_space(tag, cmd_size);
++            break;
 +        case TPM_CC_CLEAR:
 +            tpm_cmd_clear(tag, cmd_size);
 +            break;
@@ -19870,11 +21480,17 @@ index 0000000..82581ef
 +        case TPM_CC_HIERARCHY_CHANGE_AUTH:
 +            tpm_cmd_hierarchy_change_auth(tag, cmd_size);
 +            break;
++        case TPM_CC_NV_DEFINE_SPACE:
++            tpm_cmd_nv_define_space(tag, cmd_size);
++            break;
 +        case TPM_CC_SET_PRIMARY_POLICY:
 +            tpm_cmd_set_primary_policy(tag, cmd_size);
 +            break;
 +        case TPM_CC_CREATE_PRIMARY:
 +            tpm_cmd_create_primary(tag, cmd_size);
++            break;
++        case TPM_CC_NV_WRITE:
++            tpm_cmd_nv_write(tag, cmd_size);
 +            break;
 +        case TPM_CC_DICTIONARY_ATTACK_LOCK_RESET:
 +            tpm_cmd_da_lock_reset(tag, cmd_size);
@@ -20208,33 +21824,53 @@ index 0000000..82581ef
 +
 +int hv_win_tpm_init(void)
 +{
++    bool restored = false;
++    u64 restored_gen = 0ULL;
++    bool bound = false;
++
 +    spin_lock(&g_tpm_lock);
 +    hv_win_tpm_reset();
++    if (g_tpm_backing_pa != 0ULL && g_tpm_backing_size >= HV_WIN_TPM_SNAP_HDR_SIZE) {
++        const u8 *src = (const u8 *)(uintptr_t)g_tpm_backing_pa;
++        if (memcmp(src, HV_WIN_TPM_SNAP_MAGIC, 8u) == 0) {
++            u32 pay_sz = tpm_be32_read(src + 16u);
++            size_t total = (size_t)HV_WIN_TPM_SNAP_HDR_SIZE + (size_t)pay_sz;
++            if (total <= (size_t)g_tpm_backing_size &&
++                hv_win_tpm_snapshot_load(src, total) == 0) {
++                restored = true;
++                restored_gen = g_tpm.nv_generation;
++            }
++        }
++    }
++    bound = g_tpm.machine_id_bound;
 +    /* TCG PC Client Platform TPM Profile: platform firmware performs TPM2_Startup(TPM_SU_CLEAR)
 +     * and TPM2_SelfTest prior to OS handoff. Windows tpm.sys does not issue TPM2_Startup on
 +     * boot and fails StartDevice with STATUS_DEVICE_PROTOCOL_ERROR (0xC0000186) if the TPM
 +     * responds with TPM_RC_INITIALIZE on first probe. */
 +    g_tpm.started = true;
 +    g_tpm.self_test_done = true;
-+    g_tpm.reset_count = 1u;
++    if (g_tpm.reset_count == 0u)
++        g_tpm.reset_count = 1u;
 +    spin_unlock(&g_tpm_lock);
 +    if (hv_map_hook(HV_WIN_TPM_CRB_BASE, hv_win_tpm_mmio_hook, HV_WIN_TPM_CRB_SIZE) < 0) {
 +        printf("HV WIN TPM: failed to map CRB MMIO @ 0x%lx (size=0x%lx)\n",
 +               (u64)HV_WIN_TPM_CRB_BASE, (u64)HV_WIN_TPM_CRB_SIZE);
 +        return -1;
 +    }
-+    printf("HV WIN TPM: CRB fTPM 2.0 mapped @ IPA 0x%lx (size=0x%lx, 24 SHA-256 PCRs, %u cmds)\n",
++    printf("HV WIN TPM: CRB fTPM 2.0 mapped @ IPA 0x%lx (size=0x%lx, 24 SHA-256 PCRs, %u cmds, "
++           "hw_seed=%s, snap=%s gen=%lu)\n",
 +           (u64)HV_WIN_TPM_CRB_BASE, (u64)HV_WIN_TPM_CRB_SIZE,
-+           (unsigned int)(sizeof(k_tpm_commands) / sizeof(k_tpm_commands[0])));
++           (unsigned int)(sizeof(k_tpm_commands) / sizeof(k_tpm_commands[0])),
++           bound ? "adt-bound" : "ephemeral", restored ? "restored" : "fresh", restored_gen);
 +    return 0;
 +}
 +#endif
 diff --git a/src/hv/hv_win_tpm.h b/src/hv/hv_win_tpm.h
 new file mode 100644
-index 0000000..9916740
+index 0000000..389e6e8
 --- /dev/null
 +++ b/src/hv/hv_win_tpm.h
-@@ -0,0 +1,273 @@
+@@ -0,0 +1,363 @@
 +/* SPDX-License-Identifier: GPL-2.0-or-later OR MIT */
 +
 +#ifndef HV_WIN_TPM_H
@@ -20276,10 +21912,13 @@ index 0000000..9916740
 +#define HV_WIN_TPM_MAX_SESSIONS   8u
 +#define HV_WIN_TPM_MAX_TRANSIENT  4u
 +#define HV_WIN_TPM_MAX_PERSISTENT 8u
-+#define HV_WIN_TPM_MAX_NV         4u
++#define HV_WIN_TPM_MAX_NV         16u
++#define HV_WIN_TPM_MAX_NV_DATA    2048u /* Matches TPM_PT_NV_INDEX_MAX */
++#define HV_WIN_TPM_MAX_NV_BUFFER  1024u /* Matches TPM_PT_NV_BUFFER_MAX */
 +#define HV_WIN_TPM_MAX_PUB_AREA   512u
 +#define HV_WIN_TPM_MAX_NAME_SIZE  68u
 +#define HV_WIN_TPM_MAX_NV_POLICY  64u
++#define HV_WIN_TPM_MAX_ID_STR     64u
 +
 +/* TCG CRB register offsets within each 4 KiB locality window */
 +#define TPM_CRB_REG_LOC_STATE       0x000u
@@ -20339,11 +21978,14 @@ index 0000000..9916740
 +/* TPM 2.0 Command Codes */
 +#define TPM_CC_EVICT_CONTROL                0x00000120u
 +#define TPM_CC_HIERARCHY_CONTROL            0x00000121u
++#define TPM_CC_NV_UNDEFINE_SPACE            0x00000122u
 +#define TPM_CC_CLEAR                        0x00000126u
 +#define TPM_CC_CLEAR_CONTROL                0x00000127u
 +#define TPM_CC_HIERARCHY_CHANGE_AUTH        0x00000129u
++#define TPM_CC_NV_DEFINE_SPACE              0x0000012Au
 +#define TPM_CC_SET_PRIMARY_POLICY           0x0000012Eu
 +#define TPM_CC_CREATE_PRIMARY               0x00000131u
++#define TPM_CC_NV_WRITE                     0x00000137u
 +#define TPM_CC_DICTIONARY_ATTACK_LOCK_RESET 0x00000139u
 +#define TPM_CC_DICTIONARY_ATTACK_PARAMETERS 0x0000013Au
 +#define TPM_CC_INCREMENTAL_SELF_TEST        0x00000142u
@@ -20373,8 +22015,11 @@ index 0000000..9916740
 +#define TPM_RC_2               0x00000200u
 +#define TPM_RC_SUCCESS         0x00000000u
 +#define TPM_RC_BAD_TAG         0x0000001Eu
++#define TPM_RC_ATTRIBUTES      0x00000082u
 +#define TPM_RC_HASH            0x00000083u
 +#define TPM_RC_VALUE           0x00000084u
++#define TPM_RC_HIERARCHY_BASE  0x00000085u
++#define TPM_RC_HIERARCHY       (TPM_RC_HIERARCHY_BASE | TPM_RC_1)         /* 0x00000185 */
 +#define TPM_RC_KEY_SIZE        0x00000087u
 +#define TPM_RC_HANDLE_BASE     0x0000008Bu
 +#define TPM_RC_HANDLE          (TPM_RC_HANDLE_BASE | TPM_RC_1)            /* 0x0000018B: handle #1 */
@@ -20386,10 +22031,15 @@ index 0000000..9916740
 +#define TPM_RC_INITIALIZE      0x00000100u
 +#define TPM_RC_FAILURE         0x00000101u
 +#define TPM_RC_DISABLED        0x00000120u
-+#define TPM_RC_COMMAND_SIZE    0x00000142u
-+#define TPM_RC_COMMAND_CODE    0x00000143u
-+#define TPM_RC_NV_SPACE        0x0000014Bu
-+#define TPM_RC_NV_DEFINED      0x0000014Cu
++#define TPM_RC_COMMAND_SIZE     0x00000142u
++#define TPM_RC_COMMAND_CODE     0x00000143u
++#define TPM_RC_NV_RANGE         0x00000146u
++#define TPM_RC_NV_SIZE          0x00000147u
++#define TPM_RC_NV_LOCKED        0x00000148u
++#define TPM_RC_NV_AUTHORIZATION 0x00000149u
++#define TPM_RC_NV_UNINITIALIZED 0x0000014Au
++#define TPM_RC_NV_SPACE         0x0000014Bu
++#define TPM_RC_NV_DEFINED       0x0000014Cu
 +#define TPM_RC_OBJECT_MEMORY   0x00000902u
 +#define TPM_RC_SESSION_HANDLES 0x00000905u
 +#define TPM_RC_CANCELED        0x00000909u
@@ -20416,6 +22066,35 @@ index 0000000..9916740
 +
 +#define TPM_NV_INDEX_EK_CERT_RSA2048 0x01C00002u
 +#define TPM_NV_INDEX_EK_CERT_ECCP256 0x01C0000Au
++
++/* TPMA_NV attribute flags (TPM 2.0 Part 2 Table 204) */
++#define TPMA_NV_PPWRITE        (1u << 0)
++#define TPMA_NV_OWNERWRITE     (1u << 1)
++#define TPMA_NV_AUTHWRITE      (1u << 2)
++#define TPMA_NV_POLICYWRITE    (1u << 3)
++#define TPMA_NV_NT_SHIFT       4u
++#define TPMA_NV_NT_MASK        (0xFu << 4)
++#define TPMA_NV_NT_ORDINARY    0u
++#define TPMA_NV_NT_COUNTER     1u
++#define TPMA_NV_NT_BITS        2u
++#define TPMA_NV_NT_EXTEND      4u
++#define TPMA_NV_POLICY_DELETE  (1u << 10)
++#define TPMA_NV_WRITELOCKED    (1u << 11)
++#define TPMA_NV_WRITEALL       (1u << 12)
++#define TPMA_NV_WRITEDEFINE    (1u << 13)
++#define TPMA_NV_WRITE_STCLEAR  (1u << 14)
++#define TPMA_NV_GLOBALLOCK     (1u << 15)
++#define TPMA_NV_PPREAD         (1u << 16)
++#define TPMA_NV_OWNERREAD      (1u << 17)
++#define TPMA_NV_AUTHREAD       (1u << 18)
++#define TPMA_NV_POLICYREAD     (1u << 19)
++#define TPMA_NV_NO_DA          (1u << 25)
++#define TPMA_NV_ORDERLY        (1u << 26)
++#define TPMA_NV_CLEAR_STCLEAR  (1u << 27)
++#define TPMA_NV_READLOCKED     (1u << 28)
++#define TPMA_NV_WRITTEN        (1u << 29)
++#define TPMA_NV_PLATFORMCREATE (1u << 30)
++#define TPMA_NV_READ_STCLEAR   (1u << 31)
 +
 +/* TPM 2.0 Algorithms & Curves */
 +#define TPM_ALG_RSA            0x0001u
@@ -20486,6 +22165,25 @@ index 0000000..9916740
 +#define TPM_PT_MAX_DIGEST         0x00000120u
 +#define TPM_PT_STARTUP_CLEAR      0x00000201u
 +
++/* Per-machine hardware/ADT identity used for domain-separated HKDF-SHA256 seed derivation. */
++struct hv_win_tpm_machine_id {
++    u64 ecid;         /* ADT /chosen/unique-chip-id (0 if unavailable) */
++    u32 chip_id;      /* SoC chip-id (e.g., 0x8112, 0x8132, 0x6041) */
++    u32 board_id;     /* ADT /chosen/board-id */
++    u64 midr;         /* MIDR_EL1 hardware implementer/part signature */
++    const u8 *serial; /* ADT /serial-number bytes (optional, never logged) */
++    size_t serial_len;
++    const u8 *extra;  /* Optional secondary hardware anchor (e.g., mlb-serial/model) */
++    size_t extra_len;
++};
++
++/* CRC32-authenticated persistent fTPM snapshot container (ASITPM01). */
++#define HV_WIN_TPM_SNAP_MAGIC              "ASITPM01"
++#define HV_WIN_TPM_SNAP_VERSION            1u
++#define HV_WIN_TPM_SNAP_HDR_SIZE           64u
++#define HV_WIN_TPM_SNAP_MAX_SIZE           65536u
++#define HV_WIN_TPM_SNAP_FLAG_MACHINE_BOUND (1u << 0)
++
 +/* Reset / quiesce all fTPM 2.0 state (static struct, zero heap allocation). */
 +void hv_win_tpm_reset(void);
 +
@@ -20495,13 +22193,41 @@ index 0000000..9916740
 +/* Self-contained FIPS 180-4 SHA-256 helper used by TPM2_PCR_Extend & object naming. */
 +void hv_win_tpm_sha256(const u8 *data, size_t len, u8 out[HV_WIN_TPM_SHA256_SIZE]);
 +
++/* Self-contained IEEE 802.3 CRC32 (matches tinf_crc32 / zlib.crc32 bit-for-bit). */
++u32 hv_win_tpm_crc32(const void *data, size_t len);
++
++/* Derive deterministic per-machine EPS/SPS/PPS seeds from hardware/ADT identity (never static). */
++int hv_win_tpm_derive_machine_seed(const struct hv_win_tpm_machine_id *id,
++                                   u8 out_ek_seed[HV_WIN_TPM_SHA256_SIZE],
++                                   u8 out_sps_seed[HV_WIN_TPM_SHA256_SIZE],
++                                   u8 out_pps_seed[HV_WIN_TPM_SHA256_SIZE]);
++
++/* Bind fTPM primary seeds to a per-machine hardware identity (NULL clears host test override). */
++int hv_win_tpm_set_machine_identity(const struct hv_win_tpm_machine_id *id);
++bool hv_win_tpm_is_machine_bound(void);
++
 +/* Provision a static NV index metadata entry (readable via TPM2_NV_ReadPublic). */
 +int hv_win_tpm_define_nv_index(u32 nv_index, u16 name_alg, u32 attributes, const u8 *auth_policy,
 +                               u16 policy_len, u16 data_size);
 +
++/* CRC32-serialized persistence snapshot API (for VLink / reserved NV backing store). */
++size_t hv_win_tpm_snapshot_size(void);
++int hv_win_tpm_snapshot_save(u8 *out_buf, size_t out_cap, size_t *out_len);
++int hv_win_tpm_snapshot_load(const u8 *in_buf, size_t in_len);
++bool hv_win_tpm_is_dirty(void);
++void hv_win_tpm_clear_dirty(void);
++u64 hv_win_tpm_get_generation(void);
++
++/* Optional reserved-memory backing store bridge (auto-loads on init, auto-flushes on NV/shutdown). */
++int hv_win_tpm_set_backing_store(u64 phys_addr, u64 size);
++int hv_win_tpm_flush_backing_store(void);
++
 +#ifdef HV_WIN_HOST_TEST
 +/* Optional clock override for deterministic host unit tests. */
 +void hv_win_tpm_set_host_clock(u64 (*ticks_fn)(void), u64 freq_hz);
++void hv_win_tpm_get_seeds_for_test(u8 out_ek[HV_WIN_TPM_SHA256_SIZE],
++                                   u8 out_sps[HV_WIN_TPM_SHA256_SIZE],
++                                   u8 out_pps[HV_WIN_TPM_SHA256_SIZE]);
 +#else
 +/* Bare-metal Stage-2 hook registration called from hv_win_init(HV_WIN_FLAG_TPM). */
 +int hv_win_tpm_init(void);
@@ -25859,15 +27585,16 @@ index ed87245..526c925 100644
      if (cpu_features->mmu_sprr)
          mmu_init_sprr();
 diff --git a/src/payload.c b/src/payload.c
-index 954be56..4486a70 100644
+index 954be56..f911196 100644
 --- a/src/payload.c
 +++ b/src/payload.c
-@@ -10,10 +10,19 @@
+@@ -10,10 +10,22 @@
  #include "cpufreq.h"
  #include "display.h"
  #include "heapblock.h"
 +#include "hv.h"
 +#include "hv_win.h"
++#include "hv_win_tpm.h"
 +#include "hv_win_vgic.h"
  #include "kboot.h"
 +#include "malloc.h"
@@ -25879,10 +27606,12 @@ index 954be56..4486a70 100644
 +#include "xnuboot.h"
 +
 +extern uint64_t vaddr_bits;
++extern u8 _binary_build_bootlogo_128_bin_start[];
++extern u8 _binary_build_bootlogo_256_bin_start[];
  
  #include "libfdt/libfdt.h"
  #include "minilzlib/minlzma.h"
-@@ -32,6 +41,7 @@ static const u8 sig_magic[] = {'m', '1', 'n', '1', '_', 's', 'i', 'g'};
+@@ -32,6 +44,7 @@ static const u8 sig_magic[] = {'m', '1', 'n', '1', '_', 's', 'i', 'g'};
  static const u8 initramfs_magic[] = {
      'm', '1', 'n', '1', '_', 'i', 'n',
      'i', 't', 'r', 'a', 'm', 'f', 's'}; // followed by size as little endian uint32_t
@@ -25890,7 +27619,7 @@ index 954be56..4486a70 100644
  static const u8 empty[] = {0, 0, 0, 0};
  
  // custom logo is RGBA with 256x256 retina logo followed by half resolution
-@@ -43,6 +53,7 @@ static char expect_compatible[256];
+@@ -43,6 +56,7 @@ static char expect_compatible[256];
  static struct kernel_header *kernel = NULL;
  static void *fdt = NULL;
  static char *chainload_spec = NULL;
@@ -25898,7 +27627,7 @@ index 954be56..4486a70 100644
  
  static void *load_one_payload(void *start, size_t size);
  
-@@ -246,6 +257,10 @@ static void *load_one_payload(void *start, size_t size)
+@@ -246,6 +260,10 @@ static void *load_one_payload(void *start, size_t size)
          printf("Found a m1n1 initramfs payload at %p, 0x%x bytes\n", p, size);
          p += sizeof(initramfs_magic) + 4;
          return load_cpio(p, size);
@@ -25909,7 +27638,7 @@ index 954be56..4486a70 100644
      } else if (!memcmp(p, custom_logo_magic, sizeof(custom_logo_magic))) {
          printf("Found a m1n1 custom logo payload at %p, skipping 0x%lx bytes\n", p,
                 sizeof(custom_logo_magic) + CUSTOM_LOGO_SIZE);
-@@ -254,6 +269,14 @@ static void *load_one_payload(void *start, size_t size)
+@@ -254,6 +272,14 @@ static void *load_one_payload(void *start, size_t size)
          return p;
      } else if (!memcmp(p, empty, sizeof empty) ||
                 !memcmp(p + 0x05, img4_magic, sizeof img4_magic)) { // SEPFW after m1n1
@@ -25924,7 +27653,7 @@ index 954be56..4486a70 100644
          printf("No more payloads at %p\n", p);
          return NULL;
      } else {
-@@ -288,8 +311,667 @@ bool payload_logo(void **custom_128, void **custom_256)
+@@ -288,8 +314,773 @@ bool payload_logo(void **custom_128, void **custom_256)
      return false;
  }
  
@@ -25972,7 +27701,8 @@ index 954be56..4486a70 100644
 +
 +static int asiboot0_build_guest_dtb(void *dtb, int dtb_cap, const char *soc_name,
 +                                    u64 guest_ram_base, u64 guest_ram_size, u64 fb_base, u32 fb_w,
-+                                    u32 fb_h, u32 fb_stride, u64 win_flags)
++                                    u32 fb_h, u32 fb_stride, u64 win_flags, u64 bgrt_phys,
++                                    u64 bgrt_size)
 +{
 +    int err = fdt_create(dtb, dtb_cap);
 +    if (err < 0)
@@ -26067,6 +27797,14 @@ index 954be56..4486a70 100644
 +    snprintf(bootargs, sizeof(bootargs), "asiwin.soc=%s", eff_soc);
 +    if ((err = fdt_property_string(dtb, "bootargs", bootargs)) < 0)
 +        return err;
++
++    /* Optional ACPI 6.5 BGRT boot logo (<u64 phys_addr, u64 byte_size>) consumed by
++     * AsiWinAcpiDxe::TryInstallOptionalBgrt() without touching framebuffer state. */
++    if (bgrt_phys && bgrt_size >= ASIBOOT0_BGRT_BMP_HDR_SIZE &&
++        bgrt_size <= ASIBOOT0_BGRT_BMP_MAX_SIZE) {
++        if ((err = asiboot0_fdt_prop_reg2(dtb, "asiwin,bgrt-bmp", bgrt_phys, bgrt_size)) < 0)
++            return err;
++    }
 +
 +    if (fb_base && fb_w && fb_h && fb_stride) {
 +        char fb_node[48];
@@ -26437,10 +28175,107 @@ index 954be56..4486a70 100644
 +        return -1;
 +    }
 +
++    /* Stage optional ACPI 6.5 BGRT 24-bit bottom-up BMP in low guest RAM (above DTB and well
++     * below PrePi's top-64 MiB UefiMemoryBase, Stage-2 + UEFI Stage-1 mapped as Normal WB).
++     * Never touches framebuffer memory; UEFI TryInstallOptionalBgrt() copies to EfiACPIReclaimMemory. */
++    u64 bgrt_phys = 0ULL;
++    u64 bgrt_size = 0ULL;
++    u64 bgrt_load_addr = ALIGN_UP(dtb_load_addr + 0x40000ULL, 0x10000ULL);
++    u64 bgrt_limit = (guest_ram_size > (64ULL << 20))
++                         ? (guest_ram_base + guest_ram_size - (64ULL << 20))
++                         : guest_ram_base;
++
++    if (m.flags & ASIBOOT0_FLAG_BGRT_BMP) {
++        u64 ext_off = hv_win_bgrt_ext_offset(m.flags);
++        if (m.payload_offset < ext_off + ASIBOOT0_BGRT_EXT_SIZE) {
++            printf("ASIBOOT0: payload_offset 0x%lx too small for BGRTBMP0 extension (skipping BGRT)\n",
++                   m.payload_offset);
++        } else {
++            struct asiboot0_bgrt_ext bext;
++            memcpy(&bext, (const u8 *)hdr + ext_off, sizeof(bext));
++            struct asiboot0_bgrt_ext bext_crc = bext;
++            bext_crc.ext_crc32 = 0u;
++            u32 actual_ext_crc = tinf_crc32(&bext_crc, sizeof(bext_crc));
++            if (memcmp(bext.magic, ASIBOOT0_BGRT_EXT_MAGIC, sizeof(bext.magic)) != 0 ||
++                actual_ext_crc != bext.ext_crc32) {
++                printf("ASIBOOT0: invalid BGRTBMP0 extension header/CRC (skipping BGRT)\n");
++            } else if (bext.bgrt_offset < m.payload_offset + m.compressed_size ||
++                       (bext.bgrt_offset & (ASIBOOT0_ALIGNMENT - 1ULL)) != 0ULL ||
++                       bext.bgrt_size < ASIBOOT0_BGRT_BMP_HDR_SIZE ||
++                       bext.bgrt_size > ASIBOOT0_BGRT_BMP_MAX_SIZE ||
++                       bext.bgrt_compressed_size == 0ULL ||
++                       bext.bgrt_compressed_size > ASIBOOT0_BGRT_BMP_MAX_SIZE ||
++                       bgrt_load_addr >= bgrt_limit ||
++                       bext.bgrt_size > bgrt_limit - bgrt_load_addr) {
++                printf("ASIBOOT0: BGRTBMP0 bounds invalid (off=0x%lx comp=%lu size=%lu; skipping BGRT)\n",
++                       bext.bgrt_offset, bext.bgrt_compressed_size, bext.bgrt_size);
++            } else {
++                const u8 *bsrc = (const u8 *)hdr + bext.bgrt_offset;
++                u8 *bdst = (u8 *)(uintptr_t)bgrt_load_addr;
++                bool dec_ok = false;
++                if ((m.flags & ASIBOOT0_FLAG_BGRT_XZ) ||
++                    (bext.bgrt_compressed_size >= sizeof(xz_magic) &&
++                     memcmp(bsrc, xz_magic, sizeof(xz_magic)) == 0)) {
++                    uint32_t src_len = (uint32_t)bext.bgrt_compressed_size;
++                    uint32_t dst_len = (uint32_t)bext.bgrt_size;
++                    dec_ok = XzDecode((uint8_t *)(uintptr_t)bsrc, &src_len, bdst, &dst_len) &&
++                             dst_len == (uint32_t)bext.bgrt_size;
++                } else if (bext.bgrt_compressed_size == bext.bgrt_size) {
++                    memcpy(bdst, bsrc, (size_t)bext.bgrt_size);
++                    dec_ok = true;
++                }
++                if (!dec_ok) {
++                    printf("ASIBOOT0: BGRTBMP0 decode failed (skipping BGRT)\n");
++                } else {
++                    u32 actual_bcrc = tinf_crc32(bdst, (unsigned int)bext.bgrt_size);
++                    u8 actual_bsha[HV_WIN_TPM_SHA256_SIZE];
++                    hv_win_tpm_sha256(bdst, (size_t)bext.bgrt_size, actual_bsha);
++                    struct hv_win_bgrt_bmp_info binfo;
++                    if (actual_bcrc != bext.bgrt_crc32 ||
++                        memcmp(actual_bsha, bext.bgrt_sha256, sizeof(actual_bsha)) != 0 ||
++                        !hv_win_bgrt_validate_bmp(bdst, (size_t)bext.bgrt_size, &binfo)) {
++                        printf("ASIBOOT0: BGRTBMP0 integrity/BMP validation failed (skipping BGRT)\n");
++                    } else {
++                        bgrt_phys = bgrt_load_addr;
++                        bgrt_size = bext.bgrt_size;
++                        dc_cvau_range(bdst, (size_t)bgrt_size);
++                        printf("ASIBOOT0: staged embedded BGRT BMP (%ux%u, %lu B @ 0x%lx)\n",
++                               binfo.width, binfo.height, bgrt_size, bgrt_phys);
++                    }
++                }
++            }
++        }
++    } else if (fb_base && fb_w >= 128u && fb_h >= 128u && bgrt_load_addr < bgrt_limit) {
++        void *custom_128 = NULL, *custom_256 = NULL;
++        (void)payload_logo(&custom_128, &custom_256);
++        bool use_256 = (fb_w >= 1920u && fb_h >= 1080u);
++        u32 lw = use_256 ? 256u : 128u;
++        u32 lh = lw;
++        const u8 *src_rgbx = use_256
++                                 ? (const u8 *)(custom_256 ? custom_256
++                                                           : (void *)_binary_build_bootlogo_256_bin_start)
++                                 : (const u8 *)(custom_128 ? custom_128
++                                                           : (void *)_binary_build_bootlogo_128_bin_start);
++        size_t need = hv_win_bgrt_bmp24_size(lw, lh);
++        if (need >= ASIBOOT0_BGRT_BMP_HDR_SIZE && (u64)need <= bgrt_limit - bgrt_load_addr) {
++            u8 *bdst = (u8 *)(uintptr_t)bgrt_load_addr;
++            size_t enc_len = 0u;
++            struct hv_win_bgrt_bmp_info binfo;
++            if (hv_win_bgrt_encode_rgbx_to_bmp24(src_rgbx, lw, lh, bdst, need, &enc_len) &&
++                hv_win_bgrt_validate_bmp(bdst, enc_len, &binfo)) {
++                bgrt_phys = bgrt_load_addr;
++                bgrt_size = (u64)enc_len;
++                dc_cvau_range(bdst, enc_len);
++                printf("ASIBOOT0: staged built-in BGRT BMP (%ux%u, %lu B @ 0x%lx)\n",
++                       binfo.width, binfo.height, bgrt_size, bgrt_phys);
++            }
++        }
++    }
++
 +    /* Build Guest FDT for AsiWinPkg */
 +    int dtb_rc = asiboot0_build_guest_dtb((void *)(uintptr_t)dtb_load_addr, 0x20000, soc_name,
 +                                          guest_ram_base, guest_ram_size, fb_base, fb_w, fb_h,
-+                                          fb_stride, win_flags);
++                                          fb_stride, win_flags, bgrt_phys, bgrt_size);
 +    if (dtb_rc < 0) {
 +        printf("ASIBOOT0: failed to construct guest DTB (err=%d)\n", dtb_rc);
 +        return -1;
@@ -26592,7 +28427,7 @@ index 954be56..4486a70 100644
      const char *target = adt_getprop(adt, 0, "target-type", NULL);
      if (target) {
          strcpy(expect_compatible, "apple,");
-@@ -309,6 +991,10 @@ int payload_run(void)
+@@ -309,6 +1100,10 @@ int payload_run(void)
      while (p)
          p = load_one_payload(p, 0);
  
@@ -26686,21 +28521,22 @@ index 15bb105..f38eda7 100644
  
  u32 pmgr_get_feature(const char *name);
 diff --git a/src/proxy.c b/src/proxy.c
-index 2ce030f..20ccd79 100644
+index 2ce030f..909be0a 100644
 --- a/src/proxy.c
 +++ b/src/proxy.c
-@@ -10,6 +10,10 @@
+@@ -10,6 +10,11 @@
  #include "gxf.h"
  #include "heapblock.h"
  #include "hv.h"
 +#include "hv/hv_win_ans.h"
 +#include "hv/hv_win_aop.h"
 +#include "hv/hv_win_mtp.h"
++#include "hv/hv_win_tpm.h"
 +#include "hv/hv_win_xhci.h"
  #include "hv_sprr.h"
  #include "iodev.h"
  #include "kboot.h"
-@@ -102,6 +106,19 @@ int proxy_process(ProxyRequest *request, ProxyReply *reply)
+@@ -102,6 +107,19 @@ int proxy_process(ProxyRequest *request, ProxyReply *reply)
                                       request->args[3], request->args[4]);
              break;
          case P_VECTOR:
@@ -26720,7 +28556,7 @@ index 2ce030f..20ccd79 100644
              // forcefully restore tps6598x IRQs
              usb_hpm_restore_irqs(1);
              iodev_console_flush();
-@@ -127,6 +144,10 @@ int proxy_process(ProxyRequest *request, ProxyReply *reply)
+@@ -127,6 +145,10 @@ int proxy_process(ProxyRequest *request, ProxyReply *reply)
              put_simd_state_masked((void *)request->args[0], request->args[1]);
              break;
          case P_REBOOT:
@@ -26731,7 +28567,7 @@ index 2ce030f..20ccd79 100644
              reboot();
              break;
          case P_SLEEP:
-@@ -494,12 +515,28 @@ int proxy_process(ProxyRequest *request, ProxyReply *reply)
+@@ -494,12 +516,28 @@ int proxy_process(ProxyRequest *request, ProxyReply *reply)
              break;
  
          case P_HV_INIT:
@@ -26760,7 +28596,7 @@ index 2ce030f..20ccd79 100644
              hv_start((void *)request->args[0], &request->args[1]);
              break;
          case P_HV_TRANSLATE:
-@@ -555,6 +592,25 @@ int proxy_process(ProxyRequest *request, ProxyReply *reply)
+@@ -555,6 +593,28 @@ int proxy_process(ProxyRequest *request, ProxyReply *reply)
          case P_HV_SET_GENTER_TRAP:
              hv_set_genter_trap(request->args[0]);
              break;
@@ -26783,20 +28619,24 @@ index 2ce030f..20ccd79 100644
 +        case P_HV_WIN_MTP_FW:
 +            reply->retval = hv_win_mtp_set_fw(request->args[0], request->args[1]);
 +            break;
++        case P_HV_WIN_TPM_STORE:
++            reply->retval = hv_win_tpm_set_backing_store(request->args[0], request->args[1]);
++            break;
  
          case P_FB_INIT:
              fb_init(request->args[0]);
 diff --git a/src/proxy.h b/src/proxy.h
-index 63eede4..612e2ed 100644
+index 63eede4..559e557 100644
 --- a/src/proxy.h
 +++ b/src/proxy.h
-@@ -150,6 +150,9 @@ typedef enum {
+@@ -150,6 +150,10 @@ typedef enum {
      P_HV_SPTM_SET_MODE,
      P_HV_SPRR_SET_POOL,
      P_HV_SET_GENTER_TRAP,
 +    P_HV_WIN_INIT,
 +    P_HV_WIN_FB_SHADOW,
 +    P_HV_WIN_MTP_FW,
++    P_HV_WIN_TPM_STORE,
  
      P_FB_INIT = 0xd00,
      P_FB_SHUTDOWN,
@@ -27458,10 +29298,10 @@ index 069d559..f12fb26 100644
      ({                                                                                             \
 diff --git a/tests/Makefile b/tests/Makefile
 new file mode 100644
-index 0000000..badb0e7
+index 0000000..9acf790
 --- /dev/null
 +++ b/tests/Makefile
-@@ -0,0 +1,75 @@
+@@ -0,0 +1,95 @@
 +# Standalone host C11 unit tests for unified-m1n1-win (PCIe DART, 60 FPS shadow FB, AGX/SPI718)
 +CC ?= clang
 +CFLAGS := -std=c11 -O2 -g -Wall -Wextra -Werror -DHV_WIN_HOST_TEST -I../src/hv
@@ -27503,13 +29343,22 @@ index 0000000..badb0e7
 +	../src/hv/hv_win_psci.h \
 +	../src/hv/hv_win_msi.h
 +
++M9_SRCS := \
++	test_hv_win_m9_tpm_bgrt.c \
++	../src/hv/hv_win_tpm.c
++
++M9_HDRS := \
++	../src/hv/hv_win.h \
++	../src/hv/hv_win_tpm.h
++
 +PCIE_TARGET := build/test_hv_win_pcie_dart
 +FB_TARGET := build/test_hv_win_fb_shadow
 +AGX_TARGET := build/test_hv_win_agx
 +WAVE32_TARGET := build/test_hv_win_wave32
-+TARGETS := $(PCIE_TARGET) $(FB_TARGET) $(AGX_TARGET) $(WAVE32_TARGET)
++M9_TARGET := build/test_hv_win_m9_tpm_bgrt
++TARGETS := $(PCIE_TARGET) $(FB_TARGET) $(AGX_TARGET) $(WAVE32_TARGET) $(M9_TARGET)
 +
-+.PHONY: all test clean
++.PHONY: all test test-san clean
 +
 +all: $(TARGETS)
 +
@@ -27529,11 +29378,22 @@ index 0000000..badb0e7
 +	@mkdir -p build
 +	$(CC) $(CFLAGS) -o $@ $(WAVE32_SRCS)
 +
++$(M9_TARGET): $(M9_SRCS) $(M9_HDRS)
++	@mkdir -p build
++	$(CC) $(CFLAGS) -o $@ $(M9_SRCS)
++
 +test: $(TARGETS)
 +	./$(PCIE_TARGET)
 +	./$(FB_TARGET)
 +	./$(AGX_TARGET)
 +	./$(WAVE32_TARGET)
++	./$(M9_TARGET)
++
++test-san:
++	@$(MAKE) clean
++	@$(MAKE) CFLAGS="$(CFLAGS) -fsanitize=address,undefined -fno-omit-frame-pointer" test
++	@$(MAKE) clean
++	@$(MAKE) test
 +
 +clean:
 +	rm -rf build
@@ -28322,12 +30182,1058 @@ index 0000000..12c09fe
 +    printf("test_hv_win_fb_shadow: %d passed, %d failed\n", g_pass, g_fail);
 +    return g_fail ? 1 : 0;
 +}
+diff --git a/tests/test_hv_win_m9_tpm_bgrt.c b/tests/test_hv_win_m9_tpm_bgrt.c
+new file mode 100644
+index 0000000..3950a68
+--- /dev/null
++++ b/tests/test_hv_win_m9_tpm_bgrt.c
+@@ -0,0 +1,1040 @@
++/* SPDX-License-Identifier: GPL-2.0-or-later OR MIT */
++/*
++ * Host C11 unit tests for M9 Persistent fTPM 2.0 & ACPI 6.5 BGRT Boot Logo:
++ *   1. fTPM 2.0 NV_DefineSpace / NV_Write / NV_Read / NV_ReadPublic / NV_UndefineSpace
++ *      round-trip, multi-chunk 2 KiB NV, auth/attribute checks, and Windows Hello command parity
++ *   2. fTPM 2.0 NV overflow, bounds, slot-exhaustion, and fault-injection rejection
++ *   3. Per-machine hardware/ADT EK/SPS/PPS seed derivation (never hardcoded static constant!)
++ *   4. CRC32-authenticated ASITPM01 persistence snapshot save/load & reserved backing store
++ *   5. ACPI 6.5 BGRT 24-bit bottom-up BMP encoder, validator, and ASIBOOT0 BGRTBMP0 layout
++ */
++
++#include <stdbool.h>
++#include <stdint.h>
++#include <stdio.h>
++#include <stdlib.h>
++#include <string.h>
++
++#include "hv_win.h"
++#include "hv_win_tpm.h"
++
++static u32 g_pass_assertions;
++static u32 g_fail_assertions;
++static u32 g_suites_run;
++static u32 g_suites_failed;
++
++#define CHECK(cond)                                                                                \
++    do {                                                                                           \
++        if (cond) {                                                                                \
++            g_pass_assertions++;                                                                   \
++        } else {                                                                                   \
++            g_fail_assertions++;                                                                   \
++            fprintf(stderr, "FAIL %s:%d: %s\n", __FILE__, __LINE__, #cond);                        \
++        }                                                                                          \
++    } while (0)
++
++#define RUN_TEST(fn)                                                                               \
++    do {                                                                                           \
++        u32 _before = g_fail_assertions;                                                           \
++        g_suites_run++;                                                                            \
++        fn();                                                                                      \
++        if (g_fail_assertions == _before) {                                                        \
++            printf("[PASS] %s\n", #fn);                                                            \
++        } else {                                                                                   \
++            g_suites_failed++;                                                                     \
++            printf("[FAIL] %s (%u failures)\n", #fn, g_fail_assertions - _before);                 \
++        }                                                                                          \
++    } while (0)
++
++static u64 g_mock_ticks = 24000000ULL * 100ULL;
++
++static u64 mock_clock_ticks(void)
++{
++    g_mock_ticks += 24000ULL;
++    return g_mock_ticks;
++}
++
++static void put_be16(u8 *p, u16 v)
++{
++    p[0] = (u8)(v >> 8);
++    p[1] = (u8)(v & 0xFFu);
++}
++
++static void put_be32(u8 *p, u32 v)
++{
++    p[0] = (u8)(v >> 24);
++    p[1] = (u8)((v >> 16) & 0xFFu);
++    p[2] = (u8)((v >> 8) & 0xFFu);
++    p[3] = (u8)(v & 0xFFu);
++}
++
++static u16 get_be16(const u8 *p)
++{
++    return (u16)(((u16)p[0] << 8) | (u16)p[1]);
++}
++
++static u32 get_be32(const u8 *p)
++{
++    return ((u32)p[0] << 24) | ((u32)p[1] << 16) | ((u32)p[2] << 8) | (u32)p[3];
++}
++
++static u32 tpm_submit(const u8 *cmd, u32 cmd_len, u8 *rsp, u32 rsp_cap)
++{
++    u64 v = TPM_LOC_CTRL_REQUEST_ACCESS;
++    CHECK(hv_win_tpm_mmio_access(HV_WIN_TPM_CRB_BASE + TPM_CRB_REG_LOC_CTRL, &v, true, 2));
++    v = TPM_CRB_REQ_CMD_READY;
++    CHECK(hv_win_tpm_mmio_access(HV_WIN_TPM_CRB_BASE + TPM_CRB_REG_CTRL_REQ, &v, true, 2));
++
++    for (u32 i = 0u; i < cmd_len; i++) {
++        u64 b = cmd[i];
++        CHECK(hv_win_tpm_mmio_access(HV_WIN_TPM_CRB_BASE + HV_WIN_TPM_DATA_BUF_OFF + i, &b, true,
++                                     0));
++    }
++
++    v = TPM_CRB_START_START;
++    CHECK(hv_win_tpm_mmio_access(HV_WIN_TPM_CRB_BASE + TPM_CRB_REG_CTRL_START, &v, true, 2));
++
++    u8 hdr[10];
++    for (u32 i = 0u; i < 10u; i++) {
++        u64 b = 0ULL;
++        CHECK(hv_win_tpm_mmio_access(HV_WIN_TPM_CRB_BASE + HV_WIN_TPM_DATA_BUF_OFF + i, &b, false,
++                                     0));
++        hdr[i] = (u8)b;
++    }
++    u32 rsz = get_be32(hdr + 2u);
++    u32 to_copy = (rsz < rsp_cap) ? rsz : rsp_cap;
++    for (u32 i = 0u; i < to_copy; i++) {
++        u64 b = 0ULL;
++        CHECK(hv_win_tpm_mmio_access(HV_WIN_TPM_CRB_BASE + HV_WIN_TPM_DATA_BUF_OFF + i, &b, false,
++                                     0));
++        rsp[i] = (u8)b;
++    }
++    return rsz;
++}
++
++static void tpm_startup_clear(void)
++{
++    u8 cmd[12], rsp[32];
++    put_be16(cmd + 0u, TPM_ST_NO_SESSIONS);
++    put_be32(cmd + 2u, 12u);
++    put_be32(cmd + 6u, TPM_CC_STARTUP);
++    put_be16(cmd + 10u, TPM_SU_CLEAR);
++    CHECK(tpm_submit(cmd, 12u, rsp, sizeof(rsp)) == 10u);
++    CHECK(get_be32(rsp + 6u) == TPM_RC_SUCCESS);
++}
++
++static u32 append_pwap_auth(u8 *buf, const u8 *pw, u16 pw_len)
++{
++    u32 p = 0u;
++    put_be32(buf + p, 9u + (u32)pw_len); /* authSize */
++    p += 4u;
++    put_be32(buf + p, TPM_RS_PW);
++    p += 4u;
++    put_be16(buf + p, 0u); /* nonceCaller */
++    p += 2u;
++    buf[p++] = 0u; /* sessionAttributes */
++    put_be16(buf + p, pw_len);
++    p += 2u;
++    if (pw_len > 0u) {
++        memcpy(buf + p, pw, pw_len);
++        p += pw_len;
++    }
++    return p;
++}
++
++static u32 build_nv_define_space(u8 *cmd, u16 tag, u32 auth_handle, const u8 *hier_pw,
++                                 u16 hier_pw_len, const u8 *nv_auth, u16 nv_auth_len, u32 nv_index,
++                                 u16 name_alg, u32 attrs, const u8 *policy, u16 policy_len,
++                                 u16 data_size)
++{
++    u32 p = 0u;
++    put_be16(cmd + p, tag);
++    p += 2u;
++    p += 4u; /* commandSize patched at end */
++    put_be32(cmd + p, TPM_CC_NV_DEFINE_SPACE);
++    p += 4u;
++    put_be32(cmd + p, auth_handle);
++    p += 4u;
++    if (tag == TPM_ST_SESSIONS)
++        p += append_pwap_auth(cmd + p, hier_pw, hier_pw_len);
++
++    put_be16(cmd + p, nv_auth_len);
++    p += 2u;
++    if (nv_auth_len > 0u) {
++        memcpy(cmd + p, nv_auth, nv_auth_len);
++        p += nv_auth_len;
++    }
++
++    u16 pub_sz = (u16)(14u + policy_len);
++    put_be16(cmd + p, pub_sz);
++    p += 2u;
++    put_be32(cmd + p, nv_index);
++    p += 4u;
++    put_be16(cmd + p, name_alg);
++    p += 2u;
++    put_be32(cmd + p, attrs);
++    p += 4u;
++    put_be16(cmd + p, policy_len);
++    p += 2u;
++    if (policy_len > 0u) {
++        memcpy(cmd + p, policy, policy_len);
++        p += policy_len;
++    }
++    put_be16(cmd + p, data_size);
++    p += 2u;
++
++    put_be32(cmd + 2u, p);
++    return p;
++}
++
++static u32 build_nv_write(u8 *cmd, u16 tag, u32 auth_handle, u32 nv_index, const u8 *pw, u16 pw_len,
++                          const u8 *data, u16 data_len, u16 offset)
++{
++    u32 p = 0u;
++    put_be16(cmd + p, tag);
++    p += 2u;
++    p += 4u;
++    put_be32(cmd + p, TPM_CC_NV_WRITE);
++    p += 4u;
++    put_be32(cmd + p, auth_handle);
++    p += 4u;
++    put_be32(cmd + p, nv_index);
++    p += 4u;
++    if (tag == TPM_ST_SESSIONS)
++        p += append_pwap_auth(cmd + p, pw, pw_len);
++
++    put_be16(cmd + p, data_len);
++    p += 2u;
++    if (data_len > 0u) {
++        memcpy(cmd + p, data, data_len);
++        p += data_len;
++    }
++    put_be16(cmd + p, offset);
++    p += 2u;
++    put_be32(cmd + 2u, p);
++    return p;
++}
++
++static u32 build_nv_read(u8 *cmd, u16 tag, u32 auth_handle, u32 nv_index, const u8 *pw, u16 pw_len,
++                         u16 size, u16 offset)
++{
++    u32 p = 0u;
++    put_be16(cmd + p, tag);
++    p += 2u;
++    p += 4u;
++    put_be32(cmd + p, TPM_CC_NV_READ);
++    p += 4u;
++    put_be32(cmd + p, auth_handle);
++    p += 4u;
++    put_be32(cmd + p, nv_index);
++    p += 4u;
++    if (tag == TPM_ST_SESSIONS)
++        p += append_pwap_auth(cmd + p, pw, pw_len);
++
++    put_be16(cmd + p, size);
++    p += 2u;
++    put_be16(cmd + p, offset);
++    p += 2u;
++    put_be32(cmd + 2u, p);
++    return p;
++}
++
++static u32 build_nv_undefine_space(u8 *cmd, u16 tag, u32 auth_handle, u32 nv_index, const u8 *pw,
++                                   u16 pw_len)
++{
++    u32 p = 0u;
++    put_be16(cmd + p, tag);
++    p += 2u;
++    p += 4u;
++    put_be32(cmd + p, TPM_CC_NV_UNDEFINE_SPACE);
++    p += 4u;
++    put_be32(cmd + p, auth_handle);
++    p += 4u;
++    put_be32(cmd + p, nv_index);
++    p += 4u;
++    if (tag == TPM_ST_SESSIONS)
++        p += append_pwap_auth(cmd + p, pw, pw_len);
++    put_be32(cmd + 2u, p);
++    return p;
++}
++
++static u32 build_ecc_p256_create_primary(u8 *cmd, u32 primary_handle)
++{
++    /* Minimal standard ECC NIST P-256 primary template (restricted|decrypt|fixedTPM|fixedParent) */
++    u8 tmpl[32];
++    u32 t = 0u;
++    put_be16(tmpl + t, TPM_ALG_ECC);
++    t += 2u;
++    put_be16(tmpl + t, TPM_ALG_SHA256);
++    t += 2u;
++    put_be32(tmpl + t, 0x00030072u); /* fixedTPM|fixedParent|sensitiveDataOrigin|userWithAuth|restricted|decrypt */
++    t += 4u;
++    put_be16(tmpl + t, 0u); /* authPolicy */
++    t += 2u;
++    put_be16(tmpl + t, TPM_ALG_AES);
++    t += 2u;
++    put_be16(tmpl + t, 128u);
++    t += 2u;
++    put_be16(tmpl + t, TPM_ALG_CFB);
++    t += 2u;
++    put_be16(tmpl + t, TPM_ALG_NULL); /* scheme */
++    t += 2u;
++    put_be16(tmpl + t, TPM_ECC_NIST_P256);
++    t += 2u;
++    put_be16(tmpl + t, TPM_ALG_NULL); /* kdf */
++    t += 2u;
++    put_be16(tmpl + t, 0u); /* unique.x */
++    t += 2u;
++    put_be16(tmpl + t, 0u); /* unique.y */
++    t += 2u;
++
++    u32 p = 0u;
++    put_be16(cmd + p, TPM_ST_NO_SESSIONS);
++    p += 2u;
++    p += 4u;
++    put_be32(cmd + p, TPM_CC_CREATE_PRIMARY);
++    p += 4u;
++    put_be32(cmd + p, primary_handle);
++    p += 4u;
++    put_be16(cmd + p, 4u); /* inSensitive: userAuth(0) + data(0) */
++    p += 2u;
++    put_be16(cmd + p, 0u);
++    p += 2u;
++    put_be16(cmd + p, 0u);
++    p += 2u;
++    put_be16(cmd + p, (u16)t);
++    p += 2u;
++    memcpy(cmd + p, tmpl, t);
++    p += t;
++    put_be16(cmd + p, 0u); /* outsideInfo */
++    p += 2u;
++    put_be32(cmd + p, 0u); /* creationPCR.count */
++    p += 4u;
++    put_be32(cmd + 2u, p);
++    return p;
++}
++
++/* ============================================================================
++ * Suite 1: fTPM 2.0 NV_DefineSpace / NV_Write / NV_Read / NV_UndefineSpace Round-Trip
++ * ============================================================================ */
++
++static void test_ftpm_nv_define_write_read_roundtrip(void)
++{
++    hv_win_tpm_set_host_clock(mock_clock_ticks, 24000000ULL);
++    (void)hv_win_tpm_set_machine_identity(NULL);
++    (void)hv_win_tpm_set_backing_store(0ULL, 0ULL);
++    hv_win_tpm_reset();
++    tpm_startup_clear();
++
++    u8 cmd[1536];
++    u8 rsp[1536];
++
++    /* Verify TPM_CAP_COMMANDS is strictly ascending and advertises NV_DefineSpace, NV_Write,
++     * NV_UndefineSpace, NV_Read, AND all 5 Windows Hello Check-18 commands. */
++    put_be16(cmd + 0u, TPM_ST_NO_SESSIONS);
++    put_be32(cmd + 2u, 22u);
++    put_be32(cmd + 6u, TPM_CC_GET_CAPABILITY);
++    put_be32(cmd + 10u, TPM_CAP_COMMANDS);
++    put_be32(cmd + 14u, 0u);
++    put_be32(cmd + 18u, 64u);
++    u32 rlen = tpm_submit(cmd, 22u, rsp, sizeof(rsp));
++    CHECK(get_be32(rsp + 6u) == TPM_RC_SUCCESS);
++    u32 cc_cnt = get_be32(rsp + 15u);
++    CHECK(cc_cnt == 31u);
++    CHECK(rlen == 19u + cc_cnt * 4u);
++
++    bool saw_def = false, saw_wr = false, saw_undef = false, saw_rd = false;
++    bool saw_cp = false, saw_rp = false, saw_nvrp = false, saw_sas = false, saw_ev = false;
++    u32 prev_cc = 0u;
++    for (u32 i = 0u; i < cc_cnt; i++) {
++        u32 cc = get_be32(rsp + 19u + i * 4u) & 0xFFFFu;
++        CHECK(cc > prev_cc);
++        prev_cc = cc;
++        if (cc == TPM_CC_NV_DEFINE_SPACE)
++            saw_def = true;
++        else if (cc == TPM_CC_NV_WRITE)
++            saw_wr = true;
++        else if (cc == TPM_CC_NV_UNDEFINE_SPACE)
++            saw_undef = true;
++        else if (cc == TPM_CC_NV_READ)
++            saw_rd = true;
++        else if (cc == TPM_CC_CREATE_PRIMARY)
++            saw_cp = true;
++        else if (cc == TPM_CC_READ_PUBLIC)
++            saw_rp = true;
++        else if (cc == TPM_CC_NV_READ_PUBLIC)
++            saw_nvrp = true;
++        else if (cc == TPM_CC_START_AUTH_SESSION)
++            saw_sas = true;
++        else if (cc == TPM_CC_EVICT_CONTROL)
++            saw_ev = true;
++    }
++    CHECK(saw_def && saw_wr && saw_undef && saw_rd);
++    CHECK(saw_cp && saw_rp && saw_nvrp && saw_sas && saw_ev);
++
++    /* Define Owner NV index 0x01400001 (256B) with auth "NvPin!\0\0" (trailing NUL stripped) */
++    const u8 nv_pw_raw[8] = {'N', 'v', 'P', 'i', 'n', '!', 0, 0};
++    const u8 nv_pw[6] = {'N', 'v', 'P', 'i', 'n', '!'};
++    const u32 idx1 = 0x01400001u;
++    const u32 attrs1 =
++        TPMA_NV_OWNERWRITE | TPMA_NV_AUTHWRITE | TPMA_NV_OWNERREAD | TPMA_NV_AUTHREAD;
++    u32 clen = build_nv_define_space(cmd, TPM_ST_SESSIONS, TPM_RH_OWNER, NULL, 0u, nv_pw_raw, 8u,
++                                     idx1, TPM_ALG_SHA256, attrs1, NULL, 0u, 256u);
++    rlen = tpm_submit(cmd, clen, rsp, sizeof(rsp));
++    CHECK(rlen >= 10u && get_be32(rsp + 6u) == TPM_RC_SUCCESS);
++    CHECK(hv_win_tpm_is_dirty());
++    CHECK(hv_win_tpm_get_generation() >= 1ULL);
++
++    /* Reading unwritten NV index MUST fail with TPM_RC_NV_UNINITIALIZED */
++    clen = build_nv_read(cmd, TPM_ST_SESSIONS, idx1, idx1, nv_pw, 6u, 32u, 0u);
++    CHECK(tpm_submit(cmd, clen, rsp, sizeof(rsp)) == 10u);
++    CHECK(get_be32(rsp + 6u) == TPM_RC_NV_UNINITIALIZED);
++
++    /* Wrong auth on NV_Write MUST fail with TPM_RC_AUTH_FAIL */
++    u8 payload[256];
++    for (u32 i = 0u; i < sizeof(payload); i++)
++        payload[i] = (u8)((i * 37u + 13u) & 0xFFu);
++
++    const u8 bad_pw[5] = {'W', 'r', 'o', 'n', 'g'};
++    clen = build_nv_write(cmd, TPM_ST_SESSIONS, idx1, idx1, bad_pw, 5u, payload, 64u, 0u);
++    CHECK(tpm_submit(cmd, clen, rsp, sizeof(rsp)) == 10u);
++    CHECK(get_be32(rsp + 6u) == TPM_RC_AUTH_FAIL);
++
++    /* Unauthorized handle (TPM_RH_PLATFORM when PPWRITE unset) -> TPM_RC_NV_AUTHORIZATION */
++    clen = build_nv_write(cmd, TPM_ST_SESSIONS, TPM_RH_PLATFORM, idx1, NULL, 0u, payload, 64u, 0u);
++    CHECK(tpm_submit(cmd, clen, rsp, sizeof(rsp)) == 10u);
++    CHECK(get_be32(rsp + 6u) == TPM_RC_NV_AUTHORIZATION);
++
++    /* Write 256 bytes in two chunks (0..127 via NV auth, 128..255 via Owner handle) */
++    clen = build_nv_write(cmd, TPM_ST_SESSIONS, idx1, idx1, nv_pw, 6u, payload, 128u, 0u);
++    CHECK(tpm_submit(cmd, clen, rsp, sizeof(rsp)) >= 10u && get_be32(rsp + 6u) == TPM_RC_SUCCESS);
++
++    clen = build_nv_write(cmd, TPM_ST_SESSIONS, TPM_RH_OWNER, idx1, NULL, 0u, payload + 128u, 128u,
++                          128u);
++    CHECK(tpm_submit(cmd, clen, rsp, sizeof(rsp)) >= 10u && get_be32(rsp + 6u) == TPM_RC_SUCCESS);
++
++    /* NV_ReadPublic must now show TPMA_NV_WRITTEN set and valid SHA-256 name */
++    put_be16(cmd + 0u, TPM_ST_NO_SESSIONS);
++    put_be32(cmd + 2u, 14u);
++    put_be32(cmd + 6u, TPM_CC_NV_READ_PUBLIC);
++    put_be32(cmd + 10u, idx1);
++    rlen = tpm_submit(cmd, 14u, rsp, sizeof(rsp));
++    CHECK(rlen == 10u + 2u + 14u + 2u + 34u);
++    CHECK(get_be32(rsp + 6u) == TPM_RC_SUCCESS);
++    CHECK(get_be32(rsp + 18u) == (attrs1 | TPMA_NV_WRITTEN));
++    CHECK(get_be16(rsp + 24u) == 256u);
++
++    /* Read back full 256B via NV auth and slice [77..176] via Owner handle */
++    clen = build_nv_read(cmd, TPM_ST_SESSIONS, idx1, idx1, nv_pw, 6u, 256u, 0u);
++    rlen = tpm_submit(cmd, clen, rsp, sizeof(rsp));
++    CHECK(get_be32(rsp + 6u) == TPM_RC_SUCCESS);
++    CHECK(get_be32(rsp + 10u) == 2u + 256u); /* parameterSize */
++    CHECK(get_be16(rsp + 14u) == 256u);
++    CHECK(memcmp(rsp + 16u, payload, 256u) == 0);
++
++    clen = build_nv_read(cmd, TPM_ST_NO_SESSIONS, TPM_RH_OWNER, idx1, NULL, 0u, 100u, 77u);
++    rlen = tpm_submit(cmd, clen, rsp, sizeof(rsp));
++    CHECK(rlen == 12u + 100u && get_be32(rsp + 6u) == TPM_RC_SUCCESS);
++    CHECK(get_be16(rsp + 10u) == 100u);
++    CHECK(memcmp(rsp + 12u, payload + 77u, 100u) == 0);
++
++    /* Full 2048-byte NV index (max size) multi-chunk write + 3-slice readback */
++    const u32 idx2k = 0x01400002u;
++    u8 big_data[HV_WIN_TPM_MAX_NV_DATA];
++    for (u32 i = 0u; i < sizeof(big_data); i++)
++        big_data[i] = (u8)((i ^ (i >> 3) ^ 0xA5u) & 0xFFu);
++
++    clen = build_nv_define_space(cmd, TPM_ST_NO_SESSIONS, TPM_RH_OWNER, NULL, 0u, NULL, 0u, idx2k,
++                                 TPM_ALG_SHA256, TPMA_NV_OWNERWRITE | TPMA_NV_OWNERREAD, NULL, 0u,
++                                 HV_WIN_TPM_MAX_NV_DATA);
++    CHECK(tpm_submit(cmd, clen, rsp, sizeof(rsp)) == 10u && get_be32(rsp + 6u) == TPM_RC_SUCCESS);
++
++    clen = build_nv_write(cmd, TPM_ST_NO_SESSIONS, TPM_RH_OWNER, idx2k, NULL, 0u, big_data, 1024u,
++                          0u);
++    CHECK(tpm_submit(cmd, clen, rsp, sizeof(rsp)) == 10u && get_be32(rsp + 6u) == TPM_RC_SUCCESS);
++    clen = build_nv_write(cmd, TPM_ST_NO_SESSIONS, TPM_RH_OWNER, idx2k, NULL, 0u, big_data + 1024u,
++                          1024u, 1024u);
++    CHECK(tpm_submit(cmd, clen, rsp, sizeof(rsp)) == 10u && get_be32(rsp + 6u) == TPM_RC_SUCCESS);
++
++    clen = build_nv_read(cmd, TPM_ST_NO_SESSIONS, TPM_RH_OWNER, idx2k, NULL, 0u, 700u, 0u);
++    CHECK(tpm_submit(cmd, clen, rsp, sizeof(rsp)) == 712u && get_be32(rsp + 6u) == TPM_RC_SUCCESS);
++    CHECK(memcmp(rsp + 12u, big_data, 700u) == 0);
++    clen = build_nv_read(cmd, TPM_ST_NO_SESSIONS, TPM_RH_OWNER, idx2k, NULL, 0u, 800u, 700u);
++    CHECK(tpm_submit(cmd, clen, rsp, sizeof(rsp)) == 812u && get_be32(rsp + 6u) == TPM_RC_SUCCESS);
++    CHECK(memcmp(rsp + 12u, big_data + 700u, 800u) == 0);
++    clen = build_nv_read(cmd, TPM_ST_NO_SESSIONS, TPM_RH_OWNER, idx2k, NULL, 0u, 548u, 1500u);
++    CHECK(tpm_submit(cmd, clen, rsp, sizeof(rsp)) == 560u && get_be32(rsp + 6u) == TPM_RC_SUCCESS);
++    CHECK(memcmp(rsp + 12u, big_data + 1500u, 548u) == 0);
++
++    /* Platform-created NV index survives TPM2_Clear while Owner NV indices are wiped */
++    const u32 idx_plat = 0x01C00002u;
++    const u8 plat_cert[16] = {0x30, 0x82, 0x01, 0x02, 0xDE, 0xAD, 0xBE, 0xEF,
++                              0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77, 0x88};
++    clen = build_nv_define_space(cmd, TPM_ST_NO_SESSIONS, TPM_RH_PLATFORM, NULL, 0u, NULL, 0u,
++                                 idx_plat, TPM_ALG_SHA256,
++                                 TPMA_NV_PLATFORMCREATE | TPMA_NV_PPWRITE | TPMA_NV_PPREAD |
++                                     TPMA_NV_OWNERREAD,
++                                 NULL, 0u, 16u);
++    CHECK(tpm_submit(cmd, clen, rsp, sizeof(rsp)) == 10u && get_be32(rsp + 6u) == TPM_RC_SUCCESS);
++    clen = build_nv_write(cmd, TPM_ST_NO_SESSIONS, TPM_RH_PLATFORM, idx_plat, NULL, 0u, plat_cert,
++                          16u, 0u);
++    CHECK(tpm_submit(cmd, clen, rsp, sizeof(rsp)) == 10u && get_be32(rsp + 6u) == TPM_RC_SUCCESS);
++
++    /* Owner cannot undefine PLATFORMCREATE index */
++    clen = build_nv_undefine_space(cmd, TPM_ST_NO_SESSIONS, TPM_RH_OWNER, idx_plat, NULL, 0u);
++    CHECK(tpm_submit(cmd, clen, rsp, sizeof(rsp)) == 10u &&
++          get_be32(rsp + 6u) == TPM_RC_NV_AUTHORIZATION);
++
++    /* TPM2_Clear wipes Owner NV indices (idx1, idx2k) and preserves Platform NV (idx_plat) */
++    put_be16(cmd + 0u, TPM_ST_NO_SESSIONS);
++    put_be32(cmd + 2u, 14u);
++    put_be32(cmd + 6u, TPM_CC_CLEAR);
++    put_be32(cmd + 10u, TPM_RH_LOCKOUT);
++    CHECK(tpm_submit(cmd, 14u, rsp, sizeof(rsp)) == 10u && get_be32(rsp + 6u) == TPM_RC_SUCCESS);
++
++    clen = build_nv_read(cmd, TPM_ST_NO_SESSIONS, TPM_RH_OWNER, idx1, NULL, 0u, 16u, 0u);
++    CHECK(tpm_submit(cmd, clen, rsp, sizeof(rsp)) == 10u && get_be32(rsp + 6u) == TPM_RC_HANDLE_2);
++    clen = build_nv_read(cmd, TPM_ST_NO_SESSIONS, TPM_RH_OWNER, idx_plat, NULL, 0u, 16u, 0u);
++    CHECK(tpm_submit(cmd, clen, rsp, sizeof(rsp)) == 28u && get_be32(rsp + 6u) == TPM_RC_SUCCESS);
++    CHECK(memcmp(rsp + 12u, plat_cert, 16u) == 0);
++}
++
++/* ============================================================================
++ * Suite 2: fTPM 2.0 NV Overflow, Bounds, WRITEALL, Slot Exhaustion & Rejection
++ * ============================================================================ */
++
++static void test_ftpm_nv_overflow_and_bounds_rejection(void)
++{
++    hv_win_tpm_set_host_clock(mock_clock_ticks, 24000000ULL);
++    (void)hv_win_tpm_set_machine_identity(NULL);
++    hv_win_tpm_reset();
++    tpm_startup_clear();
++
++    u8 cmd[1536];
++    u8 rsp[256];
++    u8 data[1030];
++    memset(data, 0x5Au, sizeof(data));
++
++    const u32 ok_attrs = TPMA_NV_OWNERWRITE | TPMA_NV_OWNERREAD;
++
++    /* 1. Invalid dataSize: 0, MAX+1 (2049), 0xFFFF -> TPM_RC_SIZE */
++    u32 clen = build_nv_define_space(cmd, TPM_ST_NO_SESSIONS, TPM_RH_OWNER, NULL, 0u, NULL, 0u,
++                                     0x01400100u, TPM_ALG_SHA256, ok_attrs, NULL, 0u, 0u);
++    CHECK(tpm_submit(cmd, clen, rsp, sizeof(rsp)) == 10u && get_be32(rsp + 6u) == TPM_RC_SIZE);
++
++    clen = build_nv_define_space(cmd, TPM_ST_NO_SESSIONS, TPM_RH_OWNER, NULL, 0u, NULL, 0u,
++                                 0x01400100u, TPM_ALG_SHA256, ok_attrs, NULL, 0u,
++                                 HV_WIN_TPM_MAX_NV_DATA + 1u);
++    CHECK(tpm_submit(cmd, clen, rsp, sizeof(rsp)) == 10u && get_be32(rsp + 6u) == TPM_RC_SIZE);
++
++    clen = build_nv_define_space(cmd, TPM_ST_NO_SESSIONS, TPM_RH_OWNER, NULL, 0u, NULL, 0u,
++                                 0x01400100u, TPM_ALG_SHA256, ok_attrs, NULL, 0u, 0xFFFFu);
++    CHECK(tpm_submit(cmd, clen, rsp, sizeof(rsp)) == 10u && get_be32(rsp + 6u) == TPM_RC_SIZE);
++
++    /* 2. Bad handle prefix (not 0x01xxxxxx) -> TPM_RC_VALUE; bad authHandle -> TPM_RC_HANDLE */
++    clen = build_nv_define_space(cmd, TPM_ST_NO_SESSIONS, TPM_RH_OWNER, NULL, 0u, NULL, 0u,
++                                 0x81000001u, TPM_ALG_SHA256, ok_attrs, NULL, 0u, 32u);
++    CHECK(tpm_submit(cmd, clen, rsp, sizeof(rsp)) == 10u && get_be32(rsp + 6u) == TPM_RC_VALUE);
++
++    clen = build_nv_define_space(cmd, TPM_ST_NO_SESSIONS, TPM_RH_ENDORSEMENT, NULL, 0u, NULL, 0u,
++                                 0x01400100u, TPM_ALG_SHA256, ok_attrs, NULL, 0u, 32u);
++    CHECK(tpm_submit(cmd, clen, rsp, sizeof(rsp)) == 10u && get_be32(rsp + 6u) == TPM_RC_HANDLE);
++
++    /* 3. Bad attributes: pre-set WRITTEN, missing read/write bit, OWNER + PLATFORMCREATE */
++    clen = build_nv_define_space(cmd, TPM_ST_NO_SESSIONS, TPM_RH_OWNER, NULL, 0u, NULL, 0u,
++                                 0x01400100u, TPM_ALG_SHA256, ok_attrs | TPMA_NV_WRITTEN, NULL, 0u,
++                                 32u);
++    CHECK(tpm_submit(cmd, clen, rsp, sizeof(rsp)) == 10u &&
++          get_be32(rsp + 6u) == TPM_RC_ATTRIBUTES);
++
++    clen = build_nv_define_space(cmd, TPM_ST_NO_SESSIONS, TPM_RH_OWNER, NULL, 0u, NULL, 0u,
++                                 0x01400100u, TPM_ALG_SHA256, TPMA_NV_OWNERWRITE, NULL, 0u, 32u);
++    CHECK(tpm_submit(cmd, clen, rsp, sizeof(rsp)) == 10u &&
++          get_be32(rsp + 6u) == TPM_RC_ATTRIBUTES);
++
++    clen = build_nv_define_space(cmd, TPM_ST_NO_SESSIONS, TPM_RH_OWNER, NULL, 0u, NULL, 0u,
++                                 0x01400100u, TPM_ALG_SHA256, ok_attrs | TPMA_NV_PLATFORMCREATE,
++                                 NULL, 0u, 32u);
++    CHECK(tpm_submit(cmd, clen, rsp, sizeof(rsp)) == 10u &&
++          get_be32(rsp + 6u) == TPM_RC_ATTRIBUTES);
++
++    /* 4. Define 64-byte WRITEALL index & test partial write rejection + u16 offset overflow */
++    const u32 idx_wa = 0x01400200u;
++    clen = build_nv_define_space(cmd, TPM_ST_NO_SESSIONS, TPM_RH_OWNER, NULL, 0u, NULL, 0u, idx_wa,
++                                 TPM_ALG_SHA256, ok_attrs | TPMA_NV_WRITEALL, NULL, 0u, 64u);
++    CHECK(tpm_submit(cmd, clen, rsp, sizeof(rsp)) == 10u && get_be32(rsp + 6u) == TPM_RC_SUCCESS);
++
++    /* Duplicate define -> TPM_RC_NV_DEFINED */
++    CHECK(tpm_submit(cmd, clen, rsp, sizeof(rsp)) == 10u &&
++          get_be32(rsp + 6u) == TPM_RC_NV_DEFINED);
++
++    /* Partial write on WRITEALL -> TPM_RC_NV_SIZE */
++    clen = build_nv_write(cmd, TPM_ST_NO_SESSIONS, TPM_RH_OWNER, idx_wa, NULL, 0u, data, 32u, 0u);
++    CHECK(tpm_submit(cmd, clen, rsp, sizeof(rsp)) == 10u && get_be32(rsp + 6u) == TPM_RC_NV_SIZE);
++
++    /* Full 64-byte write succeeds */
++    clen = build_nv_write(cmd, TPM_ST_NO_SESSIONS, TPM_RH_OWNER, idx_wa, NULL, 0u, data, 64u, 0u);
++    CHECK(tpm_submit(cmd, clen, rsp, sizeof(rsp)) == 10u && get_be32(rsp + 6u) == TPM_RC_SUCCESS);
++
++    /* Overflowing write: offset = 0xFFFF, len = 16 -> TPM_RC_NV_RANGE (no u16 wrap!) */
++    const u32 idx_ord = 0x01400201u;
++    clen = build_nv_define_space(cmd, TPM_ST_NO_SESSIONS, TPM_RH_OWNER, NULL, 0u, NULL, 0u, idx_ord,
++                                 TPM_ALG_SHA256, ok_attrs, NULL, 0u, 64u);
++    CHECK(tpm_submit(cmd, clen, rsp, sizeof(rsp)) == 10u && get_be32(rsp + 6u) == TPM_RC_SUCCESS);
++
++    clen = build_nv_write(cmd, TPM_ST_NO_SESSIONS, TPM_RH_OWNER, idx_ord, NULL, 0u, data, 16u,
++                          0xFFFFu);
++    CHECK(tpm_submit(cmd, clen, rsp, sizeof(rsp)) == 10u && get_be32(rsp + 6u) == TPM_RC_NV_RANGE);
++
++    /* Boundary off-by-one write: offset = 60, len = 5 (> 64) -> TPM_RC_NV_RANGE */
++    clen = build_nv_write(cmd, TPM_ST_NO_SESSIONS, TPM_RH_OWNER, idx_ord, NULL, 0u, data, 5u, 60u);
++    CHECK(tpm_submit(cmd, clen, rsp, sizeof(rsp)) == 10u && get_be32(rsp + 6u) == TPM_RC_NV_RANGE);
++
++    /* Oversized write buffer (1025 > MAX_NV_BUFFER 1024) -> TPM_RC_NV_SIZE */
++    clen = build_nv_write(cmd, TPM_ST_NO_SESSIONS, TPM_RH_OWNER, idx_ord, NULL, 0u, data,
++                          HV_WIN_TPM_MAX_NV_BUFFER + 1u, 0u);
++    CHECK(tpm_submit(cmd, clen, rsp, sizeof(rsp)) == 10u && get_be32(rsp + 6u) == TPM_RC_NV_SIZE);
++
++    /* Write 64B then test overflowing reads (offset = 0xFFFF, offset = 60 len = 5, len = 1025) */
++    clen = build_nv_write(cmd, TPM_ST_NO_SESSIONS, TPM_RH_OWNER, idx_ord, NULL, 0u, data, 64u, 0u);
++    CHECK(tpm_submit(cmd, clen, rsp, sizeof(rsp)) == 10u && get_be32(rsp + 6u) == TPM_RC_SUCCESS);
++
++    clen = build_nv_read(cmd, TPM_ST_NO_SESSIONS, TPM_RH_OWNER, idx_ord, NULL, 0u, 8u, 0xFFFFu);
++    CHECK(tpm_submit(cmd, clen, rsp, sizeof(rsp)) == 10u && get_be32(rsp + 6u) == TPM_RC_NV_RANGE);
++
++    clen = build_nv_read(cmd, TPM_ST_NO_SESSIONS, TPM_RH_OWNER, idx_ord, NULL, 0u, 5u, 60u);
++    CHECK(tpm_submit(cmd, clen, rsp, sizeof(rsp)) == 10u && get_be32(rsp + 6u) == TPM_RC_NV_RANGE);
++
++    clen = build_nv_read(cmd, TPM_ST_NO_SESSIONS, TPM_RH_OWNER, idx_ord, NULL, 0u,
++                         HV_WIN_TPM_MAX_NV_BUFFER + 1u, 0u);
++    CHECK(tpm_submit(cmd, clen, rsp, sizeof(rsp)) == 10u && get_be32(rsp + 6u) == TPM_RC_NV_SIZE);
++
++    /* Trailing garbage byte on NV_Write -> TPM_RC_COMMAND_SIZE */
++    clen = build_nv_write(cmd, TPM_ST_NO_SESSIONS, TPM_RH_OWNER, idx_ord, NULL, 0u, data, 4u, 0u);
++    cmd[clen] = 0xEEu;
++    put_be32(cmd + 2u, clen + 1u);
++    CHECK(tpm_submit(cmd, clen + 1u, rsp, sizeof(rsp)) == 10u &&
++          get_be32(rsp + 6u) == TPM_RC_COMMAND_SIZE);
++
++    /* 5. Bounded slot exhaustion: fill remaining slots up to HV_WIN_TPM_MAX_NV (16) */
++    for (u32 i = 2u; i < HV_WIN_TPM_MAX_NV; i++) {
++        clen = build_nv_define_space(cmd, TPM_ST_NO_SESSIONS, TPM_RH_OWNER, NULL, 0u, NULL, 0u,
++                                     0x01400200u + i, TPM_ALG_SHA256, ok_attrs, NULL, 0u, 16u);
++        CHECK(tpm_submit(cmd, clen, rsp, sizeof(rsp)) == 10u &&
++              get_be32(rsp + 6u) == TPM_RC_SUCCESS);
++    }
++    /* 17th NV index MUST fail with TPM_RC_NV_SPACE */
++    clen = build_nv_define_space(cmd, TPM_ST_NO_SESSIONS, TPM_RH_OWNER, NULL, 0u, NULL, 0u,
++                                 0x01400300u, TPM_ALG_SHA256, ok_attrs, NULL, 0u, 16u);
++    CHECK(tpm_submit(cmd, clen, rsp, sizeof(rsp)) == 10u && get_be32(rsp + 6u) == TPM_RC_NV_SPACE);
++
++    /* Undefine one slot -> 0x01400300 now succeeds cleanly */
++    clen = build_nv_undefine_space(cmd, TPM_ST_NO_SESSIONS, TPM_RH_OWNER, idx_ord, NULL, 0u);
++    CHECK(tpm_submit(cmd, clen, rsp, sizeof(rsp)) == 10u && get_be32(rsp + 6u) == TPM_RC_SUCCESS);
++
++    clen = build_nv_define_space(cmd, TPM_ST_NO_SESSIONS, TPM_RH_OWNER, NULL, 0u, NULL, 0u,
++                                 0x01400300u, TPM_ALG_SHA256, ok_attrs, NULL, 0u, 16u);
++    CHECK(tpm_submit(cmd, clen, rsp, sizeof(rsp)) == 10u && get_be32(rsp + 6u) == TPM_RC_SUCCESS);
++}
++
++/* ============================================================================
++ * Suite 3: Per-Machine EK / Primary Seed Derivation (Never Static Constant!)
++ * ============================================================================ */
++
++static void test_ftpm_per_machine_ek_seed_derivation(void)
++{
++    hv_win_tpm_set_host_clock(mock_clock_ticks, 24000000ULL);
++
++    /* 1. Reject NULL / empty machine identity */
++    struct hv_win_tpm_machine_id empty_id;
++    memset(&empty_id, 0, sizeof(empty_id));
++    u8 ek_a[32], sps_a[32], pps_a[32];
++    u8 ek_b[32], sps_b[32], pps_b[32];
++    CHECK(hv_win_tpm_derive_machine_seed(NULL, ek_a, sps_a, pps_a) == -1);
++    CHECK(hv_win_tpm_derive_machine_seed(&empty_id, ek_a, sps_a, pps_a) == -1);
++    CHECK(hv_win_tpm_set_machine_identity(&empty_id) == -1);
++
++    /* 2. Synthetic Machine A vs Machine B (strictly mock IDs, zero real serials) */
++    static const u8 ser_a[] = "MOCK-M2-UNIT-ALPHA";
++    static const u8 ser_b[] = "MOCK-M2-UNIT-BRAVO";
++    struct hv_win_tpm_machine_id id_a = {
++        .ecid = 0x0011223344556677ULL,
++        .chip_id = 0x8112u,
++        .board_id = 0x28u,
++        .midr = 0x611F0331ULL,
++        .serial = ser_a,
++        .serial_len = sizeof(ser_a) - 1u,
++        .extra = NULL,
++        .extra_len = 0u,
++    };
++    struct hv_win_tpm_machine_id id_b = {
++        .ecid = 0x0011223344556678ULL,
++        .chip_id = 0x8112u,
++        .board_id = 0x28u,
++        .midr = 0x611F0331ULL,
++        .serial = ser_b,
++        .serial_len = sizeof(ser_b) - 1u,
++        .extra = NULL,
++        .extra_len = 0u,
++    };
++
++    CHECK(hv_win_tpm_derive_machine_seed(&id_a, ek_a, sps_a, pps_a) == 0);
++    CHECK(hv_win_tpm_derive_machine_seed(&id_b, ek_b, sps_b, pps_b) == 0);
++
++    /* Domain separation across hierarchies & uniqueness across machines */
++    CHECK(memcmp(ek_a, sps_a, 32u) != 0);
++    CHECK(memcmp(ek_a, pps_a, 32u) != 0);
++    CHECK(memcmp(sps_a, pps_a, 32u) != 0);
++    CHECK(memcmp(ek_a, ek_b, 32u) != 0);
++    CHECK(memcmp(sps_a, sps_b, 32u) != 0);
++    CHECK(memcmp(pps_a, pps_b, 32u) != 0);
++
++    /* Must NEVER equal legacy hardcoded static seed */
++    u8 legacy_static[32];
++    static const u8 legacy_str[] = "ASiW-fTPM-2.0-PRIMARY-SEED-V1";
++    hv_win_tpm_sha256(legacy_str, sizeof(legacy_str) - 1u, legacy_static);
++    CHECK(memcmp(ek_a, legacy_static, 32u) != 0);
++    CHECK(memcmp(sps_a, legacy_static, 32u) != 0);
++    CHECK(memcmp(ek_b, legacy_static, 32u) != 0);
++
++    /* 3. End-to-end TPM2_CreatePrimary(TPM_RH_ENDORSEMENT) produces distinct EKs on A vs B,
++     *    deterministic EK on Machine A across reset, and EK survives TPM2_Clear while SRK rotates. */
++    u8 cmd[256], rsp_a1[512], rsp_a2[512], rsp_b[512], srk_before[512], srk_after[512];
++    CHECK(hv_win_tpm_set_machine_identity(&id_a) == 0);
++    hv_win_tpm_reset();
++    CHECK(hv_win_tpm_is_machine_bound());
++    tpm_startup_clear();
++
++    u32 clen = build_ecc_p256_create_primary(cmd, TPM_RH_ENDORSEMENT);
++    u32 r_a1 = tpm_submit(cmd, clen, rsp_a1, sizeof(rsp_a1));
++    CHECK(r_a1 > 64u && get_be32(rsp_a1 + 6u) == TPM_RC_SUCCESS);
++    u16 pub_a1_sz = get_be16(rsp_a1 + 14u);
++
++    clen = build_ecc_p256_create_primary(cmd, TPM_RH_OWNER);
++    u32 r_srk1 = tpm_submit(cmd, clen, srk_before, sizeof(srk_before));
++    CHECK(r_srk1 > 64u && get_be32(srk_before + 6u) == TPM_RC_SUCCESS);
++    u16 srk1_sz = get_be16(srk_before + 14u);
++    CHECK(srk1_sz == pub_a1_sz);
++    CHECK(memcmp(srk_before + 16u, rsp_a1 + 16u, pub_a1_sz) != 0); /* EK != SRK */
++
++    /* TPM2_Clear rotates Owner SRK while keeping Machine A's Endorsement EK immutable */
++    put_be16(cmd + 0u, TPM_ST_NO_SESSIONS);
++    put_be32(cmd + 2u, 14u);
++    put_be32(cmd + 6u, TPM_CC_CLEAR);
++    put_be32(cmd + 10u, TPM_RH_LOCKOUT);
++    CHECK(tpm_submit(cmd, 14u, rsp_a2, sizeof(rsp_a2)) == 10u &&
++          get_be32(rsp_a2 + 6u) == TPM_RC_SUCCESS);
++
++    clen = build_ecc_p256_create_primary(cmd, TPM_RH_ENDORSEMENT);
++    CHECK(tpm_submit(cmd, clen, rsp_a2, sizeof(rsp_a2)) == r_a1 &&
++          get_be32(rsp_a2 + 6u) == TPM_RC_SUCCESS);
++    CHECK(memcmp(rsp_a2 + 16u, rsp_a1 + 16u, pub_a1_sz) == 0); /* EK preserved across Clear! */
++
++    clen = build_ecc_p256_create_primary(cmd, TPM_RH_OWNER);
++    CHECK(tpm_submit(cmd, clen, srk_after, sizeof(srk_after)) == r_srk1 &&
++          get_be32(srk_after + 6u) == TPM_RC_SUCCESS);
++    CHECK(memcmp(srk_after + 16u, srk_before + 16u, srk1_sz) != 0); /* SRK rotated by Clear! */
++
++    /* Simulated reboot on Machine A reproduces identical EK */
++    hv_win_tpm_reset();
++    tpm_startup_clear();
++    clen = build_ecc_p256_create_primary(cmd, TPM_RH_ENDORSEMENT);
++    CHECK(tpm_submit(cmd, clen, rsp_a2, sizeof(rsp_a2)) == r_a1 &&
++          get_be32(rsp_a2 + 6u) == TPM_RC_SUCCESS);
++    CHECK(memcmp(rsp_a2 + 16u, rsp_a1 + 16u, pub_a1_sz) == 0);
++
++    /* Machine B derives a completely distinct EK */
++    CHECK(hv_win_tpm_set_machine_identity(&id_b) == 0);
++    hv_win_tpm_reset();
++    tpm_startup_clear();
++    clen = build_ecc_p256_create_primary(cmd, TPM_RH_ENDORSEMENT);
++    CHECK(tpm_submit(cmd, clen, rsp_b, sizeof(rsp_b)) == r_a1 &&
++          get_be32(rsp_b + 6u) == TPM_RC_SUCCESS);
++    CHECK(memcmp(rsp_b + 16u, rsp_a1 + 16u, pub_a1_sz) != 0);
++
++    /* Unbound fallback is ephemeral (distinct across resets and never equal to legacy static) */
++    CHECK(hv_win_tpm_set_machine_identity(NULL) == 0);
++    u8 eph1[32], eph2[32];
++    hv_win_tpm_reset();
++    CHECK(!hv_win_tpm_is_machine_bound());
++    hv_win_tpm_get_seeds_for_test(eph1, NULL, NULL);
++    hv_win_tpm_reset();
++    hv_win_tpm_get_seeds_for_test(eph2, NULL, NULL);
++    CHECK(memcmp(eph1, eph2, 32u) != 0);
++    CHECK(memcmp(eph1, legacy_static, 32u) != 0);
++    CHECK(memcmp(eph2, legacy_static, 32u) != 0);
++}
++
++/* ============================================================================
++ * Suite 4: CRC32 Serialized Persistence Snapshot & Backing Store Round-Trip
++ * ============================================================================ */
++
++static void test_ftpm_crc32_snapshot_and_backing_store(void)
++{
++    /* Verify standard IEEE 802.3 CRC32 check vector ("123456789" -> 0xCBF43926) */
++    CHECK(hv_win_tpm_crc32("123456789", 9u) == 0xCBF43926u);
++
++    hv_win_tpm_set_host_clock(mock_clock_ticks, 24000000ULL);
++    static const u8 ser_m2[] = "MOCK-M2-SNAP-001";
++    struct hv_win_tpm_machine_id mid = {
++        .ecid = 0xCAFEBABE12345678ULL,
++        .chip_id = 0x8112u,
++        .board_id = 0x28u,
++        .midr = 0x611F0331ULL,
++        .serial = ser_m2,
++        .serial_len = sizeof(ser_m2) - 1u,
++    };
++    CHECK(hv_win_tpm_set_machine_identity(&mid) == 0);
++    (void)hv_win_tpm_set_backing_store(0ULL, 0ULL);
++    hv_win_tpm_reset();
++    tpm_startup_clear();
++
++    u8 cmd[512], rsp[512];
++
++    /* 1. Create & persist SRK at 0x81000001 */
++    u32 clen = build_ecc_p256_create_primary(cmd, TPM_RH_OWNER);
++    CHECK(tpm_submit(cmd, clen, rsp, sizeof(rsp)) > 64u && get_be32(rsp + 6u) == TPM_RC_SUCCESS);
++    u32 srk_trans = get_be32(rsp + 10u);
++    u16 srk_pub_sz = get_be16(rsp + 14u);
++    u8 srk_pub[256];
++    CHECK(srk_pub_sz <= sizeof(srk_pub));
++    memcpy(srk_pub, rsp + 16u, srk_pub_sz);
++
++    put_be16(cmd + 0u, TPM_ST_NO_SESSIONS);
++    put_be32(cmd + 2u, 22u);
++    put_be32(cmd + 6u, TPM_CC_EVICT_CONTROL);
++    put_be32(cmd + 10u, TPM_RH_OWNER);
++    put_be32(cmd + 14u, srk_trans);
++    put_be32(cmd + 18u, 0x81000001u);
++    CHECK(tpm_submit(cmd, 22u, rsp, sizeof(rsp)) == 10u && get_be32(rsp + 6u) == TPM_RC_SUCCESS);
++
++    /* 2. Define & write an NV index with secret bytes */
++    const u32 nv_idx = 0x01400042u;
++    const u8 nv_secret[48] = "AsiWin-M9-Persistent-fTPM-NV-State-Payload-2026";
++    clen = build_nv_define_space(cmd, TPM_ST_NO_SESSIONS, TPM_RH_OWNER, NULL, 0u, NULL, 0u, nv_idx,
++                                 TPM_ALG_SHA256, TPMA_NV_OWNERWRITE | TPMA_NV_OWNERREAD, NULL, 0u,
++                                 sizeof(nv_secret));
++    CHECK(tpm_submit(cmd, clen, rsp, sizeof(rsp)) == 10u && get_be32(rsp + 6u) == TPM_RC_SUCCESS);
++    clen = build_nv_write(cmd, TPM_ST_NO_SESSIONS, TPM_RH_OWNER, nv_idx, NULL, 0u, nv_secret,
++                          sizeof(nv_secret), 0u);
++    CHECK(tpm_submit(cmd, clen, rsp, sizeof(rsp)) == 10u && get_be32(rsp + 6u) == TPM_RC_SUCCESS);
++
++    /* 3. Serialize snapshot & verify CRC32 header */
++    u8 snap[8192];
++    size_t snap_len = 0u;
++    CHECK(hv_win_tpm_snapshot_save(snap, 16u, &snap_len) == -1); /* Undersized cap rejected */
++    CHECK(hv_win_tpm_snapshot_save(snap, sizeof(snap), &snap_len) == 0);
++    CHECK(snap_len == hv_win_tpm_snapshot_size());
++    CHECK(memcmp(snap, HV_WIN_TPM_SNAP_MAGIC, 8u) == 0);
++    CHECK(get_be16(snap + 8u) == HV_WIN_TPM_SNAP_VERSION);
++    CHECK(get_be16(snap + 10u) == HV_WIN_TPM_SNAP_HDR_SIZE);
++    CHECK((get_be32(snap + 12u) & HV_WIN_TPM_SNAP_FLAG_MACHINE_BOUND) != 0u);
++
++    /* 4. Cold reset wipes state, then snapshot_load restores SRK + NV index intact */
++    hv_win_tpm_reset();
++    tpm_startup_clear();
++
++    clen = build_nv_read(cmd, TPM_ST_NO_SESSIONS, TPM_RH_OWNER, nv_idx, NULL, 0u, sizeof(nv_secret),
++                         0u);
++    CHECK(tpm_submit(cmd, clen, rsp, sizeof(rsp)) == 10u && get_be32(rsp + 6u) == TPM_RC_HANDLE_2);
++
++    CHECK(hv_win_tpm_snapshot_load(snap, snap_len) == 0);
++    CHECK(!hv_win_tpm_is_dirty());
++
++    /* Verify restored persistent SRK 0x81000001 */
++    put_be16(cmd + 0u, TPM_ST_NO_SESSIONS);
++    put_be32(cmd + 2u, 14u);
++    put_be32(cmd + 6u, TPM_CC_READ_PUBLIC);
++    put_be32(cmd + 10u, 0x81000001u);
++    CHECK(tpm_submit(cmd, 14u, rsp, sizeof(rsp)) > 12u && get_be32(rsp + 6u) == TPM_RC_SUCCESS);
++    CHECK(get_be16(rsp + 10u) == srk_pub_sz);
++    CHECK(memcmp(rsp + 12u, srk_pub, srk_pub_sz) == 0);
++
++    /* Verify restored NV index payload byte-for-byte */
++    clen = build_nv_read(cmd, TPM_ST_NO_SESSIONS, TPM_RH_OWNER, nv_idx, NULL, 0u, sizeof(nv_secret),
++                         0u);
++    CHECK(tpm_submit(cmd, clen, rsp, sizeof(rsp)) == 12u + sizeof(nv_secret) &&
++          get_be32(rsp + 6u) == TPM_RC_SUCCESS);
++    CHECK(memcmp(rsp + 12u, nv_secret, sizeof(nv_secret)) == 0);
++
++    /* 5. Fault injection: corrupted CRC32 / magic / truncation rejected atomically (state intact!) */
++    u8 bad_snap[8192];
++    memcpy(bad_snap, snap, snap_len);
++    bad_snap[snap_len - 1u] ^= 0x01u; /* flip 1 bit in NV payload */
++    CHECK(hv_win_tpm_snapshot_load(bad_snap, snap_len) == -2);
++
++    memcpy(bad_snap, snap, snap_len);
++    bad_snap[0] ^= 0xFFu; /* corrupt magic */
++    CHECK(hv_win_tpm_snapshot_load(bad_snap, snap_len) == -1);
++
++    CHECK(hv_win_tpm_snapshot_load(snap, snap_len - 4u) == -1); /* truncated */
++    CHECK(hv_win_tpm_snapshot_load(NULL, snap_len) == -1);
++
++    /* Corrupt machine tag & recompute CRC32 -> structural pass rejects (-3), state still intact! */
++    memcpy(bad_snap, snap, snap_len);
++    bad_snap[32u] ^= 0x55u;
++    put_be32(bad_snap + 20u, 0u);
++    put_be32(bad_snap + 20u, hv_win_tpm_crc32(bad_snap, snap_len));
++    CHECK(hv_win_tpm_snapshot_load(bad_snap, snap_len) == -3);
++
++    /* Live NV index MUST still be completely uncorrupted after all failed loads */
++    clen = build_nv_read(cmd, TPM_ST_NO_SESSIONS, TPM_RH_OWNER, nv_idx, NULL, 0u, sizeof(nv_secret),
++                         0u);
++    CHECK(tpm_submit(cmd, clen, rsp, sizeof(rsp)) == 12u + sizeof(nv_secret) &&
++          get_be32(rsp + 6u) == TPM_RC_SUCCESS);
++    CHECK(memcmp(rsp + 12u, nv_secret, sizeof(nv_secret)) == 0);
++
++    /* 6. Reserved-memory backing store auto-flush test */
++    static u8 backing_mem[16384];
++    memset(backing_mem, 0, sizeof(backing_mem));
++    CHECK(hv_win_tpm_set_backing_store((u64)(uintptr_t)backing_mem, sizeof(backing_mem)) == 0);
++    const u8 updated[48] = "AsiWin-M9-BackingStore-AutoFlushed-Generation2!";
++    clen = build_nv_write(cmd, TPM_ST_NO_SESSIONS, TPM_RH_OWNER, nv_idx, NULL, 0u, updated,
++                          sizeof(updated), 0u);
++    CHECK(tpm_submit(cmd, clen, rsp, sizeof(rsp)) == 10u && get_be32(rsp + 6u) == TPM_RC_SUCCESS);
++    CHECK(!hv_win_tpm_is_dirty()); /* Auto-flushed to backing_mem! */
++    CHECK(memcmp(backing_mem, HV_WIN_TPM_SNAP_MAGIC, 8u) == 0);
++
++    size_t b_total = (size_t)HV_WIN_TPM_SNAP_HDR_SIZE + (size_t)get_be32(backing_mem + 16u);
++    hv_win_tpm_reset();
++    tpm_startup_clear();
++    CHECK(hv_win_tpm_snapshot_load(backing_mem, b_total) == 0);
++    clen = build_nv_read(cmd, TPM_ST_NO_SESSIONS, TPM_RH_OWNER, nv_idx, NULL, 0u, sizeof(updated),
++                         0u);
++    CHECK(tpm_submit(cmd, clen, rsp, sizeof(rsp)) == 12u + sizeof(updated) &&
++          get_be32(rsp + 6u) == TPM_RC_SUCCESS);
++    CHECK(memcmp(rsp + 12u, updated, sizeof(updated)) == 0);
++
++    CHECK(hv_win_tpm_set_backing_store(0ULL, 0ULL) == 0);
++    (void)hv_win_tpm_set_machine_identity(NULL);
++}
++
++/* ============================================================================
++ * Suite 5: ACPI 6.5 BGRT 24-bit Bottom-Up BMP Validation, Encoding & ASIBOOT0
++ * ============================================================================ */
++
++static void test_bgrt_bmp_encoding_validation_and_fault_injection(void)
++{
++    /* 1. ASIBOOT0 BGRTBMP0 manifest flag & extension offset parity with pack_boot_bin.py */
++    CHECK(sizeof(struct asiboot0_bgrt_ext) == ASIBOOT0_BGRT_EXT_SIZE);
++    CHECK(ASIBOOT0_BGRT_EXT_SIZE == 72u);
++    CHECK(ASIBOOT0_FLAG_BGRT_XZ == (1u << 11));
++    CHECK(ASIBOOT0_FLAG_BGRT_BMP == (1u << 15));
++    CHECK(hv_win_bgrt_ext_offset(ASIBOOT0_FLAG_BGRT_BMP) == 160ULL);
++    CHECK(hv_win_bgrt_ext_offset(ASIBOOT0_FLAG_MTP_FW | ASIBOOT0_FLAG_BGRT_BMP) == 232ULL);
++
++    /* 2. Encode odd-width (17x9) RGBX top-down image -> 24-bit bottom-up BMP (row_bytes = 52) */
++    const u32 w = 17u, h = 9u;
++    u8 rgbx[17u * 9u * 4u];
++    for (u32 y = 0u; y < h; y++) {
++        for (u32 x = 0u; x < w; x++) {
++            size_t i = ((size_t)y * w + x) * 4u;
++            rgbx[i + 0u] = (u8)(x * 10u + 1u);       /* R */
++            rgbx[i + 1u] = (u8)(y * 20u + 2u);       /* G */
++            rgbx[i + 2u] = (u8)((x + y) * 7u + 3u);  /* B */
++            rgbx[i + 3u] = 0xFFu;                    /* X */
++        }
++    }
++
++    size_t expected_sz = hv_win_bgrt_bmp24_size(w, h);
++    CHECK(expected_sz == 54u + 52u * 9u);
++
++    u8 bmp[1024];
++    size_t out_len = 0u;
++    CHECK(!hv_win_bgrt_encode_rgbx_to_bmp24(rgbx, w, h, bmp, expected_sz - 1u, &out_len));
++    CHECK(hv_win_bgrt_encode_rgbx_to_bmp24(rgbx, w, h, bmp, sizeof(bmp), &out_len));
++    CHECK(out_len == expected_sz);
++
++    struct hv_win_bgrt_bmp_info info;
++    CHECK(hv_win_bgrt_validate_bmp(bmp, out_len, &info));
++    CHECK(info.width == w && info.height == h);
++    CHECK(info.file_size == expected_sz);
++    CHECK(info.row_bytes == 52u && info.pixel_bytes == 52u * 9u);
++
++    /* Verify exact bottom-up BGR pixel placement + zero row padding:
++     * BMP row 0 = RGBX bottom row (y = h - 1 = 8); BMP row 8 = RGBX top row (y = 0). */
++    const u8 *bmp_row0 = bmp + 54u;
++    CHECK(bmp_row0[0] == rgbx[(8u * w + 0u) * 4u + 2u]); /* B */
++    CHECK(bmp_row0[1] == rgbx[(8u * w + 0u) * 4u + 1u]); /* G */
++    CHECK(bmp_row0[2] == rgbx[(8u * w + 0u) * 4u + 0u]); /* R */
++    CHECK(bmp_row0[51] == 0u);                           /* 1-byte 4B alignment pad */
++
++    const u8 *bmp_row_last = bmp + 54u + 8u * 52u;
++    CHECK(bmp_row_last[0] == rgbx[2u]); /* (x=0, y=0) B */
++    CHECK(bmp_row_last[1] == rgbx[1u]); /* (x=0, y=0) G */
++    CHECK(bmp_row_last[2] == rgbx[0u]); /* (x=0, y=0) R */
++
++    /* 3. Standard built-in 128x128 & 256x256 logo sizes fit well under 4 MiB ACPI reclaim cap */
++    CHECK(hv_win_bgrt_bmp24_size(128u, 128u) == 54u + 128u * 128u * 3u);
++    CHECK(hv_win_bgrt_bmp24_size(256u, 256u) == 54u + 256u * 256u * 3u);
++    CHECK(hv_win_bgrt_bmp24_size(0u, 128u) == 0u);
++    CHECK(hv_win_bgrt_bmp24_size(128u, 0u) == 0u);
++    CHECK(hv_win_bgrt_bmp24_size(4096u, 4096u) == 0u); /* > 4 MiB cap */
++
++    /* 4. Exhaustive negative BMP header fault-injection (matches TryInstallOptionalBgrt) */
++    u8 bad[1024];
++    CHECK(!hv_win_bgrt_validate_bmp(NULL, out_len, NULL));
++    CHECK(!hv_win_bgrt_validate_bmp(bmp, 0u, NULL));
++    CHECK(!hv_win_bgrt_validate_bmp(bmp, 53u, NULL));
++    CHECK(!hv_win_bgrt_validate_bmp(bmp, (size_t)ASIBOOT0_BGRT_BMP_MAX_SIZE + 1u, NULL));
++
++    /* Bad signature */
++    memcpy(bad, bmp, out_len);
++    bad[0] = 'P';
++    CHECK(!hv_win_bgrt_validate_bmp(bad, out_len, NULL));
++
++    /* bfSize mismatch */
++    memcpy(bad, bmp, out_len);
++    hv_win_le32_write(bad + 2u, (u32)(out_len + 4u));
++    CHECK(!hv_win_bgrt_validate_bmp(bad, out_len, NULL));
++
++    /* bfOffBits != 54 */
++    memcpy(bad, bmp, out_len);
++    hv_win_le32_write(bad + 10u, 70u);
++    CHECK(!hv_win_bgrt_validate_bmp(bad, out_len, NULL));
++
++    /* biSize != 40 */
++    memcpy(bad, bmp, out_len);
++    hv_win_le32_write(bad + 14u, 108u);
++    CHECK(!hv_win_bgrt_validate_bmp(bad, out_len, NULL));
++
++    /* Top-down negative height (-9) rejected */
++    memcpy(bad, bmp, out_len);
++    hv_win_le32_write(bad + 22u, (u32)(s32)-9);
++    CHECK(!hv_win_bgrt_validate_bmp(bad, out_len, NULL));
++
++    /* biPlanes != 1 */
++    memcpy(bad, bmp, out_len);
++    hv_win_le16_write(bad + 26u, 2u);
++    CHECK(!hv_win_bgrt_validate_bmp(bad, out_len, NULL));
++
++    /* biBitCount != 24 (32-bit BGRA rejected) */
++    memcpy(bad, bmp, out_len);
++    hv_win_le16_write(bad + 28u, 32u);
++    CHECK(!hv_win_bgrt_validate_bmp(bad, out_len, NULL));
++
++    /* biCompression != 0 (BI_BITFIELDS rejected) */
++    memcpy(bad, bmp, out_len);
++    hv_win_le32_write(bad + 30u, 3u);
++    CHECK(!hv_win_bgrt_validate_bmp(bad, out_len, NULL));
++
++    /* Truncated pixel payload (declared bfSize == actual, but < 54 + row_bytes * h) */
++    memcpy(bad, bmp, out_len);
++    size_t trunc_sz = out_len - 4u;
++    hv_win_le32_write(bad + 2u, (u32)trunc_sz);
++    CHECK(!hv_win_bgrt_validate_bmp(bad, trunc_sz, NULL));
++}
++
++int main(void)
++{
++    RUN_TEST(test_ftpm_nv_define_write_read_roundtrip);
++    RUN_TEST(test_ftpm_nv_overflow_and_bounds_rejection);
++    RUN_TEST(test_ftpm_per_machine_ek_seed_derivation);
++    RUN_TEST(test_ftpm_crc32_snapshot_and_backing_store);
++    RUN_TEST(test_bgrt_bmp_encoding_validation_and_fault_injection);
++
++    printf("\nALL %u/%u M9 FTPM + BGRT TEST SUITES %s (%u assertions verified, %u failures)\n",
++           g_suites_run - g_suites_failed, g_suites_run, g_suites_failed ? "FAILED" : "PASSED",
++           g_pass_assertions, g_fail_assertions);
++    return g_suites_failed ? 1 : 0;
++}
 diff --git a/tests/test_hv_win_pcie_dart.c b/tests/test_hv_win_pcie_dart.c
 new file mode 100644
-index 0000000..214407e
+index 0000000..6adf934
 --- /dev/null
 +++ b/tests/test_hv_win_pcie_dart.c
-@@ -0,0 +1,616 @@
+@@ -0,0 +1,704 @@
 +/* SPDX-License-Identifier: GPL-2.0-or-later OR MIT */
 +
 +#include <stdbool.h>
@@ -28932,14 +31838,102 @@ index 0000000..214407e
 +    CHECK(hv_win_pcie_dart_walk_iova(new_iova, NULL, NULL) == 0xB90000000ULL);
 +}
 +
++/* ============================================================================
++ * Suite 5: Multi-Bus ECAM MSI Translator (Bus 1 Wi-Fi/BT + Bus 2+ Endpoints)
++ * ============================================================================ */
++
++static void test_multibus_ecam_msi_translator(void)
++{
++    mock_reset();
++    hv_win_msi_reset();
++    hv_win_pcie_set_ops(&g_ops);
++
++    const u64 ecam = 0x690000000ULL;
++    const u64 ecam_sz = 0x10000000ULL;
++    const u32 doorbell = 0xFFFFF000u;
++
++    /* Set up M2 T8112 profile so hv_win_pcie_get_status() advertises MSI SPI 512+32 */
++    const u64 dbase = 0x681008000ULL;
++    setup_live_m2_t8112_dart(dbase);
++    const struct hv_win_pcie_profile *t8112 = hv_win_pcie_get_soc_profile(TEST_T8112);
++    const u64 port0 = 0x681000000ULL;
++    struct hv_win_pcie_status st;
++    CHECK(hv_win_pcie_handoff_profile(t8112, &port0, 1u, 36u, &st) == 0);
++    CHECK(st.msi_registered && st.msi_spi_base == HV_WIN_MSI_SPI_BASE);
++
++    hv_win_pcie_ecam_msi_init(ecam, ecam_sz, 8u, doorbell);
++    CHECK(hv_win_pcie_ecam_msi_get_max_bus() == 8u);
++    CHECK(hv_win_pcie_ecam_msi_get_slot_count() == 0u);
++
++    /* Populate Bus 1 (01:00.0 Wi-Fi, 64-bit MSI cap @ 0x58) and Bus 2 (02:00.0 SDXC, 64-bit MSI @ 0x60) */
++    const u64 fn_b1 = ecam + (1ULL << 20);
++    const u64 fn_b2 = ecam + (2ULL << 20);
++    mock_set_reg(fn_b1 + 0x00u, 0x443314E4u, false, false);
++    mock_set_reg(fn_b1 + 0x04u, 0x00100006u, false, false); /* Capabilities List bit set */
++    mock_set_reg(fn_b1 + 0x34u, 0x00000058u, false, false);
++    mock_set_reg(fn_b1 + 0x58u, 0x00800005u, false, false); /* CapID=0x05 (MSI), 64-bit=1 */
++    mock_set_reg(fn_b1 + 0x5Cu, 0u, false, false);          /* MSI_ADDR_LO */
++    mock_set_reg(fn_b1 + 0x60u, 0u, false, false);          /* MSI_ADDR_HI */
++    mock_set_reg(fn_b1 + 0x64u, 0u, false, false);          /* MSI_DATA */
++
++    mock_set_reg(fn_b2 + 0x00u, 0x975517A0u, false, false);
++    mock_set_reg(fn_b2 + 0x04u, 0x00100006u, false, false);
++    mock_set_reg(fn_b2 + 0x34u, 0x00000060u, false, false);
++    mock_set_reg(fn_b2 + 0x60u, 0x00800005u, false, false); /* CapID=0x05 (MSI), 64-bit=1 */
++    mock_set_reg(fn_b2 + 0x64u, 0u, false, false);
++    mock_set_reg(fn_b2 + 0x68u, 0u, false, false);
++    mock_set_reg(fn_b2 + 0x6Cu, 0u, false, false);
++
++    /* Fast-path standard Type 0 header read (offset 0x00) MUST NOT allocate an MSI probe slot */
++    u64 v = 0ULL;
++    CHECK(hv_win_pcie_ecam_msi_access(NULL, fn_b1 + 0x00u, &v, false, 2));
++    CHECK((u32)v == 0x443314E4u);
++    CHECK(hv_win_pcie_ecam_msi_get_slot_count() == 0u);
++
++    /* Bus 1: guest writes GICv2m MSI_ADDR=0xFFFFF040 & MSI_DATA=515 -> HW gets 0xFFFFF000 & 3 */
++    v = 0xFFFFF040ULL;
++    CHECK(hv_win_pcie_ecam_msi_access(NULL, fn_b1 + 0x5Cu, &v, true, 2));
++    CHECK(mock_read32(fn_b1 + 0x5Cu) == doorbell);
++    v = 515ULL;
++    CHECK(hv_win_pcie_ecam_msi_access(NULL, fn_b1 + 0x64u, &v, true, 1));
++    CHECK((mock_read32(fn_b1 + 0x64u) & 0xFFFFu) == 3u);
++    CHECK(hv_win_pcie_ecam_msi_get_slot_count() == 1u);
++
++    /* Guest readback sees shadowed GICv2m values (0xFFFFF040 and 515) */
++    v = 0ULL;
++    CHECK(hv_win_pcie_ecam_msi_access(NULL, fn_b1 + 0x5Cu, &v, false, 2));
++    CHECK((u32)v == 0xFFFFF040u);
++    CHECK(hv_win_pcie_ecam_msi_access(NULL, fn_b1 + 0x64u, &v, false, 1));
++    CHECK((u16)v == 515u);
++
++    /* Bus 2: guest writes GICv2m MSI_ADDR=0xFFFFF040 & MSI_DATA=520 -> HW gets 0xFFFFF000 & 8 */
++    v = 0xFFFFF040ULL;
++    CHECK(hv_win_pcie_ecam_msi_access(NULL, fn_b2 + 0x64u, &v, true, 2));
++    CHECK(mock_read32(fn_b2 + 0x64u) == doorbell);
++    v = 520ULL;
++    CHECK(hv_win_pcie_ecam_msi_access(NULL, fn_b2 + 0x6Cu, &v, true, 1));
++    CHECK((mock_read32(fn_b2 + 0x6Cu) & 0xFFFFu) == 8u);
++    CHECK(hv_win_pcie_ecam_msi_get_slot_count() == 2u);
++    CHECK(hv_win_pcie_ecam_msi_access(NULL, fn_b2 + 0x6Cu, &v, false, 1));
++    CHECK((u16)v == 520u);
++
++    /* Bus 0 Root Port MUST pass through untouched */
++    mock_set_reg(ecam + 0x5Cu, 0x12345678u, false, false);
++    v = 0xFFFFF040ULL;
++    CHECK(hv_win_pcie_ecam_msi_access(NULL, ecam + 0x5Cu, &v, true, 2));
++    CHECK(mock_read32(ecam + 0x5Cu) == 0xFFFFF040u);
++    CHECK(hv_win_pcie_ecam_msi_get_slot_count() == 2u);
++}
++
 +int main(void)
 +{
 +    RUN_TEST(test_t8110_pte_and_ttbr_encoding_matches_dart_c);
 +    RUN_TEST(test_m2_t8112_translation_map_remap_unmap_tlb_and_info);
 +    RUN_TEST(test_cross_l1_warm_reboot_bounds_and_bypass_passthrough);
 +    RUN_TEST(test_t8110_translation_negative_paths);
++    RUN_TEST(test_multibus_ecam_msi_translator);
 +
-+    printf("\nALL %u/%u T8110 DART TEST SUITES %s (%u assertions verified, %u failures)\n",
++    printf("\nALL %u/%u T8110 DART + ECAM MSI TEST SUITES %s (%u assertions verified, %u failures)\n",
 +           g_suites_run - g_suites_failed, g_suites_run, g_suites_failed ? "FAILED" : "PASSED",
 +           g_pass_assertions, g_fail_assertions);
 +    return g_suites_failed ? 1 : 0;

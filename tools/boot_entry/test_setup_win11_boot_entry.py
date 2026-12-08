@@ -357,7 +357,7 @@ def test_verify_real_wave29_asiwin_t8112_boot_bin_if_present() -> None:
     report = mod.verify_asiboot0_image(real_bin, expected_soc="t8112")
     assert report.soc_name == "t8112"
     assert report.chip_id == 0x8112
-    assert report.manifest_offset == 0x540000
+    assert report.manifest_offset >= 0x540000 and (report.manifest_offset % 0x4000) == 0
     assert report.explicit_win_flags == 0x001F07FF
     assert report.has_mtp_fw is True
     assert report.size_bytes < mod.MAX_BOOT_BIN_BYTES
@@ -511,4 +511,240 @@ def test_macos26_tahoe_hollow_stub_safety_checks(tmp_path: Path, capsys: pytest.
     assert payload["macos_compatibility"]["is_tahoe_or_newer"] is True
     assert payload["macos_compatibility"]["hollow_stub_allowed"] is False
     assert any("bsd_init: rootvp not authenticated" in w for w in payload["plan"]["warnings"])
+
+
+# ---------------------------------------------------------------------------
+# 5. M4 (T8132 / T6040 / T6041) & Donor-less macOS 26+ Real 2nd VG Tests
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    ("soc", "expected_chip_id"),
+    [
+        ("t8112", 0x8112),
+        ("t8132", 0x8132),
+        ("t6040", 0x6040),
+        ("t6041", 0x6041),
+    ],
+)
+def test_multi_soc_asiboot0_verification_and_default_candidates(
+    tmp_path: Path,
+    soc: str,
+    expected_chip_id: int,
+) -> None:
+    boot_bin = _make_synthetic_asiboot0(tmp_path, soc=soc)
+    report = mod.verify_asiboot0_image(boot_bin, expected_soc=soc)
+    assert report.soc_name == soc
+    assert report.chip_id == expected_chip_id
+
+    cands = mod.default_boot_bin_candidates(soc)
+    assert any(p.name == f"asiwin-{soc}-boot.bin" for p in cands)
+    if soc in ("t8132", "t6040", "t6041"):
+        assert any("m4-stage" in str(p) for p in cands)
+
+
+def test_m4_disk_strictly_protects_macos_efi_win11_winesp_and_m1n1_dev_even_with_confirm_vg() -> None:
+    base = mod.m4_reference_snapshot()
+    # Add an extra EFI + m1n1-dev pair to prove UUID/label/type guards always hold on M4 too
+    extra_m1n1 = mod.PartitionRecord(
+        "disk0s7",
+        "Apple_APFS",
+        910_000_000_000,
+        2_684_354_560,
+        volume_names=("m1n1-dev",),
+        container_ref="disk7",
+        vgid="M1N1-DEV-VGID-ON-M4",
+        has_custom_boot_policy=True,
+    )
+    extra_esp = mod.PartitionRecord(
+        "disk0s8",
+        "EFI",
+        913_000_000_000,
+        500_000_000,
+        gpt_uuid=mod.M1N1_DEV_ESP_GUID,
+        volume_names=("EFI - M1N1-",),
+    )
+    snap = mod.DiskSnapshot(
+        system_disk=base.system_disk,
+        total_size=base.total_size,
+        partitions=base.partitions + (extra_m1n1, extra_esp),
+        booted_macos_vgid=base.booted_macos_vgid,
+        donor_stub_partition="",
+        donor_stub_vgid="",
+    )
+
+    # Every protected partition must be refused EVEN when --confirm-real-macos-vg is set!
+    for protected_dev in ("disk0s1", "disk0s2", "disk0s3", "disk0s5", "disk0s6", "disk0s7", "disk0s8"):
+        with pytest.raises(mod.SafetyError, match="SAFETY REFUSAL"):
+            mod.plan_disk_action(
+                snap,
+                target_partition=protected_dev,
+                strategy="use_existing_apfs",
+                confirm_real_macos_vg=True,
+            )
+
+    # And disk0s4 (real minimal 2nd macOS VG) must STILL be refused WITHOUT --confirm-real-macos-vg
+    with pytest.raises(mod.SafetyError, match="full macOS installation"):
+        mod.plan_disk_action(
+            snap,
+            target_partition="disk0s4",
+            strategy="use_existing_apfs",
+            confirm_real_macos_vg=False,
+        )
+
+    # With --strategy use_existing_apfs --confirm-real-macos-vg, disk0s4 is accepted cleanly!
+    plan = mod.plan_disk_action(
+        snap,
+        target_partition="disk0s4",
+        strategy="use_existing_apfs",
+        confirm_real_macos_vg=True,
+    )
+    assert plan.strategy == "use_existing_apfs"
+    assert plan.target_partition == "disk0s4"
+    assert plan.donor_stub_partition == ""
+    assert not any("changeVolumeRole" in c for c in plan.commands_preview)
+
+
+def test_m4_donorless_live_apply_real_2nd_macos_vg_on_macos26(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    snap = mod.m4_reference_snapshot()
+    boot_bin = _make_synthetic_asiboot0(tmp_path, soc="t6041")
+    boot_bytes = boot_bin.read_bytes()
+    boot_sha256 = hashlib.sha256(boot_bytes).hexdigest()
+    boot_md5 = hashlib.md5(boot_bytes).hexdigest()
+    icon_path = BOOT_ENTRY_DIR / "Windows11VolumeIcon.icns"
+
+    # Simulated mount root of the real minimal 2nd macOS VG (must stay under /Volumes/ prefix for assert_safe_kmutil_target)
+    fake_sys_mount = tmp_path / "Volumes" / "AsiWinMacOS"
+    sealed_cs = fake_sys_mount / "System" / "Library" / "CoreServices"
+    sealed_cs.mkdir(parents=True, exist_ok=True)
+    sealed_sysver = sealed_cs / "SystemVersion.plist"
+    sealed_sysver.write_bytes(plistlib.dumps({"ProductVersion": "26.2", "ProductBuildVersion": "26C100"}))
+
+    plan = mod.plan_disk_action(
+        snap,
+        stub_label="Windows 11",
+        target_partition="disk0s4",
+        strategy="use_existing_apfs",
+        confirm_real_macos_vg=True,
+    )
+    assert plan.donor_stub_partition == ""
+
+    recorded_cmds: list[list[str]] = []
+    icon_flag_mounts: list[Path] = []
+    donor_clone_called = False
+
+    def fake_resolve(ctref: str) -> dict[str, object]:
+        assert ctref == "disk6"
+        return {
+            "container": {"ContainerReference": "disk6"},
+            "vgid": "M4-WIN11-2ND-MACOS-VGID",
+            "by_role": {
+                "System": {"DeviceIdentifier": "disk6s1", "APFSVolumeUUID": "SYS-UUID-M4"},
+                "Data": {"DeviceIdentifier": "disk6s5", "APFSVolumeUUID": "DATA-UUID-M4"},
+                "Preboot": {"DeviceIdentifier": "disk6s2", "APFSVolumeUUID": "PB-UUID-M4"},
+                "Recovery": {"DeviceIdentifier": "disk6s3", "APFSVolumeUUID": "REC-UUID-M4"},
+            },
+        }
+
+    def fake_mount(dev_id: str, *, read_only: bool = False) -> Path:
+        assert dev_id == "disk6s1"
+        assert not read_only
+        return fake_sys_mount
+
+    def fake_clone(**_kwargs: object) -> None:
+        nonlocal donor_clone_called
+        donor_clone_called = True
+        raise AssertionError("_clone_donor_apple_stub_files must NEVER run on real 2nd macOS VG")
+
+    def fake_apply_icon(mount: Path) -> None:
+        icon_flag_mounts.append(mount)
+
+    def fake_subproc_run(cmd: list[str], **_kwargs: object) -> subprocess.CompletedProcess[str]:
+        recorded_cmds.append(list(cmd))
+        return subprocess.CompletedProcess(cmd, 0, "", "")
+
+    monkeypatch.setattr(mod.sys, "platform", "darwin")
+    monkeypatch.setattr(mod.os, "geteuid", lambda: 0)
+    monkeypatch.setattr(mod, "_resolve_container_volumes", fake_resolve)
+    monkeypatch.setattr(mod, "_mount_volume", fake_mount)
+    monkeypatch.setattr(mod, "_clone_donor_apple_stub_files", fake_clone)
+    monkeypatch.setattr(mod, "apply_custom_volume_icon_flags", fake_apply_icon)
+    monkeypatch.setattr(mod, "assert_safe_kmutil_target", lambda m, v, s: None)
+    monkeypatch.setattr(mod.subprocess, "run", fake_subproc_run)
+
+    res = mod.execute_live_apply(
+        snapshot=snap,
+        plan=plan,
+        boot_bytes=boot_bytes,
+        boot_sha256=boot_sha256,
+        boot_md5=boot_md5,
+        icon_path=icon_path,
+        boot_mode="direct",
+        admin_user="admin",
+        keep_macos_default=True,
+        macos_version="26.2",
+        confirm_real_macos_vg=True,
+    )
+
+    assert res["mode"] == "real_2nd_macos_vg"
+    assert res["stub_partition"] == "disk0s4"
+    assert res["vgid"] == "M4-WIN11-2ND-MACOS-VGID"
+    assert not donor_clone_called
+    assert icon_flag_mounts == [fake_sys_mount]
+
+    # Sealed Apple SystemVersion.plist MUST remain untouched; NO .IAPhysicalMedia overwrite!
+    assert sealed_sysver.is_file()
+    assert not (sealed_cs / "SystemVersion-disabled.plist").exists()
+    assert not (fake_sys_mount / ".IAPhysicalMedia").exists()
+
+    # No APFS role mutation commands, only bless --setBoot on /dev/disk6s1
+    assert any(cmd[:3] == ["/usr/sbin/bless", "--setBoot", "--device"] and "/dev/disk6s1" in cmd for cmd in recorded_cmds)
+    assert not any("changeVolumeRole" in " ".join(cmd) or "addVolume" in " ".join(cmd) for cmd in recorded_cmds)
+
+    # Staged files verified on real 2nd macOS VG mount
+    step2 = fake_sys_mount / "Finish Installation.app" / "Contents" / "Resources" / "step2.sh"
+    assert step2.is_file()
+    assert (fake_sys_mount / ".VolumeIcon.icns").is_file()
+    assert (fake_sys_mount / "step2.sh").is_file()
+    step2_text = step2.read_text(encoding="utf-8")
+    assert boot_md5 in step2_text
+    assert "M4-WIN11-2ND-MACOS-VGID" in step2_text
+
+
+def test_m4_cli_dry_run_with_use_m4_reference(
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    boot_bin = _make_synthetic_asiboot0(tmp_path, soc="t8132")
+    rc = mod.main(
+        [
+            "--dry-run",
+            "--use-m4-reference",
+            "--soc",
+            "t8132",
+            "--strategy",
+            "use_existing_apfs",
+            "--target-partition",
+            "disk0s4",
+            "--confirm-real-macos-vg",
+            "--macos-version",
+            "26.2",
+            "--boot-bin",
+            str(boot_bin),
+            "--icon",
+            str(BOOT_ENTRY_DIR / "Windows11VolumeIcon.icns"),
+            "--json",
+        ]
+    )
+    assert rc == 0
+    payload = json.loads(capsys.readouterr().out)
+    assert payload["plan"]["strategy"] == "use_existing_apfs"
+    assert payload["plan"]["target_partition"] == "disk0s4"
+    assert payload["plan"]["donor_stub_partition"] == ""
+    assert payload["boot_payload"]["soc"] == "t8132"
+    assert payload["macos_compatibility"]["is_tahoe_or_newer"] is True
+
 

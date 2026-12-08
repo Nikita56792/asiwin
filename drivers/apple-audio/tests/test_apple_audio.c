@@ -3884,35 +3884,29 @@ static void test_m4_iop_audio_controller_and_soc_profiles(void) {
     TEST_ASSERT(apple_cs42l84_i2c_bus_for_soc(APPLE_SOC_T8132) == CS42L84_I2C_BUS_T6041);
     TEST_ASSERT(apple_cs42l84_i2c_bus_for_soc(APPLE_SOC_T6040) == CS42L84_I2C_BUS_T6041);
 
-    /* 4. Virtual/iop-audio MCA init & full lifecycle with ZERO MCA MMIO touches */
+    /* 4. Virtual/iop-audio MCA init: fail-closed when unbound/uninitialized, then IPC lifecycle */
     apple_mca_t mca_iop;
     TEST_ASSERT(apple_mca_init_iop_audio(&mca_iop, APPLE_SOC_T8112_J413) == APPLE_AUD_ERR_UNSUPPORTED);
-    const apple_audio_soc_t m4_socs[3] = {
-        APPLE_SOC_T8132, APPLE_SOC_T6040, APPLE_SOC_T6041_MAC16_5
+    const apple_audio_soc_t m4_socs[4] = {
+        APPLE_SOC_T8132, APPLE_SOC_T6040, APPLE_SOC_T6041_MAC16_5, APPLE_SOC_T8132_J715
     };
-    const uint32_t expected_spk[3] = { 4U, 6U, 6U };
-    for (int idx = 0; idx < 3; ++idx) {
+    const uint32_t expected_spk[4] = { 4U, 6U, 6U, 6U };
+    for (int idx = 0; idx < 4; ++idx) {
         TEST_ASSERT(apple_mca_init_iop_audio(&mca_iop, m4_socs[idx]) == APPLE_AUD_OK);
         TEST_ASSERT(mca_iop.iop_audio_mode == true);
         TEST_ASSERT(mca_iop.speaker_channels == expected_spk[idx]);
         /* Poison mmio callbacks to prove zero MMIO touches ever occur in iop_audio_mode */
         mca_iop.mmio.read32  = m4_forbidden_mca_read32;
         mca_iop.mmio.write32 = m4_forbidden_mca_write32;
-        TEST_ASSERT(apple_mca_configure_speakers(&mca_iop, MCA_RATE_48000, MCA_FMT_S32_LE) == APPLE_AUD_OK);
-        TEST_ASSERT(apple_mca_configure_headphone(&mca_iop, MCA_RATE_48000, MCA_FMT_S32_LE, true) == APPLE_AUD_OK);
-        TEST_ASSERT(mca_iop.clusters[MCA_CLUSTER_HEADPHONE].bclk_hz == 3072000U);
-        TEST_ASSERT(apple_mca_prepare_tx(&mca_iop, MCA_CLUSTER_SPEAKER) == APPLE_AUD_OK);
-        TEST_ASSERT(apple_mca_enable_tx_serdes(&mca_iop, MCA_CLUSTER_SPEAKER) == APPLE_AUD_OK);
-        TEST_ASSERT(mca_iop.clusters[MCA_CLUSTER_SPEAKER].tx_running);
-        TEST_ASSERT(apple_mca_stop_tx(&mca_iop, MCA_CLUSTER_SPEAKER) == APPLE_AUD_OK);
+        /* Without bound/initialized IOP, configure/start MUST fail closed */
+        TEST_ASSERT(apple_mca_configure_speakers(&mca_iop, MCA_RATE_48000, MCA_FMT_S32_LE) == APPLE_AUD_ERR_NOT_READY);
+        TEST_ASSERT(apple_mca_prepare_tx(&mca_iop, MCA_CLUSTER_SPEAKER) == APPLE_AUD_ERR_NOT_READY);
         TEST_ASSERT(!mca_iop.clusters[MCA_CLUSTER_SPEAKER].tx_running);
-        TEST_ASSERT(apple_mca_start_rx(&mca_iop, MCA_CLUSTER_HEADPHONE) == APPLE_AUD_OK);
-        TEST_ASSERT(apple_mca_stop_rx(&mca_iop, MCA_CLUSTER_HEADPHONE) == APPLE_AUD_OK);
         TEST_ASSERT(apple_mca_shutdown(&mca_iop) == APPLE_AUD_OK);
     }
 
     printf("[PASS] test_m4_iop_audio_controller_and_soc_profiles "
-           "(T8132 4ch, T6040 6ch, T6041 6ch, iop-audio null McaBar, parameterized AOP)\n");
+           "(T8132 4ch/J715 6ch, T6040 6ch, T6041 6ch, iop-audio fail-closed, parameterized AOP)\n");
 }
 
 /* ==========================================================================
@@ -4021,6 +4015,460 @@ static void test_tas5770l_codec_and_q31_speaker_protection(void) {
            "(T6040 6ch & T8132 4ch TAS5770L, gain cap, fault poll, Q31 limiter + DC emergency mute)\n");
 }
 
+/* ==========================================================================
+ * Test 32: M4 iop-audio-controller RTKit/IPC Lifecycle, ASC MMIO & J715 Topology
+ * ========================================================================== */
+typedef struct {
+    uint8_t  ep;
+    uint64_t msg;
+} mock_iop_mbox_pkt_t;
+
+typedef struct {
+    apple_iop_ipc_ring_t *ring;
+    mock_iop_mbox_pkt_t   rx_q[32];
+    uint32_t              rx_head;
+    uint32_t              rx_tail;
+    uint32_t              cmds_seen[256];
+    uint64_t              sim_frames;
+    bool                  inject_crashlog;
+    /* ASC MMIO simulation registers */
+    uint32_t              a2i_ctrl;
+    uint32_t              i2a_ctrl;
+    uint32_t              a2i_send0;
+    uint32_t              a2i_send1;
+    uint32_t              i2a_recv0;
+    uint32_t              i2a_recv1;
+    uint32_t              asc_writes;
+} mock_iop_hw_t;
+
+static void mock_iop_push_rx(mock_iop_hw_t *hw, uint8_t ep, uint64_t msg) {
+    uint32_t idx = hw->rx_tail % 32U;
+    hw->rx_q[idx].ep  = ep;
+    hw->rx_q[idx].msg = msg;
+    hw->rx_tail++;
+}
+
+static int mock_iop_send(void *ctx, uint8_t ep, uint64_t msg) {
+    mock_iop_hw_t *hw = (mock_iop_hw_t *)ctx;
+    if (ep == APPLE_IOP_RTKIT_EP_MGMT) {
+        uint32_t t = (uint32_t)((msg >> APPLE_IOP_MGMT_TYPE_SHIFT) & APPLE_IOP_MGMT_TYPE_MASK);
+        if (t == APPLE_IOP_MGMT_HELLO) {
+            if (hw->inject_crashlog) {
+                mock_iop_push_rx(hw, APPLE_IOP_RTKIT_EP_CRASHLOG,
+                                 ((uint64_t)APPLE_IOP_SYS_BUF_REQ << APPLE_IOP_MGMT_TYPE_SHIFT));
+                return 0;
+            }
+            /* Emit OSLOG init + SYSLOG + HELLO_ACK(v12) */
+            mock_iop_push_rx(hw, APPLE_IOP_RTKIT_EP_OSLOG,
+                             ((uint64_t)APPLE_IOP_OSLOG_INIT_V12 << APPLE_IOP_OSLOG_TYPE_SHIFT));
+            mock_iop_push_rx(hw, APPLE_IOP_RTKIT_EP_SYSLOG,
+                             ((uint64_t)APPLE_IOP_SYS_SYSLOG_LOG << APPLE_IOP_MGMT_TYPE_SHIFT));
+            mock_iop_push_rx(hw, APPLE_IOP_RTKIT_EP_MGMT,
+                             ((uint64_t)APPLE_IOP_MGMT_HELLO_ACK << APPLE_IOP_MGMT_TYPE_SHIFT) | 12ULL);
+        } else if (t == APPLE_IOP_MGMT_SET_IOP_PWR) {
+            mock_iop_push_rx(hw, APPLE_IOP_RTKIT_EP_MGMT,
+                             ((uint64_t)APPLE_IOP_MGMT_IOP_PWR_ACK << APPLE_IOP_MGMT_TYPE_SHIFT) |
+                             (msg & 0xFFFULL));
+        } else if (t == APPLE_IOP_MGMT_EPMAP) {
+            mock_iop_push_rx(hw, APPLE_IOP_RTKIT_EP_MGMT,
+                             ((uint64_t)APPLE_IOP_MGMT_EPMAP_ACK << APPLE_IOP_MGMT_TYPE_SHIFT) |
+                             (1ULL << APPLE_IOP_RTKIT_EP_AUDIO));
+        }
+        return 0;
+    }
+    if (ep == APPLE_IOP_RTKIT_EP_AUDIO) {
+        uint32_t op  = (uint32_t)(msg & APPLE_IOP_AUD_OP_MASK);
+        uint32_t seq = (uint32_t)((msg >> APPLE_IOP_AUD_SEQ_SHIFT) & APPLE_IOP_AUD_SEQ_MASK);
+        uint32_t sid = (uint32_t)((msg >> APPLE_IOP_AUD_STREAM_SHIFT) & APPLE_IOP_AUD_STREAM_MASK);
+        if (op < 256U) {
+            hw->cmds_seen[op]++;
+        }
+        if (hw->ring && hw->ring->tx_cons != hw->ring->tx_prod) {
+            uint32_t cidx = hw->ring->tx_cons % APPLE_IOP_IPC_RING_DEPTH;
+            apple_iop_ipc_desc_t cdesc = hw->ring->cmd[cidx];
+            hw->ring->tx_cons++;
+
+            uint32_t ridx = hw->ring->rx_prod % APPLE_IOP_IPC_RING_DEPTH;
+            apple_iop_ipc_desc_t rdesc = cdesc;
+            rdesc.status = APPLE_AUD_OK;
+            if (op == APPLE_IOP_CMD_GET_POS) {
+                hw->sim_frames += 480ULL;
+                rdesc.hw_frames = hw->sim_frames;
+                rdesc.hw_ring_off = (uint32_t)((hw->sim_frames * 24ULL) % (4U * APPLE_AUDIO_PAGE_SIZE));
+            }
+            hw->ring->rsp[ridx] = rdesc;
+            hw->ring->rx_prod++;
+        }
+        uint64_t ack = ((uint64_t)op) |
+                       (((uint64_t)seq & 0xFFULL) << APPLE_IOP_AUD_SEQ_SHIFT) |
+                       (((uint64_t)sid & 0x0FULL) << APPLE_IOP_AUD_STREAM_SHIFT);
+        mock_iop_push_rx(hw, APPLE_IOP_RTKIT_EP_AUDIO, ack);
+    }
+    return 0;
+}
+
+static int mock_iop_recv(void *ctx, uint8_t *ep_out, uint64_t *msg_out) {
+    mock_iop_hw_t *hw = (mock_iop_hw_t *)ctx;
+    if (hw->rx_head == hw->rx_tail) {
+        return 0;
+    }
+    uint32_t idx = hw->rx_head % 32U;
+    *ep_out  = hw->rx_q[idx].ep;
+    *msg_out = hw->rx_q[idx].msg;
+    hw->rx_head++;
+    return 1;
+}
+
+static uint32_t mock_asc_read32(void *ctx, uint32_t off) {
+    mock_iop_hw_t *hw = (mock_iop_hw_t *)ctx;
+    if (off == APPLE_AUDIO_ASC_A2I_CTRL) return hw->a2i_ctrl;
+    if (off == APPLE_AUDIO_ASC_I2A_CTRL) return hw->i2a_ctrl;
+    if (off == APPLE_AUDIO_ASC_I2A_RECV0) return hw->i2a_recv0;
+    if (off == APPLE_AUDIO_ASC_I2A_RECV1) return hw->i2a_recv1;
+    return 0U;
+}
+
+static void mock_asc_write32(void *ctx, uint32_t off, uint32_t val) {
+    mock_iop_hw_t *hw = (mock_iop_hw_t *)ctx;
+    hw->asc_writes++;
+    if (off == APPLE_AUDIO_ASC_A2I_SEND0) hw->a2i_send0 = val;
+    if (off == APPLE_AUDIO_ASC_A2I_SEND1) hw->a2i_send1 = val;
+}
+
+static void test_m4_iop_rtkit_ipc_lifecycle_and_fail_closed(void) {
+    /* 1. ASC MMIO mailbox bind + send/recv */
+    mock_iop_hw_t asc_hw;
+    memset(&asc_hw, 0, sizeof(asc_hw));
+    asc_hw.i2a_ctrl  = 0U; /* not empty */
+    asc_hw.i2a_recv0 = 0xCAFEBABEU;
+    asc_hw.i2a_recv1 = ((uint32_t)APPLE_IOP_RTKIT_EP_AUDIO << 24) | 0x00123456U;
+    apple_mmio_ops_t asc_mmio = { &asc_hw, mock_asc_read32, mock_asc_write32 };
+    apple_iop_asc_mmio_ctx_t asc_ctx;
+    apple_iop_mbox_ops_t asc_ops;
+    TEST_ASSERT(apple_audio_iop_bind_asc_mmio(&asc_ctx, &asc_mmio, mock_i2c_delay, NULL, &asc_ops) == APPLE_AUD_OK);
+    TEST_ASSERT(asc_ops.send_msg(asc_ops.ctx, APPLE_IOP_RTKIT_EP_MGMT, 0x0011223344556677ULL) == 0);
+    TEST_ASSERT(asc_hw.asc_writes == 2U && asc_hw.a2i_send0 == 0x44556677U);
+    TEST_ASSERT((asc_hw.a2i_send1 >> 24) == APPLE_IOP_RTKIT_EP_MGMT);
+    uint8_t rx_ep = 0U;
+    uint64_t rx_msg = 0ULL;
+    TEST_ASSERT(asc_ops.recv_msg(asc_ops.ctx, &rx_ep, &rx_msg) == 1);
+    TEST_ASSERT(rx_ep == APPLE_IOP_RTKIT_EP_AUDIO && rx_msg == 0x00123456CAFEBABEULL);
+
+    /* 2. CRASHLOG fail-closed */
+    apple_iop_ipc_ring_t ring;
+    mock_iop_hw_t hw;
+    memset(&hw, 0, sizeof(hw));
+    hw.ring = &ring;
+    hw.inject_crashlog = true;
+    apple_iop_mbox_ops_t mbox = { &hw, mock_iop_send, mock_iop_recv, mock_i2c_delay };
+    apple_audio_iop_t iop;
+    TEST_ASSERT(apple_audio_iop_init(&iop, APPLE_SOC_T6041_MAC16_5, &mbox, &ring, 0x900000000ULL) == APPLE_AUD_ERR_IO);
+    TEST_ASSERT(iop.rtkit_crashed && !iop.initialized);
+
+    /* 3. Full RTKit v12 handshake + apple_mca IPC wiring (48 kHz, 16 KiB DMA, pos readback) */
+    memset(&hw, 0, sizeof(hw));
+    hw.ring = &ring;
+    TEST_ASSERT(apple_audio_iop_init(&iop, APPLE_SOC_T8132_J715, &mbox, &ring, 0x900040000ULL) == APPLE_AUD_OK);
+    TEST_ASSERT(iop.initialized && iop.rtkit_booted && iop.audio_ep_ready);
+    TEST_ASSERT(iop.rtkit_version == 12U && iop.rtkit_sys_acks >= 2U);
+    TEST_ASSERT(hw.cmds_seen[APPLE_IOP_CMD_RING_INIT] == 1U);
+
+    apple_mca_t mca;
+    TEST_ASSERT(apple_mca_init_iop_audio(&mca, APPLE_SOC_T8132_J715) == APPLE_AUD_OK);
+    mca.mmio.read32  = m4_forbidden_mca_read32;
+    mca.mmio.write32 = m4_forbidden_mca_write32;
+    TEST_ASSERT(apple_mca_bind_iop(&mca, &iop) == APPLE_AUD_OK);
+    TEST_ASSERT(apple_mca_configure_speakers(&mca, MCA_RATE_48000, MCA_FMT_S32_LE) == APPLE_AUD_OK);
+    TEST_ASSERT(apple_mca_configure_headphone(&mca, MCA_RATE_48000, MCA_FMT_S32_LE, true) == APPLE_AUD_OK);
+    TEST_ASSERT(hw.cmds_seen[APPLE_IOP_CMD_OPEN_STREAM] == 3U); /* SPK_TX, HP_TX, HS_RX */
+    TEST_ASSERT(hw.cmds_seen[APPLE_IOP_CMD_SET_FORMAT] == 3U);
+
+    TEST_ASSERT(apple_audio_iop_register_dma(&iop, APPLE_IOP_STREAM_SPK_TX,
+                                             0x910000000ULL, 4U * APPLE_AUDIO_PAGE_SIZE, APPLE_AUDIO_PAGE_SIZE) == APPLE_AUD_OK);
+    TEST_ASSERT(apple_mca_prepare_tx(&mca, MCA_CLUSTER_SPEAKER) == APPLE_AUD_OK);
+    TEST_ASSERT(apple_mca_enable_tx_serdes(&mca, MCA_CLUSTER_SPEAKER) == APPLE_AUD_OK);
+    TEST_ASSERT(mca.clusters[MCA_CLUSTER_SPEAKER].tx_running);
+    TEST_ASSERT(hw.cmds_seen[APPLE_IOP_CMD_START_STREAM] == 1U);
+
+    uint64_t frames = 0ULL, bytes = 0ULL;
+    uint32_t ring_off = 0U;
+    TEST_ASSERT(apple_audio_iop_get_position(&iop, APPLE_IOP_STREAM_SPK_TX, true, &frames, &bytes, &ring_off) == APPLE_AUD_OK);
+    TEST_ASSERT(frames == 480ULL && bytes == 480ULL * 24ULL);
+
+    /* Async mailbox POS_UPDATE + XRUN */
+    mock_iop_push_rx(&hw, APPLE_IOP_RTKIT_EP_AUDIO,
+                     (uint64_t)APPLE_IOP_EVT_POS_UPDATE |
+                     ((uint64_t)APPLE_IOP_STREAM_SPK_TX << APPLE_IOP_AUD_STREAM_SHIFT) |
+                     (240ULL << APPLE_IOP_AUD_ARG_SHIFT));
+    mock_iop_push_rx(&hw, APPLE_IOP_RTKIT_EP_AUDIO,
+                     (uint64_t)APPLE_IOP_EVT_XRUN |
+                     ((uint64_t)APPLE_IOP_STREAM_SPK_TX << APPLE_IOP_AUD_STREAM_SHIFT));
+    TEST_ASSERT(apple_audio_iop_get_position(&iop, APPLE_IOP_STREAM_SPK_TX, false, &frames, &bytes, &ring_off) == APPLE_AUD_OK);
+    TEST_ASSERT(frames == 720ULL && iop.streams[APPLE_IOP_STREAM_SPK_TX].xrun_count == 1U);
+
+    TEST_ASSERT(apple_mca_stop_tx(&mca, MCA_CLUSTER_SPEAKER) == APPLE_AUD_OK);
+    TEST_ASSERT(!mca.clusters[MCA_CLUSTER_SPEAKER].tx_running);
+    TEST_ASSERT(apple_mca_start_rx(&mca, MCA_CLUSTER_HEADPHONE) == APPLE_AUD_OK);
+    TEST_ASSERT(mca.clusters[MCA_CLUSTER_HEADPHONE].rx_running);
+    TEST_ASSERT(apple_mca_stop_rx(&mca, MCA_CLUSTER_HEADPHONE) == APPLE_AUD_OK);
+    TEST_ASSERT(apple_mca_shutdown(&mca) == APPLE_AUD_OK);
+    TEST_ASSERT(!iop.initialized && iop.iop_power_state == APPLE_IOP_PWR_STATE_OFF);
+
+    /* 4. Live Mac16,13 (J715 T8132) topology: 6x SN012776 on i2c3 + CS42L84 on i2c1 */
+    TEST_ASSERT(apple_mca_select_t8132_board(6U) == APPLE_SOC_T8132_J715);
+    TEST_ASSERT(apple_cs42l84_i2c_bus_for_soc(APPLE_SOC_T8132_J715) == 1U);
+    uint32_t slot = 99U;
+    TEST_ASSERT(apple_audio_spb_resolve_slot(APPLE_SOC_T8132_J715, 1U, 0x4BU, &slot) && slot == 0U);
+    TEST_ASSERT(apple_audio_spb_resolve_slot(APPLE_SOC_T8132_J715, 3U, 0x3DU, &slot) && slot == 5U);
+    TEST_ASSERT(apple_audio_spb_expected_target_count(APPLE_SOC_T8132_J715) == 7U);
+
+    printf("[PASS] test_m4_iop_rtkit_ipc_lifecycle_and_fail_closed "
+           "(ASC MMIO, RTKit v12, MCA IPC lifecycle, 48kHz/DMA/pos, Mac16,13 J715 6spk)\n");
+}
+
+/* ==========================================================================
+ * Test 33: TAS5770L ACX Wiring Helpers, Read Pwr, Soft Mute & Q31 Excursion/Thermal Trip
+ * ========================================================================== */
+static void test_tas5770l_acx_wiring_and_q31_trip(void) {
+    mock_i2c_bus_t *bus = (mock_i2c_bus_t *)calloc(1U, sizeof(mock_i2c_bus_t));
+    TEST_ASSERT(bus != NULL);
+    const uint8_t buses[4] = { 1, 1, 3, 3 };
+    const uint8_t addrs[4] = { 0x38, 0x39, 0x3B, 0x3C };
+    for (int i = 0; i < 4; ++i) {
+        bus->present[buses[i]][addrs[i]] = true;
+        bus->regs[buses[i]][addrs[i]][TAS5770L_REG_REV_ID]   = 0x20U;
+        bus->regs[buses[i]][addrs[i]][TAS5770L_REG_TEMP_MSB] = 123U;
+        bus->regs[buses[i]][addrs[i]][TAS5770L_REG_VBAT_MSB] = 96U;
+    }
+    apple_i2c_ops_t i2c = { bus, mock_tas5770l_read, mock_tas5770l_write, mock_i2c_delay, NULL, NULL };
+
+    apple_tas5770l_array_t arr;
+    TEST_ASSERT(apple_tas5770l_lock_unready_array(&arr, APPLE_SOC_T8132, &i2c) == APPLE_AUD_OK);
+    TEST_ASSERT(arr.emergency_muted && arr.amps[0].pwr_ctrl == TAS5770L_PWR_MODE_MUTE);
+
+    TEST_ASSERT(apple_tas5770l_init_array(&arr, APPLE_SOC_T8132, &i2c, 48000U) == APPLE_AUD_OK);
+    uint8_t pwr = 0xFFU;
+    TEST_ASSERT(apple_tas5770l_read_pwr_ctrl(&arr, 0U, &pwr) == APPLE_AUD_OK && pwr == TAS5770L_PWR_MODE_MUTE);
+    TEST_ASSERT(apple_tas5770l_soft_start(&arr, TAS5770L_DVC_DEFAULT_SAFE) == APPLE_AUD_OK);
+    TEST_ASSERT(apple_tas5770l_read_pwr_ctrl(&arr, 0U, &pwr) == APPLE_AUD_OK && pwr == TAS5770L_PWR_MODE_ACTIVE);
+
+    apple_speaker_dsp_t dsp;
+    TEST_ASSERT(apple_speaker_dsp_init(&dsp, APPLE_SOC_T8132, 48000U,
+                                       apple_tas5770l_dsp_emergency_mute_cb, &arr) == APPLE_AUD_OK);
+    /* Fault poll -> report_amp_status -> invokes apple_tas5770l_dsp_emergency_mute_cb -> HW mute */
+    bus->regs[3][0x3CU][TAS5770L_REG_TEMP_MSB] = 200U; /* 107 deg C over-temp! */
+    uint32_t fmask = 0U;
+    uint8_t fflags = 0U;
+    TEST_ASSERT(apple_tas5770l_poll_all_faults(&arr, &fmask, &fflags) == APPLE_AUD_OK);
+    TEST_ASSERT((fmask & (1U << 3)) != 0U && (fflags & TAS5770L_FAULT_OVER_TEMP) != 0U);
+    TEST_ASSERT(apple_speaker_dsp_report_amp_status(&dsp, 3U, 107000, fflags) == APPLE_AUD_ERR_SAFETY_TRIP);
+    TEST_ASSERT(arr.emergency_muted);
+    TEST_ASSERT(bus->regs[1][0x38U][TAS5770L_REG_PWR_CTRL] == TAS5770L_PWR_MODE_MUTE);
+    TEST_ASSERT(bus->regs[3][0x3CU][TAS5770L_REG_DVC] == TAS5770L_DVC_MUTE);
+
+    free(bus);
+    printf("[PASS] test_tas5770l_acx_wiring_and_q31_trip "
+           "(lock_unready, read_pwr_ctrl, over-temp poll -> Q31 cb emergency mute)\n");
+}
+
+/* ==========================================================================
+ * Test 34: CS42L84 16-bit BE Capture PGA/Bias/Mux + Impedance Sense + OMTP Fallback
+ * ========================================================================== */
+static apple_aud_status_t mock_cs16_omtp_read16(void *ctx, uint8_t bus, uint8_t addr,
+                                                 uint16_t reg16, uint8_t *out) {
+    mock_cs42l84_16bit_t *m = (mock_cs42l84_16bit_t *)ctx;
+    apple_aud_status_t st = mock_cs16_read16(ctx, bus, addr, reg16, out);
+    if (st == APPLE_AUD_OK && reg16 == CS42L84_REG16_HS_DET_STATUS2) {
+        /* Simulate OMTP headset: returns 0x02 ONLY when HS_SWITCH_CTL == OMTP (0x59) */
+        *out = (m->regs16[CS42L84_REG16_HS_SWITCH_CTL] == CS42L84_HS_SWITCH_OMTP) ? 0x02U : 0x03U;
+    }
+    return st;
+}
+
+static void test_cs42l84_16bit_capture_impedance_and_omtp(void) {
+    mock_cs42l84_16bit_t *m = (mock_cs42l84_16bit_t *)calloc(1, sizeof(*m));
+    TEST_ASSERT(m != NULL);
+    m->present = true;
+    m->expected_bus = CS42L84_I2C_BUS_T6041;
+    m->expected_addr = CS42L84_I2C_ADDR;
+    m->regs16[CS42L84_REG16_DEVID_AB] = 0x42U;
+    m->regs16[CS42L84_REG16_DEVID_CD] = 0xA8U;
+    m->regs16[CS42L84_REG16_DEVID_E]  = 0x4AU;
+    m->regs16[CS42L84_REG16_DEVID_4]  = 0xB0U;
+    m->regs16[CS42L84_REG16_REVID]    = 0xB0U;
+    m->auto_lock_pll = true;
+
+    apple_i2c_ops_t i2c_omtp = {
+        m, mock_cs16_read8_unused, mock_cs16_write8_unused, mock_i2c_delay,
+        mock_cs16_omtp_read16, mock_cs16_write16
+    };
+
+    apple_cs42l84_t cs;
+    TEST_ASSERT(apple_cs42l84_init(&cs, APPLE_SOC_T6041_MAC16_5, &i2c_omtp, 48000U) == APPLE_AUD_OK);
+    TEST_ASSERT((m->regs16[CS42L84_REG16_ADC_CTL1] & CS42L84_ADC_CTL1_UNMUTE) == 0U);
+
+    /* Plug OMTP headset with 600 Ohm impedance (150 * 4 Ohm = 600 Ohm -> IMP_HIGH, 3 Vrms) */
+    m->regs16[CS42L84_REG16_TSRS_PLUG_STATUS] = 0x0FU;
+    m->regs16[CS42L84_REG16_IMP_SENSE_VAL]    = 150U;
+    bool changed = false;
+    TEST_ASSERT(apple_cs42l84_poll_jack(&cs, &changed) == APPLE_AUD_OK);
+    TEST_ASSERT(changed && cs.jack_state == CS42L84_JACK_HEADSET);
+    TEST_ASSERT(cs.omtp_pinout && cs.mic_bias_active);
+    TEST_ASSERT(m->regs16[CS42L84_REG16_HS_SWITCH_CTL] == CS42L84_HS_SWITCH_OMTP);
+    TEST_ASSERT(cs.measured_ohms == 600U && cs.imp_class == CS42L84_IMP_HIGH);
+    TEST_ASSERT(m->regs16[CS42L84_REG16_HP_GAIN_CTL] == 0x02U);
+
+    /* Start capture -> configures 2.7V mic-bias, HS3 input mux, PGA gain, ADC vol & unmute */
+    TEST_ASSERT(apple_cs42l84_start_capture(&cs, 48000U, 3072000U) == APPLE_AUD_OK);
+    TEST_ASSERT(m->regs16[CS42L84_REG16_ADC_MUX_CTL] == CS42L84_ADC_MUX_HS3);
+    TEST_ASSERT(m->regs16[CS42L84_REG16_ADC_PGA_CTL] == CS42L84_ADC_PGA_DEFAULT_DB);
+    TEST_ASSERT(m->regs16[CS42L84_REG16_ADC_VOL] == CS42L84_ADC_VOL_0DB);
+    TEST_ASSERT((m->regs16[CS42L84_REG16_ADC_CTL1] & CS42L84_ADC_CTL1_UNMUTE) != 0U);
+    TEST_ASSERT((m->regs16[CS42L84_REG16_MISC_DET_CTL] & CS42L84_MISC_DET_CTL_HSBIAS_MASK) ==
+                (3U << CS42L84_MISC_DET_CTL_HSBIAS_SHIFT));
+
+    TEST_ASSERT(apple_cs42l84_stop_capture(&cs) == APPLE_AUD_OK);
+    TEST_ASSERT((m->regs16[CS42L84_REG16_ADC_CTL1] & CS42L84_ADC_CTL1_UNMUTE) == 0U);
+
+    /* Unplug resets OMTP + impedance */
+    m->regs16[CS42L84_REG16_TSRS_PLUG_STATUS] = 0x00U;
+    TEST_ASSERT(apple_cs42l84_poll_jack(&cs, &changed) == APPLE_AUD_OK);
+    TEST_ASSERT(changed && cs.jack_state == CS42L84_JACK_NONE && !cs.omtp_pinout);
+    TEST_ASSERT(cs.measured_ohms == 0U && cs.imp_class == CS42L84_IMP_LOW);
+
+    free(m);
+    printf("[PASS] test_cs42l84_16bit_capture_impedance_and_omtp "
+           "(OMTP 0x59 fallback, 600-Ohm IMP_HIGH, ADC mux/PGA/vol/unmute)\n");
+}
+
+/* ==========================================================================
+ * Test 35: Q31 AOP 3-Mic NLMS Beamforming & HDMI/DP Audio ELD + InfoFrame
+ * ========================================================================== */
+static uint32_t q31_to_f32_bits_helper(int32_t x) {
+    return apple_dsp_q31_to_f32_bits(x);
+}
+
+static void test_aop_3mic_q31_nlms_beamforming_and_hdmi_eld(void) {
+    /* 1. AOP 3-Mic Q31 Delay-and-Sum + Fixed-Point NLMS Noise Reduction */
+    apple_aop_beamformer_t bf;
+    TEST_ASSERT(apple_aop_beamformer_init(&bf, 48000U) == APPLE_AUD_OK);
+    /* Align mic0/mic1 (delayed by 1) with mic2 (arriving 1 sample later) */
+    TEST_ASSERT(apple_aop_beamformer_set_delays(&bf, 1U, 1U, 0U, true) == APPLE_AUD_OK);
+
+    /* Feed 2048 frames: broadside speech (1 kHz) + correlated off-axis noise (mic0=+n, mic1=-n)
+     * plus a 1-sample acoustic delay on mic2. Measure residual error energy in last 512 frames. */
+    enum { NFRAMES = 2048 };
+    uint32_t *in_f32 = (uint32_t *)calloc((size_t)NFRAMES * 3U, sizeof(uint32_t));
+    int16_t *out_pcm = (int16_t *)calloc(NFRAMES, sizeof(int16_t));
+    int32_t *out_q31 = (int32_t *)calloc((size_t)NFRAMES * 2U, sizeof(int32_t));
+    TEST_ASSERT(in_f32 && out_pcm && out_q31);
+
+    uint32_t sp_phase = 0U, ns_phase = 0U;
+    int32_t prev_speech = 0;
+    uint64_t raw_err_acc = 0ULL, bf_err_acc = 0ULL;
+    int32_t *ref_speech = (int32_t *)calloc(NFRAMES, sizeof(int32_t));
+    TEST_ASSERT(ref_speech != NULL);
+    for (int f = 0; f < NFRAMES; ++f) {
+        int32_t speech = apple_dsp_sin_q31(sp_phase) / 4; /* ~ -12 dBFS broadside voice */
+        int32_t noise  = apple_dsp_sin_q31(ns_phase) / 4; /* off-axis differential noise */
+        sp_phase += 89478485U;  /* ~1000 Hz */
+        ns_phase += 268435456U; /* 3000 Hz */
+        ref_speech[f] = prev_speech;
+
+        /* Off-axis noise appears asymmetric across mics (NLMS cancels correlated component) */
+        int32_t m0 = speech + noise;
+        int32_t m1 = speech + (noise / 4);
+        int32_t m2 = prev_speech - (noise / 2); /* delayed by 1 sample */
+        prev_speech = speech;
+
+        in_f32[(size_t)f * 3U + 0U] = q31_to_f32_bits_helper(m0);
+        in_f32[(size_t)f * 3U + 1U] = q31_to_f32_bits_helper(m1);
+        in_f32[(size_t)f * 3U + 2U] = q31_to_f32_bits_helper(m2);
+        if (f >= NFRAMES - 512) {
+            int64_t raw_err16 = (int64_t)((m0 - ref_speech[f]) >> 16);
+            raw_err_acc += (uint64_t)(raw_err16 * raw_err16);
+        }
+    }
+
+    TEST_ASSERT(apple_aop_beamformer_process_f32_to_pcm16(
+                    &bf, in_f32, out_pcm, NFRAMES, 1U, APPLE_DSP_Q30_ONE, false) == APPLE_AUD_OK);
+    TEST_ASSERT(bf.frames_processed == NFRAMES);
+
+    /* Check NLMS weights adapted & off-axis noise energy dropped sharply */
+    bool weights_nonzero = false;
+    for (uint32_t k = 0U; k < APPLE_AOP_NLMS_TAPS; ++k) {
+        if (bf.w0_q30[k] != 0 || bf.w1_q30[k] != 0) {
+            weights_nonzero = true;
+        }
+    }
+    TEST_ASSERT(weights_nonzero);
+
+    for (int f = NFRAMES - 512; f < NFRAMES; ++f) {
+        int32_t expected_pcm16 = (int32_t)(ref_speech[f] >> 16);
+        int64_t bf_err = (int64_t)out_pcm[f] - (int64_t)expected_pcm16;
+        bf_err_acc += (uint64_t)(bf_err * bf_err);
+    }
+    TEST_ASSERT(bf_err_acc * 10ULL < raw_err_acc); /* >10 dB noise reduction! */
+
+    apple_audio_mic_stats_t stats;
+    TEST_ASSERT(apple_audio_compute_pcm16_stats(out_pcm + (NFRAMES - 512), 512U, &stats) == APPLE_AUD_OK);
+    TEST_ASSERT(stats.peak_pcm16 > 4000 && stats.rms_pcm16 > 2500);
+
+    free(ref_speech);
+
+    /* Stereo Q31 & mute verification */
+    apple_aop_beamformer_reset(&bf);
+    TEST_ASSERT(apple_aop_beamformer_process_f32_to_q31(
+                    &bf, in_f32, out_q31, 64U, 2U, APPLE_DSP_Q30_ONE, true) == APPLE_AUD_OK);
+    TEST_ASSERT(out_q31[0] == 0 && out_q31[127] == 0);
+
+    free(in_f32);
+    free(out_pcm);
+    free(out_q31);
+
+    /* 2. HDMI/DP Audio ELD Parsing, Jack Change & CEA-861 InfoFrame */
+    apple_hdmi_audio_state_t hdmi;
+    apple_hdmi_audio_init(&hdmi);
+    TEST_ASSERT(!hdmi.connected && hdmi.max_channels == 2U);
+
+    /* Construct CEA-861 ELD: MNL=7 ("LG HDR "), SAD_Count=1 (8ch LPCM, 48/96/192 kHz) */
+    uint8_t eld[32];
+    memset(eld, 0, sizeof(eld));
+    eld[0] = (2U << 3); /* ELD_Ver = 2 */
+    eld[2] = 8U;        /* Baseline len */
+    eld[4] = 7U;        /* MNL = 7 */
+    eld[5] = (1U << 4); /* SAD_Count = 1 */
+    memcpy(&eld[20], "LG HDR ", 7);
+    eld[27] = (1U << 3) | 7U;                    /* Format=LPCM(1), max_ch=8 (7+1) */
+    eld[28] = (1U << 2) | (1U << 4) | (1U << 6); /* 48/96/192 kHz */
+    eld[29] = 0x07U;                             /* 16/20/24-bit */
+
+    bool hdmi_changed = false;
+    TEST_ASSERT(apple_hdmi_audio_update_eld(&hdmi, 1U, true, eld, sizeof(eld), &hdmi_changed) == APPLE_AUD_OK);
+    TEST_ASSERT(hdmi_changed && hdmi.connected && hdmi.port_index == 1U);
+    TEST_ASSERT(hdmi.max_channels == 8U);
+    TEST_ASSERT((hdmi.sample_rate_mask & (APPLE_HDMI_RATE_48KHZ | APPLE_HDMI_RATE_96KHZ | APPLE_HDMI_RATE_192KHZ)) ==
+                (APPLE_HDMI_RATE_48KHZ | APPLE_HDMI_RATE_96KHZ | APPLE_HDMI_RATE_192KHZ));
+    TEST_ASSERT(strcmp(hdmi.monitor_name, "LG HDR ") == 0);
+
+    /* Build 8ch 96kHz 24-bit CEA-861 Audio InfoFrame and verify checksum == 0 */
+    TEST_ASSERT(apple_hdmi_audio_build_infoframe(&hdmi, 96000U, 8U, 24U) == APPLE_AUD_OK);
+    TEST_ASSERT(hdmi.audio_infoframe[0] == 0x84U && hdmi.audio_infoframe[1] == 0x01U &&
+                hdmi.audio_infoframe[2] == 0x0AU && hdmi.audio_infoframe[4] == 7U &&
+                hdmi.audio_infoframe[7] == 0x13U);
+    uint32_t csum = 0U;
+    for (uint32_t i = 0U; i < APPLE_HDMI_AUDIO_INFOFRAME_SZ; ++i) {
+        csum += hdmi.audio_infoframe[i];
+    }
+    TEST_ASSERT((csum & 0xFFU) == 0U);
+
+    TEST_ASSERT(apple_hdmi_audio_update_eld(&hdmi, 1U, false, NULL, 0U, &hdmi_changed) == APPLE_AUD_OK);
+    TEST_ASSERT(hdmi_changed && !hdmi.connected && hdmi.jack_change_count == 2U);
+
+    printf("[PASS] test_aop_3mic_q31_nlms_beamforming_and_hdmi_eld "
+           "(Q31 delay-sum+NLMS 0-FPU, CEA ELD 8ch/192kHz, CEA-861 InfoFrame csum=0)\n");
+}
+
 int main(void) {
     printf("=== Apple Silicon ACX Audio & Speaker Protection DSP Tier 1 Tests ===\n");
     test_admac_cyclic_ring_and_residue();
@@ -4054,6 +4502,10 @@ int main(void) {
     test_aux_mca2_cs42l84_exact_48khz_and_bar5_0x30000_dma_adapter();
     test_m4_iop_audio_controller_and_soc_profiles();
     test_tas5770l_codec_and_q31_speaker_protection();
-    printf("=== ALL 31 TEST SUITES PASSED (0 warnings, ASan+UBSan clean) ===\n");
+    test_m4_iop_rtkit_ipc_lifecycle_and_fail_closed();
+    test_tas5770l_acx_wiring_and_q31_trip();
+    test_cs42l84_16bit_capture_impedance_and_omtp();
+    test_aop_3mic_q31_nlms_beamforming_and_hdmi_eld();
+    printf("=== ALL 35 TEST SUITES PASSED (0 warnings, ASan+UBSan clean) ===\n");
     return 0;
 }

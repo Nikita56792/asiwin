@@ -353,12 +353,14 @@ public enum ImageInspector {
     // MARK: - Standalone Bundle Roots & Auto Discovery (Images & AsiWin Assets)
 
     public static let standaloneBundleFolderNames: [String] = [
+        "AsiWin-Installer",
+        "AsiWin-M4-Installer",
         "AsiWin-M2-Installer"
     ]
 
     /// Returns candidate standalone bundle directories in strict priority order:
     /// 1. Parent directory right next to `AsiWin Installer.app` (`Bundle.main.bundleURL.deletingLastPathComponent()`).
-    /// 2. Any mounted `/Volumes/*/AsiWin-M2-Installer/` folders (sorted deterministically).
+    /// 2. Any mounted `/Volumes/*/{AsiWin-Installer,AsiWin-M4-Installer,AsiWin-M2-Installer}/` folders (sorted deterministically).
     public static func standaloneBundleRoots(
         bundleURL: URL = Bundle.main.bundleURL,
         volumesRoot: URL = URL(fileURLWithPath: "/Volumes", isDirectory: true)
@@ -541,9 +543,12 @@ public enum ImageInspector {
             return out
         }
 
-        // 1. ASIBOOT0 Bootloader discovery (sibling & /Volumes/*/AsiWin-M2-Installer/ FIRST!)
-        let preferredBootName = hardware?.socProfile.bootBinName ?? "asiwin-t8112-boot.bin"
-        let fallbackBootNames = ["asiwin-t8112-boot.bin", "asiwin-t6041-boot.bin"].filter { $0 != preferredBootName }
+        // 1. ASIBOOT0 Bootloader discovery (sibling & /Volumes/*/{AsiWin-Installer,AsiWin-M4-Installer,AsiWin-M2-Installer}/ FIRST!)
+        let socIdLower = hardware?.socProfile.socId.lowercased() ?? "t8112"
+        let isM4Family = ["t8132", "t6040", "t6041"].contains(socIdLower)
+        let preferredBootName = hardware?.socProfile.bootBinName ?? StubOSManager.bootBinName(forSocId: socIdLower)
+        let allSupportedBootNames = StubOSManager.supportedSoCIds.map { StubOSManager.bootBinName(forSocId: $0) }
+        let fallbackBootNames = allSupportedBootNames.filter { $0 != preferredBootName }
 
         var bootCandidates: [String] = []
         // Preferred SoC boot.bin in standalone bundle roots
@@ -562,13 +567,16 @@ public enum ImageInspector {
             bootCandidates.append("\(res)/boot/\(preferredBootName)")
         }
         if includeSystemFallbacks {
+            if isM4Family {
+                bootCandidates.append("/Volumes/w11-dev/m4-stage/images/\(preferredBootName)")
+            }
             bootCandidates.append("/Volumes/w11-dev/images/\(preferredBootName)")
             if let root = repoRoot {
                 bootCandidates.append("\(root)/images/\(preferredBootName)")
                 bootCandidates.append("\(root)/installer/Resources/\(preferredBootName)")
             }
         }
-        // Verified fallback boot.bin names (t8112 / t6041) — standalone roots FIRST, then dev fallbacks
+        // Verified fallback boot.bin names (t8112 / t8132 / t6040 / t6041) — standalone roots FIRST, then dev fallbacks
         for fbName in fallbackBootNames {
             for root in standaloneRoots {
                 bootCandidates.append("\(root)/images/\(fbName)")
@@ -577,8 +585,10 @@ public enum ImageInspector {
             }
             if let res = bundleRes {
                 bootCandidates.append("\(res)/\(fbName)")
+                bootCandidates.append("\(res)/boot/\(fbName)")
             }
             if includeSystemFallbacks {
+                bootCandidates.append("/Volumes/w11-dev/m4-stage/images/\(fbName)")
                 bootCandidates.append("/Volumes/w11-dev/images/\(fbName)")
                 if let root = repoRoot {
                     bootCandidates.append("\(root)/images/\(fbName)")
@@ -628,6 +638,9 @@ public enum ImageInspector {
             driverDirCandidates.append("\(res)/wdk-signed")
         }
         if includeSystemFallbacks {
+            if isM4Family {
+                driverDirCandidates.append("/Volumes/w11-dev/m4-stage/wdk-signed")
+            }
             driverDirCandidates.append("/Volumes/w11-dev/drivers-build/wdk-signed")
             driverDirCandidates.append("/Volumes/w11-dev/l4-stage/wdk-signed")
             if let root = repoRoot {
@@ -642,6 +655,13 @@ public enum ImageInspector {
         var signedInfCount = 0
         var appleBtInfPresent = false
         var appleBtBundlePresent = false
+        var appleMediaMftPresent = false
+        var appleAneBundlePresent = false
+        var appleAgxWddmDir: String? = nil
+        var appleAgxWddmPresent = false
+        var borealisUmdDir: String? = nil
+        var borealisUmdFiles: [String] = []
+        var borealisVulkanIcdPresent = false
         var vulkanIcdPresent = false
         var testCertPath: String? = nil
         var driverManifestPath: String? = nil
@@ -658,6 +678,10 @@ public enum ImageInspector {
                 signedInfCount = inspection.infCount
                 appleBtInfPresent = inspection.appleBtInfPresent
                 appleBtBundlePresent = inspection.appleBtBundlePresent
+                appleMediaMftPresent = inspection.appleMediaMftPresent
+                appleAneBundlePresent = inspection.appleAneBundlePresent
+                appleAgxWddmDir = inspection.appleAgxWddmDir
+                appleAgxWddmPresent = inspection.appleAgxWddmPresent
                 vulkanIcdPresent = inspection.vulkanIcdPresent
                 testCertPath = inspection.testCertPath
                 driverManifestPath = inspection.manifestPath
@@ -668,6 +692,75 @@ public enum ImageInspector {
         }
         if signedDriversDir == nil, let fallbackDir = fallbackEmptyDriversDir {
             signedDriversDir = fallbackDir
+        }
+
+        // 2b. Optional Borealis WDDM 3D driver (`AppleAgxWddm`) discovery
+        if !appleAgxWddmPresent {
+            var wddmCandidates: [String] = []
+            for root in standaloneRoots {
+                wddmCandidates.append("\(root)/AppleAgxWddm")
+                wddmCandidates.append("\(root)/wdk-signed/AppleAgxWddm")
+                wddmCandidates.append("\(root)/borealis/AppleAgxWddm")
+            }
+            if let custom = customRepoRoot, !custom.isEmpty {
+                wddmCandidates.append("\(custom)/AppleAgxWddm")
+                wddmCandidates.append("\(custom)/wdk-signed/AppleAgxWddm")
+            }
+            if let res = bundleRes {
+                wddmCandidates.append("\(res)/AppleAgxWddm")
+                wddmCandidates.append("\(res)/wdk-signed/AppleAgxWddm")
+            }
+            if includeSystemFallbacks {
+                if isM4Family {
+                    wddmCandidates.append("/Volumes/w11-dev/borealis-build/Glass-m4/build/apple-agx-wddm")
+                    wddmCandidates.append("/Volumes/w11-dev/m4-stage/AppleAgxWddm")
+                }
+                wddmCandidates.append("/Volumes/w11-dev/borealis-build/Glass/build/apple-agx-wddm")
+                wddmCandidates.append("/Volumes/w11-dev/drivers-build/wdk-signed/AppleAgxWddm")
+            }
+            for cand in deduplicated(wddmCandidates) where isValidAppleAgxWddmDir(cand) {
+                appleAgxWddmDir = cand
+                appleAgxWddmPresent = true
+                break
+            }
+        }
+
+        // 2c. Optional Borealis UMD bundle (`AuroraD3D11Triton.dll`, `AuroraD3D12*.dll`, `vulkan_asahi.dll`, `dxvk_*.dll`, `asahi_d3dkmt_icd.json`)
+        var umdCandidates: [String] = []
+        for root in standaloneRoots {
+            umdCandidates.append("\(root)/borealis-umd")
+            umdCandidates.append("\(root)/BorealisUMD")
+            umdCandidates.append("\(root)/wdk-signed/BorealisUMD")
+            umdCandidates.append("\(root)/borealis")
+        }
+        if let custom = customRepoRoot, !custom.isEmpty {
+            umdCandidates.append("\(custom)/borealis-umd")
+            umdCandidates.append("\(custom)/BorealisUMD")
+        }
+        if let res = bundleRes {
+            umdCandidates.append("\(res)/borealis-umd")
+            umdCandidates.append("\(res)/BorealisUMD")
+            umdCandidates.append("\(res)/wdk-signed/BorealisUMD")
+        }
+        if let drvDir = signedDriversDir {
+            umdCandidates.append("\(drvDir)/BorealisUMD")
+            umdCandidates.append("\(drvDir)/borealis-umd")
+        }
+        if includeSystemFallbacks {
+            umdCandidates.append("/Volumes/w11-dev/borealis-build/out/borealis-umd-bundle-\(socIdLower)")
+            if isM4Family {
+                umdCandidates.append("/Volumes/w11-dev/borealis-build/out/borealis-umd-bundle-m4")
+            }
+            umdCandidates.append("/Volumes/w11-dev/borealis-build/out/borealis-umd-bundle-t8112")
+        }
+        for cand in deduplicated(umdCandidates) {
+            let found = inspectBorealisUmdDir(cand)
+            if !found.files.isEmpty {
+                borealisUmdDir = cand
+                borealisUmdFiles = found.files
+                borealisVulkanIcdPresent = found.hasVulkanIcd
+                break
+            }
         }
 
         // 3. Firmware pack (`firmware-pack/` with `brcm/`, `AppleFirmware/isp/`, `j413-vendorfw/tpmtfw-j413.bin`)
@@ -762,7 +855,7 @@ public enum ImageInspector {
         // Determine which standalone bundle root actually supplied assets (if any)
         let matchedStandaloneRoot = standaloneRoots.first { root in
             let prefix = root.hasSuffix("/") ? root : "\(root)/"
-            return [bootBinPath, signedDriversDir, firmwarePackDir, bootGuardPath, asiwinDiagPath]
+            return [bootBinPath, signedDriversDir, appleAgxWddmDir, borealisUmdDir, firmwarePackDir, bootGuardPath, asiwinDiagPath]
                 .compactMap { $0 }
                 .contains { $0 == root || $0.hasPrefix(prefix) }
         }
@@ -779,6 +872,13 @@ public enum ImageInspector {
             signedInfCount: signedInfCount,
             appleBtInfPresent: appleBtInfPresent,
             appleBtBundlePresent: appleBtBundlePresent,
+            appleMediaMftPresent: appleMediaMftPresent,
+            appleAneBundlePresent: appleAneBundlePresent,
+            appleAgxWddmDir: appleAgxWddmDir,
+            appleAgxWddmPresent: appleAgxWddmPresent,
+            borealisUmdDir: borealisUmdDir,
+            borealisUmdFiles: borealisUmdFiles,
+            borealisVulkanIcdPresent: borealisVulkanIcdPresent,
             vulkanIcdPresent: vulkanIcdPresent,
             testCertPath: testCertPath,
             driverManifestPath: driverManifestPath,
@@ -806,10 +906,10 @@ public enum ImageInspector {
 
         let hasBrcm = nonEmptyDirectory("brcm")
         let hasIsp = nonEmptyDirectory("AppleFirmware/isp")
-        let tpmtJ413 = baseURL.appendingPathComponent("j413-vendorfw/tpmtfw-j413.bin").path
-        let tpmtJ415 = baseURL.appendingPathComponent("j415-vendorfw/tpmtfw-j415.bin").path
-        let hasVendorFw = fm.fileExists(atPath: tpmtJ413) || fm.fileExists(atPath: tpmtJ415) ||
-            nonEmptyDirectory("j413-vendorfw") || nonEmptyDirectory("j415-vendorfw")
+        let topEntries = (try? fm.contentsOfDirectory(atPath: baseURL.path)) ?? []
+        let vendorFwSubdirs = topEntries.filter { !$0.hasPrefix(".") && $0.lowercased().hasSuffix("-vendorfw") }
+        let hasVendorFw = vendorFwSubdirs.contains { nonEmptyDirectory($0) } ||
+            nonEmptyDirectory("vendorfw")
         let hasManifest = fm.fileExists(atPath: baseURL.appendingPathComponent("firmware_manifest.json").path) ||
             fm.fileExists(atPath: baseURL.appendingPathComponent("vendorfw_manifest.json").path)
 
@@ -858,9 +958,45 @@ public enum ImageInspector {
         let infCount: Int
         let appleBtInfPresent: Bool
         let appleBtBundlePresent: Bool
+        let appleMediaMftPresent: Bool
+        let appleAneBundlePresent: Bool
+        let appleAgxWddmDir: String?
+        let appleAgxWddmPresent: Bool
         let vulkanIcdPresent: Bool
         let testCertPath: String?
         let manifestPath: String?
+    }
+
+    private static func isValidAppleAgxWddmDir(_ directory: String) -> Bool {
+        let fm = FileManager.default
+        var isDir: ObjCBool = false
+        guard fm.fileExists(atPath: directory, isDirectory: &isDir), isDir.boolValue,
+              let files = try? fm.contentsOfDirectory(atPath: directory) else {
+            return false
+        }
+        let lower = Set(files.filter { !$0.hasPrefix("._") }.map { $0.lowercased() })
+        return lower.contains("appleagxwddm.sys") && lower.contains("appleagxwddm.inf")
+    }
+
+    private static func inspectBorealisUmdDir(_ directory: String) -> (files: [String], hasVulkanIcd: Bool) {
+        let fm = FileManager.default
+        var isDir: ObjCBool = false
+        guard fm.fileExists(atPath: directory, isDirectory: &isDir), isDir.boolValue,
+              let items = try? fm.contentsOfDirectory(atPath: directory) else {
+            return ([], false)
+        }
+        let clean = items.filter { !$0.hasPrefix(".") && !$0.hasPrefix("._") }.sorted()
+        let matched = clean.filter { name in
+            let low = name.lowercased()
+            return low == "aurorad3d11triton.dll" ||
+                (low.hasPrefix("aurorad3d12") && low.hasSuffix(".dll")) ||
+                low == "vulkan_asahi.dll" ||
+                (low.hasPrefix("dxvk_") && low.hasSuffix(".dll")) ||
+                low == "asahi_d3dkmt_icd.json"
+        }
+        let lowerMatched = Set(matched.map { $0.lowercased() })
+        let hasVkIcd = lowerMatched.contains("vulkan_asahi.dll") && lowerMatched.contains("asahi_d3dkmt_icd.json")
+        return (matched, hasVkIcd)
     }
 
     private static func inspectSignedDriversDir(_ directory: String) -> SignedDriversInspection {
@@ -872,6 +1008,10 @@ public enum ImageInspector {
                 infCount: 0,
                 appleBtInfPresent: false,
                 appleBtBundlePresent: false,
+                appleMediaMftPresent: false,
+                appleAneBundlePresent: false,
+                appleAgxWddmDir: nil,
+                appleAgxWddmPresent: false,
                 vulkanIcdPresent: false,
                 testCertPath: nil,
                 manifestPath: nil
@@ -881,6 +1021,10 @@ public enum ImageInspector {
         var totalInfs = 0
         var hasAppleBtInf = false
         var hasAppleBtBundle = false
+        var hasAppleMediaMft = false
+        var hasAppleAneBundle = false
+        var foundWddmDir: String? = nil
+        var hasWddm = false
         var hasVk = false
 
         for item in subitems.sorted() {
@@ -899,9 +1043,17 @@ public enum ImageInspector {
             let hasCat = lowerFiles.contains { $0.hasSuffix(".cat") }
             let lowerItem = item.lowercased()
 
+            if lowerItem == "appleagxwddm" {
+                if lowerFiles.contains("appleagxwddm.sys") && lowerFiles.contains("appleagxwddm.inf") {
+                    foundWddmDir = subPath
+                    hasWddm = true
+                }
+                continue
+            }
+
             let isValidBundle: Bool
             if lowerItem == "applebt" {
-                // Standalone 8th Bluetooth BTHX bundle requires AppleBt.sys + AppleBt.inf + applebt.cat
+                // Standalone Bluetooth BTHX bundle requires AppleBt.sys + AppleBt.inf + applebt.cat
                 isValidBundle = lowerFiles.contains("applebt.sys") &&
                     lowerFiles.contains("applebt.inf") &&
                     lowerFiles.contains("applebt.cat")
@@ -915,6 +1067,20 @@ public enum ImageInspector {
                     lowerFiles.contains("applewlanbt.cat")
                 if isValidBundle && lowerFiles.contains("applebt.inf") && lowerFiles.contains("applebt.cat") {
                     hasAppleBtInf = true
+                }
+            } else if lowerItem == "applemedia" {
+                isValidBundle = lowerFiles.contains("applemedia.sys") &&
+                    lowerFiles.contains("applemedia.inf") &&
+                    lowerFiles.contains("applemedia.cat")
+                if isValidBundle && lowerFiles.contains("applemediamft.dll") {
+                    hasAppleMediaMft = true
+                }
+            } else if lowerItem == "appleane" {
+                isValidBundle = lowerFiles.contains("appleane.sys") &&
+                    lowerFiles.contains("appleane.inf") &&
+                    lowerFiles.contains("appleane.cat")
+                if isValidBundle {
+                    hasAppleAneBundle = true
                 }
             } else {
                 isValidBundle = hasSys && hasInf && hasCat
@@ -937,6 +1103,10 @@ public enum ImageInspector {
             infCount: totalInfs,
             appleBtInfPresent: hasAppleBtInf,
             appleBtBundlePresent: hasAppleBtBundle,
+            appleMediaMftPresent: hasAppleMediaMft,
+            appleAneBundlePresent: hasAppleAneBundle,
+            appleAgxWddmDir: foundWddmDir,
+            appleAgxWddmPresent: hasWddm,
             vulkanIcdPresent: hasVk,
             testCertPath: fm.fileExists(atPath: certCandidate) ? certCandidate : nil,
             manifestPath: fm.fileExists(atPath: manifestCandidate) ? manifestCandidate : nil

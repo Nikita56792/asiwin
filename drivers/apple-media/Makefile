@@ -1,4 +1,4 @@
-# AppleMedia (AVD / AVE2 / AJP) — Host ASan/UBSan Tests & ARM64 Freestanding Check
+# AppleMedia (AVD / AVE2 / AJP / APR) — Host ASan/UBSan Tests & ARM64 Freestanding Check
 CC       := clang
 OBJDUMP  := $(shell command -v llvm-objdump || command -v objdump)
 BUILD    := build
@@ -10,7 +10,8 @@ TEST_DIR := tests
 CORE_SRCS := \
 	$(CORE_DIR)/apple_media_soc.c \
 	$(CORE_DIR)/apple_avd.c \
-	$(CORE_DIR)/apple_ave.c
+	$(CORE_DIR)/apple_ave.c \
+	$(CORE_DIR)/apple_apr.c
 
 MFT_SRCS := \
 	$(MFT_DIR)/apple_media_mft_core.c
@@ -33,6 +34,7 @@ TEST_BIN   := $(BUILD)/test_apple_media
 ARM64_OBJS := $(BUILD)/arm64_apple_media_soc.obj \
               $(BUILD)/arm64_apple_avd.obj \
               $(BUILD)/arm64_apple_ave.obj \
+              $(BUILD)/arm64_apple_apr.obj \
               $(BUILD)/arm64_apple_media_mft_core.obj
 
 .PHONY: all test host-test cross-check static-checks clean
@@ -55,6 +57,9 @@ $(BUILD)/arm64_apple_avd.obj: $(CORE_DIR)/apple_avd.c | $(BUILD)
 	$(CC) $(ARM64_WIN_CFLAGS) -c $< -o $@
 
 $(BUILD)/arm64_apple_ave.obj: $(CORE_DIR)/apple_ave.c | $(BUILD)
+	$(CC) $(ARM64_WIN_CFLAGS) -c $< -o $@
+
+$(BUILD)/arm64_apple_apr.obj: $(CORE_DIR)/apple_apr.c | $(BUILD)
 	$(CC) $(ARM64_WIN_CFLAGS) -c $< -o $@
 
 $(BUILD)/arm64_apple_media_mft_core.obj: $(MFT_DIR)/apple_media_mft_core.c | $(BUILD)

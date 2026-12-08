@@ -118,6 +118,8 @@ C_ASSERT(sizeof(APPLE_BT_DIAG_DEVICE) == 42);
 C_ASSERT(sizeof(APPLE_BT_DIAG_SCAN_OUT) == 1352);
 C_ASSERT((BRCM_BT_ACL_MAX_PAYLOAD - 4U) >= 259U);
 
+#define APPLE_BT_HCI_PKT_SCO_DATA       0x03U
+
 typedef struct _APPLE_BT_BAR {
     PHYSICAL_ADDRESS PhysBase;
     ULONG            Length;
@@ -132,6 +134,7 @@ typedef struct _APPLE_BT_DEVICE_CONTEXT {
     WDFQUEUE                IoQueue;
     WDFQUEUE                PendingEventReadQueue;
     WDFQUEUE                PendingAclReadQueue;
+    WDFQUEUE                PendingScoReadQueue;
     WDFDEVICE               BthxChildPdo;
     WDFSPINLOCK             IpcLock;
     WDFTIMER                PollTimer;
@@ -145,6 +148,7 @@ typedef struct _APPLE_BT_DEVICE_CONTEXT {
     volatile LONG           DiagBthxReadHci;
     volatile LONG           DiagBthxReadEvents;
     volatile LONG           DiagBthxReadAcl;
+    volatile LONG           DiagBthxReadSco;
     volatile LONG           DiagLastWriteOpcode;
     volatile LONG           DiagLastCompletedOpcode;
     volatile LONG64         LastDiagFlushTicks;
@@ -218,6 +222,11 @@ typedef struct _APPLE_BT_DEVICE_CONTEXT {
     BOOLEAN                 TransportReady;
     BOOLEAN                 DeviceQuiesced;
     BOOLEAN                 SelfManagedIoStarted;
+    BOOLEAN                 D0RetentionEnabled;
+    BOOLEAN                 WakeCapableEnabled;
+    BOOLEAN                 WarmRetained;
+    ULONG                   WarmResumeCount;
+    ULONG                   ColdFallbackCount;
     volatile LONG           DiagStopping;
 } APPLE_BT_DEVICE_CONTEXT, *PAPPLE_BT_DEVICE_CONTEXT;
 

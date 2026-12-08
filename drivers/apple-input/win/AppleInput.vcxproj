@@ -46,6 +46,7 @@
     <ClCompile Include="..\core\asi_spi_hid.c" />
     <ClCompile Include="..\core\asi_dockchannel_mtp.c" />
     <ClCompile Include="..\core\asi_hid_ptp.c" />
+    <ClCompile Include="..\core\asi_actuator_accel.c" />
   </ItemGroup>
   <ItemGroup>
     <ClInclude Include="apple_input_kmdf.h" />
@@ -53,6 +54,7 @@
     <ClInclude Include="..\core\asi_spi_hid.h" />
     <ClInclude Include="..\core\asi_dockchannel_mtp.h" />
     <ClInclude Include="..\core\asi_hid_ptp.h" />
+    <ClInclude Include="..\core\asi_actuator_accel.h" />
   </ItemGroup>
   <ItemGroup>
     <Inf Include="AppleInput.inf" />

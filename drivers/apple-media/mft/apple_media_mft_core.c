@@ -241,6 +241,7 @@ amed_mft_status_t apple_mft_set_input_type(amed_mft_ctx_t *mft,
 
     mft->input_type     = norm;
     mft->input_type_set = true;
+    mft_memzero(&mft->cached_av1_seq_hdr, sizeof(mft->cached_av1_seq_hdr));
     return AMED_MFT_OK;
 }
 
@@ -335,6 +336,7 @@ amed_mft_status_t apple_mft_process_message(amed_mft_ctx_t *mft,
         mft->draining = true;
         return AMED_MFT_OK;
     case AMED_MFT_MSG_SET_D3D_MANAGER:
+        mft->d3d_manager_token     = param;
         mft->d3d_zero_copy_enabled = (param != 0u);
         return AMED_MFT_OK;
     default:
@@ -453,6 +455,38 @@ static void mft_inspect_decoder_headers(amed_mft_ctx_t *mft,
             *out_w     = hdr.width;
             *out_h     = hdr.height;
             *out_10bit = (hdr.bit_depth > 8u);
+        }
+    } else if (mft->input_type.codec == APPLE_MEDIA_CODEC_AV1) {
+        avd_obu_span_t obus[16];
+        uint32_t cnt = 0u;
+        if (apple_avd_scan_av1_obus(annexb, len, obus, 16u, &cnt) == APPLE_MEDIA_OK) {
+            for (uint32_t i = 0u; i < cnt; ++i) {
+                if (obus[i].obu_type == AVD_AV1_OBU_SEQUENCE_HEADER) {
+                    avd_av1_seq_hdr_t seq;
+                    if (apple_avd_parse_av1_seq_hdr(annexb + obus[i].payload_offset,
+                                                    obus[i].payload_length, &seq) == APPLE_MEDIA_OK) {
+                        mft->cached_av1_seq_hdr = seq;
+                        if (seq.max_width > 0u && seq.max_height > 0u) {
+                            *out_w     = seq.max_width;
+                            *out_h     = seq.max_height;
+                            *out_10bit = (seq.bit_depth > 8u);
+                        }
+                    }
+                } else if ((obus[i].obu_type == AVD_AV1_OBU_FRAME ||
+                            obus[i].obu_type == AVD_AV1_OBU_FRAME_HEADER) &&
+                           mft->cached_av1_seq_hdr.valid) {
+                    avd_av1_frame_hdr_t fh;
+                    if (apple_avd_parse_av1_frame_hdr(annexb + obus[i].payload_offset,
+                                                      obus[i].payload_length,
+                                                      &mft->cached_av1_seq_hdr,
+                                                      &fh) == APPLE_MEDIA_OK &&
+                        fh.width > 0u && fh.height > 0u) {
+                        *out_w     = fh.width;
+                        *out_h     = fh.height;
+                        *out_10bit = (mft->cached_av1_seq_hdr.bit_depth > 8u);
+                    }
+                }
+            }
         }
     }
 }

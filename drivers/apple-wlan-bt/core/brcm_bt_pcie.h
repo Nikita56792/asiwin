@@ -483,6 +483,10 @@ brcm_status_t brcm_bt_init(brcm_bt_pcie_t         *bt,
 /* Cleanly tears down Converged IPC rings (if active), quiesces BT core, clears windows. */
 brcm_status_t brcm_bt_shutdown(brcm_bt_pcie_t *bt);
 
+/* S0ix / D3 warm-retention quiesce & resume liveness probe (falls back to cold reload if dead). */
+brcm_status_t brcm_bt_suspend_retain(brcm_bt_pcie_t *bt);
+brcm_status_t brcm_bt_resume_check(brcm_bt_pcie_t *bt);
+
 /* Apple BCM4377/4387 PCIe RTI bootstage/RTI handshake (0 -> 2, RTI 0 -> 1 -> 2). */
 bool brcm_bt_is_hcd_format(const uint8_t *data, size_t len);
 
@@ -522,6 +526,7 @@ brcm_status_t brcm_bt_recv_hci_event(brcm_bt_pcie_t   *bt,
                                      brcm_hci_event_t *out_evt);
 bool          brcm_bt_peek_event_len(brcm_bt_pcie_t *bt, uint16_t *out_len);
 bool          brcm_bt_peek_acl_len(brcm_bt_pcie_t *bt, uint16_t *out_len);
+bool          brcm_bt_peek_sco_len(brcm_bt_pcie_t *bt, uint16_t *out_len);
 
 /* Real HCI bringup & vendor command helpers */
 brcm_status_t brcm_bt_send_hci_reset(brcm_bt_pcie_t *bt);

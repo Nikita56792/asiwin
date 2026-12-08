@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """
 asiwin_tether.py — Safety-Hardened RAM-Only Tethered m1n1 Loader, Planner & Telemetry Judge
-for Native Windows 11 ARM64 Bring-Up on Apple Silicon (T6041 M4 Max & T8112 M2 Air).
+for Native Windows 11 ARM64 Bring-Up on Apple Silicon (T6041 M4 Max, T6040 M4 Pro, T8132 M4 Mac16,13 & T8112 M2 Air).
 
 SAFETY INVARIANTS (HARD-ENFORCED):
   1. RAM-ONLY: Never writes to any block device, SSD partition, NVRAM, or PMU.
@@ -289,7 +289,7 @@ def verify_wramdsk1_trailer(
 
 
 # ---------------------------------------------------------------------------
-# SoC Hardware Profiles (T6041 M4 Max & T8112 M2 Air)
+# SoC Hardware Profiles (T6041 M4 Max, T6040 M4 Pro, T8132 M4 Mac16,13 & T8112 M2 Air)
 # ---------------------------------------------------------------------------
 
 DEFAULT_SOC_SPECS: dict[str, dict[str, Any]] = {
@@ -307,6 +307,7 @@ DEFAULT_SOC_SPECS: dict[str, dict[str, Any]] = {
         "cpu_layout": "4E+6P+6P",
         "sptm_mode": "SPTM_EMULATION",
         "aic_version": 3,
+        "display": {"width": 3456, "height": 2234, "stride": 3456 * 4},
         "vgic": {
             "window_type": "42-bit",
             "gicd_base": 0x5000000000,
@@ -324,6 +325,99 @@ DEFAULT_SOC_SPECS: dict[str, dict[str, Any]] = {
         "top_ram_reserve": 1024 * MIB,      # Firmware / VRAM / PRAM / TZ carveout at top of 48 GiB
         "uefi_filename": "ASI_WIN_EFI-t6041-hvc.fd",
     },
+    "t6040": {
+        "soc": "T6040",
+        "marketing_name": "Apple M4 Pro",
+        "model": "Mac16,7",
+        "target_type": "J614s",
+        "chip_id": 0x6040,
+        "pa_bits": 42,
+        "dram_base": 0x10000000000,         # 1 TiB alias
+        "default_dram_gb": 24,
+        "cpus": 14,
+        "clusters": 3,
+        "cpu_layout": "4E+5P+5P",
+        "sptm_mode": "SPTM_EMULATION",
+        "aic_version": 3,
+        "display": {"width": 3024, "height": 1964, "stride": 3024 * 4},
+        "vgic": {
+            "window_type": "42-bit",
+            "gicd_base": 0x5000000000,
+            "gicd_size": 0x10000,
+            "gicr_base": 0x5100000000,
+            "gicr_stride": 0x20000,
+            "gicr_total_size": 0x1C0000,
+            "gits_base": 0x5200000000,
+            "gits_size": 0x20000,
+        },
+        "vram_framebuffer": None,
+        "pram": None,
+        "low_ram_reserve": 512 * MIB,
+        "top_ram_reserve": 1024 * MIB,
+        "uefi_filename": "ASI_WIN_EFI-t6040-hvc.fd",
+    },
+    "t8132": {
+        "soc": "T8132",
+        "marketing_name": "Apple M4",
+        "model": "Mac16,13",
+        "target_type": "J715AP",
+        "chip_id": 0x8132,
+        "board_id": 0x2E,
+        "pa_bits": 42,
+        "dram_base": 0x10000000000,         # 1 TiB alias (42-bit PA)
+        "default_dram_gb": 16,
+        "cpus": 10,
+        "clusters": 2,
+        "cpu_layout": "6E+4P",
+        "sptm_mode": "SPTM_EMULATION",
+        "aic_version": 3,
+        "display": {"width": 2880, "height": 1864, "stride": 2880 * 4},
+        "vgic": {
+            "window_type": "42-bit",
+            "gicd_base": 0x5000000000,
+            "gicd_size": 0x10000,
+            "gicr_base": 0x5100000000,
+            "gicr_stride": 0x20000,
+            "gicr_total_size": 0x140000,
+            "gits_base": 0x5200000000,
+            "gits_size": 0x20000,
+        },
+        # Live Mac16,13 (J715AP / T8132) verified CPU-physical MMIO windows
+        "mmio": {
+            "aic": {"base": "0x381000000", "size": "0x1cc000"},
+            "wdt": {"base": "0x3882b0000", "size": "0x4000"},
+            "uart0": {"base": "0x3ad200000", "size": "0x4000"},
+            "pmgr": {"base": "0x380700000", "size": "0xcc000"},
+            "ans_asc": {"base": "0x481600000", "size": "0x88000"},
+            "ans_nvmmu": {"base": "0x485cc0000", "size": "0x60000"},
+            "ans_nvme": {"base": "0x4c5cc0000", "size": "0x10000"},
+            "sart_ans": {"base": "0x485c50000", "size": "0xc000"},
+            "smc": {"base": "0x38c600000", "size": "0x88000"},
+            "aop": {"base": "0x390600000", "size": "0x88000"},
+            "mtp": {"base": "0x394600000", "size": "0x88000"},
+            "dockchannel_mtp": {"base": "0x394b00000", "size": "0x1000"},
+            "usb_drd0": {"base": "0x402280000", "size": "0x11800"},
+            "usb_drd1": {"base": "0x40a280000", "size": "0x11800"},
+            "dart_usb0": {"base": "0x402f00000", "size": "0xc000"},
+            "dart_usb1": {"base": "0x40af00000", "size": "0xc000"},
+            "apcie": {"base": "0x1cb0000000", "size": "0x10000000"},
+            "dart_apcie0": {"base": "0x490000000", "size": "0x20000"},
+            "disp0": {"base": "0x308000000", "size": "0xc20000"},
+            "dcp": {"base": "0x30ae00000", "size": "0x88000"},
+            "dart_disp0": {"base": "0x30a300000", "size": "0xc000"},
+            "dart_dcp": {"base": "0x30a340000", "size": "0x20000"},
+            "sgx": {"base": "0x300000000", "size": "0x4000000"},
+            "sgx_aux": {"base": "0x300d00000", "size": "0x180000"},
+            "ane": {"base": "0x500000000", "size": "0x2000000"},
+            "isp": {"base": "0x48c000000", "size": "0x3ff0000"},
+            "ave": {"base": "0x421100000", "size": "0x45c000"},
+        },
+        "vram_framebuffer": None,
+        "pram": None,
+        "low_ram_reserve": 256 * MIB,       # iBoot + m1n1 + ADT safety floor
+        "top_ram_reserve": 512 * MIB,       # Display VRAM + PRAM + SPTM/TZ carveout at top of 16 GiB
+        "uefi_filename": "ASI_WIN_EFI-t8132-hvc.fd",
+    },
     "t8112": {
         "soc": "T8112",
         "marketing_name": "Apple M2",
@@ -338,6 +432,7 @@ DEFAULT_SOC_SPECS: dict[str, dict[str, Any]] = {
         "cpu_layout": "4E+4P",
         "sptm_mode": "NATIVE_NO_SPTM",
         "aic_version": 2,
+        "display": {"width": 2560, "height": 1664, "stride": 2560 * 4},
         "vgic": {
             "window_type": "36-bit",
             "gicd_base": 0xF00000000,
@@ -444,27 +539,41 @@ def default_artifact_specs(soc: str = "all") -> list[dict[str, Any]]:
             "name": "m1n1.macho",
             "path": M1N1_BUILD / "m1n1.macho",
             "role": "m1n1 Mach-O tethered proxy stage",
-            "required_for": ("t6041", "t8112", "all"),
+            "required_for": ("t6041", "t6040", "t8132", "t8112", "all"),
             "check_asiboot": False,
         },
         {
             "name": "m1n1.bin",
             "path": M1N1_BUILD / "m1n1.bin",
             "role": "m1n1 raw binary stage",
-            "required_for": ("t6041", "t8112", "all"),
+            "required_for": ("t6041", "t6040", "t8132", "t8112", "all"),
             "check_asiboot": False,
         },
         {
             "name": "ASI_WIN_EFI-t6041-hvc.fd",
             "path": EDK2_OUT / "ASI_WIN_EFI-t6041-hvc.fd",
-            "role": "EDK2 UEFI firmware for M4 Max (T6041)",
+            "role": "EDK2 UEFI firmware for M4 Max (T6041 / Mac16,5)",
             "required_for": ("t6041", "all"),
+            "check_asiboot": False,
+        },
+        {
+            "name": "ASI_WIN_EFI-t6040-hvc.fd",
+            "path": EDK2_OUT / "ASI_WIN_EFI-t6040-hvc.fd",
+            "role": "EDK2 UEFI firmware for M4 Pro (T6040 / Mac16,7)",
+            "required_for": ("t6040", "all"),
+            "check_asiboot": False,
+        },
+        {
+            "name": "ASI_WIN_EFI-t8132-hvc.fd",
+            "path": EDK2_OUT / "ASI_WIN_EFI-t8132-hvc.fd",
+            "role": "EDK2 UEFI firmware for M4 Air 15\" (T8132 / Mac16,13)",
+            "required_for": ("t8132", "all"),
             "check_asiboot": False,
         },
         {
             "name": "ASI_WIN_EFI-t8112-hvc.fd",
             "path": EDK2_OUT / "ASI_WIN_EFI-t8112-hvc.fd",
-            "role": "EDK2 UEFI firmware for M2 Air (T8112)",
+            "role": "EDK2 UEFI firmware for M2 Air (T8112 / Mac14,2)",
             "required_for": ("t8112", "all"),
             "check_asiboot": False,
         },
@@ -472,7 +581,7 @@ def default_artifact_specs(soc: str = "all") -> list[dict[str, Any]]:
             "name": "winram.img",
             "path": W11_IMAGES / "winram.img",
             "role": "RAM-only Windows 11 ARM64 boot image (L3)",
-            "required_for": ("t6041", "t8112", "all"),
+            "required_for": ("t6041", "t6040", "t8132", "t8112", "all"),
             "check_sidecar": True,
             "check_asiboot": False,
         },
@@ -1017,6 +1126,8 @@ def build_load_plan(
             "cpu_layout": spec["cpu_layout"],
             "aic_version": int(spec["aic_version"]),
             "sptm_mode": spec["sptm_mode"],
+            **({"display": spec["display"]} if spec.get("display") else {}),
+            **({"mmio": spec["mmio"]} if spec.get("mmio") else {}),
         },
         "mode": mode,
         "dram": {
@@ -1602,17 +1713,19 @@ def run_tether_dry_run(plan: dict[str, Any], serial_device: str | None = None) -
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="asiwin_tether.py",
-        description="RAM-only hardware bring-up kit for M4 Max (T6041) & M2 Air (T8112).",
+        description="RAM-only hardware bring-up kit for M4 Max (T6041), M4 Pro (T6040), M4 Air 15\" (T8132 / Mac16,13) & M2 Air (T8112).",
     )
     sub = parser.add_subparsers(dest="command", required=True)
 
+    soc_choices = ("t6041", "t6040", "t8132", "t8112")
+
     p_pre = sub.add_parser("preflight", help="Validate artifacts, SHA-256s, deps, and USB-C ports")
-    p_pre.add_argument("--soc", choices=("t6041", "t8112", "all"), default="all")
+    p_pre.add_argument("--soc", choices=(*soc_choices, "all"), default="all")
     p_pre.add_argument("--require-usb", action="store_true", help="Fail if no USB-C serial device is attached")
     p_pre.add_argument("--json", action="store_true", help="Emit JSON output")
 
     p_plan = sub.add_parser("plan", help="Generate & validate 32 MiB-aligned RAM-only load plan")
-    p_plan.add_argument("--soc", choices=("t6041", "t8112"), required=True)
+    p_plan.add_argument("--soc", choices=soc_choices, required=True)
     p_plan.add_argument("--mode", choices=("selftest", "winram", "trace"), default="selftest")
     p_plan.add_argument("--dram-gb", type=int, default=None, help="Override DRAM size in GiB")
     p_plan.add_argument("--uefi", type=Path, default=None, help="Override UEFI .fd path")
@@ -1624,7 +1737,7 @@ def build_parser() -> argparse.ArgumentParser:
 
     p_verd = sub.add_parser("verdict", help="Judge UART log and write tamper-evident SHA-256 bundle")
     p_verd.add_argument("--log", required=True, help="Path to captured UART log file")
-    p_verd.add_argument("--soc", choices=("t6041", "t8112"), default=None)
+    p_verd.add_argument("--soc", choices=soc_choices, default=None)
     p_verd.add_argument("--label", default="hw-probe", help="Short label for evidence bundle directory")
     p_verd.add_argument("--out-dir", type=Path, default=HW_PROBES_DIR, help="Output root for evidence bundles")
     p_verd.add_argument("--no-bundle", action="store_true", help="Judge only; do not write evidence bundle")
@@ -1635,7 +1748,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_vb.add_argument("--json", action="store_true")
 
     p_teth = sub.add_parser("tether", help="RAM-only proxy dry-run sequence generator")
-    p_teth.add_argument("--soc", choices=("t6041", "t8112"), required=True)
+    p_teth.add_argument("--soc", choices=soc_choices, required=True)
     p_teth.add_argument("--mode", choices=("selftest", "winram", "trace"), default="selftest")
     p_teth.add_argument("--serial-device", default=None, help="USB-C /dev/cu.usbmodem* port")
     p_teth.add_argument("--dry-run", action="store_true", default=True)

@@ -39,12 +39,15 @@ extern "C" {
 
 /*
  * Win32 device symbolic link & buffered IOCTL fallback when D3DKMTEscape
- * cannot reach a display-only KMDOD adapter directly:
+ * cannot reach a display-only KMDOD (AppleAgx0 / APG0*) or WDDM 3D
+ * (AppleAgxWddm0 / APG2*) adapter directly:
  *   CTL_CODE(FILE_DEVICE_VIDEO [0x23], 0x800, METHOD_BUFFERED [0], FILE_ANY_ACCESS [0])
  */
-#define ASI_AGX_DEVICE_PATH_W   L"\\\\.\\AppleAgx0"
-#define ASI_AGX_DEVICE_PATH_A   "\\\\.\\AppleAgx0"
-#define IOCTL_APPLE_AGX_ESCAPE  0x00232000u
+#define ASI_AGX_DEVICE_PATH_W      L"\\\\.\\AppleAgx0"
+#define ASI_AGX_DEVICE_PATH_A      "\\\\.\\AppleAgx0"
+#define ASI_AGX_WDDM_DEVICE_PATH_W L"\\\\.\\AppleAgxWddm0"
+#define ASI_AGX_WDDM_DEVICE_PATH_A "\\\\.\\AppleAgxWddm0"
+#define IOCTL_APPLE_AGX_ESCAPE     0x00232000u
 
 /* Apple AGX UAT native 16 KiB hardware page size */
 #define ASI_AGX_PAGE_SIZE       ((uint64_t)ASI_AGX_VM_PAGE_SIZE)

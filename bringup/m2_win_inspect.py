@@ -32,6 +32,20 @@ DEFAULT_FB_WIDTH = 2560
 DEFAULT_FB_HEIGHT = 1664
 DEFAULT_FB_STRIDE = 10240
 
+KNOWN_DISPLAY_PROFILES: dict[str, tuple[int, int, int, int]] = {
+    "mac14_2": (0xBE18B0000, 2560, 1664, 10240),
+    "t8112": (0xBE18B0000, 2560, 1664, 10240),
+    "mac14_15": (0xBE2000000, 2880, 1864, 11520),
+    "j415": (0xBE2000000, 2880, 1864, 11520),
+    "mac16_13": (0x103FE000000, 2880, 1864, 11520),
+    "j715": (0x103FE000000, 2880, 1864, 11520),
+    "t8132": (0x103FE000000, 2880, 1864, 11520),
+    "mac16_7": (0x105FE000000, 3024, 1964, 12096),
+    "t6040": (0x105FE000000, 3024, 1964, 12096),
+    "mac16_5": (0x10BD1474000, 3456, 2234, 13824),
+    "t6041": (0x10BD1474000, 3456, 2234, 13824),
+}
+
 
 def _assert_no_m1n1_setup() -> None:
     assert "m1n1.setup" not in sys.modules, "SAFETY VIOLATION: m1n1.setup must NEVER be imported"
@@ -145,34 +159,50 @@ def resolve_fb_geometry(
     height_arg: int | None = None,
     stride_arg: int | None = None,
     ba: Any = None,
+    profile: str | None = None,
 ) -> tuple[int, int, int, int]:
-    """Resolve framebuffer (fb_base, width, height, stride) from live boot_args or explicit overrides."""
+    """Resolve framebuffer (fb_base, width, height, stride) from live boot_args, SoC profile, or overrides."""
     video = getattr(ba, "video", None) if ba is not None else None
     live_base = getattr(video, "base", None) if video is not None else None
     live_w = getattr(video, "width", None) if video is not None else None
     live_h = getattr(video, "height", None) if video is not None else None
     live_stride = getattr(video, "stride", None) if video is not None else None
 
+    if profile is not None:
+        pkey = re.sub(r"[^a-z0-9]+", "_", str(profile).strip().lower()).strip("_")
+        if pkey not in KNOWN_DISPLAY_PROFILES:
+            raise ValueError(
+                f"Unknown display profile {profile!r}; expected one of {sorted(KNOWN_DISPLAY_PROFILES)}"
+            )
+        def_base, def_w, def_h, def_stride = KNOWN_DISPLAY_PROFILES[pkey]
+    else:
+        def_base, def_w, def_h, def_stride = (
+            DEFAULT_FB_ADDR,
+            DEFAULT_FB_WIDTH,
+            DEFAULT_FB_HEIGHT,
+            DEFAULT_FB_STRIDE,
+        )
+
     if fb_addr_arg is not None:
         fb_base = int(fb_addr_arg, 0)
     elif isinstance(live_base, int) and live_base > 0:
         fb_base = live_base
     else:
-        fb_base = DEFAULT_FB_ADDR
+        fb_base = def_base
 
     if width_arg is not None:
         w = int(width_arg)
     elif isinstance(live_w, int) and live_w > 0:
         w = live_w
     else:
-        w = DEFAULT_FB_WIDTH
+        w = def_w
 
     if height_arg is not None:
         h = int(height_arg)
     elif isinstance(live_h, int) and live_h > 0:
         h = live_h
     else:
-        h = DEFAULT_FB_HEIGHT
+        h = def_h
 
     if stride_arg is not None:
         stride = int(stride_arg)
@@ -181,7 +211,7 @@ def resolve_fb_geometry(
     elif isinstance(live_stride, int) and live_stride >= w * 4:
         stride = live_stride
     else:
-        stride = DEFAULT_FB_STRIDE if w == DEFAULT_FB_WIDTH else w * 4
+        stride = def_stride if w == def_w else w * 4
 
     return fb_base, w, h, stride
 
@@ -628,7 +658,12 @@ def build_arg_parser() -> argparse.ArgumentParser:
         default=None,
         help=f"Framebuffer physical base address (default: live ba.video.base or 0x{DEFAULT_FB_ADDR:x} in --fb-only mode)",
     )
-    ap.add_argument("--width", type=int, default=None, help="Override framebuffer width (default: live ba.video.width or 2560)")
+    ap.add_argument(
+        "--profile",
+        default=None,
+        help="Optional fallback display profile for --fb-only mode (e.g. mac14_2, mac16_13, t8132, mac16_5, t6041)",
+    )
+    ap.add_argument("--width", type=int, default=None, help="Override framebuffer width (default: live ba.video.width or profile default)")
     ap.add_argument("--height", type=int, default=None, help="Override framebuffer height (default: live ba.video.height or 1664)")
     ap.add_argument("--stride", type=int, default=None, help="Override framebuffer stride in bytes (default: live ba.video.stride or 10240)")
     ap.add_argument("--hw30", action="store_true", help="Decode 30-bit x2r10g10b10 hardware panel pixels")
@@ -697,6 +732,7 @@ def main(argv: list[str] | None = None) -> int:
                 height_arg=args.height,
                 stride_arg=args.stride,
                 ba=None,
+                profile=args.profile,
             )
             out_png = Path(args.fb_out)
             out_png.parent.mkdir(parents=True, exist_ok=True)

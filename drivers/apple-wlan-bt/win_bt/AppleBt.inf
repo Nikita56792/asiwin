@@ -10,7 +10,7 @@
 ; Matches:
 ;   - PCI\VEN_14E4&DEV_5F69 : Broadcom BCM4378 Bluetooth PCIe (Apple M1)
 ;   - PCI\VEN_14E4&DEV_5F71 : Broadcom BCM4387 Bluetooth 5.3 PCIe (M2 Air/Pro/Max)
-;   - PCI\VEN_14E4&DEV_5F72 : Broadcom BCM4388 Bluetooth 5.3 PCIe (M2/M3/M4 Max)
+;   - PCI\VEN_14E4&DEV_5F72 : Broadcom BCM4388 Bluetooth 5.3 PCIe (M2/M3/M4 Mac16,5 & Mac16,13)
 ;   - ACPI\BCM4378BT / ACPI\BCM4387BT / ACPI\BCM4388BT : ACPI fallback IDs
 ;
 
@@ -19,7 +19,7 @@ Signature   = "$WINDOWS NT$"
 Class       = Bluetooth
 ClassGuid   = {e0cbf06c-cd8b-4647-bb8a-263b43f0f974}
 Provider    = %ProviderName%
-DriverVer   = 12/07/2026,1.0.0.20
+DriverVer   = 12/08/2026,1.0.0.21
 CatalogFile = AppleBt.cat
 PnpLockdown = 1
 

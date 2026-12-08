@@ -9,9 +9,31 @@ import argparse
 import glob
 import json
 import os
+import re
 import stat
 import sys
 from pathlib import Path
+
+SOC_NAMES: dict[int, str] = {
+    0x8103: "T8103",
+    0x8112: "T8112",
+    0x6020: "T6020",
+    0x6021: "T6021",
+    0x8132: "T8132",
+    0x6040: "T6040",
+    0x6041: "T6041",
+}
+
+
+def derive_probe_prefix(model: str | None, chip_id: int | None = None) -> str:
+    """Derive a clean filename prefix (e.g. 'mac16_13', 'mac14_2', 'mac16_5') from live ADT."""
+    if model:
+        cleaned = re.sub(r"[^a-z0-9]+", "_", str(model).strip().lower()).strip("_")
+        if cleaned and cleaned != "none":
+            return cleaned
+    if isinstance(chip_id, int) and chip_id in SOC_NAMES:
+        return SOC_NAMES[chip_id].lower()
+    return "apple_silicon"
 
 def _discover_usbmodem_dev(env_var: str, suffix: str, fallback: str) -> str:
     override = os.environ.get(env_var, "").strip()
@@ -103,8 +125,6 @@ def main(argv: list[str] | None = None) -> int:
     ba = u.ba
     adt_phys = (ba.devtree - ba.virt_base + ba.phys_base) & 0xFFFFFFFFFFFFFFFF
     adt_data = iface.readmem(adt_phys, ba.devtree_size)
-    adt_path = out_dir / "mac14_2_adt_live.bin"
-    adt_path.write_bytes(adt_data)
     adt = load_adt(adt_data)
 
     cur_el = (u.mrs(CurrentEL) >> 2) & 3
@@ -127,6 +147,10 @@ def main(argv: list[str] | None = None) -> int:
     model = getattr(adt, "model", None)
     target = getattr(adt, "target_type", None)
 
+    prefix = derive_probe_prefix(str(model) if model is not None else None, chip_id if isinstance(chip_id, int) else None)
+    adt_path = out_dir / f"{prefix}_adt_live.bin"
+    adt_path.write_bytes(adt_data)
+
     cpus = []
     for c in adt["cpus"]:
         cpus.append({
@@ -140,6 +164,7 @@ def main(argv: list[str] | None = None) -> int:
         "device": dev,
         "model": str(model),
         "target_type": str(target),
+        "soc_name": SOC_NAMES.get(chip_id, "UNKNOWN") if isinstance(chip_id, int) else "UNKNOWN",
         "chip_id": hex(chip_id) if isinstance(chip_id, int) else str(chip_id),
         "board_id": hex(board_id) if isinstance(board_id, int) else str(board_id),
         "m1n1_base": hex(u.base),
@@ -175,7 +200,7 @@ def main(argv: list[str] | None = None) -> int:
         "cpus": cpus,
     }
 
-    summary_path = out_dir / "mac14_2_l1_probe.json"
+    summary_path = out_dir / f"{prefix}_l1_probe.json"
     summary_path.write_text(json.dumps(info, indent=2))
     print(json.dumps(info, indent=2))
     return 0

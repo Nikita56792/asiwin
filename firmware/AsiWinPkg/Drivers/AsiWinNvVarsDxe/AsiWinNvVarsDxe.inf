@@ -1,5 +1,6 @@
 ## @file
-#  AsiWinNvVarsDxe: ESP file-backed UEFI NVRAM persistence driver (\EFI\ASIWIN\NvVars.bin).
+#  AsiWinNvVarsDxe: ESP file-backed & post-ExitBootServices runtime UEFI NVRAM
+#  persistence driver (\EFI\ASIWIN\NvVars.bin + EL2 HVC 0xC6000039 mailbox).
 #
 #  SPDX-License-Identifier: BSD-2-Clause-Patent
 ##
@@ -8,8 +9,8 @@
   INF_VERSION                    = 0x0001001A
   BASE_NAME                      = AsiWinNvVarsDxe
   FILE_GUID                      = 3e91b6c4-5d28-4a73-8f19-b4d2c70e615a
-  MODULE_TYPE                    = DXE_DRIVER
-  VERSION_STRING                 = 1.0
+  MODULE_TYPE                    = DXE_RUNTIME_DRIVER
+  VERSION_STRING                 = 2.0
   ENTRY_POINT                    = AsiWinNvVarsEntry
 
 [Sources]
@@ -18,19 +19,23 @@
   AsiWinNvVarsFormat.c
 
 [Packages]
+  ArmPkg/ArmPkg.dec
   MdePkg/MdePkg.dec
   MdeModulePkg/MdeModulePkg.dec
   AsiWinPkg/AsiWinPkg.dec
 
 [LibraryClasses]
+  ArmHvcLib
   BaseLib
   BaseMemoryLib
+  CacheMaintenanceLib
   DebugLib
   DevicePathLib
   MemoryAllocationLib
   UefiBootServicesTableLib
   UefiDriverEntryPoint
   UefiLib
+  UefiRuntimeLib
   UefiRuntimeServicesTableLib
 
 [Protocols]
@@ -42,7 +47,8 @@
 [Guids]
   gEfiEventExitBootServicesGuid     ## CONSUMES
   gEfiEventReadyToBootGuid          ## CONSUMES
+  gEfiEventVirtualAddressChangeGuid ## CONSUMES
   gEfiFileInfoGuid                  ## CONSUMES
 
 [Depex]
-  gEfiVariableArchProtocolGuid AND gEfiVariableWriteArchProtocolGuid
+  gEfiVariableArchProtocolGuid AND gEfiVariableWriteArchProtocolGuid AND gEfiResetArchProtocolGuid

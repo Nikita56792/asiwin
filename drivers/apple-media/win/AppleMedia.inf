@@ -1,8 +1,9 @@
 ;
-; AppleMedia.inf - Multi-SoC Apple Silicon Hardware Media Engine KMDF Driver + MFT (1.0.0.3)
+; AppleMedia.inf - Multi-SoC Apple Silicon Hardware Media Engine KMDF Driver + MFT (1.0.0.4)
 ;
-; Owns Apple Video Decoder (AVD0), Apple Video Encoder (AVE0), and
-; Apple JPEG Processor (AJP0/AJP1) hardware blocks + DART IOMMUs on Windows 11 ARM64,
+; Owns Apple Video Decoder (AVD0), Apple Video Encoder (AVE0),
+; Apple JPEG Processor (AJP0/AJP1), and Apple ProRes Accelerator (APR0/APR1)
+; hardware blocks + DART IOMMUs on Windows 11 ARM64,
 ; and bundles the DCH-isolated Media Foundation COM MFT DLL (`AppleMediaMft.dll`)
 ; in the Driver Store (`%13%`).
 ;
@@ -28,7 +29,7 @@ Signature="$WINDOWS NT$"
 Class=MEDIA
 ClassGuid={4d36e96c-e325-11ce-bfc1-08002be10318}
 Provider=%ProviderName%
-DriverVer=12/07/2026,1.0.0.3
+DriverVer=12/08/2026,1.0.0.4
 CatalogFile=AppleMedia.cat
 PnpLockdown=1
 

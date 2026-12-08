@@ -72,6 +72,8 @@ DEFINE_GUID(GUID_DEVINTERFACE_APPLE_ANE,
 #define IOCTL_APPLE_ANE_SUBMIT_TASK     APPLE_ANE_CTL_CODE(0x803u)
 #define IOCTL_APPLE_ANE_WAIT_FENCE      APPLE_ANE_CTL_CODE(0x804u)
 #define IOCTL_APPLE_ANE_GET_STATS       APPLE_ANE_CTL_CODE(0x805u)
+#define IOCTL_APPLE_ANE_WRITE_SURFACE   APPLE_ANE_CTL_CODE(0x806u)
+#define IOCTL_APPLE_ANE_READ_SURFACE    APPLE_ANE_CTL_CODE(0x807u)
 
 /* Architectural limits enforced across KM <-> UM boundary */
 #define APPLE_ANE_MAX_SURFACES          256u
@@ -160,6 +162,8 @@ typedef enum apple_ane_dtype {
 #define APPLE_ANE_CAP_PRELOADED_FW    (1ULL << 6) /* iBoot pre-loaded __TEXT;__DATA firmware */
 #define APPLE_ANE_CAP_IDLE_D3_GATING  (1ULL << 7) /* 0 mW D0 <-> D3 PMGR idle power gating */
 #define APPLE_ANE_CAP_UMA_COHERENT    (1ULL << 8) /* ACPI _CCA=1 cache-coherent UMA */
+#define APPLE_ANE_CAP_COMPUTE_ONLY    (1ULL << 9) /* ComputeAccelerator / MCDM ComputeOnly */
+#define APPLE_ANE_CAP_RTKIT_READY     (1ULL << 10)/* RTKit / preloaded firmware handshake active */
 #define APPLE_ANE_CAP_STUB_MODE       (1ULL << 16) /* Bound to stub/legacy ACPI (0 HW MMIO) */
 #define APPLE_ANE_CAP_EL2_GATED       (1ULL << 17) /* Waiting for Wave 32 EL2 HV_WIN_FLAG_ANE */
 #define APPLE_ANE_CAP_HW_ACTIVE       (1ULL << 18) /* Hardware DART + TQ ring live & ready */
@@ -295,6 +299,29 @@ typedef struct apple_ane_stats {
 } apple_ane_stats_t;
 
 AANE_STATIC_ASSERT(sizeof(apple_ane_stats_t) == 112u, ane_stats_112b);
+
+/* ==========================================================================
+ * 6. IOCTL_APPLE_ANE_WRITE_SURFACE / READ_SURFACE (METHOD_BUFFERED)
+ *
+ * Wire layout in SystemBuffer (ZERO raw user pointers):
+ *   [apple_ane_surface_xfer_t (56 bytes)] [inline tensor bytes (length)]
+ *
+ *   - WRITE_SURFACE: InputBufferLength  >= 56 + length,
+ *                    OutputBufferLength >= 56.
+ *   - READ_SURFACE:  InputBufferLength  >= 56,
+ *                    OutputBufferLength >= 56 + length.
+ * ========================================================================== */
+
+typedef struct apple_ane_surface_xfer {
+    apple_ane_ioctl_hdr_t hdr;
+    uint32_t              surface_handle; /* Input: handle from ALLOC_SURFACE */
+    uint32_t              reserved;       /* Input: must be 0 */
+    uint64_t              offset;         /* Input: byte offset inside surface */
+    uint64_t              length;         /* Input: byte length to copy (> 0) */
+    uint64_t              bytes_copied;   /* Output: actual bytes transferred */
+} apple_ane_surface_xfer_t;
+
+AANE_STATIC_ASSERT(sizeof(apple_ane_surface_xfer_t) == 56u, ane_surface_xfer_56b);
 
 #ifdef __cplusplus
 }

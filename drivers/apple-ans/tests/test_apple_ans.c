@@ -124,6 +124,8 @@ typedef struct mock_hw {
     uint64_t nvme_acq_pa;
     uint64_t nvme_ioq_sq_pa;
     uint64_t nvme_ioq_cq_pa;
+    uint64_t nvme_ioq_sq_pas[ANS_TOTAL_QUEUES];
+    uint64_t nvme_ioq_cq_pas[ANS_TOTAL_QUEUES];
     uint64_t nvme_ioq_workaround_sq_pa;
     uint64_t nvme_ioq_workaround_cq_pa;
     uint32_t nvme_max_pend;
@@ -132,6 +134,7 @@ typedef struct mock_hw {
     uint32_t nvmmu_num;
     uint64_t nvmmu_asq_tcb_pa;
     uint64_t nvmmu_iosq_tcb_pa;
+    uint64_t nvmmu_iosq_tcb_pas[ANS_TOTAL_QUEUES];
     uint32_t nvmmu_tcb_stat_val;
     uint32_t nvmmu_tcb_stat_reads;
     uint32_t nvmmu_inval_count;
@@ -146,15 +149,21 @@ typedef struct mock_hw {
     uint32_t dsm_count;
     uint64_t dsm_blocks;
     uint32_t iocq_db_writes;
+    uint32_t iocq_db_writes_q[ANS_TOTAL_QUEUES];
+    uint32_t iosq_db_writes_q[ANS_TOTAL_QUEUES];
     uint32_t vwc_enabled;
     uint32_t identify_nn;
     uint8_t  identify_mdts;
     bool     dsm_enabled;
+    uint32_t hw_num_queues;          /* 0 -> default 1 I/O queue; N -> N SQ/CQ pairs */
+    bool     fail_set_num_queues;
+    bool     fail_mq_create_cq;
+    uint32_t set_num_queues_calls;
 
-    /* Simulated CQ producers (0 = Admin, 1 = IO) */
-    uint32_t cq_tail[2];
-    uint32_t cq_phase[2];
-    uint32_t q_depth[2];
+    /* Simulated CQ producers (0 = Admin, 1..ANS_MAX_IO_QUEUES = IO) */
+    uint32_t cq_tail[ANS_TOTAL_QUEUES];
+    uint32_t cq_phase[ANS_TOTAL_QUEUES];
+    uint32_t q_depth[ANS_TOTAL_QUEUES];
     bool     ioq_created;
 
     /* Fault injection hooks for negative/recovery testing */
@@ -184,10 +193,10 @@ static void mock_hw_init(mock_hw_t *hw, const ans_soc_profile_t *profile, uint64
     hw->nvme_boot_status = ANS_NVME_BOOT_STATUS_OK;
     hw->iop_peer_min_ver = 11u;
     hw->iop_peer_max_ver = 12u;
-    hw->cq_phase[0] = 1u;
-    hw->cq_phase[1] = 1u;
-    hw->q_depth[0] = ANS_ADMIN_QUEUE_DEPTH;
-    hw->q_depth[1] = ANS_IO_QUEUE_DEPTH;
+    for (uint32_t i = 0u; i < ANS_TOTAL_QUEUES; i++) {
+        hw->cq_phase[i] = 1u;
+        hw->q_depth[i]  = (i == ANS_QUEUE_ADMIN) ? ANS_ADMIN_QUEUE_DEPTH : ANS_IO_QUEUE_DEPTH;
+    }
     hw->vwc_enabled = 1u;
     hw->identify_nn = 1u;
     hw->identify_mdts = 8u; /* Real M2 AP0256: 256 pages (1 MiB), capped to 512 KiB ANS_MAX_TRANSFER */
@@ -342,7 +351,10 @@ static void mock_iop_on_a2i(mock_hw_t *hw, uint64_t msg0, uint32_t msg1)
 /* Post one CQE into the simulated queue's CQ ring */
 static void mock_post_cqe(mock_hw_t *hw, uint32_t qid, uint16_t tag, uint16_t status, uint32_t res)
 {
-    uint64_t cq_pa = (qid == ANS_QUEUE_ADMIN) ? hw->nvme_acq_pa : hw->nvme_ioq_cq_pa;
+    CHECK(qid < ANS_TOTAL_QUEUES);
+    uint64_t cq_pa = (qid == ANS_QUEUE_ADMIN) ? hw->nvme_acq_pa
+                                              : (hw->nvme_ioq_cq_pas[qid] ? hw->nvme_ioq_cq_pas[qid]
+                                                                          : hw->nvme_ioq_cq_pa);
     ans_nvme_cqe_t *cq = (ans_nvme_cqe_t *)mock_pa_to_ptr(
         hw, cq_pa, (size_t)hw->q_depth[qid] * sizeof(ans_nvme_cqe_t));
 
@@ -422,11 +434,17 @@ static void mock_dma_transfer(mock_hw_t *hw, bool is_write, uint64_t lba, uint32
 /* Execute one NVMe command when linear SQ doorbell is rung */
 static void mock_exec_doorbell(mock_hw_t *hw, uint32_t qid, uint32_t tag)
 {
+    CHECK(qid < ANS_TOTAL_QUEUES);
     CHECK((hw->nvme_linear_sq_ctrl & ANS_NVME_LINEAR_SQ_EN) != 0);
     CHECK(tag < hw->q_depth[qid] - 1u);
 
-    uint64_t sq_pa  = (qid == ANS_QUEUE_ADMIN) ? hw->nvme_asq_pa : hw->nvme_ioq_sq_pa;
-    uint64_t tcb_pa = (qid == ANS_QUEUE_ADMIN) ? hw->nvmmu_asq_tcb_pa : hw->nvmmu_iosq_tcb_pa;
+    uint64_t sq_pa  = (qid == ANS_QUEUE_ADMIN)
+                          ? hw->nvme_asq_pa
+                          : (hw->nvme_ioq_sq_pas[qid] ? hw->nvme_ioq_sq_pas[qid] : hw->nvme_ioq_sq_pa);
+    uint64_t tcb_pa = (qid == ANS_QUEUE_ADMIN)
+                          ? hw->nvmmu_asq_tcb_pa
+                          : (hw->nvmmu_iosq_tcb_pas[qid] ? hw->nvmmu_iosq_tcb_pas[qid]
+                                                         : hw->nvmmu_iosq_tcb_pa);
 
     ans_nvme_sqe_t *sq = (ans_nvme_sqe_t *)mock_pa_to_ptr(
         hw, sq_pa, (size_t)hw->q_depth[qid] * sizeof(ans_nvme_sqe_t));
@@ -445,15 +463,34 @@ static void mock_exec_doorbell(mock_hw_t *hw, uint32_t qid, uint32_t tag)
 
     if (qid == ANS_QUEUE_ADMIN) {
         switch (cmd->opcode) {
-        case ANS_NVME_ADMIN_CREATE_CQ:
+        case ANS_NVME_ADMIN_CREATE_CQ: {
             CHECK(tcb->dma_flags == ANS_DMA_TO_DEVICE);
-            hw->nvme_ioq_cq_pa = cmd->prp1;
+            uint32_t cqid = cmd->cdw10 & 0xffffu;
+            CHECK(cqid >= 1u && cqid < ANS_TOTAL_QUEUES);
+            if (cqid >= 2u && hw->fail_mq_create_cq) {
+                mock_post_cqe(hw, ANS_QUEUE_ADMIN, (uint16_t)tag, 1u, 0u);
+                return;
+            }
+            hw->nvme_ioq_cq_pas[cqid] = cmd->prp1;
+            if (cqid == ANS_QUEUE_IO) {
+                hw->nvme_ioq_cq_pa = cmd->prp1;
+            }
             mock_post_cqe(hw, ANS_QUEUE_ADMIN, (uint16_t)tag, 0u, 0u);
             return;
-        case ANS_NVME_ADMIN_CREATE_SQ:
+        }
+        case ANS_NVME_ADMIN_CREATE_SQ: {
             CHECK(tcb->dma_flags == ANS_DMA_TO_DEVICE);
-            hw->nvme_ioq_sq_pa = cmd->prp1;
-            hw->ioq_created = true;
+            uint32_t sqid = cmd->cdw10 & 0xffffu;
+            CHECK(sqid >= 1u && sqid < ANS_TOTAL_QUEUES);
+            hw->nvme_ioq_sq_pas[sqid] = cmd->prp1;
+            if (sqid == ANS_QUEUE_IO) {
+                hw->nvme_ioq_sq_pa = cmd->prp1;
+                hw->ioq_created = true;
+            }
+            mock_post_cqe(hw, ANS_QUEUE_ADMIN, (uint16_t)tag, 0u, 0u);
+            return;
+        }
+        case ANS_NVME_ADMIN_DELETE_CQ:
             mock_post_cqe(hw, ANS_QUEUE_ADMIN, (uint16_t)tag, 0u, 0u);
             return;
         case ANS_NVME_ADMIN_IDENTIFY: {
@@ -495,8 +532,22 @@ static void mock_exec_doorbell(mock_hw_t *hw, uint32_t qid, uint32_t tag)
             CHECK(tcb->dma_flags == ANS_DMA_NONE);
             if ((cmd->cdw10 & 0xffu) == ANS_NVME_FEAT_VOLATILE_WC) {
                 hw->vwc_enabled = cmd->cdw11 & 1u;
+                mock_post_cqe(hw, ANS_QUEUE_ADMIN, (uint16_t)tag, 0u, 0u);
+            } else if ((cmd->cdw10 & 0xffu) == ANS_NVME_FEAT_NUM_QUEUES) {
+                hw->set_num_queues_calls++;
+                if (hw->fail_set_num_queues) {
+                    mock_post_cqe(hw, ANS_QUEUE_ADMIN, (uint16_t)tag, 2u, 0u);
+                } else {
+                    uint32_t grant = (hw->hw_num_queues >= 1u) ? (hw->hw_num_queues - 1u) : 0u;
+                    uint32_t req_sq = cmd->cdw11 & 0xffffu;
+                    if (grant > req_sq) {
+                        grant = req_sq;
+                    }
+                    mock_post_cqe(hw, ANS_QUEUE_ADMIN, (uint16_t)tag, 0u, (grant << 16) | grant);
+                }
+            } else {
+                mock_post_cqe(hw, ANS_QUEUE_ADMIN, (uint16_t)tag, 0u, 0u);
             }
-            mock_post_cqe(hw, ANS_QUEUE_ADMIN, (uint16_t)tag, 0u, 0u);
             return;
         default:
             mock_post_cqe(hw, ANS_QUEUE_ADMIN, (uint16_t)tag, 1u, 0u);
@@ -514,7 +565,7 @@ static void mock_exec_doorbell(mock_hw_t *hw, uint32_t qid, uint32_t tag)
         return;
     }
 
-    uint16_t reply_tag = hw->force_wrong_tag ? (uint16_t)((tag + 1u) % hw->q_depth[ANS_QUEUE_IO])
+    uint16_t reply_tag = hw->force_wrong_tag ? (uint16_t)((tag + 1u) % hw->q_depth[qid])
                                              : (uint16_t)tag;
 
     switch (cmd->opcode) {
@@ -523,7 +574,7 @@ static void mock_exec_doorbell(mock_hw_t *hw, uint32_t qid, uint32_t tag)
         uint64_t lba = (uint64_t)cmd->cdw10 | ((uint64_t)cmd->cdw11 << 32);
         uint32_t blocks = (cmd->cdw12 & 0xffffu) + 1u;
         mock_dma_transfer(hw, true, lba, blocks, cmd->prp1, cmd->prp2);
-        mock_post_cqe(hw, ANS_QUEUE_IO, reply_tag, 0u, 0u);
+        mock_post_cqe(hw, qid, reply_tag, 0u, 0u);
         return;
     }
     case ANS_NVME_CMD_READ: {
@@ -531,13 +582,13 @@ static void mock_exec_doorbell(mock_hw_t *hw, uint32_t qid, uint32_t tag)
         uint64_t lba = (uint64_t)cmd->cdw10 | ((uint64_t)cmd->cdw11 << 32);
         uint32_t blocks = (cmd->cdw12 & 0xffffu) + 1u;
         mock_dma_transfer(hw, false, lba, blocks, cmd->prp1, cmd->prp2);
-        mock_post_cqe(hw, ANS_QUEUE_IO, reply_tag, 0u, 0u);
+        mock_post_cqe(hw, qid, reply_tag, 0u, 0u);
         return;
     }
     case ANS_NVME_CMD_FLUSH:
         CHECK(tcb->dma_flags == ANS_DMA_NONE);
         hw->flush_count++;
-        mock_post_cqe(hw, ANS_QUEUE_IO, reply_tag, 0u, 0u);
+        mock_post_cqe(hw, qid, reply_tag, 0u, 0u);
         return;
     case ANS_NVME_CMD_DSM: {
         CHECK(tcb->dma_flags == ANS_DMA_TO_DEVICE);
@@ -554,11 +605,11 @@ static void mock_exec_doorbell(mock_hw_t *hw, uint32_t qid, uint32_t tag)
             hw->dsm_blocks += nlb;
         }
         hw->dsm_count++;
-        mock_post_cqe(hw, ANS_QUEUE_IO, (uint16_t)tag, 0u, 0u);
+        mock_post_cqe(hw, qid, (uint16_t)tag, 0u, 0u);
         return;
     }
     default:
-        mock_post_cqe(hw, ANS_QUEUE_IO, (uint16_t)tag, 1u, 0u);
+        mock_post_cqe(hw, qid, (uint16_t)tag, 1u, 0u);
         return;
     }
 }
@@ -653,8 +704,10 @@ static void mock_w32(void *ctx, ans_mmio_bank_t bank, uint32_t off, uint32_t val
             }
         } else {
             hw->nvme_csts = 0u;
-            hw->cq_tail[0] = hw->cq_tail[1] = 0u;
-            hw->cq_phase[0] = hw->cq_phase[1] = 1u;
+            for (uint32_t i = 0u; i < ANS_TOTAL_QUEUES; i++) {
+                hw->cq_tail[i]  = 0u;
+                hw->cq_phase[i] = 1u;
+            }
         }
         return;
     case ANS_NVME_INTMS:          hw->nvme_intms |= val; return;
@@ -666,10 +719,33 @@ static void mock_w32(void *ctx, ans_mmio_bank_t bank, uint32_t off, uint32_t val
     case ANS_NVMMU_NUM:           hw->nvmmu_num = val; return;
     case ANS_NVMMU_TCB_INVAL:     hw->nvmmu_inval_count++; return;
     case ANS_NVME_DB_LINEAR_ASQ:  mock_exec_doorbell(hw, ANS_QUEUE_ADMIN, val); return;
-    case ANS_NVME_DB_LINEAR_IOSQ: mock_exec_doorbell(hw, ANS_QUEUE_IO, val); return;
+    case ANS_NVME_DB_LINEAR_IOSQ:
+        hw->iosq_db_writes_q[ANS_QUEUE_IO]++;
+        mock_exec_doorbell(hw, ANS_QUEUE_IO, val);
+        return;
     case ANS_NVME_DB_ACQ:         return;
-    case ANS_NVME_DB_IOCQ:        hw->iocq_db_writes++; return;
-    default:                      return;
+    case ANS_NVME_DB_IOCQ:
+        hw->iocq_db_writes++;
+        hw->iocq_db_writes_q[ANS_QUEUE_IO]++;
+        return;
+    default:
+        if (off > ANS_NVME_DB_LINEAR_IOSQ &&
+            off <= ANS_NVME_DB_LINEAR_IOSQ_N(ANS_MAX_IO_QUEUES) &&
+            ((off - ANS_NVME_DB_LINEAR_IOSQ) & 3u) == 0u) {
+            uint32_t qid = 1u + ((off - ANS_NVME_DB_LINEAR_IOSQ) / 4u);
+            hw->iosq_db_writes_q[qid]++;
+            mock_exec_doorbell(hw, qid, val);
+            return;
+        }
+        if (off > ANS_NVME_DB_IOCQ &&
+            off <= ANS_NVME_DB_IOCQ_N(ANS_MAX_IO_QUEUES) &&
+            ((off - ANS_NVME_DB_IOCQ) & 7u) == 0u) {
+            uint32_t qid = (off - 0x1004u) / 8u;
+            hw->iocq_db_writes++;
+            hw->iocq_db_writes_q[qid]++;
+            return;
+        }
+        return;
     }
 }
 
@@ -827,6 +903,12 @@ static void test_soc_profiles(void)
     const ans_soc_profile_t *m4 = ans_soc_lookup_acpi_hwid("ACPI\\APPL8132");
     CHECK(m4 != NULL && m4->soc_id == ANS_SOC_T8132);
     CHECK(m4->sart_version == 4u && m4->needs_ioq_workaround == true);
+    CHECK(m4->nvme_base == 0x4C5CC0000ULL);
+    CHECK(m4->nvmmu_base == 0x485CC0000ULL && m4->nvmmu_size == 0x60000u);
+    CHECK(m4->asc_base == 0x481600000ULL && m4->mbox_base == 0x481608000ULL);
+    CHECK(m4->sart_base == 0x485C50000ULL);
+    CHECK(ans_soc_lookup_nvme_base(0x485CC0000ULL) == m4);
+    CHECK(ans_soc_lookup_nvme_base(0x4C5CC0000ULL) == m4);
 
     const ans_soc_profile_t *m2 = ans_soc_lookup_acpi_hwid("ACPI\\APPL8112");
     CHECK(m2 != NULL && m2->soc_id == ANS_SOC_T8112);
@@ -2377,6 +2459,208 @@ static void test_t6040_and_nsid1_write_guard(void)
 }
 
 /* ==========================================================================
+ * Test 14: Multi-Queue NVMe I/O Queues (up to 8 SQ/CQ Pairs + 1-Queue Fallback)
+ * ========================================================================== */
+
+static uint32_t g_mq_atomic_loads = 0u;
+static uint32_t g_mq_atomic_ors   = 0u;
+static uint32_t g_mq_atomic_ands  = 0u;
+static uint32_t g_mq_atomic_incs  = 0u;
+
+static uint64_t mock_atomic_load64(const volatile uint64_t *ptr)
+{
+    g_mq_atomic_loads++;
+    return *ptr;
+}
+
+static void mock_atomic_or64(volatile uint64_t *ptr, uint64_t mask)
+{
+    g_mq_atomic_ors++;
+    *ptr |= mask;
+}
+
+static void mock_atomic_and64(volatile uint64_t *ptr, uint64_t mask)
+{
+    g_mq_atomic_ands++;
+    *ptr &= mask;
+}
+
+static uint64_t mock_atomic_inc64(volatile uint64_t *ptr)
+{
+    g_mq_atomic_incs++;
+    return ++(*ptr);
+}
+
+static const ans_mmio_ops_t g_mock_ops_mq = {
+    .read32       = mock_r32,
+    .write32      = mock_w32,
+    .read64       = mock_r64,
+    .write64      = mock_w64,
+    .barrier      = mock_barrier,
+    .stall_us     = mock_stall,
+    .dma_wmb      = mock_dma_wmb,
+    .dma_rmb      = mock_dma_rmb,
+    .atomic_load64 = mock_atomic_load64,
+    .atomic_or64   = mock_atomic_or64,
+    .atomic_and64  = mock_atomic_and64,
+    .atomic_inc64  = mock_atomic_inc64,
+};
+
+static void alloc_mq_queues(mock_hw_t *hw, ans_nvme_queue_t queues[ANS_TOTAL_QUEUES],
+                            uint32_t total_queues)
+{
+    memset(queues, 0, sizeof(ans_nvme_queue_t) * ANS_TOTAL_QUEUES);
+    for (uint32_t i = 0u; i < total_queues; i++) {
+        queues[i].depth = (i == ANS_QUEUE_ADMIN) ? ANS_ADMIN_QUEUE_DEPTH : ANS_IO_QUEUE_DEPTH;
+        queues[i].sq  = mock_dram_alloc(hw, ANS_QUEUE_ALIGN, ANS_QUEUE_ALIGN, &queues[i].sq_pa);
+        queues[i].cq  = mock_dram_alloc(hw, ANS_QUEUE_ALIGN, ANS_QUEUE_ALIGN, &queues[i].cq_pa);
+        queues[i].tcb = mock_dram_alloc(hw, ANS_QUEUE_ALIGN, ANS_QUEUE_ALIGN, &queues[i].tcb_pa);
+        CHECK((queues[i].sq_pa  & (ANS_QUEUE_ALIGN - 1ULL)) == 0ULL);
+        CHECK((queues[i].cq_pa  & (ANS_QUEUE_ALIGN - 1ULL)) == 0ULL);
+        CHECK((queues[i].tcb_pa & (ANS_QUEUE_ALIGN - 1ULL)) == 0ULL);
+        if (i >= ANS_QUEUE_IO) {
+            hw->nvmmu_iosq_tcb_pas[i] = queues[i].tcb_pa;
+        }
+    }
+}
+
+static void test_multi_queue_nvme_and_fallback(void)
+{
+    const ans_soc_profile_t *m4 = ans_soc_get_profile(ANS_SOC_T8132);
+    CHECK(m4 != NULL);
+
+    uint64_t dram_pa_base = m4->default_dma_map.low_pa_base;
+    mock_hw_t hw;
+    mock_hw_init(&hw, m4, dram_pa_base);
+    hw.hw_num_queues = ANS_MAX_IO_QUEUES; /* Hardware grants 8 SQ/CQ pairs */
+    hw.identify_nn   = 3u;                /* Preserve NSID=1 write-latch across QID 1..8 */
+
+    ans_rtkit_t rtk;
+    CHECK(ans_rtkit_attach_running(&rtk, &g_mock_ops_mq, &hw));
+
+    ans_nvme_queue_t q[ANS_TOTAL_QUEUES];
+    alloc_mq_queues(&hw, q, ANS_TOTAL_QUEUES);
+
+    ans_nvme_ctrl_t ctrl;
+    /* Reject invalid queue counts & unaligned backing (Check 06) */
+    CHECK(ans_nvme_init_mq(&ctrl, m4, &g_mock_ops_mq, &hw, &rtk, q, 1u) == ANS_NVME_INVALID);
+    CHECK(ans_nvme_init_mq(&ctrl, m4, &g_mock_ops_mq, &hw, &rtk, q, ANS_TOTAL_QUEUES + 1u) == ANS_NVME_INVALID);
+    q[3].sq_pa += 4096u;
+    CHECK(ans_nvme_init_mq(&ctrl, m4, &g_mock_ops_mq, &hw, &rtk, q, ANS_TOTAL_QUEUES) == ANS_NVME_INVALID);
+    q[3].sq_pa -= 4096u;
+
+    /* Case A: Scalable 8 I/O queues active + parallel I/O across QID 1..8 */
+    g_mq_atomic_loads = g_mq_atomic_ors = g_mq_atomic_ands = g_mq_atomic_incs = 0u;
+    CHECK(ans_nvme_init_mq(&ctrl, m4, &g_mock_ops_mq, &hw, &rtk, q, ANS_TOTAL_QUEUES) == ANS_NVME_OK);
+    CHECK(ans_nvme_enable(&ctrl, 100000u) == ANS_NVME_OK);
+    CHECK(ans_nvme_create_io_queues(&ctrl, 100000u) == ANS_NVME_OK);
+    CHECK(ans_nvme_active_io_queues(&ctrl) == ANS_MAX_IO_QUEUES);
+    CHECK(ctrl.num_queues_hw == ANS_MAX_IO_QUEUES);
+    CHECK(hw.set_num_queues_calls == 1u);
+    CHECK(ctrl.ioq_workaround_applied);
+
+    ans_nvme_configure_nsid_guard(&ctrl, 3u, false);
+
+    uint64_t wr_pa[ANS_MAX_IO_QUEUES], rd_pa[ANS_MAX_IO_QUEUES];
+    uint8_t *wr_va[ANS_MAX_IO_QUEUES], *rd_va[ANS_MAX_IO_QUEUES];
+    ans_nvme_sqe_t sqe;
+    ans_nvme_cqe_t cqe;
+
+    /* Submit simultaneous writes on all 8 I/O queues (LBA = qidx*2), verify total_outstanding,
+     * then drain each queue's dedicated CQ and verify CQ doorbell stride + disk contents. */
+    uint32_t tags[ANS_MAX_IO_QUEUES];
+    for (uint32_t qidx = 0u; qidx < ANS_MAX_IO_QUEUES; qidx++) {
+        uint32_t qid = 1u + qidx;
+        wr_va[qidx] = mock_dram_alloc(&hw, 4096u, 4096u, &wr_pa[qidx]);
+        rd_va[qidx] = mock_dram_alloc(&hw, 4096u, 4096u, &rd_pa[qidx]);
+        memset(wr_va[qidx], (int)(0x30u + qidx), 4096u);
+        memset(rd_va[qidx], 0u, 4096u);
+
+        CHECK(ans_nvme_alloc_tag(&ctrl, qid, &tags[qidx]));
+        ans_nvme_build_rw_sqe(&sqe, true, 1u, (uint64_t)(qidx * 2u), 0u, wr_pa[qidx], 0ULL);
+        CHECK(ans_nvme_submit(&ctrl, qid, tags[qidx], &sqe, ANS_DMA_TO_DEVICE) == ANS_NVME_OK);
+        CHECK(hw.iosq_db_writes_q[qid] == 1u);
+    }
+    CHECK(ans_nvme_total_outstanding(&ctrl) != 0ULL);
+
+    for (uint32_t qidx = 0u; qidx < ANS_MAX_IO_QUEUES; qidx++) {
+        uint32_t qid = 1u + qidx;
+        drain_ctx_t dctx = { 0, 0, 0 };
+        uint32_t drained = 0u;
+        CHECK(ans_nvme_peek_cqe(&ctrl, qid));
+        CHECK(ans_nvme_drain_cq(&ctrl, qid, ANS_IO_QUEUE_DEPTH,
+                                on_cqe_cb, &dctx, &drained) == ANS_NVME_OK);
+        CHECK(drained == 1u && hw.iocq_db_writes_q[qid] == 1u);
+
+        /* Verify readback on the same queue and NSID=2 write-latch protection on QID > 1 */
+        uint32_t rtag = 0u;
+        CHECK(ans_nvme_alloc_tag(&ctrl, qid, &rtag));
+        ans_nvme_build_rw_sqe(&sqe, false, 1u, (uint64_t)(qidx * 2u), 0u, rd_pa[qidx], 0ULL);
+        CHECK(ans_nvme_exec_sync(&ctrl, qid, rtag, &sqe,
+                                 ANS_DMA_FROM_DEVICE, 100000u, &cqe) == ANS_NVME_OK);
+        CHECK(memcmp(wr_va[qidx], rd_va[qidx], 4096u) == 0);
+
+        ans_nvme_build_rw_sqe(&sqe, true, 2u, 0ULL, 0u, wr_pa[qidx], 0ULL);
+        CHECK(ans_nvme_submit(&ctrl, qid, rtag, &sqe, ANS_DMA_TO_DEVICE) == ANS_NVME_PROTECTED);
+    }
+    CHECK(ans_nvme_total_outstanding(&ctrl) == 0ULL);
+    CHECK(g_mq_atomic_loads > 0u && g_mq_atomic_ors > 0u &&
+          g_mq_atomic_ands > 0u && g_mq_atomic_incs > 0u);
+    CHECK(ans_nvme_shutdown(&ctrl, 100000u) == ANS_NVME_OK);
+    mock_hw_destroy(&hw);
+
+    /* Case B: Graceful fallback to 1 I/O queue when SET_FEATURES(0x07) reports 1 queue */
+    mock_hw_init(&hw, m4, dram_pa_base);
+    hw.hw_num_queues = 1u;
+    CHECK(ans_rtkit_attach_running(&rtk, &g_mock_ops_mq, &hw));
+    alloc_mq_queues(&hw, q, ANS_TOTAL_QUEUES);
+    CHECK(ans_nvme_init_mq(&ctrl, m4, &g_mock_ops_mq, &hw, &rtk, q, ANS_TOTAL_QUEUES) == ANS_NVME_OK);
+    CHECK(ans_nvme_enable(&ctrl, 100000u) == ANS_NVME_OK);
+    CHECK(ans_nvme_create_io_queues(&ctrl, 100000u) == ANS_NVME_OK);
+    CHECK(ans_nvme_active_io_queues(&ctrl) == 1u);
+    CHECK(!ans_nvme_alloc_tag(&ctrl, 2u, &tags[0]));
+    ans_nvme_build_flush_sqe(&sqe, 1u);
+    CHECK(ans_nvme_submit(&ctrl, 2u, 0u, &sqe, ANS_DMA_NONE) == ANS_NVME_INVALID);
+    CHECK(ans_nvme_alloc_tag(&ctrl, ANS_QUEUE_IO, &tags[0]));
+    CHECK(ans_nvme_exec_sync(&ctrl, ANS_QUEUE_IO, tags[0], &sqe,
+                             ANS_DMA_NONE, 100000u, &cqe) == ANS_NVME_OK);
+    CHECK(ans_nvme_shutdown(&ctrl, 100000u) == ANS_NVME_OK);
+    mock_hw_destroy(&hw);
+
+    /* Case C: Graceful fallback to 1 I/O queue when CREATE_CQ(QID=2) fails */
+    mock_hw_init(&hw, m4, dram_pa_base);
+    hw.hw_num_queues = ANS_MAX_IO_QUEUES;
+    hw.fail_mq_create_cq = true;
+    CHECK(ans_rtkit_attach_running(&rtk, &g_mock_ops_mq, &hw));
+    alloc_mq_queues(&hw, q, ANS_TOTAL_QUEUES);
+    CHECK(ans_nvme_init_mq(&ctrl, m4, &g_mock_ops_mq, &hw, &rtk, q, ANS_TOTAL_QUEUES) == ANS_NVME_OK);
+    CHECK(ans_nvme_enable(&ctrl, 100000u) == ANS_NVME_OK);
+    CHECK(ans_nvme_create_io_queues(&ctrl, 100000u) == ANS_NVME_OK);
+    CHECK(ans_nvme_active_io_queues(&ctrl) == 1u);
+    CHECK(!ctrl.faulted);
+    CHECK(ans_nvme_alloc_tag(&ctrl, ANS_QUEUE_IO, &tags[0]));
+    ans_nvme_build_flush_sqe(&sqe, 1u);
+    CHECK(ans_nvme_exec_sync(&ctrl, ANS_QUEUE_IO, tags[0], &sqe,
+                             ANS_DMA_NONE, 100000u, &cqe) == ANS_NVME_OK);
+    CHECK(ans_nvme_shutdown(&ctrl, 100000u) == ANS_NVME_OK);
+    mock_hw_destroy(&hw);
+
+    /* Case D: Graceful fallback when SET_FEATURES(0x07) fails */
+    mock_hw_init(&hw, m4, dram_pa_base);
+    hw.hw_num_queues = ANS_MAX_IO_QUEUES;
+    hw.fail_set_num_queues = true;
+    CHECK(ans_rtkit_attach_running(&rtk, &g_mock_ops_mq, &hw));
+    alloc_mq_queues(&hw, q, ANS_TOTAL_QUEUES);
+    CHECK(ans_nvme_init_mq(&ctrl, m4, &g_mock_ops_mq, &hw, &rtk, q, ANS_TOTAL_QUEUES) == ANS_NVME_OK);
+    CHECK(ans_nvme_enable(&ctrl, 100000u) == ANS_NVME_OK);
+    CHECK(ans_nvme_create_io_queues(&ctrl, 100000u) == ANS_NVME_OK);
+    CHECK(ans_nvme_active_io_queues(&ctrl) == 1u);
+    CHECK(!ctrl.faulted);
+    CHECK(ans_nvme_shutdown(&ctrl, 100000u) == ANS_NVME_OK);
+    mock_hw_destroy(&hw);
+}
+
+/* ==========================================================================
  * Main Entry
  * ========================================================================== */
 
@@ -2396,6 +2680,7 @@ int main(void)
     RUN_TEST(test_fault_injection_reset_timeout_and_s0ix);
     RUN_TEST(test_wave2_perf_optimizations);
     RUN_TEST(test_t6040_and_nsid1_write_guard);
+    RUN_TEST(test_multi_queue_nvme_and_fallback);
     printf("=== ALL %u TESTS PASSED (%u assertions, 0 failures) ===\n",
            g_tests_run, g_assertions);
     return 0;

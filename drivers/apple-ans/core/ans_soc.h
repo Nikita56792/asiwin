@@ -145,6 +145,11 @@ typedef struct ans_mmio_ops {
     void (*stall_us)(void *ctx, uint32_t us);
     void (*dma_wmb)(void *ctx); /* Optional: store barrier before SQ/TCB doorbell (fallback: barrier) */
     void (*dma_rmb)(void *ctx); /* Optional: load barrier after observing CQE phase (fallback: barrier) */
+    /* Optional 64-bit atomic primitives for lockless SQ/CQ tag handoff (NULL = non-atomic) */
+    uint64_t (*atomic_load64)(const volatile uint64_t *ptr);
+    void (*atomic_or64)(volatile uint64_t *ptr, uint64_t mask);
+    void (*atomic_and64)(volatile uint64_t *ptr, uint64_t mask);
+    uint64_t (*atomic_inc64)(volatile uint64_t *ptr);
 } ans_mmio_ops_t;
 
 static inline bool ans_mmio_ops_valid(const ans_mmio_ops_t *ops)

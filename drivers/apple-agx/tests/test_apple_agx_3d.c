@@ -23,6 +23,7 @@
 #include "agx_drm_bridge.h"
 #include "agx_dwm_shaders.h"
 #include "agx_d3d12_umd.h"
+#include "../win/agx_kmdod.h"
 
 static uint32_t g_tests_passed = 0u;
 
@@ -2021,7 +2022,10 @@ static void test_asahi_drm_bridge_and_ext_dp_target(void) {
     agx_drm_bridge_shutdown(bridge);
 
     /* 10. External USB-C DisplayPort Alt-Mode Target #1 Hotplug State Machine */
-    CHECK(AGX_MAX_TARGETS == 2u);
+    CHECK(AGX_MAX_TARGETS >= 4u);
+    CHECK(AGX_KMDOD_MAX_CHILDREN >= 4u);
+    CHECK(AGX_KMDOD_MAX_VIEWS >= 4u);
+    CHECK(AGX_KMDOD_MAX_CHILDREN == AGX_MAX_TARGETS);
     agx_wddm_adapter_ctrl_t wctrl;
     CHECK(agx_wddm_ctrl_init(&wctrl, g14g, &gov, fw_mgr, NULL,
                              2560u, 1664u, 60u, 1000000ULL));
@@ -2465,6 +2469,230 @@ static void test_security_fuzzing_and_boundary_hardening(void) {
     ++g_tests_passed;
 }
 
+typedef struct test_audio_hook_log {
+    uint32_t events;
+    uint32_t last_target_id;
+    bool     last_connected;
+    uint32_t last_sample_rate_hz;
+    uint8_t  last_channels;
+    uint8_t  last_ca_byte;
+} test_audio_hook_log_t;
+
+static bool test_on_audio_infoframe(void *ctx,
+                                    uint32_t target_id,
+                                    const agx_dcp_audio_infoframe_t *infoframe,
+                                    bool jack_connected) {
+    test_audio_hook_log_t *log = (test_audio_hook_log_t *)ctx;
+    if (jack_connected && (infoframe == NULL || !agx_dcp_audio_validate_infoframe(infoframe))) {
+        return false;
+    }
+    log->events++;
+    log->last_target_id = target_id;
+    log->last_connected = jack_connected;
+    if (infoframe != NULL && infoframe->valid) {
+        log->last_sample_rate_hz = infoframe->sample_rate_hz;
+        log->last_channels       = infoframe->channels;
+        log->last_ca_byte        = infoframe->packet[7];
+    }
+    return true;
+}
+
+/* ==========================================================================
+ * Test 11: Multi-Child VidPn Topology (AGX_KMDOD_MAX_CHILDREN >= 4),
+ *          Multi-Display HPD Connect/Disconnect, ProMotion/VRR & HDR10
+ *          Mode Negotiation, DCP Audio Hooks & Fail-Closed Invalid Child IDs
+ * ========================================================================== */
+static void test_multichild_vidpn_hpd_promotion_hdr_and_audio(void) {
+    CHECK(AGX_KMDOD_MAX_CHILDREN >= 4u);
+    CHECK(AGX_KMDOD_MAX_VIEWS >= 4u);
+    CHECK(AGX_KMDOD_MAX_CHILDREN == AGX_MAX_TARGETS);
+
+    const agx_hw_profile_t *t8112 = agx_hw_profile_by_id(AGX_PROFILE_G14G_T8112);
+    const agx_hw_profile_t *t8132 = agx_hw_profile_by_id(AGX_PROFILE_G16G_T8132);
+    const agx_hw_profile_t *t6041 = agx_hw_profile_by_id(AGX_PROFILE_G16X_T6041);
+    CHECK(t8112 != NULL && t8132 != NULL && t6041 != NULL);
+
+    /* 11a. T8132 (Mac16,13 M4: disp0 + 2 external pipes dcpext0..1) */
+    {
+        agx_power_governor_t gov;
+        CHECK(agx_power_gov_init(&gov, t8132, AGX_PWR_MODE_BALANCED));
+        agx_fw_queue_mgr_t *fw = (agx_fw_queue_mgr_t *)calloc(1u, sizeof(agx_fw_queue_mgr_t));
+        CHECK(fw != NULL);
+        CHECK(agx_fw_queue_mgr_init(fw, t8132, NULL) == AGX_FW_OK);
+
+        agx_wddm_adapter_ctrl_t ctrl;
+        CHECK(agx_wddm_ctrl_init(&ctrl, t8132, &gov, fw, NULL,
+                                 2560u, 1664u, 60u, 1000000ULL));
+
+        /* Clean single-panel default: only Child 0 connected, strictly 0 -> 0 allowed */
+        CHECK(agx_wddm_get_connected_target_count(&ctrl) == 1u);
+        CHECK(agx_wddm_validate_vidpn_path(&ctrl, 0u, 0u));
+        CHECK(!agx_wddm_validate_vidpn_path(&ctrl, 1u, 0u));
+        CHECK(!agx_wddm_validate_vidpn_path(&ctrl, 0u, 1u));
+        CHECK(!agx_wddm_validate_vidpn_path(&ctrl, 1u, 1u));
+        CHECK(!agx_wddm_validate_vidpn_path(&ctrl, 2u, 2u));
+        CHECK(!agx_wddm_validate_vidpn_path(&ctrl, 3u, 3u));
+        CHECK(!agx_wddm_validate_vidpn_path(&ctrl, AGX_KMDOD_MAX_VIEWS, 0u));
+        CHECK(!agx_wddm_validate_vidpn_path(&ctrl, 0u, AGX_KMDOD_MAX_CHILDREN));
+        CHECK(!agx_wddm_validate_vidpn_path(&ctrl, UINT32_MAX, UINT32_MAX));
+
+        /* T8132 exposes 2 external hardware pipes (Target 1 & Target 2); Target 3 fails closed! */
+        CHECK(agx_wddm_notify_target_hotplug(&ctrl, AGX_TARGET_EXTERNAL_0, true,
+                                             AGX_TARGET_KIND_EXTERNAL_DP,
+                                             3840u, 2160u, 120u, true, true));
+        CHECK(agx_wddm_notify_target_hotplug(&ctrl, AGX_TARGET_EXTERNAL_1, true,
+                                             AGX_TARGET_KIND_EXTERNAL_HDMI,
+                                             2560u, 1440u, 60u, false, false));
+        CHECK(!agx_wddm_notify_target_hotplug(&ctrl, AGX_TARGET_EXTERNAL_2, true,
+                                              AGX_TARGET_KIND_EXTERNAL_DP,
+                                              1920u, 1080u, 60u, false, false));
+        CHECK(!agx_wddm_notify_target_hotplug(&ctrl, AGX_TARGET_INTERNAL_EDP, false,
+                                              AGX_TARGET_KIND_INTERNAL_EDP,
+                                              0u, 0u, 0u, false, false));
+        CHECK(!agx_wddm_notify_target_hotplug(&ctrl, AGX_KMDOD_MAX_CHILDREN, true,
+                                              AGX_TARGET_KIND_EXTERNAL_DP,
+                                              1920u, 1080u, 60u, false, false));
+        CHECK(agx_wddm_get_connected_target_count(&ctrl) == 3u);
+        CHECK(agx_wddm_validate_vidpn_path(&ctrl, 0u, 0u));
+        CHECK(agx_wddm_validate_vidpn_path(&ctrl, 1u, 1u));
+        CHECK(agx_wddm_validate_vidpn_path(&ctrl, 2u, 2u));
+        CHECK(!agx_wddm_validate_vidpn_path(&ctrl, 3u, 3u));
+
+        /* Scanline works for connected targets 0..2, fails closed for disconnected 3 & invalid 4 */
+        bool vblank = false;
+        uint32_t line = 0u;
+        CHECK(agx_wddm_get_target_scanline(&ctrl, 0u, 5000000ULL, &vblank, &line));
+        CHECK(agx_wddm_get_target_scanline(&ctrl, 1u, 5000000ULL, &vblank, &line));
+        CHECK(agx_wddm_get_target_scanline(&ctrl, 2u, 5000000ULL, &vblank, &line));
+        CHECK(!agx_wddm_get_target_scanline(&ctrl, 3u, 5000000ULL, &vblank, &line));
+        CHECK(!agx_wddm_get_target_scanline(&ctrl, AGX_KMDOD_MAX_CHILDREN, 5000000ULL, &vblank, &line));
+
+        free(fw);
+    }
+
+    /* 11b. T8112 (Mac14,2 M2: disp0 + 1 external pipe dcpext0; Targets 2 & 3 fail closed) */
+    {
+        agx_power_governor_t gov;
+        CHECK(agx_power_gov_init(&gov, t8112, AGX_PWR_MODE_BALANCED));
+        agx_fw_queue_mgr_t *fw = (agx_fw_queue_mgr_t *)calloc(1u, sizeof(agx_fw_queue_mgr_t));
+        CHECK(fw != NULL);
+        CHECK(agx_fw_queue_mgr_init(fw, t8112, NULL) == AGX_FW_OK);
+
+        agx_wddm_adapter_ctrl_t ctrl;
+        CHECK(agx_wddm_ctrl_init(&ctrl, t8112, &gov, fw, NULL,
+                                 2560u, 1664u, 60u, 1000000ULL));
+        CHECK(agx_wddm_notify_target_hotplug(&ctrl, AGX_TARGET_EXTERNAL_0, true,
+                                             AGX_TARGET_KIND_EXTERNAL_DP,
+                                             3840u, 2160u, 60u, false, true));
+        CHECK(!agx_wddm_notify_target_hotplug(&ctrl, AGX_TARGET_EXTERNAL_1, true,
+                                              AGX_TARGET_KIND_EXTERNAL_DP,
+                                              1920u, 1080u, 60u, false, false));
+        CHECK(!agx_wddm_notify_target_hotplug(&ctrl, AGX_TARGET_EXTERNAL_2, true,
+                                              AGX_TARGET_KIND_EXTERNAL_HDMI,
+                                              1920u, 1080u, 60u, false, false));
+        CHECK(agx_wddm_get_connected_target_count(&ctrl) == 2u);
+        free(fw);
+    }
+
+    /* 11c. T6041 (Mac16,5 M4 Max: disp0 + 3 external pipes dcpext0..2 = 4 active displays),
+     *      ProMotion 120Hz/VRR & HDR10 negotiation, HPD isolation & DCP Audio InfoFrame hooks */
+    {
+        agx_power_governor_t gov;
+        CHECK(agx_power_gov_init(&gov, t6041, AGX_PWR_MODE_BALANCED));
+        agx_fw_queue_mgr_t *fw = (agx_fw_queue_mgr_t *)calloc(1u, sizeof(agx_fw_queue_mgr_t));
+        CHECK(fw != NULL);
+        CHECK(agx_fw_queue_mgr_init(fw, t6041, NULL) == AGX_FW_OK);
+
+        agx_wddm_adapter_ctrl_t ctrl;
+        CHECK(agx_wddm_ctrl_init(&ctrl, t6041, &gov, fw, NULL,
+                                 3456u, 2234u, 120u, 1000000ULL));
+
+        test_audio_hook_log_t alog;
+        memset(&alog, 0, sizeof(alog));
+        agx_dcp_audio_hooks_t ahooks = {
+            .ctx                = &alog,
+            .on_audio_infoframe = test_on_audio_infoframe
+        };
+        CHECK(agx_wddm_register_audio_hooks(&ctrl, &ahooks));
+
+        /* Connect all 3 external displays (4 concurrent displays total!) */
+        CHECK(agx_wddm_notify_target_hotplug(&ctrl, AGX_TARGET_EXTERNAL_0, true,
+                                             AGX_TARGET_KIND_EXTERNAL_DP,
+                                             3840u, 2160u, 120u, true, true));
+        CHECK(alog.events == 1u && alog.last_target_id == AGX_TARGET_EXTERNAL_0 &&
+              alog.last_connected &&
+              alog.last_sample_rate_hz == 48000u && alog.last_channels == 2u);
+
+        CHECK(agx_wddm_notify_target_hotplug(&ctrl, AGX_TARGET_EXTERNAL_1, true,
+                                             AGX_TARGET_KIND_EXTERNAL_HDMI,
+                                             2560u, 1440u, 60u, false, false));
+        CHECK(agx_wddm_notify_target_hotplug(&ctrl, AGX_TARGET_EXTERNAL_2, true,
+                                             AGX_TARGET_KIND_EXTERNAL_DP,
+                                             1920u, 1080u, 120u, true, false));
+        CHECK(agx_wddm_get_connected_target_count(&ctrl) == 4u);
+
+        for (uint32_t i = 0u; i < 4u; ++i) {
+            CHECK(agx_wddm_validate_vidpn_path(&ctrl, i, i));
+        }
+
+        /* ProMotion 120Hz/VRR & HDR10 negotiation per child */
+        CHECK(agx_wddm_set_target_mode(&ctrl, AGX_TARGET_INTERNAL_EDP, 3456u, 2234u, 120u, true));
+        CHECK(agx_wddm_set_target_mode(&ctrl, AGX_TARGET_INTERNAL_EDP, 3456u, 2234u, 48u, true));
+        CHECK(!agx_wddm_set_target_mode(&ctrl, AGX_TARGET_INTERNAL_EDP, 3456u, 2234u, 240u, false));
+
+        /* Target 1 (4K@120 VRR+HDR): accepts 4K@120 HDR and 1440p@60 SDR; rejects 4K@144 */
+        CHECK(agx_wddm_set_target_mode(&ctrl, AGX_TARGET_EXTERNAL_0, 3840u, 2160u, 120u, true));
+        agx_wddm_display_target_t st1;
+        CHECK(agx_wddm_get_target_state(&ctrl, AGX_TARGET_EXTERNAL_0, &st1));
+        CHECK(st1.hdr_active && st1.bpc == 10u && st1.hpd.link_trained &&
+              st1.hpd.link_rate_mbps >= AGX_DP_RATE_HBR3);
+        CHECK(!agx_wddm_set_target_mode(&ctrl, AGX_TARGET_EXTERNAL_0, 3840u, 2160u, 144u, true));
+
+        /* Target 2 (1440p@60 SDR HDMI): accepts 1440p@60 SDR; fails closed on HDR or 120 Hz! */
+        CHECK(agx_wddm_set_target_mode(&ctrl, AGX_TARGET_EXTERNAL_1, 2560u, 1440u, 60u, false));
+        CHECK(!agx_wddm_set_target_mode(&ctrl, AGX_TARGET_EXTERNAL_1, 2560u, 1440u, 60u, true));
+        CHECK(!agx_wddm_set_target_mode(&ctrl, AGX_TARGET_EXTERNAL_1, 2560u, 1440u, 120u, false));
+
+        /* Update Target 1 DCP Audio InfoFrame to 192 kHz 8ch 24-bit L-PCM */
+        CHECK(agx_wddm_update_target_audio_infoframe(&ctrl, AGX_TARGET_EXTERNAL_0,
+                                                     192000u, 8u, 24u, 0x13u));
+        CHECK(alog.last_target_id == AGX_TARGET_EXTERNAL_0 &&
+              alog.last_sample_rate_hz == 192000u && alog.last_channels == 8u &&
+              alog.last_ca_byte == 0x13u);
+        /* Fail-closed audio infoframe on Target 0 (internal), invalid ID, or bad rate */
+        CHECK(!agx_wddm_update_target_audio_infoframe(&ctrl, AGX_TARGET_INTERNAL_EDP,
+                                                      48000u, 2u, 16u, 0x00u));
+        CHECK(!agx_wddm_update_target_audio_infoframe(&ctrl, AGX_KMDOD_MAX_CHILDREN,
+                                                      48000u, 2u, 16u, 0x00u));
+        CHECK(!agx_wddm_update_target_audio_infoframe(&ctrl, AGX_TARGET_EXTERNAL_0,
+                                                      12345u, 2u, 16u, 0x00u));
+
+        /* Unplug Target 2 (HDMI): Target 0, Target 1, Target 3 stay 100% untouched */
+        CHECK(agx_wddm_notify_target_hotplug(&ctrl, AGX_TARGET_EXTERNAL_1, false,
+                                             AGX_TARGET_KIND_EXTERNAL_HDMI,
+                                             0u, 0u, 0u, false, false));
+        CHECK(alog.last_target_id == AGX_TARGET_EXTERNAL_1 && !alog.last_connected);
+        CHECK(agx_wddm_get_connected_target_count(&ctrl) == 3u);
+        CHECK(!agx_wddm_validate_vidpn_path(&ctrl, 2u, 2u));
+        CHECK(!agx_wddm_set_target_mode(&ctrl, AGX_TARGET_EXTERNAL_1, 1920u, 1080u, 60u, false));
+        CHECK(!agx_wddm_update_target_audio_infoframe(&ctrl, AGX_TARGET_EXTERNAL_1,
+                                                      48000u, 2u, 16u, 0x00u));
+
+        agx_wddm_display_target_t st0, st3;
+        CHECK(agx_wddm_get_target_state(&ctrl, AGX_TARGET_INTERNAL_EDP, &st0));
+        CHECK(agx_wddm_get_target_state(&ctrl, AGX_TARGET_EXTERNAL_0, &st1));
+        CHECK(agx_wddm_get_target_state(&ctrl, AGX_TARGET_EXTERNAL_2, &st3));
+        CHECK(st0.connected && st0.active && st0.width == 3456u && st0.hdr_active);
+        CHECK(st1.connected && st1.active && st1.width == 3840u && st1.refresh_hz == 120u);
+        CHECK(st3.connected && st3.active && st3.width == 1920u && st3.refresh_hz == 120u);
+
+        free(fw);
+    }
+
+    printf("[MULTI-DISPLAY M8d] 4-child VidPn, HPD connect/disconnect, ProMotion/HDR & DCP audio hooks verified OK\n");
+    ++g_tests_passed;
+}
+
 int main(void) {
     test_fw_queues_and_doorbell();
     test_tdr_hang_recovery();
@@ -2476,8 +2704,9 @@ int main(void) {
     test_dwm_shaders_and_d3d12_umd_pipeline();
     test_asahi_drm_bridge_and_ext_dp_target();
     test_security_fuzzing_and_boundary_hardening();
+    test_multichild_vidpn_hpd_promotion_hdr_and_audio();
 
-    printf("ALL %u APPLE-AGX PHASE 3.5+ (3D QUEUE/BATCH/TVB/TDR/DIRECTFLIP/VSYNC/BRIGHTNESS/WDDM/DWM-SHADERS/D3D12-UMD/ASAHI-DRM/EXT-DP/SECURITY) TEST SUITES PASSED (0 errors)\n",
+    printf("ALL %u APPLE-AGX PHASE 3.5+ (3D QUEUE/BATCH/TVB/TDR/DIRECTFLIP/VSYNC/BRIGHTNESS/WDDM/DWM-SHADERS/D3D12-UMD/ASAHI-DRM/EXT-DP/MULTI-DISPLAY-M8d/SECURITY) TEST SUITES PASSED (0 errors)\n",
            g_tests_passed);
     return 0;
 }

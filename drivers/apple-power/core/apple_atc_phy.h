@@ -7,7 +7,7 @@
  *   - T8103 (M1):         atc-phy0 @ 0x383000000, atc-phy1 @ 0x503000000
  *   - T8112 (M2 Air):     atc-phy0 @ 0x383000000, atc-phy1 @ 0x503000000
  *   - T6020/T6021 (M2 P/M): atc-phy0..2 @ 0x383/0x503/0x683000000
- *   - T8132 (M4):         atc-phy0..1 @ 0x383/0x38B000000
+ *   - T8132 (M4):         atc-phy0 @ 0x403000000, atc-phy1 @ 0x40B000000 (Mac16,13 live IODT)
  *   - T6040 (M4 Pro):     atc-phy0..2 @ 0x383/0x38B/0x393000000
  *   - T6041 (M4 Max):     atc-phy0..3 @ 0x383/0x38B/0x393/0x39B000000
  *
@@ -38,7 +38,8 @@ extern "C" {
  * ========================================================================== */
 #define APPLE_ATC_MAX_PORTS              4u
 #define APPLE_ATC_MMIO_DEFAULT_SIZE      0x40000ULL
-#define APPLE_ATC_MMIO_MIN_SIZE          0x0120ULL
+#define APPLE_ATC_T8132_CORE_MMIO_SIZE   0x58000ULL
+#define APPLE_ATC_MMIO_MIN_SIZE          0x20200ULL
 #define APPLE_ATC_POLL_MAX_ITERS         250u  /* 250 * 10 us = 2.5 ms bounded max */
 #define APPLE_ATC_POLL_STEP_US           10u
 #define APPLE_DP_ALTMODE_STATUS_VERSION  1u
@@ -54,8 +55,8 @@ extern "C" {
 #define APPLE_ATC_T602X_PHY1_BASE        0x503000000ULL
 #define APPLE_ATC_T602X_PHY2_BASE        0x683000000ULL
 
-#define APPLE_ATC_T8132_PHY0_BASE        0x383000000ULL
-#define APPLE_ATC_T8132_PHY1_BASE        0x38B000000ULL
+#define APPLE_ATC_T8132_PHY0_BASE        0x403000000ULL /* Live Mac16,13 atc-phy0 core */
+#define APPLE_ATC_T8132_PHY1_BASE        0x40B000000ULL /* Live Mac16,13 atc-phy1 core */
 
 #define APPLE_ATC_T6041_PHY0_BASE        0x383000000ULL
 #define APPLE_ATC_T6041_PHY1_BASE        0x38B000000ULL
@@ -66,23 +67,36 @@ extern "C" {
 #define APPLE_ATC_T8112_LPDPTX0_BASE     0x382A90000ULL
 #define APPLE_ATC_T8112_LPDPTX1_BASE     0x502A90000ULL
 #define APPLE_ATC_T602X_LPDPTX2_BASE     0x682A90000ULL
+#define APPLE_ATC_T8132_LPDPTX0_BASE     0x402A90000ULL /* Live Mac16,13 atc-phy0 LPDPTX */
+#define APPLE_ATC_T8132_LPDPTX1_BASE     0x40AA90000ULL /* Live Mac16,13 atc-phy1 LPDPTX */
 #define APPLE_ATC_T6041_LPDPTX0_BASE     0x382A90000ULL
 #define APPLE_ATC_T6041_LPDPTX1_BASE     0x38AA90000ULL
 #define APPLE_ATC_T6041_LPDPTX2_BASE     0x392A90000ULL
 #define APPLE_ATC_T6041_LPDPTX3_BASE     0x39AA90000ULL
 
 /* ==========================================================================
- * Apple ATC-PHY Hardware Register Map (within Core MMIO Aperture)
+ * Real Apple Silicon ATC-PHY ACIOPHY / Pipehandler Register Map (+0x20000)
  * ========================================================================== */
-#define APPLE_ATC_REG_POWER_CTRL         0x0000u
-#define APPLE_ATC_REG_POWER_STATUS       0x0004u
-#define APPLE_ATC_REG_LANE_MODE          0x0048u /* Asahi ACIOPHY_LANE_MODE */
-#define APPLE_ATC_REG_CROSSBAR           0x004Cu /* Asahi ACIOPHY_CROSSBAR */
-#define APPLE_ATC_REG_LANE_SWAP          0x0050u /* CC1/CC2 polarity & lane swap */
-#define APPLE_ATC_REG_DP_AUX_CTRL        0x0100u /* DisplayPort AUX / SBU1-SBU2 mux */
-#define APPLE_ATC_REG_DP_HPD_CTRL        0x0104u /* DisplayPort HPD level & IRQ pulse */
-#define APPLE_ATC_REG_DP_LINK_CFG        0x0108u /* DP lanes, link rate & pin assignment */
-#define APPLE_ATC_REG_PIPE_STATUS        0x0110u /* Crossbar & pipe lock status */
+#define APPLE_ATC_REG_ACIOPHY_BASE         0x20000u /* ACIOPHY aperture inside core BAR */
+#define APPLE_ATC_REG_POWER_CTRL           0x20000u
+#define APPLE_ATC_REG_POWER_STATUS         0x20004u
+#define APPLE_ATC_REG_CROSSBAR             0x20008u /* ACIOPHY_CROSSBAR */
+#define APPLE_ATC_REG_ACIOPHY_CROSSBAR     APPLE_ATC_REG_CROSSBAR
+#define APPLE_ATC_REG_PIPEHANDLER_MUX_CTRL 0x2000Cu /* PIPEHANDLER_MUX_CTRL */
+#define APPLE_ATC_REG_LANE_MODE            0x20048u /* ACIOPHY_LANE_MODE */
+#define APPLE_ATC_REG_LANE_SWAP            0x20050u /* CC1/CC2 polarity & lane swap */
+#define APPLE_ATC_REG_DP_AUX_CTRL          0x20100u /* DisplayPort AUX / SBU1-SBU2 mux */
+#define APPLE_ATC_REG_DP_HPD_CTRL          0x20104u /* DisplayPort HPD level & IRQ pulse */
+#define APPLE_ATC_REG_DP_LINK_CFG          0x20108u /* DP lanes, link rate & pin assignment */
+#define APPLE_ATC_REG_PIPE_STATUS          0x20110u /* Crossbar & pipe lock status */
+
+/* PIPEHANDLER_MUX_CTRL (0x2000C) values (matching Apple Silicon pipehandler) */
+#define APPLE_ATC_PIPEHANDLER_MUX_OFF      0x00u
+#define APPLE_ATC_PIPEHANDLER_MUX_USB3     0x08u
+#define APPLE_ATC_PIPEHANDLER_MUX_DP       0x10u
+#define APPLE_ATC_PIPEHANDLER_MUX_USB4     0x11u
+#define APPLE_ATC_PIPEHANDLER_MUX_USB3_DP  0x18u
+#define APPLE_ATC_PIPEHANDLER_MUX_DUMMY    0x22u
 
 /* POWER_CTRL (0x0000) bits */
 #define APPLE_ATC_PWR_PHY_EN             (1u << 0)
@@ -280,7 +294,8 @@ typedef struct {
     apple_atc_mmio_ops_t      ops;
     bool                      initialized;
     bool                      mmio_available;
-    bool                      mmio_protected; /* Tether / debug port guard: ZERO MMIO writes */
+    bool                      mmio_protected; /* Tether / debug port guard: ZERO MMIO reads/writes */
+    bool                      monitor_only;   /* Passive/monitor mode: ZERO MMIO writes */
     bool                      powered_on;
     apple_atc_mode_t          mode;
     apple_atc_orientation_t   orientation;
@@ -340,9 +355,23 @@ apple_atc_status_t apple_atc_phy_init_protected(apple_atc_phy_t *phy,
                                                 uint8_t port_index,
                                                 const apple_atc_mmio_ops_t *ops);
 
+/*
+ * Initialize a non-Port-0 ATC-PHY port in monitor-only mode: permits passive state
+ * tracking (and optional reads) while gating ALL real MMIO writes safely behind
+ * !monitor_only until explicitly enabled.
+ */
+apple_atc_status_t apple_atc_phy_init_monitor_only(apple_atc_phy_t *phy,
+                                                   apple_soc_id_t soc_id,
+                                                   uint8_t port_index,
+                                                   const apple_atc_mmio_ops_t *ops);
+
 /* Dynamically toggle tether/MMIO protection on an initialized ATC-PHY instance. */
 apple_atc_status_t apple_atc_phy_set_protected(apple_atc_phy_t *phy,
                                                bool protected_port);
+
+/* Toggle monitor-only write gating on an initialized ATC-PHY instance (false -> allow MMIO writes if !mmio_protected). */
+apple_atc_status_t apple_atc_phy_set_monitor_only(apple_atc_phy_t *phy,
+                                                  bool monitor_only);
 
 /* Configure crossbar mux mode, CC1/CC2 orientation, DP pin assignment, link rate & AUX. */
 apple_atc_status_t apple_atc_phy_configure(apple_atc_phy_t *phy,

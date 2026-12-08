@@ -10,10 +10,10 @@
 ; Matches:
 ;   - PCI\VEN_14E4&DEV_4425 : Broadcom BCM4378 B1 WLAN (M1 / M1 Pro / M1 Max)
 ;   - PCI\VEN_14E4&DEV_4433 : Broadcom BCM4387 C2 WLAN (M2 Air Mac14,2 / M1-M2 Pro/Max)
-;   - PCI\VEN_14E4&DEV_4434 : Broadcom BCM4388 WLAN    (M2 / M3 / M4 Max Mac16,5)
+;   - PCI\VEN_14E4&DEV_4434 : Broadcom BCM4388 WLAN    (M2 / M3 / M4 Mac16,5 & Mac16,13)
 ;   - PCI\VEN_14E4&DEV_5F69 : Broadcom BCM4378 Bluetooth PCIe (M1)
 ;   - PCI\VEN_14E4&DEV_5F71 : Broadcom BCM4387 Bluetooth PCIe (M2 Air / Pro / Max)
-;   - PCI\VEN_14E4&DEV_5F72 : Broadcom BCM4388 Bluetooth PCIe (M2 / M3 / M4 Max Mac16,5)
+;   - PCI\VEN_14E4&DEV_5F72 : Broadcom BCM4388 Bluetooth PCIe (M2 / M3 / M4 Mac16,5 & Mac16,13)
 ;   - ACPI\APPL000A / ACPI\BCM4378* / ACPI\BCM4387* / ACPI\BCM4388* : ACPI/UART fallbacks
 ;
 
@@ -22,7 +22,7 @@ Signature   = "$WINDOWS NT$"
 Class       = Net
 ClassGuid   = {4d36e972-e325-11ce-bfc1-08002be10318}
 Provider    = %ProviderName%
-DriverVer   = 12/07/2026,1.0.0.23
+DriverVer   = 12/08/2026,1.0.0.24
 CatalogFile = AppleWlanBt.cat
 PnpLockdown = 1
 

@@ -200,6 +200,50 @@ apple_aud_status_t apple_audio_downmix_aop_3ch_f32_to_q31(
     int32_t gain_q30,
     bool muted);
 
+/* Pure-integer (0 FPU) Apple AOP 3-mic Delay-and-Sum + Fixed-Point GSC NLMS Beamformer */
+#define APPLE_AOP_MAX_DELAY  8U
+#define APPLE_AOP_NLMS_TAPS  16U
+
+typedef struct {
+    uint32_t sample_rate_hz;
+    uint32_t delay_samples[APPLE_AUDIO_MAX_DMIC_CH];
+    int32_t  delay_line[APPLE_AUDIO_MAX_DMIC_CH][APPLE_AOP_MAX_DELAY];
+    uint32_t delay_idx;
+    int32_t  dc_ema_q31[APPLE_AUDIO_MAX_DMIC_CH];
+    int32_t  xref0_hist[APPLE_AOP_NLMS_TAPS];
+    int32_t  xref1_hist[APPLE_AOP_NLMS_TAPS];
+    int32_t  w0_q30[APPLE_AOP_NLMS_TAPS];
+    int32_t  w1_q30[APPLE_AOP_NLMS_TAPS];
+    uint32_t hist_idx;
+    bool     nlms_enabled;
+    uint64_t frames_processed;
+} apple_aop_beamformer_t;
+
+apple_aud_status_t apple_aop_beamformer_init(apple_aop_beamformer_t *bf,
+                                             uint32_t sample_rate_hz);
+void apple_aop_beamformer_reset(apple_aop_beamformer_t *bf);
+apple_aud_status_t apple_aop_beamformer_set_delays(apple_aop_beamformer_t *bf,
+                                                   uint32_t d0,
+                                                   uint32_t d1,
+                                                   uint32_t d2,
+                                                   bool nlms_enabled);
+apple_aud_status_t apple_aop_beamformer_process_f32_to_pcm16(
+    apple_aop_beamformer_t *bf,
+    const uint32_t *in_3ch_f32_bits,
+    int16_t *out_pcm16,
+    uint32_t num_frames,
+    uint32_t out_channels,
+    int32_t gain_q30,
+    bool muted);
+apple_aud_status_t apple_aop_beamformer_process_f32_to_q31(
+    apple_aop_beamformer_t *bf,
+    const uint32_t *in_3ch_f32_bits,
+    int32_t *out_q31,
+    uint32_t num_frames,
+    uint32_t out_channels,
+    int32_t gain_q30,
+    bool muted);
+
 /* Route stereo IEEE-754 float32 (passed as uint32_t bit patterns, zero FPU!) into all
  * SoC speaker channels through the mandatory per-channel protection DSP chain.
  */

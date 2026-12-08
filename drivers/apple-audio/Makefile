@@ -6,6 +6,7 @@ TEST_DIR := tests
 
 CORE_SRCS := \
 	$(CORE_DIR)/apple_admac.c \
+	$(CORE_DIR)/apple_audio_iop.c \
 	$(CORE_DIR)/apple_mca.c \
 	$(CORE_DIR)/apple_codecs.c \
 	$(CORE_DIR)/apple_speaker_dsp.c

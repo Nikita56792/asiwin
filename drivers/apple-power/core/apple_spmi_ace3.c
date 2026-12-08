@@ -91,6 +91,18 @@ bool apple_spmi_is_known_mmio_base(uint64_t phys_base, apple_spmi_gen_t *out_gen
     return false;
 }
 
+bool apple_spmi_is_aux_mmio_base(uint64_t phys_base)
+{
+    return (phys_base == APPLE_SPMI_T6041_NUB_A0_AUX1_BASE ||
+            phys_base == APPLE_SPMI_T6041_NUB_A0_AUX2_BASE ||
+            phys_base == APPLE_SPMI_T6041_NUB_A1_AUX1_BASE ||
+            phys_base == APPLE_SPMI_T6041_NUB_A1_AUX2_BASE ||
+            phys_base == APPLE_SPMI_T8132_NUB_A0_AUX1_BASE ||
+            phys_base == APPLE_SPMI_T8132_NUB_A0_AUX2_BASE ||
+            phys_base == APPLE_SPMI_T8132_NUB_A1_AUX1_BASE ||
+            phys_base == APPLE_SPMI_T8132_NUB_A1_AUX2_BASE);
+}
+
 const apple_ace3_hpm_desc_t *apple_ace3_get_t604x_hpm_table(size_t *out_count)
 {
     if (out_count != NULL) {

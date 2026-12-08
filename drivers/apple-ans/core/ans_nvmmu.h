@@ -31,6 +31,7 @@ extern "C" {
 #define ANS_NVME_ACQ                  0x0030u
 #define ANS_NVME_DB_ACQ               0x1004u
 #define ANS_NVME_DB_IOCQ              0x100cu
+#define ANS_NVME_DB_IOCQ_N(qid)       (0x1004u + ((uint32_t)(qid) * 8u))
 #define ANS_NVME_IOQ_CMDS             0x1200u /* T8132/T6041 IOQ workaround */
 #define ANS_NVME_IOQ_CQES             0x1208u /* T8132/T6041 IOQ workaround */
 #define ANS_NVME_MAX_PEND             0x1210u
@@ -44,6 +45,7 @@ extern "C" {
 #define ANS_NVME_LINEAR_SQ_EN         (1u << 0)
 #define ANS_NVME_DB_LINEAR_ASQ        0x2490cu
 #define ANS_NVME_DB_LINEAR_IOSQ       0x24910u
+#define ANS_NVME_DB_LINEAR_IOSQ_N(qid) (0x24910u + (((uint32_t)(qid) - 1u) * 4u))
 #define ANS_NVMMU_NUM                 0x28100u
 #define ANS_NVMMU_ASQ_BASE            0x28108u
 #define ANS_NVMMU_IOSQ_BASE           0x28110u
@@ -86,6 +88,7 @@ extern "C" {
 #define ANS_NVME_DSM_MAX_RANGES       256u      /* 256 * 16B = 4096B (single PRP1 page) */
 #define ANS_NVME_RW_FUA               (1u << 30) /* Force Unit Access (CDW12[30]) */
 #define ANS_NVME_FEAT_VOLATILE_WC     0x06u     /* Volatile Write Cache feature ID */
+#define ANS_NVME_FEAT_NUM_QUEUES      0x07u     /* Number of Queues feature ID */
 
 #define ANS_NVME_CNS_NAMESPACE        0x00u
 #define ANS_NVME_CNS_CONTROLLER       0x01u
@@ -98,6 +101,8 @@ extern "C" {
 /* Queue & 4 KiB PRP constants (native 4 KiB page match with Windows) */
 #define ANS_QUEUE_ADMIN               0u
 #define ANS_QUEUE_IO                  1u
+#define ANS_MAX_IO_QUEUES             8u
+#define ANS_TOTAL_QUEUES              (1u + ANS_MAX_IO_QUEUES) /* 0=Admin, 1..8=I/O */
 #define ANS_QUEUE_ALIGN               16384u
 #define ANS_ADMIN_QUEUE_DEPTH         64u
 #define ANS_IO_QUEUE_DEPTH            64u
@@ -303,8 +308,12 @@ typedef struct ans_nvme_ctrl {
     const ans_mmio_ops_t    *ops;
     void                    *ctx;
     ans_rtkit_t             *rtkit; /* Optional; serviced during waits */
-    ans_nvme_queue_t         q[2];  /* 0 = Admin, 1 = I/O */
+    ans_nvme_queue_t         q[ANS_TOTAL_QUEUES]; /* 0 = Admin, 1..ANS_MAX_IO_QUEUES = I/O */
     ans_nvme_stats_t         stats;
+    uint32_t                 requested_io_queues;
+    uint32_t                 active_io_queues;
+    uint32_t                 mqes_depth;
+    uint32_t                 num_queues_hw;
     uint32_t                 cap_timeout_ms;
     uint32_t                 last_csts;
     uint32_t                 init_intms;
@@ -326,6 +335,16 @@ ans_nvme_status_t ans_nvme_init(ans_nvme_ctrl_t *ctrl,
                                 const ans_mmio_ops_t *ops, void *ctx,
                                 ans_rtkit_t *rtkit,
                                 const ans_nvme_queue_t queues[2]);
+
+ans_nvme_status_t ans_nvme_init_mq(ans_nvme_ctrl_t *ctrl,
+                                   const ans_soc_profile_t *profile,
+                                   const ans_mmio_ops_t *ops, void *ctx,
+                                   ans_rtkit_t *rtkit,
+                                   const ans_nvme_queue_t *queues,
+                                   uint32_t queue_count);
+
+uint32_t ans_nvme_active_io_queues(const ans_nvme_ctrl_t *ctrl);
+uint64_t ans_nvme_total_outstanding(const ans_nvme_ctrl_t *ctrl);
 
 ans_nvme_status_t ans_nvme_enable(ans_nvme_ctrl_t *ctrl, uint32_t timeout_us);
 ans_nvme_status_t ans_nvme_create_io_queues(ans_nvme_ctrl_t *ctrl, uint32_t timeout_us);

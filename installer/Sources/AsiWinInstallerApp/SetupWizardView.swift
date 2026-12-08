@@ -79,8 +79,8 @@ struct WelcomeStepView: View {
                                 "\(assets.signedDriverCount)/\(AssetInventory.expectedSignedDriverCount) драйверов",
                                 systemImage: assets.hasCompleteDriverSet ? "checkmark.circle" : "exclamationmark.circle"
                             )
-                            if assets.vulkanIcdPresent {
-                                Label("Vulkan ICD", systemImage: "checkmark.circle")
+                            if assets.hasAnyVulkanIcd {
+                                Label(assets.borealisVulkanIcdPresent ? "Borealis Vulkan" : "Vulkan ICD", systemImage: "checkmark.circle")
                             }
                             if assets.firmwarePackValid {
                                 Label("Прошивки", systemImage: "checkmark.circle")
@@ -325,7 +325,7 @@ struct ConfirmStepView: View {
                 summaryRow(
                     icon: "shippingbox",
                     label: "Автоустановка",
-                    value: "\(AssetInventory.expectedSignedDriverCount) драйверов Apple Silicon (вкл. AppleBt) · Vulkan ICD · Прошивки · BootGuard · Авто-возврат ASIWIN_TMP"
+                    value: "\(AssetInventory.expectedSignedDriverCount) драйверов Apple Silicon (вкл. AppleBt, AppleMedia+MFT, AppleAne) · AppleAgxWddm/Borealis UMDs · Прошивки · BootGuard · Авто-возврат ASIWIN_TMP"
                 )
             }
             .background(

@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Native macOS ARM64 LLVM (CLANGDWARF) build script for AsiWinPkg -> ASI_WIN_EFI.fd
 # Usage:
-#   ./build_uefi.sh [--soc qemu-virt|t6041|t8112|t8132] [--pl011|--hvc] [--no-selftest] [DEBUG|RELEASE]
+#   ./build_uefi.sh [--soc qemu-virt|t6041|t8112|t8132] [--pl011|--hvc] [--no-selftest] [--secure-boot] [--no-tpm2] [DEBUG|RELEASE]
 set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -12,6 +12,8 @@ source "$REPO_ROOT/tools/env.sh"
 SOC="QEMU_VIRT"
 CONSOLE_MODE=""
 SELFTEST="TRUE"
+SECURE_BOOT="FALSE"
+TPM2_ENABLE="TRUE"
 TARGET="DEBUG"
 
 while [ $# -gt 0 ]; do
@@ -29,8 +31,10 @@ while [ $# -gt 0 ]; do
         --pl011)       CONSOLE_MODE="TRUE" ;;
         --hvc)         CONSOLE_MODE="FALSE" ;;
         --no-selftest) SELFTEST="FALSE" ;;
+        --secure-boot) SECURE_BOOT="TRUE" ;;
+        --no-tpm2)     TPM2_ENABLE="FALSE" ;;
         DEBUG|RELEASE|NOOPT) TARGET="$1" ;;
-        *) echo "Usage: $0 [--soc qemu-virt|t6041|t8112|t8132] [--pl011|--hvc] [--no-selftest] [DEBUG|RELEASE]" >&2; exit 2 ;;
+        *) echo "Usage: $0 [--soc qemu-virt|t6041|t8112|t8132] [--pl011|--hvc] [--no-selftest] [--secure-boot] [--no-tpm2] [DEBUG|RELEASE]" >&2; exit 2 ;;
     esac
     shift
 done
@@ -59,10 +63,11 @@ export CLANG_HOST_BIN=""
 export IASL_PREFIX="$BREW_PREFIX/bin/"
 export PYTHON_COMMAND="${PYTHON_COMMAND:-python3}"
 
-# Separate WORKSPACE per SoC/console profile on APFS dev volume (no spaces)
+# Separate WORKSPACE per SoC/console/security profile on APFS dev volume (no spaces)
 SOC_SLUG="$(echo "$SOC" | tr '[:upper:]' '[:lower:]')"
 CON_SLUG=$([ "$CONSOLE_MODE" = "TRUE" ] && echo "pl011" || echo "hvc")
-export WORKSPACE="$W11_DEV/edk2/ws-${SOC_SLUG}-${CON_SLUG}"
+SB_SLUG=$([ "$SECURE_BOOT" = "TRUE" ] && echo "-sb" || echo "")
+export WORKSPACE="$W11_DEV/edk2/ws-${SOC_SLUG}-${CON_SLUG}${SB_SLUG}"
 mkdir -p "$WORKSPACE" "$W11_DEV/edk2/out" "$SCRIPT_DIR/build"
 
 # Symlink EDK2 packages into WORKSPACE so FDF !include directives resolve cleanly
@@ -89,16 +94,18 @@ if [ ! -x "$EDK2_DIR/BaseTools/Source/C/bin/GenFw" ]; then
     make -C BaseTools -j"$NCPU" >/dev/null
 fi
 
-LOG_FILE="$W11_DEV/edk2/out/build-${SOC_SLUG}-${CON_SLUG}-${TARGET}.log"
+LOG_FILE="$W11_DEV/edk2/out/build-${SOC_SLUG}-${CON_SLUG}${SB_SLUG}-${TARGET}.log"
 T0="$(python3 -c 'import time; print(time.monotonic())')"
 
-echo "=== Building AsiWinPkg (SOC=$SOC CONSOLE_PL011=$CONSOLE_MODE SELFTEST=$SELFTEST TARGET=$TARGET TOOLCHAIN=$TOOLCHAIN JOBS=$NCPU) ==="
+echo "=== Building AsiWinPkg (SOC=$SOC CONSOLE_PL011=$CONSOLE_MODE SELFTEST=$SELFTEST SECURE_BOOT=$SECURE_BOOT TPM2=$TPM2_ENABLE TARGET=$TARGET TOOLCHAIN=$TOOLCHAIN JOBS=$NCPU) ==="
 build -a AARCH64 -t "$TOOLCHAIN" -b "$TARGET" \
       -p AsiWinPkg/AsiWinPkg.dsc \
       -n "$NCPU" \
       -D "ASI_SOC=$SOC" \
       -D "ASI_CONSOLE_PL011=$CONSOLE_MODE" \
       -D "ASI_VGIC_SELFTEST=$SELFTEST" \
+      -D "SECURE_BOOT_ENABLE=$SECURE_BOOT" \
+      -D "TPM2_ENABLE=$TPM2_ENABLE" \
       2>&1 | tee "$LOG_FILE"
 
 T1="$(python3 -c 'import time; print(time.monotonic())')"
@@ -123,7 +130,7 @@ if [ $((16#$ISIZE)) -ne "$FD_SIZE" ]; then
     exit 1
 fi
 
-FD_OUT="$W11_DEV/edk2/out/ASI_WIN_EFI-${SOC_SLUG}-${CON_SLUG}.fd"
+FD_OUT="$W11_DEV/edk2/out/ASI_WIN_EFI-${SOC_SLUG}-${CON_SLUG}${SB_SLUG}.fd"
 cp "$FD_SRC" "$FD_OUT"
 cp "$FD_SRC" "$SCRIPT_DIR/build/ASI_WIN_EFI.fd"
 

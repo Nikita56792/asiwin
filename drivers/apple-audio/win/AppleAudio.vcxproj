@@ -49,6 +49,7 @@
   <ItemGroup>
     <ClCompile Include="apple_audio_acx.c" />
     <ClCompile Include="..\core\apple_admac.c" />
+    <ClCompile Include="..\core\apple_audio_iop.c" />
     <ClCompile Include="..\core\apple_mca.c" />
     <ClCompile Include="..\core\apple_codecs.c" />
     <ClCompile Include="..\core\apple_speaker_dsp.c" />
@@ -57,6 +58,7 @@
     <ClInclude Include="apple_audio_acx.h" />
     <ClInclude Include="..\core\apple_audio_hal.h" />
     <ClInclude Include="..\core\apple_admac.h" />
+    <ClInclude Include="..\core\apple_audio_iop.h" />
     <ClInclude Include="..\core\apple_mca.h" />
     <ClInclude Include="..\core\apple_codecs.h" />
     <ClInclude Include="..\core\apple_speaker_dsp.h" />

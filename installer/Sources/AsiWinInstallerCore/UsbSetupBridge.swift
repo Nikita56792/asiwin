@@ -1215,10 +1215,22 @@ public final class UsbSetupController: ObservableObject {
                   asiwin_run_cancellable 1 0 "$QCOW2_HELPER" convert -p -f qcow2 -O raw "$OP_SRC" /Volumes/WIN11
                   ;;
                 stage_bundle)
-                  echo "[OP] Копирование прошивок, драйверов, Vulkan ICD и загрузчика ASIBOOT0..."
+                  echo "[OP] Копирование прошивок, драйверов (10 WDK + AppleAgxWddm), Borealis UMDs/Vulkan ICD и загрузчика ASIBOOT0..."
                   /bin/mkdir -p /Volumes/ASIWIN_TMP/AsiWinStaging /Volumes/ASIWIN_TMP/AsiWinStaging/Tools /Volumes/WINESP/EFI/ASIWIN /Volumes/WINESP/m1n1
                   [[ -d "$OP_BUNDLE/firmware-pack" ]] && /bin/cp -R "$OP_BUNDLE/firmware-pack" /Volumes/ASIWIN_TMP/AsiWinStaging/Firmware
                   [[ -d "$OP_BUNDLE/wdk-signed" ]] && /bin/cp -R "$OP_BUNDLE/wdk-signed" /Volumes/ASIWIN_TMP/AsiWinStaging/Drivers
+                  if [[ -d "$OP_BUNDLE/AppleAgxWddm" ]]; then
+                    /bin/cp -R "$OP_BUNDLE/AppleAgxWddm" /Volumes/ASIWIN_TMP/AsiWinStaging/AppleAgxWddm
+                  elif [[ -d "$OP_BUNDLE/wdk-signed/AppleAgxWddm" ]]; then
+                    /bin/cp -R "$OP_BUNDLE/wdk-signed/AppleAgxWddm" /Volumes/ASIWIN_TMP/AsiWinStaging/AppleAgxWddm
+                  fi
+                  if [[ -d "$OP_BUNDLE/borealis-umd" ]]; then
+                    /bin/cp -R "$OP_BUNDLE/borealis-umd" /Volumes/ASIWIN_TMP/AsiWinStaging/BorealisUMD
+                  elif [[ -d "$OP_BUNDLE/BorealisUMD" ]]; then
+                    /bin/cp -R "$OP_BUNDLE/BorealisUMD" /Volumes/ASIWIN_TMP/AsiWinStaging/BorealisUMD
+                  elif [[ -d "$OP_BUNDLE/wdk-signed/BorealisUMD" ]]; then
+                    /bin/cp -R "$OP_BUNDLE/wdk-signed/BorealisUMD" /Volumes/ASIWIN_TMP/AsiWinStaging/BorealisUMD
+                  fi
                   [[ -d "$OP_BUNDLE/wdk-signed/AppleAgxVk" ]] && /bin/cp -R "$OP_BUNDLE/wdk-signed/AppleAgxVk" /Volumes/ASIWIN_TMP/AsiWinStaging/VulkanICD
                   [[ -f "$OP_BUNDLE/tools/harden_windows_update.ps1" ]] && /bin/cp "$OP_BUNDLE/tools/harden_windows_update.ps1" /Volumes/ASIWIN_TMP/AsiWinStaging/harden_windows_update.ps1
                   [[ -f "$OP_BUNDLE/tools/asiwin_diag.exe" ]] && /bin/cp "$OP_BUNDLE/tools/asiwin_diag.exe" /Volumes/ASIWIN_TMP/AsiWinStaging/Tools/asiwin_diag.exe
@@ -1274,7 +1286,7 @@ public final class UsbSetupController: ObservableObject {
             params.allowLocalEndpointReuse = true
             let portObj = NWEndpoint.Port(rawValue: boundPort) ?? NWEndpoint.Port(rawValue: Self.defaultPort)!
             let l = try NWListener(using: params, on: portObj)
-            l.service = NWListener.Service(name: Host.current().localizedName ?? "AsiWin-M2", type: Self.bonjourType)
+            l.service = NWListener.Service(name: Host.current().localizedName ?? "AsiWin-Mac", type: Self.bonjourType)
 
             l.stateUpdateHandler = { [weak self] st in
                 Task { @MainActor [weak self] in
@@ -1317,7 +1329,7 @@ public final class UsbSetupController: ObservableObject {
         let allowLAN = allowLocalNetworkLock.withLock { $0 }
         let isAllowedLAN = allowLAN && UsbSetupValidator.isPrivateLANHost(remoteHost)
         guard isLinkLocal || isAllowedLAN else {
-            let resp = "HTTP/1.1 403 Forbidden\r\nContent-Type: application/json\r\nConnection: close\r\n\r\n{\"ok\":false,\"error\":\"Direct USB-C link-local or loopback only (enable Wi-Fi fallback in M2 window if needed)\"}"
+            let resp = "HTTP/1.1 403 Forbidden\r\nContent-Type: application/json\r\nConnection: close\r\n\r\n{\"ok\":false,\"error\":\"Direct USB-C link-local or loopback only (enable Wi-Fi fallback in AsiWin USB Setup window if needed)\"}"
             conn.send(content: Data(resp.utf8), completion: .contentProcessed { _ in conn.cancel() })
             return
         }

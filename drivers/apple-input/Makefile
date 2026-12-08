@@ -7,7 +7,8 @@ TEST_DIR := tests
 CORE_SRCS := \
 	$(CORE_DIR)/asi_spi_hid.c \
 	$(CORE_DIR)/asi_dockchannel_mtp.c \
-	$(CORE_DIR)/asi_hid_ptp.c
+	$(CORE_DIR)/asi_hid_ptp.c \
+	$(CORE_DIR)/asi_actuator_accel.c
 
 HOST_CFLAGS := -std=c11 -Wall -Wextra -Werror -O1 -g -fsanitize=address,undefined -I$(CORE_DIR)
 ARM64_WIN_CFLAGS := --target=aarch64-pc-windows-msvc -ffreestanding -mgeneral-regs-only -std=c11 -Wall -Wextra -Werror -O2 -I$(CORE_DIR)

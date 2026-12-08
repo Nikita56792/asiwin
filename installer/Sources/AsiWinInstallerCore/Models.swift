@@ -736,6 +736,7 @@ public struct InstallOptions: Codable, Equatable, Sendable {
     public var enableExtDPPort1: Bool = false
     public var enableHardwareTSO: Bool = false
     public var enableModernStandbyS0ix: Bool = false
+    public var confirmRealMacOSVolumeGroup: Bool = false
     public var verboseCommandTracing: Bool = true
     public var customRepoRoot: String? = nil
 
@@ -841,13 +842,28 @@ public struct StageProgressState: Identifiable, Codable, Equatable, Sendable {
 public struct AssetInventory: Codable, Equatable, Sendable {
     public static let expectedSignedDriverBundles: [String] = [
         "AppleAgx",
+        "AppleAne",
         "AppleAns",
         "AppleAudio",
         "AppleBt",
         "AppleCamera",
         "AppleInput",
+        "AppleMedia",
         "ApplePower",
         "AppleWlanBt"
+    ]
+
+    public static let expectedAppleMediaCompanionDll = "AppleMediaMft.dll"
+    public static let optionalWddmDriverBundle = "AppleAgxWddm"
+    public static let expectedBorealisUmdFiles: [String] = [
+        "AuroraD3D11Triton.dll",
+        "AuroraD3D12.dll",
+        "AuroraD3D12_arm64.dll",
+        "AuroraD3D12_ec.dll",
+        "vulkan_asahi.dll",
+        "dxvk_d3d11.dll",
+        "dxvk_dxgi.dll",
+        "asahi_d3dkmt_icd.json"
     ]
 
     public static var expectedSignedDriverCount: Int { expectedSignedDriverBundles.count }
@@ -863,6 +879,13 @@ public struct AssetInventory: Codable, Equatable, Sendable {
     public let signedInfCount: Int
     public let appleBtInfPresent: Bool
     public let appleBtBundlePresent: Bool
+    public let appleMediaMftPresent: Bool
+    public let appleAneBundlePresent: Bool
+    public let appleAgxWddmDir: String?
+    public let appleAgxWddmPresent: Bool
+    public let borealisUmdDir: String?
+    public let borealisUmdFiles: [String]
+    public let borealisVulkanIcdPresent: Bool
     public let vulkanIcdPresent: Bool
     public let testCertPath: String?
     public let driverManifestPath: String?
@@ -873,6 +896,10 @@ public struct AssetInventory: Codable, Equatable, Sendable {
     public let firmwareCollectorPath: String?
     public let packBootScriptPath: String?
     public let asiwinDiagPath: String?
+
+    public var hasAnyVulkanIcd: Bool {
+        vulkanIcdPresent || borealisVulkanIcdPresent
+    }
 
     public var missingExpectedDriverBundles: [String] {
         guard !signedDriverNames.isEmpty else { return [] }
@@ -896,6 +923,13 @@ public struct AssetInventory: Codable, Equatable, Sendable {
         signedInfCount: Int = 0,
         appleBtInfPresent: Bool = false,
         appleBtBundlePresent: Bool = false,
+        appleMediaMftPresent: Bool = false,
+        appleAneBundlePresent: Bool = false,
+        appleAgxWddmDir: String? = nil,
+        appleAgxWddmPresent: Bool = false,
+        borealisUmdDir: String? = nil,
+        borealisUmdFiles: [String] = [],
+        borealisVulkanIcdPresent: Bool = false,
         vulkanIcdPresent: Bool,
         testCertPath: String? = nil,
         driverManifestPath: String? = nil,
@@ -918,6 +952,13 @@ public struct AssetInventory: Codable, Equatable, Sendable {
         self.signedInfCount = signedInfCount
         self.appleBtInfPresent = appleBtInfPresent
         self.appleBtBundlePresent = appleBtBundlePresent
+        self.appleMediaMftPresent = appleMediaMftPresent
+        self.appleAneBundlePresent = appleAneBundlePresent
+        self.appleAgxWddmDir = appleAgxWddmDir
+        self.appleAgxWddmPresent = appleAgxWddmPresent
+        self.borealisUmdDir = borealisUmdDir
+        self.borealisUmdFiles = borealisUmdFiles
+        self.borealisVulkanIcdPresent = borealisVulkanIcdPresent
         self.vulkanIcdPresent = vulkanIcdPresent
         self.testCertPath = testCertPath
         self.driverManifestPath = driverManifestPath
@@ -942,6 +983,13 @@ public struct AssetInventory: Codable, Equatable, Sendable {
         case signedInfCount
         case appleBtInfPresent
         case appleBtBundlePresent
+        case appleMediaMftPresent
+        case appleAneBundlePresent
+        case appleAgxWddmDir
+        case appleAgxWddmPresent
+        case borealisUmdDir
+        case borealisUmdFiles
+        case borealisVulkanIcdPresent
         case vulkanIcdPresent
         case testCertPath
         case driverManifestPath
@@ -967,6 +1015,13 @@ public struct AssetInventory: Codable, Equatable, Sendable {
         self.signedInfCount = try c.decodeIfPresent(Int.self, forKey: .signedInfCount) ?? 0
         self.appleBtInfPresent = try c.decodeIfPresent(Bool.self, forKey: .appleBtInfPresent) ?? false
         self.appleBtBundlePresent = try c.decodeIfPresent(Bool.self, forKey: .appleBtBundlePresent) ?? false
+        self.appleMediaMftPresent = try c.decodeIfPresent(Bool.self, forKey: .appleMediaMftPresent) ?? false
+        self.appleAneBundlePresent = try c.decodeIfPresent(Bool.self, forKey: .appleAneBundlePresent) ?? false
+        self.appleAgxWddmDir = try c.decodeIfPresent(String.self, forKey: .appleAgxWddmDir)
+        self.appleAgxWddmPresent = try c.decodeIfPresent(Bool.self, forKey: .appleAgxWddmPresent) ?? false
+        self.borealisUmdDir = try c.decodeIfPresent(String.self, forKey: .borealisUmdDir)
+        self.borealisUmdFiles = try c.decodeIfPresent([String].self, forKey: .borealisUmdFiles) ?? []
+        self.borealisVulkanIcdPresent = try c.decodeIfPresent(Bool.self, forKey: .borealisVulkanIcdPresent) ?? false
         self.vulkanIcdPresent = try c.decode(Bool.self, forKey: .vulkanIcdPresent)
         self.testCertPath = try c.decodeIfPresent(String.self, forKey: .testCertPath)
         self.driverManifestPath = try c.decodeIfPresent(String.self, forKey: .driverManifestPath)

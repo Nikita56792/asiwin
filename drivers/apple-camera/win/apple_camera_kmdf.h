@@ -17,7 +17,7 @@
 extern "C" {
 #endif
 
-#define APPCAM_DRIVER_VERSION_STR  L"1.0.0.8-avstream-cisp"
+#define APPCAM_DRIVER_VERSION_STR  L"1.0.0.12-avstream-cisp"
 #define APPCAM_POOL_TAG            0x6D614341u /* 'ACam' */
 
 /* Supported capture FOURCCs */
@@ -38,7 +38,16 @@ extern "C" {
 #define APPCAM_HD_NV12_BYTES       (APPCAM_HD_WIDTH * APPCAM_HD_HEIGHT * 3u / 2u)   /* 1382400 */
 #define APPCAM_HD_YUY2_BYTES       (APPCAM_HD_WIDTH * APPCAM_HD_HEIGHT * 2u)        /* 1843200 */
 
+#define APPCAM_QHD_WIDTH           2560u
+#define APPCAM_QHD_HEIGHT          1440u
+#define APPCAM_QHD_NV12_BYTES      (APPCAM_QHD_WIDTH * APPCAM_QHD_HEIGHT * 3u / 2u) /* 5529600 */
+
+#define APPCAM_MP12_WIDTH          4032u
+#define APPCAM_MP12_HEIGHT         3024u
+#define APPCAM_MP12_NV12_BYTES     (APPCAM_MP12_WIDTH * APPCAM_MP12_HEIGHT * 3u / 2u) /* 18289152 */
+
 #define APPCAM_MAX_BARS            8u
+#define APPCAM_MAX_IRQS            8u
 #define APPCAM_MAX_DMA_ALLOCS      160u
 #define APPCAM_CAPTURE_SLOT_COUNT  4u
 
@@ -66,6 +75,8 @@ extern "C" {
 #define APPCAM_REG_SENSOR_VERSION  L"CamSensorVersion"
 #define APPCAM_REG_SETFILE_LOADED  L"CamSetfileLoaded"
 #define APPCAM_REG_SOC_NAME        L"CamSocName"
+#define APPCAM_REG_CONTROL_UPDATES L"CamControlUpdates"
+#define APPCAM_REG_STILL_FRAMES    L"CamStillFramesCaptured"
 
 #ifdef __cplusplus
 }

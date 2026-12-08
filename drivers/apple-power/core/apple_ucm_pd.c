@@ -966,6 +966,55 @@ apple_pd_status_t apple_ucm_pd_handle_dp_vdm(apple_ucm_pd_port_t *port,
     return sync_st;
 }
 
+apple_pd_status_t apple_ucm_pd_tx_vdm(apple_ucm_pd_port_t *port,
+                                      uint32_t vdm_header,
+                                      const uint32_t *vdos,
+                                      uint8_t vdo_count)
+{
+    if (port == NULL || !port->initialized) {
+        return APPLE_PD_ERR_NOT_INIT;
+    }
+    if (!port->connected) {
+        return APPLE_PD_ERR_NO_PLUG;
+    }
+    if (vdo_count > APPLE_PD_VDM_MAX_VDOS || (vdo_count > 0u && vdos == NULL)) {
+        return APPLE_PD_ERR_INVALID_ARG;
+    }
+    if (port->stub_mode || port->ops.read_reg == NULL || port->ops.write_reg == NULL) {
+        return APPLE_PD_ERR_I2C;
+    }
+    if (port->mode_fourcc == APPLE_PD_MODE_DBMA) {
+        return APPLE_PD_ERR_CMD_FAIL;
+    }
+
+    /* TI TPS6598x / Apple HPM DATA1 (0x09): SOP+NumVDOs header byte + VDM header + VDOs */
+    uint8_t data1[64];
+    zero_bytes(data1, sizeof(data1));
+    data1[0] = (uint8_t)((vdo_count & 0x07u) << 4); /* SOP (0) | NumVDOs [6:4] */
+    wr_le32(&data1[1], vdm_header);
+    for (uint8_t i = 0u; i < vdo_count; i++) {
+        wr_le32(&data1[5u + ((size_t)i * 4u)], vdos[i]);
+    }
+    size_t tx_len = 5u + ((size_t)vdo_count * 4u);
+    if (port->ops.write_reg(port->ops.ctx, port->i2c_addr,
+                            APPLE_PD_REG_DATA1, data1, tx_len) != 0) {
+        return APPLE_PD_ERR_I2C;
+    }
+
+    apple_pd_status_t st = pd_send_hpm_cmd(port, APPLE_PD_CMD_SEND_VDM);
+    if (st != APPLE_PD_OK) {
+        return st;
+    }
+
+    /* If this is a VESA DP Alt-Mode Structured VDM, update local DP/ATC-PHY state as well. */
+    uint32_t svid = (vdm_header >> APPLE_PD_VDM_SVID_SHIFT) & 0xFFFFu;
+    if (svid == APPLE_PD_SVID_DISPLAYPORT && (vdm_header & APPLE_PD_VDM_STRUCTURED) != 0u) {
+        uint32_t vdo0 = (vdo_count > 0u) ? vdos[0] : 0u;
+        (void)apple_ucm_pd_handle_dp_vdm(port, vdm_header, vdo0);
+    }
+    return APPLE_PD_OK;
+}
+
 apple_pd_status_t apple_ucm_pd_get_dp_altmode_status(const apple_ucm_pd_port_t *port,
                                                      apple_power_dp_altmode_status_t *out_status)
 {

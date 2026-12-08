@@ -993,20 +993,23 @@ static void test_soc_profile_collision_detection(void) {
         CHECK(p3 != NULL && p3->id == AGX_PROFILE_G13G_T8103);
     }
 
-    /* 9g. M4 T8132 (unique size 0x3758000 at 0x204000000, HWID APG08132, IRQ 900) */
+    /* 9g. M4 T8132 (live Mac16,13 sgx 0x300000000 sz 0x4000000, HWID APG08132, AIC3 IRQ 975..999) */
     {
         const char *hwids[] = { "ACPI\\APG08132" };
-        const uint64_t m4_size = 0x3758000ULL;
+        const uint64_t m4_base = 0x300000000ULL;
+        const uint64_t m4_size = 0x4000000ULL;
         const agx_hw_profile_t *p1 = agx_hw_profile_detect(
-            hwids, 1u, NULL, 0u, &shared_m1_m2_base, &m4_size, 1u);
+            hwids, 1u, NULL, 0u, &m4_base, &m4_size, 1u);
         CHECK(p1 != NULL && p1->id == AGX_PROFILE_G16G_T8132);
 
         const agx_hw_profile_t *p2 = agx_hw_profile_detect(
-            NULL, 0u, NULL, 0u, &shared_m1_m2_base, &m4_size, 1u);
+            NULL, 0u, NULL, 0u, &m4_base, &m4_size, 1u);
         CHECK(p2 != NULL && p2->id == AGX_PROFILE_G16G_T8132);
 
-        const uint32_t m4_irq = 900u;
+        const uint32_t m4_irq = 975u;
         CHECK(agx_hw_profile_by_irq(m4_irq) == agx_hw_profile_by_id(AGX_PROFILE_G16G_T8132));
+        CHECK(agx_hw_profile_by_irq(999u) == agx_hw_profile_by_id(AGX_PROFILE_G16G_T8132));
+        CHECK(agx_hw_profile_by_irq(974u) != agx_hw_profile_by_id(AGX_PROFILE_G16G_T8132));
     }
 
     /* 9h. M4 Max T6041 (HWID APG06041, IRQ 1481, MMIO 0x288000000) */
@@ -1068,6 +1071,163 @@ static void test_soc_profile_collision_detection(void) {
     ++g_tests_passed;
 }
 
+/* ==========================================================================
+ * Test 10: Live Mac16,13 T8132 / T6040 / T6041 / T8112 DCP Display MMIO,
+ *          External DP/HDMI EDID (ProMotion/VRR + HDR 10-bit) & Audio InfoFrames
+ * ========================================================================== */
+static void test_t8132_live_mmio_ext_edid_and_audio_infoframes(void) {
+    /* 10a. Live Mac16,13 (T8132 Donan) exact GPU & DCP MMIO alignment */
+    const agx_hw_profile_t *t8132 = agx_hw_profile_by_id(AGX_PROFILE_G16G_T8132);
+    CHECK(t8132 != NULL);
+    CHECK(t8132->sgx.base == 0x300000000ULL && t8132->sgx.size == 0x4000000ULL);
+    CHECK(t8132->sgx_aux.base == 0x300D00000ULL && t8132->sgx_aux.size == 0x180000ULL);
+    CHECK(t8132->irqs.first_irq == 975u && t8132->irqs.last_irq == 999u);
+    CHECK(agx_hw_profile_mmio_contains(t8132, 0x300000000ULL, 0x4000ULL));
+    CHECK(agx_hw_profile_mmio_contains(t8132, 0x300D00000ULL, 0x10000ULL));
+    CHECK(!agx_hw_profile_mmio_contains(t8132, 0x204000000ULL, 0x4000ULL));
+    CHECK(agx_hw_profile_has_cap(t8132, AGX_CAP_HDR10_PQ | AGX_CAP_EXTERNAL_DCP |
+                                        AGX_CAP_DP_AUDIO_INFOFRAME | AGX_CAP_PROMOTION_120HZ));
+
+    /* Built-in disp0/dcp + 2 external pipes dispext0/dcpext0 & dispext1/dcpext1 */
+    CHECK(t8132->display.ext_pipe_count == 2u);
+    const agx_dcp_pipe_hw_t *p0 = agx_hw_profile_get_dcp_pipe(t8132, 0u);
+    const agx_dcp_pipe_hw_t *p1 = agx_hw_profile_get_dcp_pipe(t8132, 1u);
+    const agx_dcp_pipe_hw_t *p2 = agx_hw_profile_get_dcp_pipe(t8132, 2u);
+    CHECK(p0 != NULL && p1 != NULL && p2 != NULL);
+    CHECK(agx_hw_profile_get_dcp_pipe(t8132, 3u) == NULL);  /* T8132 has 2 ext pipes: fail-closed */
+    CHECK(agx_hw_profile_get_dcp_pipe(t8132, 99u) == NULL); /* Invalid ID: fail-closed */
+
+    CHECK(p0->disp.base == 0x308000000ULL && p0->dcp.base == 0x30AE00000ULL);
+    CHECK(p0->dart_disp.base == 0x30A300000ULL && p0->dart_dcp.base == 0x30A340000ULL);
+    CHECK(p0->dcp_irq_recv == 656u && p0->present);
+
+    CHECK(p1->disp.base == 0x284000000ULL && p1->dcp.base == 0x286E00000ULL);
+    CHECK(p1->dart_disp.base == 0x286300000ULL && p1->dart_dcp.base == 0x286340000ULL);
+    CHECK(p1->dcp_irq_recv == 734u && p1->present);
+
+    CHECK(p2->disp.base == 0x488000000ULL && p2->dcp.base == 0x48AE00000ULL);
+    CHECK(p2->dart_disp.base == 0x48A300000ULL && p2->dart_dcp.base == 0x48A340000ULL);
+    CHECK(p2->dcp_irq_recv == 806u && p2->present);
+
+    CHECK(agx_hw_profile_display_mmio_contains(t8132, 0x308000000ULL, 0x4000ULL));
+    CHECK(agx_hw_profile_display_mmio_contains(t8132, 0x30AE00000ULL, 0x4000ULL));
+    CHECK(agx_hw_profile_display_mmio_contains(t8132, 0x30A300000ULL, 0x4000ULL));
+    CHECK(agx_hw_profile_display_mmio_contains(t8132, 0x30A340000ULL, 0x4000ULL));
+    CHECK(agx_hw_profile_display_mmio_contains(t8132, 0x284000000ULL, 0x4000ULL));
+    CHECK(agx_hw_profile_display_mmio_contains(t8132, 0x286E00000ULL, 0x4000ULL));
+    CHECK(agx_hw_profile_display_mmio_contains(t8132, 0x488000000ULL, 0x4000ULL));
+    CHECK(agx_hw_profile_display_mmio_contains(t8132, 0x48AE00000ULL, 0x4000ULL));
+    CHECK(!agx_hw_profile_display_mmio_contains(t8132, 0x100000000ULL, 0x4000ULL));
+    CHECK(!agx_hw_profile_display_mmio_contains(t8132, 0x308000000ULL, 0ULL));
+    CHECK(!agx_hw_profile_display_mmio_contains(t8132, UINT64_MAX - 0x10ULL, 0x100ULL));
+
+    /* 10b. Verify T8112 (Mac14,2), T6040 (M4 Pro), and T6041 (Mac16,5) display pipes intact */
+    const agx_hw_profile_t *t8112 = agx_hw_profile_by_id(AGX_PROFILE_G14G_T8112);
+    const agx_hw_profile_t *t6040 = agx_hw_profile_by_id(AGX_PROFILE_G16S_T6040);
+    const agx_hw_profile_t *t6041 = agx_hw_profile_by_id(AGX_PROFILE_G16X_T6041);
+    CHECK(t8112 != NULL && t6040 != NULL && t6041 != NULL);
+
+    CHECK(t8112->display.ext_pipe_count == 1u);
+    CHECK(agx_hw_profile_get_dcp_pipe(t8112, 0u)->disp.base == 0x230000000ULL);
+    CHECK(agx_hw_profile_get_dcp_pipe(t8112, 0u)->dcp.base == 0x231C00000ULL);
+    CHECK(agx_hw_profile_get_dcp_pipe(t8112, 1u)->disp.base == 0x270000000ULL);
+    CHECK(agx_hw_profile_get_dcp_pipe(t8112, 1u)->dcp.base == 0x271C00000ULL);
+    CHECK(agx_hw_profile_get_dcp_pipe(t8112, 2u) == NULL);
+
+    CHECK(t6040->display.ext_pipe_count == 3u);
+    CHECK(agx_hw_profile_get_dcp_pipe(t6040, 3u) != NULL);
+    CHECK(agx_hw_profile_get_dcp_pipe(t6040, 4u) == NULL);
+
+    CHECK(t6041->display.ext_pipe_count == 4u);
+    CHECK(agx_hw_profile_get_dcp_pipe(t6041, 0u)->disp.base == 0x400000000ULL);
+    CHECK(agx_hw_profile_get_dcp_pipe(t6041, 0u)->dcp.base == 0x402E00000ULL);
+    CHECK(agx_hw_profile_get_dcp_pipe(t6041, 1u)->disp.base == 0x3A0000000ULL);
+    CHECK(agx_hw_profile_get_dcp_pipe(t6041, 4u)->disp.base == 0x304000000ULL);
+    CHECK(agx_hw_profile_get_dcp_pipe(t6041, 5u) == NULL);
+
+    /* 10c. External DP/HDMI EDID synthesis with ProMotion/VRR & 10-bit HDR */
+    uint8_t edid[AGX_EDID_BLOCK_SIZE];
+    agx_edid_parsed_t parsed;
+    uint32_t vrr_min = 0u, vrr_max = 0u;
+
+    /* 4K@120Hz DP VRR+HDR (base DTD clamps safely to 60Hz; 0xFD advertises 48..120 Hz VRR) */
+    CHECK(agx_edid_build_external(0u, 3840u, 2160u, 120u, 48u, false, true, edid));
+    CHECK(agx_edid_validate(edid, &parsed));
+    CHECK(parsed.h_active == 3840u && parsed.v_active == 2160u);
+    CHECK(parsed.product_code == 0xE001u);
+    CHECK(agx_edid_get_color_depth_bits(edid) == 10u);
+    CHECK(agx_edid_extract_vrr_range(edid, &vrr_min, &vrr_max));
+    CHECK(vrr_min == 48u && vrr_max == 120u);
+
+    /* 2560x1440@120Hz DP VRR+HDR (fits native 120Hz directly in DTD #1) */
+    CHECK(agx_edid_build_external(1u, 2560u, 1440u, 120u, 48u, false, true, edid));
+    CHECK(agx_edid_validate(edid, &parsed));
+    CHECK(parsed.h_active == 2560u && parsed.v_active == 1440u && parsed.refresh_hz == 120u);
+    CHECK(parsed.product_code == 0xE002u);
+    CHECK(agx_edid_get_color_depth_bits(edid) == 10u);
+    CHECK(agx_edid_extract_vrr_range(edid, &vrr_min, &vrr_max) && vrr_min == 48u && vrr_max == 120u);
+
+    /* 1920x1080@60Hz HDMI SDR (8-bit depth, HDMI interface bits 0x02) */
+    CHECK(agx_edid_build_external(2u, 1920u, 1080u, 60u, 60u, true, false, edid));
+    CHECK(agx_edid_validate(edid, &parsed));
+    CHECK(parsed.h_active == 1920u && parsed.v_active == 1080u && parsed.refresh_hz == 60u);
+    CHECK(parsed.product_code == 0xE003u);
+    CHECK((edid[20] & 0x0Fu) == 0x02u); /* HDMI-a interface */
+    CHECK(agx_edid_get_color_depth_bits(edid) == 8u);
+    CHECK(agx_edid_extract_vrr_range(edid, &vrr_min, &vrr_max) && vrr_min == 60u && vrr_max == 60u);
+
+    /* Internal ProMotion 120Hz XDR EDID (24..120 Hz VRR advertised in 0xFD) */
+    CHECK(agx_edid_build_retina(3456u, 2234u, 120u, edid));
+    CHECK(agx_edid_validate(edid, &parsed));
+    CHECK(agx_edid_get_color_depth_bits(edid) == 10u);
+    CHECK(agx_edid_extract_vrr_range(edid, &vrr_min, &vrr_max) && vrr_min == 24u && vrr_max == 120u);
+
+    /* Fail-closed external EDID parameter guards */
+    CHECK(!agx_edid_build_external(0u, 0u, 1080u, 60u, 60u, false, false, edid));
+    CHECK(!agx_edid_build_external(0u, 5120u, 2880u, 60u, 60u, false, false, edid));
+    CHECK(!agx_edid_build_external(0u, 1920u, 1080u, 15u, 15u, false, false, edid));
+    CHECK(!agx_edid_build_external(0u, 1920u, 1080u, 360u, 60u, false, false, edid));
+    CHECK(!agx_edid_build_external(16u, 1920u, 1080u, 60u, 60u, false, false, edid));
+    CHECK(!agx_edid_build_external(0u, 1920u, 1080u, 60u, 60u, false, false, NULL));
+
+    /* 10d. CTA-861 DCP Audio InfoFrame builder & checksum verification */
+    agx_dcp_audio_infoframe_t aif;
+    CHECK(agx_dcp_audio_build_infoframe(48000u, 2u, 16u, 0x00u, &aif));
+    CHECK(aif.valid && aif.packet[0] == 0x84u && aif.packet[1] == 0x01u && aif.packet[2] == 0x0Au);
+    CHECK(aif.packet[7] == 0x00u); /* PB4 = 2.0 stereo CA */
+    CHECK(agx_dcp_audio_validate_infoframe(&aif));
+
+    CHECK(agx_dcp_audio_build_infoframe(96000u, 6u, 24u, 0x0Bu, &aif));
+    CHECK(aif.packet[7] == 0x0Bu); /* PB4 = 5.1 surround CA */
+    CHECK(agx_dcp_audio_validate_infoframe(&aif));
+
+    CHECK(agx_dcp_audio_build_infoframe(192000u, 8u, 24u, 0x13u, &aif));
+    CHECK(aif.packet[7] == 0x13u); /* PB4 = 7.1 surround CA */
+    CHECK(agx_dcp_audio_validate_infoframe(&aif));
+
+    /* Tamper check fails closed */
+    aif.packet[5] ^= 0x04u;
+    CHECK(!agx_dcp_audio_validate_infoframe(&aif));
+
+    /* Invalid audio parameters fail closed */
+    CHECK(!agx_dcp_audio_build_infoframe(12345u, 2u, 16u, 0x00u, &aif));
+    CHECK(!agx_dcp_audio_build_infoframe(48000u, 0u, 16u, 0x00u, &aif));
+    CHECK(!agx_dcp_audio_build_infoframe(48000u, 9u, 16u, 0x00u, &aif));
+    CHECK(!agx_dcp_audio_build_infoframe(48000u, 2u, 12u, 0x00u, &aif));
+    CHECK(!agx_dcp_audio_build_infoframe(48000u, 2u, 16u, 0x00u, NULL));
+
+    /* 10e. External DP pixel clock ceiling calculation */
+    CHECK(agx_ext_dp_calc_max_pixel_clock_khz(4u, AGX_DP_RATE_HBR2, 8u) == 720000u);
+    CHECK(agx_ext_dp_calc_max_pixel_clock_khz(4u, AGX_DP_RATE_HBR3, 10u) == 864000u);
+    CHECK(agx_ext_dp_calc_max_pixel_clock_khz(4u, AGX_DP_RATE_HBR3, 8u) == 1080000u);
+    CHECK(agx_ext_dp_calc_max_pixel_clock_khz(3u, AGX_DP_RATE_HBR2, 8u) == 0u);
+    CHECK(agx_ext_dp_calc_max_pixel_clock_khz(4u, AGX_DP_RATE_NONE, 8u) == 0u);
+    CHECK(agx_ext_dp_calc_max_pixel_clock_khz(4u, AGX_DP_RATE_HBR3, 7u) == 0u);
+
+    printf("[M4 T8132 / EXT-DP / AUDIO] Live Mac16,13 MMIO, VRR/HDR EDID & CTA-861 Audio InfoFrames verified OK\n");
+    ++g_tests_passed;
+}
+
 int main(void) {
     test_hw_profiles();
     test_uat_packer_64k_and_4k();
@@ -1078,6 +1238,7 @@ int main(void) {
     test_uat_large_pages_zerocopy_and_batched_tlbi();
     test_retina_edid_v14();
     test_soc_profile_collision_detection();
+    test_t8132_live_mmio_ext_edid_and_audio_infoframes();
 
     printf("ALL %u APPLE-AGX UNIT TEST SUITES PASSED (0 errors)\n", g_tests_passed);
     return 0;

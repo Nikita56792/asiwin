@@ -1,5 +1,6 @@
 /** @file
-  AsiWinNvVarsDxe: ESP File-Backed UEFI NVRAM Persistence Driver for AsiWinPkg.
+  AsiWinNvVarsDxe: ESP File-Backed & Post-ExitBootServices Runtime UEFI NVRAM
+  Persistence Driver for AsiWinPkg.
 
   Provides persistent non-volatile UEFI variable storage (\EFI\ASIWIN\NvVars.bin)
   on the FAT32 EFI System Partition while VariableRuntimeDxe runs cleanly in
@@ -7,29 +8,37 @@
   Apple Silicon SPI NOR flash.
 
   Lifecycle:
-    1. Load phase (once, when the first FAT32 ESP containing \EFI\ASIWIN\ or
-       \EFI\Microsoft\Boot\bootmgfw.efi mounts via EFI_SIMPLE_FILE_SYSTEM_PROTOCOL,
-       or on explicit ASIWIN_NVVARS_PROTOCOL.Load()):
-         - Opens \EFI\ASIWIN\NvVars.bin (falling back to \EFI\ASIWIN\NvVars.tmp
-           for power-cut recovery).
-         - Strictly validates magic ("ASINV01\0"), version (1), record count,
-           framing, and IEEE 802.3 CRC-32 before mutating NVRAM.
-         - Replays persistable non-volatile variables into gRT->SetVariable().
-         - Missing or corrupt files silently fall back to defaults (never blocks boot).
-    2. Save phase (on EFI_EVENT_GROUP_READY_TO_BOOT, EFI_RESET_NOTIFICATION_PROTOCOL,
-       and explicit ASIWIN_NVVARS_PROTOCOL.Save()):
-         - Enumerates all UEFI variables via gRT->GetNextVariableName().
-         - Filters for persistable EFI_VARIABLE_NON_VOLATILE variables (excluding
-           ephemeral consoles, read-only firmware globals, and oversize >64 KiB
-           entries; safely capped at 256 KiB total).
-         - Canonically sorts and serializes with header + IEEE 802.3 CRC-32.
-         - Compares against last loaded/saved snapshot: skips ESP write entirely
-           when unchanged (zero unnecessary disk I/O).
-         - When changed, ensures \EFI\ASIWIN\ exists and writes atomically via
-           NvVars.tmp -> Flush -> delete old NvVars.bin -> rename -> Flush.
-    3. ExitBootServices guard:
-         - Sets mAtRuntime = TRUE at TPL_NOTIFY on EFI_EVENT_GROUP_EXIT_BOOT_SERVICES.
-         - Never attempts any Boot Services or SimpleFileSystem I/O at runtime.
+    1. Boot Init (DXE_RUNTIME_DRIVER):
+         - Allocates physically contiguous EfiRuntimeServicesData buffers:
+             * mRuntimeMailbox (ASIMBX1\0 64-byte header + 256 KiB ASINV01\0 payload)
+             * mRuntimeStore   (offset-addressed shadow NV store with tombstone ring)
+             * mRuntimeWorkBuf (256 KiB zero-alloc runtime serialization scratch)
+         - Probes EL2 SMCCC64 HVC ASI_NVVARS_RUNTIME_HVC_ID (0xC6000039):
+             * OP_QUERY    (0): probe availability (safe fallback on ENOSYS / -1)
+             * OP_LOAD     (3): read back any runtime-flushed mailbox from prior boot
+             * OP_REGISTER (1): register mRuntimeMailboxPhys GPA with EL2
+         - Hooks gRT->SetVariable and gRT->ResetSystem (updating gRT->Hdr.CRC32)
+           and registers EVT_SIGNAL_VIRTUAL_ADDRESS_CHANGE to convert all runtime
+           pointers cleanly (keeping mRuntimeMailboxPhys as physical GPA for EL2).
+    2. Boot Load phase (once on ESP mount or ASIWIN_NVVARS_PROTOCOL.Load()):
+         - If EL2 OP_LOAD already restored a newer runtime-modified mailbox,
+           preserves it and schedules ESP writeback on next Save.
+         - Otherwise opens \EFI\ASIWIN\NvVars.bin (falling back to NvVars.tmp),
+           validates magic/version/framing/CRC-32, and replays into NVRAM.
+    3. Boot Save phase (ReadyToBoot, ResetNotification, Protocol.Save()):
+         - Enumerates live NV variables, canonically serializes into ASINV01\0,
+           updates mRuntimeStore + baseline mRuntimeMailbox, and atomically writes
+           \EFI\ASIWIN\NvVars.bin on ESP only when changed.
+    4. Post-ExitBootServices Runtime phase (mAtRuntime == TRUE):
+         - Zero Boot Services, zero heap allocations, zero FAT32 I/O.
+         - gRT->SetVariable delegates to VariableRuntimeDxe first, then mirrors
+           validated NV mutations (creates, updates, appends, delete tombstones)
+           into mRuntimeStore, commits a canonical ASINV01\0 snapshot with
+           monotonic Sequence + dual CRC-32 into mRuntimeMailbox, cleans data
+           cachelines, and invokes EL2 HVC OP_FLUSH (0xC6000039, OP=2).
+         - If EL2 returns ENOSYS / SMCCC_NOT_SUPPORTED, gracefully disables
+           further HVCs while retaining the intact dirty mailbox in RAM.
+         - gRT->ResetSystem issues a final dirty-mailbox flush before resetting.
 
   SPDX-License-Identifier: BSD-2-Clause-Patent
 **/
@@ -42,14 +51,17 @@
 #include <Protocol/ResetNotification.h>
 #include <Protocol/SimpleFileSystem.h>
 
+#include <Library/ArmHvcLib.h>
 #include <Library/BaseLib.h>
 #include <Library/BaseMemoryLib.h>
+#include <Library/CacheMaintenanceLib.h>
 #include <Library/DebugLib.h>
 #include <Library/DevicePathLib.h>
 #include <Library/MemoryAllocationLib.h>
 #include <Library/UefiBootServicesTableLib.h>
 #include <Library/UefiDriverEntryPoint.h>
 #include <Library/UefiLib.h>
+#include <Library/UefiRuntimeLib.h>
 #include <Library/UefiRuntimeServicesTableLib.h>
 
 #include "AsiWinNvVarsFormat.h"
@@ -71,9 +83,14 @@
 #define ASI_ESP_PRIO_ASIWIN_DIR    3u
 #define ASI_ESP_PRIO_NVVARS_FILE   4u
 
-/* Initial name/data scratch sizes for GetNextVariableName / GetVariable. */
+/* Initial name/data scratch sizes for Boot Services enumeration. */
 #define ASI_NVVARS_INIT_NAME_BYTES  512u
 #define ASI_NVVARS_INIT_DATA_BYTES  4096u
+
+/* Standard EL2 SMCCC64 probe constants (matching AsiWinHvcSerialPortLib). */
+#define ASI_PSCI_VERSION_ID         0x84000000ULL
+#define ASI_WEL2_VERSION_ID         0xC6000000ULL
+#define ASI_WEL2_VERSION_TAG        0x57454C32ULL
 
 typedef struct {
   UINT32  SetCount;
@@ -81,10 +98,11 @@ typedef struct {
   UINT32  ErrorCount;
 } ASI_NVVARS_REPLAY_CTX;
 
-STATIC BOOLEAN     mAtRuntime            = FALSE;
+/* Boot Services state (never dereferenced when mAtRuntime == TRUE). */
 STATIC BOOLEAN     mVarsLoaded           = FALSE;
 STATIC BOOLEAN     mInSave               = FALSE;
 STATIC BOOLEAN     mResetRegistered      = FALSE;
+STATIC BOOLEAN     mHaveEl2LoadedMailbox = FALSE;
 STATIC EFI_HANDLE  mEspHandle            = NULL;
 STATIC UINT8       mEspPriority          = ASI_ESP_PRIO_NONE;
 
@@ -99,6 +117,22 @@ STATIC EFI_EVENT   mResetNotifyEvent     = NULL;
 STATIC VOID        *mResetRegistration   = NULL;
 STATIC EFI_EVENT   mReadyToBootEvent     = NULL;
 STATIC EFI_EVENT   mExitBootServicesEvt  = NULL;
+STATIC EFI_EVENT   mVirtualAddrChangeEvt = NULL;
+
+/* Runtime Services state (resides in EfiRuntimeServicesData; pointers converted
+ * in OnVirtualAddressChange except mRuntimeMailboxPhys which stays a GPA). */
+STATIC BOOLEAN                mAtRuntime            = FALSE;
+STATIC BOOLEAN                mRuntimeReady         = FALSE;
+STATIC BOOLEAN                mRuntimeStoreSynced   = FALSE;
+STATIC BOOLEAN                mInRuntimeHook        = FALSE;
+STATIC BOOLEAN                mEl2NvramHvcAvailable = FALSE;
+
+STATIC EFI_SET_VARIABLE       mOrigSetVariable      = NULL;
+STATIC EFI_RESET_SYSTEM       mOrigResetSystem      = NULL;
+STATIC UINT8                  *mRuntimeMailbox      = NULL;
+STATIC EFI_PHYSICAL_ADDRESS   mRuntimeMailboxPhys   = 0;
+STATIC asi_nvvars_rt_store_t  *mRuntimeStore        = NULL;
+STATIC UINT8                  *mRuntimeWorkBuf      = NULL;
 
 STATIC
 EFI_STATUS
@@ -119,6 +153,247 @@ STATIC ASIWIN_NVVARS_PROTOCOL  mNvVarsProtocol = {
   ProtocolLoadNvVars,
   ProtocolSaveNvVars
 };
+
+/**
+  Return TRUE if an SMCCC64 HVC return code indicates unsupported / ENOSYS.
+**/
+STATIC
+BOOLEAN
+IsEl2HvcNotSupported (
+  IN UINTN  Ret
+  )
+{
+  INT64  SignedRet;
+
+  SignedRet = (INT64)Ret;
+  return (BOOLEAN)((SignedRet == -1) ||
+                   ((Ret & 0xFFFFFFFFULL) == 0xFFFFFFFFULL) ||
+                   (SignedRet == -38));
+}
+
+/**
+  Safely compute the UTF-16LE byte length (including terminating NUL) of a
+  UEFI variable name, bounded by MaxBytes (zero Boot Services calls).
+**/
+STATIC
+UINT32
+BoundedUtf16ByteLen (
+  IN CONST CHAR16  *Str,
+  IN UINT32        MaxBytes
+  )
+{
+  UINT32  MaxChars;
+  UINT32  Idx;
+
+  if ((Str == NULL) || (MaxBytes < 4u)) {
+    return 0u;
+  }
+
+  MaxChars = MaxBytes / 2u;
+  for (Idx = 0u; Idx < MaxChars; Idx++) {
+    if (Str[Idx] == L'\0') {
+      if (Idx == 0u) {
+        return 0u;
+      }
+
+      return (Idx + 1u) * 2u;
+    }
+  }
+
+  return 0u;
+}
+
+/**
+  Clean data cachelines covering mRuntimeMailbox and issue EL2 HVC OP_FLUSH.
+  100% runtime-safe: zero Boot Services calls, zero heap allocations.
+**/
+STATIC
+VOID
+FlushRuntimeMailboxToEl2 (
+  IN UINT64  Sequence
+  )
+{
+  UINT32        PayloadLen;
+  UINTN         FlushBytes;
+  ARM_HVC_ARGS  Args;
+
+  if ((mRuntimeMailbox == NULL) || (mRuntimeMailboxPhys == 0)) {
+    return;
+  }
+
+  PayloadLen = ((UINT32)mRuntimeMailbox[0x1C]) |
+               ((UINT32)mRuntimeMailbox[0x1D] << 8) |
+               ((UINT32)mRuntimeMailbox[0x1E] << 16) |
+               ((UINT32)mRuntimeMailbox[0x1F] << 24);
+  FlushBytes = ASI_NVVARS_MBOX_HEADER_SIZE;
+  if (PayloadLen <= ASI_NVVARS_MAX_STORE_SIZE) {
+    FlushBytes += PayloadLen;
+  }
+
+  MemoryFence ();
+  WriteBackDataCacheRange (mRuntimeMailbox, FlushBytes);
+
+  if (!mEl2NvramHvcAvailable) {
+    return;
+  }
+
+  ZeroMem (&Args, sizeof (Args));
+  Args.Arg0 = (UINTN)ASI_NVVARS_RUNTIME_HVC_ID;
+  Args.Arg1 = (UINTN)ASI_NVVARS_HVC_OP_FLUSH;
+  Args.Arg2 = (UINTN)mRuntimeMailboxPhys;
+  Args.Arg3 = (UINTN)Sequence;
+  ArmCallHvc (&Args);
+
+  if (Args.Arg0 == 0) {
+    if (asi_nvvars_mbox_mark_flushed (
+          mRuntimeMailbox,
+          ASI_NVVARS_MBOX_TOTAL_SIZE,
+          Sequence
+          ) == ASI_NVVARS_OK)
+    {
+      MemoryFence ();
+      WriteBackDataCacheRange (mRuntimeMailbox, ASI_NVVARS_MBOX_HEADER_SIZE);
+    }
+  } else if (IsEl2HvcNotSupported (Args.Arg0)) {
+    /* Graceful fallback: stop issuing EL2 HVCs while preserving dirty RAM mailbox. */
+    mEl2NvramHvcAvailable = FALSE;
+  }
+}
+
+/**
+  UEFI Runtime Service hook for gRT->SetVariable().
+  Validates and updates VariableRuntimeDxe first, then mirrors persistable NV
+  mutations into mRuntimeStore and atomically commits + flushes mRuntimeMailbox
+  after ExitBootServices (enabling bcdedit /bootsequence & Windows Update NVRAM
+  persistence across cold boots).
+**/
+STATIC
+EFI_STATUS
+EFIAPI
+AsiWinRuntimeSetVariable (
+  IN CHAR16    *VariableName,
+  IN EFI_GUID  *VendorGuid,
+  IN UINT32    Attributes,
+  IN UINTN     DataSize,
+  IN VOID      *Data
+  )
+{
+  EFI_STATUS           Status;
+  BOOLEAN              AtRuntime;
+  UINT32               NameBytes;
+  asi_nvvars_guid_t    GuidBytes;
+  asi_nvvars_status_t  FmtStatus;
+  bool                 Changed;
+  uint64_t             NewSeq;
+
+  if (mOrigSetVariable == NULL) {
+    return EFI_UNSUPPORTED;
+  }
+
+  /* Delegate first to VariableRuntimeDxe (AuthVariableLib + VariablePolicyLib + live RAM store). */
+  Status = mOrigSetVariable (VariableName, VendorGuid, Attributes, DataSize, Data);
+  if (EFI_ERROR (Status)) {
+    return Status;
+  }
+
+  if (mInRuntimeHook || !mRuntimeReady ||
+      (mRuntimeStore == NULL) || (mRuntimeMailbox == NULL) || (mRuntimeWorkBuf == NULL))
+  {
+    return Status;
+  }
+
+  AtRuntime = (BOOLEAN)(mAtRuntime || EfiAtRuntime ());
+
+  /* During early boot before baseline sync, ReadyToBoot will capture the full table. */
+  if (!AtRuntime && !mRuntimeStoreSynced) {
+    return Status;
+  }
+
+  if ((VariableName == NULL) || (VendorGuid == NULL) ||
+      (DataSize > ASI_NVVARS_MAX_VAR_DATA_SIZE))
+  {
+    return Status;
+  }
+
+  NameBytes = BoundedUtf16ByteLen (VariableName, ASI_NVVARS_MAX_NAME_BYTES);
+  if (NameBytes == 0u) {
+    return Status;
+  }
+
+  mInRuntimeHook = TRUE;
+  CopyMem (GuidBytes.bytes, VendorGuid, sizeof (GuidBytes.bytes));
+
+  Changed   = false;
+  FmtStatus = asi_nvvars_rt_store_set (
+                mRuntimeStore,
+                (const uint16_t *)VariableName,
+                NameBytes,
+                &GuidBytes,
+                Attributes,
+                (const uint8_t *)Data,
+                (uint32_t)DataSize,
+                AtRuntime ? true : false,
+                mRuntimeWorkBuf,
+                ASI_NVVARS_MAX_STORE_SIZE,
+                &Changed
+                );
+
+  if ((FmtStatus == ASI_NVVARS_OK) && Changed && AtRuntime) {
+    NewSeq    = 0u;
+    FmtStatus = asi_nvvars_rt_store_commit_mailbox (
+                  mRuntimeStore,
+                  mRuntimeMailbox,
+                  ASI_NVVARS_MBOX_TOTAL_SIZE,
+                  mRuntimeWorkBuf,
+                  ASI_NVVARS_MAX_STORE_SIZE,
+                  true,
+                  &NewSeq
+                  );
+    if (FmtStatus == ASI_NVVARS_OK) {
+      FlushRuntimeMailboxToEl2 (NewSeq);
+    }
+  }
+
+  mInRuntimeHook = FALSE;
+  return Status;
+}
+
+/**
+  UEFI Runtime Service hook for gRT->ResetSystem().
+  Flushes any pending dirty runtime NVRAM mailbox to EL2 before invoking the
+  underlying platform PSCI/EL2 ResetSystem implementation.
+**/
+STATIC
+VOID
+EFIAPI
+AsiWinRuntimeResetSystem (
+  IN EFI_RESET_TYPE  ResetType,
+  IN EFI_STATUS      ResetStatus,
+  IN UINTN           DataSize,
+  IN VOID            *ResetData OPTIONAL
+  )
+{
+  uint64_t  DirtySeq;
+
+  if ((mAtRuntime || EfiAtRuntime ()) &&
+      mRuntimeReady &&
+      (mRuntimeMailbox != NULL))
+  {
+    DirtySeq = 0u;
+    if (asi_nvvars_mbox_is_dirty (
+          mRuntimeMailbox,
+          ASI_NVVARS_MBOX_TOTAL_SIZE,
+          &DirtySeq
+          ))
+    {
+      FlushRuntimeMailboxToEl2 (DirtySeq);
+    }
+  }
+
+  if (mOrigResetSystem != NULL) {
+    mOrigResetSystem (ResetType, ResetStatus, DataSize, ResetData);
+  }
+}
 
 /**
   Return TRUE if the handle's device path belongs to an internal Firmware Volume.
@@ -341,6 +616,59 @@ UpdateSyncedSnapshot (
 }
 
 /**
+  Synchronize the pre-allocated EfiRuntimeServicesData shadow store and baseline
+  mailbox from a validated canonical ASINV01\0 image during Boot Services.
+**/
+STATIC
+VOID
+SyncRuntimeShadowFromBlob (
+  IN CONST UINT8  *Blob,
+  IN UINTN        BlobLen,
+  IN BOOLEAN      CommitBaselineMailbox
+  )
+{
+  asi_nvvars_status_t  FmtStatus;
+
+  if (!mRuntimeReady || (mRuntimeStore == NULL) || (mRuntimeMailbox == NULL) ||
+      (mRuntimeWorkBuf == NULL) || (Blob == NULL) || (BlobLen < ASI_NVVARS_HEADER_SIZE))
+  {
+    return;
+  }
+
+  FmtStatus = asi_nvvars_rt_store_load_blob (mRuntimeStore, Blob, BlobLen);
+  if (FmtStatus != ASI_NVVARS_OK) {
+    DEBUG ((DEBUG_WARN, "[ASIWIN-NVVARS] Runtime shadow load_blob failed (err=%u)\n", (UINT32)FmtStatus));
+    return;
+  }
+
+  mRuntimeStoreSynced = TRUE;
+
+  if (CommitBaselineMailbox) {
+    uint64_t  Seq = 0u;
+
+    FmtStatus = asi_nvvars_rt_store_commit_mailbox (
+                  mRuntimeStore,
+                  mRuntimeMailbox,
+                  ASI_NVVARS_MBOX_TOTAL_SIZE,
+                  mRuntimeWorkBuf,
+                  ASI_NVVARS_MAX_STORE_SIZE,
+                  false,
+                  &Seq
+                  );
+    if (FmtStatus == ASI_NVVARS_OK) {
+      /* Baseline boot snapshot is already synchronized with ESP/RAM; mark clean. */
+      (void)asi_nvvars_mbox_mark_flushed (
+              mRuntimeMailbox,
+              ASI_NVVARS_MBOX_TOTAL_SIZE,
+              Seq
+              );
+      MemoryFence ();
+      WriteBackDataCacheRange (mRuntimeMailbox, ASI_NVVARS_MBOX_HEADER_SIZE + BlobLen);
+    }
+  }
+}
+
+/**
   Read a regular file from Root into a newly allocated pool buffer (bounded by
   ASI_NVVARS_MAX_STORE_SIZE).
 **/
@@ -452,6 +780,7 @@ ReplayVariableCallback (
   UINTN                  ExistingSize;
   UINT8                  *ExistingBuf;
   BOOLEAN                Identical;
+  EFI_SET_VARIABLE       SetVarFn;
 
   ReplayCtx = (ASI_NVVARS_REPLAY_CTX *)Ctx;
   CopyMem (&VendorGuid, Rec->vendor_guid.bytes, sizeof (EFI_GUID));
@@ -485,13 +814,14 @@ ReplayVariableCallback (
     return true;
   }
 
-  Status = gRT->SetVariable (
-                  (CHAR16 *)Rec->name,
-                  &VendorGuid,
-                  Rec->attributes,
-                  Rec->data_size,
-                  (VOID *)Rec->data
-                  );
+  SetVarFn = (mOrigSetVariable != NULL) ? mOrigSetVariable : gRT->SetVariable;
+  Status   = SetVarFn (
+               (CHAR16 *)Rec->name,
+               &VendorGuid,
+               Rec->attributes,
+               Rec->data_size,
+               (VOID *)Rec->data
+               );
   if (EFI_ERROR (Status)) {
     ReplayCtx->ErrorCount++;
     DEBUG ((
@@ -569,6 +899,8 @@ TryLoadSingleFile (
     UpdateSyncedSnapshot (Buf, Len, Hdr.payload_crc32);
   }
 
+  SyncRuntimeShadowFromBlob (Buf, Len, FALSE);
+
   DEBUG ((
     DEBUG_INFO,
     "[ASIWIN-NVVARS] Loaded %u UEFI NV vars from %s (%u set, %u identical, %u skipped, %uB, CRC32=0x%08x)\n",
@@ -617,6 +949,17 @@ ScanAndLoadEsp (
   if (BestPrio > mEspPriority) {
     mEspHandle   = BestHandle;
     mEspPriority = BestPrio;
+  }
+
+  /* If EL2 already supplied a fresher runtime-modified NVRAM mailbox on boot,
+   * bind the ESP handle for writeback without clobbering runtime updates. */
+  if (mHaveEl2LoadedMailbox) {
+    mVarsLoaded = TRUE;
+    DEBUG ((
+      DEBUG_INFO,
+      "[ASIWIN-NVVARS] Preserving EL2 runtime-persisted NVRAM over ESP snapshot; will sync to ESP on Save\n"
+      ));
+    return EFI_SUCCESS;
   }
 
   if (BestPrio < ASI_ESP_PRIO_NVVARS_FILE) {
@@ -737,7 +1080,7 @@ RenameOpenFile (
 }
 
 /**
-  Atomically write OutBuf to \EFI\ASIWIN\NvVars.bin on FsHandle:
+  Atomically write Data to \EFI\ASIWIN\NvVars.bin on FsHandle:
     1. Ensure \EFI\ASIWIN\ exists.
     2. Write complete image to NvVars.tmp + Flush.
     3. Delete previous NvVars.bin.
@@ -895,43 +1238,41 @@ Cleanup:
 }
 
 /**
-  Enumerate all live UEFI variables, filter & serialize them, and write
-  \EFI\ASIWIN\NvVars.bin atomically ONLY if changed since last load/save.
+  Enumerate all live UEFI NV variables during Boot Services into a canonical
+  ASINV01\0 buffer, and synchronize mRuntimeStore + baseline mRuntimeMailbox.
 **/
 STATIC
 EFI_STATUS
-SaveNvVarsToEsp (
-  IN CONST CHAR16  *Reason
+CaptureLiveNvVars (
+  OUT UINT8   **OutBufPtr,
+  OUT size_t  *OutLenPtr,
+  OUT UINT32  *OutCrcPtr,
+  OUT UINTN   *OutRecordCountPtr
   )
 {
-  EFI_STATUS                       Status;
-  EFI_HANDLE                       TargetHandle;
-  EFI_SIMPLE_FILE_SYSTEM_PROTOCOL  *FsCheck;
-  UINT8                            TargetPrio;
+  EFI_STATUS           Status;
+  CHAR16               *NameBuf;
+  UINTN                NameCap;
+  UINT8                *DataBuf;
+  UINTN                DataCap;
+  EFI_GUID             VendorGuid;
 
-  CHAR16                           *NameBuf;
-  UINTN                            NameCap;
-  UINT8                            *DataBuf;
-  UINTN                            DataCap;
-  EFI_GUID                         VendorGuid;
+  asi_nvvars_record_t  *Records;
+  UINT8                *Arena;
+  UINTN                ArenaUsed;
+  UINTN                RecordCount;
+  UINTN                EstimatedStoreBytes;
+  UINTN                Iter;
 
-  asi_nvvars_record_t              *Records;
-  UINT8                            *Arena;
-  UINTN                            ArenaUsed;
-  UINTN                            RecordCount;
-  UINTN                            EstimatedStoreBytes;
-  UINTN                            Iter;
+  UINT8                *OutBuf;
+  size_t               OutLen;
+  uint32_t             OutCrc;
+  asi_nvvars_status_t  FmtStatus;
 
-  UINT8                            *OutBuf;
-  size_t                           OutLen;
-  uint32_t                         OutCrc;
-  asi_nvvars_status_t              FmtStatus;
-
-  if (mAtRuntime || mInSave) {
-    return EFI_UNSUPPORTED;
-  }
-
-  mInSave = TRUE;
+  *OutBufPtr         = NULL;
+  *OutLenPtr         = 0;
+  *OutCrcPtr         = 0;
+  *OutRecordCountPtr = 0;
 
   NameBuf = NULL;
   DataBuf = NULL;
@@ -939,36 +1280,6 @@ SaveNvVarsToEsp (
   Arena   = NULL;
   OutBuf  = NULL;
 
-  /* Verify cached ESP handle is still live, otherwise scan mounted filesystems. */
-  TargetHandle = NULL;
-  if (mEspHandle != NULL) {
-    Status = gBS->HandleProtocol (mEspHandle, &gEfiSimpleFileSystemProtocolGuid, (VOID **)&FsCheck);
-    if (!EFI_ERROR (Status) && (FsCheck != NULL)) {
-      TargetHandle = mEspHandle;
-    } else {
-      mEspHandle   = NULL;
-      mEspPriority = ASI_ESP_PRIO_NONE;
-    }
-  }
-
-  if (TargetHandle == NULL) {
-    TargetPrio   = ASI_ESP_PRIO_NONE;
-    TargetHandle = FindBestEspHandle (ASI_ESP_PRIO_WINDOWS_BOOT, &TargetPrio);
-    if (TargetHandle == NULL) {
-      TargetHandle = FindBestEspHandle (ASI_ESP_PRIO_EFI_FALLBACK, &TargetPrio);
-    }
-
-    if (TargetHandle == NULL) {
-      DEBUG ((DEBUG_INFO, "[ASIWIN-NVVARS] Save(%s): no writable ESP mounted yet; skipping\n", Reason));
-      Status = EFI_NOT_FOUND;
-      goto Done;
-    }
-
-    mEspHandle   = TargetHandle;
-    mEspPriority = TargetPrio;
-  }
-
-  /* Allocate bounded scratch buffers (freed cleanly before returning). */
   NameCap = ASI_NVVARS_INIT_NAME_BYTES;
   NameBuf = AllocateZeroPool (NameCap);
   DataCap = ASI_NVVARS_INIT_DATA_BYTES;
@@ -978,7 +1289,7 @@ SaveNvVarsToEsp (
   OutBuf  = AllocatePool (ASI_NVVARS_MAX_STORE_SIZE);
   if ((NameBuf == NULL) || (DataBuf == NULL) || (Records == NULL) || (Arena == NULL) || (OutBuf == NULL)) {
     Status = EFI_OUT_OF_RESOURCES;
-    goto Done;
+    goto Cleanup;
   }
 
   ZeroMem (&VendorGuid, sizeof (VendorGuid));
@@ -1003,7 +1314,7 @@ SaveNvVarsToEsp (
       NewNameBuf = AllocateZeroPool (NewCap);
       if (NewNameBuf == NULL) {
         Status = EFI_OUT_OF_RESOURCES;
-        goto Done;
+        goto Cleanup;
       }
 
       CopyMem (NewNameBuf, NameBuf, NameCap);
@@ -1034,7 +1345,6 @@ SaveNvVarsToEsp (
     Status   = gRT->GetVariable (NameBuf, &VendorGuid, &Attrs, &DataSize, DataBuf);
     if (Status == EFI_BUFFER_TOO_SMALL) {
       if (DataSize > ASI_NVVARS_MAX_VAR_DATA_SIZE) {
-        /* Oversize >64 KiB variable: skip without allocating. */
         continue;
       }
 
@@ -1043,7 +1353,7 @@ SaveNvVarsToEsp (
       DataBuf = AllocatePool (DataCap);
       if (DataBuf == NULL) {
         Status = EFI_OUT_OF_RESOURCES;
-        goto Done;
+        goto Cleanup;
       }
 
       Attrs  = 0;
@@ -1056,6 +1366,10 @@ SaveNvVarsToEsp (
 
     {
       asi_nvvars_guid_t  GuidBytes;
+      UINTN              RecSerializedSize;
+      UINTN              AlignedNameOff;
+      UINTN              DataOff;
+      UINTN              NextArenaUsed;
 
       CopyMem (GuidBytes.bytes, &VendorGuid, sizeof (GuidBytes.bytes));
       if (!asi_nvvars_should_persist (
@@ -1069,47 +1383,38 @@ SaveNvVarsToEsp (
         continue;
       }
 
-      /* Enforce total 256 KiB store cap and max record count safely. */
+      RecSerializedSize = ASI_NVVARS_RECORD_HEADER_SIZE + ActualNameBytes + DataSize;
+      if ((RecordCount >= ASI_NVVARS_MAX_RECORDS) ||
+          (EstimatedStoreBytes + RecSerializedSize > ASI_NVVARS_MAX_STORE_SIZE))
       {
-        UINTN  RecSerializedSize;
-        UINTN  AlignedNameOff;
-        UINTN  DataOff;
-        UINTN  NextArenaUsed;
-
-        RecSerializedSize = ASI_NVVARS_RECORD_HEADER_SIZE + ActualNameBytes + DataSize;
-        if ((RecordCount >= ASI_NVVARS_MAX_RECORDS) ||
-            (EstimatedStoreBytes + RecSerializedSize > ASI_NVVARS_MAX_STORE_SIZE))
-        {
-          DEBUG ((
-            DEBUG_WARN,
-            "[ASIWIN-NVVARS] 256 KiB store cap reached; skipping '%s' (%uB)\n",
-            NameBuf,
-            (UINT32)DataSize
-            ));
-          continue;
-        }
-
-        /* Keep each UTF-16LE name copy 2-byte aligned inside Arena. */
-        AlignedNameOff = (ArenaUsed + 1u) & ~(UINTN)1u;
-        DataOff        = AlignedNameOff + ActualNameBytes;
-        NextArenaUsed  = DataOff + DataSize;
-        if (NextArenaUsed > ASI_NVVARS_MAX_STORE_SIZE) {
-          continue;
-        }
-
-        CopyMem (Arena + AlignedNameOff, NameBuf, ActualNameBytes);
-        CopyMem (Arena + DataOff, DataBuf, DataSize);
-        ArenaUsed = NextArenaUsed;
-
-        Records[RecordCount].vendor_guid = GuidBytes;
-        Records[RecordCount].attributes  = Attrs;
-        Records[RecordCount].name        = (const uint16_t *)(Arena + AlignedNameOff);
-        Records[RecordCount].name_bytes  = (uint32_t)ActualNameBytes;
-        Records[RecordCount].data        = Arena + DataOff;
-        Records[RecordCount].data_size   = (uint32_t)DataSize;
-        RecordCount++;
-        EstimatedStoreBytes += RecSerializedSize;
+        DEBUG ((
+          DEBUG_WARN,
+          "[ASIWIN-NVVARS] 256 KiB store cap reached; skipping '%s' (%uB)\n",
+          NameBuf,
+          (UINT32)DataSize
+          ));
+        continue;
       }
+
+      AlignedNameOff = (ArenaUsed + 1u) & ~(UINTN)1u;
+      DataOff        = AlignedNameOff + ActualNameBytes;
+      NextArenaUsed  = DataOff + DataSize;
+      if (NextArenaUsed > ASI_NVVARS_MAX_STORE_SIZE) {
+        continue;
+      }
+
+      CopyMem (Arena + AlignedNameOff, NameBuf, ActualNameBytes);
+      CopyMem (Arena + DataOff, DataBuf, DataSize);
+      ArenaUsed = NextArenaUsed;
+
+      Records[RecordCount].vendor_guid = GuidBytes;
+      Records[RecordCount].attributes  = Attrs;
+      Records[RecordCount].name        = (const uint16_t *)(Arena + AlignedNameOff);
+      Records[RecordCount].name_bytes  = (uint32_t)ActualNameBytes;
+      Records[RecordCount].data        = Arena + DataOff;
+      Records[RecordCount].data_size   = (uint32_t)DataSize;
+      RecordCount++;
+      EstimatedStoreBytes += RecSerializedSize;
     }
   }
 
@@ -1126,7 +1431,116 @@ SaveNvVarsToEsp (
   if (FmtStatus != ASI_NVVARS_OK) {
     DEBUG ((DEBUG_ERROR, "[ASIWIN-NVVARS] Serialize failed (err=%u)\n", (UINT32)FmtStatus));
     Status = EFI_DEVICE_ERROR;
+    goto Cleanup;
+  }
+
+  /* Always synchronize the runtime shadow store & baseline mailbox before OS handoff. */
+  SyncRuntimeShadowFromBlob (OutBuf, OutLen, TRUE);
+
+  *OutBufPtr         = OutBuf;
+  *OutLenPtr         = OutLen;
+  *OutCrcPtr         = OutCrc;
+  *OutRecordCountPtr = RecordCount;
+  OutBuf             = NULL;
+  Status             = EFI_SUCCESS;
+
+Cleanup:
+  if (OutBuf != NULL) {
+    FreePool (OutBuf);
+  }
+
+  if (Arena != NULL) {
+    FreePool (Arena);
+  }
+
+  if (Records != NULL) {
+    FreePool (Records);
+  }
+
+  if (DataBuf != NULL) {
+    FreePool (DataBuf);
+  }
+
+  if (NameBuf != NULL) {
+    FreePool (NameBuf);
+  }
+
+  return Status;
+}
+
+/**
+  Enumerate all live UEFI variables, sync runtime shadow store + mailbox, and
+  write \EFI\ASIWIN\NvVars.bin atomically ONLY if changed since last load/save.
+**/
+STATIC
+EFI_STATUS
+SaveNvVarsToEsp (
+  IN CONST CHAR16  *Reason
+  )
+{
+  EFI_STATUS                       Status;
+  EFI_HANDLE                       TargetHandle;
+  EFI_SIMPLE_FILE_SYSTEM_PROTOCOL  *FsCheck;
+  UINT8                            TargetPrio;
+  UINT8                            *OutBuf;
+  size_t                           OutLen;
+  UINT32                           OutCrc;
+  UINTN                            RecordCount;
+
+  if (mAtRuntime) {
+    /* Runtime path: flush any pending dirty runtime mailbox via EL2 HVC. */
+    uint64_t  DirtySeq = 0u;
+
+    if (mRuntimeReady && (mRuntimeMailbox != NULL) &&
+        asi_nvvars_mbox_is_dirty (mRuntimeMailbox, ASI_NVVARS_MBOX_TOTAL_SIZE, &DirtySeq))
+    {
+      FlushRuntimeMailboxToEl2 (DirtySeq);
+      return EFI_SUCCESS;
+    }
+
+    return mRuntimeReady ? EFI_SUCCESS : EFI_UNSUPPORTED;
+  }
+
+  if (mInSave) {
+    return EFI_ALREADY_STARTED;
+  }
+
+  mInSave = TRUE;
+  OutBuf  = NULL;
+
+  /* Capture live NV variables and populate runtime shadow store even if no ESP is mounted. */
+  Status = CaptureLiveNvVars (&OutBuf, &OutLen, &OutCrc, &RecordCount);
+  if (EFI_ERROR (Status)) {
     goto Done;
+  }
+
+  /* Verify cached ESP handle is still live, otherwise scan mounted filesystems. */
+  TargetHandle = NULL;
+  if (mEspHandle != NULL) {
+    Status = gBS->HandleProtocol (mEspHandle, &gEfiSimpleFileSystemProtocolGuid, (VOID **)&FsCheck);
+    if (!EFI_ERROR (Status) && (FsCheck != NULL)) {
+      TargetHandle = mEspHandle;
+    } else {
+      mEspHandle   = NULL;
+      mEspPriority = ASI_ESP_PRIO_NONE;
+    }
+  }
+
+  if (TargetHandle == NULL) {
+    TargetPrio   = ASI_ESP_PRIO_NONE;
+    TargetHandle = FindBestEspHandle (ASI_ESP_PRIO_WINDOWS_BOOT, &TargetPrio);
+    if (TargetHandle == NULL) {
+      TargetHandle = FindBestEspHandle (ASI_ESP_PRIO_EFI_FALLBACK, &TargetPrio);
+    }
+
+    if (TargetHandle == NULL) {
+      DEBUG ((DEBUG_INFO, "[ASIWIN-NVVARS] Save(%s): no writable ESP mounted yet; runtime shadow synced (%u vars)\n", Reason, (UINT32)RecordCount));
+      Status = EFI_NOT_FOUND;
+      goto Done;
+    }
+
+    mEspHandle   = TargetHandle;
+    mEspPriority = TargetPrio;
   }
 
   /* Unchanged-skip: zero unnecessary ESP writes when payload + CRC-32 match. */
@@ -1164,8 +1578,9 @@ SaveNvVarsToEsp (
   }
 
   UpdateSyncedSnapshot (OutBuf, OutLen, OutCrc);
-  mVarsLoaded  = TRUE;
-  mEspPriority = ASI_ESP_PRIO_NVVARS_FILE;
+  mVarsLoaded           = TRUE;
+  mHaveEl2LoadedMailbox = FALSE;
+  mEspPriority          = ASI_ESP_PRIO_NVVARS_FILE;
 
   DEBUG ((
     DEBUG_INFO,
@@ -1180,22 +1595,6 @@ SaveNvVarsToEsp (
 Done:
   if (OutBuf != NULL) {
     FreePool (OutBuf);
-  }
-
-  if (Arena != NULL) {
-    FreePool (Arena);
-  }
-
-  if (Records != NULL) {
-    FreePool (Records);
-  }
-
-  if (DataBuf != NULL) {
-    FreePool (DataBuf);
-  }
-
-  if (NameBuf != NULL) {
-    FreePool (NameBuf);
   }
 
   mInSave = FALSE;
@@ -1243,7 +1642,8 @@ OnSimpleFileSystemProtocol (
 
 /**
   ReadyToBoot callback: ensures load was attempted, then persists any changed
-  non-volatile UEFI variables before launching bootmgfw.efi / UEFI Shell.
+  non-volatile UEFI variables and updates the runtime shadow store + mailbox
+  before launching bootmgfw.efi / UEFI Shell.
 **/
 STATIC
 VOID
@@ -1325,7 +1725,9 @@ OnResetNotificationProtocol (
 }
 
 /**
-  ExitBootServices callback: permanently disables all Boot Services / ESP I/O.
+  ExitBootServices callback: transitions driver cleanly to runtime-only mode.
+  All Boot Services / SimpleFileSystem access ceases permanently; subsequent
+  gRT->SetVariable() calls persist through mRuntimeStore + mRuntimeMailbox + EL2 HVC.
 **/
 STATIC
 VOID
@@ -1339,7 +1741,297 @@ OnExitBootServices (
 }
 
 /**
-  DXE driver entry point.
+  SetVirtualAddressMap callback: converts every runtime pointer used after OS
+  virtual addressing takes effect. mRuntimeMailboxPhys intentionally stays a
+  Guest Physical Address (IPA) for EL2 HVC calls.
+**/
+STATIC
+VOID
+EFIAPI
+OnVirtualAddressChange (
+  IN EFI_EVENT  Event,
+  IN VOID       *Context
+  )
+{
+  if (mOrigSetVariable != NULL) {
+    EfiConvertPointer (0x0, (VOID **)&mOrigSetVariable);
+  }
+
+  if (mOrigResetSystem != NULL) {
+    EfiConvertPointer (0x0, (VOID **)&mOrigResetSystem);
+  }
+
+  if (mRuntimeMailbox != NULL) {
+    EfiConvertPointer (0x0, (VOID **)&mRuntimeMailbox);
+  }
+
+  if (mRuntimeStore != NULL) {
+    EfiConvertPointer (0x0, (VOID **)&mRuntimeStore);
+  }
+
+  if (mRuntimeWorkBuf != NULL) {
+    EfiConvertPointer (0x0, (VOID **)&mRuntimeWorkBuf);
+  }
+}
+
+/**
+  Check whether EL1 is executing under an EL2 hypervisor supporting WEL2 HVCs.
+**/
+STATIC
+BOOLEAN
+CanProbeWel2Hvc (
+  VOID
+  )
+{
+  UINT64        CurrentEl;
+  UINT64        Pfr0;
+  ARM_HVC_ARGS  Args;
+
+  __asm__ volatile ("mrs %0, CurrentEL" : "=r" (CurrentEl));
+  if (((CurrentEl >> 2) & 3u) != 1u) {
+    return FALSE;
+  }
+
+  __asm__ volatile ("mrs %0, ID_AA64PFR0_EL1" : "=r" (Pfr0));
+  if (((Pfr0 >> 8) & 0xFu) == 0u) {
+    return FALSE;
+  }
+
+  ZeroMem (&Args, sizeof (Args));
+  Args.Arg0 = (UINTN)ASI_PSCI_VERSION_ID;
+  ArmCallHvc (&Args);
+  if (((Args.Arg0 & 0xFFFFFFFFULL) == 0u) || ((Args.Arg0 & 0xFFFFFFFFULL) >= 0x80000000ULL)) {
+    return FALSE;
+  }
+
+  ZeroMem (&Args, sizeof (Args));
+  Args.Arg0 = (UINTN)ASI_WEL2_VERSION_ID;
+  ArmCallHvc (&Args);
+  return (BOOLEAN)((((UINT64)Args.Arg0) >> 32) == ASI_WEL2_VERSION_TAG);
+}
+
+/**
+  Allocate physically contiguous EfiRuntimeServicesData buffers for the runtime
+  NVRAM shadow store + EL2 shared mailbox, probe/register with EL2 HVC 0xC6000039,
+  and replay any runtime-persisted mailbox retained by EL2 from the previous boot.
+**/
+STATIC
+VOID
+InitRuntimeNvramBridge (
+  VOID
+  )
+{
+  EFI_STATUS            Status;
+  EFI_PHYSICAL_ADDRESS  StorePhys;
+  EFI_PHYSICAL_ADDRESS  WorkPhys;
+  UINTN                 MboxPages;
+  UINTN                 StorePages;
+  UINTN                 WorkPages;
+  ARM_HVC_ARGS          Args;
+
+  MboxPages  = EFI_SIZE_TO_PAGES (ASI_NVVARS_MBOX_TOTAL_SIZE);
+  StorePages = EFI_SIZE_TO_PAGES (sizeof (asi_nvvars_rt_store_t));
+  WorkPages  = EFI_SIZE_TO_PAGES (ASI_NVVARS_MAX_STORE_SIZE);
+
+  mRuntimeMailboxPhys = 0;
+  Status              = gBS->AllocatePages (
+                               AllocateAnyPages,
+                               EfiRuntimeServicesData,
+                               MboxPages,
+                               &mRuntimeMailboxPhys
+                               );
+  if (EFI_ERROR (Status)) {
+    DEBUG ((DEBUG_WARN, "[ASIWIN-NVVARS] AllocatePages(RuntimeMailbox, %u pages) failed: %r\n", (UINT32)MboxPages, Status));
+    return;
+  }
+
+  StorePhys = 0;
+  Status    = gBS->AllocatePages (
+                     AllocateAnyPages,
+                     EfiRuntimeServicesData,
+                     StorePages,
+                     &StorePhys
+                     );
+  if (EFI_ERROR (Status)) {
+    gBS->FreePages (mRuntimeMailboxPhys, MboxPages);
+    mRuntimeMailboxPhys = 0;
+    DEBUG ((DEBUG_WARN, "[ASIWIN-NVVARS] AllocatePages(RuntimeStore, %u pages) failed: %r\n", (UINT32)StorePages, Status));
+    return;
+  }
+
+  WorkPhys = 0;
+  Status   = gBS->AllocatePages (
+                    AllocateAnyPages,
+                    EfiRuntimeServicesData,
+                    WorkPages,
+                    &WorkPhys
+                    );
+  if (EFI_ERROR (Status)) {
+    gBS->FreePages (StorePhys, StorePages);
+    gBS->FreePages (mRuntimeMailboxPhys, MboxPages);
+    mRuntimeMailboxPhys = 0;
+    DEBUG ((DEBUG_WARN, "[ASIWIN-NVVARS] AllocatePages(RuntimeWorkBuf, %u pages) failed: %r\n", (UINT32)WorkPages, Status));
+    return;
+  }
+
+  mRuntimeMailbox = (UINT8 *)(UINTN)mRuntimeMailboxPhys;
+  mRuntimeStore   = (asi_nvvars_rt_store_t *)(UINTN)StorePhys;
+  mRuntimeWorkBuf = (UINT8 *)(UINTN)WorkPhys;
+
+  ZeroMem (mRuntimeMailbox, MboxPages * EFI_PAGE_SIZE);
+  ZeroMem (mRuntimeWorkBuf, WorkPages * EFI_PAGE_SIZE);
+  asi_nvvars_rt_store_init (mRuntimeStore);
+  (void)asi_nvvars_mbox_init (mRuntimeMailbox, ASI_NVVARS_MBOX_TOTAL_SIZE);
+  mRuntimeReady = TRUE;
+
+  /* Probe EL2 NVRAM runtime persistence HVC (0xC6000039) safely. */
+  if (!CanProbeWel2Hvc ()) {
+    DEBUG ((
+      DEBUG_INFO,
+      "[ASIWIN-NVVARS] Runtime shadow mailbox ready @ PA 0x%lx (EL2 WEL2 absent; RAM-backed fallback)\n",
+      (UINT64)mRuntimeMailboxPhys
+      ));
+    return;
+  }
+
+  ZeroMem (&Args, sizeof (Args));
+  Args.Arg0 = (UINTN)ASI_NVVARS_RUNTIME_HVC_ID;
+  Args.Arg1 = (UINTN)ASI_NVVARS_HVC_OP_QUERY;
+  ArmCallHvc (&Args);
+  if (Args.Arg0 != 0) {
+    DEBUG ((
+      DEBUG_INFO,
+      "[ASIWIN-NVVARS] EL2 HVC 0x%lx OP_QUERY returned 0x%lx; using safe RAM-backed fallback\n",
+      (UINT64)ASI_NVVARS_RUNTIME_HVC_ID,
+      (UINT64)Args.Arg0
+      ));
+    return;
+  }
+
+  /* Check if EL2 retained a newer runtime-flushed mailbox from the previous boot. */
+  MemoryFence ();
+  WriteBackDataCacheRange (mRuntimeMailbox, ASI_NVVARS_MBOX_TOTAL_SIZE);
+
+  ZeroMem (&Args, sizeof (Args));
+  Args.Arg0 = (UINTN)ASI_NVVARS_RUNTIME_HVC_ID;
+  Args.Arg1 = (UINTN)ASI_NVVARS_HVC_OP_LOAD;
+  Args.Arg2 = (UINTN)mRuntimeMailboxPhys;
+  Args.Arg3 = (UINTN)ASI_NVVARS_MBOX_TOTAL_SIZE;
+  ArmCallHvc (&Args);
+
+  if (Args.Arg0 == 0) {
+    asi_nvvars_mbox_info_t  MboxInfo;
+
+    InvalidateDataCacheRange (mRuntimeMailbox, ASI_NVVARS_MBOX_TOTAL_SIZE);
+    ZeroMem (&MboxInfo, sizeof (MboxInfo));
+    if ((asi_nvvars_mbox_validate (mRuntimeMailbox, ASI_NVVARS_MBOX_TOTAL_SIZE, &MboxInfo) == ASI_NVVARS_OK) &&
+        (MboxInfo.sequence > 0u) &&
+        ((MboxInfo.flags & ASI_NVVARS_MBOX_FLAG_RUNTIME_WRITE) != 0u))
+    {
+      ASI_NVVARS_REPLAY_CTX  ReplayCtx;
+      UINT32                 Replayed;
+
+      ZeroMem (&ReplayCtx, sizeof (ReplayCtx));
+      Replayed = 0u;
+      if (asi_nvvars_deserialize (
+            mRuntimeMailbox + ASI_NVVARS_MBOX_HEADER_SIZE,
+            MboxInfo.payload_len,
+            ReplayVariableCallback,
+            &ReplayCtx,
+            &Replayed
+            ) == ASI_NVVARS_OK)
+      {
+        if (asi_nvvars_rt_store_load_blob (
+              mRuntimeStore,
+              mRuntimeMailbox + ASI_NVVARS_MBOX_HEADER_SIZE,
+              MboxInfo.payload_len
+              ) == ASI_NVVARS_OK)
+        {
+          mRuntimeStore->sequence     = MboxInfo.sequence;
+          mRuntimeStore->commit_count = MboxInfo.commit_count;
+          mRuntimeStoreSynced         = TRUE;
+        }
+
+        mHaveEl2LoadedMailbox = TRUE;
+        DEBUG ((
+          DEBUG_INFO,
+          "[ASIWIN-NVVARS] Restored %u runtime-persisted NV vars from EL2 mailbox (seq=%lu, %u set, %uB)\n",
+          Replayed,
+          (UINT64)MboxInfo.sequence,
+          ReplayCtx.SetCount,
+          MboxInfo.payload_len
+          ));
+      }
+    } else {
+      /* No retained runtime mailbox: re-init clean empty mailbox header. */
+      (void)asi_nvvars_mbox_init (mRuntimeMailbox, ASI_NVVARS_MBOX_TOTAL_SIZE);
+    }
+  }
+
+  /* Register physically contiguous mailbox GPA with EL2 for post-EBS flushes. */
+  MemoryFence ();
+  WriteBackDataCacheRange (mRuntimeMailbox, ASI_NVVARS_MBOX_HEADER_SIZE);
+
+  ZeroMem (&Args, sizeof (Args));
+  Args.Arg0 = (UINTN)ASI_NVVARS_RUNTIME_HVC_ID;
+  Args.Arg1 = (UINTN)ASI_NVVARS_HVC_OP_REGISTER;
+  Args.Arg2 = (UINTN)mRuntimeMailboxPhys;
+  Args.Arg3 = (UINTN)ASI_NVVARS_MBOX_TOTAL_SIZE;
+  ArmCallHvc (&Args);
+
+  if (Args.Arg0 == 0) {
+    mEl2NvramHvcAvailable = TRUE;
+    DEBUG ((
+      DEBUG_INFO,
+      "[ASIWIN-NVVARS] Registered runtime NVRAM mailbox @ PA 0x%lx (%uB) with EL2 HVC 0x%lx\n",
+      (UINT64)mRuntimeMailboxPhys,
+      (UINT32)ASI_NVVARS_MBOX_TOTAL_SIZE,
+      (UINT64)ASI_NVVARS_RUNTIME_HVC_ID
+      ));
+  } else {
+    DEBUG ((
+      DEBUG_WARN,
+      "[ASIWIN-NVVARS] EL2 HVC OP_REGISTER failed (0x%lx); using RAM-backed fallback\n",
+      (UINT64)Args.Arg0
+      ));
+  }
+}
+
+/**
+  Hook gRT->SetVariable and gRT->ResetSystem and recompute gRT->Hdr.CRC32.
+**/
+STATIC
+VOID
+InstallRuntimeServiceHooks (
+  VOID
+  )
+{
+  EFI_TPL  OldTpl;
+
+  if (!mRuntimeReady || (gRT == NULL)) {
+    return;
+  }
+
+  OldTpl = gBS->RaiseTPL (TPL_HIGH_LEVEL);
+
+  if (mOrigSetVariable == NULL) {
+    mOrigSetVariable = gRT->SetVariable;
+    gRT->SetVariable = AsiWinRuntimeSetVariable;
+  }
+
+  if (mOrigResetSystem == NULL) {
+    mOrigResetSystem = gRT->ResetSystem;
+    gRT->ResetSystem = AsiWinRuntimeResetSystem;
+  }
+
+  gRT->Hdr.CRC32 = 0;
+  gBS->CalculateCrc32 (gRT, gRT->Hdr.HeaderSize, &gRT->Hdr.CRC32);
+
+  gBS->RestoreTPL (OldTpl);
+}
+
+/**
+  DXE_RUNTIME_DRIVER entry point.
 **/
 EFI_STATUS
 EFIAPI
@@ -1350,7 +2042,13 @@ AsiWinNvVarsEntry (
 {
   EFI_STATUS  Status;
 
-  /* Install ASIWIN_NVVARS_PROTOCOL for explicit BDS Load/Save hooks. */
+  /* 1. Initialize physically contiguous runtime NVRAM shadow store + EL2 mailbox. */
+  InitRuntimeNvramBridge ();
+
+  /* 2. Hook gRT->SetVariable & gRT->ResetSystem for post-ExitBootServices persistence. */
+  InstallRuntimeServiceHooks ();
+
+  /* 3. Install ASIWIN_NVVARS_PROTOCOL for explicit BDS Load/Save hooks. */
   Status = gBS->InstallMultipleProtocolInterfaces (
                   &ImageHandle,
                   &gAsiWinNvVarsProtocolGuid,
@@ -1361,7 +2059,7 @@ AsiWinNvVarsEntry (
     DEBUG ((DEBUG_WARN, "[ASIWIN-NVVARS] InstallProtocol failed: %r\n", Status));
   }
 
-  /* Watch for FAT32 ESP mounts (AppleAnsDxe / NvmExpressDxe / RamDiskDxe -> FatDxe). */
+  /* 4. Watch for FAT32 ESP mounts (AppleAnsDxe / NvmExpressDxe / RamDiskDxe -> FatDxe). */
   mFsNotifyEvent = EfiCreateProtocolNotifyEvent (
                      &gEfiSimpleFileSystemProtocolGuid,
                      TPL_CALLBACK,
@@ -1370,7 +2068,7 @@ AsiWinNvVarsEntry (
                      &mFsRegistration
                      );
 
-  /* Persist modified variables right before OS / Boot Manager / Shell launch. */
+  /* 5. Persist modified variables & sync runtime baseline before OS / Shell launch. */
   Status = gBS->CreateEventEx (
                   EVT_NOTIFY_SIGNAL,
                   TPL_CALLBACK,
@@ -1383,7 +2081,7 @@ AsiWinNvVarsEntry (
     DEBUG ((DEBUG_WARN, "[ASIWIN-NVVARS] CreateEventEx(ReadyToBoot) failed: %r\n", Status));
   }
 
-  /* Persist modified variables on ResetSystem() during boot services. */
+  /* 6. Persist modified variables on ResetSystem() during boot services. */
   TryRegisterResetNotify ();
   if (!mResetRegistered) {
     mResetNotifyEvent = EfiCreateProtocolNotifyEvent (
@@ -1395,7 +2093,7 @@ AsiWinNvVarsEntry (
                           );
   }
 
-  /* Guarantee zero file/BS access after ExitBootServices(). */
+  /* 7. Transition cleanly to runtime-only HVC/mailbox mode on ExitBootServices(). */
   Status = gBS->CreateEventEx (
                   EVT_NOTIFY_SIGNAL,
                   TPL_NOTIFY,
@@ -1408,6 +2106,23 @@ AsiWinNvVarsEntry (
     DEBUG ((DEBUG_WARN, "[ASIWIN-NVVARS] CreateEventEx(ExitBootServices) failed: %r\n", Status));
   }
 
-  DEBUG ((DEBUG_INFO, "[ASIWIN-NVVARS] Initialized ESP file-backed UEFI NVRAM driver (\\EFI\\ASIWIN\\NvVars.bin)\n"));
+  /* 8. Convert all runtime pointers cleanly on SetVirtualAddressMap(). */
+  Status = gBS->CreateEventEx (
+                  EVT_NOTIFY_SIGNAL,
+                  TPL_NOTIFY,
+                  OnVirtualAddressChange,
+                  NULL,
+                  &gEfiEventVirtualAddressChangeGuid,
+                  &mVirtualAddrChangeEvt
+                  );
+  if (EFI_ERROR (Status)) {
+    DEBUG ((DEBUG_WARN, "[ASIWIN-NVVARS] CreateEventEx(VirtualAddressChange) failed: %r\n", Status));
+  }
+
+  DEBUG ((
+    DEBUG_INFO,
+    "[ASIWIN-NVVARS] Initialized ESP + runtime HVC UEFI NVRAM driver (\\EFI\\ASIWIN\\NvVars.bin, EL2=%u)\n",
+    mEl2NvramHvcAvailable ? 1u : 0u
+    ));
   return EFI_SUCCESS;
 }

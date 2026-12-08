@@ -24,9 +24,10 @@
  *     via `MF_E_TRANSFORM_STREAM_CHANGE` on mid-stream SPS/VP9 resolution or bit-depth
  *     transitions.
  *   - Hardware identity advertised via `MFT_ENUM_HARDWARE_URL_Attribute` and
- *     `MFT_FRIENDLY_NAME_Attribute`; Phase 2 operates over system-memory MF buffers
- *     (`MF_SA_D3D11_AWARE = FALSE`) while accepting `MFT_MESSAGE_SET_D3D_MANAGER`
- *     cleanly for Phase 3 AGX WDDM zero-copy readiness.
+ *     `MFT_FRIENDLY_NAME_Attribute`; supports both system-memory MF buffers
+ *     (`IOCTL_APPLE_MEDIA_WRITE_BUFFER` / `READ_BUFFER`) and D3D11 manager
+ *     binding (`MF_SA_D3D11_AWARE = TRUE`, `MFT_MESSAGE_SET_D3D_MANAGER` ->
+ *     `APPLE_MEDIA_BUF_SHARED_GPU`).
  *   - Communicates with `AppleMedia.sys` via `GUID_DEVINTERFACE_APPLE_MEDIA`
  *     (`CM_Get_Device_Interface_ListW`) with fallback to `\\.\AppleMedia` using
  *     the frozen `"AMED"` IOCTL ABI (`apple_media_ioctl.h`).
@@ -93,6 +94,7 @@ extern const amed_guid_t AMED_CLSID_VIDEO_ENCODER_MFT;
 extern const amed_guid_t AMED_MF_MEDIATYPE_VIDEO;
 extern const amed_guid_t AMED_MFT_CATEGORY_VIDEO_DECODER;
 extern const amed_guid_t AMED_MFT_CATEGORY_VIDEO_ENCODER;
+extern const amed_guid_t AMED_IID_IMFDXGIDeviceManager;
 
 extern const amed_guid_t AMED_MF_SUBTYPE_H264;
 extern const amed_guid_t AMED_MF_SUBTYPE_H264_ES;
@@ -128,6 +130,8 @@ extern const amed_guid_t AMED_MF_SUBTYPE_YUY2;
 /* Default buffer sizing caps for DART-mapped bitstream/surface allocations */
 #define AMED_HW_DEFAULT_BITSTREAM_BYTES       (1024u * 1024u) /* 1 MiB (64 x 16 KiB pages) */
 #define AMED_HW_DEFAULT_FENCE_TIMEOUT_MS      2000u
+#define AMED_HW_XFER_INLINE_BYTES             4096u
+#define AMED_HW_XFER_CHUNK_BYTES              (1024u * 1024u) /* 1 MiB chunks <= 16 MiB IOCTL cap */
 
 /* ==========================================================================
  * 2. Portable MFT Metadata & Subtype / HRESULT Mapping Helpers
@@ -205,6 +209,36 @@ void amed_ioctl_build_wait_fence(apple_media_wait_fence_t *req,
                                  uint64_t fence_value,
                                  uint32_t timeout_ms);
 void amed_ioctl_build_get_stats(apple_media_stats_t *req);
+void amed_ioctl_build_write_buffer(apple_media_buffer_xfer_t *req,
+                                   uint32_t session_handle,
+                                   uint32_t buf_handle,
+                                   uint64_t offset,
+                                   uint32_t length);
+void amed_ioctl_build_read_buffer(apple_media_buffer_xfer_t *req,
+                                  uint32_t session_handle,
+                                  uint32_t buf_handle,
+                                  uint64_t offset,
+                                  uint32_t length);
+void amed_ioctl_build_submit_jpeg(apple_media_submit_jpeg_t *req,
+                                  uint32_t session_handle,
+                                  uint32_t bitstream_buf_handle,
+                                  uint32_t bitstream_offset,
+                                  uint32_t bitstream_length,
+                                  uint32_t output_buf_handle,
+                                  uint32_t output_y_offset,
+                                  uint32_t output_uv_offset,
+                                  uint32_t output_stride);
+void amed_ioctl_build_submit_prores(apple_media_submit_prores_t *req,
+                                    uint32_t session_handle,
+                                    apple_media_direction_t direction,
+                                    uint32_t src_buf_handle,
+                                    uint32_t src_offset,
+                                    uint32_t src_length,
+                                    uint32_t dst_buf_handle,
+                                    uint32_t dst_y_offset,
+                                    uint32_t dst_uv_offset,
+                                    uint32_t stride,
+                                    uint32_t profile);
 
 /* ==========================================================================
  * 4. Hardware Transport Client (`\\.\AppleMedia` or Host Mock IOCTL Backend)
@@ -252,23 +286,44 @@ typedef struct amed_hw_client {
     uint32_t                enc_gop_length;
     bool                    enc_low_latency;
 
+    /* D3D11 / DXGI Device Manager state (`MF_SA_D3D11_AWARE`) */
+    bool                    d3d11_manager_bound;
+    uintptr_t               d3d11_manager_token;
+    uint32_t                last_alloc_in_flags;
+    uint32_t                last_alloc_out_flags;
+
     /* Telemetry counters */
     uint64_t                last_fence;
     uint64_t                ioctls_issued;
     uint64_t                ioctls_failed;
     uint64_t                frames_submitted;
     uint64_t                frames_completed;
+    uint64_t                bytes_uploaded;
+    uint64_t                bytes_downloaded;
 } amed_hw_client_t;
 
 void amed_hw_client_init(amed_hw_client_t *client,
                          amed_ioctl_transport_fn ioctl_fn,
                          void *transport_ctx);
 apple_media_status_t amed_hw_client_query_caps(amed_hw_client_t *client);
+bool amed_hw_client_is_d3d11_aware(const amed_hw_client_t *client);
+apple_media_status_t amed_hw_client_set_d3d_manager(amed_hw_client_t *client,
+                                                    uintptr_t manager_token);
 apple_media_status_t amed_hw_client_ensure_session(amed_hw_client_t *client,
                                                    amed_mft_role_t role,
                                                    const amed_mft_media_type_t *in_type,
                                                    const amed_mft_media_type_t *out_type);
 void amed_hw_client_close_session(amed_hw_client_t *client);
+apple_media_status_t amed_hw_client_write_buffer(amed_hw_client_t *client,
+                                                 uint32_t buf_handle,
+                                                 uint64_t offset,
+                                                 const uint8_t *src,
+                                                 uint32_t len);
+apple_media_status_t amed_hw_client_read_buffer(amed_hw_client_t *client,
+                                                uint32_t buf_handle,
+                                                uint64_t offset,
+                                                uint8_t *dst,
+                                                uint32_t len);
 apple_media_status_t amed_hw_client_get_stats(amed_hw_client_t *client,
                                               apple_media_stats_t *out_stats);
 

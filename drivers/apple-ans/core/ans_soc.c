@@ -158,7 +158,7 @@ static const ans_soc_profile_t g_soc_profiles[] = {
             .pa_bits           = 42u,
         },
     },
-    /* Apple M4 (T8132 / Donan / H16) */
+    /* Apple M4 (T8132 / Donan / H16 / Mac16,13 live IODT manifest) */
     {
         .soc_id               = ANS_SOC_T8132,
         .chip_id              = 0x8132u,
@@ -170,15 +170,15 @@ static const ans_soc_profile_t g_soc_profiles[] = {
         .needs_ioq_workaround = true,
         .pa_bits              = 42u,
         .dram_base            = ANS_M4_DRAM_BASE,
-        .nvme_base            = 0x0C5CC0000ULL, /* Split reg[9]; overridden from ACPI/DT */
+        .nvme_base            = 0x4C5CC0000ULL, /* Split reg[9]; overridden from ACPI/DT */
         .nvme_size            = 0x10000u,
-        .nvmmu_base           = 0x085CC0000ULL, /* Split reg[3]; overridden from ACPI/DT */
-        .nvmmu_size           = 0x60010u,
-        .asc_base             = 0x081600000ULL,
+        .nvmmu_base           = 0x485CC0000ULL, /* Live Mac16,13 ADT ans reg[3] (sz=0x60000) */
+        .nvmmu_size           = 0x60000u,
+        .asc_base             = 0x481600000ULL, /* Live Mac16,13 ADT ans reg[0] */
         .asc_size             = 0x88000u,
-        .mbox_base            = 0x081608000ULL,
+        .mbox_base            = 0x481608000ULL, /* Live Mac16,13 ADT ans reg[0] + 0x8000 */
         .mbox_size            = 0x4000u,
-        .sart_base            = 0x085C50000ULL,
+        .sart_base            = 0x485C50000ULL, /* Live Mac16,13 ADT sart-ans */
         .sart_size            = 0xC000u,
         .sart_version         = 4u,
         .nvme_irq             = 1018u,
@@ -364,7 +364,8 @@ const ans_soc_profile_t *ans_soc_lookup_nvme_base(uint64_t nvme_base)
     if (nvme_base == 0x44DCC0000ULL || nvme_base == 0x40DCC0000ULL) {
         return ans_soc_get_profile(ANS_SOC_T6041);
     }
-    if (nvme_base == 0x0C5CC0000ULL || nvme_base == 0x085CC0000ULL) {
+    if (nvme_base == 0x4C5CC0000ULL || nvme_base == 0x485CC0000ULL ||
+        nvme_base == 0x0C5CC0000ULL || nvme_base == 0x085CC0000ULL) {
         return ans_soc_get_profile(ANS_SOC_T8132);
     }
     if (nvme_base == 0x38BCC0000ULL) {

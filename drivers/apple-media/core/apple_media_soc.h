@@ -63,6 +63,12 @@ typedef enum apple_media_dart_ver {
 #define APPLE_MEDIA_BANK_AVE1_SRAM    18u
 #define APPLE_MEDIA_BANK_AVE1_MBOX    19u
 #define APPLE_MEDIA_BANK_DART_AVE1    20u
+#define APPLE_MEDIA_BANK_APR0         21u
+#define APPLE_MEDIA_BANK_APR0_CTRL    22u
+#define APPLE_MEDIA_BANK_DART_APR0    23u
+#define APPLE_MEDIA_BANK_APR1         24u
+#define APPLE_MEDIA_BANK_APR1_CTRL    25u
+#define APPLE_MEDIA_BANK_DART_APR1    26u
 
 typedef struct apple_media_mmio_ops {
     void *ctx;

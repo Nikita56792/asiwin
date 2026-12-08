@@ -70,15 +70,15 @@ extern "C" {
 #define ISP_CISP_MBOX_PHYS_T8112      0x22C4C4000ULL
 #define ISP_CISP_MBOX_BAR0_OFFSET     0x024C4000u /* Offset within untrimmed ADT reg[0] */
 #define ISP_CISP_MBOX_BAR0_OFFSET_M4  0x02920000u /* Offset within untrimmed M4 reg[0] (0x3FF0000) */
-#define ISP_CISP_MBOX_PHYS_T8132      0x482920000ULL
+#define ISP_CISP_MBOX_PHYS_T8132      0x48E920000ULL
 #define ISP_CISP_MBOX_PHYS_T6040      0x582920000ULL
 #define ISP_CISP_MBOX_PHYS_T6041      0x582920000ULL
 #define ISP_CISP_DART0_PHYS_T8112     0x22C4A8000ULL
 #define ISP_CISP_DART1_PHYS_T8112     0x22C4B4000ULL
 #define ISP_CISP_DART2_PHYS_T8112     0x22C4BC000ULL
-#define ISP_CISP_DART0_PHYS_T8132     0x4828C0000ULL
-#define ISP_CISP_DART1_PHYS_T8132     0x4828E0000ULL
-#define ISP_CISP_DART2_PHYS_T8132     0x482900000ULL
+#define ISP_CISP_DART0_PHYS_T8132     0x48E8C0000ULL
+#define ISP_CISP_DART1_PHYS_T8132     0x48E8E0000ULL
+#define ISP_CISP_DART2_PHYS_T8132     0x48E900000ULL
 #define ISP_CISP_DART0_PHYS_T6041     0x5828C0000ULL
 #define ISP_CISP_DART1_PHYS_T6041     0x5828E0000ULL
 #define ISP_CISP_DART2_PHYS_T6041     0x582900000ULL
@@ -191,6 +191,8 @@ extern "C" {
 #define CISP_OP_CH_SET_FILE_LOAD              0x0111u
 #define CISP_OP_CH_SIF_PIXEL_FORMAT_SET       0x0115u
 #define CISP_OP_CH_BUFFER_POOL_CONFIG_SET     0x0117u
+#define CISP_OP_CH_PROPERTY_WRITE             0x0122u
+#define CISP_OP_CH_PROPERTY_READ              0x0123u
 #define CISP_OP_CH_SBS_ENABLE                 0x013Bu
 #define CISP_OP_CH_AE_FRAME_RATE_MAX_SET      0x0208u
 #define CISP_OP_CH_AE_FRAME_RATE_MIN_SET      0x020Au
@@ -223,6 +225,24 @@ extern "C" {
 #define CISP_MBNR_ENABLE_VAL                  0x1u
 #define CISP_FPS_MAX_DEN                      7680u /* 30 fps (256/7680) */
 #define CISP_FPS_MIN_DEN                      3840u /* 15 fps (256/3840) */
+
+/* CISP Property IDs for CISP_OP_CH_PROPERTY_WRITE / READ */
+#define CISP_PROP_EXPOSURE_US                 0x0001u
+#define CISP_PROP_AUTO_EXPOSURE               0x0002u
+#define CISP_PROP_ISO_GAIN                    0x0003u
+#define CISP_PROP_WB_TEMP_KELVIN              0x0004u
+#define CISP_PROP_AUTO_WB                     0x0005u
+#define CISP_PROP_BRIGHTNESS                  0x0006u
+#define CISP_PROP_CONTRAST                    0x0007u
+#define CISP_PROP_BACKLIGHT_COMP              0x0008u
+#define CISP_PROP_ZOOM                        0x0009u
+#define CISP_PROP_PAN                         0x000Au
+#define CISP_PROP_TILT                        0x000Bu
+#define CISP_PROP_FOCUS                       0x000Cu
+#define CISP_PROP_CENTER_STAGE                0x000Du
+
+#define ISP_CISP_CTRL_FLAG_AUTO               0x0001u
+#define ISP_CISP_CTRL_FLAG_MANUAL             0x0002u
 
 /* ==========================================================================
  * EL2 HVC Camera Boot-Info Contract (HV_WIN_HVC_CAM_INFO = 0xC6000036)
@@ -552,6 +572,15 @@ typedef struct cisp_cmd_ch_temp_filter_start {
 } cisp_cmd_ch_temp_filter_start_t;
 APPLE_ISP_CISP_STATIC_ASSERT(sizeof(cisp_cmd_ch_temp_filter_start_t) == 0x14u, cmd_tf_sz);
 
+typedef struct cisp_cmd_ch_property {
+    uint64_t opcode;
+    uint32_t chan;
+    uint32_t prop_id;
+    int32_t  value;
+    uint32_t flags;
+} cisp_cmd_ch_property_t;
+APPLE_ISP_CISP_STATIC_ASSERT(sizeof(cisp_cmd_ch_property_t) == 0x18u, cmd_ch_prop_sz);
+
 #pragma pack(pop)
 
 /* ==========================================================================
@@ -579,6 +608,8 @@ typedef struct apple_isp_cisp_dma_ops {
     void    (*on_frame)(void *ctx, uint32_t slot_idx, uint32_t seq,
                         uint64_t timestamp_us, bool error);
     void    (*on_log)(void *ctx, const char *msg, size_t len);
+    void    (*sync_for_device)(void *ctx, void *virt, size_t size);
+    void    (*sync_for_cpu)(void *ctx, void *virt, size_t size);
 } apple_isp_cisp_dma_ops_t;
 
 typedef struct apple_isp_mdart_region {
@@ -692,6 +723,24 @@ typedef struct apple_isp_cisp_preset {
     uint32_t total_size;
 } apple_isp_cisp_preset_t;
 
+typedef struct apple_isp_cisp_controls {
+    int32_t  exposure_ev;         /* [-13 .. -1], default -6 */
+    uint32_t exposure_us;         /* [100 .. 33333], default 16667 */
+    bool     auto_exposure;       /* default true */
+    int32_t  zoom;                /* [100 .. 400] %, default 100 */
+    int32_t  pan;                 /* [-45 .. 45] deg, default 0 */
+    int32_t  tilt;                /* [-45 .. 45] deg, default 0 */
+    int32_t  focus;               /* [0 .. 255], default 0 */
+    bool     auto_focus;          /* default true (Center Stage toggle when supported) */
+    bool     center_stage_enable; /* Valid only on M4 Center Stage SoCs */
+    int32_t  brightness;          /* [-100 .. 100], default 0 */
+    int32_t  contrast;            /* [0 .. 200], default 100 */
+    int32_t  white_balance;       /* [2500 .. 10000] K, default 5500 */
+    bool     auto_white_balance;  /* default true */
+    int32_t  gain;                /* [100 .. 6400] ISO, default 200 */
+    int32_t  backlight_comp;      /* [0 .. 1], default 0 */
+} apple_isp_cisp_controls_t;
+
 typedef struct apple_isp_cisp_surf {
     bool     allocated;
     bool     submitted;
@@ -802,6 +851,9 @@ typedef struct apple_isp_cisp {
     uint32_t                   timestamp_freq;
     char                       module_sn[24];
     apple_isp_cisp_preset_t    active_preset;
+    bool                       has_center_stage;
+    apple_isp_cisp_controls_t  controls;
+    uint32_t                   control_updates;
 
     /* Optional external calibration setfile (copied into data_surf on capture start) */
     const uint8_t             *setfile_ptr;
@@ -851,6 +903,23 @@ void apple_isp_cisp_classify_bars(const apple_isp_mmio_desc_t *bars,
                                   apple_isp_bar_map_result_t *out);
 bool apple_isp_cisp_get_j413_preset(uint32_t width, uint32_t height,
                                     apple_isp_cisp_preset_t *out_preset);
+bool apple_isp_cisp_get_m4_preset(uint32_t width, uint32_t height,
+                                  bool center_stage,
+                                  apple_isp_cisp_preset_t *out_preset);
+bool apple_isp_cisp_get_preset(apple_isp_soc_id_t soc_id,
+                               uint32_t width, uint32_t height,
+                               bool center_stage,
+                               apple_isp_cisp_preset_t *out_preset);
+void apple_isp_cisp_apply_ptz_to_preset(const apple_isp_cisp_controls_t *ctrl,
+                                        apple_isp_cisp_preset_t *preset);
+void apple_isp_cisp_controls_default(apple_isp_cisp_controls_t *ctrl);
+apple_isp_status_t apple_isp_cisp_validate_controls(const apple_isp_cisp_t *cisp,
+                                                    apple_isp_cisp_controls_t *ctrl);
+apple_isp_status_t apple_isp_cisp_set_controls(apple_isp_cisp_t *cisp,
+                                               const apple_isp_cisp_controls_t *ctrl);
+apple_isp_status_t apple_isp_cisp_get_controls(const apple_isp_cisp_t *cisp,
+                                               apple_isp_cisp_controls_t *ctrl_out);
+int32_t apple_isp_cisp_exposure_ev_to_us(int32_t ev);
 bool apple_isp_el2_cam_info_valid(const apple_isp_el2_cam_info_t *info);
 const char *apple_isp_cisp_stage_name(apple_isp_cisp_stage_t stage);
 const char *apple_isp_cisp_sensor_name(uint32_t sensor_version);

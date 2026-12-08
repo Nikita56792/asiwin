@@ -196,6 +196,11 @@ apple_aud_status_t apple_sn012776_read_pwr_ctrl(const apple_sn012776_array_t *ar
                                                 uint32_t amp_idx,
                                                 uint8_t *pwr_out);
 
+typedef enum {
+    APPLE_AMP_MODEL_SN012776 = 0,
+    APPLE_AMP_MODEL_TAS5770L = 1
+} apple_amp_model_t;
+
 /* Clear emergency mute latch after operator/watchdog verifies safe condition */
 apple_aud_status_t apple_sn012776_clear_emergency(apple_sn012776_array_t *arr);
 
@@ -289,6 +294,9 @@ apple_aud_status_t apple_tas5770l_poll_all_faults(apple_tas5770l_array_t *arr,
                                                   uint32_t *fault_amp_mask_out,
                                                   uint8_t *combined_fault_flags_out);
 apple_aud_status_t apple_tas5770l_emergency_mute_all(apple_tas5770l_array_t *arr);
+apple_aud_status_t apple_tas5770l_read_pwr_ctrl(const apple_tas5770l_array_t *arr,
+                                                uint32_t amp_idx,
+                                                uint8_t *pwr_out);
 apple_aud_status_t apple_tas5770l_clear_emergency(apple_tas5770l_array_t *arr);
 apple_aud_status_t apple_tas5770l_lock_unready_array(apple_tas5770l_array_t *arr,
                                                      apple_audio_soc_t soc,
@@ -300,12 +308,16 @@ void apple_tas5770l_dsp_emergency_mute_cb(void *ctx, uint32_t trip_flags);
  *   - T6041 (Mac16,5): i2c2 (2U)
  *   - T8112 (J413):    i2c3 (3U)
  * ========================================================================== */
+#define CS42L84_I2C_BUS_T8132_J715   1U
 #define CS42L84_I2C_BUS_T6041        2U
 #define CS42L84_I2C_BUS_T8112        3U
 #define CS42L84_I2C_BUS              CS42L84_I2C_BUS_T6041
 #define CS42L84_I2C_ADDR             0x4BU
 
 static inline uint8_t apple_cs42l84_i2c_bus_for_soc(apple_audio_soc_t soc) {
+    if (soc == APPLE_SOC_T8132_J715) {
+        return CS42L84_I2C_BUS_T8132_J715;
+    }
     return apple_audio_soc_is_t8112(soc) ? CS42L84_I2C_BUS_T8112 : CS42L84_I2C_BUS_T6041;
 }
 
@@ -463,6 +475,8 @@ static inline uint8_t apple_cs42l84_i2c_bus_for_soc(apple_audio_soc_t soc) {
 #define CS42L84_REG16_HS_DET_CTL2       0x1811U
 #define CS42L84_REG16_HS_SWITCH_CTL     0x1812U
 #define CS42L84_REG16_HS_CLAMP_DISABLE  0x1813U
+#define CS42L84_REG16_IMP_SENSE_CTL     0x1814U
+#define CS42L84_REG16_IMP_SENSE_VAL     0x1815U /* 4 Ohm/LSB measured load impedance */
 
 #define CS42L84_HS_DET_CTL2_CTL_SHIFT   6U
 #define CS42L84_HS_DET_CTL2_CTL_MASK    0xC0U
@@ -489,11 +503,23 @@ static inline uint8_t apple_cs42l84_i2c_bus_for_soc(apple_audio_soc_t soc) {
                                          CS42L84_HS_SWITCH_CTL_HSB_FILT_HS3 | \
                                          CS42L84_HS_SWITCH_CTL_GNDHS_HS3    | \
                                          CS42L84_HS_SWITCH_CTL_HSB_HS4)     /* 0xA6 */
+#define CS42L84_HS_SWITCH_OMTP          (CS42L84_HS_SWITCH_CTL_REF_HS4      | \
+                                         CS42L84_HS_SWITCH_CTL_HSB_FILT_HS4 | \
+                                         CS42L84_HS_SWITCH_CTL_GNDHS_HS4    | \
+                                         CS42L84_HS_SWITCH_CTL_HSB_HS3)     /* 0x59 */
 
 /* ADC, DAC & Headphone volume registers (16-bit BE) */
 #define CS42L84_REG16_ADC_CTL1          0x2000U
+#define CS42L84_ADC_CTL1_UNMUTE         (1U << 0)
+#define CS42L84_REG16_ADC_VOL           0x2001U /* 0x00=0 dB digital ADC volume */
+#define CS42L84_REG16_ADC_PGA_CTL       0x2002U /* [4:0]=ADC PGA gain (1 dB/step, 0x0C=+12 dB) */
 #define CS42L84_REG16_ADC_CTL4          0x2003U
 #define CS42L84_ADC_CTL4_HPF_EN         (1U << 0)
+#define CS42L84_REG16_ADC_MUX_CTL       0x2004U /* Analog headset mic input mux (HS4=CTIA, HS3=OMTP) */
+#define CS42L84_ADC_PGA_DEFAULT_DB      0x0CU
+#define CS42L84_ADC_VOL_0DB             0x00U
+#define CS42L84_ADC_MUX_HS4             0x01U   /* CTIA: Sleeve = HS4 */
+#define CS42L84_ADC_MUX_HS3             0x02U   /* OMTP: Ring2  = HS3 */
 
 #define CS42L84_REG16_DAC_CTL1          0x3000U
 #define CS42L84_DAC_CTL1_UNMUTE         (1U << 0)
@@ -505,6 +531,7 @@ static inline uint8_t apple_cs42l84_i2c_bus_for_soc(apple_audio_soc_t soc) {
 #define CS42L84_REG16_HP_VOL_CTL        0x3020U
 #define CS42L84_HP_VOL_CTL_SOFT         (1U << 0)
 #define CS42L84_HP_VOL_CTL_ZERO_CROSS   (1U << 1)
+#define CS42L84_REG16_HP_GAIN_CTL       0x3021U /* 0=1.25Vrms Low-Z, 1=2Vrms Med-Z, 2=3Vrms High-Z */
 
 /* Internal audio bus source routing & ASP/I2S serial port registers (16-bit BE) */
 #define CS42L84_REG16_BUS_ASP_TX_SRC    0x4000U
@@ -599,6 +626,9 @@ typedef struct {
     uint8_t                    last_vol_code;        /* Last DAC attenuation code written/attempted */
     apple_aud_status_t         last_vol_err;         /* Status of last DAC volume/mute I2C write */
     bool                       mic_bias_active;
+    bool                       omtp_pinout;          /* True if OMTP fallback (HS3 mic, HS4 GND) */
+    uint8_t                    adc_pga_gain;         /* Configured ADC PGA gain step */
+    uint8_t                    adc_vol;              /* Configured ADC digital volume code */
     uint8_t                    last_plug_status_raw; /* Last read TSRS_PLUG_STATUS (0x1288) */
     uint8_t                    tip_state;            /* Last debounced 2-bit tip state (0/1/3) */
     uint8_t                    ring_state;           /* Last debounced 2-bit ring state (0/1/3) */

@@ -32,9 +32,15 @@ static const GUID APPLE_HEADPHONE_CIRCUIT_GUID = {
     0x4e9f6041, 0xa0d1, 0x4b88, { 0x9c, 0x11, 0x51, 0x38, 0x00, 0x00, 0x00, 0x03 }
 };
 
+/* {4E9F6041-A0D1-4B88-9C11-513800000004} */
+static const GUID APPLE_HDMI_CIRCUIT_GUID = {
+    0x4e9f6041, 0xa0d1, 0x4b88, { 0x9c, 0x11, 0x51, 0x38, 0x00, 0x00, 0x00, 0x04 }
+};
+
 DECLARE_CONST_UNICODE_STRING(g_RenderCircuitName,    L"AppleSpeakerRender0");
 DECLARE_CONST_UNICODE_STRING(g_HeadphoneCircuitName, L"AppleHeadphoneRender0");
 DECLARE_CONST_UNICODE_STRING(g_CaptureCircuitName,   L"AppleMicCapture0");
+DECLARE_CONST_UNICODE_STRING(g_HdmiCircuitName,      L"AppleHdmiAudioRender0");
 
 /* ==========================================================================
  * Global WDF Control Device State for WinPE / Console Diagnostics
@@ -136,6 +142,15 @@ static VOID AppleAudio_PublishDiagTelemetry(_In_opt_ PAPPLE_AUDIO_DEVICE_CONTEXT
     ULONG csVolErr  = DevCtx->HeadphoneCodecReady
                           ? (ULONG)(int32_t)DevCtx->HeadphoneCodec.last_vol_err
                           : (ULONG)(int32_t)APPLE_AUD_ERR_NOT_READY;
+    ULONG csImpOhms = DevCtx->HeadphoneCodecReady
+                          ? (ULONG)DevCtx->HeadphoneCodec.measured_ohms
+                          : 0U;
+    ULONG csImpCls  = DevCtx->HeadphoneCodecReady
+                          ? (ULONG)DevCtx->HeadphoneCodec.imp_class
+                          : 0U;
+    ULONG csOmtp    = (DevCtx->HeadphoneCodecReady && DevCtx->HeadphoneCodec.omtp_pinout)
+                          ? 1U
+                          : 0U;
 
     AppleAudio_AssignRegUlong(hKey, L"AudioIrqCount",       irqCount);
     AppleAudio_AssignRegUlong(hKey, L"AudioDpcPkts",        dpcPkts);
@@ -151,6 +166,12 @@ static VOID AppleAudio_PublishDiagTelemetry(_In_opt_ PAPPLE_AUDIO_DEVICE_CONTEXT
     AppleAudio_AssignRegUlong(hKey, L"AudioCs42PllLocked",  csPllLocked);
     AppleAudio_AssignRegUlong(hKey, L"AudioCs42VolCode",    csVolCode);
     AppleAudio_AssignRegUlong(hKey, L"AudioCs42VolErr",     csVolErr);
+    AppleAudio_AssignRegUlong(hKey, L"AudioCs42ImpOhms",    csImpOhms);
+    AppleAudio_AssignRegUlong(hKey, L"AudioCs42ImpClass",   csImpCls);
+    AppleAudio_AssignRegUlong(hKey, L"AudioCs42Omtp",       csOmtp);
+    AppleAudio_AssignRegUlong(hKey, L"AudioIopReady",       DevCtx->IopAudioReady ? 1U : 0U);
+    AppleAudio_AssignRegUlong(hKey, L"AudioHdmiConn",       DevCtx->HdmiAudio.connected ? 1U : 0U);
+    AppleAudio_AssignRegUlong(hKey, L"AudioHdmiJackChg",    DevCtx->HdmiAudio.jack_change_count);
     AppleAudio_AssignRegUlong(hKey, L"AudioMcaSwLen",       DevCtx->McaSwitchBar.Length);
 
     WdfRegistryClose(hKey);
@@ -629,6 +650,11 @@ static VOID AppleAudio_UnmapAllBars(_In_ PAPPLE_AUDIO_DEVICE_CONTEXT DevCtx) {
         DevCtx->El2CtrlVa    = NULL;
         DevCtx->El2CtrlValid = FALSE;
     }
+    if (DevCtx->IopAscBar.Va != NULL) {
+        MmUnmapIoSpace(DevCtx->IopAscBar.Va, DevCtx->IopAscBar.Length);
+        DevCtx->IopAscBar.Va     = NULL;
+        DevCtx->IopAscBar.Length = 0U;
+    }
     if (DevCtx->McaSwitchBar.Va != NULL) {
         MmUnmapIoSpace(DevCtx->McaSwitchBar.Va, DevCtx->McaSwitchBar.Length);
         DevCtx->McaSwitchBar.Va     = NULL;
@@ -660,6 +686,7 @@ static VOID AppleAudio_UnmapAllBars(_In_ PAPPLE_AUDIO_DEVICE_CONTEXT DevCtx) {
         DevCtx->AdmacBar.Length = 0U;
     }
     DevCtx->AopAdmacReady   = FALSE;
+    DevCtx->IopAudioReady   = FALSE;
     DevCtx->DirectI2cActive = FALSE;
 }
 
@@ -759,6 +786,13 @@ static VOID AppleAudio_InitDefaultVolMuteStates(_In_ PAPPLE_AUDIO_DEVICE_CONTEXT
                                     APPLE_AUDIO_MAX_VOL_CHANNELS,
                                     0,
                                     false);
+    (void)apple_audio_vol_mute_init(&DevCtx->HdmiVolMute,
+                                    APPLE_AUDIO_RENDER_VOL_MIN,
+                                    APPLE_AUDIO_RENDER_VOL_MAX,
+                                    APPLE_AUDIO_VOL_STEP,
+                                    APPLE_AUDIO_MAX_VOL_CHANNELS,
+                                    APPLE_AUDIO_RENDER_VOL_DEF,
+                                    false);
 
     DevCtx->MutedByUser             = FALSE;
     DevCtx->VolumeDbScaled          = APPLE_AUDIO_RENDER_VOL_DEF;
@@ -766,6 +800,111 @@ static VOID AppleAudio_InitDefaultVolMuteStates(_In_ PAPPLE_AUDIO_DEVICE_CONTEXT
     DevCtx->HeadphoneVolumeDbScaled = APPLE_AUDIO_HP_VOL_DEF;
     DevCtx->CaptureMutedByUser      = FALSE;
     DevCtx->CaptureVolumeDbScaled   = 0;
+    DevCtx->HdmiMutedByUser         = FALSE;
+    DevCtx->HdmiVolumeDbScaled      = APPLE_AUDIO_RENDER_VOL_DEF;
+}
+
+/* ==========================================================================
+ * Unified Speaker Amp Dispatchers (SN012776 + TAS5770L, Q31 Fail-Closed)
+ * ========================================================================== */
+
+static BOOLEAN AppleAudio_SpeakerIsEmergencyMuted(_In_ const APPLE_AUDIO_DEVICE_CONTEXT *DevCtx) {
+    if (DevCtx->SpeakerAmpModel == APPLE_AMP_MODEL_TAS5770L) {
+        return (DevCtx->Tas5770lAmps.emergency_muted || DevCtx->SpeakerAmps.emergency_muted)
+                   ? TRUE
+                   : FALSE;
+    }
+    return DevCtx->SpeakerAmps.emergency_muted ? TRUE : FALSE;
+}
+
+static ULONG AppleAudio_SpeakerAmpCount(_In_ const APPLE_AUDIO_DEVICE_CONTEXT *DevCtx) {
+    if (DevCtx->SpeakerAmpModel == APPLE_AMP_MODEL_TAS5770L) {
+        return DevCtx->Tas5770lAmps.amp_count;
+    }
+    return DevCtx->SpeakerAmps.amp_count;
+}
+
+static BOOLEAN AppleAudio_SpeakerAnyAmpMuted(_In_ const APPLE_AUDIO_DEVICE_CONTEXT *DevCtx) {
+    if (DevCtx->SpeakerAmpModel == APPLE_AMP_MODEL_TAS5770L) {
+        for (uint32_t i = 0U; i < DevCtx->Tas5770lAmps.amp_count; ++i) {
+            if (DevCtx->Tas5770lAmps.amps[i].muted) {
+                return TRUE;
+            }
+        }
+        return FALSE;
+    }
+    for (uint32_t i = 0U; i < DevCtx->SpeakerAmps.amp_count; ++i) {
+        if (DevCtx->SpeakerAmps.amps[i].muted) {
+            return TRUE;
+        }
+    }
+    return FALSE;
+}
+
+static BOOLEAN AppleAudio_SpeakerIsAllMuted(_In_ const APPLE_AUDIO_DEVICE_CONTEXT *DevCtx) {
+    if (DevCtx->SpeakerAmpModel == APPLE_AMP_MODEL_TAS5770L) {
+        for (uint32_t i = 0U; i < DevCtx->Tas5770lAmps.amp_count; ++i) {
+            if (!DevCtx->Tas5770lAmps.amps[i].muted) {
+                return FALSE;
+            }
+        }
+        return TRUE;
+    }
+    for (uint32_t i = 0U; i < DevCtx->SpeakerAmps.amp_count; ++i) {
+        if (!DevCtx->SpeakerAmps.amps[i].muted) {
+            return FALSE;
+        }
+    }
+    return TRUE;
+}
+
+static apple_aud_status_t AppleAudio_SpeakerSoftStart(_Inout_ PAPPLE_AUDIO_DEVICE_CONTEXT DevCtx,
+                                                      _In_ uint8_t targetDvc) {
+    if (DevCtx->SpeakerAmpModel == APPLE_AMP_MODEL_TAS5770L) {
+        return apple_tas5770l_soft_start(&DevCtx->Tas5770lAmps, targetDvc);
+    }
+    return apple_sn012776_soft_start(&DevCtx->SpeakerAmps, targetDvc);
+}
+
+static apple_aud_status_t AppleAudio_SpeakerSoftMuteAll(_Inout_ PAPPLE_AUDIO_DEVICE_CONTEXT DevCtx) {
+    if (DevCtx->SpeakerAmpModel == APPLE_AMP_MODEL_TAS5770L) {
+        return apple_tas5770l_soft_mute_all(&DevCtx->Tas5770lAmps);
+    }
+    return apple_sn012776_soft_mute_all(&DevCtx->SpeakerAmps);
+}
+
+static apple_aud_status_t AppleAudio_SpeakerShutdownAll(_Inout_ PAPPLE_AUDIO_DEVICE_CONTEXT DevCtx) {
+    if (DevCtx->SpeakerAmpModel == APPLE_AMP_MODEL_TAS5770L) {
+        return apple_tas5770l_shutdown_all(&DevCtx->Tas5770lAmps);
+    }
+    return apple_sn012776_shutdown_all(&DevCtx->SpeakerAmps);
+}
+
+static VOID AppleAudio_SpeakerReadDiagBytes(_In_ PAPPLE_AUDIO_DEVICE_CONTEXT DevCtx,
+                                            _In_ ULONG Index,
+                                            _Out_ uint8_t *RevOut,
+                                            _Out_ uint8_t *PwrOut) {
+    *RevOut = 0U;
+    *PwrOut = 0xFFU;
+    if (DevCtx->SpeakerAmpModel == APPLE_AMP_MODEL_TAS5770L) {
+        if (Index < DevCtx->Tas5770lAmps.amp_count) {
+            *RevOut = DevCtx->Tas5770lAmps.amps[Index].rev_id;
+            if (DevCtx->Tas5770lAmps.amps[Index].initialized) {
+                if (apple_tas5770l_read_pwr_ctrl(&DevCtx->Tas5770lAmps, Index, PwrOut) != APPLE_AUD_OK) {
+                    *PwrOut = DevCtx->Tas5770lAmps.amps[Index].pwr_ctrl;
+                }
+            }
+        }
+        return;
+    }
+    if (Index < DevCtx->SpeakerAmps.amp_count) {
+        *RevOut = DevCtx->SpeakerAmps.amps[Index].rev_id;
+        if (DevCtx->SpeakerAmps.amps[Index].initialized) {
+            if (apple_sn012776_read_pwr_ctrl(&DevCtx->SpeakerAmps, Index, PwrOut) != APPLE_AUD_OK) {
+                *PwrOut = DevCtx->SpeakerAmps.amps[Index].pwr_ctrl;
+            }
+        }
+    }
 }
 
 /* Passive-level work item that executes synchronous SPB I2C emergency mute
@@ -777,19 +916,22 @@ VOID AppleAudio_EvtEmergencyMuteWorkItem(_In_ WDFWORKITEM WorkItem) {
     if (!devCtx) {
         return;
     }
-    (void)apple_sn012776_emergency_mute_all(&devCtx->SpeakerAmps);
+    if (devCtx->SpeakerAmpModel == APPLE_AMP_MODEL_TAS5770L) {
+        apple_tas5770l_dsp_emergency_mute_cb(&devCtx->Tas5770lAmps, SPEAKER_TRIP_AMP_FAULT);
+    } else {
+        (void)apple_sn012776_emergency_mute_all(&devCtx->SpeakerAmps);
+    }
 }
 
 /* CRITICAL SAFETY CALLBACK:
  * Invoked immediately by apple_speaker_dsp on OVER_TEMP, DC_FAULT, or AMP_FAULT.
- * Commands emergency hardware mute across ALL SN012776 speaker amplifiers.
+ * Commands emergency hardware mute across ALL SN012776 / TAS5770L speaker amplifiers.
  */
 static void AppleAudio_EmergencyMuteCallback(void *ctx, uint32_t trip_flags) {
     PAPPLE_AUDIO_DEVICE_CONTEXT devCtx = (PAPPLE_AUDIO_DEVICE_CONTEXT)ctx;
     if (!devCtx) {
         return;
     }
-    UNREFERENCED_PARAMETER(trip_flags);
 
     /* Immediately latch software emergency mute state regardless of IRQL */
     devCtx->SpeakerAmps.emergency_muted = true;
@@ -798,9 +940,19 @@ static void AppleAudio_EmergencyMuteCallback(void *ctx, uint32_t trip_flags) {
         devCtx->SpeakerAmps.amps[i].emergency_latched = true;
         devCtx->SpeakerAmps.amps[i].dvc_attenuation = SN012776_DVC_MUTE;
     }
+    devCtx->Tas5770lAmps.emergency_muted = true;
+    for (uint32_t i = 0; i < devCtx->Tas5770lAmps.amp_count; ++i) {
+        devCtx->Tas5770lAmps.amps[i].muted = true;
+        devCtx->Tas5770lAmps.amps[i].emergency_latched = true;
+        devCtx->Tas5770lAmps.amps[i].dvc_attenuation = TAS5770L_DVC_MUTE;
+    }
 
     if (KeGetCurrentIrql() == PASSIVE_LEVEL) {
-        (void)apple_sn012776_emergency_mute_all(&devCtx->SpeakerAmps);
+        if (devCtx->SpeakerAmpModel == APPLE_AMP_MODEL_TAS5770L) {
+            apple_tas5770l_dsp_emergency_mute_cb(&devCtx->Tas5770lAmps, trip_flags);
+        } else {
+            (void)apple_sn012776_emergency_mute_all(&devCtx->SpeakerAmps);
+        }
     } else if (devCtx->EmergencyMuteWorkItem != NULL) {
         WdfWorkItemEnqueue(devCtx->EmergencyMuteWorkItem);
     }
@@ -850,7 +1002,7 @@ static void AppleAudio_SwitchOutputRoute(_In_ PAPPLE_AUDIO_DEVICE_CONTEXT DevCtx
          */
         (void)apple_speaker_dsp_set_mute(&DevCtx->SpeakerDsp, true);
         if (DevCtx->SpeakerAmpsReady) {
-            (void)apple_sn012776_soft_mute_all(&DevCtx->SpeakerAmps);
+            (void)AppleAudio_SpeakerSoftMuteAll(DevCtx);
         }
         (void)apple_mca_stop_tx(&DevCtx->Mca, MCA_CLUSTER_SPEAKER);
 
@@ -899,7 +1051,7 @@ static void AppleAudio_SwitchOutputRoute(_In_ PAPPLE_AUDIO_DEVICE_CONTEXT DevCtx
         if (spkStreamRunning &&
             DevCtx->SpeakerDspReady &&
             DevCtx->SpeakerAmpsReady &&
-            !DevCtx->SpeakerAmps.emergency_muted &&
+            !AppleAudio_SpeakerIsEmergencyMuted(DevCtx) &&
             !apple_audio_vol_is_all_muted(&DevCtx->SpeakerVolMute) &&
             apple_speaker_dsp_get_trip_flags(&DevCtx->SpeakerDsp) == SPEAKER_TRIP_NONE) {
             int32_t gainQ30 = apple_audio_vol_effective_gain_q30(&DevCtx->SpeakerVolMute);
@@ -907,7 +1059,7 @@ static void AppleAudio_SwitchOutputRoute(_In_ PAPPLE_AUDIO_DEVICE_CONTEXT DevCtx
             (void)apple_speaker_dsp_set_mute(&DevCtx->SpeakerDsp, false);
             (void)apple_speaker_dsp_start_fade_in(&DevCtx->SpeakerDsp);
             (void)apple_mca_prepare_tx(&DevCtx->Mca, MCA_CLUSTER_SPEAKER);
-            if (apple_sn012776_soft_start(&DevCtx->SpeakerAmps, SN012776_DVC_DEFAULT_SAFE) != APPLE_AUD_OK) {
+            if (AppleAudio_SpeakerSoftStart(DevCtx, SN012776_DVC_DEFAULT_SAFE) != APPLE_AUD_OK) {
                 (void)apple_speaker_dsp_set_mute(&DevCtx->SpeakerDsp, true);
                 (void)apple_mca_stop_tx(&DevCtx->Mca, MCA_CLUSTER_SPEAKER);
             } else {
@@ -1192,6 +1344,28 @@ static ULONGLONG AppleAudio_QueryStreamTotalBytesLocked(_In_ PAPPLE_AUDIO_DEVICE
     }
 
     uint64_t liveTotal = 0ULL;
+    if (StreamCtx->IsHdmi) {
+        return totalBytes;
+    }
+    if (StreamCtx->UseIopAudio && DevCtx->IopAudioReady && DevCtx->IopAudio.initialized) {
+        uint64_t iopFrames = 0ULL;
+        if (apple_audio_iop_get_position(&DevCtx->IopAudio,
+                                         StreamCtx->IopStreamId,
+                                         false,
+                                         &iopFrames,
+                                         NULL,
+                                         NULL) == APPLE_AUD_OK) {
+            ULONG dmaFrameBytes = (StreamCtx->DmaChannels > 0U)
+                                      ? (StreamCtx->DmaChannels * (ULONG)sizeof(int32_t))
+                                      : (2U * (ULONG)sizeof(int32_t));
+            ULONGLONG iopDelta = (iopFrames >= StreamCtx->IopFramesAtRunStart)
+                                     ? ((iopFrames - StreamCtx->IopFramesAtRunStart) * (ULONGLONG)dmaFrameBytes)
+                                     : 0ULL;
+            if (StreamCtx->RunStartBytes + iopDelta > totalBytes) {
+                totalBytes = StreamCtx->RunStartBytes + iopDelta;
+            }
+        }
+    }
     if (!StreamCtx->IsRender && StreamCtx->UseAopAdmac) {
         if (DevCtx->AopAdmacReady && DevCtx->AopMicPowered) {
             if (DevCtx->AopInterrupt != NULL) {
@@ -1253,16 +1427,38 @@ static NTSTATUS AppleAudio_EvtStreamPrepareHardware(_In_ ACXSTREAM Stream) {
         return STATUS_INVALID_DEVICE_STATE;
     }
 
+    if (streamCtx->IsRender && streamCtx->IsHdmi) {
+        KIRQL oldIrql;
+        KeAcquireSpinLock(&devCtx->HardwareLock, &oldIrql);
+        streamCtx->CurrentPacketIndex        = 0ULL;
+        streamCtx->CompletedPacketCount      = 0ULL;
+        streamCtx->RunStartPacket            = 0ULL;
+        streamCtx->RunStartBytes             = 0ULL;
+        streamCtx->AdmacBytesAtRunStart      = 0ULL;
+        streamCtx->LastReportedTotalBytes    = 0ULL;
+        streamCtx->LastSubmittedRenderPacket = 0ULL;
+        streamCtx->HasSubmittedRenderPacket  = FALSE;
+        streamCtx->FramesPresented           = 0ULL;
+        streamCtx->UseIopAudio               = FALSE;
+        KeReleaseSpinLock(&devCtx->HardwareLock, oldIrql);
+        return STATUS_SUCCESS;
+    }
+
+    if (devCtx->iop_audio_mode && (!devCtx->IopAudioReady || !devCtx->IopAudio.initialized)) {
+        /* Fail closed when M4 iop-audio-controller MMIO/RTKit is absent */
+        return STATUS_DEVICE_NOT_READY;
+    }
+
     /* Reset monotonic stream progress & zero cyclic DMA buffer cleanly */
     AppleAudio_ZeroUncachedDma(streamCtx->DmaVa, streamCtx->DmaBufferBytes);
 
     /* Arm Q31 Speaker Protection DSP with live volume/mute + smooth fade-in BEFORE
      * Windows AudioDG pre-rolls initial packets (0, 1) during PAUSE state.
-     * Hardware safety invariant: SN012776 amps stay strictly hardware-muted until
-     * EvtStreamRun starts MCA clocks + ADMAC TX! */
+     * Hardware safety invariant: SN012776/TAS5770L amps stay strictly hardware-muted until
+     * EvtStreamRun starts MCA/IOP clocks + ADMAC TX! */
     if (streamCtx->IsRender && !streamCtx->IsHeadphone && devCtx->SpeakerDspReady) {
         bool dspMuted = (!devCtx->SpeakerAmpsReady ||
-                         devCtx->SpeakerAmps.emergency_muted ||
+                         AppleAudio_SpeakerIsEmergencyMuted(devCtx) ||
                          apple_speaker_dsp_get_trip_flags(&devCtx->SpeakerDsp) != SPEAKER_TRIP_NONE ||
                          apple_audio_vol_is_all_muted(&devCtx->SpeakerVolMute));
         int32_t gainQ30 = apple_audio_vol_effective_gain_q30(&devCtx->SpeakerVolMute);
@@ -1272,6 +1468,38 @@ static NTSTATUS AppleAudio_EvtStreamPrepareHardware(_In_ ACXSTREAM Stream) {
     }
 
     apple_aud_status_t st = APPLE_AUD_OK;
+    if (devCtx->iop_audio_mode) {
+        uint32_t iopSid = streamCtx->IsRender
+                              ? (streamCtx->IsHeadphone ? APPLE_IOP_STREAM_HP_TX : APPLE_IOP_STREAM_SPK_TX)
+                              : (streamCtx->UseAopAdmac ? APPLE_IOP_STREAM_DMIC_RX : APPLE_IOP_STREAM_HS_RX);
+        apple_iop_dir_t iopDir = streamCtx->IsRender ? APPLE_IOP_DIR_TX : APPLE_IOP_DIR_RX;
+        uint32_t dmaCh = (streamCtx->DmaChannels > 0U) ? streamCtx->DmaChannels : 2U;
+        uint32_t slotMask = (dmaCh >= 32U) ? 0xFFFFFFFFU : ((1U << dmaCh) - 1U);
+        if (devCtx->IopAudio.streams[iopSid].state == APPLE_IOP_STREAM_CLOSED) {
+            st = apple_audio_iop_open_stream(&devCtx->IopAudio, iopSid, iopDir);
+        }
+        if (st == APPLE_AUD_OK) {
+            st = apple_audio_iop_set_format(
+                &devCtx->IopAudio, iopSid, streamCtx->SampleRateHz, 32U, dmaCh, slotMask);
+        }
+        if (st == APPLE_AUD_OK) {
+            st = apple_audio_iop_register_dma(
+                &devCtx->IopAudio,
+                iopSid,
+                (uint64_t)streamCtx->DmaPa.QuadPart,
+                streamCtx->DmaBufferBytes,
+                streamCtx->PeriodBytes);
+        }
+        if (st != APPLE_AUD_OK) {
+            return STATUS_UNSUCCESSFUL;
+        }
+        streamCtx->UseIopAudio         = TRUE;
+        streamCtx->IopStreamId         = iopSid;
+        streamCtx->IopFramesAtRunStart = 0ULL;
+    } else {
+        streamCtx->UseIopAudio = FALSE;
+    }
+
     KIRQL oldIrql;
     KeAcquireSpinLock(&devCtx->HardwareLock, &oldIrql);
     streamCtx->CurrentPacketIndex        = 0ULL;
@@ -1324,7 +1552,24 @@ static NTSTATUS AppleAudio_EvtStreamPrepareHardware(_In_ ACXSTREAM Stream) {
 static NTSTATUS AppleAudio_EvtStreamReleaseHardware(_In_ ACXSTREAM Stream) {
     PAPPLE_STREAM_CONTEXT streamCtx = AppleAudioGetStreamContext(Stream);
     PAPPLE_AUDIO_DEVICE_CONTEXT devCtx = AppleAudioGetDeviceContext(streamCtx->Device);
+    if (streamCtx->IsRender && streamCtx->IsHdmi) {
+        KIRQL oldIrql;
+        KeAcquireSpinLock(&devCtx->HardwareLock, &oldIrql);
+        streamCtx->Running                  = FALSE;
+        streamCtx->CurrentPacketIndex       = 0ULL;
+        streamCtx->CompletedPacketCount     = 0ULL;
+        streamCtx->RunStartPacket           = 0ULL;
+        streamCtx->RunStartBytes            = 0ULL;
+        streamCtx->AdmacBytesAtRunStart     = 0ULL;
+        streamCtx->LastReportedTotalBytes   = 0ULL;
+        streamCtx->HasSubmittedRenderPacket = FALSE;
+        streamCtx->FramesPresented          = 0ULL;
+        KeReleaseSpinLock(&devCtx->HardwareLock, oldIrql);
+        return STATUS_SUCCESS;
+    }
     BOOLEAN wasAop = (!streamCtx->IsRender && streamCtx->UseAopAdmac);
+    BOOLEAN wasIop = streamCtx->UseIopAudio;
+    ULONG   iopSid = streamCtx->IopStreamId;
 
     KIRQL oldIrql;
     KeAcquireSpinLock(&devCtx->HardwareLock, &oldIrql);
@@ -1338,7 +1583,7 @@ static NTSTATUS AppleAudio_EvtStreamReleaseHardware(_In_ ACXSTREAM Stream) {
                 WdfInterruptReleaseLock(devCtx->AopInterrupt);
             }
         }
-    } else {
+    } else if (!wasIop || (devCtx->Admac.mmio.read32 != NULL)) {
         apple_admac_dir_t dir = streamCtx->IsRender ? ADMAC_DIR_TX : ADMAC_DIR_RX;
         if (devCtx->AdmacInterrupt != NULL) {
             WdfInterruptAcquireLock(devCtx->AdmacInterrupt);
@@ -1374,7 +1619,7 @@ static NTSTATUS AppleAudio_EvtStreamReleaseHardware(_In_ ACXSTREAM Stream) {
             (void)apple_speaker_dsp_set_mute(&devCtx->SpeakerDsp, true);
         }
         if (devCtx->SpeakerAmpsReady) {
-            (void)apple_sn012776_soft_mute_all(&devCtx->SpeakerAmps);
+            (void)AppleAudio_SpeakerSoftMuteAll(devCtx);
         }
         (void)apple_mca_stop_tx(&devCtx->Mca, MCA_CLUSTER_SPEAKER);
     } else if (streamCtx->IsRender && streamCtx->IsHeadphone) {
@@ -1392,12 +1637,33 @@ static NTSTATUS AppleAudio_EvtStreamReleaseHardware(_In_ ACXSTREAM Stream) {
         (void)apple_mca_stop_rx(&devCtx->Mca, MCA_CLUSTER_HEADPHONE);
         (void)apple_mca_stop_rx(&devCtx->Mca, MCA_CLUSTER_DMIC);
     }
+    if (wasIop && devCtx->IopAudioReady && devCtx->IopAudio.initialized) {
+        (void)apple_audio_iop_close_stream(&devCtx->IopAudio, iopSid);
+    }
+    streamCtx->UseIopAudio = FALSE;
     return STATUS_SUCCESS;
 }
 
 static NTSTATUS AppleAudio_EvtStreamRun(_In_ ACXSTREAM Stream) {
     PAPPLE_STREAM_CONTEXT streamCtx = AppleAudioGetStreamContext(Stream);
     PAPPLE_AUDIO_DEVICE_CONTEXT devCtx = AppleAudioGetDeviceContext(streamCtx->Device);
+    if (streamCtx->IsRender && streamCtx->IsHdmi) {
+        if (devCtx->HdmiAudio.connected) {
+            (void)apple_hdmi_audio_build_infoframe(
+                &devCtx->HdmiAudio,
+                streamCtx->SampleRateHz,
+                streamCtx->HostChannels,
+                streamCtx->BitsPerSample);
+        }
+        KIRQL oldIrql;
+        KeAcquireSpinLock(&devCtx->HardwareLock, &oldIrql);
+        streamCtx->Running = TRUE;
+        KeReleaseSpinLock(&devCtx->HardwareLock, oldIrql);
+        return STATUS_SUCCESS;
+    }
+    if (devCtx->iop_audio_mode && (!devCtx->IopAudioReady || !devCtx->IopAudio.initialized)) {
+        return STATUS_DEVICE_NOT_READY;
+    }
     BOOLEAN useAop = (!streamCtx->IsRender && streamCtx->UseAopAdmac && devCtx->AopAdmacReady);
 
     /* Step 1: Prepare MCA clocks + port muxes + SERDES SYNC_SEL reset AND bring up
@@ -1407,7 +1673,9 @@ static NTSTATUS AppleAudio_EvtStreamRun(_In_ ACXSTREAM Stream) {
      * PLL/DAC bring-up BEFORE apple_admac_start() eliminates the 20+ ms startup stall
      * that previously exhausted both pre-rolled WaveRT packets before EvtStreamRun returned! */
     if (streamCtx->IsRender && streamCtx->IsHeadphone) {
-        (void)apple_mca_prepare_tx(&devCtx->Mca, MCA_CLUSTER_HEADPHONE);
+        if (apple_mca_prepare_tx(&devCtx->Mca, MCA_CLUSTER_HEADPHONE) != APPLE_AUD_OK) {
+            return STATUS_DEVICE_NOT_READY;
+        }
         if (devCtx->HeadphoneCodecReady) {
             devCtx->HeadphoneCodec.target_vol = AppleAudio_HeadphoneVolCodeFromState(
                 &devCtx->HeadphoneVolMute,
@@ -1422,7 +1690,7 @@ static NTSTATUS AppleAudio_EvtStreamRun(_In_ ACXSTREAM Stream) {
         if (devCtx->SpeakerDspReady) {
             int32_t gainQ30 = apple_audio_vol_effective_gain_q30(&devCtx->SpeakerVolMute);
             bool spkMuted = (!devCtx->SpeakerAmpsReady ||
-                             devCtx->SpeakerAmps.emergency_muted ||
+                             AppleAudio_SpeakerIsEmergencyMuted(devCtx) ||
                              apple_speaker_dsp_get_trip_flags(&devCtx->SpeakerDsp) != SPEAKER_TRIP_NONE ||
                              apple_audio_vol_is_all_muted(&devCtx->SpeakerVolMute));
             (void)apple_speaker_dsp_set_master_gain(&devCtx->SpeakerDsp, gainQ30);
@@ -1433,13 +1701,17 @@ static NTSTATUS AppleAudio_EvtStreamRun(_In_ ACXSTREAM Stream) {
             }
             spkCanUnmute = (!spkMuted) ? TRUE : FALSE;
         }
-        (void)apple_mca_prepare_tx(&devCtx->Mca, MCA_CLUSTER_SPEAKER);
+        if (apple_mca_prepare_tx(&devCtx->Mca, MCA_CLUSTER_SPEAKER) != APPLE_AUD_OK) {
+            (void)apple_speaker_dsp_set_mute(&devCtx->SpeakerDsp, true);
+            return STATUS_DEVICE_NOT_READY;
+        }
         if (spkCanUnmute) {
-            if (apple_sn012776_soft_start(&devCtx->SpeakerAmps, SN012776_DVC_DEFAULT_SAFE) != APPLE_AUD_OK) {
+            if (AppleAudio_SpeakerSoftStart(devCtx, SN012776_DVC_DEFAULT_SAFE) != APPLE_AUD_OK) {
                 (void)apple_speaker_dsp_set_mute(&devCtx->SpeakerDsp, true);
             }
         }
     } else if (useAop) {
+        apple_aop_beamformer_reset(&devCtx->AopBeamformer);
         /* Power AOP 'hpai' ('pw1 ' -> 'pwrd') via EL2 sensor/control page (+0x30 = 1)
          * and verify bit 2 (AOP_MIC_ACTIVE) BEFORE touching 0x24A980000! */
         BOOLEAN micReady = AppleAudio_SetEl2AopMicPower(devCtx, TRUE);
@@ -1464,17 +1736,31 @@ static NTSTATUS AppleAudio_EvtStreamRun(_In_ ACXSTREAM Stream) {
         if (!micReady) {
             return STATUS_DEVICE_NOT_READY;
         }
+        if (devCtx->iop_audio_mode) {
+            if (apple_mca_start_rx(&devCtx->Mca, MCA_CLUSTER_DMIC) != APPLE_AUD_OK) {
+                (void)AppleAudio_SetEl2AopMicPower(devCtx, FALSE);
+                return STATUS_DEVICE_NOT_READY;
+            }
+        }
     } else {
         uint32_t rxCluster = (devCtx->ActiveCaptureRoute == APPLE_AUD_CAP_HEADSET_MIC)
                                  ? MCA_CLUSTER_HEADPHONE
                                  : MCA_CLUSTER_DMIC;
-        (void)apple_mca_start_rx(&devCtx->Mca, rxCluster);
+        if (apple_mca_start_rx(&devCtx->Mca, rxCluster) != APPLE_AUD_OK) {
+            return STATUS_DEVICE_NOT_READY;
+        }
         if (devCtx->ActiveCaptureRoute == APPLE_AUD_CAP_HEADSET_MIC &&
             devCtx->HeadphoneCodecReady) {
             uint32_t hpBclk = devCtx->Mca.clusters[MCA_CLUSTER_HEADPHONE].bclk_hz;
             (void)apple_cs42l84_start_capture(
                 &devCtx->HeadphoneCodec, streamCtx->SampleRateHz, hpBclk);
         }
+    }
+
+    if (streamCtx->UseIopAudio && devCtx->IopAudioReady) {
+        uint64_t f0 = 0ULL;
+        (void)apple_audio_iop_get_position(&devCtx->IopAudio, streamCtx->IopStreamId, false, &f0, NULL, NULL);
+        streamCtx->IopFramesAtRunStart = f0;
     }
 
     /* Step 2: Arm ADMAC cyclic DMA descriptors & start DMA engine (< 10 us!) */
@@ -1501,6 +1787,11 @@ static NTSTATUS AppleAudio_EvtStreamRun(_In_ ACXSTREAM Stream) {
         if (devCtx->AopInterrupt != NULL) {
             WdfInterruptReleaseLock(devCtx->AopInterrupt);
         }
+    } else if (streamCtx->UseIopAudio && (devCtx->Admac.mmio.read32 == NULL)) {
+        /* M4 iop-audio-controller owns ADMA internally via RTKit shared ring */
+        streamCtx->AdmacBytesAtRunStart   = 0ULL;
+        streamCtx->LastReportedTotalBytes = streamCtx->RunStartBytes;
+        st = APPLE_AUD_OK;
     } else {
         apple_admac_dir_t dir = streamCtx->IsRender ? ADMAC_DIR_TX : ADMAC_DIR_RX;
         if (devCtx->AdmacInterrupt != NULL) {
@@ -1553,7 +1844,7 @@ static NTSTATUS AppleAudio_EvtStreamRun(_In_ ACXSTREAM Stream) {
                 (void)apple_speaker_dsp_set_mute(&devCtx->SpeakerDsp, true);
             }
             if (devCtx->SpeakerAmpsReady) {
-                (void)apple_sn012776_soft_mute_all(&devCtx->SpeakerAmps);
+                (void)AppleAudio_SpeakerSoftMuteAll(devCtx);
             }
             (void)apple_mca_stop_tx(&devCtx->Mca, MCA_CLUSTER_SPEAKER);
         } else if (useAop) {
@@ -1588,6 +1879,14 @@ static NTSTATUS AppleAudio_EvtStreamRun(_In_ ACXSTREAM Stream) {
 static NTSTATUS AppleAudio_EvtStreamPause(_In_ ACXSTREAM Stream) {
     PAPPLE_STREAM_CONTEXT streamCtx = AppleAudioGetStreamContext(Stream);
     PAPPLE_AUDIO_DEVICE_CONTEXT devCtx = AppleAudioGetDeviceContext(streamCtx->Device);
+    if (streamCtx->IsRender && streamCtx->IsHdmi) {
+        KIRQL oldIrql;
+        KeAcquireSpinLock(&devCtx->HardwareLock, &oldIrql);
+        streamCtx->Running                  = FALSE;
+        streamCtx->HasSubmittedRenderPacket = FALSE;
+        KeReleaseSpinLock(&devCtx->HardwareLock, oldIrql);
+        return STATUS_SUCCESS;
+    }
     BOOLEAN useAop = (!streamCtx->IsRender && streamCtx->UseAopAdmac);
 
     KIRQL oldIrql;
@@ -1615,7 +1914,7 @@ static NTSTATUS AppleAudio_EvtStreamPause(_In_ ACXSTREAM Stream) {
                 WdfInterruptReleaseLock(devCtx->AopInterrupt);
             }
         }
-    } else {
+    } else if (!streamCtx->UseIopAudio || (devCtx->Admac.mmio.read32 != NULL)) {
         apple_admac_dir_t dir = streamCtx->IsRender ? ADMAC_DIR_TX : ADMAC_DIR_RX;
         if (devCtx->AdmacInterrupt != NULL) {
             WdfInterruptAcquireLock(devCtx->AdmacInterrupt);
@@ -1645,11 +1944,14 @@ static NTSTATUS AppleAudio_EvtStreamPause(_In_ ACXSTREAM Stream) {
             (void)apple_speaker_dsp_set_mute(&devCtx->SpeakerDsp, true);
         }
         if (devCtx->SpeakerAmpsReady) {
-            (void)apple_sn012776_soft_mute_all(&devCtx->SpeakerAmps);
+            (void)AppleAudio_SpeakerSoftMuteAll(devCtx);
         }
         (void)apple_mca_stop_tx(&devCtx->Mca, MCA_CLUSTER_SPEAKER);
     } else if (useAop) {
         /* Return AOP 'hpai' to 'idle' when built-in 3-mic capture stops */
+        if (devCtx->iop_audio_mode) {
+            (void)apple_mca_stop_rx(&devCtx->Mca, MCA_CLUSTER_DMIC);
+        }
         if (devCtx->AopMicPowered) {
             (void)AppleAudio_SetEl2AopMicPower(devCtx, FALSE);
         }
@@ -1897,12 +2199,19 @@ static NTSTATUS AppleAudio_EvtStreamSetRenderPacket(_In_ ACXSTREAM Stream,
     ULONG dmaByteOff = (ULONG)((relPkt * (ULONGLONG)streamCtx->PacketDmaBytes) %
                                (ULONGLONG)streamCtx->DmaBufferBytes);
 
+    if (streamCtx->IsHdmi) {
+        streamCtx->LastSubmittedRenderPacket = (ULONGLONG)Packet;
+        streamCtx->HasSubmittedRenderPacket  = TRUE;
+        (void)InterlockedIncrement(&devCtx->TotalRenderPacketsSubmitted);
+        return STATUS_SUCCESS;
+    }
+
     if (!streamCtx->IsHeadphone) {
         ULONG spkChCount = devCtx->SpeakerDsp.num_channels;
         ULONGLONG outBytes = (ULONGLONG)numFrames * (ULONGLONG)spkChCount *
                              (ULONGLONG)sizeof(int32_t);
         if (!devCtx->SpeakerDspReady || !devCtx->SpeakerAmpsReady ||
-            devCtx->SpeakerAmps.emergency_muted ||
+            AppleAudio_SpeakerIsEmergencyMuted(devCtx) ||
             spkChCount == 0U || spkChCount > APPLE_AUDIO_MAX_SPEAKERS ||
             outBytes > (ULONGLONG)streamCtx->DmaBufferBytes) {
             /* Fail-closed safety invariant: NEVER output unguarded PCM to speaker TDM ring */
@@ -2082,7 +2391,8 @@ static NTSTATUS AppleAudio_EvtStreamGetCapturePacket(_In_ ACXSTREAM Stream,
                 aopChunk, streamCtx->DmaVa, streamCtx->DmaBufferBytes, curDmaOff, chunkBytes);
             curDmaOff = (curDmaOff + chunkBytes) % streamCtx->DmaBufferBytes;
             if (streamCtx->BitsPerSample == 16U && !streamCtx->IsFloat32) {
-                (void)apple_audio_downmix_aop_3ch_f32_to_pcm16(
+                (void)apple_aop_beamformer_process_f32_to_pcm16(
+                    &devCtx->AopBeamformer,
                     aopChunk,
                     ((int16_t *)dstPacket) + ((SIZE_T)done * (SIZE_T)outCh),
                     chunk,
@@ -2090,7 +2400,8 @@ static NTSTATUS AppleAudio_EvtStreamGetCapturePacket(_In_ ACXSTREAM Stream,
                     capGainQ30,
                     capMuted);
             } else {
-                (void)apple_audio_downmix_aop_3ch_f32_to_q31(
+                (void)apple_aop_beamformer_process_f32_to_q31(
+                    &devCtx->AopBeamformer,
                     aopChunk,
                     q31Chunk,
                     chunk,
@@ -2268,10 +2579,14 @@ static NTSTATUS AppleAudio_EvtCircuitCreateStream(_In_ WDFDEVICE Device,
     }
 
     PAPPLE_STREAM_CONTEXT sCtx = AppleAudioGetStreamContext(stream);
-    sCtx->Device             = Device;
-    sCtx->Stream             = stream;
-    sCtx->IsRender           = circCtx->IsRender;
-    sCtx->IsHeadphone        = circCtx->IsHeadphone;
+    sCtx->Device              = Device;
+    sCtx->Stream              = stream;
+    sCtx->IsRender            = circCtx->IsRender;
+    sCtx->IsHeadphone         = circCtx->IsHeadphone;
+    sCtx->IsHdmi              = circCtx->IsHdmi;
+    sCtx->UseIopAudio         = FALSE;
+    sCtx->IopStreamId         = 0U;
+    sCtx->IopFramesAtRunStart = 0ULL;
     sCtx->SampleRateHz       = devCtx->SampleRateHz;
     sCtx->BitsPerSample      = 16U;
     sCtx->ValidBitsPerSample = 16U;
@@ -2359,7 +2674,7 @@ static VOID AppleAudio_SyncSpeakerDspAndAmpsFromVolume(_In_ PAPPLE_AUDIO_DEVICE_
     if (!allMuted &&
         DevCtx->SpeakerDspReady &&
         DevCtx->SpeakerAmpsReady &&
-        !DevCtx->SpeakerAmps.emergency_muted &&
+        !AppleAudio_SpeakerIsEmergencyMuted(DevCtx) &&
         apple_speaker_dsp_get_trip_flags(&DevCtx->SpeakerDsp) == SPEAKER_TRIP_NONE &&
         InterlockedCompareExchange(&DevCtx->DiagActive, 0, 0) == 0) {
         BOOLEAN spkRunning = FALSE;
@@ -2372,16 +2687,9 @@ static VOID AppleAudio_SyncSpeakerDspAndAmpsFromVolume(_In_ PAPPLE_AUDIO_DEVICE_
         KeReleaseSpinLock(&DevCtx->HardwareLock, oldIrql);
 
         if (spkRunning) {
-            BOOLEAN anyAmpMuted = FALSE;
-            for (uint32_t i = 0U; i < DevCtx->SpeakerAmps.amp_count; ++i) {
-                if (DevCtx->SpeakerAmps.amps[i].muted) {
-                    anyAmpMuted = TRUE;
-                    break;
-                }
-            }
-            if (anyAmpMuted) {
+            if (AppleAudio_SpeakerAnyAmpMuted(DevCtx)) {
                 (void)apple_speaker_dsp_start_fade_in(&DevCtx->SpeakerDsp);
-                if (apple_sn012776_soft_start(&DevCtx->SpeakerAmps, SN012776_DVC_DEFAULT_SAFE) != APPLE_AUD_OK) {
+                if (AppleAudio_SpeakerSoftStart(DevCtx, SN012776_DVC_DEFAULT_SAFE) != APPLE_AUD_OK) {
                     (void)apple_speaker_dsp_set_mute(&DevCtx->SpeakerDsp, true);
                 }
             }
@@ -2396,7 +2704,12 @@ static NTSTATUS AppleAudio_EvtMuteAssignState(_In_ ACXMUTE Mute,
     PAPPLE_AUDIO_DEVICE_CONTEXT devCtx = AppleAudioGetDeviceContext(eCtx->Device);
     bool muted = (State != 0U);
 
-    if (eCtx->IsRender && eCtx->IsHeadphone) {
+    if (eCtx->IsRender && eCtx->IsHdmi) {
+        if (apple_audio_mute_set(&devCtx->HdmiVolMute, Channel, muted) != APPLE_AUD_OK) {
+            return STATUS_INVALID_PARAMETER;
+        }
+        devCtx->HdmiMutedByUser = apple_audio_vol_is_all_muted(&devCtx->HdmiVolMute) ? TRUE : FALSE;
+    } else if (eCtx->IsRender && eCtx->IsHeadphone) {
         if (apple_audio_mute_set(&devCtx->HeadphoneVolMute, Channel, muted) != APPLE_AUD_OK) {
             return STATUS_INVALID_PARAMETER;
         }
@@ -2434,8 +2747,9 @@ static NTSTATUS AppleAudio_EvtMuteRetrieveState(_In_ ACXMUTE Mute,
     PAPPLE_AUDIO_DEVICE_CONTEXT devCtx = AppleAudioGetDeviceContext(eCtx->Device);
 
     const apple_audio_vol_mute_state_t *st =
-        (eCtx->IsRender && eCtx->IsHeadphone) ? &devCtx->HeadphoneVolMute
-        : (eCtx->IsRender ? &devCtx->SpeakerVolMute : &devCtx->CaptureVolMute);
+        (eCtx->IsRender && eCtx->IsHdmi) ? &devCtx->HdmiVolMute
+        : ((eCtx->IsRender && eCtx->IsHeadphone) ? &devCtx->HeadphoneVolMute
+           : (eCtx->IsRender ? &devCtx->SpeakerVolMute : &devCtx->CaptureVolMute));
     bool muted = false;
     if (apple_audio_mute_get(st, Channel, &muted) != APPLE_AUD_OK) {
         return STATUS_INVALID_PARAMETER;
@@ -2450,7 +2764,14 @@ static NTSTATUS AppleAudio_EvtVolumeAssignLevel(_In_ ACXVOLUME Volume,
     PAPPLE_ELEMENT_CONTEXT eCtx = AppleAudioGetElementContext(Volume);
     PAPPLE_AUDIO_DEVICE_CONTEXT devCtx = AppleAudioGetDeviceContext(eCtx->Device);
 
-    if (eCtx->IsRender && eCtx->IsHeadphone) {
+    if (eCtx->IsRender && eCtx->IsHdmi) {
+        if (apple_audio_vol_set(&devCtx->HdmiVolMute, Channel, (int32_t)VolumeLevel) != APPLE_AUD_OK) {
+            return STATUS_INVALID_PARAMETER;
+        }
+        int32_t ch0 = devCtx->HdmiVolMute.level_db_q16[0];
+        int32_t ch1 = devCtx->HdmiVolMute.level_db_q16[1];
+        devCtx->HdmiVolumeDbScaled = (LONG)((ch0 >= ch1) ? ch0 : ch1);
+    } else if (eCtx->IsRender && eCtx->IsHeadphone) {
         if (apple_audio_vol_set(&devCtx->HeadphoneVolMute, Channel, (int32_t)VolumeLevel) != APPLE_AUD_OK) {
             return STATUS_INVALID_PARAMETER;
         }
@@ -2504,8 +2825,9 @@ static NTSTATUS AppleAudio_EvtVolumeRetrieveLevel(_In_ ACXVOLUME Volume,
     PAPPLE_AUDIO_DEVICE_CONTEXT devCtx = AppleAudioGetDeviceContext(eCtx->Device);
 
     const apple_audio_vol_mute_state_t *st =
-        (eCtx->IsRender && eCtx->IsHeadphone) ? &devCtx->HeadphoneVolMute
-        : (eCtx->IsRender ? &devCtx->SpeakerVolMute : &devCtx->CaptureVolMute);
+        (eCtx->IsRender && eCtx->IsHdmi) ? &devCtx->HdmiVolMute
+        : ((eCtx->IsRender && eCtx->IsHeadphone) ? &devCtx->HeadphoneVolMute
+           : (eCtx->IsRender ? &devCtx->SpeakerVolMute : &devCtx->CaptureVolMute));
     int32_t lvl = 0;
     if (apple_audio_vol_get(st, Channel, &lvl) != APPLE_AUD_OK) {
         return STATUS_INVALID_PARAMETER;
@@ -2524,6 +2846,8 @@ static NTSTATUS AppleAudio_EvtJackRetrievePresence(_In_ ACXJACK Jack,
                         devCtx->HeadphoneCodec.jack_state != CS42L84_JACK_NONE)
                            ? TRUE
                            : FALSE;
+    } else if (jCtx->JackKind == APPLE_JACK_KIND_HDMI_DP) {
+        *IsConnected = devCtx->HdmiAudio.connected ? TRUE : FALSE;
     } else {
         /* Integrated speakers and built-in 3-mic array / headset mic are always present */
         *IsConnected = TRUE;
@@ -2679,6 +3003,7 @@ static NTSTATUS AppleAudio_CreateVolumeAndMuteElements(_In_ WDFDEVICE Device,
                                                        _In_ ACXCIRCUIT Circuit,
                                                        _In_ BOOLEAN IsRender,
                                                        _In_ BOOLEAN IsHeadphone,
+                                                       _In_ BOOLEAN IsHdmi,
                                                        _Out_ ACXMUTE *MuteOut,
                                                        _Out_ ACXVOLUME *VolumeOut) {
     ACXELEMENT elements[2] = { NULL, NULL };
@@ -2710,6 +3035,7 @@ static NTSTATUS AppleAudio_CreateVolumeAndMuteElements(_In_ WDFDEVICE Device,
     volCtx->Device      = Device;
     volCtx->IsRender    = IsRender;
     volCtx->IsHeadphone = IsHeadphone;
+    volCtx->IsHdmi      = IsHdmi;
 
     /* 2. Mute element */
     ACX_MUTE_CALLBACKS muteCbs;
@@ -2734,6 +3060,7 @@ static NTSTATUS AppleAudio_CreateVolumeAndMuteElements(_In_ WDFDEVICE Device,
     muteCtx->Device      = Device;
     muteCtx->IsRender    = IsRender;
     muteCtx->IsHeadphone = IsHeadphone;
+    muteCtx->IsHdmi      = IsHdmi;
 
     status = AcxCircuitAddElements(Circuit, elements, ARRAYSIZE(elements));
     if (!NT_SUCCESS(status)) {
@@ -2823,6 +3150,7 @@ NTSTATUS AppleAudio_CreateRenderCircuit(_In_ WDFDEVICE Device, _Out_ ACXCIRCUIT 
     cCtx->Device      = Device;
     cCtx->IsRender    = TRUE;
     cCtx->IsHeadphone = FALSE;
+    cCtx->IsHdmi      = FALSE;
 
     /* Create Host Streaming Sink Pin + Bridge Speaker Pin FIRST */
     ACXPIN pins[2] = { NULL, NULL };
@@ -2883,7 +3211,7 @@ NTSTATUS AppleAudio_CreateRenderCircuit(_In_ WDFDEVICE Device, _Out_ ACXCIRCUIT 
 
     /* Add Render Volume & Mute ACX elements in signal-flow order (Host -> Volume -> Mute -> Speaker) */
     status = AppleAudio_CreateVolumeAndMuteElements(
-        Device, circuit, TRUE, FALSE, &cCtx->MuteElement, &cCtx->VolumeElement);
+        Device, circuit, TRUE, FALSE, FALSE, &cCtx->MuteElement, &cCtx->VolumeElement);
     if (!NT_SUCCESS(status)) {
         WdfObjectDelete(circuit);
         return status;
@@ -2938,6 +3266,7 @@ NTSTATUS AppleAudio_CreateHeadphoneCircuit(_In_ WDFDEVICE Device, _Out_ ACXCIRCU
     cCtx->Device      = Device;
     cCtx->IsRender    = TRUE;
     cCtx->IsHeadphone = TRUE;
+    cCtx->IsHdmi      = FALSE;
 
     /* Create Host Streaming Sink Pin + Bridge Headphone Pin (KSNODETYPE_HEADPHONES) FIRST */
     ACXPIN pins[2] = { NULL, NULL };
@@ -2997,7 +3326,7 @@ NTSTATUS AppleAudio_CreateHeadphoneCircuit(_In_ WDFDEVICE Device, _Out_ ACXCIRCU
 
     /* Add dedicated 3.5mm Headphone Volume & Mute ACX elements (Host -> Volume -> Mute -> HP) */
     status = AppleAudio_CreateVolumeAndMuteElements(
-        Device, circuit, TRUE, TRUE, &cCtx->MuteElement, &cCtx->VolumeElement);
+        Device, circuit, TRUE, TRUE, FALSE, &cCtx->MuteElement, &cCtx->VolumeElement);
     if (!NT_SUCCESS(status)) {
         WdfObjectDelete(circuit);
         return status;
@@ -3051,6 +3380,7 @@ NTSTATUS AppleAudio_CreateCaptureCircuit(_In_ WDFDEVICE Device, _Out_ ACXCIRCUIT
     cCtx->Device      = Device;
     cCtx->IsRender    = FALSE;
     cCtx->IsHeadphone = FALSE;
+    cCtx->IsHdmi      = FALSE;
 
     ACXPIN pins[2] = { NULL, NULL };
     WDF_OBJECT_ATTRIBUTES pinAttrs;
@@ -3110,7 +3440,7 @@ NTSTATUS AppleAudio_CreateCaptureCircuit(_In_ WDFDEVICE Device, _Out_ ACXCIRCUIT
 
     /* Add Capture Volume & Mute ACX elements (Mic -> Volume -> Mute -> Host) */
     status = AppleAudio_CreateVolumeAndMuteElements(
-        Device, circuit, FALSE, FALSE, &cCtx->MuteElement, &cCtx->VolumeElement);
+        Device, circuit, FALSE, FALSE, FALSE, &cCtx->MuteElement, &cCtx->VolumeElement);
     if (!NT_SUCCESS(status)) {
         WdfObjectDelete(circuit);
         return status;
@@ -3124,6 +3454,134 @@ NTSTATUS AppleAudio_CreateCaptureCircuit(_In_ WDFDEVICE Device, _Out_ ACXCIRCUIT
 
     PAPPLE_AUDIO_DEVICE_CONTEXT devCtx = AppleAudioGetDeviceContext(Device);
     devCtx->MicJack = micJack;
+
+    *CircuitOut = circuit;
+    return STATUS_SUCCESS;
+}
+
+VOID AppleAudio_UpdateHdmiAudioPresence(_In_ PAPPLE_AUDIO_DEVICE_CONTEXT DevCtx,
+                                        _In_ ULONG PortIndex,
+                                        _In_ BOOLEAN Connected,
+                                        _In_reads_opt_(EldLen) const UCHAR *Eld,
+                                        _In_ ULONG EldLen) {
+    if (DevCtx == NULL) {
+        return;
+    }
+    bool changed = false;
+    if (apple_hdmi_audio_update_eld(&DevCtx->HdmiAudio,
+                                    PortIndex,
+                                    Connected ? true : false,
+                                    (const uint8_t *)Eld,
+                                    EldLen,
+                                    &changed) == APPLE_AUD_OK &&
+        changed &&
+        DevCtx->HdmiJack != NULL) {
+        AcxJackChangeStateNotification(DevCtx->HdmiJack);
+    }
+}
+
+NTSTATUS AppleAudio_CreateHdmiCircuit(_In_ WDFDEVICE Device, _Out_ ACXCIRCUIT *CircuitOut) {
+    PACXCIRCUIT_INIT init = AcxCircuitInitAllocate(Device);
+    if (!init) {
+        return STATUS_INSUFFICIENT_RESOURCES;
+    }
+
+    AcxCircuitInitSetComponentId(init, &APPLE_HDMI_CIRCUIT_GUID);
+    NTSTATUS status = AcxCircuitInitAssignName(init, &g_HdmiCircuitName);
+    if (!NT_SUCCESS(status)) {
+        AcxCircuitInitFree(init);
+        return status;
+    }
+    AcxCircuitInitSetCircuitType(init, AcxCircuitTypeRender);
+    AcxCircuitInitAssignAcxCreateStreamCallback(init, AppleAudio_EvtCircuitCreateStream);
+
+    WDF_OBJECT_ATTRIBUTES attrs;
+    WDF_OBJECT_ATTRIBUTES_INIT_CONTEXT_TYPE(&attrs, APPLE_CIRCUIT_CONTEXT);
+
+    ACXCIRCUIT circuit = NULL;
+    status = AcxCircuitCreate(Device, &attrs, &init, &circuit);
+    if (!NT_SUCCESS(status)) {
+        if (init) {
+            AcxCircuitInitFree(init);
+        }
+        return status;
+    }
+
+    PAPPLE_CIRCUIT_CONTEXT cCtx = AppleAudioGetCircuitContext(circuit);
+    cCtx->Device      = Device;
+    cCtx->IsRender    = TRUE;
+    cCtx->IsHeadphone = FALSE;
+    cCtx->IsHdmi      = TRUE;
+
+    ACXPIN pins[2] = { NULL, NULL };
+    WDF_OBJECT_ATTRIBUTES pinAttrs;
+    ACX_PIN_CONFIG pinCfg;
+
+    WDF_OBJECT_ATTRIBUTES_INIT(&pinAttrs);
+    pinAttrs.ParentObject = circuit;
+
+    ACX_PIN_CONFIG_INIT(&pinCfg);
+    pinCfg.Type          = AcxPinTypeSink;
+    pinCfg.Communication = AcxPinCommunicationSink;
+    pinCfg.Category      = &KSCATEGORY_AUDIO;
+    pinCfg.MaxStreams    = 1U;
+    status = AcxPinCreate(circuit, &pinAttrs, &pinCfg, &pins[0]);
+    if (!NT_SUCCESS(status)) {
+        WdfObjectDelete(circuit);
+        return status;
+    }
+
+    WDF_OBJECT_ATTRIBUTES_INIT(&pinAttrs);
+    pinAttrs.ParentObject = circuit;
+
+    ACX_PIN_CONFIG_INIT(&pinCfg);
+    pinCfg.Type          = AcxPinTypeSource;
+    pinCfg.Communication = AcxPinCommunicationNone;
+    pinCfg.Category      = &KSNODETYPE_HDMI_INTERFACE;
+    status = AcxPinCreate(circuit, &pinAttrs, &pinCfg, &pins[1]);
+    if (!NT_SUCCESS(status)) {
+        WdfObjectDelete(circuit);
+        return status;
+    }
+
+    ACXJACK hdmiJack = NULL;
+    status = AppleAudio_CreateJackObject(
+        Device, pins[1], APPLE_JACK_KIND_HDMI_DP,
+        SPEAKER_FRONT_LEFT | SPEAKER_FRONT_RIGHT,
+        AcxConnTypeOtherDigital, AcxGeoLocHDMI, AcxGenLocPrimaryBox,
+        AcxPortConnJack, &hdmiJack);
+    if (!NT_SUCCESS(status)) {
+        WdfObjectDelete(circuit);
+        return status;
+    }
+
+    status = AcxPinAddJacks(pins[1], &hdmiJack, 1);
+    if (!NT_SUCCESS(status)) {
+        WdfObjectDelete(circuit);
+        return status;
+    }
+
+    status = AcxCircuitAddPins(circuit, pins, ARRAYSIZE(pins));
+    if (!NT_SUCCESS(status)) {
+        WdfObjectDelete(circuit);
+        return status;
+    }
+
+    status = AppleAudio_CreateVolumeAndMuteElements(
+        Device, circuit, TRUE, FALSE, TRUE, &cCtx->MuteElement, &cCtx->VolumeElement);
+    if (!NT_SUCCESS(status)) {
+        WdfObjectDelete(circuit);
+        return status;
+    }
+
+    status = AppleAudio_AssignSupportedFormats(Device, circuit, pins[0]);
+    if (!NT_SUCCESS(status)) {
+        WdfObjectDelete(circuit);
+        return status;
+    }
+
+    PAPPLE_AUDIO_DEVICE_CONTEXT devCtx = AppleAudioGetDeviceContext(Device);
+    devCtx->HdmiJack = hdmiJack;
 
     *CircuitOut = circuit;
     return STATUS_SUCCESS;
@@ -3430,47 +3888,63 @@ VOID AppleAudio_EvtSafetyTimer(_In_ WDFTIMER Timer) {
         }
     }
 
-    /* 2. Poll all SN012776 smart amps -> feed die temp & real safety faults into DSP.
-     *    Active playback: 200 ms (5 Hz). Idle muted amps: ~1000 ms (1 Hz).
-     *    Distinguish real safety faults (OVER_TEMP | OVER_CURR | BROWNOUT | VBAT_OV)
-     *    from benign idle TDM CLK_ERR (bit 2) when no render stream is active or amps
-     *    are muted (pwr_ctrl != ACTIVE). */
+    /* 2. Poll all SN012776 / TAS5770L smart amps -> feed die temp & real safety faults into DSP.
+     *    Active playback: 200 ms (5 Hz). Idle muted amps: ~1000 ms (1 Hz). */
     if (pollAmps && devCtx->SpeakerAmpsReady) {
         uint32_t faultAmpMask = 0U;
         uint8_t combinedFlags = 0U;
-        apple_aud_status_t pollSt = apple_sn012776_poll_all_faults(
-            &devCtx->SpeakerAmps, &faultAmpMask, &combinedFlags);
+        apple_aud_status_t pollSt =
+            (devCtx->SpeakerAmpModel == APPLE_AMP_MODEL_TAS5770L)
+                ? apple_tas5770l_poll_all_faults(&devCtx->Tas5770lAmps, &faultAmpMask, &combinedFlags)
+                : apple_sn012776_poll_all_faults(&devCtx->SpeakerAmps, &faultAmpMask, &combinedFlags);
         if (pollSt != APPLE_AUD_OK) {
             /* I2C telemetry failure while speakers are active -> fail-safe mute immediately
              * so speakers can NEVER run unmonitored without thermal/overcurrent protection.
              */
             if (devCtx->ActiveRoute == APPLE_ROUTE_SPEAKERS &&
-                !devCtx->SpeakerAmps.emergency_muted) {
+                !AppleAudio_SpeakerIsEmergencyMuted(devCtx)) {
                 (void)apple_speaker_dsp_report_amp_status(
                     &devCtx->SpeakerDsp, 0U, APPLE_DSP_AMBIENT_TEMP_MC, SN012776_FAULT_BROWNOUT);
             }
         } else if (faultAmpMask != 0U) {
-            for (uint32_t i = 0; i < devCtx->SpeakerAmps.amp_count; ++i) {
+            ULONG ampCount = AppleAudio_SpeakerAmpCount(devCtx);
+            for (uint32_t i = 0; i < ampCount; ++i) {
                 if ((faultAmpMask & (1U << i)) != 0U) {
-                    const apple_sn012776_amp_t *amp = &devCtx->SpeakerAmps.amps[i];
+                    uint8_t pwrCtrl = 0U;
+                    bool ampMuted = true;
+                    uint8_t ltch0 = 0U;
+                    int32_t dieTempMc = APPLE_DSP_AMBIENT_TEMP_MC;
+                    if (devCtx->SpeakerAmpModel == APPLE_AMP_MODEL_TAS5770L) {
+                        const apple_tas5770l_amp_t *tamp = &devCtx->Tas5770lAmps.amps[i];
+                        pwrCtrl = tamp->pwr_ctrl;
+                        ampMuted = tamp->muted;
+                        ltch0 = tamp->last_telemetry.fault_latch0;
+                        dieTempMc = tamp->last_telemetry.die_temp_mc;
+                    } else {
+                        const apple_sn012776_amp_t *samp = &devCtx->SpeakerAmps.amps[i];
+                        pwrCtrl = samp->pwr_ctrl;
+                        ampMuted = samp->muted;
+                        ltch0 = samp->last_telemetry.fault_latch0;
+                        dieTempMc = samp->last_telemetry.die_temp_mc;
+                    }
                     BOOLEAN ampActive =
-                        (((amp->pwr_ctrl & 0x03U) == (SN012776_PWR_MODE_ACTIVE & 0x03U)) &&
-                         !amp->muted &&
+                        (((pwrCtrl & 0x03U) == (SN012776_PWR_MODE_ACTIVE & 0x03U)) &&
+                         !ampMuted &&
                          renderActive)
                             ? TRUE
                             : FALSE;
                     uint8_t safetyMask = ampActive
                                              ? (uint8_t)(SN012776_FAULT_SAFETY_MASK | SN012776_FAULT_CLIP)
                                              : (uint8_t)SN012776_FAULT_SAFETY_MASK;
-                    uint8_t faultFlags = (uint8_t)(amp->last_telemetry.fault_latch0 & safetyMask);
-                    if (amp->last_telemetry.die_temp_mc >= SN012776_SAFE_DIE_TEMP_MAX_MC) {
+                    uint8_t faultFlags = (uint8_t)(ltch0 & safetyMask);
+                    if (dieTempMc >= SN012776_SAFE_DIE_TEMP_MAX_MC) {
                         faultFlags |= SN012776_FAULT_OVER_TEMP;
                     }
                     if (faultFlags != 0U) {
                         (void)apple_speaker_dsp_report_amp_status(
                             &devCtx->SpeakerDsp,
                             i,
-                            amp->last_telemetry.die_temp_mc,
+                            dieTempMc,
                             faultFlags);
                     }
                 }
@@ -3562,25 +4036,14 @@ static VOID AppleAudio_HandleDiagStatus(_In_ PAPPLE_AUDIO_DEVICE_CONTEXT DevCtx,
             (PULONG)((PUCHAR)DevCtx->El2CtrlVa + APPLE_EL2_AOP_STATUS_OFF));
     }
 
-    ULONG spkCount = (DevCtx->SpeakerAmps.amp_count > 0U)
-                         ? DevCtx->SpeakerAmps.amp_count
-                         : DevCtx->Mca.speaker_channels;
+    ULONG spkCount = AppleAudio_SpeakerAmpCount(DevCtx);
+    if (spkCount == 0U) {
+        spkCount = DevCtx->Mca.speaker_channels;
+    }
     out.speaker_count = (uint8_t)((spkCount > 0xFFU) ? 0xFFU : spkCount);
 
     for (ULONG i = 0U; i < 4U; ++i) {
-        out.sn012776_rev[i] = 0U;
-        out.sn012776_pwr[i] = 0xFFU;
-        if (i < DevCtx->SpeakerAmps.amp_count) {
-            out.sn012776_rev[i] = DevCtx->SpeakerAmps.amps[i].rev_id;
-            if (DevCtx->SpeakerAmps.amps[i].initialized) {
-                uint8_t pwr = 0xFFU;
-                if (apple_sn012776_read_pwr_ctrl(&DevCtx->SpeakerAmps, i, &pwr) == APPLE_AUD_OK) {
-                    out.sn012776_pwr[i] = pwr;
-                } else {
-                    out.sn012776_pwr[i] = DevCtx->SpeakerAmps.amps[i].pwr_ctrl;
-                }
-            }
-        }
+        AppleAudio_SpeakerReadDiagBytes(DevCtx, i, &out.sn012776_rev[i], &out.sn012776_pwr[i]);
     }
 
     if (DevCtx->HeadphoneCodecReady) {
@@ -3664,7 +4127,7 @@ static VOID AppleAudio_HandleDiagTestTone(_In_ PAPPLE_AUDIO_DEVICE_CONTEXT DevCt
         if (preTrip != SPEAKER_TRIP_NONE) {
             (void)apple_speaker_dsp_set_mute(&DevCtx->SpeakerDsp, true);
             if (DevCtx->SpeakerAmpsReady) {
-                (void)apple_sn012776_soft_mute_all(&DevCtx->SpeakerAmps);
+                (void)AppleAudio_SpeakerSoftMuteAll(DevCtx);
             }
             out.status          = APPLE_AUD_ERR_SAFETY_TRIP;
             out.dsp_fault_flags = preTrip;
@@ -3693,7 +4156,7 @@ static VOID AppleAudio_HandleDiagTestTone(_In_ PAPPLE_AUDIO_DEVICE_CONTEXT DevCt
     if (in.route == 0U) {
         if (!DevCtx->SpeakerDspReady ||
             !DevCtx->SpeakerAmpsReady ||
-            DevCtx->SpeakerAmps.emergency_muted) {
+            AppleAudio_SpeakerIsEmergencyMuted(DevCtx)) {
             canDma = FALSE;
         }
     } else {
@@ -3833,9 +4296,9 @@ static VOID AppleAudio_HandleDiagTestTone(_In_ PAPPLE_AUDIO_DEVICE_CONTEXT DevCt
         BOOLEAN outputEnabled = FALSE;
         uint8_t prevHpTarget = DevCtx->HeadphoneCodec.target_vol;
         if (in.route == 0U) {
-            if (!DevCtx->SpeakerAmps.emergency_muted &&
+            if (!AppleAudio_SpeakerIsEmergencyMuted(DevCtx) &&
                 apple_speaker_dsp_get_trip_flags(&DevCtx->SpeakerDsp) == SPEAKER_TRIP_NONE &&
-                apple_sn012776_soft_start(&DevCtx->SpeakerAmps, SN012776_DVC_SAFE_START) == APPLE_AUD_OK) {
+                AppleAudio_SpeakerSoftStart(DevCtx, SN012776_DVC_SAFE_START) == APPLE_AUD_OK) {
                 outputEnabled = TRUE;
             }
         } else {
@@ -3892,7 +4355,7 @@ static VOID AppleAudio_HandleDiagTestTone(_In_ PAPPLE_AUDIO_DEVICE_CONTEXT DevCt
                     KeReleaseSpinLock(&DevCtx->HardwareLock, oldIrql);
                 }
                 if (in.route == 0U &&
-                    (DevCtx->SpeakerAmps.emergency_muted ||
+                    (AppleAudio_SpeakerIsEmergencyMuted(DevCtx) ||
                      apple_speaker_dsp_get_trip_flags(&DevCtx->SpeakerDsp) != SPEAKER_TRIP_NONE)) {
                     faultFlags |= apple_speaker_dsp_get_trip_flags(&DevCtx->SpeakerDsp);
                     break;
@@ -3903,7 +4366,7 @@ static VOID AppleAudio_HandleDiagTestTone(_In_ PAPPLE_AUDIO_DEVICE_CONTEXT DevCt
         /* Mandatory teardown: ALWAYS mute codec/amps BEFORE stopping MCA clocks + ADMAC */
         if (in.route == 0U) {
             (void)apple_speaker_dsp_set_mute(&DevCtx->SpeakerDsp, true);
-            (void)apple_sn012776_soft_mute_all(&DevCtx->SpeakerAmps);
+            (void)AppleAudio_SpeakerSoftMuteAll(DevCtx);
         } else {
             (void)apple_cs42l84_stop_playback(&DevCtx->HeadphoneCodec);
             DevCtx->HeadphoneCodec.target_vol = prevHpTarget;
@@ -3929,22 +4392,10 @@ static VOID AppleAudio_HandleDiagTestTone(_In_ PAPPLE_AUDIO_DEVICE_CONTEXT DevCt
     }
     BOOLEAN allMuted = TRUE;
     if (DevCtx->SpeakerAmpsReady) {
-        BOOLEAN anyUnmuted = FALSE;
-        for (uint32_t i = 0U; i < DevCtx->SpeakerAmps.amp_count; ++i) {
-            if (!DevCtx->SpeakerAmps.amps[i].muted) {
-                anyUnmuted = TRUE;
-                break;
-            }
+        if (!AppleAudio_SpeakerIsAllMuted(DevCtx)) {
+            (void)AppleAudio_SpeakerSoftMuteAll(DevCtx);
         }
-        if (anyUnmuted) {
-            (void)apple_sn012776_soft_mute_all(&DevCtx->SpeakerAmps);
-        }
-        for (uint32_t i = 0U; i < DevCtx->SpeakerAmps.amp_count; ++i) {
-            if (!DevCtx->SpeakerAmps.amps[i].muted) {
-                allMuted = FALSE;
-                break;
-            }
-        }
+        allMuted = AppleAudio_SpeakerIsAllMuted(DevCtx);
     }
 
     if (dmaRawAlloc != NULL) {
@@ -4183,7 +4634,9 @@ static VOID AppleAudio_HandleDiagCaptureMic(_In_ PAPPLE_AUDIO_DEVICE_CONTEXT Dev
                     APPLE_AUDIO_POOL_TAG);
                 if (stagedF32 != NULL && pcm16 != NULL) {
                     AppleAudio_ReadUncachedDma(stagedF32, dmaVa, copyBytes);
-                    (void)apple_audio_downmix_aop_3ch_f32_to_pcm16(
+                    apple_aop_beamformer_reset(&DevCtx->AopBeamformer);
+                    (void)apple_aop_beamformer_process_f32_to_pcm16(
+                        &DevCtx->AopBeamformer,
                         stagedF32,
                         pcm16,
                         capturedFrames,
@@ -4415,7 +4868,7 @@ static VOID AppleAudio_StopDiagDuplexLocked(_In_ PAPPLE_AUDIO_DEVICE_CONTEXT Dev
         }
     }
     if (DevCtx->SpeakerAmpsReady) {
-        (void)apple_sn012776_soft_mute_all(&DevCtx->SpeakerAmps);
+        (void)AppleAudio_SpeakerSoftMuteAll(DevCtx);
     }
     if (wasActive && route == 1U && DevCtx->HeadphoneCodecReady) {
         (void)apple_cs42l84_stop_playback(&DevCtx->HeadphoneCodec);
@@ -4474,12 +4927,7 @@ static VOID AppleAudio_StopDiagDuplexLocked(_In_ PAPPLE_AUDIO_DEVICE_CONTEXT Dev
     /* Verify all initialized speaker amps are muted after teardown */
     BOOLEAN allMuted = TRUE;
     if (DevCtx->SpeakerAmpsReady) {
-        for (uint32_t i = 0U; i < DevCtx->SpeakerAmps.amp_count; ++i) {
-            if (!DevCtx->SpeakerAmps.amps[i].muted) {
-                allMuted = FALSE;
-                break;
-            }
-        }
+        allMuted = AppleAudio_SpeakerIsAllMuted(DevCtx);
     }
 
     uint32_t faultFlags = DevCtx->SpeakerDspReady
@@ -4581,9 +5029,9 @@ static VOID AppleAudio_HandleDiagDuplexStart(_In_ PAPPLE_AUDIO_DEVICE_CONTEXT De
             return;
         }
         uint32_t preTrip = apple_speaker_dsp_get_trip_flags(&DevCtx->SpeakerDsp);
-        if (preTrip != SPEAKER_TRIP_NONE || DevCtx->SpeakerAmps.emergency_muted) {
+        if (preTrip != SPEAKER_TRIP_NONE || AppleAudio_SpeakerIsEmergencyMuted(DevCtx)) {
             (void)apple_speaker_dsp_set_mute(&DevCtx->SpeakerDsp, true);
-            (void)apple_sn012776_soft_mute_all(&DevCtx->SpeakerAmps);
+            (void)AppleAudio_SpeakerSoftMuteAll(DevCtx);
             out.status          = APPLE_AUD_ERR_SAFETY_TRIP;
             out.dsp_fault_flags = preTrip;
             RtlCopyMemory(outBuf, &out, sizeof(out));
@@ -4689,7 +5137,7 @@ static VOID AppleAudio_HandleDiagDuplexStart(_In_ PAPPLE_AUDIO_DEVICE_CONTEXT De
         (void)apple_speaker_dsp_set_mute(&DevCtx->SpeakerDsp, (volPct == 0U));
         (void)apple_speaker_dsp_start_fade_in(&DevCtx->SpeakerDsp);
         if (volPct > 0U) {
-            outSt = apple_sn012776_soft_start(&DevCtx->SpeakerAmps, targetDvc);
+            outSt = AppleAudio_SpeakerSoftStart(DevCtx, targetDvc);
         }
     } else {
         DevCtx->HeadphoneCodec.target_vol = hpTargetVol;
@@ -4786,6 +5234,7 @@ static VOID AppleAudio_HandleDiagDuplexStart(_In_ PAPPLE_AUDIO_DEVICE_CONTEXT De
             KeReleaseSpinLock(&DevCtx->HardwareLock, oldIrql);
 
             if (rxSt == APPLE_AUD_OK) {
+                apple_aop_beamformer_reset(&DevCtx->AopBeamformer);
                 aopReady = TRUE;
                 DevCtx->Duplex.RxActive         = TRUE;
                 DevCtx->Duplex.RxChannels       = APPLE_AUDIO_MAX_DMIC_CH;
@@ -4796,18 +5245,13 @@ static VOID AppleAudio_HandleDiagDuplexStart(_In_ PAPPLE_AUDIO_DEVICE_CONTEXT De
         }
     }
 
-    /* Read live SN012776 PWR_CTRL[0..3] packed LE bytes for caller diagnostics */
+    /* Read live SN012776 / TAS5770L PWR_CTRL[0..3] packed LE bytes for caller diagnostics */
     uint32_t ampPwrPacked = 0xFFFFFFFFU;
     if (DevCtx->SpeakerAmpsReady) {
         ampPwrPacked = 0U;
         for (ULONG i = 0U; i < 4U; ++i) {
-            uint8_t pwr = 0xFFU;
-            if (i < DevCtx->SpeakerAmps.amp_count &&
-                DevCtx->SpeakerAmps.amps[i].initialized) {
-                if (apple_sn012776_read_pwr_ctrl(&DevCtx->SpeakerAmps, i, &pwr) != APPLE_AUD_OK) {
-                    pwr = DevCtx->SpeakerAmps.amps[i].pwr_ctrl;
-                }
-            }
+            uint8_t rev = 0U, pwr = 0xFFU;
+            AppleAudio_SpeakerReadDiagBytes(DevCtx, i, &rev, &pwr);
             ampPwrPacked |= ((uint32_t)pwr) << (i * 8U);
         }
     }
@@ -4878,7 +5322,7 @@ static VOID AppleAudio_HandleDiagDuplexStep(_In_ PAPPLE_AUDIO_DEVICE_CONTEXT Dev
         uint32_t preTrip = DevCtx->SpeakerDspReady
                                ? apple_speaker_dsp_get_trip_flags(&DevCtx->SpeakerDsp)
                                : 0U;
-        if (preTrip != SPEAKER_TRIP_NONE || DevCtx->SpeakerAmps.emergency_muted) {
+        if (preTrip != SPEAKER_TRIP_NONE || AppleAudio_SpeakerIsEmergencyMuted(DevCtx)) {
             RtlZeroMemory(outPtr, sizeof(*outPtr));
             outPtr->status          = APPLE_AUD_ERR_SAFETY_TRIP;
             outPtr->dsp_fault_flags = preTrip;
@@ -5003,7 +5447,7 @@ static VOID AppleAudio_HandleDiagDuplexStep(_In_ PAPPLE_AUDIO_DEVICE_CONTEXT Dev
         }
 
         if (DevCtx->Duplex.Route == 0U &&
-            (DevCtx->SpeakerAmps.emergency_muted ||
+            (AppleAudio_SpeakerIsEmergencyMuted(DevCtx) ||
              (DevCtx->SpeakerDspReady &&
               apple_speaker_dsp_get_trip_flags(&DevCtx->SpeakerDsp) != SPEAKER_TRIP_NONE))) {
             safetyTripped = TRUE;
@@ -5095,7 +5539,8 @@ static VOID AppleAudio_HandleDiagDuplexStep(_In_ PAPPLE_AUDIO_DEVICE_CONTEXT Dev
                             copyBytes - firstPart);
                     }
 
-                    (void)apple_audio_downmix_aop_3ch_f32_to_pcm16(
+                    (void)apple_aop_beamformer_process_f32_to_pcm16(
+                        &DevCtx->AopBeamformer,
                         stagedF32,
                         outPtr->rx_pcm_mono,
                         availFrames,
@@ -5198,6 +5643,45 @@ static VOID AppleAudio_EvtDiagIoDeviceControl(_In_ WDFQUEUE Queue,
         case IOCTL_APPLE_AUDIO_DIAG_DUPLEX_STOP:
             AppleAudio_HandleDiagDuplexStop(devCtx, Request, OutputBufferLength);
             break;
+        case IOCTL_APPLE_AUDIO_DIAG_HDMI_HPD: {
+            if (InputBufferLength < sizeof(APPLE_AUDIO_DIAG_HDMI_HPD_IN) ||
+                OutputBufferLength < sizeof(APPLE_AUDIO_DIAG_HDMI_HPD_OUT)) {
+                WdfRequestComplete(Request, STATUS_BUFFER_TOO_SMALL);
+                break;
+            }
+            PVOID inBuf = NULL, outBuf = NULL;
+            NTSTATUS st = WdfRequestRetrieveInputBuffer(
+                Request, sizeof(APPLE_AUDIO_DIAG_HDMI_HPD_IN), &inBuf, NULL);
+            if (!NT_SUCCESS(st) || inBuf == NULL) {
+                WdfRequestComplete(Request, NT_SUCCESS(st) ? STATUS_BUFFER_TOO_SMALL : st);
+                break;
+            }
+            st = WdfRequestRetrieveOutputBuffer(
+                Request, sizeof(APPLE_AUDIO_DIAG_HDMI_HPD_OUT), &outBuf, NULL);
+            if (!NT_SUCCESS(st) || outBuf == NULL) {
+                WdfRequestComplete(Request, NT_SUCCESS(st) ? STATUS_BUFFER_TOO_SMALL : st);
+                break;
+            }
+            APPLE_AUDIO_DIAG_HDMI_HPD_IN in;
+            RtlCopyMemory(&in, inBuf, sizeof(in));
+            ULONG eldLen = (in.eld_len > APPLE_HDMI_MAX_ELD_BYTES) ? APPLE_HDMI_MAX_ELD_BYTES : in.eld_len;
+            AppleAudio_UpdateHdmiAudioPresence(
+                devCtx, in.port_index, (in.connected != 0U) ? TRUE : FALSE, in.eld_bytes, eldLen);
+
+            APPLE_AUDIO_DIAG_HDMI_HPD_OUT out;
+            RtlZeroMemory(&out, sizeof(out));
+            out.status            = APPLE_AUD_OK;
+            out.connected         = devCtx->HdmiAudio.connected ? 1U : 0U;
+            out.max_channels      = (uint8_t)devCtx->HdmiAudio.max_channels;
+            out.sample_rate_mask  = (uint16_t)devCtx->HdmiAudio.sample_rate_mask;
+            out.jack_change_count = devCtx->HdmiAudio.jack_change_count;
+            RtlCopyMemory(out.audio_infoframe,
+                          devCtx->HdmiAudio.audio_infoframe,
+                          sizeof(out.audio_infoframe));
+            RtlCopyMemory(outBuf, &out, sizeof(out));
+            WdfRequestCompleteWithInformation(Request, STATUS_SUCCESS, sizeof(out));
+            break;
+        }
         default:
             WdfRequestComplete(Request, STATUS_INVALID_DEVICE_REQUEST);
             break;
@@ -5399,7 +5883,7 @@ static NTSTATUS AppleAudio_PrepareHardwareLocked(_In_ WDFDEVICE Device,
         }
 
         if (desc->Type == CmResourceTypeMemory) {
-            if (memIndex < 6U && desc->u.Memory.Length > 0U) {
+            if (memIndex < 7U && desc->u.Memory.Length > 0U) {
                 ULONGLONG pa = (ULONGLONG)desc->u.Memory.Start.QuadPart;
                 ULONG mapLength = desc->u.Memory.Length;
                 if (pa == APPLE_T8112_MCA_SWITCH_DMA_PA &&
@@ -5429,6 +5913,12 @@ static NTSTATUS AppleAudio_PrepareHardwareLocked(_In_ WDFDEVICE Device,
                     targetBar = &devCtx->McaSwitchBar;
                 } else if (memIndex == 0U && devCtx->AdmacBar.Va == NULL) {
                     targetBar = &devCtx->AdmacBar;
+                } else if (devCtx->AdmacBar.Va != NULL &&
+                           (ULONGLONG)devCtx->AdmacBar.Pa.QuadPart != APPLE_T8112_ADMAC_PA &&
+                           mapLength >= 0x4000U && mapLength != 0x18000U &&
+                           devCtx->IopAscBar.Va == NULL) {
+                    /* M4 iop-audio-controller ASC mailbox MMIO BAR */
+                    targetBar = &devCtx->IopAscBar;
                 } else if (memIndex == 1U && devCtx->McaBar.Va == NULL) {
                     targetBar = &devCtx->McaBar;
                 } else if (memIndex == 2U && devCtx->I2c1Bar.Va == NULL) {
@@ -5439,6 +5929,8 @@ static NTSTATUS AppleAudio_PrepareHardwareLocked(_In_ WDFDEVICE Device,
                     targetBar = &devCtx->AopAdmacBar;
                 } else if (memIndex == 5U && devCtx->McaSwitchBar.Va == NULL) {
                     targetBar = &devCtx->McaSwitchBar;
+                } else if (memIndex == 6U && devCtx->IopAscBar.Va == NULL) {
+                    targetBar = &devCtx->IopAscBar;
                 }
 
                 if (targetBar != NULL) {
@@ -5503,7 +5995,12 @@ static NTSTATUS AppleAudio_PrepareHardwareLocked(_In_ WDFDEVICE Device,
     } else {
         apple_audio_soc_t hidSoc = APPLE_SOC_T6041_MAC16_5;
         if (AppleAudio_DetectSocFromHardwareId(Device, &hidSoc)) {
-            devCtx->SocProfile = hidSoc;
+            if (hidSoc == APPLE_SOC_T8132 && devCtx->I2cConnectionCount >= 7U) {
+                /* Live Mac16,13 (J715) T8132 15" MBA has 6 speakers on i2c3 + CS42L84 on i2c1 */
+                devCtx->SocProfile = APPLE_SOC_T8132_J715;
+            } else {
+                devCtx->SocProfile = hidSoc;
+            }
         } else if (devCtx->I2cConnectionCount > 0U && devCtx->I2cConnectionCount <= 5U) {
             devCtx->SocProfile = APPLE_SOC_T8132;
         } else {
@@ -5614,6 +6111,45 @@ static NTSTATUS AppleAudio_PrepareHardwareLocked(_In_ WDFDEVICE Device,
 
     if (devCtx->iop_audio_mode) {
         (void)apple_mca_init_iop_audio(&devCtx->Mca, devCtx->SocProfile);
+        apple_aud_memzero(&devCtx->IopAudio, sizeof(devCtx->IopAudio));
+        devCtx->IopAudioReady = FALSE;
+        if (devCtx->IopAscBar.Va != NULL) {
+            if (devCtx->IopRingVa == NULL) {
+                ULONG ringAllocSz = (ULONG)((sizeof(apple_iop_ipc_ring_t) + APPLE_AUDIO_PAGE_SIZE - 1U) &
+                                            ~(APPLE_AUDIO_PAGE_SIZE - 1U));
+                if (ringAllocSz < APPLE_AUDIO_PAGE_SIZE) {
+                    ringAllocSz = APPLE_AUDIO_PAGE_SIZE;
+                }
+                (void)AppleAudio_AllocUncachedDmaBuffer(
+                    ringAllocSz,
+                    &devCtx->IopRingVa,
+                    &devCtx->IopRingPa,
+                    &devCtx->IopRingRawAlloc,
+                    &devCtx->IopRingRawSize,
+                    &devCtx->IopRingCacheType);
+            }
+            if (devCtx->IopRingVa != NULL) {
+                apple_mmio_ops_t iopMmio = { &devCtx->IopAscBar, AppleAudio_MmioRead32, AppleAudio_MmioWrite32 };
+                apple_iop_mbox_ops_t mboxOps;
+                if (apple_audio_iop_bind_asc_mmio(&devCtx->IopAscCtx,
+                                                  &iopMmio,
+                                                  AppleAudio_DelayUs,
+                                                  devCtx,
+                                                  &mboxOps) == APPLE_AUD_OK &&
+                    apple_audio_iop_init(&devCtx->IopAudio,
+                                         devCtx->SocProfile,
+                                         &mboxOps,
+                                         (apple_iop_ipc_ring_t *)devCtx->IopRingVa,
+                                         (uint64_t)devCtx->IopRingPa.QuadPart) == APPLE_AUD_OK) {
+                    devCtx->IopAudioReady = TRUE;
+                }
+            }
+        }
+        (void)apple_mca_bind_iop(&devCtx->Mca, &devCtx->IopAudio);
+        if (devCtx->IopAudioReady) {
+            (void)apple_mca_configure_speakers(&devCtx->Mca, MCA_RATE_48000, MCA_FMT_S32_LE);
+            (void)apple_mca_configure_headphone(&devCtx->Mca, MCA_RATE_48000, MCA_FMT_S32_LE, true);
+        }
     } else {
         (void)apple_mca_init(&devCtx->Mca, devCtx->SocProfile, &mcaMmio, 0U);
         if (devCtx->McaSwitchBar.Va != NULL) {
@@ -5621,13 +6157,15 @@ static NTSTATUS AppleAudio_PrepareHardwareLocked(_In_ WDFDEVICE Device,
             apple_mmio_ops_t mcaSwitchMmio = { &devCtx->McaSwitchBar, AppleAudio_MmioRead32, AppleAudio_MmioWrite32 };
             (void)apple_mca_set_switch_mmio(&devCtx->Mca, &mcaSwitchMmio);
         }
+        (void)apple_mca_configure_speakers(&devCtx->Mca, MCA_RATE_48000, MCA_FMT_S32_LE);
+        (void)apple_mca_configure_headphone(&devCtx->Mca, MCA_RATE_48000, MCA_FMT_S32_LE, true);
+        if (!apple_audio_soc_is_t8112(devCtx->SocProfile)) {
+            /* On T8112 J413/J415, built-in 3-mic uses AOP (admac-aop-audio), while MCA Port 1 drives Right speakers! */
+            (void)apple_mca_configure_dmic(&devCtx->Mca, MCA_RATE_48000, MCA_FMT_S32_LE, 2U);
+        }
     }
-    (void)apple_mca_configure_speakers(&devCtx->Mca, MCA_RATE_48000, MCA_FMT_S32_LE);
-    (void)apple_mca_configure_headphone(&devCtx->Mca, MCA_RATE_48000, MCA_FMT_S32_LE, true);
-    if (!devCtx->iop_audio_mode && !apple_audio_soc_is_t8112(devCtx->SocProfile)) {
-        /* On T8112 J413/J415, built-in 3-mic uses AOP (admac-aop-audio), while MCA Port 1 drives Right speakers! */
-        (void)apple_mca_configure_dmic(&devCtx->Mca, MCA_RATE_48000, MCA_FMT_S32_LE, 2U);
-    }
+    (void)apple_aop_beamformer_init(&devCtx->AopBeamformer, devCtx->SampleRateHz);
+    apple_hdmi_audio_init(&devCtx->HdmiAudio);
 
     /* Initialize MANDATORY Speaker Protection DSP wired to SN012776 emergency mute.
      * SAFETY INVARIANT: Boot strictly MUTED until BOTH DSP and speaker amps verify OK!
@@ -5666,24 +6204,65 @@ static NTSTATUS AppleAudio_PrepareHardwareLocked(_In_ WDFDEVICE Device,
          devCtx->DirectI2cActive) ? TRUE : FALSE;
 
     /* Bring up speaker amps (stay muted until soft-start).
-     * NON-NEGOTIABLE SAFETY INVARIANT: If no I2C transport is ready OR ANY SN012776
-     * amp fails probe/init, NEVER unmute speakers — keep SpeakerAmpsReady = FALSE
+     * NON-NEGOTIABLE SAFETY INVARIANT: If no I2C transport is ready OR ANY SN012776 /
+     * TAS5770L amp fails probe/init, NEVER unmute speakers — keep SpeakerAmpsReady = FALSE
      * and emergency_muted = true!
      */
+    devCtx->SpeakerAmpModel = APPLE_AMP_MODEL_SN012776;
     if (speakersHaveTransport) {
-        apple_aud_status_t ampSt = apple_sn012776_init_array(
-            &devCtx->SpeakerAmps, devCtx->SocProfile, &i2cOps, devCtx->SampleRateHz);
-        if (ampSt == APPLE_AUD_OK) {
-            devCtx->SpeakerAmpsReady = TRUE;
+        if (!apple_audio_soc_is_t8112(devCtx->SocProfile)) {
+            apple_amp_board_desc_t probeDescs[APPLE_AUDIO_MAX_SPEAKERS];
+            uint32_t probeCnt = apple_mca_get_speaker_topology(
+                devCtx->SocProfile, probeDescs, APPLE_AUDIO_MAX_SPEAKERS);
+            uint8_t revProbe = 0U;
+            if (probeCnt > 0U &&
+                i2cOps.read_reg(i2cOps.ctx,
+                                probeDescs[0].i2c_bus,
+                                probeDescs[0].i2c_addr,
+                                TAS5770L_REG_REV_ID,
+                                &revProbe) == APPLE_AUD_OK &&
+                (revProbe & 0xF0U) == 0x20U) {
+                devCtx->SpeakerAmpModel = APPLE_AMP_MODEL_TAS5770L;
+            }
+        }
+
+        if (devCtx->SpeakerAmpModel == APPLE_AMP_MODEL_TAS5770L) {
+            apple_aud_status_t ampSt = apple_tas5770l_init_array(
+                &devCtx->Tas5770lAmps, devCtx->SocProfile, &i2cOps, devCtx->SampleRateHz);
+            if (ampSt == APPLE_AUD_OK) {
+                for (uint32_t i = 0U; i < devCtx->Tas5770lAmps.amp_count; ++i) {
+                    uint8_t appliedGain = 0U;
+                    (void)apple_tas5770l_set_gain_capped(
+                        &devCtx->Tas5770lAmps,
+                        i,
+                        devCtx->Tas5770lAmps.amps[i].desc.max_gain_step,
+                        &appliedGain);
+                }
+                devCtx->SpeakerAmpsReady = TRUE;
+            } else {
+                (void)apple_tas5770l_emergency_mute_all(&devCtx->Tas5770lAmps);
+                devCtx->SpeakerAmpsReady = FALSE;
+                devCtx->Tas5770lAmps.emergency_muted = true;
+                devCtx->SpeakerAmps.emergency_muted = true;
+            }
         } else {
-            devCtx->SpeakerAmpsReady = FALSE;
-            devCtx->SpeakerAmps.emergency_muted = true;
+            apple_aud_status_t ampSt = apple_sn012776_init_array(
+                &devCtx->SpeakerAmps, devCtx->SocProfile, &i2cOps, devCtx->SampleRateHz);
+            if (ampSt == APPLE_AUD_OK) {
+                devCtx->SpeakerAmpsReady = TRUE;
+            } else {
+                devCtx->SpeakerAmpsReady = FALSE;
+                devCtx->SpeakerAmps.emergency_muted = true;
+            }
         }
     } else {
         (void)apple_sn012776_lock_unready_array(
             &devCtx->SpeakerAmps, devCtx->SocProfile, &i2cOps);
+        (void)apple_tas5770l_lock_unready_array(
+            &devCtx->Tas5770lAmps, devCtx->SocProfile, &i2cOps);
         devCtx->SpeakerAmpsReady = FALSE;
         devCtx->SpeakerAmps.emergency_muted = true;
+        devCtx->Tas5770lAmps.emergency_muted = true;
     }
 
     /* Bring up Cirrus Logic CS42L84/CS42L83 3.5mm AUX headphone/headset codec independently
@@ -5710,7 +6289,7 @@ static NTSTATUS AppleAudio_PrepareHardwareLocked(_In_ WDFDEVICE Device,
         status = AcxDeviceAddCircuit(Device, devCtx->RenderCircuit);
         if (!NT_SUCCESS(status)) {
             AppleAudio_RecordFailure(Device, 24U, status);
-            (void)apple_sn012776_shutdown_all(&devCtx->SpeakerAmps);
+            (void)AppleAudio_SpeakerShutdownAll(devCtx);
             (void)apple_cs42l84_shutdown(&devCtx->HeadphoneCodec);
             devCtx->SpeakerAmpsReady    = FALSE;
             devCtx->HeadphoneCodecReady = FALSE;
@@ -5725,7 +6304,7 @@ static NTSTATUS AppleAudio_PrepareHardwareLocked(_In_ WDFDEVICE Device,
         status = AcxDeviceAddCircuit(Device, devCtx->HeadphoneCircuit);
         if (!NT_SUCCESS(status)) {
             AppleAudio_RecordFailure(Device, 25U, status);
-            (void)apple_sn012776_shutdown_all(&devCtx->SpeakerAmps);
+            (void)AppleAudio_SpeakerShutdownAll(devCtx);
             (void)apple_cs42l84_shutdown(&devCtx->HeadphoneCodec);
             devCtx->SpeakerAmpsReady    = FALSE;
             devCtx->HeadphoneCodecReady = FALSE;
@@ -5740,7 +6319,7 @@ static NTSTATUS AppleAudio_PrepareHardwareLocked(_In_ WDFDEVICE Device,
         status = AcxDeviceAddCircuit(Device, devCtx->CaptureCircuit);
         if (!NT_SUCCESS(status)) {
             AppleAudio_RecordFailure(Device, 26U, status);
-            (void)apple_sn012776_shutdown_all(&devCtx->SpeakerAmps);
+            (void)AppleAudio_SpeakerShutdownAll(devCtx);
             (void)apple_cs42l84_shutdown(&devCtx->HeadphoneCodec);
             devCtx->SpeakerAmpsReady    = FALSE;
             devCtx->HeadphoneCodecReady = FALSE;
@@ -5751,6 +6330,20 @@ static NTSTATUS AppleAudio_PrepareHardwareLocked(_In_ WDFDEVICE Device,
         devCtx->CaptureCircuitAdded = TRUE;
     }
     AppleAudio_RecordStage(Device, 26U);
+    if (!devCtx->HdmiCircuitAdded && devCtx->HdmiCircuit != NULL) {
+        status = AcxDeviceAddCircuit(Device, devCtx->HdmiCircuit);
+        if (!NT_SUCCESS(status)) {
+            AppleAudio_RecordFailure(Device, 27U, status);
+            (void)AppleAudio_SpeakerShutdownAll(devCtx);
+            (void)apple_cs42l84_shutdown(&devCtx->HeadphoneCodec);
+            devCtx->SpeakerAmpsReady    = FALSE;
+            devCtx->HeadphoneCodecReady = FALSE;
+            AppleAudio_UnmapAllBars(devCtx);
+            AppleAudio_CloseAllI2cTargets(devCtx);
+            return status;
+        }
+        devCtx->HdmiCircuitAdded = TRUE;
+    }
 
     /* Perform initial CS42L84 jack presence poll so headphones already plugged at boot
      * report real jack state to Windows AudioSrv immediately. */
@@ -5828,7 +6421,7 @@ NTSTATUS AppleAudio_EvtDeviceReleaseHardware(_In_ WDFDEVICE Device,
      * MCA TDM clocks, AOP mic power, and BOTH ADMAC controllers on teardown!
      */
     (void)apple_speaker_dsp_set_mute(&devCtx->SpeakerDsp, true);
-    (void)apple_sn012776_shutdown_all(&devCtx->SpeakerAmps);
+    (void)AppleAudio_SpeakerShutdownAll(devCtx);
     (void)apple_cs42l84_shutdown(&devCtx->HeadphoneCodec);
     (void)apple_mca_shutdown(&devCtx->Mca);
     (void)apple_admac_shutdown(&devCtx->Admac);
@@ -5836,6 +6429,16 @@ NTSTATUS AppleAudio_EvtDeviceReleaseHardware(_In_ WDFDEVICE Device,
         (void)apple_admac_shutdown(&devCtx->AdmacAop);
     }
     (void)AppleAudio_SetEl2AopMicPower(devCtx, FALSE);
+
+    if (devCtx->IopRingRawAlloc != NULL) {
+        AppleAudio_FreeUncachedDmaBuffer(
+            devCtx->IopRingRawAlloc, devCtx->IopRingRawSize, devCtx->IopRingCacheType);
+        devCtx->IopRingRawAlloc = NULL;
+        devCtx->IopRingRawSize  = 0U;
+        devCtx->IopRingVa       = NULL;
+        devCtx->IopRingPa.QuadPart = 0;
+    }
+    devCtx->IopAudioReady       = FALSE;
 
     devCtx->SpeakerAmpsReady    = FALSE;
     devCtx->HeadphoneCodecReady = FALSE;
@@ -5857,9 +6460,29 @@ NTSTATUS AppleAudio_EvtDeviceD0Entry(_In_ WDFDEVICE Device,
     (void)KeWaitForSingleObject(&devCtx->DiagMutex, Executive, KernelMode, FALSE, NULL);
 
     if (PreviousState != WdfPowerDeviceD3Final && devCtx->HardwareReady) {
-        /* Re-apply MCA TDM/I2S configuration after exiting D3 sleep */
-        (void)apple_mca_configure_speakers(&devCtx->Mca, MCA_RATE_48000, MCA_FMT_S32_LE);
-        (void)apple_mca_configure_headphone(&devCtx->Mca, MCA_RATE_48000, MCA_FMT_S32_LE, true);
+        if (devCtx->iop_audio_mode && devCtx->IopAscBar.Va != NULL && devCtx->IopRingVa != NULL) {
+            apple_mmio_ops_t iopMmio = { &devCtx->IopAscBar, AppleAudio_MmioRead32, AppleAudio_MmioWrite32 };
+            apple_iop_mbox_ops_t mboxOps;
+            devCtx->IopAudioReady = FALSE;
+            if (apple_audio_iop_bind_asc_mmio(&devCtx->IopAscCtx,
+                                              &iopMmio,
+                                              AppleAudio_DelayUs,
+                                              devCtx,
+                                              &mboxOps) == APPLE_AUD_OK &&
+                apple_audio_iop_init(&devCtx->IopAudio,
+                                     devCtx->SocProfile,
+                                     &mboxOps,
+                                     (apple_iop_ipc_ring_t *)devCtx->IopRingVa,
+                                     (uint64_t)devCtx->IopRingPa.QuadPart) == APPLE_AUD_OK) {
+                devCtx->IopAudioReady = TRUE;
+            }
+            (void)apple_mca_bind_iop(&devCtx->Mca, &devCtx->IopAudio);
+        }
+        /* Re-apply MCA TDM/I2S or M4 IOP configuration after exiting D3 sleep */
+        if (!devCtx->iop_audio_mode || devCtx->IopAudioReady) {
+            (void)apple_mca_configure_speakers(&devCtx->Mca, MCA_RATE_48000, MCA_FMT_S32_LE);
+            (void)apple_mca_configure_headphone(&devCtx->Mca, MCA_RATE_48000, MCA_FMT_S32_LE, true);
+        }
         if (!devCtx->iop_audio_mode && !apple_audio_soc_is_t8112(devCtx->SocProfile)) {
             (void)apple_mca_configure_dmic(&devCtx->Mca, MCA_RATE_48000, MCA_FMT_S32_LE, 2U);
         }
@@ -5938,7 +6561,7 @@ NTSTATUS AppleAudio_EvtDeviceD0Exit(_In_ WDFDEVICE Device,
      * clocks, AOP mic power, and ADMAC DMA rings before entering low-power state.
      */
     (void)apple_speaker_dsp_set_mute(&devCtx->SpeakerDsp, true);
-    (void)apple_sn012776_shutdown_all(&devCtx->SpeakerAmps);
+    (void)AppleAudio_SpeakerShutdownAll(devCtx);
     (void)apple_cs42l84_shutdown(&devCtx->HeadphoneCodec);
     (void)apple_mca_shutdown(&devCtx->Mca);
     if (devCtx->AdmacInterrupt != NULL) {
@@ -6098,6 +6721,13 @@ NTSTATUS AppleAudio_EvtDeviceAdd(_In_ WDFDRIVER Driver, _Inout_ PWDFDEVICE_INIT 
         return status;
     }
     AppleAudio_RecordStage(device, 15U);
+
+    status = AppleAudio_CreateHdmiCircuit(device, &devCtx->HdmiCircuit);
+    if (!NT_SUCCESS(status)) {
+        AppleAudio_RecordFailure(device, 16U, status);
+        return status;
+    }
+    AppleAudio_RecordStage(device, 16U);
 
     /* Register primary FDO with WinPE diagnostic control device (\Device\AppleAudioDiag) */
     BOOLEAN needCtrlCreate = FALSE;

@@ -343,7 +343,17 @@ static const apple_ane_soc_profile_t g_apple_ane_profiles[] = {
     },
     {
         /*
-         * 5. Apple M4 (T8132) — H16 16-core ANE (38.0 TOPS, 42-bit PA)
+         * 5. Apple M4 (T8132 / Mac16,13) — H16 16-core ANE (38.0 TOPS, 42-bit PA)
+         * MMIO BARs live-verified from Mac16,13 T8132 dump:
+         *   ane      : reg[0] 0x0500000000 (sz 0x2000000, trimmed 0x1800000 before dart-ane)
+         *              reg[1] 0x0380700000 (sz 0x18000, PMGR)
+         *              reg[2] 0x0380724000 (sz 0x4000, PMGR perf)
+         *              reg[3] 0x03803C0000 (sz 0x30000, aux[0])
+         *   dart-ane : reg[0] 0x0501800000 (sz 0xC000, DARTLLT)
+         *              reg[1] 0x0501820000 (sz 0xC000, DARTBRD)
+         *              reg[2] 0x0501840000 (sz 0xC000, DARTBWR)
+         *              reg[3] 0x0501810000 (sz 0x4000, DAPFLLT)
+         * (live_adt_verified remains false until AIC3 IRQs & PMGR PS offsets are verified)
          */
         .soc_id            = APPLE_ANE_SOC_T8132,
         .ane_gen           = APPLE_ANE_GEN_H16,
@@ -367,26 +377,32 @@ static const apple_ane_soc_profile_t g_apple_ane_profiles[] = {
                              APPLE_ANE_CAP_PRELOADED_FW   |
                              APPLE_ANE_CAP_IDLE_D3_GATING |
                              APPLE_ANE_CAP_UMA_COHERENT,
-        .engine_base       = 0x0384000000ULL,
+        .engine_base       = 0x0500000000ULL,
         .engine_raw_size   = 0x02000000u,
-        .engine_trim_size  = 0x01800000u,
+        .engine_trim_size  = 0x01800000u, /* [0x500000000..0x5017FFFFF], disjoint from dart-ane */
         .pmgr_base         = 0x0380700000ULL,
         .pmgr_size         = 0x00018000u,
-        .pmgr_perf_base    = 0x0380720000ULL,
+        .pmgr_perf_base    = 0x0380724000ULL,
         .pmgr_perf_size    = 0x00004000u,
+        .aux_regs = {
+            { 0x03803C0000ULL, 0x00030000u }, /* reg[3] live Mac16,13 verified */
+            { 0ULL, 0u },
+            { 0ULL, 0u },
+            { 0ULL, 0u }
+        },
         .ane_irq_aic       = 1054u,
         .el2_remapped_spi  = APPLE_ANE_EL2_REMAPPED_SPI, /* 722 */
         .dart = {
-            .name             = "dart-ane0",
+            .name             = "dart-ane",
             .version          = APPLE_ANE_DART_T8110,
             .dart_id          = 35u,
-            .llt_base         = 0x0385800000ULL,
+            .llt_base         = 0x0501800000ULL,
             .llt_size         = 0x0000C000u,
-            .brd_base         = 0x0385820000ULL,
+            .brd_base         = 0x0501820000ULL,
             .brd_size         = 0x0000C000u,
-            .bwr_base         = 0x0385840000ULL,
+            .bwr_base         = 0x0501840000ULL,
             .bwr_size         = 0x0000C000u,
-            .dapf_base        = 0x0385810000ULL,
+            .dapf_base        = 0x0501810000ULL,
             .dapf_size        = 0x00004000u,
             .irq_aic          = 1055u,
             .sid_count        = 16u,

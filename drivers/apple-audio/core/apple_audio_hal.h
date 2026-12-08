@@ -53,8 +53,9 @@ typedef enum {
     APPLE_SOC_T6041_MAC16_5 = 0, /* M4 Max MacBook Pro 16" (6 speakers + CS42L84) */
     APPLE_SOC_T8112_J413    = 1, /* M2 MacBook Air 13" (4 speakers + CS42L84) */
     APPLE_SOC_T8112_J415    = 2, /* M2 MacBook Air 15" (6 speakers + CS42L84) */
-    APPLE_SOC_T8132         = 3, /* M4 (T8132) Air/MBP (4 speakers + CS42L84, iop-audio-controller) */
-    APPLE_SOC_T6040         = 4  /* M4 Pro (T6040) MBP (6 speakers + CS42L84, iop-audio-controller) */
+    APPLE_SOC_T8132         = 3, /* M4 (T8132) Air 13" (4 speakers + CS42L84, iop-audio-controller) */
+    APPLE_SOC_T6040         = 4, /* M4 Pro (T6040) MBP (6 speakers + CS42L84, iop-audio-controller) */
+    APPLE_SOC_T8132_J715    = 5  /* M4 (T8132 Mac16,13 J715) Air 15" (6x SN012776 i2c3 + CS42L84 i2c1) */
 } apple_audio_soc_t;
 
 static inline bool apple_audio_soc_is_t8112(apple_audio_soc_t soc) {
@@ -63,6 +64,7 @@ static inline bool apple_audio_soc_is_t8112(apple_audio_soc_t soc) {
 
 static inline bool apple_audio_soc_is_m4(apple_audio_soc_t soc) {
     return (soc == APPLE_SOC_T8132 ||
+            soc == APPLE_SOC_T8132_J715 ||
             soc == APPLE_SOC_T6040 ||
             soc == APPLE_SOC_T6041_MAC16_5);
 }

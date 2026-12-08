@@ -129,6 +129,8 @@ typedef struct amed_mft_ctx {
     avd_h264_sps_t                   cached_h264_sps;
     avd_h264_pps_t                   cached_h264_pps;
     avd_hevc_sps_t                   cached_hevc_sps;
+    avd_av1_seq_hdr_t                cached_av1_seq_hdr;
+    uintptr_t                        d3d_manager_token;
     uint32_t                         q_head;
     uint32_t                         q_tail;
     uint32_t                         q_count;

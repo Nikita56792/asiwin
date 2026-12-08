@@ -305,8 +305,8 @@ public enum HardwareInspector {
             (["Mac16,9"], ["j575"], "j575", "Mac Studio (M4 Max)", 2560, 1440, 1, "kaikoura", 608),
             (["Mac16,11"], ["j773s"], "j773", "Mac mini (M4 Pro)", 2560, 1440, 1, "kahului", 608),
             (["Mac16,10"], ["j773"], "j773", "Mac mini (M4)", 2560, 1440, 1, "kahului", 608),
-            (["Mac16,12"], ["j613", "j713"], "j613", "MacBook Air 13\" (M4)", 2560, 1664, 4, "bali", 576),
-            (["Mac16,13"], ["j615", "j715"], "j615", "MacBook Air 15\" (M4)", 2880, 1864, 6, "bally", 608),
+            (["Mac16,12"], ["j713", "j613"], "j713", "MacBook Air 13\" (M4, 2025)", 2560, 1664, 4, "bali", 576),
+            (["Mac16,13"], ["j715", "j615"], "j715", "MacBook Air 15\" (M4, 2025)", 2880, 1864, 6, "kos", 608),
             (["Mac16,2"], ["j623"], "j623", "iMac 24\" 2-Port (M4)", 4480, 2520, 6, "kyiv", 608),
             (["Mac16,3"], ["j624"], "j624", "iMac 24\" 4-Port (M4)", 4480, 2520, 6, "kyiv", 608),
         ]
@@ -825,6 +825,24 @@ public enum HardwareInspector {
         return "UNKNOWN"
     }
 
+    public static func parseCompatibleTokens(fromIoreg output: String) -> [String] {
+        var tokens: [String] = []
+        guard let regex = try? NSRegularExpression(pattern: #""([^"]+)""#) else { return tokens }
+        for rawLine in output.split(separator: "\n") {
+            guard rawLine.contains("\"compatible\""), let eqIdx = rawLine.firstIndex(of: "=") else { continue }
+            let rhs = String(rawLine[rawLine.index(after: eqIdx)...])
+            let ns = rhs as NSString
+            for match in regex.matches(in: rhs, range: NSRange(location: 0, length: ns.length)) {
+                guard match.numberOfRanges >= 2 else { continue }
+                let tok = ns.substring(with: match.range(at: 1))
+                if !tok.isEmpty && !tokens.contains(tok) {
+                    tokens.append(tok)
+                }
+            }
+        }
+        return tokens
+    }
+
     public static func parseBatteryStatus(fromPmset output: String) -> (onACPower: Bool, batteryPercent: Int?) {
         let onAC = output.contains("AC Power")
         var percent: Int? = nil
@@ -958,11 +976,15 @@ public enum HardwareInspector {
             .stdout.trimmingCharacters(in: .whitespacesAndNewlines)
 
         let resolvedModel = model.isEmpty ? "Unknown" : model
+        let compatibleTokens = parseCompatibleTokens(fromIoreg: ioregOut)
         let socProfile = mapSoCProfile(
             modelIdentifier: resolvedModel,
             cpuBrand: cpuBrand
         )
-        let boardProfile = resolveBoardProfile(modelIdentifier: resolvedModel)
+        let boardProfile = resolveBoardProfile(
+            modelIdentifier: resolvedModel,
+            compatibleTokens: compatibleTokens
+        )
         let guestRAMBudget = computeGuestRAMBudget(
             hostRAMBytes: ramBytes,
             boardProfile: boardProfile,

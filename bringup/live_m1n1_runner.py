@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-Live RAM-Only USB-C m1n1 Proxy Runner for Apple Silicon (M2 Mac14,2 / M4 Max Mac16,5).
+Live RAM-Only USB-C m1n1 Proxy Runner for Apple Silicon (M2 Mac14,2 / M4 Mac16,13 / M4 Pro Mac16,7 / M4 Max Mac16,5).
 STRICT SAFETY INVARIANTS:
   - NEVER imports m1n1.setup or m1n1.hw.pmu (zero PMU/SPMI/NVRAM writes).
   - NEVER writes to any /dev/disk* or persistent storage; strictly RAM-only.
@@ -39,6 +39,35 @@ def assert_no_m1n1_setup() -> None:
     for banned in ("m1n1.setup", "m1n1.hw.pmu"):
         if banned in sys.modules:
             raise RuntimeError(f"SAFETY VIOLATION: banned module '{banned}' was imported!")
+
+
+assert_no_m1n1_setup()
+
+
+def identify_soc_profile(
+    chip_id: int | None = None,
+    model: str | None = None,
+    compatible: list[str] | None = None,
+) -> str:
+    """Resolve canonical AsiWin SoC profile ('t8112', 't8132', 't6040', 't6041') from live ADT."""
+    chip_map = {
+        0x8112: "t8112",
+        0x8132: "t8132",
+        0x6040: "t6040",
+        0x6041: "t6041",
+    }
+    if isinstance(chip_id, int) and chip_id in chip_map:
+        return chip_map[chip_id]
+    joined = " ".join([str(model or ""), *(str(c) for c in (compatible or []))]).lower()
+    if any(t in joined for t in ("mac16,13", "mac16,12", "mac16,10", "mac16,1", "j715", "j713", "t8132")):
+        return "t8132"
+    if any(t in joined for t in ("mac16,7", "mac16,8", "mac16,11", "j614s", "j616s", "t6040")):
+        return "t6040"
+    if any(t in joined for t in ("mac16,5", "mac16,6", "mac16,9", "j616c", "j614c", "t6041")):
+        return "t6041"
+    if any(t in joined for t in ("mac14,2", "mac14,15", "mac14,3", "mac14,7", "j413", "j415", "t8112")):
+        return "t8112"
+    return "unknown"
 
 
 def find_usbmodem_ports() -> list[str]:
@@ -85,6 +114,10 @@ def cmd_probe(args: argparse.Namespace) -> int:
     try:
         compat = list(u.adt["/"].compatible)
         model = str(getattr(u.adt["/"], "model", "unknown"))
+        target_type = str(getattr(u.adt["/"], "target_type", "unknown"))
+        chosen_cid = getattr(u.adt["chosen"], "chip_id", None) if "chosen" in u.adt else None
+        chip_id_int = int(chosen_cid) if isinstance(chosen_cid, int) else None
+        soc_profile = identify_soc_profile(chip_id=chip_id_int, model=model, compatible=compat)
         cpus = []
         for c in u.adt["cpus"]:
             cpus.append({
@@ -98,6 +131,9 @@ def cmd_probe(args: argparse.Namespace) -> int:
             "serial_device": dev,
             "m1n1_base": hex(u.base),
             "model": model,
+            "target_type": target_type,
+            "chip_id": hex(chip_id_int) if chip_id_int is not None else None,
+            "soc_profile": soc_profile,
             "compatible": compat,
             "bootargs_rev": u.ba_rev,
             "mem_size": int(ba.mem_size),

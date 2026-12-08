@@ -69,11 +69,98 @@ typedef enum agx_fw_schema {
 #define AGX_CAP_UAT_LARGE_PAGES       (1u << 10) /* 2 MiB contiguous + 32 MiB L2 block */
 #define AGX_CAP_COHERENT_UNIFIED_MEM  (1u << 11) /* _CCA=1 zero-copy CPU+GPU coherency */
 #define AGX_CAP_PROMOTION_120HZ       (1u << 12) /* 24-120 Hz ProMotion VRR panel */
+#define AGX_CAP_HDR10_PQ              (1u << 13) /* HDR10 ST.2084 PQ / 10-bit wide color */
+#define AGX_CAP_EXTERNAL_DCP          (1u << 14) /* External DP/HDMI via DCPext pipe(s) */
+#define AGX_CAP_DP_AUDIO_INFOFRAME    (1u << 15) /* DCPext DP/HDMI CTA-861 audio infoframes */
+
+#define AGX_HW_MAX_EXT_DISPLAY_PIPES  4u
+
+#define AGX_DCP_AUDIO_INFOFRAME_SIZE  14u  /* 3B CTA-861 header + 1B checksum + 10B payload */
+#define AGX_DCP_AUDIO_INFOFRAME_TYPE  0x84u
+#define AGX_DCP_AUDIO_INFOFRAME_VER   0x01u
+#define AGX_DCP_AUDIO_INFOFRAME_LEN   0x0Au
 
 typedef struct agx_mmio_window {
     uint64_t base;
     uint64_t size;
 } agx_mmio_window_t;
+
+/* Per-pipe Apple Display / DCP / DART hardware MMIO & IRQ descriptor */
+typedef struct agx_dcp_pipe_hw {
+    agx_mmio_window_t disp;         /* disp0 / dispextN reg[0] */
+    agx_mmio_window_t dcp;          /* dcp / dcpextN ASC mailbox reg[0] */
+    agx_mmio_window_t dart_disp;    /* dart-disp0 / dart-dispextN reg[0] */
+    agx_mmio_window_t dart_dcp;     /* dart-dcp / dart-dcpextN reg[0] */
+    uint32_t          dcp_irq_recv; /* Primary recv-not-empty AIC IRQ (0 if unverified) */
+    bool              present;
+} agx_dcp_pipe_hw_t;
+
+typedef struct agx_display_hw_info {
+    agx_dcp_pipe_hw_t internal;
+    uint32_t          ext_pipe_count;
+    agx_dcp_pipe_hw_t ext[AGX_HW_MAX_EXT_DISPLAY_PIPES];
+} agx_display_hw_info_t;
+
+/* CTA-861 Audio InfoFrame packet for DCPext DP/HDMI audio bridge */
+typedef struct agx_dcp_audio_infoframe {
+    uint8_t  packet[AGX_DCP_AUDIO_INFOFRAME_SIZE];
+    uint32_t sample_rate_hz;
+    uint8_t  channels;
+    uint8_t  bits_per_sample;
+    uint8_t  channel_allocation;
+    bool     valid;
+} agx_dcp_audio_infoframe_t;
+
+typedef struct agx_dcp_audio_state {
+    bool                      sink_audio_capable;
+    bool                      jack_connected;
+    bool                      stream_active;
+    uint32_t                  infoframe_updates;
+    agx_dcp_audio_infoframe_t last_infoframe;
+} agx_dcp_audio_state_t;
+
+/* Optional callback hooks for AppleAudio HDMI/DP ACX jack & infoframe sync */
+typedef struct agx_dcp_audio_hooks {
+    void *ctx;
+    bool (*on_audio_infoframe)(void *ctx,
+                               uint32_t target_id,
+                               const agx_dcp_audio_infoframe_t *infoframe,
+                               bool jack_connected);
+} agx_dcp_audio_hooks_t;
+
+typedef enum agx_ext_dp_connector {
+    AGX_EXT_CONN_NONE       = 0u,
+    AGX_EXT_CONN_DP_ALTMODE = 1u, /* USB-C DisplayPort Alt-Mode (ATC-PHY + DCPext) */
+    AGX_EXT_CONN_HDMI       = 2u, /* Native HDMI 2.0/2.1 or DP-to-HDMI active sink */
+    AGX_EXT_CONN_DP_DIRECT  = 3u  /* Direct DisplayPort output */
+} agx_ext_dp_connector_t;
+
+typedef enum agx_ext_dp_link_rate {
+    AGX_DP_RATE_NONE = 0u,
+    AGX_DP_RATE_RBR  = 1620u, /* 1.62 Gbps/lane */
+    AGX_DP_RATE_HBR  = 2700u, /* 2.70 Gbps/lane */
+    AGX_DP_RATE_HBR2 = 5400u, /* 5.40 Gbps/lane */
+    AGX_DP_RATE_HBR3 = 8100u  /* 8.10 Gbps/lane */
+} agx_ext_dp_link_rate_t;
+
+/* External DP/HDMI HPD & link training state tracked per external DCPext pipe */
+typedef struct agx_ext_dp_hpd_state {
+    uint32_t               target_id;
+    uint32_t               dcpext_index;
+    agx_ext_dp_connector_t connector;
+    bool                   hpd_high;
+    bool                   link_trained;
+    uint8_t                lane_count;      /* 1, 2, or 4 */
+    uint32_t               link_rate_mbps;  /* RBR/HBR/HBR2/HBR3 */
+    bool                   audio_capable;
+    bool                   hdr10_capable;
+    bool                   vrr_capable;
+    uint32_t               min_vrr_hz;
+    uint32_t               max_vrr_hz;
+    bool                   edid_valid;
+    uint32_t               hpd_irq_count;
+    uint64_t               hpd_epoch;
+} agx_ext_dp_hpd_state_t;
 
 typedef struct agx_irq_range {
     uint32_t first_irq;
@@ -139,13 +226,14 @@ typedef struct agx_hw_profile {
     uint32_t          core_mask_reg_offset;
     uint64_t          rtkit_private_vm_base;
     uint64_t          rtkit_private_vm_size;
-    agx_mmio_window_t sgx;
-    agx_mmio_window_t sgx_aux;
-    agx_mmio_window_t gfx_asc;
-    agx_mmio_window_t gfx_asc_aux;
-    agx_irq_range_t   irqs;
-    uint32_t          capabilities;
-    agx_power_spec_t  power;
+    agx_mmio_window_t     sgx;
+    agx_mmio_window_t     sgx_aux;
+    agx_mmio_window_t     gfx_asc;
+    agx_mmio_window_t     gfx_asc_aux;
+    agx_irq_range_t       irqs;
+    uint32_t              capabilities;
+    agx_power_spec_t      power;
+    agx_display_hw_info_t display;
 } agx_hw_profile_t;
 
 /* Profile lookup, SoC detection & validation */
@@ -168,7 +256,22 @@ bool agx_hw_profile_validate(const agx_hw_profile_t *profile);
 bool agx_hw_profile_has_cap(const agx_hw_profile_t *profile, uint32_t cap);
 bool agx_hw_profile_mmio_contains(const agx_hw_profile_t *profile,
                                   uint64_t phys_addr, uint64_t size);
+bool agx_hw_profile_display_mmio_contains(const agx_hw_profile_t *profile,
+                                          uint64_t phys_addr, uint64_t size);
+const agx_dcp_pipe_hw_t *agx_hw_profile_get_dcp_pipe(
+    const agx_hw_profile_t *profile, uint32_t target_id);
 bool agx_hw_profile_irq_in_range(const agx_hw_profile_t *profile, uint32_t irq);
+
+/* CTA-861 DCP Audio InfoFrame builder/validator & DP link bandwidth helper (pure integer) */
+bool agx_dcp_audio_build_infoframe(uint32_t sample_rate_hz,
+                                   uint8_t channels,
+                                   uint8_t bits_per_sample,
+                                   uint8_t channel_alloc,
+                                   agx_dcp_audio_infoframe_t *out_frame);
+bool agx_dcp_audio_validate_infoframe(const agx_dcp_audio_infoframe_t *frame);
+uint32_t agx_ext_dp_calc_max_pixel_clock_khz(uint8_t lane_count,
+                                             uint32_t link_rate_mbps,
+                                             uint8_t bpc);
 
 #ifdef __cplusplus
 }

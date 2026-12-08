@@ -24,6 +24,22 @@
 #include "../render3d/agx_fw_queue.h"
 #include "../render3d/agx_wddm_sched.h"
 
+/*
+ * Multi-Display VidPn Topology Constants (available to both kernel and host tests):
+ *  - Child 0 (disp0/dcp):   Built-in Apple Retina / ProMotion eDP panel (always connected)
+ *  - Child 1 (dcpext0):     External USB-C DisplayPort Alt-Mode / HDMI output #0
+ *  - Child 2 (dcpext1):     External USB-C DisplayPort Alt-Mode / HDMI output #1
+ *  - Child 3 (dcpext2):     External USB-C DisplayPort Alt-Mode / HDMI output #2
+ * When only Child 0 is connected, VidPn stays strictly on the clean 0 -> 0 single-panel default.
+ */
+#define AGX_KMDOD_MAX_VIEWS         4u
+#define AGX_KMDOD_MAX_CHILDREN      4u
+#define AGX_KMDOD_PANEL_CHILD_UID   0u
+#define AGX_KMDOD_EXTDP0_CHILD_UID  1u
+#define AGX_KMDOD_EXTDP1_CHILD_UID  2u
+#define AGX_KMDOD_EXTDP2_CHILD_UID  3u
+#define AGX_KMDOD_EXTDP_CHILD_UID   AGX_KMDOD_EXTDP0_CHILD_UID
+
 #ifdef _KERNEL_MODE
 
 /* Exact WDK header order required for clean /W4 /WX ARM64 compilation */
@@ -39,11 +55,11 @@
 #include <d3dkmthk.h>
 #include <dispmprt.h>
 
+C_ASSERT(AGX_KMDOD_MAX_CHILDREN >= 4u);
+C_ASSERT(AGX_KMDOD_MAX_CHILDREN == AGX_MAX_TARGETS);
+C_ASSERT(AGX_KMDOD_MAX_VIEWS == AGX_MAX_TARGETS);
+
 #define AGX_KMDOD_POOL_TAG          'xgaA'
-#define AGX_KMDOD_MAX_VIEWS         1u              /* Single-source KMDOD: Target 0 internal eDP/DCP */
-#define AGX_KMDOD_MAX_CHILDREN      1u              /* Single-target until External DP has surface & EDID */
-#define AGX_KMDOD_PANEL_CHILD_UID   0u              /* Target 0: Internal eDP/DCP (matches 0 -> 0 topology) */
-#define AGX_KMDOD_EXTDP_CHILD_UID   1u              /* Reserved Target 1: USB-C DP Alt-Mode */
 
 /* EL2 Virtual Backlight / Shadow FB Capabilities MMIO page @ 0xF4008000 */
 #define AGX_EL2_BL_MMIO_PA          0xF4008000ULL
@@ -97,6 +113,34 @@
 #define AGX_START_FLAG_SOC_T8112        (1u << 7)
 #define AGX_START_FLAG_SHADOW_BGRX8     (1u << 8)
 #define AGX_START_FLAG_POST_CALL_OK     (1u << 9)
+#define AGX_START_FLAG_SOC_T8132        (1u << 10)
+#define AGX_START_FLAG_MULTI_CHILD      (1u << 11)
+
+typedef struct _AGX_KMDOD_CHILD_STATE {
+    ULONG                               ChildUid;
+    D3DKMDT_VIDEO_OUTPUT_TECHNOLOGY     InterfaceTech;
+    DXGK_CHILD_DEVICE_HPD_AWARENESS     HpdAwareness;
+    PHYSICAL_ADDRESS                    FbPhysBase;
+    SIZE_T                              FbMappedBytes;
+    PVOID                               FbVirtBase;
+    dcp_surface_desc_t                  Surface;
+    UCHAR                               Edid[AGX_EDID_BLOCK_SIZE];
+    BOOLEAN                             EdidValid;
+    BOOLEAN                             Connected;
+    BOOLEAN                             Visible;
+    BOOLEAN                             VidPnActive;
+    BOOLEAN                             VrrSupported;
+    BOOLEAN                             HdrSupported;
+    BOOLEAN                             HdrActive;
+    UINT                                NativeWidth;
+    UINT                                NativeHeight;
+    UINT                                NativeRefreshHz;
+    UINT                                ActiveSrcWidth;
+    UINT                                ActiveSrcHeight;
+    D3DKMDT_VIDPN_PRESENT_PATH_SCALING  ActiveScaling;
+    D3DKMDT_VIDPN_PRESENT_PATH_ROTATION ActiveRotation;
+    D3DDDI_VIDEO_PRESENT_SOURCE_ID      BoundSourceId;
+} AGX_KMDOD_CHILD_STATE, *PAGX_KMDOD_CHILD_STATE;
 
 typedef struct _AGX_KMDOD_ADAPTER {
     PDEVICE_OBJECT             PhysicalDeviceObject;
@@ -123,12 +167,15 @@ typedef struct _AGX_KMDOD_ADAPTER {
     dcp_surface_desc_t         PanelSurface;
     dcp_pixel_format_t         PanelFormat;
 
-    /* Target 1: External USB-C DisplayPort Alt-Mode surface (DCPext / ATC-PHY) */
+    /* Target 1..3: External USB-C DisplayPort Alt-Mode / HDMI outputs (DCPext0..2) */
     PHYSICAL_ADDRESS           ExtDisplayPhysBase;
     SIZE_T                     ExtDisplayMappedBytes;
     PVOID                      ExtDisplayVirtBase;
     dcp_surface_desc_t         ExtDisplaySurface;
     BOOLEAN                    TargetVisible[AGX_MAX_TARGETS];
+    AGX_KMDOD_CHILD_STATE      Children[AGX_KMDOD_MAX_CHILDREN];
+    D3DDDI_VIDEO_PRESENT_TARGET_ID SourceToTarget[AGX_KMDOD_MAX_VIEWS];
+    ULONG                      ConnectedChildCount;
 
     /* Registry-configurable performance options */
     ULONG                      TargetRefreshHz;
@@ -260,6 +307,17 @@ NTSTATUS APIENTRY AgxKmdodSetPointerShape(
 NTSTATUS APIENTRY AgxKmdodEscape(
     _In_ CONST HANDLE          hAdapter,
     _In_ CONST DXGKARG_ESCAPE *pEscape);
+
+NTSTATUS APIENTRY AgxKmdodNotifyTargetHotplug(
+    _In_ PVOID                           MiniportDeviceContext,
+    _In_ ULONG                           ChildUid,
+    _In_ BOOLEAN                         Connected,
+    _In_ D3DKMDT_VIDEO_OUTPUT_TECHNOLOGY InterfaceTech,
+    _In_ ULONG                           Width,
+    _In_ ULONG                           Height,
+    _In_ ULONG                           RefreshHz,
+    _In_ BOOLEAN                         VrrSupported,
+    _In_ BOOLEAN                         HdrSupported);
 
 NTSTATUS APIENTRY AgxKmdodNotifyExternalDisplayHotplug(
     _In_ PVOID   MiniportDeviceContext,

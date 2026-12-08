@@ -215,6 +215,13 @@ class TestWinInspectDynamicFbAndCrashTriage:
         base, w, h, stride = insp.resolve_fb_geometry(ba=fake_ba)
         assert (base, w, h, stride) == (0xBE2000000, 2880, 1864, 11520)
 
+        # Profile fallbacks for Mac16,13 (T8132 15" 2880x1864), T6040, and Mac16,5 (T6041 16" 3456x2234)
+        assert insp.resolve_fb_geometry(profile="Mac16,13") == (0x103FE000000, 2880, 1864, 11520)
+        assert insp.resolve_fb_geometry(profile="t8132") == (0x103FE000000, 2880, 1864, 11520)
+        assert insp.resolve_fb_geometry(profile="t6041") == (0x10BD1474000, 3456, 2234, 13824)
+        with pytest.raises(ValueError, match="Unknown display profile"):
+            insp.resolve_fb_geometry(profile="nonexistent_mac")
+
     def test_dump_fb_custom_dimensions_writes_valid_png(self, tmp_path: Path) -> None:
         w, h, stride = 16, 8, 64
         buf = bytearray(stride * h)
