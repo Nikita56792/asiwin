@@ -497,6 +497,7 @@ def compute_dynamic_ram_layout(
     direct_fb: bool = False,
     winram_size: int | None = None,
     mtp_fw_size: int = 0,
+    top_of_kernel_data: int = 0,
 ) -> dict[str, Any]:
     """Compute dynamic 42-bit M4 guest RAM, shadow FB, RAM-disk, and MTP firmware layout."""
     ram_end = int(phys_base) + int(mem_size)
@@ -515,8 +516,10 @@ def compute_dynamic_ram_layout(
     ceiling_pa = shadow_fb_base
 
     default_guest_base = int(phys_base) + 0x10000000  # +256 MiB above DRAM start (0x10010000000)
-    min_guest_ram_base = align_up(int(heap_top) + 32 * MIB, GUEST_RAM_ALIGN)
-    guest_ram_base = max(default_guest_base, min_guest_ram_base)
+    el2_ceiling = max(int(heap_top), int(top_of_kernel_data))
+    min_guest_ram_base = align_up(el2_ceiling + 32 * MIB, GUEST_RAM_ALIGN)
+    ctxr_floor = align_up(int(top_of_kernel_data), 16 * MIB) if top_of_kernel_data else 0
+    guest_ram_base = max(default_guest_base, min_guest_ram_base, ctxr_floor)
     if guest_ram_base >= ceiling_pa:
         raise ValueError(
             f"guest_ram_base 0x{guest_ram_base:x} exceeds dynamic DRAM ceiling 0x{ceiling_pa:x}"
@@ -846,7 +849,7 @@ def cmd_chainload(args: argparse.Namespace) -> int:
     p.dc_cvau(adt_phys, len(new_adt))
 
     tba = ba.copy()
-    tba.top_of_kernel_data = new_base + image_size
+    tba.top_of_kernel_data = max(int(ba.top_of_kernel_data), new_base + image_size)
     if tba.revision <= 1:
         ba_bytes = m["BootArgs_r1"].build(tba)
     elif tba.revision == 2:
@@ -1066,6 +1069,7 @@ def cmd_boot_uefi(args: argparse.Namespace) -> int:
         direct_fb=args.direct_fb,
         winram_size=wr_size,
         mtp_fw_size=mtp_fw_size,
+        top_of_kernel_data=int(getattr(ba, "top_of_kernel_data", 0)),
     )
 
     guest_ram_base = layout["guest_ram_base"]

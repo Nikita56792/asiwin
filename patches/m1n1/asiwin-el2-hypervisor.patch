@@ -149,6 +149,223 @@ index 0a6d02e..333580b 100644
 +#define SYS_ICC_IGRPEN0_EL1 sys_reg(3, 0, 12, 12, 6)
 +#define SYS_ICC_IGRPEN1_EL1 sys_reg(3, 0, 12, 12, 7)
 +#define SYS_ICC_BPR0_EL1    sys_reg(3, 0, 12, 8, 3)
+diff --git a/src/chainload.c b/src/chainload.c
+index eeb8f3e..030a2d5 100644
+--- a/src/chainload.c
++++ b/src/chainload.c
+@@ -4,6 +4,7 @@
+ 
+ #include "chainload.h"
+ #include "adt.h"
++#include "hv_win.h"
+ #include "malloc.h"
+ #include "memory.h"
+ #include "nvme.h"
+@@ -19,8 +20,27 @@ int rust_load_image(const char *spec, void **image, size_t *size);
+ extern u8 _chainload_stub_start[];
+ extern u8 _chainload_stub_end[];
+ 
++static void chainload_add_protected_span(struct hv_win_addr_span *spans, size_t *count, size_t cap,
++                                         bool *truncated, u64 base, u64 size)
++{
++    if (!base || !size || base == ~0ULL || size == ~0ULL || base + size < base)
++        return;
++    if (*count >= cap) {
++        *truncated = true;
++        return;
++    }
++    spans[*count].base = base;
++    spans[*count].size = size;
++    (*count)++;
++}
++
+ int chainload_image(void *image, size_t size, char **vars, size_t var_cnt)
+ {
++    if (!image || size == 0) {
++        printf("chainload: Invalid empty image\n");
++        return -1;
++    }
++
+     u64 new_base = (u64)_base;
+     size_t image_size = size;
+ 
+@@ -34,33 +54,46 @@ int chainload_image(void *image, size_t size, char **vars, size_t var_cnt)
+     image_size += 4;
+     image_size = ALIGN_UP(image_size, SZ_16K);
+ 
+-    // SEPFW
++    // SEPFW (optional on M4+ where iBoot loads/boots SEP early via sepfw-load-at-boot)
+     size_t sepfw_off = image_size;
++    bool has_sepfw = false;
++    u64 orig_sepfw[2] = {0, 0};
+ 
+     int anode = adt_path_offset(adt, "/chosen/memory-map");
+-    if (anode < 0) {
+-        printf("chainload: /chosen/memory-map not found\n");
+-        return -1;
+-    }
+-    u64 sepfw[2];
+-    if (ADT_GETPROP_ARRAY(adt, anode, "SEPFW", sepfw) < 0) {
+-        printf("chainload: Failed to find SEPFW\n");
+-        return -1;
++    if (anode >= 0 && ADT_GETPROP_ARRAY(adt, anode, "SEPFW", orig_sepfw) == sizeof(orig_sepfw) &&
++        orig_sepfw[0] != 0 && orig_sepfw[0] != ~0ULL && orig_sepfw[1] != 0 &&
++        orig_sepfw[1] != ~0ULL && orig_sepfw[0] + orig_sepfw[1] > orig_sepfw[0]) {
++        has_sepfw = true;
++        image_size += orig_sepfw[1];
++        image_size = ALIGN_UP(image_size, SZ_16K);
++    } else {
++        printf("chainload: No active SEPFW in /chosen/memory-map (skipping SEPFW copy)\n");
+     }
+ 
+-    image_size += sepfw[1];
+-    image_size = ALIGN_UP(image_size, SZ_16K);
+-
+     // Bootargs
+     size_t bootargs_off = image_size;
+     const size_t bootargs_size = SZ_16K;
+     image_size += bootargs_size;
+ 
++    // Refuse overwriting live ADT when relocating Stage 2 to new_base
++    u64 adt_base = (u64)adt;
++    u64 adt_len = max((u64)cur_boot_args.devtree_size, (u64)adt_get_size());
++    if (adt_base >= new_base && new_base + (u64)image_size > adt_base) {
++        printf("chainload: Stage 2 (0x%lx+0x%lx) would overlap live ADT @ 0x%lx\n", new_base,
++               image_size, adt_base);
++        return -1;
++    }
++
+     printf("chainload: Total image size: 0x%lx\n", image_size);
+ 
+     size_t stub_size = _chainload_stub_end - _chainload_stub_start;
+ 
+     void *new_image = malloc(image_size + stub_size);
++    if (!new_image) {
++        printf("chainload: Failed to allocate staging buffer (0x%lx bytes)\n",
++               image_size + stub_size);
++        return -1;
++    }
+ 
+     // Copy m1n1
+     memcpy(new_image, image, size);
+@@ -75,30 +108,90 @@ int chainload_image(void *image, size_t size, char **vars, size_t var_cnt)
+         p += len + 1;
+     }
+ 
+-    // Add end padding
+-    memset(p, 0, 4);
+-
+-    // Copy SEPFW
+-    memcpy(new_image + sepfw_off, (void *)sepfw[0], sepfw[1]);
+-
+-    // Adjust ADT SEPFW address
+-    sepfw[0] = new_base + sepfw_off;
+-    if (adt_setprop(adt, anode, "SEPFW", &sepfw, sizeof(sepfw)) < 0) {
+-        printf("chainload: Failed to set SEPFW prop\n");
+-        free(new_image);
+-        return -1;
++    // Zero all trailing payload padding up to sepfw_off / bootargs_off
++    memset(p, 0, sepfw_off - (size_t)(p - (u8 *)new_image));
++
++    if (has_sepfw) {
++        // Copy SEPFW
++        memcpy(new_image + sepfw_off, (void *)orig_sepfw[0], orig_sepfw[1]);
++        size_t sepfw_end = sepfw_off + (size_t)orig_sepfw[1];
++        if (bootargs_off > sepfw_end)
++            memset(new_image + sepfw_end, 0, bootargs_off - sepfw_end);
++
++        // Adjust ADT SEPFW address
++        u64 new_sepfw[2] = {new_base + sepfw_off, orig_sepfw[1]};
++        if (adt_setprop(adt, anode, "SEPFW", &new_sepfw, sizeof(new_sepfw)) < 0) {
++            printf("chainload: Failed to set SEPFW prop\n");
++            free(new_image);
++            return -1;
++        }
+     }
+ 
+-    // Copy bootargs
++    // Copy bootargs — preserve top_of_kernel_data so M4+ CTXR_D execute window
++    // (padded __TEXT_EXEC) and live ADT are never exposed to Stage 2 heap / EL1 guest RAM.
+     struct boot_args *new_boot_args = new_image + bootargs_off;
++    memset(new_boot_args, 0, bootargs_size);
+     *new_boot_args = cur_boot_args;
+-    new_boot_args->top_of_kernel_data = new_base + image_size;
++    u64 new_top = hv_win_chainload_top_of_kdata(cur_boot_args.top_of_kernel_data, new_base,
++                                                (u64)image_size);
++    new_boot_args->top_of_kernel_data = new_top;
++    printf("chainload: base=0x%lx image_size=0x%lx top_of_kdata=0x%lx (prev=0x%lx)\n", new_base,
++           image_size, new_top, cur_boot_args.top_of_kernel_data);
++
++    // Prefer placing the relocator stub in a verified-safe 16 KiB slot inside
++    // [max(new_base + image_size, _end), cur_boot_args.top_of_kernel_data) (inside
++    // __TEXT_EXEC / CTXR_D) so EL2 execution stays inside CTXR_D even on CPU 0.
++    // Fall back to new_image + image_size if no verified-safe in-window slot exists.
++    struct hv_win_addr_span protected_spans[64];
++    size_t protected_cnt = 0;
++    bool spans_truncated = false;
++    chainload_add_protected_span(protected_spans, &protected_cnt, ARRAY_SIZE(protected_spans),
++                                 &spans_truncated, adt_base, adt_len);
++    chainload_add_protected_span(protected_spans, &protected_cnt, ARRAY_SIZE(protected_spans),
++                                 &spans_truncated, boot_args_addr, sizeof(cur_boot_args));
++    chainload_add_protected_span(protected_spans, &protected_cnt, ARRAY_SIZE(protected_spans),
++                                 &spans_truncated, (u64)new_image, (u64)(image_size + stub_size));
++    if (has_sepfw) {
++        chainload_add_protected_span(protected_spans, &protected_cnt, ARRAY_SIZE(protected_spans),
++                                     &spans_truncated, orig_sepfw[0], orig_sepfw[1]);
++    }
++    if (cur_boot_args.video.base && cur_boot_args.video.stride && cur_boot_args.video.height) {
++        u64 fb_sz = cur_boot_args.video.stride * cur_boot_args.video.height;
++        chainload_add_protected_span(protected_spans, &protected_cnt, ARRAY_SIZE(protected_spans),
++                                     &spans_truncated, cur_boot_args.video.base, fb_sz);
++    }
++    if (anode >= 0) {
++        ADT_FOREACH_PROPERTY(adt, anode, prop)
++        {
++            if (prop->size != 2 * sizeof(u64))
++                continue;
++            u64 entry[2];
++            memcpy(entry, prop->value, sizeof(entry));
++            /* Protect every boot blob starting strictly above new_base (e.g. __DATA,
++             * __LINKEDIT, DeviceTree, TrustCache, BootArgs, SEPFW) while allowing the
++             * zero-padded __TEXT_EXEC region anchored at <= new_base. */
++            if (entry[0] > new_base) {
++                chainload_add_protected_span(protected_spans, &protected_cnt,
++                                             ARRAY_SIZE(protected_spans), &spans_truncated,
++                                             entry[0], entry[1]);
++            }
++        }
++    }
++
++    u64 fallback_stub = (u64)new_image + image_size;
++    u64 stub_addr = hv_win_chainload_select_stub_addr(
++        new_base, (u64)image_size, (u64)_end, cur_boot_args.top_of_kernel_data, fallback_stub,
++        stub_size, protected_spans, protected_cnt, spans_truncated);
++    void *stub = (void *)(uintptr_t)stub_addr;
++    printf("chainload: relocator stub @ 0x%lx (%s)\n", stub_addr,
++           (stub_addr != fallback_stub) ? "in-window CTXR_D" : "heap fallback");
+ 
+     // Copy chainload stub
+-    void *stub = new_image + image_size;
+     memcpy(stub, _chainload_stub_start, stub_size);
+     dc_cvau_range(stub, stub_size);
+     ic_ivau_range(stub, stub_size);
++    sysop("dsb ish");
++    sysop("isb");
+ 
+     // Set up next stage
+     next_stage.entry = stub;
+diff --git a/src/chainload_asm.S b/src/chainload_asm.S
+index 0ff6f60..90d7872 100644
+--- a/src/chainload_asm.S
++++ b/src/chainload_asm.S
+@@ -16,5 +16,7 @@ _chainload_stub_start:
+     sub x3, x3, #16
+     cbnz x3, 1b
+ 
++    dsb ish
++    isb
+     br x4
+ _chainload_stub_end:
 diff --git a/src/cpufreq.c b/src/cpufreq.c
 index 6e094a4..ae09c54 100644
 --- a/src/cpufreq.c
@@ -355,6 +572,27 @@ index 71fee7b..4ba67f1 100644
  void display_shutdown(dcp_shutdown_mode mode);
  const display_config_t *display_get_config(void);
  
+diff --git a/src/heapblock.c b/src/heapblock.c
+index 9a575e9..37e9b7d 100644
+--- a/src/heapblock.c
++++ b/src/heapblock.c
+@@ -20,12 +20,13 @@ static void *heap_limit;
+ 
+ void heapblock_init(void)
+ {
+-    void *top_of_kernel_data = (void *)cur_boot_args.top_of_kernel_data;
++    u64 base_addr = max(cur_boot_args.top_of_kernel_data, (u64)_end);
+ 
+-    heap_base = top_of_kernel_data;
++    heap_base = (void *)base_addr;
+     heapblock_alloc(0); // align base
+ 
+-    printf("Heap base: %p\n", heap_base);
++    printf("Heap base: %p (top_of_kdata=0x%lx, _end=%p)\n", heap_base,
++           cur_boot_args.top_of_kernel_data, _end);
+ }
+ 
+ void heapblock_set_limit(void *limit)
 diff --git a/src/hv/hv.c b/src/hv/hv.c
 index 62724b8..b9bc27f 100644
 --- a/src/hv/hv.c
@@ -2796,10 +3034,10 @@ index b7fa15e..2b641e8 100644
  bool hv_switch_cpu(int cpu);
  void hv_pin_cpu(int cpu);
 diff --git a/src/hv/hv_exc.c b/src/hv/hv_exc.c
-index 581a9bc..539f58d 100644
+index 581a9bc..06209d9 100644
 --- a/src/hv/hv_exc.c
 +++ b/src/hv/hv_exc.c
-@@ -6,6 +6,18 @@
+@@ -6,11 +6,24 @@
  #include "exception.h"
  #include "gxf.h"
  #include "hv_sprr.h"
@@ -2818,7 +3056,13 @@ index 581a9bc..539f58d 100644
  #include "iodev.h"
  #include "smp.h"
  #include "string.h"
-@@ -36,11 +48,111 @@ static u64 stolen_time = 0;
+ #include "uart.h"
+ #include "uartproxy.h"
++#include "xnuboot.h"
+ 
+ #define TIME_ACCOUNTING
+ 
+@@ -36,11 +49,111 @@ static u64 stolen_time = 0;
  static u64 exc_entry_time;
  
  extern u64 hv_cpus_in_guest;
@@ -2930,7 +3174,7 @@ index 581a9bc..539f58d 100644
  static void _hv_exc_proxy(struct exc_info *ctx, uartproxy_boot_reason_t reason, u32 type,
                            void *extra)
  {
-@@ -48,11 +160,14 @@ static void _hv_exc_proxy(struct exc_info *ctx, uartproxy_boot_reason_t reason,
+@@ -48,11 +161,14 @@ static void _hv_exc_proxy(struct exc_info *ctx, uartproxy_boot_reason_t reason,
  
      hv_wdt_breadcrumb('P');
  
@@ -2948,7 +3192,7 @@ index 581a9bc..539f58d 100644
          hv_rendezvous();
  
      u64 entry_time = mrs(CNTPCT_EL0);
-@@ -70,10 +185,13 @@ static void _hv_exc_proxy(struct exc_info *ctx, uartproxy_boot_reason_t reason,
+@@ -70,10 +186,13 @@ static void _hv_exc_proxy(struct exc_info *ctx, uartproxy_boot_reason_t reason,
  
      hv_wdt_suspend();
      int ret = uartproxy_run(&start);
@@ -2963,7 +3207,7 @@ index 581a9bc..539f58d 100644
              hv_wdt_breadcrumb('p');
              if (time_stealing) {
                  u64 lost = mrs(CNTPCT_EL0) - entry_time;
-@@ -81,10 +199,14 @@ static void _hv_exc_proxy(struct exc_info *ctx, uartproxy_boot_reason_t reason,
+@@ -81,10 +200,14 @@ static void _hv_exc_proxy(struct exc_info *ctx, uartproxy_boot_reason_t reason,
              }
              break;
          case EXC_EXIT_GUEST:
@@ -2981,7 +3225,7 @@ index 581a9bc..539f58d 100644
              printf("Guest exception not handled, rebooting.\n");
              print_regs(ctx->regs, 0);
              flush_and_reboot(); // does not return
-@@ -101,9 +223,13 @@ static void hv_maybe_switch_cpu(struct exc_info *ctx, uartproxy_boot_reason_t re
+@@ -101,9 +224,13 @@ static void hv_maybe_switch_cpu(struct exc_info *ctx, uartproxy_boot_reason_t re
          } else {
              // Unlock the HV so the target CPU can get into the proxy
              spin_unlock(&bhl);
@@ -2996,7 +3240,7 @@ index 581a9bc..539f58d 100644
          }
      }
  }
-@@ -122,9 +248,14 @@ void hv_exc_proxy(struct exc_info *ctx, uartproxy_boot_reason_t reason, u32 type
+@@ -122,9 +249,14 @@ void hv_exc_proxy(struct exc_info *ctx, uartproxy_boot_reason_t reason, u32 type
          } else {
              // Unlock the HV so the target CPU can get into the proxy
              spin_unlock(&bhl);
@@ -3012,7 +3256,7 @@ index 581a9bc..539f58d 100644
          }
      }
  
-@@ -138,6 +269,11 @@ void hv_exc_proxy(struct exc_info *ctx, uartproxy_boot_reason_t reason, u32 type
+@@ -138,6 +270,11 @@ void hv_exc_proxy(struct exc_info *ctx, uartproxy_boot_reason_t reason, u32 type
      hv_maybe_switch_cpu(ctx, reason, type, extra);
  }
  
@@ -3024,7 +3268,7 @@ index 581a9bc..539f58d 100644
  void hv_set_time_stealing(bool enabled, bool reset)
  {
      time_stealing = enabled;
-@@ -152,6 +288,11 @@ void hv_add_time(s64 time)
+@@ -152,6 +289,11 @@ void hv_add_time(s64 time)
  
  void hv_update_fiq(void)
  {
@@ -3036,7 +3280,7 @@ index 581a9bc..539f58d 100644
      u64 hcr = mrs(HCR_EL2);
      bool fiq_pending = false;
  
-@@ -210,7 +351,7 @@ void hv_pmcr0_write(u64 val)
+@@ -210,7 +352,7 @@ void hv_pmcr0_write(u64 val)
              _msr(sr_tkn(sr), regs[rt]);                                                            \
          return true;
  
@@ -3045,7 +3289,7 @@ index 581a9bc..539f58d 100644
  {
      u64 reg = iss & (ESR_ISS_MSR_OP0 | ESR_ISS_MSR_OP2 | ESR_ISS_MSR_OP1 | ESR_ISS_MSR_CRn |
                       ESR_ISS_MSR_CRm);
-@@ -221,6 +362,14 @@ static bool hv_handle_msr_unlocked(struct exc_info *ctx, u64 iss)
+@@ -221,6 +363,14 @@ static bool hv_handle_msr_unlocked(struct exc_info *ctx, u64 iss)
  
      regs[31] = 0;
  
@@ -3060,7 +3304,7 @@ index 581a9bc..539f58d 100644
      /* Don't handle any TLB maintenance here if we're running in emulated SPRR mode */
      u64 crn = FIELD_GET(ESR_ISS_MSR_CRn, reg);
      if (!is_read && FIELD_GET(ESR_ISS_MSR_OP0, reg) == 1 &&
-@@ -481,14 +630,21 @@ static void hv_exc_entry(void)
+@@ -481,14 +631,21 @@ static void hv_exc_entry(void)
      if (!(mrs(ISR_EL1) & 0x100))
          sysop("msr daifclr, 4");
  
@@ -3087,7 +3331,7 @@ index 581a9bc..539f58d 100644
  }
  
  static void hv_exc_exit(struct exc_info *ctx)
-@@ -497,11 +653,15 @@ static void hv_exc_exit(struct exc_info *ctx)
+@@ -497,11 +654,15 @@ static void hv_exc_exit(struct exc_info *ctx)
      hv_update_fiq();
      hv_sprr_timer_arm();
      /* reenable PMU counters */
@@ -3106,7 +3350,7 @@ index 581a9bc..539f58d 100644
  
      hv_set_spsr(ctx->spsr);
      hv_set_elr(ctx->elr);
-@@ -509,6 +669,26 @@ static void hv_exc_exit(struct exc_info *ctx)
+@@ -509,6 +670,26 @@ static void hv_exc_exit(struct exc_info *ctx)
      msr(SP_EL1, ctx->sp[1]);
  }
  
@@ -3133,7 +3377,7 @@ index 581a9bc..539f58d 100644
  static void hv_dump_serror(struct exc_info *ctx)
  {
      /*
-@@ -546,31 +726,152 @@ static void hv_dump_serror(struct exc_info *ctx)
+@@ -546,31 +727,152 @@ static void hv_dump_serror(struct exc_info *ctx)
  
  bool hv_exc_sync(struct exc_info *ctx)
  {
@@ -3288,7 +3532,7 @@ index 581a9bc..539f58d 100644
              if (hv_hvc_dispatch_unlocked(ctx, FIELD_GET(ESR_ISS, ctx->esr))) {
                  hv_wdt_breadcrumb('s');
                  return do_gexit;
-@@ -587,7 +888,8 @@ bool hv_exc_sync(struct exc_info *ctx)
+@@ -587,7 +889,8 @@ bool hv_exc_sync(struct exc_info *ctx)
              hv_set_elr(ctx->elr);
          }
  
@@ -3298,7 +3542,7 @@ index 581a9bc..539f58d 100644
          hv_wdt_breadcrumb('s');
          return do_gexit;
      }
-@@ -643,9 +945,15 @@ bool hv_exc_sync(struct exc_info *ctx)
+@@ -643,9 +946,21 @@ bool hv_exc_sync(struct exc_info *ctx)
          // VM code can forward a nested SError exception here
          if (FIELD_GET(ESR_EC, ctx->esr) == ESR_EC_SERROR) {
              hv_dump_serror(ctx);
@@ -3309,13 +3553,19 @@ index 581a9bc..539f58d 100644
 +            if (hv_win_enabled) {
 +                printf("HV WIN UNHANDLED SYNC: ec=0x%lx esr=0x%lx elr=0x%lx far=0x%lx x0=0x%lx\n",
 +                       FIELD_GET(ESR_EC, ctx->esr), ctx->esr, ctx->elr, ctx->far, ctx->regs[0]);
++                if (FIELD_GET(ESR_EC, ctx->esr) == 0x20u && (ctx->esr & 0x3fu) == 0x0cu) {
++                    u64 elr_pa = hv_translate(ctx->elr, false, false, NULL);
++                    printf("HV WIN CTXR_D HINT: EL1 IABORT IFSC=0x0c on CPU %d "
++                           "(elr_pa=0x%lx, _base=%p, top_of_kdata=0x%lx)\n",
++                           smp_id(), elr_pa, _base, cur_boot_args.top_of_kernel_data);
++                }
 +            }
              hv_exc_proxy(ctx, START_EXCEPTION_LOWER, EXC_SYNC, NULL);
 +        }
      }
  
      // We handle trapped GENTER instructions by just disabling the trap and executing the
-@@ -663,6 +971,11 @@ bool hv_exc_sync(struct exc_info *ctx)
+@@ -663,6 +978,11 @@ bool hv_exc_sync(struct exc_info *ctx)
  
  void hv_exc_irq(struct exc_info *ctx)
  {
@@ -3327,7 +3577,7 @@ index 581a9bc..539f58d 100644
      hv_wdt_breadcrumb('I');
      hv_get_context(ctx);
      hv_exc_entry();
-@@ -686,7 +999,49 @@ void hv_exc_fiq(struct exc_info *ctx)
+@@ -686,7 +1006,49 @@ void hv_exc_fiq(struct exc_info *ctx)
      if (interruptible_cpu == -1)
          interruptible_cpu = boot_cpu_idx;
  
@@ -3378,7 +3628,7 @@ index 581a9bc..539f58d 100644
          // Non-interruptible CPU and it was just a timer tick (or spurious), so just update FIQs
          hv_update_fiq();
          hv_arm_tick(true);
-@@ -713,30 +1068,38 @@ void hv_exc_fiq(struct exc_info *ctx)
+@@ -713,30 +1075,38 @@ void hv_exc_fiq(struct exc_info *ctx)
          hv_exc_proxy(ctx, START_HV, HV_VTIMER, NULL);
      }
  
@@ -3430,7 +3680,7 @@ index 581a9bc..539f58d 100644
      }
  
      hv_maybe_switch_cpu(ctx, START_HV, HV_CPU_SWITCH, NULL);
-@@ -752,6 +1115,7 @@ void hv_exc_serr(struct exc_info *ctx)
+@@ -752,6 +1122,7 @@ void hv_exc_serr(struct exc_info *ctx)
      hv_get_context(ctx);
      hv_exc_entry();
      hv_dump_serror(ctx);
@@ -3537,10 +3787,10 @@ index 870f63b..d433546 100644
  
 diff --git a/src/hv/hv_win.h b/src/hv/hv_win.h
 new file mode 100644
-index 0000000..419a3dd
+index 0000000..75eeb6c
 --- /dev/null
 +++ b/src/hv/hv_win.h
-@@ -0,0 +1,1426 @@
+@@ -0,0 +1,1598 @@
 +/* SPDX-License-Identifier: GPL-2.0-or-later OR MIT */
 +
 +#ifndef HV_WIN_H
@@ -4964,6 +5214,178 @@ index 0000000..419a3dd
 +            wf |= HV_WIN_FLAG_TSO;
 +    }
 +    return wf;
++}
++
++/*
++ * Apple M4/M5/M6 CTXR_D execute-window & SMP bring-up invariants:
++ *   - Under macOS 26+/27+ iBoot with custom Mach-O boot objects (kcbz == 0,
++ *     bputil -nc), iBoot arms hardware CTXR_D covering __TEXT_EXEC (e.g. 144 MiB)
++ *     on secondary CPUs:
++ *       * EL2 (m1n1-m4) executes ONLY INSIDE CTXR_D.
++ *       * EL1 (UEFI + Windows 11) executes ONLY OUTSIDE CTXR_D (fetching EL1
++ *         instructions inside CTXR_D traps to EL2 with ESR 0x8200000c).
++ *   - Chainloading MUST preserve top_of_kernel_data >= original iBoot
++ *     top_of_kernel_data (never shrinking back into CTXR_D) and keep the
++ *     chainload stub inside __TEXT_EXEC whenever a verified-safe slot exists.
++ *   - EL1 guest RAM MUST start strictly >= ALIGN_UP(top_of_kernel_data, 16 MiB)
++ *     and >= ALIGN_UP(el2_top + 64 MiB, 32 MiB), with a >= 256 MiB floor above
++ *     phys_base on M4+ SoCs as defense-in-depth.
++ */
++struct hv_win_addr_span {
++    u64 base;
++    u64 size;
++};
++
++static inline bool hv_win_soc_has_ctxr_d(u32 chip_id)
++{
++    switch (chip_id) {
++        case 0x8132u: /* M4 (Donan) */
++        case 0x6040u: /* M4 Pro */
++        case 0x6041u: /* M4 Max */
++        case 0x8140u: /* A18 Pro */
++        case 0x8142u: /* M5 */
++        case 0x6050u: /* M5 Pro */
++        case 0x6051u: /* M5 Max */
++        case 0x8152u: /* M6 */
++            return true;
++        default:
++            return false;
++    }
++}
++
++static inline u64 hv_win_chainload_top_of_kdata(u64 prev_top, u64 new_base, u64 image_size)
++{
++    u64 stage2_end = (new_base + image_size >= new_base) ? (new_base + image_size) : ~0ULL;
++    return (prev_top > stage2_end) ? prev_top : stage2_end;
++}
++
++static inline bool hv_win_spans_overlap(u64 a_start, u64 a_size, u64 b_start, u64 b_size)
++{
++    if (!a_size || !b_size)
++        return false;
++    u64 a_end = (a_start + a_size >= a_start) ? (a_start + a_size) : ~0ULL;
++    u64 b_end = (b_start + b_size >= b_start) ? (b_start + b_size) : ~0ULL;
++    return a_start < b_end && a_end > b_start;
++}
++
++static inline u64 hv_win_chainload_select_stub_addr(u64 new_base, u64 image_size, u64 stage1_end,
++                                                    u64 prev_top_of_kdata, u64 fallback_stub_addr,
++                                                    size_t stub_size,
++                                                    const struct hv_win_addr_span *protected_spans,
++                                                    size_t protected_count, bool spans_truncated)
++{
++    const u64 slot_size = 0x4000ULL; /* 16 KiB aligned slot inside __TEXT_EXEC padding */
++
++    if (spans_truncated || stub_size == 0 || stub_size > slot_size)
++        return fallback_stub_addr;
++    if (new_base + image_size < new_base)
++        return fallback_stub_addr;
++
++    u64 cand_min = new_base + image_size;
++    if (stage1_end > cand_min)
++        cand_min = stage1_end;
++    if (cand_min > (~0ULL - (slot_size - 1ULL)))
++        return fallback_stub_addr;
++
++    u64 cand = (cand_min + (slot_size - 1ULL)) & ~(slot_size - 1ULL);
++    if (cand + slot_size < cand || cand + slot_size > prev_top_of_kdata)
++        return fallback_stub_addr;
++
++    for (size_t i = 0; i < protected_count; i++) {
++        if (hv_win_spans_overlap(cand, slot_size, protected_spans[i].base, protected_spans[i].size))
++            return fallback_stub_addr;
++    }
++
++    return cand;
++}
++
++static inline u64 hv_win_compute_guest_ram_base(u32 chip_id, u64 phys_base, u64 top_of_kernel_data,
++                                                u64 heap_now, u64 extra_el2_end)
++{
++    const u64 align_32m = 32ULL << 20;
++    const u64 align_16m = 16ULL << 20;
++    const u64 heap_headroom = 64ULL << 20;
++
++    u64 el2_top = top_of_kernel_data;
++    if (heap_now > el2_top)
++        el2_top = heap_now;
++    if (extra_el2_end > el2_top)
++        el2_top = extra_el2_end;
++
++    u64 min_kdata = (top_of_kernel_data + (align_16m - 1ULL)) & ~(align_16m - 1ULL);
++    u64 guest_base = (el2_top + heap_headroom + (align_32m - 1ULL)) & ~(align_32m - 1ULL);
++    if (guest_base < min_kdata)
++        guest_base = (min_kdata + (align_32m - 1ULL)) & ~(align_32m - 1ULL);
++
++    u64 min_floor_off = hv_win_soc_has_ctxr_d(chip_id) ? (256ULL << 20) : (64ULL << 20);
++    u64 min_floor = (phys_base + min_floor_off + (align_32m - 1ULL)) & ~(align_32m - 1ULL);
++    if (guest_base < min_floor)
++        guest_base = min_floor;
++
++    return guest_base;
++}
++
++static inline u64 hv_win_pa_bits_from_parange(u64 pa_range)
++{
++    static const u64 pa_bits_tbl[7] = {32ULL, 36ULL, 40ULL, 42ULL, 44ULL, 48ULL, 52ULL};
++    if (pa_range >= 7ULL)
++        return 36ULL;
++    u64 bits = pa_bits_tbl[pa_range];
++    return (bits > 44ULL) ? 44ULL : bits;
++}
++
++/*
++ * Guard 16 KiB aligned ASIBOOT0 lookahead after trailing zero padding in payload_run():
++ *   - Never look ahead once a chainload= variable has already been parsed (Stage 1).
++ *   - Never look ahead past cur_boot_args.top_of_kernel_data (prevents reading into
++ *     __PRELINK_INFO or unmapped memory on tight Mach-O images).
++ */
++static inline bool hv_win_payload_allow_aligned_asiboot0_peek(u64 cur_ptr, u64 payload_start,
++                                                              bool has_chainload_spec,
++                                                              u64 top_of_kernel_data,
++                                                              u64 *aligned_out)
++{
++    if (has_chainload_spec || cur_ptr <= payload_start)
++        return false;
++    if (cur_ptr > (~0ULL - (ASIBOOT0_ALIGNMENT - 1ULL)))
++        return false;
++
++    u64 aligned = (cur_ptr + (ASIBOOT0_ALIGNMENT - 1ULL)) & ~(ASIBOOT0_ALIGNMENT - 1ULL);
++    if (aligned == cur_ptr || aligned + 8ULL < aligned)
++        return false;
++    if (top_of_kernel_data > cur_ptr && aligned + 8ULL > top_of_kernel_data)
++        return false;
++
++    if (aligned_out)
++        *aligned_out = aligned;
++    return true;
++}
++
++/*
++ * PMGR CPU_START (+0x4 enable / +0x0 stop) bit index per CPU.
++ * On SoCs with >4 cores in any cluster — including M4 T8132 (6E+4P), M4 Pro/Max
++ * T6040/T6041 (4E+5P+5P / 4E+6P+6P), M3 Max/Ultra T6031/T6032/T6034, and M5/M6 —
++ * 4*cluster+core collides across clusters (e.g. T8132 P0=4*1+0=4 collides with E4=4
++ * and P2/P3 never enable bits 8/9). Use linear CPU index within die instead.
++ */
++static inline u32 hv_win_smp_pmgr_cpu_bit(u32 chip_id, int index, u8 cluster, u8 core)
++{
++    switch (chip_id) {
++        case 0x6031u: /* T6031 */
++        case 0x6032u: /* T6032 */
++        case 0x6034u: /* T6034 */
++        case 0x8132u: /* T8132 (M4 Donan, 6E+4P) */
++        case 0x6040u: /* T6040 (M4 Pro) */
++        case 0x6041u: /* T6041 (M4 Max) */
++        case 0x8140u: /* T8140 (A18 Pro) */
++        case 0x8142u: /* T8142 (M5) */
++        case 0x6050u: /* T6050 (M5 Pro) */
++        case 0x6051u: /* T6051 (M5 Max) */
++        case 0x8152u: /* T8152 (M6) */
++            return (u32)(index & 0x1F);
++        default:
++            return (u32)(4u * (u32)cluster + (u32)core);
++    }
 +}
 +
 +#endif /* HV_WIN_H */
@@ -15812,10 +16234,10 @@ index 0000000..3d56391
 +#endif /* HV_WIN_PCIE_H */
 diff --git a/src/hv/hv_win_psci.c b/src/hv/hv_win_psci.c
 new file mode 100644
-index 0000000..61c0b71
+index 0000000..620e6cd
 --- /dev/null
 +++ b/src/hv/hv_win_psci.c
-@@ -0,0 +1,1538 @@
+@@ -0,0 +1,1542 @@
 +/* SPDX-License-Identifier: GPL-2.0-or-later OR MIT */
 +
 +#include "hv_win_psci.h"
@@ -16098,6 +16520,10 @@ index 0000000..61c0b71
 +        if (addr < ram_start || addr >= ram_end)
 +            return false;
 +    }
++
++    /* Never allow EL1 secondary entry points inside the EL2/CTXR_D boot region. */
++    if (cur_boot_args.top_of_kernel_data && addr < cur_boot_args.top_of_kernel_data)
++        return false;
 +
 +    return hv_pt_is_ram(addr);
 +}
@@ -30404,7 +30830,7 @@ index ed87245..526c925 100644
      if (cpu_features->mmu_sprr)
          mmu_init_sprr();
 diff --git a/src/payload.c b/src/payload.c
-index 954be56..d32480b 100644
+index 954be56..28cc17b 100644
 --- a/src/payload.c
 +++ b/src/payload.c
 @@ -10,10 +10,20 @@
@@ -30455,13 +30881,19 @@ index 954be56..d32480b 100644
      } else if (!memcmp(p, custom_logo_magic, sizeof(custom_logo_magic))) {
          printf("Found a m1n1 custom logo payload at %p, skipping 0x%lx bytes\n", p,
                 sizeof(custom_logo_magic) + CUSTOM_LOGO_SIZE);
-@@ -254,6 +270,14 @@ static void *load_one_payload(void *start, size_t size)
+@@ -254,6 +270,20 @@ static void *load_one_payload(void *start, size_t size)
          return p;
      } else if (!memcmp(p, empty, sizeof empty) ||
                 !memcmp(p + 0x05, img4_magic, sizeof img4_magic)) { // SEPFW after m1n1
-+        if (p != (u8 *)_payload_start && !memcmp(p, empty, sizeof empty)) {
-+            u8 *aligned = (u8 *)(uintptr_t)ALIGN_UP((uintptr_t)p, ASIBOOT0_ALIGNMENT);
-+            if (aligned != p && !memcmp(aligned, asiboot0_magic, sizeof(asiboot0_magic))) {
++        u64 aligned_addr = 0;
++        if (!memcmp(p, empty, sizeof empty) &&
++            hv_win_payload_allow_aligned_asiboot0_peek((u64)(uintptr_t)p,
++                                                       (u64)(uintptr_t)_payload_start,
++                                                       chainload_spec != NULL,
++                                                       cur_boot_args.top_of_kernel_data,
++                                                       &aligned_addr)) {
++            u8 *aligned = (u8 *)(uintptr_t)aligned_addr;
++            if (!memcmp(aligned, asiboot0_magic, sizeof(asiboot0_magic))) {
 +                printf("Found an aligned ASIBOOT0 standalone Windows payload at %p\n", aligned);
 +                asiboot0_hdr = (const struct asiboot0_manifest *)aligned;
 +                return NULL;
@@ -30470,7 +30902,7 @@ index 954be56..d32480b 100644
          printf("No more payloads at %p\n", p);
          return NULL;
      } else {
-@@ -288,8 +312,695 @@ bool payload_logo(void **custom_128, void **custom_256)
+@@ -288,8 +318,709 @@ bool payload_logo(void **custom_128, void **custom_256)
      return false;
  }
  
@@ -30736,9 +31168,16 @@ index 954be56..d32480b 100644
 +    if ((err = fdt_end_node(dtb)) < 0)
 +        return err;
 +
-+    /* /intc (vGICv3) */
++    /* /intc (vGICv3): asiboot0_build_guest_dtb() runs before hv_init() populates vaddr_bits,
++     * so resolve hardware PA width directly from ID_AA64MMFR0_EL1.PARange (matching hv_pt_init)
++     * whenever vaddr_bits is still 0 -> guarantees 42-bit M4 GICD/GICR 0x50/0x51_0000_0000. */
++    u64 eff_pa_bits = vaddr_bits;
++    if (eff_pa_bits == 0) {
++        u64 pa_range = FIELD_GET(ID_AA64MMFR0_PARange, mrs(ID_AA64MMFR0_EL1));
++        eff_pa_bits = hv_win_pa_bits_from_parange(pa_range);
++    }
 +    u64 gicd_base = 0, gicr_base = 0;
-+    hv_win_vgic_select_window(vaddr_bits, &gicd_base, &gicr_base);
++    hv_win_vgic_select_window(eff_pa_bits, &gicd_base, &gicr_base);
 +    u64 gicr_size = (u64)num_cpus * HV_WIN_VGIC_REDIST_STRIDE;
 +    char gic_node[48];
 +    snprintf(gic_node, sizeof(gic_node), "intc@%lx", gicd_base);
@@ -30899,19 +31338,26 @@ index 954be56..d32480b 100644
 +           soc_name, m.chip_id, m.flags, m.explicit_win_flags, win_flags, m.compressed_size,
 +           m.uncompressed_size);
 +
-+    /* Compute dynamic full-RAM aperture above m1n1 heap and below shadow FB / top guard:
-+     *   - guest_ram_base = ALIGN_UP(el2_top + 64 MiB, 32 MiB) (-> 0x808000000 on 16 GiB M2)
++    /* Compute dynamic full-RAM aperture strictly outside m1n1 EL2 image, EL2 heap, and M4+
++     * iBoot CTXR_D execute window (where EL1 execution traps with ESR 0x8200000c):
++     *   - guest_ram_base >= ALIGN_UP(top_of_kernel_data, 16 MiB)
++     *   - guest_ram_base >= ALIGN_UP(el2_top + 64 MiB, 32 MiB)
++     *   - guest_ram_base >= ALIGN_UP(phys_base + 256 MiB, 32 MiB) on M4/M5/M6 (CTXR_D floor)
 +     *   - fb_base        = ALIGN_DOWN(ram_end - 16 MiB - fb_reserve, 32 MiB)
-+     *                      (handles both 13" J413 16.25 MiB and 15" J415 20.50 MiB panels)
-+     *   - guest_ram_size = ALIGN_DOWN(ceiling - guest_ram_base, 32 MiB)
-+     *                      (-> ~15.3125 GiB on 16 GiB M2; scales to 8/16/24 GiB automatically) */
++     *   - guest_ram_size = ALIGN_DOWN(ceiling - guest_ram_base, 32 MiB) */
 +    u64 phys_base = cur_boot_args.phys_base;
 +    u64 ram_end = phys_base + cur_boot_args.mem_size;
 +    u64 heap_now = (u64)(uintptr_t)heapblock_alloc_aligned(0, 64);
-+    u64 el2_top = max(cur_boot_args.top_of_kernel_data, heap_now);
-+    u64 guest_ram_base = ALIGN_UP(el2_top + (64ULL << 20), 32ULL << 20);
-+    if (guest_ram_base < phys_base + (64ULL << 20))
-+        guest_ram_base = ALIGN_UP(phys_base + (64ULL << 20), 32ULL << 20);
++    u64 extra_el2_end = (u64)(uintptr_t)_end;
++    u64 adt_end = (u64)(uintptr_t)adt + max((u64)cur_boot_args.devtree_size, (u64)adt_get_size());
++    if (adt_end > extra_el2_end)
++        extra_el2_end = adt_end;
++    u64 pay_end = (u64)(uintptr_t)hdr + m.payload_offset + m.compressed_size;
++    if (pay_end > (u64)(uintptr_t)hdr && pay_end > extra_el2_end)
++        extra_el2_end = pay_end;
++    u64 guest_ram_base = hv_win_compute_guest_ram_base(chip_id, phys_base,
++                                                       cur_boot_args.top_of_kernel_data, heap_now,
++                                                       extra_el2_end);
 +
 +    u64 hw_fb_base = cur_boot_args.video.base;
 +    u32 fb_w = (u32)cur_boot_args.video.width;
@@ -31166,7 +31612,7 @@ index 954be56..d32480b 100644
      const char *target = adt_getprop(adt, 0, "target-type", NULL);
      if (target) {
          strcpy(expect_compatible, "apple,");
-@@ -309,6 +1020,10 @@ int payload_run(void)
+@@ -309,6 +1040,10 @@ int payload_run(void)
      while (p)
          p = load_one_payload(p, 0);
  
@@ -31621,10 +32067,18 @@ index 4b95794..aae4fd8 100644
  smc_dev_t *smc_init(void);
  void smc_shutdown(smc_dev_t *smc);
 diff --git a/src/smp.c b/src/smp.c
-index fa8b9d1..b44a912 100644
+index fa8b9d1..57a44df 100644
 --- a/src/smp.c
 +++ b/src/smp.c
-@@ -162,10 +162,11 @@ static void smp_start_cpu(int index, const struct cpu_info *cpu)
+@@ -5,6 +5,7 @@
+ #include "aic.h"
+ #include "aic_regs.h"
+ #include "cpu_regs.h"
++#include "hv_win.h"
+ #include "memory.h"
+ #include "pmgr.h"
+ #include "soc.h"
+@@ -162,10 +163,11 @@ static void smp_start_cpu(int index, const struct cpu_info *cpu)
      if (spin_table[index].flag)
          return;
  
@@ -31639,7 +32093,7 @@ index fa8b9d1..b44a912 100644
      }
  
      printf("Starting CPU %d (%d:%d:%d)... ", index, cpu->die, cpu->cluster, cpu->core);
-@@ -181,7 +182,7 @@ static void smp_start_cpu(int index, const struct cpu_info *cpu)
+@@ -181,7 +183,7 @@ static void smp_start_cpu(int index, const struct cpu_info *cpu)
  
      sysop("dsb sy");
  
@@ -31648,36 +32102,30 @@ index fa8b9d1..b44a912 100644
          // This also clears RVBAR_LOCK, so that HV can set RVBAR later when the core is running
          write64(cpu->impl_reg, (u64)_vectors_start);
      }
-@@ -189,8 +190,13 @@ static void smp_start_cpu(int index, const struct cpu_info *cpu)
+@@ -189,8 +191,10 @@ static void smp_start_cpu(int index, const struct cpu_info *cpu)
      u64 start_base = cpu_start_base + cpu->die * PMGR_DIE_OFFSET;
  
      // Some kind of system level startup/status bit
 -    // Without this, IRQs don't work
 -    write32(start_base + 0x4, 1 << (4 * cpu->cluster + cpu->core));
-+    // Without this, IRQs don't work. On >4-core clusters (T6031/T6040/T6041),
++    // Without this, IRQs don't work. On >4-core clusters (T6031/T8132/T6040/T6041/M5/M6),
 +    // 4*cluster+core collides across clusters; use linear cpu index within die.
-+    u32 start_bit = (chip_id == T6031 || chip_id == T6032 || chip_id == T6034 ||
-+                     chip_id == T6040 || chip_id == T6041)
-+                        ? (u32)(index & 0x1F)
-+                        : (u32)(4 * cpu->cluster + cpu->core);
++    u32 start_bit = hv_win_smp_pmgr_cpu_bit(chip_id, index, cpu->cluster, cpu->core);
 +    write32(start_base + 0x4, 1u << start_bit);
  
      // Actually start the core
      write32(start_base + 0x8 + 4 * cpu->cluster, 1 << cpu->core);
-@@ -226,7 +232,11 @@ static void smp_stop_cpu(int index, const struct cpu_info *cpu, bool deep_sleep)
+@@ -226,7 +230,8 @@ static void smp_stop_cpu(int index, const struct cpu_info *cpu, bool deep_sleep)
      u64 start_base = cpu_start_base + cpu->die * PMGR_DIE_OFFSET;
  
      // Request CPU stop
 -    write32(start_base + 0x0, 1 << (4 * cpu->cluster + cpu->core));
-+    u32 stop_bit = (chip_id == T6031 || chip_id == T6032 || chip_id == T6034 ||
-+                    chip_id == T6040 || chip_id == T6041)
-+                       ? (u32)(index & 0x1F)
-+                       : (u32)(4 * cpu->cluster + cpu->core);
++    u32 stop_bit = hv_win_smp_pmgr_cpu_bit(chip_id, index, cpu->cluster, cpu->core);
 +    write32(start_base + 0x0, 1u << stop_bit);
  
      u64 dsleep = deep_sleep;
      // Put the CPU to sleep
-@@ -557,6 +567,30 @@ uint64_t smp_get_mpidr(int cpu)
+@@ -557,6 +562,30 @@ uint64_t smp_get_mpidr(int cpu)
      return spin_table[cpu].mpidr;
  }
  
@@ -33220,10 +33668,10 @@ index 0000000..12c09fe
 +}
 diff --git a/tests/test_hv_win_m4_core.c b/tests/test_hv_win_m4_core.c
 new file mode 100644
-index 0000000..14e0767
+index 0000000..40cf5c6
 --- /dev/null
 +++ b/tests/test_hv_win_m4_core.c
-@@ -0,0 +1,535 @@
+@@ -0,0 +1,688 @@
 +/* SPDX-License-Identifier: GPL-2.0-or-later OR MIT */
 +
 +#include <stdio.h>
@@ -33748,6 +34196,158 @@ index 0000000..14e0767
 +    hv_win_msi_reset();
 +}
 +
++/* ============================================================================
++ * Test 6: M4/M5/M6 CTXR_D Execute Window, Chainload top_of_kdata, Stub Placement,
++ *         Guest RAM Exclusion, Payload Lookahead Guard, PA Window, & T8132 SMP
++ * ============================================================================ */
++
++static void test_m4_ctxr_d_chainload_guest_ram_and_t8132_smp(void)
++{
++    /* 6a. M4/M5/M6 CTXR_D SoC classification */
++    CHECK(hv_win_soc_has_ctxr_d(0x8132u) == true);
++    CHECK(hv_win_soc_has_ctxr_d(0x6040u) == true);
++    CHECK(hv_win_soc_has_ctxr_d(0x6041u) == true);
++    CHECK(hv_win_soc_has_ctxr_d(0x8142u) == true);
++    CHECK(hv_win_soc_has_ctxr_d(0x6050u) == true);
++    CHECK(hv_win_soc_has_ctxr_d(0x6051u) == true);
++    CHECK(hv_win_soc_has_ctxr_d(0x8152u) == true);
++    CHECK(hv_win_soc_has_ctxr_d(0x8103u) == false);
++    CHECK(hv_win_soc_has_ctxr_d(0x8112u) == false);
++    CHECK(hv_win_soc_has_ctxr_d(0x6020u) == false);
++
++    /* 6b. Chainload top_of_kernel_data MUST NEVER shrink below original 144 MiB CTXR_D window! */
++    const u64 phys_base = 0x10000d5c000ULL;
++    const u64 text_exec_base = 0x10001000000ULL; /* _base = __TEXT_EXEC */
++    const u64 ctxr_d_end = text_exec_base + (144ULL << 20); /* 16 MiB slot + 128 MiB window */
++    const u64 iboot_top_kdata = ctxr_d_end + 0x200000ULL; /* after __PRELINK_INFO/__DATA/ADT */
++    const u64 stage2_size = 0x00680000ULL; /* ~6.5 MiB asiwin-t8132-boot.bin */
++
++    u64 preserved_top = hv_win_chainload_top_of_kdata(iboot_top_kdata, text_exec_base, stage2_size);
++    CHECK(preserved_top == iboot_top_kdata);
++    CHECK(preserved_top >= ctxr_d_end);
++
++    /* Double chainload (Stage 1 -> Stage 2 proxy -> Stage 3) stays monotonically >= iboot_top */
++    u64 preserved_top2 =
++        hv_win_chainload_top_of_kdata(preserved_top, text_exec_base, stage2_size + 0x100000ULL);
++    CHECK(preserved_top2 == iboot_top_kdata);
++
++    /* Growing Stage 2 (> prev_top) advances top_of_kernel_data cleanly */
++    u64 huge_size = 200ULL << 20;
++    CHECK(hv_win_chainload_top_of_kdata(iboot_top_kdata, text_exec_base, huge_size) ==
++          text_exec_base + huge_size);
++
++    /* 6c. Chainload relocator stub prefers verified-safe 16 KiB slot inside CTXR_D (__TEXT_EXEC) */
++    const u64 stage1_end = text_exec_base + 0x570000ULL;
++    const u64 fallback_stub = iboot_top_kdata + 0x1000000ULL;
++    const struct hv_win_addr_span prot_normal[] = {
++        {ctxr_d_end, 0x40000ULL},           /* __PRELINK_INFO / __DATA */
++        {ctxr_d_end + 0x80000ULL, 0x80000ULL}, /* ADT */
++        {ctxr_d_end + 0x100000ULL, 0x4000ULL}, /* boot_args */
++    };
++    u64 stub_pa = hv_win_chainload_select_stub_addr(
++        text_exec_base, stage2_size, stage1_end, iboot_top_kdata, fallback_stub, 44u, prot_normal,
++        3u, false);
++    CHECK(stub_pa == text_exec_base + stage2_size);
++    CHECK(stub_pa >= stage1_end);
++    CHECK(stub_pa + 0x4000ULL <= ctxr_d_end);
++
++    /* When Stage 2 < Stage 1 _end, stub starts at ALIGN_UP(stage1_end, 16K) (never clobbers Stage 1) */
++    u64 stub_small_s2 = hv_win_chainload_select_stub_addr(
++        text_exec_base, 0x300000ULL, stage1_end, iboot_top_kdata, fallback_stub, 44u, prot_normal,
++        3u, false);
++    CHECK(stub_small_s2 == stage1_end);
++
++    /* When a protected blob sits right after Stage 2, fall back safely to heap stub */
++    const struct hv_win_addr_span prot_tight[] = {
++        {text_exec_base + stage2_size, 0x40000ULL}, /* ADT right after Stage 2 */
++    };
++    CHECK(hv_win_chainload_select_stub_addr(text_exec_base, stage2_size, stage1_end,
++                                            iboot_top_kdata, fallback_stub, 44u, prot_tight, 1u,
++                                            false) == fallback_stub);
++
++    /* When protected span table was truncated (fail-closed) or tight top_of_kdata -> fallback */
++    CHECK(hv_win_chainload_select_stub_addr(text_exec_base, stage2_size, stage1_end,
++                                            iboot_top_kdata, fallback_stub, 44u, prot_normal, 3u,
++                                            true) == fallback_stub);
++    CHECK(hv_win_chainload_select_stub_addr(text_exec_base, stage2_size, stage1_end,
++                                            text_exec_base + stage2_size + 0x1000ULL, fallback_stub,
++                                            44u, prot_normal, 3u, false) == fallback_stub);
++
++    /* 6d. EL1 guest_ram_base MUST sit strictly outside CTXR_D (>= ALIGN_UP(top_of_kdata, 16 MiB)) */
++    u64 guest_m4 = hv_win_compute_guest_ram_base(0x8132u, phys_base, preserved_top,
++                                                 preserved_top + 0x40000ULL, stage1_end);
++    u64 min_16m = (preserved_top + ((16ULL << 20) - 1ULL)) & ~((16ULL << 20) - 1ULL);
++    CHECK(guest_m4 >= min_16m);
++    CHECK(guest_m4 >= ctxr_d_end);
++    CHECK((guest_m4 & ((32ULL << 20) - 1ULL)) == 0ULL);
++    CHECK(guest_m4 >= phys_base + (256ULL << 20)); /* 256 MiB M4 defense-in-depth floor */
++
++    /* Huge 320 MiB CTXR_D window pushes guest_ram_base automatically above top_of_kdata + 64 MiB */
++    u64 huge_kdata = text_exec_base + (320ULL << 20);
++    u64 guest_huge = hv_win_compute_guest_ram_base(0x8132u, phys_base, huge_kdata, huge_kdata, 0);
++    CHECK(guest_huge >= huge_kdata + (64ULL << 20));
++    CHECK((guest_huge & ((32ULL << 20) - 1ULL)) == 0ULL);
++
++    /* Legacy Stage 1 that forgot to preserve top_of_kdata: M4 256 MiB floor STILL avoids 144 MiB CTXR_D */
++    u64 shrunk_kdata = text_exec_base + stage2_size;
++    u64 guest_legacy = hv_win_compute_guest_ram_base(0x8132u, phys_base, shrunk_kdata, shrunk_kdata,
++                                                     stage1_end);
++    CHECK(guest_legacy >= ctxr_d_end);
++    CHECK(guest_legacy >= phys_base + (256ULL << 20));
++
++    /* M2 (36-bit T8112) keeps compact 64 MiB floor without regressing 8 GiB Macs */
++    u64 m2_base = hv_win_compute_guest_ram_base(0x8112u, 0x800000000ULL, 0x800800000ULL,
++                                                0x800900000ULL, 0x800600000ULL);
++    CHECK(m2_base == 0x806000000ULL);
++
++    /* 6e. Standalone ASIBOOT0 Guest DTB PA-width resolution (before hv_init sets vaddr_bits) */
++    CHECK(hv_win_pa_bits_from_parange(0ULL) == 32ULL);
++    CHECK(hv_win_pa_bits_from_parange(1ULL) == 36ULL); /* M1/M2 */
++    CHECK(hv_win_pa_bits_from_parange(2ULL) == 40ULL); /* M2 Pro/Max */
++    CHECK(hv_win_pa_bits_from_parange(3ULL) == 42ULL); /* M4 T8132/T6040/T6041 */
++    CHECK(hv_win_pa_bits_from_parange(5ULL) == 44ULL); /* Clamped to 44 matching hv_pt_init */
++    u64 gicd = 0, gicr = 0;
++    hv_win_vgic_select_window(hv_win_pa_bits_from_parange(3ULL), &gicd, &gicr);
++    CHECK(gicd == HV_WIN_VGIC_DIST_BASE_42 && gicr == HV_WIN_VGIC_REDIST_BASE_42);
++    hv_win_vgic_select_window(hv_win_pa_bits_from_parange(1ULL), &gicd, &gicr);
++    CHECK(gicd == HV_WIN_VGIC_DIST_BASE_36 && gicr == HV_WIN_VGIC_REDIST_BASE_36);
++
++    /* 6f. Payload aligned ASIBOOT0 lookahead guard (Stage 1 chainload=... stops at 4 zeros) */
++    u64 aligned_out = 0;
++    CHECK(hv_win_payload_allow_aligned_asiboot0_peek(stage1_end + 61ULL, stage1_end, true,
++                                                     iboot_top_kdata, &aligned_out) == false);
++    CHECK(hv_win_payload_allow_aligned_asiboot0_peek(stage1_end, stage1_end, false, iboot_top_kdata,
++                                                     &aligned_out) == false);
++    CHECK(hv_win_payload_allow_aligned_asiboot0_peek(stage1_end + 61ULL, stage1_end, false,
++                                                     stage1_end + 0x1000ULL, &aligned_out) ==
++          false);
++    CHECK(hv_win_payload_allow_aligned_asiboot0_peek(stage1_end + 61ULL, stage1_end, false,
++                                                     iboot_top_kdata, &aligned_out) == true);
++    CHECK(aligned_out == ((stage1_end + 61ULL + 0x3FFFULL) & ~0x3FFFULL));
++
++    /* 6g. T8132 (6E+4P = 10 cores) PMGR CPU_START bit uniqueness — zero E4/E5 vs P0/P1 collision! */
++    u32 t8132_mask = 0;
++    for (int i = 0; i < 6; i++) {
++        u32 bit = hv_win_smp_pmgr_cpu_bit(0x8132u, i, 0u, (u8)i);
++        CHECK(bit == (u32)i);
++        CHECK((t8132_mask & (1u << bit)) == 0u);
++        t8132_mask |= (1u << bit);
++    }
++    for (int c = 0; c < 4; c++) {
++        int idx = 6 + c;
++        u32 bit = hv_win_smp_pmgr_cpu_bit(0x8132u, idx, 1u, (u8)c);
++        CHECK(bit == (u32)idx);
++        CHECK((t8132_mask & (1u << bit)) == 0u);
++        t8132_mask |= (1u << bit);
++    }
++    CHECK(t8132_mask == 0x3FFu); /* All 10 unique bits 0..9 enabled */
++
++    /* Verify T6041 (16-core) and T8112 (4E+4P) PMGR bits remain exact */
++    CHECK(hv_win_smp_pmgr_cpu_bit(0x6041u, 15, 2u, 5u) == 15u);
++    CHECK(hv_win_smp_pmgr_cpu_bit(0x8112u, 4, 1u, 0u) == 4u);
++    CHECK(hv_win_smp_pmgr_cpu_bit(0x8112u, 7, 1u, 3u) == 7u);
++}
++
 +int main(void)
 +{
 +    test_m4_forgetful_cpu_twi_policy();
@@ -33755,6 +34355,7 @@ index 0000000..14e0767
 +    test_vgic_direct_icc_fastpath();
 +    test_spmi_nub_a0_a1_handoff_and_aic3_remap();
 +    test_m4_aic3_irq_remap_matrix_and_live_t8132_guards();
++    test_m4_ctxr_d_chainload_guest_ram_and_t8132_smp();
 +
 +    printf("test_hv_win_m4_core: %d passed, %d failed\n", g_pass, g_fail);
 +    return g_fail ? 1 : 0;
