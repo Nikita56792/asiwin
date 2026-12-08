@@ -3045,7 +3045,7 @@ def verify_bless_boot_vgid(
     resolved_vgid = direct_vgid
     if not resolved_vgid and boot_vol:
         info_proc = run_cmd(
-            ["/usr/sbin/diskutil", "info", boot_vol, "-plist"],
+            ["/usr/sbin/diskutil", "info", "-plist", boot_vol],
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
             check=False,
