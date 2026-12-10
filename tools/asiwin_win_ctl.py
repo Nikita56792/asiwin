@@ -1,4 +1,5 @@
 #!/usr/bin/env python3
+# SPDX-License-Identifier: MIT
 """
 AsiWin Live Host <-> Windows 11 ARM64 VLink Controller (`tools/asiwin_win_ctl.py`).
 
@@ -21,6 +22,7 @@ Subcommands:
   download     Download a file from Windows with per-chunk CRC-32 verification
   diag         Run asiwin_diag.exe --all (+ optional pnputil problem check) and collect report
   swap-driver  Upload & install a signed ARM64 driver package (.sys/.inf/.cat) via pnputil
+  push-boot    Atomically deploy boot.bin / boot.wim / WINESP payload with SHA-256 verification
   test-vhdx    Create/mount a 1-shot Differencing VHDX, optionally inject driver, set bootsequence
   rollback     Clear bootsequence / remove staged driver / restore Golden {default} boot entry
   sac          Interact with Windows EMS/SAC serial console (/dev/cu.usbmodem*2)
@@ -30,8 +32,10 @@ from __future__ import annotations
 
 import argparse
 import glob
+import hashlib
 import json
 import os
+import re
 import select
 import socket
 import stat
@@ -44,12 +48,29 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Callable
 
+
 def discover_usbmodem_dev(env_var: str, suffix: str, fallback: str) -> str:
+    """Auto-discover a /dev/cu.usbmodem*<suffix> CDC port across M2 and M4 serial prefixes.
+
+    Honors explicit environment overrides (e.g. ASIWIN_VLINK_DEV) first. When multiple
+    USB serial devices end with `suffix`, prefers one paired with a sibling `<prefix>1`
+    m1n1 proxy port. Never hardcodes any real device serial number.
+    """
     override = os.environ.get(env_var, "").strip()
     if override:
         return override
-    matches = sorted(glob.glob(f"/dev/cu.usbmodem*{suffix}"))
-    return matches[0] if matches else fallback
+    all_ports = sorted(glob.glob("/dev/cu.usbmodem*"))
+    matches = [p for p in all_ports if p.endswith(suffix)]
+    if not matches:
+        matches = sorted(glob.glob(f"/dev/cu.usbmodem*{suffix}"))
+    if not matches:
+        return fallback
+    if len(matches) > 1 and suffix != "1" and all_ports:
+        port_set = set(all_ports)
+        paired = [p for p in matches if f"{p[:-len(suffix)]}1" in port_set]
+        if paired:
+            return paired[0]
+    return matches[0]
 
 
 DEFAULT_VLINK_DEV = discover_usbmodem_dev("ASIWIN_VLINK_DEV", "3", "/dev/cu.usbmodemASIWIN0003")
@@ -718,6 +739,658 @@ def cmd_swap_driver(args: argparse.Namespace) -> int:
     return 0 if res_inst["exit_code"] in (0, 3010) else 1
 
 
+# ============================================================================
+# WINESP Boot Payload Deployment (`push-boot`)
+# ============================================================================
+
+WINESP_TARGET_PRESETS: dict[str, str] = {
+    "boot.bin": "m1n1\\boot.bin",
+    "m1n1": "m1n1\\boot.bin",
+    "boot.wim": "sources\\boot.wim",
+    "winpe": "sources\\boot.wim",
+}
+
+_UNSAFE_WIN_PATH_CHARS = frozenset('"\'&|<>^;%!`$*?\r\n\0')
+
+
+def normalize_winesp_target(target: str) -> str:
+    """Resolve presets and validate a relative target path under WINESP."""
+    raw = str(target).strip()
+    if not raw:
+        raise ValueError("WINESP target path must not be empty")
+    preset = WINESP_TARGET_PRESETS.get(raw.lower())
+    if preset is not None:
+        return preset
+    if any(ch in _UNSAFE_WIN_PATH_CHARS for ch in raw):
+        raise ValueError(f"REFUSED unsafe characters in WINESP target path: {target!r}")
+    if ":" in raw:
+        raise ValueError(f"REFUSED drive-qualified WINESP target path (must be relative): {target!r}")
+    norm = raw.replace("/", "\\").lstrip("\\")
+    if not norm or norm.endswith("\\"):
+        raise ValueError(f"Invalid WINESP target file path: {target!r}")
+    parts = [p for p in norm.split("\\") if p]
+    if not parts or any(p in (".", "..") for p in parts):
+        raise ValueError(f"REFUSED path traversal in WINESP target path: {target!r}")
+    return "\\".join(parts)
+
+
+def normalize_drive_letter(drive: str) -> str:
+    """Validate and normalize a temporary ESP mount drive letter (e.g. 'S' or 'S:' -> 'S:')."""
+    raw = str(drive).strip().rstrip("\\")
+    if len(raw) == 1 and raw.isalpha():
+        raw = f"{raw}:"
+    if len(raw) != 2 or not raw[0].isalpha() or raw[1] != ":":
+        raise ValueError(f"Invalid Windows drive letter: {drive!r}")
+    norm = f"{raw[0].upper()}:"
+    if norm in ("C:", "X:"):
+        raise ValueError(f"REFUSED unsafe ESP mount drive {norm!r} (OS / WinPE system drive)")
+    return norm
+
+
+def compute_file_sha256(path: Path) -> tuple[str, int]:
+    """Stream a local file and return (lowercase_sha256_hex, size_bytes)."""
+    h = hashlib.sha256()
+    total = 0
+    with path.open("rb") as fh:
+        while True:
+            chunk = fh.read(1024 * 1024)
+            if not chunk:
+                break
+            h.update(chunk)
+            total += len(chunk)
+    return h.hexdigest().lower(), total
+
+
+def parse_remote_size(output: str) -> int | None:
+    """Extract `SIZE=<bytes>` from cmd.exe output."""
+    m = re.search(r"(?m)^SIZE=(\d+)\s*$", output)
+    return int(m.group(1)) if m else None
+
+
+def parse_certutil_sha256(output: str) -> str | None:
+    """Extract the 64-hex-digit SHA-256 digest from `certutil -hashfile <path> SHA256` output."""
+    for line in output.splitlines():
+        compact = re.sub(r"\s+", "", line)
+        if re.fullmatch(r"[0-9a-fA-F]{64}", compact):
+            return compact.lower()
+    return None
+
+
+def parse_guest_staging_probe(output: str) -> tuple[bool, str]:
+    """Parse guest environment probe output -> (is_winpe, chosen_staging_dir)."""
+    is_winpe = bool(re.search(r"(?m)^IS_WINPE=1\s*$", output))
+    writable: list[str] = []
+    for m in re.finditer(r"(?m)^(?:WRITABLE|STAGE_DIR)=(.+?)\s*$", output):
+        candidate = m.group(1).strip().rstrip("\\")
+        if candidate and candidate.lower() not in {w.lower() for w in writable}:
+            writable.append(candidate)
+    if not writable:
+        raise VLinkError(f"Could not detect a writable guest staging directory (probe output: {output.strip()!r})")
+
+    preferred = ("x:\\temp", "c:\\asiwinstage") if is_winpe else ("c:\\asiwinstage", "x:\\temp")
+    for pref in preferred:
+        for cand in writable:
+            if cand.lower() == pref:
+                return is_winpe, cand
+    return is_winpe, writable[0]
+
+
+def detect_guest_staging(ctl: Any, timeout_ms: int = 30000) -> tuple[bool, str]:
+    """Detect whether guest is WinPE and locate a writable staging directory over VLink."""
+    probe_cmd = (
+        '(if exist "X:\\Windows\\System32\\wpeutil.exe" (echo IS_WINPE=1) else (echo IS_WINPE=0)) & '
+        '(mkdir "C:\\AsiWinStage" 2>nul & (echo ok>"C:\\AsiWinStage\\.asiwin_probe" 2>nul && '
+        'del /f /q "C:\\AsiWinStage\\.asiwin_probe" 2>nul && echo WRITABLE=C:\\AsiWinStage)) & '
+        '(mkdir "X:\\Temp" 2>nul & (echo ok>"X:\\Temp\\.asiwin_probe" 2>nul && '
+        'del /f /q "X:\\Temp\\.asiwin_probe" 2>nul && echo WRITABLE=X:\\Temp)) & '
+        '(if defined TEMP (mkdir "%TEMP%" 2>nul & (echo ok>"%TEMP%\\.asiwin_probe" 2>nul && '
+        'del /f /q "%TEMP%\\.asiwin_probe" 2>nul && echo WRITABLE=%TEMP%))) & ver >nul'
+    )
+    res = ctl.exec(probe_cmd, timeout_ms=timeout_ms)
+    return parse_guest_staging_probe(res["output"])
+
+
+def parse_diskpart_volumes(output: str) -> list[dict[str, Any]]:
+    """Parse `diskpart` `list volume` output into structured volume records."""
+    lines = output.splitlines()
+    col_spans: list[tuple[int, int]] | None = None
+    for line in lines:
+        if re.match(r"^\s*-{4,}\s+-{2,}\s+-{4,}", line):
+            col_spans = [m.span() for m in re.finditer(r"-+", line)]
+            break
+
+    volumes: list[dict[str, Any]] = []
+    known_fs = {"FAT32", "FAT16", "FAT", "NTFS", "EXFAT", "REFS", "RAW", "UDF"}
+
+    for line in lines:
+        m_vol = re.match(r"^\s*Volume\s+(\d+)\b", line, re.IGNORECASE)
+        if not m_vol:
+            continue
+        vol_num = int(m_vol.group(1))
+        parsed_via_cols = False
+        if col_spans and len(col_spans) >= 5:
+            def _slice(idx: int, to_end: bool = False) -> str:
+                s, e = col_spans[idx]
+                if s >= len(line):
+                    return ""
+                return line[s:].strip() if to_end else line[s:e].strip()
+
+            fs_col = _slice(3).upper()
+            if fs_col in known_fs:
+                ltr = _slice(1).upper()
+                if len(ltr) != 1 or not ltr.isalpha():
+                    ltr = ""
+                info = _slice(7, to_end=True) if len(col_spans) >= 8 else _slice(4, to_end=True)
+                volumes.append(
+                    {
+                        "volume": vol_num,
+                        "letter": ltr,
+                        "label": _slice(2),
+                        "fs": fs_col,
+                        "info": info,
+                    }
+                )
+                parsed_via_cols = True
+
+        if not parsed_via_cols:
+            m_re = re.match(
+                r"^\s*Volume\s+(\d+)\s+(.*?)\b(FAT32|FAT16|FAT|NTFS|EXFAT|REFS|RAW|UDF)\b(.*)$",
+                line,
+                re.IGNORECASE,
+            )
+            if not m_re:
+                continue
+            pre = m_re.group(2).strip()
+            fs = m_re.group(3).upper()
+            tail = m_re.group(4).strip()
+            ltr = ""
+            label = ""
+            m_ltr = re.match(r"^([A-Za-z])(?:\s+(.*))?$", pre)
+            if m_ltr:
+                ltr = m_ltr.group(1).upper()
+                label = (m_ltr.group(2) or "").strip()
+            else:
+                label = pre
+            volumes.append(
+                {
+                    "volume": vol_num,
+                    "letter": ltr,
+                    "label": label,
+                    "fs": fs,
+                    "info": tail,
+                }
+            )
+    return volumes
+
+
+def select_winesp_volume(volumes: list[dict[str, Any]]) -> dict[str, Any] | None:
+    """Pick the WINESP (or fallback FAT/FAT32 EFI System Partition) from parsed diskpart volumes."""
+    for v in volumes:
+        if v.get("label", "").strip().upper() == "WINESP":
+            return v
+    for v in volumes:
+        if v.get("fs", "").upper() in ("FAT32", "FAT", "FAT16") and "system" in v.get("info", "").lower():
+            return v
+    for v in volumes:
+        if v.get("fs", "").upper() in ("FAT32", "FAT", "FAT16") and "hidden" in v.get("info", "").lower():
+            return v
+    return None
+
+
+def _vol_output_is_winesp(output: str) -> bool:
+    return bool(re.search(r"\bWINESP\b", output, re.IGNORECASE))
+
+
+def mount_winesp(
+    ctl: Any,
+    drive: str,
+    *,
+    is_winpe: bool,
+    stage_dir: str,
+    timeout_ms: int = 60000,
+) -> dict[str, Any]:
+    """Mount WINESP / EFI System Partition onto `drive` (default S:).
+
+    Strategy:
+      1. If `drive` is already mounted and looks like WINESP/ESP, reuse it without unmounting later.
+      2. Try `mountvol S: /S` first; accept immediately if its volume label is `WINESP`.
+      3. If `mountvol` fails or mounted a non-WINESP ESP, unmount it and query PowerShell
+         `Get-Volume`/`Get-Partition` for `WINESP` (or GPT EFI System Partition) and assign `S:`.
+      4. If PowerShell is unavailable or fails (e.g. WinPE), query `diskpart` `list volume`
+         for `WINESP` / FAT32 `System` volume and assign `S:`.
+      5. As a final fallback if `mountvol S: /S` succeeded earlier on an unlabeled ESP and no
+         separate WINESP volume was found, re-mount via `mountvol S: /S`.
+    """
+    drv = normalize_drive_letter(drive)
+    letter = drv[0]
+
+    # 1. Check whether requested drive is already mounted
+    chk = ctl.exec(
+        f'if exist "{drv}\\" (echo ALREADY_MOUNTED=1 & vol {drv} & '
+        f'(if exist "{drv}\\m1n1" echo HAS_M1N1=1) & (if exist "{drv}\\EFI" echo HAS_EFI=1)) '
+        f'else (echo ALREADY_MOUNTED=0)',
+        timeout_ms=min(timeout_ms, 30000),
+    )
+    chk_out = chk["output"]
+    if re.search(r"(?m)^ALREADY_MOUNTED=1\s*$", chk_out):
+        if (
+            _vol_output_is_winesp(chk_out)
+            or re.search(r"(?m)^HAS_M1N1=1\s*$", chk_out)
+            or re.search(r"(?m)^HAS_EFI=1\s*$", chk_out)
+        ):
+            return {
+                "drive": drv,
+                "mounted_by_us": False,
+                "mount_method": "existing",
+                "volume_num": None,
+            }
+        raise VLinkError(
+            f"Drive {drv} is already mounted and does not appear to be WINESP/ESP; specify an unused --drive"
+        )
+
+    # 2. Try `mountvol <drive> /S` first
+    mountvol_fallback_ok = False
+    mv = ctl.exec(
+        f'mountvol {drv} /S && (echo MOUNTVOL_OK=1 & vol {drv} & '
+        f'(if exist "{drv}\\m1n1" echo HAS_M1N1=1) & (if exist "{drv}\\EFI" echo HAS_EFI=1))',
+        timeout_ms=min(timeout_ms, 30000),
+    )
+    if mv["exit_code"] == 0 and re.search(r"(?m)^MOUNTVOL_OK=1\s*$", mv["output"]):
+        if _vol_output_is_winesp(mv["output"]):
+            return {
+                "drive": drv,
+                "mounted_by_us": True,
+                "mount_method": "mountvol",
+                "volume_num": None,
+            }
+        # Mounted volume wasn't labeled WINESP: release S: temporarily while searching for WINESP
+        mountvol_fallback_ok = True
+        ctl.exec(f"mountvol {drv} /D", timeout_ms=min(timeout_ms, 30000))
+
+    # 3. Query PowerShell Get-Volume / Get-Partition for WINESP or GPT EFI System Partition
+    ps_script = (
+        "$v = Get-Volume | Where-Object { $_.FileSystemLabel -eq 'WINESP' } | Select-Object -First 1; "
+        "$p = $null; "
+        "if ($v) { "
+        "  if ($v.DriveLetter) { Write-Output ('PS_EXISTING_DRIVE=' + $v.DriveLetter + ':'); exit 0 } "
+        "  $p = Get-Partition | Where-Object { (Get-Volume -Partition $_ -ErrorAction SilentlyContinue).UniqueId -eq $v.UniqueId } | Select-Object -First 1 "
+        "} "
+        "if (-not $p) { "
+        "  $p = Get-Partition | Where-Object { $_.GptType -eq '{c12a7328-f81f-11d2-ba4b-00a0c93ec93b}' } | Select-Object -First 1 "
+        "} "
+        "if (-not $p) { Write-Output 'PS_NOT_FOUND=1'; exit 2 } "
+        "if ($p.DriveLetter) { Write-Output ('PS_EXISTING_DRIVE=' + $p.DriveLetter + ':'); exit 0 } "
+        f"Set-Partition -DiskNumber $p.DiskNumber -PartitionNumber $p.PartitionNumber -NewDriveLetter {letter}; "
+        f"Write-Output 'PS_MOUNTED={drv}'"
+    )
+    ps_res = ctl.exec(
+        f'powershell -NoProfile -NonInteractive -ExecutionPolicy Bypass -Command "{ps_script}"',
+        timeout_ms=min(timeout_ms, 45000),
+    )
+    if ps_res["exit_code"] == 0:
+        m_ex = re.search(r"(?m)^PS_EXISTING_DRIVE=([A-Za-z]:)\s*$", ps_res["output"])
+        if m_ex:
+            return {
+                "drive": m_ex.group(1).upper(),
+                "mounted_by_us": False,
+                "mount_method": "powershell-existing",
+                "volume_num": None,
+            }
+        if re.search(rf"(?m)^PS_MOUNTED={re.escape(drv)}\s*$", ps_res["output"]):
+            return {
+                "drive": drv,
+                "mounted_by_us": True,
+                "mount_method": "powershell",
+                "volume_num": None,
+            }
+
+    # 4. Fallback to `diskpart` (works in both full Windows and minimal WinPE without PowerShell)
+    dp_list_script = f"{stage_dir}\\asiwin_listvol.dp"
+    dp_list = ctl.exec(
+        f'(echo list volume& echo exit) > "{dp_list_script}" & '
+        f'diskpart /s "{dp_list_script}" & del /f /q "{dp_list_script}" 2>nul',
+        timeout_ms=min(timeout_ms, 45000),
+    )
+    vols = parse_diskpart_volumes(dp_list["output"])
+    chosen = select_winesp_volume(vols)
+    if chosen is not None:
+        if chosen["letter"]:
+            return {
+                "drive": f"{chosen['letter']}:",
+                "mounted_by_us": False,
+                "mount_method": "diskpart-existing",
+                "volume_num": chosen["volume"],
+            }
+        dp_assign_script = f"{stage_dir}\\asiwin_mount_esp.dp"
+        dp_assign = ctl.exec(
+            f'(echo select volume {chosen["volume"]}& echo assign letter={letter}& echo exit) '
+            f'> "{dp_assign_script}" & diskpart /s "{dp_assign_script}" & '
+            f'del /f /q "{dp_assign_script}" 2>nul',
+            timeout_ms=min(timeout_ms, 45000),
+        )
+        if dp_assign["exit_code"] == 0:
+            return {
+                "drive": drv,
+                "mounted_by_us": True,
+                "mount_method": "diskpart",
+                "volume_num": chosen["volume"],
+            }
+
+    # 5. Last resort: if mountvol /S worked earlier on an unlabeled ESP, re-mount it
+    if mountvol_fallback_ok:
+        mv2 = ctl.exec(f"mountvol {drv} /S", timeout_ms=min(timeout_ms, 30000))
+        if mv2["exit_code"] == 0:
+            return {
+                "drive": drv,
+                "mounted_by_us": True,
+                "mount_method": "mountvol",
+                "volume_num": None,
+            }
+
+    raise VLinkError(
+        f"Failed to mount WINESP / EFI System Partition to {drv} "
+        f"(mountvol rc={mv['exit_code']}, powershell rc={ps_res['exit_code']}, diskpart rc={dp_list['exit_code']})"
+    )
+
+
+def unmount_winesp(
+    ctl: Any,
+    mount_info: dict[str, Any],
+    *,
+    is_winpe: bool,
+    stage_dir: str,
+    timeout_ms: int = 30000,
+) -> bool:
+    """Flush volume cache and unmount `mount_info['drive']` if we mounted it."""
+    drv = mount_info["drive"]
+    letter = drv[0]
+
+    # Best-effort volume cache flush before unmount
+    if not is_winpe:
+        try:
+            ctl.exec(
+                f'powershell -NoProfile -NonInteractive -Command "Write-VolumeCache -DriveLetter {letter}"',
+                timeout_ms=min(timeout_ms, 20000),
+            )
+        except Exception:
+            pass
+
+    if not mount_info.get("mounted_by_us"):
+        return False
+
+    res = ctl.exec(f"mountvol {drv} /D", timeout_ms=timeout_ms)
+    if res["exit_code"] == 0:
+        return True
+
+    vol_num = mount_info.get("volume_num")
+    if vol_num is not None:
+        dp_rm = f"{stage_dir}\\asiwin_unmount_esp.dp"
+        res2 = ctl.exec(
+            f'(echo select volume {vol_num}& echo remove letter={letter}& echo exit) '
+            f'> "{dp_rm}" & diskpart /s "{dp_rm}" & del /f /q "{dp_rm}" 2>nul',
+            timeout_ms=timeout_ms,
+        )
+        if res2["exit_code"] == 0:
+            return True
+
+    if mount_info.get("mount_method") == "powershell":
+        res3 = ctl.exec(
+            f'powershell -NoProfile -NonInteractive -Command '
+            f'"Get-Partition -DriveLetter {letter} | Remove-PartitionAccessPath -AccessPath \'{drv}\\\'"',
+            timeout_ms=timeout_ms,
+        )
+        if res3["exit_code"] == 0:
+            return True
+
+    return False
+
+
+def verify_remote_file_sha256(
+    ctl: Any,
+    remote_path: str,
+    expected_sha256: str,
+    expected_size: int,
+    timeout_ms: int = 120000,
+) -> tuple[int, str]:
+    """Verify exact byte size and `certutil -hashfile` SHA-256 on the guest."""
+    cmd = f'(for %F in ("{remote_path}") do @echo SIZE=%~zF) & certutil -hashfile "{remote_path}" SHA256'
+    res = ctl.exec(cmd, timeout_ms=timeout_ms)
+    if res["exit_code"] != 0:
+        raise VLinkError(
+            f"Remote hash verification command failed on {remote_path} "
+            f"(rc={res['exit_code']}): {res['output'].strip()}"
+        )
+    got_size = parse_remote_size(res["output"])
+    got_sha = parse_certutil_sha256(res["output"])
+    if got_size != expected_size:
+        raise VLinkError(
+            f"Size mismatch on {remote_path}: got {got_size} bytes, expected {expected_size} bytes"
+        )
+    if got_sha != expected_sha256.lower():
+        raise VLinkError(
+            f"SHA-256 mismatch on {remote_path}: got {got_sha}, expected {expected_sha256.lower()}"
+        )
+    return got_size, got_sha
+
+
+def push_boot(
+    ctl: Any,
+    local_file: str | Path,
+    *,
+    target: str = "m1n1\\boot.bin",
+    drive: str = "S:",
+    reboot: bool = False,
+    timeout_s: float = 180.0,
+    chunk_size: int = VLINK_DEFAULT_CHUNK,
+    progress_cb: Callable[[int, int, float], None] | None = None,
+) -> dict[str, Any]:
+    """Upload, SHA-256 verify, and atomically swap a boot payload onto WINESP over VLink."""
+    local_path = Path(local_file)
+    if not local_path.is_file():
+        raise FileNotFoundError(f"Local boot payload not found: {local_path}")
+    rel_target = normalize_winesp_target(target)
+    req_drive = normalize_drive_letter(drive)
+
+    # 1. Compute local SHA-256 + exact byte size before touching guest
+    local_sha256, local_size = compute_file_sha256(local_path)
+    if local_size <= 0:
+        raise ValueError(f"REFUSED empty 0-byte boot payload: {local_path}")
+
+    exec_timeout_ms = max(15000, int(float(timeout_s) * 1000))
+
+    # 2. Detect writable guest staging dir (C:\AsiWinStage on Windows, X:\Temp in WinPE) and upload
+    is_winpe, stage_dir = detect_guest_staging(ctl, timeout_ms=min(exec_timeout_ms, 30000))
+    safe_base = re.sub(r"[^A-Za-z0-9._-]", "_", local_path.name) or "payload.bin"
+    stage_path = f"{stage_dir}\\{safe_base}.tmp"
+    upload_res = ctl.upload_file(local_path, stage_path, chunk_size=chunk_size, progress_cb=progress_cb)
+
+    # 3. Mount WINESP / EFI System Partition
+    mount_info = mount_winesp(
+        ctl,
+        req_drive,
+        is_winpe=is_winpe,
+        stage_dir=stage_dir,
+        timeout_ms=min(exec_timeout_ms, 60000),
+    )
+
+    active_drive = mount_info["drive"]
+    final_path = f"{active_drive}\\{rel_target}"
+    parent_dir = final_path.rsplit("\\", 1)[0]
+    new_path = f"{final_path}.new"
+    bak_path = f"{final_path}.bak"
+
+    had_existing = False
+    verified_new_sha = ""
+    verified_final_sha = ""
+    unmounted = False
+    rebooted = False
+    reboot_cmd: str | None = None
+
+    try:
+        # 4a. Create parent directory if needed and copy staged file to S:\<target>.new
+        if parent_dir.upper() != active_drive.upper():
+            copy_cmd = f'if not exist "{parent_dir}" mkdir "{parent_dir}" & copy /b /y "{stage_path}" "{new_path}"'
+        else:
+            copy_cmd = f'copy /b /y "{stage_path}" "{new_path}"'
+        res_cp = ctl.exec(copy_cmd, timeout_ms=exec_timeout_ms)
+        if res_cp["exit_code"] != 0:
+            raise VLinkError(
+                f"Failed copying staged payload to {new_path} (rc={res_cp['exit_code']}): {res_cp['output'].strip()}"
+            )
+
+        # 4b. Verify exact size + certutil SHA-256 on .new BEFORE touching existing target
+        try:
+            _, verified_new_sha = verify_remote_file_sha256(
+                ctl, new_path, local_sha256, local_size, timeout_ms=exec_timeout_ms
+            )
+        except Exception:
+            try:
+                ctl.exec(f'del /f /q "{new_path}" 2>nul', timeout_ms=15000)
+            except Exception:
+                pass
+            raise
+
+        # 4c. Keep .bak backup of existing target if present (non-destructive copy first)
+        res_bak = ctl.exec(
+            f'if exist "{final_path}" (copy /b /y "{final_path}" "{bak_path}" && echo BACKUP_CREATED=1) '
+            f'else (echo BACKUP_CREATED=0)',
+            timeout_ms=exec_timeout_ms,
+        )
+        if res_bak["exit_code"] != 0:
+            try:
+                ctl.exec(f'del /f /q "{new_path}" 2>nul', timeout_ms=15000)
+            except Exception:
+                pass
+            raise VLinkError(
+                f"Failed creating backup {bak_path} (rc={res_bak['exit_code']}): {res_bak['output'].strip()}"
+            )
+        had_existing = bool(re.search(r"(?m)^BACKUP_CREATED=1\s*$", res_bak["output"]))
+
+        # 4d. Atomically replace S:\<target> with verified S:\<target>.new
+        res_mv = ctl.exec(f'move /y "{new_path}" "{final_path}"', timeout_ms=exec_timeout_ms)
+        if res_mv["exit_code"] != 0:
+            if had_existing:
+                try:
+                    ctl.exec(f'copy /b /y "{bak_path}" "{final_path}"', timeout_ms=exec_timeout_ms)
+                except Exception:
+                    pass
+            try:
+                ctl.exec(f'del /f /q "{new_path}" 2>nul', timeout_ms=15000)
+            except Exception:
+                pass
+            raise VLinkError(
+                f"Atomic move {new_path} -> {final_path} failed "
+                f"(rc={res_mv['exit_code']}): {res_mv['output'].strip()}"
+            )
+
+        # 4e. Re-verify exact size + SHA-256 on final path; rollback from .bak if verification fails
+        try:
+            _, verified_final_sha = verify_remote_file_sha256(
+                ctl, final_path, local_sha256, local_size, timeout_ms=exec_timeout_ms
+            )
+        except Exception:
+            if had_existing:
+                try:
+                    ctl.exec(f'copy /b /y "{bak_path}" "{final_path}"', timeout_ms=exec_timeout_ms)
+                except Exception:
+                    pass
+            else:
+                try:
+                    ctl.exec(f'del /f /q "{final_path}" 2>nul', timeout_ms=15000)
+                except Exception:
+                    pass
+            raise
+    finally:
+        # Clean up guest staging temp file (best-effort)
+        try:
+            ctl.exec(f'del /f /q "{stage_path}" 2>nul', timeout_ms=15000)
+        except Exception:
+            pass
+        # Flush and unmount S: if we mounted it
+        try:
+            unmounted = unmount_winesp(
+                ctl,
+                mount_info,
+                is_winpe=is_winpe,
+                stage_dir=stage_dir,
+                timeout_ms=min(exec_timeout_ms, 30000),
+            )
+        except Exception:
+            pass
+
+    # 5. Optional clean reboot ONLY after verified atomic swap + unmount
+    if reboot:
+        reboot_cmd = "wpeutil reboot" if is_winpe else "shutdown /r /t 2"
+        try:
+            rb_res = ctl.exec(reboot_cmd, timeout_ms=15000)
+            if rb_res["exit_code"] != 0:
+                raise VLinkError(
+                    f"Reboot command `{reboot_cmd}` failed (rc={rb_res['exit_code']}): {rb_res['output'].strip()}"
+                )
+            rebooted = True
+        except (TimeoutError, OSError):
+            if is_winpe:
+                # wpeutil reboot can immediately reset the USB-C link before replying
+                rebooted = True
+            else:
+                raise
+
+    return {
+        "ok": True,
+        "local_file": str(local_path),
+        "size_bytes": local_size,
+        "sha256": local_sha256,
+        "target": rel_target,
+        "drive": active_drive,
+        "final_path": final_path,
+        "backup_path": bak_path if had_existing else None,
+        "staging_path": stage_path,
+        "is_winpe": is_winpe,
+        "mounted_by_us": bool(mount_info["mounted_by_us"]),
+        "mount_method": mount_info["mount_method"],
+        "unmounted": unmounted,
+        "upload": upload_res,
+        "verified_new_sha256": verified_new_sha,
+        "verified_final_sha256": verified_final_sha,
+        "rebooted": rebooted,
+        "reboot_cmd": reboot_cmd,
+    }
+
+
+def cmd_push_boot(args: argparse.Namespace) -> int:
+    cb = _make_progress_printer("PUSH-BOOT") if getattr(args, "progress", False) else None
+    try:
+        with SerialVLinkTransport(args.dev) as tr:
+            ctl = VLinkClient(tr)
+            report = push_boot(
+                ctl,
+                args.local_file,
+                target=args.target,
+                drive=args.drive,
+                reboot=args.reboot,
+                timeout_s=args.timeout,
+                chunk_size=args.chunk_size,
+                progress_cb=cb,
+            )
+    except (FileNotFoundError, ValueError, VLinkError) as exc:
+        if args.json:
+            print(json.dumps({"ok": False, "error": str(exc)}, indent=2))
+        else:
+            print(f"[PUSH-BOOT] ERROR: {exc}", file=sys.stderr)
+        return 1
+
+    if args.json:
+        print(json.dumps(report, indent=2))
+    else:
+        print(
+            f"[PUSH-BOOT] OK {report['local_file']} -> {report['final_path']} "
+            f"({report['size_bytes']} B, sha256={report['sha256']}, "
+            f"winpe={report['is_winpe']}, mount={report['mount_method']}, "
+            f"unmounted={report['unmounted']}, rebooted={report['rebooted']})"
+        )
+    return 0
+
+
 def build_test_vhdx_commands(
     parent_vhdx: str,
     diff_vhdx: str,
@@ -925,13 +1598,17 @@ def cmd_kd_bridge(args: argparse.Namespace) -> int:
 
 
 def build_parser() -> argparse.ArgumentParser:
+    default_vlink_dev = discover_usbmodem_dev("ASIWIN_VLINK_DEV", "3", DEFAULT_VLINK_DEV)
+    default_sac_dev = discover_usbmodem_dev("ASIWIN_SAC_DEV", "2", DEFAULT_SAC_DEV)
+    default_kd_dev = discover_usbmodem_dev("ASIWIN_KD_DEV", "2", DEFAULT_KD_DEV)
+
     ap = argparse.ArgumentParser(
         description="AsiWin Host <-> Windows 11 ARM64 VLink Bridge CLI ('VLNK' framed protocol)."
     )
     ap.add_argument(
         "--dev",
-        default=DEFAULT_VLINK_DEV,
-        help=f"VLink USB-C CDC TTY device (default: {DEFAULT_VLINK_DEV})",
+        default=default_vlink_dev,
+        help=f"VLink USB-C CDC TTY device (default: {default_vlink_dev})",
     )
     ap.add_argument("--json", action="store_true", help="Emit JSON output where supported")
     sub = ap.add_subparsers(dest="subcmd", required=True)
@@ -970,6 +1647,22 @@ def build_parser() -> argparse.ArgumentParser:
     p_swap.add_argument("--reboot", action="store_true", help="Reboot Windows cleanly after install")
     p_swap.add_argument("--force", action="store_true", help="Force reboot if --reboot is set")
 
+    p_pb = sub.add_parser(
+        "push-boot",
+        help="Atomically deploy boot.bin, boot.wim, or any WINESP file over VLink with SHA-256 verification",
+    )
+    p_pb.add_argument("local_file", help="Local boot payload file (e.g. boot.bin or boot.wim)")
+    p_pb.add_argument(
+        "--target",
+        default="m1n1\\boot.bin",
+        help="Relative WINESP destination path or preset (default: m1n1\\boot.bin; e.g. sources\\boot.wim, boot.bin, boot.wim)",
+    )
+    p_pb.add_argument("--drive", default="S:", help="Temporary drive letter for WINESP mount (default: S:)")
+    p_pb.add_argument("--reboot", action="store_true", help="Cleanly reboot guest after verified atomic swap")
+    p_pb.add_argument("--timeout", type=float, default=180.0, help="Remote command timeout in seconds (default: 180)")
+    p_pb.add_argument("--chunk-size", type=int, default=VLINK_DEFAULT_CHUNK)
+    p_pb.add_argument("--progress", action="store_true", help="Print upload throughput & ETA to stderr")
+
     p_vhdx = sub.add_parser("test-vhdx", help="Create 1-shot Differencing VHDX and arm BCD bootsequence")
     p_vhdx.add_argument("--parent", default="C:\\AsiWin\\golden.vhdx", help="Golden parent VHDX path")
     p_vhdx.add_argument("--diff", default="C:\\AsiWin\\test_diff.vhdx", help="1-shot differencing VHDX path")
@@ -985,13 +1678,13 @@ def build_parser() -> argparse.ArgumentParser:
     p_rb.add_argument("--reboot", action="store_true", help="Reboot into Golden {default} OS")
 
     p_sac = sub.add_parser("sac", help="Connect to Windows EMS/SAC serial console")
-    p_sac.add_argument("--sac-dev", default=DEFAULT_SAC_DEV)
+    p_sac.add_argument("--sac-dev", default=default_sac_dev)
     p_sac.add_argument("--cmd", default=None, help="Send one non-interactive SAC command and print reply")
     p_sac.add_argument("--timeout", type=float, default=3.0)
     p_sac.add_argument("--baud", type=int, default=115200)
 
     p_kd = sub.add_parser("kd-bridge", help="Bridge USB-C KD serial port to local TCP socket for WinDbg")
-    p_kd.add_argument("--kd-dev", default=DEFAULT_KD_DEV)
+    p_kd.add_argument("--kd-dev", default=default_kd_dev)
     p_kd.add_argument("--listen", default="127.0.0.1:50000", help="Local TCP bind address (host:port)")
     p_kd.add_argument("--baud", type=int, default=115200)
 
@@ -1008,6 +1701,7 @@ def main(argv: list[str] | None = None) -> int:
         "download": cmd_download,
         "diag": cmd_diag,
         "swap-driver": cmd_swap_driver,
+        "push-boot": cmd_push_boot,
         "test-vhdx": cmd_test_vhdx,
         "rollback": cmd_rollback,
         "sac": cmd_sac,

@@ -1,4 +1,5 @@
 #!/usr/bin/env python3
+# SPDX-License-Identifier: MIT
 """
 AsiWin Rapid Driver Development Cycle Orchestrator (`tools/dev_driver_cycle.py`).
 
@@ -49,35 +50,85 @@ DEFAULT_PROXY_DEV = vlink_ctl.discover_usbmodem_dev(
 # Canonical mapping from driver target name -> (driver_dir_name, is_boot_critical)
 DRIVER_CATALOG: dict[str, tuple[str | None, bool]] = {
     "appleans": ("apple-ans", True),
-    "applepower": ("apple-power", False),
-    "appleagx": ("apple-agx", False),
-    "appleagxvkicd": ("apple-agx-vk", False),
-    "appleaudio": ("apple-audio", False),
     "appleinput": ("apple-input", False),
-    "applecamera": ("apple-camera", False),
+    "applepower": ("apple-power", False),
+    "applexhci": ("apple-xhci", False),
+    "appleaudio": ("apple-audio", False),
     "applewlanbt": ("apple-wlan-bt", False),
+    "applebt": ("apple-wlan-bt", False),
+    "appleagx": ("apple-agx", False),
+    "appleagxwddm": ("apple-agx-wddm", False),
+    "appleagxvkicd": ("apple-agx-vk", False),
+    "applecamera": ("apple-camera", False),
+    "appleane": ("apple-ane", False),
+    "applemedia": ("apple-media", False),
     "asiwinagent": (None, False),
 }
 
 CANONICAL_NAMES: dict[str, str] = {
     "appleans": "AppleAns",
     "apple-ans": "AppleAns",
-    "applepower": "ApplePower",
-    "apple-power": "ApplePower",
-    "appleagx": "AppleAgx",
-    "apple-agx": "AppleAgx",
-    "appleagxvkicd": "AppleAgxVkIcd",
-    "apple-agx-vk": "AppleAgxVkIcd",
-    "appleaudio": "AppleAudio",
-    "apple-audio": "AppleAudio",
     "appleinput": "AppleInput",
     "apple-input": "AppleInput",
-    "applecamera": "AppleCamera",
-    "apple-camera": "AppleCamera",
+    "applepower": "ApplePower",
+    "apple-power": "ApplePower",
+    "applexhci": "AppleXhci",
+    "apple-xhci": "AppleXhci",
+    "appleaudio": "AppleAudio",
+    "apple-audio": "AppleAudio",
     "applewlanbt": "AppleWlanBt",
     "apple-wlan-bt": "AppleWlanBt",
+    "applebt": "AppleBt",
+    "apple-bt": "AppleBt",
+    "appleagx": "AppleAgx",
+    "apple-agx": "AppleAgx",
+    "appleagxwddm": "AppleAgxWddm",
+    "apple-agx-wddm": "AppleAgxWddm",
+    "appleagxvkicd": "AppleAgxVkIcd",
+    "apple-agx-vk": "AppleAgxVkIcd",
+    "applecamera": "AppleCamera",
+    "apple-camera": "AppleCamera",
+    "appleane": "AppleAne",
+    "apple-ane": "AppleAne",
+    "applemedia": "AppleMedia",
+    "apple-media": "AppleMedia",
     "asiwinagent": "AsiWinAgent",
+    "asiwin-agent": "AsiWinAgent",
 }
+
+# Hardware profiles using 30-bit x2r10g10b10 panels (require --hw30 in m2_win_inspect.py)
+HW30_PROFILES: frozenset[str] = frozenset(
+    {
+        "mac16_1",
+        "mac16_5",
+        "mac16_6",
+        "mac16_7",
+        "mac16_8",
+        "mac16_12",
+        "mac16_13",
+        "j715",
+        "t8132",
+        "t6040",
+        "t6041",
+    }
+)
+
+
+def normalize_profile(profile: str | None) -> str | None:
+    """Normalize a Mac model / SoC profile string (e.g. 'Mac16,13' -> 'mac16_13')."""
+    if profile is None:
+        return None
+    s = str(profile).strip()
+    if not s:
+        return None
+    norm = re.sub(r"[^a-z0-9]+", "_", s.lower()).strip("_")
+    return norm or None
+
+
+def is_hw30_profile(profile: str | None) -> bool:
+    """Return True if the normalized profile uses 30-bit x2r10g10b10 hardware framebuffer."""
+    norm = normalize_profile(profile)
+    return bool(norm and norm in HW30_PROFILES)
 
 
 def normalize_driver_list(raw_drivers: list[str]) -> list[str]:
@@ -160,6 +211,8 @@ class DriverCycleOrchestrator:
         mode: str = "auto",
         vlink_dev: str = DEFAULT_VLINK_DEV,
         proxy_dev: str = DEFAULT_PROXY_DEV,
+        profile: str | None = None,
+        soc: str | None = None,
         signed_root: Path = DEFAULT_SIGNED_ROOT,
         stage_dir: str = "C:\\AsiWinStage",
         parent_vhdx: str = "C:\\AsiWin\\golden.vhdx",
@@ -182,6 +235,7 @@ class DriverCycleOrchestrator:
         self.mode = resolve_deploy_mode(mode, self.drivers)
         self.vlink_dev = vlink_dev
         self.proxy_dev = proxy_dev
+        self.profile = normalize_profile(profile or soc)
         self.signed_root = Path(signed_root)
         self.stage_dir = stage_dir.rstrip("\\")
         self.parent_vhdx = parent_vhdx
@@ -393,9 +447,14 @@ class DriverCycleOrchestrator:
             "--dev",
             self.proxy_dev,
             "--crash-triage",
+            "--all-cpus",
             "--json",
             "--no-fb",
         ]
+        if self.profile:
+            cmd.extend(["--profile", self.profile])
+            if is_hw30_profile(self.profile):
+                cmd.append("--hw30")
         rc, out = self._run_cmd(cmd, W11_ROOT)
         try:
             return json.loads(out)
@@ -500,6 +559,7 @@ class DriverCycleOrchestrator:
             "timestamp_utc": dt.datetime.now(dt.timezone.utc).isoformat(timespec="seconds"),
             "drivers": self.drivers,
             "mode": self.mode,
+            "profile": self.profile,
             "dry_run": self.dry_run,
             "ok": ok,
             "rolled_back": rolled_back,
@@ -509,6 +569,9 @@ class DriverCycleOrchestrator:
 
 
 def build_parser() -> argparse.ArgumentParser:
+    default_vlink_dev = vlink_ctl.discover_usbmodem_dev("ASIWIN_VLINK_DEV", "3", DEFAULT_VLINK_DEV)
+    default_proxy_dev = vlink_ctl.discover_usbmodem_dev("ASIWIN_M1N1_DEV", "1", DEFAULT_PROXY_DEV)
+
     ap = argparse.ArgumentParser(
         description="Orchestrate unit-test -> incremental WDK build -> VLink upload -> deploy -> asiwin_diag -> auto-rollback."
     )
@@ -524,8 +587,18 @@ def build_parser() -> argparse.ArgumentParser:
         default="auto",
         help="Deployment mode: 'hotswap' (pnputil), 'vhdx' (1-shot diff VHDX), or 'auto' (vhdx for AppleAns, hotswap otherwise)",
     )
-    ap.add_argument("--dev", default=DEFAULT_VLINK_DEV, help=f"VLink serial device (default: {DEFAULT_VLINK_DEV})")
-    ap.add_argument("--proxy-dev", default=DEFAULT_PROXY_DEV, help=f"m1n1 proxy device for crash triage (default: {DEFAULT_PROXY_DEV})")
+    ap.add_argument(
+        "--profile",
+        default=None,
+        help="Target Mac/SoC profile for crash triage (e.g. mac14_2, mac16_13, t8132, t6041; default: legacy M2 auto)",
+    )
+    ap.add_argument(
+        "--soc",
+        default=None,
+        help="Optional SoC alias for --profile (e.g. t8112, t8132, t6040, t6041)",
+    )
+    ap.add_argument("--dev", default=default_vlink_dev, help=f"VLink serial device (default: {default_vlink_dev})")
+    ap.add_argument("--proxy-dev", default=default_proxy_dev, help=f"m1n1 proxy device for crash triage (default: {default_proxy_dev})")
     ap.add_argument("--signed-root", default=str(DEFAULT_SIGNED_ROOT))
     ap.add_argument("--stage-dir", default="C:\\AsiWinStage")
     ap.add_argument("--parent-vhdx", default="C:\\AsiWin\\golden.vhdx")
@@ -553,6 +626,8 @@ def main(argv: list[str] | None = None) -> int:
         mode=args.mode,
         vlink_dev=args.dev,
         proxy_dev=args.proxy_dev,
+        profile=args.profile,
+        soc=args.soc,
         signed_root=Path(args.signed_root),
         stage_dir=args.stage_dir,
         parent_vhdx=args.parent_vhdx,

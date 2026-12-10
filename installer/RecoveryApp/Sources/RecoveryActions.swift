@@ -529,7 +529,7 @@ enum RecoveryActions {
                 username: username,
                 password: password,
                 maxPasswordPrompts: 2,
-                timeoutSeconds: 300,
+                timeoutSeconds: 600,
                 onLogChunk: { line in onLog("  [kmutil] \(line)") }
             )
             guard kmRes.succeeded else {
@@ -556,7 +556,7 @@ enum RecoveryActions {
                 username: username,
                 password: password,
                 maxPasswordPrompts: 2,
-                timeoutSeconds: 300,
+                timeoutSeconds: 600,
                 onLogChunk: { line in onLog("  [kmutil] \(line)") }
             )
             guard kmRes.succeeded else {
@@ -681,6 +681,27 @@ enum RecoveryActions {
 
     private static func finalizeVolume(volumeURL: URL, onLog: (String) -> Void) throws {
         let fm = FileManager.default
+        let volumePath = volumeURL.path
+
+        // 0. Re-remount target System volume read-write right after kmutil configure-boot
+        //    (kmutil can remount the target volume read-only during boot object enrollment)
+        let remountRes = try PTYProcessRunner.runStandard(
+            executable: mountPath,
+            arguments: ["-u", "-w", volumePath],
+            timeoutSeconds: 30
+        )
+        onLog("[CMD] \(mountPath) -u -w \(volumePath) -> exit \(remountRes.exitCode)")
+        if !remountRes.succeeded {
+            if !fm.isWritableFile(atPath: volumePath) {
+                throw RecoveryError.remountFailed(
+                    volumePath: volumePath,
+                    detail: remountRes.combinedOutput.trimmingCharacters(in: .whitespacesAndNewlines)
+                )
+            }
+            onLog("[WARN] post-kmutil mount -u -w returned \(remountRes.exitCode), but volume is already writable; continuing.")
+        } else {
+            onLog("[OK] Target System volume remounted read-write for finalization.")
+        }
 
         // 1. Disable .IAPhysicalMedia so next boot launches the enrolled Stage 1 instead of Recovery GUI
         let iapmActive = volumeURL.appendingPathComponent(".IAPhysicalMedia")

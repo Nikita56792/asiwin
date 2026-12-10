@@ -1344,6 +1344,28 @@ public enum SafetyPolicy {
         ))
         commands.append(PlannedCommand(
             stage: .injectDrivers,
+            description: "Копирование pure-WinPE скрипта Phase-2 (\(Phase2DeployGenerator.phase2CmdScriptFileName)) в AsiWinStaging на \(stagingVolName)",
+            executable: "/bin/cp",
+            arguments: [
+                "\(stagingMetaDirectory)/\(Phase2DeployGenerator.phase2CmdScriptFileName)",
+                "/Volumes/\(stagingVolName)/AsiWinStaging/\(Phase2DeployGenerator.phase2CmdScriptFileName)"
+            ],
+            requiresRoot: true,
+            destructive: true
+        ))
+        commands.append(PlannedCommand(
+            stage: .injectDrivers,
+            description: "Копирование pure-WinPE скрипта Phase-2 (\(Phase2DeployGenerator.phase2CmdScriptFileName)) в корень \(stagingVolName)",
+            executable: "/bin/cp",
+            arguments: [
+                "\(stagingMetaDirectory)/\(Phase2DeployGenerator.phase2CmdScriptFileName)",
+                "/Volumes/\(stagingVolName)/\(Phase2DeployGenerator.phase2CmdScriptFileName)"
+            ],
+            requiresRoot: true,
+            destructive: true
+        ))
+        commands.append(PlannedCommand(
+            stage: .injectDrivers,
             description: "Копирование Unattend.xml (FinishSetup / OOBE) на \(stagingVolName)",
             executable: "/bin/cp",
             arguments: [

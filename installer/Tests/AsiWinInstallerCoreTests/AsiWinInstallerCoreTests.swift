@@ -1,3 +1,24 @@
+// SPDX-License-Identifier: MIT
+// Copyright (c) 2026 AsiWin Project Contributors
+//
+// Permission is hereby granted, free of charge, to any person obtaining a copy
+// of this software and associated documentation files (the "Software"), to deal
+// in the Software without restriction, including without limitation the rights
+// to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+// copies of the Software, and to permit persons to whom the Software is
+// furnished to do so, subject to the following conditions:
+//
+// The above copyright notice and this permission notice shall be included in
+// all copies or substantial portions of the Software.
+//
+// THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+// IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+// FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+// AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+// LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+// OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+// SOFTWARE.
+
 import Foundation
 import Testing
 @testable import AsiWinInstallerCore
@@ -2317,9 +2338,11 @@ struct AsiWinInstallerCoreTests {
         #expect(ps1.contains("NOT Dirty"))
         #expect(ps1.contains("wpeutil.exe reboot"))
 
-        // Validate generated startnet.cmd guards WinPE-PowerShell cleanly
+        // Validate generated startnet.cmd launches live VLink agent if present and guards WinPE-PowerShell cleanly
         let startnet = Phase2DeployGenerator.renderWinPEStartnetCmd()
         #expect(startnet.contains("wpeinit"))
+        #expect(startnet.contains("if exist \"X:\\AsiWin\\AsiWinAgent.exe\""))
+        #expect(startnet.contains("start \"\" /B X:\\AsiWin\\AsiWinAgent.exe --console"))
         #expect(startnet.contains("PS_EXE"))
         #expect(startnet.contains("ASIWIN_DEPLOY.json"))
 
@@ -3147,5 +3170,219 @@ struct AsiWinInstallerCoreTests {
 
         let unattend = Phase2DeployGenerator.renderUnattendXml(manifest: manifest)
         #expect(unattend.contains("regsvr32.exe /s C:\\AsiWin\\AppleMediaMft.dll"))
+    }
+
+    @Test func winPEStartnetLaunchesLiveVLinkAgentCleanly() throws {
+        let startnet = Phase2DeployGenerator.renderWinPEStartnetCmd()
+        let wpeinitRange = try #require(startnet.range(of: "wpeinit"))
+        let guardRange = try #require(startnet.range(of: "if exist \"X:\\AsiWin\\AsiWinAgent.exe\""))
+        let launchRange = try #require(startnet.range(of: "start \"\" /B X:\\AsiWin\\AsiWinAgent.exe --console"))
+        let deployRange = try #require(startnet.range(of: "ASIWIN_DEPLOY.json"))
+
+        // Order: wpeinit -> optional X:\AsiWin\AsiWinAgent.exe launch -> ASIWIN_DEPLOY.json discovery
+        #expect(wpeinitRange.upperBound < guardRange.lowerBound)
+        #expect(guardRange.upperBound < launchRange.lowerBound)
+        #expect(launchRange.upperBound < deployRange.lowerBound)
+
+        // Backward compatibility when AsiWinAgent.exe is absent: no error/else inside the agent guard block
+        let agentBlock = String(startnet[guardRange.lowerBound..<deployRange.lowerBound])
+        #expect(!agentBlock.contains("ERROR"))
+        #expect(!agentBlock.contains("else"))
+        #expect(startnet.contains("PS_EXE"))
+        #expect(startnet.contains("asiwin_phase2_deploy.ps1"))
+    }
+
+    @Test("startnet.cmd checks PowerShell availability and falls back cleanly to pure-WinPE asiwin_phase2_deploy.cmd when powershell.exe is absent")
+    func winPEStartnetFallsBackToPureCmdWhenPowerShellAbsent() throws {
+        let startnet = Phase2DeployGenerator.renderWinPEStartnetCmd()
+
+        // Pure ASCII + CRLF line endings for WinPE cmd.exe
+        #expect(startnet.utf8.allSatisfy { $0 < 0x80 })
+        #expect(startnet.contains("\r\n"))
+
+        // Checks both fixed PS_EXE path and PATH via `where powershell.exe >nul 2>&1`
+        #expect(startnet.contains("where powershell.exe >nul 2>&1"))
+        #expect(startnet.contains("set \"HAS_PS=0\""))
+        #expect(startnet.contains("if \"!HAS_PS!\"==\"1\""))
+
+        // Preserves PowerShell deployer when powershell.exe + .ps1 are both present
+        #expect(startnet.contains("if exist \"%%D:\\AsiWinStaging\\asiwin_phase2_deploy.ps1\""))
+        #expect(startnet.contains("if exist \"%%D:\\asiwin_phase2_deploy.ps1\""))
+        #expect(startnet.contains("\"!PS_EXE!\" -NoProfile -ExecutionPolicy Bypass -File \"%%D:\\AsiWinStaging\\asiwin_phase2_deploy.ps1\""))
+
+        // Falls back cleanly to pure-WinPE asiwin_phase2_deploy.cmd when powershell.exe is absent
+        let psRange = try #require(startnet.range(of: "asiwin_phase2_deploy.ps1"))
+        let cmdStageRange = try #require(startnet.range(of: "call \"%%D:\\AsiWinStaging\\asiwin_phase2_deploy.cmd\""))
+        let cmdRootRange = try #require(startnet.range(of: "call \"%%D:\\asiwin_phase2_deploy.cmd\""))
+        #expect(psRange.upperBound < cmdStageRange.lowerBound)
+        #expect(cmdStageRange.upperBound < cmdRootRange.lowerBound)
+
+        // Must NOT hard-fail solely because WinPE-PowerShell is absent
+        #expect(!startnet.contains("WinPE-PowerShell component missing"))
+    }
+
+    @Test("Pure-WinPE asiwin_phase2_deploy.cmd has zero powershell/findstr calls, enforces macOS/APFS/ISC/Recovery safety, bakes manifest values, and runs all DISM/bcdboot/chkdsk steps")
+    func pureWinPEPhase2DeployCmdSafetyAndCompleteness() throws {
+        let win11Guid = "11111111-2222-3333-4444-555555555511"
+        let winEspGuid = "EEEEEEEE-2222-3333-4444-5555555555E5"
+        let tmpGuid = "AAAAAAAA-2222-3333-4444-5555555555AA"
+        let stubGuid = "A51A5100-2222-3333-4444-5555555555A5"
+
+        var opts = InstallOptions()
+        opts.selectedWimIndex = 6
+        let m4Hw = HardwareSnapshot(
+            modelIdentifier: "Mac16,13",
+            serialNumber: "M4WINPE01",
+            cpuBrand: "Apple M4",
+            architecture: "arm64",
+            ramBytes: 24 * gib,
+            macOSVersion: "15.4",
+            macOSBuild: "24E248",
+            socProfile: HardwareInspector.mapSoCProfile(modelIdentifier: "Mac16,13", cpuBrand: "Apple M4"),
+            sipStatus: "enabled",
+            fileVaultEnabled: false,
+            onACPower: true,
+            batteryPercent: 100,
+            localSnapshotsCount: 0,
+            primaryContainer: makeContainer(totalGiB: 500, freeGiB: 200),
+            wimlibPath: nil,
+            qemuImgPath: nil
+        )
+        let manifest = Phase2DeployGenerator.makeDeployManifest(
+            hardware: m4Hw,
+            image: WindowsImageInfo(
+                path: "/tmp/Win11_25H2_ARM64.iso",
+                fileName: "Win11_25H2_ARM64.iso",
+                kind: .iso,
+                fileSizeBytes: 6_500 * mib,
+                isARM64Verified: true,
+                magicSummary: "UDF ISO"
+            ),
+            options: opts,
+            win11PartitionGuid: win11Guid,
+            winEspPartitionGuid: winEspGuid,
+            asiWinTmpPartitionGuid: tmpGuid,
+            asiWinStubPartitionGuid: stubGuid
+        )
+
+        let cmd = Phase2DeployGenerator.renderPhase2WinPEDeployCmd(manifest: manifest)
+        let lower = cmd.lowercased()
+
+        // 1. Pure ASCII + CRLF + ZERO forbidden non-WinPE commands (no powershell, pwsh, findstr, tee, where)
+        #expect(cmd.utf8.allSatisfy { $0 < 0x80 })
+        #expect(cmd.contains("\r\n"))
+        #expect(!lower.contains("powershell.exe"))
+        #expect(!lower.contains("powershell"))
+        #expect(!lower.contains("pwsh"))
+        #expect(!lower.contains("findstr"))
+        #expect(!lower.contains("tee "))
+
+        // 2. Baked-in manifest constants (zero JSON parsing required in WinPE)
+        #expect(cmd.contains("set \"EXPECTED_WIN11_GUID=\(win11Guid)\""))
+        #expect(cmd.contains("set \"EXPECTED_WINESP_GUID=\(winEspGuid)\""))
+        #expect(cmd.contains("set \"EXPECTED_TMP_GUID=\(tmpGuid)\""))
+        #expect(cmd.contains("set \"EXPECTED_STUB_GUID=\(stubGuid)\""))
+        #expect(cmd.contains("set \"BOARD_MODEL=Mac16,13\""))
+        #expect(cmd.contains("set \"BOARD_ID=j715\""))
+        #expect(cmd.contains("set \"EDITION_INDEX=6\""))
+        #expect(cmd.contains("set \"IMAGE_REL_PATH=AsiWinStaging\\sources\\install.wim\""))
+        #expect(cmd.contains("set \"BOOT_BIN_NAME=asiwin-t8132-boot.bin\""))
+
+        // 3. Strict macOS / APFS / iSCPreboot / Recovery / HFS+ / CoreStorage partition protection
+        #expect(cmd.contains("7C3457EF-0000-11AA-AA11-00306543ECAC")) // Apple APFS
+        #expect(cmd.contains("69646961-6700-11AA-AA11-00306543ECAC")) // Apple APFS ISC / iSCPreboot
+        #expect(cmd.contains("52637672-7900-11AA-AA11-00306543ECAC")) // Apple APFS Recovery
+        #expect(cmd.contains("426F6F74-0000-11AA-AA11-00306543ECAC")) // Apple_Boot
+        #expect(cmd.contains("48465300-0000-11AA-AA11-00306543ECAC")) // Apple HFS+
+        #expect(cmd.contains("53746F72-6167-11AA-AA11-00306543ECAC")) // Apple CoreStorage
+        #expect(cmd.contains("EBD0A0A2-B9E5-4433-87C0-68B6B72699C7")) // Microsoft Basic Data allowlist for WIN11
+        #expect(cmd.contains("C12A7328-F81F-11D2-BA4B-00A0C93EC93B")) // EFI System Partition for WINESP
+        #expect(cmd.contains("ASIWIN_TMP"))
+        #expect(cmd.contains("Macintosh"))
+        #expect(cmd.contains("Recovery"))
+        #expect(cmd.contains("Preboot"))
+        #expect(cmd.contains("if not \"%WIN11_MATCHES%\"==\"1\""))
+        #expect(cmd.contains("if not \"%WINESP_MATCHES%\"==\"1\""))
+
+        // 4. Native 4Kn NTFS format, DISM apply & driver inject, firmware, Unattend.xml, SetupComplete.cmd,
+        //    single-entry Vulkan ICD, 4-entry UEFI BCD, chkdsk + dirty query, completion marker & reboot
+        #expect(cmd.contains("diskpart.exe /s"))
+        #expect(cmd.contains("format fs=ntfs quick unit=4096 label=\"WIN11\""))
+        #expect(cmd.contains("assign letter=W"))
+        #expect(cmd.contains("assign letter=S"))
+        #expect(cmd.contains("dism.exe /Apply-Image /ImageFile:\"%IMAGE_PATH%\" /Index:%EDITION_INDEX% /ApplyDir:W:\\"))
+        #expect(cmd.contains("dism.exe /Image:W:\\ /Add-Driver /Driver:\"%DRIVERS_DIR%\" /Recurse /ForceUnsigned"))
+        #expect(cmd.contains("W:\\Windows\\System32\\drivers\\brcm"))
+        #expect(cmd.contains("W:\\Windows\\System32\\drivers\\AppleWlanBt\\firmware\\brcm"))
+        #expect(cmd.contains("W:\\Windows\\System32\\drivers\\AppleFirmware"))
+        #expect(cmd.contains("W:\\Windows\\Panther\\Unattend.xml"))
+        #expect(cmd.contains("W:\\Windows\\Setup\\Scripts\\SetupComplete.cmd"))
+        #expect(cmd.contains("reg.exe load HKLM\\ASIWIN_OFFLINE_VK"))
+        #expect(cmd.contains("bcdboot.exe W:\\Windows /s S: /f UEFI"))
+        #expect(cmd.contains("bcdedit.exe /store \"%BCD_STORE%\" /set {default} hypervisorlaunchtype off"))
+        #expect(cmd.contains("bcdedit.exe /store \"%BCD_STORE%\" /set {default} testsigning on"))
+        #expect(cmd.contains("bcdedit.exe /store \"%BCD_STORE%\" /set {default} nointegritychecks on"))
+        #expect(cmd.contains("S:\\m1n1\\boot.bin"))
+        #expect(cmd.contains("AsiWin Rescue WinPE"))
+        #expect(cmd.contains("chkdsk.exe W: /f /x"))
+        #expect(cmd.contains("fsutil.exe dirty query W:"))
+        #expect(cmd.contains("NOT Dirty"))
+        #expect(cmd.contains("ASIWIN_PHASE2_COMPLETE.json"))
+        #expect(cmd.contains("S:\\EFI\\ASIWIN\\phase2_complete.flag"))
+        #expect(cmd.contains("wpeutil.exe reboot"))
+
+        // 5. Staging & live GPT GUID patching integration
+        let fm = FileManager.default
+        let tmp = fm.temporaryDirectory.appendingPathComponent("asiwin-phase2-cmd-\(UUID().uuidString)", isDirectory: true)
+        let fakeHome = tmp.appendingPathComponent("home", isDirectory: true)
+        let fakeMeta = tmp.appendingPathComponent("meta", isDirectory: true)
+        try fm.createDirectory(at: fakeHome, withIntermediateDirectories: true)
+        try fm.createDirectory(at: fakeMeta, withIntermediateDirectories: true)
+        defer { try? fm.removeItem(at: tmp) }
+
+        let plan = try #require(SafetyPolicy.computeAutoPartitionPlan(container: makeContainer(totalGiB: 500, freeGiB: 200), requestedWinGiB: nil, autoSelect: true))
+        let artifacts = try StagingReclaimManager.installSupportArtifacts(
+            hardware: m4Hw,
+            plan: plan,
+            options: opts,
+            homeDirectory: fakeHome,
+            stagingMetaDirectory: fakeMeta
+        )
+        #expect(fm.fileExists(atPath: artifacts.phase2DeployCmdScriptURL.path))
+        let stagedCmd = try String(contentsOf: artifacts.phase2DeployCmdScriptURL, encoding: .utf8)
+        #expect(!stagedCmd.lowercased().contains("powershell"))
+        #expect(!stagedCmd.lowercased().contains("findstr"))
+        #expect(stagedCmd.contains(Phase2DeployGenerator.placeholderWin11Guid))
+
+        let cmds = SafetyPolicy.buildExecutionPlan(hardware: m4Hw, image: nil, plan: plan, assets: nil, options: opts)
+        #expect(cmds.contains { $0.stage == .injectDrivers && $0.arguments.contains("/Volumes/ASIWIN_TMP/AsiWinStaging/asiwin_phase2_deploy.cmd") })
+        #expect(cmds.contains { $0.stage == .injectDrivers && $0.arguments.contains("/Volumes/ASIWIN_TMP/asiwin_phase2_deploy.cmd") })
+        for planned in cmds {
+            #expect(SafetyPolicy.validateCommandSafety(planned), "Planned command failed SafetyPolicy: \(planned.renderedCommandLine)")
+        }
+
+        let privScript = InstallPipeline.renderPrivilegedScript(
+            plannedCommands: cmds,
+            options: opts,
+            physicalDisk: "disk0",
+            apfsPhysicalStore: "disk0s2",
+            stagingMetaDirectory: fakeMeta.path
+        )
+        #expect(privScript.contains("asiwin_phase2_deploy.cmd"))
+
+        // 6. Verify strict WinPE batch static linter (tools/lint_winpe_cmd.py) passes with 0 issues when available
+        let repoRootURL = URL(fileURLWithPath: #filePath)
+            .deletingLastPathComponent() // AsiWinInstallerCoreTests
+            .deletingLastPathComponent() // Tests
+            .deletingLastPathComponent() // installer
+            .deletingLastPathComponent() // repo root
+        let repoLinter = repoRootURL.appendingPathComponent("tools/lint_winpe_cmd.py").path
+        if fm.fileExists(atPath: repoLinter) {
+            let lintRes = HardwareInspector.runReadOnlyCommand(
+                "/usr/bin/python3",
+                arguments: [repoLinter, artifacts.phase2DeployCmdScriptURL.path]
+            )
+            #expect(lintRes.exitCode == 0, "lint_winpe_cmd.py failed: \(lintRes.stdout)\n\(lintRes.stderr)")
+        }
     }
 }

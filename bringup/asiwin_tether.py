@@ -412,7 +412,8 @@ DEFAULT_SOC_SPECS: dict[str, dict[str, Any]] = {
             "isp": {"base": "0x48c000000", "size": "0x3ff0000"},
             "ave": {"base": "0x421100000", "size": "0x45c000"},
         },
-        "vram_framebuffer": None,
+        # Live Mac16,13 (J715AP / T8132) verified DCP framebuffer (2880x1864, stride 11520 -> 0x1480000 B)
+        "vram_framebuffer": {"base": 0x103E0BB0000, "size": 0x1480000},
         "pram": None,
         "low_ram_reserve": 256 * MIB,       # iBoot + m1n1 + ADT safety floor
         "top_ram_reserve": 512 * MIB,       # Display VRAM + PRAM + SPTM/TZ carveout at top of 16 GiB
