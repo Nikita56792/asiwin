@@ -13,7 +13,6 @@
 #include <Uefi.h>
 #include <Guid/FdtHob.h>
 #include <IndustryStandard/Acpi.h>
-#include <IndustryStandard/Bmp.h>
 #include <Protocol/AcpiTable.h>
 #include <Protocol/Cpu.h>
 #include <Protocol/GraphicsOutput.h>
@@ -455,12 +454,10 @@ ReadEl2AwflFlags (
   }
 
   //
-  // Low bits [3:1] mirror HV_WIN_FLAG_{XHCI,ANS,MTP} directly for M4 dynamic gating
-  // of XHC2, ANS0, and AINP (staying 0x00 for safe RAM-only --flags 0x0 boots).
   // Dynamic optional-device ACPI bits live in [23:16] so existing --flags 0x7FF WinPE
-  // boots remain 100% safe (opt-in bits == 0) by default.
+  // boots remain 100% safe (Requested == 0) by default.
   //
-  Requested = Flgl & ASI_ACPI_AWFL_ALL_MASK;
+  Requested = Flgl & ASI_ACPI_AWFL_ALL_OPTIN;
 
   //
   // Optional UEFI NVRAM override (AsiWinDeviceMask, UINT32 under gAsiWinTokenSpaceGuid).
@@ -479,44 +476,32 @@ ReadEl2AwflFlags (
                                              &NvMask
                                              );
     if (!EFI_ERROR (Status) && (NvSize == sizeof (NvMask))) {
-      Requested |= (NvMask & (ASI_ACPI_AWFL_ALL_MASK & ~ASI_ACPI_AWFL_XHC0));
+      Requested |= (NvMask & (ASI_ACPI_AWFL_ALL_OPTIN & ~ASI_ACPI_AWFL_XHC0));
     }
   }
 
   //
-  // Stage-2 safety interlock: only expose a gated ACPI device when EL2 also mapped
-  // its backing Stage-2 MMIO region (bits 1, 2, 3, 4, 7, 8, 9, 10 in HV_WIN_FLAGS).
+  // Stage-2 safety interlock: only expose an optional ACPI device when EL2 also mapped
+  // its backing Stage-2 MMIO region (bits 4, 7, 8, 9, 10 in HV_WIN_FLAGS).
   //
   Allowed = 0;
-  if (((Requested & ASI_ACPI_AWFL_XHC2) != 0) && ((Flgl & ASI_EL2_FLGL_XHCI) != 0)) {
-    Allowed |= ASI_ACPI_AWFL_XHC2;
-  }
-
-  if (((Requested & ASI_ACPI_AWFL_ANS) != 0) && ((Flgl & ASI_EL2_FLGL_ANS) != 0)) {
-    Allowed |= ASI_ACPI_AWFL_ANS;
-  }
-
-  if (((Requested & ASI_ACPI_AWFL_INPUT) != 0) && ((Flgl & ASI_EL2_FLGL_MTP) != 0)) {
-    Allowed |= ASI_ACPI_AWFL_INPUT;
-  }
-
-  if (((Requested & ASI_ACPI_AWFL_AGX) != 0) && ((Flgl & ASI_EL2_FLGL_AGX) != 0)) {
+  if (((Requested & ASI_ACPI_AWFL_AGX) != 0) && ((Flgl & (1U << 4)) != 0)) {
     Allowed |= ASI_ACPI_AWFL_AGX;
   }
 
-  if (((Requested & ASI_ACPI_AWFL_POWER) != 0) && ((Flgl & ASI_EL2_FLGL_POWER) != 0)) {
+  if (((Requested & ASI_ACPI_AWFL_POWER) != 0) && ((Flgl & (1U << 7)) != 0)) {
     Allowed |= ASI_ACPI_AWFL_POWER;
   }
 
-  if (((Requested & ASI_ACPI_AWFL_AUDIO) != 0) && ((Flgl & ASI_EL2_FLGL_AUDIO) != 0)) {
+  if (((Requested & ASI_ACPI_AWFL_AUDIO) != 0) && ((Flgl & (1U << 8)) != 0)) {
     Allowed |= ASI_ACPI_AWFL_AUDIO;
   }
 
-  if (((Requested & ASI_ACPI_AWFL_CAMERA) != 0) && ((Flgl & ASI_EL2_FLGL_CAMERA) != 0)) {
+  if (((Requested & ASI_ACPI_AWFL_CAMERA) != 0) && ((Flgl & (1U << 9)) != 0)) {
     Allowed |= ASI_ACPI_AWFL_CAMERA;
   }
 
-  if (((Requested & ASI_ACPI_AWFL_EXT_DP) != 0) && ((Flgl & ASI_EL2_FLGL_EXT_DP) != 0)) {
+  if (((Requested & ASI_ACPI_AWFL_EXT_DP) != 0) && ((Flgl & (1U << 10)) != 0)) {
     Allowed |= ASI_ACPI_AWFL_EXT_DP;
   }
 
@@ -534,16 +519,19 @@ ReadEl2AwflFlags (
   }
 
   //
-  // Standalone USB-C Port 0 (XHC0) safety interlock:
-  //   - Hard-refuse whenever EL2 VUART/tether is active (SENR_CAP_VUART_PL011).
-  //   - Require HV_WIN_FLAG_XHCI (FLGL bit 1) AND explicit EL2 standalone Port 0
-  //     confirmation via SCAP bit 9 (SENR_CAP_STANDALONE_XHC0) OR
-  //     (FLGL bit 11 standalone + FLGL bit 21 AWFL_XHC0).
+  // USB-C Port 0 (XHC0) safety interlock:
+  //   - Require HV_WIN_FLAG_XHCI (FLGL bit 1) AND explicit EL2 confirmation:
+  //       * SENR_CAP_XHC0_LIVE (SCAP bit 10): EL2 verified Port 0 is NOT the active
+  //         uartproxy USB-C tether (e.g. Mac16,13 M4 Air where tether is on usb-drd1)
+  //         and mapped usb-drd0 + bypassed dart-usb0 + mapped SPI 740, OR
+  //       * Standalone cable-free mode (VUART inactive) with SENR_CAP_STANDALONE_XHC0
+  //         or explicit AWFL_XHC0 + FLGL standalone.
   //
-  if (((Scap & SENR_CAP_VUART_PL011) == 0) &&
-      ((Flgl & ASI_EL2_FLGL_XHCI) != 0) &&
-      (((Scap & SENR_CAP_STANDALONE_XHC0) != 0) ||
-       (((Requested & ASI_ACPI_AWFL_XHC0) != 0) && ((Flgl & ASI_EL2_FLGL_STANDALONE) != 0))))
+  if (((Flgl & ASI_EL2_FLGL_XHCI) != 0) &&
+      (((Scap & SENR_CAP_XHC0_LIVE) != 0) ||
+       (((Scap & SENR_CAP_VUART_PL011) == 0) &&
+        (((Scap & SENR_CAP_STANDALONE_XHC0) != 0) ||
+         (((Requested & ASI_ACPI_AWFL_XHC0) != 0) && ((Flgl & ASI_EL2_FLGL_STANDALONE) != 0))))))
   {
     Allowed |= ASI_ACPI_AWFL_XHC0;
   }
@@ -588,7 +576,7 @@ PatchDsdtAwflFlags (
     return FALSE;
   }
 
-  NewVal = ASI_ACPI_AWFL_MARKER | (AwflMask & ASI_ACPI_AWFL_ALL_MASK);
+  NewVal = ASI_ACPI_AWFL_MARKER | (AwflMask & ASI_ACPI_AWFL_ALL_OPTIN);
   for (Idx = 36; Idx + sizeof (AwflPattern) <= TableLen; Idx++) {
     if (CompareMem (&Bytes[Idx], AwflPattern, sizeof (AwflPattern)) == 0) {
       WriteUnaligned32 ((UINT32 *)(Bytes + Idx + 6), NewVal);
@@ -753,17 +741,6 @@ ApplyDynamicFdtTopology (
         Topo->clusters[1].cluster_id = 1U;
         Topo->clusters[1].ncores     = 10U - ECores10;
         Topo->clusters[1].mpidr_base = BaseMpidr + (UINT64)ECores10;
-      } else if ((CpuCount == 9U) && (SocTarget == ASI_SOC_T8132)) {
-        Topo->nclusters              = 2U;
-        Topo->clusters[0]            = ETmpl;
-        Topo->clusters[0].cluster_id = 0U;
-        Topo->clusters[0].ncores     = 5U;
-        Topo->clusters[0].mpidr_base = BaseMpidr + 0ULL;
-
-        Topo->clusters[1]            = PTmpl;
-        Topo->clusters[1].cluster_id = 1U;
-        Topo->clusters[1].ncores     = 4U;
-        Topo->clusters[1].mpidr_base = BaseMpidr + 5ULL;
       } else if (CpuCount == 8U) {
         Topo->nclusters              = 2U;
         Topo->clusters[0]            = ETmpl;
@@ -1412,51 +1389,26 @@ AllocateAgbpBackingPool (
 }
 
 typedef struct {
-  BOOLEAN                    Active;
-  UINT32                     ChipId;
-  CONST asi_agx_soc_desc_t   *SocDesc;
-  UINT8                      *SsdtBuf;
-  UINTN                      SsdtLen;
-  UINT64                     AgbpBase;
-  UINT32                     AgbpCrc32;
-  UINT32                     GfxAscGsiv;
-  BOOLEAN                    HasBootFb;
-  UINT64                     BootFbBase;
-  UINT64                     BootFbSize;
-  UINT32                     HwCoreMask;
-  UINT32                     ActiveCores;
+  BOOLEAN               Active;
+  UINT8                 *SsdtBuf;
+  UINTN                 SsdtLen;
+  UINT64                AgbpBase;
+  UINT32                AgbpCrc32;
+  UINT32                GfxAscGsiv;
+  BOOLEAN               HasBootFb;
+  UINT64                BootFbBase;
+  UINT64                BootFbSize;
+  UINT32                HwCoreMask;
+  UINT32                ActiveCores;
 } ASI_AGX_WDDM_RESULT;
 
 STATIC
-UINT32
-AsiSocTargetToChipId (
-  IN UINT32  SocTarget
-  )
-{
-  switch (SocTarget) {
-    case ASI_SOC_T8112:
-      return ASI_AGX_T8112_CHIP_ID;
-    case ASI_SOC_T8132:
-      return ASI_AGX_T8132_CHIP_ID;
-    case ASI_SOC_T6040:
-      return ASI_AGX_T6040_CHIP_ID;
-    case ASI_SOC_T6041:
-      return ASI_AGX_T6041_CHIP_ID;
-    default:
-      return 0U;
-  }
-}
-
-STATIC
 BOOLEAN
-PrepareAgxWddm (
+PrepareT8112AgxWddm (
   IN  VOID                 *FdtBase,
-  IN  UINT32               SocTarget,
   OUT ASI_AGX_WDDM_RESULT  *Result
   )
 {
-  UINT32                     ExpectedChipId;
-  CONST asi_agx_soc_desc_t   *Desc;
   ARM_HVC_ARGS               Hvc;
   UINT64                     InfoPa;
   UINT64                     InfoSize;
@@ -1485,16 +1437,14 @@ PrepareAgxWddm (
 
   ZeroMem (Result, sizeof (*Result));
 
-  ExpectedChipId = AsiSocTargetToChipId (SocTarget);
-  Desc           = asi_agx_soc_desc_by_chip_id (ExpectedChipId);
-  if ((Desc == NULL) || !AsiAgxEl2HvcAvailable ()) {
+  if (!AsiAgxEl2HvcAvailable ()) {
     return FALSE;
   }
 
   //
   // Query EL2 HV_WIN_HVC_AGX_INFO (0xC6000034) subfunction 0 (HEADER).
   // Default boots without HV_WIN_FLAG_AGX_WDDM return NOT_READY (-1), so
-  // AppleAgx KMDOD boots remain 100% untouched.
+  // AppleAgx 1.0.0.10 KMDOD boots remain 100% untouched.
   //
   ZeroMem (&Hvc, sizeof (Hvc));
   Hvc.Arg0 = ASI_HV_WIN_HVC_AGX_INFO;
@@ -1512,16 +1462,15 @@ PrepareAgxWddm (
   if ((InfoPa == 0ULL) ||
       ((InfoPa & (ASI_AGX_PAGE_SIZE - 1ULL)) != 0ULL) ||
       (InfoSize != ASI_AGX_INFO_SIZE) ||
-      (InfoChipId != Desc->chip_id) ||
+      (InfoChipId != ASI_AGX_T8112_CHIP_ID) ||
       ((InfoFlags & (ASI_AGX_INFO_FLAG_INITDATA_READY | ASI_AGX_INFO_FLAG_CARVEOUTS_WB)) !=
        (ASI_AGX_INFO_FLAG_INITDATA_READY | ASI_AGX_INFO_FLAG_CARVEOUTS_WB)))
   {
     AcpiPrintLine (
-      "[ASIWIN-ACPI] ERROR: AGX_WDDM HVC header invalid (pa=0x%lx sz=%lu chip=0x%x expected=0x%x flags=0x%x)\r\n",
+      "[ASIWIN-ACPI] ERROR: AGX_WDDM HVC header invalid (pa=0x%lx sz=%lu chip=0x%x flags=0x%x)\r\n",
       InfoPa,
       InfoSize,
       InfoChipId,
-      Desc->chip_id,
       InfoFlags
       );
     return FALSE;
@@ -1548,9 +1497,9 @@ PrepareAgxWddm (
     HvcCarveouts[Idx].flags        = (UINT32)((UINT64)Hvc.Arg3 & 0xFFFFFFFFULL);
   }
 
-  Rc = asi_agx_validate_carveouts_for_chip (HvcCarveouts, Desc->chip_id);
+  Rc = asi_agx_validate_carveouts (HvcCarveouts);
   if (Rc != ASI_AGX_WDDM_OK) {
-    AcpiPrintLine ("[ASIWIN-ACPI] ERROR: AGX_WDDM carveouts validation failed (chip=0x%x rc=%d)\r\n", Desc->chip_id, Rc);
+    AcpiPrintLine ("[ASIWIN-ACPI] ERROR: AGX_WDDM carveouts validation failed (rc=%d)\r\n", Rc);
     return FALSE;
   }
 
@@ -1591,7 +1540,7 @@ PrepareAgxWddm (
   //
   InvalidateDataCacheRange ((VOID *)(UINTN)InfoPa, ASI_AGX_INFO_SIZE);
   CopyMem (&InfoCopy, (CONST VOID *)(UINTN)InfoPa, sizeof (InfoCopy));
-  Rc = asi_agx_validate_handoff_info_for_chip (&InfoCopy, Desc->chip_id);
+  Rc = asi_agx_validate_handoff_info (&InfoCopy);
   if (Rc != ASI_AGX_WDDM_OK) {
     AcpiPrintLine ("[ASIWIN-ACPI] ERROR: AGG1 info page @ 0x%lx failed validation (rc=%d)\r\n", InfoPa, Rc);
     return FALSE;
@@ -1603,13 +1552,12 @@ PrepareAgxWddm (
   }
 
   if ((InfoCopy.ps_gfx_pa != 0ULL) &&
-      ((InfoCopy.ps_gfx_pa & ~(ASI_AGX_PAGE_SIZE - 1ULL)) != Desc->pmgr_base))
+      ((InfoCopy.ps_gfx_pa & ~(ASI_AGX_PAGE_SIZE - 1ULL)) != ASI_AGX_T8112_PMGR_BASE))
   {
     AcpiPrintLine (
-      "[ASIWIN-ACPI] ERROR: Unexpected %a ps_gfx_pa 0x%lx (expected page 0x%lx)\r\n",
-      Desc->label,
+      "[ASIWIN-ACPI] ERROR: Unexpected T8112 ps_gfx_pa 0x%lx (expected page 0x%lx)\r\n",
       InfoCopy.ps_gfx_pa,
-      Desc->pmgr_base
+      ASI_AGX_T8112_PMGR_BASE
       );
     return FALSE;
   }
@@ -1631,9 +1579,9 @@ PrepareAgxWddm (
   FbSize = 0ULL;
   HaveFb = DiscoverAgxBootFramebuffer (FdtBase, &FbBase, &FbSize);
   if (HaveFb) {
-    if (asi_agx_ranges_overlap (FbBase, FbSize, Desc->asc_base, Desc->asc_size) ||
-        asi_agx_ranges_overlap (FbBase, FbSize, Desc->sgx_base, Desc->sgx_size) ||
-        asi_agx_ranges_overlap (FbBase, FbSize, Desc->pmgr_base, Desc->pmgr_size))
+    if (asi_agx_ranges_overlap (FbBase, FbSize, ASI_AGX_T8112_ASC_BASE, ASI_AGX_T8112_ASC_SIZE) ||
+        asi_agx_ranges_overlap (FbBase, FbSize, ASI_AGX_T8112_SGX_BASE, ASI_AGX_T8112_SGX_SIZE) ||
+        asi_agx_ranges_overlap (FbBase, FbSize, ASI_AGX_T8112_PMGR_BASE, ASI_AGX_T8112_PMGR_SIZE))
     {
       HaveFb = FALSE;
     }
@@ -1717,13 +1665,12 @@ PrepareAgxWddm (
   // and flush DC CVAC to Point of Coherency.
   //
   ZeroMem (&AgbpHdr, sizeof (AgbpHdr));
-  Rc = asi_agx_build_agbp_header_page_for_chip (
+  Rc = asi_agx_build_agbp_header_page (
          (VOID *)(UINTN)AgbpBase,
          (size_t)ASI_AGBP_V1_HEADER_SIZE,
          AgbpBase,
          GuestMemBase,
          PhysMemTop,
-         Desc->chip_id,
          &AgbpHdr
          );
   if (Rc != ASI_AGX_WDDM_OK) {
@@ -1736,7 +1683,7 @@ PrepareAgxWddm (
   ArmDataSynchronizationBarrier ();
 
   //
-  // Build dynamic ACPI 6.5 SSDT ("TxxxxAGX") defining \_SB.AGX0 (_HID = "APG2xxxx").
+  // Build dynamic ACPI 6.5 SSDT ("T8112AGX") defining \_SB.AGX0 (_HID = "APG28112").
   //
   ZeroMem (&SsdtCfg, sizeof (SsdtCfg));
   CopyMem (SsdtCfg.carveouts, InfoCopy.carveouts, sizeof (SsdtCfg.carveouts));
@@ -1752,17 +1699,15 @@ PrepareAgxWddm (
     return FALSE;
   }
 
-  SsdtLen = asi_agx_build_wddm_ssdt_for_chip (SsdtBuf, ASI_AGX_WDDM_SSDT_CAP, &SsdtCfg, Desc->chip_id);
+  SsdtLen = asi_agx_build_wddm_ssdt (SsdtBuf, ASI_AGX_WDDM_SSDT_CAP, &SsdtCfg);
   if (SsdtLen <= 0) {
-    AcpiPrintLine ("[ASIWIN-ACPI] ERROR: Failed to build %a SSDT AML (rc=%ld)\r\n", Desc->oem_table_id, SsdtLen);
+    AcpiPrintLine ("[ASIWIN-ACPI] ERROR: Failed to build T8112AGX SSDT AML (rc=%ld)\r\n", SsdtLen);
     FreePool (SsdtBuf);
     gBS->FreePages (AgbpBase, EFI_SIZE_TO_PAGES (ASI_AGBP_V1_RESERVATION_SIZE));
     return FALSE;
   }
 
   Result->Active      = TRUE;
-  Result->ChipId      = Desc->chip_id;
-  Result->SocDesc     = Desc;
   Result->SsdtBuf     = SsdtBuf;
   Result->SsdtLen     = (UINTN)SsdtLen;
   Result->AgbpBase    = AgbpBase;
@@ -1774,45 +1719,6 @@ PrepareAgxWddm (
   Result->HwCoreMask  = InfoCopy.hw_core_mask;
   Result->ActiveCores = InfoCopy.active_cores;
   return TRUE;
-}
-
-STATIC
-BOOLEAN
-Cam0OverlapsRange (
-  IN CONST asi_soc_topology  *Topo,
-  IN UINT64                  Base,
-  IN UINT64                  Size
-  )
-{
-  UINT32  StubIdx;
-
-  if ((Topo == NULL) || (Size == 0ULL)) {
-    return FALSE;
-  }
-
-  for (StubIdx = 0U; StubIdx < Topo->nstubs; StubIdx++) {
-    CONST asi_device_stub  *Stub = &Topo->stubs[StubIdx];
-
-    if ((Stub->name == NULL) ||
-        (Stub->name[0] != 'C') || (Stub->name[1] != 'A') ||
-        (Stub->name[2] != 'M') || (Stub->name[3] != '0'))
-    {
-      continue;
-    }
-
-    if (asi_agx_ranges_overlap (Stub->mmio_base, Stub->mmio_size, Base, Size) ||
-        asi_agx_ranges_overlap (Stub->mmio2_base, Stub->mmio2_size, Base, Size) ||
-        asi_agx_ranges_overlap (Stub->mmio3_base, Stub->mmio3_size, Base, Size) ||
-        asi_agx_ranges_overlap (Stub->mmio4_base, Stub->mmio4_size, Base, Size) ||
-        asi_agx_ranges_overlap (Stub->mmio5_base, Stub->mmio5_size, Base, Size) ||
-        asi_agx_ranges_overlap (Stub->mmio6_base, Stub->mmio6_size, Base, Size) ||
-        asi_agx_ranges_overlap (Stub->mmio7_base, Stub->mmio7_size, Base, Size))
-    {
-      return TRUE;
-    }
-  }
-
-  return FALSE;
 }
 
 STATIC
@@ -1835,145 +1741,6 @@ InstallBlob (
   }
 
   return Status;
-}
-
-STATIC
-BOOLEAN
-TryInstallOptionalBgrt (
-  IN EFI_ACPI_TABLE_PROTOCOL  *AcpiTable,
-  IN VOID                     *FdtBase
-  )
-{
-  //
-  // Optional lightweight ACPI 6.5 BGRT (Status = NOT_DISPLAYED; pattern referenced
-  // from OpenBootBootLogoDxe, Copyright (c) 2026 Sasha Kot, BSD-2-Clause-Patent):
-  // only activates when EL2 / FDT passes /chosen/asiwin,bgrt-bmp = <u64 phys_addr,
-  // u64 byte_size> pointing to a valid 24-bit uncompressed bottom-up BMP.
-  // Zero overhead no-op on default boots.
-  //
-  INT32                                        ChosenOffset;
-  CONST VOID                                   *Prop;
-  INT32                                        PropLen;
-  UINT64                                       BmpPhys;
-  UINT64                                       BmpSize;
-  CONST BMP_IMAGE_HEADER                       *Hdr;
-  UINT64                                       RowBytes;
-  UINT64                                       PixelBytes;
-  UINT32                                       LogoW;
-  UINT32                                       LogoH;
-  EFI_GRAPHICS_OUTPUT_PROTOCOL                 *Gop;
-  UINT32                                       ScreenW;
-  UINT32                                       ScreenH;
-  UINT32                                       OffsetX;
-  UINT32                                       OffsetY;
-  UINT64                                       CenterY;
-  EFI_PHYSICAL_ADDRESS                         ReclaimAddr;
-  UINTN                                        Pages;
-  EFI_ACPI_6_5_BOOT_GRAPHICS_RESOURCE_TABLE    Bgrt;
-  UINT8                                        Sum;
-  EFI_STATUS                                   Status;
-
-  if ((AcpiTable == NULL) || (FdtBase == NULL)) {
-    return FALSE;
-  }
-
-  ChosenOffset = FdtSubnodeOffset (FdtBase, 0, "chosen");
-  if (ChosenOffset < 0) {
-    return FALSE;
-  }
-
-  Prop = FdtGetProp (FdtBase, ChosenOffset, "asiwin,bgrt-bmp", &PropLen);
-  if ((Prop == NULL) || (PropLen != 16)) {
-    return FALSE;
-  }
-
-  BmpPhys = ReadBe64 ((CONST UINT8 *)Prop + 0);
-  BmpSize = ReadBe64 ((CONST UINT8 *)Prop + 8);
-  if ((BmpPhys == 0ULL) || (BmpSize < 54ULL) || (BmpSize > (4ULL * SIZE_1MB))) {
-    return FALSE;
-  }
-
-  Hdr = (CONST BMP_IMAGE_HEADER *)(UINTN)BmpPhys;
-  if ((Hdr->CharB != 'B') || (Hdr->CharM != 'M') ||
-      (Hdr->HeaderSize != 40U) || (Hdr->Planes != 1U) ||
-      (Hdr->BitPerPixel != 24U) || (Hdr->CompressionType != 0U) ||
-      (Hdr->ImageOffset != 54U) ||
-      (Hdr->PixelWidth == 0U) || (Hdr->PixelHeight == 0U) ||
-      ((INT32)Hdr->PixelWidth < 0) || ((INT32)Hdr->PixelHeight < 0) ||
-      (Hdr->PixelWidth > 0xFFFFU) || (Hdr->PixelHeight > 0xFFFFU) ||
-      ((UINT64)Hdr->Size != BmpSize))
-  {
-    return FALSE;
-  }
-
-  LogoW      = Hdr->PixelWidth;
-  LogoH      = Hdr->PixelHeight;
-  RowBytes   = (((UINT64)LogoW * 3ULL) + 3ULL) & ~3ULL;
-  PixelBytes = RowBytes * (UINT64)LogoH;
-  if (54ULL + PixelBytes > BmpSize) {
-    return FALSE;
-  }
-
-  Gop    = NULL;
-  Status = gBS->LocateProtocol (&gEfiGraphicsOutputProtocolGuid, NULL, (VOID **)&Gop);
-  if (EFI_ERROR (Status) || (Gop == NULL) || (Gop->Mode == NULL) || (Gop->Mode->Info == NULL)) {
-    return FALSE;
-  }
-
-  ScreenW = Gop->Mode->Info->HorizontalResolution;
-  ScreenH = Gop->Mode->Info->VerticalResolution;
-  if ((LogoW > ScreenW) || (LogoH > ScreenH)) {
-    return FALSE;
-  }
-
-  OffsetX = (ScreenW - LogoW) / 2U;
-  CenterY = ((UINT64)ScreenH * 45ULL) / 100ULL;
-  OffsetY = (CenterY < (LogoH / 2U)) ? 0U : (UINT32)(CenterY - (LogoH / 2U));
-
-  Pages       = EFI_SIZE_TO_PAGES ((UINTN)BmpSize);
-  ReclaimAddr = 0;
-  Status      = gBS->AllocatePages (AllocateAnyPages, EfiACPIReclaimMemory, Pages, &ReclaimAddr);
-  if (EFI_ERROR (Status) || (ReclaimAddr == 0)) {
-    return FALSE;
-  }
-
-  CopyMem ((VOID *)(UINTN)ReclaimAddr, (CONST VOID *)(UINTN)BmpPhys, (UINTN)BmpSize);
-
-  ZeroMem (&Bgrt, sizeof (Bgrt));
-  Bgrt.Header.Signature       = EFI_ACPI_6_5_BOOT_GRAPHICS_RESOURCE_TABLE_SIGNATURE;
-  Bgrt.Header.Length          = sizeof (Bgrt);
-  Bgrt.Header.Revision        = EFI_ACPI_6_5_BOOT_GRAPHICS_RESOURCE_TABLE_REVISION;
-  CopyMem (Bgrt.Header.OemId, "APPLE ", 6);
-  CopyMem (&Bgrt.Header.OemTableId, "ASIWINBG", 8);
-  Bgrt.Header.OemRevision     = 1;
-  Bgrt.Header.CreatorId       = SIGNATURE_32 ('A', 'S', 'I', 'A');
-  Bgrt.Header.CreatorRevision = 1;
-  Bgrt.Version                = EFI_ACPI_6_5_BGRT_VERSION;
-  Bgrt.Status                 = EFI_ACPI_6_5_BGRT_STATUS_NOT_DISPLAYED;
-  Bgrt.ImageType              = EFI_ACPI_6_5_BGRT_IMAGE_TYPE_BMP;
-  Bgrt.ImageAddress           = (UINT64)ReclaimAddr;
-  Bgrt.ImageOffsetX           = OffsetX;
-  Bgrt.ImageOffsetY           = OffsetY;
-
-  Sum                  = asi_acpi_checksum ((CONST UINT8 *)&Bgrt, sizeof (Bgrt));
-  Bgrt.Header.Checksum = (UINT8)(0U - Sum);
-
-  Status = InstallBlob (AcpiTable, "BGRT", &Bgrt, sizeof (Bgrt));
-  if (EFI_ERROR (Status)) {
-    gBS->FreePages (ReclaimAddr, Pages);
-    return FALSE;
-  }
-
-  AcpiPrintLine (
-    "[ASIWIN-ACPI] Installed optional BGRT (NOT_DISPLAYED, %ux%u @ (%u,%u), %luB @ 0x%lx)\r\n",
-    LogoW,
-    LogoH,
-    OffsetX,
-    OffsetY,
-    BmpSize,
-    (UINT64)ReclaimAddr
-    );
-  return TRUE;
 }
 
 STATIC
@@ -2089,9 +1856,6 @@ AsiWinAcpiDxeEntry (
   switch (SocTarget) {
     case ASI_SOC_T6041:
       ProfileName = "t6041-16c";
-      break;
-    case ASI_SOC_T6040:
-      ProfileName = "t6040-14c";
       break;
     case ASI_SOC_T8112:
       ProfileName = "t8112-8c";
@@ -2224,28 +1988,23 @@ AsiWinAcpiDxeEntry (
   FreePool (Buf);
 
   //
-  // Opt-in Phase-2 Apple Silicon (T8112/G14G, T8132/G16G, T6040/G16S, T6041/G16X)
-  // Borealis AppleAgxWddm handoff: active ONLY when EL2 HV_WIN_HVC_AGX_INFO (0xC6000034)
-  // reports WDDM ready for this chip_id. Default boots stay 100% untouched.
+  // Opt-in Phase-2 M2 (T8112 / G14G) Borealis AppleAgxWddm handoff:
+  // Active ONLY when EL2 HV_WIN_HVC_AGX_INFO (0xC6000034) reports WDDM ready
+  // (HV_WIN_FLAG_AGX_WDDM = 1 << 12). Default boots stay 100% untouched.
   //
   ZeroMem (&AgxWddm, sizeof (AgxWddm));
   AgxDsdtSuppressed = FALSE;
-  if (AsiSocTargetToChipId (SocTarget) != 0U) {
-    (VOID)PrepareAgxWddm (FdtBase, SocTarget, &AgxWddm);
+  if (SocTarget == ASI_SOC_T8112) {
+    (VOID)PrepareT8112AgxWddm (FdtBase, &AgxWddm);
     if (AgxWddm.Active) {
       //
       // Ensure legacy DSDT KMDOD AGX stays _STA=0x00 and never conflicts with
-      // SSDT AGX0. Also suppress CAM0 if simultaneously requested and any CAM0
-      // BAR overlaps AGX0 [8] external PMGR page.
+      // SSDT AGX0. Also suppress CAM0 if simultaneously requested because CAM0
+      // BAR1 (0x23B700000..0x23B717FFF) overlaps AGX0 [8] external PMGR page.
       //
       AwflMask &= ~ASI_ACPI_AWFL_AGX;
-      if (((AwflMask & ASI_ACPI_AWFL_CAMERA) != 0) &&
-          Cam0OverlapsRange (&Topo, AgxWddm.SocDesc->pmgr_base, AgxWddm.SocDesc->pmgr_size))
-      {
-        AcpiPrintLine (
-          "[ASIWIN-ACPI] WARNING: Masking CAM0 AWFL bit while AGX_WDDM owns PMGR 0x%lx\r\n",
-          AgxWddm.SocDesc->pmgr_base
-          );
+      if ((AwflMask & ASI_ACPI_AWFL_CAMERA) != 0) {
+        AcpiPrintLine ("[ASIWIN-ACPI] WARNING: Masking CAM0 AWFL bit while AGX_WDDM owns PMGR 0x23B700000\r\n");
         AwflMask &= ~ASI_ACPI_AWFL_CAMERA;
       }
     }
@@ -2286,11 +2045,7 @@ AsiWinAcpiDxeEntry (
     }
 
     if (AgxWddm.Active) {
-      AgxDsdtSuppressed = asi_agx_patch_dsdt_rename_legacy_agx0_for_chip (
-                            (uint8_t *)Dsdt,
-                            (size_t)DsdtSize,
-                            AgxWddm.ChipId
-                            );
+      AgxDsdtSuppressed = asi_agx_patch_dsdt_rename_legacy_agx0 ((uint8_t *)Dsdt, (size_t)DsdtSize);
       if (!AgxDsdtSuppressed) {
         AcpiPrintLine ("[ASIWIN-ACPI] ERROR: Legacy DSDT AGX0 marker not found; aborting WDDM SSDT to avoid AE_ALREADY_EXISTS\r\n");
         FreePool (AgxWddm.SsdtBuf);
@@ -2314,13 +2069,10 @@ AsiWinAcpiDxeEntry (
       Failed = TRUE;
     } else {
       AcpiPrintLine (
-        "[ASIWIN-ACPI] AGX_WDDM (%a cores=%u mask=0x%x): installed SSDT %a (%uB, _HID=%a, GSIV=%u, BootFB=%a 0x%lx+0x%lx), AGBP @ 0x%lx+0x%lx (crc=0x%08x)\r\n",
-        AgxWddm.SocDesc->label,
+        "[ASIWIN-ACPI] AGX_WDDM (T8112/G14G cores=%u mask=0x%x): installed SSDT T8112AGX (%uB, _HID=APG28112, GSIV=%u, BootFB=%a 0x%lx+0x%lx), AGBP @ 0x%lx+0x%lx (crc=0x%08x)\r\n",
         AgxWddm.ActiveCores,
         AgxWddm.HwCoreMask,
-        AgxWddm.SocDesc->oem_table_id,
         (UINT32)AgxWddm.SsdtLen,
-        AgxWddm.SocDesc->wddm_hid,
         AgxWddm.GfxAscGsiv,
         AgxWddm.HasBootFb ? "yes" : "no",
         AgxWddm.BootFbBase,
@@ -2333,8 +2085,6 @@ AsiWinAcpiDxeEntry (
 
     FreePool (AgxWddm.SsdtBuf);
   }
-
-  (VOID)TryInstallOptionalBgrt (AcpiTable, FdtBase);
 
   GicdResolved = 0;
   GicrResolved = 0;

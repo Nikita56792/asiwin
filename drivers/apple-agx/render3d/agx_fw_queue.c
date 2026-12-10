@@ -429,23 +429,15 @@ agx_fw_status_t agx_fw_ring_doorbell(agx_fw_queue_mgr_t *mgr,
         }
     }
 
-    /* Write RTKit inbox message: payload to INBOX0, endpoint to INBOX1 (or v6 doorbell) */
+    /* Write RTKit inbox message: payload to A2I_SEND0 (0x8800), endpoint to A2I_SEND1 (0x8808).
+     * Verified on live iop,ascwrap-v6 (T8132/T6040/T6041) as well as ascwrap-v4/v5:
+     * writing A2I_SEND1 commits the 128-bit mailbox entry and rings the ASC doorbell. */
     if (mgr->mmio.write64 != NULL) {
         if (!mgr->mmio.write64(mgr->mmio.ctx, inbox0, payload)) {
             return AGX_FW_ERR_DOORBELL_FAILED;
         }
-        if (is_v6) {
-            /* ascwrap-v6 commits doorbell via dedicated doorbell register + endpoint */
-            uint64_t v6_word = ((uint64_t)(endpoint & 0xFFu)) |
-                               (((uint64_t)channel & 0xFFu) << 8u) |
-                               ((payload & 0xFFFFFFFFULL) << 16u);
-            if (!mgr->mmio.write64(mgr->mmio.ctx, doorbell_reg, v6_word)) {
-                return AGX_FW_ERR_DOORBELL_FAILED;
-            }
-        } else {
-            if (!mgr->mmio.write64(mgr->mmio.ctx, inbox1, (uint64_t)(endpoint & 0xFFu))) {
-                return AGX_FW_ERR_DOORBELL_FAILED;
-            }
+        if (!mgr->mmio.write64(mgr->mmio.ctx, inbox1, (uint64_t)(endpoint & 0xFFu))) {
+            return AGX_FW_ERR_DOORBELL_FAILED;
         }
     } else if (mgr->mmio.write32 != NULL) {
         if (!mgr->mmio.write32(mgr->mmio.ctx, inbox0,

@@ -1,5 +1,5 @@
 /** @file
-  PlatformBootManagerLib for AsiWinPkg (QEMU virt EL2, M4 Max T6041, M4 Pro T6040, M4 T8132, M2 T8112).
+  PlatformBootManagerLib for AsiWinPkg (QEMU virt EL2, M4 Max T6041, M2 T8112).
 
   Attaches serial + GOP consoles, connects all drivers (PCI/NVMe, AppleAnsDxe,
   RamDiskDxe, PartitionDxe, FatDxe), automatically discovers and launches
@@ -83,8 +83,6 @@ AsiSocName (
   switch (Soc) {
     case ASI_SOC_T6041:
       return L"Apple M4 Max (T6041)";
-    case ASI_SOC_T6040:
-      return L"Apple M4 Pro (T6040)";
     case ASI_SOC_T8112:
       return L"Apple M2 (T8112)";
     case ASI_SOC_T8132:

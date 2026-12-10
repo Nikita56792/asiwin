@@ -866,11 +866,12 @@ static void test_soc_profiles(void)
     const ans_soc_profile_t *m4pro = ans_soc_lookup_chip_id(0x6040u);
     CHECK(m4pro != NULL);
     CHECK(m4pro->soc_id == ANS_SOC_T6040);
-    CHECK(m4pro->nvme_layout == ANS_LAYOUT_SPLIT_T8132);
+    CHECK(m4pro->nvme_layout == ANS_LAYOUT_UNIFIED);
     CHECK(m4pro->nvme_secure_bar == true);
     CHECK(m4pro->needs_ioq_workaround == true);
-    CHECK(m4pro->nvme_base == 0x44DCC0000ULL);
-    CHECK(m4pro->nvmmu_base == 0x40DCC0000ULL);
+    CHECK(m4pro->nvme_base == 0x44DCC0000ULL && m4pro->nvme_size == 0x60000u);
+    CHECK(m4pro->nvmmu_base == 0x44DCC0000ULL && m4pro->nvmmu_size == 0x60000u);
+    CHECK(m4pro->nvmmu_base == m4pro->nvme_base);
     CHECK(m4pro->asc_base == 0x409600000ULL);
     CHECK(m4pro->mbox_base == 0x409608000ULL);
     CHECK(m4pro->sart_base == 0x40DC50000ULL);
@@ -883,11 +884,12 @@ static void test_soc_profiles(void)
     const ans_soc_profile_t *m4max = ans_soc_lookup_chip_id(0x6041u);
     CHECK(m4max != NULL);
     CHECK(m4max->soc_id == ANS_SOC_T6041);
-    CHECK(m4max->nvme_layout == ANS_LAYOUT_SPLIT_T8132);
+    CHECK(m4max->nvme_layout == ANS_LAYOUT_UNIFIED);
     CHECK(m4max->nvme_secure_bar == true);
     CHECK(m4max->needs_ioq_workaround == true);
-    CHECK(m4max->nvme_base == 0x44DCC0000ULL);
-    CHECK(m4max->nvmmu_base == 0x40DCC0000ULL);
+    CHECK(m4max->nvme_base == 0x44DCC0000ULL && m4max->nvme_size == 0x60000u);
+    CHECK(m4max->nvmmu_base == 0x44DCC0000ULL && m4max->nvmmu_size == 0x60000u);
+    CHECK(m4max->nvmmu_base == m4max->nvme_base);
     CHECK(m4max->asc_base == 0x409600000ULL);
     CHECK(m4max->mbox_base == 0x409608000ULL);
     CHECK(m4max->sart_base == 0x40DC50000ULL);
@@ -899,16 +901,19 @@ static void test_soc_profiles(void)
     CHECK(ans_soc_lookup_acpi_hwid("ACPI\\APPL6041") == m4max);
     CHECK(ans_soc_lookup_acpi_hwid("appl6041") == m4max);
     CHECK(ans_soc_lookup_nvme_base(0x44DCC0000ULL) == m4max);
+    CHECK(ans_soc_lookup_nvme_base(0x40DCC0000ULL) == NULL);
 
     const ans_soc_profile_t *m4 = ans_soc_lookup_acpi_hwid("ACPI\\APPL8132");
     CHECK(m4 != NULL && m4->soc_id == ANS_SOC_T8132);
-    CHECK(m4->sart_version == 4u && m4->needs_ioq_workaround == true);
-    CHECK(m4->nvme_base == 0x4C5CC0000ULL);
-    CHECK(m4->nvmmu_base == 0x485CC0000ULL && m4->nvmmu_size == 0x60000u);
+    CHECK(m4->nvme_layout == ANS_LAYOUT_UNIFIED);
+    CHECK(m4->sart_version == 3u && m4->needs_ioq_workaround == true);
+    CHECK(m4->nvme_base == 0x4C5CC0000ULL && m4->nvme_size == 0x60000u);
+    CHECK(m4->nvmmu_base == 0x4C5CC0000ULL && m4->nvmmu_size == 0x60000u);
+    CHECK(m4->nvmmu_base == m4->nvme_base);
     CHECK(m4->asc_base == 0x481600000ULL && m4->mbox_base == 0x481608000ULL);
     CHECK(m4->sart_base == 0x485C50000ULL);
-    CHECK(ans_soc_lookup_nvme_base(0x485CC0000ULL) == m4);
     CHECK(ans_soc_lookup_nvme_base(0x4C5CC0000ULL) == m4);
+    CHECK(ans_soc_lookup_nvme_base(0x485CC0000ULL) == NULL);
 
     const ans_soc_profile_t *m2 = ans_soc_lookup_acpi_hwid("ACPI\\APPL8112");
     CHECK(m2 != NULL && m2->soc_id == ANS_SOC_T8112);
@@ -975,7 +980,7 @@ static void test_ipa_to_pa(void)
 }
 
 /* ==========================================================================
- * Test 3: SART v2 (M1), SART v3 (M2/M4 Max), and SART v4 (M4)
+ * Test 3: SART v2 (M1), SART v3 (M2/M4/M4 Pro/M4 Max), and SART v4 (+0x60/+0xc0)
  * ========================================================================== */
 
 static void test_sart_versions(void)
@@ -983,8 +988,8 @@ static void test_sart_versions(void)
     const uint32_t versions[3] = { 2u, 3u, 4u };
     const uint64_t test_addrs[3] = {
         0x8A0100000ULL,    /* 36-bit M1 PA */
-        0x10040000000ULL,  /* 42-bit M4 Max T6041 PA */
-        0x10050000000ULL   /* 42-bit M4 T8132 PA */
+        0x10040000000ULL,  /* 42-bit M4/M4 Max PA */
+        0x10050000000ULL   /* 42-bit SARTv4 PA */
     };
 
     for (size_t i = 0; i < 3; i++) {
@@ -1051,6 +1056,45 @@ static void test_sart_versions(void)
         CHECK(e.flags == 0u && e.paddr == 0ULL && e.size == 0ULL);
 
         mock_hw_destroy(&hw);
+    }
+
+    /* Explicit Apple M4 (T8132 / Mac16,13) live-ADT SARTv3 (+0x40/+0x80) regression check */
+    {
+        const ans_soc_profile_t *t8132 = ans_soc_get_profile(ANS_SOC_T8132);
+        CHECK(t8132 != NULL);
+        CHECK(t8132->sart_base == 0x485C50000ULL);
+        CHECK(t8132->sart_version == 3u);
+
+        mock_hw_t m4_hw;
+        mock_hw_init(&m4_hw, t8132, 0x10050000000ULL);
+        /* Pre-seed boot-chain SARTv3 slot 0 at +0x00 / +0x40 / +0x80 */
+        m4_hw.sart_regs[0x00 / 4] = 0xffu;
+        m4_hw.sart_regs[0x40 / 4] = (uint32_t)(0x10000000000ULL >> 12);
+        m4_hw.sart_regs[0x80 / 4] = 0x100u;
+
+        ans_sart_t m4_sart;
+        CHECK(ans_sart_init(&m4_sart, &g_mock_ops, &m4_hw, t8132->sart_version));
+        CHECK(m4_sart.version == 3u);
+        CHECK(m4_sart.config_offset == 0x00u);
+        CHECK(m4_sart.paddr_offset == 0x40u);
+        CHECK(m4_sart.size_offset == 0x80u);
+        CHECK(ans_sart_is_protected(&m4_sart, 0u));
+
+        const uint64_t m4_pa = 0x10050000000ULL;
+        const uint64_t m4_sz = 0x20000ULL; /* 128 KiB */
+        CHECK(ans_sart_add_allowed(&m4_sart, m4_pa, m4_sz));
+        CHECK(m4_hw.sart_regs[(0x00 + 4) / 4] == 0xffu);
+        CHECK(m4_hw.sart_regs[(0x40 + 4) / 4] == (uint32_t)(m4_pa >> 12));
+        CHECK(m4_hw.sart_regs[(0x80 + 4) / 4] == (uint32_t)(m4_sz >> 12));
+        /* Must NOT touch legacy SARTv4 (+0x60/+0xc0) offsets on T8132 */
+        CHECK(m4_hw.sart_regs[(0x60 + 4) / 4] == 0u);
+        CHECK(m4_hw.sart_regs[(0xc0 + 4) / 4] == 0u);
+
+        ans_sart_entry_t e;
+        CHECK(ans_sart_get_entry(&m4_sart, 1u, &e));
+        CHECK(e.flags == 0xffu && e.paddr == m4_pa && e.size == m4_sz);
+        CHECK(ans_sart_remove_allowed(&m4_sart, m4_pa, m4_sz));
+        mock_hw_destroy(&m4_hw);
     }
 
     /* Unsupported SART version rejected */
@@ -1332,7 +1376,9 @@ static void run_soc_nvmmu_cycle(ans_soc_id_t soc_id)
     CHECK(ctrl.stats.tcb_stat_nonzero >= 70u);
     CHECK(!ctrl.faulted);
 
-    /* Verify split-BAR isolation on M4 / M4 Max (never touch >= 0x10000 on ANS_BANK_NVME!) */
+    /* Verify unified-BAR bank routing across M1/M2/M4/M4 Pro/M4 Max:
+     * All live SoC profiles route Linear-SQ/NVMMU (>= 0x10000) through ANS_BANK_NVME
+     * (unified reg[9] on M4-series, unified reg[3] on M1/M2) with ZERO ANS_BANK_NVMMU hits! */
     if (profile->nvme_layout == ANS_LAYOUT_SPLIT_T8132) {
         CHECK(hw.nvme_bank_high_accesses == 0u);
         CHECK(hw.nvmmu_bank_accesses > 0u);
@@ -2661,6 +2707,167 @@ static void test_multi_queue_nvme_and_fallback(void)
 }
 
 /* ==========================================================================
+ * Test 15: M4 / M4 Pro / M4 Max Unified reg[9] Regression (Never Faulting reg[3])
+ * ========================================================================== */
+
+static uint32_t m4_strict_r32(void *ctx, ans_mmio_bank_t bank, uint32_t off)
+{
+    /* Accessing separate reg[3] (ANS_BANK_NVMMU) causes an immediate EL2 Data Abort /
+     * EL1 SError on live Apple M4 (Mac16,13 / T8132) silicon! */
+    CHECK(bank != ANS_BANK_NVMMU);
+    return mock_r32(ctx, bank, off);
+}
+
+static void m4_strict_w32(void *ctx, ans_mmio_bank_t bank, uint32_t off, uint32_t val)
+{
+    CHECK(bank != ANS_BANK_NVMMU);
+    mock_w32(ctx, bank, off, val);
+}
+
+static uint64_t m4_strict_r64(void *ctx, ans_mmio_bank_t bank, uint32_t off)
+{
+    CHECK(bank != ANS_BANK_NVMMU);
+    return mock_r64(ctx, bank, off);
+}
+
+static void m4_strict_w64(void *ctx, ans_mmio_bank_t bank, uint32_t off, uint64_t val)
+{
+    CHECK(bank != ANS_BANK_NVMMU);
+    mock_w64(ctx, bank, off, val);
+}
+
+static const ans_mmio_ops_t g_mock_ops_m4_strict = {
+    .read32   = m4_strict_r32,
+    .write32  = m4_strict_w32,
+    .read64   = m4_strict_r64,
+    .write64  = m4_strict_w64,
+    .barrier  = mock_barrier,
+    .stall_us = mock_stall,
+    .dma_wmb  = mock_dma_wmb,
+    .dma_rmb  = mock_dma_rmb,
+};
+
+static void test_m4_unified_reg9_regression(void)
+{
+    const uint64_t forbidden_t8132_reg3 = 0x485CC0000ULL;
+    const uint64_t forbidden_t604x_reg3 = 0x40DCC0000ULL;
+
+    /* 1. No SoC profile in the table may EVER reference faulting M4 reg[3] addresses */
+    size_t count = ans_soc_profile_count();
+    CHECK(count >= 7u);
+    for (size_t i = 0u; i < count; i++) {
+        const ans_soc_profile_t *p = ans_soc_profile_at(i);
+        CHECK(p != NULL);
+        CHECK(p->nvme_base  != forbidden_t8132_reg3 && p->nvme_base  != forbidden_t604x_reg3);
+        CHECK(p->nvmmu_base != forbidden_t8132_reg3 && p->nvmmu_base != forbidden_t604x_reg3);
+        CHECK(p->asc_base   != forbidden_t8132_reg3 && p->asc_base   != forbidden_t604x_reg3);
+        CHECK(p->mbox_base  != forbidden_t8132_reg3 && p->mbox_base  != forbidden_t604x_reg3);
+        CHECK(p->sart_base  != forbidden_t8132_reg3 && p->sart_base  != forbidden_t604x_reg3);
+    }
+
+    /* 2. Lookup by NVMe base rejects faulting reg[3] and resolves unified reg[9] */
+    CHECK(ans_soc_lookup_nvme_base(forbidden_t8132_reg3) == NULL);
+    CHECK(ans_soc_lookup_nvme_base(forbidden_t604x_reg3) == NULL);
+    CHECK(ans_soc_lookup_nvme_base(0x4C5CC0000ULL) == ans_soc_get_profile(ANS_SOC_T8132));
+    CHECK(ans_soc_lookup_nvme_base(0x44DCC0000ULL) == ans_soc_get_profile(ANS_SOC_T6041));
+
+    /* 3. Verify M1/M2 profiles remain 100% intact */
+    const ans_soc_profile_t *m1 = ans_soc_get_profile(ANS_SOC_T8103);
+    const ans_soc_profile_t *m2 = ans_soc_get_profile(ANS_SOC_T8112);
+    const ans_soc_profile_t *m2p = ans_soc_get_profile(ANS_SOC_T6020);
+    const ans_soc_profile_t *m2m = ans_soc_get_profile(ANS_SOC_T6021);
+    CHECK(m1 && m1->nvme_base == 0x27BCC0000ULL && m1->nvme_size == 0x40000u &&
+          m1->nvmmu_base == 0x27BCC0000ULL && !m1->needs_ioq_workaround);
+    CHECK(m2 && m2->nvme_base == 0x27BCC0000ULL && m2->nvme_size == 0x60000u &&
+          m2->nvmmu_base == 0x27BCC0000ULL && !m2->needs_ioq_workaround);
+    CHECK(m2p && m2p->nvme_base == 0x38BCC0000ULL && m2p->nvme_size == 0x40000u &&
+          m2p->nvmmu_base == 0x38BCC0000ULL && !m2p->needs_ioq_workaround);
+    CHECK(m2m && m2m->nvme_base == 0x38BCC0000ULL && m2m->nvme_size == 0x40000u &&
+          m2m->nvmmu_base == 0x38BCC0000ULL && !m2m->needs_ioq_workaround);
+
+    /* 4. Full strict-bank bring-up + I/O + IOQ workaround check for T8132 / T6040 / T6041 */
+    static const struct {
+        ans_soc_id_t soc_id;
+        uint64_t     expected_reg9;
+    } m4_cases[3] = {
+        { ANS_SOC_T8132, 0x4C5CC0000ULL },
+        { ANS_SOC_T6040, 0x44DCC0000ULL },
+        { ANS_SOC_T6041, 0x44DCC0000ULL },
+    };
+
+    for (size_t i = 0u; i < 3u; i++) {
+        const ans_soc_profile_t *p = ans_soc_get_profile(m4_cases[i].soc_id);
+        CHECK(p != NULL);
+        CHECK(p->nvme_layout == ANS_LAYOUT_UNIFIED);
+        CHECK(p->sart_version == 3u);
+        CHECK(p->needs_ioq_workaround == true);
+        CHECK(p->nvme_base  == m4_cases[i].expected_reg9);
+        CHECK(p->nvmmu_base == m4_cases[i].expected_reg9);
+        CHECK(p->nvme_size  == 0x60000u);
+        CHECK(p->nvmmu_size == 0x60000u);
+
+        mock_hw_t hw;
+        mock_hw_init(&hw, p, p->dram_base);
+
+        ans_rtkit_t rtk;
+        CHECK(ans_rtkit_attach_running(&rtk, &g_mock_ops_m4_strict, &hw));
+
+        ans_nvme_queue_t q[2];
+        memset(q, 0, sizeof(q));
+        q[ANS_QUEUE_ADMIN].depth = ANS_ADMIN_QUEUE_DEPTH;
+        q[ANS_QUEUE_ADMIN].sq  = mock_dram_alloc(&hw, 16384u, 16384u, &q[ANS_QUEUE_ADMIN].sq_pa);
+        q[ANS_QUEUE_ADMIN].cq  = mock_dram_alloc(&hw, 16384u, 16384u, &q[ANS_QUEUE_ADMIN].cq_pa);
+        q[ANS_QUEUE_ADMIN].tcb = mock_dram_alloc(&hw, 16384u, 16384u, &q[ANS_QUEUE_ADMIN].tcb_pa);
+        q[ANS_QUEUE_IO].depth = ANS_IO_QUEUE_DEPTH;
+        q[ANS_QUEUE_IO].sq  = mock_dram_alloc(&hw, 16384u, 16384u, &q[ANS_QUEUE_IO].sq_pa);
+        q[ANS_QUEUE_IO].cq  = mock_dram_alloc(&hw, 16384u, 16384u, &q[ANS_QUEUE_IO].cq_pa);
+        q[ANS_QUEUE_IO].tcb = mock_dram_alloc(&hw, 16384u, 16384u, &q[ANS_QUEUE_IO].tcb_pa);
+
+        ans_nvme_ctrl_t ctrl;
+        CHECK(ans_nvme_init(&ctrl, p, &g_mock_ops_m4_strict, &hw, &rtk, q) == ANS_NVME_OK);
+        CHECK(ans_nvme_enable(&ctrl, 100000u) == ANS_NVME_OK);
+        CHECK(ans_nvme_create_io_queues(&ctrl, 100000u) == ANS_NVME_OK);
+
+        /* Verify IOQ workaround writes (0x1208 / 0x1200) STILL ran on unified reg[9] */
+        CHECK(ctrl.ioq_workaround_applied == true);
+        CHECK(hw.nvme_ioq_workaround_cq_pa == q[ANS_QUEUE_IO].cq_pa);
+        CHECK(hw.nvme_ioq_workaround_sq_pa == q[ANS_QUEUE_IO].sq_pa);
+
+        /* Verify Linear-SQ + NVMMU registers all hit unified ANS_BANK_NVME (ZERO ANS_BANK_NVMMU) */
+        CHECK((hw.nvme_linear_sq_ctrl & ANS_NVME_LINEAR_SQ_EN) != 0u);
+        CHECK(hw.nvmmu_asq_tcb_pa == q[ANS_QUEUE_ADMIN].tcb_pa);
+        CHECK(hw.nvmmu_iosq_tcb_pa == q[ANS_QUEUE_IO].tcb_pa);
+        CHECK(hw.nvme_bank_high_accesses > 0u);
+        CHECK(hw.nvmmu_bank_accesses == 0u);
+
+        /* Issue an I/O write + readback + flush under strict no-reg[3] trap */
+        uint64_t wr_pa = 0, rd_pa = 0;
+        uint8_t *wr_va = mock_dram_alloc(&hw, 4096u, 4096u, &wr_pa);
+        uint8_t *rd_va = mock_dram_alloc(&hw, 4096u, 4096u, &rd_pa);
+        memset(wr_va, (int)(0xA0u + i), 4096u);
+        memset(rd_va, 0u, 4096u);
+
+        ans_nvme_sqe_t sqe;
+        ans_nvme_cqe_t cqe;
+        uint32_t tag = 0u;
+        CHECK(ans_nvme_alloc_tag(&ctrl, ANS_QUEUE_IO, &tag));
+        ans_nvme_build_rw_sqe(&sqe, true, 1u, 0ULL, 0u, wr_pa, 0ULL);
+        CHECK(ans_nvme_exec_sync(&ctrl, ANS_QUEUE_IO, tag, &sqe,
+                                 ANS_DMA_TO_DEVICE, 100000u, &cqe) == ANS_NVME_OK);
+
+        CHECK(ans_nvme_alloc_tag(&ctrl, ANS_QUEUE_IO, &tag));
+        ans_nvme_build_rw_sqe(&sqe, false, 1u, 0ULL, 0u, rd_pa, 0ULL);
+        CHECK(ans_nvme_exec_sync(&ctrl, ANS_QUEUE_IO, tag, &sqe,
+                                 ANS_DMA_FROM_DEVICE, 100000u, &cqe) == ANS_NVME_OK);
+        CHECK(memcmp(wr_va, rd_va, 4096u) == 0);
+        CHECK(hw.nvmmu_bank_accesses == 0u);
+
+        CHECK(ans_nvme_shutdown(&ctrl, 100000u) == ANS_NVME_OK);
+        mock_hw_destroy(&hw);
+    }
+}
+
+/* ==========================================================================
  * Main Entry
  * ========================================================================== */
 
@@ -2681,6 +2888,7 @@ int main(void)
     RUN_TEST(test_wave2_perf_optimizations);
     RUN_TEST(test_t6040_and_nsid1_write_guard);
     RUN_TEST(test_multi_queue_nvme_and_fallback);
+    RUN_TEST(test_m4_unified_reg9_regression);
     printf("=== ALL %u TESTS PASSED (%u assertions, 0 failures) ===\n",
            g_tests_run, g_assertions);
     return 0;

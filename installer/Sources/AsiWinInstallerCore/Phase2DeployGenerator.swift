@@ -1,3 +1,24 @@
+// SPDX-License-Identifier: MIT
+// Copyright (c) 2026 AsiWin Project Contributors
+//
+// Permission is hereby granted, free of charge, to any person obtaining a copy
+// of this software and associated documentation files (the "Software"), to deal
+// in the Software without restriction, including without limitation the rights
+// to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+// copies of the Software, and to permit persons to whom the Software is
+// furnished to do so, subject to the following conditions:
+//
+// The above copyright notice and this permission notice shall be included in
+// all copies or substantial portions of the Software.
+//
+// THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+// IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+// FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+// AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+// LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+// OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+// SOFTWARE.
+
 import Foundation
 
 // MARK: - ASIWIN_DEPLOY.json Schema (Two-Stage Native Phase-2 WinPE Handoff)
@@ -86,6 +107,7 @@ public struct AsiWinDeployManifest: Codable, Equatable, Sendable {
 public enum Phase2DeployGenerator {
     public static let deployManifestFileName = "ASIWIN_DEPLOY.json"
     public static let phase2ScriptFileName = "asiwin_phase2_deploy.ps1"
+    public static let phase2CmdScriptFileName = "asiwin_phase2_deploy.cmd"
     public static let unattendXmlFileName = "Unattend.xml"
     public static let startnetCmdFileName = "startnet.cmd"
     public static let phase2CompletionMarkerFileName = "ASIWIN_PHASE2_COMPLETE.json"
@@ -687,6 +709,7 @@ public enum Phase2DeployGenerator {
         & bcdedit.exe /store $bcdStore /set "{default}" testsigning on
         & bcdedit.exe /store $bcdStore /set "{default}" nointegritychecks on
         & bcdedit.exe /store $bcdStore /set "{default}" recoveryenabled no
+        & bcdedit.exe /store $bcdStore /set "{default}" bootmenupolicy Standard
         & bcdedit.exe /store $bcdStore /set "{bootmgr}" timeout 5
 
         # Mirror ASIBOOT0 payload to S:\\m1n1\\boot.bin for cable-free m1n1-dev chainloading (<ESP_UUID>;m1n1/boot.bin)
@@ -766,27 +789,692 @@ public enum Phase2DeployGenerator {
         """
     }
 
-    public static func renderWinPEStartnetCmd() -> String {
-        """
+    // MARK: - Pure-WinPE Native CMD Phase-2 Deployer (asiwin_phase2_deploy.cmd — ZERO PowerShell!)
+
+    private static func sanitizeCmdValue(_ raw: String) -> String {
+        let forbidden: Set<Character> = ["&", "|", "<", ">", "%", "!", "^", "\"", "\r", "\n", "(", ")"]
+        return String(raw.filter { $0.isASCII && !forbidden.contains($0) })
+    }
+
+    public static func renderPhase2WinPEDeployCmd(manifest: AsiWinDeployManifest) -> String {
+        let win11Guid = sanitizeCmdValue(normalizeGuid(manifest.win11PartitionGuid))
+        let winEspGuid = sanitizeCmdValue(normalizeGuid(manifest.winEspPartitionGuid))
+        let tmpGuid = sanitizeCmdValue(normalizeGuid(manifest.asiWinTmpPartitionGuid))
+        let stubGuid = sanitizeCmdValue(manifest.asiWinStubPartitionGuid.map { normalizeGuid($0) } ?? "")
+        let boardModel = sanitizeCmdValue(manifest.boardModel)
+        let boardId = sanitizeCmdValue(manifest.boardId)
+        let editionIndex = max(1, manifest.editionIndex)
+        let imageRelPath = sanitizeCmdValue(manifest.imageRelativePath.replacingOccurrences(of: "/", with: "\\"))
+        let bootBinName = sanitizeCmdValue(manifest.bootBinName)
+        let ramStr = String(format: "%.2f", manifest.ramGiB)
+
+        let script = """
         @echo off
-        setlocal
+        setlocal enabledelayedexpansion
+
+        REM ============================================================================
+        REM AsiWin Universal Phase-2 Pure-WinPE Unattended Native 4Kn NTFS Installer
+        REM Target: \(boardModel) [\(boardId.uppercased()), \(manifest.screenWidth)x\(manifest.screenHeight), \(manifest.speakerCount) speakers, \(ramStr) GiB guest RAM]
+        REM Uses ONLY native WinPE boot.wim System32 tools - pure CMD!
+        REM ============================================================================
+
+        echo ========================================================================
+        echo  AsiWin Phase-2 Pure-WinPE Unattended Windows 11 ARM64 Deployer
+        echo ========================================================================
+
+        REM Baked-in manifest constants from Swift generation time (zero JSON parsing in WinPE;
+        REM live GPT Unique Partition GUIDs are also patched in at staging time right after Stage 2)
+        set "EXPECTED_WIN11_GUID=\(win11Guid)"
+        set "EXPECTED_WINESP_GUID=\(winEspGuid)"
+        set "EXPECTED_TMP_GUID=\(tmpGuid)"
+        set "EXPECTED_STUB_GUID=\(stubGuid)"
+        set "BOARD_MODEL=\(boardModel)"
+        set "BOARD_ID=\(boardId)"
+        set "EDITION_INDEX=\(editionIndex)"
+        set "IMAGE_REL_PATH=\(imageRelPath)"
+        set "BOOT_BIN_NAME=\(bootBinName)"
+
+        REM ----------------------------------------------------------------------------
+        REM 1. Locate ASIWIN_TMP Staging Volume Carrying \(deployManifestFileName)
+        REM ----------------------------------------------------------------------------
+        echo [AsiWin-Phase2] Step 1/9: Locating \(deployManifestFileName) staging volume...
+        set "STAGE_DRV="
+        if not "%~1"=="" (
+            if exist "%~1\\\(deployManifestFileName)" set "STAGE_DRV=%~1"
+        )
+        if not defined STAGE_DRV (
+            if exist "%~d0\\\(deployManifestFileName)" set "STAGE_DRV=%~d0"
+        )
+        if not defined STAGE_DRV (
+            for %%D in (C D E F G H I J K L M N O P Q R S T U V W Y Z) do (
+                if not defined STAGE_DRV (
+                    if exist "%%D:\\\(deployManifestFileName)" set "STAGE_DRV=%%D:"
+                )
+            )
+        )
+        if not defined STAGE_DRV (
+            echo [AsiWin-Phase2] FATAL: Could not locate \(deployManifestFileName) on any volume.
+            goto :fail
+        )
+        set "MANIFEST_PATH=%STAGE_DRV%\\\(deployManifestFileName)"
+        echo [AsiWin-Phase2] Staging volume: %STAGE_DRV%\\ [manifest=%MANIFEST_PATH%]
+        echo [AsiWin-Phase2] Target config : board=%BOARD_MODEL% [%BOARD_ID%] edition=%EDITION_INDEX% image=%IMAGE_REL_PATH%
+        echo [AsiWin-Phase2] Expected WIN11 GPT GUID : %EXPECTED_WIN11_GUID%
+        echo [AsiWin-Phase2] Expected WINESP GPT GUID: %EXPECTED_WINESP_GUID%
+
+        if /I "%STAGE_DRV%"=="W:" (
+            echo [AsiWin-Phase2] SAFETY ABORT: Staging volume is mounted at W:; refusing to reassign W:.
+            goto :fail
+        )
+        if /I "%STAGE_DRV%"=="S:" (
+            echo [AsiWin-Phase2] SAFETY ABORT: Staging volume is mounted at S:; refusing to reassign S:.
+            goto :fail
+        )
+
+        REM ----------------------------------------------------------------------------
+        REM 2. STRICT GPT Partition Type & Label Verification via diskpart BEFORE FORMAT!
+        REM    NEVER touches macOS APFS, Apple iSCPreboot, Recovery, HFS+, or ASIWIN_TMP.
+        REM ----------------------------------------------------------------------------
+        echo [AsiWin-Phase2] Step 2/9: Scanning GPT partitions with strict macOS safety guards...
+        set "WIN11_DISK="
+        set "WIN11_PART="
+        set "WIN11_MATCHES=0"
+        set "WINESP_DISK="
+        set "WINESP_PART="
+        set "WINESP_MATCHES=0"
+        set "WINESP_FB_DISK="
+        set "WINESP_FB_PART="
+        set "WINESP_FB_MATCHES=0"
+
+        (
+            echo list disk
+            echo exit
+        ) > "X:\\asiwin_dp_disks.txt"
+        diskpart.exe /s "X:\\asiwin_dp_disks.txt" > "X:\\asiwin_dp_disks_out.txt"
+        if errorlevel 1 (
+            echo [AsiWin-Phase2] FATAL: diskpart.exe list disk failed.
+            goto :fail
+        )
+
+        for /f "usebackq tokens=1,2" %%A in ("X:\\asiwin_dp_disks_out.txt") do (
+            if /I "%%A"=="Disk" if not "%%B"=="###" (
+                call :scan_disk %%B
+            )
+        )
+
+        if "%WINESP_MATCHES%"=="0" if "%WINESP_FB_MATCHES%"=="1" (
+            set "WINESP_DISK=%WINESP_FB_DISK%"
+            set "WINESP_PART=%WINESP_FB_PART%"
+            set "WINESP_MATCHES=1"
+        )
+
+        if not "%WIN11_MATCHES%"=="1" (
+            echo [AsiWin-Phase2] SAFETY ABORT: Expected exactly 1 verified WIN11 Basic Data partition, found %WIN11_MATCHES%! Refusing to format.
+            goto :fail
+        )
+        if not "%WINESP_MATCHES%"=="1" (
+            echo [AsiWin-Phase2] SAFETY ABORT: Expected exactly 1 verified WINESP FAT32 partition, found %WINESP_MATCHES%!
+            goto :fail
+        )
+        if "%WIN11_DISK%:%WIN11_PART%"=="%WINESP_DISK%:%WINESP_PART%" (
+            echo [AsiWin-Phase2] SAFETY ABORT: WIN11 and WINESP resolved to the same partition!
+            goto :fail
+        )
+
+        REM Final pre-format re-verification of WIN11 partition GPT type and exact volume label
+        (
+            echo select disk %WIN11_DISK%
+            echo select partition %WIN11_PART%
+            echo detail partition
+            echo exit
+        ) > "X:\\asiwin_dp_recheck.txt"
+        diskpart.exe /s "X:\\asiwin_dp_recheck.txt" > "X:\\asiwin_dp_recheck_out.txt"
+        if errorlevel 1 (
+            echo [AsiWin-Phase2] SAFETY ABORT: Pre-format detail partition recheck failed!
+            goto :fail
+        )
+        set "RECHECK_TYPE="
+        set "RECHECK_LABEL_OK=0"
+        for /f "usebackq tokens=1,2 delims=: " %%A in ("X:\\asiwin_dp_recheck_out.txt") do (
+            if /I "%%A"=="Type" if not defined RECHECK_TYPE set "RECHECK_TYPE=%%B"
+        )
+        if /I not "%RECHECK_TYPE%"=="EBD0A0A2-B9E5-4433-87C0-68B6B72699C7" (
+            echo [AsiWin-Phase2] SAFETY ABORT: Pre-format recheck failed - target GPT type is %RECHECK_TYPE%, not Microsoft Basic Data!
+            goto :fail
+        )
+        for /f "usebackq tokens=1,2,3,4,5" %%A in ("X:\\asiwin_dp_recheck_out.txt") do (
+            if "%%A"=="*" if /I "%%B"=="Volume" (
+                if /I "%%D"=="WIN11" set "RECHECK_LABEL_OK=1"
+                if /I "%%E"=="WIN11" set "RECHECK_LABEL_OK=1"
+            )
+        )
+        if not "%RECHECK_LABEL_OK%"=="1" (
+            echo [AsiWin-Phase2] SAFETY ABORT: Pre-format recheck failed - target volume label is not WIN11!
+            goto :fail
+        )
+
+        echo [AsiWin-Phase2] Verified WIN11  : Disk %WIN11_DISK% Partition %WIN11_PART%
+        echo [AsiWin-Phase2] Verified WINESP : Disk %WINESP_DISK% Partition %WINESP_PART%
+        echo [AsiWin-Phase2] Formatting verified WIN11 partition to native 4Kn NTFS unit=4096...
+        (
+            echo select disk %WIN11_DISK%
+            echo select partition %WIN11_PART%
+            echo remove noerr
+            echo format fs=ntfs quick unit=4096 label="WIN11"
+            echo assign letter=W
+            echo select disk %WINESP_DISK%
+            echo select partition %WINESP_PART%
+            echo remove noerr
+            echo assign letter=S
+            echo exit
+        ) > "X:\\asiwin_format_win11.txt"
+        diskpart.exe /s "X:\\asiwin_format_win11.txt"
+        if errorlevel 1 (
+            echo [AsiWin-Phase2] FATAL: diskpart.exe format fs=ntfs quick unit=4096 failed, rc=!ERRORLEVEL!
+            goto :fail
+        )
+        if not exist "W:\\" (
+            echo [AsiWin-Phase2] FATAL: W:\\ did not mount after diskpart format/assign!
+            goto :fail
+        )
+        if not exist "S:\\" (
+            echo [AsiWin-Phase2] FATAL: S:\\ did not mount after diskpart assign!
+            goto :fail
+        )
+
+        REM ----------------------------------------------------------------------------
+        REM 3. Apply Windows 11 ARM64 Image via DISM
+        REM ----------------------------------------------------------------------------
+        echo [AsiWin-Phase2] Step 3/9: Applying Windows 11 ARM64 image to W:\\ ...
+        set "STAGE_ROOT=%STAGE_DRV%\\AsiWinStaging"
+        set "IMAGE_PATH=%STAGE_DRV%\\%IMAGE_REL_PATH%"
+        if not exist "%IMAGE_PATH%" (
+            if exist "%STAGE_ROOT%\\sources\\install.wim" (
+                set "IMAGE_PATH=%STAGE_ROOT%\\sources\\install.wim"
+            ) else if exist "%STAGE_ROOT%\\sources\\install.esd" (
+                set "IMAGE_PATH=%STAGE_ROOT%\\sources\\install.esd"
+            ) else if exist "%STAGE_DRV%\\sources\\install.wim" (
+                set "IMAGE_PATH=%STAGE_DRV%\\sources\\install.wim"
+            ) else if exist "%STAGE_DRV%\\sources\\install.esd" (
+                set "IMAGE_PATH=%STAGE_DRV%\\sources\\install.esd"
+            )
+        )
+        if not exist "%IMAGE_PATH%" (
+            echo [AsiWin-Phase2] FATAL: Neither install.wim nor install.esd found on %STAGE_DRV%\\!
+            goto :fail
+        )
+        echo [AsiWin-Phase2] Running dism.exe /Apply-Image /ImageFile:"%IMAGE_PATH%" /Index:%EDITION_INDEX% /ApplyDir:W:\\
+        dism.exe /Apply-Image /ImageFile:"%IMAGE_PATH%" /Index:%EDITION_INDEX% /ApplyDir:W:\\
+        if errorlevel 1 (
+            echo [AsiWin-Phase2] FATAL: dism.exe /Apply-Image failed, rc=!ERRORLEVEL!
+            goto :fail
+        )
+
+        REM ----------------------------------------------------------------------------
+        REM 4. Inject Signed Apple Silicon WDK Drivers + Optional WDDM + Borealis UMDs + Vulkan ICD
+        REM ----------------------------------------------------------------------------
+        echo [AsiWin-Phase2] Step 4/9: Injecting Apple Silicon ARM64 drivers via DISM...
+        mkdir "W:\\AsiWin" >nul 2>&1
+        set "DRIVERS_DIR=%STAGE_ROOT%\\Drivers"
+        if not exist "%DRIVERS_DIR%" if exist "%STAGE_DRV%\\Drivers" set "DRIVERS_DIR=%STAGE_DRV%\\Drivers"
+        if exist "%DRIVERS_DIR%" (
+            if exist "%DRIVERS_DIR%\\AsiWinTestCert.cer" (
+                copy /Y "%DRIVERS_DIR%\\AsiWinTestCert.cer" "W:\\AsiWin\\AsiWinTestCert.cer" >nul 2>&1
+            )
+            dism.exe /Image:W:\\ /Add-Driver /Driver:"%DRIVERS_DIR%" /Recurse /ForceUnsigned
+            if errorlevel 1 (
+                echo [AsiWin-Phase2] FATAL: dism.exe /Add-Driver failed, rc=!ERRORLEVEL!
+                goto :fail
+            )
+            if exist "%DRIVERS_DIR%\\AppleMedia\\AppleMediaMft.dll" (
+                echo [AsiWin-Phase2] Staging AppleMediaMft.dll -> W:\\AsiWin\\AppleMediaMft.dll
+                copy /Y "%DRIVERS_DIR%\\AppleMedia\\AppleMediaMft.dll" "W:\\AsiWin\\AppleMediaMft.dll" >nul 2>&1
+            )
+        )
+
+        set "WDDM_DIR=%STAGE_ROOT%\\AppleAgxWddm"
+        if not exist "%WDDM_DIR%" set "WDDM_DIR=%DRIVERS_DIR%\\AppleAgxWddm"
+        if exist "%WDDM_DIR%\\AppleAgxWddm.inf" (
+            echo [AsiWin-Phase2] Injecting optional Borealis WDDM 3D driver AppleAgxWddm.inf via DISM...
+            dism.exe /Image:W:\\ /Add-Driver /Driver:"%WDDM_DIR%" /ForceUnsigned
+            if errorlevel 1 (
+                echo [AsiWin-Phase2] WARN: Optional AppleAgxWddm DISM injection returned rc=!ERRORLEVEL!
+            )
+        )
+
+        set "ACTIVE_VK_ICD="
+        set "BOREALIS_DIR=%STAGE_ROOT%\\BorealisUMD"
+        if not exist "%BOREALIS_DIR%" set "BOREALIS_DIR=%DRIVERS_DIR%\\BorealisUMD"
+        if exist "%BOREALIS_DIR%" (
+            echo [AsiWin-Phase2] Staging Borealis UMDs...
+            mkdir "W:\\AsiWin\\BorealisUMD" >nul 2>&1
+            for %%F in ("%BOREALIS_DIR%\\AuroraD3D11Triton.dll" "%BOREALIS_DIR%\\AuroraD3D12*.dll" "%BOREALIS_DIR%\\vulkan_asahi.dll" "%BOREALIS_DIR%\\dxvk_*.dll" "%BOREALIS_DIR%\\asahi_d3dkmt_icd.json") do (
+                if exist "%%~F" (
+                    copy /Y "%%~F" "W:\\Windows\\System32\\%%~nxF" >nul 2>&1
+                    copy /Y "%%~F" "W:\\AsiWin\\BorealisUMD\\%%~nxF" >nul 2>&1
+                )
+            )
+            if exist "W:\\Windows\\System32\\vulkan_asahi.dll" if exist "W:\\Windows\\System32\\asahi_d3dkmt_icd.json" (
+                set "ACTIVE_VK_ICD=C:\\Windows\\System32\\asahi_d3dkmt_icd.json"
+            )
+        )
+
+        set "VK_DIR=%STAGE_ROOT%\\VulkanICD"
+        if exist "%VK_DIR%" (
+            if exist "%VK_DIR%\\AppleAgxVkIcd.dll" (
+                echo [AsiWin-Phase2] Staging AppleAgx Vulkan ICD -> W:\\Windows\\System32\\AppleAgxVkIcd.dll
+                copy /Y "%VK_DIR%\\AppleAgxVkIcd.dll" "W:\\Windows\\System32\\AppleAgxVkIcd.dll" >nul 2>&1
+            )
+            if exist "%VK_DIR%\\apple_agx_icd.json" (
+                copy /Y "%VK_DIR%\\apple_agx_icd.json" "W:\\Windows\\System32\\apple_agx_icd.json" >nul 2>&1
+                if not defined ACTIVE_VK_ICD (
+                    set "ACTIVE_VK_ICD=C:\\Windows\\System32\\apple_agx_icd.json"
+                )
+            )
+        )
+
+        if defined ACTIVE_VK_ICD if exist "W:\\Windows\\System32\\config\\SOFTWARE" (
+            echo [AsiWin-Phase2] Registering single-entry Khronos Vulkan ICD in offline SOFTWARE hive: !ACTIVE_VK_ICD!
+            reg.exe load HKLM\\ASIWIN_OFFLINE_VK "W:\\Windows\\System32\\config\\SOFTWARE" >nul 2>&1
+            if not errorlevel 1 (
+                reg.exe delete "HKLM\\ASIWIN_OFFLINE_VK\\Khronos\\Vulkan\\Drivers" /v "C:\\Windows\\System32\\asahi_d3dkmt_icd.json" /f >nul 2>&1
+                reg.exe delete "HKLM\\ASIWIN_OFFLINE_VK\\Khronos\\Vulkan\\Drivers" /v "C:\\Windows\\System32\\apple_agx_icd.json" /f >nul 2>&1
+                reg.exe add "HKLM\\ASIWIN_OFFLINE_VK\\Khronos\\Vulkan\\Drivers" /v "!ACTIVE_VK_ICD!" /t REG_DWORD /d 0 /f >nul 2>&1
+                reg.exe unload HKLM\\ASIWIN_OFFLINE_VK >nul 2>&1
+            )
+        )
+
+        REM ----------------------------------------------------------------------------
+        REM 5. Copy Local Host-Extracted vendorfw into Windows Drivers & AsiWin Firmware
+        REM ----------------------------------------------------------------------------
+        echo [AsiWin-Phase2] Step 5/9: Staging local vendorfw firmware blobs...
+        set "FW_DIR=%STAGE_ROOT%\\Firmware"
+        if not exist "%FW_DIR%" if exist "%STAGE_DRV%\\Firmware" set "FW_DIR=%STAGE_DRV%\\Firmware"
+        if exist "%FW_DIR%" (
+            if exist "%FW_DIR%\\brcm" (
+                mkdir "W:\\Windows\\System32\\drivers\\brcm" >nul 2>&1
+                xcopy.exe "%FW_DIR%\\brcm\\*" "W:\\Windows\\System32\\drivers\\brcm\\" /E /I /Y /H >nul
+                mkdir "W:\\Windows\\System32\\drivers\\AppleWlanBt\\firmware\\brcm" >nul 2>&1
+                xcopy.exe "%FW_DIR%\\brcm\\*" "W:\\Windows\\System32\\drivers\\AppleWlanBt\\firmware\\brcm\\" /E /I /Y /H >nul
+            )
+            if exist "%FW_DIR%\\AppleFirmware" (
+                mkdir "W:\\Windows\\System32\\drivers\\AppleFirmware" >nul 2>&1
+                xcopy.exe "%FW_DIR%\\AppleFirmware\\*" "W:\\Windows\\System32\\drivers\\AppleFirmware\\" /E /I /Y /H >nul
+                if not exist "W:\\Windows\\System32\\drivers\\AppleFirmware\\isp\\isp-setfile-j413.bin" (
+                    if exist "W:\\Windows\\System32\\drivers\\AppleFirmware\\isp\\isp-setfile-j415.bin" (
+                        copy /Y "W:\\Windows\\System32\\drivers\\AppleFirmware\\isp\\isp-setfile-j415.bin" "W:\\Windows\\System32\\drivers\\AppleFirmware\\isp\\isp-setfile-j413.bin" >nul 2>&1
+                    )
+                )
+            )
+            mkdir "W:\\AsiWin\\Firmware" >nul 2>&1
+            xcopy.exe "%FW_DIR%\\*" "W:\\AsiWin\\Firmware\\" /E /I /Y /H >nul
+        )
+
+        REM ----------------------------------------------------------------------------
+        REM 6. Stage Unattend.xml, SetupComplete.cmd, BootGuard & AsiWin Helper Tools
+        REM ----------------------------------------------------------------------------
+        echo [AsiWin-Phase2] Step 6/9: Staging Unattend.xml, SetupComplete.cmd, and helper tools...
+        mkdir "W:\\Windows\\Panther" >nul 2>&1
+        mkdir "W:\\Windows\\Setup\\Scripts" >nul 2>&1
+        mkdir "W:\\AsiWin" >nul 2>&1
+
+        if exist "%STAGE_ROOT%\\\(unattendXmlFileName)" (
+            copy /Y "%STAGE_ROOT%\\\(unattendXmlFileName)" "W:\\Windows\\Panther\\Unattend.xml" >nul
+        ) else if exist "%STAGE_DRV%\\\(unattendXmlFileName)" (
+            copy /Y "%STAGE_DRV%\\\(unattendXmlFileName)" "W:\\Windows\\Panther\\Unattend.xml" >nul
+        )
+
+        if exist "%STAGE_ROOT%\\Specialize.xml" if exist "W:\\Windows\\System32\\Sysprep\\ActionFiles\\Specialize.xml" (
+            if not exist "W:\\Windows\\System32\\Sysprep\\ActionFiles\\Specialize.xml.asiwin-orig" (
+                copy /Y "W:\\Windows\\System32\\Sysprep\\ActionFiles\\Specialize.xml" "W:\\Windows\\System32\\Sysprep\\ActionFiles\\Specialize.xml.asiwin-orig" >nul 2>&1
+            )
+            copy /Y "%STAGE_ROOT%\\Specialize.xml" "W:\\Windows\\System32\\Sysprep\\ActionFiles\\Specialize.xml" >nul 2>&1
+        )
+
+        if exist "%STAGE_ROOT%\\SetupComplete.cmd" (
+            copy /Y "%STAGE_ROOT%\\SetupComplete.cmd" "W:\\Windows\\Setup\\Scripts\\SetupComplete.cmd" >nul
+        ) else if exist "%STAGE_DRV%\\SetupComplete.cmd" (
+            copy /Y "%STAGE_DRV%\\SetupComplete.cmd" "W:\\Windows\\Setup\\Scripts\\SetupComplete.cmd" >nul
+        ) else (
+            (
+                echo @echo off
+                echo reg.exe add "HKLM\\SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\OOBE" /v BypassNRO /t REG_DWORD /d 1 /f ^>nul
+                echo reg.exe add "HKLM\\SYSTEM\\CurrentControlSet\\Control\\Session Manager\\Power" /v HiberbootEnabled /t REG_DWORD /d 0 /f ^>nul
+                echo powercfg.exe /h off ^>nul 2^>^&1
+                echo if exist "C:\\AsiWin\\AsiWinTestCert.cer" certutil.exe -addstore -f ROOT "C:\\AsiWin\\AsiWinTestCert.cer" ^>nul
+                echo if exist "C:\\AsiWin\\AsiWinTestCert.cer" certutil.exe -addstore -f TrustedPublisher "C:\\AsiWin\\AsiWinTestCert.cer" ^>nul
+                echo if exist "C:\\AsiWin\\AppleMediaMft.dll" regsvr32.exe /s "C:\\AsiWin\\AppleMediaMft.dll"
+            ) > "W:\\Windows\\Setup\\Scripts\\SetupComplete.cmd"
+        )
+
+        if exist "%STAGE_ROOT%\\harden_windows_update.ps1" (
+            copy /Y "%STAGE_ROOT%\\harden_windows_update.ps1" "W:\\AsiWin\\harden_windows_update.ps1" >nul 2>&1
+        )
+        if exist "%STAGE_DRV%\\\(StagingReclaimManager.firstBootScriptFileName)" (
+            copy /Y "%STAGE_DRV%\\\(StagingReclaimManager.firstBootScriptFileName)" "W:\\AsiWin\\\(StagingReclaimManager.firstBootScriptFileName)" >nul 2>&1
+        )
+        if exist "%STAGE_ROOT%\\Drivers\\AsiWinAgent\\AsiWinAgent.exe" (
+            copy /Y "%STAGE_ROOT%\\Drivers\\AsiWinAgent\\AsiWinAgent.exe" "W:\\AsiWin\\AsiWinAgent.exe" >nul 2>&1
+        )
+        if exist "%STAGE_ROOT%\\Tools\\asiwin_diag.exe" (
+            copy /Y "%STAGE_ROOT%\\Tools\\asiwin_diag.exe" "W:\\AsiWin\\asiwin_diag.exe" >nul 2>&1
+        ) else if exist "%STAGE_ROOT%\\Drivers\\asiwin_diag.exe" (
+            copy /Y "%STAGE_ROOT%\\Drivers\\asiwin_diag.exe" "W:\\AsiWin\\asiwin_diag.exe" >nul 2>&1
+        )
+        if defined BOOT_BIN_NAME if exist "%STAGE_ROOT%\\%BOOT_BIN_NAME%" (
+            copy /Y "%STAGE_ROOT%\\%BOOT_BIN_NAME%" "W:\\AsiWin\\%BOOT_BIN_NAME%" >nul 2>&1
+        )
+
+        REM ----------------------------------------------------------------------------
+        REM 7. Build 4-Entry Battle-Ready UEFI BCD on WINESP
+        REM ----------------------------------------------------------------------------
+        echo [AsiWin-Phase2] Step 7/9: Creating 4-entry UEFI BCD on WINESP S:\\EFI\\Microsoft\\Boot\\BCD ...
+        bcdboot.exe W:\\Windows /s S: /f UEFI
+        if errorlevel 1 (
+            echo [AsiWin-Phase2] FATAL: bcdboot.exe failed, rc=!ERRORLEVEL!
+            goto :fail
+        )
+
+        set "BCD_STORE=S:\\EFI\\Microsoft\\Boot\\BCD"
+        set "GOLDEN_DESC=Windows 11 ARM64 (AsiWin Golden)"
+        set "SAFE_DESC=Windows 11 ARM64 (AsiWin Safe Mode + EMS)"
+        set "DIAG_DESC=Windows 11 ARM64 (AsiWin Diagnostics + EMS)"
+
+        bcdedit.exe /store "%BCD_STORE%" /set {default} description "!GOLDEN_DESC!"
+        if errorlevel 1 goto :bcd_fail
+        bcdedit.exe /store "%BCD_STORE%" /set {default} hypervisorlaunchtype off
+        if errorlevel 1 goto :bcd_fail
+        bcdedit.exe /store "%BCD_STORE%" /set {default} testsigning on
+        if errorlevel 1 goto :bcd_fail
+        bcdedit.exe /store "%BCD_STORE%" /set {default} nointegritychecks on
+        if errorlevel 1 goto :bcd_fail
+        bcdedit.exe /store "%BCD_STORE%" /set {default} recoveryenabled no
+        bcdedit.exe /store "%BCD_STORE%" /set {default} bootmenupolicy Standard
+        bcdedit.exe /store "%BCD_STORE%" /set {bootmgr} timeout 5
+
+        REM Mirror ASIBOOT0 payload to S:\\m1n1\\boot.bin for cable-free m1n1-dev chainloading
+        if defined BOOT_BIN_NAME if exist "%STAGE_ROOT%\\%BOOT_BIN_NAME%" (
+            mkdir "S:\\m1n1" >nul 2>&1
+            copy /Y "%STAGE_ROOT%\\%BOOT_BIN_NAME%" "S:\\m1n1\\boot.bin" >nul 2>&1
+        )
+
+        REM Entry 2: Safe Mode + EMS
+        set "SAFE_GUID="
+        for /f "tokens=2 delims={}" %%G in ('bcdedit.exe /store "%BCD_STORE%" /copy {default} /d "!SAFE_DESC!"') do (
+            if not "%%G"=="" set "SAFE_GUID={%%G}"
+        )
+        if defined SAFE_GUID (
+            bcdedit.exe /store "%BCD_STORE%" /set !SAFE_GUID! safeboot minimal
+            bcdedit.exe /store "%BCD_STORE%" /set !SAFE_GUID! ems on
+        )
+
+        REM Entry 3: Rescue WinPE ramdisk S:\\sources\\rescue.wim
+        if not exist "S:\\sources\\rescue.wim" if exist "S:\\sources\\boot.wim" (
+            copy /Y "S:\\sources\\boot.wim" "S:\\sources\\rescue.wim" >nul 2>&1
+        )
+        bcdedit.exe /store "%BCD_STORE%" /create {ramdiskoptions} /d "AsiWin Ramdisk Options" >nul 2>&1
+        bcdedit.exe /store "%BCD_STORE%" /set {ramdiskoptions} ramdisksdidevice partition=S:
+        bcdedit.exe /store "%BCD_STORE%" /set {ramdiskoptions} ramdisksdipath "\\EFI\\Microsoft\\Boot\\boot.sdi"
+        set "RESCUE_GUID="
+        for /f "tokens=2 delims={}" %%G in ('bcdedit.exe /store "%BCD_STORE%" /create /application osloader /d "AsiWin Rescue WinPE"') do (
+            if not "%%G"=="" set "RESCUE_GUID={%%G}"
+        )
+        if defined RESCUE_GUID (
+            bcdedit.exe /store "%BCD_STORE%" /set !RESCUE_GUID! device "ramdisk=[S:]\\sources\\rescue.wim,{ramdiskoptions}"
+            bcdedit.exe /store "%BCD_STORE%" /set !RESCUE_GUID! osdevice "ramdisk=[S:]\\sources\\rescue.wim,{ramdiskoptions}"
+            bcdedit.exe /store "%BCD_STORE%" /set !RESCUE_GUID! path "\\Windows\\System32\\winload.efi"
+            bcdedit.exe /store "%BCD_STORE%" /set !RESCUE_GUID! systemroot "\\Windows"
+            bcdedit.exe /store "%BCD_STORE%" /set !RESCUE_GUID! winpe yes
+            bcdedit.exe /store "%BCD_STORE%" /set !RESCUE_GUID! detecthal yes
+            bcdedit.exe /store "%BCD_STORE%" /displayorder !RESCUE_GUID! /addlast
+        )
+
+        REM Entry 4: Diagnostics + EMS
+        set "DIAG_GUID="
+        for /f "tokens=2 delims={}" %%G in ('bcdedit.exe /store "%BCD_STORE%" /copy {default} /d "!DIAG_DESC!"') do (
+            if not "%%G"=="" set "DIAG_GUID={%%G}"
+        )
+        if defined DIAG_GUID (
+            bcdedit.exe /store "%BCD_STORE%" /set !DIAG_GUID! ems on
+            bcdedit.exe /store "%BCD_STORE%" /set !DIAG_GUID! bootlog yes
+            bcdedit.exe /store "%BCD_STORE%" /set !DIAG_GUID! sos on
+        )
+
+        REM ----------------------------------------------------------------------------
+        REM 8. Verify 4Kn NTFS Volume Cleanliness via chkdsk + fsutil dirty query
+        REM ----------------------------------------------------------------------------
+        echo [AsiWin-Phase2] Step 8/9: Running chkdsk.exe W: /f /x and checking NTFS dirty bit...
+        chkdsk.exe W: /f /x
+        if errorlevel 1 (
+            echo [AsiWin-Phase2] FATAL: chkdsk.exe W: /f /x reported filesystem errors, rc=!ERRORLEVEL!
+            goto :fail
+        )
+        fsutil.exe dirty query W: > "X:\\asiwin_dirty.txt" 2>&1
+        type "X:\\asiwin_dirty.txt"
+        set "DIRTY_CLEAN=0"
+        for /f "usebackq delims=" %%L in ("X:\\asiwin_dirty.txt") do (
+            set "DLINE=%%L"
+            if /I not "!DLINE:NOT Dirty=!"=="!DLINE!" set "DIRTY_CLEAN=1"
+        )
+        if not "%DIRTY_CLEAN%"=="1" (
+            echo [AsiWin-Phase2] FATAL: WIN11 NTFS volume W: still has dirty bit set after chkdsk!
+            goto :fail
+        )
+
+        REM ----------------------------------------------------------------------------
+        REM 9. Write Phase-2 Completion Marker & Reboot Cleanly into Windows 11 ARM64
+        REM ----------------------------------------------------------------------------
+        echo [AsiWin-Phase2] Step 9/9: Writing \(phase2CompletionMarkerFileName) and rebooting...
+        set "MARKER_STAGE=%STAGE_DRV%\\\(phase2CompletionMarkerFileName)"
+        mkdir "S:\\EFI\\ASIWIN" >nul 2>&1
+        set "MARKER_ESP=S:\\EFI\\ASIWIN\\phase2_complete.flag"
+        (
+            echo {
+            echo   "schemaVersion": 2,
+            echo   "win11PartitionGuid": "%EXPECTED_WIN11_GUID%",
+            echo   "winEspPartitionGuid": "%EXPECTED_WINESP_GUID%",
+            echo   "asiWinTmpPartitionGuid": "%EXPECTED_TMP_GUID%",
+            echo   "boardModel": "%BOARD_MODEL%",
+            echo   "deployer": "winpe-cmd",
+            echo   "status": "phase2_deployed"
+            echo }
+        ) > "%MARKER_STAGE%"
+        copy /Y "%MARKER_STAGE%" "%MARKER_ESP%" >nul 2>&1
+
+        echo [AsiWin-Phase2] Phase-2 deployment COMPLETE! Rebooting cleanly into Windows 11 ARM64...
+        wpeutil.exe reboot
+        endlocal & exit /b 0
+
+        REM ============================================================================
+        REM Helper Subroutines (Pure CMD built-ins + diskpart.exe only)
+        REM ============================================================================
+
+        :scan_disk
+        set "CUR_DISK=%~1"
+        (
+            echo select disk %CUR_DISK%
+            echo list partition
+            echo exit
+        ) > "X:\\asiwin_dp_parts.txt"
+        diskpart.exe /s "X:\\asiwin_dp_parts.txt" > "X:\\asiwin_dp_parts_out.txt"
+        if errorlevel 1 exit /b 0
+        for /f "usebackq tokens=1,2" %%A in ("X:\\asiwin_dp_parts_out.txt") do (
+            if /I "%%A"=="Partition" if not "%%B"=="###" (
+                call :inspect_partition %CUR_DISK% %%B
+            )
+        )
+        exit /b 0
+
+        :inspect_partition
+        set "IP_DISK=%~1"
+        set "IP_PART=%~2"
+        (
+            echo select disk %IP_DISK%
+            echo select partition %IP_PART%
+            echo detail partition
+            echo exit
+        ) > "X:\\asiwin_dp_detail.txt"
+        diskpart.exe /s "X:\\asiwin_dp_detail.txt" > "X:\\asiwin_dp_detail_out.txt"
+        if errorlevel 1 exit /b 0
+
+        set "PART_TYPE="
+        for /f "usebackq tokens=1,2 delims=: " %%A in ("X:\\asiwin_dp_detail_out.txt") do (
+            if /I "%%A"=="Type" if not defined PART_TYPE set "PART_TYPE=%%B"
+        )
+        if not defined PART_TYPE exit /b 0
+
+        REM HARD SAFETY GUARD: NEVER touch Apple APFS, iSCPreboot, Recovery, Apple_Boot, HFS+, or CoreStorage!
+        if /I "%PART_TYPE%"=="7C3457EF-0000-11AA-AA11-00306543ECAC" exit /b 0
+        if /I "%PART_TYPE%"=="69646961-6700-11AA-AA11-00306543ECAC" exit /b 0
+        if /I "%PART_TYPE%"=="52637672-7900-11AA-AA11-00306543ECAC" exit /b 0
+        if /I "%PART_TYPE%"=="426F6F74-0000-11AA-AA11-00306543ECAC" exit /b 0
+        if /I "%PART_TYPE%"=="48465300-0000-11AA-AA11-00306543ECAC" exit /b 0
+        if /I "%PART_TYPE%"=="53746F72-6167-11AA-AA11-00306543ECAC" exit /b 0
+
+        set "VOL_FOUND=0"
+        set "VOL_TOK4="
+        set "VOL_TOK5="
+        set "VOL_TOK6="
+        for /f "usebackq tokens=1,2,3,4,5,6" %%A in ("X:\\asiwin_dp_detail_out.txt") do (
+            if "%%A"=="*" if /I "%%B"=="Volume" (
+                set "VOL_FOUND=1"
+                set "VOL_TOK4=%%D"
+                set "VOL_TOK5=%%E"
+                set "VOL_TOK6=%%F"
+            )
+        )
+        if not "%VOL_FOUND%"=="1" exit /b 0
+
+        REM Hard-reject any protected macOS, recovery, stub, or staging volume label
+        if /I "%VOL_TOK4%"=="ASIWIN_TMP" exit /b 0
+        if /I "%VOL_TOK5%"=="ASIWIN_TMP" exit /b 0
+        if /I "%VOL_TOK4%"=="Macintosh" exit /b 0
+        if /I "%VOL_TOK5%"=="Macintosh" exit /b 0
+        if /I "%VOL_TOK4%"=="Recovery" exit /b 0
+        if /I "%VOL_TOK5%"=="Recovery" exit /b 0
+        if /I "%VOL_TOK4%"=="Preboot" exit /b 0
+        if /I "%VOL_TOK5%"=="Preboot" exit /b 0
+        if /I "%VOL_TOK4%"=="AsiWin" exit /b 0
+        if /I "%VOL_TOK5%"=="AsiWin" exit /b 0
+
+        set "CAND_LTR="
+        set "CAND_LBL="
+        set "CAND_FS="
+        if /I "%VOL_TOK5%"=="WIN11" (
+            set "CAND_LTR=%VOL_TOK4%"
+            set "CAND_LBL=WIN11"
+            set "CAND_FS=%VOL_TOK6%"
+        )
+        if /I "%VOL_TOK4%"=="WIN11" (
+            set "CAND_LBL=WIN11"
+            set "CAND_FS=%VOL_TOK5%"
+        )
+        if /I "%VOL_TOK5%"=="WINESP" (
+            set "CAND_LTR=%VOL_TOK4%"
+            set "CAND_LBL=WINESP"
+            set "CAND_FS=%VOL_TOK6%"
+        )
+        if /I "%VOL_TOK4%"=="WINESP" (
+            set "CAND_LBL=WINESP"
+            set "CAND_FS=%VOL_TOK5%"
+        )
+
+        REM Match WIN11: strictly Microsoft Basic Data GPT Type GUID + exact volume label WIN11 + exFAT/NTFS
+        if /I "%PART_TYPE%"=="EBD0A0A2-B9E5-4433-87C0-68B6B72699C7" (
+            if /I "%CAND_LBL%"=="WIN11" (
+                set "WIN11_FS_OK=0"
+                if /I "%CAND_FS%"=="exFAT" set "WIN11_FS_OK=1"
+                if /I "%CAND_FS%"=="NTFS" set "WIN11_FS_OK=1"
+                if not "!WIN11_FS_OK!"=="1" exit /b 0
+                if defined CAND_LTR (
+                    if exist "!CAND_LTR!:\\\(deployManifestFileName)" exit /b 0
+                    if /I "!CAND_LTR!:"=="%STAGE_DRV%" exit /b 0
+                )
+                set /a WIN11_MATCHES+=1
+                set "WIN11_DISK=%IP_DISK%"
+                set "WIN11_PART=%IP_PART%"
+                echo [AsiWin-Phase2] Matched WIN11 candidate: Disk %IP_DISK% Partition %IP_PART% Type=%PART_TYPE% FS=%CAND_FS%
+                exit /b 0
+            )
+            if /I "%CAND_LBL%"=="WINESP" if /I "%CAND_FS%"=="FAT32" (
+                set /a WINESP_FB_MATCHES+=1
+                set "WINESP_FB_DISK=%IP_DISK%"
+                set "WINESP_FB_PART=%IP_PART%"
+            )
+            exit /b 0
+        )
+
+        REM Match WINESP: strictly EFI System Partition GPT Type GUID + exact label WINESP + FAT32
+        if /I "%PART_TYPE%"=="C12A7328-F81F-11D2-BA4B-00A0C93EC93B" (
+            if /I "%CAND_LBL%"=="WINESP" if /I "%CAND_FS%"=="FAT32" (
+                set /a WINESP_MATCHES+=1
+                set "WINESP_DISK=%IP_DISK%"
+                set "WINESP_PART=%IP_PART%"
+                echo [AsiWin-Phase2] Matched WINESP candidate: Disk %IP_DISK% Partition %IP_PART% Type=%PART_TYPE%
+            )
+        )
+        exit /b 0
+
+        :bcd_fail
+        echo [AsiWin-Phase2] FATAL: bcdedit.exe configuration failed, rc=!ERRORLEVEL!
+        goto :fail
+
+        :fail
+        echo [AsiWin-Phase2] DEPLOYMENT ABORTED. Staying in WinPE shell for inspection.
+        endlocal & exit /b 1
+        """
+        return script.replacingOccurrences(of: "\n", with: "\r\n") + "\r\n"
+    }
+
+    public static func renderWinPEStartnetCmd() -> String {
+        let script = """
+        @echo off
+        setlocal enabledelayedexpansion
         wpeinit
+        if exist "X:\\AsiWin\\AsiWinAgent.exe" (
+            echo [AsiWin] Starting live VLink agent: X:\\AsiWin\\AsiWinAgent.exe --console
+            start "" /B X:\\AsiWin\\AsiWinAgent.exe --console
+        )
         echo [AsiWin] Starting Phase-2 Unattended Windows 11 ARM64 Deployment...
         set "PS_EXE=%SystemRoot%\\System32\\WindowsPowerShell\\v1.0\\powershell.exe"
         for %%D in (C D E F G H I J K L M N O P Q R S T U V W Y Z) do (
             if exist "%%D:\\\(deployManifestFileName)" (
-                if exist "%PS_EXE%" (
-                    "%PS_EXE%" -NoProfile -ExecutionPolicy Bypass -File "%%D:\\AsiWinStaging\\\(phase2ScriptFileName)"
-                    goto :done
-                ) else (
-                    echo [AsiWin] ERROR: WinPE-PowerShell component missing in boot.wim; cannot run \(phase2ScriptFileName).
+                echo [AsiWin] Found \(deployManifestFileName) on %%D:\\
+                set "HAS_PS=0"
+                if exist "%PS_EXE%" set "HAS_PS=1"
+                if "!HAS_PS!"=="0" (
+                    where powershell.exe >nul 2>&1
+                    if not errorlevel 1 (
+                        set "PS_EXE=powershell.exe"
+                        set "HAS_PS=1"
+                    )
+                )
+                if "!HAS_PS!"=="1" (
+                    if exist "%%D:\\AsiWinStaging\\\(phase2ScriptFileName)" (
+                        "!PS_EXE!" -NoProfile -ExecutionPolicy Bypass -File "%%D:\\AsiWinStaging\\\(phase2ScriptFileName)"
+                        goto :done
+                    )
+                    if exist "%%D:\\\(phase2ScriptFileName)" (
+                        "!PS_EXE!" -NoProfile -ExecutionPolicy Bypass -File "%%D:\\\(phase2ScriptFileName)"
+                        goto :done
+                    )
+                )
+                if exist "%%D:\\AsiWinStaging\\\(phase2CmdScriptFileName)" (
+                    call "%%D:\\AsiWinStaging\\\(phase2CmdScriptFileName)" "%%D:"
                     goto :done
                 )
+                if exist "%%D:\\\(phase2CmdScriptFileName)" (
+                    call "%%D:\\\(phase2CmdScriptFileName)" "%%D:"
+                    goto :done
+                )
+                echo [AsiWin] ERROR: Neither \(phase2CmdScriptFileName) nor runnable \(phase2ScriptFileName) found on %%D:\\.
+                goto :done
             )
         )
         echo [AsiWin] ERROR: \(deployManifestFileName) not found on any volume! Dropping to WinPE shell.
         :done
         endlocal
         """
+        return script.replacingOccurrences(of: "\n", with: "\r\n") + "\r\n"
     }
 }

@@ -69,6 +69,7 @@ typedef enum apple_media_dart_ver {
 #define APPLE_MEDIA_BANK_APR1         24u
 #define APPLE_MEDIA_BANK_APR1_CTRL    25u
 #define APPLE_MEDIA_BANK_DART_APR1    26u
+#define APPLE_MEDIA_BANK_DART_AVE_CPU 27u
 
 typedef struct apple_media_mmio_ops {
     void *ctx;
@@ -77,6 +78,7 @@ typedef struct apple_media_mmio_ops {
     uint64_t (*read64)(void *ctx, uint32_t bank, uint32_t offset);
     void     (*write64)(void *ctx, uint32_t bank, uint32_t offset, uint64_t val);
     void     (*udelay)(void *ctx, uint32_t us);
+    bool     (*is_bank_mapped)(void *ctx, uint32_t bank); /* Optional: NULL assumes mapped */
 } apple_media_mmio_ops_t;
 
 /* Apple PMGR PS register bit definitions (verified against m1n1 pmgr.c) */
@@ -222,6 +224,8 @@ typedef struct apple_media_msr_desc {
     uint32_t reg1_size;
     uint64_t reg2_base;
     uint32_t reg2_size;
+    uint64_t reg3_base;
+    uint32_t reg3_size;
     uint32_t hw_version;
     uint32_t irq_count;
     uint32_t irqs_aic[4];

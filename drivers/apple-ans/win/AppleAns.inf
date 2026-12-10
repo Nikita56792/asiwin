@@ -6,7 +6,7 @@ Signature="$WINDOWS NT$"
 Class=SCSIAdapter
 ClassGuid={4d36e97b-e325-11ce-bfc1-08002be10318}
 Provider=%Provider%
-DriverVer=12/08/2026,1.0.0.10
+DriverVer=12/08/2026,1.0.0.11
 CatalogFile=AppleAns.cat
 PnpLockdown=1
 
@@ -106,7 +106,7 @@ AddService=AppleAns,0x00000002,AppleAnsService
 
 [AppleAnsReg_T8132]
 HKR,Parameters\Device,ChipId,0x00010001,0x00008132
-HKR,Parameters\Device,SartVersion,0x00010001,4
+HKR,Parameters\Device,SartVersion,0x00010001,3
 HKR,Parameters\Device,DmaIdentityOnly,0x00010001,1
 
 [AppleAnsInstall_T6040.NT]

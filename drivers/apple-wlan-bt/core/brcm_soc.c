@@ -12,7 +12,7 @@
  * ========================================================================== */
 
 static const brcm_chip_profile_t g_brcm_chip_profiles[] = {
-    /* BCM4388 WLAN (14e4:4434): Apple M2 / M3 / M4 Max (Mac16,5 / T6041) */
+    /* BCM4388 WLAN (14e4:4434): Apple M2 / M3 / M4 (Mac16,5 / Mac16,13) */
     {
         .vendor_id       = BRCM_PCI_VENDOR_ID,
         .device_id       = BRCM_PCI_DEV_BCM4388_WLAN,
@@ -23,14 +23,14 @@ static const brcm_chip_profile_t g_brcm_chip_profiles[] = {
         .name            = "Broadcom BCM4388 Wi-Fi 6E WLAN (Apple M2/M3/M4)",
         .fw_prefix       = "brcmfmac4388c2-pcie",
         .bar0_min_size   = BRCM_T6041_WLAN_BAR0_SIZE, /* 64 KiB */
-        .bar2_min_size   = 0x400000U,  /* >= 4 MiB (TCM is 2.5 MiB; 16 MiB on T6041) */
+        .bar2_min_size   = 0x400000U,  /* >= 4 MiB (16 MiB BAR2 on Apple Silicon; RAM 0x200000..0x4E0000) */
         .cc_base         = 0x18000000U,
-        .arm_core_base   = 0x18002000U,
-        .arm_wrap_base   = 0x18102000U,
-        .pcie2_core_base = 0x18003000U,
-        .pcie2_wrap_base = 0x18103000U,
-        .tcm_base        = 0x00740000U,
-        .tcm_size        = 0x00280000U, /* 2.5 MiB TCM (overridden by SYSMEM EROM probe) */
+        .arm_core_base   = 0x18020000U,
+        .arm_wrap_base   = 0x18120000U,
+        .pcie2_core_base = 0x18001000U,
+        .pcie2_wrap_base = 0x18101000U,
+        .tcm_base        = 0x00200000U,
+        .tcm_size        = 0x002E0000U, /* 2.875 MiB TCM (overridden by SYSMEM EROM probe) */
         .fw_load_offset  = 0x00000000U,
         .max_flowrings   = 256U
     },
@@ -78,7 +78,7 @@ static const brcm_chip_profile_t g_brcm_chip_profiles[] = {
         .fw_load_offset  = 0x00000000U,
         .max_flowrings   = 128U
     },
-    /* BCM4388 Bluetooth PCIe (14e4:5F72): Apple M2 / M3 / M4 Max (Mac16,5 / T6041) */
+    /* BCM4388 Bluetooth PCIe (14e4:5F72): Apple M2 / M3 / M4 (Mac16,5 / Mac16,13) */
     {
         .vendor_id       = BRCM_PCI_VENDOR_ID,
         .device_id       = BRCM_PCI_DEV_BCM4388_BT,
@@ -87,7 +87,7 @@ static const brcm_chip_profile_t g_brcm_chip_profiles[] = {
         .func            = BRCM_FUNC_BT,
         .cpu_type        = BRCM_CPU_NONE,
         .name            = "Broadcom BCM4388 Bluetooth PCIe (Apple M2/M3/M4)",
-        .fw_prefix       = "brcmbt4388a2-apple",
+        .fw_prefix       = "brcmbt4388c2-apple",
         .bar0_min_size   = BRCM_T6041_BT_BAR0_SIZE, /* 32 KiB */
         .bar2_min_size   = 0x100000U,  /* >= 1 MiB (4 MiB / 16 MiB on Apple Silicon) */
         .cc_base         = 0x18000000U,
@@ -336,14 +336,30 @@ static uint32_t brcm_probe_sysmem_ramsize(brcm_device_t *dev)
         return 0U;
     }
 
-    uint32_t nb = (coreinfo & BRCM_SYSMEM_SRNB_MASK) >> BRCM_SYSMEM_SRNB_SHIFT;
-    if (nb == 0U || nb > 16U) {
+    /*
+     * Exact upstream AsahiLinux brcmf_chip_sysmem_ramsize():
+     *   - SYSMEM corerev >= 12 (BCM4388 C2 rev 12): ROM banks in [31:24], RAM banks in [23:16].
+     *   - SYSMEM corerev < 12: ROM banks in [9:5], RAM banks in [4:0].
+     *   - RAM banks start at bank index (nrb + 0..nb-1), skipping ROM banks.
+     */
+    uint32_t nrb = 0U;
+    uint32_t nb  = 0U;
+    if (dev->sysmem_rev >= 12U) {
+        nrb = (coreinfo & BRCM_SYSMEM_NEW_ROMNB_MASK) >> BRCM_SYSMEM_NEW_ROMNB_SHIFT;
+        nb  = (coreinfo & BRCM_SYSMEM_NEW_SRNB_MASK) >> BRCM_SYSMEM_NEW_SRNB_SHIFT;
+    } else {
+        nrb = (coreinfo & BRCM_SYSMEM_ROMNB_MASK) >> BRCM_SYSMEM_ROMNB_SHIFT;
+        nb  = (coreinfo & BRCM_SYSMEM_SRNB_MASK) >> BRCM_SYSMEM_SRNB_SHIFT;
+    }
+    if (nb == 0U || nb > 64U || nrb > 64U) {
         return 0U;
     }
 
     uint32_t total = 0U;
     for (uint32_t idx = 0U; idx < nb; idx++) {
-        brcm_bp_write32(dev, dev->sysmem_core_base + BRCM_SYSMEM_REG_BANKIDX, idx);
+        uint32_t bankidx = ((uint32_t)BRCM_SYSMEM_MEMTYPE_RAM << BRCM_SYSMEM_BANKIDX_MEMTYPE_SH) |
+                           (nrb + idx);
+        brcm_bp_write32(dev, dev->sysmem_core_base + BRCM_SYSMEM_REG_BANKIDX, bankidx);
         uint32_t bankinfo = brcm_bp_read32(dev, dev->sysmem_core_base + BRCM_SYSMEM_REG_BANKINFO);
         if (bankinfo == 0xFFFFFFFFU) {
             return 0U;
@@ -368,13 +384,14 @@ static void brcm_chip_erom_scan(brcm_device_t *dev)
     /*
      * Walk Broadcom AXI/BCMA DMP EROM table (up to full 4 KiB / 1024 words) to
      * discover exact hardware core/wrapper bases, CPU core type (ARMCR4 vs ARMCA7),
-     * all D11 cores (BCM4387 has 3 D11 cores), and PCIe2 revision (rev >= 64 uses
-     * 64-bit PCIe2 mailbox registers).
+     * all D11 cores (BCM4387/4388 have 3 D11 cores), SYSMEM RAM/ROM apertures,
+     * and PCIe2 revision (rev >= 64 uses 64-bit PCIe2 mailbox registers).
      */
     const uint32_t max_words = 1024U;
-    uint32_t words_read = 0U;
-    uint8_t  desc_type  = 0U;
-    uint32_t val        = brcm_dmp_get_desc(dev, &erom_addr, &desc_type);
+    uint32_t words_read      = 0U;
+    uint32_t erom_ram_size   = 0U;
+    uint8_t  desc_type       = 0U;
+    uint32_t val             = brcm_dmp_get_desc(dev, &erom_addr, &desc_type);
     words_read++;
 
     while (desc_type != BRCM_DMP_DESC_EOT && val != 0xFFFFFFFFU && words_read < max_words) {
@@ -400,6 +417,9 @@ static void brcm_chip_erom_scan(brcm_device_t *dev)
         uint32_t core_base       = 0U;
         uint32_t swrap_base      = 0U;
         uint32_t mwrap_base      = 0U;
+        uint32_t mem_base        = 0U;
+        uint32_t mem_size        = 0U;
+        bool     has_zero_rom    = false;
         bool     has_master_port = false;
 
         /* Consume master-port & address descriptors belonging to this core */
@@ -413,20 +433,30 @@ static void brcm_chip_erom_scan(brcm_device_t *dev)
                 if (desc_type == BRCM_DMP_DESC_MASTER_PORT) {
                     has_master_port = true;
                 } else if (desc_type == BRCM_DMP_DESC_ADDRESS) {
-                    uint32_t addr  = val & BRCM_DMP_SLAVE_ADDR_BASE;
-                    uint32_t stype = (val & BRCM_DMP_SLAVE_TYPE_MASK) >> BRCM_DMP_SLAVE_TYPE_SHIFT;
-                    uint32_t sztyp = (val & BRCM_DMP_SLAVE_SIZE_TYPE_MASK) >> BRCM_DMP_SLAVE_SIZE_TYPE_SHIFT;
-                    bool gt32      = (val & BRCM_DMP_DESC_ADDRSIZE_GT32) != 0U;
+                    uint32_t addr    = val & BRCM_DMP_SLAVE_ADDR_BASE;
+                    uint32_t addr_hi = 0U;
+                    uint32_t stype   = (val & BRCM_DMP_SLAVE_TYPE_MASK) >> BRCM_DMP_SLAVE_TYPE_SHIFT;
+                    uint32_t sztyp   = (val & BRCM_DMP_SLAVE_SIZE_TYPE_MASK) >> BRCM_DMP_SLAVE_SIZE_TYPE_SHIFT;
+                    bool     gt32    = (val & BRCM_DMP_DESC_ADDRSIZE_GT32) != 0U;
+                    uint32_t reg_sz  = 0U;
+                    uint32_t sz_hi   = 0U;
 
                     if (gt32 && words_read < max_words) {
-                        (void)brcm_dmp_get_desc(dev, &erom_addr, NULL); /* high 32b addr */
+                        addr_hi = brcm_dmp_get_desc(dev, &erom_addr, NULL); /* high 32b addr */
                         words_read++;
                     }
-                    if (sztyp == BRCM_DMP_SLAVE_SIZE_DESC && words_read < max_words) {
+                    if (sztyp == BRCM_DMP_SLAVE_SIZE_4K) {
+                        reg_sz = BRCM_DMP_SLAVE_SIZE_4K_BYTES;
+                    } else if (sztyp == BRCM_DMP_SLAVE_SIZE_8K) {
+                        reg_sz = BRCM_DMP_SLAVE_SIZE_8K_BYTES;
+                    } else if (sztyp == BRCM_DMP_SLAVE_SIZE_16K) {
+                        reg_sz = BRCM_DMP_SLAVE_SIZE_16K_BYTES;
+                    } else if (sztyp == BRCM_DMP_SLAVE_SIZE_DESC && words_read < max_words) {
                         uint32_t szd = brcm_dmp_get_desc(dev, &erom_addr, NULL);
                         words_read++;
+                        reg_sz = szd & BRCM_DMP_SLAVE_SIZE_MASK;
                         if ((szd & BRCM_DMP_DESC_ADDRSIZE_GT32) != 0U && words_read < max_words) {
-                            (void)brcm_dmp_get_desc(dev, &erom_addr, NULL); /* high 32b size */
+                            sz_hi = brcm_dmp_get_desc(dev, &erom_addr, NULL); /* high 32b size */
                             words_read++;
                         }
                     }
@@ -438,13 +468,28 @@ static void brcm_chip_erom_scan(brcm_device_t *dev)
                      * overwrite core register base!
                      */
                     bool is_reg_sz = (sztyp == BRCM_DMP_SLAVE_SIZE_4K || sztyp == BRCM_DMP_SLAVE_SIZE_8K);
-                    if (is_reg_sz && addr >= 0x18000000U) {
+                    if (is_reg_sz && addr_hi == 0U && addr >= 0x18000000U) {
                         if (stype == BRCM_DMP_SLAVE_TYPE_SLAVE && core_base == 0U) {
                             core_base = addr;
                         } else if (stype == BRCM_DMP_SLAVE_TYPE_SWRAP && swrap_base == 0U) {
                             swrap_base = addr;
                         } else if (stype == BRCM_DMP_SLAVE_TYPE_MWRAP && mwrap_base == 0U) {
                             mwrap_base = addr;
+                        }
+                    } else if (core_id == BRCM_CORE_ID_SYSMEM &&
+                               stype == BRCM_DMP_SLAVE_TYPE_SLAVE &&
+                               addr_hi == 0U && sz_hi == 0U &&
+                               addr < 0x18000000U && reg_sz >= 0x00080000U) {
+                        /*
+                         * SYSMEM (0x849) low-memory slave apertures:
+                         *   - addr == 0x00000000 (>= 512 KiB): on-chip BootROM (e.g. 2 MiB on BCM4388C2)
+                         *   - addr >  0x00000000 (< 0x18000000): TCM SRAM window (e.g. 0x00200000 + 0x002E0000)
+                         */
+                        if (addr == 0U) {
+                            has_zero_rom = true;
+                        } else if (mem_base == 0U) {
+                            mem_base = addr;
+                            mem_size = reg_sz;
                         }
                     }
                 }
@@ -483,8 +528,17 @@ static void brcm_chip_erom_scan(brcm_device_t *dev)
                 dev->pcie2_is_64 = (core_rev >= 64U);
             } else if (core_id == BRCM_CORE_ID_SYSMEM) {
                 dev->sysmem_core_base = core_base;
+                dev->sysmem_rev       = core_rev;
                 if (wrap_base != 0U) {
                     dev->sysmem_wrap_base = wrap_base;
+                }
+                if (has_zero_rom) {
+                    dev->sysmem_has_rom0   = true;
+                    dev->skip_reset_vector = true;
+                }
+                if (mem_base != 0U) {
+                    dev->tcm_base = mem_base;
+                    erom_ram_size = mem_size;
                 }
             } else if (core_id == BRCM_CORE_ID_80211) {
                 if (dev->d11_core_count < BRCM_MAX_D11_CORES) {
@@ -517,6 +571,9 @@ static void brcm_chip_erom_scan(brcm_device_t *dev)
     }
     if (hw_ramsize >= 0x00100000U && hw_ramsize <= 0x00400000U) {
         dev->tcm_size = hw_ramsize;
+    } else if (erom_ram_size >= 0x00100000U && erom_ram_size <= 0x00400000U) {
+        /* Fallback to SYSMEM EROM slave aperture size if BANKINFO probe is unavailable */
+        dev->tcm_size = erom_ram_size;
     }
 }
 
@@ -560,6 +617,7 @@ brcm_status_t brcm_device_init(brcm_device_t        *dev,
     dev->pcie2_wrap_base = prof->pcie2_wrap_base;
     dev->tcm_base        = prof->tcm_base;
     dev->tcm_size        = prof->tcm_size;
+    dev->skip_reset_vector = (prof->chip_id == BRCM_CHIP_ID_4388);
 
     /* For WLAN function, steer BAR0 to ChipCommon, read CHIPID, and probe EROM/SYSMEM. */
     if (prof->func == BRCM_FUNC_WLAN) {
@@ -638,7 +696,8 @@ brcm_status_t brcm_bt_program_windows(brcm_device_t *dev)
      *   0x74 (BAR0_CORE2_WINDOW1) = 0x18011000 (ChipCommon/OTP -> BAR0 + 0x4000..0x4FFF)
      *   0x78 (BAR0_CORE2_WINDOW2) = 0x18106000 (4387/4388) or 0x18107000 (4378)
      *   0x84 (BAR2_WINDOW)        = 0x19000000
-     *   0x88 (SUBSYSTEM_CTRL)     = clear BIT(19) on BCM4387 AND ALWAYS set BIT(16)!
+     *   0x88 (SUBSYSTEM_CTRL)     = clear BIT(19) on BCM4387 ONLY (preserve BIT(19) on
+     *                               BCM4378/BCM4388 per upstream hci_bcm4377.c) AND ALWAYS set BIT(16)!
      */
     dev->ops->cfg_write32(dev->ops_ctx, BRCM_BT_PCIECFG_BAR0_WINDOW1,
                           dev->profile->pcie2_core_base);
@@ -659,6 +718,8 @@ brcm_status_t brcm_bt_program_windows(brcm_device_t *dev)
 
     uint32_t subsys = dev->ops->cfg_read32(dev->ops_ctx, BRCM_BT_PCIECFG_SUBSYSTEM_CTRL);
     if (subsys != 0xFFFFFFFFU) {
+        /* Upstream Linux hci_bcm4377.c sets clear_pciecfg_subsystem_ctrl_bit19 ONLY on BCM4387;
+         * BCM4388 (commit 08c22b522620) preserves BIT(19) and only sets BIT(16). */
         if (dev->profile->chip_id == BRCM_CHIP_ID_4387) {
             subsys &= ~BRCM_BT_SUBSYSTEM_CTRL_BIT19;
         }
@@ -1033,11 +1094,11 @@ brcm_status_t brcm_armca7_halt(brcm_device_t *dev)
     }
 
     /*
-     * Exact upstream Linux brcmf_chip_ca7_set_passive() + brcmf_chip_disable_arm():
+     * Exact AsahiLinux / upstream brcmf_chip_ca7_set_passive() (commit ab89bd729c3e):
      *   1. Reset ARMCA7 into passive halted state (OUT OF RESET, CLK=1, CPUHALT=1) —
      *      NEVER leave the ARM core held in reset with clocks gated off!
-     *   2. Reset all D11 cores with prereset=(PHYRESET|PHYCLOCKEN),
-     *      reset=PHYCLOCKEN, postreset=PHYCLOCKEN.
+     *   2. Disable (hold in reset) all D11 cores with prereset=(PHYRESET|PHYCLOCKEN),
+     *      reset=PHYCLOCKEN — let firmware enable D11 itself on boot!
      *   3. Ensure SYSMEM core is clocked & out of reset so BAR2 TCM is writable.
      */
     uint32_t cur_ioctrl = brcm_wrap_read32(dev, dev->arm_wrap_base, BRCM_WRAP_IOCTRL);
@@ -1055,11 +1116,10 @@ brcm_status_t brcm_armca7_halt(brcm_device_t *dev)
 
     for (uint32_t i = 0U; i < dev->d11_core_count && i < BRCM_MAX_D11_CORES; i++) {
         if (dev->d11_wrap_bases[i] != 0U) {
-            (void)brcm_core_reset_ex(dev,
-                                     dev->d11_wrap_bases[i],
-                                     BRCM_D11_IOCTL_PHYRESET | BRCM_D11_IOCTL_PHYCLOCKEN,
-                                     BRCM_D11_IOCTL_PHYCLOCKEN,
-                                     BRCM_D11_IOCTL_PHYCLOCKEN);
+            (void)brcm_core_disable_ex(dev,
+                                       dev->d11_wrap_bases[i],
+                                       BRCM_D11_IOCTL_PHYRESET | BRCM_D11_IOCTL_PHYCLOCKEN,
+                                       BRCM_D11_IOCTL_PHYCLOCKEN);
         }
     }
     if (dev->sysmem_wrap_base != 0U && !brcm_core_is_up(dev, dev->sysmem_wrap_base)) {
@@ -1075,12 +1135,17 @@ brcm_status_t brcm_armca7_boot(brcm_device_t *dev, uint32_t reset_vec_word)
     }
 
     /*
-     * Exact Linux brcmf_chip_ca7_set_active + brcmf_pcie_buscore_activate:
-     *   1. Write first 32-bit firmware reset vector word at BAR2 offset 0.
+     * Exact AsahiLinux brcmf_chip_ca7_set_active() + brcmf_pcie_buscore_activate()
+     * (commit 4407b62a9ded):
+     *   1. On BCM4388 / signed-boot / ROM-at-zero SoCs, 0x0000_0000 is read-only
+     *      BootROM (2 MiB on BCM4388C2), NOT RAM! Writing BAR2 + 0 triggers a
+     *      PCIe bus abort / Synchronous External Abort, so SKIP it whenever
+     *      skip_reset_vector, sysmem_has_rom0, or chip_id == BRCM_CHIP_ID_4388.
      *   2. Reset ARMCA7 with prereset=CPUHALT, reset=0, postreset=0 so CPUHALT
-     *      clears cleanly upon reset deassertion and CA7 fetches reset_vec_word.
+     *      clears cleanly upon reset deassertion and CA7 boots.
      */
-    if (reset_vec_word != 0U) {
+    if (!dev->skip_reset_vector && !dev->sysmem_has_rom0 &&
+        dev->chip_id != BRCM_CHIP_ID_4388 && reset_vec_word != 0U) {
         dev->ops->bar2_write32(dev->ops_ctx, 0U, reset_vec_word);
         brcm_barrier(dev);
     }

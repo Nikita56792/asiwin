@@ -94,7 +94,7 @@
       <AdditionalDependencies>wdmguid.lib;%(AdditionalDependencies)</AdditionalDependencies>
     </Link>
     <Inf>
-      <TimeStamp>1.0.0.24</TimeStamp>
+      <TimeStamp>1.0.0.35</TimeStamp>
     </Inf>
   </ItemDefinitionGroup>
 

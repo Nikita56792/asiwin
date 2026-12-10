@@ -20,6 +20,7 @@ public struct InstalledStagingArtifacts: Equatable, Sendable {
     public let firstBootScriptURL: URL
     public let deployManifestURL: URL
     public let phase2DeployScriptURL: URL
+    public let phase2DeployCmdScriptURL: URL
     public let unattendXmlURL: URL
     public let startnetCmdURL: URL
     public let stubMetaDirectoryURL: URL
@@ -32,6 +33,7 @@ public struct InstalledStagingArtifacts: Equatable, Sendable {
         firstBootScriptURL: URL,
         deployManifestURL: URL,
         phase2DeployScriptURL: URL,
+        phase2DeployCmdScriptURL: URL? = nil,
         unattendXmlURL: URL,
         startnetCmdURL: URL,
         stubMetaDirectoryURL: URL
@@ -43,6 +45,9 @@ public struct InstalledStagingArtifacts: Equatable, Sendable {
         self.firstBootScriptURL = firstBootScriptURL
         self.deployManifestURL = deployManifestURL
         self.phase2DeployScriptURL = phase2DeployScriptURL
+        self.phase2DeployCmdScriptURL = phase2DeployCmdScriptURL ?? phase2DeployScriptURL
+            .deletingLastPathComponent()
+            .appendingPathComponent(Phase2DeployGenerator.phase2CmdScriptFileName)
         self.unattendXmlURL = unattendXmlURL
         self.startnetCmdURL = startnetCmdURL
         self.stubMetaDirectoryURL = stubMetaDirectoryURL
@@ -549,7 +554,7 @@ public enum StagingReclaimManager {
             logPath: logURL.path
         )
 
-        // Generate Phase-2 WinPE deploy manifest (ASIWIN_DEPLOY.json), deploy script, Unattend.xml, startnet.cmd
+        // Generate Phase-2 WinPE deploy manifest (ASIWIN_DEPLOY.json), .ps1 + pure-WinPE .cmd deployers, Unattend.xml, startnet.cmd
         let deployManifest = Phase2DeployGenerator.makeDeployManifest(
             hardware: hardware,
             image: image,
@@ -558,6 +563,7 @@ public enum StagingReclaimManager {
         )
         let deployJSON = try Phase2DeployGenerator.renderDeployManifestJSON(deployManifest)
         let phase2Script = Phase2DeployGenerator.renderPhase2WinPEDeployScript(manifest: deployManifest)
+        let phase2CmdScript = Phase2DeployGenerator.renderPhase2WinPEDeployCmd(manifest: deployManifest)
         let unattendXml = Phase2DeployGenerator.renderUnattendXml(manifest: deployManifest)
         let startnetCmd = Phase2DeployGenerator.renderWinPEStartnetCmd()
 
@@ -590,6 +596,7 @@ public enum StagingReclaimManager {
         let ps1URL = stagingMetaDirectory.appendingPathComponent(firstBootScriptFileName)
         let deployURL = stagingMetaDirectory.appendingPathComponent(Phase2DeployGenerator.deployManifestFileName)
         let phase2URL = stagingMetaDirectory.appendingPathComponent(Phase2DeployGenerator.phase2ScriptFileName)
+        let phase2CmdURL = stagingMetaDirectory.appendingPathComponent(Phase2DeployGenerator.phase2CmdScriptFileName)
         let unattendURL = stagingMetaDirectory.appendingPathComponent(Phase2DeployGenerator.unattendXmlFileName)
         let startnetURL = stagingMetaDirectory.appendingPathComponent(Phase2DeployGenerator.startnetCmdFileName)
 
@@ -602,6 +609,7 @@ public enum StagingReclaimManager {
         try firstBootPS1.write(to: ps1URL, atomically: true, encoding: .utf8)
         try deployJSON.write(to: deployURL, atomically: true, encoding: .utf8)
         try phase2Script.write(to: phase2URL, atomically: true, encoding: .utf8)
+        try phase2CmdScript.write(to: phase2CmdURL, atomically: true, encoding: .utf8)
         try unattendXml.write(to: unattendURL, atomically: true, encoding: .utf8)
         try startnetCmd.write(to: startnetURL, atomically: true, encoding: .utf8)
 
@@ -613,6 +621,7 @@ public enum StagingReclaimManager {
             firstBootScriptURL: ps1URL,
             deployManifestURL: deployURL,
             phase2DeployScriptURL: phase2URL,
+            phase2DeployCmdScriptURL: phase2CmdURL,
             unattendXmlURL: unattendURL,
             startnetCmdURL: startnetURL,
             stubMetaDirectoryURL: stubMetaDir

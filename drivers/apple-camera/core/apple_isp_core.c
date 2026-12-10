@@ -278,12 +278,12 @@ static const apple_isp_soc_profile_t g_apple_isp_profiles[] = {
         .dart_type        = APPLE_ISP_DART_T8110,
         .dart_sid_count   = 256u,
         .dart_default_sid = 0u,
-        .isp_irqs         = { 646u, 647u, 648u, 649u },
-        .dart_irq         = 664u,
+        .isp_irqs         = { 369u, 370u, 371u, 372u }, /* Mac16,13 ADT /arm-io/isp interrupts */
+        .dart_irq         = 387u,                       /* Mac16,13 ADT /arm-io/dart-isp irq */
         .pa_bits          = 42u,
         .dram_base        = 0x10000000000ULL, /* 1 TB */
-        .iova_base        = 0x00018000000ULL,
-        .iova_size        = 0x00060000000ULL,
+        .iova_base        = 0x10000000000ULL, /* Mac16,13 ADT dart-isp vm-base (41-bit) */
+        .iova_size        = 0x000E0000000ULL, /* Mac16,13 ADT dart-isp vm-size (3.5 GiB) */
         .max_width        = APPLE_ISP_MP12_WIDTH,
         .max_height       = APPLE_ISP_MP12_HEIGHT,
         .max_fps          = 30u,
@@ -483,10 +483,7 @@ bool apple_isp_dart_validate_signature(apple_isp_dart_type_t expected_type,
     }
 
     if (expected_type == APPLE_ISP_DART_T8020) {
-        /* T8020 PARAMS2 only uses low capability bits (bypass support, etc.) */
-        if ((params2 & ~0x000000FFu) != 0u) {
-            return false;
-        }
+        /* Real Apple DART PARAMS2 populates upper hardware capability fields (ways/ports/ASCs). */
         return true;
     }
 
@@ -672,12 +669,152 @@ uint64_t apple_isp_dart_decode_pte(apple_isp_dart_type_t type, uint64_t pte)
 
 uint32_t apple_isp_dart_encode_ttbr(apple_isp_dart_type_t type, uint64_t l1_pa)
 {
+    if ((l1_pa & APPLE_ISP_PAGE_MASK) != 0ULL) {
+        return 0u;
+    }
     if (type == APPLE_ISP_DART_T8020) {
+        if (l1_pa >= (1ULL << 43u)) {
+            return 0u;
+        }
         return APPLE_DART_T8020_TTBR_VALID | (uint32_t)((l1_pa >> 12u) & 0x7FFFFFFFULL);
     }
-    /* T8110: bits [29:2] hold PA >> 14 (covers up to 42-bit PA = 4 TB), bit 0 = VALID */
+    /* T8110: bits [29:2] hold PA >> 14 (strictly 42-bit PA < 4 TB), bit 0 = VALID */
+    if (l1_pa >= APPLE_DART_T8110_TTBR_MAX_PA) {
+        return 0u;
+    }
     return APPLE_DART_T8110_TTBR_VALID |
            (uint32_t)(((l1_pa >> APPLE_ISP_PAGE_SHIFT) & 0x0FFFFFFFULL) << APPLE_DART_T8110_TTBR_ADDR_SHIFT);
+}
+
+static uint64_t isp_dart_encode_table_pte(apple_isp_dart_type_t type, uint64_t next_tbl_pa)
+{
+    if (next_tbl_pa == 0ULL || (next_tbl_pa & APPLE_ISP_PAGE_MASK) != 0ULL ||
+        next_tbl_pa >= (1ULL << APPLE_ISP_DART_MAX_PA_BITS)) {
+        return 0ULL;
+    }
+    if (type == APPLE_ISP_DART_T8110) {
+        return ((next_tbl_pa >> APPLE_DART_T8110_PTE_PADDR_SHIFT) &
+                APPLE_DART_T8110_PTE_PADDR_MASK) |
+               APPLE_DART_T8110_PTE_VALID;
+    }
+    return (next_tbl_pa & 0x00000FFFFFFFC000ULL) | 1ULL;
+}
+
+static uint64_t isp_dart_decode_table_pte(apple_isp_dart_type_t type, uint64_t entry)
+{
+    if ((entry & 1ULL) == 0ULL) {
+        return 0ULL;
+    }
+    if (type == APPLE_ISP_DART_T8110) {
+        return (entry & APPLE_DART_T8110_PTE_PADDR_MASK) << APPLE_DART_T8110_PTE_PADDR_SHIFT;
+    }
+    return entry & 0x00000FFFFFFFC000ULL;
+}
+
+static bool isp_dart_paged_iova_to_indices(const apple_isp_dart_t *dart,
+                                           uint64_t iova,
+                                           uint32_t *l0_out,
+                                           uint32_t *l1_out,
+                                           uint32_t *l2_out,
+                                           uint32_t *slot_out)
+{
+    uint32_t l0_idx;
+    uint32_t l1_idx;
+    uint32_t l2_idx;
+    uint32_t slot;
+
+    if (dart == NULL || !dart->paged_mode || iova < dart->iova_base || iova >= dart->iova_limit) {
+        return false;
+    }
+    l0_idx = (uint32_t)((iova >> APPLE_DART_L0_SHIFT) & APPLE_DART_INDEX_MASK);
+    l1_idx = (uint32_t)((iova >> APPLE_DART_L1_SHIFT) & APPLE_DART_INDEX_MASK);
+    l2_idx = (uint32_t)((iova >> APPLE_DART_L2_SHIFT) & APPLE_DART_INDEX_MASK);
+    if (dart->four_level) {
+        if (l0_idx != dart->l0_index) {
+            return false;
+        }
+    } else if ((iova >> APPLE_DART_L0_SHIFT) != 0ULL) {
+        return false;
+    }
+    if (l1_idx < dart->l1_base_index) {
+        return false;
+    }
+    slot = l1_idx - dart->l1_base_index;
+    if (slot >= dart->l2_table_count) {
+        return false;
+    }
+    *l0_out   = l0_idx;
+    *l1_out   = l1_idx;
+    *l2_out   = l2_idx;
+    *slot_out = slot;
+    return true;
+}
+
+static void isp_dart_paged_maybe_reclaim_l1(apple_isp_dart_t *dart, uint32_t l1_idx)
+{
+    uint32_t slot;
+    const uint64_t *l2_va;
+
+    if (dart == NULL || !dart->paged_mode || l1_idx < dart->l1_base_index) {
+        return;
+    }
+    slot = l1_idx - dart->l1_base_index;
+    if (slot >= dart->l2_table_count) {
+        return;
+    }
+    l2_va = dart->l2_tables + ((size_t)slot * APPLE_DART_ENTRIES_PER_TABLE);
+    for (uint32_t i = 0u; i < APPLE_DART_ENTRIES_PER_TABLE; ++i) {
+        if ((l2_va[i] & 1ULL) != 0ULL) {
+            return;
+        }
+    }
+    dart->l1_table[l1_idx] = 0ULL;
+}
+
+static void isp_dart_paged_clear_pages(apple_isp_dart_t *dart, uint64_t iova, uint32_t page_count)
+{
+    uint32_t prev_l1 = UINT32_MAX;
+
+    for (uint32_t p = 0u; p < page_count; ++p) {
+        uint64_t cur = iova + ((uint64_t)p << APPLE_ISP_PAGE_SHIFT);
+        uint32_t l0_idx = 0u, l1_idx = 0u, l2_idx = 0u, slot = 0u;
+        uint64_t *l2_va;
+        if (!isp_dart_paged_iova_to_indices(dart, cur, &l0_idx, &l1_idx, &l2_idx, &slot)) {
+            continue;
+        }
+        (void)l0_idx;
+        if (prev_l1 != UINT32_MAX && l1_idx != prev_l1) {
+            isp_dart_paged_maybe_reclaim_l1(dart, prev_l1);
+        }
+        l2_va = dart->l2_tables + ((size_t)slot * APPLE_DART_ENTRIES_PER_TABLE);
+        l2_va[l2_idx] = 0ULL;
+        prev_l1 = l1_idx;
+    }
+    if (prev_l1 != UINT32_MAX) {
+        isp_dart_paged_maybe_reclaim_l1(dart, prev_l1);
+    }
+}
+
+static apple_isp_status_t isp_dart_paged_write_page(apple_isp_dart_t *dart,
+                                                    uint64_t iova,
+                                                    uint64_t pa,
+                                                    uint32_t prot)
+{
+    uint32_t l0_idx = 0u, l1_idx = 0u, l2_idx = 0u, slot = 0u;
+    uint64_t *l2_va;
+    uint64_t l2_pa;
+
+    if (!isp_dart_paged_iova_to_indices(dart, iova, &l0_idx, &l1_idx, &l2_idx, &slot)) {
+        return APPLE_ISP_ERR_BOUNDS;
+    }
+    (void)l0_idx;
+    l2_va = dart->l2_tables + ((size_t)slot * APPLE_DART_ENTRIES_PER_TABLE);
+    l2_pa = dart->l2_tables_pa + ((uint64_t)slot * (uint64_t)APPLE_ISP_PAGE_SIZE);
+    if ((dart->l1_table[l1_idx] & 1ULL) == 0ULL) {
+        dart->l1_table[l1_idx] = isp_dart_encode_table_pte(dart->type, l2_pa);
+    }
+    l2_va[l2_idx] = apple_isp_dart_encode_pte(dart->type, pa, prot);
+    return APPLE_ISP_OK;
 }
 
 apple_isp_status_t apple_isp_dart_init(apple_isp_dart_t *dart,
@@ -687,6 +824,8 @@ apple_isp_status_t apple_isp_dart_init(apple_isp_dart_t *dart,
                                        size_t pte_count,
                                        uint64_t l1_table_pa)
 {
+    bool four_level;
+
     if (dart == NULL || prof == NULL || mmio == NULL) {
         return APPLE_ISP_ERR_ARG;
     }
@@ -701,23 +840,122 @@ apple_isp_status_t apple_isp_dart_init(apple_isp_dart_t *dart,
     if (l1_table_pa != 0ULL && (l1_table_pa & APPLE_ISP_PAGE_MASK) != 0ULL) {
         return APPLE_ISP_ERR_ARG;
     }
+    if (prof->dart_type == APPLE_ISP_DART_T8110 &&
+        l1_table_pa >= APPLE_DART_T8110_TTBR_MAX_PA) {
+        return APPLE_ISP_ERR_BOUNDS;
+    }
+
+    four_level = (prof->dart_type == APPLE_ISP_DART_T8110 &&
+                  prof->iova_base >= APPLE_DART_L1_SPAN_BYTES);
+    if (four_level) {
+        /*
+         * Single-DART 3-level mode (T8132 41-bit IOVA): must have a real L0->L1->L2
+         * backing buffer (>= 3 x 16 KiB tables = 6144 entries), valid 42-bit TTBR
+         * root PA, and IOVA aperture strictly < (1ULL << 41).
+         */
+        if (prof->iova_base >= APPLE_ISP_DART_T8132_MAX_IOVA ||
+            prof->iova_size > (APPLE_ISP_DART_T8132_MAX_IOVA - prof->iova_base)) {
+            return APPLE_ISP_ERR_BOUNDS;
+        }
+        if (pte_table == NULL || l1_table_pa == 0ULL) {
+            return APPLE_ISP_ERR_ARG;
+        }
+        if (pte_count < APPLE_DART_MIN_3LEVEL_ENTRIES) {
+            return APPLE_ISP_ERR_NOMEM;
+        }
+    }
 
     isp_memzero(dart, sizeof(*dart));
-    dart->mmio        = *mmio;
-    dart->type        = prof->dart_type;
-    dart->sid_count   = prof->dart_sid_count;
-    dart->active_sid  = prof->dart_default_sid;
-    dart->pa_bits     = prof->pa_bits;
-    dart->iova_base   = prof->iova_base;
-    dart->iova_limit  = prof->iova_base + prof->iova_size;
-    dart->pte_table   = pte_table;
-    dart->pte_count   = pte_count;
-    dart->l1_table_pa = l1_table_pa;
-    dart->initialized = true;
+    dart->mmio       = *mmio;
+    dart->type       = prof->dart_type;
+    dart->sid_count  = prof->dart_sid_count;
+    dart->active_sid = prof->dart_default_sid;
+    dart->pa_bits    = prof->pa_bits;
+    dart->iova_base  = prof->iova_base;
+    dart->iova_limit = prof->iova_base + prof->iova_size;
+    dart->pte_table  = pte_table;
+    dart->pte_count  = pte_count;
 
-    if (pte_table != NULL && pte_count > 0u) {
-        isp_memzero(pte_table, pte_count * sizeof(uint64_t));
+    if (four_level) {
+        size_t total_tables = pte_count / APPLE_DART_ENTRIES_PER_TABLE;
+        uint64_t total_bytes = (uint64_t)total_tables * (uint64_t)APPLE_ISP_PAGE_SIZE;
+        uint32_t l0_idx = (uint32_t)((prof->iova_base >> APPLE_DART_L0_SHIFT) & APPLE_DART_INDEX_MASK);
+        uint32_t l1_base = (uint32_t)((prof->iova_base >> APPLE_DART_L1_SHIFT) & APPLE_DART_INDEX_MASK);
+        uint32_t l2_avail = (uint32_t)(total_tables - 2u);
+        uint32_t max_l2_in_l0 = APPLE_DART_ENTRIES_PER_TABLE - l1_base;
+        uint64_t l1_win_base = prof->iova_base & ~(APPLE_DART_L2_SPAN_BYTES - 1ULL);
+        uint64_t table_end;
+
+        if (l1_table_pa > (UINT64_MAX - total_bytes) ||
+            (l1_table_pa + total_bytes - 1ULL) >= (1ULL << APPLE_ISP_DART_MAX_PA_BITS)) {
+            return APPLE_ISP_ERR_BOUNDS;
+        }
+        if (l2_avail > max_l2_in_l0) {
+            l2_avail = max_l2_in_l0;
+        }
+        isp_memzero(pte_table, total_tables * APPLE_DART_ENTRIES_PER_TABLE * sizeof(uint64_t));
+
+        dart->four_level     = true;
+        dart->paged_mode     = true;
+        dart->l0_index       = l0_idx;
+        dart->l1_base_index  = l1_base;
+        dart->l2_table_count = l2_avail;
+        dart->l0_table       = pte_table;
+        dart->l0_table_pa    = l1_table_pa;
+        dart->l1_table       = pte_table + APPLE_DART_ENTRIES_PER_TABLE;
+        dart->l1_table_pa    = l1_table_pa + (uint64_t)APPLE_ISP_PAGE_SIZE;
+        dart->l2_tables      = pte_table + (2u * APPLE_DART_ENTRIES_PER_TABLE);
+        dart->l2_tables_pa   = l1_table_pa + (2ULL * (uint64_t)APPLE_ISP_PAGE_SIZE);
+
+        dart->l0_table[l0_idx] = isp_dart_encode_table_pte(dart->type, dart->l1_table_pa);
+
+        table_end = l1_win_base + ((uint64_t)l2_avail * APPLE_DART_L2_SPAN_BYTES);
+        if (table_end < dart->iova_limit) {
+            dart->iova_limit = table_end;
+        }
+    } else if (pte_table != NULL &&
+               pte_count >= APPLE_DART_MIN_2LEVEL_ENTRIES &&
+               l1_table_pa != 0ULL) {
+        size_t total_tables = pte_count / APPLE_DART_ENTRIES_PER_TABLE;
+        uint64_t total_bytes = (uint64_t)total_tables * (uint64_t)APPLE_ISP_PAGE_SIZE;
+        uint32_t l1_base = (uint32_t)((prof->iova_base >> APPLE_DART_L1_SHIFT) & APPLE_DART_INDEX_MASK);
+        uint32_t l2_avail = (uint32_t)(total_tables - 1u);
+        uint32_t max_l2_in_l1 = APPLE_DART_ENTRIES_PER_TABLE - l1_base;
+        uint64_t l1_win_base = prof->iova_base & ~(APPLE_DART_L2_SPAN_BYTES - 1ULL);
+        uint64_t table_end;
+
+        if (l1_table_pa > (UINT64_MAX - total_bytes) ||
+            (l1_table_pa + total_bytes - 1ULL) >= (1ULL << APPLE_ISP_DART_MAX_PA_BITS)) {
+            return APPLE_ISP_ERR_BOUNDS;
+        }
+        if (l2_avail > max_l2_in_l1) {
+            l2_avail = max_l2_in_l1;
+        }
+        isp_memzero(pte_table, total_tables * APPLE_DART_ENTRIES_PER_TABLE * sizeof(uint64_t));
+
+        dart->four_level     = false;
+        dart->paged_mode     = true;
+        dart->l1_base_index  = l1_base;
+        dart->l2_table_count = l2_avail;
+        dart->l1_table       = pte_table;
+        dart->l1_table_pa    = l1_table_pa;
+        dart->l2_tables      = pte_table + APPLE_DART_ENTRIES_PER_TABLE;
+        dart->l2_tables_pa   = l1_table_pa + (uint64_t)APPLE_ISP_PAGE_SIZE;
+
+        table_end = l1_win_base + ((uint64_t)l2_avail * APPLE_DART_L2_SPAN_BYTES);
+        if (table_end < dart->iova_limit) {
+            dart->iova_limit = table_end;
+        }
+    } else {
+        dart->l1_table_pa = l1_table_pa;
+        if (pte_table != NULL && pte_count > 0u) {
+            isp_memzero(pte_table, pte_count * sizeof(uint64_t));
+        }
     }
+    if (dart->iova_limit <= dart->iova_base) {
+        return APPLE_ISP_ERR_BOUNDS;
+    }
+    dart->initialized = true;
 
     return APPLE_ISP_OK;
 }
@@ -764,6 +1002,7 @@ apple_isp_status_t apple_isp_dart_flush_tlb(apple_isp_dart_t *dart, uint32_t sid
 
 apple_isp_status_t apple_isp_dart_enable_stream(apple_isp_dart_t *dart, uint32_t sid)
 {
+    uint64_t root_pa;
     uint32_t ttbr_val;
 
     if (dart == NULL || !dart->initialized) {
@@ -772,8 +1011,15 @@ apple_isp_status_t apple_isp_dart_enable_stream(apple_isp_dart_t *dart, uint32_t
     if (sid >= dart->sid_count) {
         return APPLE_ISP_ERR_BOUNDS;
     }
+    if (dart->four_level && (!dart->paged_mode || dart->l0_table == NULL || dart->l0_table_pa == 0ULL)) {
+        return APPLE_ISP_ERR_STATE;
+    }
 
-    ttbr_val = apple_isp_dart_encode_ttbr(dart->type, dart->l1_table_pa);
+    root_pa  = dart->four_level ? dart->l0_table_pa : dart->l1_table_pa;
+    ttbr_val = apple_isp_dart_encode_ttbr(dart->type, root_pa);
+    if (ttbr_val == 0u) {
+        return APPLE_ISP_ERR_BOUNDS;
+    }
 
     if (dart->type == APPLE_ISP_DART_T8020) {
         uint32_t ttbr_off = APPLE_DART_T8020_TTBR_BASE + (sid * APPLE_DART_T8020_TTBR_STRIDE);
@@ -788,8 +1034,10 @@ apple_isp_status_t apple_isp_dart_enable_stream(apple_isp_dart_t *dart, uint32_t
         if ((protect & APPLE_DART_T8110_PROTECT_TTBR_TCR) == 0u) {
             uint32_t ttbr_off = APPLE_DART_T8110_TTBR_BASE + (sid * 4u);
             uint32_t tcr_off  = APPLE_DART_T8110_TCR_BASE + (sid * 4u);
+            uint32_t tcr_val  = APPLE_DART_T8110_TCR_TRANSLATE_EN |
+                                (dart->four_level ? APPLE_DART_T8110_TCR_FOUR_LEVEL : 0u);
             isp_mmio_w32(&dart->mmio, APPLE_ISP_BANK_DART, ttbr_off, ttbr_val);
-            isp_mmio_w32(&dart->mmio, APPLE_ISP_BANK_DART, tcr_off, APPLE_DART_T8110_TCR_TRANSLATE_EN);
+            isp_mmio_w32(&dart->mmio, APPLE_ISP_BANK_DART, tcr_off, tcr_val);
         }
     }
 
@@ -820,7 +1068,7 @@ static apple_isp_status_t dart_alloc_iova(const apple_isp_dart_t *dart,
     uint64_t candidate = dart->iova_base;
     uint64_t max_window = dart->iova_limit;
 
-    if (dart->pte_table != NULL && dart->pte_count > 0u) {
+    if (!dart->paged_mode && dart->pte_table != NULL && dart->pte_count > 0u) {
         uint64_t pte_window_bytes = (uint64_t)dart->pte_count << APPLE_ISP_PAGE_SHIFT;
         if (dart->iova_base <= UINT64_MAX - pte_window_bytes) {
             uint64_t pte_limit = dart->iova_base + pte_window_bytes;
@@ -919,7 +1167,17 @@ apple_isp_status_t apple_isp_dart_map(apple_isp_dart_t *dart,
         return st;
     }
 
-    if (dart->pte_table != NULL) {
+    if (dart->paged_mode) {
+        for (uint32_t p = 0u; p < pages; ++p) {
+            uint64_t cur_iova = iova + ((uint64_t)p << APPLE_ISP_PAGE_SHIFT);
+            uint64_t page_pa  = pa + ((uint64_t)p << APPLE_ISP_PAGE_SHIFT);
+            st = isp_dart_paged_write_page(dart, cur_iova, page_pa, prot);
+            if (st != APPLE_ISP_OK) {
+                isp_dart_paged_clear_pages(dart, iova, p);
+                return st;
+            }
+        }
+    } else if (dart->pte_table != NULL) {
         size_t base_idx = (size_t)((iova - dart->iova_base) >> APPLE_ISP_PAGE_SHIFT);
         if (base_idx + (size_t)pages > dart->pte_count) {
             return APPLE_ISP_ERR_NOMEM;
@@ -991,7 +1249,16 @@ apple_isp_status_t apple_isp_dart_map_sg(apple_isp_dart_t *dart,
         return st;
     }
 
-    if (dart->pte_table != NULL) {
+    if (dart->paged_mode) {
+        for (uint32_t p = 0u; p < page_count; ++p) {
+            uint64_t cur_iova = iova + ((uint64_t)p << APPLE_ISP_PAGE_SHIFT);
+            st = isp_dart_paged_write_page(dart, cur_iova, page_pas[p], prot);
+            if (st != APPLE_ISP_OK) {
+                isp_dart_paged_clear_pages(dart, iova, p);
+                return st;
+            }
+        }
+    } else if (dart->pte_table != NULL) {
         size_t base_idx = (size_t)((iova - dart->iova_base) >> APPLE_ISP_PAGE_SHIFT);
         if (base_idx + (size_t)page_count > dart->pte_count) {
             return APPLE_ISP_ERR_NOMEM;
@@ -1034,7 +1301,9 @@ apple_isp_status_t apple_isp_dart_unmap(apple_isp_dart_t *dart, uint64_t iova)
         if (!m->in_use || m->iova != iova) {
             continue;
         }
-        if (dart->pte_table != NULL) {
+        if (dart->paged_mode) {
+            isp_dart_paged_clear_pages(dart, m->iova, m->page_count);
+        } else if (dart->pte_table != NULL) {
             size_t base_idx = (size_t)((m->iova - dart->iova_base) >> APPLE_ISP_PAGE_SHIFT);
             for (uint32_t p = 0u; p < m->page_count; ++p) {
                 if (base_idx + (size_t)p < dart->pte_count) {
@@ -1066,6 +1335,71 @@ apple_isp_status_t apple_isp_dart_translate(const apple_isp_dart_t *dart,
     }
     if (iova < dart->iova_base || iova >= dart->iova_limit) {
         return APPLE_ISP_ERR_BOUNDS;
+    }
+
+    if (dart->paged_mode) {
+        uint64_t expected_root = dart->four_level ? dart->l0_table_pa : dart->l1_table_pa;
+        uint32_t ttbr = apple_isp_dart_encode_ttbr(dart->type, expected_root);
+        uint64_t walk_root;
+        uint32_t l1_idx;
+        uint32_t l2_idx;
+        uint64_t l2_pa;
+        uint64_t delta;
+        uint64_t l2_slot;
+        uint64_t l2e;
+        uint64_t valid_mask = (dart->type == APPLE_ISP_DART_T8110)
+                            ? APPLE_DART_T8110_PTE_VALID
+                            : APPLE_DART_PTE_VALID;
+
+        if (ttbr == 0u) {
+            return APPLE_ISP_ERR_BOUNDS;
+        }
+        if (dart->type == APPLE_ISP_DART_T8110) {
+            walk_root = ((uint64_t)((ttbr >> APPLE_DART_T8110_TTBR_ADDR_SHIFT) & 0x0FFFFFFFu))
+                        << APPLE_ISP_PAGE_SHIFT;
+        } else {
+            walk_root = ((uint64_t)(ttbr & 0x7FFFFFFFu)) << 12u;
+        }
+        if (walk_root != expected_root) {
+            return APPLE_ISP_ERR_PROTO;
+        }
+        if (dart->four_level) {
+            uint32_t l0_idx = (uint32_t)((iova >> APPLE_DART_L0_SHIFT) & APPLE_DART_INDEX_MASK);
+            uint64_t l1_pa;
+            if (dart->l0_table == NULL) {
+                return APPLE_ISP_ERR_BOUNDS;
+            }
+            l1_pa = isp_dart_decode_table_pte(dart->type, dart->l0_table[l0_idx]);
+            if (l1_pa == 0ULL) {
+                return APPLE_ISP_ERR_BOUNDS;
+            }
+            if (l1_pa != dart->l1_table_pa) {
+                return APPLE_ISP_ERR_PROTO;
+            }
+        }
+        l1_idx = (uint32_t)((iova >> APPLE_DART_L1_SHIFT) & APPLE_DART_INDEX_MASK);
+        l2_idx = (uint32_t)((iova >> APPLE_DART_L2_SHIFT) & APPLE_DART_INDEX_MASK);
+        if (dart->l1_table == NULL) {
+            return APPLE_ISP_ERR_BOUNDS;
+        }
+        l2_pa = isp_dart_decode_table_pte(dart->type, dart->l1_table[l1_idx]);
+        if (l2_pa == 0ULL || l2_pa < dart->l2_tables_pa) {
+            return APPLE_ISP_ERR_BOUNDS;
+        }
+        delta = l2_pa - dart->l2_tables_pa;
+        if ((delta & APPLE_ISP_PAGE_MASK) != 0ULL) {
+            return APPLE_ISP_ERR_PROTO;
+        }
+        l2_slot = delta >> APPLE_ISP_PAGE_SHIFT;
+        if (l2_slot >= (uint64_t)dart->l2_table_count) {
+            return APPLE_ISP_ERR_BOUNDS;
+        }
+        l2e = dart->l2_tables[((size_t)l2_slot * APPLE_DART_ENTRIES_PER_TABLE) + l2_idx];
+        if ((l2e & valid_mask) != valid_mask) {
+            return APPLE_ISP_ERR_BOUNDS;
+        }
+        *pa_out = apple_isp_dart_decode_pte(dart->type, l2e) + (iova & APPLE_ISP_PAGE_MASK);
+        return APPLE_ISP_OK;
     }
 
     /* Prefer hardware PTE table decode when present (works for both contiguous & SG!) */
@@ -1193,6 +1527,12 @@ apple_isp_status_t apple_isp_hw_probe_state(const apple_isp_soc_profile_t *prof,
         *probe_out = probe;
         return APPLE_ISP_ERR_NO_HW;
     }
+    if (prof->aux_pmgr_size != 0u &&
+        ((uint64_t)prof->aux_pmgr_size < 4ULL ||
+         (uint64_t)pmgr_off > ((uint64_t)prof->aux_pmgr_size - 4ULL))) {
+        *probe_out = probe;
+        return APPLE_ISP_ERR_BOUNDS;
+    }
 
     pmgr_val = isp_mmio_r32(mmio, APPLE_ISP_BANK_AUX, pmgr_off);
     probe.pmgr_checked    = true;
@@ -1232,8 +1572,17 @@ apple_isp_status_t apple_isp_hw_probe_state(const apple_isp_soc_profile_t *prof,
      * (0x22B400044/48) when PMGR was ALREADY active at entry (meaning EL2/iBoot booted
      * all ISP sub-domains); when PMGR was PWRGATE at entry, the ASC is definitely halted
      * and sub-domain 0x22B400044 is power-gated (reading it triggers an External Abort!). */
-    probe.asc_version = isp_mmio_r32(mmio, APPLE_ISP_BANK_ISP, APPLE_ISP_ASC_VERSION);
-    probe.version_valid = (probe.asc_version != 0u && probe.asc_version != 0xFFFFFFFFu);
+    /* M4 (T8132/T6040/T6041) does not expose M1/M2 ISP_ASC_VERSION (+0x1800000; live
+     * silicon raises dfsc=0x10 External Abort + SPTM-locked L2C SError). */
+    if (prof->soc_id == APPLE_ISP_SOC_T8132 ||
+        prof->soc_id == APPLE_ISP_SOC_T6040 ||
+        prof->soc_id == APPLE_ISP_SOC_T6041) {
+        probe.asc_version   = 0u;
+        probe.version_valid = false;
+    } else {
+        probe.asc_version = isp_mmio_r32(mmio, APPLE_ISP_BANK_ISP, APPLE_ISP_ASC_VERSION);
+        probe.version_valid = (probe.asc_version != 0u && probe.asc_version != 0xFFFFFFFFu);
+    }
 
     if (probe.pmgr_was_active) {
         probe.coproc_control = isp_mmio_r32(mmio, APPLE_ISP_BANK_ASC, APPLE_ISP_COPROC_CONTROL);

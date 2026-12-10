@@ -9,7 +9,7 @@
 	<key>CFBundleExecutable</key>
 	<string>AsiWinRecovery</string>
 	<key>CFBundleIconFile</key>
-	<string>AppIcon</string>
+	<string>AppIcon.icns</string>
 	<key>CFBundleIdentifier</key>
 	<string>org.asiwin.recovery</string>
 	<key>CFBundleInfoDictionaryVersion</key>

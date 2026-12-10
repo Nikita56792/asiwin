@@ -1,4 +1,5 @@
 #!/usr/bin/env python3
+# SPDX-License-Identifier: MIT
 """
 Tier B — Automated Parallels Windows 11 ARM64 WDK 10.0.28000 Builder & Test-Signer.
 
@@ -640,6 +641,7 @@ def cmd_build(args: argparse.Namespace) -> int:
                 WIN_AGENT_ROOT,
                 stage_repo / "tools" / "win_agent",
                 ignore=shutil.ignore_patterns("build", "out", "*.obj", "*.o"),
+                dirs_exist_ok=True,
             )
     else:
         (stage_repo / "tools" / "wdk_build").mkdir(parents=True, exist_ok=True)
@@ -666,11 +668,12 @@ def cmd_build(args: argparse.Namespace) -> int:
         if SLN_PATH.is_file():
             shutil.copy2(SLN_PATH, stage_repo / "tools" / "wdk_build" / SLN_PATH.name)
         shutil.copy2(PS1_PATH, stage_repo / "tools" / "wdk_build" / PS1_PATH.name)
-        if WIN_AGENT_ROOT.is_dir():
+        if WIN_AGENT_ROOT.is_dir() and not selection["build_agent"]:
             shutil.copytree(
                 WIN_AGENT_ROOT,
                 stage_repo / "tools" / "win_agent",
                 ignore=shutil.ignore_patterns("build", "out", "*.obj", "*.o"),
+                dirs_exist_ok=True,
             )
         print(
             f"[AsiWin-WDK] Incremental sync for [{', '.join(selection['selected_names'])}]: "

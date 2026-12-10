@@ -191,7 +191,7 @@ typedef struct apple_ane_get_caps {
     apple_ane_ioctl_hdr_t hdr;
     uint32_t soc_id;              /* e.g. 0x8112 (T8112 M2), 0x6041 (T6041 M4 Max) */
     uint32_t ane_gen;             /* apple_ane_gen_t (13=H13, 14=H14, 16=H16) */
-    uint32_t ane_type;            /* Live ADT ane-type (0x80 on T8112, 0x110 on T6041) */
+    uint32_t ane_type;            /* Live ADT ane-type (0x80 on T8112, 0x100 on T8132, 0x110 on T6041) */
     uint32_t core_count;          /* Neural Engine core count (16 on M1/M2/M4) */
     uint32_t peak_tops_x10;       /* Integer TOPS * 10 (110=11.0, 158=15.8, 380=38.0) */
     uint32_t hw_state;            /* Current apple_ane_hw_state_t */

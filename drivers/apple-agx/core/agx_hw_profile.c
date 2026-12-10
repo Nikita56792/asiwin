@@ -438,13 +438,13 @@ static const agx_hw_profile_t k_agx_profiles[AGX_PROFILE_COUNT] = {
         .wddm_sm_major         = 6u,
         .wddm_sm_minor         = 6u,
         .perf_state_count      = 16u,
-        .core_mask_reg_offset  = 0x00D01500u,
+        .core_mask_reg_offset  = 0x00E01500u, /* G15/G16 SGX_CORE_MASK_0 */
         .rtkit_private_vm_base = 0xFFFFFC0000000000ULL,
         .rtkit_private_vm_size = 0x2000000000ULL,
         .sgx                   = { 0x300000000ULL, 0x4000000ULL },
         .sgx_aux               = { 0x300D00000ULL, 0x180000ULL },
         .gfx_asc               = { 0x302600000ULL, 0x88000ULL },
-        .gfx_asc_aux           = { 0x302050000ULL, 0x60000ULL },
+        .gfx_asc_aux           = { 0x302050000ULL, 0x8ULL }, /* Live Mac16,13 gfx-asc reg[1] */
         .irqs                  = { 975u, 999u, 8u, 4u }, /* Live Mac16,13 sgx AIC3 975..999 */
         .capabilities          = AGX_CAP_SUPPORTS_64KB_PAGES |
                                  AGX_CAP_64BIT_ATOMICS |
@@ -462,12 +462,12 @@ static const agx_hw_profile_t k_agx_profiles[AGX_PROFILE_COUNT] = {
                                  AGX_CAP_DP_AUDIO_INFOFRAME,
         .power = {
             .min_pstate            = 1u,
-            .boot_pstate           = 7u,  /* 888 MHz (~60% of 1470 MHz turbo) */
-            .nominal_pstate        = 10u,
+            .boot_pstate           = 4u,  /* 836 MHz (~57% of 1470 MHz turbo) */
+            .nominal_pstate        = 9u,  /* 1170 MHz (~80% of 1470 MHz turbo) */
             .max_pstate            = 15u,
             .min_freq_mhz          = 338u,
-            .boot_freq_mhz         = 888u,
-            .nominal_freq_mhz      = 1110u,
+            .boot_freq_mhz         = 836u,
+            .nominal_freq_mhz      = 1170u,
             .turbo_freq_mhz        = 1470u,
             .avg_power_target_mw   = 10000u,
             .max_power_mw          = 15500u,
@@ -480,22 +480,23 @@ static const agx_hw_profile_t k_agx_profiles[AGX_PROFILE_COUNT] = {
             .memory_bandwidth_gbps = 120u,
             .opp_count             = 16u,
             .opp_table             = {
-                {    0u,   0u,   0u,     0u },
-                {  338u, 550u, 720u,   750u },
-                {  426u, 565u, 720u,  1050u },
-                {  516u, 582u, 720u,  1450u },
-                {  606u, 602u, 725u,  1950u },
-                {  702u, 624u, 735u,  2600u },
-                {  798u, 648u, 745u,  3400u },
-                {  888u, 672u, 755u,  4300u }, /* Boot */
-                {  966u, 696u, 770u,  5350u },
-                { 1038u, 722u, 785u,  6500u },
-                { 1110u, 748u, 800u,  7800u }, /* Nominal */
-                { 1182u, 776u, 818u,  9200u },
-                { 1254u, 806u, 836u, 10700u },
-                { 1326u, 836u, 855u, 12300u },
-                { 1398u, 868u, 875u, 13800u },
-                { 1470u, 902u, 900u, 15200u }  /* P-max Turbo */
+                /* Live Mac16,13 (T8132) sgx perf-states + perf-states-sram */
+                {    0u, 125u, 780u,     0u }, /* P0: Off / retention rail */
+                {  338u, 630u, 780u,   750u }, /* P1: Min */
+                {  618u, 650u, 780u,  1450u }, /* P2 */
+                {  796u, 675u, 780u,  2400u }, /* P3 */
+                {  836u, 720u, 780u,  3100u }, /* P4: Boot */
+                {  928u, 720u, 780u,  3900u }, /* P5 */
+                {  952u, 775u, 780u,  4750u }, /* P6 */
+                { 1056u, 775u, 780u,  5800u }, /* P7 */
+                { 1053u, 835u, 835u,  6500u }, /* P8 */
+                { 1170u, 835u, 835u,  7800u }, /* P9: Nominal */
+                { 1152u, 875u, 875u,  8500u }, /* P10 */
+                { 1278u, 875u, 875u, 10200u }, /* P11 */
+                { 1204u, 905u, 905u, 10900u }, /* P12 */
+                { 1338u, 905u, 905u, 12500u }, /* P13 */
+                { 1326u, 980u, 980u, 13600u }, /* P14 */
+                { 1470u, 980u, 980u, 15200u }  /* P15: P-max Turbo */
             }
         },
         .display = {
@@ -552,7 +553,7 @@ static const agx_hw_profile_t k_agx_profiles[AGX_PROFILE_COUNT] = {
         .wddm_sm_major         = 6u,
         .wddm_sm_minor         = 6u,
         .perf_state_count      = 16u,
-        .core_mask_reg_offset  = 0x00D01500u,
+        .core_mask_reg_offset  = 0x00E01500u, /* G15/G16 SGX_CORE_MASK_0 (+0x4 for high bits) */
         .rtkit_private_vm_base = 0xFFFFFC0000000000ULL,
         .rtkit_private_vm_size = 0x2000000000ULL,
         .sgx                   = { 0x288000000ULL, 0x3758000ULL },
@@ -684,7 +685,7 @@ static const agx_hw_profile_t k_agx_profiles[AGX_PROFILE_COUNT] = {
         .wddm_sm_major         = 6u,
         .wddm_sm_minor         = 6u,
         .perf_state_count      = 16u,
-        .core_mask_reg_offset  = 0x00D01500u,
+        .core_mask_reg_offset  = 0x00E01500u, /* G15/G16 SGX_CORE_MASK_0 */
         .rtkit_private_vm_base = 0xFFFFFC0000000000ULL,
         .rtkit_private_vm_size = 0x2000000000ULL,
         .sgx                   = { 0x288000000ULL, 0x3758000ULL },
@@ -911,9 +912,17 @@ const agx_hw_profile_t *agx_hw_profile_detect(
         }
     }
 
-    /* 2. Translated / Platform Interrupt (disambiguates T8112 SPI 714 vs T8103 563..579) */
+    /* 2. Native SoC-specific AIC Interrupt (disambiguates T8103 563..579, T8112 697..705,
+     *    T8132 975..999, T604x 1481..1507). Shared EL2 remapped SPI 714 is deferred until
+     *    after unique MMIO matching so M4 T8132 (0x300000000) / T604x (0x288000000) running
+     *    under EL2 SPI 714 are never misclassified as M2 T8112! */
+    bool saw_el2_agx0_spi = false;
     if (irqs != NULL) {
         for (uint32_t i = 0u; i < irq_count; ++i) {
+            if (irqs[i] == AGX_EL2_PLAT_AGX0_SPI) {
+                saw_el2_agx0_spi = true;
+                continue;
+            }
             const agx_hw_profile_t *cand = agx_hw_profile_by_irq(irqs[i]);
             if (cand != NULL) {
                 return cand;
@@ -921,7 +930,7 @@ const agx_hw_profile_t *agx_hw_profile_detect(
         }
     }
 
-    /* 3. Unique MMIO (base + size) match (disambiguates T8132 0x300000000 vs T604x 0x288000000) */
+    /* 3. Unique MMIO (base + size) match (disambiguates T8132 0x300000000 / 0x302600000) */
     if (mmio_bases != NULL && mmio_sizes != NULL) {
         for (uint32_t i = 0u; i < mmio_count; ++i) {
             const uint64_t base = mmio_bases[i];
@@ -945,7 +954,7 @@ const agx_hw_profile_t *agx_hw_profile_detect(
         }
     }
 
-    /* 4. Unique MMIO base match (e.g., 0x288000000 -> M4 Max T6041) */
+    /* 4. Unique MMIO base match (e.g., T8132 0x300000000 even with trimmed ACPI BAR0 size) */
     if (mmio_bases != NULL) {
         for (uint32_t i = 0u; i < mmio_count; ++i) {
             const uint64_t base = mmio_bases[i];
@@ -967,12 +976,53 @@ const agx_hw_profile_t *agx_hw_profile_detect(
         }
     }
 
-    /* 5. Generic legacy ACPI _HID ("APPL0002") when no higher-priority disambiguator matched */
+    /* 5. Shared EL2 platform SPI 714 disambiguates colliding M1/M2 base 0x204000000 (or
+     *    no MMIO supplied) toward M2 T8112 without hijacking M4 Pro/Max 0x288000000. */
+    if (saw_el2_agx0_spi) {
+        bool has_any_mmio = false;
+        bool matches_t8112_mmio = false;
+        if (mmio_bases != NULL) {
+            for (uint32_t i = 0u; i < mmio_count; ++i) {
+                if (mmio_bases[i] == 0ULL) {
+                    continue;
+                }
+                has_any_mmio = true;
+                if (mmio_bases[i] == k_agx_profiles[AGX_PROFILE_G14G_T8112].sgx.base ||
+                    mmio_bases[i] == k_agx_profiles[AGX_PROFILE_G14G_T8112].gfx_asc.base) {
+                    matches_t8112_mmio = true;
+                }
+            }
+        }
+        if (!has_any_mmio || matches_t8112_mmio) {
+            return &k_agx_profiles[AGX_PROFILE_G14G_T8112];
+        }
+    }
+
+    /* 6. Non-T8103 shared MMIO bases (e.g. M4 Pro/Max 0x288000000, M2 Pro/Max 0x404000000)
+     *    must beat generic legacy APPL0002 (M1 T8103 @ 0x204000000). */
+    if (mmio_bases != NULL) {
+        for (uint32_t i = 0u; i < mmio_count; ++i) {
+            const uint64_t base = mmio_bases[i];
+            if (base == 0ULL ||
+                base == k_agx_profiles[AGX_PROFILE_G13G_T8103].sgx.base ||
+                base == k_agx_profiles[AGX_PROFILE_G13G_T8103].gfx_asc.base) {
+                continue;
+            }
+            for (uint32_t p = 0u; p < (uint32_t)AGX_PROFILE_COUNT; ++p) {
+                const agx_hw_profile_t *prof = &k_agx_profiles[p];
+                if (prof->sgx.base == base || prof->gfx_asc.base == base) {
+                    return prof;
+                }
+            }
+        }
+    }
+
+    /* 7. Generic legacy ACPI _HID ("APPL0002") when no higher-priority disambiguator matched */
     if (generic_hwid_match != NULL) {
         return generic_hwid_match;
     }
 
-    /* 6. Shared MMIO base fallback (prefer M2 T8112 on 0x204000000 if no HWID/IRQ) */
+    /* 8. Shared MMIO base fallback (prefer M2 T8112 on 0x204000000 if no HWID/IRQ) */
     if (mmio_bases != NULL) {
         for (uint32_t i = 0u; i < mmio_count; ++i) {
             const uint64_t base = mmio_bases[i];
@@ -992,7 +1042,7 @@ const agx_hw_profile_t *agx_hw_profile_detect(
         }
     }
 
-    /* 7. Safe default fallback when ACPI provides no HWID/IRQ/MMIO resources */
+    /* 9. Safe default fallback when ACPI provides no HWID/IRQ/MMIO resources */
     return &k_agx_profiles[AGX_PROFILE_G14G_T8112];
 }
 
@@ -1021,10 +1071,29 @@ static bool agx_power_spec_validate(const agx_hw_profile_t *p) {
             pw->opp_table[i].power_mw == 0u) {
             return false;
         }
-        if (i > 1u &&
-            (pw->opp_table[i].freq_mhz <= pw->opp_table[i - 1u].freq_mhz ||
-             pw->opp_table[i].volt_mv < pw->opp_table[i - 1u].volt_mv)) {
+        if (pw->opp_table[i].freq_mhz > pw->opp_table[pw->max_pstate].freq_mhz) {
             return false;
+        }
+        if (i > 1u) {
+            if (pw->opp_table[i].volt_mv < pw->opp_table[i - 1u].volt_mv) {
+                return false;
+            }
+            if (p->generation >= AGX_GEN_G16) {
+                /* G16 paired-rail perf-states (Mac16,13 sgx) pair two frequencies per
+                 * voltage step (e.g. P7 1056 MHz @ 775 mV -> P8 1053 MHz @ 835 mV).
+                 * Enforce strict frequency growth within each voltage pair and across
+                 * every 2-step stride while preserving monotonic voltage. */
+                if (pw->opp_table[i].volt_mv == pw->opp_table[i - 1u].volt_mv &&
+                    pw->opp_table[i].freq_mhz <= pw->opp_table[i - 1u].freq_mhz) {
+                    return false;
+                }
+                if (i >= 3u &&
+                    pw->opp_table[i].freq_mhz <= pw->opp_table[i - 2u].freq_mhz) {
+                    return false;
+                }
+            } else if (pw->opp_table[i].freq_mhz <= pw->opp_table[i - 1u].freq_mhz) {
+                return false;
+            }
         }
     }
     if (pw->min_freq_mhz != pw->opp_table[pw->min_pstate].freq_mhz ||

@@ -51,7 +51,9 @@
 #define ANS_NVME_BOOT_STATUS_OK       0xDE71CE55U
 
 //
-// Apple Linear-SQ + NVMMU registers inside NvmmuBase (== NvmeBase on M1/M2).
+// Apple Linear-SQ + NVMMU registers inside NvmmuBase (== NvmeBase on M1/M2
+// and on M4 unified reg[9] 0x60000 BAR; reg[3] throws L2C bus errors on M4).
+// ANS_NVMMU_TCB_STAT at 0x28120 matches Linux apple.c and Windows AppleAns.sys.
 //
 #define ANS_NVME_LINEAR_SQ_CTRL       0x24908U
 #define ANS_NVME_LINEAR_SQ_CTRL_EN    (1U << 0)
@@ -182,6 +184,7 @@ typedef struct {
   EFI_PHYSICAL_ADDRESS      AscBase;
   UINT64                    AscSize;
   BOOLEAN                   IsSplitBar;
+  BOOLEAN                   RequiresIoqFixup;
   ANS_NVME_QUEUE            AdminQ;
   ANS_NVME_QUEUE            IoQ;
   UINT8                     *BounceBuf;

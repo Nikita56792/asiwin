@@ -81,8 +81,15 @@ typedef enum brcm_ring_id {
 /* Broadcom escan request/parameter wire versions (upstream Linux fwil_types.h) */
 #define BRCM_ESCAN_REQ_VERSION_V1       1U
 #define BRCM_ESCAN_REQ_VERSION_V2       2U
+#define BRCM_ESCAN_REQ_VERSION_V3       3U
+#define BRCM_ESCAN_REQ_VERSION_V4       4U
 #define BRCM_SCAN_PARAMS_VERSION_V2     2U
+#define BRCM_SCAN_PARAMS_VERSION_V3     3U
+#define BRCM_SCAN_PARAMS_VERSION_V4     4U
 #define BRCM_SCAN_PARAMS_V2_FIXED_SIZE  72U
+#define BRCM_SCAN_PARAMS_V3_FIXED_SIZE  72U
+#define BRCM_SCAN_PARAMS_V4_FIXED_SIZE  76U
+#define BRCM_SCAN_SSID_TYPE_INC_RNR     0x02U
 #define BRCM_WL_SCAN_ACTION_START       1U
 #define BRCM_WL_SCAN_ACTION_CONTINUE    2U
 #define BRCM_WL_SCAN_ACTION_ABORT       3U
@@ -167,6 +174,7 @@ typedef enum brcm_ring_id {
 /* Broadcom extended-join & direct WLC_SET_SSID / WLC_DISASSOC wire sizes */
 #define BRCM_EXT_JOIN_V0_BODY_SIZE      70U
 #define BRCM_EXT_JOIN_V1_BODY_SIZE      78U
+#define BRCM_EXT_JOIN_V2_BODY_SIZE      82U
 #define BRCM_JOIN_SET_SSID_V0_SIZE      48U
 #define BRCM_JOIN_SET_SSID_V1_SIZE      52U
 #define BRCM_SCB_VAL_WIRE_SIZE          12U
@@ -200,6 +208,10 @@ typedef enum brcm_ring_id {
 /* Upstream Linux brcmfmac/wcc/core.c: BRCMF_WCC_E_LAST = 213 -> DIV_ROUND_UP(213, 8) = 27.
  * BCM4387/4388 WCC firmware enforces a minimum length check on event_msgs (>= 27 bytes). */
 #define BRCM_EVENTING_MASK_LEN          27U
+#define BRCM_EVENTING_MASK_MAX_LEN      64U
+#define BRCM_EVENTMSGS_EXT_HDR_LEN      4U
+#define BRCM_EVENTMSGS_EXT_VER          1U
+#define BRCM_EVENTMSGS_EXT_CMD_SET_MASK 3U
 
 #define BRCM_E_STATUS_SUCCESS           0U
 #define BRCM_E_STATUS_FAIL              1U
@@ -341,10 +353,10 @@ typedef enum brcm_ring_id {
 #define BRCM_WDI_KEY_DIR_OUTBOUND               2U
 #define BRCM_WDI_KEY_DIR_BOTH                   3U
 
-/* WDI Band IDs */
+/* WDI Band IDs (exact match to WDK dot11wificxtypes.hpp WDI_BAND_ID_*) */
 #define BRCM_WDI_BAND_ID_2400                   1U
 #define BRCM_WDI_BAND_ID_5000                   2U
-#define BRCM_WDI_BAND_ID_6000                   6U
+#define BRCM_WDI_BAND_ID_6000                   5U
 
 /* IOCTL & DMA limits */
 #define BRCM_MSGBUF_MAX_IOCTL_BYTES     4096U
@@ -864,6 +876,14 @@ brcm_status_t brcm_msgbuf_enable_events(brcm_msgbuf_t *mb,
                                         uint8_t        ifidx,
                                         uint16_t      *out_trans_id);
 
+/* Same event set via legacy "event_msgs" (padded to mask_len) or "event_msgs_ext"
+ * (bcmdhd eventmsgs_ext_t, SET_MASK) for newer firmware that rejects event_msgs. */
+brcm_status_t brcm_msgbuf_enable_events_ex(brcm_msgbuf_t *mb,
+                                           uint8_t        ifidx,
+                                           bool           use_ext,
+                                           uint8_t        mask_len,
+                                           uint16_t      *out_trans_id);
+
 /* Generic Broadcom IOVAR getters/setters over MsgBuf WLC_GET_VAR / WLC_SET_VAR */
 brcm_status_t brcm_msgbuf_iovar_get(brcm_msgbuf_t *mb,
                                     uint8_t        ifidx,
@@ -884,6 +904,15 @@ brcm_status_t brcm_msgbuf_iovar_set_u32(brcm_msgbuf_t *mb,
                                         uint32_t       value,
                                         uint16_t      *out_trans_id);
 
+/* Firmware scan struct version negotiation ("scan_ver", 1..4) */
+brcm_status_t brcm_msgbuf_cmd_get_scan_ver(brcm_msgbuf_t *mb,
+                                           uint8_t        ifidx,
+                                           uint16_t      *out_trans_id);
+
+uint8_t brcm_msgbuf_parse_scan_ver(int16_t        fw_status,
+                                   const uint8_t *resp_buf,
+                                   size_t         resp_len);
+
 /* Firmware join struct version negotiation ("join_ver", default v0 = 70B) */
 brcm_status_t brcm_msgbuf_cmd_get_join_ver(brcm_msgbuf_t *mb,
                                            uint8_t        ifidx,
@@ -902,7 +931,9 @@ typedef enum brcm_join_op_kind {
     BRCM_JOIN_OP_SSID_V1      = 12, /* direct WLC_SET_SSID (26) v1 (52B) */
     BRCM_JOIN_OP_EXT_V0_ALLCH = 20, /* "join" v0 (70B) with chanspec = 0 (all channels) */
     BRCM_JOIN_OP_EXT_V0_CH    = 21, /* "join" v0 (70B) with explicit target chanspec */
-    BRCM_JOIN_OP_SSID_V0      = 22  /* direct WLC_SET_SSID (26) v0 (48B) */
+    BRCM_JOIN_OP_SSID_V0      = 22, /* direct WLC_SET_SSID (26) v0 (48B) */
+    BRCM_JOIN_OP_EXT_V2_ALLCH = 30, /* "join" v2 (82B) with chanspec = 0 (all channels) */
+    BRCM_JOIN_OP_EXT_V2_CH    = 31  /* "join" v2 (82B) with explicit target chanspec */
 } brcm_join_op_kind_t;
 
 size_t brcm_msgbuf_build_join_plan(uint8_t              negotiated_join_ver,
@@ -984,6 +1015,13 @@ brcm_status_t brcm_msgbuf_cmd_scan(brcm_msgbuf_t            *mb,
                                    uint8_t                   ifidx,
                                    const brcm_scan_params_t *params,
                                    uint16_t                 *out_trans_id);
+
+brcm_status_t brcm_msgbuf_escan_start_ver(brcm_msgbuf_t            *mb,
+                                          uint8_t                   ifidx,
+                                          const brcm_scan_params_t *params,
+                                          uint16_t                  sync_id,
+                                          uint8_t                   scan_ver,
+                                          uint16_t                 *out_trans_id);
 
 brcm_status_t brcm_msgbuf_escan_start_ex(brcm_msgbuf_t            *mb,
                                          uint8_t                   ifidx,

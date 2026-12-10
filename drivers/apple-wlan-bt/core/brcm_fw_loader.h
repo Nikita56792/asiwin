@@ -196,11 +196,20 @@ brcm_status_t brcm_blob_next_chunk(const brcm_blob_desc_t *desc,
                                    brcm_dload_chunk_t     *out_chunk,
                                    uint8_t                 hdr_wire[BRCM_DLOAD_HDR_SIZE]);
 
-/*
- * Uploads parsed firmware + encoded NVRAM blob into BAR2 TCM RAM, starts the
- * chip ARM CPU (ARMCR4 or ARMCA7), polls TCM top-4 for the shared-info
- * pointer, and parses shared-info + ring-info structures.
- */
+    /*
+     * Uploads parsed firmware + encoded NVRAM blob (plus optional Apple .sig) into
+     * BAR2 TCM RAM, starts the chip ARM CPU (ARMCR4 or ARMCA7), polls TCM top-4
+     * for the shared-info pointer, and parses shared-info + ring-info structures.
+     */
+brcm_status_t brcm_fw_upload_and_boot_ex(brcm_device_t           *dev,
+                                         const brcm_fw_image_t   *fw,
+                                         const uint8_t           *nvram_blob,
+                                         size_t                   nvram_len,
+                                         const uint8_t           *sig_data,
+                                         size_t                   sig_len,
+                                         uint32_t                 poll_limit,
+                                         brcm_pcie_shared_info_t *out_shared);
+
 brcm_status_t brcm_fw_upload_and_boot(brcm_device_t           *dev,
                                       const brcm_fw_image_t   *fw,
                                       const uint8_t           *nvram_blob,
@@ -231,6 +240,8 @@ typedef struct brcm_fw_bundle {
     size_t         clm_len;
     const uint8_t *txcap_data;     /* Optional Apple .txcb calibration blob */
     size_t         txcap_len;
+    const uint8_t *sig_data;       /* Optional Apple .sig firmware signature (BCM4388+) */
+    size_t         sig_len;
     uint8_t       *nvram_scratch;  /* Caller-provided scratch buffer for NVRAM encoding */
     size_t         nvram_scratch_cap;
 } brcm_fw_bundle_t;
@@ -242,6 +253,7 @@ typedef struct brcm_fw_boot_diag {
     uint8_t              chip_rev;
     uint32_t             fwid;
     uint32_t             quirk_patches;
+    bool                 has_sig;
     bool                 has_clm;
     bool                 has_txcap;
     brcm_blob_desc_t     clm_desc;
@@ -265,8 +277,8 @@ const char *brcm_fw_chip_prefix(uint16_t chip_id);
  * ========================================================================== */
 
 #define BRCM_CODENAME_MAX_LEN         32U
-#define BRCM_4388_CODENAME_COUNT      6U
-#define BRCM_MAX_CODENAME_CANDIDATES  8U
+#define BRCM_4388_CODENAME_COUNT      7U
+#define BRCM_MAX_CODENAME_CANDIDATES  10U
 #define BRCM_FW_PATH_MAX_CHARS        192U
 
 typedef enum brcm_fw_blob_kind {
@@ -275,7 +287,8 @@ typedef enum brcm_fw_blob_kind {
     BRCM_FW_BLOB_WLAN_CLM   = 2, /* .clmb / .clm_blob */
     BRCM_FW_BLOB_WLAN_TXCAP = 3, /* .txcb / .txcap_blob */
     BRCM_FW_BLOB_BT_FW      = 4, /* .bin / .hcd */
-    BRCM_FW_BLOB_BT_PTB     = 5  /* .ptb */
+    BRCM_FW_BLOB_BT_PTB     = 5, /* .ptb */
+    BRCM_FW_BLOB_WLAN_SIG   = 6  /* .sig (Apple secure-boot FW signature) */
 } brcm_fw_blob_kind_t;
 
 typedef bool (*brcm_fw_path_probe_fn)(const char *rel_path, void *probe_ctx);

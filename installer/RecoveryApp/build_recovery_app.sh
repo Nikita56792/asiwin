@@ -127,16 +127,72 @@ if echo "$OTOOL_OUT" | grep -iE 'SwiftUI|Combine|CryptoKit|CryptoTokenKit'; then
 fi
 echo "[OK] Zero forbidden frameworks (SwiftUI/Combine/CryptoKit/CryptoTokenKit)."
 
+# Verify only RecoveryOS-present non-weak Swift stdlib dylibs are required (weak-linked libs are fine).
+while read -r swift_lib; do
+    [ -z "$swift_lib" ] && continue
+    case "$swift_lib" in
+        libswiftCore.dylib|libswiftDarwin.dylib|libswiftDispatch.dylib|libswiftObjectiveC.dylib|libswift_Concurrency.dylib) ;;
+        *)
+            echo "[ERROR] Non-weak Swift library '$swift_lib' may be absent in RecoveryOS!" >&2
+            exit 1
+            ;;
+    esac
+done < <(printf '%s\n' "$OTOOL_OUT" | grep '/usr/lib/swift/' | grep -v ', weak)' | sed -E 's#.*/usr/lib/swift/([^ ]+).*#\1#')
+echo "[OK] Non-weak Swift dylibs strictly within RecoveryOS allowlist."
+
 if ! grep -q 'CFBundleDisplayName' "$APP_BUNDLE/Contents/Resources/en.lproj/InfoPlist.strings"; then
     echo "[ERROR] Missing localized CFBundleDisplayName in en.lproj/InfoPlist.strings!" >&2
     exit 1
 fi
 echo "[OK] Localized en.lproj/InfoPlist.strings verified."
 
-# 6. Smoke test CLI --help
-echo "[6/6] Running --help smoke test..."
+# Verify Recovery Springboard NSBundle display-name & icon lookup contract
+cat > "$TMP_BUILD/bundle_lookup_check.m" <<'OBJC'
+#import <AppKit/AppKit.h>
+#import <Foundation/Foundation.h>
+int main(int argc, const char **argv) {
+    @autoreleasepool {
+        if (argc != 2) return 2;
+        NSBundle *bundle = [NSBundle bundleWithPath:[NSString stringWithUTF8String:argv[1]]];
+        if (!bundle) { fprintf(stderr, "FAIL: NSBundle nil\n"); return 1; }
+        if (!bundle.executablePath || ![[NSFileManager defaultManager] isExecutableFileAtPath:bundle.executablePath]) {
+            fprintf(stderr, "FAIL: executable missing or not executable\n");
+            return 1;
+        }
+        NSString *locName = bundle.localizedInfoDictionary[@"CFBundleDisplayName"];
+        if (![locName isEqualToString:@"AsiWin Recovery"]) {
+            fprintf(stderr, "FAIL: localized CFBundleDisplayName=%s\n", locName.UTF8String ?: "(nil)");
+            return 1;
+        }
+        NSMutableDictionary *springboardItem = [NSMutableDictionary new];
+        [springboardItem setObject:locName forKey:@"BundleDisplayName"];
+        NSString *iconName = bundle.infoDictionary[@"CFBundleIconFile"];
+        if (![iconName isEqualToString:@"AppIcon.icns"]) {
+            fprintf(stderr, "FAIL: CFBundleIconFile=%s (expected AppIcon.icns)\n", iconName.UTF8String ?: "(nil)");
+            return 1;
+        }
+        NSString *iconPath = [bundle pathForResource:iconName ofType:nil];
+        NSImage *icon = iconPath ? [[NSImage alloc] initWithContentsOfFile:iconPath] : nil;
+        if (!icon || !icon.valid || icon.size.width <= 0 || icon.size.height <= 0) {
+            fprintf(stderr, "FAIL: icon lookup/decode failed for %s\n", iconName.UTF8String ?: "(nil)");
+            return 1;
+        }
+        printf("[OK] Springboard BundleLookupCheck passed (display=%s, icon=%s %.0fx%.0f)\n",
+               [springboardItem[@"BundleDisplayName"] UTF8String], iconName.UTF8String,
+               icon.size.width, icon.size.height);
+        return 0;
+    }
+}
+OBJC
+xcrun clang -fobjc-arc -Wall -Wextra -Werror -framework Foundation -framework AppKit \
+    "$TMP_BUILD/bundle_lookup_check.m" -o "$TMP_BUILD/bundle_lookup_check"
+"$TMP_BUILD/bundle_lookup_check" "$APP_BUNDLE"
+
+# 6. Smoke test CLI --help and Springboard unknown-argument tolerance
+echo "[6/6] Running --help & Springboard argument smoke tests..."
 "$BIN_PATH" --help >/dev/null
-echo "[OK] --help exited 0."
+"$BIN_PATH" -isFromSpringboard YES -AppleLanguages "(" en ")" -l en /Volumes/Windows\ 11 --help >/dev/null
+echo "[OK] --help and Springboard argument tolerance exited 0."
 
 echo "========================================================================"
 echo " SUCCESS: Built and verified $APP_BUNDLE"

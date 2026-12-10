@@ -2,7 +2,28 @@
 // SPDX-License-Identifier: MIT
 
 import AppKit
+import Darwin
 import Foundation
+
+private enum LaunchTrace {
+    static func mark(_ milestone: String) {
+        let ts = String(format: "%.3f", Date().timeIntervalSince1970)
+        let line = "\(ts) pid=\(getpid()) ppid=\(getppid()) \(milestone)\n"
+        let bytes = Array(line.utf8)
+        let fd = Darwin.open(
+            "/tmp/asiwin-recovery-startup.log",
+            O_WRONLY | O_CREAT | O_APPEND | O_NOFOLLOW | O_NONBLOCK,
+            0o600
+        )
+        guard fd >= 0 else { return }
+        defer { Darwin.close(fd) }
+        bytes.withUnsafeBytes { raw in
+            if let base = raw.baseAddress {
+                _ = Darwin.write(fd, base, raw.count)
+            }
+        }
+    }
+}
 
 private final class AppDelegate: NSObject, NSApplicationDelegate {
     private let options: LaunchOptions
@@ -13,68 +34,72 @@ private final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     func applicationDidFinishLaunching(_ notification: Notification) {
+        LaunchTrace.mark("delegate.didFinishLaunching")
+        installMainMenu()
         let wc = MainWindowController(options: options)
         self.windowController = wc
         wc.showWindow(nil)
         wc.window?.makeKeyAndOrderFront(nil)
         NSApp.activate(ignoringOtherApps: true)
+        LaunchTrace.mark("window.orderedFront")
     }
 
     func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool {
         true
     }
-}
 
-private func parseArguments(_ args: [String]) -> (LaunchOptions, String?) {
-    var opts = LaunchOptions()
-    var i = 1
-    while i < args.count {
-        let arg = args[i]
-        switch arg {
-        case "-h", "--help":
-            opts.showHelp = true
-        case "--preview":
-            opts.previewMode = true
-        case "--check-config":
-            opts.checkConfigRequested = true
-            if i + 1 < args.count && !args[i + 1].hasPrefix("-") {
-                i += 1
-                opts.checkConfigPath = args[i]
-            }
-        case "--volume":
-            guard i + 1 < args.count else { return (opts, "Missing path after --volume") }
-            i += 1
-            opts.volumeOverridePath = args[i]
-        case "--expand-macho":
-            guard i + 2 < args.count else { return (opts, "Usage: --expand-macho <input> <output>") }
-            opts.expandMachOInput = args[i + 1]
-            opts.expandMachOOutput = args[i + 2]
-            i += 2
-        case "--window-mib":
-            guard i + 1 < args.count, let v = Int(args[i + 1]), v > 0 else {
-                return (opts, "Invalid integer for --window-mib")
-            }
-            i += 1
-            opts.expandWindowMiB = v
-        case "--slot-mib":
-            guard i + 1 < args.count, let v = Int(args[i + 1]), v > 0 else {
-                return (opts, "Invalid integer for --slot-mib")
-            }
-            i += 1
-            opts.expandSlotMiB = v
-        default:
-            // Ignore macOS LaunchServices arguments like -psn_0_12345 or -NSDocumentRevisionsDebugMode
-            if arg.hasPrefix("-psn_") || arg.hasPrefix("-Apple") || arg.hasPrefix("-NS") {
-                if arg != "-psn_" && !arg.hasPrefix("-psn_") && i + 1 < args.count && !args[i + 1].hasPrefix("-") {
-                    i += 1
-                }
-            } else {
-                return (opts, "Unknown argument: \(arg)")
-            }
+    private func installMainMenu() {
+        let mainMenu = NSMenu()
+
+        func addSubmenu(_ title: String) -> NSMenu {
+            let item = NSMenuItem(title: title, action: nil, keyEquivalent: "")
+            let sub = NSMenu(title: title)
+            item.submenu = sub
+            mainMenu.addItem(item)
+            return sub
         }
-        i += 1
+
+        let appMenu = addSubmenu("AsiWin Recovery")
+        appMenu.addItem(
+            withTitle: "About AsiWin Recovery",
+            action: #selector(NSApplication.orderFrontStandardAboutPanel(_:)),
+            keyEquivalent: ""
+        )
+        appMenu.addItem(.separator())
+        appMenu.addItem(
+            withTitle: "Quit AsiWin Recovery",
+            action: #selector(NSApplication.terminate(_:)),
+            keyEquivalent: "q"
+        )
+
+        let editMenu = addSubmenu("Edit")
+        editMenu.addItem(withTitle: "Cut", action: #selector(NSText.cut(_:)), keyEquivalent: "x")
+        editMenu.addItem(withTitle: "Copy", action: #selector(NSText.copy(_:)), keyEquivalent: "c")
+        editMenu.addItem(withTitle: "Paste", action: #selector(NSText.paste(_:)), keyEquivalent: "v")
+        editMenu.addItem(withTitle: "Select All", action: #selector(NSText.selectAll(_:)), keyEquivalent: "a")
+
+        let utilMenu = addSubmenu("Utilities")
+        let termItem = utilMenu.addItem(
+            withTitle: "Terminal",
+            action: #selector(openTerminalFromMenu(_:)),
+            keyEquivalent: "t"
+        )
+        termItem.keyEquivalentModifierMask = [.command, .option]
+        termItem.target = self
+
+        let winMenu = addSubmenu("Window")
+        winMenu.addItem(
+            withTitle: "Bring All to Front",
+            action: #selector(NSApplication.arrangeInFront(_:)),
+            keyEquivalent: ""
+        )
+        NSApp.windowsMenu = winMenu
+        NSApp.mainMenu = mainMenu
     }
-    return (opts, nil)
+
+    @objc private func openTerminalFromMenu(_ sender: Any?) {
+        RecoveryActions.openTerminal { _ in }
+    }
 }
 
 private func printHelp() {
@@ -174,8 +199,11 @@ private func runExpandMachOCLI(_ options: LaunchOptions) -> Int32 {
 
 // MARK: - Main Entrypoint
 
-let (options, parseError) = parseArguments(CommandLine.arguments)
+LaunchTrace.mark("entry.start argc=\(CommandLine.arguments.count) argv=\(CommandLine.arguments.dropFirst().joined(separator: " "))")
+
+let (options, parseError) = LaunchOptions.parseArguments(CommandLine.arguments)
 if let parseError {
+    LaunchTrace.mark("entry.cliError=\(parseError)")
     fputs("Error: \(parseError)\nUse --help for usage.\n", stderr)
     exit(64)
 }
@@ -193,8 +221,10 @@ if options.checkConfigRequested {
     exit(runCheckConfigCLI(options))
 }
 
+LaunchTrace.mark("entry.beforeNSApplication")
 private let app = NSApplication.shared
-app.setActivationPolicy(.regular)
 private let delegate = AppDelegate(options: options)
 app.delegate = delegate
+app.setActivationPolicy(.regular)
+LaunchTrace.mark("entry.beforeRun")
 app.run()

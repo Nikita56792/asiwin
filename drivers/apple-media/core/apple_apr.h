@@ -89,6 +89,7 @@ typedef struct apple_apr_engine {
     apple_media_dart_t               dart;
     bool                             powered;
     bool                             busy;
+    uint32_t                         pending_irq_stat;
     uint64_t                         next_fence;
     uint64_t                         active_fence;
     uint64_t                         completed_fence;
@@ -128,6 +129,7 @@ apple_media_status_t apple_apr_submit_encode(apple_apr_engine_t *apr,
                                              uint64_t dst_iova,
                                              uint32_t dst_max_bytes,
                                              uint64_t *out_fence);
+bool apple_apr_ack_and_mask_irq(apple_apr_engine_t *apr);
 apple_media_status_t apple_apr_handle_irq(apple_apr_engine_t *apr, bool *out_completed);
 apple_media_status_t apple_apr_check_fence(const apple_apr_engine_t *apr,
                                            uint64_t fence,

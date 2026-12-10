@@ -952,11 +952,13 @@ NTSTATUS APIENTRY AgxKmdodStartDevice(
             adapter->StartFlags |= AGX_START_FLAG_SHADOW_BGRX8;
         }
     }
+    BOOLEAN regRefreshOverride = FALSE;
     if (AgxReadRegDword(&adapter->DeviceInfo.DeviceRegistryPath,
                         L"TargetRefreshHz", &regVal) &&
         regVal >= AGX_DF_PROMOTION_MIN_HZ &&
         regVal <= AGX_DF_PROMOTION_MAX_HZ) {
         adapter->TargetRefreshHz = regVal;
+        regRefreshOverride = TRUE;
     } else if (agx_hw_profile_has_cap(adapter->HwProfile, AGX_CAP_PROMOTION_120HZ)) {
         adapter->TargetRefreshHz = AGX_DF_PROMOTION_MAX_HZ;
     }
@@ -1158,8 +1160,26 @@ NTSTATUS APIENTRY AgxKmdodStartDevice(
                    fbSource, fbW, fbH, fbStride, fbPa, (ULONG)acquireStatus);
     }
 
+    /* MacBook Air Liquid Retina panels (13.6" 2560x1664, 15.3" 2880x1864) are fixed 60 Hz,
+     * whereas MacBook Pro XDR panels (14" 3024x1964, 16" 3456x2234) support 120 Hz ProMotion.
+     * Keep M4 MacBook Air (Mac16,12 / Mac16,13) at native 60 Hz EDID & VSync pacing unless
+     * explicitly overridden via the TargetRefreshHz registry value. */
+    const BOOLEAN isFixed60HzAirPanel =
+        ((adapter->PanelSurface.width == 2560u && adapter->PanelSurface.height == 1664u) ||
+         (adapter->PanelSurface.width == 2880u && adapter->PanelSurface.height == 1864u))
+            ? TRUE
+            : FALSE;
+    const BOOLEAN panelPromotion120Hz =
+        (agx_hw_profile_has_cap(adapter->HwProfile, AGX_CAP_PROMOTION_120HZ) &&
+         !isFixed60HzAirPanel)
+            ? TRUE
+            : FALSE;
+    if (!regRefreshOverride && !panelPromotion120Hz) {
+        adapter->TargetRefreshHz = AGX_PANEL_DEFAULT_HZ;
+    }
+
     /* Synthesize checksum-verified 128-byte EDID v1.4 matching active Retina panel geometry */
-    const uint32_t panelEdidHz = agx_hw_profile_has_cap(adapter->HwProfile, AGX_CAP_PROMOTION_120HZ)
+    const uint32_t panelEdidHz = (panelPromotion120Hz || regRefreshOverride)
                                      ? adapter->TargetRefreshHz
                                      : AGX_PANEL_DEFAULT_HZ;
     adapter->EdidValid = agx_edid_build_retina(
@@ -1190,8 +1210,7 @@ NTSTATUS APIENTRY AgxKmdodStartDevice(
         c0->Connected       = TRUE;
         c0->Visible         = TRUE;
         c0->VidPnActive     = TRUE;
-        c0->VrrSupported    = agx_hw_profile_has_cap(adapter->HwProfile, AGX_CAP_PROMOTION_120HZ)
-                                  ? TRUE : FALSE;
+        c0->VrrSupported    = panelPromotion120Hz;
         c0->HdrSupported    = agx_hw_profile_has_cap(adapter->HwProfile, AGX_CAP_HDR10_PQ)
                                   ? TRUE : FALSE;
         c0->HdrActive       = FALSE;
@@ -1231,13 +1250,13 @@ NTSTATUS APIENTRY AgxKmdodStartDevice(
     panelCfg.stride_bytes       = adapter->PanelSurface.stride_bytes;
     panelCfg.native_format      = adapter->PanelFormat;
     panelCfg.min_refresh_hz     = AGX_DF_PROMOTION_MIN_HZ;
-    panelCfg.max_refresh_hz     = agx_hw_profile_has_cap(adapter->HwProfile,
-                                                         AGX_CAP_PROMOTION_120HZ)
+    panelCfg.max_refresh_hz     = (panelPromotion120Hz ||
+                                   (regRefreshOverride &&
+                                    adapter->TargetRefreshHz > AGX_PANEL_DEFAULT_HZ))
                                       ? AGX_DF_PROMOTION_MAX_HZ
-                                      : 60u;
+                                      : AGX_PANEL_DEFAULT_HZ;
     panelCfg.initial_refresh_hz = adapter->TargetRefreshHz;
-    panelCfg.vrr_enabled        = agx_hw_profile_has_cap(adapter->HwProfile,
-                                                         AGX_CAP_PROMOTION_120HZ);
+    panelCfg.vrr_enabled        = (panelPromotion120Hz != FALSE);
     panelCfg.tearing_supported  = true;
     panelCfg.directflip_enabled = (adapter->EnableDirectFlip != FALSE);
     panelCfg.required_pa_align  = AGX_DF_DEFAULT_PA_ALIGN;

@@ -1,7 +1,6 @@
 /** @file
   AsiWinSmbiosDxe: Complete SMBIOS 3.4 tables (Types 0, 1, 2, 3, 4, 7, 16, 17,
-  19, 32) for Native Windows 11 ARM64 on Apple Silicon (T8112 M2 / T8132 M4 /
-  T6040 M4 Pro / T6041 M4 Max).
+  19, 32) for Native Windows 11 ARM64 on Apple Silicon (T8112 M2 / T8132 M4 / T6041 M4 Max).
 
   Derives a deterministic RFC 4122 UUIDv5 (SHA-1) System UUID from the real Mac's
   FDT /serial-number (with deterministic /chosen or /compatible+/model fallback;
@@ -432,6 +431,108 @@ FdtRootHasCompatible (
 }
 
 STATIC
+BOOLEAN
+AsciiContainsTokenNoCase (
+  IN CONST CHAR8  *Haystack,
+  IN CONST CHAR8  *Needle,
+  IN BOOLEAN      RequireNonDigitAfter
+  )
+{
+  UINTN  HayLen;
+  UINTN  NeedLen;
+  UINTN  Pos;
+  UINTN  Idx;
+
+  if ((Haystack == NULL) || (Needle == NULL)) {
+    return FALSE;
+  }
+
+  HayLen  = AsciiStrLen (Haystack);
+  NeedLen = AsciiStrLen (Needle);
+  if ((NeedLen == 0) || (NeedLen > HayLen)) {
+    return FALSE;
+  }
+
+  for (Pos = 0; Pos + NeedLen <= HayLen; Pos++) {
+    BOOLEAN  Match;
+
+    Match = TRUE;
+    for (Idx = 0; Idx < NeedLen; Idx++) {
+      CHAR8  A;
+      CHAR8  B;
+
+      A = Haystack[Pos + Idx];
+      B = Needle[Idx];
+      if ((A >= 'A') && (A <= 'Z')) {
+        A = (CHAR8)(A - 'A' + 'a');
+      }
+
+      if ((B >= 'A') && (B <= 'Z')) {
+        B = (CHAR8)(B - 'A' + 'a');
+      }
+
+      if (A != B) {
+        Match = FALSE;
+        break;
+      }
+    }
+
+    if (Match) {
+      if (RequireNonDigitAfter && ((Pos + NeedLen) < HayLen)) {
+        CHAR8  Next;
+
+        Next = Haystack[Pos + NeedLen];
+        if ((Next >= '0') && (Next <= '9')) {
+          continue;
+        }
+      }
+
+      return TRUE;
+    }
+  }
+
+  return FALSE;
+}
+
+STATIC
+BOOLEAN
+FdtHasModelToken (
+  IN VOID         *FdtBase,
+  IN CONST CHAR8  *Token,
+  IN BOOLEAN      RequireNonDigitAfter
+  )
+{
+  CHAR8  Buf[160];
+  INT32  ProductOffset;
+
+  if ((FdtBase == NULL) || (Token == NULL)) {
+    return FALSE;
+  }
+
+  if (CopyFdtAsciiProp (FdtBase, 0, "model", Buf, sizeof (Buf)) &&
+      AsciiContainsTokenNoCase (Buf, Token, RequireNonDigitAfter))
+  {
+    return TRUE;
+  }
+
+  if (CopyFdtAsciiProp (FdtBase, 0, "product-name", Buf, sizeof (Buf)) &&
+      AsciiContainsTokenNoCase (Buf, Token, RequireNonDigitAfter))
+  {
+    return TRUE;
+  }
+
+  ProductOffset = FdtSubnodeOffset (FdtBase, 0, "product");
+  if ((ProductOffset >= 0) &&
+      CopyFdtAsciiProp (FdtBase, ProductOffset, "product-name", Buf, sizeof (Buf)) &&
+      AsciiContainsTokenNoCase (Buf, Token, RequireNonDigitAfter))
+  {
+    return TRUE;
+  }
+
+  return FALSE;
+}
+
+STATIC
 VOID
 ExtractSystemIdentity (
   IN  VOID         *FdtBase,
@@ -606,9 +707,6 @@ DiscoverSystemMemory (
     } else if ((SocTarget == ASI_SOC_T8132) || FdtRootHasCompatible (FdtBase, "apple,t8132")) {
       LowestBase = 0x10000000000ULL;
       TotalSize  = 16ULL * SIZE_1GB;
-    } else if ((SocTarget == ASI_SOC_T6040) || FdtRootHasCompatible (FdtBase, "apple,t6040")) {
-      LowestBase = 0x10000000000ULL;
-      TotalSize  = 24ULL * SIZE_1GB;
     } else {
       LowestBase = 0x10000000000ULL;
       TotalSize  = 48ULL * SIZE_1GB;
@@ -798,8 +896,6 @@ AsiWinSmbiosEntry (
   CONST CHAR8             *FallbackSerial;
   BOOLEAN                 IsT8103;
   BOOLEAN                 IsT8132;
-  BOOLEAN                 IsT6040;
-  BOOLEAN                 IsDesktopChassis;
   UINT16                  CpuMaxSpeedMHz;
   UINT16                  CpuCurrentSpeedMHz;
   UINT16                  CpuFamily2;
@@ -838,14 +934,10 @@ AsiWinSmbiosEntry (
   SocTarget    = FixedPcdGet32 (PcdAsiWinSocTarget);
   IsT8103      = FdtRootHasCompatible (FdtBase, "apple,t8103");
   IsT8132      = (SocTarget == ASI_SOC_T8132) || FdtRootHasCompatible (FdtBase, "apple,t8132");
-  IsT6040      = (SocTarget == ASI_SOC_T6040) || FdtRootHasCompatible (FdtBase, "apple,t6040");
-  IsDesktopChassis = FALSE;
   DefaultCores = FixedPcdGet32 (PcdAsiWinDefaultCoreCount);
   if (DefaultCores == 0) {
     if (IsT8132) {
       DefaultCores = 10U;
-    } else if (IsT6040) {
-      DefaultCores = 14U;
     } else if ((SocTarget == ASI_SOC_T8112) || IsT8103) {
       DefaultCores = 8U;
     } else {
@@ -915,37 +1007,50 @@ AsiWinSmbiosEntry (
     MemPartNumber      = "LPDDR5-6400";
   } else if (IsT8132) {
     //
-    // Apple M4 (T8132 / Donan): 6E (up to 2890 MHz) + 4P (up to 4408 MHz).
+    // Apple M4 (T8132 / Donan): 6E (up to 2892 MHz) + 4P (up to 4464 MHz),
+    // aligned with live Mac16,13 ADT /arm-io/pmgr voltage-states{1,5}-sram.
     //
-    if (FdtRootHasCompatible (FdtBase, "apple,j623")) {
-      ProductName      = "iMac (24-inch, M4, 2024)";
-      ModelId          = "Mac16,2";
-      SkuNumber        = "J623";
-      FamilyName       = "iMac";
-      FallbackSerial   = "ASI8132J6231";
-      IsDesktopChassis = TRUE;
-    } else if (FdtRootHasCompatible (FdtBase, "apple,j624")) {
-      ProductName      = "iMac (24-inch, M4, 2024)";
-      ModelId          = "Mac16,3";
-      SkuNumber        = "J624";
-      FamilyName       = "iMac";
-      FallbackSerial   = "ASI8132J6241";
-      IsDesktopChassis = TRUE;
-    } else if (FdtRootHasCompatible (FdtBase, "apple,j773g")) {
-      ProductName      = "Mac mini (M4, 2024)";
-      ModelId          = "Mac16,10";
-      SkuNumber        = "J773g";
-      FamilyName       = "Mac mini";
-      FallbackSerial   = "ASI8132J7731";
-      IsDesktopChassis = TRUE;
-    } else if (FdtRootHasCompatible (FdtBase, "apple,j715")) {
+    if (FdtRootHasCompatible (FdtBase, "apple,j623") ||
+        FdtRootHasCompatible (FdtBase, "apple,j623ap") ||
+        FdtRootHasCompatible (FdtBase, "apple,j624") ||
+        FdtRootHasCompatible (FdtBase, "apple,j624ap") ||
+        FdtHasModelToken (FdtBase, "Mac16,3", TRUE) ||
+        FdtHasModelToken (FdtBase, "Mac16,2", TRUE) ||
+        FdtHasModelToken (FdtBase, "J623", FALSE) ||
+        FdtHasModelToken (FdtBase, "J624", FALSE))
+    {
+      ProductName    = "iMac (24-inch, M4, 2024)";
+      ModelId        = "Mac16,3";
+      SkuNumber      = "J624";
+      FamilyName     = "iMac";
+      FallbackSerial = "ASI8132J6241";
+    } else if (FdtRootHasCompatible (FdtBase, "apple,j773g") ||
+               FdtRootHasCompatible (FdtBase, "apple,j773gap") ||
+               FdtHasModelToken (FdtBase, "Mac16,10", TRUE) ||
+               FdtHasModelToken (FdtBase, "J773", FALSE))
+    {
+      ProductName    = "Mac mini (M4, 2024)";
+      ModelId        = "Mac16,10";
+      SkuNumber      = "J773g";
+      FamilyName     = "Mac mini";
+      FallbackSerial = "ASI8132J7731";
+    } else if (FdtRootHasCompatible (FdtBase, "apple,j715") ||
+               FdtRootHasCompatible (FdtBase, "apple,j715ap") ||
+               FdtHasModelToken (FdtBase, "Mac16,13", TRUE) ||
+               FdtHasModelToken (FdtBase, "J715", FALSE))
+    {
       ProductName    = "MacBook Air (15-inch, M4, 2025)";
       ModelId        = "Mac16,13";
       SkuNumber      = "J715";
       FamilyName     = "MacBook Air";
       FallbackSerial = "ASI8132J7151";
-    } else if (FdtRootHasCompatible (FdtBase, "apple,j713")) {
-      ProductName    = "MacBook Air (13-inch, M4, 2025)";
+    } else if (FdtRootHasCompatible (FdtBase, "apple,j713") ||
+               FdtRootHasCompatible (FdtBase, "apple,j713ap") ||
+               FdtHasModelToken (FdtBase, "Mac16,12", TRUE) ||
+               FdtHasModelToken (FdtBase, "J713", FALSE) ||
+               FdtHasModelToken (FdtBase, "MacBook Air", FALSE))
+    {
+      ProductName    = "MacBook Air (M4, 2025)";
       ModelId        = "Mac16,12";
       SkuNumber      = "J713";
       FamilyName     = "MacBook Air";
@@ -962,75 +1067,22 @@ AsiWinSmbiosEntry (
     BoardVersion       = "Apple M4";
     CpuVersion         = "Apple M4";
     CpuPartNumber      = "APL1124";
-    CpuMaxSpeedMHz     = 4408U;
-    CpuCurrentSpeedMHz = 2890U;
+    CpuMaxSpeedMHz     = 4464U;
+    CpuCurrentSpeedMHz = 2892U;
     CpuFamily2         = ProcessorFamilyARMv9;
     MemType            = MemoryTypeLpddr5;
     MemSpeedMTs        = 7500U;
     MemBusWidth        = 128U;
     MemPartNumber      = "LPDDR5X-7500";
-  } else if (IsT6040) {
-    //
-    // Apple M4 Pro (T6040 / Brava Chop): 4E (up to 2890 MHz) + 8P/10P (up to 4512 MHz).
-    //
-    if (FdtRootHasCompatible (FdtBase, "apple,j614s")) {
-      ProductName    = "MacBook Pro (14-inch, M4 Pro, 2024)";
-      ModelId        = "Mac16,8";
-      SkuNumber      = "J614s";
-      FamilyName     = "MacBook Pro";
-      FallbackSerial = "ASI6040J6141";
-    } else if (FdtRootHasCompatible (FdtBase, "apple,j773s")) {
-      ProductName      = "Mac mini (M4 Pro, 2024)";
-      ModelId          = "Mac16,11";
-      SkuNumber        = "J773s";
-      FamilyName       = "Mac mini";
-      FallbackSerial   = "ASI6040J7731";
-      IsDesktopChassis = TRUE;
-    } else {
-      ProductName    = "MacBook Pro (16-inch, M4 Pro, 2024)";
-      ModelId        = "Mac16,7";
-      SkuNumber      = "J616s";
-      FamilyName     = "MacBook Pro";
-      FallbackSerial = "ASI6040M4001";
-    }
-
-    BoardProduct       = "T6040";
-    BoardVersion       = "Apple M4 Pro";
-    CpuVersion         = "Apple M4 Pro";
-    CpuPartNumber      = "APL1125";
-    CpuMaxSpeedMHz     = 4512U;
-    CpuCurrentSpeedMHz = 2890U;
-    CpuFamily2         = ProcessorFamilyARMv9;
-    MemType            = MemoryTypeLpddr5;
-    MemSpeedMTs        = 8533U;
-    MemBusWidth        = 256U;
-    MemPartNumber      = "LPDDR5X-8533";
   } else {
     //
-    // T6041 (M4 Max): 4E (up to 2890 MHz) + 10P/12P (up to 4512 MHz) —
+    // T6041 (M4 Max): 4E (up to 2890 MHz) + 12P (up to 4512 MHz) —
     // also used for virtual bench builds (zero "QEMU" strings).
     //
-    if (FdtRootHasCompatible (FdtBase, "apple,j614c")) {
-      ProductName    = "MacBook Pro (14-inch, M4 Max, 2024)";
-      ModelId        = "Mac16,6";
-      SkuNumber      = "J614c";
-      FamilyName     = "MacBook Pro";
-      FallbackSerial = "ASI6041J6141";
-    } else if (FdtRootHasCompatible (FdtBase, "apple,j575c")) {
-      ProductName      = "Mac Studio (M4 Max, 2025)";
-      ModelId          = "Mac16,9";
-      SkuNumber        = "J575c";
-      FamilyName       = "Mac Studio";
-      FallbackSerial   = "ASI6041J5751";
-      IsDesktopChassis = TRUE;
-    } else {
-      ProductName    = "MacBook Pro (16-inch, M4 Max, 2024)";
-      ModelId        = "Mac16,5";
-      SkuNumber      = "J616c";
-      FamilyName     = "MacBook Pro";
-      FallbackSerial = "ASI6041M4001";
-    }
-
+    ProductName        = "MacBook Pro (M4 Max)";
+    ModelId            = "Mac16,5";
+    SkuNumber          = "J616";
+    FamilyName         = "MacBook Pro";
     BoardProduct       = "T6041";
     BoardVersion       = "Apple M4 Max";
     CpuVersion         = "Apple M4 Max";
@@ -1042,6 +1094,7 @@ AsiWinSmbiosEntry (
     MemSpeedMTs        = 8533U;
     MemBusWidth        = 512U;
     MemPartNumber      = "LPDDR5X-8533";
+    FallbackSerial     = "ASI6041M4001";
   }
 
   //
@@ -1142,14 +1195,14 @@ AsiWinSmbiosEntry (
   }
 
   //
-  // Type 3: System Enclosure / Chassis (Laptop or Desktop) — installed before Type 2
+  // Type 3: System Enclosure / Chassis (Laptop) — installed before Type 2
   // so Type 2 links the real ChassisHandle.
   //
   ZeroMem (&T3, sizeof (T3));
   T3.Hdr.Type                     = SMBIOS_TYPE_SYSTEM_ENCLOSURE;
   T3.Hdr.Length                   = sizeof (ASI_SMBIOS_TABLE_TYPE3);
   T3.Manufacturer                 = 1;
-  T3.Type                         = IsDesktopChassis ? MiscChassisTypeDeskTop : MiscChassisTypeLapTop;
+  T3.Type                         = MiscChassisTypeLapTop;
   T3.Version                      = 2;
   T3.SerialNumber                 = 3;
   T3.AssetTag                     = 4;
@@ -1167,7 +1220,7 @@ AsiWinSmbiosEntry (
   S[0]          = "Apple Inc.";
   S[1]          = FamilyName;
   S[2]          = SerialBuf;
-  S[3]          = IsDesktopChassis ? "Desktop Enclosure" : "Laptop Enclosure";
+  S[3]          = "Laptop Enclosure";
   S[4]          = SkuNumber;
   ChassisHandle = SMBIOS_HANDLE_PI_RESERVED;
   Status        = AddRecord (Smbios, &T3, sizeof (ASI_SMBIOS_TABLE_TYPE3), S, &ChassisHandle);
@@ -1396,7 +1449,7 @@ AsiWinSmbiosEntry (
   S[1]   = "SoC Package";
   S[2]   = "Apple Inc.";
   S[3]   = SerialBuf;
-  S[4]   = IsT8103 ? "Unified LPDDR4X" : ((SocTarget == ASI_SOC_T8112) ? "Unified LPDDR5" : "Unified LPDDR5X");
+  S[4]   = IsT8103 ? "Unified LPDDR4X" : "Unified LPDDR5";
   S[5]   = MemPartNumber;
   S[6]   = "1.0";
   Status = AddRecord (

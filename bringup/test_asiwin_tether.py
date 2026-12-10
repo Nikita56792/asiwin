@@ -178,41 +178,44 @@ class TestPreflight(unittest.TestCase):
                 {"name": "asiwin-t6041-boot.bin", "path": boot, "check_asiboot": True},
             ]
 
-            rep_offline = tether.run_preflight(
-                soc="t6041",
-                artifact_overrides=overrides,
-                m1n1_proxyclient_dir=pc,
-                ports_override=[],
-                require_usb=False,
-            )
-            self.assertTrue(rep_offline["ok"])
-            self.assertTrue(rep_offline["ready_offline"])
-            self.assertFalse(rep_offline["ready_for_tether"])
-            self.assertEqual(rep_offline["artifacts"][0]["sidecar_status"], "match")
-            self.assertTrue(rep_offline["artifacts"][1]["asiboot0_magic"])
+            from unittest import mock
 
-            # Strict USB fails when no port attached
-            rep_strict = tether.run_preflight(
-                soc="t6041",
-                artifact_overrides=overrides,
-                m1n1_proxyclient_dir=pc,
-                ports_override=[],
-                require_usb=True,
-            )
-            self.assertFalse(rep_strict["ok"])
+            with mock.patch.object(tether.importlib.util, "find_spec", return_value=object()):
+                rep_offline = tether.run_preflight(
+                    soc="t6041",
+                    artifact_overrides=overrides,
+                    m1n1_proxyclient_dir=pc,
+                    ports_override=[],
+                    require_usb=False,
+                )
+                self.assertTrue(rep_offline["ok"])
+                self.assertTrue(rep_offline["ready_offline"])
+                self.assertFalse(rep_offline["ready_for_tether"])
+                self.assertEqual(rep_offline["artifacts"][0]["sidecar_status"], "match")
+                self.assertTrue(rep_offline["artifacts"][1]["asiboot0_magic"])
 
-            # Ready for tether when USB port is present
-            rep_usb = tether.run_preflight(
-                soc="t6041",
-                artifact_overrides=overrides,
-                m1n1_proxyclient_dir=pc,
-                ports_override=[
-                    {"device": "/dev/cu.usbmodem1101", "name": "cu.usbmodem1101", "likely_usb_serial": True}
-                ],
-                require_usb=True,
-            )
-            self.assertTrue(rep_usb["ok"])
-            self.assertTrue(rep_usb["ready_for_tether"])
+                # Strict USB fails when no port attached
+                rep_strict = tether.run_preflight(
+                    soc="t6041",
+                    artifact_overrides=overrides,
+                    m1n1_proxyclient_dir=pc,
+                    ports_override=[],
+                    require_usb=True,
+                )
+                self.assertFalse(rep_strict["ok"])
+
+                # Ready for tether when USB port is present
+                rep_usb = tether.run_preflight(
+                    soc="t6041",
+                    artifact_overrides=overrides,
+                    m1n1_proxyclient_dir=pc,
+                    ports_override=[
+                        {"device": "/dev/cu.usbmodem1101", "name": "cu.usbmodem1101", "likely_usb_serial": True}
+                    ],
+                    require_usb=True,
+                )
+                self.assertTrue(rep_usb["ok"])
+                self.assertTrue(rep_usb["ready_for_tether"])
 
     def test_preflight_detects_missing_and_sidecar_mismatch(self) -> None:
         with tempfile.TemporaryDirectory() as td:
@@ -550,13 +553,12 @@ class TestM4LiveL2AndMac1613Parity(unittest.TestCase):
         self.assertEqual(spec["default_dram_gb"], 16)
         self.assertEqual(spec["display"], {"width": 2880, "height": 1864, "stride": 11520})
         self.assertEqual(len(spec["mpidrs"]), 10)
-        # Live Mac16,13 verified CPU-physical ANS2 Split-BAR MMIO (must include upper 0x4_0000_0000!)
+        # Live Mac16,13 verified CPU-physical ANS2 unified reg[9] MMIO (0x485CC0000 reg[3] faults L2C!)
         self.assertEqual(
             spec["ans_regs"],
             [
-                (0x4C5CC0000, 0x10000),
+                (0x4C5CC0000, 0x60000),
                 (0x481600000, 0x88000),
-                (0x485CC0000, 0x60000),
             ],
         )
         mmio = spec["mmio"]
@@ -581,7 +583,13 @@ class TestM4LiveL2AndMac1613Parity(unittest.TestCase):
             "t8132",
         )
 
-        # Dynamic 42-bit RAM layout for 16 GB Mac16,13 (2880x1864)
+        # Live Mac16,13 T8132 VRAM framebuffer contract in asiwin_tether.py
+        self.assertEqual(
+            tether.DEFAULT_SOC_SPECS["t8132"]["vram_framebuffer"],
+            {"base": 0x103E0BB0000, "size": 0x1480000},
+        )
+
+        # Dynamic 42-bit RAM layout for 16 GB Mac16,13 (2880x1864 @ 0x103E0BB0000)
         layout = m4.compute_dynamic_ram_layout(
             phys_base=0x10000000000,
             mem_size=16 * 1024**3,
@@ -589,7 +597,7 @@ class TestM4LiveL2AndMac1613Parity(unittest.TestCase):
             fb_width=2880,
             fb_height=1864,
             fb_stride=11520,
-            hw_fb_base=0x103FE000000,
+            hw_fb_base=0x103E0BB0000,
             fb_depth=65566,
             ram_gb="max",
         )
@@ -616,8 +624,9 @@ class TestM4LiveL2AndMac1613Parity(unittest.TestCase):
         self.assertIn("height = <1864>;", dts)
         self.assertIn("stride = <11520>;", dts)
         self.assertIn("ans@4c5cc0000", dts)
+        self.assertIn("<0x4 0xc5cc0000 0x0 0x60000>", dts)
         self.assertIn("<0x4 0x81600000 0x0 0x88000>", dts)
-        self.assertIn("<0x4 0x85cc0000 0x0 0x60000>", dts)
+        self.assertNotIn("0x85cc0000", dts)
         self.assertEqual(dts.count('device_type = "cpu";'), 10)
         if m4.DTC.is_file():
             dtb = m4.build_guest_dtb(
@@ -642,6 +651,442 @@ class TestM4LiveL2AndMac1613Parity(unittest.TestCase):
         self.assertEqual(runner.identify_soc_profile(chip_id=0x6040, model="Mac16,7"), "t6040")
         self.assertEqual(runner.identify_soc_profile(chip_id=0x6041, model="Mac16,5"), "t6041")
         self.assertEqual(runner.identify_soc_profile(chip_id=0x8112, model="Mac14,2"), "t8112")
+
+    def test_m4_live_l2_render_dts_geometry_reuse_winram_and_deadline_wrapper(self) -> None:
+        import io
+        import time
+        from unittest import mock
+
+        import m4_live_l2 as m4
+
+        # Verify cmd_render_dts uses exact per-SoC display geometry & FB bases
+        for soc, exp_fb, exp_w, exp_h in (
+            ("t8132", "framebuffer@103e0bb0000", 2880, 1864),
+            ("t6040", "framebuffer@105fe000000", 3024, 1964),
+            ("t6041", "framebuffer@10bd1474000", 3456, 2234),
+        ):
+            buf = io.StringIO()
+            with mock.patch("sys.stdout", buf):
+                rc = m4.main(["render-dts", "--soc", soc])
+            self.assertEqual(rc, 0)
+            dts = buf.getvalue()
+            self.assertIn(exp_fb, dts)
+            self.assertIn(f"width = <{exp_w}>;", dts)
+            self.assertIn(f"height = <{exp_h}>;", dts)
+            self.assertIn(f"stride = <{exp_w * 4}>;", dts)
+
+        # Verify --reuse-winram flag and ASIWIN_M1N1_DEV auto-discovery
+        with mock.patch.dict(os.environ, {"ASIWIN_M1N1_DEV": "/dev/cu.usbmodemTESTM41"}, clear=False):
+            ap = m4.build_arg_parser()
+            args = ap.parse_args(["boot-uefi", "--reuse-winram"])
+            self.assertEqual(args.dev, "/dev/cu.usbmodemTESTM41")
+            self.assertTrue(args.reuse_winram)
+
+        # Verify _DeadlineSerialWrapper enforces real wall-clock timeout even on chatty serial output
+        class ChattyDev:
+            timeout = 1.0
+
+            def read(self, _size: int = 1) -> bytes:
+                time.sleep(0.02)
+                return b"X"
+
+            def write(self, data: bytes) -> int:
+                return len(data)
+
+            def flush(self) -> None:
+                pass
+
+            def close(self) -> None:
+                pass
+
+        wrapper = m4._DeadlineSerialWrapper(ChattyDev(), time.monotonic() + 0.08, 0.08)
+        with self.assertRaises(TimeoutError):
+            for _ in range(50):
+                wrapper.read(1)
+
+        # Verify cmd_exit_guest & cmd_cold_reboot use minimal UartInterface + M1N1Proxy (NO ProxyUtils) and close FD
+        from enum import IntEnum
+
+        class FakeSTART(IntEnum):
+            BOOT = 0
+            EXCEPTION = 1
+            EXCEPTION_LOWER = 2
+            HV = 3
+
+        class FakeEXC(IntEnum):
+            SYNC = 0
+            IRQ = 1
+            FIQ = 2
+            SERROR = 3
+
+        created_devs: list[object] = []
+
+        class MockSerialDev:
+            def __init__(self) -> None:
+                self.timeout = 3.0
+                self.in_waiting = 0
+                self.closed = False
+                created_devs.append(self)
+
+            def reset_input_buffer(self) -> None:
+                pass
+
+            def read(self, _n: int) -> bytes:
+                return b""
+
+            def close(self) -> None:
+                self.closed = True
+
+        class MockIface:
+            def __init__(self, device: str, debug: bool = False) -> None:
+                self.device = device
+                self.dev = MockSerialDev()
+                self.nop_calls = 0
+
+            def set_handler(self, *_args: object) -> None:
+                pass
+
+            def nop(self) -> None:
+                self.nop_calls += 1
+
+        class MockProxy:
+            def __init__(self, _iface: object, debug: bool = False) -> None:
+                self.exit_codes: list[int] = []
+                self.rebooted = False
+
+            def exit(self, code: int) -> None:
+                self.exit_codes.append(code)
+
+            def reboot(self) -> None:
+                self.rebooted = True
+
+        def forbidden_proxyutils(*_a: object, **_kw: object) -> object:
+            raise AssertionError("ProxyUtils must NOT be called during exit-guest or cold-reboot!")
+
+        fake_m = {
+            "START": FakeSTART,
+            "EXC": FakeEXC,
+            "UartInterface": MockIface,
+            "M1N1Proxy": MockProxy,
+            "ProxyUtils": forbidden_proxyutils,
+        }
+        with (
+            mock.patch.object(m4, "_import_m1n1", return_value=fake_m),
+            mock.patch.object(m4.time, "sleep", lambda _s: None),
+        ):
+            rc_exit = m4.main(["--dev", "/dev/cu.usbmodemTESTM41", "exit-guest"])
+            self.assertEqual(rc_exit, 0)
+            self.assertTrue(all(d.closed for d in created_devs))  # type: ignore[attr-defined]
+
+            # Simulate disconnect (False) then re-enumeration (True) during cold-reboot
+            exists_seq = iter([False, False, True, True, True])
+            fake_chr_stat = types.SimpleNamespace(st_mode=0o020660)  # S_IFCHR
+            with (
+                mock.patch.object(m4.os.path, "exists", side_effect=lambda _p: next(exists_seq, True)),
+                mock.patch.object(m4.os, "stat", return_value=fake_chr_stat),
+            ):
+                rc_reb = m4.main(["--dev", "/dev/cu.usbmodemTESTM41", "cold-reboot", "--wait-timeout", "5"])
+            self.assertEqual(rc_reb, 0)
+            self.assertTrue(all(d.closed for d in created_devs))  # type: ignore[attr-defined]
+
+    def test_m4_debug_loop_port_discovery_flags_fatal_stop_and_retry(self) -> None:
+        from unittest import mock
+
+        import m4_debug_loop as dbg
+
+        # 1. Runtime safety guards
+        dbg._assert_no_m1n1_setup()
+        self.assertEqual(dbg.assert_safe_tty("/dev/cu.usbmodemM4A001"), "/dev/cu.usbmodemM4A001")
+        for bad in ("/dev/disk0", "/dev/null", "/dev/cu.usbmodem", "/dev/cu.debug-console"):
+            with self.assertRaises(ValueError):
+                dbg.assert_safe_tty(bad)
+
+        # 2. *1 / *3 same-prefix port discovery + ASIWIN_M1N1_DEV / ASIWIN_VLINK_DEV overrides
+        ports = [
+            "/dev/cu.usbmodemM2A001",
+            "/dev/cu.usbmodemM2A002",
+            "/dev/cu.usbmodemM4B001",
+            "/dev/cu.usbmodemM4B002",
+            "/dev/cu.usbmodemM4B003",
+        ]
+        with mock.patch.dict(os.environ, {}, clear=False):
+            os.environ.pop("ASIWIN_M1N1_DEV", None)
+            os.environ.pop("ASIWIN_VLINK_DEV", None)
+            # Prefers paired *1 + same-prefix *3
+            self.assertEqual(
+                dbg.discover_usbmodem_ports(ports),
+                ("/dev/cu.usbmodemM4B001", "/dev/cu.usbmodemM4B003"),
+            )
+            # Explicit proxy M2A001 must NOT pair with M4B003 from a different prefix
+            self.assertEqual(
+                dbg.discover_usbmodem_ports(ports, explicit_proxy="/dev/cu.usbmodemM2A001"),
+                ("/dev/cu.usbmodemM2A001", None),
+            )
+            # No *1 port at all -> proxy is None
+            self.assertEqual(
+                dbg.discover_usbmodem_ports(["/dev/cu.usbmodemM4B002", "/dev/cu.usbmodemM4B003"]),
+                (None, None),
+            )
+
+        with mock.patch.dict(
+            os.environ,
+            {
+                "ASIWIN_M1N1_DEV": "/dev/cu.usbmodemENV001",
+                "ASIWIN_VLINK_DEV": "/dev/cu.usbmodemENV003",
+            },
+            clear=False,
+        ):
+            self.assertEqual(
+                dbg.discover_usbmodem_ports(ports),
+                ("/dev/cu.usbmodemENV001", "/dev/cu.usbmodemENV003"),
+            )
+
+        # 3. Default --efi=None, default --flags=0x04, --enable-vlink adds 0x20080
+        ap = dbg.build_parser()
+        args_default = ap.parse_args([])
+        self.assertIsNone(args_default.efi)
+        self.assertEqual(args_default.flags, 0x04)
+        self.assertFalse(args_default.enable_vlink)
+        cmd_default = dbg.build_boot_cmd(args_default, "/dev/cu.usbmodemM4B001")
+        self.assertNotIn("--efi", cmd_default)
+        self.assertIn("0x4", cmd_default)
+
+        args_vlink = ap.parse_args(["--enable-vlink"])
+        self.assertEqual(dbg.resolve_boot_flags(args_vlink.flags, args_vlink.enable_vlink), 0x20084)
+        cmd_vlink = dbg.build_boot_cmd(args_vlink, "/dev/cu.usbmodemM4B001")
+        self.assertIn("0x20084", cmd_vlink)
+
+        # 4. Immediate early stop on FATAL_PATTERNS (child script sleeps 30s after printing fatal line)
+        with tempfile.TemporaryDirectory() as td:
+            tdir = Path(td)
+            boot_log = tdir / "boot.log"
+            fake_boot = [
+                sys.executable,
+                "-u",
+                "-c",
+                (
+                    "import time; print('[M4-L2b] Starting EL1 guest @ 0x10010200000', flush=True); "
+                    "print('HV: Guest SError (ESR=0xbf000002)', flush=True); "
+                    "time.sleep(30)"
+                ),
+            ]
+            t0 = __import__("time").monotonic()
+            mon = dbg.monitor_boot_session(
+                fake_boot,
+                boot_log,
+                dev="/dev/cu.usbmodemM4B001",
+                vlink_dev=None,
+                run_dir=tdir,
+                run_seconds=30.0,
+                silence_timeout=20.0,
+                probe_interval=0.0,
+                profile="mac16_13",
+                hw30=True,
+                native=False,
+                all_cpus=True,
+                poll_vlink=False,
+            )
+            elapsed = __import__("time").monotonic() - t0
+            self.assertEqual(mon["stop_reason"], "fatal_pattern")
+            self.assertEqual(len(mon["fatal_hits"]), 1)
+            self.assertIn("Guest SError", mon["fatal_hits"][0])
+            self.assertLess(elapsed, 6.0, "monitor_boot_session should stop child immediately on FATAL_PATTERNS")
+
+            # 4b. TTY silence watchdog stops hung guest child promptly
+            silent_boot = [
+                sys.executable,
+                "-u",
+                "-c",
+                "import time; print('[M4-L2b] Starting EL1 guest @ 0x10010200000', flush=True); time.sleep(30)",
+            ]
+            t1 = __import__("time").monotonic()
+            mon_sil = dbg.monitor_boot_session(
+                silent_boot,
+                tdir / "silent.log",
+                dev="/dev/cu.usbmodemM4B001",
+                vlink_dev=None,
+                run_dir=tdir,
+                run_seconds=30.0,
+                silence_timeout=0.6,
+                probe_interval=0.0,
+                profile="mac16_13",
+                hw30=True,
+                native=False,
+                all_cpus=True,
+                poll_vlink=False,
+            )
+            self.assertEqual(mon_sil["stop_reason"], "tty_silence_timeout")
+            self.assertLess(__import__("time").monotonic() - t1, 5.0)
+
+            # 5. --max-retries automatic recovery + retry loop with break_in_errors recorded in summary.json
+            attempt_calls: list[int] = []
+
+            def fake_single_attempt(a, dev, vuart, att_dir, *, is_final_allowed_attempt):
+                idx = len(attempt_calls) + 1
+                attempt_calls.append(idx)
+                att_dir.mkdir(parents=True, exist_ok=True)
+                if idx == 1:
+                    return {
+                        "proxy_dev": dev,
+                        "vuart_dev": vuart,
+                        "vlink_dev": vuart,
+                        "run_dir": str(att_dir),
+                        "boot_log": str(att_dir / "boot.log"),
+                        "boot_rc": 0,
+                        "stop_reason": "fatal_pattern",
+                        "fatal_hits": ["HV: Guest SError"],
+                        "vlink_ready": False,
+                        "vlink_ping": None,
+                        "vlink_ready_elapsed_s": None,
+                        "peeks": [],
+                        "proxy_ready": False,
+                        "break_in_errors": ["attempt 1: UartTimeout: timeout"],
+                        "result": {"proxy_ready": False, "recovery": "none"},
+                    }
+                return {
+                    "proxy_dev": dev,
+                    "vuart_dev": vuart,
+                    "vlink_dev": vuart,
+                    "run_dir": str(att_dir),
+                    "boot_log": str(att_dir / "boot.log"),
+                    "boot_rc": 0,
+                    "stop_reason": "completed",
+                    "fatal_hits": [],
+                    "vlink_ready": True,
+                    "vlink_ping": {"hostname": "M4WIN"},
+                    "vlink_ready_elapsed_s": 5.2,
+                    "peeks": [],
+                    "proxy_ready": True,
+                    "break_in_errors": [],
+                    "result": {"proxy_ready": True, "triage": {"ki_bugcheck_data": {"active": False}}},
+                }
+
+            recover_calls: list[tuple[str, str]] = []
+            with (
+                mock.patch.object(dbg, "RUNS_ROOT", tdir / "runs"),
+                mock.patch.object(
+                    dbg,
+                    "wait_for_proxy_port",
+                    return_value=("/dev/cu.usbmodemM4B001", "/dev/cu.usbmodemM4B003"),
+                ),
+                mock.patch.object(dbg, "run_single_attempt", side_effect=fake_single_attempt),
+                mock.patch.object(
+                    dbg,
+                    "recover_to_proxy",
+                    side_effect=lambda dev, mode, **_kw: (recover_calls.append((dev, mode)), "exit-guest")[1],
+                ),
+            ):
+                rc = dbg.main(["--max-retries", "2", "--label", "unit"])
+            self.assertEqual(rc, 0)
+            self.assertEqual(len(attempt_calls), 2)
+            self.assertEqual(len(recover_calls), 1)
+            summaries = list((tdir / "runs").glob("m4-debug-unit-*/summary.json"))
+            self.assertEqual(len(summaries), 1)
+            doc = json.loads(summaries[0].read_text(encoding="utf-8"))
+            self.assertEqual(doc["total_attempts"], 2)
+            self.assertEqual(doc["attempts"][0]["break_in_errors"], ["attempt 1: UartTimeout: timeout"])
+            self.assertTrue(doc["vlink_ready"])
+
+    def test_m4_no_smp_and_tether_wdt_flags_forwarding_and_watchdog_fatal_patterns(self) -> None:
+        import m4_debug_loop as dbg
+        import m4_live_l2 as m4
+
+        # 1. Verify exact HV_WIN_FLAG bitmasks
+        self.assertEqual(m4.HV_WIN_FLAG_NO_SMP, 1 << 26)
+        self.assertEqual(m4.HV_WIN_FLAG_NO_SMP, 0x04000000)
+        self.assertEqual(m4.HV_WIN_FLAG_TETHER_WDT, 1 << 27)
+        self.assertEqual(m4.HV_WIN_FLAG_TETHER_WDT, 0x08000000)
+
+        # 2. Verify m4_live_l2.py CLI parsing & resolve_hv_win_flags()
+        ap_l2 = m4.build_arg_parser()
+        args_base = ap_l2.parse_args(["boot-uefi", "--flags", "0x4"])
+        self.assertFalse(args_base.no_smp)
+        self.assertFalse(args_base.tether_wdt)
+        self.assertEqual(m4.resolve_hv_win_flags(args_base), 0x4)
+
+        args_no_smp = ap_l2.parse_args(["boot-uefi", "--flags", "0x4", "--no-smp"])
+        self.assertTrue(args_no_smp.no_smp)
+        self.assertEqual(m4.resolve_hv_win_flags(args_no_smp), 0x4 | m4.HV_WIN_FLAG_NO_SMP)
+
+        args_wdt = ap_l2.parse_args(["boot-uefi", "--flags", "0x4", "--tether-wdt"])
+        self.assertTrue(args_wdt.tether_wdt)
+        self.assertEqual(m4.resolve_hv_win_flags(args_wdt), 0x4 | m4.HV_WIN_FLAG_TETHER_WDT)
+
+        args_both = ap_l2.parse_args(
+            ["boot-uefi", "--flags", "0x4", "--enable-tpm", "--no-smp", "--tether-wdt"]
+        )
+        self.assertEqual(
+            m4.resolve_hv_win_flags(args_both),
+            0x4 | m4.HV_WIN_FLAG_VTPM | m4.HV_WIN_FLAG_NO_SMP | m4.HV_WIN_FLAG_TETHER_WDT,
+        )
+
+        # 3. Verify m4_debug_loop.py defaults (--tether-wdt ON, --no-smp OFF) and forwarding
+        ap_dbg = dbg.build_parser()
+        dbg_default = ap_dbg.parse_args([])
+        self.assertFalse(dbg_default.no_smp)
+        self.assertTrue(dbg_default.tether_wdt)
+        cmd_default = dbg.build_boot_cmd(dbg_default, "/dev/cu.usbmodemM4B001")
+        self.assertIn("--tether-wdt", cmd_default)
+        self.assertNotIn("--no-smp", cmd_default)
+
+        dbg_no_wdt = ap_dbg.parse_args(["--no-tether-wdt"])
+        self.assertFalse(dbg_no_wdt.tether_wdt)
+        cmd_no_wdt = dbg.build_boot_cmd(dbg_no_wdt, "/dev/cu.usbmodemM4B001")
+        self.assertNotIn("--tether-wdt", cmd_no_wdt)
+
+        dbg_re_wdt = ap_dbg.parse_args(["--no-tether-wdt", "--tether-wdt", "--no-smp"])
+        self.assertTrue(dbg_re_wdt.tether_wdt)
+        self.assertTrue(dbg_re_wdt.no_smp)
+        cmd_re_wdt = dbg.build_boot_cmd(dbg_re_wdt, "/dev/cu.usbmodemM4B001")
+        self.assertIn("--tether-wdt", cmd_re_wdt)
+        self.assertIn("--no-smp", cmd_re_wdt)
+
+        # 4. Verify watchdog bark & storm/unhandled-sync breaker lines match FATAL_PATTERNS
+        for line in (
+            "HV watchdog: bark!",
+            "[CPU9] HV watchdog: bark! guest hung for 10s, opening uartproxy",
+            "HV WIN FIQ STORM: breaking to uartproxy",
+            "HV WIN IRQ STORM: breaking to uartproxy",
+            "HV WIN UNHANDLED SYNC: ESR=0x96000004",
+        ):
+            self.assertTrue(
+                any(pat.search(line) for pat in dbg.FATAL_PATTERNS),
+                f"Expected FATAL_PATTERNS to match: {line!r}",
+            )
+
+        # 5. Verify monitor_boot_session immediately stops on 'HV watchdog: bark!'
+        with tempfile.TemporaryDirectory() as td:
+            tdir = Path(td)
+            bark_boot = [
+                sys.executable,
+                "-u",
+                "-c",
+                (
+                    "import time; print('[M4-L2b] Starting EL1 guest @ 0x10010200000', flush=True); "
+                    "print('HV watchdog: bark! CPU 9 opening uartproxy', flush=True); "
+                    "time.sleep(30)"
+                ),
+            ]
+            t0 = __import__("time").monotonic()
+            mon = dbg.monitor_boot_session(
+                bark_boot,
+                tdir / "bark.log",
+                dev="/dev/cu.usbmodemM4B001",
+                vlink_dev=None,
+                run_dir=tdir,
+                run_seconds=30.0,
+                silence_timeout=20.0,
+                probe_interval=0.0,
+                profile="mac16_13",
+                hw30=True,
+                native=False,
+                all_cpus=True,
+                poll_vlink=False,
+            )
+            self.assertEqual(mon["stop_reason"], "fatal_pattern")
+            self.assertEqual(len(mon["fatal_hits"]), 1)
+            self.assertIn("HV watchdog: bark!", mon["fatal_hits"][0])
+            self.assertLess(__import__("time").monotonic() - t0, 6.0)
 
 
 class TestM2SerialNumberAndTtyGuards(unittest.TestCase):

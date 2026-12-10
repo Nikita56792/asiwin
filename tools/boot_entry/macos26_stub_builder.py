@@ -45,7 +45,7 @@ import argparse
 import base64
 from collections import OrderedDict
 from ctypes import CDLL, POINTER, byref, c_char_p, c_int, c_uint, c_ulong, get_errno
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 import hashlib
 import hmac
 import http.client
@@ -56,7 +56,6 @@ from pathlib import Path
 import plistlib
 import platform
 import re
-import shlex
 import shutil
 import ssl
 import stat
@@ -2136,12 +2135,42 @@ def render_iapm_plist(
 
 def render_fallback_app_info_plist(bundle_name: str, executable: str) -> bytes:
     obj = {
+        "CFBundleDevelopmentRegion": "en",
         "CFBundleDisplayName": bundle_name,
         "CFBundleExecutable": executable,
         "CFBundleName": bundle_name,
         "CFBundlePackageType": "APPL",
     }
     return plistlib.dumps(obj, fmt=plistlib.FMT_XML, sort_keys=True)
+
+
+def render_localized_info_plist_strings(display_name: str) -> str:
+    escaped = display_name.replace("\\", "\\\\").replace('"', '\\"')
+    return (
+        "/* Localized display name required by Apple Silicon RecoveryOS Springboard (.IAPhysicalMedia) */\n"
+        f'"CFBundleDisplayName" = "{escaped}";\n'
+        f'"CFBundleName" = "{escaped}";\n'
+    )
+
+
+_APPLEDOUBLE_MAGIC = b"\x00\x05\x16\x07"
+
+
+def _is_appledouble_sidecar(path: Path) -> bool:
+    if not path.name.startswith("._") or len(path.name) <= 2:
+        return False
+    if path.is_symlink() or not path.is_file():
+        return False
+    try:
+        with open(path, "rb") as fp:
+            return fp.read(4) == _APPLEDOUBLE_MAGIC
+    except OSError:
+        return False
+
+
+def _ignore_appledouble(directory: str, names: list[str]) -> set[str]:
+    base = Path(directory)
+    return {name for name in names if _is_appledouble_sidecar(base / name)}
 
 
 def render_terminal_launcher_sh(rel_script: str) -> str:
@@ -2315,14 +2344,47 @@ def stage_asiwin_recovery_assets(
         src_app = Path(recovery_app_src)
         if not src_app.is_dir():
             raise StubBuilderError(f"AsiWin Recovery.app bundle not found: {src_app}")
-        shutil.copytree(src_app, recovery_app_dst, symlinks=True)
+        shutil.copytree(src_app, recovery_app_dst, symlinks=True, ignore=_ignore_appledouble)
+        info_plist_path = recovery_app_dst / "Contents" / "Info.plist"
+        if info_plist_path.is_file():
+            info_dict = plistlib.loads(info_plist_path.read_bytes())
+            exe_name = str(info_dict.get("CFBundleExecutable", "")).strip()
+            if exe_name:
+                exe_path = recovery_app_dst / "Contents" / "MacOS" / exe_name
+                if exe_path.is_file():
+                    os.chmod(exe_path, 0o755)
+        if sys.platform == "darwin":
+            subprocess.run(
+                ["/usr/bin/xattr", "-cr", str(recovery_app_dst)],
+                check=False,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+            )
+            if (recovery_app_dst / "Contents" / "_CodeSignature").is_dir():
+                cs_proc = subprocess.run(
+                    ["/usr/bin/codesign", "--verify", "--deep", "--strict", str(recovery_app_dst)],
+                    check=False,
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.PIPE,
+                )
+                if cs_proc.returncode != 0:
+                    err = cs_proc.stderr.decode("utf-8", errors="replace").strip()
+                    raise StubBuilderError(
+                        f"Staged AsiWin Recovery.app failed codesign verification: {err}"
+                    )
         recovery_app_mode = "copied"
     else:
         # Scaffold minimal launcher bundle so .IAPhysicalMedia ("AsiWin Recovery.app") always works
         app_macos = recovery_app_dst / "Contents" / "MacOS"
+        app_en_lproj = recovery_app_dst / "Contents" / "Resources" / "en.lproj"
         app_macos.mkdir(parents=True, exist_ok=True)
+        app_en_lproj.mkdir(parents=True, exist_ok=True)
         (recovery_app_dst / "Contents" / "Info.plist").write_bytes(
             render_fallback_app_info_plist("AsiWin Recovery", "asiwin_recovery_launcher.sh")
+        )
+        (app_en_lproj / "InfoPlist.strings").write_text(
+            render_localized_info_plist_strings("AsiWin Recovery"),
+            encoding="utf-8",
         )
         launcher = app_macos / "asiwin_recovery_launcher.sh"
         launcher.write_text(
@@ -2380,11 +2442,16 @@ def stage_asiwin_recovery_assets(
     finish_app = system_mount / "Finish Installation.app"
     finish_macos = finish_app / "Contents" / "MacOS"
     finish_res = finish_app / "Contents" / "Resources"
+    finish_en_lproj = finish_res / "en.lproj"
     finish_macos.mkdir(parents=True, exist_ok=True)
-    finish_res.mkdir(parents=True, exist_ok=True)
+    finish_en_lproj.mkdir(parents=True, exist_ok=True)
 
     (finish_app / "Contents" / "Info.plist").write_bytes(
         render_fallback_app_info_plist("Finish Windows 11 Boot Setup", "step2_launcher.sh")
+    )
+    (finish_en_lproj / "InfoPlist.strings").write_text(
+        render_localized_info_plist_strings("Finish Windows 11 Boot Setup"),
+        encoding="utf-8",
     )
     finish_launcher = finish_macos / "step2_launcher.sh"
     finish_launcher.write_text(render_terminal_launcher_sh("../Resources/step2.sh"), encoding="utf-8")
@@ -3045,7 +3112,7 @@ def verify_bless_boot_vgid(
     resolved_vgid = direct_vgid
     if not resolved_vgid and boot_vol:
         info_proc = run_cmd(
-            ["/usr/sbin/diskutil", "info", boot_vol, "-plist"],
+            ["/usr/sbin/diskutil", "info", "-plist", boot_vol],
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
             check=False,

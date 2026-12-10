@@ -75,6 +75,14 @@ static const apple_ace3_hpm_desc_t g_t604x_hpm_table[APPLE_ACE3_T604X_HPM_COUNT]
     { 1u, APPLE_ACE3_SID_HPM2, 2u, 2u, false }  /* nub-spmi-a1: hpm2@C (rid=2, USB-C Port 2) */
 };
 
+/* Live Mac16,13 (T8132) HPM topology: ONLY nub-spmi-a0 is populated (2 USB-C + MagSafe 3);
+ * nub-spmi-a1 has NO hpm2@0x0C slave and must not be probed. */
+static const apple_ace3_hpm_desc_t g_t8132_hpm_table[APPLE_ACE3_T8132_HPM_COUNT] = {
+    { 0u, APPLE_ACE3_SID_HPM0, 0u, 0u, false }, /* nub-spmi-a0: hpm0@C (rid=0, USB-C Port 0) */
+    { 0u, APPLE_ACE3_SID_HPM1, 1u, 1u, false }, /* nub-spmi-a0: hpm1@A (rid=1, USB-C Port 1) */
+    { 0u, APPLE_ACE3_SID_HPM5, 2u, 5u, true  }  /* nub-spmi-a0: hpm5@8 (rid=5, MagSafe 3) */
+};
+
 bool apple_spmi_is_known_mmio_base(uint64_t phys_base, apple_spmi_gen_t *out_gen)
 {
     if (phys_base == APPLE_SPMI_T6041_NUB_A0_BASE ||
@@ -109,6 +117,22 @@ const apple_ace3_hpm_desc_t *apple_ace3_get_t604x_hpm_table(size_t *out_count)
         *out_count = APPLE_ACE3_T604X_HPM_COUNT;
     }
     return g_t604x_hpm_table;
+}
+
+const apple_ace3_hpm_desc_t *apple_ace3_get_t8132_hpm_table(size_t *out_count)
+{
+    if (out_count != NULL) {
+        *out_count = APPLE_ACE3_T8132_HPM_COUNT;
+    }
+    return g_t8132_hpm_table;
+}
+
+const apple_ace3_hpm_desc_t *apple_ace3_get_hpm_table(apple_soc_id_t soc_id, size_t *out_count)
+{
+    if (soc_id == APPLE_SOC_T8132) {
+        return apple_ace3_get_t8132_hpm_table(out_count);
+    }
+    return apple_ace3_get_t604x_hpm_table(out_count);
 }
 
 apple_ucm_transport_t apple_ucm_select_transport(apple_soc_id_t soc_id,

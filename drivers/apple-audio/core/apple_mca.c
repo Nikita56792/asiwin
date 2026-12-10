@@ -49,13 +49,15 @@ static const apple_amp_board_desc_t g_t8132_speakers[4] = {
 };
 
 static const apple_amp_board_desc_t g_t8132_j715_speakers[6] = {
-    /* M4 (T8132 Mac16,13 J715AP) Air 15": 6x SN012776 on i2c3 (0x38..0x3D) */
-    { 3U, 0x38U, 0U, APPLE_SPK_ROLE_WOOFER,  APPLE_SPK_SIDE_LEFT,  0x12U },
-    { 3U, 0x3AU, 1U, APPLE_SPK_ROLE_WOOFER,  APPLE_SPK_SIDE_LEFT,  0x12U },
-    { 3U, 0x39U, 2U, APPLE_SPK_ROLE_TWEETER, APPLE_SPK_SIDE_LEFT,  0x0EU },
-    { 3U, 0x3BU, 3U, APPLE_SPK_ROLE_WOOFER,  APPLE_SPK_SIDE_RIGHT, 0x12U },
-    { 3U, 0x3DU, 4U, APPLE_SPK_ROLE_WOOFER,  APPLE_SPK_SIDE_RIGHT, 0x12U },
-    { 3U, 0x3CU, 5U, APPLE_SPK_ROLE_TWEETER, APPLE_SPK_SIDE_RIGHT, 0x0EU },
+    /* M4 (T8132 Mac16,13 J715AP) Air 15": 6x SN012776 on i2c3 (0x38..0x3D),
+     * verified against live Mac16,13 ADT /arm-io/i2c3/audio-speaker speaker-config
+     * (rx_slot 0..5 = L_W1, R_W1, L_TW, R_TW, L_W2, R_W2; amp_gain = 0x0F). */
+    { 3U, 0x38U, 0U, APPLE_SPK_ROLE_WOOFER,  APPLE_SPK_SIDE_LEFT,  0x0FU },
+    { 3U, 0x3BU, 1U, APPLE_SPK_ROLE_WOOFER,  APPLE_SPK_SIDE_RIGHT, 0x0FU },
+    { 3U, 0x39U, 2U, APPLE_SPK_ROLE_TWEETER, APPLE_SPK_SIDE_LEFT,  0x0CU },
+    { 3U, 0x3CU, 3U, APPLE_SPK_ROLE_TWEETER, APPLE_SPK_SIDE_RIGHT, 0x0CU },
+    { 3U, 0x3AU, 4U, APPLE_SPK_ROLE_WOOFER,  APPLE_SPK_SIDE_LEFT,  0x0FU },
+    { 3U, 0x3DU, 5U, APPLE_SPK_ROLE_WOOFER,  APPLE_SPK_SIDE_RIGHT, 0x0FU },
 };
 
 static const apple_amp_board_desc_t g_t6040_speakers[6] = {
@@ -196,6 +198,7 @@ apple_aud_status_t apple_mca_init_iop_audio(apple_mca_t *mca,
     apple_aud_memzero(mca, sizeof(*mca));
     mca->soc              = soc;
     mca->iop_audio_mode   = true;
+    mca->el2_aop_audio    = false;
     mca->iop              = NULL;
     mca->mclk_parent_hz   = MCA_DEFAULT_MCLK_HZ;
     mca->speaker_channels = apple_mca_get_speaker_topology(soc, NULL, 0U);
@@ -204,6 +207,15 @@ apple_aud_status_t apple_mca_init_iop_audio(apple_mca_t *mca,
         mca->clusters[i].port_id    = i;
     }
     return APPLE_AUD_OK;
+}
+
+apple_aud_status_t apple_mca_init_el2_aop_audio(apple_mca_t *mca,
+                                                apple_audio_soc_t soc) {
+    apple_aud_status_t st = apple_mca_init_iop_audio(mca, soc);
+    if (st == APPLE_AUD_OK) {
+        mca->el2_aop_audio = true;
+    }
+    return st;
 }
 
 apple_aud_status_t apple_mca_bind_iop(apple_mca_t *mca,
@@ -403,7 +415,7 @@ static apple_aud_status_t mca_configure_cluster_internal(apple_mca_t *mca,
         /* Release SERDES resets (keep EN=0 until start_tx / start_rx) */
         mca->mmio.write32(mca->mmio.ctx, base + MCA_TXA_STATUS, 0U);
         mca->mmio.write32(mca->mmio.ctx, base + MCA_RXA_STATUS, 0U);
-    } else {
+    } else if (!mca->el2_aop_audio) {
         /* M4 iop-audio-controller IPC path: fail closed if RTKit/IPC is uninitialized */
         if (!mca->iop || !mca->iop->initialized) {
             return APPLE_AUD_ERR_NOT_READY;
@@ -576,6 +588,10 @@ apple_aud_status_t apple_mca_prepare_tx(apple_mca_t *mca, uint32_t cluster_id) {
         return APPLE_AUD_ERR_NOT_READY;
     }
     if (mca->iop_audio_mode) {
+        if (mca->el2_aop_audio) {
+            cl->tx_running = true;
+            return APPLE_AUD_OK;
+        }
         if (!mca->iop || !mca->iop->initialized) {
             return APPLE_AUD_ERR_NOT_READY;
         }
@@ -641,6 +657,10 @@ apple_aud_status_t apple_mca_enable_tx_serdes(apple_mca_t *mca, uint32_t cluster
         return APPLE_AUD_ERR_NOT_READY;
     }
     if (mca->iop_audio_mode) {
+        if (mca->el2_aop_audio) {
+            cl->tx_running = true;
+            return APPLE_AUD_OK;
+        }
         if (!mca->iop || !mca->iop->initialized) {
             return APPLE_AUD_ERR_NOT_READY;
         }
@@ -675,6 +695,9 @@ apple_aud_status_t apple_mca_stop_tx(apple_mca_t *mca, uint32_t cluster_id) {
     apple_mca_cluster_t *cl = &mca->clusters[cluster_id];
     if (mca->iop_audio_mode) {
         cl->tx_running = false;
+        if (mca->el2_aop_audio) {
+            return APPLE_AUD_OK;
+        }
         if (!mca->iop || !mca->iop->initialized) {
             return APPLE_AUD_ERR_NOT_READY;
         }
@@ -702,6 +725,10 @@ apple_aud_status_t apple_mca_start_rx(apple_mca_t *mca, uint32_t cluster_id) {
         return APPLE_AUD_ERR_NOT_READY;
     }
     if (mca->iop_audio_mode) {
+        if (mca->el2_aop_audio) {
+            cl->rx_running = true;
+            return APPLE_AUD_OK;
+        }
         if (!mca->iop || !mca->iop->initialized) {
             return APPLE_AUD_ERR_NOT_READY;
         }
@@ -743,6 +770,9 @@ apple_aud_status_t apple_mca_stop_rx(apple_mca_t *mca, uint32_t cluster_id) {
     apple_mca_cluster_t *cl = &mca->clusters[cluster_id];
     if (mca->iop_audio_mode) {
         cl->rx_running = false;
+        if (mca->el2_aop_audio) {
+            return APPLE_AUD_OK;
+        }
         if (!mca->iop || !mca->iop->initialized) {
             return APPLE_AUD_ERR_NOT_READY;
         }

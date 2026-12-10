@@ -158,21 +158,21 @@ static const ans_soc_profile_t g_soc_profiles[] = {
             .pa_bits           = 42u,
         },
     },
-    /* Apple M4 (T8132 / Donan / H16 / Mac16,13 live IODT manifest) */
+    /* Apple M4 (T8132 / Donan / H16 / Mac16,13 live hardware) */
     {
         .soc_id               = ANS_SOC_T8132,
         .chip_id              = 0x8132u,
         .soc_name             = "T8132",
         .marketing_name       = "Apple M4",
         .acpi_hwid            = "ACPI\\APPL8132",
-        .nvme_layout          = ANS_LAYOUT_SPLIT_T8132,
+        .nvme_layout          = ANS_LAYOUT_UNIFIED,
         .nvme_secure_bar      = true,
         .needs_ioq_workaround = true,
         .pa_bits              = 42u,
         .dram_base            = ANS_M4_DRAM_BASE,
-        .nvme_base            = 0x4C5CC0000ULL, /* Split reg[9]; overridden from ACPI/DT */
-        .nvme_size            = 0x10000u,
-        .nvmmu_base           = 0x485CC0000ULL, /* Live Mac16,13 ADT ans reg[3] (sz=0x60000) */
+        .nvme_base            = 0x4C5CC0000ULL, /* Unified reg[9] (NVMe + Linear-SQ + NVMMU); reg[3] bus-faults */
+        .nvme_size            = 0x60000u,
+        .nvmmu_base           = 0x4C5CC0000ULL, /* Unified reg[9] (same as nvme_base) */
         .nvmmu_size           = 0x60000u,
         .asc_base             = 0x481600000ULL, /* Live Mac16,13 ADT ans reg[0] */
         .asc_size             = 0x88000u,
@@ -180,7 +180,7 @@ static const ans_soc_profile_t g_soc_profiles[] = {
         .mbox_size            = 0x4000u,
         .sart_base            = 0x485C50000ULL, /* Live Mac16,13 ADT sart-ans */
         .sart_size            = 0xC000u,
-        .sart_version         = 4u,
+        .sart_version         = 3u,             /* Live Mac16,13 ADT: sart-version = 3 (SARTv3, PADDR=+0x40, SIZE=+0x80) */
         .nvme_irq             = 1018u,
         .mbox_irq_base        = 1003u,
         .rtkit_min_ver        = 11u,
@@ -203,15 +203,15 @@ static const ans_soc_profile_t g_soc_profiles[] = {
         .soc_name             = "T6040",
         .marketing_name       = "Apple M4 Pro",
         .acpi_hwid            = "ACPI\\APPL6040",
-        .nvme_layout          = ANS_LAYOUT_SPLIT_T8132,
+        .nvme_layout          = ANS_LAYOUT_UNIFIED,
         .nvme_secure_bar      = true,
         .needs_ioq_workaround = true,
         .pa_bits              = 42u,
         .dram_base            = ANS_M4_DRAM_BASE,
-        .nvme_base            = 0x44DCC0000ULL, /* reg[9] Brava split NVMe */
-        .nvme_size            = 0x10000u,
-        .nvmmu_base           = 0x40DCC0000ULL, /* reg[3] Brava split NVMMU */
-        .nvmmu_size           = 0x60010u,
+        .nvme_base            = 0x44DCC0000ULL, /* Unified reg[9] Brava NVMe + Linear-SQ + NVMMU */
+        .nvme_size            = 0x60000u,
+        .nvmmu_base           = 0x44DCC0000ULL, /* Unified reg[9] (same as nvme_base) */
+        .nvmmu_size           = 0x60000u,
         .asc_base             = 0x409600000ULL, /* reg[0] Brava ASC */
         .asc_size             = 0x88000u,
         .mbox_base            = 0x409608000ULL, /* reg[0] + 0x8000 */
@@ -241,15 +241,15 @@ static const ans_soc_profile_t g_soc_profiles[] = {
         .soc_name             = "T6041",
         .marketing_name       = "Apple M4 Max",
         .acpi_hwid            = "ACPI\\APPL6041",
-        .nvme_layout          = ANS_LAYOUT_SPLIT_T8132,
+        .nvme_layout          = ANS_LAYOUT_UNIFIED,
         .nvme_secure_bar      = true,
         .needs_ioq_workaround = true,
         .pa_bits              = 42u,
         .dram_base            = ANS_M4_DRAM_BASE,
-        .nvme_base            = 0x44DCC0000ULL, /* reg[9] live IODT */
-        .nvme_size            = 0x10000u,
-        .nvmmu_base           = 0x40DCC0000ULL, /* reg[3] live IODT */
-        .nvmmu_size           = 0x60010u,
+        .nvme_base            = 0x44DCC0000ULL, /* Unified reg[9] live IODT (NVMe + Linear-SQ + NVMMU) */
+        .nvme_size            = 0x60000u,
+        .nvmmu_base           = 0x44DCC0000ULL, /* Unified reg[9] (same as nvme_base) */
+        .nvmmu_size           = 0x60000u,
         .asc_base             = 0x409600000ULL, /* reg[0] live IODT */
         .asc_size             = 0x88000u,
         .mbox_base            = 0x409608000ULL, /* reg[0] + 0x8000 */
@@ -361,11 +361,11 @@ const ans_soc_profile_t *ans_soc_lookup_acpi_hwid(const char *hwid)
 
 const ans_soc_profile_t *ans_soc_lookup_nvme_base(uint64_t nvme_base)
 {
-    if (nvme_base == 0x44DCC0000ULL || nvme_base == 0x40DCC0000ULL) {
+    /* Match only valid unified reg[9] bases on M4-series (never faulting reg[3]) */
+    if (nvme_base == 0x44DCC0000ULL) {
         return ans_soc_get_profile(ANS_SOC_T6041);
     }
-    if (nvme_base == 0x4C5CC0000ULL || nvme_base == 0x485CC0000ULL ||
-        nvme_base == 0x0C5CC0000ULL || nvme_base == 0x085CC0000ULL) {
+    if (nvme_base == 0x4C5CC0000ULL) {
         return ans_soc_get_profile(ANS_SOC_T8132);
     }
     if (nvme_base == 0x38BCC0000ULL) {

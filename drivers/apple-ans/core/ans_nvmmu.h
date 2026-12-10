@@ -20,7 +20,7 @@ extern "C" {
  * NVMe & NVMMU Hardware Register Offsets
  * ========================================================================== */
 
-/* ANS_BANK_NVME registers (reg[9] on T8132/T6041, reg[3] on M1/M2) */
+/* ANS_BANK_NVME registers (unified reg[9] on T8132/T6040/T6041, reg[3] on M1/M2) */
 #define ANS_NVME_CAP                  0x0000u
 #define ANS_NVME_INTMS                0x000cu
 #define ANS_NVME_INTMC                0x0010u
@@ -38,7 +38,7 @@ extern "C" {
 #define ANS_NVME_BOOT_STATUS          0x1300u
 #define ANS_NVME_BOOT_STATUS_OK       0xde71ce55u
 
-/* ANS_BANK_NVMMU registers (reg[3] on T8132/T6041, aliases NVME on M1/M2) */
+/* Linear SQ & NVMMU registers (inside unified reg[9] on T8132/T6040/T6041 and reg[3] on M1/M2) */
 #define ANS_NVME_UNKNOWN_CTRL         0x24008u
 #define ANS_NVME_PRP_NULL_CHECK_BIT   (1u << 11)
 #define ANS_NVME_LINEAR_SQ_CTRL       0x24908u

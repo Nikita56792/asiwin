@@ -11,8 +11,10 @@
  *   - M4 Pro (T6040): 6x TI SN012776/TAS5770L speakers + CS42L84 (i2c2 0x4B),
  *     iop-audio-controller: admac-base-ns @ 0x513800000 (IRQ 754),
  *     admac-leap-ns @ 0x513300000 (IRQ 757).
- *   - M4 (T8132): 4x TI SN012776/TAS5770L speakers + CS42L84 (i2c2 0x4B),
- *     iop-audio-controller (no AP mca-switch).
+ *   - M4 (T8132): 4x TI SN012776/TAS5770L speakers (Air 13") or 6x SN012776 on
+ *     i2c3 + CS42L84 on i2c1 (Mac16,13 J715 Air 15"), iop-audio-controller:
+ *     admac-base-ns @ 0x393800000 (IRQ 475), admac-leap-ns @ 0x393300000 (IRQ 478),
+ *     i2c1 @ 0x3AD014000, i2c3 @ 0x3AD01C000 (no AP mca-switch).
  *   - M2 Air J413 (T8112): 4x TI SN012776/TAS2764 speakers (i2c1 0x38..0x39,
  *     i2c3 0x3B..0x3C) + Cirrus Logic CS42L84 headphone/mic codec (i2c3 0x4B),
  *     admac-sio @ 0x238200000 (IRQ 760).
@@ -69,6 +71,23 @@ static inline bool apple_audio_soc_is_m4(apple_audio_soc_t soc) {
             soc == APPLE_SOC_T6041_MAC16_5);
 }
 
+/* Pack Q31 speaker PCM samples for M4 EL2 AOP ADMAC TX (admac-base-ns).
+ * Live Mac16,13 ADT /arm-io/iop-audio-controller/audio-speaker/audio-speaker
+ * specifies tx_bits=24 (0x18) in tx_slot_bits=32 (0x20), expecting signed
+ * 24-bit PCM right-aligned in bits [23:0] (sign-extended in [31:24]).
+ * Writing raw Q31 [31:0] adds +48.16 dB and wraps/clips at ~8-13% volume. */
+static inline void apple_audio_pack_m4_s24_in_32(int32_t *samples, uint32_t sample_count) {
+    if (!samples) {
+        return;
+    }
+    for (uint32_t i = 0U; i < sample_count; ++i) {
+        int32_t v = samples[i];
+        samples[i] = (v < 0)
+                         ? (int32_t)(~((~(uint32_t)v) >> 8U))
+                         : (int32_t)((uint32_t)v >> 8U);
+    }
+}
+
 static inline bool apple_audio_soc_uses_iop_audio(apple_audio_soc_t soc) {
     return apple_audio_soc_is_m4(soc);
 }
@@ -100,10 +119,16 @@ static inline uint32_t apple_admac_sio_irq_index_for_soc(apple_audio_soc_t soc) 
 }
 
 static inline uint32_t apple_admac_headphone_tx_ch_for_soc(apple_audio_soc_t soc) {
+    /* T8112: mca2a hw_ch 8 -> logical TX ch 4.
+     * M4 (T8132/T6040/T6041): live ADT audio-codec-output ('cout') uses admac-base-ns
+     * hw_ch 4 -> logical TX ch 2 (ADMAC_HW_CH(TX, 2) == 4). */
     return apple_audio_soc_is_t8112(soc) ? APPLE_T8112_ADMAC_HP_TX_CH : 2U;
 }
 
 static inline uint32_t apple_admac_headset_rx_ch_for_soc(apple_audio_soc_t soc) {
+    /* T8112: mca2b hw_ch 11 -> logical RX ch 5.
+     * M4 (T8132/T6040/T6041): live ADT audio-codec-input ('cin ') uses admac-base-ns
+     * hw_ch 5 -> logical RX ch 2 (ADMAC_HW_CH(RX, 2) == 5). */
     return apple_audio_soc_is_t8112(soc) ? APPLE_T8112_ADMAC_HS_RX_CH : 2U;
 }
 
@@ -114,6 +139,41 @@ static inline uint32_t apple_admac_headset_rx_ch_for_soc(apple_audio_soc_t soc) 
 #define APPLE_T6040_ADMAC_LEAP_NS_SIZE 0x34000ULL
 #define APPLE_T6040_ADMAC_LEAP_NS_IRQ  757U
 
+#define APPLE_T8132_ADMAC_BASE_NS_PA   0x393800000ULL
+#define APPLE_T8132_ADMAC_BASE_NS_SIZE 0x34000U
+#define APPLE_T8132_ADMAC_BASE_NS_IRQ  475U
+#define APPLE_T8132_ADMAC_LEAP_NS_PA   0x393300000ULL
+#define APPLE_T8132_ADMAC_LEAP_NS_SIZE 0x34000U
+#define APPLE_T8132_ADMAC_LEAP_NS_IRQ  478U
+
+#define APPLE_ADMAC_BAR_SIZE           0x34000U
+#define APPLE_AUDIO_ASC_BAR_SIZE_M4    0x88000U
+#define APPLE_AUDIO_ASC_BAR_SIZE_M2    0x6C000U
+
+/* Direct Apple PASemi I2C controller MMIO bases (optional AUD0 _CRS BARs).
+ * On T8112, T8132, and T6040/T6041, i2c0..i2c11 occupy +0x10000..+0x3FFFF
+ * (stride 0x4000) in the SIO peripheral bank, immediately before pwm0 (+0x40000). */
+#define APPLE_T8112_I2C_BANK_BASE      0x235010000ULL
+#define APPLE_T8112_I2C_BANK_END       0x235040000ULL
+#define APPLE_T8112_I2C0_PA            0x235010000ULL
+#define APPLE_T8112_I2C1_PA            0x235014000ULL
+#define APPLE_T8112_I2C2_PA            0x235018000ULL
+#define APPLE_T8112_I2C3_PA            0x23501C000ULL
+
+#define APPLE_T8132_I2C_BANK_BASE      0x3AD010000ULL
+#define APPLE_T8132_I2C_BANK_END       0x3AD040000ULL
+#define APPLE_T8132_I2C0_PA            0x3AD010000ULL
+#define APPLE_T8132_I2C1_PA            0x3AD014000ULL
+#define APPLE_T8132_I2C2_PA            0x3AD018000ULL
+#define APPLE_T8132_I2C3_PA            0x3AD01C000ULL
+
+#define APPLE_T6041_I2C_BANK_BASE      0x429010000ULL
+#define APPLE_T6041_I2C_BANK_END       0x429040000ULL
+#define APPLE_T6041_I2C0_PA            0x429010000ULL
+#define APPLE_T6041_I2C1_PA            0x429014000ULL
+#define APPLE_T6041_I2C2_PA            0x429018000ULL
+#define APPLE_T6041_I2C3_PA            0x42901C000ULL
+
 #define APPLE_T8112_ADMAC_AOP_PA       0x24A980000ULL
 #define APPLE_T8112_ADMAC_AOP_SIZE     0x34000ULL
 #define APPLE_T8112_ADMAC_AOP_IRQ      359U /* admac-aop-audio AIC2 IRQ (3-mic array) */
@@ -122,10 +182,10 @@ static inline uint32_t apple_admac_headset_rx_ch_for_soc(apple_audio_soc_t soc) 
 
 /* Parameterized AOP / LEAP 3-Mic & secondary ADMAC descriptor */
 typedef struct {
-    uint64_t aop_admac_pa;   /* admac-aop-audio (T8112) or admac-leap-ns (T6040/T6041); 0 if absent */
+    uint64_t aop_admac_pa;   /* admac-aop-audio (T8112) or admac-leap-ns (T8132/T6040/T6041); 0 if absent */
     uint32_t aop_admac_size; /* MMIO aperture length (0x34000) */
-    uint32_t aop_admac_irq;  /* AIC2/AIC3 IRQ (359 on T8112, 757 on T6040/T6041, 0 if via iop-audio) */
-    uint32_t aop_irq_idx;    /* ADMAC output IRQ line index (2 on T8112, 0 on T6040/T6041) */
+    uint32_t aop_admac_irq;  /* AIC2/AIC3 IRQ (359 on T8112, 478 on T8132, 757 on T6040/T6041) */
+    uint32_t aop_irq_idx;    /* ADMAC output IRQ line index (2 on T8112, 0 on T8132/T6040/T6041) */
     uint32_t aop_rx_ch;      /* Logical RX channel (0 -> hw_ch 1) */
 } apple_audio_aop_cfg_t;
 
@@ -143,8 +203,13 @@ static inline apple_audio_aop_cfg_t apple_audio_aop_cfg_for_soc(apple_audio_soc_
         cfg.aop_admac_irq  = APPLE_T6041_ADMAC_LEAP_NS_IRQ;
         cfg.aop_irq_idx    = 0U;
         cfg.aop_rx_ch      = 0U;
+    } else if (soc == APPLE_SOC_T8132 || soc == APPLE_SOC_T8132_J715) {
+        cfg.aop_admac_pa   = APPLE_T8132_ADMAC_LEAP_NS_PA;
+        cfg.aop_admac_size = APPLE_T8132_ADMAC_LEAP_NS_SIZE;
+        cfg.aop_admac_irq  = APPLE_T8132_ADMAC_LEAP_NS_IRQ;
+        cfg.aop_irq_idx    = 0U;
+        cfg.aop_rx_ch      = 0U; /* Live Mac16,13 J715 ADT: audio-hp ('hpai') hw_ch 1 -> logical RX ch 0 */
     } else {
-        /* T8132 uses iop-audio-controller lp-mic-device; never hardcode T8112 0x24A980000/359 */
         cfg.aop_admac_pa   = 0ULL;
         cfg.aop_admac_size = 0U;
         cfg.aop_admac_irq  = 0U;
@@ -209,6 +274,16 @@ static inline apple_aud_status_t apple_audio_hal_eval_attach(apple_audio_soc_t s
 #define APPLE_EL2_SENSOR_MAGIC_VAL     0x424C0000U
 #define APPLE_EL2_AOP_MIC_CTRL_OFF     0x30U /* Write 1 -> power AOP 'hpai' ('pw1'->'pwrd'); 0 -> 'idle' */
 #define APPLE_EL2_AOP_STATUS_OFF       0x34U /* Read AOP status (bit 0 = ready, bit 1 = mic_active) */
+#define APPLE_EL2_CAP_AOP_AUDIO        (1U << 11) /* SENR +0x0C MAGIC_CAPS: M4 AOPAudioService live */
+#define APPLE_EL2_AOP_AUDIO_CTRL_OFF   0x5CU /* R/W: W [3:0]=spkr/cout/cin/hpai; R req|rdy<<4|act<<8 */
+#define APPLE_EL2_AOP_AUDIO_STATUS_OFF 0x60U /* RO:  rdy[3:0]|act[7:4]|admac_live[11:8] */
+#define APPLE_EL2_AOP_AUD_BIT_SPKR     (1U << 0) /* 'spkr' — Speakers TX (admac-base-ns hw_ch 0) */
+#define APPLE_EL2_AOP_AUD_BIT_COUT     (1U << 1) /* 'cout' — Headphone TX (admac-base-ns hw_ch 4) */
+#define APPLE_EL2_AOP_AUD_BIT_CIN      (1U << 2) /* 'cin ' — Headset Mic RX (admac-base-ns hw_ch 5) */
+#define APPLE_EL2_AOP_AUD_BIT_HPAI     (1U << 3) /* 'hpai' — Built-in 3-mic RX (admac-leap-ns hw_ch 1) */
+#define APPLE_EL2_AOP_AUD_BASE_MASK    (APPLE_EL2_AOP_AUD_BIT_SPKR | APPLE_EL2_AOP_AUD_BIT_COUT | APPLE_EL2_AOP_AUD_BIT_CIN)
+#define APPLE_EL2_AOP_ADMAC_BASE_LIVE  (1U << 0) /* Stage-2 admac-base-ns mapped LIVE */
+#define APPLE_EL2_AOP_ADMAC_LEAP_LIVE  (1U << 1) /* Stage-2 admac-leap-ns mapped LIVE */
 
 #define APPLE_AUDIO_PAGE_SIZE          16384U /* 16 KiB Apple Silicon page/DMA alignment */
 #define APPLE_AUDIO_MAX_SPEAKERS       6U
@@ -350,6 +425,266 @@ static inline apple_aud_status_t apple_pasemi_i2c_xfer_write(
         }
     }
     return APPLE_AUD_ERR_TIMEOUT;
+}
+
+/* ==========================================================================
+ * Freestanding ACPI _CRS MMIO BAR Classification & T8132 Board Detection
+ * ========================================================================== */
+typedef enum {
+    APPLE_AUDIO_BAR_NONE       = 0,
+    APPLE_AUDIO_BAR_ADMAC      = 1,
+    APPLE_AUDIO_BAR_MCA        = 2,
+    APPLE_AUDIO_BAR_I2C1       = 3,
+    APPLE_AUDIO_BAR_I2C3       = 4,
+    APPLE_AUDIO_BAR_AOP_ADMAC  = 5,
+    APPLE_AUDIO_BAR_MCA_SWITCH = 6,
+    APPLE_AUDIO_BAR_IOP_ASC    = 7,
+    APPLE_AUDIO_BAR_I2C2       = 8
+} apple_audio_bar_kind_t;
+
+static inline bool apple_audio_is_known_i2c_bar(uint64_t pa) {
+    return ((pa >= APPLE_T8112_I2C_BANK_BASE && pa < APPLE_T8112_I2C_BANK_END) ||
+            (pa >= APPLE_T8132_I2C_BANK_BASE && pa < APPLE_T8132_I2C_BANK_END) ||
+            (pa >= APPLE_T6041_I2C_BANK_BASE && pa < APPLE_T6041_I2C_BANK_END));
+}
+
+static inline bool apple_audio_is_known_non_iop_bar(uint64_t pa) {
+    return (pa == APPLE_T8112_ADMAC_PA ||
+            pa == APPLE_T8112_ADMAC_AOP_PA ||
+            pa == APPLE_T8112_MCA_SWITCH_PA ||
+            pa == APPLE_T8112_MCA_SWITCH_DMA_PA ||
+            pa == APPLE_T8132_ADMAC_BASE_NS_PA ||
+            pa == APPLE_T8132_ADMAC_LEAP_NS_PA ||
+            pa == APPLE_T6041_ADMAC_BASE_NS_PA ||
+            pa == APPLE_T6041_ADMAC_LEAP_NS_PA ||
+            apple_audio_is_known_i2c_bar(pa));
+}
+
+static inline bool apple_audio_is_valid_iop_asc_bar(uint64_t pa, uint32_t length) {
+    if (pa == 0ULL ||
+        length < 0x4000U ||
+        length == 0x18000U ||
+        length == APPLE_T8112_MCA_SWITCH_DMA_SIZE ||
+        length == APPLE_ADMAC_BAR_SIZE) {
+        return false;
+    }
+    return !apple_audio_is_known_non_iop_bar(pa);
+}
+
+/* Classify an ACPI _CRS memory descriptor across T8112, T8132, T6040, T6041.
+ * CRITICAL SAFETY INVARIANTS:
+ *   1. admac-leap-ns (T8132 0x393300000 / T604x 0x513300000) and ALL PASemi I2C
+ *      BARs (including i2c2 @ 0x3AD018000 / 0x429018000 / 0x235018000 and i2c0..i2c11)
+ *      MUST NEVER fall through to APPLE_AUDIO_BAR_IOP_ASC, preventing RTKit HELLO
+ *      writes into live ADMAC DMA or I2C control registers!
+ *   2. An ASC/mailbox aperture listed before admac-base-ns MUST NEVER be claimed
+ *      by the primary ADMAC positional fallback, which would discard the later
+ *      0x393800000 / 0x513800000 ADMAC descriptor and write ADMAC MMIO into ASC! */
+static inline apple_audio_bar_kind_t apple_audio_classify_mmio_bar(
+    uint64_t pa,
+    uint32_t length,
+    uint32_t mem_index,
+    uint64_t admac_pa,
+    uint32_t assigned_mask) {
+    if (length == 0U) {
+        return APPLE_AUDIO_BAR_NONE;
+    }
+
+    /* 1. Exact physical-address classification (order-independent across DSDTs) */
+    if (pa == APPLE_T8112_ADMAC_AOP_PA ||
+        pa == APPLE_T8132_ADMAC_LEAP_NS_PA ||
+        pa == APPLE_T6041_ADMAC_LEAP_NS_PA) {
+        return ((assigned_mask & (1U << APPLE_AUDIO_BAR_AOP_ADMAC)) == 0U)
+                   ? APPLE_AUDIO_BAR_AOP_ADMAC
+                   : APPLE_AUDIO_BAR_NONE;
+    }
+    if (pa == APPLE_T8112_ADMAC_PA ||
+        pa == APPLE_T8132_ADMAC_BASE_NS_PA ||
+        pa == APPLE_T6041_ADMAC_BASE_NS_PA) {
+        return ((assigned_mask & (1U << APPLE_AUDIO_BAR_ADMAC)) == 0U)
+                   ? APPLE_AUDIO_BAR_ADMAC
+                   : APPLE_AUDIO_BAR_NONE;
+    }
+    if (pa == APPLE_T8112_MCA_SWITCH_DMA_PA) {
+        return ((assigned_mask & (1U << APPLE_AUDIO_BAR_MCA_SWITCH)) == 0U)
+                   ? APPLE_AUDIO_BAR_MCA_SWITCH
+                   : APPLE_AUDIO_BAR_NONE;
+    }
+    if (pa == APPLE_T8112_MCA_SWITCH_PA) {
+        return ((assigned_mask & (1U << APPLE_AUDIO_BAR_MCA)) == 0U)
+                   ? APPLE_AUDIO_BAR_MCA
+                   : APPLE_AUDIO_BAR_NONE;
+    }
+    if (pa == APPLE_T8112_I2C1_PA ||
+        pa == APPLE_T8132_I2C1_PA ||
+        pa == APPLE_T6041_I2C1_PA) {
+        return ((assigned_mask & (1U << APPLE_AUDIO_BAR_I2C1)) == 0U)
+                   ? APPLE_AUDIO_BAR_I2C1
+                   : APPLE_AUDIO_BAR_NONE;
+    }
+    if (pa == APPLE_T8112_I2C2_PA ||
+        pa == APPLE_T8132_I2C2_PA ||
+        pa == APPLE_T6041_I2C2_PA) {
+        return ((assigned_mask & (1U << APPLE_AUDIO_BAR_I2C2)) == 0U)
+                   ? APPLE_AUDIO_BAR_I2C2
+                   : APPLE_AUDIO_BAR_NONE;
+    }
+    if (pa == APPLE_T8112_I2C3_PA ||
+        pa == APPLE_T8132_I2C3_PA ||
+        pa == APPLE_T6041_I2C3_PA) {
+        return ((assigned_mask & (1U << APPLE_AUDIO_BAR_I2C3)) == 0U)
+                   ? APPLE_AUDIO_BAR_I2C3
+                   : APPLE_AUDIO_BAR_NONE;
+    }
+    if (apple_audio_is_known_i2c_bar(pa)) {
+        /* Any other PASemi I2C bus (i2c0, i2c4..i2c11) is explicitly I2C, never ASC/ADMAC. */
+        return APPLE_AUDIO_BAR_NONE;
+    }
+
+    /* 2. Primary ADMAC positional slot (generic/unknown SoC only).
+     *    Apple Silicon ADMAC apertures are strictly 0x34000 bytes; an ASC/mailbox
+     *    aperture (0x88000 / 0x6C000 / 0x4000 / 0x10000) can NEVER match here. */
+    if (mem_index == 0U &&
+        length == APPLE_ADMAC_BAR_SIZE &&
+        !apple_audio_is_valid_iop_asc_bar(pa, length) &&
+        (assigned_mask & (1U << APPLE_AUDIO_BAR_ADMAC)) == 0U) {
+        return APPLE_AUDIO_BAR_ADMAC;
+    }
+
+    /* 3. M4 iop-audio-controller ASC mailbox MMIO BAR (order-independent & gated):
+     *    - A full M4 ASC aperture (0x88000 bytes) classifies as IOP_ASC even when
+     *      firmware lists it before admac-base-ns (never on T8112).
+     *    - A smaller valid mailbox slice (>= 0x4000, non-I2C/ADMAC/MCA) requires
+     *      a known M4 primary ADMAC PA (T8132 0x393800000 or T604x 0x513800000). */
+    if (apple_audio_is_valid_iop_asc_bar(pa, length) &&
+        (assigned_mask & (1U << APPLE_AUDIO_BAR_IOP_ASC)) == 0U &&
+        ((length == APPLE_AUDIO_ASC_BAR_SIZE_M4 && admac_pa != APPLE_T8112_ADMAC_PA) ||
+         admac_pa == APPLE_T8132_ADMAC_BASE_NS_PA ||
+         admac_pa == APPLE_T6041_ADMAC_BASE_NS_PA)) {
+        return APPLE_AUDIO_BAR_IOP_ASC;
+    }
+
+    /* 4. Legacy positional fallbacks (size-gated so ASC/ADMAC BARs never cross-bind) */
+    if (mem_index == 1U &&
+        length == APPLE_T8112_MCA_SWITCH_SIZE &&
+        (assigned_mask & (1U << APPLE_AUDIO_BAR_MCA)) == 0U) {
+        return APPLE_AUDIO_BAR_MCA;
+    }
+    if (mem_index == 2U &&
+        length == 0x4000U &&
+        (assigned_mask & (1U << APPLE_AUDIO_BAR_I2C1)) == 0U) {
+        return APPLE_AUDIO_BAR_I2C1;
+    }
+    if (mem_index == 3U &&
+        length == 0x4000U &&
+        (assigned_mask & (1U << APPLE_AUDIO_BAR_I2C3)) == 0U) {
+        return APPLE_AUDIO_BAR_I2C3;
+    }
+    if (mem_index == 4U &&
+        length == APPLE_ADMAC_BAR_SIZE &&
+        (assigned_mask & (1U << APPLE_AUDIO_BAR_AOP_ADMAC)) == 0U) {
+        return APPLE_AUDIO_BAR_AOP_ADMAC;
+    }
+    if (mem_index == 5U &&
+        (length == APPLE_T8112_MCA_SWITCH_DMA_SIZE || length == 0x10000U) &&
+        (assigned_mask & (1U << APPLE_AUDIO_BAR_MCA_SWITCH)) == 0U) {
+        return APPLE_AUDIO_BAR_MCA_SWITCH;
+    }
+    if (mem_index == 6U &&
+        apple_audio_is_valid_iop_asc_bar(pa, length) &&
+        (assigned_mask & (1U << APPLE_AUDIO_BAR_IOP_ASC)) == 0U) {
+        return APPLE_AUDIO_BAR_IOP_ASC;
+    }
+    return APPLE_AUDIO_BAR_NONE;
+}
+
+static inline bool apple_audio_ascii_contains_ci(const char *haystack, const char *needle) {
+    if (!haystack || !needle || needle[0] == '\0') {
+        return false;
+    }
+    for (size_t i = 0U; haystack[i] != '\0'; ++i) {
+        size_t j = 0U;
+        while (needle[j] != '\0' && haystack[i + j] != '\0') {
+            char a = haystack[i + j];
+            char b = needle[j];
+            if (a >= 'a' && a <= 'z') a = (char)(a - ('a' - 'A'));
+            if (b >= 'a' && b <= 'z') b = (char)(b - ('a' - 'A'));
+            if (a != b) {
+                break;
+            }
+            j++;
+        }
+        if (needle[j] == '\0') {
+            return true;
+        }
+    }
+    return false;
+}
+
+/* Select 6-speaker Mac16,13 (J715) vs 4-speaker T8132 from SPB count & SMBIOS strings. */
+static inline apple_audio_soc_t apple_audio_select_t8132_profile(
+    uint32_t spb_i2c_count,
+    const char *smbios_product,
+    const char *smbios_board,
+    const char *smbios_sku) {
+    if (spb_i2c_count >= 7U ||
+        apple_audio_ascii_contains_ci(smbios_product, "Mac16,13") ||
+        apple_audio_ascii_contains_ci(smbios_board, "J715") ||
+        apple_audio_ascii_contains_ci(smbios_sku, "J715")) {
+        return APPLE_SOC_T8132_J715;
+    }
+    return APPLE_SOC_T8132;
+}
+
+/* Read-only direct PASemi I2C probe to detect 6-speaker Mac16,13 (J715) when
+ * DsdtT8132 provides direct i2c1/i2c3 BARs instead of SPB connections:
+ *   - J715 places 6x SN012776 on i2c3 (0x38..0x3D, notably 0x3A & 0x3D absent on 4-spk)
+ *     and CS42L84 (0x4B) uniquely on i2c1. */
+static inline bool apple_audio_probe_t8132_j715_direct_i2c(
+    const apple_mmio_ops_t *i2c1_mmio,
+    const apple_mmio_ops_t *i2c3_mmio,
+    void (*delay_us)(void *ctx, uint32_t us),
+    void *delay_ctx) {
+    if (i2c3_mmio && i2c3_mmio->read32 && i2c3_mmio->write32) {
+        const uint8_t rev_reg = 0x7DU;
+        uint8_t rev_3a = 0U;
+        uint8_t rev_3d = 0U;
+        if (apple_pasemi_i2c_xfer_read(i2c3_mmio, delay_us, delay_ctx,
+                                       0x3AU, &rev_reg, 1U, &rev_3a) == APPLE_AUD_OK &&
+            rev_3a != 0x00U && rev_3a != 0xFFU &&
+            apple_pasemi_i2c_xfer_read(i2c3_mmio, delay_us, delay_ctx,
+                                       0x3DU, &rev_reg, 1U, &rev_3d) == APPLE_AUD_OK &&
+            rev_3d != 0x00U && rev_3d != 0xFFU) {
+            return true;
+        }
+    }
+    if (i2c1_mmio && i2c1_mmio->read32 && i2c1_mmio->write32) {
+        const uint8_t reg16_ab[2] = { 0x00U, 0x00U };
+        const uint8_t reg16_cd[2] = { 0x00U, 0x01U };
+        uint8_t ab = 0U;
+        uint8_t cd = 0U;
+        if (apple_pasemi_i2c_xfer_read(i2c1_mmio, delay_us, delay_ctx,
+                                       0x4BU, reg16_ab, 2U, &ab) == APPLE_AUD_OK &&
+            ab == 0x42U &&
+            apple_pasemi_i2c_xfer_read(i2c1_mmio, delay_us, delay_ctx,
+                                       0x4BU, reg16_cd, 2U, &cd) == APPLE_AUD_OK &&
+            cd == 0xA8U) {
+            return true;
+        }
+        const uint8_t reg8_hi = 0x00U;
+        const uint8_t reg8_lo = 0x01U;
+        uint8_t hi = 0U;
+        uint8_t lo = 0U;
+        if (apple_pasemi_i2c_xfer_read(i2c1_mmio, delay_us, delay_ctx,
+                                       0x4BU, &reg8_hi, 1U, &hi) == APPLE_AUD_OK &&
+            hi == 0x42U &&
+            apple_pasemi_i2c_xfer_read(i2c1_mmio, delay_us, delay_ctx,
+                                       0x4BU, &reg8_lo, 1U, &lo) == APPLE_AUD_OK &&
+            (lo == 0x84U || lo == 0x83U)) {
+            return true;
+        }
+    }
+    return false;
 }
 
 /* ==========================================================================

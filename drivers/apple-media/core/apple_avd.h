@@ -38,21 +38,39 @@ extern "C" {
 #define AMED_DART_PAGE_SHIFT           14u
 #define AMED_DART_PAGE_SIZE            (1u << AMED_DART_PAGE_SHIFT) /* 16384 */
 #define AMED_DART_PAGE_MASK            ((uint64_t)AMED_DART_PAGE_SIZE - 1ULL)
+#define AMED_DART_ENTRIES_PER_TABLE    2048u /* 16 KiB / 8 bytes */
+#define AMED_DART_L0_SHIFT             36u   /* IOVA bits [46:36] -> 11-bit L0 index (64 GiB/entry) */
+#define AMED_DART_L1_SHIFT             25u   /* IOVA bits [35:25] -> 11-bit L1 index (32 MiB/entry) */
+#define AMED_DART_L2_SHIFT             14u   /* IOVA bits [24:14] -> 11-bit L2 index (16 KiB/entry) */
+#define AMED_DART_INDEX_MASK           0x7FFu
+#define AMED_DART_L1_SPAN_BYTES        (1ULL << AMED_DART_L0_SHIFT) /* 64 GiB per L0 entry */
+#define AMED_DART_L2_SPAN_BYTES        ((uint64_t)AMED_DART_ENTRIES_PER_TABLE * AMED_DART_PAGE_SIZE)
+#define AMED_DART_VM_BASE_MASK         (~(AMED_DART_L1_SPAN_BYTES - 1ULL))
+#define AMED_DART_MIN_2LEVEL_ENTRIES   (2u * AMED_DART_ENTRIES_PER_TABLE) /* L1 + >=1 L2 (32 KiB) */
+#define AMED_DART_MIN_3LEVEL_ENTRIES   (3u * AMED_DART_ENTRIES_PER_TABLE) /* L0 + L1 + >=1 L2 (48 KiB) */
 #define AMED_DART_MAX_PA_BITS          44u /* 16 TB architectural T8110 PA[43:14] ceiling */
+#define AMED_DART_T8110_TTBR_MAX_PA_BITS 42u /* TTBR bits [29:2] hold 28-bit PFN << 14 = 42-bit PA */
+#define AMED_DART_T8110_TTBR_MAX_PA    (1ULL << AMED_DART_T8110_TTBR_MAX_PA_BITS)
 #define AMED_DART_TLB_POLL_MAX         10000u
 #define AMED_DART_MAX_MAPPINGS         128u
 
 /* Shared DART identification registers */
 #define AMED_DART_PARAMS1              0x0000u
 #define AMED_DART_PARAMS2              0x0004u
+/* T8110 PARAMS3 (0x08): PA_WIDTH=[29:24], VA_WIDTH=[21:16], VER_MAJ=[15:8], VER_MIN=[7:0] */
 #define AMED_DART_T8110_PARAMS3        0x0008u
 #define AMED_DART_T8110_PARAMS4        0x000Cu
 #define AMED_DART_PARAMS1_PS_SHIFT     24u
 #define AMED_DART_PARAMS1_PS_MASK      (0xFu << 24)
-#define AMED_DART_PARAMS1_16K_PS       2u /* (4096 << 2) == 16384 */
-#define AMED_DART_T8110_P3_PA_SHIFT    0u
-#define AMED_DART_T8110_P3_VA_SHIFT    8u
-#define AMED_DART_T8110_P3_MAJ_SHIFT   16u
+#define AMED_DART_PARAMS1_16K_PS       14u /* LOG2_PGSZ: (1u << 14) == 16384 (verified vs dart8110.py & apple-dart.c) */
+#define AMED_DART_T8110_P3_PA_SHIFT    24u
+#define AMED_DART_T8110_P3_PA_MASK     0x3Fu
+#define AMED_DART_T8110_P3_VA_SHIFT    16u
+#define AMED_DART_T8110_P3_VA_MASK     0x3Fu
+#define AMED_DART_T8110_P3_MAJ_SHIFT   8u
+#define AMED_DART_T8110_P3_MAJ_MASK    0xFFu
+#define AMED_DART_T8110_P3_MIN_SHIFT   0u
+#define AMED_DART_T8110_P3_MIN_MASK    0xFFu
 #define AMED_DART_T8110_P4_SIDS_MASK   0x1FFu
 
 /* DART-T8020 registers (M1) */
@@ -60,6 +78,8 @@ extern "C" {
 #define AMED_DART_T8020_TLB_OP_FLUSH   (1u << 20)
 #define AMED_DART_T8020_TLB_OP_BUSY    (1u << 2)
 #define AMED_DART_T8020_TLB_SIDMASK    0x0034u
+#define AMED_DART_T8020_CONFIG         0x0060u
+#define AMED_DART_T8020_CONFIG_LOCK    (1u << 15)
 #define AMED_DART_T8020_TCR_BASE       0x0100u
 #define AMED_DART_T8020_TCR_XLAT_EN    (1u << 7)
 #define AMED_DART_T8020_TTBR_BASE      0x0200u
@@ -76,9 +96,12 @@ extern "C" {
 #define AMED_DART_T8110_TLB_BUSY       (1u << 31)
 #define AMED_DART_T8110_TLB_SID_MASK   0x00FFu
 #define AMED_DART_T8110_PROTECT        0x0200u
+#define AMED_DART_T8110_PROTECT_TTBR   (1u << 0)
 #define AMED_DART_T8110_ENABLE_STREAMS 0x0C00u
 #define AMED_DART_T8110_TCR_BASE       0x1000u
 #define AMED_DART_T8110_TCR_XLAT_EN    (1u << 0)
+#define AMED_DART_T8110_TCR_FOUR_LEVEL (1u << 3) /* 41-bit >=64 GiB IOVA 3-table walk (M4 T8132) */
+#define AMED_DART_FOUR_LEVEL_BASE      (1ULL << 36u)
 #define AMED_DART_T8110_TTBR_BASE      0x1400u
 #define AMED_DART_T8110_TTBR_VALID     (1u << 0)
 #define AMED_DART_T8110_TTBR_SHIFT     2u
@@ -120,7 +143,17 @@ typedef struct apple_media_dart {
     uint64_t                   iova_limit;
     uint64_t                  *pte_table;
     size_t                     pte_count;
-    uint64_t                   l1_table_pa;
+    bool                       four_level;     /* True for >=64 GiB T8110 3-table walk (L0->L1->L2) */
+    bool                       paged_mode;     /* True when real L0->L1->L2 or L1->L2 tables active */
+    uint32_t                   l0_index;       /* Fixed L0 index covering iova_base (16 for 1 TiB) */
+    uint32_t                   l1_base_index;  /* First L1 index backed by l2_tables[0] */
+    uint32_t                   l2_table_count; /* Number of contiguous 16 KiB L2 tables */
+    uint64_t                  *l0_table;       /* 16 KiB L0 root table VA (NULL when !four_level) */
+    uint64_t                   l0_table_pa;    /* 16 KiB L0 root table PA (0 when !four_level) */
+    uint64_t                  *l1_table;       /* 16 KiB L1 table VA (NULL when !paged_mode) */
+    uint64_t                   l1_table_pa;    /* L1 table PA (or legacy flat root PA) */
+    uint64_t                  *l2_tables;      /* Contiguous l2_table_count * 2048 leaf PTEs */
+    uint64_t                   l2_tables_pa;   /* Physical base of l2_tables[0] */
     bool                       initialized;
     apple_media_dart_mapping_t mappings[AMED_DART_MAX_MAPPINGS];
     uint32_t                   active_mappings;
@@ -131,9 +164,11 @@ typedef struct apple_media_dart {
 bool apple_media_dart_validate_signature(apple_media_dart_ver_t ver,
                                          uint32_t p1, uint32_t p2,
                                          uint32_t p3, uint32_t p4);
+uint64_t apple_media_dart_encode_table_pte(apple_media_dart_ver_t ver, uint64_t next_tbl_pa);
+uint64_t apple_media_dart_decode_table_pte(apple_media_dart_ver_t ver, uint64_t entry);
 uint64_t apple_media_dart_encode_pte(apple_media_dart_ver_t ver, uint64_t pa, uint32_t prot);
 uint64_t apple_media_dart_decode_pte(apple_media_dart_ver_t ver, uint64_t pte);
-uint32_t apple_media_dart_encode_ttbr(apple_media_dart_ver_t ver, uint64_t l1_pa);
+uint32_t apple_media_dart_encode_ttbr(apple_media_dart_ver_t ver, uint64_t root_pa);
 
 apple_media_status_t apple_media_dart_init(apple_media_dart_t *dart,
                                            const apple_media_dart_desc_t *desc,
@@ -142,6 +177,7 @@ apple_media_status_t apple_media_dart_init(apple_media_dart_t *dart,
                                            uint64_t *pte_table,
                                            size_t pte_count,
                                            uint64_t l1_table_pa);
+apple_media_status_t apple_media_dart_probe_hw(apple_media_dart_t *dart);
 apple_media_status_t apple_media_dart_enable_sid(apple_media_dart_t *dart, uint32_t sid);
 apple_media_status_t apple_media_dart_flush_tlb(apple_media_dart_t *dart, uint32_t sid);
 apple_media_status_t apple_media_dart_map(apple_media_dart_t *dart,
@@ -591,6 +627,10 @@ typedef struct apple_avd_engine {
     uint64_t                         frames_completed;
     uint64_t                         watchdog_resets;
     uint64_t                         irqs_serviced;
+    uint32_t                         pending_mbox_stat;
+    uint32_t                         pending_flag_stat;
+    uint32_t                         pending_piodma_stat;
+    uint32_t                         pending_ctrl_stat;
     apple_avd_ring_entry_t           ring[APPLE_AVD_RING_DEPTH];
 } apple_avd_engine_t;
 
@@ -610,6 +650,7 @@ apple_media_status_t apple_avd_submit(apple_avd_engine_t *avd,
                                       const avd_cm3_inst_stream_t *inst,
                                       uint64_t now_ms,
                                       uint64_t *out_fence);
+bool apple_avd_ack_and_mask_irq(apple_avd_engine_t *avd);
 apple_media_status_t apple_avd_handle_irq(apple_avd_engine_t *avd, uint32_t *out_completed);
 apple_media_status_t apple_avd_check_fence(const apple_avd_engine_t *avd,
                                            uint64_t fence,

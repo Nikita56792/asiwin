@@ -125,21 +125,32 @@ typedef struct mock_hw {
 
     /* DART registers & fault injection (0=AVD, 1=AVE, 2=AJP0, 3=AJP1, 4=APR0) */
     bool     dart_tlb_hang;
+    uint32_t dart_params1[5];
+    uint32_t dart_params2[5];
+    uint32_t dart_params3[5];
+    uint32_t dart_params4[5];
+    uint32_t dart_protect[5];
+    uint32_t dart_t8020_config[5];
     uint32_t dart_tcr[5][32];
     uint32_t dart_ttbr[5][32];
     uint32_t dart_enable_streams[5];
     uint32_t dart_tlb_ops[5];
+    bool     bank_unmapped[32];
 
     /* AVD registers & FIFO capture */
+    bool     dead_mmio_sentinel;
     uint32_t avd_code_words_written;
     uint32_t avd_fifo_words_written;
     uint32_t avd_last_doorbell_fence_lo;
     uint32_t avd_mbox_irq_stat;
+    uint32_t avd_mbox_irq_mask;
     uint32_t avd_mbox_flag_stat;
     uint32_t avd_mbox_rx_msg0;
     uint32_t avd_mbox_rx_msg1;
     uint32_t avd_piodma_irq_stat;
+    uint32_t avd_piodma_irq_mask;
     uint32_t avd_ctrl_status;
+    uint32_t avd_ctrl_irq_stat;
     uint32_t avd_soft_resets;
 
     /* AVE2 ASC/AKF mailbox FIFO */
@@ -155,10 +166,12 @@ typedef struct mock_hw {
     /* AJP0 & AJP1 */
     uint32_t ajp_doorbells[2];
     uint32_t ajp_irq_stat[2];
+    uint32_t ajp_irq_mask[2];
 
     /* APR0 (Apple ProRes) */
     uint32_t apr_doorbells;
     uint32_t apr_irq_stat;
+    uint32_t apr_irq_mask;
     uint32_t apr_out_bytes;
     uint32_t apr_last_mode;
 } mock_hw_t;
@@ -190,6 +203,9 @@ static uint32_t mock_dart_idx(uint32_t bank)
 static uint32_t mock_r32(void *ctx, uint32_t bank, uint32_t off)
 {
     mock_hw_t *hw = (mock_hw_t *)ctx;
+    if (hw->dead_mmio_sentinel) {
+        return 0xFFFFFFFFu;
+    }
     if (bank == APPLE_MEDIA_BANK_PMGR && off < sizeof(hw->pmgr_regs)) {
         return hw->pmgr_regs[off / 4u];
     }
@@ -202,6 +218,13 @@ static uint32_t mock_r32(void *ctx, uint32_t bank, uint32_t off)
     if (bank == APPLE_MEDIA_BANK_DART_AVD || bank == APPLE_MEDIA_BANK_DART_AVE ||
         bank == APPLE_MEDIA_BANK_DART_AJP0 || bank == APPLE_MEDIA_BANK_DART_AJP1 ||
         bank == APPLE_MEDIA_BANK_DART_APR0) {
+        uint32_t di = mock_dart_idx(bank);
+        if (off == AMED_DART_PARAMS1)        return hw->dart_params1[di];
+        if (off == AMED_DART_PARAMS2)        return hw->dart_params2[di];
+        if (off == AMED_DART_T8110_PARAMS3)  return hw->dart_params3[di];
+        if (off == AMED_DART_T8110_PARAMS4)  return hw->dart_params4[di];
+        if (off == AMED_DART_T8110_PROTECT)  return hw->dart_protect[di];
+        if (off == AMED_DART_T8020_CONFIG)   return hw->dart_t8020_config[di];
         if (off == AMED_DART_T8110_TLB_OP) {
             return hw->dart_tlb_hang ? AMED_DART_T8110_TLB_BUSY : 0u;
         }
@@ -214,10 +237,14 @@ static uint32_t mock_r32(void *ctx, uint32_t bank, uint32_t off)
         if (off == AVD_REG_CTRL_STATUS) {
             return hw->avd_ctrl_status;
         }
+        if (off == AVD_REG_CTRL_IRQ_STAT) {
+            return hw->avd_ctrl_irq_stat;
+        }
         return 0u;
     }
     if (bank == APPLE_MEDIA_BANK_AVD_MBOX) {
         if (off == AVD_REG_MBOX_IRQ_STAT)  return hw->avd_mbox_irq_stat;
+        if (off == AVD_REG_MBOX_IRQ_MASK)  return hw->avd_mbox_irq_mask;
         if (off == AVD_REG_MBOX_FLAG_STAT) return hw->avd_mbox_flag_stat;
         if (off == AVD_REG_MBOX_RX_MSG0)   return hw->avd_mbox_rx_msg0;
         if (off == AVD_REG_MBOX_RX_MSG1)   return hw->avd_mbox_rx_msg1;
@@ -225,6 +252,7 @@ static uint32_t mock_r32(void *ctx, uint32_t bank, uint32_t off)
     }
     if (bank == APPLE_MEDIA_BANK_AVD_PIODMA) {
         if (off == AVD_REG_PIODMA_IRQ_STAT) return hw->avd_piodma_irq_stat;
+        if (off == AVD_REG_PIODMA_IRQ_MASK) return hw->avd_piodma_irq_mask;
         return 0u;
     }
     if (bank == APPLE_MEDIA_BANK_AVE_MBOX) {
@@ -306,17 +334,24 @@ static void mock_w32(void *ctx, uint32_t bank, uint32_t off, uint32_t val)
             hw->avd_fifo_words_written++;
         } else if (off == AVD_REG_CTRL_RESET && (val & AVD_CTRL_RESET_SOFT) != 0u) {
             hw->avd_soft_resets++;
+        } else if (off == AVD_REG_CTRL_IRQ_CLEAR) {
+            hw->avd_ctrl_irq_stat &= ~val;
         }
         return;
     }
     if (bank == APPLE_MEDIA_BANK_AVD_MBOX) {
         if (off == AVD_REG_MBOX_TX_MSG0)   hw->avd_last_doorbell_fence_lo = val;
+        if (off == AVD_REG_MBOX_IRQ_MASK)  hw->avd_mbox_irq_mask = val;
         if (off == AVD_REG_MBOX_IRQ_CLEAR) hw->avd_mbox_irq_stat &= ~val;
         if (off == AVD_REG_MBOX_FLAG_CLEAR) hw->avd_mbox_flag_stat &= ~val;
         return;
     }
-    if (bank == APPLE_MEDIA_BANK_AVD_PIODMA && off == AVD_REG_PIODMA_IRQ_STAT) {
-        hw->avd_piodma_irq_stat &= ~val;
+    if (bank == APPLE_MEDIA_BANK_AVD_PIODMA) {
+        if (off == AVD_REG_PIODMA_IRQ_STAT) {
+            hw->avd_piodma_irq_stat &= ~val;
+        } else if (off == AVD_REG_PIODMA_IRQ_MASK) {
+            hw->avd_piodma_irq_mask = val;
+        }
         return;
     }
     if (bank == APPLE_MEDIA_BANK_AVE_SRAM) {
@@ -345,17 +380,20 @@ static void mock_w32(void *ctx, uint32_t bank, uint32_t off, uint32_t val)
     if (bank == APPLE_MEDIA_BANK_AJP0) {
         if (off == AJP_REG_DOORBELL) hw->ajp_doorbells[0]++;
         if (off == AJP_REG_IRQ_STAT) hw->ajp_irq_stat[0] &= ~val;
+        if (off == AJP_REG_IRQ_MASK) hw->ajp_irq_mask[0] = val;
         return;
     }
     if (bank == APPLE_MEDIA_BANK_AJP1) {
         if (off == AJP_REG_DOORBELL) hw->ajp_doorbells[1]++;
         if (off == AJP_REG_IRQ_STAT) hw->ajp_irq_stat[1] &= ~val;
+        if (off == AJP_REG_IRQ_MASK) hw->ajp_irq_mask[1] = val;
         return;
     }
     if (bank == APPLE_MEDIA_BANK_APR0) {
         if (off == APR_REG_MODE)     hw->apr_last_mode = val;
         if (off == APR_REG_DOORBELL) hw->apr_doorbells++;
         if (off == APR_REG_IRQ_STAT) hw->apr_irq_stat &= ~val;
+        if (off == APR_REG_IRQ_MASK) hw->apr_irq_mask = val;
         return;
     }
 }
@@ -364,6 +402,15 @@ static void mock_udelay(void *ctx, uint32_t us)
 {
     (void)ctx;
     (void)us;
+}
+
+static bool mock_is_bank_mapped(void *ctx, uint32_t bank)
+{
+    mock_hw_t *hw = (mock_hw_t *)ctx;
+    if (hw == NULL || bank >= 32u) {
+        return false;
+    }
+    return !hw->bank_unmapped[bank];
 }
 
 static apple_media_mmio_ops_t mock_make_ops(mock_hw_t *hw)
@@ -446,15 +493,54 @@ static void test_soc_profiles_and_ioctl_abi(void)
     CHECK(apple_media_soc_find_by_hid("ACPI\\APPL000E ACPI\\APM06041") == m4);
     CHECK(apple_media_soc_find_by_hid("ACPI\\UNKNOWN0") == NULL);
 
-    CHECK(m4_base->avd.avd_version == 6u && m4_base->hw_av1_decode);
+    CHECK(m4_base->avd.avd_version == 4u && m4_base->hw_av1_decode);
     CHECK(m4_base->pmgr_base == 0x0380700000ULL && m4_base->ave.engine_count == 1u);
-    /* Live Mac16,13 (T8132 Apple M4) verified AVE & APR MMIO */
+    /* Live Mac16,13 (T8132 Apple M4) binary ADT verified AVD, AVE, AJP0/1, APR & MSR */
+    CHECK(m4_base->avd.aperture_base == 0x03A0000000ULL && m4_base->avd.aperture_size == 0x01404000u);
+    CHECK(m4_base->avd.reset_id == 0x09Du && m4_base->avd.irq_count == 2u);
+    CHECK(m4_base->avd.irqs_aic[0] == 948u && m4_base->avd.irqs_aic[1] == 949u);
+    CHECK(m4_base->avd.dart.phys_base == 0x03A1020000ULL && m4_base->avd.dart.size == 0x00020000u);
+    CHECK(m4_base->avd.dart.dart_id == 22u && m4_base->avd.dart.irq_aic == 955u);
+    CHECK(m4_base->avd.dart.vm_base == 0x010000000000ULL && m4_base->avd.dart.vm_size == 0x030000000000ULL);
+    CHECK(m4_base->avd.pmgr_count == 1u && m4_base->avd.pmgr[0].ps_phys == 0x0380700580ULL);
+
+    CHECK(m4_base->ave.reg_count == 5u);
     CHECK(m4_base->ave.regs[0].phys_base == 0x0421100000ULL && m4_base->ave.regs[0].size == 0x0045C000u);
     CHECK(m4_base->ave.regs[1].phys_base == 0x0421800000ULL && m4_base->ave.regs[1].size == 0x00800000u);
     CHECK(m4_base->ave.regs[2].phys_base == 0x0421050000ULL && m4_base->ave.regs[2].size == 0x00004000u);
+    CHECK(m4_base->ave.regs[4].phys_base == 0x0420000000ULL && m4_base->ave.regs[4].size == 0x01000000u);
+    CHECK(m4_base->ave.irq_count == 5u && m4_base->ave.irqs_aic[0] == 970u &&
+          m4_base->ave.irqs_aic[1] == 964u && m4_base->ave.irqs_aic[2] == 963u &&
+          m4_base->ave.irqs_aic[3] == 966u && m4_base->ave.irqs_aic[4] == 965u);
     CHECK(m4_base->ave.dart.phys_base == 0x0421080000ULL && m4_base->ave.dart.cpudart_base == 0x04210A0000ULL);
+    CHECK(m4_base->ave.dart.dart_id == 21u && m4_base->ave.dart.irq_aic == 967u);
+    CHECK(m4_base->ave.dart.vm_base == 0x010000000000ULL && m4_base->ave.dart.vm_size == 0x030000000000ULL);
+    CHECK(m4_base->ave.pmgr_count == 6u && m4_base->ave.pmgr[0].ps_phys == 0x0380700308ULL);
+
+    CHECK(m4_base->ajp.units[0].phys_base == 0x03A5000000ULL && m4_base->ajp.units[0].size == 0x00004000u);
+    CHECK(m4_base->ajp.units[0].irq_aic == 1019u && m4_base->ajp.units[0].dart.phys_base == 0x03A5020000ULL);
+    CHECK(m4_base->ajp.units[0].dart.size == 0x0000C000u && m4_base->ajp.units[0].dart.irq_aic == 1020u);
+    CHECK(m4_base->ajp.units[0].dart.dart_id == 19u && m4_base->ajp.units[0].dart.vm_base == 0x010000000000ULL);
+    CHECK(m4_base->ajp.units[1].phys_base == 0x03A5060000ULL && m4_base->ajp.units[1].size == 0x00004000u);
+    CHECK(m4_base->ajp.units[1].irq_aic == 1022u && m4_base->ajp.units[1].dart.phys_base == 0x03A5080000ULL);
+    CHECK(m4_base->ajp.units[1].dart.size == 0x0000C000u && m4_base->ajp.units[1].dart.irq_aic == 1023u);
+    CHECK(m4_base->ajp.units[1].dart.dart_id == 20u && m4_base->ajp.units[1].dart.vm_base == 0x010000000000ULL);
+
     CHECK(m4_base->apr.reg0_base == 0x0281000000ULL && m4_base->apr.reg1_base == 0x0280000000ULL);
-    CHECK(m4_base->apr.dart.phys_base == 0x0281020000ULL);
+    CHECK(m4_base->apr.irq_count == 2u && m4_base->apr.irqs_aic[0] == 1147u && m4_base->apr.irqs_aic[1] == 1184u);
+    CHECK(m4_base->apr.dart.phys_base == 0x0281020000ULL && m4_base->apr.dart.irq_aic == 1146u);
+    CHECK(m4_base->apr.dart.dart_id == 23u && m4_base->apr.dart.active_sids[0] == 1u);
+    CHECK(m4_base->apr.dart.vm_base == 0x010000000000ULL && m4_base->apr.dart.vm_size == 0x030000000000ULL);
+
+    CHECK(m4_base->msr.reg0_base == 0x0505000000ULL && m4_base->msr.reg0_size == 0x00038000u);
+    CHECK(m4_base->msr.reg1_base == 0x0505210000ULL && m4_base->msr.reg1_size == 0x00004000u);
+    CHECK(m4_base->msr.reg2_base == 0x0505204000ULL && m4_base->msr.reg2_size == 0x00004000u);
+    CHECK(m4_base->msr.reg3_base == 0x0504000000ULL && m4_base->msr.reg3_size == 0x00008000u);
+    CHECK(m4_base->msr.hw_version == 20u && m4_base->msr.irq_count == 2u);
+    CHECK(m4_base->msr.irqs_aic[0] == 1040u && m4_base->msr.irqs_aic[1] == 1042u);
+    CHECK(m4_base->msr.dart.phys_base == 0x0505260000ULL && m4_base->msr.dart.size == 0x00020000u);
+    CHECK(m4_base->msr.dart.irq_aic == 1041u && m4_base->msr.dart.dart_id == 18u);
+    CHECK(m4_base->msr.dart.vm_base == 0x010000000000ULL && m4_base->msr.dart.vm_size == 0x030000000000ULL);
     CHECK(m4_pro->avd.avd_version == 6u && m4_pro->hw_av1_decode);
     CHECK(m4_pro->ave.engine_count == 1u && m4_pro->apr.engine_count == 1u && m4_pro->msr.engine_count == 1u);
     CHECK(m4_pro->pmgr_base == 0x0502800000ULL && m4_pro->pmgr_sys_base == 0x0508300000ULL);
@@ -494,13 +580,31 @@ static void test_dart_t8110_and_t8020(void)
     apple_media_mmio_ops_t ops = mock_make_ops(&hw);
     const apple_media_soc_profile_t *m2 = apple_media_soc_find_by_id(APPLE_MEDIA_SOC_T8112);
 
-    /* Signature validation */
+    /* Signature validation: PARAMS1[27:24] = LOG2_PGSZ (14 = 16 KiB, real silicon 0x9ED83020);
+     * PARAMS3: PA=[29:24], VA=[21:16], MAJ=[15:8], MIN=[7:0]; PARAMS4[8:0] = NUM_SIDS */
     CHECK(apple_media_dart_validate_signature(APPLE_MEDIA_DART_T8110,
-                                              (2u << 24u), 0x1u,
-                                              (42u << 0u) | (36u << 8u) | (2u << 16u), 16u));
+                                              0x9ED83020u, 0x30110002u,
+                                              (42u << 24u) | (42u << 16u) | (2u << 8u) | 0u, 0x00100010u));
+    CHECK(apple_media_dart_validate_signature(APPLE_MEDIA_DART_T8110,
+                                              (14u << 24u), 0x1u,
+                                              (36u << 24u) | (36u << 16u) | (1u << 8u) | 1u, 16u));
+    CHECK(apple_media_dart_validate_signature(APPLE_MEDIA_DART_T8110,
+                                              0x9ED83020u, 0x30110002u,
+                                              (42u << 24u) | (41u << 16u) | (2u << 8u) | 0u, 1u)); /* dart-jpeg0 1 SID */
     CHECK(!apple_media_dart_validate_signature(APPLE_MEDIA_DART_T8110,
-                                               (0u << 24u), 0x1u, 0x0002242Au, 16u)); /* 4K rejected */
-    CHECK(apple_media_dart_validate_signature(APPLE_MEDIA_DART_T8020, (2u << 24u), 0x1u, 0u, 0u));
+                                               (2u << 24u), 0x1u,
+                                               (42u << 24u) | (41u << 16u) | (2u << 8u) | 0u, 16u)); /* Wrong PS=2 rejected */
+    CHECK(!apple_media_dart_validate_signature(APPLE_MEDIA_DART_T8110,
+                                               (12u << 24u), 0x1u,
+                                               (42u << 24u) | (41u << 16u) | (2u << 8u) | 0u, 16u)); /* 4 KiB PS=12 rejected */
+    CHECK(!apple_media_dart_validate_signature(APPLE_MEDIA_DART_T8110,
+                                               (14u << 24u), 0x1u,
+                                               (42u << 0u) | (36u << 8u) | (2u << 16u), 16u)); /* Legacy inverted layout rejected */
+    CHECK(!apple_media_dart_validate_signature(APPLE_MEDIA_DART_T8110,
+                                               (0u << 24u), 0x1u,
+                                               (42u << 24u) | (41u << 16u) | (2u << 8u), 16u)); /* Zero PS rejected */
+    CHECK(apple_media_dart_validate_signature(APPLE_MEDIA_DART_T8020, (14u << 24u), 0x30110001u, 0u, 0u));
+    CHECK(!apple_media_dart_validate_signature(APPLE_MEDIA_DART_T8020, (12u << 24u), 0x1u, 0u, 0u));
 
     uint64_t ptes[1024];
     apple_media_dart_t dart;
@@ -543,6 +647,107 @@ static void test_dart_t8110_and_t8020(void)
     CHECK(apple_media_dart_map(&dart, AVD_DART_SID_MAIN, 0x0000001000100000ULL,
                                16384u, AMED_DART_PROT_RW, &iova_fail) == APPLE_MEDIA_ERR_TIMEOUT);
     CHECK(dart.active_mappings == before_cnt);
+    CHECK(hw.dart_tcr[0][AVD_DART_SID_MAIN] == AMED_DART_T8110_TCR_XLAT_EN);
+
+    /* M4 (T8132 Mac16,13) 41-bit IOVA (vm_base=0x10000000000): authentic 3-level TTBR->L0->L1->L2 walk */
+    {
+        const apple_media_soc_profile_t *m4_base = apple_media_soc_find_by_id(APPLE_MEDIA_SOC_T8132);
+        mock_hw_t hw4;
+        apple_media_mmio_ops_t ops4;
+        uint64_t small_flat[256];
+        const size_t pt_entries = 4u * AMED_DART_ENTRIES_PER_TABLE; /* L0 + L1 + 2xL2 (64 MiB) */
+        const uint64_t root_pa  = 0x0000010000004000ULL;
+        const uint64_t map_pa   = 0x0000012040000000ULL;
+        const uint64_t map_sz   = 36ULL * 1024ULL * 1024ULL; /* Crosses L1[0] -> L1[1] inside L0[16] */
+        uint64_t *pt_mem = (uint64_t *)calloc(pt_entries, sizeof(uint64_t));
+        apple_media_dart_t dart4;
+        uint64_t m4_iova = 0ULL, m4_pa = 0ULL;
+        CHECK(m4_base != NULL && pt_mem != NULL);
+        memset(&hw4, 0, sizeof(hw4));
+        ops4 = mock_make_ops(&hw4);
+
+        /* Fail-closed checks: flat buffer, NULL buffer, and >=42-bit root PA rejected */
+        CHECK(apple_media_dart_init(&dart4, &m4_base->avd.dart, &ops4, APPLE_MEDIA_BANK_DART_AVD,
+                                    small_flat, 256u, root_pa) == APPLE_MEDIA_ERR_NO_MEMORY);
+        CHECK(apple_media_dart_init(&dart4, &m4_base->avd.dart, &ops4, APPLE_MEDIA_BANK_DART_AVD,
+                                    NULL, 0u, root_pa) == APPLE_MEDIA_ERR_INVALID_ARG);
+        CHECK(apple_media_dart_init(&dart4, &m4_base->avd.dart, &ops4, APPLE_MEDIA_BANK_DART_AVD,
+                                    pt_mem, pt_entries, (1ULL << 42u)) == APPLE_MEDIA_ERR_OUT_OF_RANGE);
+        CHECK(apple_media_dart_encode_ttbr(APPLE_MEDIA_DART_T8110, (1ULL << 42u)) == 0u);
+
+        /* Real 3-level T8132 initialization & SID 0 activation */
+        CHECK(apple_media_dart_init(&dart4, &m4_base->avd.dart, &ops4, APPLE_MEDIA_BANK_DART_AVD,
+                                    pt_mem, pt_entries, root_pa) == APPLE_MEDIA_OK);
+        CHECK(dart4.four_level && dart4.paged_mode);
+        CHECK(dart4.iova_base == 0x010000000000ULL);
+        CHECK(dart4.l0_index == 16u && dart4.l1_base_index == 0u && dart4.l2_table_count == 2u);
+        CHECK(dart4.l0_table_pa == root_pa);
+        CHECK(dart4.l1_table_pa == root_pa + 0x4000ULL);
+        CHECK(dart4.l2_tables_pa == root_pa + 0x8000ULL);
+        CHECK(apple_media_dart_enable_sid(&dart4, AVD_DART_SID_MAIN) == APPLE_MEDIA_OK);
+        CHECK(hw4.dart_tcr[0][AVD_DART_SID_MAIN] ==
+              (AMED_DART_T8110_TCR_XLAT_EN | AMED_DART_T8110_TCR_FOUR_LEVEL));
+        CHECK(hw4.dart_ttbr[0][AVD_DART_SID_MAIN] ==
+              apple_media_dart_encode_ttbr(APPLE_MEDIA_DART_T8110, root_pa));
+
+        CHECK(apple_media_dart_map(&dart4, AVD_DART_SID_MAIN, map_pa,
+                                   map_sz, AMED_DART_PROT_RW, &m4_iova) == APPLE_MEDIA_OK);
+        CHECK(m4_iova == 0x010000000000ULL);
+
+        /* Independent raw hardware DART-T8110 walk from MMIO TTBR -> L0[16] -> L1 -> L2 -> PA */
+        {
+            const uint64_t test_offsets[2] = { 0x000000004120ULL, (34ULL * 1024ULL * 1024ULL) + 0x1234ULL };
+            const uint32_t exp_l1[2]       = { 0u, 1u };
+            uint32_t hw_ttbr = hw4.dart_ttbr[0][AVD_DART_SID_MAIN];
+            CHECK((hw_ttbr & AMED_DART_T8110_TTBR_VALID) != 0u);
+            uint64_t walk_l0_pa = ((uint64_t)((hw_ttbr >> AMED_DART_T8110_TTBR_SHIFT) & 0x0FFFFFFFu))
+                                  << AMED_DART_PAGE_SHIFT;
+            CHECK(walk_l0_pa == root_pa);
+
+            for (size_t k = 0u; k < 2u; ++k) {
+                uint64_t test_iova = m4_iova + test_offsets[k];
+                uint32_t l0_idx = (uint32_t)((test_iova >> 36u) & 0x7FFu);
+                uint32_t l1_idx = (uint32_t)((test_iova >> 25u) & 0x7FFu);
+                uint32_t l2_idx = (uint32_t)((test_iova >> 14u) & 0x7FFu);
+                CHECK(l0_idx == 16u && l1_idx == exp_l1[k]);
+
+                const uint64_t *l0_va = pt_mem + ((walk_l0_pa - root_pa) / sizeof(uint64_t));
+                uint64_t l0e = l0_va[l0_idx];
+                CHECK((l0e & AMED_DART_T8110_PTE_VALID) != 0ULL);
+                uint64_t walk_l1_pa = (l0e & AMED_DART_T8110_PADDR_MASK) << AMED_DART_T8110_PADDR_SHIFT;
+                CHECK(walk_l1_pa == root_pa + 0x4000ULL);
+
+                const uint64_t *l1_va = pt_mem + ((walk_l1_pa - root_pa) / sizeof(uint64_t));
+                uint64_t l1e = l1_va[l1_idx];
+                CHECK((l1e & AMED_DART_T8110_PTE_VALID) != 0ULL);
+                uint64_t walk_l2_pa = (l1e & AMED_DART_T8110_PADDR_MASK) << AMED_DART_T8110_PADDR_SHIFT;
+                CHECK(walk_l2_pa == root_pa + 0x8000ULL + ((uint64_t)exp_l1[k] * 0x4000ULL));
+
+                const uint64_t *l2_va = pt_mem + ((walk_l2_pa - root_pa) / sizeof(uint64_t));
+                uint64_t l2e = l2_va[l2_idx];
+                CHECK((l2e & AMED_DART_T8110_PTE_VALID) != 0ULL);
+                CHECK((l2e & AMED_DART_T8110_SUBPAGE_FULL) == AMED_DART_T8110_SUBPAGE_FULL);
+                uint64_t leaf_pa = (l2e & AMED_DART_T8110_PADDR_MASK) << AMED_DART_T8110_PADDR_SHIFT;
+                uint64_t walked_pa = leaf_pa | (test_iova & AMED_DART_PAGE_MASK);
+                CHECK(walked_pa == map_pa + test_offsets[k]);
+
+                CHECK(apple_media_dart_translate(&dart4, AVD_DART_SID_MAIN, test_iova, &m4_pa) == APPLE_MEDIA_OK);
+                CHECK(m4_pa == walked_pa);
+            }
+
+            /* Prove apple_media_dart_translate actually walks L0 (clearing L0[16] faults!) */
+            uint64_t saved_l0e = pt_mem[16u];
+            pt_mem[16u] = 0ULL;
+            CHECK(apple_media_dart_translate(&dart4, AVD_DART_SID_MAIN, m4_iova + 0x4120ULL, &m4_pa) ==
+                  APPLE_MEDIA_ERR_HW_FAULT);
+            pt_mem[16u] = saved_l0e;
+        }
+
+        CHECK(apple_media_dart_unmap(&dart4, m4_iova) == APPLE_MEDIA_OK);
+        CHECK(dart4.active_mappings == 0u && dart4.mapped_bytes == 0ULL);
+        CHECK(dart4.l1_table[0] == 0ULL && dart4.l1_table[1] == 0ULL);
+        free(pt_mem);
+    }
 }
 
 /* ==========================================================================
@@ -2150,7 +2355,7 @@ static void test_av1_obu_parser_and_avd_v6(void)
     avd_cm3_inst_stream_t av1_inst;
     /* M2 (avd_version == 4, hw_av1_decode == false) MUST reject AV1 CM3 build */
     CHECK(apple_avd_build_cm3_av1_inst(m2, &seq4k, &fh4k, &io, &av1_inst) == APPLE_MEDIA_ERR_UNSUPPORTED);
-    /* M4 / M4 Pro / M4 Max (avd_version == 6) succeed */
+    /* M4 (avd_version == 4 + hw_av1_decode) / M4 Pro / M4 Max (avd_version == 6) succeed */
     CHECK(apple_avd_build_cm3_av1_inst(m4,    &seq4k, &fh4k, &io, &av1_inst) == APPLE_MEDIA_OK);
     CHECK(apple_avd_build_cm3_av1_inst(m4pro, &seq4k, &fh4k, &io, &av1_inst) == APPLE_MEDIA_OK);
     CHECK(apple_avd_build_cm3_av1_inst(m4max, &seq4k, &fh4k, &io, &av1_inst) == APPLE_MEDIA_OK);
@@ -3350,6 +3555,345 @@ static void test_apr_end_to_end_codecs_and_bounds(void)
     free(rh);
 }
 
+/* ==========================================================================
+ * Test 11: Level-Triggered GIC SPI Storm Prevention (DIRQL Ack+Mask -> DPC)
+ * ========================================================================== */
+
+static void test_level_triggered_irq_ack_and_mask_storm_guard(void)
+{
+    real_kmdf_harness_t *rh = (real_kmdf_harness_t *)calloc(1u, sizeof(*rh));
+    uint64_t fence = 0ULL;
+    uint32_t completed = 0u;
+    bool sig = false;
+    bool jdone = false;
+    bool pdone = false;
+    uint32_t out_bytes = 0u;
+
+    CHECK(rh != NULL);
+    real_kmdf_init_and_boot(rh, APPLE_MEDIA_SOC_T6041);
+
+    /* Spurious (0) and dead-bus (0xFFFFFFFF) IRQs must NOT be claimed */
+    CHECK(!apple_avd_ack_and_mask_irq(&rh->avd));
+    CHECK(!apple_ave_ack_irq(&rh->ave));
+    CHECK(!apple_ajp_ack_and_mask_irq(&rh->ajp, 0u));
+    CHECK(!apple_apr_ack_and_mask_irq(&rh->apr));
+
+    rh->hw.dead_mmio_sentinel = true;
+    CHECK(!apple_avd_ack_and_mask_irq(&rh->avd));
+    CHECK(!apple_ave_ack_irq(&rh->ave));
+    CHECK(!apple_ajp_ack_and_mask_irq(&rh->ajp, 0u));
+    CHECK(!apple_apr_ack_and_mask_irq(&rh->apr));
+    rh->hw.dead_mmio_sentinel = false;
+
+    /* 1. AVD (SPI 719): ISR masks & clears MBOX/FLAG/PIODMA/CTRL before DPC runs */
+    {
+        avd_decode_job_io_t io;
+        avd_h264_sps_t sps;
+        avd_h264_pps_t pps;
+        avd_h264_slice_hdr_t sl;
+        avd_cm3_inst_stream_t inst;
+        memset(&io, 0, sizeof(io));
+        memset(&sps, 0, sizeof(sps));
+        memset(&pps, 0, sizeof(pps));
+        memset(&sl, 0, sizeof(sl));
+        sps.valid = true; sps.width = 1920u; sps.height = 1080u;
+        sps.mb_width = 120u; sps.mb_height = 68u;
+        pps.valid = true; sl.valid = true;
+        io.bitstream_iova = 0x10000ULL; io.bitstream_len = 256u;
+        io.output_stride = 1920u; io.output_y_iova = 0x20000ULL; io.output_uv_iova = 0x420000ULL;
+        CHECK(apple_avd_build_cm3_h264_inst(&sps, &pps, &sl, &io, &inst) == APPLE_MEDIA_OK);
+        CHECK(apple_avd_submit(&rh->avd, 1u, &inst, 100ULL, &fence) == APPLE_MEDIA_OK);
+
+        CHECK(rh->hw.avd_mbox_irq_mask == AVD_MBOX_IRQ_ALL);
+        CHECK(rh->hw.avd_piodma_irq_mask == (AVD_PIODMA_IRQ_DONE | AVD_PIODMA_IRQ_ERR));
+
+        rh->hw.avd_mbox_irq_stat   = AVD_MBOX_IRQ_MBOX0;
+        rh->hw.avd_mbox_flag_stat  = AVD_MBOX_FLAG_DECODE_DONE;
+        rh->hw.avd_piodma_irq_stat = AVD_PIODMA_IRQ_DONE;
+        rh->hw.avd_ctrl_irq_stat   = 1u;
+        rh->hw.avd_mbox_rx_msg0    = (uint32_t)fence;
+        rh->hw.avd_mbox_rx_msg1    = 0u;
+
+        /* First ISR claims, masks BOTH MBOX and PIODMA, clears ALL status regs, latches pending bits */
+        CHECK(apple_avd_ack_and_mask_irq(&rh->avd));
+        CHECK(rh->hw.avd_mbox_irq_mask == 0u && rh->hw.avd_piodma_irq_mask == 0u);
+        CHECK(rh->hw.avd_mbox_irq_stat == 0u && rh->hw.avd_mbox_flag_stat == 0u);
+        CHECK(rh->hw.avd_piodma_irq_stat == 0u && rh->hw.avd_ctrl_irq_stat == 0u);
+        CHECK(rh->avd.irqs_serviced == 0ULL && rh->avd.frames_completed == 0ULL);
+
+        /* Second ISR poll before DPC MUST return FALSE -> impossible to storm level SPI */
+        CHECK(!apple_avd_ack_and_mask_irq(&rh->avd));
+
+        /* DPC drains latched state, retires frame, and re-unmasks AVD interrupts */
+        completed = 0u;
+        CHECK(apple_avd_handle_irq(&rh->avd, &completed) == APPLE_MEDIA_OK && completed == 1u);
+        CHECK(rh->avd.irqs_serviced == 1ULL && rh->avd.frames_completed == 1ULL);
+        CHECK(apple_avd_check_fence(&rh->avd, fence, &sig) == APPLE_MEDIA_OK && sig);
+        CHECK(rh->hw.avd_mbox_irq_mask == AVD_MBOX_IRQ_ALL);
+        CHECK(rh->hw.avd_piodma_irq_mask == (AVD_PIODMA_IRQ_DONE | AVD_PIODMA_IRQ_ERR));
+    }
+
+    /* 2. AVE (SPI 720): ISR clears IRQ_CLEAR AND drains I2A RX FIFO into pending queue */
+    {
+        ave_surface_desc_t surf;
+        ave_rc_params_t rc;
+        ave_enc_cmd_packet_t cmd;
+        memset(&surf, 0, sizeof(surf));
+        memset(&rc, 0, sizeof(rc));
+        surf.pixfmt = APPLE_MEDIA_PIXFMT_NV12; surf.width = 128u; surf.height = 128u;
+        surf.stride = 128u; surf.y_offset = 0u; surf.uv_offset = 128u * 128u;
+        surf.iova_base = 0x100000ULL; surf.buffer_size = 65536ULL;
+        rc.codec = APPLE_MEDIA_CODEC_H264; rc.rc_mode = APPLE_MEDIA_RC_CQP;
+        rc.width = 128u; rc.height = 128u; rc.fps_num = 30u; rc.fps_den = 1u;
+        rc.qp_init = 24u; rc.qp_min = 12u; rc.qp_max = 46u; rc.gop_length = 30u;
+        CHECK(apple_ave_pack_enc_cmd(rh->soc, &surf, &rc, 0x200000ULL, 16384u, &cmd) == APPLE_MEDIA_OK);
+        CHECK(apple_ave_submit_encode(&rh->ave, 1u, &cmd, 200ULL, &fence) == APPLE_MEDIA_OK);
+
+        mock_ave_push_rx(&rh->hw, AVE_RTKIT_EP_ENCODER, AVE_RTKIT_MSG_ENC_DONE, 4096u);
+        CHECK(rh->hw.ave_irq_stat == 1u && rh->hw.ave_rx_count == 1u);
+        CHECK(apple_ave_ack_irq(&rh->ave));
+        CHECK(rh->hw.ave_irq_stat == 0u && rh->hw.ave_rx_count == 0u);
+        CHECK(!apple_ave_ack_irq(&rh->ave));
+
+        completed = 0u;
+        CHECK(apple_ave_handle_irq(&rh->ave, &completed) == APPLE_MEDIA_OK && completed == 1u);
+        CHECK(rh->ave.irqs_serviced == 1ULL && rh->ave.frames_completed == 1ULL);
+        CHECK(apple_ave_check_fence(&rh->ave, fence, &sig, &out_bytes) == APPLE_MEDIA_OK &&
+              sig && out_bytes == 4096u);
+    }
+
+    /* 3. AJP & APR (SPI 721): ISR masks & W1C-clears before DPC, then DPC finishes & unmasks */
+    {
+        ajp_jpeg_hdr_t jhdr;
+        apr_prores_hdr_t phdr;
+        uint32_t u = 0u;
+        memset(&jhdr, 0, sizeof(jhdr));
+        jhdr.valid = true; jhdr.width = 640u; jhdr.height = 480u; jhdr.subsampling = AJP_SUBSAMPLE_420;
+        CHECK(apple_ajp_submit_decode(&rh->ajp, &jhdr, 0x10000ULL, 512u, 0x20000ULL, 0x70000ULL,
+                                      640u, &u, &fence) == APPLE_MEDIA_OK);
+        rh->hw.ajp_irq_stat[u] = AJP_IRQ_DONE;
+        CHECK(apple_ajp_ack_and_mask_irq(&rh->ajp, u));
+        CHECK(rh->hw.ajp_irq_stat[u] == 0u && rh->hw.ajp_irq_mask[u] == 0u);
+        CHECK(!apple_ajp_ack_and_mask_irq(&rh->ajp, u));
+        CHECK(apple_ajp_handle_irq(&rh->ajp, u, &jdone) == APPLE_MEDIA_OK && jdone);
+        CHECK(rh->hw.ajp_irq_mask[u] == (AJP_IRQ_DONE | AJP_IRQ_ERR));
+
+        memset(&phdr, 0, sizeof(phdr));
+        phdr.valid = true; phdr.width = 1920u; phdr.height = 1080u; phdr.chroma_format = APR_CHROMA_422;
+        CHECK(apple_apr_submit_decode(&rh->apr, &phdr, 0x10000ULL, 1024u, 0x20000ULL, 0ULL,
+                                      1920u, &fence) == APPLE_MEDIA_OK);
+        rh->hw.apr_out_bytes = 2048u;
+        rh->hw.apr_irq_stat  = APR_IRQ_DONE;
+        CHECK(apple_apr_ack_and_mask_irq(&rh->apr));
+        CHECK(rh->hw.apr_irq_stat == 0u && rh->hw.apr_irq_mask == 0u);
+        CHECK(!apple_apr_ack_and_mask_irq(&rh->apr));
+        CHECK(apple_apr_handle_irq(&rh->apr, &pdone) == APPLE_MEDIA_OK && pdone);
+        CHECK(rh->hw.apr_irq_mask == (APR_IRQ_DONE | APR_IRQ_ERR));
+        CHECK(rh->apr.last_out_bytes == 2048u);
+    }
+
+    real_kmdf_cleanup(rh);
+    free(rh);
+    printf("[PASS] test_level_triggered_irq_ack_and_mask_storm_guard "
+           "(DIRQL ack+mask deasserts AVD/AVE/AJP/APR level SPIs pre-DPC + 0xFFFFFFFF guard)\n");
+}
+
+/* ==========================================================================
+ * Test 12: M4 (T8132 Mac16,13) Bring-Up Fixes (EL2 PMGR, DART Probe, Split AVD)
+ * ========================================================================== */
+
+static void test_m4_t8132_bringup_fixes_and_fail_closed(void)
+{
+    const apple_media_soc_profile_t *m4 = apple_media_soc_find_by_id(APPLE_MEDIA_SOC_T8132);
+    const apple_media_soc_profile_t *m1 = apple_media_soc_find_by_id(APPLE_MEDIA_SOC_T8103);
+    const size_t pt_entries = 6u * AMED_DART_ENTRIES_PER_TABLE; /* 96 KiB (matches KMDF) */
+    uint64_t *avd_pt  = (uint64_t *)calloc(pt_entries, sizeof(uint64_t));
+    uint64_t *ave_pt  = (uint64_t *)calloc(pt_entries, sizeof(uint64_t));
+    uint64_t *ajp0_pt = (uint64_t *)calloc(pt_entries, sizeof(uint64_t));
+    uint64_t *ajp1_pt = (uint64_t *)calloc(pt_entries, sizeof(uint64_t));
+    uint64_t *apr_pt  = (uint64_t *)calloc(pt_entries, sizeof(uint64_t));
+    mock_hw_t hw;
+    apple_media_mmio_ops_t ops;
+
+    CHECK(m4 != NULL && m1 != NULL && avd_pt && ave_pt && ajp0_pt && ajp1_pt && apr_pt);
+    memset(&hw, 0, sizeof(hw));
+    ops = mock_make_ops(&hw);
+    ops.is_bank_mapped = mock_is_bank_mapped;
+
+    /* 1. Verify live Mac16,13 ADT dart-jpeg0/1 sid_count == 1 & split AVD BAR containment */
+    CHECK(m4->ajp.units[0].dart.sid_count == 1u);
+    CHECK(m4->ajp.units[1].dart.sid_count == 1u);
+    {
+        /* Exact ACPI MED0 T8132 split BARs around DART-AVD (0x3A1020000+0x20000) */
+        const uint64_t bar2_start = 0x03A1040000ULL;
+        const uint64_t bar2_end   = bar2_start + 0x003C4000ULL;
+        CHECK(m4->avd.aperture_base + m4->avd.piodma_off >= bar2_start &&
+              m4->avd.aperture_base + m4->avd.piodma_off + m4->avd.piodma_size <= bar2_end);
+        CHECK(m4->avd.aperture_base + m4->avd.code_off >= bar2_start &&
+              m4->avd.aperture_base + m4->avd.code_off + m4->avd.code_size <= bar2_end);
+        CHECK(m4->avd.aperture_base + m4->avd.sram_off >= bar2_start &&
+              m4->avd.aperture_base + m4->avd.sram_off + m4->avd.sram_size <= bar2_end);
+        CHECK(m4->avd.aperture_base + m4->avd.mbox_off >= bar2_start &&
+              m4->avd.aperture_base + m4->avd.mbox_off + m4->avd.mbox_size <= bar2_end);
+        CHECK(m4->avd.aperture_base + m4->avd.ctrl_off >= bar2_start &&
+              m4->avd.aperture_base + m4->avd.ctrl_off + m4->avd.ctrl_size <= bar2_end);
+    }
+
+    /* 2. EL2-managed PMGR: unmapped PMGR/PMGR_VENC banks succeed immediately without timeout */
+    hw.bank_unmapped[APPLE_MEDIA_BANK_PMGR]      = true;
+    hw.bank_unmapped[APPLE_MEDIA_BANK_PMGR_VENC] = true;
+    CHECK(apple_media_pmgr_power_chain(&ops, m4->avd.pmgr, m4->avd.pmgr_count, true) == APPLE_MEDIA_OK);
+    CHECK(apple_media_pmgr_power_chain(&ops, m4->ave.pmgr, m4->ave.pmgr_count, true) == APPLE_MEDIA_OK);
+    CHECK(apple_media_pmgr_power_chain(&ops, m4->ajp.pmgr, m4->ajp.pmgr_count, true) == APPLE_MEDIA_OK);
+    CHECK(apple_media_pmgr_reset_domain(&ops, &m4->avd.pmgr[0]) == APPLE_MEDIA_OK);
+    CHECK(hw.pmgr_order_count == 0u);
+
+    /* Mapped dead PMGR (0xFFFFFFFF) fails fast with APPLE_MEDIA_ERR_NO_HW */
+    hw.bank_unmapped[APPLE_MEDIA_BANK_PMGR] = false;
+    hw.dead_mmio_sentinel = true;
+    CHECK(apple_media_pmgr_set_domain(&ops, &m4->avd.pmgr[0], true) == APPLE_MEDIA_ERR_NO_HW);
+    CHECK(apple_media_pmgr_reset_domain(&ops, &m4->avd.pmgr[0]) == APPLE_MEDIA_ERR_NO_HW);
+    hw.dead_mmio_sentinel = false;
+    hw.bank_unmapped[APPLE_MEDIA_BANK_PMGR] = true;
+
+    /* 3. apple_media_dart_probe_hw fail-closed validation on M4 T8132 3-level DARTs */
+    {
+        apple_media_dart_t d4;
+        const uint64_t root_pa = 0x0000010000040000ULL; /* Live M4 1 TiB DRAM PA (< 42-bit) */
+        CHECK(apple_media_dart_init(&d4, &m4->avd.dart, &ops, APPLE_MEDIA_BANK_DART_AVD,
+                                    avd_pt, pt_entries, root_pa) == APPLE_MEDIA_OK);
+
+        /* Unpowered (all-zero) DART rejected */
+        CHECK(apple_media_dart_probe_hw(&d4) == APPLE_MEDIA_ERR_NO_HW);
+
+        /* Populate real M4 T8132 DART-T8110 signature (LOG2_PGSZ=14, PA=42, VA=42, MAJ=2, 16 SIDs) */
+        hw.dart_params1[0] = 0x9ED83020u;
+        hw.dart_params2[0] = 0x30110002u;
+        hw.dart_params3[0] = (42u << 24u) | (42u << 16u) | (2u << 8u) | 0u;
+        hw.dart_params4[0] = 0x00100010u;
+        hw.dart_protect[0] = 0u;
+
+        /* Unmapped bank rejected */
+        hw.bank_unmapped[APPLE_MEDIA_BANK_DART_AVD] = true;
+        CHECK(apple_media_dart_probe_hw(&d4) == APPLE_MEDIA_ERR_NO_HW);
+        hw.bank_unmapped[APPLE_MEDIA_BANK_DART_AVD] = false;
+
+        /* Dead 0xFFFFFFFF bus rejected */
+        hw.dead_mmio_sentinel = true;
+        CHECK(apple_media_dart_probe_hw(&d4) == APPLE_MEDIA_ERR_NO_HW);
+        hw.dead_mmio_sentinel = false;
+
+        /* Locked PROTECT_TTBR_TCR rejected with ERR_STATE */
+        hw.dart_protect[0] = AMED_DART_T8110_PROTECT_TTBR;
+        CHECK(apple_media_dart_probe_hw(&d4) == APPLE_MEDIA_ERR_STATE);
+        hw.dart_protect[0] = 0u;
+
+        /* 36-bit VA_WIDTH cannot reach 1 TiB 3-level vm_base -> ERR_OUT_OF_RANGE */
+        hw.dart_params3[0] = (42u << 24u) | (36u << 16u) | (2u << 8u) | 0u;
+        CHECK(apple_media_dart_probe_hw(&d4) == APPLE_MEDIA_ERR_OUT_OF_RANGE);
+
+        /* 36-bit PA_WIDTH cannot hold 1 TiB DRAM root table PA -> ERR_OUT_OF_RANGE */
+        hw.dart_params3[0] = (36u << 24u) | (42u << 16u) | (2u << 8u) | 0u;
+        CHECK(apple_media_dart_probe_hw(&d4) == APPLE_MEDIA_ERR_OUT_OF_RANGE);
+
+        /* Valid M4 T8132 signature passes & clamps pa_bits to hardware 42 */
+        hw.dart_params3[0] = (42u << 24u) | (42u << 16u) | (2u << 8u) | 0u;
+        CHECK(apple_media_dart_probe_hw(&d4) == APPLE_MEDIA_OK);
+        CHECK(d4.pa_bits == 42u && d4.sid_count == 16u && d4.four_level);
+
+        /* T8020 CONFIG_LOCK fail-closed check */
+        apple_media_dart_t d1;
+        uint64_t m1_pt[64];
+        hw.dart_params1[0] = (14u << 24u);
+        hw.dart_params2[0] = 0x30110001u;
+        hw.dart_t8020_config[0] = AMED_DART_T8020_CONFIG_LOCK;
+        CHECK(apple_media_dart_init(&d1, &m1->avd.dart, &ops, APPLE_MEDIA_BANK_DART_AVD,
+                                    m1_pt, 64u, 0x0000000800100000ULL) == APPLE_MEDIA_OK);
+        CHECK(apple_media_dart_probe_hw(&d1) == APPLE_MEDIA_ERR_STATE);
+        hw.dart_t8020_config[0] = 0u;
+        CHECK(apple_media_dart_probe_hw(&d1) == APPLE_MEDIA_OK);
+    }
+
+    /* 4. Full M4 T8132 bring-up with EL2-managed PMGR + live DART signatures */
+    for (uint32_t d = 0u; d < 5u; ++d) {
+        hw.dart_params1[d] = 0x9ED83020u;
+        hw.dart_params2[d] = 0x30110002u;
+        hw.dart_params3[d] = (42u << 24u) | (42u << 16u) | (2u << 8u) | 0u;
+        hw.dart_params4[d] = (d == 2u || d == 3u) ? 0x00010001u : 0x00100010u; /* jpeg0/1: 1 SID */
+        hw.dart_protect[d] = 0u;
+    }
+
+    {
+        apple_avd_engine_t avd;
+        apple_ave_engine_t ave;
+        apple_ajp_engine_t ajp;
+        apple_apr_engine_t apr;
+        uint32_t cm3_fw[16] = { 0x2000C000u, 0x00000101u, 0xBF30BF30u, 0xE7FEE7FEu };
+
+        CHECK(apple_avd_init(&avd, m4, &ops, avd_pt, pt_entries, 0x0000010000040000ULL) == APPLE_MEDIA_OK);
+        CHECK(apple_media_dart_probe_hw(&avd.dart) == APPLE_MEDIA_OK);
+        CHECK(apple_avd_power_on(&avd) == APPLE_MEDIA_OK);
+        CHECK(hw.dart_tcr[0][0] == (AMED_DART_T8110_TCR_XLAT_EN | AMED_DART_T8110_TCR_FOUR_LEVEL));
+        CHECK(hw.dart_tcr[0][1] == (AMED_DART_T8110_TCR_XLAT_EN | AMED_DART_T8110_TCR_FOUR_LEVEL));
+        CHECK(hw.dart_tcr[0][2] == (AMED_DART_T8110_TCR_XLAT_EN | AMED_DART_T8110_TCR_FOUR_LEVEL));
+        CHECK(hw.dart_enable_streams[0] == 0x7u);
+        CHECK(apple_avd_load_cm3_firmware(&avd, cm3_fw, 16u) == APPLE_MEDIA_OK);
+        CHECK(avd.state == APPLE_AVD_STATE_READY);
+
+        /* AVE2 fails closed cleanly when preloaded DRAM FW segments are not provided */
+        CHECK(apple_ave_init(&ave, m4, &ops, ave_pt, pt_entries, 0x0000010000080000ULL) == APPLE_MEDIA_OK);
+        CHECK(apple_media_dart_probe_hw(&ave.dart) == APPLE_MEDIA_OK);
+        CHECK(!ave.fw_verified);
+        CHECK(apple_ave_power_on_and_boot(&ave) == APPLE_MEDIA_ERR_STATE);
+        CHECK(ave.state == APPLE_AVE_STATE_OFF);
+
+        /* AJP0/1 (dart-jpeg0/1 with sid_count == 1) probe & power on cleanly */
+        CHECK(apple_ajp_init(&ajp, m4, &ops,
+                             ajp0_pt, pt_entries, 0x00000100000C0000ULL,
+                             ajp1_pt, pt_entries, 0x0000010000100000ULL) == APPLE_MEDIA_OK);
+        CHECK(apple_media_dart_probe_hw(&ajp.units[0].dart) == APPLE_MEDIA_OK);
+        CHECK(apple_media_dart_probe_hw(&ajp.units[1].dart) == APPLE_MEDIA_OK);
+        CHECK(ajp.units[0].dart.sid_count == 1u && ajp.units[1].dart.sid_count == 1u);
+        CHECK(apple_media_dart_enable_sid(&ajp.units[0].dart, 1u) == APPLE_MEDIA_ERR_OUT_OF_RANGE);
+        CHECK(apple_ajp_power_on(&ajp) == APPLE_MEDIA_OK && ajp.powered);
+        CHECK(hw.dart_tcr[2][0] == (AMED_DART_T8110_TCR_XLAT_EN | AMED_DART_T8110_TCR_FOUR_LEVEL));
+        CHECK(hw.dart_tcr[3][0] == (AMED_DART_T8110_TCR_XLAT_EN | AMED_DART_T8110_TCR_FOUR_LEVEL));
+
+        /* 5. Dead-bus 0xFFFFFFFF fast-fail across DART TLB, AVD, AVE, AJP, APR */
+        CHECK(apple_apr_init(&apr, m4, &ops, apr_pt, pt_entries, 0x0000010000140000ULL) == APPLE_MEDIA_OK);
+        hw.dead_mmio_sentinel = true;
+        CHECK(apple_media_dart_flush_tlb(&avd.dart, 0u) == APPLE_MEDIA_ERR_NO_HW);
+        CHECK(apple_avd_power_on(&avd) == APPLE_MEDIA_ERR_NO_HW);
+        CHECK(apple_ajp_power_on(&ajp) == APPLE_MEDIA_ERR_NO_HW);
+        CHECK(apple_apr_power_on(&apr) == APPLE_MEDIA_ERR_NO_HW);
+        {
+            avd_cm3_inst_stream_t inst;
+            uint64_t fence = 0ULL;
+            memset(&inst, 0, sizeof(inst));
+            inst.codec      = APPLE_MEDIA_CODEC_H264;
+            inst.word_count = 2u;
+            inst.words[0]   = AVD_CM3_INST_MAGIC;
+            inst.words[1]   = AVD_CM3_INST_COMMIT_SENTINEL;
+            CHECK(apple_avd_submit(&avd, 1u, &inst, 100ULL, &fence) == APPLE_MEDIA_ERR_NO_HW);
+        }
+        {
+            ave_fw_segment_t tseg = { 0x0000010000B88000ULL, 0x0000010000000000ULL, 0x00148000ULL };
+            ave_fw_segment_t dseg = { 0x0000010001CD8000ULL, 0x0000010000148000ULL, 0x0012C000ULL };
+            CHECK(apple_ave_set_preloaded_fw(&ave, &tseg, &dseg) == APPLE_MEDIA_OK);
+            CHECK(apple_ave_power_on_and_boot(&ave) == APPLE_MEDIA_ERR_NO_HW);
+        }
+        hw.dead_mmio_sentinel = false;
+    }
+
+    free(avd_pt);
+    free(ave_pt);
+    free(ajp0_pt);
+    free(ajp1_pt);
+    free(apr_pt);
+    printf("[PASS] test_m4_t8132_bringup_fixes_and_fail_closed "
+           "(M4 split AVD BARs, EL2 PMGR, DART LOG2_PGSZ=14 probe, 1-SID JPEG, dead-bus guards)\n");
+}
+
 int main(void)
 {
     printf("=== AppleMedia (AVD / AVE2 / AJP / APR / COM MFT) M3 End-to-End Test Suite ===\n");
@@ -3363,6 +3907,8 @@ int main(void)
     test_mft_com_ioctl_end_to_end();
     test_av1_obu_parser_and_avd_v6();
     test_apr_end_to_end_codecs_and_bounds();
+    test_level_triggered_irq_ack_and_mask_storm_guard();
+    test_m4_t8132_bringup_fixes_and_fail_closed();
 
     if (g_tests_failed == 0u) {
         printf("[PASS] All %u checks passed (0 failures)\n", g_tests_run);

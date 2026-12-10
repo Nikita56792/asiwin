@@ -108,10 +108,10 @@ DefinitionBlock ("DSDT.aml", "DSDT", 2, "APPLE", "T813210C", 0x8132)
                     {
                         23,
                         3,
-                        2890,
-                        2890,
-                        1320,
-                        700,
+                        2892,
+                        2892,
+                        1476,
+                        900,
                         ResourceTemplate () { Register (SystemMemory, 0x00, 0x00, 0x0000000000000000, ) },
                         ResourceTemplate () { Register (SystemMemory, 0x20, 0x00, 0x00000000F4009000, 0x03) },
                         ResourceTemplate () { Register (SystemMemory, 0x20, 0x00, 0x00000000F4009028, 0x03) },
@@ -126,9 +126,9 @@ DefinitionBlock ("DSDT.aml", "DSDT", 2, "APPLE", "T813210C", 0x8132)
                         0,
                         ResourceTemplate () { Register (SystemMemory, 0x00, 0x00, 0x0000000000000000, ) },
                         ResourceTemplate () { Register (SystemMemory, 0x00, 0x00, 0x0000000000000000, ) },
-                        2890,
-                        700,
-                        2890
+                        2892,
+                        900,
+                        2892
                     })
                 }
                 Device (CPU1)
@@ -172,10 +172,10 @@ DefinitionBlock ("DSDT.aml", "DSDT", 2, "APPLE", "T813210C", 0x8132)
                     {
                         23,
                         3,
-                        2890,
-                        2890,
-                        1320,
-                        700,
+                        2892,
+                        2892,
+                        1476,
+                        900,
                         ResourceTemplate () { Register (SystemMemory, 0x00, 0x00, 0x0000000000000000, ) },
                         ResourceTemplate () { Register (SystemMemory, 0x20, 0x00, 0x00000000F4009040, 0x03) },
                         ResourceTemplate () { Register (SystemMemory, 0x20, 0x00, 0x00000000F4009068, 0x03) },
@@ -190,9 +190,9 @@ DefinitionBlock ("DSDT.aml", "DSDT", 2, "APPLE", "T813210C", 0x8132)
                         0,
                         ResourceTemplate () { Register (SystemMemory, 0x00, 0x00, 0x0000000000000000, ) },
                         ResourceTemplate () { Register (SystemMemory, 0x00, 0x00, 0x0000000000000000, ) },
-                        2890,
-                        700,
-                        2890
+                        2892,
+                        900,
+                        2892
                     })
                 }
                 Device (CPU2)
@@ -236,10 +236,10 @@ DefinitionBlock ("DSDT.aml", "DSDT", 2, "APPLE", "T813210C", 0x8132)
                     {
                         23,
                         3,
-                        2890,
-                        2890,
-                        1320,
-                        700,
+                        2892,
+                        2892,
+                        1476,
+                        900,
                         ResourceTemplate () { Register (SystemMemory, 0x00, 0x00, 0x0000000000000000, ) },
                         ResourceTemplate () { Register (SystemMemory, 0x20, 0x00, 0x00000000F4009080, 0x03) },
                         ResourceTemplate () { Register (SystemMemory, 0x20, 0x00, 0x00000000F40090A8, 0x03) },
@@ -254,9 +254,9 @@ DefinitionBlock ("DSDT.aml", "DSDT", 2, "APPLE", "T813210C", 0x8132)
                         0,
                         ResourceTemplate () { Register (SystemMemory, 0x00, 0x00, 0x0000000000000000, ) },
                         ResourceTemplate () { Register (SystemMemory, 0x00, 0x00, 0x0000000000000000, ) },
-                        2890,
-                        700,
-                        2890
+                        2892,
+                        900,
+                        2892
                     })
                 }
                 Device (CPU3)
@@ -300,10 +300,10 @@ DefinitionBlock ("DSDT.aml", "DSDT", 2, "APPLE", "T813210C", 0x8132)
                     {
                         23,
                         3,
-                        2890,
-                        2890,
-                        1320,
-                        700,
+                        2892,
+                        2892,
+                        1476,
+                        900,
                         ResourceTemplate () { Register (SystemMemory, 0x00, 0x00, 0x0000000000000000, ) },
                         ResourceTemplate () { Register (SystemMemory, 0x20, 0x00, 0x00000000F40090C0, 0x03) },
                         ResourceTemplate () { Register (SystemMemory, 0x20, 0x00, 0x00000000F40090E8, 0x03) },
@@ -318,9 +318,9 @@ DefinitionBlock ("DSDT.aml", "DSDT", 2, "APPLE", "T813210C", 0x8132)
                         0,
                         ResourceTemplate () { Register (SystemMemory, 0x00, 0x00, 0x0000000000000000, ) },
                         ResourceTemplate () { Register (SystemMemory, 0x00, 0x00, 0x0000000000000000, ) },
-                        2890,
-                        700,
-                        2890
+                        2892,
+                        900,
+                        2892
                     })
                 }
                 Device (CPU4)
@@ -364,10 +364,10 @@ DefinitionBlock ("DSDT.aml", "DSDT", 2, "APPLE", "T813210C", 0x8132)
                     {
                         23,
                         3,
-                        2890,
-                        2890,
-                        1320,
-                        700,
+                        2892,
+                        2892,
+                        1476,
+                        900,
                         ResourceTemplate () { Register (SystemMemory, 0x00, 0x00, 0x0000000000000000, ) },
                         ResourceTemplate () { Register (SystemMemory, 0x20, 0x00, 0x00000000F4009100, 0x03) },
                         ResourceTemplate () { Register (SystemMemory, 0x20, 0x00, 0x00000000F4009128, 0x03) },
@@ -382,9 +382,9 @@ DefinitionBlock ("DSDT.aml", "DSDT", 2, "APPLE", "T813210C", 0x8132)
                         0,
                         ResourceTemplate () { Register (SystemMemory, 0x00, 0x00, 0x0000000000000000, ) },
                         ResourceTemplate () { Register (SystemMemory, 0x00, 0x00, 0x0000000000000000, ) },
-                        2890,
-                        700,
-                        2890
+                        2892,
+                        900,
+                        2892
                     })
                 }
                 Device (CPU5)
@@ -428,10 +428,10 @@ DefinitionBlock ("DSDT.aml", "DSDT", 2, "APPLE", "T813210C", 0x8132)
                     {
                         23,
                         3,
-                        2890,
-                        2890,
-                        1320,
-                        700,
+                        2892,
+                        2892,
+                        1476,
+                        900,
                         ResourceTemplate () { Register (SystemMemory, 0x00, 0x00, 0x0000000000000000, ) },
                         ResourceTemplate () { Register (SystemMemory, 0x20, 0x00, 0x00000000F4009140, 0x03) },
                         ResourceTemplate () { Register (SystemMemory, 0x20, 0x00, 0x00000000F4009168, 0x03) },
@@ -446,9 +446,9 @@ DefinitionBlock ("DSDT.aml", "DSDT", 2, "APPLE", "T813210C", 0x8132)
                         0,
                         ResourceTemplate () { Register (SystemMemory, 0x00, 0x00, 0x0000000000000000, ) },
                         ResourceTemplate () { Register (SystemMemory, 0x00, 0x00, 0x0000000000000000, ) },
-                        2890,
-                        700,
-                        2890
+                        2892,
+                        900,
+                        2892
                     })
                 }
             }
@@ -497,10 +497,10 @@ DefinitionBlock ("DSDT.aml", "DSDT", 2, "APPLE", "T813210C", 0x8132)
                     {
                         23,
                         3,
-                        4408,
-                        2890,
-                        1668,
-                        700,
+                        4464,
+                        2892,
+                        1800,
+                        912,
                         ResourceTemplate () { Register (SystemMemory, 0x00, 0x00, 0x0000000000000000, ) },
                         ResourceTemplate () { Register (SystemMemory, 0x20, 0x00, 0x00000000F4009180, 0x03) },
                         ResourceTemplate () { Register (SystemMemory, 0x20, 0x00, 0x00000000F40091A8, 0x03) },
@@ -515,9 +515,9 @@ DefinitionBlock ("DSDT.aml", "DSDT", 2, "APPLE", "T813210C", 0x8132)
                         0,
                         ResourceTemplate () { Register (SystemMemory, 0x00, 0x00, 0x0000000000000000, ) },
                         ResourceTemplate () { Register (SystemMemory, 0x00, 0x00, 0x0000000000000000, ) },
-                        2890,
-                        700,
-                        2890
+                        2892,
+                        912,
+                        2892
                     })
                 }
                 Device (CPU7)
@@ -561,10 +561,10 @@ DefinitionBlock ("DSDT.aml", "DSDT", 2, "APPLE", "T813210C", 0x8132)
                     {
                         23,
                         3,
-                        4408,
-                        2890,
-                        1668,
-                        700,
+                        4464,
+                        2892,
+                        1800,
+                        912,
                         ResourceTemplate () { Register (SystemMemory, 0x00, 0x00, 0x0000000000000000, ) },
                         ResourceTemplate () { Register (SystemMemory, 0x20, 0x00, 0x00000000F40091C0, 0x03) },
                         ResourceTemplate () { Register (SystemMemory, 0x20, 0x00, 0x00000000F40091E8, 0x03) },
@@ -579,9 +579,9 @@ DefinitionBlock ("DSDT.aml", "DSDT", 2, "APPLE", "T813210C", 0x8132)
                         0,
                         ResourceTemplate () { Register (SystemMemory, 0x00, 0x00, 0x0000000000000000, ) },
                         ResourceTemplate () { Register (SystemMemory, 0x00, 0x00, 0x0000000000000000, ) },
-                        2890,
-                        700,
-                        2890
+                        2892,
+                        912,
+                        2892
                     })
                 }
                 Device (CPU8)
@@ -625,10 +625,10 @@ DefinitionBlock ("DSDT.aml", "DSDT", 2, "APPLE", "T813210C", 0x8132)
                     {
                         23,
                         3,
-                        4408,
-                        2890,
-                        1668,
-                        700,
+                        4464,
+                        2892,
+                        1800,
+                        912,
                         ResourceTemplate () { Register (SystemMemory, 0x00, 0x00, 0x0000000000000000, ) },
                         ResourceTemplate () { Register (SystemMemory, 0x20, 0x00, 0x00000000F4009200, 0x03) },
                         ResourceTemplate () { Register (SystemMemory, 0x20, 0x00, 0x00000000F4009228, 0x03) },
@@ -643,9 +643,9 @@ DefinitionBlock ("DSDT.aml", "DSDT", 2, "APPLE", "T813210C", 0x8132)
                         0,
                         ResourceTemplate () { Register (SystemMemory, 0x00, 0x00, 0x0000000000000000, ) },
                         ResourceTemplate () { Register (SystemMemory, 0x00, 0x00, 0x0000000000000000, ) },
-                        2890,
-                        700,
-                        2890
+                        2892,
+                        912,
+                        2892
                     })
                 }
                 Device (CPU9)
@@ -689,10 +689,10 @@ DefinitionBlock ("DSDT.aml", "DSDT", 2, "APPLE", "T813210C", 0x8132)
                     {
                         23,
                         3,
-                        4408,
-                        2890,
-                        1668,
-                        700,
+                        4464,
+                        2892,
+                        1800,
+                        912,
                         ResourceTemplate () { Register (SystemMemory, 0x00, 0x00, 0x0000000000000000, ) },
                         ResourceTemplate () { Register (SystemMemory, 0x20, 0x00, 0x00000000F4009240, 0x03) },
                         ResourceTemplate () { Register (SystemMemory, 0x20, 0x00, 0x00000000F4009268, 0x03) },
@@ -707,9 +707,9 @@ DefinitionBlock ("DSDT.aml", "DSDT", 2, "APPLE", "T813210C", 0x8132)
                         0,
                         ResourceTemplate () { Register (SystemMemory, 0x00, 0x00, 0x0000000000000000, ) },
                         ResourceTemplate () { Register (SystemMemory, 0x00, 0x00, 0x0000000000000000, ) },
-                        2890,
-                        700,
-                        2890
+                        2892,
+                        912,
+                        2892
                     })
                 }
             }
@@ -803,6 +803,31 @@ DefinitionBlock ("DSDT.aml", "DSDT", 2, "APPLE", "T813210C", 0x8132)
             }
         }
 
+        Device (XHC0)
+        {
+            Name (_HID, "PNP0D10")
+            Name (_UID, 0)
+            Name (_CCA, 1)
+            Name (_CRS, ResourceTemplate ()
+            {
+                QWordMemory (ResourceConsumer, PosDecode, MinFixed, MaxFixed, NonCacheable, ReadWrite,
+                    0x0000000000000000,
+                    0x0000000402280000,
+                    0x000000040228FFFF,
+                    0x0000000000000000,
+                    0x0000000000010000)
+                Interrupt (ResourceConsumer, Level, ActiveHigh, Exclusive) { 740 }
+            })
+            Method (_STA, 0, NotSerialized)
+            {
+                If ((\_SB.AWFL & 0x00200000) == 0)
+                {
+                    Return (0x00)
+                }
+                Return (0x0F)
+            }
+        }
+
         Device (XHC1)
         {
             Name (_HID, "PNP0D10")
@@ -819,31 +844,6 @@ DefinitionBlock ("DSDT.aml", "DSDT", 2, "APPLE", "T813210C", 0x8132)
                 Interrupt (ResourceConsumer, Level, ActiveHigh, Exclusive) { 704 }
             })
             Method (_STA, 0, NotSerialized) { Return (0x0F) }
-        }
-
-        Device (XHC2)
-        {
-            Name (_HID, "PNP0D10")
-            Name (_UID, 2)
-            Name (_CCA, 1)
-            Name (_CRS, ResourceTemplate ()
-            {
-                QWordMemory (ResourceConsumer, PosDecode, MinFixed, MaxFixed, NonCacheable, ReadWrite,
-                    0x0000000000000000,
-                    0x0000000412280000,
-                    0x000000041228FFFF,
-                    0x0000000000000000,
-                    0x0000000000010000)
-                Interrupt (ResourceConsumer, Level, ActiveHigh, Exclusive) { 708 }
-            })
-            Method (_STA, 0, NotSerialized)
-            {
-                If ((\_SB.AWFL & 0x00000002) == 0)
-                {
-                    Return (0x00)
-                }
-                Return (0x0F)
-            }
         }
 
         Device (AINP)
@@ -879,14 +879,7 @@ DefinitionBlock ("DSDT.aml", "DSDT", 2, "APPLE", "T813210C", 0x8132)
                     0x0000000000088000)
                 Interrupt (ResourceConsumer, Level, ActiveHigh, Exclusive) { 723 }
             })
-            Method (_STA, 0, NotSerialized)
-            {
-                If ((\_SB.AWFL & 0x00000008) == 0)
-                {
-                    Return (0x00)
-                }
-                Return (0x0F)
-            }
+            Method (_STA, 0, NotSerialized) { Return (0x0F) }
         }
 
         Device (ANS0)
@@ -900,37 +893,18 @@ DefinitionBlock ("DSDT.aml", "DSDT", 2, "APPLE", "T813210C", 0x8132)
                 QWordMemory (ResourceConsumer, PosDecode, MinFixed, MaxFixed, NonCacheable, ReadWrite,
                     0x0000000000000000,
                     0x00000004C5CC0000,
-                    0x00000004C5CCFFFF,
+                    0x00000004C5D1FFFF,
                     0x0000000000000000,
-                    0x0000000000010000)
+                    0x0000000000060000)
                 QWordMemory (ResourceConsumer, PosDecode, MinFixed, MaxFixed, NonCacheable, ReadWrite,
                     0x0000000000000000,
-                    0x0000000485CC0000,
-                    0x0000000485D2000F,
+                    0x0000000481608000,
+                    0x000000048160BFFF,
                     0x0000000000000000,
-                    0x0000000000060010)
-                QWordMemory (ResourceConsumer, PosDecode, MinFixed, MaxFixed, NonCacheable, ReadWrite,
-                    0x0000000000000000,
-                    0x0000000481600000,
-                    0x0000000481687FFF,
-                    0x0000000000000000,
-                    0x0000000000088000)
-                QWordMemory (ResourceConsumer, PosDecode, MinFixed, MaxFixed, NonCacheable, ReadWrite,
-                    0x0000000000000000,
-                    0x0000000485C50000,
-                    0x0000000485C5BFFF,
-                    0x0000000000000000,
-                    0x000000000000C000)
+                    0x0000000000004000)
                 Interrupt (ResourceConsumer, Level, ActiveHigh, Exclusive) { 712 }
             })
-            Method (_STA, 0, NotSerialized)
-            {
-                If ((\_SB.AWFL & 0x00000004) == 0)
-                {
-                    Return (0x00)
-                }
-                Return (0x0F)
-            }
+            Method (_STA, 0, NotSerialized) { Return (0x0F) }
         }
 
         Device (AGX0)
@@ -944,10 +918,17 @@ DefinitionBlock ("DSDT.aml", "DSDT", 2, "APPLE", "T813210C", 0x8132)
                 QWordMemory (ResourceConsumer, PosDecode, MinFixed, MaxFixed, NonCacheable, ReadWrite,
                     0x0000000000000000,
                     0x0000000300000000,
-                    0x0000000303FFFFFF,
+                    0x00000003025FFFFF,
                     0x0000000000000000,
-                    0x0000000004000000)
+                    0x0000000002600000)
+                QWordMemory (ResourceConsumer, PosDecode, MinFixed, MaxFixed, NonCacheable, ReadWrite,
+                    0x0000000000000000,
+                    0x0000000302600000,
+                    0x0000000302687FFF,
+                    0x0000000000000000,
+                    0x0000000000088000)
                 Interrupt (ResourceConsumer, Level, ActiveHigh, Exclusive) { 714 }
+                Interrupt (ResourceConsumer, Level, ActiveHigh, Exclusive) { 718 }
             })
             Method (_STA, 0, NotSerialized)
             {
@@ -965,6 +946,35 @@ DefinitionBlock ("DSDT.aml", "DSDT", 2, "APPLE", "T813210C", 0x8132)
             Name (_CID, "APPL0005")
             Name (_UID, 0)
             Name (_CCA, 1)
+            Name (_CRS, ResourceTemplate ()
+            {
+                QWordMemory (ResourceConsumer, PosDecode, MinFixed, MaxFixed, NonCacheable, ReadWrite,
+                    0x0000000000000000,
+                    0x0000000393800000,
+                    0x0000000393833FFF,
+                    0x0000000000000000,
+                    0x0000000000034000)
+                QWordMemory (ResourceConsumer, PosDecode, MinFixed, MaxFixed, NonCacheable, ReadWrite,
+                    0x0000000000000000,
+                    0x0000000393300000,
+                    0x0000000393333FFF,
+                    0x0000000000000000,
+                    0x0000000000034000)
+                QWordMemory (ResourceConsumer, PosDecode, MinFixed, MaxFixed, NonCacheable, ReadWrite,
+                    0x0000000000000000,
+                    0x00000003AD014000,
+                    0x00000003AD017FFF,
+                    0x0000000000000000,
+                    0x0000000000004000)
+                QWordMemory (ResourceConsumer, PosDecode, MinFixed, MaxFixed, NonCacheable, ReadWrite,
+                    0x0000000000000000,
+                    0x00000003AD01C000,
+                    0x00000003AD01FFFF,
+                    0x0000000000000000,
+                    0x0000000000004000)
+                Interrupt (ResourceConsumer, Level, ActiveHigh, Exclusive) { 475 }
+                Interrupt (ResourceConsumer, Level, ActiveHigh, Exclusive) { 478 }
+            })
             Method (_STA, 0, NotSerialized)
             {
                 If ((\_SB.AWFL & 0x00040000) == 0)
@@ -977,7 +987,8 @@ DefinitionBlock ("DSDT.aml", "DSDT", 2, "APPLE", "T813210C", 0x8132)
 
         Device (PEP0)
         {
-            Name (_HID, "APPL0006")
+            Name (_HID, "APP08132")
+            Name (_CID, "APPL0006")
             Name (_UID, 0)
             Name (_CCA, 1)
             Name (_CRS, ResourceTemplate ()
@@ -985,15 +996,15 @@ DefinitionBlock ("DSDT.aml", "DSDT", 2, "APPLE", "T813210C", 0x8132)
                 QWordMemory (ResourceConsumer, PosDecode, MinFixed, MaxFixed, NonCacheable, ReadWrite,
                     0x0000000000000000,
                     0x0000000210E00000,
-                    0x0000000210E3FFFF,
+                    0x0000000210E7FFFF,
                     0x0000000000000000,
-                    0x0000000000040000)
+                    0x0000000000080000)
                 QWordMemory (ResourceConsumer, PosDecode, MinFixed, MaxFixed, NonCacheable, ReadWrite,
                     0x0000000000000000,
                     0x0000000211E00000,
-                    0x0000000211E3FFFF,
+                    0x0000000211E7FFFF,
                     0x0000000000000000,
-                    0x0000000000040000)
+                    0x0000000000080000)
             })
             Method (_STA, 0, NotSerialized)
             {
@@ -1018,6 +1029,12 @@ DefinitionBlock ("DSDT.aml", "DSDT", 2, "APPLE", "T813210C", 0x8132)
                     0x000000038C687FFF,
                     0x0000000000000000,
                     0x0000000000088000)
+                QWordMemory (ResourceConsumer, PosDecode, MinFixed, MaxFixed, NonCacheable, ReadWrite,
+                    0x0000000000000000,
+                    0x000000038C050000,
+                    0x000000038C053FFF,
+                    0x0000000000000000,
+                    0x0000000000004000)
                 Interrupt (ResourceConsumer, Level, ActiveHigh, Exclusive) { 725 }
             })
             Method (_STA, 0, NotSerialized)
@@ -1045,32 +1062,8 @@ DefinitionBlock ("DSDT.aml", "DSDT", 2, "APPLE", "T813210C", 0x8132)
                     0x0000000000004000)
                 QWordMemory (ResourceConsumer, PosDecode, MinFixed, MaxFixed, NonCacheable, ReadWrite,
                     0x0000000000000000,
-                    0x0000000388904000,
-                    0x0000000388907FFF,
-                    0x0000000000000000,
-                    0x0000000000004000)
-                QWordMemory (ResourceConsumer, PosDecode, MinFixed, MaxFixed, NonCacheable, ReadWrite,
-                    0x0000000000000000,
-                    0x0000000388900000,
-                    0x0000000388903FFF,
-                    0x0000000000000000,
-                    0x0000000000004000)
-                QWordMemory (ResourceConsumer, PosDecode, MinFixed, MaxFixed, NonCacheable, ReadWrite,
-                    0x0000000000000000,
                     0x0000000388A08000,
                     0x0000000388A0BFFF,
-                    0x0000000000000000,
-                    0x0000000000004000)
-                QWordMemory (ResourceConsumer, PosDecode, MinFixed, MaxFixed, NonCacheable, ReadWrite,
-                    0x0000000000000000,
-                    0x0000000388A04000,
-                    0x0000000388A07FFF,
-                    0x0000000000000000,
-                    0x0000000000004000)
-                QWordMemory (ResourceConsumer, PosDecode, MinFixed, MaxFixed, NonCacheable, ReadWrite,
-                    0x0000000000000000,
-                    0x0000000388A00000,
-                    0x0000000388A03FFF,
                     0x0000000000000000,
                     0x0000000000004000)
             })
@@ -1222,8 +1215,26 @@ DefinitionBlock ("DSDT.aml", "DSDT", 2, "APPLE", "T813210C", 0x8132)
                     0x0000000000018000)
                 QWordMemory (ResourceConsumer, PosDecode, MinFixed, MaxFixed, NonCacheable, ReadWrite,
                     0x0000000000000000,
+                    0x000000048E920000,
+                    0x000000048E923FFF,
+                    0x0000000000000000,
+                    0x0000000000004000)
+                QWordMemory (ResourceConsumer, PosDecode, MinFixed, MaxFixed, NonCacheable, ReadWrite,
+                    0x0000000000000000,
                     0x000000048E8C0000,
                     0x000000048E8CBFFF,
+                    0x0000000000000000,
+                    0x000000000000C000)
+                QWordMemory (ResourceConsumer, PosDecode, MinFixed, MaxFixed, NonCacheable, ReadWrite,
+                    0x0000000000000000,
+                    0x000000048E8E0000,
+                    0x000000048E8EBFFF,
+                    0x0000000000000000,
+                    0x000000000000C000)
+                QWordMemory (ResourceConsumer, PosDecode, MinFixed, MaxFixed, NonCacheable, ReadWrite,
+                    0x0000000000000000,
+                    0x000000048E900000,
+                    0x000000048E90BFFF,
                     0x0000000000000000,
                     0x000000000000C000)
                 Interrupt (ResourceConsumer, Level, ActiveHigh, Exclusive) { 715 }
@@ -1292,15 +1303,14 @@ DefinitionBlock ("DSDT.aml", "DSDT", 2, "APPLE", "T813210C", 0x8132)
                     0x000000040B04FFFF,
                     0x0000000000000000,
                     0x0000000000004000)
+                QWordMemory (ResourceConsumer, PosDecode, MinFixed, MaxFixed, NonCacheable, ReadWrite,
+                    0x0000000000000000,
+                    0x000000040B000000,
+                    0x000000040B03FFFF,
+                    0x0000000000000000,
+                    0x0000000000040000)
             })
-            Method (_STA, 0, NotSerialized)
-            {
-                If ((\_SB.AWFL & 0x00100000) == 0)
-                {
-                    Return (0x00)
-                }
-                Return (0x0F)
-            }
+            Method (_STA, 0, NotSerialized) { Return (0x0F) }
         }
 
         Device (MED0)
@@ -1400,7 +1410,7 @@ DefinitionBlock ("DSDT.aml", "DSDT", 2, "APPLE", "T813210C", 0x8132)
         Device (ANE0)
         {
             Name (_HID, "APN08132")
-            Name (_CID, "APPL8900")
+            Name (_CID, "APPL000F")
             Name (_UID, 0)
             Name (_CCA, 1)
             Name (_CRS, ResourceTemplate ()
@@ -1467,7 +1477,7 @@ DefinitionBlock ("DSDT.aml", "DSDT", 2, "APPLE", "T813210C", 0x8132)
                     0x0000000000000000,
                     0x0000000000005000)
             })
-            Name (TPMF, 0x54504D30)
+            Name (TPMF, 0x54504D31)
             Method (_STA, 0, NotSerialized)
             {
                 If (TPMF == 0x54504D31)

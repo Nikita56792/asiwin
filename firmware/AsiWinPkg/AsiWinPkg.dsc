@@ -3,8 +3,8 @@
 #  ARM64 on Apple Silicon (EL1 under EL2 hypervisor or QEMU virt EL2 bench).
 #
 #  Build flags:
-#    -D ASI_SOC=QEMU_VIRT | T6041 | T6040 | T8112 | T8132   (default: QEMU_VIRT)
-#    -D ASI_CONSOLE_PL011=TRUE | FALSE      (default: TRUE on QEMU_VIRT, FALSE on T6041/T6040/T8112/T8132)
+#    -D ASI_SOC=QEMU_VIRT | T6041 | T8112 | T8132   (default: QEMU_VIRT)
+#    -D ASI_CONSOLE_PL011=TRUE | FALSE      (default: TRUE on QEMU_VIRT, FALSE on T6041/T8112/T8132)
 #    -D ASI_VGIC_SELFTEST=TRUE | FALSE      (default: TRUE)
 #    -D BUILD_SHELL=TRUE | FALSE            (default: TRUE)
 #    -D SECURE_BOOT_ENABLE=TRUE | FALSE     (default: FALSE; opt-in UEFI Secure Boot)
@@ -574,8 +574,6 @@
   AsiWinPkg/AcpiTables/DsdtT8112.inf
 !elseif "$(ASI_SOC)" == "T8132"
   AsiWinPkg/AcpiTables/DsdtT8132.inf
-!elseif "$(ASI_SOC)" == "T6040"
-  AsiWinPkg/AcpiTables/DsdtT6040.inf
 !else
   AsiWinPkg/AcpiTables/DsdtQemuVirt.inf
 !endif

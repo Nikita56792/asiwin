@@ -312,13 +312,15 @@ static const apple_media_soc_profile_t g_apple_media_profiles[] = {
     },
     {
         /*
-         * APPLE M4 (T8132 / Donan):
-         *   - AVD0 (avd-version 6): HW H.264, HEVC (8/10-bit), VP9 (8/10-bit), AV1 decode.
-         *   - AVE0: 1x AVE2 encoder (H.264 / HEVC 8/10-bit).
-         *   - AJP0/1: Dual HW JPEG engines.
-         *   - APR0: 1x Apple ProRes accelerator.
-         *   - MSR0: 1x Media Scaler & Rotator (hw-ver 16).
-         *   - PMGR base: 0x0380700000 (matching soc_profiles.json & T8132 ANE/PMGR).
+         * APPLE M4 (T8132 / Donan / Mac16,13 — Live Binary ADT Verified):
+         *   - AVD0 (avd-version 4, HW AV1 decode): 0x3A0000000 (+0x1404000), IRQs {948, 949},
+         *     dart-avd @ 0x3A1020000 (+0x20000), dart-id 22, IRQ 955, vm-base 0x10000000000.
+         *   - AVE0: 1x AVE2 encoder, IRQs {970, 964, 963, 966, 965}, dart-id 21, IRQ 967.
+         *   - AJP0/1: 0x3A5000000/0x3A5060000 (+0x4000), IRQs 1019/1022, dart-id 19/20.
+         *   - APR0: 0x281000000/0x280000000, IRQs {1147, 1184}, dart-id 23, IRQ 1146.
+         *   - MSR0 (scaler0, hw-ver 20): 0x505000000/0x505210000/0x505204000/0x504000000,
+         *     IRQs {1040, 1042}, dart-scaler @ 0x505260000 (+0x20000), dart-id 18, IRQ 1041.
+         *   - PMGR0 base: 0x0380700000 (+0xCC000), PMGR VENC window: 0x0380708000 (+0x4000).
          */
         .soc_id            = APPLE_MEDIA_SOC_T8132,
         .soc_name          = "T8132",
@@ -349,7 +351,7 @@ static const apple_media_soc_profile_t g_apple_media_profiles[] = {
         .hw_av1_decode     = true,
         .hw_prores         = true,
         .avd = {
-            .aperture_base    = 0x0268000000ULL,
+            .aperture_base    = 0x03A0000000ULL,
             .aperture_size    = 0x01404000u,
             .piodma_off       = 0x01070000u,
             .piodma_size      = 0x00004000u,
@@ -361,76 +363,74 @@ static const apple_media_soc_profile_t g_apple_media_profiles[] = {
             .mbox_size        = 0x00004000u,
             .ctrl_off         = 0x01100000u,
             .ctrl_size        = 0x00010000u,
-            .avd_version      = 6u,
+            .avd_version      = 4u,
             .ads_present      = 1u,
-            .decode_sps       = 224774u,
-            .h264_level       = 52u,
-            .reset_id         = 124u,
+            .decode_sps       = 112387u,
+            .h264_level       = 42u,
+            .reset_id         = 0x09Du, /* Live ADT ARST id 157 = AVD_SYS */
             .irq_count        = 2u,
-            .irqs_aic         = { 1442u, 1443u, 0u, 0u, 0u, 0u, 0u, 0u },
+            .irqs_aic         = { 948u, 949u, 0u, 0u, 0u, 0u, 0u, 0u },
             .el2_remapped_spi = 719u,
             .dart = {
-                .name             = "dart-avd0",
+                .name             = "dart-avd",
                 .version          = APPLE_MEDIA_DART_T8110,
-                .dart_id          = 20u,
-                .phys_base        = 0x0269010000ULL,
-                .size             = 0x0000C000u,
-                .irq_aic          = 1449u,
+                .dart_id          = 22u,
+                .phys_base        = 0x03A1020000ULL,
+                .size             = 0x00020000u,
+                .irq_aic          = 955u,
                 .sid_count        = 16u,
                 .active_sid_count = 3u,
-                .active_sids      = { 0u, 1u, 2u, 0u },
-                .vm_base          = 0x000000000ULL,
-                .vm_size          = 0xFFFFF0000ULL
+                .active_sids      = { 0u, 1u, 2u, 0u }, /* avd, piodma, adsbuf */
+                .vm_base          = 0x010000000000ULL,
+                .vm_size          = 0x030000000000ULL
             },
-            .pmgr_count       = 2u,
+            .pmgr_count       = 1u,
             .pmgr = {
-                { "MMX",     0x05Du, APPLE_MEDIA_BANK_PMGR, 0x0380700368ULL, 0x0368u, 0u },
-                { "AVD_SYS", 0x07Cu, APPLE_MEDIA_BANK_PMGR, 0x0380700448ULL, 0x0448u, 0x05Du }
+                { "AVD_SYS", 0x09Du, APPLE_MEDIA_BANK_PMGR, 0x0380700580ULL, 0x0580u, 0u }
             }
         },
         .ave = {
-            /* Live Mac16,13 (T8132 Apple M4) ADT/IODT verified MMIO */
+            /* Live Mac16,13 (T8132 Apple M4) binary ADT verified MMIO, IRQs, DART & PMGR */
             .engine_count       = 1u,
             .firmware_preloaded = true,
-            .reg_count          = 4u,
+            .reg_count          = 5u,
             .regs = {
                 { 0x0421100000ULL, 0x0045C000u, 0u }, /* reg[0]: AVE2 core registers */
                 { 0x0421800000ULL, 0x00800000u, 0u }, /* reg[1]: AVE2 SRAM / FW window */
                 { 0x0421050000ULL, 0x00004000u, 0u }, /* reg[2]: AVE2 ASC/AKF mailbox */
                 { 0x0380708000ULL, 0x00004000u, 0u }, /* reg[3]: PMGR VENC window */
-                { 0ULL, 0u, 0u },
+                { 0x0420000000ULL, 0x01000000u, 0u }, /* reg[4]: AVE2 fabric window */
                 { 0ULL, 0u, 0u }
             },
             .irq_count          = 5u,
-            .irqs_aic           = { 1464u, 1458u, 1457u, 1460u, 1459u, 0u, 0u, 0u },
+            .irqs_aic           = { 970u, 964u, 963u, 966u, 965u, 0u, 0u, 0u },
             .el2_remapped_spi   = 720u,
             .dart = {
-                .name             = "dart-ave0",
+                .name             = "dart-ave",
                 .version          = APPLE_MEDIA_DART_T8110,
-                .dart_id          = 19u,
+                .dart_id          = 21u,
                 .phys_base        = 0x0421080000ULL,
                 .size             = 0x0000C000u,
                 .cpudart_offset   = 0x00020000u,
                 .cpudart_base     = 0x04210A0000ULL,
                 .smmu_base        = 0x0421094000ULL,
                 .dapf_base        = 0x04210B0000ULL,
-                .irq_aic          = 1461u,
+                .irq_aic          = 967u,
                 .sid_count        = 16u,
                 .active_sid_count = 2u,
                 .active_sids      = { 0u, 15u, 0u, 0u },
                 .has_bypass_15    = true,
-                .vm_base          = 0x0800000000ULL,
-                .vm_size          = 0x07FFFF0000ULL
+                .vm_base          = 0x010000000000ULL,
+                .vm_size          = 0x030000000000ULL
             },
-            .pmgr_count         = 7u,
+            .pmgr_count         = 6u,
             .pmgr = {
-                { "RMX1",       0x05Bu, APPLE_MEDIA_BANK_PMGR,      0x0380700358ULL, 0x0358u, 0u },
-                { "VENC_SYS",   0x07Bu, APPLE_MEDIA_BANK_PMGR,      0x0380700440ULL, 0x0440u, 0x05Bu },
-                { "VENC_DMA",   0x0C0u, APPLE_MEDIA_BANK_PMGR_VENC, 0x0380708000ULL, 0x0000u, 0x07Bu },
-                { "VENC_PIPE4", 0x0C1u, APPLE_MEDIA_BANK_PMGR_VENC, 0x0380708008ULL, 0x0008u, 0x0C0u },
-                { "VENC_PIPE5", 0x0C2u, APPLE_MEDIA_BANK_PMGR_VENC, 0x0380708010ULL, 0x0010u, 0x0C0u },
-                { "VENC_ME0",   0x0C3u, APPLE_MEDIA_BANK_PMGR_VENC, 0x0380708018ULL, 0x0018u, 0x0C2u },
-                { "VENC_ME1",   0x0C4u, APPLE_MEDIA_BANK_PMGR_VENC, 0x0380708020ULL, 0x0020u, 0x0C2u }
+                { "VENC_SYS",   0x04Eu, APPLE_MEDIA_BANK_PMGR,      0x0380700308ULL, 0x0308u, 0u },
+                { "VENC_DMA",   0x0ACu, APPLE_MEDIA_BANK_PMGR_VENC, 0x0380708000ULL, 0x0000u, 0x04Eu },
+                { "VENC_PIPE4", 0x0ADu, APPLE_MEDIA_BANK_PMGR_VENC, 0x0380708008ULL, 0x0008u, 0x0ACu },
+                { "VENC_PIPE5", 0x0AEu, APPLE_MEDIA_BANK_PMGR_VENC, 0x0380708010ULL, 0x0010u, 0x0ACu },
+                { "VENC_ME0",   0x0AFu, APPLE_MEDIA_BANK_PMGR_VENC, 0x0380708018ULL, 0x0018u, 0x0ACu },
+                { "VENC_ME1",   0x0B0u, APPLE_MEDIA_BANK_PMGR_VENC, 0x0380708020ULL, 0x0020u, 0x0AFu }
             }
         },
         .ajp = {
@@ -438,108 +438,109 @@ static const apple_media_soc_profile_t g_apple_media_profiles[] = {
             .el2_remapped_spi = 721u,
             .units = {
                 {
-                    .phys_base = 0x0265000000ULL,
-                    .size      = 0x00044000u,
-                    .irq_aic   = 1538u,
+                    .phys_base = 0x03A5000000ULL,
+                    .size      = 0x00004000u,
+                    .irq_aic   = 1019u,
                     .dart = {
                         .name             = "dart-jpeg0",
                         .version          = APPLE_MEDIA_DART_T8110,
-                        .dart_id          = 17u,
-                        .phys_base        = 0x0265004000ULL,
+                        .dart_id          = 19u,
+                        .phys_base        = 0x03A5020000ULL,
                         .size             = 0x0000C000u,
-                        .irq_aic          = 1539u,
-                        .sid_count        = 16u,
+                        .irq_aic          = 1020u,
+                        .sid_count        = 1u,
                         .active_sid_count = 1u,
                         .active_sids      = { 0u, 0u, 0u, 0u },
-                        .vm_base          = 0x000004000ULL,
-                        .vm_size          = 0xFFFFF0000ULL
+                        .vm_base          = 0x010000000000ULL,
+                        .vm_size          = 0x030000000000ULL
                     }
                 },
                 {
-                    .phys_base = 0x0265008000ULL,
-                    .size      = 0x00044000u,
-                    .irq_aic   = 1543u,
+                    .phys_base = 0x03A5060000ULL,
+                    .size      = 0x00004000u,
+                    .irq_aic   = 1022u,
                     .dart = {
                         .name             = "dart-jpeg1",
                         .version          = APPLE_MEDIA_DART_T8110,
-                        .dart_id          = 18u,
-                        .phys_base        = 0x026500C000ULL,
+                        .dart_id          = 20u,
+                        .phys_base        = 0x03A5080000ULL,
                         .size             = 0x0000C000u,
-                        .irq_aic          = 1544u,
-                        .sid_count        = 16u,
+                        .irq_aic          = 1023u,
+                        .sid_count        = 1u,
                         .active_sid_count = 1u,
                         .active_sids      = { 0u, 0u, 0u, 0u },
-                        .vm_base          = 0x000004000ULL,
-                        .vm_size          = 0xFFFFF0000ULL
+                        .vm_base          = 0x010000000000ULL,
+                        .vm_size          = 0x030000000000ULL
                     }
                 }
             },
-            .pmgr_count       = 2u,
+            .pmgr_count       = 1u,
             .pmgr = {
-                { "CMX", 0x05Cu, APPLE_MEDIA_BANK_PMGR, 0x0380700360ULL, 0x0360u, 0u },
-                { "JPG", 0x072u, APPLE_MEDIA_BANK_PMGR, 0x03807003F8ULL, 0x03F8u, 0x05Cu }
+                { "JPG", 0x09Cu, APPLE_MEDIA_BANK_PMGR, 0x0380700578ULL, 0x0578u, 0u }
             }
         },
         .apr = {
-            /* Live Mac16,13 (T8132 Apple M4) ADT/IODT verified MMIO (reg[2]=0x02810C0000 sz 0x4000) */
+            /* Live Mac16,13 (T8132 Apple M4) binary ADT verified MMIO (reg[2]=0x02810C0000 sz 0x4000) */
             .present      = true,
             .engine_count = 1u,
             .reg0_base    = 0x0281000000ULL,
             .reg0_size    = 0x00004000u,
             .reg1_base    = 0x0280000000ULL,
             .reg1_size    = 0x01000000u,
-            .irq_count    = 1u,
-            .irqs_aic     = { 1960u, 0u, 0u, 0u },
+            .irq_count    = 2u,
+            .irqs_aic     = { 1147u, 1184u, 0u, 0u },
             .dart = {
-                .name             = "dart-apr0",
+                .name             = "dart-apr",
                 .version          = APPLE_MEDIA_DART_T8110,
-                .dart_id          = 21u,
+                .dart_id          = 23u,
                 .phys_base        = 0x0281020000ULL,
                 .size             = 0x0000C000u,
                 .smmu_base        = 0ULL,
-                .irq_aic          = 1959u,
+                .irq_aic          = 1146u,
                 .sid_count        = 16u,
                 .active_sid_count = 1u,
-                .active_sids      = { 0u, 0u, 0u, 0u },
-                .vm_base          = 0x000004000ULL,
-                .vm_size          = 0xFFFFF0000ULL
+                .active_sids      = { 1u, 0u, 0u, 0u }, /* mapper-apr @ reg=1 */
+                .vm_base          = 0x010000000000ULL,
+                .vm_size          = 0x030000000000ULL
             },
             .pmgr_count   = 2u,
             .pmgr = {
-                { "RMX0",   0x05Au, APPLE_MEDIA_BANK_PMGR, 0x0380700350ULL, 0x0350u, 0u },
-                { "SCODEC", 0x089u, APPLE_MEDIA_BANK_PMGR, 0x03807004B0ULL, 0x04B0u, 0x05Au }
+                { "SCODEC",           0x032u, APPLE_MEDIA_BANK_PMGR, 0x0380700228ULL, 0x0228u, 0u },
+                { "SCODEC_STREAMING", 0x033u, APPLE_MEDIA_BANK_PMGR, 0x0380700230ULL, 0x0230u, 0x032u }
             }
         },
         .msr = {
+            /* Live Mac16,13 (T8132 Apple M4) scaler0 + dart-scaler binary ADT verified */
             .present      = true,
             .engine_count = 1u,
-            .reg0_base    = 0x0263000000ULL,
+            .reg0_base    = 0x0505000000ULL,
             .reg0_size    = 0x00038000u,
-            .reg1_base    = 0x0263210000ULL,
+            .reg1_base    = 0x0505210000ULL,
             .reg1_size    = 0x00004000u,
-            .reg2_base    = 0x0263204000ULL,
+            .reg2_base    = 0x0505204000ULL,
             .reg2_size    = 0x00004000u,
-            .hw_version   = 16u,
+            .reg3_base    = 0x0504000000ULL,
+            .reg3_size    = 0x00008000u,
+            .hw_version   = 20u,
             .irq_count    = 2u,
-            .irqs_aic     = { 1547u, 1549u, 0u, 0u },
+            .irqs_aic     = { 1040u, 1042u, 0u, 0u },
             .dart = {
-                .name             = "dart-scaler0",
+                .name             = "dart-scaler",
                 .version          = APPLE_MEDIA_DART_T8110,
-                .dart_id          = 16u,
-                .phys_base        = 0x0263200000ULL,
-                .size             = 0x0000C000u,
-                .irq_aic          = 1548u,
+                .dart_id          = 18u,
+                .phys_base        = 0x0505260000ULL,
+                .size             = 0x00020000u,
+                .irq_aic          = 1041u,
                 .sid_count        = 16u,
                 .active_sid_count = 2u,
-                .active_sids      = { 0u, 1u, 0u, 0u },
-                .vm_base          = 0x000004000ULL,
-                .vm_size          = 0xFFFFF0000ULL
+                .active_sids      = { 0u, 1u, 0u, 0u }, /* scaler, scaler-piodma */
+                .vm_base          = 0x010000000000ULL,
+                .vm_size          = 0x030000000000ULL
             },
-            .pmgr_count   = 3u,
+            .pmgr_count   = 2u,
             .pmgr = {
-                { "IMX",           0x025u, APPLE_MEDIA_BANK_PMGR, 0x03807001A8ULL, 0x01A8u, 0u },
-                { "MSR0",          0x074u, APPLE_MEDIA_BANK_PMGR, 0x0380700408ULL, 0x0408u, 0x025u },
-                { "MSR0_ASE_CORE", 0x077u, APPLE_MEDIA_BANK_PMGR, 0x0380700420ULL, 0x0420u, 0x074u }
+                { "MSR",          0x099u, APPLE_MEDIA_BANK_PMGR, 0x0380700560ULL, 0x0560u, 0u },
+                { "MSR_ASE_CORE", 0x09Au, APPLE_MEDIA_BANK_PMGR, 0x0380700568ULL, 0x0568u, 0x099u }
             }
         }
     },
@@ -1299,14 +1300,30 @@ apple_media_status_t apple_media_pmgr_set_domain(const apple_media_mmio_ops_t *m
     if (mmio == NULL || dom == NULL) {
         return APPLE_MEDIA_ERR_INVALID_ARG;
     }
+    /*
+     * On EL2-virtualized Windows boots (m1n1-m4), EL2 owns PMGR0/PMGR1
+     * (excluded from Stage-2) and powers media domains via pmgr_adt_power_enable().
+     * When the PMGR bank is intentionally unmapped in the guest, do not spin
+     * against synthetic 0 reads; engine hardware liveness is verified via DART probe.
+     */
+    if (mmio->is_bank_mapped != NULL && !mmio->is_bank_mapped(mmio->ctx, dom->bank)) {
+        return APPLE_MEDIA_OK;
+    }
 
     cur = amed_mmio_r32(mmio, dom->bank, dom->ps_offset);
+    if (cur == 0xFFFFFFFFu) {
+        return APPLE_MEDIA_ERR_NO_HW;
+    }
     cur = (cur & ~APPLE_PMGR_PS_TARGET_MASK) | target;
     amed_mmio_w32(mmio, dom->bank, dom->ps_offset, cur);
 
     for (uint32_t i = 0u; i < APPLE_PMGR_POLL_MAX; ++i) {
         uint32_t v = amed_mmio_r32(mmio, dom->bank, dom->ps_offset);
-        uint32_t actual = (v & APPLE_PMGR_PS_ACTUAL_MASK) >> APPLE_PMGR_PS_ACTUAL_SHIFT;
+        uint32_t actual;
+        if (v == 0xFFFFFFFFu) {
+            return APPLE_MEDIA_ERR_NO_HW;
+        }
+        actual = (v & APPLE_PMGR_PS_ACTUAL_MASK) >> APPLE_PMGR_PS_ACTUAL_SHIFT;
         if (actual == target) {
             return APPLE_MEDIA_OK;
         }
@@ -1323,8 +1340,14 @@ apple_media_status_t apple_media_pmgr_reset_domain(const apple_media_mmio_ops_t 
     if (mmio == NULL || dom == NULL) {
         return APPLE_MEDIA_ERR_INVALID_ARG;
     }
+    if (mmio->is_bank_mapped != NULL && !mmio->is_bank_mapped(mmio->ctx, dom->bank)) {
+        return APPLE_MEDIA_OK;
+    }
 
     cur = amed_mmio_r32(mmio, dom->bank, dom->ps_offset);
+    if (cur == 0xFFFFFFFFu) {
+        return APPLE_MEDIA_ERR_NO_HW;
+    }
     amed_mmio_w32(mmio, dom->bank, dom->ps_offset, cur | APPLE_PMGR_PS_RESET);
     amed_udelay(mmio, 10u);
     amed_mmio_w32(mmio, dom->bank, dom->ps_offset, cur & ~APPLE_PMGR_PS_RESET);

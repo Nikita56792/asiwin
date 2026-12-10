@@ -176,8 +176,9 @@ bool apple_isp_profile_supports_mode(const apple_isp_soc_profile_t *prof,
 #define APPLE_DART_PARAMS1                 0x0000u
 #define APPLE_DART_PARAMS1_PAGE_SHIFT_MASK 0x0F000000u
 #define APPLE_DART_PARAMS1_PAGE_SHIFT_POS  24u
-#define APPLE_DART_PARAMS1_16K_PAGE_SHIFT  2u /* 1 << (2 + 12) = 16 KiB */
+#define APPLE_DART_PARAMS1_16K_PAGE_SHIFT  14u /* LOG2_PGSZ: (1u << 14) == 16 KiB (verified vs dart8110.py & apple-dart.c) */
 #define APPLE_DART_PARAMS2                 0x0004u
+/* T8110 PARAMS3 (0x08): PA_WIDTH=[29:24], VA_WIDTH=[21:16], VER_MAJ=[15:8], VER_MIN=[7:0] */
 #define APPLE_DART_T8110_PARAMS3           0x0008u
 #define APPLE_DART_T8110_PARAMS4           0x000Cu
 #define APPLE_DART_T8110_PARAMS3_PA_SHIFT  24u
@@ -186,6 +187,8 @@ bool apple_isp_profile_supports_mode(const apple_isp_soc_profile_t *prof,
 #define APPLE_DART_T8110_PARAMS3_VA_MASK   0x3Fu
 #define APPLE_DART_T8110_PARAMS3_MAJ_SHIFT 8u
 #define APPLE_DART_T8110_PARAMS3_MAJ_MASK  0xFFu
+#define APPLE_DART_T8110_PARAMS3_MIN_SHIFT 0u
+#define APPLE_DART_T8110_PARAMS3_MIN_MASK  0xFFu
 #define APPLE_DART_T8110_PARAMS4_SIDS_MASK 0x1FFu
 
 #define APPLE_DART_BAR_MIN_SIZE            0x00004000u
@@ -211,11 +214,30 @@ bool apple_isp_profile_supports_mode(const apple_isp_soc_profile_t *prof,
 #define APPLE_DART_T8110_PROTECT           0x0200u
 #define APPLE_DART_T8110_PROTECT_TTBR_TCR  (1u << 0)
 #define APPLE_DART_T8110_ENABLE_STREAMS    0x0C00u
+#define APPLE_DART_T8110_DISABLE_STREAMS   0x0C20u
 #define APPLE_DART_T8110_TCR_BASE          0x1000u
 #define APPLE_DART_T8110_TCR_TRANSLATE_EN  (1u << 0)
+#define APPLE_DART_T8110_TCR_BYPASS_DART   (1u << 1)
+#define APPLE_DART_T8110_TCR_BYPASS_DAPF   (1u << 2)
+#define APPLE_DART_T8110_TCR_FOUR_LEVEL    (1u << 3) /* 41/42-bit IAS: TTBR->L0->L1->L2 */
 #define APPLE_DART_T8110_TTBR_BASE         0x1400u
 #define APPLE_DART_T8110_TTBR_VALID        (1u << 0)
 #define APPLE_DART_T8110_TTBR_ADDR_SHIFT   2u
+#define APPLE_DART_T8110_TTBR_MAX_PA_BITS  42u /* TTBR bits [29:2] hold 28-bit PFN << 14 = 42-bit PA */
+#define APPLE_DART_T8110_TTBR_MAX_PA       (1ULL << APPLE_DART_T8110_TTBR_MAX_PA_BITS)
+
+/* DART 16 KiB multi-level page-table geometry (L0 -> L1 -> L2) */
+#define APPLE_DART_ENTRIES_PER_TABLE       2048u /* 16 KiB / 8 bytes */
+#define APPLE_DART_L0_SHIFT                36u   /* IOVA bits [46:36] -> 11-bit L0 index */
+#define APPLE_DART_L1_SHIFT                25u   /* IOVA bits [35:25] -> 11-bit L1 index */
+#define APPLE_DART_L2_SHIFT                14u   /* IOVA bits [24:14] -> 11-bit L2 index */
+#define APPLE_DART_INDEX_MASK              0x7FFu
+#define APPLE_DART_L1_SPAN_BYTES           (1ULL << APPLE_DART_L0_SHIFT) /* 64 GiB per L0 entry */
+#define APPLE_DART_L2_SPAN_BYTES           ((uint64_t)APPLE_DART_ENTRIES_PER_TABLE * APPLE_ISP_PAGE_SIZE)
+#define APPLE_DART_MIN_2LEVEL_ENTRIES      (2u * APPLE_DART_ENTRIES_PER_TABLE) /* L1 + >=1 L2 */
+#define APPLE_DART_MIN_3LEVEL_ENTRIES      (3u * APPLE_DART_ENTRIES_PER_TABLE) /* L0 + L1 + >=1 L2 */
+#define APPLE_ISP_DART_T8132_MAX_VA_BITS   41u /* T8132 dart-isp 41-bit IOVA ceiling */
+#define APPLE_ISP_DART_T8132_MAX_IOVA      (1ULL << APPLE_ISP_DART_T8132_MAX_VA_BITS)
 
 /* DART PTE flags & masks (verified against m1n1 src/dart.c & Linux io-pgtable-dart.c) */
 #define APPLE_DART_PTE_VALID               0x3ULL  /* T8020: VALID (bit 0) | DISABLE_SP (bit 1) */
@@ -268,10 +290,20 @@ typedef struct apple_isp_dart {
     bool                     initialized;
     bool                     stream_enabled;
 
-    /* Optional caller-provided flat L2 PTE table for hardware/test backing */
+    /* Caller-provided page-table backing (multi-level L0->L1->L2 / L1->L2 or legacy flat) */
     uint64_t                *pte_table;
     size_t                   pte_count;
-    uint64_t                 l1_table_pa;
+    bool                     four_level;     /* True for >=64 GiB T8110 3-level walk */
+    bool                     paged_mode;     /* True when real L0->L1->L2 or L1->L2 tables active */
+    uint32_t                 l0_index;       /* Fixed L0 index covering iova_base */
+    uint32_t                 l1_base_index;  /* First L1 index backed by l2_tables[0] */
+    uint32_t                 l2_table_count; /* Number of contiguous 16 KiB L2 tables */
+    uint64_t                *l0_table;       /* 16 KiB L0 root table VA (NULL when !four_level) */
+    uint64_t                 l0_table_pa;    /* 16 KiB L0 root table PA (0 when !four_level) */
+    uint64_t                *l1_table;       /* 16 KiB L1 table VA (NULL when !paged_mode) */
+    uint64_t                 l1_table_pa;    /* L1 table PA (or legacy flat root PA) */
+    uint64_t                *l2_tables;      /* Contiguous l2_table_count * 2048 leaf PTEs */
+    uint64_t                 l2_tables_pa;   /* Physical base of l2_tables[0] */
 
     apple_isp_dart_mapping_t mappings[APPLE_ISP_DART_MAX_MAPPINGS];
     uint32_t                 active_mappings;

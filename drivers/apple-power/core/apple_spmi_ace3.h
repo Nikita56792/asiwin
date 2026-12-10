@@ -57,6 +57,7 @@ extern "C" {
 #define APPLE_ACE3_SID_HPM2               0x0Cu /* nub-spmi-a1 hpm2@C, rid=2 (USB-C Port 2) */
 #define APPLE_ACE3_MAX_SID                0x0Fu
 #define APPLE_ACE3_NUB_A0_HPM_COUNT       3u
+#define APPLE_ACE3_T8132_HPM_COUNT        3u
 #define APPLE_ACE3_T604X_HPM_COUNT        4u
 #define APPLE_ACE3_MAX_PORTS              4u
 
@@ -247,6 +248,12 @@ bool apple_spmi_is_aux_mmio_base(uint64_t phys_base);
 
 /* Return live Mac16,5 (T604x) ACE3 HPM descriptor table (hpm0@C, hpm1@A, hpm5@8, hpm2@C). */
 const apple_ace3_hpm_desc_t *apple_ace3_get_t604x_hpm_table(size_t *out_count);
+
+/* Return live Mac16,13 (T8132) ACE3 HPM descriptor table (hpm0@C, hpm1@A, hpm5@8 on nub-spmi-a0). */
+const apple_ace3_hpm_desc_t *apple_ace3_get_t8132_hpm_table(size_t *out_count);
+
+/* Return SoC-specific ACE3 HPM descriptor table (T8132: 3 on a0; T6040/T6041: 4 on a0+a1). */
+const apple_ace3_hpm_desc_t *apple_ace3_get_hpm_table(apple_soc_id_t soc_id, size_t *out_count);
 
 /* Automatic transport selection: SPMI when M4 nub-spmi BAR is present, else SPB/PASemi I2C. */
 apple_ucm_transport_t apple_ucm_select_transport(apple_soc_id_t soc_id,

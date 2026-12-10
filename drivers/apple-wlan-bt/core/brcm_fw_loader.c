@@ -652,12 +652,71 @@ uint32_t brcm_fw_apply_quirk_patches(brcm_device_t *dev,
     return BRCM_FW_QUIRK_SUP_NULL_CHECK;
 }
 
-brcm_status_t brcm_fw_upload_and_boot(brcm_device_t           *dev,
-                                      const brcm_fw_image_t   *fw,
-                                      const uint8_t           *nvram_blob,
-                                      size_t                   nvram_len,
-                                      uint32_t                 poll_limit,
-                                      brcm_pcie_shared_info_t *out_shared)
+#define BRCM_BL_HEAP_START_GAP   0x1000U
+#define BRCM_BL_HEAP_SIZE        0x10000U
+#define BRCM_RANDOM_SEED_MAGIC   0xFEEDC0DEU
+#define BRCM_RANDOM_SEED_LENGTH  0x0100U
+#define BRCM_FW_SIG_MAGIC        0xFEEDFE51U
+#define BRCM_MEMMAP_MAGIC        0xFEEDFE53U
+#define BRCM_VSTATUS_MAGIC       0xFEEDFE54U
+#define BRCM_VSTATUS_SIZE        0x0028U
+#define BRCM_END_MAGIC           0xFEED0E2DU
+#define BRCM_FW_MEMMAP_WIRE_SIZE 88U
+
+static void brcm_tcm_zero(brcm_device_t *dev, uint32_t bar2_off, size_t len)
+{
+    uint8_t zeros[256];
+    brcm_memzero(zeros, sizeof(zeros));
+
+    size_t pos = 0U;
+    while (pos < len) {
+        size_t chunk = len - pos;
+        if (chunk > sizeof(zeros)) {
+            chunk = sizeof(zeros);
+        }
+        brcm_tcm_write(dev, bar2_off + (uint32_t)pos, zeros, chunk);
+        pos += chunk;
+    }
+}
+
+static bool brcm_alloc_rtlv(brcm_device_t *dev,
+                            uint32_t       min_bound,
+                            uint32_t      *io_addr,
+                            uint32_t       magic,
+                            size_t         length)
+{
+    if (dev == NULL || io_addr == NULL || length > 0xFFF8U) {
+        return false;
+    }
+    uint32_t aligned = (uint32_t)((length + 3U) & ~3U);
+    if (aligned > 0xFFFFU || aligned > (UINT32_MAX - 8U)) {
+        return false;
+    }
+    uint32_t total = aligned + 8U;
+    if (*io_addr < total || *io_addr < min_bound || (*io_addr - total) < min_bound) {
+        return false;
+    }
+
+    uint32_t start = *io_addr - total;
+    uint32_t len_word = (magic == BRCM_RANDOM_SEED_MAGIC)
+                            ? aligned
+                            : (aligned | ((aligned ^ 0xFFFFU) << 16));
+    uint8_t footer[8];
+    brcm_put_le32(footer + 0U, len_word);
+    brcm_put_le32(footer + 4U, magic);
+    brcm_tcm_write(dev, *io_addr - 8U, footer, sizeof(footer));
+    *io_addr = start;
+    return true;
+}
+
+brcm_status_t brcm_fw_upload_and_boot_ex(brcm_device_t           *dev,
+                                         const brcm_fw_image_t   *fw,
+                                         const uint8_t           *nvram_blob,
+                                         size_t                   nvram_len,
+                                         const uint8_t           *sig_data,
+                                         size_t                   sig_len,
+                                         uint32_t                 poll_limit,
+                                         brcm_pcie_shared_info_t *out_shared)
 {
     if (dev == NULL || !dev->initialized || dev->profile == NULL ||
         fw == NULL || fw->payload == NULL || fw->payload_len == 0U ||
@@ -707,9 +766,9 @@ brcm_status_t brcm_fw_upload_and_boot(brcm_device_t           *dev,
         return BRCM_ERR_NO_SPACE;
     }
 
-    uint32_t fw_bar2_off     = tcm_base + dev->profile->fw_load_offset;
-    uint32_t nvram_bar2_off  = tcm_base + nvram_ram_off;
-    uint32_t shared_ptr_off  = tcm_base + tcm_size - 4U;
+    uint32_t fw_bar2_off    = tcm_base + dev->profile->fw_load_offset;
+    uint32_t nvram_bar2_off = tcm_base + nvram_ram_off;
+    uint32_t shared_ptr_off = tcm_base + tcm_size - 4U;
 
     /* 0. Ensure PCIe2 BAR2 window config (0x4E0) is synchronized before touching TCM */
     st = brcm_pcie_sync_bar2_config(dev);
@@ -742,7 +801,7 @@ brcm_status_t brcm_fw_upload_and_boot(brcm_device_t           *dev,
         brcm_bp_write32(dev, dev->pcie2_core_base + BRCM_PCIE2_CONFIGDATA, 0xFFFFFFFFU);
     }
 
-    /* 2. Upload firmware binary into BAR2 + rambase (0x740000 on BCM4387 C2!) */
+    /* 2. Upload firmware binary into BAR2 + rambase (0x200000 on BCM4388C2, 0x740000 on BCM4387 C2) */
     brcm_tcm_write(dev, fw_bar2_off, fw->payload, fw->payload_len);
     if (dev->ops->barrier != NULL) {
         dev->ops->barrier(dev->ops_ctx);
@@ -766,31 +825,92 @@ brcm_status_t brcm_fw_upload_and_boot(brcm_device_t           *dev,
     dev->ops->bar2_write32(dev->ops_ctx, shared_ptr_off, 0U);
     brcm_tcm_write(dev, nvram_bar2_off, nvram_blob, nvram_len);
 
-    /* 3b. Apple WCC_SEED chips (BCM4378/BCM4387/BCM4388, Linux brcmf_pcie_add_random_seed):
-     *     Write 256-byte PRNG seed + rTLV footer { len=0x100, magic=0xFEEDC0DE } immediately
-     *     below NVRAM whenever free TCM has >= 264 bytes between firmware end and NVRAM. */
-    if ((dev->profile->chip_id == BRCM_CHIP_ID_4378 ||
-         dev->profile->chip_id == BRCM_CHIP_ID_4387 ||
-         dev->profile->chip_id == BRCM_CHIP_ID_4388) &&
-        nvram_ram_off >= (uint32_t)(dev->profile->fw_load_offset + fw->payload_len + 264U)) {
-        uint8_t seed_block[264];
-        uint32_t s = 0xA5C35A3CU ^ fw->reset_vec_word ^ nvram_token;
-        for (uint32_t i = 0U; i < 256U; i++) {
-            s ^= s << 13;
-            s ^= s >> 17;
-            s ^= s << 5;
-            seed_block[i] = (uint8_t)(s & 0xFFU);
+    /*
+     * 3b. Apple WCC_SEED chips (BCM4378/BCM4387/BCM4388, AsahiLinux brcmf_pcie_populate_footers):
+     *   - Write 256-byte PRNG seed + rTLV footer { len=0x100, magic=0xFEEDC0DE } below NVRAM.
+     *   - If an Apple .sig signature blob is present (BCM4388+ secure boot), append the
+     *     SIG (0xFEEDFE51), VSTATUS (0xFEEDFE54), MEMMAP (0xFEEDFE53) and END (0xFEED0E2D)
+     *     reverse-TLVs, zero unused TCM, and set skip_reset_vector = true so ROM boots it.
+     */
+    uint32_t footer_addr = nvram_bar2_off;
+    bool has_sig = (sig_data != NULL && sig_len > 0U);
+    if (dev->profile->chip_id == BRCM_CHIP_ID_4378 ||
+        dev->profile->chip_id == BRCM_CHIP_ID_4387 ||
+        dev->profile->chip_id == BRCM_CHIP_ID_4388) {
+        uint32_t fw_end = fw_bar2_off + (uint32_t)fw->payload_len;
+        uint32_t heap_start = (fw_end + BRCM_BL_HEAP_START_GAP + 3U) & ~3U;
+        uint32_t heap_end = heap_start + BRCM_BL_HEAP_SIZE;
+        uint32_t min_bound = has_sig ? heap_end : fw_end;
+
+        if (nvram_ram_off >= (uint32_t)(dev->profile->fw_load_offset + fw->payload_len + 264U) &&
+            footer_addr >= min_bound + 264U) {
+            uint8_t seed_block[BRCM_RANDOM_SEED_LENGTH];
+            uint32_t s = 0xA5C35A3CU ^ fw->reset_vec_word ^ nvram_token;
+            for (uint32_t i = 0U; i < BRCM_RANDOM_SEED_LENGTH; i++) {
+                s ^= s << 13;
+                s ^= s >> 17;
+                s ^= s << 5;
+                seed_block[i] = (uint8_t)(s & 0xFFU);
+            }
+            if (brcm_alloc_rtlv(dev, min_bound, &footer_addr,
+                                BRCM_RANDOM_SEED_MAGIC, BRCM_RANDOM_SEED_LENGTH)) {
+                brcm_tcm_write(dev, footer_addr, seed_block, sizeof(seed_block));
+            }
         }
-        brcm_put_le32(seed_block + 256U, 0x00000100U); /* BRCMF_RANDOM_SEED_LENGTH */
-        brcm_put_le32(seed_block + 260U, 0xFEEDC0DEU); /* BRCMF_RANDOM_SEED_MAGIC */
-        brcm_tcm_write(dev, nvram_bar2_off - 264U, seed_block, sizeof(seed_block));
+
+        if (has_sig) {
+            uint32_t sig_end = footer_addr;
+            if (!brcm_alloc_rtlv(dev, min_bound, &footer_addr, BRCM_FW_SIG_MAGIC, sig_len)) {
+                return BRCM_ERR_NO_SPACE;
+            }
+            uint32_t sig_start = footer_addr;
+            size_t sig_aligned = (sig_len + 3U) & ~3U;
+            brcm_tcm_write(dev, sig_start, sig_data, sig_len);
+            if (sig_aligned > sig_len) {
+                brcm_tcm_zero(dev, sig_start + (uint32_t)sig_len, sig_aligned - sig_len);
+            }
+
+            uint32_t vstatus_end = footer_addr;
+            if (!brcm_alloc_rtlv(dev, min_bound, &footer_addr,
+                                 BRCM_VSTATUS_MAGIC, BRCM_VSTATUS_SIZE)) {
+                return BRCM_ERR_NO_SPACE;
+            }
+            uint32_t vstatus_start = footer_addr;
+            brcm_tcm_zero(dev, vstatus_start, BRCM_VSTATUS_SIZE);
+
+            if (!brcm_alloc_rtlv(dev, min_bound, &footer_addr,
+                                 BRCM_MEMMAP_MAGIC, BRCM_FW_MEMMAP_WIRE_SIZE)) {
+                return BRCM_ERR_NO_SPACE;
+            }
+            uint8_t memmap[BRCM_FW_MEMMAP_WIRE_SIZE];
+            brcm_memzero(memmap, sizeof(memmap));
+            /* Struct brcmf_fw_memmap regions (88B): vstatus@32, fw@40, sig@48, heap@56 */
+            brcm_put_le32(memmap + 32U, vstatus_start);
+            brcm_put_le32(memmap + 36U, vstatus_end);
+            brcm_put_le32(memmap + 40U, fw_bar2_off);
+            brcm_put_le32(memmap + 44U, fw_end);
+            brcm_put_le32(memmap + 48U, sig_start);
+            brcm_put_le32(memmap + 52U, sig_end);
+            brcm_put_le32(memmap + 56U, heap_start);
+            brcm_put_le32(memmap + 60U, heap_end);
+            brcm_tcm_write(dev, footer_addr, memmap, sizeof(memmap));
+
+            if (!brcm_alloc_rtlv(dev, min_bound, &footer_addr, BRCM_END_MAGIC, 0U)) {
+                return BRCM_ERR_NO_SPACE;
+            }
+
+            if (footer_addr > fw_end) {
+                brcm_tcm_zero(dev, fw_end, (size_t)(footer_addr - fw_end));
+            }
+            dev->skip_reset_vector = true;
+        }
     }
 
     if (dev->ops->barrier != NULL) {
         dev->ops->barrier(dev->ops_ctx);
     }
 
-    /* 4. Release ARM core (writes fw->reset_vec_word to BAR2+0 per brcmf_pcie_buscore_activate) */
+    /* 4. Release ARM core (skips BAR2+0 write when skip_reset_vector / ROM-at-0 is active) */
     st = brcm_chip_start_fw(dev, fw->reset_vec_word);
     if (st != BRCM_OK) {
         return st;
@@ -835,6 +955,17 @@ brcm_status_t brcm_fw_upload_and_boot(brcm_device_t           *dev,
     return st;
 }
 
+brcm_status_t brcm_fw_upload_and_boot(brcm_device_t           *dev,
+                                      const brcm_fw_image_t   *fw,
+                                      const uint8_t           *nvram_blob,
+                                      size_t                   nvram_len,
+                                      uint32_t                 poll_limit,
+                                      brcm_pcie_shared_info_t *out_shared)
+{
+    return brcm_fw_upload_and_boot_ex(dev, fw, nvram_blob, nvram_len,
+                                      NULL, 0U, poll_limit, out_shared);
+}
+
 const char *brcm_fw_chip_prefix(uint16_t chip_id)
 {
     switch (chip_id) {
@@ -851,6 +982,7 @@ const char *brcm_fw_chip_prefix(uint16_t chip_id)
 
 static const char * const k_brcm_4388_codenames[BRCM_4388_CODENAME_COUNT] = {
     "hostomel",
+    "kos",
     "bali",
     "bally",
     "kyiv",
@@ -981,8 +1113,10 @@ static const char *brcm_4388_smbios_hint(const char *smbios_product,
             brcm_ascii_istarts_with(smbios_sku, "j513")) {
             return "bali";
         }
+        if (brcm_ascii_istarts_with(smbios_sku, "j715")) {
+            return "kos";
+        }
         if (brcm_ascii_istarts_with(smbios_sku, "j615") ||
-            brcm_ascii_istarts_with(smbios_sku, "j715") ||
             brcm_ascii_istarts_with(smbios_sku, "j515")) {
             return "bally";
         }
@@ -1019,8 +1153,10 @@ static const char *brcm_4388_smbios_hint(const char *smbios_product,
             brcm_ascii_ieq(smbios_product, "Mac15,12")) {
             return "bali";
         }
-        if (brcm_ascii_ieq(smbios_product, "Mac16,13") ||
-            brcm_ascii_ieq(smbios_product, "Mac15,13")) {
+        if (brcm_ascii_ieq(smbios_product, "Mac16,13")) {
+            return "kos";
+        }
+        if (brcm_ascii_ieq(smbios_product, "Mac15,13")) {
             return "bally";
         }
         if (brcm_ascii_ieq(smbios_product, "Mac16,2") ||
@@ -1156,6 +1292,75 @@ static bool brcm_probe_fmt_5(
     return false;
 }
 
+static bool brcm_probe_4388_blob_for_codename(
+    brcm_fw_blob_kind_t   kind,
+    const char           *c,
+    brcm_fw_path_probe_fn probe_fn,
+    void                 *probe_ctx,
+    char                 *out_matched,
+    size_t                out_cap)
+{
+    switch (kind) {
+    case BRCM_FW_BLOB_WLAN_FW:
+        return brcm_probe_fmt_1("AppleWlanBt\\firmware\\brcm\\brcmfmac4388c2-pcie.apple,", c, ".bin", probe_fn, probe_ctx, out_matched, out_cap) ||
+               brcm_probe_fmt_1("AppleWlanBt\\firmware\\brcm\\brcmfmac4388c2-pcie.apple,", c, ".trx", probe_fn, probe_ctx, out_matched, out_cap) ||
+               brcm_probe_fmt_1("brcm\\brcmfmac4388c2-pcie.apple,", c, ".bin", probe_fn, probe_ctx, out_matched, out_cap) ||
+               brcm_probe_fmt_1("brcm\\brcmfmac4388c2-pcie.apple,", c, ".trx", probe_fn, probe_ctx, out_matched, out_cap) ||
+               brcm_probe_fmt_1("AppleFirmware\\brcmfmac4388c2-pcie.apple,", c, ".trx", probe_fn, probe_ctx, out_matched, out_cap) ||
+               brcm_probe_fmt_5("AppleWlanBt\\firmware\\host-active-bcm4388c2-", c, "\\wifi\\C-4388__s-C2\\", c, ".trx", probe_fn, probe_ctx, out_matched, out_cap) ||
+               brcm_probe_fmt_5("AppleWlanBt\\firmware\\bcm4388-c2\\wifi\\C-4388__s-C2\\", c, "", "", ".trx", probe_fn, probe_ctx, out_matched, out_cap);
+
+    case BRCM_FW_BLOB_WLAN_SIG:
+        return brcm_probe_fmt_1("AppleWlanBt\\firmware\\brcm\\brcmfmac4388c2-pcie.apple,", c, ".sig", probe_fn, probe_ctx, out_matched, out_cap) ||
+               brcm_probe_fmt_1("brcm\\brcmfmac4388c2-pcie.apple,", c, ".sig", probe_fn, probe_ctx, out_matched, out_cap) ||
+               brcm_probe_fmt_1("AppleFirmware\\brcmfmac4388c2-pcie.apple,", c, ".sig", probe_fn, probe_ctx, out_matched, out_cap) ||
+               brcm_probe_fmt_5("AppleWlanBt\\firmware\\host-active-bcm4388c2-", c, "\\wifi\\C-4388__s-C2\\", c, ".sig", probe_fn, probe_ctx, out_matched, out_cap) ||
+               brcm_probe_fmt_5("AppleWlanBt\\firmware\\bcm4388-c2\\wifi\\C-4388__s-C2\\", c, "", "", ".sig", probe_fn, probe_ctx, out_matched, out_cap);
+
+    case BRCM_FW_BLOB_WLAN_NVRAM:
+        return brcm_probe_fmt_1("AppleWlanBt\\firmware\\brcm\\brcmfmac4388c2-pcie.apple,", c, ".txt", probe_fn, probe_ctx, out_matched, out_cap) ||
+               brcm_probe_fmt_1("brcm\\brcmfmac4388c2-pcie.apple,", c, ".txt", probe_fn, probe_ctx, out_matched, out_cap) ||
+               brcm_probe_fmt_1("AppleFirmware\\brcmfmac4388c2-pcie.apple,", c, ".txt", probe_fn, probe_ctx, out_matched, out_cap) ||
+               brcm_probe_fmt_5("AppleWlanBt\\firmware\\host-active-bcm4388c2-", c, "\\wifi\\C-4388__s-C2\\P-", c, "_M-WLMT_V-u__m-4.9.txt", probe_fn, probe_ctx, out_matched, out_cap) ||
+               brcm_probe_fmt_5("AppleWlanBt\\firmware\\bcm4388-c2\\wifi\\C-4388__s-C2\\P-", c, "", "", "_M-WLMT_V-u__m-4.9.txt", probe_fn, probe_ctx, out_matched, out_cap);
+
+    case BRCM_FW_BLOB_WLAN_CLM:
+        return brcm_probe_fmt_1("AppleWlanBt\\firmware\\brcm\\brcmfmac4388c2-pcie.apple,", c, ".clmb", probe_fn, probe_ctx, out_matched, out_cap) ||
+               brcm_probe_fmt_1("AppleWlanBt\\firmware\\brcm\\brcmfmac4388c2-pcie.apple,", c, ".clm_blob", probe_fn, probe_ctx, out_matched, out_cap) ||
+               brcm_probe_fmt_1("brcm\\brcmfmac4388c2-pcie.apple,", c, ".clmb", probe_fn, probe_ctx, out_matched, out_cap) ||
+               brcm_probe_fmt_1("brcm\\brcmfmac4388c2-pcie.apple,", c, ".clm_blob", probe_fn, probe_ctx, out_matched, out_cap) ||
+               brcm_probe_fmt_1("AppleFirmware\\brcmfmac4388c2-pcie.apple,", c, ".clmb", probe_fn, probe_ctx, out_matched, out_cap) ||
+               brcm_probe_fmt_5("AppleWlanBt\\firmware\\host-active-bcm4388c2-", c, "\\wifi\\C-4388__s-C2\\", c, ".clmb", probe_fn, probe_ctx, out_matched, out_cap) ||
+               brcm_probe_fmt_5("AppleWlanBt\\firmware\\bcm4388-c2\\wifi\\C-4388__s-C2\\", c, "", "", ".clmb", probe_fn, probe_ctx, out_matched, out_cap);
+
+    case BRCM_FW_BLOB_WLAN_TXCAP:
+        return brcm_probe_fmt_1("AppleWlanBt\\firmware\\brcm\\brcmfmac4388c2-pcie.apple,", c, ".txcb", probe_fn, probe_ctx, out_matched, out_cap) ||
+               brcm_probe_fmt_1("AppleWlanBt\\firmware\\brcm\\brcmfmac4388c2-pcie.apple,", c, ".txcap_blob", probe_fn, probe_ctx, out_matched, out_cap) ||
+               brcm_probe_fmt_1("brcm\\brcmfmac4388c2-pcie.apple,", c, ".txcb", probe_fn, probe_ctx, out_matched, out_cap) ||
+               brcm_probe_fmt_1("brcm\\brcmfmac4388c2-pcie.apple,", c, ".txcap_blob", probe_fn, probe_ctx, out_matched, out_cap) ||
+               brcm_probe_fmt_1("AppleFirmware\\brcmfmac4388c2-pcie.apple,", c, ".txcb", probe_fn, probe_ctx, out_matched, out_cap) ||
+               brcm_probe_fmt_5("AppleWlanBt\\firmware\\host-active-bcm4388c2-", c, "\\wifi\\C-4388__s-C2\\", c, ".txcb", probe_fn, probe_ctx, out_matched, out_cap) ||
+               brcm_probe_fmt_5("AppleWlanBt\\firmware\\bcm4388-c2\\wifi\\C-4388__s-C2\\", c, "", "", ".txcb", probe_fn, probe_ctx, out_matched, out_cap);
+
+    case BRCM_FW_BLOB_BT_FW:
+        return brcm_probe_fmt_1("brcm\\brcmbt4388c2-apple,", c, "-u.bin", probe_fn, probe_ctx, out_matched, out_cap) ||
+               brcm_probe_fmt_1("AppleWlanBt\\firmware\\brcm\\brcmbt4388c2-apple,", c, "-u.bin", probe_fn, probe_ctx, out_matched, out_cap) ||
+               brcm_probe_fmt_1("brcm\\brcmbt4388c2-apple,", c, ".bin", probe_fn, probe_ctx, out_matched, out_cap) ||
+               brcm_probe_fmt_1("AppleWlanBt\\firmware\\brcm\\brcmbt4388c2-apple,", c, ".bin", probe_fn, probe_ctx, out_matched, out_cap) ||
+               brcm_probe_fmt_1("brcm\\brcmfmac4388c2-pcie.apple,", c, ".bin", probe_fn, probe_ctx, out_matched, out_cap) ||
+               brcm_probe_fmt_1("AppleFirmware\\brcmfmac4388c2-pcie.apple,", c, ".bin", probe_fn, probe_ctx, out_matched, out_cap);
+
+    case BRCM_FW_BLOB_BT_PTB:
+        return brcm_probe_fmt_1("brcm\\brcmbt4388c2-apple,", c, "-u.ptb", probe_fn, probe_ctx, out_matched, out_cap) ||
+               brcm_probe_fmt_1("AppleWlanBt\\firmware\\brcm\\brcmbt4388c2-apple,", c, "-u.ptb", probe_fn, probe_ctx, out_matched, out_cap) ||
+               brcm_probe_fmt_1("brcm\\brcmbt4388c2-apple,", c, ".ptb", probe_fn, probe_ctx, out_matched, out_cap) ||
+               brcm_probe_fmt_1("AppleWlanBt\\firmware\\brcm\\brcmbt4388c2-apple,", c, ".ptb", probe_fn, probe_ctx, out_matched, out_cap) ||
+               brcm_probe_fmt_1("brcm\\brcmfmac4388c2-pcie.apple,", c, ".ptb", probe_fn, probe_ctx, out_matched, out_cap) ||
+               brcm_probe_fmt_1("AppleFirmware\\brcmfmac4388c2-pcie.apple,", c, ".ptb", probe_fn, probe_ctx, out_matched, out_cap);
+    }
+    return false;
+}
+
 bool brcm_fw_find_4388_candidate(
     brcm_fw_blob_kind_t   kind,
     const char           *reg_codename,
@@ -1183,131 +1388,19 @@ bool brcm_fw_find_4388_candidate(
     /* Phase 1: Codename-specific extracted & native paths in priority order */
     for (size_t i = 0U; i < n_codes; i++) {
         const char *c = codenames[i];
-        switch (kind) {
-        case BRCM_FW_BLOB_WLAN_FW:
-            if (brcm_probe_fmt_1("AppleWlanBt\\firmware\\brcm\\brcmfmac4388c2-pcie.apple,", c, ".bin", probe_fn, probe_ctx, out_matched, out_cap) ||
-                brcm_probe_fmt_1("AppleWlanBt\\firmware\\brcm\\brcmfmac4388c2-pcie.apple,", c, ".trx", probe_fn, probe_ctx, out_matched, out_cap) ||
-                brcm_probe_fmt_1("brcm\\brcmfmac4388c2-pcie.apple,", c, ".bin", probe_fn, probe_ctx, out_matched, out_cap) ||
-                brcm_probe_fmt_1("brcm\\brcmfmac4388c2-pcie.apple,", c, ".trx", probe_fn, probe_ctx, out_matched, out_cap) ||
-                brcm_probe_fmt_1("AppleFirmware\\brcmfmac4388c2-pcie.apple,", c, ".trx", probe_fn, probe_ctx, out_matched, out_cap) ||
-                brcm_probe_fmt_5("AppleWlanBt\\firmware\\host-active-bcm4388c2-", c, "\\wifi\\C-4388__s-C2\\", c, ".trx", probe_fn, probe_ctx, out_matched, out_cap) ||
-                brcm_probe_fmt_5("AppleWlanBt\\firmware\\bcm4388-c2\\wifi\\C-4388__s-C2\\", c, "", "", ".trx", probe_fn, probe_ctx, out_matched, out_cap)) {
-                return true;
-            }
-            break;
-
-        case BRCM_FW_BLOB_WLAN_NVRAM:
-            if (brcm_probe_fmt_1("AppleWlanBt\\firmware\\brcm\\brcmfmac4388c2-pcie.apple,", c, ".txt", probe_fn, probe_ctx, out_matched, out_cap) ||
-                brcm_probe_fmt_1("brcm\\brcmfmac4388c2-pcie.apple,", c, ".txt", probe_fn, probe_ctx, out_matched, out_cap) ||
-                brcm_probe_fmt_1("AppleFirmware\\brcmfmac4388c2-pcie.apple,", c, ".txt", probe_fn, probe_ctx, out_matched, out_cap) ||
-                brcm_probe_fmt_5("AppleWlanBt\\firmware\\host-active-bcm4388c2-", c, "\\wifi\\C-4388__s-C2\\P-", c, "_M-WLMT_V-u__m-4.9.txt", probe_fn, probe_ctx, out_matched, out_cap) ||
-                brcm_probe_fmt_5("AppleWlanBt\\firmware\\bcm4388-c2\\wifi\\C-4388__s-C2\\P-", c, "", "", "_M-WLMT_V-u__m-4.9.txt", probe_fn, probe_ctx, out_matched, out_cap)) {
-                return true;
-            }
-            break;
-
-        case BRCM_FW_BLOB_WLAN_CLM:
-            if (brcm_probe_fmt_1("AppleWlanBt\\firmware\\brcm\\brcmfmac4388c2-pcie.apple,", c, ".clmb", probe_fn, probe_ctx, out_matched, out_cap) ||
-                brcm_probe_fmt_1("AppleWlanBt\\firmware\\brcm\\brcmfmac4388c2-pcie.apple,", c, ".clm_blob", probe_fn, probe_ctx, out_matched, out_cap) ||
-                brcm_probe_fmt_1("brcm\\brcmfmac4388c2-pcie.apple,", c, ".clmb", probe_fn, probe_ctx, out_matched, out_cap) ||
-                brcm_probe_fmt_1("brcm\\brcmfmac4388c2-pcie.apple,", c, ".clm_blob", probe_fn, probe_ctx, out_matched, out_cap) ||
-                brcm_probe_fmt_1("AppleFirmware\\brcmfmac4388c2-pcie.apple,", c, ".clmb", probe_fn, probe_ctx, out_matched, out_cap) ||
-                brcm_probe_fmt_5("AppleWlanBt\\firmware\\host-active-bcm4388c2-", c, "\\wifi\\C-4388__s-C2\\", c, ".clmb", probe_fn, probe_ctx, out_matched, out_cap) ||
-                brcm_probe_fmt_5("AppleWlanBt\\firmware\\bcm4388-c2\\wifi\\C-4388__s-C2\\", c, "", "", ".clmb", probe_fn, probe_ctx, out_matched, out_cap)) {
-                return true;
-            }
-            break;
-
-        case BRCM_FW_BLOB_WLAN_TXCAP:
-            if (brcm_probe_fmt_1("AppleWlanBt\\firmware\\brcm\\brcmfmac4388c2-pcie.apple,", c, ".txcb", probe_fn, probe_ctx, out_matched, out_cap) ||
-                brcm_probe_fmt_1("AppleWlanBt\\firmware\\brcm\\brcmfmac4388c2-pcie.apple,", c, ".txcap_blob", probe_fn, probe_ctx, out_matched, out_cap) ||
-                brcm_probe_fmt_1("brcm\\brcmfmac4388c2-pcie.apple,", c, ".txcb", probe_fn, probe_ctx, out_matched, out_cap) ||
-                brcm_probe_fmt_1("brcm\\brcmfmac4388c2-pcie.apple,", c, ".txcap_blob", probe_fn, probe_ctx, out_matched, out_cap) ||
-                brcm_probe_fmt_1("AppleFirmware\\brcmfmac4388c2-pcie.apple,", c, ".txcb", probe_fn, probe_ctx, out_matched, out_cap) ||
-                brcm_probe_fmt_5("AppleWlanBt\\firmware\\host-active-bcm4388c2-", c, "\\wifi\\C-4388__s-C2\\", c, ".txcb", probe_fn, probe_ctx, out_matched, out_cap) ||
-                brcm_probe_fmt_5("AppleWlanBt\\firmware\\bcm4388-c2\\wifi\\C-4388__s-C2\\", c, "", "", ".txcb", probe_fn, probe_ctx, out_matched, out_cap)) {
-                return true;
-            }
-            break;
-
-        case BRCM_FW_BLOB_BT_FW:
-            if (brcm_probe_fmt_1("brcm\\brcmbt4388c2-apple,", c, "-u.bin", probe_fn, probe_ctx, out_matched, out_cap) ||
-                brcm_probe_fmt_1("AppleWlanBt\\firmware\\brcm\\brcmbt4388c2-apple,", c, "-u.bin", probe_fn, probe_ctx, out_matched, out_cap) ||
-                brcm_probe_fmt_1("brcm\\brcmbt4388c2-apple,", c, ".bin", probe_fn, probe_ctx, out_matched, out_cap) ||
-                brcm_probe_fmt_1("AppleWlanBt\\firmware\\brcm\\brcmbt4388c2-apple,", c, ".bin", probe_fn, probe_ctx, out_matched, out_cap) ||
-                brcm_probe_fmt_1("brcm\\brcmfmac4388c2-pcie.apple,", c, ".bin", probe_fn, probe_ctx, out_matched, out_cap) ||
-                brcm_probe_fmt_1("AppleFirmware\\brcmfmac4388c2-pcie.apple,", c, ".bin", probe_fn, probe_ctx, out_matched, out_cap)) {
-                return true;
-            }
-            break;
-
-        case BRCM_FW_BLOB_BT_PTB:
-            if (brcm_probe_fmt_1("brcm\\brcmbt4388c2-apple,", c, "-u.ptb", probe_fn, probe_ctx, out_matched, out_cap) ||
-                brcm_probe_fmt_1("AppleWlanBt\\firmware\\brcm\\brcmbt4388c2-apple,", c, "-u.ptb", probe_fn, probe_ctx, out_matched, out_cap) ||
-                brcm_probe_fmt_1("brcm\\brcmbt4388c2-apple,", c, ".ptb", probe_fn, probe_ctx, out_matched, out_cap) ||
-                brcm_probe_fmt_1("AppleWlanBt\\firmware\\brcm\\brcmbt4388c2-apple,", c, ".ptb", probe_fn, probe_ctx, out_matched, out_cap) ||
-                brcm_probe_fmt_1("brcm\\brcmfmac4388c2-pcie.apple,", c, ".ptb", probe_fn, probe_ctx, out_matched, out_cap) ||
-                brcm_probe_fmt_1("AppleFirmware\\brcmfmac4388c2-pcie.apple,", c, ".ptb", probe_fn, probe_ctx, out_matched, out_cap)) {
-                return true;
-            }
-            break;
+        if (brcm_probe_4388_blob_for_codename(kind, c, probe_fn, probe_ctx,
+                                              out_matched, out_cap)) {
+            return true;
+        }
+        /* Match Apple M4 Mac16,13 / J715 module-instance "-X0" sibling immediately after "kos" */
+        if (brcm_ascii_ieq(c, "kos") &&
+            brcm_probe_4388_blob_for_codename(kind, "kos-X0", probe_fn, probe_ctx,
+                                              out_matched, out_cap)) {
+            return true;
         }
     }
 
-    /* Phase 1b: Live Apple M4 Mac16,13 / J715AP module-instance ("kos" / "kos-X0") fallback */
-    {
-        static const char * const k_m4_mod_instances[] = { "kos", "kos-X0" };
-        for (size_t i = 0U; i < (sizeof(k_m4_mod_instances) / sizeof(k_m4_mod_instances[0])); i++) {
-            const char *c = k_m4_mod_instances[i];
-            switch (kind) {
-            case BRCM_FW_BLOB_WLAN_FW:
-                if (brcm_probe_fmt_1("AppleWlanBt\\firmware\\brcm\\brcmfmac4388c2-pcie.apple,", c, ".bin", probe_fn, probe_ctx, out_matched, out_cap) ||
-                    brcm_probe_fmt_1("AppleWlanBt\\firmware\\brcm\\brcmfmac4388c2-pcie.apple,", c, ".trx", probe_fn, probe_ctx, out_matched, out_cap) ||
-                    brcm_probe_fmt_1("brcm\\brcmfmac4388c2-pcie.apple,", c, ".bin", probe_fn, probe_ctx, out_matched, out_cap) ||
-                    brcm_probe_fmt_5("AppleWlanBt\\firmware\\bcm4388-c2\\wifi\\C-4388__s-C2\\", c, "", "", ".trx", probe_fn, probe_ctx, out_matched, out_cap)) {
-                    return true;
-                }
-                break;
-            case BRCM_FW_BLOB_WLAN_NVRAM:
-                if (brcm_probe_fmt_1("AppleWlanBt\\firmware\\brcm\\brcmfmac4388c2-pcie.apple,", c, ".txt", probe_fn, probe_ctx, out_matched, out_cap) ||
-                    brcm_probe_fmt_1("brcm\\brcmfmac4388c2-pcie.apple,", c, ".txt", probe_fn, probe_ctx, out_matched, out_cap) ||
-                    brcm_probe_fmt_5("AppleWlanBt\\firmware\\bcm4388-c2\\wifi\\C-4388__s-C2\\P-", c, "", "", "_M-WLMT_V-u__m-4.9.txt", probe_fn, probe_ctx, out_matched, out_cap)) {
-                    return true;
-                }
-                break;
-            case BRCM_FW_BLOB_WLAN_CLM:
-                if (brcm_probe_fmt_1("AppleWlanBt\\firmware\\brcm\\brcmfmac4388c2-pcie.apple,", c, ".clmb", probe_fn, probe_ctx, out_matched, out_cap) ||
-                    brcm_probe_fmt_1("AppleWlanBt\\firmware\\brcm\\brcmfmac4388c2-pcie.apple,", c, ".clm_blob", probe_fn, probe_ctx, out_matched, out_cap) ||
-                    brcm_probe_fmt_1("brcm\\brcmfmac4388c2-pcie.apple,", c, ".clmb", probe_fn, probe_ctx, out_matched, out_cap)) {
-                    return true;
-                }
-                break;
-            case BRCM_FW_BLOB_WLAN_TXCAP:
-                if (brcm_probe_fmt_1("AppleWlanBt\\firmware\\brcm\\brcmfmac4388c2-pcie.apple,", c, ".txcb", probe_fn, probe_ctx, out_matched, out_cap) ||
-                    brcm_probe_fmt_1("AppleWlanBt\\firmware\\brcm\\brcmfmac4388c2-pcie.apple,", c, ".txcap_blob", probe_fn, probe_ctx, out_matched, out_cap) ||
-                    brcm_probe_fmt_1("brcm\\brcmfmac4388c2-pcie.apple,", c, ".txcb", probe_fn, probe_ctx, out_matched, out_cap)) {
-                    return true;
-                }
-                break;
-            case BRCM_FW_BLOB_BT_FW:
-                if (brcm_probe_fmt_1("brcm\\brcmbt4388c2-apple,", c, "-u.bin", probe_fn, probe_ctx, out_matched, out_cap) ||
-                    brcm_probe_fmt_1("AppleWlanBt\\firmware\\brcm\\brcmbt4388c2-apple,", c, "-u.bin", probe_fn, probe_ctx, out_matched, out_cap) ||
-                    brcm_probe_fmt_1("brcm\\brcmbt4388c2-apple,", c, ".bin", probe_fn, probe_ctx, out_matched, out_cap)) {
-                    return true;
-                }
-                break;
-            case BRCM_FW_BLOB_BT_PTB:
-                if (brcm_probe_fmt_1("brcm\\brcmbt4388c2-apple,", c, "-u.ptb", probe_fn, probe_ctx, out_matched, out_cap) ||
-                    brcm_probe_fmt_1("AppleWlanBt\\firmware\\brcm\\brcmbt4388c2-apple,", c, "-u.ptb", probe_fn, probe_ctx, out_matched, out_cap) ||
-                    brcm_probe_fmt_1("brcm\\brcmbt4388c2-apple,", c, ".ptb", probe_fn, probe_ctx, out_matched, out_cap)) {
-                    return true;
-                }
-                break;
-            }
-        }
-    }
-
-    /* Phase 2: Generic brcmfmac4388c2-pcie.* / brcmbt4388c2-pcie.* fallbacks */
+    /* Phase 2: Generic brcmfmac4388c2-pcie.* / brcmbt4388c2-* fallbacks */
     static const char * const k_gen_wlan_fw[] = {
         "AppleWlanBt\\firmware\\brcm\\brcmfmac4388c2-pcie.bin",
         "AppleWlanBt\\firmware\\brcm\\brcmfmac4388c2-pcie.trx",
@@ -1316,6 +1409,11 @@ bool brcm_fw_find_4388_candidate(
         "brcm\\brcmfmac4388c2-pcie.trx",
         "brcm\\brcmfmac4388a2-pcie.bin",
         "AppleFirmware\\brcmfmac4388c2-pcie.trx"
+    };
+    static const char * const k_gen_wlan_sig[] = {
+        "AppleWlanBt\\firmware\\brcm\\brcmfmac4388c2-pcie.sig",
+        "brcm\\brcmfmac4388c2-pcie.sig",
+        "AppleFirmware\\brcmfmac4388c2-pcie.sig"
     };
     static const char * const k_gen_wlan_nvram[] = {
         "AppleWlanBt\\firmware\\brcm\\brcmfmac4388c2-pcie.txt",
@@ -1339,6 +1437,8 @@ bool brcm_fw_find_4388_candidate(
     static const char * const k_gen_bt_fw[] = {
         "brcm\\brcmbt4388c2-pcie.bin",
         "AppleWlanBt\\firmware\\brcm\\brcmbt4388c2-pcie.bin",
+        "brcm\\brcmbt4388c2-apple.bin",
+        "AppleWlanBt\\firmware\\brcm\\brcmbt4388c2-apple.bin",
         "brcm\\brcmfmac4388c2-pcie.hcd",
         "AppleWlanBt\\firmware\\brcm\\brcmfmac4388c2-pcie.hcd",
         "AppleFirmware\\brcmfmac4388c2-pcie.hcd"
@@ -1346,6 +1446,8 @@ bool brcm_fw_find_4388_candidate(
     static const char * const k_gen_bt_ptb[] = {
         "brcm\\brcmbt4388c2-pcie.ptb",
         "AppleWlanBt\\firmware\\brcm\\brcmbt4388c2-pcie.ptb",
+        "brcm\\brcmbt4388c2-apple.ptb",
+        "AppleWlanBt\\firmware\\brcm\\brcmbt4388c2-apple.ptb",
         "brcm\\brcmfmac4388c2-pcie.ptb",
         "AppleWlanBt\\firmware\\brcm\\brcmfmac4388c2-pcie.ptb",
         "AppleFirmware\\brcmfmac4388c2-pcie.ptb"
@@ -1357,6 +1459,10 @@ bool brcm_fw_find_4388_candidate(
     case BRCM_FW_BLOB_WLAN_FW:
         gen = k_gen_wlan_fw;
         gen_cnt = sizeof(k_gen_wlan_fw) / sizeof(k_gen_wlan_fw[0]);
+        break;
+    case BRCM_FW_BLOB_WLAN_SIG:
+        gen = k_gen_wlan_sig;
+        gen_cnt = sizeof(k_gen_wlan_sig) / sizeof(k_gen_wlan_sig[0]);
         break;
     case BRCM_FW_BLOB_WLAN_NVRAM:
         gen = k_gen_wlan_nvram;
@@ -1461,8 +1567,9 @@ brcm_status_t brcm_fw_stage_and_boot(brcm_device_t           *dev,
         return st;
     }
 
-    st = brcm_fw_upload_and_boot(dev, &fw_img, bundle->nvram_scratch, nv_len,
-                                 poll_limit, out_shared);
+    st = brcm_fw_upload_and_boot_ex(dev, &fw_img, bundle->nvram_scratch, nv_len,
+                                    bundle->sig_data, bundle->sig_len,
+                                    poll_limit, out_shared);
     if (st != BRCM_OK) {
         if (out_diag != NULL) {
             out_diag->state       = (st == BRCM_ERR_TIMEOUT) ? BRCM_FW_STATE_BOOT_TIMEOUT
@@ -1496,12 +1603,13 @@ brcm_status_t brcm_fw_stage_and_boot(brcm_device_t           *dev,
     if (out_diag != NULL) {
         out_diag->fwid          = out_shared->fwid;
         out_diag->quirk_patches = out_shared->quirk_patches;
+        out_diag->has_sig       = (bundle->sig_data != NULL && bundle->sig_len > 0U);
         out_diag->has_clm       = clm_ok;
-        out_diag->has_txcap   = txcap_ok;
-        out_diag->clm_desc    = clm_desc;
-        out_diag->txcap_desc  = txcap_desc;
-        out_diag->state       = clm_ok ? BRCM_FW_STATE_READY : BRCM_FW_STATE_READY_NO_CLM;
-        out_diag->last_status = BRCM_OK;
+        out_diag->has_txcap     = txcap_ok;
+        out_diag->clm_desc      = clm_desc;
+        out_diag->txcap_desc    = txcap_desc;
+        out_diag->state         = clm_ok ? BRCM_FW_STATE_READY : BRCM_FW_STATE_READY_NO_CLM;
+        out_diag->last_status   = BRCM_OK;
     }
 
     return BRCM_OK;

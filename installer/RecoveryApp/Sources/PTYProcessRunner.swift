@@ -138,6 +138,7 @@ enum PTYProcessRunner {
         var allOutput = ""
         var recentTail = ""
         var lineBuffer = ""
+        var flushedPartialClean = ""
 
         var confirmSent = 0
         var usernameSent = 0
@@ -169,15 +170,59 @@ enum PTYProcessRunner {
             }
         }
 
+        func waitForEchoDisabled(maxWaitMs: Int = 350) {
+            // kmutil/bputil print "Password: " before getpass()/readpassphrase() calls tcsetattr(TCSAFLUSH).
+            // Wait briefly for ECHO to drop so the password is never flushed or echoed back.
+            let end = Date().addingTimeInterval(Double(maxWaitMs) / 1000.0)
+            while Date() < end {
+                var term = termios()
+                if tcgetattr(masterFD, &term) == 0 {
+                    if (term.c_lflag & tcflag_t(ECHO | ECHONL)) == 0 {
+                        return
+                    }
+                } else {
+                    return
+                }
+                usleep(10_000)
+            }
+        }
+
         func flushCompleteLines() {
             while let nlRange = lineBuffer.range(of: "\n") {
-                let line = String(lineBuffer[..<nlRange.lowerBound])
-                    .replacingOccurrences(of: "\r", with: "")
+                let rawLine = String(lineBuffer[..<nlRange.lowerBound])
                 lineBuffer.removeSubrange(..<nlRange.upperBound)
-                let clean = scrubSecrets(line, password: password)
-                if !clean.isEmpty {
-                    onLogChunk?(clean)
+                let cleanFull = scrubSecrets(
+                    rawLine.replacingOccurrences(of: "\r", with: ""),
+                    password: password
+                )
+                let delta: String
+                if !flushedPartialClean.isEmpty && cleanFull.hasPrefix(flushedPartialClean) {
+                    delta = String(cleanFull.dropFirst(flushedPartialClean.count))
+                } else {
+                    delta = cleanFull
                 }
+                flushedPartialClean = ""
+                if !delta.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                    onLogChunk?(delta)
+                }
+            }
+        }
+
+        func flushPartialLine() {
+            guard !lineBuffer.isEmpty else { return }
+            let cleanFull = scrubSecrets(
+                lineBuffer.replacingOccurrences(of: "\r", with: ""),
+                password: password
+            )
+            let delta: String
+            if !flushedPartialClean.isEmpty && cleanFull.hasPrefix(flushedPartialClean) {
+                delta = String(cleanFull.dropFirst(flushedPartialClean.count))
+            } else {
+                delta = cleanFull
+            }
+            if !delta.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                onLogChunk?(delta)
+                flushedPartialClean = cleanFull
             }
         }
 
@@ -233,9 +278,13 @@ enum PTYProcessRunner {
                 break
             }
 
-            // Inspect recentTail for interactive prompts once output pauses >= 120ms
+            // Inspect recentTail for interactive prompts once output pauses >= 120ms,
+            // and flush incomplete lines (no trailing \n) to GUI log once quiet >= 250ms.
             let quietMs = Date().timeIntervalSince(lastDataAt) * 1000.0
             let sinceLastReplyMs = Date().timeIntervalSince(lastPromptRespondedAt) * 1000.0
+            if !childExited && quietMs >= 250.0 {
+                flushPartialLine()
+            }
             if !childExited && !recentTail.isEmpty && quietMs >= 120.0 && sinceLastReplyMs >= 250.0 {
                 let lowerTail = stripANSI(recentTail).lowercased()
 
@@ -243,9 +292,12 @@ enum PTYProcessRunner {
                 let authErrorDetected =
                     lowerTail.contains("invalid password")
                     || lowerTail.contains("incorrect password")
+                    || lowerTail.contains("wrong password")
+                    || lowerTail.contains("bad password")
                     || lowerTail.contains("authentication failed")
                     || lowerTail.contains("failed to authenticate")
                     || lowerTail.contains("unable to authenticate")
+                    || lowerTail.contains("unable to verify")
                     || lowerTail.contains("not authorized")
                     || lowerTail.contains("invalid username")
                     || lowerTail.contains("user not found")
@@ -254,6 +306,8 @@ enum PTYProcessRunner {
                    let pw = password, !pw.isEmpty,
                    !authErrorDetected,
                    passwordSent < maxPasswordPrompts {
+                    flushPartialLine()
+                    waitForEchoDisabled()
                     passwordSent += 1
                     lastPromptRespondedAt = Date()
                     recentTail = ""
@@ -262,11 +316,13 @@ enum PTYProcessRunner {
                           let user = username, !user.isEmpty,
                           !authErrorDetected,
                           usernameSent < 2 {
+                    flushPartialLine()
                     usernameSent += 1
                     lastPromptRespondedAt = Date()
                     recentTail = ""
                     writePTY(user + "\n")
                 } else if isConfirmationPrompt(lowerTail), confirmSent < 2 {
+                    flushPartialLine()
                     confirmSent += 1
                     lastPromptRespondedAt = Date()
                     recentTail = ""
@@ -275,9 +331,7 @@ enum PTYProcessRunner {
             }
         }
 
-        if !lineBuffer.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-            onLogChunk?(scrubSecrets(lineBuffer.replacingOccurrences(of: "\r", with: ""), password: password))
-        }
+        flushPartialLine()
 
         if !childExited {
             kill(pid, SIGTERM)
@@ -348,7 +402,7 @@ enum PTYProcessRunner {
         return lowerText.trimmingCharacters(in: .whitespacesAndNewlines)
     }
 
-    private static func isPasswordPrompt(_ lowerTail: String) -> Bool {
+    static func isPasswordPrompt(_ lowerTail: String) -> Bool {
         let last = lastNonEmptyLine(lowerTail)
         if last.contains("password") && last.hasSuffix(":") { return true }
         if last.contains("passphrase") && last.hasSuffix(":") { return true }
@@ -356,10 +410,13 @@ enum PTYProcessRunner {
         return false
     }
 
-    private static func isUsernamePrompt(_ lowerTail: String) -> Bool {
+    static func isUsernamePrompt(_ lowerTail: String) -> Bool {
         let last = lastNonEmptyLine(lowerTail)
         if last.contains("password") { return false }
-        if (last.contains("username") || last.contains("user name") || last.contains("short name")) && last.hasSuffix(":") {
+        if (last.contains("username")
+            || last.contains("user name")
+            || last.contains("short name")
+            || last.contains("authorized user")) && last.hasSuffix(":") {
             return true
         }
         if last.hasPrefix("enter username") || last.hasPrefix("enter user") {
@@ -368,9 +425,15 @@ enum PTYProcessRunner {
         return false
     }
 
-    private static func isConfirmationPrompt(_ lowerTail: String) -> Bool {
+    static func isConfirmationPrompt(_ lowerTail: String) -> Bool {
         let last = lastNonEmptyLine(lowerTail)
-        if last.contains("[y/n]") || last.contains("(y/n)") || last.contains("(yes/no)") {
+        if last.contains("(enter y or n)")
+            || last.contains("enter y or n")
+            || last.contains("(y or n)")
+            || last.contains("[y/n]")
+            || last.contains("(y/n)")
+            || last.contains("(yes/no)")
+            || last.contains("[yes/no]") {
             return true
         }
         if (last.contains("are you sure") || last.contains("wish to continue") || last.contains("proceed?")) &&

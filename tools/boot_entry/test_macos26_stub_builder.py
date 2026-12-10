@@ -892,7 +892,7 @@ def test_finalize_bless_verifies_vgid_and_atomically_arms_step2(tmp_path: Path):
         if cmd == ["/usr/sbin/bless", "--getBoot", "--plist"]:
             out = plistlib.dumps({"Boot Volume": "/dev/disk4s2"})
             return subprocess.CompletedProcess(cmd, 0, out, b"")
-        if cmd == ["/usr/sbin/diskutil", "info", "/dev/disk4s2", "-plist"]:
+        if cmd == ["/usr/sbin/diskutil", "info", "-plist", "/dev/disk4s2"]:
             out = plistlib.dumps({"APFSVolumeGroupID": stub_vgid})
             return subprocess.CompletedProcess(cmd, 0, out, b"")
         raise AssertionError(f"Unexpected command: {cmd}")
@@ -955,7 +955,7 @@ def test_finalize_bless_aborts_before_step2_on_vgid_mismatch_and_refuses_macos(t
             return subprocess.CompletedProcess(cmd, 0, b"", b"")
         if cmd == ["/usr/sbin/bless", "--getBoot", "--plist"]:
             return subprocess.CompletedProcess(cmd, 0, plistlib.dumps({"Boot Volume": "/dev/disk3s1"}), b"")
-        if cmd == ["/usr/sbin/diskutil", "info", "/dev/disk3s1", "-plist"]:
+        if cmd == ["/usr/sbin/diskutil", "info", "-plist", "/dev/disk3s1"]:
             return subprocess.CompletedProcess(cmd, 0, plistlib.dumps({"APFSVolumeGroupID": macos_vgid}), b"")
         raise AssertionError(cmd)
 
@@ -972,3 +972,50 @@ def test_finalize_bless_aborts_before_step2_on_vgid_mismatch_and_refuses_macos(t
     assert (cs / "SystemVersion.plist").is_file()
     assert (sys_dir / "IAPhysicalMedia-disabled.plist").is_file()
     assert not (sys_dir / ".IAPhysicalMedia").exists()
+
+
+def test_stage_recovery_app_strips_appledouble_and_writes_localized_fallback_strings(tmp_path: Path):
+    # 1. Scaffolded fallback mode writes Springboard-required en.lproj/InfoPlist.strings
+    sys_fallback = tmp_path / "StubFallback"
+    sys_fallback.mkdir()
+    res_fb = sb.stage_asiwin_recovery_assets(
+        sys_fallback,
+        vgid="11111111-2222-4333-8444-555555555555",
+        preboot_uuid="22222222-3333-4444-8555-666666666666",
+        stub_label="Windows 11",
+    )
+    assert res_fb["recovery_app_mode"] == "scaffolded_fallback"
+    fb_strings = (
+        sys_fallback / "AsiWin Recovery.app/Contents/Resources/en.lproj/InfoPlist.strings"
+    ).read_text("utf-8")
+    assert '"CFBundleDisplayName" = "AsiWin Recovery";' in fb_strings
+    fin_strings = (
+        sys_fallback / "Finish Installation.app/Contents/Resources/en.lproj/InfoPlist.strings"
+    ).read_text("utf-8")
+    assert '"CFBundleDisplayName" = "Finish Windows 11 Boot Setup";' in fin_strings
+
+    # 2. Copied mode skips AppleDouble ._* sidecars and restores executable permission bit
+    src_app = tmp_path / "src" / "AsiWin Recovery.app"
+    (src_app / "Contents/MacOS").mkdir(parents=True)
+    (src_app / "Contents/Info.plist").write_bytes(
+        plistlib.dumps({"CFBundleExecutable": "AsiWinRecovery", "CFBundleIconFile": "AppIcon.icns"})
+    )
+    exe = src_app / "Contents/MacOS/AsiWinRecovery"
+    exe.write_bytes(b"#!/bin/sh\necho ok\n")
+    os.chmod(exe, 0o644)  # Deliberately non-executable to test chmod restoration
+    (src_app / "Contents/MacOS/._AsiWinRecovery").write_bytes(b"\x00\x05\x16\x07" + b"\x00" * 60)
+
+    sys_copied = tmp_path / "StubCopied"
+    sys_copied.mkdir()
+    res_cp = sb.stage_asiwin_recovery_assets(
+        sys_copied,
+        vgid="11111111-2222-4333-8444-555555555555",
+        preboot_uuid="22222222-3333-4444-8555-666666666666",
+        stub_label="Windows 11",
+        recovery_app_src=src_app,
+    )
+    assert res_cp["recovery_app_mode"] == "copied"
+    dst_exe = sys_copied / "AsiWin Recovery.app/Contents/MacOS/AsiWinRecovery"
+    assert dst_exe.is_file()
+    assert dst_exe.stat().st_mode & 0o111
+    assert not (sys_copied / "AsiWin Recovery.app/Contents/MacOS/._AsiWinRecovery").exists()

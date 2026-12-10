@@ -1,7 +1,7 @@
 /* SPDX-License-Identifier: MIT
  *
  * asi_acpi.h — Freestanding C11 Dynamic Multi-SoC ACPI Table Generator
- * for Native Windows 11 ARM64 on Apple Silicon (M1 / M2 / M4 / M4 Pro / M4 Max).
+ * for Native Windows 11 ARM64 on Apple Silicon (M1 / M2 / M4 / M4 Max).
  *
  * Solves the static-table SKU limitation (e.g., 14-core vs 16-core T6041 M4 Max,
  * 2-cluster vs 3-cluster topologies, 36-bit vs 42-bit vGIC windows) by generating
@@ -89,21 +89,21 @@ typedef struct {
 #define ASI_GIC_MSI_SPI_COUNT      192u
 #define ASI_GIC_PLAT_XHCI1_SPI     704u /* usb-drd1: 704..707 */
 #define ASI_GIC_PLAT_XHCI2_SPI     708u /* usb-drd2: 708..711 */
-#define ASI_GIC_PLAT_ANS0_SPI      712u /* T8132/T6040/T6041/T6021 ANS2 (remapped from AIC >= 1004) */
-#define ASI_GIC_PLAT_COM0_SPI      713u /* T8132/T6040/T6041/T6021 UART0 (remapped from AIC >= 1046) */
-#define ASI_GIC_PLAT_AGX0_SPI      714u /* T8112/T8132/T6040/T6041 AGX0 GPU (outside MSI [512..703]) */
-#define ASI_GIC_PLAT_CAM0_SPI      715u /* T8132/T6040/T6041 CAM0 ISP (remapped from AIC3 646) */
+#define ASI_GIC_PLAT_ANS0_SPI      712u /* T8132 (AIC3 1018) / T6041 (AIC3 2583) ANS2 */
+#define ASI_GIC_PLAT_COM0_SPI      713u /* T8132 (AIC3 1046) / T6041 (AIC3 1559) UART0 */
+#define ASI_GIC_PLAT_AGX0_SPI      714u /* T8112 (AIC2 697) / T8132 (AIC3 975) AGX0 */
+#define ASI_GIC_PLAT_CAM0_SPI      715u /* T8132 (AIC3 369) / T6041 (AIC3 646) CAM0 */
 #define ASI_GIC_PLAT_GED0_SPI      716u /* EL2 Generic Event Device (ACPI0013) */
 #define ASI_GIC_PLAT_VUART0_SPI    717u /* EL2 Virtual ARM PL011 VUART0 (USB-C CDC-ACM bridge) */
 #define ASI_PLAT_VUART0_SPI        ASI_GIC_PLAT_VUART0_SPI
-#define ASI_GIC_PLAT_GFX_ASC_SPI   718u /* Reserved: AGX WDDM GFX-ASC mailbox (T8112/M4 SSDT) */
-#define ASI_GIC_PLAT_AVD0_SPI      719u /* T8112/T8132/T6040/T6041 MED0 AVD0 decoder */
-#define ASI_GIC_PLAT_AVE0_SPI      720u /* T8112/T8132/T6040/T6041 MED0 AVE0 encoder */
-#define ASI_GIC_PLAT_AJP0_SPI      721u /* T8112/T8132/T6040/T6041 MED0 AJP0/1 JPEG + DARTs */
-#define ASI_GIC_PLAT_ANE0_SPI      722u /* T8112/T8132/T6040/T6041 ANE0 Neural Engine */
-#define ASI_GIC_PLAT_AINP_SPI      723u /* T8132/T6021 AINP DockChannel-MTP (remapped from AIC >= 1020) */
-/* SPI 724u is kept for T8112 ANS0 1:1 passthrough */
-#define ASI_GIC_PLAT_SMC0_SPI      725u /* T8132 SMC0 I2A mailbox (remapped from AIC3 >= 1020) */
+#define ASI_GIC_PLAT_GFX_ASC_SPI   718u /* Reserved: GFX-ASC mailbox (T8112 712 / T8132 995 -> SPI 718) */
+#define ASI_GIC_PLAT_AVD0_SPI      719u /* T8112 MED0 AVD0 (remapped from MSI-colliding AIC2 667..673) */
+#define ASI_GIC_PLAT_AVE0_SPI      720u /* T8112 MED0 AVE0 (remapped from MSI-colliding AIC2 685..692) */
+#define ASI_GIC_PLAT_AJP0_SPI      721u /* T8112 MED0 AJP0/1 (JPEG0/1 + DARTs) */
+#define ASI_GIC_PLAT_ANE0_SPI      722u /* T8112 ANE0 (remapped from MSI-colliding AIC2 520) */
+#define ASI_GIC_PLAT_AINP_SPI      723u /* T8132 DockChannel-MTP (AIC3 1093 -> SPI 723) */
+/* SPI 724u is kept for T8112 ANS0 1:1 passthrough (T8132/T6041 ANS0 uses SPI 712u) */
+#define ASI_GIC_PLAT_SMC0_SPI      725u /* T8132 SMC0 I2A mailbox (AIC3 563 -> SPI 725) */
 #define ASI_GIC_PLAT_XHCI0_SPI     740u /* usb-drd0 (standalone cable-free ONLY): 740..743 */
 
 typedef struct ASI_PACKED {
@@ -425,15 +425,10 @@ typedef struct {
 #define SENR_CAP_VUART_PL011               ASI_EL2_SENSOR_CAP_VUART_PL011
 #define ASI_EL2_SENSOR_CAP_STANDALONE_XHC0 (1u << 9)   /* SCAP bit 9: standalone cable-free Port 0 XHC0 handed off */
 #define SENR_CAP_STANDALONE_XHC0           ASI_EL2_SENSOR_CAP_STANDALONE_XHC0
-#define ASI_EL2_FLGL_XHCI                  (1u << 1)   /* FLGL bit 1 (0x02): HV_WIN_FLAG_XHCI Stage-2 enabled */
-#define ASI_EL2_FLGL_ANS                   (1u << 2)   /* FLGL bit 2 (0x04): HV_WIN_FLAG_ANS Stage-2 enabled */
-#define ASI_EL2_FLGL_MTP                   (1u << 3)   /* FLGL bit 3 (0x08): HV_WIN_FLAG_MTP Stage-2 enabled */
-#define ASI_EL2_FLGL_AGX                   (1u << 4)   /* FLGL bit 4 (0x10): HV_WIN_FLAG_AGX Stage-2 enabled */
-#define ASI_EL2_FLGL_POWER                 (1u << 7)   /* FLGL bit 7 (0x80): HV_WIN_FLAG_POWER Stage-2 enabled */
-#define ASI_EL2_FLGL_AUDIO                 (1u << 8)   /* FLGL bit 8 (0x100): HV_WIN_FLAG_AUDIO Stage-2 enabled */
-#define ASI_EL2_FLGL_CAMERA                (1u << 9)   /* FLGL bit 9 (0x200): HV_WIN_FLAG_CAMERA Stage-2 enabled */
-#define ASI_EL2_FLGL_EXT_DP                (1u << 10)  /* FLGL bit 10 (0x400): HV_WIN_FLAG_EXT_DP Stage-2 enabled */
-#define ASI_EL2_FLGL_STANDALONE            (1u << 11)  /* FLGL bit 11 (0x800): standalone cable-free boot (no Port 0 tether) */
+#define ASI_EL2_SENSOR_CAP_XHC0_LIVE       (1u << 10)  /* SCAP bit 10: EL2 actively handed off free Port 0 XHC0 */
+#define SENR_CAP_XHC0_LIVE                 ASI_EL2_SENSOR_CAP_XHC0_LIVE
+#define ASI_EL2_FLGL_XHCI                  (1u << 1)   /* FLGL bit 1: HV_WIN_FLAG_XHCI Stage-2 enabled */
+#define ASI_EL2_FLGL_STANDALONE            (1u << 11)  /* FLGL bit 11: standalone cable-free boot (no Port 0 tether) */
 
 /* ---- EL2 ACPI 6.5 CPPC v3 Dynamic CPU Frequency Feedback Page (4 KiB @ 0xF4009000) ----
  * Shares the 16 KiB Stage-2 trap page [0xF4008000, 0xF400C000) with SENR:
@@ -456,24 +451,16 @@ typedef struct {
 #define ASI_EL2_CPPC_FLAG_ENABLED          0x43505031u /* "CPP1": patchable DSDT CPPF DWord (CPPC active) */
 #define ASI_EL2_CPPC_FLAG_DISABLED         0x43505030u /* "CPP0": patchable DSDT CPPF DWord (CPPC masked on legacy m1n1) */
 
-/* Dynamic DSDT device _STA gating via patchable DWord Name (AWFL, 0xA5000000).
+/* Dynamic DSDT optional-device _STA gating via patchable DWord Name (AWFL, 0xA5000000).
  * Upper byte 0xA5 guarantees a fixed 10-byte AML DWord encoding (0x08 "AWFL" 0x0C <u32>)
  * so AsiWinAcpiDxe can patch AWFL in-place from EL2 FLGL (+0x40) or UEFI NVRAM.
- * Low bits [3:1] mirror HV_WIN_FLAG_{XHCI,ANS,MTP} directly for M4 dynamic gating
- * of XHC2, ANS0, and AINP (staying 0x00 for safe RAM-only --flags 0x0 boots and
- * unlocking dynamically when EL2 maps Stage-2 MMIO via --flags 0x2/0x4/0x8/0xF).
- * High bits [23:16] gate opt-in devices so legacy --flags 0x7FF WinPE boots remain
- * 100% safe by default (AWFL & 0x00FF0000 == 0 -> opt-in devices stay _STA = 0x00).
+ * Uses high bits [23:16] so existing --flags 0x7FF WinPE boots remain 100% safe by
+ * default (AWFL & 0x00FF0000 == 0 -> optional devices stay _STA = 0x00).
  * ATC0 (USB-C Port 0 debug tether) is NEVER gated on AWFL (permanently 0x00).
  * XHC0 (USB-C Port 0 xHCI) is gated on AWFL bit 21 and hard-locked OFF whenever
  * VUART/tether is active (SENR_CAP_VUART_PL011) or EL2 standalone is absent.
  */
 #define ASI_ACPI_AWFL_MARKER       0xA5000000u
-#define ASI_ACPI_AWFL_XHC2         (1u << 1)  /* 0x00000002: XHC2 (Port 2 xHCI, mirrors HV_WIN_FLAG_XHCI) */
-#define ASI_ACPI_AWFL_ANS          (1u << 2)  /* 0x00000004: ANS0 (NVMe, mirrors HV_WIN_FLAG_ANS) */
-#define ASI_ACPI_AWFL_INPUT        (1u << 3)  /* 0x00000008: AINP (DockChannel MTP, mirrors HV_WIN_FLAG_MTP) */
-#define ASI_ACPI_AWFL_CORE_MASK    (ASI_ACPI_AWFL_XHC2 | ASI_ACPI_AWFL_ANS | \
-                                    ASI_ACPI_AWFL_INPUT)
 #define ASI_ACPI_AWFL_AGX          (1u << 16) /* 0x00010000: AGX0 */
 #define ASI_ACPI_AWFL_POWER        (1u << 17) /* 0x00020000: PEP0, SMC0, UCM0 */
 #define ASI_ACPI_AWFL_AUDIO        (1u << 18) /* 0x00040000: AUD0 */
@@ -486,7 +473,6 @@ typedef struct {
                                     ASI_ACPI_AWFL_AUDIO | ASI_ACPI_AWFL_CAMERA | \
                                     ASI_ACPI_AWFL_EXT_DP | ASI_ACPI_AWFL_XHC0 | \
                                     ASI_ACPI_AWFL_MEDIA | ASI_ACPI_AWFL_ANE)
-#define ASI_ACPI_AWFL_ALL_MASK     (ASI_ACPI_AWFL_CORE_MASK | ASI_ACPI_AWFL_ALL_OPTIN)
 
 typedef struct {
     uint8_t  present; /* 1 = emit SENR OpRegion, AWFL, TZ00, LID0, GED0 in DSDT */

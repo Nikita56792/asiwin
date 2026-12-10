@@ -128,8 +128,8 @@ static inline uint32_t ans_ctz64(uint64_t x)
  * ========================================================================== */
 
 typedef enum ans_mmio_bank {
-    ANS_BANK_NVME  = 0, /* NVMe engine regs (reg[9] on T8132/T6041, reg[3] on M1/M2) */
-    ANS_BANK_NVMMU = 1, /* NVMMU + linear SQ regs (reg[3] on T8132/T6041, aliases NVME on M1/M2) */
+    ANS_BANK_NVME  = 0, /* Unified NVMe + Linear-SQ + NVMMU BAR (reg[9] on T8132/T6040/T6041, reg[3] on M1/M2) */
+    ANS_BANK_NVMMU = 1, /* Aliases ANS_BANK_NVME on M1/M2/M4 (separate only under legacy ANS_LAYOUT_SPLIT_T8132) */
     ANS_BANK_ASC   = 2, /* ASC CPU control (reg[0]) */
     ANS_BANK_MBOX  = 3, /* ASC mailbox FIFO (reg[0] + 0x8000) */
     ANS_BANK_SART  = 4, /* SART window table (/arm-io/sart-ans) */
@@ -179,8 +179,8 @@ typedef enum ans_soc_id {
 } ans_soc_id_t;
 
 typedef enum ans_nvme_layout {
-    ANS_LAYOUT_UNIFIED     = 0, /* M1/M2/M3: NVMe + NVMMU in single reg[3] BAR */
-    ANS_LAYOUT_SPLIT_T8132 = 1  /* M4/M4 Pro/M4 Max: NVMMU in reg[3], NVMe in reg[9] + IOQ workaround */
+    ANS_LAYOUT_UNIFIED     = 0, /* Unified NVMe + Linear-SQ + NVMMU BAR (reg[3] on M1/M2/M3, reg[9] on M4/M4 Pro/M4 Max) */
+    ANS_LAYOUT_SPLIT_T8132 = 1  /* Legacy split-BAR enum (unused on live M4 silicon where reg[3] faults & reg[9] is unified) */
 } ans_nvme_layout_t;
 
 /*

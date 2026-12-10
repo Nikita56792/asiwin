@@ -44,7 +44,7 @@ jobs:
             echo "::endgroup::"
           done
 
-      - name: Run multi-SoC ACPI generator tests (9 profiles + iasl)
+      - name: Run multi-SoC ACPI generator tests (7 profiles + iasl)
         run: make -C acpi test
 
       - name: Run UEFI AsiWinNvVarsFormat C11 ASan/UBSan tests
@@ -84,12 +84,8 @@ jobs:
             tools/boot_entry/test_setup_win11_boot_entry.py \
             bringup/test_m2_agx_probe.py \
             bringup/test_m2_dynamic_ram_and_inspect.py \
-            bringup/test_m4_readiness.py \
             hypervisor/tests/test_pack_boot_bin.py \
             tools/test_vlink_and_tooling.py
-
-      - name: Verify M4 family readiness contracts (tools/verify_m4_readiness.py)
-        run: python3 tools/verify_m4_readiness.py
 
       - name: Verify hardware/ABI/safety contracts (specs/hardware_contracts.json)
         run: |

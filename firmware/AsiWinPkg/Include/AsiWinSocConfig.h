@@ -1,6 +1,6 @@
 /** @file
   Multi-SoC hardware configuration for AsiWinPkg (QEMU virt EL2, M4 Max T6041,
-  M4 Pro T6040, M2 T8112, M4 T8132).
+  M2 T8112, M4 T8132).
 
   Memory attribute note for Apple Silicon PCIe MMIO:
     Apple Silicon PCIe root complexes require Device-nGnRE (non-Gathering,
@@ -22,7 +22,6 @@
 #define ASI_SOC_T6041      1U  // Apple M4 Max (12P + 4E = 16 cores)
 #define ASI_SOC_T8112      2U  // Apple M2     (4P  + 4E = 8 cores)
 #define ASI_SOC_T8132      3U  // Apple M4     (4P  + 6E = 10 cores)
-#define ASI_SOC_T6040      4U  // Apple M4 Pro (10P + 4E = 14 cores; binned 8P + 4E = 12 cores)
 
 //
 // Virtual GICv3 default guest-physical windows used by Apple Silicon EL2 hypervisors

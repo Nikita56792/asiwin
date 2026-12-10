@@ -17,7 +17,7 @@
 #include "../core/ans_scsi.h"
 #include "../core/ans_soc.h"
 
-#define APPLE_ANS_DRIVER_VERSION_HEX    0x0100000Au /* 1.0.0.10 */
+#define APPLE_ANS_DRIVER_VERSION_HEX    0x0100000Bu /* 1.0.0.11 */
 #define APPLE_ANS_SIGNATURE             0x414E5332u /* "ANS2" */
 #define APPLE_ANS_MAX_ACCESS_RANGES     5u
 #define APPLE_ANS_MBOX_TIMER_PREIRQ_US  1000u       /* 1 ms fast poll while !IrqSeen & IOs active */

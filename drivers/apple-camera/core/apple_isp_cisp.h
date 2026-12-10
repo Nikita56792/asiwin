@@ -84,6 +84,7 @@ extern "C" {
 #define ISP_CISP_DART2_PHYS_T6041     0x582900000ULL
 #define ISP_CISP_AUX_PMGR_PHYS_T8132  0x380700000ULL
 #define ISP_CISP_AUX_PMGR_PHYS_T6041  0x502280000ULL
+#define ISP_CISP_PLATFORM_ID_T8132    0x18u /* Live Mac16,13 ADT isp sensor-type = 0x18 (24) */
 #define ISP_CISP_PLATFORM_ID_T6041    5u /* Live Mac16,5 IODT isp0 sensor-type = 0x05 */
 
 #define ISP_CISP_MBOX_OFF             0x0000u
@@ -303,7 +304,7 @@ typedef struct apple_isp_cisp_bootargs {
     uint32_t pad_b0;
     uint32_t unk7;
     uint32_t pad_b8[5];
-    uint32_t unk_iova1;
+    uint32_t unk_iova1; /* 32-bit M1/M2 field at 0xBC (before pad_c0 @ 0xC0); never truncate >4 GiB M4 IOVAs */
     uint32_t pad_c0[47];
     uint32_t unk9;
 } apple_isp_cisp_bootargs_t;
@@ -589,7 +590,12 @@ APPLE_ISP_CISP_STATIC_ASSERT(sizeof(cisp_cmd_ch_property_t) == 0x18u, cmd_ch_pro
 
 #define APPLE_ISP_MDART_PTES_PER_TBL  2048u /* 16 KiB / 8 bytes */
 #define APPLE_ISP_MDART_L2_SPAN       (2048ULL * APPLE_ISP_PAGE_SIZE) /* 32 MiB */
-#define APPLE_ISP_MDART_MAX_L2        80u   /* 80 * 32 MiB = 2.5 GiB = 0xA0000000 */
+#define APPLE_ISP_MDART_L0_SHIFT      36u   /* IOVA bits [46:36] -> 11-bit L0 index (64 GiB/entry) */
+#define APPLE_ISP_MDART_L1_SPAN       (1ULL << APPLE_ISP_MDART_L0_SHIFT) /* 64 GiB per L1 table */
+#define APPLE_ISP_MDART_VM_BASE_MASK  (~(APPLE_ISP_MDART_L1_SPAN - 1ULL))
+#define APPLE_ISP_MDART_MAX_VA_BITS   41u   /* T8132 dart-isp 41-bit input address width */
+#define APPLE_ISP_MDART_MAX_IOVA      (1ULL << APPLE_ISP_MDART_MAX_VA_BITS) /* 2 TiB exclusive ceiling */
+#define APPLE_ISP_MDART_MAX_L2        128u  /* 128 * 32 MiB = 4 GiB (M2 2.5 GiB / M4 3.5 GiB) */
 #define APPLE_ISP_MDART_MAX_MAPS      96u
 
 #define APPLE_ISP_MDART_MASK_DART0    (1u << 0)
@@ -623,14 +629,20 @@ typedef struct apple_isp_mdart_region {
 typedef struct apple_isp_mdart {
     apple_isp_mmio_ops_t      mmio;
     apple_isp_cisp_dma_ops_t  dma;
-    uint32_t                  dart_mask;   /* Bitmask of present DART banks (0..2) */
-    uint32_t                  locked_mask; /* DARTs with PROTECT_TTBR_TCR locked */
-    uint32_t                  sid;         /* Stream ID (0 on T8112 ISP) */
+    uint32_t                  dart_mask;       /* Bitmask of present DART banks (0..2) */
+    uint32_t                  locked_mask;     /* DARTs with PROTECT_TTBR_TCR locked */
+    uint32_t                  programmed_mask; /* DARTs whose stream/TTBR/TCR were installed */
+    uint32_t                  sid;             /* Stream ID (0 on T8112/T8132 ISP) */
+    uint64_t                  vm_base;     /* IOVA base (0 on M1/M2; 0x10000000000 on M4) */
     uint64_t                  heap_top;    /* Start of dynamic bottom-up IOVA range */
-    uint64_t                  vm_size;     /* Upper bound of IOVA space (0xA0000000) */
+    uint64_t                  vm_size;     /* Size of IOVA aperture (0xA0000000 / 0xE0000000) */
+    bool                      four_level;  /* True when vm_base >= 64 GiB (TTBR->L0->L1->L2) */
     bool                      initialized;
     bool                      activated;
 
+    uint64_t                 *l0_virt;     /* Root L0 table when four_level == true */
+    uint64_t                  l0_pa;
+    uint32_t                  l0_idx;      /* (vm_base >> 36) & 0x7FF */
     uint64_t                 *l1_virt;
     uint64_t                  l1_pa;
     uint64_t                 *l2_virt[APPLE_ISP_MDART_MAX_L2];
@@ -808,6 +820,7 @@ typedef struct apple_isp_cisp {
     apple_isp_el2_cam_info_t   el2_info;
     bool                       has_pmgr;
     bool                       has_mbox;
+    uint64_t                   aux_bar_size;
     bool                       pds_active;
     bool                       fw_booted;
     bool                       streaming;
@@ -894,6 +907,7 @@ typedef struct apple_isp_bar_map_result {
     bool     has_pmgr;
     bool     has_mbox;
     uint64_t isp_base;
+    uint64_t aux_size;
     uint64_t dart0_base;
     uint32_t dart0_size;
 } apple_isp_bar_map_result_t;
@@ -936,6 +950,7 @@ apple_isp_status_t apple_isp_cisp_init(apple_isp_cisp_t *cisp,
 void               apple_isp_cisp_destroy(apple_isp_cisp_t *cisp);
 apple_isp_status_t apple_isp_cisp_pmgr_power_sys(apple_isp_cisp_t *cisp, bool on);
 apple_isp_status_t apple_isp_cisp_pmgr_power_subdomains(apple_isp_cisp_t *cisp, bool on);
+apple_isp_status_t apple_isp_cisp_set_aux_bar_size(apple_isp_cisp_t *cisp, uint64_t aux_bar_size);
 apple_isp_status_t apple_isp_cisp_set_calibration(apple_isp_cisp_t *cisp,
                                                   const uint8_t *data,
                                                   uint32_t size);

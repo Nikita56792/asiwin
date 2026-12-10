@@ -406,6 +406,9 @@ final class MainWindowController: NSWindowController, NSWindowDelegate, NSTextFi
             appendLog("Том: \(ctx.volumeURL.path)")
             appendLog("Конфиг: \(ctx.configURL.path)")
             appendLog("Режим загрузки: \(ctx.config.bootMode.displayName)")
+            if !options.ignoredLaunchArguments.isEmpty {
+                appendLog("[INFO] Аргументы запуска Springboard/OS: \(options.ignoredLaunchArguments.joined(separator: " "))")
+            }
             if ctx.previewMode {
                 appendLog("[PREVIEW] Режим предварительного просмотра активен — изменения на диске не выполняются.")
             }

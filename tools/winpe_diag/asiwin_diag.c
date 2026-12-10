@@ -395,7 +395,10 @@ static const char *pnp_expected_winpe_note(const char *inst_id, ULONG dev_proble
     if (str_icontains(inst_id, "APPL8900") && (dev_problem == 28u || dev_problem == 1u)) {
         return "expected_winpe: Apple Neural Engine stub ACPI node (no Windows driver by design)";
     }
-    if ((str_icontains(inst_id, "APG08112") || str_icontains(inst_id, "APG28112")) && dev_problem == 18u) {
+    if ((str_icontains(inst_id, "APG08112") || str_icontains(inst_id, "APG28112") ||
+         str_icontains(inst_id, "APG08132") || str_icontains(inst_id, "APG28132") ||
+         str_icontains(inst_id, "APG06040") || str_icontains(inst_id, "APG06041")) &&
+        dev_problem == 18u) {
         return "expected_winpe: WinPE BasicDisplay (Display class not auto-installed in WinPE)";
     }
     return NULL;
@@ -1614,13 +1617,24 @@ static void diag_probe_display_pnp(const char *tag,
                 RegCloseKey(hdrv);
             }
 
-            if (str_icontains(inst_u, "APG28112") || str_icontains(svc_u, "AppleAgxWddm")) {
-                mode_tag = "WDDM-3D(AppleAgxWddm/APG28112)";
+            if (str_icontains(inst_u, "APG28112") || str_icontains(inst_u, "APG28132") ||
+                str_icontains(svc_u, "AppleAgxWddm")) {
+                mode_tag = str_icontains(inst_u, "APG28132")
+                               ? "WDDM-3D(AppleAgxWddm/APG28132)"
+                               : "WDDM-3D(AppleAgxWddm/APG28112)";
                 if (prob == 0u && out_sum) {
                     out_sum->has_apg2_wddm = TRUE;
                 }
-            } else if (str_icontains(inst_u, "APG08112") || str_icontains(svc_u, "AppleAgx")) {
-                mode_tag = "KMDOD(AppleAgx/APG08112)";
+            } else if (str_icontains(inst_u, "APG08112") || str_icontains(inst_u, "APG08132") ||
+                       str_icontains(inst_u, "APG06040") || str_icontains(inst_u, "APG06041") ||
+                       str_icontains(svc_u, "AppleAgx")) {
+                mode_tag = str_icontains(inst_u, "APG08132")
+                               ? "KMDOD(AppleAgx/APG08132)"
+                               : (str_icontains(inst_u, "APG06041")
+                                      ? "KMDOD(AppleAgx/APG06041)"
+                                      : (str_icontains(inst_u, "APG06040")
+                                             ? "KMDOD(AppleAgx/APG06040)"
+                                             : "KMDOD(AppleAgx/APG08112)"));
                 if (prob == 0u && out_sum) {
                     out_sum->has_apg0_kmdod = TRUE;
                 }
@@ -1657,7 +1671,8 @@ static void diag_probe_display_pnp(const char *tag,
                 if (io_valid_mode) {
                     if (has_kmdod_reg && w >= 1024u && h >= 768u && fail_ddi == 0u) {
                         *io_valid_mode = TRUE;
-                    } else if (str_icontains(inst_u, "APG28112") || str_icontains(svc_u, "AppleAgxWddm")) {
+                    } else if (str_icontains(inst_u, "APG28112") || str_icontains(inst_u, "APG28132") ||
+                               str_icontains(svc_u, "AppleAgxWddm")) {
                         *io_valid_mode = TRUE;
                     }
                 }
@@ -1690,7 +1705,7 @@ static DIAG_RESULT check_05_display_agx(void)
     DIAG_GPU_PROBE_SUMMARY gpu_sum;
 
     memset(&gpu_sum, 0, sizeof(gpu_sum));
-    diag_printf("\n=== [5/11] DISPLAY_AGX: Display Adapter (APG08112/APG28112), DXGI & Vulkan ICD ===\n");
+    diag_printf("\n=== [5/11] DISPLAY_AGX: Display Adapter (APG08112/APG08132/APG2*), DXGI & Vulkan ICD ===\n");
 
     for (dev_num = 0; dev_num < 16u; ++dev_num) {
         DISPLAY_DEVICEW dd;
@@ -1918,13 +1933,13 @@ static const char *isp_fmt_name(uint32_t fmt)
 
 static BOOL camera_path_is_excluded(const char *path_u)
 {
-    return str_icontains(path_u, "apa08112") ||
+    return str_icontains(path_u, "apa0") ||
            str_icontains(path_u, "applemiccapture");
 }
 
 static BOOL camera_path_is_preferred(const char *path_u)
 {
-    return str_icontains(path_u, "apc08112") ||
+    return str_icontains(path_u, "apc0") ||
            str_icontains(path_u, "appl000b") ||
            str_icontains(path_u, "applecamera");
 }
@@ -3612,7 +3627,7 @@ static DIAG_RESULT diag_wddm_check_media_and_ane(void)
         }
         CloseHandle(h_med);
     } else {
-        diag_printf("[MEDIA] \\\\.\\AppleMedia absent (err=%lu; expected until ACPI APM08112/APPL000E enabled)\n",
+        diag_printf("[MEDIA] \\\\.\\AppleMedia absent (err=%lu; expected until ACPI APM08132/APM08112/APPL000E enabled via --flags +0x400000)\n",
                     (unsigned long)GetLastError());
     }
 
@@ -3630,6 +3645,15 @@ static DIAG_RESULT diag_wddm_check_media_and_ane(void)
         RegCloseKey(hk_mft);
     } else {
         diag_printf("[MEDIA] AppleMediaMft COM Decoder CLSID not registered (run regsvr32 AppleMediaMft.dll)\n");
+    }
+
+    if (RegOpenKeyExW(HKEY_LOCAL_MACHINE,
+                      L"SOFTWARE\\Classes\\CLSID\\{A4E1D212-6B47-4E91-9C2F-8112414D4544}\\InprocServer32",
+                      0, KEY_READ, &hk_mft) == ERROR_SUCCESS && hk_mft != NULL) {
+        diag_printf("[MEDIA] AppleMediaMft COM Encoder CLSID registered\n");
+        RegCloseKey(hk_mft);
+    } else {
+        diag_printf("[MEDIA] AppleMediaMft COM Encoder CLSID not registered\n");
     }
 
     h_ane = CreateFileW(L"\\\\.\\AppleAne", GENERIC_READ | GENERIC_WRITE,

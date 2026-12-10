@@ -252,13 +252,55 @@ static void test_dvfs_t6041_and_multisoc(void)
     assert(((hw.pstate_reg[1] & APPLE_CLUSTER_PSTATE_DESIRED2_MASK) >>
             APPLE_CLUSTER_PSTATE_DESIRED2_SHIFT) == 15u);
 
+    /* T8132 (M4 / Mac16,13, 2 clusters 6E+4P, fanless):
+     * Exact live ADT /arm-io/pmgr voltage-states1-sram (E: P1..P8 900..2892 MHz) &
+     * voltage-states5-sram (P: P1..P20 912..4464 MHz). */
+    memset(&hw, 0, sizeof(hw));
+    hw.pstate_reg[0] = APPLE_CLUSTER_PSTATE_M2_APSC_DIS;
+    hw.pstate_reg[1] = APPLE_CLUSTER_PSTATE_M2_APSC_DIS;
+    apple_dvfs_pep_t m4_t8132_pep;
+    assert(apple_dvfs_init(&m4_t8132_pep, APPLE_SOC_T8132, &ops) == APPLE_DVFS_OK);
+    assert(m4_t8132_pep.profile.cluster_count == 2u);
+    assert(m4_t8132_pep.profile.total_cores == 10u);
+    assert(!m4_t8132_pep.profile.has_active_cooling && m4_t8132_pep.profile.default_fan_count == 0u);
+    assert(!hw.wrote_440f8[0] && !hw.wrote_440f8[1]);
+    assert(m4_t8132_pep.clusters[0].desc.max_pstate == 8u &&
+           m4_t8132_pep.clusters[0].desc.default_pstate == 8u &&
+           m4_t8132_pep.clusters[0].desc.opp_count == 8u);
+    assert(m4_t8132_pep.clusters[1].desc.max_pstate == 20u &&
+           m4_t8132_pep.clusters[1].desc.default_pstate == 20u &&
+           m4_t8132_pep.clusters[1].desc.opp_count == 20u);
+    assert(apple_dvfs_read_pstate_raw(&m4_t8132_pep, 0u, &ps) == APPLE_DVFS_OK && ps == 8u);
+    assert(apple_dvfs_read_pstate_raw(&m4_t8132_pep, 1u, &ps) == APPLE_DVFS_OK && ps == 20u);
+    {
+        static const uint32_t k_t8132_e_opp[8] = {
+            900u, 1080u, 1476u, 1860u, 2172u, 2496u, 2808u, 2892u
+        };
+        static const uint32_t k_t8132_p_opp[20] = {
+            912u, 1260u, 1512u, 1800u, 2088u, 2352u, 2616u, 2868u, 3096u, 3300u,
+            3468u, 3624u, 3756u, 3876u, 3936u, 3984u, 4044u, 4104u, 4416u, 4464u
+        };
+        for (uint32_t idx = 0u; idx < 8u; idx++) {
+            assert(apple_dvfs_pstate_to_freq_mhz(&m4_t8132_pep.clusters[0].desc, idx + 1u) == k_t8132_e_opp[idx]);
+        }
+        assert(apple_dvfs_set_pstate_raw(&m4_t8132_pep, 0u, 9u) == APPLE_DVFS_ERR_RANGE);
+        assert(apple_dvfs_set_pstate_raw(&m4_t8132_pep, 0u, 10u) == APPLE_DVFS_ERR_RANGE);
+        for (uint32_t idx = 0u; idx < 20u; idx++) {
+            assert(apple_dvfs_pstate_to_freq_mhz(&m4_t8132_pep.clusters[1].desc, idx + 1u) == k_t8132_p_opp[idx]);
+        }
+        assert(apple_dvfs_set_pstate_raw(&m4_t8132_pep, 1u, 20u) == APPLE_DVFS_OK);
+        assert(apple_dvfs_set_pstate_raw(&m4_t8132_pep, 1u, 21u) == APPLE_DVFS_ERR_RANGE);
+    }
+
     /* Verify remaining supported SoCs + exact OPP tables */
     const apple_soc_dvfs_profile_t *p_t6040 = apple_dvfs_get_soc_profile(APPLE_SOC_T6040);
     const apple_soc_dvfs_profile_t *p_t8132 = apple_dvfs_get_soc_profile(APPLE_SOC_T8132);
     const apple_soc_dvfs_profile_t *p_t6020 = apple_dvfs_get_soc_profile(APPLE_SOC_T6020);
     const apple_soc_dvfs_profile_t *p_t6021 = apple_dvfs_get_soc_profile(APPLE_SOC_T6021);
     assert(p_t6040 != NULL && p_t6040->clusters[1].max_freq_mhz == 4512u);
-    assert(p_t8132 != NULL && p_t8132->clusters[1].max_freq_mhz == 4408u);
+    assert(p_t8132 != NULL &&
+           p_t8132->clusters[0].max_pstate == 8u  && p_t8132->clusters[0].max_freq_mhz == 2892u &&
+           p_t8132->clusters[1].max_pstate == 20u && p_t8132->clusters[1].max_freq_mhz == 4464u);
     assert(p_t6020 != NULL && p_t6020->clusters[0].max_pstate == 7u && p_t6020->clusters[1].max_freq_mhz == 3504u);
     assert(p_t6021 != NULL && p_t6021->clusters[0].max_pstate == 7u && p_t6021->clusters[2].max_freq_mhz == 3504u);
 
@@ -4483,6 +4525,36 @@ static void test_spmi_ace3_usbc_pd_and_fail_closed(void)
     assert(hpms[1].bus_index == 0u && hpms[1].spmi_sid == 0x0Au && hpms[1].rid == 1u && !hpms[1].is_magsafe);
     assert(hpms[2].bus_index == 0u && hpms[2].spmi_sid == 0x08u && hpms[2].rid == 5u && hpms[2].is_magsafe);
     assert(hpms[3].bus_index == 1u && hpms[3].spmi_sid == 0x0Cu && hpms[3].rid == 2u && !hpms[3].is_magsafe);
+
+    /* T8132 (Mac16,13) HPM table: hpm0@0x0C, hpm1@0x0A, hpm5@0x08 on nub-spmi-a0 only
+     * (2 USB-C connectors + MagSafe 3; NO absent hpm2@0x0C on empty nub-spmi-a1!) */
+    size_t t8132_hpm_cnt = 0u;
+    const apple_ace3_hpm_desc_t *t8132_hpms = apple_ace3_get_t8132_hpm_table(&t8132_hpm_cnt);
+    assert(t8132_hpms != NULL && t8132_hpm_cnt == 3u);
+    assert(t8132_hpms[0].bus_index == 0u && t8132_hpms[0].spmi_sid == 0x0Cu &&
+           t8132_hpms[0].logical_port == 0u && t8132_hpms[0].rid == 0u && !t8132_hpms[0].is_magsafe);
+    assert(t8132_hpms[1].bus_index == 0u && t8132_hpms[1].spmi_sid == 0x0Au &&
+           t8132_hpms[1].logical_port == 1u && t8132_hpms[1].rid == 1u && !t8132_hpms[1].is_magsafe);
+    assert(t8132_hpms[2].bus_index == 0u && t8132_hpms[2].spmi_sid == 0x08u &&
+           t8132_hpms[2].logical_port == 2u && t8132_hpms[2].rid == 5u && t8132_hpms[2].is_magsafe);
+    {
+        size_t usbc_cnt = 0u;
+        size_t bus1_cnt = 0u;
+        for (size_t i = 0u; i < t8132_hpm_cnt; i++) {
+            if (!t8132_hpms[i].is_magsafe) {
+                usbc_cnt++;
+            }
+            if (t8132_hpms[i].bus_index != 0u) {
+                bus1_cnt++;
+            }
+        }
+        assert(usbc_cnt == 2u && bus1_cnt == 0u);
+    }
+    /* SoC dispatcher selects T8132 table for T8132 and keeps T6040/T6041 intact */
+    size_t disp_cnt = 0u;
+    assert(apple_ace3_get_hpm_table(APPLE_SOC_T8132, &disp_cnt) == t8132_hpms && disp_cnt == 3u);
+    assert(apple_ace3_get_hpm_table(APPLE_SOC_T6040, &disp_cnt) == hpms && disp_cnt == 4u);
+    assert(apple_ace3_get_hpm_table(APPLE_SOC_T6041, &disp_cnt) == hpms && disp_cnt == 4u);
 
     assert(apple_ucm_select_transport(APPLE_SOC_T6041, true,  true,  true)  == APPLE_UCM_TRANSPORT_SPMI_ACE3);
     assert(apple_ucm_select_transport(APPLE_SOC_T8112, false, true,  true)  == APPLE_UCM_TRANSPORT_SPB_I2C);

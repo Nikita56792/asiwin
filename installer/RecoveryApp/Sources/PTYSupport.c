@@ -34,7 +34,20 @@ AsiWinPTYProcess asiwin_pty_spawn(const char *path, char *const argv[]) {
         return result;
     }
 
+    /*
+     * Ensure ECHO starts enabled and ECHONL disabled so password readers
+     * (getpass/readpassphrase) produce an observable ECHO -> !ECHO transition
+     * once their TCSAFLUSH completes.
+     */
+    struct termios term;
+    if (tcgetattr(slave_fd, &term) == 0) {
+        term.c_lflag |= (tcflag_t)ECHO;
+        term.c_lflag &= ~(tcflag_t)ECHONL;
+        (void)tcsetattr(slave_fd, TCSANOW, &term);
+    }
+
     (void)fcntl(master_fd, F_SETFD, FD_CLOEXEC);
+    (void)fcntl(slave_fd, F_SETFD, FD_CLOEXEC);
 
     long max_fd = sysconf(_SC_OPEN_MAX);
     if (max_fd < 0 || max_fd > 4096) {

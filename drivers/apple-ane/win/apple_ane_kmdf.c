@@ -72,7 +72,8 @@ typedef struct _APPLE_ANE_DEVICE_CTX {
     BOOLEAN                        El2AneGateEnabled;
     BOOLEAN                        AllowPmgrPowerOn;
 
-    /* 16 KiB-aligned 2-level DART-T8110/T8020 page table common buffers */
+    /* 16 KiB-aligned 2/3-level DART-T8110/T8020 page table common buffers */
+    WDFCOMMONBUFFER                DartL0Buf;
     WDFCOMMONBUFFER                DartL1Buf;
     WDFCOMMONBUFFER                DartL2Bufs[APPLE_ANE_KMDF_L2_TABLES];
     apple_ane_dart_pt_pool_t       PtPool;
@@ -325,6 +326,19 @@ static NTSTATUS AppleAneAllocDartPtPool(PAPPLE_ANE_DEVICE_CTX dev)
 
     RtlZeroMemory(&dev->PtPool, sizeof(dev->PtPool));
 
+    if (dev->Soc != NULL &&
+        dev->Soc->dart.version == APPLE_ANE_DART_T8110 &&
+        dev->Soc->dart.vm_base >= AANE_DART_L1_SPAN_BYTES) {
+        status = WdfCommonBufferCreate(dev->DmaEnabler, tableBytes,
+                                       WDF_NO_OBJECT_ATTRIBUTES, &dev->DartL0Buf);
+        if (!NT_SUCCESS(status)) {
+            return status;
+        }
+        dev->PtPool.l0_va = (uint64_t *)WdfCommonBufferGetAlignedVirtualAddress(dev->DartL0Buf);
+        dev->PtPool.l0_pa = (uint64_t)WdfCommonBufferGetAlignedLogicalAddress(dev->DartL0Buf).QuadPart;
+        RtlZeroMemory(dev->PtPool.l0_va, tableBytes);
+    }
+
     status = WdfCommonBufferCreate(dev->DmaEnabler, tableBytes,
                                    WDF_NO_OBJECT_ATTRIBUTES, &dev->DartL1Buf);
     if (!NT_SUCCESS(status)) {
@@ -419,10 +433,17 @@ NTSTATUS AppleAneEvtDriverDeviceAdd(_In_ WDFDRIVER Driver, _Inout_ PWDFDEVICE_IN
     idleSettings.PowerUpIdleDeviceOnSystemWake = WdfFalse;
     (void)WdfDeviceAssignS0IdleSettings(device, &idleSettings);
 
-    /* Best-effort legacy \\.\AppleAne symlink (tolerates multi-instance coexistence) */
-    status = WdfDeviceCreateSymbolicLink(device, &dosName);
-    if (!NT_SUCCESS(status) && status != STATUS_OBJECT_NAME_COLLISION) {
-        return status;
+    /* Detect SoC & stub HID up-front so legacy ACPI\APPL8900 never steals \\.\AppleAne
+     * from a real platform ANE node (e.g. ACPI\APN08132 on M4 or ACPI\APN08112 on M2). */
+    dev->Soc = AppleAneDetectSocFromHardwareId(device, &dev->IsStubHid);
+
+    /* Create \\.\AppleAne symlink for real ANE nodes only (stub APPL8900 still exposes
+     * GUID_DEVINTERFACE_APPLE_ANE and returns Problem=0 without shadowing real NPU!). */
+    if (!dev->IsStubHid) {
+        status = WdfDeviceCreateSymbolicLink(device, &dosName);
+        if (!NT_SUCCESS(status) && status != STATUS_OBJECT_NAME_COLLISION) {
+            return status;
+        }
     }
 
     status = WdfDeviceCreateDeviceInterface(device, &GUID_DEVINTERFACE_APPLE_ANE, NULL);
@@ -581,6 +602,10 @@ NTSTATUS AppleAneEvtDeviceReleaseHardware(_In_ WDFDEVICE Device,
     if (dev->DartL1Buf != NULL) {
         WdfObjectDelete(dev->DartL1Buf);
         dev->DartL1Buf = NULL;
+    }
+    if (dev->DartL0Buf != NULL) {
+        WdfObjectDelete(dev->DartL0Buf);
+        dev->DartL0Buf = NULL;
     }
     dev->PtPoolAllocated = FALSE;
 

@@ -156,6 +156,7 @@ typedef struct {
     apple_mmio_ops_t    switch_mmio;    /* Optional dedicated MCA switch/DMA BAR5 (0x238300000) */
     bool                has_switch_mmio;
     bool                iop_audio_mode; /* M4 iop-audio-controller: no AP mca-switch MMIO BAR */
+    bool                el2_aop_audio;  /* M4 EL2 AOPAudioService owns TDM/I2S clocks (+0x5C) */
     apple_audio_iop_t   *iop;           /* RTKit/IPC backend when iop_audio_mode is active */
     uint32_t            mclk_parent_hz; /* NCO / reference parent clock (e.g. 49152000 Hz) */
     uint32_t            speaker_channels; /* 6 for Mac16,5/T6040, 4 for J413/T8132 */
@@ -171,6 +172,10 @@ apple_aud_status_t apple_mca_init(apple_mca_t *mca,
 /* Initialize virtual/topology MCA state for M4 iop-audio-controller mode (no McaBar MMIO) */
 apple_aud_status_t apple_mca_init_iop_audio(apple_mca_t *mca,
                                             apple_audio_soc_t soc);
+
+/* Initialize virtual/topology MCA state for M4 EL2 AOPAudioService mode (AOP owns TDM clocks) */
+apple_aud_status_t apple_mca_init_el2_aop_audio(apple_mca_t *mca,
+                                                apple_audio_soc_t soc);
 
 /* Bind RTKit/IPC client for M4 iop-audio-controller stream open/format/start/stop */
 apple_aud_status_t apple_mca_bind_iop(apple_mca_t *mca,

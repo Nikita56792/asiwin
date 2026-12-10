@@ -365,4 +365,54 @@ struct LaunchOptions {
     var expandMachOOutput: String? = nil
     var expandWindowMiB: Int = 128
     var expandSlotMiB: Int = 16
+    var ignoredLaunchArguments: [String] = []
+
+    /// Parse CLI arguments while silently ignoring any unknown flags or positional values
+    /// passed by macOS Recovery Springboard (`Recovery Springboard.app`) or LaunchServices.
+    static func parseArguments(_ args: [String]) -> (LaunchOptions, String?) {
+        var opts = LaunchOptions()
+        var i = 1
+        while i < args.count {
+            let arg = args[i]
+            switch arg {
+            case "-h", "--help":
+                opts.showHelp = true
+            case "--preview":
+                opts.previewMode = true
+            case "--check-config":
+                opts.checkConfigRequested = true
+                if i + 1 < args.count && !args[i + 1].hasPrefix("-") {
+                    i += 1
+                    opts.checkConfigPath = args[i]
+                }
+            case "--volume":
+                guard i + 1 < args.count else { return (opts, "Missing path after --volume") }
+                i += 1
+                opts.volumeOverridePath = args[i]
+            case "--expand-macho":
+                guard i + 2 < args.count else { return (opts, "Usage: --expand-macho <input> <output>") }
+                opts.expandMachOInput = args[i + 1]
+                opts.expandMachOOutput = args[i + 2]
+                i += 2
+            case "--window-mib":
+                guard i + 1 < args.count, let v = Int(args[i + 1]), v > 0 else {
+                    return (opts, "Invalid integer for --window-mib")
+                }
+                i += 1
+                opts.expandWindowMiB = v
+            case "--slot-mib":
+                guard i + 1 < args.count, let v = Int(args[i + 1]), v > 0 else {
+                    return (opts, "Invalid integer for --slot-mib")
+                }
+                i += 1
+                opts.expandSlotMiB = v
+            default:
+                // Never abort GUI startup on arguments injected by Recovery Springboard,
+                // OSInstaller, or LaunchServices (e.g. -isFromSpringboard, -AppleLanguages, -psn_*, -l, paths).
+                opts.ignoredLaunchArguments.append(arg)
+            }
+            i += 1
+        }
+        return (opts, nil)
+    }
 }

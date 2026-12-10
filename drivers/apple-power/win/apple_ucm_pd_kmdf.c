@@ -44,6 +44,8 @@ typedef struct _APPLE_UCM_PD_CONTEXT {
     BOOLEAN                UcmCxReady;
     BOOLEAN                PortControllerStarted;
     BOOLEAN                PeerPortControllerStarted[APPLE_UCM_MAX_CONTROLLERS - 1u];
+    BOOLEAN                PrimaryPortIsMagsafe;
+    BOOLEAN                PeerPortIsMagsafe[APPLE_UCM_MAX_CONTROLLERS - 1u];
     BOOLEAN                HardwareReady;
     volatile LONG          InD0;
     APPLE_MMIO_REGION      AtcMmio;
@@ -1390,6 +1392,7 @@ AppleUcmEvtPrepareHardware(
     dev->HasI2cConnection      = FALSE;
     dev->I2cTargetOpened       = FALSE;
     dev->PortControllerStarted = FALSE;
+    dev->PrimaryPortIsMagsafe  = FALSE;
     dev->HardwareReady         = FALSE;
     dev->PeerPortCount         = 0u;
     dev->PollCount             = 0u;
@@ -1397,6 +1400,7 @@ AppleUcmEvtPrepareHardware(
     RtlZeroMemory(&dev->PrimaryTxState, sizeof(dev->PrimaryTxState));
     RtlZeroMemory(dev->PeerTxStates, sizeof(dev->PeerTxStates));
     RtlZeroMemory(dev->PeerPortControllerStarted, sizeof(dev->PeerPortControllerStarted));
+    RtlZeroMemory(dev->PeerPortIsMagsafe, sizeof(dev->PeerPortIsMagsafe));
     if (dev->HasAtcMmio && dev->AtcMmio.VirtBase != NULL) {
         MmUnmapIoSpace(dev->AtcMmio.VirtBase, dev->AtcMmio.Length);
     }
@@ -1440,6 +1444,10 @@ AppleUcmEvtPrepareHardware(
             apple_spmi_gen_t spmiGen = APPLE_SPMI_GEN3;
             if (apple_spmi_is_known_mmio_base(memPa, &spmiGen)) {
                 /* M4 Apple SPMI controller BAR (nub-spmi-a0 / nub-spmi-a1 -> ACE3 HPMs) */
+                if (memPa == APPLE_SPMI_T8132_NUB_A0_BASE ||
+                    memPa == APPLE_SPMI_T8132_NUB_A1_BASE) {
+                    dev->SocId = APPLE_SOC_T8132;
+                }
                 ULONG minSpmiLen = (spmiGen == APPLE_SPMI_GEN4)
                                        ? APPLE_SPMI_GEN4_MIN_MMIO_SIZE
                                        : APPLE_SPMI_GEN1_MIN_MMIO_SIZE;
@@ -1543,12 +1551,28 @@ AppleUcmEvtPrepareHardware(
     /* Transport 1 (M4 Family): Apple SPMI controller + ACE3 (usbc,sn201202x,spmi) */
     if (prefTransport == APPLE_UCM_TRANSPORT_SPMI_ACE3 && dev->SpmiBusCount > 0u) {
         size_t hpmTableCount = 0u;
-        const apple_ace3_hpm_desc_t *hpmTable = apple_ace3_get_t604x_hpm_table(&hpmTableCount);
+        const apple_ace3_hpm_desc_t *hpmTable = apple_ace3_get_hpm_table(dev->SocId, &hpmTableCount);
 
         for (ULONG b = 0u; b < dev->SpmiBusCount && b < 2u; b++) {
             if (!dev->HasSpmiMmio[b] || dev->SpmiMmio[b].VirtBase == NULL) {
                 continue;
             }
+            uint64_t busPa = (uint64_t)dev->SpmiMmio[b].PhysBase.QuadPart;
+            uint8_t busIdx = (busPa == APPLE_SPMI_T6041_NUB_A1_BASE ||
+                              busPa == APPLE_SPMI_T8132_NUB_A1_BASE) ? 1u : 0u;
+
+            /* Skip unpopulated SPMI buses (e.g. empty nub-spmi-a1 on T8132 Mac16,13) */
+            BOOLEAN busHasHpm = FALSE;
+            for (size_t h = 0u; h < hpmTableCount; h++) {
+                if (hpmTable[h].bus_index == busIdx) {
+                    busHasHpm = TRUE;
+                    break;
+                }
+            }
+            if (!busHasHpm) {
+                continue;
+            }
+
             apple_spmi_mmio_ops_t spmiMmioOps;
             RtlZeroMemory(&spmiMmioOps, sizeof(spmiMmioOps));
             spmiMmioOps.read32      = AppleUcmSpmiMmioRead32;
@@ -1564,10 +1588,6 @@ AppleUcmEvtPrepareHardware(
             if (apple_ace3_build_pd_ops(&dev->SpmiCtrl[b], &spmiPdOps) != APPLE_SPMI_OK) {
                 continue;
             }
-
-            uint64_t busPa = (uint64_t)dev->SpmiMmio[b].PhysBase.QuadPart;
-            uint8_t busIdx = (busPa == APPLE_SPMI_T6041_NUB_A1_BASE ||
-                              busPa == APPLE_SPMI_T8132_NUB_A1_BASE) ? 1u : 0u;
 
             for (size_t h = 0u; h < hpmTableCount; h++) {
                 if (hpmTable[h].bus_index != busIdx) {
@@ -1589,8 +1609,10 @@ AppleUcmEvtPrepareHardware(
                 if (apple_ucm_pd_init(slot, pIdx, sid, &spmiPdOps) == APPLE_PD_OK) {
                     dev->Transport = APPLE_UCM_TRANSPORT_SPMI_ACE3;
                     if (!isPeerSlot) {
+                        dev->PrimaryPortIsMagsafe = hpmTable[h].is_magsafe ? TRUE : FALSE;
                         i2cReady = TRUE;
                     } else {
+                        dev->PeerPortIsMagsafe[dev->PeerPortCount] = hpmTable[h].is_magsafe ? TRUE : FALSE;
                         dev->PeerPortCount++;
                     }
                 }
@@ -1723,24 +1745,27 @@ AppleUcmEvtPrepareHardware(
             UCMTCPCI_PORT_CONTROLLER_CONFIG pcCfg;
             UCMTCPCI_PORT_CONTROLLER_CONFIG_INIT(&pcCfg, &ident, &caps);
 
-            if (dev->PortController == NULL) {
-                NTSTATUS pcSt = UcmTcpciPortControllerCreate(Device, &pcCfg, WDF_NO_OBJECT_ATTRIBUTES,
-                                                             &dev->PortController);
-                if (!NT_SUCCESS(pcSt)) {
-                    dev->UcmCxReady = FALSE;
-                } else {
-                    UcmTcpciPortControllerSetHardwareRequestQueue(dev->PortController, dev->HwQueue);
+            if (!dev->PrimaryPortIsMagsafe) {
+                if (dev->PortController == NULL) {
+                    NTSTATUS pcSt = UcmTcpciPortControllerCreate(Device, &pcCfg, WDF_NO_OBJECT_ATTRIBUTES,
+                                                                 &dev->PortController);
+                    if (!NT_SUCCESS(pcSt)) {
+                        dev->UcmCxReady = FALSE;
+                    } else {
+                        UcmTcpciPortControllerSetHardwareRequestQueue(dev->PortController, dev->HwQueue);
+                    }
                 }
-            }
-            if (dev->UcmCxReady && dev->PortController != NULL && !dev->PortControllerStarted) {
-                if (NT_SUCCESS(UcmTcpciPortControllerStart(dev->PortController))) {
-                    dev->PortControllerStarted = TRUE;
+                if (dev->UcmCxReady && dev->PortController != NULL && !dev->PortControllerStarted) {
+                    if (NT_SUCCESS(UcmTcpciPortControllerStart(dev->PortController))) {
+                        dev->PortControllerStarted = TRUE;
+                    }
                 }
             }
 
-            /* Also register & start UcmTcpciCx PortControllers for all active PeerPorts[] */
+            /* Also register & start UcmTcpciCx PortControllers for USB-C PeerPorts[]
+             * (skip MagSafe 3 HPMs so T8132 registers 2 USB-C connectors, T604x registers 3). */
             for (ULONG i = 0u; i < dev->PeerPortCount && i < (APPLE_UCM_MAX_CONTROLLERS - 1u); i++) {
-                if (!dev->PeerPorts[i].initialized) {
+                if (!dev->PeerPorts[i].initialized || dev->PeerPortIsMagsafe[i]) {
                     continue;
                 }
                 if (dev->PeerPortControllers[i] == NULL) {
@@ -1889,9 +1914,11 @@ AppleUcmEvtReleaseHardware(
         }
     }
     RtlZeroMemory(dev->SpmiCtrl, sizeof(dev->SpmiCtrl));
-    dev->SpmiBusCount  = 0u;
-    dev->Transport     = APPLE_UCM_TRANSPORT_NONE;
-    dev->PeerPortCount = 0u;
+    dev->SpmiBusCount         = 0u;
+    dev->Transport            = APPLE_UCM_TRANSPORT_NONE;
+    dev->PeerPortCount        = 0u;
+    dev->PrimaryPortIsMagsafe = FALSE;
+    RtlZeroMemory(dev->PeerPortIsMagsafe, sizeof(dev->PeerPortIsMagsafe));
     return STATUS_SUCCESS;
 }
 

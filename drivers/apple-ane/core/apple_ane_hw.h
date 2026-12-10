@@ -52,8 +52,11 @@ extern "C" {
 #define AANE_DART_PAGE_MASK            ((uint64_t)AANE_DART_PAGE_SIZE - 1ULL)
 #define AANE_DART_ENTRIES_PER_TABLE    2048u /* 16 KiB / 8 bytes */
 #define AANE_DART_L2_SHIFT             14u   /* IOVA bits [24:14] -> 11-bit L2 index */
+#define AANE_DART_L0_SHIFT             36u   /* IOVA bits [46:36] -> 11-bit L0 index (41-bit M4) */
 #define AANE_DART_L1_SHIFT             25u   /* IOVA bits [35:25] -> 11-bit L1 index */
 #define AANE_DART_INDEX_MASK           0x7FFu
+#define AANE_DART_L1_SPAN_BYTES        (1ULL << AANE_DART_L0_SHIFT) /* 64 GiB per L0 entry */
+#define AANE_DART_VM_BASE_MASK         (~(AANE_DART_L1_SPAN_BYTES - 1ULL))
 #define AANE_DART_L2_SPAN_BYTES        ((uint64_t)AANE_DART_ENTRIES_PER_TABLE * AANE_DART_PAGE_SIZE)
 #define AANE_DART_MAX_L2_TABLES        16u   /* Up to 512 MiB IOVA coverage per device */
 #define AANE_DART_MAX_MAPPINGS         256u  /* Matches APPLE_ANE_MAX_SURFACES */
@@ -68,9 +71,18 @@ extern "C" {
 #define AANE_DART_T8110_PARAMS4        0x000Cu
 #define AANE_DART_PARAMS1_PS_SHIFT     24u
 #define AANE_DART_PARAMS1_PS_MASK      (0xFu << 24)
-#define AANE_DART_PARAMS1_16K_PS       2u    /* (4096 << 2) == 16384 */
-#define AANE_DART_T8110_P3_PA_MASK     0x000000FFu
+#define AANE_DART_PARAMS1_16K_PS       14u   /* LOG2_PGSZ: (1u << 14) == 16384 (verified vs dart8110.py & apple-dart.c) */
+/* T8110 PARAMS3 (0x08): PA_WIDTH=[29:24], VA_WIDTH=[21:16], VER_MAJ=[15:8], VER_MIN=[7:0] */
+#define AANE_DART_T8110_P3_PA_SHIFT    24u
+#define AANE_DART_T8110_P3_PA_MASK     0x3Fu
+#define AANE_DART_T8110_P3_VA_SHIFT    16u
+#define AANE_DART_T8110_P3_VA_MASK     0x3Fu
+#define AANE_DART_T8110_P3_MAJ_SHIFT   8u
+#define AANE_DART_T8110_P3_MAJ_MASK    0xFFu
+#define AANE_DART_T8110_P3_MIN_SHIFT   0u
+#define AANE_DART_T8110_P3_MIN_MASK    0xFFu
 #define AANE_DART_T8110_P4_SIDS_MASK   0x000001FFu
+#define AANE_DART_T8110_TTBR_MAX_PA_BITS 42u /* TTBR bits [29:2] hold 28-bit PFN << 14 = 42-bit PA */
 
 /* DART-T8020 registers (M1 T8103 — verified against m1n1 dart.c) */
 #define AANE_DART_T8020_STREAM_CMD     0x0020u
@@ -106,6 +118,7 @@ extern "C" {
 #define AANE_DART_T8110_ENABLE_STREAMS 0x0C00u
 #define AANE_DART_T8110_TCR_BASE       0x1000u
 #define AANE_DART_T8110_TCR_XLAT_EN    (1u << 0)
+#define AANE_DART_T8110_TCR_FOUR_LEVEL (1u << 3) /* 3-table (L0->L1->L2) walk for >=64 GiB IOVA */
 #define AANE_DART_T8110_TTBR_BASE      0x1400u
 #define AANE_DART_T8110_TTBR_VALID     (1u << 0)
 #define AANE_DART_T8110_TTBR_SHIFT     14u
@@ -132,8 +145,10 @@ extern "C" {
 #define AANE_DART_T8110_PADDR_SHIFT    4u
 #define AANE_DART_T8110_PADDR_MASK     0x000000FFFFFFFC00ULL /* PA[43:14] in [39:10] */
 
-/* Pre-allocated 16 KiB-aligned 2-level page table backing pool (zero kernel heap) */
+/* Pre-allocated 16 KiB-aligned 2/3-level page table backing pool (zero kernel heap) */
 typedef struct apple_ane_dart_pt_pool {
+    uint64_t *l0_va; /* Optional 16 KiB L0 table for >=64 GiB (41-bit M4) DART-T8110 */
+    uint64_t  l0_pa;
     uint64_t *l1_va;
     uint64_t  l1_pa;
     uint32_t  l2_count;
@@ -166,16 +181,24 @@ typedef struct apple_ane_dart {
     uint32_t                 bars_mapped_mask;
     uint32_t                 sid_count;
     uint32_t                 enabled_sid_mask;
+    bool                     has_bypass;
+    uint32_t                 bypass_sid;
     uint32_t                 pa_bits;
+    uint32_t                 va_bits;
     bool                     locked;
     bool                     initialized;
 
     /* Dynamic IOVA window (leaves first 16 MiB of vm_base for __TEXT;__DATA) */
+    uint64_t                 vm_base;     /* 64 GiB-aligned L1 base (0 on M1/M2, 0x10000000000 on M4) */
     uint64_t                 iova_base;
     uint64_t                 iova_limit;
     uint64_t                 next_iova_cursor;
 
-    /* 2-level 16 KiB page tables */
+    /* 2-level (L1->L2) or 3-level (L0->L1->L2 for >=64 GiB M4) 16 KiB page tables */
+    bool                     four_level;
+    uint32_t                 l0_index;
+    uint64_t                *l0_va;
+    uint64_t                 l0_pa;
     uint64_t                *l1_va;
     uint64_t                 l1_pa;
     uint32_t                 l2_pool_size;
@@ -240,12 +263,14 @@ bool               apple_ane_dart_check_fault(apple_ane_dart_t *dart);
  *   - 100% Live-ADT/IODT Verified:
  *       * M2 H14 (T8112): engine_base=0x26A000000, ane_type=0x80, preloaded_fw=1,
  *         dart-id=23, active SID={0}, 32 MiB SRAM, 15.8 TOPS.
+ *       * M4 H16 (T8132): engine_base=0x500000000, ane_type=0x100, preloaded_fw=1,
+ *         dart-id=25, active SID={0, 11(MPM)}, bypass-10, aux_regs[0], 64 MiB SRAM, 38.0 TOPS.
  *       * M4 H16 (T6041): engine_base=0x484000000, ane_type=0x110, preloaded_fw=1,
- *         dart-id=35, active SID={0, 11(MPM)}, aux_regs[0..3], 64 MiB SRAM, 38.0 TOPS.
+ *         dart-id=35, active SID={0, 11(MPM)}, bypass-15, aux_regs[0..3], 64 MiB SRAM, 38.0 TOPS.
  *   - Clean-Room Modelled / Hardware-Pending Silicon Validation (Gate N0):
  *       * ASC RTKit mailbox register offsets (+0x001000) and TM/TQ offsets
  *         (+0x20000 / +0x21000) follow the H13/H14 programming model (`eiln/ane`).
- *       * On M4 H16 (`ane_type == 0x110`), extended TD fields (`mpm_sid_mask`,
+ *       * On M4 H16 (`ane_type == 0x100` / `0x110`), extended TD fields (`mpm_sid_mask`,
  *         `sram_tile_mask`, `bf16_tile_cfg`, `aux_channel_mask`) are marked
  *         HARDWARE-PENDING until captured by live M4 Gate N0 trace.
  */
@@ -380,7 +405,7 @@ typedef struct apple_ane_td {
 AANE_STATIC_ASSERT(sizeof(apple_ane_td_t) == 32u, ane_td_256bit_32b);
 
 /*
- * M4 H16 (ane_type == 0x110) 512-bit Extended Task Descriptor Layout:
+ * M4 H16 (ane_type == 0x100 on T8132, 0x110 on T6040/T6041) 512-bit Extended Task Descriptor Layout:
  *   - `base`: shared 256-bit H13/H14/H16 base TD header.
  *   - `mpm_sid_mask` [LIVE-IODT VERIFIED SID 0 & SID 11]:
  *       Bitmask of DART SIDs active for H16 task (`1u << 0` = mapper-ane0,

@@ -16,7 +16,7 @@ Signature="$WINDOWS NT$"
 Class=MEDIA
 ClassGuid={4d36e96c-e325-11ce-bfc1-08002be10318}
 Provider=%ProviderName%
-DriverVer=12/08/2026,1.0.0.17
+DriverVer=12/10/2026,1.0.0.29
 CatalogFile=AppleAudio.cat
 PnpLockdown=1
 
@@ -155,7 +155,7 @@ AppleAudioT8103.DeviceDesc     = "Apple M1 (T8103) Speaker & CS42L83/84 ACX Audi
 AppleAudioT8112.DeviceDesc     = "Apple M2 (T8112) 4-Speaker & CS42L84 ACX Audio"
 AppleAudioT6020.DeviceDesc     = "Apple M2 Pro (T6020) 6-Speaker & CS42L84 ACX Audio"
 AppleAudioT6021.DeviceDesc     = "Apple M2 Max (T6021) 6-Speaker & CS42L84 ACX Audio"
-AppleAudioT8132.DeviceDesc     = "Apple M4 (T8132) 4-Speaker & CS42L84 ACX Audio"
+AppleAudioT8132.DeviceDesc     = "Apple M4 (T8132) 6-Speaker & CS42L84 ACX Audio"
 AppleAudioT6040.DeviceDesc     = "Apple M4 Pro (T6040) 6-Speaker & CS42L84 ACX Audio"
 AppleAudioT6041.DeviceDesc     = "Apple M4 Max (T6041) 6-Speaker & CS42L84 ACX Audio"
 AppleAudio.ServiceDesc         = "Apple Silicon ACX Audio Driver with Speaker Protection DSP"

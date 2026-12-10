@@ -85,8 +85,12 @@ extern "C" {
 #define SN012776_TDM_CFG0_96KHZ      0x0AU /* 88.2/96 kHz rate code (BIT(3)|BIT(1)) */
 #define SN012776_TDM_CFG1_I2S_IB     0x03U /* RX_OFFSET=1 BCLK (0x02) + RX_EDGE=falling (0x01) */
 #define SN012776_TDM_CFG2_SCFG_MONO_L 0x10U /* Play TDM slot selected in TDM_CFG3[3:0] */
+#define SN012776_TDM_CFG2_RXW_24BIT  0x08U /* 24-bit word length (M4 AOP audio-speaker tx_bits=24) */
 #define SN012776_TDM_CFG2_RXW_32BIT  0x0CU /* 32-bit word length */
 #define SN012776_TDM_CFG2_RXS_32BIT  0x02U /* 32-bit slot length */
+#define SN012776_TDM_CFG2_24BIT_MONO (SN012776_TDM_CFG2_SCFG_MONO_L | \
+                                      SN012776_TDM_CFG2_RXW_24BIT    | \
+                                      SN012776_TDM_CFG2_RXS_32BIT) /* 0x1A */
 #define SN012776_TDM_CFG2_32BIT_MONO (SN012776_TDM_CFG2_SCFG_MONO_L | \
                                       SN012776_TDM_CFG2_RXW_32BIT    | \
                                       SN012776_TDM_CFG2_RXS_32BIT) /* 0x1E */
