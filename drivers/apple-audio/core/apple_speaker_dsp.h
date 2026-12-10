@@ -39,9 +39,12 @@ extern "C" {
 #endif
 
 /* Fixed-point scale constants */
+#define APPLE_DSP_Q24_ONE          (1 << 24)  /* 16777216 (1.0x in Q24) */
+#define APPLE_DSP_Q24_MAX_GAIN     (1 << 28)  /* 268435456 (16.0x / +24.08 dB max Q24 gain) */
 #define APPLE_DSP_Q28_ONE          (1 << 28)  /* 268435456 */
 #define APPLE_DSP_Q30_ONE          (1 << 30)  /* 1073741824 */
 #define APPLE_DSP_Q31_MAX          2147483647 /* +0.9999999995 (0 dBFS) */
+#define APPLE_AOP_DMIC_PREAMP_SHIFT 4U        /* +24.08 dB (16x) digital preamp makeup for AOP PDM mics */
 
 #define APPLE_DSP_MAX_CHANNELS        APPLE_AUDIO_MAX_SPEAKERS
 #define APPLE_DSP_LOOKAHEAD_LEN       16U        /* 16 samples = 0.33 ms @ 48 kHz */
@@ -187,6 +190,14 @@ uint32_t apple_dsp_q31_to_f32_bits(int32_t q31);
  */
 int32_t  apple_dsp_db_q16_to_gain_q30(int32_t db_q16);
 
+/* Pure-integer (zero-FPU) ACX Q16.16 dB volume (1/65536 dB) -> Q24 linear gain converter.
+ * Supports full capture slider boost range without int32_t overflow:
+ *   - db_q16 <= -96 dB -> 0
+ *   - db_q16 == 0 dB   -> APPLE_DSP_Q24_ONE (1 << 24 = 1.0x)
+ *   - db_q16 > 0 dB    -> clamped to +24 dB (<= APPLE_DSP_Q24_MAX_GAIN = 1 << 28 = 16.0x)
+ */
+int32_t  apple_dsp_db_q16_to_gain_q24(int32_t db_q16);
+
 /* Pure-integer (zero-FPU) Apple AOP 3-mic FLOAT_LE beamformed downmix + host gain/mute:
  *   - Input:  num_frames * 3 IEEE-754 float32 bit patterns (12 bytes/frame from admac-aop-audio RX ch 1)
  *   - Mono   (out_channels == 1): (mic0 + mic1 + mic2) / 3
@@ -242,7 +253,7 @@ apple_aud_status_t apple_aop_beamformer_process_f32_to_pcm16(
     int16_t *out_pcm16,
     uint32_t num_frames,
     uint32_t out_channels,
-    int32_t gain_q30,
+    int32_t gain_q24,
     bool muted);
 apple_aud_status_t apple_aop_beamformer_process_f32_to_q31(
     apple_aop_beamformer_t *bf,
@@ -250,7 +261,7 @@ apple_aud_status_t apple_aop_beamformer_process_f32_to_q31(
     int32_t *out_q31,
     uint32_t num_frames,
     uint32_t out_channels,
-    int32_t gain_q30,
+    int32_t gain_q24,
     bool muted);
 
 /* Route stereo IEEE-754 float32 (passed as uint32_t bit patterns, zero FPU!) into all
@@ -374,7 +385,7 @@ apple_aud_status_t apple_audio_compute_pcm16_stats(
 #define APPLE_AUDIO_RENDER_VOL_DEFAULT_Q16 (-12 * 65536) /* -12.0 dB safe audible default */
 #define APPLE_AUDIO_HP_VOL_DEFAULT_Q16     (-18 * 65536) /* -18.0 dB safe headphone default */
 #define APPLE_AUDIO_CAP_VOL_MIN_DB_Q16     (-48 * 65536) /* -48.0 dB */
-#define APPLE_AUDIO_CAP_VOL_MAX_DB_Q16     (6 * 65536)   /*  +6.0 dB */
+#define APPLE_AUDIO_CAP_VOL_MAX_DB_Q16     (18 * 65536)  /* +18.0 dB */
 #define APPLE_AUDIO_VOL_STEP_Q16           32768U        /*   0.5 dB */
 
 typedef struct {
@@ -411,11 +422,14 @@ apple_aud_status_t apple_audio_mute_get(const apple_audio_vol_mute_state_t *st,
                                         uint32_t channel,
                                         bool *muted_out);
 
-/* Query mute/gain helpers (pure integer Q30, 0 FPU) */
+/* Query mute/gain helpers (pure integer Q30 / Q24, 0 FPU) */
 bool    apple_audio_vol_is_all_muted(const apple_audio_vol_mute_state_t *st);
 int32_t apple_audio_vol_channel_gain_q30(const apple_audio_vol_mute_state_t *st,
                                          uint32_t channel);
 int32_t apple_audio_vol_effective_gain_q30(const apple_audio_vol_mute_state_t *st);
+int32_t apple_audio_vol_channel_gain_q24(const apple_audio_vol_mute_state_t *st,
+                                         uint32_t channel);
+int32_t apple_audio_vol_effective_gain_q24(const apple_audio_vol_mute_state_t *st);
 int32_t apple_audio_vol_channel_rel_gain_q30(const apple_audio_vol_mute_state_t *st,
                                              uint32_t channel);
 
@@ -459,6 +473,33 @@ apple_aud_status_t apple_audio_pump_render_packet_to_speakers(
     int32_t *out_speakers_q31,
     uint32_t out_capacity_bytes,
     uint32_t *out_bytes_written);
+
+/* Pure-integer host PCM sample packer (Q31 -> 16/24/32-bit PCM or 32-bit IEEE float, 0 FPU) */
+void apple_audio_write_host_sample_q31(uint8_t *base,
+                                       uint32_t sample_index,
+                                       int32_t sample_q31,
+                                       uint32_t bits_per_sample,
+                                       bool is_float32);
+
+/* Pure-integer WaveRT capture packet materializer (DISPATCH_LEVEL DPC safe, 0 FPU):
+ * Reads one completed capture packet from the cyclic non-cached ADMAC DMA ring
+ * (`use_aop_3ch_f32 == true`: 3-ch IEEE-754 FLOAT_LE -> integer beamformer +24 dB preamp +
+ * soft-knee limiter; `false`: 2-ch S32 TRRS headset mic), applies CaptureVolMute Q24 gain,
+ * packs into the shared host RT ring (`dst_host_packet`), and optionally reports peak |PCM16|.
+ */
+apple_aud_status_t apple_audio_materialize_capture_packet(
+    apple_aop_beamformer_t *bf,
+    const apple_audio_vol_mute_state_t *cap_vol,
+    const volatile uint32_t *dma_ring_u32,
+    uint32_t dma_ring_bytes,
+    uint32_t dma_byte_offset,
+    uint8_t *dst_host_packet,
+    uint32_t num_frames,
+    uint32_t host_channels,
+    uint32_t bits_per_sample,
+    bool is_float32,
+    bool use_aop_3ch_f32,
+    int32_t *peak_pcm16_out);
 
 #ifdef __cplusplus
 }

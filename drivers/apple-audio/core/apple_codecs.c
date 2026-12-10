@@ -1674,12 +1674,22 @@ apple_aud_status_t apple_cs42l84_init(apple_cs42l84_t *codec,
         st = cs42l84_write_dac_vol16(codec, CS42L84_HP_VOL_MUTE);
         if (st != APPLE_AUD_OK) return st;
 
-        /* 3. Exact mainline Linux cs42l84_setup_plug_detect() (enables TR_SENSE 0x1802 bit 3!) */
+        /* 3. Exact mainline Linux cs42l84_setup_plug_detect() (enables TR_SENSE 0x1802 bit 3!).
+         * Park TR_SENSE=0 first so any stale warm-boot/prior-driver debounce state resets cleanly
+         * before programming per-SoC tip/ring sense polarity (T8132/J715 ADT has ringsense-inverted=1
+         * with NO tipsense-inverted, while T8112 uses TIP_SENSE_CTL_INV=1). Also explicitly clear
+         * TIP_SENSE_CTL2_INV (0x1473 bit 5) so warm-boot state never double-inverts tip polarity. */
+        st = cs_update_bits16(codec, CS42L84_REG16_MSM_BLOCK_EN3,
+                              CS42L84_MSM_BLOCK_EN3_TR_SENSE, 0x00U);
+        if (st != APPLE_AUD_OK) return st;
         st = cs_update_bits16(codec, CS42L84_REG16_MIC_DET_CTL4,
                               CS42L84_MIC_DET_CTL4_LATCH_TO_VP, CS42L84_MIC_DET_CTL4_LATCH_TO_VP);
         if (st != APPLE_AUD_OK) return st;
-        st = cs_update_bits16(codec, CS42L84_REG16_TIP_SENSE_CTL2,
-                              CS42L84_TIP_SENSE_CTL2_MODE_MASK, CS42L84_TIP_SENSE_CTL2_SHORT_DET);
+        st = cs_update_bits16(
+            codec,
+            CS42L84_REG16_TIP_SENSE_CTL2,
+            (uint8_t)(CS42L84_TIP_SENSE_CTL2_MODE_MASK | CS42L84_TIP_SENSE_CTL2_INV),
+            CS42L84_TIP_SENSE_CTL2_SHORT_DET);
         if (st != APPLE_AUD_OK) return st;
         st = cs_update_bits16(
             codec,
@@ -1688,12 +1698,15 @@ apple_aud_status_t apple_cs42l84_init(apple_cs42l84_t *codec,
                       CS42L84_RING_SENSE_CTL_FALL_MASK | CS42L84_RING_SENSE_CTL_RISE_MASK),
             CS42L84_RING_SENSE_CTL_INIT);
         if (st != APPLE_AUD_OK) return st;
+        uint8_t tip_ctl_init = apple_cs42l84_tip_sense_inverted_for_soc(soc)
+                                   ? CS42L84_TIP_SENSE_CTL_INIT
+                                   : CS42L84_TIP_SENSE_CTL_INIT_NO_INV;
         st = cs_update_bits16(
             codec,
             CS42L84_REG16_TIP_SENSE_CTL,
             (uint8_t)(CS42L84_TIP_SENSE_CTL_INV |
                       CS42L84_TIP_SENSE_CTL_FALL_MASK | CS42L84_TIP_SENSE_CTL_RISE_MASK),
-            CS42L84_TIP_SENSE_CTL_INIT);
+            tip_ctl_init);
         if (st != APPLE_AUD_OK) return st;
         st = cs_update_bits16(codec, CS42L84_REG16_MSM_BLOCK_EN3,
                               CS42L84_MSM_BLOCK_EN3_TR_SENSE, CS42L84_MSM_BLOCK_EN3_TR_SENSE);
@@ -1718,9 +1731,19 @@ apple_aud_status_t apple_cs42l84_init(apple_cs42l84_t *codec,
             (uint8_t)(CS42L84_RS_PLUG | CS42L84_RS_UNPLUG));
         if (st != APPLE_AUD_OK) return st;
 
-        /* Snapshot initial TSRS_PLUG_STATUS (0x1288) for diagnostics; leave jack_state=NONE
-         * so the first apple_cs42l84_poll_jack() reports changed=true if already plugged! */
-        uint8_t init_plug = 0U;
+        /* Snapshot TIP_SENSE_CTL2 (0x1473), TIP_SENSE_CTL (0x1283), and initial TSRS_PLUG_STATUS
+         * (0x1288) after brief TR_SENSE settle delay; leave jack_state=NONE so the first
+         * apple_cs42l84_poll_jack() reports changed=true if already plugged! */
+        if (codec->i2c.delay_us) {
+            codec->i2c.delay_us(codec->i2c.ctx, 2000U);
+        }
+        uint8_t ctl2_rb = 0U, ctl_rb = 0U, init_plug = 0U;
+        if (cs_read16(codec, CS42L84_REG16_TIP_SENSE_CTL2, &ctl2_rb) == APPLE_AUD_OK) {
+            codec->tip_ctl2_raw = ctl2_rb;
+        }
+        if (cs_read16(codec, CS42L84_REG16_TIP_SENSE_CTL, &ctl_rb) == APPLE_AUD_OK) {
+            codec->tip_ctl_raw = ctl_rb;
+        }
         if (cs_read16(codec, CS42L84_REG16_TSRS_PLUG_STATUS, &init_plug) == APPLE_AUD_OK) {
             codec->last_plug_status_raw = init_plug;
         }

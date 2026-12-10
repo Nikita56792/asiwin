@@ -1390,6 +1390,9 @@ AllocateAgbpBackingPool (
 
 typedef struct {
   BOOLEAN               Active;
+  BOOLEAN               IsG16;
+  UINT32                ChipId;
+  UINT32                DsdtChipId;
   UINT8                 *SsdtBuf;
   UINTN                 SsdtLen;
   UINT64                AgbpBase;
@@ -1398,6 +1401,10 @@ typedef struct {
   BOOLEAN               HasBootFb;
   UINT64                BootFbBase;
   UINT64                BootFbSize;
+  UINT32                G16MemCount;
+  BOOLEAN               HasSharedRo;
+  UINT64                SharedL2Base;
+  UINT64                SharedL2Size;
   UINT32                HwCoreMask;
   UINT32                ActiveCores;
 } ASI_AGX_WDDM_RESULT;
@@ -1708,6 +1715,9 @@ PrepareT8112AgxWddm (
   }
 
   Result->Active      = TRUE;
+  Result->IsG16       = FALSE;
+  Result->ChipId      = ASI_AGX_T8112_CHIP_ID;
+  Result->DsdtChipId  = ASI_AGX_T8112_CHIP_ID;
   Result->SsdtBuf     = SsdtBuf;
   Result->SsdtLen     = (UINTN)SsdtLen;
   Result->AgbpBase    = AgbpBase;
@@ -1718,6 +1728,309 @@ PrepareT8112AgxWddm (
   Result->BootFbSize  = FbSize;
   Result->HwCoreMask  = InfoCopy.hw_core_mask;
   Result->ActiveCores = InfoCopy.active_cores;
+  return TRUE;
+}
+
+STATIC
+BOOLEAN
+PrepareG16AgxWddm (
+  IN  UINT32               SocTarget,
+  OUT ASI_AGX_WDDM_RESULT  *Result
+  )
+{
+  STATIC CONST UINT32          kRequiredFlags = ASI_AGX_INFO_FLAG_INITDATA_READY |
+                                                ASI_AGX_INFO_FLAG_CARVEOUTS_WB |
+                                                ASI_AGX_INFO_FLAG_G16_UAT42 |
+                                                ASI_AGX_INFO_FLAG_G16_ASC_V6;
+  ARM_HVC_ARGS                 Hvc;
+  UINT64                       InfoPa;
+  UINT64                       InfoSize;
+  UINT32                       InfoChipId;
+  UINT32                       InfoFlags;
+  UINT32                       DsdtChipId;
+  asi_agx_carveout_desc_t      HvcCarveouts[ASI_AGX_CARVEOUT_COUNT];
+  UINT64                       SharedL2Base;
+  UINT64                       SharedL2Size;
+  UINT64                       ExtPa;
+  UINT64                       ExtSize;
+  UINT32                       ExtGpuGen;
+  UINT32                       ExtCrc32;
+  asi_agx_handoff_info_v1_t    InfoCopy;
+  asi_agx_g16_ext_v1_t         ExtCopy;
+  EFI_CPU_ARCH_PROTOCOL        *Cpu;
+  EFI_STATUS                   Status;
+  UINT32                       Idx;
+  asi_agx_g16_wddm_ssdt_cfg_t  SsdtCfg;
+  UINT8                        *SsdtBuf;
+  INT64                        SsdtLen;
+  BOOLEAN                      HasSharedRo;
+  int                          Rc;
+
+  ZeroMem (Result, sizeof (*Result));
+
+  if (!AsiAgxEl2HvcAvailable ()) {
+    return FALSE;
+  }
+
+  //
+  // Query EL2 HV_WIN_HVC_AGX_INFO (0xC6000034) subfunction 0 (HEADER).
+  // Default boots without HV_WIN_FLAG_AGX_WDDM return NOT_READY (-1), so
+  // non-WDDM M4 boots remain 100% untouched.
+  //
+  ZeroMem (&Hvc, sizeof (Hvc));
+  Hvc.Arg0 = ASI_HV_WIN_HVC_AGX_INFO;
+  Hvc.Arg1 = ASI_HV_WIN_AGX_INFO_SUB_HEADER;
+  ArmCallHvc (&Hvc);
+  if (Hvc.Arg0 != ASI_HV_WIN_AGX_STATUS_OK) {
+    return FALSE;
+  }
+
+  InfoPa     = (UINT64)Hvc.Arg1;
+  InfoSize   = (UINT64)Hvc.Arg2;
+  InfoChipId = (UINT32)(RShiftU64 ((UINT64)Hvc.Arg3, 32));
+  InfoFlags  = (UINT32)((UINT64)Hvc.Arg3 & 0xFFFFFFFFULL);
+
+  if (SocTarget == ASI_SOC_T8132) {
+    DsdtChipId = ASI_AGX_T8132_CHIP_ID;
+    if (InfoChipId != ASI_AGX_T8132_CHIP_ID) {
+      AcpiPrintLine ("[ASIWIN-ACPI] ERROR: G16 AGX_WDDM chip_id=0x%x mismatch for T8132 UEFI\r\n", InfoChipId);
+      return FALSE;
+    }
+  } else if (SocTarget == ASI_SOC_T6041) {
+    DsdtChipId = ASI_AGX_T6041_CHIP_ID;
+    if ((InfoChipId != ASI_AGX_T6041_CHIP_ID) && (InfoChipId != ASI_AGX_T6040_CHIP_ID)) {
+      AcpiPrintLine ("[ASIWIN-ACPI] ERROR: G16 AGX_WDDM chip_id=0x%x mismatch for T604x UEFI\r\n", InfoChipId);
+      return FALSE;
+    }
+  } else {
+    return FALSE;
+  }
+
+  if ((InfoPa == 0ULL) ||
+      ((InfoPa & (ASI_AGX_PAGE_SIZE - 1ULL)) != 0ULL) ||
+      (InfoPa < ASI_AGX_M4_MIN_DRAM_PA) ||
+      (InfoPa > ASI_AGX_M4_PA_LIMIT - ASI_AGX_PAGE_SIZE) ||
+      (InfoSize != ASI_AGX_INFO_SIZE) ||
+      ((InfoFlags & kRequiredFlags) != kRequiredFlags))
+  {
+    AcpiPrintLine (
+      "[ASIWIN-ACPI] ERROR: G16 AGX_WDDM HVC header invalid (pa=0x%lx sz=%lu chip=0x%x flags=0x%x)\r\n",
+      InfoPa,
+      InfoSize,
+      InfoChipId,
+      InfoFlags
+      );
+    return FALSE;
+  }
+
+  //
+  // Query all 6 carveout descriptors via subfunction 1 (CARVEOUT):
+  //   [0]=ttbs, [1]=pagetables, [2]=handoff, [3]=__TEXT, [4]=__DATA, [5]=__DATA_SHARED_RO (opt).
+  //
+  ZeroMem (HvcCarveouts, sizeof (HvcCarveouts));
+  for (Idx = 0U; Idx < ASI_AGX_CARVEOUT_COUNT; Idx++) {
+    ZeroMem (&Hvc, sizeof (Hvc));
+    Hvc.Arg0 = ASI_HV_WIN_HVC_AGX_INFO;
+    Hvc.Arg1 = ASI_HV_WIN_AGX_INFO_SUB_CARVEOUT;
+    Hvc.Arg2 = Idx;
+    ArmCallHvc (&Hvc);
+    if (Hvc.Arg0 != ASI_HV_WIN_AGX_STATUS_OK) {
+      AcpiPrintLine ("[ASIWIN-ACPI] ERROR: G16 AGX_WDDM HVC carveout[%u] failed (rc=0x%lx)\r\n", Idx, (UINT64)Hvc.Arg0);
+      return FALSE;
+    }
+
+    HvcCarveouts[Idx].phys_base    = (UINT64)Hvc.Arg1;
+    HvcCarveouts[Idx].map_size     = (UINT64)Hvc.Arg2;
+    HvcCarveouts[Idx].payload_size = (UINT32)(RShiftU64 ((UINT64)Hvc.Arg3, 32));
+    HvcCarveouts[Idx].flags        = (UINT32)((UINT64)Hvc.Arg3 & 0xFFFFFFFFULL);
+  }
+
+  //
+  // Query M4 G16 extension via subfunction 2:
+  //   arg=0 -> shared_l2 (4th UAT carveout) PA/size
+  //   arg=2 -> "AG16" 128-byte extension descriptor PA/size/CRC32
+  //
+  ZeroMem (&Hvc, sizeof (Hvc));
+  Hvc.Arg0 = ASI_HV_WIN_HVC_AGX_INFO;
+  Hvc.Arg1 = ASI_HV_WIN_AGX_INFO_SUB_G16_EXT;
+  Hvc.Arg2 = ASI_HV_WIN_AGX_G16_EXT_ARG_L2;
+  ArmCallHvc (&Hvc);
+  if (Hvc.Arg0 != ASI_HV_WIN_AGX_STATUS_OK) {
+    AcpiPrintLine ("[ASIWIN-ACPI] ERROR: G16 AGX_WDDM HVC sub=2 arg=0 (shared_l2) failed (rc=0x%lx)\r\n", (UINT64)Hvc.Arg0);
+    return FALSE;
+  }
+
+  SharedL2Base = (UINT64)Hvc.Arg1;
+  SharedL2Size = (UINT64)Hvc.Arg2;
+
+  ZeroMem (&Hvc, sizeof (Hvc));
+  Hvc.Arg0 = ASI_HV_WIN_HVC_AGX_INFO;
+  Hvc.Arg1 = ASI_HV_WIN_AGX_INFO_SUB_G16_EXT;
+  Hvc.Arg2 = ASI_HV_WIN_AGX_G16_EXT_ARG_DESC;
+  ArmCallHvc (&Hvc);
+  if (Hvc.Arg0 != ASI_HV_WIN_AGX_STATUS_OK) {
+    AcpiPrintLine ("[ASIWIN-ACPI] ERROR: G16 AGX_WDDM HVC sub=2 arg=2 (AG16 ext) failed (rc=0x%lx)\r\n", (UINT64)Hvc.Arg0);
+    return FALSE;
+  }
+
+  ExtPa     = (UINT64)Hvc.Arg1;
+  ExtSize   = (UINT64)Hvc.Arg2;
+  ExtGpuGen = (UINT32)(RShiftU64 ((UINT64)Hvc.Arg3, 32));
+  ExtCrc32  = (UINT32)((UINT64)Hvc.Arg3 & 0xFFFFFFFFULL);
+
+  if ((ExtPa != InfoPa + ASI_AGX_G16_EXT_OFFSET) ||
+      (ExtSize != ASI_AGX_G16_EXT_SIZE) ||
+      (ExtGpuGen != ASI_AGX_M4_GPU_GEN))
+  {
+    AcpiPrintLine (
+      "[ASIWIN-ACPI] ERROR: G16 AGX_WDDM ext descriptor invalid (pa=0x%lx sz=%lu gen=%u)\r\n",
+      ExtPa,
+      ExtSize,
+      ExtGpuGen
+      );
+    return FALSE;
+  }
+
+  Rc = asi_agx_validate_g16_carveouts (HvcCarveouts, SharedL2Base, SharedL2Size);
+  if (Rc != ASI_AGX_WDDM_OK) {
+    AcpiPrintLine ("[ASIWIN-ACPI] ERROR: G16 AGX_WDDM carveouts validation failed (rc=%d)\r\n", Rc);
+    return FALSE;
+  }
+
+  Cpu = NULL;
+  (VOID)gBS->LocateProtocol (&gEfiCpuArchProtocolGuid, NULL, (VOID **)&Cpu);
+
+  //
+  // Reserve the EL2 info page, all 4 UAT carveouts (ttbs, pagetables, handoff,
+  // shared_l2), and all present FW segments (__TEXT, __DATA, optional __DATA_SHARED_RO)
+  // as EfiReservedMemoryType (Normal-WB) so Stage-1 can safely read InfoPa/ExtPa and
+  // Windows MmGetPhysicalMemoryRanges() excludes every GPU DRAM region.
+  // (No 1 GiB AGBP reservation is used for M4 G16.)
+  //
+  Status = ReserveAgxDramRangeAsWb (InfoPa, ASI_AGX_PAGE_SIZE, Cpu);
+  if (EFI_ERROR (Status)) {
+    AcpiPrintLine ("[ASIWIN-ACPI] ERROR: Failed to reserve G16 AGX info page 0x%lx: %r\r\n", InfoPa, Status);
+    return FALSE;
+  }
+
+  for (Idx = 0U; Idx < ASI_AGX_CARVEOUT_COUNT; Idx++) {
+    if ((Idx == ASI_AGX_CARVEOUT_G16_FW_SHARED_RO) && (HvcCarveouts[Idx].map_size == 0ULL)) {
+      continue;
+    }
+
+    Status = ReserveAgxDramRangeAsWb (
+               HvcCarveouts[Idx].phys_base,
+               HvcCarveouts[Idx].map_size,
+               Cpu
+               );
+    if (EFI_ERROR (Status)) {
+      AcpiPrintLine (
+        "[ASIWIN-ACPI] ERROR: Failed to reserve G16 AGX carveout[%u] 0x%lx+0x%lx: %r\r\n",
+        Idx,
+        HvcCarveouts[Idx].phys_base,
+        HvcCarveouts[Idx].map_size,
+        Status
+        );
+      return FALSE;
+    }
+  }
+
+  Status = ReserveAgxDramRangeAsWb (SharedL2Base, SharedL2Size, Cpu);
+  if (EFI_ERROR (Status)) {
+    AcpiPrintLine (
+      "[ASIWIN-ACPI] ERROR: Failed to reserve G16 AGX shared_l2 0x%lx+0x%lx: %r\r\n",
+      SharedL2Base,
+      SharedL2Size,
+      Status
+      );
+    return FALSE;
+  }
+
+  //
+  // Read & validate the 400-byte "AGG1" header and 128-byte "AG16" extension block
+  // from the EL2 info page and cross-check against HVC replies.
+  //
+  InvalidateDataCacheRange ((VOID *)(UINTN)InfoPa, ASI_AGX_PAGE_SIZE);
+  CopyMem (&InfoCopy, (CONST VOID *)(UINTN)InfoPa, sizeof (InfoCopy));
+  CopyMem (&ExtCopy, (CONST VOID *)(UINTN)ExtPa, sizeof (ExtCopy));
+
+  Rc = asi_agx_validate_g16_handoff_info (&InfoCopy, InfoChipId);
+  if (Rc != ASI_AGX_WDDM_OK) {
+    AcpiPrintLine ("[ASIWIN-ACPI] ERROR: G16 AGG1 info page @ 0x%lx failed validation (rc=%d)\r\n", InfoPa, Rc);
+    return FALSE;
+  }
+
+  if (CompareMem (InfoCopy.carveouts, HvcCarveouts, sizeof (HvcCarveouts)) != 0) {
+    AcpiPrintLine ("[ASIWIN-ACPI] ERROR: G16 AGG1 info page carveouts diverge from HVC replies\r\n");
+    return FALSE;
+  }
+
+  Rc = asi_agx_validate_g16_ext (&ExtCopy, InfoChipId);
+  if (Rc != ASI_AGX_WDDM_OK) {
+    AcpiPrintLine ("[ASIWIN-ACPI] ERROR: G16 AG16 ext block @ 0x%lx failed validation (rc=%d)\r\n", ExtPa, Rc);
+    return FALSE;
+  }
+
+  if ((ExtCopy.shared_l2_base != SharedL2Base) ||
+      (ExtCopy.shared_l2_size != SharedL2Size) ||
+      (ExtCopy.ext_crc32 != ExtCrc32) ||
+      (ExtCopy.fw_text_pa != InfoCopy.carveouts[ASI_AGX_CARVEOUT_G16_FW_TEXT].phys_base) ||
+      (ExtCopy.fw_data_pa != InfoCopy.carveouts[ASI_AGX_CARVEOUT_G16_FW_DATA].phys_base) ||
+      (ExtCopy.fw_shared_ro_pa != InfoCopy.carveouts[ASI_AGX_CARVEOUT_G16_FW_SHARED_RO].phys_base))
+  {
+    AcpiPrintLine ("[ASIWIN-ACPI] ERROR: G16 AG16 ext block diverges from AGG1/HVC metadata\r\n");
+    return FALSE;
+  }
+
+  //
+  // Build dynamic ACPI 6.5 SSDT ("T8132AGX" / "T6040AGX" / "T6041AGX") defining
+  // \_SB.AGX0 (_HID = "APG28132" / "APG26040" / "APG26041").
+  // Clamp SGX MMIO window length to 0x2000000 (disjoint from GFX-ASC at +0x2600000,
+  // exact Glass-m4 AGXW_G16*_SGX_SIZE contract; raw ADT reg[0] length is 0x4000000/0x3758000).
+  //
+  ZeroMem (&SsdtCfg, sizeof (SsdtCfg));
+  SsdtCfg.chip_id           = InfoCopy.chip_id;
+  SsdtCfg.sgx_mmio_base     = InfoCopy.sgx_mmio_base;
+  SsdtCfg.sgx_mmio_size     = ((InfoCopy.sgx_mmio_size != 0ULL) &&
+                               (InfoCopy.sgx_mmio_size < ASI_AGX_G16G_SGX_SIZE))
+                              ? InfoCopy.sgx_mmio_size
+                              : ASI_AGX_G16G_SGX_SIZE;
+  SsdtCfg.gfx_asc_mmio_base = InfoCopy.gfx_asc_mmio_base;
+  SsdtCfg.gfx_asc_mmio_size = (InfoCopy.gfx_asc_mmio_size != 0ULL)
+                              ? InfoCopy.gfx_asc_mmio_size
+                              : ASI_AGX_G16G_ASC_SIZE;
+  CopyMem (SsdtCfg.carveouts, InfoCopy.carveouts, sizeof (SsdtCfg.carveouts));
+  SsdtCfg.shared_l2_base = ExtCopy.shared_l2_base;
+  SsdtCfg.shared_l2_size = ExtCopy.shared_l2_size;
+  SsdtCfg.gfx_asc_gsiv   = InfoCopy.gfx_asc_spi;
+
+  SsdtBuf = AllocateZeroPool (ASI_AGX_WDDM_SSDT_CAP);
+  if (SsdtBuf == NULL) {
+    return FALSE;
+  }
+
+  SsdtLen = asi_agx_build_g16_wddm_ssdt (SsdtBuf, ASI_AGX_WDDM_SSDT_CAP, &SsdtCfg);
+  if (SsdtLen <= 0) {
+    AcpiPrintLine ("[ASIWIN-ACPI] ERROR: Failed to build G16 AGX SSDT AML (rc=%ld)\r\n", SsdtLen);
+    FreePool (SsdtBuf);
+    return FALSE;
+  }
+
+  HasSharedRo = (InfoCopy.carveouts[ASI_AGX_CARVEOUT_G16_FW_SHARED_RO].map_size > 0ULL);
+
+  Result->Active       = TRUE;
+  Result->IsG16        = TRUE;
+  Result->ChipId       = InfoCopy.chip_id;
+  Result->DsdtChipId   = DsdtChipId;
+  Result->SsdtBuf      = SsdtBuf;
+  Result->SsdtLen      = (UINTN)SsdtLen;
+  Result->GfxAscGsiv   = SsdtCfg.gfx_asc_gsiv;
+  Result->G16MemCount  = HasSharedRo ? 9U : 8U;
+  Result->HasSharedRo  = HasSharedRo;
+  Result->SharedL2Base = ExtCopy.shared_l2_base;
+  Result->SharedL2Size = ExtCopy.shared_l2_size;
+  Result->HwCoreMask   = InfoCopy.hw_core_mask;
+  Result->ActiveCores  = InfoCopy.active_cores;
   return TRUE;
 }
 
@@ -1954,8 +2267,16 @@ AsiWinAcpiDxeEntry (
     }
   }
 
+  //
+  // Install DBG2 ONLY on QEMU_VIRT (real PL011) or when EL2 reports live virtual PL011
+  // VUART0 (SENR_CAP_VUART_PL011). In standalone cable-free Apple Silicon boots, omitting
+  // DBG2 alongside SPCR prevents falling back to non-standard Apple S5L subtype 0x0013
+  // (\_SB.COM0), which hangs ntoskrnl/hal at the Windows boot logo.
+  //
   Dbg2Len = 0;
-  if (Topo.has_uart != 0) {
+  if ((Topo.has_uart != 0) &&
+      (VuartPl011Active || (SocTarget == ASI_SOC_QEMU_VIRT)))
+  {
     ZeroMem (Buf, ASI_ACPI_BUF_SIZE);
     Dbg2Len = asi_build_dbg2 (Buf, ASI_ACPI_BUF_SIZE, &Topo);
     if ((Dbg2Len <= 0) || EFI_ERROR (InstallBlob (AcpiTable, "DBG2", Buf, (UINTN)Dbg2Len))) {
@@ -1988,7 +2309,10 @@ AsiWinAcpiDxeEntry (
   FreePool (Buf);
 
   //
-  // Opt-in Phase-2 M2 (T8112 / G14G) Borealis AppleAgxWddm handoff:
+  // Opt-in Borealis AppleAgxWddm handoff:
+  //   - M2 (T8112 / G14G): _HID=APG28112 + 1 GiB AGBP backing pool
+  //   - M4 (T8132 / G16G, T6040 / G16S, T6041 / G16C): _HID=APG28132/APG26040/APG26041
+  //     with 42-bit UAT + iBoot FW segments (no AGBP)
   // Active ONLY when EL2 HV_WIN_HVC_AGX_INFO (0xC6000034) reports WDDM ready
   // (HV_WIN_FLAG_AGX_WDDM = 1 << 12). Default boots stay 100% untouched.
   //
@@ -2007,6 +2331,15 @@ AsiWinAcpiDxeEntry (
         AcpiPrintLine ("[ASIWIN-ACPI] WARNING: Masking CAM0 AWFL bit while AGX_WDDM owns PMGR 0x23B700000\r\n");
         AwflMask &= ~ASI_ACPI_AWFL_CAMERA;
       }
+    }
+  } else if ((SocTarget == ASI_SOC_T8132) || (SocTarget == ASI_SOC_T6041)) {
+    (VOID)PrepareG16AgxWddm (SocTarget, &AgxWddm);
+    if (AgxWddm.Active) {
+      //
+      // Ensure legacy DSDT KMDOD AGX stays _STA=0x00 and never conflicts with
+      // dynamic G16 WDDM SSDT AGX0.
+      //
+      AwflMask &= ~ASI_ACPI_AWFL_AGX;
     }
   }
 
@@ -2045,11 +2378,18 @@ AsiWinAcpiDxeEntry (
     }
 
     if (AgxWddm.Active) {
-      AgxDsdtSuppressed = asi_agx_patch_dsdt_rename_legacy_agx0 ((uint8_t *)Dsdt, (size_t)DsdtSize);
+      AgxDsdtSuppressed = asi_agx_patch_dsdt_rename_legacy_agx0_for_chip (
+                            (uint8_t *)Dsdt,
+                            (size_t)DsdtSize,
+                            AgxWddm.DsdtChipId
+                            );
       if (!AgxDsdtSuppressed) {
         AcpiPrintLine ("[ASIWIN-ACPI] ERROR: Legacy DSDT AGX0 marker not found; aborting WDDM SSDT to avoid AE_ALREADY_EXISTS\r\n");
         FreePool (AgxWddm.SsdtBuf);
-        gBS->FreePages (AgxWddm.AgbpBase, EFI_SIZE_TO_PAGES (ASI_AGBP_V1_RESERVATION_SIZE));
+        if (!AgxWddm.IsG16 && (AgxWddm.AgbpBase != 0ULL)) {
+          gBS->FreePages (AgxWddm.AgbpBase, EFI_SIZE_TO_PAGES (ASI_AGBP_V1_RESERVATION_SIZE));
+        }
+
         ZeroMem (&AgxWddm, sizeof (AgxWddm));
       }
     }
@@ -2063,10 +2403,30 @@ AsiWinAcpiDxeEntry (
 
   if (AgxWddm.Active) {
     if (!AgxDsdtSuppressed) {
-      gBS->FreePages (AgxWddm.AgbpBase, EFI_SIZE_TO_PAGES (ASI_AGBP_V1_RESERVATION_SIZE));
+      if (!AgxWddm.IsG16 && (AgxWddm.AgbpBase != 0ULL)) {
+        gBS->FreePages (AgxWddm.AgbpBase, EFI_SIZE_TO_PAGES (ASI_AGBP_V1_RESERVATION_SIZE));
+      }
     } else if (EFI_ERROR (InstallBlob (AcpiTable, "SSDT", AgxWddm.SsdtBuf, AgxWddm.SsdtLen))) {
-      gBS->FreePages (AgxWddm.AgbpBase, EFI_SIZE_TO_PAGES (ASI_AGBP_V1_RESERVATION_SIZE));
+      if (!AgxWddm.IsG16 && (AgxWddm.AgbpBase != 0ULL)) {
+        gBS->FreePages (AgxWddm.AgbpBase, EFI_SIZE_TO_PAGES (ASI_AGBP_V1_RESERVATION_SIZE));
+      }
+
       Failed = TRUE;
+    } else if (AgxWddm.IsG16) {
+      AcpiPrintLine (
+        "[ASIWIN-ACPI] AGX_WDDM (G16 chip=0x%x cores=%u mask=0x%x): installed SSDT T%04xAGX (%uB, _HID=APG2%04x, mem=%u, shared_ro=%a, l2=0x%lx+0x%lx, GSIV=%u)\r\n",
+        AgxWddm.ChipId,
+        AgxWddm.ActiveCores,
+        AgxWddm.HwCoreMask,
+        AgxWddm.ChipId,
+        (UINT32)AgxWddm.SsdtLen,
+        AgxWddm.ChipId,
+        AgxWddm.G16MemCount,
+        AgxWddm.HasSharedRo ? "yes" : "no",
+        AgxWddm.SharedL2Base,
+        AgxWddm.SharedL2Size,
+        AgxWddm.GfxAscGsiv
+        );
     } else {
       AcpiPrintLine (
         "[ASIWIN-ACPI] AGX_WDDM (T8112/G14G cores=%u mask=0x%x): installed SSDT T8112AGX (%uB, _HID=APG28112, GSIV=%u, BootFB=%a 0x%lx+0x%lx), AGBP @ 0x%lx+0x%lx (crc=0x%08x)\r\n",

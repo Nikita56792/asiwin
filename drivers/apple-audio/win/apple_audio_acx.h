@@ -49,7 +49,7 @@
 #define APPLE_AUDIO_RENDER_VOL_DEF  APPLE_AUDIO_RENDER_VOL_DEFAULT_Q16 /* -12 dB safe audible default */
 #define APPLE_AUDIO_HP_VOL_DEF      CS42L84_HP_VOL_DEFAULT_Q16         /* -24 dB (-1572864) comfortable AUX first-plug default */
 #define APPLE_AUDIO_CAPTURE_VOL_MIN APPLE_AUDIO_CAP_VOL_MIN_DB_Q16     /* -48 dB */
-#define APPLE_AUDIO_CAPTURE_VOL_MAX APPLE_AUDIO_CAP_VOL_MAX_DB_Q16     /*  +6 dB */
+#define APPLE_AUDIO_CAPTURE_VOL_MAX APPLE_AUDIO_CAP_VOL_MAX_DB_Q16     /* +18 dB */
 #define APPLE_AUDIO_VOL_STEP        APPLE_AUDIO_VOL_STEP_Q16           /* 0.5 dB */
 #define APPLE_AUDIO_ALL_CHANNELS_ID APPLE_AUDIO_ALL_CHANNELS           /* 0xFFFFFFFF (-1) */
 
@@ -328,8 +328,10 @@ typedef struct _APPLE_AUDIO_DEVICE_CONTEXT {
     /* Active audio routing & synchronization */
     KSPIN_LOCK              HardwareLock;
     KSPIN_LOCK              SpeakerDspLock;        /* Leaf spinlock serializing SpeakerDsp + SpeakerVolMute */
+    KSPIN_LOCK              CaptureDspLock;        /* Leaf spinlock serializing AopBeamformer, CaptureVolMute & capture ring materialization */
     KMUTEX                  DiagMutex;             /* Serializes passive-level diag IOCTLs vs PnP/Power */
     KMUTEX                  I2cMutex;              /* Serializes direct PASemi I2C MMIO transfers */
+    FAST_MUTEX              El2AopPowerLock;       /* Serializes full-duplex EL2 +0x5C El2AopAudioMask RMW */
     volatile LONG           DiagActive;            /* Non-zero while diag tone/mic burst owns HW */
     volatile LONG           WatchdogEnabled;       /* 1 while one-shot safety watchdog may re-arm */
     WDFTIMER                SafetyWatchdogTimer;
@@ -385,6 +387,11 @@ typedef struct _APPLE_AUDIO_DEVICE_CONTEXT {
     volatile LONG           TotalRenderPacketsSubmitted;
     volatile LONG           TotalAdmacTx0Irqs;
     volatile LONG           TotalDpcPacketsNotified;
+    volatile LONG           TotalAopRxIrqs;
+    volatile LONG           TotalCaptureDpcNotified;
+    volatile LONG           TotalCapturePacketsRead;
+    volatile LONG           TotalCapturePacketsMaterialized;
+    volatile LONG           LastCapturePeakPcm16;
     ULONG                   LastPacketSize;
     ULONG                   LastPacketCount;
     ULONG                   LastPeriodBytes;
@@ -467,6 +474,9 @@ struct _APPLE_STREAM_CONTEXT {
     ULONG            PacketCount;
     ULONGLONG        CurrentPacketIndex;
     ULONGLONG        CompletedPacketCount;
+    ULONGLONG        NextCaptureReadPacket;
+    ULONGLONG        LastMaterializedCapturePacket;
+    BOOLEAN          HasMaterializedCapture;
     ULONGLONG        RunStartPacket;
     ULONGLONG        RunStartBytes;
     ULONGLONG        AdmacBytesAtRunStart;

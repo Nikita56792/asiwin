@@ -45,6 +45,10 @@
 #define ASI_HV_WIN_AGX_STATUS_OK         0ULL
 #define ASI_HV_WIN_AGX_INFO_SUB_HEADER   0ULL
 #define ASI_HV_WIN_AGX_INFO_SUB_CARVEOUT 1ULL
+#define ASI_HV_WIN_AGX_INFO_SUB_G16_EXT  2ULL
+#define ASI_HV_WIN_AGX_G16_EXT_ARG_L2    0ULL
+#define ASI_HV_WIN_AGX_G16_EXT_ARG_PMP   1ULL
+#define ASI_HV_WIN_AGX_G16_EXT_ARG_DESC  2ULL
 
 /* "AGG1" EL2 metadata info header constants */
 #define ASI_AGX_INFO_MAGIC               0x31474741U /* "AGG1" */
@@ -56,14 +60,22 @@
 #define ASI_AGX_INFO_FLAG_PS_GFX_HVC     (1U << 2)
 #define ASI_AGX_INFO_FLAG_PS_GFX_HOOKED  (1U << 3)
 #define ASI_AGX_INFO_FLAG_VMID_ISOLATED  (1U << 4)
+#define ASI_AGX_INFO_FLAG_G16_UAT42      (1U << 8)
+#define ASI_AGX_INFO_FLAG_G16_PMP_RW     (1U << 9)
+#define ASI_AGX_INFO_FLAG_G16_ASC_V6     (1U << 10)
+#define ASI_AGX_INFO_FLAG_G16_MCC_TUNED  (1U << 11)
 
-/* Carveout slot indices (aligned with ACPI _CRS memory resources [2..7]) */
+/* Carveout slot indices (aligned with ACPI _CRS memory resources [2..7] on T8112;
+ * on M4 G16 slots [3..5] carry iBoot-preloaded GFX-ASC FW __TEXT/__DATA/__DATA_SHARED_RO) */
 #define ASI_AGX_CARVEOUT_TTBS            0U
 #define ASI_AGX_CARVEOUT_PAGETABLES      1U
 #define ASI_AGX_CARVEOUT_HANDOFF         2U
 #define ASI_AGX_CARVEOUT_HWDATA_A        3U
 #define ASI_AGX_CARVEOUT_HWDATA_B        4U
 #define ASI_AGX_CARVEOUT_GLOBALS         5U
+#define ASI_AGX_CARVEOUT_G16_FW_TEXT      ASI_AGX_CARVEOUT_HWDATA_A
+#define ASI_AGX_CARVEOUT_G16_FW_DATA      ASI_AGX_CARVEOUT_HWDATA_B
+#define ASI_AGX_CARVEOUT_G16_FW_SHARED_RO ASI_AGX_CARVEOUT_GLOBALS
 #define ASI_AGX_CARVEOUT_COUNT           6U
 
 #define ASI_AGX_CARVEOUT_FLAG_NORMAL_WB  (1U << 0)
@@ -96,6 +108,40 @@
 #define ASI_AGX_T8112_GFX_ASC_GSIV       718U
 #define ASI_AGX_GIC_SPI_MIN              32U
 #define ASI_AGX_GIC_SPI_MAX              1019U
+
+/* ---- Apple M4 family G16 (T8132 / T6040 / T6041, iop,ascwrap-v6, 42-bit UAT) ABI ---- */
+#define ASI_AGX_T8132_CHIP_ID            0x8132U
+#define ASI_AGX_T6040_CHIP_ID            0x6040U
+#define ASI_AGX_T6041_CHIP_ID            0x6041U
+#define ASI_AGX_M4_GPU_GEN               16U
+#define ASI_AGX_M4_PA_BITS               42U
+#define ASI_AGX_M4_MIN_DRAM_PA           0x10000000000ULL
+#define ASI_AGX_M4_PA_LIMIT              (1ULL << ASI_AGX_M4_PA_BITS)
+#define ASI_AGX_ASCWRAP_V6_VER           6U
+
+#define ASI_AGX_G16_EXT_MAGIC            0x36314741U /* "AG16" */
+#define ASI_AGX_G16_EXT_VERSION          1U
+#define ASI_AGX_G16_EXT_OFFSET           0x200U
+#define ASI_AGX_G16_EXT_SIZE             128U
+
+/* Disjoint G16 MMIO windows matching Glass-m4 agxw_agx3_boot.h / agxw_unified_resources.c */
+#define ASI_AGX_G16G_SGX_BASE            0x300000000ULL
+#define ASI_AGX_G16G_SGX_SIZE            0x2000000ULL
+#define ASI_AGX_G16G_ASC_BASE            0x302600000ULL
+#define ASI_AGX_G16G_ASC_SIZE            0x88000ULL
+
+#define ASI_AGX_G16S_SGX_BASE            0x288000000ULL
+#define ASI_AGX_G16S_SGX_SIZE            0x2000000ULL
+#define ASI_AGX_G16S_ASC_BASE            0x28A600000ULL
+#define ASI_AGX_G16S_ASC_SIZE            0x88000ULL
+
+#define ASI_AGX_G16C_SGX_BASE            0x288000000ULL
+#define ASI_AGX_G16C_SGX_SIZE            0x2000000ULL
+#define ASI_AGX_G16C_ASC_BASE            0x28A600000ULL
+#define ASI_AGX_G16C_ASC_SIZE            0x88000ULL
+
+#define ASI_AGX_T8132_GFX_ASC_GSIV       718U
+#define ASI_AGX_T8132_SGX_GSIV           714U
 
 /* ---- Authenticated GPU Backing Pool ("AGBP") ABI v1 (matches Glass agxw_backing_pool.h) ---- */
 #define ASI_AGBP_V1_SIGNATURE            0x50424741U /* "AGBP" */
@@ -197,6 +243,35 @@ typedef struct ASI_AGX_PACKED {
   uint32_t                   reserved;
 } asi_agx_handoff_info_v1_t;
 
+/* Wire-identical to m1n1 struct hv_win_agx_g16_ext_v1 (128 bytes @ info_pa + 0x200) */
+typedef struct ASI_AGX_PACKED {
+  uint32_t signature;
+  uint16_t version;
+  uint16_t structure_size;
+  uint32_t flags;
+  uint32_t chip_id;
+  uint32_t gpu_gen;
+  uint32_t pa_bits;
+  uint32_t ascwrap_version;
+  uint32_t active_mcc_mask;
+  uint64_t shared_l2_base;
+  uint64_t shared_l2_size;
+  uint64_t pmp_ps_req_base;
+  uint64_t pmp_ps_req_size;
+  uint64_t fw_text_pa;
+  uint64_t fw_text_iova;
+  uint32_t fw_text_size;
+  uint32_t fw_text_flags;
+  uint64_t fw_data_pa;
+  uint32_t fw_data_size;
+  uint32_t fw_data_flags;
+  uint64_t fw_shared_ro_pa;
+  uint32_t fw_shared_ro_size;
+  uint32_t fw_shared_ro_flags;
+  uint32_t ext_crc32;
+  uint32_t reserved;
+} asi_agx_g16_ext_v1_t;
+
 /* Wire-identical to Glass struct agxw_backing_pool_v1 (128 bytes) */
 typedef struct ASI_AGX_PACKED {
   uint32_t signature;
@@ -248,6 +323,14 @@ _Static_assert (offsetof (asi_agbp_v1_header_t, gpu_variant) == 86U,
                 "asi_agbp_v1_header_t.gpu_variant offset must be 86");
 _Static_assert (offsetof (asi_agbp_v1_header_t, reserved1) == 120U,
                 "asi_agbp_v1_header_t.reserved1 offset must be 120");
+_Static_assert (sizeof (asi_agx_g16_ext_v1_t) == ASI_AGX_G16_EXT_SIZE,
+                "asi_agx_g16_ext_v1_t must be 128 bytes");
+_Static_assert (offsetof (asi_agx_g16_ext_v1_t, shared_l2_base) == 32U,
+                "asi_agx_g16_ext_v1_t.shared_l2_base offset must be 32");
+_Static_assert (offsetof (asi_agx_g16_ext_v1_t, pmp_ps_req_base) == 48U,
+                "asi_agx_g16_ext_v1_t.pmp_ps_req_base offset must be 48");
+_Static_assert (offsetof (asi_agx_g16_ext_v1_t, ext_crc32) == 120U,
+                "asi_agx_g16_ext_v1_t.ext_crc32 offset must be 120");
 
 typedef struct {
   uint64_t base;
@@ -262,6 +345,18 @@ typedef struct {
   uint64_t                boot_fb_size;                      /* [10]: 0 = omit BootFB */
   uint32_t                gfx_asc_gsiv;                      /* IRQ: 718 (Level, ActiveHigh, Exclusive) */
 } asi_agx_wddm_ssdt_cfg_t;
+
+typedef struct {
+  uint32_t                chip_id;                           /* 0x8132 (G16G), 0x6040 (G16S), 0x6041 (G16C) */
+  uint64_t                sgx_mmio_base;                     /* 0 = SoC default (0x300000000 / 0x288000000) */
+  uint64_t                sgx_mmio_size;                     /* 0 = SoC default (0x2000000) */
+  uint64_t                gfx_asc_mmio_base;                 /* 0 = SoC default (0x302600000 / 0x28A600000) */
+  uint64_t                gfx_asc_mmio_size;                 /* 0 = SoC default (0x88000) */
+  asi_agx_carveout_desc_t carveouts[ASI_AGX_CARVEOUT_COUNT]; /* [0]=ttbs,[1]=pt,[2]=handoff,[3]=text,[4]=data,[5]=shared_ro(opt) */
+  uint64_t                shared_l2_base;                    /* 4th UAT carveout: gfx-shared-l2-region */
+  uint64_t                shared_l2_size;
+  uint32_t                gfx_asc_gsiv;                      /* IRQ [0]: GFX-ASC SPI (718 on T8132) */
+} asi_agx_g16_wddm_ssdt_cfg_t;
 
 /* Pure IEEE 802.3 zlib CRC-32 (reflected polynomial 0xEDB88320). */
 uint32_t
@@ -317,6 +412,16 @@ asi_agx_build_agbp_header_page (
   asi_agbp_v1_header_t  *out_header
   );
 
+/* Patch an in-memory DSDT AML copy for a specific chip_id (T8112 / T8132 / T6040 / T6041)
+ * to rename legacy KMDOD Device(AGX0) -> Device(AGXK) and _HID "APG0xxxx" -> "APG0KMD0"
+ * (recomputing DSDT checksum) so the dynamic WDDM SSDT \_SB.AGX0 never collides. */
+bool
+asi_agx_patch_dsdt_rename_legacy_agx0_for_chip (
+  uint8_t   *dsdt,
+  size_t    dsdt_size,
+  uint32_t  chip_id
+  );
+
 /* Patch an in-memory T8112 DSDT AML copy to rename legacy KMDOD Device(AGX0) -> Device(AGXK)
  * and _HID "APG08112" -> "APG0KMD0" (recomputing DSDT checksum) so the dynamic WDDM SSDT
  * \_SB.AGX0 never collides in the ACPI namespace. */
@@ -334,6 +439,55 @@ asi_agx_build_wddm_ssdt (
   uint8_t                        *buf,
   size_t                         cap,
   const asi_agx_wddm_ssdt_cfg_t  *cfg
+  );
+
+/* Returns true iff chip_id is an Apple M4-family G16 SoC (T8132 / T6040 / T6041). */
+bool
+asi_agx_chip_is_g16 (
+  uint32_t  chip_id
+  );
+
+/* Validate the M4 G16 DRAM carveouts (3 primary UAT + shared_l2 + __TEXT + __DATA +
+ * optional __DATA_SHARED_RO): 16 KiB alignment, 42-bit M4 DRAM window, WB flag, disjointness. */
+int
+asi_agx_validate_g16_carveouts (
+  const asi_agx_carveout_desc_t  carveouts[ASI_AGX_CARVEOUT_COUNT],
+  uint64_t                       shared_l2_base,
+  uint64_t                       shared_l2_size
+  );
+
+/* Validate the 400-byte "AGG1" EL2 metadata info header for an M4 G16 chip. */
+int
+asi_agx_validate_g16_handoff_info (
+  const asi_agx_handoff_info_v1_t  *info,
+  uint32_t                         expected_chip_id
+  );
+
+/* Validate the 128-byte "AG16" extended descriptor at info_pa + 0x200. */
+int
+asi_agx_validate_g16_ext (
+  const asi_agx_g16_ext_v1_t  *ext,
+  uint32_t                    expected_chip_id
+  );
+
+/* Build the complete ACPI 6.5 SSDT ("T8132AGX" / "T6040AGX" / "T6041AGX") defining
+ * \_SB.AGX0 (_HID = "APG28132" / "APG26040" / "APG26041") with Glass-m4 _CRS layout:
+ *   [0] SGX MMIO (NonCacheable RW)
+ *   [1] GFX-ASC MMIO (NonCacheable RW)
+ *   [2] gfx-handoff (Cacheable RW)
+ *   [3] gpu-region / TTBs (Cacheable RW)
+ *   [4] gfx-shared-region / Pagetables (Cacheable RW)
+ *   [5] gfx-shared-l2-region (Cacheable RW)
+ *   [6] FW __TEXT (Cacheable RW)
+ *   [7] FW __DATA (Cacheable RW)
+ *   [8] FW __DATA_SHARED_RO (Cacheable RW, emitted ONLY if map_size > 0)
+ *   IRQ [0] = GFX-ASC SPI (Level, ActiveHigh, Exclusive).
+ * Returns total SSDT byte length (> 0) on success, or negative ASI_AGX_WDDM_ERR_*. */
+int64_t
+asi_agx_build_g16_wddm_ssdt (
+  uint8_t                            *buf,
+  size_t                             cap,
+  const asi_agx_g16_wddm_ssdt_cfg_t  *cfg
   );
 
 #endif /* ASI_WIN_AGX_WDDM_CORE_H */

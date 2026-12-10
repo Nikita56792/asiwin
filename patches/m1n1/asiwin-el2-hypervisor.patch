@@ -1193,6 +1193,85 @@ index 71fee7b..4ba67f1 100644
  void display_shutdown(dcp_shutdown_mode mode);
  const display_config_t *display_get_config(void);
  
+diff --git a/src/dockchannel_uart.c b/src/dockchannel_uart.c
+index e4b9242..47e267e 100644
+--- a/src/dockchannel_uart.c
++++ b/src/dockchannel_uart.c
+@@ -13,6 +13,8 @@
+ #define DATA_RX8      0x401c
+ #define DATA_RX_COUNT 0x402c
+ 
++#define DOCKCHANNEL_UART_TX_TIMEOUT_US 1000
++
+ static u64 uart_base = 0;
+ 
+ int dockchannel_uart_init(void)
+@@ -32,15 +34,26 @@ int dockchannel_uart_init(void)
+     return 0;
+ }
+ 
+-void dockchannel_uart_putbyte(u8 c)
++static bool dockchannel_uart_putbyte_timeout(u8 c)
+ {
+     if (!uart_base)
+-        return;
++        return false;
+ 
+-    while (read32(uart_base + DATA_TX_FREE) == 0)
+-        ;
++    if (read32(uart_base + DATA_TX_FREE) == 0) {
++        u64 deadline = timeout_calculate(DOCKCHANNEL_UART_TX_TIMEOUT_US);
++        while (read32(uart_base + DATA_TX_FREE) == 0) {
++            if (timeout_expired(deadline))
++                return false;
++        }
++    }
+ 
+     write32(uart_base + DATA_TX8, c);
++    return true;
++}
++
++void dockchannel_uart_putbyte(u8 c)
++{
++    dockchannel_uart_putbyte_timeout(c);
+ }
+ 
+ u8 dockchannel_uart_getbyte(void)
+@@ -79,8 +92,10 @@ void dockchannel_uart_write(const void *buf, size_t count)
+ {
+     const u8 *p = buf;
+ 
+-    while (count--)
+-        dockchannel_uart_putbyte(*p++);
++    while (count--) {
++        if (!dockchannel_uart_putbyte_timeout(*p++))
++            break;
++    }
+ }
+ 
+ size_t dockchannel_uart_read(void *buf, size_t count)
+@@ -135,8 +150,19 @@ static ssize_t dockchannel_uart_iodev_read(__always_unused void *opaque, void *b
+ static ssize_t dockchannel_uart_iodev_write(__always_unused void *opaque, const void *buf,
+                                             size_t len)
+ {
+-    dockchannel_uart_write(buf, len);
+-    return len;
++    if (!uart_base)
++        return 0;
++
++    const u8 *p = buf;
++    size_t written = 0;
++
++    while (written < len) {
++        if (!dockchannel_uart_putbyte_timeout(p[written]))
++            break;
++        written++;
++    }
++
++    return written;
+ }
+ 
+ static struct iodev_ops iodev_dockchannel_uart_ops = {
 diff --git a/src/exception.c b/src/exception.c
 index b8af553..4e4d851 100644
 --- a/src/exception.c
@@ -1356,7 +1435,7 @@ index 9a575e9..37e9b7d 100644
  
  void heapblock_set_limit(void *limit)
 diff --git a/src/hv/hv.c b/src/hv/hv.c
-index 62724b8..a2b51a7 100644
+index 62724b8..09a8512 100644
 --- a/src/hv/hv.c
 +++ b/src/hv/hv.c
 @@ -2,15 +2,40 @@
@@ -1425,7 +1504,7 @@ index 62724b8..a2b51a7 100644
  u64 hv_tick_interval;
  u64 hv_secondary_tick_interval;
  
-@@ -32,6 +73,405 @@ int hv_want_cpu;
+@@ -32,6 +73,410 @@ int hv_want_cpu;
  
  enum hv_sptm_mode hv_sptm_mode = SPTM_NONE;
  bool hv_genter_trap_enabled = false;
@@ -1793,6 +1872,11 @@ index 62724b8..a2b51a7 100644
 +    return 0;
 +}
 +
++void hv_win_fb_shadow_disable(void)
++{
++    __atomic_store_n(&g_fb_shadow.enabled, false, __ATOMIC_RELEASE);
++}
++
 +bool hv_win_fb_shadow_enabled(void)
 +{
 +    return __atomic_load_n(&g_fb_shadow.enabled, __ATOMIC_ACQUIRE);
@@ -1831,7 +1915,7 @@ index 62724b8..a2b51a7 100644
  
  static bool hv_has_ecv;
  static bool hv_should_exit[MAX_CPUS];
-@@ -81,134 +521,2353 @@ static bool hv_cpu_state_setup_hook(void)
+@@ -81,134 +526,2377 @@ static bool hv_cpu_state_setup_hook(void)
          u32 cpu;
          u64 reg[2];
  
@@ -3090,6 +3174,16 @@ index 62724b8..a2b51a7 100644
 +            m4_admac_irqs[i].t8132_fallback < aic->nr_die * aic->max_irq) {
 +            aic_set_mask((int)m4_admac_irqs[i].t8132_fallback, true);
 +        }
++        if (i == 1 && !aop_admac_irq) {
++            if (anode >= 0) {
++                u32 ilen = 0;
++                const u32 *irqs = adt_getprop(adt, anode, "interrupts", &ilen);
++                if (irqs && ilen >= sizeof(u32) && irqs[0])
++                    aop_admac_irq = irqs[0];
++            }
++            if (!aop_admac_irq && chip_id == T8132)
++                aop_admac_irq = m4_admac_irqs[i].t8132_fallback;
++        }
 +    }
 +
 +    /* MCA switch & individual MCA clusters (skip mca-switch reg[2] which aliases PMGR clock reg) */
@@ -3843,7 +3937,7 @@ index 62724b8..a2b51a7 100644
 +                adt_path_offset_trace(adt, "/arm-io/apcie0", po) >= 0) {
 +                adt_get_reg(adt, po, "reg", 0, &ecam_base, &ecam_size);
 +            }
-         }
++        }
 +        if (ecam_base && ecam_size)
 +            hv_map_hook(ecam_base, hv_win_ecam_stub_hook, ecam_size);
 +    }
@@ -3862,6 +3956,20 @@ index 62724b8..a2b51a7 100644
 +            uart_base = 0x3AD200000ULL;
 +        if (uart_base)
 +            hv_map_hook(uart_base & ~0x3FFFULL, hv_win_uart_stub_hook, 0x4000ULL);
++        /* Keep physical uart0 AIC IRQ permanently masked while uart0 MMIO is EL2-stubbed
++         * (prevents unackable level-IRQ storms from m1n1 console writes into physical uart0). */
++        int unode = adt_path_offset(adt, "/arm-io/uart0");
++        u32 uart_irq = 0u;
++        if (unode >= 0) {
++            u32 uilen = 0u;
++            const u32 *uirqs = adt_getprop(adt, unode, "interrupts", &uilen);
++            if (uirqs && uilen >= sizeof(u32))
++                uart_irq = uirqs[0];
++        }
++        if (!uart_irq && chip_id == T8132)
++            uart_irq = HV_WIN_T8132_UART0_AIC_IRQ;
++        if (uart_irq && aic && uart_irq < aic->nr_die * aic->max_irq)
++            aic_set_mask((int)uart_irq, true);
 +    }
 +    /* Always expose emulated GICv2m MSI Frame (0xFFFFF000 inside 16 KiB page 0xFFFFC000)
 +     * in BOTH real-PCIe (flags&1) and RAM-only modes so Windows pci.sys can read MSI_TYPER. */
@@ -3993,8 +4101,8 @@ index 62724b8..a2b51a7 100644
 +                hv_map_hook(0x394B34000ULL, hv_win_zero_stub_hook, 0x4000ULL);
 +            if (!mapped_mtp_asc)
 +                hv_map_hook(0x394600000ULL, hv_win_zero_stub_hook, 0x88000ULL);
-+        }
-+    }
+         }
+     }
 +    hv_win_agx_disable_guest_access();
 +    if (flags & (HV_WIN_FLAG_AGX | HV_WIN_FLAG_AGX_WDDM))
 +        hv_win_agx_map_mmio(flags);
@@ -4045,7 +4153,7 @@ index 62724b8..a2b51a7 100644
 +    if (flags & HV_WIN_FLAG_TPM) {
 +        if (hv_win_tpm_init() < 0)
 +            printf("HV WIN: hv_win_tpm_init failed (continuing without CRB fTPM 2.0)\n");
-     }
++    }
  
 -    if (hv_sptm_mode == SPTM_NESTED_VIRT) {
 -        printf("Enabling NV\n");
@@ -4282,7 +4390,7 @@ index 62724b8..a2b51a7 100644
  }
  
  static void hv_set_gxf_vbar(void)
-@@ -223,6 +2882,17 @@ void hv_start(void *entry, u64 regs[4])
+@@ -223,6 +2911,17 @@ void hv_start(void *entry, u64 regs[4])
          return;
      }
  
@@ -4300,7 +4408,7 @@ index 62724b8..a2b51a7 100644
      if (!hv_cpu_power_init()) {
          printf("HV: CPU power protection hooks failed; can't start the hypervisor\n");
          return;
-@@ -238,12 +2908,16 @@ void hv_start(void *entry, u64 regs[4])
+@@ -238,12 +2937,16 @@ void hv_start(void *entry, u64 regs[4])
          return;
      }
  
@@ -4318,7 +4426,7 @@ index 62724b8..a2b51a7 100644
      msr(VBAR_EL1, _hv_vectors_start);
  
      if (gxf_enabled())
-@@ -253,53 +2927,107 @@ void hv_start(void *entry, u64 regs[4])
+@@ -253,53 +2956,115 @@ void hv_start(void *entry, u64 regs[4])
      hv_secondary_info.hacr = mrs(HACR_EL2);
      hv_secondary_info.vtcr = mrs(VTCR_EL2);
      hv_secondary_info.vttbr = mrs(VTTBR_EL2);
@@ -4362,11 +4470,19 @@ index 62724b8..a2b51a7 100644
 +
 +    /* Hand framebuffer exclusively to UEFI GOP / Windows BasicDisplay while guest runs
 +     * so EL2 printf logs never overwrite the Retina display (logs stay live over USB-C).
++     * Also drop USAGE_CONSOLE from hardware UARTs (dockchannel/serial) while Windows runs
++     * so an unattached UART TX FIFO can never stall console_lock under guest bursts.
 +     * Flush console BEFORE masking DAIF and BEFORE arming CNTP_EL0 so an EL2 FIQ can
 +     * never prematurely mask CNTP_CTL_EL0 before hv_enter_guest(). */
++    iodev_usage_t saved_uart_usage = 0;
++    iodev_usage_t saved_dockchannel_usage = 0;
 +    if (hv_win_enabled) {
 +        iodev_console_flush();
 +        iodev_set_usage(IODEV_FB, 0);
++        saved_uart_usage = iodev_get_usage(IODEV_UART);
++        saved_dockchannel_usage = iodev_get_usage(IODEV_DOCKCHANNEL_UART);
++        iodev_set_usage(IODEV_UART, saved_uart_usage & ~USAGE_CONSOLE);
++        iodev_set_usage(IODEV_DOCKCHANNEL_UART, saved_dockchannel_usage & ~USAGE_CONSOLE);
 +    }
 +
 +    sysop("msr daifset, #0xf");
@@ -4443,7 +4559,7 @@ index 62724b8..a2b51a7 100644
              spin_unlock(&bhl);
              smp_wait(i);
              spin_lock(&bhl);
-@@ -307,24 +3035,75 @@ void hv_start(void *entry, u64 regs[4])
+@@ -307,24 +3072,77 @@ void hv_start(void *entry, u64 regs[4])
          }
      }
  
@@ -4475,6 +4591,8 @@ index 62724b8..a2b51a7 100644
 +            hv_win_tso_enabled = false;
 +        }
 +        iodev_set_usage(IODEV_FB, USAGE_CONSOLE);
++        iodev_set_usage(IODEV_UART, saved_uart_usage);
++        iodev_set_usage(IODEV_DOCKCHANNEL_UART, saved_dockchannel_usage);
 +    }
 +
 +    __atomic_store_n(&hv_in_guest, false, __ATOMIC_RELEASE);
@@ -4523,7 +4641,7 @@ index 62724b8..a2b51a7 100644
  
      if (cpu_features->apple_sysregs_unlocked) {
          msr(SYS_IMP_APL_AMX_CTL_EL2, info->amx_ctl);
-@@ -332,11 +3111,13 @@ static void hv_init_secondary(struct hv_secondary_info_t *info)
+@@ -332,11 +3150,13 @@ static void hv_init_secondary(struct hv_secondary_info_t *info)
          msr(SYS_IMP_APL_APVMKEYHI_EL2, info->apvmkeyhi);
          msr(SYS_IMP_APL_APSTS_EL12, info->apsts);
      }
@@ -4542,7 +4660,7 @@ index 62724b8..a2b51a7 100644
      if (cpu_features->apple_sysregs_unlocked) {
          msr(SYS_IMP_APL_SPRR_CONFIG_EL1, info->sprr_config);
          /* GXF_CONFIG is UNDEF unless SPRR is enabled */
-@@ -353,10 +3134,19 @@ static void hv_init_secondary(struct hv_secondary_info_t *info)
+@@ -353,10 +3173,19 @@ static void hv_init_secondary(struct hv_secondary_info_t *info)
          msr(SYS_IMP_APL_AVNCR_EL2, &anvMem[smp_id()]);
      }
  
@@ -4565,7 +4683,7 @@ index 62724b8..a2b51a7 100644
  
      // For M3 and up, CNTHCTL_EL2 must be written after the counter redirection
      sysop("isb");
-@@ -365,60 +3155,139 @@ static void hv_init_secondary(struct hv_secondary_info_t *info)
+@@ -365,60 +3194,139 @@ static void hv_init_secondary(struct hv_secondary_info_t *info)
      if (gxf_enabled())
          gl2_call(hv_set_gxf_vbar, 0, 0, 0, 0);
  
@@ -4721,7 +4839,7 @@ index 62724b8..a2b51a7 100644
  
      /* IPI all CPUs. This might result in spurious IPIs to the guest... */
      for (int i = 0; i < MAX_CPUS; i++) {
-@@ -427,19 +3296,38 @@ void hv_rendezvous(void)
+@@ -427,19 +3335,38 @@ void hv_rendezvous(void)
          }
      }
  
@@ -4764,7 +4882,7 @@ index 62724b8..a2b51a7 100644
          return false;
      }
      printf("HV: switching to CPU #%d\n", cpu);
-@@ -533,18 +3421,70 @@ void hv_arm_tick(bool secondary)
+@@ -533,18 +3460,70 @@ void hv_arm_tick(bool secondary)
          msr(CNTP_TVAL_EL0, hv_tick_interval);
      msr(CNTP_CTL_EL0, CNTx_CTL_ENABLE);
      hv_sprr_timer_arm();
@@ -4838,7 +4956,7 @@ index 62724b8..a2b51a7 100644
      if (iodev_can_read(uartproxy_iodev)) {
          printf("HV: User interrupt\n");
 diff --git a/src/hv/hv.h b/src/hv/hv.h
-index b7fa15e..6fc92d3 100644
+index b7fa15e..05562a0 100644
 --- a/src/hv/hv.h
 +++ b/src/hv/hv.h
 @@ -14,6 +14,20 @@ enum hv_sptm_mode {
@@ -4891,7 +5009,7 @@ index b7fa15e..6fc92d3 100644
  void hv_wdt_stop(void);
  void hv_wdt_breadcrumb(char c);
  void hv_do_panic(void);
-@@ -138,10 +157,34 @@ void hv_disable_genter_trap(void);
+@@ -138,10 +157,35 @@ void hv_disable_genter_trap(void);
  
  /* HV main */
  void hv_init(void);
@@ -4903,6 +5021,7 @@ index b7fa15e..6fc92d3 100644
 +void hv_win_maybe_emit_heartbeat(u64 elr);
 +int hv_win_init(u64 flags);
 +int hv_win_fb_shadow_init(u64 shadow_pa, u64 hw_fb_pa, u32 width, u32 height, u32 stride);
++void hv_win_fb_shadow_disable(void);
 +bool hv_win_fb_shadow_enabled(void);
 +bool hv_win_fb_shadow_pending(void);
 +void hv_win_fb_shadow_tick(void);
@@ -4985,7 +5104,7 @@ index 3cbd40c..f029ed3 100644
      eret
  
 diff --git a/src/hv/hv_exc.c b/src/hv/hv_exc.c
-index 581a9bc..8526126 100644
+index 581a9bc..f5bb6af 100644
 --- a/src/hv/hv_exc.c
 +++ b/src/hv/hv_exc.c
 @@ -4,13 +4,27 @@
@@ -5016,7 +5135,7 @@ index 581a9bc..8526126 100644
  
  #define TIME_ACCOUNTING
  
-@@ -25,10 +39,40 @@ struct hv_pcpu_data {
+@@ -25,10 +39,42 @@ struct hv_pcpu_data {
      u64 pmc_irq_mode;
      u64 exc_entry_pmcr0_cnt;
      u64 mdscr;
@@ -5025,6 +5144,8 @@ index 581a9bc..8526126 100644
 +    u64 last_far;
 +    u32 irq_streak;
 +    u32 fiq_streak;
++    u64 irq_rate_start;
++    u32 irq_rate_cnt;
 +    u64 sync_cnt;
 +    u64 irq_cnt;
 +    u64 fiq_cnt;
@@ -5057,7 +5178,7 @@ index 581a9bc..8526126 100644
  void hv_exit_guest(void) __attribute__((noreturn));
  void hv_gexit(void);
  
-@@ -36,11 +80,119 @@ static u64 stolen_time = 0;
+@@ -36,11 +82,137 @@ static u64 stolen_time = 0;
  static u64 exc_entry_time;
  
  extern u64 hv_cpus_in_guest;
@@ -5077,6 +5198,23 @@ index 581a9bc..8526126 100644
 +#endif
 +#define WEL2_VERSION_TAG           0x57454C32ULL
 +#define WEL2_CONSOLE_MAX      160U
++
++static bool hv_win_console_has_sink(void)
++{
++    if (!hv_win_has_usb_tether())
++        return false;
++
++    if (uartproxy_iodev >= IODEV_USB0 && uartproxy_iodev < IODEV_MAX &&
++        (iodev_get_usage(uartproxy_iodev) & USAGE_CONSOLE) && iodev_can_write(uartproxy_iodev))
++        return true;
++
++    for (iodev_id_t id = IODEV_USB0; id < IODEV_MAX; id++) {
++        if ((iodev_get_usage(id) & USAGE_CONSOLE) && iodev_can_write(id))
++            return true;
++    }
++
++    return false;
++}
 +
 +static bool hv_win_console_handle_hvc(struct exc_info *ctx)
 +{
@@ -5107,7 +5245,7 @@ index 581a9bc..8526126 100644
 +    if (fid == WEL2_CONSOLE_WRITE_ID) {
 +        u64 gva = ctx->regs[1];
 +        u64 len = ctx->regs[2];
-+        if (len == 0) {
++        if (len == 0 || !hv_win_console_has_sink()) {
 +            ctx->regs[0] = 0;
 +            return true;
 +        }
@@ -5132,6 +5270,7 @@ index 581a9bc..8526126 100644
 +static void hv_win_cable_free_reveal_fb(void)
 +{
 +    if (hv_win_enabled && (hv_win_standalone || !hv_win_has_usb_tether())) {
++        hv_win_fb_shadow_disable();
 +        iodev_set_usage(IODEV_FB, USAGE_CONSOLE);
 +        fb_set_active(true);
 +    }
@@ -5177,7 +5316,7 @@ index 581a9bc..8526126 100644
  static void _hv_exc_proxy(struct exc_info *ctx, uartproxy_boot_reason_t reason, u32 type,
                            void *extra)
  {
-@@ -48,11 +200,14 @@ static void _hv_exc_proxy(struct exc_info *ctx, uartproxy_boot_reason_t reason,
+@@ -48,11 +220,14 @@ static void _hv_exc_proxy(struct exc_info *ctx, uartproxy_boot_reason_t reason,
  
      hv_wdt_breadcrumb('P');
  
@@ -5195,7 +5334,7 @@ index 581a9bc..8526126 100644
          hv_rendezvous();
  
      u64 entry_time = mrs(CNTPCT_EL0);
-@@ -70,10 +225,13 @@ static void _hv_exc_proxy(struct exc_info *ctx, uartproxy_boot_reason_t reason,
+@@ -70,10 +245,13 @@ static void _hv_exc_proxy(struct exc_info *ctx, uartproxy_boot_reason_t reason,
  
      hv_wdt_suspend();
      int ret = uartproxy_run(&start);
@@ -5210,7 +5349,7 @@ index 581a9bc..8526126 100644
              hv_wdt_breadcrumb('p');
              if (time_stealing) {
                  u64 lost = mrs(CNTPCT_EL0) - entry_time;
-@@ -81,10 +239,14 @@ static void _hv_exc_proxy(struct exc_info *ctx, uartproxy_boot_reason_t reason,
+@@ -81,10 +259,14 @@ static void _hv_exc_proxy(struct exc_info *ctx, uartproxy_boot_reason_t reason,
              }
              break;
          case EXC_EXIT_GUEST:
@@ -5228,7 +5367,7 @@ index 581a9bc..8526126 100644
              printf("Guest exception not handled, rebooting.\n");
              print_regs(ctx->regs, 0);
              flush_and_reboot(); // does not return
-@@ -101,9 +263,13 @@ static void hv_maybe_switch_cpu(struct exc_info *ctx, uartproxy_boot_reason_t re
+@@ -101,9 +283,13 @@ static void hv_maybe_switch_cpu(struct exc_info *ctx, uartproxy_boot_reason_t re
          } else {
              // Unlock the HV so the target CPU can get into the proxy
              spin_unlock(&bhl);
@@ -5243,7 +5382,7 @@ index 581a9bc..8526126 100644
          }
      }
  }
-@@ -122,9 +288,14 @@ void hv_exc_proxy(struct exc_info *ctx, uartproxy_boot_reason_t reason, u32 type
+@@ -122,9 +308,14 @@ void hv_exc_proxy(struct exc_info *ctx, uartproxy_boot_reason_t reason, u32 type
          } else {
              // Unlock the HV so the target CPU can get into the proxy
              spin_unlock(&bhl);
@@ -5259,7 +5398,7 @@ index 581a9bc..8526126 100644
          }
      }
  
-@@ -138,6 +309,11 @@ void hv_exc_proxy(struct exc_info *ctx, uartproxy_boot_reason_t reason, u32 type
+@@ -138,6 +329,11 @@ void hv_exc_proxy(struct exc_info *ctx, uartproxy_boot_reason_t reason, u32 type
      hv_maybe_switch_cpu(ctx, reason, type, extra);
  }
  
@@ -5271,7 +5410,7 @@ index 581a9bc..8526126 100644
  void hv_set_time_stealing(bool enabled, bool reset)
  {
      time_stealing = enabled;
-@@ -152,23 +328,34 @@ void hv_add_time(s64 time)
+@@ -152,23 +348,34 @@ void hv_add_time(s64 time)
  
  void hv_update_fiq(void)
  {
@@ -5310,7 +5449,7 @@ index 581a9bc..8526126 100644
      fiq_pending |= PERCPU(ipi_pending) || PERCPU(pmc_pending);
      fiq_pending |= hv_sprr_timer_pending();
  
-@@ -183,12 +370,16 @@ void hv_update_fiq(void)
+@@ -183,12 +390,16 @@ void hv_update_fiq(void)
  
  u64 hv_pmcr0_read(void)
  {
@@ -5327,7 +5466,7 @@ index 581a9bc..8526126 100644
      PERCPU(pmc_pending) = !!(val & PMCR0_IACT);
      PERCPU(pmc_irq_mode) = val & PMCR0_IMODE_MASK;
      msr(SYS_IMP_APL_PMCR0, val);
-@@ -202,6 +393,16 @@ void hv_pmcr0_write(u64 val)
+@@ -202,6 +413,16 @@ void hv_pmcr0_write(u64 val)
              _msr(sr_tkn(to), regs[rt]);                                                            \
          return true;
  
@@ -5344,7 +5483,7 @@ index 581a9bc..8526126 100644
  #define SYSREG_PASS(sr)                                                                            \
      case SYSREG_ISS(sr):                                                                           \
          if (is_read)                                                                               \
-@@ -210,7 +411,39 @@ void hv_pmcr0_write(u64 val)
+@@ -210,7 +431,39 @@ void hv_pmcr0_write(u64 val)
              _msr(sr_tkn(sr), regs[rt]);                                                            \
          return true;
  
@@ -5385,7 +5524,7 @@ index 581a9bc..8526126 100644
  {
      u64 reg = iss & (ESR_ISS_MSR_OP0 | ESR_ISS_MSR_OP2 | ESR_ISS_MSR_OP1 | ESR_ISS_MSR_CRn |
                       ESR_ISS_MSR_CRm);
-@@ -221,6 +454,14 @@ static bool hv_handle_msr_unlocked(struct exc_info *ctx, u64 iss)
+@@ -221,6 +474,14 @@ static bool hv_handle_msr_unlocked(struct exc_info *ctx, u64 iss)
  
      regs[31] = 0;
  
@@ -5400,7 +5539,7 @@ index 581a9bc..8526126 100644
      /* Don't handle any TLB maintenance here if we're running in emulated SPRR mode */
      u64 crn = FIELD_GET(ESR_ISS_MSR_CRn, reg);
      if (!is_read && FIELD_GET(ESR_ISS_MSR_OP0, reg) == 1 &&
-@@ -230,64 +471,65 @@ static bool hv_handle_msr_unlocked(struct exc_info *ctx, u64 iss)
+@@ -230,64 +491,65 @@ static bool hv_handle_msr_unlocked(struct exc_info *ctx, u64 iss)
  
      switch (reg) {
          SYSREG_PASS(SYS_TPIDR2_EL0);
@@ -5514,7 +5653,7 @@ index 581a9bc..8526126 100644
  
          /* Outer Sharable TLB maintenance instructions */
          SYSREG_PASS(sys_reg(1, 0, 8, 1, 0)) // TLBI VMALLE1OS
-@@ -346,6 +588,14 @@ static bool hv_handle_msr_unlocked(struct exc_info *ctx, u64 iss)
+@@ -346,6 +608,14 @@ static bool hv_handle_msr_unlocked(struct exc_info *ctx, u64 iss)
  
          /* shadow the interrupt mode and state flag */
          case SYSREG_ISS(SYS_IMP_APL_PMCR0):
@@ -5529,7 +5668,7 @@ index 581a9bc..8526126 100644
              if (is_read)
                  regs[rt] = hv_pmcr0_read();
              else
-@@ -359,6 +609,14 @@ static bool hv_handle_msr_unlocked(struct exc_info *ctx, u64 iss)
+@@ -359,6 +629,14 @@ static bool hv_handle_msr_unlocked(struct exc_info *ctx, u64 iss)
           * disable WFI ret (when going into systemwide sleep), since that breaks things.
           */
          case SYSREG_ISS(SYS_IMP_APL_CYC_OVRD):
@@ -5544,7 +5683,7 @@ index 581a9bc..8526126 100644
              if (is_read) {
                  regs[rt] = mrs(SYS_IMP_APL_CYC_OVRD);
              } else {
-@@ -369,7 +627,7 @@ static bool hv_handle_msr_unlocked(struct exc_info *ctx, u64 iss)
+@@ -369,7 +647,7 @@ static bool hv_handle_msr_unlocked(struct exc_info *ctx, u64 iss)
              return true;
              /* clang-format off */
          /* IPI handling */
@@ -5553,7 +5692,7 @@ index 581a9bc..8526126 100644
          /* M1RACLES reg, handle here due to silly 12.0 "mitigation" */
          case SYSREG_ISS(sys_reg(3, 5, 15, 10, 1)):
              if (is_read)
-@@ -481,14 +739,21 @@ static void hv_exc_entry(void)
+@@ -481,14 +759,21 @@ static void hv_exc_entry(void)
      if (!(mrs(ISR_EL1) & 0x100))
          sysop("msr daifclr, 4");
  
@@ -5580,7 +5719,7 @@ index 581a9bc..8526126 100644
  }
  
  static void hv_exc_exit(struct exc_info *ctx)
-@@ -497,11 +762,15 @@ static void hv_exc_exit(struct exc_info *ctx)
+@@ -497,11 +782,15 @@ static void hv_exc_exit(struct exc_info *ctx)
      hv_update_fiq();
      hv_sprr_timer_arm();
      /* reenable PMU counters */
@@ -5599,7 +5738,7 @@ index 581a9bc..8526126 100644
  
      hv_set_spsr(ctx->spsr);
      hv_set_elr(ctx->elr);
-@@ -509,6 +778,26 @@ static void hv_exc_exit(struct exc_info *ctx)
+@@ -509,6 +798,26 @@ static void hv_exc_exit(struct exc_info *ctx)
      msr(SP_EL1, ctx->sp[1]);
  }
  
@@ -5626,7 +5765,7 @@ index 581a9bc..8526126 100644
  static void hv_dump_serror(struct exc_info *ctx)
  {
      /*
-@@ -546,31 +835,257 @@ static void hv_dump_serror(struct exc_info *ctx)
+@@ -546,31 +855,257 @@ static void hv_dump_serror(struct exc_info *ctx)
  
  bool hv_exc_sync(struct exc_info *ctx)
  {
@@ -5886,7 +6025,7 @@ index 581a9bc..8526126 100644
              if (hv_hvc_dispatch_unlocked(ctx, FIELD_GET(ESR_ISS, ctx->esr))) {
                  hv_wdt_breadcrumb('s');
                  return do_gexit;
-@@ -581,13 +1096,15 @@ bool hv_exc_sync(struct exc_info *ctx)
+@@ -581,13 +1116,15 @@ bool hv_exc_sync(struct exc_info *ctx)
      if (handled) {
          hv_wdt_breadcrumb('#');
  
@@ -5905,7 +6044,7 @@ index 581a9bc..8526126 100644
          hv_wdt_breadcrumb('s');
          return do_gexit;
      }
-@@ -642,10 +1159,26 @@ bool hv_exc_sync(struct exc_info *ctx)
+@@ -642,10 +1179,26 @@ bool hv_exc_sync(struct exc_info *ctx)
          hv_wdt_breadcrumb('-');
          // VM code can forward a nested SError exception here
          if (FIELD_GET(ESR_EC, ctx->esr) == ESR_EC_SERROR) {
@@ -5933,7 +6072,7 @@ index 581a9bc..8526126 100644
      }
  
      // We handle trapped GENTER instructions by just disabling the trap and executing the
-@@ -663,6 +1196,51 @@ bool hv_exc_sync(struct exc_info *ctx)
+@@ -663,6 +1216,70 @@ bool hv_exc_sync(struct exc_info *ctx)
  
  void hv_exc_irq(struct exc_info *ctx)
  {
@@ -5952,28 +6091,47 @@ index 581a9bc..8526126 100644
 +
 +        hv_win_vgic_handle_irq();
 +
-+        /* Emergency CNTP tick poll on tethered boot_cpu_idx so a sustained IRQ flood
-+         * can never starve USB uartproxy host breaks or watchdog petting. */
-+        if (hv_win_has_usb_tether() && cpu == boot_cpu_idx &&
-+            mrs(CNTP_CTL_EL0) == (CNTx_CTL_ISTATUS | CNTx_CTL_ENABLE)) {
++        /* Emergency CNTP tick poll on boot_cpu_idx so a sustained IRQ flood can never
++         * starve USB uartproxy host breaks, MTP/AOP, shadow FB, or watchdog petting. */
++        if (cpu == boot_cpu_idx && mrs(CNTP_CTL_EL0) == (CNTx_CTL_ISTATUS | CNTx_CTL_ENABLE)) {
 +            msr(CNTP_CTL_EL0, CNTx_CTL_ISTATUS | CNTx_CTL_IMASK | CNTx_CTL_ENABLE);
 +            hv_get_context(ctx);
 +            hv_exc_entry();
 +            hv_tick(ctx);
 +            hv_arm_tick(false);
 +            hv_exc_exit(ctx);
++            if (!hv_win_sleep_display_blanked() &&
++                __atomic_load_n(&hv_rendezvous_active, __ATOMIC_ACQUIRE) == 0 &&
++                __atomic_load_n(&hv_proxy_active, __ATOMIC_ACQUIRE) == 0)
++                hv_win_fb_shadow_tick();
 +        }
 +
-+        if (__builtin_expect(pc->irq_streak >= HV_WIN_IRQ_STORM_LIMIT, 0)) {
++        /* Rate-based level-IRQ storm detector (immune to hv_exc_sync clearing irq_streak). */
++        u64 now_t = mrs(CNTPCT_EL0);
++        u64 freq_t = mrs(CNTFRQ_EL0);
++        if (!pc->irq_rate_start || (now_t - pc->irq_rate_start) >= freq_t) {
++            pc->irq_rate_start = now_t;
++            pc->irq_rate_cnt = 1u;
++        } else {
++            pc->irq_rate_cnt++;
++        }
++
++        if (__builtin_expect(pc->irq_streak >= HV_WIN_IRQ_STORM_LIMIT || pc->irq_rate_cnt >= 50000u,
++                             0)) {
 +            u64 isr = mrs(ISR_EL1);
 +            u64 hcr = mrs(HCR_EL2);
++            u32 rate_hit = pc->irq_rate_cnt;
 +            pc->irq_streak = 0;
++            pc->irq_rate_cnt = 0;
++            pc->irq_rate_start = now_t;
 +            hv_get_context(ctx);
 +            hv_exc_entry();
 +            hv_win_cable_free_reveal_fb();
-+            printf("HV WIN IRQ STORM: cpu=%d elr=0x%lx isr=0x%lx hcr=0x%lx "
++            printf("HV WIN IRQ STORM: cpu=%d elr=0x%lx isr=0x%lx hcr=0x%lx rate=%u/s "
 +                   "irq_cnt=%lu fiq_cnt=%lu sync_cnt=%lu wfi_cnt=%lu\n",
-+                   cpu, elr, isr, hcr, pc->irq_cnt, pc->fiq_cnt, pc->sync_cnt, pc->wfi_cnt);
++                   cpu, elr, isr, hcr, rate_hit, pc->irq_cnt, pc->fiq_cnt, pc->sync_cnt,
++                   pc->wfi_cnt);
++            hv_exc_dump_pcpu_telemetry();
 +            iodev_console_flush();
 +            if (!hv_win_standalone)
 +                hv_exc_proxy(ctx, START_HV, HV_PANIC, NULL);
@@ -5985,7 +6143,7 @@ index 581a9bc..8526126 100644
      hv_wdt_breadcrumb('I');
      hv_get_context(ctx);
      hv_exc_entry();
-@@ -686,7 +1264,99 @@ void hv_exc_fiq(struct exc_info *ctx)
+@@ -686,7 +1303,99 @@ void hv_exc_fiq(struct exc_info *ctx)
      if (interruptible_cpu == -1)
          interruptible_cpu = boot_cpu_idx;
  
@@ -6086,7 +6244,7 @@ index 581a9bc..8526126 100644
          // Non-interruptible CPU and it was just a timer tick (or spurious), so just update FIQs
          hv_update_fiq();
          hv_arm_tick(true);
-@@ -713,30 +1383,38 @@ void hv_exc_fiq(struct exc_info *ctx)
+@@ -713,30 +1422,38 @@ void hv_exc_fiq(struct exc_info *ctx)
          hv_exc_proxy(ctx, START_HV, HV_VTIMER, NULL);
      }
  
@@ -6138,7 +6296,7 @@ index 581a9bc..8526126 100644
      }
  
      hv_maybe_switch_cpu(ctx, START_HV, HV_CPU_SWITCH, NULL);
-@@ -751,7 +1429,13 @@ void hv_exc_serr(struct exc_info *ctx)
+@@ -751,7 +1468,13 @@ void hv_exc_serr(struct exc_info *ctx)
      hv_wdt_breadcrumb('E');
      hv_get_context(ctx);
      hv_exc_entry();
@@ -6543,7 +6701,7 @@ index 870f63b..3902e75 100644
  
      assert(IS_SW(pte));
 diff --git a/src/hv/hv_wdt.c b/src/hv/hv_wdt.c
-index 0814f1b..616ee47 100644
+index 0814f1b..9867244 100644
 --- a/src/hv/hv_wdt.c
 +++ b/src/hv/hv_wdt.c
 @@ -2,15 +2,22 @@
@@ -6571,11 +6729,12 @@ index 0814f1b..616ee47 100644
  static volatile u64 hv_wdt_timestamp = 0;
  static u64 hv_wdt_timeout = 0;
  static volatile u64 hv_wdt_breadcrumbs[MAX_CPUS] = {0};
-@@ -21,9 +28,15 @@ static u64 cpu_dbg_base = 0;
+@@ -21,9 +28,16 @@ static u64 cpu_dbg_base = 0;
  
  void hv_do_panic(void)
  {
 +    if (hv_win_enabled && (hv_win_standalone || !hv_win_has_usb_tether())) {
++        hv_win_fb_shadow_disable();
 +        iodev_set_usage(IODEV_FB, USAGE_CONSOLE);
 +        fb_set_active(true);
 +    }
@@ -6588,7 +6747,7 @@ index 0814f1b..616ee47 100644
              continue;
  
          u64 tmp = hv_wdt_breadcrumbs[cpu];
-@@ -54,7 +67,7 @@ void hv_wdt_bark(void)
+@@ -54,7 +68,7 @@ void hv_wdt_bark(void)
  
      uart_printf("Breadcrumbs: ");
      for (int cpu = 0; cpu < MAX_CPUS; cpu++) {
@@ -6597,7 +6756,7 @@ index 0814f1b..616ee47 100644
              continue;
  
          u64 tmp = hv_wdt_breadcrumbs[cpu];
-@@ -81,15 +94,18 @@ void hv_wdt_bark(void)
+@@ -81,15 +95,18 @@ void hv_wdt_bark(void)
  
  void hv_wdt_main(void)
  {
@@ -6621,7 +6780,7 @@ index 0814f1b..616ee47 100644
          }
  
          udelay(1000);
-@@ -98,28 +114,135 @@ void hv_wdt_main(void)
+@@ -98,28 +115,136 @@ void hv_wdt_main(void)
      }
  }
  
@@ -6643,6 +6802,7 @@ index 0814f1b..616ee47 100644
 +    usb_dwc3_force_unlock_all();
 +
 +    if (hv_win_enabled && (hv_win_standalone || !hv_win_has_usb_tether())) {
++        hv_win_fb_shadow_disable();
 +        iodev_set_usage(IODEV_FB, USAGE_CONSOLE);
 +        fb_set_active(true);
 +    }
@@ -6760,7 +6920,7 @@ index 0814f1b..616ee47 100644
      u64 tmp = hv_wdt_breadcrumbs[cpu];
      tmp <<= 8;
      tmp |= c;
-@@ -149,23 +272,46 @@ void hv_wdt_init(void)
+@@ -149,23 +274,46 @@ void hv_wdt_init(void)
  
  void hv_wdt_start(int cpu)
  {
@@ -11729,10 +11889,10 @@ index 0000000..fb41edf
 +#endif /* HV_WIN_ANS_H */
 diff --git a/src/hv/hv_win_aop.c b/src/hv/hv_win_aop.c
 new file mode 100644
-index 0000000..afd3b21
+index 0000000..4ae76ea
 --- /dev/null
 +++ b/src/hv/hv_win_aop.c
-@@ -0,0 +1,2201 @@
+@@ -0,0 +1,2202 @@
 +/* SPDX-License-Identifier: GPL-2.0-or-later OR MIT */
 +/*
 + * Apple Silicon Always-On Processor (AOP) RTKit + AFK/EPIC v2 EL2 Driver.
@@ -13740,16 +13900,17 @@ index 0000000..afd3b21
 +        ps.target_pstate = AOP_FOURCC('p', 'w', 'r', 'd');
 +        ps.unk2 = 1u;
 +        bool ok2 = aop_audio_set_prop(ep, chan, devid, 202u, &ps, sizeof(ps));
-+        if (ok2) {
++        u32 rc2 = (g_aop.reply_len >= 4u) ? aop_le32_read(g_aop.reply_buf) : 0u;
++        if (ok2 && rc2 == 0u) {
 +            if (bit)
 +                g_aop.aud_active_mask |= bit;
 +            if (bit == HV_WIN_AOP_AUD_BIT_HPAI)
 +                g_aop.mic_active = true;
 +            return 0;
 +        }
-+        printf("HV WIN AOP: dev_set_power('%c%c%c%c', 1) failed (ok1=%d ok2=%d rlen=%lu)\n",
++        printf("HV WIN AOP: dev_set_power('%c%c%c%c', 1) failed (ok1=%d ok2=%d rc2=0x%x rlen=%lu)\n",
 +               (char)((devid >> 24) & 0xFFu), (char)((devid >> 16) & 0xFFu),
-+               (char)((devid >> 8) & 0xFFu), (char)(devid & 0xFFu), ok1 ? 1 : 0, ok2 ? 1 : 0,
++               (char)((devid >> 8) & 0xFFu), (char)(devid & 0xFFu), ok1 ? 1 : 0, ok2 ? 1 : 0, rc2,
 +               (unsigned long)g_aop.reply_len);
 +        return -1;
 +    } else {
@@ -15814,10 +15975,10 @@ index 0000000..fef6032
 +#endif /* HV_WIN_CPPC_H */
 diff --git a/src/hv/hv_win_msi.c b/src/hv/hv_win_msi.c
 new file mode 100644
-index 0000000..61060fc
+index 0000000..bb80a2b
 --- /dev/null
 +++ b/src/hv/hv_win_msi.c
-@@ -0,0 +1,677 @@
+@@ -0,0 +1,678 @@
 +/* SPDX-License-Identifier: GPL-2.0-or-later OR MIT */
 +
 +#include "hv_win_msi.h"
@@ -16241,7 +16402,7 @@ index 0000000..61060fc
 +         * that has been dynamically claimed for a high AIC3/MSI interrupt.
 +         */
 +        if (spi_slot_used(aic_irq) || aic_irq == HV_WIN_PLAT_GED0_SPI ||
-+            aic_irq == HV_WIN_PLAT_VUART0_SPI)
++            aic_irq == HV_WIN_PLAT_VUART0_SPI || aic_irq == HV_WIN_UART_SPI_BASE)
 +            return 0;
 +        return aic_irq;
 +    }
@@ -16260,8 +16421,9 @@ index 0000000..61060fc
 +            return r->aic_base + (guest_intid - r->spi_base);
 +    }
 +
-+    /* Pure virtual GED0 / VUART0 SPIs have no physical AIC interrupt line. */
-+    if (guest_intid == HV_WIN_PLAT_GED0_SPI || guest_intid == HV_WIN_PLAT_VUART0_SPI)
++    /* Pure virtual GED0 / VUART0 / stubbed UART0 SPIs have no live physical AIC line. */
++    if (guest_intid == HV_WIN_PLAT_GED0_SPI || guest_intid == HV_WIN_PLAT_VUART0_SPI ||
++        guest_intid == HV_WIN_UART_SPI_BASE)
 +        return 0;
 +
 +    /* If physical AIC `guest_intid` was remapped to another guest SPI (e.g. AGX0 697 -> 714
@@ -16363,7 +16525,7 @@ index 0000000..61060fc
 +        bool is_ans = (strcmp(name, "ans") == 0 || strcmp(name, "ans2") == 0 ||
 +                       adt_compat_has_prefix(arm_io, "ans") ||
 +                       adt_compat_has_prefix(arm_io, "nvme"));
-+        bool is_uart0 = (strcmp(name, "uart0") == 0);
++        bool is_uart0 = false; /* uart0 MMIO is EL2-stubbed; never unmask physical uart0 AIC IRQ */
 +        bool is_ainp = (strcmp(name, "dockchannel-mtp") == 0 || strcmp(name, "spi-hid") == 0 ||
 +                        adt_compat_has_prefix(arm_io, "spi-hid"));
 +        bool is_smc = (strcmp(name, "smc") == 0);
@@ -34299,10 +34461,10 @@ index 0000000..da5daca
 +#endif /* HV_WIN_VUART_H */
 diff --git a/src/hv/hv_win_xhci.c b/src/hv/hv_win_xhci.c
 new file mode 100644
-index 0000000..d98d99c
+index 0000000..9b6e66a
 --- /dev/null
 +++ b/src/hv/hv_win_xhci.c
-@@ -0,0 +1,1184 @@
+@@ -0,0 +1,1192 @@
 +/* SPDX-License-Identifier: GPL-2.0-or-later OR MIT */
 +
 +#include "hv_win_xhci.h"
@@ -34816,8 +34978,16 @@ index 0000000..d98d99c
 +        /* 4. Keep xHCI IRQs masked until Windows USBXHCI.SYS enables SPI via GICD_ISENABLER,
 +         * and keep DART fault IRQ masked. */
 +#ifndef HV_WIN_HOST_TEST
-+        if (aic && c->dart_irq && c->dart_irq < aic->nr_die * aic->max_irq)
-+            aic_set_mask(c->dart_irq, true);
++        if (aic) {
++            u32 max_aic = aic->nr_die * aic->max_irq;
++            for (u32 k = 0; k < c->irq_count; k++) {
++                u32 q = c->irq_base + k;
++                if (q && q < max_aic)
++                    aic_set_mask((int)q, true);
++            }
++            if (c->dart_irq && c->dart_irq < max_aic)
++                aic_set_mask((int)c->dart_irq, true);
++        }
 +#endif
 +
 +        cs->handed_off = true;
@@ -36703,7 +36873,7 @@ index ed87245..ebff76d 100644
      if (cpu_features->mmu_sprr)
          mmu_init_sprr();
 diff --git a/src/payload.c b/src/payload.c
-index 954be56..2e6e594 100644
+index 954be56..9f5f041 100644
 --- a/src/payload.c
 +++ b/src/payload.c
 @@ -10,10 +10,24 @@
@@ -36779,7 +36949,7 @@ index 954be56..2e6e594 100644
          printf("No more payloads at %p\n", p);
          return NULL;
      } else {
-@@ -288,8 +322,815 @@ bool payload_logo(void **custom_128, void **custom_256)
+@@ -288,8 +322,816 @@ bool payload_logo(void **custom_128, void **custom_256)
      return false;
  }
  
@@ -37250,10 +37420,9 @@ index 954be56..2e6e594 100644
 +        return HV_WIN_ASIBOOT0_TETHER_VLINK;
 +    }
 +
-+    /* No USB-C host detected: cleanly tear down probe gadgets and restore HPM IRQs
-+     * before cable-free dual-port xHCI handoff. */
++    /* No USB-C host detected: cleanly tear down probe gadgets before cable-free dual-port
++     * xHCI handoff (hv_win_xhci_init handles per-port HPM IRQ restoration cleanly). */
 +    usb_iodev_shutdown();
-+    usb_hpm_restore_irqs(true);
 +    printf("ASIBOOT0: no USB-C host detected (%ums) -> cable-free standalone Windows 11 boot\n",
 +           elapsed_ms);
 +    return HV_WIN_ASIBOOT0_TETHER_NONE;
@@ -37312,7 +37481,9 @@ index 954be56..2e6e594 100644
 +    bool use_tether = (tether_mode == HV_WIN_ASIBOOT0_TETHER_VLINK);
 +    uartproxy_iodev = use_tether ? tether_iodev : IODEV_UART;
 +
-+    u64 win_flags = hv_win_asiboot0_resolve_flags(&m, chip_id) | HV_WIN_FLAG_STANDALONE;
++    u64 win_flags = hv_win_asiboot0_resolve_flags(&m, chip_id);
++    if (!use_tether)
++        win_flags |= HV_WIN_FLAG_STANDALONE;
 +    printf("ASIBOOT0: verified %s (chip=0x%x, flags=0x%x explicit=0x%lx -> win_flags=0x%lx, "
 +           "UEFI %lu -> %lu B)\n",
 +           soc_name, m.chip_id, m.flags, m.explicit_win_flags, win_flags, m.compressed_size,
@@ -37595,7 +37766,7 @@ index 954be56..2e6e594 100644
      const char *target = adt_getprop(adt, 0, "target-type", NULL);
      if (target) {
          strcpy(expect_compatible, "apple,");
-@@ -309,6 +1150,10 @@ int payload_run(void)
+@@ -309,6 +1151,10 @@ int payload_run(void)
      while (p)
          p = load_one_payload(p, 0);
  
@@ -38221,6 +38392,115 @@ index 3c0c09e..2a4e8a2 100644
  u64 smp_get_release_addr(int cpu);
  void smp_set_wfe_mode(bool new_mode);
  void smp_send_ipi(int cpu);
+diff --git a/src/uart.c b/src/uart.c
+index 9648138..e86b3d1 100644
+--- a/src/uart.c
++++ b/src/uart.c
+@@ -10,7 +10,8 @@
+ #include "utils.h"
+ #include "vsprintf.h"
+ 
+-#define UART_CLOCK 24000000
++#define UART_CLOCK         24000000
++#define UART_TX_TIMEOUT_US 1000
+ 
+ static u64 uart_base = 0;
+ 
+@@ -39,15 +40,26 @@ int uart_init(void)
+     return 0;
+ }
+ 
+-void uart_putbyte(u8 c)
++static bool uart_putbyte_timeout(u8 c)
+ {
+     if (!uart_base)
+-        return;
+-
+-    while (!(read32(uart_base + UTRSTAT) & UTRSTAT_TXBE))
+-        ;
++        return false;
++
++    if (!(read32(uart_base + UTRSTAT) & UTRSTAT_TXBE)) {
++        u64 deadline = timeout_calculate(UART_TX_TIMEOUT_US);
++        while (!(read32(uart_base + UTRSTAT) & UTRSTAT_TXBE)) {
++            if (timeout_expired(deadline))
++                return false;
++        }
++    }
+ 
+     write32(uart_base + UTXH, c);
++    return true;
++}
++
++void uart_putbyte(u8 c)
++{
++    uart_putbyte_timeout(c);
+ }
+ 
+ u8 uart_getbyte(void)
+@@ -86,8 +98,10 @@ void uart_write(const void *buf, size_t count)
+ {
+     const u8 *p = buf;
+ 
+-    while (count--)
+-        uart_putbyte(*p++);
++    while (count--) {
++        if (!uart_putbyte_timeout(*p++))
++            break;
++    }
+ }
+ 
+ size_t uart_read(void *buf, size_t count)
+@@ -117,8 +131,13 @@ void uart_flush(void)
+     if (!uart_base)
+         return;
+ 
+-    while (!(read32(uart_base + UTRSTAT) & UTRSTAT_TXE))
+-        ;
++    if (!(read32(uart_base + UTRSTAT) & UTRSTAT_TXE)) {
++        u64 deadline = timeout_calculate(UART_TX_TIMEOUT_US);
++        while (!(read32(uart_base + UTRSTAT) & UTRSTAT_TXE)) {
++            if (timeout_expired(deadline))
++                return;
++        }
++    }
+ }
+ 
+ void uart_clear_irqs(void)
+@@ -146,7 +165,10 @@ int uart_printf(const char *fmt, ...)
+ 
+ static bool uart_iodev_can_write(__always_unused void *opaque)
+ {
+-    return true;
++    if (!uart_base)
++        return false;
++
++    return (read32(uart_base + UTRSTAT) & UTRSTAT_TXBE) != 0;
+ }
+ 
+ static ssize_t uart_iodev_can_read(__always_unused void *opaque)
+@@ -164,8 +186,19 @@ static ssize_t uart_iodev_read(__always_unused void *opaque, void *buf, size_t l
+ 
+ static ssize_t uart_iodev_write(__always_unused void *opaque, const void *buf, size_t len)
+ {
+-    uart_write(buf, len);
+-    return len;
++    if (!uart_base)
++        return 0;
++
++    const u8 *p = buf;
++    size_t written = 0;
++
++    while (written < len) {
++        if (!uart_putbyte_timeout(p[written]))
++            break;
++        written++;
++    }
++
++    return written;
+ }
+ 
+ static struct iodev_ops iodev_uart_ops = {
 diff --git a/src/uartproxy.c b/src/uartproxy.c
 index 99002c2..d12be75 100644
 --- a/src/uartproxy.c

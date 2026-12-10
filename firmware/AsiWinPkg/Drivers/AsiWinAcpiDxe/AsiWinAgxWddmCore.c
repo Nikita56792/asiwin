@@ -807,32 +807,57 @@ asi_agx_build_wddm_ssdt (
 }
 
 bool
-asi_agx_patch_dsdt_rename_legacy_agx0 (
-  uint8_t  *dsdt,
-  size_t   dsdt_size
+asi_agx_patch_dsdt_rename_legacy_agx0_for_chip (
+  uint8_t   *dsdt,
+  size_t    dsdt_size,
+  uint32_t  chip_id
   )
 {
-  static const uint8_t  kLegacyTail[19] = {
-    'A', 'G', 'X', '0',
-    0x08U, '_', 'H', 'I', 'D', 0x0DU,
-    'A', 'P', 'G', '0', '8', '1', '1', '2', 0x00U
-  };
   static const uint8_t  kReplacementHid[8] = {
     'A', 'P', 'G', '0', 'K', 'M', 'D', '0'
+  };
+  uint8_t               legacy_tail[19] = {
+    'A', 'G', 'X', '0',
+    0x08U, '_', 'H', 'I', 'D', 0x0DU,
+    'A', 'P', 'G', '0', '0', '0', '0', '0', 0x00U
   };
   uint32_t              table_len;
   size_t                idx;
 
-  if ((dsdt == NULL) || (dsdt_size < 36U + 3U + sizeof (kLegacyTail))) {
+  if (chip_id == ASI_AGX_T8112_CHIP_ID) {
+    legacy_tail[14] = '8';
+    legacy_tail[15] = '1';
+    legacy_tail[16] = '1';
+    legacy_tail[17] = '2';
+  } else if (chip_id == ASI_AGX_T8132_CHIP_ID) {
+    legacy_tail[14] = '8';
+    legacy_tail[15] = '1';
+    legacy_tail[16] = '3';
+    legacy_tail[17] = '2';
+  } else if (chip_id == ASI_AGX_T6040_CHIP_ID) {
+    legacy_tail[14] = '6';
+    legacy_tail[15] = '0';
+    legacy_tail[16] = '4';
+    legacy_tail[17] = '0';
+  } else if (chip_id == ASI_AGX_T6041_CHIP_ID) {
+    legacy_tail[14] = '6';
+    legacy_tail[15] = '0';
+    legacy_tail[16] = '4';
+    legacy_tail[17] = '1';
+  } else {
+    return false;
+  }
+
+  if ((dsdt == NULL) || (dsdt_size < 36U + 3U + sizeof (legacy_tail))) {
     return false;
   }
 
   table_len = agx_get_le32 (dsdt + 4);
-  if ((table_len < 36U + 3U + sizeof (kLegacyTail)) || (table_len > dsdt_size)) {
+  if ((table_len < 36U + 3U + sizeof (legacy_tail)) || (table_len > dsdt_size)) {
     return false;
   }
 
-  for (idx = 36U; idx + 3U + sizeof (kLegacyTail) <= (size_t)table_len; idx++) {
+  for (idx = 36U; idx + 3U + sizeof (legacy_tail) <= (size_t)table_len; idx++) {
     size_t  pkg_len_bytes;
     size_t  name_off;
 
@@ -842,12 +867,12 @@ asi_agx_patch_dsdt_rename_legacy_agx0 (
 
     pkg_len_bytes = (size_t)(dsdt[idx + 2U] >> 6) + 1U;
     name_off      = idx + 2U + pkg_len_bytes;
-    if (name_off + sizeof (kLegacyTail) > (size_t)table_len) {
+    if (name_off + sizeof (legacy_tail) > (size_t)table_len) {
       continue;
     }
 
-    if (agx_memcmp (dsdt + name_off, kLegacyTail, sizeof (kLegacyTail)) == 0) {
-      /* Rename legacy Device (AGX0) -> Device (AGXK) and _HID "APG08112" -> "APG0KMD0".
+    if (agx_memcmp (dsdt + name_off, legacy_tail, sizeof (legacy_tail)) == 0) {
+      /* Rename legacy Device (AGX0) -> Device (AGXK) and _HID "APG0xxxx" -> "APG0KMD0".
        * Combined with clearing ASI_ACPI_AWFL_AGX (_STA == 0x00), legacy KMDOD AGX
        * is completely dormant and cannot conflict with the dynamic WDDM SSDT AGX0. */
       dsdt[name_off + 3U] = 'K';
@@ -859,4 +884,576 @@ asi_agx_patch_dsdt_rename_legacy_agx0 (
   }
 
   return false;
+}
+
+bool
+asi_agx_patch_dsdt_rename_legacy_agx0 (
+  uint8_t  *dsdt,
+  size_t   dsdt_size
+  )
+{
+  return asi_agx_patch_dsdt_rename_legacy_agx0_for_chip (
+           dsdt,
+           dsdt_size,
+           ASI_AGX_T8112_CHIP_ID
+           );
+}
+
+static uint64_t
+agx_align_up_16k (
+  uint64_t  val
+  )
+{
+  if (val > UINT64_MAX - (ASI_AGX_PAGE_SIZE - 1ULL)) {
+    return 0ULL;
+  }
+
+  return (val + (ASI_AGX_PAGE_SIZE - 1ULL)) & ~(ASI_AGX_PAGE_SIZE - 1ULL);
+}
+
+static bool
+agx_g16_dram_range_valid (
+  uint64_t  base,
+  uint64_t  size,
+  uint64_t  pa_limit
+  )
+{
+  if (!agx_range_valid_16k (base, size)) {
+    return false;
+  }
+
+  if (base < ASI_AGX_M4_MIN_DRAM_PA) {
+    return false;
+  }
+
+  if (base + size > pa_limit) {
+    return false;
+  }
+
+  return true;
+}
+
+bool
+asi_agx_chip_is_g16 (
+  uint32_t  chip_id
+  )
+{
+  return (chip_id == ASI_AGX_T8132_CHIP_ID) ||
+         (chip_id == ASI_AGX_T6040_CHIP_ID) ||
+         (chip_id == ASI_AGX_T6041_CHIP_ID);
+}
+
+int
+asi_agx_validate_g16_carveouts (
+  const asi_agx_carveout_desc_t  carveouts[ASI_AGX_CARVEOUT_COUNT],
+  uint64_t                       shared_l2_base,
+  uint64_t                       shared_l2_size
+  )
+{
+  asi_agx_phys_range_t  ranges[ASI_AGX_CARVEOUT_COUNT + 1U];
+  uint32_t              count = 0U;
+  uint32_t              i;
+  uint32_t              j;
+
+  if (carveouts == NULL) {
+    return ASI_AGX_WDDM_ERR_ARG;
+  }
+
+  for (i = 0U; i < ASI_AGX_CARVEOUT_COUNT; i++) {
+    asi_agx_carveout_desc_t  c;
+
+    agx_memcpy (&c, &carveouts[i], sizeof (c));
+
+    /* Slot 5 (__DATA_SHARED_RO) is optional on M4 G16 (absent on live Mac16,13 T8132). */
+    if ((i == ASI_AGX_CARVEOUT_G16_FW_SHARED_RO) &&
+        (c.phys_base == 0ULL) &&
+        (c.map_size == 0ULL) &&
+        (c.payload_size == 0U) &&
+        (c.flags == 0U))
+    {
+      continue;
+    }
+
+    if (!agx_g16_dram_range_valid (c.phys_base, c.map_size, ASI_AGX_M4_PA_LIMIT)) {
+      return ASI_AGX_WDDM_ERR_ALIGN;
+    }
+
+    if ((c.flags & ASI_AGX_CARVEOUT_FLAG_NORMAL_WB) == 0U) {
+      return ASI_AGX_WDDM_ERR_FLAGS;
+    }
+
+    ranges[count].base   = c.phys_base;
+    ranges[count].length = c.map_size;
+    count++;
+  }
+
+  if (!agx_g16_dram_range_valid (shared_l2_base, shared_l2_size, ASI_AGX_M4_PA_LIMIT)) {
+    return ASI_AGX_WDDM_ERR_ALIGN;
+  }
+
+  ranges[count].base   = shared_l2_base;
+  ranges[count].length = shared_l2_size;
+  count++;
+
+  for (i = 0U; i < count; i++) {
+    for (j = i + 1U; j < count; j++) {
+      if (asi_agx_ranges_overlap (
+            ranges[i].base,
+            ranges[i].length,
+            ranges[j].base,
+            ranges[j].length
+            ))
+      {
+        return ASI_AGX_WDDM_ERR_OVERLAP;
+      }
+    }
+  }
+
+  return ASI_AGX_WDDM_OK;
+}
+
+int
+asi_agx_validate_g16_handoff_info (
+  const asi_agx_handoff_info_v1_t  *info,
+  uint32_t                         expected_chip_id
+  )
+{
+  static const uint32_t      kRequiredFlags = ASI_AGX_INFO_FLAG_INITDATA_READY |
+                                              ASI_AGX_INFO_FLAG_CARVEOUTS_WB |
+                                              ASI_AGX_INFO_FLAG_G16_UAT42 |
+                                              ASI_AGX_INFO_FLAG_G16_ASC_V6;
+  asi_agx_handoff_info_v1_t  copy;
+  asi_agx_phys_range_t       ranges[ASI_AGX_CARVEOUT_COUNT];
+  uint32_t                   count = 0U;
+  uint32_t                   recorded_crc;
+  uint32_t                   i;
+  uint32_t                   j;
+
+  if (info == NULL) {
+    return ASI_AGX_WDDM_ERR_ARG;
+  }
+
+  agx_memcpy (&copy, info, sizeof (copy));
+
+  if ((copy.signature != ASI_AGX_INFO_MAGIC) ||
+      (copy.version != ASI_AGX_INFO_VERSION) ||
+      (copy.structure_size != ASI_AGX_INFO_SIZE) ||
+      (copy.reserved != 0U))
+  {
+    return ASI_AGX_WDDM_ERR_MAGIC;
+  }
+
+  recorded_crc    = copy.info_crc32;
+  copy.info_crc32 = 0U;
+  if ((recorded_crc == 0U) || (asi_agx_crc32 (&copy, sizeof (copy)) != recorded_crc)) {
+    return ASI_AGX_WDDM_ERR_CRC;
+  }
+
+  if (!asi_agx_chip_is_g16 (copy.chip_id) ||
+      ((expected_chip_id != 0U) && (copy.chip_id != expected_chip_id)))
+  {
+    return ASI_AGX_WDDM_ERR_VARIANT;
+  }
+
+  if ((copy.flags & kRequiredFlags) != kRequiredFlags) {
+    return ASI_AGX_WDDM_ERR_FLAGS;
+  }
+
+  if ((copy.gfx_asc_spi < ASI_AGX_GIC_SPI_MIN) ||
+      (copy.gfx_asc_spi > ASI_AGX_GIC_SPI_MAX))
+  {
+    return ASI_AGX_WDDM_ERR_ARG;
+  }
+
+  for (i = 0U; i < ASI_AGX_CARVEOUT_COUNT; i++) {
+    asi_agx_carveout_desc_t  c;
+
+    agx_memcpy (&c, &copy.carveouts[i], sizeof (c));
+    if ((i == ASI_AGX_CARVEOUT_G16_FW_SHARED_RO) &&
+        (c.phys_base == 0ULL) &&
+        (c.map_size == 0ULL) &&
+        (c.payload_size == 0U) &&
+        (c.flags == 0U))
+    {
+      continue;
+    }
+
+    if (!agx_g16_dram_range_valid (c.phys_base, c.map_size, ASI_AGX_M4_PA_LIMIT)) {
+      return ASI_AGX_WDDM_ERR_ALIGN;
+    }
+
+    if ((c.flags & ASI_AGX_CARVEOUT_FLAG_NORMAL_WB) == 0U) {
+      return ASI_AGX_WDDM_ERR_FLAGS;
+    }
+
+    ranges[count].base   = c.phys_base;
+    ranges[count].length = c.map_size;
+    count++;
+  }
+
+  for (i = 0U; i < count; i++) {
+    for (j = i + 1U; j < count; j++) {
+      if (asi_agx_ranges_overlap (
+            ranges[i].base,
+            ranges[i].length,
+            ranges[j].base,
+            ranges[j].length
+            ))
+      {
+        return ASI_AGX_WDDM_ERR_OVERLAP;
+      }
+    }
+  }
+
+  return ASI_AGX_WDDM_OK;
+}
+
+int
+asi_agx_validate_g16_ext (
+  const asi_agx_g16_ext_v1_t  *ext,
+  uint32_t                    expected_chip_id
+  )
+{
+  asi_agx_g16_ext_v1_t  copy;
+  uint32_t              recorded_crc;
+  uint64_t              pa_limit;
+  uint64_t              text_map;
+  uint64_t              data_map;
+
+  if (ext == NULL) {
+    return ASI_AGX_WDDM_ERR_ARG;
+  }
+
+  agx_memcpy (&copy, ext, sizeof (copy));
+
+  if ((copy.signature != ASI_AGX_G16_EXT_MAGIC) ||
+      (copy.version != ASI_AGX_G16_EXT_VERSION) ||
+      (copy.structure_size != ASI_AGX_G16_EXT_SIZE) ||
+      (copy.reserved != 0U))
+  {
+    return ASI_AGX_WDDM_ERR_MAGIC;
+  }
+
+  recorded_crc   = copy.ext_crc32;
+  copy.ext_crc32 = 0U;
+  if ((recorded_crc == 0U) || (asi_agx_crc32 (&copy, sizeof (copy)) != recorded_crc)) {
+    return ASI_AGX_WDDM_ERR_CRC;
+  }
+
+  if (!asi_agx_chip_is_g16 (copy.chip_id) ||
+      ((expected_chip_id != 0U) && (copy.chip_id != expected_chip_id)) ||
+      (copy.gpu_gen != ASI_AGX_M4_GPU_GEN) ||
+      (copy.pa_bits < ASI_AGX_M4_PA_BITS) ||
+      (copy.pa_bits > 52U) ||
+      (copy.ascwrap_version != ASI_AGX_ASCWRAP_V6_VER))
+  {
+    return ASI_AGX_WDDM_ERR_VARIANT;
+  }
+
+  pa_limit = 1ULL << copy.pa_bits;
+
+  if (!agx_g16_dram_range_valid (copy.shared_l2_base, copy.shared_l2_size, pa_limit)) {
+    return ASI_AGX_WDDM_ERR_ALIGN;
+  }
+
+  text_map = agx_align_up_16k ((uint64_t)copy.fw_text_size);
+  data_map = agx_align_up_16k ((uint64_t)copy.fw_data_size);
+  if ((copy.fw_text_size == 0U) ||
+      (copy.fw_data_size == 0U) ||
+      !agx_g16_dram_range_valid (copy.fw_text_pa, text_map, pa_limit) ||
+      !agx_g16_dram_range_valid (copy.fw_data_pa, data_map, pa_limit))
+  {
+    return ASI_AGX_WDDM_ERR_SIZE;
+  }
+
+  if ((copy.fw_shared_ro_size > 0U) || (copy.fw_shared_ro_pa != 0ULL)) {
+    uint64_t  ro_map = agx_align_up_16k ((uint64_t)copy.fw_shared_ro_size);
+
+    if ((copy.fw_shared_ro_size == 0U) ||
+        !agx_g16_dram_range_valid (copy.fw_shared_ro_pa, ro_map, pa_limit))
+    {
+      return ASI_AGX_WDDM_ERR_SIZE;
+    }
+  }
+
+  return ASI_AGX_WDDM_OK;
+}
+
+int64_t
+asi_agx_build_g16_wddm_ssdt (
+  uint8_t                            *buf,
+  size_t                             cap,
+  const asi_agx_g16_wddm_ssdt_cfg_t  *cfg
+  )
+{
+  /* Exact Glass-m4 G16 _CRS order (EnableDcpTakeover=0):
+   *   [0] SGX MMIO (NonCacheable RW)
+   *   [1] GFX-ASC MMIO (NonCacheable RW)
+   *   [2] gfx-handoff (carveouts[2], Cacheable RW -> CM 0x20)
+   *   [3] gpu-region / TTBs (carveouts[0], Cacheable RW -> CM 0x20)
+   *   [4] gfx-shared-region / Pagetables (carveouts[1], Cacheable RW -> CM 0x20)
+   *   [5] gfx-shared-l2-region (shared_l2, Cacheable RW -> CM 0x20)
+   *   [6] FW __TEXT (carveouts[3], Cacheable RW -> CM 0x20)
+   *   [7] FW __DATA (carveouts[4], Cacheable RW -> CM 0x20)
+   *   [8] FW __DATA_SHARED_RO (carveouts[5], Cacheable RW -> CM 0x20, ONLY if size > 0)
+   *   IRQ [0] = GFX-ASC SPI (Level, ActiveHigh, Exclusive) */
+  asi_agx_phys_range_t  ranges[9];
+  uint8_t               flags[9];
+  uint32_t              mem_count;
+  uint32_t              i;
+  uint32_t              j;
+  uint64_t              def_sgx_base;
+  uint64_t              def_sgx_size;
+  uint64_t              def_asc_base;
+  uint64_t              def_asc_size;
+  uint64_t              sgx_base;
+  uint64_t              sgx_size;
+  uint64_t              asc_base;
+  uint64_t              asc_size;
+  const char            *hid_str;
+  const char            *oem_tid;
+  int                   rc;
+  size_t                res_len;
+  size_t                buf_size_enc_len;
+  size_t                crs_buf_payload;
+  size_t                crs_buf_total;
+  size_t                crs_name_total;
+  size_t                dev_payload;
+  size_t                dev_total;
+  size_t                scope_payload;
+  size_t                scope_total;
+  size_t                table_len;
+  size_t                off;
+  uint8_t               hid_uid_cca[27] = {
+    0x08U, '_', 'H', 'I', 'D', 0x0DU, 'A', 'P', 'G', '2', '0', '0', '0', '0', 0x00U,
+    0x08U, '_', 'U', 'I', 'D', 0x00U,
+    0x08U, '_', 'C', 'C', 'A', 0x01U
+  };
+  static const uint8_t  kStaMethod[10] = {
+    0x14U, 0x09U, '_', 'S', 'T', 'A', 0x00U, 0xA4U, 0x0AU, 0x0FU
+  };
+
+  if ((buf == NULL) || (cfg == NULL)) {
+    return ASI_AGX_WDDM_ERR_ARG;
+  }
+
+  if (cfg->chip_id == ASI_AGX_T8132_CHIP_ID) {
+    hid_str      = "APG28132";
+    oem_tid      = "T8132AGX";
+    def_sgx_base = ASI_AGX_G16G_SGX_BASE;
+    def_sgx_size = ASI_AGX_G16G_SGX_SIZE;
+    def_asc_base = ASI_AGX_G16G_ASC_BASE;
+    def_asc_size = ASI_AGX_G16G_ASC_SIZE;
+  } else if (cfg->chip_id == ASI_AGX_T6040_CHIP_ID) {
+    hid_str      = "APG26040";
+    oem_tid      = "T6040AGX";
+    def_sgx_base = ASI_AGX_G16S_SGX_BASE;
+    def_sgx_size = ASI_AGX_G16S_SGX_SIZE;
+    def_asc_base = ASI_AGX_G16S_ASC_BASE;
+    def_asc_size = ASI_AGX_G16S_ASC_SIZE;
+  } else if (cfg->chip_id == ASI_AGX_T6041_CHIP_ID) {
+    hid_str      = "APG26041";
+    oem_tid      = "T6041AGX";
+    def_sgx_base = ASI_AGX_G16C_SGX_BASE;
+    def_sgx_size = ASI_AGX_G16C_SGX_SIZE;
+    def_asc_base = ASI_AGX_G16C_ASC_BASE;
+    def_asc_size = ASI_AGX_G16C_ASC_SIZE;
+  } else {
+    return ASI_AGX_WDDM_ERR_VARIANT;
+  }
+
+  if ((cfg->gfx_asc_gsiv < ASI_AGX_GIC_SPI_MIN) ||
+      (cfg->gfx_asc_gsiv > ASI_AGX_GIC_SPI_MAX))
+  {
+    return ASI_AGX_WDDM_ERR_ARG;
+  }
+
+  rc = asi_agx_validate_g16_carveouts (
+         cfg->carveouts,
+         cfg->shared_l2_base,
+         cfg->shared_l2_size
+         );
+  if (rc != ASI_AGX_WDDM_OK) {
+    return rc;
+  }
+
+  sgx_base = (cfg->sgx_mmio_base != 0ULL) ? cfg->sgx_mmio_base : def_sgx_base;
+  sgx_size = (cfg->sgx_mmio_size != 0ULL) ? cfg->sgx_mmio_size : def_sgx_size;
+  asc_base = (cfg->gfx_asc_mmio_base != 0ULL) ? cfg->gfx_asc_mmio_base : def_asc_base;
+  asc_size = (cfg->gfx_asc_mmio_size != 0ULL) ? cfg->gfx_asc_mmio_size : def_asc_size;
+
+  if (!agx_range_valid_16k (sgx_base, sgx_size) ||
+      !agx_range_valid_16k (asc_base, asc_size))
+  {
+    return ASI_AGX_WDDM_ERR_ALIGN;
+  }
+
+  /* [0] SGX MMIO, [1] GFX-ASC MMIO (NonCacheable RW) */
+  ranges[0].base   = sgx_base;
+  ranges[0].length = sgx_size;
+  flags[0]         = ASI_ACPI_MEM_NONCACHEABLE_RW;
+
+  ranges[1].base   = asc_base;
+  ranges[1].length = asc_size;
+  flags[1]         = ASI_ACPI_MEM_NONCACHEABLE_RW;
+
+  /* [2] gfx-handoff (carveouts[2]) */
+  ranges[2].base   = cfg->carveouts[ASI_AGX_CARVEOUT_HANDOFF].phys_base;
+  ranges[2].length = cfg->carveouts[ASI_AGX_CARVEOUT_HANDOFF].map_size;
+  flags[2]         = ASI_ACPI_MEM_CACHEABLE_RW;
+
+  /* [3] gpu-region / TTBs (carveouts[0]) */
+  ranges[3].base   = cfg->carveouts[ASI_AGX_CARVEOUT_TTBS].phys_base;
+  ranges[3].length = cfg->carveouts[ASI_AGX_CARVEOUT_TTBS].map_size;
+  flags[3]         = ASI_ACPI_MEM_CACHEABLE_RW;
+
+  /* [4] gfx-shared-region / Pagetables (carveouts[1]) */
+  ranges[4].base   = cfg->carveouts[ASI_AGX_CARVEOUT_PAGETABLES].phys_base;
+  ranges[4].length = cfg->carveouts[ASI_AGX_CARVEOUT_PAGETABLES].map_size;
+  flags[4]         = ASI_ACPI_MEM_CACHEABLE_RW;
+
+  /* [5] gfx-shared-l2-region (shared_l2) */
+  ranges[5].base   = cfg->shared_l2_base;
+  ranges[5].length = cfg->shared_l2_size;
+  flags[5]         = ASI_ACPI_MEM_CACHEABLE_RW;
+
+  /* [6] FW __TEXT (carveouts[3]) */
+  ranges[6].base   = cfg->carveouts[ASI_AGX_CARVEOUT_G16_FW_TEXT].phys_base;
+  ranges[6].length = cfg->carveouts[ASI_AGX_CARVEOUT_G16_FW_TEXT].map_size;
+  flags[6]         = ASI_ACPI_MEM_CACHEABLE_RW;
+
+  /* [7] FW __DATA (carveouts[4]) */
+  ranges[7].base   = cfg->carveouts[ASI_AGX_CARVEOUT_G16_FW_DATA].phys_base;
+  ranges[7].length = cfg->carveouts[ASI_AGX_CARVEOUT_G16_FW_DATA].map_size;
+  flags[7]         = ASI_ACPI_MEM_CACHEABLE_RW;
+
+  mem_count = 8U;
+
+  /* [8] FW __DATA_SHARED_RO (carveouts[5]): emit ONLY if map_size > 0 */
+  if (cfg->carveouts[ASI_AGX_CARVEOUT_G16_FW_SHARED_RO].map_size > 0ULL) {
+    ranges[8].base   = cfg->carveouts[ASI_AGX_CARVEOUT_G16_FW_SHARED_RO].phys_base;
+    ranges[8].length = cfg->carveouts[ASI_AGX_CARVEOUT_G16_FW_SHARED_RO].map_size;
+    flags[8]         = ASI_ACPI_MEM_CACHEABLE_RW;
+    mem_count        = 9U;
+  }
+
+  /* Verify all emitted memory windows are strictly pairwise non-overlapping. */
+  for (i = 0U; i < mem_count; i++) {
+    for (j = i + 1U; j < mem_count; j++) {
+      if (asi_agx_ranges_overlap (
+            ranges[i].base,
+            ranges[i].length,
+            ranges[j].base,
+            ranges[j].length
+            ))
+      {
+        return ASI_AGX_WDDM_ERR_OVERLAP;
+      }
+    }
+  }
+
+  agx_memcpy (hid_uid_cca + 6U, hid_str, 8U);
+
+  /* Compute exact AML sizes bottom-up. */
+  res_len          = (size_t)mem_count * 46U + 9U + 2U; /* QWordMem*N + ExtInt + EndTag */
+  buf_size_enc_len = (res_len <= 0xFFU) ? 2U : 3U;      /* BytePrefix or WordPrefix */
+  crs_buf_payload  = buf_size_enc_len + res_len;
+  crs_buf_total    = 1U + aml_pkglen_bytes (crs_buf_payload) + crs_buf_payload; /* 0x11 BufferOp */
+  crs_name_total   = 5U + crs_buf_total;                                        /* 08 "_CRS" + Buffer */
+
+  dev_payload = 4U + sizeof (hid_uid_cca) + crs_name_total + sizeof (kStaMethod); /* "AGX0" + body */
+  dev_total   = 2U + aml_pkglen_bytes (dev_payload) + dev_payload;                /* 5B 82 DeviceOp */
+
+  scope_payload = 5U + dev_total;                                                 /* "\_SB_" + Device */
+  scope_total   = 1U + aml_pkglen_bytes (scope_payload) + scope_payload;          /* 10 ScopeOp */
+
+  table_len = 36U + scope_total;
+  if (table_len > cap) {
+    return ASI_AGX_WDDM_ERR_SMALL;
+  }
+
+  agx_memset (buf, 0U, table_len);
+
+  /* ACPI 6.5 SDT Header (36 bytes) */
+  buf[0] = 'S';
+  buf[1] = 'S';
+  buf[2] = 'D';
+  buf[3] = 'T';
+  agx_put_le32 (buf + 4, (uint32_t)table_len);
+  buf[8] = 2U; /* Revision 2 (64-bit integer AML) */
+  buf[9] = 0U; /* Checksum filled at end */
+  agx_memcpy (buf + 10, "APPLE ", 6U);
+  agx_memcpy (buf + 16, oem_tid, 8U);
+  agx_put_le32 (buf + 24, cfg->chip_id);
+  buf[28] = 'A';
+  buf[29] = 'S';
+  buf[30] = 'I';
+  buf[31] = 'A';
+  agx_put_le32 (buf + 32, 1U);
+
+  off = 36U;
+
+  /* Scope (\_SB_) */
+  buf[off++] = 0x10U; /* ScopeOp */
+  off       += aml_emit_pkglen (buf + off, scope_payload);
+  buf[off++] = '\\';
+  buf[off++] = '_';
+  buf[off++] = 'S';
+  buf[off++] = 'B';
+  buf[off++] = '_';
+
+  /* Device (AGX0) */
+  buf[off++] = 0x5BU; /* ExtOpPrefix */
+  buf[off++] = 0x82U; /* DeviceOp */
+  off       += aml_emit_pkglen (buf + off, dev_payload);
+  buf[off++] = 'A';
+  buf[off++] = 'G';
+  buf[off++] = 'X';
+  buf[off++] = '0';
+
+  /* Name (_HID, "APG28132"/"APG26040"/"APG26041"), Name (_UID, 0), Name (_CCA, 1) */
+  agx_memcpy (buf + off, hid_uid_cca, sizeof (hid_uid_cca));
+  off += sizeof (hid_uid_cca);
+
+  /* Name (_CRS, ResourceTemplate () { ... }) */
+  buf[off++] = 0x08U; /* NameOp */
+  buf[off++] = '_';
+  buf[off++] = 'C';
+  buf[off++] = 'R';
+  buf[off++] = 'S';
+  buf[off++] = 0x11U; /* BufferOp */
+  off       += aml_emit_pkglen (buf + off, crs_buf_payload);
+  if (res_len <= 0xFFU) {
+    buf[off++] = 0x0AU; /* BytePrefix */
+    buf[off++] = (uint8_t)res_len;
+  } else {
+    buf[off++] = 0x0BU; /* WordPrefix */
+    agx_put_le16 (buf + off, (uint16_t)res_len);
+    off += 2U;
+  }
+
+  for (i = 0U; i < mem_count; i++) {
+    aml_emit_qword_memory (buf + off, ranges[i].base, ranges[i].length, flags[i]);
+    off += 46U;
+  }
+
+  /* IRQ [0]: GFX-ASC SPI (Level, ActiveHigh, Exclusive) */
+  aml_emit_ext_interrupt (buf + off, cfg->gfx_asc_gsiv);
+  off += 9U;
+
+  /* EndTag */
+  buf[off++] = 0x79U;
+  buf[off++] = 0x00U;
+
+  /* Method (_STA, 0, NotSerialized) { Return (0x0F) } */
+  agx_memcpy (buf + off, kStaMethod, sizeof (kStaMethod));
+  off += sizeof (kStaMethod);
+
+  if (off != table_len) {
+    return ASI_AGX_WDDM_ERR_ARG;
+  }
+
+  /* Seal ACPI SDT checksum byte [9] */
+  buf[9] = (uint8_t)(0U - agx_acpi_sum (buf, table_len));
+  return (int64_t)table_len;
 }

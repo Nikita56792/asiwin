@@ -442,7 +442,18 @@ static inline uint8_t apple_cs42l84_i2c_bus_for_soc(apple_audio_soc_t soc) {
 #define CS42L84_DEBOUNCE_125MS            1U
 #define CS42L84_DEBOUNCE_500MS            3U
 #define CS42L84_RING_SENSE_CTL_INIT       0xC9U /* INV | UNK1 | FALL=125ms(1) | RISE=125ms(1) */
-#define CS42L84_TIP_SENSE_CTL_INIT        0x8BU /* INV | FALL=125ms(1) | RISE=500ms(3) */
+#define CS42L84_TIP_SENSE_CTL_INIT        0x8BU /* INV | FALL=125ms(1) | RISE=500ms(3) (T8112/M2) */
+#define CS42L84_TIP_SENSE_CTL_INIT_NO_INV 0x0BU /* NO INV | FALL=125ms(1) | RISE=500ms(3) (T8132/M4 live ADT) */
+
+static inline bool apple_cs42l84_tip_sense_inverted_for_soc(apple_audio_soc_t soc) {
+    /* All Apple Silicon MacBooks (M2 J413/J415, M3 J613/J615/J514/J516, M4 J715/Mac16,5)
+     * use mainline Linux cs42l84_setup_plug_detect() polarity: TIP_SENSE_CTL2_INV=0 (0x1473=0xC0)
+     * and TIP_SENSE_CTL_INV=1 (0x1283=0x8B) for single tip inversion (0 XOR 1 = 1).
+     * Previously, 1.0.0.30 left warm-boot TIP_SENSE_CTL2_INV=1 with TIP_SENSE_CTL_INV=1 (double
+     * inversion 1 XOR 1 = 0) and 1.0.0.31 cleared both (0 XOR 0 = 0), so both read 0x0C unplugged. */
+    (void)soc;
+    return true;
+}
 
 #define CS42L84_REG16_TIP_SENSE_CTL2    0x1473U
 #define CS42L84_REG16_MISC_DET_CTL      0x1474U
@@ -634,6 +645,8 @@ typedef struct {
     uint8_t                    adc_pga_gain;         /* Configured ADC PGA gain step */
     uint8_t                    adc_vol;              /* Configured ADC digital volume code */
     uint8_t                    last_plug_status_raw; /* Last read TSRS_PLUG_STATUS (0x1288) */
+    uint8_t                    tip_ctl_raw;          /* Readback of TIP_SENSE_CTL (0x1283) */
+    uint8_t                    tip_ctl2_raw;         /* Readback of TIP_SENSE_CTL2 (0x1473) */
     uint8_t                    tip_state;            /* Last debounced 2-bit tip state (0/1/3) */
     uint8_t                    ring_state;           /* Last debounced 2-bit ring state (0/1/3) */
     uint8_t                    stream_use;           /* Bitmask: CS42L84_STREAM_PLAYBACK | CAPTURE */
