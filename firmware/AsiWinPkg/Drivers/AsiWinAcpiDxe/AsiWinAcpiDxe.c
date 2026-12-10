@@ -519,16 +519,19 @@ ReadEl2AwflFlags (
   }
 
   //
-  // Standalone USB-C Port 0 (XHC0) safety interlock:
-  //   - Hard-refuse whenever EL2 VUART/tether is active (SENR_CAP_VUART_PL011).
-  //   - Require HV_WIN_FLAG_XHCI (FLGL bit 1) AND explicit EL2 standalone Port 0
-  //     confirmation via SCAP bit 9 (SENR_CAP_STANDALONE_XHC0) OR
-  //     (FLGL bit 11 standalone + FLGL bit 21 AWFL_XHC0).
+  // USB-C Port 0 (XHC0) safety interlock:
+  //   - Require HV_WIN_FLAG_XHCI (FLGL bit 1) AND explicit EL2 confirmation:
+  //       * SENR_CAP_XHC0_LIVE (SCAP bit 10): EL2 verified Port 0 is NOT the active
+  //         uartproxy USB-C tether (e.g. Mac16,13 M4 Air where tether is on usb-drd1)
+  //         and mapped usb-drd0 + bypassed dart-usb0 + mapped SPI 740, OR
+  //       * Standalone cable-free mode (VUART inactive) with SENR_CAP_STANDALONE_XHC0
+  //         or explicit AWFL_XHC0 + FLGL standalone.
   //
-  if (((Scap & SENR_CAP_VUART_PL011) == 0) &&
-      ((Flgl & ASI_EL2_FLGL_XHCI) != 0) &&
-      (((Scap & SENR_CAP_STANDALONE_XHC0) != 0) ||
-       (((Requested & ASI_ACPI_AWFL_XHC0) != 0) && ((Flgl & ASI_EL2_FLGL_STANDALONE) != 0))))
+  if (((Flgl & ASI_EL2_FLGL_XHCI) != 0) &&
+      (((Scap & SENR_CAP_XHC0_LIVE) != 0) ||
+       (((Scap & SENR_CAP_VUART_PL011) == 0) &&
+        (((Scap & SENR_CAP_STANDALONE_XHC0) != 0) ||
+         (((Requested & ASI_ACPI_AWFL_XHC0) != 0) && ((Flgl & ASI_EL2_FLGL_STANDALONE) != 0))))))
   {
     Allowed |= ASI_ACPI_AWFL_XHC0;
   }

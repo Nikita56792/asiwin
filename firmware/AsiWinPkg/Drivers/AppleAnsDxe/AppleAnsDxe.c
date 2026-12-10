@@ -962,7 +962,7 @@ AnsInitHardware (
   Ans->LastBlock = (EFI_LBA)(Nsze - 1ULL);
 
   //
-  // Create I/O CQ 1 and I/O SQ 1 (plus M4 split-BAR IOQ register programming).
+  // Create I/O CQ 1 and I/O SQ 1 (plus M4 IOQ register programming).
   //
   ZeroMem (&Cmd, sizeof (Cmd));
   Cmd.Opcode = ANS_NVME_ADMIN_CREATE_CQ;
@@ -986,7 +986,7 @@ AnsInitHardware (
     goto Fail;
   }
 
-  if (Ans->IsSplitBar) {
+  if (Ans->RequiresIoqFixup || Ans->IsSplitBar) {
     AnsWrite64LoHi (Ans->NvmeBase + ANS_NVME_IOQ_CQES, (UINT64)(UINTN)Ans->IoQ.Cqes);
     AnsWrite64LoHi (Ans->NvmeBase + ANS_NVME_IOQ_CMDS, (UINT64)(UINTN)Ans->IoQ.Cmds);
     MemoryFence ();
@@ -995,11 +995,12 @@ AnsInitHardware (
   Ans->HardwareOnline = TRUE;
   DEBUG ((
     DEBUG_INFO,
-    "[ANS2] Internal Apple NVMe ONLINE: %lu blocks x %u B (%lu MiB), split_bar=%u\n",
+    "[ANS2] Internal Apple NVMe ONLINE: %lu blocks x %u B (%lu MiB), split_bar=%u, ioq_fixup=%u\n",
     Nsze,
     Ans->BlockSize,
     DivU64x32 (MultU64x32 (Nsze, Ans->BlockSize), 1024U * 1024U),
-    Ans->IsSplitBar ? 1 : 0
+    Ans->IsSplitBar ? 1 : 0,
+    Ans->RequiresIoqFixup ? 1 : 0
     ));
   return EFI_SUCCESS;
 
@@ -1084,8 +1085,9 @@ AnsProbeFdt (
   )
 {
   STATIC CONST CHAR8 *CONST  AnsCompats[] = {
-    ASI_COMPAT_ANS2_T6041,
     ASI_COMPAT_ANS2_T8132,
+    ASI_COMPAT_ANS2_T6040,
+    ASI_COMPAT_ANS2_T6041,
     ASI_COMPAT_ANS2_T8112,
     ASI_COMPAT_ANS2_GENERIC
   };
@@ -1106,10 +1108,14 @@ AnsProbeFdt (
                           &RegSize
                           );
     if (!EFI_ERROR (Status) && (AddressCells == 2) && (SizeCells == 2) && (RegSize >= 16)) {
-      Ans->NvmeBase  = SwapBytes64 (ReadUnaligned64 (&Reg[0]));
-      Ans->NvmeSize  = SwapBytes64 (ReadUnaligned64 (&Reg[1]));
-      Ans->NvmmuBase = Ans->NvmeBase;
-      Ans->NvmmuSize = Ans->NvmeSize;
+      Ans->NvmeBase         = SwapBytes64 (ReadUnaligned64 (&Reg[0]));
+      Ans->NvmeSize         = SwapBytes64 (ReadUnaligned64 (&Reg[1]));
+      Ans->NvmmuBase        = Ans->NvmeBase;
+      Ans->NvmmuSize        = Ans->NvmeSize;
+      Ans->IsSplitBar       = FALSE;
+      Ans->RequiresIoqFixup = (AsciiStrCmp (AnsCompats[Idx], ASI_COMPAT_ANS2_T8132) == 0) ||
+                              (AsciiStrCmp (AnsCompats[Idx], ASI_COMPAT_ANS2_T6041) == 0) ||
+                              (AsciiStrCmp (AnsCompats[Idx], ASI_COMPAT_ANS2_T6040) == 0);
       if (RegSize >= 32) {
         Ans->AscBase = SwapBytes64 (ReadUnaligned64 (&Reg[2]));
         Ans->AscSize = SwapBytes64 (ReadUnaligned64 (&Reg[3]));
@@ -1142,14 +1148,16 @@ AnsProbeFdt (
 
       DEBUG ((
         DEBUG_INFO,
-        "[ANS2] Discovered %a: NVMe=0x%lx (0x%lx), ASC=0x%lx (0x%lx), NVMMU=0x%lx (0x%lx)\n",
+        "[ANS2] Discovered %a: NVMe=0x%lx (0x%lx), ASC=0x%lx (0x%lx), NVMMU=0x%lx (0x%lx), split_bar=%u, ioq_fixup=%u\n",
         AnsCompats[Idx],
         Ans->NvmeBase,
         Ans->NvmeSize,
         Ans->AscBase,
         Ans->AscSize,
         Ans->NvmmuBase,
-        Ans->NvmmuSize
+        Ans->NvmmuSize,
+        Ans->IsSplitBar ? 1 : 0,
+        Ans->RequiresIoqFixup ? 1 : 0
         ));
       return EFI_SUCCESS;
     }

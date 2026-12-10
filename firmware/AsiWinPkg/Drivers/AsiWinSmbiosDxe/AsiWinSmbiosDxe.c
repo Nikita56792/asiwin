@@ -431,6 +431,108 @@ FdtRootHasCompatible (
 }
 
 STATIC
+BOOLEAN
+AsciiContainsTokenNoCase (
+  IN CONST CHAR8  *Haystack,
+  IN CONST CHAR8  *Needle,
+  IN BOOLEAN      RequireNonDigitAfter
+  )
+{
+  UINTN  HayLen;
+  UINTN  NeedLen;
+  UINTN  Pos;
+  UINTN  Idx;
+
+  if ((Haystack == NULL) || (Needle == NULL)) {
+    return FALSE;
+  }
+
+  HayLen  = AsciiStrLen (Haystack);
+  NeedLen = AsciiStrLen (Needle);
+  if ((NeedLen == 0) || (NeedLen > HayLen)) {
+    return FALSE;
+  }
+
+  for (Pos = 0; Pos + NeedLen <= HayLen; Pos++) {
+    BOOLEAN  Match;
+
+    Match = TRUE;
+    for (Idx = 0; Idx < NeedLen; Idx++) {
+      CHAR8  A;
+      CHAR8  B;
+
+      A = Haystack[Pos + Idx];
+      B = Needle[Idx];
+      if ((A >= 'A') && (A <= 'Z')) {
+        A = (CHAR8)(A - 'A' + 'a');
+      }
+
+      if ((B >= 'A') && (B <= 'Z')) {
+        B = (CHAR8)(B - 'A' + 'a');
+      }
+
+      if (A != B) {
+        Match = FALSE;
+        break;
+      }
+    }
+
+    if (Match) {
+      if (RequireNonDigitAfter && ((Pos + NeedLen) < HayLen)) {
+        CHAR8  Next;
+
+        Next = Haystack[Pos + NeedLen];
+        if ((Next >= '0') && (Next <= '9')) {
+          continue;
+        }
+      }
+
+      return TRUE;
+    }
+  }
+
+  return FALSE;
+}
+
+STATIC
+BOOLEAN
+FdtHasModelToken (
+  IN VOID         *FdtBase,
+  IN CONST CHAR8  *Token,
+  IN BOOLEAN      RequireNonDigitAfter
+  )
+{
+  CHAR8  Buf[160];
+  INT32  ProductOffset;
+
+  if ((FdtBase == NULL) || (Token == NULL)) {
+    return FALSE;
+  }
+
+  if (CopyFdtAsciiProp (FdtBase, 0, "model", Buf, sizeof (Buf)) &&
+      AsciiContainsTokenNoCase (Buf, Token, RequireNonDigitAfter))
+  {
+    return TRUE;
+  }
+
+  if (CopyFdtAsciiProp (FdtBase, 0, "product-name", Buf, sizeof (Buf)) &&
+      AsciiContainsTokenNoCase (Buf, Token, RequireNonDigitAfter))
+  {
+    return TRUE;
+  }
+
+  ProductOffset = FdtSubnodeOffset (FdtBase, 0, "product");
+  if ((ProductOffset >= 0) &&
+      CopyFdtAsciiProp (FdtBase, ProductOffset, "product-name", Buf, sizeof (Buf)) &&
+      AsciiContainsTokenNoCase (Buf, Token, RequireNonDigitAfter))
+  {
+    return TRUE;
+  }
+
+  return FALSE;
+}
+
+STATIC
 VOID
 ExtractSystemIdentity (
   IN  VOID         *FdtBase,
@@ -905,21 +1007,49 @@ AsiWinSmbiosEntry (
     MemPartNumber      = "LPDDR5-6400";
   } else if (IsT8132) {
     //
-    // Apple M4 (T8132 / Donan): 6E (up to 2890 MHz) + 4P (up to 4408 MHz).
+    // Apple M4 (T8132 / Donan): 6E (up to 2892 MHz) + 4P (up to 4464 MHz),
+    // aligned with live Mac16,13 ADT /arm-io/pmgr voltage-states{1,5}-sram.
     //
-    if (FdtRootHasCompatible (FdtBase, "apple,j623") || FdtRootHasCompatible (FdtBase, "apple,j624")) {
+    if (FdtRootHasCompatible (FdtBase, "apple,j623") ||
+        FdtRootHasCompatible (FdtBase, "apple,j623ap") ||
+        FdtRootHasCompatible (FdtBase, "apple,j624") ||
+        FdtRootHasCompatible (FdtBase, "apple,j624ap") ||
+        FdtHasModelToken (FdtBase, "Mac16,3", TRUE) ||
+        FdtHasModelToken (FdtBase, "Mac16,2", TRUE) ||
+        FdtHasModelToken (FdtBase, "J623", FALSE) ||
+        FdtHasModelToken (FdtBase, "J624", FALSE))
+    {
       ProductName    = "iMac (24-inch, M4, 2024)";
       ModelId        = "Mac16,3";
       SkuNumber      = "J624";
       FamilyName     = "iMac";
       FallbackSerial = "ASI8132J6241";
-    } else if (FdtRootHasCompatible (FdtBase, "apple,j773g")) {
+    } else if (FdtRootHasCompatible (FdtBase, "apple,j773g") ||
+               FdtRootHasCompatible (FdtBase, "apple,j773gap") ||
+               FdtHasModelToken (FdtBase, "Mac16,10", TRUE) ||
+               FdtHasModelToken (FdtBase, "J773", FALSE))
+    {
       ProductName    = "Mac mini (M4, 2024)";
       ModelId        = "Mac16,10";
       SkuNumber      = "J773g";
       FamilyName     = "Mac mini";
       FallbackSerial = "ASI8132J7731";
-    } else if (FdtRootHasCompatible (FdtBase, "apple,j713") || FdtRootHasCompatible (FdtBase, "apple,j715")) {
+    } else if (FdtRootHasCompatible (FdtBase, "apple,j715") ||
+               FdtRootHasCompatible (FdtBase, "apple,j715ap") ||
+               FdtHasModelToken (FdtBase, "Mac16,13", TRUE) ||
+               FdtHasModelToken (FdtBase, "J715", FALSE))
+    {
+      ProductName    = "MacBook Air (15-inch, M4, 2025)";
+      ModelId        = "Mac16,13";
+      SkuNumber      = "J715";
+      FamilyName     = "MacBook Air";
+      FallbackSerial = "ASI8132J7151";
+    } else if (FdtRootHasCompatible (FdtBase, "apple,j713") ||
+               FdtRootHasCompatible (FdtBase, "apple,j713ap") ||
+               FdtHasModelToken (FdtBase, "Mac16,12", TRUE) ||
+               FdtHasModelToken (FdtBase, "J713", FALSE) ||
+               FdtHasModelToken (FdtBase, "MacBook Air", FALSE))
+    {
       ProductName    = "MacBook Air (M4, 2025)";
       ModelId        = "Mac16,12";
       SkuNumber      = "J713";
@@ -937,8 +1067,8 @@ AsiWinSmbiosEntry (
     BoardVersion       = "Apple M4";
     CpuVersion         = "Apple M4";
     CpuPartNumber      = "APL1124";
-    CpuMaxSpeedMHz     = 4408U;
-    CpuCurrentSpeedMHz = 2890U;
+    CpuMaxSpeedMHz     = 4464U;
+    CpuCurrentSpeedMHz = 2892U;
     CpuFamily2         = ProcessorFamilyARMv9;
     MemType            = MemoryTypeLpddr5;
     MemSpeedMTs        = 7500U;

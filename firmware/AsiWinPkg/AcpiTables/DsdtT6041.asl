@@ -1275,27 +1275,15 @@ DefinitionBlock ("DSDT.aml", "DSDT", 2, "APPLE", "T604116C", 0x6041)
                 QWordMemory (ResourceConsumer, PosDecode, MinFixed, MaxFixed, NonCacheable, ReadWrite,
                     0x0000000000000000,
                     0x000000044DCC0000,
-                    0x000000044DCCFFFF,
+                    0x000000044DD1FFFF,
                     0x0000000000000000,
-                    0x0000000000010000)
+                    0x0000000000060000)
                 QWordMemory (ResourceConsumer, PosDecode, MinFixed, MaxFixed, NonCacheable, ReadWrite,
                     0x0000000000000000,
-                    0x000000040DCC0000,
-                    0x000000040DD2000F,
+                    0x0000000409608000,
+                    0x000000040960BFFF,
                     0x0000000000000000,
-                    0x0000000000060010)
-                QWordMemory (ResourceConsumer, PosDecode, MinFixed, MaxFixed, NonCacheable, ReadWrite,
-                    0x0000000000000000,
-                    0x0000000409600000,
-                    0x0000000409687FFF,
-                    0x0000000000000000,
-                    0x0000000000088000)
-                QWordMemory (ResourceConsumer, PosDecode, MinFixed, MaxFixed, NonCacheable, ReadWrite,
-                    0x0000000000000000,
-                    0x000000040DC50000,
-                    0x000000040DC5BFFF,
-                    0x0000000000000000,
-                    0x000000000000C000)
+                    0x0000000000004000)
                 Interrupt (ResourceConsumer, Level, ActiveHigh, Exclusive) { 712 }
             })
             Method (_STA, 0, NotSerialized) { Return (0x00) }

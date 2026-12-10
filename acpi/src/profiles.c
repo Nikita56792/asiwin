@@ -20,8 +20,8 @@
 #define CPPC_T8112_P { .highest_perf = 3492u, .nominal_perf = 2424u, .lowest_nonlinear_perf = 1452u, .lowest_perf = 660u, .nominal_freq_mhz = 2424u, .lowest_freq_mhz = 660u }
 #define CPPC_T6021_E { .highest_perf = 2424u, .nominal_perf = 2424u, .lowest_nonlinear_perf = 1284u, .lowest_perf = 600u, .nominal_freq_mhz = 2424u, .lowest_freq_mhz = 600u }
 #define CPPC_T6021_P { .highest_perf = 3504u, .nominal_perf = 2424u, .lowest_nonlinear_perf = 1452u, .lowest_perf = 702u, .nominal_freq_mhz = 2424u, .lowest_freq_mhz = 702u }
-#define CPPC_T8132_E { .highest_perf = 2890u, .nominal_perf = 2890u, .lowest_nonlinear_perf = 1320u, .lowest_perf = 700u, .nominal_freq_mhz = 2890u, .lowest_freq_mhz = 700u }
-#define CPPC_T8132_P { .highest_perf = 4408u, .nominal_perf = 2890u, .lowest_nonlinear_perf = 1668u, .lowest_perf = 700u, .nominal_freq_mhz = 2890u, .lowest_freq_mhz = 700u }
+#define CPPC_T8132_E { .highest_perf = 2892u, .nominal_perf = 2892u, .lowest_nonlinear_perf = 1476u, .lowest_perf = 900u, .nominal_freq_mhz = 2892u, .lowest_freq_mhz = 900u }
+#define CPPC_T8132_P { .highest_perf = 4464u, .nominal_perf = 2892u, .lowest_nonlinear_perf = 1800u, .lowest_perf = 912u, .nominal_freq_mhz = 2892u, .lowest_freq_mhz = 912u }
 #define CPPC_T6041_E { .highest_perf = 2890u, .nominal_perf = 2890u, .lowest_nonlinear_perf = 1320u, .lowest_perf = 700u, .nominal_freq_mhz = 2890u, .lowest_freq_mhz = 700u }
 #define CPPC_T6041_P { .highest_perf = 4512u, .nominal_perf = 2890u, .lowest_nonlinear_perf = 1668u, .lowest_perf = 700u, .nominal_freq_mhz = 2890u, .lowest_freq_mhz = 700u }
 
@@ -166,12 +166,11 @@
           .mmio3_base = 0x514B34000ULL, .mmio3_size = 0x4000ULL,                    \
           .mmio4_base = 0x514600000ULL, .mmio4_size = 0x88000ULL,                   \
           .irq = 776u, .cca = 1u, .enabled = 0u },                                  \
-        /* ANS2 NVMe Split-BAR 4-range: [0]=NVMe, [1]=NVMMU, [2]=ASC+Mbox, [3]=SART */ \
+        /* ANS2 NVMe Unified-BAR 2-range: [0]=reg[9] NVMe+Linear-SQ+NVMMU (0x60000), [1]=Mailbox (ASC+0x8000).
+         * Matches appleans_storport.c 2-range layout and avoids M4 reg[3] (0x40DCC0000) L2C bus errors. */ \
         { .name = "ANS0", .hid = "APPL6041", .cid = "APPL0003", .uid = 0,           \
-          .mmio_base  = 0x44DCC0000ULL, .mmio_size  = 0x10000ULL,                   \
-          .mmio2_base = 0x40DCC0000ULL, .mmio2_size = 0x60010ULL,                   \
-          .mmio3_base = 0x409600000ULL, .mmio3_size = 0x88000ULL,                   \
-          .mmio4_base = 0x40DC50000ULL, .mmio4_size = 0xC000ULL,                    \
+          .mmio_base  = 0x44DCC0000ULL, .mmio_size  = 0x60000ULL,                   \
+          .mmio2_base = 0x409608000ULL, .mmio2_size = 0x4000ULL,                    \
           .irq = ASI_GIC_PLAT_ANS0_SPI, .cca = 1u, .enabled = 0u },                 \
         /* AGX G16X GPU: unified sgx aperture (encloses sgx_aux +0xD00000 & gfx-asc +0x2600000) */ \
         { .name = "AGX0", .hid = "APG06041", .cid = "APPL0002", .uid = 0,           \
@@ -292,7 +291,7 @@ static const asi_soc_topology profiles[] = {
         .el2_sensor      = EL2_SENSOR_DEFAULT,
     },
 
-    /* 3. M4 (T8132, Mac16,3 J624) 10-core: 6E + 4P */
+    /* 3. M4 (T8132, Mac16,13 J715AP) 10-core: 6E + 4P, 42-bit PA, live ADT verified */
     {
         .name            = "t8132-10c",
         .soc_name        = "Apple M4 (T8132, 10-core 6E+4P)",
@@ -304,9 +303,9 @@ static const asi_soc_topology profiles[] = {
         .vgic_maint_gsiv = 25u,
         .gicd_first      = 1u,
         .msi_doorbell    = 0xFFFFF000ULL,
-        .msi_flags       = 0u, /* Matches SiliconCamp Mac16_3 contract */
-        .msi_spi_base    = 512u,
-        .msi_spi_count   = 256u,
+        .msi_flags       = ASI_GIC_MSI_FLAG_OVERRIDE,
+        .msi_spi_base    = ASI_GIC_MSI_SPI_BASE,
+        .msi_spi_count   = ASI_GIC_MSI_SPI_COUNT,
         .nclusters       = 2u,
         .clusters        = {
             { .cluster_id = 0, .efficiency = 0, .ncores = 6, .mpidr_base = 0x00000ULL,
@@ -316,12 +315,12 @@ static const asi_soc_topology profiles[] = {
         },
         .boot_cpu_index  = 0u,
         .gtdt            = GTDT_ARM_STANDARD,
-        .fadt            = FADT_PSCI_SMC,
+        .fadt            = FADT_PSCI_SMC_MOBILE,
         .npcie           = 1u,
         .pcie            = {
             {
                 .ecam_base   = 0x1CB0000000ULL,
-                .ecam_size   = 0x10000000ULL, /* 256 MB, buses 0-8 (Mac16,3) */
+                .ecam_size   = 0x10000000ULL, /* 256 MB, buses 0-8 (live Mac16,13 apcie) */
                 .segment     = 0u,
                 .bus_min     = 0u,
                 .bus_max     = 8u,
@@ -335,27 +334,166 @@ static const asi_soc_topology profiles[] = {
         .has_uart        = 1u,
         .uart            = {
             .base           = 0x3AD200000ULL,
-            .size           = 0x1000u,
-            .irq            = 1046u,
+            .size           = 0x4000u,
+            .irq            = ASI_GIC_PLAT_COM0_SPI, /* 713 (remapped from live AIC3 1046) */
             .dbg2_subtype   = ASI_DBG2_SUBTYPE_APPLE_S5L,
             .access_size    = 3u,
             .bit_width      = 32u,
             .hid            = "APPL8900",
             .namespace_path = "\\_SB.COM0",
         },
-        .nstubs          = 3u,
+        .nstubs          = 12u,
         .stubs           = {
-            { .name = "AINP", .hid = "APPL0001", .uid = 0,
-              .mmio_base = 0x3AD100000ULL, .mmio_size = 0x4000ULL,
-              .irq = 1047u, .cca = 1u, .enabled = 1u },
-            { .name = "AGX0", .hid = "APPL0002", .uid = 0,
-              .mmio_base = 0x386000000ULL, .mmio_size = 0x40000ULL,
+            /* USB-C Port 0 DWC3 xHCI (standalone cable-free ONLY; AIC3 1279..1282 -> SPI 740..743) */
+            { .name = "XHC0", .hid = "PNP0D10", .cid = NULL, .uid = 0,
+              .mmio_base = 0x402280000ULL, .mmio_size = 0x10000ULL,
+              .irq = ASI_GIC_PLAT_XHCI0_SPI, .awfl_mask = ASI_ACPI_AWFL_XHC0,
+              .cca = 1u, .enabled = 0u },
+            /* USB-C Port 1 DWC3 xHCI (live Mac16,13 usb-drd1: AIC3 1341..1344 -> SPI 704..707) */
+            { .name = "XHC1", .hid = "PNP0D10", .cid = NULL, .uid = 1,
+              .mmio_base = 0x40A280000ULL, .mmio_size = 0x10000ULL,
+              .irq = ASI_GIC_PLAT_XHCI1_SPI, .cca = 1u, .enabled = 1u },
+            /* DockChannel MTP Keyboard/Trackpad (APPL0004: irq=reg[1], cfg=reg[2], data=reg[3], mtp asc; AIC3 1093 -> SPI 723) */
+            { .name = "AINP", .hid = "APPL0004", .cid = NULL, .uid = 0,
+              .mmio_base  = 0x394B14000ULL, .mmio_size  = 0x4000ULL,
+              .mmio2_base = 0x394B30000ULL, .mmio2_size = 0x4000ULL,
+              .mmio3_base = 0x394B34000ULL, .mmio3_size = 0x4000ULL,
+              .mmio4_base = 0x394600000ULL, .mmio4_size = 0x88000ULL,
+              .irq = ASI_GIC_PLAT_AINP_SPI, .cca = 1u, .enabled = 1u },
+            /* ANS2 NVMe Unified-BAR 2-range: [0]=reg[9] NVMe+Linear-SQ+NVMMU (0x60000), [1]=Mailbox (ASC+0x8000).
+             * Never exposes reg[3] (0x485CC0000), which faults with an L2C bus error on real M4 silicon.
+             * Live AIC3 1018 -> SPI 712 (ASI_GIC_PLAT_ANS0_SPI). */
+            { .name = "ANS0", .hid = "APPL8132", .cid = "APPL0003", .uid = 0,
+              .mmio_base  = 0x4C5CC0000ULL, .mmio_size  = 0x60000ULL,
+              .mmio2_base = 0x481608000ULL, .mmio2_size = 0x4000ULL,
+              .irq = ASI_GIC_PLAT_ANS0_SPI, .cca = 1u, .enabled = 1u },
+            /* AGX G16G GPU: [0]=sgx (trimmed to 0x2600000 so gfx-asc BAR1 is non-overlapping; encloses sgx_aux +0xD00000),
+             * [1]=gfx-asc (0x302600000+0x88000); live AIC3 975 -> SPI 714, gfx-asc AIC3 995 -> SPI 718 */
+            { .name = "AGX0", .hid = "APG08132", .cid = "APPL0002", .uid = 0,
+              .mmio_base  = 0x300000000ULL, .mmio_size  = 0x2600000ULL,
+              .mmio2_base = 0x302600000ULL, .mmio2_size = 0x88000ULL,
+              .irq = ASI_GIC_PLAT_AGX0_SPI, .irq2 = ASI_GIC_PLAT_GFX_ASC_SPI,
+              .awfl_mask = ASI_ACPI_AWFL_AGX,
+              .cca = 1u, .enabled = 0u },
+            /* Audio (iop-audio-controller): [0]=admac-base-ns (IRQ 475), [1]=admac-leap-ns (IRQ 478),
+             * [2]=i2c1 (0x3AD014000+0x4000, CS42L84 jack codec), [3]=i2c3 (0x3AD01C000+0x4000, 6x SN012776 amps) */
+            { .name = "AUD0", .hid = "APA08132", .cid = "APPL0005", .uid = 0,
+              .mmio_base  = 0x393800000ULL, .mmio_size  = 0x34000ULL,
+              .mmio2_base = 0x393300000ULL, .mmio2_size = 0x34000ULL,
+              .mmio3_base = 0x3AD014000ULL, .mmio3_size = 0x4000ULL,
+              .mmio4_base = 0x3AD01C000ULL, .mmio4_size = 0x4000ULL,
+              .irq = 475u, .irq2 = 478u, .awfl_mask = ASI_ACPI_AWFL_AUDIO,
+              .cca = 1u, .enabled = 0u },
+            /* Power PEP DVFS clusters: E0 + P0 (0x80000 per cluster, matching hv_win_power_map_mmio) */
+            { .name = "PEP0", .hid = "APP08132", .cid = "APPL0006", .uid = 0,
+              .mmio_base  = 0x210E00000ULL, .mmio_size  = 0x80000ULL,
+              .mmio2_base = 0x211E00000ULL, .mmio2_size = 0x80000ULL,
+              .irq = 0u, .awfl_mask = ASI_ACPI_AWFL_POWER, .cca = 1u, .enabled = 0u },
+            /* SMC Battery / Thermal / Fan: [0]=ASC+Mbox (0x38C600000+0x88000), [1]=SRAM (0x38C050000+0x4000);
+             * live Mac16,13 irqs=[562,561,564,563]: irqs[3] (AIC3 563) -> SPI 725 (ASI_GIC_PLAT_SMC0_SPI) */
+            { .name = "SMC0", .hid = "APPL0007", .cid = NULL, .uid = 0,
+              .mmio_base  = 0x38C600000ULL, .mmio_size  = 0x88000ULL,
+              .mmio2_base = 0x38C050000ULL, .mmio2_size = 0x4000ULL,
+              .irq = ASI_GIC_PLAT_SMC0_SPI, .awfl_mask = ASI_ACPI_AWFL_POWER,
+              .cca = 1u, .enabled = 0u },
+            /* USB-C PD (ACE3 HPMs over NUB SPMI polled MMIO: nub-spmi-a0 + nub-spmi-a1) */
+            { .name = "UCM0", .hid = "APPL0008", .cid = NULL, .uid = 0,
+              .mmio_base  = 0x388908000ULL, .mmio_size  = 0x4000ULL,
+              .mmio2_base = 0x388A08000ULL, .mmio2_size = 0x4000ULL,
+              .irq = 0u, .awfl_mask = ASI_ACPI_AWFL_POWER, .cca = 1u, .enabled = 0u },
+            /* Apple ISP Camera (live Mac16,13 /arm-io/isp + /arm-io/dart-isp + apple_isp_cisp.h):
+             *   BAR0: isp coprocessor (trimmed to 0x28C0000 [0x48C000000..0x48E8BFFFF], non-overlapping)
+             *   BAR1: pmgr (0x380700000+0x18000, ISP_CISP_AUX_PMGR_PHYS_T8132)
+             *   BAR2: CISP mbox (0x48E920000+0x4000, ISP_CISP_MBOX_PHYS_T8132)
+             *   BAR3..5: 3x DART-ISP T8110 (0x48E8C0000, 0x48E8E0000, 0x48E900000, 0xC000 each)
+             * Live AIC3 369 -> SPI 715 (ASI_GIC_PLAT_CAM0_SPI). */
+            { .name = "CAM0", .hid = "APC08132", .cid = "APPL000B", .uid = 0,
+              .mmio_base  = 0x48C000000ULL, .mmio_size  = 0x28C0000ULL,
+              .mmio2_base = 0x380700000ULL, .mmio2_size = 0x18000ULL,
+              .mmio3_base = 0x48E920000ULL, .mmio3_size = 0x4000ULL,
+              .mmio4_base = 0x48E8C0000ULL, .mmio4_size = 0xC000ULL,
+              .mmio5_base = 0x48E8E0000ULL, .mmio5_size = 0xC000ULL,
+              .mmio6_base = 0x48E900000ULL, .mmio6_size = 0xC000ULL,
+              .irq = ASI_GIC_PLAT_CAM0_SPI, .awfl_mask = ASI_ACPI_AWFL_CAMERA,
+              .cca = 1u, .enabled = 0u },
+            /* USB-C Port 0 ATC-PHY + LPDPTX + DP Crossbar (Port 0 tether: NEVER gated on AWFL) */
+            { .name = "ATC0", .hid = "APPL000C", .cid = NULL, .uid = 0,
+              .mmio_base  = 0x402A90000ULL, .mmio_size  = 0x4000ULL,
+              .mmio2_base = 0x402800000ULL, .mmio2_size = 0x4000ULL,
+              .mmio3_base = 0x40304C000ULL, .mmio3_size = 0x4000ULL,
               .irq = 0u, .cca = 1u, .enabled = 0u },
-            { .name = "ANS0", .hid = "APPL0003", .uid = 0,
-              .mmio_base = 0x081600000ULL, .mmio_size = 0x10000ULL,
-              .irq = 1004u, .cca = 1u, .enabled = 1u },
+            /* USB-C Port 1 ATC-PHY + LPDPTX + DP Crossbar + atc-phy1 core (0x40000 disjoint from dpxbar +0x4C000) */
+            { .name = "ATC1", .hid = "APPL000C", .cid = NULL, .uid = 1,
+              .mmio_base  = 0x40AA90000ULL, .mmio_size  = 0x4000ULL,
+              .mmio2_base = 0x40A800000ULL, .mmio2_size = 0x4000ULL,
+              .mmio3_base = 0x40B04C000ULL, .mmio3_size = 0x4000ULL,
+              .mmio4_base = 0x40B000000ULL, .mmio4_size = 0x40000ULL,
+              .irq = 0u, .awfl_mask = ASI_ACPI_AWFL_EXT_DP, .cca = 1u, .enabled = 0u },
         },
         .tpm             = TPM_CRB_DEFAULT,
+        .el2_sensor      = EL2_SENSOR_DEFAULT,
+        /* Opt-in Hardware Media Engine (MED0: AVD0 + DART-AVD + AVE0 + DART-AVE + AJP0/1).
+         * Live-verified against Mac16,13 (T8132) binary ADT & apple_media_soc.c.
+         * AVD0 is split cleanly around DART-AVD (0x3A1020000+0x20000) so zero MMIO overlap occurs.
+         * Gated behind opt-in AWFL bit 22 (ASI_ACPI_AWFL_MEDIA, default 0 -> _STA = 0x00). */
+        .media           = {
+            .present   = 1u,
+            .enabled   = 0u,
+            .cca       = 1u,
+            .name      = "MED0",
+            .hid       = "APM08132",
+            .cid       = "APPL000E",
+            .uid       = 0u,
+            .awfl_mask = ASI_ACPI_AWFL_MEDIA,
+            .nbars     = 12u,
+            .bars      = {
+                { 0x3A0000000ULL, 0x01020000ULL }, /* [0]  AVD0 low aperture [0x3A0000000..0x3A101FFFF] */
+                { 0x3A1020000ULL, 0x00020000ULL }, /* [1]  DART-AVD (dart,t8110, dart-id 22) */
+                { 0x3A1040000ULL, 0x003C4000ULL }, /* [2]  AVD0 high aperture (PIODMA/CM3/SRAM/MBOX/CTRL) */
+                { 0x421100000ULL, 0x0045C000ULL }, /* [3]  AVE0 core registers (ave2 reg[0]) */
+                { 0x421800000ULL, 0x00800000ULL }, /* [4]  AVE0 SRAM / FW window (ave2 reg[1]) */
+                { 0x421050000ULL, 0x00004000ULL }, /* [5]  AVE0 ASC/AKF mailbox (ave2 reg[2]) */
+                { 0x421080000ULL, 0x0000C000ULL }, /* [6]  DART-AVE (dart-ave reg[0], dart-id 21) */
+                { 0x4210A0000ULL, 0x0000C000ULL }, /* [7]  DART-AVE CPUDART (dart-ave reg[1]) */
+                { 0x3A5000000ULL, 0x00004000ULL }, /* [8]  AJP0 (jpeg0 reg[0]) */
+                { 0x3A5020000ULL, 0x0000C000ULL }, /* [9]  DART-AJP0 (dart-jpeg0 reg[0], dart-id 19) */
+                { 0x3A5060000ULL, 0x00004000ULL }, /* [10] AJP1 (jpeg1 reg[0]) */
+                { 0x3A5080000ULL, 0x0000C000ULL }, /* [11] DART-AJP1 (dart-jpeg1 reg[0], dart-id 20) */
+            },
+            .nirqs     = 3u,
+            .irqs      = {
+                ASI_GIC_PLAT_AVD0_SPI, /* 719 (remapped from AIC3 948) */
+                ASI_GIC_PLAT_AVE0_SPI, /* 720 (remapped from AIC3 970) */
+                ASI_GIC_PLAT_AJP0_SPI, /* 721 (remapped from AIC3 1019) */
+            },
+        },
+        /* Opt-in Apple Neural Engine (ANE0: /arm-io/ane + /arm-io/dart-ane from live Mac16,13 ADT).
+         * ANE reg[0] trimmed to 0x1800000 [0x500000000..0x5017FFFFF] so dart-ane reg[0..3] are non-overlapping.
+         * SPI 722 remaps AIC3 629 outside MSI [512..703].
+         * Gated behind opt-in AWFL bit 23 (ASI_ACPI_AWFL_ANE, default 0 -> _STA = 0x00). */
+        .ane             = {
+            .present   = 1u,
+            .enabled   = 0u,
+            .cca       = 1u,
+            .name      = "ANE0",
+            .hid       = "APN08132",
+            .cid       = "APPL000F",
+            .uid       = 0u,
+            .awfl_mask = ASI_ACPI_AWFL_ANE,
+            .nbars     = 6u,
+            .bars      = {
+                { 0x500000000ULL, 0x01800000ULL }, /* [0] /arm-io/ane reg[0] trimmed before dart-ane */
+                { 0x501800000ULL, 0x0000C000ULL }, /* [1] /arm-io/dart-ane reg[0] (DARTLLT) */
+                { 0x501820000ULL, 0x0000C000ULL }, /* [2] /arm-io/dart-ane reg[1] (DARTBRD) */
+                { 0x501840000ULL, 0x0000C000ULL }, /* [3] /arm-io/dart-ane reg[2] (DARTBWR) */
+                { 0x501810000ULL, 0x00004000ULL }, /* [4] /arm-io/dart-ane reg[3] (DAPFLLT) */
+                { 0x380724000ULL, 0x00004000ULL }, /* [5] /arm-io/ane reg[2] (PMGR perf, EL2 zero-stubbed) */
+            },
+            .nirqs     = 1u,
+            .irqs      = {
+                ASI_GIC_PLAT_ANE0_SPI, /* 722 (remapped from AIC3 629) */
+            },
+        },
     },
 
     /* 4. M2 (T8112) 8-core: 4E + 4P, 36-bit PA vGIC window */

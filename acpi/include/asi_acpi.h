@@ -89,18 +89,21 @@ typedef struct {
 #define ASI_GIC_MSI_SPI_COUNT      192u
 #define ASI_GIC_PLAT_XHCI1_SPI     704u /* usb-drd1: 704..707 */
 #define ASI_GIC_PLAT_XHCI2_SPI     708u /* usb-drd2: 708..711 */
-#define ASI_GIC_PLAT_ANS0_SPI      712u /* T6041 ANS2 (AIC3 2583) */
-#define ASI_GIC_PLAT_COM0_SPI      713u /* T6041 UART0 (AIC3 1559) */
-#define ASI_GIC_PLAT_AGX0_SPI      714u /* T8112 AGX0 (remapped from AIC2 697) */
-#define ASI_GIC_PLAT_CAM0_SPI      715u /* T6041 CAM0 (remapped from AIC3 646) */
+#define ASI_GIC_PLAT_ANS0_SPI      712u /* T8132 (AIC3 1018) / T6041 (AIC3 2583) ANS2 */
+#define ASI_GIC_PLAT_COM0_SPI      713u /* T8132 (AIC3 1046) / T6041 (AIC3 1559) UART0 */
+#define ASI_GIC_PLAT_AGX0_SPI      714u /* T8112 (AIC2 697) / T8132 (AIC3 975) AGX0 */
+#define ASI_GIC_PLAT_CAM0_SPI      715u /* T8132 (AIC3 369) / T6041 (AIC3 646) CAM0 */
 #define ASI_GIC_PLAT_GED0_SPI      716u /* EL2 Generic Event Device (ACPI0013) */
 #define ASI_GIC_PLAT_VUART0_SPI    717u /* EL2 Virtual ARM PL011 VUART0 (USB-C CDC-ACM bridge) */
 #define ASI_PLAT_VUART0_SPI        ASI_GIC_PLAT_VUART0_SPI
-#define ASI_GIC_PLAT_GFX_ASC_SPI   718u /* Reserved: T8112 GFX-ASC mailbox (AIC2 712 -> SPI 718) */
+#define ASI_GIC_PLAT_GFX_ASC_SPI   718u /* Reserved: GFX-ASC mailbox (T8112 712 / T8132 995 -> SPI 718) */
 #define ASI_GIC_PLAT_AVD0_SPI      719u /* T8112 MED0 AVD0 (remapped from MSI-colliding AIC2 667..673) */
 #define ASI_GIC_PLAT_AVE0_SPI      720u /* T8112 MED0 AVE0 (remapped from MSI-colliding AIC2 685..692) */
 #define ASI_GIC_PLAT_AJP0_SPI      721u /* T8112 MED0 AJP0/1 (JPEG0/1 + DARTs) */
 #define ASI_GIC_PLAT_ANE0_SPI      722u /* T8112 ANE0 (remapped from MSI-colliding AIC2 520) */
+#define ASI_GIC_PLAT_AINP_SPI      723u /* T8132 DockChannel-MTP (AIC3 1093 -> SPI 723) */
+/* SPI 724u is kept for T8112 ANS0 1:1 passthrough (T8132/T6041 ANS0 uses SPI 712u) */
+#define ASI_GIC_PLAT_SMC0_SPI      725u /* T8132 SMC0 I2A mailbox (AIC3 563 -> SPI 725) */
 #define ASI_GIC_PLAT_XHCI0_SPI     740u /* usb-drd0 (standalone cable-free ONLY): 740..743 */
 
 typedef struct ASI_PACKED {
@@ -422,6 +425,8 @@ typedef struct {
 #define SENR_CAP_VUART_PL011               ASI_EL2_SENSOR_CAP_VUART_PL011
 #define ASI_EL2_SENSOR_CAP_STANDALONE_XHC0 (1u << 9)   /* SCAP bit 9: standalone cable-free Port 0 XHC0 handed off */
 #define SENR_CAP_STANDALONE_XHC0           ASI_EL2_SENSOR_CAP_STANDALONE_XHC0
+#define ASI_EL2_SENSOR_CAP_XHC0_LIVE       (1u << 10)  /* SCAP bit 10: EL2 actively handed off free Port 0 XHC0 */
+#define SENR_CAP_XHC0_LIVE                 ASI_EL2_SENSOR_CAP_XHC0_LIVE
 #define ASI_EL2_FLGL_XHCI                  (1u << 1)   /* FLGL bit 1: HV_WIN_FLAG_XHCI Stage-2 enabled */
 #define ASI_EL2_FLGL_STANDALONE            (1u << 11)  /* FLGL bit 11: standalone cable-free boot (no Port 0 tether) */
 

@@ -316,10 +316,10 @@ static void test_gtdt_and_fadt_variants(void)
     /* FADT PM Profile checks: Mobile (2) for MacBook profiles, Desktop (1) for Desktop/QEMU */
     {
         static const char *mobile_profiles[] = {
-            "t8112-8c", "t6041-16c", "t6041-14c", "t6021-12c", "t8103-8c"
+            "t8112-8c", "t8132-10c", "t6041-16c", "t6041-14c", "t6021-12c", "t8103-8c"
         };
         static const char *desktop_profiles[] = {
-            "t8132-10c", "qemu-m4max"
+            "qemu-m4max"
         };
         for (size_t i = 0; i < sizeof(mobile_profiles) / sizeof(mobile_profiles[0]); i++) {
             const asi_soc_topology *mp = asi_profile_find(mobile_profiles[i]);
@@ -373,6 +373,8 @@ static void test_mcfg_dbg2_and_dynamic_sku(void)
     CHECK(strstr(asl, "Device (CP13)") != NULL, "20c DSDT emits 4-char CP13 for CPU 19");
     CHECK(strstr(asl, "Device (XHC1)") != NULL, "T6041 DSDT emits XHC1 (PNP0D10)");
     CHECK(strstr(asl, "Name (_CID, \"APPL0003\")") != NULL, "T6041 DSDT emits ANS0 _CID APPL0003");
+    CHECK(strstr(asl, "0x000000044DCC0000") != NULL, "T6041 ANS0 uses unified reg[9] 0x44DCC0000");
+    CHECK(strstr(asl, "0x000000040DCC0000") == NULL, "T6041 ANS0 omits faulting reg[3] 0x40DCC0000");
     CHECK(strstr(asl, "Device (AUD0)") != NULL, "T6041 DSDT emits AUD0");
     CHECK(strstr(asl, "Device (PEP0)") != NULL, "T6041 DSDT emits PEP0");
     CHECK(strstr(asl, "Device (SMC0)") != NULL, "T6041 DSDT emits SMC0");
@@ -396,6 +398,89 @@ static void test_mcfg_dbg2_and_dynamic_sku(void)
     CHECK(strstr(asl, "Return (\"1.3\")") != NULL, "TPM0 _DSM reports TCG PPI version 1.3");
     CHECK(dyn.msi_spi_base == 512u && dyn.msi_spi_count == 192u,
           "T6041 MADT MSI frame shrunk to 192 SPIs [512..703]");
+
+    /* T8132 (Mac16,13 M4) live ADT parity & unified ANS0 checks */
+    {
+        asi_soc_topology t8132 = *asi_profile_find("t8132-10c");
+        int64_t a8132 = asi_build_dsdt_asl(asl, sizeof asl, &t8132);
+        CHECK(a8132 > 0, "T8132 DSDT ASL builds");
+        CHECK(t8132.msi_spi_base == 512u && t8132.msi_spi_count == 192u,
+              "T8132 MADT MSI frame shrunk to 192 SPIs [512..703]");
+        CHECK(strstr(asl, "Name (AWFL, 0xA5000000)") != NULL, "T8132 DSDT emits EL2 AWFL marker");
+        CHECK(strstr(asl, "OperationRegion (SENR, SystemMemory, 0x00000000F4008000,") != NULL,
+              "T8132 DSDT emits EL2 SENR OperationRegion");
+        CHECK(strstr(asl, "Device (GED0)") != NULL, "T8132 DSDT emits GED0");
+        CHECK(strstr(asl, "Device (XHC0)") != NULL && strstr(asl, "Device (XHC1)") != NULL,
+              "T8132 DSDT emits XHC0 + XHC1");
+        CHECK(strstr(asl, "Name (_HID, \"APPL8132\")") != NULL, "T8132 ANS0 _HID is APPL8132");
+        CHECK(strstr(asl, "0x00000004C5CC0000") != NULL, "T8132 ANS0 uses unified reg[9] 0x4C5CC0000");
+        CHECK(strstr(asl, "0x0000000485CC0000") == NULL, "T8132 ANS0 omits faulting reg[3] 0x485CC0000");
+        CHECK(strstr(asl, "Name (_HID, \"APG08132\")") != NULL, "T8132 AGX0 _HID is APG08132");
+        CHECK(strstr(asl, "Name (_HID, \"APA08132\")") != NULL, "T8132 AUD0 _HID is APA08132");
+        {
+            const char *t8132_agx = strstr(asl, "Device (AGX0)");
+            const char *t8132_aud = strstr(asl, "Device (AUD0)");
+            const char *t8132_pep = strstr(asl, "Device (PEP0)");
+            CHECK(t8132_agx && t8132_aud && t8132_pep && t8132_agx < t8132_aud && t8132_aud < t8132_pep,
+                  "T8132 emits AGX0 -> AUD0 -> PEP0 in order");
+            if (t8132_agx && t8132_aud && t8132_pep) {
+                CHECK(strstr(t8132_agx, "0x0000000300000000") < t8132_aud &&
+                      strstr(t8132_agx, "0x0000000302600000") < t8132_aud &&
+                      strstr(t8132_agx, "{ 714 }") < t8132_aud &&
+                      strstr(t8132_agx, "{ 718 }") < t8132_aud &&
+                      strstr(t8132_agx, "\\_SB.AWFL & 0x00010000") < t8132_aud,
+                      "T8132 AGX0 exposes sgx + gfx-asc MMIO, SPIs 714 + 718, and AWFL bit 16 gate");
+                CHECK(strstr(t8132_aud, "0x0000000393800000") < t8132_pep &&
+                      strstr(t8132_aud, "0x0000000393300000") < t8132_pep &&
+                      strstr(t8132_aud, "0x00000003AD014000") < t8132_pep &&
+                      strstr(t8132_aud, "0x00000003AD01C000") < t8132_pep &&
+                      strstr(t8132_aud, "{ 475 }") < t8132_pep &&
+                      strstr(t8132_aud, "{ 478 }") < t8132_pep &&
+                      strstr(t8132_aud, "\\_SB.AWFL & 0x00040000") < t8132_pep,
+                      "T8132 AUD0 exposes admac-base-ns, admac-leap-ns, i2c1, i2c3, IRQs 475+478, and AWFL bit 18 gate");
+            }
+        }
+        CHECK(strstr(asl, "Name (_HID, \"APP08132\")") != NULL, "T8132 PEP0 _HID is APP08132");
+        CHECK(strstr(asl, "Name (_HID, \"APC08132\")") != NULL, "T8132 CAM0 _HID is APC08132");
+        CHECK(strstr(asl, "0x0000000388908000") != NULL, "T8132 UCM0 exposes nub-spmi-a0 0x388908000");
+        CHECK(strstr(asl, "0x0000000402A90000") != NULL && strstr(asl, "0x000000040AA90000") != NULL,
+              "T8132 ATC0/ATC1 expose real Mac16,13 atc-phy0/1 MMIO");
+        /* Live Mac16,13 ADT voltage-states{1,5}-sram CPPC OPP bounds */
+        CHECK(t8132.clusters[0].cppc.highest_perf == 2892u &&
+              t8132.clusters[0].cppc.nominal_perf == 2892u &&
+              t8132.clusters[0].cppc.lowest_nonlinear_perf == 1476u &&
+              t8132.clusters[0].cppc.lowest_perf == 900u &&
+              t8132.clusters[0].cppc.nominal_freq_mhz == 2892u &&
+              t8132.clusters[0].cppc.lowest_freq_mhz == 900u,
+              "T8132 E-cluster CPPC OPP matches live Mac16,13 voltage-states1-sram (900..2892 MHz)");
+        CHECK(t8132.clusters[1].cppc.highest_perf == 4464u &&
+              t8132.clusters[1].cppc.nominal_perf == 2892u &&
+              t8132.clusters[1].cppc.lowest_nonlinear_perf == 1800u &&
+              t8132.clusters[1].cppc.lowest_perf == 912u &&
+              t8132.clusters[1].cppc.nominal_freq_mhz == 2892u &&
+              t8132.clusters[1].cppc.lowest_freq_mhz == 912u,
+              "T8132 P-cluster CPPC OPP matches live Mac16,13 voltage-states5-sram (912..4464 MHz)");
+        asi_topology_set_cppc_enabled(&t8132, true);
+        a8132 = asi_build_dsdt_asl(asl, sizeof asl, &t8132);
+        CHECK(a8132 > 0, "T8132 DSDT ASL with CPPC enabled builds");
+        {
+            const char *c0 = strstr(asl, "Device (CPU0)");
+            const char *c6 = strstr(asl, "Device (CPU6)");
+            const char *c7 = strstr(asl, "Device (CPU7)");
+            CHECK(c0 && c6 && c7 && c0 < c6 && c6 < c7, "T8132 CPU0/CPU6/CPU7 present in order");
+            if (c0 && c6 && c7) {
+                CHECK(strstr(c0, "2892,") < c6 &&
+                      strstr(c0, "1476,") < c6 &&
+                      strstr(c0, "900,") < c6,
+                      "T8132 CPU0 (E-core) _CPC emits live 2892/1476/900 OPP bounds");
+                CHECK(strstr(c6, "4464,") < c7 &&
+                      strstr(c6, "2892,") < c7 &&
+                      strstr(c6, "1800,") < c7 &&
+                      strstr(c6, "912,") < c7,
+                      "T8132 CPU6 (P-core) _CPC emits live 4464/2892/1800/912 OPP bounds");
+            }
+        }
+    }
 
     /* TPM2 table + --enable-tpm / --enable-cam toggle checks */
     asi_soc_topology t8112 = *asi_profile_find("t8112-8c");
@@ -978,6 +1063,26 @@ static void test_no_irq_msi_collisions_all_profiles(void)
             if (strcmp(p->name, "t8112-8c") == 0 && st->name && strcmp(st->name, "SMC0") == 0) {
                 CHECK(st->irq == 501u,
                       "t8112-8c SMC0 uses I2A recv-not-empty SPI 501 (NOT recv-empty 502)");
+            }
+            if (strcmp(p->name, "t8132-10c") == 0 && st->name) {
+                if (strcmp(st->name, "ANS0") == 0) {
+                    CHECK(st->irq == ASI_GIC_PLAT_ANS0_SPI,
+                          "t8132-10c ANS0 IRQ remapped to ASI_GIC_PLAT_ANS0_SPI (712)");
+                } else if (strcmp(st->name, "AGX0") == 0) {
+                    CHECK(st->irq == ASI_GIC_PLAT_AGX0_SPI,
+                          "t8132-10c AGX0 IRQ remapped to ASI_GIC_PLAT_AGX0_SPI (714)");
+                    CHECK(st->irq2 == ASI_GIC_PLAT_GFX_ASC_SPI,
+                          "t8132-10c AGX0 secondary IRQ exposes GFX-ASC ASI_GIC_PLAT_GFX_ASC_SPI (718)");
+                } else if (strcmp(st->name, "CAM0") == 0) {
+                    CHECK(st->irq == ASI_GIC_PLAT_CAM0_SPI,
+                          "t8132-10c CAM0 IRQ remapped to ASI_GIC_PLAT_CAM0_SPI (715)");
+                } else if (strcmp(st->name, "AINP") == 0) {
+                    CHECK(st->irq == ASI_GIC_PLAT_AINP_SPI,
+                          "t8132-10c AINP IRQ remapped to ASI_GIC_PLAT_AINP_SPI (723)");
+                } else if (strcmp(st->name, "SMC0") == 0) {
+                    CHECK(st->irq == ASI_GIC_PLAT_SMC0_SPI,
+                          "t8132-10c SMC0 IRQ remapped to ASI_GIC_PLAT_SMC0_SPI (725)");
+                }
             }
             if ((strcmp(p->name, "t6041-16c") == 0 || strcmp(p->name, "t6041-14c") == 0) &&
                 st->name && strcmp(st->name, "SMC0") == 0) {

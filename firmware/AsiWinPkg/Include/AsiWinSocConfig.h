@@ -52,11 +52,12 @@
 #define ASI_MAIR_ATTR_DEVICE_NGNRE   0x04ULL
 
 //
-// T6041 (M4 Max), T8132 (M4) & T8112 (M2) ANS2 / SART FDT compatible strings.
+// T6041 (M4 Max), T6040 (M4 Pro), T8132 (M4) & T8112 (M2) ANS2 / SART FDT compatible strings.
 //
 #define ASI_COMPAT_ANS2_GENERIC  "apple,nvme-ans2"
 #define ASI_COMPAT_ANS2_T8112    "apple,t8112-ans2"
 #define ASI_COMPAT_ANS2_T8132    "apple,t8132-ans2"
+#define ASI_COMPAT_ANS2_T6040    "apple,t6040-ans2"
 #define ASI_COMPAT_ANS2_T6041    "apple,t6041-ans2"
 #define ASI_COMPAT_SART_V2       "apple,t8103-sart"
 #define ASI_COMPAT_SART_V3       "apple,t6000-sart"

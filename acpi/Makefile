@@ -57,12 +57,13 @@ test: $(TEST_BIN) $(CLI_BIN)
 		$(PYTHON) tests/verify_acpi.py --profile $$p --dir $(BUILD)/out/$$p --quiet; \
 	done; \
 	echo "=== Verifying CLI override modes (NTASP timers, HVC/SMC, TPM2, CAM0, MED0, ANE0, S0ix, DP Alt-Mode) ==="; \
-	mkdir -p $(BUILD)/out/override $(BUILD)/out/override-tpm $(BUILD)/out/override-s0ix-t8112 $(BUILD)/out/override-s0ix-t6041 $(BUILD)/out/override-atc0-unsafe $(BUILD)/out/override-vuart $(BUILD)/out/override-wave32-t8112; \
+	mkdir -p $(BUILD)/out/override $(BUILD)/out/override-tpm $(BUILD)/out/override-s0ix-t8112 $(BUILD)/out/override-s0ix-t8132 $(BUILD)/out/override-s0ix-t6041 $(BUILD)/out/override-atc0-unsafe $(BUILD)/out/override-vuart $(BUILD)/out/override-wave32-t8112; \
 	./$(CLI_BIN) gtdt -p t6041-16c --timers ntasp -o $(BUILD)/out/override/GTDT.acpi; \
 	./$(CLI_BIN) fadt -p t6041-16c --psci hvc -o $(BUILD)/out/override/FADT.acpi; \
 	./$(CLI_BIN) emit -p t8112-8c --enable-tpm --enable-cam -d $(BUILD)/out/override-tpm >/dev/null; \
 	./$(CLI_BIN) emit -p t8112-8c --enable-cam --enable-media --enable-ane -d $(BUILD)/out/override-wave32-t8112 >/dev/null; \
 	./$(CLI_BIN) emit -p t8112-8c --enable-s0ix --enable-cppc --enable-dp-altmode -d $(BUILD)/out/override-s0ix-t8112 >/dev/null; \
+	./$(CLI_BIN) emit -p t8132-10c --enable-s0ix --enable-cppc --enable-dp-altmode --enable-cam -d $(BUILD)/out/override-s0ix-t8132 >/dev/null; \
 	./$(CLI_BIN) emit -p t6041-16c --enable-s0ix --enable-cppc --enable-dp-altmode -d $(BUILD)/out/override-s0ix-t6041 >/dev/null; \
 	./$(CLI_BIN) emit -p t8112-8c --enable-dp-altmode --enable-atc0-unsafe -d $(BUILD)/out/override-atc0-unsafe >/dev/null; \
 	./$(CLI_BIN) emit -p t8112-8c --enable-vuart -d $(BUILD)/out/override-vuart >/dev/null; \
@@ -73,6 +74,7 @@ test: $(TEST_BIN) $(CLI_BIN)
 	$(IASL) -ve -p $(BUILD)/out/override-tpm/DSDT $(BUILD)/out/override-tpm/DSDT.asl >/dev/null; \
 	$(PYTHON) tests/verify_acpi.py --profile t8112-8c --dir $(BUILD)/out/override-wave32-t8112 --expect-cam --expect-media --expect-ane --quiet; \
 	$(PYTHON) tests/verify_acpi.py --profile t8112-8c --dir $(BUILD)/out/override-s0ix-t8112 --expect-s0ix --expect-cppc --expect-dp-altmode --quiet; \
+	$(PYTHON) tests/verify_acpi.py --profile t8132-10c --dir $(BUILD)/out/override-s0ix-t8132 --expect-s0ix --expect-cppc --expect-dp-altmode --expect-cam --quiet; \
 	$(PYTHON) tests/verify_acpi.py --profile t6041-16c --dir $(BUILD)/out/override-s0ix-t6041 --expect-s0ix --expect-cppc --expect-dp-altmode --quiet; \
 	$(PYTHON) tests/verify_acpi.py --profile t8112-8c --dir $(BUILD)/out/override-atc0-unsafe --expect-dp-altmode --expect-atc0-unsafe --quiet; \
 	echo "ALL TESTS PASSED (7/7 profiles + C unit tests + CLI overrides)"

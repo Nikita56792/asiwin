@@ -61,6 +61,7 @@ class ProfileContract:
     cam_size: int = 0
     cam_irq: int | None = None
     agx_irq: int | None = None
+    agx_irqs: tuple[int, ...] = ()
     atc0_base: int = 0
     atc1_base: int = 0
     max_irq_1019: bool = False
@@ -78,6 +79,7 @@ class ProfileContract:
     ane_irqs: tuple[int, ...] = ()
     reserved_spis: tuple[int, ...] = ()
     aud_expected_bars: int = 0
+    aud_expected_bar_list: tuple[tuple[int, int], ...] = ()
     aud_aop_base: int = 0
     aud_irqs: tuple[int, ...] = ()
     smc_irq: int | None = None
@@ -206,10 +208,10 @@ PROFILES: dict[str, ProfileContract] = {
         gicr_stride=0x20000,
         msi_doorbell=0xFFFFF000,
         msi_spi_base=512,
-        msi_vectors=256,
+        msi_vectors=192,
         psci_hvc=False,
         uart_base=0x3AD200000,
-        uart_irq=1046,
+        uart_irq=713,
         uart_hid="APPL8900",
         dbg2_subtype=0x0013,
         pcie_ecam=0x1CB0000000,
@@ -221,6 +223,74 @@ PROFILES: dict[str, ProfileContract] = {
         pcie_mmio32_size=0x40000000,
         pcie_mmio64_base=0xBC0000000,
         pcie_mmio64_size=0x20000000,
+        uart_size=0x4000,
+        ainp_hid="APPL0004",
+        agx_hid="APG08132",
+        agx_cid="APPL0002",
+        ans_hid="APPL8132",
+        ans_cid="APPL0003",
+        extra_devices=("XHC0", "XHC1", "AUD0", "PEP0", "SMC0", "UCM0", "CON0", "CON1", "CAM0", "ATC0", "ATC1", "MED0", "ANE0"),
+        xhc1_base=0x40A280000,
+        xhc1_irq=704,
+        cam_hid="APC08132",
+        cam_base=0x48C000000,
+        cam_size=0x28C0000,
+        cam_irq=715,
+        agx_irqs=(714, 718),
+        atc0_base=0x402A90000,
+        atc1_base=0x40AA90000,
+        max_irq_1019=True,
+        pm_profile=2,
+        has_el2_sensor=True,
+        cam_expected_bars=(
+            (0x48C000000, 0x28C0000),
+            (0x380700000, 0x18000),
+            (0x48E920000, 0x4000),
+            (0x48E8C0000, 0xC000),
+            (0x48E8E0000, 0xC000),
+            (0x48E900000, 0xC000),
+        ),
+        med_hid="APM08132",
+        med_cid="APPL000E",
+        med_expected_bars=(
+            (0x3A0000000, 0x01020000),
+            (0x3A1020000, 0x00020000),
+            (0x3A1040000, 0x003C4000),
+            (0x421100000, 0x0045C000),
+            (0x421800000, 0x00800000),
+            (0x421050000, 0x00004000),
+            (0x421080000, 0x0000C000),
+            (0x4210A0000, 0x0000C000),
+            (0x3A5000000, 0x00004000),
+            (0x3A5020000, 0x0000C000),
+            (0x3A5060000, 0x00004000),
+            (0x3A5080000, 0x0000C000),
+        ),
+        med_irqs=(719, 720, 721),
+        ane_hid="APN08132",
+        ane_cid="APPL000F",
+        ane_expected_bars=(
+            (0x500000000, 0x01800000),
+            (0x501800000, 0x0000C000),
+            (0x501820000, 0x0000C000),
+            (0x501840000, 0x0000C000),
+            (0x501810000, 0x00004000),
+            (0x380724000, 0x00004000),
+        ),
+        ane_irqs=(722,),
+        aud_expected_bars=4,
+        aud_expected_bar_list=(
+            (0x393800000, 0x34000),
+            (0x393300000, 0x34000),
+            (0x3AD014000, 0x4000),
+            (0x3AD01C000, 0x4000),
+        ),
+        aud_irqs=(475, 478),
+        smc_irq=725,
+        cppc_clusters=(
+            (2892, 2892, 1476, 900, 900, 2892),
+            (4464, 2892, 1800, 912, 912, 2892),
+        ),
     ),
     "t8112-8c": ProfileContract(
         name="Apple M2 (T8112, 8-core 4E+4P)",
@@ -1156,7 +1226,11 @@ def check_dsdt_and_roundtrip(
         if prof.agx_cid is not None:
             ck.check(aml_string(data, found["AGX0"], "_CID") == prof.agx_cid,
                      f"DSDT: AGX0 _CID == {prof.agx_cid!r}")
-        if prof.agx_irq is not None:
+        if prof.agx_irqs:
+            _, _, agx_gsivs, _ = aml_resources(data, found["AGX0"], "_CRS")
+            ck.check(agx_gsivs == list(prof.agx_irqs),
+                     f"DSDT: AGX0 IRQs {agx_gsivs} == {list(prof.agx_irqs)}")
+        elif prof.agx_irq is not None:
             _, _, agx_gsivs, _ = aml_resources(data, found["AGX0"], "_CRS")
             ck.check(agx_gsivs == [prof.agx_irq], f"DSDT: AGX0 IRQ == {prof.agx_irq}")
         ck.check(aml_string(data, found["ANS0"], "_HID") == prof.ans_hid,
@@ -1286,6 +1360,10 @@ def check_dsdt_and_roundtrip(
             ck.check(len(amems_aud) == prof.aud_expected_bars,
                      f"DSDT: AUD0 has {prof.aud_expected_bars} MMIO BARs (found {len(amems_aud)})")
             ck.check(all(c == 0 for c in acache_aud), "DSDT: AUD0 _CRS is NonCacheable (nGnRE-safe)")
+            if prof.aud_expected_bar_list:
+                want_aud = [(b, b + s - 1, 0, s) for b, s in prof.aud_expected_bar_list]
+                ck.check(amems_aud == want_aud,
+                         f"DSDT: AUD0 BAR0..{len(want_aud) - 1} exact match")
             if prof.aud_aop_base:
                 aop_tuple = (prof.aud_aop_base, prof.aud_aop_base + 0x33FFF, 0, 0x34000)
                 ck.check(aop_tuple in amems_aud,
