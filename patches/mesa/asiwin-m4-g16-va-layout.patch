@@ -1,0 +1,121 @@
+diff --git a/src/asahi/lib/agx_d3dkmt_core.c b/src/asahi/lib/agx_d3dkmt_core.c
+index 8e841aa0e62..19d61e25a00 100644
+--- a/src/asahi/lib/agx_d3dkmt_core.c
++++ b/src/asahi/lib/agx_d3dkmt_core.c
+@@ -969,8 +969,11 @@ plan_validate_windows(const struct agxw_va_layout *layout,
+       if (!plan_widen(windows[i].base, windows[i].end, &r) ||
+           r.base < previous_end ||
+           plan_overlaps(r.base, r.base + r.size, kernel_start, kernel_end) ||
+           plan_overlaps(r.base, r.base + r.size, layout->internal_start,
+-                        layout->internal_end)) {
++                        layout->internal_end) ||
++          (layout->internal2_end > layout->internal2_start &&
++           plan_overlaps(r.base, r.base + r.size, layout->internal2_start,
++                         layout->internal2_end))) {
+          memset(plan, 0, sizeof(*plan));
+          return AGX_D3DKMT_ERR_INVAL;
+       }
+diff --git a/src/asahi/lib/agx_d3dkmt_core.h b/src/asahi/lib/agx_d3dkmt_core.h
+index d1a99a8b8e2..4f55e972b11 100644
+--- a/src/asahi/lib/agx_d3dkmt_core.h
++++ b/src/asahi/lib/agx_d3dkmt_core.h
+@@ -703,6 +703,9 @@
+ #define AGX_D3DKMT_G17_FEATURE_COMPUTE_MATRIX (UINT64_C(1) << 20)
+ #define AGX_D3DKMT_G17_FEATURE_COMPUTE_RESOURCES (UINT64_C(1) << 28)
+ #define AGX_D3DKMT_G17_FEATURE_COMPUTE_VISIBLE_COMPLETION (UINT64_C(1) << 34)
++/* Feature bits forwarded by agx_d3dkmt_published_features(..., true) for all
++ * 42-bit unified AGX3+ adapters (gpu_generation >= 15: G15, M4 G16G/G16S/G16C,
++ * and M5 G17G) whenever the KMD advertises them in GET_PARAMS. */
+ #define AGX_D3DKMT_G17_SUPPORTED_FEATURES                                      \
+    (AGX_D3DKMT_G17_FEATURE_VM_STATUS |                                         \
+     AGX_D3DKMT_G17_FEATURE_RENDER_RESOURCES |                                  \
+diff --git a/src/asahi/lib/agx_d3dkmt_core_tests.c b/src/asahi/lib/agx_d3dkmt_core_tests.c
+index 557f8ab01c7..8be7e3f184a 100644
+--- a/src/asahi/lib/agx_d3dkmt_core_tests.c
++++ b/src/asahi/lib/agx_d3dkmt_core_tests.c
+@@ -1766,6 +1766,77 @@ test_vm_status_refused_then_signalled(void)
+          sizeof(struct agx_d3dkmt_allocation_info));
+ }
+ 
++static void
++test_native_agx3_g16_va_layout(void)
++{
++   const uint64_t vm_start = UINT64_C(0x4000);
++   const uint64_t vm_end = (UINT64_C(1) << 42) - UINT64_C(0x8000);
++   const uint64_t vm_kernel_min = UINT64_C(0x20000000);
++   const uint64_t shader_base = UINT64_C(0x10000000000);
++   const uint64_t kernel_size = UINT64_C(32) << 30;
++   const uint64_t kernel_start = vm_end - kernel_size;
++   const uint64_t kernel_end = vm_end;
++   static const struct {
++      uint32_t chip_id;
++      uint32_t variant;
++   } m4_chips[3] = {
++      {0x8132u, 'G'}, /* T8132 G16G (M4) */
++      {0x6040u, 'S'}, /* T6040 G16S (M4 Pro) */
++      {0x6041u, 'C'}, /* T6041 G16C (M4 Max) */
++   };
++
++   struct agxw_va_layout g16;
++   CHECK_EQ(agxw_va_layout_from_params(16u, vm_start, vm_end, vm_kernel_min,
++                                       &g16),
++            0);
++   CHECK_EQ(g16.internal_start, AGXW_J516C_DRIVER_START);
++   CHECK_EQ(g16.internal_end, AGXW_J516C_DRIVER_END);
++   CHECK_EQ(g16.internal2_start, AGXW_J516C_DRIVER2_START);
++   CHECK_EQ(g16.internal2_end, AGXW_J516C_DRIVER2_END);
++
++   /* Every M4 G16 chip (G16G / G16S / G16C) must pass native AGX3 VM planning
++    * with zero overlap against either 32-MiB-aligned KMD driver hole. */
++   for (unsigned i = 0; i < 3u; ++i) {
++      struct agxw_adapter_identity id = {
++         .magic = AGXW_ADAPTER_IDENTITY_MAGIC,
++         .version = AGXW_ADAPTER_IDENTITY_VERSION,
++         .struct_size = sizeof(struct agxw_adapter_identity),
++         .chip_id = m4_chips[i].chip_id,
++         .gpu_generation = 16u,
++         .gpu_variant = m4_chips[i].variant,
++         .gpu_revision = 0x10u,
++         .contract_version = AGXW_CONTRACT_VERSION,
++         .features = UINT64_C(1) << 0,
++         .params_blob_size = AGXW_PARAMS_GLOBAL_G17_SIZE,
++         .submit_private_max_version = AGXW_SUBMIT_PRIVATE_VERSION_V6,
++      };
++      struct agx_d3dkmt_vm_plan plan;
++
++      CHECK(agx_d3dkmt_params_match_identity(&id, m4_chips[i].chip_id, 16u,
++                                             m4_chips[i].variant, 0x10u));
++      CHECK_EQ(agx_d3dkmt_plan_native_agx3_vm(&g16, vm_start, vm_end,
++                                              shader_base, kernel_start,
++                                              kernel_end, &plan),
++               AGX_D3DKMT_OK);
++      CHECK_EQ(plan.count, 6u);
++      CHECK_EQ(plan.outside_count, 0u);
++      for (uint32_t w = 0; w < plan.count; ++w) {
++         CHECK(agxw_va_layout_range_is_user(&g16, plan.ranges[w].base,
++                                            plan.ranges[w].size));
++      }
++   }
++
++   /* Regression guard: a layout whose secondary hole overlaps a planned window
++    * must fail with AGX_D3DKMT_ERR_INVAL instead of succeeding. */
++   struct agxw_va_layout bad = g16;
++   struct agx_d3dkmt_vm_plan bad_plan;
++   bad.internal2_start = UINT64_C(0x100000000);
++   bad.internal2_end = UINT64_C(0x102000000);
++   CHECK_EQ(agx_d3dkmt_plan_native_agx3_vm(&bad, vm_start, vm_end, shader_base,
++                                           kernel_start, kernel_end, &bad_plan),
++            AGX_D3DKMT_ERR_INVAL);
++}
++
+ int
+ main(void)
+ {
+@@ -1796,6 +1867,7 @@ main(void)
+    test_contract_blobs_we_emit();
+    test_import_size_is_kmd_bounded();
+    test_vm_status_refused_then_signalled();
++   test_native_agx3_g16_va_layout();
+ 
+    if (failures) {
+       fprintf(stderr, "agx_d3dkmt_core: %d/%d checks FAILED\n", failures,
