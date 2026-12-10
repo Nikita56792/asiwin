@@ -181,6 +181,12 @@ typedef struct apple_ave_engine {
     uint64_t                         frames_completed;
     uint64_t                         watchdog_resets;
     uint64_t                         irqs_serviced;
+    uint32_t                         pending_irq_stat;
+    uint32_t                         pending_rx_w0[APPLE_AVE_RING_DEPTH];
+    uint32_t                         pending_rx_w1[APPLE_AVE_RING_DEPTH];
+    uint32_t                         pending_rx_head;
+    uint32_t                         pending_rx_tail;
+    uint32_t                         pending_rx_count;
     apple_ave_ring_entry_t           ring[APPLE_AVE_RING_DEPTH];
 } apple_ave_engine_t;
 
@@ -217,6 +223,7 @@ apple_media_status_t apple_ave_submit_encode(apple_ave_engine_t *ave,
                                              const ave_enc_cmd_packet_t *cmd,
                                              uint64_t now_ms,
                                              uint64_t *out_fence);
+bool apple_ave_ack_irq(apple_ave_engine_t *ave);
 apple_media_status_t apple_ave_handle_irq(apple_ave_engine_t *ave, uint32_t *out_completed);
 apple_media_status_t apple_ave_check_fence(const apple_ave_engine_t *ave,
                                            uint64_t fence,
@@ -274,6 +281,7 @@ typedef struct apple_ajp_unit_state {
     uint32_t           reg_bank;
     uint32_t           dart_bank;
     bool               busy;
+    uint32_t           pending_irq_stat;
     uint64_t           active_fence;
     uint64_t           frames_completed;
 } apple_ajp_unit_state_t;
@@ -310,6 +318,7 @@ apple_media_status_t apple_ajp_submit_decode(apple_ajp_engine_t *ajp,
                                              uint32_t dst_stride,
                                              uint32_t *out_unit_idx,
                                              uint64_t *out_fence);
+bool apple_ajp_ack_and_mask_irq(apple_ajp_engine_t *ajp, uint32_t unit_idx);
 apple_media_status_t apple_ajp_handle_irq(apple_ajp_engine_t *ajp,
                                           uint32_t unit_idx,
                                           bool *out_completed);

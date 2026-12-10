@@ -1606,6 +1606,8 @@ brcm_status_t brcm_bt_verify_windows(brcm_bt_pcie_t *bt)
 
     uint32_t exp_c2_win2 = brcm_bt_expected_core2_win2(dev);
     bool subsys_ok = ((bt->cfg_subsys_ctrl & BRCM_BT_SUBSYSTEM_CTRL_BIT16) != 0U);
+    /* Upstream Linux hci_bcm4377.c clears SUBSYSTEM_CTRL BIT(19) ONLY on BCM4387;
+     * BCM4388 preserves BIT(19), so BIT(19) being set must NOT trigger a window rewrite. */
     if (dev->profile->chip_id == BRCM_CHIP_ID_4387) {
         subsys_ok = subsys_ok && ((bt->cfg_subsys_ctrl & BRCM_BT_SUBSYSTEM_CTRL_BIT19) == 0U);
     }

@@ -145,7 +145,8 @@ static const apple_ane_soc_profile_t g_apple_ane_profiles[] = {
             .sid_count        = 16u,
             .active_sid_count = 1u,
             .active_sids      = { 0u, 0u, 0u, 0u }, /* mapper-ane @ SID 0 */
-            .has_bypass_15    = true,
+            .has_bypass       = true,
+            .bypass_sid       = 15u,
             .requires_dapf    = true,
             .vm_base          = 0x0800000000ULL, /* 32 GiB */
             .vm_size          = 0x07FFFF0000ULL  /* ~32 GiB window */
@@ -208,7 +209,8 @@ static const apple_ane_soc_profile_t g_apple_ane_profiles[] = {
             .sid_count        = 16u,
             .active_sid_count = 1u,
             .active_sids      = { 0u, 0u, 0u, 0u },
-            .has_bypass_15    = false,
+            .has_bypass       = false,
+            .bypass_sid       = 0u,
             .requires_dapf    = false,
             .vm_base          = 0x0000004000ULL,
             .vm_size          = 0x00FFFFC000ULL
@@ -269,7 +271,8 @@ static const apple_ane_soc_profile_t g_apple_ane_profiles[] = {
             .sid_count        = 16u,
             .active_sid_count = 1u,
             .active_sids      = { 0u, 0u, 0u, 0u },
-            .has_bypass_15    = true,
+            .has_bypass       = true,
+            .bypass_sid       = 15u,
             .requires_dapf    = true,
             .vm_base          = 0x010000000000ULL,
             .vm_size          = 0x0007FFFF0000ULL
@@ -330,7 +333,8 @@ static const apple_ane_soc_profile_t g_apple_ane_profiles[] = {
             .sid_count        = 16u,
             .active_sid_count = 1u,
             .active_sids      = { 0u, 0u, 0u, 0u },
-            .has_bypass_15    = true,
+            .has_bypass       = true,
+            .bypass_sid       = 15u,
             .requires_dapf    = true,
             .vm_base          = 0x010000000000ULL,
             .vm_size          = 0x0007FFFF0000ULL
@@ -344,16 +348,20 @@ static const apple_ane_soc_profile_t g_apple_ane_profiles[] = {
     {
         /*
          * 5. Apple M4 (T8132 / Mac16,13) — H16 16-core ANE (38.0 TOPS, 42-bit PA)
-         * MMIO BARs live-verified from Mac16,13 T8132 dump:
+         * Live-verified from Mac16,13 T8132 binary ADT:
          *   ane      : reg[0] 0x0500000000 (sz 0x2000000, trimmed 0x1800000 before dart-ane)
          *              reg[1] 0x0380700000 (sz 0x18000, PMGR)
          *              reg[2] 0x0380724000 (sz 0x4000, PMGR perf)
          *              reg[3] 0x03803C0000 (sz 0x30000, aux[0])
+         *              compatible = "ane,t8020", ane-type = 0x100 (256)
+         *              interrupts = {629, 642}, power-gates = {0x124 (ANE-SYS-V -> 0x09B ANE_SYS),
+         *              0x18C (ANE-SYS-V-PMP)} -> PMGR PS regs +0x0570 (ANE_SYS), +0xC008 (ANE_CPU)
          *   dart-ane : reg[0] 0x0501800000 (sz 0xC000, DARTLLT)
          *              reg[1] 0x0501820000 (sz 0xC000, DARTBRD)
          *              reg[2] 0x0501840000 (sz 0xC000, DARTBWR)
          *              reg[3] 0x0501810000 (sz 0x4000, DAPFLLT)
-         * (live_adt_verified remains false until AIC3 IRQs & PMGR PS offsets are verified)
+         *              dart-id = 25, irq = 630, sid = [0, 0xa, 0xb, 0xf], bypass-10, mappers {0, 11},
+         *              vm-base = 0x10000000000, vm-size = 0x30000000000
          */
         .soc_id            = APPLE_ANE_SOC_T8132,
         .ane_gen           = APPLE_ANE_GEN_H16,
@@ -362,13 +370,13 @@ static const apple_ane_soc_profile_t g_apple_ane_profiles[] = {
         .acpi_hid          = "APN08132",
         .adt_compatible    = "ane,t8020",
         .dts_compatible    = "apple,t8132-ane",
-        .ane_type          = 0x00000110u,
+        .ane_type          = 0x00000100u,
         .core_count        = 16u,
         .peak_tops_x10     = 380u, /* 38.0 TOPS */
         .sram_size_kib     = 65536u,
         .pa_bits           = 42u,
         .preloaded_fw      = true,
-        .live_adt_verified = false,
+        .live_adt_verified = true,
         .cap_flags         = APPLE_ANE_CAP_FP16           |
                              APPLE_ANE_CAP_INT8           |
                              APPLE_ANE_CAP_BF16           |
@@ -390,12 +398,12 @@ static const apple_ane_soc_profile_t g_apple_ane_profiles[] = {
             { 0ULL, 0u },
             { 0ULL, 0u }
         },
-        .ane_irq_aic       = 1054u,
+        .ane_irq_aic       = 629u,
         .el2_remapped_spi  = APPLE_ANE_EL2_REMAPPED_SPI, /* 722 */
         .dart = {
             .name             = "dart-ane",
             .version          = APPLE_ANE_DART_T8110,
-            .dart_id          = 35u,
+            .dart_id          = 25u,
             .llt_base         = 0x0501800000ULL,
             .llt_size         = 0x0000C000u,
             .brd_base         = 0x0501820000ULL,
@@ -404,19 +412,20 @@ static const apple_ane_soc_profile_t g_apple_ane_profiles[] = {
             .bwr_size         = 0x0000C000u,
             .dapf_base        = 0x0501810000ULL,
             .dapf_size        = 0x00004000u,
-            .irq_aic          = 1055u,
+            .irq_aic          = 630u,
             .sid_count        = 16u,
             .active_sid_count = 2u,
-            .active_sids      = { 0u, 11u, 0u, 0u }, /* mapper-ane0 + mapper-ane0-mpm */
-            .has_bypass_15    = true,
+            .active_sids      = { 0u, 11u, 0u, 0u }, /* mapper-ane + mapper-ane-mpm */
+            .has_bypass       = true,
+            .bypass_sid       = 10u,                 /* Live Mac16,13 ADT bypass-10 */
             .requires_dapf    = true,
             .vm_base          = 0x010000000000ULL,
-            .vm_size          = 0x0007FFFF0000ULL
+            .vm_size          = 0x030000000000ULL
         },
         .pmgr_count        = 2u,
         .pmgr = {
-            { "MMX",     0x05Du, APPLE_ANE_BANK_PMGR, 0x0380700368ULL, 0x0368u, 0u },
-            { "ANE_SYS", 0x088u, APPLE_ANE_BANK_PMGR, 0x03807004A8ULL, 0x04A8u, 0x05Du }
+            { "ANE_SYS", 0x124u, APPLE_ANE_BANK_PMGR, 0x0380700570ULL, 0x0570u, 0u },
+            { "ANE_CPU", 0x18Cu, APPLE_ANE_BANK_PMGR, 0x038070C008ULL, 0xC008u, 0x124u }
         }
     },
     {
@@ -476,7 +485,8 @@ static const apple_ane_soc_profile_t g_apple_ane_profiles[] = {
             .sid_count        = 16u,
             .active_sid_count = 2u,
             .active_sids      = { 0u, 11u, 0u, 0u }, /* mapper-ane0 @ 0, mapper-ane0-mpm @ 0xB */
-            .has_bypass_15    = true,
+            .has_bypass       = true,
+            .bypass_sid       = 15u,
             .requires_dapf    = true,
             .vm_base          = 0x010000000000ULL,
             .vm_size          = 0x0007FFFF0000ULL
@@ -562,7 +572,8 @@ static const apple_ane_soc_profile_t g_apple_ane_profiles[] = {
             .sid_count        = 16u,
             .active_sid_count = 2u,
             .active_sids      = { 0u, 11u, 0u, 0u }, /* mapper-ane0 @ 0, mapper-ane0-mpm @ 0xB */
-            .has_bypass_15    = true,
+            .has_bypass       = true,
+            .bypass_sid       = 15u,
             .requires_dapf    = true,
             .vm_base          = 0x010000000000ULL,
             .vm_size          = 0x0007FFFF0000ULL

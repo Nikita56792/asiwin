@@ -142,12 +142,12 @@ static uint32_t WlanDiagParseSecurityFlags(_In_ const brcm_bss_entry_t *Entry)
     }
 
     size_t ieLen = Entry->ie_len;
-    if (ieLen > BRCM_BSS_MAX_IE_BYTES) {
-        ieLen = BRCM_BSS_MAX_IE_BYTES;
+    if (ieLen > sizeof(Entry->ie_data)) {
+        ieLen = sizeof(Entry->ie_data);
     }
 
     size_t pos = 0U;
-    while (pos + 2U <= ieLen) {
+    while (ieLen >= 2U && pos <= (ieLen - 2U)) {
         uint8_t id  = Entry->ie_data[pos];
         uint8_t len = Entry->ie_data[pos + 1U];
         if ((size_t)len > (ieLen - pos - 2U)) {
@@ -279,12 +279,225 @@ static VOID WlanDrainControlCompletionsLocked(
     }
 }
 
-static const brcm_bss_entry_t *WlanFindCachedBssLocked(
+static VOID WlanFormatMacAscii(
+    _In_reads_(6) const UCHAR Mac[6],
+    _Out_writes_(18) char OutBuf[18])
+{
+    static const char kHex[16] = {
+        '0','1','2','3','4','5','6','7','8','9','A','B','C','D','E','F'
+    };
+    size_t p = 0U;
+    for (size_t i = 0U; i < 6U; i++) {
+        OutBuf[p++] = kHex[(Mac[i] >> 4) & 0x0FU];
+        OutBuf[p++] = kHex[Mac[i] & 0x0FU];
+        if (i < 5U) {
+            OutBuf[p++] = ':';
+        }
+    }
+    OutBuf[p] = '\0';
+}
+
+static VOID WlanFormatSecurityIesHex(
+    _In_reads_opt_(IeLen) const UCHAR *Ies,
+    _In_ size_t IeLen,
+    _Out_writes_(OutCap) char *OutHex,
+    _In_ size_t OutCap)
+{
+    static const char kHex[16] = {
+        '0','1','2','3','4','5','6','7','8','9','A','B','C','D','E','F'
+    };
+    if (OutHex == NULL || OutCap == 0U) {
+        return;
+    }
+    OutHex[0] = '\0';
+    if (Ies == NULL || IeLen < 2U) {
+        return;
+    }
+    size_t dst = 0U;
+    size_t pos = 0U;
+    BOOLEAN first = TRUE;
+    while (pos < IeLen && (IeLen - pos) >= 2U) {
+        size_t pos1 = pos + 1U;
+        if (pos1 >= IeLen) {
+            break;
+        }
+        UCHAR id  = Ies[pos];
+        UCHAR len = Ies[pos1];
+        if ((size_t)len > (IeLen - pos - 2U)) {
+            break;
+        }
+        size_t total = 2U + (size_t)len;
+        BOOLEAN isRsn   = (id == 48U) ? TRUE : FALSE;
+        BOOLEAN isRsnxe = (id == 244U) ? TRUE : FALSE;
+        BOOLEAN isMdie  = (id == 54U) ? TRUE : FALSE;
+        BOOLEAN isWpa   = (id == 221U && len >= 4U && (IeLen - pos) >= 6U &&
+                           Ies[pos + 2U] == 0x00U && Ies[pos + 3U] == 0x50U &&
+                           Ies[pos + 4U] == 0xF2U && Ies[pos + 5U] == 0x01U)
+                              ? TRUE
+                              : FALSE;
+        BOOLEAN isWfa   = (id == 221U && len >= 4U && (IeLen - pos) >= 5U &&
+                           Ies[pos + 2U] == 0x50U && Ies[pos + 3U] == 0x6FU &&
+                           Ies[pos + 4U] == 0x9AU)
+                              ? TRUE
+                              : FALSE;
+        if (isRsn || isRsnxe || isMdie || isWpa || isWfa) {
+            if (!first && dst + 1U < OutCap) {
+                OutHex[dst++] = '/';
+            }
+            first = FALSE;
+            for (size_t k = 0U; k < total && (dst + 2U) < OutCap; k++) {
+                UCHAR b = Ies[pos + k];
+                OutHex[dst++] = kHex[(b >> 4) & 0x0FU];
+                OutHex[dst++] = kHex[b & 0x0FU];
+            }
+        }
+        pos += total;
+    }
+    OutHex[dst] = '\0';
+}
+
+static VOID WlanFormatBytesHex(
+    _In_reads_opt_(Len) const UCHAR *Data,
+    _In_ size_t Len,
+    _Out_writes_(OutCap) char *OutHex,
+    _In_ size_t OutCap)
+{
+    static const char kHex[16] = {
+        '0','1','2','3','4','5','6','7','8','9','A','B','C','D','E','F'
+    };
+    if (OutHex == NULL || OutCap == 0U) {
+        return;
+    }
+    OutHex[0] = '\0';
+    if (Data == NULL || Len == 0U) {
+        return;
+    }
+    size_t dst = 0U;
+    for (size_t i = 0U; i < Len && (dst + 2U) < OutCap; i++) {
+        UCHAR b = Data[i];
+        OutHex[dst++] = kHex[(b >> 4) & 0x0FU];
+        OutHex[dst++] = kHex[b & 0x0FU];
+    }
+    OutHex[dst] = '\0';
+}
+
+static VOID WlanFormatIeTagSummary(
+    _In_reads_opt_(IeLen) const UCHAR *Ies,
+    _In_ size_t IeLen,
+    _Out_writes_(OutCap) char *OutBuf,
+    _In_ size_t OutCap)
+{
+    static const char kHex[16] = {
+        '0','1','2','3','4','5','6','7','8','9','A','B','C','D','E','F'
+    };
+    if (OutBuf == NULL || OutCap == 0U) {
+        return;
+    }
+    OutBuf[0] = '\0';
+    if (Ies == NULL || IeLen < 2U) {
+        return;
+    }
+    size_t dst = 0U;
+    size_t pos = 0U;
+    while (pos + 2U <= IeLen) {
+        UCHAR id  = Ies[pos];
+        UCHAR len = Ies[pos + 1U];
+        if ((size_t)len > (IeLen - pos - 2U)) {
+            if (dst + 4U < OutCap) {
+                OutBuf[dst++] = '!';
+                OutBuf[dst++] = 'T';
+                OutBuf[dst++] = 'R';
+            }
+            break;
+        }
+        if (dst > 0U && dst + 1U < OutCap) {
+            OutBuf[dst++] = ',';
+        }
+        if (dst + 5U >= OutCap) {
+            break;
+        }
+        OutBuf[dst++] = kHex[(id >> 4) & 0x0FU];
+        OutBuf[dst++] = kHex[id & 0x0FU];
+        OutBuf[dst++] = ':';
+        OutBuf[dst++] = kHex[(len >> 4) & 0x0FU];
+        OutBuf[dst++] = kHex[len & 0x0FU];
+        pos += 2U + (size_t)len;
+    }
+    OutBuf[dst] = '\0';
+}
+
+static VOID WlanEnsureBssCachePrevPassive(_In_ PAPPLE_WLAN_DEVICE_CONTEXT DevCtx)
+{
+    if (DevCtx == NULL || DevCtx->BssCachePrev != NULL || KeGetCurrentIrql() != PASSIVE_LEVEL) {
+        return;
+    }
+    brcm_bss_cache_t *prev = (brcm_bss_cache_t *)ExAllocatePool2(POOL_FLAG_NON_PAGED,
+                                                                 sizeof(brcm_bss_cache_t),
+                                                                 APPLE_WLAN_POOL_TAG);
+    if (prev != NULL) {
+        RtlZeroMemory(prev, sizeof(*prev));
+        WdfSpinLockAcquire(DevCtx->HwLock);
+        if (DevCtx->BssCachePrev == NULL) {
+            DevCtx->BssCachePrev  = prev;
+            DevCtx->BssPrevCursor = 0U;
+            prev                  = NULL;
+        }
+        WdfSpinLockRelease(DevCtx->HwLock);
+        if (prev != NULL) {
+            ExFreePoolWithTag(prev, APPLE_WLAN_POOL_TAG);
+        }
+    }
+}
+
+static VOID WlanMergeBssCacheIntoPrevLocked(_In_ PAPPLE_WLAN_DEVICE_CONTEXT DevCtx)
+{
+    if (DevCtx == NULL || DevCtx->BssCachePrev == NULL || DevCtx->BssCache.count == 0U) {
+        return;
+    }
+    brcm_bss_cache_t *prev = DevCtx->BssCachePrev;
+    uint32_t srcLimit = (DevCtx->BssCache.count < BRCM_MAX_SCAN_BSSS)
+                            ? DevCtx->BssCache.count
+                            : BRCM_MAX_SCAN_BSSS;
+    for (uint32_t i = 0U; i < srcLimit; i++) {
+        const brcm_bss_entry_t *src = &DevCtx->BssCache.entries[i];
+        if (!src->valid) {
+            continue;
+        }
+        uint32_t dstLimit = (prev->count < BRCM_MAX_SCAN_BSSS) ? prev->count : BRCM_MAX_SCAN_BSSS;
+        uint32_t slot = BRCM_MAX_SCAN_BSSS;
+        for (uint32_t k = 0U; k < dstLimit; k++) {
+            if (prev->entries[k].valid &&
+                RtlCompareMemory(prev->entries[k].bssid, src->bssid, 6U) == 6U) {
+                slot = k;
+                break;
+            }
+        }
+        if (slot == BRCM_MAX_SCAN_BSSS) {
+            if (prev->count < BRCM_MAX_SCAN_BSSS) {
+                slot = prev->count++;
+            } else {
+                slot = DevCtx->BssPrevCursor % BRCM_MAX_SCAN_BSSS;
+                DevCtx->BssPrevCursor = (slot + 1U) % BRCM_MAX_SCAN_BSSS;
+            }
+        }
+        prev->entries[slot] = *src;
+    }
+}
+
+static const brcm_bss_entry_t *WlanFindCachedBssExLocked(
     _In_ PAPPLE_WLAN_DEVICE_CONTEXT DevCtx,
     _In_reads_opt_(6) const UCHAR *Bssid,
     _In_reads_opt_(SsidLen) const UCHAR *Ssid,
-    _In_ UINT8 SsidLen)
+    _In_ UINT8 SsidLen,
+    _Out_opt_ PBOOLEAN OutExactBssid,
+    _Out_opt_ PBOOLEAN OutFromPrev)
 {
+    if (OutExactBssid != NULL) {
+        *OutExactBssid = FALSE;
+    }
+    if (OutFromPrev != NULL) {
+        *OutFromPrev = FALSE;
+    }
     if (DevCtx == NULL) {
         return NULL;
     }
@@ -293,17 +506,38 @@ static const brcm_bss_entry_t *WlanFindCachedBssLocked(
                          ? DevCtx->BssCache.count
                          : BRCM_MAX_SCAN_BSSS;
 
-    /* 1. Exact BSSID match first */
+    /* 1. Exact BSSID match in active scan cache */
     if (Bssid != NULL && WlanDiagIsValidUnicastMac(Bssid)) {
         for (uint32_t i = 0U; i < limit; i++) {
             const brcm_bss_entry_t *e = &DevCtx->BssCache.entries[i];
             if (e->valid && RtlCompareMemory(e->bssid, Bssid, 6U) == 6U) {
+                if (OutExactBssid != NULL) {
+                    *OutExactBssid = TRUE;
+                }
                 return e;
+            }
+        }
+        /* 2. Exact BSSID match in persistent cross-scan cache (survives partial scans) */
+        if (DevCtx->BssCachePrev != NULL) {
+            uint32_t pLimit = (DevCtx->BssCachePrev->count < BRCM_MAX_SCAN_BSSS)
+                                  ? DevCtx->BssCachePrev->count
+                                  : BRCM_MAX_SCAN_BSSS;
+            for (uint32_t i = 0U; i < pLimit; i++) {
+                const brcm_bss_entry_t *e = &DevCtx->BssCachePrev->entries[i];
+                if (e->valid && RtlCompareMemory(e->bssid, Bssid, 6U) == 6U) {
+                    if (OutExactBssid != NULL) {
+                        *OutExactBssid = TRUE;
+                    }
+                    if (OutFromPrev != NULL) {
+                        *OutFromPrev = TRUE;
+                    }
+                    return e;
+                }
             }
         }
     }
 
-    /* 2. Strongest RSSI entry matching SSID */
+    /* 3. Strongest RSSI entry matching SSID in active scan cache */
     if (Ssid != NULL && SsidLen > 0U && SsidLen <= BRCM_MSGBUF_MAX_SSID_LEN) {
         const brcm_bss_entry_t *best = NULL;
         for (uint32_t i = 0U; i < limit; i++) {
@@ -315,10 +549,40 @@ static const brcm_bss_entry_t *WlanFindCachedBssLocked(
                 }
             }
         }
-        return best;
+        if (best != NULL) {
+            return best;
+        }
+        /* 4. Strongest RSSI entry matching SSID in persistent cross-scan cache */
+        if (DevCtx->BssCachePrev != NULL) {
+            uint32_t pLimit = (DevCtx->BssCachePrev->count < BRCM_MAX_SCAN_BSSS)
+                                  ? DevCtx->BssCachePrev->count
+                                  : BRCM_MAX_SCAN_BSSS;
+            for (uint32_t i = 0U; i < pLimit; i++) {
+                const brcm_bss_entry_t *e = &DevCtx->BssCachePrev->entries[i];
+                if (e->valid && e->ssid_len == SsidLen &&
+                    RtlCompareMemory(e->ssid, Ssid, SsidLen) == SsidLen) {
+                    if (best == NULL || e->rssi > best->rssi) {
+                        best = e;
+                    }
+                }
+            }
+            if (best != NULL && OutFromPrev != NULL) {
+                *OutFromPrev = TRUE;
+            }
+            return best;
+        }
     }
 
     return NULL;
+}
+
+static const brcm_bss_entry_t *WlanFindCachedBssLocked(
+    _In_ PAPPLE_WLAN_DEVICE_CONTEXT DevCtx,
+    _In_reads_opt_(6) const UCHAR *Bssid,
+    _In_reads_opt_(SsidLen) const UCHAR *Ssid,
+    _In_ UINT8 SsidLen)
+{
+    return WlanFindCachedBssExLocked(DevCtx, Bssid, Ssid, SsidLen, NULL, NULL);
 }
 
 static VOID WlanEnsureTxFlowRingLocked(_In_ PAPPLE_WLAN_DEVICE_CONTEXT DevCtx)
@@ -801,6 +1065,10 @@ static VOID WlanTrackEapolTxLocked(
             DevCtx->EapolTxFirstKeyInfo = (ULONG)keyInfo;
         }
         DevCtx->EapolTxLastKeyInfo = (ULONG)keyInfo;
+        /* EAPOL-Key M4 (Secure=1, MIC=1, Pairwise=1, Ack=0, Install=0 -> 0x0308..0x030B) */
+        if ((keyInfo & 0x03C8U) == 0x0308U) {
+            DevCtx->EapolTxM4Count++;
+        }
     }
     DevCtx->DiagPublishRequested = TRUE;
 }
@@ -828,6 +1096,7 @@ static VOID WlanDiagPumpRxLocked(_In_ PAPPLE_WLAN_DEVICE_CONTEXT DevCtx)
                     rawLen <= (DevCtx->RxSlabBytes - slabOff)) {
                     const uint8_t *rxPtr = DevCtx->RxSlabVa + slabOff;
                     if (!WlanIngestWlEventLocked(DevCtx, rxPtr, rawLen, NULL)) {
+                        DevCtx->RxEatenDiagPump++;
                         /* NEVER drop early EAPOL M1 (0x888E) arriving while NetAdapterCx RxQueue
                          * is not yet created: buffer it for immediate replay once AssocIndicated! */
                         if (WlanTrackEapolRxLocked(DevCtx, rxPtr, rawLen)) {
@@ -1041,7 +1310,7 @@ typedef struct _WLAN_WPAIE_ARG {
 typedef struct _WLAN_ESCAN_ARG {
     const brcm_scan_params_t *Params;
     uint16_t                  SyncId;
-    bool                      UseV2;
+    uint8_t                   ScanVer;
 } WLAN_ESCAN_ARG;
 
 typedef struct _WLAN_JOIN_OP_ARG {
@@ -1075,7 +1344,64 @@ static brcm_status_t WlanSubmitEnableEvents(
 {
     UNREFERENCED_PARAMETER(Ctx);
     *OutTransId = 0U;
+    if (DevCtx->EventMsgsNegotiated) {
+        return brcm_msgbuf_enable_events_ex(&DevCtx->MsgBuf, 0U,
+                                            DevCtx->EventMsgsUseExt ? true : false,
+                                            DevCtx->EventMsgsLen, OutTransId);
+    }
     return brcm_msgbuf_enable_events(&DevCtx->MsgBuf, 0U, OutTransId);
+}
+
+typedef struct _WLAN_EVENTMSGS_ARG {
+    bool    UseExt;
+    uint8_t MaskLen;
+} WLAN_EVENTMSGS_ARG;
+
+static brcm_status_t WlanSubmitEnableEventsEx(
+    _In_ PAPPLE_WLAN_DEVICE_CONTEXT DevCtx,
+    _In_opt_ const VOID *Ctx,
+    _Out_ uint16_t *OutTransId)
+{
+    const WLAN_EVENTMSGS_ARG *arg = (const WLAN_EVENTMSGS_ARG *)Ctx;
+    *OutTransId = 0U;
+    if (arg == NULL) {
+        return BRCM_ERR_INVALID_ARG;
+    }
+    return brcm_msgbuf_enable_events_ex(&DevCtx->MsgBuf, 0U, arg->UseExt, arg->MaskLen, OutTransId);
+}
+
+/* Negotiate the firmware event-mask IOVAR once: legacy "event_msgs" (27B, WCC 20.x) first,
+ * then "event_msgs_ext" (BCM4388C2 FW 23.x returns BCME_UNSUPPORTED for event_msgs). */
+static VOID WlanSyncEnableEvents(_In_ PAPPLE_WLAN_DEVICE_CONTEXT DevCtx, _In_ ULONG TimeoutMs)
+{
+    int16_t fwSt = 0;
+    if (DevCtx->EventMsgsNegotiated) {
+        (void)WlanExecIoctlSync(DevCtx, WlanSubmitEnableEvents, NULL, TimeoutMs, &fwSt, NULL, 0U, NULL);
+        DevCtx->EventMsgsLastErr = (LONG)fwSt;
+        return;
+    }
+    static const WLAN_EVENTMSGS_ARG kTry[] = {
+        { false, 27U }, { true, 27U }, { true, 32U }, { true, 40U }, { true, 64U },
+        { false, 32U }, { false, 40U }
+    };
+    for (size_t i = 0U; i < ARRAYSIZE(kTry); i++) {
+        brcm_status_t st = WlanExecIoctlSync(DevCtx, WlanSubmitEnableEventsEx, &kTry[i],
+                                             TimeoutMs, &fwSt, NULL, 0U, NULL);
+        DevCtx->EventMsgsLastErr = (st == BRCM_OK) ? (LONG)fwSt : (LONG)st;
+        DevCtx->EventMsgsUseExt  = kTry[i].UseExt ? TRUE : FALSE;
+        DevCtx->EventMsgsLen     = kTry[i].MaskLen;
+        if (st == BRCM_OK && fwSt == 0) {
+            DevCtx->EventMsgsNegotiated = TRUE;
+            break;
+        }
+        if (st != BRCM_OK) {
+            break;
+        }
+    }
+    DbgPrintEx(DPFLTR_IHVNETWORK_ID, DPFLTR_INFO_LEVEL,
+               "AppleWlanBt: event mask negotiated=%u ext=%u len=%u err=%d\n",
+               (unsigned)DevCtx->EventMsgsNegotiated, (unsigned)DevCtx->EventMsgsUseExt,
+               (unsigned)DevCtx->EventMsgsLen, (int)DevCtx->EventMsgsLastErr);
 }
 
 static brcm_status_t WlanSubmitIovarU32(
@@ -1213,12 +1539,22 @@ static brcm_status_t WlanSubmitEscan(
     if (arg == NULL || arg->Params == NULL) {
         return BRCM_ERR_INVALID_ARG;
     }
-    return brcm_msgbuf_escan_start_ex(&DevCtx->MsgBuf,
-                                      0U,
-                                      arg->Params,
-                                      arg->SyncId,
-                                      arg->UseV2,
-                                      OutTransId);
+    return brcm_msgbuf_escan_start_ver(&DevCtx->MsgBuf,
+                                       0U,
+                                       arg->Params,
+                                       arg->SyncId,
+                                       arg->ScanVer,
+                                       OutTransId);
+}
+
+static brcm_status_t WlanSubmitGetScanVer(
+    _In_ PAPPLE_WLAN_DEVICE_CONTEXT DevCtx,
+    _In_opt_ const VOID *Ctx,
+    _Out_ uint16_t *OutTransId)
+{
+    UNREFERENCED_PARAMETER(Ctx);
+    *OutTransId = 0U;
+    return brcm_msgbuf_cmd_get_scan_ver(&DevCtx->MsgBuf, 0U, OutTransId);
 }
 
 static brcm_status_t WlanSubmitGetJoinVer(
@@ -1229,6 +1565,74 @@ static brcm_status_t WlanSubmitGetJoinVer(
     UNREFERENCED_PARAMETER(Ctx);
     *OutTransId = 0U;
     return brcm_msgbuf_cmd_get_join_ver(&DevCtx->MsgBuf, 0U, OutTransId);
+}
+
+static brcm_status_t WlanExecEscanWithNegotiation(
+    _In_ PAPPLE_WLAN_DEVICE_CONTEXT DevCtx,
+    _In_ const brcm_scan_params_t *ScanParams,
+    _In_ uint16_t SyncId,
+    _Out_ int16_t *OutFwStatus)
+{
+    *OutFwStatus = 0;
+
+    uint8_t order[5];
+    size_t count = 0U;
+
+    if (DevCtx->NegotiatedScanVer >= BRCM_ESCAN_REQ_VERSION_V1 &&
+        DevCtx->NegotiatedScanVer <= BRCM_ESCAN_REQ_VERSION_V4) {
+        order[count++] = DevCtx->NegotiatedScanVer;
+    }
+
+    static const uint8_t kOrder4388[4] = {
+        BRCM_ESCAN_REQ_VERSION_V4,
+        BRCM_ESCAN_REQ_VERSION_V3,
+        BRCM_ESCAN_REQ_VERSION_V2,
+        BRCM_ESCAN_REQ_VERSION_V1
+    };
+    static const uint8_t kOrderDefault[4] = {
+        BRCM_ESCAN_REQ_VERSION_V2,
+        BRCM_ESCAN_REQ_VERSION_V3,
+        BRCM_ESCAN_REQ_VERSION_V4,
+        BRCM_ESCAN_REQ_VERSION_V1
+    };
+    const uint8_t *fallback = (DevCtx->BrcmDev.chip_id == BRCM_CHIP_ID_4388)
+                                  ? kOrder4388
+                                  : kOrderDefault;
+    for (size_t i = 0U; i < 4U; i++) {
+        BOOLEAN seen = FALSE;
+        for (size_t j = 0U; j < count; j++) {
+            if (order[j] == fallback[i]) {
+                seen = TRUE;
+                break;
+            }
+        }
+        if (!seen && count < ARRAYSIZE(order)) {
+            order[count++] = fallback[i];
+        }
+    }
+
+    brcm_status_t st = BRCM_ERR_HW_FAULT;
+    int16_t fwSt = 0;
+    for (size_t i = 0U; i < count; i++) {
+        WLAN_ESCAN_ARG escanArg;
+        escanArg.Params  = ScanParams;
+        escanArg.SyncId  = SyncId;
+        escanArg.ScanVer = order[i];
+        st = WlanExecIoctlSync(DevCtx, WlanSubmitEscan, &escanArg,
+                               APPLE_WLAN_SYNC_IOCTL_MS, &fwSt,
+                               NULL, 0U, NULL);
+        if (st == BRCM_OK && fwSt == 0) {
+            DevCtx->NegotiatedScanVer = order[i];
+            break;
+        }
+        if (st != BRCM_OK ||
+            (fwSt != BRCM_BCME_VERSION && fwSt != BRCM_BCME_BADLEN)) {
+            break;
+        }
+    }
+
+    *OutFwStatus = fwSt;
+    return st;
 }
 
 static brcm_status_t WlanSubmitJoinOp(
@@ -1621,8 +2025,7 @@ static brcm_status_t WlanSyncSetRadioState(
         (void)WlanSyncIovarSetU32(DevCtx, "mpc", 0U, APPLE_WLAN_STARTUP_IOCTL_MS, &fwSt);
         st = WlanExecIoctlSync(DevCtx, WlanSubmitSetWlcUp, NULL, 1000U, &fwSt, NULL, 0U, NULL);
         if (st == BRCM_OK) {
-            (void)WlanExecIoctlSync(DevCtx, WlanSubmitEnableEvents, NULL,
-                                    APPLE_WLAN_STARTUP_IOCTL_MS, &fwSt, NULL, 0U, NULL);
+            WlanSyncEnableEvents(DevCtx, APPLE_WLAN_STARTUP_IOCTL_MS);
             WdfSpinLockAcquire(DevCtx->HwLock);
             DevCtx->RadioOn        = TRUE;
             DevCtx->RadioBroughtUp = TRUE;
@@ -1723,8 +2126,7 @@ static VOID WlanConfigureFirmwareAfterInit(_In_ PAPPLE_WLAN_DEVICE_CONTEXT DevCt
 
     WlanLoadConfigurablePolicies(DevCtx);
 
-    (void)WlanExecIoctlSync(DevCtx, WlanSubmitEnableEvents, NULL,
-                            APPLE_WLAN_STARTUP_IOCTL_MS, &fwSt, NULL, 0U, NULL);
+    WlanSyncEnableEvents(DevCtx, APPLE_WLAN_STARTUP_IOCTL_MS);
     (void)WlanExecIoctlSync(DevCtx, WlanSubmitSetInfra, &infraOn,
                             APPLE_WLAN_STARTUP_IOCTL_MS, &fwSt, NULL, 0U, NULL);
     WlanApplyRoamPolicySync(DevCtx);
@@ -1748,8 +2150,9 @@ static VOID WlanConfigureFirmwareAfterInit(_In_ PAPPLE_WLAN_DEVICE_CONTEXT DevCt
     (void)WlanSyncIovarSetU32(DevCtx, "amsdu", 1U, APPLE_WLAN_STARTUP_IOCTL_MS, &fwSt);
 
     /* Negotiate firmware "join_ver" IOVAR (default 0 = 70B ext_join v0, as used by Apple M2
-     * BCM4387 20.96.31.0.8.7.148; ONLY upgrade to 1 if firmware explicitly returns major == 1). */
+     * BCM4387 20.96.31.0.8.7.148; upgrade to 1 or 2 if firmware explicitly reports it). */
     DevCtx->NegotiatedJoinVer = 0U;
+    DevCtx->JoinVerRaw = 0U;
     {
         UCHAR joinVerResp[16];
         uint16_t joinVerRespLen = 0U;
@@ -1764,6 +2167,12 @@ static VOID WlanConfigureFirmwareAfterInit(_In_ PAPPLE_WLAN_DEVICE_CONTEXT DevCt
                                                sizeof(joinVerResp),
                                                &joinVerRespLen);
         if (jvSt == BRCM_OK) {
+            DevCtx->JoinVerRaw = (joinVerFwSt != 0)
+                                     ? (ULONG)(LONG)joinVerFwSt
+                                     : ((((ULONG)joinVerRespLen & 0xFFU) << 24) |
+                                        (((ULONG)joinVerResp[4]) << 16) |
+                                        (((ULONG)joinVerResp[2]) << 8) |
+                                        ((ULONG)joinVerResp[0]));
             DevCtx->NegotiatedJoinVer = brcm_msgbuf_parse_join_ver(joinVerFwSt,
                                                                    joinVerResp,
                                                                    (size_t)joinVerRespLen);
@@ -1772,6 +2181,39 @@ static VOID WlanConfigureFirmwareAfterInit(_In_ PAPPLE_WLAN_DEVICE_CONTEXT DevCt
                    "AppleWlanBt: join_ver query st=%d fw=%d len=%u -> NegotiatedJoinVer=%u\n",
                    (int)jvSt, (int)joinVerFwSt, (unsigned)joinVerRespLen,
                    (unsigned)DevCtx->NegotiatedJoinVer);
+    }
+
+    /* Negotiate firmware "scan_ver" IOVAR (1..4; BCM4388C2 FW 23.10 requires v3/v4). */
+    DevCtx->NegotiatedScanVer = 0U;
+    DevCtx->ScanVerRaw = 0U;
+    {
+        UCHAR scanVerResp[16];
+        uint16_t scanVerRespLen = 0U;
+        int16_t scanVerFwSt = 0;
+        RtlZeroMemory(scanVerResp, sizeof(scanVerResp));
+        brcm_status_t svSt = WlanExecIoctlSync(DevCtx,
+                                               WlanSubmitGetScanVer,
+                                               NULL,
+                                               APPLE_WLAN_STARTUP_IOCTL_MS,
+                                               &scanVerFwSt,
+                                               scanVerResp,
+                                               sizeof(scanVerResp),
+                                               &scanVerRespLen);
+        if (svSt == BRCM_OK) {
+            DevCtx->ScanVerRaw = (scanVerFwSt != 0)
+                                     ? (ULONG)(LONG)scanVerFwSt
+                                     : ((((ULONG)scanVerRespLen & 0xFFU) << 24) |
+                                        (((ULONG)scanVerResp[4]) << 16) |
+                                        (((ULONG)scanVerResp[2]) << 8) |
+                                        ((ULONG)scanVerResp[0]));
+            DevCtx->NegotiatedScanVer = brcm_msgbuf_parse_scan_ver(scanVerFwSt,
+                                                                   scanVerResp,
+                                                                   (size_t)scanVerRespLen);
+        }
+        DbgPrintEx(DPFLTR_IHVNETWORK_ID, DPFLTR_INFO_LEVEL,
+                   "AppleWlanBt: scan_ver query st=%d fw=%d len=%u -> NegotiatedScanVer=%u\n",
+                   (int)svSt, (int)scanVerFwSt, (unsigned)scanVerRespLen,
+                   (unsigned)DevCtx->NegotiatedScanVer);
     }
 }
 
@@ -2062,10 +2504,16 @@ static VOID WlanEmitAssocResultPassive(
     brcm_wdi_assoc_ies_t assocIes;
     RtlZeroMemory(&assocIes, sizeof(assocIes));
 
+    BOOLEAN cachedExactBssid = FALSE;
+    BOOLEAN cachedFromPrev = FALSE;
+    BOOLEAN cachedFound = FALSE;
+
     WdfSpinLockAcquire(DevCtx->HwLock);
     effBand = DevCtx->ConnectedBand;
-    const brcm_bss_entry_t *cached = WlanFindCachedBssLocked(DevCtx, Bssid, Ssid, SsidLen);
+    const brcm_bss_entry_t *cached = WlanFindCachedBssExLocked(DevCtx, Bssid, Ssid, SsidLen,
+                                                               &cachedExactBssid, &cachedFromPrev);
     if (cached != NULL) {
+        cachedFound = TRUE;
         if (effChannel == 0U && cached->channel != 0U) {
             effChannel = cached->channel;
         }
@@ -2108,6 +2556,30 @@ static VOID WlanEmitAssocResultPassive(
     assocIes.assoc_resp_ies_len = assocRespIeLen;
     assocIes.negotiated_mfp     = DevCtx->NegotiatedMfp;
     assocIes.has_negotiated_mfp = true;
+    if (AuthAlgo != BRCM_WDI_AUTH_OPEN || CipherAlgo != BRCM_WDI_CIPHER_NONE) {
+        RtlCopyMemory(DevCtx->LastSecConnBssid, Bssid, 6U);
+        DevCtx->LastSecBcnMeta = (cachedExactBssid ? 0x80000000UL : 0UL) |
+                                 (cachedFound      ? 0x40000000UL : 0UL) |
+                                 (cachedFromPrev   ? 0x20000000UL : 0UL) |
+                                 (((ULONG)DevCtx->NegotiatedMfp & 0x0FU) << 20) |
+                                 ((ULONG)beaconIeLen & 0xFFFFUL);
+        WlanFormatSecurityIesHex((beaconIeLen > 0U) ? beaconIeCopy : NULL,
+                                 beaconIeLen,
+                                 DevCtx->LastSecBcnRsnHex,
+                                 sizeof(DevCtx->LastSecBcnRsnHex));
+        WlanFormatSecurityIesHex((assocReqIeLen > 0U) ? assocReqIeCopy : NULL,
+                                 assocReqIeLen,
+                                 DevCtx->LastSecReqRsnHex,
+                                 sizeof(DevCtx->LastSecReqRsnHex));
+        WlanFormatIeTagSummary((beaconIeLen > 0U) ? beaconIeCopy : NULL,
+                               beaconIeLen,
+                               DevCtx->LastSecBcnTags,
+                               sizeof(DevCtx->LastSecBcnTags));
+        WlanFormatBytesHex((beaconIeLen > 0U) ? beaconIeCopy : NULL,
+                           beaconIeLen,
+                           DevCtx->LastSecBcnFullHex,
+                           sizeof(DevCtx->LastSecBcnFullHex));
+    }
     WdfSpinLockRelease(DevCtx->HwLock);
 
     const SIZE_T assocBufCap = 4096U;
@@ -2137,6 +2609,15 @@ static VOID WlanEmitAssocResultPassive(
                                                  assocTlvBuf,
                                                  assocBufCap,
                                                  &tlvLen) == BRCM_OK) {
+            if ((AuthAlgo != BRCM_WDI_AUTH_OPEN || CipherAlgo != BRCM_WDI_CIPHER_NONE) &&
+                tlvLen >= 66U) {
+                /* Outer ASSOC_RESULT hdr(4) + BSSID TLV(10) + PARAMS TLV hdr(4) + params(48) */
+                WdfSpinLockAcquire(DevCtx->HwLock);
+                WlanFormatBytesHex(assocTlvBuf + 18U, 48U,
+                                   DevCtx->LastSecAssocParamsHex,
+                                   sizeof(DevCtx->LastSecAssocParamsHex));
+                WdfSpinLockRelease(DevCtx->HwLock);
+            }
             WlanSendWdiIndication(DevCtx,
                                   WDI_INDICATION_ASSOCIATION_RESULT,
                                   PortId,
@@ -2299,6 +2780,16 @@ static brcm_status_t WlanExecConnectSequencePassive(
         DevCtx->EapolTxFirstKeyInfo   = 0UL;
         DevCtx->EapolRxLastKeyInfo    = 0UL;
         DevCtx->EapolTxLastKeyInfo    = 0UL;
+        DevCtx->EapolTxM4Count        = 0UL;
+        DevCtx->AddKeyWaitMs          = 0UL;
+        RtlZeroMemory(DevCtx->LastSecTargetBssid, sizeof(DevCtx->LastSecTargetBssid));
+        if (Conn->has_bssid) {
+            RtlCopyMemory(DevCtx->LastSecTargetBssid, Conn->bssid, 6U);
+        }
+        RtlZeroMemory(DevCtx->LastSecConnBssid, sizeof(DevCtx->LastSecConnBssid));
+        DevCtx->LastSecBcnMeta = 0UL;
+        RtlZeroMemory(DevCtx->LastSecBcnRsnHex, sizeof(DevCtx->LastSecBcnRsnHex));
+        RtlZeroMemory(DevCtx->LastSecReqRsnHex, sizeof(DevCtx->LastSecReqRsnHex));
         RtlZeroMemory(DevCtx->LastSecConnectSsid, sizeof(DevCtx->LastSecConnectSsid));
         DevCtx->LastSecConnectSsidLen = DevCtx->LastConnectSsidLen;
         if (DevCtx->LastSecConnectSsidLen > 0U) {
@@ -2474,7 +2965,8 @@ static brcm_status_t WlanExecConnectSequencePassive(
         }
 
         if (negotiatedVer == 0U && st == BRCM_OK && fwSt != 0 && v0VerMismatch) {
-            static const brcm_join_op_kind_t kV1Fallback[2] = {
+            static const brcm_join_op_kind_t kV1Fallback[3] = {
+                BRCM_JOIN_OP_EXT_V2_ALLCH,
                 BRCM_JOIN_OP_EXT_V1_ALLCH,
                 BRCM_JOIN_OP_SSID_V1
             };
@@ -2818,6 +3310,7 @@ VOID AppleWlanEvtWdiWorkItem(WDFWORKITEM WorkItem)
             }
 
             uint16_t syncId = 0U;
+            WlanEnsureBssCachePrevPassive(devCtx);
             WdfSpinLockAcquire(devCtx->HwLock);
             devCtx->LastScanParams      = entry->u.Scan;
             devCtx->ScanV1FallbackTried = FALSE;
@@ -2826,25 +3319,13 @@ VOID AppleWlanEvtWdiWorkItem(WDFWORKITEM WorkItem)
                 devCtx->NextScanSyncId = 1U;
             }
             syncId = devCtx->NextScanSyncId;
+            WlanMergeBssCacheIntoPrevLocked(devCtx);
             brcm_bss_cache_reset(&devCtx->BssCache, syncId);
             devCtx->LastIndicatedBssCount = 0U;
             WdfSpinLockRelease(devCtx->HwLock);
 
-            WLAN_ESCAN_ARG escanArg;
-            escanArg.Params = &entry->u.Scan;
-            escanArg.SyncId = syncId;
-            escanArg.UseV2  = true;
-
             int16_t fwSt = 0;
-            brcm_status_t st = WlanExecIoctlSync(devCtx, WlanSubmitEscan, &escanArg,
-                                                 APPLE_WLAN_SYNC_IOCTL_MS, &fwSt,
-                                                 NULL, 0U, NULL);
-            if (st == BRCM_OK && fwSt == BRCM_BCME_VERSION) {
-                escanArg.UseV2 = false;
-                st = WlanExecIoctlSync(devCtx, WlanSubmitEscan, &escanArg,
-                                       APPLE_WLAN_SYNC_IOCTL_MS, &fwSt,
-                                       NULL, 0U, NULL);
-            }
+            brcm_status_t st = WlanExecEscanWithNegotiation(devCtx, &entry->u.Scan, syncId, &fwSt);
 
             if (st != BRCM_OK || fwSt != 0) {
                 /* Firmware rejected escan — fail scan M4 cleanly without waiting for watchdog */
@@ -3020,6 +3501,9 @@ VOID AppleWlanEvtWdiWorkItem(WDFWORKITEM WorkItem)
                     devCtx->AssocIndicated = TRUE;
                 }
                 rxQ = devCtx->RxQueue;
+                if (devCtx->RxQueueCancelled) {
+                    rxQ = WDF_NO_HANDLE;
+                }
                 WdfSpinLockRelease(devCtx->HwLock);
 
                 WlanNotifyAllTxQueues(devCtx);
@@ -3049,6 +3533,56 @@ VOID AppleWlanEvtWdiWorkItem(WDFWORKITEM WorkItem)
         case APPLE_WLAN_WORK_ADD_CIPHER_KEYS: {
             NDIS_STATUS keyWdiStatus = NDIS_STATUS_SUCCESS;
             UCHAR connBssid[6];
+            BOOLEAN hasPairwiseAdd = FALSE;
+            for (size_t k = 0U; k < entry->KeyCount && k < APPLE_WLAN_MAX_WDI_KEYS; k++) {
+                if (!entry->u.Keys[k].is_delete && entry->u.Keys[k].is_pairwise) {
+                    hasPairwiseAdd = TRUE;
+                    break;
+                }
+            }
+
+            if (hasPairwiseAdd) {
+                /*
+                 * Broadcom brcmf_netdev_wait_pend8021x equivalent:
+                 * Windows nwifi.sys submits unencrypted EAPOL M4 to NetTxQueue and
+                 * immediately issues WDI_SET_ADD_CIPHER_KEYS (PTK) in the exact same
+                 * millisecond. Without waiting for M4 to be submitted, completed via
+                 * D2H_TX_STATUS, and transmitted on the air, H2D control iovar "wsec_key"
+                 * overtakes M4 in firmware, causing BCM4388 to encrypt/drop M4 and the AP
+                 * to flood M3 retries followed by DEAUTH Reason 2 (PREV_AUTH_NOT_VALID).
+                 */
+                WlanNotifyAllTxQueues(devCtx);
+                ULONG waitedMs = 0U;
+                for (ULONG step = 0U; step < 60U; step++) { /* up to 120 ms */
+                    UINT32 inFlight = 0U;
+                    ULONG  m4Seen   = 0U;
+                    WdfSpinLockAcquire(devCtx->HwLock);
+                    WlanReapTxCompletionsLocked(devCtx);
+                    m4Seen = devCtx->EapolTxM4Count;
+                    for (UINT32 s = 0U; s < APPLE_WLAN_TX_POOL_COUNT; s++) {
+                        if (devCtx->TxSlotBusy[s]) {
+                            inFlight++;
+                        }
+                    }
+                    WdfSpinLockRelease(devCtx->HwLock);
+
+                    if (m4Seen > 0U && inFlight == 0U) {
+                        break;
+                    }
+                    if (waitedMs >= 50U && inFlight == 0U) {
+                        break;
+                    }
+                    WlanDiagSleepMs(2U);
+                    waitedMs += 2U;
+                }
+                /* Allow BCM4388 MAC FIFO + over-the-air 802.11 ACK for M4 to finish */
+                WlanDiagSleepMs(35U);
+                waitedMs += 35U;
+                WdfSpinLockAcquire(devCtx->HwLock);
+                devCtx->AddKeyWaitMs = waitedMs;
+                WdfSpinLockRelease(devCtx->HwLock);
+            }
+
             WdfSpinLockAcquire(devCtx->HwLock);
             RtlCopyMemory(connBssid, devCtx->ConnectedBssid, 6U);
             WdfSpinLockRelease(devCtx->HwLock);
@@ -3897,6 +4431,7 @@ VOID AppleWlanDiagEvtIoDeviceControl(
             }
 
             uint16_t syncId = 0U;
+            WlanEnsureBssCachePrevPassive(devCtx);
             WdfSpinLockAcquire(devCtx->HwLock);
             WlanDrainControlCompletionsLocked(devCtx, 0U, NULL);
             devCtx->NextScanSyncId++;
@@ -3904,25 +4439,13 @@ VOID AppleWlanDiagEvtIoDeviceControl(
                 devCtx->NextScanSyncId = 1U;
             }
             syncId = devCtx->NextScanSyncId;
+            WlanMergeBssCacheIntoPrevLocked(devCtx);
             brcm_bss_cache_reset(&devCtx->BssCache, syncId);
             devCtx->LastIndicatedBssCount = 0U;
             WdfSpinLockRelease(devCtx->HwLock);
 
-            WLAN_ESCAN_ARG escanArg;
-            escanArg.Params = &scan;
-            escanArg.SyncId = syncId;
-            escanArg.UseV2  = true;
-
             int16_t fwSt = 0;
-            brcm_status_t st = WlanExecIoctlSync(devCtx, WlanSubmitEscan, &escanArg,
-                                                 APPLE_WLAN_SYNC_IOCTL_MS, &fwSt,
-                                                 NULL, 0U, NULL);
-            if (st == BRCM_OK && fwSt == BRCM_BCME_VERSION) {
-                escanArg.UseV2 = false;
-                st = WlanExecIoctlSync(devCtx, WlanSubmitEscan, &escanArg,
-                                       APPLE_WLAN_SYNC_IOCTL_MS, &fwSt,
-                                       NULL, 0U, NULL);
-            }
+            brcm_status_t st = WlanExecEscanWithNegotiation(devCtx, &scan, syncId, &fwSt);
 
             if (st != BRCM_OK) {
                 out->status = (int32_t)BrcmStatusToNtStatus(st);
@@ -3943,7 +4466,9 @@ VOID AppleWlanDiagEvtIoDeviceControl(
 
                     WdfSpinLockAcquire(devCtx->HwLock);
                     WlanDrainControlCompletionsLocked(devCtx, 0U, NULL);
-                    WlanDiagPumpRxLocked(devCtx);
+                    if (devCtx->RxQueue == WDF_NO_HANDLE) {
+                        WlanDiagPumpRxLocked(devCtx);
+                    }
                     scanComplete = devCtx->BssCache.scan_complete ? TRUE : FALSE;
                     WdfSpinLockRelease(devCtx->HwLock);
 
@@ -4110,7 +4635,9 @@ VOID AppleWlanDiagEvtIoDeviceControl(
 
                     WdfSpinLockAcquire(devCtx->HwLock);
                     WlanDrainControlCompletionsLocked(devCtx, 0U, NULL);
-                    WlanDiagPumpRxLocked(devCtx);
+                    if (devCtx->RxQueue == WDF_NO_HANDLE) {
+                        WlanDiagPumpRxLocked(devCtx);
+                    }
                     if ((devCtx->Connected && devCtx->LinkUp) || devCtx->AssocFailed) {
                         done = TRUE;
                     }
@@ -4272,9 +4799,10 @@ static void WlanBusBar2WriteBlock(void *ctx, uint32_t offset, const void *src, s
             pos += 4U;
         }
         if (pos < len && ((size_t)offset + pos + 4U) <= (size_t)devCtx->Bar2.Length) {
-            ULONG orig = READ_REGISTER_ULONG((volatile ULONG *)(devCtx->Bar2.VirtBase + offset + pos));
-            UCHAR tail[4];
-            brcm_put_le32(tail, (uint32_t)orig);
+            /* Zero-pad <4-byte firmware/RAM tail without issuing a non-posted BAR2 read
+             * (matches brcm_tcm_write; avoids external abort on warm PnP restart after
+             * ~1.85 MiB of posted BAR2 writes on BCM4388C2). */
+            UCHAR tail[4] = { 0U, 0U, 0U, 0U };
             for (SIZE_T i = 0U; i < (len - pos); i++) {
                 tail[i] = srcBytes[pos + i];
             }
@@ -4494,6 +5022,19 @@ static VOID WlanPublishDiagRegistry(_In_ PAPPLE_WLAN_DEVICE_CONTEXT DevCtx)
     DECLARE_CONST_UNICODE_STRING(uJoinVer,     L"WlanConnectJoinVer");
     DECLARE_CONST_UNICODE_STRING(uJoinErr,     L"WlanConnectJoinErr");
     DECLARE_CONST_UNICODE_STRING(uJoinVerNeg,  L"WlanJoinVerNegotiated");
+    DECLARE_CONST_UNICODE_STRING(uScanVerNeg,  L"WlanScanVerNegotiated");
+    DECLARE_CONST_UNICODE_STRING(uJoinVerRaw,  L"WlanJoinVerRaw");
+    DECLARE_CONST_UNICODE_STRING(uScanVerRaw,  L"WlanScanVerRaw");
+    DECLARE_CONST_UNICODE_STRING(uEvtMsgsMode, L"WlanEventMsgsMode");
+    DECLARE_CONST_UNICODE_STRING(uEvtMsgsErr,  L"WlanEventMsgsErr");
+    DECLARE_CONST_UNICODE_STRING(uRxAdvCalls,  L"WlanRxAdvanceCalls");
+    DECLARE_CONST_UNICODE_STRING(uRxReapAdv,   L"WlanRxReapedAdvance");
+    DECLARE_CONST_UNICODE_STRING(uRxDropNoAs,  L"WlanRxDroppedNoAssoc");
+    DECLARE_CONST_UNICODE_STRING(uRxDiagEat,   L"WlanRxEatenDiagPump");
+    DECLARE_CONST_UNICODE_STRING(uRxEmitFail,  L"WlanRxEmitFail");
+    DECLARE_CONST_UNICODE_STRING(uRxNoSpace,   L"WlanRxNoRingSpace");
+    DECLARE_CONST_UNICODE_STRING(uRxBadPkt,    L"WlanRxBadPktId");
+    DECLARE_CONST_UNICODE_STRING(uRxState,     L"WlanRxState");
     DECLARE_CONST_UNICODE_STRING(uLastAssocSt, L"WlanLastAssocStatus");
     DECLARE_CONST_UNICODE_STRING(uKeysInst,    L"WlanKeysInstalled");
     DECLARE_CONST_UNICODE_STRING(uFlowReady,   L"WlanFlowRingReady");
@@ -4520,6 +5061,8 @@ static VOID WlanPublishDiagRegistry(_In_ PAPPLE_WLAN_DEVICE_CONTEXT DevCtx)
     DECLARE_CONST_UNICODE_STRING(uFwQuirks,      L"WlanFwQuirkPatches");
     DECLARE_CONST_UNICODE_STRING(uEapolRxCnt,    L"WlanEapolRxCount");
     DECLARE_CONST_UNICODE_STRING(uEapolTxCnt,    L"WlanEapolTxCount");
+    DECLARE_CONST_UNICODE_STRING(uEapolTxM4Cnt,  L"WlanEapolTxM4Count");
+    DECLARE_CONST_UNICODE_STRING(uAddKeyWaitMs,  L"WlanAddKeyWaitMs");
     DECLARE_CONST_UNICODE_STRING(uEapolRxKey1,   L"WlanEapolRxFirstKeyInfo");
     DECLARE_CONST_UNICODE_STRING(uEapolTxKey1,   L"WlanEapolTxFirstKeyInfo");
     DECLARE_CONST_UNICODE_STRING(uEapolRxKeyL,   L"WlanEapolRxLastKeyInfo");
@@ -4533,6 +5076,14 @@ static VOID WlanPublishDiagRegistry(_In_ PAPPLE_WLAN_DEVICE_CONTEXT DevCtx)
     DECLARE_CONST_UNICODE_STRING(uSecWpaIeLen,   L"WlanLastSecWpaIeLen");
     DECLARE_CONST_UNICODE_STRING(uSecReqIeLen,   L"WlanLastSecAssocReqIeLen");
     DECLARE_CONST_UNICODE_STRING(uSecRespIeLen,  L"WlanLastSecAssocRespIeLen");
+    DECLARE_CONST_UNICODE_STRING(uSecTgtBssid,   L"WlanSecTargetBssid");
+    DECLARE_CONST_UNICODE_STRING(uSecConnBssid,  L"WlanSecConnBssid");
+    DECLARE_CONST_UNICODE_STRING(uSecBcnMeta,    L"WlanSecBcnMeta");
+    DECLARE_CONST_UNICODE_STRING(uSecBcnRsnHex,  L"WlanSecBcnRsnHex");
+    DECLARE_CONST_UNICODE_STRING(uSecReqRsnHex,  L"WlanSecReqRsnHex");
+    DECLARE_CONST_UNICODE_STRING(uSecBcnTags,    L"WlanSecBcnTags");
+    DECLARE_CONST_UNICODE_STRING(uSecBcnFullHex, L"WlanSecBcnFullHex");
+    DECLARE_CONST_UNICODE_STRING(uSecAssocParms, L"WlanSecAssocParamsHex");
     DECLARE_CONST_UNICODE_STRING(uWsecKeyErr,    L"WlanWsecKeyLastErr");
     DECLARE_CONST_UNICODE_STRING(uWsecKeyOk,     L"WlanWsecKeyCountOk");
     DECLARE_CONST_UNICODE_STRING(uWsecKeyFail,   L"WlanWsecKeyCountFail");
@@ -4554,7 +5105,7 @@ static VOID WlanPublishDiagRegistry(_In_ PAPPLE_WLAN_DEVICE_CONTEXT DevCtx)
     ULONG mbInt = 0U, mbMask = 0U;
     ULONG flags = 0U;
     ULONG connStepMask = 0U, joinVer = 0U, joinErr = 0U, keysInst = 0U, flowReady = 0U;
-    ULONG joinVerNeg = 0U, lastAssocSt = 0U;
+    ULONG joinVerNeg = 0U, scanVerNeg = 0U, joinVerRaw = 0U, scanVerRaw = 0U, lastAssocSt = 0U;
     ULONG txSub = 0U, txCmp = 0U, txNative = 0U, txDrop = 0U;
     ULONG rxDeliv = 0U, rxNative = 0U;
     ULONG frCreateOk = 0U, frDeleteOk = 0U;
@@ -4565,8 +5116,12 @@ static VOID WlanPublishDiagRegistry(_In_ PAPPLE_WLAN_DEVICE_CONTEXT DevCtx)
     ULONG eapolRxKey1 = 0U, eapolTxKey1 = 0U, eapolRxKeyL = 0U, eapolTxKeyL = 0U;
     ULONG eapolRxDrop = 0U, eapolRxBuf = 0U;
     ULONG secWsec = 0U, secWpaAuth = 0U, secMfp = 0U, secWpaIeLen = 0U;
-    ULONG secReqIeLen = 0U, secRespIeLen = 0U;
+    ULONG secReqIeLen = 0U, secRespIeLen = 0U, secBcnMeta = 0U;
     ULONG wsecKeyErr = 0U, wsecKeyOk = 0U, wsecKeyFail = 0U;
+    UCHAR secTgtBssid[6];
+    UCHAR secConnBssid[6];
+    char secBcnRsnHex[160];
+    char secReqRsnHex[160];
     UCHAR connSsid[BRCM_MSGBUF_MAX_SSID_LEN + 1U];
     UINT8 connSsidLen = 0U;
     UCHAR secSsid[BRCM_MSGBUF_MAX_SSID_LEN + 1U];
@@ -4574,6 +5129,10 @@ static VOID WlanPublishDiagRegistry(_In_ PAPPLE_WLAN_DEVICE_CONTEXT DevCtx)
     char failIovar[24];
     char lastIoctlIovar[24];
     char connStepName[24];
+    RtlZeroMemory(secTgtBssid, sizeof(secTgtBssid));
+    RtlZeroMemory(secConnBssid, sizeof(secConnBssid));
+    RtlZeroMemory(secBcnRsnHex, sizeof(secBcnRsnHex));
+    RtlZeroMemory(secReqRsnHex, sizeof(secReqRsnHex));
     RtlZeroMemory(connSsid, sizeof(connSsid));
     RtlZeroMemory(secSsid, sizeof(secSsid));
     RtlZeroMemory(failIovar, sizeof(failIovar));
@@ -4606,6 +5165,9 @@ static VOID WlanPublishDiagRegistry(_In_ PAPPLE_WLAN_DEVICE_CONTEXT DevCtx)
     joinVer      = DevCtx->ConnectJoinVer;
     joinErr      = (ULONG)DevCtx->ConnectJoinErr;
     joinVerNeg   = (ULONG)DevCtx->NegotiatedJoinVer;
+    scanVerNeg   = (ULONG)DevCtx->NegotiatedScanVer;
+    joinVerRaw   = DevCtx->JoinVerRaw;
+    scanVerRaw   = DevCtx->ScanVerRaw;
     lastAssocSt  = (ULONG)DevCtx->AssocStatus;
     keysInst     = DevCtx->KeysInstalledCount;
     txSub        = DevCtx->TxSubmittedCount;
@@ -4638,6 +5200,13 @@ static VOID WlanPublishDiagRegistry(_In_ PAPPLE_WLAN_DEVICE_CONTEXT DevCtx)
     secWpaIeLen  = DevCtx->LastSecWpaIeLen;
     secReqIeLen  = DevCtx->LastSecAssocReqIeLen;
     secRespIeLen = DevCtx->LastSecAssocRespIeLen;
+    secBcnMeta   = DevCtx->LastSecBcnMeta;
+    RtlCopyMemory(secTgtBssid, DevCtx->LastSecTargetBssid, sizeof(secTgtBssid));
+    RtlCopyMemory(secConnBssid, DevCtx->LastSecConnBssid, sizeof(secConnBssid));
+    RtlCopyMemory(secBcnRsnHex, DevCtx->LastSecBcnRsnHex, sizeof(secBcnRsnHex));
+    RtlCopyMemory(secReqRsnHex, DevCtx->LastSecReqRsnHex, sizeof(secReqRsnHex));
+    secBcnRsnHex[sizeof(secBcnRsnHex) - 1U] = '\0';
+    secReqRsnHex[sizeof(secReqRsnHex) - 1U] = '\0';
     wsecKeyErr   = (ULONG)DevCtx->WsecKeyLastErr;
     wsecKeyOk    = DevCtx->WsecKeyCountOk;
     wsecKeyFail  = DevCtx->WsecKeyCountFail;
@@ -4691,6 +5260,28 @@ static VOID WlanPublishDiagRegistry(_In_ PAPPLE_WLAN_DEVICE_CONTEXT DevCtx)
     (void)WdfRegistryAssignULong(regKey, &uJoinVer,     joinVer);
     (void)WdfRegistryAssignULong(regKey, &uJoinErr,     joinErr);
     (void)WdfRegistryAssignULong(regKey, &uJoinVerNeg,  joinVerNeg);
+    (void)WdfRegistryAssignULong(regKey, &uScanVerNeg,  scanVerNeg);
+    (void)WdfRegistryAssignULong(regKey, &uJoinVerRaw,  joinVerRaw);
+    (void)WdfRegistryAssignULong(regKey, &uScanVerRaw,  scanVerRaw);
+    (void)WdfRegistryAssignULong(regKey, &uEvtMsgsMode,
+                                 ((ULONG)DevCtx->EventMsgsNegotiated << 16) |
+                                 ((ULONG)DevCtx->EventMsgsUseExt << 8) |
+                                 (ULONG)DevCtx->EventMsgsLen);
+    (void)WdfRegistryAssignULong(regKey, &uEvtMsgsErr, (ULONG)DevCtx->EventMsgsLastErr);
+    (void)WdfRegistryAssignULong(regKey, &uRxAdvCalls, DevCtx->RxAdvanceCalls);
+    (void)WdfRegistryAssignULong(regKey, &uRxReapAdv,  DevCtx->RxReapedAdvance);
+    (void)WdfRegistryAssignULong(regKey, &uRxDropNoAs, DevCtx->RxDroppedNoAssoc);
+    (void)WdfRegistryAssignULong(regKey, &uRxDiagEat,  DevCtx->RxEatenDiagPump);
+    (void)WdfRegistryAssignULong(regKey, &uRxEmitFail, DevCtx->RxEmitFail);
+    (void)WdfRegistryAssignULong(regKey, &uRxNoSpace,  DevCtx->RxNoRingSpace);
+    (void)WdfRegistryAssignULong(regKey, &uRxBadPkt,   DevCtx->RxBadPktId);
+    (void)WdfRegistryAssignULong(regKey, &uRxState,
+                                 ((DevCtx->RxQueue != WDF_NO_HANDLE) ? 0x1UL : 0UL) |
+                                 (DevCtx->RxQueueCancelled ? 0x10UL : 0UL) |
+                                 (DevCtx->AssocIndicated ? 0x2UL : 0UL) |
+                                 (DevCtx->Connected ? 0x4UL : 0UL) |
+                                 (DevCtx->LinkUp ? 0x8UL : 0UL) |
+                                 ((ULONG)DevCtx->EapolRxHold.count << 8));
     (void)WdfRegistryAssignULong(regKey, &uLastAssocSt, lastAssocSt);
     (void)WdfRegistryAssignULong(regKey, &uKeysInst,    keysInst);
     (void)WdfRegistryAssignULong(regKey, &uFlowReady,   flowReady);
@@ -4714,6 +5305,8 @@ static VOID WlanPublishDiagRegistry(_In_ PAPPLE_WLAN_DEVICE_CONTEXT DevCtx)
     (void)WdfRegistryAssignULong(regKey, &uFwQuirks,     fwQuirks);
     (void)WdfRegistryAssignULong(regKey, &uEapolRxCnt,   eapolRxCnt);
     (void)WdfRegistryAssignULong(regKey, &uEapolTxCnt,   eapolTxCnt);
+    (void)WdfRegistryAssignULong(regKey, &uEapolTxM4Cnt, DevCtx->EapolTxM4Count);
+    (void)WdfRegistryAssignULong(regKey, &uAddKeyWaitMs, DevCtx->AddKeyWaitMs);
     (void)WdfRegistryAssignULong(regKey, &uEapolRxKey1,  eapolRxKey1);
     (void)WdfRegistryAssignULong(regKey, &uEapolTxKey1,  eapolTxKey1);
     (void)WdfRegistryAssignULong(regKey, &uEapolRxKeyL,  eapolRxKeyL);
@@ -4726,9 +5319,113 @@ static VOID WlanPublishDiagRegistry(_In_ PAPPLE_WLAN_DEVICE_CONTEXT DevCtx)
     (void)WdfRegistryAssignULong(regKey, &uSecWpaIeLen,  secWpaIeLen);
     (void)WdfRegistryAssignULong(regKey, &uSecReqIeLen,  secReqIeLen);
     (void)WdfRegistryAssignULong(regKey, &uSecRespIeLen, secRespIeLen);
+    (void)WdfRegistryAssignULong(regKey, &uSecBcnMeta,   secBcnMeta);
     (void)WdfRegistryAssignULong(regKey, &uWsecKeyErr,   wsecKeyErr);
     (void)WdfRegistryAssignULong(regKey, &uWsecKeyOk,    wsecKeyOk);
     (void)WdfRegistryAssignULong(regKey, &uWsecKeyFail,  wsecKeyFail);
+    {
+        char macAscii[18];
+        WCHAR wideMac[18];
+        WlanFormatMacAscii(secTgtBssid, macAscii);
+        for (size_t mi = 0U; mi < 18U; mi++) {
+            wideMac[mi] = (WCHAR)(UCHAR)macAscii[mi];
+        }
+        UNICODE_STRING uMacVal;
+        uMacVal.Buffer        = wideMac;
+        uMacVal.Length        = (USHORT)(17U * sizeof(WCHAR));
+        uMacVal.MaximumLength = (USHORT)(18U * sizeof(WCHAR));
+        (void)WdfRegistryAssignUnicodeString(regKey, &uSecTgtBssid, &uMacVal);
+
+        WlanFormatMacAscii(secConnBssid, macAscii);
+        for (size_t mi = 0U; mi < 18U; mi++) {
+            wideMac[mi] = (WCHAR)(UCHAR)macAscii[mi];
+        }
+        (void)WdfRegistryAssignUnicodeString(regKey, &uSecConnBssid, &uMacVal);
+    }
+    if (secBcnRsnHex[0] != '\0') {
+        WCHAR wideHex[160];
+        size_t hn = 0U;
+        while (hn < 159U && secBcnRsnHex[hn] != '\0') {
+            wideHex[hn] = (WCHAR)(UCHAR)secBcnRsnHex[hn];
+            hn++;
+        }
+        wideHex[hn] = L'\0';
+        UNICODE_STRING uHexVal;
+        uHexVal.Buffer        = wideHex;
+        uHexVal.Length        = (USHORT)(hn * sizeof(WCHAR));
+        uHexVal.MaximumLength = (USHORT)((hn + 1U) * sizeof(WCHAR));
+        (void)WdfRegistryAssignUnicodeString(regKey, &uSecBcnRsnHex, &uHexVal);
+    }
+    if (secReqRsnHex[0] != '\0') {
+        WCHAR wideHex[160];
+        size_t hn = 0U;
+        while (hn < 159U && secReqRsnHex[hn] != '\0') {
+            wideHex[hn] = (WCHAR)(UCHAR)secReqRsnHex[hn];
+            hn++;
+        }
+        wideHex[hn] = L'\0';
+        UNICODE_STRING uHexVal;
+        uHexVal.Buffer        = wideHex;
+        uHexVal.Length        = (USHORT)(hn * sizeof(WCHAR));
+        uHexVal.MaximumLength = (USHORT)((hn + 1U) * sizeof(WCHAR));
+        (void)WdfRegistryAssignUnicodeString(regKey, &uSecReqRsnHex, &uHexVal);
+    }
+    {
+        /* Heap-allocated wide buffer for full Beacon IE dump (keeps kernel stack small) */
+        PWCHAR wideBig = (PWCHAR)ExAllocatePool2(POOL_FLAG_NON_PAGED,
+                                                 768U * sizeof(WCHAR),
+                                                 APPLE_WLAN_POOL_TAG);
+        if (wideBig != NULL) {
+            size_t n = 0U;
+            WdfSpinLockAcquire(DevCtx->HwLock);
+            while (n < 255U && DevCtx->LastSecBcnTags[n] != '\0') {
+                wideBig[n] = (WCHAR)(UCHAR)DevCtx->LastSecBcnTags[n];
+                n++;
+            }
+            WdfSpinLockRelease(DevCtx->HwLock);
+            if (n > 0U) {
+                wideBig[n] = L'\0';
+                UNICODE_STRING uVal;
+                uVal.Buffer        = wideBig;
+                uVal.Length        = (USHORT)(n * sizeof(WCHAR));
+                uVal.MaximumLength = (USHORT)((n + 1U) * sizeof(WCHAR));
+                (void)WdfRegistryAssignUnicodeString(regKey, &uSecBcnTags, &uVal);
+            }
+
+            n = 0U;
+            WdfSpinLockAcquire(DevCtx->HwLock);
+            while (n < 767U && DevCtx->LastSecBcnFullHex[n] != '\0') {
+                wideBig[n] = (WCHAR)(UCHAR)DevCtx->LastSecBcnFullHex[n];
+                n++;
+            }
+            WdfSpinLockRelease(DevCtx->HwLock);
+            if (n > 0U) {
+                wideBig[n] = L'\0';
+                UNICODE_STRING uVal;
+                uVal.Buffer        = wideBig;
+                uVal.Length        = (USHORT)(n * sizeof(WCHAR));
+                uVal.MaximumLength = (USHORT)((n + 1U) * sizeof(WCHAR));
+                (void)WdfRegistryAssignUnicodeString(regKey, &uSecBcnFullHex, &uVal);
+            }
+
+            n = 0U;
+            WdfSpinLockAcquire(DevCtx->HwLock);
+            while (n < 127U && DevCtx->LastSecAssocParamsHex[n] != '\0') {
+                wideBig[n] = (WCHAR)(UCHAR)DevCtx->LastSecAssocParamsHex[n];
+                n++;
+            }
+            WdfSpinLockRelease(DevCtx->HwLock);
+            if (n > 0U) {
+                wideBig[n] = L'\0';
+                UNICODE_STRING uVal;
+                uVal.Buffer        = wideBig;
+                uVal.Length        = (USHORT)(n * sizeof(WCHAR));
+                uVal.MaximumLength = (USHORT)((n + 1U) * sizeof(WCHAR));
+                (void)WdfRegistryAssignUnicodeString(regKey, &uSecAssocParms, &uVal);
+            }
+            ExFreePoolWithTag(wideBig, APPLE_WLAN_POOL_TAG);
+        }
+    }
     if (secSsidLen > 0U) {
         WCHAR wideSecSsid[BRCM_MSGBUF_MAX_SSID_LEN + 1U];
         for (UINT8 si = 0U; si < secSsidLen; si++) {
@@ -5035,7 +5732,7 @@ typedef struct _WLAN_REL_FILE_PROBE_CTX {
 static VOID WlanQueryRegStringAsciiOptional(
     _In_ WDFKEY Key,
     _In_ PCWSTR Name,
-    _Out_writes_(OutCap) char *OutAscii,
+    _Inout_updates_(OutCap) char *OutAscii,
     _In_ size_t OutCap)
 {
     UNICODE_STRING uName;
@@ -5168,6 +5865,8 @@ static NTSTATUS WlanBootChipFirmware(_In_ PAPPLE_WLAN_DEVICE_CONTEXT DevCtx)
 {
     PUCHAR rawFw = NULL;
     SIZE_T rawFwLen = 0;
+    PUCHAR rawSig = NULL;
+    SIZE_T rawSigLen = 0;
     PUCHAR rawNvramTxt = NULL;
     SIZE_T rawNvramTxtLen = 0;
     PUCHAR rawClm = NULL;
@@ -5304,6 +6003,15 @@ static NTSTATUS WlanBootChipFirmware(_In_ PAPPLE_WLAN_DEVICE_CONTEXT DevCtx)
                        nvFileStatus);
         }
 
+        probeCtx.MaxBytes   = APPLE_WLAN_MAX_SIG_BYTES;
+        probeCtx.OutBuf     = &rawSig;
+        probeCtx.OutLen     = &rawSigLen;
+        probeCtx.LastStatus = STATUS_OBJECT_NAME_NOT_FOUND;
+        (void)brcm_fw_find_4388_candidate(BRCM_FW_BLOB_WLAN_SIG, regCodename,
+                                          smbiosProduct, smbiosSku, acpiHint,
+                                          WlanProbeDriverRelativeFile, &probeCtx,
+                                          matchedPath, sizeof(matchedPath));
+
         probeCtx.MaxBytes   = APPLE_WLAN_MAX_CLM_BYTES;
         probeCtx.OutBuf     = &rawClm;
         probeCtx.OutLen     = &rawClmLen;
@@ -5378,6 +6086,8 @@ static NTSTATUS WlanBootChipFirmware(_In_ PAPPLE_WLAN_DEVICE_CONTEXT DevCtx)
     bundle.clm_len           = rawClmLen;
     bundle.txcap_data        = rawTxCap;
     bundle.txcap_len         = rawTxCapLen;
+    bundle.sig_data          = rawSig;
+    bundle.sig_len           = rawSigLen;
     bundle.nvram_scratch     = nvramScratch;
     bundle.nvram_scratch_cap = APPLE_WLAN_MAX_NVRAM_BYTES;
 
@@ -5391,11 +6101,12 @@ static NTSTATUS WlanBootChipFirmware(_In_ PAPPLE_WLAN_DEVICE_CONTEXT DevCtx)
     DevCtx->FwQuirkPatches = (bst == BRCM_OK) ? DevCtx->SharedInfo.quirk_patches : 0UL;
     DbgPrintEx(DPFLTR_IHVNETWORK_ID,
                (bst == BRCM_OK) ? DPFLTR_INFO_LEVEL : DPFLTR_WARNING_LEVEL,
-               "AppleWlanBt: FW boot chip=0x%04X/%u cpu=%u fw=%IuB nv=%IuB tcm=0x%X+0x%X bst=%d nt=0x%08X fwid=0x%08X shared=0x%08X quirks=0x%lX\n",
+               "AppleWlanBt: FW boot chip=0x%04X/%u cpu=%u fw=%IuB sig=%IuB nv=%IuB tcm=0x%X+0x%X bst=%d nt=0x%08X fwid=0x%08X shared=0x%08X quirks=0x%lX\n",
                DevCtx->BrcmDev.chip_id,
                DevCtx->BrcmDev.chip_rev,
                (unsigned)DevCtx->BrcmDev.cpu_type,
                rawFwLen,
+               rawSigLen,
                rawNvramTxtLen,
                DevCtx->BrcmDev.tcm_base,
                DevCtx->BrcmDev.tcm_size,
@@ -5436,6 +6147,9 @@ Exit:
     }
     if (rawNvramTxt != NULL) {
         ExFreePoolWithTag(rawNvramTxt, APPLE_WLAN_POOL_TAG);
+    }
+    if (rawSig != NULL) {
+        ExFreePoolWithTag(rawSig, APPLE_WLAN_POOL_TAG);
     }
     if (rawFw != NULL) {
         ExFreePoolWithTag(rawFw, APPLE_WLAN_POOL_TAG);
@@ -5777,9 +6491,11 @@ static NTSTATUS WlanRegisterWificxCapabilities(
     devCaps.NumRxStreams                = 2U;
     devCaps.NumTxStreams                = 2U;
     devCaps.BluetoothCoexistenceSupport = WDI_BLUETOOTH_COEXISTENCE_PERFORMANCE_MAINTAINED;
-    devCaps.ActionFramesSupported       = TRUE;
-    /* Enable full WPA3-SAE Commit/Confirm + external auth exchange */
-    devCaps.SAEAuthenticationSupported  = TRUE;
+    /* Keep SAE offload disabled on Apple Broadcom firmware (mgmt_tx returns BCME_UNSUPPORTED)
+     * so Windows 11 nwifi.sys uses standard WPA2-PSK (RSNA_PSK + CCMP + 802.11w MFP/BIP)
+     * without enforcing IEEE 802.11-2020 RSNXE strictness against WPA2 APs. */
+    devCaps.ActionFramesSupported       = FALSE;
+    devCaps.SAEAuthenticationSupported  = FALSE;
     status = WifiDeviceSetDeviceCapabilities(Device, &devCaps);
     if (!NT_SUCCESS(status)) {
         DbgPrintEx(DPFLTR_IHVNETWORK_ID, DPFLTR_WARNING_LEVEL,
@@ -5787,46 +6503,19 @@ static NTSTATUS WlanRegisterWificxCapabilities(
         return status;
     }
 
-    /* 2. Station (STA) Capabilities (WPA2, WPA3-SAE, WPA3-Ent, WPA3-Ent-192, OWE & modern ciphers) */
+    /* 2. Station (STA) Capabilities (verified WPA/WPA2/MFP baseline matching M2 5a521bd) */
     static DOT11_AUTH_CIPHER_PAIR kUnicastPairs[] = {
         { DOT11_AUTH_ALGO_80211_OPEN,    DOT11_CIPHER_ALGO_NONE },
         { DOT11_AUTH_ALGO_WPA_PSK,       DOT11_CIPHER_ALGO_TKIP },
         { DOT11_AUTH_ALGO_WPA_PSK,       DOT11_CIPHER_ALGO_CCMP },
         { DOT11_AUTH_ALGO_RSNA_PSK,      DOT11_CIPHER_ALGO_CCMP },
         { DOT11_AUTH_ALGO_RSNA_PSK,      DOT11_CIPHER_ALGO_TKIP },
-        { DOT11_AUTH_ALGO_RSNA_PSK,      DOT11_CIPHER_ALGO_GCMP },
         { DOT11_AUTH_ALGO_RSNA,          DOT11_CIPHER_ALGO_CCMP },
-        { DOT11_AUTH_ALGO_RSNA,          DOT11_CIPHER_ALGO_TKIP },
-        { DOT11_AUTH_ALGO_RSNA,          DOT11_CIPHER_ALGO_GCMP },
-        { DOT11_AUTH_ALGO_WPA3_SAE,      DOT11_CIPHER_ALGO_CCMP },
-        { DOT11_AUTH_ALGO_WPA3_SAE,      DOT11_CIPHER_ALGO_GCMP },
-        { DOT11_AUTH_ALGO_WPA3_SAE,      DOT11_CIPHER_ALGO_GCMP_256 },
-        { DOT11_AUTH_ALGO_WPA3_SAE,      DOT11_CIPHER_ALGO_CCMP_256 },
-        { DOT11_AUTH_ALGO_WPA3_ENT,      DOT11_CIPHER_ALGO_CCMP },
-        { DOT11_AUTH_ALGO_WPA3_ENT,      DOT11_CIPHER_ALGO_GCMP },
-        { DOT11_AUTH_ALGO_WPA3_ENT_192,  DOT11_CIPHER_ALGO_GCMP_256 },
-        { DOT11_AUTH_ALGO_WPA3_ENT_192,  DOT11_CIPHER_ALGO_CCMP_256 },
-        { DOT11_AUTH_ALGO_OWE,           DOT11_CIPHER_ALGO_CCMP },
-        { DOT11_AUTH_ALGO_OWE,           DOT11_CIPHER_ALGO_GCMP },
-        { DOT11_AUTH_ALGO_OWE,           DOT11_CIPHER_ALGO_GCMP_256 }
+        { DOT11_AUTH_ALGO_RSNA,          DOT11_CIPHER_ALGO_TKIP }
     };
     static DOT11_AUTH_CIPHER_PAIR kMcastMgmtPairs[] = {
         { DOT11_AUTH_ALGO_RSNA_PSK,      DOT11_CIPHER_ALGO_BIP },
-        { DOT11_AUTH_ALGO_RSNA_PSK,      DOT11_CIPHER_ALGO_BIP_GMAC_128 },
-        { DOT11_AUTH_ALGO_RSNA_PSK,      DOT11_CIPHER_ALGO_BIP_GMAC_256 },
-        { DOT11_AUTH_ALGO_RSNA,          DOT11_CIPHER_ALGO_BIP },
-        { DOT11_AUTH_ALGO_RSNA,          DOT11_CIPHER_ALGO_BIP_GMAC_128 },
-        { DOT11_AUTH_ALGO_RSNA,          DOT11_CIPHER_ALGO_BIP_GMAC_256 },
-        { DOT11_AUTH_ALGO_WPA3_SAE,      DOT11_CIPHER_ALGO_BIP },
-        { DOT11_AUTH_ALGO_WPA3_SAE,      DOT11_CIPHER_ALGO_BIP_GMAC_128 },
-        { DOT11_AUTH_ALGO_WPA3_SAE,      DOT11_CIPHER_ALGO_BIP_GMAC_256 },
-        { DOT11_AUTH_ALGO_WPA3_ENT,      DOT11_CIPHER_ALGO_BIP },
-        { DOT11_AUTH_ALGO_WPA3_ENT,      DOT11_CIPHER_ALGO_BIP_GMAC_128 },
-        { DOT11_AUTH_ALGO_WPA3_ENT,      DOT11_CIPHER_ALGO_BIP_GMAC_256 },
-        { DOT11_AUTH_ALGO_WPA3_ENT_192,  DOT11_CIPHER_ALGO_BIP_GMAC_256 },
-        { DOT11_AUTH_ALGO_OWE,           DOT11_CIPHER_ALGO_BIP },
-        { DOT11_AUTH_ALGO_OWE,           DOT11_CIPHER_ALGO_BIP_GMAC_128 },
-        { DOT11_AUTH_ALGO_OWE,           DOT11_CIPHER_ALGO_BIP_GMAC_256 }
+        { DOT11_AUTH_ALGO_RSNA,          DOT11_CIPHER_ALGO_BIP }
     };
 
     WIFI_STATION_CAPABILITIES staCaps;
@@ -5892,15 +6581,12 @@ static NTSTATUS WlanRegisterWificxCapabilities(
         return status;
     }
 
-    /* 4. Band Capabilities (2.4 GHz + 5 GHz + Wi-Fi 6E 6 GHz UNII-5..8 PSC / 160 MHz) */
+    /* 4. Band Capabilities (2.4 GHz + 5 GHz baseline matching M2 5a521bd; 6 GHz requires SAE) */
     static WDI_PHY_TYPE kBand2gPhys[] = {
         WDI_PHY_TYPE_ERP, WDI_PHY_TYPE_HT, WDI_PHY_TYPE_HE
     };
     static WDI_PHY_TYPE kBand5gPhys[] = {
         WDI_PHY_TYPE_OFDM, WDI_PHY_TYPE_HT, WDI_PHY_TYPE_VHT, WDI_PHY_TYPE_HE
-    };
-    static WDI_PHY_TYPE kBand6gPhys[] = {
-        WDI_PHY_TYPE_HE
     };
     static WDI_CHANNEL_MAPPING_ENTRY kBand2gChans[] = {
         {  1U, 2412U }, {  2U, 2417U }, {  3U, 2422U }, {  4U, 2427U },
@@ -5917,19 +6603,10 @@ static NTSTATUS WlanRegisterWificxCapabilities(
         { 149U, 5745U }, { 153U, 5765U }, { 157U, 5785U }, { 161U, 5805U },
         { 165U, 5825U }
     };
-    /* Wi-Fi 6E 6 GHz UNII-5..8 Preferred Scanning Channels (PSC: 5 + 16k) + primary anchors */
-    static WDI_CHANNEL_MAPPING_ENTRY kBand6gChans[] = {
-        {   1U, 5955U }, {   5U, 5975U }, {   9U, 5995U }, {  13U, 6015U },
-        {  17U, 6035U }, {  21U, 6055U }, {  37U, 6135U }, {  53U, 6215U },
-        {  69U, 6295U }, {  85U, 6375U }, { 101U, 6455U }, { 117U, 6535U },
-        { 133U, 6615U }, { 149U, 6695U }, { 165U, 6775U }, { 181U, 6855U },
-        { 197U, 6935U }, { 213U, 7015U }, { 229U, 7095U }, { 233U, 7115U }
-    };
     static UINT32 kBand2gWidths[] = { 20U, 40U };
     static UINT32 kBand5gWidths[] = { 20U, 40U, 80U, 160U };
-    static UINT32 kBand6gWidths[] = { 20U, 40U, 80U, 160U };
 
-    WIFI_BAND_INFO bandList[3];
+    WIFI_BAND_INFO bandList[2];
     RtlZeroMemory(bandList, sizeof(bandList));
 
     bandList[0].BandID               = WDI_BAND_ID_2400;
@@ -5950,15 +6627,6 @@ static NTSTATUS WlanRegisterWificxCapabilities(
     bandList[1].NumChannelWidths     = ARRAYSIZE(kBand5gWidths);
     bandList[1].ChannelWidthList     = kBand5gWidths;
 
-    bandList[2].BandID               = WDI_BAND_ID_6000;
-    bandList[2].BandState            = TRUE;
-    bandList[2].NumValidPhyTypes     = ARRAYSIZE(kBand6gPhys);
-    bandList[2].ValidPhyTypeList     = kBand6gPhys;
-    bandList[2].NumValidChannelTypes = ARRAYSIZE(kBand6gChans);
-    bandList[2].ValidChannelTypes    = kBand6gChans;
-    bandList[2].NumChannelWidths     = ARRAYSIZE(kBand6gWidths);
-    bandList[2].ChannelWidthList     = kBand6gWidths;
-
     WIFI_BAND_CAPABILITIES bandCaps;
     WIFI_BAND_CAPABILITIES_INIT(&bandCaps);
     bandCaps.NumBands     = ARRAYSIZE(bandList);
@@ -5970,20 +6638,9 @@ static NTSTATUS WlanRegisterWificxCapabilities(
         return status;
     }
 
-    /* 5. Wi-Fi Direct (P2P) / SoftAP Capabilities */
-    WIFI_WIFIDIRECT_CAPABILITIES wfdCaps;
-    WIFI_WIFIDIRECT_CAPABILITIES_INIT(&wfdCaps);
-    wfdCaps.WFDRoleCount              = 2U;
-    wfdCaps.ConcurrentGOCount         = 1U;
-    wfdCaps.ConcurrentClientCount     = 1U;
-    wfdCaps.ServiceDiscoverySupported = TRUE;
-    status = WifiDeviceSetWiFiDirectCapabilities(Device, &wfdCaps);
-    if (!NT_SUCCESS(status)) {
-        DbgPrintEx(DPFLTR_IHVNETWORK_ID, DPFLTR_WARNING_LEVEL,
-                   "AppleWlanBt: WifiDeviceSetWiFiDirectCapabilities failed (0x%08X) - continuing\n",
-                   status);
-    }
-
+    /* 5. Omit Wi-Fi Direct (P2P) capabilities until full LAA DeviceAddress /
+     * InterfaceAddressList / algorithm lists are implemented so wificx.sys binds
+     * the primary STA NETADAPTER directly into WlanSvc (matching MS wifihal.cpp). */
     UNREFERENCED_PARAMETER(DevCtx);
     return STATUS_SUCCESS;
 }
@@ -6594,6 +7251,44 @@ NTSTATUS AppleWlanEvtReleaseHardware(WDFDEVICE Device, WDFCMRESLIST ResourcesTra
     if (!wasQuiesced && wasFwActive) {
         (void)brcm_msgbuf_quiesce(&devCtx->MsgBuf);
     }
+    /* Issue PCIe Function-Level Reset while preserving BARs/Command so warm
+     * pnputil /restart-device starts from a clean CA7/D11/BAR2 state without
+     * wiping pci.sys BAR programming. */
+    if (wasFwActive && devCtx->BrcmDev.initialized && devCtx->HasPciBusIf &&
+        devCtx->PciBusIf.GetBusData != NULL && devCtx->PciBusIf.SetBusData != NULL) {
+        ULONG savedBars[6] = { 0U, 0U, 0U, 0U, 0U, 0U };
+        USHORT savedCmd = 0U;
+        ULONG savedCacheLat = 0U;
+        ULONG savedIntLine = 0U;
+        BOOLEAN savedOk =
+            (devCtx->PciBusIf.GetBusData(devCtx->PciBusIf.Context, PCI_WHICHSPACE_CONFIG,
+                                         savedBars, 0x10U, sizeof(savedBars)) == sizeof(savedBars)) &&
+            (devCtx->PciBusIf.GetBusData(devCtx->PciBusIf.Context, PCI_WHICHSPACE_CONFIG,
+                                         &savedCmd, 0x04U, sizeof(savedCmd)) == sizeof(savedCmd)) &&
+            (savedCmd != 0xFFFFU);
+        (void)devCtx->PciBusIf.GetBusData(devCtx->PciBusIf.Context, PCI_WHICHSPACE_CONFIG,
+                                          &savedCacheLat, 0x0CU, sizeof(savedCacheLat));
+        (void)devCtx->PciBusIf.GetBusData(devCtx->PciBusIf.Context, PCI_WHICHSPACE_CONFIG,
+                                          &savedIntLine, 0x3CU, sizeof(savedIntLine));
+        if (savedOk) {
+            brcm_status_t flrSt = brcm_pcie_flr(&devCtx->BrcmDev);
+            if (flrSt == BRCM_OK) {
+                (void)devCtx->PciBusIf.SetBusData(devCtx->PciBusIf.Context, PCI_WHICHSPACE_CONFIG,
+                                                  savedBars, 0x10U, sizeof(savedBars));
+                (void)devCtx->PciBusIf.SetBusData(devCtx->PciBusIf.Context, PCI_WHICHSPACE_CONFIG,
+                                                  &savedCacheLat, 0x0CU, sizeof(savedCacheLat));
+                (void)devCtx->PciBusIf.SetBusData(devCtx->PciBusIf.Context, PCI_WHICHSPACE_CONFIG,
+                                                  &savedIntLine, 0x3CU, sizeof(savedIntLine));
+                (void)devCtx->PciBusIf.SetBusData(devCtx->PciBusIf.Context, PCI_WHICHSPACE_CONFIG,
+                                                  &savedCmd, 0x04U, sizeof(savedCmd));
+                WlanEnsurePciCommandEnabled(devCtx);
+                (void)brcm_pcie_sync_bar2_config(&devCtx->BrcmDev);
+            }
+            DbgPrintEx(DPFLTR_IHVNETWORK_ID, DPFLTR_INFO_LEVEL,
+                       "AppleWlanBt: ReleaseHardware PCIe FLR rc=%d (bars restored)\n",
+                       (int)flrSt);
+        }
+    }
     devCtx->BrcmDev.initialized = false;
     WlanFreeRegulatoryBlobs(devCtx);
 
@@ -6655,6 +7350,11 @@ NTSTATUS AppleWlanEvtReleaseHardware(WDFDEVICE Device, WDFCMRESLIST ResourcesTra
         devCtx->Bar0.VirtBase = NULL;
         devCtx->Bar0.Length   = 0;
     }
+    if (devCtx->BssCachePrev != NULL) {
+        ExFreePoolWithTag(devCtx->BssCachePrev, APPLE_WLAN_POOL_TAG);
+        devCtx->BssCachePrev = NULL;
+    }
+
     if (devCtx->HasPciBusIf && devCtx->PciBusIf.InterfaceDereference != NULL) {
         devCtx->PciBusIf.InterfaceDereference(devCtx->PciBusIf.Context);
         devCtx->HasPciBusIf = FALSE;
@@ -6684,6 +7384,9 @@ static VOID WlanSendWdiIndication(
     }
 
     SIZE_T totalBytes = sizeof(WDI_MESSAGE_HEADER) + TlvLen;
+    if (totalBytes < sizeof(WDI_MESSAGE_HEADER)) {
+        return;
+    }
     WDFMEMORY indMem = WDF_NO_HANDLE;
     PVOID indBuf = NULL;
     NTSTATUS memSt = WdfMemoryCreate(WDF_NO_OBJECT_ATTRIBUTES,
@@ -6693,10 +7396,13 @@ static VOID WlanSendWdiIndication(
                                      &indMem,
                                      &indBuf);
     if (!NT_SUCCESS(memSt) || indBuf == NULL) {
+        if (indMem != WDF_NO_HANDLE) {
+            WdfObjectDelete(indMem);
+        }
         return;
     }
 
-    RtlZeroMemory(indBuf, sizeof(WDI_MESSAGE_HEADER));
+    RtlZeroMemory(indBuf, totalBytes);
     PWDI_MESSAGE_HEADER indHdr = (PWDI_MESSAGE_HEADER)indBuf;
     indHdr->PortId        = PortId;
     indHdr->TransactionId = TransactionId;
@@ -6734,6 +7440,36 @@ static VOID WlanEmitBssEntryListIndication(_In_ PAPPLE_WLAN_DEVICE_CONTEXT DevCt
         totalCount = (DevCtx->BssCache.count < BRCM_MAX_SCAN_BSSS)
                          ? DevCtx->BssCache.count
                          : BRCM_MAX_SCAN_BSSS;
+        if (chunk == 0U && DevCtx->LastSecBcnFullHex[0] == '\0') {
+            /* Auto-snapshot first School* (or first RSN) BSS Beacon IEs for instant diagnostics */
+            const brcm_bss_entry_t *pick = NULL;
+            for (uint32_t bi = 0U; bi < totalCount; bi++) {
+                const brcm_bss_entry_t *e = &DevCtx->BssCache.entries[bi];
+                if (!e->valid || e->ie_len < 2U) {
+                    continue;
+                }
+                if (e->ssid_len >= 6U &&
+                    e->ssid[0] == 'S' && e->ssid[1] == 'c' && e->ssid[2] == 'h' &&
+                    e->ssid[3] == 'o' && e->ssid[4] == 'o' && e->ssid[5] == 'l') {
+                    pick = e;
+                    break;
+                }
+                if (pick == NULL && (WlanDiagParseSecurityFlags(e) & 0x02U) != 0U) {
+                    pick = e;
+                }
+            }
+            if (pick != NULL) {
+                WlanFormatIeTagSummary(pick->ie_data, pick->ie_len,
+                                       DevCtx->LastSecBcnTags,
+                                       sizeof(DevCtx->LastSecBcnTags));
+                WlanFormatBytesHex(pick->ie_data, pick->ie_len,
+                                   DevCtx->LastSecBcnFullHex,
+                                   sizeof(DevCtx->LastSecBcnFullHex));
+                WlanFormatSecurityIesHex(pick->ie_data, pick->ie_len,
+                                         DevCtx->LastSecBcnRsnHex,
+                                         sizeof(DevCtx->LastSecBcnRsnHex));
+            }
+        }
         if (startIdx < totalCount) {
             (void)brcm_wdi_build_bss_entry_list_range(&DevCtx->BssCache,
                                                       startIdx,
@@ -7003,6 +7739,10 @@ VOID AppleWlanEvtTaskWatchdogTimer(WDFTIMER Timer)
 
     WdfSpinLockAcquire(devCtx->HwLock);
     rxQ = devCtx->RxQueue;
+    BOOLEAN rxQueueExists = (rxQ != WDF_NO_HANDLE) ? TRUE : FALSE;
+    if (devCtx->RxQueueCancelled) {
+        rxQ = WDF_NO_HANDLE; /* never notify a cancelled queue; frames wait in the D2H ring */
+    }
     if (!devCtx->DeviceQuiesced && devCtx->FwReady && devCtx->MsgBuf.initialized) {
         /* Poll D2H_CTRL_COMPLETE (WL_EVENT/IOCTL/FLOW_RING_CREATE_C). Only call
          * WlanDiagPumpRxLocked if NetAdapterCx RxQueue is NOT active — otherwise wake
@@ -7011,7 +7751,7 @@ VOID AppleWlanEvtTaskWatchdogTimer(WDFTIMER Timer)
         if (WlanDetectFwTrapLocked(devCtx)) {
             fwTrapped = TRUE;
         } else {
-            if (rxQ == WDF_NO_HANDLE) {
+            if (!rxQueueExists) {
                 WlanDiagPumpRxLocked(devCtx);
             } else {
                 wakeDataQueues = TRUE;
@@ -8060,16 +8800,8 @@ NTSTATUS AppleWlanEvtWificxCreateP2pDevice(
     WIFIDIRECT_DEVICE_INIT *WifiDirectDeviceInit)
 {
     UNREFERENCED_PARAMETER(Device);
-
-    WIFIDIRECTDEVICE wfdDevice = WDF_NO_HANDLE;
-    NTSTATUS status = WifiDirectDeviceCreate(WifiDirectDeviceInit,
-                                             WDF_NO_OBJECT_ATTRIBUTES,
-                                             &wfdDevice);
-    if (!NT_SUCCESS(status)) {
-        return status;
-    }
-
-    return WifiDirectDeviceInitialize(wfdDevice);
+    UNREFERENCED_PARAMETER(WifiDirectDeviceInit);
+    return STATUS_NOT_SUPPORTED;
 }
 
 _Use_decl_annotations_
@@ -8097,6 +8829,7 @@ NTSTATUS AppleWlanEvtCreateTxQueue(NETADAPTER Adapter, NETTXQUEUE_INIT *TxQueueI
                                  AppleWlanEvtTxQueueAdvance,
                                  AppleWlanEvtQueueSetNotification,
                                  AppleWlanEvtQueueCancel);
+    qCfg.EvtStart = AppleWlanEvtQueueStart;
 
     WDF_OBJECT_ATTRIBUTES qAttrs;
     WDF_OBJECT_ATTRIBUTES_INIT_CONTEXT_TYPE(&qAttrs, APPLE_WLAN_QUEUE_CONTEXT);
@@ -8143,9 +8876,14 @@ NTSTATUS AppleWlanEvtCreateRxQueue(NETADAPTER Adapter, NETRXQUEUE_INIT *RxQueueI
                                  AppleWlanEvtRxQueueAdvance,
                                  AppleWlanEvtQueueSetNotification,
                                  AppleWlanEvtQueueCancel);
+    qCfg.EvtStart = AppleWlanEvtQueueStart;
 
     WDF_OBJECT_ATTRIBUTES qAttrs;
     WDF_OBJECT_ATTRIBUTES_INIT_CONTEXT_TYPE(&qAttrs, APPLE_WLAN_QUEUE_CONTEXT);
+    /* Clear devCtx->RxQueue ONLY on real queue object teardown (NOT on EvtPacketQueueCancel:
+     * NetAdapterCx cancels & restarts the same RX queue during NDIS pause/restart around
+     * connect/NLA, and a NULL handle made the poll timer's diag pump swallow DHCP/EAPOL). */
+    qAttrs.EvtCleanupCallback = AppleWlanEvtRxQueueCleanup;
 
     NETPACKETQUEUE queue = WDF_NO_HANDLE;
     NTSTATUS status = NetRxQueueCreate(RxQueueInit, &qAttrs, &qCfg, &queue);
@@ -8167,9 +8905,30 @@ NTSTATUS AppleWlanEvtCreateRxQueue(NETADAPTER Adapter, NETRXQUEUE_INIT *RxQueueI
     NetRxQueueGetExtension(queue, &extQuery, &qCtx->VirtualAddressExtension);
 
     WdfSpinLockAcquire(devCtx->HwLock);
-    devCtx->RxQueue = queue;
+    devCtx->RxQueue          = queue;
+    devCtx->RxQueueCancelled = FALSE;
     WdfSpinLockRelease(devCtx->HwLock);
     return STATUS_SUCCESS;
+}
+
+_Use_decl_annotations_
+VOID AppleWlanEvtRxQueueCleanup(WDFOBJECT Object)
+{
+    NETPACKETQUEUE queue = (NETPACKETQUEUE)Object;
+    PAPPLE_WLAN_QUEUE_CONTEXT qCtx = AppleWlanGetQueueContext(queue);
+    if (qCtx == NULL || qCtx->WdfDevice == WDF_NO_HANDLE) {
+        return;
+    }
+    PAPPLE_WLAN_DEVICE_CONTEXT devCtx = AppleWlanGetDeviceContext(qCtx->WdfDevice);
+    if (devCtx == NULL || devCtx->HwLock == WDF_NO_HANDLE) {
+        return;
+    }
+    WdfSpinLockAcquire(devCtx->HwLock);
+    if (devCtx->RxQueue == queue) {
+        devCtx->RxQueue          = WDF_NO_HANDLE;
+        devCtx->RxQueueCancelled = FALSE;
+    }
+    WdfSpinLockRelease(devCtx->HwLock);
 }
 
 static VOID WlanReapTxCompletionsLocked(_In_ PAPPLE_WLAN_DEVICE_CONTEXT DevCtx)
@@ -8211,6 +8970,23 @@ VOID AppleWlanEvtTxQueueAdvance(NETPACKETQUEUE PacketQueue)
     NET_RING *fr = NetRingCollectionGetFragmentRing(rings);
 
     WdfSpinLockAcquire(devCtx->HwLock);
+
+    /* Self-heal: re-register this TX queue if NetAdapterCx restarted it after Cancel */
+    {
+        BOOLEAN known = FALSE;
+        for (UINT32 i = 0U; i < APPLE_WLAN_MAX_TX_QUEUES; i++) {
+            if (devCtx->TxQueues[i] == PacketQueue) {
+                known = TRUE;
+                break;
+            }
+        }
+        for (UINT32 i = 0U; !known && i < APPLE_WLAN_MAX_TX_QUEUES; i++) {
+            if (devCtx->TxQueues[i] == WDF_NO_HANDLE) {
+                devCtx->TxQueues[i] = PacketQueue;
+                known = TRUE;
+            }
+        }
+    }
 
     /* 1. Reap completed TX descriptors first so bounce slots & per-queue credits free up */
     WlanReapTxCompletionsLocked(devCtx);
@@ -8473,6 +9249,9 @@ VOID AppleWlanEvtRxQueueAdvance(NETPACKETQUEUE PacketQueue)
     NET_RING *fr = NetRingCollectionGetFragmentRing(rings);
 
     WdfSpinLockAcquire(devCtx->HwLock);
+    /* Self-heal: NetAdapterCx restarted this queue after EvtPacketQueueCancel */
+    devCtx->RxQueue          = PacketQueue;
+    devCtx->RxQueueCancelled = FALSE;
     if (!devCtx->FwReady || devCtx->RxSlabVa == NULL) {
         WdfSpinLockRelease(devCtx->HwLock);
         return;
@@ -8483,6 +9262,10 @@ VOID AppleWlanEvtRxQueueAdvance(NETPACKETQUEUE PacketQueue)
     BOOLEAN indicateBssList = FALSE;
     UINT32 pktIdx = pr->BeginIndex;
     UINT32 fragIdx = fr->BeginIndex;
+    devCtx->RxAdvanceCalls++;
+    if (pktIdx == pr->EndIndex || fragIdx == fr->EndIndex) {
+        devCtx->RxNoRingSpace++;
+    }
 
     /* 1. Once WDI_INDICATION_ASSOCIATION_RESULT + CONNECT M4 have completed, replay any
      *    early EAPOL M1 (0x888E) frames buffered during the association window first! */
@@ -8507,6 +9290,10 @@ VOID AppleWlanEvtRxQueueAdvance(NETPACKETQUEUE PacketQueue)
     while (pktIdx != pr->EndIndex &&
            fragIdx != fr->EndIndex &&
            brcm_msgbuf_rx_reap(&devCtx->MsgBuf, &rxc) == BRCM_OK) {
+        devCtx->RxReapedAdvance++;
+        if (rxc.pktid < 1U || rxc.pktid > APPLE_WLAN_RX_POOL_COUNT) {
+            devCtx->RxBadPktId++;
+        }
         if (rxc.pktid >= 1U && rxc.pktid <= APPLE_WLAN_RX_POOL_COUNT) {
             /* Strictly validate firmware RX offset/len within the posted 2048-byte slot */
             BOOLEAN isWlEvent = FALSE;
@@ -8543,9 +9330,13 @@ VOID AppleWlanEvtRxQueueAdvance(NETPACKETQUEUE PacketQueue)
                             devCtx->EapolRxDroppedPreAssoc++;
                         }
                     } else if (devCtx->AssocIndicated) {
-                        (void)WlanEmitNative80211RxPacketLocked(devCtx, qCtx, pr, fr,
-                                                                &pktIdx, &fragIdx,
-                                                                rxPtr, rawLen);
+                        if (!WlanEmitNative80211RxPacketLocked(devCtx, qCtx, pr, fr,
+                                                               &pktIdx, &fragIdx,
+                                                               rxPtr, rawLen)) {
+                            devCtx->RxEmitFail++;
+                        }
+                    } else {
+                        devCtx->RxDroppedNoAssoc++;
                     }
                 }
             }
@@ -8596,6 +9387,9 @@ VOID AppleWlanEvtQueueSetNotification(NETPACKETQUEUE PacketQueue, BOOLEAN Notifi
     }
     BOOLEAN replayPending = FALSE;
     WdfSpinLockAcquire(devCtx->HwLock);
+    /* Queue is active again (NetAdapterCx armed notifications): undo any prior Cancel */
+    devCtx->RxQueue          = PacketQueue;
+    devCtx->RxQueueCancelled = FALSE;
     if (devCtx->AssocIndicated && devCtx->EapolRxHold.count > 0U &&
         devCtx->RxQueue == PacketQueue && !devCtx->DeviceQuiesced) {
         replayPending = TRUE;
@@ -8604,6 +9398,40 @@ VOID AppleWlanEvtQueueSetNotification(NETPACKETQUEUE PacketQueue, BOOLEAN Notifi
     if (replayPending) {
         NetRxQueueNotifyMoreReceivedPacketsAvailable(PacketQueue);
     }
+}
+
+_Use_decl_annotations_
+VOID AppleWlanEvtQueueStart(NETPACKETQUEUE PacketQueue)
+{
+    PAPPLE_WLAN_QUEUE_CONTEXT qCtx = AppleWlanGetQueueContext(PacketQueue);
+    if (qCtx == NULL || qCtx->WdfDevice == WDF_NO_HANDLE) {
+        return;
+    }
+    PAPPLE_WLAN_DEVICE_CONTEXT devCtx = AppleWlanGetDeviceContext(qCtx->WdfDevice);
+    if (devCtx == NULL || devCtx->HwLock == WDF_NO_HANDLE) {
+        return;
+    }
+    WdfSpinLockAcquire(devCtx->HwLock);
+    if (qCtx->IsTx) {
+        BOOLEAN known = FALSE;
+        for (UINT32 i = 0U; i < APPLE_WLAN_MAX_TX_QUEUES; i++) {
+            if (devCtx->TxQueues[i] == PacketQueue) {
+                known = TRUE;
+                break;
+            }
+        }
+        for (UINT32 i = 0U; !known && i < APPLE_WLAN_MAX_TX_QUEUES; i++) {
+            if (devCtx->TxQueues[i] == WDF_NO_HANDLE) {
+                devCtx->TxQueues[i] = PacketQueue;
+                known = TRUE;
+            }
+        }
+    } else {
+        /* NetAdapterCx started or restarted this RX queue (including after EvtPacketQueueCancel). */
+        devCtx->RxQueue          = PacketQueue;
+        devCtx->RxQueueCancelled = FALSE;
+    }
+    WdfSpinLockRelease(devCtx->HwLock);
 }
 
 _Use_decl_annotations_
@@ -8664,7 +9492,8 @@ VOID AppleWlanEvtQueueCancel(NETPACKETQUEUE PacketQueue)
         if (devCtx != NULL && devCtx->HwLock != WDF_NO_HANDLE) {
             WdfSpinLockAcquire(devCtx->HwLock);
             if (devCtx->RxQueue == PacketQueue) {
-                devCtx->RxQueue = WDF_NO_HANDLE;
+                /* Keep the handle (queue may be restarted); just stop notifying it */
+                devCtx->RxQueueCancelled = TRUE;
             }
             WdfSpinLockRelease(devCtx->HwLock);
         }
@@ -8791,6 +9620,9 @@ VOID AppleWlanEvtInterruptDpc(WDFINTERRUPT Interrupt, WDFOBJECT AssociatedObject
             fwTrapped = TRUE;
         } else if (rxQ == WDF_NO_HANDLE) {
             WlanDiagPumpRxLocked(devCtx);
+        }
+        if (devCtx->RxQueueCancelled) {
+            rxQ = WDF_NO_HANDLE;
         }
         WdfSpinLockRelease(devCtx->HwLock);
 

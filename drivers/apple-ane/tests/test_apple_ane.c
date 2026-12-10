@@ -132,6 +132,8 @@ typedef struct mock_ane_hw {
     uint32_t          tm_irq_mask;
     uint32_t          tm_completed_tag;
     uint32_t          tm_error_code;
+    uint32_t          h16_id_reg;
+    uint32_t          h16_tm_reads;
     mock_tq_regs_t    tq[APPLE_ANE_MAX_QUEUES];
     uint32_t          udelay_us_total;
 } mock_ane_hw_t;
@@ -158,9 +160,17 @@ static void mock_init(mock_ane_hw_t *m, const apple_ane_soc_profile_t *soc)
     }
 
     for (uint32_t d = 0u; d < 3u; ++d) {
+        uint32_t va_bits = (soc->dart.vm_base >= AANE_DART_L1_SPAN_BYTES)
+                               ? ((soc->soc_id == APPLE_ANE_SOC_T8132) ? 41u : 42u)
+                               : 36u;
+        uint32_t ver_maj = (soc->ane_gen >= APPLE_ANE_GEN_H16) ? 2u : 1u;
         m->dart[d].params1 = (AANE_DART_PARAMS1_16K_PS << AANE_DART_PARAMS1_PS_SHIFT) | 0x00020001u;
         m->dart[d].params2 = 0x00000001u;
-        m->dart[d].params3 = (soc->pa_bits & 0xFFu) | (36u << 8u) | (2u << 16u);
+        /* Exact hardware DART_T8110_PARAMS3: PA=[29:24], VA=[21:16], MAJ=[15:8], MIN=[7:0] */
+        m->dart[d].params3 = ((soc->pa_bits & AANE_DART_T8110_P3_PA_MASK) << AANE_DART_T8110_P3_PA_SHIFT) |
+                             ((va_bits & AANE_DART_T8110_P3_VA_MASK) << AANE_DART_T8110_P3_VA_SHIFT) |
+                             ((ver_maj & AANE_DART_T8110_P3_MAJ_MASK) << AANE_DART_T8110_P3_MAJ_SHIFT) |
+                             0u;
         m->dart[d].params4 = soc->dart.sid_count & 0x1FFu;
     }
 
@@ -217,6 +227,8 @@ static uint32_t mock_read32(void *ctx, uint32_t bank, uint32_t off)
     }
 
     if (bank == APPLE_ANE_BANK_ENGINE) {
+        if (off == 0x0000u) return m->h16_id_reg;
+        if (off >= ANE_REG_TM_INFO) m->h16_tm_reads++;
         if (off == ANE_REG_RTKIT_CTRL) return m->rtkit_ctrl;
         if (off == ANE_REG_RTKIT_STATUS) {
             uint32_t st = m->rtkit_status;
@@ -406,8 +418,9 @@ static apple_ane_mmio_ops_t mock_make_ops(mock_ane_hw_t *m)
     return ops;
 }
 
-/* Host backing pool for 2-level 16 KiB DART page tables */
+/* Host backing pool for 2/3-level 16 KiB DART page tables */
 typedef struct host_pt_pool {
+    uint64_t *l0_mem;
     uint64_t *l1_mem;
     uint64_t *l2_mem[4];
     apple_ane_dart_pt_pool_t pool;
@@ -416,8 +429,11 @@ typedef struct host_pt_pool {
 static void host_pt_pool_init(host_pt_pool_t *hp, uint64_t pa_base)
 {
     memset(hp, 0, sizeof(*hp));
+    hp->l0_mem = (uint64_t *)calloc(AANE_DART_ENTRIES_PER_TABLE, sizeof(uint64_t));
     hp->l1_mem = (uint64_t *)calloc(AANE_DART_ENTRIES_PER_TABLE, sizeof(uint64_t));
-    CHECK(hp->l1_mem != NULL);
+    CHECK(hp->l0_mem != NULL && hp->l1_mem != NULL);
+    hp->pool.l0_va    = hp->l0_mem;
+    hp->pool.l0_pa    = pa_base + (5ULL * AANE_DART_PAGE_SIZE);
     hp->pool.l1_va    = hp->l1_mem;
     hp->pool.l1_pa    = pa_base;
     hp->pool.l2_count = 4u;
@@ -431,6 +447,7 @@ static void host_pt_pool_init(host_pt_pool_t *hp, uint64_t pa_base)
 
 static void host_pt_pool_free(host_pt_pool_t *hp)
 {
+    free(hp->l0_mem);
     free(hp->l1_mem);
     for (uint32_t i = 0u; i < 4u; ++i) {
         free(hp->l2_mem[i]);
@@ -473,6 +490,7 @@ static void test_soc_profiles_and_live_adt_truth(void)
     CHECK(m2->dart.requires_dapf == true);
     CHECK(m2->dart.vm_base == 0x0800000000ULL);
     CHECK(m2->dart.vm_size == 0x07FFFF0000ULL);
+    CHECK(m2->dart.has_bypass == true && m2->dart.bypass_sid == 15u);
     CHECK(m2->pmgr_count == 3u);
     CHECK(m2->pmgr[0].gate_id == 0x05Du && m2->pmgr[0].ps_phys == 0x023B700368ULL);
     CHECK(m2->pmgr[1].gate_id == 0x088u && m2->pmgr[1].ps_phys == 0x023B7004A8ULL);
@@ -494,21 +512,36 @@ static void test_soc_profiles_and_live_adt_truth(void)
     CHECK(m4max->dart.irq_aic == 1055u);
     CHECK(m4max->el2_remapped_spi == 722u);
 
-    /* T8132 (Apple M4 / Mac16,13 live MMIO verified) */
+    /* T8132 (Apple M4 / Mac16,13 live binary ADT verified) */
     const apple_ane_soc_profile_t *m4 = apple_ane_soc_find_by_id(APPLE_ANE_SOC_T8132);
     CHECK(m4 != NULL);
+    CHECK(m4->live_adt_verified == true);
     CHECK(m4->ane_gen == APPLE_ANE_GEN_H16);
-    CHECK(m4->ane_type == 0x110u);
+    CHECK(m4->ane_type == 0x100u);
     CHECK(m4->engine_base == 0x0500000000ULL);
     CHECK(m4->engine_raw_size == 0x02000000u);
     CHECK(m4->engine_base + m4->engine_trim_size == m4->dart.llt_base);
     CHECK(m4->pmgr_base == 0x0380700000ULL);
     CHECK(m4->pmgr_perf_base == 0x0380724000ULL);
     CHECK(m4->aux_regs[0].base == 0x03803C0000ULL && m4->aux_regs[0].size == 0x00030000u);
+    CHECK(m4->ane_irq_aic == 629u);
+    CHECK(m4->dart.irq_aic == 630u);
+    CHECK(m4->dart.dart_id == 25u);
+    CHECK(m4->dart.has_bypass == true && m4->dart.bypass_sid == 10u);
+    CHECK(m4->dart.active_sid_count == 2u && m4->dart.active_sids[0] == 0u && m4->dart.active_sids[1] == 11u);
+    CHECK(m4max->dart.has_bypass == true && m4max->dart.bypass_sid == 15u);
+    CHECK(apple_ane_soc_find_by_id(APPLE_ANE_SOC_T8103)->dart.has_bypass == false);
+    CHECK(m4->dart.vm_base == 0x010000000000ULL);
+    CHECK(m4->dart.vm_size == 0x030000000000ULL);
     CHECK(m4->dart.llt_base == 0x0501800000ULL);
     CHECK(m4->dart.brd_base == 0x0501820000ULL);
     CHECK(m4->dart.bwr_base == 0x0501840000ULL);
     CHECK(m4->dart.dapf_base == 0x0501810000ULL);
+    CHECK(m4->pmgr_count == 2u);
+    CHECK(m4->pmgr[0].gate_id == 0x124u && m4->pmgr[0].ps_phys == 0x0380700570ULL &&
+          m4->pmgr[0].ps_offset == 0x0570u);
+    CHECK(m4->pmgr[1].gate_id == 0x18Cu && m4->pmgr[1].ps_phys == 0x038070C008ULL &&
+          m4->pmgr[1].ps_offset == 0xC008u && m4->pmgr[1].parent_id == 0x124u);
 
     /* T6040 (M4 Pro H16 38 TOPS) */
     const apple_ane_soc_profile_t *m4pro = apple_ane_soc_find_by_id(APPLE_ANE_SOC_T6040);
@@ -653,11 +686,22 @@ static void test_dart_t8110_and_t8020_2level_pagetables(void)
     CHECK((l2_m1 & AANE_DART_T8020_PTE_DIS_SP) != 0ULL);
     CHECK(apple_ane_dart_decode_l2(APPLE_ANE_DART_T8020, l2_m1) == pa_m2);
 
-    /* Signature checks */
-    CHECK(!apple_ane_dart_validate_signature(APPLE_ANE_DART_T8110, 0xFFFFFFFFu, 0u, 36u, 16u));
-    CHECK(!apple_ane_dart_validate_signature(APPLE_ANE_DART_T8110, 0u, 0u, 36u, 16u)); /* 4K not 16K */
-    CHECK(!apple_ane_dart_validate_signature(APPLE_ANE_DART_T8110, (2u << 24u), 0u, 32u, 16u)); /* pa_bits < 36 */
-    CHECK(apple_ane_dart_validate_signature(APPLE_ANE_DART_T8110, (2u << 24u), 0u, 36u, 16u));
+    /* Signature checks (exact hardware PARAMS3: PA=[29:24], VA=[21:16], MAJ=[15:8], MIN=[7:0]) */
+    {
+        const uint32_t p3_m2     = (36u << 24u) | (36u << 16u) | (1u << 8u) | 0u;
+        const uint32_t p3_m4     = (42u << 24u) | (41u << 16u) | (2u << 8u) | 0u; /* Live M4 T8132 */
+        const uint32_t p3_m4max  = (42u << 24u) | (42u << 16u) | (2u << 8u) | 1u; /* M4 Max minor=1 */
+        const uint32_t p3_bad_pa = (32u << 24u) | (36u << 16u) | (1u << 8u) | 0u; /* PA < 36 */
+        CHECK(!apple_ane_dart_validate_signature(APPLE_ANE_DART_T8110, 0xFFFFFFFFu, 0u, p3_m2, 16u));
+        CHECK(!apple_ane_dart_validate_signature(APPLE_ANE_DART_T8110, 0u, 0u, p3_m2, 16u)); /* 4K not 16K */
+        CHECK(!apple_ane_dart_validate_signature(APPLE_ANE_DART_T8110, (2u << 24u), 0u, p3_m4, 16u)); /* Bogus legacy 2 rejected */
+        CHECK(!apple_ane_dart_validate_signature(APPLE_ANE_DART_T8110, (14u << 24u), 0u, p3_bad_pa, 16u));
+        CHECK(!apple_ane_dart_validate_signature(APPLE_ANE_DART_T8110, (14u << 24u), 0u, 36u, 16u)); /* Legacy PA-in-[7:0] rejected */
+        CHECK(apple_ane_dart_validate_signature(APPLE_ANE_DART_T8110, (14u << 24u), 0u, p3_m2, 16u));
+        CHECK(apple_ane_dart_validate_signature(APPLE_ANE_DART_T8110, 0x9E313020u, 0x2011007Fu, p3_m4, 16u)); /* Live M4 silicon */
+        CHECK(apple_ane_dart_validate_signature(APPLE_ANE_DART_T8110, (14u << 24u), 0u, p3_m4max, 16u));
+        CHECK(apple_ane_dart_encode_ttbr(APPLE_ANE_DART_T8110, (1ULL << 42u)) == 0u);
+    }
 
     /* 2. Full T8112 triple-DART (LLT + BRD + BWR) 2-level mapping across L2 boundary (>32 MiB!) */
     mock_ane_hw_t m;
@@ -733,16 +777,85 @@ static void test_dart_t8110_and_t8020_2level_pagetables(void)
 
     host_pt_pool_free(&hp);
 
-    /* 3. Verify 42-bit PA M4 Max (T6041) & M1 (T8103 DART-T8020) initialization */
+    /* 3. Verify 42-bit PA M4 Max (T6041), 41-bit 3-level M4 (T8132), & M1 (T8103 DART-T8020) */
     mock_init(&m, m4);
     host_pt_pool_init(&hp, 0x010100000000ULL); /* Above 1 TB DRAM! */
+    /* Fail-closed when >=64 GiB (1 TiB) window omits L0 table */
+    {
+        apple_ane_dart_pt_pool_t no_l0 = hp.pool;
+        no_l0.l0_va = NULL;
+        no_l0.l0_pa = 0ULL;
+        CHECK(apple_ane_dart_init(&dart, &m4->dart, &ops, triple_mask, &no_l0) == APPLE_ANE_ERR_INVALID_ARG);
+    }
     CHECK(apple_ane_dart_init(&dart, &m4->dart, &ops, triple_mask, &hp.pool) == APPLE_ANE_OK);
+    CHECK(dart.four_level == true && dart.pa_bits == 42u && dart.va_bits == 42u);
     CHECK((dart.enabled_sid_mask & ((1u << 0u) | (1u << 11u))) == ((1u << 0u) | (1u << 11u)));
     uint64_t m4_iova = 0ULL;
     CHECK(apple_ane_dart_map(&dart, 0u, pa_m4, 0x8000ULL, AANE_DART_PROT_RW, &m4_iova) == APPLE_ANE_OK);
     CHECK(apple_ane_dart_translate(&dart, 0u, m4_iova + 0x4004ULL, &pa_out) == APPLE_ANE_OK);
     CHECK(pa_out == pa_m4 + 0x4004ULL);
     host_pt_pool_free(&hp);
+
+    /* 3b. M4 (T8132 Mac16,13) 41-bit IOVA (vm_base=0x10000000000) + 3-level L0->L1->L2 walk */
+    {
+        const apple_ane_soc_profile_t *t8132 = apple_ane_soc_find_by_id(APPLE_ANE_SOC_T8132);
+        uint64_t *l0_mem = (uint64_t *)calloc(AANE_DART_ENTRIES_PER_TABLE, sizeof(uint64_t));
+        uint64_t l0_pa = 0x010100040000ULL;
+        uint64_t t8132_iova = 0ULL;
+        uint64_t span_size = 40ULL * 1024ULL * 1024ULL; /* Spans L1[0] and L1[1] inside L0[16] */
+        CHECK(t8132 != NULL && l0_mem != NULL);
+        mock_init(&m, t8132);
+        host_pt_pool_init(&hp, 0x010100000000ULL);
+
+        /* Fail-closed: T8132 1 TiB window MUST reject omitted L0 instead of falling back to 2-level */
+        hp.pool.l0_va = NULL;
+        hp.pool.l0_pa = 0ULL;
+        CHECK(apple_ane_dart_init(&dart, &t8132->dart, &ops, triple_mask, &hp.pool) == APPLE_ANE_ERR_INVALID_ARG);
+
+        /* Fail-closed: hardware PARAMS3 with 36-bit VA_WIDTH cannot reach 0x10000000000 */
+        hp.pool.l0_va = l0_mem;
+        hp.pool.l0_pa = l0_pa;
+        m.dart[0].params3 = (42u << 24u) | (36u << 16u) | (2u << 8u) | 0u;
+        CHECK(apple_ane_dart_init(&dart, &t8132->dart, &ops, triple_mask, &hp.pool) == APPLE_ANE_ERR_OUT_OF_RANGE);
+        /* Restore real M4 T8132 PARAMS3 (PA=42, VA=41, MAJ=2, MIN=0) */
+        m.dart[0].params3 = (42u << 24u) | (41u << 16u) | (2u << 8u) | 0u;
+
+        /* Fail-closed: >=42-bit L0 PA exceeds TTBR encoding */
+        hp.pool.l0_pa = (1ULL << 42u);
+        CHECK(apple_ane_dart_init(&dart, &t8132->dart, &ops, triple_mask, &hp.pool) == APPLE_ANE_ERR_OUT_OF_RANGE);
+        hp.pool.l0_pa = l0_pa;
+
+        CHECK(apple_ane_dart_init(&dart, &t8132->dart, &ops, triple_mask, &hp.pool) == APPLE_ANE_OK);
+        CHECK(dart.has_bypass == true && dart.bypass_sid == 10u);
+        /* Bypass SID 10 must never be configured as a translated page-table stream */
+        CHECK(apple_ane_dart_enable_sid(&dart, 10u) == APPLE_ANE_ERR_INVALID_ARG);
+        CHECK(m.dart[0].ttbr[10] == 0u && m.dart[0].tcr[10] == 0u);
+        CHECK(dart.four_level == true);
+        CHECK(dart.pa_bits == 42u && dart.va_bits == 41u);
+        CHECK(dart.vm_base == 0x010000000000ULL);
+        CHECK(dart.l0_index == 16u);
+        CHECK(dart.iova_base == 0x010001000000ULL);
+        CHECK(apple_ane_dart_decode_l1(APPLE_ANE_DART_T8110, l0_mem[16u]) == hp.pool.l1_pa);
+        for (uint32_t d = 0u; d < 3u; ++d) {
+            CHECK(m.dart[d].ttbr[0] == apple_ane_dart_encode_ttbr(APPLE_ANE_DART_T8110, l0_pa));
+            CHECK(m.dart[d].tcr[0] == (AANE_DART_T8110_TCR_XLAT_EN | AANE_DART_T8110_TCR_FOUR_LEVEL));
+        }
+        CHECK(apple_ane_dart_map(&dart, 0u, pa_m4, span_size, AANE_DART_PROT_RW, &t8132_iova) == APPLE_ANE_OK);
+        CHECK(t8132_iova == 0x010001000000ULL);
+        CHECK(apple_ane_dart_translate(&dart, 0u, t8132_iova + 0x100u, &pa_out) == APPLE_ANE_OK);
+        CHECK(pa_out == pa_m4 + 0x100u);
+        /* +16 MiB crosses 0x10002000000 (L0[16] -> L1[1] -> L2[0]) */
+        CHECK(apple_ane_dart_translate(&dart, 0u, t8132_iova + 0x01000000ULL + 0x77Cu, &pa_out) == APPLE_ANE_OK);
+        CHECK(pa_out == pa_m4 + 0x01000000ULL + 0x77Cu);
+        /* Wrong-L0 / below-vm_base IOVAs rejected cleanly */
+        CHECK(apple_ane_dart_translate(&dart, 0u, 0x000001000000ULL, &pa_out) == APPLE_ANE_ERR_OUT_OF_RANGE);
+        CHECK(apple_ane_dart_translate(&dart, 0u, 0x020001000000ULL, &pa_out) == APPLE_ANE_ERR_OUT_OF_RANGE);
+        CHECK(apple_ane_dart_unmap(&dart, t8132_iova) == APPLE_ANE_OK);
+        CHECK(dart.active_mappings == 0u && dart.mapped_bytes == 0ULL);
+        CHECK(hp.l1_mem[0] == 0ULL && hp.l1_mem[1] == 0ULL);
+        host_pt_pool_free(&hp);
+        free(l0_mem);
+    }
 
     mock_init(&m, m1);
     host_pt_pool_init(&hp, 0x000805000000ULL);
@@ -1496,6 +1609,29 @@ static void test_rtkit_boot_handshake_and_el2_hw_ready(void)
         CHECK(hw.state == APPLE_ANE_STATE_RUNNING);
     }
 
+    /* Case G: M4 T8132 H16 EL2-managed PMGR -> 3-level DART_READY, reads ANE+0x0000, 0 reads >= 0x20000 */
+    {
+        const apple_ane_soc_profile_t *m4 = apple_ane_soc_find_by_id(APPLE_ANE_SOC_T8132);
+        CHECK(m4 != NULL);
+        uint32_t m4_el2_mask = APPLE_ANE_BANK_BIT(APPLE_ANE_BANK_ENGINE)   |
+                               APPLE_ANE_BANK_BIT(APPLE_ANE_BANK_DART_LLT) |
+                               APPLE_ANE_BANK_BIT(APPLE_ANE_BANK_DAPF_LLT);
+        mock_init(&m, m4);
+        m.h16_id_reg = 0x00000008u;
+        apple_ane_hw_t hw;
+        apple_ane_hw_config_t cfg_m4 = { m4_el2_mask, true, false, 0u, 0u, true };
+        CHECK(apple_ane_hw_init(&hw, m4, &ops, &cfg_m4) == APPLE_ANE_OK);
+        CHECK(apple_ane_hw_bringup(&hw, &hp.pool, 300ULL) == APPLE_ANE_OK);
+        CHECK(hw.state == APPLE_ANE_STATE_DART_READY);
+        CHECK(hw.dart.initialized && hw.dart.four_level);
+        CHECK(hw.hw_tm_info == 0x00000008u);
+        CHECK(m.h16_tm_reads == 0u);
+        CHECK(m.read_counts[APPLE_ANE_BANK_PMGR] == 0u);
+        uint64_t m4_iova = 0ULL;
+        CHECK(apple_ane_dart_map(&hw.dart, 0u, 0x10020000000ULL, 0x4000ULL,
+                                 AANE_DART_PROT_RW, &m4_iova) == APPLE_ANE_OK);
+    }
+
     host_pt_pool_free(&hp);
 }
 
@@ -1527,9 +1663,18 @@ static void test_h16_extended_td_fields_and_validation(void)
     /* BF16 rejected on H13/H14, accepted on H16 */
     CHECK(apple_ane_td_validate_for_soc(m1, &tp, APPLE_ANE_DTYPE_BF16) == APPLE_ANE_ERR_UNSUPPORTED);
     CHECK(apple_ane_td_validate_for_soc(m2, &tp, APPLE_ANE_DTYPE_BF16) == APPLE_ANE_ERR_UNSUPPORTED);
+    CHECK(m4->ane_type == 0x100u && m4max->ane_type == 0x110u);
     CHECK(apple_ane_td_validate_for_soc(m4, &tp, APPLE_ANE_DTYPE_BF16) == APPLE_ANE_OK);
     CHECK(apple_ane_td_validate_for_soc(m4max, &tp, APPLE_ANE_DTYPE_BF16) == APPLE_ANE_OK);
     CHECK(apple_ane_td_validate_for_soc(m4max, &tp, (apple_ane_dtype_t)99u) == APPLE_ANE_ERR_INVALID_ARG);
+    {
+        apple_ane_soc_profile_t bogus_h16 = *m4;
+        bogus_h16.ane_type = 0x120u;
+        CHECK(apple_ane_td_validate_for_soc(&bogus_h16, &tp, APPLE_ANE_DTYPE_BF16) == APPLE_ANE_ERR_STATE);
+        bogus_h16 = *m4;
+        bogus_h16.pa_bits = 36u;
+        CHECK(apple_ane_td_validate_for_soc(&bogus_h16, &tp, APPLE_ANE_DTYPE_FP16) == APPLE_ANE_ERR_STATE);
+    }
 
     /* Base TD gen hint: bit 3 clear on H14, bit 3 set on H16, 0xA4 magic preserved */
     apple_ane_td_t td_h14, td_h16;
@@ -2428,6 +2573,49 @@ static void test_umd_ep_end_to_end_h14_h16_and_ort_fallback(void)
         OrtStatus *ost = OrtSessionOptionsAppendExecutionProvider_AppleAne_V2(ort_opts, &ep_opts);
         CHECK(ost == NULL);
         ane_ep_ort_detach(ort_opts);
+
+        CHECK(ane_ep_free_surface(sess, s_in.handle) == APPLE_ANE_OK);
+        CHECK(ane_ep_free_surface(sess, s_out.handle) == APPLE_ANE_OK);
+        ane_ep_close(sess);
+        mock_kmdf_destroy(&dev);
+    }
+
+    /* Scenario B2: M4 (T8132 / Mac16,13, ane_type=0x100, bypass-10) H16 Active */
+    {
+        mock_kmdf_dev_t dev;
+        mock_kmdf_init(&dev, APPLE_ANE_SOC_T8132, false, false);
+        ane_ep_transport_ops_t xport = mock_kmdf_transport(&dev);
+
+        ane_ep_session_t *sess = NULL;
+        CHECK(ane_ep_open_with_transport("\\\\.\\AppleAne", &xport, &sess) == APPLE_ANE_OK);
+
+        apple_ane_get_caps_t caps;
+        CHECK(ane_ep_query_caps(sess, &caps) == APPLE_ANE_OK);
+        CHECK(caps.soc_id == APPLE_ANE_SOC_T8132 && caps.ane_gen == APPLE_ANE_GEN_H16 &&
+              caps.ane_type == 0x100u);
+
+        ane_ep_surface_t s_in, s_out;
+        ane_ep_surface_desc_t sd;
+        memset(&sd, 0, sizeof(sd));
+        sd.usage_flags = APPLE_ANE_SURF_INPUT_TENSOR;
+        sd.dtype = APPLE_ANE_DTYPE_BF16;
+        sd.dim_n = 1u; sd.dim_c = 2u; sd.dim_h = 2u; sd.dim_w = 4u;
+        CHECK(ane_ep_alloc_surface(sess, &sd, &s_in) == APPLE_ANE_OK);
+        sd.usage_flags = APPLE_ANE_SURF_OUTPUT_TENSOR;
+        CHECK(ane_ep_alloc_surface(sess, &sd, &s_out) == APPLE_ANE_OK);
+
+        ane_ep_graph_node_t node;
+        memset(&node, 0, sizeof(node));
+        node.op             = ANE_EP_OP_ELEMWISE_GELU;
+        node.dtype          = APPLE_ANE_DTYPE_BF16;
+        node.input_surface  = s_in.handle;
+        node.output_surface = s_out.handle;
+        node.n = 1u; node.c_in = 2u; node.c_out = 2u; node.h = 2u; node.w = 4u;
+        ane_ep_graph_desc_t graph = { &node, 1u, 0u };
+
+        uint64_t fence = 0ULL;
+        CHECK(ane_ep_submit_graph(sess, &graph, 2u, APPLE_ANE_TASK_FLAG_REALTIME, &fence) == APPLE_ANE_OK);
+        CHECK(fence == 1ULL);
 
         CHECK(ane_ep_free_surface(sess, s_in.handle) == APPLE_ANE_OK);
         CHECK(ane_ep_free_surface(sess, s_out.handle) == APPLE_ANE_OK);

@@ -1,5 +1,5 @@
 ;
-; AppleMedia.inf - Multi-SoC Apple Silicon Hardware Media Engine KMDF Driver + MFT (1.0.0.4)
+; AppleMedia.inf - Multi-SoC Apple Silicon Hardware Media Engine KMDF Driver + MFT (1.0.0.7)
 ;
 ; Owns Apple Video Decoder (AVD0), Apple Video Encoder (AVE0),
 ; Apple JPEG Processor (AJP0/AJP1), and Apple ProRes Accelerator (APR0/APR1)
@@ -29,7 +29,7 @@ Signature="$WINDOWS NT$"
 Class=MEDIA
 ClassGuid={4d36e96c-e325-11ce-bfc1-08002be10318}
 Provider=%ProviderName%
-DriverVer=12/08/2026,1.0.0.4
+DriverVer=12/09/2026,1.0.0.7
 CatalogFile=AppleMedia.cat
 PnpLockdown=1
 

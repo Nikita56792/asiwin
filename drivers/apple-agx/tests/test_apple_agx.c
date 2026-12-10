@@ -1010,6 +1010,19 @@ static void test_soc_profile_collision_detection(void) {
         CHECK(agx_hw_profile_by_irq(m4_irq) == agx_hw_profile_by_id(AGX_PROFILE_G16G_T8132));
         CHECK(agx_hw_profile_by_irq(999u) == agx_hw_profile_by_id(AGX_PROFILE_G16G_T8132));
         CHECK(agx_hw_profile_by_irq(974u) != agx_hw_profile_by_id(AGX_PROFILE_G16G_T8132));
+
+        /* Live Mac16,13 ACPI _CRS with trimmed SGX BAR0 (0x2600000) + GFX-ASC BAR1 + EL2 SPI 714/718
+         * MUST still resolve to M4 T8132 even with generic ACPI\APPL0002 or NULL HWID! */
+        const uint64_t m4_crs_bases[2] = { 0x300000000ULL, 0x302600000ULL };
+        const uint64_t m4_crs_sizes[2] = { 0x2600000ULL,   0x88000ULL };
+        const uint32_t el2_spis[2]     = { AGX_EL2_PLAT_AGX0_SPI, 718u };
+        const char *gen_hwid[]         = { "ACPI\\APPL0002" };
+        const agx_hw_profile_t *p3 = agx_hw_profile_detect(
+            gen_hwid, 1u, el2_spis, 2u, m4_crs_bases, m4_crs_sizes, 2u);
+        CHECK(p3 != NULL && p3->id == AGX_PROFILE_G16G_T8132);
+        const agx_hw_profile_t *p4 = agx_hw_profile_detect(
+            NULL, 0u, el2_spis, 2u, &m4_crs_bases[0], &m4_crs_sizes[0], 1u);
+        CHECK(p4 != NULL && p4->id == AGX_PROFILE_G16G_T8132);
     }
 
     /* 9h. M4 Max T6041 (HWID APG06041, IRQ 1481, MMIO 0x288000000) */
@@ -1026,6 +1039,13 @@ static void test_soc_profile_collision_detection(void) {
         const agx_hw_profile_t *p2 = agx_hw_profile_detect(
             NULL, 0u, NULL, 0u, &m4max_base, &m4max_size, 1u);
         CHECK(p2 != NULL && p2->id == AGX_PROFILE_G16X_T6041);
+
+        /* EL2 SPI 714 + generic APPL0002 with M4 Pro/Max MMIO 0x288000000 MUST NOT hijack to T8112 */
+        const char *gen_hwid[] = { "ACPI\\APPL0002" };
+        const uint32_t el2_spi = AGX_EL2_PLAT_AGX0_SPI;
+        const agx_hw_profile_t *p3 = agx_hw_profile_detect(
+            gen_hwid, 1u, &el2_spi, 1u, &m4max_base, &m4max_size, 1u);
+        CHECK(p3 != NULL && p3->id == AGX_PROFILE_G16X_T6041);
     }
 
     /* 9i. M2 Pro (T6020) vs M2 Max (T6021) share MMIO base 0x404000000 -> HWID disambiguates */
@@ -1081,7 +1101,47 @@ static void test_t8132_live_mmio_ext_edid_and_audio_infoframes(void) {
     CHECK(t8132 != NULL);
     CHECK(t8132->sgx.base == 0x300000000ULL && t8132->sgx.size == 0x4000000ULL);
     CHECK(t8132->sgx_aux.base == 0x300D00000ULL && t8132->sgx_aux.size == 0x180000ULL);
+    CHECK(t8132->gfx_asc.base == 0x302600000ULL && t8132->gfx_asc.size == 0x88000ULL);
+    CHECK(t8132->gfx_asc_aux.base == 0x302050000ULL && t8132->gfx_asc_aux.size == 0x8ULL);
+    CHECK(t8132->core_mask_reg_offset == 0x00E01500u);
+    CHECK(agx_hw_profile_mmio_contains(t8132, 0x302050000ULL, 0x8ULL));
     CHECK(t8132->irqs.first_irq == 975u && t8132->irqs.last_irq == 999u);
+
+    /* 10a-ii. Live Mac16,13 sgx perf-states & perf-states-sram verification */
+    {
+        const uint32_t exp_freq[16] = {
+            0u, 338u, 618u, 796u, 836u, 928u, 952u, 1056u,
+            1053u, 1170u, 1152u, 1278u, 1204u, 1338u, 1326u, 1470u
+        };
+        const uint32_t exp_volt[16] = {
+            125u, 630u, 650u, 675u, 720u, 720u, 775u, 775u,
+            835u, 835u, 875u, 875u, 905u, 905u, 980u, 980u
+        };
+        const uint32_t exp_sram[16] = {
+            780u, 780u, 780u, 780u, 780u, 780u, 780u, 780u,
+            835u, 835u, 875u, 875u, 905u, 905u, 980u, 980u
+        };
+        CHECK(t8132->power.opp_count == 16u);
+        for (uint32_t i = 0u; i < 16u; ++i) {
+            CHECK(t8132->power.opp_table[i].freq_mhz == exp_freq[i]);
+            CHECK(t8132->power.opp_table[i].volt_mv == exp_volt[i]);
+            CHECK(t8132->power.opp_table[i].sram_volt_mv == exp_sram[i]);
+        }
+        /* Power governor transitions cleanly from boot (836 MHz) -> nominal (1170 MHz) -> turbo (1470 MHz) */
+        agx_power_governor_t m4_gov;
+        CHECK(agx_power_gov_init(&m4_gov, t8132, AGX_PWR_MODE_BALANCED));
+        CHECK(m4_gov.current_freq_mhz == 836u && m4_gov.current_volt_mv == 720u);
+        CHECK(agx_power_gov_apply_initdata(&m4_gov, NULL));
+        uint32_t m4_ps = 0u;
+        CHECK(agx_power_gov_on_workload(&m4_gov, 4u, true, 100ULL, &m4_ps));
+        CHECK(m4_ps == 15u && m4_gov.current_freq_mhz == 1470u && m4_gov.current_volt_mv == 980u);
+
+        /* Negative G16 OPP check: non-increasing freq within same voltage pair fails closed */
+        agx_hw_profile_t bad_g16 = *t8132;
+        bad_g16.power.opp_table[9].freq_mhz = 1050u;
+        bad_g16.power.nominal_freq_mhz = 1050u;
+        CHECK(!agx_hw_profile_validate(&bad_g16));
+    }
     CHECK(agx_hw_profile_mmio_contains(t8132, 0x300000000ULL, 0x4000ULL));
     CHECK(agx_hw_profile_mmio_contains(t8132, 0x300D00000ULL, 0x10000ULL));
     CHECK(!agx_hw_profile_mmio_contains(t8132, 0x204000000ULL, 0x4000ULL));
@@ -1126,6 +1186,9 @@ static void test_t8132_live_mmio_ext_edid_and_audio_infoframes(void) {
     const agx_hw_profile_t *t6040 = agx_hw_profile_by_id(AGX_PROFILE_G16S_T6040);
     const agx_hw_profile_t *t6041 = agx_hw_profile_by_id(AGX_PROFILE_G16X_T6041);
     CHECK(t8112 != NULL && t6040 != NULL && t6041 != NULL);
+    CHECK(t8112->core_mask_reg_offset == 0x00D01500u);
+    CHECK(t6040->core_mask_reg_offset == 0x00E01500u);
+    CHECK(t6041->core_mask_reg_offset == 0x00E01500u);
 
     CHECK(t8112->display.ext_pipe_count == 1u);
     CHECK(agx_hw_profile_get_dcp_pipe(t8112, 0u)->disp.base == 0x230000000ULL);

@@ -10,8 +10,10 @@ BUILD ?= build
 CORE_HDRS := core/brcm_soc.h core/brcm_fw_loader.h core/brcm_msgbuf.h core/brcm_bt_pcie.h win/apple_pcie_dart_hvc.h
 CORE_SRCS := core/brcm_soc.c core/brcm_fw_loader.c core/brcm_msgbuf.c core/brcm_bt_pcie.c
 DART_SRC  := win/apple_pcie_dart_hvc.c
-TEST_SRC  := tests/test_apple_wlan_bt.c
-TEST_BIN  := $(BUILD)/test_apple_wlan_bt
+TEST_SRC     := tests/test_apple_wlan_bt.c
+TEST_BIN     := $(BUILD)/test_apple_wlan_bt
+BT_DISC_SRC  := tests/test_apple_bt_discovery.c
+BT_DISC_BIN  := $(BUILD)/test_apple_bt_discovery
 
 HOST_CFLAGS := -std=c11 -Wall -Wextra -Werror -Wpedantic -O1 -g \
                -fsanitize=address,undefined -fno-omit-frame-pointer \
@@ -36,6 +38,9 @@ $(BUILD)/msvc:
 $(TEST_BIN): $(CORE_SRCS) $(DART_SRC) $(TEST_SRC) $(CORE_HDRS) | $(BUILD)
 	$(CC) $(HOST_CFLAGS) $(CORE_SRCS) $(DART_SRC) $(TEST_SRC) -o $@
 
+$(BT_DISC_BIN): $(CORE_SRCS) $(BT_DISC_SRC) $(CORE_HDRS) | $(BUILD)
+	$(CC) $(HOST_CFLAGS) $(CORE_SRCS) $(BT_DISC_SRC) -o $@
+
 $(BUILD)/msvc/%.obj: core/%.c $(CORE_HDRS) | $(BUILD)/msvc
 	$(CC) $(MSVC_CFLAGS) -c $< -o $@
 
@@ -56,8 +61,9 @@ msvc-check: $(MSVC_OBJS)
 	done
 	@echo "[OK] ARM64 Windows MSVC PE/COFF freestanding compilation succeeded for all core modules (0 libc, 0 FPU)."
 
-test: $(TEST_BIN) msvc-check
+test: $(TEST_BIN) $(BT_DISC_BIN) msvc-check
 	./$(TEST_BIN)
+	./$(BT_DISC_BIN)
 
 clean:
 	rm -rf $(BUILD)

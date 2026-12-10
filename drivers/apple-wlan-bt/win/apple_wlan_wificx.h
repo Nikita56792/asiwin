@@ -47,6 +47,7 @@
 #define APPLE_WLAN_MAX_FW_BYTES         (4U * 1024U * 1024U)
 #define APPLE_WLAN_MAX_NVRAM_BYTES      (64U * 1024U)
 #define APPLE_WLAN_MAX_CLM_BYTES        (256U * 1024U)
+#define APPLE_WLAN_MAX_SIG_BYTES        65536U
 #define APPLE_WLAN_MAX_WDI_IND_BYTES    16384U
 #define APPLE_WLAN_SYNC_IOCTL_RESP_BYTES 1024U               /* Supports assoc_info / assoc_*_ies */
 #define APPLE_WLAN_FW_CONSOLE_BYTES     2048U                /* Full ARM trap header + stack trace */
@@ -323,6 +324,8 @@ typedef struct _APPLE_WLAN_DEVICE_CONTEXT {
 
     /* Async escan BSS cache & link state */
     brcm_bss_cache_t        BssCache;
+    brcm_bss_cache_t       *BssCachePrev;   /* Retained cross-scan BSS lookup cache for AssocResult */
+    UINT32                  BssPrevCursor;
     UINT16                  NextScanSyncId;
     BOOLEAN                 Connected;
     BOOLEAN                 LinkUp;
@@ -394,6 +397,21 @@ typedef struct _APPLE_WLAN_DEVICE_CONTEXT {
 
     /* Connect, key & data-path diagnostic telemetry (published to HKLM device params) */
     UINT8                   NegotiatedJoinVer;
+    UINT8                   NegotiatedScanVer;
+    ULONG                   JoinVerRaw;
+    ULONG                   ScanVerRaw;
+    BOOLEAN                 EventMsgsNegotiated;
+    BOOLEAN                 EventMsgsUseExt;
+    UINT8                   EventMsgsLen;
+    LONG                    EventMsgsLastErr;
+    ULONG                   RxAdvanceCalls;
+    ULONG                   RxReapedAdvance;
+    ULONG                   RxDroppedNoAssoc;
+    ULONG                   RxEatenDiagPump;
+    ULONG                   RxEmitFail;
+    ULONG                   RxNoRingSpace;
+    ULONG                   RxBadPktId;
+    BOOLEAN                 RxQueueCancelled;
     ULONG                   ConnectStepMask;
     ULONG                   ConnectJoinVer;
     LONG                    ConnectJoinErr;
@@ -415,6 +433,8 @@ typedef struct _APPLE_WLAN_DEVICE_CONTEXT {
     /* WPA2/EAPOL & secure-connect telemetry (never overwritten by Open fallback) */
     ULONG                   EapolRxCount;
     ULONG                   EapolTxCount;
+    ULONG                   EapolTxM4Count;
+    ULONG                   AddKeyWaitMs;
     ULONG                   EapolRxFirstKeyInfo;
     ULONG                   EapolTxFirstKeyInfo;
     ULONG                   EapolRxLastKeyInfo;
@@ -429,6 +449,14 @@ typedef struct _APPLE_WLAN_DEVICE_CONTEXT {
     ULONG                   LastSecWpaIeLen;
     ULONG                   LastSecAssocReqIeLen;
     ULONG                   LastSecAssocRespIeLen;
+    UCHAR                   LastSecTargetBssid[6];
+    UCHAR                   LastSecConnBssid[6];
+    ULONG                   LastSecBcnMeta;
+    char                    LastSecBcnRsnHex[160];
+    char                    LastSecReqRsnHex[160];
+    char                    LastSecBcnTags[256];
+    char                    LastSecBcnFullHex[768];
+    char                    LastSecAssocParamsHex[128];
     LONG                    WsecKeyLastErr;
     ULONG                   WsecKeyCountOk;
     ULONG                   WsecKeyCountFail;
@@ -535,6 +563,8 @@ EVT_NET_ADAPTER_CREATE_RXQUEUE            AppleWlanEvtCreateRxQueue;
 EVT_PACKET_QUEUE_ADVANCE                  AppleWlanEvtTxQueueAdvance;
 EVT_PACKET_QUEUE_ADVANCE                  AppleWlanEvtRxQueueAdvance;
 EVT_PACKET_QUEUE_SET_NOTIFICATION_ENABLED AppleWlanEvtQueueSetNotification;
+EVT_PACKET_QUEUE_START                    AppleWlanEvtQueueStart;
 EVT_PACKET_QUEUE_CANCEL                   AppleWlanEvtQueueCancel;
+EVT_WDF_OBJECT_CONTEXT_CLEANUP            AppleWlanEvtRxQueueCleanup;
 
 #endif /* APPLE_WLAN_WIFICX_H_ */

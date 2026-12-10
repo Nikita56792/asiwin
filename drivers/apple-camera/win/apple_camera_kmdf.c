@@ -49,7 +49,8 @@
  * Driver-Global Unload Hook (KMDF Miniport + AVStream Coexistence)
  * ========================================================================== */
 
-static PDRIVER_UNLOAD g_AppCamKsDriverUnload = NULL;
+static PDRIVER_UNLOAD   g_AppCamKsDriverUnload  = NULL;
+static PDRIVER_DISPATCH g_AppCamKsDeviceControl = NULL;
 
 /* ==========================================================================
  * AVStream GUID Definitions (Pure C11 Safe — No C++ __uuidof Dependencies)
@@ -328,13 +329,27 @@ static void AppCamMmioWrite32(void *vctx, uint32_t bank, uint32_t offset, uint32
 
 static uint64_t AppCamMmioRead64(void *vctx, uint32_t bank, uint32_t offset)
 {
-    uint32_t lo = AppCamMmioRead32(vctx, bank, offset);
-    uint32_t hi = AppCamMmioRead32(vctx, bank, offset + 4u);
+    PAPPCAM_DEVICE_CONTEXT ctx = (PAPPCAM_DEVICE_CONTEXT)vctx;
+    uint32_t lo;
+    uint32_t hi;
+    if (ctx == NULL || bank >= 7u || ctx->BankVa[bank] == NULL ||
+        offset > ctx->BankLen[bank] || (ctx->BankLen[bank] - offset) < 8u ||
+        offset > 0xFFFFFFFBu) {
+        return 0xFFFFFFFFFFFFFFFFULL;
+    }
+    lo = AppCamMmioRead32(vctx, bank, offset);
+    hi = AppCamMmioRead32(vctx, bank, offset + 4u);
     return (uint64_t)lo | ((uint64_t)hi << 32u);
 }
 
 static void AppCamMmioWrite64(void *vctx, uint32_t bank, uint32_t offset, uint64_t val)
 {
+    PAPPCAM_DEVICE_CONTEXT ctx = (PAPPCAM_DEVICE_CONTEXT)vctx;
+    if (ctx == NULL || bank >= 7u || ctx->BankVa[bank] == NULL ||
+        offset > ctx->BankLen[bank] || (ctx->BankLen[bank] - offset) < 8u ||
+        offset > 0xFFFFFFFBu) {
+        return;
+    }
     AppCamMmioWrite32(vctx, bank, offset, (uint32_t)(val & 0xFFFFFFFFULL));
     AppCamMmioWrite32(vctx, bank, offset + 4u, (uint32_t)(val >> 32u));
 }
@@ -635,6 +650,10 @@ static VOID AppCamTryLoadSetfile(PAPPCAM_DEVICE_CONTEXT ctx)
         L"\\SystemRoot\\System32\\drivers\\isp_1921_01XX.dat",
         L"\\SystemRoot\\System32\\drivers\\AppleCamera\\isp_1921_01XX.dat"
     };
+    static const WCHAR *const kJ715Paths[2] = {
+        L"\\SystemRoot\\System32\\drivers\\isp-setfile-j715.bin",
+        L"\\SystemRoot\\System32\\drivers\\AppleCamera\\isp-setfile-j715.bin"
+    };
     static const WCHAR *const kJ613Paths[2] = {
         L"\\SystemRoot\\System32\\drivers\\isp-setfile-j613.bin",
         L"\\SystemRoot\\System32\\drivers\\AppleCamera\\isp-setfile-j613.bin"
@@ -647,7 +666,7 @@ static VOID AppCamTryLoadSetfile(PAPPCAM_DEVICE_CONTEXT ctx)
         L"\\SystemRoot\\System32\\drivers\\isp-setfile-j616.bin",
         L"\\SystemRoot\\System32\\drivers\\AppleCamera\\isp-setfile-j616.bin"
     };
-    const WCHAR *paths[8];
+    const WCHAR *paths[10];
     ULONG pathCount = 0u;
 
     if (ctx == NULL || KeGetCurrentIrql() != PASSIVE_LEVEL) {
@@ -655,6 +674,8 @@ static VOID AppCamTryLoadSetfile(PAPPCAM_DEVICE_CONTEXT ctx)
     }
 
     if (ctx->SocId == APPLE_ISP_SOC_T8132) {
+        paths[pathCount++] = kJ715Paths[0];
+        paths[pathCount++] = kJ715Paths[1];
         paths[pathCount++] = kJ613Paths[0];
         paths[pathCount++] = kJ613Paths[1];
         paths[pathCount++] = kJ614Paths[0];
@@ -2157,10 +2178,16 @@ static NTSTATUS AppCamPinSetDeviceState(_In_ PKSPIN Pin,
             if (devCtx->Cisp.streaming) {
                 (VOID)apple_isp_cisp_stop_streaming(&devCtx->Cisp);
             }
-            ispSt = apple_isp_cisp_start_streaming(&devCtx->Cisp,
-                                                   pinCtx->Width,
-                                                   pinCtx->Height,
-                                                   APPCAM_CAPTURE_SLOT_COUNT);
+            if (devCtx->SocId == APPLE_ISP_SOC_T8132 ||
+                devCtx->SocId == APPLE_ISP_SOC_T6040 ||
+                devCtx->SocId == APPLE_ISP_SOC_T6041) {
+                ispSt = APPLE_ISP_ERR_NO_HW;
+            } else {
+                ispSt = apple_isp_cisp_start_streaming(&devCtx->Cisp,
+                                                       pinCtx->Width,
+                                                       pinCtx->Height,
+                                                       APPCAM_CAPTURE_SLOT_COUNT);
+            }
         }
 
         if (ispSt != APPLE_ISP_OK) {
@@ -2504,6 +2531,8 @@ static NTSTATUS AppCamDevicePnpStart(_In_ PKSDEVICE Device,
                               ctx->HasPmgr ? true : false,
                               ctx->HasMbox ? true : false,
                               ctx->El2InfoValid ? &ctx->El2Info : NULL);
+    (VOID)apple_isp_cisp_set_aux_bar_size(&ctx->Cisp,
+                                          ctx->HasPmgr ? (uint64_t)ctx->BankLen[APPLE_ISP_BANK_AUX] : 0ULL);
 
     if (ctx->SetfileBuf != NULL && ctx->SetfileSize > 0u) {
         (VOID)apple_isp_cisp_set_calibration(&ctx->Cisp, ctx->SetfileBuf, ctx->SetfileSize);
@@ -2513,8 +2542,14 @@ static NTSTATUS AppCamDevicePnpStart(_In_ PKSDEVICE Device,
      * If live mbox BAR + EL2 firmware segments + DART are all ready, probe and
      * detect the sensor immediately during Start (then cleanly suspend until
      * FrameServer transitions a pin to KSSTATE_RUN, matching Asahi probe!).
+     * On M4 (T8132/T6040/T6041), M1/M2 ASC7 coproc reset offsets (+0x1010310 /
+     * +0x1400044) are unverified and can latch SPTM-locked L2C SErrors, so keep
+     * M4 cleanly at APPLE_ISP_STAGE_DART_READY (3-level DART-ISP0 + EL2 segments).
      */
-    if (ctx->Cisp.stage == APPLE_ISP_STAGE_DART_READY) {
+    if (ctx->Cisp.stage == APPLE_ISP_STAGE_DART_READY &&
+        ctx->SocId != APPLE_ISP_SOC_T8132 &&
+        ctx->SocId != APPLE_ISP_SOC_T6040 &&
+        ctx->SocId != APPLE_ISP_SOC_T6041) {
         if (apple_isp_cisp_boot(&ctx->Cisp) == APPLE_ISP_OK) {
             (VOID)apple_isp_cisp_detect_camera(&ctx->Cisp);
             (VOID)apple_isp_cisp_shutdown(&ctx->Cisp);
@@ -2651,6 +2686,136 @@ static const KSDEVICE_DESCRIPTOR g_AppCamKsDeviceDescriptor = {
  * DriverEntry & Unload (KMDF 1.33 Miniport + AVStream KsInitializeDriver)
  * ========================================================================== */
 
+static VOID AppCamCopyAsciiSafe(const char *src, char *dst, SIZE_T dstCap)
+{
+    SIZE_T i = 0u;
+    if (dst == NULL || dstCap == 0u) {
+        return;
+    }
+    if (src != NULL) {
+        while (i + 1u < dstCap && src[i] != '\0') {
+            dst[i] = src[i];
+            i++;
+        }
+    }
+    dst[i] = '\0';
+}
+
+static NTSTATUS AppCamDispatchDeviceControl(_In_ PDEVICE_OBJECT DeviceObject, _Inout_ PIRP Irp)
+{
+    PIO_STACK_LOCATION irpSp = IoGetCurrentIrpStackLocation(Irp);
+    ULONG ioctl = (irpSp != NULL) ? irpSp->Parameters.DeviceIoControl.IoControlCode : 0u;
+
+    if (ioctl == IOCTL_APPCAM_GET_CAPS || ioctl == IOCTL_APPCAM_GET_FW_DIAG) {
+        PKSDEVICE ksDev = (DeviceObject != NULL) ? KsGetDeviceForDeviceObject(DeviceObject) : NULL;
+        PAPPCAM_DEVICE_CONTEXT ctx = (ksDev != NULL) ? (PAPPCAM_DEVICE_CONTEXT)ksDev->Context : NULL;
+        ULONG outLen = irpSp->Parameters.DeviceIoControl.OutputBufferLength;
+        PVOID sysBuf = Irp->AssociatedIrp.SystemBuffer;
+
+        if (ctx == NULL) {
+            Irp->IoStatus.Status      = STATUS_DEVICE_NOT_READY;
+            Irp->IoStatus.Information = 0u;
+            IoCompleteRequest(Irp, IO_NO_INCREMENT);
+            return STATUS_DEVICE_NOT_READY;
+        }
+
+        if (ioctl == IOCTL_APPCAM_GET_CAPS) {
+            if (sysBuf == NULL || outLen < sizeof(APPCAM_CAPS)) {
+                Irp->IoStatus.Status      = STATUS_BUFFER_TOO_SMALL;
+                Irp->IoStatus.Information = 0u;
+                IoCompleteRequest(Irp, IO_NO_INCREMENT);
+                return STATUS_BUFFER_TOO_SMALL;
+            }
+            APPCAM_CAPS caps;
+            RtlZeroMemory(&caps, sizeof(caps));
+            caps.StructSize = (uint32_t)sizeof(APPCAM_CAPS);
+            caps.ChipId     = (ctx->Profile != NULL) ? (uint32_t)ctx->Profile->soc_id : (uint32_t)ctx->SocId;
+            caps.FwGen      = (ctx->Profile != NULL) ? (uint32_t)ctx->Profile->fw_gen : 14u;
+            caps.MaxWidth   = (ctx->Profile != NULL) ? ctx->Profile->max_width : APPCAM_FHD_WIDTH;
+            caps.MaxHeight  = (ctx->Profile != NULL) ? ctx->Profile->max_height : APPCAM_FHD_HEIGHT;
+            caps.MaxFps     = (ctx->Profile != NULL) ? ctx->Profile->max_fps : 30u;
+            caps.SensorMegapixels = (ctx->Profile != NULL) ? ctx->Profile->sensor_mp : 2u;
+            caps.Flags      = APPCAM_CAPS_FLAG_NV12 | APPCAM_CAPS_FLAG_YUY2;
+            if (ctx->Profile != NULL && ctx->Profile->has_center_stage) {
+                caps.Flags |= APPCAM_CAPS_FLAG_CENTER_STAGE;
+            }
+            if (ctx->Cisp.streaming) {
+                caps.Flags |= APPCAM_CAPS_FLAG_STREAMING;
+            }
+            if (ctx->Cisp.stage == APPLE_ISP_STAGE_READY ||
+                ctx->Cisp.stage == APPLE_ISP_STAGE_STREAMING) {
+                caps.Flags |= APPCAM_CAPS_FLAG_FW_READY;
+            } else if (ctx->El2InfoValid && ctx->Cisp.stage == APPLE_ISP_STAGE_DART_READY) {
+                caps.Flags |= APPCAM_CAPS_FLAG_FW_LOADED_NO_CAL;
+            }
+            caps.ActiveWidth        = APPCAM_FHD_WIDTH;
+            caps.ActiveHeight       = APPCAM_FHD_HEIGHT;
+            caps.ActiveFps          = 30u;
+            caps.ActiveOutputFormat = 1u; /* APPLE_ISP_FMT_NV12 */
+            caps.FramesCompleted    = ctx->Cisp.frames_captured;
+            caps.FramesDropped      = ctx->Cisp.frames_dropped;
+            AppCamCopyAsciiSafe((ctx->Profile != NULL) ? ctx->Profile->soc_name : "T8132",
+                                caps.SocName, sizeof(caps.SocName));
+            AppCamCopyAsciiSafe((ctx->Profile != NULL) ? ctx->Profile->sensor_desc
+                                                       : "Apple ISP Camera",
+                                caps.SensorDesc, sizeof(caps.SensorDesc));
+
+            RtlCopyMemory(sysBuf, &caps, sizeof(caps));
+            Irp->IoStatus.Status      = STATUS_SUCCESS;
+            Irp->IoStatus.Information = sizeof(caps);
+            IoCompleteRequest(Irp, IO_NO_INCREMENT);
+            return STATUS_SUCCESS;
+        }
+
+        if (sysBuf == NULL || outLen < sizeof(APPCAM_FW_DIAG)) {
+            Irp->IoStatus.Status      = STATUS_BUFFER_TOO_SMALL;
+            Irp->IoStatus.Information = 0u;
+            IoCompleteRequest(Irp, IO_NO_INCREMENT);
+            return STATUS_BUFFER_TOO_SMALL;
+        }
+        APPCAM_FW_DIAG fw;
+        RtlZeroMemory(&fw, sizeof(fw));
+        fw.StructSize        = (uint32_t)sizeof(APPCAM_FW_DIAG);
+        fw.FwState           = (uint32_t)ctx->Cisp.stage;
+        fw.FwPresent         = ctx->El2InfoValid ? 1u : 0u;
+        fw.FwValid           = (ctx->Cisp.stage == APPLE_ISP_STAGE_READY ||
+                                ctx->Cisp.stage == APPLE_ISP_STAGE_STREAMING)
+                                   ? 1u
+                                   : 0u;
+        fw.FwSizeBytes       = (ctx->El2InfoValid && ctx->El2Info.heap_size <= 0xFFFFFFFFULL)
+                                   ? (uint32_t)ctx->El2Info.heap_size
+                                   : 0u;
+        fw.FwErrorCode       = (int32_t)ctx->Cisp.last_error;
+        fw.CalPresent        = (ctx->SetfileBuf != NULL && ctx->SetfileSize > 0u) ? 1u : 0u;
+        fw.CalValid          = fw.CalPresent;
+        fw.CalSizeBytes      = ctx->SetfileSize;
+        fw.SensorNativeWidth = (ctx->Profile != NULL) ? ctx->Profile->max_width : APPCAM_FHD_WIDTH;
+        fw.SensorNativeHeight = (ctx->Profile != NULL) ? ctx->Profile->max_height : APPCAM_FHD_HEIGHT;
+        fw.SensorMaxFps      = (ctx->Profile != NULL) ? ctx->Profile->max_fps : 30u;
+        fw.QueuePushed       = ctx->Cisp.frames_captured;
+        fw.QueuePopped       = ctx->Cisp.frames_captured;
+        fw.QueueOverrunDrops = ctx->Cisp.frames_dropped;
+        AppCamCopyAsciiSafe(apple_isp_cisp_stage_name(ctx->Cisp.stage),
+                            fw.StateName, sizeof(fw.StateName));
+        AppCamCopyAsciiSafe((ctx->Profile != NULL) ? ctx->Profile->soc_name : "T8132",
+                            fw.BoardId, sizeof(fw.BoardId));
+
+        RtlCopyMemory(sysBuf, &fw, sizeof(fw));
+        Irp->IoStatus.Status      = STATUS_SUCCESS;
+        Irp->IoStatus.Information = sizeof(fw);
+        IoCompleteRequest(Irp, IO_NO_INCREMENT);
+        return STATUS_SUCCESS;
+    }
+
+    if (g_AppCamKsDeviceControl != NULL) {
+        return g_AppCamKsDeviceControl(DeviceObject, Irp);
+    }
+    Irp->IoStatus.Status      = STATUS_INVALID_DEVICE_REQUEST;
+    Irp->IoStatus.Information = 0u;
+    IoCompleteRequest(Irp, IO_NO_INCREMENT);
+    return STATUS_INVALID_DEVICE_REQUEST;
+}
+
 static VOID AppCamDriverUnload(_In_ PDRIVER_OBJECT DriverObject)
 {
     if (g_AppCamKsDriverUnload != NULL) {
@@ -2699,6 +2864,8 @@ NTSTATUS DriverEntry(_In_ PDRIVER_OBJECT DriverObject,
         return status;
     }
 
+    g_AppCamKsDeviceControl = DriverObject->MajorFunction[IRP_MJ_DEVICE_CONTROL];
+    DriverObject->MajorFunction[IRP_MJ_DEVICE_CONTROL] = AppCamDispatchDeviceControl;
     g_AppCamKsDriverUnload     = DriverObject->DriverUnload;
     DriverObject->DriverUnload = AppCamDriverUnload;
     return STATUS_SUCCESS;

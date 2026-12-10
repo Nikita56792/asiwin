@@ -282,16 +282,20 @@ typedef struct _APPLE_AUDIO_DEVICE_CONTEXT {
     APPLE_MMIO_BAR          AdmacBar;           /* BAR0: admac-sio (0x238200000, 0x34000) */
     APPLE_MMIO_BAR          McaBar;             /* BAR1: mca-switch clusters (0x238400000, 0x18000) */
     APPLE_MMIO_BAR          I2c1Bar;            /* BAR2: Optional direct Apple PASemi i2c1 MMIO (L-Speakers) */
+    APPLE_MMIO_BAR          I2c2Bar;            /* Optional direct Apple PASemi i2c2 MMIO (CS42L84 AUX on T8132/T604x) */
     APPLE_MMIO_BAR          I2c3Bar;            /* BAR3: Optional direct Apple PASemi i2c3 MMIO (R-Speakers + CS42L84 AUX) */
     APPLE_MMIO_BAR          AopAdmacBar;        /* BAR4: admac-aop-audio (0x24A980000, 0x34000) */
     APPLE_MMIO_BAR          McaSwitchBar;       /* BAR5: mca-switch DMA/port switch (0x238300000, 0x30000) */
     APPLE_MMIO_BAR          IopAscBar;          /* Optional M4 iop-audio-controller ASC mailbox MMIO */
     PVOID                   El2CtrlVa;          /* EL2 sensor/AOP control page (0xF4008000, 0x1000) */
     BOOLEAN                 El2CtrlValid;       /* TRUE when EL2 magic 0x424C0000 verified */
+    BOOLEAN                 El2AopAudioMode;    /* TRUE on M4 when EL2 +0x5C AOPAudioService owns clocks/PMGR */
+    ULONG                   El2AopAudioMask;    /* Requested EL2 +0x5C bitmask [3:0] (spkr/cout/cin/hpai) */
     BOOLEAN                 iop_audio_mode;     /* TRUE on M4 iop-audio-controller (no McaBar MMIO) */
     BOOLEAN                 IopAudioReady;      /* TRUE when M4 RTKit IPC + shared ring initialized */
     BOOLEAN                 AopAdmacReady;      /* TRUE when BAR4 admac-aop-audio / leap-ns is mapped & initialized */
-    BOOLEAN                 AopMicPowered;      /* TRUE while EL2 AOP_MIC_CTRL (+0x30) == 1 */
+    BOOLEAN                 AopBasePowered;     /* TRUE while M4 admac-base-ns (0x393800000) is ungated via AOP */
+    BOOLEAN                 AopMicPowered;      /* TRUE while EL2 AOP_MIC_CTRL (+0x30) / 'hpai' is active */
     BOOLEAN                 DirectI2cActive;    /* TRUE when falling back to direct PASemi I2C MMIO */
     WDFINTERRUPT            AdmacInterrupt;     /* IRQ0: admac-sio (IRQ 760) */
     WDFINTERRUPT            AopInterrupt;       /* IRQ1: admac-aop-audio (IRQ 359) */
@@ -323,6 +327,7 @@ typedef struct _APPLE_AUDIO_DEVICE_CONTEXT {
 
     /* Active audio routing & synchronization */
     KSPIN_LOCK              HardwareLock;
+    KSPIN_LOCK              SpeakerDspLock;        /* Leaf spinlock serializing SpeakerDsp + SpeakerVolMute */
     KMUTEX                  DiagMutex;             /* Serializes passive-level diag IOCTLs vs PnP/Power */
     KMUTEX                  I2cMutex;              /* Serializes direct PASemi I2C MMIO transfers */
     volatile LONG           DiagActive;            /* Non-zero while diag tone/mic burst owns HW */

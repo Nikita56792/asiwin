@@ -1657,6 +1657,46 @@ brcm_status_t brcm_msgbuf_enable_events(brcm_msgbuf_t *mb,
     return brcm_msgbuf_iovar_set(mb, ifidx, "event_msgs", mask, sizeof(mask), out_trans_id);
 }
 
+brcm_status_t brcm_msgbuf_enable_events_ex(brcm_msgbuf_t *mb,
+                                           uint8_t        ifidx,
+                                           bool           use_ext,
+                                           uint8_t        mask_len,
+                                           uint16_t      *out_trans_id)
+{
+    if (mb == NULL || !mb->initialized) {
+        return BRCM_ERR_NOT_READY;
+    }
+    if (mask_len < BRCM_EVENTING_MASK_LEN || mask_len > BRCM_EVENTING_MASK_MAX_LEN) {
+        return BRCM_ERR_INVALID_ARG;
+    }
+    /* Same event set as brcm_msgbuf_enable_events(), padded to mask_len bytes. */
+    uint8_t buf[BRCM_EVENTMSGS_EXT_HDR_LEN + BRCM_EVENTING_MASK_MAX_LEN];
+    brcm_memzero(buf, sizeof(buf));
+    uint8_t *mask = use_ext ? (buf + BRCM_EVENTMSGS_EXT_HDR_LEN) : buf;
+    static const uint8_t kEvents[] = {
+        BRCM_EV_SET_SSID, BRCM_EV_DEAUTH, BRCM_EV_DEAUTH_IND, BRCM_EV_ASSOC,
+        BRCM_EV_ASSOC_IND, BRCM_EV_REASSOC_IND, BRCM_EV_DISASSOC_IND, BRCM_EV_LINK,
+        BRCM_EV_SCAN_COMPLETE, BRCM_EV_PSK_SUP, BRCM_EV_IF, BRCM_EV_PFN_NET_FOUND,
+        BRCM_EV_ACTION_FRAME, BRCM_EV_ACTION_FRAME_COMPLETE, BRCM_EV_ESCAN_RESULT,
+        BRCM_EV_ASSOC_REQ_IE, BRCM_EV_ASSOC_RESP_IE, BRCM_EV_EXT_AUTH_REQ,
+        BRCM_EV_EXT_AUTH_FRAME_RX
+    };
+    for (size_t i = 0U; i < (sizeof(kEvents) / sizeof(kEvents[0])); i++) {
+        uint8_t ev = kEvents[i];
+        mask[ev >> 3] |= (uint8_t)(1U << (ev & 7U));
+    }
+    if (!use_ext) {
+        return brcm_msgbuf_iovar_set(mb, ifidx, "event_msgs", buf, mask_len, out_trans_id);
+    }
+    /* bcmdhd eventmsgs_ext_t { u8 ver=1; u8 command=SET_MASK(3); u8 len; u8 maxgetsize; u8 mask[len]; } */
+    buf[0] = BRCM_EVENTMSGS_EXT_VER;
+    buf[1] = BRCM_EVENTMSGS_EXT_CMD_SET_MASK;
+    buf[2] = mask_len;
+    buf[3] = 0U;
+    return brcm_msgbuf_iovar_set(mb, ifidx, "event_msgs_ext", buf,
+                                 (size_t)BRCM_EVENTMSGS_EXT_HDR_LEN + mask_len, out_trans_id);
+}
+
 /* ==========================================================================
  * High-Level 802.11 Control Commands over MsgBuf IOCTL
  * ========================================================================== */
@@ -1737,12 +1777,38 @@ brcm_status_t brcm_msgbuf_iovar_set_u32(brcm_msgbuf_t *mb,
     return brcm_msgbuf_iovar_set(mb, ifidx, iovar_name, val_le, sizeof(val_le), out_trans_id);
 }
 
+brcm_status_t brcm_msgbuf_cmd_get_scan_ver(brcm_msgbuf_t *mb,
+                                           uint8_t        ifidx,
+                                           uint16_t      *out_trans_id)
+{
+    /* Query Broadcom "scan_ver" IOVAR ({le16 version=1, le16 length>=6, le16 scan_ver_major}). */
+    return brcm_msgbuf_iovar_get(mb, ifidx, "scan_ver", 16U, out_trans_id);
+}
+
+uint8_t brcm_msgbuf_parse_scan_ver(int16_t        fw_status,
+                                   const uint8_t *resp_buf,
+                                   size_t         resp_len)
+{
+    if (fw_status != 0 || resp_buf == NULL || resp_len < 2U) {
+        return 0U;
+    }
+    uint16_t w0 = brcm_get_le16(resp_buf + 0U);
+    if (resp_len >= 6U) {
+        uint16_t hdr_len = brcm_get_le16(resp_buf + 2U);
+        if (w0 == 1U && hdr_len >= 6U && hdr_len <= 16U) {
+            uint16_t major = brcm_get_le16(resp_buf + 4U);
+            return (major >= 1U && major <= 4U) ? (uint8_t)major : 0U;
+        }
+    }
+    return (w0 >= 1U && w0 <= 4U) ? (uint8_t)w0 : 0U;
+}
+
 brcm_status_t brcm_msgbuf_cmd_get_join_ver(brcm_msgbuf_t *mb,
                                            uint8_t        ifidx,
                                            uint16_t      *out_trans_id)
 {
-    /* Query Broadcom "join_ver" IOVAR (4-byte {le16 major, le16 minor} or le32 version;
-     * 16-byte response buffer avoids matching 6-byte cur_etheraddr heuristics). */
+    /* Query Broadcom "join_ver" IOVAR ({le16 version=1, le16 length=8, le16 join_ver_major, u8 pad[2]}
+     * or legacy 4-byte {le16 major, le16 minor}; 16-byte response buffer avoids matching 6-byte MAC). */
     return brcm_msgbuf_iovar_get(mb, ifidx, "join_ver", 16U, out_trans_id);
 }
 
@@ -1753,9 +1819,20 @@ uint8_t brcm_msgbuf_parse_join_ver(int16_t        fw_status,
     if (fw_status != 0 || resp_buf == NULL || resp_len < 2U) {
         return 0U;
     }
-    /* Both {__le16 major; __le16 minor;} and __le32 version carry major in bytes [0..1]. */
-    uint16_t major = brcm_get_le16(resp_buf);
-    return (major == 1U) ? 1U : 0U;
+    /* Modern Broadcom versioned header: {le16 version=1, le16 length>=6, le16 join_ver_major, ...} */
+    uint16_t w0 = brcm_get_le16(resp_buf + 0U);
+    if (resp_len >= 6U) {
+        uint16_t hdr_len = brcm_get_le16(resp_buf + 2U);
+        if (w0 == 1U && hdr_len >= 6U && hdr_len <= 16U) {
+            uint16_t major = brcm_get_le16(resp_buf + 4U);
+            if (major == 2U) {
+                return 2U;
+            }
+            return (major == 1U) ? 1U : 0U;
+        }
+    }
+    /* Legacy {__le16 major; __le16 minor;} and __le32 version carry major in bytes [0..1]. */
+    return (w0 == 1U) ? 1U : 0U;
 }
 
 bool brcm_msgbuf_join_err_is_ver_mismatch(int16_t fw_status)
@@ -1774,7 +1851,14 @@ size_t brcm_msgbuf_build_join_plan(uint8_t              negotiated_join_ver,
         return 0U;
     }
     size_t n = 0U;
-    if (negotiated_join_ver == 1U) {
+    if (negotiated_join_ver == 2U) {
+        if (n < max_ops) { out_ops[n++] = BRCM_JOIN_OP_EXT_V2_ALLCH; }
+        if (has_chanspec && n < max_ops) { out_ops[n++] = BRCM_JOIN_OP_EXT_V2_CH; }
+        if (n < max_ops) { out_ops[n++] = BRCM_JOIN_OP_EXT_V1_ALLCH; }
+        if (n < max_ops) { out_ops[n++] = BRCM_JOIN_OP_SSID_V1; }
+        if (n < max_ops) { out_ops[n++] = BRCM_JOIN_OP_EXT_V0_ALLCH; }
+        if (n < max_ops) { out_ops[n++] = BRCM_JOIN_OP_SSID_V0; }
+    } else if (negotiated_join_ver == 1U) {
         if (n < max_ops) { out_ops[n++] = BRCM_JOIN_OP_EXT_V1_ALLCH; }
         if (has_chanspec && n < max_ops) { out_ops[n++] = BRCM_JOIN_OP_EXT_V1_CH; }
         if (n < max_ops) { out_ops[n++] = BRCM_JOIN_OP_SSID_V1; }
@@ -1899,15 +1983,18 @@ static uint16_t brcm_encode_scan_chanspec(uint16_t ch)
     return (uint16_t)(0xC000U | 0x1000U | ch);
 }
 
-brcm_status_t brcm_msgbuf_escan_start_ex(brcm_msgbuf_t            *mb,
-                                         uint8_t                   ifidx,
-                                         const brcm_scan_params_t *params,
-                                         uint16_t                  sync_id,
-                                         bool                      use_v2,
-                                         uint16_t                 *out_trans_id)
+brcm_status_t brcm_msgbuf_escan_start_ver(brcm_msgbuf_t            *mb,
+                                          uint8_t                   ifidx,
+                                          const brcm_scan_params_t *params,
+                                          uint16_t                  sync_id,
+                                          uint8_t                   scan_ver,
+                                          uint16_t                 *out_trans_id)
 {
     if (params == NULL || params->ssid_len > BRCM_MSGBUF_MAX_SSID_LEN ||
         params->nchannels > 64U) {
+        return BRCM_ERR_INVALID_ARG;
+    }
+    if (scan_ver < BRCM_ESCAN_REQ_VERSION_V1 || scan_ver > BRCM_ESCAN_REQ_VERSION_V4) {
         return BRCM_ERR_INVALID_ARG;
     }
 
@@ -1915,58 +2002,60 @@ brcm_status_t brcm_msgbuf_escan_start_ex(brcm_msgbuf_t            *mb,
     brcm_memzero(payload, sizeof(payload));
 
     size_t off = 0U;
-    if (use_v2) {
+    if (scan_ver >= BRCM_ESCAN_REQ_VERSION_V2) {
         /*
-         * Exact upstream Linux brcmf_escan_params_le + brcmf_scan_params_v2_le
-         * (fwil_types.h:409-468, cfg80211.c:1096-1182, 1443-1495) required by
-         * BCM4387/4388 WCC firmware 20.96+ (v1 returns BCME_VERSION = -37):
-         *   [0..3]   version = 2 (BRCM_ESCAN_REQ_VERSION_V2)
+         * Versioned Broadcom escan_params_le + scan_params_v{2,3,4}_le:
+         *   [0..3]   escan version (2, 3, or 4)
          *   [4..5]   action  = 1 (WL_ESCAN_ACTION_START)
          *   [6..7]   sync_id
-         *   params_v2_le (72 bytes fixed):
-         *   [8..9]   version = 2 (BRCM_SCAN_PARAMS_VERSION_V2)
-         *   [10..11] length  = 72 + roundup(2 * nchannels, 4) + 36 * n_ssids
-         *   [12..15] ssid_le.SSID_len (0)
-         *   [16..47] ssid_le.SSID[32] (0)
+         *   params_v{2,3,4}_le:
+         *   [8..9]   version = 2, 3, or 4
+         *   [10..11] length  = fixed_size + roundup(2 * nchannels, 4) + 36 * n_ssids
+         *   [12..47] ssid_le (0; SSIDs passed in trailing array)
          *   [48..53] bssid = FF:FF:FF:FF:FF:FF
          *   [54]     bss_type = 2 (DOT11_BSSTYPE_ANY)
-         *   [55]     pad = 0
+         *   [55]     pad (v2) or ssid_type (v3/v4, 0 = standard)
          *   [56..59] scan_type (0=active, 1=passive)
-         *   [60..63] nprobes (-1 = firmware default)
-         *   [64..67] active_time (ms or -1 default)
-         *   [68..71] passive_time (-1 default)
-         *   [72..75] home_time (-1 default)
-         *   [76..79] channel_num = (n_ssids << 16) | nchannels
-         *   [80..]   channel_list[nchannels] (chanspec LE16), 4B-aligned,
-         *            followed by n_ssids * brcmf_ssid_le (36 bytes each)
+         *   v4 only: [60..63] scan_type_ext = 0
+         *   nprobes (-1), active_time, passive_time (-1), home_time (-1),
+         *   channel_num = (n_ssids << 16) | nchannels,
+         *   followed by 4B-aligned channel_list[] and n_ssids * ssid_le (36B each).
          */
         uint32_t n_channels = (uint32_t)params->nchannels;
         uint32_t n_ssids    = (params->scan_type == 0U) ? 1U : 0U;
         uint32_t ch_bytes   = (n_channels > 0U) ? (((n_channels * 2U) + 3U) & ~3U) : 0U;
-        uint32_t v2_len     = BRCM_SCAN_PARAMS_V2_FIXED_SIZE + ch_bytes + (n_ssids * 36U);
+        uint32_t fixed_sz   = (scan_ver == BRCM_ESCAN_REQ_VERSION_V4)
+                                  ? BRCM_SCAN_PARAMS_V4_FIXED_SIZE
+                                  : BRCM_SCAN_PARAMS_V2_FIXED_SIZE;
+        uint32_t body_len   = fixed_sz + ch_bytes + (n_ssids * 36U);
 
-        brcm_put_le32(payload + 0U, BRCM_ESCAN_REQ_VERSION_V2);
+        brcm_put_le32(payload + 0U, (uint32_t)scan_ver);
         brcm_put_le16(payload + 4U, BRCM_WL_SCAN_ACTION_START);
         brcm_put_le16(payload + 6U, sync_id);
 
-        brcm_put_le16(payload + 8U, BRCM_SCAN_PARAMS_VERSION_V2);
-        brcm_put_le16(payload + 10U, (uint16_t)v2_len);
-        /* [12..47] fixed ssid_le left zero (n_ssids array carries wildcard or directed SSID) */
+        brcm_put_le16(payload + 8U, (uint16_t)scan_ver);
+        brcm_put_le16(payload + 10U, (uint16_t)body_len);
         for (size_t i = 0U; i < 6U; i++) {
             payload[48U + i] = 0xFFU;
         }
         payload[54] = 2U; /* DOT11_BSSTYPE_ANY */
-        payload[55] = 0U; /* pad */
+        payload[55] = 0U; /* pad (v2) / ssid_type (v3/v4) */
         brcm_put_le32(payload + 56U, (params->scan_type != 0U) ? 1U : 0U);
-        brcm_put_le32(payload + 60U, 0xFFFFFFFFU); /* nprobes = -1 (default) */
-        brcm_put_le32(payload + 64U, (params->active_time_ms > 0U)
-                                         ? (uint32_t)params->active_time_ms
-                                         : 0xFFFFFFFFU);
-        brcm_put_le32(payload + 68U, 0xFFFFFFFFU); /* passive_time = -1 (default) */
-        brcm_put_le32(payload + 72U, 0xFFFFFFFFU); /* home_time = -1 (default) */
-        brcm_put_le32(payload + 76U, (n_ssids << 16) | (n_channels & 0xFFFFU));
 
-        off = 80U;
+        size_t t_off = 60U;
+        if (scan_ver == BRCM_ESCAN_REQ_VERSION_V4) {
+            brcm_put_le32(payload + t_off, 0U); /* scan_type_ext = 0 */
+            t_off += 4U;
+        }
+        brcm_put_le32(payload + t_off + 0U, 0xFFFFFFFFU); /* nprobes = -1 (default) */
+        brcm_put_le32(payload + t_off + 4U, (params->active_time_ms > 0U)
+                                                ? (uint32_t)params->active_time_ms
+                                                : 0xFFFFFFFFU);
+        brcm_put_le32(payload + t_off + 8U,  0xFFFFFFFFU); /* passive_time = -1 */
+        brcm_put_le32(payload + t_off + 12U, 0xFFFFFFFFU); /* home_time = -1 */
+        brcm_put_le32(payload + t_off + 16U, (n_ssids << 16) | (n_channels & 0xFFFFU));
+
+        off = t_off + 20U;
         for (uint32_t i = 0U; i < n_channels; i++) {
             brcm_put_le16(payload + off + (i * 2U),
                           brcm_encode_scan_chanspec(params->channels[i]));
@@ -1981,22 +2070,7 @@ brcm_status_t brcm_msgbuf_escan_start_ex(brcm_msgbuf_t            *mb,
             off += 36U;
         }
     } else {
-        /* Legacy v1 Broadcom wl_escan_params_t payload (pre-v2 firmwares):
-         *   [0..3]   version = 1
-         *   [4..5]   action  = 1 (WL_SCAN_ACTION_START)
-         *   [6..7]   sync_id
-         *   [8..11]  ssid_len
-         *   [12..43] ssid[32]
-         *   [44..49] bssid = FF:FF:FF:FF:FF:FF (broadcast)
-         *   [50]     bss_type = 2 (ANY)
-         *   [51]     scan_type (0=active, 1=passive)
-         *   [52..55] nprobes = -1
-         *   [56..59] active_time_ms
-         *   [60..63] passive_time_ms = -1
-         *   [64..67] home_time_ms = -1
-         *   [68..71] channel_num (nchannels)
-         *   [72..]   channel_list[nchannels] (chanspec LE16)
-         */
+        /* Legacy v1 Broadcom wl_escan_params_t payload (pre-v2 firmwares): */
         brcm_put_le32(payload + off, BRCM_ESCAN_REQ_VERSION_V1);
         off += 4U;
         brcm_put_le16(payload + off, BRCM_WL_SCAN_ACTION_START);
@@ -2033,6 +2107,22 @@ brcm_status_t brcm_msgbuf_escan_start_ex(brcm_msgbuf_t            *mb,
     }
 
     return brcm_msgbuf_iovar_set(mb, ifidx, "escan", payload, off, out_trans_id);
+}
+
+brcm_status_t brcm_msgbuf_escan_start_ex(brcm_msgbuf_t            *mb,
+                                         uint8_t                   ifidx,
+                                         const brcm_scan_params_t *params,
+                                         uint16_t                  sync_id,
+                                         bool                      use_v2,
+                                         uint16_t                 *out_trans_id)
+{
+    return brcm_msgbuf_escan_start_ver(mb,
+                                       ifidx,
+                                       params,
+                                       sync_id,
+                                       use_v2 ? BRCM_ESCAN_REQ_VERSION_V2
+                                              : BRCM_ESCAN_REQ_VERSION_V1,
+                                       out_trans_id);
 }
 
 brcm_status_t brcm_msgbuf_escan_start(brcm_msgbuf_t            *mb,
@@ -2103,6 +2193,9 @@ BRCM_MSGBUF_STATIC_ASSERT(BRCM_EXT_JOIN_V0_BODY_SIZE == (36U + 20U + 12U + 2U),
 BRCM_MSGBUF_STATIC_ASSERT(BRCM_EXT_JOIN_V1_BODY_SIZE == (4U + 36U + 20U + 16U + 2U),
                           ext_join_v1_size,
                           "ext join v1 body size must be 78 bytes");
+BRCM_MSGBUF_STATIC_ASSERT(BRCM_EXT_JOIN_V2_BODY_SIZE == (4U + 36U + 20U + 20U + 2U),
+                          ext_join_v2_size,
+                          "ext join v2 body size must be 82 bytes");
 BRCM_MSGBUF_STATIC_ASSERT(BRCM_JOIN_SET_SSID_V0_SIZE == (36U + 12U),
                           set_ssid_v0_size,
                           "WLC_SET_SSID v0 size must be 48 bytes");
@@ -2277,6 +2370,66 @@ brcm_status_t brcm_msgbuf_cmd_ext_join_v0(brcm_msgbuf_t               *mb,
     return brcm_msgbuf_cmd_ext_join_v0_ex(mb, params, true, out_trans_id);
 }
 
+static brcm_status_t brcm_msgbuf_cmd_ext_join_v2_ex(brcm_msgbuf_t               *mb,
+                                                    const brcm_connect_params_t *params,
+                                                    bool                         include_chanspec,
+                                                    uint16_t                    *out_trans_id)
+{
+    if (mb == NULL || !mb->initialized) {
+        return BRCM_ERR_NOT_READY;
+    }
+    if (params == NULL || params->ssid_len == 0U ||
+        params->ssid_len > BRCM_MSGBUF_MAX_SSID_LEN) {
+        return BRCM_ERR_INVALID_ARG;
+    }
+
+    /*
+     * Extended join v2 (82 bytes, Wi-Fi 6E/7 ML-capable Broadcom firmware):
+     *   [0..1]   __le16 version = 2
+     *   [2..3]   __le16 pad = 0
+     *   [4..39]  ssid_le (36B)
+     *   [40..59] scan_v1_le (20B: scan_type=0, ml_scan_mode=0, pad[2]=0, nprobes/times=-1)
+     *   [60..61] assoc_v2_le.version = 2
+     *   [62..63] assoc_v2_le.flags = 0
+     *   [64..69] assoc_v2_le.bssid[6] (target or FF:FF:FF:FF:FF:FF)
+     *   [70..71] assoc_v2_le.bssid_cnt = 0
+     *   [72..75] assoc_v2_le.ml_assoc_scan_params = 0
+     *   [76..79] assoc_v2_le.chanspec_num (0 or 1)
+     *   [80..81] assoc_v2_le.chanspec_list[0]
+     */
+    uint8_t body[BRCM_EXT_JOIN_V2_BODY_SIZE];
+    brcm_memzero(body, sizeof(body));
+    brcm_put_le16(body + 0U, 2U);
+    size_t off = 4U;
+    off += brcm_join_write_ssid_le(body + off, params->ssid, params->ssid_len);
+    off += brcm_join_write_scan_le(body + off);
+    brcm_put_le16(body + off, 2U);
+    off += 2U;
+    brcm_put_le16(body + off, 0U);
+    off += 2U;
+    brcm_join_write_bssid(body + off, params);
+    off += 6U;
+    brcm_put_le16(body + off, 0U);
+    off += 2U;
+    brcm_put_le32(body + off, 0U); /* ml_assoc_scan_params */
+    off += 4U;
+    if (include_chanspec && params->chanspec != 0U) {
+        brcm_put_le32(body + off, 1U);
+        off += 4U;
+        brcm_put_le16(body + off, params->chanspec);
+        off += 2U;
+    } else {
+        brcm_put_le32(body + off, 0U);
+        off += 4U;
+        brcm_put_le16(body + off, 0U);
+        off += 2U;
+    }
+    if (off != sizeof(body)) {
+        return BRCM_ERR_BAD_FORMAT;
+    }
+    return brcm_msgbuf_iovar_set(mb, params->ifidx, "join", body, sizeof(body), out_trans_id);
+}
+
 brcm_status_t brcm_msgbuf_cmd_join_op(brcm_msgbuf_t               *mb,
                                       const brcm_connect_params_t *params,
                                       brcm_join_op_kind_t          op_kind,
@@ -2295,6 +2448,10 @@ brcm_status_t brcm_msgbuf_cmd_join_op(brcm_msgbuf_t               *mb,
         return brcm_msgbuf_cmd_ext_join_v1_ex(mb, params, true, out_trans_id);
     case BRCM_JOIN_OP_SSID_V1:
         return brcm_msgbuf_cmd_set_ssid_join(mb, params, true, out_trans_id);
+    case BRCM_JOIN_OP_EXT_V2_ALLCH:
+        return brcm_msgbuf_cmd_ext_join_v2_ex(mb, params, false, out_trans_id);
+    case BRCM_JOIN_OP_EXT_V2_CH:
+        return brcm_msgbuf_cmd_ext_join_v2_ex(mb, params, true, out_trans_id);
     default:
         return BRCM_ERR_INVALID_ARG;
     }

@@ -163,9 +163,14 @@ apple_media_status_t apple_apr_power_on(apple_apr_engine_t *apr)
         }
     }
 
+    if (apr_mmio_r32(&apr->mmio, APPLE_MEDIA_BANK_APR0, APR_REG_CTRL) == 0xFFFFFFFFu) {
+        return APPLE_MEDIA_ERR_NO_HW;
+    }
     apr_mmio_w32(&apr->mmio, APPLE_MEDIA_BANK_APR0, APR_REG_CTRL, APR_CTRL_RESET);
     apr_udelay(&apr->mmio, 5u);
     apr_mmio_w32(&apr->mmio, APPLE_MEDIA_BANK_APR0, APR_REG_CTRL, APR_CTRL_ENABLE);
+    apr_mmio_w32(&apr->mmio, APPLE_MEDIA_BANK_APR0, APR_REG_IRQ_STAT, APR_IRQ_DONE | APR_IRQ_ERR);
+    apr->pending_irq_stat = 0u;
     apr_mmio_w32(&apr->mmio, APPLE_MEDIA_BANK_APR0, APR_REG_IRQ_MASK,
                  APR_IRQ_DONE | APR_IRQ_ERR);
     apr->powered = true;
@@ -177,12 +182,14 @@ apple_media_status_t apple_apr_power_off(apple_apr_engine_t *apr)
     if (apr == NULL || apr->soc == NULL) {
         return APPLE_MEDIA_ERR_INVALID_ARG;
     }
-    apr->busy    = false;
-    apr->powered = false;
+    apr->busy             = false;
+    apr->powered          = false;
+    apr->pending_irq_stat = 0u;
     if (!apr->soc->apr.present) {
         return APPLE_MEDIA_OK;
     }
     apr_mmio_w32(&apr->mmio, APPLE_MEDIA_BANK_APR0, APR_REG_IRQ_MASK, 0u);
+    apr_mmio_w32(&apr->mmio, APPLE_MEDIA_BANK_APR0, APR_REG_IRQ_STAT, APR_IRQ_DONE | APR_IRQ_ERR);
     apr_mmio_w32(&apr->mmio, APPLE_MEDIA_BANK_APR0, APR_REG_CTRL, 0u);
     return apple_media_pmgr_power_chain(&apr->mmio, apr->soc->apr.pmgr,
                                         apr->soc->apr.pmgr_count, false);
@@ -329,45 +336,69 @@ apple_media_status_t apple_apr_submit_encode(apple_apr_engine_t *apr,
     return APPLE_MEDIA_OK;
 }
 
-apple_media_status_t apple_apr_handle_irq(apple_apr_engine_t *apr, bool *out_completed)
+bool apple_apr_ack_and_mask_irq(apple_apr_engine_t *apr)
 {
     uint32_t st;
+    if (apr == NULL || !apr->powered) {
+        return false;
+    }
+    st = apr_mmio_r32(&apr->mmio, APPLE_MEDIA_BANK_APR0, APR_REG_IRQ_STAT);
+    if (st == 0u || st == 0xFFFFFFFFu) {
+        return false;
+    }
+    apr_mmio_w32(&apr->mmio, APPLE_MEDIA_BANK_APR0, APR_REG_IRQ_MASK, 0u);
+    apr_mmio_w32(&apr->mmio, APPLE_MEDIA_BANK_APR0, APR_REG_IRQ_STAT, st);
+    apr->pending_irq_stat |= st;
+    return true;
+}
+
+apple_media_status_t apple_apr_handle_irq(apple_apr_engine_t *apr, bool *out_completed)
+{
+    uint32_t hw_raw;
+    uint32_t hw_st;
+    uint32_t st;
+    bool completed = false;
+    apple_media_status_t ret = APPLE_MEDIA_OK;
+
     if (apr == NULL) {
         return APPLE_MEDIA_ERR_INVALID_ARG;
     }
-    st = apr_mmio_r32(&apr->mmio, APPLE_MEDIA_BANK_APR0, APR_REG_IRQ_STAT);
+    hw_raw = apr_mmio_r32(&apr->mmio, APPLE_MEDIA_BANK_APR0, APR_REG_IRQ_STAT);
+    hw_st  = (hw_raw != 0xFFFFFFFFu) ? hw_raw : 0u;
+    if (hw_st != 0u) {
+        apr_mmio_w32(&apr->mmio, APPLE_MEDIA_BANK_APR0, APR_REG_IRQ_STAT, hw_st);
+    }
+    st = apr->pending_irq_stat | hw_st;
+    apr->pending_irq_stat = 0u;
     if (st == 0u) {
         if (out_completed != NULL) {
             *out_completed = false;
         }
         return APPLE_MEDIA_OK;
     }
-    apr_mmio_w32(&apr->mmio, APPLE_MEDIA_BANK_APR0, APR_REG_IRQ_STAT, st);
     apr->irqs_serviced++;
 
     if ((st & APR_IRQ_ERR) != 0u) {
         apr->busy = false;
-        if (out_completed != NULL) {
-            *out_completed = false;
-        }
-        return APPLE_MEDIA_ERR_HW_FAULT;
-    }
-    if ((st & APR_IRQ_DONE) != 0u && apr->busy) {
+        ret = APPLE_MEDIA_ERR_HW_FAULT;
+    } else if ((st & APR_IRQ_DONE) != 0u && apr->busy) {
         apr->busy           = false;
         apr->last_out_bytes = apr_mmio_r32(&apr->mmio, APPLE_MEDIA_BANK_APR0, APR_REG_OUT_BYTES);
         if (apr->active_fence > apr->completed_fence) {
             apr->completed_fence = apr->active_fence;
         }
         apr->frames_completed++;
-        if (out_completed != NULL) {
-            *out_completed = true;
-        }
-        return APPLE_MEDIA_OK;
+        completed = true;
+    }
+
+    if (apr->powered) {
+        apr_mmio_w32(&apr->mmio, APPLE_MEDIA_BANK_APR0, APR_REG_IRQ_MASK,
+                     APR_IRQ_DONE | APR_IRQ_ERR);
     }
     if (out_completed != NULL) {
-        *out_completed = false;
+        *out_completed = completed;
     }
-    return APPLE_MEDIA_OK;
+    return ret;
 }
 
 apple_media_status_t apple_apr_check_fence(const apple_apr_engine_t *apr,

@@ -92,13 +92,23 @@ bool apple_ane_dart_validate_signature(apple_ane_dart_ver_t ver,
 
     if (ver == APPLE_ANE_DART_T8110) {
         uint32_t pa_bits;
+        uint32_t va_bits;
+        uint32_t ver_maj;
         uint32_t sids;
-        if (p3 == 0xFFFFFFFFu || p4 == 0xFFFFFFFFu) {
+        if (p3 == 0u || p3 == 0xFFFFFFFFu || p4 == 0u || p4 == 0xFFFFFFFFu) {
             return false;
         }
-        pa_bits = p3 & AANE_DART_T8110_P3_PA_MASK;
-        sids = p4 & AANE_DART_T8110_P4_SIDS_MASK;
+        pa_bits = (p3 >> AANE_DART_T8110_P3_PA_SHIFT) & AANE_DART_T8110_P3_PA_MASK;
+        va_bits = (p3 >> AANE_DART_T8110_P3_VA_SHIFT) & AANE_DART_T8110_P3_VA_MASK;
+        ver_maj = (p3 >> AANE_DART_T8110_P3_MAJ_SHIFT) & AANE_DART_T8110_P3_MAJ_MASK;
+        sids    = p4 & AANE_DART_T8110_P4_SIDS_MASK;
         if (pa_bits < 36u || pa_bits > AANE_DART_MAX_PA_BITS) {
+            return false;
+        }
+        if (va_bits < 32u || va_bits > 47u) {
+            return false;
+        }
+        if (ver_maj < 1u || ver_maj > 15u) {
             return false;
         }
         if (sids == 0u || sids > 256u) {
@@ -110,10 +120,21 @@ bool apple_ane_dart_validate_signature(apple_ane_dart_ver_t ver,
 
 uint32_t apple_ane_dart_encode_ttbr(apple_ane_dart_ver_t ver, uint64_t l1_pa)
 {
+    if ((l1_pa & AANE_DART_PAGE_MASK) != 0ULL) {
+        return 0u;
+    }
     if (ver == APPLE_ANE_DART_T8110) {
-        uint32_t addr_field = (uint32_t)((l1_pa >> AANE_DART_T8110_TTBR_SHIFT)
-                                         << AANE_DART_T8110_TTBR_ADDR_SHF);
-        return (addr_field & 0x3FFFFFFCu) | AANE_DART_T8110_TTBR_VALID;
+        if (l1_pa >= (1ULL << AANE_DART_T8110_TTBR_MAX_PA_BITS)) {
+            return 0u;
+        }
+        {
+            uint32_t addr_field = (uint32_t)((l1_pa >> AANE_DART_T8110_TTBR_SHIFT)
+                                             << AANE_DART_T8110_TTBR_ADDR_SHF);
+            return (addr_field & 0x3FFFFFFCu) | AANE_DART_T8110_TTBR_VALID;
+        }
+    }
+    if (l1_pa >= (1ULL << 43u)) {
+        return 0u;
     }
     return (uint32_t)((l1_pa >> AANE_DART_T8020_TTBR_SHIFT) & 0x7FFFFFFFu) |
            AANE_DART_T8020_TTBR_VALID;
@@ -226,19 +247,42 @@ static apple_ane_status_t aane_dart_flush_bank(const apple_ane_dart_t *dart,
     return APPLE_ANE_ERR_TIMEOUT;
 }
 
+static bool aane_dart_iova_to_indices(const apple_ane_dart_t *dart,
+                                      uint64_t iova,
+                                      uint32_t *l0_out,
+                                      uint32_t *l1_out,
+                                      uint32_t *l2_out)
+{
+    uint64_t rel;
+
+    if (dart == NULL || iova < dart->vm_base) {
+        return false;
+    }
+    rel = iova - dart->vm_base;
+    if (rel >= AANE_DART_L1_SPAN_BYTES) {
+        return false;
+    }
+    *l0_out = (uint32_t)((iova >> AANE_DART_L0_SHIFT) & AANE_DART_INDEX_MASK);
+    *l1_out = (uint32_t)((rel >> AANE_DART_L1_SHIFT) & AANE_DART_INDEX_MASK);
+    *l2_out = (uint32_t)((rel >> AANE_DART_L2_SHIFT) & AANE_DART_INDEX_MASK);
+    return true;
+}
+
 static apple_ane_status_t aane_dart_program_sid_on_bank(const apple_ane_dart_t *dart,
                                                         uint32_t bank,
                                                         uint32_t sid)
 {
-    uint32_t ttbr = apple_ane_dart_encode_ttbr(dart->version, dart->l1_pa);
+    uint64_t root_pa = dart->four_level ? dart->l0_pa : dart->l1_pa;
+    uint32_t ttbr = apple_ane_dart_encode_ttbr(dart->version, root_pa);
 
     if (dart->version == APPLE_ANE_DART_T8110) {
         uint32_t en_off = AANE_DART_T8110_ENABLE_STREAMS + (4u * (sid >> 5u));
+        uint32_t tcr = AANE_DART_T8110_TCR_XLAT_EN |
+                       (dart->four_level ? AANE_DART_T8110_TCR_FOUR_LEVEL : 0u);
         aane_w32(&dart->mmio, bank, en_off, 1u << (sid & 31u));
         if (!dart->locked) {
             aane_w32(&dart->mmio, bank, AANE_DART_T8110_TTBR_BASE + (4u * sid), ttbr);
-            aane_w32(&dart->mmio, bank, AANE_DART_T8110_TCR_BASE + (4u * sid),
-                     AANE_DART_T8110_TCR_XLAT_EN);
+            aane_w32(&dart->mmio, bank, AANE_DART_T8110_TCR_BASE + (4u * sid), tcr);
         }
         return APPLE_ANE_OK;
     }
@@ -264,7 +308,10 @@ apple_ane_status_t apple_ane_dart_init(apple_ane_dart_t *dart,
 {
     uint32_t p1, p2, p3, p4;
     uint32_t pa_bits;
+    uint32_t va_bits;
+    uint32_t root_pa_bits;
     uint32_t sids;
+    bool needs_four_level;
     uint64_t vm_start;
     uint64_t vm_end;
     uint64_t max_pool_bytes;
@@ -279,6 +326,9 @@ apple_ane_status_t apple_ane_dart_init(apple_ane_dart_t *dart,
         return APPLE_ANE_ERR_INVALID_ARG;
     }
     if ((pool->l1_pa & AANE_DART_PAGE_MASK) != 0ULL) {
+        return APPLE_ANE_ERR_MISALIGNED;
+    }
+    if (pool->l0_va != NULL && (pool->l0_pa & AANE_DART_PAGE_MASK) != 0ULL) {
         return APPLE_ANE_ERR_MISALIGNED;
     }
     for (uint32_t i = 0u; i < pool->l2_count; ++i) {
@@ -302,7 +352,10 @@ apple_ane_status_t apple_ane_dart_init(apple_ane_dart_t *dart,
     }
 
     pa_bits = (desc->version == APPLE_ANE_DART_T8110)
-                  ? (p3 & AANE_DART_T8110_P3_PA_MASK)
+                  ? ((p3 >> AANE_DART_T8110_P3_PA_SHIFT) & AANE_DART_T8110_P3_PA_MASK)
+                  : 36u;
+    va_bits = (desc->version == APPLE_ANE_DART_T8110)
+                  ? ((p3 >> AANE_DART_T8110_P3_VA_SHIFT) & AANE_DART_T8110_P3_VA_MASK)
                   : 36u;
     sids = (desc->version == APPLE_ANE_DART_T8110)
                ? (p4 & AANE_DART_T8110_P4_SIDS_MASK)
@@ -310,8 +363,40 @@ apple_ane_status_t apple_ane_dart_init(apple_ane_dart_t *dart,
     if (sids > 32u && desc->version == APPLE_ANE_DART_T8020) {
         sids = 32u;
     }
+    if (desc->has_bypass && desc->bypass_sid >= sids) {
+        return APPLE_ANE_ERR_OUT_OF_RANGE;
+    }
 
-    if (!aane_pa_valid(pool->l1_pa, pa_bits)) {
+    needs_four_level = (desc->vm_base >= AANE_DART_L1_SPAN_BYTES) ||
+                       (desc->vm_size != 0ULL &&
+                        desc->vm_base <= (UINT64_MAX - desc->vm_size) &&
+                        (desc->vm_base + desc->vm_size) > AANE_DART_L1_SPAN_BYTES);
+    if (needs_four_level) {
+        /*
+         * 1 TiB / >=64 GiB IOVA window (M4 T8132/T6040/T6041, M2 Pro/Max) MUST
+         * use 3-level T8110 translation with a caller-supplied L0 table. Fail
+         * closed rather than silently falling back to 2-level (36-bit) mode
+         * that cannot reach 0x10000000000.
+         */
+        if (desc->version != APPLE_ANE_DART_T8110) {
+            return APPLE_ANE_ERR_UNSUPPORTED;
+        }
+        if (va_bits <= 36u || desc->vm_base >= (1ULL << va_bits)) {
+            return APPLE_ANE_ERR_OUT_OF_RANGE;
+        }
+        if (pool->l0_va == NULL || pool->l0_pa == 0ULL) {
+            return APPLE_ANE_ERR_INVALID_ARG;
+        }
+    }
+
+    root_pa_bits = (desc->version == APPLE_ANE_DART_T8110 &&
+                    pa_bits > AANE_DART_T8110_TTBR_MAX_PA_BITS)
+                       ? AANE_DART_T8110_TTBR_MAX_PA_BITS
+                       : pa_bits;
+    if (!aane_pa_valid(pool->l1_pa, needs_four_level ? pa_bits : root_pa_bits)) {
+        return APPLE_ANE_ERR_OUT_OF_RANGE;
+    }
+    if (pool->l0_va != NULL && !aane_pa_valid(pool->l0_pa, root_pa_bits)) {
         return APPLE_ANE_ERR_OUT_OF_RANGE;
     }
     for (uint32_t i = 0u; i < pool->l2_count; ++i) {
@@ -325,12 +410,24 @@ apple_ane_status_t apple_ane_dart_init(apple_ane_dart_t *dart,
     dart->version          = desc->version;
     dart->bars_mapped_mask = bars_mapped_mask;
     dart->sid_count        = sids;
+    dart->has_bypass       = desc->has_bypass;
+    dart->bypass_sid       = desc->bypass_sid;
     dart->pa_bits          = pa_bits;
+    dart->va_bits          = va_bits;
     dart->l1_va            = pool->l1_va;
     dart->l1_pa            = pool->l1_pa;
     dart->l2_pool_size     = pool->l2_count;
+    dart->vm_base          = desc->vm_base & AANE_DART_VM_BASE_MASK;
+    dart->l0_index         = (uint32_t)((dart->vm_base >> AANE_DART_L0_SHIFT) & AANE_DART_INDEX_MASK);
+    dart->four_level       = needs_four_level;
 
-    /* Zero L1 & all L2 tables cleanly */
+    /* Zero L0 (if 3-level >=64 GiB), L1, & all L2 tables cleanly */
+    if (dart->four_level) {
+        dart->l0_va = pool->l0_va;
+        dart->l0_pa = pool->l0_pa;
+        aane_zero_bytes(dart->l0_va, (size_t)AANE_DART_ENTRIES_PER_TABLE * sizeof(uint64_t));
+        dart->l0_va[dart->l0_index] = apple_ane_dart_encode_l1(dart->version, dart->l1_pa);
+    }
     aane_zero_bytes(dart->l1_va, (size_t)AANE_DART_ENTRIES_PER_TABLE * sizeof(uint64_t));
     for (uint32_t i = 0u; i < pool->l2_count; ++i) {
         aane_zero_bytes(pool->l2_va[i], (size_t)AANE_DART_ENTRIES_PER_TABLE * sizeof(uint64_t));
@@ -363,10 +460,22 @@ apple_ane_status_t apple_ane_dart_init(apple_ane_dart_t *dart,
 
     max_pool_bytes = (uint64_t)pool->l2_count * AANE_DART_L2_SPAN_BYTES;
     vm_end = vm_start + max_pool_bytes;
+    {
+        uint64_t l1_win_end = dart->vm_base + AANE_DART_L1_SPAN_BYTES;
+        if (l1_win_end > dart->vm_base && l1_win_end > vm_start && l1_win_end < vm_end) {
+            vm_end = l1_win_end;
+        }
+    }
     if (desc->vm_size != 0ULL) {
         uint64_t desc_end = desc->vm_base + desc->vm_size;
-        if (desc_end > vm_start && desc_end < vm_end) {
+        if (desc_end >= desc->vm_base && desc_end > vm_start && desc_end < vm_end) {
             vm_end = desc_end & ~AANE_DART_PAGE_MASK;
+        }
+    }
+    if (va_bits < 64u) {
+        uint64_t va_limit = 1ULL << va_bits;
+        if (va_limit < vm_end) {
+            vm_end = va_limit;
         }
     }
     if (vm_end <= vm_start) {
@@ -396,7 +505,8 @@ apple_ane_status_t apple_ane_dart_enable_sid(apple_ane_dart_t *dart, uint32_t si
     uint32_t bcount;
     apple_ane_status_t st;
 
-    if (dart == NULL || !dart->initialized || sid >= dart->sid_count) {
+    if (dart == NULL || !dart->initialized || sid >= dart->sid_count ||
+        (dart->has_bypass && sid == dart->bypass_sid)) {
         return APPLE_ANE_ERR_INVALID_ARG;
     }
     bcount = aane_dart_collect_banks(dart->bars_mapped_mask, banks);
@@ -437,7 +547,8 @@ apple_ane_status_t apple_ane_dart_flush_tlb(apple_ane_dart_t *dart, uint32_t sid
     uint32_t banks[3];
     uint32_t bcount;
 
-    if (dart == NULL || !dart->initialized || sid >= dart->sid_count) {
+    if (dart == NULL || !dart->initialized || sid >= dart->sid_count ||
+        (dart->has_bypass && sid == dart->bypass_sid)) {
         return APPLE_ANE_ERR_INVALID_ARG;
     }
     bcount = aane_dart_collect_banks(dart->bars_mapped_mask, banks);
@@ -543,9 +654,15 @@ static void aane_dart_clear_pages(apple_ane_dart_t *dart, uint64_t iova, uint32_
 {
     for (uint32_t p = 0u; p < page_count; ++p) {
         uint64_t cur = iova + ((uint64_t)p << AANE_DART_PAGE_SHIFT);
-        uint32_t l1_idx = (uint32_t)((cur >> AANE_DART_L1_SHIFT) & AANE_DART_INDEX_MASK);
-        uint32_t l2_idx = (uint32_t)((cur >> AANE_DART_L2_SHIFT) & AANE_DART_INDEX_MASK);
-        apple_ane_dart_l2_slot_t *slot = aane_dart_get_or_alloc_l2(dart, l1_idx, false);
+        uint32_t l0_idx = 0u;
+        uint32_t l1_idx = 0u;
+        uint32_t l2_idx = 0u;
+        apple_ane_dart_l2_slot_t *slot;
+        if (!aane_dart_iova_to_indices(dart, cur, &l0_idx, &l1_idx, &l2_idx)) {
+            continue;
+        }
+        (void)l0_idx;
+        slot = aane_dart_get_or_alloc_l2(dart, l1_idx, false);
         if (slot != NULL && (slot->va[l2_idx] & AANE_DART_PTE_VALID) != 0ULL) {
             slot->va[l2_idx] = 0ULL;
             if (slot->mapped_pages > 0u) {
@@ -613,15 +730,22 @@ static apple_ane_status_t aane_dart_map_internal(apple_ane_dart_t *dart,
         return APPLE_ANE_ERR_NO_MEMORY;
     }
 
-    /* Populate 2-level L1 -> L2 page-table entries */
+    /* Populate 2-level (L1 -> L2) or 3-level (L0 -> L1 -> L2) page-table entries */
     for (uint32_t p = 0u; p < page_count; ++p) {
         uint64_t cur = iova + ((uint64_t)p << AANE_DART_PAGE_SHIFT);
         uint64_t pa = (page_pas != NULL)
                           ? page_pas[p]
                           : (contig_pa + ((uint64_t)p << AANE_DART_PAGE_SHIFT));
-        uint32_t l1_idx = (uint32_t)((cur >> AANE_DART_L1_SHIFT) & AANE_DART_INDEX_MASK);
-        uint32_t l2_idx = (uint32_t)((cur >> AANE_DART_L2_SHIFT) & AANE_DART_INDEX_MASK);
-        apple_ane_dart_l2_slot_t *l2 = aane_dart_get_or_alloc_l2(dart, l1_idx, true);
+        uint32_t l0_idx = 0u;
+        uint32_t l1_idx = 0u;
+        uint32_t l2_idx = 0u;
+        apple_ane_dart_l2_slot_t *l2;
+        if (!aane_dart_iova_to_indices(dart, cur, &l0_idx, &l1_idx, &l2_idx)) {
+            aane_dart_clear_pages(dart, iova, p);
+            return APPLE_ANE_ERR_OUT_OF_RANGE;
+        }
+        (void)l0_idx;
+        l2 = aane_dart_get_or_alloc_l2(dart, l1_idx, true);
         if (l2 == NULL) {
             aane_dart_clear_pages(dart, iova, p);
             return APPLE_ANE_ERR_NO_MEMORY;
@@ -718,8 +842,9 @@ apple_ane_status_t apple_ane_dart_translate(const apple_ane_dart_t *dart,
                                             uint64_t iova,
                                             uint64_t *pa_out)
 {
-    uint32_t l1_idx;
-    uint32_t l2_idx;
+    uint32_t l0_idx = 0u;
+    uint32_t l1_idx = 0u;
+    uint32_t l2_idx = 0u;
     uint64_t l1_entry;
     uint64_t l2_pa;
     uint64_t l2_entry;
@@ -736,9 +861,17 @@ apple_ane_status_t apple_ane_dart_translate(const apple_ane_dart_t *dart,
         return APPLE_ANE_ERR_OUT_OF_RANGE;
     }
 
-    /* Authentic 2-level L1 -> L2 page-table walk */
-    l1_idx = (uint32_t)((iova >> AANE_DART_L1_SHIFT) & AANE_DART_INDEX_MASK);
-    l2_idx = (uint32_t)((iova >> AANE_DART_L2_SHIFT) & AANE_DART_INDEX_MASK);
+    /* Authentic 2-level (L1->L2) or 3-level (L0->L1->L2 for >=64 GiB M4) walk */
+    if (!aane_dart_iova_to_indices(dart, iova, &l0_idx, &l1_idx, &l2_idx)) {
+        return APPLE_ANE_ERR_OUT_OF_RANGE;
+    }
+    if (dart->four_level) {
+        uint64_t l0_entry = dart->l0_va[l0_idx];
+        uint64_t l1_pa_walk = apple_ane_dart_decode_l1(dart->version, l0_entry);
+        if (l1_pa_walk == 0ULL || l1_pa_walk != dart->l1_pa) {
+            return APPLE_ANE_ERR_OUT_OF_RANGE;
+        }
+    }
 
     l1_entry = dart->l1_va[l1_idx];
     l2_pa = apple_ane_dart_decode_l1(dart->version, l1_entry);
@@ -1169,6 +1302,25 @@ apple_ane_status_t apple_ane_hw_bringup(apple_ane_hw_t *hw,
     hw->state = APPLE_ANE_STATE_DART_READY;
 
     /*
+     * Live-verified M4 H16 (T8132 / T6040 / T6041, ane_type >= 0x100) safety guard:
+     * Under EL2-managed PMGR (el2_hw_ready == true, PMGR BAR withheld from guest),
+     * live T8132 silicon exposes ANE+0x0000 (ID=0x00000008) and DART-ANE0 (0x501800000,
+     * PARAMS1=0x1e313020), whereas H13/H14 TM_INFO (+0x20000) raises a hardware
+     * dfsc=0x10 Synchronous External Abort + SPTM-locked L2C SError. Stay cleanly
+     * in APPLE_ANE_STATE_DART_READY (3-level DART-ANE active, zero H13/H14 TM reads).
+     */
+    if (hw->soc->ane_gen == APPLE_ANE_GEN_H16 && hw->el2_hw_ready &&
+        (hw->bars_mapped_mask & APPLE_ANE_BANK_BIT(APPLE_ANE_BANK_PMGR)) == 0u) {
+        uint32_t h16_id = aane_r32(&hw->mmio, APPLE_ANE_BANK_ENGINE, 0x0000u);
+        if (h16_id == 0xFFFFFFFFu) {
+            hw->state = APPLE_ANE_STATE_HW_GATED;
+            return APPLE_ANE_ERR_HW_GATED;
+        }
+        hw->hw_tm_info = h16_id;
+        return APPLE_ANE_OK;
+    }
+
+    /*
      * STAGE 2.5: RTKit / Preloaded Firmware Boot Handshake
      */
     st = apple_ane_rtkit_boot(hw, now_ms);
@@ -1387,7 +1539,7 @@ apple_ane_status_t apple_ane_td_validate_for_soc(const apple_ane_soc_profile_t *
         return APPLE_ANE_ERR_UNSUPPORTED;
     }
     if (soc->ane_gen == APPLE_ANE_GEN_H16) {
-        if (soc->ane_type != 0x110u || soc->pa_bits < 42u) {
+        if ((soc->ane_type != 0x100u && soc->ane_type != 0x110u) || soc->pa_bits < 42u) {
             return APPLE_ANE_ERR_STATE;
         }
     }

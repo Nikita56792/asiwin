@@ -84,15 +84,16 @@ bool apple_media_dart_validate_signature(apple_media_dart_ver_t ver,
         return false;
     }
     if (ver == APPLE_MEDIA_DART_T8020) {
-        return (p2 & ~0x000000FFu) == 0u;
+        /* Real Apple DART PARAMS2 populates upper hardware capability fields (ways/ports/ASCs). */
+        return true;
     }
     if (p3 == 0u || p3 == 0xFFFFFFFFu || p4 == 0u || p4 == 0xFFFFFFFFu) {
         return false;
     }
     {
-        uint32_t pa_w = (p3 >> AMED_DART_T8110_P3_PA_SHIFT) & 0x3Fu;
-        uint32_t va_w = (p3 >> AMED_DART_T8110_P3_VA_SHIFT) & 0x3Fu;
-        uint32_t maj  = (p3 >> AMED_DART_T8110_P3_MAJ_SHIFT) & 0xFu;
+        uint32_t pa_w = (p3 >> AMED_DART_T8110_P3_PA_SHIFT) & AMED_DART_T8110_P3_PA_MASK;
+        uint32_t va_w = (p3 >> AMED_DART_T8110_P3_VA_SHIFT) & AMED_DART_T8110_P3_VA_MASK;
+        uint32_t maj  = (p3 >> AMED_DART_T8110_P3_MAJ_SHIFT) & AMED_DART_T8110_P3_MAJ_MASK;
         uint32_t sids = p4 & AMED_DART_T8110_P4_SIDS_MASK;
         if (pa_w < 32u || pa_w > 48u || va_w < 32u || va_w > 48u ||
             maj < 1u || maj > 15u || sids < 1u || sids > 256u) {
@@ -100,6 +101,30 @@ bool apple_media_dart_validate_signature(apple_media_dart_ver_t ver,
         }
     }
     return true;
+}
+
+uint64_t apple_media_dart_encode_table_pte(apple_media_dart_ver_t ver, uint64_t next_tbl_pa)
+{
+    if (next_tbl_pa == 0ULL || (next_tbl_pa & AMED_DART_PAGE_MASK) != 0ULL ||
+        (next_tbl_pa >> AMED_DART_MAX_PA_BITS) != 0ULL) {
+        return 0ULL;
+    }
+    if (ver == APPLE_MEDIA_DART_T8110) {
+        return ((next_tbl_pa >> AMED_DART_T8110_PADDR_SHIFT) & AMED_DART_T8110_PADDR_MASK) |
+               AMED_DART_T8110_PTE_VALID;
+    }
+    return (next_tbl_pa & 0x00000FFFFFFFC000ULL) | 1ULL;
+}
+
+uint64_t apple_media_dart_decode_table_pte(apple_media_dart_ver_t ver, uint64_t entry)
+{
+    if ((entry & 1ULL) == 0ULL) {
+        return 0ULL;
+    }
+    if (ver == APPLE_MEDIA_DART_T8110) {
+        return (entry & AMED_DART_T8110_PADDR_MASK) << AMED_DART_T8110_PADDR_SHIFT;
+    }
+    return entry & 0x00000FFFFFFFC000ULL;
 }
 
 uint64_t apple_media_dart_encode_pte(apple_media_dart_ver_t ver, uint64_t pa, uint32_t prot)
@@ -155,16 +180,109 @@ uint64_t apple_media_dart_decode_pte(apple_media_dart_ver_t ver, uint64_t pte)
     return pte & 0x00000FFFFFFFC000ULL;
 }
 
-uint32_t apple_media_dart_encode_ttbr(apple_media_dart_ver_t ver, uint64_t l1_pa)
+uint32_t apple_media_dart_encode_ttbr(apple_media_dart_ver_t ver, uint64_t root_pa)
 {
-    if ((l1_pa & AMED_DART_PAGE_MASK) != 0ULL) {
+    if ((root_pa & AMED_DART_PAGE_MASK) != 0ULL) {
         return 0u;
     }
     if (ver == APPLE_MEDIA_DART_T8110) {
-        return (uint32_t)(((l1_pa >> AMED_DART_PAGE_SHIFT) << AMED_DART_T8110_TTBR_SHIFT) |
+        if (root_pa >= AMED_DART_T8110_TTBR_MAX_PA) {
+            return 0u;
+        }
+        return (uint32_t)((((root_pa >> AMED_DART_PAGE_SHIFT) & 0x0FFFFFFFULL)
+                           << AMED_DART_T8110_TTBR_SHIFT) |
                           AMED_DART_T8110_TTBR_VALID);
     }
-    return (uint32_t)((l1_pa >> 12u) | AMED_DART_T8020_TTBR_VALID);
+    if (root_pa >= (1ULL << 43u)) {
+        return 0u;
+    }
+    return (uint32_t)(((root_pa >> 12u) & 0x7FFFFFFFULL) | AMED_DART_T8020_TTBR_VALID);
+}
+
+static bool dart_paged_iova_to_indices(const apple_media_dart_t *dart,
+                                       uint64_t iova,
+                                       uint32_t *l0_out,
+                                       uint32_t *l1_out,
+                                       uint32_t *l2_out,
+                                       uint32_t *slot_out)
+{
+    uint32_t l0_idx;
+    uint32_t l1_idx;
+    uint32_t l2_idx;
+    uint32_t slot;
+
+    if (dart == NULL || !dart->paged_mode || iova < dart->iova_base || iova >= dart->iova_limit) {
+        return false;
+    }
+    l0_idx = (uint32_t)((iova >> AMED_DART_L0_SHIFT) & AMED_DART_INDEX_MASK);
+    l1_idx = (uint32_t)((iova >> AMED_DART_L1_SHIFT) & AMED_DART_INDEX_MASK);
+    l2_idx = (uint32_t)((iova >> AMED_DART_L2_SHIFT) & AMED_DART_INDEX_MASK);
+
+    if (dart->four_level) {
+        if (l0_idx != dart->l0_index) {
+            return false;
+        }
+    } else if ((iova >> AMED_DART_L0_SHIFT) != 0ULL) {
+        return false;
+    }
+    if (l1_idx < dart->l1_base_index) {
+        return false;
+    }
+    slot = l1_idx - dart->l1_base_index;
+    if (slot >= dart->l2_table_count) {
+        return false;
+    }
+
+    *l0_out   = l0_idx;
+    *l1_out   = l1_idx;
+    *l2_out   = l2_idx;
+    *slot_out = slot;
+    return true;
+}
+
+static void dart_paged_maybe_reclaim_l1(apple_media_dart_t *dart, uint32_t l1_idx)
+{
+    uint32_t slot;
+    const uint64_t *l2_va;
+
+    if (dart == NULL || !dart->paged_mode || l1_idx < dart->l1_base_index) {
+        return;
+    }
+    slot = l1_idx - dart->l1_base_index;
+    if (slot >= dart->l2_table_count) {
+        return;
+    }
+    l2_va = dart->l2_tables + ((size_t)slot * AMED_DART_ENTRIES_PER_TABLE);
+    for (uint32_t i = 0u; i < AMED_DART_ENTRIES_PER_TABLE; ++i) {
+        if ((l2_va[i] & 1ULL) != 0ULL) {
+            return;
+        }
+    }
+    dart->l1_table[l1_idx] = 0ULL;
+}
+
+static void dart_paged_clear_pages(apple_media_dart_t *dart, uint64_t iova, uint32_t page_count)
+{
+    uint32_t prev_l1 = UINT32_MAX;
+
+    for (uint32_t p = 0u; p < page_count; ++p) {
+        uint64_t cur = iova + ((uint64_t)p << AMED_DART_PAGE_SHIFT);
+        uint32_t l0_idx = 0u, l1_idx = 0u, l2_idx = 0u, slot = 0u;
+        uint64_t *l2_va;
+        if (!dart_paged_iova_to_indices(dart, cur, &l0_idx, &l1_idx, &l2_idx, &slot)) {
+            continue;
+        }
+        (void)l0_idx;
+        if (prev_l1 != UINT32_MAX && l1_idx != prev_l1) {
+            dart_paged_maybe_reclaim_l1(dart, prev_l1);
+        }
+        l2_va = dart->l2_tables + ((size_t)slot * AMED_DART_ENTRIES_PER_TABLE);
+        l2_va[l2_idx] = 0ULL;
+        prev_l1 = l1_idx;
+    }
+    if (prev_l1 != UINT32_MAX) {
+        dart_paged_maybe_reclaim_l1(dart, prev_l1);
+    }
 }
 
 apple_media_status_t apple_media_dart_init(apple_media_dart_t *dart,
@@ -175,49 +293,252 @@ apple_media_status_t apple_media_dart_init(apple_media_dart_t *dart,
                                            size_t pte_count,
                                            uint64_t l1_table_pa)
 {
+    uint64_t iova_base;
+    bool four_level;
+
     if (dart == NULL || desc == NULL || mmio == NULL) {
         return APPLE_MEDIA_ERR_INVALID_ARG;
     }
     if ((l1_table_pa & AMED_DART_PAGE_MASK) != 0ULL) {
         return APPLE_MEDIA_ERR_MISALIGNED;
     }
+    if (desc->version == APPLE_MEDIA_DART_T8110 &&
+        l1_table_pa >= AMED_DART_T8110_TTBR_MAX_PA) {
+        return APPLE_MEDIA_ERR_OUT_OF_RANGE;
+    }
     if (pte_table != NULL && pte_count == 0u) {
         return APPLE_MEDIA_ERR_INVALID_ARG;
     }
 
+    iova_base  = (desc->vm_base >= AMED_DART_PAGE_SIZE) ? desc->vm_base : AMED_DART_PAGE_SIZE;
+    four_level = (desc->version == APPLE_MEDIA_DART_T8110 &&
+                  iova_base >= AMED_DART_FOUR_LEVEL_BASE);
+
+    if (four_level) {
+        /*
+         * T8132 / 41-bit+ 3-table DART walk (TTBR -> L0 -> L1 -> L2) requires
+         * at least 3 contiguous 16 KiB tables (L0 + L1 + >=1 L2 = 6144 entries)
+         * and a valid 42-bit TTBR-encodable root physical address.
+         */
+        if (pte_table == NULL || l1_table_pa == 0ULL) {
+            return APPLE_MEDIA_ERR_INVALID_ARG;
+        }
+        if (pte_count < AMED_DART_MIN_3LEVEL_ENTRIES) {
+            return APPLE_MEDIA_ERR_NO_MEMORY;
+        }
+        if (iova_base >= (1ULL << 47u)) {
+            return APPLE_MEDIA_ERR_OUT_OF_RANGE;
+        }
+    }
+
     avd_memzero(dart, sizeof(*dart));
-    dart->mmio        = *mmio;
-    dart->mmio_bank   = mmio_bank;
-    dart->version     = desc->version;
-    dart->sid_count   = (desc->sid_count > 0u) ? desc->sid_count : 16u;
-    dart->pa_bits     = AMED_DART_MAX_PA_BITS;
-    dart->iova_base   = (desc->vm_base >= AMED_DART_PAGE_SIZE) ? desc->vm_base : AMED_DART_PAGE_SIZE;
-    if (pte_table != NULL) {
+    dart->mmio      = *mmio;
+    dart->mmio_bank = mmio_bank;
+    dart->version   = desc->version;
+    dart->sid_count = (desc->sid_count > 0u) ? desc->sid_count : 16u;
+    dart->pa_bits   = AMED_DART_MAX_PA_BITS;
+    dart->iova_base = iova_base;
+    dart->pte_table = pte_table;
+    dart->pte_count = pte_count;
+
+    if (four_level) {
+        size_t total_tables = pte_count / AMED_DART_ENTRIES_PER_TABLE;
+        uint64_t total_bytes = (uint64_t)total_tables * (uint64_t)AMED_DART_PAGE_SIZE;
+        uint32_t l0_idx = (uint32_t)((iova_base >> AMED_DART_L0_SHIFT) & AMED_DART_INDEX_MASK);
+        uint32_t l1_base = (uint32_t)((iova_base >> AMED_DART_L1_SHIFT) & AMED_DART_INDEX_MASK);
+        uint32_t l2_avail = (uint32_t)(total_tables - 2u);
+        uint32_t max_l2_in_l0 = AMED_DART_ENTRIES_PER_TABLE - l1_base;
+        uint64_t l1_win_base = iova_base & ~(AMED_DART_L2_SPAN_BYTES - 1ULL);
+        uint64_t table_end;
+
+        if (l1_table_pa > (UINT64_MAX - total_bytes) ||
+            ((l1_table_pa + total_bytes - 1ULL) >> AMED_DART_MAX_PA_BITS) != 0ULL) {
+            return APPLE_MEDIA_ERR_OUT_OF_RANGE;
+        }
+        if (l2_avail > max_l2_in_l0) {
+            l2_avail = max_l2_in_l0;
+        }
+        avd_memzero(pte_table, total_tables * AMED_DART_ENTRIES_PER_TABLE * sizeof(uint64_t));
+
+        dart->four_level     = true;
+        dart->paged_mode     = true;
+        dart->l0_index       = l0_idx;
+        dart->l1_base_index  = l1_base;
+        dart->l2_table_count = l2_avail;
+        dart->l0_table       = pte_table;
+        dart->l0_table_pa    = l1_table_pa;
+        dart->l1_table       = pte_table + AMED_DART_ENTRIES_PER_TABLE;
+        dart->l1_table_pa    = l1_table_pa + (uint64_t)AMED_DART_PAGE_SIZE;
+        dart->l2_tables      = pte_table + (2u * AMED_DART_ENTRIES_PER_TABLE);
+        dart->l2_tables_pa   = l1_table_pa + (2ULL * (uint64_t)AMED_DART_PAGE_SIZE);
+
+        /* Link L0[l0_index] -> L1 physical address */
+        dart->l0_table[l0_idx] =
+            apple_media_dart_encode_table_pte(dart->version, dart->l1_table_pa);
+
+        table_end = l1_win_base + ((uint64_t)l2_avail * AMED_DART_L2_SPAN_BYTES);
+        if (desc->vm_size > 0ULL && iova_base <= (UINT64_MAX - desc->vm_size)) {
+            uint64_t desc_end = iova_base + desc->vm_size;
+            if (desc_end < table_end) {
+                table_end = desc_end & ~AMED_DART_PAGE_MASK;
+            }
+        }
+        dart->iova_limit = table_end;
+    } else if (pte_table != NULL &&
+               pte_count >= AMED_DART_MIN_2LEVEL_ENTRIES &&
+               l1_table_pa != 0ULL) {
+        /* Real 2-level hardware page table (TTBR -> L1 -> L2) */
+        size_t total_tables = pte_count / AMED_DART_ENTRIES_PER_TABLE;
+        uint64_t total_bytes = (uint64_t)total_tables * (uint64_t)AMED_DART_PAGE_SIZE;
+        uint32_t l1_base = (uint32_t)((iova_base >> AMED_DART_L1_SHIFT) & AMED_DART_INDEX_MASK);
+        uint32_t l2_avail = (uint32_t)(total_tables - 1u);
+        uint32_t max_l2_in_l1 = AMED_DART_ENTRIES_PER_TABLE - l1_base;
+        uint64_t l1_win_base = iova_base & ~(AMED_DART_L2_SPAN_BYTES - 1ULL);
+        uint64_t table_end;
+
+        if (l1_table_pa > (UINT64_MAX - total_bytes) ||
+            ((l1_table_pa + total_bytes - 1ULL) >> AMED_DART_MAX_PA_BITS) != 0ULL) {
+            return APPLE_MEDIA_ERR_OUT_OF_RANGE;
+        }
+        if (l2_avail > max_l2_in_l1) {
+            l2_avail = max_l2_in_l1;
+        }
+        avd_memzero(pte_table, total_tables * AMED_DART_ENTRIES_PER_TABLE * sizeof(uint64_t));
+
+        dart->four_level     = false;
+        dart->paged_mode     = true;
+        dart->l1_base_index  = l1_base;
+        dart->l2_table_count = l2_avail;
+        dart->l1_table       = pte_table;
+        dart->l1_table_pa    = l1_table_pa;
+        dart->l2_tables      = pte_table + AMED_DART_ENTRIES_PER_TABLE;
+        dart->l2_tables_pa   = l1_table_pa + (uint64_t)AMED_DART_PAGE_SIZE;
+
+        table_end = l1_win_base + ((uint64_t)l2_avail * AMED_DART_L2_SPAN_BYTES);
+        if (desc->vm_size > 0ULL && iova_base <= (UINT64_MAX - desc->vm_size)) {
+            uint64_t desc_end = iova_base + desc->vm_size;
+            if (desc_end < table_end) {
+                table_end = desc_end & ~AMED_DART_PAGE_MASK;
+            }
+        }
+        dart->iova_limit = table_end;
+    } else if (pte_table != NULL) {
         uint64_t table_span = (uint64_t)pte_count * (uint64_t)AMED_DART_PAGE_SIZE;
-        dart->iova_limit = dart->iova_base + table_span;
+        dart->iova_limit  = dart->iova_base + table_span;
+        dart->l1_table_pa = l1_table_pa;
         avd_memzero(pte_table, pte_count * sizeof(uint64_t));
     } else {
         uint64_t span = (desc->vm_size > 0ULL && desc->vm_size < 0x100000000ULL)
                         ? desc->vm_size : 0x40000000ULL;
-        dart->iova_limit = dart->iova_base + span;
+        dart->iova_limit  = dart->iova_base + span;
+        dart->l1_table_pa = l1_table_pa;
     }
-    dart->pte_table   = pte_table;
-    dart->pte_count   = pte_count;
-    dart->l1_table_pa = l1_table_pa;
+    if (dart->iova_limit <= dart->iova_base) {
+        return APPLE_MEDIA_ERR_OUT_OF_RANGE;
+    }
     dart->initialized = true;
 
-    /* Clear any stale T8110 DART error flags */
-    if (dart->version == APPLE_MEDIA_DART_T8110) {
+    /* Clear any stale T8110 DART error flags when bank is mapped & responsive */
+    if (dart->version == APPLE_MEDIA_DART_T8110 &&
+        (dart->mmio.is_bank_mapped == NULL ||
+         dart->mmio.is_bank_mapped(dart->mmio.ctx, dart->mmio_bank))) {
         uint32_t err = avd_mmio_r32(&dart->mmio, dart->mmio_bank, AMED_DART_T8110_ERROR);
-        if (err != 0u) {
+        if (err != 0u && err != 0xFFFFFFFFu) {
             avd_mmio_w32(&dart->mmio, dart->mmio_bank, AMED_DART_T8110_ERROR, err);
         }
     }
     return APPLE_MEDIA_OK;
 }
 
+apple_media_status_t apple_media_dart_probe_hw(apple_media_dart_t *dart)
+{
+    uint32_t p1;
+    uint32_t p2;
+    uint32_t p3 = 0u;
+    uint32_t p4 = 0u;
+
+    if (dart == NULL || !dart->initialized) {
+        return APPLE_MEDIA_ERR_STATE;
+    }
+    if (dart->mmio.is_bank_mapped != NULL &&
+        !dart->mmio.is_bank_mapped(dart->mmio.ctx, dart->mmio_bank)) {
+        return APPLE_MEDIA_ERR_NO_HW;
+    }
+
+    p1 = avd_mmio_r32(&dart->mmio, dart->mmio_bank, AMED_DART_PARAMS1);
+    p2 = avd_mmio_r32(&dart->mmio, dart->mmio_bank, AMED_DART_PARAMS2);
+    if (dart->version == APPLE_MEDIA_DART_T8110) {
+        p3 = avd_mmio_r32(&dart->mmio, dart->mmio_bank, AMED_DART_T8110_PARAMS3);
+        p4 = avd_mmio_r32(&dart->mmio, dart->mmio_bank, AMED_DART_T8110_PARAMS4);
+    }
+
+    if (!apple_media_dart_validate_signature(dart->version, p1, p2, p3, p4)) {
+        return APPLE_MEDIA_ERR_NO_HW;
+    }
+
+    if (dart->version == APPLE_MEDIA_DART_T8110) {
+        uint32_t prot = avd_mmio_r32(&dart->mmio, dart->mmio_bank, AMED_DART_T8110_PROTECT);
+        uint32_t pa_w = (p3 >> AMED_DART_T8110_P3_PA_SHIFT) & AMED_DART_T8110_P3_PA_MASK;
+        uint32_t va_w = (p3 >> AMED_DART_T8110_P3_VA_SHIFT) & AMED_DART_T8110_P3_VA_MASK;
+        uint32_t hw_sids = p4 & AMED_DART_T8110_P4_SIDS_MASK;
+        uint64_t va_cap;
+        uint64_t root_pa;
+
+        if (prot == 0xFFFFFFFFu) {
+            return APPLE_MEDIA_ERR_NO_HW;
+        }
+        if ((prot & AMED_DART_T8110_PROTECT_TTBR) != 0u) {
+            return APPLE_MEDIA_ERR_STATE;
+        }
+        if (dart->four_level && va_w <= 36u) {
+            return APPLE_MEDIA_ERR_OUT_OF_RANGE;
+        }
+        va_cap = (va_w < 64u) ? (1ULL << va_w) : UINT64_MAX;
+        if (dart->iova_base >= va_cap) {
+            return APPLE_MEDIA_ERR_OUT_OF_RANGE;
+        }
+
+        root_pa = dart->four_level ? dart->l0_table_pa : dart->l1_table_pa;
+        if (root_pa != 0ULL && pa_w < 64u && (root_pa >> pa_w) != 0ULL) {
+            return APPLE_MEDIA_ERR_OUT_OF_RANGE;
+        }
+        if (dart->paged_mode && pa_w < 64u) {
+            uint64_t l2_last_pa = dart->l2_tables_pa +
+                                  ((uint64_t)(dart->l2_table_count > 0u ? (dart->l2_table_count - 1u) : 0u) *
+                                   (uint64_t)AMED_DART_PAGE_SIZE);
+            if ((dart->l1_table_pa >> pa_w) != 0ULL || (l2_last_pa >> pa_w) != 0ULL) {
+                return APPLE_MEDIA_ERR_OUT_OF_RANGE;
+            }
+        }
+
+        if (pa_w < dart->pa_bits) {
+            dart->pa_bits = pa_w;
+        }
+        if (hw_sids < dart->sid_count) {
+            dart->sid_count = hw_sids;
+        }
+        if (dart->iova_limit > va_cap) {
+            dart->iova_limit = va_cap;
+        }
+        if (dart->iova_limit <= dart->iova_base) {
+            return APPLE_MEDIA_ERR_OUT_OF_RANGE;
+        }
+    } else {
+        uint32_t cfg = avd_mmio_r32(&dart->mmio, dart->mmio_bank, AMED_DART_T8020_CONFIG);
+        if (cfg == 0xFFFFFFFFu) {
+            return APPLE_MEDIA_ERR_NO_HW;
+        }
+        if ((cfg & AMED_DART_T8020_CONFIG_LOCK) != 0u) {
+            return APPLE_MEDIA_ERR_STATE;
+        }
+    }
+
+    return APPLE_MEDIA_OK;
+}
+
 apple_media_status_t apple_media_dart_enable_sid(apple_media_dart_t *dart, uint32_t sid)
 {
+    uint64_t root_pa;
     uint32_t ttbr_val;
 
     if (dart == NULL || !dart->initialized) {
@@ -226,14 +547,23 @@ apple_media_status_t apple_media_dart_enable_sid(apple_media_dart_t *dart, uint3
     if (sid >= dart->sid_count || sid >= 32u) {
         return APPLE_MEDIA_ERR_OUT_OF_RANGE;
     }
+    if (dart->four_level && (!dart->paged_mode || dart->l0_table == NULL || dart->l0_table_pa == 0ULL)) {
+        return APPLE_MEDIA_ERR_STATE;
+    }
 
-    ttbr_val = apple_media_dart_encode_ttbr(dart->version, dart->l1_table_pa);
+    root_pa  = dart->four_level ? dart->l0_table_pa : dart->l1_table_pa;
+    ttbr_val = apple_media_dart_encode_ttbr(dart->version, root_pa);
+    if (ttbr_val == 0u) {
+        return APPLE_MEDIA_ERR_OUT_OF_RANGE;
+    }
 
     if (dart->version == APPLE_MEDIA_DART_T8110) {
+        uint32_t tcr_val = AMED_DART_T8110_TCR_XLAT_EN |
+                           (dart->four_level ? AMED_DART_T8110_TCR_FOUR_LEVEL : 0u);
         avd_mmio_w32(&dart->mmio, dart->mmio_bank,
                      AMED_DART_T8110_TTBR_BASE + (sid * 4u), ttbr_val);
         avd_mmio_w32(&dart->mmio, dart->mmio_bank,
-                     AMED_DART_T8110_TCR_BASE + (sid * 4u), AMED_DART_T8110_TCR_XLAT_EN);
+                     AMED_DART_T8110_TCR_BASE + (sid * 4u), tcr_val);
         dart->enabled_sid_mask |= (1u << sid);
         avd_mmio_w32(&dart->mmio, dart->mmio_bank,
                      AMED_DART_T8110_ENABLE_STREAMS, dart->enabled_sid_mask);
@@ -262,6 +592,9 @@ apple_media_status_t apple_media_dart_flush_tlb(apple_media_dart_t *dart, uint32
         avd_mmio_w32(&dart->mmio, dart->mmio_bank, AMED_DART_T8110_TLB_OP, cmd);
         for (uint32_t i = 0u; i < AMED_DART_TLB_POLL_MAX; ++i) {
             uint32_t st = avd_mmio_r32(&dart->mmio, dart->mmio_bank, AMED_DART_T8110_TLB_OP);
+            if (st == 0xFFFFFFFFu) {
+                return APPLE_MEDIA_ERR_NO_HW;
+            }
             if ((st & AMED_DART_T8110_TLB_BUSY) == 0u) {
                 dart->tlb_flushes++;
                 return APPLE_MEDIA_OK;
@@ -275,6 +608,9 @@ apple_media_status_t apple_media_dart_flush_tlb(apple_media_dart_t *dart, uint32
     avd_mmio_w32(&dart->mmio, dart->mmio_bank, AMED_DART_T8020_TLB_OP, AMED_DART_T8020_TLB_OP_FLUSH);
     for (uint32_t i = 0u; i < AMED_DART_TLB_POLL_MAX; ++i) {
         uint32_t st = avd_mmio_r32(&dart->mmio, dart->mmio_bank, AMED_DART_T8020_TLB_OP);
+        if (st == 0xFFFFFFFFu) {
+            return APPLE_MEDIA_ERR_NO_HW;
+        }
         if ((st & AMED_DART_T8020_TLB_OP_BUSY) == 0u) {
             dart->tlb_flushes++;
             return APPLE_MEDIA_OK;
@@ -389,7 +725,28 @@ static apple_media_status_t dart_commit_mapping(apple_media_dart_t *dart,
         }
     }
 
-    if (dart->pte_table != NULL) {
+    if (dart->paged_mode) {
+        for (uint32_t p = 0u; p < page_count; ++p) {
+            uint64_t cur = iova + ((uint64_t)p << AMED_DART_PAGE_SHIFT);
+            uint64_t pa = contiguous
+                          ? (contig_pa + ((uint64_t)p * (uint64_t)AMED_DART_PAGE_SIZE))
+                          : page_pas[p];
+            uint32_t l0_idx = 0u, l1_idx = 0u, l2_idx = 0u, l2_slot = 0u;
+            uint64_t *l2_va;
+            uint64_t l2_pa;
+            if (!dart_paged_iova_to_indices(dart, cur, &l0_idx, &l1_idx, &l2_idx, &l2_slot)) {
+                dart_paged_clear_pages(dart, iova, p);
+                return APPLE_MEDIA_ERR_OUT_OF_RANGE;
+            }
+            (void)l0_idx;
+            l2_va = dart->l2_tables + ((size_t)l2_slot * AMED_DART_ENTRIES_PER_TABLE);
+            l2_pa = dart->l2_tables_pa + ((uint64_t)l2_slot * (uint64_t)AMED_DART_PAGE_SIZE);
+            if ((dart->l1_table[l1_idx] & 1ULL) == 0ULL) {
+                dart->l1_table[l1_idx] = apple_media_dart_encode_table_pte(dart->version, l2_pa);
+            }
+            l2_va[l2_idx] = apple_media_dart_encode_pte(dart->version, pa, prot);
+        }
+    } else if (dart->pte_table != NULL) {
         uint64_t base_idx = (iova - dart->iova_base) >> AMED_DART_PAGE_SHIFT;
         if (base_idx + (uint64_t)page_count > (uint64_t)dart->pte_count) {
             return APPLE_MEDIA_ERR_NO_MEMORY;
@@ -416,7 +773,9 @@ static apple_media_status_t dart_commit_mapping(apple_media_dart_t *dart,
     st = apple_media_dart_flush_tlb(dart, sid);
     if (st != APPLE_MEDIA_OK) {
         /* Roll back cleanly on TLB flush timeout */
-        if (dart->pte_table != NULL) {
+        if (dart->paged_mode) {
+            dart_paged_clear_pages(dart, iova, page_count);
+        } else if (dart->pte_table != NULL) {
             uint64_t base_idx = (iova - dart->iova_base) >> AMED_DART_PAGE_SHIFT;
             for (uint32_t p = 0u; p < page_count; ++p) {
                 dart->pte_table[base_idx + p] = 0ULL;
@@ -475,7 +834,9 @@ apple_media_status_t apple_media_dart_unmap(apple_media_dart_t *dart, uint64_t i
             continue;
         }
         uint32_t sid = dart->mappings[i].sid;
-        if (dart->pte_table != NULL) {
+        if (dart->paged_mode) {
+            dart_paged_clear_pages(dart, iova, dart->mappings[i].page_count);
+        } else if (dart->pte_table != NULL) {
             uint64_t base_idx = (iova - dart->iova_base) >> AMED_DART_PAGE_SHIFT;
             for (uint32_t p = 0u; p < dart->mappings[i].page_count; ++p) {
                 if ((base_idx + p) < (uint64_t)dart->pte_count) {
@@ -506,6 +867,66 @@ apple_media_status_t apple_media_dart_translate(const apple_media_dart_t *dart,
         }
         if (iova >= m->iova && iova < (m->iova + m->size)) {
             uint64_t offset = iova - m->iova;
+            if (dart->paged_mode) {
+                uint64_t expected_root = dart->four_level ? dart->l0_table_pa : dart->l1_table_pa;
+                uint32_t ttbr = apple_media_dart_encode_ttbr(dart->version, expected_root);
+                uint64_t walk_root;
+                uint32_t l1_idx;
+                uint32_t l2_idx;
+                uint64_t l2_pa;
+                uint64_t delta;
+                uint64_t l2_slot;
+                uint64_t page_pa;
+
+                if (ttbr == 0u) {
+                    return APPLE_MEDIA_ERR_HW_FAULT;
+                }
+                if (dart->version == APPLE_MEDIA_DART_T8110) {
+                    walk_root = ((uint64_t)((ttbr >> AMED_DART_T8110_TTBR_SHIFT) & 0x0FFFFFFFu))
+                                << AMED_DART_PAGE_SHIFT;
+                } else {
+                    walk_root = ((uint64_t)(ttbr & 0x7FFFFFFFu)) << 12u;
+                }
+                if (walk_root != expected_root) {
+                    return APPLE_MEDIA_ERR_HW_FAULT;
+                }
+                if (dart->four_level) {
+                    uint32_t l0_idx = (uint32_t)((iova >> AMED_DART_L0_SHIFT) & AMED_DART_INDEX_MASK);
+                    uint64_t l1_pa;
+                    if (dart->l0_table == NULL) {
+                        return APPLE_MEDIA_ERR_HW_FAULT;
+                    }
+                    l1_pa = apple_media_dart_decode_table_pte(dart->version, dart->l0_table[l0_idx]);
+                    if (l1_pa == 0ULL || l1_pa != dart->l1_table_pa) {
+                        return APPLE_MEDIA_ERR_HW_FAULT;
+                    }
+                }
+                l1_idx = (uint32_t)((iova >> AMED_DART_L1_SHIFT) & AMED_DART_INDEX_MASK);
+                l2_idx = (uint32_t)((iova >> AMED_DART_L2_SHIFT) & AMED_DART_INDEX_MASK);
+                if (dart->l1_table == NULL) {
+                    return APPLE_MEDIA_ERR_HW_FAULT;
+                }
+                l2_pa = apple_media_dart_decode_table_pte(dart->version, dart->l1_table[l1_idx]);
+                if (l2_pa == 0ULL || l2_pa < dart->l2_tables_pa) {
+                    return APPLE_MEDIA_ERR_HW_FAULT;
+                }
+                delta = l2_pa - dart->l2_tables_pa;
+                if ((delta & AMED_DART_PAGE_MASK) != 0ULL) {
+                    return APPLE_MEDIA_ERR_HW_FAULT;
+                }
+                l2_slot = delta >> AMED_DART_PAGE_SHIFT;
+                if (l2_slot >= (uint64_t)dart->l2_table_count) {
+                    return APPLE_MEDIA_ERR_HW_FAULT;
+                }
+                page_pa = apple_media_dart_decode_pte(
+                    dart->version,
+                    dart->l2_tables[((size_t)l2_slot * AMED_DART_ENTRIES_PER_TABLE) + l2_idx]);
+                if (page_pa == 0ULL) {
+                    return APPLE_MEDIA_ERR_HW_FAULT;
+                }
+                *pa_out = page_pa | (iova & AMED_DART_PAGE_MASK);
+                return APPLE_MEDIA_OK;
+            }
             if (dart->pte_table != NULL) {
                 uint64_t pte_idx = (iova - dart->iova_base) >> AMED_DART_PAGE_SHIFT;
                 if (pte_idx >= (uint64_t)dart->pte_count) {
@@ -2214,7 +2635,7 @@ apple_media_status_t apple_avd_build_cm3_av1_inst(const apple_media_soc_profile_
     if (soc == NULL || seq == NULL || !seq->valid || hdr == NULL || !hdr->valid || out_inst == NULL) {
         return APPLE_MEDIA_ERR_INVALID_ARG;
     }
-    if (soc->avd.avd_version < 6u || !soc->hw_av1_decode) {
+    if (!soc->hw_av1_decode || soc->avd.avd_version < 4u) {
         return APPLE_MEDIA_ERR_UNSUPPORTED;
     }
     is_10bit = (seq->bit_depth > 8u) || io->output_p010;
@@ -2326,10 +2747,15 @@ apple_media_status_t apple_avd_power_on(apple_avd_engine_t *avd)
         }
     }
 
-    /* 3. Soft-reset PIODMA & CTRL pipe, unmask CM3 mailbox/flag IRQs */
+    /* 3. Verify AVD CTRL bus is responsive before soft-resetting PIODMA/CTRL/MBOX */
+    if (avd_mmio_r32(&avd->mmio, APPLE_MEDIA_BANK_AVD_CTRL, AVD_REG_CTRL_STATUS) == 0xFFFFFFFFu) {
+        return APPLE_MEDIA_ERR_NO_HW;
+    }
     avd_mmio_w32(&avd->mmio, APPLE_MEDIA_BANK_AVD_PIODMA, AVD_REG_PIODMA_CTRL, AVD_PIODMA_CTRL_RESET);
     avd_udelay(&avd->mmio, 5u);
     avd_mmio_w32(&avd->mmio, APPLE_MEDIA_BANK_AVD_PIODMA, AVD_REG_PIODMA_CTRL, AVD_PIODMA_CTRL_ENABLE);
+    avd_mmio_w32(&avd->mmio, APPLE_MEDIA_BANK_AVD_PIODMA, AVD_REG_PIODMA_IRQ_STAT,
+                 AVD_PIODMA_IRQ_DONE | AVD_PIODMA_IRQ_ERR);
     avd_mmio_w32(&avd->mmio, APPLE_MEDIA_BANK_AVD_PIODMA, AVD_REG_PIODMA_IRQ_MASK,
                  AVD_PIODMA_IRQ_DONE | AVD_PIODMA_IRQ_ERR);
 
@@ -2340,6 +2766,10 @@ apple_media_status_t apple_avd_power_on(apple_avd_engine_t *avd)
     avd_mmio_w32(&avd->mmio, APPLE_MEDIA_BANK_AVD_MBOX, AVD_REG_MBOX_IRQ_CLEAR, AVD_MBOX_IRQ_ALL);
     avd_mmio_w32(&avd->mmio, APPLE_MEDIA_BANK_AVD_MBOX, AVD_REG_MBOX_IRQ_MASK, AVD_MBOX_IRQ_ALL);
 
+    avd->pending_mbox_stat   = 0u;
+    avd->pending_flag_stat   = 0u;
+    avd->pending_piodma_stat = 0u;
+    avd->pending_ctrl_stat   = 0u;
     avd->state = avd->cm3_fw_loaded ? APPLE_AVD_STATE_READY : APPLE_AVD_STATE_POWERED;
     return APPLE_MEDIA_OK;
 }
@@ -2350,8 +2780,16 @@ apple_media_status_t apple_avd_power_off(apple_avd_engine_t *avd)
         return APPLE_MEDIA_ERR_INVALID_ARG;
     }
     avd_mmio_w32(&avd->mmio, APPLE_MEDIA_BANK_AVD_MBOX, AVD_REG_MBOX_IRQ_MASK, 0u);
+    avd_mmio_w32(&avd->mmio, APPLE_MEDIA_BANK_AVD_PIODMA, AVD_REG_PIODMA_IRQ_MASK, 0u);
+    avd_mmio_w32(&avd->mmio, APPLE_MEDIA_BANK_AVD_MBOX, AVD_REG_MBOX_IRQ_CLEAR, AVD_MBOX_IRQ_ALL);
+    avd_mmio_w32(&avd->mmio, APPLE_MEDIA_BANK_AVD_PIODMA, AVD_REG_PIODMA_IRQ_STAT,
+                 AVD_PIODMA_IRQ_DONE | AVD_PIODMA_IRQ_ERR);
     avd_mmio_w32(&avd->mmio, APPLE_MEDIA_BANK_AVD_MBOX, AVD_REG_MBOX_CTRL, AVD_MBOX_CTRL_CM3_RESET);
     avd_mmio_w32(&avd->mmio, APPLE_MEDIA_BANK_AVD_PIODMA, AVD_REG_PIODMA_CTRL, 0u);
+    avd->pending_mbox_stat   = 0u;
+    avd->pending_flag_stat   = 0u;
+    avd->pending_piodma_stat = 0u;
+    avd->pending_ctrl_stat   = 0u;
     avd->state = APPLE_AVD_STATE_OFF;
     return apple_media_pmgr_power_chain(&avd->mmio, avd->soc->avd.pmgr,
                                         avd->soc->avd.pmgr_count, false);
@@ -2419,6 +2857,9 @@ apple_media_status_t apple_avd_submit(apple_avd_engine_t *avd,
         bool ready = false;
         for (uint32_t poll = 0u; poll < APPLE_AVD_CTRL_POLL_MAX; ++poll) {
             uint32_t st = avd_mmio_r32(&avd->mmio, APPLE_MEDIA_BANK_AVD_CTRL, AVD_REG_CTRL_STATUS);
+            if (st == 0xFFFFFFFFu) {
+                return APPLE_MEDIA_ERR_NO_HW;
+            }
             if ((st & AVD_CTRL_STATUS_FAULT) != 0u) {
                 return APPLE_MEDIA_ERR_HW_FAULT;
             }
@@ -2461,29 +2902,38 @@ apple_media_status_t apple_avd_submit(apple_avd_engine_t *avd,
     return APPLE_MEDIA_OK;
 }
 
-apple_media_status_t apple_avd_handle_irq(apple_avd_engine_t *avd, uint32_t *out_completed)
+bool apple_avd_ack_and_mask_irq(apple_avd_engine_t *avd)
 {
+    uint32_t mbox_raw;
+    uint32_t flag_raw;
+    uint32_t piodma_raw;
+    uint32_t ctrl_raw;
     uint32_t mbox_stat;
     uint32_t flag_stat;
     uint32_t piodma_stat;
-    uint32_t completed = 0u;
+    uint32_t ctrl_stat;
 
-    if (avd == NULL) {
-        return APPLE_MEDIA_ERR_INVALID_ARG;
+    if (avd == NULL || avd->state == APPLE_AVD_STATE_OFF) {
+        return false;
     }
 
-    mbox_stat   = avd_mmio_r32(&avd->mmio, APPLE_MEDIA_BANK_AVD_MBOX, AVD_REG_MBOX_IRQ_STAT);
-    flag_stat   = avd_mmio_r32(&avd->mmio, APPLE_MEDIA_BANK_AVD_MBOX, AVD_REG_MBOX_FLAG_STAT);
-    piodma_stat = avd_mmio_r32(&avd->mmio, APPLE_MEDIA_BANK_AVD_PIODMA, AVD_REG_PIODMA_IRQ_STAT);
+    mbox_raw   = avd_mmio_r32(&avd->mmio, APPLE_MEDIA_BANK_AVD_MBOX, AVD_REG_MBOX_IRQ_STAT);
+    flag_raw   = avd_mmio_r32(&avd->mmio, APPLE_MEDIA_BANK_AVD_MBOX, AVD_REG_MBOX_FLAG_STAT);
+    piodma_raw = avd_mmio_r32(&avd->mmio, APPLE_MEDIA_BANK_AVD_PIODMA, AVD_REG_PIODMA_IRQ_STAT);
+    ctrl_raw   = avd_mmio_r32(&avd->mmio, APPLE_MEDIA_BANK_AVD_CTRL, AVD_REG_CTRL_IRQ_STAT);
 
-    if (mbox_stat == 0u && flag_stat == 0u && piodma_stat == 0u) {
-        if (out_completed != NULL) {
-            *out_completed = 0u;
-        }
-        return APPLE_MEDIA_OK;
+    mbox_stat   = (mbox_raw != 0xFFFFFFFFu) ? mbox_raw : 0u;
+    flag_stat   = (flag_raw != 0xFFFFFFFFu) ? flag_raw : 0u;
+    piodma_stat = (piodma_raw != 0xFFFFFFFFu) ? piodma_raw : 0u;
+    ctrl_stat   = (ctrl_raw != 0xFFFFFFFFu) ? ctrl_raw : 0u;
+
+    if (mbox_stat == 0u && flag_stat == 0u && piodma_stat == 0u && ctrl_stat == 0u) {
+        return false;
     }
 
-    avd->irqs_serviced++;
+    /* Mask and W1C-acknowledge at DIRQL before queuing DPC so level-triggered SPIs cannot storm */
+    avd_mmio_w32(&avd->mmio, APPLE_MEDIA_BANK_AVD_MBOX, AVD_REG_MBOX_IRQ_MASK, 0u);
+    avd_mmio_w32(&avd->mmio, APPLE_MEDIA_BANK_AVD_PIODMA, AVD_REG_PIODMA_IRQ_MASK, 0u);
 
     if (mbox_stat != 0u) {
         avd_mmio_w32(&avd->mmio, APPLE_MEDIA_BANK_AVD_MBOX, AVD_REG_MBOX_IRQ_CLEAR, mbox_stat);
@@ -2494,6 +2944,79 @@ apple_media_status_t apple_avd_handle_irq(apple_avd_engine_t *avd, uint32_t *out
     if (piodma_stat != 0u) {
         avd_mmio_w32(&avd->mmio, APPLE_MEDIA_BANK_AVD_PIODMA, AVD_REG_PIODMA_IRQ_STAT, piodma_stat);
     }
+    if (ctrl_stat != 0u) {
+        avd_mmio_w32(&avd->mmio, APPLE_MEDIA_BANK_AVD_CTRL, AVD_REG_CTRL_IRQ_CLEAR, ctrl_stat);
+    }
+
+    avd->pending_mbox_stat   |= mbox_stat;
+    avd->pending_flag_stat   |= flag_stat;
+    avd->pending_piodma_stat |= piodma_stat;
+    avd->pending_ctrl_stat   |= ctrl_stat;
+    return true;
+}
+
+apple_media_status_t apple_avd_handle_irq(apple_avd_engine_t *avd, uint32_t *out_completed)
+{
+    uint32_t mbox_raw;
+    uint32_t flag_raw;
+    uint32_t piodma_raw;
+    uint32_t ctrl_raw;
+    uint32_t mbox_hw;
+    uint32_t flag_hw;
+    uint32_t piodma_hw;
+    uint32_t ctrl_hw;
+    uint32_t mbox_stat;
+    uint32_t flag_stat;
+    uint32_t piodma_stat;
+    uint32_t ctrl_stat;
+    uint32_t completed = 0u;
+    apple_media_status_t ret = APPLE_MEDIA_OK;
+
+    if (avd == NULL) {
+        return APPLE_MEDIA_ERR_INVALID_ARG;
+    }
+
+    mbox_raw   = avd_mmio_r32(&avd->mmio, APPLE_MEDIA_BANK_AVD_MBOX, AVD_REG_MBOX_IRQ_STAT);
+    flag_raw   = avd_mmio_r32(&avd->mmio, APPLE_MEDIA_BANK_AVD_MBOX, AVD_REG_MBOX_FLAG_STAT);
+    piodma_raw = avd_mmio_r32(&avd->mmio, APPLE_MEDIA_BANK_AVD_PIODMA, AVD_REG_PIODMA_IRQ_STAT);
+    ctrl_raw   = avd_mmio_r32(&avd->mmio, APPLE_MEDIA_BANK_AVD_CTRL, AVD_REG_CTRL_IRQ_STAT);
+
+    mbox_hw   = (mbox_raw != 0xFFFFFFFFu) ? mbox_raw : 0u;
+    flag_hw   = (flag_raw != 0xFFFFFFFFu) ? flag_raw : 0u;
+    piodma_hw = (piodma_raw != 0xFFFFFFFFu) ? piodma_raw : 0u;
+    ctrl_hw   = (ctrl_raw != 0xFFFFFFFFu) ? ctrl_raw : 0u;
+
+    if (mbox_hw != 0u) {
+        avd_mmio_w32(&avd->mmio, APPLE_MEDIA_BANK_AVD_MBOX, AVD_REG_MBOX_IRQ_CLEAR, mbox_hw);
+    }
+    if (flag_hw != 0u) {
+        avd_mmio_w32(&avd->mmio, APPLE_MEDIA_BANK_AVD_MBOX, AVD_REG_MBOX_FLAG_CLEAR, flag_hw);
+    }
+    if (piodma_hw != 0u) {
+        avd_mmio_w32(&avd->mmio, APPLE_MEDIA_BANK_AVD_PIODMA, AVD_REG_PIODMA_IRQ_STAT, piodma_hw);
+    }
+    if (ctrl_hw != 0u) {
+        avd_mmio_w32(&avd->mmio, APPLE_MEDIA_BANK_AVD_CTRL, AVD_REG_CTRL_IRQ_CLEAR, ctrl_hw);
+    }
+
+    mbox_stat   = avd->pending_mbox_stat   | mbox_hw;
+    flag_stat   = avd->pending_flag_stat   | flag_hw;
+    piodma_stat = avd->pending_piodma_stat | piodma_hw;
+    ctrl_stat   = avd->pending_ctrl_stat   | ctrl_hw;
+
+    avd->pending_mbox_stat   = 0u;
+    avd->pending_flag_stat   = 0u;
+    avd->pending_piodma_stat = 0u;
+    avd->pending_ctrl_stat   = 0u;
+
+    if (mbox_stat == 0u && flag_stat == 0u && piodma_stat == 0u && ctrl_stat == 0u) {
+        if (out_completed != NULL) {
+            *out_completed = 0u;
+        }
+        return APPLE_MEDIA_OK;
+    }
+
+    avd->irqs_serviced++;
 
     if ((flag_stat & AVD_MBOX_FLAG_DECODE_ERR) != 0u || (piodma_stat & AVD_PIODMA_IRQ_ERR) != 0u) {
         if (avd->in_flight > 0u) {
@@ -2505,10 +3028,8 @@ apple_media_status_t apple_avd_handle_irq(apple_avd_engine_t *avd, uint32_t *out
             avd->tail = (avd->tail + 1u) % APPLE_AVD_RING_DEPTH;
             avd->in_flight--;
         }
-        if (out_completed != NULL) {
-            *out_completed = 0u;
-        }
-        return APPLE_MEDIA_ERR_HW_FAULT;
+        ret = APPLE_MEDIA_ERR_HW_FAULT;
+        goto unmask_out;
     }
 
     if (((flag_stat & AVD_MBOX_FLAG_DECODE_DONE) != 0u ||
@@ -2537,10 +3058,16 @@ apple_media_status_t apple_avd_handle_irq(apple_avd_engine_t *avd, uint32_t *out
         }
     }
 
+unmask_out:
+    if (avd->state == APPLE_AVD_STATE_POWERED || avd->state == APPLE_AVD_STATE_READY) {
+        avd_mmio_w32(&avd->mmio, APPLE_MEDIA_BANK_AVD_PIODMA, AVD_REG_PIODMA_IRQ_MASK,
+                     AVD_PIODMA_IRQ_DONE | AVD_PIODMA_IRQ_ERR);
+        avd_mmio_w32(&avd->mmio, APPLE_MEDIA_BANK_AVD_MBOX, AVD_REG_MBOX_IRQ_MASK, AVD_MBOX_IRQ_ALL);
+    }
     if (out_completed != NULL) {
         *out_completed = completed;
     }
-    return APPLE_MEDIA_OK;
+    return ret;
 }
 
 apple_media_status_t apple_avd_check_fence(const apple_avd_engine_t *avd,
@@ -2615,11 +3142,20 @@ apple_media_status_t apple_avd_recover(apple_avd_engine_t *avd)
     }
 
     /* Storm protection (matching AppleAgx TDR guard) */
+    avd->pending_mbox_stat   = 0u;
+    avd->pending_flag_stat   = 0u;
+    avd->pending_piodma_stat = 0u;
+    avd->pending_ctrl_stat   = 0u;
     if (avd->consec_resets >= APPLE_AVD_MAX_CONSEC_RESETS) {
+        avd_mmio_w32(&avd->mmio, APPLE_MEDIA_BANK_AVD_MBOX, AVD_REG_MBOX_IRQ_MASK, 0u);
+        avd_mmio_w32(&avd->mmio, APPLE_MEDIA_BANK_AVD_PIODMA, AVD_REG_PIODMA_IRQ_MASK, 0u);
         avd->state = APPLE_AVD_STATE_FAULTED;
         return APPLE_MEDIA_ERR_HW_FAULT;
     }
 
+    avd_mmio_w32(&avd->mmio, APPLE_MEDIA_BANK_AVD_PIODMA, AVD_REG_PIODMA_IRQ_MASK,
+                 AVD_PIODMA_IRQ_DONE | AVD_PIODMA_IRQ_ERR);
+    avd_mmio_w32(&avd->mmio, APPLE_MEDIA_BANK_AVD_MBOX, AVD_REG_MBOX_IRQ_MASK, AVD_MBOX_IRQ_ALL);
     avd->state = avd->cm3_fw_loaded ? APPLE_AVD_STATE_READY : APPLE_AVD_STATE_POWERED;
     return APPLE_MEDIA_ERR_TIMEOUT;
 }

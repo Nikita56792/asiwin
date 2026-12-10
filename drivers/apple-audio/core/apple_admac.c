@@ -5,9 +5,10 @@
 
 #include "apple_admac.h"
 
-static uint32_t admac_chan_base(apple_admac_dir_t dir, uint32_t ch) {
-    uint32_t hw_ch = ADMAC_HW_CH(dir, ch);
-    return ADMAC_CHAN_BASE(hw_ch);
+static uint32_t admac_chan_base(const apple_admac_t *admac,
+                                apple_admac_dir_t dir,
+                                uint32_t ch) {
+    return apple_admac_chan_base_for_soc(admac ? admac->soc : (apple_audio_soc_t)0, dir, ch);
 }
 
 static apple_admac_chan_t *admac_get_chan(apple_admac_t *admac,
@@ -31,7 +32,7 @@ static const apple_admac_chan_t *admac_get_chan_const(const apple_admac_t *admac
 static void admac_reset_hw_rings(const apple_admac_t *admac,
                                  apple_admac_dir_t dir,
                                  uint32_t ch) {
-    uint32_t base = admac_chan_base(dir, ch);
+    uint32_t base = admac_chan_base(admac, dir, ch);
     admac->mmio.write32(admac->mmio.ctx, base + ADMAC_CHAN_CTL, ADMAC_CHAN_CTL_RESET_RINGS);
     admac->mmio.write32(admac->mmio.ctx, base + ADMAC_CHAN_CTL, 0U);
 }
@@ -107,27 +108,57 @@ apple_aud_status_t apple_admac_configure_cyclic(apple_admac_t *admac,
         return APPLE_AUD_ERR_INVALID;
     }
 
+    if (apple_audio_soc_is_m4(admac->soc)) {
+        admac->mmio.write32(admac->mmio.ctx, ADMAC_CTL, ADMAC_T8132_CTL_VAL);
+        admac->mmio.write32(admac->mmio.ctx, ADMAC_M3_CTRL0, ADMAC_M3_CTRL_ENABLE);
+        admac->mmio.write32(admac->mmio.ctx, ADMAC_M3_CTRL1, ADMAC_M3_CTRL_ENABLE);
+    }
+
     admac_reset_hw_rings(admac, dir, ch);
 
-    uint32_t hw_ch = ADMAC_HW_CH(dir, ch);
-    uint32_t base = ADMAC_CHAN_BASE(hw_ch);
+    uint32_t base = admac_chan_base(admac, dir, ch);
     /* Mask & clear ALL 4 IRQ output lines (SCPU/ACPU/AIC/SCLK) so no stale iBoot/macOS
      * interrupt routing survives on other IRQ destinations before start enables admac->irq_index. */
     for (uint32_t idx = 0U; idx < 4U; ++idx) {
-        admac->mmio.write32(admac->mmio.ctx, ADMAC_REG_CHAN_INTMASK(hw_ch, idx), 0U);
-        admac->mmio.write32(admac->mmio.ctx, ADMAC_REG_CHAN_INTSTATUS(hw_ch, idx),
+        admac->mmio.write32(admac->mmio.ctx, base + ADMAC_CHAN_INTMASK_OFF(idx), 0U);
+        admac->mmio.write32(admac->mmio.ctx, base + ADMAC_CHAN_INTSTATUS_OFF(idx),
                             ADMAC_STATUS_DESC_DONE | ADMAC_STATUS_ERR);
     }
 
-    uint32_t bus_width = (word_bits == 32U) ? ADMAC_BUS_WIDTH_32BIT : ADMAC_BUS_WIDTH_16BIT;
+    uint32_t bus_width_bits = (word_bits == 32U) ? ADMAC_BUS_WIDTH_32BIT : ADMAC_BUS_WIDTH_16BIT;
     if (frame_words >= 4U) {
-        bus_width |= ADMAC_BUS_WIDTH_FRAME_4_WORDS;
+        bus_width_bits |= ADMAC_BUS_WIDTH_FRAME_4_WORDS;
     } else if (frame_words >= 2U) {
-        bus_width |= ADMAC_BUS_WIDTH_FRAME_2_WORDS;
+        bus_width_bits |= ADMAC_BUS_WIDTH_FRAME_2_WORDS;
     }
+    /* Read-modify-write BUS_WIDTH preserving upper silicon bits [31:8] (upstream apple-admac.c) */
+    uint32_t bus_width_prev = admac->mmio.read32(admac->mmio.ctx, base + ADMAC_CHAN_BUS_WIDTH);
+    uint32_t bus_width = (bus_width_prev & ~(ADMAC_BUS_WIDTH_WORD_MASK | ADMAC_BUS_WIDTH_FRAME_MASK)) |
+                         bus_width_bits;
+
     uint32_t word_bytes = word_bits / 8U;
-    uint32_t carveout = ((2048U << 16) | ((ch * 2048U) & 0xFFFFU));
-    uint32_t fifoctl  = (((0x30U * word_bytes) << 16) | (0x18U * word_bytes));
+    uint32_t carveout;
+    uint32_t fifoctl;
+    if (apple_audio_soc_is_m4(admac->soc)) {
+        /* Live M4 Mac16,13 ADT: admac-base-ns reserves [0x000..0x100) (channel-buffer-alloc-base=0x100)
+         * out of 7680 B SRAM. Use 0x600 B (1536 B >= 0x480 speaker carveout) per logical channel
+         * cleanly above 0x100, and program live ADT FIFO watermarks:
+         *   - 6-ch speakers ('spkr'): limit=0x480 (1152 B = 48 frames = 1.0 ms), thresh=0x240 (0.5 ms)
+         *   - 2/4-ch streams ('cout'/'cin '/4-spk): limit=0x300 (768 B), thresh=0x180 (384 B)
+         * Eliminates 4-frame (83 us) FIFO starvation on 6-ch M4 speaker TX without exceeding 0x600! */
+        uint32_t base_off = 0x100U + ((ch % 4U) * 0x600U);
+        carveout = ((0x600U << 16) | (base_off & 0xFFFFU));
+        if (frame_words >= 6U) {
+            fifoctl = (0x480U << 16) | 0x240U;
+        } else if (frame_words >= 2U) {
+            fifoctl = (0x300U << 16) | 0x180U;
+        } else {
+            fifoctl = (((0x30U * word_bytes) << 16) | (0x18U * word_bytes));
+        }
+    } else {
+        carveout = ((2048U << 16) | ((ch * 2048U) & 0xFFFFU));
+        fifoctl  = (((0x30U * word_bytes) << 16) | (0x18U * word_bytes));
+    }
 
     admac->mmio.write32(admac->mmio.ctx, base + ADMAC_CHAN_BUS_WIDTH, bus_width);
     admac->mmio.write32(admac->mmio.ctx, base + ADMAC_CHAN_SRAM_CARVEOUT, carveout);
@@ -184,33 +215,44 @@ apple_aud_status_t apple_admac_configure_aop_rx(apple_admac_t *admac,
         return APPLE_AUD_ERR_ALIGNMENT;
     }
 
+    if (apple_audio_soc_is_m4(admac->soc)) {
+        admac->mmio.write32(admac->mmio.ctx, ADMAC_CTL, ADMAC_T8132_CTL_VAL);
+        admac->mmio.write32(admac->mmio.ctx, ADMAC_M3_CTRL0, ADMAC_M3_CTRL_ENABLE);
+        admac->mmio.write32(admac->mmio.ctx, ADMAC_M3_CTRL1, ADMAC_M3_CTRL_ENABLE);
+    }
+
     admac_reset_hw_rings(admac, ADMAC_DIR_RX, ch);
 
-    uint32_t hw_ch = ADMAC_HW_CH(ADMAC_DIR_RX, ch);
-    uint32_t base = ADMAC_CHAN_BASE(hw_ch);
+    uint32_t base = admac_chan_base(admac, ADMAC_DIR_RX, ch);
     for (uint32_t idx = 0U; idx < 4U; ++idx) {
-        admac->mmio.write32(admac->mmio.ctx, ADMAC_REG_CHAN_INTMASK(hw_ch, idx), 0U);
-        admac->mmio.write32(admac->mmio.ctx, ADMAC_REG_CHAN_INTSTATUS(hw_ch, idx),
+        admac->mmio.write32(admac->mmio.ctx, base + ADMAC_CHAN_INTMASK_OFF(idx), 0U);
+        admac->mmio.write32(admac->mmio.ctx, base + ADMAC_CHAN_INTSTATUS_OFF(idx),
                             ADMAC_STATUS_DESC_DONE | ADMAC_STATUS_ERR);
     }
 
-    /* Program exact admac-aop-audio RX0 (hw_ch=1) parameters:
-     *   BUS_WIDTH     = 0x22 (32-bit word x 4-word frame)
+    /* Program exact admac-aop-audio / M4 admac-leap-ns RX0 (hw_ch=1) parameters:
+     *   BUS_WIDTH     = RMW preserving upper silicon bits [31:8], low byte 0x22 (32-bit x 4-word)
      *   SRAM_CARVEOUT = (2048 << 16) | 0
-     *   FIFOCTL       = (0xC0 << 16) | 0x60
+     *   FIFOCTL       = M4 live Mac16,13 ADT audio-hp (0x240 << 16) | 0x120; M2 (0xC0 << 16) | 0x60
      */
-    admac->mmio.write32(admac->mmio.ctx, base + ADMAC_CHAN_BUS_WIDTH, ADMAC_AOP_BUS_WIDTH_32X4);
+    uint32_t bw_prev = admac->mmio.read32(admac->mmio.ctx, base + ADMAC_CHAN_BUS_WIDTH);
+    uint32_t bw_val = (bw_prev & ~(ADMAC_BUS_WIDTH_WORD_MASK | ADMAC_BUS_WIDTH_FRAME_MASK)) |
+                      ADMAC_AOP_BUS_WIDTH_32X4;
+    uint32_t fifoctl = apple_audio_soc_is_m4(admac->soc)
+                           ? ((0x240U << 16) | 0x120U)
+                           : ADMAC_AOP_FIFOCTL;
+    admac->mmio.write32(admac->mmio.ctx, base + ADMAC_CHAN_BUS_WIDTH, bw_val);
     admac->mmio.write32(admac->mmio.ctx, base + ADMAC_CHAN_SRAM_CARVEOUT, ADMAC_AOP_SRAM_CARVEOUT);
-    admac->mmio.write32(admac->mmio.ctx, base + ADMAC_CHAN_FIFOCTL, ADMAC_AOP_FIFOCTL);
+    admac->mmio.write32(admac->mmio.ctx, base + ADMAC_CHAN_FIFOCTL, fifoctl);
 
     c->buf_iova = buf_iova;
     c->buf_size = buf_size;
     c->period_size = period_size;
     c->word_bits = 32U;
     c->frame_words = 4U;
-    c->bus_width_raw = ADMAC_AOP_BUS_WIDTH_32X4;
+    c->bus_width_raw = bw_val;
     c->sram_carveout = ADMAC_AOP_SRAM_CARVEOUT;
-    c->fifoctl = ADMAC_AOP_FIFOCTL;
+    c->fifoctl = fifoctl;
     c->submitted_offset = 0U;
     c->completed_offset = 0U;
     c->active_desc_size = period_size;
@@ -232,7 +274,7 @@ apple_aud_status_t apple_admac_submit_next(apple_admac_t *admac,
         return APPLE_AUD_ERR_NOT_READY;
     }
 
-    uint32_t base = admac_chan_base(dir, ch);
+    uint32_t base = admac_chan_base(admac, dir, ch);
     uint32_t ring_stat = admac->mmio.read32(admac->mmio.ctx, base + ADMAC_CHAN_DESC_RING);
     if ((ring_stat & ADMAC_RING_FULL) != 0U || c->in_flight >= ADMAC_HW_RING_DEPTH) {
         return APPLE_AUD_ERR_FULL;
@@ -270,9 +312,9 @@ apple_aud_status_t apple_admac_set_irq_mask(apple_admac_t *admac,
         return APPLE_AUD_ERR_INVALID;
     }
 
-    uint32_t hw_ch = ADMAC_HW_CH(dir, ch);
+    uint32_t base = admac_chan_base(admac, dir, ch);
     uint32_t val = enable ? (ADMAC_STATUS_DESC_DONE | ADMAC_STATUS_ERR) : 0U;
-    admac->mmio.write32(admac->mmio.ctx, ADMAC_REG_CHAN_INTMASK(hw_ch, admac->irq_index), val);
+    admac->mmio.write32(admac->mmio.ctx, base + ADMAC_CHAN_INTMASK_OFF(admac->irq_index), val);
     return APPLE_AUD_OK;
 }
 
@@ -285,6 +327,16 @@ apple_aud_status_t apple_admac_start(apple_admac_t *admac,
     }
     if (c->running) {
         return APPLE_AUD_OK;
+    }
+
+    uint32_t base = admac_chan_base(admac, dir, ch);
+    if (apple_audio_soc_is_m4(admac->soc)) {
+        /* T8132/M4 split-channel ADMAC requires per-channel CONFIG, BURST, and
+         * MEMORY|PERIPHERAL enable before descriptor push and START. */
+        admac->mmio.write32(admac->mmio.ctx, base + ADMAC_CHAN_CONFIG, ADMAC_T8132_CHAN_CONFIG_VAL);
+        admac->mmio.write32(admac->mmio.ctx, base + ADMAC_CHAN_BURST, ADMAC_T8132_CHAN_BURST_VAL);
+        admac->mmio.write32(admac->mmio.ctx, base + ADMAC_CHAN_ENABLE,
+                            ADMAC_CHAN_ENABLE_MEMORY | ADMAC_CHAN_ENABLE_PERIPHERAL);
     }
 
     uint32_t num_periods = c->buf_size / c->period_size;
@@ -303,9 +355,8 @@ apple_aud_status_t apple_admac_start(apple_admac_t *admac,
         }
     }
 
-    uint32_t hw_ch = ADMAC_HW_CH(dir, ch);
     admac->mmio.write32(admac->mmio.ctx,
-                        ADMAC_REG_CHAN_INTSTATUS(hw_ch, admac->irq_index),
+                        base + ADMAC_CHAN_INTSTATUS_OFF(admac->irq_index),
                         ADMAC_STATUS_DESC_DONE | ADMAC_STATUS_ERR);
     (void)apple_admac_set_irq_mask(admac, dir, ch, true);
 
@@ -331,12 +382,12 @@ apple_aud_status_t apple_admac_stop(apple_admac_t *admac,
         return APPLE_AUD_ERR_INVALID;
     }
 
-    uint32_t hw_ch = ADMAC_HW_CH(dir, ch);
+    uint32_t base = admac_chan_base(admac, dir, ch);
     uint32_t clr_reg = (dir == ADMAC_DIR_TX) ? ADMAC_TX_EN_CLR : ADMAC_RX_EN_CLR;
     admac->mmio.write32(admac->mmio.ctx, clr_reg, (1U << ch));
     (void)apple_admac_set_irq_mask(admac, dir, ch, false);
     admac->mmio.write32(admac->mmio.ctx,
-                        ADMAC_REG_CHAN_INTSTATUS(hw_ch, admac->irq_index),
+                        base + ADMAC_CHAN_INTSTATUS_OFF(admac->irq_index),
                         ADMAC_STATUS_DESC_DONE | ADMAC_STATUS_ERR);
     admac_reset_hw_rings(admac, dir, ch);
 
@@ -359,19 +410,19 @@ apple_aud_status_t apple_admac_shutdown(apple_admac_t *admac) {
 
     for (uint32_t ch = 0; ch < admac->num_channels; ++ch) {
         if (admac->tx[ch].configured) {
-            uint32_t tx_hw = ADMAC_HW_CH(ADMAC_DIR_TX, ch);
+            uint32_t tx_base = admac_chan_base(admac, ADMAC_DIR_TX, ch);
             for (uint32_t idx = 0; idx < 4U; ++idx) {
-                admac->mmio.write32(admac->mmio.ctx, ADMAC_REG_CHAN_INTMASK(tx_hw, idx), 0U);
-                admac->mmio.write32(admac->mmio.ctx, ADMAC_REG_CHAN_INTSTATUS(tx_hw, idx),
+                admac->mmio.write32(admac->mmio.ctx, tx_base + ADMAC_CHAN_INTMASK_OFF(idx), 0U);
+                admac->mmio.write32(admac->mmio.ctx, tx_base + ADMAC_CHAN_INTSTATUS_OFF(idx),
                                     ADMAC_STATUS_DESC_DONE | ADMAC_STATUS_ERR);
             }
             admac_reset_hw_rings(admac, ADMAC_DIR_TX, ch);
         }
         if (admac->rx[ch].configured) {
-            uint32_t rx_hw = ADMAC_HW_CH(ADMAC_DIR_RX, ch);
+            uint32_t rx_base = admac_chan_base(admac, ADMAC_DIR_RX, ch);
             for (uint32_t idx = 0; idx < 4U; ++idx) {
-                admac->mmio.write32(admac->mmio.ctx, ADMAC_REG_CHAN_INTMASK(rx_hw, idx), 0U);
-                admac->mmio.write32(admac->mmio.ctx, ADMAC_REG_CHAN_INTSTATUS(rx_hw, idx),
+                admac->mmio.write32(admac->mmio.ctx, rx_base + ADMAC_CHAN_INTMASK_OFF(idx), 0U);
+                admac->mmio.write32(admac->mmio.ctx, rx_base + ADMAC_CHAN_INTSTATUS_OFF(idx),
                                     ADMAC_STATUS_DESC_DONE | ADMAC_STATUS_ERR);
             }
             admac_reset_hw_rings(admac, ADMAC_DIR_RX, ch);
@@ -397,7 +448,7 @@ static uint32_t admac_drain_reports(apple_admac_t *admac,
         return 0U;
     }
 
-    uint32_t base = admac_chan_base(dir, ch);
+    uint32_t base = admac_chan_base(admac, dir, ch);
     uint32_t read_reg = (dir == ADMAC_DIR_TX) ? ADMAC_TX_REPORT_READ(ch) : ADMAC_RX_REPORT_READ(ch);
     uint32_t drained = 0U;
 
@@ -461,8 +512,7 @@ static uint32_t admac_drain_reports(apple_admac_t *admac,
 static void admac_handle_chan_err(apple_admac_t *admac,
                                   apple_admac_dir_t dir,
                                   uint32_t ch) {
-    uint32_t hw_ch = ADMAC_HW_CH(dir, ch);
-    uint32_t base = ADMAC_CHAN_BASE(hw_ch);
+    uint32_t base = admac_chan_base(admac, dir, ch);
     apple_admac_chan_t *c = admac_get_chan(admac, dir, ch);
 
     uint32_t desc_ring = admac->mmio.read32(admac->mmio.ctx, base + ADMAC_CHAN_DESC_RING);
@@ -474,7 +524,7 @@ static void admac_handle_chan_err(apple_admac_t *admac,
         admac->mmio.write32(admac->mmio.ctx, base + ADMAC_CHAN_REPORT_RING, ADMAC_RING_OF_ERR);
     }
     admac->mmio.write32(admac->mmio.ctx,
-                        ADMAC_REG_CHAN_INTSTATUS(hw_ch, admac->irq_index),
+                        base + ADMAC_CHAN_INTSTATUS_OFF(admac->irq_index),
                         ADMAC_STATUS_ERR);
     if (c) {
         c->xrun_count += 1U;
@@ -496,9 +546,9 @@ apple_aud_status_t apple_admac_handle_irq(apple_admac_t *admac,
 
     for (uint32_t ch = 0; ch < admac->num_channels; ++ch) {
         if ((tx_pending & (1U << ch)) != 0U) {
-            uint32_t hw_ch = ADMAC_HW_CH(ADMAC_DIR_TX, ch);
+            uint32_t base = admac_chan_base(admac, ADMAC_DIR_TX, ch);
             uint32_t cause = admac->mmio.read32(
-                admac->mmio.ctx, ADMAC_REG_CHAN_INTSTATUS(hw_ch, admac->irq_index));
+                admac->mmio.ctx, base + ADMAC_CHAN_INTSTATUS_OFF(admac->irq_index));
             admac->tx[ch].irq_count += 1U;
             if ((cause & ADMAC_STATUS_ERR) != 0U) {
                 admac_handle_chan_err(admac, ADMAC_DIR_TX, ch);
@@ -506,23 +556,23 @@ apple_aud_status_t apple_admac_handle_irq(apple_admac_t *admac,
             if ((cause & (ADMAC_STATUS_DESC_DONE | ADMAC_STATUS_ERR)) != 0U || cause == 0U) {
                 /* Clear DESC_DONE BEFORE draining REPORT_RING (matches Linux apple-admac.c) */
                 admac->mmio.write32(admac->mmio.ctx,
-                                    ADMAC_REG_CHAN_INTSTATUS(hw_ch, admac->irq_index),
+                                    base + ADMAC_CHAN_INTSTATUS_OFF(admac->irq_index),
                                     ADMAC_STATUS_DESC_DONE);
                 (void)admac_drain_reports(admac, ADMAC_DIR_TX, ch);
             }
             tx_done |= (1U << ch);
         }
         if ((rx_pending & (1U << ch)) != 0U) {
-            uint32_t hw_ch = ADMAC_HW_CH(ADMAC_DIR_RX, ch);
+            uint32_t base = admac_chan_base(admac, ADMAC_DIR_RX, ch);
             uint32_t cause = admac->mmio.read32(
-                admac->mmio.ctx, ADMAC_REG_CHAN_INTSTATUS(hw_ch, admac->irq_index));
+                admac->mmio.ctx, base + ADMAC_CHAN_INTSTATUS_OFF(admac->irq_index));
             admac->rx[ch].irq_count += 1U;
             if ((cause & ADMAC_STATUS_ERR) != 0U) {
                 admac_handle_chan_err(admac, ADMAC_DIR_RX, ch);
             }
             if ((cause & (ADMAC_STATUS_DESC_DONE | ADMAC_STATUS_ERR)) != 0U || cause == 0U) {
                 admac->mmio.write32(admac->mmio.ctx,
-                                    ADMAC_REG_CHAN_INTSTATUS(hw_ch, admac->irq_index),
+                                    base + ADMAC_CHAN_INTSTATUS_OFF(admac->irq_index),
                                     ADMAC_STATUS_DESC_DONE);
                 (void)admac_drain_reports(admac, ADMAC_DIR_RX, ch);
             }
@@ -566,7 +616,7 @@ static void admac_read_live_progress(const apple_admac_t *admac,
         return;
     }
 
-    uint32_t base = admac_chan_base(c->dir, c->ch_index);
+    uint32_t base = admac_chan_base(admac, c->dir, c->ch_index);
     /* Exact mainline Apple ADMAC double-read residue protocol (drivers/dma/apple-admac.c):
      * reading REPORT_RING and RESIDUE twice detects descriptor reloads between reads so
      * position never jumps backwards by 1 period before the ISR drains REPORT_RING. */
@@ -587,6 +637,13 @@ static void admac_read_live_progress(const apple_admac_t *admac,
                             : admac_ring_occupied(ring2);
 
     uint64_t live_delta = ((uint64_t)(nreports + 1U) * (uint64_t)c->period_size) - (uint64_t)res2;
+    if (nreports == 0U && res2 == 0U) {
+        uint32_t desc_stat = admac->mmio.read32(admac->mmio.ctx, base + ADMAC_CHAN_DESC_RING);
+        if ((desc_stat & ADMAC_RING_EMPTY) != 0U &&
+            (desc_stat & (ADMAC_RING_WRITE_PTR_MASK | ADMAC_RING_READ_PTR_MASK)) == 0U) {
+            live_delta = 0ULL;
+        }
+    }
     uint64_t max_in_flight = (uint64_t)c->in_flight * (uint64_t)c->period_size;
     if (live_delta > max_in_flight) {
         live_delta = max_in_flight;

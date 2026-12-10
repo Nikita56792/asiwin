@@ -6,7 +6,7 @@
  * Supports:
  *   - T6041 (M4 Max, Mac16,5): 3 clusters (4E + 6P + 6P), up to 2890 / 4512 MHz
  *   - T6040 (M4 Pro):          3 clusters (4E + 5P + 5P), up to 2890 / 4512 MHz
- *   - T8132 (M4):              2 clusters (6E + 4P),      up to 2890 / 4408 MHz
+ *   - T8132 (M4):              2 clusters (6E + 4P),      up to 2892 / 4464 MHz
  *   - T8112 (M2, Air J413):    2 clusters (4E + 4P),      up to 2424 / 3492 MHz (fanless)
  *   - T6020 / T6021 (M2 Pro/Max): 3 clusters (E0 + P0 + P1), up to 2424 / 3504 MHz
  *   - T8103 (M1):              2 clusters (4E + 4P),      up to 2064 / 3204 MHz

@@ -301,6 +301,9 @@ static apple_media_status_t ave_mbox_send(apple_ave_engine_t *ave, uint8_t ep, u
 {
     for (uint32_t i = 0u; i < APPLE_AVE_POLL_MAX; ++i) {
         uint32_t st = ave_mmio_r32(&ave->mmio, APPLE_MEDIA_BANK_AVE_MBOX, AVE_MBOX_A2I_CTRL);
+        if (st == 0xFFFFFFFFu) {
+            return APPLE_MEDIA_ERR_NO_HW;
+        }
         if ((st & AVE_MBOX_FIFO_FULL) == 0u) {
             ave_mmio_w32(&ave->mmio, APPLE_MEDIA_BANK_AVE_MBOX, AVE_MBOX_A2I_SEND0,
                          (uint32_t)(msg & 0xFFFFFFFFULL));
@@ -317,6 +320,9 @@ static apple_media_status_t ave_mbox_recv(apple_ave_engine_t *ave, uint8_t *out_
 {
     for (uint32_t i = 0u; i < APPLE_AVE_POLL_MAX; ++i) {
         uint32_t st = ave_mmio_r32(&ave->mmio, APPLE_MEDIA_BANK_AVE_MBOX, AVE_MBOX_I2A_CTRL);
+        if (st == 0xFFFFFFFFu) {
+            return APPLE_MEDIA_ERR_NO_HW;
+        }
         if ((st & AVE_MBOX_FIFO_EMPTY) == 0u) {
             uint32_t w0 = ave_mmio_r32(&ave->mmio, APPLE_MEDIA_BANK_AVE_MBOX, AVE_MBOX_I2A_RECV0);
             uint32_t w1 = ave_mmio_r32(&ave->mmio, APPLE_MEDIA_BANK_AVE_MBOX, AVE_MBOX_I2A_RECV1);
@@ -422,6 +428,11 @@ apple_media_status_t apple_ave_power_on_and_boot(apple_ave_engine_t *ave)
         return APPLE_MEDIA_ERR_HW_FAULT;
     }
 
+    ave_mmio_w32(&ave->mmio, APPLE_MEDIA_BANK_AVE_MBOX, AVE_MBOX_IRQ_CLEAR, 0xFFFFFFFFu);
+    ave->pending_irq_stat = 0u;
+    ave->pending_rx_head  = 0u;
+    ave->pending_rx_tail  = 0u;
+    ave->pending_rx_count = 0u;
     ave->state = APPLE_AVE_STATE_READY;
     return APPLE_MEDIA_OK;
 }
@@ -431,7 +442,12 @@ apple_media_status_t apple_ave_power_off(apple_ave_engine_t *ave)
     if (ave == NULL || ave->soc == NULL) {
         return APPLE_MEDIA_ERR_INVALID_ARG;
     }
+    ave_mmio_w32(&ave->mmio, APPLE_MEDIA_BANK_AVE_MBOX, AVE_MBOX_IRQ_CLEAR, 0xFFFFFFFFu);
     ave_mmio_w32(&ave->mmio, APPLE_MEDIA_BANK_AVE_MBOX, AVE_MBOX_CPU_CTRL, 0u);
+    ave->pending_irq_stat = 0u;
+    ave->pending_rx_head  = 0u;
+    ave->pending_rx_tail  = 0u;
+    ave->pending_rx_count = 0u;
     ave->state = APPLE_AVE_STATE_OFF;
     return apple_media_pmgr_power_chain(&ave->mmio, ave->soc->ave.pmgr,
                                         ave->soc->ave.pmgr_count, false);
@@ -504,29 +520,96 @@ apple_media_status_t apple_ave_submit_encode(apple_ave_engine_t *ave,
     return APPLE_MEDIA_OK;
 }
 
+bool apple_ave_ack_irq(apple_ave_engine_t *ave)
+{
+    uint32_t irq_raw;
+    uint32_t irq_stat;
+    uint32_t drained = 0u;
+
+    if (ave == NULL || ave->state == APPLE_AVE_STATE_OFF) {
+        return false;
+    }
+
+    irq_raw  = ave_mmio_r32(&ave->mmio, APPLE_MEDIA_BANK_AVE_MBOX, AVE_MBOX_IRQ_STAT);
+    irq_stat = (irq_raw != 0xFFFFFFFFu) ? irq_raw : 0u;
+
+    /* Drain ASC/AKF I2A FIFO at DIRQL so level-triggered FIFO-not-empty IRQs deassert before EOI */
+    while (drained < APPLE_AVE_RING_DEPTH && ave->pending_rx_count < APPLE_AVE_RING_DEPTH) {
+        uint32_t ctrl = ave_mmio_r32(&ave->mmio, APPLE_MEDIA_BANK_AVE_MBOX, AVE_MBOX_I2A_CTRL);
+        uint32_t w0;
+        uint32_t w1;
+        if (ctrl == 0xFFFFFFFFu || (ctrl & AVE_MBOX_FIFO_EMPTY) != 0u) {
+            break;
+        }
+        w0 = ave_mmio_r32(&ave->mmio, APPLE_MEDIA_BANK_AVE_MBOX, AVE_MBOX_I2A_RECV0);
+        w1 = ave_mmio_r32(&ave->mmio, APPLE_MEDIA_BANK_AVE_MBOX, AVE_MBOX_I2A_RECV1);
+        ave->pending_rx_w0[ave->pending_rx_head] = w0;
+        ave->pending_rx_w1[ave->pending_rx_head] = w1;
+        ave->pending_rx_head = (ave->pending_rx_head + 1u) % APPLE_AVE_RING_DEPTH;
+        ave->pending_rx_count++;
+        drained++;
+    }
+
+    if (irq_stat == 0u && drained == 0u) {
+        return false;
+    }
+
+    if (irq_stat != 0u) {
+        ave_mmio_w32(&ave->mmio, APPLE_MEDIA_BANK_AVE_MBOX, AVE_MBOX_IRQ_CLEAR, irq_stat);
+        ave->pending_irq_stat |= irq_stat;
+    }
+    return true;
+}
+
 apple_media_status_t apple_ave_handle_irq(apple_ave_engine_t *ave, uint32_t *out_completed)
 {
     uint32_t completed = 0u;
+    uint32_t irq_raw;
+    uint32_t irq_hw;
     uint32_t irq_stat;
+    bool serviced_counted = false;
 
     if (ave == NULL) {
         return APPLE_MEDIA_ERR_INVALID_ARG;
     }
-    irq_stat = ave_mmio_r32(&ave->mmio, APPLE_MEDIA_BANK_AVE_MBOX, AVE_MBOX_IRQ_STAT);
-    if (irq_stat != 0u) {
-        ave_mmio_w32(&ave->mmio, APPLE_MEDIA_BANK_AVE_MBOX, AVE_MBOX_IRQ_CLEAR, irq_stat);
+    irq_raw = ave_mmio_r32(&ave->mmio, APPLE_MEDIA_BANK_AVE_MBOX, AVE_MBOX_IRQ_STAT);
+    irq_hw  = (irq_raw != 0xFFFFFFFFu) ? irq_raw : 0u;
+    if (irq_hw != 0u) {
+        ave_mmio_w32(&ave->mmio, APPLE_MEDIA_BANK_AVE_MBOX, AVE_MBOX_IRQ_CLEAR, irq_hw);
+    }
+    irq_stat = ave->pending_irq_stat | irq_hw;
+    ave->pending_irq_stat = 0u;
+    if (irq_stat != 0u || ave->pending_rx_count > 0u) {
         ave->irqs_serviced++;
+        serviced_counted = true;
     }
 
     for (uint32_t drain = 0u; drain < APPLE_AVE_RING_DEPTH; ++drain) {
-        uint32_t ctrl = ave_mmio_r32(&ave->mmio, APPLE_MEDIA_BANK_AVE_MBOX, AVE_MBOX_I2A_CTRL);
-        if ((ctrl & AVE_MBOX_FIFO_EMPTY) != 0u) {
-            break;
+        uint32_t w0;
+        uint32_t w1;
+        uint8_t ep;
+        uint8_t op;
+
+        if (ave->pending_rx_count > 0u) {
+            w0 = ave->pending_rx_w0[ave->pending_rx_tail];
+            w1 = ave->pending_rx_w1[ave->pending_rx_tail];
+            ave->pending_rx_tail = (ave->pending_rx_tail + 1u) % APPLE_AVE_RING_DEPTH;
+            ave->pending_rx_count--;
+        } else {
+            uint32_t ctrl = ave_mmio_r32(&ave->mmio, APPLE_MEDIA_BANK_AVE_MBOX, AVE_MBOX_I2A_CTRL);
+            if (ctrl == 0xFFFFFFFFu || (ctrl & AVE_MBOX_FIFO_EMPTY) != 0u) {
+                break;
+            }
+            if (!serviced_counted) {
+                ave->irqs_serviced++;
+                serviced_counted = true;
+            }
+            w0 = ave_mmio_r32(&ave->mmio, APPLE_MEDIA_BANK_AVE_MBOX, AVE_MBOX_I2A_RECV0);
+            w1 = ave_mmio_r32(&ave->mmio, APPLE_MEDIA_BANK_AVE_MBOX, AVE_MBOX_I2A_RECV1);
         }
-        uint32_t w0 = ave_mmio_r32(&ave->mmio, APPLE_MEDIA_BANK_AVE_MBOX, AVE_MBOX_I2A_RECV0);
-        uint32_t w1 = ave_mmio_r32(&ave->mmio, APPLE_MEDIA_BANK_AVE_MBOX, AVE_MBOX_I2A_RECV1);
-        uint8_t  ep = (uint8_t)((w1 >> 24u) & 0xFFu);
-        uint8_t  op = (uint8_t)((w1 >> 16u) & 0xFFu);
+
+        ep = (uint8_t)((w1 >> 24u) & 0xFFu);
+        op = (uint8_t)((w1 >> 16u) & 0xFFu);
 
         if (ep == AVE_RTKIT_EP_CRASHLOG || op == AVE_RTKIT_MSG_ENC_ERR) {
             if (ave->in_flight > 0u) {
@@ -629,6 +712,10 @@ apple_media_status_t apple_ave_recover(apple_ave_engine_t *ave)
     ave_mmio_w32(&ave->mmio, APPLE_MEDIA_BANK_AVE_CORE, AVE_CORE_REG_SOFT_RESET, 1u);
     ave_udelay(&ave->mmio, 10u);
     ave_mmio_w32(&ave->mmio, APPLE_MEDIA_BANK_AVE_CORE, AVE_CORE_REG_SOFT_RESET, 0u);
+    ave->pending_irq_stat = 0u;
+    ave->pending_rx_head  = 0u;
+    ave->pending_rx_tail  = 0u;
+    ave->pending_rx_count = 0u;
 
     st = apple_media_dart_flush_tlb(&ave->dart, 0u);
     if (st != APPLE_MEDIA_OK || ave->consec_resets >= APPLE_AVE_MAX_CONSEC_RESETS) {
@@ -795,9 +882,15 @@ apple_media_status_t apple_ajp_power_on(apple_ajp_engine_t *ajp)
         if (st != APPLE_MEDIA_OK) {
             return st;
         }
+        if (ave_mmio_r32(&ajp->mmio, ajp->units[i].reg_bank, AJP_REG_CTRL) == 0xFFFFFFFFu) {
+            return APPLE_MEDIA_ERR_NO_HW;
+        }
         ave_mmio_w32(&ajp->mmio, ajp->units[i].reg_bank, AJP_REG_CTRL, AJP_CTRL_RESET);
         ave_udelay(&ajp->mmio, 5u);
         ave_mmio_w32(&ajp->mmio, ajp->units[i].reg_bank, AJP_REG_CTRL, AJP_CTRL_ENABLE);
+        ave_mmio_w32(&ajp->mmio, ajp->units[i].reg_bank, AJP_REG_IRQ_STAT,
+                     AJP_IRQ_DONE | AJP_IRQ_ERR);
+        ajp->units[i].pending_irq_stat = 0u;
         ave_mmio_w32(&ajp->mmio, ajp->units[i].reg_bank, AJP_REG_IRQ_MASK,
                      AJP_IRQ_DONE | AJP_IRQ_ERR);
     }
@@ -812,8 +905,11 @@ apple_media_status_t apple_ajp_power_off(apple_ajp_engine_t *ajp)
     }
     for (uint32_t i = 0u; i < ajp->unit_count; ++i) {
         ave_mmio_w32(&ajp->mmio, ajp->units[i].reg_bank, AJP_REG_IRQ_MASK, 0u);
+        ave_mmio_w32(&ajp->mmio, ajp->units[i].reg_bank, AJP_REG_IRQ_STAT,
+                     AJP_IRQ_DONE | AJP_IRQ_ERR);
         ave_mmio_w32(&ajp->mmio, ajp->units[i].reg_bank, AJP_REG_CTRL, 0u);
-        ajp->units[i].busy = false;
+        ajp->units[i].busy             = false;
+        ajp->units[i].pending_irq_stat = 0u;
     }
     ajp->powered = false;
     return apple_media_pmgr_power_chain(&ajp->mmio, ajp->soc->ajp.pmgr,
@@ -879,49 +975,74 @@ apple_media_status_t apple_ajp_submit_decode(apple_ajp_engine_t *ajp,
     return APPLE_MEDIA_OK;
 }
 
+bool apple_ajp_ack_and_mask_irq(apple_ajp_engine_t *ajp, uint32_t unit_idx)
+{
+    uint32_t reg_bank;
+    uint32_t st;
+
+    if (ajp == NULL || !ajp->powered || unit_idx >= ajp->unit_count) {
+        return false;
+    }
+    reg_bank = ajp->units[unit_idx].reg_bank;
+    st = ave_mmio_r32(&ajp->mmio, reg_bank, AJP_REG_IRQ_STAT);
+    if (st == 0u || st == 0xFFFFFFFFu) {
+        return false;
+    }
+    ave_mmio_w32(&ajp->mmio, reg_bank, AJP_REG_IRQ_MASK, 0u);
+    ave_mmio_w32(&ajp->mmio, reg_bank, AJP_REG_IRQ_STAT, st);
+    ajp->units[unit_idx].pending_irq_stat |= st;
+    return true;
+}
+
 apple_media_status_t apple_ajp_handle_irq(apple_ajp_engine_t *ajp,
                                           uint32_t unit_idx,
                                           bool *out_completed)
 {
+    uint32_t hw_raw;
+    uint32_t hw_st;
     uint32_t st;
+    bool completed = false;
+    apple_media_status_t ret = APPLE_MEDIA_OK;
+
     if (ajp == NULL || unit_idx >= ajp->unit_count) {
         return APPLE_MEDIA_ERR_INVALID_ARG;
     }
-    st = ave_mmio_r32(&ajp->mmio, ajp->units[unit_idx].reg_bank, AJP_REG_IRQ_STAT);
+    hw_raw = ave_mmio_r32(&ajp->mmio, ajp->units[unit_idx].reg_bank, AJP_REG_IRQ_STAT);
+    hw_st  = (hw_raw != 0xFFFFFFFFu) ? hw_raw : 0u;
+    if (hw_st != 0u) {
+        ave_mmio_w32(&ajp->mmio, ajp->units[unit_idx].reg_bank, AJP_REG_IRQ_STAT, hw_st);
+    }
+    st = ajp->units[unit_idx].pending_irq_stat | hw_st;
+    ajp->units[unit_idx].pending_irq_stat = 0u;
     if (st == 0u) {
         if (out_completed != NULL) {
             *out_completed = false;
         }
         return APPLE_MEDIA_OK;
     }
-    ave_mmio_w32(&ajp->mmio, ajp->units[unit_idx].reg_bank, AJP_REG_IRQ_STAT, st);
     ajp->irqs_serviced++;
 
     if ((st & AJP_IRQ_ERR) != 0u) {
         ajp->units[unit_idx].busy = false;
-        if (out_completed != NULL) {
-            *out_completed = false;
-        }
-        return APPLE_MEDIA_ERR_HW_FAULT;
-    }
-
-    if ((st & AJP_IRQ_DONE) != 0u && ajp->units[unit_idx].busy) {
+        ret = APPLE_MEDIA_ERR_HW_FAULT;
+    } else if ((st & AJP_IRQ_DONE) != 0u && ajp->units[unit_idx].busy) {
         ajp->units[unit_idx].busy = false;
         ajp->units[unit_idx].frames_completed++;
         if (ajp->units[unit_idx].active_fence > ajp->completed_fence) {
             ajp->completed_fence = ajp->units[unit_idx].active_fence;
         }
         ajp->total_completed++;
-        if (out_completed != NULL) {
-            *out_completed = true;
-        }
-        return APPLE_MEDIA_OK;
+        completed = true;
     }
 
-    if (out_completed != NULL) {
-        *out_completed = false;
+    if (ajp->powered) {
+        ave_mmio_w32(&ajp->mmio, ajp->units[unit_idx].reg_bank, AJP_REG_IRQ_MASK,
+                     AJP_IRQ_DONE | AJP_IRQ_ERR);
     }
-    return APPLE_MEDIA_OK;
+    if (out_completed != NULL) {
+        *out_completed = completed;
+    }
+    return ret;
 }
 
 apple_media_status_t apple_ajp_check_fence(const apple_ajp_engine_t *ajp,

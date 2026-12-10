@@ -117,7 +117,8 @@ typedef struct apple_ane_dart_desc {
     uint32_t              sid_count;     /* Total SIDs (16 on T8112) */
     uint32_t              active_sid_count;
     uint32_t              active_sids[APPLE_ANE_MAX_DART_SIDS];
-    bool                  has_bypass_15; /* ADT bypass-15 property present on T8112 */
+    bool                  has_bypass;    /* ADT bypass-<sid> property present (10 on T8132, 15 on T8112/T6041) */
+    uint32_t              bypass_sid;    /* Hardware DART bypass SID when has_bypass is true */
     bool                  requires_dapf; /* True when EL2 must run dapf_init("/arm-io/dart-ane", ...) */
     uint64_t              vm_base;       /* ADT vm-base (0x0800000000 on T8112) */
     uint64_t              vm_size;       /* ADT vm-size (0x07FFFF0000 on T8112) */
@@ -136,7 +137,7 @@ typedef struct apple_ane_soc_profile {
     const char             *acpi_hid;         /* Per-SoC HID (e.g. "APN08112") */
     const char             *adt_compatible;   /* Live ADT compatible ("ane,t8020") */
     const char             *dts_compatible;   /* Linux/DTS compatible ("apple,t8112-ane") */
-    uint32_t                ane_type;         /* Live ADT ane-type (0x80 T8112, 0x110 T6041) */
+    uint32_t                ane_type;         /* Live ADT ane-type (0x80 T8112, 0x100 T8132, 0x110 T6041) */
     uint32_t                core_count;       /* 16 cores on M1/M2/M4 */
     uint32_t                peak_tops_x10;    /* 110=11.0, 158=15.8, 380=38.0 TOPS */
     uint32_t                sram_size_kib;    /* On-chip ANE SRAM in KiB */

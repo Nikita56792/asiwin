@@ -297,13 +297,25 @@ size_t brcm_dma_pool_remaining(const brcm_dma_pool_t *pool);
 #define BRCM_DMP_SLAVE_SIZE_8K          1U
 #define BRCM_DMP_SLAVE_SIZE_16K         2U
 #define BRCM_DMP_SLAVE_SIZE_DESC        3U
+#define BRCM_DMP_SLAVE_SIZE_MASK        0xFFFFF000U
+#define BRCM_DMP_SLAVE_SIZE_4K_BYTES    0x00001000U
+#define BRCM_DMP_SLAVE_SIZE_8K_BYTES    0x00002000U
+#define BRCM_DMP_SLAVE_SIZE_16K_BYTES   0x00004000U
 
-/* SYSMEM / SOCRAM core registers (brcmfmac chip.c) */
+/* SYSMEM / SOCRAM core registers (brcmfmac chip.c, incl. SYSMEM corerev >= 12) */
 #define BRCM_SYSMEM_REG_COREINFO        0x0000U
 #define BRCM_SYSMEM_REG_BANKIDX         0x0010U
 #define BRCM_SYSMEM_REG_BANKINFO        0x0040U
-#define BRCM_SYSMEM_SRNB_MASK           0x000000F0U
-#define BRCM_SYSMEM_SRNB_SHIFT          4U
+#define BRCM_SYSMEM_MEMTYPE_RAM         0U
+#define BRCM_SYSMEM_BANKIDX_MEMTYPE_SH  8U
+#define BRCM_SYSMEM_ROMNB_MASK          0x000003E0U
+#define BRCM_SYSMEM_ROMNB_SHIFT         5U
+#define BRCM_SYSMEM_SRNB_MASK           0x0000001FU
+#define BRCM_SYSMEM_SRNB_SHIFT          0U
+#define BRCM_SYSMEM_NEW_ROMNB_MASK      0xFF000000U
+#define BRCM_SYSMEM_NEW_ROMNB_SHIFT     24U
+#define BRCM_SYSMEM_NEW_SRNB_MASK       0x00FF0000U
+#define BRCM_SYSMEM_NEW_SRNB_SHIFT      16U
 #define BRCM_SYSMEM_BANKINFO_SZMASK     0x0000007FU
 #define BRCM_SYSMEM_BANKINFO_SZBASE     8192U
 
@@ -433,6 +445,7 @@ typedef struct brcm_device {
     uint16_t                   pcie2_rev;
     uint32_t                   sysmem_core_base;
     uint32_t                   sysmem_wrap_base;
+    uint16_t                   sysmem_rev;
     uint32_t                   d11_core_base;
     uint32_t                   d11_wrap_base;
     uint32_t                   d11_core_base2;
@@ -444,6 +457,8 @@ typedef struct brcm_device {
     uint32_t                   tcm_size;
     bool                       erom_probed;
     bool                       pcie2_is_64;
+    bool                       sysmem_has_rom0;
+    bool                       skip_reset_vector;
     bool                       bar2_synced;
     bool                       initialized;
 } brcm_device_t;

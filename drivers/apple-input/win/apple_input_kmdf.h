@@ -115,9 +115,15 @@ typedef struct _ASI_DEVICE_CONTEXT {
     UCHAR                   DcKbdTxSeq;
     BOOLEAN                 DcLedAckPending;
     UCHAR                   DcLedAckSeq;
-    UCHAR                   DcLedPad;
+    UCHAR                   DcLedPendingMask;
+    BOOLEAN                 DcLedStubActive;
+    BOOLEAN                 AllowD9Query;
+    BOOLEAN                 DisableLedTx;
+    UCHAR                   DcTxFlagsPad[2];
     ULONGLONG               DcLedAckDeadlineMs;
     ULONGLONG               DcLedRetryAfterMs;
+    ULONG                   DcLedConsecErrors;
+    ULONG                   DcLedAckTimeouts;
     ULONG                   InputCapsLedWrites;
     ULONG                   InputCapsLedState;
     ULONG                   InputCapsLedErrors;

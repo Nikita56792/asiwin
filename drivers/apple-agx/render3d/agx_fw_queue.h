@@ -58,8 +58,9 @@ typedef enum agx_fw_channel {
 #define AGX_ASC_INBOX1_OFF            0x8808u
 #define AGX_ASC_OUTBOX0_OFF           0x8830u
 #define AGX_ASC_OUTBOX1_OFF           0x8838u
-/* ascwrap-v6 (G16G/G16X M4/M4 Max) dedicated doorbell register offset */
-#define AGX_ASC_V6_DOORBELL_OFF       0x8840u
+/* ascwrap-v6 (G16G/G16S/G16X M4 family) commits RTKit mailbox sends via A2I_SEND1 (0x8808),
+ * identical to ascwrap-v4/v5 (0x8840 is the end of the 0x8800..0x8840 mailbox FIFO window). */
+#define AGX_ASC_V6_DOORBELL_OFF       AGX_ASC_INBOX1_OFF
 
 #define AGX_ASC_EP_MANAGEMENT         0x00u
 #define AGX_ASC_EP_FIRMWARE           0x20u

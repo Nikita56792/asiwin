@@ -157,7 +157,9 @@ apple_aud_status_t apple_sn012776_init_array(apple_sn012776_array_t *arr,
         }
         amp->gain_step = amp->desc.max_gain_step;
         uint8_t pb_cfg1 = (uint8_t)((amp->gain_step & 0x1FU) << 1);
-        st = sn_write(arr, amp, SN012776_REG_PB_CFG1, pb_cfg1);
+        /* Read-modify-write PB_CFG1 (0x03) AMP_LEVEL[5:1] (mask 0x3E) so factory
+         * CDS_MODE[7:6] and bit 0 are preserved instead of clobbered. */
+        st = sn_update_bits(arr, amp, SN012776_REG_PB_CFG1, 0x3EU, pb_cfg1);
         if (st != APPLE_AUD_OK) {
             goto fail_safe_mute;
         }
@@ -222,7 +224,10 @@ apple_aud_status_t apple_sn012776_init_array(apple_sn012776_array_t *arr,
         if (st != APPLE_AUD_OK) {
             goto fail_safe_mute;
         }
-        st = sn_write(arr, amp, SN012776_REG_TDM_CFG2, SN012776_TDM_CFG2_32BIT_MONO);
+        uint8_t tdm_cfg2 = apple_audio_soc_is_m4(soc)
+                               ? SN012776_TDM_CFG2_24BIT_MONO
+                               : SN012776_TDM_CFG2_32BIT_MONO;
+        st = sn_write(arr, amp, SN012776_REG_TDM_CFG2, tdm_cfg2);
         if (st != APPLE_AUD_OK) {
             goto fail_safe_mute;
         }
@@ -467,7 +472,7 @@ apple_aud_status_t apple_sn012776_set_gain_capped(apple_sn012776_array_t *arr,
                           ? amp->desc.max_gain_step
                           : requested_gain_step;
     uint8_t pb_cfg1 = (uint8_t)((clamped & 0x1FU) << 1);
-    apple_aud_status_t st = sn_write(arr, amp, SN012776_REG_PB_CFG1, pb_cfg1);
+    apple_aud_status_t st = sn_update_bits(arr, amp, SN012776_REG_PB_CFG1, 0x3EU, pb_cfg1);
     if (st != APPLE_AUD_OK) {
         return st;
     }

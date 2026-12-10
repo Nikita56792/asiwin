@@ -1,5 +1,5 @@
 ;
-; AppleAne.inf - Multi-SoC Apple Neural Engine (NPU) KMDF 1.33 Driver (1.0.0.3)
+; AppleAne.inf - Multi-SoC Apple Neural Engine (NPU) KMDF 1.33 Driver (1.0.0.6)
 ;
 ; Owns the Apple Neural Engine (ANE0 / H13 / H14 / H16) & DART-ANE IOMMU on
 ; Windows 11 ARM64 under the official Windows NPU ComputeAccelerator setup class.
@@ -30,7 +30,7 @@ Signature="$WINDOWS NT$"
 Class=ComputeAccelerator
 ClassGuid={f01a9d53-3ff6-48d2-9f97-c8a7004be10c}
 Provider=%ProviderName%
-DriverVer=12/08/2026,1.0.0.3
+DriverVer=12/09/2026,1.0.0.8
 CatalogFile=AppleAne.cat
 PnpLockdown=1
 

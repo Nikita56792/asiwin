@@ -889,7 +889,7 @@ typedef struct _BT_REL_FILE_PROBE_CTX {
 static VOID BtQueryRegStringAsciiOptional(
     _In_ WDFKEY Key,
     _In_ PCWSTR Name,
-    _Out_writes_(OutCap) char *OutAscii,
+    _Inout_updates_(OutCap) char *OutAscii,
     _In_ size_t OutCap)
 {
     UNICODE_STRING uName;
@@ -2021,7 +2021,12 @@ static VOID BtKickFirmwareDownload(_In_ PAPPLE_BT_DEVICE_CONTEXT DevCtx)
 
         uint32_t bootstage = 0U;
         uint32_t rtiStatus = 0U;
-        uint32_t firstTimeoutMs = DevCtx->FlrAttempted ? BRCM_BT_BOOT_TIMEOUT_MS : 2000U;
+        /* Upstream Linux hci_bcm4377.c uses BCM4377_BOOT_TIMEOUT (5000 ms); BCM4388
+         * regularly needs > 2 s on cold RTI boot, so always wait >= 5000 ms on 4388. */
+        uint32_t firstTimeoutMs = (DevCtx->FlrAttempted ||
+                                   DevCtx->DeviceId == BRCM_PCI_DEV_BCM4388_BT)
+                                      ? BRCM_BT_BOOT_TIMEOUT_MS
+                                      : 2000U;
         brcm_status_t rtiSt = brcm_bt_rti_boot(&DevCtx->BtIpc,
                                                fwIova,
                                                DevCtx->PatchRamLen,
@@ -2686,6 +2691,12 @@ NTSTATUS AppleBtEvtPrepareHardware(
                (unsigned long long)rawPa,
                (unsigned long long)mappedIova,
                devCtx->IpcPoolDartMapped ? 1U : 0U);
+    if (devCtx->DeviceId == 0x5F72U && mappedIova >= 0x100000000ULL) {
+        DbgPrintEx(DPFLTR_IHVDRIVER_ID, DPFLTR_WARNING_LEVEL,
+                   "AppleWlanBt(BT): WARNING BCM4388 (DEV_5F72) got >4GiB IOVA 0x%llX "
+                   "(dart-apcie0 in bypass? BCM4388 RTI requires 32-bit IOVA HI==0)\n",
+                   (unsigned long long)mappedIova);
+    }
 
     bst = brcm_dma_pool_init(&devCtx->DmaPool,
                              va,

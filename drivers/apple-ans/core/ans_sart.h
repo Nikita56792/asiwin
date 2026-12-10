@@ -5,8 +5,8 @@
  * The SART is a 16-entry physical address allow-list controlling which DRAM
  * windows the ANS coprocessor (RTKit firmware) is permitted to access.
  *   - SARTv2: Apple M1 (T8103)
- *   - SARTv3: Apple M2 (T8112/T602x) and Apple M4 Max (T6041)
- *   - SARTv4: Apple M4 (T8132)
+ *   - SARTv3: Apple M2 (T8112/T602x) and Apple M4 series (T8132/T6040/T6041)
+ *   - SARTv4: Reserved/future Apple SoCs (+0x60/+0xc0 layout)
  *
  * Freestanding C11: zero Windows/libc dependencies.
  */
@@ -41,14 +41,14 @@ extern "C" {
 #define ANS_SART2_SIZE_MAX_PAGES      ((1ULL << 24) - 1ULL)
 #define ANS_SART2_FLAGS_ALLOW         0xffu
 
-/* SARTv3 register offsets & fields (M2 T8112/T602x, M4 Max T6041) */
+/* SARTv3 register offsets & fields (M2 T8112/T602x, M4 T8132/T6040/T6041) */
 #define ANS_SART3_CONFIG_OFFSET       0x00u
 #define ANS_SART3_PADDR_OFFSET        0x40u
 #define ANS_SART3_SIZE_OFFSET         0x80u
 #define ANS_SART3_SIZE_MAX_PAGES      ((1ULL << 30) - 1ULL)
 #define ANS_SART3_FLAGS_ALLOW         0xffu
 
-/* SARTv4 register offsets & fields (M4 T8132) */
+/* SARTv4 register offsets & fields (reserved +0x60/+0xc0 layout) */
 #define ANS_SART4_CONFIG_OFFSET       0x00u
 #define ANS_SART4_PADDR_OFFSET        0x60u
 #define ANS_SART4_SIZE_OFFSET         0xc0u

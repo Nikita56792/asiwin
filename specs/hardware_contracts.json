@@ -494,7 +494,9 @@
         "bringup/m2_live_l2.py",
         "bringup/m2_win_inspect.py",
         "bringup/m2_l1_probe.py",
-        "bringup/live_m1n1_runner.py"
+        "bringup/live_m1n1_runner.py",
+        "bringup/m4_live_l2.py",
+        "bringup/m4_debug_loop.py"
       ],
       "banned_imports": [
         "m1n1.setup",

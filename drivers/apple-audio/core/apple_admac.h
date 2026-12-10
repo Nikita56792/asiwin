@@ -32,6 +32,14 @@ extern "C" {
 #define ADMAC_TX_EN_CLR             0x0004U /* REG_TX_STOP:  bit (1 << ch) */
 #define ADMAC_RX_EN                 0x0008U /* REG_RX_START: bit (1 << ch) */
 #define ADMAC_RX_EN_CLR             0x000CU /* REG_RX_STOP:  bit (1 << ch) */
+#define ADMAC_CTL                   0x0010U /* Global controller CTL (T8132/M4: 0x18080001) */
+#define ADMAC_T8132_CTL_VAL         0x18080001U
+
+/* M3/M4 (t8122/t603x/t8132/t604x) ADMAC DMA fabric enable registers (required before
+ * descriptor submission on admac-base-ns and admac-leap-ns, matching Asahi apple-admac). */
+#define ADMAC_M3_CTRL0              0x0028U
+#define ADMAC_M3_CTRL1              0x002CU
+#define ADMAC_M3_CTRL_ENABLE        0x00200000U
 
 /* Per-IRQ-output interrupt summary registers (idx = 0..3) */
 #define ADMAC_TX_INTSTATE(idx)      (0x0030U + ((idx) * 4U))
@@ -40,17 +48,30 @@ extern "C" {
 #define ADMAC_TX_SRAM_SIZE          0x0094U
 #define ADMAC_RX_SRAM_SIZE          0x0098U
 
-/* Per-hardware-channel control block: hw_ch = 0..23, stride = 0x200
- *   TX0 (hw_ch=0) -> 0x8000, RX0 (hw_ch=1) -> 0x8200,
- *   TX1 (hw_ch=2) -> 0x8400, RX1 (hw_ch=3) -> 0x8600, ...
+/* Per-hardware-channel control block:
+ *   Legacy (M1/M2/M3): interleaved TX/RX at 0x8000 + hw_ch * 0x200
+ *     TX0 (hw_ch=0) -> 0x8000, RX0 (hw_ch=1) -> 0x8200, TX1 (hw_ch=2) -> 0x8400, ...
+ *   Evolved (M4 / T8132 / T604x): separate TX (0x8000 + ch*0x200) and RX (0xC000 + ch*0x200) banks
+ *     TX0 -> 0x8000, TX1 -> 0x8200, TX2 -> 0x8400, ...
+ *     RX0 -> 0xC000, RX1 -> 0xC200, RX2 -> 0xC400, ...
  */
 #define ADMAC_HW_CH(dir, ch)        (((dir) == ADMAC_DIR_TX) ? ((ch) * 2U) : (((ch) * 2U) + 1U))
 #define ADMAC_CHAN_BASE_OFF         0x8000U
+#define ADMAC_CHAN_RX_BASE_EVOLVED  0xC000U
 #define ADMAC_CHAN_STRIDE           0x0200U
 #define ADMAC_CHAN_BASE(hw_ch)      (ADMAC_CHAN_BASE_OFF + ((hw_ch) * ADMAC_CHAN_STRIDE))
+#define ADMAC_CHAN_BASE_EVOLVED(hw_ch) \
+    ((((hw_ch) & 1U) ? ADMAC_CHAN_RX_BASE_EVOLVED : ADMAC_CHAN_BASE_OFF) + (((hw_ch) / 2U) * ADMAC_CHAN_STRIDE))
 
 #define ADMAC_CHAN_CTL              0x0000U
 #define ADMAC_CHAN_CTL_RESET_RINGS  (1U << 0)
+#define ADMAC_CHAN_CONFIG           0x0004U
+#define ADMAC_CHAN_BURST            0x0030U
+#define ADMAC_CHAN_ENABLE           0x00A0U
+#define ADMAC_CHAN_ENABLE_MEMORY    (1U << 0)
+#define ADMAC_CHAN_ENABLE_PERIPHERAL (1U << 1)
+#define ADMAC_T8132_CHAN_CONFIG_VAL 0x029B0000U
+#define ADMAC_T8132_CHAN_BURST_VAL  0x00000302U
 
 /* Per-channel interrupt status & mask (indexed by IRQ output idx = 0..3) */
 #define ADMAC_CHAN_INTSTATUS_OFF(idx)        (0x0010U + ((idx) * 4U))
@@ -118,6 +139,14 @@ typedef enum {
     ADMAC_DIR_TX = 0,
     ADMAC_DIR_RX = 1
 } apple_admac_dir_t;
+
+static inline uint32_t apple_admac_chan_base_for_soc(apple_audio_soc_t soc,
+                                                     apple_admac_dir_t dir,
+                                                     uint32_t ch) {
+    uint32_t hw_ch = ADMAC_HW_CH(dir, ch);
+    return apple_audio_soc_is_m4(soc) ? ADMAC_CHAN_BASE_EVOLVED(hw_ch)
+                                      : ADMAC_CHAN_BASE(hw_ch);
+}
 
 typedef struct {
     uint32_t          ch_index;       /* Hardware channel index (0..11) */

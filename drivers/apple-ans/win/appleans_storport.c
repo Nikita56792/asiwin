@@ -3,10 +3,10 @@
  * appleans_storport.c - Multi-SoC Apple ANS2 NVMe Windows 11 ARM64 StorPort miniport.
  *
  * Supports:
- *   - Apple M4 Max (T6041): split BAR reg[9]/reg[3], SARTv3, RTKit v11/v12,
- *     1 TB 42-bit DMA window, and M4 IOQ workaround.
- *   - Apple M4 (T8132): split BAR reg[9]/reg[3], SARTv4, RTKit v11/v12,
- *     1 TB 42-bit DMA window, and M4 IOQ workaround.
+ *   - Apple M4 / M4 Pro / M4 Max (T8132 / T6040 / T6041): unified reg[9] BAR
+ *     (0x60000 bytes for NVMe + Linear-SQ + NVMMU; reg[3] is avoided because live
+ *     M4 silicon bus-faults on reg[3]), SARTv3, RTKit v11/v12, 1 TB 42-bit DMA
+ *     window, and M4 IOQ workaround (0x1200/0x1208).
  *   - Apple M2 / M2 Pro / M2 Max (T8112 / T6020 / T6021): unified BAR, SARTv3.
  *   - Apple M1 (T8103): unified BAR, SARTv2, proven 3.4 GB/s linear-SQ design.
  */
@@ -269,6 +269,13 @@ static BOOLEAN sp_span_to_pa(PAPPLE_ANS_ADAPTER a, PUCHAR va, ULONG bytes, ULONG
     }
 
     return ans_ipa_to_pa(&a->DmaMap, (uint64_t)ipa0.QuadPart, bytes, pa_out) ? TRUE : FALSE;
+}
+
+static BOOLEAN sp_is_faulting_m4_reg3(ULONGLONG phys_base)
+{
+    /* Live Apple M4 (T8132) / M4 Pro-Max (T6040/T6041) hardware bus-faults
+     * (EL2 Data Abort / EL1 SError) on reg[3]; only unified reg[9] is valid. */
+    return (phys_base == 0x485CC0000ULL || phys_base == 0x40DCC0000ULL) ? TRUE : FALSE;
 }
 
 static PVOID sp_map_mmio(PAPPLE_ANS_ADAPTER a, PPORT_CONFIGURATION_INFORMATION cfg,
@@ -659,46 +666,129 @@ ULONG AppleAnsFindAdapter(PVOID DeviceExtension, PVOID HwContext,
 
     /*
      * Map ACPI MMIO regions:
-     *   - 2-range layout (M1/M2 m1n1 handoff): [0]=NVMe+NVMMU, [1]=Mailbox
-     *   - 4-range layout (Split-BAR handoff):  [0]=NVMe, [1]=NVMMU, [2]=ASC+Mbox, [3]=SART
-     *   - 5-range layout (Full ACPI split):    [0]=NVMe, [1]=NVMMU, [2]=ASC, [3]=Mbox, [4]=SART
+     *   - 2-range layout (M1/M2 m1n1 handoff): [0]=NVMe+NVMMU, [1]=Mailbox (or ASC+Mbox)
+     *   - 3-range layout (M4 unified reg[9]):  [0]=NVMe+NVMMU (0x60000), [1]=ASC+Mbox, [2]=SART
+     *   - 4-range layout (Legacy 4-range):     [0]=NVMe, [1]=NVMMU (aliased to [0] on M4/unified),
+     *                                          [2]=ASC+Mbox, [3]=SART
+     *   - 5-range layout (Legacy 5-range):     [0]=NVMe, [1]=NVMMU (aliased to [0] on M4/unified),
+     *                                          [2]=ASC, [3]=Mbox, [4]=SART
      */
+    if (sp_is_faulting_m4_reg3((ULONGLONG)ranges[0].RangeStart.QuadPart)) {
+        a->FailStage = 4u;
+        goto fail;
+    }
+
     if (n_ranges == 2u) {
         if (ranges[0].RangeLength < 0x28200u || ranges[1].RangeLength < 0x1000u) {
             a->FailStage = 5u;
             goto fail;
         }
         a->Banks[ANS_BANK_NVME] = sp_map_mmio(a, ConfigInfo, &ranges[0]);
-        a->Banks[ANS_BANK_MBOX] = sp_map_mmio(a, ConfigInfo, &ranges[1]);
-        if (!a->Banks[ANS_BANK_NVME] || !a->Banks[ANS_BANK_MBOX]) {
-            a->FailStage = 5u;
-            goto fail;
+        if (a->Banks[ANS_BANK_NVME]) {
+            a->BankMapped[ANS_BANK_NVME] = TRUE;
+            a->BankOwned[ANS_BANK_NVME]  = TRUE;
         }
-        a->BankMapped[ANS_BANK_NVME]  = TRUE;
-        a->BankOwned[ANS_BANK_NVME]   = TRUE;
+        BOOLEAN r1_is_asc = (ranges[1].RangeLength >= ANS_ASC_MAILBOX_OFFSET + 0x1000u) &&
+                            (((ULONGLONG)ranges[1].RangeStart.QuadPart & 0xFFFFULL) == 0ULL);
+        if (r1_is_asc) {
+            a->Banks[ANS_BANK_ASC] = sp_map_mmio(a, ConfigInfo, &ranges[1]);
+            if (a->Banks[ANS_BANK_ASC]) {
+                a->BankMapped[ANS_BANK_ASC] = TRUE;
+                a->BankOwned[ANS_BANK_ASC]  = TRUE;
+            }
+            if (!a->Banks[ANS_BANK_NVME] || !a->Banks[ANS_BANK_ASC]) {
+                a->FailStage = 5u;
+                goto fail;
+            }
+            a->Banks[ANS_BANK_MBOX]      = a->Banks[ANS_BANK_ASC] + ANS_ASC_MAILBOX_OFFSET;
+            a->BankMapped[ANS_BANK_MBOX] = TRUE;
+        } else {
+            a->Banks[ANS_BANK_MBOX] = sp_map_mmio(a, ConfigInfo, &ranges[1]);
+            if (a->Banks[ANS_BANK_MBOX]) {
+                a->BankMapped[ANS_BANK_MBOX] = TRUE;
+                a->BankOwned[ANS_BANK_MBOX]  = TRUE;
+            }
+            if (!a->Banks[ANS_BANK_NVME] || !a->Banks[ANS_BANK_MBOX]) {
+                a->FailStage = 5u;
+                goto fail;
+            }
+        }
         a->Banks[ANS_BANK_NVMMU]      = a->Banks[ANS_BANK_NVME];
         a->BankMapped[ANS_BANK_NVMMU] = TRUE;
-        a->BankMapped[ANS_BANK_MBOX]  = TRUE;
-        a->BankOwned[ANS_BANK_MBOX]   = TRUE;
-    } else if (n_ranges >= 4u) {
-        if (ranges[0].RangeLength < 0x1400u || ranges[1].RangeLength < 0x28200u ||
-            ranges[2].RangeLength < 0x1000u) {
+    } else if (n_ranges == 3u) {
+        if (ranges[0].RangeLength < 0x28200u ||
+            ranges[1].RangeLength < ANS_ASC_MAILBOX_OFFSET + 0x1000u ||
+            ranges[2].RangeLength < 0x100u) {
             a->FailStage = 6u;
             goto fail;
         }
-        a->Banks[ANS_BANK_NVME]  = sp_map_mmio(a, ConfigInfo, &ranges[0]);
-        a->Banks[ANS_BANK_NVMMU] = sp_map_mmio(a, ConfigInfo, &ranges[1]);
-        a->Banks[ANS_BANK_ASC]   = sp_map_mmio(a, ConfigInfo, &ranges[2]);
-        if (!a->Banks[ANS_BANK_NVME] || !a->Banks[ANS_BANK_NVMMU] || !a->Banks[ANS_BANK_ASC]) {
+        a->Banks[ANS_BANK_NVME] = sp_map_mmio(a, ConfigInfo, &ranges[0]);
+        if (a->Banks[ANS_BANK_NVME]) {
+            a->BankMapped[ANS_BANK_NVME] = TRUE;
+            a->BankOwned[ANS_BANK_NVME]  = TRUE;
+        }
+        a->Banks[ANS_BANK_ASC] = sp_map_mmio(a, ConfigInfo, &ranges[1]);
+        if (a->Banks[ANS_BANK_ASC]) {
+            a->BankMapped[ANS_BANK_ASC] = TRUE;
+            a->BankOwned[ANS_BANK_ASC]  = TRUE;
+        }
+        a->Banks[ANS_BANK_SART] = sp_map_mmio(a, ConfigInfo, &ranges[2]);
+        if (a->Banks[ANS_BANK_SART]) {
+            a->BankMapped[ANS_BANK_SART] = TRUE;
+            a->BankOwned[ANS_BANK_SART]  = TRUE;
+        }
+        if (!a->Banks[ANS_BANK_NVME] || !a->Banks[ANS_BANK_ASC] || !a->Banks[ANS_BANK_SART]) {
             a->FailStage = 6u;
             goto fail;
         }
-        a->BankMapped[ANS_BANK_NVME]  = TRUE;
-        a->BankOwned[ANS_BANK_NVME]   = TRUE;
+        a->Banks[ANS_BANK_NVMMU]      = a->Banks[ANS_BANK_NVME];
         a->BankMapped[ANS_BANK_NVMMU] = TRUE;
-        a->BankOwned[ANS_BANK_NVMMU]  = TRUE;
-        a->BankMapped[ANS_BANK_ASC]   = TRUE;
-        a->BankOwned[ANS_BANK_ASC]    = TRUE;
+        a->Banks[ANS_BANK_MBOX]       = a->Banks[ANS_BANK_ASC] + ANS_ASC_MAILBOX_OFFSET;
+        a->BankMapped[ANS_BANK_MBOX]  = TRUE;
+    } else if (n_ranges >= 4u) {
+        BOOLEAN r1_faulting_m4 = sp_is_faulting_m4_reg3((ULONGLONG)ranges[1].RangeStart.QuadPart);
+        BOOLEAN alias_nvmmu = r1_faulting_m4 ||
+                              (ranges[1].RangeStart.QuadPart == ranges[0].RangeStart.QuadPart) ||
+                              (a->Profile->nvme_layout == ANS_LAYOUT_UNIFIED);
+        if (alias_nvmmu) {
+            if (ranges[0].RangeLength < 0x28200u || ranges[2].RangeLength < 0x1000u) {
+                a->FailStage = 6u;
+                goto fail;
+            }
+        } else {
+            if (ranges[0].RangeLength < 0x1400u || ranges[1].RangeLength < 0x28200u ||
+                ranges[2].RangeLength < 0x1000u) {
+                a->FailStage = 6u;
+                goto fail;
+            }
+        }
+
+        a->Banks[ANS_BANK_NVME] = sp_map_mmio(a, ConfigInfo, &ranges[0]);
+        if (a->Banks[ANS_BANK_NVME]) {
+            a->BankMapped[ANS_BANK_NVME] = TRUE;
+            a->BankOwned[ANS_BANK_NVME]  = TRUE;
+        }
+        if (!alias_nvmmu) {
+            a->Banks[ANS_BANK_NVMMU] = sp_map_mmio(a, ConfigInfo, &ranges[1]);
+            if (a->Banks[ANS_BANK_NVMMU]) {
+                a->BankMapped[ANS_BANK_NVMMU] = TRUE;
+                a->BankOwned[ANS_BANK_NVMMU]  = TRUE;
+            }
+        }
+        a->Banks[ANS_BANK_ASC] = sp_map_mmio(a, ConfigInfo, &ranges[2]);
+        if (a->Banks[ANS_BANK_ASC]) {
+            a->BankMapped[ANS_BANK_ASC] = TRUE;
+            a->BankOwned[ANS_BANK_ASC]  = TRUE;
+        }
+        if (!a->Banks[ANS_BANK_NVME] || (!alias_nvmmu && !a->Banks[ANS_BANK_NVMMU]) ||
+            !a->Banks[ANS_BANK_ASC]) {
+            a->FailStage = 6u;
+            goto fail;
+        }
+        if (alias_nvmmu) {
+            a->Banks[ANS_BANK_NVMMU]      = a->Banks[ANS_BANK_NVME];
+            a->BankMapped[ANS_BANK_NVMMU] = TRUE;
+        }
 
         if (n_ranges >= 5u) {
             if (ranges[3].RangeLength < 0x1000u || ranges[4].RangeLength < 0x100u) {
@@ -706,15 +796,19 @@ ULONG AppleAnsFindAdapter(PVOID DeviceExtension, PVOID HwContext,
                 goto fail;
             }
             a->Banks[ANS_BANK_MBOX] = sp_map_mmio(a, ConfigInfo, &ranges[3]);
+            if (a->Banks[ANS_BANK_MBOX]) {
+                a->BankMapped[ANS_BANK_MBOX] = TRUE;
+                a->BankOwned[ANS_BANK_MBOX]  = TRUE;
+            }
             a->Banks[ANS_BANK_SART] = sp_map_mmio(a, ConfigInfo, &ranges[4]);
+            if (a->Banks[ANS_BANK_SART]) {
+                a->BankMapped[ANS_BANK_SART] = TRUE;
+                a->BankOwned[ANS_BANK_SART]  = TRUE;
+            }
             if (!a->Banks[ANS_BANK_MBOX] || !a->Banks[ANS_BANK_SART]) {
                 a->FailStage = 7u;
                 goto fail;
             }
-            a->BankMapped[ANS_BANK_MBOX] = TRUE;
-            a->BankOwned[ANS_BANK_MBOX]  = TRUE;
-            a->BankMapped[ANS_BANK_SART] = TRUE;
-            a->BankOwned[ANS_BANK_SART]  = TRUE;
         } else {
             /* 4-range layout: Mailbox lives at ASC + 0x8000, SART at ranges[3] */
             if (ranges[2].RangeLength < ANS_ASC_MAILBOX_OFFSET + 0x1000u ||
@@ -725,12 +819,14 @@ ULONG AppleAnsFindAdapter(PVOID DeviceExtension, PVOID HwContext,
             a->Banks[ANS_BANK_MBOX]      = a->Banks[ANS_BANK_ASC] + ANS_ASC_MAILBOX_OFFSET;
             a->BankMapped[ANS_BANK_MBOX] = TRUE;
             a->Banks[ANS_BANK_SART] = sp_map_mmio(a, ConfigInfo, &ranges[3]);
+            if (a->Banks[ANS_BANK_SART]) {
+                a->BankMapped[ANS_BANK_SART] = TRUE;
+                a->BankOwned[ANS_BANK_SART]  = TRUE;
+            }
             if (!a->Banks[ANS_BANK_SART]) {
                 a->FailStage = 9u;
                 goto fail;
             }
-            a->BankMapped[ANS_BANK_SART] = TRUE;
-            a->BankOwned[ANS_BANK_SART]  = TRUE;
         }
     } else {
         a->FailStage = 4u;

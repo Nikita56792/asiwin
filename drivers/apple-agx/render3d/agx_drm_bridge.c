@@ -249,8 +249,12 @@ static agx_uat_leaf_table_t *agx_drm_find_or_alloc_leaf(agx_drm_bridge_t *bridge
 
     for (uint32_t i = 0u; i < bridge->leaf_pool_count; ++i) {
         if (bridge->leaf_owner_vm[i] == 0u) {
+            const uint64_t leaf_pa_base =
+                (bridge->profile != NULL && bridge->profile->uat_pa_bits >= 42u)
+                    ? 0x10080000000ULL
+                    : 0x80000000ULL;
             const uint64_t table_pa =
-                0x80000000ULL + (uint64_t)(i + 1u) * AGX_UAT_PAGE_SIZE;
+                leaf_pa_base + (uint64_t)(i + 1u) * AGX_UAT_PAGE_SIZE;
             if (agx_uat_leaf_init(&bridge->leaf_pool[i],
                                   bridge->profile,
                                   vm->uat_asid,
@@ -338,7 +342,9 @@ bool agx_drm_bridge_init(agx_drm_bridge_t *bridge,
     bridge->next_bo_handle      = 1u;
     bridge->next_queue_id       = 1u;
     bridge->next_syncobj_handle = 1u;
-    bridge->next_bo_phys_addr   = AGX_DRM_DEFAULT_BO_PA_BASE;
+    bridge->next_bo_phys_addr   = (profile->uat_pa_bits >= 42u)
+                                      ? (0x10000000000ULL + AGX_DRM_DEFAULT_BO_PA_BASE)
+                                      : AGX_DRM_DEFAULT_BO_PA_BASE;
     bridge->next_mmap_offset    = 0x10000000ULL;
     bridge->next_fence          = fw_queue->last_submitted_wddm_fence + 1ULL;
     bridge->initialized         = true;
@@ -508,8 +514,12 @@ static asi_agx_status_t agx_drm_op_vm_create(agx_drm_bridge_t *bridge,
         return ASI_AGX_ERR_NO_MEMORY;
     }
 
-    const uint64_t ttbr0_pa = 0x70000000ULL + (uint64_t)(slot_idx + 1u) * AGX_UAT_PAGE_SIZE;
-    const uint64_t ttbr1_pa = 0x70100000ULL;
+    const uint64_t ttbr_pa_base =
+        (bridge->profile != NULL && bridge->profile->uat_pa_bits >= 42u)
+            ? 0x10070000000ULL
+            : 0x70000000ULL;
+    const uint64_t ttbr0_pa = ttbr_pa_base + (uint64_t)(slot_idx + 1u) * AGX_UAT_PAGE_SIZE;
+    const uint64_t ttbr1_pa = ttbr_pa_base + 0x100000ULL;
     uint32_t asid = 0u;
     agx_uat_status_t uat_st = agx_uat_ctx_alloc(
         bridge->uat_ctx_mgr, req->owner_pid, ttbr0_pa, ttbr1_pa, &asid);

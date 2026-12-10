@@ -296,6 +296,7 @@ static const apple_isp_cisp_hw_t g_cisp_hw_t8132 = {
     .dsid_clr_range1         = 0u,
     .dsid_clr_range2         = 0u,
     .dsid_clr_range3         = 0u,
+    /* Physical addresses passed in CISP_OP_PMP_CTRL_SET FW payload only; NEVER access via host BAR1 (0x18000). */
     .clock_scratch           = 0x380720000ULL,
     .clock_base              = 0ULL,
     .clock_bit               = 0u,
@@ -306,7 +307,7 @@ static const apple_isp_cisp_hw_t g_cisp_hw_t8132 = {
     .bandwidth_size          = 8u,
     .mbox_irq_enable_off     = ISP_CISP_MBOX_IRQ_ENABLE,
     .meta_size               = ISP_CISP_META_SIZE_T6031,
-    .default_platform_id     = ISP_CISP_PLATFORM_ID_T6041,
+    .default_platform_id     = ISP_CISP_PLATFORM_ID_T8132,
     .default_temporal_filter = 0u,
     .scl1                    = true,
     .lpdp                    = true,
@@ -482,9 +483,11 @@ void apple_isp_cisp_classify_bars(const apple_isp_mmio_desc_t *bars,
                 out->mbox_bar_offset = ISP_CISP_MBOX_BAR0_OFFSET_M4;
                 out->has_mbox = true;
             }
-        } else if (pa == 0x23B700000ULL || pa == 0x290280000ULL || pa == 0x2D0700000ULL ||
-                   pa == ISP_CISP_AUX_PMGR_PHYS_T8132 || pa == ISP_CISP_AUX_PMGR_PHYS_T6041) {
+        } else if ((pa == 0x23B700000ULL || pa == 0x290280000ULL || pa == 0x2D0700000ULL ||
+                    pa == ISP_CISP_AUX_PMGR_PHYS_T8132 || pa == ISP_CISP_AUX_PMGR_PHYS_T6041) &&
+                   len >= (uint64_t)(ISP_CISP_PMGR_M4_SYS + 4u)) {
             out->bank_bar_idx[APPLE_ISP_BANK_AUX] = (int32_t)i;
+            out->aux_size = len;
             out->has_pmgr = true;
         } else if (pa == ISP_CISP_MBOX_PHYS_T8112 || pa == 0x38C4C4000ULL ||
                    pa == ISP_CISP_MBOX_PHYS_T8132 || pa == ISP_CISP_MBOX_PHYS_T6041 ||
@@ -804,8 +807,11 @@ apple_isp_status_t apple_isp_cisp_validate_controls(const apple_isp_cisp_t *cisp
     return APPLE_ISP_OK;
 }
 
-static bool cisp_seg_valid(uint64_t phys, uint64_t iova, uint64_t size, uint64_t vm_size)
+static bool cisp_seg_valid(uint64_t phys, uint64_t iova, uint64_t size,
+                           uint64_t vm_base, uint64_t vm_size)
 {
+    uint64_t rel_iova;
+
     if (size == 0ULL || phys == 0ULL) {
         return false;
     }
@@ -820,7 +826,11 @@ static bool cisp_seg_valid(uint64_t phys, uint64_t iova, uint64_t size, uint64_t
     if ((phys + size - 1ULL) >= (1ULL << APPLE_ISP_DART_MAX_PA_BITS)) {
         return false;
     }
-    if ((iova + size) > vm_size) {
+    if (iova < vm_base) {
+        return false;
+    }
+    rel_iova = iova - vm_base;
+    if (rel_iova > vm_size || size > (vm_size - rel_iova)) {
         return false;
     }
     return true;
@@ -828,6 +838,7 @@ static bool cisp_seg_valid(uint64_t phys, uint64_t iova, uint64_t size, uint64_t
 
 bool apple_isp_el2_cam_info_valid(const apple_isp_el2_cam_info_t *info)
 {
+    uint64_t vm_base;
     uint64_t vm_sz;
 
     if (info == NULL) {
@@ -845,14 +856,23 @@ bool apple_isp_el2_cam_info_valid(const apple_isp_el2_cam_info_t *info)
         (vm_sz & APPLE_ISP_PAGE_MASK) != 0ULL) {
         return false;
     }
-    if (!cisp_seg_valid(info->seg0_phys, info->seg0_iova, info->seg0_size, vm_sz) ||
-        !cisp_seg_valid(info->seg1_phys, info->seg1_iova, info->seg1_size, vm_sz) ||
-        !cisp_seg_valid(info->heap_phys, info->heap_iova, info->heap_size, vm_sz)) {
+    /* Derive 64 GiB-aligned vm_base from seg0_iova: 0 on M1/M2, 0x10000000000 on M4.
+     * Clamp strictly within the T8132 ISP DART 41-bit input width (< 1ULL << 41). */
+    vm_base = info->seg0_iova & APPLE_ISP_MDART_VM_BASE_MASK;
+    if (info->seg0_iova >= APPLE_ISP_MDART_MAX_IOVA ||
+        vm_base >= APPLE_ISP_MDART_MAX_IOVA ||
+        vm_sz > (APPLE_ISP_MDART_MAX_IOVA - vm_base)) {
+        return false;
+    }
+    if (!cisp_seg_valid(info->seg0_phys, info->seg0_iova, info->seg0_size, vm_base, vm_sz) ||
+        !cisp_seg_valid(info->seg1_phys, info->seg1_iova, info->seg1_size, vm_base, vm_sz) ||
+        !cisp_seg_valid(info->heap_phys, info->heap_iova, info->heap_size, vm_base, vm_sz)) {
         return false;
     }
     if (info->heap_top < (info->heap_iova + info->heap_size) ||
         (info->heap_top & APPLE_ISP_PAGE_MASK) != 0ULL ||
-        info->heap_top >= vm_sz) {
+        info->heap_top < vm_base ||
+        (info->heap_top - vm_base) >= vm_sz) {
         return false;
     }
     return true;
@@ -968,8 +988,12 @@ apple_isp_status_t apple_isp_mdart_init(apple_isp_mdart_t *mdart,
                                         uint64_t heap_top,
                                         uint64_t vm_size)
 {
+    void *l0_virt = NULL;
+    uint64_t l0_pa = 0ULL;
     void *l1_virt = NULL;
     uint64_t l1_pa = 0ULL;
+    uint64_t vm_base;
+    bool four_level;
 
     if (mdart == NULL || mmio == NULL || dma == NULL || dma->alloc_dma == NULL) {
         return APPLE_ISP_ERR_ARG;
@@ -977,23 +1001,55 @@ apple_isp_status_t apple_isp_mdart_init(apple_isp_mdart_t *mdart,
     if ((dart_mask & APPLE_ISP_MDART_MASK_ALL_T8112) == 0u || sid >= 256u) {
         return APPLE_ISP_ERR_ARG;
     }
+    vm_base = heap_top & APPLE_ISP_MDART_VM_BASE_MASK;
     if ((heap_top & APPLE_ISP_PAGE_MASK) != 0ULL ||
         (vm_size & APPLE_ISP_PAGE_MASK) != 0ULL ||
-        heap_top >= vm_size ||
+        vm_size == 0ULL ||
+        vm_base >= APPLE_ISP_MDART_MAX_IOVA ||
+        vm_size > (APPLE_ISP_MDART_MAX_IOVA - vm_base) ||
+        (heap_top - vm_base) >= vm_size ||
         vm_size > ((uint64_t)APPLE_ISP_MDART_MAX_L2 * APPLE_ISP_MDART_L2_SPAN)) {
         return APPLE_ISP_ERR_BOUNDS;
     }
 
+    four_level = (vm_base >= APPLE_ISP_MDART_L1_SPAN);
+
     cisp_memzero(mdart, sizeof(*mdart));
+    if (four_level) {
+        if (!dma->alloc_dma(dma->ctx, APPLE_ISP_PAGE_SIZE, &l0_virt, &l0_pa)) {
+            return APPLE_ISP_ERR_NOMEM;
+        }
+        /* L0 is programmed into T8110 TTBR[29:2] << 14 -> strictly < 42-bit PA */
+        if (l0_virt == NULL || l0_pa == 0ULL || (l0_pa & APPLE_ISP_PAGE_MASK) != 0ULL ||
+            l0_pa >= APPLE_DART_T8110_TTBR_MAX_PA) {
+            if (dma->free_dma != NULL && l0_virt != NULL) {
+                dma->free_dma(dma->ctx, l0_virt, l0_pa, APPLE_ISP_PAGE_SIZE);
+            }
+            return APPLE_ISP_ERR_BOUNDS;
+        }
+        cisp_memzero(l0_virt, APPLE_ISP_PAGE_SIZE);
+    }
+
     if (!dma->alloc_dma(dma->ctx, APPLE_ISP_PAGE_SIZE, &l1_virt, &l1_pa)) {
+        if (dma->free_dma != NULL && l0_virt != NULL) {
+            dma->free_dma(dma->ctx, l0_virt, l0_pa, APPLE_ISP_PAGE_SIZE);
+        }
         return APPLE_ISP_ERR_NOMEM;
     }
-    if (l1_virt == NULL || (l1_pa & APPLE_ISP_PAGE_MASK) != 0ULL ||
-        l1_pa >= (1ULL << APPLE_ISP_DART_MAX_PA_BITS)) {
-        if (dma->free_dma != NULL && l1_virt != NULL) {
-            dma->free_dma(dma->ctx, l1_virt, l1_pa, APPLE_ISP_PAGE_SIZE);
+    /* When !four_level, L1 is installed directly in T8110 TTBR -> strictly < 42-bit PA */
+    {
+        uint64_t l1_max_pa = four_level ? (1ULL << APPLE_ISP_DART_MAX_PA_BITS)
+                                        : APPLE_DART_T8110_TTBR_MAX_PA;
+        if (l1_virt == NULL || l1_pa == 0ULL || (l1_pa & APPLE_ISP_PAGE_MASK) != 0ULL ||
+            l1_pa >= l1_max_pa) {
+            if (dma->free_dma != NULL && l1_virt != NULL) {
+                dma->free_dma(dma->ctx, l1_virt, l1_pa, APPLE_ISP_PAGE_SIZE);
+            }
+            if (dma->free_dma != NULL && l0_virt != NULL) {
+                dma->free_dma(dma->ctx, l0_virt, l0_pa, APPLE_ISP_PAGE_SIZE);
+            }
+            return APPLE_ISP_ERR_BOUNDS;
         }
-        return APPLE_ISP_ERR_BOUNDS;
     }
     cisp_memzero(l1_virt, APPLE_ISP_PAGE_SIZE);
 
@@ -1001,18 +1057,78 @@ apple_isp_status_t apple_isp_mdart_init(apple_isp_mdart_t *mdart,
     mdart->dma         = *dma;
     mdart->dart_mask   = dart_mask & APPLE_ISP_MDART_MASK_ALL_T8112;
     mdart->sid         = sid;
+    mdart->vm_base     = vm_base;
     mdart->heap_top    = heap_top;
     mdart->vm_size     = vm_size;
+    mdart->four_level  = four_level;
+    mdart->l0_virt     = (uint64_t *)l0_virt;
+    mdart->l0_pa       = l0_pa;
+    mdart->l0_idx      = (uint32_t)((vm_base >> APPLE_ISP_MDART_L0_SHIFT) & 0x7FFu);
     mdart->l1_virt     = (uint64_t *)l1_virt;
     mdart->l1_pa       = l1_pa;
+    if (four_level) {
+        cisp_wmb(&mdart->dma);
+        mdart->l0_virt[mdart->l0_idx] = mdart_encode_l1_entry(l1_pa);
+        cisp_wmb(&mdart->dma);
+    }
     mdart->initialized = true;
     return APPLE_ISP_OK;
+}
+
+static void mdart_deactivate_banks(apple_isp_mdart_t *mdart, uint32_t bank_mask)
+{
+    uint32_t dis_off;
+    uint32_t dis_bit;
+    uint32_t cmd;
+
+    if (mdart == NULL || bank_mask == 0u) {
+        return;
+    }
+    dis_off = APPLE_DART_T8110_DISABLE_STREAMS + ((mdart->sid >> 5u) * 4u);
+    dis_bit = 1u << (mdart->sid & 31u);
+    cmd     = APPLE_DART_T8110_TLB_OP_FLUSH_SID | (mdart->sid & APPLE_DART_T8110_TLB_SID_MASK);
+
+    for (uint32_t d = 0u; d < 3u; ++d) {
+        uint32_t bank;
+        uint32_t protect;
+
+        if ((bank_mask & (1u << d)) == 0u) {
+            continue;
+        }
+        bank = mdart_bank_for_idx(d);
+        protect = cisp_mmio_r32(&mdart->mmio, bank, APPLE_DART_T8110_PROTECT);
+        if (protect == 0xFFFFFFFFu) {
+            continue;
+        }
+        cisp_mmio_w32(&mdart->mmio, bank, dis_off, dis_bit);
+        if ((protect & APPLE_DART_T8110_PROTECT_TTBR_TCR) == 0u) {
+            cisp_mmio_w32(&mdart->mmio, bank,
+                          APPLE_DART_T8110_TCR_BASE + (mdart->sid * 4u), 0u);
+            cisp_mmio_w32(&mdart->mmio, bank,
+                          APPLE_DART_T8110_TTBR_BASE + (mdart->sid * 4u), 0u);
+        }
+        cisp_wmb(&mdart->dma);
+        cisp_mmio_w32(&mdart->mmio, bank, APPLE_DART_T8110_TLB_OP, cmd);
+        for (uint32_t poll = 0u; poll < APPLE_ISP_DART_TLB_MAX_POLLS; ++poll) {
+            uint32_t op = cisp_mmio_r32(&mdart->mmio, bank, APPLE_DART_T8110_TLB_OP);
+            if (op == 0xFFFFFFFFu || (op & APPLE_DART_T8110_TLB_OP_BUSY) == 0u) {
+                break;
+            }
+            cisp_udelay(&mdart->mmio, 1u);
+        }
+    }
+    mdart->programmed_mask &= ~bank_mask;
 }
 
 void apple_isp_mdart_destroy(apple_isp_mdart_t *mdart)
 {
     if (mdart == NULL || !mdart->initialized) {
         return;
+    }
+    /* Clear TTBR/TCR and disable stream on all programmed banks BEFORE freeing L0/L1/L2 */
+    if (mdart->activated || mdart->programmed_mask != 0u) {
+        uint32_t mask = (mdart->programmed_mask != 0u) ? mdart->programmed_mask : mdart->dart_mask;
+        mdart_deactivate_banks(mdart, mask);
     }
     if (mdart->dma.free_dma != NULL) {
         for (uint32_t i = 0u; i < APPLE_ISP_MDART_MAX_L2; ++i) {
@@ -1029,9 +1145,16 @@ void apple_isp_mdart_destroy(apple_isp_mdart_t *mdart)
             mdart->l1_virt = NULL;
             mdart->l1_pa   = 0ULL;
         }
+        if (mdart->l0_virt != NULL) {
+            mdart->dma.free_dma(mdart->dma.ctx, mdart->l0_virt,
+                                mdart->l0_pa, APPLE_ISP_PAGE_SIZE);
+            mdart->l0_virt = NULL;
+            mdart->l0_pa   = 0ULL;
+        }
     }
-    mdart->initialized = false;
-    mdart->activated   = false;
+    mdart->initialized     = false;
+    mdart->activated       = false;
+    mdart->programmed_mask = 0u;
 }
 
 apple_isp_status_t apple_isp_mdart_flush_tlb(apple_isp_mdart_t *mdart)
@@ -1075,19 +1198,34 @@ apple_isp_status_t apple_isp_mdart_flush_tlb(apple_isp_mdart_t *mdart)
 
 apple_isp_status_t apple_isp_mdart_activate(apple_isp_mdart_t *mdart)
 {
+    uint64_t root_pa;
     uint32_t ttbr_val;
+    uint32_t tcr_val;
     uint32_t en_off;
     uint32_t en_bit;
+    apple_isp_status_t st;
 
     if (mdart == NULL || !mdart->initialized) {
         return APPLE_ISP_ERR_STATE;
     }
 
-    ttbr_val = apple_isp_dart_encode_ttbr(APPLE_ISP_DART_T8110, mdart->l1_pa);
+    root_pa  = mdart->four_level ? mdart->l0_pa : mdart->l1_pa;
+    ttbr_val = apple_isp_dart_encode_ttbr(APPLE_ISP_DART_T8110, root_pa);
+    if (ttbr_val == 0u) {
+        return APPLE_ISP_ERR_BOUNDS;
+    }
+    tcr_val  = APPLE_DART_T8110_TCR_TRANSLATE_EN |
+               (mdart->four_level ? APPLE_DART_T8110_TCR_FOUR_LEVEL : 0u);
     en_off   = APPLE_DART_T8110_ENABLE_STREAMS + ((mdart->sid >> 5u) * 4u);
     en_bit   = 1u << (mdart->sid & 31u);
     mdart->locked_mask = 0u;
 
+    /*
+     * Pre-check all present DART banks BEFORE touching any TTBR/TCR or stream
+     * enable register: if ANY bank is TTBR/TCR-locked (PROTECT_TTBR_TCR), it
+     * would ignore our newly allocated L0/L1 root table and silently fault on
+     * dynamic CAM1 IPC mappings, so we fail-closed with APPLE_ISP_ERR_STATE.
+     */
     for (uint32_t d = 0u; d < 3u; ++d) {
         uint32_t bank;
         uint32_t protect;
@@ -1100,20 +1238,39 @@ apple_isp_status_t apple_isp_mdart_activate(apple_isp_mdart_t *mdart)
         if (protect == 0xFFFFFFFFu) {
             return APPLE_ISP_ERR_NO_HW;
         }
-        cisp_mmio_w32(&mdart->mmio, bank, en_off, en_bit);
-        if ((protect & APPLE_DART_T8110_PROTECT_TTBR_TCR) == 0u) {
-            cisp_mmio_w32(&mdart->mmio, bank,
-                          APPLE_DART_T8110_TTBR_BASE + (mdart->sid * 4u), ttbr_val);
-            cisp_mmio_w32(&mdart->mmio, bank,
-                          APPLE_DART_T8110_TCR_BASE + (mdart->sid * 4u),
-                          APPLE_DART_T8110_TCR_TRANSLATE_EN);
-        } else {
+        if ((protect & APPLE_DART_T8110_PROTECT_TTBR_TCR) != 0u) {
             mdart->locked_mask |= (1u << d);
         }
     }
+    if (mdart->locked_mask != 0u) {
+        return APPLE_ISP_ERR_STATE;
+    }
+
+    for (uint32_t d = 0u; d < 3u; ++d) {
+        uint32_t bank;
+
+        if ((mdart->dart_mask & (1u << d)) == 0u) {
+            continue;
+        }
+        bank = mdart_bank_for_idx(d);
+        cisp_mmio_w32(&mdart->mmio, bank, en_off, en_bit);
+        cisp_mmio_w32(&mdart->mmio, bank,
+                      APPLE_DART_T8110_TTBR_BASE + (mdart->sid * 4u), ttbr_val);
+        cisp_mmio_w32(&mdart->mmio, bank,
+                      APPLE_DART_T8110_TCR_BASE + (mdart->sid * 4u), tcr_val);
+        mdart->programmed_mask |= (1u << d);
+    }
+
+    st = apple_isp_mdart_flush_tlb(mdart);
+    if (st != APPLE_ISP_OK) {
+        /* Roll back installed TTBR/TCR and disable stream before returning error */
+        mdart_deactivate_banks(mdart, mdart->programmed_mask);
+        mdart->activated = false;
+        return st;
+    }
 
     mdart->activated = true;
-    return apple_isp_mdart_flush_tlb(mdart);
+    return APPLE_ISP_OK;
 }
 
 static apple_isp_status_t mdart_write_ptes(apple_isp_mdart_t *mdart,
@@ -1125,9 +1282,16 @@ static apple_isp_status_t mdart_write_ptes(apple_isp_mdart_t *mdart,
     for (uint32_t p = 0u; p < pages; ++p) {
         uint64_t cur_iova = iova + ((uint64_t)p << APPLE_ISP_PAGE_SHIFT);
         uint64_t cur_pa   = phys + ((uint64_t)p << APPLE_ISP_PAGE_SHIFT);
+        uint32_t l0_idx   = (uint32_t)((cur_iova >> APPLE_ISP_MDART_L0_SHIFT) & 0x7FFu);
         uint32_t l1_idx   = (uint32_t)((cur_iova >> 25u) & 0x7FFu);
         uint32_t l2_idx   = (uint32_t)((cur_iova >> 14u) & 0x7FFu);
-        apple_isp_status_t st = mdart_ensure_l2(mdart, l1_idx);
+        apple_isp_status_t st;
+
+        if (mdart->four_level && l0_idx != mdart->l0_idx) {
+            st = APPLE_ISP_ERR_BOUNDS;
+        } else {
+            st = mdart_ensure_l2(mdart, l1_idx);
+        }
         if (st != APPLE_ISP_OK) {
             /* Roll back partially written pages */
             for (uint32_t r = 0u; r < p; ++r) {
@@ -1159,7 +1323,7 @@ apple_isp_status_t apple_isp_mdart_map_fixed(apple_isp_mdart_t *mdart,
     if (mdart == NULL || !mdart->initialized) {
         return APPLE_ISP_ERR_STATE;
     }
-    if (!cisp_seg_valid(phys, iova, size, mdart->vm_size)) {
+    if (!cisp_seg_valid(phys, iova, size, mdart->vm_base, mdart->vm_size)) {
         return APPLE_ISP_ERR_BOUNDS;
     }
     if (mdart_range_overlaps(mdart, iova, size)) {
@@ -1230,28 +1394,34 @@ apple_isp_status_t apple_isp_mdart_map_alloc(apple_isp_mdart_t *mdart,
         return APPLE_ISP_ERR_NOMEM;
     }
 
-    /* Bottom-up allocation starting at heap_top (matching Asahi drm_mm) */
-    candidate = mdart->heap_top;
-    while (candidate <= mdart->vm_size - aligned_size) {
-        bool bumped = false;
-        uint64_t cand_end = candidate + aligned_size;
-        for (uint32_t i = 0u; i < APPLE_ISP_MDART_MAX_MAPS; ++i) {
-            const apple_isp_mdart_region_t *r = &mdart->regions[i];
-            if (!r->in_use) {
-                continue;
+    /* Bottom-up allocation starting at heap_top inside [vm_base, vm_base + vm_size) */
+    {
+        uint64_t vm_end = mdart->vm_base + mdart->vm_size;
+        if (aligned_size > (vm_end - mdart->heap_top)) {
+            return APPLE_ISP_ERR_NOMEM;
+        }
+        candidate = mdart->heap_top;
+        while (candidate <= vm_end - aligned_size) {
+            bool bumped = false;
+            uint64_t cand_end = candidate + aligned_size;
+            for (uint32_t i = 0u; i < APPLE_ISP_MDART_MAX_MAPS; ++i) {
+                const apple_isp_mdart_region_t *r = &mdart->regions[i];
+                if (!r->in_use) {
+                    continue;
+                }
+                if (candidate < (r->iova + r->size) && cand_end > r->iova) {
+                    candidate = r->iova + r->size;
+                    bumped = true;
+                    break;
+                }
             }
-            if (candidate < (r->iova + r->size) && cand_end > r->iova) {
-                candidate = r->iova + r->size;
-                bumped = true;
+            if (!bumped) {
                 break;
             }
         }
-        if (!bumped) {
-            break;
+        if (candidate > vm_end - aligned_size) {
+            return APPLE_ISP_ERR_NOMEM;
         }
-    }
-    if (candidate > mdart->vm_size - aligned_size) {
-        return APPLE_ISP_ERR_NOMEM;
     }
 
     pages = (uint32_t)(aligned_size >> APPLE_ISP_PAGE_SHIFT);
@@ -1327,8 +1497,24 @@ apple_isp_status_t apple_isp_mdart_walk(const apple_isp_mdart_t *mdart,
     if (mdart == NULL || !mdart->initialized || pa_out == NULL) {
         return APPLE_ISP_ERR_ARG;
     }
-    if (iova >= mdart->vm_size) {
+    if (iova < mdart->vm_base || (iova - mdart->vm_base) >= mdart->vm_size) {
         return APPLE_ISP_ERR_BOUNDS;
+    }
+    if (mdart->four_level) {
+        uint32_t l0_idx = (uint32_t)((iova >> APPLE_ISP_MDART_L0_SHIFT) & 0x7FFu);
+        uint64_t l0e;
+        uint64_t l1_pa_dec;
+        if (mdart->l0_virt == NULL || l0_idx != mdart->l0_idx) {
+            return APPLE_ISP_ERR_BOUNDS;
+        }
+        l0e = mdart->l0_virt[l0_idx];
+        if ((l0e & APPLE_DART_T8110_PTE_VALID) == 0ULL) {
+            return APPLE_ISP_ERR_BOUNDS;
+        }
+        l1_pa_dec = (l0e & APPLE_DART_T8110_PTE_PADDR_MASK) << APPLE_DART_T8110_PTE_PADDR_SHIFT;
+        if (l1_pa_dec != mdart->l1_pa) {
+            return APPLE_ISP_ERR_PROTO;
+        }
     }
 
     l1_idx = (uint32_t)((iova >> 25u) & 0x7FFu);
@@ -1444,6 +1630,14 @@ static void cisp_collect_gc(apple_isp_cisp_t *cisp)
  * 3. T8112 14-Domain PMGR Power Control
  * ========================================================================== */
 
+static bool cisp_aux_offset_in_bounds(const apple_isp_cisp_t *cisp, uint32_t offset)
+{
+    if (cisp == NULL || cisp->aux_bar_size < 4ULL) {
+        return false;
+    }
+    return ((uint64_t)offset <= (cisp->aux_bar_size - 4ULL));
+}
+
 static apple_isp_status_t cisp_pmgr_set_domain(apple_isp_cisp_t *cisp,
                                                uint32_t offset,
                                                bool on,
@@ -1456,6 +1650,9 @@ static apple_isp_status_t cisp_pmgr_set_domain(apple_isp_cisp_t *cisp,
 
     if (!cisp->has_pmgr) {
         return APPLE_ISP_OK;
+    }
+    if (!cisp_aux_offset_in_bounds(cisp, offset)) {
+        return APPLE_ISP_ERR_BOUNDS;
     }
     val = cisp_mmio_r32(&cisp->mmio, APPLE_ISP_BANK_AUX, offset);
     if (val == 0xFFFFFFFFu) {
@@ -1500,6 +1697,15 @@ static apple_isp_status_t cisp_pmgr_set_domain(apple_isp_cisp_t *cisp,
         cisp_udelay(&cisp->mmio, 1u);
     }
     return APPLE_ISP_ERR_TIMEOUT;
+}
+
+apple_isp_status_t apple_isp_cisp_set_aux_bar_size(apple_isp_cisp_t *cisp, uint64_t aux_bar_size)
+{
+    if (cisp == NULL) {
+        return APPLE_ISP_ERR_ARG;
+    }
+    cisp->aux_bar_size = aux_bar_size;
+    return APPLE_ISP_OK;
 }
 
 apple_isp_status_t apple_isp_cisp_pmgr_power_sys(apple_isp_cisp_t *cisp, bool on)
@@ -1742,7 +1948,7 @@ static apple_isp_status_t cisp_handle_bt(apple_isp_cisp_t *cisp, apple_isp_cisp_
         if (ent.pool_type == CISP_POOL_META) {
             for (uint32_t m = 0u; m < ISP_CISP_META_BUF_COUNT; ++m) {
                 if (cisp->meta_surfs[m].allocated &&
-                    (uint32_t)ent.iovas[0] == (uint32_t)cisp->meta_surfs[m].iova) {
+                    ent.iovas[0] == cisp->meta_surfs[m].iova) {
                     cisp->meta_surfs[m].submitted = false;
                     break;
                 }
@@ -1751,7 +1957,7 @@ static apple_isp_status_t cisp_handle_bt(apple_isp_cisp_t *cisp, apple_isp_cisp_
             for (uint32_t s = 0u; s < cisp->slot_count; ++s) {
                 apple_isp_cisp_frame_slot_t *slot = &cisp->slots[s];
                 if (slot->state == ISP_CISP_SLOT_SUBMITTED &&
-                    (uint32_t)slot->surf.iova == (uint32_t)ent.iovas[0]) {
+                    slot->surf.iova == ent.iovas[0]) {
                     cisp_sync_for_cpu(&cisp->dma, slot->surf.virt, (size_t)slot->surf.size);
                     slot->state        = ISP_CISP_SLOT_COMPLETED;
                     slot->seq          = ++cisp->frame_seq;
@@ -2197,19 +2403,33 @@ static apple_isp_status_t cisp_boot_stage2(apple_isp_cisp_t *cisp)
     cisp->cmd_max_bytes = cisp->ipc_surf.size - cmd_off_total;
 
     cisp_memzero(&args, sizeof(args));
-    args.ipc_iova    = cisp->ipc_surf.iova;
-    args.ipc_size    = (uint32_t)cisp->ipc_surf.size;
-    args.shared_base = cisp->el2_info.heap_top & 0xFFFFFFFFULL;
-    args.shared_size = (args.shared_base < 0x10000000ULL)
-                     ? (0x10000000ULL - args.shared_base)
-                     : 0x01000000ULL;
-    args.extra_iova  = cisp->extra_surf.iova;
-    args.extra_size  = cisp->extra_surf.size;
-    args.platform_id = cisp->platform_id;
-    args.unk5        = 0x40u;
-    args.unk7        = 0x1u;
-    args.unk_iova1   = (uint32_t)(args_iova + sizeof(args) - 0xCu);
-    args.unk9        = 0x3u;
+    {
+        uint64_t shared_end = cisp->mdart.vm_base + 0x10000000ULL;
+        uint64_t unk_iova1_full;
+        if (cisp->mdart.vm_size != 0ULL &&
+            cisp->mdart.vm_size < 0x10000000ULL &&
+            cisp->mdart.vm_base <= (UINT64_MAX - cisp->mdart.vm_size)) {
+            shared_end = cisp->mdart.vm_base + cisp->mdart.vm_size;
+        }
+        args.ipc_iova    = cisp->ipc_surf.iova;
+        args.ipc_size    = (uint32_t)cisp->ipc_surf.size;
+        args.shared_base = cisp->el2_info.heap_top;
+        args.shared_size = (args.shared_base < shared_end)
+                         ? (shared_end - args.shared_base)
+                         : 0x01000000ULL;
+        args.extra_iova  = cisp->extra_surf.iova;
+        args.extra_size  = cisp->extra_surf.size;
+        args.platform_id = cisp->platform_id;
+        args.unk5        = 0x40u;
+        args.unk7        = 0x1u;
+        /* `unk_iova1` at offset 0xBC (before pad_c0 @ 0xC0) is a 32-bit M1/M2 ABI field;
+         * only populate when the full IOVA fits in 32 bits, never truncate 41-bit M4 IOVAs. */
+        unk_iova1_full   = args_iova + (uint64_t)sizeof(args) - 0xCULL;
+        args.unk_iova1   = (unk_iova1_full <= 0xFFFFFFFFULL)
+                         ? (uint32_t)unk_iova1_full
+                         : 0u;
+        args.unk9        = 0x3u;
+    }
     cisp_memcpy(args_virt, &args, sizeof(args));
 
     cisp_mmio_w32(&cisp->mmio, APPLE_ISP_BANK_CISP_MBOX, ISP_CISP_GPIO_0,
@@ -2357,18 +2577,24 @@ apple_isp_status_t apple_isp_cisp_init(apple_isp_cisp_t *cisp,
     apple_isp_status_t st;
     uint64_t vm_sz;
 
+    const apple_isp_soc_profile_t *prof;
+
     if (cisp == NULL || mmio == NULL) {
         return APPLE_ISP_ERR_ARG;
     }
 
     cisp_memzero(cisp, sizeof(*cisp));
     cisp->hw              = apple_isp_cisp_get_hw(soc_id);
+    prof                  = apple_isp_find_profile_by_chip_id((uint32_t)cisp->hw->soc_id);
     cisp->mmio            = *mmio;
     if (dma != NULL) {
         cisp->dma         = *dma;
     }
     cisp->has_pmgr         = has_pmgr;
     cisp->has_mbox         = has_mbox;
+    cisp->aux_bar_size     = (prof != NULL && prof->aux_pmgr_size != 0u)
+                           ? (uint64_t)prof->aux_pmgr_size
+                           : 0x18000ULL;
     cisp->has_center_stage = cisp_soc_is_m4(cisp->hw->soc_id);
     cisp->platform_id      = cisp->hw->default_platform_id;
     cisp->temporal_filter  = cisp->hw->default_temporal_filter;
@@ -2428,6 +2654,11 @@ apple_isp_status_t apple_isp_cisp_init(apple_isp_cisp_t *cisp,
             cisp->last_error = APPLE_ISP_ERR_NO_HW;
             return APPLE_ISP_ERR_NO_HW;
         }
+        if (!cisp_aux_offset_in_bounds(cisp, ver_pmgr_off)) {
+            cisp->stage      = APPLE_ISP_STAGE_PMGR_FAILED;
+            cisp->last_error = APPLE_ISP_ERR_BOUNDS;
+            return APPLE_ISP_ERR_BOUNDS;
+        }
         uint32_t cur = cisp_mmio_r32(&cisp->mmio, APPLE_ISP_BANK_AUX, ver_pmgr_off);
         if (cur == 0xFFFFFFFFu) {
             cisp->stage      = APPLE_ISP_STAGE_PMGR_FAILED;
@@ -2457,8 +2688,13 @@ apple_isp_status_t apple_isp_cisp_init(apple_isp_cisp_t *cisp,
             cisp->last_error = APPLE_ISP_ERR_STATE;
             return APPLE_ISP_ERR_STATE;
         }
-        cisp->asc_version = cisp_mmio_r32(&cisp->mmio, APPLE_ISP_BANK_ISP,
-                                          ISP_CISP_COPROC_ASC_VERSION);
+        /* M4 (T8132/T604x) ISP fabric does not expose the M1/M2 ASC_VERSION register
+         * at +0x01800000 (live Mac16,13 silicon raises dfsc=0x10 External Abort +
+         * SPTM-locked L2C SError, matching m1n1-m4/src/isp.c). */
+        if (!cisp_soc_is_m4(cisp->hw->soc_id)) {
+            cisp->asc_version = cisp_mmio_r32(&cisp->mmio, APPLE_ISP_BANK_ISP,
+                                              ISP_CISP_COPROC_ASC_VERSION);
+        }
         if (!was_active) {
             (void)cisp_pmgr_set_domain(cisp, ver_pmgr_off, false, false, false);
         }

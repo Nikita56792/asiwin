@@ -14,12 +14,14 @@
  *   - Safe to execute at Windows Kernel DISPATCH_LEVEL / DPC without FPU traps
  *
  * Per-channel 4-stage protection chain:
- *   1. DC-offset fault detector + 2nd-order Butterworth sub-sonic HPF &
- *      complementary woofer/tweeter crossover (75 Hz HPF + 1600 Hz LR2 LPF
- *      for woofers, 1500 Hz inverted-polarity HPF for tweeters) + smooth
- *      master volume/mute ramp + split-band <120 Hz woofer excursion guard
- *   2. 16-sample lookahead + instantaneous peak brickwall limiter (strict hard
- *      ceiling per woofer / tweeter — zero overshoots guaranteed)
+ *   1. DC-offset fault detector + 4th-order Butterworth (BW4, -24 dB/oct)
+ *      sub-sonic woofer HPF (95 Hz J715/J415 15" Air, 80 Hz J413/T8132 13" Air,
+ *      65 Hz MacBook Pro) + 4th-order Linkwitz-Riley (LR4, -24 dB/oct, 0 deg
+ *      in-phase) complementary crossover (2200 Hz J715/J415, 2100 Hz others) +
+ *      per-channel acoustic calibration trim + smooth master volume/mute ramp +
+ *      split-band (<240 Hz Air / <120 Hz Pro) peak-held woofer excursion guard
+ *   2. 16-sample lookahead ramped-attack + 20 ms peak-held brickwall limiter
+ *      (strict hard ceiling per woofer / tweeter — zero overshoots guaranteed)
  *   3. Continuous RMS thermal power & voice-coil temperature estimator with
  *      attack/release envelope + smoothly slewed progressive soft thermal gain
  *   4. Hard safety trip latch (SPEAKER_TRIP_OVER_TEMP | SPEAKER_TRIP_DC_FAULT |
@@ -86,14 +88,19 @@ typedef struct {
     uint32_t         excursion_lpf_shift;    /* 1-pole bass LPF shift for woofer excursion guard */
     int32_t          excursion_limit_q31;    /* Bass displacement threshold (0 = disabled, tweeters) */
     int32_t          excursion_min_gain_q30; /* Excursion limiter floor in Q30 */
+    int32_t          channel_trim_q30;       /* Static acoustic balance trim (strictly <= Q30_ONE) */
 } apple_dsp_chan_cfg_t;
 
 /* Per-channel runtime protection state */
 typedef struct {
     apple_dsp_chan_cfg_t cfg;
     apple_dsp_biquad_t   hpf;
+    apple_dsp_biquad_t   hpf2;
+    bool                 has_hpf2;
     apple_dsp_biquad_t   lpf;
+    apple_dsp_biquad_t   lpf2;
     bool                 has_lpf;
+    bool                 has_lpf2;
 
     /* Smooth zero-pop mute/unmute & master gain ramp state */
     int32_t              mute_gain_q30;
@@ -105,6 +112,7 @@ typedef struct {
     /* Woofer low-frequency excursion estimator & limiter */
     int32_t              excursion_lpf_q31;
     int32_t              excursion_env_q31;
+    uint32_t             excursion_hold_samples;
     int32_t              excursion_gain_q30;
     bool                 excursion_limiting_active;
 
@@ -112,6 +120,7 @@ typedef struct {
     int32_t              la_buf[APPLE_DSP_LOOKAHEAD_LEN];
     uint32_t             la_idx;
     int32_t              lim_gain_q30;
+    uint32_t             lim_hold_samples;
     int32_t              peak_observed_q31;
 
     /* RMS thermal power estimator & soft attenuation */

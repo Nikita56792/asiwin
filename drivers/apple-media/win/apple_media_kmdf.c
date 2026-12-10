@@ -36,7 +36,14 @@ DEFINE_GUID(GUID_DEVINTERFACE_APPLE_MEDIA,
 
 #define APPLE_MEDIA_MAX_MMIO_BANKS 32u
 #define APPLE_MEDIA_MAX_WDF_IRQS   4u
-#define APPLE_MEDIA_DART_PTE_PAGES 4096u /* 64 MiB default IOVA aperture per DART */
+#define APPLE_MEDIA_DART_PTE_PAGES (6u * AMED_DART_ENTRIES_PER_TABLE) /* 96 KiB: L0+L1+4xL2 (128 MiB T8132) or L1+5xL2 (160 MiB) */
+
+#define APPLE_MEDIA_IRQ_ENG_AVD    (1u << 0)
+#define APPLE_MEDIA_IRQ_ENG_AVE    (1u << 1)
+#define APPLE_MEDIA_IRQ_ENG_AJP    (1u << 2)
+#define APPLE_MEDIA_IRQ_ENG_APR    (1u << 3)
+#define APPLE_MEDIA_IRQ_ENG_ALL    \
+    (APPLE_MEDIA_IRQ_ENG_AVD | APPLE_MEDIA_IRQ_ENG_AVE | APPLE_MEDIA_IRQ_ENG_AJP | APPLE_MEDIA_IRQ_ENG_APR)
 
 typedef struct _APPLE_MEDIA_MMIO_MAP {
     PVOID            Va;
@@ -80,6 +87,8 @@ typedef struct _APPLE_MEDIA_DEVICE_CTX {
     WDFDMAENABLER                   DmaEnabler;
     WDFSPINLOCK                     Lock;
     WDFINTERRUPT                    Interrupts[APPLE_MEDIA_MAX_WDF_IRQS];
+    ULONG                           InterruptRawVectors[APPLE_MEDIA_MAX_WDF_IRQS];
+    uint32_t                        InterruptEngineMask[APPLE_MEDIA_MAX_WDF_IRQS];
     ULONG                           InterruptCount;
     const apple_media_soc_profile_t *Soc;
     APPLE_MEDIA_MMIO_MAP            Banks[APPLE_MEDIA_MAX_MMIO_BANKS];
@@ -96,6 +105,10 @@ typedef struct _APPLE_MEDIA_DEVICE_CTX {
     apple_ave_engine_t              Ave;
     apple_ajp_engine_t              Ajp;
     apple_apr_engine_t              Apr;
+    BOOLEAN                         AvdInited;
+    BOOLEAN                         AveInited;
+    BOOLEAN                         AjpInited;
+    BOOLEAN                         AprInited;
     BOOLEAN                         AvdReady;
     BOOLEAN                         AveReady;
     BOOLEAN                         AjpReady;
@@ -162,11 +175,18 @@ static uint64_t AppleMediaNowMs(VOID)
     return (uint64_t)(ticks / 10000ULL);
 }
 
+static bool AppleMediaMmioIsBankMapped(void *ctx, uint32_t bank)
+{
+    PAPPLE_MEDIA_DEVICE_CTX dev = (PAPPLE_MEDIA_DEVICE_CTX)ctx;
+    return (dev != NULL && bank < APPLE_MEDIA_MAX_MMIO_BANKS && dev->Banks[bank].Mapped != FALSE);
+}
+
 static uint32_t AppleMediaMmioRead32(void *ctx, uint32_t bank, uint32_t offset)
 {
     PAPPLE_MEDIA_DEVICE_CTX dev = (PAPPLE_MEDIA_DEVICE_CTX)ctx;
     if (dev == NULL || bank >= APPLE_MEDIA_MAX_MMIO_BANKS ||
-        !dev->Banks[bank].Mapped || (offset + sizeof(ULONG)) > dev->Banks[bank].Length) {
+        !dev->Banks[bank].Mapped || offset > dev->Banks[bank].Length ||
+        (dev->Banks[bank].Length - offset) < sizeof(ULONG)) {
         return 0u;
     }
     return READ_REGISTER_ULONG((volatile ULONG *)((PUCHAR)dev->Banks[bank].Va + offset));
@@ -176,21 +196,38 @@ static void AppleMediaMmioWrite32(void *ctx, uint32_t bank, uint32_t offset, uin
 {
     PAPPLE_MEDIA_DEVICE_CTX dev = (PAPPLE_MEDIA_DEVICE_CTX)ctx;
     if (dev == NULL || bank >= APPLE_MEDIA_MAX_MMIO_BANKS ||
-        !dev->Banks[bank].Mapped || (offset + sizeof(ULONG)) > dev->Banks[bank].Length) {
+        !dev->Banks[bank].Mapped || offset > dev->Banks[bank].Length ||
+        (dev->Banks[bank].Length - offset) < sizeof(ULONG)) {
         return;
     }
+    /* Order prior _CCA=1 DART PTE/DMA descriptor RAM writes before MMIO doorbell/TLB flush. */
+    KeMemoryBarrier();
     WRITE_REGISTER_ULONG((volatile ULONG *)((PUCHAR)dev->Banks[bank].Va + offset), val);
 }
 
 static uint64_t AppleMediaMmioRead64(void *ctx, uint32_t bank, uint32_t offset)
 {
-    uint32_t lo = AppleMediaMmioRead32(ctx, bank, offset);
-    uint32_t hi = AppleMediaMmioRead32(ctx, bank, offset + 4u);
+    PAPPLE_MEDIA_DEVICE_CTX dev = (PAPPLE_MEDIA_DEVICE_CTX)ctx;
+    uint32_t lo;
+    uint32_t hi;
+    if (dev == NULL || bank >= APPLE_MEDIA_MAX_MMIO_BANKS ||
+        !dev->Banks[bank].Mapped || offset > 0xFFFFFFFBu ||
+        offset > dev->Banks[bank].Length || (dev->Banks[bank].Length - offset) < 8u) {
+        return 0ULL;
+    }
+    lo = AppleMediaMmioRead32(ctx, bank, offset);
+    hi = AppleMediaMmioRead32(ctx, bank, offset + 4u);
     return (uint64_t)lo | ((uint64_t)hi << 32u);
 }
 
 static void AppleMediaMmioWrite64(void *ctx, uint32_t bank, uint32_t offset, uint64_t val)
 {
+    PAPPLE_MEDIA_DEVICE_CTX dev = (PAPPLE_MEDIA_DEVICE_CTX)ctx;
+    if (dev == NULL || bank >= APPLE_MEDIA_MAX_MMIO_BANKS ||
+        !dev->Banks[bank].Mapped || offset > 0xFFFFFFFBu ||
+        offset > dev->Banks[bank].Length || (dev->Banks[bank].Length - offset) < 8u) {
+        return;
+    }
     AppleMediaMmioWrite32(ctx, bank, offset, (uint32_t)(val & 0xFFFFFFFFULL));
     AppleMediaMmioWrite32(ctx, bank, offset + 4u, (uint32_t)(val >> 32u));
 }
@@ -398,6 +435,52 @@ static NTSTATUS AppleMediaMapMmioWindow(PAPPLE_MEDIA_DEVICE_CTX dev,
     return STATUS_SUCCESS;
 }
 
+static VOID AppleMediaMapAvdSubBanksFromWindow(PAPPLE_MEDIA_DEVICE_CTX dev,
+                                               uint64_t pa,
+                                               ULONG len)
+{
+    const apple_media_avd_desc_t *avd = &dev->Soc->avd;
+    uint64_t winEnd;
+    struct {
+        uint32_t bank;
+        uint32_t off;
+        uint32_t size;
+    } subs[5];
+
+    if (len == 0u || pa > (UINT64_MAX - (uint64_t)len)) {
+        return;
+    }
+    winEnd = pa + (uint64_t)len;
+
+    subs[0].bank = APPLE_MEDIA_BANK_AVD_PIODMA; subs[0].off = avd->piodma_off; subs[0].size = avd->piodma_size;
+    subs[1].bank = APPLE_MEDIA_BANK_AVD_CODE;   subs[1].off = avd->code_off;   subs[1].size = avd->code_size;
+    subs[2].bank = APPLE_MEDIA_BANK_AVD_SRAM;   subs[2].off = avd->sram_off;   subs[2].size = avd->sram_size;
+    subs[3].bank = APPLE_MEDIA_BANK_AVD_MBOX;   subs[3].off = avd->mbox_off;   subs[3].size = avd->mbox_size;
+    subs[4].bank = APPLE_MEDIA_BANK_AVD_CTRL;   subs[4].off = avd->ctrl_off;   subs[4].size = avd->ctrl_size;
+
+    for (uint32_t s = 0u; s < 5u; ++s) {
+        uint64_t subStart;
+        uint64_t subEnd;
+        PHYSICAL_ADDRESS subPa;
+
+        if (dev->Banks[subs[s].bank].Mapped || subs[s].size == 0u) {
+            continue;
+        }
+        if (avd->aperture_base > (UINT64_MAX - (uint64_t)subs[s].off)) {
+            continue;
+        }
+        subStart = avd->aperture_base + (uint64_t)subs[s].off;
+        if (subStart > (UINT64_MAX - (uint64_t)subs[s].size)) {
+            continue;
+        }
+        subEnd = subStart + (uint64_t)subs[s].size;
+        if (subStart >= pa && subEnd <= winEnd) {
+            subPa.QuadPart = (LONGLONG)subStart;
+            (void)AppleMediaMapMmioWindow(dev, subs[s].bank, subPa, subs[s].size);
+        }
+    }
+}
+
 static NTSTATUS AppleMediaAllocPteTable(PAPPLE_MEDIA_DEVICE_CTX dev,
                                         WDFCOMMONBUFFER *outBuf,
                                         uint64_t **outVa,
@@ -440,65 +523,65 @@ NTSTATUS AppleMediaEvtDevicePrepareHardware(_In_ WDFDEVICE Device,
     count = WdfCmResourceListGetCount(ResourcesTranslated);
     for (ULONG i = 0u; i < count; ++i) {
         PCM_PARTIAL_RESOURCE_DESCRIPTOR desc = WdfCmResourceListGetDescriptor(ResourcesTranslated, i);
-        if (desc->Type == CmResourceTypeMemory) {
-            uint64_t pa = (uint64_t)desc->u.Memory.Start.QuadPart;
+        if (desc->Type == CmResourceTypeMemory || desc->Type == CmResourceTypeMemoryLarge) {
+            PHYSICAL_ADDRESS barStart = desc->u.Memory.Start;
+            uint64_t pa = (uint64_t)barStart.QuadPart;
             ULONG len   = desc->u.Memory.Length;
-            if (pa == dev->Soc->avd.aperture_base && len >= (dev->Soc->avd.ctrl_off + dev->Soc->avd.ctrl_size)) {
-                /* Slice unified AVD aperture into sub-banks matching apple_avd_desc_t */
-                PHYSICAL_ADDRESS sub;
-                sub.QuadPart = (LONGLONG)(pa + dev->Soc->avd.piodma_off);
-                (void)AppleMediaMapMmioWindow(dev, APPLE_MEDIA_BANK_AVD_PIODMA, sub, dev->Soc->avd.piodma_size);
-                sub.QuadPart = (LONGLONG)(pa + dev->Soc->avd.code_off);
-                (void)AppleMediaMapMmioWindow(dev, APPLE_MEDIA_BANK_AVD_CODE, sub, dev->Soc->avd.code_size);
-                sub.QuadPart = (LONGLONG)(pa + dev->Soc->avd.sram_off);
-                (void)AppleMediaMapMmioWindow(dev, APPLE_MEDIA_BANK_AVD_SRAM, sub, dev->Soc->avd.sram_size);
-                sub.QuadPart = (LONGLONG)(pa + dev->Soc->avd.mbox_off);
-                (void)AppleMediaMapMmioWindow(dev, APPLE_MEDIA_BANK_AVD_MBOX, sub, dev->Soc->avd.mbox_size);
-                sub.QuadPart = (LONGLONG)(pa + dev->Soc->avd.ctrl_off);
-                (void)AppleMediaMapMmioWindow(dev, APPLE_MEDIA_BANK_AVD_CTRL, sub, dev->Soc->avd.ctrl_size);
-            } else if (pa == dev->Soc->avd.dart.phys_base) {
-                (void)AppleMediaMapMmioWindow(dev, APPLE_MEDIA_BANK_DART_AVD, desc->u.Memory.Start, len);
+            if (desc->Type == CmResourceTypeMemoryLarge) {
+                ULONGLONG largeStart = 0ULL;
+                ULONGLONG largeLen = RtlCmDecodeMemIoResource(desc, &largeStart);
+                if (largeLen == 0ULL || largeLen > 0x08000000ULL) {
+                    continue;
+                }
+                pa = (uint64_t)largeStart;
+                barStart.QuadPart = (LONGLONG)largeStart;
+                len = (ULONG)largeLen;
+            }
+            if (pa == dev->Soc->avd.dart.phys_base) {
+                (void)AppleMediaMapMmioWindow(dev, APPLE_MEDIA_BANK_DART_AVD, barStart, len);
             } else if (dev->Soc->ave.reg_count >= 3u && pa == dev->Soc->ave.regs[0].phys_base) {
-                (void)AppleMediaMapMmioWindow(dev, APPLE_MEDIA_BANK_AVE_CORE, desc->u.Memory.Start, len);
+                (void)AppleMediaMapMmioWindow(dev, APPLE_MEDIA_BANK_AVE_CORE, barStart, len);
             } else if (dev->Soc->ave.reg_count >= 3u && pa == dev->Soc->ave.regs[1].phys_base) {
-                (void)AppleMediaMapMmioWindow(dev, APPLE_MEDIA_BANK_AVE_SRAM, desc->u.Memory.Start, len);
+                (void)AppleMediaMapMmioWindow(dev, APPLE_MEDIA_BANK_AVE_SRAM, barStart, len);
             } else if (dev->Soc->ave.reg_count >= 3u && pa == dev->Soc->ave.regs[2].phys_base) {
-                (void)AppleMediaMapMmioWindow(dev, APPLE_MEDIA_BANK_AVE_MBOX, desc->u.Memory.Start, len);
+                (void)AppleMediaMapMmioWindow(dev, APPLE_MEDIA_BANK_AVE_MBOX, barStart, len);
             } else if (pa == dev->Soc->ave.dart.phys_base) {
-                (void)AppleMediaMapMmioWindow(dev, APPLE_MEDIA_BANK_DART_AVE, desc->u.Memory.Start, len);
+                (void)AppleMediaMapMmioWindow(dev, APPLE_MEDIA_BANK_DART_AVE, barStart, len);
+            } else if (dev->Soc->ave.dart.cpudart_base != 0ULL && pa == dev->Soc->ave.dart.cpudart_base) {
+                (void)AppleMediaMapMmioWindow(dev, APPLE_MEDIA_BANK_DART_AVE_CPU, barStart, len);
             } else if (pa == dev->Soc->ajp.units[0].phys_base) {
-                (void)AppleMediaMapMmioWindow(dev, APPLE_MEDIA_BANK_AJP0, desc->u.Memory.Start, len);
+                (void)AppleMediaMapMmioWindow(dev, APPLE_MEDIA_BANK_AJP0, barStart, len);
             } else if (pa == dev->Soc->ajp.units[0].dart.phys_base) {
-                (void)AppleMediaMapMmioWindow(dev, APPLE_MEDIA_BANK_DART_AJP0, desc->u.Memory.Start, len);
+                (void)AppleMediaMapMmioWindow(dev, APPLE_MEDIA_BANK_DART_AJP0, barStart, len);
             } else if (dev->Soc->ajp.unit_count > 1u && pa == dev->Soc->ajp.units[1].phys_base) {
-                (void)AppleMediaMapMmioWindow(dev, APPLE_MEDIA_BANK_AJP1, desc->u.Memory.Start, len);
+                (void)AppleMediaMapMmioWindow(dev, APPLE_MEDIA_BANK_AJP1, barStart, len);
             } else if (dev->Soc->ajp.unit_count > 1u && pa == dev->Soc->ajp.units[1].dart.phys_base) {
-                (void)AppleMediaMapMmioWindow(dev, APPLE_MEDIA_BANK_DART_AJP1, desc->u.Memory.Start, len);
+                (void)AppleMediaMapMmioWindow(dev, APPLE_MEDIA_BANK_DART_AJP1, barStart, len);
             } else if (dev->Soc->ave.reg1_count >= 3u && pa == dev->Soc->ave.regs1[0].phys_base) {
-                (void)AppleMediaMapMmioWindow(dev, APPLE_MEDIA_BANK_AVE1_CORE, desc->u.Memory.Start, len);
+                (void)AppleMediaMapMmioWindow(dev, APPLE_MEDIA_BANK_AVE1_CORE, barStart, len);
             } else if (dev->Soc->ave.reg1_count >= 3u && pa == dev->Soc->ave.regs1[1].phys_base) {
-                (void)AppleMediaMapMmioWindow(dev, APPLE_MEDIA_BANK_AVE1_SRAM, desc->u.Memory.Start, len);
+                (void)AppleMediaMapMmioWindow(dev, APPLE_MEDIA_BANK_AVE1_SRAM, barStart, len);
             } else if (dev->Soc->ave.reg1_count >= 3u && pa == dev->Soc->ave.regs1[2].phys_base) {
-                (void)AppleMediaMapMmioWindow(dev, APPLE_MEDIA_BANK_AVE1_MBOX, desc->u.Memory.Start, len);
+                (void)AppleMediaMapMmioWindow(dev, APPLE_MEDIA_BANK_AVE1_MBOX, barStart, len);
             } else if (dev->Soc->ave.dart1.phys_base != 0ULL && pa == dev->Soc->ave.dart1.phys_base) {
-                (void)AppleMediaMapMmioWindow(dev, APPLE_MEDIA_BANK_DART_AVE1, desc->u.Memory.Start, len);
+                (void)AppleMediaMapMmioWindow(dev, APPLE_MEDIA_BANK_DART_AVE1, barStart, len);
             } else if (dev->Soc->apr.present && pa == dev->Soc->apr.reg0_base) {
-                (void)AppleMediaMapMmioWindow(dev, APPLE_MEDIA_BANK_APR0, desc->u.Memory.Start, len);
+                (void)AppleMediaMapMmioWindow(dev, APPLE_MEDIA_BANK_APR0, barStart, len);
             } else if (dev->Soc->apr.present && pa == dev->Soc->apr.reg1_base) {
-                (void)AppleMediaMapMmioWindow(dev, APPLE_MEDIA_BANK_APR0_CTRL, desc->u.Memory.Start, len);
+                (void)AppleMediaMapMmioWindow(dev, APPLE_MEDIA_BANK_APR0_CTRL, barStart, len);
             } else if (dev->Soc->apr.present && pa == dev->Soc->apr.dart.phys_base) {
-                (void)AppleMediaMapMmioWindow(dev, APPLE_MEDIA_BANK_DART_APR0, desc->u.Memory.Start, len);
+                (void)AppleMediaMapMmioWindow(dev, APPLE_MEDIA_BANK_DART_APR0, barStart, len);
             } else if (dev->Soc->apr.present && dev->Soc->apr.engine_count > 1u &&
                        pa == dev->Soc->apr.apr1_reg0_base) {
-                (void)AppleMediaMapMmioWindow(dev, APPLE_MEDIA_BANK_APR1, desc->u.Memory.Start, len);
+                (void)AppleMediaMapMmioWindow(dev, APPLE_MEDIA_BANK_APR1, barStart, len);
             } else if (dev->Soc->apr.present && dev->Soc->apr.engine_count > 1u &&
                        pa == dev->Soc->apr.apr1_reg1_base) {
-                (void)AppleMediaMapMmioWindow(dev, APPLE_MEDIA_BANK_APR1_CTRL, desc->u.Memory.Start, len);
+                (void)AppleMediaMapMmioWindow(dev, APPLE_MEDIA_BANK_APR1_CTRL, barStart, len);
             } else if (dev->Soc->apr.present && dev->Soc->apr.engine_count > 1u &&
                        pa == dev->Soc->apr.dart1.phys_base) {
-                (void)AppleMediaMapMmioWindow(dev, APPLE_MEDIA_BANK_DART_APR1, desc->u.Memory.Start, len);
+                (void)AppleMediaMapMmioWindow(dev, APPLE_MEDIA_BANK_DART_APR1, barStart, len);
             } else if (pa == dev->Soc->pmgr_base) {
-                (void)AppleMediaMapMmioWindow(dev, APPLE_MEDIA_BANK_PMGR, desc->u.Memory.Start, len);
+                (void)AppleMediaMapMmioWindow(dev, APPLE_MEDIA_BANK_PMGR, barStart, len);
                 if (!dev->Banks[APPLE_MEDIA_BANK_PMGR_VENC].Mapped &&
                     dev->Soc->pmgr_venc_base > pa &&
                     (dev->Soc->pmgr_venc_base - pa) < (uint64_t)len) {
@@ -509,25 +592,79 @@ NTSTATUS AppleMediaEvtDevicePrepareHardware(_In_ WDFDEVICE Device,
                     (void)AppleMediaMapMmioWindow(dev, APPLE_MEDIA_BANK_PMGR_VENC, vencPa, vencLen);
                 }
             } else if (pa == dev->Soc->pmgr_venc_base) {
-                (void)AppleMediaMapMmioWindow(dev, APPLE_MEDIA_BANK_PMGR_VENC, desc->u.Memory.Start, len);
+                (void)AppleMediaMapMmioWindow(dev, APPLE_MEDIA_BANK_PMGR_VENC, barStart, len);
             } else if (dev->Soc->pmgr_sys_base != 0ULL && pa == dev->Soc->pmgr_sys_base) {
-                (void)AppleMediaMapMmioWindow(dev, APPLE_MEDIA_BANK_PMGR_SYS, desc->u.Memory.Start, len);
+                (void)AppleMediaMapMmioWindow(dev, APPLE_MEDIA_BANK_PMGR_SYS, barStart, len);
+            } else {
+                /*
+                 * Map AVD sub-banks (PIODMA, CODE, SRAM, MBOX, CTRL) from either a
+                 * unified AVD aperture OR ACPI split BARs around DART-AVD (e.g.
+                 * T8132 BAR[2] 0x3A1040000+0x3C4000, T8112 BAR[2] 0x269014000+0x3F0000).
+                 */
+                AppleMediaMapAvdSubBanksFromWindow(dev, pa, len);
             }
             memIdx++;
         } else if (desc->Type == CmResourceTypeInterrupt && dev->InterruptCount < APPLE_MEDIA_MAX_WDF_IRQS) {
+            PCM_PARTIAL_RESOURCE_DESCRIPTOR rawDesc = WdfCmResourceListGetDescriptor(ResourcesRaw, i);
             WDF_INTERRUPT_CONFIG icfg;
             WDF_INTERRUPT_CONFIG_INIT(&icfg, AppleMediaEvtInterruptIsr, AppleMediaEvtInterruptDpc);
-            icfg.InterruptRaw        = WdfCmResourceListGetDescriptor(ResourcesRaw, i);
+            icfg.InterruptRaw        = rawDesc;
             icfg.InterruptTranslated = desc;
             status = WdfInterruptCreate(Device, &icfg, WDF_NO_OBJECT_ATTRIBUTES,
                                         &dev->Interrupts[dev->InterruptCount]);
             if (!NT_SUCCESS(status)) {
                 return status;
             }
+            dev->InterruptRawVectors[dev->InterruptCount] = (rawDesc != NULL) ? rawDesc->u.Interrupt.Vector : 0u;
+            dev->InterruptEngineMask[dev->InterruptCount] = 0u;
             dev->InterruptCount++;
         }
     }
     UNREFERENCED_PARAMETER(memIdx);
+
+    /* Assign strictly disjoint engine ownership across connected WDFINTERRUPTs (SPI 719=AVD, 720=AVE, 721=AJP/APR) */
+    if (dev->InterruptCount == 1u) {
+        dev->InterruptEngineMask[0] = APPLE_MEDIA_IRQ_ENG_ALL;
+    } else if (dev->InterruptCount == 2u) {
+        dev->InterruptEngineMask[0] = APPLE_MEDIA_IRQ_ENG_AVD;
+        dev->InterruptEngineMask[1] = APPLE_MEDIA_IRQ_ENG_AVE | APPLE_MEDIA_IRQ_ENG_AJP | APPLE_MEDIA_IRQ_ENG_APR;
+    } else if (dev->InterruptCount >= 3u) {
+        uint32_t covered = 0u;
+        for (ULONG k = 0u; k < dev->InterruptCount; ++k) {
+            ULONG vec = dev->InterruptRawVectors[k];
+            if (vec == 719u) {
+                dev->InterruptEngineMask[k] = APPLE_MEDIA_IRQ_ENG_AVD;
+            } else if (vec == 720u) {
+                dev->InterruptEngineMask[k] = APPLE_MEDIA_IRQ_ENG_AVE;
+            } else if (vec == 721u) {
+                dev->InterruptEngineMask[k] = APPLE_MEDIA_IRQ_ENG_AJP;
+                if (dev->InterruptCount == 3u) {
+                    dev->InterruptEngineMask[k] |= APPLE_MEDIA_IRQ_ENG_APR;
+                }
+            }
+            covered |= dev->InterruptEngineMask[k];
+        }
+        if (dev->InterruptCount >= 4u && (covered & APPLE_MEDIA_IRQ_ENG_APR) == 0u) {
+            for (ULONG k = 0u; k < dev->InterruptCount; ++k) {
+                if (dev->InterruptEngineMask[k] == 0u) {
+                    dev->InterruptEngineMask[k] = APPLE_MEDIA_IRQ_ENG_APR;
+                    covered |= APPLE_MEDIA_IRQ_ENG_APR;
+                    break;
+                }
+            }
+        }
+        if (covered != APPLE_MEDIA_IRQ_ENG_ALL) {
+            RtlZeroMemory(dev->InterruptEngineMask, sizeof(dev->InterruptEngineMask));
+            dev->InterruptEngineMask[0] = APPLE_MEDIA_IRQ_ENG_AVD;
+            dev->InterruptEngineMask[1] = APPLE_MEDIA_IRQ_ENG_AVE;
+            if (dev->InterruptCount >= 4u) {
+                dev->InterruptEngineMask[2] = APPLE_MEDIA_IRQ_ENG_AJP;
+                dev->InterruptEngineMask[3] = APPLE_MEDIA_IRQ_ENG_APR;
+            } else {
+                dev->InterruptEngineMask[2] = APPLE_MEDIA_IRQ_ENG_AJP | APPLE_MEDIA_IRQ_ENG_APR;
+            }
+        }
+    }
 
     status = AppleMediaAllocPteTable(dev, &dev->AvdPteBuf, &avdPte, &avdL1);
     if (!NT_SUCCESS(status)) {
@@ -552,37 +689,32 @@ NTSTATUS AppleMediaEvtDevicePrepareHardware(_In_ WDFDEVICE Device,
         }
     }
 
-    ops.ctx     = dev;
-    ops.read32  = AppleMediaMmioRead32;
-    ops.write32 = AppleMediaMmioWrite32;
-    ops.read64  = AppleMediaMmioRead64;
-    ops.write64 = AppleMediaMmioWrite64;
-    ops.udelay  = AppleMediaUdelay;
+    ops.ctx            = dev;
+    ops.read32         = AppleMediaMmioRead32;
+    ops.write32        = AppleMediaMmioWrite32;
+    ops.read64         = AppleMediaMmioRead64;
+    ops.write64        = AppleMediaMmioWrite64;
+    ops.udelay         = AppleMediaUdelay;
+    ops.is_bank_mapped = AppleMediaMmioIsBankMapped;
 
-    (void)apple_avd_init(&dev->Avd, dev->Soc, &ops, avdPte, APPLE_MEDIA_DART_PTE_PAGES, avdL1);
-    (void)apple_ave_init(&dev->Ave, dev->Soc, &ops, avePte, APPLE_MEDIA_DART_PTE_PAGES, aveL1);
-    (void)apple_ajp_init(&dev->Ajp, dev->Soc, &ops,
-                         ajp0Pte, APPLE_MEDIA_DART_PTE_PAGES, ajp0L1,
-                         ajp1Pte, APPLE_MEDIA_DART_PTE_PAGES, ajp1L1);
+    dev->AvdInited = (apple_avd_init(&dev->Avd, dev->Soc, &ops,
+                                     avdPte, APPLE_MEDIA_DART_PTE_PAGES, avdL1) == APPLE_MEDIA_OK) ? TRUE : FALSE;
+    dev->AveInited = (apple_ave_init(&dev->Ave, dev->Soc, &ops,
+                                     avePte, APPLE_MEDIA_DART_PTE_PAGES, aveL1) == APPLE_MEDIA_OK) ? TRUE : FALSE;
+    dev->AjpInited = (apple_ajp_init(&dev->Ajp, dev->Soc, &ops,
+                                     ajp0Pte, APPLE_MEDIA_DART_PTE_PAGES, ajp0L1,
+                                     ajp1Pte, APPLE_MEDIA_DART_PTE_PAGES, ajp1L1) == APPLE_MEDIA_OK) ? TRUE : FALSE;
+    dev->AprInited = FALSE;
     if (dev->Soc->apr.present) {
-        (void)apple_apr_init(&dev->Apr, dev->Soc, &ops, aprPte, APPLE_MEDIA_DART_PTE_PAGES, aprL1);
+        dev->AprInited = (apple_apr_init(&dev->Apr, dev->Soc, &ops,
+                                         aprPte, APPLE_MEDIA_DART_PTE_PAGES, aprL1) == APPLE_MEDIA_OK) ? TRUE : FALSE;
     }
-    if (dev->Soc->ave.firmware_preloaded && dev->Banks[APPLE_MEDIA_BANK_AVE_SRAM].Mapped) {
-        uint64_t sramPa  = (uint64_t)dev->Banks[APPLE_MEDIA_BANK_AVE_SRAM].Pa.QuadPart;
-        uint64_t sramLen = (uint64_t)dev->Banks[APPLE_MEDIA_BANK_AVE_SRAM].Length;
-        uint64_t halfLen = (sramLen / 2ULL) & ~AMED_DART_PAGE_MASK;
-        if (halfLen >= APPLE_MEDIA_PAGE_SIZE && (sramPa & AMED_DART_PAGE_MASK) == 0ULL) {
-            ave_fw_segment_t textSeg;
-            ave_fw_segment_t dataSeg;
-            textSeg.phys_addr  = sramPa;
-            textSeg.iova_addr  = sramPa;
-            textSeg.size_bytes = halfLen;
-            dataSeg.phys_addr  = sramPa + halfLen;
-            dataSeg.iova_addr  = sramPa + halfLen;
-            dataSeg.size_bytes = halfLen;
-            (void)apple_ave_set_preloaded_fw(&dev->Ave, &textSeg, &dataSeg);
-        }
-    }
+    /*
+     * AVE2 preloaded firmware (__TEXT;__DATA) resides in iBoot-reserved DRAM
+     * carveouts mapped through dart-ave CPUDART, NOT in AVE_SRAM. Leave
+     * dev->Ave.fw_verified = false until real EL2-verified firmware segments
+     * are supplied so D0Entry fails closed without releasing ASC CPU reset.
+     */
     return STATUS_SUCCESS;
 }
 
@@ -599,6 +731,15 @@ NTSTATUS AppleMediaEvtDeviceReleaseHardware(_In_ WDFDEVICE Device,
             dev->Buffers[i].InUse = FALSE;
         }
     }
+    if (dev->AvdPteBuf != NULL)  { WdfObjectDelete(dev->AvdPteBuf);  dev->AvdPteBuf  = NULL; }
+    if (dev->AvePteBuf != NULL)  { WdfObjectDelete(dev->AvePteBuf);  dev->AvePteBuf  = NULL; }
+    if (dev->Ajp0PteBuf != NULL) { WdfObjectDelete(dev->Ajp0PteBuf); dev->Ajp0PteBuf = NULL; }
+    if (dev->Ajp1PteBuf != NULL) { WdfObjectDelete(dev->Ajp1PteBuf); dev->Ajp1PteBuf = NULL; }
+    if (dev->AprPteBuf != NULL)  { WdfObjectDelete(dev->AprPteBuf);  dev->AprPteBuf  = NULL; }
+    dev->AvdInited = FALSE;
+    dev->AveInited = FALSE;
+    dev->AjpInited = FALSE;
+    dev->AprInited = FALSE;
     for (uint32_t b = 0u; b < APPLE_MEDIA_MAX_MMIO_BANKS; ++b) {
         if (dev->Banks[b].Mapped && dev->Banks[b].Va != NULL) {
             MmUnmapIoSpace(dev->Banks[b].Va, dev->Banks[b].Length);
@@ -619,19 +760,24 @@ NTSTATUS AppleMediaEvtDeviceD0Entry(_In_ WDFDEVICE Device, _In_ WDF_POWER_DEVICE
     dev->AjpReady = FALSE;
     dev->AprReady = FALSE;
 
-    if (dev->Banks[APPLE_MEDIA_BANK_AVD_CTRL].Mapped &&
+    if (dev->AvdInited &&
+        dev->Banks[APPLE_MEDIA_BANK_AVD_PIODMA].Mapped &&
+        dev->Banks[APPLE_MEDIA_BANK_AVD_CODE].Mapped &&
         dev->Banks[APPLE_MEDIA_BANK_AVD_MBOX].Mapped &&
-        dev->Banks[APPLE_MEDIA_BANK_DART_AVD].Mapped) {
+        dev->Banks[APPLE_MEDIA_BANK_AVD_CTRL].Mapped &&
+        dev->Banks[APPLE_MEDIA_BANK_DART_AVD].Mapped &&
+        apple_media_dart_probe_hw(&dev->Avd.dart) == APPLE_MEDIA_OK) {
         if (apple_avd_power_on(&dev->Avd) == APPLE_MEDIA_OK) {
-            if (dev->Banks[APPLE_MEDIA_BANK_AVD_CODE].Mapped) {
-                /*
-                 * Preserve preloaded CM3 vector table if EL2 already populated AVD_CODE;
-                 * otherwise load a clean-room ARMv7-M WFI bootstrap vector so CM3
-                 * transitions cleanly out of APPLE_AVD_STATE_POWERED -> READY.
-                 */
-                uint32_t cm3Fw[16];
-                uint32_t w0 = AppleMediaMmioRead32(dev, APPLE_MEDIA_BANK_AVD_CODE, 0u);
-                if (w0 != 0u && w0 != 0xFFFFFFFFu) {
+            /*
+             * Preserve preloaded CM3 vector table if EL2 already populated AVD_CODE;
+             * fail closed if AVD_CODE reads 0xFFFFFFFF (dead/unpowered bus);
+             * otherwise load a clean-room ARMv7-M WFI bootstrap vector so CM3
+             * transitions cleanly out of APPLE_AVD_STATE_POWERED -> READY.
+             */
+            uint32_t cm3Fw[16];
+            uint32_t w0 = AppleMediaMmioRead32(dev, APPLE_MEDIA_BANK_AVD_CODE, 0u);
+            if (w0 != 0xFFFFFFFFu) {
+                if (w0 != 0u) {
                     for (uint32_t i = 0u; i < 16u; ++i) {
                         cm3Fw[i] = AppleMediaMmioRead32(dev, APPLE_MEDIA_BANK_AVD_CODE, i * 4u);
                     }
@@ -643,46 +789,41 @@ NTSTATUS AppleMediaEvtDeviceD0Entry(_In_ WDFDEVICE Device, _In_ WDF_POWER_DEVICE
                     cm3Fw[3] = 0xE7FEE7FEu; /* B .; B . */
                 }
                 if (apple_avd_load_cm3_firmware(&dev->Avd, cm3Fw, 16u) == APPLE_MEDIA_OK) {
-                    dev->AvdReady = (dev->Avd.state == APPLE_AVD_STATE_READY);
+                    dev->AvdReady = (dev->Avd.state == APPLE_AVD_STATE_READY) ? TRUE : FALSE;
                 }
             }
         }
     }
 
-    if (dev->Banks[APPLE_MEDIA_BANK_AVE_CORE].Mapped &&
+    if (dev->AveInited &&
+        dev->Banks[APPLE_MEDIA_BANK_AVE_CORE].Mapped &&
         dev->Banks[APPLE_MEDIA_BANK_AVE_MBOX].Mapped &&
-        dev->Banks[APPLE_MEDIA_BANK_DART_AVE].Mapped) {
-        if (dev->Soc->ave.firmware_preloaded && !dev->Ave.fw_verified &&
-            dev->Banks[APPLE_MEDIA_BANK_AVE_SRAM].Mapped) {
-            uint64_t sramPa  = (uint64_t)dev->Banks[APPLE_MEDIA_BANK_AVE_SRAM].Pa.QuadPart;
-            uint64_t sramLen = (uint64_t)dev->Banks[APPLE_MEDIA_BANK_AVE_SRAM].Length;
-            uint64_t halfLen = (sramLen / 2ULL) & ~AMED_DART_PAGE_MASK;
-            if (halfLen >= APPLE_MEDIA_PAGE_SIZE && (sramPa & AMED_DART_PAGE_MASK) == 0ULL) {
-                ave_fw_segment_t textSeg;
-                ave_fw_segment_t dataSeg;
-                textSeg.phys_addr  = sramPa;
-                textSeg.iova_addr  = sramPa;
-                textSeg.size_bytes = halfLen;
-                dataSeg.phys_addr  = sramPa + halfLen;
-                dataSeg.iova_addr  = sramPa + halfLen;
-                dataSeg.size_bytes = halfLen;
-                (void)apple_ave_set_preloaded_fw(&dev->Ave, &textSeg, &dataSeg);
-            }
-        }
+        dev->Banks[APPLE_MEDIA_BANK_DART_AVE].Mapped &&
+        (!dev->Soc->ave.firmware_preloaded || dev->Ave.fw_verified) &&
+        apple_media_dart_probe_hw(&dev->Ave.dart) == APPLE_MEDIA_OK) {
         if (apple_ave_power_on_and_boot(&dev->Ave) == APPLE_MEDIA_OK) {
-            dev->AveReady = (dev->Ave.state == APPLE_AVE_STATE_READY);
+            dev->AveReady = (dev->Ave.state == APPLE_AVE_STATE_READY) ? TRUE : FALSE;
         }
     }
 
-    if (dev->Banks[APPLE_MEDIA_BANK_AJP0].Mapped &&
-        dev->Banks[APPLE_MEDIA_BANK_DART_AJP0].Mapped) {
-        dev->AjpReady = (apple_ajp_power_on(&dev->Ajp) == APPLE_MEDIA_OK);
+    if (dev->AjpInited &&
+        dev->Banks[APPLE_MEDIA_BANK_AJP0].Mapped &&
+        dev->Banks[APPLE_MEDIA_BANK_DART_AJP0].Mapped &&
+        apple_media_dart_probe_hw(&dev->Ajp.units[0].dart) == APPLE_MEDIA_OK) {
+        if (dev->Ajp.unit_count > 1u &&
+            (!dev->Banks[APPLE_MEDIA_BANK_AJP1].Mapped ||
+             !dev->Banks[APPLE_MEDIA_BANK_DART_AJP1].Mapped ||
+             apple_media_dart_probe_hw(&dev->Ajp.units[1].dart) != APPLE_MEDIA_OK)) {
+            dev->Ajp.unit_count = 1u;
+        }
+        dev->AjpReady = (apple_ajp_power_on(&dev->Ajp) == APPLE_MEDIA_OK) ? TRUE : FALSE;
     }
 
-    if (dev->Soc->apr.present &&
+    if (dev->Soc->apr.present && dev->AprInited &&
         dev->Banks[APPLE_MEDIA_BANK_APR0].Mapped &&
-        dev->Banks[APPLE_MEDIA_BANK_DART_APR0].Mapped) {
-        dev->AprReady = (apple_apr_power_on(&dev->Apr) == APPLE_MEDIA_OK);
+        dev->Banks[APPLE_MEDIA_BANK_DART_APR0].Mapped &&
+        apple_media_dart_probe_hw(&dev->Apr.dart) == APPLE_MEDIA_OK) {
+        dev->AprReady = (apple_apr_power_on(&dev->Apr) == APPLE_MEDIA_OK) ? TRUE : FALSE;
     }
     return STATUS_SUCCESS;
 }
@@ -690,24 +831,56 @@ NTSTATUS AppleMediaEvtDeviceD0Entry(_In_ WDFDEVICE Device, _In_ WDF_POWER_DEVICE
 NTSTATUS AppleMediaEvtDeviceD0Exit(_In_ WDFDEVICE Device, _In_ WDF_POWER_DEVICE_STATE TargetState)
 {
     PAPPLE_MEDIA_DEVICE_CTX dev = AppleMediaGetContext(Device);
+    BOOLEAN wasAvd;
+    BOOLEAN wasAve;
+    BOOLEAN wasAjp;
+    BOOLEAN wasApr;
     UNREFERENCED_PARAMETER(TargetState);
 
-    if (dev->AvdReady) {
+    WdfSpinLockAcquire(dev->Lock);
+    wasAvd = dev->AvdReady;
+    wasAve = dev->AveReady;
+    wasAjp = dev->AjpReady;
+    wasApr = dev->AprReady;
+
+    /* Clear *Ready flags under each interrupt's DIRQL spinlock before gating PMGR clocks */
+    for (ULONG k = 0u; k < dev->InterruptCount; ++k) {
+        if (dev->Interrupts[k] != NULL) {
+            uint32_t mask = dev->InterruptEngineMask[k];
+            WdfInterruptAcquireLock(dev->Interrupts[k]);
+            if ((mask & APPLE_MEDIA_IRQ_ENG_AVD) != 0u) {
+                dev->AvdReady = FALSE;
+            }
+            if ((mask & APPLE_MEDIA_IRQ_ENG_AVE) != 0u) {
+                dev->AveReady = FALSE;
+            }
+            if ((mask & APPLE_MEDIA_IRQ_ENG_AJP) != 0u) {
+                dev->AjpReady = FALSE;
+            }
+            if ((mask & APPLE_MEDIA_IRQ_ENG_APR) != 0u) {
+                dev->AprReady = FALSE;
+            }
+            WdfInterruptReleaseLock(dev->Interrupts[k]);
+        }
+    }
+    dev->AvdReady = FALSE;
+    dev->AveReady = FALSE;
+    dev->AjpReady = FALSE;
+    dev->AprReady = FALSE;
+
+    if (wasAvd) {
         (void)apple_avd_power_off(&dev->Avd);
-        dev->AvdReady = FALSE;
     }
-    if (dev->AveReady) {
+    if (wasAve) {
         (void)apple_ave_power_off(&dev->Ave);
-        dev->AveReady = FALSE;
     }
-    if (dev->AjpReady) {
+    if (wasAjp) {
         (void)apple_ajp_power_off(&dev->Ajp);
-        dev->AjpReady = FALSE;
     }
-    if (dev->AprReady) {
+    if (wasApr) {
         (void)apple_apr_power_off(&dev->Apr);
-        dev->AprReady = FALSE;
     }
+    WdfSpinLockRelease(dev->Lock);
     return STATUS_SUCCESS;
 }
 
@@ -715,14 +888,60 @@ NTSTATUS AppleMediaEvtDeviceD0Exit(_In_ WDFDEVICE Device, _In_ WDF_POWER_DEVICE_
  * Interrupt Service Routine & Deferred Procedure Call
  * ========================================================================== */
 
+static uint32_t AppleMediaFindInterruptMask(PAPPLE_MEDIA_DEVICE_CTX dev, WDFINTERRUPT Interrupt)
+{
+    if (dev == NULL || Interrupt == NULL) {
+        return 0u;
+    }
+    for (ULONG k = 0u; k < dev->InterruptCount && k < APPLE_MEDIA_MAX_WDF_IRQS; ++k) {
+        if (dev->Interrupts[k] == Interrupt) {
+            return dev->InterruptEngineMask[k];
+        }
+    }
+    return 0u;
+}
+
 BOOLEAN AppleMediaEvtInterruptIsr(_In_ WDFINTERRUPT Interrupt, _In_ ULONG MessageID)
 {
     PAPPLE_MEDIA_DEVICE_CTX dev = AppleMediaGetContext(WdfInterruptGetDevice(Interrupt));
+    uint32_t mask = AppleMediaFindInterruptMask(dev, Interrupt);
+    BOOLEAN claimed = FALSE;
     UNREFERENCED_PARAMETER(MessageID);
 
-    if (!dev->AvdReady && !dev->AveReady && !dev->AjpReady && !dev->AprReady) {
+    if (mask == 0u) {
         return FALSE;
     }
+
+    /* Acknowledge and mask all asserting engine IRQ lines at DIRQL BEFORE queuing DPC,
+     * preventing infinite re-fire storms on level-triggered GIC SPIs (719/720/721). */
+    if ((mask & APPLE_MEDIA_IRQ_ENG_AVD) != 0u && dev->AvdReady) {
+        if (apple_avd_ack_and_mask_irq(&dev->Avd)) {
+            claimed = TRUE;
+        }
+    }
+    if ((mask & APPLE_MEDIA_IRQ_ENG_AVE) != 0u && dev->AveReady) {
+        if (apple_ave_ack_irq(&dev->Ave)) {
+            claimed = TRUE;
+        }
+    }
+    if ((mask & APPLE_MEDIA_IRQ_ENG_AJP) != 0u && dev->AjpReady) {
+        for (uint32_t u = 0u; u < dev->Ajp.unit_count; ++u) {
+            if (apple_ajp_ack_and_mask_irq(&dev->Ajp, u)) {
+                claimed = TRUE;
+            }
+        }
+    }
+    if ((mask & APPLE_MEDIA_IRQ_ENG_APR) != 0u && dev->AprReady) {
+        if (apple_apr_ack_and_mask_irq(&dev->Apr)) {
+            claimed = TRUE;
+        }
+    }
+
+    if (!claimed) {
+        return FALSE;
+    }
+
+    KeMemoryBarrier();
     WdfInterruptQueueDpcForIsr(Interrupt);
     return TRUE;
 }
@@ -730,26 +949,32 @@ BOOLEAN AppleMediaEvtInterruptIsr(_In_ WDFINTERRUPT Interrupt, _In_ ULONG Messag
 VOID AppleMediaEvtInterruptDpc(_In_ WDFINTERRUPT Interrupt, _In_ WDFOBJECT AssociatedObject)
 {
     PAPPLE_MEDIA_DEVICE_CTX dev = AppleMediaGetContext(AssociatedObject);
+    uint32_t mask = AppleMediaFindInterruptMask(dev, Interrupt);
     uint32_t completed = 0u;
     bool ajp_done = false;
     bool apr_done = false;
-    UNREFERENCED_PARAMETER(Interrupt);
+
+    if (mask == 0u) {
+        return;
+    }
 
     WdfSpinLockAcquire(dev->Lock);
-    if (dev->AvdReady) {
+    WdfInterruptAcquireLock(Interrupt);
+    if ((mask & APPLE_MEDIA_IRQ_ENG_AVD) != 0u && dev->AvdReady) {
         (void)apple_avd_handle_irq(&dev->Avd, &completed);
     }
-    if (dev->AveReady) {
+    if ((mask & APPLE_MEDIA_IRQ_ENG_AVE) != 0u && dev->AveReady) {
         (void)apple_ave_handle_irq(&dev->Ave, &completed);
     }
-    if (dev->AjpReady) {
+    if ((mask & APPLE_MEDIA_IRQ_ENG_AJP) != 0u && dev->AjpReady) {
         for (uint32_t u = 0u; u < dev->Ajp.unit_count; ++u) {
             (void)apple_ajp_handle_irq(&dev->Ajp, u, &ajp_done);
         }
     }
-    if (dev->AprReady) {
+    if ((mask & APPLE_MEDIA_IRQ_ENG_APR) != 0u && dev->AprReady) {
         (void)apple_apr_handle_irq(&dev->Apr, &apr_done);
     }
+    WdfInterruptReleaseLock(Interrupt);
     WdfSpinLockRelease(dev->Lock);
 }
 
@@ -1207,12 +1432,16 @@ VOID AppleMediaEvtIoDeviceControl(_In_ WDFQUEUE Queue,
                     } else {
                         apple_media_dart_t *dart = &dev->Avd.dart;
                         uint32_t sid = 0u;
+                        BOOLEAN engReady = dev->AvdReady;
                         if (s->Engine == APPLE_MEDIA_ENGINE_AVE) {
                             dart = &dev->Ave.dart;
+                            engReady = dev->AveReady;
                         } else if (s->Engine == APPLE_MEDIA_ENGINE_AJP) {
                             dart = &dev->Ajp.units[0].dart;
+                            engReady = dev->AjpReady;
                         } else if (s->Engine == APPLE_MEDIA_ENGINE_APR) {
                             dart = &dev->Apr.dart;
+                            engReady = dev->AprReady;
                             if (dev->Soc->apr.dart.active_sid_count > 0u) {
                                 sid = dev->Soc->apr.dart.active_sids[0];
                             }
@@ -1220,8 +1449,12 @@ VOID AppleMediaEvtIoDeviceControl(_In_ WDFQUEUE Queue,
                             sid = AVD_DART_SID_ADSBUF;
                         }
 
-                        mst = apple_media_dart_map(dart, sid, (uint64_t)pa.QuadPart,
-                                                   aligned_sz, AMED_DART_PROT_RW, &iova);
+                        if (!engReady) {
+                            mst = APPLE_MEDIA_ERR_NO_HW;
+                        } else {
+                            mst = apple_media_dart_map(dart, sid, (uint64_t)pa.QuadPart,
+                                                       aligned_sz, AMED_DART_PROT_RW, &iova);
+                        }
                         if (mst == APPLE_MEDIA_OK && s->Engine == APPLE_MEDIA_ENGINE_AJP &&
                             dev->Ajp.unit_count > 1u) {
                             mst = apple_media_dart_map(&dev->Ajp.units[1].dart, sid,

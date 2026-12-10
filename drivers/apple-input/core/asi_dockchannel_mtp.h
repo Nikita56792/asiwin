@@ -351,6 +351,48 @@ asi_status_t asi_real_dc_tx_write_packet(const asi_mmio_ops_t *mmio,
                                          size_t pkt_len);
 
 /*
+ * Detect an unready or zero-stubbed DockChannel MTP transport (e.g., MTP=0 base boot
+ * where TX_FREE == 0 and RX_COUNT == 0 with zero prior RX or LED TX activity) so
+ * periodic LED sync suppresses error/registry-write churn while staying ready for
+ * late MTP activation.
+ */
+static inline bool asi_real_dc_is_unready_stub(uint32_t tx_free,
+                                               uint32_t rx_count,
+                                               uint32_t rx_packets,
+                                               uint32_t led_tx_count)
+{
+    return (tx_free == 0u || tx_free == 0xFFFFFFFFu) &&
+           (rx_count == 0u || rx_count == 0xFFFFFFFFu) &&
+           rx_packets == 0u &&
+           led_tx_count == 0u;
+}
+
+/*
+ * Bounded exponential retry backoff (in ms) for DockChannel LED TX failures so a
+ * saturated or stalled FIFO backs off smoothly instead of spinning at 10 Hz.
+ */
+static inline uint64_t asi_real_dc_led_retry_backoff_ms(uint32_t consec_errors,
+                                                        uint64_t base_ms,
+                                                        uint64_t max_ms)
+{
+    uint32_t shift;
+    uint64_t backoff;
+
+    if (base_ms == 0ULL || max_ms == 0ULL) {
+        return 0ULL;
+    }
+    if (base_ms >= max_ms) {
+        return max_ms;
+    }
+    shift = (consec_errors > 1u) ? (consec_errors - 1u) : 0u;
+    if (shift > 10u) {
+        shift = 10u;
+    }
+    backoff = base_ms << shift;
+    return (backoff > max_ms || backoff < base_ms) ? max_ms : backoff;
+}
+
+/*
  * Non-blocking streaming real DockChannel-HID RX packet reassembler.
  * Reassembles split/partial FIFO chunks with zero busy-waiting and slides
  * byte-by-byte on corrupt headers instead of flushing in-flight packets.

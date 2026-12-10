@@ -145,7 +145,7 @@ static void test_fw_queues_and_doorbell(void) {
                               t6041->rtkit_private_vm_base + 0x20000ULL,
                               NULL, fwctrl_ring, 16u, 0u, NULL, NULL, NULL) == AGX_FW_OK);
 
-    /* Submit fence 10 on TA (T6041 ascwrap-v6 doorbell at 0x28A608840) */
+    /* Submit fence 10 on TA (T6041 ascwrap-v6 A2I_SEND0=0x8800 / A2I_SEND1=0x8808) */
     agx_fw_work_desc_t w_ta = {
         .channel              = AGX_FW_CHAN_TA,
         .context_id           = 7u,
@@ -161,10 +161,12 @@ static void test_fw_queues_and_doorbell(void) {
     CHECK(r_ta.hw_stamp == AGX_FW_STAMP_STRIDE);
     CHECK(r_ta.ring_slot_index == 0u && r_ta.new_cpu_wptr == 1u);
     CHECK(ta_ring[0] == 0x200000000ULL && ta_wptr == 1u);
-    CHECK(r_ta.doorbell_mmio_addr == 0x28A600000ULL + AGX_ASC_V6_DOORBELL_OFF);
+    CHECK(AGX_ASC_V6_DOORBELL_OFF == AGX_ASC_INBOX1_OFF);
+    CHECK(r_ta.doorbell_mmio_addr == 0x28A600000ULL + AGX_ASC_INBOX1_OFF);
     CHECK(mock.write64_count == 2u);
     CHECK(mock.last_addrs[0] == 0x28A600000ULL + AGX_ASC_INBOX0_OFF);
-    CHECK(mock.last_addrs[1] == 0x28A600000ULL + AGX_ASC_V6_DOORBELL_OFF);
+    CHECK(mock.last_addrs[1] == 0x28A600000ULL + AGX_ASC_INBOX1_OFF);
+    CHECK(mock.last_vals[1] == (uint64_t)AGX_ASC_EP_DOORBELL);
     /* Verify 48-byte RunCommand header encodes G16X V15_X schema + chip_id 0x6041 */
     CHECK(get_le32(r_ta.run_msg + 0x00u) == (((uint32_t)AGX_FW_SCHEMA_V15_X << 16u) | AGX_FW_CHAN_TA));
     CHECK(get_le32(r_ta.run_msg + 0x20u) == 0x6041u);
@@ -2687,6 +2689,98 @@ static void test_multichild_vidpn_hpd_promotion_hdr_and_audio(void) {
         CHECK(st3.connected && st3.active && st3.width == 1920u && st3.refresh_hz == 120u);
 
         free(fw);
+    }
+
+    /* Live Mac16,13 M4 T8132 (G16G) ascwrap-v6 doorbell & 42-bit DRAM bridge PA verification */
+    {
+        const agx_hw_profile_t *t8132 = agx_hw_profile_by_id(AGX_PROFILE_G16G_T8132);
+        CHECK(t8132 != NULL);
+
+        mock_asc_mmio_t m4_mock;
+        memset(&m4_mock, 0, sizeof(m4_mock));
+        agx_asc_mmio_ops_t m4_ops = {
+            .ctx             = &m4_mock,
+            .read32          = mock_asc_read32,
+            .write32         = NULL,
+            .write64         = mock_asc_write64,
+            .memory_barrier  = mock_asc_barrier,
+            .quiesce_pipes   = mock_asc_quiesce,
+            .resume_firmware = mock_asc_resume
+        };
+        agx_fw_queue_mgr_t *m4_fw =
+            (agx_fw_queue_mgr_t *)calloc(1u, sizeof(agx_fw_queue_mgr_t));
+        agx_uat_context_mgr_t *m4_ctx =
+            (agx_uat_context_mgr_t *)calloc(1u, sizeof(agx_uat_context_mgr_t));
+        agx_uat_leaf_table_t *m4_leaves =
+            (agx_uat_leaf_table_t *)calloc(4u, sizeof(agx_uat_leaf_table_t));
+        agx_drm_bridge_t *m4_bridge =
+            (agx_drm_bridge_t *)calloc(1u, sizeof(agx_drm_bridge_t));
+        drm_escape_pkt_t *m4_pkt =
+            (drm_escape_pkt_t *)calloc(1u, sizeof(drm_escape_pkt_t));
+        CHECK(m4_fw != NULL && m4_ctx != NULL && m4_leaves != NULL &&
+              m4_bridge != NULL && m4_pkt != NULL);
+
+        agx_vmid_policy_t m4_vmid = agx_vmid_policy_default(0x10000000000ULL);
+        CHECK(agx_uat_ctx_mgr_init(m4_ctx, t8132, &m4_vmid) == AGX_UAT_OK);
+        CHECK(agx_fw_queue_mgr_init(m4_fw, t8132, &m4_ops) == AGX_FW_OK);
+        agx_power_governor_t m4_gov;
+        CHECK(agx_power_gov_init(&m4_gov, t8132, AGX_PWR_MODE_BALANCED));
+        CHECK(agx_drm_bridge_init(m4_bridge, t8132, m4_ctx, m4_fw, &m4_gov,
+                                  m4_leaves, 4u, NULL));
+
+        /* Verify T8132 synthetic bridge PAs live above 1 TiB M4 DRAM floor (0x10000000000) */
+        CHECK(m4_bridge->next_bo_phys_addr >= 0x10000000000ULL);
+        memset(m4_pkt, 0, sizeof(*m4_pkt));
+        m4_pkt->u.vm_create.owner_pid = 8132ULL;
+        CHECK(drm_send(m4_bridge, m4_pkt, ASI_AGX_OP_VM_CREATE,
+                       (uint32_t)sizeof(asi_agx_vm_create_t), 1ULL) == ASI_AGX_OK);
+        const uint32_t m4_vm_id = m4_pkt->u.vm_create.vm_id;
+        const uint32_t m4_asid  = m4_pkt->u.vm_create.uat_asid;
+        CHECK(m4_ctx->slots[m4_asid].ttbr0_pa >= 0x10000000000ULL);
+        CHECK(m4_ctx->slots[m4_asid].ttbr1_pa >= 0x10000000000ULL);
+
+        memset(m4_pkt, 0, sizeof(*m4_pkt));
+        m4_pkt->u.bo_create.size  = 0x10000ULL;
+        m4_pkt->u.bo_create.flags = ASI_AGX_BO_FLAG_COHERENT;
+        CHECK(drm_send(m4_bridge, m4_pkt, ASI_AGX_OP_BO_CREATE,
+                       (uint32_t)sizeof(asi_agx_bo_create_t), 2ULL) == ASI_AGX_OK);
+        const uint32_t m4_bo = m4_pkt->u.bo_create.bo_handle;
+
+        memset(m4_pkt, 0, sizeof(*m4_pkt));
+        m4_pkt->u.vm_bind.vm_id     = m4_vm_id;
+        m4_pkt->u.vm_bind.num_binds = 1u;
+        m4_pkt->u.vm_bind.ops[0] = (asi_agx_vm_bind_op_t){
+            .flags     = ASI_AGX_BIND_READ | ASI_AGX_BIND_WRITE,
+            .bo_handle = m4_bo,
+            .bo_offset = 0ULL,
+            .range     = 0x10000ULL,
+            .gpu_va    = 0x200000000ULL
+        };
+        CHECK(drm_send(m4_bridge, m4_pkt, ASI_AGX_OP_VM_BIND,
+                       (uint32_t)sizeof(asi_agx_vm_bind_t), 3ULL) == ASI_AGX_OK);
+        CHECK(m4_leaves[0].native_table_pa >= 0x10000000000ULL);
+        uint64_t resolved_pa = 0ULL;
+        CHECK(agx_uat_leaf_resolve_va(&m4_leaves[0], 0x200000000ULL, &resolved_pa, NULL));
+        CHECK(resolved_pa >= 0x10000000000ULL);
+
+        /* Verify T8132 ascwrap-v6 doorbell rings live Mac16,13 GFX-ASC 0x302608800/0x302608808 */
+        const uint32_t pre_w64 = m4_mock.write64_count;
+        uint64_t db_addr = 0ULL;
+        CHECK(agx_fw_ring_doorbell(m4_fw, AGX_FW_CHAN_3D, AGX_ASC_EP_DOORBELL,
+                                   0xCAFEBABE1234ULL, &db_addr) == AGX_FW_OK);
+        CHECK(db_addr == 0x302608808ULL);
+        CHECK(m4_mock.write64_count == pre_w64 + 2u);
+        CHECK(m4_mock.last_addrs[pre_w64 % 32u] == 0x302608800ULL);
+        CHECK(m4_mock.last_addrs[(pre_w64 + 1u) % 32u] == 0x302608808ULL);
+        CHECK(m4_mock.last_vals[pre_w64 % 32u] == 0xCAFEBABE1234ULL);
+        CHECK(m4_mock.last_vals[(pre_w64 + 1u) % 32u] == (uint64_t)AGX_ASC_EP_DOORBELL);
+
+        agx_drm_bridge_shutdown(m4_bridge);
+        free(m4_pkt);
+        free(m4_bridge);
+        free(m4_leaves);
+        free(m4_ctx);
+        free(m4_fw);
     }
 
     printf("[MULTI-DISPLAY M8d] 4-child VidPn, HPD connect/disconnect, ProMotion/HDR & DCP audio hooks verified OK\n");

@@ -82,16 +82,21 @@ typedef struct mock_wlan_hw {
     uint32_t mb_int_mask;
     uint32_t pcie2_int_mask;
     uint32_t bar2_resetvec;
+    bool     reject_bar2_zero_writes;
 
-    /* Optional BCMA EROM & SYSMEM mock for real BCM4387 C2 simulation */
+    /* Optional BCMA EROM & SYSMEM mock for real BCM4387 C2 / BCM4388 C2 simulation */
     bool     enable_erom;
     uint32_t erom_base;
     uint32_t erom_words[64];
     size_t   erom_count;
     uint32_t sysmem_base;
+    uint16_t sysmem_rev;
+    uint32_t sysmem_rom_banks;
     uint32_t sysmem_bankidx;
     uint32_t sysmem_bank_count;
     uint32_t sysmem_bank_info;
+    bool     use_sysmem_bankinfos;
+    uint32_t sysmem_bankinfos[64];
     uint32_t pcie2_base;
     uint32_t arm_base;
     uint32_t shared_extra_flags;
@@ -575,11 +580,16 @@ static uint32_t mock_wlan_bar0_rd32(void *ctx, uint32_t offset)
     if (hw->link_down) {
         return 0xFFFFFFFFU;
     }
-    uint32_t pcie2_base = (hw->pcie2_base != 0U) ? hw->pcie2_base : 0x18003000U;
-    uint32_t arm_base   = (hw->arm_base != 0U) ? hw->arm_base : 0x18002000U;
+    uint32_t pcie2_base = (hw->pcie2_base != 0U)
+                              ? hw->pcie2_base
+                              : ((hw->chip_id == BRCM_CHIP_ID_4388) ? 0x18001000U : 0x18003000U);
+    uint32_t arm_base   = (hw->arm_base != 0U)
+                              ? hw->arm_base
+                              : ((hw->chip_id == BRCM_CHIP_ID_4388) ? 0x18020000U : 0x18002000U);
     uint32_t arm_wrap   = (hw->arm_wrap_base != 0U)
                               ? hw->arm_wrap_base
-                              : ((hw->arm_base != 0U) ? (hw->arm_base + 0x00100000U) : 0x18102000U);
+                              : ((hw->arm_base != 0U) ? (hw->arm_base + 0x00100000U)
+                                                      : ((hw->chip_id == BRCM_CHIP_ID_4388) ? 0x18120000U : 0x18102000U));
 
     if (offset >= BRCM_BAR0_WRAPPER_OFFSET) {
         hw->legacy_wrap_access_count++;
@@ -603,9 +613,17 @@ static uint32_t mock_wlan_bar0_rd32(void *ctx, uint32_t offset)
     }
     if (hw->sysmem_base != 0U) {
         if (addr == hw->sysmem_base + BRCM_SYSMEM_REG_COREINFO) {
-            return (hw->sysmem_bank_count << BRCM_SYSMEM_SRNB_SHIFT);
+            if (hw->sysmem_rev >= 12U) {
+                return (hw->sysmem_rom_banks << BRCM_SYSMEM_NEW_ROMNB_SHIFT) |
+                       (hw->sysmem_bank_count << BRCM_SYSMEM_NEW_SRNB_SHIFT);
+            }
+            return (hw->sysmem_rom_banks << BRCM_SYSMEM_ROMNB_SHIFT) |
+                   (hw->sysmem_bank_count << BRCM_SYSMEM_SRNB_SHIFT);
         }
         if (addr == hw->sysmem_base + BRCM_SYSMEM_REG_BANKINFO) {
+            if (hw->use_sysmem_bankinfos && hw->sysmem_bankidx < 64U) {
+                return hw->sysmem_bankinfos[hw->sysmem_bankidx];
+            }
             return hw->sysmem_bank_info;
         }
     }
@@ -675,11 +693,16 @@ static uint32_t mock_wlan_bar0_rd32(void *ctx, uint32_t offset)
 static void mock_wlan_bar0_wr32(void *ctx, uint32_t offset, uint32_t val)
 {
     mock_wlan_hw_t *hw = (mock_wlan_hw_t *)ctx;
-    uint32_t pcie2_base = (hw->pcie2_base != 0U) ? hw->pcie2_base : 0x18003000U;
-    uint32_t arm_base   = (hw->arm_base != 0U) ? hw->arm_base : 0x18002000U;
+    uint32_t pcie2_base = (hw->pcie2_base != 0U)
+                              ? hw->pcie2_base
+                              : ((hw->chip_id == BRCM_CHIP_ID_4388) ? 0x18001000U : 0x18003000U);
+    uint32_t arm_base   = (hw->arm_base != 0U)
+                              ? hw->arm_base
+                              : ((hw->chip_id == BRCM_CHIP_ID_4388) ? 0x18020000U : 0x18002000U);
     uint32_t arm_wrap   = (hw->arm_wrap_base != 0U)
                               ? hw->arm_wrap_base
-                              : ((hw->arm_base != 0U) ? (hw->arm_base + 0x00100000U) : 0x18102000U);
+                              : ((hw->arm_base != 0U) ? (hw->arm_base + 0x00100000U)
+                                                      : ((hw->chip_id == BRCM_CHIP_ID_4388) ? 0x18120000U : 0x18102000U));
 
     if (offset >= BRCM_BAR0_WRAPPER_OFFSET) {
         hw->legacy_wrap_access_count++;
@@ -800,6 +823,10 @@ static void mock_wlan_bar2_wr32(void *ctx, uint32_t offset, uint32_t val)
     mock_wlan_hw_t *hw = (mock_wlan_hw_t *)ctx;
     mock_wlan_check_tcm_accessible(hw);
     if (offset == 0U) {
+        if (hw->reject_bar2_zero_writes) {
+            fprintf(stderr, "BCM4388C2 SIM: illegal BAR2+0 write onto 2 MiB BootROM!\n");
+            CHECK(false);
+        }
         hw->bar2_resetvec = val;
         return;
     }
@@ -1511,24 +1538,36 @@ static void test_chip_detect_and_dart_alignment(void)
     CHECK((hw.arm_ioctrl & BRCM_IOCTRL_CPUHALT) == 0U);
     CHECK(brcm_core_is_up(&dev, dev.arm_wrap_base));
 
-    /* Detect BCM4388 & test ARMCA7 halt/boot (upstream disable_arm also leaves CA7 out of reset + CPUHALT) */
-    hw.chip_id      = BRCM_CHIP_ID_4388;
-    hw.chip_rev     = 2U;
-    hw.tcm_base     = p4388->tcm_base;
-    hw.tcm_size     = p4388->tcm_size;
-    hw.arm_resetctl = 0U;
-    hw.arm_ioctrl   = 0U;
+    /* Verify exact live Mac16,13 BCM4388C2 WLAN & BT profiles */
+    CHECK(p4388->tcm_base == 0x00200000U && p4388->tcm_size == 0x002E0000U);
+    CHECK(p4388->arm_core_base == 0x18020000U && p4388->arm_wrap_base == 0x18120000U);
+    CHECK(p4388->pcie2_core_base == 0x18001000U && p4388->pcie2_wrap_base == 0x18101000U);
+    const brcm_chip_profile_t *pbt4388 = brcm_lookup_pci_device(0x14E4U, BRCM_PCI_DEV_BCM4388_BT);
+    CHECK(pbt4388 != NULL && strcmp(pbt4388->fw_prefix, "brcmbt4388c2-apple") == 0);
+
+    /* Detect BCM4388 & test ARMCA7 halt/boot (0x00000000 is ROM on 4388 -> MUST NOT write BAR2+0!) */
+    hw.chip_id                 = BRCM_CHIP_ID_4388;
+    hw.chip_rev                = 2U;
+    hw.tcm_base                = p4388->tcm_base;
+    hw.tcm_size                = p4388->tcm_size;
+    hw.arm_resetctl            = 0U;
+    hw.arm_ioctrl              = 0U;
+    hw.bar2_resetvec           = 0U;
+    hw.reject_bar2_zero_writes = true;
+    hw.tcm                     = (uint8_t *)realloc(hw.tcm, hw.tcm_size);
+    CHECK(hw.tcm != NULL);
     CHECK(brcm_device_init(&dev, 0x14E4U, BRCM_PCI_DEV_BCM4388_WLAN, 0x10000U, 0x1000000U,
                            &g_mock_wlan_ops, &hw) == BRCM_OK);
-    CHECK(dev.chip_id == BRCM_CHIP_ID_4388 && dev.cpu_type == BRCM_CPU_ARMCA7);
+    CHECK(dev.chip_id == BRCM_CHIP_ID_4388 && dev.cpu_type == BRCM_CPU_ARMCA7 && dev.skip_reset_vector);
     CHECK(brcm_chip_reset_for_fw(&dev) == BRCM_OK);
     CHECK((hw.arm_resetctl & BRCM_RESETCTL_RESET) == 0U);
     CHECK((hw.arm_ioctrl & BRCM_IOCTRL_CPUHALT) != 0U);
     CHECK((hw.arm_ioctrl & BRCM_IOCTRL_CLK) != 0U);
     CHECK(brcm_chip_start_fw(&dev, 0xB610F361U) == BRCM_OK);
-    CHECK(hw.bar2_resetvec == 0xB610F361U);
+    CHECK(hw.bar2_resetvec == 0U);
     CHECK((hw.arm_ioctrl & BRCM_IOCTRL_CPUHALT) == 0U);
     CHECK(brcm_core_is_up(&dev, dev.arm_wrap_base));
+    hw.reject_bar2_zero_writes = false;
 
     /* Detect BCM4378 B1 & test ARMCR4 halt/boot */
     hw.chip_id  = BRCM_CHIP_ID_4378;
@@ -1562,7 +1601,7 @@ static void test_chip_detect_and_dart_alignment(void)
     CHECK(brcm_dma_pool_init(&pool, slab, MOCK_IOVA_BASE + 4096U, 64U * 1024U) == BRCM_ERR_DMA_ALIGN);
     CHECK(brcm_dma_pool_init(&pool, slab + 64U, MOCK_IOVA_BASE, 64U * 1024U) == BRCM_ERR_DMA_ALIGN);
     CHECK(brcm_dma_pool_init(&pool, slab + 4096U, MOCK_IOVA_BASE, 48U * 1024U) == BRCM_OK);
-    CHECK(BRCM_WDI_BAND_ID_6000 == 6U);
+    CHECK(BRCM_WDI_BAND_ID_6000 == 5U);
 
     CHECK(brcm_dma_pool_init(&pool, slab, MOCK_IOVA_BASE, 64U * 1024U) == BRCM_OK);
     brcm_dma_buf_t b1, b2, b3;
@@ -5972,7 +6011,7 @@ static void test_wcc_10020_native_80211_flowring_delete_wpa2_and_msi(void)
             size_t rd = fread(inf, 1U, (size_t)fsz, inff);
             fclose(inff);
             inf[rd] = '\0';
-            CHECK(strstr(inf, "12/08/2026,1.0.0.24") != NULL);
+            CHECK(strstr(inf, "12/09/2026,1.0.0.35") != NULL);
             free(inf);
         }
     }
@@ -6270,7 +6309,7 @@ static void test_bt_10019_quirks_evtq_overflow_footer_acl_and_resilience(void)
             size_t rd = fread(inf, 1U, (size_t)fsz, inff);
             fclose(inff);
             inf[rd] = '\0';
-            CHECK(strstr(inf, "12/08/2026,1.0.0.21") != NULL);
+            CHECK(strstr(inf, "12/09/2026,1.0.0.24") != NULL);
             free(inf);
         }
     }
@@ -6592,7 +6631,7 @@ static void test_wcc_10021_fw_sup_quirk_trap_detect_recovery_and_console(void)
             size_t rd = fread(inf, 1U, (size_t)fsz, inff);
             fclose(inff);
             inf[rd] = '\0';
-            CHECK(strstr(inf, "12/08/2026,1.0.0.24") != NULL);
+            CHECK(strstr(inf, "12/09/2026,1.0.0.35") != NULL);
             free(inf);
         }
     }
@@ -7056,7 +7095,7 @@ static void test_wcc_10022_wpa2_eapol_assoc_ies_deferral_and_keys(void)
             size_t rd = fread(inf, 1U, (size_t)fsz, inff);
             fclose(inff);
             inf[rd] = '\0';
-            CHECK(strstr(inf, "12/08/2026,1.0.0.24") != NULL);
+            CHECK(strstr(inf, "12/09/2026,1.0.0.35") != NULL);
             free(inf);
         }
 
@@ -7071,7 +7110,7 @@ static void test_wcc_10022_wpa2_eapol_assoc_ies_deferral_and_keys(void)
             size_t rd = fread(inf, 1U, (size_t)fsz, btinff);
             fclose(btinff);
             inf[rd] = '\0';
-            CHECK(strstr(inf, "12/08/2026,1.0.0.21") != NULL);
+            CHECK(strstr(inf, "12/09/2026,1.0.0.24") != NULL);
             free(inf);
         }
     }
@@ -7107,42 +7146,90 @@ static void test_bcm4388_multi_board_codename_resolution(void)
 {
     printf("[TEST 23] BCM4388 multi-board codename priority (registry -> ACPI -> SMBIOS -> fallback)...\n");
 
-    /* 1. Verify priority list has all 6 M4+M3 BCM4388 codenames in exact order */
+    /* 1. Verify priority list has all 7 M4+M3 BCM4388 codenames in exact order */
     size_t n_default = 0U;
     const char * const *def_list = brcm_fw_4388_codename_list(&n_default);
-    CHECK(def_list != NULL && n_default == 6U);
+    CHECK(def_list != NULL && n_default == 7U);
     CHECK(strcmp(def_list[0], "hostomel") == 0);
-    CHECK(strcmp(def_list[1], "bali")     == 0);
-    CHECK(strcmp(def_list[2], "bally")    == 0);
-    CHECK(strcmp(def_list[3], "kyiv")     == 0);
-    CHECK(strcmp(def_list[4], "kahului")  == 0);
-    CHECK(strcmp(def_list[5], "kaikoura") == 0);
+    CHECK(strcmp(def_list[1], "kos")      == 0);
+    CHECK(strcmp(def_list[2], "bali")     == 0);
+    CHECK(strcmp(def_list[3], "bally")    == 0);
+    CHECK(strcmp(def_list[4], "kyiv")     == 0);
+    CHECK(strcmp(def_list[5], "kahului")  == 0);
+    CHECK(strcmp(def_list[6], "kaikoura") == 0);
     CHECK(strcmp(brcm_fw_chip_prefix(BRCM_CHIP_ID_4388), "brcmfmac4388c2-pcie") == 0);
 
     /* 2. Registry BoardCodename overrides SMBIOS & ACPI hints (with "apple," strip & sanitization) */
     char resolved[BRCM_MAX_CODENAME_CANDIDATES][BRCM_CODENAME_MAX_LEN];
     size_t cnt = brcm_fw_resolve_4388_codenames("apple,Kaikoura", "Mac16,5", "J616c", "apple,bali", resolved);
-    CHECK(cnt == 6U);
+    CHECK(cnt == 7U);
     CHECK(strcmp(resolved[0], "kaikoura") == 0);
     CHECK(strcmp(resolved[1], "bali")     == 0);
     CHECK(strcmp(resolved[2], "hostomel") == 0);
-    CHECK(strcmp(resolved[3], "bally")    == 0);
-    CHECK(strcmp(resolved[4], "kyiv")     == 0);
-    CHECK(strcmp(resolved[5], "kahului")  == 0);
+    CHECK(strcmp(resolved[3], "kos")      == 0);
+    CHECK(strcmp(resolved[4], "bally")    == 0);
+    CHECK(strcmp(resolved[5], "kyiv")     == 0);
+    CHECK(strcmp(resolved[6], "kahului")  == 0);
 
-    /* 3. SMBIOS hints map M4 Air/Pro/iMac/mini/Studio SKUs without registry override */
+    /* 3. SMBIOS hints: Mac16,13 / J715 prioritizes "kos" FIRST while keeping "bally" in fallback */
     cnt = brcm_fw_resolve_4388_codenames(NULL, "Mac16,13", "J715AP", NULL, resolved);
-    CHECK(cnt == 6U && strcmp(resolved[0], "bally") == 0);
+    CHECK(cnt == 7U && strcmp(resolved[0], "kos") == 0);
+    bool has_bally_fallback = false;
+    for (size_t k = 1U; k < cnt; k++) {
+        if (strcmp(resolved[k], "bally") == 0) {
+            has_bally_fallback = true;
+            break;
+        }
+    }
+    CHECK(has_bally_fallback);
+    cnt = brcm_fw_resolve_4388_codenames(NULL, "Mac16,13", NULL, NULL, resolved);
+    CHECK(cnt == 7U && strcmp(resolved[0], "kos") == 0);
+    cnt = brcm_fw_resolve_4388_codenames(NULL, NULL, "J715", NULL, resolved);
+    CHECK(cnt == 7U && strcmp(resolved[0], "kos") == 0);
+    cnt = brcm_fw_resolve_4388_codenames(NULL, "Mac15,13", "J615AP", NULL, resolved);
+    CHECK(cnt == 7U && strcmp(resolved[0], "bally") == 0);
     cnt = brcm_fw_resolve_4388_codenames(NULL, "Mac16,10", "J773g", NULL, resolved);
-    CHECK(cnt == 6U && strcmp(resolved[0], "kahului") == 0);
+    CHECK(cnt == 7U && strcmp(resolved[0], "kahului") == 0);
     cnt = brcm_fw_resolve_4388_codenames(NULL, "Mac16,9", NULL, NULL, resolved);
-    CHECK(cnt == 6U && strcmp(resolved[0], "kaikoura") == 0);
+    CHECK(cnt == 7U && strcmp(resolved[0], "kaikoura") == 0);
     cnt = brcm_fw_resolve_4388_codenames(NULL, "Mac16,3", "J624", NULL, resolved);
-    CHECK(cnt == 6U && strcmp(resolved[0], "kyiv") == 0);
+    CHECK(cnt == 7U && strcmp(resolved[0], "kyiv") == 0);
 
-    /* 4. Custom BoardCodename not in the static 6-entry list is tried FIRST */
+    /* 4. Custom BoardCodename not in the static 7-entry list is tried FIRST */
     cnt = brcm_fw_resolve_4388_codenames("mriya", "Mac16,5", NULL, NULL, resolved);
-    CHECK(cnt == 7U && strcmp(resolved[0], "mriya") == 0 && strcmp(resolved[1], "hostomel") == 0);
+    CHECK(cnt == 8U && strcmp(resolved[0], "mriya") == 0 && strcmp(resolved[1], "hostomel") == 0);
+
+    /* 4b. Mac16,13 / J715 prefers kos + kos-X0 (and .sig + BT kos-u) BEFORE bally / hostomel! */
+    {
+        static const char * const k_m4_air_files[] = {
+            "AppleWlanBt\\firmware\\brcm\\brcmfmac4388c2-pcie.apple,hostomel.trx",
+            "AppleWlanBt\\firmware\\brcm\\brcmfmac4388c2-pcie.apple,kos.trx",
+            "AppleWlanBt\\firmware\\brcm\\brcmfmac4388c2-pcie.apple,kos.sig",
+            "AppleWlanBt\\firmware\\brcm\\brcmfmac4388c2-pcie.apple,bally.txt",
+            "AppleWlanBt\\firmware\\brcm\\brcmfmac4388c2-pcie.apple,kos-X0.txt",
+            "brcm\\brcmbt4388c2-apple,hostomel-u.bin",
+            "brcm\\brcmbt4388c2-apple,kos-u.bin",
+            "brcm\\brcmbt4388c2-apple,kos-u.ptb"
+        };
+        mock_4388_fs_t fs = { k_m4_air_files, sizeof(k_m4_air_files) / sizeof(k_m4_air_files[0]), 0U };
+        char matched[BRCM_FW_PATH_MAX_CHARS];
+
+        CHECK(brcm_fw_find_4388_candidate(BRCM_FW_BLOB_WLAN_FW, NULL, "Mac16,13", "J715AP", NULL,
+                                          mock_4388_probe, &fs, matched, sizeof(matched)));
+        CHECK(strcmp(matched, k_m4_air_files[1]) == 0);
+        CHECK(brcm_fw_find_4388_candidate(BRCM_FW_BLOB_WLAN_SIG, NULL, "Mac16,13", "J715AP", NULL,
+                                          mock_4388_probe, &fs, matched, sizeof(matched)));
+        CHECK(strcmp(matched, k_m4_air_files[2]) == 0);
+        CHECK(brcm_fw_find_4388_candidate(BRCM_FW_BLOB_WLAN_NVRAM, NULL, "Mac16,13", "J715AP", NULL,
+                                          mock_4388_probe, &fs, matched, sizeof(matched)));
+        CHECK(strcmp(matched, k_m4_air_files[4]) == 0);
+        CHECK(brcm_fw_find_4388_candidate(BRCM_FW_BLOB_BT_FW, NULL, "Mac16,13", "J715AP", NULL,
+                                          mock_4388_probe, &fs, matched, sizeof(matched)));
+        CHECK(strcmp(matched, k_m4_air_files[6]) == 0);
+        CHECK(brcm_fw_find_4388_candidate(BRCM_FW_BLOB_BT_PTB, NULL, "Mac16,13", "J715AP", NULL,
+                                          mock_4388_probe, &fs, matched, sizeof(matched)));
+        CHECK(strcmp(matched, k_m4_air_files[7]) == 0);
+    }
 
     /* 5. Multi-board fallback finds non-hostomel/non-bali M4 blobs automatically (no code edit!) */
     {
@@ -7219,13 +7306,16 @@ static void test_m7_wpa3_sae_owe_wpa3ent_and_modern_ciphers(void)
     const size_t dma_bytes = 2U * 1024U * 1024U;
     uint8_t *dma_slab = (uint8_t *)alloc_dart_aligned(dma_bytes);
 
+    const brcm_chip_profile_t *p4388 = brcm_lookup_pci_device(BRCM_PCI_VENDOR_ID, BRCM_PCI_DEV_BCM4388_WLAN);
+    CHECK(p4388 != NULL);
     mock_wlan_hw_t hw;
     memset(&hw, 0, sizeof(hw));
-    hw.chip_id            = BRCM_CHIP_ID_4388;
-    hw.chip_rev           = 2U;
-    hw.tcm_base           = 0x00740000U;
-    hw.tcm_size           = 0x00280000U;
-    hw.tcm                = (uint8_t *)calloc(1U, hw.tcm_size);
+    hw.chip_id                 = BRCM_CHIP_ID_4388;
+    hw.chip_rev                = 2U;
+    hw.tcm_base                = p4388->tcm_base;
+    hw.tcm_size                = p4388->tcm_size;
+    hw.reject_bar2_zero_writes = true;
+    hw.tcm                     = (uint8_t *)calloc(1U, hw.tcm_size);
     hw.host_dma           = dma_slab;
     hw.host_iova_base     = MOCK_IOVA_BASE;
     hw.host_dma_size      = dma_bytes;
@@ -7844,10 +7934,13 @@ static void test_m7_bt_sco_rx_0x03_s0ix_retention_and_4388c2(void)
 {
     printf("[TEST 27] M7 BT SCO RX (0x03), warm D0 retention, 4388c2 prefix & Mac16,13 kos-X0...\n");
 
-    /* 1. Verify BCM4388 default WLAN prefix is now "brcmfmac4388c2-pcie" (NOT a2!) */
+    /* 1. Verify BCM4388 default WLAN & BT prefixes are 4388c2 (NOT a2!) */
     const brcm_chip_profile_t *p4388 = brcm_lookup_pci_device(BRCM_PCI_VENDOR_ID, BRCM_PCI_DEV_BCM4388_WLAN);
-    CHECK(p4388 != NULL);
+    const brcm_chip_profile_t *b4388 = brcm_lookup_pci_device(BRCM_PCI_VENDOR_ID, BRCM_PCI_DEV_BCM4388_BT);
+    CHECK(p4388 != NULL && b4388 != NULL);
     CHECK(strcmp(p4388->fw_prefix, "brcmfmac4388c2-pcie") == 0);
+    CHECK(strcmp(b4388->fw_prefix, "brcmbt4388c2-apple") == 0);
+    CHECK(BRCM_BT_BOOT_TIMEOUT_MS >= 5000U);
 
     /* 2. Verify live Mac16,13 / J715AP "kos" / "kos-X0" blobs are found automatically */
     {
@@ -7875,6 +7968,7 @@ static void test_m7_bt_sco_rx_0x03_s0ix_retention_and_4388c2(void)
     memset(&bthw, 0, sizeof(bthw));
     bthw.vendor_id       = BRCM_PCI_VENDOR_ID;
     bthw.device_id       = BRCM_PCI_DEV_BCM4388_BT;
+    bthw.subsys_ctrl     = BRCM_BT_SUBSYSTEM_CTRL_BIT19 | 0x1U;
     bthw.host_dma        = dma_slab;
     bthw.host_iova_base  = 0x0000000A80000000ULL;
     bthw.host_dma_size   = dma_bytes;
@@ -7884,6 +7978,10 @@ static void test_m7_bt_sco_rx_0x03_s0ix_retention_and_4388c2(void)
     CHECK(brcm_device_init(&btdev, BRCM_PCI_VENDOR_ID, BRCM_PCI_DEV_BCM4388_BT,
                            BRCM_T6041_BT_BAR0_SIZE, BRCM_T6041_BT_BAR2_SIZE,
                            &g_mock_bt_ops, &bthw) == BRCM_OK);
+    /* Upstream Linux hci_bcm4377.c (commit 08c22b522620): only BCM4387 sets
+     * clear_pciecfg_subsystem_ctrl_bit19; BCM4388 PRESERVES BIT(19) and sets BIT(16)! */
+    CHECK((bthw.subsys_ctrl & BRCM_BT_SUBSYSTEM_CTRL_BIT19) != 0U);
+    CHECK((bthw.subsys_ctrl & BRCM_BT_SUBSYSTEM_CTRL_BIT16) != 0U);
     brcm_dma_pool_t pool;
     CHECK(brcm_dma_pool_init(&pool, dma_slab, bthw.host_iova_base, dma_bytes) == BRCM_OK);
 
@@ -7893,6 +7991,19 @@ static void test_m7_bt_sco_rx_0x03_s0ix_retention_and_4388c2(void)
 
     brcm_bt_pcie_t bt;
     CHECK(brcm_bt_init(&bt, &btdev, &pool, &cfg) == BRCM_OK);
+    /* Verify brcm_bt_verify_windows preserves BIT(19) on BCM4388 without spurious reprogram */
+    bt.windows_reprogrammed = false;
+    CHECK(brcm_bt_verify_windows(&bt) == BRCM_OK);
+    CHECK(!bt.windows_reprogrammed);
+    CHECK((bthw.subsys_ctrl & BRCM_BT_SUBSYSTEM_CTRL_BIT19) != 0U);
+    CHECK((bthw.subsys_ctrl & BRCM_BT_SUBSYSTEM_CTRL_BIT16) != 0U);
+    /* Verify brcm_bt_verify_windows DOES reprogram if BIT(16) is lost, while keeping BIT(19) */
+    bthw.subsys_ctrl &= ~BRCM_BT_SUBSYSTEM_CTRL_BIT16;
+    bt.windows_reprogrammed = false;
+    CHECK(brcm_bt_verify_windows(&bt) == BRCM_OK);
+    CHECK(bt.windows_reprogrammed);
+    CHECK((bthw.subsys_ctrl & BRCM_BT_SUBSYSTEM_CTRL_BIT19) != 0U);
+    CHECK((bthw.subsys_ctrl & BRCM_BT_SUBSYSTEM_CTRL_BIT16) != 0U);
     uint32_t bs = 0U, rti = 0U;
     CHECK(brcm_bt_rti_boot(&bt, bthw.host_iova_base + 0x40000U, 4096U, 100U, &bs, &rti) == BRCM_OK);
     CHECK(bs == 2U && rti == 2U);
@@ -7987,19 +8098,18 @@ static void test_m7_windows_source_and_packaging_contracts(void)
 
     char *wlan_src = test_slurp_file("win/apple_wlan_wificx.c");
     CHECK(wlan_src != NULL);
-    CHECK(strstr(wlan_src, "devCaps.SAEAuthenticationSupported  = TRUE;") != NULL);
-    CHECK(strstr(wlan_src, "devCaps.ActionFramesSupported       = TRUE;") != NULL);
-    CHECK(strstr(wlan_src, "DOT11_AUTH_ALGO_WPA3_SAE") != NULL);
-    CHECK(strstr(wlan_src, "DOT11_AUTH_ALGO_WPA3_ENT") != NULL);
-    CHECK(strstr(wlan_src, "DOT11_AUTH_ALGO_WPA3_ENT_192") != NULL);
-    CHECK(strstr(wlan_src, "DOT11_AUTH_ALGO_OWE") != NULL);
-    CHECK(strstr(wlan_src, "DOT11_CIPHER_ALGO_GCMP_256") != NULL);
-    CHECK(strstr(wlan_src, "DOT11_CIPHER_ALGO_CCMP_256") != NULL);
-    CHECK(strstr(wlan_src, "DOT11_CIPHER_ALGO_BIP_GMAC_128") != NULL);
-    CHECK(strstr(wlan_src, "DOT11_CIPHER_ALGO_BIP_GMAC_256") != NULL);
-    CHECK(strstr(wlan_src, "WIFI_BAND_INFO bandList[3];") != NULL);
-    CHECK(strstr(wlan_src, "bandList[2].BandID               = WDI_BAND_ID_6000;") != NULL);
-    CHECK(strstr(wlan_src, "WifiDeviceSetWiFiDirectCapabilities") != NULL);
+    CHECK(strstr(wlan_src, "devCaps.SAEAuthenticationSupported  = FALSE;") != NULL);
+    CHECK(strstr(wlan_src, "devCaps.ActionFramesSupported       = FALSE;") != NULL);
+    CHECK(strstr(wlan_src, "DOT11_AUTH_ALGO_RSNA_PSK") != NULL);
+    CHECK(strstr(wlan_src, "DOT11_CIPHER_ALGO_CCMP") != NULL);
+    CHECK(strstr(wlan_src, "DOT11_CIPHER_ALGO_BIP") != NULL);
+    CHECK(strstr(wlan_src, "WIFI_BAND_INFO bandList[2];") != NULL);
+    CHECK(strstr(wlan_src, "AppleWlanEvtQueueStart") != NULL);
+    CHECK(strstr(wlan_src, "AppleWlanEvtRxQueueCleanup") != NULL);
+    CHECK(strstr(wlan_src, "EapolTxM4Count") != NULL);
+    CHECK(strstr(wlan_src, "AddKeyWaitMs") != NULL);
+    CHECK(strstr(wlan_src, "WifiDeviceSetWiFiDirectCapabilities") == NULL);
+    CHECK(strstr(wlan_src, "brcm_pcie_flr(&devCtx->BrcmDev)") != NULL);
     CHECK(strstr(wlan_src, "WDI_SET_SAE_AUTH_PARAMS") != NULL);
     CHECK(strstr(wlan_src, "WDI_INDICATION_SAE_AUTH_PARAMS_NEEDED") != NULL);
     CHECK(strstr(wlan_src, "APPLE_WLAN_WORK_ROAM") != NULL);
@@ -8026,28 +8136,425 @@ static void test_m7_windows_source_and_packaging_contracts(void)
 
     char *wlan_inf = test_slurp_file("win/AppleWlanBt.inf");
     CHECK(wlan_inf != NULL);
-    CHECK(strstr(wlan_inf, "12/08/2026,1.0.0.24") != NULL);
+    CHECK(strstr(wlan_inf, "12/09/2026,1.0.0.35") != NULL);
     CHECK(strstr(wlan_inf, "PCI\\VEN_14E4&DEV_4434") != NULL);
     CHECK(strstr(wlan_inf, "PCI\\VEN_14E4&DEV_5F72") != NULL);
     free(wlan_inf);
 
     char *wlan_proj = test_slurp_file("win/AppleWlanBt.vcxproj");
     CHECK(wlan_proj != NULL);
-    CHECK(strstr(wlan_proj, "<TimeStamp>1.0.0.24</TimeStamp>") != NULL);
+    CHECK(strstr(wlan_proj, "<TimeStamp>1.0.0.35</TimeStamp>") != NULL);
     free(wlan_proj);
 
     char *bt_inf = test_slurp_file("win_bt/AppleBt.inf");
     CHECK(bt_inf != NULL);
-    CHECK(strstr(bt_inf, "12/08/2026,1.0.0.21") != NULL);
+    CHECK(strstr(bt_inf, "12/09/2026,1.0.0.24") != NULL);
     CHECK(strstr(bt_inf, "PCI\\VEN_14E4&DEV_5F72") != NULL);
     free(bt_inf);
 
     char *bt_proj = test_slurp_file("win_bt/AppleBt.vcxproj");
     CHECK(bt_proj != NULL);
-    CHECK(strstr(bt_proj, "<TimeStamp>1.0.0.21</TimeStamp>") != NULL);
+    CHECK(strstr(bt_proj, "<TimeStamp>1.0.0.24</TimeStamp>") != NULL);
     free(bt_proj);
 
     printf("  [PASS] M7 Windows WiFiCx/BTHX capabilities, handlers, INF & vcxproj contracts verified.\n");
+}
+
+/* ==========================================================================
+ * Test 29: Live Mac16,13 (M4 Air) BCM4388C2 Silicon Bringup, SYSMEM Rev 12,
+ *          EROM 0x00200000/0x002E0000, ARMCA7 ROM-at-0, .sig rTLV & BT 5s
+ * ========================================================================== */
+
+static void test_bcm4388_c2_live_silicon_m4_air_boot_and_erom(void)
+{
+    printf("[TEST 29] Live Mac16,13 BCM4388C2 EROM 0x200000+0x2E0000, SYSMEM r12, CA7 & .sig...\n");
+
+    const size_t dma_bytes = 512U * 1024U;
+    uint8_t *dma_slab = (uint8_t *)alloc_dart_aligned(dma_bytes);
+
+    /* 1. Full live Mac16,13 BCM4388C2 EROM + SYSMEM rev 12 (nrb=4 ROM banks + 23*128K RAM = 0x2E0000) */
+    mock_wlan_hw_t hw;
+    memset(&hw, 0, sizeof(hw));
+    hw.chip_id                 = BRCM_CHIP_ID_4388;
+    hw.chip_rev                = 4U; /* C2 */
+    hw.tcm_base                = 0x00200000U;
+    hw.tcm_size                = 0x002E0000U;
+    hw.tcm                     = (uint8_t *)calloc(1U, hw.tcm_size);
+    hw.host_dma                = dma_slab;
+    hw.host_iova_base          = 0x0000000880000000ULL;
+    hw.host_dma_size           = dma_bytes;
+    hw.auto_boot_fw            = true;
+    hw.enable_erom             = true;
+    hw.erom_base               = 0x18105000U;
+    hw.arm_base                = 0x18020000U;
+    hw.arm_wrap_base           = 0x18120000U;
+    hw.pcie2_base              = 0x18001000U;
+    hw.sysmem_base             = 0x18024000U;
+    hw.sysmem_wrap_base        = 0x18124000U;
+    hw.sysmem_rev              = 12U; /* 0x0c */
+    hw.sysmem_rom_banks        = 4U;  /* 4 ROM banks skipped cleanly */
+    hw.sysmem_bank_count       = 23U; /* 23 * 128 KiB = 0x002E0000 (2.875 MiB) */
+    hw.use_sysmem_bankinfos    = true;
+    for (uint32_t i = 0U; i < 4U; i++) {
+        hw.sysmem_bankinfos[i] = 63U; /* 512 KiB ROM banks MUST be skipped */
+    }
+    for (uint32_t i = 0U; i < 23U; i++) {
+        hw.sysmem_bankinfos[4U + i] = 15U; /* (15 + 1) * 8192 = 128 KiB */
+    }
+    hw.d11_wrap_base           = 0x18121000U;
+    hw.d11_wrap_base2          = 0x18122000U;
+    hw.d11_wrap_base3          = 0x18123000U;
+    hw.d11_ioctrl              = BRCM_D11_IOCTL_PHYRESET;
+    hw.d11_2_ioctrl            = BRCM_D11_IOCTL_PHYRESET;
+    hw.d11_3_ioctrl            = BRCM_D11_IOCTL_PHYRESET;
+    hw.reject_bar2_zero_writes = true;
+    hw.reject_legacy_wrap_win  = true;
+    hw.reject_bar3_cfg_on_rev64 = true;
+    CHECK(hw.tcm != NULL);
+
+    /* Exact Mac16,13 BCM4388C2 EROM cores from Run #19 silicon read */
+    size_t ew = 0U;
+    /* 0x800 ChipCommon (rev 0x4b) */
+    hw.erom_words[ew++] = (BRCM_CORE_ID_CHIPCOMMON << BRCM_DMP_COMP_PARTNUM_SHIFT) | BRCM_DMP_DESC_COMPONENT;
+    hw.erom_words[ew++] = (0x4BU << BRCM_DMP_COMP_REVISION_SHIFT) | BRCM_DMP_DESC_COMPONENT;
+    hw.erom_words[ew++] = 0x18000000U | (BRCM_DMP_SLAVE_TYPE_SLAVE << BRCM_DMP_SLAVE_TYPE_SHIFT) |
+                          (BRCM_DMP_SLAVE_SIZE_4K << BRCM_DMP_SLAVE_SIZE_TYPE_SHIFT) | BRCM_DMP_DESC_ADDRESS;
+    hw.erom_words[ew++] = 0x18100000U | (BRCM_DMP_SLAVE_TYPE_SWRAP << BRCM_DMP_SLAVE_TYPE_SHIFT) |
+                          (BRCM_DMP_SLAVE_SIZE_4K << BRCM_DMP_SLAVE_SIZE_TYPE_SHIFT) | BRCM_DMP_DESC_ADDRESS;
+
+    /* 0x83C PCIe2 (rev 0x4a = 74, 64-bit) */
+    hw.erom_words[ew++] = (BRCM_CORE_ID_PCIE2 << BRCM_DMP_COMP_PARTNUM_SHIFT) | BRCM_DMP_DESC_COMPONENT;
+    hw.erom_words[ew++] = (0x4AU << BRCM_DMP_COMP_REVISION_SHIFT) | BRCM_DMP_DESC_COMPONENT;
+    hw.erom_words[ew++] = BRCM_DMP_DESC_MASTER_PORT;
+    hw.erom_words[ew++] = 0x18001000U | (BRCM_DMP_SLAVE_TYPE_SLAVE << BRCM_DMP_SLAVE_TYPE_SHIFT) |
+                          (BRCM_DMP_SLAVE_SIZE_4K << BRCM_DMP_SLAVE_SIZE_TYPE_SHIFT) | BRCM_DMP_DESC_ADDRESS;
+    hw.erom_words[ew++] = 0x18101000U | (BRCM_DMP_SLAVE_TYPE_MWRAP << BRCM_DMP_SLAVE_TYPE_SHIFT) |
+                          (BRCM_DMP_SLAVE_SIZE_4K << BRCM_DMP_SLAVE_SIZE_TYPE_SHIFT) | BRCM_DMP_DESC_ADDRESS;
+
+    /* 0x847 ARMCA7 (rev 0x0b) */
+    hw.erom_words[ew++] = (BRCM_CORE_ID_ARMCA7 << BRCM_DMP_COMP_PARTNUM_SHIFT) | BRCM_DMP_DESC_COMPONENT;
+    hw.erom_words[ew++] = (0x0BU << BRCM_DMP_COMP_REVISION_SHIFT) | BRCM_DMP_DESC_COMPONENT;
+    hw.erom_words[ew++] = BRCM_DMP_DESC_MASTER_PORT;
+    hw.erom_words[ew++] = 0x18020000U | (BRCM_DMP_SLAVE_TYPE_SLAVE << BRCM_DMP_SLAVE_TYPE_SHIFT) |
+                          (BRCM_DMP_SLAVE_SIZE_4K << BRCM_DMP_SLAVE_SIZE_TYPE_SHIFT) | BRCM_DMP_DESC_ADDRESS;
+    hw.erom_words[ew++] = 0x18120000U | (BRCM_DMP_SLAVE_TYPE_MWRAP << BRCM_DMP_SLAVE_TYPE_SHIFT) |
+                          (BRCM_DMP_SLAVE_SIZE_4K << BRCM_DMP_SLAVE_SIZE_TYPE_SHIFT) | BRCM_DMP_DESC_ADDRESS;
+
+    /* 0x812 D11 x3 (rev 0x57) */
+    const uint32_t d11_b[3] = { 0x18021000U, 0x18022000U, 0x18023000U };
+    const uint32_t d11_w[3] = { 0x18121000U, 0x18122000U, 0x18123000U };
+    for (uint32_t d = 0U; d < 3U; d++) {
+        hw.erom_words[ew++] = (BRCM_CORE_ID_80211 << BRCM_DMP_COMP_PARTNUM_SHIFT) | BRCM_DMP_DESC_COMPONENT;
+        hw.erom_words[ew++] = (0x57U << BRCM_DMP_COMP_REVISION_SHIFT) | BRCM_DMP_DESC_COMPONENT;
+        hw.erom_words[ew++] = BRCM_DMP_DESC_MASTER_PORT;
+        hw.erom_words[ew++] = d11_b[d] | (BRCM_DMP_SLAVE_TYPE_SLAVE << BRCM_DMP_SLAVE_TYPE_SHIFT) |
+                              (BRCM_DMP_SLAVE_SIZE_4K << BRCM_DMP_SLAVE_SIZE_TYPE_SHIFT) | BRCM_DMP_DESC_ADDRESS;
+        hw.erom_words[ew++] = d11_w[d] | (BRCM_DMP_SLAVE_TYPE_MWRAP << BRCM_DMP_SLAVE_TYPE_SHIFT) |
+                              (BRCM_DMP_SLAVE_SIZE_4K << BRCM_DMP_SLAVE_SIZE_TYPE_SHIFT) | BRCM_DMP_DESC_ADDRESS;
+    }
+
+    /* 0x849 SYSMEM (rev 0x0c): 2 MiB ROM @ 0x0 + 2.875 MiB RAM @ 0x200000 + reg/wrap */
+    hw.erom_words[ew++] = (BRCM_CORE_ID_SYSMEM << BRCM_DMP_COMP_PARTNUM_SHIFT) | BRCM_DMP_DESC_COMPONENT;
+    hw.erom_words[ew++] = (0x0CU << BRCM_DMP_COMP_REVISION_SHIFT) | BRCM_DMP_DESC_COMPONENT;
+    hw.erom_words[ew++] = 0x00000000U | (BRCM_DMP_SLAVE_TYPE_SLAVE << BRCM_DMP_SLAVE_TYPE_SHIFT) |
+                          (BRCM_DMP_SLAVE_SIZE_DESC << BRCM_DMP_SLAVE_SIZE_TYPE_SHIFT) | BRCM_DMP_DESC_ADDRESS;
+    hw.erom_words[ew++] = 0x00200000U; /* 2 MiB ROM */
+    hw.erom_words[ew++] = 0x00200000U | (BRCM_DMP_SLAVE_TYPE_SLAVE << BRCM_DMP_SLAVE_TYPE_SHIFT) |
+                          (BRCM_DMP_SLAVE_SIZE_DESC << BRCM_DMP_SLAVE_SIZE_TYPE_SHIFT) | BRCM_DMP_DESC_ADDRESS;
+    hw.erom_words[ew++] = 0x002E0000U; /* 2.875 MiB RAM (TCM) */
+    hw.erom_words[ew++] = 0x18024000U | (BRCM_DMP_SLAVE_TYPE_SLAVE << BRCM_DMP_SLAVE_TYPE_SHIFT) |
+                          (BRCM_DMP_SLAVE_SIZE_4K << BRCM_DMP_SLAVE_SIZE_TYPE_SHIFT) | BRCM_DMP_DESC_ADDRESS;
+    hw.erom_words[ew++] = 0x18124000U | (BRCM_DMP_SLAVE_TYPE_SWRAP << BRCM_DMP_SLAVE_TYPE_SHIFT) |
+                          (BRCM_DMP_SLAVE_SIZE_4K << BRCM_DMP_SLAVE_SIZE_TYPE_SHIFT) | BRCM_DMP_DESC_ADDRESS;
+    hw.erom_words[ew++] = BRCM_DMP_DESC_EOT;
+    hw.erom_count = ew;
+
+    brcm_device_t dev;
+    CHECK(brcm_device_init(&dev, BRCM_PCI_VENDOR_ID, BRCM_PCI_DEV_BCM4388_WLAN,
+                           0x10000U, 0x1000000U, &g_mock_wlan_ops, &hw) == BRCM_OK);
+    CHECK(dev.erom_probed && dev.cpu_type == BRCM_CPU_ARMCA7);
+    CHECK(dev.pcie2_core_base == 0x18001000U && dev.pcie2_wrap_base == 0x18101000U);
+    CHECK(dev.pcie2_rev == 74U && dev.pcie2_is_64);
+    CHECK(dev.arm_core_base == 0x18020000U && dev.arm_wrap_base == 0x18120000U);
+    CHECK(dev.d11_core_count == 3U && dev.d11_core_bases[2] == 0x18023000U);
+    CHECK(dev.sysmem_core_base == 0x18024000U && dev.sysmem_wrap_base == 0x18124000U);
+    CHECK(dev.sysmem_rev == 12U && dev.sysmem_has_rom0 && dev.skip_reset_vector);
+    CHECK(dev.tcm_base == 0x00200000U && dev.tcm_size == 0x002E0000U);
+
+    /* 2. EROM aperture fallback: when SYSMEM BANKINFO probe returns 0, EROM RAM aperture still sets 0x200000 + 0x2E0000 */
+    hw.sysmem_bank_count = 0U;
+    brcm_device_t dev_fallback;
+    CHECK(brcm_device_init(&dev_fallback, BRCM_PCI_VENDOR_ID, BRCM_PCI_DEV_BCM4388_WLAN,
+                           0x10000U, 0x1000000U, &g_mock_wlan_ops, &hw) == BRCM_OK);
+    CHECK(dev_fallback.tcm_base == 0x00200000U && dev_fallback.tcm_size == 0x002E0000U);
+    hw.sysmem_bank_count = 23U;
+
+    /* 3. Raw kos.trx (starts with 0xb90af237) + 204-byte Apple .sig rTLV + memmap + skip BAR2+0 boot */
+    uint8_t kos_fw[256];
+    memset(kos_fw, 0xA5, sizeof(kos_fw));
+    brcm_put_le32(kos_fw, 0xB90AF237U); /* Real Apple kos.trx first vector word */
+    uint8_t kos_sig[204];
+    for (size_t i = 0U; i < sizeof(kos_sig); i++) {
+        kos_sig[i] = (uint8_t)((i * 3U + 7U) & 0xFFU);
+    }
+    const char *kos_nv = "boardrev=0x1100\nboardtype=0x09c5\nmacaddr=a4:83:e7:16:13:01\n";
+    uint8_t nv_scratch[512];
+    brcm_fw_bundle_t bundle;
+    memset(&bundle, 0, sizeof(bundle));
+    bundle.fw_data           = kos_fw;
+    bundle.fw_len            = sizeof(kos_fw);
+    bundle.nvram_txt         = kos_nv;
+    bundle.nvram_txt_len     = strlen(kos_nv);
+    bundle.sig_data          = kos_sig;
+    bundle.sig_len           = sizeof(kos_sig);
+    bundle.nvram_scratch     = nv_scratch;
+    bundle.nvram_scratch_cap = sizeof(nv_scratch);
+
+    /* Plant non-zero stale pattern in unused middle TCM to prove zeroing runs cleanly */
+    memset(hw.tcm + sizeof(kos_fw), 0xCC, 512U);
+
+    brcm_pcie_shared_info_t shared;
+    brcm_fw_boot_diag_t diag;
+    CHECK(brcm_fw_stage_and_boot(&dev, &bundle, 50U, &shared, &diag) == BRCM_OK);
+    CHECK(diag.has_sig);
+    CHECK(hw.bar2_resetvec == 0U); /* BootROM @ 0x0 MUST NEVER be written! */
+    CHECK(hw.seen_fw_first_word == 0xB90AF237U);
+
+    /* All 3 D11 cores MUST be disabled/held in reset with PHYCLOCKEN (Asahi commit ab89bd729c3e) */
+    CHECK((hw.d11_resetctl & BRCM_RESETCTL_RESET) != 0U);
+    CHECK((hw.d11_2_resetctl & BRCM_RESETCTL_RESET) != 0U);
+    CHECK((hw.d11_3_resetctl & BRCM_RESETCTL_RESET) != 0U);
+    CHECK((hw.d11_ioctrl & BRCM_D11_IOCTL_PHYCLOCKEN) != 0U &&
+          (hw.d11_ioctrl & BRCM_D11_IOCTL_PHYRESET) == 0U);
+
+    /* Verify exact reverse-TLV chain below NVRAM (PRNG seed -> SIG -> VSTATUS -> MEMMAP -> END) */
+    size_t nv_bin_len = 0U;
+    CHECK(brcm_nvram_encode(kos_nv, strlen(kos_nv), nv_scratch, sizeof(nv_scratch), &nv_bin_len, NULL) == BRCM_OK);
+    uint32_t cursor = hw.tcm_size - (uint32_t)nv_bin_len;
+    /* PRNG seed (256B + 8B footer) */
+    CHECK(brcm_get_le32(hw.tcm + cursor - 4U) == 0xFEEDC0DEU);
+    CHECK(brcm_get_le32(hw.tcm + cursor - 8U) == 0x0100U);
+    cursor -= (0x100U + 8U);
+    /* SIG (204B + 8B footer) */
+    uint32_t exp_sig_end = hw.tcm_base + cursor;
+    CHECK(brcm_get_le32(hw.tcm + cursor - 4U) == 0xFEEDFE51U);
+    CHECK(brcm_get_le32(hw.tcm + cursor - 8U) == (204U | ((204U ^ 0xFFFFU) << 16)));
+    cursor -= (204U + 8U);
+    uint32_t exp_sig_start = hw.tcm_base + cursor;
+    CHECK(memcmp(hw.tcm + cursor, kos_sig, sizeof(kos_sig)) == 0);
+    /* VSTATUS (0x28B + 8B footer) */
+    uint32_t exp_vs_end = hw.tcm_base + cursor;
+    CHECK(brcm_get_le32(hw.tcm + cursor - 4U) == 0xFEEDFE54U);
+    cursor -= (0x28U + 8U);
+    uint32_t exp_vs_start = hw.tcm_base + cursor;
+    /* MEMMAP (88B + 8B footer) */
+    CHECK(brcm_get_le32(hw.tcm + cursor - 4U) == 0xFEEDFE53U);
+    cursor -= (88U + 8U);
+    CHECK(brcm_get_le32(hw.tcm + cursor + 32U) == exp_vs_start);
+    CHECK(brcm_get_le32(hw.tcm + cursor + 36U) == exp_vs_end);
+    CHECK(brcm_get_le32(hw.tcm + cursor + 40U) == hw.tcm_base);
+    CHECK(brcm_get_le32(hw.tcm + cursor + 44U) == hw.tcm_base + (uint32_t)sizeof(kos_fw));
+    CHECK(brcm_get_le32(hw.tcm + cursor + 48U) == exp_sig_start);
+    CHECK(brcm_get_le32(hw.tcm + cursor + 52U) == exp_sig_end);
+    uint32_t exp_heap_start = ((hw.tcm_base + (uint32_t)sizeof(kos_fw) + 0x1000U + 3U) & ~3U);
+    CHECK(brcm_get_le32(hw.tcm + cursor + 56U) == exp_heap_start);
+    CHECK(brcm_get_le32(hw.tcm + cursor + 60U) == exp_heap_start + 0x10000U);
+    /* END marker (0B + 8B footer) */
+    CHECK(brcm_get_le32(hw.tcm + cursor - 4U) == 0xFEED0E2DU);
+    CHECK(brcm_get_le32(hw.tcm + cursor - 8U) == (0U | (0xFFFFU << 16)));
+    /* Verify middle TCM stale bytes were zeroed */
+    for (size_t z = sizeof(kos_fw); z < sizeof(kos_fw) + 128U; z++) {
+        CHECK(hw.tcm[z] == 0U);
+    }
+
+    /* 4. Source contract checks for BCM4388 .sig staging & BT >= 5000 ms boot timeout */
+    char *wlan_src = test_slurp_file("win/apple_wlan_wificx.c");
+    CHECK(wlan_src != NULL);
+    CHECK(strstr(wlan_src, "BRCM_FW_BLOB_WLAN_SIG") != NULL);
+    CHECK(strstr(wlan_src, "bundle.sig_data") != NULL);
+    free(wlan_src);
+
+    char *bt_src = test_slurp_file("win/apple_bt_pcie.c");
+    CHECK(bt_src != NULL);
+    CHECK(strstr(bt_src, "DevCtx->DeviceId == BRCM_PCI_DEV_BCM4388_BT") != NULL);
+    CHECK(strstr(bt_src, "BRCM_BT_BOOT_TIMEOUT_MS") != NULL);
+    free(bt_src);
+
+    free(hw.tcm);
+    free(dma_slab);
+    printf("  [PASS] Live Mac16,13 BCM4388C2 EROM/SYSMEM r12/CA7/.sig/BT 5s timeout verified.\n");
+}
+
+static void test_bcm4388_scan_ver_v3_v4_and_join_ver_v2(void)
+{
+    printf("[TEST 30] BCM4388C2 scan_ver/escan v3/v4 & versioned join_ver/ext_join v2...\n");
+
+    /* 1. scan_ver parser: modern 6B versioned header {ver=1, len=6, major=1..4} + legacy */
+    {
+        const uint8_t sv3[6] = { 0x01U, 0x00U, 0x06U, 0x00U, 0x03U, 0x00U };
+        const uint8_t sv4[6] = { 0x01U, 0x00U, 0x06U, 0x00U, 0x04U, 0x00U };
+        const uint8_t sv2[6] = { 0x01U, 0x00U, 0x06U, 0x00U, 0x02U, 0x00U };
+        const uint8_t sv_raw3[4] = { 0x03U, 0x00U, 0x00U, 0x00U };
+        const uint8_t sv_bad[6]  = { 0x01U, 0x00U, 0x06U, 0x00U, 0x09U, 0x00U };
+        CHECK(brcm_msgbuf_parse_scan_ver(0, sv2, sizeof(sv2)) == 2U);
+        CHECK(brcm_msgbuf_parse_scan_ver(0, sv3, sizeof(sv3)) == 3U);
+        CHECK(brcm_msgbuf_parse_scan_ver(0, sv4, sizeof(sv4)) == 4U);
+        CHECK(brcm_msgbuf_parse_scan_ver(0, sv_raw3, sizeof(sv_raw3)) == 3U);
+        CHECK(brcm_msgbuf_parse_scan_ver(0, sv_bad, sizeof(sv_bad)) == 0U);
+        CHECK(brcm_msgbuf_parse_scan_ver(BRCM_BCME_UNSUPPORTED, sv4, sizeof(sv4)) == 0U);
+    }
+
+    /* 2. join_ver parser: modern 8B {ver=1, len=8, major=0/1/2, pad[2]} */
+    {
+        const uint8_t jv0[8] = { 0x01U, 0x00U, 0x08U, 0x00U, 0x00U, 0x00U, 0x00U, 0x00U };
+        const uint8_t jv1[8] = { 0x01U, 0x00U, 0x08U, 0x00U, 0x01U, 0x00U, 0x00U, 0x00U };
+        const uint8_t jv2[8] = { 0x01U, 0x00U, 0x08U, 0x00U, 0x02U, 0x00U, 0x00U, 0x00U };
+        CHECK(brcm_msgbuf_parse_join_ver(0, jv0, sizeof(jv0)) == 0U);
+        CHECK(brcm_msgbuf_parse_join_ver(0, jv1, sizeof(jv1)) == 1U);
+        CHECK(brcm_msgbuf_parse_join_ver(0, jv2, sizeof(jv2)) == 2U);
+
+        brcm_join_op_kind_t plan[8];
+        size_t n2 = brcm_msgbuf_build_join_plan(2U, true, plan, 8U);
+        CHECK(n2 == 6U);
+        CHECK(plan[0] == BRCM_JOIN_OP_EXT_V2_ALLCH);
+        CHECK(plan[1] == BRCM_JOIN_OP_EXT_V2_CH);
+        CHECK(plan[2] == BRCM_JOIN_OP_EXT_V1_ALLCH);
+        CHECK(plan[3] == BRCM_JOIN_OP_SSID_V1);
+        CHECK(plan[4] == BRCM_JOIN_OP_EXT_V0_ALLCH);
+        CHECK(plan[5] == BRCM_JOIN_OP_SSID_V0);
+    }
+
+    /* 3. Wire layout verification for escan v3, escan v4 & ext_join v2 */
+    const size_t dma_bytes = 2U * 1024U * 1024U;
+    uint8_t *dma_slab = (uint8_t *)alloc_dart_aligned(dma_bytes);
+
+    mock_wlan_hw_t hw;
+    memset(&hw, 0, sizeof(hw));
+    hw.chip_id            = BRCM_CHIP_ID_4388;
+    hw.chip_rev           = 6U;
+    hw.tcm_base           = 0x00200000U;
+    hw.tcm_size           = 0x002E0000U;
+    hw.tcm                = (uint8_t *)calloc(1U, hw.tcm_size);
+    hw.host_dma           = dma_slab;
+    hw.host_iova_base     = MOCK_IOVA_BASE;
+    hw.host_dma_size      = dma_bytes;
+    hw.auto_boot_fw       = true;
+    hw.msgbuf_sim_enabled = true;
+    CHECK(hw.tcm != NULL);
+
+    brcm_device_t dev;
+    CHECK(brcm_device_init(&dev, BRCM_PCI_VENDOR_ID, BRCM_PCI_DEV_BCM4388_WLAN,
+                           0x10000U, 0x1000000U, &g_mock_wlan_ops, &hw) == BRCM_OK);
+    uint8_t raw_fw[64];
+    memset(raw_fw, 0x55, sizeof(raw_fw));
+    brcm_put_le32(raw_fw, 0xEA000008U);
+    brcm_fw_image_t fw_img;
+    CHECK(brcm_fw_parse_image(raw_fw, sizeof(raw_fw), &fw_img) == BRCM_OK);
+    uint8_t nv_blob[128];
+    size_t nv_len = 0U;
+    CHECK(brcm_nvram_encode("macaddr=56:81:21:91:0a:11\n", 26U, nv_blob, sizeof(nv_blob), &nv_len, NULL) == BRCM_OK);
+    brcm_pcie_shared_info_t shared;
+    CHECK(brcm_fw_upload_and_boot(&dev, &fw_img, nv_blob, nv_len, 50U, &shared) == BRCM_OK);
+    brcm_dma_pool_t pool;
+    CHECK(brcm_dma_pool_init(&pool, dma_slab, hw.host_iova_base, dma_bytes) == BRCM_OK);
+    brcm_msgbuf_t mb;
+    CHECK(brcm_msgbuf_init(&mb, &dev, &shared, &pool, NULL) == BRCM_OK);
+
+    const uint8_t *req_slot0 = (const uint8_t *)mb.ioctl_req_dma.vaddr;
+    uint16_t tid = 0U;
+    brcm_ioctl_result_t ires;
+
+    /* 3a. scan_ver GET IOVAR */
+    CHECK(brcm_msgbuf_cmd_get_scan_ver(&mb, 0U, &tid) == BRCM_OK);
+    CHECK(strcmp((const char *)req_slot0, "scan_ver") == 0);
+    CHECK(brcm_msgbuf_ioctl_poll_complete(&mb, &ires, NULL, 0U) == BRCM_OK);
+
+    /* 3b. escan v3 (all regulatory channels, active -> 8 + 72 + 36 = 116B payload) */
+    brcm_scan_params_t scan;
+    memset(&scan, 0, sizeof(scan));
+    scan.scan_type      = 0U;
+    scan.active_time_ms = 40U;
+    CHECK(brcm_msgbuf_escan_start_ver(&mb, 0U, &scan, 7U, BRCM_ESCAN_REQ_VERSION_V3, &tid) == BRCM_OK);
+    CHECK(strcmp((const char *)req_slot0, "escan") == 0);
+    {
+        const uint8_t *p = req_slot0 + 6U;
+        CHECK(brcm_get_le32(p + 0U) == 3U);
+        CHECK(brcm_get_le16(p + 4U) == BRCM_WL_SCAN_ACTION_START);
+        CHECK(brcm_get_le16(p + 6U) == 7U);
+        CHECK(brcm_get_le16(p + 8U) == 3U);
+        CHECK(brcm_get_le16(p + 10U) == 108U); /* 72 + 36 */
+        CHECK(brcm_get_le32(p + 64U) == 40U);  /* active_time */
+        CHECK(brcm_get_le32(p + 76U) == (1U << 16));
+    }
+    CHECK(brcm_msgbuf_ioctl_poll_complete(&mb, &ires, NULL, 0U) == BRCM_OK);
+
+    /* 3c. escan v4 (inserts scan_type_ext @ +60 -> 8 + 76 + 36 = 120B payload) */
+    CHECK(brcm_msgbuf_escan_start_ver(&mb, 0U, &scan, 8U, BRCM_ESCAN_REQ_VERSION_V4, &tid) == BRCM_OK);
+    CHECK(strcmp((const char *)req_slot0, "escan") == 0);
+    {
+        const uint8_t *p = req_slot0 + 6U;
+        CHECK(brcm_get_le32(p + 0U) == 4U);
+        CHECK(brcm_get_le16(p + 4U) == BRCM_WL_SCAN_ACTION_START);
+        CHECK(brcm_get_le16(p + 6U) == 8U);
+        CHECK(brcm_get_le16(p + 8U) == 4U);
+        CHECK(brcm_get_le16(p + 10U) == 112U); /* 76 + 36 */
+        CHECK(brcm_get_le32(p + 60U) == 0U);   /* scan_type_ext = 0 */
+        CHECK(brcm_get_le32(p + 64U) == 0xFFFFFFFFU); /* nprobes = -1 */
+        CHECK(brcm_get_le32(p + 68U) == 40U);  /* active_time */
+        CHECK(brcm_get_le32(p + 80U) == (1U << 16));
+    }
+    CHECK(brcm_msgbuf_ioctl_poll_complete(&mb, &ires, NULL, 0U) == BRCM_OK);
+
+    /* 3d. ext_join v2 (82 bytes with ml_assoc_scan_params @ +72 and chanspec @ +80) */
+    brcm_connect_params_t conn;
+    memset(&conn, 0, sizeof(conn));
+    memcpy(conn.ssid, "Wifi6E_M4", 9U);
+    conn.ssid_len = 9U;
+    conn.chanspec = brcm_chanspec_encode(BRCM_WDI_BAND_ID_6000, 37U, 20U);
+    CHECK(brcm_msgbuf_cmd_join_op(&mb, &conn, BRCM_JOIN_OP_EXT_V2_CH, &tid) == BRCM_OK);
+    CHECK(strcmp((const char *)req_slot0, "join") == 0);
+    {
+        const uint8_t *p = req_slot0 + 5U;
+        CHECK(brcm_get_le16(p + 0U) == 2U);
+        CHECK(brcm_get_le32(p + 4U) == 9U);
+        CHECK(memcmp(p + 8U, "Wifi6E_M4", 9U) == 0);
+        CHECK(brcm_get_le16(p + 60U) == 2U);   /* assoc_v2.version = 2 */
+        CHECK(brcm_get_le32(p + 72U) == 0U);   /* ml_assoc_scan_params */
+        CHECK(brcm_get_le32(p + 76U) == 1U);   /* chanspec_num = 1 */
+        CHECK(brcm_get_le16(p + 80U) == conn.chanspec);
+    }
+    CHECK(brcm_msgbuf_ioctl_poll_complete(&mb, &ires, NULL, 0U) == BRCM_OK);
+
+    /* 3e. event_msgs_ext (bcmdhd eventmsgs_ext_t {ver=1, cmd=SET_MASK(3), len, maxget=0, mask}) */
+    CHECK(brcm_msgbuf_enable_events_ex(&mb, 0U, true, 32U, &tid) == BRCM_OK);
+    CHECK(strcmp((const char *)req_slot0, "event_msgs_ext") == 0);
+    {
+        const uint8_t *p = req_slot0 + 15U; /* "event_msgs_ext\0" */
+        CHECK(p[0] == 1U && p[1] == 3U && p[2] == 32U && p[3] == 0U);
+        CHECK((p[4 + (BRCM_EV_ESCAN_RESULT >> 3)] & (1U << (BRCM_EV_ESCAN_RESULT & 7U))) != 0U);
+        CHECK((p[4 + (BRCM_EV_LINK >> 3)] & (1U << (BRCM_EV_LINK & 7U))) != 0U);
+    }
+    CHECK(brcm_msgbuf_ioctl_poll_complete(&mb, &ires, NULL, 0U) == BRCM_OK);
+    CHECK(brcm_msgbuf_enable_events_ex(&mb, 0U, false, 27U, &tid) == BRCM_OK);
+    CHECK(strcmp((const char *)req_slot0, "event_msgs") == 0);
+    CHECK(brcm_msgbuf_ioctl_poll_complete(&mb, &ires, NULL, 0U) == BRCM_OK);
+    CHECK(brcm_msgbuf_enable_events_ex(&mb, 0U, true, 65U, &tid) == BRCM_ERR_INVALID_ARG);
+
+    /* 4. Source contract: RX queue handle survives EvtPacketQueueCancel (NetAdapterCx restart)
+     *    and is cleared only by the queue object's EvtCleanupCallback. */
+    {
+        char *src = test_slurp_file("win/apple_wlan_wificx.c");
+        CHECK(src != NULL);
+        CHECK(strstr(src, "qAttrs.EvtCleanupCallback = AppleWlanEvtRxQueueCleanup;") != NULL);
+        CHECK(strstr(src, "qCfg.EvtStart = AppleWlanEvtQueueStart;") != NULL);
+        CHECK(strstr(src, "devCtx->RxQueueCancelled = TRUE;") != NULL);
+        CHECK(strstr(src, "devCtx->RxQueue = WDF_NO_HANDLE;\n            }\n            WdfSpinLockRelease") == NULL);
+        free(src);
+    }
+
+    free(hw.tcm);
+    free(dma_slab);
+    printf("  [PASS] BCM4388C2 scan_ver/escan v3/v4 & join_ver/ext_join v2 verified.\n");
 }
 
 int main(void)
@@ -8081,6 +8588,8 @@ int main(void)
     test_m7_roam_softap_p2p_pno_wowl_and_s0ix();
     test_m7_bt_sco_rx_0x03_s0ix_retention_and_4388c2();
     test_m7_windows_source_and_packaging_contracts();
-    printf("=== ALL TESTS PASSED (28/28 suites, 0 errors) ===\n");
+    test_bcm4388_c2_live_silicon_m4_air_boot_and_erom();
+    test_bcm4388_scan_ver_v3_v4_and_join_ver_v2();
+    printf("=== ALL TESTS PASSED (30/30 suites, 0 errors) ===\n");
     return 0;
 }

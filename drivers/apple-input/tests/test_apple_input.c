@@ -3797,6 +3797,23 @@ static void test_caps_lock_led_descriptor_wire_tx_ack_and_failsafe(void)
         CHECK(asi_real_dchid_rx_feed(&rx, ack_wire, alen, &consumed, &pkt) == ASI_COMPLETE);
         CHECK(!asi_dchid_is_real_led_ack(&pkt, ASI_REAL_DCHID_IF_KBD));
     }
+
+    /* 6. Zero-stub MTP=0 detection (TX_FREE==0 && RX_COUNT==0) & exponential LED retry backoff */
+    CHECK(asi_real_dc_is_unready_stub(0u, 0u, 0u, 0u));
+    CHECK(asi_real_dc_is_unready_stub(0xFFFFFFFFu, 0u, 0u, 0u));
+    CHECK(asi_real_dc_is_unready_stub(0u, 0xFFFFFFFFu, 0u, 0u));
+    CHECK(!asi_real_dc_is_unready_stub(64u, 0u, 0u, 0u));         /* Live TX FIFO ready */
+    CHECK(!asi_real_dc_is_unready_stub(0u, 16u, 0u, 0u));         /* Live RX bytes pending */
+    CHECK(!asi_real_dc_is_unready_stub(0u, 0u, 1u, 0u));          /* Prior RX packet observed */
+    CHECK(!asi_real_dc_is_unready_stub(0u, 0u, 0u, 1u));          /* Prior LED TX succeeded */
+
+    CHECK(asi_real_dc_led_retry_backoff_ms(1u, 100ULL, 5000ULL) == 100ULL);
+    CHECK(asi_real_dc_led_retry_backoff_ms(2u, 100ULL, 5000ULL) == 200ULL);
+    CHECK(asi_real_dc_led_retry_backoff_ms(3u, 100ULL, 5000ULL) == 400ULL);
+    CHECK(asi_real_dc_led_retry_backoff_ms(4u, 100ULL, 5000ULL) == 800ULL);
+    CHECK(asi_real_dc_led_retry_backoff_ms(6u, 100ULL, 5000ULL) == 3200ULL);
+    CHECK(asi_real_dc_led_retry_backoff_ms(7u, 100ULL, 5000ULL) == 5000ULL);
+    CHECK(asi_real_dc_led_retry_backoff_ms(50u, 100ULL, 5000ULL) == 5000ULL);
 }
 
 /* ==========================================================================

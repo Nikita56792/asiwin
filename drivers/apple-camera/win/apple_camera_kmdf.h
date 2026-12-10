@@ -17,7 +17,7 @@
 extern "C" {
 #endif
 
-#define APPCAM_DRIVER_VERSION_STR  L"1.0.0.12-avstream-cisp"
+#define APPCAM_DRIVER_VERSION_STR  L"1.0.0.17-avstream-cisp"
 #define APPCAM_POOL_TAG            0x6D614341u /* 'ACam' */
 
 /* Supported capture FOURCCs */
@@ -77,6 +77,87 @@ extern "C" {
 #define APPCAM_REG_SOC_NAME        L"CamSocName"
 #define APPCAM_REG_CONTROL_UPDATES L"CamControlUpdates"
 #define APPCAM_REG_STILL_FRAMES    L"CamStillFramesCaptured"
+
+/* ==========================================================================
+ * Diagnostic Control IOCTLs (ABI-compatible with asiwin_diag_abi.h)
+ * ========================================================================== */
+#ifndef FILE_DEVICE_APPCAM
+#define FILE_DEVICE_APPCAM                0x00000023u /* FILE_DEVICE_VIDEO */
+#endif
+#define IOCTL_APPCAM_GET_CAPS \
+    CTL_CODE(FILE_DEVICE_APPCAM, 0x900u, METHOD_BUFFERED, FILE_READ_ACCESS)
+#define IOCTL_APPCAM_GET_FW_DIAG \
+    CTL_CODE(FILE_DEVICE_APPCAM, 0x907u, METHOD_BUFFERED, FILE_READ_ACCESS)
+
+#define APPCAM_CAPS_FLAG_CENTER_STAGE     (1u << 0)
+#define APPCAM_CAPS_FLAG_NV12             (1u << 1)
+#define APPCAM_CAPS_FLAG_YUY2             (1u << 2)
+#define APPCAM_CAPS_FLAG_BGRA32           (1u << 3)
+#define APPCAM_CAPS_FLAG_STREAMING        (1u << 4)
+#define APPCAM_CAPS_FLAG_PRIVACY_LED      (1u << 5)
+#define APPCAM_CAPS_FLAG_FW_READY         (1u << 6)
+#define APPCAM_CAPS_FLAG_FW_LOADED_NO_CAL (1u << 7)
+
+typedef struct _APPCAM_CAPS {
+    uint32_t StructSize;
+    uint32_t ChipId;
+    uint32_t FwGen;
+    uint32_t MaxWidth;
+    uint32_t MaxHeight;
+    uint32_t MaxFps;
+    uint32_t SensorMegapixels;
+    uint32_t Flags;
+    uint32_t ActiveWidth;
+    uint32_t ActiveHeight;
+    uint32_t ActiveFps;
+    uint32_t ActiveOutputFormat;
+    uint64_t FramesCompleted;
+    uint64_t FramesDropped;
+    char     SocName[16];
+    char     SensorDesc[48];
+} APPCAM_CAPS, *PAPPCAM_CAPS;
+
+typedef struct _APPCAM_FW_DIAG {
+    uint32_t StructSize;
+    uint32_t FwState;
+    uint32_t FwFormat;
+    uint32_t FwPresent;
+    uint32_t FwValid;
+    uint32_t FwSizeBytes;
+    uint32_t FwPayloadOffset;
+    uint32_t FwPayloadSize;
+    uint32_t FwCrc32;
+    int32_t  FwErrorCode;
+    uint32_t CalPresent;
+    uint32_t CalValid;
+    uint32_t CalSizeBytes;
+    uint32_t CalCrc32;
+    int32_t  CalErrorCode;
+    uint32_t SensorNativeWidth;
+    uint32_t SensorNativeHeight;
+    uint32_t SensorMaxFps;
+    uint32_t TlvCount;
+    uint32_t HasLensShading;
+    uint32_t HasAwbCal;
+    uint32_t HasBlackLevel;
+    uint16_t AwbGainR_Q12;
+    uint16_t AwbGainGr_Q12;
+    uint16_t AwbGainGb_Q12;
+    uint16_t AwbGainB_Q12;
+    uint32_t BlackLevelR;
+    uint32_t BlackLevelGr;
+    uint32_t BlackLevelGb;
+    uint32_t BlackLevelB;
+    uint64_t QueuePushed;
+    uint64_t QueuePopped;
+    uint64_t QueueOverrunDrops;
+    uint64_t QueueErrorDrops;
+    uint64_t LastPts100Ns;
+    uint8_t  FwSha256[32];
+    uint8_t  CalSha256[32];
+    char     StateName[32];
+    char     BoardId[16];
+} APPCAM_FW_DIAG, *PAPPCAM_FW_DIAG;
 
 #ifdef __cplusplus
 }
