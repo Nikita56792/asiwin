@@ -1,5 +1,5 @@
 diff --git a/drivers/AppleAgxWddm/AppleAgxWddm.inx b/drivers/AppleAgxWddm/AppleAgxWddm.inx
-index b5d528c..2fe0957 100644
+index b5d528c..45c7adc 100644
 --- a/drivers/AppleAgxWddm/AppleAgxWddm.inx
 +++ b/drivers/AppleAgxWddm/AppleAgxWddm.inx
 @@ -3423,7 +3423,7 @@ Provider    = %ProviderString%
@@ -21,7 +21,7 @@ index b5d528c..2fe0957 100644
  %AppleAgxWddm.T8142DeviceDesc% = AppleAgxWddm_T8142_Device, ACPI\AURA8171
  %AppleAgxWddm.ProbeDeviceDesc% = AppleAgxWddm_Device, Root\AppleAgxWddm
  
-@@ -3513,6 +3516,104 @@ HKR,, HardwareInformation.ChipType, %REG_SZ%, "Apple M3 Max (G15C)"
+@@ -3513,6 +3516,105 @@ HKR,, HardwareInformation.ChipType, %REG_SZ%, "Apple M3 Max (G15C)"
  HKR,, HardwareInformation.DacType, %REG_SZ%, "Integrated RAMDAC"
  HKR,, HardwareInformation.BiosString, %REG_SZ%, "Aurora Mu UEFI"
  
@@ -52,6 +52,7 @@ index b5d528c..2fe0957 100644
 +HKR,, AgxwUnifiedArm, %REG_DWORD%, 0x4a313355
 +HKR,, AgxwUnifiedPersist, %REG_DWORD%, 1
 +HKR,, AgxwFirstDrawLift, %REG_DWORD%, 0x4631334a
++HKR,, AgxwFirstDrawUmd, %REG_DWORD%, 0x4631334a
 +HKR,, AgxwFirstDrawAll, %REG_DWORD%, 0x4631334a
 +HKR,, AgxwFirstDrawPresent, %REG_DWORD%, 0x4631334a
 +; Apple M4 (T8132 / G16G): safe inherited GOP framebuffer + EL2 0xF4008000
@@ -126,7 +127,7 @@ index b5d528c..2fe0957 100644
  [AppleAgxWddm_T8142_Device.NT]
  FeatureScore = D6
  CopyFiles    = AppleAgxWddm_Driver, AppleAgxWddm_UMD
-@@ -3753,6 +3854,9 @@ DiskName                      = "Aurora Silicon AGX WDDM Installation Disk"
+@@ -3753,6 +3855,9 @@ DiskName                      = "Aurora Silicon AGX WDDM Installation Disk"
  AppleAgxWddm.DeviceDesc       = "Apple M2 Pro GPU"
  AppleAgxWddm.T8112DeviceDesc  = "Apple M2 GPU (G14G)"
  AppleAgxWddm.T6031DeviceDesc  = "Apple M3 Max display and GPU"
@@ -4241,10 +4242,104 @@ index f0294b0..dce89f4 100644
          Adapter->DisplayFlipSlotSetAddressFlags[
              (ULONG)(slot - &Adapter->DisplayFlipSlots[0])] = 0u;
 diff --git a/drivers/AppleAgxWddm/km/AppleAgxWddmMemoryCdd.c b/drivers/AppleAgxWddm/km/AppleAgxWddmMemoryCdd.c
-index 98f4ac5..d7bc886 100644
+index 98f4ac5..24e227d 100644
 --- a/drivers/AppleAgxWddm/km/AppleAgxWddmMemoryCdd.c
 +++ b/drivers/AppleAgxWddm/km/AppleAgxWddmMemoryCdd.c
-@@ -65,7 +65,7 @@ BOOLEAN AgxwCopyApertureAllocationToBufferLocked(
+@@ -58,6 +58,93 @@ BOOLEAN AgxwCopyApertureAllocationToBufferLocked(
+             AGXW_DISPLAY_COMPAT_COPY_SOURCE_NONE, Length);
+         return FALSE;
+     }
++    if (allocation->DirectScanout &&
++        AgxwAllowsInheritedFbFallback(Adapter) &&
++        InterlockedCompareExchange(&Adapter->DisplayScanoutMode, 0, 0) ==
++            AGXW_DISPLAY_SCANOUT_UNAVAILABLE) {
++        /* A DirectScanout primary (e.g. hardware DWM on M4 G16G in safe GOP
++         * fallback mode) renders directly into allocation->FallbackRecords
++         * (noncached GPU-target pages). Copy directly from record->Backing
++         * WITHOUT refreshing from record->Alias, which holds zeroed VidMm
++         * pages and would overwrite completed GPU output.
++         *
++         * DirectScanout backing pages are MmNonCached (contiguous pool chunks),
++         * so avoid per-page KeFlushIoBuffers/hash-lookups and coalesce
++         * contiguous VA runs into bulk RtlCopyMemory transfers. */
++        SIZE_T expected_pages = (SIZE_T)(
++            allocation->Plan.allocation_size / NTASI_AGX_BO_UAT_PAGE_SIZE);
++        if (!AgxwAllocationValid(allocation, Adapter) ||
++            allocation->FallbackRecords == NULL ||
++            expected_pages == 0u ||
++            expected_pages != allocation->ShadowPageCount ||
++            InterlockedCompareExchange(
++                &allocation->DisplayReferenceCount, 0, 0) <= 0) {
++            AgxwDisplayCompatibilityCopyTrace(
++                Adapter, AGXW_DISPLAY_COMPAT_COPY_STAGE_FALLBACK_VALIDATE,
++                STATUS_INVALID_DEVICE_STATE, MAXSIZE_T, 0u,
++                AGXW_DISPLAY_COMPAT_COPY_SOURCE_FALLBACK_BACKING, Length);
++            return FALSE;
++        }
++        KeMemoryBarrier();
++        SIZE_T copied = 0u;
++        while (copied < Length) {
++            SIZE_T page_index = copied / NTASI_AGX_BO_UAT_PAGE_SIZE;
++            SIZE_T page_offset = copied & (NTASI_AGX_BO_UAT_PAGE_SIZE - 1u);
++            SIZE_T chunk = Length - copied;
++            PAGXW_ALLOCATION_FALLBACK_RECORD record =
++                &allocation->FallbackRecords[page_index];
++            PAGXW_KERNEL_ALLOCATION backing = &record->Backing;
++            const UCHAR *src_base;
++            if (chunk > NTASI_AGX_BO_UAT_PAGE_SIZE - page_offset)
++                chunk = NTASI_AGX_BO_UAT_PAGE_SIZE - page_offset;
++            if (record->State != 2u ||
++                backing->CpuAddress == NULL ||
++                backing->Size != NTASI_AGX_BO_UAT_PAGE_SIZE) {
++                AgxwDisplayCompatibilityCopyTrace(
++                    Adapter, AGXW_DISPLAY_COMPAT_COPY_STAGE_FALLBACK_COPY,
++                    STATUS_INVALID_DEVICE_STATE, page_index, record->State,
++                    AGXW_DISPLAY_COMPAT_COPY_SOURCE_FALLBACK_BACKING, Length);
++                return FALSE;
++            }
++            if (backing->CacheType == MmCached && backing->Mdl != NULL)
++                KeFlushIoBuffers(backing->Mdl, TRUE, TRUE);
++            src_base = (const UCHAR *)backing->CpuAddress + page_offset;
++            /* Coalesce contiguous non-cached pages from the same pool chunk. */
++            if (backing->CacheType != MmCached && page_offset == 0u) {
++                SIZE_T run_bytes = chunk;
++                SIZE_T next_page = page_index + 1u;
++                while (copied + run_bytes < Length && next_page < expected_pages) {
++                    PAGXW_ALLOCATION_FALLBACK_RECORD nr =
++                        &allocation->FallbackRecords[next_page];
++                    PAGXW_KERNEL_ALLOCATION nb = &nr->Backing;
++                    SIZE_T rem = Length - (copied + run_bytes);
++                    SIZE_T add = rem > NTASI_AGX_BO_UAT_PAGE_SIZE
++                                     ? NTASI_AGX_BO_UAT_PAGE_SIZE
++                                     : rem;
++                    if (nr->State != 2u ||
++                        nb->CacheType == MmCached ||
++                        nb->CpuAddress == NULL ||
++                        nb->Size != NTASI_AGX_BO_UAT_PAGE_SIZE ||
++                        (const UCHAR *)nb->CpuAddress != src_base + run_bytes) {
++                        break;
++                    }
++                    run_bytes += add;
++                    next_page++;
++                }
++                chunk = run_bytes;
++            }
++            RtlCopyMemory((PUCHAR)Destination + copied, src_base, chunk);
++            copied += chunk;
++        }
++        KeMemoryBarrier();
++        AgxwDisplayCompatibilityCopyTrace(
++            Adapter, AGXW_DISPLAY_COMPAT_COPY_STAGE_COMPLETE, STATUS_SUCCESS,
++            MAXSIZE_T, 0u, AGXW_DISPLAY_COMPAT_COPY_SOURCE_FALLBACK_BACKING,
++            Length);
++        (VOID)InterlockedIncrement(
++            &Adapter->DisplayCompatibilityCopySuccessCount);
++        return TRUE;
++    }
+     resolve_status = AgxwResolveDisplayApertureOffsetLocked(
+         Adapter, allocation, Length, &ApertureOffset, NULL);
+     AgxwDisplayCompatibilityCopyTrace(
+@@ -65,7 +152,7 @@ BOOLEAN AgxwCopyApertureAllocationToBufferLocked(
          MAXSIZE_T, 0u, AGXW_DISPLAY_COMPAT_COPY_SOURCE_NONE, Length);
      if (resolve_status == STATUS_NOT_FOUND &&
          (supplied_offset == 0u ||
@@ -10342,7 +10437,7 @@ index c431833..53c4359 100644
   * &size): status, the type and size it reported, the value it wrote. */
  struct triton_fd_dword tritonFdDwordRead(long status, uint32_t type,
 diff --git a/umd/compat/tritonFirstDraw.c b/umd/compat/tritonFirstDraw.c
-index 68f16e1..1e542f1 100644
+index 68f16e1..cac7644 100644
 --- a/umd/compat/tritonFirstDraw.c
 +++ b/umd/compat/tritonFirstDraw.c
 @@ -16,8 +16,6 @@
@@ -10498,7 +10593,90 @@ index 68f16e1..1e542f1 100644
      }
      g_fd_status = status;
      return TRUE;
-@@ -501,8 +529,8 @@ tritonFirstDrawGate(void)
+@@ -285,7 +313,11 @@ tritonFdLatchDecide(PINIT_ONCE once, PVOID param, PVOID *ctx)
+                     "0x%08lx length %lu", (unsigned long)status, got);
+         return TRUE;
+     }
+-    wcscpy(path, g_fd_log);
++    if (g_fd_log[0] != L'\0') {
++        wcscpy(path, g_fd_log);
++    } else {
++        wcscpy(path, L"C:\\Windows\\Temp\\triton_fd.log");
++    }
+     slash = wcsrchr(path, L'\\');
+     if (slash == NULL || slash == path ||
+         (size_t)(slash - path) + 40u >= ARRAYSIZE(path)) {
+@@ -304,7 +336,7 @@ tritonFdLatchDecide(PINIT_ONCE once, PVOID param, PVOID *ctx)
+     if (file != INVALID_HANDLE_VALUE) {
+         GetSystemTime(&now);
+         n = (DWORD)_snprintf_s(text, sizeof(text), _TRUNCATE,
+-                               "pid %lu since %04u-%02u-%02u %02u:%02u:%02uZ",
++                               "pid %lu gen 1 since %04u-%02u-%02u %02u:%02u:%02uZ",
+                                GetCurrentProcessId(), now.wYear, now.wMonth,
+                                now.wDay, now.wHour, now.wMinute, now.wSecond);
+         if ((int)n > 0)
+@@ -333,9 +365,12 @@ tritonFdLatchDecide(PINIT_ONCE once, PVOID param, PVOID *ctx)
+     for (DWORD i = 0; i < n; ++i)
+         if (text[i] < ' ' || text[i] > '~')
+             text[i] = '?';
+-    /* The latch is per dwm.exe process (one dwm.exe per boot, every device for
+-     * its life). If Windows unloads and reloads this DLL inside the same
+-     * dwm.exe PID after a device teardown, keep the latch for its owner PID. */
++    /* The latch is per dwm.exe process (every device for its life). If Windows
++     * unloads and reloads this DLL inside the same dwm.exe PID after a device
++     * teardown, keep the latch for its owner PID. Also allow clean handoff
++     * when the previous owner PID has already exited (e.g. Windows pre-logon
++     * dwm.exe -> desktop dwm.exe transition), capped at 4 generations per boot
++     * so a genuine crash loop still trips the latch safely. */
+     {
+         char own[32];
+         int own_n = _snprintf_s(own, sizeof(own), _TRUNCATE,
+@@ -346,6 +381,44 @@ tritonFdLatchDecide(PINIT_ONCE once, PVOID param, PVOID *ctx)
+             tritonFdLog("gate: latch retained by owner %s", text);
+             return TRUE;
+         }
++        if (strncmp(text, "pid ", 4) == 0) {
++            DWORD old_pid = (DWORD)strtoul(text + 4, NULL, 10);
++            DWORD gen = 1u;
++            const char *gen_p = strstr(text, " gen ");
++            BOOL old_alive = FALSE;
++            if (gen_p != NULL)
++                gen = (DWORD)strtoul(gen_p + 5, NULL, 10);
++            if (old_pid != 0u) {
++                HANDLE proc = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION,
++                                          FALSE, old_pid);
++                if (proc != NULL) {
++                    DWORD ec = 0;
++                    if (GetExitCodeProcess(proc, &ec) && ec == STILL_ACTIVE)
++                        old_alive = TRUE;
++                    CloseHandle(proc);
++                }
++            }
++            if (!old_alive && gen < 4u) {
++                file = CreateFileW(path, GENERIC_WRITE, FILE_SHARE_READ, NULL,
++                                   CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL);
++                if (file != INVALID_HANDLE_VALUE) {
++                    GetSystemTime(&now);
++                    n = (DWORD)_snprintf_s(
++                        text, sizeof(text), _TRUNCATE,
++                        "pid %lu gen %lu since %04u-%02u-%02u %02u:%02u:%02uZ",
++                        GetCurrentProcessId(), (unsigned long)(gen + 1u),
++                        now.wYear, now.wMonth, now.wDay,
++                        now.wHour, now.wMinute, now.wSecond);
++                    if ((int)n > 0)
++                        (void)WriteFile(file, text, n, &n, NULL);
++                    CloseHandle(file);
++                    g_fd_latch_won = TRUE;
++                    tritonFdLog("gate: latch handed off from exited pid %lu (gen %lu)",
++                                (unsigned long)old_pid, (unsigned long)(gen + 1u));
++                    return TRUE;
++                }
++            }
++        }
+     }
+     FD_LATCH_WHY("gate: refuse, latch held by %s", n != 0u ? text : "pid ? since ?");
+     return TRUE;
+@@ -501,8 +574,8 @@ tritonFirstDrawGate(void)
          return 0;
      }
      InterlockedExchange(&g_fd_env_set, 1);
@@ -10509,7 +10687,7 @@ index 68f16e1..1e542f1 100644
                  env == TRITON_FD_ENV_KEPT ? "kept (set earlier by this DLL)"
                                            : "set");
      if (verdict == TRITON_FD_ADMIT_DWM)
-@@ -543,9 +571,10 @@ tritonFirstDrawOpenAdapterAllowed(void)
+@@ -543,9 +616,10 @@ tritonFirstDrawOpenAdapterAllowed(void)
              tritonFdLog("open-adapter: refuse dwm.exe, driver key: %s failed status %ld",
                          g_fd_step, g_fd_status);
          else

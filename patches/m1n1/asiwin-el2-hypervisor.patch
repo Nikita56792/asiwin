@@ -1435,7 +1435,7 @@ index 9a575e9..37e9b7d 100644
  
  void heapblock_set_limit(void *limit)
 diff --git a/src/hv/hv.c b/src/hv/hv.c
-index 62724b8..09a8512 100644
+index 62724b8..cbc05a1 100644
 --- a/src/hv/hv.c
 +++ b/src/hv/hv.c
 @@ -2,15 +2,40 @@
@@ -1915,7 +1915,7 @@ index 62724b8..09a8512 100644
  
  static bool hv_has_ecv;
  static bool hv_should_exit[MAX_CPUS];
-@@ -81,134 +526,2377 @@ static bool hv_cpu_state_setup_hook(void)
+@@ -81,134 +526,2378 @@ static bool hv_cpu_state_setup_hook(void)
          u32 cpu;
          u64 reg[2];
  
@@ -2372,17 +2372,18 @@ index 62724b8..09a8512 100644
 +    }
 +
 +    /* Route /arm-io/gfx-asc mailbox recv-not-empty IRQ -> guest SPI 718 (HV_WIN_PLAT_GFX_ASC_SPI):
-+     *   - T8112 (ascwrap-v4): irqs[2] (AIC2 712; NEVER irqs[3]=711 recv-empty!)
-+     *   - M4 family (iop,ascwrap-v6, e.g. T6041): irqs[3] (AIC3 1503)
++     *   Apple ascwrap (both v4 and v6) wires AIC lines as [base+0=A2I_NOT_EMPTY,
++     *   base+1=A2I_EMPTY, base+2=I2A_EMPTY, base+3=I2A_NOT_EMPTY]. In ADT the
++     *   pairs are [base+1, base+0, base+3, base+2] (T8112: [710,709,712,711],
++     *   T8132: [994,993,996,995]), so I2A_NOT_EMPTY is max(irqs[2], irqs[3]).
 +     * Mask physical AIC until guest enables SPI 718. */
 +    u32 gfx_asc_irq = 0;
 +    int gfx_asc_node = adt_path_offset(adt, "/arm-io/gfx-asc");
 +    if (gfx_asc_node >= 0) {
 +        u32 ilen = 0;
 +        const u32 *irqs = adt_getprop(adt, gfx_asc_node, "interrupts", &ilen);
-+        bool is_ascwrap_v6 = adt_is_compatible(adt, gfx_asc_node, "iop,ascwrap-v6");
-+        if (is_ascwrap_v6 && irqs && ilen >= 4u * sizeof(u32))
-+            gfx_asc_irq = irqs[3];
++        if (irqs && ilen >= 4u * sizeof(u32))
++            gfx_asc_irq = (irqs[2] > irqs[3]) ? irqs[2] : irqs[3];
 +        else if (irqs && ilen >= 3u * sizeof(u32))
 +            gfx_asc_irq = irqs[2];
 +        else if (irqs && ilen >= sizeof(u32))
@@ -4390,7 +4391,7 @@ index 62724b8..09a8512 100644
  }
  
  static void hv_set_gxf_vbar(void)
-@@ -223,6 +2911,17 @@ void hv_start(void *entry, u64 regs[4])
+@@ -223,6 +2912,17 @@ void hv_start(void *entry, u64 regs[4])
          return;
      }
  
@@ -4408,7 +4409,7 @@ index 62724b8..09a8512 100644
      if (!hv_cpu_power_init()) {
          printf("HV: CPU power protection hooks failed; can't start the hypervisor\n");
          return;
-@@ -238,12 +2937,16 @@ void hv_start(void *entry, u64 regs[4])
+@@ -238,12 +2938,16 @@ void hv_start(void *entry, u64 regs[4])
          return;
      }
  
@@ -4426,7 +4427,7 @@ index 62724b8..09a8512 100644
      msr(VBAR_EL1, _hv_vectors_start);
  
      if (gxf_enabled())
-@@ -253,53 +2956,115 @@ void hv_start(void *entry, u64 regs[4])
+@@ -253,53 +2957,115 @@ void hv_start(void *entry, u64 regs[4])
      hv_secondary_info.hacr = mrs(HACR_EL2);
      hv_secondary_info.vtcr = mrs(VTCR_EL2);
      hv_secondary_info.vttbr = mrs(VTTBR_EL2);
@@ -4559,7 +4560,7 @@ index 62724b8..09a8512 100644
              spin_unlock(&bhl);
              smp_wait(i);
              spin_lock(&bhl);
-@@ -307,24 +3072,77 @@ void hv_start(void *entry, u64 regs[4])
+@@ -307,24 +3073,77 @@ void hv_start(void *entry, u64 regs[4])
          }
      }
  
@@ -4641,7 +4642,7 @@ index 62724b8..09a8512 100644
  
      if (cpu_features->apple_sysregs_unlocked) {
          msr(SYS_IMP_APL_AMX_CTL_EL2, info->amx_ctl);
-@@ -332,11 +3150,13 @@ static void hv_init_secondary(struct hv_secondary_info_t *info)
+@@ -332,11 +3151,13 @@ static void hv_init_secondary(struct hv_secondary_info_t *info)
          msr(SYS_IMP_APL_APVMKEYHI_EL2, info->apvmkeyhi);
          msr(SYS_IMP_APL_APSTS_EL12, info->apsts);
      }
@@ -4660,7 +4661,7 @@ index 62724b8..09a8512 100644
      if (cpu_features->apple_sysregs_unlocked) {
          msr(SYS_IMP_APL_SPRR_CONFIG_EL1, info->sprr_config);
          /* GXF_CONFIG is UNDEF unless SPRR is enabled */
-@@ -353,10 +3173,19 @@ static void hv_init_secondary(struct hv_secondary_info_t *info)
+@@ -353,10 +3174,19 @@ static void hv_init_secondary(struct hv_secondary_info_t *info)
          msr(SYS_IMP_APL_AVNCR_EL2, &anvMem[smp_id()]);
      }
  
@@ -4683,7 +4684,7 @@ index 62724b8..09a8512 100644
  
      // For M3 and up, CNTHCTL_EL2 must be written after the counter redirection
      sysop("isb");
-@@ -365,60 +3194,139 @@ static void hv_init_secondary(struct hv_secondary_info_t *info)
+@@ -365,60 +3195,139 @@ static void hv_init_secondary(struct hv_secondary_info_t *info)
      if (gxf_enabled())
          gl2_call(hv_set_gxf_vbar, 0, 0, 0, 0);
  
@@ -4839,7 +4840,7 @@ index 62724b8..09a8512 100644
  
      /* IPI all CPUs. This might result in spurious IPIs to the guest... */
      for (int i = 0; i < MAX_CPUS; i++) {
-@@ -427,19 +3335,38 @@ void hv_rendezvous(void)
+@@ -427,19 +3336,38 @@ void hv_rendezvous(void)
          }
      }
  
@@ -4882,7 +4883,7 @@ index 62724b8..09a8512 100644
          return false;
      }
      printf("HV: switching to CPU #%d\n", cpu);
-@@ -533,18 +3460,70 @@ void hv_arm_tick(bool secondary)
+@@ -533,18 +3461,70 @@ void hv_arm_tick(bool secondary)
          msr(CNTP_TVAL_EL0, hv_tick_interval);
      msr(CNTP_CTL_EL0, CNTx_CTL_ENABLE);
      hv_sprr_timer_arm();
@@ -8732,10 +8733,10 @@ index 0000000..efe695e
 +#endif /* HV_WIN_H */
 diff --git a/src/hv/hv_win_agx.c b/src/hv/hv_win_agx.c
 new file mode 100644
-index 0000000..964ef95
+index 0000000..5a839a0
 --- /dev/null
 +++ b/src/hv/hv_win_agx.c
-@@ -0,0 +1,2075 @@
+@@ -0,0 +1,2077 @@
 +/* SPDX-License-Identifier: GPL-2.0-or-later OR MIT */
 +
 +#include "hv_win_agx.h"
@@ -10692,7 +10693,9 @@ index 0000000..964ef95
 +    ilen = 0u;
 +    const u32 *asc_irqs = adt_getprop(adt, asc_node, "interrupts", &ilen);
 +    if (asc_irqs && ilen >= 4u * sizeof(u32))
-+        asc_aic = asc_irqs[3];
++        asc_aic = (asc_irqs[2] > asc_irqs[3]) ? asc_irqs[2] : asc_irqs[3];
++    else if (asc_irqs && ilen >= 3u * sizeof(u32))
++        asc_aic = asc_irqs[2];
 +    else if (asc_irqs && ilen >= sizeof(u32))
 +        asc_aic = asc_irqs[0];
 +    if (!asc_aic) {
@@ -15975,10 +15978,10 @@ index 0000000..fef6032
 +#endif /* HV_WIN_CPPC_H */
 diff --git a/src/hv/hv_win_msi.c b/src/hv/hv_win_msi.c
 new file mode 100644
-index 0000000..bb80a2b
+index 0000000..bc5ca2c
 --- /dev/null
 +++ b/src/hv/hv_win_msi.c
-@@ -0,0 +1,678 @@
+@@ -0,0 +1,681 @@
 +/* SPDX-License-Identifier: GPL-2.0-or-later OR MIT */
 +
 +#include "hv_win_msi.h"
@@ -16590,8 +16593,11 @@ index 0000000..bb80a2b
 +        }
 +
 +        if (is_gfx_asc) {
-+            bool is_v6 = adt_compat_has_prefix(arm_io, "iop,ascwrap-v6");
-+            u32 recv_idx = (is_v6 && n >= 4u) ? 3u : ((n >= 3u) ? 2u : 0u);
++            /* Apple ascwrap (v4 & v6) I2A_NOT_EMPTY is always max(irqs[2], irqs[3])
++             * (e.g. T8112 [710,709,712,711] -> 712, T8132 [994,993,996,995] -> 996;
++             * NEVER pick recv-empty 711/995 which storms while FIFO is empty!). */
++            u32 recv_idx = (n >= 4u) ? ((irqs[2] > irqs[3]) ? 2u : 3u)
++                                     : ((n >= 3u) ? 2u : 0u);
 +            u32 assigned_spi = 0u;
 +            if (hv_win_msi_remap_gfx_asc_irq(irqs[recv_idx], &assigned_spi) > 0) {
 +                printf("HV WIN MSI: %s AIC %u -> fixed guest SPI %u\n", name, irqs[recv_idx],
@@ -16659,7 +16665,7 @@ index 0000000..bb80a2b
 +#endif
 diff --git a/src/hv/hv_win_msi.h b/src/hv/hv_win_msi.h
 new file mode 100644
-index 0000000..3f9badc
+index 0000000..a0eb764
 --- /dev/null
 +++ b/src/hv/hv_win_msi.h
 @@ -0,0 +1,233 @@
@@ -16740,7 +16746,7 @@ index 0000000..3f9badc
 +#define HV_WIN_T8132_ANS0_MBOX_IRQ   1004u /* /arm-io/ans ASC mailbox AIC3 IRQ 1004 */
 +#define HV_WIN_T8132_ANS0_AIC_IRQ    1018u /* /arm-io/ans NVMe completion AIC3 IRQ 1018 (-> SPI 712) */
 +#define HV_WIN_T8132_AGX0_AIC_IRQ    975u  /* Live Mac16,13 /arm-io/sgx AIC3 IRQ 975 (-> SPI 714) */
-+#define HV_WIN_T8132_GFX_ASC_AIC_IRQ 995u  /* Live Mac16,13 /arm-io/gfx-asc AIC3 IRQ 995 (-> SPI 718) */
++#define HV_WIN_T8132_GFX_ASC_AIC_IRQ 996u  /* Live Mac16,13 /arm-io/gfx-asc interrupts[2] = recv-not-empty (NOT 995 recv-empty!) (-> SPI 718) */
 +#define HV_WIN_T8132_CAM0_AIC_IRQ_LIVE 369u /* Live Mac16,13 /arm-io/isp AIC3 IRQ 369 (-> SPI 715) */
 +#define HV_WIN_T8132_SMC0_AIC_IRQ    563u  /* Live Mac16,13 /arm-io/smc I2A AIC3 IRQ 563 (-> SPI 725) */
 +#define HV_WIN_T8132_AVD0_AIC_IRQ    948u  /* Live Mac16,13 /arm-io/avd interrupts[0] (-> SPI 719) */
