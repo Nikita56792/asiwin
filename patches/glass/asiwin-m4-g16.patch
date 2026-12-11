@@ -1,5 +1,5 @@
 diff --git a/drivers/AppleAgxWddm/AppleAgxWddm.inx b/drivers/AppleAgxWddm/AppleAgxWddm.inx
-index b5d528c..45c7adc 100644
+index b5d528c..56f3881 100644
 --- a/drivers/AppleAgxWddm/AppleAgxWddm.inx
 +++ b/drivers/AppleAgxWddm/AppleAgxWddm.inx
 @@ -3423,7 +3423,7 @@ Provider    = %ProviderString%
@@ -7,7 +7,7 @@ index b5d528c..45c7adc 100644
  ; fix: it moved the measurement only from 41.6 ms to 40.9 ms, so the block is
  ; the swap latency itself and not the sleep granularity.
 -DriverVer   = 12/08/2026,0.1.877.0
-+DriverVer   = 12/10/2026,0.1.878.0
++DriverVer   = 12/11/2026,0.1.880.0
  CatalogFile = AppleAgxWddm.cat
  PnpLockdown = 1
  
@@ -2822,7 +2822,7 @@ index b157c30..c7e9777 100644
  #if defined(__cplusplus)
  }
 diff --git a/drivers/AppleAgxWddm/core/agxw_g15_job.c b/drivers/AppleAgxWddm/core/agxw_g15_job.c
-index c7cb5c0..6b156e8 100644
+index c7cb5c0..bf24294 100644
 --- a/drivers/AppleAgxWddm/core/agxw_g15_job.c
 +++ b/drivers/AppleAgxWddm/core/agxw_g15_job.c
 @@ -110,23 +110,32 @@
@@ -3439,16 +3439,42 @@ index c7cb5c0..6b156e8 100644
          put32(q, 0x2d4u, 0x40000002u); /* END */
      }
      memcpy(w + CP_SEQ_EMBED_OFF, q, CP_SEQ_SIZE);
-@@ -1691,7 +1960,7 @@ static int validate_render_cmd(struct agxw_g17_job *j, struct agxw_kernel_uat_ma
+@@ -1679,9 +1948,10 @@ static int validate_render_cmd(struct agxw_g17_job *j, struct agxw_kernel_uat_ma
+         return AGXW_G17_JOB_ERR_TRANSLATE;
+     }
+     if (cmd.width == 0u || cmd.height == 0u || cmd.width > 16384u || cmd.height > 16384u ||
+-        cmd.layers == 0u || (cmd.utile_width != 16u && cmd.utile_width != 32u) ||
++        cmd.layers == 0u || cmd.layers > 2048u ||
++        (cmd.utile_width != 16u && cmd.utile_width != 32u) ||
+         (cmd.utile_height != 16u && cmd.utile_height != 32u) ||
+-        (cmd.samples != 1u && cmd.samples != 2u && cmd.samples != 4u) || cmd.sample_size == 0u)
++        (cmd.samples != 1u && cmd.samples != 2u && cmd.samples != 4u))
+     {
+         if (refusal != NULL)
+         {
+@@ -1691,7 +1961,20 @@ static int validate_render_cmd(struct agxw_g17_job *j, struct agxw_kernel_uat_ma
          }
          return AGXW_G17_JOB_ERR_TRANSLATE;
      }
 -    compute_geometry(&cmd, VA_HEAP_META(0), &geo);
++    /* Allow sample_size == 0 for depth-only / shadow-map / colorless passes
++     * (matching agxw_agx3_translate.c), while still capping tilebuffer bytes. */
++    if ((uint64_t)cmd.sample_size * cmd.utile_width * cmd.utile_height * cmd.samples >
++        AGXW_G17_TRANSLATE_TILE_CAPACITY)
++    {
++        if (refusal != NULL)
++        {
++            refusal->status = AGXW_G17_JOB_ERR_TRANSLATE;
++            refusal->translate_status = AGXW_G17_TRANSLATE_TILEBUFFER_SIZE;
++            refusal->detail.step = AGXW_G17_TRANSLATE_STEP_COMMAND;
++        }
++        return AGXW_G17_JOB_ERR_TRANSLATE;
++    }
 +    compute_geometry(&cmd, VA_HEAP_META(0), job_num_clusters(j), job_gpu_generation(j), &geo);
      if (geo.tpc_bytes > G15_TPC_BYTES || geo.tilemap_bytes > G15_TILEMAP_BYTES)
      {
          if (refusal != NULL)
-@@ -1946,9 +2215,19 @@ static int open_common(struct agxw_g17_job *j, struct agxw_g17_boot *boot,
+@@ -1946,9 +2229,19 @@ static int open_common(struct agxw_g17_job *j, struct agxw_g17_boot *boot,
      put64(gs->render_threshold.mem.cpu, 0u, 2u);
      put64(gs->render_threshold.mem.cpu, 8u, 2u);
      put64(gs->compute_threshold.mem.cpu, 0u, 1u);
@@ -3471,7 +3497,7 @@ index c7cb5c0..6b156e8 100644
  
      /* 2. Allocate & map shared 64 MiB PB heap (16 x 4 MiB) + single PB manager (id=0). */
      j->trace.stage = (uint32_t)AGXW_G17_JOB_STAGE_PARAMETER_BUFFER;
-@@ -1965,7 +2244,7 @@ static int open_common(struct agxw_g17_job *j, struct agxw_g17_boot *boot,
+@@ -1965,7 +2258,7 @@ static int open_common(struct agxw_g17_job *j, struct agxw_g17_boot *boot,
          (st = alloc_kobj(j, PAGE_SIZE, AGXW_G15_PROT_FW, 0, &gs->pb_records)) != 0 ||
          (st = alloc_kobj(j, G15_PB_BLOCK_LIST_SIZE, AGXW_G15_PROT_FW, 0, &gs->pb_blocks)) != 0)
          return st;
@@ -3480,7 +3506,7 @@ index c7cb5c0..6b156e8 100644
  
      /* 3. Allocate & map shared 128 MiB compute UMA pool + depth-8 compute work slots. */
      j->trace.stage = (uint32_t)AGXW_G17_JOB_STAGE_COMPUTE_STORAGE;
-@@ -2292,7 +2571,7 @@ int agxw_g15_job_submit(struct agxw_g17_job *job, const void *command, size_t co
+@@ -2292,7 +2585,7 @@ int agxw_g15_job_submit(struct agxw_g17_job *job, const void *command, size_t co
  
      if (!ru->clean)
          scrub_render_pass(ru);
@@ -3489,7 +3515,7 @@ index c7cb5c0..6b156e8 100644
      ru->tpc_dirty = geo.tpc_bytes;
      ru->tilemap_dirty = geo.tilemap_bytes;
      ru->clean = 0u;
-@@ -2304,7 +2583,8 @@ int agxw_g15_job_submit(struct agxw_g17_job *job, const void *command, size_t co
+@@ -2304,7 +2597,8 @@ int agxw_g15_job_submit(struct agxw_g17_job *job, const void *command, size_t co
      memcpy(ru->ta_work.mem.cpu, gs->scratch_ta_work, TA_WORK_SIZE);
      memcpy(ru->ta_seq.mem.cpu, gs->scratch_ta_seq, TA_SEQ_SIZE);
      memcpy(ru->fs_work.mem.cpu, gs->scratch_fs_work, FS_WORK_SIZE);
@@ -4018,7 +4044,7 @@ index a62e1f1..3351f04 100644
          }
          if (!NT_SUCCESS(displayStatus)) {
 diff --git a/drivers/AppleAgxWddm/km/AppleAgxWddm.h b/drivers/AppleAgxWddm/km/AppleAgxWddm.h
-index a029076..465fb4b 100644
+index a029076..59a9135 100644
 --- a/drivers/AppleAgxWddm/km/AppleAgxWddm.h
 +++ b/drivers/AppleAgxWddm/km/AppleAgxWddm.h
 @@ -3987,7 +3987,10 @@ typedef struct _AGXW_ADAPTER {
@@ -4083,6 +4109,19 @@ index a029076..465fb4b 100644
  }
  static __forceinline BOOLEAN AgxwUsesAgx3Backend(const AGXW_ADAPTER *Adapter)
  {
+@@ -6003,6 +6027,12 @@ BOOLEAN AgxwCopyApertureAllocationToBufferLocked(
+     _In_ uint64_t ApertureOffset,
+     _Out_writes_bytes_(Length) PVOID Destination,
+     _In_ SIZE_T Length);
++BOOLEAN AgxwCopyDisplayAllocationToFrameBuffer(
++    _Inout_ PAGXW_ADAPTER Adapter,
++    _In_ HANDLE AllocationHandle,
++    _In_ uint64_t ApertureOffset,
++    _Out_writes_bytes_(Length) PVOID Destination,
++    _In_ SIZE_T Length);
+ /* SourceVirtualAddress/CopySource are the GpuMmu route: used only when the
+  * source is describable by neither the aperture ledger nor its shadow records,
+  * which is the normal state for a CDD blit source under a NoPatchingRequired
 diff --git a/drivers/AppleAgxWddm/km/AppleAgxWddmCaps.c b/drivers/AppleAgxWddm/km/AppleAgxWddmCaps.c
 index 73d455d..49d9a3f 100644
 --- a/drivers/AppleAgxWddm/km/AppleAgxWddmCaps.c
@@ -4167,7 +4206,7 @@ index 73d455d..49d9a3f 100644
      if (Adapter->Identity.magic != AGXW_ADAPTER_IDENTITY_MAGIC ||
          Adapter->Identity.version != AGXW_ADAPTER_IDENTITY_VERSION ||
 diff --git a/drivers/AppleAgxWddm/km/AppleAgxWddmDisplay.c b/drivers/AppleAgxWddm/km/AppleAgxWddmDisplay.c
-index f0294b0..dce89f4 100644
+index f0294b0..57ba640 100644
 --- a/drivers/AppleAgxWddm/km/AppleAgxWddmDisplay.c
 +++ b/drivers/AppleAgxWddm/km/AppleAgxWddmDisplay.c
 @@ -1244,8 +1244,10 @@ NTSTATUS AgxwStartDisplayFlip(_Inout_ PAGXW_ADAPTER Adapter)
@@ -4192,7 +4231,23 @@ index f0294b0..dce89f4 100644
                  adapter->Display.FrameBuffer.base != NULL &&
                  adapter->Display.FrameBufferLength != 0u) {
                  BOOLEAN copy_ok = TRUE;
-@@ -5766,7 +5768,7 @@ static NTSTATUS AgxwDisplayQueueMpoPlaneDisable(
+@@ -4629,14 +4631,10 @@ static VOID AgxwDisplayFlipWorkerRun(_Inout_ PAGXW_ADAPTER adapter)
+                             STATUS_GRAPHICS_INVALID_VIDEO_PRESENT_SOURCE_MODE;
+                         copy_ok = FALSE;
+                     } else {
+-                        KeEnterCriticalRegion();
+-                        ExAcquirePushLockExclusive(&adapter->DeviceLock);
+-                        copy_ok = AgxwCopyApertureAllocationToBufferLocked(
++                        copy_ok = AgxwCopyDisplayAllocationToFrameBuffer(
+                             adapter, view.Allocation,
+                             (uint64_t)address.QuadPart,
+                             adapter->Display.FrameBuffer.base, copy_length);
+-                        ExReleasePushLockExclusive(&adapter->DeviceLock);
+-                        KeLeaveCriticalRegion();
+                         status = copy_ok ? STATUS_SUCCESS
+                                          : STATUS_DEVICE_NOT_READY;
+                     }
+@@ -5766,7 +5764,7 @@ static NTSTATUS AgxwDisplayQueueMpoPlaneDisable(
       * and on the unified owner (or T8112 inherited-framebuffer mode) it must
       * not inherit a stale marker that would latch its zero PrimaryAddress. */
      if (AgxwIsUnifiedOwner(Adapter) ||
@@ -4201,7 +4256,7 @@ index f0294b0..dce89f4 100644
           InterlockedCompareExchange(&Adapter->DisplayScanoutMode, 0, 0) ==
               AGXW_DISPLAY_SCANOUT_UNAVAILABLE))
          Adapter->DisplayFlipSlotSetAddressFlags[
-@@ -6045,6 +6047,21 @@ NTSTATUS AgxwUpdateMonitorLinkInfo(
+@@ -6045,6 +6043,21 @@ NTSTATUS AgxwUpdateMonitorLinkInfo(
          return STATUS_INVALID_PARAMETER;
      (VOID)InterlockedIncrement(&adapter->UpdateMonitorLinkInfoCount);
      if (Args->VideoPresentTargetId != APPLE_DISPLAY_VIDPN_TARGET_ID) {
@@ -4223,7 +4278,7 @@ index f0294b0..dce89f4 100644
          (VOID)InterlockedIncrement(
              &adapter->UpdateMonitorLinkInfoRejectCount);
          return STATUS_INVALID_PARAMETER;
-@@ -6093,7 +6110,7 @@ NTSTATUS AgxwDisplayQueueFlipForBlt(
+@@ -6093,7 +6106,7 @@ NTSTATUS AgxwDisplayQueueFlipForBlt(
      scanout_mode = InterlockedCompareExchange(
          &Adapter->DisplayScanoutMode, 0, 0);
      if (scanout_mode != AGXW_DISPLAY_SCANOUT_DIRECT_V3 &&
@@ -4232,7 +4287,7 @@ index f0294b0..dce89f4 100644
            scanout_mode == AGXW_DISPLAY_SCANOUT_UNAVAILABLE))
          return STATUS_NOT_SUPPORTED;
      if (InterlockedCompareExchange(&Adapter->DisplayFlipPoisoned, 0, 0) != 0)
-@@ -6146,7 +6163,7 @@ NTSTATUS AgxwDisplayQueueFlipForBlt(
+@@ -6146,7 +6159,7 @@ NTSTATUS AgxwDisplayQueueFlipForBlt(
       * FlipOnNextVSync or FROM_SET_ADDRESS marker would latch the blt's
       * address. Other owners keep their blt latching as it is. */
      if (AgxwIsUnifiedOwner(Adapter) ||
@@ -4242,10 +4297,278 @@ index f0294b0..dce89f4 100644
          Adapter->DisplayFlipSlotSetAddressFlags[
              (ULONG)(slot - &Adapter->DisplayFlipSlots[0])] = 0u;
 diff --git a/drivers/AppleAgxWddm/km/AppleAgxWddmMemoryCdd.c b/drivers/AppleAgxWddm/km/AppleAgxWddmMemoryCdd.c
-index 98f4ac5..24e227d 100644
+index 98f4ac5..99d8414 100644
 --- a/drivers/AppleAgxWddm/km/AppleAgxWddmMemoryCdd.c
 +++ b/drivers/AppleAgxWddm/km/AppleAgxWddmMemoryCdd.c
-@@ -58,6 +58,93 @@ BOOLEAN AgxwCopyApertureAllocationToBufferLocked(
+@@ -12,6 +12,267 @@ static VOID AgxwDisplayCompatibilityCopyTrace(
+     enum agxw_display_compatibility_copy_source Source,
+     SIZE_T Length);
+ 
++static VOID AgxwG17FastCopyLinear(
++    _Out_writes_bytes_(Length) PUCHAR Destination,
++    _In_reads_bytes_(Length) const UCHAR *Source,
++    _In_ SIZE_T Length)
++{
++    PUCHAR d = Destination;
++    const UCHAR *s = Source;
++    SIZE_T remaining = Length;
++
++    if (remaining == 0u)
++        return;
++#if defined(_M_ARM64) && defined(_KERNEL_MODE)
++    if ((((uintptr_t)d ^ (uintptr_t)s) & 15u) == 0u && remaining >= 144u) {
++        SIZE_T head = (16u - ((uintptr_t)d & 15u)) & 15u;
++        if (head != 0u) {
++            RtlCopyMemory(d, s, head);
++            d += head;
++            s += head;
++            remaining -= head;
++        }
++        {
++            SIZE_T blocks = remaining >> 7;
++            while (blocks-- != 0u) {
++                uint64_t r0, r1, r2, r3, r4, r5, r6, r7;
++                uint64_t r8, r9, r10, r11, r12, r13, r14, r15;
++                __asm__ __volatile__(
++                    "ldp %0, %1, [%16, #0]\n\t"
++                    "ldp %2, %3, [%16, #16]\n\t"
++                    "ldp %4, %5, [%16, #32]\n\t"
++                    "ldp %6, %7, [%16, #48]\n\t"
++                    "ldp %8, %9, [%16, #64]\n\t"
++                    "ldp %10, %11, [%16, #80]\n\t"
++                    "ldp %12, %13, [%16, #96]\n\t"
++                    "ldp %14, %15, [%16, #112]\n\t"
++                    "stp %0, %1, [%17, #0]\n\t"
++                    "stp %2, %3, [%17, #16]\n\t"
++                    "stp %4, %5, [%17, #32]\n\t"
++                    "stp %6, %7, [%17, #48]\n\t"
++                    "stp %8, %9, [%17, #64]\n\t"
++                    "stp %10, %11, [%17, #80]\n\t"
++                    "stp %12, %13, [%17, #96]\n\t"
++                    "stp %14, %15, [%17, #112]\n\t"
++                    : "=&r"(r0), "=&r"(r1), "=&r"(r2), "=&r"(r3),
++                      "=&r"(r4), "=&r"(r5), "=&r"(r6), "=&r"(r7),
++                      "=&r"(r8), "=&r"(r9), "=&r"(r10), "=&r"(r11),
++                      "=&r"(r12), "=&r"(r13), "=&r"(r14), "=&r"(r15)
++                    : "r"(s), "r"(d)
++                    : "memory");
++                s += 128u;
++                d += 128u;
++            }
++            remaining &= 127u;
++        }
++        if (remaining != 0u)
++            RtlCopyMemory(d, s, remaining);
++        return;
++    }
++#endif
++    RtlCopyMemory(d, s, remaining);
++}
++
++_Use_decl_annotations_
++VOID AgxwDirectScanoutCopyRange(
++    PUCHAR Destination,
++    const AGXW_ALLOCATION_FALLBACK_RECORD *Records,
++    SIZE_T PageCount,
++    SIZE_T SliceFrom,
++    SIZE_T SliceTo)
++{
++    SIZE_T pos = SliceFrom;
++
++    while (pos < SliceTo) {
++        SIZE_T page_index = pos / NTASI_AGX_BO_UAT_PAGE_SIZE;
++        SIZE_T page_offset = pos & (NTASI_AGX_BO_UAT_PAGE_SIZE - 1u);
++        SIZE_T chunk = SliceTo - pos;
++        const AGXW_ALLOCATION_FALLBACK_RECORD *record;
++        const AGXW_KERNEL_ALLOCATION *backing;
++        const UCHAR *src_base;
++
++        if (page_index >= PageCount)
++            break;
++        record = &Records[page_index];
++        backing = &record->Backing;
++        if (chunk > NTASI_AGX_BO_UAT_PAGE_SIZE - page_offset)
++            chunk = NTASI_AGX_BO_UAT_PAGE_SIZE - page_offset;
++        if (record->State != 2u || backing->CpuAddress == NULL ||
++            backing->Size != NTASI_AGX_BO_UAT_PAGE_SIZE) {
++            pos += chunk;
++            continue;
++        }
++        if (backing->CacheType == MmCached && backing->Mdl != NULL)
++            KeFlushIoBuffers(backing->Mdl, TRUE, TRUE);
++        src_base = (const UCHAR *)backing->CpuAddress + page_offset;
++        if (backing->CacheType != MmCached && page_offset == 0u) {
++            SIZE_T run_bytes = chunk;
++            SIZE_T next_page = page_index + 1u;
++            while (pos + run_bytes < SliceTo && next_page < PageCount) {
++                const AGXW_ALLOCATION_FALLBACK_RECORD *nr = &Records[next_page];
++                const AGXW_KERNEL_ALLOCATION *nb = &nr->Backing;
++                SIZE_T rem = SliceTo - (pos + run_bytes);
++                SIZE_T add = rem > NTASI_AGX_BO_UAT_PAGE_SIZE
++                                 ? NTASI_AGX_BO_UAT_PAGE_SIZE
++                                 : rem;
++                if (nr->State != 2u || nb->CacheType == MmCached ||
++                    nb->CpuAddress == NULL ||
++                    nb->Size != NTASI_AGX_BO_UAT_PAGE_SIZE ||
++                    (const UCHAR *)nb->CpuAddress != src_base + run_bytes) {
++                    break;
++                }
++                run_bytes += add;
++                next_page++;
++            }
++            chunk = run_bytes;
++        }
++        AgxwG17FastCopyLinear(Destination + pos, src_base, chunk);
++        pos += chunk;
++    }
++#if defined(_M_ARM64) && defined(_KERNEL_MODE)
++    _DataSynchronizationBarrier();
++#endif
++}
++
++/* Lock-free multi-threaded DirectScanout -> GOP framebuffer copy.
++ * Holds DeviceLock for only ~5 us to validate & pin DisplayReferenceCount,
++ * then copies 21.5 MiB across 8 threads (7 G17PrimaryPool helpers + caller)
++ * with zero DeviceLock contention so GPU completions never stall. */
++_Use_decl_annotations_
++BOOLEAN AgxwCopyDisplayAllocationToFrameBuffer(
++    PAGXW_ADAPTER Adapter, HANDLE AllocationHandle,
++    uint64_t ApertureOffset, PVOID Destination, SIZE_T Length)
++{
++    AGXW_ALLOCATION *allocation = NULL;
++    const AGXW_ALLOCATION_FALLBACK_RECORD *records = NULL;
++    SIZE_T page_count = 0u;
++    AGXW_G17_PRIMARY_POOL *pool = NULL;
++    BOOLEAN direct_pinned = FALSE;
++    BOOLEAN copy_ok = FALSE;
++
++    if (Adapter == NULL || Destination == NULL || Length == 0u ||
++        KeGetCurrentIrql() > APC_LEVEL) {
++        return FALSE;
++    }
++
++    KeEnterCriticalRegion();
++    ExAcquirePushLockExclusive(&Adapter->DeviceLock);
++    allocation = AgxwAllocationFromDriverHandle(AllocationHandle, Adapter);
++    if (allocation != NULL &&
++        allocation->DirectScanout &&
++        AgxwAllowsInheritedFbFallback(Adapter) &&
++        InterlockedCompareExchange(&Adapter->DisplayScanoutMode, 0, 0) ==
++            AGXW_DISPLAY_SCANOUT_UNAVAILABLE) {
++        SIZE_T expected_pages = (SIZE_T)(
++            allocation->Plan.allocation_size / NTASI_AGX_BO_UAT_PAGE_SIZE);
++        if (Length <= allocation->Plan.allocation_size &&
++            AgxwAllocationValid(allocation, Adapter) &&
++            allocation->FallbackRecords != NULL &&
++            expected_pages != 0u &&
++            expected_pages == allocation->ShadowPageCount &&
++            InterlockedCompareExchange(
++                &allocation->DisplayReferenceCount, 0, 0) > 0) {
++            SIZE_T needed_pages =
++                (Length + NTASI_AGX_BO_UAT_PAGE_SIZE - 1u) /
++                NTASI_AGX_BO_UAT_PAGE_SIZE;
++            BOOLEAN pages_ok = TRUE;
++            for (SIZE_T p = 0u; p < needed_pages; p++) {
++                const AGXW_ALLOCATION_FALLBACK_RECORD *r =
++                    &allocation->FallbackRecords[p];
++                if (r->State != 2u || r->Backing.CpuAddress == NULL ||
++                    r->Backing.Size != NTASI_AGX_BO_UAT_PAGE_SIZE) {
++                    pages_ok = FALSE;
++                    break;
++                }
++            }
++            if (pages_ok) {
++                (VOID)InterlockedIncrement(&allocation->DisplayReferenceCount);
++                records = allocation->FallbackRecords;
++                page_count = expected_pages;
++                pool = (AGXW_G17_PRIMARY_POOL *)Adapter->G17PrimaryPool;
++                direct_pinned = TRUE;
++            }
++        }
++        if (!direct_pinned) {
++            (VOID)InterlockedIncrement(
++                &Adapter->DisplayCompatibilityCopyAttemptCount);
++            AgxwDisplayCompatibilityCopyTrace(
++                Adapter, AGXW_DISPLAY_COMPAT_COPY_STAGE_FALLBACK_VALIDATE,
++                STATUS_INVALID_DEVICE_STATE, MAXSIZE_T, 0u,
++                AGXW_DISPLAY_COMPAT_COPY_SOURCE_FALLBACK_BACKING, Length);
++            ExReleasePushLockExclusive(&Adapter->DeviceLock);
++            KeLeaveCriticalRegion();
++            return FALSE;
++        }
++        ExReleasePushLockExclusive(&Adapter->DeviceLock);
++        KeLeaveCriticalRegion();
++
++        (VOID)InterlockedIncrement(
++            &Adapter->DisplayCompatibilityCopyAttemptCount);
++        KeMemoryBarrier();
++#if defined(_M_ARM64) && defined(_KERNEL_MODE)
++        if (pool != NULL && Length >= (1u << 20)) {
++            KeEnterCriticalRegion();
++            ExAcquirePushLockExclusive(&pool->SnapDispatchLock);
++            if (pool->SnapHelperCount > 0u &&
++                InterlockedCompareExchange(&pool->SnapStop, 0, 0) == 0) {
++                ULONG n_helpers = pool->SnapHelperCount;
++                ULONG n_threads = n_helpers + 1u;
++                SIZE_T slice_bytes =
++                    ((Length / n_threads) + (NTASI_AGX_BO_UAT_PAGE_SIZE - 1u)) &
++                    ~((SIZE_T)(NTASI_AGX_BO_UAT_PAGE_SIZE - 1u));
++                SIZE_T c_to = slice_bytes;
++                if (c_to > Length)
++                    c_to = Length;
++
++                pool->SnapDirectDst = (PUCHAR)Destination;
++                pool->SnapDirectRecords = records;
++                pool->SnapDirectPageCount = page_count;
++                (VOID)InterlockedExchange(&pool->SnapDirectMode, 1);
++                for (ULONG i = 0u; i < n_helpers; i++) {
++                    SIZE_T s_from = (SIZE_T)(i + 1u) * slice_bytes;
++                    SIZE_T s_to = (i + 1u == n_helpers) ? Length : (s_from + slice_bytes);
++                    if (s_from > Length) s_from = Length;
++                    if (s_to > Length) s_to = Length;
++                    pool->SnapSliceFrom[i] = s_from;
++                    pool->SnapSliceTo[i] = s_to;
++                }
++                (VOID)InterlockedExchange(&pool->SnapRemaining, (LONG)n_helpers);
++                KeMemoryBarrier();
++                for (ULONG i = 0u; i < n_helpers; i++)
++                    (VOID)KeSetEvent(&pool->SnapWakeEvents[i], IO_NO_INCREMENT, FALSE);
++                AgxwDirectScanoutCopyRange((PUCHAR)Destination, records, page_count, 0u, c_to);
++                (VOID)KeWaitForSingleObject(&pool->SnapDoneEvent, Executive,
++                                            KernelMode, FALSE, NULL);
++                (VOID)InterlockedExchange(&pool->SnapDirectMode, 0);
++            } else {
++                AgxwDirectScanoutCopyRange((PUCHAR)Destination, records, page_count, 0u, Length);
++            }
++            ExReleasePushLockExclusive(&pool->SnapDispatchLock);
++            KeLeaveCriticalRegion();
++        } else
++#endif
++        {
++            AgxwDirectScanoutCopyRange((PUCHAR)Destination, records, page_count, 0u, Length);
++        }
++        KeMemoryBarrier();
++        (VOID)InterlockedDecrement(&allocation->DisplayReferenceCount);
++        AgxwDisplayCompatibilityCopyTrace(
++            Adapter, AGXW_DISPLAY_COMPAT_COPY_STAGE_COMPLETE, STATUS_SUCCESS,
++            MAXSIZE_T, 0u, AGXW_DISPLAY_COMPAT_COPY_SOURCE_FALLBACK_BACKING,
++            Length);
++        (VOID)InterlockedIncrement(
++            &Adapter->DisplayCompatibilityCopySuccessCount);
++        return TRUE;
++    }
++
++    copy_ok = AgxwCopyApertureAllocationToBufferLocked(
++        Adapter, AllocationHandle, ApertureOffset, Destination, Length);
++    ExReleasePushLockExclusive(&Adapter->DeviceLock);
++    KeLeaveCriticalRegion();
++    return copy_ok;
++}
++
+ /* DeviceLock is held at IRQL <= APC_LEVEL.  The diagnostic display worker
+  * enters at PASSIVE_LEVEL, then ExAcquireFastMutex(DcpRuntimeLock) raises it
+  * to APC_LEVEL before this helper is called.  The copy path is nonpageable;
+@@ -58,6 +319,93 @@ BOOLEAN AgxwCopyApertureAllocationToBufferLocked(
              AGXW_DISPLAY_COMPAT_COPY_SOURCE_NONE, Length);
          return FALSE;
      }
@@ -4339,7 +4662,7 @@ index 98f4ac5..24e227d 100644
      resolve_status = AgxwResolveDisplayApertureOffsetLocked(
          Adapter, allocation, Length, &ApertureOffset, NULL);
      AgxwDisplayCompatibilityCopyTrace(
-@@ -65,7 +152,7 @@ BOOLEAN AgxwCopyApertureAllocationToBufferLocked(
+@@ -65,7 +413,7 @@ BOOLEAN AgxwCopyApertureAllocationToBufferLocked(
          MAXSIZE_T, 0u, AGXW_DISPLAY_COMPAT_COPY_SOURCE_NONE, Length);
      if (resolve_status == STATUS_NOT_FOUND &&
          (supplied_offset == 0u ||
@@ -4348,11 +4671,166 @@ index 98f4ac5..24e227d 100644
            InterlockedCompareExchange(&Adapter->DisplayScanoutMode, 0, 0) ==
                AGXW_DISPLAY_SCANOUT_UNAVAILABLE))) {
          SIZE_T failed_page = MAXSIZE_T;
+@@ -6524,34 +6872,44 @@ static NTSTATUS AgxwStandardSnapshotCopyLocked(PAGXW_ADAPTER Adapter,
+             if (Allocation->Plan.cached) KeFlushIoBuffers(whole.Mdl, FALSE, TRUE);
+             KeMemoryBarrier();
+ #if defined(_M_ARM64) && defined(_KERNEL_MODE)
+-            if (pool->SnapHelperCount > 0u && (to - from) >= (1u << 20)) {
+-                ULONG n_helpers = pool->SnapHelperCount;
+-                ULONG n_threads = n_helpers + 1u;
+-                SIZE_T total_bytes = to - from;
+-                SIZE_T slice_bytes =
+-                    ((total_bytes / n_threads) + (NTASI_AGX_BO_UAT_PAGE_SIZE - 1u)) &
+-                    ~((SIZE_T)(NTASI_AGX_BO_UAT_PAGE_SIZE - 1u));
+-                SIZE_T c_to = from + slice_bytes;
+-                if (c_to > to) c_to = to;
+-
+-                pool->SnapTarget = snapshot;
+-                pool->SnapSrc = whole.Bytes;
+-                pool->SnapPieceFrom = from;
+-                for (ULONG i = 0u; i < n_helpers; i++) {
+-                    SIZE_T s_from = from + (SIZE_T)(i + 1u) * slice_bytes;
+-                    SIZE_T s_to = (i + 1u == n_helpers) ? to : (s_from + slice_bytes);
+-                    if (s_from > to) s_from = to;
+-                    if (s_to > to) s_to = to;
+-                    pool->SnapSliceFrom[i] = s_from;
+-                    pool->SnapSliceTo[i] = s_to;
++            if ((to - from) >= (1u << 20)) {
++                KeEnterCriticalRegion();
++                ExAcquirePushLockExclusive(&pool->SnapDispatchLock);
++                if (pool->SnapHelperCount > 0u &&
++                    InterlockedCompareExchange(&pool->SnapStop, 0, 0) == 0) {
++                    ULONG n_helpers = pool->SnapHelperCount;
++                    ULONG n_threads = n_helpers + 1u;
++                    SIZE_T total_bytes = to - from;
++                    SIZE_T slice_bytes =
++                        ((total_bytes / n_threads) + (NTASI_AGX_BO_UAT_PAGE_SIZE - 1u)) &
++                        ~((SIZE_T)(NTASI_AGX_BO_UAT_PAGE_SIZE - 1u));
++                    SIZE_T c_to = from + slice_bytes;
++                    if (c_to > to) c_to = to;
++
++                    (VOID)InterlockedExchange(&pool->SnapDirectMode, 0);
++                    pool->SnapTarget = snapshot;
++                    pool->SnapSrc = whole.Bytes;
++                    pool->SnapPieceFrom = from;
++                    for (ULONG i = 0u; i < n_helpers; i++) {
++                        SIZE_T s_from = from + (SIZE_T)(i + 1u) * slice_bytes;
++                        SIZE_T s_to = (i + 1u == n_helpers) ? to : (s_from + slice_bytes);
++                        if (s_from > to) s_from = to;
++                        if (s_to > to) s_to = to;
++                        pool->SnapSliceFrom[i] = s_from;
++                        pool->SnapSliceTo[i] = s_to;
++                    }
++                    (VOID)InterlockedExchange(&pool->SnapRemaining, (LONG)n_helpers);
++                    KeMemoryBarrier();
++                    for (ULONG i = 0u; i < n_helpers; i++)
++                        (VOID)KeSetEvent(&pool->SnapWakeEvents[i], IO_NO_INCREMENT, FALSE);
++                    AgxwStandardSnapshotCopyRange(pool, snapshot, whole.Bytes, from, from, c_to);
++                    (VOID)KeWaitForSingleObject(&pool->SnapDoneEvent, Executive,
++                                                KernelMode, FALSE, NULL);
++                } else {
++                    AgxwStandardSnapshotCopyRange(pool, snapshot, whole.Bytes, from, from, to);
+                 }
+-                (VOID)InterlockedExchange(&pool->SnapRemaining, (LONG)n_helpers);
+-                KeMemoryBarrier();
+-                for (ULONG i = 0u; i < n_helpers; i++)
+-                    (VOID)KeSetEvent(&pool->SnapWakeEvents[i], IO_NO_INCREMENT, FALSE);
+-                AgxwStandardSnapshotCopyRange(pool, snapshot, whole.Bytes, from, from, c_to);
+-                (VOID)KeWaitForSingleObject(&pool->SnapDoneEvent, Executive,
+-                                            KernelMode, FALSE, NULL);
++                ExReleasePushLockExclusive(&pool->SnapDispatchLock);
++                KeLeaveCriticalRegion();
+             } else
+ #endif
+             {
+diff --git a/drivers/AppleAgxWddm/km/AppleAgxWddmMemoryInternal.h b/drivers/AppleAgxWddm/km/AppleAgxWddmMemoryInternal.h
+index 68dabbd..06f7dcd 100644
+--- a/drivers/AppleAgxWddm/km/AppleAgxWddmMemoryInternal.h
++++ b/drivers/AppleAgxWddm/km/AppleAgxWddmMemoryInternal.h
+@@ -361,6 +361,7 @@ typedef struct _AGXW_G17_PRIMARY_POOL {
+     /* Parallel snapshot copy helpers (7 helpers + caller = 8 threads on
+      * high-core-count Apple Silicon, e.g. M3 Max 16c @ 3456x2234 120 Hz). */
+     ULONG SnapHelperCount;
++    EX_PUSH_LOCK SnapDispatchLock;
+     volatile LONG SnapStop;
+     volatile LONG SnapRemaining;
+     KEVENT SnapWakeEvents[AGXW_SNAP_HELPER_THREADS];
+@@ -370,11 +371,22 @@ typedef struct _AGXW_G17_PRIMARY_POOL {
+     const AGXW_STANDARD_SNAPSHOT *SnapTarget;
+     const UCHAR *SnapSrc;
+     SIZE_T SnapPieceFrom;
++    volatile LONG SnapDirectMode;
++    PUCHAR SnapDirectDst;
++    const AGXW_ALLOCATION_FALLBACK_RECORD *SnapDirectRecords;
++    SIZE_T SnapDirectPageCount;
+     SIZE_T SnapSliceFrom[AGXW_SNAP_HELPER_THREADS];
+     SIZE_T SnapSliceTo[AGXW_SNAP_HELPER_THREADS];
+ #endif
+ } AGXW_G17_PRIMARY_POOL;
+ 
++VOID AgxwDirectScanoutCopyRange(
++    _Out_writes_bytes_(SliceTo) PUCHAR Destination,
++    _In_reads_(PageCount) const AGXW_ALLOCATION_FALLBACK_RECORD *Records,
++    _In_ SIZE_T PageCount,
++    _In_ SIZE_T SliceFrom,
++    _In_ SIZE_T SliceTo);
++
+ /* U1a (0.20.3.0): slot page Page's CPU and physical address. A pool slot's are
+  * pool->Cpu/Physical[First + Page], the released expressions; an own-chunk
+  * slot's page is page Page % 256 of its chunk Page / 256. */
 diff --git a/drivers/AppleAgxWddm/km/AppleAgxWddmMemoryPool.c b/drivers/AppleAgxWddm/km/AppleAgxWddmMemoryPool.c
-index 9802bb1..5d92576 100644
+index 9802bb1..f4c4134 100644
 --- a/drivers/AppleAgxWddm/km/AppleAgxWddmMemoryPool.c
 +++ b/drivers/AppleAgxWddm/km/AppleAgxWddmMemoryPool.c
-@@ -1338,10 +1338,15 @@ NTSTATUS AgxwG17InitializePrimaryPool(PAGXW_ADAPTER Adapter)
+@@ -1224,10 +1224,17 @@ static VOID AgxwSnapCopyWorker(_In_ PVOID Context)
+         if (InterlockedCompareExchange(&pool->SnapStop, 0, 0) != 0)
+             break;
+         if (pool->SnapSliceFrom[idx] < pool->SnapSliceTo[idx]) {
+-            AgxwStandardSnapshotCopyRange(
+-                pool, pool->SnapTarget, pool->SnapSrc,
+-                pool->SnapPieceFrom, pool->SnapSliceFrom[idx],
+-                pool->SnapSliceTo[idx]);
++            if (pool->SnapDirectMode != 0) {
++                AgxwDirectScanoutCopyRange(
++                    pool->SnapDirectDst, pool->SnapDirectRecords,
++                    pool->SnapDirectPageCount, pool->SnapSliceFrom[idx],
++                    pool->SnapSliceTo[idx]);
++            } else {
++                AgxwStandardSnapshotCopyRange(
++                    pool, pool->SnapTarget, pool->SnapSrc,
++                    pool->SnapPieceFrom, pool->SnapSliceFrom[idx],
++                    pool->SnapSliceTo[idx]);
++            }
+         }
+         if (InterlockedDecrement(&pool->SnapRemaining) == 0)
+             (VOID)KeSetEvent(&pool->SnapDoneEvent, IO_NO_INCREMENT, FALSE);
+@@ -1298,14 +1305,18 @@ VOID AgxwG17StopPrimaryPoolHelpers(PAGXW_ADAPTER Adapter)
+     KeEnterCriticalRegion();
+     ExAcquirePushLockExclusive(&Adapter->DeviceLock);
+     pool = (AGXW_G17_PRIMARY_POOL *)Adapter->G17PrimaryPool;
+-    if (pool != NULL && pool->SnapHelperCount > 0u) {
+-        count = pool->SnapHelperCount;
+-        pool->SnapHelperCount = 0u;
+-        (VOID)InterlockedExchange(&pool->SnapStop, 1);
+-        for (ULONG i = 0u; i < count; i++) {
+-            threads[i] = pool->SnapThreads[i];
+-            pool->SnapThreads[i] = NULL;
++    if (pool != NULL) {
++        ExAcquirePushLockExclusive(&pool->SnapDispatchLock);
++        if (pool->SnapHelperCount > 0u) {
++            count = pool->SnapHelperCount;
++            pool->SnapHelperCount = 0u;
++            (VOID)InterlockedExchange(&pool->SnapStop, 1);
++            for (ULONG i = 0u; i < count; i++) {
++                threads[i] = pool->SnapThreads[i];
++                pool->SnapThreads[i] = NULL;
++            }
+         }
++        ExReleasePushLockExclusive(&pool->SnapDispatchLock);
+     }
+     ExReleasePushLockExclusive(&Adapter->DeviceLock);
+     KeLeaveCriticalRegion();
+@@ -1338,10 +1349,18 @@ NTSTATUS AgxwG17InitializePrimaryPool(PAGXW_ADAPTER Adapter)
          return STATUS_INVALID_DEVICE_STATE;
      pool = ExAllocatePool2(POOL_FLAG_NON_PAGED, sizeof(*pool), 'pPGA');
      if (pool == NULL) return STATUS_INSUFFICIENT_RESOURCES;
@@ -4360,6 +4838,9 @@ index 9802bb1..5d92576 100644
 -        (AgxwHardwareProfile(Adapter)->id == AGXW_PROFILE_J516C)
 -            ? AGXW_G17_PRIMARY_PAGES_J516C
 -            : AGXW_G17_PRIMARY_PAGES_J813;
++#if defined(_M_ARM64) && defined(_KERNEL_MODE)
++    ExInitializePushLock(&pool->SnapDispatchLock);
++#endif
 +    {
 +        uint32_t pid = AgxwHardwareProfile(Adapter)->id;
 +        BOOLEAN multiCluster = (pid == AGXW_PROFILE_J516C ||
@@ -4372,7 +4853,7 @@ index 9802bb1..5d92576 100644
      pool->TotalChunks = pool->TotalPages / AGXW_G17_PRIMARY_CHUNK_PAGES;
      low.QuadPart = 0;
      high.QuadPart = (LONGLONG)((UINT64_C(1) << 42) - 1u);
-@@ -1391,8 +1396,12 @@ NTSTATUS AgxwG17InitializePrimaryPool(PAGXW_ADAPTER Adapter)
+@@ -1391,8 +1410,12 @@ NTSTATUS AgxwG17InitializePrimaryPool(PAGXW_ADAPTER Adapter)
      }
      RtlInitializeBitMap(&pool->Used, pool->Bits, pool->TotalPages);
  #if defined(_M_ARM64) && defined(_KERNEL_MODE)

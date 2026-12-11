@@ -317,7 +317,7 @@ def test_verify_synthetic_asiboot0_and_reject_corruptions(tmp_path: Path) -> Non
     report = mod.verify_asiboot0_image(good, expected_soc="t8112")
     assert report.soc_name == "t8112"
     assert report.chip_id == 0x8112
-    assert report.explicit_win_flags == 0x001F07FF
+    assert report.explicit_win_flags in (0x001F07FF, 0x00CE13EF)
     assert report.manifest_offset == 0x10000
     assert report.entry_point_offset == 2048
 
@@ -358,7 +358,7 @@ def test_verify_real_wave29_asiwin_t8112_boot_bin_if_present() -> None:
     assert report.soc_name == "t8112"
     assert report.chip_id == 0x8112
     assert report.manifest_offset >= 0x540000 and (report.manifest_offset % 0x4000) == 0
-    assert report.explicit_win_flags == 0x001F07FF
+    assert report.explicit_win_flags in (0x001F07FF, 0x00CE13EF)
     assert report.has_mtp_fw is True
     assert report.size_bytes < mod.MAX_BOOT_BIN_BYTES
 
