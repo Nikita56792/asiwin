@@ -120,10 +120,10 @@ static const asi_input_board_profile_t k_input_board_profiles[] = {
         .dc_irq          = ASI_T8112_DC_MTP_IRQ,
         .tp_width_hmm    = 11500u,
         .tp_height_hmm   = 7600u,
-        .tp_min_x        = -5400,
-        .tp_max_x        = 5400,
+        .tp_min_x        = -6400,
+        .tp_max_x        = 6400,
         .tp_min_y        = -200,
-        .tp_max_y        = 7000
+        .tp_max_y        = 7500
     },
     /* T8112 (M2 MacBook Air 15.3" J415 / Mac14,15) */
     {
@@ -137,12 +137,12 @@ static const asi_input_board_profile_t k_input_board_profiles[] = {
         .asc_base        = ASI_T8112_MTP_ASC_BASE,
         .asc_mbox_offset = ASI_T8112_MTP_ASC_MBOX_OFFSET,
         .dc_irq          = ASI_T8112_DC_MTP_IRQ,
-        .tp_width_hmm    = 13000u,
-        .tp_height_hmm   = 8100u,
-        .tp_min_x        = -6100,
-        .tp_max_x        = 6100,
+        .tp_width_hmm    = 13500u,
+        .tp_height_hmm   = 8400u,
+        .tp_min_x        = -6800,
+        .tp_max_x        = 6800,
         .tp_min_y        = -200,
-        .tp_max_y        = 7500
+        .tp_max_y        = 8100
     },
     /* T8132 (M4 MacBook Air 13.6" J613 / J713 / Mac16,12) */
     {
@@ -158,10 +158,10 @@ static const asi_input_board_profile_t k_input_board_profiles[] = {
         .dc_irq          = 0u,
         .tp_width_hmm    = 11500u,
         .tp_height_hmm   = 7600u,
-        .tp_min_x        = -5400,
-        .tp_max_x        = 5400,
+        .tp_min_x        = -6400,
+        .tp_max_x        = 6400,
         .tp_min_y        = -200,
-        .tp_max_y        = 7000
+        .tp_max_y        = 7500
     },
     /* T8132 (M4 MacBook Air 15.3" J615 / J715 / Mac16,13) */
     {
@@ -175,12 +175,12 @@ static const asi_input_board_profile_t k_input_board_profiles[] = {
         .asc_base        = ASI_T8132_MTP_ASC_BASE,
         .asc_mbox_offset = ASI_T8132_MTP_ASC_MBOX_OFFSET,
         .dc_irq          = 0u,
-        .tp_width_hmm    = 13000u,
-        .tp_height_hmm   = 8100u,
-        .tp_min_x        = -6100,
-        .tp_max_x        = 6100,
+        .tp_width_hmm    = 13500u,
+        .tp_height_hmm   = 8400u,
+        .tp_min_x        = -6800,
+        .tp_max_x        = 6800,
         .tp_min_y        = -200,
-        .tp_max_y        = 7500
+        .tp_max_y        = 8100
     },
     /* T8132 (M4 MacBook Pro 14" J604 / Mac16,1) */
     {
@@ -407,6 +407,99 @@ const asi_input_board_profile_t *asi_input_resolve_board_profile(
 
     /* 6. Safe default: T6041 (Mac16,5 / J616c) */
     return find_profile_by_soc(ASI_INPUT_SOC_T6041);
+}
+
+static const asi_input_board_profile_t *resolve_board_token_exact(
+    const char *board_token,
+    const char *model_a,
+    const char *model_b,
+    const char *soc_name)
+{
+    const asi_input_board_profile_t *exact;
+
+    if (!board_token || board_token[0] == '\0') {
+        return NULL;
+    }
+    exact = asi_input_find_board_by_id(board_token);
+    if (exact != NULL) {
+        return exact;
+    }
+    if (asi_board_token_eq(board_token, "j614")) {
+        if ((model_a && asi_ascii_ieq(model_a, "Mac16,8")) ||
+            (model_b && asi_ascii_ieq(model_b, "Mac16,8")) ||
+            (soc_name && asi_ascii_icontains(soc_name, "6040"))) {
+            return asi_input_find_board_by_id("j614s");
+        }
+        return asi_input_find_board_by_id("j614c");
+    }
+    if (asi_board_token_eq(board_token, "j616")) {
+        if ((model_a && asi_ascii_ieq(model_a, "Mac16,7")) ||
+            (model_b && asi_ascii_ieq(model_b, "Mac16,7")) ||
+            (soc_name && asi_ascii_icontains(soc_name, "6040"))) {
+            return asi_input_find_board_by_id("j616s");
+        }
+        return asi_input_find_board_by_id("j616c");
+    }
+    return NULL;
+}
+
+static const asi_input_board_profile_t *resolve_model_token_exact(const char *model_id)
+{
+    if (!model_id || model_id[0] == '\0') {
+        return NULL;
+    }
+    for (size_t i = 0u; i < ASI_INPUT_BOARD_PROFILE_COUNT; ++i) {
+        if (asi_ascii_ieq(model_id, k_input_board_profiles[i].model_id)) {
+            return &k_input_board_profiles[i];
+        }
+    }
+    return NULL;
+}
+
+const asi_input_board_profile_t *asi_input_resolve_board_profile_smbios(
+    const char *system_sku,
+    const char *system_sku_number,
+    const char *system_version,
+    const char *system_product_name,
+    const char *board_override,
+    const char *soc_name,
+    uint32_t    midr_part,
+    uint32_t    cpu_count,
+    uint64_t    mmio0_base)
+{
+    const asi_input_board_profile_t *prof;
+
+    /* 1. Explicit device/service BoardId override, then SystemSKU, then SystemSkuNumber */
+    prof = resolve_board_token_exact(board_override, system_version,
+                                     system_product_name, soc_name);
+    if (prof != NULL) {
+        return prof;
+    }
+    prof = resolve_board_token_exact(system_sku, system_version,
+                                     system_product_name, soc_name);
+    if (prof != NULL) {
+        return prof;
+    }
+    prof = resolve_board_token_exact(system_sku_number, system_version,
+                                     system_product_name, soc_name);
+    if (prof != NULL) {
+        return prof;
+    }
+
+    /* 2. SMBIOS SystemVersion FIRST (UEFI puts "Mac16,13", "Mac14,2", ... here),
+     *    falling back to SystemProductName if SystemVersion is absent or misses. */
+    prof = resolve_model_token_exact(system_version);
+    if (prof != NULL) {
+        return prof;
+    }
+    prof = resolve_model_token_exact(system_product_name);
+    if (prof != NULL) {
+        return prof;
+    }
+
+    /* 3. Fall back to SoC name / MIDR+CPU / MMIO BAR / default resolution */
+    return asi_input_resolve_board_profile(NULL, NULL, soc_name,
+                                           midr_part, cpu_count, mmio0_base);
 }
 
 /* ==========================================================================
@@ -1420,6 +1513,75 @@ asi_status_t asi_dchid_build_real_get_feature_packet(uint8_t iface_id,
     }
     asi_put_le32(out_pkt + 20u, 0xFFFFFFFFu - sum);
     return ASI_OK;
+}
+
+void asi_d9_calib_init(asi_d9_calib_state_t *st)
+{
+    if (!st) {
+        return;
+    }
+    asi_memzero(st, sizeof(*st));
+}
+
+void asi_d9_calib_on_d0_entry(asi_d9_calib_state_t *st)
+{
+    if (!st) {
+        return;
+    }
+    if (!st->dims_from_d9) {
+        st->deferred_sent     = false;
+        st->deferred_attempts = 0u;
+    }
+}
+
+void asi_d9_calib_mark_applied(asi_d9_calib_state_t *st)
+{
+    if (!st) {
+        return;
+    }
+    st->dims_from_d9 = true;
+}
+
+asi_status_t asi_d9_calib_try_send_deferred(asi_d9_calib_state_t *st,
+                                            const asi_mmio_ops_t *mmio,
+                                            uint64_t data_base)
+{
+    uint8_t pkt[ASI_REAL_DCHID_CMD_PKT_SIZE];
+    uint32_t tx_free;
+    asi_status_t wr_st;
+
+    if (!st || !mmio || !mmio->read32 || !mmio->write32) {
+        return ASI_ERR_ARG;
+    }
+    if (st->dims_from_d9 || st->deferred_sent) {
+        return ASI_OK;
+    }
+    if (st->deferred_attempts >= ASI_DC_D9_DEFERRED_MAX_ATTEMPTS) {
+        return ASI_ERR_FULL;
+    }
+
+    tx_free = mmio->read32(mmio->ctx, data_base + ASI_REAL_DC_DATA_TX_FREE);
+    if (tx_free == 0u || tx_free == 0xFFFFFFFFu ||
+        tx_free < (uint32_t)ASI_REAL_DCHID_CMD_PKT_SIZE) {
+        st->deferred_attempts++;
+        return ASI_ERR_FULL;
+    }
+
+    wr_st = asi_dchid_build_real_get_feature_packet(
+        ASI_REAL_DCHID_IF_MT, 0xD9u, st->tx_seq, pkt);
+    if (wr_st != ASI_OK) {
+        return wr_st;
+    }
+
+    wr_st = asi_real_dc_tx_write_packet(mmio, data_base, pkt, sizeof(pkt));
+    if (wr_st != ASI_OK) {
+        st->deferred_attempts++;
+        return wr_st;
+    }
+
+    st->tx_seq        = (uint8_t)(st->tx_seq + 1u);
+    st->deferred_sent = true;
+    return ASI_COMPLETE;
 }
 
 static uint32_t real_dchid_sum_words(const uint8_t *buf, size_t len)

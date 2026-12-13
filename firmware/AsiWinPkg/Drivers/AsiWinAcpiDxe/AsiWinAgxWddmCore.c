@@ -1197,8 +1197,8 @@ asi_agx_build_g16_wddm_ssdt (
    *   [7] FW __DATA (carveouts[4], Cacheable RW -> CM 0x20)
    *   [8] FW __DATA_SHARED_RO (carveouts[5], Cacheable RW -> CM 0x20, ONLY if size > 0)
    *   IRQ [0] = GFX-ASC SPI (Level, ActiveHigh, Exclusive) */
-  asi_agx_phys_range_t  ranges[9];
-  uint8_t               flags[9];
+  asi_agx_phys_range_t  ranges[16];
+  uint8_t               flags[16];
   uint32_t              mem_count;
   uint32_t              i;
   uint32_t              j;
@@ -1335,6 +1335,25 @@ asi_agx_build_g16_wddm_ssdt (
     ranges[8].length = cfg->carveouts[ASI_AGX_CARVEOUT_G16_FW_SHARED_RO].map_size;
     flags[8]         = ASI_ACPI_MEM_CACHEABLE_RW;
     mem_count        = 9U;
+  }
+
+  /* Optional trailing 7 T8132 internal DCP MMIO windows (exact enum asi_direct_role order) */
+  if ((cfg->include_dcp_windows != 0U) && (cfg->chip_id == ASI_AGX_T8132_CHIP_ID)) {
+    static const asi_agx_phys_range_t  kT8132DcpWins[ASI_AGX_T8132_DCP_WINDOW_COUNT] = {
+      { ASI_AGX_T8132_DCP_DISP0_BASE,      ASI_AGX_T8132_DCP_DISP0_SIZE      },
+      { ASI_AGX_T8132_DCP_DISP1_BASE,      ASI_AGX_T8132_DCP_DISP1_SIZE      },
+      { ASI_AGX_T8132_DCP_DISP0_DART_BASE, ASI_AGX_T8132_DCP_DISP0_DART_SIZE },
+      { ASI_AGX_T8132_DCP_DART_BASE,       ASI_AGX_T8132_DCP_DART_SIZE       },
+      { ASI_AGX_T8132_DCP_DISP2_BASE,      ASI_AGX_T8132_DCP_DISP2_SIZE      },
+      { ASI_AGX_T8132_DCP_DISP3_BASE,      ASI_AGX_T8132_DCP_DISP3_SIZE      },
+      { ASI_AGX_T8132_DCP_DISP4_BASE,      ASI_AGX_T8132_DCP_DISP4_SIZE      },
+    };
+
+    for (i = 0U; i < ASI_AGX_T8132_DCP_WINDOW_COUNT; i++) {
+      ranges[mem_count] = kT8132DcpWins[i];
+      flags[mem_count]  = ASI_ACPI_MEM_NONCACHEABLE_RW;
+      mem_count++;
+    }
   }
 
   /* Verify all emitted memory windows are strictly pairwise non-overlapping. */

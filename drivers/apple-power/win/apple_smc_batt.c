@@ -97,7 +97,7 @@ typedef struct _APPLE_SMC_RX_ENTRY {
 typedef struct _APPLE_SMC_BATT_CONTEXT {
     WDFDEVICE                Device;
     WDFWAITLOCK              SmcLock;
-    WDFWAITLOCK              ClassInitLock;
+    EX_RUNDOWN_REF           BattClassRundown;
     WDFTIMER                 ThermalTimer;
     WDFINTERRUPT             Interrupt;
     WDFWORKITEM              IrqWorkItem;
@@ -126,6 +126,7 @@ typedef struct _APPLE_SMC_BATT_CONTEXT {
     BOOLEAN                  DynamicSramMapped;
     PVOID                    BlMmioBase;        /* EL2 virtual Backlight/FPWM1/ALS/Telemetry page @ 0xF4008000 */
     BOOLEAN                  BlMmioValid;
+    BOOLEAN                  El2AcSynced;       /* TRUE after first EL2 0xF4008024 AC_ONLINE sync */
     BOOLEAN                  SmcReady;          /* SMC RTKit mailbox + SRAM shmem verified live */
     BOOLEAN                  FanCtrlReady;      /* apple_fan_ctrl_init succeeded on live SMC */
     BOOLEAN                  HardwareReady;     /* SmcReady || BlMmioValid */
@@ -161,6 +162,7 @@ typedef struct _APPLE_SMC_BATT_CONTEXT {
     BOOLEAN                  BattCacheValid;
     BOOLEAN                  ThermCacheValid;
     volatile LONG            PendingBattNotify;
+    volatile LONG            PendingPowerRefresh;
 
     /* Modern Standby (S0ix / DRIPS) & Lid-Closed Sleep Engine */
     apple_sleep_engine_t     SleepEngine;
@@ -203,7 +205,9 @@ AppleSmcBuildBattSampleLocked(
     OutSample->remaining_mwh = Dev->LastBatt.capacity_mwh;
     OutSample->voltage_mv    = Dev->LastBatt.voltage_mv;
     OutSample->current_ma    = Dev->LastBatt.current_ma;
-    OutSample->rate_mw       = Dev->LastBatt.rate_mw;
+    OutSample->rate_mw       = (Dev->LastBatt.rate_mw == APPLE_BATT_UNKNOWN_RATE)
+                                   ? 0
+                                   : Dev->LastBatt.rate_mw;
     OutSample->ac_online     = Dev->LastBatt.ac_online;
     OutSample->valid         = true;
 }
@@ -622,6 +626,33 @@ AppleSmcUdelay(
     KeStallExecutionProcessor(Usec);
 }
 
+static VOID
+AppleSmcSyncEl2AcOnline(
+    _Inout_ PAPPLE_SMC_BATT_CONTEXT Dev,
+    _In_    BOOLEAN                 AcOnline
+)
+{
+    if (Dev == NULL || !Dev->BlMmioValid || Dev->BlMmioBase == NULL) {
+        return;
+    }
+    PULONG acReg = (PULONG)((PUCHAR)Dev->BlMmioBase + APPLE_EL2_BL_OFF_AC_ONLINE);
+    ULONG val = AcOnline ? 1u : 0u;
+    if (!Dev->El2AcSynced) {
+        if (!AcOnline) {
+            ULONG cur = READ_REGISTER_ULONG(acReg);
+            if (cur != 0u) {
+                /* First sync is off-AC while EL2 still holds default/AC=1:
+                 * pulse 1 -> 0 so even an unpatched m1n1 sets st->ac_seen = true
+                 * and fires GED0 SPI 716 (Notify(\_SB.ADP0, 0x80)) immediately. */
+                WRITE_REGISTER_ULONG(acReg, 1u);
+                KeMemoryBarrier();
+            }
+        }
+        Dev->El2AcSynced = TRUE;
+    }
+    WRITE_REGISTER_ULONG(acReg, val);
+}
+
 static void
 AppleSmcFlushBattNotify(
     _In_ PAPPLE_SMC_BATT_CONTEXT Dev
@@ -631,11 +662,14 @@ AppleSmcFlushBattNotify(
         return;
     }
     if (InterlockedExchange(&Dev->PendingBattNotify, 0) != 0) {
-        WdfWaitLockAcquire(Dev->ClassInitLock, NULL);
-        if (Dev->BattClassHandle != NULL) {
-            BatteryClassStatusNotify(Dev->BattClassHandle);
+        if (ExAcquireRundownProtection(&Dev->BattClassRundown)) {
+            PVOID classHandle = InterlockedCompareExchangePointer(
+                (volatile PVOID *)&Dev->BattClassHandle, NULL, NULL);
+            if (classHandle != NULL) {
+                BatteryClassStatusNotify(classHandle);
+            }
+            ExReleaseRundownProtection(&Dev->BattClassRundown);
         }
-        WdfWaitLockRelease(Dev->ClassInitLock);
     }
 }
 
@@ -678,9 +712,15 @@ AppleSmcOnNotification(
             }
         }
     } else {
-        /* Defer BatteryClassStatusNotify until SmcLock is released (prevents re-entrant deadlock
-         * and synchronizes against BatteryClassUnload under ClassInitLock). */
+        /* Non-lid / non-button SMC async event (e.g. 0x7101xxxx AC plug/unplug):
+         * request an immediate battery/AC refresh & EL2 0xF4008024 sync in IrqWorkItem
+         * before flushing BatteryClassStatusNotify (synchronized via BattClassRundown). */
+        (void)InterlockedExchange(&dev->PendingPowerRefresh, 1);
         (void)InterlockedExchange(&dev->PendingBattNotify, 1);
+        if (dev->IrqWorkItem != NULL &&
+            InterlockedCompareExchange(&dev->InD0, 0, 0) != 0) {
+            WdfWorkItemEnqueue(dev->IrqWorkItem);
+        }
     }
 }
 
@@ -844,6 +884,28 @@ AppleSmcEvtIrqWorkItem(
         (void)apple_smc_drain_notifications(&dev->Smc, NULL);
     }
     AppleSmcProcessPendingTouchIdLocked(dev);
+    if (InterlockedExchange(&dev->PendingPowerRefresh, 0) != 0 && dev->SmcReady) {
+        apple_battery_status_t tmpBatt;
+        if (apple_smc_read_battery(&dev->Smc, &tmpBatt) == APPLE_SMC_OK) {
+            dev->LastBatt = tmpBatt;
+            dev->BattCacheValid = TRUE;
+            AppleSmcSyncEl2AcOnline(dev, tmpBatt.ac_online ? TRUE : FALSE);
+            if (dev->SleepEngine.initialized) {
+                BOOLEAN wasStandby = apple_sleep_is_in_standby(&dev->SleepEngine) ? TRUE : FALSE;
+                apple_sleep_batt_sample_t battSample;
+                AppleSmcBuildBattSampleLocked(dev, &battSample);
+                (void)apple_sleep_on_ac_change(&dev->SleepEngine,
+                                               tmpBatt.ac_online,
+                                               AppleSmcNowMs(),
+                                               &battSample);
+                apple_sleep_get_telemetry(&dev->SleepEngine, &sleepTelem);
+                publishSleep = TRUE;
+                if (wasStandby && !apple_sleep_is_in_standby(&dev->SleepEngine)) {
+                    wokeFromStandby = TRUE;
+                }
+            }
+        }
+    }
     LONG lidNote = InterlockedExchange(&dev->PendingLidNoteCode, 0);
     if (lidNote != 0 && dev->SleepEngine.initialized) {
         BOOLEAN wasStandby = apple_sleep_is_in_standby(&dev->SleepEngine) ? TRUE : FALSE;
@@ -914,15 +976,16 @@ AppleBattQueryInformation(
     }
     *ReturnedLength = 0;
 
-    /* NOTE: Invoked synchronously inside BatteryClassIoctl with ClassInitLock held.
-     * NEVER call AppleSmcFlushBattNotify here (would recursively re-acquire ClassInitLock);
-     * AppleSmcWdmIoctlPreprocess flushes PendingBattNotify right after releasing ClassInitLock. */
+    /* NOTE: Invoked synchronously inside BatteryClassIoctl under BattClassRundown.
+     * Defer BatteryClassStatusNotify until after BatteryClassIoctl returns in
+     * AppleSmcWdmIoctlPreprocess (avoids nested notifications during IOCTL dispatch). */
     if (Level == BatteryInformation || Level == BatteryEstimatedTime) {
         apple_battery_status_t tmpBatt;
         WdfWaitLockAcquire(dev->SmcLock, NULL);
         if (apple_smc_read_battery(&dev->Smc, &tmpBatt) == APPLE_SMC_OK) {
             dev->LastBatt = tmpBatt;
             dev->BattCacheValid = TRUE;
+            AppleSmcSyncEl2AcOnline(dev, tmpBatt.ac_online ? TRUE : FALSE);
         }
         WdfWaitLockRelease(dev->SmcLock);
     } else if (Level == BatteryTemperature) {
@@ -1010,6 +1073,7 @@ AppleBattQueryStatus(
     if (st == APPLE_SMC_OK) {
         dev->LastBatt = tmpBatt;
         dev->BattCacheValid = TRUE;
+        AppleSmcSyncEl2AcOnline(dev, tmpBatt.ac_online ? TRUE : FALSE);
     }
     BOOLEAN cacheValid = dev->BattCacheValid;
     apple_battery_status_t snap = dev->LastBatt;
@@ -1672,9 +1736,8 @@ AppleSmcThermalTimerFunc(
                 (void)InterlockedExchange(&dev->PendingBattNotify, 1);
             }
         }
-        if (dev->BattCacheValid && dev->BlMmioValid && dev->BlMmioBase != NULL) {
-            WRITE_REGISTER_ULONG((PULONG)((PUCHAR)dev->BlMmioBase + APPLE_EL2_BL_OFF_AC_ONLINE),
-                                 dev->LastBatt.ac_online ? 1u : 0u);
+        if (dev->BattCacheValid) {
+            AppleSmcSyncEl2AcOnline(dev, dev->LastBatt.ac_online ? TRUE : FALSE);
         }
         /* Evaluate Battery 80% Charge Limit (CH0C) & MagSafe 3 LED (ACLC) hysteresis */
         if (dev->BattCacheValid) {
@@ -1816,11 +1879,14 @@ AppleSmcWdmIoctlPreprocess(
      * Thermal Zone and custom FILE_DEVICE_APPLE_POWER IOCTLs go straight to KMDF. */
     if (DEVICE_TYPE_FROM_CTL_CODE(ioctl) == FILE_DEVICE_BATTERY &&
         KeGetCurrentIrql() == PASSIVE_LEVEL) {
-        WdfWaitLockAcquire(dev->ClassInitLock, NULL);
-        if (dev->BattClassHandle != NULL) {
-            status = BatteryClassIoctl(dev->BattClassHandle, Irp);
+        if (ExAcquireRundownProtection(&dev->BattClassRundown)) {
+            PVOID classHandle = InterlockedCompareExchangePointer(
+                (volatile PVOID *)&dev->BattClassHandle, NULL, NULL);
+            if (classHandle != NULL) {
+                status = BatteryClassIoctl(classHandle, Irp);
+            }
+            ExReleaseRundownProtection(&dev->BattClassRundown);
         }
-        WdfWaitLockRelease(dev->ClassInitLock);
         AppleSmcFlushBattNotify(dev);
     }
 
@@ -2033,6 +2099,7 @@ AppleSmcEvtIoDeviceControl(
             if (dev->SmcReady && apple_smc_read_battery(&dev->Smc, &tmpBatt) == APPLE_SMC_OK) {
                 dev->LastBatt = tmpBatt;
                 dev->BattCacheValid = TRUE;
+                AppleSmcSyncEl2AcOnline(dev, tmpBatt.ac_online ? TRUE : FALSE);
                 outTelem->Flags            |= APPLE_POWER_TELEM_FLAG_BATT_VALID;
                 outTelem->BatteryPowerState = tmpBatt.power_state;
                 outTelem->BatterySocPct     = tmpBatt.soc_pct;
@@ -2300,6 +2367,7 @@ AppleSmcEvtIoDeviceControl(
                     if (apple_smc_read_battery(&dev->Smc, &tmpBatt) == APPLE_SMC_OK) {
                         dev->LastBatt = tmpBatt;
                         dev->BattCacheValid = TRUE;
+                        AppleSmcSyncEl2AcOnline(dev, tmpBatt.ac_online ? TRUE : FALSE);
                     }
                 }
                 if (dev->BattCacheValid) {
@@ -2350,6 +2418,7 @@ AppleSmcEvtIoDeviceControl(
                     if (apple_smc_read_battery(&dev->Smc, &tmpBatt) == APPLE_SMC_OK) {
                         dev->LastBatt = tmpBatt;
                         dev->BattCacheValid = TRUE;
+                        AppleSmcSyncEl2AcOnline(dev, tmpBatt.ac_online ? TRUE : FALSE);
                         dev->ChargeLimit.last_soc_pct = tmpBatt.soc_pct;
                         if (!dev->ChargeLimit.ch0c_modified) {
                             dev->ChargeLimit.ch0c_raw = tmpBatt.charge_inhibit;
@@ -2533,10 +2602,12 @@ AppleSmcEvtPrepareHardware(
         dev->BlMmioBase = NULL;
     }
     dev->BlMmioValid       = FALSE;
+    dev->El2AcSynced       = FALSE;
     dev->SmcReady          = FALSE;
     dev->FanCtrlReady      = FALSE;
     dev->HardwareReady     = FALSE;
     dev->InterruptEnabled  = FALSE;
+    ExReInitializeRundownProtection(&dev->BattClassRundown);
     dev->RxRingHead        = 0u;
     dev->RxRingTail        = 0u;
     dev->RxRingCount       = 0u;
@@ -2551,6 +2622,7 @@ AppleSmcEvtPrepareHardware(
     (void)InterlockedExchange(&dev->PendingTouchIdPress, 0);
     (void)InterlockedExchange(&dev->PendingTouchIdRelease, 0);
     (void)InterlockedExchange(&dev->LastAsyncTouchIdState, 0);
+    (void)InterlockedExchange(&dev->PendingPowerRefresh, 0);
     RtlZeroMemory(&dev->Smc, sizeof(dev->Smc));
     RtlZeroMemory(&dev->FanCtrl, sizeof(dev->FanCtrl));
     apple_fan_ctrl_default_config(&dev->FanCtrl.cfg);
@@ -2826,12 +2898,13 @@ AppleSmcEvtPrepareHardware(
         battInfo.Pdo                 = WdfDeviceWdmGetPhysicalDevice(Device);
         battInfo.Fdo                 = WdfDeviceWdmGetDeviceObject(Device);
 
-        WdfWaitLockAcquire(dev->ClassInitLock, NULL);
+        PVOID classHandle = NULL;
         NTSTATUS status = BatteryClassInitializeDevice((PBATTERY_MINIPORT_INFO)&battInfo,
-                                                       &dev->BattClassHandle);
-        WdfWaitLockRelease(dev->ClassInitLock);
-        if (!NT_SUCCESS(status)) {
-            dev->BattClassHandle = NULL;
+                                                       &classHandle);
+        if (NT_SUCCESS(status) && classHandle != NULL) {
+            (void)InterlockedExchangePointer((volatile PVOID *)&dev->BattClassHandle, classHandle);
+        } else {
+            (void)InterlockedExchangePointer((volatile PVOID *)&dev->BattClassHandle, NULL);
             /* Keep thermal & fan control alive even if battery class reg fails (e.g. desktop Mac) */
         }
     }
@@ -2867,6 +2940,30 @@ AppleSmcEvtD0Entry(
                 WRITE_REGISTER_ULONG((PULONG)((PUCHAR)dev->BlMmioBase + APPLE_EL2_BL_OFF_LID_CLOSED),
                                      dev->LidClosed ? 1u : 0u);
             }
+            /* Refresh live battery/AC state immediately on boot/resume and sync EL2 0xF4008024
+             * (fires GED0 SPI 716 even on unpatched m1n1 when booting/waking on battery). */
+            apple_battery_status_t initBatt;
+            if (apple_smc_read_battery(&dev->Smc, &initBatt) == APPLE_SMC_OK) {
+                BOOLEAN prevValid = dev->BattCacheValid;
+                uint32_t prevPowerState = dev->LastBatt.power_state;
+                uint32_t prevCapMwh = dev->LastBatt.capacity_mwh;
+                dev->LastBatt = initBatt;
+                dev->BattCacheValid = TRUE;
+                AppleSmcSyncEl2AcOnline(dev, initBatt.ac_online ? TRUE : FALSE);
+                if (apple_smc_battery_should_notify(dev->NotifyEnabled != FALSE,
+                                                    dev->NotifySettings.PowerState,
+                                                    dev->NotifySettings.LowCapacity,
+                                                    dev->NotifySettings.HighCapacity,
+                                                    prevValid != FALSE,
+                                                    prevPowerState,
+                                                    prevCapMwh,
+                                                    initBatt.power_state,
+                                                    initBatt.capacity_mwh)) {
+                    (void)InterlockedExchange(&dev->PendingBattNotify, 1);
+                }
+            } else if (dev->BattCacheValid) {
+                AppleSmcSyncEl2AcOnline(dev, dev->LastBatt.ac_online ? TRUE : FALSE);
+            }
         } else {
             BOOLEAN el2Lid = FALSE;
             if (AppleSmcReadEl2LidState(dev, &el2Lid)) {
@@ -2893,6 +2990,7 @@ AppleSmcEvtD0Entry(
             publishSleep = TRUE;
         }
         WdfWaitLockRelease(dev->SmcLock);
+        AppleSmcFlushBattNotify(dev);
         if (publishSleep) {
             AppleSmcPublishSleepRegistry(dev, &sleepTelem);
         }
@@ -3000,12 +3098,13 @@ AppleSmcEvtReleaseHardware(
         WdfWaitLockRelease(dev->SmcLock);
     }
 
-    WdfWaitLockAcquire(dev->ClassInitLock, NULL);
-    if (dev->BattClassHandle != NULL) {
-        BatteryClassUnload(dev->BattClassHandle);
-        dev->BattClassHandle = NULL;
+    ExWaitForRundownProtectionRelease(&dev->BattClassRundown);
+    ExRundownCompleted(&dev->BattClassRundown);
+    PVOID classHandle = InterlockedExchangePointer(
+        (volatile PVOID *)&dev->BattClassHandle, NULL);
+    if (classHandle != NULL) {
+        BatteryClassUnload(classHandle);
     }
-    WdfWaitLockRelease(dev->ClassInitLock);
 
     if (dev->BlMmioBase != NULL) {
         MmUnmapIoSpace(dev->BlMmioBase, APPLE_EL2_BL_MMIO_SIZE);
@@ -3107,12 +3206,10 @@ AppleSmcBattDeviceAdd(
         return status;
     }
 
-    WDF_OBJECT_ATTRIBUTES_INIT(&lockAttrs);
-    lockAttrs.ParentObject = device;
-    status = WdfWaitLockCreate(&lockAttrs, &dev->ClassInitLock);
-    if (!NT_SUCCESS(status)) {
-        return status;
-    }
+    /* Start rundown ref in completed state until PrepareHardware activates it. */
+    ExInitializeRundownProtection(&dev->BattClassRundown);
+    ExWaitForRundownProtectionRelease(&dev->BattClassRundown);
+    ExRundownCompleted(&dev->BattClassRundown);
 
     WDF_IO_QUEUE_CONFIG qCfg;
     WDF_IO_QUEUE_CONFIG_INIT_DEFAULT_QUEUE(&qCfg, WdfIoQueueDispatchParallel);

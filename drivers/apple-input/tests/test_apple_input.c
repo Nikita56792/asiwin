@@ -2911,8 +2911,8 @@ static void test_j413_trackpad_dims_and_dock_led_packet(void)
     CHECK(j413_dims.valid);
     CHECK(j413_dims.width_hundredths_mm == 11500u);
     CHECK(j413_dims.height_hundredths_mm == 7600u);
-    CHECK(j413_dims.min_x == -5400 && j413_dims.max_x == 5400);
-    CHECK(j413_dims.min_y == -200 && j413_dims.max_y == 7000);
+    CHECK(j413_dims.min_x == -6400 && j413_dims.max_x == 6400);
+    CHECK(j413_dims.min_y == -200 && j413_dims.max_y == 7500);
 
     CHECK(asi_trackpad_axes_from_dims(&j413_dims, &j413_axes) == ASI_OK);
     CHECK(j413_axes.x.physical_max == 453); /* 115.00 mm ~= 4.53 in */
@@ -2980,22 +2980,22 @@ static void test_mtp75_to_5finger_ptp_translation_and_kbd_backlight(void)
                               set_ptp, sizeof(set_ptp), false, &neutral_req) == ASI_OK);
     CHECK(!neutral_req && feat.input_mode == ASI_PTP_INPUT_MODE_PTP);
 
-    /* Build 8-slot live M2 MTP 0x75 frame (real bottom-origin J413 Y in [-200..+7000]):
-     *   slot 0: valid touch at bottom-left (-5400, -200) -> X=0, Y_ptp=4095, Conf=1, Tip=1
+    /* Build 8-slot live M2 MTP 0x75 frame (real bottom-origin J413 Y in [-200..+7500]):
+     *   slot 0: valid touch at bottom-left (-6400, -200) -> X=0, Y_ptp=4095, Conf=1, Tip=1
      *   slot 1: lifted (major=0) -> skipped
      *   slot 2: hover=2 (<3) -> skipped
-     *   slot 3: valid touch at top-right (+5400, +7000) -> X=4095, Y_ptp=0, Conf=1, Tip=1
-     *   slot 4: valid touch at center (0, +3400) -> X=2048, Y_ptp=2047, Conf=1, Tip=1
+     *   slot 3: valid touch at top-right (+6400, +7500) -> X=4095, Y_ptp=0, Conf=1, Tip=1
+     *   slot 4: valid touch at center (0, +3650) -> X=2048, Y_ptp=2047, Conf=1, Tip=1
      *   slot 5: palm by major (2400) -> Conf=0, Tip=1
      *   slot 6: palm by contact_type==7 -> Conf=0, Tip=1
      *   slot 7: 6th active touch -> tracked internally, suppressed beyond 5 PTP IDs */
     uint8_t pkt[ASI_MTP75_HEADER_SIZE + 8u * ASI_MTP75_FINGER_STRIDE];
     mtp75_init_frame(pkt, sizeof(pkt), 8u, true);
-    mtp75_set_finger(pkt, 0u, 4u, 0u, -5400,  -200,  600);
+    mtp75_set_finger(pkt, 0u, 4u, 0u, -6400,  -200,  600);
     mtp75_set_finger(pkt, 1u, 4u, 0u,   100,   100,    0); /* lifted -> skipped */
     mtp75_set_finger(pkt, 2u, 2u, 0u,   200,   200,  600); /* hover  -> skipped */
-    mtp75_set_finger(pkt, 3u, 5u, 0u,  5400,  7000,  650);
-    mtp75_set_finger(pkt, 4u, 3u, 0u,     0,  3400,  700);
+    mtp75_set_finger(pkt, 3u, 5u, 0u,  6400,  7500,  650);
+    mtp75_set_finger(pkt, 4u, 3u, 0u,     0,  3650,  700);
     mtp75_set_finger(pkt, 5u, 4u, 0u, -2500,  5000, 2400); /* palm major */
     mtp75_set_finger(pkt, 6u, 4u, 7u,  2500,  1500,  600); /* palm ctype=7 */
     mtp75_set_finger(pkt, 7u, 4u, 0u,  1000,  4500,  550); /* 6th active touch */
@@ -3042,8 +3042,8 @@ static void test_mtp75_to_5finger_ptp_translation_and_kbd_backlight(void)
     /* Frame 2: Lift contact 0 + release click -> ID 0 emits tip-up (0x01), IDs 1..4 stay persistent */
     uint8_t pkt2[ASI_MTP75_HEADER_SIZE + 5u * ASI_MTP75_FINGER_STRIDE];
     mtp75_init_frame(pkt2, sizeof(pkt2), 5u, false);
-    mtp75_set_finger(pkt2, 0u, 5u, 0u,  5350,  6950,  650);
-    mtp75_set_finger(pkt2, 1u, 3u, 0u,    20,  3380,  700);
+    mtp75_set_finger(pkt2, 0u, 5u, 0u,  6350,  7450,  650);
+    mtp75_set_finger(pkt2, 1u, 3u, 0u,    20,  3630,  700);
     mtp75_set_finger(pkt2, 2u, 4u, 0u, -2490,  4990, 2400);
     mtp75_set_finger(pkt2, 3u, 4u, 7u,  2490,  1510,  600);
     mtp75_set_finger(pkt2, 4u, 4u, 0u,  1010,  4510,  550);
@@ -3232,8 +3232,8 @@ static void test_ptp_j413_upward_reswipe_lift_scantime_and_descriptor(void)
                                   set_ptp, sizeof(set_ptp), false, &neutral_req) == ASI_OK);
     }
 
-    /* Three consecutive upward swipes across the full real J413 Y span (-200..+7000) */
-    static const int16_t k_swipe_y[6] = { -200, 1200, 2600, 4000, 5500, 7000 };
+    /* Three consecutive upward swipes across the full real J413 Y span (-200..+7500) */
+    static const int16_t k_swipe_y[6] = { -200, 1300, 2800, 4400, 6000, 7500 };
     uint16_t prev_scan_emitted = 0u;
 
     for (uint8_t swipe = 0u; swipe < 3u; ++swipe) {
@@ -3290,7 +3290,7 @@ static void test_ptp_j413_upward_reswipe_lift_scantime_and_descriptor(void)
             size_t rlen = 0u;
 
             mtp75_init_frame(lift_pkt, sizeof(lift_pkt), 1u, false);
-            mtp75_set_finger(lift_pkt, 0u, 6u, 2u, 0, 7000, 650);
+            mtp75_set_finger(lift_pkt, 0u, 6u, 2u, 0, 7500, 650);
             CHECK(asi_mt_decode_mtp75_frame(lift_pkt, sizeof(lift_pkt), &mt) == ASI_OK);
             CHECK(mt.count == 0u);
             CHECK(asi_mt_tracker_update(&tracker, &mt, &ptp) == ASI_OK);
@@ -4415,10 +4415,14 @@ static void test_m4_soc_board_profiles_bars_and_offsets(void)
     CHECK(p613->asc_mbox_offset == 0x8000ULL);
     CHECK(p613->dc_irq_base == ASI_T8132_DC_MTP_IRQ_BASE && p613->asc_base == ASI_T8132_MTP_ASC_BASE);
     CHECK(p613->tp_width_hmm == 11500u && p613->tp_height_hmm == 7600u);
+    CHECK(p613->tp_min_x == -6400 && p613->tp_max_x == 6400 &&
+          p613->tp_min_y == -200 && p613->tp_max_y == 7500);
     CHECK(p615 != NULL && p615->soc_id == ASI_INPUT_SOC_T8132);
     CHECK(p615->dc_data_base == ASI_T8132_DC_MTP_DATA_BASE);
     CHECK(asi_input_resolve_board_profile(NULL, NULL, NULL, 0u, 0u, ASI_T8132_DC_MTP_IRQ_BASE)->soc_id == ASI_INPUT_SOC_T8132);
-    CHECK(p615->tp_width_hmm == 13000u && p615->tp_height_hmm == 8100u);
+    CHECK(p615->tp_width_hmm == 13500u && p615->tp_height_hmm == 8400u);
+    CHECK(p615->tp_min_x == -6800 && p615->tp_max_x == 6800 &&
+          p615->tp_min_y == -200 && p615->tp_max_y == 8100);
     CHECK(p604 != NULL && p604->soc_id == ASI_INPUT_SOC_T8132);
     CHECK(strcmp(p604->board_id, "j604") == 0);
     CHECK(p604->tp_width_hmm == 13500u && p604->tp_height_hmm == 8200u);
@@ -4431,8 +4435,12 @@ static void test_m4_soc_board_profiles_bars_and_offsets(void)
     CHECK(p413 != NULL && p413->soc_id == ASI_INPUT_SOC_T8112);
     CHECK(p413->dc_irq_base == 0x24EB14000ULL && p413->dc_data_base == 0x24EB34000ULL);
     CHECK(p413->tp_width_hmm == 11500u && p413->tp_height_hmm == 7600u);
+    CHECK(p413->tp_min_x == -6400 && p413->tp_max_x == 6400 &&
+          p413->tp_min_y == -200 && p413->tp_max_y == 7500);
     CHECK(p415 != NULL && p415->soc_id == ASI_INPUT_SOC_T8112);
-    CHECK(p415->tp_width_hmm == 13000u && p415->tp_height_hmm == 8100u);
+    CHECK(p415->tp_width_hmm == 13500u && p415->tp_height_hmm == 8400u);
+    CHECK(p415->tp_min_x == -6800 && p415->tp_max_x == 6800 &&
+          p415->tp_min_y == -200 && p415->tp_max_y == 8100);
 
     /* 5. Trackpad dims & PTP descriptor generation from profile */
     asi_trackpad_dims_t dims;
@@ -4660,6 +4668,249 @@ static void test_motion_sensors_and_telemetry_arbitration(void)
     CHECK(arb_out.lid_source == ASI_SENSOR_SRC_SPU_NATIVE && arb_out.lid_closed);
 }
 
+/* ==========================================================================
+ * Test 32: SMBIOS SystemSKU/SystemVersion Resolution, Deferred 0xD9 State
+ *          Machine & Dynamic Anti-Wall Auto-Expand Guard (1.0.0.17)
+ * ========================================================================== */
+
+typedef struct {
+    uint32_t tx_free;
+    uint32_t tx_words[32];
+    size_t   tx_word_count;
+} sim_d9_tx_t;
+
+static uint32_t sim_d9_tx_rd32(void *ctx, uint64_t addr)
+{
+    sim_d9_tx_t *s = (sim_d9_tx_t *)ctx;
+    if (addr == ASI_REAL_DC_DATA_TX_FREE) {
+        return s->tx_free;
+    }
+    return 0u;
+}
+
+static void sim_d9_tx_wr32(void *ctx, uint64_t addr, uint32_t val)
+{
+    sim_d9_tx_t *s = (sim_d9_tx_t *)ctx;
+    if (addr == ASI_REAL_DC_DATA_TX32 && s->tx_word_count < 32u) {
+        s->tx_words[s->tx_word_count++] = val;
+        if (s->tx_free >= 4u && s->tx_free != 0xFFFFFFFFu) {
+            s->tx_free -= 4u;
+        }
+    }
+}
+
+static void test_smbios_profile_deferred_d9_and_anti_wall_auto_expand(void)
+{
+    /* 1. SMBIOS resolution: SystemSKU first -> SystemSkuNumber fallback;
+     *    SystemVersion first (UEFI Mac16,13) -> SystemProductName fallback */
+    const asi_input_board_profile_t *p;
+
+    /* Real M4 Air 15.3" UEFI SMBIOS: SystemSKU="J715AP", SystemVersion="Mac16,13",
+     * SystemProductName="MacBook Air (15-inch, M4, 2025)" -> MUST resolve j615! */
+    p = asi_input_resolve_board_profile_smbios(
+        "J715AP", NULL, "Mac16,13", "MacBook Air (15-inch, M4, 2025)",
+        NULL, "T8132", 0x52u, 10u, ASI_T8132_DC_MTP_IRQ_BASE);
+    CHECK(p != NULL && strcmp(p->board_id, "j615") == 0);
+    CHECK(p->tp_width_hmm == 13500u && p->tp_height_hmm == 8400u);
+    CHECK(p->tp_min_x == -6800 && p->tp_max_x == 6800);
+    CHECK(p->tp_min_y == -200 && p->tp_max_y == 8100);
+
+    /* SystemSKU absent, SystemSkuNumber present -> fallback to SystemSkuNumber */
+    p = asi_input_resolve_board_profile_smbios(
+        NULL, "J715", NULL, "MacBook Air",
+        NULL, "T8132", 0x52u, 10u, ASI_T8132_DC_MTP_IRQ_BASE);
+    CHECK(p != NULL && strcmp(p->board_id, "j615") == 0);
+
+    /* SystemSKU garbage/unknown, SystemSkuNumber valid -> fallback to SystemSkuNumber */
+    p = asi_input_resolve_board_profile_smbios(
+        "Default string", "J415AP", "1.0", "MacBook Air",
+        NULL, "T8112", 0x32u, 8u, ASI_T8112_DC_MTP_IRQ_BASE);
+    CHECK(p != NULL && strcmp(p->board_id, "j415") == 0);
+
+    /* Both SKU fields absent; SystemVersion="Mac16,13" while SystemProductName is prose */
+    p = asi_input_resolve_board_profile_smbios(
+        "", "", "Mac16,13", "MacBook Air (15-inch, M4, 2025)",
+        NULL, "T8132", 0x52u, 10u, ASI_T8132_DC_MTP_IRQ_BASE);
+    CHECK(p != NULL && strcmp(p->board_id, "j615") == 0);
+
+    /* SystemVersion="1.0" (misses table), SystemProductName="Mac16,13" -> fallback matches! */
+    p = asi_input_resolve_board_profile_smbios(
+        NULL, NULL, "1.0", "Mac16,13",
+        NULL, "T8132", 0x52u, 10u, ASI_T8132_DC_MTP_IRQ_BASE);
+    CHECK(p != NULL && strcmp(p->board_id, "j615") == 0);
+
+    /* SystemVersion="Mac14,2" -> J413 with updated full-glass bounds */
+    p = asi_input_resolve_board_profile_smbios(
+        NULL, NULL, "Mac14,2", "MacBook Air (M2, 2022)",
+        NULL, NULL, 0u, 0u, 0ULL);
+    CHECK(p != NULL && strcmp(p->board_id, "j413") == 0);
+    CHECK(p->tp_min_x == -6400 && p->tp_max_x == 6400 &&
+          p->tp_min_y == -200 && p->tp_max_y == 7500);
+
+    /* Registry BoardId override beats BIOS SystemSKU */
+    p = asi_input_resolve_board_profile_smbios(
+        "J613", NULL, "Mac16,12", "MacBook Air",
+        "J604", "T8132", 0x52u, 10u, ASI_T8132_DC_MTP_IRQ_BASE);
+    CHECK(p != NULL && strcmp(p->board_id, "j604") == 0);
+
+    /* Unsuffixed J616 disambiguated via SystemVersion="Mac16,7" -> j616s */
+    p = asi_input_resolve_board_profile_smbios(
+        "J616", NULL, "Mac16,7", "MacBook Pro",
+        NULL, NULL, 0u, 0u, 0ULL);
+    CHECK(p != NULL && strcmp(p->board_id, "j616s") == 0);
+
+    /* 2. Deferred 0xD9 state transitions (safe post-0x75 non-blocking TX) */
+    asi_d9_calib_state_t d9_st;
+    sim_d9_tx_t sim_tx;
+    asi_mmio_ops_t mmio = {
+        .read32  = sim_d9_tx_rd32,
+        .write32 = sim_d9_tx_wr32,
+        .read64  = NULL,
+        .write64 = NULL,
+        .ctx     = &sim_tx
+    };
+
+    asi_d9_calib_init(&d9_st);
+    CHECK(!d9_st.dims_from_d9 && !d9_st.deferred_sent && d9_st.deferred_attempts == 0u);
+
+    /* 2a. Unready / full TX FIFO (0, 0xFFFFFFFF, 20 < 24) MUST NOT write TX32 or mark sent */
+    memset(&sim_tx, 0, sizeof(sim_tx));
+    sim_tx.tx_free = 0u;
+    CHECK(asi_d9_calib_try_send_deferred(&d9_st, &mmio, 0u) == ASI_ERR_FULL);
+    CHECK(!d9_st.deferred_sent && sim_tx.tx_word_count == 0u && d9_st.deferred_attempts == 1u);
+
+    sim_tx.tx_free = 0xFFFFFFFFu;
+    CHECK(asi_d9_calib_try_send_deferred(&d9_st, &mmio, 0u) == ASI_ERR_FULL);
+    CHECK(!d9_st.deferred_sent && sim_tx.tx_word_count == 0u && d9_st.deferred_attempts == 2u);
+
+    sim_tx.tx_free = 20u;
+    CHECK(asi_d9_calib_try_send_deferred(&d9_st, &mmio, 0u) == ASI_ERR_FULL);
+    CHECK(!d9_st.deferred_sent && sim_tx.tx_word_count == 0u && d9_st.deferred_attempts == 3u);
+
+    /* 2b. Live TX FIFO ready (512B >= 24B) on first 0x75 -> transmits ONE 24B 0xD9 packet */
+    sim_tx.tx_free = 512u;
+    CHECK(asi_d9_calib_try_send_deferred(&d9_st, &mmio, 0u) == ASI_COMPLETE);
+    CHECK(d9_st.deferred_sent && !d9_st.dims_from_d9);
+    CHECK(sim_tx.tx_word_count == 6u); /* 24 bytes / 4 bytes per word */
+
+    /* Verify wire packet bytes and LE32 ones'-complement checksum == 0xFFFFFFFF */
+    uint8_t sent_wire[24];
+    uint32_t wsum = 0u;
+    for (size_t wi = 0u; wi < 6u; ++wi) {
+        asi_put_le32(sent_wire + wi * 4u, sim_tx.tx_words[wi]);
+        wsum += sim_tx.tx_words[wi];
+    }
+    CHECK(wsum == 0xFFFFFFFFu);
+    CHECK(sent_wire[0] == 8u && sent_wire[1] == ASI_REAL_DCHID_CH_CMD);
+    CHECK(sent_wire[5] == ASI_REAL_DCHID_IF_MT);
+    CHECK(sent_wire[8] == ASI_REAL_DCHID_FLAGS_GET_FEATURE && sent_wire[16] == 0xD9u);
+
+    /* 2c. Subsequent 0x75 frames MUST NOT duplicate TX */
+    CHECK(asi_d9_calib_try_send_deferred(&d9_st, &mmio, 0u) == ASI_OK);
+    CHECK(sim_tx.tx_word_count == 6u);
+
+    /* 2d. D0 wake before 0xD9 ACK resets deferred_sent so wake gets a fresh query */
+    asi_d9_calib_on_d0_entry(&d9_st);
+    CHECK(!d9_st.deferred_sent && d9_st.deferred_attempts == 0u && !d9_st.dims_from_d9);
+    CHECK(asi_d9_calib_try_send_deferred(&d9_st, &mmio, 0u) == ASI_COMPLETE);
+    CHECK(d9_st.deferred_sent && sim_tx.tx_word_count == 12u);
+
+    /* 2e. Once 0xD9 ACK is applied, dims_from_d9 stays locked across D0 wake with zero TX */
+    asi_d9_calib_mark_applied(&d9_st);
+    CHECK(d9_st.dims_from_d9);
+    asi_d9_calib_on_d0_entry(&d9_st);
+    CHECK(d9_st.dims_from_d9);
+    CHECK(asi_d9_calib_try_send_deferred(&d9_st, &mmio, 0u) == ASI_OK);
+    CHECK(sim_tx.tx_word_count == 12u);
+
+    /* 2f. Bounded retry cap stops attempting after ASI_DC_D9_DEFERRED_MAX_ATTEMPTS */
+    asi_d9_calib_init(&d9_st);
+    sim_tx.tx_free = 0u;
+    sim_tx.tx_word_count = 0u;
+    for (uint32_t a = 0u; a < ASI_DC_D9_DEFERRED_MAX_ATTEMPTS; ++a) {
+        CHECK(asi_d9_calib_try_send_deferred(&d9_st, &mmio, 0u) == ASI_ERR_FULL);
+    }
+    CHECK(d9_st.deferred_attempts == ASI_DC_D9_DEFERRED_MAX_ATTEMPTS);
+    sim_tx.tx_free = 512u; /* Even if FIFO later opens, capped until D0 wake */
+    CHECK(asi_d9_calib_try_send_deferred(&d9_st, &mmio, 0u) == ASI_ERR_FULL);
+    CHECK(!d9_st.deferred_sent && sim_tx.tx_word_count == 0u);
+
+    /* 3. Dynamic anti-wall auto-expand guard (asi_ptp_axes_auto_expand) */
+    asi_trackpad_dims_t tight_dims;
+    asi_trackpad_axes_t axes;
+    memset(&tight_dims, 0, sizeof(tight_dims));
+    tight_dims.width_hundredths_mm  = 11500u;
+    tight_dims.height_hundredths_mm = 7600u;
+    tight_dims.min_x = -5400;
+    tight_dims.max_x =  5400;
+    tight_dims.min_y =  -200;
+    tight_dims.max_y =  7000;
+    tight_dims.valid = true;
+    CHECK(asi_trackpad_axes_from_dims(&tight_dims, &axes) == ASI_OK);
+
+    /* In-range finger -> no expansion */
+    CHECK(!asi_ptp_axes_auto_expand(&axes, 0, 3400));
+    CHECK(!asi_ptp_axes_auto_expand(&axes, -5400, -200));
+    CHECK(!asi_ptp_axes_auto_expand(&axes, 5400, 7000));
+    CHECK(axes.x.logical_min == -5400 && axes.x.logical_max == 5400);
+    CHECK(axes.y.logical_min == -200  && axes.y.logical_max == 7000);
+
+    /* Out-of-sanity-range sensor glitches (> 16384 or < -16384) MUST be ignored */
+    CHECK(!asi_ptp_axes_auto_expand(&axes, 16385, 3000));
+    CHECK(!asi_ptp_axes_auto_expand(&axes, -16385, 3000));
+    CHECK(!asi_ptp_axes_auto_expand(&axes, 0, 32767));
+    CHECK(!asi_ptp_axes_auto_expand(&axes, 0, -32768));
+    CHECK(axes.x.logical_min == -5400 && axes.x.logical_max == 5400);
+    CHECK(axes.y.logical_min == -200  && axes.y.logical_max == 7000);
+
+    /* Invalid/NULL axes safely return false */
+    CHECK(!asi_ptp_axes_auto_expand(NULL, 6000, 7500));
+    asi_trackpad_axes_t bad_axes;
+    memset(&bad_axes, 0, sizeof(bad_axes));
+    CHECK(!asi_ptp_axes_auto_expand(&bad_axes, 6000, 7500));
+
+    /* Confident finger crossing past all 4 walls expands dynamically -> ZERO clamping wall! */
+    CHECK(asi_ptp_axes_auto_expand(&axes, 6850, 8150));
+    CHECK(axes.x.logical_min == -5400 && axes.x.logical_max == 6850);
+    CHECK(axes.y.logical_min == -200  && axes.y.logical_max == 8150);
+
+    CHECK(asi_ptp_axes_auto_expand(&axes, -6900, -450));
+    CHECK(axes.x.logical_min == -6900 && axes.x.logical_max == 6850);
+    CHECK(axes.y.logical_min == -450  && axes.y.logical_max == 8150);
+
+    /* Verify PTP encoding across newly expanded range never hits a wall at +5400/+7000 */
+    asi_ptp_feature_state_t feat;
+    bool neutral_req = false;
+    uint8_t set_ptp[2] = { ASI_PTP_REPORT_INPUT_MODE, ASI_PTP_INPUT_MODE_PTP };
+    asi_ptp_feature_init(&feat);
+    CHECK(asi_ptp_set_feature(&feat, ASI_PTP_REPORT_INPUT_MODE,
+                              set_ptp, sizeof(set_ptp), false, &neutral_req) == ASI_OK);
+
+    asi_ptp_frame_t f_mid, f_edge;
+    uint8_t rep_mid[ASI_PTP_INPUT_REPORT_SIZE];
+    uint8_t rep_edge[ASI_PTP_INPUT_REPORT_SIZE];
+    size_t rlen = 0u;
+    memset(&f_mid, 0, sizeof(f_mid));
+    f_mid.count = 1u; f_mid.active_count = 1u;
+    f_mid.contacts[0].tip = true; f_mid.contacts[0].confidence = true;
+    f_mid.contacts[0].id = 0u; f_mid.contacts[0].x = 5400; f_mid.contacts[0].y = 7000;
+
+    memset(&f_edge, 0, sizeof(f_edge));
+    f_edge.count = 1u; f_edge.active_count = 1u;
+    f_edge.contacts[0].tip = true; f_edge.contacts[0].confidence = true;
+    f_edge.contacts[0].id = 0u; f_edge.contacts[0].x = 6850; f_edge.contacts[0].y = 8150;
+
+    CHECK(asi_ptp_encode_input(&axes, &f_mid, 100u, &feat, rep_mid, sizeof(rep_mid), &rlen) == ASI_OK);
+    CHECK(asi_ptp_encode_input(&axes, &f_edge, 110u, &feat, rep_edge, sizeof(rep_edge), &rlen) == ASI_OK);
+    /* Old wall (+5400, +7000) is strictly interior; real edge (+6850, +8150) reaches (4095, 0)! */
+    CHECK(asi_get_le16(rep_mid + 3u) < 4095u && asi_get_le16(rep_mid + 5u) > 0u);
+    CHECK(asi_get_le16(rep_edge + 3u) == 4095u && asi_get_le16(rep_edge + 5u) == 0u);
+
+    /* Exact sanity limit +/-16384 is accepted */
+    CHECK(asi_ptp_axes_auto_expand(&axes, 16384, -16384));
+    CHECK(axes.x.logical_max == 16384 && axes.y.logical_min == -16384);
+}
+
 int main(void)
 {
     printf("=== AppleInput Multi-Transport Tier 1 Host Unit Tests ===\n");
@@ -4694,6 +4945,7 @@ int main(void)
     RUN_TEST(test_m4_soc_board_profiles_bars_and_offsets);
     RUN_TEST(test_actuator_haptic_mtp_tx_features_and_pressure);
     RUN_TEST(test_motion_sensors_and_telemetry_arbitration);
+    RUN_TEST(test_smbios_profile_deferred_d9_and_anti_wall_auto_expand);
 
     printf("\nSummary: %d/%d test suites passed.\n",
            g_tests_run - g_tests_failed, g_tests_run);

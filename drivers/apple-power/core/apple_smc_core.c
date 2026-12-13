@@ -39,6 +39,12 @@ static uint32_t rd_le32(const uint8_t *p)
            ((uint32_t)p[3] << 24);
 }
 
+static uint64_t rd_le64(const uint8_t *p)
+{
+    return (uint64_t)rd_le32(p) |
+           ((uint64_t)rd_le32(p + 4) << 32);
+}
+
 static uint32_t rd_be32(const uint8_t *p)
 {
     return ((uint32_t)p[0] << 24) |
@@ -749,6 +755,80 @@ static apple_smc_status_t smc_read_u16(apple_smc_dev_t *smc, uint32_t key, uint1
     return APPLE_SMC_OK;
 }
 
+static apple_smc_status_t smc_read_u32(apple_smc_dev_t *smc, uint32_t key, uint32_t *out)
+{
+    uint8_t b[4] = { 0u, 0u, 0u, 0u };
+    size_t n = 0u;
+    apple_smc_status_t st = apple_smc_read_key(smc, key, b, sizeof(b), &n);
+    if (st == APPLE_SMC_OK && n >= 4u) {
+        *out = rd_le32(b);
+        return APPLE_SMC_OK;
+    }
+    if (st == APPLE_SMC_OK) {
+        st = APPLE_SMC_ERR_BAD_DATA;
+    }
+    if (st != APPLE_SMC_ERR_PROTO && st != APPLE_SMC_ERR_BAD_DATA) {
+        return st;
+    }
+
+    /* Handle narrower 1B/2B variants (e.g. 2B hex_ CH0R on M1/M2 vs 4B on M4) */
+    apple_smc_key_info_t info;
+    if (apple_smc_get_key_info(smc, key, &info) != APPLE_SMC_OK) {
+        return st;
+    }
+    if (info.size == 0u || info.size > 4u) {
+        return APPLE_SMC_ERR_BAD_DATA;
+    }
+    uint8_t raw[4] = { 0u, 0u, 0u, 0u };
+    n = 0u;
+    apple_smc_status_t rst = apple_smc_read_key(smc, key, raw, info.size, &n);
+    if (rst != APPLE_SMC_OK) {
+        return rst;
+    }
+    if (n < info.size) {
+        return APPLE_SMC_ERR_BAD_DATA;
+    }
+    *out = rd_le32(raw);
+    return APPLE_SMC_OK;
+}
+
+static apple_smc_status_t smc_read_u64(apple_smc_dev_t *smc, uint32_t key, uint64_t *out)
+{
+    uint8_t b[8] = { 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u };
+    size_t n = 0u;
+    apple_smc_status_t st = apple_smc_read_key(smc, key, b, sizeof(b), &n);
+    if (st == APPLE_SMC_OK && n >= 8u) {
+        *out = rd_le64(b);
+        return APPLE_SMC_OK;
+    }
+    if (st == APPLE_SMC_OK) {
+        st = APPLE_SMC_ERR_BAD_DATA;
+    }
+    if (st != APPLE_SMC_ERR_PROTO && st != APPLE_SMC_ERR_BAD_DATA) {
+        return st;
+    }
+
+    /* Handle narrower hex_ variants (e.g. 4B CHNC) cleanly without shmem mismatch */
+    apple_smc_key_info_t info;
+    if (apple_smc_get_key_info(smc, key, &info) != APPLE_SMC_OK) {
+        return st;
+    }
+    if (info.size == 0u || info.size > 8u) {
+        return APPLE_SMC_ERR_BAD_DATA;
+    }
+    uint8_t raw[8] = { 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u };
+    n = 0u;
+    apple_smc_status_t rst = apple_smc_read_key(smc, key, raw, info.size, &n);
+    if (rst != APPLE_SMC_OK) {
+        return rst;
+    }
+    if (n < info.size) {
+        return APPLE_SMC_ERR_BAD_DATA;
+    }
+    *out = rd_le64(raw);
+    return APPLE_SMC_OK;
+}
+
 static apple_smc_status_t smc_read_flex_u32(apple_smc_dev_t *smc, uint32_t key, uint32_t *out)
 {
     uint16_t v16 = 0u;
@@ -940,21 +1020,64 @@ apple_smc_status_t apple_smc_read_battery(apple_smc_dev_t *smc, apple_battery_st
         ch0i = 0u;
     }
 
-    apple_smc_status_t st_acn = smc_read_u8(smc, APPLE_SMC_KEY_AC_N, &ac_n);
-    if (st_acn != APPLE_SMC_OK) {
-        ac_n = 0u;
-    }
-    if (ac_n == 0u) {
-        if (smc_read_u8(smc, APPLE_SMC_KEY_AC_W, &ac_w) == APPLE_SMC_OK) {
-            if ((int8_t)ac_w > 0) {
-                ac_n = 1u;
-            }
-        } else if (st_acn != APPLE_SMC_OK &&
-                   smc_read_u8(smc, APPLE_SMC_KEY_ACIN, &acin) == APPLE_SMC_OK &&
-                   acin != 0u) {
-            ac_n = 1u;
+    /*
+     * M4 / Apple Silicon authoritative charger & power-state keys:
+     *   - CHIS (4B ui32 LE): Charger In Status (authoritative AC online)
+     *   - CHCE (1B ui8):     Hardware Charger Present
+     *   - CHCC (1B ui8):     Hardware Charger Capable
+     *   - CHSC (1B ui8):     System Charging
+     *   - CH0R (4B hex_ LE): No-power/adapter-inhibit flags (ignore bit 8 BMS_BUSY)
+     *   - CHNC (8B hex_ LE): No-charge flags (bit 0 = BATTERY_FULL, bit 23 = BMS_BUSY)
+     *   - BSFC (1B flag):    Battery System Fully Charged
+     *   - ACSt (4B hex_ LE): AC/boot status (bit 1 = CAN_BOOT_IBOOT)
+     * Note: on M4 SMC, AC-N is the STATIC hardware count of physical charging ports
+     * (3 on MacBook Air M4), NEVER the count of plugged-in chargers!
+     */
+    uint32_t chis = 0u, ch0r = 0u, acst = 0u;
+    uint64_t chnc = 0ULL;
+    uint8_t  chce = 0u, chcc = 0u, chsc = 0u, bsfc = 0u;
+
+    bool have_chis = (smc_read_u32(smc, APPLE_SMC_KEY_CHIS, &chis) == APPLE_SMC_OK);
+    bool have_chce = (smc_read_u8(smc,  APPLE_SMC_KEY_CHCE, &chce) == APPLE_SMC_OK);
+    bool have_chcc = (smc_read_u8(smc,  APPLE_SMC_KEY_CHCC, &chcc) == APPLE_SMC_OK);
+    bool have_chsc = (smc_read_u8(smc,  APPLE_SMC_KEY_CHSC, &chsc) == APPLE_SMC_OK);
+    bool have_ch0r = (smc_read_u32(smc, APPLE_SMC_KEY_CH0R, &ch0r) == APPLE_SMC_OK);
+    bool have_chnc = (smc_read_u64(smc, APPLE_SMC_KEY_CHNC, &chnc) == APPLE_SMC_OK);
+    bool have_bsfc = (smc_read_u8(smc,  APPLE_SMC_KEY_BSFC, &bsfc) == APPLE_SMC_OK);
+    bool have_acst = (smc_read_u32(smc, APPLE_SMC_KEY_ACST, &acst) == APPLE_SMC_OK);
+    bool have_ac_w = false;
+    bool have_acin = false;
+
+    if (!have_chis && !have_chce) {
+        have_ac_w = (smc_read_u8(smc, APPLE_SMC_KEY_AC_W, &ac_w) == APPLE_SMC_OK);
+        if (!have_ac_w) {
+            have_acin = (smc_read_u8(smc, APPLE_SMC_KEY_ACIN, &acin) == APPLE_SMC_OK);
         }
     }
+    if (smc_read_u8(smc, APPLE_SMC_KEY_AC_N, &ac_n) != APPLE_SMC_OK) {
+        ac_n = 0u;
+    }
+
+    bool ac_present = false;
+    if (have_chis) {
+        ac_present = (chis != 0u);
+        if (have_chce && chce == 0u) {
+            ac_present = false;
+        }
+    } else if (have_chce) {
+        ac_present = (chce != 0u);
+    } else if (have_ac_w) {
+        ac_present = ((int8_t)ac_w > 0);
+    } else if (have_acin) {
+        ac_present = (acin != 0u);
+    } else {
+        /* Legacy / mock fallback only (never reached when CHIS/CHCE/AC-W/ACIN exist). */
+        ac_present = (ac_n > 0u);
+    }
+
+    bool ch0r_inhibit = have_ch0r &&
+                        ((ch0r & 0xFFFFu & ~APPLE_SMC_CH0R_BMS_BUSY_BIT) != 0u);
+    bool ch0i_inhibit = ((ch0i & 0x01u) != 0u);
 
     out_batt->voltage_mv          = b0av;
     out_batt->current_ma          = b0ac;
@@ -964,10 +1087,11 @@ apple_smc_status_t apple_smc_read_battery(apple_smc_dev_t *smc, apple_battery_st
     out_batt->cycle_count         = b0ct;
     out_batt->battery_status_raw  = (uint16_t)(b0st & 0xFFFFu);
     out_batt->charge_inhibit      = ch0c;
-    out_batt->charger_inhibit     = ch0i;
-    out_batt->ac_adapter_count    = ac_n;
-    out_batt->ac_online           = (ac_n > 0u) && ((ch0i & 0x01u) == 0u);
-    out_batt->charging_inhibited  = (ch0c != 0u) || ((ch0i & 0x01u) != 0u);
+    out_batt->charger_inhibit     = (ch0i != 0u) ? ch0i : (ch0r_inhibit ? 1u : 0u);
+    out_batt->ac_adapter_count    = (ac_n > 0u) ? ac_n : (ac_present ? 1u : 0u);
+    out_batt->ac_online           = ac_present && !ch0r_inhibit && !ch0i_inhibit &&
+                                    (!have_chcc || chcc != 0u);
+    out_batt->charging_inhibited  = (ch0c != 0u) || ch0i_inhibit || ch0r_inhibit;
     out_batt->battery_present     = (b0av > 0u) && (b0fc > 0u || have_brsc);
 
     /* Convert mAh * mV / 1000 -> mWh (Windows BATTERY_STATUS uses mWh) */
@@ -989,15 +1113,42 @@ apple_smc_status_t apple_smc_read_battery(apple_smc_dev_t *smc, apple_battery_st
     }
 
     uint32_t flags = 0u;
-    if (out_batt->ac_online || ac_n > 0u) {
-        flags |= APPLE_BATT_POWER_ON_LINE;
+    if (!out_batt->ac_online) {
+        /* Off-AC: ALWAYS report DISCHARGING (never POWER_ON_LINE or CHARGING),
+         * even if B0AC is 0 or briefly >0 during gas-gauge averaging lag. */
+        flags = APPLE_BATT_DISCHARGING;
+        if (b0ac > 0) {
+            out_batt->rate_mw = APPLE_BATT_UNKNOWN_RATE;
+        }
+    } else {
+        flags = APPLE_BATT_POWER_ON_LINE;
+        if ((have_bsfc && bsfc != 0u) ||
+            (have_chnc && (chnc & APPLE_SMC_CHNC_BATTERY_FULL_BIT) != 0ULL)) {
+            /* Battery full on AC: POWER_ON_LINE only */
+        } else if (have_chnc) {
+            if (chnc == 0ULL || chnc == APPLE_SMC_CHNC_BMS_BUSY_BIT) {
+                flags |= APPLE_BATT_CHARGING;
+            } else if (b0ac < 0) {
+                flags |= APPLE_BATT_DISCHARGING;
+            }
+        } else if (have_chsc) {
+            if (chsc != 0u) {
+                flags |= APPLE_BATT_CHARGING;
+            } else if (b0ac < 0) {
+                flags |= APPLE_BATT_DISCHARGING;
+            }
+        } else {
+            /* Legacy / mock fallback when neither CHNC nor CHSC is present */
+            if (b0ac > 0) {
+                flags |= APPLE_BATT_CHARGING;
+            } else if (b0ac < 0) {
+                flags |= APPLE_BATT_DISCHARGING;
+            }
+        }
     }
-    if (b0ac > 0 && out_batt->ac_online) {
-        flags |= APPLE_BATT_CHARGING;
-    } else if (b0ac < 0) {
-        flags |= APPLE_BATT_DISCHARGING;
-    }
-    if (out_batt->soc_pct <= 5u && (flags & APPLE_BATT_DISCHARGING) != 0u) {
+
+    if ((have_acst && (acst & APPLE_SMC_ACST_CAN_BOOT_IBOOT) == 0u) ||
+        (out_batt->soc_pct <= 5u && (flags & APPLE_BATT_DISCHARGING) != 0u)) {
         flags |= APPLE_BATT_CRITICAL;
     }
     out_batt->power_state = flags;

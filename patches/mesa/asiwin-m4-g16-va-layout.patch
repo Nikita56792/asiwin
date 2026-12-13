@@ -1,9 +1,51 @@
+diff --git a/src/asahi/layout/layout.h b/src/asahi/layout/layout.h
+index 9ccef8eadc5..675318337a8 100644
+--- a/src/asahi/layout/layout.h
++++ b/src/asahi/layout/layout.h
+@@ -274,7 +274,7 @@ ail_get_linear_pixel_B(const struct ail_layout *layout, ASSERTED unsigned level,
+    assert(layout->sample_count_sa == 1 &&
+           "Strided linear multisampling unsupported");
+ 
+-   return ail_get_layer_offset_B(layout, z_px) +
++   return ail_get_layer_level_B(layout, z_px, level) +
+           ((uint64_t)y_px * ail_get_linear_stride_B(layout, level)) +
+           ((uint64_t)x_px * util_format_get_blocksize(layout->format));
+ }
+diff --git a/src/asahi/layout/tests/test-layout.cpp b/src/asahi/layout/tests/test-layout.cpp
+index 44c2726f886..2b048a6bfa6 100644
+--- a/src/asahi/layout/tests/test-layout.cpp
++++ b/src/asahi/layout/tests/test-layout.cpp
+@@ -703,6 +703,25 @@ TEST(LargeImages, ElementAndBlockOffsets64)
+    const uint64_t linear_layer_base = UINT64_C(20) * linear.layer_stride_B;
+    EXPECT_EQ(ail_get_linear_pixel_B(&linear, 0, 5, 7, 20),
+              linear_layer_base + 7ULL * linear.linear_stride_B + 5ULL * 16);
++
++   /* Planar YUV UV plane alias: linear layout with non-zero level_offsets_B[0]. */
++   const uint64_t y_bytes = 1920ULL * 1080ULL;
++   struct ail_layout nv12_uv = {
++      .width_px = 960,
++      .height_px = 540,
++      .depth_px = 1,
++      .sample_count_sa = 1,
++      .levels = 1,
++      .tiling = AIL_TILING_LINEAR,
++      .linear_stride_B = 1920,
++      .format = PIPE_FORMAT_R8G8_UNORM,
++   };
++   nv12_uv.level_offsets_B[0] = y_bytes;
++   ail_make_miptree(&nv12_uv);
++   EXPECT_EQ(nv12_uv.size_B, y_bytes + 1920ULL * 540ULL);
++   EXPECT_EQ(ail_get_linear_pixel_B(&nv12_uv, 0, 0, 0, 0), y_bytes);
++   EXPECT_EQ(ail_get_linear_pixel_B(&nv12_uv, 0, 17, 23, 0),
++             y_bytes + 23ULL * 1920ULL + 17ULL * 2ULL);
+ }
+ 
+ TEST(LargeImages, SparseTableSize64)
 diff --git a/src/asahi/lib/agx_d3dkmt_core.c b/src/asahi/lib/agx_d3dkmt_core.c
-index 8e841aa0e62..19d61e25a00 100644
+index 56f9037f081..d973ecccd8d 100644
 --- a/src/asahi/lib/agx_d3dkmt_core.c
 +++ b/src/asahi/lib/agx_d3dkmt_core.c
-@@ -969,8 +969,11 @@ plan_validate_windows(const struct agxw_va_layout *layout,
-       if (!plan_widen(windows[i].base, windows[i].end, &r) ||
+@@ -988,7 +988,10 @@ plan_validate_windows(const struct agxw_va_layout *layout,
            r.base < previous_end ||
            plan_overlaps(r.base, r.base + r.size, kernel_start, kernel_end) ||
            plan_overlaps(r.base, r.base + r.size, layout->internal_start,
@@ -16,21 +58,21 @@ index 8e841aa0e62..19d61e25a00 100644
           return AGX_D3DKMT_ERR_INVAL;
        }
 diff --git a/src/asahi/lib/agx_d3dkmt_core.h b/src/asahi/lib/agx_d3dkmt_core.h
-index d1a99a8b8e2..4f55e972b11 100644
+index bad927b69a9..2df74802ced 100644
 --- a/src/asahi/lib/agx_d3dkmt_core.h
 +++ b/src/asahi/lib/agx_d3dkmt_core.h
-@@ -703,6 +703,9 @@
- #define AGX_D3DKMT_G17_FEATURE_COMPUTE_MATRIX (UINT64_C(1) << 20)
- #define AGX_D3DKMT_G17_FEATURE_COMPUTE_RESOURCES (UINT64_C(1) << 28)
- #define AGX_D3DKMT_G17_FEATURE_COMPUTE_VISIBLE_COMPLETION (UINT64_C(1) << 34)
+@@ -719,6 +719,9 @@ _Static_assert(sizeof(struct agx_d3dkmt_allocation_info) == 32,
+ #define AGX_D3DKMT_G17_FEATURE_TILE_BUFFER_48K (UINT64_C(1) << 46)
+ #define AGX_D3DKMT_G17_FEATURE_COMPUTE_TI_SPILL_LAUNCH (UINT64_C(1) << 47)
+ #define AGX_D3DKMT_G17_FEATURE_GPU_TIMESTAMPS_PUBLISHED (UINT64_C(1) << 63)
 +/* Feature bits forwarded by agx_d3dkmt_published_features(..., true) for all
 + * 42-bit unified AGX3+ adapters (gpu_generation >= 15: G15, M4 G16G/G16S/G16C,
 + * and M5 G17G) whenever the KMD advertises them in GET_PARAMS. */
  #define AGX_D3DKMT_G17_SUPPORTED_FEATURES                                      \
     (AGX_D3DKMT_G17_FEATURE_VM_STATUS |                                         \
-     AGX_D3DKMT_G17_FEATURE_RENDER_RESOURCES |                                  \
+     AGX_D3DKMT_G17_FEATURE_EXACT_PRIOR_BARRIERS |                              \
 diff --git a/src/asahi/lib/agx_d3dkmt_core_tests.c b/src/asahi/lib/agx_d3dkmt_core_tests.c
-index 557f8ab01c7..8be7e3f184a 100644
+index 47e8a2e10be..118f715983b 100644
 --- a/src/asahi/lib/agx_d3dkmt_core_tests.c
 +++ b/src/asahi/lib/agx_d3dkmt_core_tests.c
 @@ -1766,6 +1766,77 @@ test_vm_status_refused_then_signalled(void)
@@ -119,3 +161,888 @@ index 557f8ab01c7..8be7e3f184a 100644
  
     if (failures) {
        fprintf(stderr, "agx_d3dkmt_core: %d/%d checks FAILED\n", failures,
+diff --git a/src/asahi/lib/agx_d3dkmt_priv.h b/src/asahi/lib/agx_d3dkmt_priv.h
+index 3e69cdae932..a4a89c5132b 100644
+--- a/src/asahi/lib/agx_d3dkmt_priv.h
++++ b/src/asahi/lib/agx_d3dkmt_priv.h
+@@ -217,6 +217,7 @@ struct agx_d3dkmt_winsys {
+     * device that negotiated the primary-write contract; nothing is logged and
+     * nothing changes on any other device. Counters are updated atomically. */
+    bool v6_log;
++   uint32_t v6_submit_flags; /* AGXW_AGREE_V6_FLAGS [| AGXW_SUBMIT_HOST_WRITES_RELEASED] */
+    uint32_t v6_submits;      /* submits seen (bounds the per-submit lines) */
+    uint32_t v6_kinds_logged; /* AGX_D3DKMT_V6_* first-of-kind bits already logged */
+    uint32_t primary_bo_count; /* live AGX_BO_PRIMARY BOs; 0 skips v6 read-set scan */
+diff --git a/src/asahi/lib/agx_device_d3dkmt.c b/src/asahi/lib/agx_device_d3dkmt.c
+index e700e471d25..57f3258bbac 100644
+--- a/src/asahi/lib/agx_device_d3dkmt.c
++++ b/src/asahi/lib/agx_device_d3dkmt.c
+@@ -3395,7 +3395,7 @@ d3dkmt_flush_ctx(struct agx_device *dev, uint32_t queue_id)
+    if (dev->primary_write_contract) {
+       struct agxw_submit_private_v6 *v6 = (void *)priv;
+       v6->base.version = AGXW_AGREE_SUBMIT_VERSION;
+-      v6->base.flags = AGXW_AGREE_V6_FLAGS | AGXW_SUBMIT_HOST_WRITES_RELEASED;
++      v6->base.flags = ws->v6_submit_flags;
+       v6->primary_write_range_count = primary_writes.count;
+       struct agxw_submit_read_range *writes = read_ranges + v6->read_range_count;
+       for (unsigned i = 0; i < primary_writes.count; i++)
+@@ -3690,141 +3690,127 @@ d3dkmt_submit(struct agx_device *dev, struct drm_asahi_submit *submit,
+             return -1;
+          }
+          primary = &resolved_primary;
+-      } else {
+-         /* Under the v6 contract, each vector is capped at
+-          * AGXW_MAX_PRIMARY_WRITE_PAGES (256 MiB). Large device-local writes
+-          * (e.g. a 512 MiB RT positions pool copy/fill) are never primaries,
+-          * so narrow oversized or out-of-layout write sets to actual
+-          * overlapping AGX_BO_PRIMARY BOs plus fitting CPU-visible BOs. */
+-         bool needs_narrow =
+-            d3dkmt_v6_pw_pages(primary->ranges, primary->count) >
+-            AGXW_MAX_PRIMARY_WRITE_PAGES;
+-         if (!needs_narrow) {
+-            for (uint32_t i = 0; i < primary->count; ++i) {
+-               if (!agxw_va_layout_range_is_user(&ws->policy.layout,
+-                                                 primary->ranges[i].address,
+-                                                 primary->ranges[i].size)) {
+-                  needs_narrow = true;
+-                  break;
+-               }
+-            }
+-         }
+-         if (needs_narrow) {
+-            resolved_primary.observed = true;
+-            simple_mtx_lock(&dev->bo_map_lock);
+-            const bool have_cache = d3dkmt_ensure_bo_cache_locked(dev, ws);
+-            if (ws->primary_bo_count != 0) {
+-               if (have_cache) {
+-                  for (uint32_t k = 0; k < ws->cached_primary_count; k++) {
+-                     uint64_t bstart = ws->cached_primaries[k].gpu_va;
+-                     uint64_t bend = bstart + ws->cached_primaries[k].length;
+-                     for (uint32_t i = 0; i < primary->count; ++i) {
+-                        uint64_t rstart = primary->ranges[i].address;
+-                        uint64_t rend = rstart + primary->ranges[i].size;
+-                        if (bstart < rend && rstart < bend) {
+-                           uint64_t ostart = MAX2(bstart, rstart);
+-                           uint64_t oend = MIN2(bend, rend);
+-                           if (agxw_va_layout_range_is_user(&ws->policy.layout,
+-                                                            ostart, oend - ostart))
+-                              agx_primary_write_add(&resolved_primary, ostart,
+-                                                    oend - ostart);
+-                        }
++      } else if (primary->count > 0) {
++         /* Under the v6 contract, KMD syncs every declared write range (and
++          * caps each vector at AGXW_MAX_PRIMARY_WRITE_PAGES = 256 MiB). Always
++          * narrow non-conservative write sets against overlapping
++          * AGX_BO_PRIMARY BOs plus fitting CPU-visible/shared BOs so private
++          * DEVICE_LOCAL offscreen render targets are dropped before sending
++          * them to KMD (and oversized or out-of-layout ranges are trimmed). */
++         resolved_primary.observed = true;
++         simple_mtx_lock(&dev->bo_map_lock);
++         const bool have_cache = d3dkmt_ensure_bo_cache_locked(dev, ws);
++         if (ws->primary_bo_count != 0) {
++            if (have_cache) {
++               for (uint32_t k = 0; k < ws->cached_primary_count; k++) {
++                  uint64_t bstart = ws->cached_primaries[k].gpu_va;
++                  uint64_t bend = bstart + ws->cached_primaries[k].length;
++                  for (uint32_t i = 0; i < primary->count; ++i) {
++                     uint64_t rstart = primary->ranges[i].address;
++                     uint64_t rend = rstart + primary->ranges[i].size;
++                     if (bstart < rend && rstart < bend) {
++                        uint64_t ostart = MAX2(bstart, rstart);
++                        uint64_t oend = MIN2(bend, rend);
++                        if (agxw_va_layout_range_is_user(&ws->policy.layout,
++                                                         ostart, oend - ostart))
++                           agx_primary_write_add(&resolved_primary, ostart,
++                                                 oend - ostart);
+                      }
+                   }
+-               } else {
+-                  for (uint32_t handle = 0; handle < dev->max_handle; handle++) {
+-                     struct agx_bo *bo = agx_lookup_bo(dev, handle);
+-                     if (bo->refcnt <= 0 || bo->va == NULL || bo->size == 0 ||
+-                         (bo->flags & AGX_BO_PRIMARY) == 0)
+-                        continue;
+-                     uint64_t bstart = bo->va->addr;
+-                     uint64_t bend = bstart + bo->size;
+-                     for (uint32_t i = 0; i < primary->count; ++i) {
+-                        uint64_t rstart = primary->ranges[i].address;
+-                        uint64_t rend = rstart + primary->ranges[i].size;
+-                        if (bstart < rend && rstart < bend) {
+-                           uint64_t ostart = MAX2(bstart, rstart);
+-                           uint64_t oend = MIN2(bend, rend);
+-                           if (agxw_va_layout_range_is_user(&ws->policy.layout,
+-                                                            ostart, oend - ostart))
+-                              agx_primary_write_add(&resolved_primary, ostart,
+-                                                    oend - ostart);
+-                        }
++               }
++            } else {
++               for (uint32_t handle = 0; handle < dev->max_handle; handle++) {
++                  struct agx_bo *bo = agx_lookup_bo(dev, handle);
++                  if (bo->refcnt <= 0 || bo->va == NULL || bo->size == 0 ||
++                      (bo->flags & AGX_BO_PRIMARY) == 0)
++                     continue;
++                  uint64_t bstart = bo->va->addr;
++                  uint64_t bend = bstart + bo->size;
++                  for (uint32_t i = 0; i < primary->count; ++i) {
++                     uint64_t rstart = primary->ranges[i].address;
++                     uint64_t rend = rstart + primary->ranges[i].size;
++                     if (bstart < rend && rstart < bend) {
++                        uint64_t ostart = MAX2(bstart, rstart);
++                        uint64_t oend = MIN2(bend, rend);
++                        if (agxw_va_layout_range_is_user(&ws->policy.layout,
++                                                         ostart, oend - ostart))
++                           agx_primary_write_add(&resolved_primary, ostart,
++                                                 oend - ostart);
+                      }
+                   }
+                }
+             }
+-            if (!resolved_primary.incomplete) {
+-               if (have_cache) {
+-                  for (uint32_t k = 0; k < ws->cached_writable_cpu_count; k++) {
+-                     uint64_t bstart = ws->cached_writable_cpu[k].gpu_va;
+-                     uint64_t bend = bstart + ws->cached_writable_cpu[k].length;
+-                     for (uint32_t i = 0; i < primary->count; ++i) {
+-                        uint64_t rstart = primary->ranges[i].address;
+-                        uint64_t rend = rstart + primary->ranges[i].size;
+-                        if (bstart < rend && rstart < bend) {
+-                           uint64_t ostart = MAX2(bstart, rstart);
+-                           uint64_t oend = MIN2(bend, rend);
+-                           if (!agxw_va_layout_range_is_user(&ws->policy.layout,
+-                                                             ostart, oend - ostart))
+-                              continue;
+-                           struct agx_primary_write_set trial = resolved_primary;
+-                           agx_primary_write_add(&trial, ostart, oend - ostart);
+-                           if (!trial.incomplete &&
+-                               d3dkmt_v6_pw_pages(trial.ranges, trial.count) <=
+-                                  AGXW_MAX_PRIMARY_WRITE_PAGES)
+-                              resolved_primary = trial;
+-                        }
++         }
++         if (!resolved_primary.incomplete) {
++            if (have_cache) {
++               for (uint32_t k = 0; k < ws->cached_writable_cpu_count; k++) {
++                  uint64_t bstart = ws->cached_writable_cpu[k].gpu_va;
++                  uint64_t bend = bstart + ws->cached_writable_cpu[k].length;
++                  for (uint32_t i = 0; i < primary->count; ++i) {
++                     uint64_t rstart = primary->ranges[i].address;
++                     uint64_t rend = rstart + primary->ranges[i].size;
++                     if (bstart < rend && rstart < bend) {
++                        uint64_t ostart = MAX2(bstart, rstart);
++                        uint64_t oend = MIN2(bend, rend);
++                        if (!agxw_va_layout_range_is_user(&ws->policy.layout,
++                                                          ostart, oend - ostart))
++                           continue;
++                        struct agx_primary_write_set trial = resolved_primary;
++                        agx_primary_write_add(&trial, ostart, oend - ostart);
++                        if (!trial.incomplete &&
++                            d3dkmt_v6_pw_pages(trial.ranges, trial.count) <=
++                               AGXW_MAX_PRIMARY_WRITE_PAGES)
++                           resolved_primary = trial;
+                      }
+                   }
+-               } else {
+-                  for (uint32_t handle = 0; handle < dev->max_handle; handle++) {
+-                     struct agx_bo *bo = agx_lookup_bo(dev, handle);
+-                     if (bo->refcnt <= 0 || bo->va == NULL || bo->size == 0 ||
+-                         (bo->flags & (AGX_BO_PRIMARY | AGX_BO_NO_CPU_MAP)) != 0)
+-                        continue;
+-                     if (bo->_map == NULL &&
+-                         (bo->flags & (AGX_BO_SHARED | AGX_BO_SHAREABLE)) == 0)
+-                        continue;
+-                     uint64_t bstart = bo->va->addr;
+-                     uint64_t bend = bstart + bo->size;
+-                     for (uint32_t i = 0; i < primary->count; ++i) {
+-                        uint64_t rstart = primary->ranges[i].address;
+-                        uint64_t rend = rstart + primary->ranges[i].size;
+-                        if (bstart < rend && rstart < bend) {
+-                           uint64_t ostart = MAX2(bstart, rstart);
+-                           uint64_t oend = MIN2(bend, rend);
+-                           if (!agxw_va_layout_range_is_user(&ws->policy.layout,
+-                                                             ostart, oend - ostart))
+-                              continue;
+-                           struct agx_primary_write_set trial = resolved_primary;
+-                           agx_primary_write_add(&trial, ostart, oend - ostart);
+-                           if (!trial.incomplete &&
+-                               d3dkmt_v6_pw_pages(trial.ranges, trial.count) <=
+-                                  AGXW_MAX_PRIMARY_WRITE_PAGES)
+-                              resolved_primary = trial;
+-                        }
++               }
++            } else {
++               for (uint32_t handle = 0; handle < dev->max_handle; handle++) {
++                  struct agx_bo *bo = agx_lookup_bo(dev, handle);
++                  if (bo->refcnt <= 0 || bo->va == NULL || bo->size == 0 ||
++                      (bo->flags & (AGX_BO_PRIMARY | AGX_BO_NO_CPU_MAP)) != 0)
++                     continue;
++                  if (bo->_map == NULL &&
++                      (bo->flags & (AGX_BO_SHARED | AGX_BO_SHAREABLE)) == 0)
++                     continue;
++                  uint64_t bstart = bo->va->addr;
++                  uint64_t bend = bstart + bo->size;
++                  for (uint32_t i = 0; i < primary->count; ++i) {
++                     uint64_t rstart = primary->ranges[i].address;
++                     uint64_t rend = rstart + primary->ranges[i].size;
++                     if (bstart < rend && rstart < bend) {
++                        uint64_t ostart = MAX2(bstart, rstart);
++                        uint64_t oend = MIN2(bend, rend);
++                        if (!agxw_va_layout_range_is_user(&ws->policy.layout,
++                                                          ostart, oend - ostart))
++                           continue;
++                        struct agx_primary_write_set trial = resolved_primary;
++                        agx_primary_write_add(&trial, ostart, oend - ostart);
++                        if (!trial.incomplete &&
++                            d3dkmt_v6_pw_pages(trial.ranges, trial.count) <=
++                               AGXW_MAX_PRIMARY_WRITE_PAGES)
++                           resolved_primary = trial;
+                      }
+                   }
+                }
+             }
+-            simple_mtx_unlock(&dev->bo_map_lock);
+-            if (resolved_primary.incomplete ||
+-                d3dkmt_v6_pw_pages(resolved_primary.ranges,
+-                                   resolved_primary.count) >
+-                   AGXW_MAX_PRIMARY_WRITE_PAGES) {
+-               if (agx_d3dkmt_v6_first(ws, AGX_D3DKMT_V6_WRITE_SET))
+-                  d3dkmt_log_flushed("agxw-v6: refused kind=write-set where=narrow "
+-                                     "ranges=%u pages=%llu\n",
+-                                     (unsigned)resolved_primary.count,
+-                                     (unsigned long long)d3dkmt_v6_pw_pages(
+-                                        resolved_primary.ranges,
+-                                        resolved_primary.count));
+-               errno = ENOTSUP;
+-               return -1;
+-            }
+-            primary = &resolved_primary;
+          }
++         simple_mtx_unlock(&dev->bo_map_lock);
++         if (resolved_primary.incomplete ||
++             d3dkmt_v6_pw_pages(resolved_primary.ranges,
++                                resolved_primary.count) >
++                AGXW_MAX_PRIMARY_WRITE_PAGES) {
++            if (agx_d3dkmt_v6_first(ws, AGX_D3DKMT_V6_WRITE_SET))
++               d3dkmt_log_flushed("agxw-v6: refused kind=write-set where=narrow "
++                                  "ranges=%u pages=%llu\n",
++                                  (unsigned)resolved_primary.count,
++                                  (unsigned long long)d3dkmt_v6_pw_pages(
++                                     resolved_primary.ranges,
++                                     resolved_primary.count));
++            errno = ENOTSUP;
++            return -1;
++         }
++         primary = &resolved_primary;
+       }
+    }
+ 
+@@ -4343,7 +4329,7 @@ d3dkmt_submit(struct agx_device *dev, struct drm_asahi_submit *submit,
+       struct agxw_submit_private_v6 *v6 = (void *)priv;
+       /* drivers/AppleAgxWddm/core/agxw_agreement.h, section 2. */
+       v6->base.version = AGXW_AGREE_SUBMIT_VERSION;
+-      v6->base.flags = AGXW_AGREE_V6_FLAGS | AGXW_SUBMIT_HOST_WRITES_RELEASED;
++      v6->base.flags = ws->v6_submit_flags;
+       v6->primary_write_range_count = primary->count;
+       struct agxw_submit_read_range *writes = read_ranges + v6->read_range_count;
+       for (unsigned i = 0; i < primary->count; i++)
+@@ -6303,6 +6289,20 @@ agx_d3dkmt_open_device_rt(struct agx_device *dev, const struct agx_kmt_luid *lui
+ #endif
+    dev->primary_write_contract =
+       agx_d3dkmt_identity_is_unified_v6(&identity);
++   ws->v6_submit_flags = AGXW_AGREE_V6_FLAGS;
++   if (dev->primary_write_contract) {
++      struct agxw_submit_private_v6 probe = {
++         .base = {
++            .version = AGXW_AGREE_SUBMIT_VERSION,
++            .struct_size = sizeof(probe),
++            .flags = AGXW_AGREE_V6_FLAGS | AGXW_SUBMIT_HOST_WRITES_RELEASED,
++         },
++      };
++      if (agxw_submit_private_validate_layout(&probe.base, sizeof(probe),
++                                              &ws->policy.layout) == 0)
++         ws->v6_submit_flags =
++            AGXW_AGREE_V6_FLAGS | AGXW_SUBMIT_HOST_WRITES_RELEASED;
++   }
+    {
+       const char *v6_env = getenv("AGX_D3DKMT_V6_LOG");
+       ws->v6_log = dev->primary_write_contract && v6_env && v6_env[0] && v6_env[0] != '0';
+diff --git a/src/asahi/vulkan/hk_cmd_buffer.h b/src/asahi/vulkan/hk_cmd_buffer.h
+index 8240122f67f..0860cc8783e 100644
+--- a/src/asahi/vulkan/hk_cmd_buffer.h
++++ b/src/asahi/vulkan/hk_cmd_buffer.h
+@@ -3932,7 +3932,6 @@ hk_primary_image_flags_ambiguous(VkImageCreateFlags create_flags)
+            (VK_IMAGE_CREATE_SPARSE_BINDING_BIT |
+             VK_IMAGE_CREATE_SPARSE_RESIDENCY_BIT |
+             VK_IMAGE_CREATE_SPARSE_ALIASED_BIT |
+-            VK_IMAGE_CREATE_ALIAS_BIT |
+             VK_IMAGE_CREATE_DISJOINT_BIT)) != 0;
+ }
+ 
+diff --git a/src/asahi/vulkan/hk_image.h b/src/asahi/vulkan/hk_image.h
+index cd06a8d322f..9e4a1c7b2f2 100644
+--- a/src/asahi/vulkan/hk_image.h
++++ b/src/asahi/vulkan/hk_image.h
+@@ -151,8 +151,7 @@ hk_primary_image_ambiguous(const struct hk_image *image)
+ {
+    return image->vk.create_flags &
+       (VK_IMAGE_CREATE_SPARSE_BINDING_BIT | VK_IMAGE_CREATE_SPARSE_RESIDENCY_BIT |
+-       VK_IMAGE_CREATE_SPARSE_ALIASED_BIT | VK_IMAGE_CREATE_ALIAS_BIT |
+-       VK_IMAGE_CREATE_DISJOINT_BIT);
++       VK_IMAGE_CREATE_SPARSE_ALIASED_BIT | VK_IMAGE_CREATE_DISJOINT_BIT);
+ }
+ 
+ /* The GPU VA range [*lo, *hi) covering every bound plane of the image. Empty
+diff --git a/src/gallium/drivers/asahi/agx_pipe.c b/src/gallium/drivers/asahi/agx_pipe.c
+index d7e87009833..7f8a72e7d4d 100644
+--- a/src/gallium/drivers/asahi/agx_pipe.c
++++ b/src/gallium/drivers/asahi/agx_pipe.c
+@@ -1885,7 +1885,7 @@ agx_transfer_map(struct pipe_context *pctx, struct pipe_resource *resource,
+          agx_resource_set_valid(rsrc, level);
+       }
+ 
+-      uint32_t offset =
++      uint64_t offset =
+          ail_get_linear_pixel_B(&rsrc->layout, level, box->x, box->y, box->z);
+ 
+       uint8_t *base = (uint8_t *)agx_bo_map(rsrc->bo);
+diff --git a/src/gallium/frontends/aurora_d3d11/aurora_dxgi.c b/src/gallium/frontends/aurora_d3d11/aurora_dxgi.c
+index e6791e81327..900ac061d66 100644
+--- a/src/gallium/frontends/aurora_d3d11/aurora_dxgi.c
++++ b/src/gallium/frontends/aurora_d3d11/aurora_dxgi.c
+@@ -37,7 +37,7 @@ submit_present(struct aurora_device *dev, struct aurora_resource *src,
+     * the render queue and complete cleanly without entering DxgkDdiPresent. */
+    const bool skip_unshared_blt_cb =
+       flags.Blt && !dst &&
+-      !(src->misc_flags & D3D10_DDI_RESOURCE_MISC_SHARED) &&
++      !(src->misc_flags & (D3D10_DDI_RESOURCE_MISC_SHARED | 0x100u)) &&
+       !src->is_primary;
+ 
+    InterlockedIncrement(&dev->present_in_flight);
+@@ -275,6 +275,14 @@ aurora_DxgiRotateResourceIdentities(DXGI_DDI_ARG_ROTATE_RESOURCE_IDENTITIES *arg
+       aurora_flush_pending_clears_for_res_locked(dev, r);
+    }
+ 
++   /* Rotate underlying Gallium / KMD storage between the swapchain slots.
++    * Do NOT swap hRTResource: hRTResource is the D3D11 runtime's permanent
++    * handle for each aurora_resource slot (paired 1:1 with hDrvResource),
++    * and d3d11.dll already rotates the kernel resource bound to each
++    * hRTResource during RotateResourceIdentities. Swapping hRTResource here
++    * causes a double-swap so DestroyResource/pfnDeallocateCb on a rotated
++    * slot deallocates the live partner buffer's kernel allocation in VidMm
++    * while Mesa still holds its GPU VA! */
+    struct aurora_resource *first =
+       (struct aurora_resource *)(uintptr_t)args->pResources[0];
+    struct pipe_resource *saved_prsrc = first->prsrc;
+@@ -284,7 +292,6 @@ aurora_DxgiRotateResourceIdentities(DXGI_DDI_ARG_ROTATE_RESOURCE_IDENTITIES *arg
+    uint32_t saved_yuv_sp = first->yuv_slice_pitch;
+    bool saved_yuv_mw = first->yuv_mapped_write;
+    bool saved_yuv_dirty = first->yuv_gpu_dirty;
+-   D3D10DDI_HRTRESOURCE saved_rt = first->hRTResource;
+    D3DKMT_HANDLE saved_km_res = first->hKMResource;
+    D3DKMT_HANDLE saved_km_alloc = first->hKMAllocation;
+    uint64_t saved_alloc_size = first->alloc_size;
+@@ -306,7 +313,6 @@ aurora_DxgiRotateResourceIdentities(DXGI_DDI_ARG_ROTATE_RESOURCE_IDENTITIES *arg
+       a->yuv_slice_pitch = b->yuv_slice_pitch;
+       a->yuv_mapped_write = b->yuv_mapped_write;
+       a->yuv_gpu_dirty = b->yuv_gpu_dirty;
+-      a->hRTResource = b->hRTResource;
+       a->hKMResource = b->hKMResource;
+       a->hKMAllocation = b->hKMAllocation;
+       a->alloc_size = b->alloc_size;
+@@ -327,7 +333,6 @@ aurora_DxgiRotateResourceIdentities(DXGI_DDI_ARG_ROTATE_RESOURCE_IDENTITIES *arg
+    last->yuv_slice_pitch = saved_yuv_sp;
+    last->yuv_mapped_write = saved_yuv_mw;
+    last->yuv_gpu_dirty = saved_yuv_dirty;
+-   last->hRTResource = saved_rt;
+    last->hKMResource = saved_km_res;
+    last->hKMAllocation = saved_km_alloc;
+    last->alloc_size = saved_alloc_size;
+@@ -338,10 +343,12 @@ aurora_DxgiRotateResourceIdentities(DXGI_DDI_ARG_ROTATE_RESOURCE_IDENTITIES *arg
+    last->owns_km_resource = saved_owns_km;
+    last->gen++;
+ 
+-   /* Mark framebuffer + SRVs dirty so views refresh lazily against new prsrc. */
++   /* Mark framebuffer + SRVs + UAVs dirty so views refresh lazily against new prsrc. */
+    dev->fb_dirty = true;
+-   for (unsigned st = 0; st < AURORA_STAGE_COUNT; ++st)
++   for (unsigned st = 0; st < AURORA_STAGE_COUNT; ++st) {
+       dev->srv_dirty[st] = true;
++      dev->uav_dirty[st] = true;
++   }
+ 
+    aurora_unlock(dev);
+    return S_OK;
+@@ -479,11 +486,23 @@ aurora_DxgiResolveSharedResource(DXGI_DDI_ARG_RESOLVESHAREDRESOURCE *args)
+     * against the submitted fence, and dev->has_unflushed_work is cleared.
+     * Bypassing aurora_flush_locked() via flush_resource() leaves queued EVENT
+     * queries unsealed, deadlocking DComp/XAML GetData(DONOTFLUSH) polling
+-    * after IDXGIKeyedMutex::ReleaseSync(). */
++    * after IDXGIKeyedMutex::ReleaseSync().
++    *
++    * Wait for the submitted fence after releasing dev->lock so cross-process
++    * readers (e.g. WindowsCamera.exe opening FrameServer's shared surface)
++    * never race producer GPU writes without blocking other device threads. */
++   struct pipe_fence_handle *fence = NULL;
++   struct pipe_screen *screen = NULL;
+    aurora_lock(dev);
+-   if (dev->pctx)
+-      aurora_flush_locked(dev, NULL);
++   if (dev->pctx && dev->screen) {
++      screen = dev->screen;
++      aurora_flush_locked(dev, &fence);
++   }
+    aurora_unlock(dev);
++   if (fence && screen) {
++      screen->fence_finish(screen, NULL, fence, OS_TIMEOUT_INFINITE);
++      screen->fence_reference(screen, &fence, NULL);
++   }
+    return S_OK;
+ }
+ 
+diff --git a/src/gallium/frontends/aurora_d3d11/aurora_format.c b/src/gallium/frontends/aurora_d3d11/aurora_format.c
+index ddb698b53f7..ca0e9a49773 100644
+--- a/src/gallium/frontends/aurora_d3d11/aurora_format.c
++++ b/src/gallium/frontends/aurora_d3d11/aurora_format.c
+@@ -592,13 +592,19 @@ compute_format_support(struct pipe_screen *screen, DXGI_FORMAT Format)
+    if (Format == DXGI_FORMAT_NV12 || Format == DXGI_FORMAT_P010) {
+       /* Planar YUV surfaces have GPU-backed Y (R8/R16) and UV (R8G8/R16G16)
+        * planes for shader sampling, render-target views, GPU VideoProcessorBlt,
+-       * and D3D11VA hardware decode output. */
+-      return D3D11_1DDI_FORMAT_SUPPORT_DECODER_OUTPUT |
+-             D3D11_1DDI_FORMAT_SUPPORT_VIDEO_PROCESSOR_INPUT |
+-             D3D11_1DDI_FORMAT_SUPPORT_VIDEO_PROCESSOR_OUTPUT |
+-             D3D10_DDI_FORMAT_SUPPORT_SHADER_SAMPLE |
+-             D3D10_DDI_FORMAT_SUPPORT_RENDERTARGET |
+-             D3D10_DDI_FORMAT_SUPPORT_BLENDABLE;
++       * video capture output, and D3D11VA hardware decode output. */
++      UINT caps = D3D11_1DDI_FORMAT_SUPPORT_DECODER_OUTPUT |
++                  D3D11_1DDI_FORMAT_SUPPORT_VIDEO_PROCESSOR_INPUT |
++                  D3D11_1DDI_FORMAT_SUPPORT_VIDEO_PROCESSOR_OUTPUT |
++                  D3D10_DDI_FORMAT_SUPPORT_SHADER_SAMPLE |
++                  D3D10_DDI_FORMAT_SUPPORT_RENDERTARGET |
++                  D3D10_DDI_FORMAT_SUPPORT_BLENDABLE;
++#ifdef D3D11_1DDI_FORMAT_SUPPORT_CAPTURE
++      caps |= D3D11_1DDI_FORMAT_SUPPORT_CAPTURE;
++#else
++      caps |= 0x00000800u;
++#endif
++      return caps;
+    }
+ 
+    if (fmt_may_be_not_supported(Format))
+@@ -685,25 +691,31 @@ compute_format_support(struct pipe_screen *screen, DXGI_FORMAT Format)
+               D3D11_1DDI_FORMAT_SUPPORT_SHADER_GATHER;
+    }
+ 
+-   /* RGB formats supported by GPU VideoProcessorBlt (DComp video overlays) & scanout/MPO. */
++   /* RGB formats supported by GPU VideoProcessorBlt (DComp video overlays) & MPO.
++    * Only advertise D3D11_1DDI_FORMAT_SUPPORT_DISPLAY on formats KMD/DCP can
++    * actually scan out directly (B8G8R8{A,X}8_UNORM[_SRGB]). */
+    if (Format == DXGI_FORMAT_B8G8R8A8_UNORM ||
+-       Format == DXGI_FORMAT_B8G8R8X8_UNORM ||
+-       Format == DXGI_FORMAT_R8G8B8A8_UNORM ||
+-       Format == DXGI_FORMAT_R10G10B10A2_UNORM ||
+-       Format == DXGI_FORMAT_R16G16B16A16_FLOAT) {
++       Format == DXGI_FORMAT_B8G8R8X8_UNORM) {
+       caps |= D3D11_1DDI_FORMAT_SUPPORT_VIDEO_PROCESSOR_INPUT |
+               D3D11_1DDI_FORMAT_SUPPORT_VIDEO_PROCESSOR_OUTPUT |
+               D3D11_1DDI_FORMAT_SUPPORT_MULTIPLANE_OVERLAY;
+ #ifdef D3D11_1DDI_FORMAT_SUPPORT_DISPLAY
+       caps |= D3D11_1DDI_FORMAT_SUPPORT_DISPLAY;
+ #endif
++   } else if (Format == DXGI_FORMAT_R8G8B8A8_UNORM ||
++              Format == DXGI_FORMAT_R10G10B10A2_UNORM ||
++              Format == DXGI_FORMAT_R16G16B16A16_FLOAT) {
++      caps |= D3D11_1DDI_FORMAT_SUPPORT_VIDEO_PROCESSOR_INPUT |
++              D3D11_1DDI_FORMAT_SUPPORT_VIDEO_PROCESSOR_OUTPUT |
++              D3D11_1DDI_FORMAT_SUPPORT_MULTIPLANE_OVERLAY;
+    } else if (Format == DXGI_FORMAT_B8G8R8A8_UNORM_SRGB ||
+-              Format == DXGI_FORMAT_B8G8R8X8_UNORM_SRGB ||
+-              Format == DXGI_FORMAT_R8G8B8A8_UNORM_SRGB) {
++              Format == DXGI_FORMAT_B8G8R8X8_UNORM_SRGB) {
+       caps |= D3D11_1DDI_FORMAT_SUPPORT_MULTIPLANE_OVERLAY;
+ #ifdef D3D11_1DDI_FORMAT_SUPPORT_DISPLAY
+       caps |= D3D11_1DDI_FORMAT_SUPPORT_DISPLAY;
+ #endif
++   } else if (Format == DXGI_FORMAT_R8G8B8A8_UNORM_SRGB) {
++      caps |= D3D11_1DDI_FORMAT_SUPPORT_MULTIPLANE_OVERLAY;
+    }
+ 
+    return caps;
+diff --git a/src/gallium/frontends/aurora_d3d11/aurora_resource.c b/src/gallium/frontends/aurora_d3d11/aurora_resource.c
+index 2b2f6cf224a..b5ec76f5bc7 100644
+--- a/src/gallium/frontends/aurora_d3d11/aurora_resource.c
++++ b/src/gallium/frontends/aurora_d3d11/aurora_resource.c
+@@ -11,6 +11,18 @@
+ #include <stdlib.h>
+ #include <string.h>
+ 
++#ifndef DXGI_DDI_PRIMARY_DRIVER_FLAG_NO_SCANOUT
++#define DXGI_DDI_PRIMARY_DRIVER_FLAG_NO_SCANOUT 0x1u
++#endif
++
++static HRESULT
++sanitize_alloc_error(HRESULT hr)
++{
++   if (hr == DXGI_ERROR_UNSUPPORTED || hr == D3DDDIERR_DEVICEREMOVED)
++      return hr;
++   return E_OUTOFMEMORY;
++}
++
+ static bool
+ is_direct_scanout_candidate(const D3D11DDIARG_CREATERESOURCE *args,
+                             UINT width, UINT height)
+@@ -24,7 +36,7 @@ is_direct_scanout_candidate(const D3D11DDIARG_CREATERESOURCE *args,
+        args->pInitialDataUP != NULL || args->MipLevels != 1u ||
+        args->ArraySize != 1u || args->SampleDesc.Count > 1u ||
+        args->Usage != D3D10_DDI_USAGE_DEFAULT ||
+-       width == 0u || height == 0u ||
++       width == 0u || height == 0u || (width & 3u) != 0u ||
+        width != p->ModeDesc.Width || height != p->ModeDesc.Height ||
+        args->Format != p->ModeDesc.Format ||
+        p->VidPnSourceId == D3DDDI_ID_UNINITIALIZED)
+@@ -462,7 +474,7 @@ aurora_yuv_sync_gpu_to_cpu_locked(struct aurora_device *dev,
+ {
+    if (!dev || !dev->pctx || !r || !r->prsrc || !r->yuv_uv_prsrc)
+       return;
+-   if (!r->yuv_gpu_dirty && r->yuv_cpu)
++   if (!r->is_shared && !r->yuv_gpu_dirty && r->yuv_cpu)
+       return;
+    if (!aurora_yuv_ensure_cpu_locked(r))
+       return;
+@@ -784,7 +796,9 @@ aurora_CreateResource(D3D10DDI_HDEVICE hDevice,
+    struct aurora_device *dev = (struct aurora_device *)hDevice.pDrvPrivate;
+    struct aurora_resource *r = (struct aurora_resource *)hResource.pDrvPrivate;
+    if (!dev || !dev->screen || !dev->pctx || !pArgs || !r) {
+-      aurora_set_error(dev, E_INVALIDARG);
++      aurora_log_err("CreateResource: invalid args dev=%p pArgs=%p r=%p",
++                     (void *)dev, (const void *)pArgs, (void *)r);
++      aurora_set_error(dev, E_OUTOFMEMORY);
+       return;
+    }
+    memset(r, 0, sizeof(*r));
+@@ -877,7 +891,8 @@ aurora_CreateResource(D3D10DDI_HDEVICE hDevice,
+       uv_templ.width0 = uv_w;
+       uv_templ.height0 = uv_h;
+ 
+-      bool yuv_shared = (pArgs->MiscFlags & D3D10_DDI_RESOURCE_MISC_SHARED) != 0u;
++      const uint32_t shared_misc_mask = D3D10_DDI_RESOURCE_MISC_SHARED | 0x100u;
++      bool yuv_shared = (pArgs->MiscFlags & shared_misc_mask) != 0u;
+       bool yuv_presentable =
+          (pArgs->BindFlags & D3D10_DDI_BIND_PRESENT) != 0u ||
+          (pArgs->MiscFlags & D3DWDDM2_0DDI_RESOURCE_MISC_DISPLAYABLE_SURFACE) != 0u;
+@@ -940,10 +955,20 @@ aurora_CreateResource(D3D10DDI_HDEVICE hDevice,
+                aurora_unlock(dev);
+                aurora_log_err("CreateResource: shared planar YUV AllocateCb FAILED hr=0x%08lx %ux%u fmt=%u",
+                               (unsigned long)hr, (unsigned)w, (unsigned)h, (unsigned)pArgs->Format);
+-               aurora_set_error(dev, FAILED(hr) ? hr : E_OUTOFMEMORY);
++               aurora_set_error(dev, sanitize_alloc_error(hr));
+                return;
+             }
++         } else {
++            aurora_log_err("CreateResource: SHARED-YUV desc pack failed %ux%u fmt=%u d3d_fmt=0x%x",
++                           (unsigned)w, (unsigned)h, (unsigned)pArgs->Format,
++                           (unsigned)d3d_fmt);
+          }
++      } else if (yuv_shared || yuv_presentable) {
++         aurora_log_err("CreateResource: SHARED-YUV fallthrough (no AllocateCb) %ux%u fmt=%u mips=%u arr=%u misc=0x%x bind=0x%x usage=%u hRT=%p",
++                        (unsigned)w, (unsigned)h, (unsigned)pArgs->Format,
++                        (unsigned)mips, (unsigned)arr,
++                        (unsigned)pArgs->MiscFlags, (unsigned)pArgs->BindFlags,
++                        (unsigned)pArgs->Usage, hRTResource.handle);
+       }
+ 
+       if (!r->prsrc) {
+@@ -982,9 +1007,9 @@ aurora_CreateResource(D3D10DDI_HDEVICE hDevice,
+    struct pipe_resource templ;
+    build_pipe_template(pArgs, &templ);
+    if (templ.format == PIPE_FORMAT_NONE) {
+-      aurora_log("CreateResource: unsupported DXGI format %u dim=%u",
+-                 (unsigned)pArgs->Format, (unsigned)pArgs->ResourceDimension);
+-      aurora_set_error(dev, E_INVALIDARG);
++      aurora_log_err("CreateResource: unsupported DXGI format %u dim=%u",
++                     (unsigned)pArgs->Format, (unsigned)pArgs->ResourceDimension);
++      aurora_set_error(dev, DXGI_ERROR_UNSUPPORTED);
+       return;
+    }
+ 
+@@ -1007,26 +1032,26 @@ aurora_CreateResource(D3D10DDI_HDEVICE hDevice,
+       (r->dim == D3D10DDIRESOURCE_TEXTURE3D) ? r->mip_levels
+                                              : (r->mip_levels * r->array_size);
+ 
+-   bool is_shared = (pArgs->MiscFlags & D3D10_DDI_RESOURCE_MISC_SHARED) != 0u;
++   const uint32_t shared_misc_mask = D3D10_DDI_RESOURCE_MISC_SHARED | 0x100u;
++   bool is_shared = (pArgs->MiscFlags & shared_misc_mask) != 0u;
+    bool is_presentable =
+       (pArgs->BindFlags & D3D10_DDI_BIND_PRESENT) != 0u ||
+       (pArgs->MiscFlags & D3DWDDM2_0DDI_RESOURCE_MISC_DISPLAYABLE_SURFACE) != 0u;
+    bool is_primary = (pArgs->pPrimaryDesc != NULL);
+    bool direct_scanout = is_direct_scanout_candidate(pArgs, r->width, r->height);
++   bool km_is_primary = direct_scanout;
+    uint32_t d3d_fmt = aurora_dxgi_to_d3dddi_format(pArgs->Format);
+ 
+-   aurora_lock(dev);
+-
+    if (is_primary && !direct_scanout) {
+-      aurora_unlock(dev);
+-      aurora_log_err("CreateResource: primary refused (not direct-scanout) %ux%u fmt=%u bind=0x%08x misc=0x%08x",
+-                     (unsigned)r->width, (unsigned)r->height,
+-                     (unsigned)r->dxgi_format, (unsigned)pArgs->BindFlags,
+-                     (unsigned)pArgs->MiscFlags);
+-      aurora_set_error(dev, DXGI_ERROR_UNSUPPORTED);
+-      return;
++      /* Non-scanout primaries (e.g. R10G10B10A2 / R8G8B8A8 / non-native
++       * fullscreen swapchain surfaces) cannot be scanned out directly by
++       * KMD/DCP. Tell DXGI NO_SCANOUT so it composes/presents cleanly, and
++       * allocate as a regular shareable linear surface without Primary flags. */
++      pArgs->pPrimaryDesc->DriverFlags |= DXGI_DDI_PRIMARY_DRIVER_FLAG_NO_SCANOUT;
+    }
+ 
++   aurora_lock(dev);
++
+    if ((is_primary || is_shared || is_presentable) &&
+        r->dim == D3D10DDIRESOURCE_TEXTURE2D &&
+        r->mip_levels == 1u && r->array_size == 1u && r->sample_count <= 1u &&
+@@ -1041,8 +1066,6 @@ aurora_CreateResource(D3D10DDI_HDEVICE hDevice,
+          alloc_flags |= AURORA_AGXW_ALLOC_PRIMARY |
+                         AURORA_AGXW_ALLOC_DIRECT_SCANOUT |
+                         AURORA_AGXW_ALLOC_NO_CPU_MAP;
+-      } else if (is_primary) {
+-         alloc_flags |= AURORA_AGXW_ALLOC_PRIMARY;
+       } else if (((r->width * bpp) & 15u) != 0u) {
+          /* AGX linear texture strides must be 16-byte aligned (ail_initialize_linear). */
+          alloc_flags |= AURORA_AGXW_ALLOC_PITCH_ALIGN128;
+@@ -1057,16 +1080,16 @@ aurora_CreateResource(D3D10DDI_HDEVICE hDevice,
+       if ((row_bytes & 15u) == 0u &&
+           aurora_agxw_standard_desc_pack(r->width, r->height, d3d_fmt, &std_desc) == 0) {
+          D3DKMT_HANDLE km_res = 0u, km_alloc = 0u;
+-         UINT vidpn = is_primary ? pArgs->pPrimaryDesc->VidPnSourceId : 0u;
+-         if (is_primary)
++         UINT vidpn = km_is_primary ? pArgs->pPrimaryDesc->VidPnSourceId : 0u;
++         if (km_is_primary)
+             pArgs->pPrimaryDesc->DriverFlags = 0u;
+          HRESULT hr = allocate_runtime_surface(
+             dev, hRTResource, alloc_size, alloc_flags, std_desc,
+-            is_primary, vidpn, &km_res, &km_alloc);
++            km_is_primary, vidpn, &km_res, &km_alloc);
+          if (SUCCEEDED(hr) && km_alloc != 0u) {
+             r->prsrc = agx_resource_from_d3dkmt_allocation_known(
+                dev->screen, &templ, km_alloc, (size_t)alloc_size,
+-               row_bytes, true /* linear */, is_primary, alloc_flags);
++               row_bytes, true /* linear */, km_is_primary, alloc_flags);
+             if (!r->prsrc) {
+                D3DDDICB_DEALLOCATE dealloc;
+                memset(&dealloc, 0, sizeof(dealloc));
+@@ -1082,28 +1105,40 @@ aurora_CreateResource(D3D10DDI_HDEVICE hDevice,
+             r->hKMAllocation = km_alloc;
+             r->alloc_size = alloc_size;
+             r->row_pitch = row_bytes;
+-            r->is_primary = is_primary;
++            r->is_primary = km_is_primary;
+             r->is_direct_scanout = direct_scanout;
+-            r->is_shared = is_shared || is_primary || is_presentable;
++            r->is_shared = true;
+             r->owns_km_resource = true;
+-            aurora_log("CreateResource: %s %ux%u fmt=%u alloc=%u pitch=%u size=%llu",
+-                       direct_scanout ? "DIRECT-PRIMARY"
+-                                      : (is_primary ? "PRIMARY"
+-                                                    : (is_shared ? "SHARED" : "PRESENT")),
+-                       (unsigned)r->width, (unsigned)r->height,
+-                       (unsigned)r->dxgi_format, (unsigned)km_alloc,
+-                       (unsigned)row_bytes, (unsigned long long)alloc_size);
++            if (is_primary && !direct_scanout) {
++               aurora_log("CreateResource: PRIMARY-NO-SCANOUT %ux%u fmt=%u alloc=%u pitch=%u size=%llu bind=0x%08x misc=0x%08x",
++                          (unsigned)r->width, (unsigned)r->height,
++                          (unsigned)r->dxgi_format, (unsigned)km_alloc,
++                          (unsigned)row_bytes, (unsigned long long)alloc_size,
++                          (unsigned)pArgs->BindFlags, (unsigned)pArgs->MiscFlags);
++            } else {
++               aurora_log("CreateResource: %s %ux%u fmt=%u alloc=%u pitch=%u size=%llu",
++                          direct_scanout ? "DIRECT-PRIMARY"
++                                         : (is_shared ? "SHARED" : "PRESENT"),
++                          (unsigned)r->width, (unsigned)r->height,
++                          (unsigned)r->dxgi_format, (unsigned)km_alloc,
++                          (unsigned)row_bytes, (unsigned long long)alloc_size);
++            }
+          } else {
+             aurora_unlock(dev);
+             aurora_log_err("CreateResource: runtime AllocateCb FAILED hr=0x%08lx %ux%u primary=%u direct=%u flags=0x%x fmt=%u",
+                            (unsigned long)hr, (unsigned)r->width, (unsigned)r->height,
+-                           is_primary ? 1u : 0u, direct_scanout ? 1u : 0u,
++                           km_is_primary ? 1u : 0u, direct_scanout ? 1u : 0u,
+                            (unsigned)alloc_flags, (unsigned)r->dxgi_format);
+-            aurora_set_error(dev, FAILED(hr) ? hr : E_OUTOFMEMORY);
++            aurora_set_error(dev, sanitize_alloc_error(hr));
+             return;
+          }
++      } else {
++         aurora_log_err("CreateResource: shared surface desc/pitch rejected %ux%u fmt=%u d3d_fmt=0x%x pitch=%u flags=0x%x",
++                        (unsigned)r->width, (unsigned)r->height,
++                        (unsigned)r->dxgi_format, (unsigned)d3d_fmt,
++                        (unsigned)row_bytes, (unsigned)alloc_flags);
+       }
+-   } else if (is_shared || is_presentable) {
++   } else if (is_primary || is_shared || is_presentable) {
+       static volatile LONG fallthrough_log_count = 0;
+       if (InterlockedIncrement(&fallthrough_log_count) <= 8) {
+          aurora_log_err("CreateResource: SHARED fallthrough (no AllocateCb) dim=%u %ux%u fmt=%u mips=%u arr=%u smp=%u misc=0x%x bind=0x%x usage=%u hRT=%p",
+@@ -1164,7 +1199,10 @@ aurora_OpenResource(D3D10DDI_HDEVICE hDevice,
+    struct aurora_resource *r = (struct aurora_resource *)hResource.pDrvPrivate;
+    if (!dev || !dev->screen || !pArgs || !r ||
+        pArgs->NumAllocations != 1u || !pArgs->pOpenAllocationInfo2) {
+-      aurora_set_error(dev, E_INVALIDARG);
++      aurora_log_err("OpenResource: invalid args dev=%p pArgs=%p r=%p num_alloc=%u",
++                     (void *)dev, (const void *)pArgs, (void *)r,
++                     pArgs ? (unsigned)pArgs->NumAllocations : 0u);
++      aurora_set_error(dev, DXGI_ERROR_UNSUPPORTED);
+       return;
+    }
+    memset(r, 0, sizeof(*r));
+@@ -1481,12 +1519,18 @@ aurora_ResourceMap(D3D10DDI_HDEVICE hDevice, D3D10DDI_HRESOURCE hResource,
+    struct aurora_device *dev = (struct aurora_device *)hDevice.pDrvPrivate;
+    struct aurora_resource *r = (struct aurora_resource *)hResource.pDrvPrivate;
+    if (!dev || !dev->pctx || !r || (!r->prsrc && !r->cb_cpu && !r->yuv_cpu) || !pMapped) {
+-      aurora_set_error(dev, E_INVALIDARG);
++      aurora_log_err("ResourceMap: invalid args dev=%p r=%p pMapped=%p",
++                     (void *)dev, (void *)r, (void *)pMapped);
++      aurora_set_error(dev, E_OUTOFMEMORY);
+       return;
+    }
+    memset(pMapped, 0, sizeof(*pMapped));
+    if (Subresource >= MAX2(r->num_subresources, 1u)) {
+-      aurora_set_error(dev, E_INVALIDARG);
++      aurora_log_err("ResourceMap: out-of-range subresource=%u (max=%u) dim=%u %ux%u fmt=%u",
++                     (unsigned)Subresource, (unsigned)MAX2(r->num_subresources, 1u),
++                     (unsigned)r->dim, (unsigned)r->width, (unsigned)r->height,
++                     (unsigned)r->dxgi_format);
++      aurora_set_error(dev, E_OUTOFMEMORY);
+       return;
+    }
+ 
+@@ -1545,7 +1589,11 @@ aurora_ResourceMap(D3D10DDI_HDEVICE hDevice, D3D10DDI_HRESOURCE hResource,
+       usage = PIPE_MAP_WRITE | PIPE_MAP_UNSYNCHRONIZED;
+       break;
+    default:
+-      aurora_set_error(dev, E_INVALIDARG);
++      aurora_log_err("ResourceMap: unsupported DDIMap=%u dim=%u %ux%u fmt=%u",
++                     (unsigned)DDIMap, (unsigned)r->dim,
++                     (unsigned)r->width, (unsigned)r->height,
++                     (unsigned)r->dxgi_format);
++      aurora_set_error(dev, E_OUTOFMEMORY);
+       return;
+    }
+    if (Flags & D3D10_DDI_MAP_FLAG_DONOTWAIT)
+@@ -1609,9 +1657,14 @@ aurora_ResourceMap(D3D10DDI_HDEVICE hDevice, D3D10DDI_HRESOURCE hResource,
+ 
+    if (!ptr || !xfer) {
+       aurora_unlock(dev);
+-      aurora_set_error(dev, (Flags & D3D10_DDI_MAP_FLAG_DONOTWAIT)
+-                               ? DXGI_DDI_ERR_WASSTILLDRAWING
+-                               : E_FAIL);
++      if (Flags & D3D10_DDI_MAP_FLAG_DONOTWAIT) {
++         aurora_set_error(dev, DXGI_DDI_ERR_WASSTILLDRAWING);
++      } else {
++         aurora_log_err("ResourceMap: pipe map failed dim=%u %ux%u fmt=%u sub=%u map=%u",
++                        (unsigned)r->dim, (unsigned)r->width, (unsigned)r->height,
++                        (unsigned)r->dxgi_format, (unsigned)Subresource, (unsigned)DDIMap);
++         aurora_set_error(dev, E_OUTOFMEMORY);
++      }
+       return;
+    }
+ 
+diff --git a/src/gallium/frontends/aurora_d3d11/aurora_view_shader_query.c b/src/gallium/frontends/aurora_d3d11/aurora_view_shader_query.c
+index 3ac5b177467..7be15727c70 100644
+--- a/src/gallium/frontends/aurora_d3d11/aurora_view_shader_query.c
++++ b/src/gallium/frontends/aurora_d3d11/aurora_view_shader_query.c
+@@ -223,7 +223,10 @@ aurora_CreateDSV(D3D10DDI_HDEVICE hDevice,
+    struct aurora_resource *res =
+       (struct aurora_resource *)pArgs->hDrvResource.pDrvPrivate;
+    if (!res || !res->prsrc) {
+-      aurora_set_error(dev, E_INVALIDARG);
++      aurora_log_err("CreateDSV: missing resource res=%p prsrc=%p fmt=%u",
++                     (void *)res, res ? (void *)res->prsrc : NULL,
++                     (unsigned)pArgs->Format);
++      aurora_set_error(dev, E_OUTOFMEMORY);
+       return;
+    }
+ 
+@@ -2484,7 +2487,9 @@ create_shader_common(struct aurora_device *dev, mesa_shader_stage stage,
+    memset(sh, 0, sizeof(*sh));
+    sh->stage = stage;
+    if (!dev || !dev->screen || !dev->pctx || !pCode) {
+-      aurora_set_error(dev, E_INVALIDARG);
++      aurora_log_err("CreateShader(stage=%d): invalid args dev=%p pCode=%p",
++                     (int)stage, (void *)dev, (const void *)pCode);
++      aurora_set_error(dev, E_OUTOFMEMORY);
+       return;
+    }
+ 
+@@ -2505,7 +2510,7 @@ create_shader_common(struct aurora_device *dev, mesa_shader_stage stage,
+       dev->screen->nir_options[stage];
+    if (!opts) {
+       aurora_log_err("CreateShader(stage=%d): missing nir_options", (int)stage);
+-      aurora_set_error(dev, E_FAIL);
++      aurora_set_error(dev, E_OUTOFMEMORY);
+       return;
+    }
+ 
+@@ -2517,7 +2522,7 @@ create_shader_common(struct aurora_device *dev, mesa_shader_stage stage,
+    if (!nir) {
+       aurora_log_err("CreateShader(stage=%d): SM5->NIR failed ver=0x%08x len=%u err=%s",
+                      (int)stage, pCode[0], pCode[1], sh->info.err);
+-      aurora_set_error(dev, E_FAIL);
++      aurora_set_error(dev, E_OUTOFMEMORY);
+       return;
+    }
+ 
+@@ -2561,7 +2566,7 @@ create_shader_common(struct aurora_device *dev, mesa_shader_stage stage,
+          sh->ps_nir = NULL;
+       }
+       aurora_log_err("CreateShader(stage=%d): Gallium Asahi create state FAILED", (int)stage);
+-      aurora_set_error(dev, E_FAIL);
++      aurora_set_error(dev, E_OUTOFMEMORY);
+    }
+ }
+ 
+@@ -3071,7 +3076,8 @@ aurora_CreateGSWithSO(D3D10DDI_HDEVICE hDevice,
+    const nir_shader_compiler_options *opts =
+       dev->screen->nir_options[MESA_SHADER_GEOMETRY];
+    if (!opts) {
+-      aurora_set_error(dev, E_FAIL);
++      aurora_log_err("CreateGSWithSO: missing nir_options");
++      aurora_set_error(dev, E_OUTOFMEMORY);
+       return;
+    }
+ 
+@@ -3081,7 +3087,7 @@ aurora_CreateGSWithSO(D3D10DDI_HDEVICE hDevice,
+                                           patch_sig, num_patch, opts, &sh->info);
+    if (!nir) {
+       aurora_log_err("CreateGSWithSO: SM5->NIR failed err=%s", sh->info.err);
+-      aurora_set_error(dev, E_FAIL);
++      aurora_set_error(dev, E_OUTOFMEMORY);
+       return;
+    }
+ 
+@@ -3103,7 +3109,7 @@ aurora_CreateGSWithSO(D3D10DDI_HDEVICE hDevice,
+ 
+    if (!sh->cso) {
+       aurora_log_err("CreateGSWithSO: Gallium Asahi create_gs_state FAILED");
+-      aurora_set_error(dev, E_FAIL);
++      aurora_set_error(dev, E_OUTOFMEMORY);
+    }
+ }
+ 
+diff --git a/src/util/disk_cache.c b/src/util/disk_cache.c
+index 234b4006a59..79343156d28 100644
+--- a/src/util/disk_cache.c
++++ b/src/util/disk_cache.c
+@@ -375,8 +375,7 @@ win_cache_ensure_queue(struct disk_cache *cache)
+    AcquireSRWLockExclusive(&cache->queue_lock);
+    if (!p_atomic_read(&cache->queue_init)) {
+       bool ok = util_queue_init(&cache->cache_queue, "disk$", 64, 2,
+-                                UTIL_QUEUE_INIT_RESIZE_IF_FULL |
+-                                UTIL_QUEUE_INIT_USE_MINIMUM_PRIORITY,
++                                UTIL_QUEUE_INIT_RESIZE_IF_FULL,
+                                 NULL);
+       if (ok)
+          p_atomic_set(&cache->queue_init, true);

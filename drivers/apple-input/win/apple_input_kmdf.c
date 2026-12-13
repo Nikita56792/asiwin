@@ -277,6 +277,33 @@ static VOID AsiAssignDiagRegUlong(WDFKEY Key, PCWSTR Name, ULONG Value)
     (VOID)WdfRegistryAssignULong(Key, &u_name, Value);
 }
 
+static VOID AsiAssignDiagRegStringAscii(WDFKEY Key, PCWSTR Name, const char *Ascii)
+{
+    UNICODE_STRING u_name;
+    UNICODE_STRING u_val;
+    WCHAR wbuf[64];
+    size_t len = 0u;
+
+    if (!Key || !Name) {
+        return;
+    }
+    RtlZeroMemory(wbuf, sizeof(wbuf));
+    if (Ascii != NULL) {
+        while (Ascii[len] != '\0' &&
+               len < ((sizeof(wbuf) / sizeof(wbuf[0])) - 1u)) {
+            UCHAR ch = (UCHAR)Ascii[len];
+            wbuf[len] = (ch >= 0x20u && ch <= 0x7Eu) ? (WCHAR)ch : L'?';
+            len++;
+        }
+    }
+    wbuf[len] = L'\0';
+    RtlInitUnicodeString(&u_name, Name);
+    u_val.Buffer        = wbuf;
+    u_val.Length        = (USHORT)(len * sizeof(WCHAR));
+    u_val.MaximumLength = (USHORT)((len + 1u) * sizeof(WCHAR));
+    (VOID)WdfRegistryAssignUnicodeString(Key, &u_name, &u_val);
+}
+
 static BOOLEAN AsiQueryRegUlongOptional(WDFKEY Key, PCWSTR Name, PULONG OutVal)
 {
     UNICODE_STRING u_name;
@@ -437,6 +464,7 @@ static BOOLEAN AsiQueryRegStringAsciiOptional(
     UNICODE_STRING u_name;
     UNICODE_STRING u_val;
     WCHAR wbuf[64];
+    char tmp[64];
     USHORT byte_len = 0u;
     size_t wchars;
     size_t i;
@@ -445,8 +473,8 @@ static BOOLEAN AsiQueryRegStringAsciiOptional(
         return FALSE;
     }
 
-    OutAscii[0] = '\0';
     RtlZeroMemory(wbuf, sizeof(wbuf));
+    RtlZeroMemory(tmp, sizeof(tmp));
     RtlInitUnicodeString(&u_name, Name);
     u_val.Buffer        = wbuf;
     u_val.Length        = 0u;
@@ -460,18 +488,25 @@ static BOOLEAN AsiQueryRegStringAsciiOptional(
     if (wchars >= (sizeof(wbuf) / sizeof(WCHAR))) {
         wchars = (sizeof(wbuf) / sizeof(WCHAR)) - 1u;
     }
+    if (wchars >= sizeof(tmp)) {
+        wchars = sizeof(tmp) - 1u;
+    }
     if (wchars >= OutCap) {
         wchars = OutCap - 1u;
     }
     for (i = 0u; i < wchars; ++i) {
         WCHAR ch = wbuf[i];
-        OutAscii[i] = (ch >= 0x20 && ch <= 0x7E) ? (char)ch : '\0';
-        if (OutAscii[i] == '\0') {
+        tmp[i] = (ch >= 0x20 && ch <= 0x7E) ? (char)ch : '\0';
+        if (tmp[i] == '\0') {
             break;
         }
     }
-    OutAscii[i] = '\0';
-    return (OutAscii[0] != '\0') ? TRUE : FALSE;
+    tmp[i] = '\0';
+    if (tmp[0] == '\0') {
+        return FALSE;
+    }
+    RtlCopyMemory(OutAscii, tmp, i + 1u);
+    return TRUE;
 }
 
 static const asi_input_board_profile_t *AsiResolveBoardProfile(
@@ -479,8 +514,11 @@ static const asi_input_board_profile_t *AsiResolveBoardProfile(
     PASI_DEVICE_CONTEXT  Ctx,
     uint64_t            *OutAscMboxOffset)
 {
-    char board_id[64];
-    char model_id[64];
+    char sys_sku[64];
+    char sys_sku_num[64];
+    char sys_ver[64];
+    char sys_prod[64];
+    char board_override[64];
     char soc_name[64];
     ULONG reg_mbox_off = 0u;
     uint64_t asc_mbox_override = 0ULL;
@@ -493,9 +531,12 @@ static const asi_input_board_profile_t *AsiResolveBoardProfile(
     NTSTATUS status;
     const asi_input_board_profile_t *prof;
 
-    board_id[0] = '\0';
-    model_id[0] = '\0';
-    soc_name[0] = '\0';
+    sys_sku[0]        = '\0';
+    sys_sku_num[0]    = '\0';
+    sys_ver[0]        = '\0';
+    sys_prod[0]       = '\0';
+    board_override[0] = '\0';
+    soc_name[0]       = '\0';
 
     if (Ctx != NULL && Ctx->MmioCount >= 1u) {
         mmio0_base = (uint64_t)Ctx->Mmio[0].PhysBase.QuadPart;
@@ -512,10 +553,16 @@ static const asi_input_board_profile_t *AsiResolveBoardProfile(
                                     WDF_NO_OBJECT_ATTRIBUTES,
                                     &bios_key);
         if (NT_SUCCESS(status) && bios_key != NULL) {
+            /* Windows stores SMBIOS Type 1 SKU in SystemSKU and model in SystemVersion
+             * on UEFI builds; query both primary and fallback names without clobbering. */
+            (VOID)AsiQueryRegStringAsciiOptional(bios_key, L"SystemSKU",
+                                                 sys_sku, sizeof(sys_sku));
             (VOID)AsiQueryRegStringAsciiOptional(bios_key, L"SystemSkuNumber",
-                                                 board_id, sizeof(board_id));
+                                                 sys_sku_num, sizeof(sys_sku_num));
+            (VOID)AsiQueryRegStringAsciiOptional(bios_key, L"SystemVersion",
+                                                 sys_ver, sizeof(sys_ver));
             (VOID)AsiQueryRegStringAsciiOptional(bios_key, L"SystemProductName",
-                                                 model_id, sizeof(model_id));
+                                                 sys_prod, sizeof(sys_prod));
             (VOID)AsiQueryRegStringAsciiOptional(bios_key, L"BaseBoardProduct",
                                                  soc_name, sizeof(soc_name));
             WdfRegistryClose(bios_key);
@@ -529,7 +576,7 @@ static const asi_input_board_profile_t *AsiResolveBoardProfile(
                                               &dev_key);
             if (NT_SUCCESS(status) && dev_key != NULL) {
                 (VOID)AsiQueryRegStringAsciiOptional(dev_key, L"BoardId",
-                                                     board_id, sizeof(board_id));
+                                                     board_override, sizeof(board_override));
                 (VOID)AsiQueryRegStringAsciiOptional(dev_key, L"SocId",
                                                      soc_name, sizeof(soc_name));
                 if (AsiQueryRegUlongOptional(dev_key, L"AscMboxOffset", &reg_mbox_off) &&
@@ -545,7 +592,7 @@ static const asi_input_board_profile_t *AsiResolveBoardProfile(
                                                         &svc_key);
             if (NT_SUCCESS(status) && svc_key != NULL) {
                 (VOID)AsiQueryRegStringAsciiOptional(svc_key, L"BoardId",
-                                                     board_id, sizeof(board_id));
+                                                     board_override, sizeof(board_override));
                 (VOID)AsiQueryRegStringAsciiOptional(svc_key, L"SocId",
                                                      soc_name, sizeof(soc_name));
                 if (AsiQueryRegUlongOptional(svc_key, L"AscMboxOffset", &reg_mbox_off) &&
@@ -565,8 +612,13 @@ static const asi_input_board_profile_t *AsiResolveBoardProfile(
 #endif
     cpu_count = (uint32_t)KeQueryActiveProcessorCountEx(ALL_PROCESSOR_GROUPS);
 
-    prof = asi_input_resolve_board_profile(board_id, model_id, soc_name,
-                                           midr_part, cpu_count, mmio0_base);
+    prof = asi_input_resolve_board_profile_smbios(
+        sys_sku, sys_sku_num, sys_ver, sys_prod,
+        board_override, soc_name, midr_part, cpu_count, mmio0_base);
+    DbgPrintEx(DPFLTR_IHVDRIVER_ID, DPFLTR_INFO_LEVEL,
+               "AppleInput: board=%s (sku='%s'/'%s' ver='%s' prod='%s' ovr='%s' soc='%s')\n",
+               (prof && prof->board_id) ? prof->board_id : "unknown",
+               sys_sku, sys_sku_num, sys_ver, sys_prod, board_override, soc_name);
     if (OutAscMboxOffset != NULL) {
         if (asc_mbox_override != 0ULL) {
             *OutAscMboxOffset = asc_mbox_override;
@@ -597,6 +649,20 @@ VOID AsiEvtDiagRegWorkItem(WDFWORKITEM WorkItem)
     ULONG fn_toggles;
     ULONG globe_taps;
     BOOLEAN persist_fn;
+    char tp_board_id[32];
+    BOOLEAN tp_dims_from_d9;
+    BOOLEAN tp_d9_deferred_sent;
+    ULONG tp_width_hmm;
+    ULONG tp_height_hmm;
+    int32_t tp_min_x;
+    int32_t tp_max_x;
+    int32_t tp_min_y;
+    int32_t tp_max_y;
+    BOOLEAN tp_obs_valid;
+    int32_t tp_obs_min_x;
+    int32_t tp_obs_max_x;
+    int32_t tp_obs_min_y;
+    int32_t tp_obs_max_y;
 
     if (!ctx || !ctx->Device || KeGetCurrentIrql() != PASSIVE_LEVEL) {
         return;
@@ -616,6 +682,24 @@ VOID AsiEvtDiagRegWorkItem(WDFWORKITEM WorkItem)
     persist_fn   = ctx->PendingPersistFnMode;
     ctx->PendingPersistFnMode = FALSE;
     KeReleaseSpinLock(&ctx->KbdLedLock, old_irql);
+
+    KeAcquireSpinLock(&ctx->DcLock, &old_irql);
+    RtlCopyMemory(tp_board_id, ctx->TrackpadBoardId, sizeof(tp_board_id));
+    tp_board_id[sizeof(tp_board_id) - 1u] = '\0';
+    tp_dims_from_d9     = ctx->TrackpadDimsFromD9;
+    tp_d9_deferred_sent = ctx->D9DeferredSent;
+    tp_width_hmm        = (ULONG)ctx->TrackpadDims.width_hundredths_mm;
+    tp_height_hmm       = (ULONG)ctx->TrackpadDims.height_hundredths_mm;
+    tp_min_x            = ctx->TrackpadAxes.x.logical_min;
+    tp_max_x            = ctx->TrackpadAxes.x.logical_max;
+    tp_min_y            = ctx->TrackpadAxes.y.logical_min;
+    tp_max_y            = ctx->TrackpadAxes.y.logical_max;
+    tp_obs_valid        = ctx->TpObsValid;
+    tp_obs_min_x        = ctx->TpObsMinX;
+    tp_obs_max_x        = ctx->TpObsMaxX;
+    tp_obs_min_y        = ctx->TpObsMinY;
+    tp_obs_max_y        = ctx->TpObsMaxY;
+    KeReleaseSpinLock(&ctx->DcLock, old_irql);
 
     kbd_writes = (ULONG)InterlockedCompareExchange(
         (volatile LONG *)&ctx->KbdWriteReportCount, 0, 0);
@@ -649,6 +733,19 @@ VOID AsiEvtDiagRegWorkItem(WDFWORKITEM WorkItem)
     AsiAssignDiagRegUlong(hkey, L"InputGlobeLayoutSwitch",  globe_switch);
     AsiAssignDiagRegUlong(hkey, L"InputFnToggleCount",      fn_toggles);
     AsiAssignDiagRegUlong(hkey, L"InputGlobeTapCount",      globe_taps);
+    AsiAssignDiagRegStringAscii(hkey, L"TrackpadBoardId",   tp_board_id);
+    AsiAssignDiagRegUlong(hkey, L"TrackpadDimsFromD9",      tp_dims_from_d9 ? 1u : 0u);
+    AsiAssignDiagRegUlong(hkey, L"TrackpadD9DeferredSent",  tp_d9_deferred_sent ? 1u : 0u);
+    AsiAssignDiagRegUlong(hkey, L"TpWidthHmm",              tp_width_hmm);
+    AsiAssignDiagRegUlong(hkey, L"TpHeightHmm",             tp_height_hmm);
+    AsiAssignDiagRegUlong(hkey, L"TpMinX",                  (ULONG)tp_min_x);
+    AsiAssignDiagRegUlong(hkey, L"TpMaxX",                  (ULONG)tp_max_x);
+    AsiAssignDiagRegUlong(hkey, L"TpMinY",                  (ULONG)tp_min_y);
+    AsiAssignDiagRegUlong(hkey, L"TpMaxY",                  (ULONG)tp_max_y);
+    AsiAssignDiagRegUlong(hkey, L"TpObsMinX",               tp_obs_valid ? (ULONG)tp_obs_min_x : 0u);
+    AsiAssignDiagRegUlong(hkey, L"TpObsMaxX",               tp_obs_valid ? (ULONG)tp_obs_max_x : 0u);
+    AsiAssignDiagRegUlong(hkey, L"TpObsMinY",               tp_obs_valid ? (ULONG)tp_obs_min_y : 0u);
+    AsiAssignDiagRegUlong(hkey, L"TpObsMaxY",               tp_obs_valid ? (ULONG)tp_obs_max_y : 0u);
     WdfRegistryClose(hkey);
 }
 
@@ -786,7 +883,12 @@ static BOOLEAN asi_dock_mtp_send_led(PASI_DEVICE_CONTEXT Ctx,
     mmio.write64 = NULL;
     mmio.ctx     = Ctx;
 
-    st = asi_real_dc_tx_write_packet(&mmio, 0u, pkt, sizeof(pkt));
+    {
+        KIRQL tx_irql;
+        KeAcquireSpinLock(&Ctx->DcTxLock, &tx_irql);
+        st = asi_real_dc_tx_write_packet(&mmio, 0u, pkt, sizeof(pkt));
+        KeReleaseSpinLock(&Ctx->DcTxLock, tx_irql);
+    }
     if (st != ASI_OK) {
         Ctx->InputCapsLedErrors++;
         Ctx->DcLedConsecErrors++;
@@ -919,7 +1021,12 @@ static BOOLEAN AsiSendActuatorMtpLocked(PASI_DEVICE_CONTEXT Ctx,
     mmio.write64 = NULL;
     mmio.ctx     = Ctx;
 
-    st = asi_real_dc_tx_write_packet(&mmio, 0u, pkt, sizeof(pkt));
+    {
+        KIRQL tx_irql;
+        KeAcquireSpinLock(&Ctx->DcTxLock, &tx_irql);
+        st = asi_real_dc_tx_write_packet(&mmio, 0u, pkt, sizeof(pkt));
+        KeReleaseSpinLock(&Ctx->DcTxLock, tx_irql);
+    }
     if (st != ASI_OK) {
         Ctx->ActuatorState.err_count++;
         return FALSE;
@@ -1464,7 +1571,8 @@ Done:
 #define ASI_DC_POLL_IDLE_MS       8u
 #define ASI_DC_IDLE_THRESH_MS     2000ULL
 #define ASI_DC_MAX_DRAIN_BYTES    8192u
-#define ASI_DC_D9_POLL_MAX_MS     40u
+#define ASI_DC_D9_POLL_MAX_MS     300u
+#define ASI_DC_TP_DIAG_FLUSH_MS   500ULL
 
 static VOID AsiSubmitMouseReport(PASI_DEVICE_CONTEXT Ctx,
                                  UCHAR Report[ASI_MTP75_MOUSE_REPORT_SIZE])
@@ -1766,7 +1874,48 @@ static BOOLEAN AsiDcTryApplyD9Dims(PASI_DEVICE_CONTEXT Ctx,
     Ctx->TrackpadDims       = d9_dims;
     Ctx->TrackpadAxes       = d9_axes;
     Ctx->TrackpadDimsFromD9 = TRUE;
+    asi_d9_calib_mark_applied(&Ctx->D9Calib);
+    DbgPrintEx(DPFLTR_IHVDRIVER_ID, DPFLTR_INFO_LEVEL,
+               "AppleInput: live 0xD9 dims applied (%lux%lu hmm, X=[%d..%d] Y=[%d..%d])\n",
+               (ULONG)d9_dims.width_hundredths_mm,
+               (ULONG)d9_dims.height_hundredths_mm,
+               (int)d9_dims.min_x, (int)d9_dims.max_x,
+               (int)d9_dims.min_y, (int)d9_dims.max_y);
     return TRUE;
+}
+
+/*
+ * Non-blocking deferred GET_REPORT(Feature, 0xD9) transmission invoked from
+ * AsiDcHidDispatchPacketLocked() ONLY on the first live 0x75 multi-touch report
+ * (proving mt=1, rdy=1 so we never crash M4 MTP IOP during early boot).
+ * Caller holds DcLock at DISPATCH_LEVEL. ZERO blocking, ZERO KeDelayExecutionThread.
+ */
+static BOOLEAN AsiDcTrySendDeferredD9Locked(PASI_DEVICE_CONTEXT Ctx)
+{
+    asi_mmio_ops_t mmio;
+    asi_status_t st;
+    KIRQL tx_irql;
+
+    if (!Ctx || Ctx->TrackpadDimsFromD9 || Ctx->D9DeferredSent ||
+        !Ctx->IoActive ||
+        Ctx->TransportKind != ASI_TRANSPORT_DOCKCHANNEL_MTP ||
+        Ctx->MmioCount < 3u || !Ctx->Mmio[2].VirtBase ||
+        Ctx->Mmio[2].Length < (ASI_REAL_DC_DATA_TX_FREE + sizeof(ULONG))) {
+        return FALSE;
+    }
+
+    mmio.read32  = AsiDcBank2Read32;
+    mmio.write32 = AsiDcBank2Write32;
+    mmio.read64  = NULL;
+    mmio.write64 = NULL;
+    mmio.ctx     = Ctx;
+
+    KeAcquireSpinLock(&Ctx->DcTxLock, &tx_irql);
+    st = asi_d9_calib_try_send_deferred(&Ctx->D9Calib, &mmio, 0u);
+    KeReleaseSpinLock(&Ctx->DcTxLock, tx_irql);
+
+    Ctx->D9DeferredSent = Ctx->D9Calib.deferred_sent ? TRUE : FALSE;
+    return (st == ASI_COMPLETE) ? TRUE : FALSE;
 }
 
 /*
@@ -1798,7 +1947,7 @@ static VOID AsiDcQueryTrackpadDimsPassive(PASI_DEVICE_CONTEXT Ctx)
     }
 
     tx_free = AsiDcRead32(Ctx, 2u, ASI_REAL_DC_DATA_TX_FREE);
-    if (tx_free == 0xFFFFFFFFu || tx_free < sizeof(tx_pkt)) {
+    if (tx_free == 0u || tx_free == 0xFFFFFFFFu || tx_free < sizeof(tx_pkt)) {
         return;
     }
 
@@ -1867,6 +2016,57 @@ static BOOLEAN AsiSubmitPtpFrame(PASI_DEVICE_CONTEXT Ctx,
     }
     if (asi_mt_tracker_update(&Ctx->MtTracker, &mt_frame, &ptp_frame) != ASI_OK) {
         return FALSE;
+    }
+
+    /* Track observed confident raw finger extremes and apply dynamic anti-wall
+     * auto-expand guard whenever live 0xD9 factory dimensions have not arrived. */
+    {
+        BOOLEAN diag_dirty = FALSE;
+        for (uint8_t ci = 0u; ci < ptp_frame.count; ++ci) {
+            const asi_ptp_contact_t *c = &ptp_frame.contacts[ci];
+            if (!c->tip || !c->confidence) {
+                continue;
+            }
+            if (c->x >= -ASI_PTP_AUTO_EXPAND_ABS_LIMIT &&
+                c->x <=  ASI_PTP_AUTO_EXPAND_ABS_LIMIT &&
+                c->y >= -ASI_PTP_AUTO_EXPAND_ABS_LIMIT &&
+                c->y <=  ASI_PTP_AUTO_EXPAND_ABS_LIMIT) {
+                if (!Ctx->TpObsValid) {
+                    Ctx->TpObsMinX  = c->x;
+                    Ctx->TpObsMaxX  = c->x;
+                    Ctx->TpObsMinY  = c->y;
+                    Ctx->TpObsMaxY  = c->y;
+                    Ctx->TpObsValid = TRUE;
+                    diag_dirty      = TRUE;
+                } else {
+                    if (c->x < Ctx->TpObsMinX) { Ctx->TpObsMinX = c->x; diag_dirty = TRUE; }
+                    if (c->x > Ctx->TpObsMaxX) { Ctx->TpObsMaxX = c->x; diag_dirty = TRUE; }
+                    if (c->y < Ctx->TpObsMinY) { Ctx->TpObsMinY = c->y; diag_dirty = TRUE; }
+                    if (c->y > Ctx->TpObsMaxY) { Ctx->TpObsMaxY = c->y; diag_dirty = TRUE; }
+                }
+            }
+            if (!Ctx->TrackpadDimsFromD9 &&
+                asi_ptp_axes_auto_expand(&Ctx->TrackpadAxes, c->x, c->y)) {
+                Ctx->TrackpadDims.min_x = Ctx->TrackpadAxes.x.logical_min;
+                Ctx->TrackpadDims.max_x = Ctx->TrackpadAxes.x.logical_max;
+                Ctx->TrackpadDims.min_y = Ctx->TrackpadAxes.y.logical_min;
+                Ctx->TrackpadDims.max_y = Ctx->TrackpadAxes.y.logical_max;
+                diag_dirty              = TRUE;
+            }
+        }
+        if (diag_dirty) {
+            if (Ctx->TransportKind == ASI_TRANSPORT_DOCKCHANNEL_MTP) {
+                Ctx->TpDiagDirty = TRUE;
+            } else {
+                ULONGLONG now_ms = AsiComputeTimeMs(Ctx);
+                if (Ctx->TpDiagLastPublishMs == 0ULL ||
+                    (now_ms >= Ctx->TpDiagLastPublishMs &&
+                     (now_ms - Ctx->TpDiagLastPublishMs) >= ASI_DC_TP_DIAG_FLUSH_MS)) {
+                    Ctx->TpDiagLastPublishMs = now_ms;
+                    AsiScheduleDiagRegPublish(Ctx);
+                }
+            }
+        }
     }
 
     should_emit   = asi_ptp_frame_should_emit(&Ctx->MtTracker, &ptp_frame);
@@ -2053,40 +2253,41 @@ static VOID AsiDcHidDispatchPacketLocked(PASI_DEVICE_CONTEXT Ctx,
     UCHAR iface_id  = Pkt->iface;
 
     if (Pkt->channel == ASI_REAL_DCHID_CH_CMD) {
-        if (!AsiDcTryApplyD9Dims(Ctx, Pkt)) {
-            if (asi_dchid_is_real_led_ack(Pkt, Ctx->DcKbdIface)) {
-                KIRQL old_irql;
-                KeAcquireSpinLock(&Ctx->KbdLedLock, &old_irql);
-                Ctx->DcLedAckPending  = FALSE;
-                Ctx->DcLedLastRetcode = Pkt->retcode;
-                if (Pkt->retcode == 0u) {
-                    Ctx->HwLedState        = Ctx->DcLedPendingMask;
-                    Ctx->HwLedKnown        = TRUE;
-                    Ctx->DcLedAckTimeouts  = 0u;
-                    Ctx->DcLedConsecErrors = 0u;
-                    Ctx->DcLedAckCount++;
-                } else {
-                    Ctx->InputCapsLedErrors++;
-                    Ctx->DcLedConsecErrors++;
-                    Ctx->DcLedRetryAfterMs = NowMs + asi_real_dc_led_retry_backoff_ms(
-                        (uint32_t)Ctx->DcLedConsecErrors,
-                        ASI_DC_LED_RETRY_BACKOFF_MS,
-                        ASI_DC_LED_RETRY_MAX_BACKOFF_MS);
-                }
-                (VOID)asi_dock_mtp_try_sync_led_locked(Ctx, NowMs, FALSE);
-                KeReleaseSpinLock(&Ctx->KbdLedLock, old_irql);
-                AsiScheduleDiagRegPublish(Ctx);
-            } else if (asi_dchid_is_real_actuator_ack(Pkt, Ctx->DcActuatorIface)) {
-                KIRQL old_irql;
-                KeAcquireSpinLock(&Ctx->ActuatorLock, &old_irql);
-                Ctx->ActuatorState.last_retcode = Pkt->retcode;
-                if (Pkt->retcode == 0u) {
-                    Ctx->ActuatorState.ack_count++;
-                } else {
-                    Ctx->ActuatorState.err_count++;
-                }
-                KeReleaseSpinLock(&Ctx->ActuatorLock, old_irql);
+        if (AsiDcTryApplyD9Dims(Ctx, Pkt)) {
+            Ctx->TpDiagDirty = FALSE;
+            AsiScheduleDiagRegPublish(Ctx);
+        } else if (asi_dchid_is_real_led_ack(Pkt, Ctx->DcKbdIface)) {
+            KIRQL old_irql;
+            KeAcquireSpinLock(&Ctx->KbdLedLock, &old_irql);
+            Ctx->DcLedAckPending  = FALSE;
+            Ctx->DcLedLastRetcode = Pkt->retcode;
+            if (Pkt->retcode == 0u) {
+                Ctx->HwLedState        = Ctx->DcLedPendingMask;
+                Ctx->HwLedKnown        = TRUE;
+                Ctx->DcLedAckTimeouts  = 0u;
+                Ctx->DcLedConsecErrors = 0u;
+                Ctx->DcLedAckCount++;
+            } else {
+                Ctx->InputCapsLedErrors++;
+                Ctx->DcLedConsecErrors++;
+                Ctx->DcLedRetryAfterMs = NowMs + asi_real_dc_led_retry_backoff_ms(
+                    (uint32_t)Ctx->DcLedConsecErrors,
+                    ASI_DC_LED_RETRY_BACKOFF_MS,
+                    ASI_DC_LED_RETRY_MAX_BACKOFF_MS);
             }
+            (VOID)asi_dock_mtp_try_sync_led_locked(Ctx, NowMs, FALSE);
+            KeReleaseSpinLock(&Ctx->KbdLedLock, old_irql);
+            AsiScheduleDiagRegPublish(Ctx);
+        } else if (asi_dchid_is_real_actuator_ack(Pkt, Ctx->DcActuatorIface)) {
+            KIRQL old_irql;
+            KeAcquireSpinLock(&Ctx->ActuatorLock, &old_irql);
+            Ctx->ActuatorState.last_retcode = Pkt->retcode;
+            if (Pkt->retcode == 0u) {
+                Ctx->ActuatorState.ack_count++;
+            } else {
+                Ctx->ActuatorState.err_count++;
+            }
+            KeReleaseSpinLock(&Ctx->ActuatorLock, old_irql);
         }
         return;
     }
@@ -2157,6 +2358,11 @@ static VOID AsiDcHidDispatchPacketLocked(PASI_DEVICE_CONTEXT Ctx,
                    sub_len >= ASI_MTP75_HEADER_SIZE) {
             Ctx->Mtp75Seen         = TRUE;
             Ctx->ActuatorTxEnabled = TRUE;
+            if (!Ctx->TrackpadDimsFromD9 && !Ctx->D9DeferredSent) {
+                if (AsiDcTrySendDeferredD9Locked(Ctx)) {
+                    AsiScheduleDiagRegPublish(Ctx);
+                }
+            }
             AsiEvalTrackpadForceTouch(Ctx, pay, (size_t)sub_len, NowMs);
             if (ptp_active) {
                 if (Ctx->Mtp75State.prev_buttons != 0u) {
@@ -2461,6 +2667,8 @@ static VOID AsiActivateDockChannelD0Locked(PASI_DEVICE_CONTEXT Ctx)
     /* Keep actuator TX gated off until a live 0x75 multi-touch report arrives
      * so we never TX to an uninitialized actuator/MT interface when mt=1(rdy=0). */
     Ctx->ActuatorTxEnabled    = Ctx->Mtp75Seen;
+    asi_d9_calib_on_d0_entry(&Ctx->D9Calib);
+    Ctx->D9DeferredSent       = Ctx->D9Calib.deferred_sent ? TRUE : FALSE;
     Ctx->DcPollActive         = TRUE;
     if (Ctx->PollTimer) {
         (VOID)WdfTimerStart(Ctx->PollTimer,
@@ -3000,6 +3208,15 @@ VOID AsiEvtPollTimer(WDFTIMER Timer)
         AsiSyncMtp75Telemetry(ctx);
     }
 
+    if (ctx->TpDiagDirty &&
+        (ctx->TpDiagLastPublishMs == 0ULL ||
+         (now_ms >= ctx->TpDiagLastPublishMs &&
+          (now_ms - ctx->TpDiagLastPublishMs) >= ASI_DC_TP_DIAG_FLUSH_MS))) {
+        ctx->TpDiagDirty         = FALSE;
+        ctx->TpDiagLastPublishMs = now_ms;
+        AsiScheduleDiagRegPublish(ctx);
+    }
+
     AsiPollSensors(ctx, now_ms);
 
     if (ctx->Mtp75State.tap_release_pending ||
@@ -3111,13 +3328,35 @@ NTSTATUS AsiEvtDevicePrepareHardware(WDFDEVICE Device,
         asi_mtp75_init(&ctx->Mtp75State);
         AsiSyncMtp75Telemetry(ctx);
         asi_trackpad_dims_from_profile(board_prof, &ctx->TrackpadDims);
+        RtlZeroMemory(ctx->TrackpadBoardId, sizeof(ctx->TrackpadBoardId));
+        if (board_prof != NULL && board_prof->board_id != NULL) {
+            size_t bi = 0u;
+            while (board_prof->board_id[bi] != '\0' &&
+                   bi < (sizeof(ctx->TrackpadBoardId) - 1u)) {
+                ctx->TrackpadBoardId[bi] = board_prof->board_id[bi];
+                bi++;
+            }
+            ctx->TrackpadBoardId[bi] = '\0';
+        } else {
+            RtlCopyMemory(ctx->TrackpadBoardId, "unknown", 8u);
+        }
     }
     (void)asi_trackpad_axes_from_dims(&ctx->TrackpadDims, &ctx->TrackpadAxes);
-    ctx->TrackpadDimsFromD9 = FALSE;
+    asi_d9_calib_init(&ctx->D9Calib);
+    ctx->TrackpadDimsFromD9  = FALSE;
+    ctx->D9DeferredSent      = FALSE;
+    ctx->TpObsValid          = FALSE;
+    ctx->TpDiagDirty         = FALSE;
+    ctx->TpObsMinX           = 0;
+    ctx->TpObsMaxX           = 0;
+    ctx->TpObsMinY           = 0;
+    ctx->TpObsMaxY           = 0;
+    ctx->TpDiagLastPublishMs = 0ULL;
     asi_real_dchid_rx_reset(&ctx->DcRxStream);
     if (ctx->TransportKind == ASI_TRANSPORT_DOCKCHANNEL_MTP && ctx->AllowD9Query) {
         /* Opt-in only: sending 0xD9 to unready iface 1 (mt=1, rdy=0) crashes M4 MTP IOP;
-         * factory trackpad dimensions are already loaded from board_prof above. */
+         * factory trackpad dimensions are already loaded from board_prof above and
+         * deferred live 0xD9 fires automatically on the first 0x75 multi-touch report. */
         AsiDcQueryTrackpadDimsPassive(ctx);
     }
     asi_mt_tracker_reset(&ctx->MtTracker);
@@ -3565,6 +3804,7 @@ NTSTATUS AsiEvtDriverDeviceAdd(WDFDRIVER Driver, PWDFDEVICE_INIT DeviceInit)
     RtlZeroMemory(ctx, sizeof(*ctx));
     ctx->Device = device;
     KeInitializeSpinLock(&ctx->DcLock);
+    KeInitializeSpinLock(&ctx->DcTxLock);
     KeInitializeSpinLock(&ctx->PtpFeatureLock);
     KeInitializeSpinLock(&ctx->KbdLedLock);
     KeInitializeSpinLock(&ctx->SensorLock);

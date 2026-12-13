@@ -1065,15 +1065,15 @@ void asi_trackpad_dims_j413_defaults(asi_trackpad_dims_t *out)
     if (!out) {
         return;
     }
-    /* MacBook Air 13.6" M2 (Mac14,2 / J413) Force Touch trackpad (115mm x 76mm).
-     * Bottom-origin raw Y (-200..+7000 @ ~94.7 counts/mm) prevents upper-half
-     * Y-axis clamping when live 0xD9 sensor dimensions are unavailable. */
+    /* MacBook Air 13.6" M2/M3/M4 (Mac14,2 / J413 / J613) Force Touch trackpad (115mm x 76mm).
+     * Realistic full-glass fallback bounds (X: [-6400..+6400], Y: [-200..+7500]) prevent
+     * artificial edge clamping before live 0xD9 factory sensor dimensions arrive. */
     out->width_hundredths_mm  = 11500u;
     out->height_hundredths_mm =  7600u;
-    out->min_x                = -5400;
-    out->max_x                =  5400;
+    out->min_x                = -6400;
+    out->max_x                =  6400;
     out->min_y                =  -200;
-    out->max_y                =  7000;
+    out->max_y                =  7500;
     out->valid                = true;
 }
 
@@ -1185,6 +1185,43 @@ asi_status_t asi_trackpad_axes_from_dims(const asi_trackpad_dims_t *dims,
     res.valid           = true;
     *out = res;
     return ASI_OK;
+}
+
+bool asi_ptp_axes_auto_expand(asi_trackpad_axes_t *axes,
+                              int32_t raw_x,
+                              int32_t raw_y)
+{
+    bool expanded = false;
+
+    if (!axes || !axes->valid || !axes->x.valid || !axes->y.valid ||
+        axes->x.logical_min >= axes->x.logical_max ||
+        axes->y.logical_min >= axes->y.logical_max) {
+        return false;
+    }
+    if (raw_x < -ASI_PTP_AUTO_EXPAND_ABS_LIMIT ||
+        raw_x >  ASI_PTP_AUTO_EXPAND_ABS_LIMIT ||
+        raw_y < -ASI_PTP_AUTO_EXPAND_ABS_LIMIT ||
+        raw_y >  ASI_PTP_AUTO_EXPAND_ABS_LIMIT) {
+        return false;
+    }
+
+    if (raw_x < axes->x.logical_min) {
+        axes->x.logical_min = raw_x;
+        expanded = true;
+    } else if (raw_x > axes->x.logical_max) {
+        axes->x.logical_max = raw_x;
+        expanded = true;
+    }
+
+    if (raw_y < axes->y.logical_min) {
+        axes->y.logical_min = raw_y;
+        expanded = true;
+    } else if (raw_y > axes->y.logical_max) {
+        axes->y.logical_max = raw_y;
+        expanded = true;
+    }
+
+    return expanded;
 }
 
 static bool axes_valid(const asi_trackpad_axes_t *axes)

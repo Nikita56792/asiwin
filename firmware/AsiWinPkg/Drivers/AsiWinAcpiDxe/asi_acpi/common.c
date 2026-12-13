@@ -263,4 +263,53 @@ void asi_topology_set_vuart_pl011(asi_soc_topology *topo)
     topo->uart.bit_width      = 32u;
     topo->uart.hid            = "ARMH0011";
     topo->uart.namespace_path = ".";
+    topo->uart.disabled       = 0u;
+}
+
+uint32_t asi_acpi_resolve_el2_awfl(uint32_t flgl, uint32_t scap, uint32_t nv_mask,
+                                   uint32_t *requested_out)
+{
+    uint32_t requested = flgl & ASI_ACPI_AWFL_ALL_OPTIN;
+    uint32_t allowed   = 0u;
+
+    /* Optional NVRAM override: never allow NVRAM to bypass USB-C Port 0/1 tether lockouts. */
+    requested |= (nv_mask & (ASI_ACPI_AWFL_ALL_OPTIN & ~ASI_ACPI_AWFL_XHC0));
+    if (requested_out)
+        *requested_out = requested;
+
+    /* Stage-2 safety interlock for opt-in devices [23:16]. */
+    if ((requested & ASI_ACPI_AWFL_AGX) != 0u && (flgl & (1u << 4)) != 0u)
+        allowed |= ASI_ACPI_AWFL_AGX;
+    if ((requested & ASI_ACPI_AWFL_POWER) != 0u && (flgl & (1u << 7)) != 0u)
+        allowed |= ASI_ACPI_AWFL_POWER;
+    if ((requested & ASI_ACPI_AWFL_AUDIO) != 0u && (flgl & (1u << 8)) != 0u)
+        allowed |= ASI_ACPI_AWFL_AUDIO;
+    if ((requested & ASI_ACPI_AWFL_CAMERA) != 0u && (flgl & (1u << 9)) != 0u)
+        allowed |= ASI_ACPI_AWFL_CAMERA;
+    if ((requested & ASI_ACPI_AWFL_EXT_DP) != 0u && (flgl & (1u << 10)) != 0u)
+        allowed |= ASI_ACPI_AWFL_EXT_DP;
+    if ((requested & ASI_ACPI_AWFL_MEDIA) != 0u && (flgl & ASI_ACPI_AWFL_MEDIA) != 0u)
+        allowed |= ASI_ACPI_AWFL_MEDIA;
+    if ((requested & ASI_ACPI_AWFL_ANE) != 0u && (flgl & ASI_ACPI_AWFL_ANE) != 0u)
+        allowed |= ASI_ACPI_AWFL_ANE;
+
+    /* USB-C Port 0 (XHC0) safety interlock: require FLGL_XHCI and live Port 0 handoff or
+     * verified cable-free standalone mode. */
+    if ((flgl & ASI_EL2_FLGL_XHCI) != 0u &&
+        ((scap & SENR_CAP_XHC0_LIVE) != 0u ||
+         ((scap & SENR_CAP_VUART_PL011) == 0u &&
+          ((scap & SENR_CAP_STANDALONE_XHC0) != 0u ||
+           ((requested & ASI_ACPI_AWFL_XHC0) != 0u && (flgl & ASI_EL2_FLGL_STANDALONE) != 0u))))) {
+        allowed |= ASI_ACPI_AWFL_XHC0;
+    }
+
+    /* USB-C Port 1 (XHC1) safety interlock: require FLGL_XHCI and explicit EL2 confirmation
+     * via SENR_CAP_XHC1_LIVE (SCAP bit 12 = 0x1000) that Port 1 is handed off (untethered
+     * or tethered on another port). When Port 1 is the active VLink tether, SCAP bit 12 = 0
+     * keeps AWFL bit 15 clear so XHC1._STA returns 0x00 with zero Device Manager error. */
+    if ((flgl & ASI_EL2_FLGL_XHCI) != 0u && (scap & SENR_CAP_XHC1_LIVE) != 0u) {
+        allowed |= ASI_ACPI_AWFL_XHC1;
+    }
+
+    return allowed;
 }

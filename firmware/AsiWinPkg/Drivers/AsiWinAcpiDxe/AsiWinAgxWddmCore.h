@@ -49,6 +49,7 @@
 #define ASI_HV_WIN_AGX_G16_EXT_ARG_L2    0ULL
 #define ASI_HV_WIN_AGX_G16_EXT_ARG_PMP   1ULL
 #define ASI_HV_WIN_AGX_G16_EXT_ARG_DESC  2ULL
+#define ASI_HV_WIN_AGX_G16_EXT_ARG_DCP   3ULL
 
 /* "AGG1" EL2 metadata info header constants */
 #define ASI_AGX_INFO_MAGIC               0x31474741U /* "AGG1" */
@@ -142,6 +143,24 @@
 
 #define ASI_AGX_T8132_GFX_ASC_GSIV       718U
 #define ASI_AGX_T8132_SGX_GSIV           714U
+
+/* Verified Mac16,13 (T8132 / M4) internal DCP MMIO windows in exact Glass-m4
+ * enum asi_direct_role order (disp-0, disp-1, dart-disp0, dart-dcp, disp-2, disp-3, disp-4). */
+#define ASI_AGX_T8132_DCP_DISP0_BASE       0x308000000ULL
+#define ASI_AGX_T8132_DCP_DISP0_SIZE       0x000C20000ULL
+#define ASI_AGX_T8132_DCP_DISP1_BASE       0x30A240000ULL
+#define ASI_AGX_T8132_DCP_DISP1_SIZE       0x000010000ULL
+#define ASI_AGX_T8132_DCP_DISP0_DART_BASE  0x30A300000ULL
+#define ASI_AGX_T8132_DCP_DISP0_DART_SIZE  0x00000C000ULL
+#define ASI_AGX_T8132_DCP_DART_BASE        0x30A340000ULL
+#define ASI_AGX_T8132_DCP_DART_SIZE        0x000020000ULL
+#define ASI_AGX_T8132_DCP_DISP2_BASE       0x30A3A8000ULL
+#define ASI_AGX_T8132_DCP_DISP2_SIZE       0x000004000ULL
+#define ASI_AGX_T8132_DCP_DISP3_BASE       0x30A800000ULL
+#define ASI_AGX_T8132_DCP_DISP3_SIZE       0x000800000ULL
+#define ASI_AGX_T8132_DCP_DISP4_BASE       0x382800000ULL
+#define ASI_AGX_T8132_DCP_DISP4_SIZE       0x0000BC000ULL
+#define ASI_AGX_T8132_DCP_WINDOW_COUNT     7U
 
 /* ---- Authenticated GPU Backing Pool ("AGBP") ABI v1 (matches Glass agxw_backing_pool.h) ---- */
 #define ASI_AGBP_V1_SIGNATURE            0x50424741U /* "AGBP" */
@@ -356,6 +375,7 @@ typedef struct {
   uint64_t                shared_l2_base;                    /* 4th UAT carveout: gfx-shared-l2-region */
   uint64_t                shared_l2_size;
   uint32_t                gfx_asc_gsiv;                      /* IRQ [0]: GFX-ASC SPI (718 on T8132) */
+  uint32_t                include_dcp_windows;               /* Non-zero (T8132): append 7 internal DCP NonCacheable RW windows */
 } asi_agx_g16_wddm_ssdt_cfg_t;
 
 /* Pure IEEE 802.3 zlib CRC-32 (reflected polynomial 0xEDB88320). */

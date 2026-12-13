@@ -34,7 +34,7 @@ static uint32_t sleep_sample_discharge_mw(const apple_sleep_batt_sample_t *batt)
     if (batt == NULL || !batt->valid || batt->ac_online) {
         return 0u;
     }
-    if (batt->rate_mw < 0) {
+    if (batt->rate_mw < 0 && batt->rate_mw != INT32_MIN) {
         return sleep_abs_i32_to_u32(batt->rate_mw);
     }
     if (batt->current_ma < 0) {

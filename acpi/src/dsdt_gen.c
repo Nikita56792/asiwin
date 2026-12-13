@@ -180,7 +180,7 @@ static void w_cpu_cpc(asl_writer *w, uint32_t cpu_uid, uint64_t cppc_base,
     w_puts(w, "                        "); w_dec(w, c->nominal_perf); w_puts(w, ",\n");
     w_puts(w, "                        "); w_dec(w, low_nl);          w_puts(w, ",\n");
     w_puts(w, "                        "); w_dec(w, c->lowest_perf);  w_puts(w, ",\n");
-    w_cpc_reg(w, 0x00u, 0ULL, 0u, true);                                                        /* [6]  GuaranteedPerformance */
+    w_cpc_reg(w, 0x00u, 0ULL, 0u, true);                                                        /* [6]  GuaranteedPerformance (NULL: prevents fxppm.sys E-core P-state hang on M4) */
     w_cpc_reg(w, 0x20u, slot + ASI_EL2_CPPC_REG_DESIRED_PERF, 0x03u, true);                     /* [7]  DesiredPerformance */
     w_cpc_reg(w, 0x20u, slot + ASI_EL2_CPPC_REG_MIN_PERF, 0x03u, true);                         /* [8]  MinimumPerformance */
     w_cpc_reg(w, 0x20u, slot + ASI_EL2_CPPC_REG_MAX_PERF, 0x03u, true);                         /* [9]  MaximumPerformance */
@@ -194,7 +194,7 @@ static void w_cpu_cpc(asl_writer *w, uint32_t cpu_uid, uint64_t cppc_base,
     w_puts(w, "                        0,\n");                                                  /* [17] AutonomousSelectionEnable */
     w_cpc_reg(w, 0x00u, 0ULL, 0u, true);                                                        /* [18] AutonomousActivityWindow */
     w_cpc_reg(w, 0x00u, 0ULL, 0u, true);                                                        /* [19] EnergyPerformancePreference */
-    w_puts(w, "                        "); w_dec(w, c->nominal_perf); w_puts(w, ",\n");         /* [20] ReferencePerformance */
+    w_puts(w, "                        "); w_dec(w, c->nominal_perf); w_puts(w, ",\n");         /* [20] ReferencePerformance (matches EL2 ref_counter units) */
     w_puts(w, "                        "); w_dec(w, low_freq);        w_puts(w, ",\n");         /* [21] LowestFrequency (MHz) */
     w_puts(w, "                        "); w_dec(w, nom_freq);        w_puts(w, "\n");          /* [22] NominalFrequency (MHz) */
     w_puts(w, "                    })\n");
@@ -203,24 +203,32 @@ static void w_cpu_cpc(asl_writer *w, uint32_t cpu_uid, uint64_t cppc_base,
 static void w_sb_osc(asl_writer *w, bool cppc_enabled)
 {
     /* ACPI 6.5 Section 6.2.11.2 Platform-Wide OSPM Capabilities (\_SB._OSC).
-     * Patchable CPPF DWord ("CPP1" = 0x43505031 active, "CPP0" = 0x43505030 masked) allows
-     * AsiWinAcpiDxe to gracefully disable CPPC negotiation if booted on a legacy m1n1 without
-     * the 0xF4009000 CPPC v3 feedback page, while defaulting to active on Wave 32 m1n1. */
+     *   - Clear DWORD1 status bits 1..4 (CDW1 &= 0xFFFFFFE1), keep Query bit 0
+     *   - Grant Platform-Coordinated _LPI (bit 7), _PR3 (bit 2), GED (bit 17),
+     *     CPPC (bit 5), CPPC v2 (bit 6), and Flexible Address Space (bit 14)
+     *     via CDW2 &= 0xFFFFFEFF (masking only OS-Initiated LPI bit 8).
+     *   - Patchable CPPF DWord ("CPP1" = 0x43505031 active, "CPP0" = 0x43505030 masked) allows
+     *     AsiWinAcpiDxe to gracefully disable CPPC negotiation on legacy m1n1 without 0xF4009000. */
     w_puts(w, "        Name (CPPF, ");
     w_hex(w, cppc_enabled ? ASI_EL2_CPPC_FLAG_ENABLED : ASI_EL2_CPPC_FLAG_DISABLED, 8);
     w_puts(w, ")\n");
     w_puts(w, "        Method (_OSC, 4, Serialized)\n");
     w_puts(w, "        {\n");
+    w_puts(w, "            If (SizeOf (Arg3) < 8)\n");
+    w_puts(w, "            {\n");
+    w_puts(w, "                Return (Arg3)\n");
+    w_puts(w, "            }\n");
     w_puts(w, "            CreateDWordField (Arg3, 0, CDW1)\n");
+    w_puts(w, "            CreateDWordField (Arg3, 4, CDW2)\n");
     w_puts(w, "            If (Arg0 == ToUUID (\"0811B06E-4A27-44F9-8D60-3CBBC22E7B48\"))\n");
     w_puts(w, "            {\n");
+    w_puts(w, "                CDW1 &= 0xFFFFFFE1\n");
     w_puts(w, "                If (Arg1 != 1)\n");
     w_puts(w, "                {\n");
     w_puts(w, "                    CDW1 |= 0x08\n");
     w_puts(w, "                }\n");
-    w_puts(w, "                ElseIf (SizeOf (Arg3) >= 8)\n");
+    w_puts(w, "                Else\n");
     w_puts(w, "                {\n");
-    w_puts(w, "                    CreateDWordField (Arg3, 4, CDW2)\n");
     w_puts(w, "                    Local0 = CDW2\n");
     w_puts(w, "                    CDW2 &= 0xFFFFFEFF\n");
     w_puts(w, "                    If (CPPF != 0x43505031)\n");
@@ -230,6 +238,15 @@ static void w_sb_osc(asl_writer *w, bool cppc_enabled)
     w_puts(w, "                    If (Local0 != CDW2)\n");
     w_puts(w, "                    {\n");
     w_puts(w, "                        CDW1 |= 0x10\n");
+    w_puts(w, "                    }\n");
+    w_puts(w, "                    If (SizeOf (Arg3) >= 12)\n");
+    w_puts(w, "                    {\n");
+    w_puts(w, "                        CreateDWordField (Arg3, 8, CDW3)\n");
+    w_puts(w, "                        If (CDW3 != 0)\n");
+    w_puts(w, "                        {\n");
+    w_puts(w, "                            CDW1 |= 0x10\n");
+    w_puts(w, "                            CDW3 = 0\n");
+    w_puts(w, "                        }\n");
     w_puts(w, "                    }\n");
     w_puts(w, "                }\n");
     w_puts(w, "            }\n");
@@ -705,8 +722,7 @@ int64_t asi_build_dsdt_asl(char *buf, size_t cap, const asi_soc_topology *topo)
         w_puts(&w, "        }\n\n");
     }
 
-    /* Platform-Wide OSPM Capabilities (\_SB._OSC): grants CPPC v2/v3 (bits 5/6/12/14)
-     * and Platform-Coordinated LPI (bit 7), while masking OS-Initiated LPI (bit 8). */
+    /* Platform-Wide OSPM Capabilities (\_SB._OSC): grants CPPC/CPPCv2/FlexibleAddrSpace (0x4060). */
     if (topo->enable_s0ix || topo->enable_cppc) {
         w_sb_osc(&w, topo->enable_cppc);
     }
@@ -763,7 +779,9 @@ int64_t asi_build_dsdt_asl(char *buf, size_t cap, const asi_soc_topology *topo)
             w_puts(&w, " }\n");
         }
         w_puts(&w, "            })\n");
-        w_puts(&w, "            Method (_STA, 0, NotSerialized) { Return (0x0F) }\n");
+        w_puts(&w, "            Method (_STA, 0, NotSerialized) { Return (");
+        w_puts(&w, topo->uart.disabled ? "0x00" : "0x0F");
+        w_puts(&w, ") }\n");
         w_puts(&w, "        }\n");
     }
 

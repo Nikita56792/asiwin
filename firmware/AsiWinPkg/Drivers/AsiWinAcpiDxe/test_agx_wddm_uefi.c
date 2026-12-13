@@ -1446,8 +1446,8 @@ test_g16_wddm_ssdt_crs (
   )
 {
   asi_agx_g16_wddm_ssdt_cfg_t  cfg;
-  uint8_t                      aml[1024];
-  uint8_t                      cm_list[512];
+  uint8_t                      aml[2048];
+  uint8_t                      cm_list[1024];
   size_t                       cm_len    = 0;
   size_t                       mem_cnt   = 0;
   size_t                       irq_cnt   = 0;
@@ -1554,6 +1554,61 @@ test_g16_wddm_ssdt_crs (
       );
   }
 #endif
+
+  /* Case 2b: T8132 G16G + 7 internal DCP windows (15-res 2-seg & 16-res 3-seg) */
+  for (int with_shared_ro = 0; with_shared_ro <= 1; with_shared_ro++) {
+    size_t  expect_mem = with_shared_ro ? 16U : 15U;
+
+    memset (&cfg, 0, sizeof (cfg));
+    cfg.chip_id             = ASI_AGX_T8132_CHIP_ID;
+    fill_sample_t8132_carveouts (cfg.carveouts, with_shared_ro != 0);
+    cfg.shared_l2_base      = UINT64_C (0x103FFF74000);
+    cfg.shared_l2_size      = UINT64_C (0x4000);
+    cfg.gfx_asc_gsiv        = ASI_AGX_T8132_GFX_ASC_GSIV;
+    cfg.include_dcp_windows = 1U;
+
+    len = asi_agx_build_g16_wddm_ssdt (aml, sizeof (aml), &cfg);
+    check (len > 36 && len < (int64_t)sizeof (aml), "T8132AGX G16G+DCP SSDT builds");
+    maybe_dump_file (
+      dump_dir,
+      with_shared_ro ? "ssdt_t8132_16res_dcp.aml" : "ssdt_t8132_15res_dcp.aml",
+      aml,
+      (size_t)len
+      );
+    check (
+      parse_g16_ssdt_to_cm_list (
+        aml, (size_t)len, "T8132AGX", "APG28132",
+        cm_list, sizeof (cm_list), &cm_len, &mem_cnt, &irq_cnt, &gsiv, &irq_flags
+        ) &&
+      mem_cnt == expect_mem && irq_cnt == 1U && gsiv == ASI_AGX_T8132_GFX_ASC_GSIV,
+      "T8132AGX G16G+DCP SSDT parses cleanly (15/16 mem + 1 IRQ)"
+      );
+#ifdef ASI_TEST_GLASS_M4
+    {
+      struct agxw_unified_resource     walked[AGXW_UNIFIED_RESOURCES];
+      struct agxw_unified_walk_report  report;
+      struct agxw_unified_inventory    inv;
+      size_t                           w_mem = 0;
+      size_t                           w_irq = 0;
+
+      check (
+        agxw_g16_resource_walk (cm_list, cm_len, walked, &w_mem, &w_irq, &report) == 0 &&
+        w_mem == expect_mem && w_irq == 1U &&
+        agxw_g16_unified_resources (
+          AGXW_PROFILE_G16G, walked, w_mem, w_irq,
+          fake_g16_ram_overlap, (void *)&os_ram, &inv
+          ) == 0 &&
+        inv.display[0].start == ASI_AGX_T8132_DCP_DISP0_BASE &&
+        inv.display[0].length == ASI_AGX_T8132_DCP_DISP0_SIZE &&
+        inv.display[2].start == ASI_AGX_T8132_DCP_DISP0_DART_BASE &&
+        inv.display[3].start == ASI_AGX_T8132_DCP_DART_BASE &&
+        inv.display[5].start == ASI_AGX_T8132_DCP_DISP3_BASE &&
+        inv.display[6].start == ASI_AGX_T8132_DCP_DISP4_BASE,
+        "Glass-m4 agxw_g16_unified_resources(G16G) admits exact 15/16-resource T8132 SSDT+DCP"
+        );
+    }
+#endif
+  }
 
   /* Case 3: T6040 (APG26040) and T6041 (APG26041) 9-resource layouts */
   {

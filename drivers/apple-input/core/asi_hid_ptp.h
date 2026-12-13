@@ -519,6 +519,19 @@ asi_status_t asi_trackpad_dims_parse_d9(const uint8_t *report, size_t length,
 asi_status_t asi_trackpad_axes_from_dims(const asi_trackpad_dims_t *dims,
                                          asi_trackpad_axes_t *out);
 
+/* Sane physical sensor coordinate limit for dynamic anti-wall auto-expand */
+#define ASI_PTP_AUTO_EXPAND_ABS_LIMIT  16384
+
+/*
+ * Dynamic anti-wall auto-expand guard: widens axes logical bounds to cover any
+ * valid confident raw finger coordinate within [-16384..+16384] when live 0xD9
+ * factory sensor dimensions have not yet arrived. Returns true if any bound
+ * was expanded.
+ */
+bool asi_ptp_axes_auto_expand(asi_trackpad_axes_t *axes,
+                              int32_t raw_x,
+                              int32_t raw_y);
+
 /* Build patched 586-byte Windows 11 Precision Touchpad HID Report Descriptor */
 asi_status_t asi_ptp_build_descriptor(const asi_trackpad_axes_t *axes,
                                       uint8_t *out_desc, size_t out_cap,

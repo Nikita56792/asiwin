@@ -29,16 +29,21 @@ DefinitionBlock ("DSDT.aml", "DSDT", 2, "APPLE", "T813210C", 0x8132)
         Name (CPPF, 0x43505031)
         Method (_OSC, 4, Serialized)
         {
+            If (SizeOf (Arg3) < 8)
+            {
+                Return (Arg3)
+            }
             CreateDWordField (Arg3, 0, CDW1)
+            CreateDWordField (Arg3, 4, CDW2)
             If (Arg0 == ToUUID ("0811B06E-4A27-44F9-8D60-3CBBC22E7B48"))
             {
+                CDW1 &= 0xFFFFFFE1
                 If (Arg1 != 1)
                 {
                     CDW1 |= 0x08
                 }
-                ElseIf (SizeOf (Arg3) >= 8)
+                Else
                 {
-                    CreateDWordField (Arg3, 4, CDW2)
                     Local0 = CDW2
                     CDW2 &= 0xFFFFFEFF
                     If (CPPF != 0x43505031)
@@ -48,6 +53,15 @@ DefinitionBlock ("DSDT.aml", "DSDT", 2, "APPLE", "T813210C", 0x8132)
                     If (Local0 != CDW2)
                     {
                         CDW1 |= 0x10
+                    }
+                    If (SizeOf (Arg3) >= 12)
+                    {
+                        CreateDWordField (Arg3, 8, CDW3)
+                        If (CDW3 != 0)
+                        {
+                            CDW1 |= 0x10
+                            CDW3 = 0
+                        }
                     }
                 }
             }
@@ -729,7 +743,7 @@ DefinitionBlock ("DSDT.aml", "DSDT", 2, "APPLE", "T813210C", 0x8132)
                     0x0000000000004000)
                 Interrupt (ResourceConsumer, Level, ActiveHigh, Exclusive) { 713 }
             })
-            Method (_STA, 0, NotSerialized) { Return (0x0F) }
+            Method (_STA, 0, NotSerialized) { Return (0x00) }
         }
 
         Device (PCI0)
@@ -843,7 +857,14 @@ DefinitionBlock ("DSDT.aml", "DSDT", 2, "APPLE", "T813210C", 0x8132)
                     0x0000000000010000)
                 Interrupt (ResourceConsumer, Level, ActiveHigh, Exclusive) { 704 }
             })
-            Method (_STA, 0, NotSerialized) { Return (0x0F) }
+            Method (_STA, 0, NotSerialized)
+            {
+                If ((\_SB.AWFL & 0x00008000) == 0)
+                {
+                    Return (0x00)
+                }
+                Return (0x0F)
+            }
         }
 
         Device (AINP)
@@ -1310,7 +1331,14 @@ DefinitionBlock ("DSDT.aml", "DSDT", 2, "APPLE", "T813210C", 0x8132)
                     0x0000000000000000,
                     0x0000000000040000)
             })
-            Method (_STA, 0, NotSerialized) { Return (0x0F) }
+            Method (_STA, 0, NotSerialized)
+            {
+                If ((\_SB.AWFL & 0x00100000) == 0)
+                {
+                    Return (0x00)
+                }
+                Return (0x0F)
+            }
         }
 
         Device (MED0)
@@ -1451,6 +1479,12 @@ DefinitionBlock ("DSDT.aml", "DSDT", 2, "APPLE", "T813210C", 0x8132)
                     0x0000000380727FFF,
                     0x0000000000000000,
                     0x0000000000004000)
+                QWordMemory (ResourceConsumer, PosDecode, MinFixed, MaxFixed, NonCacheable, ReadWrite,
+                    0x0000000000000000,
+                    0x0000000501850000,
+                    0x0000000501FFFFFF,
+                    0x0000000000000000,
+                    0x00000000007B0000)
                 Interrupt (ResourceConsumer, Level, ActiveHigh, Exclusive) { 722 }
             })
             Method (_STA, 0, NotSerialized)

@@ -341,6 +341,7 @@ static const asi_soc_topology profiles[] = {
             .bit_width      = 32u,
             .hid            = "APPL8900",
             .namespace_path = "\\_SB.COM0",
+            .disabled       = 1u, /* Hide ghost S5L UART0 (COM0._STA=0x00); EL2 VUART0 PL011 unaffected */
         },
         .nstubs          = 12u,
         .stubs           = {
@@ -349,10 +350,12 @@ static const asi_soc_topology profiles[] = {
               .mmio_base = 0x402280000ULL, .mmio_size = 0x10000ULL,
               .irq = ASI_GIC_PLAT_XHCI0_SPI, .awfl_mask = ASI_ACPI_AWFL_XHC0,
               .cca = 1u, .enabled = 0u },
-            /* USB-C Port 1 DWC3 xHCI (live Mac16,13 usb-drd1: AIC3 1341..1344 -> SPI 704..707) */
+            /* USB-C Port 1 DWC3 xHCI (live Mac16,13 usb-drd1: AIC3 1341..1344 -> SPI 704..707;
+             * gated on AWFL bit 15 driven by EL2 SENR_CAP_XHC1_LIVE so Port 1 VLink tether stays clean) */
             { .name = "XHC1", .hid = "PNP0D10", .cid = NULL, .uid = 1,
               .mmio_base = 0x40A280000ULL, .mmio_size = 0x10000ULL,
-              .irq = ASI_GIC_PLAT_XHCI1_SPI, .cca = 1u, .enabled = 1u },
+              .irq = ASI_GIC_PLAT_XHCI1_SPI, .awfl_mask = ASI_ACPI_AWFL_XHC1,
+              .cca = 1u, .enabled = 0u },
             /* DockChannel MTP Keyboard/Trackpad (APPL0004: irq=reg[1], cfg=reg[2], data=reg[3], mtp asc; AIC3 1093 -> SPI 723) */
             { .name = "AINP", .hid = "APPL0004", .cid = NULL, .uid = 0,
               .mmio_base  = 0x394B14000ULL, .mmio_size  = 0x4000ULL,
@@ -468,7 +471,11 @@ static const asi_soc_topology profiles[] = {
             },
         },
         /* Opt-in Apple Neural Engine (ANE0: /arm-io/ane + /arm-io/dart-ane from live Mac16,13 ADT).
-         * ANE reg[0] trimmed to 0x1800000 [0x500000000..0x5017FFFFF] so dart-ane reg[0..3] are non-overlapping.
+         * ANE reg[0] split cleanly around dart-ane [0x501800000..0x50184FFFF]:
+         *   BAR0: lower engine [0x500000000..0x5017FFFFF] (RVBAR + ASC wrapper + mailbox)
+         *   BAR1..4: dart-ane reg[0..3] (DARTLLT/DARTBRD/DARTBWR/DAPFLLT)
+         *   BAR5: /arm-io/ane reg[2] (PMGR perf, EL2 zero-stubbed)
+         *   BAR6: upper engine [0x501850000..0x501FFFFFF] (Scratch/Doorbell/IRQ/CE/Telemetry)
          * SPI 722 remaps AIC3 629 outside MSI [512..703].
          * Gated behind opt-in AWFL bit 23 (ASI_ACPI_AWFL_ANE, default 0 -> _STA = 0x00). */
         .ane             = {
@@ -480,14 +487,15 @@ static const asi_soc_topology profiles[] = {
             .cid       = "APPL000F",
             .uid       = 0u,
             .awfl_mask = ASI_ACPI_AWFL_ANE,
-            .nbars     = 6u,
+            .nbars     = 7u,
             .bars      = {
-                { 0x500000000ULL, 0x01800000ULL }, /* [0] /arm-io/ane reg[0] trimmed before dart-ane */
+                { 0x500000000ULL, 0x01800000ULL }, /* [0] /arm-io/ane reg[0] lower aperture before dart-ane */
                 { 0x501800000ULL, 0x0000C000ULL }, /* [1] /arm-io/dart-ane reg[0] (DARTLLT) */
                 { 0x501820000ULL, 0x0000C000ULL }, /* [2] /arm-io/dart-ane reg[1] (DARTBRD) */
                 { 0x501840000ULL, 0x0000C000ULL }, /* [3] /arm-io/dart-ane reg[2] (DARTBWR) */
                 { 0x501810000ULL, 0x00004000ULL }, /* [4] /arm-io/dart-ane reg[3] (DAPFLLT) */
                 { 0x380724000ULL, 0x00004000ULL }, /* [5] /arm-io/ane reg[2] (PMGR perf, EL2 zero-stubbed) */
+                { 0x501850000ULL, 0x007B0000ULL }, /* [6] /arm-io/ane reg[0] upper aperture (Scratch/DB/IRQ/CE/Telemetry) */
             },
             .nirqs     = 1u,
             .irqs      = {

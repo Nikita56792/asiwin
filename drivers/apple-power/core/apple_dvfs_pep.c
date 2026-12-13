@@ -18,10 +18,13 @@ static const apple_soc_dvfs_profile_t g_soc_profiles[] = {
         .soc_name           = "Apple M4 Max (T6041)",
         .cluster_count      = 3u,
         .total_cores        = 16u,
-        .uses_desired2      = false,
-        .uses_m2_apsc_bit   = true,
-        .skip_misc_440f8    = true, /* T604x SErrors on 0x440f8 write */
-        .has_active_cooling = true,
+        .uses_desired2         = false,
+        .uses_m2_apsc_bit      = true,
+        .skip_misc_440f8       = true, /* T604x SErrors on 0x440f8 write */
+        .preserve_fw_ctrl_bits = true, /* M4 family: preserve firmware BIT(23)/BIT(42) */
+        .step_up_only          = true, /* PR #90: ramp up +1 P-state at a time; jump directly down */
+        .boot_cpu_idx          = 0u,
+        .has_active_cooling    = true,
         .default_fan_count  = 2u,
         .clusters = {
             {
@@ -47,11 +50,14 @@ static const apple_soc_dvfs_profile_t g_soc_profiles[] = {
         .soc_name           = "Apple M4 Pro (T6040)",
         .cluster_count      = 3u,
         .total_cores        = 14u,
-        .uses_desired2      = false,
-        .uses_m2_apsc_bit   = true,
-        .skip_misc_440f8    = true,
-        .has_active_cooling = true,
-        .default_fan_count  = 2u,
+        .uses_desired2         = false,
+        .uses_m2_apsc_bit      = true,
+        .skip_misc_440f8       = true,
+        .preserve_fw_ctrl_bits = true,
+        .step_up_only          = true,
+        .boot_cpu_idx          = 0u,
+        .has_active_cooling    = true,
+        .default_fan_count     = 2u,
         .clusters = {
             {
                 "ECPU0", APPLE_CLUSTER_E0_BASE, 4u, false, 1u, 10u, 1u, 10u, 700u, 2890u, 10u,
@@ -76,11 +82,14 @@ static const apple_soc_dvfs_profile_t g_soc_profiles[] = {
         .soc_name           = "Apple M4 (T8132)",
         .cluster_count      = 2u,
         .total_cores        = 10u,
-        .uses_desired2      = false,
-        .uses_m2_apsc_bit   = true,
-        .skip_misc_440f8    = true,
-        .has_active_cooling = false,
-        .default_fan_count  = 0u,
+        .uses_desired2         = false,
+        .uses_m2_apsc_bit      = true,
+        .skip_misc_440f8       = true,
+        .preserve_fw_ctrl_bits = true,
+        .step_up_only          = true,
+        .boot_cpu_idx          = 6u, /* T8132 boots on P0 (_UID=6): Win CPU 0=P0, 1..6=E0..E5, 7..9=P1..P3 */
+        .has_active_cooling    = false,
+        .default_fan_count     = 0u,
         .clusters = {
             {
                 /* Exact Mac16,13 T8132 live ADT /arm-io/pmgr voltage-states1-sram:
@@ -106,11 +115,14 @@ static const apple_soc_dvfs_profile_t g_soc_profiles[] = {
         .soc_name           = "Apple M2 (T8112 / Air J413)",
         .cluster_count      = 2u,
         .total_cores        = 8u,
-        .uses_desired2      = false,
-        .uses_m2_apsc_bit   = true,
-        .skip_misc_440f8    = false,
-        .has_active_cooling = false,
-        .default_fan_count  = 0u,
+        .uses_desired2         = false,
+        .uses_m2_apsc_bit      = true,
+        .skip_misc_440f8       = false,
+        .preserve_fw_ctrl_bits = false,
+        .step_up_only          = false,
+        .boot_cpu_idx          = 0u,
+        .has_active_cooling    = false,
+        .default_fan_count     = 0u,
         .clusters = {
             {
                 /* Exact Mac14,2 T8112 live ADT voltage-states1-sram: ONLY 7 ECPU P-states (P1..P7).
@@ -134,11 +146,14 @@ static const apple_soc_dvfs_profile_t g_soc_profiles[] = {
         .soc_name           = "Apple M2 Pro (T6020)",
         .cluster_count      = 3u,
         .total_cores        = 12u,
-        .uses_desired2      = false,
-        .uses_m2_apsc_bit   = true,
-        .skip_misc_440f8    = false,
-        .has_active_cooling = true,
-        .default_fan_count  = 2u,
+        .uses_desired2         = false,
+        .uses_m2_apsc_bit      = true,
+        .skip_misc_440f8       = false,
+        .preserve_fw_ctrl_bits = false,
+        .step_up_only          = false,
+        .boot_cpu_idx          = 0u,
+        .has_active_cooling    = true,
+        .default_fan_count     = 2u,
         .clusters = {
             {
                 "ECPU0", APPLE_CLUSTER_E0_BASE, 4u, false, 1u, 7u,  1u, 7u,  600u, 2424u, 7u,
@@ -163,11 +178,14 @@ static const apple_soc_dvfs_profile_t g_soc_profiles[] = {
         .soc_name           = "Apple M2 Max (T6021)",
         .cluster_count      = 3u,
         .total_cores        = 12u,
-        .uses_desired2      = false,
-        .uses_m2_apsc_bit   = true,
-        .skip_misc_440f8    = false,
-        .has_active_cooling = true,
-        .default_fan_count  = 2u,
+        .uses_desired2         = false,
+        .uses_m2_apsc_bit      = true,
+        .skip_misc_440f8       = false,
+        .preserve_fw_ctrl_bits = false,
+        .step_up_only          = false,
+        .boot_cpu_idx          = 0u,
+        .has_active_cooling    = true,
+        .default_fan_count     = 2u,
         .clusters = {
             {
                 "ECPU0", APPLE_CLUSTER_E0_BASE, 4u, false, 1u, 7u,  1u, 7u,  600u, 2424u, 7u,
@@ -192,10 +210,13 @@ static const apple_soc_dvfs_profile_t g_soc_profiles[] = {
         .soc_name           = "Apple M1 (T8103)",
         .cluster_count      = 2u,
         .total_cores        = 8u,
-        .uses_desired2      = true,  /* M1 requires both DESIRED1 and DESIRED2 */
-        .uses_m2_apsc_bit   = false, /* M1 uses BIT(22) */
-        .skip_misc_440f8    = false,
-        .has_active_cooling = false,
+        .uses_desired2         = true,  /* M1 requires both DESIRED1 and DESIRED2 */
+        .uses_m2_apsc_bit      = false, /* M1 uses BIT(22) */
+        .skip_misc_440f8       = false,
+        .preserve_fw_ctrl_bits = false,
+        .step_up_only          = false,
+        .boot_cpu_idx          = 0u,
+        .has_active_cooling    = false,
         .default_fan_count  = 0u,
         .clusters = {
             {
@@ -326,6 +347,66 @@ static apple_dvfs_status_t dvfs_poll_clear(const apple_dvfs_pep_t *pep,
     }
 }
 
+static uint32_t dvfs_snap_unskipped_pstate(const apple_cluster_desc_t *desc,
+                                           uint32_t skip_state_mask,
+                                           uint32_t pstate,
+                                           bool round_down_only)
+{
+    if (desc == NULL) {
+        return 1u;
+    }
+    if (pstate < desc->min_pstate) {
+        pstate = desc->min_pstate;
+    }
+    if (pstate > desc->max_pstate) {
+        pstate = desc->max_pstate;
+    }
+    if (skip_state_mask == 0u || pstate >= 32u || (skip_state_mask & (1u << pstate)) == 0u) {
+        return pstate;
+    }
+
+    uint32_t down = pstate;
+    while (down > desc->min_pstate && down < 32u && (skip_state_mask & (1u << down)) != 0u) {
+        down--;
+    }
+    if (down < 32u && (skip_state_mask & (1u << down)) == 0u) {
+        return down;
+    }
+    if (!round_down_only) {
+        uint32_t up = pstate;
+        while (up < desc->max_pstate && up < 32u && (skip_state_mask & (1u << up)) != 0u) {
+            up++;
+        }
+        if (up < 32u && (skip_state_mask & (1u << up)) == 0u) {
+            return up;
+        }
+    }
+    return desc->min_pstate;
+}
+
+static bool dvfs_aggregate_active_siblings_pct(const apple_cluster_state_t *cl, uint32_t *out_pct)
+{
+    if (cl == NULL || out_pct == NULL) {
+        return false;
+    }
+    uint32_t active_voters = cl->active_core_mask & cl->core_desired_mask;
+    if (active_voters == 0u) {
+        return false;
+    }
+
+    uint32_t max_pct = 0u;
+    uint32_t limit = (cl->desc.core_count < APPLE_DVFS_MAX_CORES_PER_CLUSTER)
+                         ? cl->desc.core_count
+                         : APPLE_DVFS_MAX_CORES_PER_CLUSTER;
+    for (uint32_t c = 0u; c < limit; c++) {
+        if ((active_voters & (1u << c)) != 0u && cl->core_desired_perf_pct[c] > max_pct) {
+            max_pct = cl->core_desired_perf_pct[c];
+        }
+    }
+    *out_pct = max_pct;
+    return true;
+}
+
 static apple_dvfs_status_t dvfs_program_pstate(apple_dvfs_pep_t *pep,
                                                uint32_t cluster_idx,
                                                uint32_t pstate)
@@ -333,6 +414,12 @@ static apple_dvfs_status_t dvfs_program_pstate(apple_dvfs_pep_t *pep,
     apple_cluster_state_t *cl = &pep->clusters[cluster_idx];
     if (pstate < cl->desc.min_pstate || pstate > cl->desc.max_pstate) {
         return APPLE_DVFS_ERR_RANGE;
+    }
+    if (pstate < 32u && (cl->skip_state_mask & (1u << pstate)) != 0u) {
+        return APPLE_DVFS_ERR_RANGE;
+    }
+    if (cl->faulted) {
+        return APPLE_DVFS_ERR_HW_FAULT;
     }
 
     if (!cl->mmio_available) {
@@ -344,35 +431,69 @@ static apple_dvfs_status_t dvfs_program_pstate(apple_dvfs_pep_t *pep,
         return APPLE_DVFS_OK;
     }
 
-    uint64_t val = pep->ops.read64(pep->ops.ctx, cluster_idx, APPLE_CLUSTER_PSTATE_OFF);
-    if (dvfs_extract_pstate(val) == pstate && (val & APPLE_CLUSTER_PSTATE_BUSY) == 0ULL) {
-        cl->current_pstate = pstate;
-        return APPLE_DVFS_OK;
-    }
-
-    if (pep->profile.uses_desired2) {
-        val &= ~APPLE_CLUSTER_PSTATE_DESIRED2_MASK;
-        val |= (((uint64_t)pstate << APPLE_CLUSTER_PSTATE_DESIRED2_SHIFT) &
-                APPLE_CLUSTER_PSTATE_DESIRED2_MASK);
-    }
-
-    val &= ~APPLE_CLUSTER_PSTATE_DESIRED1_MASK;
-    val |= APPLE_CLUSTER_PSTATE_SET |
-           (((uint64_t)pstate << APPLE_CLUSTER_PSTATE_DESIRED1_SHIFT) &
-            APPLE_CLUSTER_PSTATE_DESIRED1_MASK);
-
-    pep->ops.write64(pep->ops.ctx, cluster_idx, APPLE_CLUSTER_PSTATE_OFF, val);
-
+    /* PR #90: Always wait for any prior hardware transition BUSY to clear before encoding. */
     apple_dvfs_status_t st = dvfs_poll_clear(pep, cluster_idx,
                                              APPLE_CLUSTER_PSTATE_OFF,
                                              APPLE_CLUSTER_PSTATE_BUSY,
                                              APPLE_DVFS_SWITCH_TIMEOUT_US);
     if (st != APPLE_DVFS_OK) {
+        cl->faulted = true;
         return st;
     }
 
-    cl->current_pstate = pstate;
-    cl->transition_count++;
+    uint64_t reg = pep->ops.read64(pep->ops.ctx, cluster_idx, APPLE_CLUSTER_PSTATE_OFF);
+    uint32_t cur_ps = dvfs_extract_pstate(reg);
+    if (cur_ps == pstate) {
+        cl->current_pstate = pstate;
+        return APPLE_DVFS_OK;
+    }
+
+    for (uint32_t steps = 0u; cur_ps != pstate && steps <= APPLE_DVFS_MAX_PSTATES; steps++) {
+        uint32_t next_ps = 0u;
+        if (!apple_dvfs_plan_next_step(pep, cluster_idx, cur_ps, pstate, &next_ps)) {
+            return APPLE_DVFS_ERR_RANGE;
+        }
+
+        uint64_t before_reg = reg;
+        uint64_t next_reg = before_reg;
+        if (pep->profile.uses_desired2) {
+            next_reg &= ~APPLE_CLUSTER_PSTATE_DESIRED2_MASK;
+            next_reg |= (((uint64_t)next_ps << APPLE_CLUSTER_PSTATE_DESIRED2_SHIFT) &
+                         APPLE_CLUSTER_PSTATE_DESIRED2_MASK);
+        }
+
+        next_reg &= ~APPLE_CLUSTER_PSTATE_DESIRED1_MASK;
+        next_reg |= APPLE_CLUSTER_PSTATE_SET |
+                    (((uint64_t)next_ps << APPLE_CLUSTER_PSTATE_DESIRED1_SHIFT) &
+                     APPLE_CLUSTER_PSTATE_DESIRED1_MASK);
+
+        pep->ops.write64(pep->ops.ctx, cluster_idx, APPLE_CLUSTER_PSTATE_OFF, next_reg);
+
+        st = dvfs_poll_clear(pep, cluster_idx,
+                             APPLE_CLUSTER_PSTATE_OFF,
+                             APPLE_CLUSTER_PSTATE_BUSY,
+                             APPLE_DVFS_SWITCH_TIMEOUT_US);
+        if (st != APPLE_DVFS_OK) {
+            cl->faulted = true;
+            return st;
+        }
+
+        uint64_t after_reg = pep->ops.read64(pep->ops.ctx, cluster_idx, APPLE_CLUSTER_PSTATE_OFF);
+        if (!apple_dvfs_verify_pstate_readback(pep, before_reg, after_reg, next_ps)) {
+            cl->faulted = true;
+            return APPLE_DVFS_ERR_HW_FAULT;
+        }
+
+        reg = after_reg;
+        cur_ps = next_ps;
+        cl->current_pstate = cur_ps;
+        cl->transition_count++;
+    }
+
+    if (cur_ps != pstate) {
+        cl->faulted = true;
+        return APPLE_DVFS_ERR_HW_FAULT;
+    }
     return APPLE_DVFS_OK;
 }
 
@@ -391,7 +512,11 @@ static apple_dvfs_status_t dvfs_apply_effective_perf(apple_dvfs_pep_t *pep, uint
     }
 
     cl->effective_perf_pct = eff_pct;
-    cl->target_pstate = apple_dvfs_perf_pct_to_pstate(&cl->desc, eff_pct);
+    uint32_t raw_target = apple_dvfs_perf_pct_to_pstate(&cl->desc, eff_pct);
+    cl->target_pstate = dvfs_snap_unskipped_pstate(&cl->desc,
+                                                   cl->skip_state_mask,
+                                                   raw_target,
+                                                   eff_ceiling < 100u);
 
     if (cl->in_deep_idle) {
         /* Keep cluster parked at APSC P-state until a core wakes up. */
@@ -420,6 +545,10 @@ apple_soc_id_t apple_dvfs_detect_soc(uint32_t midr_part,
                                      uint32_t cluster_count,
                                      uint32_t cpu_count)
 {
+    /* M4 Pro (Brava Chop E=0x54, P=0x55) */
+    if (midr_part == 0x54u || midr_part == 0x55u) {
+        return APPLE_SOC_T6040;
+    }
     /* M4 Max / M4 Pro (Brava E=0x58, P=0x59) */
     if (midr_part == 0x58u || midr_part == 0x59u) {
         if (cpu_count > 0u && cpu_count <= 14u) {
@@ -516,6 +645,219 @@ uint32_t apple_dvfs_pstate_to_freq_mhz(const apple_cluster_desc_t *desc, uint32_
     return desc->min_freq_mhz + ((pstate - desc->min_pstate) * fspan) / span;
 }
 
+uint32_t apple_dvfs_mhz_to_pstate(const apple_cluster_desc_t *desc,
+                                  uint32_t skip_state_mask,
+                                  uint32_t freq_mhz)
+{
+    if (desc == NULL || desc->min_pstate == 0u || desc->max_pstate < desc->min_pstate) {
+        return 1u;
+    }
+    uint32_t lo = dvfs_snap_unskipped_pstate(desc, skip_state_mask, desc->min_pstate, false);
+    uint32_t hi = dvfs_snap_unskipped_pstate(desc, skip_state_mask, desc->max_pstate, true);
+    if (freq_mhz <= apple_dvfs_pstate_to_freq_mhz(desc, lo)) {
+        return lo;
+    }
+    if (freq_mhz >= apple_dvfs_pstate_to_freq_mhz(desc, hi)) {
+        return hi;
+    }
+
+    uint32_t best_state = lo;
+    uint32_t best_dist = 0xFFFFFFFFu;
+    uint32_t best_mhz = 0u;
+    for (uint32_t s = lo; s <= hi; s++) {
+        if (s < 32u && (skip_state_mask & (1u << s)) != 0u) {
+            continue;
+        }
+        uint32_t cur_mhz = apple_dvfs_pstate_to_freq_mhz(desc, s);
+        uint32_t dist = (cur_mhz >= freq_mhz) ? (cur_mhz - freq_mhz) : (freq_mhz - cur_mhz);
+        if (dist < best_dist || (dist == best_dist && cur_mhz > best_mhz)) {
+            best_dist = dist;
+            best_mhz = cur_mhz;
+            best_state = s;
+        }
+    }
+    return best_state;
+}
+
+bool apple_dvfs_plan_next_step(const apple_dvfs_pep_t *pep,
+                               uint32_t cluster_idx,
+                               uint32_t current_pstate,
+                               uint32_t target_pstate,
+                               uint32_t *out_next_pstate)
+{
+    if (pep == NULL || out_next_pstate == NULL || cluster_idx >= pep->profile.cluster_count) {
+        return false;
+    }
+    const apple_cluster_state_t *cl = &pep->clusters[cluster_idx];
+    if (cl->desc.min_pstate == 0u ||
+        target_pstate < cl->desc.min_pstate ||
+        target_pstate > cl->desc.max_pstate) {
+        return false;
+    }
+    if (target_pstate < 32u && (cl->skip_state_mask & (1u << target_pstate)) != 0u) {
+        return false;
+    }
+    if (current_pstate > APPLE_DVFS_MAX_PSTATES) {
+        return false;
+    }
+
+    if (current_pstate == target_pstate) {
+        *out_next_pstate = target_pstate;
+        return true;
+    }
+
+    if (pep->profile.step_up_only && target_pstate > current_pstate) {
+        uint32_t next = current_pstate + 1u;
+        if (next < cl->desc.min_pstate) {
+            next = cl->desc.min_pstate;
+        }
+        while (next < target_pstate && next < cl->desc.max_pstate && next < 32u &&
+               (cl->skip_state_mask & (1u << next)) != 0u) {
+            next++;
+        }
+        if (next > target_pstate) {
+            next = target_pstate;
+        }
+        *out_next_pstate = next;
+        return true;
+    }
+
+    *out_next_pstate = target_pstate;
+    return true;
+}
+
+bool apple_dvfs_verify_pstate_readback(const apple_dvfs_pep_t *pep,
+                                       uint64_t before_reg,
+                                       uint64_t after_reg,
+                                       uint32_t expected_pstate)
+{
+    if (pep == NULL) {
+        return false;
+    }
+    if ((after_reg & APPLE_CLUSTER_PSTATE_BUSY) != 0ULL) {
+        return false;
+    }
+    if (dvfs_extract_pstate(after_reg) != expected_pstate) {
+        return false;
+    }
+
+    uint64_t allowed = APPLE_CLUSTER_PSTATE_DESIRED1_MASK |
+                       APPLE_CLUSTER_PSTATE_SET |
+                       APPLE_CLUSTER_PSTATE_BUSY |
+                       APPLE_CLUSTER_PSTATE_APSC_BUSY;
+    if (pep->profile.uses_desired2) {
+        allowed |= APPLE_CLUSTER_PSTATE_DESIRED2_MASK;
+    }
+    if (((after_reg ^ before_reg) & ~allowed) != 0ULL) {
+        return false;
+    }
+    return true;
+}
+
+apple_dvfs_status_t apple_dvfs_apply_adt_opp_pairs(apple_dvfs_pep_t *pep,
+                                                   uint32_t cluster_idx,
+                                                   const uint32_t *raw_pairs,
+                                                   uint32_t pair_count)
+{
+    if (pep == NULL || !pep->initialized) {
+        return APPLE_DVFS_ERR_NOT_INIT;
+    }
+    if (cluster_idx >= pep->profile.cluster_count) {
+        return APPLE_DVFS_ERR_RANGE;
+    }
+    if (raw_pairs == NULL || pair_count < 2u || pair_count > APPLE_DVFS_MAX_PSTATES) {
+        return APPLE_DVFS_ERR_INVALID_ARG;
+    }
+
+    apple_cluster_state_t *cl = &pep->clusters[cluster_idx];
+    uint32_t state0 = cl->desc.min_pstate;
+    if (state0 == 0u || state0 > APPLE_DVFS_MAX_PSTATES) {
+        return APPLE_DVFS_ERR_RANGE;
+    }
+
+    uint32_t first_raw = raw_pairs[0];
+    if (first_raw == 0u) {
+        return APPLE_DVFS_ERR_INVALID_ARG;
+    }
+    /* CPU clocks sit between 100 MHz and 10 GHz: kHz <= 10^7, Hz > 10^7. */
+    bool is_hz = (first_raw > 10000000u);
+    uint32_t decoded[APPLE_DVFS_MAX_PSTATES];
+    uint32_t peak_mhz = 0u;
+
+    for (uint32_t i = 0u; i < pair_count; i++) {
+        uint32_t raw = raw_pairs[i * 2u];
+        uint32_t mhz = 0u;
+        if (is_hz) {
+            if (raw < 100000000u) {
+                return APPLE_DVFS_ERR_RANGE;
+            }
+            mhz = (raw + 500000u) / 1000000u;
+        } else {
+            if (raw < 100000u || raw > 10000000u) {
+                return APPLE_DVFS_ERR_RANGE;
+            }
+            mhz = (raw + 500u) / 1000u;
+        }
+        if (mhz < 100u || mhz > 10000u) {
+            return APPLE_DVFS_ERR_RANGE;
+        }
+        /* Allow small real dominated dips (e.g. P19 slightly < P18), reject wildly corrupt drops. */
+        if (i > 0u && mhz < (peak_mhz / 2u)) {
+            return APPLE_DVFS_ERR_RANGE;
+        }
+        if (mhz > peak_mhz) {
+            peak_mhz = mhz;
+        }
+        decoded[i] = mhz;
+    }
+
+    uint32_t adt_max = state0 + pair_count - 1u;
+    if (adt_max > APPLE_DVFS_MAX_PSTATES) {
+        adt_max = APPLE_DVFS_MAX_PSTATES;
+    }
+    uint32_t eff_min = cl->desc.min_pstate;
+    /* Cap max_pstate to the live ADT entry count (never exceed static or live silicon bounds). */
+    uint32_t eff_max = (adt_max < cl->desc.max_pstate) ? adt_max : cl->desc.max_pstate;
+    if (eff_max < eff_min) {
+        return APPLE_DVFS_ERR_RANGE;
+    }
+
+    uint32_t skip_mask = 0u;
+    uint32_t running_peak = 0u;
+    for (uint32_t ps = eff_min; ps <= eff_max; ps++) {
+        uint32_t mhz = decoded[ps - state0];
+        if (mhz <= running_peak) {
+            skip_mask |= (1u << ps);
+        } else {
+            running_peak = mhz;
+        }
+    }
+    while (eff_max > eff_min && (skip_mask & (1u << eff_max)) != 0u) {
+        skip_mask &= ~(1u << eff_max);
+        eff_max--;
+    }
+
+    uint32_t eff_count = eff_max - eff_min + 1u;
+    for (uint32_t i = 0u; i < APPLE_DVFS_MAX_PSTATES; i++) {
+        cl->desc.opp_freq_mhz[i] = (i < eff_count) ? decoded[i] : 0u;
+    }
+    cl->desc.max_pstate     = eff_max;
+    cl->desc.default_pstate = eff_max;
+    cl->desc.opp_count      = eff_count;
+    cl->desc.min_freq_mhz   = cl->desc.opp_freq_mhz[0];
+    cl->desc.max_freq_mhz   = cl->desc.opp_freq_mhz[eff_count - 1u];
+    cl->skip_state_mask     = skip_mask;
+    cl->adt_opp_applied     = true;
+
+    if (cl->target_pstate > eff_max ||
+        (cl->target_pstate < 32u && (skip_mask & (1u << cl->target_pstate)) != 0u) ||
+        cl->current_pstate > eff_max ||
+        (cl->current_pstate < 32u && (skip_mask & (1u << cl->current_pstate)) != 0u)) {
+        return dvfs_apply_effective_perf(pep, cluster_idx);
+    }
+    return APPLE_DVFS_OK;
+}
+
 static apple_dvfs_status_t dvfs_init_internal(apple_dvfs_pep_t *pep,
                                               apple_soc_id_t soc_id,
                                               const apple_dvfs_mmio_ops_t *ops,
@@ -566,12 +908,15 @@ static apple_dvfs_status_t dvfs_init_internal(apple_dvfs_pep_t *pep,
             continue;
         }
 
-        /* Detect warm handoff (m1n1 already initialized APSC + FIXED_FREQ_PLL) */
+        /* Detect warm handoff (m1n1 already initialized cluster DVFS / APSC) */
         uint64_t init_val = pep->ops.read64(pep->ops.ctx, i, APPLE_CLUSTER_PSTATE_OFF);
         uint32_t cur_ps = dvfs_extract_pstate(init_val);
-        bool apsc_running = ((init_val & apsc_dis_bit) == 0ULL) &&
-                            ((init_val & APPLE_CLUSTER_PSTATE_FIXED_FREQ_PLL) != 0ULL) &&
-                            (cur_ps >= cl->desc.min_pstate && cur_ps <= cl->desc.max_pstate);
+        bool pstate_valid = (cur_ps >= cl->desc.min_pstate && cur_ps <= cl->desc.max_pstate);
+        bool apsc_running = pep->profile.preserve_fw_ctrl_bits
+                                ? pstate_valid
+                                : (((init_val & apsc_dis_bit) == 0ULL) &&
+                                   ((init_val & APPLE_CLUSTER_PSTATE_FIXED_FREQ_PLL) != 0ULL) &&
+                                   pstate_valid);
 
         if (passive_attach) {
             /* Passive EL2 CPPC v3 coexistence: snapshot live hardware P-state without
@@ -607,17 +952,21 @@ static apple_dvfs_status_t dvfs_init_internal(apple_dvfs_pep_t *pep,
                 return st;
             }
 
-            /* 2. Enable APSC & fixed-frequency PLL relock in CLUSTER_PSTATE */
-            uint64_t val = pep->ops.read64(pep->ops.ctx, i, APPLE_CLUSTER_PSTATE_OFF);
-            val &= ~apsc_dis_bit;
-            val |= APPLE_CLUSTER_PSTATE_FIXED_FREQ_PLL;
-            pep->ops.write64(pep->ops.ctx, i, APPLE_CLUSTER_PSTATE_OFF, val);
+            /* 2. Enable APSC & fixed-frequency PLL relock in CLUSTER_PSTATE (M1/M2 only).
+             * On T8132/T604x (M4 family), NEVER clear BIT(23) or set BIT(42): preserve
+             * iBoot/m1n1 firmware control bits intact. */
+            if (!pep->profile.preserve_fw_ctrl_bits) {
+                uint64_t val = pep->ops.read64(pep->ops.ctx, i, APPLE_CLUSTER_PSTATE_OFF);
+                val &= ~apsc_dis_bit;
+                val |= APPLE_CLUSTER_PSTATE_FIXED_FREQ_PLL;
+                pep->ops.write64(pep->ops.ctx, i, APPLE_CLUSTER_PSTATE_OFF, val);
 
-            st = dvfs_poll_clear(pep, i, APPLE_CLUSTER_PSTATE_OFF,
-                                 APPLE_CLUSTER_PSTATE_APSC_BUSY,
-                                 APPLE_DVFS_SWITCH_TIMEOUT_US);
-            if (st != APPLE_DVFS_OK) {
-                return st;
+                st = dvfs_poll_clear(pep, i, APPLE_CLUSTER_PSTATE_OFF,
+                                     APPLE_CLUSTER_PSTATE_APSC_BUSY,
+                                     APPLE_DVFS_SWITCH_TIMEOUT_US);
+                if (st != APPLE_DVFS_OK) {
+                    return st;
+                }
             }
 
             /* 3. Chip-specific APSC snooze, misc 0x440F8, and expanded 0x78000/0x70000 table init.
@@ -706,9 +1055,94 @@ apple_dvfs_status_t apple_dvfs_set_cluster_perf_pct(apple_dvfs_pep_t *pep,
         perf_pct = 100u;
     }
 
+    pep->clusters[cluster_idx].core_desired_mask = 0u;
     pep->clusters[cluster_idx].requested_perf_pct = perf_pct;
     pep->clusters[cluster_idx].low_load_ms = 0u;
     return dvfs_apply_effective_perf(pep, cluster_idx);
+}
+
+apple_dvfs_status_t apple_dvfs_set_core_perf_pct(apple_dvfs_pep_t *pep,
+                                                 uint32_t cluster_idx,
+                                                 uint32_t core_idx,
+                                                 uint32_t perf_pct)
+{
+    if (pep == NULL || !pep->initialized) {
+        return APPLE_DVFS_ERR_NOT_INIT;
+    }
+    if (cluster_idx >= pep->profile.cluster_count) {
+        return APPLE_DVFS_ERR_RANGE;
+    }
+    apple_cluster_state_t *cl = &pep->clusters[cluster_idx];
+    if (core_idx >= cl->desc.core_count || core_idx >= APPLE_DVFS_MAX_CORES_PER_CLUSTER) {
+        return APPLE_DVFS_ERR_RANGE;
+    }
+    if (perf_pct > 100u) {
+        perf_pct = 100u;
+    }
+
+    /* PR #118 SW_ANY cluster aggregation: record calling core's desired perf, mark it
+     * active (C0), and program max(desired) across all active (!idle) voting siblings so
+     * an idle/low-load sibling can never drag a saturated sibling's clock domain down. */
+    cl->core_desired_perf_pct[core_idx] = perf_pct;
+    cl->core_desired_mask |= (1u << core_idx);
+    cl->core_cstates[core_idx] = APPLE_CSTATE_C0_ACTIVE;
+    cl->active_core_mask |= (1u << core_idx);
+    cl->cluster_cstate = APPLE_CSTATE_C0_ACTIVE;
+    cl->in_deep_idle = false;
+
+    uint32_t agg_pct = perf_pct;
+    (void)dvfs_aggregate_active_siblings_pct(cl, &agg_pct);
+
+    cl->requested_perf_pct = agg_pct;
+    cl->low_load_ms = 0u;
+    return dvfs_apply_effective_perf(pep, cluster_idx);
+}
+
+apple_dvfs_status_t apple_dvfs_set_cpu_perf_pct(apple_dvfs_pep_t *pep,
+                                                uint32_t cpu_index,
+                                                uint32_t perf_pct)
+{
+    if (pep == NULL || !pep->initialized) {
+        return APPLE_DVFS_ERR_NOT_INIT;
+    }
+    uint32_t cluster_idx = 0u;
+    uint32_t core_idx = 0u;
+    if (!apple_dvfs_resolve_cpu_topology(pep, cpu_index, &cluster_idx, &core_idx)) {
+        return APPLE_DVFS_ERR_RANGE;
+    }
+    return apple_dvfs_set_core_perf_pct(pep, cluster_idx, core_idx, perf_pct);
+}
+
+apple_dvfs_status_t apple_dvfs_set_core_perf_mhz(apple_dvfs_pep_t *pep,
+                                                 uint32_t cluster_idx,
+                                                 uint32_t core_idx,
+                                                 uint32_t freq_mhz)
+{
+    if (pep == NULL || !pep->initialized) {
+        return APPLE_DVFS_ERR_NOT_INIT;
+    }
+    if (cluster_idx >= pep->profile.cluster_count) {
+        return APPLE_DVFS_ERR_RANGE;
+    }
+    const apple_cluster_state_t *cl = &pep->clusters[cluster_idx];
+    if (core_idx >= cl->desc.core_count || core_idx >= APPLE_DVFS_MAX_CORES_PER_CLUSTER) {
+        return APPLE_DVFS_ERR_RANGE;
+    }
+    uint32_t pstate = apple_dvfs_mhz_to_pstate(&cl->desc, cl->skip_state_mask, freq_mhz);
+    uint32_t perf_pct = apple_dvfs_pstate_to_perf_pct(&cl->desc, pstate);
+    return apple_dvfs_set_core_perf_pct(pep, cluster_idx, core_idx, perf_pct);
+}
+
+uint32_t apple_dvfs_get_cluster_sw_any_perf_pct(const apple_dvfs_pep_t *pep,
+                                                uint32_t cluster_idx)
+{
+    if (pep == NULL || !pep->initialized || cluster_idx >= pep->profile.cluster_count) {
+        return 0u;
+    }
+    const apple_cluster_state_t *cl = &pep->clusters[cluster_idx];
+    uint32_t agg_pct = cl->requested_perf_pct;
+    (void)dvfs_aggregate_active_siblings_pct(cl, &agg_pct);
+    return agg_pct;
 }
 
 apple_dvfs_status_t apple_dvfs_boost_all_turbo(apple_dvfs_pep_t *pep)
@@ -719,6 +1153,7 @@ apple_dvfs_status_t apple_dvfs_boost_all_turbo(apple_dvfs_pep_t *pep)
 
     apple_dvfs_status_t first_err = APPLE_DVFS_OK;
     for (uint32_t i = 0u; i < pep->profile.cluster_count; i++) {
+        pep->clusters[i].core_desired_mask = 0u;
         pep->clusters[i].requested_perf_pct = 100u;
         pep->clusters[i].low_load_ms = 0u;
         apple_dvfs_status_t st = dvfs_apply_effective_perf(pep, i);
@@ -794,6 +1229,7 @@ apple_dvfs_status_t apple_dvfs_governor_tick(apple_dvfs_pep_t *pep,
         }
     }
 
+    cl->core_desired_mask = 0u;
     cl->requested_perf_pct = desired_pct;
     return dvfs_apply_effective_perf(pep, cluster_idx);
 }
@@ -813,15 +1249,32 @@ bool apple_dvfs_resolve_cpu_topology(const apple_dvfs_pep_t *pep,
     if (pep == NULL || !pep->initialized) {
         return false;
     }
+
+    /* Windows assigns logical CPU 0 to the BSP (ACPI _UID == boot_cpu_idx) and
+     * enumerates all remaining MADT GICC entries in ascending _UID order.
+     * On T8132 (boot_cpu_idx = 6, 6E + 4P):
+     *   Win CPU 0    -> _UID 6    -> cluster 1 (PCPU0), core 0 (P0)
+     *   Win CPU 1..6 -> _UID 0..5 -> cluster 0 (ECPU0), core 0..5 (E0..E5)
+     *   Win CPU 7..9 -> _UID 7..9 -> cluster 1 (PCPU0), core 1..3 (P1..P3) */
+    uint32_t phys_uid = cpu_index;
+    uint32_t boot_idx = pep->profile.boot_cpu_idx;
+    if (boot_idx > 0u && boot_idx < pep->profile.total_cores) {
+        if (cpu_index == 0u) {
+            phys_uid = boot_idx;
+        } else if (cpu_index <= boot_idx) {
+            phys_uid = cpu_index - 1u;
+        }
+    }
+
     uint32_t cursor = 0u;
     for (uint32_t c = 0u; c < pep->profile.cluster_count; c++) {
         uint32_t count = pep->profile.clusters[c].core_count;
-        if (cpu_index < cursor + count) {
+        if (phys_uid < cursor + count) {
             if (out_cluster != NULL) {
                 *out_cluster = c;
             }
             if (out_core != NULL) {
-                *out_core = cpu_index - cursor;
+                *out_core = phys_uid - cursor;
             }
             return true;
         }
@@ -1160,7 +1613,11 @@ apple_dvfs_status_t apple_dvfs_clamp_thermal_ceiling(apple_dvfs_pep_t *pep,
             continue;
         }
 
-        uint32_t cap_pstate = apple_dvfs_perf_pct_to_pstate(&cl->desc, eff_ceiling);
+        uint32_t raw_cap = apple_dvfs_perf_pct_to_pstate(&cl->desc, eff_ceiling);
+        uint32_t cap_pstate = dvfs_snap_unskipped_pstate(&cl->desc,
+                                                         cl->skip_state_mask,
+                                                         raw_cap,
+                                                         true);
         if (!cl->mmio_available) {
             if (cl->current_pstate > cap_pstate) {
                 cl->current_pstate = cap_pstate;
@@ -1314,6 +1771,13 @@ apple_dvfs_status_t apple_dvfs_core_idle_enter(apple_dvfs_pep_t *pep,
         if (out_granted != NULL) {
             *out_granted = APPLE_CSTATE_C1_WFI;
         }
+        /* PR #118: Discount the newly-idle core from SW_ANY aggregation while preserving
+         * the peak desired P-state of any remaining active voting siblings. */
+        uint32_t agg_pct = 0u;
+        if (dvfs_aggregate_active_siblings_pct(cl, &agg_pct)) {
+            cl->requested_perf_pct = agg_pct;
+            return dvfs_apply_effective_perf(pep, cluster_idx);
+        }
         return APPLE_DVFS_OK;
     }
 
@@ -1360,6 +1824,13 @@ apple_dvfs_status_t apple_dvfs_core_idle_exit(apple_dvfs_pep_t *pep,
     cl->core_cstates[core_idx] = APPLE_CSTATE_C0_ACTIVE;
     cl->active_core_mask |= (1u << core_idx);
     cl->cluster_cstate = APPLE_CSTATE_C0_ACTIVE;
+
+    uint32_t agg_pct = 0u;
+    if (dvfs_aggregate_active_siblings_pct(cl, &agg_pct)) {
+        cl->in_deep_idle = false;
+        cl->requested_perf_pct = agg_pct;
+        return dvfs_apply_effective_perf(pep, cluster_idx);
+    }
 
     if (cl->in_deep_idle) {
         cl->in_deep_idle = false;

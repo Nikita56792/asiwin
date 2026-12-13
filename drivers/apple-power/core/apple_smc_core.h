@@ -187,10 +187,24 @@ typedef struct {
 #define APPLE_SMC_KEY_CH0B  APPLE_SMC_FOURCC('C', 'H', '0', 'B') /* Charging inhibit legacy fallback (ui8) */
 #define APPLE_SMC_KEY_CHTE  APPLE_SMC_FOURCC('C', 'H', 'T', 'E') /* Charging inhibit Tahoe/Sequoia SMC (ui32) */
 #define APPLE_SMC_KEY_CH0I  APPLE_SMC_FOURCC('C', 'H', '0', 'I') /* Charger adapter inhibit (ui8) */
+#define APPLE_SMC_KEY_CHIS  APPLE_SMC_FOURCC('C', 'H', 'I', 'S') /* Charger In Status (ui32 LE, authoritative AC online) */
+#define APPLE_SMC_KEY_CHCE  APPLE_SMC_FOURCC('C', 'H', 'C', 'E') /* Hardware Charger Present (ui8) */
+#define APPLE_SMC_KEY_CHCC  APPLE_SMC_FOURCC('C', 'H', 'C', 'C') /* Hardware Charger Capable (ui8) */
+#define APPLE_SMC_KEY_CHSC  APPLE_SMC_FOURCC('C', 'H', 'S', 'C') /* System Charging (ui8) */
+#define APPLE_SMC_KEY_CH0R  APPLE_SMC_FOURCC('C', 'H', '0', 'R') /* No-power/adapter-inhibit flags (4B hex_ LE; ignore bit 8 BMS_BUSY) */
+#define APPLE_SMC_KEY_CHNC  APPLE_SMC_FOURCC('C', 'H', 'N', 'C') /* No-charge flags (8B hex_ LE; bit 0=BATTERY_FULL, bit 23=BMS_BUSY) */
+#define APPLE_SMC_KEY_BSFC  APPLE_SMC_FOURCC('B', 'S', 'F', 'C') /* Battery System Fully Charged (1B flag) */
+#define APPLE_SMC_KEY_ACST  APPLE_SMC_FOURCC('A', 'C', 'S', 't') /* AC/boot status (4B hex_ LE; bit 1=CAN_BOOT_IBOOT) */
 #define APPLE_SMC_KEY_ACLC  APPLE_SMC_FOURCC('A', 'C', 'L', 'C') /* MagSafe 3 LED control (ui8) */
-#define APPLE_SMC_KEY_AC_N  APPLE_SMC_FOURCC('A', 'C', '-', 'N') /* AC adapter count (ui8) */
+#define APPLE_SMC_KEY_AC_N  APPLE_SMC_FOURCC('A', 'C', '-', 'N') /* AC adapter port count (ui8; static hw count on M4!) */
 #define APPLE_SMC_KEY_AC_W  APPLE_SMC_FOURCC('A', 'C', '-', 'W') /* Active AC adapter port (si8, >0=AC) */
 #define APPLE_SMC_KEY_ACIN  APPLE_SMC_FOURCC('A', 'C', 'I', 'N') /* AC present flag fallback (ui8) */
+
+/* M4/Apple Silicon Charger & Battery Status Bitmasks */
+#define APPLE_SMC_CH0R_BMS_BUSY_BIT      (1u << 8)
+#define APPLE_SMC_CHNC_BATTERY_FULL_BIT  (1ULL << 0)
+#define APPLE_SMC_CHNC_BMS_BUSY_BIT      (1ULL << 23)
+#define APPLE_SMC_ACST_CAN_BOOT_IBOOT    (1u << 1)
 
 /* Thermal Sensor Keys (Apple Silicon M1/M2/M3/M4 Tp* / Te* / Tg* + legacy TC0P / TG0P / TB*T) */
 #define APPLE_SMC_KEY_TC0P  APPLE_SMC_FOURCC('T', 'C', '0', 'P') /* CPU proximity / die temp */
@@ -258,6 +272,7 @@ typedef struct {
 #define APPLE_SMC_TYPE_FLT  APPLE_SMC_FOURCC('f', 'l', 't', ' ')
 #define APPLE_SMC_TYPE_FPE2 APPLE_SMC_FOURCC('f', 'p', 'e', '2')
 #define APPLE_SMC_TYPE_HEX  APPLE_SMC_FOURCC('h', 'e', 'x', '_')
+#define APPLE_SMC_TYPE_FLAG APPLE_SMC_FOURCC('f', 'l', 'a', 'g')
 
 /* ==========================================================================
  * Status Codes
@@ -375,6 +390,7 @@ typedef struct {
 #define APPLE_THERMAL_FANLESS_HYST_DC     30      /*   3.0 C fanless recovery hysteresis */
 #define APPLE_SMC_ATTACH_FAIL_CEILING_PCT 70u     /* Safe 70% balanced clock on SMC attach failure */
 #define APPLE_BATT_UNKNOWN_CAPACITY       0xFFFFFFFFu
+#define APPLE_BATT_UNKNOWN_RATE           INT32_MIN /* Windows BATTERY_UNKNOWN_RATE (0x80000000) */
 
 typedef struct {
     int32_t  cpu_deci_c;       /* CPU die peak temperature (tenths of C, e.g. 655 = 65.5 C) */

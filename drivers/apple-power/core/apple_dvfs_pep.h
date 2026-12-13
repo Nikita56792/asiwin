@@ -85,7 +85,7 @@ typedef enum {
 #define APPLE_DVFS_MAX_CORES_PER_CLUSTER      8u
 #define APPLE_DVFS_MAX_CPUS                   32u
 #define APPLE_DVFS_MAX_PSTATES                20u
-#define APPLE_DVFS_SWITCH_TIMEOUT_US          400u
+#define APPLE_DVFS_SWITCH_TIMEOUT_US          2000u
 
 /* Utilization-driven governor parameters (50 ms tick) */
 #define APPLE_DVFS_GOVERNOR_TICK_MS           50u
@@ -110,7 +110,8 @@ typedef enum {
     APPLE_DVFS_ERR_UNSUPPORTED = -2,
     APPLE_DVFS_ERR_TIMEOUT     = -3,
     APPLE_DVFS_ERR_RANGE       = -4,
-    APPLE_DVFS_ERR_NOT_INIT    = -5
+    APPLE_DVFS_ERR_NOT_INIT    = -5,
+    APPLE_DVFS_ERR_HW_FAULT    = -6
 } apple_dvfs_status_t;
 
 typedef enum {
@@ -161,7 +162,10 @@ typedef struct {
     uint32_t             total_cores;
     bool                 uses_desired2;     /* M1/T8103 writes DESIRED2 + DESIRED1 */
     bool                 uses_m2_apsc_bit;  /* M2/M3/M4 use BIT(23); M1 uses BIT(22) */
-    bool                 skip_misc_440f8;   /* T6040/T6041 SError on 0x440f8 write */
+    bool                 skip_misc_440f8;      /* T6040/T6041/T8132 SError on 0x440f8 write */
+    bool                 preserve_fw_ctrl_bits;/* T8132/T604x: never clear BIT(23) or set BIT(42) */
+    bool                 step_up_only;         /* Ramp up +1 P-state at a time; jump directly down (M4+) */
+    uint32_t             boot_cpu_idx;         /* ACPI _UID of BSP (Win CPU 0): 6 on T8132, 0 elsewhere */
     bool                 has_active_cooling;
     uint32_t             default_fan_count;
     apple_cluster_desc_t clusters[APPLE_DVFS_MAX_CLUSTERS];
@@ -200,6 +204,12 @@ typedef struct {
     uint32_t             last_load_pct;        /* Last observed utilization for governor */
     uint32_t             low_load_ms;          /* Consecutive ms spent below LOW_LOAD_PCT */
     uint64_t             transition_count;
+    /* PR #90 / PR #118 hardening: dominated-OPP skip mask, per-core SW_ANY votes, fail-stop latch */
+    uint32_t             skip_state_mask;      /* Bitmask (1u << pstate) of dominated OPPs to skip */
+    uint32_t             core_desired_perf_pct[APPLE_DVFS_MAX_CORES_PER_CLUSTER];
+    uint32_t             core_desired_mask;    /* Bitmask of cores with active SW_ANY perf votes */
+    bool                 adt_opp_applied;      /* True once live ADT voltage-states OPP table applied */
+    bool                 faulted;              /* Per-cluster fail-stop latch on BUSY timeout / readback error */
 } apple_cluster_state_t;
 
 /* ==========================================================================
@@ -273,6 +283,32 @@ apple_dvfs_status_t apple_dvfs_init_passive(apple_dvfs_pep_t *pep,
 uint32_t apple_dvfs_perf_pct_to_pstate(const apple_cluster_desc_t *desc, uint32_t perf_pct);
 uint32_t apple_dvfs_pstate_to_perf_pct(const apple_cluster_desc_t *desc, uint32_t pstate);
 uint32_t apple_dvfs_pstate_to_freq_mhz(const apple_cluster_desc_t *desc, uint32_t pstate);
+uint32_t apple_dvfs_mhz_to_pstate(const apple_cluster_desc_t *desc,
+                                  uint32_t skip_state_mask,
+                                  uint32_t freq_mhz);
+
+/* PR #90: Plan next hardware P-state step (+1 skipping skip_state_mask when step_up_only, direct jump down). */
+bool apple_dvfs_plan_next_step(const apple_dvfs_pep_t *pep,
+                               uint32_t cluster_idx,
+                               uint32_t current_pstate,
+                               uint32_t target_pstate,
+                               uint32_t *out_next_pstate);
+
+/* PR #90: Verify CLUSTER_PSTATE readback (BUSY clear, DESIRED1 matches, no control-bit corruption). */
+bool apple_dvfs_verify_pstate_readback(const apple_dvfs_pep_t *pep,
+                                       uint64_t before_reg,
+                                       uint64_t after_reg,
+                                       uint32_t expected_pstate);
+
+/*
+ * PR #90: Validate and apply live ADT /arm-io/pmgr voltage-states*-sram [freq, mv] pairs.
+ * Accepts either Hz (> 10 MHz raw) or kHz (<= 10 MHz raw), caps max_pstate to live ADT length,
+ * computes dominated-OPP skip_state_mask, trims dominated tail states, and clamps active state.
+ */
+apple_dvfs_status_t apple_dvfs_apply_adt_opp_pairs(apple_dvfs_pep_t *pep,
+                                                   uint32_t cluster_idx,
+                                                   const uint32_t *raw_pairs,
+                                                   uint32_t pair_count);
 
 /* Low-level hardware P-state write + CLUSTER_PSTATE_BUSY poll (bounded timeout). */
 apple_dvfs_status_t apple_dvfs_set_pstate_raw(apple_dvfs_pep_t *pep,
@@ -284,10 +320,33 @@ apple_dvfs_status_t apple_dvfs_read_pstate_raw(const apple_dvfs_pep_t *pep,
                                                uint32_t cluster_idx,
                                                uint32_t *out_pstate);
 
-/* Windows PoFx PEP_NOTIFY_PPM_PERF_SET entry point (0..100% scale). */
+/* Windows PoFx cluster-wide perf setter (0..100% scale; overrides per-core SW_ANY votes). */
 apple_dvfs_status_t apple_dvfs_set_cluster_perf_pct(apple_dvfs_pep_t *pep,
                                                     uint32_t cluster_idx,
                                                     uint32_t perf_pct);
+
+/*
+ * PR #118: Per-core SW_ANY active-sibling P-state aggregation (PEP_NOTIFY_PPM_PERF_SET).
+ * Records the calling core's desired perf, marks it active (C0), and programs the cluster
+ * to max(desired) across all active (!idle) voting siblings so an idle/low-load sibling
+ * can never drag down a saturated sibling during single-thread or DWM/game bursts.
+ */
+apple_dvfs_status_t apple_dvfs_set_core_perf_pct(apple_dvfs_pep_t *pep,
+                                                 uint32_t cluster_idx,
+                                                 uint32_t core_idx,
+                                                 uint32_t perf_pct);
+
+apple_dvfs_status_t apple_dvfs_set_cpu_perf_pct(apple_dvfs_pep_t *pep,
+                                                uint32_t cpu_index,
+                                                uint32_t perf_pct);
+
+apple_dvfs_status_t apple_dvfs_set_core_perf_mhz(apple_dvfs_pep_t *pep,
+                                                 uint32_t cluster_idx,
+                                                 uint32_t core_idx,
+                                                 uint32_t freq_mhz);
+
+uint32_t apple_dvfs_get_cluster_sw_any_perf_pct(const apple_dvfs_pep_t *pep,
+                                                uint32_t cluster_idx);
 
 /* Boost all clusters to 100% native turbo (still respects active thermal ceilings). */
 apple_dvfs_status_t apple_dvfs_boost_all_turbo(apple_dvfs_pep_t *pep);

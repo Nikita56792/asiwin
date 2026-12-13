@@ -245,6 +245,16 @@ const asi_input_board_profile_t *asi_input_resolve_board_profile(
     uint32_t    midr_part,
     uint32_t    cpu_count,
     uint64_t    mmio0_base);
+const asi_input_board_profile_t *asi_input_resolve_board_profile_smbios(
+    const char *system_sku,
+    const char *system_sku_number,
+    const char *system_version,
+    const char *system_product_name,
+    const char *board_override,
+    const char *soc_name,
+    uint32_t    midr_part,
+    uint32_t    cpu_count,
+    uint64_t    mmio0_base);
 
 /* Fill DockChannel MTP config from a SoC/board profile */
 void asi_dockchannel_cfg_from_profile(asi_dockchannel_cfg_t *cfg,
@@ -420,6 +430,28 @@ typedef struct {
     uint32_t       retcode;
     const uint8_t *payload; /* Points into rx->body + 8 until next feed call */
 } asi_real_dchid_pkt_t;
+
+/*
+ * Non-blocking deferred 0xD9 factory trackpad sensor-dimension calibration
+ * state machine. Safe on M4 (T8132) because the GET_REPORT(Feature, 0xD9)
+ * command is transmitted ONLY after a live 0x75 multi-touch report proves
+ * interface 1 is alive (mt=1, rdy=1), never while mt=1(rdy=0).
+ */
+#define ASI_DC_D9_DEFERRED_MAX_ATTEMPTS   4u
+
+typedef struct {
+    bool    dims_from_d9;
+    bool    deferred_sent;
+    uint8_t deferred_attempts;
+    uint8_t tx_seq;
+} asi_d9_calib_state_t;
+
+void         asi_d9_calib_init(asi_d9_calib_state_t *st);
+void         asi_d9_calib_on_d0_entry(asi_d9_calib_state_t *st);
+void         asi_d9_calib_mark_applied(asi_d9_calib_state_t *st);
+asi_status_t asi_d9_calib_try_send_deferred(asi_d9_calib_state_t *st,
+                                            const asi_mmio_ops_t *mmio,
+                                            uint64_t data_base);
 
 bool         asi_dchid_is_real_led_ack(const asi_real_dchid_pkt_t *pkt,
                                        uint8_t kbd_iface);

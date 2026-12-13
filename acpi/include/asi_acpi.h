@@ -427,6 +427,8 @@ typedef struct {
 #define SENR_CAP_STANDALONE_XHC0           ASI_EL2_SENSOR_CAP_STANDALONE_XHC0
 #define ASI_EL2_SENSOR_CAP_XHC0_LIVE       (1u << 10)  /* SCAP bit 10: EL2 actively handed off free Port 0 XHC0 */
 #define SENR_CAP_XHC0_LIVE                 ASI_EL2_SENSOR_CAP_XHC0_LIVE
+#define ASI_EL2_SENSOR_CAP_XHC1_LIVE       (1u << 12)  /* SCAP bit 12: EL2 actively handed off free Port 1 XHC1 */
+#define SENR_CAP_XHC1_LIVE                 ASI_EL2_SENSOR_CAP_XHC1_LIVE
 #define ASI_EL2_FLGL_XHCI                  (1u << 1)   /* FLGL bit 1: HV_WIN_FLAG_XHCI Stage-2 enabled */
 #define ASI_EL2_FLGL_STANDALONE            (1u << 11)  /* FLGL bit 11: standalone cable-free boot (no Port 0 tether) */
 
@@ -442,6 +444,10 @@ typedef struct {
 #define ASI_EL2_CPPC_REG_CURRENT_PERF      0x04u       /* 32-bit RO: live hardware cluster MHz */
 #define ASI_EL2_CPPC_REG_REF_COUNTER       0x08u       /* 64-bit RO: ReferencePerformanceCounterRegister */
 #define ASI_EL2_CPPC_REG_DELIV_COUNTER     0x10u       /* 64-bit RO: DeliveredPerformanceCounterRegister */
+#define ASI_EL2_CPPC_REG_HIGHEST_PERF      0x18u       /* 32-bit RO: HighestPerf / GuaranteedPerformanceRegister */
+#define ASI_EL2_CPPC_REG_NOMINAL_PERF      0x1Cu       /* 32-bit RO: NominalPerf */
+#define ASI_EL2_CPPC_REG_LOWEST_PERF       0x20u       /* 32-bit RO: LowestPerf */
+#define ASI_EL2_CPPC_REG_LOWEST_NONLINEAR  0x24u       /* 32-bit RO: LowestNonlinearPerf */
 #define ASI_EL2_CPPC_REG_MIN_PERF          0x28u       /* 32-bit RW: MinimumPerformanceRegister */
 #define ASI_EL2_CPPC_REG_MAX_PERF          0x2Cu       /* 32-bit RW: MaximumPerformanceRegister */
 #define ASI_EL2_CPPC_REG_ENABLE            0x30u       /* 32-bit RW: CPPCEnableRegister */
@@ -461,6 +467,7 @@ typedef struct {
  * VUART/tether is active (SENR_CAP_VUART_PL011) or EL2 standalone is absent.
  */
 #define ASI_ACPI_AWFL_MARKER       0xA5000000u
+#define ASI_ACPI_AWFL_XHC1         (1u << 15) /* 0x00008000: XHC1 (Port 1, strictly EL2 SCAP bit 12 gated; never NVRAM opt-in) */
 #define ASI_ACPI_AWFL_AGX          (1u << 16) /* 0x00010000: AGX0 */
 #define ASI_ACPI_AWFL_POWER        (1u << 17) /* 0x00020000: PEP0, SMC0, UCM0 */
 #define ASI_ACPI_AWFL_AUDIO        (1u << 18) /* 0x00040000: AUD0 */
@@ -473,6 +480,7 @@ typedef struct {
                                     ASI_ACPI_AWFL_AUDIO | ASI_ACPI_AWFL_CAMERA | \
                                     ASI_ACPI_AWFL_EXT_DP | ASI_ACPI_AWFL_XHC0 | \
                                     ASI_ACPI_AWFL_MEDIA | ASI_ACPI_AWFL_ANE)
+#define ASI_ACPI_AWFL_PATCH_MASK   (ASI_ACPI_AWFL_ALL_OPTIN | ASI_ACPI_AWFL_XHC1)
 
 typedef struct {
     uint8_t  present; /* 1 = emit SENR OpRegion, AWFL, TZ00, LID0, GED0 in DSDT */
@@ -543,6 +551,7 @@ typedef struct {
     uint8_t     bit_width;      /* 0 = default 32 */
     const char *hid;            /* e.g. "APPL8900" or "ARMH0011" */
     const char *namespace_path; /* e.g. "\\_SB.COM0" or "." */
+    uint8_t     disabled;       /* 1 = COM0._STA returns 0x00 (hides unused S5L UART0; VUART0 DBG2/SPCR unaffected) */
 } asi_uart_desc;
 
 typedef struct {
@@ -681,6 +690,12 @@ void asi_topology_set_cppc_enabled(asi_soc_topology *topo, bool enabled);
 
 /* Retarget topology UART (DBG2 / SPCR) to EL2 virtual ARM PL011 @ 0xF400C000 (SPI 717). */
 void asi_topology_set_vuart_pl011(asi_soc_topology *topo);
+
+/* Compute Stage-2-interlocked DSDT AWFL bitmask from EL2 FLGL (+0x40), SCAP (+0x0C),
+ * and optional UEFI NVRAM AsiWinDeviceMask. XHC0 (bit 21) and XHC1 (bit 15) are strictly
+ * gated on EL2 FLGL_XHCI + SCAP live handoff capability bits and never NVRAM-overridable. */
+uint32_t asi_acpi_resolve_el2_awfl(uint32_t flgl, uint32_t scap, uint32_t nv_mask,
+                                   uint32_t *requested_out);
 
 /* ---- Table Builders (return bytes written, or negative ASI_ACPI_E_*) ---- */
 

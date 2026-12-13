@@ -53,6 +53,7 @@ typedef struct _ASI_DEVICE_CONTEXT {
     WDFWORKITEM             DiagRegWorkItem;
     WDFTIMER                PollTimer;
     KSPIN_LOCK              DcLock;
+    KSPIN_LOCK              DcTxLock;
     KSPIN_LOCK              PtpFeatureLock;
     KSPIN_LOCK              KbdLedLock;
     KSPIN_LOCK              SensorLock;
@@ -94,7 +95,16 @@ typedef struct _ASI_DEVICE_CONTEXT {
     /* Real Apple DockChannel-HID streaming RX reassembler (M2/M3/M4 MTP) */
     asi_real_dchid_rx_t     DcRxStream;
     BOOLEAN                 TrackpadDimsFromD9;
-    UCHAR                   DcDimsPad[3];
+    BOOLEAN                 D9DeferredSent;
+    BOOLEAN                 TpObsValid;
+    BOOLEAN                 TpDiagDirty;
+    asi_d9_calib_state_t    D9Calib;
+    char                    TrackpadBoardId[32];
+    int32_t                 TpObsMinX;
+    int32_t                 TpObsMaxX;
+    int32_t                 TpObsMinY;
+    int32_t                 TpObsMaxY;
+    ULONGLONG               TpDiagLastPublishMs;
     ULONG                   DcPacketsRx;
     ULONG                   DcKbdReports;
     ULONG                   DcMouseReports;

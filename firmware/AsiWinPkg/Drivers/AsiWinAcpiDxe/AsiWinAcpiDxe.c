@@ -454,19 +454,13 @@ ReadEl2AwflFlags (
   }
 
   //
-  // Dynamic optional-device ACPI bits live in [23:16] so existing --flags 0x7FF WinPE
-  // boots remain 100% safe (Requested == 0) by default.
-  //
-  Requested = Flgl & ASI_ACPI_AWFL_ALL_OPTIN;
-
-  //
   // Optional UEFI NVRAM override (AsiWinDeviceMask, UINT32 under gAsiWinTokenSpaceGuid).
-  // Never allow NVRAM alone to bypass the standalone USB-C Port 0 (XHC0) tether lockout.
+  // Never allow NVRAM alone to bypass USB-C Port 0/1 (XHC0/XHC1) tether lockouts.
   //
+  NvMask = 0;
   if ((SystemTable != NULL) && (SystemTable->RuntimeServices != NULL) &&
       (SystemTable->RuntimeServices->GetVariable != NULL))
   {
-    NvMask = 0;
     NvSize = sizeof (NvMask);
     Status = SystemTable->RuntimeServices->GetVariable (
                                              L"AsiWinDeviceMask",
@@ -475,66 +469,19 @@ ReadEl2AwflFlags (
                                              &NvSize,
                                              &NvMask
                                              );
-    if (!EFI_ERROR (Status) && (NvSize == sizeof (NvMask))) {
-      Requested |= (NvMask & (ASI_ACPI_AWFL_ALL_OPTIN & ~ASI_ACPI_AWFL_XHC0));
+    if (EFI_ERROR (Status) || (NvSize != sizeof (NvMask))) {
+      NvMask = 0;
     }
   }
 
   //
-  // Stage-2 safety interlock: only expose an optional ACPI device when EL2 also mapped
-  // its backing Stage-2 MMIO region (bits 4, 7, 8, 9, 10 in HV_WIN_FLAGS).
+  // Stage-2 safety interlock:
+  //   - Opt-in devices [23:16] require both request and backing EL2 Stage-2 MMIO flag.
+  //   - XHC0 (bit 21) and XHC1 (bit 15 = 0x8000) require FLGL_XHCI and live EL2 SCAP
+  //     handoff bits (SCAP bit 10 for XHC0; SCAP bit 12 SENR_CAP_XHC1_LIVE for XHC1).
   //
-  Allowed = 0;
-  if (((Requested & ASI_ACPI_AWFL_AGX) != 0) && ((Flgl & (1U << 4)) != 0)) {
-    Allowed |= ASI_ACPI_AWFL_AGX;
-  }
-
-  if (((Requested & ASI_ACPI_AWFL_POWER) != 0) && ((Flgl & (1U << 7)) != 0)) {
-    Allowed |= ASI_ACPI_AWFL_POWER;
-  }
-
-  if (((Requested & ASI_ACPI_AWFL_AUDIO) != 0) && ((Flgl & (1U << 8)) != 0)) {
-    Allowed |= ASI_ACPI_AWFL_AUDIO;
-  }
-
-  if (((Requested & ASI_ACPI_AWFL_CAMERA) != 0) && ((Flgl & (1U << 9)) != 0)) {
-    Allowed |= ASI_ACPI_AWFL_CAMERA;
-  }
-
-  if (((Requested & ASI_ACPI_AWFL_EXT_DP) != 0) && ((Flgl & (1U << 10)) != 0)) {
-    Allowed |= ASI_ACPI_AWFL_EXT_DP;
-  }
-
-  //
-  // Wave 32 MED0 (bit 22 = HV_WIN_FLAG_MEDIA) & ANE0 (bit 23 = HV_WIN_FLAG_ANE):
-  // EL2 Stage-2 MMIO flag and ACPI AWFL opt-in share bits 22/23 directly, so requiring
-  // Flgl to carry the bit blocks NVRAM-only enablement unless EL2 also mapped Stage-2 MMIO.
-  //
-  if (((Requested & ASI_ACPI_AWFL_MEDIA) != 0) && ((Flgl & ASI_ACPI_AWFL_MEDIA) != 0)) {
-    Allowed |= ASI_ACPI_AWFL_MEDIA;
-  }
-
-  if (((Requested & ASI_ACPI_AWFL_ANE) != 0) && ((Flgl & ASI_ACPI_AWFL_ANE) != 0)) {
-    Allowed |= ASI_ACPI_AWFL_ANE;
-  }
-
-  //
-  // USB-C Port 0 (XHC0) safety interlock:
-  //   - Require HV_WIN_FLAG_XHCI (FLGL bit 1) AND explicit EL2 confirmation:
-  //       * SENR_CAP_XHC0_LIVE (SCAP bit 10): EL2 verified Port 0 is NOT the active
-  //         uartproxy USB-C tether (e.g. Mac16,13 M4 Air where tether is on usb-drd1)
-  //         and mapped usb-drd0 + bypassed dart-usb0 + mapped SPI 740, OR
-  //       * Standalone cable-free mode (VUART inactive) with SENR_CAP_STANDALONE_XHC0
-  //         or explicit AWFL_XHC0 + FLGL standalone.
-  //
-  if (((Flgl & ASI_EL2_FLGL_XHCI) != 0) &&
-      (((Scap & SENR_CAP_XHC0_LIVE) != 0) ||
-       (((Scap & SENR_CAP_VUART_PL011) == 0) &&
-        (((Scap & SENR_CAP_STANDALONE_XHC0) != 0) ||
-         (((Requested & ASI_ACPI_AWFL_XHC0) != 0) && ((Flgl & ASI_EL2_FLGL_STANDALONE) != 0))))))
-  {
-    Allowed |= ASI_ACPI_AWFL_XHC0;
-  }
+  Requested = 0;
+  Allowed   = asi_acpi_resolve_el2_awfl (Flgl, Scap, NvMask, &Requested);
 
   if ((Requested & ~Allowed) != 0) {
     AcpiPrintLine (
@@ -576,7 +523,7 @@ PatchDsdtAwflFlags (
     return FALSE;
   }
 
-  NewVal = ASI_ACPI_AWFL_MARKER | (AwflMask & ASI_ACPI_AWFL_ALL_OPTIN);
+  NewVal = ASI_ACPI_AWFL_MARKER | (AwflMask & ASI_ACPI_AWFL_PATCH_MASK);
   for (Idx = 36; Idx + sizeof (AwflPattern) <= TableLen; Idx++) {
     if (CompareMem (&Bytes[Idx], AwflPattern, sizeof (AwflPattern)) == 0) {
       WriteUnaligned32 ((UINT32 *)(Bytes + Idx + 6), NewVal);
@@ -2004,6 +1951,24 @@ PrepareG16AgxWddm (
   SsdtCfg.shared_l2_size = ExtCopy.shared_l2_size;
   SsdtCfg.gfx_asc_gsiv   = InfoCopy.gfx_asc_spi;
 
+  //
+  // Query opt-in internal DCP passthrough (HV_WIN_FLAG_DCP bit 24) via HVC sub=2 arg=3.
+  // Only append the 7 T8132 DCP MMIO windows to \_SB.AGX0._CRS when EL2 confirms
+  // Stage-2 MMIO passthrough is live (x0 == OK && x1 == 1).
+  //
+  ZeroMem (&Hvc, sizeof (Hvc));
+  Hvc.Arg0 = ASI_HV_WIN_HVC_AGX_INFO;
+  Hvc.Arg1 = ASI_HV_WIN_AGX_INFO_SUB_G16_EXT;
+  Hvc.Arg2 = ASI_HV_WIN_AGX_G16_EXT_ARG_DCP;
+  ArmCallHvc (&Hvc);
+  if ((Hvc.Arg0 == ASI_HV_WIN_AGX_STATUS_OK) &&
+      (Hvc.Arg1 == 1ULL) &&
+      (InfoCopy.chip_id == ASI_AGX_T8132_CHIP_ID))
+  {
+    SsdtCfg.include_dcp_windows = 1U;
+    AcpiPrintLine ("[ASIWIN-ACPI] G16 AGX_WDDM: EL2 internal DCP passthrough active (+7 T8132 DCP _CRS windows)\r\n");
+  }
+
   SsdtBuf = AllocateZeroPool (ASI_AGX_WDDM_SSDT_CAP);
   if (SsdtBuf == NULL) {
     return FALSE;
@@ -2025,7 +1990,8 @@ PrepareG16AgxWddm (
   Result->SsdtBuf      = SsdtBuf;
   Result->SsdtLen      = (UINTN)SsdtLen;
   Result->GfxAscGsiv   = SsdtCfg.gfx_asc_gsiv;
-  Result->G16MemCount  = HasSharedRo ? 9U : 8U;
+  Result->G16MemCount  = (HasSharedRo ? 9U : 8U) +
+                         ((SsdtCfg.include_dcp_windows != 0U) ? ASI_AGX_T8132_DCP_WINDOW_COUNT : 0U);
   Result->HasSharedRo  = HasSharedRo;
   Result->SharedL2Base = ExtCopy.shared_l2_base;
   Result->SharedL2Size = ExtCopy.shared_l2_size;

@@ -412,6 +412,51 @@ static void test_mcfg_dbg2_and_dynamic_sku(void)
         CHECK(strstr(asl, "Device (GED0)") != NULL, "T8132 DSDT emits GED0");
         CHECK(strstr(asl, "Device (XHC0)") != NULL && strstr(asl, "Device (XHC1)") != NULL,
               "T8132 DSDT emits XHC0 + XHC1");
+        {
+            const char *t8132_com0 = strstr(asl, "Device (COM0)");
+            const char *t8132_pci0 = strstr(asl, "Device (PCI0)");
+            CHECK(t8132_com0 && t8132_pci0 && t8132_com0 < t8132_pci0,
+                  "T8132 emits COM0 before PCI0");
+            if (t8132_com0 && t8132_pci0) {
+                CHECK(strstr(t8132_com0, "Method (_STA, 0, NotSerialized) { Return (0x00) }") != NULL &&
+                      strstr(t8132_com0, "Method (_STA, 0, NotSerialized) { Return (0x00) }") < t8132_pci0,
+                      "T8132 COM0 (APPL8900) _STA returns 0x00 (hides ghost S5L UART0; VUART0 PL011 unaffected)");
+            }
+            const char *t8132_xhc1 = strstr(asl, "Device (XHC1)");
+            const char *t8132_ainp = strstr(asl, "Device (AINP)");
+            CHECK(t8132_xhc1 && t8132_ainp && t8132_xhc1 < t8132_ainp,
+                  "T8132 emits XHC1 before AINP");
+            if (t8132_xhc1 && t8132_ainp) {
+                CHECK(strstr(t8132_xhc1, "\\_SB.AWFL & 0x00008000") != NULL &&
+                      strstr(t8132_xhc1, "\\_SB.AWFL & 0x00008000") < t8132_ainp,
+                      "T8132 XHC1 _STA dynamically gated on ASI_ACPI_AWFL_XHC1 (0x00008000)");
+            }
+            const char *t8132_atc1 = strstr(asl, "Device (ATC1)");
+            const char *t8132_med0 = strstr(asl, "Device (MED0)");
+            CHECK(t8132_atc1 && t8132_med0 && t8132_atc1 < t8132_med0,
+                  "T8132 emits ATC1 before MED0");
+            if (t8132_atc1 && t8132_med0) {
+                CHECK(strstr(t8132_atc1, "\\_SB.AWFL & 0x00100000") != NULL &&
+                      strstr(t8132_atc1, "\\_SB.AWFL & 0x00100000") < t8132_med0,
+                      "T8132 ATC1 _STA obeys AWFL_EXT_DP (0x00100000) by default (no forced DP altmode on tether)");
+            }
+            const char *t8132_ane0 = strstr(asl, "Device (ANE0)");
+            const char *t8132_tpm0 = strstr(asl, "Device (TPM0)");
+            CHECK(t8132_ane0 && t8132_tpm0 && t8132_ane0 < t8132_tpm0,
+                  "T8132 emits ANE0 before TPM0");
+            if (t8132_ane0 && t8132_tpm0) {
+                CHECK(strstr(t8132_ane0, "0x0000000500000000") < t8132_tpm0 &&
+                      strstr(t8132_ane0, "0x0000000501800000") < t8132_tpm0 &&
+                      strstr(t8132_ane0, "0x0000000501820000") < t8132_tpm0 &&
+                      strstr(t8132_ane0, "0x0000000501840000") < t8132_tpm0 &&
+                      strstr(t8132_ane0, "0x0000000501810000") < t8132_tpm0 &&
+                      strstr(t8132_ane0, "0x0000000380724000") < t8132_tpm0 &&
+                      strstr(t8132_ane0, "0x0000000501850000") < t8132_tpm0 &&
+                      strstr(t8132_ane0, "0x0000000501FFFFFF") < t8132_tpm0 &&
+                      strstr(t8132_ane0, "0x00000000007B0000") < t8132_tpm0,
+                      "T8132 ANE0 exposes BAR0..BAR6 including upper aperture 0x501850000+0x7B0000");
+            }
+        }
         CHECK(strstr(asl, "Name (_HID, \"APPL8132\")") != NULL, "T8132 ANS0 _HID is APPL8132");
         CHECK(strstr(asl, "0x00000004C5CC0000") != NULL, "T8132 ANS0 uses unified reg[9] 0x4C5CC0000");
         CHECK(strstr(asl, "0x0000000485CC0000") == NULL, "T8132 ANS0 omits faulting reg[3] 0x485CC0000");
@@ -471,13 +516,17 @@ static void test_mcfg_dbg2_and_dynamic_sku(void)
             if (c0 && c6 && c7) {
                 CHECK(strstr(c0, "2892,") < c6 &&
                       strstr(c0, "1476,") < c6 &&
-                      strstr(c0, "900,") < c6,
-                      "T8132 CPU0 (E-core) _CPC emits live 2892/1476/900 OPP bounds");
+                      strstr(c0, "900,") < c6 &&
+                      strstr(c0, "0x00000000F4009018") == NULL,
+                      "T8132 CPU0 (E-core) _CPC emits live 2892/1476/900 OPP bounds with _CPC[6] NULL");
                 CHECK(strstr(c6, "4464,") < c7 &&
                       strstr(c6, "2892,") < c7 &&
                       strstr(c6, "1800,") < c7 &&
-                      strstr(c6, "912,") < c7,
-                      "T8132 CPU6 (P-core) _CPC emits live 4464/2892/1800/912 OPP bounds");
+                      strstr(c6, "912,") < c7 &&
+                      strstr(c6, "0x00000000F4009198") == NULL,
+                      "T8132 CPU6 (P-core) _CPC emits live 4464/2892/1800/912 OPP bounds with _CPC[6] NULL");
+                CHECK(strstr(asl, "Name (_PSD") == NULL,
+                      "T8132 DSDT omits _PSD (prevents fxppm.sys ECPU0 P-state hang)");
             }
         }
     }
@@ -740,11 +789,16 @@ static void test_mcfg_dbg2_and_dynamic_sku(void)
     CHECK(strstr(asl, "\"Core Retention\"") != NULL, "S0ix _LPI emits Core Retention state name");
     const char *lpi2_pos = strstr(asl, "100,\n                            40,\n                            1,\n                            0,");
     CHECK(lpi2_pos != NULL, "S0ix _LPI State 1 (PSCI StateType=0 Core Retention) sets MinRes=100, WakeLat=40, ArchContextLost=0");
-    /* CPPC v3 \_SB._OSC + patchable CPPF marker + per-CPU _CPC Rev 3 (0xF4009000 + uid * 0x40) */
+    /* CPPC v3 \_SB._OSC + patchable CPPF marker + per-CPU _CPC Rev 3 (0xF4009000 + uid * 0x40) + _PSD */
     CHECK(strstr(asl, "Name (CPPF, 0x43505031)") != NULL, "CPPC DSDT emits patchable CPPF=0x43505031");
     CHECK(strstr(asl, "0811B06E-4A27-44F9-8D60-3CBBC22E7B48") != NULL, "DSDT emits Platform-Wide \\_SB._OSC UUID");
-    CHECK(strstr(asl, "CDW2 &= 0xFFFFFEFF") != NULL && strstr(asl, "CDW2 &= 0xFFFFAF9F") != NULL,
-          "\\_SB._OSC masks OS-Initiated LPI (bit 8) and gates CPPC bits (5/6/12/14) on CPPF");
+    CHECK(strstr(asl, "CDW1 &= 0xFFFFFFE1") != NULL &&
+          strstr(asl, "CDW2 &= 0xFFFFFEFF") != NULL &&
+          strstr(asl, "If (CPPF != 0x43505031)") != NULL &&
+          strstr(asl, "CDW2 &= 0xFFFFAF9F") != NULL &&
+          strstr(asl, "CreateDWordField (Arg3, 8, CDW3)") != NULL &&
+          strstr(asl, "CDW3 = 0") != NULL,
+          "\\_SB._OSC clears status bits 1..4, preserves PC-LPI+CPPC (0xFFFFFEFF), gates CPPC on CPPF, and zeroes CDW3");
     {
         const char *cpu0_pos = strstr(asl, "Device (CPU0)");
         const char *cpu1_pos = strstr(asl, "Device (CPU1)");
@@ -757,21 +811,25 @@ static void test_mcfg_dbg2_and_dynamic_sku(void)
                   strstr(cpu0_pos, "0x00000000F4009000, 0x03") < cpu1_pos &&
                   strstr(cpu0_pos, "0x00000000F4009008, 0x04") < cpu1_pos &&
                   strstr(cpu0_pos, "0x00000000F4009010, 0x04") < cpu1_pos &&
+                  strstr(cpu0_pos, "0x00000000F4009018") == NULL &&
                   strstr(cpu0_pos, "0x00000000F4009028, 0x03") < cpu1_pos &&
                   strstr(cpu0_pos, "0x00000000F400902C, 0x03") < cpu1_pos &&
                   strstr(cpu0_pos, "0x00000000F4009030, 0x03") < cpu1_pos &&
-                  strstr(cpu0_pos, "0x00000000F4009034, 0x03") < cpu1_pos,
-                  "T8112 CPU0 _CPC maps all 7 EL2 CPPC v3 registers at 0xF4009000 + {00,08,10,28,2C,30,34}");
+                  strstr(cpu0_pos, "0x00000000F4009034, 0x03") < cpu1_pos &&
+                  strstr(asl, "Name (_PSD") == NULL,
+                  "T8112 CPU0 _CPC maps all 7 EL2 CPPC v3 registers with _CPC[6] NULL & no _PSD");
             CHECK(strstr(cpu1_pos, "0x00000000F4009040, 0x03") < cpu4_pos,
                   "T8112 CPU1 _CPC uses 0x40-byte stride (0xF4009040)");
             CHECK(strstr(cpu4_pos, "3492,") < cpu7_pos &&
                   strstr(cpu4_pos, "0x00000000F4009100, 0x03") < cpu7_pos &&
                   strstr(cpu4_pos, "0x00000000F4009108, 0x04") < cpu7_pos &&
-                  strstr(cpu4_pos, "0x00000000F4009110, 0x04") < cpu7_pos,
-                  "T8112 CPU4 (P-core) _CPC declares HighestPerf=3492 at 0xF4009100");
+                  strstr(cpu4_pos, "0x00000000F4009110, 0x04") < cpu7_pos &&
+                  strstr(cpu4_pos, "0x00000000F4009118") == NULL,
+                  "T8112 CPU4 (P-core) _CPC declares HighestPerf=3492 with _CPC[6] NULL");
             CHECK(strstr(cpu7_pos, "0x00000000F40091C0, 0x03") < com0_pos &&
+                  strstr(cpu7_pos, "0x00000000F40091D8") == NULL &&
                   strstr(cpu7_pos, "0x00000000F40091F4, 0x03") < com0_pos,
-                  "T8112 CPU7 (P-core) _CPC maps Desired=0xF40091C0 & PerfLimited=0xF40091F4");
+                  "T8112 CPU7 (P-core) _CPC maps Desired=0xF40091C0 & PerfLimited=0xF40091F4 with _CPC[6] NULL");
         }
     }
     const char *atc0_pos = strstr(asl, "Device (ATC0)");
@@ -809,9 +867,48 @@ static void test_mcfg_dbg2_and_dynamic_sku(void)
         CHECK(ASI_VUART0_BASE == 0xF400C000ULL, "ASI_VUART0_BASE == 0xF400C000");
         CHECK(SENR_CAP_VUART_PL011 == (1u << 8), "SENR_CAP_VUART_PL011 == BIT(8)");
         CHECK(SENR_CAP_STANDALONE_XHC0 == (1u << 9), "SENR_CAP_STANDALONE_XHC0 == BIT(9)");
+        CHECK(SENR_CAP_XHC0_LIVE == (1u << 10), "SENR_CAP_XHC0_LIVE == BIT(10)");
+        CHECK(SENR_CAP_XHC1_LIVE == (1u << 12), "SENR_CAP_XHC1_LIVE == BIT(12) (0x1000)");
+        CHECK(ASI_ACPI_AWFL_XHC1 == (1u << 15), "ASI_ACPI_AWFL_XHC1 == BIT(15) (0x8000)");
+        CHECK((ASI_ACPI_AWFL_ALL_OPTIN & ASI_ACPI_AWFL_XHC1) == 0u,
+              "ASI_ACPI_AWFL_XHC1 is excluded from NVRAM/FLGL opt-in mask");
+        CHECK(ASI_ACPI_AWFL_PATCH_MASK == (ASI_ACPI_AWFL_ALL_OPTIN | ASI_ACPI_AWFL_XHC1),
+              "ASI_ACPI_AWFL_PATCH_MASK covers both opt-in [23:16] and XHC1 bit 15");
         CHECK(ASI_ACPI_AWFL_XHC0 == (1u << 21), "ASI_ACPI_AWFL_XHC0 == BIT(21)");
         CHECK(ASI_ACPI_AWFL_MEDIA == (1u << 22), "ASI_ACPI_AWFL_MEDIA == BIT(22)");
         CHECK(ASI_ACPI_AWFL_ANE == (1u << 23), "ASI_ACPI_AWFL_ANE == BIT(23)");
+
+        /* Stage-2 AWFL interlock tests for XHC0 / XHC1 / EXT_DP / NVRAM lockout */
+        {
+            uint32_t req = 0u;
+            /* Live Mac16,13 tethered on Port 1: XHC0_LIVE=1, XHC1_LIVE=0, EXT_DP=0 */
+            uint32_t awfl_tether1 = asi_acpi_resolve_el2_awfl(0x01CF13BFu, 0x424C0DDBu, 0u, &req);
+            CHECK((awfl_tether1 & ASI_ACPI_AWFL_XHC0) != 0u &&
+                  (awfl_tether1 & ASI_ACPI_AWFL_XHC1) == 0u &&
+                  (awfl_tether1 & ASI_ACPI_AWFL_EXT_DP) == 0u &&
+                  (awfl_tether1 & ASI_ACPI_AWFL_ANE) != 0u &&
+                  (awfl_tether1 & ASI_ACPI_AWFL_MEDIA) != 0u,
+                  "Mac16,13 Port-1 tether: XHC0=1, XHC1=0 (protected), EXT_DP=0, ANE/MEDIA=1");
+            /* Untethered standalone: XHC0_LIVE=1 and XHC1_LIVE=1 (SCAP bit 12) */
+            uint32_t awfl_free = asi_acpi_resolve_el2_awfl(0x01CF1BBFu, 0x424C1EDBu, 0u, &req);
+            CHECK((awfl_free & ASI_ACPI_AWFL_XHC0) != 0u &&
+                  (awfl_free & ASI_ACPI_AWFL_XHC1) != 0u,
+                  "Mac16,13 standalone untethered: BOTH XHC0 (bit 21) and XHC1 (bit 15) enabled");
+            /* Tethered on Port 0, Port 1 free: XHC0_LIVE=0, XHC1_LIVE=1 */
+            uint32_t awfl_tether0 = asi_acpi_resolve_el2_awfl(ASI_EL2_FLGL_XHCI,
+                                                              0x424C0000u | SENR_CAP_VUART_PL011 | SENR_CAP_XHC1_LIVE,
+                                                              0u, &req);
+            CHECK(awfl_tether0 == ASI_ACPI_AWFL_XHC1,
+                  "Port-0 tether with SCAP_XHC1_LIVE: XHC0=0, XHC1=0x8000");
+            /* FLGL_XHCI=0 blocks XHC1 even if SCAP bit 12 is set */
+            CHECK((asi_acpi_resolve_el2_awfl(0u, 0x424C0000u | SENR_CAP_XHC1_LIVE, 0xFFFFFFFFu, &req) &
+                   (ASI_ACPI_AWFL_XHC0 | ASI_ACPI_AWFL_XHC1)) == 0u,
+                  "Stage-2 FLGL_XHCI=0 and NVRAM 0xFFFFFFFF can NEVER enable XHC0 or XHC1");
+            /* NVRAM cannot force XHC1 when Port 1 is tethered (SCAP bit 12 = 0) */
+            CHECK((asi_acpi_resolve_el2_awfl(0x01CF13BFu, 0x424C0DDBu, 0xFFFFFFFFu, &req) &
+                   (ASI_ACPI_AWFL_XHC1 | ASI_ACPI_AWFL_EXT_DP)) == 0u,
+                  "NVRAM 0xFFFFFFFF cannot bypass Port-1 XHC1 tether lockout or Stage-2 EXT_DP=0");
+        }
         CHECK(ASI_GIC_PLAT_GFX_ASC_SPI == 718u, "ASI_GIC_PLAT_GFX_ASC_SPI == 718");
         CHECK(ASI_GIC_PLAT_AVD0_SPI == 719u, "ASI_GIC_PLAT_AVD0_SPI == 719");
         CHECK(ASI_GIC_PLAT_AVE0_SPI == 720u, "ASI_GIC_PLAT_AVE0_SPI == 720");

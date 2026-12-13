@@ -154,10 +154,12 @@ static void test_dvfs_t6041_and_multisoc(void)
     assert(pep.profile.clusters[1].mmio_base == APPLE_CLUSTER_P0_BASE);
     assert(pep.profile.clusters[2].mmio_base == APPLE_CLUSTER_P1_BASE);
 
-    /* T6041 must NOT touch 0x440f8 (SErrors in raw boot mode per m1n1) */
+    /* T6041 must NOT touch 0x440f8 (SErrors in raw boot mode per m1n1) and MUST preserve
+     * firmware control bits BIT(23) & BIT(42) (never clear BIT(23) or set BIT(42) on M4/T604x). */
     assert(!hw.wrote_440f8[0] && !hw.wrote_440f8[1] && !hw.wrote_440f8[2]);
-    assert((hw.pstate_reg[0] & APPLE_CLUSTER_PSTATE_M2_APSC_DIS) == 0ULL);
-    assert((hw.pstate_reg[1] & APPLE_CLUSTER_PSTATE_FIXED_FREQ_PLL) != 0ULL);
+    assert((hw.pstate_reg[0] & APPLE_CLUSTER_PSTATE_M2_APSC_DIS) != 0ULL);
+    assert((hw.pstate_reg[1] & APPLE_CLUSTER_PSTATE_FIXED_FREQ_PLL) == 0ULL);
+    assert((hw.pstate_reg[2] & APPLE_CLUSTER_PSTATE_M2_APSC_DIS) != 0ULL);
 
     /* Boot-to-100% native turbo immediately programmed (E0=10 @ 2890 MHz, P0/P1=17 @ 4512 MHz) */
     uint32_t ps = 0u;
@@ -219,8 +221,12 @@ static void test_dvfs_t6041_and_multisoc(void)
 
     /* T8112 (M2 Air J413, 2 clusters 4E+4P, fanless): exact ADT E=2424 MHz (P7), P=3492 MHz (P17) */
     memset(&hw, 0, sizeof(hw));
+    hw.pstate_reg[0] = APPLE_CLUSTER_PSTATE_M2_APSC_DIS;
+    hw.pstate_reg[1] = APPLE_CLUSTER_PSTATE_M2_APSC_DIS;
     apple_dvfs_pep_t m2_pep;
     assert(apple_dvfs_init(&m2_pep, APPLE_SOC_T8112, &ops) == APPLE_DVFS_OK);
+    assert((hw.pstate_reg[0] & APPLE_CLUSTER_PSTATE_M2_APSC_DIS) == 0ULL);
+    assert((hw.pstate_reg[1] & APPLE_CLUSTER_PSTATE_FIXED_FREQ_PLL) != 0ULL);
     assert(m2_pep.profile.cluster_count == 2u);
     assert(!m2_pep.profile.has_active_cooling);
     assert(m2_pep.profile.default_fan_count == 0u);
@@ -264,6 +270,11 @@ static void test_dvfs_t6041_and_multisoc(void)
     assert(m4_t8132_pep.profile.total_cores == 10u);
     assert(!m4_t8132_pep.profile.has_active_cooling && m4_t8132_pep.profile.default_fan_count == 0u);
     assert(!hw.wrote_440f8[0] && !hw.wrote_440f8[1]);
+    /* T8132 MUST preserve firmware control bits BIT(23) & BIT(42) (never clear BIT(23) or set BIT(42)) */
+    assert((hw.pstate_reg[0] & APPLE_CLUSTER_PSTATE_M2_APSC_DIS) != 0ULL);
+    assert((hw.pstate_reg[1] & APPLE_CLUSTER_PSTATE_M2_APSC_DIS) != 0ULL);
+    assert((hw.pstate_reg[0] & APPLE_CLUSTER_PSTATE_FIXED_FREQ_PLL) == 0ULL);
+    assert((hw.pstate_reg[1] & APPLE_CLUSTER_PSTATE_FIXED_FREQ_PLL) == 0ULL);
     assert(m4_t8132_pep.clusters[0].desc.max_pstate == 8u &&
            m4_t8132_pep.clusters[0].desc.default_pstate == 8u &&
            m4_t8132_pep.clusters[0].desc.opp_count == 8u);
@@ -543,6 +554,40 @@ static void mock_smc_set_u32(mock_smc_hw_t *hw, uint32_t key, uint32_t v)
         (uint8_t)((v >> 24) & 0xFFu)
     };
     mock_smc_set_key(hw, key, APPLE_SMC_TYPE_UI32, b, 4u);
+}
+
+static void mock_smc_set_hex32(mock_smc_hw_t *hw, uint32_t key, uint32_t v)
+{
+    uint8_t b[4] = {
+        (uint8_t)(v & 0xFFu),
+        (uint8_t)((v >> 8) & 0xFFu),
+        (uint8_t)((v >> 16) & 0xFFu),
+        (uint8_t)((v >> 24) & 0xFFu)
+    };
+    mock_smc_set_key(hw, key, APPLE_SMC_TYPE_HEX, b, 4u);
+}
+
+static void mock_smc_set_hex64(mock_smc_hw_t *hw, uint32_t key, uint64_t v)
+{
+    uint8_t b[8] = {
+        (uint8_t)(v & 0xFFu),
+        (uint8_t)((v >> 8) & 0xFFu),
+        (uint8_t)((v >> 16) & 0xFFu),
+        (uint8_t)((v >> 24) & 0xFFu),
+        (uint8_t)((v >> 32) & 0xFFu),
+        (uint8_t)((v >> 40) & 0xFFu),
+        (uint8_t)((v >> 48) & 0xFFu),
+        (uint8_t)((v >> 56) & 0xFFu)
+    };
+    mock_smc_set_key(hw, key, APPLE_SMC_TYPE_HEX, b, 8u);
+}
+
+static void mock_smc_del_key(mock_smc_hw_t *hw, uint32_t key)
+{
+    mock_smc_entry_t *e = mock_smc_find(hw, key);
+    if (e != NULL) {
+        e->present = false;
+    }
 }
 
 static void mock_smc_set_s16(mock_smc_hw_t *hw, uint32_t key, int16_t v)
@@ -5049,6 +5094,516 @@ static void test_m8c_atc_monitor_vdm_tx_and_fpe2_fan(void)
     printf("[PASS] test_m8c_atc_monitor_vdm_tx_and_fpe2_fan (AtcPhy +0x20000/+0x20008/+0x2000C, monitor_only, VDM TX, fpe2/flt F*Tg, Mac16,13 T8132 + SPMI aux guard)\n");
 }
 
+static void test_m4_live_battery_ac_unplug_and_power_state(void)
+{
+    /* Verify M4 SMC FourCCs & bitmask constants */
+    char fcc[5];
+    apple_smc_fourcc_to_str(APPLE_SMC_KEY_CHIS, fcc); assert(strcmp(fcc, "CHIS") == 0);
+    apple_smc_fourcc_to_str(APPLE_SMC_KEY_CHCE, fcc); assert(strcmp(fcc, "CHCE") == 0);
+    apple_smc_fourcc_to_str(APPLE_SMC_KEY_CHCC, fcc); assert(strcmp(fcc, "CHCC") == 0);
+    apple_smc_fourcc_to_str(APPLE_SMC_KEY_CHSC, fcc); assert(strcmp(fcc, "CHSC") == 0);
+    apple_smc_fourcc_to_str(APPLE_SMC_KEY_CH0R, fcc); assert(strcmp(fcc, "CH0R") == 0);
+    apple_smc_fourcc_to_str(APPLE_SMC_KEY_CHNC, fcc); assert(strcmp(fcc, "CHNC") == 0);
+    apple_smc_fourcc_to_str(APPLE_SMC_KEY_BSFC, fcc); assert(strcmp(fcc, "BSFC") == 0);
+    apple_smc_fourcc_to_str(APPLE_SMC_KEY_ACST, fcc); assert(strcmp(fcc, "ACSt") == 0);
+
+    /* Use strict key-size M2/M4 SMC mock (returns 0x87 on width mismatch, shmem for >4B CHNC) */
+    mock_m2_smc_hw_t m4;
+    memset(&m4, 0, sizeof(m4));
+    m4.sram_base_pa    = APPLE_SMC_T8132_SRAM_BASE;
+    m4.real_shmem_off  = 0x0200u;
+    m4.strict_key_size = true;
+
+    /* Live Mac16,13 (MacBook Air M4 / T8132): AC-N is static port count = 3; CH0I/ACIN absent (0x84)! */
+    mock_smc_set_u32(&m4.base, APPLE_SMC_KEY_NKEY, 900u);
+    mock_smc_set_u8(&m4.base,  APPLE_SMC_KEY_MSLD, 0u);
+    mock_smc_set_u16(&m4.base, APPLE_SMC_KEY_B0AV, 12450u);
+    mock_smc_set_s16(&m4.base, APPLE_SMC_KEY_B0AC, 2400);    /* +2.4 A charging */
+    mock_smc_set_u16(&m4.base, APPLE_SMC_KEY_B0RM, 3500u);
+    mock_smc_set_u16(&m4.base, APPLE_SMC_KEY_B0FC, 5000u);
+    mock_smc_set_u16(&m4.base, APPLE_SMC_KEY_B0DC, 5100u);
+    mock_smc_set_u16(&m4.base, APPLE_SMC_KEY_B0CT, 18u);
+    mock_smc_set_u16(&m4.base, APPLE_SMC_KEY_BRSC, 70u);
+    mock_smc_set_u32(&m4.base, APPLE_SMC_KEY_CHTE, 0u);
+    mock_smc_set_u8(&m4.base,  APPLE_SMC_KEY_AC_N, 3u);      /* Static hardware charging ports = 3! */
+    mock_smc_set_u32(&m4.base, APPLE_SMC_KEY_CHIS, 1u);
+    mock_smc_set_u8(&m4.base,  APPLE_SMC_KEY_CHCE, 1u);
+    mock_smc_set_u8(&m4.base,  APPLE_SMC_KEY_CHCC, 1u);
+    mock_smc_set_u8(&m4.base,  APPLE_SMC_KEY_CHSC, 1u);
+    mock_smc_set_hex32(&m4.base, APPLE_SMC_KEY_CH0R, 0u);
+    mock_smc_set_hex64(&m4.base, APPLE_SMC_KEY_CHNC, 0ULL);
+    {
+        uint8_t z = 0u;
+        mock_smc_set_key(&m4.base, APPLE_SMC_KEY_BSFC, APPLE_SMC_TYPE_FLAG, &z, 1u);
+    }
+    mock_smc_set_hex32(&m4.base, APPLE_SMC_KEY_ACST, APPLE_SMC_ACST_CAN_BOOT_IBOOT);
+
+    apple_smc_transport_ops_t ops = {
+        .send_msg        = mock_m2_smc_send,
+        .recv_msg        = mock_m2_smc_recv,
+        .shmem_read      = mock_m2_smc_shmem_read,
+        .shmem_write     = mock_m2_smc_shmem_write,
+        .on_notification = NULL,
+        .ctx             = &m4,
+        .udelay          = NULL
+    };
+
+    apple_smc_dev_t smc;
+    assert(apple_smc_attach_running(&smc, &ops, APPLE_SMC_T8132_SRAM_BASE + m4.real_shmem_off) == APPLE_SMC_OK);
+
+    /* Case 1: Plugged in & charging on M4 */
+    apple_battery_status_t batt;
+    assert(apple_smc_read_battery(&smc, &batt) == APPLE_SMC_OK);
+    assert(batt.ac_online && batt.battery_present && !batt.charging_inhibited);
+    assert(batt.power_state == (APPLE_BATT_POWER_ON_LINE | APPLE_BATT_CHARGING));
+    assert(batt.rate_mw == 29880);
+    assert(batt.estimated_runtime_sec == 0xFFFFFFFFu);
+
+    /* Case 1b: BMS_BUSY bits in CH0R (bit 8) and CHNC (bit 23) MUST NOT inhibit AC or charging */
+    mock_smc_set_hex32(&m4.base, APPLE_SMC_KEY_CH0R, APPLE_SMC_CH0R_BMS_BUSY_BIT);
+    mock_smc_set_hex64(&m4.base, APPLE_SMC_KEY_CHNC, APPLE_SMC_CHNC_BMS_BUSY_BIT);
+    assert(apple_smc_read_battery(&smc, &batt) == APPLE_SMC_OK);
+    assert(batt.ac_online && !batt.charging_inhibited);
+    assert(batt.power_state == (APPLE_BATT_POWER_ON_LINE | APPLE_BATT_CHARGING));
+    mock_smc_set_hex32(&m4.base, APPLE_SMC_KEY_CH0R, 0u);
+    mock_smc_set_hex64(&m4.base, APPLE_SMC_KEY_CHNC, 0ULL);
+
+    /* Case 2: Unplugged & discharging on M4 while AC-N STILL reports static 3! */
+    mock_smc_set_u32(&m4.base, APPLE_SMC_KEY_CHIS, 0u);
+    mock_smc_set_u8(&m4.base,  APPLE_SMC_KEY_CHCE, 0u);
+    mock_smc_set_u8(&m4.base,  APPLE_SMC_KEY_CHCC, 0u);
+    mock_smc_set_u8(&m4.base,  APPLE_SMC_KEY_CHSC, 0u);
+    mock_smc_set_s16(&m4.base, APPLE_SMC_KEY_B0AC, -1400);
+    assert(apple_smc_read_battery(&smc, &batt) == APPLE_SMC_OK);
+    assert(!batt.ac_online);
+    assert(batt.ac_adapter_count == 3u); /* Static port count preserved, NEVER forces AC online! */
+    assert(batt.power_state == APPLE_BATT_DISCHARGING);
+    assert((batt.power_state & (APPLE_BATT_POWER_ON_LINE | APPLE_BATT_CHARGING)) == 0u);
+    assert(batt.rate_mw == -17430);
+    assert(batt.estimated_runtime_sec == 9000u);
+
+    /* Case 3a: Unplugged gas-gauge averaging lag (B0AC briefly > 0 right after unplug!) */
+    mock_smc_set_s16(&m4.base, APPLE_SMC_KEY_B0AC, 1200);
+    assert(apple_smc_read_battery(&smc, &batt) == APPLE_SMC_OK);
+    assert(!batt.ac_online);
+    assert(batt.power_state == APPLE_BATT_DISCHARGING);
+    assert(batt.rate_mw == APPLE_BATT_UNKNOWN_RATE);
+    assert((uint32_t)batt.rate_mw == 0x80000000u);
+    assert(batt.estimated_runtime_sec == 0xFFFFFFFFu);
+
+    /* Guard: APPLE_BATT_UNKNOWN_RATE must never poison sleep engine active_avg_mw */
+    {
+        apple_sleep_engine_t eng;
+        assert(apple_sleep_init(&eng, NULL, NULL) == APPLE_SLEEP_OK);
+        apple_sleep_batt_sample_t s = {
+            .remaining_mah = batt.remaining_mah,
+            .remaining_mwh = batt.capacity_mwh,
+            .voltage_mv    = batt.voltage_mv,
+            .current_ma    = batt.current_ma,
+            .rate_mw       = batt.rate_mw,
+            .ac_online     = batt.ac_online,
+            .valid         = true
+        };
+        apple_sleep_record_power_sample(&eng, &s);
+        assert(eng.active_avg_mw == 0u);
+    }
+
+    /* Case 3b: Unplugged gas-gauge averaging lag (B0AC == 0 right after unplug!) */
+    mock_smc_set_s16(&m4.base, APPLE_SMC_KEY_B0AC, 0);
+    assert(apple_smc_read_battery(&smc, &batt) == APPLE_SMC_OK);
+    assert(!batt.ac_online);
+    assert(batt.power_state == APPLE_BATT_DISCHARGING);
+    assert(batt.rate_mw == 0);
+
+    /* Case 4a: Full battery on AC via BSFC = 1 -> POWER_ON_LINE only */
+    mock_smc_set_u32(&m4.base, APPLE_SMC_KEY_CHIS, 1u);
+    mock_smc_set_u8(&m4.base,  APPLE_SMC_KEY_CHCE, 1u);
+    mock_smc_set_u8(&m4.base,  APPLE_SMC_KEY_CHCC, 1u);
+    mock_smc_set_u8(&m4.base,  APPLE_SMC_KEY_CHSC, 0u);
+    mock_smc_set_s16(&m4.base, APPLE_SMC_KEY_B0AC, 0);
+    mock_smc_set_u16(&m4.base, APPLE_SMC_KEY_B0RM, 5000u);
+    mock_smc_set_u16(&m4.base, APPLE_SMC_KEY_BRSC, 100u);
+    {
+        uint8_t one = 1u;
+        mock_smc_set_key(&m4.base, APPLE_SMC_KEY_BSFC, APPLE_SMC_TYPE_FLAG, &one, 1u);
+    }
+    assert(apple_smc_read_battery(&smc, &batt) == APPLE_SMC_OK);
+    assert(batt.ac_online);
+    assert(batt.power_state == APPLE_BATT_POWER_ON_LINE);
+
+    /* Case 4b: Full battery on AC via CHNC bit 0 (BATTERY_FULL) with BSFC = 0 */
+    {
+        uint8_t z = 0u;
+        mock_smc_set_key(&m4.base, APPLE_SMC_KEY_BSFC, APPLE_SMC_TYPE_FLAG, &z, 1u);
+    }
+    mock_smc_set_hex64(&m4.base, APPLE_SMC_KEY_CHNC, APPLE_SMC_CHNC_BATTERY_FULL_BIT);
+    assert(apple_smc_read_battery(&smc, &batt) == APPLE_SMC_OK);
+    assert(batt.ac_online);
+    assert(batt.power_state == APPLE_BATT_POWER_ON_LINE);
+
+    /* Case 5: 80% charge-limit hold on AC (CHNC non-zero non-full, CHTE=1) */
+    mock_smc_set_u16(&m4.base, APPLE_SMC_KEY_B0RM, 4000u);
+    mock_smc_set_u16(&m4.base, APPLE_SMC_KEY_BRSC, 80u);
+    mock_smc_set_u32(&m4.base, APPLE_SMC_KEY_CHTE, 1u);
+    mock_smc_set_hex64(&m4.base, APPLE_SMC_KEY_CHNC, 0x0000000000000004ULL);
+    mock_smc_set_s16(&m4.base, APPLE_SMC_KEY_B0AC, 0);
+    assert(apple_smc_read_battery(&smc, &batt) == APPLE_SMC_OK);
+    assert(batt.ac_online && batt.charging_inhibited);
+    assert(batt.power_state == APPLE_BATT_POWER_ON_LINE);
+
+    /* Case 5b: 80% hold on AC while heavy load draws from battery (b0ac < 0) */
+    mock_smc_set_s16(&m4.base, APPLE_SMC_KEY_B0AC, -300);
+    assert(apple_smc_read_battery(&smc, &batt) == APPLE_SMC_OK);
+    assert(batt.ac_online);
+    assert(batt.power_state == (APPLE_BATT_POWER_ON_LINE | APPLE_BATT_DISCHARGING));
+
+    /* Case 6: CHIS!=0 overridden by CHCE==0, CHCC==0, and non-BMS_BUSY CH0R inhibit */
+    mock_smc_set_u32(&m4.base, APPLE_SMC_KEY_CHTE, 0u);
+    mock_smc_set_hex64(&m4.base, APPLE_SMC_KEY_CHNC, 0ULL);
+    mock_smc_set_s16(&m4.base, APPLE_SMC_KEY_B0AC, -500);
+    mock_smc_set_u8(&m4.base,  APPLE_SMC_KEY_CHCE, 0u);
+    assert(apple_smc_read_battery(&smc, &batt) == APPLE_SMC_OK);
+    assert(!batt.ac_online && batt.power_state == APPLE_BATT_DISCHARGING);
+
+    mock_smc_set_u8(&m4.base, APPLE_SMC_KEY_CHCE, 1u);
+    mock_smc_set_u8(&m4.base, APPLE_SMC_KEY_CHCC, 0u);
+    assert(apple_smc_read_battery(&smc, &batt) == APPLE_SMC_OK);
+    assert(!batt.ac_online && batt.power_state == APPLE_BATT_DISCHARGING);
+
+    mock_smc_set_u8(&m4.base, APPLE_SMC_KEY_CHCC, 1u);
+    mock_smc_set_hex32(&m4.base, APPLE_SMC_KEY_CH0R, 0x00000001u); /* Adapter inhibit bit 0 */
+    assert(apple_smc_read_battery(&smc, &batt) == APPLE_SMC_OK);
+    assert(!batt.ac_online && batt.charging_inhibited);
+    assert(batt.power_state == APPLE_BATT_DISCHARGING);
+
+    /* Case 6b: 2-byte M1/M2 CH0R width mismatch retry (0x87 -> GET_KEY_INFO -> 2B read) */
+    {
+        uint8_t ch0r_2b[2] = { 0x02u, 0x00u };
+        mock_smc_set_key(&m4.base, APPLE_SMC_KEY_CH0R, APPLE_SMC_TYPE_HEX, ch0r_2b, 2u);
+        assert(apple_smc_read_battery(&smc, &batt) == APPLE_SMC_OK);
+        assert(!batt.ac_online && batt.charging_inhibited);
+        assert(batt.power_state == APPLE_BATT_DISCHARGING);
+        mock_smc_set_hex32(&m4.base, APPLE_SMC_KEY_CH0R, 0u);
+    }
+
+    /* Case 7: ACSt bit 1 (CAN_BOOT_IBOOT == 0) triggers APPLE_BATT_CRITICAL even when SoC > 5% */
+    mock_smc_set_u32(&m4.base, APPLE_SMC_KEY_CHIS, 0u);
+    mock_smc_set_u8(&m4.base,  APPLE_SMC_KEY_CHCE, 0u);
+    mock_smc_set_hex32(&m4.base, APPLE_SMC_KEY_ACST, 0u);
+    assert(apple_smc_read_battery(&smc, &batt) == APPLE_SMC_OK);
+    assert(!batt.ac_online);
+    assert(batt.power_state == (APPLE_BATT_DISCHARGING | APPLE_BATT_CRITICAL));
+    mock_smc_set_hex32(&m4.base, APPLE_SMC_KEY_ACST, APPLE_SMC_ACST_CAN_BOOT_IBOOT);
+
+    /* Case 8: Precedence fallback when CHIS/CHCE absent -> AC-W signed -1 beats AC-N=3, CHSC drives charging */
+    mock_smc_del_key(&m4.base, APPLE_SMC_KEY_CHIS);
+    mock_smc_del_key(&m4.base, APPLE_SMC_KEY_CHCE);
+    mock_smc_del_key(&m4.base, APPLE_SMC_KEY_CHNC);
+    mock_smc_set_u8(&m4.base,  APPLE_SMC_KEY_AC_W, 0xFFu); /* -1 = no active AC port */
+    assert(apple_smc_read_battery(&smc, &batt) == APPLE_SMC_OK);
+    assert(!batt.ac_online && batt.power_state == APPLE_BATT_DISCHARGING);
+
+    mock_smc_set_u8(&m4.base,  APPLE_SMC_KEY_AC_W, 2u);    /* Port 2 active */
+    mock_smc_set_u8(&m4.base,  APPLE_SMC_KEY_CHSC, 1u);
+    mock_smc_set_s16(&m4.base, APPLE_SMC_KEY_B0AC, 0);
+    assert(apple_smc_read_battery(&smc, &batt) == APPLE_SMC_OK);
+    assert(batt.ac_online && batt.power_state == (APPLE_BATT_POWER_ON_LINE | APPLE_BATT_CHARGING));
+
+    printf("[PASS] test_m4_live_battery_ac_unplug_and_power_state (CHIS/CHCE/CHCC/CHSC/CH0R/CHNC/BSFC/ACSt, AC-N=3 unplug, B0AC lag, 80%% hold)\n");
+}
+
+typedef struct {
+    mock_dvfs_hw_t base;
+    uint32_t       written_pstates[APPLE_DVFS_MAX_CLUSTERS][32];
+    uint32_t       written_count[APPLE_DVFS_MAX_CLUSTERS];
+    bool           corrupt_readback_ctrl[APPLE_DVFS_MAX_CLUSTERS];
+    bool           corrupt_readback_ps[APPLE_DVFS_MAX_CLUSTERS];
+} mock_dvfs_trace_hw_t;
+
+static uint64_t mock_dvfs_trace_region_size(void *ctx, uint32_t cl)
+{
+    mock_dvfs_trace_hw_t *t = (mock_dvfs_trace_hw_t *)ctx;
+    return mock_dvfs_region_size(&t->base, cl);
+}
+
+static uint64_t mock_dvfs_trace_read64(void *ctx, uint32_t cl, uint64_t off)
+{
+    mock_dvfs_trace_hw_t *t = (mock_dvfs_trace_hw_t *)ctx;
+    uint64_t v = mock_dvfs_read64(&t->base, cl, off);
+    if (off == APPLE_CLUSTER_PSTATE_OFF && (v & APPLE_CLUSTER_PSTATE_BUSY) == 0ULL) {
+        if (t->corrupt_readback_ctrl[cl]) {
+            v ^= (1ULL << 40); /* Flip unrelated control bit */
+        }
+        if (t->corrupt_readback_ps[cl]) {
+            v = (v & ~APPLE_CLUSTER_PSTATE_DESIRED1_MASK) | 1ULL;
+        }
+    }
+    return v;
+}
+
+static void mock_dvfs_trace_write64(void *ctx, uint32_t cl, uint64_t off, uint64_t val)
+{
+    mock_dvfs_trace_hw_t *t = (mock_dvfs_trace_hw_t *)ctx;
+    if (off == APPLE_CLUSTER_PSTATE_OFF && (val & APPLE_CLUSTER_PSTATE_SET) != 0ULL) {
+        if (t->written_count[cl] < 32u) {
+            t->written_pstates[cl][t->written_count[cl]++] =
+                (uint32_t)(val & APPLE_CLUSTER_PSTATE_DESIRED1_MASK);
+        }
+    }
+    mock_dvfs_write64(&t->base, cl, off, val);
+}
+
+static void mock_dvfs_trace_udelay(void *ctx, uint32_t usec)
+{
+    mock_dvfs_trace_hw_t *t = (mock_dvfs_trace_hw_t *)ctx;
+    mock_dvfs_udelay(&t->base, usec);
+}
+
+static void test_dvfs_t8132_sw_any_adt_opp_and_readback_safety(void)
+{
+    /* 1. M4 Pro Brava Chop MIDR 0x54/0x55 & M4 Donan 0x52/0x53 detection */
+    assert(apple_dvfs_detect_soc(0x52u, 2u, 10u) == APPLE_SOC_T8132);
+    assert(apple_dvfs_detect_soc(0x53u, 2u, 10u) == APPLE_SOC_T8132);
+    assert(apple_dvfs_detect_soc(0x54u, 3u, 14u) == APPLE_SOC_T6040);
+    assert(apple_dvfs_detect_soc(0x55u, 3u, 14u) == APPLE_SOC_T6040);
+
+    mock_dvfs_trace_hw_t hw;
+    memset(&hw, 0, sizeof(hw));
+    hw.base.enforce_aperture = true;
+    hw.base.aperture_size[0] = 0x40000ULL;
+    hw.base.aperture_size[1] = 0x40000ULL;
+    /* Match live M4 hardware CLUSTER_PSTATE where firmware leaves BIT(23) & BIT(42) set */
+    hw.base.pstate_reg[0]    = APPLE_CLUSTER_PSTATE_FIXED_FREQ_PLL | APPLE_CLUSTER_PSTATE_M2_APSC_DIS | 5ULL;
+    hw.base.pstate_reg[1]    = APPLE_CLUSTER_PSTATE_FIXED_FREQ_PLL | APPLE_CLUSTER_PSTATE_M2_APSC_DIS | 6ULL;
+
+    apple_dvfs_mmio_ops_t ops = {
+        .read64      = mock_dvfs_trace_read64,
+        .write64     = mock_dvfs_trace_write64,
+        .udelay      = mock_dvfs_trace_udelay,
+        .ctx         = &hw,
+        .region_size = mock_dvfs_trace_region_size
+    };
+
+    apple_dvfs_pep_t pep;
+    assert(apple_dvfs_init(&pep, APPLE_SOC_T8132, &ops) == APPLE_DVFS_OK);
+    assert(pep.profile.step_up_only);
+    assert(pep.profile.preserve_fw_ctrl_bits);
+    assert(pep.profile.boot_cpu_idx == 6u);
+    assert(APPLE_DVFS_SWITCH_TIMEOUT_US == 2000u);
+    assert(pep.clusters[0].warm_attached && pep.clusters[1].warm_attached);
+    assert((hw.base.pstate_reg[0] & APPLE_CLUSTER_PSTATE_M2_APSC_DIS) != 0ULL);
+    assert((hw.base.pstate_reg[1] & APPLE_CLUSTER_PSTATE_M2_APSC_DIS) != 0ULL);
+    assert((hw.base.pstate_reg[0] & APPLE_CLUSTER_PSTATE_FIXED_FREQ_PLL) != 0ULL);
+    assert((hw.base.pstate_reg[1] & APPLE_CLUSTER_PSTATE_FIXED_FREQ_PLL) != 0ULL);
+
+    /* Verify raised 2000 us switch timeout handles a 1000 us M4 PLL/rail transition without failing */
+    hw.base.busy_polls_remaining[1] = 1000u;
+    assert(apple_dvfs_set_pstate_raw(&pep, 1u, 20u) == APPLE_DVFS_OK);
+    assert(!pep.clusters[1].faulted);
+
+    /* Verify exact T8132 Windows logical CPU -> (cluster, core) mapping with boot_cpu_idx = 6:
+     *   Win CPU 0    -> _UID 6    -> P0 (cluster 1, core 0)
+     *   Win CPU 1..6 -> _UID 0..5 -> E0..E5 (cluster 0, core 0..5)
+     *   Win CPU 7..9 -> _UID 7..9 -> P1..P3 (cluster 1, core 1..3) */
+    {
+        static const uint32_t exp_cl[10]   = { 1u, 0u, 0u, 0u, 0u, 0u, 0u, 1u, 1u, 1u };
+        static const uint32_t exp_core[10] = { 0u, 0u, 1u, 2u, 3u, 4u, 5u, 1u, 2u, 3u };
+        for (uint32_t wcpu = 0u; wcpu < 10u; wcpu++) {
+            uint32_t r_cl = 99u, r_core = 99u;
+            assert(apple_dvfs_resolve_cpu_topology(&pep, wcpu, &r_cl, &r_core));
+            assert(r_cl == exp_cl[wcpu] && r_core == exp_core[wcpu]);
+        }
+        uint32_t r_cl = 0u, r_core = 0u;
+        assert(!apple_dvfs_resolve_cpu_topology(&pep, 10u, &r_cl, &r_core));
+    }
+
+    /* Boot stepped up +1 at a time: E0 5->6->7->8, P0 6->7->...->20 */
+    assert(hw.written_count[0] == 3u);
+    assert(hw.written_pstates[0][0] == 6u && hw.written_pstates[0][1] == 7u && hw.written_pstates[0][2] == 8u);
+    assert(hw.written_count[1] == 14u);
+    for (uint32_t i = 0u; i < 14u; i++) {
+        assert(hw.written_pstates[1][i] == 7u + i);
+    }
+
+    uint32_t ps = 0u;
+    assert(apple_dvfs_read_pstate_raw(&pep, 0u, &ps) == APPLE_DVFS_OK && ps == 8u);
+    assert(apple_dvfs_read_pstate_raw(&pep, 1u, &ps) == APPLE_DVFS_OK && ps == 20u);
+
+    /* 2. PR #90 direct-down jump (P20 -> P1 in 1 single write) + pre-write BUSY wait */
+    hw.written_count[1] = 0u;
+    hw.base.busy_polls_remaining[1] = 3u; /* Pre-write BUSY active before transition */
+    assert(apple_dvfs_set_cluster_perf_pct(&pep, 1u, 0u) == APPLE_DVFS_OK);
+    assert(hw.written_count[1] == 1u && hw.written_pstates[1][0] == 1u);
+    assert(apple_dvfs_read_pstate_raw(&pep, 1u, &ps) == APPLE_DVFS_OK && ps == 1u);
+
+    /* Ramp back up P1 -> P20 strictly +1 at a time (19 steps) */
+    hw.written_count[1] = 0u;
+    assert(apple_dvfs_set_cluster_perf_pct(&pep, 1u, 100u) == APPLE_DVFS_OK);
+    assert(hw.written_count[1] == 19u);
+    for (uint32_t i = 0u; i < 19u; i++) {
+        assert(hw.written_pstates[1][i] == 2u + i);
+    }
+    assert(apple_dvfs_read_pstate_raw(&pep, 1u, &ps) == APPLE_DVFS_OK && ps == 20u);
+
+    /* 3. PR #118 Active-Sibling SW_ANY Aggregation on T8132 (6E + 4P, boot_cpu_idx = 6):
+     *    - P-core 0 (Win CPU 0, _UID=6) runs DWM/game thread at 100% (4464 MHz, P20).
+     *    - Idle siblings P-cores 1, 2, 3 (Win CPUs 7, 8, 9, _UID=7..9) request 0% (912 MHz, P1).
+     *    - P-cluster MUST remain locked at P20 (4464 MHz), never dragged down! */
+    assert(apple_dvfs_set_cpu_perf_pct(&pep, 0u, 100u) == APPLE_DVFS_OK);
+    assert(apple_dvfs_set_cpu_perf_pct(&pep, 7u, 0u)   == APPLE_DVFS_OK);
+    assert(apple_dvfs_set_cpu_perf_pct(&pep, 8u, 0u)   == APPLE_DVFS_OK);
+    assert(apple_dvfs_set_cpu_perf_pct(&pep, 9u, 0u)   == APPLE_DVFS_OK);
+    assert(apple_dvfs_get_cluster_sw_any_perf_pct(&pep, 1u) == 100u);
+    assert(apple_dvfs_read_pstate_raw(&pep, 1u, &ps) == APPLE_DVFS_OK && ps == 20u);
+    assert(apple_dvfs_pstate_to_freq_mhz(&pep.clusters[1].desc, ps) == 4464u);
+
+    /* Idle sibling P-cores 2 & 3 enter C1 WFI: P-cluster still holds P20 (4464 MHz) */
+    apple_cstate_t granted = APPLE_CSTATE_C0_ACTIVE;
+    assert(apple_dvfs_core_idle_enter(&pep, 1u, 2u, APPLE_CSTATE_C1_WFI, &granted) == APPLE_DVFS_OK);
+    assert(granted == APPLE_CSTATE_C1_WFI);
+    assert(apple_dvfs_core_idle_enter(&pep, 1u, 3u, APPLE_CSTATE_C1_WFI, &granted) == APPLE_DVFS_OK);
+    assert(apple_dvfs_read_pstate_raw(&pep, 1u, &ps) == APPLE_DVFS_OK && ps == 20u);
+
+    /* Busy P-core 0 enters C1 WFI while P-core 1 requests 2616 MHz (P7):
+     * idle P-core 0 is discounted -> cluster smoothly drops to P7 (2616 MHz)! */
+    assert(apple_dvfs_set_core_perf_mhz(&pep, 1u, 1u, 2616u) == APPLE_DVFS_OK);
+    assert(apple_dvfs_read_pstate_raw(&pep, 1u, &ps) == APPLE_DVFS_OK && ps == 20u); /* Core 0 still active! */
+    assert(apple_dvfs_core_idle_enter(&pep, 1u, 0u, APPLE_CSTATE_C1_WFI, &granted) == APPLE_DVFS_OK);
+    assert(apple_dvfs_read_pstate_raw(&pep, 1u, &ps) == APPLE_DVFS_OK && ps == 7u);
+    assert(apple_dvfs_pstate_to_freq_mhz(&pep.clusters[1].desc, ps) == 2616u);
+
+    /* P-core 0 wakes from idle -> SW_ANY immediately restores P20 (4464 MHz)! */
+    assert(apple_dvfs_core_idle_exit(&pep, 1u, 0u) == APPLE_DVFS_OK);
+    assert(apple_dvfs_read_pstate_raw(&pep, 1u, &ps) == APPLE_DVFS_OK && ps == 20u);
+    assert(apple_dvfs_pstate_to_freq_mhz(&pep.clusters[1].desc, ps) == 4464u);
+
+    /* Same SW_ANY check on E-cluster (6 cores, CPUs 0..5, 900..2892 MHz) */
+    assert(apple_dvfs_set_core_perf_mhz(&pep, 0u, 0u, 2892u) == APPLE_DVFS_OK);
+    for (uint32_t e = 1u; e < 6u; e++) {
+        assert(apple_dvfs_set_core_perf_mhz(&pep, 0u, e, 900u) == APPLE_DVFS_OK);
+    }
+    assert(apple_dvfs_read_pstate_raw(&pep, 0u, &ps) == APPLE_DVFS_OK && ps == 8u);
+    assert(apple_dvfs_pstate_to_freq_mhz(&pep.clusters[0].desc, ps) == 2892u);
+
+    /* Single-thread utilization burst on T8132 BSP (Win CPU 0 = P0 _UID=6 @ 80%, all other 9 cores idle):
+     * P-cluster bursts to full 4.46 GHz (P20), E-cluster decays cleanly to 900 MHz (P1). */
+    apple_dvfs_util_tracker_t tracker;
+    apple_dvfs_util_tracker_init(&tracker);
+    apple_cpu_time_sample_t samp[10];
+    memset(samp, 0, sizeof(samp));
+    uint32_t loads[APPLE_DVFS_MAX_CLUSTERS] = { 0u };
+    assert(apple_dvfs_util_sample_and_govern(&pep, &tracker, samp, 10u, 50u, loads) == APPLE_DVFS_OK);
+    for (int tick = 0; tick < 3; tick++) {
+        for (uint32_t k = 0u; k < 10u; k++) {
+            if (k == 0u) {
+                samp[k].idle_100ns   += 100000ULL;
+                samp[k].kernel_100ns += 100000ULL;
+                samp[k].user_100ns   += 400000ULL; /* 80% busy on Win CPU 0 (P-core 0, _UID=6) */
+            } else {
+                samp[k].idle_100ns   += 500000ULL;
+                samp[k].kernel_100ns += 500000ULL;
+            }
+        }
+        assert(apple_dvfs_util_sample_and_govern(&pep, &tracker, samp, 10u, 50u, loads) == APPLE_DVFS_OK);
+        assert(loads[0] == 0u && loads[1] == 80u);
+    }
+    assert(apple_dvfs_read_pstate_raw(&pep, 0u, &ps) == APPLE_DVFS_OK && ps == 1u);
+    assert(apple_dvfs_read_pstate_raw(&pep, 1u, &ps) == APPLE_DVFS_OK && ps == 20u);
+    assert(apple_dvfs_pstate_to_freq_mhz(&pep.clusters[1].desc, ps) == 4464u);
+
+    /* Now burst Win CPU 6 (= E5, _UID=5) @ 80% while P-cores are idle:
+     * E-cluster bursts to 2892 MHz (P8), P-cluster decays cleanly to 912 MHz (P1). */
+    for (int tick = 0; tick < 3; tick++) {
+        for (uint32_t k = 0u; k < 10u; k++) {
+            if (k == 6u) {
+                samp[k].idle_100ns   += 100000ULL;
+                samp[k].kernel_100ns += 100000ULL;
+                samp[k].user_100ns   += 400000ULL; /* 80% busy on Win CPU 6 (E-core 5, _UID=5) */
+            } else {
+                samp[k].idle_100ns   += 500000ULL;
+                samp[k].kernel_100ns += 500000ULL;
+            }
+        }
+        assert(apple_dvfs_util_sample_and_govern(&pep, &tracker, samp, 10u, 50u, loads) == APPLE_DVFS_OK);
+        assert(loads[0] == 80u && loads[1] == 0u);
+    }
+    assert(apple_dvfs_read_pstate_raw(&pep, 0u, &ps) == APPLE_DVFS_OK && ps == 8u);
+    assert(apple_dvfs_pstate_to_freq_mhz(&pep.clusters[0].desc, ps) == 2892u);
+    assert(apple_dvfs_read_pstate_raw(&pep, 1u, &ps) == APPLE_DVFS_OK && ps == 1u);
+    assert(apple_dvfs_pstate_to_freq_mhz(&pep.clusters[1].desc, ps) == 912u);
+
+    /* 4. PR #90 Live ADT OPP Parsing (Mac16,13 kHz pairs + dominated SkipStateMask + corrupt reject) */
+    static const uint32_t k_mac16_13_e_adt[16] = {
+        900000u, 790u, 1080000u, 790u, 1476000u, 795u, 1860000u, 840u,
+        2172000u, 885u, 2496000u, 930u, 2808000u, 1005u, 2892000u, 1005u
+    };
+    static const uint32_t k_mac16_13_p_adt[40] = {
+        912000u, 790u,  1260000u, 790u,  1512000u, 790u,  1800000u, 820u,
+        2088000u, 845u, 2352000u, 865u,  2616000u, 890u,  2868000u, 910u,
+        3096000u, 940u, 3300000u, 975u,  3468000u, 980u,  3624000u, 1000u,
+        3756000u, 1030u, 3876000u, 1060u, 3936000u, 1060u, 3984000u, 1060u,
+        4044000u, 1060u, 4104000u, 1060u, 4416000u, 1125u, 4464000u, 1125u
+    };
+    assert(apple_dvfs_apply_adt_opp_pairs(&pep, 0u, k_mac16_13_e_adt, 8u) == APPLE_DVFS_OK);
+    assert(apple_dvfs_apply_adt_opp_pairs(&pep, 1u, k_mac16_13_p_adt, 20u) == APPLE_DVFS_OK);
+    assert(pep.clusters[0].adt_opp_applied && pep.clusters[0].skip_state_mask == 0u &&
+           pep.clusters[0].desc.max_pstate == 8u && pep.clusters[0].desc.max_freq_mhz == 2892u);
+    assert(pep.clusters[1].adt_opp_applied && pep.clusters[1].skip_state_mask == 0u &&
+           pep.clusters[1].desc.max_pstate == 20u && pep.clusters[1].desc.max_freq_mhz == 4464u);
+
+    /* Reject corrupt ADT OPP drop (< peak / 2) without mutating live OPP table */
+    static const uint32_t k_corrupt_adt[6] = {
+        900000u, 790u, 2800000u, 1005u, 1000000u, 900u
+    };
+    assert(apple_dvfs_apply_adt_opp_pairs(&pep, 0u, k_corrupt_adt, 3u) == APPLE_DVFS_ERR_RANGE);
+    assert(pep.clusters[0].desc.max_pstate == 8u);
+
+    /* Binned/dominated Hz ADT table: P4 (2400 MHz <= P3 2500 MHz) skipped, tail P6 (2800 <= P5 2850) trimmed */
+    static const uint32_t k_dom_hz_adt[12] = {
+        900000000u, 790u,
+        1500000000u, 810u,
+        2500000000u, 920u,
+        2400000000u, 950u, /* P4 dominated by P3 */
+        2850000000u, 1005u,
+        2800000000u, 1020u /* P6 dominated tail -> trimmed */
+    };
+    assert(apple_dvfs_apply_adt_opp_pairs(&pep, 0u, k_dom_hz_adt, 6u) == APPLE_DVFS_OK);
+    assert(pep.clusters[0].desc.max_pstate == 5u);
+    assert(pep.clusters[0].skip_state_mask == (1u << 4));
+    assert(apple_dvfs_set_pstate_raw(&pep, 0u, 4u) == APPLE_DVFS_ERR_RANGE);
+    assert(apple_dvfs_mhz_to_pstate(&pep.clusters[0].desc, pep.clusters[0].skip_state_mask, 2420u) == 3u);
+
+    uint32_t next_ps = 0u;
+    assert(apple_dvfs_plan_next_step(&pep, 0u, 3u, 5u, &next_ps) && next_ps == 5u); /* Skips dominated P4! */
+
+    hw.written_count[0] = 0u;
+    assert(apple_dvfs_set_pstate_raw(&pep, 0u, 1u) == APPLE_DVFS_OK);
+    hw.written_count[0] = 0u;
+    assert(apple_dvfs_set_pstate_raw(&pep, 0u, 5u) == APPLE_DVFS_OK);
+    /* Stepped 2 -> 3 -> 5 (skipped dominated P4!) */
+    assert(hw.written_count[0] == 3u &&
+           hw.written_pstates[0][0] == 2u &&
+           hw.written_pstates[0][1] == 3u &&
+           hw.written_pstates[0][2] == 5u);
+
+    /* 5. PR #90 Readback Verification & Per-Cluster Fail-Stop Latch */
+    hw.corrupt_readback_ctrl[0] = true;
+    assert(apple_dvfs_set_pstate_raw(&pep, 0u, 1u) == APPLE_DVFS_ERR_HW_FAULT);
+    assert(pep.clusters[0].faulted);
+    hw.corrupt_readback_ctrl[0] = false;
+
+    /* Once faulted, cluster 0 stays fail-stop with zero further MMIO writes; cluster 1 remains healthy! */
+    uint32_t w0_before = hw.base.mmio_write_count[0];
+    assert(apple_dvfs_set_pstate_raw(&pep, 0u, 2u) == APPLE_DVFS_ERR_HW_FAULT);
+    assert(hw.base.mmio_write_count[0] == w0_before);
+    assert(!pep.clusters[1].faulted);
+    assert(apple_dvfs_set_pstate_raw(&pep, 1u, 10u) == APPLE_DVFS_OK);
+    assert(apple_dvfs_set_pstate_raw(&pep, 1u, 20u) == APPLE_DVFS_OK);
+    assert(apple_dvfs_read_pstate_raw(&pep, 1u, &ps) == APPLE_DVFS_OK && ps == 20u);
+
+    printf("[PASS] test_dvfs_t8132_sw_any_adt_opp_and_readback_safety (T8132 6E+4P SW_ANY, +1 step-up, live ADT SkipStateMask, readback fail-stop)\n");
+}
+
 int main(void)
 {
     test_dvfs_t6041_and_multisoc();
@@ -5079,6 +5634,8 @@ int main(void)
     test_spmi_ace3_usbc_pd_and_fail_closed();
     test_m4_smc_profiles_irq_filter_and_fw27_charge_limit();
     test_m8c_atc_monitor_vdm_tx_and_fpe2_fan();
+    test_m4_live_battery_ac_unplug_and_power_state();
+    test_dvfs_t8132_sw_any_adt_opp_and_readback_safety();
     printf("ALL APPLE-POWER TIER 1 TESTS PASSED.\n");
     return 0;
 }

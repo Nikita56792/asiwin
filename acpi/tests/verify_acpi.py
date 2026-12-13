@@ -56,6 +56,8 @@ class ProfileContract:
     extra_devices: tuple[str, ...] = ()
     xhc1_base: int = 0
     xhc1_irq: int = 0
+    xhc1_awfl_mask: int = 0
+    com0_disabled: bool = False
     cam_hid: str | None = None
     cam_base: int = 0
     cam_size: int = 0
@@ -232,6 +234,8 @@ PROFILES: dict[str, ProfileContract] = {
         extra_devices=("XHC0", "XHC1", "AUD0", "PEP0", "SMC0", "UCM0", "CON0", "CON1", "CAM0", "ATC0", "ATC1", "MED0", "ANE0"),
         xhc1_base=0x40A280000,
         xhc1_irq=704,
+        xhc1_awfl_mask=0x00008000,
+        com0_disabled=True,
         cam_hid="APC08132",
         cam_base=0x48C000000,
         cam_size=0x28C0000,
@@ -276,6 +280,7 @@ PROFILES: dict[str, ProfileContract] = {
             (0x501840000, 0x0000C000),
             (0x501810000, 0x00004000),
             (0x380724000, 0x00004000),
+            (0x501850000, 0x007B0000),
         ),
         ane_irqs=(722,),
         aud_expected_bars=4,
@@ -1160,8 +1165,10 @@ def check_dsdt_and_roundtrip(
                     ck.check(reg_lpi1 in cpu_slice and reg_lpi2 in cpu_slice,
                              f"DSDT: {cname} _LPI has PSCI standby 0x00000001 & core-retention 0x00000002 (StateType=0) GAS")
                 has_cpc = data.find(b"\x08_CPC", found[cname]["name_end"], found[cname]["end"]) >= 0
+                has_psd = data.find(b"\x08_PSD", found[cname]["name_end"], found[cname]["end"]) >= 0
                 want_cpc = expect_cppc and bool(prof.cppc_clusters)
                 ck.check(has_cpc == want_cpc, f"DSDT: {cname} _CPC present == {want_cpc}")
+                ck.check(not has_psd, f"DSDT: {cname} omits _PSD (prevents fxppm.sys E-core hang)")
                 if want_cpc:
                     check_cpc_aml(data, found[cname], cname, uid, prof.cppc_clusters[ridx], ck)
 
@@ -1170,6 +1177,11 @@ def check_dsdt_and_roundtrip(
             sb_osc_uuid = bytes.fromhex("6eb01108274af9448d603cbbc22e7b48")
             ck.check(sb_osc_uuid in data,
                      "DSDT: \\_SB._OSC encodes Platform-Wide Capabilities UUID 0811B06E-4A27-44F9-8D60-3CBBC22E7B48")
+            # Verify \_SB._OSC DWORD1 clear mask (0xFFFFFFE1) and LPI+CPPC grant mask (0xFFFFFEFF)
+            ck.check(bytes([0x0C, 0xE1, 0xFF, 0xFF, 0xFF]) in data,
+                     "DSDT: \\_SB._OSC clears status bits 1..4 via 0xFFFFFFE1")
+            ck.check(bytes([0x0C, 0xFF, 0xFE, 0xFF, 0xFF]) in data,
+                     "DSDT: \\_SB._OSC grants PC-LPI + CPPC via 0xFFFFFEFF (masks only OS-LPI bit 8)")
             if expect_cppc:
                 cppf_pat = bytes([0x08, ord("C"), ord("P"), ord("P"), ord("F"), 0x0C, 0x31, 0x50, 0x50, 0x43])
                 ck.check(data.count(cppf_pat) == 1,
@@ -1179,6 +1191,9 @@ def check_dsdt_and_roundtrip(
         com = found["COM0"]
         ck.check(aml_string(data, com, "_HID") == prof.uart_hid,
                  f"DSDT: COM0 _HID == {prof.uart_hid!r}")
+        want_com_sta = 0x00 if prof.com0_disabled else 0x0F
+        ck.check(aml_method_return(data, com, "_STA") == want_com_sta,
+                 f"DSDT: COM0 _STA == 0x{want_com_sta:02X}")
         cmems, ccache, cgsivs, _ = aml_resources(data, com, "_CRS")
         ck.check(cmems == [(prof.uart_base, prof.uart_base + prof.uart_size - 1, 0, prof.uart_size)],
                  f"DSDT: COM0 _CRS == 0x{prof.uart_base:x}+0x{prof.uart_size:x}")
@@ -1244,7 +1259,16 @@ def check_dsdt_and_roundtrip(
             ck.check(aml_string(data, xhc1, "_HID") == "PNP0D10", "DSDT: XHC1 _HID == 'PNP0D10'")
             ck.check(aml_property(data, xhc1, "_UID") == 1, "DSDT: XHC1 _UID == 1")
             ck.check(aml_property(data, xhc1, "_CCA") == 1, "DSDT: XHC1 _CCA == 1")
-            ck.check(aml_method_return(data, xhc1, "_STA") == 0x0F, "DSDT: XHC1 _STA == 0x0F")
+            want_xhc1_sta = 0x00 if prof.xhc1_awfl_mask else 0x0F
+            ck.check(aml_method_return(data, xhc1, "_STA") == want_xhc1_sta,
+                     f"DSDT: XHC1 _STA == 0x{want_xhc1_sta:02X}")
+            if prof.xhc1_awfl_mask:
+                xhc1_slice = data[xhc1["name_end"]:xhc1["end"]]
+                mask_bytes = (struct.pack("<H", prof.xhc1_awfl_mask)
+                              if prof.xhc1_awfl_mask <= 0xFFFF
+                              else struct.pack("<I", prof.xhc1_awfl_mask))
+                ck.check(b"AWFL" in xhc1_slice and mask_bytes in xhc1_slice,
+                         f"DSDT: XHC1 _STA gated on AWFL bit (0x{prof.xhc1_awfl_mask:08X})")
             xmems, xcache, xgsivs, _ = aml_resources(data, xhc1, "_CRS")
             ck.check(xmems == [(prof.xhc1_base, prof.xhc1_base + 0xFFFF, 0, 0x10000)],
                      f"DSDT: XHC1 _CRS == 0x{prof.xhc1_base:x}+0x10000")
