@@ -66,6 +66,9 @@ extern "C" {
 #define APPLE_SLEEP_CAP_PMGR_IDLE_GATING        (1u << 6)  /* Non-essential PMGR domain idle gating */
 #define APPLE_SLEEP_CAP_GED_IRQ_716             (1u << 7)  /* Virtual ACPI GED0 SPI 716 injection */
 #define APPLE_SLEEP_CAP_TETHERED_USB0_SAFE      (1u << 8)  /* USB-C Port 0 preserved in tethered mode */
+#define APPLE_SLEEP_CAP_USB_WAKE                (1u << 9)  /* USB-C xHCI remote-wake IRQ armed */
+#define APPLE_SLEEP_CAP_WOWLAN_WAKE             (1u << 10) /* Wi-Fi WoWLAN wake IRQ armed */
+#define APPLE_SLEEP_CAP_M4_DCP_SLEEP            (1u << 11) /* M4 DCP hardware panel sleep */
 
 /* Standby depth levels (passed in X2 for APPLE_SLEEP_OP_ENTER_STANDBY) */
 #define APPLE_SLEEP_LEVEL_NONE                  0u
@@ -83,10 +86,13 @@ extern "C" {
 #define APPLE_SLEEP_WAKE_OS_EPOCH_EXIT          (1u << 5)
 #define APPLE_SLEEP_WAKE_HOST_REQUEST           (1u << 6)
 #define APPLE_SLEEP_WAKE_EL2_IRQ                (1u << 7)
+#define APPLE_SLEEP_WAKE_USB_XHCI               (1u << 8)
+#define APPLE_SLEEP_WAKE_WOWLAN                 (1u << 9)
 
 #define APPLE_SLEEP_WAKE_DEFAULT_MASK \
     (APPLE_SLEEP_WAKE_LID_OPEN | APPLE_SLEEP_WAKE_PWRBTN | \
-     APPLE_SLEEP_WAKE_KEYBOARD | APPLE_SLEEP_WAKE_AC_PLUG)
+     APPLE_SLEEP_WAKE_KEYBOARD | APPLE_SLEEP_WAKE_AC_PLUG | \
+     APPLE_SLEEP_WAKE_USB_XHCI | APPLE_SLEEP_WAKE_WOWLAN)
 
 /*
  * Packed 64-bit SMCCC64 X0 return encoding (bit 63 == 0 guarantees zero
@@ -140,17 +146,20 @@ extern "C" {
 #define APPLE_SLEEP_DEFAULT_DISPLAY_PCT         80u
 
 /* Policy flags (configurable via IOCTL_APPLE_POWER_SET_SLEEP_POLICY) */
-#define APPLE_SLEEP_POLICY_LID_STANDBY_EN       (1u << 0) /* Lid close enters STANDBY_DRIPS */
-#define APPLE_SLEEP_POLICY_EPOCH_STANDBY_EN     (1u << 1) /* OS Low-Power Epoch enters standby */
+#define APPLE_SLEEP_POLICY_LID_STANDBY_EN       (1u << 0) /* Legacy/opt-in: force immediate STANDBY_DRIPS on lid close (bypasses OS policy) */
+#define APPLE_SLEEP_POLICY_EPOCH_STANDBY_EN     (1u << 1) /* OS Low-Power Epoch enters standby (DEEP_DRIPS when lid closed) */
 #define APPLE_SLEEP_POLICY_DISPLAY_BLANK_EN     (1u << 2) /* Blank display + BL off on standby */
 #define APPLE_SLEEP_POLICY_DVFS_CLAMP_EN        (1u << 3) /* Clamp CPU DVFS to P1 in standby */
-#define APPLE_SLEEP_POLICY_KBD_BL_OFF_EN        (1u << 4) /* Fade kbd backlight to 0 in standby */
+#define APPLE_SLEEP_POLICY_KBD_BL_OFF_EN        (1u << 4) /* Fade kbd backlight to 0 on lid close / standby */
 #define APPLE_SLEEP_POLICY_DEEP_ON_EPOCH        (1u << 5) /* Use DEEP_DRIPS on OS epoch even lid open */
 #define APPLE_SLEEP_POLICY_WAKE_ON_AC_PLUG      (1u << 6) /* Wake on AC adapter plug edge */
 
+/* Default policy omits APPLE_SLEEP_POLICY_LID_STANDBY_EN so SMC 0x7203 / lid close
+ * updates LIDC=1 (GED0 -> LID0), records lid telemetry, and fades kbd BL off while
+ * letting Windows' GUID_CONSOLE_DISPLAY_STATE / GUID_LOW_POWER_EPOCH drive
+ * OP_ENTER_STANDBY(DEEP_DRIPS) cleanly (honoring Windows "Do Nothing on lid close"). */
 #define APPLE_SLEEP_POLICY_DEFAULT_FLAGS \
-    (APPLE_SLEEP_POLICY_LID_STANDBY_EN | \
-     APPLE_SLEEP_POLICY_EPOCH_STANDBY_EN | \
+    (APPLE_SLEEP_POLICY_EPOCH_STANDBY_EN | \
      APPLE_SLEEP_POLICY_DISPLAY_BLANK_EN | \
      APPLE_SLEEP_POLICY_DVFS_CLAMP_EN | \
      APPLE_SLEEP_POLICY_KBD_BL_OFF_EN | \
@@ -343,6 +352,10 @@ typedef char apple_sleep_assert_smccc_ns[
     (APPLE_SLEEP_SMCCC_NOT_SUPPORTED == 0xFFFFFFFFFFFFFFFFULL) ? 1 : -1];
 typedef char apple_sleep_assert_op_pwrbtn[
     (APPLE_SLEEP_HVC_OP_PULSE_PWRBTN == 5u) ? 1 : -1];
+typedef char apple_sleep_assert_wake_usb[
+    (APPLE_SLEEP_WAKE_USB_XHCI == (1u << 8)) ? 1 : -1];
+typedef char apple_sleep_assert_wake_wowlan[
+    (APPLE_SLEEP_WAKE_WOWLAN == (1u << 9)) ? 1 : -1];
 
 /* ==========================================================================
  * Public API

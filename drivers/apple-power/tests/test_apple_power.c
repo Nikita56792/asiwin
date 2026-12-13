@@ -3466,7 +3466,10 @@ static void test_sleep_lid_close_drips_and_el2_hvc(void)
                                  APPLE_SLEEP_CAP_KB_WAKE |
                                  APPLE_SLEEP_CAP_PMGR_IDLE_GATING |
                                  APPLE_SLEEP_CAP_GED_IRQ_716 |
-                                 APPLE_SLEEP_CAP_TETHERED_USB0_SAFE;
+                                 APPLE_SLEEP_CAP_TETHERED_USB0_SAFE |
+                                 APPLE_SLEEP_CAP_USB_WAKE |
+                                 APPLE_SLEEP_CAP_WOWLAN_WAKE |
+                                 APPLE_SLEEP_CAP_M4_DCP_SLEEP;
     plat.el2_display_on        = true;
     plat.el2_next_wake_reason  = APPLE_SLEEP_WAKE_LID_OPEN;
     plat.el2_next_residency_us = 3595000000ULL; /* ~59.9 min deep-WFI residency */
@@ -3488,6 +3491,10 @@ static void test_sleep_lid_close_drips_and_el2_hvc(void)
     assert(eng.el2_supported && eng.el2_caps == plat.el2_caps);
     assert(plat.hvc_get_caps_calls == 1u);
     assert(eng.state == APPLE_SLEEP_STATE_ACTIVE);
+    /* Default policy omits legacy LID_STANDBY_EN and includes USB_XHCI | WOWLAN wakes */
+    assert((eng.policy.flags & APPLE_SLEEP_POLICY_LID_STANDBY_EN) == 0u);
+    assert((eng.policy.wake_mask & (APPLE_SLEEP_WAKE_USB_XHCI | APPLE_SLEEP_WAKE_WOWLAN)) ==
+           (APPLE_SLEEP_WAKE_USB_XHCI | APPLE_SLEEP_WAKE_WOWLAN));
 
     /* Record active-mode discharge samples (~6200 mW active desktop on M2 Air) */
     apple_sleep_batt_sample_t batt_active = {
@@ -3515,23 +3522,36 @@ static void test_sleep_lid_close_drips_and_el2_hvc(void)
     assert(eng.state == APPLE_SLEEP_STATE_ACTIVE && !eng.lid_pending_change);
     assert(plat.hvc_enter_calls == 0u);
 
-    /* Sustained lid close (>= 150 ms debounce) -> STANDBY_DRIPS */
+    /* Sustained lid close (>= 150 ms debounce): records lid telemetry & fades kbd BL off,
+     * WITHOUT prematurely entering EL2 DEEP_DRIPS before Windows LID0 -> MonitorOff -> Epoch! */
     assert(apple_sleep_on_lid_poll(&eng, true, 3000ULL, &batt_active) == APPLE_SLEEP_OK);
     assert(eng.state == APPLE_SLEEP_STATE_ACTIVE);
     assert(apple_sleep_on_lid_poll(&eng, true, 3150ULL, &batt_active) == APPLE_SLEEP_OK);
+    assert(eng.state == APPLE_SLEEP_STATE_ACTIVE);
+    assert(eng.lid_debounced_closed && eng.lid_close_count == 1u);
+    assert(!apple_sleep_is_in_standby(&eng));
+    assert(plat.hvc_enter_calls == 0u);
+    assert(plat.el2_display_on && !eng.dvfs_clamped);
+
+    /* Verify keyboard backlight already faded to 0 (saved=180) on lid close */
+    uint8_t kbd_lvl = 0xFFu;
+    assert(apple_smc_get_kbd_backlight(&smc, &kbd_lvl) == APPLE_SMC_OK && kbd_lvl == 0u);
+    assert(smc.kbd_bl_suspended && smc.kbd_bl_saved_level == 180u);
+    assert(plat.last_kbd_fade_ms == APPLE_SLEEP_DEFAULT_SLEEP_FADE_MS);
+
+    /* Windows processes LID0 -> MonitorOff (DISPLAY_OFF) -> GUID_LOW_POWER_EPOCH (DEEP_DRIPS) */
+    assert(apple_sleep_on_display_state(&eng, APPLE_DISPLAY_STATE_OFF, 3160ULL, &batt_active) == APPLE_SLEEP_OK);
+    assert(eng.state == APPLE_SLEEP_STATE_DISPLAY_OFF);
+    assert(!plat.el2_display_on && plat.hvc_disp_calls == 1u);
+    assert(plat.hvc_enter_calls == 0u && !eng.dvfs_clamped);
+
+    assert(apple_sleep_on_low_power_epoch(&eng, true, 3200ULL, &batt_active) == APPLE_SLEEP_OK);
     assert(eng.state == APPLE_SLEEP_STATE_STANDBY_DRIPS);
     assert(apple_sleep_is_in_standby(&eng));
     assert(plat.hvc_enter_calls == 1u);
     assert(plat.el2_standby_level == APPLE_SLEEP_LEVEL_DEEP_DRIPS);
     assert(plat.el2_wake_mask == APPLE_SLEEP_WAKE_DEFAULT_MASK);
-    assert(!plat.el2_display_on && plat.hvc_disp_calls == 1u);
     assert(plat.bl_mmio_write_count == 0u); /* EL2 handled display blanking cleanly */
-
-    /* Verify keyboard backlight faded to 0 (saved=180) and T8112 E/P clusters clamped to P1 */
-    uint8_t kbd_lvl = 0xFFu;
-    assert(apple_smc_get_kbd_backlight(&smc, &kbd_lvl) == APPLE_SMC_OK && kbd_lvl == 0u);
-    assert(smc.kbd_bl_suspended && smc.kbd_bl_saved_level == 180u);
-    assert(plat.last_kbd_fade_ms == APPLE_SLEEP_DEFAULT_SLEEP_FADE_MS);
 
     uint32_t e_ps = 0u, p_ps = 0u;
     assert(apple_dvfs_read_pstate_raw(&pep, 0u, &e_ps) == APPLE_DVFS_OK);
@@ -3551,7 +3571,7 @@ static void test_sleep_lid_close_drips_and_el2_hvc(void)
     assert(plat.hvc_query_calls == 1u);
 
     /* 1 hour later (3,600,000 ms), 50 mAh consumed @ 12.0V = 600 mWh -> exact 600 mW standby drain!
-     * Wake via instant hardware SMC 0x72010000 lid-open notification */
+     * Wake via instant hardware SMC 0x72030000 lid-open notification */
     apple_sleep_batt_sample_t batt_wake = {
         .remaining_mah = 4450u,
         .remaining_mwh = 53400u,
@@ -3561,7 +3581,7 @@ static void test_sleep_lid_close_drips_and_el2_hvc(void)
         .ac_online     = false,
         .valid         = true
     };
-    assert(apple_sleep_on_smc_lid_event(&eng, 0x72010000u, 3603150ULL, &batt_wake) == APPLE_SLEEP_OK);
+    assert(apple_sleep_on_smc_lid_event(&eng, 0x72030000u, 3603200ULL, &batt_wake) == APPLE_SLEEP_OK);
     assert(eng.state == APPLE_SLEEP_STATE_ACTIVE);
     assert(!apple_sleep_is_in_standby(&eng));
     assert(plat.hvc_exit_calls == 1u);
@@ -3633,10 +3653,13 @@ static void test_sleep_modern_standby_epochs_and_display_states(void)
     assert(!plat.el2_display_on && eng.kbd_bl_suspended && !eng.dvfs_clamped);
     assert(plat.hvc_enter_calls == 0u);
 
-    /* 2. GUID_LOW_POWER_EPOCH = true (lid open) -> STANDBY_LIGHT */
+    /* 2. GUID_LOW_POWER_EPOCH = true (lid open) -> STANDBY_LIGHT
+     *    Older EL2 without CAP_USB_WAKE / CAP_WOWLAN_WAKE safely strips USB/WoWLAN wake bits. */
     assert(apple_sleep_on_low_power_epoch(&eng, true, 2000ULL, &b0) == APPLE_SLEEP_OK);
     assert(eng.state == APPLE_SLEEP_STATE_STANDBY_LIGHT);
     assert(plat.el2_standby_level == APPLE_SLEEP_LEVEL_LIGHT_STANDBY);
+    assert(plat.el2_wake_mask == (APPLE_SLEEP_WAKE_LID_OPEN | APPLE_SLEEP_WAKE_PWRBTN |
+                                  APPLE_SLEEP_WAKE_KEYBOARD | APPLE_SLEEP_WAKE_AC_PLUG));
     assert(eng.dvfs_clamped && plat.dvfs_clamp_calls == 1u);
     assert(eng.light_standby_count == 1u && eng.drips_enter_count == 0u);
 
@@ -3654,10 +3677,28 @@ static void test_sleep_modern_standby_epochs_and_display_states(void)
     assert(eng.state == APPLE_SLEEP_STATE_ACTIVE);
     assert(plat.el2_display_on && !eng.kbd_bl_suspended);
 
-    /* 5. Windows GUID_LIDSWITCH_STATE_CHANGE (ACPI _LID polarity: 0=closed, 1=open) */
+    /* 5a. Windows "Do Nothing on lid close" / clamshell mode:
+     *     LIDSWITCH=0 records lid_close_count & suspends kbd BL, does NOT enter DEEP_DRIPS;
+     *     LIDSWITCH=1 restores kbd BL cleanly while remaining ACTIVE. */
+    uint32_t enter_before_lid = plat.hvc_enter_calls;
+    assert(apple_sleep_on_os_lid_change(&eng, false, 150000ULL, &b1) == APPLE_SLEEP_OK);
+    assert(eng.state == APPLE_SLEEP_STATE_ACTIVE && eng.lid_debounced_closed);
+    assert(eng.kbd_bl_suspended && !eng.dvfs_clamped && plat.hvc_enter_calls == enter_before_lid);
+    assert(eng.lid_close_count == 1u && eng.drips_enter_count == 0u);
+
+    assert(apple_sleep_on_os_lid_change(&eng, true, 160000ULL, &b1) == APPLE_SLEEP_OK);
+    assert(eng.state == APPLE_SLEEP_STATE_ACTIVE && !eng.lid_debounced_closed);
+    assert(!eng.kbd_bl_suspended && eng.lid_open_count == 1u);
+
+    /* 5b. Windows lid close -> MonitorOff -> GUID_LOW_POWER_EPOCH -> STANDBY_DRIPS */
     assert(apple_sleep_on_os_lid_change(&eng, false, 200000ULL, &b1) == APPLE_SLEEP_OK);
+    assert(eng.state == APPLE_SLEEP_STATE_ACTIVE && eng.lid_debounced_closed);
+    assert(eng.lid_close_count == 2u && eng.drips_enter_count == 0u);
+    assert(apple_sleep_on_display_state(&eng, APPLE_DISPLAY_STATE_OFF, 200100ULL, &b1) == APPLE_SLEEP_OK);
+    assert(eng.state == APPLE_SLEEP_STATE_DISPLAY_OFF);
+    assert(apple_sleep_on_low_power_epoch(&eng, true, 200200ULL, &b1) == APPLE_SLEEP_OK);
     assert(eng.state == APPLE_SLEEP_STATE_STANDBY_DRIPS && eng.lid_debounced_closed);
-    assert(eng.drips_enter_count == 1u && eng.lid_close_count == 1u);
+    assert(eng.drips_enter_count == 1u);
 
     /* Display ON event while lid is physically closed MUST NOT wake internal screen */
     assert(apple_sleep_on_display_state(&eng, APPLE_DISPLAY_STATE_ON, 201000ULL, &b1) == APPLE_SLEEP_OK);
@@ -3667,7 +3708,16 @@ static void test_sleep_modern_standby_epochs_and_display_states(void)
     plat.el2_next_wake_reason = APPLE_SLEEP_WAKE_LID_OPEN;
     assert(apple_sleep_on_os_lid_change(&eng, true, 260000ULL, &b1) == APPLE_SLEEP_OK);
     assert(eng.state == APPLE_SLEEP_STATE_ACTIVE && !eng.lid_debounced_closed);
-    assert(eng.lid_open_count == 1u);
+    assert(eng.lid_open_count == 2u);
+
+    /* 5c. Closing lid while ALREADY in STANDBY_LIGHT (low_power_epoch=true) upgrades to STANDBY_DRIPS */
+    assert(apple_sleep_on_low_power_epoch(&eng, true, 270000ULL, &b1) == APPLE_SLEEP_OK);
+    assert(eng.state == APPLE_SLEEP_STATE_STANDBY_LIGHT);
+    assert(apple_sleep_on_smc_lid_event(&eng, 0x72030001u, 271000ULL, &b1) == APPLE_SLEEP_OK);
+    assert(eng.state == APPLE_SLEEP_STATE_STANDBY_DRIPS && eng.drips_enter_count == 2u);
+    assert(apple_sleep_on_smc_lid_event(&eng, 0x72030000u, 275000ULL, &b1) == APPLE_SLEEP_OK);
+    assert(eng.state == APPLE_SLEEP_STATE_ACTIVE && !eng.lid_debounced_closed);
+    assert(apple_sleep_on_low_power_epoch(&eng, false, 275100ULL, &b1) == APPLE_SLEEP_OK);
 
     /* 6. Policy toggle: disable EPOCH_STANDBY_EN -> low_power_epoch returns POLICY_OFF */
     apple_sleep_policy_t pol;
@@ -3682,7 +3732,7 @@ static void test_sleep_modern_standby_epochs_and_display_states(void)
     assert(apple_sleep_set_policy(&eng, &pol) == APPLE_SLEEP_OK);
     assert(apple_sleep_on_low_power_epoch(&eng, true, 301000ULL, &b1) == APPLE_SLEEP_OK);
     assert(eng.state == APPLE_SLEEP_STATE_STANDBY_DRIPS);
-    assert(eng.drips_enter_count == 2u);
+    assert(eng.drips_enter_count == 3u);
 
     printf("[PASS] test_sleep_modern_standby_epochs_and_display_states (DISPLAY_OFF, STANDBY_LIGHT, DRIPS, ACPI _LID polarity, policy)\n");
 }
@@ -3718,8 +3768,12 @@ static void test_sleep_smccc_not_supported_fallback_and_races(void)
         .current_ma = -40, .rate_mw = -456, .ac_online = false, .valid = true
     };
 
-    /* Lid close via SMC 0x72010001 STILL clamps DVFS, suspends kbd BL, and zeros BlMmio display! */
-    assert(apple_sleep_on_smc_lid_event(&eng, 0x72010001u, 10000ULL, &b_in) == APPLE_SLEEP_OK);
+    /* Lid close via SMC 0x72030001 + Windows GUID_LOW_POWER_EPOCH STILL clamps DVFS,
+     * suspends kbd BL, and zeros BlMmio display cleanly on legacy SMCCC=-1 EL2! */
+    assert(apple_sleep_on_smc_lid_event(&eng, 0x72030001u, 10000ULL, &b_in) == APPLE_SLEEP_OK);
+    assert(eng.state == APPLE_SLEEP_STATE_ACTIVE && eng.lid_debounced_closed);
+    assert(eng.kbd_bl_suspended && plat.kbd_suspend_calls == 1u && !eng.dvfs_clamped);
+    assert(apple_sleep_on_low_power_epoch(&eng, true, 10100ULL, &b_in) == APPLE_SLEEP_OK);
     assert(eng.state == APPLE_SLEEP_STATE_STANDBY_DRIPS);
     assert(eng.el2_fallback_active && !eng.el2_standby_entered);
     assert(eng.dvfs_clamped && plat.dvfs_clamp_calls == 1u);
@@ -3730,7 +3784,7 @@ static void test_sleep_smccc_not_supported_fallback_and_races(void)
     /* Record instantaneous standby power sample (short standby with 0 mAh delta fallback) */
     apple_sleep_record_power_sample(&eng, &b_in);
 
-    /* 2. Double lid-close race (poll + SMC 0x7201 + OS lid=0) MUST be strictly idempotent! */
+    /* 2. Double lid-close race (poll + SMC 0x7203/0x7201 + OS lid=0) MUST be strictly idempotent! */
     assert(apple_sleep_on_lid_poll(&eng, true, 10500ULL, &b_in) == APPLE_SLEEP_OK);
     assert(apple_sleep_on_smc_lid_event(&eng, 0x72010001u, 10600ULL, &b_in) == APPLE_SLEEP_OK);
     assert(apple_sleep_on_os_lid_change(&eng, false, 10700ULL, &b_in) == APPLE_SLEEP_OK);
@@ -3738,12 +3792,13 @@ static void test_sleep_smccc_not_supported_fallback_and_races(void)
     assert(plat.dvfs_clamp_calls == 1u && plat.kbd_suspend_calls == 1u && plat.bl_mmio_write_count == 1u);
 
     /* Wake on lid open -> restores BlMmio display brightness to exact 85%, releases DVFS & kbd BL */
-    assert(apple_sleep_on_smc_lid_event(&eng, 0x72010000u, 25000ULL, &b_in) == APPLE_SLEEP_OK);
+    assert(apple_sleep_on_smc_lid_event(&eng, 0x72030000u, 25000ULL, &b_in) == APPLE_SLEEP_OK);
     assert(eng.state == APPLE_SLEEP_STATE_ACTIVE);
     assert(plat.bl_mmio_display_pct == 85u && plat.bl_mmio_write_count == 2u);
     assert(!eng.dvfs_clamped && plat.dvfs_restore_calls == 1u);
     assert(!eng.kbd_bl_suspended && plat.kbd_resume_calls == 1u);
     assert(eng.standby_avg_mw == 456u); /* Instantaneous sample fallback on 0 mAh delta */
+    assert(apple_sleep_on_low_power_epoch(&eng, false, 25050ULL, &b_in) == APPLE_SLEEP_OK);
 
     /* Double wake while already ACTIVE is a clean no-op */
     assert(apple_sleep_trigger_wake(&eng, APPLE_SLEEP_WAKE_PWRBTN, 25100ULL, &b_in) == APPLE_SLEEP_OK);
@@ -3759,10 +3814,12 @@ static void test_sleep_smccc_not_supported_fallback_and_races(void)
     assert(apple_sleep_on_ac_change(&eng, true, 35000ULL, &b_ac) == APPLE_SLEEP_OK);
     assert(eng.state == APPLE_SLEEP_STATE_ACTIVE);
     assert(eng.last_wake_reason == APPLE_SLEEP_WAKE_AC_PLUG);
+    assert(apple_sleep_on_low_power_epoch(&eng, false, 35100ULL, &b_ac) == APPLE_SLEEP_OK);
 
     /* 3b. Lid closed in STANDBY_DRIPS -> AC plug (0 -> 1) dark-wakes to DISPLAY_OFF (panel stays off) */
     assert(apple_sleep_on_ac_change(&eng, false, 40000ULL, &b_in) == APPLE_SLEEP_OK);
-    assert(apple_sleep_on_smc_lid_event(&eng, 0x72010001u, 41000ULL, &b_in) == APPLE_SLEEP_OK);
+    assert(apple_sleep_on_smc_lid_event(&eng, 0x72030001u, 41000ULL, &b_in) == APPLE_SLEEP_OK);
+    assert(apple_sleep_on_low_power_epoch(&eng, true, 41100ULL, &b_in) == APPLE_SLEEP_OK);
     assert(eng.state == APPLE_SLEEP_STATE_STANDBY_DRIPS);
     assert(apple_sleep_on_ac_change(&eng, true, 45000ULL, &b_ac) == APPLE_SLEEP_OK);
     assert(eng.state == APPLE_SLEEP_STATE_DISPLAY_OFF);
@@ -3770,18 +3827,20 @@ static void test_sleep_smccc_not_supported_fallback_and_races(void)
     assert(!eng.dvfs_clamped && eng.display_blanked);
 
     /* 3c. With WAKE_AC_PLUG cleared, AC plug leaves STANDBY_DRIPS undisturbed */
-    assert(apple_sleep_on_smc_lid_event(&eng, 0x72010000u, 46000ULL, &b_in) == APPLE_SLEEP_OK);
+    assert(apple_sleep_on_smc_lid_event(&eng, 0x72030000u, 46000ULL, &b_in) == APPLE_SLEEP_OK);
+    assert(apple_sleep_on_low_power_epoch(&eng, false, 46100ULL, &b_in) == APPLE_SLEEP_OK);
     apple_sleep_policy_t no_ac_pol;
     apple_sleep_default_policy(&no_ac_pol);
     no_ac_pol.wake_mask &= ~APPLE_SLEEP_WAKE_AC_PLUG;
     assert(apple_sleep_set_policy(&eng, &no_ac_pol) == APPLE_SLEEP_OK);
     assert(apple_sleep_on_ac_change(&eng, false, 47000ULL, &b_in) == APPLE_SLEEP_OK);
-    assert(apple_sleep_on_smc_lid_event(&eng, 0x72010001u, 48000ULL, &b_in) == APPLE_SLEEP_OK);
+    assert(apple_sleep_on_smc_lid_event(&eng, 0x72030001u, 48000ULL, &b_in) == APPLE_SLEEP_OK);
+    assert(apple_sleep_on_low_power_epoch(&eng, true, 48100ULL, &b_in) == APPLE_SLEEP_OK);
     assert(eng.state == APPLE_SLEEP_STATE_STANDBY_DRIPS);
     assert(apple_sleep_on_ac_change(&eng, true, 49000ULL, &b_ac) == APPLE_SLEEP_OK);
     assert(eng.state == APPLE_SLEEP_STATE_STANDBY_DRIPS);
 
-    /* 4. Re-entrant wake DURING ENTER_STANDBY transition! */
+    /* 4. Re-entrant wake DURING ENTER_STANDBY transition (driven by GUID_LOW_POWER_EPOCH)! */
     mock_sleep_platform_t rplat;
     memset(&rplat, 0, sizeof(rplat));
     rplat.el2_supported         = true;
@@ -3796,10 +3855,12 @@ static void test_sleep_smccc_not_supported_fallback_and_races(void)
     apple_sleep_engine_t reng;
     assert(apple_sleep_init(&reng, &rops, NULL) == APPLE_SLEEP_OK);
     rplat.reentrant_eng      = &reng;
-    rplat.reentrant_smc_note = 0x72010000u; /* Lid opens mid-ENTER_STANDBY! */
+    rplat.reentrant_smc_note = 0x72030000u; /* Lid opens mid-ENTER_STANDBY! */
     rplat.reentrant_time_ms  = 50005ULL;
 
-    assert(apple_sleep_on_smc_lid_event(&reng, 0x72010001u, 50000ULL, &b_in) == APPLE_SLEEP_OK);
+    assert(apple_sleep_on_smc_lid_event(&reng, 0x72030001u, 50000ULL, &b_in) == APPLE_SLEEP_OK);
+    assert(reng.state == APPLE_SLEEP_STATE_ACTIVE && !rplat.reentrant_fired);
+    assert(apple_sleep_on_low_power_epoch(&reng, true, 50002ULL, &b_in) == APPLE_SLEEP_OK);
     assert(rplat.reentrant_fired);
     /* Engine MUST have finished entry, drained pending wake, and cleanly reached ACTIVE */
     assert(reng.state == APPLE_SLEEP_STATE_ACTIVE);
@@ -3807,6 +3868,16 @@ static void test_sleep_smccc_not_supported_fallback_and_races(void)
            !reng.display_blanked && !reng.kbd_bl_suspended && !reng.in_transition);
     assert(reng.last_wake_reason == APPLE_SLEEP_WAKE_LID_OPEN);
     assert(rplat.hvc_enter_calls == 1u && rplat.hvc_exit_calls == 1u);
+
+    /* 5. Explicit legacy opt-in APPLE_SLEEP_POLICY_LID_STANDBY_EN still enters immediately */
+    apple_sleep_policy_t leg_pol;
+    apple_sleep_default_policy(&leg_pol);
+    leg_pol.flags |= APPLE_SLEEP_POLICY_LID_STANDBY_EN;
+    assert(apple_sleep_set_policy(&reng, &leg_pol) == APPLE_SLEEP_OK);
+    assert(apple_sleep_on_smc_lid_event(&reng, 0x72030001u, 60000ULL, &b_in) == APPLE_SLEEP_OK);
+    assert(reng.state == APPLE_SLEEP_STATE_STANDBY_DRIPS && reng.lid_debounced_closed);
+    assert(apple_sleep_on_smc_lid_event(&reng, 0x72030000u, 61000ULL, &b_in) == APPLE_SLEEP_OK);
+    assert(reng.state == APPLE_SLEEP_STATE_ACTIVE && !reng.lid_debounced_closed);
 
     printf("[PASS] test_sleep_smccc_not_supported_fallback_and_races (SMCCC=-1 fallback, BlMmio restore, double-close, AC wake, re-entrant wake)\n");
 }
@@ -3950,11 +4021,25 @@ static void test_touchid_pwrbtn_0x7201_bhld_and_0x7203_lid(void)
     assert(apple_smc_drain_notifications(&smc, &drained) == APPLE_SMC_OK && drained == 1u);
     assert(smc.lid_valid && smc.lid_closed);
 
+    /* 0x72030001 lid close records telemetry & fades kbd BL off WITHOUT premature DEEP_DRIPS;
+     * Windows GUID_LOW_POWER_EPOCH enters DEEP_DRIPS; 0x72030000 lid open immediately calls EXIT_STANDBY! */
     assert(apple_sleep_on_smc_lid_event(&eng, 0x72030001u, 7000ULL, NULL) == APPLE_SLEEP_OK);
-    assert(eng.state == APPLE_SLEEP_STATE_STANDBY_DRIPS && eng.lid_debounced_closed);
+    assert(eng.state == APPLE_SLEEP_STATE_ACTIVE && eng.lid_debounced_closed);
+    assert(eng.lid_close_count == 1u && eng.kbd_bl_suspended && plat.hvc_enter_calls == 0u);
+
+    assert(apple_sleep_on_low_power_epoch(&eng, true, 7100ULL, NULL) == APPLE_SLEEP_OK);
+    assert(eng.state == APPLE_SLEEP_STATE_STANDBY_DRIPS && plat.hvc_enter_calls == 1u);
 
     assert(apple_sleep_on_smc_lid_event(&eng, 0x72030000u, 8000ULL, NULL) == APPLE_SLEEP_OK);
     assert(eng.state == APPLE_SLEEP_STATE_ACTIVE && !eng.lid_debounced_closed);
+    assert(!eng.kbd_bl_suspended && plat.hvc_exit_calls == 1u);
+
+    /* Even if already in STANDBY_LIGHT with lid marked open, 0x72030000 lid open wakes immediately */
+    assert(apple_sleep_on_low_power_epoch(&eng, false, 8050ULL, NULL) == APPLE_SLEEP_OK);
+    assert(apple_sleep_on_low_power_epoch(&eng, true, 8100ULL, NULL) == APPLE_SLEEP_OK);
+    assert(eng.state == APPLE_SLEEP_STATE_STANDBY_LIGHT && plat.hvc_enter_calls == 2u);
+    assert(apple_sleep_on_smc_lid_event(&eng, 0x72030000u, 8200ULL, NULL) == APPLE_SLEEP_OK);
+    assert(eng.state == APPLE_SLEEP_STATE_ACTIVE && plat.hvc_exit_calls == 2u);
 
     /* 3. Graceful tolerance when older m1n1 lacks OP 5 (SMCCC_NOT_SUPPORTED = -1) */
     plat.fail_pulse_pwrbtn = true;

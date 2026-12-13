@@ -359,13 +359,23 @@ static void sleep_transition_enter_standby(apple_sleep_engine_t *eng,
     sleep_apply_dvfs_floor(eng, true);
     sleep_apply_display_power(eng, false);
 
+    /* Gate optional USB xHCI / WoWLAN wake bits on advertised EL2 capabilities so
+     * older m1n1 builds without those hooks never receive unsupported wake bits. */
+    uint32_t eff_wake_mask = eng->policy.wake_mask;
+    if ((eng->el2_caps & APPLE_SLEEP_CAP_USB_WAKE) == 0u) {
+        eff_wake_mask &= ~APPLE_SLEEP_WAKE_USB_XHCI;
+    }
+    if ((eng->el2_caps & APPLE_SLEEP_CAP_WOWLAN_WAKE) == 0u) {
+        eff_wake_mask &= ~APPLE_SLEEP_WAKE_WOWLAN;
+    }
+
     /* Ask EL2 to enter standby (graceful fallback if SMCCC_NOT_SUPPORTED) */
     uint64_t ret = APPLE_SLEEP_SMCCC_NOT_SUPPORTED;
     if (eng->el2_supported) {
         ret = sleep_call_hvc(eng,
                              APPLE_SLEEP_OP_ENTER_STANDBY,
                              (uint64_t)target_level,
-                             (uint64_t)eng->policy.wake_mask);
+                             (uint64_t)eff_wake_mask);
     }
     if (apple_sleep_hvc_is_error(ret)) {
         eng->el2_fallback_active = true;
@@ -476,13 +486,26 @@ static void sleep_commit_lid_edge(apple_sleep_engine_t *eng,
 
     if (closed) {
         eng->lid_close_count++;
-        if ((eng->policy.flags & APPLE_SLEEP_POLICY_LID_STANDBY_EN) != 0u) {
+        /* Always fade keyboard backlight off under a shut lid. */
+        sleep_apply_kbd_backlight(eng, true);
+        /* Enter DEEP_DRIPS only when Windows has ALREADY entered Low-Power Epoch
+         * (upgrading STANDBY_LIGHT -> STANDBY_DRIPS) or when explicit legacy opt-in
+         * APPLE_SLEEP_POLICY_LID_STANDBY_EN is enabled. By default, let Windows'
+         * LID0 -> GUID_CONSOLE_DISPLAY_STATE -> GUID_LOW_POWER_EPOCH callbacks drive
+         * OP_ENTER_STANDBY(DEEP_DRIPS) cleanly (honoring "Do Nothing" lid policy). */
+        bool upgrade_epoch = eng->low_power_epoch &&
+                             ((eng->policy.flags & APPLE_SLEEP_POLICY_EPOCH_STANDBY_EN) != 0u);
+        if (upgrade_epoch ||
+            (eng->policy.flags & APPLE_SLEEP_POLICY_LID_STANDBY_EN) != 0u) {
             sleep_transition_enter_standby(eng, APPLE_SLEEP_STATE_STANDBY_DRIPS, now_ms, batt);
         }
     } else if (!first_sample) {
         eng->lid_open_count++;
         if (eng->state != APPLE_SLEEP_STATE_ACTIVE) {
             sleep_transition_wake(eng, APPLE_SLEEP_WAKE_LID_OPEN, false, now_ms, batt);
+        } else {
+            /* Restore keyboard backlight if lid closed/opened in ACTIVE (e.g. "Do Nothing"). */
+            sleep_apply_kbd_backlight(eng, false);
         }
     }
 }
@@ -653,8 +676,15 @@ apple_sleep_status_t apple_sleep_on_smc_lid_event(apple_sleep_engine_t *eng,
         return APPLE_SLEEP_ERR_REENTRANT;
     }
 
-    /* Hardware SMC 0x7203 / legacy 0x720100xx notification is already Hall-sensor debounced */
+    /* Hardware SMC 0x7203 / legacy 0x720100xx notification is already Hall-sensor debounced.
+     * Lid close records telemetry & fades kbd BL off while letting Windows' display/epoch
+     * callbacks drive OP_ENTER_STANDBY(DEEP_DRIPS); lid open ALWAYS wakes immediately via
+     * EXIT_STANDBY if the engine was in standby or display-off. */
+    bool was_closed = eng->lid_initialized && eng->lid_debounced_closed;
     sleep_commit_lid_edge(eng, closed, now_ms, batt);
+    if (!closed && !was_closed && eng->state != APPLE_SLEEP_STATE_ACTIVE) {
+        sleep_transition_wake(eng, APPLE_SLEEP_WAKE_LID_OPEN, false, now_ms, batt);
+    }
     return APPLE_SLEEP_OK;
 }
 

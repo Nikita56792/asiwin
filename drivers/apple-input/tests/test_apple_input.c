@@ -4911,6 +4911,205 @@ static void test_smbios_profile_deferred_d9_and_anti_wall_auto_expand(void)
     CHECK(axes.x.logical_max == 16384 && axes.y.logical_min == -16384);
 }
 
+/* ==========================================================================
+ * Test 33: Non-Shift Chord Guard (Ctrl+F5 / Alt+F4 in FnMode=1) &
+ *          F5/F6 Keyboard Backlight Hold-to-Repeat State Machine (1.0.0.18)
+ * ========================================================================== */
+
+static void test_cmd_mod_chord_guard_and_kbd_backlight_hold_repeat(void)
+{
+    asi_kbd_state_t kbd;
+    uint8_t krep[ASI_KBD_HID_REPORT_SIZE];
+    uint8_t crep[ASI_CONSUMER_HID_REPORT_SIZE];
+    const uint8_t empty[10] = { 0x01u, 0, 0, 0, 0, 0, 0, 0, 0, 0x00u };
+
+    /* 1. FnMode=1 (Mac Media default): Ctrl+F5 and Alt+F4 pass through as raw F-keys */
+    asi_kbd_state_init(&kbd);
+    CHECK(asi_kbd_get_fn_mode(&kbd) == ASI_FN_MODE_MAC_MEDIA);
+
+    /* 1a. LCtrl+F5 -> raw LCtrl + F5 (0x3E), ZERO backlight step or repeat */
+    {
+        const uint8_t lctrl_only[10] = { 0x01u, ASI_HID_MOD_LCTRL, 0, 0, 0, 0, 0, 0, 0, 0x00u };
+        const uint8_t lctrl_f5[10]   = { 0x01u, ASI_HID_MOD_LCTRL, 0, ASI_HID_KEY_F5, 0, 0, 0, 0, 0, 0x00u };
+        const uint8_t f5_only[10]    = { 0x01u, 0, 0, ASI_HID_KEY_F5, 0, 0, 0, 0, 0, 0x00u };
+
+        CHECK(asi_hid_kbd_translate(&kbd, lctrl_only, sizeof(lctrl_only), krep) == ASI_OK);
+        CHECK(asi_hid_kbd_translate(&kbd, lctrl_f5, sizeof(lctrl_f5), krep) == ASI_OK);
+        CHECK(krep[0] == ASI_KBD_REPORT_ID);
+        CHECK(krep[1] == ASI_HID_MOD_LCTRL);
+        CHECK(krep[3] == ASI_HID_KEY_F5);
+        CHECK(asi_hid_kbd_take_backlight_step(&kbd) == ASI_KBD_BL_STEP_NONE);
+        CHECK(!asi_hid_kbd_backlight_repeat_active(&kbd));
+        CHECK(!asi_hid_kbd_build_consumer_report(&kbd, crep));
+
+        /* Releasing LCtrl before F5 keeps F5 latched as raw F5 (no spurious dim!) */
+        CHECK(asi_hid_kbd_translate(&kbd, f5_only, sizeof(f5_only), krep) == ASI_OK);
+        CHECK(krep[1] == 0u && krep[3] == ASI_HID_KEY_F5);
+        CHECK(asi_hid_kbd_take_backlight_step(&kbd) == ASI_KBD_BL_STEP_NONE);
+        CHECK(!asi_hid_kbd_backlight_repeat_active(&kbd));
+        CHECK(asi_hid_kbd_translate(&kbd, empty, sizeof(empty), krep) == ASI_OK);
+    }
+
+    /* 1b. RCtrl+F5 -> raw RCtrl + F5, ZERO backlight step */
+    {
+        const uint8_t rctrl_f5[10] = { 0x01u, ASI_HID_MOD_RCTRL, 0, ASI_HID_KEY_F5, 0, 0, 0, 0, 0, 0x00u };
+        CHECK(asi_hid_kbd_translate(&kbd, rctrl_f5, sizeof(rctrl_f5), krep) == ASI_OK);
+        CHECK(krep[1] == ASI_HID_MOD_RCTRL && krep[3] == ASI_HID_KEY_F5);
+        CHECK(asi_hid_kbd_take_backlight_step(&kbd) == ASI_KBD_BL_STEP_NONE);
+        CHECK(asi_hid_kbd_translate(&kbd, empty, sizeof(empty), krep) == ASI_OK);
+    }
+
+    /* 1c. LAlt+F4 & RAlt+F4 -> raw Alt + F4 (0x3D), ZERO Win+S synthesis! */
+    {
+        const uint8_t lalt_f4[10] = { 0x01u, ASI_HID_MOD_LALT, 0, ASI_HID_KEY_F4, 0, 0, 0, 0, 0, 0x00u };
+        const uint8_t ralt_f4[10] = { 0x01u, ASI_HID_MOD_RALT, 0, ASI_HID_KEY_F4, 0, 0, 0, 0, 0, 0x00u };
+
+        CHECK(asi_hid_kbd_translate(&kbd, lalt_f4, sizeof(lalt_f4), krep) == ASI_OK);
+        CHECK(krep[1] == ASI_HID_MOD_LALT);
+        CHECK(krep[3] == ASI_HID_KEY_F4);
+        CHECK(!asi_hid_kbd_build_consumer_report(&kbd, crep));
+        CHECK(asi_hid_kbd_translate(&kbd, empty, sizeof(empty), krep) == ASI_OK);
+
+        CHECK(asi_hid_kbd_translate(&kbd, ralt_f4, sizeof(ralt_f4), krep) == ASI_OK);
+        CHECK(krep[1] == ASI_HID_MOD_RALT);
+        CHECK(krep[3] == ASI_HID_KEY_F4);
+        CHECK(asi_hid_kbd_translate(&kbd, empty, sizeof(empty), krep) == ASI_OK);
+    }
+
+    /* 1d. Win+F3, Ctrl+Shift+F5, Ctrl+Alt+F12 -> all pass through as raw F-keys */
+    {
+        const uint8_t win_f3[10]    = { 0x01u, ASI_HID_MOD_LGUI, 0, ASI_HID_KEY_F3, 0, 0, 0, 0, 0, 0x00u };
+        const uint8_t cs_f5[10]     = { 0x01u, ASI_HID_MOD_LCTRL | ASI_HID_MOD_LSHIFT, 0, ASI_HID_KEY_F5, 0, 0, 0, 0, 0, 0x00u };
+        const uint8_t ca_f12[10]    = { 0x01u, ASI_HID_MOD_LCTRL | ASI_HID_MOD_LALT, 0, ASI_HID_KEY_F12, 0, 0, 0, 0, 0, 0x00u };
+
+        CHECK(asi_hid_kbd_translate(&kbd, win_f3, sizeof(win_f3), krep) == ASI_OK);
+        CHECK(krep[1] == ASI_HID_MOD_LGUI && krep[3] == ASI_HID_KEY_F3);
+        CHECK(asi_hid_kbd_translate(&kbd, empty, sizeof(empty), krep) == ASI_OK);
+
+        CHECK(asi_hid_kbd_translate(&kbd, cs_f5, sizeof(cs_f5), krep) == ASI_OK);
+        CHECK(krep[1] == (ASI_HID_MOD_LCTRL | ASI_HID_MOD_LSHIFT) && krep[3] == ASI_HID_KEY_F5);
+        CHECK(asi_hid_kbd_take_backlight_step(&kbd) == ASI_KBD_BL_STEP_NONE);
+        CHECK(asi_hid_kbd_translate(&kbd, empty, sizeof(empty), krep) == ASI_OK);
+
+        CHECK(asi_hid_kbd_translate(&kbd, ca_f12, sizeof(ca_f12), krep) == ASI_OK);
+        CHECK(krep[1] == (ASI_HID_MOD_LCTRL | ASI_HID_MOD_LALT) && krep[3] == ASI_HID_KEY_F12);
+        CHECK(!asi_hid_kbd_build_consumer_report(&kbd, crep));
+        CHECK(asi_hid_kbd_translate(&kbd, empty, sizeof(empty), krep) == ASI_OK);
+    }
+
+    /* 1e. Shift-only + F5 (non-0xDD modifier) still follows media mode in FnMode=1 */
+    {
+        const uint8_t shift_f5[10] = { 0x01u, ASI_HID_MOD_LSHIFT, 0, ASI_HID_KEY_F5, 0, 0, 0, 0, 0, 0x00u };
+        CHECK(asi_hid_kbd_translate(&kbd, shift_f5, sizeof(shift_f5), krep) == ASI_OK);
+        CHECK(krep[1] == ASI_HID_MOD_LSHIFT && krep[3] == ASI_HID_KEY_NONE);
+        CHECK(asi_hid_kbd_take_backlight_step(&kbd) == ASI_KBD_BL_STEP_DOWN);
+        CHECK(asi_hid_kbd_translate(&kbd, empty, sizeof(empty), krep) == ASI_OK);
+        CHECK(!asi_hid_kbd_backlight_repeat_active(&kbd));
+    }
+
+    /* 2. F5/F6 hold-to-repeat in FnMode=1: immediate step, 400 ms delay, 100 ms cadence */
+    {
+        const uint8_t bare_f6[10]  = { 0x01u, 0, 0, ASI_HID_KEY_F6, 0, 0, 0, 0, 0, 0x00u };
+        const uint8_t bare_f5[10]  = { 0x01u, 0, 0, ASI_HID_KEY_F5, 0, 0, 0, 0, 0, 0x00u };
+        const uint8_t f5_ctrl[10]  = { 0x01u, ASI_HID_MOD_LCTRL, 0, ASI_HID_KEY_F5, 0, 0, 0, 0, 0, 0x00u };
+        uint32_t bl = 0u;
+        int8_t step;
+
+        /* Press bare F6 at t=0 ms -> immediate step (0 -> 26), anchor repeat at t=0 */
+        CHECK(asi_hid_kbd_translate(&kbd, bare_f6, sizeof(bare_f6), krep) == ASI_OK);
+        CHECK(krep[3] == ASI_HID_KEY_NONE);
+        step = asi_hid_kbd_take_backlight_step(&kbd);
+        CHECK(step == ASI_KBD_BL_STEP_UP);
+        bl = asi_kbd_backlight_step_level255(bl, step);
+        CHECK(bl == 26u);
+        CHECK(asi_hid_kbd_backlight_repeat_active(&kbd));
+        CHECK(asi_hid_kbd_backlight_repeat_tick(&kbd, 0ULL) == ASI_KBD_BL_STEP_NONE);
+
+        /* Hold through 399 ms -> no repeat yet */
+        CHECK(asi_hid_kbd_backlight_repeat_tick(&kbd, 100ULL) == ASI_KBD_BL_STEP_NONE);
+        CHECK(asi_hid_kbd_backlight_repeat_tick(&kbd, 399ULL) == ASI_KBD_BL_STEP_NONE);
+
+        /* At 400 ms -> first repeat fires (+1 -> 51) */
+        step = asi_hid_kbd_backlight_repeat_tick(&kbd, 400ULL);
+        CHECK(step == ASI_KBD_BL_STEP_UP);
+        bl = asi_kbd_backlight_step_level255(bl, step);
+        CHECK(bl == 51u);
+
+        /* Next 99 ms -> no repeat; at +100 ms intervals -> repeats smoothly to 255 */
+        CHECK(asi_hid_kbd_backlight_repeat_tick(&kbd, 499ULL) == ASI_KBD_BL_STEP_NONE);
+        uint64_t t = 500ULL;
+        for (int i = 0; i < 8; ++i, t += 100ULL) {
+            step = asi_hid_kbd_backlight_repeat_tick(&kbd, t);
+            CHECK(step == ASI_KBD_BL_STEP_UP);
+            bl = asi_kbd_backlight_step_level255(bl, step);
+        }
+        CHECK(bl == 255u);
+        /* Clamps cleanly at 255 */
+        step = asi_hid_kbd_backlight_repeat_tick(&kbd, t);
+        CHECK(step == ASI_KBD_BL_STEP_UP);
+        CHECK(asi_kbd_backlight_step_level255(bl, step) == 255u);
+
+        /* Release F6 -> immediately stops repeat */
+        CHECK(asi_hid_kbd_translate(&kbd, empty, sizeof(empty), krep) == ASI_OK);
+        CHECK(!asi_hid_kbd_backlight_repeat_active(&kbd));
+        CHECK(asi_hid_kbd_backlight_repeat_tick(&kbd, t + 100ULL) == ASI_KBD_BL_STEP_NONE);
+        CHECK(asi_hid_kbd_backlight_repeat_tick(&kbd, t + 500ULL) == ASI_KBD_BL_STEP_NONE);
+
+        /* Hold bare F5 at t=2000 ms, then press Ctrl mid-hold -> immediately cancels repeat */
+        CHECK(asi_hid_kbd_translate(&kbd, bare_f5, sizeof(bare_f5), krep) == ASI_OK);
+        CHECK(asi_hid_kbd_take_backlight_step(&kbd) == ASI_KBD_BL_STEP_DOWN);
+        CHECK(asi_hid_kbd_backlight_repeat_active(&kbd));
+        CHECK(asi_hid_kbd_backlight_repeat_tick(&kbd, 2000ULL) == ASI_KBD_BL_STEP_NONE);
+        CHECK(asi_hid_kbd_backlight_repeat_tick(&kbd, 2400ULL) == ASI_KBD_BL_STEP_DOWN);
+
+        CHECK(asi_hid_kbd_translate(&kbd, f5_ctrl, sizeof(f5_ctrl), krep) == ASI_OK);
+        CHECK(!asi_hid_kbd_backlight_repeat_active(&kbd));
+        CHECK(asi_hid_kbd_backlight_repeat_tick(&kbd, 2500ULL) == ASI_KBD_BL_STEP_NONE);
+        CHECK(asi_hid_kbd_backlight_repeat_tick(&kbd, 3000ULL) == ASI_KBD_BL_STEP_NONE);
+        CHECK(asi_hid_kbd_translate(&kbd, empty, sizeof(empty), krep) == ASI_OK);
+    }
+
+    /* 3. FnMode=0 (Standard): Fn+F5 / Fn+F6 hold-to-repeat + Fn release mid-hold cancels */
+    asi_kbd_set_fn_mode(&kbd, ASI_FN_MODE_STANDARD);
+    {
+        const uint8_t fn_f5[10]   = { 0x01u, 0, 0, ASI_HID_KEY_F5, 0, 0, 0, 0, 0, 0x01u };
+        const uint8_t f5_fnup[10] = { 0x01u, 0, 0, ASI_HID_KEY_F5, 0, 0, 0, 0, 0, 0x00u };
+        const uint8_t fn_f6[10]   = { 0x01u, 0, 0, ASI_HID_KEY_F6, 0, 0, 0, 0, 0, 0x01u };
+        const uint8_t ov[10]      = { 0x01u, 0, 0, ASI_HID_KEY_ERR_ROLLOVER, 1, 1, 1, 1, 1, 0x01u };
+
+        /* Fn+F5 press -> immediate -1 step, 400 ms delay, 100 ms repeat */
+        CHECK(asi_hid_kbd_translate(&kbd, fn_f5, sizeof(fn_f5), krep) == ASI_OK);
+        CHECK(krep[3] == ASI_HID_KEY_NONE);
+        CHECK(asi_hid_kbd_take_backlight_step(&kbd) == ASI_KBD_BL_STEP_DOWN);
+        CHECK(asi_hid_kbd_backlight_repeat_active(&kbd));
+        CHECK(asi_hid_kbd_backlight_repeat_tick(&kbd, 5000ULL) == ASI_KBD_BL_STEP_NONE);
+        CHECK(asi_hid_kbd_backlight_repeat_tick(&kbd, 5399ULL) == ASI_KBD_BL_STEP_NONE);
+        CHECK(asi_hid_kbd_backlight_repeat_tick(&kbd, 5400ULL) == ASI_KBD_BL_STEP_DOWN);
+        CHECK(asi_hid_kbd_backlight_repeat_tick(&kbd, 5500ULL) == ASI_KBD_BL_STEP_DOWN);
+
+        /* Release Fn while still holding F5 -> F5 stays suppressed AND repeat stops */
+        CHECK(asi_hid_kbd_translate(&kbd, f5_fnup, sizeof(f5_fnup), krep) == ASI_OK);
+        CHECK(krep[3] == ASI_HID_KEY_NONE);
+        CHECK(!asi_hid_kbd_backlight_repeat_active(&kbd));
+        CHECK(asi_hid_kbd_backlight_repeat_tick(&kbd, 5600ULL) == ASI_KBD_BL_STEP_NONE);
+        CHECK(asi_hid_kbd_translate(&kbd, empty, sizeof(empty), krep) == ASI_OK);
+
+        /* Fn+F6 hold + phantom rollover -> cancels repeat cleanly */
+        CHECK(asi_hid_kbd_translate(&kbd, fn_f6, sizeof(fn_f6), krep) == ASI_OK);
+        CHECK(asi_hid_kbd_take_backlight_step(&kbd) == ASI_KBD_BL_STEP_UP);
+        CHECK(asi_hid_kbd_backlight_repeat_tick(&kbd, 6000ULL) == ASI_KBD_BL_STEP_NONE);
+        CHECK(asi_hid_kbd_backlight_repeat_tick(&kbd, 6400ULL) == ASI_KBD_BL_STEP_UP);
+        CHECK(asi_hid_kbd_translate(&kbd, ov, sizeof(ov), krep) == ASI_OK);
+        CHECK(!asi_hid_kbd_backlight_repeat_active(&kbd));
+        CHECK(asi_hid_kbd_backlight_repeat_tick(&kbd, 6500ULL) == ASI_KBD_BL_STEP_NONE);
+        CHECK(asi_hid_kbd_translate(&kbd, empty, sizeof(empty), krep) == ASI_OK);
+    }
+
+    /* 4. NULL safety */
+    CHECK(!asi_hid_kbd_backlight_repeat_active(NULL));
+    CHECK(asi_hid_kbd_backlight_repeat_tick(NULL, 1000ULL) == ASI_KBD_BL_STEP_NONE);
+}
+
 int main(void)
 {
     printf("=== AppleInput Multi-Transport Tier 1 Host Unit Tests ===\n");
@@ -4946,6 +5145,7 @@ int main(void)
     RUN_TEST(test_actuator_haptic_mtp_tx_features_and_pressure);
     RUN_TEST(test_motion_sensors_and_telemetry_arbitration);
     RUN_TEST(test_smbios_profile_deferred_d9_and_anti_wall_auto_expand);
+    RUN_TEST(test_cmd_mod_chord_guard_and_kbd_backlight_hold_repeat);
 
     printf("\nSummary: %d/%d test suites passed.\n",
            g_tests_run - g_tests_failed, g_tests_run);

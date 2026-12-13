@@ -14,7 +14,7 @@ Signature="$WINDOWS NT$"
 Class=System
 ClassGuid={4D36E97D-E325-11CE-BFC1-08002BE10318}
 Provider=%ProviderName%
-DriverVer=12/13/2026,1.0.0.23
+DriverVer=12/14/2026,1.0.0.24
 CatalogFile=ApplePower.cat
 PnpLockdown=1
 
@@ -30,7 +30,7 @@ DefaultDestDir = 13
 %ApplePepT6040.DeviceDesc%=ApplePower_Install,ACPI\APP06040
 %ApplePepT6040Pwr.DeviceDesc%=ApplePower_Install,ACPI\APPL6040_PWR
 %ApplePepT6041.DeviceDesc%=ApplePower_Install,ACPI\APP06041
-%AppleSmcBatt.DeviceDesc%=ApplePower_Install,ACPI\APPL0007
+%AppleSmcBatt.DeviceDesc%=ApplePower_Smc_Install,ACPI\APPL0007
 %AppleUcmPd.DeviceDesc%=ApplePower_Install,ACPI\APPL0008
 %AppleAtcPhy.DeviceDesc%=ApplePower_Install,ACPI\APPL000C
 
@@ -51,6 +51,21 @@ ErrorControl=1
 ServiceBinary=%13%\ApplePower.sys
 
 [ApplePower_Install.NT.Wdf]
+KmdfService=ApplePower,ApplePower_Wdf
+
+[ApplePower_Smc_Install.NT]
+CopyFiles=ApplePower_CopyFiles
+
+[ApplePower_Smc_Install.NT.HW]
+AddReg=ApplePower_Smc_Security
+
+[ApplePower_Smc_Security]
+HKR,,Security,,"D:P(A;;GA;;;SY)(A;;GA;;;BA)(A;;GRGW;;;AU)"
+
+[ApplePower_Smc_Install.NT.Services]
+AddService=ApplePower,0x00000002,ApplePower_Service
+
+[ApplePower_Smc_Install.NT.Wdf]
 KmdfService=ApplePower,ApplePower_Wdf
 
 [ApplePower_Wdf]

@@ -200,6 +200,25 @@ static void w_cpu_cpc(asl_writer *w, uint32_t cpu_uid, uint64_t cppc_base,
     w_puts(w, "                    })\n");
 }
 
+static void w_cpu_psd(asl_writer *w, uint32_t domain, uint32_t num_processors)
+{
+    /* ACPI 6.5 Section 8.4.6.5 _PSD (P-State Dependency):
+     *   NumEntries=5, Revision=0, Domain=cluster_id, CoordType=0xFE (HW_ALL),
+     *   NumProcessors=cluster core count so Windows PPM models E & P clusters
+     *   cleanly as two heterogeneous performance domains. */
+    w_puts(w, "                    Name (_PSD, Package (0x01)\n");
+    w_puts(w, "                    {\n");
+    w_puts(w, "                        Package (0x05)\n");
+    w_puts(w, "                        {\n");
+    w_puts(w, "                            5,\n");
+    w_puts(w, "                            0,\n");
+    w_puts(w, "                            "); w_dec(w, domain);         w_puts(w, ",\n");
+    w_puts(w, "                            0xFE,\n");
+    w_puts(w, "                            "); w_dec(w, num_processors); w_puts(w, "\n");
+    w_puts(w, "                        }\n");
+    w_puts(w, "                    })\n");
+}
+
 static void w_sb_osc(asl_writer *w, bool cppc_enabled)
 {
     /* ACPI 6.5 Section 6.2.11.2 Platform-Wide OSPM Capabilities (\_SB._OSC).
@@ -754,8 +773,11 @@ int64_t asi_build_dsdt_asl(char *buf, size_t cap, const asi_soc_topology *topo)
             w_puts(&w, "                    Method (_STA, 0, NotSerialized) { Return (0x0F) }\n");
             if (topo->enable_s0ix)
                 w_cpu_lpi(&w);
-            if (topo->enable_cppc)
+            if (topo->enable_cppc) {
                 w_cpu_cpc(&w, cpus[i].uid, topo->cppc_base, &topo->clusters[c].cppc);
+                if (topo->cppc_emit_psd && topo->clusters[c].cppc.highest_perf > 0u)
+                    w_cpu_psd(&w, topo->clusters[c].cluster_id, topo->clusters[c].ncores);
+            }
             w_puts(&w, "                }\n");
         }
         w_puts(&w, "            }\n");

@@ -739,12 +739,18 @@ asi_status_t asi_hid_kbd_translate(asi_kbd_state_t *state,
         out_report[1] = (uint8_t)(body[0] | state->last_synth_mods);
         state->last_modifiers = out_report[1];
         asi_memcpy(out_report + 3u, state->last_keys, ASI_KBD_MAX_KEYS);
+        state->kbd_bl_repeat_dir     = ASI_KBD_BL_STEP_NONE;
+        state->kbd_bl_repeat_armed   = false;
+        state->kbd_bl_repeat_next_ms = 0u;
     } else {
         uint8_t next_raw[ASI_KBD_MAX_KEYS];
         bool    next_fn[ASI_KBD_MAX_KEYS];
         bool    next_media[ASI_KBD_MAX_KEYS];
         uint8_t synth_mods = 0u;
         bool    fn_esc_now = false;
+        bool    cmd_mod    = (body[0] & ASI_HID_MOD_CMD_MASK) != 0u;
+        bool    live_media;
+        bool    repeat_allowed;
 
         asi_memzero(next_raw, sizeof(next_raw));
         asi_memzero(next_fn, sizeof(next_fn));
@@ -758,9 +764,11 @@ asi_status_t asi_hid_kbd_translate(asi_kbd_state_t *state,
                 /* Per-physical-key Fn & media-mode latching (matches macOS & Linux hid-apple):
                  * If this key was already held, preserve its original Fn and F-key media
                  * state so releasing Fn mid-hold (or toggling Fn+Esc mid-hold) never fires
-                 * a spurious key or leaves a synthesized modifier (Win+Tab/Win+S) stuck. */
+                 * a spurious key or leaves a synthesized modifier (Win+Tab/Win+S) stuck.
+                 * In Mac Media default mode (FnMode=1), exclude Ctrl/Alt/Win chords (0xDD)
+                 * so Windows shortcuts like Ctrl+F5 and Alt+F4 pass through as raw F-keys. */
                 bool use_fn    = fn_held;
-                bool use_media = (state->fn_media_default != fn_held);
+                bool use_media = state->fn_media_default ? (!cmd_mod && !fn_held) : fn_held;
                 for (size_t p = 0u; p < ASI_KBD_MAX_KEYS; ++p) {
                     if (state->prev_raw_keys[p] == raw_k) {
                         use_fn    = state->prev_raw_fn[p];
@@ -793,20 +801,38 @@ asi_status_t asi_hid_kbd_translate(asi_kbd_state_t *state,
         asi_memcpy(state->prev_raw_media, next_media, sizeof(next_media));
         state->fn_consumer_b1 = fn_cb1;
         state->fn_consumer_b2 = fn_cb2;
-        if (fn_bl_down && !state->fn_kbd_bl_down_held) {
-            state->pending_kbd_bl_step = ASI_KBD_BL_STEP_DOWN;
-        } else if (fn_bl_up && !state->fn_kbd_bl_up_held) {
-            state->pending_kbd_bl_step = ASI_KBD_BL_STEP_UP;
-        }
-        state->fn_kbd_bl_down_held = fn_bl_down;
-        state->fn_kbd_bl_up_held   = fn_bl_up;
 
         /* Fn+Esc live Fn-Lock toggle on rising edge (Esc itself is swallowed) */
         if (fn_esc_now && !state->fn_esc_held) {
             state->fn_media_default = !state->fn_media_default;
             state->fn_mode_changed  = true;
         }
-        state->fn_esc_held     = fn_esc_now;
+        state->fn_esc_held = fn_esc_now;
+
+        live_media     = state->fn_media_default ? (!cmd_mod && !fn_held) : fn_held;
+        repeat_allowed = !cmd_mod && live_media;
+
+        if (fn_bl_down && !state->fn_kbd_bl_down_held) {
+            state->pending_kbd_bl_step   = ASI_KBD_BL_STEP_DOWN;
+            state->kbd_bl_repeat_dir     = repeat_allowed ? ASI_KBD_BL_STEP_DOWN : ASI_KBD_BL_STEP_NONE;
+            state->kbd_bl_repeat_armed   = false;
+            state->kbd_bl_repeat_next_ms = 0u;
+        } else if (fn_bl_up && !state->fn_kbd_bl_up_held) {
+            state->pending_kbd_bl_step   = ASI_KBD_BL_STEP_UP;
+            state->kbd_bl_repeat_dir     = repeat_allowed ? ASI_KBD_BL_STEP_UP : ASI_KBD_BL_STEP_NONE;
+            state->kbd_bl_repeat_armed   = false;
+            state->kbd_bl_repeat_next_ms = 0u;
+        }
+        if (!repeat_allowed ||
+            (state->kbd_bl_repeat_dir == ASI_KBD_BL_STEP_DOWN && !fn_bl_down) ||
+            (state->kbd_bl_repeat_dir == ASI_KBD_BL_STEP_UP   && !fn_bl_up)) {
+            state->kbd_bl_repeat_dir     = ASI_KBD_BL_STEP_NONE;
+            state->kbd_bl_repeat_armed   = false;
+            state->kbd_bl_repeat_next_ms = 0u;
+        }
+        state->fn_kbd_bl_down_held = fn_bl_down;
+        state->fn_kbd_bl_up_held   = fn_bl_up;
+
         state->last_synth_mods = synth_mods;
         state->last_modifiers  = out_report[1];
         asi_memcpy(state->last_keys, out_report + 3u, ASI_KBD_MAX_KEYS);
@@ -907,6 +933,31 @@ int8_t asi_hid_kbd_take_backlight_step(asi_kbd_state_t *state)
     step = state->pending_kbd_bl_step;
     state->pending_kbd_bl_step = ASI_KBD_BL_STEP_NONE;
     return step;
+}
+
+bool asi_hid_kbd_backlight_repeat_active(const asi_kbd_state_t *state)
+{
+    return (state != NULL && state->kbd_bl_repeat_dir != ASI_KBD_BL_STEP_NONE);
+}
+
+int8_t asi_hid_kbd_backlight_repeat_tick(asi_kbd_state_t *state, uint64_t now_ms)
+{
+    if (!state || state->kbd_bl_repeat_dir == ASI_KBD_BL_STEP_NONE) {
+        return ASI_KBD_BL_STEP_NONE;
+    }
+
+    if (!state->kbd_bl_repeat_armed) {
+        state->kbd_bl_repeat_armed   = true;
+        state->kbd_bl_repeat_next_ms = now_ms + (uint64_t)ASI_KBD_BL_REPEAT_DELAY_MS;
+        return ASI_KBD_BL_STEP_NONE;
+    }
+
+    if (now_ms < state->kbd_bl_repeat_next_ms) {
+        return ASI_KBD_BL_STEP_NONE;
+    }
+
+    state->kbd_bl_repeat_next_ms = now_ms + (uint64_t)ASI_KBD_BL_REPEAT_INTERVAL_MS;
+    return state->kbd_bl_repeat_dir;
 }
 
 uint32_t asi_kbd_backlight_step_level255(uint32_t cur_raw, int8_t step_dir)

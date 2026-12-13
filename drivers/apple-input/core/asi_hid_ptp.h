@@ -89,6 +89,7 @@
 #define ASI_HID_MOD_RSHIFT             (1u << 5)
 #define ASI_HID_MOD_RALT               (1u << 6)
 #define ASI_HID_MOD_RGUI               (1u << 7)
+#define ASI_HID_MOD_CMD_MASK           0xDDu /* Non-Shift modifiers: LCtrl/LAlt/LGui/RCtrl/RAlt/RGui */
 
 /* Keyboard LED bitmask */
 #define ASI_HID_LED_NUM_LOCK           (1u << 0)
@@ -133,12 +134,14 @@ typedef enum {
     ASI_PTP_REPORT_SELECTIVE     = 5
 } asi_ptp_report_id_t;
 
-/* Keyboard backlight Fn+F5 / Fn+F6 step constants (EL2 BLKB 0..255 PWM) */
+/* Keyboard backlight Fn+F5 / Fn+F6 step & hold-to-repeat constants (EL2 BLKB 0..255 PWM) */
 #define ASI_KBD_BL_STEP_NONE           0
 #define ASI_KBD_BL_STEP_DOWN           (-1)
 #define ASI_KBD_BL_STEP_UP             (+1)
 #define ASI_KBD_BL_MAX_LEVEL           255u
 #define ASI_KBD_BL_STEP_PCT            10u
+#define ASI_KBD_BL_REPEAT_DELAY_MS     400u
+#define ASI_KBD_BL_REPEAT_INTERVAL_MS  100u
 
 /* FnMode & Globe/Fn Layout Switch configuration constants */
 #define ASI_FN_MODE_STANDARD            0u    /* F1-F12 standard; Fn+F1-F12 = Mac media/hotkeys */
@@ -172,9 +175,12 @@ typedef struct {
     uint8_t fn_consumer_b2;
     uint8_t last_consumer_b1;
     uint8_t last_consumer_b2;
-    bool    fn_kbd_bl_down_held;
-    bool    fn_kbd_bl_up_held;
-    int8_t  pending_kbd_bl_step;
+    bool     fn_kbd_bl_down_held;
+    bool     fn_kbd_bl_up_held;
+    int8_t   pending_kbd_bl_step;
+    int8_t   kbd_bl_repeat_dir;     /* Active hold-to-repeat direction (-1, 0, +1) */
+    bool     kbd_bl_repeat_armed;   /* True once repeat deadline is anchored to now_ms */
+    uint64_t kbd_bl_repeat_next_ms; /* Next timestamp (ms) at which hold-to-repeat fires */
 } asi_kbd_state_t;
 
 /* ==========================================================================
@@ -481,6 +487,17 @@ asi_status_t asi_hid_kbd_parse_leds_with_id(asi_kbd_state_t *state,
 
 /* Consume any rising-edge Fn+F5 (-1) / Fn+F6 (+1) keyboard backlight step */
 int8_t asi_hid_kbd_take_backlight_step(asi_kbd_state_t *state);
+
+/* Query whether F5/F6 keyboard backlight hold-to-repeat is currently active */
+bool asi_hid_kbd_backlight_repeat_active(const asi_kbd_state_t *state);
+
+/*
+ * Advance F5/F6 keyboard backlight hold-to-repeat timer at monotonic timestamp now_ms:
+ *   - First call after rising-edge press anchors the 400 ms initial delay and returns 0.
+ *   - Returns ASI_KBD_BL_STEP_DOWN / ASI_KBD_BL_STEP_UP once now_ms >= press_ms + 400 ms,
+ *     and every 100 ms thereafter until F5/F6 is released or repeat is cancelled.
+ */
+int8_t asi_hid_kbd_backlight_repeat_tick(asi_kbd_state_t *state, uint64_t now_ms);
 
 /* Step EL2 BLKB (0..255 PWM level) by +/-10% in [0..100%], clamped cleanly */
 uint32_t asi_kbd_backlight_step_level255(uint32_t cur_raw, int8_t step_dir);

@@ -20,8 +20,8 @@
 #define CPPC_T8112_P { .highest_perf = 3492u, .nominal_perf = 2424u, .lowest_nonlinear_perf = 1452u, .lowest_perf = 660u, .nominal_freq_mhz = 2424u, .lowest_freq_mhz = 660u }
 #define CPPC_T6021_E { .highest_perf = 2424u, .nominal_perf = 2424u, .lowest_nonlinear_perf = 1284u, .lowest_perf = 600u, .nominal_freq_mhz = 2424u, .lowest_freq_mhz = 600u }
 #define CPPC_T6021_P { .highest_perf = 3504u, .nominal_perf = 2424u, .lowest_nonlinear_perf = 1452u, .lowest_perf = 702u, .nominal_freq_mhz = 2424u, .lowest_freq_mhz = 702u }
-#define CPPC_T8132_E { .highest_perf = 2892u, .nominal_perf = 2892u, .lowest_nonlinear_perf = 1476u, .lowest_perf = 900u, .nominal_freq_mhz = 2892u, .lowest_freq_mhz = 900u }
-#define CPPC_T8132_P { .highest_perf = 4464u, .nominal_perf = 2892u, .lowest_nonlinear_perf = 1800u, .lowest_perf = 912u, .nominal_freq_mhz = 2892u, .lowest_freq_mhz = 912u }
+#define CPPC_T8132_E { .highest_perf = 2808u, .nominal_perf = 2808u, .lowest_nonlinear_perf = 1476u, .lowest_perf = 900u, .nominal_freq_mhz = 2808u, .lowest_freq_mhz = 900u }
+#define CPPC_T8132_P { .highest_perf = 4104u, .nominal_perf = 2808u, .lowest_nonlinear_perf = 1800u, .lowest_perf = 912u, .nominal_freq_mhz = 2808u, .lowest_freq_mhz = 912u }
 #define CPPC_T6041_E { .highest_perf = 2890u, .nominal_perf = 2890u, .lowest_nonlinear_perf = 1320u, .lowest_perf = 700u, .nominal_freq_mhz = 2890u, .lowest_freq_mhz = 700u }
 #define CPPC_T6041_P { .highest_perf = 4512u, .nominal_perf = 2890u, .lowest_nonlinear_perf = 1668u, .lowest_perf = 700u, .nominal_freq_mhz = 2890u, .lowest_freq_mhz = 700u }
 
@@ -435,6 +435,7 @@ static const asi_soc_topology profiles[] = {
         },
         .tpm             = TPM_CRB_DEFAULT,
         .el2_sensor      = EL2_SENSOR_DEFAULT,
+        .cppc_emit_psd   = true,
         /* Opt-in Hardware Media Engine (MED0: AVD0 + DART-AVD + AVE0 + DART-AVE + AJP0/1).
          * Live-verified against Mac16,13 (T8132) binary ADT & apple_media_soc.c.
          * AVD0 is split cleanly around DART-AVD (0x3A1020000+0x20000) so zero MMIO overlap occurs.

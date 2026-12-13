@@ -648,7 +648,8 @@ typedef struct {
     bool                enable_s0ix;
     /* ACPI 6.5 CPPC v3 (_CPC on CPU0..N + \_SB._OSC negotiation + EL2 0xF4009000 page) */
     bool                enable_cppc;
-    uint64_t            cppc_base; /* Default ASI_EL2_CPPC_MMIO_BASE (0xF4009000) */
+    uint64_t            cppc_base;     /* Default ASI_EL2_CPPC_MMIO_BASE (0xF4009000) */
+    bool                cppc_emit_psd; /* Emit per-cluster _PSD (HW_ALL) alongside _CPC */
 } asi_soc_topology;
 
 /* ---- Core Utility API ---- */

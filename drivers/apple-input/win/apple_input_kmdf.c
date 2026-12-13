@@ -802,7 +802,9 @@ static VOID AsiStepKbdBacklight(PASI_DEVICE_CONTEXT Ctx, int8_t StepDir)
         cur_raw = READ_REGISTER_ULONG(reg);
         if (cur_raw != ASI_SENSOR_VALUE_INVALID) {
             next_raw = asi_kbd_backlight_step_level255(cur_raw, StepDir);
-            WRITE_REGISTER_ULONG(reg, next_raw);
+            if (next_raw != cur_raw) {
+                WRITE_REGISTER_ULONG(reg, next_raw);
+            }
         }
     }
     KeReleaseSpinLock(&Ctx->SensorLock, old_irql);
@@ -1570,6 +1572,7 @@ Done:
 #define ASI_DC_POLL_ACTIVE_MS     4u
 #define ASI_DC_POLL_IDLE_MS       8u
 #define ASI_DC_IDLE_THRESH_MS     2000ULL
+#define ASI_KBD_BL_REPEAT_POLL_MS 20u
 #define ASI_DC_MAX_DRAIN_BYTES    8192u
 #define ASI_DC_D9_POLL_MAX_MS     300u
 #define ASI_DC_TP_DIAG_FLUSH_MS   500ULL
@@ -1633,6 +1636,9 @@ static VOID AsiHandleTranslatedKbdEvents(PASI_DEVICE_CONTEXT Ctx,
     bl_step = asi_hid_kbd_take_backlight_step(&Ctx->KbdState);
     if (bl_step != ASI_KBD_BL_STEP_NONE) {
         AsiStepKbdBacklight(Ctx, bl_step);
+        /* Anchor 400 ms initial hold-to-repeat delay to exact press timestamp */
+        (void)asi_hid_kbd_backlight_repeat_tick(&Ctx->KbdState,
+                                                (uint64_t)AsiComputeTimeMs(Ctx));
     }
 
     if (asi_hid_kbd_take_fn_mode_changed(&Ctx->KbdState, &new_fn_media)) {
@@ -2921,10 +2927,18 @@ static VOID AsiDispatchRxEvent(PASI_DEVICE_CONTEXT Ctx, const asi_rx_event_t *Ev
 {
     if (Ev->subdev == ASI_SUBDEV_KEYBOARD && Ctx->KeyboardRunning && Ctx->KeyboardVhf) {
         UCHAR kbd_report[ASI_KBD_HID_REPORT_SIZE];
+        KIRQL old_irql;
+        KeAcquireSpinLock(&Ctx->DcLock, &old_irql);
         if (asi_hid_kbd_translate(&Ctx->KbdState, Ev->payload, Ev->length,
                                   kbd_report) == ASI_OK) {
             AsiHandleTranslatedKbdEvents(Ctx, kbd_report, FALSE);
+            if (Ctx->IoActive && Ctx->PollTimer &&
+                asi_hid_kbd_backlight_repeat_active(&Ctx->KbdState)) {
+                (VOID)WdfTimerStart(Ctx->PollTimer,
+                                    WDF_REL_TIMEOUT_IN_MS(ASI_KBD_BL_REPEAT_POLL_MS));
+            }
         }
+        KeReleaseSpinLock(&Ctx->DcLock, old_irql);
         return;
     }
 
@@ -3173,9 +3187,18 @@ VOID AsiEvtPollTimer(WDFTIMER Timer)
     now_ms = AsiComputeTimeMs(ctx);
 
     if (ctx->TransportKind != ASI_TRANSPORT_DOCKCHANNEL_MTP) {
+        int8_t bl_step = asi_hid_kbd_backlight_repeat_tick(&ctx->KbdState, (uint64_t)now_ms);
+        if (bl_step != ASI_KBD_BL_STEP_NONE) {
+            AsiStepKbdBacklight(ctx, bl_step);
+        }
         if (ctx->SensorsEnabled && ctx->SensorMmioValid) {
             AsiPollSensors(ctx, now_ms);
-            if (ctx->IoActive) {
+        }
+        if (ctx->IoActive) {
+            if (asi_hid_kbd_backlight_repeat_active(&ctx->KbdState)) {
+                (VOID)WdfTimerStart(Timer,
+                                    WDF_REL_TIMEOUT_IN_MS(ASI_KBD_BL_REPEAT_POLL_MS));
+            } else if (ctx->SensorsEnabled && ctx->SensorMmioValid) {
                 (VOID)WdfTimerStart(Timer,
                                     WDF_REL_TIMEOUT_IN_MS(ASI_SENSOR_MIN_REPORT_INTERVAL_MS));
             }
@@ -3192,6 +3215,12 @@ VOID AsiEvtPollTimer(WDFTIMER Timer)
     AsiDcHidDrainFifoLocked(ctx);
 
     now_ms = AsiComputeTimeMs(ctx);
+    {
+        int8_t bl_step = asi_hid_kbd_backlight_repeat_tick(&ctx->KbdState, (uint64_t)now_ms);
+        if (bl_step != ASI_KBD_BL_STEP_NONE) {
+            AsiStepKbdBacklight(ctx, bl_step);
+        }
+    }
     {
         BOOLEAN led_updated = FALSE;
         KIRQL led_irql;
@@ -3221,6 +3250,7 @@ VOID AsiEvtPollTimer(WDFTIMER Timer)
 
     if (ctx->Mtp75State.tap_release_pending ||
         ctx->DcRxStream.body_need > 0u ||
+        asi_hid_kbd_backlight_repeat_active(&ctx->KbdState) ||
         (now_ms >= ctx->LastActivityMs &&
          (now_ms - ctx->LastActivityMs) < ASI_DC_IDLE_THRESH_MS)) {
         next_ms = ASI_DC_POLL_ACTIVE_MS;

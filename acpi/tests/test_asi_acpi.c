@@ -490,21 +490,22 @@ static void test_mcfg_dbg2_and_dynamic_sku(void)
         CHECK(strstr(asl, "0x0000000388908000") != NULL, "T8132 UCM0 exposes nub-spmi-a0 0x388908000");
         CHECK(strstr(asl, "0x0000000402A90000") != NULL && strstr(asl, "0x000000040AA90000") != NULL,
               "T8132 ATC0/ATC1 expose real Mac16,13 atc-phy0/1 MMIO");
-        /* Live Mac16,13 ADT voltage-states{1,5}-sram CPPC OPP bounds */
-        CHECK(t8132.clusters[0].cppc.highest_perf == 2892u &&
-              t8132.clusters[0].cppc.nominal_perf == 2892u &&
+        /* Live-verified safe Mac16,13 M4 CPPC OPP caps (aligned with EL2 hv_win_cppc) */
+        CHECK(t8132.clusters[0].cppc.highest_perf == 2808u &&
+              t8132.clusters[0].cppc.nominal_perf == 2808u &&
               t8132.clusters[0].cppc.lowest_nonlinear_perf == 1476u &&
               t8132.clusters[0].cppc.lowest_perf == 900u &&
-              t8132.clusters[0].cppc.nominal_freq_mhz == 2892u &&
+              t8132.clusters[0].cppc.nominal_freq_mhz == 2808u &&
               t8132.clusters[0].cppc.lowest_freq_mhz == 900u,
-              "T8132 E-cluster CPPC OPP matches live Mac16,13 voltage-states1-sram (900..2892 MHz)");
-        CHECK(t8132.clusters[1].cppc.highest_perf == 4464u &&
-              t8132.clusters[1].cppc.nominal_perf == 2892u &&
+              "T8132 E-cluster CPPC OPP matches safe EL2 cap (900..2808 MHz, Nom/Ref=2808)");
+        CHECK(t8132.clusters[1].cppc.highest_perf == 4104u &&
+              t8132.clusters[1].cppc.nominal_perf == 2808u &&
               t8132.clusters[1].cppc.lowest_nonlinear_perf == 1800u &&
               t8132.clusters[1].cppc.lowest_perf == 912u &&
-              t8132.clusters[1].cppc.nominal_freq_mhz == 2892u &&
+              t8132.clusters[1].cppc.nominal_freq_mhz == 2808u &&
               t8132.clusters[1].cppc.lowest_freq_mhz == 912u,
-              "T8132 P-cluster CPPC OPP matches live Mac16,13 voltage-states5-sram (912..4464 MHz)");
+              "T8132 P-cluster CPPC OPP matches safe EL2 cap (912..4104 MHz, Nom/Ref=2808)");
+        CHECK(t8132.cppc_emit_psd, "T8132 profile enables per-cluster _PSD (HW_ALL)");
         asi_topology_set_cppc_enabled(&t8132, true);
         a8132 = asi_build_dsdt_asl(asl, sizeof asl, &t8132);
         CHECK(a8132 > 0, "T8132 DSDT ASL with CPPC enabled builds");
@@ -514,19 +515,27 @@ static void test_mcfg_dbg2_and_dynamic_sku(void)
             const char *c7 = strstr(asl, "Device (CPU7)");
             CHECK(c0 && c6 && c7 && c0 < c6 && c6 < c7, "T8132 CPU0/CPU6/CPU7 present in order");
             if (c0 && c6 && c7) {
-                CHECK(strstr(c0, "2892,") < c6 &&
+                CHECK(strstr(c0, "2808,") < c6 &&
                       strstr(c0, "1476,") < c6 &&
                       strstr(c0, "900,") < c6 &&
                       strstr(c0, "0x00000000F4009018") == NULL,
-                      "T8132 CPU0 (E-core) _CPC emits live 2892/1476/900 OPP bounds with _CPC[6] NULL");
-                CHECK(strstr(c6, "4464,") < c7 &&
-                      strstr(c6, "2892,") < c7 &&
+                      "T8132 CPU0 (E-core) _CPC emits safe 2808/2808/1476/900 OPP bounds with _CPC[6] NULL");
+                CHECK(strstr(c6, "4104,") < c7 &&
+                      strstr(c6, "2808,") < c7 &&
                       strstr(c6, "1800,") < c7 &&
                       strstr(c6, "912,") < c7 &&
                       strstr(c6, "0x00000000F4009198") == NULL,
-                      "T8132 CPU6 (P-core) _CPC emits live 4464/2892/1800/912 OPP bounds with _CPC[6] NULL");
-                CHECK(strstr(asl, "Name (_PSD") == NULL,
-                      "T8132 DSDT omits _PSD (prevents fxppm.sys ECPU0 P-state hang)");
+                      "T8132 CPU6 (P-core) _CPC emits safe 4104/2808/1800/912 OPP bounds with _CPC[6] NULL");
+                const char *psd0 = strstr(c0, "Name (_PSD, Package (0x01)");
+                const char *psd6 = strstr(c6, "Name (_PSD, Package (0x01)");
+                CHECK(psd0 != NULL && psd0 < c6 &&
+                      strstr(psd0, "0xFE,") != NULL && strstr(psd0, "0xFE,") < c6 &&
+                      strstr(psd0, "6\n") != NULL && strstr(psd0, "6\n") < c6,
+                      "T8132 CPU0 (E-cluster) emits _PSD Domain 0, CoordType=0xFE (HW_ALL), 6 cores");
+                CHECK(psd6 != NULL && psd6 < c7 &&
+                      strstr(psd6, "0xFE,") != NULL && strstr(psd6, "0xFE,") < c7 &&
+                      strstr(psd6, "4\n") != NULL && strstr(psd6, "4\n") < c7,
+                      "T8132 CPU6 (P-cluster) emits _PSD Domain 1, CoordType=0xFE (HW_ALL), 4 cores");
             }
         }
     }

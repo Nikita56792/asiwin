@@ -86,6 +86,7 @@ class ProfileContract:
     aud_irqs: tuple[int, ...] = ()
     smc_irq: int | None = None
     cppc_clusters: tuple[tuple[int, int, int, int, int, int], ...] = ()
+    cppc_emit_psd: bool = False
 
 
 PROFILES: dict[str, ProfileContract] = {
@@ -293,9 +294,10 @@ PROFILES: dict[str, ProfileContract] = {
         aud_irqs=(475, 478),
         smc_irq=725,
         cppc_clusters=(
-            (2892, 2892, 1476, 900, 900, 2892),
-            (4464, 2892, 1800, 912, 912, 2892),
+            (2808, 2808, 1476, 900, 900, 2808),
+            (4104, 2808, 1800, 912, 912, 2808),
         ),
+        cppc_emit_psd=True,
     ),
     "t8112-8c": ProfileContract(
         name="Apple M2 (T8112, 8-core 4E+4P)",
@@ -1047,6 +1049,36 @@ def check_cpc_aml(
                      f"DSDT: {cname} _CPC[{idx}] Null SystemMemory GAS")
 
 
+def check_psd_aml(
+    data: bytes,
+    dev: dict,
+    cname: str,
+    domain: int,
+    num_procs: int,
+    ck: Checker,
+) -> None:
+    """Strictly validate ACPI 6.5 Section 8.4.6.5 _PSD (P-State Dependency, HW_ALL)."""
+    off = data.find(b"\x08_PSD", dev["name_end"], dev["end"])
+    if not ck.check(off >= 0, f"DSDT: {cname} defines Name (_PSD, ...)"):
+        return
+    try:
+        kind, outer, _ = aml_parse_object(data, off + 5)
+    except (IndexError, ValueError) as exc:
+        ck.check(False, f"DSDT: {cname} _PSD AML parse failed: {exc}")
+        return
+    if not ck.check(kind == "pkg" and len(outer) == 1 and outer[0][0] == "pkg",
+                    f"DSDT: {cname} _PSD is Package(1) containing sub-package"):
+        return
+    elems = outer[0][1]
+    if not ck.check(len(elems) == 5, f"DSDT: {cname} _PSD sub-package has 5 entries (len={len(elems)})"):
+        return
+    ck.check(elems[0] == ("int", 5), f"DSDT: {cname} _PSD NumEntries == 5")
+    ck.check(elems[1] == ("int", 0), f"DSDT: {cname} _PSD Revision == 0")
+    ck.check(elems[2] == ("int", domain), f"DSDT: {cname} _PSD Domain == {domain}")
+    ck.check(elems[3] == ("int", 0xFE), f"DSDT: {cname} _PSD CoordType == 0xFE (HW_ALL)")
+    ck.check(elems[4] == ("int", num_procs), f"DSDT: {cname} _PSD NumProcessors == {num_procs}")
+
+
 def aml_resources(data: bytes, dev: dict, name: str):
     """Parse ResourceTemplate returning (memories, mem_cacheability, gsivs, buses)."""
     marker = b"\x08" + name.encode("ascii")
@@ -1167,10 +1199,13 @@ def check_dsdt_and_roundtrip(
                 has_cpc = data.find(b"\x08_CPC", found[cname]["name_end"], found[cname]["end"]) >= 0
                 has_psd = data.find(b"\x08_PSD", found[cname]["name_end"], found[cname]["end"]) >= 0
                 want_cpc = expect_cppc and bool(prof.cppc_clusters)
+                want_psd = want_cpc and prof.cppc_emit_psd
                 ck.check(has_cpc == want_cpc, f"DSDT: {cname} _CPC present == {want_cpc}")
-                ck.check(not has_psd, f"DSDT: {cname} omits _PSD (prevents fxppm.sys E-core hang)")
+                ck.check(has_psd == want_psd, f"DSDT: {cname} _PSD present == {want_psd}")
                 if want_cpc:
                     check_cpc_aml(data, found[cname], cname, uid, prof.cppc_clusters[ridx], ck)
+                if want_psd:
+                    check_psd_aml(data, found[cname], cname, ridx, len(run), ck)
 
         if expect_s0ix or expect_cppc:
             # Verify Platform-Wide \_SB._OSC UUID 0811B06E-4A27-44F9-8D60-3CBBC22E7B48

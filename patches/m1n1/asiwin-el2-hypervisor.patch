@@ -1547,7 +1547,7 @@ index 9a575e9..37e9b7d 100644
  
  void heapblock_set_limit(void *limit)
 diff --git a/src/hv/hv.c b/src/hv/hv.c
-index 62724b8..1105b03 100644
+index 62724b8..ee92386 100644
 --- a/src/hv/hv.c
 +++ b/src/hv/hv.c
 @@ -2,15 +2,42 @@
@@ -1618,7 +1618,7 @@ index 62724b8..1105b03 100644
  u64 hv_tick_interval;
  u64 hv_secondary_tick_interval;
  
-@@ -32,6 +75,448 @@ int hv_want_cpu;
+@@ -32,6 +75,461 @@ int hv_want_cpu;
  
  enum hv_sptm_mode hv_sptm_mode = SPTM_NONE;
  bool hv_genter_trap_enabled = false;
@@ -1734,12 +1734,12 @@ index 62724b8..1105b03 100644
 +}
 +
 +/* Unified EL2 Sensor & Control Page (16 KiB @ 0xF4008000, cleanly above TPM0 @ 0xF4000000..0xF4007FFF)
-+ * + real Apple FPWM1 hardware keyboard backlight (/arm-io/fpwm1 @ 0x235044000 on T8112)
++ * + real Apple FPWM1/PWM0 hardware keyboard backlight (/arm-io/fpwm1 or /arm-io/pwm0)
 + * + live AOP ALS/LAS/mic sensors + GED0 virtual SPI 716 notifications. */
-+#define FPWM_REG_CTRL       0x00u
-+#define FPWM_REG_OFF_CYCLES 0x18u
-+#define FPWM_REG_ON_CYCLES  0x1Cu
-+#define FPWM_PERIOD_CYCLES  960u /* 24 MHz / 25 kHz (ADT /arm-io/fpwm1/kbd-backlight default-hz) */
++#define FPWM_REG_CTRL       HV_WIN_FPWM_REG_CTRL
++#define FPWM_REG_OFF_CYCLES HV_WIN_FPWM_REG_OFF_CYCLES
++#define FPWM_REG_ON_CYCLES  HV_WIN_FPWM_REG_ON_CYCLES
++#define FPWM_PERIOD_CYCLES  HV_WIN_FPWM_PERIOD_CYCLES
 +
 +static u64 g_fpwm_base;
 +static bool g_fpwm_ready;
@@ -1795,14 +1795,33 @@ index 62724b8..1105b03 100644
 +{
 +    if (g_fpwm_ready)
 +        return;
-+    int fpath[8];
-+    if (adt_path_offset_trace(adt, "/arm-io/fpwm1", fpath) >= 0) {
++
++    static const char *const fpwm_paths[2] = {
++        "/arm-io/fpwm1",
++        "/arm-io/pwm0",
++    };
++
++    for (size_t i = 0; i < ARRAY_SIZE(fpwm_paths); i++) {
++        int fpath[8];
++        int node = adt_path_offset_trace(adt, fpwm_paths[i], fpath);
++        if (node < 0)
++            continue;
++        /* /arm-io/pwm0 fallback (Pro/Max) must contain the kbd-backlight child node. */
++        if (i > 0 && adt_subnode_offset(adt, node, "kbd-backlight") < 0)
++            continue;
++
 +        u64 base = 0;
-+        if (adt_get_reg(adt, fpath, "reg", 0, &base, NULL) == 0 && base) {
-+            pmgr_adt_power_enable("/arm-io/fpwm1");
-+            g_fpwm_base = base;
-+            g_fpwm_ready = true;
++        if (adt_get_reg(adt, fpath, "reg", 0, &base, NULL) != 0 || !base)
++            continue;
++        if (pmgr_adt_power_enable(fpwm_paths[i]) != 0) {
++            printf("HV WIN KBD-BL: pmgr_adt_power_enable(%s) failed; skipping\n", fpwm_paths[i]);
++            continue;
 +        }
++
++        g_fpwm_base = base;
++        g_fpwm_ready = true;
++        printf("HV WIN KBD-BL: %s ready @ 0x%lx\n", fpwm_paths[i], base);
++        return;
 +    }
 +}
 +
@@ -1829,21 +1848,15 @@ index 62724b8..1105b03 100644
 +    g_kbd_backlight_level = level_0_255;
 +    hv_win_fpwm_init_once();
 +    if (g_fpwm_ready && g_fpwm_base) {
-+        if (level_0_255 == 0u) {
-+            write32(g_fpwm_base + FPWM_REG_OFF_CYCLES, FPWM_PERIOD_CYCLES);
-+            write32(g_fpwm_base + FPWM_REG_ON_CYCLES, 0u);
-+            write32(g_fpwm_base + FPWM_REG_CTRL, (1u << 10) | (1u << 9) | (1u << 5));
++        u32 on = 0u;
++        u32 off = 0u;
++        u32 ctrl = hv_win_fpwm_compute_regs(level_0_255, &on, &off);
++        if (ctrl == HV_WIN_FPWM_CTRL_OFF) {
++            write32(g_fpwm_base + FPWM_REG_CTRL, HV_WIN_FPWM_CTRL_OFF);
 +        } else {
-+            u32 on = (level_0_255 * FPWM_PERIOD_CYCLES + 127u) / 255u;
-+            if (on == 0u)
-+                on = 1u;
-+            if (on > FPWM_PERIOD_CYCLES)
-+                on = FPWM_PERIOD_CYCLES;
-+            u32 off = FPWM_PERIOD_CYCLES - on;
-+            write32(g_fpwm_base + FPWM_REG_OFF_CYCLES, off);
 +            write32(g_fpwm_base + FPWM_REG_ON_CYCLES, on);
-+            write32(g_fpwm_base + FPWM_REG_CTRL,
-+                    (1u << 10) | (1u << 9) | (1u << 5) | (1u << 2) | (1u << 0));
++            write32(g_fpwm_base + FPWM_REG_OFF_CYCLES, off);
++            write32(g_fpwm_base + FPWM_REG_CTRL, ctrl);
 +        }
 +    }
 +    return g_kbd_backlight_level;
@@ -2067,7 +2080,7 @@ index 62724b8..1105b03 100644
  
  static bool hv_has_ecv;
  static bool hv_should_exit[MAX_CPUS];
-@@ -86,129 +571,2727 @@ static bool hv_cpu_state_setup_hook(void)
+@@ -86,129 +584,2731 @@ static bool hv_cpu_state_setup_hook(void)
          if (ADT_GETPROP_ARRAY(adt, node, "cpu-impl-reg", reg) != sizeof(reg))
              return false;
  
@@ -4647,6 +4660,8 @@ index 62724b8..1105b03 100644
 +     * TPM0 CRB 0xF4000000..0xF4007FFF) for display/kbd backlight, live AOP ALS/LAS/mic,
 +     * SMC telemetry, GED0 SPI 716 events, and active HV_WIN flags. */
 +    hv_win_fpwm_init_once();
++    if (g_fpwm_ready)
++        hv_win_bl_set_kbd(HV_WIN_FPWM_BOOT_DEFAULT_LVL);
 +    hv_map_hook(HV_WIN_BL_MMIO_BASE, hv_win_bl_mmio_hook, HV_WIN_BL_MMIO_SIZE);
 +    /* Always map PL011 VUART0 MMIO @ 0xF400C000 (even in cable-free mode with usb=none)
 +     * so stray guest/BCD PL011 probes never trigger an unhandled Stage-2 Data Abort.
@@ -4829,11 +4844,13 @@ index 62724b8..1105b03 100644
 +    hv_win_cyc_ovrd_safe = hv_win_cyc_ovrd_is_safe(chip_id, cpu_features->apple_sysregs_unlocked,
 +                                                   cyc_ovrd_faulted, cyc_ovrd_rb);
 +    if (!hv_win_cyc_ovrd_safe) {
-+        /* Enable ARMv8 architectural event stream on CNTHCTL_EL2 (EVNTEN=1, EVNTI=13 ->
-+         * periodic WFE wake every ~682 us on 24 MHz counter) so trapped-WFI / PSCI WFE
-+         * with EL2 DAIF.IF masked NEVER deadlocks waiting for CNTP_EL0 or AIC IRQs! */
++        /* Enable ARMv8 architectural event stream on CNTHCTL_EL2 scaled to CNTFRQ_EL0
++         * (~682 us on 24 MHz M1/M2/M3; ~524 us via EVNTIS=1,EVNTI=10 on 1 GHz M4/M5) so
++         * trapped-WFI / PSCI WFE with EL2 DAIF.IF masked NEVER deadlocks and NEVER storms
++         * at 61 kHz on 1 GHz M4! */
++        u64 evnt_bits = hv_win_compute_cnthctl_evnt(mrs(CNTFRQ_EL0), hv_has_ecv != 0);
 +        reg_mask(CNTHCTL_EL2, CNTHCTL_EVNTIS | CNTHCTL_EVNTI | CNTHCTL_EVNTDIR | CNTHCTL_EVNTEN,
-+                 FIELD_PREP(CNTHCTL_EVNTI, 13u) | CNTHCTL_EVNTEN);
++                 evnt_bits);
 +        sysop("isb");
 +        printf("HV WIN WFI: forcing HCR_EL2.TWI=1 + CNTHCTL.EVNTEN=1 (chip_id=0x%x, m4_m5=%d, unlocked=%d, fault=%d, cyc_ovrd=0x%lx, cnthctl=0x%lx)\n",
 +               chip_id, hv_win_soc_requires_twi(chip_id) ? 1 : 0,
@@ -4887,7 +4904,7 @@ index 62724b8..1105b03 100644
  }
  
  static void hv_set_gxf_vbar(void)
-@@ -223,6 +3306,17 @@ void hv_start(void *entry, u64 regs[4])
+@@ -223,6 +3323,17 @@ void hv_start(void *entry, u64 regs[4])
          return;
      }
  
@@ -4905,7 +4922,7 @@ index 62724b8..1105b03 100644
      if (!hv_cpu_power_init()) {
          printf("HV: CPU power protection hooks failed; can't start the hypervisor\n");
          return;
-@@ -238,12 +3332,16 @@ void hv_start(void *entry, u64 regs[4])
+@@ -238,12 +3349,16 @@ void hv_start(void *entry, u64 regs[4])
          return;
      }
  
@@ -4923,7 +4940,7 @@ index 62724b8..1105b03 100644
      msr(VBAR_EL1, _hv_vectors_start);
  
      if (gxf_enabled())
-@@ -253,53 +3351,115 @@ void hv_start(void *entry, u64 regs[4])
+@@ -253,53 +3368,115 @@ void hv_start(void *entry, u64 regs[4])
      hv_secondary_info.hacr = mrs(HACR_EL2);
      hv_secondary_info.vtcr = mrs(VTCR_EL2);
      hv_secondary_info.vttbr = mrs(VTTBR_EL2);
@@ -5056,7 +5073,7 @@ index 62724b8..1105b03 100644
              spin_unlock(&bhl);
              smp_wait(i);
              spin_lock(&bhl);
-@@ -307,24 +3467,80 @@ void hv_start(void *entry, u64 regs[4])
+@@ -307,24 +3484,80 @@ void hv_start(void *entry, u64 regs[4])
          }
      }
  
@@ -5141,7 +5158,7 @@ index 62724b8..1105b03 100644
  
      if (cpu_features->apple_sysregs_unlocked) {
          msr(SYS_IMP_APL_AMX_CTL_EL2, info->amx_ctl);
-@@ -332,11 +3548,13 @@ static void hv_init_secondary(struct hv_secondary_info_t *info)
+@@ -332,11 +3565,13 @@ static void hv_init_secondary(struct hv_secondary_info_t *info)
          msr(SYS_IMP_APL_APVMKEYHI_EL2, info->apvmkeyhi);
          msr(SYS_IMP_APL_APSTS_EL12, info->apsts);
      }
@@ -5160,7 +5177,7 @@ index 62724b8..1105b03 100644
      if (cpu_features->apple_sysregs_unlocked) {
          msr(SYS_IMP_APL_SPRR_CONFIG_EL1, info->sprr_config);
          /* GXF_CONFIG is UNDEF unless SPRR is enabled */
-@@ -353,10 +3571,19 @@ static void hv_init_secondary(struct hv_secondary_info_t *info)
+@@ -353,10 +3588,19 @@ static void hv_init_secondary(struct hv_secondary_info_t *info)
          msr(SYS_IMP_APL_AVNCR_EL2, &anvMem[smp_id()]);
      }
  
@@ -5183,7 +5200,7 @@ index 62724b8..1105b03 100644
  
      // For M3 and up, CNTHCTL_EL2 must be written after the counter redirection
      sysop("isb");
-@@ -365,60 +3592,139 @@ static void hv_init_secondary(struct hv_secondary_info_t *info)
+@@ -365,60 +3609,139 @@ static void hv_init_secondary(struct hv_secondary_info_t *info)
      if (gxf_enabled())
          gl2_call(hv_set_gxf_vbar, 0, 0, 0, 0);
  
@@ -5339,7 +5356,7 @@ index 62724b8..1105b03 100644
  
      /* IPI all CPUs. This might result in spurious IPIs to the guest... */
      for (int i = 0; i < MAX_CPUS; i++) {
-@@ -427,19 +3733,38 @@ void hv_rendezvous(void)
+@@ -427,19 +3750,38 @@ void hv_rendezvous(void)
          }
      }
  
@@ -5382,7 +5399,7 @@ index 62724b8..1105b03 100644
          return false;
      }
      printf("HV: switching to CPU #%d\n", cpu);
-@@ -533,18 +3858,70 @@ void hv_arm_tick(bool secondary)
+@@ -533,18 +3875,71 @@ void hv_arm_tick(bool secondary)
          msr(CNTP_TVAL_EL0, hv_tick_interval);
      msr(CNTP_CTL_EL0, CNTx_CTL_ENABLE);
      hv_sprr_timer_arm();
@@ -5445,6 +5462,7 @@ index 62724b8..1105b03 100644
 +        if (smp_id() == boot_cpu_idx) {
 +            if (!in_standby)
 +                hv_win_aop_poll();
++            hv_win_cppc_tick();
 +            if (has_tether)
 +                hv_win_vuart_poll();
 +        }
@@ -5605,10 +5623,10 @@ index 3cbd40c..f029ed3 100644
      eret
  
 diff --git a/src/hv/hv_exc.c b/src/hv/hv_exc.c
-index 581a9bc..0b8c729 100644
+index 581a9bc..1c2c28f 100644
 --- a/src/hv/hv_exc.c
 +++ b/src/hv/hv_exc.c
-@@ -4,13 +4,29 @@
+@@ -4,13 +4,30 @@
  #include "assert.h"
  #include "cpu_regs.h"
  #include "exception.h"
@@ -5620,6 +5638,7 @@ index 581a9bc..0b8c729 100644
 +#include "hv_win_ane.h"
 +#include "hv_win_ans.h"
 +#include "hv_win_cam.h"
++#include "hv_win_cppc.h"
 +#include "hv_win_pcie.h"
 +#include "hv_win_pmc.h"
 +#include "hv_win_psci.h"
@@ -5638,7 +5657,7 @@ index 581a9bc..0b8c729 100644
  
  #define TIME_ACCOUNTING
  
-@@ -25,10 +41,42 @@ struct hv_pcpu_data {
+@@ -25,10 +42,42 @@ struct hv_pcpu_data {
      u64 pmc_irq_mode;
      u64 exc_entry_pmcr0_cnt;
      u64 mdscr;
@@ -5681,7 +5700,7 @@ index 581a9bc..0b8c729 100644
  void hv_exit_guest(void) __attribute__((noreturn));
  void hv_gexit(void);
  
-@@ -36,11 +84,137 @@ static u64 stolen_time = 0;
+@@ -36,11 +85,137 @@ static u64 stolen_time = 0;
  static u64 exc_entry_time;
  
  extern u64 hv_cpus_in_guest;
@@ -5819,7 +5838,7 @@ index 581a9bc..0b8c729 100644
  static void _hv_exc_proxy(struct exc_info *ctx, uartproxy_boot_reason_t reason, u32 type,
                            void *extra)
  {
-@@ -48,11 +222,14 @@ static void _hv_exc_proxy(struct exc_info *ctx, uartproxy_boot_reason_t reason,
+@@ -48,11 +223,14 @@ static void _hv_exc_proxy(struct exc_info *ctx, uartproxy_boot_reason_t reason,
  
      hv_wdt_breadcrumb('P');
  
@@ -5837,7 +5856,7 @@ index 581a9bc..0b8c729 100644
          hv_rendezvous();
  
      u64 entry_time = mrs(CNTPCT_EL0);
-@@ -70,10 +247,13 @@ static void _hv_exc_proxy(struct exc_info *ctx, uartproxy_boot_reason_t reason,
+@@ -70,10 +248,13 @@ static void _hv_exc_proxy(struct exc_info *ctx, uartproxy_boot_reason_t reason,
  
      hv_wdt_suspend();
      int ret = uartproxy_run(&start);
@@ -5852,7 +5871,7 @@ index 581a9bc..0b8c729 100644
              hv_wdt_breadcrumb('p');
              if (time_stealing) {
                  u64 lost = mrs(CNTPCT_EL0) - entry_time;
-@@ -81,10 +261,14 @@ static void _hv_exc_proxy(struct exc_info *ctx, uartproxy_boot_reason_t reason,
+@@ -81,10 +262,14 @@ static void _hv_exc_proxy(struct exc_info *ctx, uartproxy_boot_reason_t reason,
              }
              break;
          case EXC_EXIT_GUEST:
@@ -5870,7 +5889,7 @@ index 581a9bc..0b8c729 100644
              printf("Guest exception not handled, rebooting.\n");
              print_regs(ctx->regs, 0);
              flush_and_reboot(); // does not return
-@@ -101,9 +285,13 @@ static void hv_maybe_switch_cpu(struct exc_info *ctx, uartproxy_boot_reason_t re
+@@ -101,9 +286,13 @@ static void hv_maybe_switch_cpu(struct exc_info *ctx, uartproxy_boot_reason_t re
          } else {
              // Unlock the HV so the target CPU can get into the proxy
              spin_unlock(&bhl);
@@ -5885,7 +5904,7 @@ index 581a9bc..0b8c729 100644
          }
      }
  }
-@@ -122,9 +310,14 @@ void hv_exc_proxy(struct exc_info *ctx, uartproxy_boot_reason_t reason, u32 type
+@@ -122,9 +311,14 @@ void hv_exc_proxy(struct exc_info *ctx, uartproxy_boot_reason_t reason, u32 type
          } else {
              // Unlock the HV so the target CPU can get into the proxy
              spin_unlock(&bhl);
@@ -5901,7 +5920,7 @@ index 581a9bc..0b8c729 100644
          }
      }
  
-@@ -138,6 +331,11 @@ void hv_exc_proxy(struct exc_info *ctx, uartproxy_boot_reason_t reason, u32 type
+@@ -138,6 +332,11 @@ void hv_exc_proxy(struct exc_info *ctx, uartproxy_boot_reason_t reason, u32 type
      hv_maybe_switch_cpu(ctx, reason, type, extra);
  }
  
@@ -5913,7 +5932,7 @@ index 581a9bc..0b8c729 100644
  void hv_set_time_stealing(bool enabled, bool reset)
  {
      time_stealing = enabled;
-@@ -152,23 +350,34 @@ void hv_add_time(s64 time)
+@@ -152,23 +351,34 @@ void hv_add_time(s64 time)
  
  void hv_update_fiq(void)
  {
@@ -5952,7 +5971,7 @@ index 581a9bc..0b8c729 100644
      fiq_pending |= PERCPU(ipi_pending) || PERCPU(pmc_pending);
      fiq_pending |= hv_sprr_timer_pending();
  
-@@ -183,12 +392,16 @@ void hv_update_fiq(void)
+@@ -183,12 +393,16 @@ void hv_update_fiq(void)
  
  u64 hv_pmcr0_read(void)
  {
@@ -5969,7 +5988,7 @@ index 581a9bc..0b8c729 100644
      PERCPU(pmc_pending) = !!(val & PMCR0_IACT);
      PERCPU(pmc_irq_mode) = val & PMCR0_IMODE_MASK;
      msr(SYS_IMP_APL_PMCR0, val);
-@@ -202,6 +415,16 @@ void hv_pmcr0_write(u64 val)
+@@ -202,6 +416,16 @@ void hv_pmcr0_write(u64 val)
              _msr(sr_tkn(to), regs[rt]);                                                            \
          return true;
  
@@ -5986,7 +6005,7 @@ index 581a9bc..0b8c729 100644
  #define SYSREG_PASS(sr)                                                                            \
      case SYSREG_ISS(sr):                                                                           \
          if (is_read)                                                                               \
-@@ -210,7 +433,39 @@ void hv_pmcr0_write(u64 val)
+@@ -210,7 +434,39 @@ void hv_pmcr0_write(u64 val)
              _msr(sr_tkn(sr), regs[rt]);                                                            \
          return true;
  
@@ -6027,7 +6046,7 @@ index 581a9bc..0b8c729 100644
  {
      u64 reg = iss & (ESR_ISS_MSR_OP0 | ESR_ISS_MSR_OP2 | ESR_ISS_MSR_OP1 | ESR_ISS_MSR_CRn |
                       ESR_ISS_MSR_CRm);
-@@ -221,6 +476,14 @@ static bool hv_handle_msr_unlocked(struct exc_info *ctx, u64 iss)
+@@ -221,6 +477,14 @@ static bool hv_handle_msr_unlocked(struct exc_info *ctx, u64 iss)
  
      regs[31] = 0;
  
@@ -6042,7 +6061,7 @@ index 581a9bc..0b8c729 100644
      /* Don't handle any TLB maintenance here if we're running in emulated SPRR mode */
      u64 crn = FIELD_GET(ESR_ISS_MSR_CRn, reg);
      if (!is_read && FIELD_GET(ESR_ISS_MSR_OP0, reg) == 1 &&
-@@ -230,64 +493,65 @@ static bool hv_handle_msr_unlocked(struct exc_info *ctx, u64 iss)
+@@ -230,64 +494,65 @@ static bool hv_handle_msr_unlocked(struct exc_info *ctx, u64 iss)
  
      switch (reg) {
          SYSREG_PASS(SYS_TPIDR2_EL0);
@@ -6156,7 +6175,7 @@ index 581a9bc..0b8c729 100644
  
          /* Outer Sharable TLB maintenance instructions */
          SYSREG_PASS(sys_reg(1, 0, 8, 1, 0)) // TLBI VMALLE1OS
-@@ -346,6 +610,14 @@ static bool hv_handle_msr_unlocked(struct exc_info *ctx, u64 iss)
+@@ -346,6 +611,14 @@ static bool hv_handle_msr_unlocked(struct exc_info *ctx, u64 iss)
  
          /* shadow the interrupt mode and state flag */
          case SYSREG_ISS(SYS_IMP_APL_PMCR0):
@@ -6171,7 +6190,7 @@ index 581a9bc..0b8c729 100644
              if (is_read)
                  regs[rt] = hv_pmcr0_read();
              else
-@@ -359,6 +631,14 @@ static bool hv_handle_msr_unlocked(struct exc_info *ctx, u64 iss)
+@@ -359,6 +632,14 @@ static bool hv_handle_msr_unlocked(struct exc_info *ctx, u64 iss)
           * disable WFI ret (when going into systemwide sleep), since that breaks things.
           */
          case SYSREG_ISS(SYS_IMP_APL_CYC_OVRD):
@@ -6186,7 +6205,7 @@ index 581a9bc..0b8c729 100644
              if (is_read) {
                  regs[rt] = mrs(SYS_IMP_APL_CYC_OVRD);
              } else {
-@@ -369,7 +649,7 @@ static bool hv_handle_msr_unlocked(struct exc_info *ctx, u64 iss)
+@@ -369,7 +650,7 @@ static bool hv_handle_msr_unlocked(struct exc_info *ctx, u64 iss)
              return true;
              /* clang-format off */
          /* IPI handling */
@@ -6195,7 +6214,7 @@ index 581a9bc..0b8c729 100644
          /* M1RACLES reg, handle here due to silly 12.0 "mitigation" */
          case SYSREG_ISS(sys_reg(3, 5, 15, 10, 1)):
              if (is_read)
-@@ -481,14 +761,21 @@ static void hv_exc_entry(void)
+@@ -481,14 +762,21 @@ static void hv_exc_entry(void)
      if (!(mrs(ISR_EL1) & 0x100))
          sysop("msr daifclr, 4");
  
@@ -6222,7 +6241,7 @@ index 581a9bc..0b8c729 100644
  }
  
  static void hv_exc_exit(struct exc_info *ctx)
-@@ -497,11 +784,15 @@ static void hv_exc_exit(struct exc_info *ctx)
+@@ -497,11 +785,15 @@ static void hv_exc_exit(struct exc_info *ctx)
      hv_update_fiq();
      hv_sprr_timer_arm();
      /* reenable PMU counters */
@@ -6241,7 +6260,7 @@ index 581a9bc..0b8c729 100644
  
      hv_set_spsr(ctx->spsr);
      hv_set_elr(ctx->elr);
-@@ -509,6 +800,26 @@ static void hv_exc_exit(struct exc_info *ctx)
+@@ -509,6 +801,26 @@ static void hv_exc_exit(struct exc_info *ctx)
      msr(SP_EL1, ctx->sp[1]);
  }
  
@@ -6268,7 +6287,7 @@ index 581a9bc..0b8c729 100644
  static void hv_dump_serror(struct exc_info *ctx)
  {
      /*
-@@ -546,31 +857,263 @@ static void hv_dump_serror(struct exc_info *ctx)
+@@ -546,31 +858,321 @@ static void hv_dump_serror(struct exc_info *ctx)
  
  bool hv_exc_sync(struct exc_info *ctx)
  {
@@ -6282,10 +6301,12 @@ index 581a9bc..0b8c729 100644
 +    pc->fiq_streak = 0;
 +    pc->sync_cnt++;
 +
-+    /* Ultra-fast Windows vGIC sysreg path (ICC_PMR_EL1 / IAR1 / EOIR1 / SGI1R / ID_AA64*):
-+     * skips 10-register hv_get_context() + ISB + hv_update_fiq() on every KeRaiseIrql/LowerIrql. */
++    /* Ultra-fast Windows vGIC sysreg path (ICC_PMR_EL1 / IAR1 / EOIR1 / SGI1R / ID_AA64*)
++     * and lock-free CPPC v3 MMIO fast-path (0xF4009000..0xF4009FFF):
++     * skips 10-register hv_get_context() + bhl + hv_update_fiq() on every hot trap. */
 +    if (__builtin_expect(hv_win_enabled, 1)) {
-+        if (__builtin_expect(FIELD_GET(ESR_EC, esr) == ESR_EC_MSR, 1)) {
++        u32 fast_ec = FIELD_GET(ESR_EC, esr);
++        if (__builtin_expect(fast_ec == ESR_EC_MSR, 1)) {
 +            u64 iss = FIELD_GET(ESR_ISS, esr);
 +            u64 reg = iss & (ESR_ISS_MSR_OP0 | ESR_ISS_MSR_OP2 | ESR_ISS_MSR_OP1 |
 +                             ESR_ISS_MSR_CRn | ESR_ISS_MSR_CRm);
@@ -6295,6 +6316,62 @@ index 581a9bc..0b8c729 100644
 +            if (__builtin_expect(hv_win_vgic_handle_sysreg(ctx, reg, rt, is_read), 1)) {
 +                msr(ELR_EL2, elr + 4);
 +                return false;
++            }
++        } else if (fast_ec == ESR_EC_DABORT_LOWER && (esr & ESR_ISS_DABORT_ISV) != 0ULL &&
++                   (esr & (ESR_ISS_DABORT_S1PTR | ESR_ISS_DABORT_CM | ESR_ISS_DABORT_EA |
++                           ESR_ISS_DABORT_FnV)) == 0ULL) {
++            u32 dfsc = FIELD_GET(ESR_ISS_DABORT_DFSC, esr);
++            /* Stage-2 translation fault (DFSC 0x04..0x07): under 16 KiB Stage-2 pages
++             * (VTCR_EL2.TG0=2), HPFAR_EL2 clears IPA[13:12] for the shared SENR/CPPC page
++             * [0xF4008000..0xF400BFFF]. Match the enclosing 16 KiB page first, then resolve
++             * the exact 4 KiB IPA lock-free via AT S1E1R/S1E0R while preserving guest PAR_EL1. */
++            if (dfsc >= 0x04u && dfsc <= 0x07u) {
++                u64 hpfar = mrs(HPFAR_EL2);
++                if (hv_win_cppc_hpfar_16k_matches(hpfar)) {
++                    u64 ipa = 0ULL;
++                    if (!(mrs(SCTLR_EL12) & SCTLR_M)) {
++                        ipa = pc->last_far;
++                    } else {
++                        u64 par_save = mrs(PAR_EL1);
++                        u64 el = FIELD_GET(SPSR_M, mrs(SPSR_EL2)) >> 2;
++                        if (el == 0ULL)
++                            asm volatile("at s1e0r, %0" : : "r"(pc->last_far) : "memory");
++                        else
++                            asm volatile("at s1e1r, %0" : : "r"(pc->last_far) : "memory");
++                        sysop("isb");
++                        u64 par = mrs(PAR_EL1);
++                        msr(PAR_EL1, par_save);
++                        sysop("isb");
++                        if (!(par & PAR_F))
++                            ipa = (par & PAR_PA) | (pc->last_far & 0xFFFULL);
++                    }
++                    if (ipa >= HV_WIN_CPPC_MMIO_BASE &&
++                        ipa < HV_WIN_CPPC_MMIO_BASE + HV_WIN_CPPC_MMIO_SIZE) {
++                        u32 sas = FIELD_GET(ESR_ISS_DABORT_SAS, esr);
++                        u32 srt = FIELD_GET(ESR_ISS_DABORT_SRT, esr);
++                        bool is_write = (esr & ESR_ISS_DABORT_WnR) != 0ULL;
++                        bool is_sse = (esr & ESR_ISS_DABORT_SSE) != 0ULL;
++                        bool is_sf = (esr & ESR_ISS_DABORT_SF) != 0ULL;
++                        if (!(sas == 3u && !is_sf)) {
++                            u64 val = 0ULL;
++                            u64 mask = (sas >= 3u) ? ~0ULL : ((1ULL << (8u << sas)) - 1ULL);
++                            if (is_write && srt != 31u)
++                                val = ctx->regs[srt] & mask;
++                            if (!hv_win_cppc_mmio_fastpath(ipa, &val, is_write, (int)sas))
++                                return false; /* seqlock writer active: guest retries instruction */
++                            if (!is_write && srt != 31u) {
++                                val &= mask;
++                                if (is_sse && sas < 3u &&
++                                    (val & (1ULL << ((8u << sas) - 1u))) != 0ULL) {
++                                    val |= ~mask;
++                                }
++                                ctx->regs[srt] = is_sf ? val : (val & 0xFFFFFFFFULL);
++                            }
++                            msr(ELR_EL2, elr + 4);
++                            return false;
++                        }
++                    }
++                }
 +            }
 +        }
 +    }
@@ -6534,7 +6611,7 @@ index 581a9bc..0b8c729 100644
              if (hv_hvc_dispatch_unlocked(ctx, FIELD_GET(ESR_ISS, ctx->esr))) {
                  hv_wdt_breadcrumb('s');
                  return do_gexit;
-@@ -581,13 +1124,15 @@ bool hv_exc_sync(struct exc_info *ctx)
+@@ -581,13 +1183,15 @@ bool hv_exc_sync(struct exc_info *ctx)
      if (handled) {
          hv_wdt_breadcrumb('#');
  
@@ -6553,7 +6630,7 @@ index 581a9bc..0b8c729 100644
          hv_wdt_breadcrumb('s');
          return do_gexit;
      }
-@@ -642,10 +1187,26 @@ bool hv_exc_sync(struct exc_info *ctx)
+@@ -642,10 +1246,26 @@ bool hv_exc_sync(struct exc_info *ctx)
          hv_wdt_breadcrumb('-');
          // VM code can forward a nested SError exception here
          if (FIELD_GET(ESR_EC, ctx->esr) == ESR_EC_SERROR) {
@@ -6581,7 +6658,7 @@ index 581a9bc..0b8c729 100644
      }
  
      // We handle trapped GENTER instructions by just disabling the trap and executing the
-@@ -663,6 +1224,70 @@ bool hv_exc_sync(struct exc_info *ctx)
+@@ -663,6 +1283,89 @@ bool hv_exc_sync(struct exc_info *ctx)
  
  void hv_exc_irq(struct exc_info *ctx)
  {
@@ -6633,18 +6710,37 @@ index 581a9bc..0b8c729 100644
 +            pc->irq_streak = 0;
 +            pc->irq_rate_cnt = 0;
 +            pc->irq_rate_start = now_t;
-+            hv_get_context(ctx);
-+            hv_exc_entry();
-+            hv_win_cable_free_reveal_fb();
-+            printf("HV WIN IRQ STORM: cpu=%d elr=0x%lx isr=0x%lx hcr=0x%lx rate=%u/s "
-+                   "irq_cnt=%lu fiq_cnt=%lu sync_cnt=%lu wfi_cnt=%lu\n",
-+                   cpu, elr, isr, hcr, rate_hit, pc->irq_cnt, pc->fiq_cnt, pc->sync_cnt,
-+                   pc->wfi_cnt);
-+            hv_exc_dump_pcpu_telemetry();
-+            iodev_console_flush();
-+            if (!hv_win_standalone)
-+                hv_exc_proxy(ctx, START_HV, HV_PANIC, NULL);
-+            hv_exc_exit(ctx);
++
++            /* In standalone mode, rate-limit storm diagnostics to 1 / 10s and NEVER call
++             * hv_win_cable_free_reveal_fb() or iodev_console_flush() under bhl (fb_update/scroll
++             * copies >200 MB of Retina FB and stalls all guest CPUs into a watchdog BugCheck). */
++            static u64 s_storm_last_log_t = 0ULL;
++            bool should_log = true;
++            if (hv_win_standalone) {
++                u64 prev_log = __atomic_load_n(&s_storm_last_log_t, __ATOMIC_RELAXED);
++                if (prev_log != 0ULL && now_t >= prev_log && (now_t - prev_log) < (freq_t * 10ULL))
++                    should_log = false;
++                else
++                    __atomic_store_n(&s_storm_last_log_t, now_t, __ATOMIC_RELAXED);
++            }
++            if (should_log) {
++                u32 last_aic = 0u, last_vintid = 0u;
++                hv_win_vgic_get_last_aic_irq(&last_aic, &last_vintid);
++                hv_get_context(ctx);
++                hv_exc_entry();
++                if (!hv_win_standalone)
++                    hv_win_cable_free_reveal_fb();
++                printf("HV WIN IRQ STORM: cpu=%d elr=0x%lx isr=0x%lx hcr=0x%lx rate=%u/s "
++                       "last_aic=%u last_vintid=%u irq_cnt=%lu fiq_cnt=%lu sync_cnt=%lu wfi_cnt=%lu\n",
++                       cpu, elr, isr, hcr, rate_hit, last_aic, last_vintid, pc->irq_cnt,
++                       pc->fiq_cnt, pc->sync_cnt, pc->wfi_cnt);
++                hv_exc_dump_pcpu_telemetry();
++                if (!hv_win_standalone) {
++                    iodev_console_flush();
++                    hv_exc_proxy(ctx, START_HV, HV_PANIC, NULL);
++                }
++                hv_exc_exit(ctx);
++            }
 +        }
 +        return;
 +    }
@@ -6652,7 +6748,7 @@ index 581a9bc..0b8c729 100644
      hv_wdt_breadcrumb('I');
      hv_get_context(ctx);
      hv_exc_entry();
-@@ -686,7 +1311,99 @@ void hv_exc_fiq(struct exc_info *ctx)
+@@ -686,7 +1389,99 @@ void hv_exc_fiq(struct exc_info *ctx)
      if (interruptible_cpu == -1)
          interruptible_cpu = boot_cpu_idx;
  
@@ -6753,7 +6849,7 @@ index 581a9bc..0b8c729 100644
          // Non-interruptible CPU and it was just a timer tick (or spurious), so just update FIQs
          hv_update_fiq();
          hv_arm_tick(true);
-@@ -713,30 +1430,38 @@ void hv_exc_fiq(struct exc_info *ctx)
+@@ -713,30 +1508,38 @@ void hv_exc_fiq(struct exc_info *ctx)
          hv_exc_proxy(ctx, START_HV, HV_VTIMER, NULL);
      }
  
@@ -6805,7 +6901,7 @@ index 581a9bc..0b8c729 100644
      }
  
      hv_maybe_switch_cpu(ctx, START_HV, HV_CPU_SWITCH, NULL);
-@@ -751,7 +1476,13 @@ void hv_exc_serr(struct exc_info *ctx)
+@@ -751,7 +1554,13 @@ void hv_exc_serr(struct exc_info *ctx)
      hv_wdt_breadcrumb('E');
      hv_get_context(ctx);
      hv_exc_entry();
@@ -7483,10 +7579,10 @@ index 0814f1b..9867244 100644
  }
 diff --git a/src/hv/hv_win.h b/src/hv/hv_win.h
 new file mode 100644
-index 0000000..3a20b0b
+index 0000000..31b1661
 --- /dev/null
 +++ b/src/hv/hv_win.h
-@@ -0,0 +1,1777 @@
+@@ -0,0 +1,1847 @@
 +/* SPDX-License-Identifier: GPL-2.0-or-later OR MIT */
 +
 +#ifndef HV_WIN_H
@@ -8551,6 +8647,44 @@ index 0000000..3a20b0b
 +#define HV_WIN_BL_EVT_PWRBTN      (1u << 3)
 +#define HV_WIN_BL_THERM_TRIP_DK   3732u /* 100.0 C in deci-Kelvin */
 +
++/* Apple FPWM1 / PWM0 keyboard backlight registers (mainline Linux drivers/pwm/pwm-apple.c) */
++#define HV_WIN_FPWM_REG_CTRL         0x00u
++#define HV_WIN_FPWM_REG_OFF_CYCLES   0x18u
++#define HV_WIN_FPWM_REG_ON_CYCLES    0x1Cu
++#define HV_WIN_FPWM_PERIOD_CYCLES    960u /* 24 MHz / 25 kHz (ADT kbd-backlight default-hz) */
++#define HV_WIN_FPWM_CTRL_ENABLE      (1u << 0)
++#define HV_WIN_FPWM_CTRL_UPDATE      (1u << 5)
++#define HV_WIN_FPWM_CTRL_OUTPUT_EN   (1u << 14)
++#define HV_WIN_FPWM_CTRL_ON                                                                        \
++    (HV_WIN_FPWM_CTRL_OUTPUT_EN | HV_WIN_FPWM_CTRL_UPDATE | HV_WIN_FPWM_CTRL_ENABLE) /* 0x4021 */
++#define HV_WIN_FPWM_CTRL_OFF         0x0000u
++#define HV_WIN_FPWM_BOOT_DEFAULT_LVL 128u /* 50% gentle glow at boot */
++
++static inline u32 hv_win_fpwm_compute_regs(u32 level_0_255, u32 *on_cycles_out,
++                                           u32 *off_cycles_out)
++{
++    if (level_0_255 > 255u)
++        level_0_255 = 255u;
++    if (level_0_255 == 0u) {
++        if (on_cycles_out)
++            *on_cycles_out = 0u;
++        if (off_cycles_out)
++            *off_cycles_out = HV_WIN_FPWM_PERIOD_CYCLES;
++        return HV_WIN_FPWM_CTRL_OFF;
++    }
++
++    u32 on = (level_0_255 * HV_WIN_FPWM_PERIOD_CYCLES + 127u) / 255u;
++    if (on == 0u)
++        on = 1u;
++    if (on > HV_WIN_FPWM_PERIOD_CYCLES)
++        on = HV_WIN_FPWM_PERIOD_CYCLES;
++    if (on_cycles_out)
++        *on_cycles_out = on;
++    if (off_cycles_out)
++        *off_cycles_out = HV_WIN_FPWM_PERIOD_CYCLES - on;
++    return HV_WIN_FPWM_CTRL_ON;
++}
++
 +/*
 + * ACPI 6.5 CPPC v3 Dynamic CPU Frequency Feedback Page (4 KiB @ 0xF4009000).
 + * Shares the 16 KiB Stage-2 trap page [0xF4008000, 0xF400C000) with SENR
@@ -8567,6 +8701,38 @@ index 0000000..3a20b0b
 +                   HV_WIN_CPPC_MMIO_BASE + HV_WIN_CPPC_MMIO_SIZE <=
 +                       HV_WIN_BL_MMIO_BASE + HV_WIN_BL_MMIO_SIZE,
 +               "CPPC 4 KiB window must sit cleanly inside [0xF4009000..0xF400A000) above SENR");
++
++/*
++ * Stage-2 16 KiB granule HPFAR_EL2 matcher for the shared SENR/CPPC page [0xF4008000..0xF400BFFF].
++ * Under 16 KiB Stage-2 pages (VTCR_EL2.TG0=2), HPFAR_EL2[5:4] (IPA[13:12]) is cleared on a
++ * Stage-2 fault inside [0xF4008000..0xF400BFFF], so matching 0xF4009000 directly against
++ * (hpfar << 8) misses 100% of CPPC accesses. Match the 16 KiB page base here, then resolve
++ * exact 4 KiB IPA lock-free via AT S1E1R (preserving PAR_EL1).
++ */
++static inline bool hv_win_cppc_hpfar_16k_matches(u64 hpfar)
++{
++    u64 hpfar_16k = (hpfar & 0x00000FFFFFFFFFC0ULL) << 8;
++    return hpfar_16k == (HV_WIN_BL_MMIO_BASE & ~(HV_WIN_MMIO_PAGE_SIZE - 1ULL));
++}
++
++/*
++ * Compute CNTHCTL_EL2 event-stream bits (EVNTIS[17] | EVNTI[7:4] | EVNTEN[2]) scaled to CNTFRQ_EL0:
++ *   - 24 MHz (M1/M2/M3): EVNTIS=0, EVNTI=13 -> bit 13 -> 2^14 / 24 MHz = 682.7 us (~1.46 kHz)
++ *   - 1 GHz + FEAT_ECV (M4/M5): EVNTIS=1, EVNTI=10 -> bit 18 -> 2^19 / 1 GHz = 524.3 us (~1.91 kHz)
++ *     (without EVNTIS=1, EVNTI=13 on 1 GHz fires every 16.38 us = 61,035 wakeups/sec/CPU!)
++ *   - 1 GHz without ECV fallback: EVNTIS=0, EVNTI=15 -> bit 15 -> 65.5 us
++ */
++static inline u64 hv_win_compute_cnthctl_evnt(u64 cntfrq, bool has_ecv)
++{
++    const u64 evnten = 1ULL << 2;
++    const u64 evntis = 1ULL << 17;
++    if (cntfrq >= 100000000ULL) {
++        if (has_ecv)
++            return evntis | (10ULL << 4) | evnten;
++        return (15ULL << 4) | evnten;
++    }
++    return (13ULL << 4) | evnten;
++}
 +
 +struct hv_win_sensor_page_ops {
 +    u32 (*set_display)(u32 pct);
@@ -18458,29 +18624,16 @@ index 0000000..60d1c11
 +#endif /* HV_WIN_CAM_H */
 diff --git a/src/hv/hv_win_cppc.c b/src/hv/hv_win_cppc.c
 new file mode 100644
-index 0000000..e11c286
+index 0000000..8b99044
 --- /dev/null
 +++ b/src/hv/hv_win_cppc.c
-@@ -0,0 +1,982 @@
+@@ -0,0 +1,1233 @@
 +/* SPDX-License-Identifier: GPL-2.0-or-later OR MIT */
 +
 +#include "hv_win_cppc.h"
 +
 +#ifdef HV_WIN_HOST_TEST
 +#include <string.h>
-+typedef int hv_win_cppc_lock_t;
-+static inline void cppc_lock_init(hv_win_cppc_lock_t *l)
-+{
-+    *l = 0;
-+}
-+static inline void cppc_lock(hv_win_cppc_lock_t *l)
-+{
-+    (void)l;
-+}
-+static inline void cppc_unlock(hv_win_cppc_lock_t *l)
-+{
-+    (void)l;
-+}
 +#else
 +#include "adt.h"
 +#include "arm_cpu_regs.h"
@@ -18491,20 +18644,6 @@ index 0000000..e11c286
 +#include "soc.h"
 +#include "string.h"
 +#include "utils.h"
-+
-+typedef spinlock_t hv_win_cppc_lock_t;
-+static inline void cppc_lock_init(hv_win_cppc_lock_t *l)
-+{
-+    spin_init(l);
-+}
-+static inline void cppc_lock(hv_win_cppc_lock_t *l)
-+{
-+    spin_lock(l);
-+}
-+static inline void cppc_unlock(hv_win_cppc_lock_t *l)
-+{
-+    spin_unlock(l);
-+}
 +#endif
 +
 +struct cppc_opp_table {
@@ -18532,13 +18671,14 @@ index 0000000..e11c286
 +static const u32 k_cppc_t6020_p[] = {702u,  948u,  1188u, 1452u, 1704u, 1968u, 2208u, 2400u,
 +                                     2568u, 2748u, 2904u, 3036u, 3264u, 3408u, 3504u};
 +
-+/* Exact live-verified Mac16,13 M4 (T8132) ADT /arm-io/pmgr voltage-states{1,5}-sram OPP tables:
-+ *   E-cluster: P1..P8  (900..2892 MHz, lowest_nonlinear=1476 MHz)
-+ *   P-cluster: P1..P20 (912..4464 MHz, lowest_nonlinear=1800 MHz, nominal=2892 MHz) */
-+static const u32 k_cppc_t8132_e[] = {900u, 1080u, 1476u, 1860u, 2172u, 2496u, 2808u, 2892u};
-+static const u32 k_cppc_t8132_p[] = {912u,  1260u, 1512u, 1800u, 2088u, 2352u, 2616u,
-+                                     2868u, 3096u, 3300u, 3468u, 3624u, 3756u, 3876u,
-+                                     3936u, 3984u, 4044u, 4104u, 4416u, 4464u};
++/* Live-verified safe Mac16,13 M4 (T8132) operating points (matching cpufreq.c & T8132 _CPC):
++ *   E-cluster: P1..P7  (900..2808 MHz, lowest_nonlinear=1476 MHz; P8=2892 hard-capped off)
++ *   P-cluster: P1..P18 (912..4104 MHz, lowest_nonlinear=1800 MHz; P19/P20 hard-capped off)
++ *   NominalPerf: 2808 MHz */
++static const u32 k_cppc_t8132_e[] = {900u, 1080u, 1476u, 1860u, 2172u, 2496u, 2808u};
++static const u32 k_cppc_t8132_p[] = {912u,  1260u, 1512u, 1800u, 2088u, 2352u,
++                                     2616u, 2868u, 3096u, 3300u, 3468u, 3624u,
++                                     3756u, 3876u, 3936u, 3984u, 4044u, 4104u};
 +
 +/* Apple M4 Pro / M4 Max (T6040 / T6041) */
 +static const u32 k_cppc_t6041_e[] = {700u,  1020u, 1320u, 1608u, 1896u,
@@ -18546,11 +18686,36 @@ index 0000000..e11c286
 +static const u32 k_cppc_t6041_p[] = {700u,  1020u, 1344u, 1668u, 1992u, 2304u, 2616u, 2904u, 3168u,
 +                                     3408u, 3648u, 3864u, 4056u, 4224u, 4344u, 4440u, 4512u};
 +
++struct hv_win_cppc_cluster {
++    bool valid;
++    bool hw_ok;
++    u8 die_id;
++    u8 cluster_id;
++    char cluster_type;
++    u64 cluster_base;
++    u32 nominal_mhz;
++    u32 lowest_mhz;
++    u32 highest_mhz;
++    u32 max_pstate;
++    /* Atomic dirty flag set by lock-free fast-path writes; consumed by boot-CPU hv_win_cppc_tick(). */
++    u32 dirty;
++    /* Single-writer seqlocked counter & frequency anchor (writer = hv_win_cppc_tick()). */
++    u32 seq;
++    u64 base_ticks;
++    u64 base_ref;
++    u64 base_deliv;
++    u32 live_mhz;
++    u32 live_pstate;
++};
++
 +static struct hv_win_cppc_cpu_slot g_cppc_slots[MAX_CPUS];
++static struct hv_win_cppc_cluster g_cppc_clusters[HV_WIN_CPPC_MAX_CLUSTERS];
++static u32 g_cppc_cluster_count;
 +static u32 g_cppc_chip_id;
 +static u32 g_cppc_num_cpus;
 +static bool g_cppc_inited;
-+static hv_win_cppc_lock_t g_cppc_lock;
++static u64 g_cppc_last_tick;
++static bool g_cppc_have_tick;
 +static struct hv_win_cppc_ops g_cppc_ops;
 +static bool g_cppc_custom_ops;
 +
@@ -18596,19 +18761,19 @@ index 0000000..e11c286
 +            return;
 +
 +        case 0x8132u:
-+            out->nominal_mhz = 2892u;
++            out->nominal_mhz = 2808u;
 +            if (is_p) {
 +                out->freqs = k_cppc_t8132_p;
 +                out->count = (u32)(sizeof(k_cppc_t8132_p) / sizeof(k_cppc_t8132_p[0]));
 +                out->lowest_mhz = 912u;
 +                out->lowest_nonlinear_mhz = 1800u;
-+                out->highest_mhz = 4464u;
++                out->highest_mhz = 4104u;
 +            } else {
 +                out->freqs = k_cppc_t8132_e;
 +                out->count = (u32)(sizeof(k_cppc_t8132_e) / sizeof(k_cppc_t8132_e[0]));
 +                out->lowest_mhz = 900u;
 +                out->lowest_nonlinear_mhz = 1476u;
-+                out->highest_mhz = 2892u;
++                out->highest_mhz = 2808u;
 +            }
 +            return;
 +
@@ -18688,6 +18853,8 @@ index 0000000..e11c286
 +
 +    if (max_pstate > (u32)HV_WIN_CPPC_CLUSTER_PSTATE_DESIRED1)
 +        max_pstate = (u32)HV_WIN_CPPC_CLUSTER_PSTATE_DESIRED1;
++    if (chip_id == 0x8132u && max_pstate > HV_WIN_CPPC_T8132_MAX_P_PSTATE)
++        max_pstate = HV_WIN_CPPC_T8132_MAX_P_PSTATE;
 +
 +    /* Hard-clamp P-state to verified hardware bounds [1, max_pstate]. */
 +    if (pstate < 1u)
@@ -18844,7 +19011,10 @@ index 0000000..e11c286
 +
 +static u64 cppc_hw_read_cntpct(void)
 +{
-+    return mrs(CNTPCT_EL0);
++    sysop("isb");
++    u64 t = mrs(CNTPCT_EL0);
++    sysop("isb");
++    return t;
 +}
 +
 +static u64 cppc_hw_read_cntfrq(void)
@@ -18877,14 +19047,24 @@ index 0000000..e11c286
 +    if (!cl || !cl->hw_ok || cl->max_hw_pstate == 0u)
 +        return false;
 +
++    u32 max_hw_p = cl->max_hw_pstate;
++    if (chip_id == 0x8132u) {
++        u32 safe_max = (cl->cluster_type == 'P') ? HV_WIN_CPPC_T8132_MAX_P_PSTATE
++                                                 : HV_WIN_CPPC_T8132_MAX_E_PSTATE;
++        if (max_hw_p > safe_max)
++            max_hw_p = safe_max;
++    }
++    if (pstate > max_hw_p)
++        pstate = max_hw_p;
++
 +    u64 pstate_addr = cluster_base + HV_WIN_CPPC_CLUSTER_PSTATE_OFF;
 +    u64 before_raw = read64(pstate_addr);
 +    bool ok = hv_win_cppc_write_pstate_reg(&g_cppc_hw_reg_io, pstate_addr, chip_id, pstate,
-+                                           cl->max_hw_pstate, CPPC_PSTATE_BUSY_TIMEOUT_US);
++                                           max_hw_p, CPPC_PSTATE_BUSY_TIMEOUT_US);
 +    static u32 wr_log_cnt = 0u;
-+    if (!ok || wr_log_cnt < 16u) {
++    if (!ok || wr_log_cnt < 8u) {
 +        u64 after_raw = read64(pstate_addr);
-+        if (wr_log_cnt < 24u) {
++        if (wr_log_cnt < 16u) {
 +            wr_log_cnt++;
 +            printf("HV WIN CPPC: wr#%u %c req=P%u ok=%d before=0x%lx after=0x%lx\n",
 +                   wr_log_cnt, cl->cluster_type, pstate, ok ? 1 : 0, (unsigned long)before_raw,
@@ -18932,15 +19112,34 @@ index 0000000..e11c286
 +
 +void hv_win_cppc_reset(void)
 +{
++    __atomic_store_n(&g_cppc_inited, false, __ATOMIC_RELEASE);
 +    memset(g_cppc_slots, 0, sizeof(g_cppc_slots));
++    memset(g_cppc_clusters, 0, sizeof(g_cppc_clusters));
++    g_cppc_cluster_count = 0u;
 +    g_cppc_chip_id = 0u;
 +    g_cppc_num_cpus = 0u;
-+    g_cppc_inited = false;
-+    cppc_lock_init(&g_cppc_lock);
++    g_cppc_last_tick = 0ULL;
++    g_cppc_have_tick = false;
 +#ifndef HV_WIN_HOST_TEST
 +    memset(g_cppc_hw_clusters, 0, sizeof(g_cppc_hw_clusters));
 +    g_cppc_hw_cluster_count = 0u;
 +#endif
++}
++
++static u32 cppc_chip_max_safe_pstate(u32 chip_id, char cluster_type, u32 table_count)
++{
++    u32 cap = table_count;
++    if (chip_id == 0x8132u) {
++        u32 t8132_cap = (cluster_type == 'P') ? HV_WIN_CPPC_T8132_MAX_P_PSTATE
++                                              : HV_WIN_CPPC_T8132_MAX_E_PSTATE;
++        if (cap > t8132_cap)
++            cap = t8132_cap;
++    }
++    if (cap > (u32)HV_WIN_CPPC_CLUSTER_PSTATE_DESIRED1)
++        cap = (u32)HV_WIN_CPPC_CLUSTER_PSTATE_DESIRED1;
++    if (cap == 0u)
++        cap = 1u;
++    return cap;
 +}
 +
 +u32 hv_win_cppc_pstate_to_mhz(u32 chip_id, char cluster_type, u32 pstate)
@@ -18949,10 +19148,11 @@ index 0000000..e11c286
 +    cppc_get_opp_table(chip_id, cluster_type, &tbl);
 +    if (tbl.count == 0u)
 +        return tbl.nominal_mhz;
++    u32 cap = cppc_chip_max_safe_pstate(chip_id, cluster_type, tbl.count);
 +    if (pstate <= 1u)
 +        return tbl.freqs[0];
-+    if (pstate > tbl.count)
-+        return tbl.freqs[tbl.count - 1u];
++    if (pstate > cap)
++        return tbl.freqs[cap - 1u];
 +    return tbl.freqs[pstate - 1u];
 +}
 +
@@ -18962,68 +19162,177 @@ index 0000000..e11c286
 +    cppc_get_opp_table(chip_id, cluster_type, &tbl);
 +    if (tbl.count == 0u)
 +        return 1u;
++    u32 cap = cppc_chip_max_safe_pstate(chip_id, cluster_type, tbl.count);
 +
-+    /* Select lowest OPP >= requested MHz (or highest OPP if above table ceiling). */
-+    for (u32 i = 0u; i < tbl.count; i++) {
++    /* Select lowest OPP >= requested MHz (or highest safe OPP if above ceiling). */
++    for (u32 i = 0u; i < cap; i++) {
 +        if (tbl.freqs[i] >= mhz)
 +            return i + 1u;
 +    }
-+    return tbl.count;
++    return cap;
 +}
 +
-+static u32 cppc_slot_effective_perf(const struct hv_win_cppc_cpu_slot *slot)
++static u32 cppc_clamp_effective(u32 desired, u32 min_perf, u32 max_perf, u32 lowest_perf,
++                                u32 highest_perf)
 +{
-+    u32 r = slot->desired_perf;
-+    if (r < slot->min_perf)
-+        r = slot->min_perf;
-+    if (r > slot->max_perf)
-+        r = slot->max_perf;
-+    if (r < slot->lowest_perf)
-+        r = slot->lowest_perf;
-+    if (r > slot->highest_perf)
-+        r = slot->highest_perf;
++    u32 lo = min_perf;
++    u32 hi = max_perf;
++    if (lo < lowest_perf)
++        lo = lowest_perf;
++    if (hi > highest_perf)
++        hi = highest_perf;
++    if (hi < lo)
++        hi = lo;
++
++    u32 r = desired;
++    if (r < lo)
++        r = lo;
++    if (r > hi)
++        r = hi;
 +    return r;
 +}
 +
-+static u32 cppc_sample_live_mhz_locked(struct hv_win_cppc_cpu_slot *slot,
++static int cppc_find_or_create_cluster(u32 chip_id, u8 die_id, u8 cluster_id, char cluster_type,
++                                       u64 cluster_base, const struct cppc_opp_table *tbl, u64 now,
 +                                       const struct hv_win_cppc_ops *ops)
 +{
++    for (u32 i = 0u; i < g_cppc_cluster_count; i++) {
++        if (g_cppc_clusters[i].die_id == die_id && g_cppc_clusters[i].cluster_id == cluster_id)
++            return (int)i;
++    }
++    if (g_cppc_cluster_count >= HV_WIN_CPPC_MAX_CLUSTERS)
++        return -1;
++
++    u32 idx = g_cppc_cluster_count++;
++    struct hv_win_cppc_cluster *cl = &g_cppc_clusters[idx];
++    memset(cl, 0, sizeof(*cl));
++    cl->valid = true;
++    cl->hw_ok = true;
++    cl->die_id = die_id;
++    cl->cluster_id = cluster_id;
++    cl->cluster_type = cluster_type;
++    cl->cluster_base = cluster_base;
++    cl->nominal_mhz = tbl->nominal_mhz;
++    cl->lowest_mhz = tbl->lowest_mhz;
++    cl->highest_mhz = tbl->highest_mhz;
++    cl->max_pstate = cppc_chip_max_safe_pstate(chip_id, cluster_type, tbl->count);
++    cl->dirty = 0u;
++    cl->seq = 0u;
++    cl->base_ticks = now;
++    cl->base_ref = 0ULL;
++    cl->base_deliv = 0ULL;
++
 +    u32 pstate = 0u;
-+    if (ops && ops->read_cluster_pstate && slot->cluster_base != 0ULL &&
-+        ops->read_cluster_pstate(slot->cluster_base, &pstate) && pstate > 0u) {
-+        slot->last_pstate = pstate;
-+        slot->last_mhz = hv_win_cppc_pstate_to_mhz(g_cppc_chip_id, slot->cluster_type, pstate);
-+        return slot->last_mhz;
++    if (ops && ops->read_cluster_pstate && cluster_base != 0ULL &&
++        ops->read_cluster_pstate(cluster_base, &pstate) && pstate > 0u) {
++        if (pstate > cl->max_pstate)
++            pstate = cl->max_pstate;
++        cl->live_pstate = pstate;
++        cl->live_mhz = hv_win_cppc_pstate_to_mhz(chip_id, cluster_type, pstate);
++    } else if (chip_id == 0x8132u) {
++        /* T8132 cpufreq_init() boots at verified full-speed states: E=P7 (2808), P=P18 (4104). */
++        cl->live_pstate = cl->max_pstate;
++        cl->live_mhz = hv_win_cppc_pstate_to_mhz(chip_id, cluster_type, cl->live_pstate);
++    } else {
++        cl->live_pstate = hv_win_cppc_mhz_to_pstate(chip_id, cluster_type, tbl->nominal_mhz);
++        cl->live_mhz = tbl->nominal_mhz;
 +    }
 +
-+    /* Graceful fallback when hardware MMIO is unavailable: mirror effective perf. */
-+    u32 eff = cppc_slot_effective_perf(slot);
-+    if (eff >= slot->lowest_perf && eff <= slot->highest_perf) {
-+        slot->last_mhz = eff;
-+        return slot->last_mhz;
-+    }
-+    return slot->nominal_perf;
++    return (int)idx;
 +}
 +
-+static void cppc_integrate_locked(struct hv_win_cppc_cpu_slot *slot,
-+                                  const struct hv_win_cppc_ops *ops)
++static void cppc_cluster_mirror_slots(u32 cl_idx, const struct hv_win_cppc_cluster *cl)
 +{
-+    u64 freq = (ops && ops->read_cntfrq) ? ops->read_cntfrq() : 24000000ULL;
-+    u64 now = (ops && ops->read_cntpct) ? ops->read_cntpct() : slot->last_ticks;
-+    u32 live_mhz = cppc_sample_live_mhz_locked(slot, ops);
++    for (u32 ci = 0u; ci < MAX_CPUS; ci++) {
++        struct hv_win_cppc_cpu_slot *sib = &g_cppc_slots[ci];
++        if (!sib->valid || sib->cluster_idx != cl_idx)
++            continue;
++        __atomic_store_n(&sib->last_pstate, cl->live_pstate, __ATOMIC_RELAXED);
++        __atomic_store_n(&sib->last_mhz, cl->live_mhz, __ATOMIC_RELAXED);
++        __atomic_store_n(&sib->last_ticks, cl->base_ticks, __ATOMIC_RELAXED);
++        __atomic_store_n(&sib->ref_counter, cl->base_ref, __ATOMIC_RELAXED);
++        __atomic_store_n(&sib->deliv_counter, cl->base_deliv, __ATOMIC_RELAXED);
++    }
++}
 +
-+    if (now > slot->last_ticks) {
-+        u64 dt = now - slot->last_ticks;
++/* Single-writer seqlock update (called strictly from boot-CPU hv_win_cppc_tick() or BSP init). */
++static void cppc_cluster_anchor_update(struct hv_win_cppc_cluster *cl, u64 now, u64 freq,
++                                       u32 new_live_mhz, u32 new_live_pstate)
++{
++    u32 seq = __atomic_load_n(&cl->seq, __ATOMIC_RELAXED);
++    __atomic_store_n(&cl->seq, seq + 1u, __ATOMIC_RELAXED); /* odd: writer active */
++    __atomic_thread_fence(__ATOMIC_SEQ_CST);
++
++    u64 base_ticks = cl->base_ticks;
++    u64 base_ref = cl->base_ref;
++    u64 base_deliv = cl->base_deliv;
++    u32 old_mhz = cl->live_mhz;
++    u32 nom_mhz = cl->nominal_mhz;
++
++    if (now > base_ticks) {
++        u64 dt = now - base_ticks;
 +        u64 dus = cppc_ticks_to_us(dt, freq);
 +        if (dus > 0ULL) {
-+            slot->ref_counter += dus * (u64)slot->nominal_perf;
-+            slot->deliv_counter += dus * (u64)live_mhz;
++            base_ref += dus * (u64)nom_mhz;
++            base_deliv += dus * (u64)old_mhz;
 +            u64 consumed = cppc_us_to_ticks(dus, freq);
 +            if (consumed == 0ULL || consumed > dt)
 +                consumed = dt;
-+            slot->last_ticks += consumed;
++            base_ticks += consumed;
 +        }
 +    }
++
++    __atomic_store_n(&cl->base_ticks, base_ticks, __ATOMIC_RELAXED);
++    __atomic_store_n(&cl->base_ref, base_ref, __ATOMIC_RELAXED);
++    __atomic_store_n(&cl->base_deliv, base_deliv, __ATOMIC_RELAXED);
++    __atomic_store_n(&cl->live_mhz, new_live_mhz, __ATOMIC_RELAXED);
++    __atomic_store_n(&cl->live_pstate, new_live_pstate, __ATOMIC_RELAXED);
++
++    __atomic_store_n(&cl->seq, seq + 2u, __ATOMIC_RELEASE); /* even: snapshot consistent */
++}
++
++/* Lock-free seqlock reader (safe on any CPU in EL2 Data Abort fast-path, zero locks). */
++static bool cppc_cluster_read_snapshot(const struct hv_win_cppc_cluster *cl, u64 now, u64 freq,
++                                       u64 *ref_out, u64 *deliv_out, u32 *live_mhz_out,
++                                       u32 *live_pstate_out)
++{
++    for (u32 attempt = 0u; attempt < 16u; attempt++) {
++        u32 s1 = __atomic_load_n(&cl->seq, __ATOMIC_ACQUIRE);
++        if (s1 & 1u)
++            continue;
++
++        u64 base_ticks = __atomic_load_n(&cl->base_ticks, __ATOMIC_RELAXED);
++        u64 base_ref = __atomic_load_n(&cl->base_ref, __ATOMIC_RELAXED);
++        u64 base_deliv = __atomic_load_n(&cl->base_deliv, __ATOMIC_RELAXED);
++        u32 live_mhz = __atomic_load_n(&cl->live_mhz, __ATOMIC_RELAXED);
++        u32 live_pstate = __atomic_load_n(&cl->live_pstate, __ATOMIC_RELAXED);
++        u32 nom_mhz = cl->nominal_mhz;
++
++        __atomic_thread_fence(__ATOMIC_ACQUIRE);
++        if (__atomic_load_n(&cl->seq, __ATOMIC_RELAXED) != s1)
++            continue;
++
++        u64 ref = base_ref;
++        u64 deliv = base_deliv;
++        if (now > base_ticks) {
++            u64 dus = cppc_ticks_to_us(now - base_ticks, freq);
++            if (dus > 0ULL) {
++                ref += dus * (u64)nom_mhz;
++                deliv += dus * (u64)live_mhz;
++            }
++        }
++
++        if (ref_out)
++            *ref_out = ref;
++        if (deliv_out)
++            *deliv_out = deliv;
++        if (live_mhz_out)
++            *live_mhz_out = live_mhz;
++        if (live_pstate_out)
++            *live_pstate_out = live_pstate;
++        return true;
++    }
++    return false;
 +}
 +
 +int hv_win_cppc_init_topology(u32 chip_id, const struct hv_win_cppc_cpu_cfg *cpus, u32 count)
@@ -19047,16 +19356,24 @@ index 0000000..e11c286
 +        char ctype = (c->cluster_type == 'P') ? 'P' : 'E';
 +        cppc_get_opp_table(chip_id, ctype, &tbl);
 +
++        u64 cbase = c->cluster_base
++                        ? c->cluster_base
++                        : (HV_WIN_CPPC_CLUSTER_BASE_DEFAULT + ((u64)c->cluster_id << 24) +
++                           ((u64)c->die_id << 37));
++        int cl_idx =
++            cppc_find_or_create_cluster(chip_id, c->die_id, c->cluster_id, ctype, cbase, &tbl, now,
++                                        ops);
++        if (cl_idx < 0)
++            return -3;
++
++        const struct hv_win_cppc_cluster *cl = &g_cppc_clusters[cl_idx];
 +        s->valid = true;
 +        s->desired_written = false;
 +        s->die_id = c->die_id;
 +        s->cluster_id = c->cluster_id;
 +        s->cluster_type = ctype;
-+        s->cluster_base =
-+            c->cluster_base
-+                ? c->cluster_base
-+                : (HV_WIN_CPPC_CLUSTER_BASE_DEFAULT + ((u64)c->cluster_id << 24) +
-+                   ((u64)c->die_id << 37));
++        s->cluster_idx = (u32)cl_idx;
++        s->cluster_base = cbase;
 +        s->highest_perf = tbl.highest_mhz;
 +        s->nominal_perf = tbl.nominal_mhz;
 +        s->lowest_perf = tbl.lowest_mhz;
@@ -19068,14 +19385,13 @@ index 0000000..e11c286
 +        s->last_ticks = now;
 +        s->ref_counter = 0ULL;
 +        s->deliv_counter = 0ULL;
-+        s->desired_perf = tbl.nominal_mhz;
-+        s->last_pstate = hv_win_cppc_mhz_to_pstate(chip_id, ctype, tbl.nominal_mhz);
-+        s->last_mhz = cppc_sample_live_mhz_locked(s, ops);
-+        s->desired_perf = s->last_mhz;
++        s->last_pstate = cl->live_pstate;
++        s->last_mhz = cl->live_mhz;
++        s->desired_perf = cl->live_mhz;
 +        g_cppc_num_cpus++;
 +    }
 +
-+    g_cppc_inited = true;
++    __atomic_store_n(&g_cppc_inited, true, __ATOMIC_RELEASE);
 +    return 0;
 +}
 +
@@ -19086,92 +19402,9 @@ index 0000000..e11c286
 +    return &g_cppc_slots[cpu_id];
 +}
 +
-+static void cppc_arbitrate_and_apply_locked(struct hv_win_cppc_cpu_slot *s,
-+                                            const struct hv_win_cppc_ops *ops)
-+{
-+    /* Apple Silicon DVFS is cluster-wide: integrate every sibling core up to now
-+     * and arbitrate the cluster target as max(effective_perf) across all enabled cores
-+     * in the same (die_id, cluster_id) that have actively written DesiredPerf (so
-+     * untouched/parked cores never pin the cluster at boot turbo, while an idle
-+     * sibling cannot downclock a busy one, and an explicit MinPerf boost on an
-+     * enabled sibling is honored). */
-+    u32 cluster_mhz = 0u;
-+    bool have_active = false;
-+    for (u32 ci = 0u; ci < MAX_CPUS; ci++) {
-+        struct hv_win_cppc_cpu_slot *sib = &g_cppc_slots[ci];
-+        if (!sib->valid || sib->die_id != s->die_id || sib->cluster_id != s->cluster_id)
-+            continue;
-+        if (sib != s)
-+            cppc_integrate_locked(sib, ops);
-+        if (!sib->enabled)
-+            continue;
-+        if (sib->desired_written) {
-+            u32 eff = cppc_slot_effective_perf(sib);
-+            if (!have_active || eff > cluster_mhz)
-+                cluster_mhz = eff;
-+            have_active = true;
-+        } else if (sib->min_perf > sib->lowest_perf) {
-+            u32 floor_mhz = sib->min_perf;
-+            if (floor_mhz > sib->max_perf)
-+                floor_mhz = sib->max_perf;
-+            if (!have_active || floor_mhz > cluster_mhz)
-+                cluster_mhz = floor_mhz;
-+            have_active = true;
-+        }
-+    }
-+
-+    if (!have_active) {
-+        if (!s->enabled)
-+            return;
-+        cluster_mhz = cppc_slot_effective_perf(s);
-+    }
-+
-+    bool standby = (ops && ops->is_standby) ? ops->is_standby() : false;
-+    if (standby) {
-+        for (u32 ci = 0u; ci < MAX_CPUS; ci++) {
-+            struct hv_win_cppc_cpu_slot *sib = &g_cppc_slots[ci];
-+            if (sib->valid && sib->die_id == s->die_id && sib->cluster_id == s->cluster_id)
-+                sib->perf_limited |= 1u;
-+        }
-+        return;
-+    }
-+
-+    if (ops && ops->write_cluster_pstate && s->cluster_base != 0ULL) {
-+        u32 pstate = hv_win_cppc_mhz_to_pstate(g_cppc_chip_id, s->cluster_type, cluster_mhz);
-+        if (ops->write_cluster_pstate(s->cluster_base, g_cppc_chip_id, pstate)) {
-+            u32 hw_mhz = hv_win_cppc_pstate_to_mhz(g_cppc_chip_id, s->cluster_type, pstate);
-+            for (u32 ci = 0u; ci < MAX_CPUS; ci++) {
-+                struct hv_win_cppc_cpu_slot *sib = &g_cppc_slots[ci];
-+                if (sib->valid && sib->die_id == s->die_id && sib->cluster_id == s->cluster_id) {
-+                    sib->last_pstate = pstate;
-+                    sib->last_mhz = hw_mhz;
-+                }
-+            }
-+        } else {
-+            /* Hardware rejected/clamped or timed out: latch PerfLimited & sync real P-state. */
-+            u32 actual_pstate = 0u;
-+            bool have_actual = (ops->read_cluster_pstate &&
-+                                ops->read_cluster_pstate(s->cluster_base, &actual_pstate) &&
-+                                actual_pstate > 0u);
-+            u32 actual_mhz =
-+                have_actual
-+                    ? hv_win_cppc_pstate_to_mhz(g_cppc_chip_id, s->cluster_type, actual_pstate)
-+                    : 0u;
-+            for (u32 ci = 0u; ci < MAX_CPUS; ci++) {
-+                struct hv_win_cppc_cpu_slot *sib = &g_cppc_slots[ci];
-+                if (sib->valid && sib->die_id == s->die_id && sib->cluster_id == s->cluster_id) {
-+                    sib->perf_limited |= 1u;
-+                    if (have_actual) {
-+                        sib->last_pstate = actual_pstate;
-+                        sib->last_mhz = actual_mhz;
-+                    }
-+                }
-+            }
-+        }
-+    }
-+}
-+
-+bool hv_win_cppc_mmio_access(u64 addr, u64 *val, bool write, int width)
++/* 100% lock-free, non-blocking EL2 Stage-2 Data Abort fast-path handler.
++ * NEVER acquires bhl or any spinlock, NEVER calls udelay()/printf(), NEVER touches hardware MMIO. */
++bool hv_win_cppc_mmio_fastpath(u64 addr, u64 *val, bool write, int width)
 +{
 +    if (addr < HV_WIN_CPPC_MMIO_BASE || addr >= HV_WIN_CPPC_MMIO_BASE + HV_WIN_CPPC_MMIO_SIZE) {
 +        if (!write && val)
@@ -19183,17 +19416,21 @@ index 0000000..e11c286
 +    u32 cpu_id = page_off / HV_WIN_CPPC_CPU_STRIDE;
 +    u32 reg = page_off % HV_WIN_CPPC_CPU_STRIDE;
 +
-+    if (!g_cppc_inited || cpu_id >= MAX_CPUS || !g_cppc_slots[cpu_id].valid) {
++    if (!__atomic_load_n(&g_cppc_inited, __ATOMIC_ACQUIRE) || cpu_id >= MAX_CPUS ||
++        !g_cppc_slots[cpu_id].valid) {
 +        if (!write && val)
 +            *val = 0ULL;
 +        return true;
 +    }
 +
-+    const struct hv_win_cppc_ops *ops = cppc_active_ops();
 +    struct hv_win_cppc_cpu_slot *s = &g_cppc_slots[cpu_id];
-+
-+    cppc_lock(&g_cppc_lock);
-+    cppc_integrate_locked(s, ops);
++    if (s->cluster_idx >= g_cppc_cluster_count) {
++        if (!write && val)
++            *val = 0ULL;
++        return true;
++    }
++    struct hv_win_cppc_cluster *cl = &g_cppc_clusters[s->cluster_idx];
++    const struct hv_win_cppc_ops *ops = cppc_active_ops();
 +
 +    if (write) {
 +        u32 v = val ? (u32)(*val) : 0u;
@@ -19203,195 +19440,375 @@ index 0000000..e11c286
 +                    v = s->lowest_perf;
 +                if (v > s->highest_perf)
 +                    v = s->highest_perf;
-+                s->desired_perf = v;
-+                s->desired_written = true;
-+                if (s->enabled)
-+                    cppc_arbitrate_and_apply_locked(s, ops);
++                __atomic_store_n(&s->desired_perf, v, __ATOMIC_RELEASE);
++                __atomic_store_n(&s->desired_written, true, __ATOMIC_RELEASE);
++                __atomic_store_n(&cl->dirty, 1u, __ATOMIC_RELEASE);
 +                break;
 +            case HV_WIN_CPPC_REG_MIN_PERF:
 +                if (v < s->lowest_perf)
 +                    v = s->lowest_perf;
 +                if (v > s->highest_perf)
 +                    v = s->highest_perf;
-+                s->min_perf = v;
-+                if (s->max_perf < s->min_perf)
-+                    s->max_perf = s->min_perf;
-+                if (s->enabled)
-+                    cppc_arbitrate_and_apply_locked(s, ops);
++                __atomic_store_n(&s->min_perf, v, __ATOMIC_RELEASE);
++                if (__atomic_load_n(&s->max_perf, __ATOMIC_ACQUIRE) < v)
++                    __atomic_store_n(&s->max_perf, v, __ATOMIC_RELEASE);
++                __atomic_store_n(&cl->dirty, 1u, __ATOMIC_RELEASE);
 +                break;
 +            case HV_WIN_CPPC_REG_MAX_PERF:
 +                if (v < s->lowest_perf)
 +                    v = s->lowest_perf;
 +                if (v > s->highest_perf)
 +                    v = s->highest_perf;
-+                s->max_perf = v;
-+                if (s->min_perf > s->max_perf)
-+                    s->min_perf = s->max_perf;
-+                if (s->enabled)
-+                    cppc_arbitrate_and_apply_locked(s, ops);
++                __atomic_store_n(&s->max_perf, v, __ATOMIC_RELEASE);
++                if (__atomic_load_n(&s->min_perf, __ATOMIC_ACQUIRE) > v)
++                    __atomic_store_n(&s->min_perf, v, __ATOMIC_RELEASE);
++                __atomic_store_n(&cl->dirty, 1u, __ATOMIC_RELEASE);
 +                break;
 +            case HV_WIN_CPPC_REG_ENABLE: {
 +                u32 next_en = (v & 1u) ? 1u : 0u;
-+                bool changed = (next_en != s->enabled);
-+                s->enabled = next_en;
-+                if (changed)
-+                    cppc_arbitrate_and_apply_locked(s, ops);
++                __atomic_store_n(&s->enabled, next_en, __ATOMIC_RELEASE);
++                __atomic_store_n(&cl->dirty, 1u, __ATOMIC_RELEASE);
 +                break;
 +            }
 +            case HV_WIN_CPPC_REG_PERF_LIMITED:
 +                /* ACPI 6.5 §8.4.7.1: RW clear-on-0 (writing non-zero leaves latched bits intact) */
 +                if (v == 0u)
-+                    s->perf_limited = 0u;
++                    __atomic_store_n(&s->perf_limited, 0u, __ATOMIC_RELEASE);
 +                break;
 +            default:
 +                break;
 +        }
-+        cppc_unlock(&g_cppc_lock);
 +        return true;
 +    }
 +
-+    if (!val) {
-+        cppc_unlock(&g_cppc_lock);
++    if (!val)
 +        return true;
-+    }
 +
 +    switch (reg) {
 +        case HV_WIN_CPPC_REG_DESIRED_PERF:
-+            *val = (u64)s->desired_perf;
-+            break;
++            *val = (u64)__atomic_load_n(&s->desired_perf, __ATOMIC_ACQUIRE);
++            return true;
 +        case HV_WIN_CPPC_REG_CURRENT_PERF:
-+            *val = (u64)s->last_mhz;
-+            break;
++            *val = (u64)__atomic_load_n(&cl->live_mhz, __ATOMIC_ACQUIRE);
++            return true;
 +        case HV_WIN_CPPC_REG_REF_COUNTER:
-+            *val = (width == 3) ? s->ref_counter : (s->ref_counter & 0xFFFFFFFFULL);
-+            break;
 +        case HV_WIN_CPPC_REG_REF_COUNTER_HI:
-+            *val = (s->ref_counter >> 32) & 0xFFFFFFFFULL;
-+            break;
 +        case HV_WIN_CPPC_REG_DELIV_COUNTER:
-+            *val = (width == 3) ? s->deliv_counter : (s->deliv_counter & 0xFFFFFFFFULL);
-+            break;
-+        case HV_WIN_CPPC_REG_DELIV_COUNTER_HI:
-+            *val = (s->deliv_counter >> 32) & 0xFFFFFFFFULL;
-+            break;
++        case HV_WIN_CPPC_REG_DELIV_COUNTER_HI: {
++            u64 freq = (ops && ops->read_cntfrq) ? ops->read_cntfrq() : 24000000ULL;
++            u64 now = (ops && ops->read_cntpct) ? ops->read_cntpct() : 0ULL;
++            u64 ref = 0ULL;
++            u64 deliv = 0ULL;
++            if (!cppc_cluster_read_snapshot(cl, now, freq, &ref, &deliv, NULL, NULL))
++                return false;
++            if (reg == HV_WIN_CPPC_REG_REF_COUNTER)
++                *val = (width == 3) ? ref : (ref & 0xFFFFFFFFULL);
++            else if (reg == HV_WIN_CPPC_REG_REF_COUNTER_HI)
++                *val = (ref >> 32) & 0xFFFFFFFFULL;
++            else if (reg == HV_WIN_CPPC_REG_DELIV_COUNTER)
++                *val = (width == 3) ? deliv : (deliv & 0xFFFFFFFFULL);
++            else
++                *val = (deliv >> 32) & 0xFFFFFFFFULL;
++            return true;
++        }
 +        case HV_WIN_CPPC_REG_HIGHEST_PERF: {
 +            /* Serves both HighestPerf & _CPC[6] GuaranteedPerformanceRegister:
 +             * returns lowest_perf while standby/throttled, otherwise highest_perf. */
 +            bool standby = (ops && ops->is_standby) ? ops->is_standby() : false;
 +            *val = (u64)(standby ? s->lowest_perf : s->highest_perf);
-+            break;
++            return true;
 +        }
 +        case HV_WIN_CPPC_REG_NOMINAL_PERF:
 +            *val = (u64)s->nominal_perf;
-+            break;
++            return true;
 +        case HV_WIN_CPPC_REG_LOWEST_PERF:
 +            *val = (u64)s->lowest_perf;
-+            break;
++            return true;
 +        case HV_WIN_CPPC_REG_LOWEST_NONLINEAR:
 +            *val = (u64)s->lowest_nonlinear_perf;
-+            break;
++            return true;
 +        case HV_WIN_CPPC_REG_MIN_PERF:
-+            *val = (u64)s->min_perf;
-+            break;
++            *val = (u64)__atomic_load_n(&s->min_perf, __ATOMIC_ACQUIRE);
++            return true;
 +        case HV_WIN_CPPC_REG_MAX_PERF:
-+            *val = (u64)s->max_perf;
-+            break;
++            *val = (u64)__atomic_load_n(&s->max_perf, __ATOMIC_ACQUIRE);
++            return true;
 +        case HV_WIN_CPPC_REG_ENABLE:
-+            *val = (u64)s->enabled;
-+            break;
++            *val = (u64)__atomic_load_n(&s->enabled, __ATOMIC_ACQUIRE);
++            return true;
 +        case HV_WIN_CPPC_REG_PERF_LIMITED: {
 +            bool standby = (ops && ops->is_standby) ? ops->is_standby() : false;
-+            *val = (u64)(s->perf_limited | (standby ? 1u : 0u));
-+            break;
++            u32 pl = __atomic_load_n(&s->perf_limited, __ATOMIC_ACQUIRE);
++            *val = (u64)(pl | (standby ? 1u : 0u));
++            return true;
 +        }
 +        case HV_WIN_CPPC_REG_MAGIC:
 +            *val = (u64)HV_WIN_CPPC_MAGIC;
-+            break;
-+        case HV_WIN_CPPC_REG_LIVE_PSTATE:
-+            *val = (((u64)s->cluster_id) << 16) | (u64)(s->last_pstate & 0xFFFFu);
-+            break;
++            return true;
++        case HV_WIN_CPPC_REG_LIVE_PSTATE: {
++            u32 lp = __atomic_load_n(&cl->live_pstate, __ATOMIC_ACQUIRE);
++            *val = (((u64)s->cluster_id) << 16) | (u64)(lp & 0xFFFFu);
++            return true;
++        }
 +        default:
 +            *val = 0ULL;
-+            break;
++            return true;
 +    }
++}
 +
-+    cppc_unlock(&g_cppc_lock);
++bool hv_win_cppc_mmio_access(u64 addr, u64 *val, bool write, int width)
++{
++    for (u32 tries = 0u; tries < 8u; tries++) {
++        if (hv_win_cppc_mmio_fastpath(addr, val, write, width))
++            return true;
++    }
++    if (!write && val)
++        *val = 0ULL;
 +    return true;
 +}
 +
++/* Boot-CPU async DVFS & counter-anchor tick (~5 ms cadence via CNTPCT_EL0).
++ * Arbitrates dirty clusters, enforces T8132 E<=P7 (2808 MHz) / P<=P18 (4104 MHz) hard cap,
++ * steps hardware CLUSTER_PSTATE by at most +1 step per tick for safe ramp, and updates
++ * the seqlocked counter anchor. */
++void hv_win_cppc_tick(void)
++{
++    if (!__atomic_load_n(&g_cppc_inited, __ATOMIC_ACQUIRE))
++        return;
++
++    const struct hv_win_cppc_ops *ops = cppc_active_ops();
++    u64 freq = (ops && ops->read_cntfrq) ? ops->read_cntfrq() : 24000000ULL;
++    u64 now = (ops && ops->read_cntpct) ? ops->read_cntpct() : 0ULL;
++    u64 min_ticks = cppc_us_to_ticks(HV_WIN_CPPC_TICK_INTERVAL_US, freq);
++
++    if (g_cppc_have_tick && now >= g_cppc_last_tick && (now - g_cppc_last_tick) < min_ticks)
++        return;
++    g_cppc_have_tick = true;
++    g_cppc_last_tick = now;
++
++    bool standby = (ops && ops->is_standby) ? ops->is_standby() : false;
++
++    for (u32 cl_idx = 0u; cl_idx < g_cppc_cluster_count; cl_idx++) {
++        struct hv_win_cppc_cluster *cl = &g_cppc_clusters[cl_idx];
++        if (!cl->valid)
++            continue;
++
++        bool was_dirty = (__atomic_exchange_n(&cl->dirty, 0u, __ATOMIC_ACQ_REL) != 0u);
++        if (!was_dirty) {
++            /* Periodic anchor refresh at current live_mhz (zero hardware MMIO). */
++            cppc_cluster_anchor_update(cl, now, freq, cl->live_mhz, cl->live_pstate);
++            cppc_cluster_mirror_slots(cl_idx, cl);
++            continue;
++        }
++
++        /* Arbitrate cluster target across enabled sibling CPUs. */
++        u32 cluster_mhz = 0u;
++        bool have_active = false;
++        bool any_enabled = false;
++        u32 fallback_mhz = 0u;
++        for (u32 ci = 0u; ci < MAX_CPUS; ci++) {
++            struct hv_win_cppc_cpu_slot *sib = &g_cppc_slots[ci];
++            if (!sib->valid || sib->cluster_idx != cl_idx)
++                continue;
++            if (!__atomic_load_n(&sib->enabled, __ATOMIC_ACQUIRE))
++                continue;
++
++            u32 des = __atomic_load_n(&sib->desired_perf, __ATOMIC_ACQUIRE);
++            u32 min_p = __atomic_load_n(&sib->min_perf, __ATOMIC_ACQUIRE);
++            u32 max_p = __atomic_load_n(&sib->max_perf, __ATOMIC_ACQUIRE);
++            bool dw = __atomic_load_n(&sib->desired_written, __ATOMIC_ACQUIRE);
++            u32 eff = cppc_clamp_effective(des, min_p, max_p, sib->lowest_perf, sib->highest_perf);
++
++            if (!any_enabled || eff > fallback_mhz)
++                fallback_mhz = eff;
++            any_enabled = true;
++
++            if (dw) {
++                if (!have_active || eff > cluster_mhz)
++                    cluster_mhz = eff;
++                have_active = true;
++            } else if (min_p > sib->lowest_perf) {
++                u32 floor_mhz = min_p;
++                if (floor_mhz > max_p)
++                    floor_mhz = max_p;
++                if (floor_mhz > sib->highest_perf)
++                    floor_mhz = sib->highest_perf;
++                if (!have_active || floor_mhz > cluster_mhz)
++                    cluster_mhz = floor_mhz;
++                have_active = true;
++            }
++        }
++
++        if (!any_enabled) {
++            cppc_cluster_anchor_update(cl, now, freq, cl->live_mhz, cl->live_pstate);
++            cppc_cluster_mirror_slots(cl_idx, cl);
++            continue;
++        }
++        if (!have_active)
++            cluster_mhz = fallback_mhz;
++
++        if (standby) {
++            for (u32 ci = 0u; ci < MAX_CPUS; ci++) {
++                struct hv_win_cppc_cpu_slot *sib = &g_cppc_slots[ci];
++                if (sib->valid && sib->cluster_idx == cl_idx)
++                    __atomic_or_fetch(&sib->perf_limited, 1u, __ATOMIC_RELEASE);
++            }
++            cppc_cluster_anchor_update(cl, now, freq, cl->live_mhz, cl->live_pstate);
++            cppc_cluster_mirror_slots(cl_idx, cl);
++            continue;
++        }
++
++        u32 target_pstate =
++            hv_win_cppc_mhz_to_pstate(g_cppc_chip_id, cl->cluster_type, cluster_mhz);
++        u32 safe_cap = cppc_chip_max_safe_pstate(g_cppc_chip_id, cl->cluster_type, cl->max_pstate);
++        if (target_pstate < 1u)
++            target_pstate = 1u;
++        if (target_pstate > safe_cap)
++            target_pstate = safe_cap;
++
++        u32 cur_pstate = cl->live_pstate;
++        if (target_pstate == cur_pstate) {
++            cppc_cluster_anchor_update(cl, now, freq, cl->live_mhz, cur_pstate);
++            cppc_cluster_mirror_slots(cl_idx, cl);
++            continue;
++        }
++
++        /* Safe bounded ramp: step upward by at most +1 P-state per tick; drop in a single step. */
++        u32 step_pstate = (target_pstate > cur_pstate) ? (cur_pstate + 1u) : target_pstate;
++        if (step_pstate > safe_cap)
++            step_pstate = safe_cap;
++
++        if (ops && ops->write_cluster_pstate && cl->cluster_base != 0ULL && cl->hw_ok) {
++            bool ok = ops->write_cluster_pstate(cl->cluster_base, g_cppc_chip_id, step_pstate);
++            u64 now_after = (ops->read_cntpct) ? ops->read_cntpct() : now;
++            if (now_after < now)
++                now_after = now;
++
++            if (ok) {
++                u32 hw_mhz =
++                    hv_win_cppc_pstate_to_mhz(g_cppc_chip_id, cl->cluster_type, step_pstate);
++                cppc_cluster_anchor_update(cl, now_after, freq, hw_mhz, step_pstate);
++                cppc_cluster_mirror_slots(cl_idx, cl);
++                if (step_pstate != target_pstate)
++                    __atomic_store_n(&cl->dirty, 1u, __ATOMIC_RELEASE);
++            } else {
++                u32 actual_pstate = 0u;
++                bool have_actual = (ops->read_cluster_pstate &&
++                                    ops->read_cluster_pstate(cl->cluster_base, &actual_pstate) &&
++                                    actual_pstate > 0u);
++                if (have_actual && actual_pstate > safe_cap)
++                    actual_pstate = safe_cap;
++                u32 final_pstate = have_actual ? actual_pstate : cl->live_pstate;
++                u32 final_mhz =
++                    have_actual
++                        ? hv_win_cppc_pstate_to_mhz(g_cppc_chip_id, cl->cluster_type, final_pstate)
++                        : cl->live_mhz;
++                cppc_cluster_anchor_update(cl, now_after, freq, final_mhz, final_pstate);
++                cppc_cluster_mirror_slots(cl_idx, cl);
++                for (u32 ci = 0u; ci < MAX_CPUS; ci++) {
++                    struct hv_win_cppc_cpu_slot *sib = &g_cppc_slots[ci];
++                    if (sib->valid && sib->cluster_idx == cl_idx)
++                        __atomic_or_fetch(&sib->perf_limited, 1u, __ATOMIC_RELEASE);
++                }
++            }
++        } else {
++            u32 sw_mhz = hv_win_cppc_pstate_to_mhz(g_cppc_chip_id, cl->cluster_type, step_pstate);
++            cppc_cluster_anchor_update(cl, now, freq, sw_mhz, step_pstate);
++            cppc_cluster_mirror_slots(cl_idx, cl);
++            if (step_pstate != target_pstate)
++                __atomic_store_n(&cl->dirty, 1u, __ATOMIC_RELEASE);
++        }
++    }
++}
++
 +#ifndef HV_WIN_HOST_TEST
-+/* Single-threaded BSP hardware probe: verify each cluster's CLUSTER_PSTATE MMIO readability
-+ * ONCE under exc_guard before any SMP guest CPU enters hv_win_cppc_mmio_access(), and cap
-+ * max_hw_pstate from live ADT /arm-io/pmgr voltage-states{1,5}(-sram) entry counts (len / 8). */
++/* Single-threaded BSP hardware probe: verify each cluster's CLUSTER_PSTATE (+0x20020) MMIO
++ * readability ONCE under exc_guard before any SMP guest CPU runs (NEVER reads 0x211e200c8
++ * PLL_FACTOR which SErrors on T8132 PCPU0!), and cap max_hw_pstate to live ADT + T8132
++ * verified safe ceilings (E<=P7 2808 MHz, P<=P18 4104 MHz). */
 +static void cppc_hw_probe_clusters_bsp(u32 chip_id)
 +{
 +    memset(g_cppc_hw_clusters, 0, sizeof(g_cppc_hw_clusters));
 +    g_cppc_hw_cluster_count = 0u;
 +
-+    for (u32 i = 0u; i < MAX_CPUS; i++) {
-+        struct hv_win_cppc_cpu_slot *s = &g_cppc_slots[i];
-+        if (!s->valid || s->cluster_base == 0ULL)
++    for (u32 i = 0u; i < g_cppc_cluster_count; i++) {
++        struct hv_win_cppc_cluster *cl = &g_cppc_clusters[i];
++        if (!cl->valid || cl->cluster_base == 0ULL)
 +            continue;
-+        if (cppc_hw_find_cluster(s->cluster_base) != NULL)
++        if (cppc_hw_find_cluster(cl->cluster_base) != NULL)
 +            continue;
 +        if (g_cppc_hw_cluster_count >= CPPC_MAX_HW_CLUSTERS)
 +            break;
 +
 +        struct cppc_opp_table tbl;
-+        cppc_get_opp_table(chip_id, s->cluster_type, &tbl);
-+        u32 max_hw_p = cppc_adt_query_max_pstate(s->cluster_type, tbl.count);
++        cppc_get_opp_table(chip_id, cl->cluster_type, &tbl);
++        u32 max_hw_p = cppc_adt_query_max_pstate(cl->cluster_type, tbl.count);
++        max_hw_p = cppc_chip_max_safe_pstate(chip_id, cl->cluster_type, max_hw_p);
 +
 +        exc_guard = GUARD_SKIP | GUARD_SILENT;
 +        int prev_exc = exc_count;
-+        u64 reg = read64(s->cluster_base + HV_WIN_CPPC_CLUSTER_PSTATE_OFF);
++        u64 reg = read64(cl->cluster_base + HV_WIN_CPPC_CLUSTER_PSTATE_OFF);
 +        sysop("dsb sy");
 +        sysop("isb");
 +        exc_guard = GUARD_OFF;
 +
 +        bool ok = (exc_count == prev_exc);
-+        struct cppc_hw_cluster *cl = &g_cppc_hw_clusters[g_cppc_hw_cluster_count++];
-+        cl->base = s->cluster_base;
-+        cl->cluster_type = s->cluster_type;
++        struct cppc_hw_cluster *hw = &g_cppc_hw_clusters[g_cppc_hw_cluster_count++];
++        hw->base = cl->cluster_base;
++        hw->cluster_type = cl->cluster_type;
++        hw->hw_ok = ok;
++        hw->max_hw_pstate = max_hw_p;
++        hw->probed_pstate = ok ? (u32)(reg & HV_WIN_CPPC_CLUSTER_PSTATE_DESIRED1) : 0u;
++        hw->probed_raw = ok ? reg : 0ULL;
++
 +        cl->hw_ok = ok;
-+        cl->max_hw_pstate = max_hw_p;
-+        cl->probed_pstate = ok ? (u32)(reg & HV_WIN_CPPC_CLUSTER_PSTATE_DESIRED1) : 0u;
-+        cl->probed_raw = ok ? reg : 0ULL;
++        cl->max_pstate = max_hw_p;
++        if (max_hw_p > 0u && max_hw_p < tbl.count) {
++            u32 cap_mhz = hv_win_cppc_pstate_to_mhz(chip_id, cl->cluster_type, max_hw_p);
++            if (cap_mhz < cl->highest_mhz)
++                cl->highest_mhz = cap_mhz;
++        }
++        if (ok && hw->probed_pstate > 0u) {
++            u32 p = hw->probed_pstate;
++            if (p > max_hw_p)
++                p = max_hw_p;
++            cl->live_pstate = p;
++            cl->live_mhz = hv_win_cppc_pstate_to_mhz(chip_id, cl->cluster_type, p);
++        } else if (chip_id == 0x8132u) {
++            cl->live_pstate = max_hw_p;
++            cl->live_mhz = hv_win_cppc_pstate_to_mhz(chip_id, cl->cluster_type, max_hw_p);
++        }
++        cl->base_ticks = cppc_hw_read_cntpct();
++        cl->base_ref = 0ULL;
++        cl->base_deliv = 0ULL;
 +    }
 +
 +    for (u32 i = 0u; i < MAX_CPUS; i++) {
 +        struct hv_win_cppc_cpu_slot *s = &g_cppc_slots[i];
-+        if (!s->valid)
++        if (!s->valid || s->cluster_idx >= g_cppc_cluster_count)
 +            continue;
-+        const struct cppc_hw_cluster *cl = cppc_hw_find_cluster(s->cluster_base);
-+        if (!cl)
-+            continue;
-+
-+        struct cppc_opp_table tbl;
-+        cppc_get_opp_table(chip_id, s->cluster_type, &tbl);
-+        if (cl->max_hw_pstate > 0u && cl->max_hw_pstate < tbl.count) {
-+            u32 cap_mhz = hv_win_cppc_pstate_to_mhz(chip_id, s->cluster_type, cl->max_hw_pstate);
-+            if (cap_mhz < s->highest_perf) {
-+                s->highest_perf = cap_mhz;
-+                s->max_perf = cap_mhz;
-+                if (s->nominal_perf > cap_mhz)
-+                    s->nominal_perf = cap_mhz;
-+                if (s->lowest_perf > cap_mhz)
-+                    s->lowest_perf = cap_mhz;
-+                if (s->min_perf > cap_mhz)
-+                    s->min_perf = cap_mhz;
-+                if (s->lowest_nonlinear_perf > cap_mhz)
-+                    s->lowest_nonlinear_perf = cap_mhz;
-+            }
++        const struct hv_win_cppc_cluster *cl = &g_cppc_clusters[s->cluster_idx];
++        if (cl->highest_mhz < s->highest_perf) {
++            s->highest_perf = cl->highest_mhz;
++            s->max_perf = cl->highest_mhz;
++            if (s->nominal_perf > cl->highest_mhz)
++                s->nominal_perf = cl->highest_mhz;
++            if (s->lowest_perf > cl->highest_mhz)
++                s->lowest_perf = cl->highest_mhz;
++            if (s->min_perf > cl->highest_mhz)
++                s->min_perf = cl->highest_mhz;
++            if (s->lowest_nonlinear_perf > cl->highest_mhz)
++                s->lowest_nonlinear_perf = cl->highest_mhz;
 +        }
-+        if (cl->hw_ok && cl->probed_pstate > 0u) {
-+            u32 p = cl->probed_pstate;
-+            if (p > cl->max_hw_pstate)
-+                p = cl->max_hw_pstate;
-+            s->last_pstate = p;
-+            s->last_mhz = hv_win_cppc_pstate_to_mhz(chip_id, s->cluster_type, p);
-+            s->desired_perf = s->last_mhz;
-+        }
++        s->last_pstate = cl->live_pstate;
++        s->last_mhz = cl->live_mhz;
++        s->desired_perf = cl->live_mhz;
++        s->last_ticks = cl->base_ticks;
++        s->ref_counter = 0ULL;
++        s->deliv_counter = 0ULL;
 +    }
++
++    __atomic_thread_fence(__ATOMIC_RELEASE);
 +}
 +
 +int hv_win_cppc_init(void)
@@ -19432,13 +19849,13 @@ index 0000000..e11c286
 +        }
 +        const struct hv_win_cppc_cpu_slot *e0 = hv_win_cppc_get_slot(0u);
 +        const struct hv_win_cppc_cpu_slot *last = hv_win_cppc_get_slot(count - 1u);
-+        printf("HV WIN CPPC: v3 4 KiB feedback page active @ 0x%lx (%u CPUs, %u/%u clusters hw_ok, "
-+               "E=P1..P%u %u..%u MHz cur=P%u raw=0x%lx, P=P1..P%u %u..%u MHz cur=P%u raw=0x%lx, nom=%u MHz)\n",
++        printf("HV WIN CPPC: lock-free v3 4 KiB feedback page @ 0x%lx (%u CPUs, %u/%u clusters hw_ok, "
++               "E=P1..P%u %u..%u MHz cur=P%u(%u MHz) raw=0x%lx, P=P1..P%u %u..%u MHz cur=P%u(%u MHz) raw=0x%lx, nom=%u MHz)\n",
 +               (unsigned long)HV_WIN_CPPC_MMIO_BASE, count, ok_clusters, g_cppc_hw_cluster_count,
 +               e_max_p, e0 ? e0->lowest_perf : 0u, e0 ? e0->highest_perf : 0u,
-+               e0 ? e0->last_pstate : 0u, (unsigned long)e_raw, p_max_p,
++               e0 ? e0->last_pstate : 0u, e0 ? e0->last_mhz : 0u, (unsigned long)e_raw, p_max_p,
 +               last ? last->lowest_perf : 0u, last ? last->highest_perf : 0u,
-+               last ? last->last_pstate : 0u, (unsigned long)p_raw,
++               last ? last->last_pstate : 0u, last ? last->last_mhz : 0u, (unsigned long)p_raw,
 +               e0 ? e0->nominal_perf : 0u);
 +    }
 +    return rc;
@@ -19446,10 +19863,10 @@ index 0000000..e11c286
 +#endif
 diff --git a/src/hv/hv_win_cppc.h b/src/hv/hv_win_cppc.h
 new file mode 100644
-index 0000000..cc02288
+index 0000000..775a97d
 --- /dev/null
 +++ b/src/hv/hv_win_cppc.h
-@@ -0,0 +1,145 @@
+@@ -0,0 +1,160 @@
 +/* SPDX-License-Identifier: GPL-2.0-or-later OR MIT */
 +
 +#ifndef HV_WIN_CPPC_H
@@ -19519,6 +19936,12 @@ index 0000000..cc02288
 +#define HV_WIN_CPPC_CLUSTER_PSTATE_BUSY      (1ULL << 31)
 +#define HV_WIN_CPPC_PSTATE_BUSY_TIMEOUT_US   2000u
 +
++/* Lock-free async CPPC tick cadence & verified T8132 (M4) hardware P-state caps */
++#define HV_WIN_CPPC_MAX_CLUSTERS             16u
++#define HV_WIN_CPPC_TICK_INTERVAL_US         5000u /* ~5 ms boot-CPU async DVFS tick */
++#define HV_WIN_CPPC_T8132_MAX_E_PSTATE       7u    /* E <= P7 (2808 MHz); P8=2892 unsafe on M4 */
++#define HV_WIN_CPPC_T8132_MAX_P_PSTATE       18u   /* P <= P18 (4104 MHz); P19/P20 unsafe on M4 */
++
 +struct hv_win_cppc_cpu_cfg {
 +    u32 cpu_id;
 +    u8 die_id;
@@ -19533,6 +19956,7 @@ index 0000000..cc02288
 +    u8 die_id;
 +    u8 cluster_id;
 +    char cluster_type;
++    u32 cluster_idx;
 +    u64 cluster_base;
 +    u32 highest_perf;
 +    u32 nominal_perf;
@@ -19583,8 +20007,16 @@ index 0000000..cc02288
 +u32 hv_win_cppc_pstate_to_mhz(u32 chip_id, char cluster_type, u32 pstate);
 +u32 hv_win_cppc_mhz_to_pstate(u32 chip_id, char cluster_type, u32 mhz);
 +
-+/* Stage-2 MMIO trap handler for IPA [0xF4009000, 0xF400A000). */
++/* Lock-free, non-blocking EL2 Stage-2 Data Abort fast-path for [0xF4009000, 0xF400A000).
++ * Zero bhl, zero spinlocks, zero udelay(), zero printf(), zero hardware CLUSTER_PSTATE MMIO.
++ * Returns true if emulated; returns false if caller should retry (concurrent seqlock write). */
++bool hv_win_cppc_mmio_fastpath(u64 addr, u64 *val, bool write, int width);
++
++/* Stage-2 MMIO trap fallback wrapper for IPA [0xF4009000, 0xF400A000) (delegates to fastpath). */
 +bool hv_win_cppc_mmio_access(u64 addr, u64 *val, bool write, int width);
++
++/* Boot-CPU async DVFS & seqlock counter-anchor tick (throttled to ~5 ms via CNTPCT_EL0). */
++void hv_win_cppc_tick(void);
 +
 +/* Inspect per-CPU CPPC slot state (diagnostics / tests). */
 +const struct hv_win_cppc_cpu_slot *hv_win_cppc_get_slot(u32 cpu_id);
@@ -25643,10 +26075,10 @@ index 0000000..70eda0d
 +#endif /* HV_WIN_PMC_H */
 diff --git a/src/hv/hv_win_psci.c b/src/hv/hv_win_psci.c
 new file mode 100644
-index 0000000..5c72a28
+index 0000000..4dafe8b
 --- /dev/null
 +++ b/src/hv/hv_win_psci.c
-@@ -0,0 +1,1611 @@
+@@ -0,0 +1,1768 @@
 +/* SPDX-License-Identifier: GPL-2.0-or-later OR MIT */
 +
 +#include "hv_win_psci.h"
@@ -25702,6 +26134,7 @@ index 0000000..5c72a28
 +#include "hv_win_ans.h"
 +#include "hv_win_aop.h"
 +#include "hv_win_cam.h"
++#include "hv_win_cppc.h"
 +#include "hv_win_msi.h"
 +#include "hv_win_mtp.h"
 +#include "hv_win_pcie.h"
@@ -25713,9 +26146,11 @@ index 0000000..5c72a28
 +#include "iodev.h"
 +#include "smc.h"
 +#include "smp.h"
++#include "spmi.h"
 +#include "string.h"
 +#include "uartproxy.h"
 +#include "utils.h"
++#include "wdt.h"
 +#include "xnuboot.h"
 +
 +typedef spinlock_t hv_win_psci_lock_t;
@@ -25798,9 +26233,20 @@ index 0000000..5c72a28
 +    return false;
 +}
 +
++u8 hv_win_psci_pmu_shutdown_flag_next(u8 cur, bool power_off)
++{
++    if (power_off)
++        return (u8)(cur | (u8)HV_PSCI_PMU_SHUTDOWN_FLAG_BIT);
++    return (u8)(cur & (u8)~HV_PSCI_PMU_SHUTDOWN_FLAG_BIT);
++}
++
 +#ifndef HV_WIN_HOST_TEST
 +#define HV_PSCI_SMC_KEY(a, b, c, d)                                                                \
 +    ((((u32)(u8)(a)) << 24) | (((u32)(u8)(b)) << 16) | (((u32)(u8)(c)) << 8) | ((u32)(u8)(d)))
++
++#define PMU_SCRPAD_BOOT_STAGE_OFF    0x01u
++#define PMU_SCRPAD_SHUTDOWN_FLAG_OFF 0x0fu
++#define PMU_SHUTDOWN_FLAG_BIT        ((u8)BIT(3))
 +
 +extern u64 hv_cpus_in_guest;
 +extern spinlock_t bhl;
@@ -25814,6 +26260,9 @@ index 0000000..5c72a28
 +static u32 g_saved_disp_bl = 100u;
 +static u32 g_saved_kbd_bl;
 +static bool g_dcp_slept;
++static spmi_dev_t *g_pmu_spmi;
++static u8 g_pmu_sid;
++static u16 g_pmu_leg_scrpad;
 +
 +static int hw_current_cpu(void)
 +{
@@ -25857,31 +26306,103 @@ index 0000000..5c72a28
 +    hv_exit_guest();
 +}
 +
++static void hw_pmu_prepare_power_transition(bool power_off)
++{
++    if (!g_pmu_spmi) {
++        printf("HV WIN PSCI: primary PMU SPMI unavailable; skipping leg_scrpad %s prep\n",
++               power_off ? "power_off" : "reboot");
++        return;
++    }
++
++    /* Upstream Asahi macsmc-reboot.c:204-216:
++     *   - Clear boot_stage (leg_scrpad + 0x01 = 0x00)
++     *   - Set shutdown_flag bit 3 (leg_scrpad + 0x0f |= BIT(3)) for clean power-off,
++     *     or clear bit 3 (&= ~BIT(3)) for reboot. */
++    u16 boot_stage_reg = (u16)(g_pmu_leg_scrpad + PMU_SCRPAD_BOOT_STAGE_OFF);
++    u8 zero = 0x00u;
++    int rc_stage = -1;
++    for (u32 attempt = 0u; attempt < 3u; attempt++) {
++        rc_stage = spmi_ext_write_long(g_pmu_spmi, g_pmu_sid, boot_stage_reg, &zero, 1);
++        if (rc_stage == 0)
++            break;
++        udelay(1000);
++    }
++
++    u16 flag_reg = (u16)(g_pmu_leg_scrpad + PMU_SCRPAD_SHUTDOWN_FLAG_OFF);
++    u8 orig_before = 0u;
++    bool have_orig = false;
++    u8 cur = 0u;
++    u8 target = 0u;
++    u8 after = 0u;
++    int rc_rd = -1;
++    int rc_wr = -1;
++    int rc_ver = -1;
++    for (u32 attempt = 0u; attempt < 3u; attempt++) {
++        rc_rd = spmi_ext_read_long(g_pmu_spmi, g_pmu_sid, flag_reg, &cur, 1);
++        if (rc_rd != 0) {
++            udelay(1000);
++            continue;
++        }
++        if (!have_orig) {
++            orig_before = cur;
++            have_orig = true;
++        }
++        target = hv_win_psci_pmu_shutdown_flag_next(cur, power_off);
++        rc_wr = spmi_ext_write_long(g_pmu_spmi, g_pmu_sid, flag_reg, &target, 1);
++        if (rc_wr != 0) {
++            udelay(1000);
++            continue;
++        }
++        rc_ver = spmi_ext_read_long(g_pmu_spmi, g_pmu_sid, flag_reg, &after, 1);
++        if (rc_ver == 0 && ((after & PMU_SHUTDOWN_FLAG_BIT) == (target & PMU_SHUTDOWN_FLAG_BIT)))
++            break;
++        udelay(1000);
++    }
++
++    printf("HV WIN PSCI: PMU leg_scrpad (%s) sid=0x%x boot_stage@0x%x rc=%d, "
++           "shutdown_flag@0x%x 0x%02x -> 0x%02x (want=0x%02x rd=%d wr=%d ver=%d)\n",
++           power_off ? "power_off" : "reboot", g_pmu_sid, boot_stage_reg, rc_stage, flag_reg,
++           orig_before, after, target, rc_rd, rc_wr, rc_ver);
++}
++
 +static void hw_system_off(void)
 +{
 +    if (hv_win_standalone) {
 +        printf("HV WIN PSCI: SYSTEM_OFF requested by guest (standalone) -> quiescing & powering off\n");
 +        hv_wdt_suspend();
++        wdt_disable();
 +        hv_win_pmc_floor_quiesce();
 +        hv_win_ane_quiesce();
 +        hv_win_cam_quiesce();
 +        hv_win_xhci_quiesce();
 +        hv_win_mtp_quiesce();
 +        hv_win_ans_quiesce();
++        if (aic && g_wake_smc_irq && g_wake_smc_irq < aic->nr_die * aic->max_irq)
++            aic_set_mask((int)g_wake_smc_irq, true);
++        hw_pmu_prepare_power_transition(true);
 +        iodev_console_flush();
 +
 +        smc_dev_t *smc = hv_win_get_shared_smc();
 +        if (smc) {
-+            /* Apple SMC MBSE shutdown sequence (matching Asahi macsmc-reboot.c & m1n1 smc.c):
-+             * key is big-endian FourCC ('M','B','S','E' = 0x4d425345), value is host-LE u32
-+             * copied into smc->shmem: 'offw' (0x6f666677) warning then 'off1' (0x6f666631) cut. */
++            /* Apple SMC NTAP + MBSE shutdown sequence (matching Asahi macsmc-reboot.c):
++             *   1. Drain any stale SMC mailbox replies
++             *   2. Write NTAP = 0 (u8)
++             *   3. Write MBSE = 'offw' (power-off warning), wait 50 ms
++             *   4. Retry MBSE = 'off1' (rail power-off) up to 3x with 100 ms backoff */
 +            u32 mbse_key = HV_PSCI_SMC_KEY('M', 'B', 'S', 'E');
 +            smc_drain(smc);
++            int rc_ntap = smc_write_u8(smc, HV_PSCI_SMC_KEY('N', 'T', 'A', 'P'), 0);
 +            int rc_warn = smc_write_u32(smc, mbse_key, HV_PSCI_SMC_KEY('o', 'f', 'f', 'w'));
 +            udelay(50000);
-+            int rc_off = smc_write_u32(smc, mbse_key, HV_PSCI_SMC_KEY('o', 'f', 'f', '1'));
-+            printf("HV WIN PSCI: SMC MBSE offw=%d off1=%d; awaiting power rail cut\n", rc_warn,
-+                   rc_off);
++            int rc_off = -1;
++            for (u32 attempt = 0u; attempt < 3u; attempt++) {
++                rc_off = smc_write_u32(smc, mbse_key, HV_PSCI_SMC_KEY('o', 'f', 'f', '1'));
++                if (rc_off == 0)
++                    break;
++                udelay(100000);
++            }
++            printf("HV WIN PSCI: SMC NTAP=%d MBSE offw=%d off1=%d; awaiting power rail cut\n",
++                   rc_ntap, rc_warn, rc_off);
 +        } else {
 +            printf("HV WIN PSCI: shared SMC unavailable for SYSTEM_OFF; halting CPU\n");
 +        }
@@ -25919,6 +26440,7 @@ index 0000000..5c72a28
 +        hv_win_xhci_quiesce();
 +        hv_win_mtp_quiesce();
 +        hv_win_ans_quiesce();
++        hw_pmu_prepare_power_transition(false);
 +        printf("HV WIN PSCI: devices quiesced; triggering hardware WDT reboot\n");
 +        flush_and_reboot();
 +    }
@@ -26093,6 +26615,7 @@ index 0000000..5c72a28
 +                        spin_lock(&bhl);
 +                        hv_win_mtp_tick();
 +                        hv_win_aop_poll();
++                        hv_win_cppc_tick();
 +                        if (hv_win_has_usb_tether()) {
 +                            hv_win_vuart_poll();
 +                            hv_win_maybe_emit_heartbeat(mrs(ELR_EL2));
@@ -27189,6 +27712,72 @@ index 0000000..5c72a28
 +        }
 +    }
 +
++    if (g_pmu_spmi) {
++        spmi_shutdown(g_pmu_spmi);
++        g_pmu_spmi = NULL;
++    }
++    g_pmu_sid = 0u;
++    g_pmu_leg_scrpad = 0u;
++
++    int arm_io = adt_path_offset(adt, "/arm-io");
++    if (arm_io >= 0) {
++        int bus_node = arm_io;
++        ADT_FOREACH_CHILD(adt, bus_node)
++        {
++            if (g_pmu_spmi)
++                break;
++            const char *bus_name = adt_get_name(adt, bus_node);
++            if (!bus_name)
++                continue;
++            if (strncmp(bus_name, "nub-spmi", 8) != 0 && strncmp(bus_name, "spmi", 4) != 0)
++                continue;
++
++            int pmu_node = bus_node;
++            ADT_FOREACH_CHILD(adt, pmu_node)
++            {
++                if (!adt_is_compatible(adt, pmu_node, "pmu,spmi") &&
++                    !adt_is_compatible(adt, pmu_node, "pmu,d2422") &&
++                    !adt_is_compatible(adt, pmu_node, "pmu,d2449"))
++                    continue;
++
++                u32 is_primary = 0u;
++                if (ADT_GETPROP(adt, pmu_node, "is-primary", &is_primary) < 0 || is_primary != 1u)
++                    continue;
++
++                u32 reg_len = 0u;
++                const void *reg_prop = adt_getprop(adt, pmu_node, "reg", &reg_len);
++                if (!reg_prop || reg_len < sizeof(u32))
++                    continue;
++                u32 sid = 0u;
++                memcpy(&sid, reg_prop, sizeof(sid));
++                if (sid > 0xfu)
++                    continue;
++
++                u32 scrpad = 0u;
++                if (ADT_GETPROP(adt, pmu_node, "info-leg_scrpad", &scrpad) < 0 ||
++                    scrpad > (0xffffu - 0x0fu))
++                    continue;
++
++                char bus_path[64];
++                int n = snprintf(bus_path, sizeof(bus_path), "/arm-io/%s", bus_name);
++                if (n < 0 || (size_t)n >= sizeof(bus_path))
++                    continue;
++
++                spmi_dev_t *spmi = spmi_init(bus_path);
++                if (!spmi)
++                    continue;
++
++                g_pmu_spmi = spmi;
++                g_pmu_sid = (u8)sid;
++                g_pmu_leg_scrpad = (u16)scrpad;
++                const char *pmu_name = adt_get_name(adt, pmu_node);
++                printf("HV WIN PSCI: primary PMU /arm-io/%s/%s sid=0x%x leg_scrpad=0x%x\n",
++                       bus_name, pmu_name ? pmu_name : "pmu", g_pmu_sid, g_pmu_leg_scrpad);
++                break;
++            }
++        }
++    }
++
 +    printf("HV WIN PSCI: chip 0x%x -> %u CPUs (%uE + %uP) in %u cluster(s), cpu_start_off=0x%lx "
 +           "(wake_dc=%u wake_smc=%u)\n",
 +           g_topo.chip_id, g_topo.num_cpus, g_topo.num_e_cores, g_topo.num_p_cores,
@@ -27260,10 +27849,10 @@ index 0000000..5c72a28
 +#endif
 diff --git a/src/hv/hv_win_psci.h b/src/hv/hv_win_psci.h
 new file mode 100644
-index 0000000..bef8e4c
+index 0000000..57623e3
 --- /dev/null
 +++ b/src/hv/hv_win_psci.h
-@@ -0,0 +1,257 @@
+@@ -0,0 +1,265 @@
 +/* SPDX-License-Identifier: GPL-2.0-or-later OR MIT */
 +
 +#ifndef HV_WIN_PSCI_H
@@ -27377,6 +27966,11 @@ index 0000000..bef8e4c
 +#define HV_PSCI_WAKE_IRQ_PTIMER      30u  /* Architectural physical timer PPI */
 +#define HV_PSCI_WAKE_IRQ_SMC         502u /* T8112 SMC I2A recv-not-empty (irqs[3], NOT 499!) */
 +#define HV_PSCI_WAKE_IRQ_DOCKCHANNEL 850u /* Apple DockChannel keyboard / trackpad IRQ */
++
++/* Apple primary PMU legacy scratchpad offsets & shutdown flag bit (Asahi macsmc-reboot.c) */
++#define HV_PSCI_PMU_SCRPAD_BOOT_STAGE_OFF    0x01u
++#define HV_PSCI_PMU_SCRPAD_SHUTDOWN_FLAG_OFF 0x0fu
++#define HV_PSCI_PMU_SHUTDOWN_FLAG_BIT        (1u << 3) /* 0x08 */
 +
 +/* Limits: supports up to M2/M4 Ultra multi-die topologies */
 +#define HV_WIN_PSCI_MAX_CLUSTERS 16u
@@ -27509,6 +28103,9 @@ index 0000000..bef8e4c
 +bool hv_win_psci_should_use_deep_wfi(bool cyc_ovrd_safe, bool in_standby, u32 wait_mode,
 +                                     u32 power_state);
 +
++/* Pure-C helper: update PMU leg_scrpad shutdown_flag bit 3 (set on power-off, clear on reboot). */
++u8 hv_win_psci_pmu_shutdown_flag_next(u8 cur, bool power_off);
++
 +/* Query the most recent warm-resume context produced by CPU_SUSPEND(power-down) or SYSTEM_SUSPEND. */
 +const struct hv_win_psci_resume_ctx *hv_win_psci_get_last_resume(void);
 +
@@ -27523,10 +28120,10 @@ index 0000000..bef8e4c
 +#endif /* HV_WIN_PSCI_H */
 diff --git a/src/hv/hv_win_sleep.c b/src/hv/hv_win_sleep.c
 new file mode 100644
-index 0000000..4b42e17
+index 0000000..f9461a1
 --- /dev/null
 +++ b/src/hv/hv_win_sleep.c
-@@ -0,0 +1,647 @@
+@@ -0,0 +1,650 @@
 +/* SPDX-License-Identifier: GPL-2.0-or-later OR MIT */
 +
 +#include "hv_win_sleep.h"
@@ -27871,11 +28468,14 @@ index 0000000..4b42e17
 +{
 +    if (is_external)
 +        return false;
-+    if (!os_fw_ge_v15)
-+        return true;
-+    /* M4 family (T8132 / T6040 / T6041) ships on macOS 15+ and supports clean
-+     * display_shutdown(DCP_SLEEP) + display_start_dcp()/DCP_QUIESCED wake on internal panels. */
-+    return chip_id == 0x8132u || chip_id == 0x6040u || chip_id == 0x6041u;
++    if (os_fw_ge_v15) {
++        /* macOS 15+ (Sequoia/Tahoe), including M4 family (0x8132 / 0x6040 / 0x6041) in GOP
++         * fallback mode: display_configure() is a no-op so display_start_dcp() + DCP_SLEEP
++         * causes black-screen or hang on wake. Keep panel blanking in SW/backlight only. */
++        (void)chip_id;
++        return false;
++    }
++    return true;
 +}
 +
 +bool hv_win_sleep_is_standby(void)
@@ -33915,10 +34515,10 @@ index 0000000..d35d40d
 +#endif /* HV_WIN_TPM_H */
 diff --git a/src/hv/hv_win_vgic.c b/src/hv/hv_win_vgic.c
 new file mode 100644
-index 0000000..e5a0504
+index 0000000..66932f6
 --- /dev/null
 +++ b/src/hv/hv_win_vgic.c
-@@ -0,0 +1,3242 @@
+@@ -0,0 +1,3255 @@
 +/* SPDX-License-Identifier: GPL-2.0-or-later OR MIT */
 +
 +#include "hv_win_vgic.h"
@@ -36234,6 +36834,17 @@ index 0000000..e5a0504
 +        vcpu_update_direct_hcr(cpu);
 +}
 +
++static u32 g_vgic_last_aic_irq = 0u;
++static u32 g_vgic_last_vintid = 0u;
++
++void hv_win_vgic_get_last_aic_irq(u32 *aic_out, u32 *vintid_out)
++{
++    if (aic_out)
++        *aic_out = __atomic_load_n(&g_vgic_last_aic_irq, __ATOMIC_RELAXED);
++    if (vintid_out)
++        *vintid_out = __atomic_load_n(&g_vgic_last_vintid, __ATOMIC_RELAXED);
++}
++
 +void hv_win_vgic_deliver_aic_irq(int cpu, u32 aic_irq)
 +{
 +    if (!g_vgic.inited || cpu < 0 || (u32)cpu >= g_vgic.num_cpus)
@@ -36241,6 +36852,8 @@ index 0000000..e5a0504
 +
 +    const struct hv_win_vgic_ops *ops = active_ops();
 +    u32 vintid = hv_win_msi_aic_to_guest(aic_irq);
++    __atomic_store_n(&g_vgic_last_aic_irq, aic_irq, __ATOMIC_RELAXED);
++    __atomic_store_n(&g_vgic_last_vintid, vintid, __ATOMIC_RELAXED);
 +
 +    if (vintid == 0) {
 +        /* Unmapped high AIC3 IRQ: mask physical line so it cannot storm EL2. */
@@ -37163,10 +37776,10 @@ index 0000000..e5a0504
 +#endif
 diff --git a/src/hv/hv_win_vgic.h b/src/hv/hv_win_vgic.h
 new file mode 100644
-index 0000000..4087bf9
+index 0000000..64a8fd1
 --- /dev/null
 +++ b/src/hv/hv_win_vgic.h
-@@ -0,0 +1,342 @@
+@@ -0,0 +1,343 @@
 +/* SPDX-License-Identifier: GPL-2.0-or-later OR MIT */
 +
 +#ifndef HV_WIN_VGIC_H
@@ -37478,6 +38091,7 @@ index 0000000..4087bf9
 +void hv_win_vgic_drain_pending(int cpu);
 +void hv_win_vgic_drain_sgis(int cpu);
 +void hv_win_vgic_deliver_aic_irq(int cpu, u32 aic_irq);
++void hv_win_vgic_get_last_aic_irq(u32 *aic_out, u32 *vintid_out);
 +void hv_win_vgic_pulse_virtual_spi(u32 vintid);
 +u32 hv_win_vgic_do_iar1(int cpu);
 +void hv_win_vgic_do_eoir1(int cpu, u64 reg);
@@ -42620,10 +43234,127 @@ index 9b561fa..6de4d37 100644
  
  bool rtkit_can_recv(rtkit_dev_t *rtk);
 diff --git a/src/smc.c b/src/smc.c
-index 142ce67..cf2fb8d 100644
+index 142ce67..165698b 100644
 --- a/src/smc.c
 +++ b/src/smc.c
-@@ -170,6 +170,31 @@ out_free:
+@@ -1,12 +1,13 @@
+ /* SPDX-License-Identifier: GPL-2.0-or-later */
+ 
+-#include "assert.h"
+ #include "malloc.h"
+ #include "smc.h"
+ #include "string.h"
+ #include "types.h"
+ #include "utils.h"
+ 
++#define SMC_CMD_TIMEOUT_US 500000u
++
+ #define SMC_READ_KEY         0x10
+ #define SMC_WRITE_KEY        0x11
+ #define SMC_GET_KEY_BY_INDEX 0x12
+@@ -57,13 +58,18 @@ static void smc_handle_msg(smc_dev_t *smc, u64 msg)
+     }
+ }
+ 
+-static int smc_work(smc_dev_t *smc)
++static int smc_work(smc_dev_t *smc, u64 deadline)
+ {
+     int ret;
+     struct rtkit_message msg;
+ 
+-    while ((ret = rtkit_recv(smc->rtkit, &msg)) == 0)
+-        ;
++    while ((ret = rtkit_recv(smc->rtkit, &msg)) == 0) {
++        if (timeout_expired(deadline)) {
++            printf("SMC: timeout waiting for reply\n");
++            return -1;
++        }
++        udelay(10);
++    }
+ 
+     if (ret < 0) {
+         printf("SMC: rtkit_recv failed!\n");
+@@ -80,27 +86,52 @@ static int smc_work(smc_dev_t *smc)
+     return 0;
+ }
+ 
+-static void smc_send(smc_dev_t *smc, u64 message)
++static bool smc_send(smc_dev_t *smc, u64 message)
+ {
+     struct rtkit_message msg;
+ 
+     msg.ep = SMC_ENDPOINT;
+     msg.msg = message;
+ 
+-    rtkit_send(smc->rtkit, &msg);
++    if (!rtkit_send(smc->rtkit, &msg)) {
++        printf("SMC: rtkit_send failed!\n");
++        return false;
++    }
++    return true;
+ }
+ 
+ static int smc_cmd(smc_dev_t *smc, u64 message)
+ {
++    if (!smc || !smc->rtkit || !smc->shmem)
++        return -1;
++
+     u8 id = smc->msgid++ & 0xF;
+-    assert(!smc->outstanding[id]);
++    if (smc->outstanding[id]) {
++        printf("SMC: smc_cmd[0x%x] slot still outstanding\n", id);
++        return -1;
++    }
+     smc->outstanding[id] = true;
+ 
+     message |= FIELD_PREP(SMC_MSG_ID, id);
+ 
+-    smc_send(smc, message);
+-    while (smc->outstanding[id])
+-        smc_work(smc);
++    if (!smc_send(smc, message)) {
++        smc->outstanding[id] = false;
++        return -1;
++    }
++
++    u64 deadline = timeout_calculate(SMC_CMD_TIMEOUT_US);
++    while (smc->outstanding[id]) {
++        int wret = smc_work(smc, deadline);
++        if (wret < 0) {
++            smc->outstanding[id] = false;
++            return wret;
++        }
++        if (smc->outstanding[id] && timeout_expired(deadline)) {
++            printf("SMC: smc_cmd[0x%x] timed out\n", id);
++            smc->outstanding[id] = false;
++            return -1;
++        }
++    }
+ 
+     u64 result = smc->ret[id];
+     u32 ret = FIELD_GET(SMC_RESULT_RESULT, result);
+@@ -151,12 +182,18 @@ smc_dev_t *smc_init(void)
+     u64 initialize =
+         FIELD_PREP(SMC_MSG_TYPE, SMC_INITIALIZE) | FIELD_PREP(SMC_MSG_ID, smc->msgid++);
+ 
+-    smc_send(smc, initialize);
++    if (!smc_send(smc, initialize))
++        goto out_rtkit;
+ 
++    u64 init_deadline = timeout_calculate(SMC_CMD_TIMEOUT_US);
+     while (!smc->shmem) {
+-        int ret = smc_work(smc);
++        int ret = smc_work(smc, init_deadline);
+         if (ret < 0)
+             goto out_rtkit;
++        if (!smc->shmem && timeout_expired(init_deadline)) {
++            printf("SMC: timed out waiting for shmem\n");
++            goto out_rtkit;
++        }
+     }
+ 
+     return smc;
+@@ -170,9 +207,54 @@ out_free:
      return NULL;
  }
  
@@ -42652,16 +43383,42 @@ index 142ce67..cf2fb8d 100644
 +    return drained;
 +}
 +
++int smc_write_u8(smc_dev_t *smc, u32 key, u8 value)
++{
++    if (!smc || !smc->shmem)
++        return -1;
++
++    write8((uintptr_t)smc->shmem, value);
++    sysop("dsb sy");
++
++    u64 msg = FIELD_PREP(SMC_MSG_TYPE, SMC_WRITE_KEY);
++    msg |= FIELD_PREP(SMC_WRITE_KEY_SIZE, sizeof(value));
++    msg |= FIELD_PREP(SMC_WRITE_KEY_KEY, key);
++
++    return smc_cmd(smc, msg);
++}
++
  int smc_write_u32(smc_dev_t *smc, u32 key, u32 value)
  {
-     memcpy(smc->shmem, &value, sizeof(value));
+-    memcpy(smc->shmem, &value, sizeof(value));
++    if (!smc || !smc->shmem)
++        return -1;
++
++    write32((uintptr_t)smc->shmem, value);
++    sysop("dsb sy");
++
+     u64 msg = FIELD_PREP(SMC_MSG_TYPE, SMC_WRITE_KEY);
+     msg |= FIELD_PREP(SMC_WRITE_KEY_SIZE, sizeof(value));
+     msg |= FIELD_PREP(SMC_WRITE_KEY_KEY, key);
 diff --git a/src/smc.h b/src/smc.h
-index 4b95794..aae4fd8 100644
+index 4b95794..162bd46 100644
 --- a/src/smc.h
 +++ b/src/smc.h
-@@ -10,6 +10,8 @@
+@@ -9,7 +9,10 @@
+ 
  typedef struct smc_dev smc_dev_t;
  
++int smc_write_u8(smc_dev_t *smc, u32 key, u8 value);
  int smc_write_u32(smc_dev_t *smc, u32 key, u32 value);
 +u64 smc_get_shmem(smc_dev_t *smc);
 +u32 smc_drain(smc_dev_t *smc);
@@ -48973,10 +49730,10 @@ index 0000000..ef4e579
 +}
 diff --git a/tests/test_hv_win_wave32.c b/tests/test_hv_win_wave32.c
 new file mode 100644
-index 0000000..219ebd2
+index 0000000..7930aea
 --- /dev/null
 +++ b/tests/test_hv_win_wave32.c
-@@ -0,0 +1,2772 @@
+@@ -0,0 +1,2970 @@
 +/* SPDX-License-Identifier: GPL-2.0-or-later OR MIT */
 +/*
 + * Wave 32 EL2 Host Unit Tests:
@@ -49407,34 +50164,59 @@ index 0000000..219ebd2
 +    CHECK(ref4 == 10000ULL * 2424ULL);
 +    CHECK(del4 == 10000ULL * 3324ULL); /* 3.32 GHz! */
 +
-+    /* 3. Write DesiredPerf = 3492 on P-core CPU 4 -> switches to P17 (3492 MHz), animates 3.49 GHz */
++    /* 3. Write DesiredPerf = 3492 on P-core CPU 4:
++     *    Lock-free fast-path MUST NOT write HW immediately; boot-CPU hv_win_cppc_tick()
++     *    steps P15 -> P16 (tick 1) -> P17 (tick 2, +5 ms) and animates 3.49 GHz! */
++    u32 writes_before_des = g_cm.write_count;
 +    v = 3492ULL;
-+    CHECK(hv_win_cppc_mmio_access(cpu4 + HV_WIN_CPPC_REG_DESIRED_PERF, &v, true, 2));
++    CHECK(hv_win_cppc_mmio_fastpath(cpu4 + HV_WIN_CPPC_REG_DESIRED_PERF, &v, true, 2));
++    CHECK(g_cm.write_count == writes_before_des); /* ZERO HW MMIO in Data Abort fast-path! */
++    CHECK(g_cm.p_pstate == 15u);
++    hv_win_cppc_tick();
++    CHECK(g_cm.p_pstate == 16u); /* +1 safe ramp step on tick 1 */
++    /* < 5 ms throttle: advancing only 1 ms must not trigger another tick */
++    g_cm.ticks += 24000ULL;
++    hv_win_cppc_tick();
++    CHECK(g_cm.p_pstate == 16u);
++    /* Remaining 4 ms completes 5 ms cadence -> steps P16 -> P17 (3492 MHz) */
++    g_cm.ticks += 96000ULL;
++    hv_win_cppc_tick();
 +    CHECK(g_cm.p_pstate == 17u);
-+    g_cm.ticks += 240000ULL; /* another 10,000 us */
++    u64 ref4_base = 0ULL, del4_base = 0ULL;
++    CHECK(hv_win_cppc_mmio_fastpath(cpu4 + HV_WIN_CPPC_REG_REF_COUNTER, &ref4_base, false, 3));
++    CHECK(hv_win_cppc_mmio_fastpath(cpu4 + HV_WIN_CPPC_REG_DELIV_COUNTER, &del4_base, false, 3));
++    g_cm.ticks += 240000ULL; /* another 10,000 us at P17 (3492 MHz) */
 +    u64 ref4_b = 0ULL, del4_b = 0ULL;
-+    CHECK(hv_win_cppc_mmio_access(cpu4 + HV_WIN_CPPC_REG_REF_COUNTER, &ref4_b, false, 3));
-+    CHECK(hv_win_cppc_mmio_access(cpu4 + HV_WIN_CPPC_REG_DELIV_COUNTER, &del4_b, false, 3));
-+    CHECK((ref4_b - ref4) == 10000ULL * 2424ULL);
-+    CHECK((del4_b - del4) == 10000ULL * 3492ULL); /* 3.49 GHz! */
++    CHECK(hv_win_cppc_mmio_fastpath(cpu4 + HV_WIN_CPPC_REG_REF_COUNTER, &ref4_b, false, 3));
++    CHECK(hv_win_cppc_mmio_fastpath(cpu4 + HV_WIN_CPPC_REG_DELIV_COUNTER, &del4_b, false, 3));
++    CHECK((ref4_b - ref4_base) == 10000ULL * 2424ULL);
++    CHECK((del4_b - del4_base) == 10000ULL * 3492ULL); /* 3.49 GHz! */
 +
 +    /* 3b. Cluster-wide max(DesiredPerf) arbitration: idle sibling P-core CPU 5 asking for 660 MHz
 +     *     must NOT downclock busy sibling CPU 4 (3492 MHz); once CPU 4 also drops to 660 MHz,
-+     *     the shared P-cluster drops cleanly to P1 (660 MHz) and integrates both siblings! */
++     *     the next 5 ms tick drops P-cluster cleanly to P1 (660 MHz) in 1 step! */
 +    u64 cpu5 = HV_WIN_CPPC_MMIO_BASE + 5u * HV_WIN_CPPC_CPU_STRIDE;
 +    v = 660ULL;
 +    CHECK(hv_win_cppc_mmio_access(cpu5 + HV_WIN_CPPC_REG_DESIRED_PERF, &v, true, 2));
++    hv_win_cppc_tick();
 +    CHECK(g_cm.p_pstate == 17u); /* CPU 4 still requests 3492 MHz -> cluster stays at P17 */
 +    v = 660ULL;
 +    CHECK(hv_win_cppc_mmio_access(cpu4 + HV_WIN_CPPC_REG_DESIRED_PERF, &v, true, 2));
++    g_cm.ticks += 120000ULL; /* +5 ms cadence */
++    hv_win_cppc_tick();
 +    CHECK(g_cm.p_pstate == 1u); /* All P-cores <= 660 MHz -> cluster drops to P1 (660 MHz) */
++    CHECK(hv_win_cppc_mmio_access(cpu4 + HV_WIN_CPPC_REG_DELIV_COUNTER, &del4_b, false, 3));
 +    g_cm.ticks += 240000ULL;    /* 10,000 us @ 660 MHz */
 +    u64 del4_c = 0ULL;
 +    CHECK(hv_win_cppc_mmio_access(cpu4 + HV_WIN_CPPC_REG_DELIV_COUNTER, &del4_c, false, 3));
 +    CHECK((del4_c - del4_b) == 10000ULL * 660ULL);
-+    /* Restore CPU 4 to P17 for split-read check below */
++    /* Restore CPU 4 to P17 via async +1 steps for split-read check below */
 +    v = 3492ULL;
 +    CHECK(hv_win_cppc_mmio_access(cpu4 + HV_WIN_CPPC_REG_DESIRED_PERF, &v, true, 2));
++    for (u32 step = 0u; step < 16u; step++) {
++        g_cm.ticks += 120000ULL;
++        hv_win_cppc_tick();
++    }
 +    CHECK(g_cm.p_pstate == 17u);
 +    CHECK(hv_win_cppc_mmio_access(cpu4 + HV_WIN_CPPC_REG_DELIV_COUNTER, &del4_b, false, 3));
 +
@@ -49449,6 +50231,8 @@ index 0000000..219ebd2
 +    u32 writes_before = g_cm.write_count;
 +    v = 2424ULL;
 +    CHECK(hv_win_cppc_mmio_access(cpu0 + HV_WIN_CPPC_REG_DESIRED_PERF, &v, true, 2));
++    g_cm.ticks += 120000ULL;
++    hv_win_cppc_tick();
 +    CHECK(g_cm.write_count == writes_before);
 +    CHECK(hv_win_cppc_mmio_access(cpu0 + HV_WIN_CPPC_REG_PERF_LIMITED, &v, false, 2) && v == 1ULL);
 +
@@ -49679,6 +50463,7 @@ index 0000000..219ebd2
 + * M4 Family (T8132 / T6040 / T6041) CPPC, MSI Reservations & Camera Remap Tests
 + * ============================================================================ */
 +struct cppc_m4_mock_env {
++    u64 ticks;
 +    u32 pstate[3];
 +    u32 last_chip_id;
 +    u32 writes;
@@ -49705,7 +50490,7 @@ index 0000000..219ebd2
 +        if (base == (HV_WIN_CPPC_CLUSTER_BASE_DEFAULT + ((u64)cl << 24))) {
 +            u32 max_p;
 +            if (chip_id == 0x8132u)
-+                max_p = (cl == 0u) ? 8u : 20u;
++                max_p = (cl == 0u) ? HV_WIN_CPPC_T8132_MAX_E_PSTATE : HV_WIN_CPPC_T8132_MAX_P_PSTATE;
 +            else
 +                max_p = (cl == 0u) ? 10u : 17u;
 +            CHECK(pstate >= 1u && pstate <= max_p);
@@ -49717,7 +50502,7 @@ index 0000000..219ebd2
 +    return false;
 +}
 +
-+static u64 m4_read_cntpct(void) { return 24000000ULL; }
++static u64 m4_read_cntpct(void) { return g_m4_cm.ticks; }
 +static u64 m4_read_cntfrq(void) { return 24000000ULL; }
 +static bool m4_is_standby(void) { return false; }
 +
@@ -49741,6 +50526,7 @@ index 0000000..219ebd2
 +    }
 +    hv_win_cppc_set_ops(&g_m4_cm_ops);
 +    memset(&g_m4_cm, 0, sizeof(g_m4_cm));
++    g_m4_cm.ticks = 24000000ULL;
 +    g_m4_cm.pstate[0] = 1u;
 +    g_m4_cm.pstate[1] = 1u;
 +
@@ -49749,9 +50535,9 @@ index 0000000..219ebd2
 +    CHECK(hv_win_cppc_get_slot(4u)->lowest_perf == 702u);
 +    CHECK(hv_win_cppc_get_slot(4u)->highest_perf == 3504u);
 +
-+    /* 2. T8132 (M4 Mac16,13 live ADT voltage-states{1,5}-sram): 10-core 6E + 4P
-+     *    E: P1..P8 (900..2892 MHz, nonlinear=1476, nom=2892)
-+     *    P: P1..P20 (912..4464 MHz, nonlinear=1800, nom=2892) */
++    /* 2. T8132 (M4 Mac16,13 verified safe ceilings): 10-core 6E + 4P
++     *    E: P1..P7  (900..2808 MHz, nonlinear=1476, nom=2808; P8 hard-capped off)
++     *    P: P1..P18 (912..4104 MHz, nonlinear=1800, nom=2808; P19/P20 hard-capped off) */
 +    struct hv_win_cppc_cpu_cfg t8132_cpus[10];
 +    for (u32 i = 0u; i < 10u; i++) {
 +        memset(&t8132_cpus[i], 0, sizeof(t8132_cpus[i]));
@@ -49760,6 +50546,7 @@ index 0000000..219ebd2
 +        t8132_cpus[i].cluster_type = (i < 6u) ? 'E' : 'P';
 +    }
 +    memset(&g_m4_cm, 0, sizeof(g_m4_cm));
++    g_m4_cm.ticks = 24000000ULL;
 +    g_m4_cm.pstate[0] = 1u;
 +    g_m4_cm.pstate[1] = 1u;
 +    CHECK(hv_win_cppc_init_topology(0x8132u, t8132_cpus, 10u) == 0);
@@ -49770,43 +50557,57 @@ index 0000000..219ebd2
 +    CHECK(t8132_e->cluster_base == 0x210E00000ULL);
 +    CHECK(t8132_p->cluster_base == 0x211E00000ULL);
 +    CHECK(t8132_e->lowest_perf == 900u && t8132_e->lowest_nonlinear_perf == 1476u &&
-+          t8132_e->nominal_perf == 2892u && t8132_e->highest_perf == 2892u);
++          t8132_e->nominal_perf == 2808u && t8132_e->highest_perf == 2808u);
 +    CHECK(t8132_p->lowest_perf == 912u && t8132_p->lowest_nonlinear_perf == 1800u &&
-+          t8132_p->nominal_perf == 2892u && t8132_p->highest_perf == 4464u);
++          t8132_p->nominal_perf == 2808u && t8132_p->highest_perf == 4104u);
 +    CHECK(hv_win_cppc_pstate_to_mhz(0x8132u, 'E', 1u) == 900u);
 +    CHECK(hv_win_cppc_pstate_to_mhz(0x8132u, 'E', 3u) == 1476u);
-+    CHECK(hv_win_cppc_pstate_to_mhz(0x8132u, 'E', 8u) == 2892u);
-+    CHECK(hv_win_cppc_pstate_to_mhz(0x8132u, 'E', 9u) == 2892u);
-+    CHECK(hv_win_cppc_mhz_to_pstate(0x8132u, 'E', 2892u) == 8u);
-+    CHECK(hv_win_cppc_mhz_to_pstate(0x8132u, 'E', 9999u) == 8u);
++    CHECK(hv_win_cppc_pstate_to_mhz(0x8132u, 'E', 7u) == 2808u);
++    CHECK(hv_win_cppc_pstate_to_mhz(0x8132u, 'E', 8u) == 2808u);
++    CHECK(hv_win_cppc_mhz_to_pstate(0x8132u, 'E', 2808u) == 7u);
++    CHECK(hv_win_cppc_mhz_to_pstate(0x8132u, 'E', 2892u) == 7u);
++    CHECK(hv_win_cppc_mhz_to_pstate(0x8132u, 'E', 9999u) == 7u);
 +    CHECK(hv_win_cppc_pstate_to_mhz(0x8132u, 'P', 1u) == 912u);
 +    CHECK(hv_win_cppc_pstate_to_mhz(0x8132u, 'P', 4u) == 1800u);
-+    CHECK(hv_win_cppc_pstate_to_mhz(0x8132u, 'P', 19u) == 4416u);
-+    CHECK(hv_win_cppc_pstate_to_mhz(0x8132u, 'P', 20u) == 4464u);
-+    CHECK(hv_win_cppc_mhz_to_pstate(0x8132u, 'P', 4464u) == 20u);
++    CHECK(hv_win_cppc_pstate_to_mhz(0x8132u, 'P', 18u) == 4104u);
++    CHECK(hv_win_cppc_pstate_to_mhz(0x8132u, 'P', 19u) == 4104u);
++    CHECK(hv_win_cppc_pstate_to_mhz(0x8132u, 'P', 20u) == 4104u);
++    CHECK(hv_win_cppc_mhz_to_pstate(0x8132u, 'P', 4104u) == 18u);
++    CHECK(hv_win_cppc_mhz_to_pstate(0x8132u, 'P', 4464u) == 18u);
 +
-+    /* Verify DESIRED_PERF clamping & DESIRED1 write bounds on T8132 (E: P1..P8, P: P1..P20) */
++    /* Verify DESIRED_PERF clamping & async tick hard cap on T8132 (E: P1..P7, P: P1..P18) */
 +    u64 v = 100ULL;
 +    CHECK(hv_win_cppc_mmio_access(HV_WIN_CPPC_MMIO_BASE + 0u * HV_WIN_CPPC_CPU_STRIDE +
 +                                      HV_WIN_CPPC_REG_DESIRED_PERF,
 +                                  &v, true, 2));
++    hv_win_cppc_tick();
 +    CHECK(g_m4_cm.pstate[0] == 1u && hv_win_cppc_get_slot(0u)->desired_perf == 900u);
 +    v = 9999ULL;
 +    CHECK(hv_win_cppc_mmio_access(HV_WIN_CPPC_MMIO_BASE + 0u * HV_WIN_CPPC_CPU_STRIDE +
 +                                      HV_WIN_CPPC_REG_DESIRED_PERF,
 +                                  &v, true, 2));
-+    CHECK(g_m4_cm.pstate[0] == 8u && hv_win_cppc_get_slot(0u)->desired_perf == 2892u);
++    for (u32 step = 0u; step < 10u; step++) {
++        g_m4_cm.ticks += 120000ULL;
++        hv_win_cppc_tick();
++    }
++    CHECK(g_m4_cm.pstate[0] == 7u && hv_win_cppc_get_slot(0u)->desired_perf == 2808u);
 +
 +    v = 100ULL;
 +    CHECK(hv_win_cppc_mmio_access(HV_WIN_CPPC_MMIO_BASE + 6u * HV_WIN_CPPC_CPU_STRIDE +
 +                                      HV_WIN_CPPC_REG_DESIRED_PERF,
 +                                  &v, true, 2));
++    g_m4_cm.ticks += 120000ULL;
++    hv_win_cppc_tick();
 +    CHECK(g_m4_cm.pstate[1] == 1u && hv_win_cppc_get_slot(6u)->desired_perf == 912u);
 +    v = 9999ULL;
 +    CHECK(hv_win_cppc_mmio_access(HV_WIN_CPPC_MMIO_BASE + 6u * HV_WIN_CPPC_CPU_STRIDE +
 +                                      HV_WIN_CPPC_REG_DESIRED_PERF,
 +                                  &v, true, 2));
-+    CHECK(g_m4_cm.pstate[1] == 20u && hv_win_cppc_get_slot(6u)->desired_perf == 4464u);
++    for (u32 step = 0u; step < 20u; step++) {
++        g_m4_cm.ticks += 120000ULL;
++        hv_win_cppc_tick();
++    }
++    CHECK(g_m4_cm.pstate[1] == 18u && hv_win_cppc_get_slot(6u)->desired_perf == 4104u);
 +
 +    /* 3. T6040 & T6041 (M4 Pro / M4 Max): 3 clusters (0x210/211/212E00000), E: 700..2890, P: 700..4512 */
 +    static const u32 m4_pro_max_ids[2] = {0x6040u, 0x6041u};
@@ -49819,6 +50620,7 @@ index 0000000..219ebd2
 +            cpus[i].cluster_type = (i < 4u) ? 'E' : 'P';
 +        }
 +        memset(&g_m4_cm, 0, sizeof(g_m4_cm));
++        g_m4_cm.ticks = 24000000ULL;
 +        g_m4_cm.pstate[0] = 1u;
 +        g_m4_cm.pstate[1] = 1u;
 +        g_m4_cm.pstate[2] = 1u;
@@ -49840,6 +50642,10 @@ index 0000000..219ebd2
 +        CHECK(hv_win_cppc_mmio_access(HV_WIN_CPPC_MMIO_BASE + 10u * HV_WIN_CPPC_CPU_STRIDE +
 +                                          HV_WIN_CPPC_REG_DESIRED_PERF,
 +                                      &v, true, 2));
++        for (u32 step = 0u; step < 17u; step++) {
++            g_m4_cm.ticks += 120000ULL;
++            hv_win_cppc_tick();
++        }
 +        CHECK(g_m4_cm.pstate[2] == 17u);
 +    }
 +
@@ -49852,6 +50658,7 @@ index 0000000..219ebd2
 + * GuaranteedPerf (+0x18), and MIN_PERF/MAX_PERF Re-Arbitration Tests
 + * ============================================================================ */
 +struct cppc_t8132_reg_sim {
++    u64 ticks;
 +    u64 reg[2]; /* 0: ECPU0 (0x210E20020), 1: PCPU0 (0x211E20020) */
 +    u32 steps_written[64];
 +    u32 step_count;
@@ -49926,7 +50733,7 @@ index 0000000..219ebd2
 +    .ctx = &g_t8132_sim,
 +};
 +
-+static u64 t8132_ops_cntpct(void) { return 24000000ULL; }
++static u64 t8132_ops_cntpct(void) { return g_t8132_sim.ticks; }
 +static u64 t8132_ops_cntfrq(void) { return 24000000ULL; }
 +static bool t8132_ops_is_standby(void) { return g_t8132_sim.standby; }
 +
@@ -49945,9 +50752,17 @@ index 0000000..219ebd2
 +    int idx = t8132_sim_cluster_idx(addr);
 +    if (idx < 0)
 +        return false;
-+    u32 max_p = (idx == 0) ? 8u : 20u;
++    u32 max_p = (idx == 0) ? HV_WIN_CPPC_T8132_MAX_E_PSTATE : HV_WIN_CPPC_T8132_MAX_P_PSTATE;
 +    return hv_win_cppc_write_pstate_reg(&g_t8132_reg_io, addr, chip_id, pstate, max_p,
 +                                        HV_WIN_CPPC_PSTATE_BUSY_TIMEOUT_US);
++}
++
++static void t8132_pump_ticks(u32 count)
++{
++    for (u32 i = 0u; i < count; i++) {
++        g_t8132_sim.ticks += 120000ULL; /* +5 ms @ 24 MHz */
++        hv_win_cppc_tick();
++    }
 +}
 +
 +static const struct hv_win_cppc_ops g_t8132_sim_ops = {
@@ -49963,26 +50778,27 @@ index 0000000..219ebd2
 +    CHECK(HV_WIN_CPPC_PSTATE_BUSY_TIMEOUT_US == 2000u);
 +
 +    /* 1. Direct register sequencer tests on T8132 PCPU0 (0x211E20020):
-+     *    Preserve BIT(42) | BIT(40) | BIT(23), pre-wait BUSY | BIT(7),
-+     *    +1 step-up when raising (P6 -> P20), single step when lowering (P20 -> P4). */
++     *    Preserve BIT(42) | BIT(40) | BIT(23), pre-wait BUSY,
++     *    hard-cap T8132 at P18 (4104 MHz), +1 step-up (P6 -> P18), single step down (P18 -> P4). */
 +    const u64 fw_upper_bits = (1ULL << 42) | (1ULL << 40) | (1ULL << 23);
 +    memset(&g_t8132_sim, 0, sizeof(g_t8132_sim));
-+    g_t8132_sim.reg[0] = fw_upper_bits | 8ULL; /* ECPU0 at P8 (2892 MHz) */
++    g_t8132_sim.ticks = 24000000ULL;
++    g_t8132_sim.reg[0] = fw_upper_bits | 7ULL; /* ECPU0 at P7 (2808 MHz) */
 +    g_t8132_sim.reg[1] = fw_upper_bits | 6ULL; /* PCPU0 at P6 (2352 MHz) */
 +
 +    CHECK(hv_win_cppc_write_pstate_reg(&g_t8132_reg_io, 0x211E20020ULL, 0x8132u, 20u, 20u,
 +                                       HV_WIN_CPPC_PSTATE_BUSY_TIMEOUT_US));
 +    CHECK(g_t8132_sim.last_wait_timeout_us == 2000u);
 +    CHECK(g_t8132_sim.last_pre_wait_mask == HV_WIN_CPPC_CLUSTER_PSTATE_BUSY);
-+    CHECK(g_t8132_sim.step_count == 14u);
-+    for (u32 i = 0u; i < 14u; i++)
++    CHECK(g_t8132_sim.step_count == 12u); /* P7..P18; P19/P20 hard-capped off! */
++    for (u32 i = 0u; i < 12u; i++)
 +        CHECK(g_t8132_sim.steps_written[i] == 7u + i);
-+    CHECK((g_t8132_sim.reg[1] & HV_WIN_CPPC_CLUSTER_PSTATE_DESIRED1) == 20ULL);
++    CHECK((g_t8132_sim.reg[1] & HV_WIN_CPPC_CLUSTER_PSTATE_DESIRED1) == 18ULL);
 +    CHECK((g_t8132_sim.reg[1] & fw_upper_bits) == fw_upper_bits);
 +
-+    /* Lowering P20 -> P4 must execute in a single write */
++    /* Lowering P18 -> P4 must execute in a single write */
 +    g_t8132_sim.step_count = 0u;
-+    CHECK(hv_win_cppc_write_pstate_reg(&g_t8132_reg_io, 0x211E20020ULL, 0x8132u, 4u, 20u,
++    CHECK(hv_win_cppc_write_pstate_reg(&g_t8132_reg_io, 0x211E20020ULL, 0x8132u, 4u, 18u,
 +                                       HV_WIN_CPPC_PSTATE_BUSY_TIMEOUT_US));
 +    CHECK(g_t8132_sim.step_count == 1u);
 +    CHECK(g_t8132_sim.steps_written[0] == 4u);
@@ -49990,20 +50806,20 @@ index 0000000..219ebd2
 +
 +    /* Same-state request P4 -> P4 must be a 0-write no-op */
 +    g_t8132_sim.step_count = 0u;
-+    CHECK(hv_win_cppc_write_pstate_reg(&g_t8132_reg_io, 0x211E20020ULL, 0x8132u, 4u, 20u,
++    CHECK(hv_win_cppc_write_pstate_reg(&g_t8132_reg_io, 0x211E20020ULL, 0x8132u, 4u, 18u,
 +                                       HV_WIN_CPPC_PSTATE_BUSY_TIMEOUT_US));
 +    CHECK(g_t8132_sim.step_count == 0u);
 +
-+    /* Pre-write BUSY|BIT(7) timeout aborts cleanly with 0 writes */
++    /* Pre-write BUSY timeout aborts cleanly with 0 writes */
 +    g_t8132_sim.fail_pre_busy = true;
-+    CHECK(!hv_win_cppc_write_pstate_reg(&g_t8132_reg_io, 0x211E20020ULL, 0x8132u, 8u, 20u,
++    CHECK(!hv_win_cppc_write_pstate_reg(&g_t8132_reg_io, 0x211E20020ULL, 0x8132u, 8u, 18u,
 +                                        HV_WIN_CPPC_PSTATE_BUSY_TIMEOUT_US));
 +    CHECK(g_t8132_sim.step_count == 0u);
 +    g_t8132_sim.fail_pre_busy = false;
 +
 +    /* Post-write BUSY timeout returns false */
 +    g_t8132_sim.fail_post_busy = true;
-+    CHECK(!hv_win_cppc_write_pstate_reg(&g_t8132_reg_io, 0x211E20020ULL, 0x8132u, 6u, 20u,
++    CHECK(!hv_win_cppc_write_pstate_reg(&g_t8132_reg_io, 0x211E20020ULL, 0x8132u, 6u, 18u,
 +                                        HV_WIN_CPPC_PSTATE_BUSY_TIMEOUT_US));
 +    CHECK(g_t8132_sim.step_count == 1u);
 +    g_t8132_sim.fail_post_busy = false;
@@ -50018,10 +50834,11 @@ index 0000000..219ebd2
 +    CHECK(((g_t8132_sim.reg[1] & HV_WIN_CPPC_CLUSTER_PSTATE_DESIRED2_MASK) >>
 +           HV_WIN_CPPC_CLUSTER_PSTATE_DESIRED2_SHIFT) == 12ULL);
 +
-+    /* 2. Full T8132 MMIO tests: MIN_PERF / MAX_PERF re-arbitration, GuaranteedPerf (+0x18),
-+     *    PERF_LIMITED (+0x34) RW clear-on-0, and hardware refusal readback sync! */
++    /* 2. Full T8132 lock-free fast-path + async tick tests: MIN_PERF / MAX_PERF re-arbitration,
++     *    GuaranteedPerf (+0x18), PERF_LIMITED (+0x34) RW clear-on-0, and HW refusal sync! */
 +    memset(&g_t8132_sim, 0, sizeof(g_t8132_sim));
-+    g_t8132_sim.reg[0] = fw_upper_bits | 8ULL;  /* ECPU0: P8 = 2892 MHz */
++    g_t8132_sim.ticks = 24000000ULL;
++    g_t8132_sim.reg[0] = fw_upper_bits | 7ULL;  /* ECPU0: P7 = 2808 MHz */
 +    g_t8132_sim.reg[1] = fw_upper_bits | 18ULL; /* PCPU0: P18 = 4104 MHz */
 +    hv_win_cppc_set_ops(&g_t8132_sim_ops);
 +
@@ -50039,123 +50856,139 @@ index 0000000..219ebd2
 +    u64 cpu7 = HV_WIN_CPPC_MMIO_BASE + 7u * HV_WIN_CPPC_CPU_STRIDE;
 +    u64 v = 0ULL;
 +
-+    /* Verify initial slot layout: MAGIC (+0x38), LIVE_PSTATE (+0x3C), HIGHEST_PERF (+0x18) */
-+    CHECK(hv_win_cppc_mmio_access(cpu6 + HV_WIN_CPPC_REG_MAGIC, &v, false, 2) &&
++    /* Verify initial slot layout: MAGIC (+0x38), LIVE_PSTATE (+0x3C), HIGHEST_PERF (+0x18), NOMINAL */
++    CHECK(hv_win_cppc_mmio_fastpath(cpu6 + HV_WIN_CPPC_REG_MAGIC, &v, false, 2) &&
 +          v == HV_WIN_CPPC_MAGIC);
-+    CHECK(hv_win_cppc_mmio_access(cpu6 + HV_WIN_CPPC_REG_LIVE_PSTATE, &v, false, 2) &&
++    CHECK(hv_win_cppc_mmio_fastpath(cpu6 + HV_WIN_CPPC_REG_LIVE_PSTATE, &v, false, 2) &&
 +          v == ((1ULL << 16) | 18ULL));
-+    CHECK(hv_win_cppc_mmio_access(cpu6 + HV_WIN_CPPC_REG_HIGHEST_PERF, &v, false, 2) &&
-+          v == 4464ULL);
++    CHECK(hv_win_cppc_mmio_fastpath(cpu6 + HV_WIN_CPPC_REG_HIGHEST_PERF, &v, false, 2) &&
++          v == 4104ULL);
++    CHECK(hv_win_cppc_mmio_fastpath(cpu0 + HV_WIN_CPPC_REG_NOMINAL_PERF, &v, false, 2) &&
++          v == 2808ULL);
 +
-+    /* Raise CPU 6 DesiredPerf to 4464 (P20): steps P18 -> P19 -> P20 */
++    /* Writing 4464 on CPU 6 MUST clamp to 4104 (P18) with ZERO HW writes! */
 +    g_t8132_sim.step_count = 0u;
 +    v = 4464ULL;
-+    CHECK(hv_win_cppc_mmio_access(cpu6 + HV_WIN_CPPC_REG_DESIRED_PERF, &v, true, 2));
-+    CHECK(g_t8132_sim.step_count == 2u && g_t8132_sim.steps_written[0] == 19u &&
-+          g_t8132_sim.steps_written[1] == 20u);
++    CHECK(hv_win_cppc_mmio_fastpath(cpu6 + HV_WIN_CPPC_REG_DESIRED_PERF, &v, true, 2));
++    CHECK(g_t8132_sim.step_count == 0u);
++    t8132_pump_ticks(2u);
++    CHECK(g_t8132_sim.step_count == 0u);
++    CHECK((g_t8132_sim.reg[1] & HV_WIN_CPPC_CLUSTER_PSTATE_DESIRED1) == 18ULL);
 +
-+    /* Lower MAX_PERF on CPU 6 to 2352 (P6): must re-arbitrate & drop cluster in 1 step! */
++    /* Lower MAX_PERF on CPU 6 to 2352 (P6): 0 writes in trap, then 1 step down on tick! */
 +    g_t8132_sim.step_count = 0u;
 +    v = 2352ULL;
-+    CHECK(hv_win_cppc_mmio_access(cpu6 + HV_WIN_CPPC_REG_MAX_PERF, &v, true, 2));
++    CHECK(hv_win_cppc_mmio_fastpath(cpu6 + HV_WIN_CPPC_REG_MAX_PERF, &v, true, 2));
++    CHECK(g_t8132_sim.step_count == 0u);
++    t8132_pump_ticks(1u);
 +    CHECK(g_t8132_sim.step_count == 1u && g_t8132_sim.steps_written[0] == 6u);
-+    CHECK(hv_win_cppc_mmio_access(cpu6 + HV_WIN_CPPC_REG_CURRENT_PERF, &v, false, 2) &&
++    CHECK(hv_win_cppc_mmio_fastpath(cpu6 + HV_WIN_CPPC_REG_CURRENT_PERF, &v, false, 2) &&
 +          v == 2352ULL);
 +
-+    /* Raise MAX_PERF back to 4464 on CPU 6: must re-arbitrate & step P7..P20 back to 4464! */
++    /* Raise MAX_PERF back to 4104 on CPU 6: async tick steps +1 per tick P7..P18! */
 +    g_t8132_sim.step_count = 0u;
-+    v = 4464ULL;
-+    CHECK(hv_win_cppc_mmio_access(cpu6 + HV_WIN_CPPC_REG_MAX_PERF, &v, true, 2));
-+    CHECK(g_t8132_sim.step_count == 14u && g_t8132_sim.steps_written[0] == 7u &&
-+          g_t8132_sim.steps_written[13] == 20u);
-+    CHECK(hv_win_cppc_mmio_access(cpu6 + HV_WIN_CPPC_REG_CURRENT_PERF, &v, false, 2) &&
-+          v == 4464ULL);
++    v = 4104ULL;
++    CHECK(hv_win_cppc_mmio_fastpath(cpu6 + HV_WIN_CPPC_REG_MAX_PERF, &v, true, 2));
++    CHECK(g_t8132_sim.step_count == 0u);
++    t8132_pump_ticks(12u);
++    CHECK(g_t8132_sim.step_count == 12u && g_t8132_sim.steps_written[0] == 7u &&
++          g_t8132_sim.steps_written[11] == 18u);
++    CHECK(hv_win_cppc_mmio_fastpath(cpu6 + HV_WIN_CPPC_REG_CURRENT_PERF, &v, false, 2) &&
++          v == 4104ULL);
 +
 +    /* Both CPU 6 & CPU 7 drop DesiredPerf to 1512 (P3); then MIN_PERF = 3096 (P9) on CPU 6
-+     * must re-arbitrate and step cluster P4..P9 up to 3096 MHz, and lowering MIN_PERF back
-+     * to 912 must drop cluster back to P3 (1512 MHz)! */
++     * steps cluster P4..P9 (+1 per tick) to 3096 MHz, and lowering MIN_PERF back to 912 drops to P3! */
 +    v = 1512ULL;
-+    CHECK(hv_win_cppc_mmio_access(cpu7 + HV_WIN_CPPC_REG_DESIRED_PERF, &v, true, 2));
-+    CHECK(hv_win_cppc_mmio_access(cpu6 + HV_WIN_CPPC_REG_DESIRED_PERF, &v, true, 2));
++    CHECK(hv_win_cppc_mmio_fastpath(cpu7 + HV_WIN_CPPC_REG_DESIRED_PERF, &v, true, 2));
++    CHECK(hv_win_cppc_mmio_fastpath(cpu6 + HV_WIN_CPPC_REG_DESIRED_PERF, &v, true, 2));
++    t8132_pump_ticks(1u);
 +    CHECK((g_t8132_sim.reg[1] & HV_WIN_CPPC_CLUSTER_PSTATE_DESIRED1) == 3ULL);
 +
 +    g_t8132_sim.step_count = 0u;
 +    v = 3096ULL;
-+    CHECK(hv_win_cppc_mmio_access(cpu6 + HV_WIN_CPPC_REG_MIN_PERF, &v, true, 2));
++    CHECK(hv_win_cppc_mmio_fastpath(cpu6 + HV_WIN_CPPC_REG_MIN_PERF, &v, true, 2));
++    t8132_pump_ticks(6u);
 +    CHECK(g_t8132_sim.step_count == 6u && g_t8132_sim.steps_written[0] == 4u &&
 +          g_t8132_sim.steps_written[5] == 9u);
-+    CHECK(hv_win_cppc_mmio_access(cpu6 + HV_WIN_CPPC_REG_CURRENT_PERF, &v, false, 2) &&
++    CHECK(hv_win_cppc_mmio_fastpath(cpu6 + HV_WIN_CPPC_REG_CURRENT_PERF, &v, false, 2) &&
 +          v == 3096ULL);
 +
 +    g_t8132_sim.step_count = 0u;
 +    v = 912ULL;
-+    CHECK(hv_win_cppc_mmio_access(cpu6 + HV_WIN_CPPC_REG_MIN_PERF, &v, true, 2));
++    CHECK(hv_win_cppc_mmio_fastpath(cpu6 + HV_WIN_CPPC_REG_MIN_PERF, &v, true, 2));
++    t8132_pump_ticks(1u);
 +    CHECK(g_t8132_sim.step_count == 1u && g_t8132_sim.steps_written[0] == 3u);
 +
 +    /* CPPCEnable gating: disabling busy CPU 6 lets idle sibling CPU 7 govern cluster;
 +     * writing DesiredPerf while disabled suppresses HW writes; re-enabling applies it! */
-+    v = 4464ULL;
-+    CHECK(hv_win_cppc_mmio_access(cpu6 + HV_WIN_CPPC_REG_DESIRED_PERF, &v, true, 2));
-+    CHECK((g_t8132_sim.reg[1] & HV_WIN_CPPC_CLUSTER_PSTATE_DESIRED1) == 20ULL);
++    v = 4104ULL;
++    CHECK(hv_win_cppc_mmio_fastpath(cpu6 + HV_WIN_CPPC_REG_DESIRED_PERF, &v, true, 2));
++    t8132_pump_ticks(15u);
++    CHECK((g_t8132_sim.reg[1] & HV_WIN_CPPC_CLUSTER_PSTATE_DESIRED1) == 18ULL);
 +    v = 0ULL;
-+    CHECK(hv_win_cppc_mmio_access(cpu6 + HV_WIN_CPPC_REG_ENABLE, &v, true, 2));
++    CHECK(hv_win_cppc_mmio_fastpath(cpu6 + HV_WIN_CPPC_REG_ENABLE, &v, true, 2));
++    t8132_pump_ticks(1u);
 +    CHECK((g_t8132_sim.reg[1] & HV_WIN_CPPC_CLUSTER_PSTATE_DESIRED1) == 3ULL);
 +    g_t8132_sim.step_count = 0u;
 +    v = 3468ULL;
-+    CHECK(hv_win_cppc_mmio_access(cpu6 + HV_WIN_CPPC_REG_DESIRED_PERF, &v, true, 2));
++    CHECK(hv_win_cppc_mmio_fastpath(cpu6 + HV_WIN_CPPC_REG_DESIRED_PERF, &v, true, 2));
++    t8132_pump_ticks(2u);
 +    CHECK(g_t8132_sim.step_count == 0u); /* Disabled CPU must not touch HW */
 +    v = 1ULL;
-+    CHECK(hv_win_cppc_mmio_access(cpu6 + HV_WIN_CPPC_REG_ENABLE, &v, true, 2));
++    CHECK(hv_win_cppc_mmio_fastpath(cpu6 + HV_WIN_CPPC_REG_ENABLE, &v, true, 2));
++    t8132_pump_ticks(8u);
 +    CHECK((g_t8132_sim.reg[1] & HV_WIN_CPPC_CLUSTER_PSTATE_DESIRED1) == 11ULL); /* 3468 MHz = P11 */
 +
 +    /* 3. GuaranteedPerf (+0x18) during standby + PERF_LIMITED (+0x34) RW clear-on-0 */
 +    g_t8132_sim.standby = true;
-+    CHECK(hv_win_cppc_mmio_access(cpu0 + HV_WIN_CPPC_REG_HIGHEST_PERF, &v, false, 2) &&
++    CHECK(hv_win_cppc_mmio_fastpath(cpu0 + HV_WIN_CPPC_REG_HIGHEST_PERF, &v, false, 2) &&
 +          v == 900ULL);
-+    CHECK(hv_win_cppc_mmio_access(cpu6 + HV_WIN_CPPC_REG_HIGHEST_PERF, &v, false, 2) &&
++    CHECK(hv_win_cppc_mmio_fastpath(cpu6 + HV_WIN_CPPC_REG_HIGHEST_PERF, &v, false, 2) &&
 +          v == 912ULL);
-+    CHECK(hv_win_cppc_mmio_access(cpu6 + HV_WIN_CPPC_REG_PERF_LIMITED, &v, false, 2) && v == 1ULL);
++    CHECK(hv_win_cppc_mmio_fastpath(cpu6 + HV_WIN_CPPC_REG_PERF_LIMITED, &v, false, 2) && v == 1ULL);
 +
 +    /* Writing 0 clears latch, but live standby still reports 1 */
 +    v = 0ULL;
-+    CHECK(hv_win_cppc_mmio_access(cpu6 + HV_WIN_CPPC_REG_PERF_LIMITED, &v, true, 2));
-+    CHECK(hv_win_cppc_mmio_access(cpu6 + HV_WIN_CPPC_REG_PERF_LIMITED, &v, false, 2) && v == 1ULL);
++    CHECK(hv_win_cppc_mmio_fastpath(cpu6 + HV_WIN_CPPC_REG_PERF_LIMITED, &v, true, 2));
++    CHECK(hv_win_cppc_mmio_fastpath(cpu6 + HV_WIN_CPPC_REG_PERF_LIMITED, &v, false, 2) && v == 1ULL);
 +
 +    /* Clamped DesiredPerf during standby latches perf_limited = 1 across standby exit */
 +    g_t8132_sim.step_count = 0u;
-+    v = 4464ULL;
-+    CHECK(hv_win_cppc_mmio_access(cpu6 + HV_WIN_CPPC_REG_DESIRED_PERF, &v, true, 2));
++    v = 4104ULL;
++    CHECK(hv_win_cppc_mmio_fastpath(cpu6 + HV_WIN_CPPC_REG_DESIRED_PERF, &v, true, 2));
++    t8132_pump_ticks(1u);
 +    CHECK(g_t8132_sim.step_count == 0u);
 +
 +    g_t8132_sim.standby = false;
-+    CHECK(hv_win_cppc_mmio_access(cpu6 + HV_WIN_CPPC_REG_HIGHEST_PERF, &v, false, 2) &&
-+          v == 4464ULL);
-+    CHECK(hv_win_cppc_mmio_access(cpu6 + HV_WIN_CPPC_REG_PERF_LIMITED, &v, false, 2) && v == 1ULL);
++    CHECK(hv_win_cppc_mmio_fastpath(cpu6 + HV_WIN_CPPC_REG_HIGHEST_PERF, &v, false, 2) &&
++          v == 4104ULL);
++    CHECK(hv_win_cppc_mmio_fastpath(cpu6 + HV_WIN_CPPC_REG_PERF_LIMITED, &v, false, 2) && v == 1ULL);
 +    /* Non-zero write to PERF_LIMITED must NOT clear the latch (ACPI 6.5 §8.4.7.1) */
 +    v = 1ULL;
-+    CHECK(hv_win_cppc_mmio_access(cpu6 + HV_WIN_CPPC_REG_PERF_LIMITED, &v, true, 2));
-+    CHECK(hv_win_cppc_mmio_access(cpu6 + HV_WIN_CPPC_REG_PERF_LIMITED, &v, false, 2) && v == 1ULL);
++    CHECK(hv_win_cppc_mmio_fastpath(cpu6 + HV_WIN_CPPC_REG_PERF_LIMITED, &v, true, 2));
++    CHECK(hv_win_cppc_mmio_fastpath(cpu6 + HV_WIN_CPPC_REG_PERF_LIMITED, &v, false, 2) && v == 1ULL);
 +    /* Writing 0 clears the latched bit once standby is inactive */
 +    v = 0ULL;
-+    CHECK(hv_win_cppc_mmio_access(cpu6 + HV_WIN_CPPC_REG_PERF_LIMITED, &v, true, 2));
-+    CHECK(hv_win_cppc_mmio_access(cpu6 + HV_WIN_CPPC_REG_PERF_LIMITED, &v, false, 2) && v == 0ULL);
++    CHECK(hv_win_cppc_mmio_fastpath(cpu6 + HV_WIN_CPPC_REG_PERF_LIMITED, &v, true, 2));
++    CHECK(hv_win_cppc_mmio_fastpath(cpu6 + HV_WIN_CPPC_REG_PERF_LIMITED, &v, false, 2) && v == 0ULL);
 +
-+    /* 4. Hardware refusal mid-ramp (reject P15 while stepping P11 -> P20):
++    /* 4. Hardware refusal mid-ramp (reject P15 while stepping P11 -> P18):
 +     *    stops at P14 (3876 MHz), syncs CURRENT_PERF/LIVE_PSTATE to P14, and latches PERF_LIMITED */
 +    g_t8132_sim.reject_pstate = 15u;
 +    g_t8132_sim.step_count = 0u;
-+    v = 4464ULL;
-+    CHECK(hv_win_cppc_mmio_access(cpu6 + HV_WIN_CPPC_REG_DESIRED_PERF, &v, true, 2));
-+    CHECK(g_t8132_sim.step_count == 4u); /* Attempted P12, P13, P14 (accepted), P15 (rejected) */
++    v = 4104ULL;
++    CHECK(hv_win_cppc_mmio_fastpath(cpu6 + HV_WIN_CPPC_REG_DESIRED_PERF, &v, true, 2));
++    t8132_pump_ticks(8u);
++    CHECK(g_t8132_sim.step_count == 4u); /* Attempted P12, P13, P14 (accepted), P15 (rejected & stopped) */
 +    CHECK((g_t8132_sim.reg[1] & HV_WIN_CPPC_CLUSTER_PSTATE_DESIRED1) == 14ULL);
-+    CHECK(hv_win_cppc_mmio_access(cpu6 + HV_WIN_CPPC_REG_CURRENT_PERF, &v, false, 2) &&
++    CHECK(hv_win_cppc_mmio_fastpath(cpu6 + HV_WIN_CPPC_REG_CURRENT_PERF, &v, false, 2) &&
 +          v == 3876ULL);
-+    CHECK(hv_win_cppc_mmio_access(cpu6 + HV_WIN_CPPC_REG_LIVE_PSTATE, &v, false, 2) &&
++    CHECK(hv_win_cppc_mmio_fastpath(cpu6 + HV_WIN_CPPC_REG_LIVE_PSTATE, &v, false, 2) &&
 +          v == ((1ULL << 16) | 14ULL));
-+    CHECK(hv_win_cppc_mmio_access(cpu6 + HV_WIN_CPPC_REG_PERF_LIMITED, &v, false, 2) && v == 1ULL);
++    CHECK(hv_win_cppc_mmio_fastpath(cpu6 + HV_WIN_CPPC_REG_PERF_LIMITED, &v, false, 2) && v == 1ULL);
 +    v = 0ULL;
-+    CHECK(hv_win_cppc_mmio_access(cpu6 + HV_WIN_CPPC_REG_PERF_LIMITED, &v, true, 2));
-+    CHECK(hv_win_cppc_mmio_access(cpu6 + HV_WIN_CPPC_REG_PERF_LIMITED, &v, false, 2) && v == 0ULL);
++    CHECK(hv_win_cppc_mmio_fastpath(cpu6 + HV_WIN_CPPC_REG_PERF_LIMITED, &v, true, 2));
++    CHECK(hv_win_cppc_mmio_fastpath(cpu6 + HV_WIN_CPPC_REG_PERF_LIMITED, &v, false, 2) && v == 0ULL);
 +
 +    hv_win_cppc_set_ops(NULL);
 +    hv_win_cppc_reset();
@@ -50333,10 +51166,10 @@ index 0000000..219ebd2
 +
 +static void test_m8d_s0ix_dcp_sleep_usb_wowlan_wake_and_t8132_cam_pmgr0_guard(void)
 +{
-+    /* 1. M4 DCP sleep policy: internal M4 (T8132/T6040/T6041) allowed on macOS 15+; external never */
-+    CHECK(hv_win_sleep_should_dcp_sleep(0x8132u, false, true) == true);
-+    CHECK(hv_win_sleep_should_dcp_sleep(0x6040u, false, true) == true);
-+    CHECK(hv_win_sleep_should_dcp_sleep(0x6041u, false, true) == true);
++    /* 1. M4 GOP-fallback DCP sleep guard: macOS 15+ (incl. T8132/T6040/T6041) MUST return false */
++    CHECK(hv_win_sleep_should_dcp_sleep(0x8132u, false, true) == false);
++    CHECK(hv_win_sleep_should_dcp_sleep(0x6040u, false, true) == false);
++    CHECK(hv_win_sleep_should_dcp_sleep(0x6041u, false, true) == false);
 +    CHECK(hv_win_sleep_should_dcp_sleep(0x6041u, true, true) == false);
 +    CHECK(hv_win_sleep_should_dcp_sleep(0x8112u, false, true) == false);
 +    CHECK(hv_win_sleep_should_dcp_sleep(0x8112u, false, false) == true);
@@ -51728,6 +52561,127 @@ index 0000000..219ebd2
 +    hv_win_ane_reset();
 +}
 +
++static void test_w3_pmu_shutdown_lockfree_cppc_dcp_guard_and_fpwm1(void)
++{
++    /* 1. Fix 1: PMU leg_scrpad shutdown_flag bit 3 (0x08) set on power-off, clear on reboot */
++    CHECK(HV_PSCI_PMU_SCRPAD_BOOT_STAGE_OFF == 0x01u);
++    CHECK(HV_PSCI_PMU_SCRPAD_SHUTDOWN_FLAG_OFF == 0x0fu);
++    CHECK(HV_PSCI_PMU_SHUTDOWN_FLAG_BIT == 0x08u);
++    CHECK(hv_win_psci_pmu_shutdown_flag_next(0x00u, true) == 0x08u);
++    CHECK(hv_win_psci_pmu_shutdown_flag_next(0x08u, true) == 0x08u);
++    CHECK(hv_win_psci_pmu_shutdown_flag_next(0xF7u, true) == 0xFFu);
++    CHECK(hv_win_psci_pmu_shutdown_flag_next(0xA5u, true) == 0xADu);
++    CHECK(hv_win_psci_pmu_shutdown_flag_next(0x08u, false) == 0x00u);
++    CHECK(hv_win_psci_pmu_shutdown_flag_next(0x00u, false) == 0x00u);
++    CHECK(hv_win_psci_pmu_shutdown_flag_next(0xFFu, false) == 0xF7u);
++    CHECK(hv_win_psci_pmu_shutdown_flag_next(0xADu, false) == 0xA5u);
++
++    /* 2. Fix 2: T8132 lock-free CPPC counter projection at boot P-states (E=2808, P=4104, nom=2808)
++     *    with zero ticks, plus async tick arbitration & strict E<=P7 / P<=P18 hard caps. */
++    memset(&g_t8132_sim, 0, sizeof(g_t8132_sim));
++    g_t8132_sim.ticks = 48000000ULL;
++    const u64 fw_bits = (1ULL << 42) | (1ULL << 23);
++    /* Even if hardware somehow reported P8 / P20, init MUST clamp live_pstate to P7 / P18! */
++    g_t8132_sim.reg[0] = fw_bits | 8ULL;
++    g_t8132_sim.reg[1] = fw_bits | 20ULL;
++    hv_win_cppc_set_ops(&g_t8132_sim_ops);
++
++    struct hv_win_cppc_cpu_cfg cpus[10];
++    for (u32 i = 0u; i < 10u; i++) {
++        memset(&cpus[i], 0, sizeof(cpus[i]));
++        cpus[i].cpu_id = i;
++        cpus[i].cluster_id = (i < 6u) ? 0u : 1u;
++        cpus[i].cluster_type = (i < 6u) ? 'E' : 'P';
++    }
++    CHECK(hv_win_cppc_init_topology(0x8132u, cpus, 10u) == 0);
++
++    u64 e0 = HV_WIN_CPPC_MMIO_BASE + 0u * HV_WIN_CPPC_CPU_STRIDE;
++    u64 p6 = HV_WIN_CPPC_MMIO_BASE + 6u * HV_WIN_CPPC_CPU_STRIDE;
++    u64 v = 0ULL;
++    CHECK(hv_win_cppc_mmio_fastpath(e0 + HV_WIN_CPPC_REG_CURRENT_PERF, &v, false, 2) &&
++          v == 2808ULL);
++    CHECK(hv_win_cppc_mmio_fastpath(p6 + HV_WIN_CPPC_REG_CURRENT_PERF, &v, false, 2) &&
++          v == 4104ULL);
++    CHECK(hv_win_cppc_mmio_fastpath(e0 + HV_WIN_CPPC_REG_NOMINAL_PERF, &v, false, 2) &&
++          v == 2808ULL);
++    CHECK(hv_win_cppc_mmio_fastpath(p6 + HV_WIN_CPPC_REG_NOMINAL_PERF, &v, false, 2) &&
++          v == 2808ULL);
++
++    /* Advance 20 ms without calling hv_win_cppc_tick(): lock-free counter projection must be exact */
++    g_t8132_sim.ticks += 480000ULL; /* 20,000 us @ 24 MHz */
++    u64 ref_e = 0ULL, del_e = 0ULL, ref_p = 0ULL, del_p = 0ULL;
++    CHECK(hv_win_cppc_mmio_fastpath(e0 + HV_WIN_CPPC_REG_REF_COUNTER, &ref_e, false, 3));
++    CHECK(hv_win_cppc_mmio_fastpath(e0 + HV_WIN_CPPC_REG_DELIV_COUNTER, &del_e, false, 3));
++    CHECK(ref_e == 20000ULL * 2808ULL);
++    CHECK(del_e == 20000ULL * 2808ULL); /* E-core live 2.81 GHz = 100% of nominal */
++    CHECK(hv_win_cppc_mmio_fastpath(p6 + HV_WIN_CPPC_REG_REF_COUNTER, &ref_p, false, 3));
++    CHECK(hv_win_cppc_mmio_fastpath(p6 + HV_WIN_CPPC_REG_DELIV_COUNTER, &del_p, false, 3));
++    CHECK(ref_p == 20000ULL * 2808ULL);
++    CHECK(del_p == 20000ULL * 4104ULL); /* P-core live 4.10 GHz = 146% of nominal */
++
++    /* Drop E-cluster to P1 (900 MHz), then request 2892 MHz (P8): must ramp +1/tick & stop at P7! */
++    g_t8132_sim.reg[0] = fw_bits | 7ULL;
++    v = 900ULL;
++    CHECK(hv_win_cppc_mmio_fastpath(e0 + HV_WIN_CPPC_REG_DESIRED_PERF, &v, true, 2));
++    CHECK(g_t8132_sim.step_count == 0u);
++    t8132_pump_ticks(1u);
++    CHECK((g_t8132_sim.reg[0] & HV_WIN_CPPC_CLUSTER_PSTATE_DESIRED1) == 1ULL);
++    g_t8132_sim.step_count = 0u;
++    v = 2892ULL; /* Unsafe P8 request -> must clamp to P7 (2808 MHz) */
++    CHECK(hv_win_cppc_mmio_fastpath(e0 + HV_WIN_CPPC_REG_DESIRED_PERF, &v, true, 2));
++    t8132_pump_ticks(10u);
++    CHECK(g_t8132_sim.step_count == 6u); /* P2, P3, P4, P5, P6, P7 — never P8! */
++    for (u32 i = 0u; i < 6u; i++)
++        CHECK(g_t8132_sim.steps_written[i] == 2u + i);
++    CHECK((g_t8132_sim.reg[0] & HV_WIN_CPPC_CLUSTER_PSTATE_DESIRED1) == 7ULL);
++
++    hv_win_cppc_set_ops(NULL);
++    hv_win_cppc_reset();
++
++    /* 3. Fix 3: M4 GOP-fallback sleep guard (os_ge_v15 always false on 0x8132/0x6040/0x6041) */
++    CHECK(hv_win_sleep_should_dcp_sleep(0x8132u, false, true) == false);
++    CHECK(hv_win_sleep_should_dcp_sleep(0x6040u, false, true) == false);
++    CHECK(hv_win_sleep_should_dcp_sleep(0x6041u, false, true) == false);
++    CHECK(hv_win_sleep_should_dcp_sleep(0x8132u, true, false) == false);
++    CHECK(hv_win_sleep_should_dcp_sleep(0x8132u, false, false) == true);
++    CHECK(hv_win_sleep_should_dcp_sleep(0x8112u, false, true) == false);
++    CHECK(hv_win_sleep_should_dcp_sleep(0x8112u, false, false) == true);
++
++    /* 4. Fix 4: M4 FPWM1 keyboard backlight control word (OUTPUT_ENABLE BIT(14) = 0x4021 / 0x0000) */
++    CHECK(HV_WIN_FPWM_CTRL_ON == 0x4021u);
++    CHECK(HV_WIN_FPWM_CTRL_OFF == 0x0000u);
++    CHECK(HV_WIN_FPWM_BOOT_DEFAULT_LVL == 128u);
++    u32 on = 999u, off = 999u;
++    CHECK(hv_win_fpwm_compute_regs(0u, &on, &off) == 0x0000u);
++    CHECK(on == 0u && off == HV_WIN_FPWM_PERIOD_CYCLES);
++    CHECK(hv_win_fpwm_compute_regs(1u, &on, &off) == 0x4021u);
++    CHECK(on >= 1u && on + off == HV_WIN_FPWM_PERIOD_CYCLES);
++    CHECK(hv_win_fpwm_compute_regs(128u, &on, &off) == 0x4021u);
++    CHECK(on == 482u && off == 478u);
++    CHECK(hv_win_fpwm_compute_regs(255u, &on, &off) == 0x4021u);
++    CHECK(on == HV_WIN_FPWM_PERIOD_CYCLES && off == 0u);
++    CHECK(hv_win_fpwm_compute_regs(500u, &on, &off) == 0x4021u);
++    CHECK(on == HV_WIN_FPWM_PERIOD_CYCLES && off == 0u);
++
++    /* 5. Fix 5: 16 KiB Stage-2 HPFAR_EL2 matcher (0xF40080..0xF400B0 match; neighbors rejected) */
++    CHECK(hv_win_cppc_hpfar_16k_matches(0xF40080ULL) == true);  /* 16K-aligned base (T8132 HW!) */
++    CHECK(hv_win_cppc_hpfar_16k_matches(0xF40090ULL) == true);  /* 4K CPPC offset if preserved */
++    CHECK(hv_win_cppc_hpfar_16k_matches(0xF400B0ULL) == true);  /* top 4K inside 16K page */
++    CHECK(hv_win_cppc_hpfar_16k_matches(0xF40070ULL) == false); /* TPM page below */
++    CHECK(hv_win_cppc_hpfar_16k_matches(0xF400C0ULL) == false); /* next 16K page above */
++    CHECK(hv_win_cppc_hpfar_16k_matches(0x0ULL) == false);
++
++    /* 6. Fix 6: CNTHCTL_EL2 WFE event-stream scaling (1 GHz M4 ECV vs 24 MHz M1/M2/M3) */
++    u64 ev_m4 = hv_win_compute_cnthctl_evnt(1000000000ULL, true);
++    CHECK(ev_m4 == ((1ULL << 17) | (10ULL << 4) | (1ULL << 2))); /* EVNTIS=1, EVNTI=10 (~524 us) */
++    u64 ev_m4_noecv = hv_win_compute_cnthctl_evnt(1000000000ULL, false);
++    CHECK(ev_m4_noecv == ((15ULL << 4) | (1ULL << 2)));          /* EVNTIS=0, EVNTI=15 (~65.5 us) */
++    u64 ev_m2 = hv_win_compute_cnthctl_evnt(24000000ULL, false);
++    CHECK(ev_m2 == ((13ULL << 4) | (1ULL << 2)));                /* EVNTIS=0, EVNTI=13 (~682.7 us) */
++    u64 ev_m2_ecv = hv_win_compute_cnthctl_evnt(24000000ULL, true);
++    CHECK(ev_m2_ecv == ((13ULL << 4) | (1ULL << 2)));
++}
++
 +int main(void)
 +{
 +    RUN_TEST(test_sleep_ctrl_hvc_deep_wfi_and_smc_irq502);
@@ -51744,6 +52698,7 @@ index 0000000..219ebd2
 +    RUN_TEST(test_t8132_cam_blueprint_pmgr_order_coproc_quiesce_and_mbox_range);
 +    RUN_TEST(test_wave2b_direct_dcp_passthrough_sleep_guard);
 +    RUN_TEST(test_wave2b_m4_ane_el2_hvc_abi_pmgr_dapf_and_quiesce);
++    RUN_TEST(test_w3_pmu_shutdown_lockfree_cppc_dcp_guard_and_fpwm1);
 +
 +    printf("\nALL %d/%d WAVE 32 EL2 TEST SUITES PASSED (%d assertions verified, 0 failures)\n",
 +           g_tests_passed, g_tests_run, g_assertions);
