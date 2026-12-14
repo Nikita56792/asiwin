@@ -205,6 +205,66 @@ uint32_t apple_smc_dc_to_deci_kelvin(int32_t deci_c)
     return (uint32_t)dk;
 }
 
+void apple_thermal_acpi_filter_init(apple_thermal_acpi_filter_t *flt)
+{
+    if (flt == NULL) {
+        return;
+    }
+    flt->ema_deci_c = 0;
+    flt->crit_streak = 0u;
+    flt->seeded = false;
+}
+
+uint32_t apple_thermal_filter_acpi_dk(apple_thermal_acpi_filter_t *flt, int32_t raw_dc)
+{
+    if (raw_dc < APPLE_THERMAL_MIN_VALID_DC) {
+        raw_dc = APPLE_THERMAL_MIN_VALID_DC;
+    } else if (raw_dc > APPLE_THERMAL_MAX_VALID_DC) {
+        raw_dc = APPLE_THERMAL_MAX_VALID_DC;
+    }
+
+    if (flt == NULL) {
+        uint32_t dk = apple_smc_dc_to_deci_kelvin(raw_dc);
+        if (dk < APPLE_THERMAL_ACPI_MIN_DK) {
+            dk = APPLE_THERMAL_ACPI_MIN_DK;
+        } else if (dk > APPLE_THERMAL_ACPI_SAFE_CAP_DK) {
+            dk = APPLE_THERMAL_ACPI_SAFE_CAP_DK;
+        }
+        return dk;
+    }
+
+    if (!flt->seeded) {
+        flt->ema_deci_c = raw_dc;
+        flt->seeded = true;
+    } else {
+        int32_t sum = (3 * flt->ema_deci_c) + raw_dc;
+        flt->ema_deci_c = (sum >= 0) ? ((sum + 2) / 4) : ((sum - 2) / 4);
+    }
+
+    if (raw_dc >= APPLE_THERMAL_ACPI_CRIT_DC) {
+        if (flt->crit_streak < UINT32_MAX) {
+            flt->crit_streak++;
+        }
+    } else {
+        flt->crit_streak = 0u;
+    }
+
+    uint32_t dk = apple_smc_dc_to_deci_kelvin(flt->ema_deci_c);
+    if (dk < APPLE_THERMAL_ACPI_MIN_DK) {
+        dk = APPLE_THERMAL_ACPI_MIN_DK;
+    }
+    if (flt->crit_streak >= APPLE_THERMAL_ACPI_CRIT_SAMPLES) {
+        if (dk > APPLE_THERMAL_ACPI_MAX_DK) {
+            dk = APPLE_THERMAL_ACPI_MAX_DK;
+        }
+    } else {
+        if (dk > APPLE_THERMAL_ACPI_SAFE_CAP_DK) {
+            dk = APPLE_THERMAL_ACPI_SAFE_CAP_DK;
+        }
+    }
+    return dk;
+}
+
 /* ==========================================================================
  * RTKit System Endpoint Servicing & Async Notification Dispatch
  * (Prevents RTKit IOP firmware stalls during warm attach & runtime)
@@ -1241,17 +1301,31 @@ apple_smc_status_t apple_smc_read_thermals(apple_smc_dev_t *smc,
 
     zero_bytes(out_therm, sizeof(*out_therm));
 
-    /* CPU die temperature: poll M1/M2/M3/M4 Tp* / Te* / TC0P (skip cached absent keys) */
+    /* CPU die temperature: poll M1/M2/M3/M4 middle-of-triplet Tp* / Te* / TC0P keys.
+     * Intentionally omits Tp02 (3rd-of-triplet extrapolated peak key on M1/M2/M4 that reads
+     * ~10 C above middle keys). M2-only lowercase fallback keys (Tp0f..Tp1l, where Tp0f is a
+     * 3rd-of-triplet extrapolated peak key on T8132!) are ONLY polled when no M4-exclusive
+     * middle key (Te09..Tp1R) is present. */
     int32_t cpu_dc = 0;
     bool got_cpu = false;
-    static const uint32_t cpu_keys[17] = {
-        APPLE_SMC_KEY_TC0P, APPLE_SMC_KEY_TP01, APPLE_SMC_KEY_TP02, APPLE_SMC_KEY_TP05,
-        APPLE_SMC_KEY_TP09, APPLE_SMC_KEY_TP0D, APPLE_SMC_KEY_TP0H, APPLE_SMC_KEY_TP0L,
+    static const uint32_t cpu_keys[26] = {
+        /* 0..7: Shared M1/M2/M3/M4 middle-of-triplet + legacy TC0P */
+        APPLE_SMC_KEY_TC0P, APPLE_SMC_KEY_TP01, APPLE_SMC_KEY_TP05, APPLE_SMC_KEY_TP09,
+        APPLE_SMC_KEY_TP0D, APPLE_SMC_KEY_TP0H, APPLE_SMC_KEY_TP0L, APPLE_SMC_KEY_TE05,
+        /* 8..17: M4-exclusive (T8132/T604x) middle-of-triplet die keys */
+        APPLE_SMC_KEY_TE09, APPLE_SMC_KEY_TE0H, APPLE_SMC_KEY_TE0S, APPLE_SMC_KEY_TP0V,
+        APPLE_SMC_KEY_TP0Y, APPLE_SMC_KEY_TP0b, APPLE_SMC_KEY_TP0e, APPLE_SMC_KEY_TP1B,
+        APPLE_SMC_KEY_TP1F, APPLE_SMC_KEY_TP1R,
+        /* 18..25: M2-only lowercase fallback keys (skipped whenever any M4 key 8..17 exists) */
         APPLE_SMC_KEY_TP0f, APPLE_SMC_KEY_TP0j, APPLE_SMC_KEY_TP0n, APPLE_SMC_KEY_TP0r,
-        APPLE_SMC_KEY_TP1h, APPLE_SMC_KEY_TP1t, APPLE_SMC_KEY_TP1p, APPLE_SMC_KEY_TP1l,
-        APPLE_SMC_KEY_TE05
+        APPLE_SMC_KEY_TP1h, APPLE_SMC_KEY_TP1t, APPLE_SMC_KEY_TP1p, APPLE_SMC_KEY_TP1l
     };
-    for (size_t i = 0u; i < 17u; i++) {
+    const size_t k_m4_first = 8u;
+    const size_t k_m2_first = 18u;
+    for (size_t i = 0u; i < 26u; i++) {
+        if (i >= k_m2_first && smc->m4_cpu_keys_present) {
+            break;
+        }
         uint32_t bit = (1u << i);
         if ((smc->cpu_temp_absent_mask & bit) != 0u) {
             continue;
@@ -1259,6 +1333,9 @@ apple_smc_status_t apple_smc_read_thermals(apple_smc_dev_t *smc,
         int32_t t = 0;
         apple_smc_status_t st = smc_read_temp_key(smc, cpu_keys[i], &t);
         if (st == APPLE_SMC_OK) {
+            if (i >= k_m4_first && i < k_m2_first) {
+                smc->m4_cpu_keys_present = true;
+            }
             if (!got_cpu || t > cpu_dc) {
                 cpu_dc = t;
             }
@@ -1270,7 +1347,9 @@ apple_smc_status_t apple_smc_read_thermals(apple_smc_dev_t *smc,
         }
     }
 
-    /* GPU die temperature: poll Apple Silicon Tg05/Tg0D/Tg0L/Tg0f/Tg0j + TG0P */
+    /* GPU die temperature: poll Apple Silicon Tg05/Tg0D/Tg0L/Tg0f/Tg0j + TG0P.
+     * Ignore powered-off GPU placeholder readings < 10.0 C (< 100 dC, matching upstream Linux
+     * apple,no-data-below-millicelsius = <10000> and Glass AppleSmcSensors.c). */
     int32_t gpu_dc = 0;
     bool got_gpu = false;
     static const uint32_t gpu_keys[6] = {
@@ -1285,10 +1364,12 @@ apple_smc_status_t apple_smc_read_thermals(apple_smc_dev_t *smc,
         int32_t t = 0;
         apple_smc_status_t st = smc_read_temp_key(smc, gpu_keys[i], &t);
         if (st == APPLE_SMC_OK) {
-            if (!got_gpu || t > gpu_dc) {
-                gpu_dc = t;
+            if (t >= APPLE_THERMAL_GPU_MIN_VALID_DC) {
+                if (!got_gpu || t > gpu_dc) {
+                    gpu_dc = t;
+                }
+                got_gpu = true;
             }
-            got_gpu = true;
         } else if (st == APPLE_SMC_ERR_KEY_NOT_FND) {
             smc->gpu_temp_absent_mask |= bit;
         } else if (st == APPLE_SMC_ERR_TIMEOUT || smc->rtkit_crashed) {

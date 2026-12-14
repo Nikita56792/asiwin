@@ -1547,7 +1547,7 @@ index 9a575e9..37e9b7d 100644
  
  void heapblock_set_limit(void *limit)
 diff --git a/src/hv/hv.c b/src/hv/hv.c
-index 62724b8..c6a3170 100644
+index 62724b8..d30ca86 100644
 --- a/src/hv/hv.c
 +++ b/src/hv/hv.c
 @@ -2,15 +2,42 @@
@@ -1618,7 +1618,7 @@ index 62724b8..c6a3170 100644
  u64 hv_tick_interval;
  u64 hv_secondary_tick_interval;
  
-@@ -32,6 +75,461 @@ int hv_want_cpu;
+@@ -32,6 +75,464 @@ int hv_want_cpu;
  
  enum hv_sptm_mode hv_sptm_mode = SPTM_NONE;
  bool hv_genter_trap_enabled = false;
@@ -1633,6 +1633,9 @@ index 62724b8..c6a3170 100644
 +volatile bool hv_in_guest = false;
 +volatile u32 hv_rendezvous_active = 0;
 +volatile u32 hv_proxy_active = 0;
++volatile u32 hv_shutdown_active = 0;
++volatile int hv_shutdown_owner_cpu = -1;
++volatile u64 hv_shutdown_parked_mask = 0;
 +
 +#define HV_SYS_HFGRTR_EL2   sys_reg(3, 4, 1, 1, 4)
 +#define HV_SYS_HFGWTR_EL2   sys_reg(3, 4, 1, 1, 5)
@@ -2080,18 +2083,16 @@ index 62724b8..c6a3170 100644
  
  static bool hv_has_ecv;
  static bool hv_should_exit[MAX_CPUS];
-@@ -86,129 +584,2731 @@ static bool hv_cpu_state_setup_hook(void)
-         if (ADT_GETPROP_ARRAY(adt, node, "cpu-impl-reg", reg) != sizeof(reg))
+@@ -91,124 +592,2726 @@ static bool hv_cpu_state_setup_hook(void)
              return false;
+     }
  
--        hv_cpu_state_regs[cpu] = reg[0] + 0x100;
--        if (hv_map_hook(hv_cpu_state_regs[cpu], hv_cpu_state_access, 8) < 0)
--            return false;
-+        hv_cpu_state_regs[cpu] = reg[0] + 0x100;
-+        if (hv_map_hook(hv_cpu_state_regs[cpu], hv_cpu_state_access, 8) < 0)
-+            return false;
-+    }
-+
+-    sysop("dsb ishst");
+-    sysop("tlbi vmalls12e1is");
+-    sysop("dsb ish");
+-    sysop("isb");
+-    return true;
+-}
 +    sysop("dsb ishst");
 +    sysop("tlbi vmalls12e1is");
 +    sysop("dsb ish");
@@ -4163,34 +4164,13 @@ index 62724b8..c6a3170 100644
 +            }
 +        }
 +        hv_win_dcp_map_run_flush(&run_start, &run_len, &leaf_runs, &leaf_pages);
-     }
- 
--    sysop("dsb ishst");
--    sysop("tlbi vmalls12e1is");
--    sysop("dsb ish");
--    sysop("isb");
--    return true;
++    }
++
 +    printf("HV WIN DCP: mapped inherited DART Stage-2 tables/buffers "
 +           "(roots=%u pt=%u leaf_pages=%u runs=%u skip_faults=%u)\n",
 +           roots_mapped, pt_mapped, leaf_pages, leaf_runs, skipped_faults);
- }
- 
--struct hv_secondary_info_t {
--    uint64_t hcr;
--    uint64_t hacr;
--    uint64_t vtcr, vttbr;
--    uint64_t mdcr;
--    uint64_t mdscr;
--    uint64_t amx_ctl;
--    uint64_t apvmkeylo, apvmkeyhi, apsts;
--    uint64_t actlr_el2;
--    uint64_t actlr_el1;
--    uint64_t cnthctl;
--    uint64_t sprr_config;
--    uint64_t gxf_config;
--    uint64_t agt_cnt_rdir_el1;
--    uint64_t agt_cnt_rdir_el12;
--};
++}
++
 +/*
 + * Opt-in internal-panel DCP passthrough (HV_WIN_FLAG_DCP = 0x01000000):
 + * Maps the 7 T8132 internal display Stage-2 MMIO windows (disp0[0..4] +
@@ -4201,16 +4181,13 @@ index 62724b8..c6a3170 100644
 +{
 +    __atomic_store_n(&g_hv_win_dcp_passthrough, false, __ATOMIC_RELEASE);
 +    __atomic_store_n(&g_hv_win_dcp_guest_owner, false, __ATOMIC_RELEASE);
- 
--static struct hv_secondary_info_t hv_secondary_info;
++
 +    if (chip_id != T8132 || display_is_external) {
 +        printf("HV WIN DCP: skipping internal DCP passthrough (chip=0x%x ext=%d)\n",
 +               chip_id, display_is_external ? 1 : 0);
 +        return;
 +    }
- 
--u64 nvMem[MAX_CPUS][0x800] __attribute__((aligned(0x4000)));
--u64 anvMem[MAX_CPUS][0x800] __attribute__((aligned(0x4000)));
++
 +    static const struct {
 +        const char *node;
 +        u32 reg_idx;
@@ -4243,8 +4220,7 @@ index 62724b8..c6a3170 100644
 +            dcp_dart_base = base;
 +        mapped += hv_win_map_mmio_16k(base, size);
 +    }
- 
--static void hv_enable_sme_zt0(void)
++
 +    if (mapped == ARRAY_SIZE(kDcpWins))
 +        hv_win_dcp_map_dart_inherited(disp0_dart_base, dcp_dart_base);
 +
@@ -4268,7 +4244,23 @@ index 62724b8..c6a3170 100644
 +            }
 +        }
 +    }
-+
+ 
+-struct hv_secondary_info_t {
+-    uint64_t hcr;
+-    uint64_t hacr;
+-    uint64_t vtcr, vttbr;
+-    uint64_t mdcr;
+-    uint64_t mdscr;
+-    uint64_t amx_ctl;
+-    uint64_t apvmkeylo, apvmkeyhi, apsts;
+-    uint64_t actlr_el2;
+-    uint64_t actlr_el1;
+-    uint64_t cnthctl;
+-    uint64_t sprr_config;
+-    uint64_t gxf_config;
+-    uint64_t agt_cnt_rdir_el1;
+-    uint64_t agt_cnt_rdir_el12;
+-};
 +    if (mapped == ARRAY_SIZE(kDcpWins)) {
 +        __atomic_store_n(&g_hv_win_dcp_passthrough, true, __ATOMIC_RELEASE);
 +        printf("HV WIN DCP: mapped all %u T8132 internal DCP MMIO windows (passthrough active)\n",
@@ -4278,12 +4270,10 @@ index 62724b8..c6a3170 100644
 +               mapped, ARRAY_SIZE(kDcpWins));
 +    }
 +}
-+
+ 
+-static struct hv_secondary_info_t hv_secondary_info;
 +static void hv_win_ext_dp_map_mmio(void)
- {
--    u64 sme = FIELD_GET(ID_AA64PFR1_SME, mrs(SYS_ID_AA64PFR1_EL1));
--    if (sme != ID_AA64PFR1_SME2)
--        return;
++{
 +    /* Collect live ADT Port 0 tether apertures (atc-phy0 / atc0-dpxbar) into a runtime deny-list
 +     * in addition to the static [0x382000000..0x384000000) Port 0 guard so Port 0 is NEVER mapped. */
 +    u64 deny_base[8];
@@ -4311,8 +4301,8 @@ index 62724b8..c6a3170 100644
 +        }
 +    }
  
--    /* Don't trap SME instructions to EL2 */
--    reg_set(SYS_SMCR_EL2, SMCR_EZT0);
+-u64 nvMem[MAX_CPUS][0x800] __attribute__((aligned(0x4000)));
+-u64 anvMem[MAX_CPUS][0x800] __attribute__((aligned(0x4000)));
 +    u32 mapped = 0;
 +    /* Map ONLY Port 1 ATC1 (skip if uartproxy debug tether happens to run on USB1). */
 +    if (uartproxy_iodev != (IODEV_USB0 + 1)) {
@@ -4331,7 +4321,12 @@ index 62724b8..c6a3170 100644
 +    } else {
 +        printf("HV WIN EXT-DP: skipping ATC1 because uartproxy_iodev is active on USB1\n");
 +    }
-+
+ 
+-static void hv_enable_sme_zt0(void)
+-{
+-    u64 sme = FIELD_GET(ID_AA64PFR1_SME, mrs(SYS_ID_AA64PFR1_EL1));
+-    if (sme != ID_AA64PFR1_SME2)
+-        return;
 +    /* Map external display coprocessor (DCPext / dispext) apertures from live ADT */
 +    static const char *const dcpext_nodes[] = {
 +        "/arm-io/dcpext",
@@ -4345,7 +4340,9 @@ index 62724b8..c6a3170 100644
 +        mapped += hv_win_ext_dp_map_guarded_reg(dcpext_nodes[i], 0, deny_base, deny_size, deny_cnt);
 +        mapped += hv_win_ext_dp_map_guarded_reg(dcpext_nodes[i], 1, deny_base, deny_size, deny_cnt);
 +    }
-+
+ 
+-    /* Don't trap SME instructions to EL2 */
+-    reg_set(SYS_SMCR_EL2, SMCR_EZT0);
 +    printf("HV WIN EXT-DP: mapped %u ATC1+DCPext MMIO region(s) (Port 0 strictly protected)\n",
 +           mapped);
  }
@@ -4542,8 +4539,8 @@ index 62724b8..c6a3170 100644
 +                hv_map_hook(0x481600000ULL, hv_win_zero_stub_hook, 0x10000ULL);
 +            if (!mapped_nvme)
 +                hv_map_hook(0x4C5CC0000ULL, hv_win_zero_stub_hook, 0x60000ULL);
-         }
-     }
++        }
++    }
 +    bool mtp_live = false;
 +    if (flags & HV_WIN_FLAG_MTP) {
 +        if (hv_win_mtp_init() == 0)
@@ -4602,8 +4599,8 @@ index 62724b8..c6a3170 100644
 +                hv_map_hook(0x394B34000ULL, hv_win_zero_stub_hook, 0x4000ULL);
 +            if (!mapped_mtp_asc)
 +                hv_map_hook(0x394600000ULL, hv_win_zero_stub_hook, 0x88000ULL);
-+        }
-+    }
+         }
+     }
 +    hv_win_agx_disable_guest_access();
 +    hv_win_pmc_configure(chip_id);
 +    if (flags & (HV_WIN_FLAG_AGX | HV_WIN_FLAG_AGX_WDDM))
@@ -4845,7 +4842,7 @@ index 62724b8..c6a3170 100644
 +                                                   cyc_ovrd_faulted, cyc_ovrd_rb);
 +    if (!hv_win_cyc_ovrd_safe) {
 +        /* Enable ARMv8 architectural event stream on CNTHCTL_EL2 scaled to CNTFRQ_EL0
-+         * (~682 us on 24 MHz M1/M2/M3; ~2.1 ms via EVNTIS=1,EVNTI=12 on 1 GHz M4/M5) so
++         * (~682 us on 24 MHz M1/M2/M3; ~524 us via EVNTIS=1,EVNTI=10 on 1 GHz M4/M5) so
 +         * trapped-WFI / PSCI WFE with EL2 DAIF.IF masked NEVER deadlocks and NEVER storms
 +         * at 61 kHz on 1 GHz M4! */
 +        u64 evnt_bits = hv_win_compute_cnthctl_evnt(mrs(CNTFRQ_EL0), hv_has_ecv != 0);
@@ -4904,7 +4901,7 @@ index 62724b8..c6a3170 100644
  }
  
  static void hv_set_gxf_vbar(void)
-@@ -223,6 +3323,17 @@ void hv_start(void *entry, u64 regs[4])
+@@ -223,6 +3326,17 @@ void hv_start(void *entry, u64 regs[4])
          return;
      }
  
@@ -4922,7 +4919,7 @@ index 62724b8..c6a3170 100644
      if (!hv_cpu_power_init()) {
          printf("HV: CPU power protection hooks failed; can't start the hypervisor\n");
          return;
-@@ -238,12 +3349,16 @@ void hv_start(void *entry, u64 regs[4])
+@@ -238,12 +3352,19 @@ void hv_start(void *entry, u64 regs[4])
          return;
      }
  
@@ -4932,6 +4929,9 @@ index 62724b8..c6a3170 100644
      memset(hv_started_cpus, 0, sizeof(hv_started_cpus));
 +    __atomic_store_n(&hv_rendezvous_active, 0u, __ATOMIC_RELEASE);
 +    __atomic_store_n(&hv_proxy_active, 0u, __ATOMIC_RELEASE);
++    __atomic_store_n(&hv_shutdown_active, 0u, __ATOMIC_RELEASE);
++    __atomic_store_n(&hv_shutdown_owner_cpu, -1, __ATOMIC_RELEASE);
++    __atomic_store_n(&hv_shutdown_parked_mask, 0ULL, __ATOMIC_RELEASE);
  
      hv_started_cpus[boot_cpu_idx] = true;
  
@@ -4940,7 +4940,7 @@ index 62724b8..c6a3170 100644
      msr(VBAR_EL1, _hv_vectors_start);
  
      if (gxf_enabled())
-@@ -253,53 +3368,115 @@ void hv_start(void *entry, u64 regs[4])
+@@ -253,53 +3374,118 @@ void hv_start(void *entry, u64 regs[4])
      hv_secondary_info.hacr = mrs(HACR_EL2);
      hv_secondary_info.vtcr = mrs(VTCR_EL2);
      hv_secondary_info.vttbr = mrs(VTTBR_EL2);
@@ -5028,6 +5028,9 @@ index 62724b8..c6a3170 100644
 +    hv_want_cpu = -1;
 +    __atomic_store_n(&hv_proxy_active, 0u, __ATOMIC_RELEASE);
 +    __atomic_store_n(&hv_rendezvous_active, 0u, __ATOMIC_RELEASE);
++    __atomic_store_n(&hv_shutdown_active, 0u, __ATOMIC_RELEASE);
++    __atomic_store_n(&hv_shutdown_owner_cpu, -1, __ATOMIC_RELEASE);
++    __atomic_store_n(&hv_shutdown_parked_mask, 0ULL, __ATOMIC_RELEASE);
  
      printf("HV: Exiting hypervisor (main CPU)\n");
  
@@ -5073,7 +5076,7 @@ index 62724b8..c6a3170 100644
              spin_unlock(&bhl);
              smp_wait(i);
              spin_lock(&bhl);
-@@ -307,24 +3484,80 @@ void hv_start(void *entry, u64 regs[4])
+@@ -307,24 +3493,80 @@ void hv_start(void *entry, u64 regs[4])
          }
      }
  
@@ -5158,7 +5161,7 @@ index 62724b8..c6a3170 100644
  
      if (cpu_features->apple_sysregs_unlocked) {
          msr(SYS_IMP_APL_AMX_CTL_EL2, info->amx_ctl);
-@@ -332,11 +3565,13 @@ static void hv_init_secondary(struct hv_secondary_info_t *info)
+@@ -332,11 +3574,13 @@ static void hv_init_secondary(struct hv_secondary_info_t *info)
          msr(SYS_IMP_APL_APVMKEYHI_EL2, info->apvmkeyhi);
          msr(SYS_IMP_APL_APSTS_EL12, info->apsts);
      }
@@ -5177,7 +5180,7 @@ index 62724b8..c6a3170 100644
      if (cpu_features->apple_sysregs_unlocked) {
          msr(SYS_IMP_APL_SPRR_CONFIG_EL1, info->sprr_config);
          /* GXF_CONFIG is UNDEF unless SPRR is enabled */
-@@ -353,10 +3588,19 @@ static void hv_init_secondary(struct hv_secondary_info_t *info)
+@@ -353,10 +3597,19 @@ static void hv_init_secondary(struct hv_secondary_info_t *info)
          msr(SYS_IMP_APL_AVNCR_EL2, &anvMem[smp_id()]);
      }
  
@@ -5200,7 +5203,7 @@ index 62724b8..c6a3170 100644
  
      // For M3 and up, CNTHCTL_EL2 must be written after the counter redirection
      sysop("isb");
-@@ -365,60 +3609,139 @@ static void hv_init_secondary(struct hv_secondary_info_t *info)
+@@ -365,60 +3618,139 @@ static void hv_init_secondary(struct hv_secondary_info_t *info)
      if (gxf_enabled())
          gl2_call(hv_set_gxf_vbar, 0, 0, 0, 0);
  
@@ -5356,7 +5359,7 @@ index 62724b8..c6a3170 100644
  
      /* IPI all CPUs. This might result in spurious IPIs to the guest... */
      for (int i = 0; i < MAX_CPUS; i++) {
-@@ -427,19 +3750,38 @@ void hv_rendezvous(void)
+@@ -427,19 +3759,38 @@ void hv_rendezvous(void)
          }
      }
  
@@ -5399,7 +5402,7 @@ index 62724b8..c6a3170 100644
          return false;
      }
      printf("HV: switching to CPU #%d\n", cpu);
-@@ -533,18 +3875,71 @@ void hv_arm_tick(bool secondary)
+@@ -533,18 +3884,102 @@ void hv_arm_tick(bool secondary)
          msr(CNTP_TVAL_EL0, hv_tick_interval);
      msr(CNTP_CTL_EL0, CNTx_CTL_ENABLE);
      hv_sprr_timer_arm();
@@ -5439,11 +5442,42 @@ index 62724b8..c6a3170 100644
 +                   mrs(SYS_IMP_APL_VM_TMR_FIQ_ENA_EL2), mrs(CNTV_CTL_EL02), mrs(ISR_EL1));
 +        }
 +    }
++}
++
++void hv_shutdown_park_self(void)
++{
++    int me = smp_id();
++
++    sysop("msr daifset, #0xf");
++    msr(CNTP_CTL_EL0, 0);
++    msr(CNTV_CTL_EL0, 0);
++    msr(CNTV_CTL_EL02, 0);
++    msr(CNTP_CTL_EL02, 0);
++    hv_write_hcr(mrs(HCR_EL2) & ~(HCR_VI | HCR_VF));
++    if (cpu_features->fast_ipi && (mrs(SYS_IMP_APL_IPI_SR_EL1) & IPI_SR_PENDING))
++        msr(SYS_IMP_APL_IPI_SR_EL1, IPI_SR_PENDING);
++    sysop("dsb ish");
++    sysop("isb");
++
++    if (me >= 0 && me < MAX_CPUS) {
++        __atomic_and_fetch(&hv_cpus_in_guest, ~BIT(me), __ATOMIC_SEQ_CST);
++        __atomic_or_fetch(&hv_shutdown_parked_mask, BIT(me), __ATOMIC_SEQ_CST);
++    }
++    sysop("dsb ish");
++    sysop("sev");
++
++    for (;;) {
++        sysop("wfe");
++    }
  }
  
  void hv_maybe_exit(void)
  {
 -    if (hv_should_exit[smp_id()]) {
++    if (__builtin_expect(__atomic_load_n(&hv_shutdown_active, __ATOMIC_ACQUIRE) != 0u, 0) &&
++        smp_id() != __atomic_load_n(&hv_shutdown_owner_cpu, __ATOMIC_ACQUIRE)) {
++        hv_shutdown_park_self();
++    }
 +    if (hv_should_exit_cpu(smp_id())) {
          hv_exit_guest();
      }
@@ -5474,10 +5508,10 @@ index 62724b8..c6a3170 100644
      if (iodev_can_read(uartproxy_iodev)) {
          printf("HV: User interrupt\n");
 diff --git a/src/hv/hv.h b/src/hv/hv.h
-index b7fa15e..5ca5cd7 100644
+index b7fa15e..055d676 100644
 --- a/src/hv/hv.h
 +++ b/src/hv/hv.h
-@@ -14,6 +14,20 @@ enum hv_sptm_mode {
+@@ -14,6 +14,23 @@ enum hv_sptm_mode {
      SPTM_NESTED_VIRT = 2,
  };
  
@@ -5493,12 +5527,15 @@ index b7fa15e..5ca5cd7 100644
 +extern volatile bool hv_in_guest;
 +extern volatile u32 hv_rendezvous_active;
 +extern volatile u32 hv_proxy_active;
++extern volatile u32 hv_shutdown_active;
++extern volatile int hv_shutdown_owner_cpu;
++extern volatile u64 hv_shutdown_parked_mask;
 +extern u64 hv_get_stolen_time(void);
 +
  extern enum hv_sptm_mode hv_sptm_mode;
  void hv_sptm_set_mode(enum hv_sptm_mode mode);
  
-@@ -65,9 +79,11 @@ void hv_pt_init(void);
+@@ -65,9 +82,11 @@ void hv_pt_init(void);
  int hv_map(u64 from, u64 to, u64 size, u64 incr);
  int hv_unmap(u64 from, u64 size);
  int hv_map_hw(u64 from, u64 to, u64 size);
@@ -5510,7 +5547,7 @@ index b7fa15e..5ca5cd7 100644
  bool hv_pt_is_ram(u64 ipa);
  int hv_pt_set_writable(u64 ipa, bool writable);
  u64 hv_translate(u64 addr, bool s1only, bool w, u64 *par_out);
-@@ -96,6 +112,8 @@ void virtio_put_buffer(u64 base, int qu, u32 id, u32 len);
+@@ -96,6 +115,8 @@ void virtio_put_buffer(u64 base, int qu, u32 id, u32 len);
  
  /* Exceptions */
  void hv_exc_proxy(struct exc_info *ctx, uartproxy_boot_reason_t reason, u32 type, void *extra);
@@ -5519,7 +5556,7 @@ index b7fa15e..5ca5cd7 100644
  void hv_set_time_stealing(bool enabled, bool reset);
  void hv_add_time(s64 time);
  u64 hv_pmcr0_read(void);
-@@ -107,6 +125,7 @@ void hv_wdt_suspend(void);
+@@ -107,6 +128,7 @@ void hv_wdt_suspend(void);
  void hv_wdt_resume(void);
  void hv_wdt_init(void);
  void hv_wdt_start(int cpu);
@@ -5527,7 +5564,7 @@ index b7fa15e..5ca5cd7 100644
  void hv_wdt_stop(void);
  void hv_wdt_breadcrumb(char c);
  void hv_do_panic(void);
-@@ -138,10 +157,36 @@ void hv_disable_genter_trap(void);
+@@ -138,16 +160,43 @@ void hv_disable_genter_trap(void);
  
  /* HV main */
  void hv_init(void);
@@ -5564,6 +5601,13 @@ index b7fa15e..5ca5cd7 100644
  void hv_rendezvous(void);
  bool hv_switch_cpu(int cpu);
  void hv_pin_cpu(int cpu);
+ void hv_arm_tick(bool secondary);
+ void hv_rearm(void);
+ void hv_maybe_exit(void);
++void hv_shutdown_park_self(void) __attribute__((noreturn));
+ void hv_tick(struct exc_info *ctx);
+ 
+ #endif
 diff --git a/src/hv/hv_asm.S b/src/hv/hv_asm.S
 index 3cbd40c..f029ed3 100644
 --- a/src/hv/hv_asm.S
@@ -5623,10 +5667,10 @@ index 3cbd40c..f029ed3 100644
      eret
  
 diff --git a/src/hv/hv_exc.c b/src/hv/hv_exc.c
-index 581a9bc..fa4a2da 100644
+index 581a9bc..6b3495e 100644
 --- a/src/hv/hv_exc.c
 +++ b/src/hv/hv_exc.c
-@@ -4,13 +4,32 @@
+@@ -4,13 +4,30 @@
  #include "assert.h"
  #include "cpu_regs.h"
  #include "exception.h"
@@ -5637,10 +5681,8 @@ index 581a9bc..fa4a2da 100644
 +#include "hv_win_agx.h"
 +#include "hv_win_ane.h"
 +#include "hv_win_ans.h"
-+#include "hv_win_aop.h"
 +#include "hv_win_cam.h"
 +#include "hv_win_cppc.h"
-+#include "hv_win_mtp.h"
 +#include "hv_win_pcie.h"
 +#include "hv_win_pmc.h"
 +#include "hv_win_psci.h"
@@ -5659,7 +5701,7 @@ index 581a9bc..fa4a2da 100644
  
  #define TIME_ACCOUNTING
  
-@@ -25,10 +44,42 @@ struct hv_pcpu_data {
+@@ -25,10 +42,42 @@ struct hv_pcpu_data {
      u64 pmc_irq_mode;
      u64 exc_entry_pmcr0_cnt;
      u64 mdscr;
@@ -5702,7 +5744,7 @@ index 581a9bc..fa4a2da 100644
  void hv_exit_guest(void) __attribute__((noreturn));
  void hv_gexit(void);
  
-@@ -36,11 +87,137 @@ static u64 stolen_time = 0;
+@@ -36,11 +85,137 @@ static u64 stolen_time = 0;
  static u64 exc_entry_time;
  
  extern u64 hv_cpus_in_guest;
@@ -5840,7 +5882,7 @@ index 581a9bc..fa4a2da 100644
  static void _hv_exc_proxy(struct exc_info *ctx, uartproxy_boot_reason_t reason, u32 type,
                            void *extra)
  {
-@@ -48,11 +225,14 @@ static void _hv_exc_proxy(struct exc_info *ctx, uartproxy_boot_reason_t reason,
+@@ -48,11 +223,14 @@ static void _hv_exc_proxy(struct exc_info *ctx, uartproxy_boot_reason_t reason,
  
      hv_wdt_breadcrumb('P');
  
@@ -5858,7 +5900,7 @@ index 581a9bc..fa4a2da 100644
          hv_rendezvous();
  
      u64 entry_time = mrs(CNTPCT_EL0);
-@@ -70,10 +250,13 @@ static void _hv_exc_proxy(struct exc_info *ctx, uartproxy_boot_reason_t reason,
+@@ -70,10 +248,13 @@ static void _hv_exc_proxy(struct exc_info *ctx, uartproxy_boot_reason_t reason,
  
      hv_wdt_suspend();
      int ret = uartproxy_run(&start);
@@ -5873,7 +5915,7 @@ index 581a9bc..fa4a2da 100644
              hv_wdt_breadcrumb('p');
              if (time_stealing) {
                  u64 lost = mrs(CNTPCT_EL0) - entry_time;
-@@ -81,10 +264,14 @@ static void _hv_exc_proxy(struct exc_info *ctx, uartproxy_boot_reason_t reason,
+@@ -81,10 +262,14 @@ static void _hv_exc_proxy(struct exc_info *ctx, uartproxy_boot_reason_t reason,
              }
              break;
          case EXC_EXIT_GUEST:
@@ -5891,7 +5933,7 @@ index 581a9bc..fa4a2da 100644
              printf("Guest exception not handled, rebooting.\n");
              print_regs(ctx->regs, 0);
              flush_and_reboot(); // does not return
-@@ -101,9 +288,13 @@ static void hv_maybe_switch_cpu(struct exc_info *ctx, uartproxy_boot_reason_t re
+@@ -101,9 +286,13 @@ static void hv_maybe_switch_cpu(struct exc_info *ctx, uartproxy_boot_reason_t re
          } else {
              // Unlock the HV so the target CPU can get into the proxy
              spin_unlock(&bhl);
@@ -5906,7 +5948,7 @@ index 581a9bc..fa4a2da 100644
          }
      }
  }
-@@ -122,9 +313,14 @@ void hv_exc_proxy(struct exc_info *ctx, uartproxy_boot_reason_t reason, u32 type
+@@ -122,9 +311,14 @@ void hv_exc_proxy(struct exc_info *ctx, uartproxy_boot_reason_t reason, u32 type
          } else {
              // Unlock the HV so the target CPU can get into the proxy
              spin_unlock(&bhl);
@@ -5922,7 +5964,7 @@ index 581a9bc..fa4a2da 100644
          }
      }
  
-@@ -138,6 +334,11 @@ void hv_exc_proxy(struct exc_info *ctx, uartproxy_boot_reason_t reason, u32 type
+@@ -138,6 +332,11 @@ void hv_exc_proxy(struct exc_info *ctx, uartproxy_boot_reason_t reason, u32 type
      hv_maybe_switch_cpu(ctx, reason, type, extra);
  }
  
@@ -5934,7 +5976,7 @@ index 581a9bc..fa4a2da 100644
  void hv_set_time_stealing(bool enabled, bool reset)
  {
      time_stealing = enabled;
-@@ -152,23 +353,34 @@ void hv_add_time(s64 time)
+@@ -152,23 +351,34 @@ void hv_add_time(s64 time)
  
  void hv_update_fiq(void)
  {
@@ -5973,7 +6015,7 @@ index 581a9bc..fa4a2da 100644
      fiq_pending |= PERCPU(ipi_pending) || PERCPU(pmc_pending);
      fiq_pending |= hv_sprr_timer_pending();
  
-@@ -183,12 +395,16 @@ void hv_update_fiq(void)
+@@ -183,12 +393,16 @@ void hv_update_fiq(void)
  
  u64 hv_pmcr0_read(void)
  {
@@ -5990,7 +6032,7 @@ index 581a9bc..fa4a2da 100644
      PERCPU(pmc_pending) = !!(val & PMCR0_IACT);
      PERCPU(pmc_irq_mode) = val & PMCR0_IMODE_MASK;
      msr(SYS_IMP_APL_PMCR0, val);
-@@ -202,6 +418,16 @@ void hv_pmcr0_write(u64 val)
+@@ -202,6 +416,16 @@ void hv_pmcr0_write(u64 val)
              _msr(sr_tkn(to), regs[rt]);                                                            \
          return true;
  
@@ -6007,7 +6049,7 @@ index 581a9bc..fa4a2da 100644
  #define SYSREG_PASS(sr)                                                                            \
      case SYSREG_ISS(sr):                                                                           \
          if (is_read)                                                                               \
-@@ -210,7 +436,39 @@ void hv_pmcr0_write(u64 val)
+@@ -210,7 +434,39 @@ void hv_pmcr0_write(u64 val)
              _msr(sr_tkn(sr), regs[rt]);                                                            \
          return true;
  
@@ -6048,7 +6090,7 @@ index 581a9bc..fa4a2da 100644
  {
      u64 reg = iss & (ESR_ISS_MSR_OP0 | ESR_ISS_MSR_OP2 | ESR_ISS_MSR_OP1 | ESR_ISS_MSR_CRn |
                       ESR_ISS_MSR_CRm);
-@@ -221,6 +479,14 @@ static bool hv_handle_msr_unlocked(struct exc_info *ctx, u64 iss)
+@@ -221,6 +477,14 @@ static bool hv_handle_msr_unlocked(struct exc_info *ctx, u64 iss)
  
      regs[31] = 0;
  
@@ -6063,7 +6105,7 @@ index 581a9bc..fa4a2da 100644
      /* Don't handle any TLB maintenance here if we're running in emulated SPRR mode */
      u64 crn = FIELD_GET(ESR_ISS_MSR_CRn, reg);
      if (!is_read && FIELD_GET(ESR_ISS_MSR_OP0, reg) == 1 &&
-@@ -230,64 +496,65 @@ static bool hv_handle_msr_unlocked(struct exc_info *ctx, u64 iss)
+@@ -230,64 +494,65 @@ static bool hv_handle_msr_unlocked(struct exc_info *ctx, u64 iss)
  
      switch (reg) {
          SYSREG_PASS(SYS_TPIDR2_EL0);
@@ -6177,7 +6219,7 @@ index 581a9bc..fa4a2da 100644
  
          /* Outer Sharable TLB maintenance instructions */
          SYSREG_PASS(sys_reg(1, 0, 8, 1, 0)) // TLBI VMALLE1OS
-@@ -346,6 +613,14 @@ static bool hv_handle_msr_unlocked(struct exc_info *ctx, u64 iss)
+@@ -346,6 +611,14 @@ static bool hv_handle_msr_unlocked(struct exc_info *ctx, u64 iss)
  
          /* shadow the interrupt mode and state flag */
          case SYSREG_ISS(SYS_IMP_APL_PMCR0):
@@ -6192,7 +6234,7 @@ index 581a9bc..fa4a2da 100644
              if (is_read)
                  regs[rt] = hv_pmcr0_read();
              else
-@@ -359,6 +634,14 @@ static bool hv_handle_msr_unlocked(struct exc_info *ctx, u64 iss)
+@@ -359,6 +632,14 @@ static bool hv_handle_msr_unlocked(struct exc_info *ctx, u64 iss)
           * disable WFI ret (when going into systemwide sleep), since that breaks things.
           */
          case SYSREG_ISS(SYS_IMP_APL_CYC_OVRD):
@@ -6207,7 +6249,7 @@ index 581a9bc..fa4a2da 100644
              if (is_read) {
                  regs[rt] = mrs(SYS_IMP_APL_CYC_OVRD);
              } else {
-@@ -369,7 +652,7 @@ static bool hv_handle_msr_unlocked(struct exc_info *ctx, u64 iss)
+@@ -369,7 +650,7 @@ static bool hv_handle_msr_unlocked(struct exc_info *ctx, u64 iss)
              return true;
              /* clang-format off */
          /* IPI handling */
@@ -6216,7 +6258,7 @@ index 581a9bc..fa4a2da 100644
          /* M1RACLES reg, handle here due to silly 12.0 "mitigation" */
          case SYSREG_ISS(sys_reg(3, 5, 15, 10, 1)):
              if (is_read)
-@@ -481,14 +764,21 @@ static void hv_exc_entry(void)
+@@ -481,14 +762,26 @@ static void hv_exc_entry(void)
      if (!(mrs(ISR_EL1) & 0x100))
          sysop("msr daifclr, 4");
  
@@ -6224,6 +6266,11 @@ index 581a9bc..fa4a2da 100644
 +    __atomic_and_fetch(&hv_cpus_in_guest, ~BIT(smp_id()), __ATOMIC_ACQ_REL);
 +    hv_maybe_exit();
      spin_lock(&bhl);
++    if (__builtin_expect(__atomic_load_n(&hv_shutdown_active, __ATOMIC_ACQUIRE) != 0u, 0) &&
++        smp_id() != __atomic_load_n(&hv_shutdown_owner_cpu, __ATOMIC_ACQUIRE)) {
++        spin_unlock(&bhl);
++        hv_shutdown_park_self();
++    }
 +    if (hv_should_exit_cpu(smp_id())) {
 +        spin_unlock(&bhl);
 +        hv_exit_guest();
@@ -6243,7 +6290,7 @@ index 581a9bc..fa4a2da 100644
  }
  
  static void hv_exc_exit(struct exc_info *ctx)
-@@ -497,11 +787,15 @@ static void hv_exc_exit(struct exc_info *ctx)
+@@ -497,11 +790,20 @@ static void hv_exc_exit(struct exc_info *ctx)
      hv_update_fiq();
      hv_sprr_timer_arm();
      /* reenable PMU counters */
@@ -6251,6 +6298,11 @@ index 581a9bc..fa4a2da 100644
 +    if (cpu_features->apple_sysregs_unlocked && !hv_win_enabled)
 +        reg_set(SYS_IMP_APL_PMCR0, PERCPU(exc_entry_pmcr0_cnt));
      msr(CNTVOFF_EL2, stolen_time);
++    if (__builtin_expect(__atomic_load_n(&hv_shutdown_active, __ATOMIC_ACQUIRE) != 0u, 0) &&
++        smp_id() != __atomic_load_n(&hv_shutdown_owner_cpu, __ATOMIC_ACQUIRE)) {
++        spin_unlock(&bhl);
++        hv_shutdown_park_self();
++    }
 +    if (hv_should_exit_cpu(smp_id())) {
 +        spin_unlock(&bhl);
 +        hv_exit_guest();
@@ -6262,7 +6314,7 @@ index 581a9bc..fa4a2da 100644
  
      hv_set_spsr(ctx->spsr);
      hv_set_elr(ctx->elr);
-@@ -509,6 +803,26 @@ static void hv_exc_exit(struct exc_info *ctx)
+@@ -509,6 +811,26 @@ static void hv_exc_exit(struct exc_info *ctx)
      msr(SP_EL1, ctx->sp[1]);
  }
  
@@ -6289,10 +6341,15 @@ index 581a9bc..fa4a2da 100644
  static void hv_dump_serror(struct exc_info *ctx)
  {
      /*
-@@ -546,31 +860,413 @@ static void hv_dump_serror(struct exc_info *ctx)
+@@ -546,31 +868,339 @@ static void hv_dump_serror(struct exc_info *ctx)
  
  bool hv_exc_sync(struct exc_info *ctx)
  {
++    if (__builtin_expect(__atomic_load_n(&hv_shutdown_active, __ATOMIC_ACQUIRE) != 0u, 0) &&
++        smp_id() != __atomic_load_n(&hv_shutdown_owner_cpu, __ATOMIC_ACQUIRE)) {
++        hv_shutdown_park_self();
++    }
++
 +    struct hv_pcpu_data *pc = &pcpu[mrs(TPIDR_EL2)];
 +    u64 elr = mrs(ELR_EL2);
 +    u64 esr = mrs(ESR_EL2);
@@ -6439,91 +6496,13 @@ index 581a9bc..fa4a2da 100644
 +                    __atomic_and_fetch(&hv_cpus_in_guest, ~BIT(cpu), __ATOMIC_ACQ_REL);
 +                    hv_maybe_exit();
 +
-+                    u64 saved_cntp_ctl = 0;
-+                    bool mask_cntp = (!hv_win_cyc_ovrd_safe && cpu != boot_cpu_idx);
-+                    if (mask_cntp) {
-+                        saved_cntp_ctl = mrs(CNTP_CTL_EL0);
-+                        msr(CNTP_CTL_EL0, saved_cntp_ctl | CNTx_CTL_IMASK);
-+                        sysop("isb");
-+                    } else {
-+                        u64 cntp_ctl = mrs(CNTP_CTL_EL0);
-+                        if (!(cntp_ctl & CNTx_CTL_ENABLE) || (cntp_ctl & CNTx_CTL_IMASK))
-+                            hv_arm_tick(cpu != boot_cpu_idx);
-+                    }
++                    u64 cntp_ctl = mrs(CNTP_CTL_EL0);
++                    if (!(cntp_ctl & CNTx_CTL_ENABLE) || (cntp_ctl & CNTx_CTL_IMASK))
++                        hv_arm_tick(cpu != boot_cpu_idx);
 +
-+                    /* Loop WFE until a genuine wake condition fires (iteration 1 consumes stale
-+                     * ARMv8 ERET Event Register = 1; iteration 2+ genuinely sleeps in WFE). */
-+                    bool host_break = false;
-+                    for (;;) {
-+                        hv_maybe_exit();
-+                        if (__atomic_load_n(&hv_rendezvous_active, __ATOMIC_ACQUIRE) != 0 ||
-+                            __atomic_load_n(&hv_proxy_active, __ATOMIC_ACQUIRE) != 0)
-+                            break;
-+
-+                        if (mrs(SYS_IMP_APL_IPI_SR_EL1) & IPI_SR_PENDING) {
-+                            msr(SYS_IMP_APL_IPI_SR_EL1, IPI_SR_PENDING);
-+                            sysop("dsb ish");
-+                            sysop("isb");
-+                            hv_win_vgic_drain_pending(cpu);
-+                            hv_win_vgic_update_vi(cpu);
-+                            if (mrs(HCR_EL2) & HCR_VI)
-+                                break;
-+                        }
-+
-+                        bool vtmr = (mrs(CNTV_CTL_EL02) == (CNTx_CTL_ISTATUS | CNTx_CTL_ENABLE)) &&
-+                                    hv_win_vgic_irq_enabled(cpu, HV_WIN_VGIC_PPI_VTIMER);
-+                        bool ptmr = (mrs(CNTP_CTL_EL02) == (CNTx_CTL_ISTATUS | CNTx_CTL_ENABLE)) &&
-+                                    hv_win_vgic_irq_enabled(cpu, HV_WIN_VGIC_PPI_PTIMER);
-+                        hv_win_vgic_update_timers();
-+                        hv_win_vgic_drain_pending(cpu);
-+                        hv_win_vgic_update_vi(cpu);
-+                        if (vtmr || ptmr || (mrs(HCR_EL2) & HCR_VI) || (mrs(ISR_EL1) & BIT(7)))
-+                            break;
-+
-+                        if (!mask_cntp &&
-+                            mrs(CNTP_CTL_EL0) == (CNTx_CTL_ISTATUS | CNTx_CTL_ENABLE)) {
-+                            if (cpu == boot_cpu_idx) {
-+                                hv_wdt_pet();
-+                                if (__atomic_load_n(&hv_rendezvous_active, __ATOMIC_ACQUIRE) == 0 &&
-+                                    __atomic_load_n(&hv_proxy_active, __ATOMIC_ACQUIRE) == 0) {
-+                                    spin_lock(&bhl);
-+                                    if (!hv_win_sleep_is_standby()) {
-+                                        hv_win_mtp_tick();
-+                                        hv_win_aop_poll();
-+                                    }
-+                                    hv_win_cppc_tick();
-+                                    if (hv_win_has_usb_tether()) {
-+                                        hv_win_vuart_poll();
-+                                        hv_win_maybe_emit_heartbeat(ctx->elr);
-+                                        iodev_handle_events(uartproxy_iodev);
-+                                        host_break = iodev_can_read(uartproxy_iodev);
-+                                    }
-+                                    spin_unlock(&bhl);
-+                                    if (host_break)
-+                                        break;
-+                                    if (!hv_win_sleep_display_blanked())
-+                                        hv_win_fb_shadow_tick();
-+                                }
-+                                hv_arm_tick(false);
-+                            } else {
-+                                hv_arm_tick(true);
-+                            }
-+                            continue;
-+                        }
-+
++                    if (__atomic_load_n(&hv_rendezvous_active, __ATOMIC_ACQUIRE) == 0 &&
++                        __atomic_load_n(&hv_proxy_active, __ATOMIC_ACQUIRE) == 0)
 +                        sysop("wfe");
-+                    }
-+
-+                    if (mask_cntp) {
-+                        if ((saved_cntp_ctl & (CNTx_CTL_ENABLE | CNTx_CTL_IMASK)) ==
-+                                CNTx_CTL_ENABLE &&
-+                            (mrs(CNTP_CTL_EL0) & CNTx_CTL_ISTATUS)) {
-+                            hv_arm_tick(true);
-+                        } else {
-+                            msr(CNTP_CTL_EL0, saved_cntp_ctl);
-+                            sysop("isb");
-+                        }
-+                    }
 +
 +                    for (;;) {
 +                        while (__atomic_load_n(&hv_rendezvous_active, __ATOMIC_ACQUIRE) != 0 ||
@@ -6542,8 +6521,7 @@ index 581a9bc..fa4a2da 100644
 +                    if (mrs(ISR_EL1) & BIT(7))
 +                        hv_win_vgic_handle_irq();
 +
-+                    if (host_break ||
-+                        mrs(CNTP_CTL_EL0) == (CNTx_CTL_ISTATUS | CNTx_CTL_ENABLE)) {
++                    if (mrs(CNTP_CTL_EL0) == (CNTx_CTL_ISTATUS | CNTx_CTL_ENABLE)) {
 +                        msr(CNTP_CTL_EL0, CNTx_CTL_ISTATUS | CNTx_CTL_IMASK | CNTx_CTL_ENABLE);
 +                        if (cpu == boot_cpu_idx) {
 +                            hv_wdt_pet();
@@ -6705,7 +6683,7 @@ index 581a9bc..fa4a2da 100644
              if (hv_hvc_dispatch_unlocked(ctx, FIELD_GET(ESR_ISS, ctx->esr))) {
                  hv_wdt_breadcrumb('s');
                  return do_gexit;
-@@ -581,13 +1277,15 @@ bool hv_exc_sync(struct exc_info *ctx)
+@@ -581,13 +1211,15 @@ bool hv_exc_sync(struct exc_info *ctx)
      if (handled) {
          hv_wdt_breadcrumb('#');
  
@@ -6724,7 +6702,7 @@ index 581a9bc..fa4a2da 100644
          hv_wdt_breadcrumb('s');
          return do_gexit;
      }
-@@ -642,10 +1340,26 @@ bool hv_exc_sync(struct exc_info *ctx)
+@@ -642,10 +1274,26 @@ bool hv_exc_sync(struct exc_info *ctx)
          hv_wdt_breadcrumb('-');
          // VM code can forward a nested SError exception here
          if (FIELD_GET(ESR_EC, ctx->esr) == ESR_EC_SERROR) {
@@ -6752,11 +6730,15 @@ index 581a9bc..fa4a2da 100644
      }
  
      // We handle trapped GENTER instructions by just disabling the trap and executing the
-@@ -663,6 +1377,89 @@ bool hv_exc_sync(struct exc_info *ctx)
+@@ -663,6 +1311,93 @@ bool hv_exc_sync(struct exc_info *ctx)
  
  void hv_exc_irq(struct exc_info *ctx)
  {
 +    if (hv_win_enabled) {
++        if (__builtin_expect(__atomic_load_n(&hv_shutdown_active, __ATOMIC_ACQUIRE) != 0u, 0) &&
++            smp_id() != __atomic_load_n(&hv_shutdown_owner_cpu, __ATOMIC_ACQUIRE)) {
++            hv_shutdown_park_self();
++        }
 +        int cpu = smp_id();
 +        u64 elr = mrs(ELR_EL2);
 +        struct hv_pcpu_data *pc = &pcpu[cpu];
@@ -6842,7 +6824,7 @@ index 581a9bc..fa4a2da 100644
      hv_wdt_breadcrumb('I');
      hv_get_context(ctx);
      hv_exc_entry();
-@@ -686,7 +1483,99 @@ void hv_exc_fiq(struct exc_info *ctx)
+@@ -686,7 +1421,99 @@ void hv_exc_fiq(struct exc_info *ctx)
      if (interruptible_cpu == -1)
          interruptible_cpu = boot_cpu_idx;
  
@@ -6943,7 +6925,7 @@ index 581a9bc..fa4a2da 100644
          // Non-interruptible CPU and it was just a timer tick (or spurious), so just update FIQs
          hv_update_fiq();
          hv_arm_tick(true);
-@@ -713,30 +1602,38 @@ void hv_exc_fiq(struct exc_info *ctx)
+@@ -713,30 +1540,38 @@ void hv_exc_fiq(struct exc_info *ctx)
          hv_exc_proxy(ctx, START_HV, HV_VTIMER, NULL);
      }
  
@@ -6995,7 +6977,7 @@ index 581a9bc..fa4a2da 100644
      }
  
      hv_maybe_switch_cpu(ctx, START_HV, HV_CPU_SWITCH, NULL);
-@@ -751,7 +1648,13 @@ void hv_exc_serr(struct exc_info *ctx)
+@@ -751,7 +1586,13 @@ void hv_exc_serr(struct exc_info *ctx)
      hv_wdt_breadcrumb('E');
      hv_get_context(ctx);
      hv_exc_entry();
@@ -7673,7 +7655,7 @@ index 0814f1b..9867244 100644
  }
 diff --git a/src/hv/hv_win.h b/src/hv/hv_win.h
 new file mode 100644
-index 0000000..bcd54b0
+index 0000000..ca52a81
 --- /dev/null
 +++ b/src/hv/hv_win.h
 @@ -0,0 +1,1859 @@
@@ -8739,7 +8721,7 @@ index 0000000..bcd54b0
 +#define HV_WIN_BL_EVT_AC_CHANGED  (1u << 1)
 +#define HV_WIN_BL_EVT_THERM_TRIP  (1u << 2)
 +#define HV_WIN_BL_EVT_PWRBTN      (1u << 3)
-+#define HV_WIN_BL_THERM_TRIP_DK   3732u /* 100.0 C in deci-Kelvin */
++#define HV_WIN_BL_THERM_TRIP_DK   3932u /* 120.0 C in deci-Kelvin (M4 PMP hot warning / _HOT) */
 +
 +/* Apple FPWM1 / PWM0 keyboard backlight registers (mainline Linux drivers/pwm/pwm-apple.c) */
 +#define HV_WIN_FPWM_REG_CTRL         0x00u
@@ -8812,7 +8794,7 @@ index 0000000..bcd54b0
 +/*
 + * Compute CNTHCTL_EL2 event-stream bits (EVNTIS[17] | EVNTI[7:4] | EVNTEN[2]) scaled to CNTFRQ_EL0:
 + *   - 24 MHz (M1/M2/M3): EVNTIS=0, EVNTI=13 -> bit 13 -> 2^14 / 24 MHz = 682.7 us (~1.46 kHz)
-+ *   - 1 GHz + FEAT_ECV (M4/M5): EVNTIS=1, EVNTI=12 -> bit 20 -> 2^21 / 1 GHz = 2.097 ms (~477 Hz)
++ *   - 1 GHz + FEAT_ECV (M4/M5): EVNTIS=1, EVNTI=10 -> bit 18 -> 2^19 / 1 GHz = 524.3 us (~1.91 kHz)
 + *     (without EVNTIS=1, EVNTI=13 on 1 GHz fires every 16.38 us = 61,035 wakeups/sec/CPU!)
 + *   - 1 GHz without ECV fallback: EVNTIS=0, EVNTI=15 -> bit 15 -> 65.5 us
 + */
@@ -8822,7 +8804,7 @@ index 0000000..bcd54b0
 +    const u64 evntis = 1ULL << 17;
 +    if (cntfrq >= 100000000ULL) {
 +        if (has_ecv)
-+            return evntis | (12ULL << 4) | evnten;
++            return evntis | (10ULL << 4) | evnten;
 +        return (15ULL << 4) | evnten;
 +    }
 +    return (13ULL << 4) | evnten;
@@ -26594,10 +26576,10 @@ index 0000000..70eda0d
 +#endif /* HV_WIN_PMC_H */
 diff --git a/src/hv/hv_win_psci.c b/src/hv/hv_win_psci.c
 new file mode 100644
-index 0000000..994a1ec
+index 0000000..bc0eb80
 --- /dev/null
 +++ b/src/hv/hv_win_psci.c
-@@ -0,0 +1,1855 @@
+@@ -0,0 +1,1974 @@
 +/* SPDX-License-Identifier: GPL-2.0-or-later OR MIT */
 +
 +#include "hv_win_psci.h"
@@ -26668,6 +26650,8 @@ index 0000000..994a1ec
 +#include "spmi.h"
 +#include "string.h"
 +#include "uartproxy.h"
++#include "usb.h"
++#include "usb_dwc3.h"
 +#include "utils.h"
 +#include "wdt.h"
 +#include "xnuboot.h"
@@ -26728,30 +26712,104 @@ index 0000000..994a1ec
 +bool hv_win_psci_should_mask_cntp_standby(bool cyc_ovrd_safe, bool in_standby, bool is_boot_cpu,
 +                                          bool cable_free)
 +{
++    (void)cyc_ovrd_safe;
 +    if (in_standby && (!is_boot_cpu || cable_free))
 +        return true;
 +    if (!in_standby && is_boot_cpu && cable_free)
 +        return true;
-+    if (!cyc_ovrd_safe && !is_boot_cpu)
-+        return true;
 +    return false;
 +}
 +
-+u32 hv_win_psci_run_standby_loop(const struct hv_win_psci_standby_loop_ops *ops, void *ctx)
++bool hv_win_psci_park_siblings_for_shutdown(int caller_cpu, int boot_cpu, volatile int *owner_cpu,
++                                            volatile u32 *shutdown_active,
++                                            volatile u64 *in_guest_mask, volatile u64 *parked_mask,
++                                            u64 timeout_ticks, u64 resend_interval_ticks,
++                                            const struct hv_win_psci_shutdown_park_ops *ops,
++                                            void *ctx,
++                                            struct hv_win_psci_shutdown_park_result *res_out)
 +{
-+    if (!ops || !ops->wait_core)
-+        return HV_PSCI_WAKE_IRQ_NONE;
++    if (res_out)
++        memset(res_out, 0, sizeof(*res_out));
++    if (!owner_cpu || !shutdown_active || !in_guest_mask || !parked_mask)
++        return false;
 +
-+    for (;;) {
-+        if (ops->maybe_exit && ops->maybe_exit(ctx))
-+            return HV_PSCI_WAKE_IRQ_NONE;
-+        if (ops->rendezvous_or_proxy && ops->rendezvous_or_proxy(ctx))
-+            return HV_PSCI_WAKE_IRQ_NONE;
-+        u32 wake_irq = ops->poll_wake_irq ? ops->poll_wake_irq(ctx) : HV_PSCI_WAKE_IRQ_NONE;
-+        if (wake_irq != HV_PSCI_WAKE_IRQ_NONE || (ops->vi_pending && ops->vi_pending(ctx)))
-+            return wake_irq;
-+        ops->wait_core(ctx);
++    int expected = -1;
++    if (!__atomic_compare_exchange_n(owner_cpu, &expected, caller_cpu, false, __ATOMIC_SEQ_CST,
++                                     __ATOMIC_SEQ_CST)) {
++        if (ops && ops->park_self)
++            ops->park_self(ctx);
++        return false;
 +    }
++
++    if (ops && ops->on_wdt_suspend)
++        ops->on_wdt_suspend(ctx);
++
++    u64 caller_bit = (caller_cpu >= 0 && caller_cpu < MAX_CPUS) ? (1ULL << (u32)caller_cpu) : 0ULL;
++    u64 boot_bit = (boot_cpu >= 0 && boot_cpu < MAX_CPUS) ? (1ULL << (u32)boot_cpu) : 0ULL;
++
++    __atomic_store_n(shutdown_active, 1u, __ATOMIC_SEQ_CST);
++    if (caller_bit)
++        __atomic_and_fetch(in_guest_mask, ~caller_bit, __ATOMIC_SEQ_CST);
++
++    u64 started = (ops && ops->load_started_mask) ? ops->load_started_mask(ctx) : 0ULL;
++    u64 in_guest_init = __atomic_load_n(in_guest_mask, __ATOMIC_ACQUIRE);
++    u64 target_mask = (started | boot_bit | in_guest_init) & ~caller_bit;
++    u32 ipi_waves = 0u;
++
++    if (target_mask != 0ULL) {
++        if (ops && ops->send_sev)
++            ops->send_sev(ctx);
++        if (ops && ops->send_ipi) {
++            for (int i = 0; i < MAX_CPUS; i++) {
++                if (target_mask & (1ULL << (u32)i))
++                    ops->send_ipi(i, ctx);
++            }
++        }
++        ipi_waves = 1u;
++    }
++
++    u64 start = (ops && ops->now_ticks) ? ops->now_ticks(ctx) : 0ULL;
++    u64 last_resend = start;
++    u64 resend_iv = resend_interval_ticks ? resend_interval_ticks : 1ULL;
++    u64 remaining = target_mask;
++
++    while (remaining != 0ULL) {
++        u64 parked = __atomic_load_n(parked_mask, __ATOMIC_ACQUIRE);
++        u64 in_guest = __atomic_load_n(in_guest_mask, __ATOMIC_ACQUIRE);
++        u64 cur_started = (ops && ops->load_started_mask) ? ops->load_started_mask(ctx) : 0ULL;
++        u64 active = (cur_started | boot_bit | in_guest) & target_mask;
++        remaining = active & ~parked;
++        if (remaining == 0ULL)
++            break;
++
++        if (!ops || !ops->now_ticks || timeout_ticks == 0ULL)
++            break;
++        u64 now = ops->now_ticks(ctx);
++        if ((now - start) >= timeout_ticks)
++            break;
++
++        if ((now - last_resend) >= resend_iv) {
++            last_resend = now;
++            if (ops->send_sev)
++                ops->send_sev(ctx);
++            if (ops->send_ipi) {
++                for (int i = 0; i < MAX_CPUS; i++) {
++                    if (remaining & (1ULL << (u32)i))
++                        ops->send_ipi(i, ctx);
++                }
++            }
++            ipi_waves++;
++        }
++    }
++
++    if (res_out) {
++        res_out->won_ownership = true;
++        res_out->target_mask = target_mask;
++        res_out->parked_mask = __atomic_load_n(parked_mask, __ATOMIC_ACQUIRE);
++        res_out->remaining_mask = remaining;
++        res_out->ipi_waves = ipi_waves;
++    }
++    return true;
 +}
 +
 +u32 hv_win_psci_classify_wake_irq(u32 aic_irq, u32 dc_irq, u32 smc_irq, bool is_xhci_irq,
@@ -26803,6 +26861,7 @@ index 0000000..994a1ec
 +#define PMU_SHUTDOWN_FLAG_BIT        ((u8)BIT(3))
 +
 +extern u64 hv_cpus_in_guest;
++extern bool hv_started_cpus[MAX_CPUS];
 +extern spinlock_t bhl;
 +void hv_exit_guest(void) __attribute__((noreturn));
 +
@@ -26919,11 +26978,96 @@ index 0000000..994a1ec
 +           orig_before, after, target, rc_rd, rc_wr, rc_ver);
 +}
 +
++static void hw_shutdown_park_self_cb(void *ctx)
++{
++    (void)ctx;
++    hv_shutdown_park_self();
++}
++
++static void hw_shutdown_wdt_suspend_cb(void *ctx)
++{
++    (void)ctx;
++    hv_wdt_suspend();
++}
++
++static void hw_shutdown_send_sev_cb(void *ctx)
++{
++    (void)ctx;
++    sysop("dsb ish");
++    sysop("sev");
++}
++
++static void hw_shutdown_send_ipi_cb(int cpu, void *ctx)
++{
++    (void)ctx;
++    smp_send_ipi(cpu);
++}
++
++static u64 hw_shutdown_now_ticks_cb(void *ctx)
++{
++    (void)ctx;
++    return mrs(CNTPCT_EL0);
++}
++
++static u64 hw_shutdown_load_started_mask_cb(void *ctx)
++{
++    (void)ctx;
++    u64 mask = 0ULL;
++    for (int i = 0; i < MAX_CPUS; i++) {
++        if (__atomic_load_n(&hv_started_cpus[i], __ATOMIC_ACQUIRE))
++            mask |= BIT(i);
++    }
++    return mask;
++}
++
++static const struct hv_win_psci_shutdown_park_ops g_hw_shutdown_park_ops = {
++    .park_self = hw_shutdown_park_self_cb,
++    .on_wdt_suspend = hw_shutdown_wdt_suspend_cb,
++    .send_sev = hw_shutdown_send_sev_cb,
++    .send_ipi = hw_shutdown_send_ipi_cb,
++    .now_ticks = hw_shutdown_now_ticks_cb,
++    .load_started_mask = hw_shutdown_load_started_mask_cb,
++};
++
 +static void hw_system_off(void)
 +{
 +    if (hv_win_standalone) {
-+        printf("HV WIN PSCI: SYSTEM_OFF requested by guest (standalone) -> quiescing & powering off\n");
-+        hv_wdt_suspend();
++        int me = smp_id();
++        u64 freq = mrs(CNTFRQ_EL0);
++        u64 timeout_ticks = freq ? (freq / 20ULL) : 1200000ULL;    /* 50 ms bounded wait */
++        u64 resend_ticks = freq ? (freq / 1000ULL) : 24000ULL;     /* 1 ms IPI resend */
++        struct hv_win_psci_shutdown_park_result park_res;
++
++        /* 1. Stop/park ALL sibling CPUs in DAIF=0xf + timers=0 + wfe loop FIRST so no
++         *    other CPU can touch SMC/NVMe/USB/timers during SYSTEM_OFF. */
++        (void)hv_win_psci_park_siblings_for_shutdown(
++            me, boot_cpu_idx, &hv_shutdown_owner_cpu, &hv_shutdown_active, &hv_cpus_in_guest,
++            &hv_shutdown_parked_mask, timeout_ticks, resend_ticks, &g_hw_shutdown_park_ops, NULL,
++            &park_res);
++
++        if (park_res.remaining_mask != 0ULL) {
++            iodev_force_unlock_for_wdt();
++            usb_dwc3_force_unlock_all();
++        }
++
++        hv_wdt_stop();
++
++        printf("HV WIN PSCI: SYSTEM_OFF requested by guest (standalone, cpu=%d) -> "
++               "siblings parked (target=0x%lx parked=0x%lx rem=0x%lx waves=%u); "
++               "quiescing & powering off\n",
++               me, park_res.target_mask, park_res.parked_mask, park_res.remaining_mask,
++               park_res.ipi_waves);
++
++        /* 2. Mask ALL physical AIC interrupts so no pending IRQ races teardown or SMC off. */
++        if (aic) {
++            u32 total_irqs = aic->nr_die * aic->max_irq;
++            for (u32 i = 0u; i < total_irqs; i++)
++                aic_set_mask((int)i, true);
++            for (u32 drain = 0u; drain < 64u && (mrs(ISR_EL1) & BIT(7)); drain++)
++                (void)aic_ack();
++        }
++
++        /* 3. Quiesce devices (WDT, PMC, ANE, ISP/CAM, xHCI, MTP, ANS) & write PMU leg_scrpad. */
 +        wdt_disable();
 +        hv_win_pmc_floor_quiesce();
 +        hv_win_ane_quiesce();
@@ -26931,12 +27075,18 @@ index 0000000..994a1ec
 +        hv_win_xhci_quiesce();
 +        hv_win_mtp_quiesce();
 +        hv_win_ans_quiesce();
-+        if (aic && g_wake_smc_irq && g_wake_smc_irq < aic->nr_die * aic->max_irq)
-+            aic_set_mask((int)g_wake_smc_irq, true);
 +        hw_pmu_prepare_power_transition(true);
-+        iodev_console_flush();
 +
 +        smc_dev_t *smc = hv_win_get_shared_smc();
++        printf("HV WIN PSCI: disconnecting USB DWC3 & issuing SMC %s -> awaiting power rail cut\n",
++               smc ? "NTAP=0 / MBSE offw / off1" : "(unavailable)");
++        iodev_console_flush();
++        udelay(5000);
++
++        /* Soft-disconnect & shut down tethered USB DWC3 (DCTL.RUN_STOP=0, CSFTRST, DART off)
++         * right before SMC MBSE offw/off1 so active USB host traffic cannot bounce the rail. */
++        usb_iodev_shutdown();
++
 +        if (smc) {
 +            /* Apple SMC NTAP + MBSE shutdown sequence (matching Asahi macsmc-reboot.c):
 +             *   1. Drain any stale SMC mailbox replies
@@ -26963,8 +27113,10 @@ index 0000000..994a1ec
 +        iodev_console_flush();
 +
 +        msr(CNTP_CTL_EL0, 0);
++        msr(CNTV_CTL_EL0, 0);
 +        msr(CNTV_CTL_EL02, 0);
 +        msr(CNTP_CTL_EL02, 0);
++        hv_write_hcr(mrs(HCR_EL2) & ~(HCR_VI | HCR_VF));
 +        sysop("msr daifset, #0xf");
 +        sysop("isb");
 +
@@ -27124,7 +27276,7 @@ index 0000000..994a1ec
 +{
 +    if (!hv_win_cyc_ovrd_safe) {
 +        /* M4/M5 locks CYC_OVRD -> raw Forgetful-CPU WFI wipes x0..x31 on wake.
-+         * Use architectural WFE driven by CNTHCTL_EL2.EVNTEN=1 (~2.1 ms event stream
++         * Use architectural WFE driven by CNTHCTL_EL2.EVNTEN=1 (~524 us event stream
 +         * on 1 GHz M4/M5) + cross-core SEV instead of _deep_wfi_helper()/WFI. */
 +        sysop("wfe");
 +        return;
@@ -27160,6 +27312,7 @@ index 0000000..994a1ec
 +             * shadow FB blitter keeps running at full cadence even while Windows idles CPU 0
 +             * (scheduling DWM/UI on P-cores), without spuriously waking EL1 from standby. */
 +            for (;;) {
++                hv_maybe_exit();
 +                if (mrs(CNTP_CTL_EL0) == (CNTx_CTL_ISTATUS | CNTx_CTL_ENABLE)) {
 +                    hv_wdt_pet();
 +                    /* Serialize shared MTP / AOP / DWC3 USB0 state with bhl (hv_cpus_in_guest bit
@@ -27197,19 +27350,15 @@ index 0000000..994a1ec
 +                hv_psci_wait_core(use_deep);
 +            }
 +        } else {
-+            /* Mask CNTP_CTL_EL0 across WFI/WFE on CPU 0 (cable-free), on any secondary core
-+             * during S0ix standby, or on non-boot M4 cores (!hv_win_cyc_ovrd_safe) during active
-+             * standby so the 100 Hz secondary HV tick never spuriously kicks the core out of
-+             * PSCI CPU_SUSPEND (CNTHCTL.EVNTEN still wakes WFE at ~477 Hz for hv_maybe_exit /
-+             * rendezvous checks while Windows stays asleep). When USB-C tether/VLink is active on
-+             * boot_cpu_idx, keep the tick unmasked so VUART and proxy break-in stay responsive. */
++            /* Mask CNTP_CTL_EL0 across WFI on CPU 0 (or on any secondary core during S0ix
++             * standby) so periodic EL2 ticks never wake cores prematurely from deep_wfi().
++             * When USB-C tether/VLink is active on CPU 0, keep the tick unmasked so VUART
++             * and proxy break-in stay responsive. */
 +            u64 saved_cntp_ctl = 0;
 +            bool cable_free = !hv_win_has_usb_tether();
 +            bool mask_cntp = hv_win_psci_should_mask_cntp_standby(
 +                hv_win_cyc_ovrd_safe, in_standby, cpu == boot_cpu_idx, cable_free);
 +            if (mask_cntp) {
-+                if (cpu == boot_cpu_idx && !in_standby)
-+                    hv_wdt_pet();
 +                saved_cntp_ctl = mrs(CNTP_CTL_EL0);
 +                msr(CNTP_CTL_EL0, saved_cntp_ctl | CNTx_CTL_IMASK);
 +                sysop("isb");
@@ -27218,73 +27367,31 @@ index 0000000..994a1ec
 +                if (!(cntp_ctl & CNTx_CTL_ENABLE) || (cntp_ctl & CNTx_CTL_IMASK))
 +                    hv_arm_tick(false);
 +            }
-+
-+            /* Loop until a genuine guest wakeup arrives (or rendezvous/proxy triggers).
-+             * On ARMv8, ERET sets the per-PE Event Register = 1, so an unlooped WFE exits in
-+             * ~1 ns and causes a 1M/s PSCI CPU_SUSPEND busy-spin! Iteration 1 consumes stale
-+             * Event Register; iteration 2+ genuinely sleeps in low-power WFE until real FIQ
-+             * (guest virtual/physical timer or Apple Fast IPI), physical IRQ, SEV, or EVNTEN. */
-+            for (;;) {
-+                hv_maybe_exit();
-+                if (__atomic_load_n(&hv_rendezvous_active, __ATOMIC_ACQUIRE) != 0 ||
-+                    __atomic_load_n(&hv_proxy_active, __ATOMIC_ACQUIRE) != 0)
-+                    break;
-+
-+                if (!mask_cntp && mrs(CNTP_CTL_EL0) == (CNTx_CTL_ISTATUS | CNTx_CTL_ENABLE)) {
-+                    if (cpu == boot_cpu_idx && hv_win_has_usb_tether()) {
-+                        bool host_break = false;
-+                        hv_wdt_pet();
-+                        if (__atomic_load_n(&hv_rendezvous_active, __ATOMIC_ACQUIRE) == 0 &&
-+                            __atomic_load_n(&hv_proxy_active, __ATOMIC_ACQUIRE) == 0) {
-+                            spin_lock(&bhl);
-+                            if (!in_standby) {
-+                                hv_win_mtp_tick();
-+                                hv_win_aop_poll();
-+                                hv_win_cppc_tick();
-+                            }
-+                            hv_win_vuart_poll();
-+                            hv_win_maybe_emit_heartbeat(mrs(ELR_EL2));
-+                            iodev_handle_events(uartproxy_iodev);
-+                            host_break = iodev_can_read(uartproxy_iodev);
-+                            spin_unlock(&bhl);
-+                        }
-+                        if (host_break)
-+                            break;
-+                        hv_arm_tick(false);
-+                    } else {
-+                        hv_arm_tick(cpu != boot_cpu_idx);
-+                        if (cpu == boot_cpu_idx && !in_standby)
-+                            hv_wdt_pet();
-+                    }
-+                } else if (mask_cntp && cpu == boot_cpu_idx && !in_standby) {
-+                    hv_wdt_pet();
-+                }
-+
-+                wake_irq = hw_poll_wake_irq(cpu, true);
-+                if (wake_irq != HV_PSCI_WAKE_IRQ_NONE || (mrs(HCR_EL2) & HCR_VI))
-+                    break;
-+
-+                if (!mask_cntp && hv_win_has_usb_tether() && cpu == boot_cpu_idx) {
-+                    u64 cntp_ctl = mrs(CNTP_CTL_EL0);
-+                    if (!(cntp_ctl & CNTx_CTL_ENABLE) || (cntp_ctl & CNTx_CTL_IMASK))
-+                        hv_arm_tick(false);
-+                }
-+
-+                hv_psci_wait_core(use_deep);
-+            }
-+
++            hv_psci_wait_core(use_deep);
++            hv_maybe_exit();
 +            if (mask_cntp) {
-+                if (cpu != boot_cpu_idx &&
-+                    (saved_cntp_ctl & (CNTx_CTL_ENABLE | CNTx_CTL_IMASK)) == CNTx_CTL_ENABLE &&
-+                    (mrs(CNTP_CTL_EL0) & CNTx_CTL_ISTATUS)) {
-+                    hv_arm_tick(true);
-+                } else {
-+                    msr(CNTP_CTL_EL0, saved_cntp_ctl);
-+                    sysop("isb");
-+                }
++                msr(CNTP_CTL_EL0, saved_cntp_ctl);
++                sysop("isb");
 +                if (cpu == boot_cpu_idx && !in_standby)
 +                    hv_wdt_pet();
++            } else if (cpu == boot_cpu_idx && hv_win_has_usb_tether() &&
++                       mrs(CNTP_CTL_EL0) == (CNTx_CTL_ISTATUS | CNTx_CTL_ENABLE)) {
++                bool host_break = false;
++                hv_wdt_pet();
++                if (__atomic_load_n(&hv_rendezvous_active, __ATOMIC_ACQUIRE) == 0 &&
++                    __atomic_load_n(&hv_proxy_active, __ATOMIC_ACQUIRE) == 0) {
++                    spin_lock(&bhl);
++                    hv_win_vuart_poll();
++                    hv_win_maybe_emit_heartbeat(mrs(ELR_EL2));
++                    iodev_handle_events(uartproxy_iodev);
++                    host_break = iodev_can_read(uartproxy_iodev);
++                    spin_unlock(&bhl);
++                }
++                if (!host_break)
++                    hv_arm_tick(false);
 +            }
++            hv_maybe_exit();
++            wake_irq = hw_poll_wake_irq(cpu, true);
 +        }
 +    } else if (wait_mode == HV_PSCI_WAIT_SYSTEM) {
 +        /* Mask EL2 HV tick during S0ix sleep so the CPU remains in deep-WFI core retention
@@ -27367,14 +27474,8 @@ index 0000000..994a1ec
 +            }
 +
 +            if (mask_cntp) {
-+                if (cpu != boot_cpu_idx &&
-+                    (saved_cntp_ctl & (CNTx_CTL_ENABLE | CNTx_CTL_IMASK)) == CNTx_CTL_ENABLE &&
-+                    (mrs(CNTP_CTL_EL0) & CNTx_CTL_ISTATUS)) {
-+                    hv_arm_tick(true);
-+                } else {
-+                    msr(CNTP_CTL_EL0, saved_cntp_ctl);
-+                    sysop("isb");
-+                }
++                msr(CNTP_CTL_EL0, saved_cntp_ctl);
++                sysop("isb");
 +                if (cpu == boot_cpu_idx && !in_standby)
 +                    hv_wdt_pet();
 +            }
@@ -28455,10 +28556,10 @@ index 0000000..994a1ec
 +#endif
 diff --git a/src/hv/hv_win_psci.h b/src/hv/hv_win_psci.h
 new file mode 100644
-index 0000000..daf44ab
+index 0000000..430843b
 --- /dev/null
 +++ b/src/hv/hv_win_psci.h
-@@ -0,0 +1,282 @@
+@@ -0,0 +1,300 @@
 +/* SPDX-License-Identifier: GPL-2.0-or-later OR MIT */
 +
 +#ifndef HV_WIN_PSCI_H
@@ -28702,21 +28803,39 @@ index 0000000..daf44ab
 + * 564 on live T8132, 999 on T6041, 502 on T8112). */
 +u32 hv_win_psci_select_smc_wake_irq(const u32 *irqs, u32 count);
 +
-+/* Decide whether CNTP_CTL_EL0 should be masked across standby WFI/WFE (masks secondary M4
-+ * cores where !cyc_ovrd_safe so the 100 Hz HV tick does not kick them out of CPU_SUSPEND). */
++/* Decide whether CNTP_CTL_EL0 should be masked across standby WFI/WFE (masks boot CPU
++ * cable-free or any core during S0ix standby; active secondary cores keep CNTP unmasked). */
 +bool hv_win_psci_should_mask_cntp_standby(bool cyc_ovrd_safe, bool in_standby, bool is_boot_cpu,
 +                                          bool cable_free);
 +
-+/* Host-testable generic standby WFE loop model (consumes stale ERET Event Register on iter 1
-+ * and sleeps until a genuine wake IRQ, HCR_VI, rendezvous/proxy, or HV exit). */
-+struct hv_win_psci_standby_loop_ops {
-+    bool (*maybe_exit)(void *ctx);
-+    bool (*rendezvous_or_proxy)(void *ctx);
-+    u32 (*poll_wake_irq)(void *ctx);
-+    bool (*vi_pending)(void *ctx);
-+    void (*wait_core)(void *ctx);
++/* Host-testable sibling-CPU parking coordinator for PSCI SYSTEM_OFF:
++ * claims sole shutdown ownership via atomic CAS, suspends EL2 WDT, broadcasts SEV+IPI to
++ * all active sibling CPUs (from ANY calling CPU, boot or secondary), and waits up to
++ * timeout_ticks (e.g. 50 ms) with periodic IPI resends so SYSTEM_OFF can never deadlock. */
++struct hv_win_psci_shutdown_park_ops {
++    void (*park_self)(void *ctx);
++    void (*on_wdt_suspend)(void *ctx);
++    void (*send_sev)(void *ctx);
++    void (*send_ipi)(int cpu, void *ctx);
++    u64 (*now_ticks)(void *ctx);
++    u64 (*load_started_mask)(void *ctx);
 +};
-+u32 hv_win_psci_run_standby_loop(const struct hv_win_psci_standby_loop_ops *ops, void *ctx);
++
++struct hv_win_psci_shutdown_park_result {
++    bool won_ownership;
++    u64 target_mask;
++    u64 parked_mask;
++    u64 remaining_mask;
++    u32 ipi_waves;
++};
++
++bool hv_win_psci_park_siblings_for_shutdown(int caller_cpu, int boot_cpu, volatile int *owner_cpu,
++                                            volatile u32 *shutdown_active,
++                                            volatile u64 *in_guest_mask, volatile u64 *parked_mask,
++                                            u64 timeout_ticks, u64 resend_interval_ticks,
++                                            const struct hv_win_psci_shutdown_park_ops *ops,
++                                            void *ctx,
++                                            struct hv_win_psci_shutdown_park_result *res_out);
 +
 +/* Classify a physical AIC wake IRQ into APPLE_SLEEP_WAKE_* reason bits (host-testable). */
 +u32 hv_win_psci_classify_wake_irq(u32 aic_irq, u32 dc_irq, u32 smc_irq, bool is_xhci_irq,
@@ -50355,10 +50474,10 @@ index 0000000..ef4e579
 +}
 diff --git a/tests/test_hv_win_wave32.c b/tests/test_hv_win_wave32.c
 new file mode 100644
-index 0000000..070686a
+index 0000000..45c2fc4
 --- /dev/null
 +++ b/tests/test_hv_win_wave32.c
-@@ -0,0 +1,3422 @@
+@@ -0,0 +1,3542 @@
 +/* SPDX-License-Identifier: GPL-2.0-or-later OR MIT */
 +/*
 + * Wave 32 EL2 Host Unit Tests:
@@ -53483,9 +53602,9 @@ index 0000000..070686a
 +    CHECK(hv_win_cppc_hpfar_16k_matches(0xF400C0ULL) == false); /* next 16K page above */
 +    CHECK(hv_win_cppc_hpfar_16k_matches(0x0ULL) == false);
 +
-+    /* 6. Fix 6: CNTHCTL_EL2 WFE event-stream scaling (1 GHz M4 ECV EVNTI=12 ~2.1 ms vs 24 MHz) */
++    /* 6. Fix 6: CNTHCTL_EL2 WFE event-stream scaling (1 GHz M4 ECV EVNTI=10 ~524 us vs 24 MHz) */
 +    u64 ev_m4 = hv_win_compute_cnthctl_evnt(1000000000ULL, true);
-+    CHECK(ev_m4 == ((1ULL << 17) | (12ULL << 4) | (1ULL << 2))); /* EVNTIS=1, EVNTI=12 (~2.1 ms) */
++    CHECK(ev_m4 == ((1ULL << 17) | (10ULL << 4) | (1ULL << 2))); /* EVNTIS=1, EVNTI=10 (~524 us) */
 +    u64 ev_m4_noecv = hv_win_compute_cnthctl_evnt(1000000000ULL, false);
 +    CHECK(ev_m4_noecv == ((15ULL << 4) | (1ULL << 2)));          /* EVNTIS=0, EVNTI=15 (~65.5 us) */
 +    u64 ev_m2 = hv_win_compute_cnthctl_evnt(24000000ULL, false);
@@ -53495,59 +53614,89 @@ index 0000000..070686a
 +}
 +
 +/* ============================================================================
-+ * Wave 3G Test: SMC 564 Swapped-Pair, PSCI Standby WFE Loop, EVNTI=12,
-+ *               IMPDEF Fast-Path, & Atomic T8132 ANE 5-Step Power-Off
++ * Wave 3G/3K Test: SMC 564 Swapped-Pair, EVNTI=10 / Single-WFE Standby,
++ *                  120 C Thermal Trip, SYSTEM_OFF Sibling-Park, IMPDEF Fast-Path,
++ *                  & Atomic T8132 ANE 5-Step Power-Off
 + * ============================================================================ */
-+struct w3g_standby_sim {
-+    u32 wait_calls;
-+    u32 wake_on_wait;
-+    u32 wake_irq_val;
-+    bool wake_via_vi;
-+    bool wake_via_rendezvous;
-+    bool wake_via_exit;
++struct w3k_shutdown_sim {
++    u64 started_mask;
++    volatile u64 *in_guest_ptr;
++    volatile u64 *parked_ptr;
++    u64 tick;
++    u64 tick_step;
++    u64 auto_park_mask;
++    u64 auto_park_at_tick;
++    u64 cpu_off_mask;
++    u64 cpu_off_at_tick;
++    u32 wdt_suspend_calls;
++    u32 sev_calls;
++    u32 ipi_calls;
++    u64 ipi_cpu_mask;
++    u32 park_self_calls;
 +};
 +
-+static bool w3g_sim_maybe_exit(void *ctx)
++static void w3k_sim_park_self(void *ctx)
 +{
-+    struct w3g_standby_sim *s = (struct w3g_standby_sim *)ctx;
-+    return s->wake_via_exit && s->wait_calls >= s->wake_on_wait;
++    struct w3k_shutdown_sim *s = (struct w3k_shutdown_sim *)ctx;
++    s->park_self_calls++;
 +}
 +
-+static bool w3g_sim_rend(void *ctx)
++static void w3k_sim_wdt_suspend(void *ctx)
 +{
-+    struct w3g_standby_sim *s = (struct w3g_standby_sim *)ctx;
-+    return s->wake_via_rendezvous && s->wait_calls >= s->wake_on_wait;
++    struct w3k_shutdown_sim *s = (struct w3k_shutdown_sim *)ctx;
++    s->wdt_suspend_calls++;
 +}
 +
-+static u32 w3g_sim_poll_irq(void *ctx)
++static void w3k_sim_send_sev(void *ctx)
 +{
-+    struct w3g_standby_sim *s = (struct w3g_standby_sim *)ctx;
-+    if (!s->wake_via_vi && !s->wake_via_rendezvous && !s->wake_via_exit &&
-+        s->wait_calls >= s->wake_on_wait) {
-+        return s->wake_irq_val;
++    struct w3k_shutdown_sim *s = (struct w3k_shutdown_sim *)ctx;
++    s->sev_calls++;
++}
++
++static void w3k_sim_send_ipi(int cpu, void *ctx)
++{
++    struct w3k_shutdown_sim *s = (struct w3k_shutdown_sim *)ctx;
++    s->ipi_calls++;
++    if (cpu >= 0 && cpu < MAX_CPUS)
++        s->ipi_cpu_mask |= (1ULL << (u32)cpu);
++}
++
++static u64 w3k_sim_now_ticks(void *ctx)
++{
++    struct w3k_shutdown_sim *s = (struct w3k_shutdown_sim *)ctx;
++    u64 cur = s->tick;
++    s->tick += s->tick_step;
++    if (s->auto_park_mask && cur >= s->auto_park_at_tick && s->parked_ptr && s->in_guest_ptr) {
++        *s->parked_ptr |= s->auto_park_mask;
++        *s->in_guest_ptr &= ~s->auto_park_mask;
 +    }
-+    return HV_PSCI_WAKE_IRQ_NONE;
++    if (s->cpu_off_mask && cur >= s->cpu_off_at_tick && s->in_guest_ptr) {
++        s->started_mask &= ~s->cpu_off_mask;
++        *s->in_guest_ptr &= ~s->cpu_off_mask;
++    }
++    return cur;
 +}
 +
-+static bool w3g_sim_vi(void *ctx)
++static u64 w3k_sim_load_started(void *ctx)
 +{
-+    struct w3g_standby_sim *s = (struct w3g_standby_sim *)ctx;
-+    return s->wake_via_vi && s->wait_calls >= s->wake_on_wait;
++    struct w3k_shutdown_sim *s = (struct w3k_shutdown_sim *)ctx;
++    return s->started_mask;
 +}
 +
-+static void w3g_sim_wait(void *ctx)
-+{
-+    struct w3g_standby_sim *s = (struct w3g_standby_sim *)ctx;
-+    s->wait_calls++;
-+}
-+
-+static const struct hv_win_psci_standby_loop_ops g_w3g_standby_ops = {
-+    .maybe_exit = w3g_sim_maybe_exit,
-+    .rendezvous_or_proxy = w3g_sim_rend,
-+    .poll_wake_irq = w3g_sim_poll_irq,
-+    .vi_pending = w3g_sim_vi,
-+    .wait_core = w3g_sim_wait,
++static const struct hv_win_psci_shutdown_park_ops g_w3k_shutdown_ops = {
++    .park_self = w3k_sim_park_self,
++    .on_wdt_suspend = w3k_sim_wdt_suspend,
++    .send_sev = w3k_sim_send_sev,
++    .send_ipi = w3k_sim_send_ipi,
++    .now_ticks = w3k_sim_now_ticks,
++    .load_started_mask = w3k_sim_load_started,
 +};
++
++static u32 g_w3k_ged0_pulses = 0u;
++static void w3k_pulse_ged0(void)
++{
++    g_w3k_ged0_pulses++;
++}
 +
 +static void test_w3g_smc564_standby_wfe_impdef_and_ane_atomic_poweroff(void)
 +{
@@ -53563,35 +53712,125 @@ index 0000000..070686a
 +    CHECK(hv_win_psci_select_smc_wake_irq(t6041_smc, 4u) == 999u);
 +    CHECK(hv_win_psci_select_smc_wake_irq(dts_smc, 4u) == 502u);
 +
-+    /* 2. PSCI standby CNTP masking & WFE loop (iteration 1 consumes stale ERET Event Reg) */
-+    CHECK(hv_win_psci_should_mask_cntp_standby(false, false, false, false) == true);  /* M4 sec */
-+    CHECK(hv_win_psci_should_mask_cntp_standby(false, false, false, true) == true);   /* M4 sec */
++    /* 2. PSCI standby CNTP masking (reverted to ead4b3c: active secondary M4 cores NOT masked) */
++    CHECK(hv_win_psci_should_mask_cntp_standby(false, false, false, false) == false); /* M4 sec active */
++    CHECK(hv_win_psci_should_mask_cntp_standby(false, false, false, true) == false);  /* M4 sec active */
++    CHECK(hv_win_psci_should_mask_cntp_standby(false, true, false, false) == true);   /* M4 sec S0ix */
 +    CHECK(hv_win_psci_should_mask_cntp_standby(false, false, true, false) == false);  /* M4 boot tether */
 +    CHECK(hv_win_psci_should_mask_cntp_standby(false, false, true, true) == true);    /* M4 boot cable-free */
 +    CHECK(hv_win_psci_should_mask_cntp_standby(true, false, false, false) == false);  /* M2 sec active */
 +    CHECK(hv_win_psci_should_mask_cntp_standby(true, true, false, false) == true);    /* M2 sec S0ix */
 +
-+    struct w3g_standby_sim sim;
-+    memset(&sim, 0, sizeof(sim));
-+    sim.wake_on_wait = 3u; /* iter 1 = stale ERET, iter 2 = EVNTEN, iter 3 = real IPI */
-+    sim.wake_irq_val = HV_PSCI_WAKE_IRQ_IPI;
-+    CHECK(hv_win_psci_run_standby_loop(&g_w3g_standby_ops, &sim) == HV_PSCI_WAKE_IRQ_IPI);
-+    CHECK(sim.wait_calls == 3u);
++    /* 2b. SYSTEM_OFF sibling-parking coordinator (boot CPU caller, secondary caller, CAS race,
++     *     mid-wait PSCI_CPU_OFF exit, and 50 ms bounded timeout safety) */
++    {
++        volatile int owner = -1;
++        volatile u32 active = 0u;
++        volatile u64 in_guest = 0x3FFULL; /* 10-core T8132 CPUs 0..9 */
++        volatile u64 parked = 0ULL;
++        struct w3k_shutdown_sim sim;
++        struct hv_win_psci_shutdown_park_result res;
++        memset(&sim, 0, sizeof(sim));
++        sim.started_mask = 0x3FFULL;
++        sim.in_guest_ptr = &in_guest;
++        sim.parked_ptr = &parked;
++        sim.tick_step = 1000ULL;
++        sim.auto_park_mask = 0x3BFULL; /* All 9 siblings (0..5, 7..9) park on tick 2000 */
++        sim.auto_park_at_tick = 2000ULL;
 +
-+    memset(&sim, 0, sizeof(sim));
-+    sim.wake_on_wait = 2u;
-+    sim.wake_via_vi = true;
-+    CHECK(hv_win_psci_run_standby_loop(&g_w3g_standby_ops, &sim) == HV_PSCI_WAKE_IRQ_NONE);
-+    CHECK(sim.wait_calls == 2u);
++        CHECK(hv_win_psci_park_siblings_for_shutdown(
++                  6, 6, &owner, &active, &in_guest, &parked, 50000ULL, 1000ULL,
++                  &g_w3k_shutdown_ops, &sim, &res) == true);
++        CHECK(res.won_ownership == true);
++        CHECK(owner == 6 && active == 1u);
++        CHECK(sim.wdt_suspend_calls == 1u);
++        CHECK(res.target_mask == 0x3BFULL);
++        CHECK(res.parked_mask == 0x3BFULL);
++        CHECK(res.remaining_mask == 0ULL);
++        CHECK((in_guest & (1ULL << 6)) == 0ULL);
++        CHECK(sim.ipi_cpu_mask == 0x3BFULL);
 +
-+    memset(&sim, 0, sizeof(sim));
-+    sim.wake_on_wait = 2u;
-+    sim.wake_via_rendezvous = true;
-+    CHECK(hv_win_psci_run_standby_loop(&g_w3g_standby_ops, &sim) == HV_PSCI_WAKE_IRQ_NONE);
-+    CHECK(sim.wait_calls == 2u);
++        /* Racing sibling CPU 3 calling SYSTEM_OFF simultaneously loses CAS & parks itself */
++        CHECK(hv_win_psci_park_siblings_for_shutdown(
++                  3, 6, &owner, &active, &in_guest, &parked, 50000ULL, 1000ULL,
++                  &g_w3k_shutdown_ops, &sim, &res) == false);
++        CHECK(res.won_ownership == false);
++        CHECK(sim.park_self_calls == 1u);
++    }
++    {
++        /* Non-boot secondary CPU 2 calls SYSTEM_OFF while boot CPU 6 is active & CPU 9 offlines */
++        volatile int owner = -1;
++        volatile u32 active = 0u;
++        volatile u64 in_guest = 0x3FFULL;
++        volatile u64 parked = 0ULL;
++        struct w3k_shutdown_sim sim;
++        struct hv_win_psci_shutdown_park_result res;
++        memset(&sim, 0, sizeof(sim));
++        sim.started_mask = 0x3FFULL;
++        sim.in_guest_ptr = &in_guest;
++        sim.parked_ptr = &parked;
++        sim.tick_step = 500ULL;
++        sim.auto_park_mask = 0x1FBULL; /* CPUs 0,1,3,4,5,6,7,8 (incl boot CPU 6) park */
++        sim.auto_park_at_tick = 1000ULL;
++        sim.cpu_off_mask = (1ULL << 9); /* CPU 9 finishes PSCI_CPU_OFF mid-wait */
++        sim.cpu_off_at_tick = 1500ULL;
 +
-+    /* 3. EVNTI=12 (~2.1 ms / ~477 Hz) on 1 GHz FEAT_ECV */
-+    CHECK(hv_win_compute_cnthctl_evnt(1000000000ULL, true) == 0x200C4ULL);
++        CHECK(hv_win_psci_park_siblings_for_shutdown(
++                  2, 6, &owner, &active, &in_guest, &parked, 50000ULL, 1000ULL,
++                  &g_w3k_shutdown_ops, &sim, &res) == true);
++        CHECK(res.target_mask == 0x3FBULL); /* includes boot CPU 6, excludes caller CPU 2 */
++        CHECK(res.remaining_mask == 0ULL);
++        CHECK((res.parked_mask & (1ULL << 6)) != 0ULL);
++    }
++    {
++        /* Wedged sibling CPU 4 never acks -> bounded 50 ms wait exits cleanly with IPI retries */
++        volatile int owner = -1;
++        volatile u32 active = 0u;
++        volatile u64 in_guest = 0x3FFULL;
++        volatile u64 parked = 0ULL;
++        struct w3k_shutdown_sim sim;
++        struct hv_win_psci_shutdown_park_result res;
++        memset(&sim, 0, sizeof(sim));
++        sim.started_mask = 0x3FFULL;
++        sim.in_guest_ptr = &in_guest;
++        sim.parked_ptr = &parked;
++        sim.tick_step = 10000ULL; /* 10 ms per poll */
++        sim.auto_park_mask = 0x3AFULL; /* all except CPU 4 & caller CPU 6 */
++        sim.auto_park_at_tick = 10000ULL;
++
++        CHECK(hv_win_psci_park_siblings_for_shutdown(
++                  6, 6, &owner, &active, &in_guest, &parked, 50000ULL, 10000ULL,
++                  &g_w3k_shutdown_ops, &sim, &res) == true);
++        CHECK(res.remaining_mask == (1ULL << 4));
++        CHECK(res.ipi_waves >= 2u);
++    }
++
++    /* 3. EVNTI=10 (~524 us / ~1.91 kHz) on 1 GHz FEAT_ECV (0x200a4 -> CNTHCTL 0x3a4a4 on M4) */
++    CHECK(hv_win_compute_cnthctl_evnt(1000000000ULL, true) == 0x200A4ULL);
++    CHECK((0x1A400ULL | hv_win_compute_cnthctl_evnt(1000000000ULL, true)) == 0x3A4A4ULL);
++
++    /* 3b. HV_WIN_BL_THERM_TRIP_DK raised to 3932u (120.0 C, matching M4 PMP hot warning / _HOT) */
++    CHECK(HV_WIN_BL_THERM_TRIP_DK == 3932u);
++    {
++        struct hv_win_sensor_page_state sst;
++        struct hv_win_sensor_page_ops sops;
++        memset(&sst, 0, sizeof(sst));
++        memset(&sops, 0, sizeof(sops));
++        sops.pulse_ged0_spi = w3k_pulse_ged0;
++        g_w3k_ged0_pulses = 0u;
++
++        u64 t = 3732ULL; /* 100.0 C: must NOT trip on M4 */
++        CHECK(hv_win_sensor_page_access(&sst, &sops, HV_WIN_BL_REG_CPU_TEMP_DK, &t, true));
++        CHECK((sst.event_status & HV_WIN_BL_EVT_THERM_TRIP) == 0u && g_w3k_ged0_pulses == 0u);
++
++        t = 3931ULL; /* 119.9 C: still below 120.0 C threshold */
++        CHECK(hv_win_sensor_page_access(&sst, &sops, HV_WIN_BL_REG_GPU_TEMP_DK, &t, true));
++        CHECK((sst.event_status & HV_WIN_BL_EVT_THERM_TRIP) == 0u && g_w3k_ged0_pulses == 0u);
++
++        t = 3932ULL; /* 120.0 C: MUST trip HV_WIN_BL_EVT_THERM_TRIP and pulse GED0 SPI */
++        CHECK(hv_win_sensor_page_access(&sst, &sops, HV_WIN_BL_REG_CPU_TEMP_DK, &t, true));
++        CHECK((sst.event_status & HV_WIN_BL_EVT_THERM_TRIP) != 0u && g_w3k_ged0_pulses == 1u);
++    }
 +
 +    /* 4. ESR_EC_IMPDEF (0x3F) + ESR_ISS_IMPDEF_MSR (0x20) fast-path matcher */
 +    CHECK(hv_win_esr_is_impdef_msr((0x3FULL << 26) | 0x20ULL) == true);

@@ -92,19 +92,18 @@ static const apple_soc_dvfs_profile_t g_soc_profiles[] = {
         .default_fan_count     = 0u,
         .clusters = {
             {
-                /* Exact Mac16,13 T8132 live ADT /arm-io/pmgr voltage-states1-sram:
-                 * ONLY 8 ECPU P-states (P1..P8, 900..2892 MHz). Writing out-of-bounds P9/P10
-                 * drops hardware E-cluster to APSC fallback! */
-                "ECPU0", APPLE_CLUSTER_E0_BASE, 6u, false, 1u, 8u,  1u, 8u,  900u, 2892u, 8u,
-                { 900u, 1080u, 1476u, 1860u, 2172u, 2496u, 2808u, 2892u,
+                /* Safe fanless T8132 (Mac16,13) ECPU cap matching m1n1 hv_win_cppc.h & DsdtT8132.asl:
+                 * P1..P7 (900..2808 MHz); P8 (2892 MHz) excluded to keep sustained thermals safe. */
+                "ECPU0", APPLE_CLUSTER_E0_BASE, 6u, false, 1u, 7u,  1u, 7u,  900u, 2808u, 7u,
+                { 900u, 1080u, 1476u, 1860u, 2172u, 2496u, 2808u, 0u,
                   0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u }
             },
             {
-                /* Exact Mac16,13 T8132 live ADT /arm-io/pmgr voltage-states5-sram:
-                 * 20 PCPU P-states (P1..P20, 912..4464 MHz). */
-                "PCPU0", APPLE_CLUSTER_P0_BASE, 4u, true,  1u, 20u, 1u, 20u, 912u, 4464u, 20u,
+                /* Safe fanless T8132 (Mac16,13) PCPU cap matching m1n1 hv_win_cppc.h & DsdtT8132.asl:
+                 * P1..P18 (912..4104 MHz); P19/P20 (4416/4464 MHz) excluded to keep thermals safe. */
+                "PCPU0", APPLE_CLUSTER_P0_BASE, 4u, true,  1u, 18u, 1u, 18u, 912u, 4104u, 18u,
                 { 912u, 1260u, 1512u, 1800u, 2088u, 2352u, 2616u, 2868u, 3096u, 3300u,
-                  3468u, 3624u, 3756u, 3876u, 3936u, 3984u, 4044u, 4104u, 4416u, 4464u }
+                  3468u, 3624u, 3756u, 3876u, 3936u, 3984u, 4044u, 4104u, 0u, 0u }
             },
             { NULL, 0ULL, 0u, false, 0u, 0u, 0u, 0u, 0u, 0u, 0u, { 0u } },
             { NULL, 0ULL, 0u, false, 0u, 0u, 0u, 0u, 0u, 0u, 0u, { 0u } }

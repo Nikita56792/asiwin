@@ -487,6 +487,9 @@ typedef struct {
     uint64_t base;    /* EL2 Sensor/Control MMIO base, default 0x00000000F4008000 */
     uint64_t size;    /* EL2 Sensor/Control MMIO size, default 0x4000 */
     uint32_t ged_irq; /* GED0 GSIV, default ASI_GIC_PLAT_GED0_SPI (716) */
+    uint32_t tz_psv;  /* TZ00 _PSV trip in dK (0 = default 3682 / 95 C; M4 ADT = 3732 / 100 C) */
+    uint32_t tz_hot;  /* TZ00 _HOT trip in dK (0 = default 3782 / 105 C; M4 ADT = 3932 / 120 C) */
+    uint32_t tz_crt;  /* TZ00 _CRT trip in dK (0 = default 3832 / 110 C; M4 ADT = 3982 / 125 C) */
 } asi_el2_sensor_desc;
 
 /* ---- Runtime SoC / CPU Topology Description ---- */

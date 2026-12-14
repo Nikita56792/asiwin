@@ -209,13 +209,13 @@ typedef struct {
 /* Thermal Sensor Keys (Apple Silicon M1/M2/M3/M4 Tp* / Te* / Tg* + legacy TC0P / TG0P / TB*T) */
 #define APPLE_SMC_KEY_TC0P  APPLE_SMC_FOURCC('T', 'C', '0', 'P') /* CPU proximity / die temp */
 #define APPLE_SMC_KEY_TP01  APPLE_SMC_FOURCC('T', 'p', '0', '1') /* Apple Silicon P-core die 0 */
-#define APPLE_SMC_KEY_TP02  APPLE_SMC_FOURCC('T', 'p', '0', '2') /* Apple Silicon M2 P-core die */
+#define APPLE_SMC_KEY_TP02  APPLE_SMC_FOURCC('T', 'p', '0', '2') /* 3rd-of-triplet extrapolated peak (DO NOT poll!) */
 #define APPLE_SMC_KEY_TP05  APPLE_SMC_FOURCC('T', 'p', '0', '5') /* Apple Silicon P-core die 1 */
 #define APPLE_SMC_KEY_TP09  APPLE_SMC_FOURCC('T', 'p', '0', '9') /* Apple Silicon P-core die 2 */
 #define APPLE_SMC_KEY_TP0D  APPLE_SMC_FOURCC('T', 'p', '0', 'D') /* Apple Silicon P-core die 3 */
 #define APPLE_SMC_KEY_TP0H  APPLE_SMC_FOURCC('T', 'p', '0', 'H') /* Apple Silicon P-core die 4 */
 #define APPLE_SMC_KEY_TP0L  APPLE_SMC_FOURCC('T', 'p', '0', 'L') /* Apple Silicon P-core die 5 */
-#define APPLE_SMC_KEY_TP0f  APPLE_SMC_FOURCC('T', 'p', '0', 'f') /* Apple Silicon M2 P-core die */
+#define APPLE_SMC_KEY_TP0f  APPLE_SMC_FOURCC('T', 'p', '0', 'f') /* Apple Silicon M2 P-core die (3rd-of-triplet on M4!) */
 #define APPLE_SMC_KEY_TP0j  APPLE_SMC_FOURCC('T', 'p', '0', 'j') /* Apple Silicon M2 P-core die */
 #define APPLE_SMC_KEY_TP0n  APPLE_SMC_FOURCC('T', 'p', '0', 'n') /* Apple Silicon M2 P-core die */
 #define APPLE_SMC_KEY_TP0r  APPLE_SMC_FOURCC('T', 'p', '0', 'r') /* Apple Silicon M2 P-core die */
@@ -223,7 +223,19 @@ typedef struct {
 #define APPLE_SMC_KEY_TP1t  APPLE_SMC_FOURCC('T', 'p', '1', 't') /* Apple Silicon M2 E-core die 1 */
 #define APPLE_SMC_KEY_TP1p  APPLE_SMC_FOURCC('T', 'p', '1', 'p') /* Apple Silicon M2 E-core die 2 */
 #define APPLE_SMC_KEY_TP1l  APPLE_SMC_FOURCC('T', 'p', '1', 'l') /* Apple Silicon M2 E-core die 3 */
-#define APPLE_SMC_KEY_TE05  APPLE_SMC_FOURCC('T', 'e', '0', '5') /* Apple Silicon E-core die */
+#define APPLE_SMC_KEY_TE05  APPLE_SMC_FOURCC('T', 'e', '0', '5') /* Apple Silicon E-core die 0 (middle-of-triplet) */
+#define APPLE_SMC_KEY_TE09  APPLE_SMC_FOURCC('T', 'e', '0', '9') /* Apple Silicon M4 T8132 E-core die (middle-of-triplet) */
+#define APPLE_SMC_KEY_TE0H  APPLE_SMC_FOURCC('T', 'e', '0', 'H') /* Apple Silicon M4 T8132 E-core die (middle-of-triplet) */
+#define APPLE_SMC_KEY_TE0S  APPLE_SMC_FOURCC('T', 'e', '0', 'S') /* Apple Silicon M4 T8132 E-core die (middle-of-triplet) */
+#define APPLE_SMC_KEY_TP0V  APPLE_SMC_FOURCC('T', 'p', '0', 'V') /* Apple Silicon M4 T8132 P-core die (middle-of-triplet) */
+#define APPLE_SMC_KEY_TP0Y  APPLE_SMC_FOURCC('T', 'p', '0', 'Y') /* Apple Silicon M4 T8132 P-core die (middle-of-triplet) */
+#define APPLE_SMC_KEY_TP0b  APPLE_SMC_FOURCC('T', 'p', '0', 'b') /* Apple Silicon M4 T8132 P-core die (middle-of-triplet) */
+#define APPLE_SMC_KEY_TP0e  APPLE_SMC_FOURCC('T', 'p', '0', 'e') /* Apple Silicon M4 T8132 P-core die (middle-of-triplet) */
+#define APPLE_SMC_KEY_TP1B  APPLE_SMC_FOURCC('T', 'p', '1', 'B') /* Apple Silicon M4 T8132 P-core die (middle-of-triplet) */
+#define APPLE_SMC_KEY_TP1F  APPLE_SMC_FOURCC('T', 'p', '1', 'F') /* Apple Silicon M4 T8132 P-core die (middle-of-triplet) */
+#define APPLE_SMC_KEY_TP1R  APPLE_SMC_FOURCC('T', 'p', '1', 'R') /* Apple Silicon M4 T8132 P-core die (middle-of-triplet) */
+#define APPLE_SMC_KEY_TVD0  APPLE_SMC_FOURCC('T', 'V', 'D', '0') /* Apple Silicon virtual die / SoC sensor */
+#define APPLE_SMC_KEY_TCMb  APPLE_SMC_FOURCC('T', 'C', 'M', 'b') /* Apple Silicon SoC board / PMGR thermal sensor */
 #define APPLE_SMC_KEY_TG0P  APPLE_SMC_FOURCC('T', 'G', '0', 'P') /* GPU proximity / die temp */
 #define APPLE_SMC_KEY_TG05  APPLE_SMC_FOURCC('T', 'g', '0', '5') /* Apple Silicon GPU die 0 */
 #define APPLE_SMC_KEY_TG0D  APPLE_SMC_FOURCC('T', 'g', '0', 'D') /* Apple Silicon GPU die 1 */
@@ -318,6 +330,7 @@ typedef struct {
     uint32_t                  cpu_temp_absent_mask;
     uint32_t                  gpu_temp_absent_mask;
     uint8_t                   batt_temp_absent_mask;
+    bool                      m4_cpu_keys_present;
     bool                      batt_temp_absent;
     bool                      lid_valid;
     bool                      lid_closed;
@@ -381,6 +394,12 @@ typedef struct {
  * ========================================================================== */
 #define APPLE_THERMAL_MIN_VALID_DC        (-400)  /* -40.0 C */
 #define APPLE_THERMAL_MAX_VALID_DC        1300    /* 130.0 C */
+#define APPLE_THERMAL_GPU_MIN_VALID_DC    100     /*  10.0 C (ignore powered-off Tg* < 10 C placeholders) */
+#define APPLE_THERMAL_ACPI_CRIT_DC        1200    /* 120.0 C sustained critical runaway threshold */
+#define APPLE_THERMAL_ACPI_CRIT_SAMPLES   5u      /* 5 consecutive 1 s samples >= 120.0 C */
+#define APPLE_THERMAL_ACPI_SAFE_CAP_DK    3812u   /* 108.0 C normal clamp (never trips TZ00._CRT) */
+#define APPLE_THERMAL_ACPI_MIN_DK         2732u   /*   0.0 C lower EL2 TMPC bound */
+#define APPLE_THERMAL_ACPI_MAX_DK         4032u   /* 130.0 C upper EL2 TMPC bound */
 #define APPLE_THERMAL_CRITICAL_DC         950     /*  95.0 C soft throttle / fan fail-safe */
 #define APPLE_THERMAL_HARD_GUARD_DC       1050    /* 105.0 C hard thermal guard floor */
 #define APPLE_THERMAL_FANLESS_START_DC    850     /*  85.0 C macOS-grade fanless onset (100%) */
@@ -391,6 +410,12 @@ typedef struct {
 #define APPLE_SMC_ATTACH_FAIL_CEILING_PCT 70u     /* Safe 70% balanced clock on SMC attach failure */
 #define APPLE_BATT_UNKNOWN_CAPACITY       0xFFFFFFFFu
 #define APPLE_BATT_UNKNOWN_RATE           INT32_MIN /* Windows BATTERY_UNKNOWN_RATE (0x80000000) */
+
+typedef struct {
+    int32_t  ema_deci_c;       /* Smoothed CPU temperature in tenths of C */
+    uint32_t crit_streak;      /* Consecutive samples >= APPLE_THERMAL_ACPI_CRIT_DC (120.0 C) */
+    bool     seeded;           /* True after first valid sample seeds EMA */
+} apple_thermal_acpi_filter_t;
 
 typedef struct {
     int32_t  cpu_deci_c;       /* CPU die peak temperature (tenths of C, e.g. 655 = 65.5 C) */
@@ -518,6 +543,10 @@ bool     apple_smc_decode_flt_dc(const uint8_t bytes[4], int32_t *out_deci_c);
 bool     apple_smc_decode_flt_u32(const uint8_t bytes[4], uint32_t *out_val);
 void     apple_smc_encode_flt_u32(uint32_t val, uint8_t out_bytes[4]);
 uint32_t apple_smc_dc_to_deci_kelvin(int32_t deci_c);
+
+/* EMA smoothing + 5-sample sustained >= 120.0 C critical guard for EL2 ACPI TMPC (0xF4008018). */
+void     apple_thermal_acpi_filter_init(apple_thermal_acpi_filter_t *flt);
+uint32_t apple_thermal_filter_acpi_dk(apple_thermal_acpi_filter_t *flt, int32_t raw_dc);
 
 /* Core SMC RTKit session & key operations. */
 apple_smc_status_t apple_smc_init(apple_smc_dev_t *smc, const apple_smc_transport_ops_t *ops);

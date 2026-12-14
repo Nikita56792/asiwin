@@ -147,6 +147,18 @@
         .ged_irq              = ASI_GIC_PLAT_GED0_SPI,                              \
     }
 
+/* Apple M4 (T8132/T604x) ADT thermal trip points: _PSV=100C (3732), _HOT=120C (3932), _CRT=125C (3982) */
+#define EL2_SENSOR_M4                                                               \
+    {                                                                               \
+        .present              = 1u,                                                 \
+        .base                 = ASI_EL2_SENSOR_MMIO_BASE,                           \
+        .size                 = ASI_EL2_SENSOR_MMIO_SIZE,                           \
+        .ged_irq              = ASI_GIC_PLAT_GED0_SPI,                              \
+        .tz_psv               = 3732u,                                              \
+        .tz_hot               = 3932u,                                              \
+        .tz_crt               = 3982u,                                              \
+    }
+
 #define T6041_STUBS_COUNT 12u
 
 #define T6041_STUBS                                                                 \
@@ -251,7 +263,7 @@ static const asi_soc_topology profiles[] = {
         .nstubs          = T6041_STUBS_COUNT,
         .stubs           = T6041_STUBS,
         .tpm             = TPM_CRB_DEFAULT,
-        .el2_sensor      = EL2_SENSOR_DEFAULT,
+        .el2_sensor      = EL2_SENSOR_M4,
     },
 
     /* 2. M4 Max (T6041) 14-core binned SKU: 4E + 5P + 5P */
@@ -288,7 +300,7 @@ static const asi_soc_topology profiles[] = {
         .nstubs          = T6041_STUBS_COUNT,
         .stubs           = T6041_STUBS,
         .tpm             = TPM_CRB_DEFAULT,
-        .el2_sensor      = EL2_SENSOR_DEFAULT,
+        .el2_sensor      = EL2_SENSOR_M4,
     },
 
     /* 3. M4 (T8132, Mac16,13 J715AP) 10-core: 6E + 4P, 42-bit PA, live ADT verified */
@@ -434,7 +446,7 @@ static const asi_soc_topology profiles[] = {
               .irq = 0u, .awfl_mask = ASI_ACPI_AWFL_EXT_DP, .cca = 1u, .enabled = 0u },
         },
         .tpm             = TPM_CRB_DEFAULT,
-        .el2_sensor      = EL2_SENSOR_DEFAULT,
+        .el2_sensor      = EL2_SENSOR_M4,
         .cppc_emit_psd   = true,
         /* Opt-in Hardware Media Engine (MED0: AVD0 + DART-AVD + AVE0 + DART-AVE + AJP0/1).
          * Live-verified against Mac16,13 (T8132) binary ADT & apple_media_soc.c.

@@ -537,6 +537,11 @@ static void test_mcfg_dbg2_and_dynamic_sku(void)
                       strstr(psd6, "4\n") != NULL && strstr(psd6, "4\n") < c7,
                       "T8132 CPU6 (P-cluster) emits _PSD Domain 1, CoordType=0xFE (HW_ALL), 4 cores");
             }
+            CHECK(strstr(asl, "ThermalZone (TZ00)") != NULL &&
+                  strstr(asl, "Name (_CRT, 3982)") != NULL &&
+                  strstr(asl, "Name (_HOT, 3932)") != NULL &&
+                  strstr(asl, "Name (_PSV, 3732)") != NULL,
+                  "T8132 TZ00 emits Apple M4 ADT trips (_PSV=3732/100C, _HOT=3932/120C, _CRT=3982/125C)");
         }
     }
 

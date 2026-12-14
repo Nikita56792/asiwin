@@ -1032,11 +1032,15 @@ int64_t asi_build_dsdt_asl(char *buf, size_t cap, const asi_soc_topology *topo)
             }
         }
 
+        uint32_t tz_crt = topo->el2_sensor.tz_crt ? topo->el2_sensor.tz_crt : 3832u;
+        uint32_t tz_hot = topo->el2_sensor.tz_hot ? topo->el2_sensor.tz_hot : 3782u;
+        uint32_t tz_psv = topo->el2_sensor.tz_psv ? topo->el2_sensor.tz_psv : 3682u;
+
         w_puts(&w, "\n        ThermalZone (TZ00)\n        {\n");
         w_puts(&w, "            Name (_TZP, 50)\n");
-        w_puts(&w, "            Name (_CRT, 3832)\n");
-        w_puts(&w, "            Name (_HOT, 3782)\n");
-        w_puts(&w, "            Name (_PSV, 3682)\n");
+        w_puts(&w, "            Name (_CRT, "); w_dec(&w, tz_crt); w_puts(&w, ")\n");
+        w_puts(&w, "            Name (_HOT, "); w_dec(&w, tz_hot); w_puts(&w, ")\n");
+        w_puts(&w, "            Name (_PSV, "); w_dec(&w, tz_psv); w_puts(&w, ")\n");
         w_puts(&w, "            Name (_TC1, 1)\n");
         w_puts(&w, "            Name (_TC2, 2)\n");
         w_puts(&w, "            Name (_TSP, 50)\n");

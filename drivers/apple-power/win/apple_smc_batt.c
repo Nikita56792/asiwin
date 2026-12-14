@@ -134,10 +134,11 @@ typedef struct _APPLE_SMC_BATT_CONTEXT {
     volatile LONG            InD0;
 
     /* Portable freestanding SMC + Fan PID state */
-    apple_smc_dev_t          Smc;
-    apple_fan_ctrl_t         FanCtrl;
-    apple_battery_status_t   LastBatt;
-    apple_thermal_snapshot_t LastTherm;
+    apple_smc_dev_t             Smc;
+    apple_fan_ctrl_t            FanCtrl;
+    apple_thermal_acpi_filter_t AcpiThermFilter;
+    apple_battery_status_t      LastBatt;
+    apple_thermal_snapshot_t    LastTherm;
     BOOLEAN                  LidClosed;
     uint32_t                 LastAlsLux;
     BOOLEAN                  AlsValid;
@@ -1803,8 +1804,13 @@ AppleSmcThermalTimerFunc(
             if (dev->BlMmioValid && dev->BlMmioBase != NULL) {
                 PUCHAR bl = (PUCHAR)dev->BlMmioBase;
                 if (tmpTherm.cpu_valid) {
+                    /* Smooth & guard EL2 TMPC (+0x18) so normal M4 100..114 C operation or
+                     * single-sample spikes never trip ACPI TZ00._CRT -> PSCI SYSTEM_OFF, while
+                     * sustained >= 120.0 C (5 consecutive 1 s samples) passes through unclamped. */
+                    uint32_t acpiCpuDk = apple_thermal_filter_acpi_dk(&dev->AcpiThermFilter,
+                                                                      tmpTherm.cpu_deci_c);
                     WRITE_REGISTER_ULONG((PULONG)(bl + APPLE_EL2_BL_OFF_CPU_TEMP),
-                                         AppleSmcClampEl2DeciKelvin(tmpTherm.cpu_deci_kelvin));
+                                         AppleSmcClampEl2DeciKelvin(acpiCpuDk));
                 }
                 if (tmpTherm.gpu_valid) {
                     WRITE_REGISTER_ULONG((PULONG)(bl + APPLE_EL2_BL_OFF_GPU_TEMP),
@@ -2765,6 +2771,7 @@ AppleSmcEvtPrepareHardware(
     RtlZeroMemory(&dev->Smc, sizeof(dev->Smc));
     RtlZeroMemory(&dev->FanCtrl, sizeof(dev->FanCtrl));
     apple_fan_ctrl_default_config(&dev->FanCtrl.cfg);
+    apple_thermal_acpi_filter_init(&dev->AcpiThermFilter);
     apple_kbd_auto_bl_init(&dev->KbdAutoBl, dev->AutoBacklightEnabled != FALSE);
 
     /* Load optional registry settings:
@@ -3173,6 +3180,7 @@ AppleSmcEvtD0Entry(
         apple_sleep_telemetry_t sleepTelem;
         BOOLEAN publishSleep = FALSE;
         BOOLEAN inStandby = FALSE;
+        apple_thermal_acpi_filter_init(&dev->AcpiThermFilter);
         if (dev->SleepEngine.initialized) {
             apple_sleep_get_telemetry(&dev->SleepEngine, &sleepTelem);
             inStandby = apple_sleep_is_in_standby(&dev->SleepEngine) ? TRUE : FALSE;
