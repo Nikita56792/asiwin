@@ -1547,7 +1547,7 @@ index 9a575e9..37e9b7d 100644
  
  void heapblock_set_limit(void *limit)
 diff --git a/src/hv/hv.c b/src/hv/hv.c
-index 62724b8..ee92386 100644
+index 62724b8..c6a3170 100644
 --- a/src/hv/hv.c
 +++ b/src/hv/hv.c
 @@ -2,15 +2,42 @@
@@ -4845,7 +4845,7 @@ index 62724b8..ee92386 100644
 +                                                   cyc_ovrd_faulted, cyc_ovrd_rb);
 +    if (!hv_win_cyc_ovrd_safe) {
 +        /* Enable ARMv8 architectural event stream on CNTHCTL_EL2 scaled to CNTFRQ_EL0
-+         * (~682 us on 24 MHz M1/M2/M3; ~524 us via EVNTIS=1,EVNTI=10 on 1 GHz M4/M5) so
++         * (~682 us on 24 MHz M1/M2/M3; ~2.1 ms via EVNTIS=1,EVNTI=12 on 1 GHz M4/M5) so
 +         * trapped-WFI / PSCI WFE with EL2 DAIF.IF masked NEVER deadlocks and NEVER storms
 +         * at 61 kHz on 1 GHz M4! */
 +        u64 evnt_bits = hv_win_compute_cnthctl_evnt(mrs(CNTFRQ_EL0), hv_has_ecv != 0);
@@ -5623,10 +5623,10 @@ index 3cbd40c..f029ed3 100644
      eret
  
 diff --git a/src/hv/hv_exc.c b/src/hv/hv_exc.c
-index 581a9bc..1c2c28f 100644
+index 581a9bc..fa4a2da 100644
 --- a/src/hv/hv_exc.c
 +++ b/src/hv/hv_exc.c
-@@ -4,13 +4,30 @@
+@@ -4,13 +4,32 @@
  #include "assert.h"
  #include "cpu_regs.h"
  #include "exception.h"
@@ -5637,8 +5637,10 @@ index 581a9bc..1c2c28f 100644
 +#include "hv_win_agx.h"
 +#include "hv_win_ane.h"
 +#include "hv_win_ans.h"
++#include "hv_win_aop.h"
 +#include "hv_win_cam.h"
 +#include "hv_win_cppc.h"
++#include "hv_win_mtp.h"
 +#include "hv_win_pcie.h"
 +#include "hv_win_pmc.h"
 +#include "hv_win_psci.h"
@@ -5657,7 +5659,7 @@ index 581a9bc..1c2c28f 100644
  
  #define TIME_ACCOUNTING
  
-@@ -25,10 +42,42 @@ struct hv_pcpu_data {
+@@ -25,10 +44,42 @@ struct hv_pcpu_data {
      u64 pmc_irq_mode;
      u64 exc_entry_pmcr0_cnt;
      u64 mdscr;
@@ -5700,7 +5702,7 @@ index 581a9bc..1c2c28f 100644
  void hv_exit_guest(void) __attribute__((noreturn));
  void hv_gexit(void);
  
-@@ -36,11 +85,137 @@ static u64 stolen_time = 0;
+@@ -36,11 +87,137 @@ static u64 stolen_time = 0;
  static u64 exc_entry_time;
  
  extern u64 hv_cpus_in_guest;
@@ -5838,7 +5840,7 @@ index 581a9bc..1c2c28f 100644
  static void _hv_exc_proxy(struct exc_info *ctx, uartproxy_boot_reason_t reason, u32 type,
                            void *extra)
  {
-@@ -48,11 +223,14 @@ static void _hv_exc_proxy(struct exc_info *ctx, uartproxy_boot_reason_t reason,
+@@ -48,11 +225,14 @@ static void _hv_exc_proxy(struct exc_info *ctx, uartproxy_boot_reason_t reason,
  
      hv_wdt_breadcrumb('P');
  
@@ -5856,7 +5858,7 @@ index 581a9bc..1c2c28f 100644
          hv_rendezvous();
  
      u64 entry_time = mrs(CNTPCT_EL0);
-@@ -70,10 +248,13 @@ static void _hv_exc_proxy(struct exc_info *ctx, uartproxy_boot_reason_t reason,
+@@ -70,10 +250,13 @@ static void _hv_exc_proxy(struct exc_info *ctx, uartproxy_boot_reason_t reason,
  
      hv_wdt_suspend();
      int ret = uartproxy_run(&start);
@@ -5871,7 +5873,7 @@ index 581a9bc..1c2c28f 100644
              hv_wdt_breadcrumb('p');
              if (time_stealing) {
                  u64 lost = mrs(CNTPCT_EL0) - entry_time;
-@@ -81,10 +262,14 @@ static void _hv_exc_proxy(struct exc_info *ctx, uartproxy_boot_reason_t reason,
+@@ -81,10 +264,14 @@ static void _hv_exc_proxy(struct exc_info *ctx, uartproxy_boot_reason_t reason,
              }
              break;
          case EXC_EXIT_GUEST:
@@ -5889,7 +5891,7 @@ index 581a9bc..1c2c28f 100644
              printf("Guest exception not handled, rebooting.\n");
              print_regs(ctx->regs, 0);
              flush_and_reboot(); // does not return
-@@ -101,9 +286,13 @@ static void hv_maybe_switch_cpu(struct exc_info *ctx, uartproxy_boot_reason_t re
+@@ -101,9 +288,13 @@ static void hv_maybe_switch_cpu(struct exc_info *ctx, uartproxy_boot_reason_t re
          } else {
              // Unlock the HV so the target CPU can get into the proxy
              spin_unlock(&bhl);
@@ -5904,7 +5906,7 @@ index 581a9bc..1c2c28f 100644
          }
      }
  }
-@@ -122,9 +311,14 @@ void hv_exc_proxy(struct exc_info *ctx, uartproxy_boot_reason_t reason, u32 type
+@@ -122,9 +313,14 @@ void hv_exc_proxy(struct exc_info *ctx, uartproxy_boot_reason_t reason, u32 type
          } else {
              // Unlock the HV so the target CPU can get into the proxy
              spin_unlock(&bhl);
@@ -5920,7 +5922,7 @@ index 581a9bc..1c2c28f 100644
          }
      }
  
-@@ -138,6 +332,11 @@ void hv_exc_proxy(struct exc_info *ctx, uartproxy_boot_reason_t reason, u32 type
+@@ -138,6 +334,11 @@ void hv_exc_proxy(struct exc_info *ctx, uartproxy_boot_reason_t reason, u32 type
      hv_maybe_switch_cpu(ctx, reason, type, extra);
  }
  
@@ -5932,7 +5934,7 @@ index 581a9bc..1c2c28f 100644
  void hv_set_time_stealing(bool enabled, bool reset)
  {
      time_stealing = enabled;
-@@ -152,23 +351,34 @@ void hv_add_time(s64 time)
+@@ -152,23 +353,34 @@ void hv_add_time(s64 time)
  
  void hv_update_fiq(void)
  {
@@ -5971,7 +5973,7 @@ index 581a9bc..1c2c28f 100644
      fiq_pending |= PERCPU(ipi_pending) || PERCPU(pmc_pending);
      fiq_pending |= hv_sprr_timer_pending();
  
-@@ -183,12 +393,16 @@ void hv_update_fiq(void)
+@@ -183,12 +395,16 @@ void hv_update_fiq(void)
  
  u64 hv_pmcr0_read(void)
  {
@@ -5988,7 +5990,7 @@ index 581a9bc..1c2c28f 100644
      PERCPU(pmc_pending) = !!(val & PMCR0_IACT);
      PERCPU(pmc_irq_mode) = val & PMCR0_IMODE_MASK;
      msr(SYS_IMP_APL_PMCR0, val);
-@@ -202,6 +416,16 @@ void hv_pmcr0_write(u64 val)
+@@ -202,6 +418,16 @@ void hv_pmcr0_write(u64 val)
              _msr(sr_tkn(to), regs[rt]);                                                            \
          return true;
  
@@ -6005,7 +6007,7 @@ index 581a9bc..1c2c28f 100644
  #define SYSREG_PASS(sr)                                                                            \
      case SYSREG_ISS(sr):                                                                           \
          if (is_read)                                                                               \
-@@ -210,7 +434,39 @@ void hv_pmcr0_write(u64 val)
+@@ -210,7 +436,39 @@ void hv_pmcr0_write(u64 val)
              _msr(sr_tkn(sr), regs[rt]);                                                            \
          return true;
  
@@ -6046,7 +6048,7 @@ index 581a9bc..1c2c28f 100644
  {
      u64 reg = iss & (ESR_ISS_MSR_OP0 | ESR_ISS_MSR_OP2 | ESR_ISS_MSR_OP1 | ESR_ISS_MSR_CRn |
                       ESR_ISS_MSR_CRm);
-@@ -221,6 +477,14 @@ static bool hv_handle_msr_unlocked(struct exc_info *ctx, u64 iss)
+@@ -221,6 +479,14 @@ static bool hv_handle_msr_unlocked(struct exc_info *ctx, u64 iss)
  
      regs[31] = 0;
  
@@ -6061,7 +6063,7 @@ index 581a9bc..1c2c28f 100644
      /* Don't handle any TLB maintenance here if we're running in emulated SPRR mode */
      u64 crn = FIELD_GET(ESR_ISS_MSR_CRn, reg);
      if (!is_read && FIELD_GET(ESR_ISS_MSR_OP0, reg) == 1 &&
-@@ -230,64 +494,65 @@ static bool hv_handle_msr_unlocked(struct exc_info *ctx, u64 iss)
+@@ -230,64 +496,65 @@ static bool hv_handle_msr_unlocked(struct exc_info *ctx, u64 iss)
  
      switch (reg) {
          SYSREG_PASS(SYS_TPIDR2_EL0);
@@ -6175,7 +6177,7 @@ index 581a9bc..1c2c28f 100644
  
          /* Outer Sharable TLB maintenance instructions */
          SYSREG_PASS(sys_reg(1, 0, 8, 1, 0)) // TLBI VMALLE1OS
-@@ -346,6 +611,14 @@ static bool hv_handle_msr_unlocked(struct exc_info *ctx, u64 iss)
+@@ -346,6 +613,14 @@ static bool hv_handle_msr_unlocked(struct exc_info *ctx, u64 iss)
  
          /* shadow the interrupt mode and state flag */
          case SYSREG_ISS(SYS_IMP_APL_PMCR0):
@@ -6190,7 +6192,7 @@ index 581a9bc..1c2c28f 100644
              if (is_read)
                  regs[rt] = hv_pmcr0_read();
              else
-@@ -359,6 +632,14 @@ static bool hv_handle_msr_unlocked(struct exc_info *ctx, u64 iss)
+@@ -359,6 +634,14 @@ static bool hv_handle_msr_unlocked(struct exc_info *ctx, u64 iss)
           * disable WFI ret (when going into systemwide sleep), since that breaks things.
           */
          case SYSREG_ISS(SYS_IMP_APL_CYC_OVRD):
@@ -6205,7 +6207,7 @@ index 581a9bc..1c2c28f 100644
              if (is_read) {
                  regs[rt] = mrs(SYS_IMP_APL_CYC_OVRD);
              } else {
-@@ -369,7 +650,7 @@ static bool hv_handle_msr_unlocked(struct exc_info *ctx, u64 iss)
+@@ -369,7 +652,7 @@ static bool hv_handle_msr_unlocked(struct exc_info *ctx, u64 iss)
              return true;
              /* clang-format off */
          /* IPI handling */
@@ -6214,7 +6216,7 @@ index 581a9bc..1c2c28f 100644
          /* M1RACLES reg, handle here due to silly 12.0 "mitigation" */
          case SYSREG_ISS(sys_reg(3, 5, 15, 10, 1)):
              if (is_read)
-@@ -481,14 +762,21 @@ static void hv_exc_entry(void)
+@@ -481,14 +764,21 @@ static void hv_exc_entry(void)
      if (!(mrs(ISR_EL1) & 0x100))
          sysop("msr daifclr, 4");
  
@@ -6241,7 +6243,7 @@ index 581a9bc..1c2c28f 100644
  }
  
  static void hv_exc_exit(struct exc_info *ctx)
-@@ -497,11 +785,15 @@ static void hv_exc_exit(struct exc_info *ctx)
+@@ -497,11 +787,15 @@ static void hv_exc_exit(struct exc_info *ctx)
      hv_update_fiq();
      hv_sprr_timer_arm();
      /* reenable PMU counters */
@@ -6260,7 +6262,7 @@ index 581a9bc..1c2c28f 100644
  
      hv_set_spsr(ctx->spsr);
      hv_set_elr(ctx->elr);
-@@ -509,6 +801,26 @@ static void hv_exc_exit(struct exc_info *ctx)
+@@ -509,6 +803,26 @@ static void hv_exc_exit(struct exc_info *ctx)
      msr(SP_EL1, ctx->sp[1]);
  }
  
@@ -6287,7 +6289,7 @@ index 581a9bc..1c2c28f 100644
  static void hv_dump_serror(struct exc_info *ctx)
  {
      /*
-@@ -546,31 +858,321 @@ static void hv_dump_serror(struct exc_info *ctx)
+@@ -546,31 +860,413 @@ static void hv_dump_serror(struct exc_info *ctx)
  
  bool hv_exc_sync(struct exc_info *ctx)
  {
@@ -6314,6 +6316,19 @@ index 581a9bc..1c2c28f 100644
 +            bool is_read = (iss & ESR_ISS_MSR_DIR) != 0;
 +            ctx->regs[31] = 0;
 +            if (__builtin_expect(hv_win_vgic_handle_sysreg(ctx, reg, rt, is_read), 1)) {
++                msr(ELR_EL2, elr + 4);
++                return false;
++            }
++        } else if (fast_ec == ESR_EC_IMPDEF && FIELD_GET(ESR_ISS, esr) == ESR_ISS_IMPDEF_MSR) {
++            /* Lock-free IMPDEF MSR fast-path (e.g. PMCCNTR_EL0 trapped via HACR_EL2[56]):
++             * skips 10-register hv_get_context() + hv_update_fiq() on hot counter reads. */
++            u64 iss = hv_get_afsr1();
++            u64 reg = iss & (ESR_ISS_MSR_OP0 | ESR_ISS_MSR_OP2 | ESR_ISS_MSR_OP1 |
++                             ESR_ISS_MSR_CRn | ESR_ISS_MSR_CRm);
++            u64 rt = FIELD_GET(ESR_ISS_MSR_Rt, iss);
++            bool is_read = (iss & ESR_ISS_MSR_DIR) != 0;
++            ctx->regs[31] = 0;
++            if (hv_win_vgic_handle_sysreg(ctx, reg, rt, is_read)) {
 +                msr(ELR_EL2, elr + 4);
 +                return false;
 +            }
@@ -6424,13 +6439,91 @@ index 581a9bc..1c2c28f 100644
 +                    __atomic_and_fetch(&hv_cpus_in_guest, ~BIT(cpu), __ATOMIC_ACQ_REL);
 +                    hv_maybe_exit();
 +
-+                    u64 cntp_ctl = mrs(CNTP_CTL_EL0);
-+                    if (!(cntp_ctl & CNTx_CTL_ENABLE) || (cntp_ctl & CNTx_CTL_IMASK))
-+                        hv_arm_tick(cpu != boot_cpu_idx);
++                    u64 saved_cntp_ctl = 0;
++                    bool mask_cntp = (!hv_win_cyc_ovrd_safe && cpu != boot_cpu_idx);
++                    if (mask_cntp) {
++                        saved_cntp_ctl = mrs(CNTP_CTL_EL0);
++                        msr(CNTP_CTL_EL0, saved_cntp_ctl | CNTx_CTL_IMASK);
++                        sysop("isb");
++                    } else {
++                        u64 cntp_ctl = mrs(CNTP_CTL_EL0);
++                        if (!(cntp_ctl & CNTx_CTL_ENABLE) || (cntp_ctl & CNTx_CTL_IMASK))
++                            hv_arm_tick(cpu != boot_cpu_idx);
++                    }
 +
-+                    if (__atomic_load_n(&hv_rendezvous_active, __ATOMIC_ACQUIRE) == 0 &&
-+                        __atomic_load_n(&hv_proxy_active, __ATOMIC_ACQUIRE) == 0)
++                    /* Loop WFE until a genuine wake condition fires (iteration 1 consumes stale
++                     * ARMv8 ERET Event Register = 1; iteration 2+ genuinely sleeps in WFE). */
++                    bool host_break = false;
++                    for (;;) {
++                        hv_maybe_exit();
++                        if (__atomic_load_n(&hv_rendezvous_active, __ATOMIC_ACQUIRE) != 0 ||
++                            __atomic_load_n(&hv_proxy_active, __ATOMIC_ACQUIRE) != 0)
++                            break;
++
++                        if (mrs(SYS_IMP_APL_IPI_SR_EL1) & IPI_SR_PENDING) {
++                            msr(SYS_IMP_APL_IPI_SR_EL1, IPI_SR_PENDING);
++                            sysop("dsb ish");
++                            sysop("isb");
++                            hv_win_vgic_drain_pending(cpu);
++                            hv_win_vgic_update_vi(cpu);
++                            if (mrs(HCR_EL2) & HCR_VI)
++                                break;
++                        }
++
++                        bool vtmr = (mrs(CNTV_CTL_EL02) == (CNTx_CTL_ISTATUS | CNTx_CTL_ENABLE)) &&
++                                    hv_win_vgic_irq_enabled(cpu, HV_WIN_VGIC_PPI_VTIMER);
++                        bool ptmr = (mrs(CNTP_CTL_EL02) == (CNTx_CTL_ISTATUS | CNTx_CTL_ENABLE)) &&
++                                    hv_win_vgic_irq_enabled(cpu, HV_WIN_VGIC_PPI_PTIMER);
++                        hv_win_vgic_update_timers();
++                        hv_win_vgic_drain_pending(cpu);
++                        hv_win_vgic_update_vi(cpu);
++                        if (vtmr || ptmr || (mrs(HCR_EL2) & HCR_VI) || (mrs(ISR_EL1) & BIT(7)))
++                            break;
++
++                        if (!mask_cntp &&
++                            mrs(CNTP_CTL_EL0) == (CNTx_CTL_ISTATUS | CNTx_CTL_ENABLE)) {
++                            if (cpu == boot_cpu_idx) {
++                                hv_wdt_pet();
++                                if (__atomic_load_n(&hv_rendezvous_active, __ATOMIC_ACQUIRE) == 0 &&
++                                    __atomic_load_n(&hv_proxy_active, __ATOMIC_ACQUIRE) == 0) {
++                                    spin_lock(&bhl);
++                                    if (!hv_win_sleep_is_standby()) {
++                                        hv_win_mtp_tick();
++                                        hv_win_aop_poll();
++                                    }
++                                    hv_win_cppc_tick();
++                                    if (hv_win_has_usb_tether()) {
++                                        hv_win_vuart_poll();
++                                        hv_win_maybe_emit_heartbeat(ctx->elr);
++                                        iodev_handle_events(uartproxy_iodev);
++                                        host_break = iodev_can_read(uartproxy_iodev);
++                                    }
++                                    spin_unlock(&bhl);
++                                    if (host_break)
++                                        break;
++                                    if (!hv_win_sleep_display_blanked())
++                                        hv_win_fb_shadow_tick();
++                                }
++                                hv_arm_tick(false);
++                            } else {
++                                hv_arm_tick(true);
++                            }
++                            continue;
++                        }
++
 +                        sysop("wfe");
++                    }
++
++                    if (mask_cntp) {
++                        if ((saved_cntp_ctl & (CNTx_CTL_ENABLE | CNTx_CTL_IMASK)) ==
++                                CNTx_CTL_ENABLE &&
++                            (mrs(CNTP_CTL_EL0) & CNTx_CTL_ISTATUS)) {
++                            hv_arm_tick(true);
++                        } else {
++                            msr(CNTP_CTL_EL0, saved_cntp_ctl);
++                            sysop("isb");
++                        }
++                    }
 +
 +                    for (;;) {
 +                        while (__atomic_load_n(&hv_rendezvous_active, __ATOMIC_ACQUIRE) != 0 ||
@@ -6449,7 +6542,8 @@ index 581a9bc..1c2c28f 100644
 +                    if (mrs(ISR_EL1) & BIT(7))
 +                        hv_win_vgic_handle_irq();
 +
-+                    if (mrs(CNTP_CTL_EL0) == (CNTx_CTL_ISTATUS | CNTx_CTL_ENABLE)) {
++                    if (host_break ||
++                        mrs(CNTP_CTL_EL0) == (CNTx_CTL_ISTATUS | CNTx_CTL_ENABLE)) {
 +                        msr(CNTP_CTL_EL0, CNTx_CTL_ISTATUS | CNTx_CTL_IMASK | CNTx_CTL_ENABLE);
 +                        if (cpu == boot_cpu_idx) {
 +                            hv_wdt_pet();
@@ -6611,7 +6705,7 @@ index 581a9bc..1c2c28f 100644
              if (hv_hvc_dispatch_unlocked(ctx, FIELD_GET(ESR_ISS, ctx->esr))) {
                  hv_wdt_breadcrumb('s');
                  return do_gexit;
-@@ -581,13 +1183,15 @@ bool hv_exc_sync(struct exc_info *ctx)
+@@ -581,13 +1277,15 @@ bool hv_exc_sync(struct exc_info *ctx)
      if (handled) {
          hv_wdt_breadcrumb('#');
  
@@ -6630,7 +6724,7 @@ index 581a9bc..1c2c28f 100644
          hv_wdt_breadcrumb('s');
          return do_gexit;
      }
-@@ -642,10 +1246,26 @@ bool hv_exc_sync(struct exc_info *ctx)
+@@ -642,10 +1340,26 @@ bool hv_exc_sync(struct exc_info *ctx)
          hv_wdt_breadcrumb('-');
          // VM code can forward a nested SError exception here
          if (FIELD_GET(ESR_EC, ctx->esr) == ESR_EC_SERROR) {
@@ -6658,7 +6752,7 @@ index 581a9bc..1c2c28f 100644
      }
  
      // We handle trapped GENTER instructions by just disabling the trap and executing the
-@@ -663,6 +1283,89 @@ bool hv_exc_sync(struct exc_info *ctx)
+@@ -663,6 +1377,89 @@ bool hv_exc_sync(struct exc_info *ctx)
  
  void hv_exc_irq(struct exc_info *ctx)
  {
@@ -6748,7 +6842,7 @@ index 581a9bc..1c2c28f 100644
      hv_wdt_breadcrumb('I');
      hv_get_context(ctx);
      hv_exc_entry();
-@@ -686,7 +1389,99 @@ void hv_exc_fiq(struct exc_info *ctx)
+@@ -686,7 +1483,99 @@ void hv_exc_fiq(struct exc_info *ctx)
      if (interruptible_cpu == -1)
          interruptible_cpu = boot_cpu_idx;
  
@@ -6849,7 +6943,7 @@ index 581a9bc..1c2c28f 100644
          // Non-interruptible CPU and it was just a timer tick (or spurious), so just update FIQs
          hv_update_fiq();
          hv_arm_tick(true);
-@@ -713,30 +1508,38 @@ void hv_exc_fiq(struct exc_info *ctx)
+@@ -713,30 +1602,38 @@ void hv_exc_fiq(struct exc_info *ctx)
          hv_exc_proxy(ctx, START_HV, HV_VTIMER, NULL);
      }
  
@@ -6901,7 +6995,7 @@ index 581a9bc..1c2c28f 100644
      }
  
      hv_maybe_switch_cpu(ctx, START_HV, HV_CPU_SWITCH, NULL);
-@@ -751,7 +1554,13 @@ void hv_exc_serr(struct exc_info *ctx)
+@@ -751,7 +1648,13 @@ void hv_exc_serr(struct exc_info *ctx)
      hv_wdt_breadcrumb('E');
      hv_get_context(ctx);
      hv_exc_entry();
@@ -7579,10 +7673,10 @@ index 0814f1b..9867244 100644
  }
 diff --git a/src/hv/hv_win.h b/src/hv/hv_win.h
 new file mode 100644
-index 0000000..31b1661
+index 0000000..bcd54b0
 --- /dev/null
 +++ b/src/hv/hv_win.h
-@@ -0,0 +1,1847 @@
+@@ -0,0 +1,1859 @@
 +/* SPDX-License-Identifier: GPL-2.0-or-later OR MIT */
 +
 +#ifndef HV_WIN_H
@@ -8718,7 +8812,7 @@ index 0000000..31b1661
 +/*
 + * Compute CNTHCTL_EL2 event-stream bits (EVNTIS[17] | EVNTI[7:4] | EVNTEN[2]) scaled to CNTFRQ_EL0:
 + *   - 24 MHz (M1/M2/M3): EVNTIS=0, EVNTI=13 -> bit 13 -> 2^14 / 24 MHz = 682.7 us (~1.46 kHz)
-+ *   - 1 GHz + FEAT_ECV (M4/M5): EVNTIS=1, EVNTI=10 -> bit 18 -> 2^19 / 1 GHz = 524.3 us (~1.91 kHz)
++ *   - 1 GHz + FEAT_ECV (M4/M5): EVNTIS=1, EVNTI=12 -> bit 20 -> 2^21 / 1 GHz = 2.097 ms (~477 Hz)
 + *     (without EVNTIS=1, EVNTI=13 on 1 GHz fires every 16.38 us = 61,035 wakeups/sec/CPU!)
 + *   - 1 GHz without ECV fallback: EVNTIS=0, EVNTI=15 -> bit 15 -> 65.5 us
 + */
@@ -8728,10 +8822,22 @@ index 0000000..31b1661
 +    const u64 evntis = 1ULL << 17;
 +    if (cntfrq >= 100000000ULL) {
 +        if (has_ecv)
-+            return evntis | (10ULL << 4) | evnten;
++            return evntis | (12ULL << 4) | evnten;
 +        return (15ULL << 4) | evnten;
 +    }
 +    return (13ULL << 4) | evnten;
++}
++
++/*
++ * Fast-path matcher & decoder for Apple IMPDEF MSR traps (e.g. PMCCNTR_EL0 via HACR_EL2[56]):
++ * ESR_EL2.EC == 0x3F (ESR_EC_IMPDEF) and ESR_EL2.ISS == 0x20 (ESR_ISS_IMPDEF_MSR), with the
++ * architectural MSR ISS encoded in AFSR1_EL2.
++ */
++static inline bool hv_win_esr_is_impdef_msr(u64 esr)
++{
++    u64 ec = (esr >> 26) & 0x3FULL;
++    u64 iss = esr & 0x1FFFFFFULL;
++    return ec == 0x3FULL && iss == 0x20ULL;
 +}
 +
 +struct hv_win_sensor_page_ops {
@@ -12123,10 +12229,10 @@ index 0000000..b214e23
 +#endif /* HV_WIN_AGX_H */
 diff --git a/src/hv/hv_win_ane.c b/src/hv/hv_win_ane.c
 new file mode 100644
-index 0000000..04d0be1
+index 0000000..c079746
 --- /dev/null
 +++ b/src/hv/hv_win_ane.c
-@@ -0,0 +1,1303 @@
+@@ -0,0 +1,1619 @@
 +/* SPDX-License-Identifier: GPL-2.0-or-later OR MIT */
 +
 +#include "hv_win_ane.h"
@@ -12140,10 +12246,15 @@ index 0000000..04d0be1
 +#include "hv.h"
 +#include "memory.h"
 +#include "pmgr.h"
++#include "smp.h"
 +#include "soc.h"
 +#include "string.h"
 +#include "utils.h"
 +#include "xnuboot.h"
++
++extern spinlock_t bhl;
++extern u64 hv_cpus_in_guest;
++void hv_exit_guest(void) __attribute__((noreturn));
 +#endif
 +
 +static struct hv_win_ane_state g_ane;
@@ -12251,7 +12362,62 @@ index 0000000..04d0be1
 +    u32 cur = 0u;
 +    if (mmio->read32(reg, &cur) != 0)
 +        return false;
-+    return (cur & (0xFFu | HV_WIN_ANE_PMGR_AUTO_ENABLE)) == 0u;
++    return (cur & (0xFFu | HV_WIN_ANE_PMGR_BUSY | HV_WIN_ANE_PMGR_AUTO_ENABLE)) == 0u;
++}
++
++static bool ane_pmgr_is_active(const struct hv_win_ane_mmio_ops *mmio, u64 reg)
++{
++    if (!mmio || !mmio->read32)
++        return false;
++    u32 cur = 0u;
++    if (mmio->read32(reg, &cur) != 0)
++        return false;
++    return ((cur & HV_WIN_ANE_PMGR_PS_ACTUAL_MASK) >> 4) == HV_WIN_ANE_PMGR_PS_ACTIVE;
++}
++
++static int ane_pmgr_power_off_wait(const struct hv_win_ane_mmio_ops *mmio, u64 pa)
++{
++    if (!mmio || !mmio->pmgr_set_mode)
++        return -1;
++    if (ane_pmgr_already_off(mmio, pa))
++        return 0;
++    if (mmio->pmgr_set_mode(pa, HV_WIN_ANE_PMGR_PS_PWRGATE) != 0)
++        return -1;
++    if (!mmio->read32)
++        return 0;
++
++    for (u32 us = 0u; us <= APPLE_PMGR_BUSY_SETTLE_US; us++) {
++        u32 val = 0u;
++        if (mmio->read32(pa, &val) != 0)
++            return -1;
++        if ((val & (HV_WIN_ANE_PMGR_PS_ACTUAL_MASK | HV_WIN_ANE_PMGR_BUSY)) == 0u)
++            return 0;
++        if (us == APPLE_PMGR_BUSY_SETTLE_US)
++            return -1;
++        if (mmio->udelay)
++            mmio->udelay(1u);
++    }
++    return -1;
++}
++
++static int ane_mmio_poll_zero(const struct hv_win_ane_mmio_ops *mmio, u64 pa, u32 mask,
++                              u32 timeout_us)
++{
++    if (!mmio || !mmio->read32)
++        return -1;
++
++    for (u32 us = 0u; us <= timeout_us; us++) {
++        u32 val = 0u;
++        if (mmio->read32(pa, &val) != 0)
++            return -1;
++        if ((val & mask) == 0u)
++            return 0;
++        if (us == timeout_us)
++            return -1;
++        if (mmio->udelay)
++            mmio->udelay(1u);
++    }
++    return -1;
 +}
 +
 +static bool ane_resolve_pmgr_addrs(u32 chip_id, u64 pmgr_base,
@@ -12347,15 +12513,24 @@ index 0000000..04d0be1
 +}
 +
 +/*
-+ * Exact reverse (child-before-parent) 5-domain M4 ANE PMGR power-off sequence:
-+ *   1. ANE_BASE (+0xC018) - child of ANE_TD (OFF FIRST)
-+ *   2. ANE_TD   (+0xC010)
-+ *   3. ANE_MPM  (+0xC000)
-+ *   4. ANE_CPU  (+0xC008)
-+ *   5. ANE_SYS  (+0x0570 T8132 / +0x03C0 T604x) - root domain (OFF LAST)
++ * Exact upstream Linux T8132/M4 ANE atomic EL2 shutdown sequence:
++ *   Step 1: If ANE_SYS and ANE_CPU are powered on, halt ANE CPU
++ *           (write32(engine_base + 0x1600044, 0), readback, dma_mb(), udelay(100)).
++ *   Step 2: Power off the 4 sub-domains ONLY (ANE_BASE -> ANE_TD -> ANE_MPM -> ANE_CPU)
++ *           and wait for ACTUAL == 0 && !PMGR_BUSY (BIT(11)) on each.
++ *   Step 3: If ANY of the 4 sub-domains failed (fail_mask != 0), ABORT and return -1
++ *           WITHOUT cutting ANE_SYS!
++ *   Step 4: Drain DART0/1/2 (engine_base + {0x1800000, 0x1820000, 0x1840000}): poll
++ *           TLB_CMD (+0x80) bit 31 == 0 and port outstanding counters (+0x230 + 4*p == 0,
++ *           port count = max(PARAMS2[18:16], PARAMS2[22:20]), clamped to 4, timeout 10 ms).
++ *           If any DART port fails to drain, ABORT and return -1 WITHOUT cutting ANE_SYS!
++ *   Step 5: Deactivate DART0/1/2 SID 0 (+0x4060 = 0xffffffff, +0x4000 = 0xffffffff,
++ *           STREAM_DISABLE (+0xc20) = 1, TLB_CMD (+0x80) = 0xa000, poll bit 31 == 0,
++ *           if PARAMS2 & BIT(4) write CTC_FLUSH (+0x600) = 0), THEN power off ANE_SYS LAST
++ *           and wait for ACTUAL == 0 && !PMGR_BUSY!
 + */
-+int hv_win_ane_m4_power_off_mmio(u32 chip_id, u64 pmgr_base, u64 pmgr_size,
-+                                 const struct hv_win_ane_pmgr_addrs *resolved_addrs,
++int hv_win_ane_m4_power_off_mmio(u32 chip_id, u64 engine_base, u64 engine_size, u64 pmgr_base,
++                                 u64 pmgr_size, const struct hv_win_ane_pmgr_addrs *resolved_addrs,
 +                                 const struct hv_win_ane_mmio_ops *mmio, u32 *ok_mask_out,
 +                                 u32 *fail_mask_out)
 +{
@@ -12363,7 +12538,7 @@ index 0000000..04d0be1
 +    u32 fail_mask = 0u;
 +    struct hv_win_ane_pmgr_addrs addrs;
 +
-+    if (!mmio || !mmio->pmgr_set_mode ||
++    if (!mmio || !mmio->pmgr_set_mode || !mmio->read32 || !mmio->write32 ||
 +        !ane_resolve_pmgr_addrs(chip_id, pmgr_base, resolved_addrs, &addrs)) {
 +        if (ok_mask_out)
 +            *ok_mask_out = 0u;
@@ -12373,33 +12548,203 @@ index 0000000..04d0be1
 +    }
 +
 +    u64 eff_base = pmgr_base ? pmgr_base : hv_win_ane_default_pmgr_base(chip_id);
-+    const u64 seq[5] = {
++    u64 eff_engine = engine_base ? engine_base : hv_win_ane_default_engine_phys(chip_id);
++    u64 eff_engine_size = engine_size ? engine_size : HV_WIN_ANE_ENGINE_SIZE;
++
++    if (!ane_pmgr_addr_in_bounds(addrs.sys_pa, eff_base, pmgr_size)) {
++        if (ok_mask_out)
++            *ok_mask_out = 0u;
++        if (fail_mask_out)
++            *fail_mask_out = HV_WIN_ANE_CTRL_RES_SYS;
++        return -1;
++    }
++
++    /* Idempotency & SError safety: if ANE_SYS is already completely off and settled,
++     * never touch gated ANE CPU or DART MMIO apertures. */
++    u32 sys_val = 0u;
++    if (mmio->read32(addrs.sys_pa, &sys_val) != 0) {
++        if (ok_mask_out)
++            *ok_mask_out = 0u;
++        if (fail_mask_out)
++            *fail_mask_out = HV_WIN_ANE_CTRL_RES_SYS;
++        return -1;
++    }
++    if ((sys_val & (0xFFu | HV_WIN_ANE_PMGR_BUSY | HV_WIN_ANE_PMGR_AUTO_ENABLE)) == 0u) {
++        if (ok_mask_out)
++            *ok_mask_out = HV_WIN_ANE_CTRL_RES_ALL_DOMAINS;
++        if (fail_mask_out)
++            *fail_mask_out = 0u;
++        return 0;
++    }
++    if ((sys_val & HV_WIN_ANE_PMGR_PS_ACTUAL_MASK) == 0u) {
++        /* ANE_SYS is already gated (ACTUAL == 0) but BUSY/TARGET/AUTO_ENABLE still settling:
++         * finish settling ANE_SYS without touching gated engine/DART MMIO. */
++        if (ane_pmgr_power_off_wait(mmio, addrs.sys_pa) == 0)
++            ok_mask = HV_WIN_ANE_CTRL_RES_ALL_DOMAINS;
++        else
++            fail_mask = HV_WIN_ANE_CTRL_RES_SYS;
++        if (ok_mask_out)
++            *ok_mask_out = ok_mask;
++        if (fail_mask_out)
++            *fail_mask_out = fail_mask;
++        return (fail_mask == 0u) ? 0 : -1;
++    }
++
++    /* Step 1: If ANE_SYS and ANE_CPU are powered on, halt ANE CPU before dropping rails. */
++    bool sys_active = ((sys_val & HV_WIN_ANE_PMGR_PS_ACTUAL_MASK) >> 4) == HV_WIN_ANE_PMGR_PS_ACTIVE;
++    bool cpu_active = ane_pmgr_addr_in_bounds(addrs.cpu_pa, eff_base, pmgr_size) &&
++                      ane_pmgr_is_active(mmio, addrs.cpu_pa);
++    if (sys_active && cpu_active && eff_engine != 0ULL &&
++        eff_engine_size >= HV_WIN_ANE_WRAPPER_CTRL_OFF + 4ULL) {
++        u64 ctrl_pa = eff_engine + HV_WIN_ANE_WRAPPER_CTRL_OFF;
++        u32 rb = 0u;
++        (void)mmio->write32(ctrl_pa, 0u);
++        (void)mmio->read32(ctrl_pa, &rb);
++        if (mmio->mem_barrier)
++            mmio->mem_barrier();
++        if (mmio->udelay)
++            mmio->udelay(100u);
++    }
++
++    /* Step 2: Power off the 4 sub-domains ONLY (ANE_BASE -> ANE_TD -> ANE_MPM -> ANE_CPU)
++     * and verify ACTUAL == 0 && !PMGR_BUSY on each. */
++    const u64 sub_seq[4] = {
 +        addrs.base_pa,
 +        addrs.td_pa,
 +        addrs.mpm_pa,
 +        addrs.cpu_pa,
-+        addrs.sys_pa,
 +    };
-+    static const u32 bits[5] = {
++    static const u32 sub_bits[4] = {
 +        HV_WIN_ANE_CTRL_RES_BASE,
 +        HV_WIN_ANE_CTRL_RES_TD,
 +        HV_WIN_ANE_CTRL_RES_MPM,
 +        HV_WIN_ANE_CTRL_RES_CPU,
-+        HV_WIN_ANE_CTRL_RES_SYS,
 +    };
 +
-+    for (u32 i = 0u; i < 5u; i++) {
-+        if (!ane_pmgr_addr_in_bounds(seq[i], eff_base, pmgr_size)) {
-+            fail_mask |= bits[i];
++    for (u32 i = 0u; i < 4u; i++) {
++        if (!ane_pmgr_addr_in_bounds(sub_seq[i], eff_base, pmgr_size)) {
++            fail_mask |= sub_bits[i];
 +            continue;
 +        }
-+        if (ane_pmgr_already_off(mmio, seq[i]) ||
-+            mmio->pmgr_set_mode(seq[i], HV_WIN_ANE_PMGR_PS_PWRGATE) == 0) {
-+            ok_mask |= bits[i];
-+        } else {
-+            fail_mask |= bits[i];
++        if (ane_pmgr_power_off_wait(mmio, sub_seq[i]) == 0)
++            ok_mask |= sub_bits[i];
++        else
++            fail_mask |= sub_bits[i];
++    }
++
++    /* Step 3: Fail-closed — if ANY sub-domain failed, ABORT WITHOUT cutting ANE_SYS! */
++    if (fail_mask != 0u) {
++        if (ok_mask_out)
++            *ok_mask_out = ok_mask;
++        if (fail_mask_out)
++            *fail_mask_out = fail_mask;
++        return -1;
++    }
++
++    /* Step 4: Drain DART0/1/2 (TLB_CMD bit 31 == 0 and all outstanding port counters == 0). */
++    static const u64 dart_offs[HV_WIN_ANE_DART_COUNT] = {
++        HV_WIN_ANE_DART0_OFF,
++        HV_WIN_ANE_DART1_OFF,
++        HV_WIN_ANE_DART2_OFF,
++    };
++    if (eff_engine == 0ULL ||
++        eff_engine_size < HV_WIN_ANE_DART2_OFF + HV_WIN_ANE_DART_V2_ERR_MASK_OFF + 4ULL) {
++        fail_mask |= HV_WIN_ANE_CTRL_RES_DART_DRAIN;
++        if (ok_mask_out)
++            *ok_mask_out = ok_mask;
++        if (fail_mask_out)
++            *fail_mask_out = fail_mask;
++        return -1;
++    }
++
++    u32 params2[HV_WIN_ANE_DART_COUNT] = {0u, 0u, 0u};
++    for (u32 d = 0u; d < HV_WIN_ANE_DART_COUNT; d++) {
++        u64 dart = eff_engine + dart_offs[d];
++        if (ane_mmio_poll_zero(mmio, dart + HV_WIN_ANE_DART_TLB_CMD_OFF,
++                               HV_WIN_ANE_DART_TLB_CMD_BUSY,
++                               HV_WIN_ANE_DART_DRAIN_TIMEOUT_US) != 0) {
++            fail_mask |= HV_WIN_ANE_CTRL_RES_DART_DRAIN;
++            if (ok_mask_out)
++                *ok_mask_out = ok_mask;
++            if (fail_mask_out)
++                *fail_mask_out = fail_mask;
++            return -1;
++        }
++        if (mmio->read32(dart + HV_WIN_ANE_DART_PARAMS2_OFF, &params2[d]) != 0) {
++            fail_mask |= HV_WIN_ANE_CTRL_RES_DART_DRAIN;
++            if (ok_mask_out)
++                *ok_mask_out = ok_mask;
++            if (fail_mask_out)
++                *fail_mask_out = fail_mask;
++            return -1;
++        }
++        u32 ports_a = (params2[d] >> 16) & 7u;
++        u32 ports_b = (params2[d] >> 20) & 7u;
++        u32 ports = (ports_a > ports_b) ? ports_a : ports_b;
++        if (ports > HV_WIN_ANE_DART_MAX_PORTS)
++            ports = HV_WIN_ANE_DART_MAX_PORTS;
++        for (u32 p = 0u; p < ports; p++) {
++            u64 port_pa = dart + HV_WIN_ANE_DART_PORT_BUSY_BASE + (4ULL * (u64)p);
++            if (ane_mmio_poll_zero(mmio, port_pa, 0xFFFFFFFFu,
++                                   HV_WIN_ANE_DART_DRAIN_TIMEOUT_US) != 0) {
++                /* Fail-closed: NEVER cut ANE_SYS while any DART port has in-flight DMA! */
++                fail_mask |= HV_WIN_ANE_CTRL_RES_DART_DRAIN;
++                if (ok_mask_out)
++                    *ok_mask_out = ok_mask;
++                if (fail_mask_out)
++                    *fail_mask_out = fail_mask;
++                return -1;
++            }
 +        }
 +    }
++
++    /* Step 5: Deactivate DART0/1/2 SID 0 in EL2, THEN power off ANE_SYS LAST. */
++    for (u32 d = 0u; d < HV_WIN_ANE_DART_COUNT; d++) {
++        u64 dart = eff_engine + dart_offs[d];
++        u32 rb = 0u;
++        if (mmio->write32(dart + HV_WIN_ANE_DART_V2_ERR_MASK_OFF, 0xFFFFFFFFu) != 0 ||
++            mmio->write32(dart + HV_WIN_ANE_DART_V2_ERR_STAT_OFF, 0xFFFFFFFFu) != 0 ||
++            mmio->write32(dart + HV_WIN_ANE_DART_STREAM_DIS_OFF, 1u) != 0) {
++            fail_mask |= HV_WIN_ANE_CTRL_RES_DART_DRAIN;
++            if (ok_mask_out)
++                *ok_mask_out = ok_mask;
++            if (fail_mask_out)
++                *fail_mask_out = fail_mask;
++            return -1;
++        }
++        (void)mmio->read32(dart + HV_WIN_ANE_DART_STREAM_DIS_OFF, &rb);
++        if (mmio->mem_barrier)
++            mmio->mem_barrier();
++        if (mmio->write32(dart + HV_WIN_ANE_DART_TLB_CMD_OFF,
++                          HV_WIN_ANE_DART_TLB_CMD_FLUSH_V2) != 0 ||
++            ane_mmio_poll_zero(mmio, dart + HV_WIN_ANE_DART_TLB_CMD_OFF,
++                               HV_WIN_ANE_DART_TLB_CMD_BUSY,
++                               HV_WIN_ANE_DART_DRAIN_TIMEOUT_US) != 0) {
++            fail_mask |= HV_WIN_ANE_CTRL_RES_DART_DRAIN;
++            if (ok_mask_out)
++                *ok_mask_out = ok_mask;
++            if (fail_mask_out)
++                *fail_mask_out = fail_mask;
++            return -1;
++        }
++        if ((params2[d] & HV_WIN_ANE_DART_PARAMS2_CTC) != 0u) {
++            if (mmio->write32(dart + HV_WIN_ANE_DART_CTC_FLUSH_OFF, 0u) != 0) {
++                fail_mask |= HV_WIN_ANE_CTRL_RES_DART_DRAIN;
++                if (ok_mask_out)
++                    *ok_mask_out = ok_mask;
++                if (fail_mask_out)
++                    *fail_mask_out = fail_mask;
++                return -1;
++            }
++            if (mmio->mem_barrier)
++                mmio->mem_barrier();
++        }
++    }
++
++    if (ane_pmgr_power_off_wait(mmio, addrs.sys_pa) == 0)
++        ok_mask |= HV_WIN_ANE_CTRL_RES_SYS;
++    else
++        fail_mask |= HV_WIN_ANE_CTRL_RES_SYS;
 +
 +    if (ok_mask_out)
 +        *ok_mask_out = ok_mask;
@@ -12516,14 +12861,38 @@ index 0000000..04d0be1
 +    return 0;
 +}
 +
++static int ane_hw_mmio_write32(u64 pa, u32 val)
++{
++    int prev_exc = exc_count;
++    exc_guard = GUARD_SKIP | GUARD_SILENT;
++    write32(pa, val);
++    sysop("dsb sy");
++    sysop("isb");
++    exc_guard = GUARD_OFF;
++    return (exc_count != prev_exc) ? -1 : 0;
++}
++
 +static int ane_hw_mmio_pmgr_set_mode(u64 pa, u8 target_mode)
 +{
 +    return pmgr_set_mode((uintptr_t)pa, target_mode);
 +}
 +
++static void ane_hw_mmio_udelay(u32 us)
++{
++    udelay(us);
++}
++
++static void ane_hw_mmio_mem_barrier(void)
++{
++    dma_mb();
++}
++
 +static const struct hv_win_ane_mmio_ops g_ane_hw_mmio_ops = {
 +    .read32 = ane_hw_mmio_read32,
++    .write32 = ane_hw_mmio_write32,
 +    .pmgr_set_mode = ane_hw_mmio_pmgr_set_mode,
++    .udelay = ane_hw_mmio_udelay,
++    .mem_barrier = ane_hw_mmio_mem_barrier,
 +};
 +
 +static bool ane_hw_is_ram_mapped(u64 ipa)
@@ -12659,17 +13028,23 @@ index 0000000..04d0be1
 +    u32 fail_mask = 0u;
 +
 +    if (hv_win_ane_soc_is_m4(soc_chip_id)) {
++        u64 engine_base = (hw && hw->engine_base) ? hw->engine_base
++                                                  : hv_win_ane_default_engine_phys(soc_chip_id);
++        u64 engine_size = (hw && hw->engine_size) ? hw->engine_size : HV_WIN_ANE_ENGINE_SIZE;
 +        u64 pmgr_base = (hw && hw->pmgr_base) ? hw->pmgr_base
 +                                              : hv_win_ane_default_pmgr_base(soc_chip_id);
 +        u64 pmgr_size = hw ? hw->pmgr_size : 0ULL;
 +        struct hv_win_ane_pmgr_addrs resolved;
 +        ane_hw_lookup_m4_pmgr_addrs(&resolved);
-+        int rc = hv_win_ane_m4_power_off_mmio(soc_chip_id, pmgr_base, pmgr_size, &resolved,
-+                                              &g_ane_hw_mmio_ops, &ok_mask, &fail_mask);
-+        if (hw && hw->dart_ane_path && ane_hw_adt_has_clock_gates(hw->dart_ane_path))
++        int rc = hv_win_ane_m4_power_off_mmio(soc_chip_id, engine_base, engine_size, pmgr_base,
++                                              pmgr_size, &resolved, &g_ane_hw_mmio_ops, &ok_mask,
++                                              &fail_mask);
++        if (rc == 0 && fail_mask == 0u && hw && hw->dart_ane_path &&
++            ane_hw_adt_has_clock_gates(hw->dart_ane_path)) {
 +            (void)pmgr_adt_power_disable(hw->dart_ane_path);
++        }
 +        if (fail_mask != 0u) {
-+            printf("HV WIN ANE: M4 (0x%x) PMGR power-off partial/failed (ok=0x%x fail=0x%x)\n",
++            printf("HV WIN ANE: M4 (0x%x) PMGR power-off partial/aborted (ok=0x%x fail=0x%x)\n",
 +                   soc_chip_id, ok_mask, fail_mask);
 +        }
 +        if (ok_mask_out)
@@ -12982,12 +13357,24 @@ index 0000000..04d0be1
 +    ane_ctrl_lock();
 +    bool was_powered = g_ane.ane_powered;
 +    u32 ok_mask = 0u, fail_mask = 0u;
++    int prc = 0;
 +
-+    /* Lazy-boot safety: if ANE was never powered on, never touch PMGR on exit/reboot. */
-+    if (was_powered && ops->ane_power_off)
-+        (void)ops->ane_power_off(g_ane.chip_id, &g_ane.hw, &ok_mask, &fail_mask);
++    /* Lazy-boot safety: if ANE was never powered on, never touch PMGR/DART on exit/reboot. */
++    if (was_powered && ops->ane_power_off) {
++#ifndef HV_WIN_HOST_TEST
++        u64 daif_save = mrs(DAIF);
++        if (!(mrs(ISR_EL1) & 0x100))
++            sysop("msr daifclr, 4");
++#endif
++        prc = ops->ane_power_off(g_ane.chip_id, &g_ane.hw, &ok_mask, &fail_mask);
++#ifndef HV_WIN_HOST_TEST
++        msr(DAIF, daif_save);
++        sysop("isb");
++#endif
++    }
 +
-+    g_ane.ane_powered = false;
++    if (prc == 0 || (ok_mask & HV_WIN_ANE_CTRL_RES_SYS) != 0u)
++        g_ane.ane_powered = false;
 +    g_ane.dapf_initialized = false;
 +    g_ane.quiesce_count++;
 +    ane_ctrl_unlock();
@@ -13117,7 +13504,8 @@ index 0000000..04d0be1
 +            ane_ctrl_lock();
 +            u32 ok_mask = 0u, fail_mask = 0u;
 +            int prc = ops->ane_power_off(g_ane.chip_id, &g_ane.hw, &ok_mask, &fail_mask);
-+            g_ane.ane_powered = false;
++            if (prc == 0 || (ok_mask & HV_WIN_ANE_CTRL_RES_SYS) != 0u)
++                g_ane.ane_powered = false;
 +            g_ane.dapf_initialized = false;
 +            g_ane.power_off_count++;
 +            u64 pcnt = g_ane.power_off_count;
@@ -13427,15 +13815,49 @@ index 0000000..04d0be1
 +{
 +    if (!ctx)
 +        return false;
++    u64 fid = ctx->regs[0];
++    if (fid != HV_WIN_HVC_ANE_INFO && fid != HV_WIN_HVC_ANE_CTRL)
++        return false;
++
++    if (fid == HV_WIN_HVC_ANE_CTRL) {
++        /* Serialize ANE control ops (PMGR, DART, DAPF, exc_guard, safe_memcpy) with bhl so
++         * neither ANE nor CAM / HV proxy can race on exc_guard or PMGR registers. Clear our
++         * hv_cpus_in_guest bit before acquiring bhl so hv_rendezvous() can never deadlock,
++         * and unmask SErrors while exc_guard is active so guarded MMIO faults are caught. */
++        u64 daif_save = mrs(DAIF);
++        if (!(mrs(ISR_EL1) & 0x100))
++            sysop("msr daifclr, 4");
++
++        u64 my_bit = BIT(smp_id());
++        bool was_in_guest =
++            (__atomic_fetch_and(&hv_cpus_in_guest, ~my_bit, __ATOMIC_ACQ_REL) & my_bit) != 0ULL;
++        hv_maybe_exit();
++        spin_lock(&bhl);
++        if (hv_should_exit_cpu(smp_id())) {
++            spin_unlock(&bhl);
++            hv_exit_guest();
++        }
++
++        bool handled =
++            hv_win_ane_dispatch_hvc(&ctx->regs[0], &ctx->regs[1], &ctx->regs[2], &ctx->regs[3]);
++
++        if (was_in_guest)
++            __atomic_or_fetch(&hv_cpus_in_guest, my_bit, __ATOMIC_RELEASE);
++        spin_unlock(&bhl);
++        msr(DAIF, daif_save);
++        sysop("isb");
++        return handled;
++    }
++
 +    return hv_win_ane_dispatch_hvc(&ctx->regs[0], &ctx->regs[1], &ctx->regs[2], &ctx->regs[3]);
 +}
 +#endif
 diff --git a/src/hv/hv_win_ane.h b/src/hv/hv_win_ane.h
 new file mode 100644
-index 0000000..b998c4a
+index 0000000..49f3d61
 --- /dev/null
 +++ b/src/hv/hv_win_ane.h
-@@ -0,0 +1,283 @@
+@@ -0,0 +1,310 @@
 +/* SPDX-License-Identifier: GPL-2.0-or-later OR MIT */
 +
 +#ifndef HV_WIN_ANE_H
@@ -13512,7 +13934,29 @@ index 0000000..b998c4a
 +
 +#define HV_WIN_ANE_PMGR_PS_ACTIVE         0xFu
 +#define HV_WIN_ANE_PMGR_PS_PWRGATE        0x0u
++#define HV_WIN_ANE_PMGR_PS_ACTUAL_MASK    0xF0u
++#define HV_WIN_ANE_PMGR_BUSY              (1u << 11)
 +#define HV_WIN_ANE_PMGR_AUTO_ENABLE       (1u << 28)
++#define APPLE_PMGR_BUSY_SETTLE_US         1000u /* 1 ms PMGR_BUSY settle timeout */
++
++/* T8132 / M4 ANE wrapper & DART0/1/2 atomic EL2 shutdown register offsets */
++#define HV_WIN_ANE_WRAPPER_CTRL_OFF       0x01600044ULL
++#define HV_WIN_ANE_DART0_OFF              0x01800000ULL
++#define HV_WIN_ANE_DART1_OFF              0x01820000ULL
++#define HV_WIN_ANE_DART2_OFF              0x01840000ULL
++#define HV_WIN_ANE_DART_COUNT             3u
++#define HV_WIN_ANE_DART_PARAMS2_OFF       0x0004ULL
++#define HV_WIN_ANE_DART_PARAMS2_CTC       (1u << 4)
++#define HV_WIN_ANE_DART_TLB_CMD_OFF       0x0080ULL
++#define HV_WIN_ANE_DART_TLB_CMD_BUSY      (1u << 31)
++#define HV_WIN_ANE_DART_TLB_CMD_FLUSH_V2  0x0000A000u
++#define HV_WIN_ANE_DART_PORT_BUSY_BASE    0x0230ULL
++#define HV_WIN_ANE_DART_MAX_PORTS         4u
++#define HV_WIN_ANE_DART_DRAIN_TIMEOUT_US  10000u /* 10 ms DART port/TLB drain timeout */
++#define HV_WIN_ANE_DART_CTC_FLUSH_OFF     0x0600ULL
++#define HV_WIN_ANE_DART_STREAM_DIS_OFF    0x0C20ULL
++#define HV_WIN_ANE_DART_V2_ERR_STAT_OFF   0x4000ULL
++#define HV_WIN_ANE_DART_V2_ERR_MASK_OFF   0x4060ULL
 +
 +/* Feature flags in struct hv_win_ane_info.flags (exact match with ANE_EL2_FLAG_*) */
 +#define HV_WIN_ANE_FLAG_FW_LOADED         (1u << 0)  /* __TEXT/__DATA phys/iova/size valid */
@@ -13547,6 +13991,7 @@ index 0000000..b998c4a
 +#define HV_WIN_ANE_CTRL_RES_ALL_DOMAINS   0x1Fu
 +#define HV_WIN_ANE_CTRL_RES_DATA_RESTORE  (1u << 24)
 +#define HV_WIN_ANE_CTRL_RES_DAPF_OK       (1u << 25)
++#define HV_WIN_ANE_CTRL_RES_DART_DRAIN    (1u << 26)
 +
 +/* HVC return status codes in X0 */
 +#define HV_WIN_ANE_STATUS_OK              0ULL
@@ -13637,7 +14082,10 @@ index 0000000..b998c4a
 +
 +struct hv_win_ane_mmio_ops {
 +    int (*read32)(u64 pa, u32 *val_out);
++    int (*write32)(u64 pa, u32 val);
 +    int (*pmgr_set_mode)(u64 pa, u8 target_mode);
++    void (*udelay)(u32 us);
++    void (*mem_barrier)(void);
 +};
 +
 +struct hv_win_ane_ops {
@@ -13662,13 +14110,14 @@ index 0000000..b998c4a
 +bool hv_win_ane_default_pmgr_addrs(u32 chip_id, u64 pmgr_base_override,
 +                                   struct hv_win_ane_pmgr_addrs *out);
 +
-+/* Exact 5-domain M4 ANE PMGR power-on (ANE_SYS->CPU->MPM->TD->BASE) & reverse power-off. */
++/* Exact 5-domain M4 ANE PMGR power-on (ANE_SYS->CPU->MPM->TD->BASE) & atomic EL2 shutdown
++ * (halt CPU -> 4 sub-domains + PMGR_BUSY -> drain DART0/1/2 -> deactivate SID0 -> ANE_SYS last). */
 +int hv_win_ane_m4_power_on_mmio(u32 chip_id, u64 pmgr_base, u64 pmgr_size,
 +                                const struct hv_win_ane_pmgr_addrs *resolved_addrs,
 +                                const struct hv_win_ane_mmio_ops *mmio, u32 *ok_mask_out,
 +                                u32 *fail_mask_out);
-+int hv_win_ane_m4_power_off_mmio(u32 chip_id, u64 pmgr_base, u64 pmgr_size,
-+                                 const struct hv_win_ane_pmgr_addrs *resolved_addrs,
++int hv_win_ane_m4_power_off_mmio(u32 chip_id, u64 engine_base, u64 engine_size, u64 pmgr_base,
++                                 u64 pmgr_size, const struct hv_win_ane_pmgr_addrs *resolved_addrs,
 +                                 const struct hv_win_ane_mmio_ops *mmio, u32 *ok_mask_out,
 +                                 u32 *fail_mask_out);
 +
@@ -16905,10 +17354,10 @@ index 0000000..6d947a8
 +#endif /* HV_WIN_BGRT_H */
 diff --git a/src/hv/hv_win_cam.c b/src/hv/hv_win_cam.c
 new file mode 100644
-index 0000000..122f5fa
+index 0000000..c466a5b
 --- /dev/null
 +++ b/src/hv/hv_win_cam.c
-@@ -0,0 +1,1432 @@
+@@ -0,0 +1,1471 @@
 +/* SPDX-License-Identifier: GPL-2.0-or-later OR MIT */
 +
 +#include "hv_win_cam.h"
@@ -16923,8 +17372,13 @@ index 0000000..122f5fa
 +#include "hv.h"
 +#include "memory.h"
 +#include "pmgr.h"
++#include "smp.h"
 +#include "string.h"
 +#include "utils.h"
++
++extern spinlock_t bhl;
++extern u64 hv_cpus_in_guest;
++void hv_exit_guest(void) __attribute__((noreturn));
 +#endif
 +
 +static struct hv_win_cam_state g_cam;
@@ -18338,6 +18792,40 @@ index 0000000..122f5fa
 +{
 +    if (!ctx)
 +        return false;
++    u64 fid = ctx->regs[0];
++    if (fid != HV_WIN_HVC_CAM_INFO && fid != HV_WIN_HVC_CAM_CTRL)
++        return false;
++
++    if (fid == HV_WIN_HVC_CAM_CTRL) {
++        /* Serialize CAM control ops (PMGR, DAPF, coproc quiesce, exc_guard, safe_memcpy)
++         * with bhl so CAM cannot race ANE or HV proxy on PMGR / exc_guard. Clear our bit
++         * in hv_cpus_in_guest before taking bhl so hv_rendezvous() can never deadlock, and
++         * unmask SErrors while exc_guard is active so guarded MMIO faults are caught. */
++        u64 daif_save = mrs(DAIF);
++        if (!(mrs(ISR_EL1) & 0x100))
++            sysop("msr daifclr, 4");
++
++        u64 my_bit = BIT(smp_id());
++        bool was_in_guest =
++            (__atomic_fetch_and(&hv_cpus_in_guest, ~my_bit, __ATOMIC_ACQ_REL) & my_bit) != 0ULL;
++        hv_maybe_exit();
++        spin_lock(&bhl);
++        if (hv_should_exit_cpu(smp_id())) {
++            spin_unlock(&bhl);
++            hv_exit_guest();
++        }
++
++        bool handled =
++            hv_win_cam_dispatch_hvc(&ctx->regs[0], &ctx->regs[1], &ctx->regs[2], &ctx->regs[3]);
++
++        if (was_in_guest)
++            __atomic_or_fetch(&hv_cpus_in_guest, my_bit, __ATOMIC_RELEASE);
++        spin_unlock(&bhl);
++        msr(DAIF, daif_save);
++        sysop("isb");
++        return handled;
++    }
++
 +    return hv_win_cam_dispatch_hvc(&ctx->regs[0], &ctx->regs[1], &ctx->regs[2], &ctx->regs[3]);
 +}
 +#endif
@@ -20029,10 +20517,10 @@ index 0000000..775a97d
 +#endif /* HV_WIN_CPPC_H */
 diff --git a/src/hv/hv_win_msi.c b/src/hv/hv_win_msi.c
 new file mode 100644
-index 0000000..bc5ca2c
+index 0000000..6327cc1
 --- /dev/null
 +++ b/src/hv/hv_win_msi.c
-@@ -0,0 +1,681 @@
+@@ -0,0 +1,701 @@
 +/* SPDX-License-Identifier: GPL-2.0-or-later OR MIT */
 +
 +#include "hv_win_msi.h"
@@ -20678,11 +21166,33 @@ index 0000000..bc5ca2c
 +            continue;
 +        }
 +
++        if (is_smc) {
++            /* Live Mac16,13 ADT /arm-io/smc (iop,ascwrap-v6) has swapped-pair
++             * interrupts = [562, 561, 564, 563] where 563 (irqs[3]) is I2A_EMPTY
++             * (level-high storm!) and 564 (irqs[2] = max(irqs[2], irqs[3])) is
++             * I2A_NOT_EMPTY (real RX). Map ONLY smc_i2a_idx -> fixed SPI 725 and
++             * leave the 3 storm/unused lines unremapped & masked on AIC! */
++            u32 smc_i2a_idx = hv_win_msi_select_smc_i2a_idx(irqs, n);
++            u32 assigned_spi = 0u;
++            if (hv_win_msi_remap_boot_irq(irqs[smc_i2a_idx], HV_WIN_PLAT_SMC0_SPI, name,
++                                          &assigned_spi) > 0) {
++                printf("HV WIN MSI: %s AIC %u -> %sguest SPI %u\n", name, irqs[smc_i2a_idx],
++                       (assigned_spi == HV_WIN_PLAT_SMC0_SPI) ? "fixed " : "", assigned_spi);
++            }
++            if (aic) {
++                for (u32 i = 0; i < n; i++) {
++                    if (i == smc_i2a_idx)
++                        continue;
++                    if (irqs[i] < aic->nr_die * aic->max_irq)
++                        aic_set_mask((int)irqs[i], true);
++                }
++            }
++            continue;
++        }
++
 +        /* On Apple ANS2, interrupts[0..3] are ASC mailbox IRQs and interrupts[4] is the NVMe
-+         * completion IRQ (e.g. AIC3 2583 on T6041 or 1018 on T8132 -> fixed guest SPI 712).
-+         * On Apple SMC, interrupts[3] is I2A recv-not-empty (-> fixed guest SPI 725). */
++         * completion IRQ (e.g. AIC3 2583 on T6041 or 1018 on T8132 -> fixed guest SPI 712). */
 +        u32 ans_nvme_idx = (n >= 5u) ? 4u : 0u;
-+        u32 smc_i2a_idx = (n >= 4u) ? 3u : 0u;
 +        if (is_ans) {
 +            u32 assigned_spi = 0u;
 +            if (hv_win_msi_remap_ans_irq(chip_id, irqs[ans_nvme_idx], &assigned_spi) > 0) {
@@ -20699,8 +21209,6 @@ index 0000000..bc5ca2c
 +                preferred_spi = HV_WIN_UART_SPI_BASE;
 +            else if (is_ainp && i == 0u)
 +                preferred_spi = HV_WIN_PLAT_AINP_SPI;
-+            else if (is_smc && i == smc_i2a_idx)
-+                preferred_spi = HV_WIN_PLAT_SMC0_SPI;
 +
 +            u32 assigned_spi = 0u;
 +            int rrc = is_ans ? hv_win_msi_remap_ans_irq(chip_id, irq, &assigned_spi)
@@ -20716,10 +21224,10 @@ index 0000000..bc5ca2c
 +#endif
 diff --git a/src/hv/hv_win_msi.h b/src/hv/hv_win_msi.h
 new file mode 100644
-index 0000000..a0eb764
+index 0000000..9e3a444
 --- /dev/null
 +++ b/src/hv/hv_win_msi.h
-@@ -0,0 +1,233 @@
+@@ -0,0 +1,244 @@
 +/* SPDX-License-Identifier: GPL-2.0-or-later OR MIT */
 +
 +#ifndef HV_WIN_MSI_H
@@ -20799,7 +21307,7 @@ index 0000000..a0eb764
 +#define HV_WIN_T8132_AGX0_AIC_IRQ    975u  /* Live Mac16,13 /arm-io/sgx AIC3 IRQ 975 (-> SPI 714) */
 +#define HV_WIN_T8132_GFX_ASC_AIC_IRQ 996u  /* Live Mac16,13 /arm-io/gfx-asc interrupts[2] = recv-not-empty (NOT 995 recv-empty!) (-> SPI 718) */
 +#define HV_WIN_T8132_CAM0_AIC_IRQ_LIVE 369u /* Live Mac16,13 /arm-io/isp AIC3 IRQ 369 (-> SPI 715) */
-+#define HV_WIN_T8132_SMC0_AIC_IRQ    563u  /* Live Mac16,13 /arm-io/smc I2A AIC3 IRQ 563 (-> SPI 725) */
++#define HV_WIN_T8132_SMC0_AIC_IRQ    564u  /* Live Mac16,13 /arm-io/smc I2A_NOT_EMPTY AIC3 IRQ 564 (NOT 563 I2A_EMPTY!) (-> SPI 725) */
 +#define HV_WIN_T8132_AVD0_AIC_IRQ    948u  /* Live Mac16,13 /arm-io/avd interrupts[0] (-> SPI 719) */
 +#define HV_WIN_T8132_AVE0_AIC_IRQ    970u  /* Live Mac16,13 /arm-io/ave interrupts[0] (-> SPI 720) */
 +#define HV_WIN_T8132_AJP0_AIC_IRQ    1019u /* Live Mac16,13 /arm-io/jpeg0 interrupts[0] (-> SPI 721) */
@@ -20946,6 +21454,17 @@ index 0000000..a0eb764
 +
 +/* Inspect the active mapping table (diagnostics / ACPI verification / unit tests). */
 +const struct hv_win_msi_table *hv_win_msi_get_table(void);
++
++/* Select the I2A_NOT_EMPTY RX IRQ index from an Apple SMC ascwrap interrupts[] array.
++ * Live Mac16,13 ADT /arm-io/smc (iop,ascwrap-v6) uses swapped pairs [562, 561, 564, 563]
++ * where irqs[3]=563 is I2A_EMPTY (level-high storm!) and irqs[2]=564 is I2A_NOT_EMPTY.
++ * Ascending DTS arrays [499, 500, 501, 502] put I2A_NOT_EMPTY at irqs[3]=502. */
++static inline u32 hv_win_msi_select_smc_i2a_idx(const u32 *irqs, u32 n)
++{
++    if (!irqs || n == 0u)
++        return 0u;
++    return (n >= 4u) ? ((irqs[2] > irqs[3]) ? 2u : 3u) : ((n >= 3u) ? 2u : 0u);
++}
 +
 +#ifndef HV_WIN_HOST_TEST
 +/* Discover high AIC3 IRQs (PCIe MSI windows, ANS2 NVMe, etc.) from the ADT. */
@@ -26075,10 +26594,10 @@ index 0000000..70eda0d
 +#endif /* HV_WIN_PMC_H */
 diff --git a/src/hv/hv_win_psci.c b/src/hv/hv_win_psci.c
 new file mode 100644
-index 0000000..4dafe8b
+index 0000000..994a1ec
 --- /dev/null
 +++ b/src/hv/hv_win_psci.c
-@@ -0,0 +1,1768 @@
+@@ -0,0 +1,1855 @@
 +/* SPDX-License-Identifier: GPL-2.0-or-later OR MIT */
 +
 +#include "hv_win_psci.h"
@@ -26190,14 +26709,49 @@ index 0000000..4dafe8b
 +
 +u32 hv_win_psci_select_smc_wake_irq(const u32 *irqs, u32 count)
 +{
-+    /* Apple SMC RTKit mailbox ADT interrupts[]:
-+     *   irqs[0] = A2I send-empty (permanently level-high when TX empty -> spurious wake!)
-+     *   irqs[3] = I2A recv-not-empty (502 on T8112, 999 on T6041 -> genuine lid/power/AC wake!) */
++    /* Apple SMC RTKit mailbox (iop,ascwrap-v4/v6) ADT interrupts[]:
++     *   irqs[0..1] = A2I TX empty/not-empty (permanently level-high when TX idle -> storm!)
++     *   irqs[2..3] = I2A RX pair (swapped on live Apple ADT: [562,561,564,563] on T8132,
++     *                [997,996,999,998] on T6041; ascending [499,500,501,502] in DTS).
++     *   I2A_NOT_EMPTY (genuine lid/power/AC wake) is always max(irqs[2], irqs[3])! */
++    if (irqs && count >= 4u && irqs[2] != 0u && irqs[3] != 0u)
++        return (irqs[2] > irqs[3]) ? irqs[2] : irqs[3];
 +    if (irqs && count >= 4u && irqs[3] != 0u)
 +        return irqs[3];
++    if (irqs && count >= 3u && irqs[2] != 0u)
++        return irqs[2];
 +    if (irqs && count >= 1u && irqs[0] != 0u)
 +        return irqs[0] + 3u;
 +    return HV_PSCI_WAKE_IRQ_SMC;
++}
++
++bool hv_win_psci_should_mask_cntp_standby(bool cyc_ovrd_safe, bool in_standby, bool is_boot_cpu,
++                                          bool cable_free)
++{
++    if (in_standby && (!is_boot_cpu || cable_free))
++        return true;
++    if (!in_standby && is_boot_cpu && cable_free)
++        return true;
++    if (!cyc_ovrd_safe && !is_boot_cpu)
++        return true;
++    return false;
++}
++
++u32 hv_win_psci_run_standby_loop(const struct hv_win_psci_standby_loop_ops *ops, void *ctx)
++{
++    if (!ops || !ops->wait_core)
++        return HV_PSCI_WAKE_IRQ_NONE;
++
++    for (;;) {
++        if (ops->maybe_exit && ops->maybe_exit(ctx))
++            return HV_PSCI_WAKE_IRQ_NONE;
++        if (ops->rendezvous_or_proxy && ops->rendezvous_or_proxy(ctx))
++            return HV_PSCI_WAKE_IRQ_NONE;
++        u32 wake_irq = ops->poll_wake_irq ? ops->poll_wake_irq(ctx) : HV_PSCI_WAKE_IRQ_NONE;
++        if (wake_irq != HV_PSCI_WAKE_IRQ_NONE || (ops->vi_pending && ops->vi_pending(ctx)))
++            return wake_irq;
++        ops->wait_core(ctx);
++    }
 +}
 +
 +u32 hv_win_psci_classify_wake_irq(u32 aic_irq, u32 dc_irq, u32 smc_irq, bool is_xhci_irq,
@@ -26570,8 +27124,8 @@ index 0000000..4dafe8b
 +{
 +    if (!hv_win_cyc_ovrd_safe) {
 +        /* M4/M5 locks CYC_OVRD -> raw Forgetful-CPU WFI wipes x0..x31 on wake.
-+         * Use architectural WFE driven by CNTHCTL_EL2.EVNTEN=1 (~682 us event stream)
-+         * + cross-core SEV instead of _deep_wfi_helper()/WFI. */
++         * Use architectural WFE driven by CNTHCTL_EL2.EVNTEN=1 (~2.1 ms event stream
++         * on 1 GHz M4/M5) + cross-core SEV instead of _deep_wfi_helper()/WFI. */
 +        sysop("wfe");
 +        return;
 +    }
@@ -26643,15 +27197,19 @@ index 0000000..4dafe8b
 +                hv_psci_wait_core(use_deep);
 +            }
 +        } else {
-+            /* Mask CNTP_CTL_EL0 across WFI on CPU 0 (or on any secondary core during S0ix
-+             * standby) so periodic EL2 ticks never wake cores prematurely from deep_wfi().
-+             * When USB-C tether/VLink is active on CPU 0, keep the tick unmasked so VUART
-+             * and proxy break-in stay responsive. */
++            /* Mask CNTP_CTL_EL0 across WFI/WFE on CPU 0 (cable-free), on any secondary core
++             * during S0ix standby, or on non-boot M4 cores (!hv_win_cyc_ovrd_safe) during active
++             * standby so the 100 Hz secondary HV tick never spuriously kicks the core out of
++             * PSCI CPU_SUSPEND (CNTHCTL.EVNTEN still wakes WFE at ~477 Hz for hv_maybe_exit /
++             * rendezvous checks while Windows stays asleep). When USB-C tether/VLink is active on
++             * boot_cpu_idx, keep the tick unmasked so VUART and proxy break-in stay responsive. */
 +            u64 saved_cntp_ctl = 0;
 +            bool cable_free = !hv_win_has_usb_tether();
-+            bool mask_cntp = (in_standby && (cpu != boot_cpu_idx || cable_free)) ||
-+                             (!in_standby && cpu == boot_cpu_idx && cable_free);
++            bool mask_cntp = hv_win_psci_should_mask_cntp_standby(
++                hv_win_cyc_ovrd_safe, in_standby, cpu == boot_cpu_idx, cable_free);
 +            if (mask_cntp) {
++                if (cpu == boot_cpu_idx && !in_standby)
++                    hv_wdt_pet();
 +                saved_cntp_ctl = mrs(CNTP_CTL_EL0);
 +                msr(CNTP_CTL_EL0, saved_cntp_ctl | CNTx_CTL_IMASK);
 +                sysop("isb");
@@ -26660,30 +27218,73 @@ index 0000000..4dafe8b
 +                if (!(cntp_ctl & CNTx_CTL_ENABLE) || (cntp_ctl & CNTx_CTL_IMASK))
 +                    hv_arm_tick(false);
 +            }
-+            hv_psci_wait_core(use_deep);
++
++            /* Loop until a genuine guest wakeup arrives (or rendezvous/proxy triggers).
++             * On ARMv8, ERET sets the per-PE Event Register = 1, so an unlooped WFE exits in
++             * ~1 ns and causes a 1M/s PSCI CPU_SUSPEND busy-spin! Iteration 1 consumes stale
++             * Event Register; iteration 2+ genuinely sleeps in low-power WFE until real FIQ
++             * (guest virtual/physical timer or Apple Fast IPI), physical IRQ, SEV, or EVNTEN. */
++            for (;;) {
++                hv_maybe_exit();
++                if (__atomic_load_n(&hv_rendezvous_active, __ATOMIC_ACQUIRE) != 0 ||
++                    __atomic_load_n(&hv_proxy_active, __ATOMIC_ACQUIRE) != 0)
++                    break;
++
++                if (!mask_cntp && mrs(CNTP_CTL_EL0) == (CNTx_CTL_ISTATUS | CNTx_CTL_ENABLE)) {
++                    if (cpu == boot_cpu_idx && hv_win_has_usb_tether()) {
++                        bool host_break = false;
++                        hv_wdt_pet();
++                        if (__atomic_load_n(&hv_rendezvous_active, __ATOMIC_ACQUIRE) == 0 &&
++                            __atomic_load_n(&hv_proxy_active, __ATOMIC_ACQUIRE) == 0) {
++                            spin_lock(&bhl);
++                            if (!in_standby) {
++                                hv_win_mtp_tick();
++                                hv_win_aop_poll();
++                                hv_win_cppc_tick();
++                            }
++                            hv_win_vuart_poll();
++                            hv_win_maybe_emit_heartbeat(mrs(ELR_EL2));
++                            iodev_handle_events(uartproxy_iodev);
++                            host_break = iodev_can_read(uartproxy_iodev);
++                            spin_unlock(&bhl);
++                        }
++                        if (host_break)
++                            break;
++                        hv_arm_tick(false);
++                    } else {
++                        hv_arm_tick(cpu != boot_cpu_idx);
++                        if (cpu == boot_cpu_idx && !in_standby)
++                            hv_wdt_pet();
++                    }
++                } else if (mask_cntp && cpu == boot_cpu_idx && !in_standby) {
++                    hv_wdt_pet();
++                }
++
++                wake_irq = hw_poll_wake_irq(cpu, true);
++                if (wake_irq != HV_PSCI_WAKE_IRQ_NONE || (mrs(HCR_EL2) & HCR_VI))
++                    break;
++
++                if (!mask_cntp && hv_win_has_usb_tether() && cpu == boot_cpu_idx) {
++                    u64 cntp_ctl = mrs(CNTP_CTL_EL0);
++                    if (!(cntp_ctl & CNTx_CTL_ENABLE) || (cntp_ctl & CNTx_CTL_IMASK))
++                        hv_arm_tick(false);
++                }
++
++                hv_psci_wait_core(use_deep);
++            }
++
 +            if (mask_cntp) {
-+                msr(CNTP_CTL_EL0, saved_cntp_ctl);
-+                sysop("isb");
++                if (cpu != boot_cpu_idx &&
++                    (saved_cntp_ctl & (CNTx_CTL_ENABLE | CNTx_CTL_IMASK)) == CNTx_CTL_ENABLE &&
++                    (mrs(CNTP_CTL_EL0) & CNTx_CTL_ISTATUS)) {
++                    hv_arm_tick(true);
++                } else {
++                    msr(CNTP_CTL_EL0, saved_cntp_ctl);
++                    sysop("isb");
++                }
 +                if (cpu == boot_cpu_idx && !in_standby)
 +                    hv_wdt_pet();
-+            } else if (cpu == boot_cpu_idx && hv_win_has_usb_tether() &&
-+                       mrs(CNTP_CTL_EL0) == (CNTx_CTL_ISTATUS | CNTx_CTL_ENABLE)) {
-+                bool host_break = false;
-+                hv_wdt_pet();
-+                if (__atomic_load_n(&hv_rendezvous_active, __ATOMIC_ACQUIRE) == 0 &&
-+                    __atomic_load_n(&hv_proxy_active, __ATOMIC_ACQUIRE) == 0) {
-+                    spin_lock(&bhl);
-+                    hv_win_vuart_poll();
-+                    hv_win_maybe_emit_heartbeat(mrs(ELR_EL2));
-+                    iodev_handle_events(uartproxy_iodev);
-+                    host_break = iodev_can_read(uartproxy_iodev);
-+                    spin_unlock(&bhl);
-+                }
-+                if (!host_break)
-+                    hv_arm_tick(false);
 +            }
-+            hv_maybe_exit();
-+            wake_irq = hw_poll_wake_irq(cpu, true);
 +        }
 +    } else if (wait_mode == HV_PSCI_WAIT_SYSTEM) {
 +        /* Mask EL2 HV tick during S0ix sleep so the CPU remains in deep-WFI core retention
@@ -26709,9 +27310,10 @@ index 0000000..4dafe8b
 +            u64 saved_cntp_ctl = 0;
 +            bool service_fb = (cpu == boot_cpu_idx && fb_active);
 +            bool cable_free = !hv_win_has_usb_tether();
-+            bool mask_cntp = (!service_fb) &&
-+                             ((in_standby && (cpu != boot_cpu_idx || cable_free)) ||
-+                              (!in_standby && cpu == boot_cpu_idx && cable_free));
++            bool mask_cntp =
++                (!service_fb) && hv_win_psci_should_mask_cntp_standby(
++                                     hv_win_cyc_ovrd_safe, in_standby, cpu == boot_cpu_idx,
++                                     cable_free);
 +            if (mask_cntp) {
 +                if (!in_standby)
 +                    hv_wdt_pet();
@@ -26765,8 +27367,14 @@ index 0000000..4dafe8b
 +            }
 +
 +            if (mask_cntp) {
-+                msr(CNTP_CTL_EL0, saved_cntp_ctl);
-+                sysop("isb");
++                if (cpu != boot_cpu_idx &&
++                    (saved_cntp_ctl & (CNTx_CTL_ENABLE | CNTx_CTL_IMASK)) == CNTx_CTL_ENABLE &&
++                    (mrs(CNTP_CTL_EL0) & CNTx_CTL_ISTATUS)) {
++                    hv_arm_tick(true);
++                } else {
++                    msr(CNTP_CTL_EL0, saved_cntp_ctl);
++                    sysop("isb");
++                }
 +                if (cpu == boot_cpu_idx && !in_standby)
 +                    hv_wdt_pet();
 +            }
@@ -26839,7 +27447,7 @@ index 0000000..4dafe8b
 +    /* Arm DockChannel keyboard/trackpad wake IRQ (keeping SMC + MTP RTKit warm). */
 +    hv_win_mtp_arm_wake();
 +
-+    /* Arm Apple SMC lid / power-button wake IRQ (translating AIC -> guest SPI for T8132 563->725). */
++    /* Arm Apple SMC lid / power-button wake IRQ (translating AIC -> guest SPI for T8132 564->725). */
 +    g_wake_smc_was_guest_enabled = false;
 +    if (aic && g_wake_smc_irq && g_wake_smc_irq < aic->nr_die * aic->max_irq) {
 +        u32 smc_guest_spi = hv_win_msi_aic_to_guest(g_wake_smc_irq);
@@ -27395,10 +28003,10 @@ index 0000000..4dafe8b
 +#endif
 +
 +    if (state_type == HV_PSCI_PWRSTATE_TYPE_STANDBY) {
-+        /* Standby / Retention: preserve all EL1 state; skip wait if IRQ/timer already pending. */
-+        psci_lock(&g_psci_lock);
-+        g_topo.cpus[cur].power_state = HV_PSCI_PSTATE_STANDBY;
-+        psci_unlock(&g_psci_lock);
++        /* Standby / Retention: preserve all EL1 state; skip wait if IRQ/timer already pending.
++         * Lock-free atomics eliminate double g_psci_lock contention across all idle CPUs. */
++        __atomic_store_n(&g_topo.cpus[cur].power_state, (u8)HV_PSCI_PSTATE_STANDBY,
++                         __ATOMIC_RELEASE);
 +
 +        g_cpu_suspend_power_state[cur] = power_state;
 +        u32 wake_irq = HV_PSCI_WAKE_IRQ_NONE;
@@ -27408,13 +28016,11 @@ index 0000000..4dafe8b
 +            wake_irq = ops->wait_for_wake((u32)cur, HV_PSCI_WAIT_STANDBY);
 +        g_cpu_suspend_power_state[cur] = 0u;
 +
-+        psci_lock(&g_psci_lock);
-+        g_topo.cpus[cur].power_state = HV_PSCI_PSTATE_RUN;
-+        g_stats.cpu_suspend_count++;
-+        g_stats.cpu_suspend_standby_count++;
++        __atomic_store_n(&g_topo.cpus[cur].power_state, (u8)HV_PSCI_PSTATE_RUN, __ATOMIC_RELEASE);
++        __atomic_fetch_add(&g_stats.cpu_suspend_count, 1ULL, __ATOMIC_RELAXED);
++        __atomic_fetch_add(&g_stats.cpu_suspend_standby_count, 1ULL, __ATOMIC_RELAXED);
 +        if (wake_irq != HV_PSCI_WAKE_IRQ_NONE)
-+            g_stats.last_wake_irq = wake_irq;
-+        psci_unlock(&g_psci_lock);
++            __atomic_store_n(&g_stats.last_wake_irq, wake_irq, __ATOMIC_RELAXED);
 +
 +        return HV_PSCI_SUCCESS;
 +    }
@@ -27443,11 +28049,11 @@ index 0000000..4dafe8b
 +    };
 +
 +    psci_lock(&g_psci_lock);
-+    g_topo.cpus[cur].power_state = HV_PSCI_PSTATE_RUN;
-+    g_stats.cpu_suspend_count++;
-+    g_stats.cpu_suspend_powerdown_count++;
++    __atomic_store_n(&g_topo.cpus[cur].power_state, (u8)HV_PSCI_PSTATE_RUN, __ATOMIC_RELEASE);
++    __atomic_fetch_add(&g_stats.cpu_suspend_count, 1ULL, __ATOMIC_RELAXED);
++    __atomic_fetch_add(&g_stats.cpu_suspend_powerdown_count, 1ULL, __ATOMIC_RELAXED);
 +    if (wake_irq != HV_PSCI_WAKE_IRQ_NONE)
-+        g_stats.last_wake_irq = wake_irq;
++        __atomic_store_n(&g_stats.last_wake_irq, wake_irq, __ATOMIC_RELAXED);
 +    g_last_resume = resume;
 +    psci_unlock(&g_psci_lock);
 +
@@ -27696,8 +28302,8 @@ index 0000000..4dafe8b
 +    if (smc_node >= 0) {
 +        u32 len = 0;
 +        const u32 *p = adt_getprop(adt, smc_node, "interrupts", &len);
-+        /* irqs[0] = A2I send-empty (permanently high when idle -> spurious wake!).
-+         * irqs[3] = I2A recv-not-empty (502 on T8112, 999 on T6041). */
++        /* irqs[0..1] = A2I TX (permanently high when idle -> spurious wake!).
++         * max(irqs[2], irqs[3]) = I2A recv-not-empty (564 on T8132, 999 on T6041, 502 on T8112). */
 +        g_wake_smc_irq = hv_win_psci_select_smc_wake_irq(p, len / (u32)sizeof(u32));
 +    }
 +
@@ -27849,10 +28455,10 @@ index 0000000..4dafe8b
 +#endif
 diff --git a/src/hv/hv_win_psci.h b/src/hv/hv_win_psci.h
 new file mode 100644
-index 0000000..57623e3
+index 0000000..daf44ab
 --- /dev/null
 +++ b/src/hv/hv_win_psci.h
-@@ -0,0 +1,265 @@
+@@ -0,0 +1,282 @@
 +/* SPDX-License-Identifier: GPL-2.0-or-later OR MIT */
 +
 +#ifndef HV_WIN_PSCI_H
@@ -28092,8 +28698,25 @@ index 0000000..57623e3
 +/* Query PSCI suspend/wake telemetry counters. */
 +const struct hv_win_psci_stats *hv_win_psci_get_stats(void);
 +
-+/* Resolve SMC I2A recv-not-empty wake IRQ from ADT interrupts[] (irqs[3]: 502 T8112, 999 T6041). */
++/* Resolve SMC I2A recv-not-empty wake IRQ from ADT interrupts[] (max(irqs[2], irqs[3]):
++ * 564 on live T8132, 999 on T6041, 502 on T8112). */
 +u32 hv_win_psci_select_smc_wake_irq(const u32 *irqs, u32 count);
++
++/* Decide whether CNTP_CTL_EL0 should be masked across standby WFI/WFE (masks secondary M4
++ * cores where !cyc_ovrd_safe so the 100 Hz HV tick does not kick them out of CPU_SUSPEND). */
++bool hv_win_psci_should_mask_cntp_standby(bool cyc_ovrd_safe, bool in_standby, bool is_boot_cpu,
++                                          bool cable_free);
++
++/* Host-testable generic standby WFE loop model (consumes stale ERET Event Register on iter 1
++ * and sleeps until a genuine wake IRQ, HCR_VI, rendezvous/proxy, or HV exit). */
++struct hv_win_psci_standby_loop_ops {
++    bool (*maybe_exit)(void *ctx);
++    bool (*rendezvous_or_proxy)(void *ctx);
++    u32 (*poll_wake_irq)(void *ctx);
++    bool (*vi_pending)(void *ctx);
++    void (*wait_core)(void *ctx);
++};
++u32 hv_win_psci_run_standby_loop(const struct hv_win_psci_standby_loop_ops *ops, void *ctx);
 +
 +/* Classify a physical AIC wake IRQ into APPLE_SLEEP_WAKE_* reason bits (host-testable). */
 +u32 hv_win_psci_classify_wake_irq(u32 aic_irq, u32 dc_irq, u32 smc_irq, bool is_xhci_irq,
@@ -46267,10 +46890,10 @@ index 0000000..12c09fe
 +}
 diff --git a/tests/test_hv_win_m4_core.c b/tests/test_hv_win_m4_core.c
 new file mode 100644
-index 0000000..d4f5311
+index 0000000..652cb39
 --- /dev/null
 +++ b/tests/test_hv_win_m4_core.c
-@@ -0,0 +1,1692 @@
+@@ -0,0 +1,1694 @@
 +/* SPDX-License-Identifier: GPL-2.0-or-later OR MIT */
 +
 +#include <stdio.h>
@@ -46786,7 +47409,7 @@ index 0000000..d4f5311
 +    CHECK(hv_win_msi_aic_to_guest(1503u) == 718u && hv_win_msi_guest_to_aic(718u) == 1503u);
 +    CHECK(hv_win_msi_aic_to_guest(2583u) == 712u && hv_win_msi_guest_to_aic(712u) == 2583u);
 +
-+    /* 2. Live Mac16,13 T8132 matrix: AGX0 975->714, ANS0 1018->712, UART0 1046->713, AINP 1093->723, SMC0 563->725 */
++    /* 2. Live Mac16,13 T8132 matrix: AGX0 975->714, ANS0 1018->712, UART0 1046->713, AINP 1093->723, SMC0 564->725 */
 +    hv_win_msi_reset();
 +    CHECK(hv_win_agx_needs_spi_remap(0x8132u, HV_WIN_T8132_AGX0_AIC_IRQ) == true);
 +    CHECK(hv_win_cam_needs_spi_remap(0x8132u, HV_WIN_T8132_CAM0_AIC_IRQ_LIVE) == true);
@@ -46805,7 +47428,9 @@ index 0000000..d4f5311
 +    CHECK(hv_win_msi_aic_to_guest(1018u) == 712u);
 +    CHECK(hv_win_msi_aic_to_guest(1046u) == 713u);
 +    CHECK(hv_win_msi_aic_to_guest(1093u) == 723u);
-+    CHECK(hv_win_msi_aic_to_guest(563u) == 725u);
++    CHECK(hv_win_msi_aic_to_guest(564u) == 725u);
++    CHECK(hv_win_msi_guest_to_aic(725u) == 564u);
++    CHECK(hv_win_msi_aic_to_guest(563u) != 725u);
 +
 +    /* 3. T8112 ANS0 724 passes 1:1 untouched */
 +    hv_win_msi_reset();
@@ -49730,10 +50355,10 @@ index 0000000..ef4e579
 +}
 diff --git a/tests/test_hv_win_wave32.c b/tests/test_hv_win_wave32.c
 new file mode 100644
-index 0000000..7930aea
+index 0000000..070686a
 --- /dev/null
 +++ b/tests/test_hv_win_wave32.c
-@@ -0,0 +1,2970 @@
+@@ -0,0 +1,3422 @@
 +/* SPDX-License-Identifier: GPL-2.0-or-later OR MIT */
 +/*
 + * Wave 32 EL2 Host Unit Tests:
@@ -49854,15 +50479,25 @@ index 0000000..7930aea
 +
 +static void test_sleep_ctrl_hvc_deep_wfi_and_smc_irq502(void)
 +{
-+    /* 1. SMC wake IRQ fix: irqs[3] -> 502 (T8112) & 999 (T6041), NEVER 499/996! */
++    /* 1. SMC wake IRQ fix: max(irqs[2], irqs[3]) handles BOTH swapped-pair live Apple ADT
++     *    ([562,561,564,563] -> 564 on T8132, [997,996,999,998] -> 999 on T6041) AND ascending
++     *    DTS arrays ([499,500,501,502] -> 502 on T8112, [996,997,998,999] -> 999 on T6041). */
 +    CHECK(HV_PSCI_WAKE_IRQ_SMC == 502u);
 +    static const u32 t8112_irqs[4] = {499u, 500u, 501u, 502u};
 +    static const u32 t6041_irqs[4] = {996u, 997u, 998u, 999u};
++    static const u32 t8132_live_irqs[4] = {562u, 561u, 564u, 563u};
++    static const u32 t6041_live_irqs[4] = {997u, 996u, 999u, 998u};
 +    static const u32 single_irq[1] = {499u};
 +    CHECK(hv_win_psci_select_smc_wake_irq(t8112_irqs, 4u) == 502u);
 +    CHECK(hv_win_psci_select_smc_wake_irq(t6041_irqs, 4u) == 999u);
++    CHECK(hv_win_psci_select_smc_wake_irq(t8132_live_irqs, 4u) == 564u);
++    CHECK(hv_win_psci_select_smc_wake_irq(t6041_live_irqs, 4u) == 999u);
 +    CHECK(hv_win_psci_select_smc_wake_irq(single_irq, 1u) == 502u);
 +    CHECK(hv_win_psci_select_smc_wake_irq(NULL, 0u) == 502u);
++    CHECK(hv_win_msi_select_smc_i2a_idx(t8132_live_irqs, 4u) == 2u);
++    CHECK(hv_win_msi_select_smc_i2a_idx(t6041_live_irqs, 4u) == 2u);
++    CHECK(hv_win_msi_select_smc_i2a_idx(t8112_irqs, 4u) == 3u);
++    CHECK(hv_win_msi_select_smc_i2a_idx(t6041_irqs, 4u) == 3u);
 +
 +    /* 2. CYC_OVRD deep_wfi() gate:
 +     *    - Active desktop _LPI State 0 (StateID=1) uses shallow WFI (0 impact on 60 FPS)
@@ -51058,11 +51693,12 @@ index 0000000..7930aea
 +          gspi == HV_WIN_ANS_SPI_BASE);
 +    CHECK(hv_win_msi_remap_ans_irq(0x8132u, HV_WIN_T8132_ANS0_MBOX_IRQ, &gspi) == 1 &&
 +          gspi >= HV_WIN_XHCI1_SPI_BASE && gspi <= HV_WIN_MSI_SPI_END);
-+    static const u32 smc_aux_irqs[3] = {562u, 561u, 564u};
-+    for (size_t i = 0; i < 3; i++) {
-+        CHECK(hv_win_msi_remap_boot_irq(smc_aux_irqs[i], 0u, "smc", &gspi) == 1);
-+        CHECK(gspi >= HV_WIN_XHCI1_SPI_BASE && gspi <= HV_WIN_MSI_SPI_END);
-+    }
++    /* Live T8132 SMC interrupts = [562, 561, 564, 563]: ONLY I2A_NOT_EMPTY (564 -> SPI 725) is
++     * remapped; the 3 storm/unused lines (562, 561, 563) MUST stay unmapped & masked on AIC! */
++    static const u32 smc_live_irqs[4] = {562u, 561u, 564u, 563u};
++    u32 smc_idx = hv_win_msi_select_smc_i2a_idx(smc_live_irqs, 4u);
++    CHECK(smc_idx == 2u && smc_live_irqs[smc_idx] == HV_WIN_T8132_SMC0_AIC_IRQ);
++    CHECK(HV_WIN_T8132_SMC0_AIC_IRQ == 564u);
 +    /* Full 192-vector PCIe MSI window [512..703] + XHC1 [704..707] + UART0 [713] + SMC0 [725]
 +     * + SPMI0/1 [748..749] MUST still succeed with zero collision! */
 +    CHECK(hv_win_msi_map_range(1506u, HV_WIN_MSI_PCIE_SPI_COUNT, "apcie", &base) == 0 &&
@@ -51071,9 +51707,15 @@ index 0000000..7930aea
 +    CHECK(hv_win_msi_remap_boot_irq(HV_WIN_T8132_UART0_AIC_IRQ, HV_WIN_UART_SPI_BASE, "uart0",
 +                                    &gspi) == 1 &&
 +          gspi == HV_WIN_UART_SPI_BASE);
-+    CHECK(hv_win_msi_remap_boot_irq(HV_WIN_T8132_SMC0_AIC_IRQ, HV_WIN_PLAT_SMC0_SPI, "smc",
++    CHECK(hv_win_msi_remap_boot_irq(smc_live_irqs[smc_idx], HV_WIN_PLAT_SMC0_SPI, "smc",
 +                                    &gspi) == 1 &&
 +          gspi == HV_WIN_PLAT_SMC0_SPI);
++    CHECK(hv_win_msi_aic_to_guest(564u) == HV_WIN_PLAT_SMC0_SPI);
++    CHECK(hv_win_msi_guest_to_aic(HV_WIN_PLAT_SMC0_SPI) == 564u);
++    /* Storm/unused SMC lines 562, 561, 563 must NOT resolve to any guest SPI! */
++    CHECK(hv_win_msi_aic_to_guest(562u) == 0u);
++    CHECK(hv_win_msi_aic_to_guest(561u) == 0u);
++    CHECK(hv_win_msi_aic_to_guest(563u) == 0u);
 +    CHECK(hv_win_msi_remap_boot_irq(520u, HV_WIN_PLAT_SPMI0_SPI, "nub-spmi-a0", &gspi) == 1 &&
 +          gspi == HV_WIN_PLAT_SPMI0_SPI);
 +    CHECK(hv_win_msi_remap_boot_irq(522u, HV_WIN_PLAT_SPMI1_SPI, "nub-spmi-a1", &gspi) == 1 &&
@@ -51174,16 +51816,16 @@ index 0000000..7930aea
 +    CHECK(hv_win_sleep_should_dcp_sleep(0x8112u, false, true) == false);
 +    CHECK(hv_win_sleep_should_dcp_sleep(0x8112u, false, false) == true);
 +
-+    /* 2. S0ix wake IRQ classifier covers DockChannel, SMC, USB xHCI, and PCIe WoWLAN MSI */
-+    CHECK(hv_win_psci_classify_wake_irq(1093u, 1093u, 563u, false, false) ==
++    /* 2. S0ix wake IRQ classifier covers DockChannel, SMC (564), USB xHCI, and PCIe WoWLAN MSI */
++    CHECK(hv_win_psci_classify_wake_irq(1093u, 1093u, 564u, false, false) ==
 +          APPLE_SLEEP_WAKE_KEYBOARD);
-+    CHECK(hv_win_psci_classify_wake_irq(563u, 1093u, 563u, false, false) ==
++    CHECK(hv_win_psci_classify_wake_irq(564u, 1093u, 564u, false, false) ==
 +          APPLE_SLEEP_WAKE_EL2_IRQ);
-+    CHECK(hv_win_psci_classify_wake_irq(1341u, 1093u, 563u, true, false) ==
++    CHECK(hv_win_psci_classify_wake_irq(1341u, 1093u, 564u, true, false) ==
 +          APPLE_SLEEP_WAKE_USB_XHCI);
-+    CHECK(hv_win_psci_classify_wake_irq(2071u, 1093u, 563u, false, true) ==
++    CHECK(hv_win_psci_classify_wake_irq(2071u, 1093u, 564u, false, true) ==
 +          APPLE_SLEEP_WAKE_WOWLAN);
-+    CHECK(hv_win_psci_classify_wake_irq(400u, 1093u, 563u, false, false) == APPLE_SLEEP_WAKE_NONE);
++    CHECK(hv_win_psci_classify_wake_irq(400u, 1093u, 564u, false, false) == APPLE_SLEEP_WAKE_NONE);
 +
 +    /* 3. HVC 0xC6000037 with M8d ops: caps report 0x0FFE (locked CYC_OVRD M4), arms USB+WoWLAN+DCP */
 +    g_m8d_usb_arm_calls = g_m8d_usb_disarm_calls = 0u;
@@ -52089,21 +52731,159 @@ index 0000000..7930aea
 + * Wave 2B Test B: M4 ANE EL2 HVC ABI (0xC600003B/3C), 5-domain PMGR, DAPF,
 + *                 Pristine __DATA Snapshot/Restore & Lazy Quiesce
 + * ============================================================================ */
++struct ane_mock_op {
++    u8 kind; /* 1=write32, 2=pmgr_set_mode */
++    u64 pa;
++    u32 val;
++};
++
 +struct ane_mock_mmio {
 +    u64 addrs[16];
 +    u8 modes[16];
 +    u32 count;
 +    u64 fail_pa;
 +    u64 already_off_pa;
++    bool all_off;
++    u64 busy_stuck_pa;
++    u32 busy_polls_left[5]; /* SYS, CPU, MPM, TD, BASE */
++    u32 pmgr_state[5];      /* Live PMGR register value per domain */
++    u32 dart_params2[3];
++    u32 dart_tlb_busy_polls[3];
++    bool dart_tlb_stuck[3];
++    u32 dart_port_busy_polls[3][4];
++    bool dart_port_stuck[3][4];
++    u32 dart_port_polls_seen[3][4];
++    u32 udelay_total;
++    u32 dma_mb_calls;
++    struct ane_mock_op ops[128];
++    u32 op_count;
 +};
 +
 +static struct ane_mock_mmio g_ane_mmio;
++
++static int ane_mmio_pmgr_idx(u64 pa)
++{
++    u64 off = pa & 0xFFFFULL;
++    if (off == HV_WIN_ANE_T8132_PMGR_SYS_OFF || off == HV_WIN_ANE_T604X_PMGR_SYS_OFF)
++        return 0;
++    if (off == HV_WIN_ANE_M4_PMGR_CPU_OFF)
++        return 1;
++    if (off == HV_WIN_ANE_M4_PMGR_MPM_OFF)
++        return 2;
++    if (off == HV_WIN_ANE_M4_PMGR_TD_OFF)
++        return 3;
++    if (off == HV_WIN_ANE_M4_PMGR_BASE_OFF)
++        return 4;
++    return -1;
++}
++
++static void ane_mmio_init_powered(void)
++{
++    memset(&g_ane_mmio, 0, sizeof(g_ane_mmio));
++    for (u32 i = 0u; i < 5u; i++)
++        g_ane_mmio.pmgr_state[i] = 0xFFu;
++    g_ane_mmio.dart_params2[0] = (2u << 16) | HV_WIN_ANE_DART_PARAMS2_CTC;
++    g_ane_mmio.dart_params2[1] = (3u << 20);
++    g_ane_mmio.dart_params2[2] = (5u << 16) | HV_WIN_ANE_DART_PARAMS2_CTC; /* clamped to 4 */
++}
++
++static int ane_mmio_dart_idx(u64 pa, u64 *off_out)
++{
++    static const u64 bases[3] = {
++        HV_WIN_ANE_T8132_ENGINE_PHYS + HV_WIN_ANE_DART0_OFF,
++        HV_WIN_ANE_T8132_ENGINE_PHYS + HV_WIN_ANE_DART1_OFF,
++        HV_WIN_ANE_T8132_ENGINE_PHYS + HV_WIN_ANE_DART2_OFF,
++    };
++    for (int d = 0; d < 3; d++) {
++        if (pa >= bases[d] && pa < bases[d] + 0x10000ULL) {
++            *off_out = pa - bases[d];
++            return d;
++        }
++    }
++    return -1;
++}
 +
 +static int ane_mmio_mock_read32(u64 pa, u32 *val_out)
 +{
 +    if (!val_out)
 +        return -1;
-+    *val_out = (pa == g_ane_mmio.already_off_pa) ? 0u : 0xFFu;
++    int pidx = ane_mmio_pmgr_idx(pa);
++    if (pidx >= 0) {
++        if (g_ane_mmio.all_off || pa == g_ane_mmio.already_off_pa) {
++            *val_out = 0u;
++            return 0;
++        }
++        u32 v = g_ane_mmio.pmgr_state[pidx];
++        if (g_ane_mmio.busy_stuck_pa != 0ULL && pa == g_ane_mmio.busy_stuck_pa &&
++            (v & HV_WIN_ANE_PMGR_PS_ACTUAL_MASK) == 0u) {
++            *val_out = v | HV_WIN_ANE_PMGR_BUSY;
++            return 0;
++        }
++        if ((v & HV_WIN_ANE_PMGR_BUSY) != 0u) {
++            if (g_ane_mmio.busy_polls_left[pidx] > 0u) {
++                g_ane_mmio.busy_polls_left[pidx]--;
++                *val_out = v;
++                return 0;
++            }
++            v &= ~HV_WIN_ANE_PMGR_BUSY;
++            g_ane_mmio.pmgr_state[pidx] = v;
++        }
++        *val_out = v;
++        return 0;
++    }
++
++    u64 doff = 0ULL;
++    int didx = ane_mmio_dart_idx(pa, &doff);
++    if (didx >= 0) {
++        if (doff == HV_WIN_ANE_DART_PARAMS2_OFF) {
++            *val_out = g_ane_mmio.dart_params2[didx];
++            return 0;
++        }
++        if (doff == HV_WIN_ANE_DART_TLB_CMD_OFF) {
++            if (g_ane_mmio.dart_tlb_stuck[didx]) {
++                *val_out = HV_WIN_ANE_DART_TLB_CMD_BUSY;
++                return 0;
++            }
++            if (g_ane_mmio.dart_tlb_busy_polls[didx] > 0u) {
++                g_ane_mmio.dart_tlb_busy_polls[didx]--;
++                *val_out = HV_WIN_ANE_DART_TLB_CMD_BUSY;
++                return 0;
++            }
++            *val_out = 0u;
++            return 0;
++        }
++        if (doff >= HV_WIN_ANE_DART_PORT_BUSY_BASE &&
++            doff < HV_WIN_ANE_DART_PORT_BUSY_BASE + 16ULL && ((doff & 3ULL) == 0ULL)) {
++            u32 p = (u32)((doff - HV_WIN_ANE_DART_PORT_BUSY_BASE) / 4ULL);
++            g_ane_mmio.dart_port_polls_seen[didx][p]++;
++            if (g_ane_mmio.dart_port_stuck[didx][p]) {
++                *val_out = 1u;
++                return 0;
++            }
++            if (g_ane_mmio.dart_port_busy_polls[didx][p] > 0u) {
++                g_ane_mmio.dart_port_busy_polls[didx][p]--;
++                *val_out = 1u;
++                return 0;
++            }
++            *val_out = 0u;
++            return 0;
++        }
++        *val_out = 0u;
++        return 0;
++    }
++
++    *val_out = 0u;
++    return 0;
++}
++
++static int ane_mmio_mock_write32(u64 pa, u32 val)
++{
++    if (g_ane_mmio.op_count < 128u) {
++        g_ane_mmio.ops[g_ane_mmio.op_count].kind = 1u;
++        g_ane_mmio.ops[g_ane_mmio.op_count].pa = pa;
++        g_ane_mmio.ops[g_ane_mmio.op_count].val = val;
++        g_ane_mmio.op_count++;
++    }
 +    return 0;
 +}
 +
@@ -52114,14 +52894,43 @@ index 0000000..7930aea
 +        g_ane_mmio.modes[g_ane_mmio.count] = target_mode;
 +        g_ane_mmio.count++;
 +    }
++    if (g_ane_mmio.op_count < 128u) {
++        g_ane_mmio.ops[g_ane_mmio.op_count].kind = 2u;
++        g_ane_mmio.ops[g_ane_mmio.op_count].pa = pa;
++        g_ane_mmio.ops[g_ane_mmio.op_count].val = target_mode;
++        g_ane_mmio.op_count++;
++    }
 +    if (g_ane_mmio.fail_pa != 0ULL && pa == g_ane_mmio.fail_pa)
 +        return -1;
++    int pidx = ane_mmio_pmgr_idx(pa);
++    if (pidx >= 0) {
++        if (target_mode == HV_WIN_ANE_PMGR_PS_PWRGATE) {
++            g_ane_mmio.pmgr_state[pidx] =
++                (g_ane_mmio.busy_polls_left[pidx] > 0u) ? HV_WIN_ANE_PMGR_BUSY : 0u;
++        } else {
++            g_ane_mmio.pmgr_state[pidx] =
++                ((u32)target_mode << 4) | (u32)target_mode;
++        }
++    }
 +    return 0;
++}
++
++static void ane_mmio_mock_udelay(u32 us)
++{
++    g_ane_mmio.udelay_total += us;
++}
++
++static void ane_mmio_mock_dma_mb(void)
++{
++    g_ane_mmio.dma_mb_calls++;
 +}
 +
 +static const struct hv_win_ane_mmio_ops g_ane_mmio_ops = {
 +    .read32 = ane_mmio_mock_read32,
++    .write32 = ane_mmio_mock_write32,
 +    .pmgr_set_mode = ane_mmio_mock_set_mode,
++    .udelay = ane_mmio_mock_udelay,
++    .mem_barrier = ane_mmio_mock_dma_mb,
 +};
 +
 +#define ANE_MOCK_GUEST_PA  0x101000000ULL
@@ -52220,7 +53029,8 @@ index 0000000..7930aea
 +    g_ane_env.power_off_calls++;
 +    if (g_ane_env.fail_power_off) {
 +        if (ok_mask_out)
-+            *ok_mask_out = 0x0Fu;
++            *ok_mask_out = HV_WIN_ANE_CTRL_RES_CPU | HV_WIN_ANE_CTRL_RES_MPM |
++                           HV_WIN_ANE_CTRL_RES_TD | HV_WIN_ANE_CTRL_RES_BASE;
 +        if (fail_mask_out)
 +            *fail_mask_out = HV_WIN_ANE_CTRL_RES_SYS;
 +        return -1;
@@ -52282,10 +53092,12 @@ index 0000000..7930aea
 +    CHECK(g_ane_mmio.addrs[3] == 0x38070c010ULL && g_ane_mmio.modes[3] == HV_WIN_ANE_PMGR_PS_ACTIVE);
 +    CHECK(g_ane_mmio.addrs[4] == 0x38070c018ULL && g_ane_mmio.modes[4] == HV_WIN_ANE_PMGR_PS_ACTIVE);
 +
-+    /* Reverse power-off on T8132 (ANE_BASE -> TD -> MPM -> CPU -> SYS), skipping already-off MPM */
-+    memset(&g_ane_mmio, 0, sizeof(g_ane_mmio));
++    /* Reverse atomic power-off on T8132 (halt CPU -> 4 sub-domains -> DART drain/deactivate ->
++     * ANE_SYS last), skipping already-off MPM */
++    ane_mmio_init_powered();
 +    g_ane_mmio.already_off_pa = 0x38070c000ULL;
-+    CHECK(hv_win_ane_m4_power_off_mmio(0x8132u, HV_WIN_ANE_T8132_PMGR_BASE,
++    CHECK(hv_win_ane_m4_power_off_mmio(0x8132u, HV_WIN_ANE_T8132_ENGINE_PHYS,
++                                       HV_WIN_ANE_ENGINE_SIZE, HV_WIN_ANE_T8132_PMGR_BASE,
 +                                       HV_WIN_ANE_PMGR_MAP_SIZE, NULL, &g_ane_mmio_ops, &ok,
 +                                       &fail) == 0);
 +    CHECK(ok == HV_WIN_ANE_CTRL_RES_ALL_DOMAINS && fail == 0u);
@@ -52671,15 +53483,279 @@ index 0000000..7930aea
 +    CHECK(hv_win_cppc_hpfar_16k_matches(0xF400C0ULL) == false); /* next 16K page above */
 +    CHECK(hv_win_cppc_hpfar_16k_matches(0x0ULL) == false);
 +
-+    /* 6. Fix 6: CNTHCTL_EL2 WFE event-stream scaling (1 GHz M4 ECV vs 24 MHz M1/M2/M3) */
++    /* 6. Fix 6: CNTHCTL_EL2 WFE event-stream scaling (1 GHz M4 ECV EVNTI=12 ~2.1 ms vs 24 MHz) */
 +    u64 ev_m4 = hv_win_compute_cnthctl_evnt(1000000000ULL, true);
-+    CHECK(ev_m4 == ((1ULL << 17) | (10ULL << 4) | (1ULL << 2))); /* EVNTIS=1, EVNTI=10 (~524 us) */
++    CHECK(ev_m4 == ((1ULL << 17) | (12ULL << 4) | (1ULL << 2))); /* EVNTIS=1, EVNTI=12 (~2.1 ms) */
 +    u64 ev_m4_noecv = hv_win_compute_cnthctl_evnt(1000000000ULL, false);
 +    CHECK(ev_m4_noecv == ((15ULL << 4) | (1ULL << 2)));          /* EVNTIS=0, EVNTI=15 (~65.5 us) */
 +    u64 ev_m2 = hv_win_compute_cnthctl_evnt(24000000ULL, false);
 +    CHECK(ev_m2 == ((13ULL << 4) | (1ULL << 2)));                /* EVNTIS=0, EVNTI=13 (~682.7 us) */
 +    u64 ev_m2_ecv = hv_win_compute_cnthctl_evnt(24000000ULL, true);
 +    CHECK(ev_m2_ecv == ((13ULL << 4) | (1ULL << 2)));
++}
++
++/* ============================================================================
++ * Wave 3G Test: SMC 564 Swapped-Pair, PSCI Standby WFE Loop, EVNTI=12,
++ *               IMPDEF Fast-Path, & Atomic T8132 ANE 5-Step Power-Off
++ * ============================================================================ */
++struct w3g_standby_sim {
++    u32 wait_calls;
++    u32 wake_on_wait;
++    u32 wake_irq_val;
++    bool wake_via_vi;
++    bool wake_via_rendezvous;
++    bool wake_via_exit;
++};
++
++static bool w3g_sim_maybe_exit(void *ctx)
++{
++    struct w3g_standby_sim *s = (struct w3g_standby_sim *)ctx;
++    return s->wake_via_exit && s->wait_calls >= s->wake_on_wait;
++}
++
++static bool w3g_sim_rend(void *ctx)
++{
++    struct w3g_standby_sim *s = (struct w3g_standby_sim *)ctx;
++    return s->wake_via_rendezvous && s->wait_calls >= s->wake_on_wait;
++}
++
++static u32 w3g_sim_poll_irq(void *ctx)
++{
++    struct w3g_standby_sim *s = (struct w3g_standby_sim *)ctx;
++    if (!s->wake_via_vi && !s->wake_via_rendezvous && !s->wake_via_exit &&
++        s->wait_calls >= s->wake_on_wait) {
++        return s->wake_irq_val;
++    }
++    return HV_PSCI_WAKE_IRQ_NONE;
++}
++
++static bool w3g_sim_vi(void *ctx)
++{
++    struct w3g_standby_sim *s = (struct w3g_standby_sim *)ctx;
++    return s->wake_via_vi && s->wait_calls >= s->wake_on_wait;
++}
++
++static void w3g_sim_wait(void *ctx)
++{
++    struct w3g_standby_sim *s = (struct w3g_standby_sim *)ctx;
++    s->wait_calls++;
++}
++
++static const struct hv_win_psci_standby_loop_ops g_w3g_standby_ops = {
++    .maybe_exit = w3g_sim_maybe_exit,
++    .rendezvous_or_proxy = w3g_sim_rend,
++    .poll_wake_irq = w3g_sim_poll_irq,
++    .vi_pending = w3g_sim_vi,
++    .wait_core = w3g_sim_wait,
++};
++
++static void test_w3g_smc564_standby_wfe_impdef_and_ane_atomic_poweroff(void)
++{
++    /* 1. SMC swapped-pair selection (T8132 [562,561,564,563]->564, T6041 [997,996,999,998]->999) */
++    static const u32 t8132_smc[4] = {562u, 561u, 564u, 563u};
++    static const u32 t6041_smc[4] = {997u, 996u, 999u, 998u};
++    static const u32 dts_smc[4] = {499u, 500u, 501u, 502u};
++    CHECK(HV_WIN_T8132_SMC0_AIC_IRQ == 564u);
++    CHECK(hv_win_msi_select_smc_i2a_idx(t8132_smc, 4u) == 2u);
++    CHECK(hv_win_msi_select_smc_i2a_idx(t6041_smc, 4u) == 2u);
++    CHECK(hv_win_msi_select_smc_i2a_idx(dts_smc, 4u) == 3u);
++    CHECK(hv_win_psci_select_smc_wake_irq(t8132_smc, 4u) == 564u);
++    CHECK(hv_win_psci_select_smc_wake_irq(t6041_smc, 4u) == 999u);
++    CHECK(hv_win_psci_select_smc_wake_irq(dts_smc, 4u) == 502u);
++
++    /* 2. PSCI standby CNTP masking & WFE loop (iteration 1 consumes stale ERET Event Reg) */
++    CHECK(hv_win_psci_should_mask_cntp_standby(false, false, false, false) == true);  /* M4 sec */
++    CHECK(hv_win_psci_should_mask_cntp_standby(false, false, false, true) == true);   /* M4 sec */
++    CHECK(hv_win_psci_should_mask_cntp_standby(false, false, true, false) == false);  /* M4 boot tether */
++    CHECK(hv_win_psci_should_mask_cntp_standby(false, false, true, true) == true);    /* M4 boot cable-free */
++    CHECK(hv_win_psci_should_mask_cntp_standby(true, false, false, false) == false);  /* M2 sec active */
++    CHECK(hv_win_psci_should_mask_cntp_standby(true, true, false, false) == true);    /* M2 sec S0ix */
++
++    struct w3g_standby_sim sim;
++    memset(&sim, 0, sizeof(sim));
++    sim.wake_on_wait = 3u; /* iter 1 = stale ERET, iter 2 = EVNTEN, iter 3 = real IPI */
++    sim.wake_irq_val = HV_PSCI_WAKE_IRQ_IPI;
++    CHECK(hv_win_psci_run_standby_loop(&g_w3g_standby_ops, &sim) == HV_PSCI_WAKE_IRQ_IPI);
++    CHECK(sim.wait_calls == 3u);
++
++    memset(&sim, 0, sizeof(sim));
++    sim.wake_on_wait = 2u;
++    sim.wake_via_vi = true;
++    CHECK(hv_win_psci_run_standby_loop(&g_w3g_standby_ops, &sim) == HV_PSCI_WAKE_IRQ_NONE);
++    CHECK(sim.wait_calls == 2u);
++
++    memset(&sim, 0, sizeof(sim));
++    sim.wake_on_wait = 2u;
++    sim.wake_via_rendezvous = true;
++    CHECK(hv_win_psci_run_standby_loop(&g_w3g_standby_ops, &sim) == HV_PSCI_WAKE_IRQ_NONE);
++    CHECK(sim.wait_calls == 2u);
++
++    /* 3. EVNTI=12 (~2.1 ms / ~477 Hz) on 1 GHz FEAT_ECV */
++    CHECK(hv_win_compute_cnthctl_evnt(1000000000ULL, true) == 0x200C4ULL);
++
++    /* 4. ESR_EC_IMPDEF (0x3F) + ESR_ISS_IMPDEF_MSR (0x20) fast-path matcher */
++    CHECK(hv_win_esr_is_impdef_msr((0x3FULL << 26) | 0x20ULL) == true);
++    CHECK(hv_win_esr_is_impdef_msr((0x3FULL << 26) | (1ULL << 25) | 0x20ULL) == true);
++    CHECK(hv_win_esr_is_impdef_msr((0x3FULL << 26) | 0x10ULL) == false); /* GENTER */
++    CHECK(hv_win_esr_is_impdef_msr((0x3FULL << 26) | 0x00ULL) == false);
++    CHECK(hv_win_esr_is_impdef_msr((0x18ULL << 26) | 0x20ULL) == false); /* ESR_EC_MSR */
++    CHECK(hv_win_esr_is_impdef_msr((0x16ULL << 26) | 0x20ULL) == false); /* ESR_EC_HVC */
++
++    /* 5. Exact 5-step atomic T8132 ANE power-off ordering + PMGR_BUSY + DART drain/deactivate */
++    ane_mmio_init_powered();
++    g_ane_mmio.busy_polls_left[4] = 3u;        /* ANE_BASE settles after 3 us */
++    g_ane_mmio.busy_polls_left[0] = 2u;        /* ANE_SYS settles after 2 us */
++    g_ane_mmio.dart_tlb_busy_polls[0] = 2u;    /* DART0 TLB drains after 2 polls */
++    g_ane_mmio.dart_port_busy_polls[1][2] = 4u;/* DART1 port 2 drains after 4 polls */
++    u32 ok = 0u, fail = 0u;
++    CHECK(hv_win_ane_m4_power_off_mmio(0x8132u, HV_WIN_ANE_T8132_ENGINE_PHYS,
++                                       HV_WIN_ANE_ENGINE_SIZE, HV_WIN_ANE_T8132_PMGR_BASE,
++                                       HV_WIN_ANE_PMGR_MAP_SIZE, NULL, &g_ane_mmio_ops, &ok,
++                                       &fail) == 0);
++    CHECK(ok == HV_WIN_ANE_CTRL_RES_ALL_DOMAINS && fail == 0u);
++    CHECK(g_ane_mmio.count == 5u);
++    /* Verify Step 1 (halt ANE CPU 0x501600044 = 0) happened BEFORE Step 2 (4 sub-domains) */
++    CHECK(g_ane_mmio.op_count > 18u);
++    CHECK(g_ane_mmio.ops[0].kind == 1u &&
++          g_ane_mmio.ops[0].pa == HV_WIN_ANE_T8132_ENGINE_PHYS + HV_WIN_ANE_WRAPPER_CTRL_OFF &&
++          g_ane_mmio.ops[0].val == 0u);
++    /* Verify Step 2: 4 sub-domains (BASE -> TD -> MPM -> CPU) before DART deactivate */
++    CHECK(g_ane_mmio.ops[1].kind == 2u && g_ane_mmio.ops[1].pa == 0x38070c018ULL);
++    CHECK(g_ane_mmio.ops[2].kind == 2u && g_ane_mmio.ops[2].pa == 0x38070c010ULL);
++    CHECK(g_ane_mmio.ops[3].kind == 2u && g_ane_mmio.ops[3].pa == 0x38070c000ULL);
++    CHECK(g_ane_mmio.ops[4].kind == 2u && g_ane_mmio.ops[4].pa == 0x38070c008ULL);
++    /* Verify Step 4 polled exact port counts: DART0=2, DART1=3, DART2=4 (5 clamped to 4) */
++    CHECK(g_ane_mmio.dart_port_polls_seen[0][0] == 1u &&
++          g_ane_mmio.dart_port_polls_seen[0][1] == 1u &&
++          g_ane_mmio.dart_port_polls_seen[0][2] == 0u);
++    CHECK(g_ane_mmio.dart_port_polls_seen[1][0] == 1u &&
++          g_ane_mmio.dart_port_polls_seen[1][1] == 1u &&
++          g_ane_mmio.dart_port_polls_seen[1][2] == 5u &&
++          g_ane_mmio.dart_port_polls_seen[1][3] == 0u);
++    CHECK(g_ane_mmio.dart_port_polls_seen[2][0] == 1u &&
++          g_ane_mmio.dart_port_polls_seen[2][3] == 1u);
++    /* Verify Step 5: DART0 (5 writes incl CTC), DART1 (4 writes, no CTC), DART2 (5 writes incl CTC),
++     * followed by ANE_SYS (0x380700570) STRICTLY LAST! */
++    CHECK(g_ane_mmio.ops[5].kind == 1u &&
++          g_ane_mmio.ops[5].pa == 0x501804060ULL && g_ane_mmio.ops[5].val == 0xFFFFFFFFu);
++    CHECK(g_ane_mmio.ops[6].kind == 1u &&
++          g_ane_mmio.ops[6].pa == 0x501804000ULL && g_ane_mmio.ops[6].val == 0xFFFFFFFFu);
++    CHECK(g_ane_mmio.ops[7].kind == 1u &&
++          g_ane_mmio.ops[7].pa == 0x501800C20ULL && g_ane_mmio.ops[7].val == 1u);
++    CHECK(g_ane_mmio.ops[8].kind == 1u &&
++          g_ane_mmio.ops[8].pa == 0x501800080ULL && g_ane_mmio.ops[8].val == 0xA000u);
++    CHECK(g_ane_mmio.ops[9].kind == 1u &&
++          g_ane_mmio.ops[9].pa == 0x501800600ULL && g_ane_mmio.ops[9].val == 0u);
++    /* DART1 (no CTC bit) -> 4 writes (ops[10..13]), then DART2 starts at ops[14] */
++    CHECK(g_ane_mmio.ops[10].pa == 0x501824060ULL);
++    CHECK(g_ane_mmio.ops[13].pa == 0x501820080ULL);
++    CHECK(g_ane_mmio.ops[14].pa == 0x501844060ULL);
++    CHECK(g_ane_mmio.ops[18].pa == 0x501840600ULL);
++    /* ANE_SYS is STRICTLY the very last operation! */
++    CHECK(g_ane_mmio.op_count == 20u);
++    CHECK(g_ane_mmio.ops[19].kind == 2u && g_ane_mmio.ops[19].pa == 0x380700570ULL &&
++          g_ane_mmio.ops[19].val == HV_WIN_ANE_PMGR_PS_PWRGATE);
++    CHECK(g_ane_mmio.udelay_total >= 100u + 3u + 2u + 2u + 4u);
++    CHECK(g_ane_mmio.dma_mb_calls >= 6u);
++
++    /* 6. Fail-closed Step 3: sub-domain failure ABORTS WITHOUT touching DARTs or ANE_SYS! */
++    ane_mmio_init_powered();
++    g_ane_mmio.fail_pa = 0x38070c010ULL; /* ANE_TD fails */
++    CHECK(hv_win_ane_m4_power_off_mmio(0x8132u, HV_WIN_ANE_T8132_ENGINE_PHYS,
++                                       HV_WIN_ANE_ENGINE_SIZE, HV_WIN_ANE_T8132_PMGR_BASE,
++                                       HV_WIN_ANE_PMGR_MAP_SIZE, NULL, &g_ane_mmio_ops, &ok,
++                                       &fail) != 0);
++    CHECK((ok & HV_WIN_ANE_CTRL_RES_SYS) == 0u);
++    CHECK(fail == HV_WIN_ANE_CTRL_RES_TD);
++    CHECK(g_ane_mmio.count == 4u); /* Only the 4 sub-domains attempted; ANE_SYS NEVER touched! */
++    for (u32 i = 0u; i < g_ane_mmio.op_count; i++)
++        CHECK(g_ane_mmio.ops[i].pa != 0x380700570ULL && g_ane_mmio.ops[i].pa < 0x501800000ULL);
++
++    /* 7. Fail-closed Step 3: PMGR_BUSY stuck > 1 ms on ANE_CPU ABORTS WITHOUT cutting ANE_SYS! */
++    ane_mmio_init_powered();
++    g_ane_mmio.busy_stuck_pa = 0x38070c008ULL; /* ANE_CPU stuck BUSY */
++    CHECK(hv_win_ane_m4_power_off_mmio(0x8132u, HV_WIN_ANE_T8132_ENGINE_PHYS,
++                                       HV_WIN_ANE_ENGINE_SIZE, HV_WIN_ANE_T8132_PMGR_BASE,
++                                       HV_WIN_ANE_PMGR_MAP_SIZE, NULL, &g_ane_mmio_ops, &ok,
++                                       &fail) != 0);
++    CHECK((ok & HV_WIN_ANE_CTRL_RES_SYS) == 0u);
++    CHECK(fail == HV_WIN_ANE_CTRL_RES_CPU);
++    for (u32 i = 0u; i < g_ane_mmio.count; i++)
++        CHECK(g_ane_mmio.addrs[i] != 0x380700570ULL);
++
++    /* 8. Fail-closed Step 4: DART port stuck non-zero ABORTS WITHOUT deactivating or cutting ANE_SYS! */
++    ane_mmio_init_powered();
++    g_ane_mmio.dart_port_stuck[1][2] = true;
++    CHECK(hv_win_ane_m4_power_off_mmio(0x8132u, HV_WIN_ANE_T8132_ENGINE_PHYS,
++                                       HV_WIN_ANE_ENGINE_SIZE, HV_WIN_ANE_T8132_PMGR_BASE,
++                                       HV_WIN_ANE_PMGR_MAP_SIZE, NULL, &g_ane_mmio_ops, &ok,
++                                       &fail) != 0);
++    CHECK((ok & HV_WIN_ANE_CTRL_RES_SYS) == 0u);
++    CHECK(fail == HV_WIN_ANE_CTRL_RES_DART_DRAIN);
++    CHECK(g_ane_mmio.count == 4u); /* ANE_SYS NEVER touched! */
++    CHECK(g_ane_mmio.op_count == 5u); /* Only halt CPU + 4 sub-domains; ZERO DART writes! */
++
++    /* 9. Fail-closed Step 4: DART TLB_CMD bit 31 stuck busy ABORTS WITHOUT cutting ANE_SYS! */
++    ane_mmio_init_powered();
++    g_ane_mmio.dart_tlb_stuck[2] = true;
++    CHECK(hv_win_ane_m4_power_off_mmio(0x8132u, HV_WIN_ANE_T8132_ENGINE_PHYS,
++                                       HV_WIN_ANE_ENGINE_SIZE, HV_WIN_ANE_T8132_PMGR_BASE,
++                                       HV_WIN_ANE_PMGR_MAP_SIZE, NULL, &g_ane_mmio_ops, &ok,
++                                       &fail) != 0);
++    CHECK((ok & HV_WIN_ANE_CTRL_RES_SYS) == 0u);
++    CHECK(fail == HV_WIN_ANE_CTRL_RES_DART_DRAIN);
++    CHECK(g_ane_mmio.count == 4u);
++
++    /* 10. Idempotent already-off ANE_SYS: zero MMIO writes, zero DART touches, returns 0 */
++    ane_mmio_init_powered();
++    g_ane_mmio.all_off = true;
++    CHECK(hv_win_ane_m4_power_off_mmio(0x8132u, HV_WIN_ANE_T8132_ENGINE_PHYS,
++                                       HV_WIN_ANE_ENGINE_SIZE, HV_WIN_ANE_T8132_PMGR_BASE,
++                                       HV_WIN_ANE_PMGR_MAP_SIZE, NULL, &g_ane_mmio_ops, &ok,
++                                       &fail) == 0);
++    CHECK(ok == HV_WIN_ANE_CTRL_RES_ALL_DOMAINS && fail == 0u);
++    CHECK(g_ane_mmio.count == 0u && g_ane_mmio.op_count == 0u);
++
++    /* 11. HVC OP_POWER_OFF keeps ane_powered=true when ANE_SYS was NOT cut on abort */
++    hv_win_ane_reset();
++    hv_win_ane_set_ops(&g_ane_test_ops);
++    memset(&g_ane_env, 0, sizeof(g_ane_env));
++    struct hv_win_ane_info cfg;
++    memset(&cfg, 0, sizeof(cfg));
++    cfg.magic = HV_WIN_ANE_INFO_MAGIC;
++    cfg.version = HV_WIN_ANE_INFO_VER;
++    cfg.chip_id = 0x8132u;
++    cfg.flags = HV_WIN_ANE_FLAG_FW_LOADED;
++    cfg.text_phys = 0x10000ac8000ULL;
++    cfg.text_iova = 0x10000000000ULL;
++    cfg.text_size = 0xC0000ULL;
++    cfg.data_phys = ANE_MOCK_DATA_PA;
++    cfg.data_iova = 0x100000C0000ULL;
++    cfg.data_size = ANE_MOCK_DATA_SIZE;
++    CHECK(hv_win_ane_configure(0x8132u, &cfg) == 0);
++
++    u64 x0 = HV_WIN_HVC_ANE_CTRL, x1 = HV_WIN_ANE_CTRL_OP_POWER_ON, x2 = 0ULL, x3 = 0ULL;
++    CHECK(hv_win_ane_dispatch_hvc(&x0, &x1, &x2, &x3) && x0 == HV_WIN_ANE_STATUS_OK);
++    CHECK(hv_win_ane_get_state()->ane_powered == true);
++
++    g_ane_env.fail_power_off = true; /* ane_env_power_off returns ok=0x0F (no SYS), fail=SYS */
++    x0 = HV_WIN_HVC_ANE_CTRL;
++    x1 = HV_WIN_ANE_CTRL_OP_POWER_OFF;
++    x2 = 0ULL;
++    x3 = 0ULL;
++    CHECK(hv_win_ane_dispatch_hvc(&x0, &x1, &x2, &x3) && x0 == HV_WIN_ANE_STATUS_HW_ERR);
++    CHECK(hv_win_ane_get_state()->ane_powered == true);
++
++    g_ane_env.fail_power_off = false;
++    x0 = HV_WIN_HVC_ANE_CTRL;
++    x1 = HV_WIN_ANE_CTRL_OP_POWER_OFF;
++    x2 = 0ULL;
++    x3 = 0ULL;
++    CHECK(hv_win_ane_dispatch_hvc(&x0, &x1, &x2, &x3) && x0 == HV_WIN_ANE_STATUS_OK);
++    CHECK(hv_win_ane_get_state()->ane_powered == false);
++
++    hv_win_ane_set_ops(NULL);
++    hv_win_ane_reset();
 +}
 +
 +int main(void)
@@ -52699,6 +53775,7 @@ index 0000000..7930aea
 +    RUN_TEST(test_wave2b_direct_dcp_passthrough_sleep_guard);
 +    RUN_TEST(test_wave2b_m4_ane_el2_hvc_abi_pmgr_dapf_and_quiesce);
 +    RUN_TEST(test_w3_pmu_shutdown_lockfree_cppc_dcp_guard_and_fpwm1);
++    RUN_TEST(test_w3g_smc564_standby_wfe_impdef_and_ane_atomic_poweroff);
 +
 +    printf("\nALL %d/%d WAVE 32 EL2 TEST SUITES PASSED (%d assertions verified, 0 failures)\n",
 +           g_tests_passed, g_tests_run, g_assertions);
