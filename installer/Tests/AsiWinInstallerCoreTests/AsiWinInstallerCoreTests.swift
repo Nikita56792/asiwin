@@ -3674,6 +3674,7 @@ struct AsiWinInstallerCoreTests {
         #expect(parsedA["max_attempts"] == "3")
         #expect(parsedA["soc_id"] == "t8132")
         #expect(parsedA["board_id"] == "j613")
+        #expect(parsedA["silent_boot"] == "1")
 
         // Profile B: Security & Dev NV2
         let specB = BootConfigSpec(

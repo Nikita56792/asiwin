@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Native macOS ARM64 LLVM (CLANGDWARF) build script for AsiWinPkg -> ASI_WIN_EFI.fd
 # Usage:
-#   ./build_uefi.sh [--soc qemu-virt|t6041|t6040|t8112|t8132] [--pl011|--hvc] [--no-selftest] [--secure-boot] [--default-keys-dir DIR] [--no-tpm2] [DEBUG|RELEASE]
+#   ./build_uefi.sh [--soc qemu-virt|t6041|t6040|t8112|t8132] [--pl011|--hvc] [--selftest|--no-selftest] [--quiet|--verbose] [--secure-boot] [--default-keys-dir DIR] [--no-tpm2] [DEBUG|RELEASE]
 set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -11,7 +11,8 @@ source "$REPO_ROOT/tools/env.sh"
 
 SOC="QEMU_VIRT"
 CONSOLE_MODE=""
-SELFTEST="TRUE"
+SELFTEST="AUTO"
+QUIET_BOOT="AUTO"
 SECURE_BOOT="FALSE"
 DEFAULT_KEYS_DIR="NONE"
 TPM2_ENABLE="TRUE"
@@ -32,7 +33,10 @@ while [ $# -gt 0 ]; do
             ;;
         --pl011)       CONSOLE_MODE="TRUE" ;;
         --hvc)         CONSOLE_MODE="FALSE" ;;
+        --selftest)    SELFTEST="TRUE" ;;
         --no-selftest) SELFTEST="FALSE" ;;
+        --quiet)       QUIET_BOOT="TRUE" ;;
+        --verbose)     QUIET_BOOT="FALSE" ;;
         --secure-boot) SECURE_BOOT="TRUE" ;;
         --default-keys-dir)
             shift
@@ -56,10 +60,26 @@ while [ $# -gt 0 ]; do
             ;;
         --no-tpm2)     TPM2_ENABLE="FALSE" ;;
         DEBUG|RELEASE|NOOPT) TARGET="$1" ;;
-        *) echo "Usage: $0 [--soc qemu-virt|t6041|t6040|t8112|t8132] [--pl011|--hvc] [--no-selftest] [--secure-boot] [--default-keys-dir DIR] [--no-tpm2] [DEBUG|RELEASE]" >&2; exit 2 ;;
+        *) echo "Usage: $0 [--soc qemu-virt|t6041|t6040|t8112|t8132] [--pl011|--hvc] [--selftest|--no-selftest] [--quiet|--verbose] [--secure-boot] [--default-keys-dir DIR] [--no-tpm2] [DEBUG|RELEASE]" >&2; exit 2 ;;
     esac
     shift
 done
+
+if [ "$SELFTEST" = "AUTO" ]; then
+    if [ "$TARGET" = "RELEASE" ]; then
+        SELFTEST="FALSE"
+    else
+        SELFTEST="TRUE"
+    fi
+fi
+
+if [ "$QUIET_BOOT" = "AUTO" ]; then
+    if [ "$TARGET" = "RELEASE" ]; then
+        QUIET_BOOT="TRUE"
+    else
+        QUIET_BOOT="FALSE"
+    fi
+fi
 
 if [ -z "$CONSOLE_MODE" ]; then
     if [ "$SOC" = "QEMU_VIRT" ]; then
@@ -119,13 +139,14 @@ fi
 LOG_FILE="$W11_DEV/edk2/out/build-${SOC_SLUG}-${CON_SLUG}${SB_SLUG}-${TARGET}.log"
 T0="$(python3 -c 'import time; print(time.monotonic())')"
 
-echo "=== Building AsiWinPkg (SOC=$SOC CONSOLE_PL011=$CONSOLE_MODE SELFTEST=$SELFTEST SECURE_BOOT=$SECURE_BOOT DEFAULT_KEYS_DIR=$DEFAULT_KEYS_DIR TPM2=$TPM2_ENABLE TARGET=$TARGET TOOLCHAIN=$TOOLCHAIN JOBS=$NCPU) ==="
+echo "=== Building AsiWinPkg (SOC=$SOC CONSOLE_PL011=$CONSOLE_MODE SELFTEST=$SELFTEST QUIET_BOOT=$QUIET_BOOT SECURE_BOOT=$SECURE_BOOT DEFAULT_KEYS_DIR=$DEFAULT_KEYS_DIR TPM2=$TPM2_ENABLE TARGET=$TARGET TOOLCHAIN=$TOOLCHAIN JOBS=$NCPU) ==="
 build -a AARCH64 -t "$TOOLCHAIN" -b "$TARGET" \
       -p AsiWinPkg/AsiWinPkg.dsc \
       -n "$NCPU" \
       -D "ASI_SOC=$SOC" \
       -D "ASI_CONSOLE_PL011=$CONSOLE_MODE" \
       -D "ASI_VGIC_SELFTEST=$SELFTEST" \
+      -D "ASI_QUIET_BOOT=$QUIET_BOOT" \
       -D "SECURE_BOOT_ENABLE=$SECURE_BOOT" \
       -D "SECURE_BOOT_DEFAULT_KEYS_DIR=$DEFAULT_KEYS_DIR" \
       -D "TPM2_ENABLE=$TPM2_ENABLE" \
@@ -153,7 +174,13 @@ if [ $((16#$ISIZE)) -ne "$FD_SIZE" ]; then
     exit 1
 fi
 
-FD_OUT="$W11_DEV/edk2/out/ASI_WIN_EFI-${SOC_SLUG}-${CON_SLUG}${SB_SLUG}.fd"
+TGT_SLUG=""
+if [ "$TARGET" = "RELEASE" ]; then
+    TGT_SLUG="-release"
+elif [ "$QUIET_BOOT" = "TRUE" ]; then
+    TGT_SLUG="-quiet"
+fi
+FD_OUT="$W11_DEV/edk2/out/ASI_WIN_EFI-${SOC_SLUG}-${CON_SLUG}${SB_SLUG}${TGT_SLUG}.fd"
 cp "$FD_SRC" "$FD_OUT"
 cp "$FD_SRC" "$SCRIPT_DIR/build/ASI_WIN_EFI.fd"
 

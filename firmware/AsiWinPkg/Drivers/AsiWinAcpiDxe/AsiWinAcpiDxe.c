@@ -53,6 +53,10 @@ AcpiPrintLine (
   VA_LIST  Marker;
   UINTN    Len;
 
+  if (FixedPcdGetBool (PcdAsiWinQuietBoot)) {
+    return;
+  }
+
   VA_START (Marker, Format);
   Len = AsciiVSPrint (Line, sizeof (Line), Format, Marker);
   VA_END (Marker);

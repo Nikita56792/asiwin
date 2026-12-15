@@ -47,6 +47,7 @@
 [FixedPcd]
   gAsiWinTokenSpaceGuid.PcdAsiWinSocTarget
   gAsiWinTokenSpaceGuid.PcdAsiWinDefaultCoreCount
+  gAsiWinTokenSpaceGuid.PcdAsiWinQuietBoot
 
 [Pcd]
   gArmTokenSpaceGuid.PcdSystemMemoryBase

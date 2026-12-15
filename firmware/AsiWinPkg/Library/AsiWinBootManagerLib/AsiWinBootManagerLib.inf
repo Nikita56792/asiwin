@@ -55,3 +55,4 @@
   gEfiMdePkgTokenSpaceGuid.PcdUartDefaultParity
   gEfiMdePkgTokenSpaceGuid.PcdUartDefaultStopBits
   gAsiWinTokenSpaceGuid.PcdAsiWinSocTarget
+  gAsiWinTokenSpaceGuid.PcdAsiWinQuietBoot

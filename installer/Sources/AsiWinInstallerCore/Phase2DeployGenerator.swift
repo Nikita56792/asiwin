@@ -1258,7 +1258,10 @@ public enum Phase2DeployGenerator {
         & bcdedit.exe /store $bcdStore /set "{default}" nointegritychecks \(testSigningMode)
         & bcdedit.exe /store $bcdStore /set "{default}" recoveryenabled no
         & bcdedit.exe /store $bcdStore /set "{default}" bootmenupolicy Standard
-        & bcdedit.exe /store $bcdStore /set "{bootmgr}" timeout 5
+        & bcdedit.exe /store $bcdStore /set "{default}" bootlog no
+        & bcdedit.exe /store $bcdStore /set "{default}" sos no
+        & bcdedit.exe /store $bcdStore /set "{bootmgr}" displaybootmenu no
+        & bcdedit.exe /store $bcdStore /set "{bootmgr}" timeout 0
 
         # Mirror ASIBOOT0 payload to S:\\m1n1\\boot.bin for cable-free m1n1-dev chainloading
         $bootStageSrc = Join-Path $stageRoot $cfg.bootBinName
@@ -1828,7 +1831,10 @@ public enum Phase2DeployGenerator {
         if errorlevel 1 goto :bcd_fail
         bcdedit.exe /store "%BCD_STORE%" /set {default} recoveryenabled no
         bcdedit.exe /store "%BCD_STORE%" /set {default} bootmenupolicy Standard
-        bcdedit.exe /store "%BCD_STORE%" /set {bootmgr} timeout 5
+        bcdedit.exe /store "%BCD_STORE%" /set {default} bootlog no
+        bcdedit.exe /store "%BCD_STORE%" /set {default} sos no
+        bcdedit.exe /store "%BCD_STORE%" /set {bootmgr} displaybootmenu no
+        bcdedit.exe /store "%BCD_STORE%" /set {bootmgr} timeout 0
 
         REM Mirror ASIBOOT0 payload to S:\\m1n1\\boot.bin for cable-free m1n1-dev chainloading
         if defined BOOT_BIN_NAME if exist "%STAGE_ROOT%\\%BOOT_BIN_NAME%" (

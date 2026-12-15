@@ -57,3 +57,7 @@
 
   ## Verify CRC-32 trailer in AsiWinRamDiskDxe when a WRAMDSK1 trailer is present.
   gAsiWinTokenSpaceGuid.PcdAsiWinRamDiskVerify|TRUE|BOOLEAN|0x00000007
+
+  ## Qualcomm-style quiet minimalist boot: keep GOP available for Windows bootmgfw/winload,
+  #  but never attach GraphicsConsoleDxe to ConOut/ErrOut or print UEFI status banners on normal boot.
+  gAsiWinTokenSpaceGuid.PcdAsiWinQuietBoot|FALSE|BOOLEAN|0x00000008

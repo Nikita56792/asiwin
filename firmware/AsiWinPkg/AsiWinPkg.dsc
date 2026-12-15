@@ -6,6 +6,7 @@
 #    -D ASI_SOC=QEMU_VIRT | T6041 | T6040 | T8112 | T8132  (default: QEMU_VIRT)
 #    -D ASI_CONSOLE_PL011=TRUE | FALSE      (default: TRUE on QEMU_VIRT, FALSE on Apple Silicon)
 #    -D ASI_VGIC_SELFTEST=TRUE | FALSE      (default: TRUE)
+#    -D ASI_QUIET_BOOT=AUTO | TRUE | FALSE  (default: AUTO -> TRUE on RELEASE, FALSE on DEBUG)
 #    -D BUILD_SHELL=TRUE | FALSE            (default: TRUE)
 #    -D SECURE_BOOT_ENABLE=TRUE | FALSE     (default: FALSE; opt-in UEFI Secure Boot, 4 MiB FD)
 #    -D SECURE_BOOT_DEFAULT_KEYS_DIR=NONE|<dir> (optional external PK/KEK/db/dbx key dir; NEVER in git)
@@ -28,6 +29,7 @@
   DEFINE ASI_SOC                 = QEMU_VIRT
   DEFINE ASI_CONSOLE_PL011       = TRUE
   DEFINE ASI_VGIC_SELFTEST       = TRUE
+  DEFINE ASI_QUIET_BOOT          = AUTO
 
   DEFINE BUILD_SHELL             = TRUE
   DEFINE SECURE_BOOT_ENABLE      = FALSE
@@ -355,8 +357,19 @@
   gEfiMdePkgTokenSpaceGuid.PcdSpinLockTimeout|10000000
   gEfiMdePkgTokenSpaceGuid.PcdUefiLibMaxPrintBufferSize|320
 
+!if "$(ASI_QUIET_BOOT)" == "TRUE"
+  gAsiWinTokenSpaceGuid.PcdAsiWinQuietBoot|TRUE
+!elseif "$(ASI_QUIET_BOOT)" == "FALSE"
+  gAsiWinTokenSpaceGuid.PcdAsiWinQuietBoot|FALSE
+!elseif $(TARGET) == RELEASE
+  gAsiWinTokenSpaceGuid.PcdAsiWinQuietBoot|TRUE
+!else
+  gAsiWinTokenSpaceGuid.PcdAsiWinQuietBoot|FALSE
+!endif
+
 !if $(TARGET) == RELEASE
   gEfiMdePkgTokenSpaceGuid.PcdDebugPropertyMask|0x21
+  gEfiMdePkgTokenSpaceGuid.PcdDebugPrintErrorLevel|0x00000000
 !else
   gEfiMdePkgTokenSpaceGuid.PcdDebugPropertyMask|0x2f
   gEfiMdePkgTokenSpaceGuid.PcdDebugPrintErrorLevel|$(DEBUG_PRINT_ERROR_LEVEL)

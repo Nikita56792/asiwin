@@ -1506,22 +1506,24 @@ AsiWinSmbiosEntry (
     return Status;
   }
 
-  LogLen = AsciiSPrint (
-             LogLine,
-             sizeof (LogLine),
-             "[ASIWIN-SMBIOS] Installed SMBIOS 3.4 (Types 0,1,2,3,4,7,16,17,19,32) "
-             "product=\"%a\" model=\"%a\" sku=\"%a\" cpu=\"%a\" %uC@%u/%uMHz ram=%luMiB uuid=%g src=%a\r\n",
-             ProductName,
-             ModelId,
-             SkuNumber,
-             CpuVersion,
-             CoreCount,
-             CpuCurrentSpeedMHz,
-             CpuMaxSpeedMHz,
-             MemMiB,
-             &SystemUuid,
-             UuidSource
-             );
-  SerialPortWrite ((UINT8 *)LogLine, LogLen);
+  if (!FixedPcdGetBool (PcdAsiWinQuietBoot)) {
+    LogLen = AsciiSPrint (
+               LogLine,
+               sizeof (LogLine),
+               "[ASIWIN-SMBIOS] Installed SMBIOS 3.4 (Types 0,1,2,3,4,7,16,17,19,32) "
+               "product=\"%a\" model=\"%a\" sku=\"%a\" cpu=\"%a\" %uC@%u/%uMHz ram=%luMiB uuid=%g src=%a\r\n",
+               ProductName,
+               ModelId,
+               SkuNumber,
+               CpuVersion,
+               CoreCount,
+               CpuCurrentSpeedMHz,
+               CpuMaxSpeedMHz,
+               MemMiB,
+               &SystemUuid,
+               UuidSource
+               );
+    SerialPortWrite ((UINT8 *)LogLine, LogLen);
+  }
   return EFI_SUCCESS;
 }

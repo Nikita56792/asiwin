@@ -123,6 +123,36 @@ AddGraphicsOutputs (
 }
 
 STATIC
+VOID
+RemoveGraphicsOutputs (
+  VOID
+  )
+{
+  EFI_STATUS                Status;
+  EFI_HANDLE                *Handles;
+  UINTN                     NoHandles;
+  UINTN                     Idx;
+  EFI_DEVICE_PATH_PROTOCOL  *DevicePath;
+
+  Status = gBS->LocateHandleBuffer (ByProtocol, &gEfiGraphicsOutputProtocolGuid, NULL, &NoHandles, &Handles);
+  if (EFI_ERROR (Status)) {
+    return;
+  }
+
+  for (Idx = 0; Idx < NoHandles; Idx++) {
+    DevicePath = DevicePathFromHandle (Handles[Idx]);
+    if (DevicePath == NULL) {
+      continue;
+    }
+
+    EfiBootManagerUpdateConsoleVariable (ConOut, NULL, DevicePath);
+    EfiBootManagerUpdateConsoleVariable (ErrOut, NULL, DevicePath);
+  }
+
+  FreePool (Handles);
+}
+
+STATIC
 EFI_DEVICE_PATH_PROTOCOL *
 FvFileDevicePath (
   IN CONST EFI_GUID  *FileGuid
@@ -450,7 +480,10 @@ RegisterOrBootWindows (
       }
 
       if (BootNow) {
-        Print (L"[ASIWIN-BDS] Launching %s\n", mWindowsBootPaths[PathIdx]);
+        if (!FixedPcdGetBool (PcdAsiWinQuietBoot)) {
+          Print (L"[ASIWIN-BDS] Launching %s\n", mWindowsBootPaths[PathIdx]);
+        }
+
         DEBUG ((DEBUG_INFO, "[ASIWIN-BDS] Launching %s\n", mWindowsBootPaths[PathIdx]));
         EfiBootManagerBoot (&NewOption);
         EfiBootManagerFreeLoadOption (&NewOption);
@@ -458,7 +491,10 @@ RegisterOrBootWindows (
         if (HasExistingWindowsBootOption (&NewOption)) {
           DEBUG ((DEBUG_INFO, "[ASIWIN-BDS] Persisted Windows Boot Manager entry already in BootOrder\n"));
         } else {
-          Print (L"[ASIWIN-BDS] Found %s -> registering Windows 11 ARM64 Boot Manager\n", mWindowsBootPaths[PathIdx]);
+          if (!FixedPcdGetBool (PcdAsiWinQuietBoot)) {
+            Print (L"[ASIWIN-BDS] Found %s -> registering Windows 11 ARM64 Boot Manager\n", mWindowsBootPaths[PathIdx]);
+          }
+
           DEBUG ((DEBUG_INFO, "[ASIWIN-BDS] Found %s -> registering Boot0000\n", mWindowsBootPaths[PathIdx]));
           EfiBootManagerAddLoadOptionVariable (&NewOption, 0);
         }
@@ -482,6 +518,15 @@ PlatformBootManagerBeforeConsole (
   EfiEventGroupSignal (&gEfiEndOfDxeEventGroupGuid);
   EfiBootManagerDispatchDeferredImages ();
 
+  if (FixedPcdGetBool (PcdAsiWinQuietBoot)) {
+    //
+    // Minimalist silent boot: keep AsiWinSimpleFbDxe GOP installed for Windows
+    // bootmgfw/winload, but never attach GraphicsConsoleDxe to ConOut/ErrOut.
+    //
+    RemoveGraphicsOutputs ();
+    return;
+  }
+
   AddGraphicsOutputs ();
 
   CopyGuid (&mSerialConsole.TermType.Guid, &gEfiTtyTermGuid);
@@ -496,12 +541,20 @@ PlatformBootManagerAfterConsole (
   VOID
   )
 {
-  Print (L"[ASIWIN-UEFI] AsiWinPkg firmware ready (%s)\n", AsiSocName (FixedPcdGet32 (PcdAsiWinSocTarget)));
+  if (!FixedPcdGetBool (PcdAsiWinQuietBoot)) {
+    Print (L"[ASIWIN-UEFI] AsiWinPkg firmware ready (%s)\n", AsiSocName (FixedPcdGet32 (PcdAsiWinSocTarget)));
+  }
+
   DEBUG ((DEBUG_INFO, "[ASIWIN-UEFI] Console online; connecting storage & graphics controllers\n"));
 
   EfiBootManagerConnectAll ();
   SyncNvVars (TRUE, L"AfterConnectAll");
-  AddGraphicsOutputs ();
+  if (FixedPcdGetBool (PcdAsiWinQuietBoot)) {
+    RemoveGraphicsOutputs ();
+  } else {
+    AddGraphicsOutputs ();
+  }
+
   EfiBootManagerRefreshAllBootOption ();
   RegisterOrBootWindows (FALSE);
   TryBootRestoredBootNext ();
@@ -544,5 +597,19 @@ PlatformBootManagerUnableToBoot (
   }
 
   EfiBootManagerFreeLoadOptions (BootOptions, BootOptionCount);
+
+  if (FixedPcdGetBool (PcdAsiWinQuietBoot)) {
+    //
+    // Emergency recovery fallback ONLY: attach GOP & serial consoles right before
+    // entering UEFI Shell so diagnostics/manual recovery remain visible.
+    //
+    AddGraphicsOutputs ();
+    CopyGuid (&mSerialConsole.TermType.Guid, &gEfiTtyTermGuid);
+    EfiBootManagerUpdateConsoleVariable (ConIn, (EFI_DEVICE_PATH_PROTOCOL *)&mSerialConsole, NULL);
+    EfiBootManagerUpdateConsoleVariable (ConOut, (EFI_DEVICE_PATH_PROTOCOL *)&mSerialConsole, NULL);
+    EfiBootManagerUpdateConsoleVariable (ErrOut, (EFI_DEVICE_PATH_PROTOCOL *)&mSerialConsole, NULL);
+    EfiBootManagerConnectAllDefaultConsoles ();
+  }
+
   BootFvFile (&gUefiShellFileGuid, L"UEFI Shell");
 }

@@ -19,6 +19,7 @@ public struct BootConfigSpec: Codable, Equatable, Sendable {
     public let boardId: String
     public let bootBinName: String
     public let whqlSigned: Bool
+    public let silentBoot: Bool
 
     public init(
         schemaVersion: Int = 1,
@@ -32,7 +33,8 @@ public struct BootConfigSpec: Codable, Equatable, Sendable {
         socId: String = "t8132",
         boardId: String = "j715",
         bootBinName: String? = nil,
-        whqlSigned: Bool = false
+        whqlSigned: Bool = false,
+        silentBoot: Bool = true
     ) {
         self.schemaVersion = schemaVersion
         self.profile = profile
@@ -46,6 +48,7 @@ public struct BootConfigSpec: Codable, Equatable, Sendable {
         self.boardId = boardId.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
         self.bootBinName = bootBinName ?? StubOSManager.bootBinName(forSocId: socId)
         self.whqlSigned = whqlSigned
+        self.silentBoot = silentBoot
     }
 }
 
@@ -164,7 +167,8 @@ public enum BootConfigGenerator {
             socId: socId,
             boardId: boardId,
             bootBinName: bootBinName,
-            whqlSigned: options.whqlSigned
+            whqlSigned: options.whqlSigned,
+            silentBoot: true
         )
     }
 
@@ -182,7 +186,8 @@ public enum BootConfigGenerator {
             "soc_id=\(spec.socId)",
             "board_id=\(spec.boardId)",
             "boot_bin=\(spec.bootBinName)",
-            "whql_signed=\(spec.whqlSigned ? 1 : 0)"
+            "whql_signed=\(spec.whqlSigned ? 1 : 0)",
+            "silent_boot=\(spec.silentBoot ? 1 : 0)"
         ]
         return lines.joined(separator: "\n") + "\n"
     }
