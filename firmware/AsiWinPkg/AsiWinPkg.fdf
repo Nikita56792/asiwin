@@ -85,11 +85,13 @@ READ_LOCK_CAP      = TRUE
 READ_LOCK_STATUS   = TRUE
 
 APRIORI DXE {
+  INF MdeModulePkg/Universal/DevicePathDxe/DevicePathDxe.inf
   INF MdeModulePkg/Universal/PCD/Dxe/Pcd.inf
   INF ArmPkg/Drivers/CpuDxe/CpuDxe.inf
 !if $(TPM2_ENABLE) == TRUE
+  # AsiWinTpm2ConfigDxe probes CRB fTPM and configures dynamic TPM2 PCDs before
+  # normal DXE dispatch; Tcg2Dxe dispatches normally via its gEfiVariableArchProtocolGuid Depex.
   INF AsiWinPkg/Drivers/AsiWinTpm2ConfigDxe/AsiWinTpm2ConfigDxe.inf
-  INF SecurityPkg/Tcg/Tcg2Dxe/Tcg2Dxe.inf
 !endif
 }
 

@@ -1018,7 +1018,6 @@ def check_cpc_aml(
     ck.check(elems[3] == ("int", nominal), f"DSDT: {cname} _CPC NominalPerformance == {nominal}")
     ck.check(elems[4] == ("int", low_nl), f"DSDT: {cname} _CPC LowestNonlinearPerformance == {low_nl}")
     ck.check(elems[5] == ("int", lowest), f"DSDT: {cname} _CPC LowestPerformance == {lowest}")
-    ck.check(elems[12] == ("int", 0), f"DSDT: {cname} _CPC CounterWraparoundTime == Integer 0 (ACPI 6.5 Table 8.13)")
     ck.check(elems[17] == ("int", 0), f"DSDT: {cname} _CPC AutonomousSelectionEnable == 0")
     ck.check(elems[20] == ("int", nominal), f"DSDT: {cname} _CPC ReferencePerformance == {nominal}")
     ck.check(elems[21] == ("int", low_freq), f"DSDT: {cname} _CPC LowestFrequency == {low_freq} MHz")
@@ -1034,7 +1033,7 @@ def check_cpc_aml(
         15: ("PerformanceLimited", 0x20, 0x03, slot + 0x34),
         16: ("CPPCEnable", 0x20, 0x03, slot + 0x30),
     }
-    null_reg_indices = (6, 10, 11, 18, 19)
+    null_reg_indices = (6, 10, 11, 12, 18, 19)
 
     for idx in (*reg_specs.keys(), *null_reg_indices):
         rkind, rbuf = elems[idx]

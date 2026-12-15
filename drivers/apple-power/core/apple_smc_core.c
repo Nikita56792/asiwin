@@ -1436,14 +1436,19 @@ apple_smc_status_t apple_smc_read_thermals(apple_smc_dev_t *smc,
         }
     }
 
-    /* GPU die temperature: poll Apple Silicon Tg05/Tg0D/Tg0L/Tg0f/Tg0j + TG0P.
+    /* GPU die temperature: poll M1/M2/M3 (Tg05/Tg0D/Tg0L/Tg0f/Tg0j + TG0P) and
+     * M4 T8132 (Tg04/Tg0C/Tg16/Tg21/Tg33) GPU thermal sensors.
      * Ignore powered-off GPU placeholder readings < 10.0 C (< 100 dC, matching upstream Linux
      * apple,no-data-below-millicelsius = <10000> and Glass AppleSmcSensors.c). */
     int32_t gpu_dc = 0;
     bool got_gpu = false;
     static const uint32_t gpu_keys[APPLE_SMC_GPU_TEMP_KEY_COUNT] = {
+        /* 0..5: M1/M2/M3 + legacy GPU die sensors */
         APPLE_SMC_KEY_TG05, APPLE_SMC_KEY_TG0D, APPLE_SMC_KEY_TG0L,
-        APPLE_SMC_KEY_TG0F, APPLE_SMC_KEY_TG0j, APPLE_SMC_KEY_TG0P
+        APPLE_SMC_KEY_TG0F, APPLE_SMC_KEY_TG0j, APPLE_SMC_KEY_TG0P,
+        /* 6..10: Apple M4 (T8132) GPU die sensors */
+        APPLE_SMC_KEY_TG04, APPLE_SMC_KEY_TG0C, APPLE_SMC_KEY_TG16,
+        APPLE_SMC_KEY_TG21, APPLE_SMC_KEY_TG33
     };
     for (size_t i = 0u; i < APPLE_SMC_GPU_TEMP_KEY_COUNT; i++) {
         uint32_t bit = (1u << i);

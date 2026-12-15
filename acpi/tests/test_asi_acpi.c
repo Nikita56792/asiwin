@@ -520,6 +520,17 @@ static void test_mcfg_dbg2_and_dynamic_sku(void)
                       strstr(c0, "900,") < c6 &&
                       strstr(c0, "0x00000000F4009018") == NULL,
                       "T8132 CPU0 (E-core) _CPC emits safe 2808/2808/1476/900 OPP bounds with _CPC[6] NULL");
+                CHECK(strstr(c0,
+                             "ResourceTemplate () { Register (SystemMemory, 0x00, 0x00, 0x0000000000000000, ) },\n"
+                             "                        ResourceTemplate () { Register (SystemMemory, 0x00, 0x00, 0x0000000000000000, ) },\n"
+                             "                        ResourceTemplate () { Register (SystemMemory, 0x00, 0x00, 0x0000000000000000, ) },\n"
+                             "                        ResourceTemplate () { Register (SystemMemory, 0x40, 0x00, 0x00000000F4009008, 0x04) },") != NULL &&
+                      strstr(c0,
+                             "ResourceTemplate () { Register (SystemMemory, 0x00, 0x00, 0x0000000000000000, ) },\n"
+                             "                        ResourceTemplate () { Register (SystemMemory, 0x00, 0x00, 0x0000000000000000, ) },\n"
+                             "                        ResourceTemplate () { Register (SystemMemory, 0x00, 0x00, 0x0000000000000000, ) },\n"
+                             "                        ResourceTemplate () { Register (SystemMemory, 0x40, 0x00, 0x00000000F4009008, 0x04) },") < c6,
+                      "T8132 CPU0 _CPC[10..12] (including CounterWraparoundTime) are NULL SystemMemory GAS (no fxppm Event ID 54)");
                 CHECK(strstr(c6, "4104,") < c7 &&
                       strstr(c6, "2808,") < c7 &&
                       strstr(c6, "1800,") < c7 &&

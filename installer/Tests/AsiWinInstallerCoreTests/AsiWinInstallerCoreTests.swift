@@ -4143,7 +4143,15 @@ struct AsiWinInstallerCoreTests {
         try Data("stray".utf8).write(to: wlanBtDir.appendingPathComponent("AppleBt.inf"))
         defer { try? fm.removeItem(at: tmp) }
 
-        let inv = ImageInspector.discoverAssets(hardware: nil, customRepoRoot: repo.path, includeSystemFallbacks: false)
+        let emptyVols = tmp.appendingPathComponent("empty-vols", isDirectory: true)
+        try fm.createDirectory(at: emptyVols, withIntermediateDirectories: true)
+        let inv = ImageInspector.discoverAssets(
+            hardware: nil,
+            customRepoRoot: repo.path,
+            bundleURL: tmp,
+            volumesRoot: emptyVols,
+            includeSystemFallbacks: false
+        )
         #expect(inv.strayAppleBtInfInWlanBt == true)
         #expect(inv.appleBtBundlePresent == false)
         #expect(inv.signedDriversDir != "/Volumes/w11-dev/l4-stage/wdk-signed")

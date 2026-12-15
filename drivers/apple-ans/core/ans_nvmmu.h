@@ -111,8 +111,8 @@ extern "C" {
 #define ANS_PRP_PAGE_SIZE             4096u
 #define ANS_PRP_PAGE_MASK             (ANS_PRP_PAGE_SIZE - 1u)
 #define ANS_DEFAULT_TRANSFER          (512u * 1024u)
-#define ANS_MAX_TRANSFER              (1024u * 1024u) /* 1 MiB */
-#define ANS_MAX_DATA_PAGES            ((ANS_MAX_TRANSFER / ANS_PRP_PAGE_SIZE) + 1u) /* 257 */
+#define ANS_MAX_TRANSFER              (512u * 1024u) /* 512 KiB (128 breaks, proven 1.0.0.11) */
+#define ANS_MAX_DATA_PAGES            ((ANS_MAX_TRANSFER / ANS_PRP_PAGE_SIZE) + 1u) /* 129 */
 
 /* ==========================================================================
  * Hardware Wire Structures (Compile-Time Size Verified)
@@ -383,6 +383,11 @@ bool ans_nvme_cmd_allowed(const ans_nvme_ctrl_t *ctrl,
 
 /* Tag allocation, submission, polling & CQ draining */
 bool ans_nvme_alloc_tag(const ans_nvme_ctrl_t *ctrl, uint32_t queue_id, uint32_t *tag_out);
+
+ans_nvme_status_t ans_nvme_prepare_sqe(ans_nvme_ctrl_t *ctrl, uint32_t queue_id, uint32_t tag,
+                                       const ans_nvme_sqe_t *sqe, uint8_t dma_flags);
+
+ans_nvme_status_t ans_nvme_ring_sq_db(ans_nvme_ctrl_t *ctrl, uint32_t queue_id, uint32_t tag);
 
 ans_nvme_status_t ans_nvme_submit(ans_nvme_ctrl_t *ctrl, uint32_t queue_id, uint32_t tag,
                                   const ans_nvme_sqe_t *sqe, uint8_t dma_flags);

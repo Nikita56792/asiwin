@@ -238,11 +238,16 @@ typedef struct {
 #define APPLE_SMC_KEY_TVD0  APPLE_SMC_FOURCC('T', 'V', 'D', '0') /* Apple Silicon virtual die / SoC sensor */
 #define APPLE_SMC_KEY_TCMb  APPLE_SMC_FOURCC('T', 'C', 'M', 'b') /* Apple Silicon SoC board / PMGR thermal sensor */
 #define APPLE_SMC_KEY_TG0P  APPLE_SMC_FOURCC('T', 'G', '0', 'P') /* GPU proximity / die temp */
+#define APPLE_SMC_KEY_TG04  APPLE_SMC_FOURCC('T', 'g', '0', '4') /* Apple Silicon M4 T8132 GPU die 0 */
 #define APPLE_SMC_KEY_TG05  APPLE_SMC_FOURCC('T', 'g', '0', '5') /* Apple Silicon GPU die 0 */
+#define APPLE_SMC_KEY_TG0C  APPLE_SMC_FOURCC('T', 'g', '0', 'C') /* Apple Silicon M4 T8132 GPU die 1 */
 #define APPLE_SMC_KEY_TG0D  APPLE_SMC_FOURCC('T', 'g', '0', 'D') /* Apple Silicon GPU die 1 */
 #define APPLE_SMC_KEY_TG0L  APPLE_SMC_FOURCC('T', 'g', '0', 'L') /* Apple Silicon GPU die 2 */
 #define APPLE_SMC_KEY_TG0F  APPLE_SMC_FOURCC('T', 'g', '0', 'f') /* Apple Silicon M2 GPU die 0 */
 #define APPLE_SMC_KEY_TG0j  APPLE_SMC_FOURCC('T', 'g', '0', 'j') /* Apple Silicon M2 GPU die 1 */
+#define APPLE_SMC_KEY_TG16  APPLE_SMC_FOURCC('T', 'g', '1', '6') /* Apple Silicon M4 T8132 GPU die 2 */
+#define APPLE_SMC_KEY_TG21  APPLE_SMC_FOURCC('T', 'g', '2', '1') /* Apple Silicon M4 T8132 GPU die 3 */
+#define APPLE_SMC_KEY_TG33  APPLE_SMC_FOURCC('T', 'g', '3', '3') /* Apple Silicon M4 T8132 GPU die 4 */
 #define APPLE_SMC_KEY_TB0T  APPLE_SMC_FOURCC('T', 'B', '0', 'T') /* Battery pack temp 0 */
 #define APPLE_SMC_KEY_TB1T  APPLE_SMC_FOURCC('T', 'B', '1', 'T') /* Battery pack temp 1 */
 #define APPLE_SMC_KEY_TB2T  APPLE_SMC_FOURCC('T', 'B', '2', 'T') /* Battery pack temp 2 */
@@ -322,11 +327,15 @@ typedef struct {
 } apple_smc_key_info_t;
 
 #define APPLE_SMC_CPU_TEMP_KEY_COUNT    26u
-#define APPLE_SMC_GPU_TEMP_KEY_COUNT    6u
+#define APPLE_SMC_GPU_TEMP_KEY_COUNT    11u
 #define APPLE_SMC_BATT_TEMP_KEY_COUNT   3u
 #define APPLE_SMC_THERM_CACHE_COUNT     (APPLE_SMC_CPU_TEMP_KEY_COUNT + \
                                          APPLE_SMC_GPU_TEMP_KEY_COUNT + \
                                          APPLE_SMC_BATT_TEMP_KEY_COUNT)
+
+typedef char apple_smc_cpu_mask_fits_assert[(APPLE_SMC_CPU_TEMP_KEY_COUNT <= 32u) ? 1 : -1];
+typedef char apple_smc_gpu_mask_fits_assert[(APPLE_SMC_GPU_TEMP_KEY_COUNT <= 32u) ? 1 : -1];
+typedef char apple_smc_batt_mask_fits_assert[(APPLE_SMC_BATT_TEMP_KEY_COUNT <= 8u) ? 1 : -1];
 
 typedef struct {
     uint32_t type_fourcc;

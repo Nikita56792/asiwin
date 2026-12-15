@@ -615,9 +615,12 @@ static bool is_temp_key(uint32_t key)
            key == APPLE_SMC_KEY_TP05 || key == APPLE_SMC_KEY_TP09 ||
            key == APPLE_SMC_KEY_TP0D || key == APPLE_SMC_KEY_TP0H ||
            key == APPLE_SMC_KEY_TP0L || key == APPLE_SMC_KEY_TE05 ||
-           key == APPLE_SMC_KEY_TG0P || key == APPLE_SMC_KEY_TG05 ||
+           key == APPLE_SMC_KEY_TG0P || key == APPLE_SMC_KEY_TG04 ||
+           key == APPLE_SMC_KEY_TG05 || key == APPLE_SMC_KEY_TG0C ||
            key == APPLE_SMC_KEY_TG0D || key == APPLE_SMC_KEY_TG0L ||
-           key == APPLE_SMC_KEY_TG0F || key == APPLE_SMC_KEY_TB0T;
+           key == APPLE_SMC_KEY_TG0F || key == APPLE_SMC_KEY_TG0j ||
+           key == APPLE_SMC_KEY_TG16 || key == APPLE_SMC_KEY_TG21 ||
+           key == APPLE_SMC_KEY_TG33 || key == APPLE_SMC_KEY_TB0T;
 }
 
 static int mock_smc_send(void *ctx, uint8_t ep, uint64_t msg)
@@ -6378,6 +6381,158 @@ static void test_p2_sleep_display_power_before_kbd_backlight_order(void)
     printf("[PASS] test_p2_sleep_display_power_before_kbd_backlight_order (display blank strictly precedes kbd BL suspend)\n");
 }
 
+static void test_m4_t8132_gpu_thermal_keys_and_el2_publish(void)
+{
+    /* 1. Verify M4 T8132 GPU thermal FourCCs & expanded cache slot sizing */
+    assert(APPLE_SMC_KEY_TG04 == APPLE_SMC_FOURCC('T', 'g', '0', '4'));
+    assert(APPLE_SMC_KEY_TG0C == APPLE_SMC_FOURCC('T', 'g', '0', 'C'));
+    assert(APPLE_SMC_KEY_TG16 == APPLE_SMC_FOURCC('T', 'g', '1', '6'));
+    assert(APPLE_SMC_KEY_TG21 == APPLE_SMC_FOURCC('T', 'g', '2', '1'));
+    assert(APPLE_SMC_KEY_TG33 == APPLE_SMC_FOURCC('T', 'g', '3', '3'));
+    assert(APPLE_SMC_GPU_TEMP_KEY_COUNT == 11u);
+    assert(APPLE_SMC_THERM_CACHE_COUNT == (APPLE_SMC_CPU_TEMP_KEY_COUNT + 11u +
+                                           APPLE_SMC_BATT_TEMP_KEY_COUNT));
+
+    /* 2. Pure M4 T8132 SMC mock: ONLY Tg04/Tg0C/Tg16/Tg21/Tg33 exist (no M1/M2 Tg05/Tg0D/Tg0j) */
+    mock_smc_hw_t m4_hw;
+    memset(&m4_hw, 0, sizeof(m4_hw));
+    mock_smc_set_u32(&m4_hw, APPLE_SMC_KEY_NKEY, 940u);
+    mock_smc_set_u8(&m4_hw, APPLE_SMC_KEY_FNUM, 0u);
+    mock_smc_set_flt_f(&m4_hw, APPLE_SMC_KEY_TP0V, 62.5f);
+    mock_smc_set_flt_f(&m4_hw, APPLE_SMC_KEY_TB0T, 31.2f);
+    /* Start with powered-off GPU (< 10.0 C placeholders) across all 5 M4 GPU keys */
+    mock_smc_set_flt_f(&m4_hw, APPLE_SMC_KEY_TG04, 0.1f);
+    mock_smc_set_flt_f(&m4_hw, APPLE_SMC_KEY_TG0C, 0.0f);
+    mock_smc_set_flt_f(&m4_hw, APPLE_SMC_KEY_TG16, 9.9f);
+    mock_smc_set_flt_f(&m4_hw, APPLE_SMC_KEY_TG21, 5.4f);
+    mock_smc_set_flt_f(&m4_hw, APPLE_SMC_KEY_TG33, 8.8f);
+
+    apple_smc_transport_ops_t m4_ops = {
+        .send_msg        = mock_smc_send,
+        .recv_msg        = mock_smc_recv,
+        .shmem_read      = mock_smc_shmem_read,
+        .shmem_write     = mock_smc_shmem_write,
+        .on_notification = NULL,
+        .ctx             = &m4_hw,
+        .udelay          = NULL
+    };
+
+    apple_smc_dev_t m4_smc;
+    assert(apple_smc_init(&m4_smc, &m4_ops) == APPLE_SMC_OK);
+
+    /* Simulated EL2 0xF4008000 shared register page (offset 0x1C = APPLE_EL2_BL_OFF_GPU_TEMP) */
+    uint32_t el2_bl_mmio[16];
+    memset(el2_bl_mmio, 0, sizeof(el2_bl_mmio));
+    const size_t el2_gpu_temp_idx = 0x1Cu / sizeof(uint32_t);
+
+    /* Poll #1: powered-off placeholders (< 10.0 C) rejected; M1/M2 GPU keys (bits 0..5) cached absent */
+    apple_thermal_snapshot_t th;
+    assert(apple_smc_read_thermals(&m4_smc, &th) == APPLE_SMC_OK);
+    assert(th.cpu_valid && th.cpu_deci_c == 625);
+    assert(!th.gpu_valid && th.gpu_deci_c == 0 && th.gpu_deci_kelvin == 0u);
+    assert((m4_smc.gpu_temp_absent_mask & 0x003Fu) == 0x003Fu);
+    assert((m4_smc.gpu_temp_absent_mask & 0x07C0u) == 0u); /* Tg04..Tg33 present & cached! */
+    if (th.gpu_valid) {
+        el2_bl_mmio[el2_gpu_temp_idx] = th.gpu_deci_kelvin;
+    }
+    assert(el2_bl_mmio[el2_gpu_temp_idx] == 0u);
+
+    /* Poll #2: GPU wakes up on M4 keys -> ZERO GET_KEY_INFO calls, non-zero GpuDc -> EL2 0xF400801C */
+    mock_smc_set_flt_f(&m4_hw, APPLE_SMC_KEY_TG04, 51.2f);
+    mock_smc_set_flt_f(&m4_hw, APPLE_SMC_KEY_TG0C, 54.8f);
+    mock_smc_set_flt_f(&m4_hw, APPLE_SMC_KEY_TG16, 61.4f);
+    mock_smc_set_flt_f(&m4_hw, APPLE_SMC_KEY_TG21, 58.0f);
+    mock_smc_set_flt_f(&m4_hw, APPLE_SMC_KEY_TG33, 59.7f);
+    m4_hw.get_key_info_count = 0u;
+    assert(apple_smc_read_thermals(&m4_smc, &th) == APPLE_SMC_OK);
+    assert(m4_hw.get_key_info_count == 0u); /* 0 GET_KEY_INFO on poll #2! */
+    assert(th.gpu_valid && th.gpu_deci_c == 614);
+    assert(th.gpu_deci_kelvin == 3346u); /* 61.4 C + 273.2 = 334.6 K */
+    assert(th.peak_deci_c == 625);
+    el2_bl_mmio[el2_gpu_temp_idx] = th.gpu_deci_kelvin;
+    assert(el2_bl_mmio[el2_gpu_temp_idx] == 3346u);
+
+    /* Verify each remaining M4 GPU sensor independently drives peak GpuDc & EL2 0xF400801C */
+    mock_smc_set_flt_f(&m4_hw, APPLE_SMC_KEY_TG04, 63.5f);
+    m4_hw.get_key_info_count = 0u;
+    assert(apple_smc_read_thermals(&m4_smc, &th) == APPLE_SMC_OK);
+    assert(m4_hw.get_key_info_count == 0u);
+    assert(th.gpu_valid && th.gpu_deci_c == 635 && th.gpu_deci_kelvin == 3367u);
+    assert(th.peak_deci_c == 635);
+
+    mock_smc_set_flt_f(&m4_hw, APPLE_SMC_KEY_TG0C, 66.1f);
+    m4_hw.get_key_info_count = 0u;
+    assert(apple_smc_read_thermals(&m4_smc, &th) == APPLE_SMC_OK);
+    assert(m4_hw.get_key_info_count == 0u);
+    assert(th.gpu_valid && th.gpu_deci_c == 661 && th.gpu_deci_kelvin == 3393u);
+
+    mock_smc_set_flt_f(&m4_hw, APPLE_SMC_KEY_TG21, 69.3f);
+    m4_hw.get_key_info_count = 0u;
+    assert(apple_smc_read_thermals(&m4_smc, &th) == APPLE_SMC_OK);
+    assert(m4_hw.get_key_info_count == 0u);
+    assert(th.gpu_valid && th.gpu_deci_c == 693 && th.gpu_deci_kelvin == 3425u);
+
+    mock_smc_set_flt_f(&m4_hw, APPLE_SMC_KEY_TG33, 74.8f);
+    m4_hw.get_key_info_count = 0u;
+    assert(apple_smc_read_thermals(&m4_smc, &th) == APPLE_SMC_OK);
+    assert(m4_hw.get_key_info_count == 0u);
+    assert(th.gpu_valid && th.gpu_deci_c == 748 && th.gpu_deci_kelvin == 3480u);
+    el2_bl_mmio[el2_gpu_temp_idx] = th.gpu_deci_kelvin;
+    assert(el2_bl_mmio[el2_gpu_temp_idx] == 3480u);
+
+    /* Bogus/corrupt out-of-range reading on one sensor (200 C / -25 C) is rejected cleanly */
+    mock_smc_set_flt_f(&m4_hw, APPLE_SMC_KEY_TG33, 200.0f);
+    mock_smc_set_flt_f(&m4_hw, APPLE_SMC_KEY_TG21, -25.0f);
+    m4_hw.get_key_info_count = 0u;
+    assert(apple_smc_read_thermals(&m4_smc, &th) == APPLE_SMC_OK);
+    assert(m4_hw.get_key_info_count == 0u);
+    assert(th.gpu_valid && th.gpu_deci_c == 661); /* Falls back to highest valid Tg0C=66.1 C */
+
+    /* Verify apple_fan_ctrl_step consumes M4 GPU sensors cleanly */
+    apple_fan_ctrl_t fctrl;
+    assert(apple_fan_ctrl_init(&fctrl, &m4_smc, NULL) == APPLE_SMC_OK);
+    assert(apple_fan_ctrl_step(&fctrl, &m4_smc, &th) == APPLE_SMC_OK);
+    assert(th.gpu_valid && th.gpu_deci_c == 661 && fctrl.gpu_ema_seeded && fctrl.gpu_ema_dc == 661);
+
+    /* 3. M1 (Tg05) & M2 (Tg0j) GPU sensors remain 100% functional with 0 GET_KEY_INFO on poll #2 */
+    mock_smc_hw_t m1_hw;
+    memset(&m1_hw, 0, sizeof(m1_hw));
+    mock_smc_set_u32(&m1_hw, APPLE_SMC_KEY_NKEY, 512u);
+    mock_smc_set_flt_f(&m1_hw, APPLE_SMC_KEY_TP01, 52.0f);
+    mock_smc_set_flt_f(&m1_hw, APPLE_SMC_KEY_TG05, 47.5f);
+    apple_smc_transport_ops_t m1_ops = m4_ops;
+    m1_ops.ctx = &m1_hw;
+    apple_smc_dev_t m1_smc;
+    assert(apple_smc_init(&m1_smc, &m1_ops) == APPLE_SMC_OK);
+    assert(apple_smc_read_thermals(&m1_smc, &th) == APPLE_SMC_OK);
+    assert(th.gpu_valid && th.gpu_deci_c == 475 && th.gpu_deci_kelvin == 3207u);
+    assert((m1_smc.gpu_temp_absent_mask & 0x07C0u) == 0x07C0u); /* M4 GPU keys cached absent */
+    mock_smc_set_flt_f(&m1_hw, APPLE_SMC_KEY_TG05, 52.3f);
+    m1_hw.get_key_info_count = 0u;
+    assert(apple_smc_read_thermals(&m1_smc, &th) == APPLE_SMC_OK);
+    assert(m1_hw.get_key_info_count == 0u);
+    assert(th.gpu_valid && th.gpu_deci_c == 523 && th.gpu_deci_kelvin == 3255u);
+
+    mock_smc_hw_t m2_hw;
+    memset(&m2_hw, 0, sizeof(m2_hw));
+    mock_smc_set_u32(&m2_hw, APPLE_SMC_KEY_NKEY, 612u);
+    mock_smc_set_flt_f(&m2_hw, APPLE_SMC_KEY_TP1h, 48.0f);
+    mock_smc_set_flt_f(&m2_hw, APPLE_SMC_KEY_TG0j, 44.2f);
+    apple_smc_transport_ops_t m2_ops = m4_ops;
+    m2_ops.ctx = &m2_hw;
+    apple_smc_dev_t m2_smc;
+    assert(apple_smc_init(&m2_smc, &m2_ops) == APPLE_SMC_OK);
+    assert(apple_smc_read_thermals(&m2_smc, &th) == APPLE_SMC_OK);
+    assert(th.gpu_valid && th.gpu_deci_c == 442 && th.gpu_deci_kelvin == 3174u);
+    mock_smc_set_flt_f(&m2_hw, APPLE_SMC_KEY_TG0j, 49.6f);
+    m2_hw.get_key_info_count = 0u;
+    assert(apple_smc_read_thermals(&m2_smc, &th) == APPLE_SMC_OK);
+    assert(m2_hw.get_key_info_count == 0u);
+    assert(th.gpu_valid && th.gpu_deci_c == 496 && th.gpu_deci_kelvin == 3228u);
+
+    printf("[PASS] test_m4_t8132_gpu_thermal_keys_and_el2_publish (Tg04/Tg0C/Tg16/Tg21/Tg33 -> GpuDc -> EL2 0xF400801C, <10C/bogus reject, 0 GET_KEY_INFO on poll 2, M1 Tg05 & M2 Tg0j intact)\n");
+}
+
 int main(void)
 {
     test_dvfs_t6041_and_multisoc();
@@ -6415,6 +6570,7 @@ int main(void)
     test_p0_p1_m4_fanless_curve_ema_gpu_soak_and_125c_convergence();
     test_p1_battery_gaming_discharge_ch0r_32bit_b0dv_and_key_cache();
     test_p2_sleep_display_power_before_kbd_backlight_order();
+    test_m4_t8132_gpu_thermal_keys_and_el2_publish();
     printf("ALL APPLE-POWER TIER 1 TESTS PASSED.\n");
     return 0;
 }

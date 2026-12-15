@@ -67,7 +67,7 @@
       <AdditionalDependencies>storport.lib;%(AdditionalDependencies)</AdditionalDependencies>
     </Link>
     <Inf>
-      <TimeStamp>1.0.0.12</TimeStamp>
+      <TimeStamp>1.0.0.13</TimeStamp>
     </Inf>
   </ItemDefinitionGroup>
 

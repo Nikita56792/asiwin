@@ -17,11 +17,11 @@
 #include "../core/ans_scsi.h"
 #include "../core/ans_soc.h"
 
-#define APPLE_ANS_DRIVER_VERSION_HEX    0x0100000Bu /* 1.0.0.11 */
+#define APPLE_ANS_DRIVER_VERSION_HEX    0x0100000Du /* 1.0.0.13 */
 #define APPLE_ANS_SIGNATURE             0x414E5332u /* "ANS2" */
 #define APPLE_ANS_MAX_ACCESS_RANGES     5u
 #define APPLE_ANS_MBOX_TIMER_PREIRQ_US    1000u     /* 1 ms fast poll while !IrqSeen & IOs active */
-#define APPLE_ANS_MBOX_TIMER_ACTIVE_US    25000u    /* 25 ms lock-free RAM peek watchdog while IOs active */
+#define APPLE_ANS_MBOX_TIMER_ACTIVE_US    5000u     /* 5 ms watchdog while IOs active (proven 1.0.0.11) */
 #define APPLE_ANS_MBOX_TIMER_IDLE_US      50000u    /* 50 ms idle watchdog interval */
 #define APPLE_ANS_RTKIT_POLL_INTERVAL_US  500000u   /* 500 ms RTKit mailbox service (decoupled from I/O) */
 #define APPLE_ANS_IRQ_MAX_DRAIN_PASSES    4u        /* Bounded post-DB CQ re-check passes in ISR */

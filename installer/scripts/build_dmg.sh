@@ -383,11 +383,15 @@ if [[ -n "$WDK_SIGNED_SRC" ]]; then
     log "Bundled ${BUNDLED_DRIVER_COUNT}/${BUNDLED_DRIVER_COUNT} signed ARM64 WDK drivers into Contents/Resources/wdk-signed/ ($BUNDLED_DRIVERS_LABEL)"
 fi
 
-# Optionally embed Borealis AppleAgxWddm (.sys/.inf/.cat/asahi_d3dkmt_icd.json — excluding .obj/.map build artifacts)
+# Optionally embed Borealis AppleAgxWddm (.sys/.inf/.cat/ICDs + signed Mesa companion DLLs — excluding .obj/.map build artifacts)
 if [[ -n "$WDDM_SRC" && -f "$WDDM_SRC/AppleAgxWddm.sys" && -f "$WDDM_SRC/AppleAgxWddm.inf" ]]; then
     WDDM_DST="$RESOURCES_DIR/AppleAgxWddm"
     mkdir -p "$WDDM_DST"
-    for f in AppleAgxWddm.sys AppleAgxWddm.inf appleagxwddm.cat AppleAgxWddm.cat asahi_d3dkmt_icd.json; do
+    for f in AppleAgxWddm.sys AppleAgxWddm.inf appleagxwddm.cat AppleAgxWddm.cat \
+             asahi_d3dkmt_icd.json asahi_d3dkmt_icd_ec.json \
+             AuroraD3D11.dll AuroraD3D11_arm64.dll AuroraD3D11_ec.dll \
+             AuroraD3D12.dll AuroraD3D12_arm64.dll AuroraD3D12_ec.dll \
+             vulkan_asahi.dll vulkan_asahi_ec.dll; do
         if [[ -f "$WDDM_SRC/$f" ]]; then
             cp -f "$WDDM_SRC/$f" "$WDDM_DST/$f"
         fi
@@ -396,12 +400,16 @@ if [[ -n "$WDDM_SRC" && -f "$WDDM_SRC/AppleAgxWddm.sys" && -f "$WDDM_SRC/AppleAg
     log "Bundled optional Borealis WDDM 3D driver into Contents/Resources/AppleAgxWddm/ (from $WDDM_SRC)"
 fi
 
-# Optionally embed Borealis UMDs (AuroraD3D11Triton.dll, AuroraD3D12*.dll, vulkan_asahi.dll, dxvk_*.dll, asahi_d3dkmt_icd.json)
+# Optionally embed Borealis UMDs (M4 AuroraD3D11*/AuroraD3D12*/vulkan_asahi* + legacy M2 Triton/dxvk + ICD JSONs)
 BOREALIS_UMD_NAMES=()
 if [[ -n "$BOREALIS_UMD_SRC" && -d "$BOREALIS_UMD_SRC" ]]; then
     UMD_DST="$RESOURCES_DIR/borealis-umd"
     mkdir -p "$UMD_DST"
-    for pat in "AuroraD3D11Triton.dll" "AuroraD3D12.dll" "AuroraD3D12_arm64.dll" "AuroraD3D12_ec.dll" "vulkan_asahi.dll" "dxvk_d3d11.dll" "dxvk_dxgi.dll" "asahi_d3dkmt_icd.json"; do
+    for pat in "AuroraD3D11.dll" "AuroraD3D11_arm64.dll" "AuroraD3D11_ec.dll" "AuroraD3D11Triton.dll" \
+               "AuroraD3D12.dll" "AuroraD3D12_arm64.dll" "AuroraD3D12_ec.dll" \
+               "vulkan_asahi.dll" "vulkan_asahi_ec.dll" \
+               "dxvk_d3d11.dll" "dxvk_dxgi.dll" \
+               "asahi_d3dkmt_icd.json" "asahi_d3dkmt_icd_ec.json"; do
         if [[ -f "$BOREALIS_UMD_SRC/$pat" ]]; then
             cp -f "$BOREALIS_UMD_SRC/$pat" "$UMD_DST/$pat"
             BOREALIS_UMD_NAMES+=("$pat")

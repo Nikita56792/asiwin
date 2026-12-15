@@ -25,7 +25,7 @@ volatile ULONG g_ans_diag[ANS_DIAG_WORDS] = { 0x414E5344u };
 /* Forward declarations for internal lifecycle helpers */
 static BOOLEAN sp_hw_init_hw(PAPPLE_ANS_ADAPTER a);
 static VOID    sp_fence_quiesce_locked(PAPPLE_ANS_ADAPTER a);
-static VOID    sp_publish_ready_locked(PAPPLE_ANS_ADAPTER a);
+static BOOLEAN sp_publish_ready_locked(PAPPLE_ANS_ADAPTER a);
 static BOOLEAN sp_hw_shutdown_hw(PAPPLE_ANS_ADAPTER a, BOOLEAN terminal_shutdown);
 static BOOLEAN sp_reset_controller(PAPPLE_ANS_ADAPTER a);
 static VOID    sp_retire_all_slots(PAPPLE_ANS_ADAPTER a, UCHAR srb_status);
@@ -394,7 +394,8 @@ static VOID sp_retire_all_slots(PAPPLE_ANS_ADAPTER a, UCHAR srb_status)
 
     PAPPLE_ANS_IO_QUEUE q_ctx = &a->IoQueues[0];
     for (unsigned tag = 0; tag < ANS_IO_QUEUE_DEPTH; tag++) {
-        if (InterlockedCompareExchange(&q_ctx->Slots[tag].Busy, 2, 1) == 1) {
+        if (q_ctx->Slots[tag].Srb != NULL &&
+            InterlockedCompareExchange(&q_ctx->Slots[tag].Busy, 2, 1) == 1) {
             PSCSI_REQUEST_BLOCK srb = q_ctx->Slots[tag].Srb;
             q_ctx->Slots[tag].Srb           = NULL;
             q_ctx->Slots[tag].IsWrite       = FALSE;
@@ -410,12 +411,14 @@ static VOID sp_retire_all_slots(PAPPLE_ANS_ADAPTER a, UCHAR srb_status)
 
 static VOID sp_handle_fatal_fault_locked(PAPPLE_ANS_ADAPTER a)
 {
+    /* NEVER call RequestTimerCall at DIRQL under InterruptLock: a->Ready = FALSE +
+     * AdapterReady = 0 + Ctrl.faulted = true causes AppleAnsMboxTimer to exit cleanly
+     * without re-arming. */
     a->Ready = FALSE;
     sp_store_release32(&a->AdapterReady, 0);
     a->Ctrl.faulted = true;
     a->ShuttingDown = FALSE;
     a->TimerFastArmed = FALSE;
-    StorPortNotification(RequestTimerCall, a, AppleAnsMboxTimer, 0u);
     MemoryBarrier();
     sp_retire_all_slots(a, SRB_STATUS_ERROR);
 }
@@ -432,16 +435,44 @@ static BOOLEAN sp_alloc_free_io_tag(PAPPLE_ANS_ADAPTER a, PAPPLE_ANS_IO_QUEUE q_
     uint64_t cur_mask   = sp_atomic_load64(&hwq->outstanding_mask);
     uint64_t candidates = (~cur_mask) & valid_mask;
 
-    /* Serialized by StorPort StartIoLock (single submitter); ReadAcquire avoids CASAL. */
     while (candidates != 0ULL) {
         uint32_t tag = ans_ctz64(candidates);
-        if (sp_load_acquire32(&q_ctx->Slots[tag].Busy) == 0) {
+        if (InterlockedCompareExchange(&q_ctx->Slots[tag].Busy, 1, 0) == 0) {
             *tag_out = tag;
             return TRUE;
         }
         candidates &= ~(1ULL << tag);
     }
     return FALSE;
+}
+
+static ans_nvme_status_t sp_submit_io_sqe(PAPPLE_ANS_ADAPTER a, PAPPLE_ANS_IO_QUEUE q_ctx,
+                                          uint32_t tag, const ans_nvme_sqe_t *sqe,
+                                          uint8_t dma_flags)
+{
+    if (sp_load_acquire32(&a->AdapterReady) == 0) {
+        return ANS_NVME_STATE;
+    }
+
+    /* Lock-free SQE + NVMMU TCB preparation (zero InterruptLock hold) */
+    ans_nvme_status_t st = ans_nvme_prepare_sqe(&a->Ctrl, q_ctx->QueueId, tag, sqe, dma_flags);
+    if (st != ANS_NVME_OK) {
+        return st;
+    }
+
+    /* Synchronize ONLY the 32-bit LIN_ISQ_DB (0x24910) doorbell write with InterruptLock
+     * (~50 ns) to prevent the Apple ANS2 silicon missed-IRQ erratum when LIN_ISQ_DB races
+     * concurrently with ISR NVMMU_TCB_INVAL (0x28118) / ICQ_HD (0x100C). */
+    STOR_LOCK_HANDLE lock;
+    RtlZeroMemory(&lock, sizeof(lock));
+    StorPortAcquireSpinLock(a, InterruptLock, NULL, &lock);
+    if (a->Ready && !a->Ctrl.faulted) {
+        st = ans_nvme_ring_sq_db(&a->Ctrl, q_ctx->QueueId, tag);
+    } else {
+        st = ANS_NVME_STATE;
+    }
+    StorPortReleaseSpinLock(a, &lock);
+    return st;
 }
 
 static BOOLEAN sp_submit_flush_locked(PAPPLE_ANS_ADAPTER a, PAPPLE_ANS_IO_QUEUE q_ctx,
@@ -464,16 +495,15 @@ static BOOLEAN sp_submit_flush_locked(PAPPLE_ANS_ADAPTER a, PAPPLE_ANS_IO_QUEUE 
 
     q_ctx->Slots[tag].IsWrite       = FALSE;
     q_ctx->Slots[tag].IsShutdown    = is_shutdown;
-    q_ctx->Slots[tag].Srb           = srb;
     q_ctx->Slots[tag].TransferBytes = 0;
     if (is_shutdown) {
         a->ShuttingDown = TRUE;
     }
-    sp_store_release32(&q_ctx->Slots[tag].Busy, 1);
+    MemoryBarrier();
+    q_ctx->Slots[tag].Srb           = srb;
+    MemoryBarrier();
 
-    ans_nvme_status_t sub_st = (sp_load_acquire32(&a->AdapterReady) != 0)
-                                   ? ans_nvme_submit(&a->Ctrl, q_ctx->QueueId, tag, &sqe, ANS_DMA_NONE)
-                                   : ANS_NVME_STATE;
+    ans_nvme_status_t sub_st = sp_submit_io_sqe(a, q_ctx, tag, &sqe, ANS_DMA_NONE);
     if (sub_st != ANS_NVME_OK) {
         if (InterlockedCompareExchange(&q_ctx->Slots[tag].Busy, 2, 1) == 1) {
             q_ctx->Slots[tag].Srb           = NULL;
@@ -576,6 +606,8 @@ VOID AppleAnsShutdownDpc(PSTOR_DPC Dpc, PVOID HwDeviceExtension,
     StorPortReleaseSpinLock(a, &lock);
 
     if (srb) {
+        /* Cancel watchdog timer OUTSIDE InterruptLock (at DISPATCH_LEVEL) */
+        StorPortNotification(RequestTimerCall, a, AppleAnsMboxTimer, 0u);
         /* Execute multi-ms CC.SHN=1 + RTKit quiesce polling OUTSIDE InterruptLock */
         BOOLEAN stopped = sp_hw_shutdown_hw(a, TRUE);
         sp_complete_srb(a, srb, (flushed && stopped) ? SRB_STATUS_SUCCESS : SRB_STATUS_ERROR,
@@ -919,8 +951,8 @@ ULONG AppleAnsFindAdapter(PVOID DeviceExtension, PVOID HwContext,
 
     /* Configure StorPort adapter geometry & DMA capabilities */
     ConfigInfo->Dma64BitAddresses           = SCSI_DMA64_MINIPORT_FULL64BIT_SUPPORTED;
-    ConfigInfo->MaximumTransferLength       = ANS_MAX_TRANSFER;           /* 1 MiB */
-    ConfigInfo->NumberOfPhysicalBreaks      = ANS_MAX_DATA_PAGES - 1u;    /* 256 breaks (<= 257 SG pages, 1 MiB) */
+    ConfigInfo->MaximumTransferLength       = ANS_MAX_TRANSFER;           /* 512 KiB */
+    ConfigInfo->NumberOfPhysicalBreaks      = ANS_MAX_DATA_PAGES - 1u;    /* 128 breaks (<= 129 SG pages, 512 KiB) */
     ConfigInfo->NumberOfBuses               = 1u;
     ConfigInfo->MaximumNumberOfTargets      = 1u;
     ConfigInfo->MaximumNumberOfLogicalUnits = 1u;
@@ -1046,19 +1078,15 @@ static VOID sp_fence_quiesce_locked(PAPPLE_ANS_ADAPTER a)
     sp_store_release32(&a->AdapterReady, 0);
     a->ShuttingDown = FALSE;
     a->TimerFastArmed = FALSE;
-    StorPortNotification(RequestTimerCall, a, AppleAnsMboxTimer, 0u);
 }
 
-static VOID sp_publish_ready_locked(PAPPLE_ANS_ADAPTER a)
+static BOOLEAN sp_publish_ready_locked(PAPPLE_ANS_ADAPTER a)
 {
     a->Ready = TRUE;
     sp_store_release32(&a->AdapterReady, 1);
     a->LastTimerIntervalUs = APPLE_ANS_MBOX_TIMER_IDLE_US;
     a->RtkitPollAccumUs    = 0u;
-    if (a->Ready && !a->ShuttingDown) {
-        StorPortNotification(RequestTimerCall, a, AppleAnsMboxTimer,
-                             APPLE_ANS_MBOX_TIMER_IDLE_US);
-    }
+    return (a->Ready && !a->ShuttingDown) ? TRUE : FALSE;
 }
 
 static BOOLEAN sp_hw_shutdown_hw(PAPPLE_ANS_ADAPTER a, BOOLEAN terminal_shutdown)
@@ -1365,7 +1393,10 @@ BOOLEAN AppleAnsInitialize(PVOID DeviceExtension)
         return FALSE;
     }
     sp_init_perf_opts(a);
-    sp_publish_ready_locked(a);
+    if (sp_publish_ready_locked(a)) {
+        StorPortNotification(RequestTimerCall, a, AppleAnsMboxTimer,
+                             APPLE_ANS_MBOX_TIMER_IDLE_US);
+    }
     if (!a->PassiveInitRequested) {
         a->PassiveInitRequested = TRUE;
         (void)StorPortEnablePassiveInitialization(a, AppleAnsPassiveInitialize);
@@ -1472,15 +1503,16 @@ static BOOLEAN sp_handle_pnp(PAPPLE_ANS_ADAPTER a, PSCSI_REQUEST_BLOCK srb)
             StorPortAcquireSpinLock(a, InterruptLock, NULL, &lock);
             sp_fence_quiesce_locked(a);
             StorPortReleaseSpinLock(a, &lock);
+            StorPortNotification(RequestTimerCall, a, AppleAnsMboxTimer, 0u);
 
             /* Release InterruptLock around multi-ms FLUSH + CC.EN=0 disable + RTKit quiesce */
             (void)sp_hw_shutdown_hw(a, FALSE);
 
             RtlZeroMemory(&lock, sizeof(lock));
             StorPortAcquireSpinLock(a, InterruptLock, NULL, &lock);
-            StorPortNotification(RequestTimerCall, a, AppleAnsMboxTimer, 0u);
             sp_retire_all_slots(a, SRB_STATUS_NO_DEVICE);
             StorPortReleaseSpinLock(a, &lock);
+            StorPortNotification(RequestTimerCall, a, AppleAnsMboxTimer, 0u);
 
             if (pnp->PnPAction == StorRemoveDevice ||
                 pnp->PnPAction == StorSurpriseRemoval) {
@@ -1524,6 +1556,7 @@ static BOOLEAN sp_handle_power(PAPPLE_ANS_ADAPTER a, PSCSI_REQUEST_BLOCK srb)
             StorPortAcquireSpinLock(a, InterruptLock, NULL, &lock);
             sp_fence_quiesce_locked(a);
             StorPortReleaseSpinLock(a, &lock);
+            StorPortNotification(RequestTimerCall, a, AppleAnsMboxTimer, 0u);
 
             /* Run multi-ms RTKit wake + NVMe enable + Identify + IOQ setup outside InterruptLock */
             if (!sp_hw_init_hw(a)) {
@@ -1533,8 +1566,12 @@ static BOOLEAN sp_handle_power(PAPPLE_ANS_ADAPTER a, PSCSI_REQUEST_BLOCK srb)
 
             RtlZeroMemory(&lock, sizeof(lock));
             StorPortAcquireSpinLock(a, InterruptLock, NULL, &lock);
-            sp_publish_ready_locked(a);
+            BOOLEAN arm_timer = sp_publish_ready_locked(a);
             StorPortReleaseSpinLock(a, &lock);
+            if (arm_timer) {
+                StorPortNotification(RequestTimerCall, a, AppleAnsMboxTimer,
+                                     APPLE_ANS_MBOX_TIMER_IDLE_US);
+            }
         }
         sp_complete_srb(a, srb, SRB_STATUS_SUCCESS, SCSISTAT_GOOD, 0);
         return TRUE;
@@ -1548,6 +1585,7 @@ static BOOLEAN sp_handle_power(PAPPLE_ANS_ADAPTER a, PSCSI_REQUEST_BLOCK srb)
         StorPortAcquireSpinLock(a, InterruptLock, NULL, &lock);
         sp_fence_quiesce_locked(a);
         StorPortReleaseSpinLock(a, &lock);
+        StorPortNotification(RequestTimerCall, a, AppleAnsMboxTimer, 0u);
 
         /* Reversible D1-D3: sync FLUSH (if VWC) + CC.EN=0 disable outside InterruptLock */
         BOOLEAN stopped = sp_hw_shutdown_hw(a, FALSE);
@@ -1664,6 +1702,7 @@ static BOOLEAN sp_reset_controller(PAPPLE_ANS_ADAPTER a)
     a->IrqSeen = FALSE;
     g_ans_diag[ANS_DIAG_IRQ_SEEN] = 0u;
     StorPortReleaseSpinLock(a, &lock);
+    StorPortNotification(RequestTimerCall, a, AppleAnsMboxTimer, 0u);
 
     /* Perform multi-ms CC.EN=0 disable and optional EL2 reset OUTSIDE InterruptLock */
     BOOLEAN need_el2_reset = FALSE;
@@ -1704,8 +1743,12 @@ static BOOLEAN sp_reset_controller(PAPPLE_ANS_ADAPTER a)
     if (ok) {
         RtlZeroMemory(&lock, sizeof(lock));
         StorPortAcquireSpinLock(a, InterruptLock, NULL, &lock);
-        sp_publish_ready_locked(a);
+        BOOLEAN arm_timer = sp_publish_ready_locked(a);
         StorPortReleaseSpinLock(a, &lock);
+        if (arm_timer) {
+            StorPortNotification(RequestTimerCall, a, AppleAnsMboxTimer,
+                                 APPLE_ANS_MBOX_TIMER_IDLE_US);
+        }
     }
     return ok;
 }
@@ -2119,6 +2162,7 @@ static BOOLEAN sp_handle_io_queue_locked(PAPPLE_ANS_ADAPTER a, PAPPLE_ANS_IO_QUE
         uint64_t prp1 = 0, prp2 = 0;
         if (!ans_prp_populate_sqe(&x->PrpsPa, q_ctx->PrpListVa[tag], q_ctx->PrpListPa[tag],
                                   &prp1, &prp2)) {
+            InterlockedExchange(&q_ctx->Slots[tag].Busy, 0);
             sp_complete_srb(a, srb, SRB_STATUS_INVALID_REQUEST, SCSISTAT_GOOD, 0);
             return TRUE;
         }
@@ -2136,14 +2180,13 @@ static BOOLEAN sp_handle_io_queue_locked(PAPPLE_ANS_ADAPTER a, PAPPLE_ANS_IO_QUE
 
         q_ctx->Slots[tag].IsWrite       = is_write;
         q_ctx->Slots[tag].IsShutdown    = FALSE;
-        q_ctx->Slots[tag].Srb           = srb;
         q_ctx->Slots[tag].TransferBytes = x->TransferLength;
-        sp_store_release32(&q_ctx->Slots[tag].Busy, 1);
+        MemoryBarrier();
+        q_ctx->Slots[tag].Srb           = srb;
+        MemoryBarrier();
 
         uint8_t dma_flags = is_write ? ANS_DMA_TO_DEVICE : ANS_DMA_FROM_DEVICE;
-        ans_nvme_status_t sub_st = (sp_load_acquire32(&a->AdapterReady) != 0)
-                                       ? ans_nvme_submit(&a->Ctrl, q_ctx->QueueId, tag, &sqe, dma_flags)
-                                       : ANS_NVME_STATE;
+        ans_nvme_status_t sub_st = sp_submit_io_sqe(a, q_ctx, tag, &sqe, dma_flags);
         if (sub_st != ANS_NVME_OK) {
             if (InterlockedCompareExchange(&q_ctx->Slots[tag].Busy, 2, 1) == 1) {
                 q_ctx->Slots[tag].Srb           = NULL;
@@ -2212,10 +2255,12 @@ static BOOLEAN sp_handle_io_queue_locked(PAPPLE_ANS_ADAPTER a, PAPPLE_ANS_IO_QUE
         if (!ans_scsi_parse_unmap(&a->Namespace, buf, param_len,
                                   (ans_nvme_dsm_range_t *)q_ctx->PrpListVa[tag],
                                   ANS_NVME_DSM_MAX_RANGES, &num_ranges, &sense)) {
+            InterlockedExchange(&q_ctx->Slots[tag].Busy, 0);
             sp_complete_sense(a, srb, sense.key, sense.asc, sense.ascq);
             return TRUE;
         }
         if (num_ranges == 0u) {
+            InterlockedExchange(&q_ctx->Slots[tag].Busy, 0);
             sp_complete_srb(a, srb, SRB_STATUS_SUCCESS, SCSISTAT_GOOD, param_len);
             return TRUE;
         }
@@ -2229,13 +2274,12 @@ static BOOLEAN sp_handle_io_queue_locked(PAPPLE_ANS_ADAPTER a, PAPPLE_ANS_IO_QUE
 
         q_ctx->Slots[tag].IsWrite       = TRUE;
         q_ctx->Slots[tag].IsShutdown    = FALSE;
-        q_ctx->Slots[tag].Srb           = srb;
         q_ctx->Slots[tag].TransferBytes = param_len;
-        sp_store_release32(&q_ctx->Slots[tag].Busy, 1);
+        MemoryBarrier();
+        q_ctx->Slots[tag].Srb           = srb;
+        MemoryBarrier();
 
-        ans_nvme_status_t dsm_st = (sp_load_acquire32(&a->AdapterReady) != 0)
-                                       ? ans_nvme_submit(&a->Ctrl, q_ctx->QueueId, tag, &sqe, ANS_DMA_TO_DEVICE)
-                                       : ANS_NVME_STATE;
+        ans_nvme_status_t dsm_st = sp_submit_io_sqe(a, q_ctx, tag, &sqe, ANS_DMA_TO_DEVICE);
         if (dsm_st != ANS_NVME_OK) {
             if (InterlockedCompareExchange(&q_ctx->Slots[tag].Busy, 2, 1) == 1) {
                 q_ctx->Slots[tag].Srb           = NULL;
@@ -2282,18 +2326,26 @@ BOOLEAN AppleAnsStartIo(PVOID DeviceExtension, PSCSI_REQUEST_BLOCK Srb)
         ret = sp_handle_io_queue_locked(a, &a->IoQueues[0], Srb, &arm_fast_timer);
     }
 
-    /* While !IrqSeen, arm 1 ms pre-IRQ poll under InterruptLock gated by Ready && !ShuttingDown */
+    /* While !IrqSeen, compute & latch TimerFastArmed under InterruptLock, then call
+     * RequestTimerCall AFTER releasing InterruptLock (at DISPATCH_LEVEL). */
     if (arm_fast_timer) {
         STOR_LOCK_HANDLE lock;
         RtlZeroMemory(&lock, sizeof(lock));
         StorPortAcquireSpinLock(a, InterruptLock, NULL, &lock);
-        if (a->Ready && !a->ShuttingDown && !a->IrqSeen && !a->Ctrl.faulted) {
+        BOOLEAN do_arm = (a->Ready && !a->ShuttingDown && !a->IrqSeen &&
+                          !a->Ctrl.faulted && !a->TimerFastArmed)
+                             ? TRUE
+                             : FALSE;
+        if (do_arm) {
             a->TimerFastArmed = TRUE;
             a->LastTimerIntervalUs = APPLE_ANS_MBOX_TIMER_PREIRQ_US;
+        }
+        StorPortReleaseSpinLock(a, &lock);
+
+        if (do_arm) {
             StorPortNotification(RequestTimerCall, a, AppleAnsMboxTimer,
                                  APPLE_ANS_MBOX_TIMER_PREIRQ_US);
         }
-        StorPortReleaseSpinLock(a, &lock);
     }
     return ret;
 }
@@ -2360,15 +2412,16 @@ VOID AppleAnsMboxTimer(PVOID DeviceExtension)
 {
     PAPPLE_ANS_ADAPTER a = (PAPPLE_ANS_ADAPTER)DeviceExtension;
 
-    if (sp_load_acquire32(&a->AdapterReady) == 0 || a->Ctrl.faulted) {
-        return;
-    }
+    STOR_LOCK_HANDLE lock;
+    RtlZeroMemory(&lock, sizeof(lock));
+    StorPortAcquireSpinLock(a, InterruptLock, NULL, &lock);
 
-    /* Post-IRQ fast path: run lock-free ans_nvme_peek_cqe() in cached RAM before
-     * taking InterruptLock; skip InterruptLock & MMIO when no stuck CQE and no
-     * 500 ms RTKit housekeeping poll is due (decoupled from io_active). */
-    if (a->IrqSeen) {
-        if (a->RtkitReady) {
+    BOOLEAN active = (a->Ready && !a->Ctrl.faulted) ? TRUE : FALSE;
+    BOOLEAN rearm  = FALSE;
+    ULONG next_us  = APPLE_ANS_MBOX_TIMER_IDLE_US;
+
+    if (active) {
+        if (a->IrqSeen && a->RtkitReady) {
             ULONG step_us = a->LastTimerIntervalUs ? a->LastTimerIntervalUs
                                                    : APPLE_ANS_MBOX_TIMER_IDLE_US;
             if (a->RtkitPollAccumUs < APPLE_ANS_RTKIT_POLL_INTERVAL_US) {
@@ -2376,34 +2429,6 @@ VOID AppleAnsMboxTimer(PVOID DeviceExtension)
             }
         }
 
-        BOOLEAN has_cqe    = (a->Ctrl.enabled &&
-                              ans_nvme_peek_cqe(&a->Ctrl, ANS_QUEUE_IO)) ? TRUE : FALSE;
-        BOOLEAN need_rtkit = (a->RtkitReady &&
-                              a->RtkitPollAccumUs >= APPLE_ANS_RTKIT_POLL_INTERVAL_US)
-                                 ? TRUE
-                                 : FALSE;
-
-        if (!has_cqe && !need_rtkit) {
-            BOOLEAN io_active = (ans_nvme_total_outstanding(&a->Ctrl) != 0ULL) ? TRUE : FALSE;
-            ULONG next_us = io_active ? APPLE_ANS_MBOX_TIMER_ACTIVE_US
-                                      : APPLE_ANS_MBOX_TIMER_IDLE_US;
-            a->LastTimerIntervalUs = next_us;
-            if (sp_load_acquire32(&a->AdapterReady) != 0 &&
-                !a->ShuttingDown && !a->Ctrl.faulted) {
-                StorPortNotification(RequestTimerCall, a, AppleAnsMboxTimer, next_us);
-            }
-            return;
-        }
-    }
-
-    STOR_LOCK_HANDLE lock;
-    RtlZeroMemory(&lock, sizeof(lock));
-    StorPortAcquireSpinLock(a, InterruptLock, NULL, &lock);
-
-    BOOLEAN active = a->Ready && !a->Ctrl.faulted;
-    ULONG next_us = APPLE_ANS_MBOX_TIMER_IDLE_US;
-
-    if (active) {
         if (a->Ctrl.enabled && ans_nvme_peek_cqe(&a->Ctrl, ANS_QUEUE_IO)) {
             PAPPLE_ANS_IO_QUEUE q_ctx = &a->IoQueues[0];
             uint32_t drained = 0u;
@@ -2432,7 +2457,7 @@ VOID AppleAnsMboxTimer(PVOID DeviceExtension)
             }
         }
 
-        if (active && a->Ready && !a->ShuttingDown && !a->Ctrl.faulted) {
+        if (active && a->Ready && !a->Ctrl.faulted) {
             if (a->IrqSeen) {
                 a->TimerFastArmed = FALSE;
                 next_us = io_active ? APPLE_ANS_MBOX_TIMER_ACTIVE_US
@@ -2443,11 +2468,18 @@ VOID AppleAnsMboxTimer(PVOID DeviceExtension)
                                     : APPLE_ANS_MBOX_TIMER_IDLE_US;
             }
             a->LastTimerIntervalUs = next_us;
-            StorPortNotification(RequestTimerCall, a, AppleAnsMboxTimer, next_us);
+            rearm = TRUE;
         }
     }
 
     StorPortReleaseSpinLock(a, &lock);
+
+    /* Call RequestTimerCall ONLY at DISPATCH_LEVEL (NEVER under InterruptLock at DIRQL):
+     * storport.sys uses a single static deferred slot [adapter+0x4b0] at DIRQL and
+     * silently drops colliding timer requests, which would permanently kill MboxTimer. */
+    if (rearm) {
+        StorPortNotification(RequestTimerCall, a, AppleAnsMboxTimer, next_us);
+    }
 }
 
 _Use_decl_annotations_
@@ -2486,6 +2518,7 @@ SCSI_ADAPTER_CONTROL_STATUS AppleAnsAdapterControl(PVOID DeviceExtension,
 
     if (ControlType == ScsiStopAdapter) {
         sp_fence_quiesce_locked(a);
+        StorPortNotification(RequestTimerCall, a, AppleAnsMboxTimer, 0u);
         BOOLEAN stopped = sp_hw_shutdown_hw(a, FALSE);
         sp_retire_all_slots(a, SRB_STATUS_NO_DEVICE);
         return stopped ? ScsiAdapterControlSuccess : ScsiAdapterControlUnsuccessful;
@@ -2495,7 +2528,10 @@ SCSI_ADAPTER_CONTROL_STATUS AppleAnsAdapterControl(PVOID DeviceExtension,
         if (!sp_hw_init_hw(a)) {
             return ScsiAdapterControlUnsuccessful;
         }
-        sp_publish_ready_locked(a);
+        if (sp_publish_ready_locked(a)) {
+            StorPortNotification(RequestTimerCall, a, AppleAnsMboxTimer,
+                                 APPLE_ANS_MBOX_TIMER_IDLE_US);
+        }
         return ScsiAdapterControlSuccess;
     }
 

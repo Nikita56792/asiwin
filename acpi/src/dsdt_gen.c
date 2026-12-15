@@ -186,7 +186,7 @@ static void w_cpu_cpc(asl_writer *w, uint32_t cpu_uid, uint64_t cppc_base,
     w_cpc_reg(w, 0x20u, slot + ASI_EL2_CPPC_REG_MAX_PERF, 0x03u, true);                         /* [9]  MaximumPerformance */
     w_cpc_reg(w, 0x00u, 0ULL, 0u, true);                                                        /* [10] PerformanceReductionTolerance */
     w_cpc_reg(w, 0x00u, 0ULL, 0u, true);                                                        /* [11] TimeWindow */
-    w_puts(w, "                        0,\n");                                                  /* [12] CounterWraparoundTime (ACPI 6.5 Table 8.13 Integer 0: 64-bit never wraps) */
+    w_cpc_reg(w, 0x00u, 0ULL, 0u, true);                                                        /* [12] CounterWraparoundTime (NULL GAS: prevents Windows fxppm.sys Event ID 54) */
     w_cpc_reg(w, 0x40u, slot + ASI_EL2_CPPC_REG_REF_COUNTER, 0x04u, true);                      /* [13] ReferencePerformanceCounter */
     w_cpc_reg(w, 0x40u, slot + ASI_EL2_CPPC_REG_DELIV_COUNTER, 0x04u, true);                    /* [14] DeliveredPerformanceCounter */
     w_cpc_reg(w, 0x20u, slot + ASI_EL2_CPPC_REG_PERF_LIMITED, 0x03u, true);                     /* [15] PerformanceLimited */

@@ -6414,10 +6414,10 @@ index ad37aa6..9074969 100644
  <HASH>asahi_d3dkmt_icd.json=asahi_d3dkmt_icd.json
 +<HASH>asahi_d3dkmt_icd_ec.json=asahi_d3dkmt_icd_ec.json
 diff --git a/drivers/AppleAgxWddm/AppleAgxWddm.inx b/drivers/AppleAgxWddm/AppleAgxWddm.inx
-index f2c3c37..f482ecd 100644
+index f2c3c37..a85ca3e 100644
 --- a/drivers/AppleAgxWddm/AppleAgxWddm.inx
 +++ b/drivers/AppleAgxWddm/AppleAgxWddm.inx
-@@ -3423,7 +3423,150 @@ Provider    = %ProviderString%
+@@ -3423,7 +3423,167 @@ Provider    = %ProviderString%
  ; 0.1.724's high-resolution pump timer stays, but it is now known not to be the
  ; fix: it moved the measurement only from 41.6 ms to 40.9 ms, so the block is
  ; the swap latency itself and not the sleep granularity.
@@ -6565,11 +6565,28 @@ index f2c3c37..f482ecd 100644
 +;     - Preserve AgxwDispActiveWriteTimeouts, AgxwDispMpoSameAllocCount,
 +;       AgxwDispActiveSingleSiblings, AgxwDispActiveSinglePendSame, and
 +;       AgxwG15CrossVmScrubs telemetry with zero ABI changes.
-+DriverVer   = 12/15/2026,0.1.895.12
++; 0.1.895.13 (Wave 11.1):
++;   MacBook Air M4 (16 GiB, G16G) RAM & Pure-UMA VRAM budget hygiene + WHQL /RELEASE:
++;     - Size G17PrimaryPool on AGXW_PROFILE_G16G to 8,192 16-KiB UAT pages
++;       (128 MiB, 6 full 2880x1864x4 primaries) instead of 24,576 pages (384 MiB),
++;       reclaiming +256 MiB contiguous NonPaged RAM at boot;
++;     - Fix Pure-UMA VRAM / Aperture double-counting (~14.5 GiB local budget in
++;       Dota 2 DX11): scale ApertureSegmentSize to clamp((3/8)*RAM, 2 GiB, 16 GiB)
++;       (~6 GiB on 16 GiB M4; cuts AperturePagePfns+ApertureRevokeFrames NonPaged
++;       Pool from ~44.6 MiB to ~24 MiB), cap reporting-only UmaDedicatedVramSize
++;       to clamp(RAM/4, 1 GiB, 4 GiB) (~4 GiB on 16 GiB M4), and place Segment 1
++;       in NonLocalBudgetGroup=1 (LocalBudgetGroup=0) when reporting-only
++;       Segment 2 is published so dxgmms2 never sums Segment 1 + Segment 2 into
++;       the same LocalBudgetGroup;
++;     - Trim KMD UMA shadow free pool ceiling from 4,096 -> 1,024 slabs (64 MiB
++;       -> 16 MiB, while preserving 2,048-slab single-leaf prewarm capacity) and
++;       sweep already-empty tail 1 MiB chunks immediately on slab return;
++;     - Link AppleAgxWddm.sys with /release for a valid WHQL PE checksum.
++DriverVer   = 12/15/2026,0.1.895.13
  CatalogFile = AppleAgxWddm.cat
  PnpLockdown = 1
  
-@@ -3445,28 +3588,60 @@ AppleAgxWddm_UMD    = 13
+@@ -3445,28 +3605,60 @@ AppleAgxWddm_UMD    = 13
  ; produces it.
  [SourceDisksFiles]
  AppleAgxWddm.sys          = 1,,
@@ -6634,7 +6651,7 @@ index f2c3c37..f482ecd 100644
  
  [AppleAgxWddm_T6031_Device.NT.Services]
  AddService = AppleAgxWddm, 0x00000002, AppleAgxWddm_Service_Inst
-@@ -3477,8 +3652,8 @@ AddReg = AppleAgxWddm_Security_AddReg
+@@ -3477,8 +3669,8 @@ AddReg = AppleAgxWddm_Security_AddReg
  [AppleAgxWddm_T6031_Settings]
  HKR,, AgxwStartMode, %REG_DWORD%, 2
  HKR,, AgxwDiagnosticHardwareProfile, %REG_DWORD%, 2
@@ -6645,7 +6662,7 @@ index f2c3c37..f482ecd 100644
  HKR,, VulkanDriverName, %REG_SZ%, "%13%\asahi_d3dkmt_icd.json"
  HKR,, AgxwSnapshotSlotCache, %REG_DWORD%, 1
  HKR,, HardwareInformation.AdapterString, %REG_SZ%, "Apple M3 Max GPU"
-@@ -3486,10 +3661,125 @@ HKR,, HardwareInformation.ChipType, %REG_SZ%, "Apple M3 Max (G15C)"
+@@ -3486,10 +3678,125 @@ HKR,, HardwareInformation.ChipType, %REG_SZ%, "Apple M3 Max (G15C)"
  HKR,, HardwareInformation.DacType, %REG_SZ%, "Integrated RAMDAC"
  HKR,, HardwareInformation.BiosString, %REG_SZ%, "Aurora Mu UEFI"
  
@@ -6772,7 +6789,7 @@ index f2c3c37..f482ecd 100644
  
  [AppleAgxWddm_T8142_Device.NT.Services]
  AddService = AppleAgxWddm, 0x00000002, AppleAgxWddm_Service_Inst
-@@ -3500,8 +3790,8 @@ AddReg = AppleAgxWddm_Security_AddReg
+@@ -3500,8 +3807,8 @@ AddReg = AppleAgxWddm_Security_AddReg
  [AppleAgxWddm_T8142_Settings]
  HKR,, AgxwStartMode, %REG_DWORD%, 2
  HKR,, AgxwDiagnosticHardwareProfile, %REG_DWORD%, 1
@@ -6783,7 +6800,7 @@ index f2c3c37..f482ecd 100644
  HKR,, VulkanDriverName, %REG_SZ%, "%13%\asahi_d3dkmt_icd.json"
  HKR,, AgxwSnapshotSlotCache, %REG_DWORD%, 1
  HKR,, HardwareInformation.AdapterString, %REG_SZ%, "Apple M5 GPU"
-@@ -3512,7 +3802,7 @@ HKR,, HardwareInformation.BiosString, %REG_SZ%, "Aurora Mu UEFI"
+@@ -3512,7 +3819,7 @@ HKR,, HardwareInformation.BiosString, %REG_SZ%, "Aurora Mu UEFI"
  [AppleAgxWddm_Device.NT]
  FeatureScore = D6
  CopyFiles    = AppleAgxWddm_Driver, AppleAgxWddm_UMD
@@ -6792,7 +6809,7 @@ index f2c3c37..f482ecd 100644
  DelReg       = AppleAgxWddm_LegacyHybridSettings, AppleAgxWddm_ObsoletePostPolicy
  
  [AppleAgxWddm_LegacyHybridSettings]
-@@ -3531,7 +3821,7 @@ HKR,,UserModeDListDriverName
+@@ -3531,7 +3838,7 @@ HKR,,UserModeDListDriverName
  ; Full capture made the otherwise-correct triple-buffered desktop visibly
  ; cycle stale partial frames at roughly 0.6 presents/sec. 0.1.710 retains only
  ; level-1 count/timing totals for the bounded publication-policy A/B.
@@ -6801,7 +6818,7 @@ index f2c3c37..f482ecd 100644
  
  [AppleAgxWddm_ObsoletePostPolicy]
  ; Remove the abandoned split-adapter policy on both clean install and upgrade.
-@@ -3557,14 +3847,16 @@ AppleAgxWddm.sys
+@@ -3557,14 +3864,16 @@ AppleAgxWddm.sys
  ; CDF must cover it, or the package fails INF validation. Only files that
  ; actually ship may appear here (see [SourceDisksFiles]).
  [AppleAgxWddm_UMD]
@@ -6821,7 +6838,7 @@ index f2c3c37..f482ecd 100644
  
  [AppleAgxWddm_Device.NT.Services]
  AddService = AppleAgxWddm, 0x00000002, AppleAgxWddm_Service_Inst
-@@ -3660,9 +3952,9 @@ AddReg = AppleAgxWddm_SoftwareDeviceSettings
+@@ -3660,9 +3969,9 @@ AddReg = AppleAgxWddm_SoftwareDeviceSettings
  ; The two INFs must not diverge on this.
  ;
  [AppleAgxWddm_SoftwareDeviceSettings]
@@ -6834,7 +6851,7 @@ index f2c3c37..f482ecd 100644
  ; Normal FULL mode owns DCP and must use AppleDisplay v3 direct scanout.
  ; Set this to zero only for an explicit POST/inherited-framebuffer diagnostic
  ; run; v27 diagnostics then report AGXW_DISPLAY_SCANOUT_DIAGNOSTIC_CPU.
-@@ -3718,13 +4010,26 @@ HKR,, AgxwStartMode,         %REG_DWORD%,    2
+@@ -3718,13 +4027,26 @@ HKR,, AgxwStartMode,         %REG_DWORD%,    2
  ; relative path `.\vulkan_asahi.dll`.
  [AppleAgxWddm_VulkanIcd]
  HKLM,"SOFTWARE\Khronos\Vulkan\Drivers","%13%\asahi_d3dkmt_icd.json",%REG_DWORD%,0
@@ -6889,7 +6906,7 @@ index 0000000..58c3a60
 +  }
 +}
 diff --git a/drivers/AppleAgxWddm/build-macos.sh b/drivers/AppleAgxWddm/build-macos.sh
-index 5b84ba0..3500f01 100755
+index 5b84ba0..c407177 100755
 --- a/drivers/AppleAgxWddm/build-macos.sh
 +++ b/drivers/AppleAgxWddm/build-macos.sh
 @@ -71,6 +71,16 @@ mkdir -p "$out/shim"
@@ -6951,6 +6968,15 @@ index 5b84ba0..3500f01 100755
          # Standalone-only AddDevice/DriverEntry callbacks are deliberately
          # unreachable in library mode; the full miniport owns those outer
          # lifecycle boundaries.
+@@ -494,7 +507,7 @@ print("tdr-recovery-stack: OK (" + ", ".join(frames) + ")")
+ PY
+ 
+ print "  LD  AppleAgxWddm.sys"
+-"$LINKER" /driver /machine:arm64 /subsystem:native,10.0 /guard:cf \
++"$LINKER" /driver /machine:arm64 /subsystem:native,10.0 /guard:cf /release \
+     /nodefaultlib /tsaware:no /entry:DriverEntry \
+     /libpath:"$wdk_lib" \
+     /out:"$out/AppleAgxWddm.sys" \
 @@ -546,8 +559,9 @@ if grep -qE '\$[A-Za-z][A-Za-z0-9_]*\$' "$out/AppleAgxWddm.inf"; then
      exit 1
  fi
@@ -18789,10 +18815,10 @@ index 0000000..23d102d
 +
 +#endif /* AGXW_LAT_TRACE_H */
 diff --git a/drivers/AppleAgxWddm/core/agxw_memory.c b/drivers/AppleAgxWddm/core/agxw_memory.c
-index 24b6bda..3c7ef0c 100644
+index 24b6bda..a680691 100644
 --- a/drivers/AppleAgxWddm/core/agxw_memory.c
 +++ b/drivers/AppleAgxWddm/core/agxw_memory.c
-@@ -362,3 +362,264 @@ int agxw_standard_cpu_busy(const struct agxw_standard_ready_facts *facts, int sn
+@@ -362,3 +362,327 @@ int agxw_standard_cpu_busy(const struct agxw_standard_ready_facts *facts, int sn
          return facts->write_refs - facts->quarantined_refs > 0 || facts->quarantined_refs > 0;
      return facts->gpu_active || facts->submission_refs != 0 || facts->read_mapping_refs != 0;
  }
@@ -18966,6 +18992,48 @@ index 24b6bda..3c7ef0c 100644
 +    return slab;
 +}
 +
++uint64_t agxw_uma_aperture_size_bytes(uint64_t total_ram_bytes)
++{
++    const uint64_t align = UINT64_C(64) * 1024u * 1024u;
++    const uint64_t min_bytes = UINT64_C(2) * 1024u * 1024u * 1024u; /* 2 GiB */
++    const uint64_t max_bytes = UINT64_C(16) * 1024u * 1024u * 1024u; /* 16 GiB */
++    uint64_t target = min_bytes;
++
++    if (total_ram_bytes != 0u) {
++        uint64_t three_eighths = (total_ram_bytes / 8u) * 3u +
++                                 ((total_ram_bytes % 8u) * 3u) / 8u;
++        target = three_eighths & ~(align - 1u);
++        if (target < min_bytes)
++            target = min_bytes;
++        if (target > max_bytes)
++            target = max_bytes;
++    }
++    return target;
++}
++
++uint64_t agxw_uma_dedicated_vram_bytes(
++    uint64_t total_ram_bytes, uint64_t aperture_bytes)
++{
++    const uint64_t align = UINT64_C(64) * 1024u * 1024u;
++    const uint64_t min_bytes = UINT64_C(1) * 1024u * 1024u * 1024u; /* 1 GiB */
++    const uint64_t max_bytes = UINT64_C(4) * 1024u * 1024u * 1024u; /* 4 GiB */
++    uint64_t target = min_bytes;
++
++    if (total_ram_bytes != 0u) {
++        target = (total_ram_bytes / 4u) & ~(align - 1u);
++        if (target < min_bytes)
++            target = min_bytes;
++        if (target > max_bytes)
++            target = max_bytes;
++    }
++    if (aperture_bytes != 0u && target > aperture_bytes) {
++        target = aperture_bytes & ~(align - 1u);
++        if (target == 0u)
++            target = aperture_bytes;
++    }
++    return target;
++}
++
 +void agxw_uma_pool_return_slab(
 +    struct agxw_uma_pool *pool,
 +    struct agxw_uma_pool_slab *slab,
@@ -18973,6 +19041,7 @@ index 24b6bda..3c7ef0c 100644
 +    uint32_t *freed_slabs_out)
 +{
 +    struct agxw_uma_pool_chunk *chunk;
++    uint32_t freed = 0u;
 +
 +    if (freed_slabs_out != NULL)
 +        *freed_slabs_out = 0u;
@@ -18997,12 +19066,8 @@ index 24b6bda..3c7ef0c 100644
 +        chunk->pending_free_next = pool->pending_free_head;
 +        pool->pending_free_head = chunk;
 +        pool->pending_free_chunks++;
-+        if (freed_slabs_out != NULL)
-+            *freed_slabs_out = chunk->total_slabs;
-+        return;
-+    }
-+
-+    if (!chunk->on_avail_list) {
++        freed += chunk->total_slabs;
++    } else if (!chunk->on_avail_list) {
 +        if (chunk->in_use_slabs > 0u)
 +            agxw_uma_pool_avail_push_head(pool, chunk);
 +        else
@@ -19011,6 +19076,30 @@ index 24b6bda..3c7ef0c 100644
 +        agxw_uma_pool_avail_unlink(pool, chunk);
 +        agxw_uma_pool_avail_push_tail(pool, chunk);
 +    }
++
++    /* 0.1.895.13 (Wave 11.1): Sweep any already-empty tail chunks once
++     * free_slabs exceeds max_free_slabs so empty 1 MiB NonPaged chunks return
++     * to Windows immediately instead of lingering behind partially-used
++     * chunks. All empty chunks sit contiguously at avail_tail. */
++    while (pool->free_slabs > pool->max_free_slabs &&
++           pool->avail_tail != NULL &&
++           pool->avail_tail->in_use_slabs == 0u) {
++        struct agxw_uma_pool_chunk *tail = pool->avail_tail;
++        agxw_uma_pool_avail_unlink(pool, tail);
++        if (pool->free_slabs >= tail->total_slabs)
++            pool->free_slabs -= tail->total_slabs;
++        else
++            pool->free_slabs = 0u;
++        if (pool->live_chunks > 0u)
++            pool->live_chunks--;
++        tail->pending_free_next = pool->pending_free_head;
++        pool->pending_free_head = tail;
++        pool->pending_free_chunks++;
++        freed += tail->total_slabs;
++    }
++
++    if (freed_slabs_out != NULL)
++        *freed_slabs_out = freed;
 +}
 +
 +void agxw_uma_pool_evict_all_empty(
@@ -19058,10 +19147,10 @@ index 24b6bda..3c7ef0c 100644
 +    return head;
 +}
 diff --git a/drivers/AppleAgxWddm/core/agxw_memory.h b/drivers/AppleAgxWddm/core/agxw_memory.h
-index e2ff071..1af3eec 100644
+index e2ff071..3a72058 100644
 --- a/drivers/AppleAgxWddm/core/agxw_memory.h
 +++ b/drivers/AppleAgxWddm/core/agxw_memory.h
-@@ -187,6 +187,193 @@ struct agxw_standard_ready_facts {
+@@ -187,6 +187,202 @@ struct agxw_standard_ready_facts {
  };
  int agxw_standard_cpu_busy(const struct agxw_standard_ready_facts *facts, int snapshot);
  
@@ -19186,7 +19275,16 @@ index e2ff071..1af3eec 100644
 +#define AGXW_UMA_CHUNK_FALLBACK_BYTES  UINT32_C(262144)  /* 256 KiB -> 15..16 slabs */
 +#define AGXW_UMA_CHUNK_MIN_BYTES       UINT32_C(32768)   /* 32 KiB -> 1..2 slabs */
 +#define AGXW_UMA_SLAB_BYTES            UINT32_C(16384)   /* 16 KiB UAT leaf */
-+#define AGXW_UMA_POOL_MAX_FREE_SLABS   UINT32_C(4096)    /* 64 MiB warm free cache */
++#define AGXW_UMA_POOL_MAX_FREE_SLABS   UINT32_C(1024)    /* 16 MiB warm free cache (Wave 11.1) */
++#define AGXW_UMA_POOL_MAX_PREWARM_SLABS UINT32_C(2048)   /* 32 MiB max single leaf-table prewarm */
++
++/* 0.1.895.13 (Wave 11.1): Pure-UMA dynamic aperture and reporting-only
++ * dedicated VRAM sizing (64 MiB aligned, overflow-safe integer math).
++ *   - Aperture: clamp((total_ram * 3) / 8, 2 GiB, 16 GiB) (~6 GiB on 16 GiB M4)
++ *   - Dedicated VRAM: clamp(total_ram / 4, 1 GiB, 4 GiB), capped by aperture */
++uint64_t agxw_uma_aperture_size_bytes(uint64_t total_ram_bytes);
++uint64_t agxw_uma_dedicated_vram_bytes(
++    uint64_t total_ram_bytes, uint64_t aperture_bytes);
 +
 +struct agxw_uma_chunk_carve {
 +    uint32_t first_offset;
@@ -21976,7 +22074,7 @@ index 0000000..eda3ffd
 +
 +#endif /* AGXW_VSYNC_SCHEDULE_H */
 diff --git a/drivers/AppleAgxWddm/km/AppleAgxWddm.c b/drivers/AppleAgxWddm/km/AppleAgxWddm.c
-index 7009e01..4e1222d 100644
+index 7009e01..c79ae68 100644
 --- a/drivers/AppleAgxWddm/km/AppleAgxWddm.c
 +++ b/drivers/AppleAgxWddm/km/AppleAgxWddm.c
 @@ -13,6 +13,7 @@
@@ -21987,7 +22085,7 @@ index 7009e01..4e1222d 100644
  #if APPLE_DISPLAY_DIRECT_SESSION
  #include "AppleDisplayDirectSessionPlatform.h"
  #endif
-@@ -665,16 +666,40 @@ VOID AgxwMailboxQueueWorker(PAGXW_ADAPTER Adapter)
+@@ -665,36 +666,14 @@ VOID AgxwMailboxQueueWorker(PAGXW_ADAPTER Adapter)
   * Adapter lifecycle
   * ------------------------------------------------------------------------- */
  
@@ -21999,61 +22097,38 @@ index 7009e01..4e1222d 100644
 -static SIZE_T AgxwComputeDynamicApertureSize(PDEVICE_OBJECT PhysicalDeviceObject)
 +/* Query total OS physical memory (PASSIVE/APC only; returns 0 if unavailable). */
 +static UINT64 AgxwQueryTotalPhysicalRamBytes(VOID)
-+{
-+    UINT64 totalBytes = 0u;
-+
-+    if (KeGetCurrentIrql() <= APC_LEVEL) {
-+        PPHYSICAL_MEMORY_RANGE ranges = MmGetPhysicalMemoryRangesEx2(NULL, 0u);
-+        if (ranges != NULL) {
-+            for (SIZE_T i = 0u; ; i++) {
-+                if (ranges[i].BaseAddress.QuadPart == 0 &&
-+                    ranges[i].NumberOfBytes.QuadPart == 0)
-+                    break;
-+                if (ranges[i].NumberOfBytes.QuadPart > 0) {
-+                    UINT64 len = (UINT64)ranges[i].NumberOfBytes.QuadPart;
-+                    if (totalBytes <= UINT64_MAX - len)
-+                        totalBytes += len;
-+                }
-+            }
-+            ExFreePool(ranges);
-+        }
-+    }
-+    return totalBytes;
-+}
-+
-+/* 0.1.895.12 (Wave 11): macOS-style dynamic unified GPU memory aperture sizing.
-+ * Scales Segment 1 (Aperture) to 2/3 of OS physical RAM (~10.6 GiB on 16 GB
-+ * M4 MacBook Air, 64 MiB aligned, clamped [1 GiB, 48 GiB]), with optional
-+ * driver-key override AgxwApertureSizeMb. Zero static RAM carveout. */
-+static SIZE_T AgxwComputeDynamicApertureSize(PDEVICE_OBJECT PhysicalDeviceObject,
-+                                             UINT64 TotalRamBytes)
  {
-     const UINT64 kAlign = UINT64_C(64) * 1024u * 1024u;
-     const UINT64 kMinBytes = (UINT64)AGXW_APERTURE_SEGMENT_SIZE; /* 1 GiB */
+-    const UINT64 kAlign = UINT64_C(64) * 1024u * 1024u;
+-    const UINT64 kMinBytes = (UINT64)AGXW_APERTURE_SEGMENT_SIZE; /* 1 GiB */
 -    const UINT64 kMaxBytes = UINT64_C(12) * 1024u * 1024u * 1024u; /* 12 GiB */
-+    const UINT64 kMaxBytes = UINT64_C(48) * 1024u * 1024u * 1024u; /* 48 GiB */
-     UINT64 target = kMinBytes;
-     ULONG overrideMb = 0u;
+-    UINT64 target = kMinBytes;
+-    ULONG overrideMb = 0u;
+-
+-    if (PhysicalDeviceObject != NULL &&
+-        AgxwReadDriverKeyDword(PhysicalDeviceObject, L"AgxwApertureSizeMb",
+-                               &overrideMb) &&
+-        overrideMb != 0u) {
+-        UINT64 req = (UINT64)overrideMb * 1024u * 1024u;
+-        req &= ~(kAlign - 1u);
+-        if (req < kMinBytes)
+-            req = kMinBytes;
+-        if (req > kMaxBytes)
+-            req = kMaxBytes;
+-        return (SIZE_T)req;
+-    }
++    UINT64 totalBytes = 0u;
  
-@@ -691,44 +716,34 @@ static SIZE_T AgxwComputeDynamicApertureSize(PDEVICE_OBJECT PhysicalDeviceObject
-         return (SIZE_T)req;
-     }
- 
--    if (KeGetCurrentIrql() <= APC_LEVEL) {
--        PPHYSICAL_MEMORY_RANGE ranges = MmGetPhysicalMemoryRangesEx2(NULL, 0u);
--        if (ranges != NULL) {
+     if (KeGetCurrentIrql() <= APC_LEVEL) {
+         PPHYSICAL_MEMORY_RANGE ranges = MmGetPhysicalMemoryRangesEx2(NULL, 0u);
+         if (ranges != NULL) {
 -            UINT64 totalBytes = 0u;
--            for (SIZE_T i = 0u; ; i++) {
--                if (ranges[i].BaseAddress.QuadPart == 0 &&
--                    ranges[i].NumberOfBytes.QuadPart == 0)
--                    break;
--                if (ranges[i].NumberOfBytes.QuadPart > 0) {
--                    UINT64 len = (UINT64)ranges[i].NumberOfBytes.QuadPart;
--                    if (totalBytes <= UINT64_MAX - len)
--                        totalBytes += len;
--                }
--            }
--            ExFreePool(ranges);
+             for (SIZE_T i = 0u; ; i++) {
+                 if (ranges[i].BaseAddress.QuadPart == 0 &&
+                     ranges[i].NumberOfBytes.QuadPart == 0)
+@@ -706,29 +685,53 @@ static SIZE_T AgxwComputeDynamicApertureSize(PDEVICE_OBJECT PhysicalDeviceObject
+                 }
+             }
+             ExFreePool(ranges);
 -            if (totalBytes >= kMinBytes * 2u) {
 -                target = (totalBytes / 2u) & ~(kAlign - 1u);
 -                if (target < kMinBytes)
@@ -22061,17 +22136,39 @@ index 7009e01..4e1222d 100644
 -                if (target > kMaxBytes)
 -                    target = kMaxBytes;
 -            }
--        }
-+    if (TotalRamBytes >= kMinBytes) {
-+        UINT64 twoThirds = (TotalRamBytes / 3u) * 2u +
-+                           ((TotalRamBytes % 3u) * 2u) / 3u;
-+        target = twoThirds & ~(kAlign - 1u);
-+        if (target < kMinBytes)
-+            target = kMinBytes;
-+        if (target > kMaxBytes)
-+            target = kMaxBytes;
+         }
      }
-     return (SIZE_T)target;
+-    return (SIZE_T)target;
++    return totalBytes;
++}
++
++/* 0.1.895.13 (Wave 11.1): Pure-UMA dynamic unified GPU memory aperture sizing.
++ * Scales Segment 1 (Aperture) to (totalRam * 3) / 8 (64 MiB aligned, clamped
++ * [2 GiB, 16 GiB] -> ~6 GiB on 16 GiB M4 MBA, cutting AperturePagePfns +
++ * ApertureRevokeFrames NonPaged Pool from ~44.6 MiB to ~24 MiB), with optional
++ * driver-key override AgxwApertureSizeMb. Zero static RAM carveout. */
++static SIZE_T AgxwComputeDynamicApertureSize(PDEVICE_OBJECT PhysicalDeviceObject,
++                                             UINT64 TotalRamBytes)
++{
++    const UINT64 kAlign = UINT64_C(64) * 1024u * 1024u;
++    const UINT64 kOverrideMinBytes = (UINT64)AGXW_APERTURE_SEGMENT_SIZE; /* 1 GiB */
++    const UINT64 kOverrideMaxBytes = UINT64_C(48) * 1024u * 1024u * 1024u; /* 48 GiB */
++    ULONG overrideMb = 0u;
++
++    if (PhysicalDeviceObject != NULL &&
++        AgxwReadDriverKeyDword(PhysicalDeviceObject, L"AgxwApertureSizeMb",
++                               &overrideMb) &&
++        overrideMb != 0u) {
++        UINT64 req = (UINT64)overrideMb * 1024u * 1024u;
++        req &= ~(kAlign - 1u);
++        if (req < kOverrideMinBytes)
++            req = kOverrideMinBytes;
++        if (req > kOverrideMaxBytes)
++            req = kOverrideMaxBytes;
++        return (SIZE_T)req;
++    }
++
++    return (SIZE_T)agxw_uma_aperture_size_bytes(TotalRamBytes);
  }
  
 -/* Pure UMA dedicated VRAM reporting size for Segment 2 (reporting-only,
@@ -22081,13 +22178,13 @@ index 7009e01..4e1222d 100644
 - * / No GPU installed", and legacy games/tools expect non-zero VRAM. Default
 - * 512 MiB; override via driver-key DWORD AgxwUmaDedicatedVramMb (0 disables). */
 -static SIZE_T AgxwComputeUmaDedicatedVramSize(PDEVICE_OBJECT PhysicalDeviceObject)
-+/* 0.1.895.12 (Wave 11): Pure UMA dedicated VRAM reporting size for Segment 2
++/* 0.1.895.13 (Wave 11.1): Pure-UMA dedicated VRAM reporting size for Segment 2
 + * (reporting-only: PopulatedFromSystemMemory=0, CpuVisible=0, CommitLimit=0,
 + * LocalBudgetGroup=1, zero physical RAM reserved). Scales dynamically to
-+ * clamp(totalRam / 2, 2 GiB, 16 GiB) (64 MiB aligned, capped by ApertureSegmentSize
-+ * -> ~8 GiB on 16 GB M4 MBA) so DXGI, Dota 2, CS2, UE5, and Windows Settings see
-+ * realistic unified VRAM. Override via driver-key DWORD AgxwUmaDedicatedVramMb
-+ * (0 disables Segment 2). */
++ * clamp(totalRam / 4, 1 GiB, 4 GiB) (64 MiB aligned, capped by ApertureSegmentSize
++ * -> ~4 GiB on 16 GiB M4 MBA) so games pass 4 GiB VRAM checks without triggering
++ * 14.5 GiB texture-streaming bloat. Override via driver-key DWORD
++ * AgxwUmaDedicatedVramMb (0 disables Segment 2). */
 +static SIZE_T AgxwComputeUmaDedicatedVramSize(PDEVICE_OBJECT PhysicalDeviceObject,
 +                                              UINT64 TotalRamBytes,
 +                                              SIZE_T ApertureSegmentSize)
@@ -22095,45 +22192,33 @@ index 7009e01..4e1222d 100644
 -    const UINT64 kDefaultBytes = UINT64_C(512) * 1024u * 1024u;
 -    const UINT64 kMinBytes = UINT64_C(64) * 1024u * 1024u;
 -    const UINT64 kMaxBytes = UINT64_C(4096) * 1024u * 1024u;
-+    const UINT64 kAlign = UINT64_C(64) * 1024u * 1024u;
 +    const UINT64 kOverrideMinBytes = UINT64_C(64) * 1024u * 1024u;
-+    const UINT64 kDefaultMinBytes = UINT64_C(2) * 1024u * 1024u * 1024u; /* 2 GiB */
-+    const UINT64 kMaxBytes = UINT64_C(16) * 1024u * 1024u * 1024u; /* 16 GiB */
-+    UINT64 target = kDefaultMinBytes;
++    const UINT64 kOverrideMaxBytes = UINT64_C(16) * 1024u * 1024u * 1024u; /* 16 GiB */
      ULONG overrideMb = 0u;
  
      if (PhysicalDeviceObject != NULL &&
-@@ -739,13 +754,26 @@ static SIZE_T AgxwComputeUmaDedicatedVramSize(PDEVICE_OBJECT PhysicalDeviceObjec
+@@ -739,13 +742,15 @@ static SIZE_T AgxwComputeUmaDedicatedVramSize(PDEVICE_OBJECT PhysicalDeviceObjec
              return 0u;
          req = (UINT64)overrideMb * 1024u * 1024u;
          req &= ~((UINT64)AGXW_WDDM_LARGE_PAGE_SIZE - 1u);
 -        if (req < kMinBytes)
 -            req = kMinBytes;
+-        if (req > kMaxBytes)
+-            req = kMaxBytes;
 +        if (req < kOverrideMinBytes)
 +            req = kOverrideMinBytes;
-         if (req > kMaxBytes)
-             req = kMaxBytes;
++        if (req > kOverrideMaxBytes)
++            req = kOverrideMaxBytes;
          return (SIZE_T)req;
      }
 -    return (SIZE_T)kDefaultBytes;
 +
-+    if (TotalRamBytes != 0u) {
-+        target = (TotalRamBytes / 2u) & ~(kAlign - 1u);
-+        if (target < kDefaultMinBytes)
-+            target = kDefaultMinBytes;
-+        if (target > kMaxBytes)
-+            target = kMaxBytes;
-+    }
-+    if (ApertureSegmentSize != 0u && target > (UINT64)ApertureSegmentSize) {
-+        target = (UINT64)ApertureSegmentSize & ~(kAlign - 1u);
-+        if (target == 0u)
-+            target = (UINT64)ApertureSegmentSize;
-+    }
-+    return (SIZE_T)target;
++    return (SIZE_T)agxw_uma_dedicated_vram_bytes(
++        TotalRamBytes, (UINT64)ApertureSegmentSize);
  }
  
  static VOID AgxwWriteHardwareInfoString(_In_ HANDLE Key,
-@@ -792,6 +820,15 @@ static VOID AgxwPublishHardwareInformation(_In_ const AGXW_ADAPTER *Adapter)
+@@ -792,6 +797,15 @@ static VOID AgxwPublishHardwareInformation(_In_ const AGXW_ADAPTER *Adapter)
      } else if (profileId == AGXW_PROFILE_J516C) {
          adapterString = L"Apple M3 Max GPU";
          chipType = L"Apple M3 Max (G15C)";
@@ -22149,7 +22234,7 @@ index 7009e01..4e1222d 100644
      }
  
      if (AgxwG17LocalPoolReady(Adapter)) {
-@@ -866,12 +903,18 @@ static NTSTATUS AgxwAddDevice(const PDEVICE_OBJECT PhysicalDeviceObject,
+@@ -866,12 +880,17 @@ static NTSTATUS AgxwAddDevice(const PDEVICE_OBJECT PhysicalDeviceObject,
      }
      adapter->DisplayInitialized = TRUE;
      AgxwInitializeDisplayFlip(adapter);
@@ -22159,10 +22244,9 @@ index 7009e01..4e1222d 100644
 -        AgxwComputeDynamicApertureSize(PhysicalDeviceObject);
 -    adapter->UmaDedicatedVramSize =
 -        AgxwComputeUmaDedicatedVramSize(PhysicalDeviceObject);
-+    /* Publish a dynamic unified GPU memory aperture scaled to 2/3 of OS RAM
-+     * (clamped [1 GiB, 48 GiB]) and dynamic UMA dedicated VRAM reporting
-+     * scaled to 1/2 of OS RAM (clamped [2 GiB, 16 GiB]) from the first
-+     * capability query. */
++    /* Publish a Pure-UMA unified GPU memory aperture scaled to (3/8) of OS RAM
++     * (clamped [2 GiB, 16 GiB]) and reporting-only UMA dedicated VRAM scaled to
++     * (1/4) of OS RAM (clamped [1 GiB, 4 GiB]) from the first capability query. */
 +    {
 +        const UINT64 totalRamBytes = AgxwQueryTotalPhysicalRamBytes();
 +        adapter->ApertureSegmentSize =
@@ -22174,7 +22258,7 @@ index 7009e01..4e1222d 100644
      /* Diagnostics are opt-in. Keep the pre-StartDevice window off too: full
       * capture materially perturbs DWM timing and is not correctness state. */
      adapter->TunableDiagnosticsLevel = (LONG)AGXW_DIAG_LEVEL_OFF;
-@@ -910,6 +953,7 @@ static NTSTATUS AgxwAddDevice(const PDEVICE_OBJECT PhysicalDeviceObject,
+@@ -910,6 +929,7 @@ static NTSTATUS AgxwAddDevice(const PDEVICE_OBJECT PhysicalDeviceObject,
      adapter->DxgkInterruptSynchronizeOwner = 0;
      ExInitializeFastMutex(&adapter->DxgkInterruptSynchronizeMutex);
      AgxwCompletionInitializeDeferred(adapter);
@@ -22182,7 +22266,7 @@ index 7009e01..4e1222d 100644
      AgxwSubmitFenceDependencyInitialize(adapter);
      agxw_completion_store_init(&adapter->CompletionStore);
      agxw_hardware_state_init(&adapter->HardwareState);
-@@ -1557,7 +1601,7 @@ static VOID AgxwUnifiedRecordFirstDrawState(PAGXW_ADAPTER adapter)
+@@ -1557,7 +1577,7 @@ static VOID AgxwUnifiedRecordFirstDrawState(PAGXW_ADAPTER adapter)
  #if APPLE_DISPLAY_DIRECT_SESSION
  static BOOLEAN AgxwHasDcpInterrupt(const AGXW_ADAPTER *Adapter)
  {
@@ -22191,7 +22275,7 @@ index 7009e01..4e1222d 100644
          return FALSE;
      return AgxwIsJ516cUnifiedOwner(Adapter)
          ? (Adapter->J813InterruptCount >= 2u)
-@@ -1566,7 +1610,7 @@ static BOOLEAN AgxwHasDcpInterrupt(const AGXW_ADAPTER *Adapter)
+@@ -1566,7 +1586,7 @@ static BOOLEAN AgxwHasDcpInterrupt(const AGXW_ADAPTER *Adapter)
  
  static ULONG AgxwDcpSyncMsg(const AGXW_ADAPTER *Adapter)
  {
@@ -22200,7 +22284,7 @@ index 7009e01..4e1222d 100644
          return 0u;
      if (AgxwIsJ516cUnifiedOwner(Adapter))
          return Adapter->J813InterruptCount >= 2u ? 1u : 0u;
-@@ -1679,13 +1723,26 @@ static NTSTATUS AgxwG17BackendStart(PAGXW_ADAPTER adapter,
+@@ -1679,13 +1699,26 @@ static NTSTATUS AgxwG17BackendStart(PAGXW_ADAPTER adapter,
          }
  #if APPLE_DISPLAY_DIRECT_SESSION
          /* Pre-arm DCP mailbox DIRQL SPSC ring when ACPI exposes DCP IRQ
@@ -22232,7 +22316,7 @@ index 7009e01..4e1222d 100644
              status = AppleDisplayDirectIrqPrepareEx(
                  dcpBoard, AgxwUnifiedDcpSyncExec, adapter);
              if (!NT_SUCCESS(status)) {
-@@ -1753,6 +1810,7 @@ static NTSTATUS AgxwG17BackendStart(PAGXW_ADAPTER adapter,
+@@ -1753,6 +1786,7 @@ static NTSTATUS AgxwG17BackendStart(PAGXW_ADAPTER adapter,
      if (Unified) {
          /* Use the admitted embedded inventory. The independent DCP platform
           * consumes its own one-shot session arm; no G14 resource or IRQ path. */
@@ -22240,7 +22324,7 @@ index 7009e01..4e1222d 100644
          status = AppleDisplayLibraryStartDevice(&adapter->Display,
              &adapter->DxgkStartInfo, &adapter->DxgkInterface,
              &displaySources, &displayChildren);
-@@ -1762,15 +1820,27 @@ static NTSTATUS AgxwG17BackendStart(PAGXW_ADAPTER adapter,
+@@ -1762,15 +1796,27 @@ static NTSTATUS AgxwG17BackendStart(PAGXW_ADAPTER adapter,
              AGXW_DIAG_PERSIST_LIFECYCLE);
          if (NT_SUCCESS(status) &&
              (displaySources != APPLE_DISPLAY_VIDPN_SOURCE_COUNT ||
@@ -22269,7 +22353,7 @@ index 7009e01..4e1222d 100644
              AgxwG17IrqSilence(adapter);
              (VOID)InterlockedExchange(&adapter->SubmitStopping, 1);
              AgxwLifecycleRecordStartFailure(adapter, status);
-@@ -1820,6 +1890,7 @@ static NTSTATUS AgxwG17BackendStart(PAGXW_ADAPTER adapter,
+@@ -1820,6 +1866,7 @@ static NTSTATUS AgxwG17BackendStart(PAGXW_ADAPTER adapter,
       * the lift the first JOB_OPEN can happen, so the prewarm runs. */
      if (!Unified || adapter->J813FirstDrawLift)
          AgxwG17SessionStartPrewarm(adapter);
@@ -22277,7 +22361,7 @@ index 7009e01..4e1222d 100644
      AgxwPublishHardwareInformation(adapter);
      *NumberOfVideoPresentSources = Unified ? displaySources : 0;
      *NumberOfChildren = Unified ? displayChildren : 0;
-@@ -1864,7 +1935,12 @@ static NTSTATUS AgxwStartDevice(const PVOID MiniportDeviceContext,
+@@ -1864,7 +1911,12 @@ static NTSTATUS AgxwStartDevice(const PVOID MiniportDeviceContext,
       */
      if (AgxwReadStartMode(adapter->PhysicalDeviceObject) == AGXW_START_MODE_FULL) {
          BOOLEAN unified = FALSE;
@@ -22291,7 +22375,7 @@ index 7009e01..4e1222d 100644
          if (!NT_SUCCESS(unifiedStatus)) return unifiedStatus;
          if (unified) return AgxwG17BackendStart(adapter, DxgkStartInfo, DxgkInterface,
              NumberOfVideoPresentSources, NumberOfChildren, TRUE);
-@@ -2208,7 +2284,20 @@ static NTSTATUS AgxwStartDevice(const PVOID MiniportDeviceContext,
+@@ -2208,7 +2260,20 @@ static NTSTATUS AgxwStartDevice(const PVOID MiniportDeviceContext,
           * embedded AppleDisplay state machine acquires the panel and exposes
           * its one source/child.  No second hardware consumer exists. */
          if (!adapter->ResourceInventory.unified_display_present) {
@@ -22313,7 +22397,7 @@ index 7009e01..4e1222d 100644
          } else {
              displayStatus = AppleDisplayLibrarySetResourceInventory(
                  &adapter->Display, &adapter->ResourceInventory.display);
-@@ -2247,7 +2336,9 @@ static NTSTATUS AgxwStartDevice(const PVOID MiniportDeviceContext,
+@@ -2247,7 +2312,9 @@ static NTSTATUS AgxwStartDevice(const PVOID MiniportDeviceContext,
          }
          if (NT_SUCCESS(displayStatus) &&
              (displaySources != APPLE_DISPLAY_VIDPN_SOURCE_COUNT ||
@@ -22324,7 +22408,7 @@ index 7009e01..4e1222d 100644
              displayStatus = STATUS_DEVICE_CONFIGURATION_ERROR;
          }
          if (!NT_SUCCESS(displayStatus)) {
-@@ -2301,7 +2392,9 @@ static NTSTATUS AgxwStartDevice(const PVOID MiniportDeviceContext,
+@@ -2301,7 +2368,9 @@ static NTSTATUS AgxwStartDevice(const PVOID MiniportDeviceContext,
           * display's own PASSIVE reader, which is still finishing its start:
           * measured on 0.1.732 as STATUS_DEVICE_NOT_READY out of the display
           * start admission stage and CM_PROB_FAILED_POST_START on the devnode. */
@@ -22335,7 +22419,7 @@ index 7009e01..4e1222d 100644
          adapter->Started = TRUE;
          if (!retainedRestart) {
              (VOID)InterlockedExchange(
-@@ -2390,6 +2483,7 @@ static NTSTATUS AgxwStartDevice(const PVOID MiniportDeviceContext,
+@@ -2390,6 +2459,7 @@ static NTSTATUS AgxwStartDevice(const PVOID MiniportDeviceContext,
          }
          *NumberOfVideoPresentSources = displaySources;
          *NumberOfChildren = displayChildren;
@@ -22343,7 +22427,7 @@ index 7009e01..4e1222d 100644
          AgxwPublishHardwareInformation(adapter);
          adapter->Probe.start_completed = 1;
          agxw_full_start_result_capture(
-@@ -2913,6 +3007,7 @@ static NTSTATUS AgxwStopUnified(PAGXW_ADAPTER Adapter, BOOLEAN ReleasePost,
+@@ -2913,6 +2983,7 @@ static NTSTATUS AgxwStopUnified(PAGXW_ADAPTER Adapter, BOOLEAN ReleasePost,
      }
      status = AgxwCloseAndDrainSubmissions(Adapter);
      if (!NT_SUCCESS(status)) goto Done;
@@ -22351,7 +22435,7 @@ index 7009e01..4e1222d 100644
      if (Adapter->J813UnifiedStopStage == 0u) {
          /* Keep the normal service pump alive while accepted work retires.
           * Stage B 3a: 10 s on the interrupt clock, 5 ms steps, DeviceLock
-@@ -3097,6 +3192,7 @@ static VOID AgxwUnifiedKeepAndCancelCallbacks(PAGXW_ADAPTER Adapter, BOOLEAN Wai
+@@ -3097,6 +3168,7 @@ static VOID AgxwUnifiedKeepAndCancelCallbacks(PAGXW_ADAPTER Adapter, BOOLEAN Wai
      if (!AgxwCompletionCancelDeferred(Adapter))
          (VOID)InterlockedExchange(&Adapter->LifecycleRestartStatus, (LONG)STATUS_DEVICE_BUSY);
      AgxwG17RenderStopThermal(Adapter);
@@ -22359,7 +22443,7 @@ index 7009e01..4e1222d 100644
      AgxwDisplayQuiesceSnapshotTelemetry(Adapter, FALSE);
      if (WaitVsyncWorker) {
          PEX_TIMER schedTimer = (PEX_TIMER)InterlockedExchangePointer(
-@@ -3143,6 +3239,7 @@ static NTSTATUS AgxwStopDevice(const PVOID MiniportDeviceContext)
+@@ -3143,6 +3215,7 @@ static NTSTATUS AgxwStopDevice(const PVOID MiniportDeviceContext)
          AgxwReopenSubmissionsAfterReversibleStopFailure(adapter);
          return status;
      }
@@ -22367,7 +22451,7 @@ index 7009e01..4e1222d 100644
      if (adapter != NULL && adapter->DisplayStarted) {
          status = AppleDisplayLibraryStopDevice(&adapter->Display);
          if (!NT_SUCCESS(status)) {
-@@ -3272,6 +3369,7 @@ static NTSTATUS AgxwRemoveDevice(const PVOID MiniportDeviceContext)
+@@ -3272,6 +3345,7 @@ static NTSTATUS AgxwRemoveDevice(const PVOID MiniportDeviceContext)
      /* G17 render (A7): the job-memory prewarm journals through this adapter;
       * it must be done with it before the adapter is freed below. */
      AgxwG17RenderStopThermal(adapter);
@@ -22375,7 +22459,7 @@ index 7009e01..4e1222d 100644
      if (!AgxwG17SessionPrewarmQuiesce(adapter) || !AgxwCompletionCancelDeferred(adapter))
      {
          KeEnterCriticalRegion();
-@@ -3403,6 +3501,7 @@ static BOOLEAN AgxwInterruptRoutine(const PVOID MiniportDeviceContext,
+@@ -3403,6 +3477,7 @@ static BOOLEAN AgxwInterruptRoutine(const PVOID MiniportDeviceContext,
      if (MessageNumber != 0u)
          AppleDisplayLibraryObserveIsrDelivery();
      if (adapter->DisplayStarted &&
@@ -22383,7 +22467,7 @@ index 7009e01..4e1222d 100644
          AppleDisplayLibraryInterruptRoutine(
              &adapter->Display, MessageNumber)) {
          claimed = TRUE;
-@@ -5051,16 +5150,20 @@ static NTSTATUS AgxwQueryDependentEngineGroup(
+@@ -5051,16 +5126,20 @@ static NTSTATUS AgxwQueryDependentEngineGroup(
      const HANDLE hAdapter,
      DXGKARG_QUERYDEPENDENTENGINEGROUP *pQueryDependentEngineGroup)
  {
@@ -22402,17 +22486,17 @@ index 7009e01..4e1222d 100644
 -            UINT32_C(1) << AGXW_NODE_3D;
 +    if (pQueryDependentEngineGroup == NULL) {
 +        return STATUS_INVALID_PARAMETER;
-     }
++    }
 +    if (pQueryDependentEngineGroup->NodeOrdinal >= AGXW_NODE_COUNT ||
 +        pQueryDependentEngineGroup->EngineOrdinal != 0u) {
 +        return STATUS_INVALID_PARAMETER;
-+    }
+     }
 +    pQueryDependentEngineGroup->DependentNodeOrdinalMask =
 +        UINT64_C(1) << pQueryDependentEngineGroup->NodeOrdinal;
      return STATUS_SUCCESS;
  }
  
-@@ -5203,22 +5306,40 @@ static NTSTATUS AgxwGetNodeMetadata(const PVOID hAdapter, UINT NodeOrdinal,
+@@ -5203,22 +5282,40 @@ static NTSTATUS AgxwGetNodeMetadata(const PVOID hAdapter, UINT NodeOrdinal,
      }
      AGXW_UNUSED(hAdapter);
  
@@ -22466,7 +22550,7 @@ index 7009e01..4e1222d 100644
  }
  
  _Use_decl_annotations_
-@@ -5228,7 +5349,11 @@ static NTSTATUS AgxwQueryEngineStatus(const PVOID hAdapter,
+@@ -5228,7 +5325,11 @@ static NTSTATUS AgxwQueryEngineStatus(const PVOID hAdapter,
      PAGXW_ADAPTER adapter = (PAGXW_ADAPTER)hAdapter;
      BOOLEAN responsive = FALSE;
  
@@ -22479,7 +22563,7 @@ index 7009e01..4e1222d 100644
          adapter->HardwarePrepared && adapter->FirmwareBooted &&
          adapter->RtkitInitialized && adapter->AscCpuStarted &&
          adapter->FirmwareState.recovery_required == 0u &&
-@@ -5614,6 +5739,7 @@ static NTSTATUS AgxwStopDeviceAndReleasePostDisplayOwnership(
+@@ -5614,6 +5715,7 @@ static NTSTATUS AgxwStopDeviceAndReleasePostDisplayOwnership(
          AgxwReopenSubmissionsAfterReversibleStopFailure(adapter);
          return status;
      }
@@ -22487,7 +22571,7 @@ index 7009e01..4e1222d 100644
      status = AppleDisplayLibraryStopDeviceAndReleasePostDisplayOwnership(
          &adapter->Display, TargetId, DisplayInfo);
      if (NT_SUCCESS(status)) {
-@@ -5687,6 +5813,7 @@ NTSTATUS DriverEntry(PDRIVER_OBJECT DriverObject, PUNICODE_STRING RegistryPath)
+@@ -5687,6 +5789,7 @@ NTSTATUS DriverEntry(PDRIVER_OBJECT DriverObject, PUNICODE_STRING RegistryPath)
      }
      AgxwDriverObject = DriverObject;
      AgxwDriverEntryBreadcrumb(RegistryPath, 1u, STATUS_SUCCESS);
@@ -23174,7 +23258,7 @@ index b35584a..24f64e0 100644
   * records the fence as the newest that entered and returns the value before
   * it (the fence's predecessor, with AGXW_SUBMIT_FENCE_VALID). */
 diff --git a/drivers/AppleAgxWddm/km/AppleAgxWddmCaps.c b/drivers/AppleAgxWddm/km/AppleAgxWddmCaps.c
-index 73d455d..a916f21 100644
+index 73d455d..96ee6ff 100644
 --- a/drivers/AppleAgxWddm/km/AppleAgxWddmCaps.c
 +++ b/drivers/AppleAgxWddm/km/AppleAgxWddmCaps.c
 @@ -130,7 +130,7 @@ static NTSTATUS AgxwQueryDriverCaps(PAGXW_ADAPTER Adapter,
@@ -23215,7 +23299,44 @@ index 73d455d..a916f21 100644
  
      /* DXGK_PRESENTATIONCAPS dimensions are 2^(shift + 11).  Leaving this
       * structure zero advertised a 2048x2048 ceiling, smaller than the native
-@@ -667,35 +670,61 @@ static NTSTATUS AgxwQueryUnifiedRuntime(PAGXW_ADAPTER Adapter,
+@@ -540,19 +543,23 @@ static NTSTATUS AgxwQuerySegment4(PAGXW_ADAPTER Adapter,
+         seg->Size = Adapter->ApertureSegmentSize;
+         seg->CommitLimit = Adapter->ApertureSegmentSize;
+         if (segmentCount == 1u || g17UmaReportedLocal) {
+-            /* Pure Dynamic UMA (zero static firmware VRAM carveout).
+-             * Classify the unified aperture as LocalBudgetGroup so DXGI/games
+-             * retain the full dynamic ~50%-RAM UMA budget. When
+-             * UmaDedicatedVramSize != 0, also publish a reporting-only local
+-             * memory Segment 2 (Aperture=0, CpuVisible=0,
+-             * PopulatedFromSystemMemory=0, LocalBudgetGroup=1): dxgmms2 skips
+-             * physical RAM allocation, keeps the dynamic UMA local budget group
+-             * (HasNonLocalBudgetGroup remains 0), and reports non-zero
+-             * DedicatedVideoMemory so Windows Settings -> System -> About,
+-             * dxdiag, and DXGI apps recognize the GPU. All allocations remain
+-             * restricted to Segment 1 while !AgxwG17LocalPoolReady(Adapter). */
+-            seg->Flags.LocalBudgetGroup = 1;
+-            seg->Flags.NonLocalBudgetGroup = 0;
++            /* 0.1.895.13 (Wave 11.1): Pure Dynamic UMA (zero static firmware
++             * VRAM carveout).
++             * - Single-segment Pure UMA (UmaDedicatedVramSize == 0): classify
++             *   Segment 1 (Aperture) in LocalBudgetGroup so DXGI/games see the
++             *   full dynamic aperture budget.
++             * - Reporting-only Segment 2 active (g17UmaReportedLocal == TRUE):
++             *   classify Segment 1 (Aperture=1) in NonLocalBudgetGroup=1
++             *   (LocalBudgetGroup=0, standard WDDM 2.1 shared/non-local budget
++             *   group) and Segment 2 (Aperture=0, CpuVisible=0,
++             *   PopulatedFromSystemMemory=0, CommitLimit=0) in
++             *   LocalBudgetGroup=1. Putting both segments in LocalBudgetGroup
++             *   caused dxgmms2 to sum Segment 1 + Segment 2 into a single
++             *   ~14.5 GiB local budget on a 16 GiB MacBook Air. All allocations
++             *   remain strictly restricted to Segment 1 while
++             *   !AgxwG17LocalPoolReady(Adapter). */
++            seg->Flags.LocalBudgetGroup = g17UmaReportedLocal ? 0 : 1;
++            seg->Flags.NonLocalBudgetGroup = g17UmaReportedLocal ? 1 : 0;
+             /* No scanout on the render-only adapter (Basic Display keeps it);
+              * unified J813/J516c still owns scanout in Pure UMA. */
+             seg->Flags.DirectFlip = AgxwIsUnifiedOwner(Adapter) ? 1 : 0;
+@@ -667,35 +674,61 @@ static NTSTATUS AgxwQueryUnifiedRuntime(PAGXW_ADAPTER Adapter,
      struct agxw_unified_runtime_capabilities *Output)
  {
      BOOLEAN isJ516c;
@@ -23294,7 +23415,7 @@ index 73d455d..a916f21 100644
          return STATUS_DEVICE_NOT_READY;
      if (Adapter->Identity.magic != AGXW_ADAPTER_IDENTITY_MAGIC ||
          Adapter->Identity.version != AGXW_ADAPTER_IDENTITY_VERSION ||
-@@ -4329,8 +4358,9 @@ static NTSTATUS AgxwQueryPhysicalAdapterCaps(
+@@ -4329,8 +4362,9 @@ static NTSTATUS AgxwQueryPhysicalAdapterCaps(
      caps = (DXGK_PHYSICALADAPTERCAPS *)Query->pOutputData;
      RtlZeroMemory(caps, Query->OutputDataSize);
  
@@ -23306,7 +23427,7 @@ index 73d455d..a916f21 100644
       * DXGKRNL_INTERFACE at StartDevice; synthesising any other handle would
       * break VidMm's physical-adapter identity. */
      caps->NumExecutionNodes = (WORD)AGXW_NODE_COUNT;
-@@ -4388,12 +4418,26 @@ static NTSTATUS AgxwQueryNodePerfData(
+@@ -4388,12 +4422,26 @@ static NTSTATUS AgxwQueryNodePerfData(
  {
      struct agxw_node_perfdata_wire *data;
      struct agxw_g17_perf_snapshot perf;
@@ -23333,7 +23454,7 @@ index 73d455d..a916f21 100644
      if (AgxwUsesAgx3Backend(Adapter) && AgxwG17SessionReadPerf(Adapter, &perf)) {
          data->Frequency = (ULONGLONG)perf.freq_mhz * 1000000ULL;
          data->MaxFrequency = (ULONGLONG)(perf.max_freq_mhz ? perf.max_freq_mhz : 1578u) * 1000000ULL;
-@@ -4448,8 +4492,13 @@ static NTSTATUS AgxwQueryAdapterPerfDataCaps(
+@@ -4448,8 +4496,13 @@ static NTSTATUS AgxwQueryAdapterPerfDataCaps(
  {
      struct agxw_adapter_perfdata_caps_wire *caps;
  
@@ -32630,7 +32751,7 @@ index 4c0e03c..4573727 100644
                  goto exit;
              }
 diff --git a/drivers/AppleAgxWddm/km/AppleAgxWddmMemoryInternal.h b/drivers/AppleAgxWddm/km/AppleAgxWddmMemoryInternal.h
-index 68dabbd..f3115f6 100644
+index 68dabbd..d13d076 100644
 --- a/drivers/AppleAgxWddm/km/AppleAgxWddmMemoryInternal.h
 +++ b/drivers/AppleAgxWddm/km/AppleAgxWddmMemoryInternal.h
 @@ -106,6 +106,21 @@ struct _AGXW_ALLOCATION {
@@ -32724,14 +32845,16 @@ index 68dabbd..f3115f6 100644
      AGXW_ALLOCATION_FALLBACK_RECORD Records[ANYSIZE_ARRAY];
  } AGXW_ALLOCATION_FALLBACK_BLOCK,
      *PAGXW_ALLOCATION_FALLBACK_BLOCK;
-@@ -269,6 +318,7 @@ struct agxw_aperture_resolve_diag {
+@@ -269,7 +318,8 @@ struct agxw_aperture_resolve_diag {
  #include "agxw_unified_snapshot_copy.h" /* the pool keeps fix (b)'s copy record */
  #include "agxw_unified_snapshot_slot.h" /* and U1a's slot record */
  #include "agxw_unified_refill_origin.h" /* and the origin counter's record */
+-#define AGXW_G17_PRIMARY_PAGES_J813 8192u
 +#include "agxw_gop_blit.h" /* 0.1.882 GOP-fallback blit policy */
- #define AGXW_G17_PRIMARY_PAGES_J813 8192u
++#define AGXW_G17_PRIMARY_PAGES_J813 8192u /* 128 MiB: fits J813 + M4 G16G (6x 2880x1864x4 primaries) */
  #define AGXW_G17_PRIMARY_PAGES_J516C 24576u /* 384 MiB: fits DWM + fullscreen 3456x2234 games */
  #define AGXW_G17_PRIMARY_PAGES_MAX AGXW_G17_PRIMARY_PAGES_J516C
+ #define AGXW_G17_PRIMARY_CHUNK_PAGES 256u
 @@ -361,6 +411,7 @@ typedef struct _AGXW_G17_PRIMARY_POOL {
      /* Parallel snapshot copy helpers (7 helpers + caller = 8 threads on
       * high-core-count Apple Silicon, e.g. M3 Max 16c @ 3456x2234 120 Hz). */
@@ -32860,7 +32983,7 @@ index 68dabbd..f3115f6 100644
  
  #endif /* APPLE_AGX_WDDM_MEMORY_INTERNAL_H */
 diff --git a/drivers/AppleAgxWddm/km/AppleAgxWddmMemoryPool.c b/drivers/AppleAgxWddm/km/AppleAgxWddmMemoryPool.c
-index 9802bb1..afe53f6 100644
+index 9802bb1..2452a5c 100644
 --- a/drivers/AppleAgxWddm/km/AppleAgxWddmMemoryPool.c
 +++ b/drivers/AppleAgxWddm/km/AppleAgxWddmMemoryPool.c
 @@ -48,10 +48,10 @@ static BOOLEAN AgxwBackingPoolCacheClass(
@@ -33182,7 +33305,7 @@ index 9802bb1..afe53f6 100644
  NTSTATUS AgxwG17InitializePrimaryPool(PAGXW_ADAPTER Adapter)
  {
      AGXW_G17_PRIMARY_POOL *pool;
-@@ -1338,11 +1505,58 @@ NTSTATUS AgxwG17InitializePrimaryPool(PAGXW_ADAPTER Adapter)
+@@ -1338,11 +1505,62 @@ NTSTATUS AgxwG17InitializePrimaryPool(PAGXW_ADAPTER Adapter)
          return STATUS_INVALID_DEVICE_STATE;
      pool = ExAllocatePool2(POOL_FLAG_NON_PAGED, sizeof(*pool), 'pPGA');
      if (pool == NULL) return STATUS_INSUFFICIENT_RESOURCES;
@@ -33195,8 +33318,12 @@ index 9802bb1..afe53f6 100644
 +#endif
 +    {
 +        uint32_t pid = AgxwHardwareProfile(Adapter)->id;
++        /* 0.1.895.13 (Wave 11.1): Keep AGXW_PROFILE_G16G (MacBook Air M4,
++         * 2880x1864, 16 GiB RAM) on the 128 MiB primary pool (8,192 16-KiB UAT
++         * pages = 6 full 2880x1864x4 framebuffers) instead of the 384 MiB
++         * J516c/Pro/Max pool, reclaiming +256 MiB contiguous NonPaged RAM at
++         * boot. */
 +        BOOLEAN largePrimaryPool = (pid == AGXW_PROFILE_J516C ||
-+                                    pid == AGXW_PROFILE_G16G ||
 +                                    pid == AGXW_PROFILE_G16S ||
 +                                    pid == AGXW_PROFILE_G16C);
 +        pool->TotalPages = largePrimaryPool
@@ -33245,7 +33372,7 @@ index 9802bb1..afe53f6 100644
      low.QuadPart = 0;
      high.QuadPart = (LONGLONG)((UINT64_C(1) << 42) - 1u);
      boundary.QuadPart = 0;
-@@ -1350,7 +1564,7 @@ NTSTATUS AgxwG17InitializePrimaryPool(PAGXW_ADAPTER Adapter)
+@@ -1350,7 +1568,7 @@ NTSTATUS AgxwG17InitializePrimaryPool(PAGXW_ADAPTER Adapter)
          uint64_t raw, aligned;
          pool->Raw[chunk] = MmAllocateContiguousMemorySpecifyCacheNode(
              AGXW_G17_PRIMARY_CHUNK_BYTES, low, high, boundary,
@@ -33254,7 +33381,7 @@ index 9802bb1..afe53f6 100644
          if (pool->Raw[chunk] == NULL) goto Fail;
          raw = (uint64_t)MmGetPhysicalAddress(pool->Raw[chunk]).QuadPart;
          if (raw == 0 || raw > (UINT64_C(1) << 42) - AGXW_G17_PRIMARY_CHUNK_BYTES) {
-@@ -1390,9 +1604,18 @@ NTSTATUS AgxwG17InitializePrimaryPool(PAGXW_ADAPTER Adapter)
+@@ -1390,9 +1608,18 @@ NTSTATUS AgxwG17InitializePrimaryPool(PAGXW_ADAPTER Adapter)
          record->status = (int32_t)STATUS_NOT_SUPPORTED; /* unknown: mode 0 */
      }
      RtlInitializeBitMap(&pool->Used, pool->Bits, pool->TotalPages);
@@ -33275,7 +33402,7 @@ index 9802bb1..afe53f6 100644
  #endif
      KeMemoryBarrier();
      Adapter->G17PrimaryPool = pool;
-@@ -1404,11 +1627,31 @@ Fail:
+@@ -1404,11 +1631,31 @@ Fail:
      for (ULONG chunk = 0; chunk < pool->TotalChunks; chunk++)
          if (pool->Raw[chunk] != NULL)
              MmFreeContiguousMemorySpecifyCache(pool->Raw[chunk],
@@ -33308,7 +33435,7 @@ index 9802bb1..afe53f6 100644
  static NTSTATUS AgxwG17PrimaryPoolLease(PAGXW_ADAPTER Adapter, ULONG Pages,
      uint64_t *Physical, PVOID *Cpu, ULONG *First)
  {
-@@ -1430,15 +1673,25 @@ static NTSTATUS AgxwG17PrimaryPoolLease(PAGXW_ADAPTER Adapter, ULONG Pages,
+@@ -1430,15 +1677,25 @@ static NTSTATUS AgxwG17PrimaryPoolLease(PAGXW_ADAPTER Adapter, ULONG Pages,
      if (first == MAXULONG) {
          AgxwMemoryUnlock(Adapter); return STATUS_INSUFFICIENT_RESOURCES;
      }
@@ -33336,7 +33463,7 @@ index 9802bb1..afe53f6 100644
      return STATUS_SUCCESS;
  }
  
-@@ -2169,7 +2422,8 @@ SIZE_T AgxwMemorySourceAliasBatchMapLocked(
+@@ -2169,7 +2426,8 @@ SIZE_T AgxwMemorySourceAliasBatchMapLocked(
              record->Backing.Mdl == NULL ||
              record->Backing.CpuAddress == NULL ||
              record->Backing.CacheType != backing_cache ||
@@ -33346,7 +33473,7 @@ index 9802bb1..afe53f6 100644
              MmGetMdlByteCount(record->Backing.Mdl) !=
                  NTASI_AGX_BO_UAT_PAGE_SIZE ||
              MmGetMdlByteOffset(record->Backing.Mdl) != 0u)
-@@ -2256,6 +2510,245 @@ SIZE_T AgxwMemorySourceAliasBatchMapLocked(
+@@ -2256,6 +2514,245 @@ SIZE_T AgxwMemorySourceAliasBatchMapLocked(
      return run;
  }
  
@@ -33592,7 +33719,7 @@ index 9802bb1..afe53f6 100644
  VOID AgxwMemorySourceAliasBatchUnmapLocked(
      AGXW_SOURCE_ALIAS_BATCH *Batch)
  {
-@@ -2373,11 +2866,24 @@ NTSTATUS AgxwMemoryFallbackRecordsProvision(
+@@ -2373,11 +2870,24 @@ NTSTATUS AgxwMemoryFallbackRecordsProvision(
              POOL_FLAG_NON_PAGED,
              RecordCount * sizeof(*block->PhysicalPages),
              AGXW_ALLOCATION_SHADOW_POOL_TAG);
@@ -33618,7 +33745,7 @@ index 9802bb1..afe53f6 100644
          status = STATUS_INSUFFICIENT_RESOURCES;
          goto fail;
      }
-@@ -2522,6 +3028,16 @@ fail:
+@@ -2522,6 +3032,16 @@ fail:
                  block->AliasMdlStorage,
                  AGXW_ALLOCATION_SHADOW_META_TAG);
          }
@@ -33635,7 +33762,7 @@ index 9802bb1..afe53f6 100644
          RtlZeroMemory(block, block_size);
          ExFreePoolWithTag(block, RecordsTag);
      }
-@@ -2612,14 +3128,8 @@ NTSTATUS AgxwMemoryFallbackPrepareSparseBackingLocked(
+@@ -2612,14 +3132,8 @@ NTSTATUS AgxwMemoryFallbackPrepareSparseBackingLocked(
              return status;
          }
          *physical_slot = physical;
@@ -33652,7 +33779,7 @@ index 9802bb1..afe53f6 100644
          Record->Backing.Mdl = mdl;
          Record->Backing.CpuAddress = cpu_address;
          Record->Backing.PhysicalPages = physical_slot;
-@@ -2895,6 +3405,16 @@ VOID AgxwMemoryFallbackRecordsDestroy(
+@@ -2895,6 +3409,16 @@ VOID AgxwMemoryFallbackRecordsDestroy(
              block->AliasMdlStorage,
              AGXW_ALLOCATION_SHADOW_META_TAG);
      }
@@ -33669,7 +33796,7 @@ index 9802bb1..afe53f6 100644
      RtlZeroMemory(block, block->AllocationSize);
      ExFreePoolWithTag(block, RecordsTag);
  }
-@@ -3039,11 +3559,11 @@ NTSTATUS AgxwMemoryGatherSourcePageLocked(
+@@ -3039,11 +3563,11 @@ NTSTATUS AgxwMemoryGatherSourcePageLocked(
          !AgxwMemorySourceAliasMatches(Alias, SourcePa)) {
          return STATUS_INVALID_PARAMETER;
      }
@@ -33683,7 +33810,7 @@ index 9802bb1..afe53f6 100644
      RtlCopyMemory(
          Adapter->AllocationShadowStaging, source_mapping,
          NTASI_AGX_BO_UAT_PAGE_SIZE);
-@@ -3087,12 +3607,12 @@ NTSTATUS AgxwMemoryCopySourceIntoShadowLocked(
+@@ -3087,12 +3611,12 @@ NTSTATUS AgxwMemoryCopySourceIntoShadowLocked(
          return STATUS_INVALID_PARAMETER;
      }
  
@@ -33698,7 +33825,7 @@ index 9802bb1..afe53f6 100644
      RtlCopyMemory(
          Backing->CpuAddress, source_mapping, NTASI_AGX_BO_UAT_PAGE_SIZE);
      KeMemoryBarrier();
-@@ -3266,6 +3786,56 @@ BOOLEAN AgxwAllocationSourcePagesMapped(
+@@ -3266,6 +3790,56 @@ BOOLEAN AgxwAllocationSourcePagesMapped(
      return remaining == 0u ? TRUE : FALSE;
  }
  
@@ -33755,7 +33882,7 @@ index 9802bb1..afe53f6 100644
  NTSTATUS AgxwMemoryCopyShadowBytesToSourcePageLocked(
      PAGXW_ADAPTER Adapter, AGXW_ALLOCATION *Allocation,
      SIZE_T PageIndex)
-@@ -3677,15 +4247,24 @@ static NTSTATUS AgxwPrepareOneAllocationShadowPageLocked(
+@@ -3677,15 +4251,24 @@ static NTSTATUS AgxwPrepareOneAllocationShadowPageLocked(
              return STATUS_INVALID_PARAMETER;
          }
          /* A replay of the same valid UPDATE is an idempotent metadata hit.
@@ -33789,7 +33916,7 @@ index 9802bb1..afe53f6 100644
              page->cpu_authoritative = 0u;
          }
          *EncodedPte = encoded;
-@@ -3799,7 +4378,12 @@ static NTSTATUS AgxwPrepareOneAllocationShadowPageLocked(
+@@ -3799,7 +4382,12 @@ static NTSTATUS AgxwPrepareOneAllocationShadowPageLocked(
          (VOID)InterlockedExchange(&Adapter->PagingFailureDetail, 175);
          return STATUS_DATATYPE_MISALIGNMENT;
      }
@@ -33804,7 +33931,7 @@ index 9802bb1..afe53f6 100644
          ntasi_agx_bo_shadow_mark_cpu_authoritative(&next_page) !=
              NTASI_AGX_BO_BACKING_OK) {
 diff --git a/drivers/AppleAgxWddm/km/AppleAgxWddmPaging.c b/drivers/AppleAgxWddm/km/AppleAgxWddmPaging.c
-index ebe5ee2..5efc0a1 100644
+index ebe5ee2..16b8a2f 100644
 --- a/drivers/AppleAgxWddm/km/AppleAgxWddmPaging.c
 +++ b/drivers/AppleAgxWddm/km/AppleAgxWddmPaging.c
 @@ -490,16 +490,7 @@ static NTSTATUS AgxwPrepareLeafEntries(
@@ -34155,8 +34282,8 @@ index ebe5ee2..5efc0a1 100644
 +            need = freeNow + bump;
 +        if (need < 64u)
 +            need = 64u;
-+        if (need > AGXW_UMA_POOL_MAX_FREE_SLABS)
-+            need = AGXW_UMA_POOL_MAX_FREE_SLABS;
++        if (need > AGXW_UMA_POOL_MAX_PREWARM_SLABS)
++            need = AGXW_UMA_POOL_MAX_PREWARM_SLABS;
 +
 +        AgxwPagingUnlock(Adapter);
 +        *PagingLockHeld = FALSE;
@@ -36897,7 +37024,7 @@ index 27871c5..895959e 100644
      AgxwG17Persist(Adapter, p, p->boot.running && !p->boot.faulted ? AGXW_G17_STATUS_RUNNING
                                                                      : AGXW_G17_STATUS_FAILED);
 diff --git a/drivers/AppleAgxWddm/km/AppleAgxWddmUnifiedRender.c b/drivers/AppleAgxWddm/km/AppleAgxWddmUnifiedRender.c
-index 96afe78..b912e0a 100644
+index 96afe78..f4751e5 100644
 --- a/drivers/AppleAgxWddm/km/AppleAgxWddmUnifiedRender.c
 +++ b/drivers/AppleAgxWddm/km/AppleAgxWddmUnifiedRender.c
 @@ -42,11 +42,16 @@
@@ -38447,8 +38574,8 @@ index 96afe78..b912e0a 100644
 +        return STATUS_INVALID_DEVICE_STATE;
 +    if (NeededSlabs == 0u || Adapter->Stopping)
 +        return STATUS_SUCCESS;
-+    target = NeededSlabs > AGXW_UMA_POOL_MAX_FREE_SLABS
-+                 ? AGXW_UMA_POOL_MAX_FREE_SLABS
++    target = NeededSlabs > AGXW_UMA_POOL_MAX_PREWARM_SLABS
++                 ? AGXW_UMA_POOL_MAX_PREWARM_SLABS
 +                 : NeededSlabs;
 +
 +    KeAcquireSpinLock(&st->UmaPoolLock, &oldIrql);
@@ -45320,10 +45447,10 @@ index 0000000..c238198
 +    return 0;
 +}
 diff --git a/drivers/AppleAgxWddm/tests/AgxwMemoryTests.c b/drivers/AppleAgxWddm/tests/AgxwMemoryTests.c
-index a55d552..f881194 100644
+index a55d552..8f34c89 100644
 --- a/drivers/AppleAgxWddm/tests/AgxwMemoryTests.c
 +++ b/drivers/AppleAgxWddm/tests/AgxwMemoryTests.c
-@@ -718,6 +718,259 @@ static void test_g17_local_placement(void)
+@@ -718,6 +718,379 @@ static void test_g17_local_placement(void)
            "16-resource backwards compat: restrict_aperture unchanged");
  }
  
@@ -45580,15 +45707,136 @@ index a55d552..f881194 100644
 +    }
 +}
 +
++static void test_uma_tail_sweep_and_sizing(void)
++{
++    const uint64_t GiB = UINT64_C(1024) * 1024u * 1024u;
++    const uint64_t MiB = UINT64_C(1024) * 1024u;
++    struct agxw_uma_pool pool;
++    struct test_uma_chunk_bundle *c_busy;
++    struct test_uma_chunk_bundle *c_empty0;
++    struct test_uma_chunk_bundle *c_empty1;
++    struct agxw_uma_pool_slab *leased[64];
++    struct agxw_uma_pool_chunk *pending;
++    uint32_t freed_slabs = 0u;
++    uint32_t i;
++
++    /* Wave 11.1 pool ceilings: 16 MiB warm idle free cache, 32 MiB prewarm. */
++    check(AGXW_UMA_POOL_MAX_FREE_SLABS == 1024u &&
++              (uint64_t)AGXW_UMA_POOL_MAX_FREE_SLABS * AGXW_UMA_SLAB_BYTES ==
++                  16u * MiB,
++          "Wave 11.1 UMA warm free pool ceiling is 1024 slabs (16 MiB)");
++    check(AGXW_UMA_POOL_MAX_PREWARM_SLABS == 2048u &&
++              (uint64_t)AGXW_UMA_POOL_MAX_PREWARM_SLABS * AGXW_UMA_SLAB_BYTES ==
++                  32u * MiB,
++          "Wave 11.1 UMA single-leaf prewarm cap is 2048 slabs (32 MiB)");
++
++    /* Tail-sweep test: empty chunk(s) sitting at avail_tail must be evicted
++     * immediately when a return into a partially-used chunk pushes
++     * free_slabs > max_free_slabs, without touching the partially-used chunk. */
++    agxw_uma_pool_init(&pool, 64u);
++    c_busy = test_make_uma_chunk(UINT64_C(0x100000000), AGXW_UMA_CHUNK_PRIMARY_BYTES);
++    c_empty0 = test_make_uma_chunk(UINT64_C(0x100100000), AGXW_UMA_CHUNK_PRIMARY_BYTES);
++    c_empty1 = test_make_uma_chunk(UINT64_C(0x100200000), AGXW_UMA_CHUNK_PRIMARY_BYTES);
++    agxw_uma_pool_publish_chunk(&pool, &c_busy->chunk);
++    for (i = 0u; i < 64u; i++) {
++        leased[i] = agxw_uma_pool_pop_slab(&pool);
++        check(leased[i] != NULL && leased[i]->chunk == &c_busy->chunk,
++              "lease all 64 slabs from c_busy");
++    }
++    check(pool.free_slabs == 0u && c_busy->chunk.in_use_slabs == 64u,
++          "c_busy fully leased");
++    /* Publish two already-empty chunks at avail_tail (128 free slabs > 64). */
++    agxw_uma_pool_publish_chunk(&pool, &c_empty0->chunk);
++    agxw_uma_pool_publish_chunk(&pool, &c_empty1->chunk);
++    check(pool.free_slabs == 128u && pool.live_chunks == 3u &&
++              pool.avail_tail == &c_empty1->chunk,
++          "two empty chunks queued at avail_tail");
++
++    /* Return 1 slab into c_busy (in_use_slabs = 63 > 0): free_slabs hits 129 > 64,
++     * sweeping BOTH empty tail chunks (128 slabs) to pending_free_head while
++     * keeping c_busy live with 1 free slab! */
++    agxw_uma_pool_return_slab(&pool, leased[0], 0, &freed_slabs);
++    check(freed_slabs == 128u && pool.free_slabs == 1u &&
++              pool.live_chunks == 1u && pool.pending_free_chunks == 2u &&
++              c_busy->chunk.in_use_slabs == 63u &&
++              c_busy->chunk.on_avail_list == 1u &&
++              pool.avail_head == &c_busy->chunk &&
++              pool.avail_tail == &c_busy->chunk,
++          "return into partially-used chunk sweeps empty tail chunks immediately");
++
++    pending = agxw_uma_pool_take_pending_frees(&pool);
++    {
++        uint32_t drained = 0u;
++        while (pending != NULL) {
++            struct agxw_uma_pool_chunk *next = pending->pending_free_next;
++            if (pending == &c_empty0->chunk)
++                free(c_empty0);
++            else if (pending == &c_empty1->chunk)
++                free(c_empty1);
++            else
++                check(0, "unexpected swept chunk pointer");
++            drained++;
++            pending = next;
++        }
++        check(drained == 2u, "drained both swept empty tail chunks");
++    }
++    for (i = 1u; i < 64u; i++)
++        agxw_uma_pool_return_slab(&pool, leased[i], 0, &freed_slabs);
++    check(pool.free_slabs == 64u && pool.live_chunks == 1u &&
++              c_busy->chunk.in_use_slabs == 0u,
++          "c_busy stays warm at ceiling after remaining slabs return");
++    agxw_uma_pool_evict_all_empty(&pool, &freed_slabs);
++    pending = agxw_uma_pool_take_pending_frees(&pool);
++    check(pending == &c_busy->chunk && pending->pending_free_next == NULL,
++          "final stop drain frees c_busy");
++    free(c_busy);
++
++    /* Wave 11.1 Pure-UMA Aperture & Dedicated VRAM sizing math. */
++    check(agxw_uma_aperture_size_bytes(0u) == 2u * GiB,
++          "zero RAM falls back to 2 GiB minimum aperture");
++    check(agxw_uma_aperture_size_bytes(4u * GiB) == 2u * GiB,
++          "4 GiB RAM clamps aperture to 2 GiB minimum");
++    check(agxw_uma_aperture_size_bytes(8u * GiB) == 3u * GiB,
++          "8 GiB RAM sizes aperture to 3 GiB (3/8)");
++    check(agxw_uma_aperture_size_bytes(16u * GiB) == 6u * GiB,
++          "16 GiB MBA M4 sizes aperture to 6 GiB (3/8)");
++    check(agxw_uma_aperture_size_bytes(16179u * MiB) == 6016u * MiB,
++          "~15.8 GiB usable MBA M4 aligns 3/8 aperture down to 64 MiB (6016 MiB)");
++    check(agxw_uma_aperture_size_bytes(24u * GiB) == 9u * GiB,
++          "24 GiB RAM sizes aperture to 9 GiB");
++    check(agxw_uma_aperture_size_bytes(32u * GiB) == 12u * GiB,
++          "32 GiB RAM sizes aperture to 12 GiB");
++    check(agxw_uma_aperture_size_bytes(48u * GiB) == 16u * GiB,
++          "48 GiB RAM clamps aperture to 16 GiB maximum");
++    check(agxw_uma_aperture_size_bytes(UINT64_MAX) == 16u * GiB,
++          "UINT64_MAX aperture calculation is overflow-safe and clamps to 16 GiB");
++
++    check(agxw_uma_dedicated_vram_bytes(0u, 2u * GiB) == 1u * GiB,
++          "zero RAM falls back to 1 GiB minimum reporting VRAM");
++    check(agxw_uma_dedicated_vram_bytes(4u * GiB, 2u * GiB) == 1u * GiB,
++          "4 GiB RAM reports 1 GiB VRAM (1/4)");
++    check(agxw_uma_dedicated_vram_bytes(8u * GiB, 3u * GiB) == 2u * GiB,
++          "8 GiB RAM reports 2 GiB VRAM (1/4)");
++    check(agxw_uma_dedicated_vram_bytes(16u * GiB, 6u * GiB) == 4u * GiB,
++          "16 GiB MBA M4 reports 4 GiB VRAM (1/4)");
++    check(agxw_uma_dedicated_vram_bytes(24u * GiB, 9u * GiB) == 4u * GiB,
++          "24 GiB RAM clamps reporting VRAM to 4 GiB maximum");
++    check(agxw_uma_dedicated_vram_bytes(64u * GiB, 16u * GiB) == 4u * GiB,
++          "64 GiB RAM clamps reporting VRAM to 4 GiB maximum");
++    check(agxw_uma_dedicated_vram_bytes(16u * GiB, 2u * GiB) == 2u * GiB,
++          "reporting VRAM never exceeds ApertureSegmentSize");
++}
++
  int main(void)
  {
      test_native_page_span();
-@@ -732,6 +985,8 @@ int main(void)
+@@ -732,6 +1105,9 @@ int main(void)
      test_malformed_requests();
      test_standard_readiness();
      test_g17_local_placement();
 +    test_shareable_cpu_authoritative_policy();
 +    test_chunked_uma_slab_pool();
++    test_uma_tail_sweep_and_sizing();
  
      printf("agxw-memory: OK (%d checks)\n", g_checks);
      return 0;
@@ -66575,3 +66823,723 @@ index 0be6e4e..e73583a 100644
  
      if (failures != 0) {
          printf("apple-isp-stream: %d check(s) FAILED\n", failures);
+diff --git a/umd/compat/tritonFdGate.c b/umd/compat/tritonFdGate.c
+index 19dab7d..1c3bebd 100644
+--- a/umd/compat/tritonFdGate.c
++++ b/umd/compat/tritonFdGate.c
+@@ -9,6 +9,33 @@
+  */
+ #include "tritonFdGate.h"
+ 
++static const struct triton_fd_adapter_hwid g_adapter_hwids[] = {
++    {"ACPI\\APG28112",
++     "SYSTEM\\CurrentControlSet\\Enum\\ACPI\\APG28112\\0",
++     "open Enum\\ACPI\\APG28112\\0",
++     0x8112u},
++    {"ACPI\\APG28132",
++     "SYSTEM\\CurrentControlSet\\Enum\\ACPI\\APG28132\\0",
++     "open Enum\\ACPI\\APG28132\\0",
++     AGXW_AGREE_G16G_CHIP_ID},
++    {"ACPI\\APG26040",
++     "SYSTEM\\CurrentControlSet\\Enum\\ACPI\\APG26040\\0",
++     "open Enum\\ACPI\\APG26040\\0",
++     AGXW_AGREE_G16S_CHIP_ID},
++    {"ACPI\\APG26041",
++     "SYSTEM\\CurrentControlSet\\Enum\\ACPI\\APG26041\\0",
++     "open Enum\\ACPI\\APG26041\\0",
++     AGXW_AGREE_G16C_CHIP_ID},
++    {"ACPI\\AURA6031",
++     "SYSTEM\\CurrentControlSet\\Enum\\ACPI\\AURA6031\\0",
++     "open Enum\\ACPI\\AURA6031\\0",
++     0x6031u},
++    {"ACPI\\AURA8171",
++     "SYSTEM\\CurrentControlSet\\Enum\\ACPI\\AURA8171\\0",
++     "open Enum\\ACPI\\AURA8171\\0",
++     0x8142u},
++};
++
+ struct triton_fd_dword
+ tritonFdDwordRead(long status, uint32_t type, uint32_t size, uint32_t value)
+ {
+@@ -27,6 +54,70 @@ fold(uint16_t c)
+     return c >= 'A' && c <= 'Z' ? (uint16_t)(c + ('a' - 'A')) : c;
+ }
+ 
++static int
++tritonFdAsciiEqualFold(const uint16_t *u16, size_t len, const char *ascii)
++{
++    size_t i, n;
++
++    if (u16 == NULL || ascii == NULL)
++        return 0;
++    for (n = 0; ascii[n] != '\0'; n++)
++        ;
++    if (n == 0 || len != n)
++        return 0;
++    for (i = 0; i < n; i++) {
++        if (u16[i] == 0)
++            return 0;
++        if (fold(u16[i]) != fold((uint16_t)(unsigned char)ascii[i]))
++            return 0;
++    }
++    return 1;
++}
++
++const struct triton_fd_adapter_hwid *
++tritonFdAdapterHwids(size_t *count)
++{
++    if (count != NULL)
++        *count = sizeof(g_adapter_hwids) / sizeof(g_adapter_hwids[0]);
++    return g_adapter_hwids;
++}
++
++int
++tritonFdAdapterHwidSupported(const uint16_t *hwid, size_t len)
++{
++    size_t i, count = sizeof(g_adapter_hwids) / sizeof(g_adapter_hwids[0]);
++
++    if (hwid == NULL || len == 0)
++        return 0;
++    for (i = 0; i < count; i++) {
++        if (tritonFdAsciiEqualFold(hwid, len, g_adapter_hwids[i].hwid))
++            return 1;
++    }
++    return 0;
++}
++
++long
++tritonFdResolveAdapterKey(triton_fd_adapter_probe_fn probe, void *ctx,
++                          const struct triton_fd_adapter_hwid **matched)
++{
++    size_t i, count = sizeof(g_adapter_hwids) / sizeof(g_adapter_hwids[0]);
++    long status = -1L;
++
++    if (matched != NULL)
++        *matched = NULL;
++    if (probe == NULL)
++        return -1L;
++    for (i = 0; i < count; i++) {
++        const struct triton_fd_adapter_hwid *entry = &g_adapter_hwids[i];
++        status = probe(ctx, entry);
++        if (matched != NULL)
++            *matched = entry;
++        if (status == 0L)
++            return 0L;
++    }
++    return status;
++}
++
+ /* Nonzero when the base name of image[0..len) (after the last '\\' or '/')
+  * equals the ASCII name, ASCII letters compared without case; any other
+  * unit compares exactly, so no non-ASCII look-alike matches. */
+@@ -103,6 +194,16 @@ tritonFdGateDecide(const struct triton_fd_gate_in *in)
+     return TRITON_FD_REFUSE;
+ }
+ 
++int
++tritonFdOpenAdapterAllowed(const struct triton_fd_gate_in *in)
++{
++    if (in == NULL || in->image == NULL || in->image_len == 0)
++        return 1;
++    if (!tritonFdBaseNameIs(in->image, in->image_len, "dwm.exe"))
++        return 1;
++    return in->key_open && tritonFdSwitchOn(in->umd);
++}
++
+ enum triton_fd_env
+ tritonFdEnvApply(const struct triton_fd_env_ops *ops, int set_before)
+ {
+diff --git a/umd/compat/tritonFdGate.h b/umd/compat/tritonFdGate.h
+index a6359ae..53c4359 100644
+--- a/umd/compat/tritonFdGate.h
++++ b/umd/compat/tritonFdGate.h
+@@ -50,12 +50,44 @@ enum triton_fd_verdict {
+     TRITON_FD_ADMIT_ALL = 3   /* any non-dwm process; no latch */
+ };
+ 
++/* Supported Apple Silicon ACPI GPU adapter HWIDs whose Enum registry keys
++ * hold the miniport's Driver value under Control\Class. */
++struct triton_fd_adapter_hwid {
++    const char *hwid;        /* e.g. "ACPI\\APG26041" */
++    const char *enum_subkey; /* e.g. "SYSTEM\\CurrentControlSet\\Enum\\ACPI\\APG26041\\0" */
++    const char *step_name;   /* e.g. "open Enum\\ACPI\\APG26041\\0" */
++    uint32_t chip_id;        /* e.g. 0x6041u */
++};
++
++/* Ordered table of supported Apple Silicon GPU adapter HWIDs (M2, M4 family,
++ * M3 Max, M5). Writes entry count to *count when non-NULL. */
++const struct triton_fd_adapter_hwid *tritonFdAdapterHwids(size_t *count);
++
++/* Nonzero when hwid[0..len) matches a supported Apple Silicon GPU ACPI HWID
++ * (ASCII case-insensitive exact match, no embedded NUL or affix). */
++int tritonFdAdapterHwidSupported(const uint16_t *hwid, size_t len);
++
++/* Probe callback for tritonFdResolveAdapterKey(): returns 0 when this
++ * adapter's Enum/driver key opened cleanly, or a nonzero platform status. */
++typedef long (*triton_fd_adapter_probe_fn)(
++    void *ctx, const struct triton_fd_adapter_hwid *entry);
++
++/* Probes tritonFdAdapterHwids() in order until probe() returns 0. Writes the
++ * matching entry (or last attempted entry on failure) to *matched when
++ * non-NULL, and returns 0 on match or the last nonzero status (-1 if probe is
++ * NULL). */
++long tritonFdResolveAdapterKey(triton_fd_adapter_probe_fn probe, void *ctx,
++                               const struct triton_fd_adapter_hwid **matched);
++
+ /* The input from one RegGetValueW(..., RRF_RT_REG_DWORD, &type, &value,
+  * &size): status, the type and size it reported, the value it wrote. */
+ struct triton_fd_dword tritonFdDwordRead(long status, uint32_t type,
+                                          uint32_t size, uint32_t value);
+ int tritonFdBaseNameIs(const uint16_t *image, size_t len, const char *name);
+ enum triton_fd_verdict tritonFdGateDecide(const struct triton_fd_gate_in *in);
++/* OpenAdapter10_2 gate: returns 0 ONLY for dwm.exe when !key_open or
++ * AgxwFirstDrawUmd != AGXW_AGREE_SWITCH_ON; returns 1 for everything else. */
++int tritonFdOpenAdapterAllowed(const struct triton_fd_gate_in *in);
+ 
+ /* The shared admit tail, over the process's two environment views (the
+  * Win32 block and the UCRT table), by callbacks so the host test can fake
+diff --git a/umd/compat/tritonFirstDraw.c b/umd/compat/tritonFirstDraw.c
+index e0361ca..cac7644 100644
+--- a/umd/compat/tritonFirstDraw.c
++++ b/umd/compat/tritonFirstDraw.c
+@@ -16,7 +16,6 @@
+ #include "tritonFdGate.h"
+ #include "tritonFirstDraw.h"
+ 
+-#define FD_DEVICE_KEY L"SYSTEM\\CurrentControlSet\\Enum\\ACPI\\AURA8171\\0"
+ #define FD_CLASS_ROOT L"SYSTEM\\CurrentControlSet\\Control\\Class\\"
+ #define FD_ENV "HONEYKRISP_RT_DEVICE"
+ #define FD_LINE_CAP 2000
+@@ -27,6 +26,7 @@ _Static_assert(TRITON_FD_MAGIC == AGXW_AGREE_SWITCH_ON,
+ static INIT_ONCE g_fd_once = INIT_ONCE_STATIC_INIT;
+ static LONG g_fd_status = ERROR_SUCCESS; /* opening the driver key */
+ static const char *g_fd_step = "none";   /* the failing call, if any */
++static const char *g_fd_adapter_hwid = "none"; /* resolved ACPI GPU HWID */
+ /* The admission switches as read (present only as REG_DWORD of 4 bytes),
+  * with each read's status and raw value for the log. */
+ static struct triton_fd_dword g_fd_umd;  /* AgxwFirstDrawUmd */
+@@ -54,48 +54,82 @@ tritonFdReadSwitch(HKEY key, const WCHAR *name, LONG *status, DWORD *raw)
+     return tritonFdDwordRead(*status, type, size, value);
+ }
+ 
+-/* Read-only, local registry: the device's Driver value names its driver
++struct fd_adapter_probe_ctx {
++    HKEY driver_key;
++};
++
++static long
++tritonFdProbeAdapterKey(void *ctx, const struct triton_fd_adapter_hwid *entry)
++{
++    struct fd_adapter_probe_ctx *probe = ctx;
++    WCHAR subkey[96], driver[64], path[128];
++    DWORD size;
++    HKEY enum_key;
++    LONG status;
++    size_t i;
++
++    if (probe == NULL || entry == NULL || entry->enum_subkey == NULL)
++        return ERROR_INVALID_PARAMETER;
++    for (i = 0; entry->enum_subkey[i] != '\0'; i++) {
++        if (i + 1u >= ARRAYSIZE(subkey))
++            return ERROR_BAD_FORMAT;
++        subkey[i] = (WCHAR)(unsigned char)entry->enum_subkey[i];
++    }
++    subkey[i] = L'\0';
++
++    g_fd_step = entry->step_name != NULL ? entry->step_name : "open Enum key";
++    status = RegOpenKeyExW(HKEY_LOCAL_MACHINE, subkey, 0,
++                           KEY_QUERY_VALUE, &enum_key);
++    if (status != ERROR_SUCCESS)
++        return status;
++
++    g_fd_step = "read Driver";
++    size = sizeof(driver);
++    status = RegGetValueW(enum_key, NULL, L"Driver", RRF_RT_REG_SZ, NULL,
++                          driver, &size);
++    RegCloseKey(enum_key);
++    if (status != ERROR_SUCCESS)
++        return status;
++
++    if (driver[0] != L'{' || wcschr(driver, L'\\') == NULL ||
++        wcslen(FD_CLASS_ROOT) + wcslen(driver) >= ARRAYSIZE(path)) {
++        g_fd_step = "Driver value shape";
++        return ERROR_BAD_FORMAT;
++    }
++
++    wcscpy(path, FD_CLASS_ROOT);
++    wcscat(path, driver);
++    g_fd_step = "open driver key";
++    return RegOpenKeyExW(HKEY_LOCAL_MACHINE, path, 0, KEY_QUERY_VALUE,
++                         &probe->driver_key);
++}
++
++/* Read-only, local registry: probe the supported Apple Silicon ACPI GPU Enum
++ * keys (M2 APG28112, M4 APG28132/APG26040/APG26041, M3 Max AURA6031, M5
++ * AURA8171) via tritonFdResolveAdapterKey() to locate the miniport's driver
+  * (software) key under Control\Class. Run once per process, from
+  * CreateDevice or a log call, never from DllMain. */
+ static BOOL CALLBACK
+ tritonFdReadKey(PINIT_ONCE once, PVOID param, PVOID *ctx)
+ {
+-    WCHAR driver[64], path[128];
++    struct fd_adapter_probe_ctx probe;
++    const struct triton_fd_adapter_hwid *matched = NULL;
+     DWORD size;
+-    HKEY key;
+     LONG status;
+ 
+     (void)once; (void)param; (void)ctx;
+-    g_fd_step = "open Enum\\ACPI\\AURA8171\\0";
+-    status = RegOpenKeyExW(HKEY_LOCAL_MACHINE, FD_DEVICE_KEY, 0,
+-                           KEY_QUERY_VALUE, &key);
+-    if (status == ERROR_SUCCESS) {
+-        g_fd_step = "read Driver";
+-        size = sizeof(driver);
+-        status = RegGetValueW(key, NULL, L"Driver", RRF_RT_REG_SZ, NULL,
+-                              driver, &size);
+-        RegCloseKey(key);
+-    }
+-    if (status == ERROR_SUCCESS &&
+-        (driver[0] != L'{' || wcschr(driver, L'\\') == NULL ||
+-         wcslen(FD_CLASS_ROOT) + wcslen(driver) >= ARRAYSIZE(path))) {
+-        g_fd_step = "Driver value shape";
+-        status = ERROR_BAD_FORMAT;
+-    }
+-    if (status == ERROR_SUCCESS) {
+-        wcscpy(path, FD_CLASS_ROOT);
+-        wcscat(path, driver);
+-        g_fd_step = "open driver key";
+-        status = RegOpenKeyExW(HKEY_LOCAL_MACHINE, path, 0, KEY_QUERY_VALUE,
+-                               &key);
+-    }
+-    if (status == ERROR_SUCCESS) {
++    probe.driver_key = NULL;
++    status = (LONG)tritonFdResolveAdapterKey(tritonFdProbeAdapterKey, &probe,
++                                             &matched);
++    if (status == ERROR_SUCCESS && probe.driver_key != NULL) {
++        g_fd_adapter_hwid = matched != NULL ? matched->hwid : "unknown";
+         size = sizeof(g_fd_log);
+-        if (RegGetValueW(key, NULL, L"AgxwFirstDrawLog", RRF_RT_REG_SZ, NULL,
+-                         g_fd_log, &size) != ERROR_SUCCESS)
++        if (RegGetValueW(probe.driver_key, NULL, L"AgxwFirstDrawLog",
++                         RRF_RT_REG_SZ, NULL, g_fd_log, &size) != ERROR_SUCCESS)
+             g_fd_log[0] = L'\0';
+         size = sizeof(g_fd_present);
+-        g_fd_present_status = RegGetValueW(key, NULL, L"AgxwFirstDrawPresent",
++        g_fd_present_status = RegGetValueW(probe.driver_key, NULL,
++                                           L"AgxwFirstDrawPresent",
+                                            RRF_RT_REG_DWORD, NULL,
+                                            &g_fd_present, &size);
+         if (g_fd_present_status != ERROR_SUCCESS)
+@@ -103,13 +137,13 @@ tritonFdReadKey(PINIT_ONCE once, PVOID param, PVOID *ctx)
+         /* The admission switches. A failed read is an absent input to the
+          * decision, never a failure of the key: the other switch still
+          * counts. */
+-        g_fd_umd = tritonFdReadSwitch(key, L"AgxwFirstDrawUmd",
++        g_fd_umd = tritonFdReadSwitch(probe.driver_key, L"AgxwFirstDrawUmd",
+                                       &g_fd_umd_status, &g_fd_umd_raw);
+-        g_fd_test = tritonFdReadSwitch(key, L"AgxwFirstDrawTest",
++        g_fd_test = tritonFdReadSwitch(probe.driver_key, L"AgxwFirstDrawTest",
+                                        &g_fd_test_status, &g_fd_test_raw);
+-        g_fd_all = tritonFdReadSwitch(key, L"AgxwFirstDrawAll",
++        g_fd_all = tritonFdReadSwitch(probe.driver_key, L"AgxwFirstDrawAll",
+                                       &g_fd_all_status, &g_fd_all_raw);
+-        RegCloseKey(key);
++        RegCloseKey(probe.driver_key);
+     }
+     g_fd_status = status;
+     return TRUE;
+@@ -279,7 +313,11 @@ tritonFdLatchDecide(PINIT_ONCE once, PVOID param, PVOID *ctx)
+                     "0x%08lx length %lu", (unsigned long)status, got);
+         return TRUE;
+     }
+-    wcscpy(path, g_fd_log);
++    if (g_fd_log[0] != L'\0') {
++        wcscpy(path, g_fd_log);
++    } else {
++        wcscpy(path, L"C:\\Windows\\Temp\\triton_fd.log");
++    }
+     slash = wcsrchr(path, L'\\');
+     if (slash == NULL || slash == path ||
+         (size_t)(slash - path) + 40u >= ARRAYSIZE(path)) {
+@@ -298,7 +336,7 @@ tritonFdLatchDecide(PINIT_ONCE once, PVOID param, PVOID *ctx)
+     if (file != INVALID_HANDLE_VALUE) {
+         GetSystemTime(&now);
+         n = (DWORD)_snprintf_s(text, sizeof(text), _TRUNCATE,
+-                               "pid %lu since %04u-%02u-%02u %02u:%02u:%02uZ",
++                               "pid %lu gen 1 since %04u-%02u-%02u %02u:%02u:%02uZ",
+                                GetCurrentProcessId(), now.wYear, now.wMonth,
+                                now.wDay, now.wHour, now.wMinute, now.wSecond);
+         if ((int)n > 0)
+@@ -327,9 +365,12 @@ tritonFdLatchDecide(PINIT_ONCE once, PVOID param, PVOID *ctx)
+     for (DWORD i = 0; i < n; ++i)
+         if (text[i] < ' ' || text[i] > '~')
+             text[i] = '?';
+-    /* The latch is per dwm.exe process (one dwm.exe per boot, every device for
+-     * its life). If Windows unloads and reloads this DLL inside the same
+-     * dwm.exe PID after a device teardown, keep the latch for its owner PID. */
++    /* The latch is per dwm.exe process (every device for its life). If Windows
++     * unloads and reloads this DLL inside the same dwm.exe PID after a device
++     * teardown, keep the latch for its owner PID. Also allow clean handoff
++     * when the previous owner PID has already exited (e.g. Windows pre-logon
++     * dwm.exe -> desktop dwm.exe transition), capped at 4 generations per boot
++     * so a genuine crash loop still trips the latch safely. */
+     {
+         char own[32];
+         int own_n = _snprintf_s(own, sizeof(own), _TRUNCATE,
+@@ -340,6 +381,44 @@ tritonFdLatchDecide(PINIT_ONCE once, PVOID param, PVOID *ctx)
+             tritonFdLog("gate: latch retained by owner %s", text);
+             return TRUE;
+         }
++        if (strncmp(text, "pid ", 4) == 0) {
++            DWORD old_pid = (DWORD)strtoul(text + 4, NULL, 10);
++            DWORD gen = 1u;
++            const char *gen_p = strstr(text, " gen ");
++            BOOL old_alive = FALSE;
++            if (gen_p != NULL)
++                gen = (DWORD)strtoul(gen_p + 5, NULL, 10);
++            if (old_pid != 0u) {
++                HANDLE proc = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION,
++                                          FALSE, old_pid);
++                if (proc != NULL) {
++                    DWORD ec = 0;
++                    if (GetExitCodeProcess(proc, &ec) && ec == STILL_ACTIVE)
++                        old_alive = TRUE;
++                    CloseHandle(proc);
++                }
++            }
++            if (!old_alive && gen < 4u) {
++                file = CreateFileW(path, GENERIC_WRITE, FILE_SHARE_READ, NULL,
++                                   CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL);
++                if (file != INVALID_HANDLE_VALUE) {
++                    GetSystemTime(&now);
++                    n = (DWORD)_snprintf_s(
++                        text, sizeof(text), _TRUNCATE,
++                        "pid %lu gen %lu since %04u-%02u-%02u %02u:%02u:%02uZ",
++                        GetCurrentProcessId(), (unsigned long)(gen + 1u),
++                        now.wYear, now.wMonth, now.wDay,
++                        now.wHour, now.wMinute, now.wSecond);
++                    if ((int)n > 0)
++                        (void)WriteFile(file, text, n, &n, NULL);
++                    CloseHandle(file);
++                    g_fd_latch_won = TRUE;
++                    tritonFdLog("gate: latch handed off from exited pid %lu (gen %lu)",
++                                (unsigned long)old_pid, (unsigned long)(gen + 1u));
++                    return TRUE;
++                }
++            }
++        }
+     }
+     FD_LATCH_WHY("gate: refuse, latch held by %s", n != 0u ? text : "pid ? since ?");
+     return TRUE;
+@@ -495,8 +574,8 @@ tritonFirstDrawGate(void)
+         return 0;
+     }
+     InterlockedExchange(&g_fd_env_set, 1);
+-    tritonFdLog("gate: allow, driver key %s (switch 0x%08x); %s %s win32=1 "
+-                "crt=1", who, AGXW_AGREE_SWITCH_ON, FD_ENV,
++    tritonFdLog("gate: allow, adapter %s driver key %s (switch 0x%08x); %s %s win32=1 "
++                "crt=1", g_fd_adapter_hwid, who, AGXW_AGREE_SWITCH_ON, FD_ENV,
+                 env == TRITON_FD_ENV_KEPT ? "kept (set earlier by this DLL)"
+                                           : "set");
+     if (verdict == TRITON_FD_ADMIT_DWM)
+@@ -506,6 +585,46 @@ tritonFirstDrawGate(void)
+     return 2;
+ }
+ 
++/* OpenAdapter10_2's lightweight DWM gate. Refuses ONLY dwm.exe when the
++ * driver key's AgxwFirstDrawUmd is not TRITON_FD_MAGIC, so DWM falls back
++ * cleanly before CreateDevice instead of hitting 0x889800b0. Every other
++ * process returns 1 without touching the registry. Never takes the per-boot
++ * latch or modifies process state. */
++int
++tritonFirstDrawOpenAdapterAllowed(void)
++{
++    WCHAR image[MAX_PATH];
++    struct triton_fd_gate_in in;
++    DWORD n;
++
++    n = GetModuleFileNameW(NULL, image, ARRAYSIZE(image));
++    if (n == 0u || n >= ARRAYSIZE(image))
++        return 1;
++    if (!tritonFdBaseNameIs(image, n, "dwm.exe"))
++        return 1;
++
++    InitOnceExecuteOnce(&g_fd_once, tritonFdReadKey, NULL, NULL);
++    memset(&in, 0, sizeof(in));
++    in.key_open = g_fd_status == ERROR_SUCCESS;
++    in.umd = g_fd_umd;
++    in.test = g_fd_test;
++    in.all = g_fd_all;
++    in.image = image;
++    in.image_len = n;
++    if (!tritonFdOpenAdapterAllowed(&in)) {
++        if (!in.key_open)
++            tritonFdLog("open-adapter: refuse dwm.exe, driver key: %s failed status %ld",
++                        g_fd_step, g_fd_status);
++        else
++            tritonFdLog("open-adapter: refuse dwm.exe, adapter %s AgxwFirstDrawUmd "
++                        "0x%08lx (read status %ld) is not 0x%08x as REG_DWORD",
++                        g_fd_adapter_hwid, g_fd_umd_raw, g_fd_umd_status,
++                        AGXW_AGREE_SWITCH_ON);
++        return 0;
++    }
++    return 1;
++}
++
+ /* The present switch. Default LOOK ONLY: the kernel's present path for a user
+  * context does not exist yet (a flip that passed DxgkDdiPresent would reach
+  * SubmitCommandVirtual's argument check and a scheduler-owned packet's
+diff --git a/umd/compat/tritonFirstDraw.h b/umd/compat/tritonFirstDraw.h
+index 779eaf2..27cbb08 100644
+--- a/umd/compat/tritonFirstDraw.h
++++ b/umd/compat/tritonFirstDraw.h
+@@ -34,6 +34,9 @@
+ struct TRITON_DEVICE;
+ 
+ int tritonFirstDrawGate(void);
++/* Lightweight OpenAdapter10_2 gate: refuses ONLY dwm.exe when AgxwFirstDrawUmd
++ * is not TRITON_FD_MAGIC (does not acquire the per-boot latch or touch env). */
++int tritonFirstDrawOpenAdapterAllowed(void);
+ void tritonFdLog(const char *fmt, ...) __attribute__((format(printf, 1, 2)));
+ void tritonFdLogStack(const char *who);
+ /* Nonzero only when the driver key has AgxwFirstDrawPresent (REG_DWORD) =
+diff --git a/umd/tests/run-fdgate-tests.sh b/umd/tests/run-fdgate-tests.sh
+index 3e0c99b..9bd79d9 100755
+--- a/umd/tests/run-fdgate-tests.sh
++++ b/umd/tests/run-fdgate-tests.sh
+@@ -78,6 +78,14 @@ else
+     bad 16 "returns: $returns (want only 'return 0;' and one 'return 2;')"
+ fi
+ 
++# Row 20: tritonFirstDraw.c resolves adapter keys via tritonFdResolveAdapterKey
++# (covering M2 APG28112, M4 APG28132/APG26040/APG26041, M3 Max AURA6031, M5 AURA8171).
++if grep -q 'tritonFdResolveAdapterKey(' "$gate"; then
++    ok 20 "tritonFirstDraw.c resolves adapter HWIDs through tritonFdResolveAdapterKey()"
++else
++    bad 20 "tritonFirstDraw.c does not call tritonFdResolveAdapterKey()"
++fi
++
+ flags="-std=c11 -Wall -Wextra -Wpedantic -Wconversion -Werror"
+ inc="-I$umd/compat -I$repo/drivers/AppleAgxWddm/core"
+ srcs="$umd/compat/tritonFdGate.c $here/tritonFdGateTests.c"
+diff --git a/umd/tests/tritonFdGateTests.c b/umd/tests/tritonFdGateTests.c
+index 3785bbb..2324f60 100644
+--- a/umd/tests/tritonFdGateTests.c
++++ b/umd/tests/tritonFdGateTests.c
+@@ -521,6 +521,186 @@ row18_all(void)
+           "TRITON_FD_ADMIT_ALL is distinct from REFUSE, ADMIT_DWM and ADMIT_TEST");
+ }
+ 
++static int
++open_adapter_allowed(int key_open, struct triton_fd_dword umd,
++                     struct triton_fd_dword test, struct triton_fd_dword all,
++                     struct img image)
++{
++    struct triton_fd_gate_in in;
++
++    memset(&in, 0, sizeof(in));
++    in.key_open = key_open;
++    in.umd = umd;
++    in.test = test;
++    in.all = all;
++    in.image = image.p;
++    in.image_len = image.n;
++    return tritonFdOpenAdapterAllowed(&in);
++}
++
++static void
++row19_open_adapter(void)
++{
++    const struct img dwm = IMG("C:\\Windows\\System32\\dwm.exe");
++    const struct img dwm_upper = IMG("C:\\Windows\\System32\\DWM.EXE");
++    const struct img non_dwm[] = {
++        IMG("C:\\t\\aurora-offscreen-test.exe"),
++        IMG("C:\\t\\d3d11_render_verify.exe"),
++        IMG("C:\\t\\aurora-gears-test.exe"),
++        IMG("C:\\Windows\\Explorer.EXE"),
++        IMG("C:\\dwm.exe\\other.exe"),
++        {NULL, 0u},
++    };
++    size_t i;
++
++    check(!open_adapter_allowed(1, ABSENT, ABSENT, ABSENT, dwm), 19,
++          "OpenAdapter refuses dwm.exe when AgxwFirstDrawUmd is absent");
++    check(!open_adapter_allowed(1, ABSENT, SET_ON, SET_ON, dwm), 19,
++          "OpenAdapter refuses dwm.exe even when Test+All are set without Umd");
++    check(!open_adapter_allowed(1, dw(1u), ABSENT, ABSENT, dwm), 19,
++          "OpenAdapter refuses dwm.exe when AgxwFirstDrawUmd != J13F");
++    check(!open_adapter_allowed(1, ABSENT, ABSENT, ABSENT, dwm_upper), 19,
++          "OpenAdapter refuses DWM.EXE (case-insensitive) when Umd absent");
++    check(!open_adapter_allowed(0, SET_ON, SET_ON, SET_ON, dwm), 19,
++          "OpenAdapter refuses dwm.exe when driver key failed to open");
++    check(open_adapter_allowed(1, SET_ON, ABSENT, ABSENT, dwm), 19,
++          "OpenAdapter allows dwm.exe when AgxwFirstDrawUmd == J13F");
++    check(open_adapter_allowed(1, SET_ON, ABSENT, ABSENT, dwm_upper), 19,
++          "OpenAdapter allows DWM.EXE when AgxwFirstDrawUmd == J13F");
++
++    for (i = 0; i < sizeof(non_dwm) / sizeof(non_dwm[0]); i++) {
++        check(open_adapter_allowed(1, ABSENT, ABSENT, ABSENT, non_dwm[i]), 19,
++              "OpenAdapter stays allowed for non-dwm with all switches off");
++        check(open_adapter_allowed(0, ABSENT, ABSENT, ABSENT, non_dwm[i]), 19,
++              "OpenAdapter stays allowed for non-dwm even without driver key");
++    }
++    check(tritonFdOpenAdapterAllowed(NULL), 19,
++          "OpenAdapter NULL input stays allowed");
++}
++
++struct fake_adapter_probe {
++    const char *want_hwid;
++    const char *bad_format_hwid;
++    unsigned probes;
++};
++
++static long
++fake_probe_adapter(void *ctx, const struct triton_fd_adapter_hwid *entry)
++{
++    struct fake_adapter_probe *p = ctx;
++
++    p->probes++;
++    if (p->bad_format_hwid != NULL &&
++        strcmp(entry->hwid, p->bad_format_hwid) == 0)
++        return 11L; /* ERROR_BAD_FORMAT: ghost entry skipped */
++    if (p->want_hwid != NULL && strcmp(entry->hwid, p->want_hwid) == 0)
++        return 0L;
++    return ERROR_FILE_NOT_FOUND_;
++}
++
++static void
++row20_adapter_hwids(void)
++{
++    const struct img supported[] = {
++        IMG("ACPI\\APG28112"),
++        IMG("ACPI\\APG28132"),
++        IMG("ACPI\\APG26040"),
++        IMG("ACPI\\APG26041"),
++        IMG("ACPI\\AURA6031"),
++        IMG("ACPI\\AURA8171"),
++        IMG("acpi\\apg28132"),
++        IMG("Acpi\\Apg26040"),
++        IMG("acpi\\apg26041"),
++    };
++    const struct img unsupported[] = {
++        IMG("ACPI\\APG281320"),
++        IMG("ACPI\\APG26041\\0"),
++        IMG("ACPI\\APG2604"),
++        IMG("PCI\\VEN_106B&DEV_0001"),
++        IMG("ACPI\\APG26041\0extra"),
++        IMG("ACPI\\APG2604\uFF11"),
++        IMG(""),
++        {NULL, 0u},
++    };
++    const struct triton_fd_adapter_hwid *hwids;
++    const struct triton_fd_adapter_hwid *matched = NULL;
++    size_t count = 0u, i;
++    int seen_8112 = 0, seen_8132 = 0, seen_6040 = 0, seen_6041 = 0, seen_8171 = 0;
++
++    hwids = tritonFdAdapterHwids(&count);
++    check(hwids != NULL && count >= 5u, 20, "adapter HWID catalog is populated");
++    for (i = 0u; i < count; i++) {
++        check(hwids[i].hwid != NULL && hwids[i].enum_subkey != NULL &&
++                  hwids[i].step_name != NULL && hwids[i].chip_id != 0u,
++              20, "every adapter HWID entry has hwid, enum_subkey, step_name, chip_id");
++        if (strcmp(hwids[i].hwid, "ACPI\\APG28112") == 0) seen_8112 = 1;
++        if (strcmp(hwids[i].hwid, "ACPI\\APG28132") == 0 &&
++            hwids[i].chip_id == AGXW_AGREE_G16G_CHIP_ID) seen_8132 = 1;
++        if (strcmp(hwids[i].hwid, "ACPI\\APG26040") == 0 &&
++            hwids[i].chip_id == AGXW_AGREE_G16S_CHIP_ID) seen_6040 = 1;
++        if (strcmp(hwids[i].hwid, "ACPI\\APG26041") == 0 &&
++            hwids[i].chip_id == AGXW_AGREE_G16C_CHIP_ID) seen_6041 = 1;
++        if (strcmp(hwids[i].hwid, "ACPI\\AURA8171") == 0) seen_8171 = 1;
++    }
++    check(seen_8112 && seen_8132 && seen_6040 && seen_6041 && seen_8171, 20,
++          "catalog includes M2 APG28112, M4 APG28132/APG26040/APG26041, and M5 AURA8171");
++
++    for (i = 0u; i < sizeof(supported) / sizeof(supported[0]); i++)
++        check(tritonFdAdapterHwidSupported(supported[i].p, supported[i].n), 20,
++              "supported Apple Silicon GPU ACPI HWID is recognized");
++    for (i = 0u; i < sizeof(unsupported) / sizeof(unsupported[0]); i++)
++        check(!tritonFdAdapterHwidSupported(unsupported[i].p, unsupported[i].n),
++              20, "unknown, malformed, or look-alike HWID is refused");
++
++    /* Resolve each M4 adapter (and M2/M5) cleanly, skipping absent/ghost earlier keys. */
++    {
++        static const char *const targets[] = {
++            "ACPI\\APG28112", "ACPI\\APG28132", "ACPI\\APG26040",
++            "ACPI\\APG26041", "ACPI\\AURA6031", "ACPI\\AURA8171"
++        };
++        const struct img dwm = IMG("C:\\Windows\\System32\\dwm.exe");
++
++        for (i = 0u; i < sizeof(targets) / sizeof(targets[0]); i++) {
++            struct fake_adapter_probe probe = {targets[i], NULL, 0u};
++            long st = tritonFdResolveAdapterKey(fake_probe_adapter, &probe, &matched);
++            int key_open = (st == 0L);
++
++            check(key_open && matched != NULL &&
++                      strcmp(matched->hwid, targets[i]) == 0 &&
++                      probe.probes == i + 1u,
++                  20, "resolver locates exact adapter Enum key in order");
++            /* Safe fallback for dwm.exe when AgxwFirstDrawUmd is off; admit when opted in. */
++            check(!open_adapter_allowed(key_open, ABSENT, ABSENT, ABSENT, dwm) &&
++                      decide(key_open, ABSENT, ABSENT, dwm) == TRITON_FD_REFUSE,
++                  20, "dwm.exe keeps safe fallback on adapter when AgxwFirstDrawUmd is off");
++            check(open_adapter_allowed(key_open, SET_ON, ABSENT, ABSENT, dwm) &&
++                      decide(key_open, SET_ON, ABSENT, dwm) == TRITON_FD_ADMIT_DWM,
++                  20, "dwm.exe admits cleanly on adapter when AgxwFirstDrawUmd is opted in");
++        }
++    }
++
++    /* Ghost APG28112 key with invalid Driver shape skips to live M4 Max APG26041. */
++    {
++        struct fake_adapter_probe probe = {"ACPI\\APG26041", "ACPI\\APG28112", 0u};
++        long st = tritonFdResolveAdapterKey(fake_probe_adapter, &probe, &matched);
++        check(st == 0L && matched != NULL &&
++                  strcmp(matched->hwid, "ACPI\\APG26041") == 0,
++              20, "invalid ghost APG28112 entry falls through to live M4 APG26041");
++    }
++
++    /* Missing adapter keys fail closed (dwm.exe refuses cleanly). */
++    {
++        struct fake_adapter_probe probe = {NULL, NULL, 0u};
++        long st = tritonFdResolveAdapterKey(fake_probe_adapter, &probe, &matched);
++        check(st == ERROR_FILE_NOT_FOUND_ && probe.probes == count &&
++                  !open_adapter_allowed(0, SET_ON, SET_ON, SET_ON,
++                                        IMG("C:\\Windows\\System32\\dwm.exe")),
++              20, "absent adapter keys fail closed");
++        check(tritonFdResolveAdapterKey(NULL, NULL, &matched) == -1L && matched == NULL,
++              20, "NULL probe callback fails closed");
++    }
++}
++
+ int
+ main(void)
+ {
+@@ -540,11 +720,13 @@ main(void)
+     row14_readback();
+     row17_gears();
+     row18_all();
++    row19_open_adapter();
++    row20_adapter_hwids();
+     if (g_failed != 0) {
+         printf("tritonFdGate host test: %u of %u checks FAILED\n", g_failed,
+                g_checks);
+         return 1;
+     }
+-    printf("tritonFdGate host test: %u checks OK (rows 1-14, 17-18)\n", g_checks);
++    printf("tritonFdGate host test: %u checks OK (rows 1-14, 17-20)\n", g_checks);
+     return 0;
+ }
+diff --git a/umd/vendor/triton/tritonDDI.c b/umd/vendor/triton/tritonDDI.c
+index 2f43187..7bb38f0 100644
+--- a/umd/vendor/triton/tritonDDI.c
++++ b/umd/vendor/triton/tritonDDI.c
+@@ -1411,6 +1411,9 @@ HRESULT APIENTRY OpenAdapter10_2(D3D10DDIARG_OPENADAPTER *pOpenData)
+     TR_LOG("OpenAdapter10_2: Interface=0x%08x Version=0x%08x",
+            pOpenData->Interface, pOpenData->Version);
+ 
++    if (!tritonFirstDrawOpenAdapterAllowed())
++        return DXGI_ERROR_UNSUPPORTED;
++
+     PTRITON_ADAPTER pAdapter = (PTRITON_ADAPTER)(
+         HeapAlloc(GetProcessHeap(), HEAP_ZERO_MEMORY, sizeof(TRITON_ADAPTER)));
+     if (!pAdapter) return E_OUTOFMEMORY;

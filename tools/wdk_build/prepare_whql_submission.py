@@ -352,6 +352,9 @@ def resolve_companion_file(
         [
             wdk_signed_dir / spec.name / filename,
             wdk_signed_dir / Path(filename).stem / filename,
+            W11_DEV / "borealis-build" / "out" / "mesa-m4-latest" / "bin" / filename,
+            W11_DEV / "borealis-build" / "out" / "mesa-m4-latest" / "icd" / filename,
+            W11_DEV / "m4-stage" / "borealis-wddm-umd" / filename,
             W11_DEV / "borealis-build" / "out" / "borealis-umd-bundle-t8112" / filename,
         ]
     )
@@ -585,15 +588,25 @@ def audit_driver(
     # ------------------------------------------------------------------
     # 5. SourceDisksFiles / Companion DLLs / Strings cross-check
     # ------------------------------------------------------------------
-    src_files = {line.split("=", 1)[0].strip().lower() for _ln, line in doc.get_section("sourcedisksfiles") if "=" in line}
+    src_files_ordered = [line.split("=", 1)[0].strip() for _ln, line in doc.get_section("sourcedisksfiles") if "=" in line]
+    src_files = {name.lower() for name in src_files_ordered}
     checks["source_disks_has_sys"] = spec.sys_name.lower() in src_files
     if not checks["source_disks_has_sys"]:
         errors.append(f"[SourceDisksFiles] does not list '{spec.sys_name}'")
 
+    effective_companions: tuple[str, ...] = spec.companion_files
+    if spec.optional_external:
+        inf_companions = tuple(
+            name for name in src_files_ordered if name.lower() != spec.sys_name.lower()
+        )
+        if inf_companions:
+            effective_companions = inf_companions
+            report["companion_files"] = list(effective_companions)
+
     staged_companions: list[str] = []
-    if spec.companion_files:
+    if effective_companions:
         companions_ok = True
-        for comp in spec.companion_files:
+        for comp in effective_companions:
             in_inf = comp.lower() in src_files
             if not in_inf:
                 if spec.optional_external:

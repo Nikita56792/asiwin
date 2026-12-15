@@ -1954,8 +1954,8 @@ static void test_prp_sgl_edge_cases(void)
 {
     ans_prp_list_t prps;
 
-    /* 1. Max transfer (1 MiB) at unaligned +0x200 offset spans exactly 257 physical pages
-     *    and writes exactly 256 entries (2048 B) into the single 4 KiB PRP list page */
+    /* 1. Max transfer (512 KiB) at unaligned +0x200 offset spans exactly 129 physical pages
+     *    and writes exactly 128 entries (1024 B) into the single 4 KiB PRP list page */
     ans_sg_span_t max_sg[ANS_MAX_DATA_PAGES];
     max_sg[0].address = 0x818000200ULL;
     max_sg[0].length  = ANS_PRP_PAGE_SIZE - 0x200u;
@@ -1968,7 +1968,7 @@ static void test_prp_sgl_edge_cases(void)
 
     CHECK(ans_sg_to_prps(max_sg, ANS_MAX_DATA_PAGES, ANS_MAX_TRANSFER, false, &prps) == ANS_PRP_OK);
     CHECK(prps.count == ANS_MAX_DATA_PAGES);
-    CHECK(prps.count == 257u && prps.bytes == 1024u * 1024u);
+    CHECK(prps.count == 129u && prps.bytes == 512u * 1024u);
     CHECK(prps.page[0] == 0x818000200ULL);
 
     /* Aligned 64-bit fast path (matches 4 KiB-aligned PrpListVa[tag] in production) */
@@ -2177,7 +2177,7 @@ static void test_fault_injection_reset_timeout_and_s0ix(void)
 
 static void test_wave2_perf_optimizations(void)
 {
-    /* --- Subtest A: MDTS parsing (0 -> 512 KiB, 1..8 -> 8 KiB..1 MiB, >=9 -> clamped 1 MiB) & VPD 0xB0 --- */
+    /* --- Subtest A: MDTS parsing (0 -> 512 KiB, 1..7 -> 8 KiB..512 KiB, >=8 -> clamped 512 KiB) & VPD 0xB0 --- */
     uint8_t ctrl_id[4096];
     uint8_t ns_id[4096];
     memset(ctrl_id, 0, sizeof(ctrl_id));
@@ -2192,9 +2192,9 @@ static void test_wave2_perf_optimizations(void)
         { 5u,   128u * 1024u },         /* 2^5 * 4 KiB = 128 KiB */
         { 6u,   256u * 1024u },         /* 2^6 * 4 KiB = 256 KiB */
         { 7u,   512u * 1024u },         /* 2^7 * 4 KiB = 512 KiB */
-        { 8u,   1024u * 1024u },        /* Real M2/M4 SSD: 2^8 * 4 KiB = 1 MiB */
-        { 9u,   1024u * 1024u },        /* 2 MiB clamped to 1 MiB ANS_MAX_TRANSFER */
-        { 255u, 1024u * 1024u },        /* clamped without shift UB */
+        { 8u,   512u * 1024u },         /* 1 MiB clamped to 512 KiB ANS_MAX_TRANSFER */
+        { 9u,   512u * 1024u },         /* 2 MiB clamped to 512 KiB ANS_MAX_TRANSFER */
+        { 255u, 512u * 1024u },         /* clamped without shift UB */
     };
     for (size_t i = 0; i < sizeof(mdts_cases) / sizeof(mdts_cases[0]); i++) {
         ctrl_id[77] = mdts_cases[i].mdts;
@@ -2803,7 +2803,7 @@ static void test_p0_p1_fixes_regression(void)
         mock_hw_destroy(&hw);
     }
 
-    /* --- Subtest C: Full 1 MiB (257 unaligned pages) PRP list & scattered DMA R/W --- */
+    /* --- Subtest C: Full 512 KiB (129 unaligned pages) PRP list & scattered DMA R/W --- */
     {
         mock_hw_t hw;
         mock_hw_init(&hw, m4, m4->dram_base);
@@ -2818,12 +2818,12 @@ static void test_p0_p1_fixes_regression(void)
         CHECK(ans_nvme_enable(&ctrl, 100000u) == ANS_NVME_OK);
         CHECK(ans_nvme_create_io_queues(&ctrl, 100000u) == ANS_NVME_OK);
 
-        const uint32_t xfer_bytes = 1024u * 1024u; /* 1 MiB */
-        const uint32_t n_blocks   = xfer_bytes / 4096u; /* 256 blocks */
+        const uint32_t xfer_bytes = ANS_MAX_TRANSFER; /* 512 KiB */
+        const uint32_t n_blocks   = xfer_bytes / 4096u; /* 128 blocks */
         uint64_t prp_list_pa = 0ULL;
         uint8_t *prp_list_va = mock_dram_alloc(&hw, ANS_PRP_PAGE_SIZE, ANS_PRP_PAGE_SIZE, &prp_list_pa);
 
-        /* Allocate 257 contiguous pages starting at unaligned +0x400 offset for 1 MiB write */
+        /* Allocate 129 contiguous pages starting at unaligned +0x400 offset for 512 KiB write */
         uint64_t wr_base_pa = 0ULL, rd_base_pa = 0ULL;
         uint8_t *wr_raw = mock_dram_alloc(&hw, xfer_bytes + ANS_PRP_PAGE_SIZE, ANS_PRP_PAGE_SIZE, &wr_base_pa);
         uint8_t *rd_raw = mock_dram_alloc(&hw, xfer_bytes + ANS_PRP_PAGE_SIZE, ANS_PRP_PAGE_SIZE, &rd_base_pa);
@@ -2840,13 +2840,13 @@ static void test_p0_p1_fixes_regression(void)
         ans_prp_list_t prps;
         ans_sg_span_t sg = { .address = wr_pa, .length = xfer_bytes };
         CHECK(ans_sg_to_prps(&sg, 1u, xfer_bytes, false, &prps) == ANS_PRP_OK);
-        CHECK(prps.count == 257u && prps.bytes == xfer_bytes);
+        CHECK(prps.count == ANS_MAX_DATA_PAGES && prps.bytes == xfer_bytes);
 
         uint64_t prp1 = 0ULL, prp2 = 0ULL;
         CHECK(ans_prp_populate_sqe(&prps, prp_list_va, prp_list_pa, &prp1, &prp2));
         CHECK(prp1 == wr_pa && prp2 == prp_list_pa);
         const uint64_t *prp_entries = (const uint64_t *)(const void *)prp_list_va;
-        for (uint32_t i = 1u; i < 257u; i++) {
+        for (uint32_t i = 1u; i < ANS_MAX_DATA_PAGES; i++) {
             CHECK(prp_entries[i - 1u] == wr_base_pa + (uint64_t)i * ANS_PRP_PAGE_SIZE);
         }
 
@@ -2858,11 +2858,11 @@ static void test_p0_p1_fixes_regression(void)
         CHECK(ans_nvme_exec_sync(&ctrl, ANS_QUEUE_IO, tag, &sqe,
                                  ANS_DMA_TO_DEVICE, 100000u, &cqe) == ANS_NVME_OK);
 
-        /* Read back 1 MiB into unaligned +0x400 destination spanning 257 pages */
+        /* Read back 512 KiB into unaligned +0x400 destination spanning 129 pages */
         sg.address = rd_pa;
         sg.length  = xfer_bytes;
         CHECK(ans_sg_to_prps(&sg, 1u, xfer_bytes, false, &prps) == ANS_PRP_OK);
-        CHECK(prps.count == 257u);
+        CHECK(prps.count == ANS_MAX_DATA_PAGES);
         CHECK(ans_prp_populate_sqe(&prps, prp_list_va, prp_list_pa, &prp1, &prp2));
         CHECK(ans_nvme_alloc_tag(&ctrl, ANS_QUEUE_IO, &tag));
         ans_nvme_build_rw_sqe(&sqe, false, 1u, 16ULL, (uint16_t)(n_blocks - 1u), prp1, prp2);
@@ -3048,6 +3048,111 @@ static void test_m4_unified_reg9_regression(void)
 }
 
 /* ==========================================================================
+ * Test 16: v1.0.0.13 Regression - Split Prepare/Doorbell (ANS2 Missed-IRQ
+ *          Erratum Synchronization) & 512 KiB (128-Break) Parity
+ * ========================================================================== */
+
+static void test_v13_split_doorbell_and_512k_regression(void)
+{
+    /* Verify 512 KiB / 128-break transfer parity with proven 1.0.0.11 */
+    CHECK(ANS_MAX_TRANSFER == 512u * 1024u);
+    CHECK(ANS_MAX_DATA_PAGES == 129u);
+
+    const ans_soc_profile_t *m4 = ans_soc_get_profile(ANS_SOC_T8132);
+    CHECK(m4 != NULL);
+
+    mock_hw_t hw;
+    mock_hw_init(&hw, m4, m4->dram_base);
+    ans_rtkit_t rtk;
+    CHECK(ans_rtkit_attach_running(&rtk, &g_mock_ops_m4_strict, &hw));
+
+    ans_nvme_queue_t q[ANS_TOTAL_QUEUES];
+    alloc_mq_queues(&hw, q, ANS_TOTAL_QUEUES);
+
+    ans_nvme_ctrl_t ctrl;
+    CHECK(ans_nvme_init(&ctrl, m4, &g_mock_ops_m4_strict, &hw, &rtk, q) == ANS_NVME_OK);
+    CHECK(ans_nvme_enable(&ctrl, 100000u) == ANS_NVME_OK);
+    CHECK(ans_nvme_create_io_queues(&ctrl, 100000u) == ANS_NVME_OK);
+    ans_nvme_configure_nsid_guard(&ctrl, 3u, false);
+
+    uint64_t wr_pa = 0ULL, rd_pa = 0ULL;
+    uint8_t *wr_va = mock_dram_alloc(&hw, 4096u, 4096u, &wr_pa);
+    uint8_t *rd_va = mock_dram_alloc(&hw, 4096u, 4096u, &rd_pa);
+    for (uint32_t i = 0u; i < 4096u; i++) {
+        wr_va[i] = (uint8_t)((i * 29u + 0x5Au) & 0xffu);
+    }
+    memset(rd_va, 0u, 4096u);
+
+    /* 1. Lock-free ans_nvme_prepare_sqe writes SQE + TCB WITHOUT touching doorbell or mask */
+    uint32_t tag = 0u;
+    CHECK(ans_nvme_alloc_tag(&ctrl, ANS_QUEUE_IO, &tag) && tag == 0u);
+
+    ans_nvme_sqe_t sqe;
+    ans_nvme_build_rw_sqe(&sqe, true, 1u, 32ULL, 0u, wr_pa, 0ULL);
+
+    uint32_t db_before  = hw.iosq_db_writes_q[ANS_QUEUE_IO];
+    uint32_t wmb_before = hw.dma_wmb_calls;
+    uint64_t sub_before = ctrl.stats.submissions;
+
+    CHECK(ans_nvme_prepare_sqe(&ctrl, ANS_QUEUE_IO, tag, &sqe, ANS_DMA_TO_DEVICE) == ANS_NVME_OK);
+    CHECK(hw.iosq_db_writes_q[ANS_QUEUE_IO] == db_before); /* No doorbell yet! */
+    CHECK(hw.dma_wmb_calls == wmb_before);                 /* Barrier deferred to ring_sq_db! */
+    CHECK(ctrl.stats.submissions == sub_before);
+    CHECK(ans_nvme_total_outstanding(&ctrl) == 0ULL);
+    CHECK(ctrl.q[ANS_QUEUE_IO].sq[tag].tag == tag);
+    CHECK(ctrl.q[ANS_QUEUE_IO].tcb[tag].dma_flags == ANS_DMA_TO_DEVICE);
+    CHECK(ctrl.q[ANS_QUEUE_IO].tcb[tag].prp1 == wr_pa);
+
+    /* 2. Locked ans_nvme_ring_sq_db emits dma_wmb + LIN_ISQ_DB (0x24910) and updates mask */
+    CHECK(ans_nvme_ring_sq_db(&ctrl, ANS_QUEUE_IO, tag) == ANS_NVME_OK);
+    CHECK(hw.iosq_db_writes_q[ANS_QUEUE_IO] == db_before + 1u);
+    CHECK(hw.dma_wmb_calls == wmb_before + 1u);
+    CHECK(ctrl.stats.submissions == sub_before + 1u);
+    CHECK(ans_nvme_total_outstanding(&ctrl) == (1ULL << tag));
+
+    /* Double-ring on an already-busy tag is rejected without touching doorbell */
+    CHECK(ans_nvme_ring_sq_db(&ctrl, ANS_QUEUE_IO, tag) == ANS_NVME_BUSY);
+    CHECK(hw.iosq_db_writes_q[ANS_QUEUE_IO] == db_before + 1u);
+
+    /* Drain completion and verify readback via split prepare + ring */
+    drain_ctx_t dctx = { 0, 0, 0 };
+    uint32_t drained = 0u;
+    CHECK(ans_nvme_drain_cq(&ctrl, ANS_QUEUE_IO, ANS_IO_QUEUE_DEPTH,
+                            on_cqe_cb, &dctx, &drained) == ANS_NVME_OK);
+    CHECK(drained == 1u && ans_nvme_total_outstanding(&ctrl) == 0ULL);
+
+    CHECK(ans_nvme_alloc_tag(&ctrl, ANS_QUEUE_IO, &tag));
+    ans_nvme_build_rw_sqe(&sqe, false, 1u, 32ULL, 0u, rd_pa, 0ULL);
+    CHECK(ans_nvme_prepare_sqe(&ctrl, ANS_QUEUE_IO, tag, &sqe, ANS_DMA_FROM_DEVICE) == ANS_NVME_OK);
+    CHECK(ans_nvme_ring_sq_db(&ctrl, ANS_QUEUE_IO, tag) == ANS_NVME_OK);
+    CHECK(ans_nvme_drain_cq(&ctrl, ANS_QUEUE_IO, ANS_IO_QUEUE_DEPTH,
+                            on_cqe_cb, &dctx, &drained) == ANS_NVME_OK);
+    CHECK(drained == 1u && memcmp(wr_va, rd_va, 4096u) == 0);
+
+    /* 3. NSID=1 write guard blocks inside ans_nvme_prepare_sqe before touching SQ/TCB/DB */
+    ans_nvme_build_rw_sqe(&sqe, true, 2u, 32ULL, 0u, wr_pa, 0ULL);
+    CHECK(ans_nvme_prepare_sqe(&ctrl, ANS_QUEUE_IO, tag, &sqe, ANS_DMA_TO_DEVICE) == ANS_NVME_PROTECTED);
+
+    /* 4. Concurrent fatal fault between prepare_sqe and ring_sq_db fails closed with ZERO DB write */
+    ans_nvme_build_flush_sqe(&sqe, 1u);
+    CHECK(ans_nvme_prepare_sqe(&ctrl, ANS_QUEUE_IO, tag, &sqe, ANS_DMA_NONE) == ANS_NVME_OK);
+    db_before = hw.iosq_db_writes_q[ANS_QUEUE_IO];
+    ctrl.faulted = true;
+    CHECK(ans_nvme_ring_sq_db(&ctrl, ANS_QUEUE_IO, tag) == ANS_NVME_STATE);
+    CHECK(hw.iosq_db_writes_q[ANS_QUEUE_IO] == db_before);
+    CHECK(ans_nvme_total_outstanding(&ctrl) == 0ULL);
+
+    /* Invalid queue/tag guards on ans_nvme_ring_sq_db */
+    ctrl.faulted = false;
+    CHECK(ans_nvme_ring_sq_db(NULL, ANS_QUEUE_IO, 0u) == ANS_NVME_INVALID);
+    CHECK(ans_nvme_ring_sq_db(&ctrl, 2u, 0u) == ANS_NVME_INVALID);
+    CHECK(ans_nvme_ring_sq_db(&ctrl, ANS_QUEUE_IO, ANS_IO_QUEUE_DEPTH - 1u) == ANS_NVME_INVALID);
+
+    CHECK(ans_nvme_shutdown(&ctrl, 100000u) == ANS_NVME_OK);
+    mock_hw_destroy(&hw);
+}
+
+/* ==========================================================================
  * Main Entry
  * ========================================================================== */
 
@@ -3070,6 +3175,7 @@ int main(void)
     RUN_TEST(test_single_queue_ans2_config);
     RUN_TEST(test_p0_p1_fixes_regression);
     RUN_TEST(test_m4_unified_reg9_regression);
+    RUN_TEST(test_v13_split_doorbell_and_512k_regression);
     printf("=== ALL %u TESTS PASSED (%u assertions, 0 failures) ===\n",
            g_tests_run, g_assertions);
     return 0;

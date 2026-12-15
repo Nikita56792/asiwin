@@ -450,7 +450,7 @@ bool ans_prp_populate_sqe(const ans_prp_list_t *pa_prps,
         return true;
     }
 
-    /* 3..257 pages: populate 4 KiB PRP list page with page[1..count-1] (up to 256 entries = 2048 B) */
+    /* 3..129 pages: populate 4 KiB PRP list page with page[1..count-1] (up to 128 entries = 1024 B) */
     if (!prp_list_va || prp_list_pa == 0 || (prp_list_pa & ANS_PRP_PAGE_MASK) != 0) {
         return false;
     }
@@ -868,8 +868,8 @@ bool ans_nvme_alloc_tag(const ans_nvme_ctrl_t *ctrl, uint32_t queue_id, uint32_t
     return true;
 }
 
-ans_nvme_status_t ans_nvme_submit(ans_nvme_ctrl_t *ctrl, uint32_t queue_id, uint32_t tag,
-                                  const ans_nvme_sqe_t *sqe, uint8_t dma_flags)
+ans_nvme_status_t ans_nvme_prepare_sqe(ans_nvme_ctrl_t *ctrl, uint32_t queue_id, uint32_t tag,
+                                       const ans_nvme_sqe_t *sqe, uint8_t dma_flags)
 {
     if (!ctrl || !sqe || !ans_queue_id_valid(ctrl, queue_id) || dma_flags > ANS_DMA_TO_DEVICE) {
         return ANS_NVME_INVALID;
@@ -944,12 +944,47 @@ ans_nvme_status_t ans_nvme_submit(ans_nvme_ctrl_t *ctrl, uint32_t queue_id, uint
     tcb->aes_unk[6] = 0ULL;
     tcb->aes_unk[7] = 0ULL;
 
+    return ANS_NVME_OK;
+}
+
+ans_nvme_status_t ans_nvme_ring_sq_db(ans_nvme_ctrl_t *ctrl, uint32_t queue_id, uint32_t tag)
+{
+    if (!ctrl || !ans_queue_id_valid(ctrl, queue_id)) {
+        return ANS_NVME_INVALID;
+    }
+    if (!ctrl->enabled || ctrl->faulted) {
+        return ANS_NVME_STATE;
+    }
+    if (queue_id >= ANS_QUEUE_IO && !ctrl->io_queues_ready) {
+        return ANS_NVME_STATE;
+    }
+
+    ans_nvme_queue_t *q = &ctrl->q[queue_id];
+    if (q->depth < 2u || tag >= q->depth - 1u) {
+        return ANS_NVME_INVALID;
+    }
+
+    uint64_t bit = 1ULL << tag;
+    if ((ans_mask_load(ctrl, &q->outstanding_mask) & bit) != 0) {
+        return ANS_NVME_BUSY;
+    }
+
     ans_mask_or(ctrl, &q->outstanding_mask, bit);
     ans_stat_inc(ctrl, &ctrl->stats.submissions);
 
     nvme_dma_wmb(ctrl);
     nvmmu_w32(ctrl, nvme_sq_doorbell_off(queue_id), tag);
     return ANS_NVME_OK;
+}
+
+ans_nvme_status_t ans_nvme_submit(ans_nvme_ctrl_t *ctrl, uint32_t queue_id, uint32_t tag,
+                                  const ans_nvme_sqe_t *sqe, uint8_t dma_flags)
+{
+    ans_nvme_status_t st = ans_nvme_prepare_sqe(ctrl, queue_id, tag, sqe, dma_flags);
+    if (st != ANS_NVME_OK) {
+        return st;
+    }
+    return ans_nvme_ring_sq_db(ctrl, queue_id, tag);
 }
 
 bool ans_nvme_peek_cqe(const ans_nvme_ctrl_t *ctrl, uint32_t queue_id)
