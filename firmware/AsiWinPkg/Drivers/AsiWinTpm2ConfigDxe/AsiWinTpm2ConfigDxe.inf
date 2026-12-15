@@ -1,0 +1,60 @@
+## @file
+#  AsiWinTpm2ConfigDxe: Early APRIORI DXE CRB fTPM 2.0 probe & SecurityPkg PCD
+#  activator for EFI_TCG2_PROTOCOL & Measured Boot (PCR 0/2/4/7).
+#
+#  SPDX-License-Identifier: BSD-2-Clause-Patent
+##
+
+[Defines]
+  INF_VERSION                    = 0x0001001A
+  BASE_NAME                      = AsiWinTpm2ConfigDxe
+  FILE_GUID                      = 6c8e2b40-9a17-4d5e-b203-7f41c8e95a12
+  MODULE_TYPE                    = DXE_DRIVER
+  VERSION_STRING                 = 1.0
+  ENTRY_POINT                    = AsiWinTpm2ConfigEntry
+
+[Sources]
+  AsiWinTpm2ConfigDxe.c
+  AsiWinTpm2ConfigCore.h
+  AsiWinTpm2ConfigCore.c
+
+[Packages]
+  ArmPkg/ArmPkg.dec
+  EmbeddedPkg/EmbeddedPkg.dec
+  MdeModulePkg/MdeModulePkg.dec
+  MdePkg/MdePkg.dec
+  OvmfPkg/OvmfPkg.dec
+  SecurityPkg/SecurityPkg.dec
+  AsiWinPkg/AsiWinPkg.dec
+
+[LibraryClasses]
+  ArmHvcLib
+  BaseLib
+  BaseMemoryLib
+  DebugLib
+  FdtLib
+  HobLib
+  IoLib
+  MapMmioLib
+  PcdLib
+  UefiBootServicesTableLib
+  UefiDriverEntryPoint
+
+[Protocols]
+  gEfiCpuArchProtocolGuid                      ## CONSUMES
+
+[Guids]
+  gEfiTpmDeviceInstanceNoneGuid                ## SOMETIMES_CONSUMES
+  gEfiTpmDeviceInstanceTpm20DtpmGuid           ## SOMETIMES_CONSUMES
+  gFdtHobGuid                                  ## SOMETIMES_CONSUMES
+
+[FixedPcd]
+  gAsiWinTokenSpaceGuid.PcdAsiWinSocTarget
+
+[Pcd]
+  gEfiSecurityPkgTokenSpaceGuid.PcdTpmBaseAddress   ## PRODUCES
+  gEfiSecurityPkgTokenSpaceGuid.PcdTpmInstanceGuid  ## PRODUCES
+  gEfiSecurityPkgTokenSpaceGuid.PcdTpm2HashMask     ## PRODUCES
+
+[Depex]
+  gEfiCpuArchProtocolGuid

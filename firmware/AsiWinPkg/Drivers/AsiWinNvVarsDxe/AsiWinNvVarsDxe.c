@@ -10,13 +10,15 @@
   Lifecycle:
     1. Boot Init (DXE_RUNTIME_DRIVER):
          - Allocates physically contiguous EfiRuntimeServicesData buffers:
-             * mRuntimeMailbox (ASIMBX1\0 64-byte header + 256 KiB ASINV01\0 payload)
+             * mRuntimeMailbox (ASIMBX1\0 64-byte header + 512 KiB ASINV02\0 payload)
              * mRuntimeStore   (offset-addressed shadow NV store with tombstone ring)
-             * mRuntimeWorkBuf (256 KiB zero-alloc runtime serialization scratch)
-         - Probes EL2 SMCCC64 HVC ASI_NVVARS_RUNTIME_HVC_ID (0xC6000039):
-             * OP_QUERY    (0): probe availability (safe fallback on ENOSYS / -1)
-             * OP_LOAD     (3): read back any runtime-flushed mailbox from prior boot
-             * OP_REGISTER (1): register mRuntimeMailboxPhys GPA with EL2
+             * mRuntimeWorkBuf (512 KiB zero-alloc runtime serialization scratch)
+         - Probes EL2 SMCCC64 HVC ASI_NVVARS_RUNTIME_HVC_ID (0xC6000040):
+             * OP_QUERY           (0): probe availability (safe fallback on ENOSYS / -1)
+             * OP_LOAD            (3): read back any runtime-flushed mailbox from prior boot
+             * OP_REGISTER        (1): register mRuntimeMailboxPhys GPA with EL2
+             * OP_COMMIT_SEAL     (4): seal authenticated NVRAM to EL2 vault at EndOfDxe
+             * OP_LOCK_END_OF_DXE (5): latch irreversible EndOfDxe auth lock in EL2
          - Hooks gRT->SetVariable and gRT->ResetSystem (updating gRT->Hdr.CRC32)
            and registers EVT_SIGNAL_VIRTUAL_ADDRESS_CHANGE to convert all runtime
            pointers cleanly (keeping mRuntimeMailboxPhys as physical GPA for EL2).
@@ -24,18 +26,24 @@
          - If EL2 OP_LOAD already restored a newer runtime-modified mailbox,
            preserves it and schedules ESP writeback on next Save.
          - Otherwise opens \EFI\ASIWIN\NvVars.bin (falling back to NvVars.tmp),
-           validates magic/version/framing/CRC-32, and replays into NVRAM.
-    3. Boot Save phase (ReadyToBoot, ResetNotification, Protocol.Save()):
-         - Enumerates live NV variables, canonically serializes into ASINV01\0,
-           updates mRuntimeStore + baseline mRuntimeMailbox, and atomically writes
-           \EFI\ASIWIN\NvVars.bin on ESP only when changed.
+           validates magic/version (ASINV02 or legacy ASINV01)/framing/CRC-32,
+           and replays into NVRAM.
+    3. EndOfDxe & Boot Save phase (EndOfDxe, ReadyToBoot, ResetNotification, Protocol.Save()):
+         - Enumerates live NV variables, canonically serializes into ASINV02\0
+           (preserving TimeStamp, MonotonicCount, PubKeyIndex up to 512 KiB total
+           and 64 KiB per variable for Microsoft UEFI dbx), updates mRuntimeStore
+           + baseline mRuntimeMailbox, and atomically writes \EFI\ASIWIN\NvVars.bin
+           on ESP only when changed.
+         - On gEfiEndOfDxeEventGroupGuid: invokes EL2 HVC 0xC6000040 OP_COMMIT_SEAL
+           followed by OP_LOCK_END_OF_DXE and latches local mEndOfDxeLocked.
     4. Post-ExitBootServices Runtime phase (mAtRuntime == TRUE):
          - Zero Boot Services, zero heap allocations, zero FAT32 I/O.
          - gRT->SetVariable delegates to VariableRuntimeDxe first, then mirrors
-           validated NV mutations (creates, updates, appends, delete tombstones)
-           into mRuntimeStore, commits a canonical ASINV01\0 snapshot with
-           monotonic Sequence + dual CRC-32 into mRuntimeMailbox, cleans data
-           cachelines, and invokes EL2 HVC OP_FLUSH (0xC6000039, OP=2).
+           validated NV mutations (creates, updates, appends, delete tombstones,
+           and authenticated TimeStamp updates) into mRuntimeStore, commits a
+           canonical ASINV02\0 snapshot with monotonic Sequence + dual CRC-32
+           into mRuntimeMailbox, cleans data cachelines, and invokes EL2 HVC
+           OP_FLUSH (0xC6000040, OP=2).
          - If EL2 returns ENOSYS / SMCCC_NOT_SUPPORTED, gracefully disables
            further HVCs while retaining the intact dirty mailbox in RAM.
          - gRT->ResetSystem issues a final dirty-mailbox flush before resetting.
@@ -115,6 +123,7 @@ STATIC EFI_EVENT   mFsNotifyEvent        = NULL;
 STATIC VOID        *mFsRegistration      = NULL;
 STATIC EFI_EVENT   mResetNotifyEvent     = NULL;
 STATIC VOID        *mResetRegistration   = NULL;
+STATIC EFI_EVENT   mEndOfDxeEvent        = NULL;
 STATIC EFI_EVENT   mReadyToBootEvent     = NULL;
 STATIC EFI_EVENT   mExitBootServicesEvt  = NULL;
 STATIC EFI_EVENT   mVirtualAddrChangeEvt = NULL;
@@ -124,6 +133,7 @@ STATIC EFI_EVENT   mVirtualAddrChangeEvt = NULL;
 STATIC BOOLEAN                mAtRuntime            = FALSE;
 STATIC BOOLEAN                mRuntimeReady         = FALSE;
 STATIC BOOLEAN                mRuntimeStoreSynced   = FALSE;
+STATIC BOOLEAN                mEndOfDxeLocked       = FALSE;
 STATIC BOOLEAN                mInRuntimeHook        = FALSE;
 STATIC BOOLEAN                mEl2NvramHvcAvailable = FALSE;
 
@@ -309,9 +319,7 @@ AsiWinRuntimeSetVariable (
     return Status;
   }
 
-  if ((VariableName == NULL) || (VendorGuid == NULL) ||
-      (DataSize > ASI_NVVARS_MAX_VAR_DATA_SIZE))
-  {
+  if ((VariableName == NULL) || (VendorGuid == NULL)) {
     return Status;
   }
 
@@ -323,20 +331,94 @@ AsiWinRuntimeSetVariable (
   mInRuntimeHook = TRUE;
   CopyMem (GuidBytes.bytes, VendorGuid, sizeof (GuidBytes.bytes));
 
-  Changed   = false;
-  FmtStatus = asi_nvvars_rt_store_set (
-                mRuntimeStore,
-                (const uint16_t *)VariableName,
-                NameBytes,
-                &GuidBytes,
-                Attributes,
-                (const uint8_t *)Data,
-                (uint32_t)DataSize,
-                AtRuntime ? true : false,
-                mRuntimeWorkBuf,
-                ASI_NVVARS_MAX_STORE_SIZE,
-                &Changed
-                );
+  {
+    const uint8_t           *PayloadPtr;
+    UINTN                   PayloadSize;
+    asi_nvvars_auth_meta_t  AuthMeta;
+    const asi_nvvars_auth_meta_t *AuthMetaPtr;
+
+    PayloadPtr  = (const uint8_t *)Data;
+    PayloadSize = DataSize;
+    ZeroMem (&AuthMeta, sizeof (AuthMeta));
+    AuthMetaPtr = NULL;
+
+    /*
+     * Unwrap EFI_VARIABLE_AUTHENTICATION_2 (TimeStamp[16] + WIN_CERTIFICATE_UEFI_GUID)
+     * or EFI_VARIABLE_AUTHENTICATION (MonotonicCount[8] + WIN_CERTIFICATE_UEFI_GUID)
+     * so mRuntimeStore preserves canonical ASINV02 auth metadata and raw payload
+     * (supporting up to 64 KiB dbx payloads even when wrapped in PKCS#7 headers).
+     */
+    if (((Attributes & ASI_EFI_VAR_TIME_BASED_AUTH_WRITE) != 0u) &&
+        (PayloadPtr != NULL) &&
+        (PayloadSize >= (ASI_NVVARS_EFI_TIME_SIZE + 24u)))
+    {
+      UINT32  CertLen;
+      UINTN   HdrLen;
+
+      asi_nvvars_decode_efi_time (PayloadPtr, &AuthMeta.time_stamp);
+      CertLen = ((UINT32)PayloadPtr[16]) |
+                ((UINT32)PayloadPtr[17] << 8) |
+                ((UINT32)PayloadPtr[18] << 16) |
+                ((UINT32)PayloadPtr[19] << 24);
+      HdrLen = (UINTN)ASI_NVVARS_EFI_TIME_SIZE + (UINTN)CertLen;
+      if ((CertLen >= 24u) && (HdrLen <= PayloadSize)) {
+        PayloadPtr  += HdrLen;
+        PayloadSize -= HdrLen;
+        AuthMeta.flags = ASI_NVVARS_REC_FLAG_HAS_AUTH_META | ASI_NVVARS_REC_FLAG_TIME_BASED_AUTH;
+        AuthMetaPtr    = &AuthMeta;
+      }
+    } else if (((Attributes & ASI_EFI_VAR_AUTHENTICATED_WRITE_ACCESS) != 0u) &&
+               (PayloadPtr != NULL) &&
+               (PayloadSize >= (8u + 24u)))
+    {
+      UINT32  CertLen;
+      UINTN   HdrLen;
+      UINT64  MonoLo;
+      UINT64  MonoHi;
+
+      MonoLo = ((UINT64)PayloadPtr[0]) |
+               ((UINT64)PayloadPtr[1] << 8) |
+               ((UINT64)PayloadPtr[2] << 16) |
+               ((UINT64)PayloadPtr[3] << 24);
+      MonoHi = ((UINT64)PayloadPtr[4]) |
+               ((UINT64)PayloadPtr[5] << 8) |
+               ((UINT64)PayloadPtr[6] << 16) |
+               ((UINT64)PayloadPtr[7] << 24);
+      AuthMeta.monotonic_count = MonoLo | (MonoHi << 32);
+      CertLen = ((UINT32)PayloadPtr[8]) |
+                ((UINT32)PayloadPtr[9] << 8) |
+                ((UINT32)PayloadPtr[10] << 16) |
+                ((UINT32)PayloadPtr[11] << 24);
+      HdrLen = 8u + (UINTN)CertLen;
+      if ((CertLen >= 24u) && (HdrLen <= PayloadSize)) {
+        PayloadPtr  += HdrLen;
+        PayloadSize -= HdrLen;
+        AuthMeta.flags = ASI_NVVARS_REC_FLAG_HAS_AUTH_META | ASI_NVVARS_REC_FLAG_MONOTONIC_AUTH;
+        AuthMetaPtr    = &AuthMeta;
+      }
+    }
+
+    if (PayloadSize > ASI_NVVARS_MAX_VAR_DATA_SIZE) {
+      mInRuntimeHook = FALSE;
+      return Status;
+    }
+
+    Changed   = false;
+    FmtStatus = asi_nvvars_rt_store_set_auth (
+                  mRuntimeStore,
+                  (const uint16_t *)VariableName,
+                  NameBytes,
+                  &GuidBytes,
+                  Attributes,
+                  (PayloadSize > 0u) ? PayloadPtr : NULL,
+                  (uint32_t)PayloadSize,
+                  AuthMetaPtr,
+                  AtRuntime ? true : false,
+                  mRuntimeWorkBuf,
+                  ASI_NVVARS_MAX_STORE_SIZE,
+                  &Changed
+                  );
+  }
 
   if ((FmtStatus == ASI_NVVARS_OK) && Changed && AtRuntime) {
     NewSeq    = 0u;
@@ -617,7 +699,8 @@ UpdateSyncedSnapshot (
 
 /**
   Synchronize the pre-allocated EfiRuntimeServicesData shadow store and baseline
-  mailbox from a validated canonical ASINV01\0 image during Boot Services.
+  mailbox from a validated canonical ASINV02\0 (or legacy ASINV01\0) image
+  during Boot Services.
 **/
 STATIC
 VOID
@@ -635,13 +718,15 @@ SyncRuntimeShadowFromBlob (
     return;
   }
 
-  FmtStatus = asi_nvvars_rt_store_load_blob (mRuntimeStore, Blob, BlobLen);
-  if (FmtStatus != ASI_NVVARS_OK) {
-    DEBUG ((DEBUG_WARN, "[ASIWIN-NVVARS] Runtime shadow load_blob failed (err=%u)\n", (UINT32)FmtStatus));
-    return;
-  }
+  if (!asi_nvvars_rt_store_is_end_of_dxe_locked (mRuntimeStore)) {
+    FmtStatus = asi_nvvars_rt_store_load_blob (mRuntimeStore, Blob, BlobLen);
+    if (FmtStatus != ASI_NVVARS_OK) {
+      DEBUG ((DEBUG_WARN, "[ASIWIN-NVVARS] Runtime shadow load_blob failed (err=%u)\n", (UINT32)FmtStatus));
+      return;
+    }
 
-  mRuntimeStoreSynced = TRUE;
+    mRuntimeStoreSynced = TRUE;
+  }
 
   if (CommitBaselineMailbox) {
     uint64_t  Seq = 0u;
@@ -1239,7 +1324,7 @@ Cleanup:
 
 /**
   Enumerate all live UEFI NV variables during Boot Services into a canonical
-  ASINV01\0 buffer, and synchronize mRuntimeStore + baseline mRuntimeMailbox.
+  ASINV02\0 buffer, and synchronize mRuntimeStore + baseline mRuntimeMailbox.
 **/
 STATIC
 EFI_STATUS
@@ -1389,7 +1474,7 @@ CaptureLiveNvVars (
       {
         DEBUG ((
           DEBUG_WARN,
-          "[ASIWIN-NVVARS] 256 KiB store cap reached; skipping '%s' (%uB)\n",
+          "[ASIWIN-NVVARS] 512 KiB store cap reached; skipping '%s' (%uB)\n",
           NameBuf,
           (UINT32)DataSize
           ));
@@ -1407,12 +1492,46 @@ CaptureLiveNvVars (
       CopyMem (Arena + DataOff, DataBuf, DataSize);
       ArenaUsed = NextArenaUsed;
 
+      ZeroMem (&Records[RecordCount], sizeof (Records[RecordCount]));
       Records[RecordCount].vendor_guid = GuidBytes;
       Records[RecordCount].attributes  = Attrs;
       Records[RecordCount].name        = (const uint16_t *)(Arena + AlignedNameOff);
       Records[RecordCount].name_bytes  = (uint32_t)ActualNameBytes;
       Records[RecordCount].data        = Arena + DataOff;
       Records[RecordCount].data_size   = (uint32_t)DataSize;
+
+      if (mRuntimeReady && (mRuntimeStore != NULL)) {
+        asi_nvvars_auth_meta_t  SavedMeta;
+
+        ZeroMem (&SavedMeta, sizeof (SavedMeta));
+        if (asi_nvvars_rt_store_get_auth (
+              mRuntimeStore,
+              (const uint16_t *)NameBuf,
+              (uint32_t)ActualNameBytes,
+              &GuidBytes,
+              NULL,
+              NULL,
+              NULL,
+              &SavedMeta
+              ) == ASI_NVVARS_OK)
+        {
+          Records[RecordCount].auth_meta = SavedMeta;
+        }
+      }
+
+      if (((Attrs & ASI_EFI_VAR_AUTH_WRITE_MASK) != 0u) &&
+          ((Records[RecordCount].auth_meta.flags & ASI_NVVARS_REC_FLAG_HAS_AUTH_META) == 0u))
+      {
+        Records[RecordCount].auth_meta.flags |= ASI_NVVARS_REC_FLAG_HAS_AUTH_META;
+        if ((Attrs & ASI_EFI_VAR_TIME_BASED_AUTH_WRITE) != 0u) {
+          Records[RecordCount].auth_meta.flags |= ASI_NVVARS_REC_FLAG_TIME_BASED_AUTH;
+        }
+
+        if ((Attrs & ASI_EFI_VAR_AUTHENTICATED_WRITE_ACCESS) != 0u) {
+          Records[RecordCount].auth_meta.flags |= ASI_NVVARS_REC_FLAG_MONOTONIC_AUTH;
+        }
+      }
+
       RecordCount++;
       EstimatedStoreBytes += RecSerializedSize;
     }
@@ -1641,6 +1760,121 @@ OnSimpleFileSystemProtocol (
 }
 
 /**
+  EndOfDxe callback: captures and persists authenticated NVRAM state, seals it
+  into the EL2 vault via HVC 0xC6000040 OP_COMMIT_SEAL, latches the local
+  EndOfDxe lock, and signals EL2 HVC 0xC6000040 OP_LOCK_END_OF_DXE.
+**/
+STATIC
+VOID
+EFIAPI
+OnEndOfDxe (
+  IN EFI_EVENT  Event,
+  IN VOID       *Context
+  )
+{
+  UINT64        SealSeq;
+  UINT32        PayloadLen;
+  UINTN         FlushBytes;
+  BOOLEAN       Sealed;
+  ARM_HVC_ARGS  Args;
+
+  if (mAtRuntime || mEndOfDxeLocked) {
+    return;
+  }
+
+  if (!mVarsLoaded) {
+    ScanAndLoadEsp ();
+  }
+
+  /* Capture and persist any Secure Boot / authenticated variables enrolled before EndOfDxe. */
+  SaveNvVarsToEsp (L"EndOfDxe");
+
+  /* Latch local EndOfDxe authenticated-variable lock permanently for this boot. */
+  mEndOfDxeLocked = TRUE;
+  if (mRuntimeReady && (mRuntimeStore != NULL)) {
+    asi_nvvars_rt_store_lock_end_of_dxe (mRuntimeStore);
+  }
+
+  SealSeq = (mRuntimeStore != NULL) ? mRuntimeStore->sequence : 0u;
+  Sealed  = FALSE;
+
+  if (mRuntimeReady && (mRuntimeMailbox != NULL) && (mRuntimeMailboxPhys != 0)) {
+    (void)asi_nvvars_mbox_mark_sealed (
+            mRuntimeMailbox,
+            ASI_NVVARS_MBOX_TOTAL_SIZE,
+            false,
+            true
+            );
+
+    PayloadLen = ((UINT32)mRuntimeMailbox[0x1C]) |
+                 ((UINT32)mRuntimeMailbox[0x1D] << 8) |
+                 ((UINT32)mRuntimeMailbox[0x1E] << 16) |
+                 ((UINT32)mRuntimeMailbox[0x1F] << 24);
+    FlushBytes = ASI_NVVARS_MBOX_HEADER_SIZE;
+    if (PayloadLen <= ASI_NVVARS_MAX_STORE_SIZE) {
+      FlushBytes += PayloadLen;
+    }
+
+    MemoryFence ();
+    WriteBackDataCacheRange (mRuntimeMailbox, FlushBytes);
+
+    if (mEl2NvramHvcAvailable) {
+      /* 1. Seal authenticated NVRAM snapshot to EL2 vault (OP_COMMIT_SEAL). */
+      ZeroMem (&Args, sizeof (Args));
+      Args.Arg0 = (UINTN)ASI_NVVARS_RUNTIME_HVC_ID;
+      Args.Arg1 = (UINTN)ASI_NVVARS_HVC_OP_COMMIT_SEAL;
+      Args.Arg2 = (UINTN)mRuntimeMailboxPhys;
+      Args.Arg3 = (UINTN)SealSeq;
+      ArmCallHvc (&Args);
+
+      if (Args.Arg0 == 0) {
+        Sealed = TRUE;
+        (void)asi_nvvars_mbox_mark_sealed (
+                mRuntimeMailbox,
+                ASI_NVVARS_MBOX_TOTAL_SIZE,
+                true,
+                true
+                );
+        MemoryFence ();
+        WriteBackDataCacheRange (mRuntimeMailbox, ASI_NVVARS_MBOX_HEADER_SIZE);
+      } else if (!IsEl2HvcNotSupported (Args.Arg0)) {
+        DEBUG ((
+          DEBUG_WARN,
+          "[ASIWIN-NVVARS] EL2 HVC 0x%lx OP_COMMIT_SEAL returned 0x%lx\n",
+          (UINT64)ASI_NVVARS_RUNTIME_HVC_ID,
+          (UINT64)Args.Arg0
+          ));
+      }
+
+      /* 2. Signal irreversible EndOfDxe lock to EL2 (OP_LOCK_END_OF_DXE). */
+      ZeroMem (&Args, sizeof (Args));
+      Args.Arg0 = (UINTN)ASI_NVVARS_RUNTIME_HVC_ID;
+      Args.Arg1 = (UINTN)ASI_NVVARS_HVC_OP_LOCK_END_OF_DXE;
+      Args.Arg2 = (UINTN)mRuntimeMailboxPhys;
+      Args.Arg3 = 0;
+      ArmCallHvc (&Args);
+
+      if ((Args.Arg0 != 0) && !IsEl2HvcNotSupported (Args.Arg0)) {
+        DEBUG ((
+          DEBUG_WARN,
+          "[ASIWIN-NVVARS] EL2 HVC 0x%lx OP_LOCK_END_OF_DXE returned 0x%lx\n",
+          (UINT64)ASI_NVVARS_RUNTIME_HVC_ID,
+          (UINT64)Args.Arg0
+          ));
+      }
+    }
+  }
+
+  DEBUG ((
+    DEBUG_INFO,
+    "[ASIWIN-NVVARS] EndOfDxe lock latched (EL2=%u, sealed=%u, seq=%lu)\n",
+    mEl2NvramHvcAvailable ? 1u : 0u,
+    Sealed ? 1u : 0u,
+    SealSeq
+    ));
+}
+
+/**
   ReadyToBoot callback: ensures load was attempted, then persists any changed
   non-volatile UEFI variables and updates the runtime shadow store + mailbox
   before launching bootmgfw.efi / UEFI Shell.
@@ -1812,7 +2046,7 @@ CanProbeWel2Hvc (
 
 /**
   Allocate physically contiguous EfiRuntimeServicesData buffers for the runtime
-  NVRAM shadow store + EL2 shared mailbox, probe/register with EL2 HVC 0xC6000039,
+  NVRAM shadow store + EL2 shared mailbox, probe/register with EL2 HVC 0xC6000040,
   and replay any runtime-persisted mailbox retained by EL2 from the previous boot.
 **/
 STATIC
@@ -1884,7 +2118,7 @@ InitRuntimeNvramBridge (
   (void)asi_nvvars_mbox_init (mRuntimeMailbox, ASI_NVVARS_MBOX_TOTAL_SIZE);
   mRuntimeReady = TRUE;
 
-  /* Probe EL2 NVRAM runtime persistence HVC (0xC6000039) safely. */
+  /* Probe EL2 NVRAM runtime persistence HVC (0xC6000040) safely. */
   if (!CanProbeWel2Hvc ()) {
     DEBUG ((
       DEBUG_INFO,
@@ -2068,7 +2302,20 @@ AsiWinNvVarsEntry (
                      &mFsRegistration
                      );
 
-  /* 5. Persist modified variables & sync runtime baseline before OS / Shell launch. */
+  /* 5. Seal authenticated NVRAM & latch EndOfDxe lock via EL2 HVC 0xC6000040. */
+  Status = gBS->CreateEventEx (
+                  EVT_NOTIFY_SIGNAL,
+                  TPL_CALLBACK,
+                  OnEndOfDxe,
+                  NULL,
+                  &gEfiEndOfDxeEventGroupGuid,
+                  &mEndOfDxeEvent
+                  );
+  if (EFI_ERROR (Status)) {
+    DEBUG ((DEBUG_WARN, "[ASIWIN-NVVARS] CreateEventEx(EndOfDxe) failed: %r\n", Status));
+  }
+
+  /* 6. Persist modified variables & sync runtime baseline before OS / Shell launch. */
   Status = gBS->CreateEventEx (
                   EVT_NOTIFY_SIGNAL,
                   TPL_CALLBACK,

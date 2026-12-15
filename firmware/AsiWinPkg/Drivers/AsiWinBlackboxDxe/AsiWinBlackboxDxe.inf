@@ -1,0 +1,50 @@
+## @file
+#  AsiWinBlackboxDxe: Outbound RAMOOPS crash-only flight recorder (HVC 0xC6000041)
+#  and \EFI\ASIWIN\boot.cfg validator DXE driver for AsiWinPkg.
+#
+#  SPDX-License-Identifier: BSD-2-Clause-Patent
+##
+
+[Defines]
+  INF_VERSION                    = 0x0001001A
+  BASE_NAME                      = AsiWinBlackboxDxe
+  FILE_GUID                      = 9d42a7c1-8e54-4b29-a316-5f0c82e74d93
+  MODULE_TYPE                    = DXE_DRIVER
+  VERSION_STRING                 = 1.0
+  ENTRY_POINT                    = AsiWinBlackboxEntry
+
+[Sources]
+  AsiWinBlackboxDxe.c
+  AsiWinBlackboxCore.h
+  AsiWinBlackboxCore.c
+
+[Packages]
+  ArmPkg/ArmPkg.dec
+  MdeModulePkg/MdeModulePkg.dec
+  MdePkg/MdePkg.dec
+  AsiWinPkg/AsiWinPkg.dec
+
+[LibraryClasses]
+  ArmHvcLib
+  BaseLib
+  BaseMemoryLib
+  CacheMaintenanceLib
+  DebugLib
+  DevicePathLib
+  MemoryAllocationLib
+  UefiBootServicesTableLib
+  UefiDriverEntryPoint
+  UefiLib
+  UefiRuntimeServicesTableLib
+
+[Protocols]
+  gEfiDevicePathProtocolGuid        ## CONSUMES
+  gEfiSimpleFileSystemProtocolGuid  ## CONSUMES
+
+[Guids]
+  gAsiWinTokenSpaceGuid             ## CONSUMES
+  gEfiEventReadyToBootGuid          ## CONSUMES
+  gEfiFileInfoGuid                  ## CONSUMES
+
+[Depex]
+  gEfiVariableArchProtocolGuid AND gEfiVariableWriteArchProtocolGuid

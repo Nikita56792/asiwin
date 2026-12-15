@@ -8,11 +8,11 @@
 #   ./generate_test_keys.sh [--out /tmp/asiwin-sb-keys] [--days 365] [--cn-prefix "AsiWin Test"]
 #
 # Outputs (written strictly to OUT_DIR outside git):
-#   - PK.{key,crt,der}, KEK.{key,crt,der}, db.{key,crt,der}
+#   - PK.{key,crt,der}, KEK.{key,crt,der}, db.{key,crt,der}, dbx.bin (placeholder SHA-256 ESL)
 #   - owner.guid (fresh random RFC 4122 v4 owner GUID)
 #   - If efitools (cert-to-efi-sig-list, sign-efi-sig-list) is installed:
 #       PK.esl, KEK.esl, db.esl, PK.auth, KEK.auth, db.auth
-#   - enroll_notes.txt (step-by-step UEFI Setup / Shell enrollment summary)
+#   - enroll_notes.txt (step-by-step UEFI Setup / EnrollFromDefaultKeysApp summary)
 set -euo pipefail
 
 OUT_DIR="/tmp/asiwin-sb-keys"
@@ -108,6 +108,23 @@ gen_cert "PK"  "${CN_PREFIX} Platform Key (PK)"
 gen_cert "KEK" "${CN_PREFIX} Key Exchange Key (KEK)"
 gen_cert "db"  "${CN_PREFIX} Signature Database (db)"
 
+# Generate a minimal valid SHA-256 EFI_SIGNATURE_LIST placeholder dbx.bin so
+# `--default-keys-dir "$OUT_ABS"` (SecureBootDefaultKeysDxe + EnrollFromDefaultKeysApp)
+# can provision dbxDefault out of the box (replace with Microsoft UEFI dbxupdate.bin for prod).
+python3 - "$OWNER_GUID" "$OUT_ABS/dbx.bin" <<'PY'
+import struct, sys, uuid
+owner = uuid.UUID(sys.argv[1]).bytes_le
+# EFI_CERT_SHA256_GUID = {c1c41626-504c-4092-aca9-41f936934328}
+sha256_guid = uuid.UUID("c1c41626-504c-4092-aca9-41f936934328").bytes_le
+sig_size = 16 + 32  # SignatureOwner (16B) + SHA-256 digest (32B)
+list_size = 28 + sig_size
+hdr = sha256_guid + struct.pack("<III", list_size, 0, sig_size)
+# Placeholder dummy SHA-256 digest (all 0x00) for local test builds only
+entry = owner + bytes(32)
+with open(sys.argv[2], "wb") as f:
+    f.write(hdr + entry)
+PY
+
 HAVE_EFITOOLS="no"
 if command -v cert-to-efi-sig-list >/dev/null 2>&1 && \
    command -v sign-efi-sig-list >/dev/null 2>&1; then
@@ -129,26 +146,32 @@ Owner GUID : $OWNER_GUID
 Output Dir : $OUT_ABS
 efitools   : $HAVE_EFITOOLS
 
-1. Copy ONLY public certificates (*.der, and *.auth if generated) to a FAT32 ESP
+1. Copy ONLY public certificates (*.der, dbx.bin, and *.auth if generated) to a FAT32 ESP
    directory such as \EFI\ASIWIN\KEYS\ (NEVER copy *.key private keys to the ESP).
 
-2. Enroll via UEFI Setup (SecureBootConfigDxe):
-   - Boot AsiWinPkg built with: ./firmware/build_uefi.sh --secure-boot ...
+2. Option A — One-step build-time default key provisioning + EnrollFromDefaultKeysApp:
+   - Build AsiWinPkg with:
+       ./firmware/build_uefi.sh --soc t8132 --hvc --secure-boot --default-keys-dir $OUT_ABS DEBUG
+   - Boot to UEFI Shell and run EnrollFromDefaultKeysApp.efi (enrolls PKDefault/KEKDefault/dbDefault/dbxDefault).
+
+3. Option B — Interactive enrollment via UEFI Setup (SecureBootConfigDxe):
+   - Boot AsiWinPkg built with: ./firmware/build_uefi.sh --soc t8132 --hvc --secure-boot DEBUG
    - Enter Setup -> Device Manager -> Secure Boot Configuration
    - Set Secure Boot Mode = Custom Mode -> Custom Secure Boot Options
    - Enroll db  : DB Options  -> Enroll Signature -> Enroll Signature Using File -> \EFI\ASIWIN\KEYS\db.der
    - Enroll KEK : KEK Options -> Enroll KEK       -> Enroll KEK Using File       -> \EFI\ASIWIN\KEYS\KEK.der
    - Enroll PK  : PK Options  -> Enroll PK        -> Enroll PK Using File        -> \EFI\ASIWIN\KEYS\PK.der
-     (Enrolling PK transitions SetupMode=0 and SecureBoot=1.)
+     (Enrolling PK transitions SetupMode=0 and SecureBoot=1; EndOfDxe seals NVRAM via HVC 0xC6000040.)
 
-3. To boot official Windows 11 ARM64 bootmgfw.efi with Secure Boot ON, also
-   enroll Microsoft's public DER certificates into KEK and db:
+4. To boot official Windows 11 ARM64 bootmgfw.efi with Secure Boot ON, also
+   enroll Microsoft's public DER certificates into KEK and db (and replace dbx.bin
+   with the official Microsoft UEFI dbxupdate_arm64.bin, supported up to 64 KiB):
    - KEK: Microsoft Corporation KEK CA 2011 / Microsoft Corporation KEK 2K CA 2023
    - db : Microsoft Windows Production PCA 2011 / Windows UEFI CA 2023
           Microsoft Corporation UEFI CA 2011 / Microsoft UEFI CA 2023
 
-4. Remove $OUT_ABS when testing is complete so no stray test keys remain on disk.
+5. Remove $OUT_ABS when testing is complete so no stray test keys remain on disk.
 EOF
 
-echo "Generated certificates: PK.der, KEK.der, db.der (efitools .esl/.auth: $HAVE_EFITOOLS)"
+echo "Generated certificates: PK.der, KEK.der, db.der, dbx.bin (efitools .esl/.auth: $HAVE_EFITOOLS)"
 echo "Instructions saved to : $OUT_ABS/enroll_notes.txt"

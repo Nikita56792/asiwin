@@ -3,12 +3,13 @@
 #  ARM64 on Apple Silicon (EL1 under EL2 hypervisor or QEMU virt EL2 bench).
 #
 #  Build flags:
-#    -D ASI_SOC=QEMU_VIRT | T6041 | T8112 | T8132   (default: QEMU_VIRT)
-#    -D ASI_CONSOLE_PL011=TRUE | FALSE      (default: TRUE on QEMU_VIRT, FALSE on T6041/T8112/T8132)
+#    -D ASI_SOC=QEMU_VIRT | T6041 | T6040 | T8112 | T8132  (default: QEMU_VIRT)
+#    -D ASI_CONSOLE_PL011=TRUE | FALSE      (default: TRUE on QEMU_VIRT, FALSE on Apple Silicon)
 #    -D ASI_VGIC_SELFTEST=TRUE | FALSE      (default: TRUE)
 #    -D BUILD_SHELL=TRUE | FALSE            (default: TRUE)
-#    -D SECURE_BOOT_ENABLE=TRUE | FALSE     (default: FALSE; opt-in UEFI Secure Boot)
-#    -D TPM2_ENABLE=TRUE | FALSE            (default: TRUE; Measured Boot PCR[0..7] via DxeTpmMeasurementLib)
+#    -D SECURE_BOOT_ENABLE=TRUE | FALSE     (default: FALSE; opt-in UEFI Secure Boot, 4 MiB FD)
+#    -D SECURE_BOOT_DEFAULT_KEYS_DIR=NONE|<dir> (optional external PK/KEK/db/dbx key dir; NEVER in git)
+#    -D TPM2_ENABLE=TRUE | FALSE            (default: TRUE; Measured Boot PCR[0..7] via AsiWinTpm2ConfigDxe + Tcg2Dxe)
 #
 #  SPDX-License-Identifier: BSD-2-Clause-Patent
 ##
@@ -30,6 +31,7 @@
 
   DEFINE BUILD_SHELL             = TRUE
   DEFINE SECURE_BOOT_ENABLE      = FALSE
+  DEFINE SECURE_BOOT_DEFAULT_KEYS_DIR = NONE
   DEFINE TPM2_ENABLE             = TRUE
   DEFINE NETWORK_ENABLE          = FALSE
   DEFINE NETWORK_IP4_ENABLE      = FALSE
@@ -38,10 +40,17 @@
 
   DEFINE DEBUG_PRINT_ERROR_LEVEL = 0x8000004F
 
-  # 3 MB relocatable Linux arm64 Image FD
+!if $(SECURE_BOOT_ENABLE) == TRUE
+  # 4 MB relocatable Linux arm64 Image FD (OpenSSL + TCG2 + EnrollFromDefaultKeysApp)
+  DEFINE FD_SIZE_IN_MB           = 4
+  DEFINE FD_SIZE                 = 0x400000
+  DEFINE FD_NUM_BLOCKS           = 0x400
+!else
+  # 3 MB relocatable Linux arm64 Image FD (Wave 11 parity)
   DEFINE FD_SIZE_IN_MB           = 3
   DEFINE FD_SIZE                 = 0x300000
   DEFINE FD_NUM_BLOCKS           = 0x300
+!endif
 
 !include ArmVirtPkg/ArmVirtStackCookies.dsc.inc
 !include MdePkg/MdeLibs.dsc.inc
@@ -311,6 +320,12 @@
   gAsiWinTokenSpaceGuid.PcdAsiWinDefaultCoreCount|16
   gAsiWinTokenSpaceGuid.PcdAsiWinFbReportBgr8|TRUE
   gAsiWinTokenSpaceGuid.PcdAsiWinRamDiskVerify|FALSE
+!elseif "$(ASI_SOC)" == "T6040"
+  # Apple M4 Pro (T6040, 14-core): shares T604x SocTarget=1 with DsdtT6040.inf
+  gAsiWinTokenSpaceGuid.PcdAsiWinSocTarget|1
+  gAsiWinTokenSpaceGuid.PcdAsiWinDefaultCoreCount|14
+  gAsiWinTokenSpaceGuid.PcdAsiWinFbReportBgr8|TRUE
+  gAsiWinTokenSpaceGuid.PcdAsiWinRamDiskVerify|FALSE
 !elseif "$(ASI_SOC)" == "T8112"
   gAsiWinTokenSpaceGuid.PcdAsiWinSocTarget|2
   gAsiWinTokenSpaceGuid.PcdAsiWinDefaultCoreCount|8
@@ -351,11 +366,11 @@
   gEmbeddedTokenSpaceGuid.PcdMemoryTypeEfiACPIMemoryNVS|0x3C
   gEmbeddedTokenSpaceGuid.PcdMemoryTypeEfiReservedMemoryType|0
 !if $(SECURE_BOOT_ENABLE) == TRUE
-  gEmbeddedTokenSpaceGuid.PcdMemoryTypeEfiRuntimeServicesData|900
+  gEmbeddedTokenSpaceGuid.PcdMemoryTypeEfiRuntimeServicesData|1200
   gEmbeddedTokenSpaceGuid.PcdMemoryTypeEfiRuntimeServicesCode|0x500
   gEmbeddedTokenSpaceGuid.PcdMemoryTypeEfiBootServicesCode|1500
 !else
-  gEmbeddedTokenSpaceGuid.PcdMemoryTypeEfiRuntimeServicesData|600
+  gEmbeddedTokenSpaceGuid.PcdMemoryTypeEfiRuntimeServicesData|800
   gEmbeddedTokenSpaceGuid.PcdMemoryTypeEfiRuntimeServicesCode|0x424
   gEmbeddedTokenSpaceGuid.PcdMemoryTypeEfiBootServicesCode|1000
 !endif
@@ -368,18 +383,17 @@
   gEfiMdeModulePkgTokenSpaceGuid.PcdCpuStackGuard|TRUE
 
   gArmPlatformTokenSpaceGuid.PcdCPUCorePrimaryStackSize|0x4000
+  # 64 KiB single variable / auth variable limit (supports Microsoft UEFI dbx > 32 KiB)
+  # and 512 KiB variable store size matching AsiWinNvVarsDxe ASINV02 store cap.
+  gEfiMdeModulePkgTokenSpaceGuid.PcdMaxVariableSize|0x10000
+  gEfiMdeModulePkgTokenSpaceGuid.PcdMaxAuthVariableSize|0x10000
 !if $(SECURE_BOOT_ENABLE) == TRUE
-  gEfiMdeModulePkgTokenSpaceGuid.PcdMaxVariableSize|0x8000
-  gEfiMdeModulePkgTokenSpaceGuid.PcdMaxAuthVariableSize|0x8000
   # Enforce UEFI Secure Boot signature verification on images from all media sources
   gEfiSecurityPkgTokenSpaceGuid.PcdOptionRomImageVerificationPolicy|0x04
   gEfiSecurityPkgTokenSpaceGuid.PcdFixedMediaImageVerificationPolicy|0x04
   gEfiSecurityPkgTokenSpaceGuid.PcdRemovableMediaImageVerificationPolicy|0x04
-!else
-  gEfiMdeModulePkgTokenSpaceGuid.PcdMaxVariableSize|0x2000
-  gEfiMdeModulePkgTokenSpaceGuid.PcdMaxAuthVariableSize|0x2800
 !endif
-  gEfiMdeModulePkgTokenSpaceGuid.PcdVariableStoreSize|0x40000
+  gEfiMdeModulePkgTokenSpaceGuid.PcdVariableStoreSize|0x80000
   gArmPlatformTokenSpaceGuid.PcdSystemMemoryUefiRegionSize|0x04000000
   gEfiMdeModulePkgTokenSpaceGuid.PcdEmuVariableNvModeEnable|TRUE
 
@@ -478,8 +492,16 @@
   SecurityPkg/VariableAuthenticated/SecureBootConfigDxe/SecureBootConfigDxe.inf
   SecurityPkg/Hash2DxeCrypto/Hash2DxeCrypto.inf
   SecurityPkg/EnrollFromDefaultKeysApp/EnrollFromDefaultKeysApp.inf
+!if "$(SECURE_BOOT_DEFAULT_KEYS_DIR)" != "NONE"
+  # Provision PKDefault / KEKDefault / dbDefault / dbxDefault from external key dir
+  # (paired with matching FREEFORM FFS sections in AsiWinPkg.fdf).
+  SecurityPkg/VariableAuthenticated/SecureBootDefaultKeysDxe/SecureBootDefaultKeysDxe.inf
+!endif
 !endif
 !if $(TPM2_ENABLE) == TRUE
+  # Dispatched in APRIORI DXE strictly BEFORE Tcg2Dxe.inf to probe CRB fTPM
+  # at 0x0F4000000 and activate PcdTpmBaseAddress / PcdTpmInstanceGuid / PcdTpm2HashMask.
+  AsiWinPkg/Drivers/AsiWinTpm2ConfigDxe/AsiWinTpm2ConfigDxe.inf
   SecurityPkg/Tcg/Tcg2Dxe/Tcg2Dxe.inf {
     <LibraryClasses>
       Tpm2DeviceLib|SecurityPkg/Library/Tpm2DeviceLibRouter/Tpm2DeviceLibRouterDxe.inf
@@ -521,6 +543,7 @@
       NULL|MdeModulePkg/Library/VarCheckUefiLib/VarCheckUefiLib.inf
   }
   AsiWinPkg/Drivers/AsiWinNvVarsDxe/AsiWinNvVarsDxe.inf
+  AsiWinPkg/Drivers/AsiWinBlackboxDxe/AsiWinBlackboxDxe.inf
   EmbeddedPkg/RealTimeClockRuntimeDxe/RealTimeClockRuntimeDxe.inf
   SecurityPkg/RandomNumberGenerator/RngDxe/RngDxe.inf
 
@@ -570,6 +593,8 @@
   MdeModulePkg/Universal/Acpi/AcpiTableDxe/AcpiTableDxe.inf
 !if "$(ASI_SOC)" == "T6041"
   AsiWinPkg/AcpiTables/DsdtT6041.inf
+!elseif "$(ASI_SOC)" == "T6040"
+  AsiWinPkg/AcpiTables/DsdtT6040.inf
 !elseif "$(ASI_SOC)" == "T8112"
   AsiWinPkg/AcpiTables/DsdtT8112.inf
 !elseif "$(ASI_SOC)" == "T8132"

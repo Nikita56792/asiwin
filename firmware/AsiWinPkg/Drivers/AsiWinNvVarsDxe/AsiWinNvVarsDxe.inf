@@ -1,6 +1,6 @@
 ## @file
-#  AsiWinNvVarsDxe: ESP file-backed & post-ExitBootServices runtime UEFI NVRAM
-#  persistence driver (\EFI\ASIWIN\NvVars.bin + EL2 HVC 0xC6000039 mailbox).
+#  AsiWinNvVarsDxe: ESP file-backed & post-ExitBootServices authenticated UEFI
+#  NVRAM persistence driver (\EFI\ASIWIN\NvVars.bin + EL2 HVC 0xC6000040).
 #
 #  SPDX-License-Identifier: BSD-2-Clause-Patent
 ##
@@ -10,7 +10,7 @@
   BASE_NAME                      = AsiWinNvVarsDxe
   FILE_GUID                      = 3e91b6c4-5d28-4a73-8f19-b4d2c70e615a
   MODULE_TYPE                    = DXE_RUNTIME_DRIVER
-  VERSION_STRING                 = 2.0
+  VERSION_STRING                 = 3.0
   ENTRY_POINT                    = AsiWinNvVarsEntry
 
 [Sources]
@@ -45,6 +45,7 @@
   gEfiSimpleFileSystemProtocolGuid  ## CONSUMES
 
 [Guids]
+  gEfiEndOfDxeEventGroupGuid        ## CONSUMES
   gEfiEventExitBootServicesGuid     ## CONSUMES
   gEfiEventReadyToBootGuid          ## CONSUMES
   gEfiEventVirtualAddressChangeGuid ## CONSUMES

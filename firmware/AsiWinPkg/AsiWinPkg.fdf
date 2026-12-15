@@ -1,13 +1,17 @@
 ## @file
-#  AsiWinPkg.fdf: Flash description producing ASI_WIN_EFI.fd — a 3 MB
-#  relocatable Linux arm64 Image FD for Apple Silicon EL2 hypervisors and
-#  QEMU virt EL2 testing.
+#  AsiWinPkg.fdf: Flash description producing ASI_WIN_EFI.fd — a 3 MB (default)
+#  or 4 MB (SECURE_BOOT_ENABLE=TRUE) relocatable Linux arm64 Image FD for Apple
+#  Silicon EL2 hypervisors and QEMU virt EL2 testing.
 #
 #  SPDX-License-Identifier: BSD-2-Clause-Patent
 ##
 
 [Defines]
+!if $(SECURE_BOOT_ENABLE) == TRUE
+  DEFINE FVMAIN_COMPACT_SIZE  = 0x3f8000
+!else
   DEFINE FVMAIN_COMPACT_SIZE  = 0x2f8000
+!endif
 
 [FD.ASI_WIN_EFI]
 BaseAddress   = 0x00000000|gArmTokenSpaceGuid.PcdFdBaseAddress
@@ -22,9 +26,24 @@ NumBlocks     = $(FD_NUM_BLOCKS)
 #   code0: adr x1, .
 #   code1: b 0x8000 (PrePi entry)
 #   text_offset = 512 KB
-#   image_size  = 3 MB (0x300000 == FD_SIZE)
+#   image_size  = 4 MB (0x400000) when SECURE_BOOT_ENABLE=TRUE, else 3 MB (0x300000)
 #   magic       = "ARM\x64" at +0x38
 #
+!if $(SECURE_BOOT_ENABLE) == TRUE
+0x00000000|0x00008000
+DATA = {
+  0x01, 0x00, 0x00, 0x10,                         # code0: adr x1, .
+  0xff, 0x1f, 0x00, 0x14,                         # code1: b 0x8000
+  0x00, 0x00, 0x08, 0x00, 0x00, 0x00, 0x00, 0x00, # text_offset: 512 KB
+  0x00, 0x00, 0x40, 0x00, 0x00, 0x00, 0x00, 0x00, # image_size: 4 MB
+  0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, # flags
+  0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, # res2
+  0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, # res3
+  0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, # res4
+  0x41, 0x52, 0x4d, 0x64,                         # magic: "ARM\x64"
+  0x00, 0x00, 0x00, 0x00                          # res5
+}
+!else
 0x00000000|0x00008000
 DATA = {
   0x01, 0x00, 0x00, 0x10,                         # code0: adr x1, .
@@ -38,6 +57,7 @@ DATA = {
   0x41, 0x52, 0x4d, 0x64,                         # magic: "ARM\x64"
   0x00, 0x00, 0x00, 0x00                          # res5
 }
+!endif
 
 0x00008000|$(FVMAIN_COMPACT_SIZE)
 gArmTokenSpaceGuid.PcdFvBaseAddress|gArmTokenSpaceGuid.PcdFvSize
@@ -64,6 +84,15 @@ READ_STATUS        = TRUE
 READ_LOCK_CAP      = TRUE
 READ_LOCK_STATUS   = TRUE
 
+APRIORI DXE {
+  INF MdeModulePkg/Universal/PCD/Dxe/Pcd.inf
+  INF ArmPkg/Drivers/CpuDxe/CpuDxe.inf
+!if $(TPM2_ENABLE) == TRUE
+  INF AsiWinPkg/Drivers/AsiWinTpm2ConfigDxe/AsiWinTpm2ConfigDxe.inf
+  INF SecurityPkg/Tcg/Tcg2Dxe/Tcg2Dxe.inf
+!endif
+}
+
   INF MdeModulePkg/Core/Dxe/DxeMain.inf
   INF MdeModulePkg/Universal/PCD/Dxe/Pcd.inf
   INF EmbeddedPkg/Drivers/FdtClientDxe/FdtClientDxe.inf
@@ -77,11 +106,31 @@ READ_LOCK_STATUS   = TRUE
   INF MdeModulePkg/Universal/MonotonicCounterRuntimeDxe/MonotonicCounterRuntimeDxe.inf
   INF MdeModulePkg/Universal/ResetSystemRuntimeDxe/ResetSystemRuntimeDxe.inf
   INF AsiWinPkg/Drivers/AsiWinNvVarsDxe/AsiWinNvVarsDxe.inf
+  INF AsiWinPkg/Drivers/AsiWinBlackboxDxe/AsiWinBlackboxDxe.inf
 !if $(SECURE_BOOT_ENABLE) == TRUE
   INF SecurityPkg/VariableAuthenticated/SecureBootConfigDxe/SecureBootConfigDxe.inf
   INF SecurityPkg/Hash2DxeCrypto/Hash2DxeCrypto.inf
+  INF SecurityPkg/EnrollFromDefaultKeysApp/EnrollFromDefaultKeysApp.inf
+!if "$(SECURE_BOOT_DEFAULT_KEYS_DIR)" != "NONE"
+  # Provision default PK/KEK/db/dbx FFS sections from external SECURE_BOOT_DEFAULT_KEYS_DIR
+  # (NEVER commit private keys or certificates into the git worktree).
+  INF SecurityPkg/VariableAuthenticated/SecureBootDefaultKeysDxe/SecureBootDefaultKeysDxe.inf
+  FILE FREEFORM = 85254ea7-4759-4fc4-82d4-5eed5fb0a4a0 {
+    SECTION RAW = $(SECURE_BOOT_DEFAULT_KEYS_DIR)/PK.der
+  }
+  FILE FREEFORM = 6f64916e-9f7a-4c35-b952-cd041efb05a3 {
+    SECTION RAW = $(SECURE_BOOT_DEFAULT_KEYS_DIR)/KEK.der
+  }
+  FILE FREEFORM = c491d352-7623-4843-accc-2791a7574421 {
+    SECTION RAW = $(SECURE_BOOT_DEFAULT_KEYS_DIR)/db.der
+  }
+  FILE FREEFORM = 5740766a-718e-4dc0-9935-c36f7d3f884f {
+    SECTION RAW = $(SECURE_BOOT_DEFAULT_KEYS_DIR)/dbx.bin
+  }
+!endif
 !endif
 !if $(TPM2_ENABLE) == TRUE
+  INF AsiWinPkg/Drivers/AsiWinTpm2ConfigDxe/AsiWinTpm2ConfigDxe.inf
   INF SecurityPkg/Tcg/Tcg2Dxe/Tcg2Dxe.inf
 !endif
   INF EmbeddedPkg/RealTimeClockRuntimeDxe/RealTimeClockRuntimeDxe.inf
@@ -138,6 +187,8 @@ READ_LOCK_STATUS   = TRUE
   INF MdeModulePkg/Universal/Acpi/AcpiTableDxe/AcpiTableDxe.inf
 !if "$(ASI_SOC)" == "T6041"
   INF RuleOverride = ASIWINDSDT AsiWinPkg/AcpiTables/DsdtT6041.inf
+!elseif "$(ASI_SOC)" == "T6040"
+  INF RuleOverride = ASIWINDSDT AsiWinPkg/AcpiTables/DsdtT6040.inf
 !elseif "$(ASI_SOC)" == "T8112"
   INF RuleOverride = ASIWINDSDT AsiWinPkg/AcpiTables/DsdtT8112.inf
 !elseif "$(ASI_SOC)" == "T8132"

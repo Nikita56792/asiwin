@@ -76,6 +76,12 @@ static const asi_nvvars_guid_t  kMsVendorGuid = {
     0xBDu, 0x60u, 0x28u, 0xF4u, 0xE7u, 0x8Fu, 0x78u, 0x4Bu }
 };
 
+/* EFI_IMAGE_SECURITY_DATABASE_GUID = {D719B2CB-3D3A-4596-A3BC-DAD00E67656F} */
+static const asi_nvvars_guid_t  kImageSecurityDbGuid = {
+  { 0xCBu, 0xB2u, 0x19u, 0xD7u, 0x3Au, 0x3Du, 0x96u, 0x45u,
+    0xA3u, 0xBCu, 0xDAu, 0xD0u, 0x0Eu, 0x67u, 0x65u, 0x6Fu }
+};
+
 static const asi_nvvars_guid_t  kCustomGuid = {
   { 0x10u, 0x20u, 0x30u, 0x40u, 0x50u, 0x60u, 0x70u, 0x80u,
     0x90u, 0xA0u, 0xB0u, 0xC0u, 0xD0u, 0xE0u, 0xF0u, 0x01u }
@@ -83,6 +89,12 @@ static const asi_nvvars_guid_t  kCustomGuid = {
 
 static const uint32_t  kAttrNvBsRt =
   ASI_EFI_VAR_NON_VOLATILE | ASI_EFI_VAR_BOOTSERVICE_ACCESS | ASI_EFI_VAR_RUNTIME_ACCESS;
+static const uint32_t  kAttrNvBsRtTimeAuth =
+  ASI_EFI_VAR_NON_VOLATILE | ASI_EFI_VAR_BOOTSERVICE_ACCESS |
+  ASI_EFI_VAR_RUNTIME_ACCESS | ASI_EFI_VAR_TIME_BASED_AUTH_WRITE;
+static const uint32_t  kAttrNvBsRtMonoAuth =
+  ASI_EFI_VAR_NON_VOLATILE | ASI_EFI_VAR_BOOTSERVICE_ACCESS |
+  ASI_EFI_VAR_RUNTIME_ACCESS | ASI_EFI_VAR_AUTHENTICATED_WRITE_ACCESS;
 static const uint32_t  kAttrVolBsRt =
   ASI_EFI_VAR_BOOTSERVICE_ACCESS | ASI_EFI_VAR_RUNTIME_ACCESS;
 
@@ -121,12 +133,13 @@ write_le32_raw (
 }
 
 typedef struct {
-  asi_nvvars_guid_t  guid;
-  uint32_t           attributes;
-  uint16_t           name[256];
-  uint32_t           name_bytes;
-  uint8_t            data[256];
-  uint32_t           data_size;
+  asi_nvvars_guid_t       guid;
+  uint32_t                attributes;
+  uint16_t                name[256];
+  uint32_t                name_bytes;
+  uint8_t                 data[256];
+  uint32_t                data_size;
+  asi_nvvars_auth_meta_t  auth_meta;
 } captured_var_t;
 
 typedef struct {
@@ -154,6 +167,7 @@ capture_visitor (
   dst->name_bytes = rec->name_bytes;
   memcpy (dst->name, rec->name, rec->name_bytes);
   dst->data_size = rec->data_size;
+  dst->auth_meta = rec->auth_meta;
   if (rec->data_size <= sizeof (dst->data)) {
     memcpy (dst->data, rec->data, rec->data_size);
   }
@@ -216,6 +230,7 @@ test_serialize_deserialize_roundtrip (
   uint32_t                  replayed;
   asi_nvvars_status_t       st;
 
+  memset (recs, 0, sizeof (recs));
   recs[0].vendor_guid = kGlobalGuid;
   recs[0].attributes  = kAttrNvBsRt;
   recs[0].name        = n_boot_order;
@@ -249,11 +264,11 @@ test_serialize_deserialize_roundtrip (
   st      = asi_nvvars_serialize (recs, 4u, buf, sizeof (buf), &out_len, &out_crc);
   EXPECT_EQ_U32 (st, ASI_NVVARS_OK);
   EXPECT_TRUE (out_len > ASI_NVVARS_HEADER_SIZE);
-  EXPECT_TRUE (memcmp (buf, "ASINV01\0", 8u) == 0);
+  EXPECT_TRUE (memcmp (buf, "ASINV02\0", 8u) == 0);
 
   st = asi_nvvars_validate (buf, out_len, &hdr);
   EXPECT_EQ_U32 (st, ASI_NVVARS_OK);
-  EXPECT_EQ_U32 (hdr.version, ASI_NVVARS_VERSION);
+  EXPECT_EQ_U32 (hdr.version, ASI_NVVARS_VERSION_V2);
   EXPECT_EQ_U32 (hdr.record_count, 4u);
   EXPECT_EQ_U32 (hdr.payload_size, (uint32_t)(out_len - ASI_NVVARS_HEADER_SIZE));
   EXPECT_EQ_U32 (hdr.payload_crc32, out_crc);
@@ -388,9 +403,9 @@ test_variable_filtering (
     uint32_t             out_crc;
     asi_nvvars_header_info_t hdr;
 
-    recs[0] = (asi_nvvars_record_t){ kGlobalGuid, kAttrNvBsRt, n_conout, ascii_to_u16 ("ConOut", n_conout, 16u), d1, 4u };
-    recs[1] = (asi_nvvars_record_t){ kMsVendorGuid, kAttrVolBsRt, n_vol, ascii_to_u16 ("Ephemeral", n_vol, 16u), d1, 4u };
-    recs[2] = (asi_nvvars_record_t){ kGlobalGuid, kAttrNvBsRt, n_ok, ascii_to_u16 ("BootOrder", n_ok, 16u), d1, 4u };
+    recs[0] = (asi_nvvars_record_t){ kGlobalGuid, kAttrNvBsRt, n_conout, ascii_to_u16 ("ConOut", n_conout, 16u), d1, 4u, { 0 } };
+    recs[1] = (asi_nvvars_record_t){ kMsVendorGuid, kAttrVolBsRt, n_vol, ascii_to_u16 ("Ephemeral", n_vol, 16u), d1, 4u, { 0 } };
+    recs[2] = (asi_nvvars_record_t){ kGlobalGuid, kAttrNvBsRt, n_ok, ascii_to_u16 ("BootOrder", n_ok, 16u), d1, 4u, { 0 } };
 
     EXPECT_EQ_U32 (asi_nvvars_serialize (recs, 3u, buf, sizeof (buf), &out_len, &out_crc), ASI_NVVARS_OK);
     EXPECT_EQ_U32 (asi_nvvars_validate (buf, out_len, &hdr), ASI_NVVARS_OK);
@@ -438,7 +453,7 @@ test_variable_filtering (
     payload_sz = (uint32_t)((size_t)(p - crafted) - ASI_NVVARS_HEADER_SIZE);
     crc        = asi_nvvars_crc32 (crafted + ASI_NVVARS_HEADER_SIZE, payload_sz);
     memcpy (crafted, "ASINV01\0", 8u);
-    write_le32_raw (crafted + 8u, ASI_NVVARS_VERSION);
+    write_le32_raw (crafted + 8u, ASI_NVVARS_VERSION_V1);
     write_le32_raw (crafted + 12u, 2u);
     write_le32_raw (crafted + 16u, payload_sz);
     write_le32_raw (crafted + 20u, crc);
@@ -471,8 +486,8 @@ test_corruption_rejection (
   uint32_t             out_crc;
   size_t               pos;
 
-  recs[0] = (asi_nvvars_record_t){ kGlobalGuid, kAttrNvBsRt, n1, ascii_to_u16 ("BootOrder", n1, 16u), d1, sizeof (d1) };
-  recs[1] = (asi_nvvars_record_t){ kMsVendorGuid, kAttrNvBsRt, n2, ascii_to_u16 ("SetupFlag", n2, 16u), d2, sizeof (d2) };
+  recs[0] = (asi_nvvars_record_t){ kGlobalGuid, kAttrNvBsRt, n1, ascii_to_u16 ("BootOrder", n1, 16u), d1, sizeof (d1), { 0 } };
+  recs[1] = (asi_nvvars_record_t){ kMsVendorGuid, kAttrNvBsRt, n2, ascii_to_u16 ("SetupFlag", n2, 16u), d2, sizeof (d2), { 0 } };
   EXPECT_EQ_U32 (asi_nvvars_serialize (recs, 2u, buf, sizeof (buf), &out_len, &out_crc), ASI_NVVARS_OK);
 
   /* Every single payload byte flip must trigger ASI_NVVARS_ERR_BAD_CRC & 0 callbacks */
@@ -512,11 +527,19 @@ test_corruption_rejection (
     EXPECT_EQ_U32 (visited, 0u);
   }
 
-  /* Bad version */
+  /* Bad version (mismatched v1 in ASINV02 and unknown v3) */
   {
     uint32_t  visited = 0u;
     memcpy (corrupt, buf, out_len);
-    write_le32_raw (corrupt + 8u, 2u);
+    write_le32_raw (corrupt + 8u, 1u);
+    EXPECT_EQ_U32 (
+      asi_nvvars_deserialize (corrupt, out_len, count_only_visitor, &visited, NULL),
+      ASI_NVVARS_ERR_BAD_VERSION
+      );
+    EXPECT_EQ_U32 (visited, 0u);
+
+    memcpy (corrupt, buf, out_len);
+    write_le32_raw (corrupt + 8u, 3u);
     EXPECT_EQ_U32 (
       asi_nvvars_deserialize (corrupt, out_len, count_only_visitor, &visited, NULL),
       ASI_NVVARS_ERR_BAD_VERSION
@@ -561,7 +584,7 @@ test_truncated_and_trailing_rejection (
   uint32_t             out_crc;
   size_t               trunc_len;
 
-  rec = (asi_nvvars_record_t){ kGlobalGuid, kAttrNvBsRt, n1, ascii_to_u16 ("Timeout", n1, 16u), d1, sizeof (d1) };
+  rec = (asi_nvvars_record_t){ kGlobalGuid, kAttrNvBsRt, n1, ascii_to_u16 ("Timeout", n1, 16u), d1, sizeof (d1), { 0 } };
   EXPECT_EQ_U32 (asi_nvvars_serialize (&rec, 1u, buf, sizeof (buf), &out_len, &out_crc), ASI_NVVARS_OK);
 
   /* Every truncated length from 0 .. out_len - 1 must fail cleanly with 0 callbacks */
@@ -613,9 +636,9 @@ test_unchanged_skip_and_canonical_order (
   size_t               len1, len2, len3;
   uint32_t             crc1, crc2, crc3;
 
-  order1[0] = (asi_nvvars_record_t){ kGlobalGuid, kAttrNvBsRt, n_a, ascii_to_u16 ("BootOrder", n_a, 16u), d_a, sizeof (d_a) };
-  order1[1] = (asi_nvvars_record_t){ kMsVendorGuid, kAttrNvBsRt, n_b, ascii_to_u16 ("WinVar", n_b, 16u), d_b, sizeof (d_b) };
-  order1[2] = (asi_nvvars_record_t){ kGlobalGuid, kAttrNvBsRt, n_c, ascii_to_u16 ("Boot0000", n_c, 16u), d_c, sizeof (d_c) };
+  order1[0] = (asi_nvvars_record_t){ kGlobalGuid, kAttrNvBsRt, n_a, ascii_to_u16 ("BootOrder", n_a, 16u), d_a, sizeof (d_a), { 0 } };
+  order1[1] = (asi_nvvars_record_t){ kMsVendorGuid, kAttrNvBsRt, n_b, ascii_to_u16 ("WinVar", n_b, 16u), d_b, sizeof (d_b), { 0 } };
+  order1[2] = (asi_nvvars_record_t){ kGlobalGuid, kAttrNvBsRt, n_c, ascii_to_u16 ("Boot0000", n_c, 16u), d_c, sizeof (d_c), { 0 } };
 
   /* Reversed / permuted order representing different GetNextVariableName order */
   order2[0] = order1[2];
@@ -640,7 +663,7 @@ test_unchanged_skip_and_canonical_order (
 }
 
 /* -------------------------------------------------------------------------- */
-/* Test 8: 256 KiB total store cap enforcement                                */
+/* Test 8: 512 KiB total store cap enforcement                                */
 /* -------------------------------------------------------------------------- */
 static void
 test_store_cap_enforcement (
@@ -649,8 +672,8 @@ test_store_cap_enforcement (
 {
   uint8_t              *big_payload;
   uint8_t              *out_buf;
-  uint16_t             names[5][16];
-  asi_nvvars_record_t  recs[5];
+  uint16_t             names[9][16];
+  asi_nvvars_record_t  recs[9];
   size_t               out_len;
   uint32_t             out_crc;
   uint32_t             visited;
@@ -660,8 +683,9 @@ test_store_cap_enforcement (
   out_buf     = (uint8_t *)malloc (ASI_NVVARS_MAX_STORE_SIZE + 64u);
   EXPECT_TRUE ((big_payload != NULL) && (out_buf != NULL));
   memset (big_payload, 0x5Au, 60u * 1024u);
+  memset (recs, 0, sizeof (recs));
 
-  for (i = 0; i < 5; i++) {
+  for (i = 0; i < 9; i++) {
     char  tmp[16];
     snprintf (tmp, sizeof (tmp), "BigVar%d", i);
     recs[i].vendor_guid = kCustomGuid;
@@ -672,15 +696,15 @@ test_store_cap_enforcement (
     recs[i].data_size   = 60u * 1024u;
   }
 
-  /* 5 * 60 KiB = 300 KiB > 256 KiB cap -> must reject with TOO_LARGE */
+  /* 9 * 60 KiB = 540 KiB > 512 KiB cap -> must reject with TOO_LARGE */
   EXPECT_EQ_U32 (
-    asi_nvvars_serialize (recs, 5u, out_buf, ASI_NVVARS_MAX_STORE_SIZE + 64u, &out_len, &out_crc),
+    asi_nvvars_serialize (recs, 9u, out_buf, ASI_NVVARS_MAX_STORE_SIZE + 64u, &out_len, &out_crc),
     ASI_NVVARS_ERR_TOO_LARGE
     );
 
-  /* 3 * 60 KiB = 180 KiB <= 256 KiB cap -> must succeed & validate */
+  /* 8 * 60 KiB = 480 KiB <= 512 KiB cap -> must succeed & validate */
   EXPECT_EQ_U32 (
-    asi_nvvars_serialize (recs, 3u, out_buf, ASI_NVVARS_MAX_STORE_SIZE, &out_len, &out_crc),
+    asi_nvvars_serialize (recs, 8u, out_buf, ASI_NVVARS_MAX_STORE_SIZE, &out_len, &out_crc),
     ASI_NVVARS_OK
     );
   visited = 0u;
@@ -688,7 +712,7 @@ test_store_cap_enforcement (
     asi_nvvars_deserialize (out_buf, out_len, count_only_visitor, &visited, NULL),
     ASI_NVVARS_OK
     );
-  EXPECT_EQ_U32 (visited, 3u);
+  EXPECT_EQ_U32 (visited, 8u);
 
   /* Over-cap file buffer must be rejected by validator */
   EXPECT_EQ_U32 (
@@ -1010,8 +1034,8 @@ test_runtime_attr_bounds_and_overflow_rejection (
     EXPECT_TRUE (memcmp (got_data, both, sizeof (both)) == 0);
   }
 
-  /* Arena compaction stress: 80 overwrites of 8 KiB = 640 KiB churn inside 256 KiB arena */
-  for (iter = 0u; iter < 80u; iter++) {
+  /* Arena compaction stress: 100 overwrites of 8 KiB = 800 KiB churn inside 512 KiB arena */
+  for (iter = 0u; iter < 100u; iter++) {
     memset (big, (int)(iter & 0xFFu), 8192u);
     EXPECT_EQ_U32 (
       asi_nvvars_rt_store_set (store, n_tmp, nb, &kCustomGuid, kAttrNvBsRt, big, 8192u, true, work, ASI_NVVARS_MAX_STORE_SIZE, &changed),
@@ -1021,12 +1045,12 @@ test_runtime_attr_bounds_and_overflow_rejection (
   }
   EXPECT_EQ_U32 (asi_nvvars_rt_store_get (store, n_tmp, nb, &kCustomGuid, &got_attr, &got_data, &got_size), ASI_NVVARS_OK);
   EXPECT_EQ_U32 (got_size, 8192u);
-  EXPECT_EQ_U32 (got_data[0], 79u);
-  EXPECT_EQ_U32 (got_data[8191], 79u);
+  EXPECT_EQ_U32 (got_data[0], 99u);
+  EXPECT_EQ_U32 (got_data[8191], 99u);
 
-  /* Total 256 KiB store cap enforcement with atomic rollback (mailbox stays intact!) */
+  /* Total 512 KiB store cap enforcement with atomic rollback (mailbox stays intact!) */
   asi_nvvars_rt_store_init (store);
-  for (iter = 0u; iter < 4u; iter++) {
+  for (iter = 0u; iter < 8u; iter++) {
     char  vname[16];
     snprintf (vname, sizeof (vname), "CapVar%u", iter);
     nb = ascii_to_u16 (vname, n_tmp, 32u);
@@ -1040,16 +1064,16 @@ test_runtime_attr_bounds_and_overflow_rejection (
     asi_nvvars_rt_store_commit_mailbox (store, mbox, ASI_NVVARS_MBOX_TOTAL_SIZE, work, ASI_NVVARS_MAX_STORE_SIZE, true, NULL),
     ASI_NVVARS_OK
     );
-  /* 5th 20 KiB variable pushes store to ~260 KiB > 256 KiB cap -> must fail cleanly */
+  /* 9th 40 KiB variable pushes store to ~520 KiB > 512 KiB cap -> must fail cleanly */
   nb = ascii_to_u16 ("CapOverflow", n_tmp, 32u);
   EXPECT_EQ_U32 (
-    asi_nvvars_rt_store_set (store, n_tmp, nb, &kCustomGuid, kAttrNvBsRt, big, 20u * 1024u, true, work, ASI_NVVARS_MAX_STORE_SIZE, &changed),
+    asi_nvvars_rt_store_set (store, n_tmp, nb, &kCustomGuid, kAttrNvBsRt, big, 40u * 1024u, true, work, ASI_NVVARS_MAX_STORE_SIZE, &changed),
     ASI_NVVARS_ERR_TOO_LARGE
     );
   EXPECT_TRUE (!changed);
-  EXPECT_EQ_U32 (store->entry_count, 4u);
+  EXPECT_EQ_U32 (store->entry_count, 8u);
   EXPECT_EQ_U32 (asi_nvvars_mbox_validate (mbox, ASI_NVVARS_MBOX_TOTAL_SIZE, &info), ASI_NVVARS_OK);
-  EXPECT_EQ_U32 (info.blob_hdr.record_count, 4u);
+  EXPECT_EQ_U32 (info.blob_hdr.record_count, 8u);
 
   free (big);
   free (work);
@@ -1240,9 +1264,9 @@ test_bcdedit_bootsequence_cold_boot_roundtrip (
   nb_to = ascii_to_u16 ("Timeout", n_timeout, 32u);
 
   /* --- Boot 1 (Boot Services): load baseline \EFI\ASIWIN\NvVars.bin --- */
-  init_recs[0] = (asi_nvvars_record_t){ kGlobalGuid, kAttrNvBsRt, n_boot0000, nb_b0, d_boot0000, sizeof (d_boot0000) };
-  init_recs[1] = (asi_nvvars_record_t){ kGlobalGuid, kAttrNvBsRt, n_boot_order, nb_bo, d_order_init, sizeof (d_order_init) };
-  init_recs[2] = (asi_nvvars_record_t){ kGlobalGuid, kAttrNvBsRt, n_timeout, nb_to, d_timeout, sizeof (d_timeout) };
+  init_recs[0] = (asi_nvvars_record_t){ kGlobalGuid, kAttrNvBsRt, n_boot0000, nb_b0, d_boot0000, sizeof (d_boot0000), { 0 } };
+  init_recs[1] = (asi_nvvars_record_t){ kGlobalGuid, kAttrNvBsRt, n_boot_order, nb_bo, d_order_init, sizeof (d_order_init), { 0 } };
+  init_recs[2] = (asi_nvvars_record_t){ kGlobalGuid, kAttrNvBsRt, n_timeout, nb_to, d_timeout, sizeof (d_timeout), { 0 } };
 
   boot1_esp_len = 0u;
   boot1_esp_crc = 0u;
@@ -1337,6 +1361,403 @@ test_bcdedit_bootsequence_cold_boot_roundtrip (
   free (boot1_store);
 }
 
+/* -------------------------------------------------------------------------- */
+/* Test 14: Canonical HVC 0xC6000040 ABI constants & 512 KiB / 64 KiB bounds  */
+/* -------------------------------------------------------------------------- */
+static void
+test_hvc_id_0xc6000040_and_limits (
+  void
+  )
+{
+  EXPECT_EQ_U64 (ASI_NVVARS_RUNTIME_HVC_ID, 0xC6000040ULL);
+  EXPECT_TRUE (ASI_NVVARS_RUNTIME_HVC_ID != (0xC6000040ULL - 1ULL));
+  EXPECT_EQ_U64 (ASI_NVVARS_HVC_OP_QUERY, 0ULL);
+  EXPECT_EQ_U64 (ASI_NVVARS_HVC_OP_REGISTER, 1ULL);
+  EXPECT_EQ_U64 (ASI_NVVARS_HVC_OP_FLUSH, 2ULL);
+  EXPECT_EQ_U64 (ASI_NVVARS_HVC_OP_LOAD, 3ULL);
+  EXPECT_EQ_U64 (ASI_NVVARS_HVC_OP_COMMIT_SEAL, 4ULL);
+  EXPECT_EQ_U64 (ASI_NVVARS_HVC_OP_LOCK_END_OF_DXE, 5ULL);
+  EXPECT_EQ_U32 (ASI_NVVARS_MAX_STORE_SIZE, 0x80000u);
+  EXPECT_EQ_U32 (ASI_NVVARS_MAX_VAR_DATA_SIZE, 0x10000u);
+  EXPECT_EQ_U32 (ASI_NVVARS_RECORD_HEADER_SIZE_V1, 28u);
+  EXPECT_EQ_U32 (ASI_NVVARS_RECORD_HEADER_SIZE_V2, 60u);
+}
+
+/* -------------------------------------------------------------------------- */
+/* Test 15: ASINV02 auth metadata round-trip & backward-compatible ASINV01    */
+/* -------------------------------------------------------------------------- */
+static void
+test_asinv02_auth_metadata_roundtrip_and_v1_compat (
+  void
+  )
+{
+  uint16_t                  n_pk[16];
+  uint16_t                  n_db[16];
+  static const uint8_t      d_pk[] = { 0x30u, 0x82u, 0x01u, 0x0Au, 0x55u, 0xAAu };
+  static const uint8_t      d_db[] = { 0xA1u, 0xB2u, 0xC3u, 0xD4u };
+  asi_nvvars_record_t       recs[2];
+  uint8_t                   buf_v2[2048];
+  uint8_t                   buf_v1[2048];
+  size_t                    len_v2, len_v1;
+  uint32_t                  crc_v2, crc_v1;
+  asi_nvvars_header_info_t  hdr;
+  capture_ctx_t             cap;
+  uint32_t                  replayed;
+  asi_nvvars_rt_store_t     *store;
+  uint8_t                   *work;
+  uint8_t                   *mbox;
+  asi_nvvars_mbox_info_t    minfo;
+  asi_nvvars_auth_meta_t    got_meta;
+
+  memset (recs, 0, sizeof (recs));
+  recs[0].vendor_guid = kGlobalGuid;
+  recs[0].attributes  = kAttrNvBsRtTimeAuth;
+  recs[0].name        = n_pk;
+  recs[0].name_bytes  = ascii_to_u16 ("PK", n_pk, 16u);
+  recs[0].data        = d_pk;
+  recs[0].data_size   = sizeof (d_pk);
+  recs[0].auth_meta.monotonic_count       = 0x0123456789ABCDEFULL;
+  recs[0].auth_meta.time_stamp.year       = 2026u;
+  recs[0].auth_meta.time_stamp.month      = 12u;
+  recs[0].auth_meta.time_stamp.day        = 15u;
+  recs[0].auth_meta.time_stamp.hour       = 11u;
+  recs[0].auth_meta.time_stamp.minute     = 30u;
+  recs[0].auth_meta.time_stamp.second     = 45u;
+  recs[0].auth_meta.time_stamp.nanosecond = 987654321u;
+  recs[0].auth_meta.time_stamp.time_zone  = -300;
+  recs[0].auth_meta.time_stamp.daylight   = 1u;
+  recs[0].auth_meta.pub_key_index         = 7u;
+  recs[0].auth_meta.flags                 = ASI_NVVARS_REC_FLAG_HAS_AUTH_META | ASI_NVVARS_REC_FLAG_TIME_BASED_AUTH;
+
+  recs[1].vendor_guid = kImageSecurityDbGuid;
+  recs[1].attributes  = kAttrNvBsRtTimeAuth;
+  recs[1].name        = n_db;
+  recs[1].name_bytes  = ascii_to_u16 ("db", n_db, 16u);
+  recs[1].data        = d_db;
+  recs[1].data_size   = sizeof (d_db);
+  recs[1].auth_meta.monotonic_count       = 42ULL;
+  recs[1].auth_meta.time_stamp.year       = 2025u;
+  recs[1].auth_meta.time_stamp.month      = 6u;
+  recs[1].auth_meta.time_stamp.day        = 1u;
+  recs[1].auth_meta.pub_key_index         = 13u;
+  recs[1].auth_meta.flags                 = ASI_NVVARS_REC_FLAG_HAS_AUTH_META | ASI_NVVARS_REC_FLAG_TIME_BASED_AUTH;
+
+  /* 1. Serialize as ASINV02 and verify all auth metadata fields round-trip exactly */
+  EXPECT_EQ_U32 (asi_nvvars_serialize (recs, 2u, buf_v2, sizeof (buf_v2), &len_v2, &crc_v2), ASI_NVVARS_OK);
+  EXPECT_TRUE (memcmp (buf_v2, "ASINV02\0", 8u) == 0);
+  EXPECT_EQ_U32 (asi_nvvars_validate (buf_v2, len_v2, &hdr), ASI_NVVARS_OK);
+  EXPECT_EQ_U32 (hdr.version, ASI_NVVARS_VERSION_V2);
+  EXPECT_EQ_U32 (hdr.record_count, 2u);
+
+  memset (&cap, 0, sizeof (cap));
+  replayed = 0u;
+  EXPECT_EQ_U32 (asi_nvvars_deserialize (buf_v2, len_v2, capture_visitor, &cap, &replayed), ASI_NVVARS_OK);
+  EXPECT_EQ_U32 (replayed, 2u);
+  /* kGlobalGuid (0x61..) sorts before kImageSecurityDbGuid (0xCB..) */
+  EXPECT_EQ_U64 (cap.items[0].auth_meta.monotonic_count, 0x0123456789ABCDEFULL);
+  EXPECT_EQ_U32 (cap.items[0].auth_meta.time_stamp.year, 2026u);
+  EXPECT_EQ_U32 (cap.items[0].auth_meta.time_stamp.month, 12u);
+  EXPECT_EQ_U32 (cap.items[0].auth_meta.time_stamp.day, 15u);
+  EXPECT_EQ_U32 (cap.items[0].auth_meta.time_stamp.hour, 11u);
+  EXPECT_EQ_U32 (cap.items[0].auth_meta.time_stamp.minute, 30u);
+  EXPECT_EQ_U32 (cap.items[0].auth_meta.time_stamp.second, 45u);
+  EXPECT_EQ_U32 (cap.items[0].auth_meta.time_stamp.nanosecond, 987654321u);
+  EXPECT_TRUE (cap.items[0].auth_meta.time_stamp.time_zone == -300);
+  EXPECT_EQ_U32 (cap.items[0].auth_meta.time_stamp.daylight, 1u);
+  EXPECT_EQ_U32 (cap.items[0].auth_meta.pub_key_index, 7u);
+  EXPECT_EQ_U32 (cap.items[0].auth_meta.flags, ASI_NVVARS_REC_FLAG_HAS_AUTH_META | ASI_NVVARS_REC_FLAG_TIME_BASED_AUTH);
+
+  EXPECT_EQ_U64 (cap.items[1].auth_meta.monotonic_count, 42ULL);
+  EXPECT_EQ_U32 (cap.items[1].auth_meta.time_stamp.year, 2025u);
+  EXPECT_EQ_U32 (cap.items[1].auth_meta.pub_key_index, 13u);
+
+  /* 2. Backward-compatible ASINV01 decode & automatic upgrade to ASINV02 in runtime store */
+  EXPECT_EQ_U32 (asi_nvvars_serialize_v1 (recs, 2u, buf_v1, sizeof (buf_v1), &len_v1, &crc_v1), ASI_NVVARS_OK);
+  EXPECT_TRUE (memcmp (buf_v1, "ASINV01\0", 8u) == 0);
+  EXPECT_EQ_U32 (asi_nvvars_validate (buf_v1, len_v1, &hdr), ASI_NVVARS_OK);
+  EXPECT_EQ_U32 (hdr.version, ASI_NVVARS_VERSION_V1);
+  EXPECT_EQ_U32 (hdr.record_count, 2u);
+  EXPECT_TRUE (len_v2 == len_v1 + 2u * (ASI_NVVARS_RECORD_HEADER_SIZE_V2 - ASI_NVVARS_RECORD_HEADER_SIZE_V1));
+
+  memset (&cap, 0, sizeof (cap));
+  EXPECT_EQ_U32 (asi_nvvars_deserialize (buf_v1, len_v1, capture_visitor, &cap, &replayed), ASI_NVVARS_OK);
+  EXPECT_EQ_U32 (replayed, 2u);
+  EXPECT_EQ_U64 (cap.items[0].auth_meta.monotonic_count, 0ULL);
+  EXPECT_EQ_U32 (cap.items[0].auth_meta.time_stamp.year, 0u);
+  EXPECT_EQ_U32 (cap.items[0].auth_meta.pub_key_index, 0u);
+
+  /* Cross-mismatched ASINV01 magic with version 2 must fail */
+  buf_v1[8] = 2u;
+  EXPECT_EQ_U32 (asi_nvvars_validate (buf_v1, len_v1, NULL), ASI_NVVARS_ERR_BAD_VERSION);
+  buf_v1[8] = 1u;
+
+  store = (asi_nvvars_rt_store_t *)malloc (sizeof (*store));
+  work  = (uint8_t *)malloc (ASI_NVVARS_MAX_STORE_SIZE);
+  mbox  = (uint8_t *)malloc (ASI_NVVARS_MBOX_TOTAL_SIZE);
+  EXPECT_TRUE ((store != NULL) && (work != NULL) && (mbox != NULL));
+
+  asi_nvvars_rt_store_init (store);
+  EXPECT_EQ_U32 (asi_nvvars_mbox_init (mbox, ASI_NVVARS_MBOX_TOTAL_SIZE), ASI_NVVARS_OK);
+  /* Load legacy ASINV01 blob, then commit -> mailbox payload upgrades cleanly to ASINV02 */
+  EXPECT_EQ_U32 (asi_nvvars_rt_store_load_blob (store, buf_v1, len_v1), ASI_NVVARS_OK);
+  EXPECT_EQ_U32 (asi_nvvars_rt_store_commit_mailbox (store, mbox, ASI_NVVARS_MBOX_TOTAL_SIZE, work, ASI_NVVARS_MAX_STORE_SIZE, false, NULL), ASI_NVVARS_OK);
+  EXPECT_EQ_U32 (asi_nvvars_mbox_validate (mbox, ASI_NVVARS_MBOX_TOTAL_SIZE, &minfo), ASI_NVVARS_OK);
+  EXPECT_EQ_U32 (minfo.blob_hdr.version, ASI_NVVARS_VERSION_V2);
+  EXPECT_EQ_U32 (minfo.blob_hdr.record_count, 2u);
+
+  /* Load ASINV02 blob -> runtime store preserves exact auth_meta */
+  EXPECT_EQ_U32 (asi_nvvars_rt_store_load_blob (store, buf_v2, len_v2), ASI_NVVARS_OK);
+  memset (&got_meta, 0, sizeof (got_meta));
+  EXPECT_EQ_U32 (
+    asi_nvvars_rt_store_get_auth (store, n_pk, recs[0].name_bytes, &kGlobalGuid, NULL, NULL, NULL, &got_meta),
+    ASI_NVVARS_OK
+    );
+  EXPECT_EQ_U64 (got_meta.monotonic_count, 0x0123456789ABCDEFULL);
+  EXPECT_EQ_U32 (got_meta.time_stamp.year, 2026u);
+  EXPECT_EQ_U32 (got_meta.pub_key_index, 7u);
+
+  free (mbox);
+  free (work);
+  free (store);
+}
+
+/* -------------------------------------------------------------------------- */
+/* Test 16: Full 64 KiB Microsoft UEFI dbx payload inside 512 KiB store       */
+/* -------------------------------------------------------------------------- */
+static void
+test_64kib_dbx_payload_and_512kib_store (
+  void
+  )
+{
+  asi_nvvars_rt_store_t   *store;
+  uint8_t                 *mbox;
+  uint8_t                 *work;
+  uint8_t                 *dbx_buf;
+  uint16_t                n_dbx[16];
+  uint16_t                n_db[16];
+  uint32_t                nb_dbx, nb_db;
+  asi_nvvars_auth_meta_t  dbx_meta;
+  asi_nvvars_auth_meta_t  got_meta;
+  asi_nvvars_mbox_info_t  info;
+  const uint8_t           *got_data;
+  uint32_t                got_size;
+  uint32_t                got_attr;
+  bool                    changed;
+  size_t                  i;
+
+  store   = (asi_nvvars_rt_store_t *)malloc (sizeof (*store));
+  mbox    = (uint8_t *)malloc (ASI_NVVARS_MBOX_TOTAL_SIZE);
+  work    = (uint8_t *)malloc (ASI_NVVARS_MAX_STORE_SIZE);
+  dbx_buf = (uint8_t *)malloc (ASI_NVVARS_MAX_VAR_DATA_SIZE + 16u);
+  EXPECT_TRUE ((store != NULL) && (mbox != NULL) && (work != NULL) && (dbx_buf != NULL));
+
+  for (i = 0u; i < ASI_NVVARS_MAX_VAR_DATA_SIZE; i++) {
+    dbx_buf[i] = (uint8_t)((i * 37u + 13u) & 0xFFu);
+  }
+
+  asi_nvvars_rt_store_init (store);
+  EXPECT_EQ_U32 (asi_nvvars_mbox_init (mbox, ASI_NVVARS_MBOX_TOTAL_SIZE), ASI_NVVARS_OK);
+
+  nb_dbx = ascii_to_u16 ("dbx", n_dbx, 16u);
+  nb_db  = ascii_to_u16 ("db", n_db, 16u);
+
+  memset (&dbx_meta, 0, sizeof (dbx_meta));
+  dbx_meta.time_stamp.year  = 2026u;
+  dbx_meta.time_stamp.month = 11u;
+  dbx_meta.time_stamp.day   = 20u;
+  dbx_meta.pub_key_index    = 2u;
+  dbx_meta.flags            = ASI_NVVARS_REC_FLAG_HAS_AUTH_META | ASI_NVVARS_REC_FLAG_TIME_BASED_AUTH;
+
+  /* 65537 B (> 64 KiB) must be rejected */
+  EXPECT_EQ_U32 (
+    asi_nvvars_rt_store_set_auth (store, n_dbx, nb_dbx, &kImageSecurityDbGuid, kAttrNvBsRtTimeAuth, dbx_buf, ASI_NVVARS_MAX_VAR_DATA_SIZE + 1u, &dbx_meta, false, work, ASI_NVVARS_MAX_STORE_SIZE, &changed),
+    ASI_NVVARS_ERR_TOO_LARGE
+    );
+  EXPECT_TRUE (!changed);
+
+  /* Exact 64 KiB (0x10000) Microsoft UEFI dbx payload must succeed */
+  EXPECT_EQ_U32 (
+    asi_nvvars_rt_store_set_auth (store, n_dbx, nb_dbx, &kImageSecurityDbGuid, kAttrNvBsRtTimeAuth, dbx_buf, ASI_NVVARS_MAX_VAR_DATA_SIZE, &dbx_meta, false, work, ASI_NVVARS_MAX_STORE_SIZE, &changed),
+    ASI_NVVARS_OK
+    );
+  EXPECT_TRUE (changed);
+
+  /* Add a second 32 KiB db certificate bundle alongside 64 KiB dbx */
+  EXPECT_EQ_U32 (
+    asi_nvvars_rt_store_set_auth (store, n_db, nb_db, &kImageSecurityDbGuid, kAttrNvBsRtTimeAuth, dbx_buf, 32u * 1024u, &dbx_meta, false, work, ASI_NVVARS_MAX_STORE_SIZE, &changed),
+    ASI_NVVARS_OK
+    );
+  EXPECT_TRUE (changed);
+
+  /* Commit to ASIMBX1 mailbox and verify round-trip of full 64 KiB dbx */
+  EXPECT_EQ_U32 (
+    asi_nvvars_rt_store_commit_mailbox (store, mbox, ASI_NVVARS_MBOX_TOTAL_SIZE, work, ASI_NVVARS_MAX_STORE_SIZE, false, NULL),
+    ASI_NVVARS_OK
+    );
+  EXPECT_EQ_U32 (asi_nvvars_mbox_validate (mbox, ASI_NVVARS_MBOX_TOTAL_SIZE, &info), ASI_NVVARS_OK);
+  EXPECT_EQ_U32 (info.blob_hdr.version, ASI_NVVARS_VERSION_V2);
+  EXPECT_EQ_U32 (info.blob_hdr.record_count, 2u);
+  EXPECT_EQ_U32 (info.payload_capacity, ASI_NVVARS_MAX_STORE_SIZE);
+
+  /* Reload into fresh store and verify every byte of 64 KiB dbx + TimeStamp */
+  asi_nvvars_rt_store_init (store);
+  EXPECT_EQ_U32 (
+    asi_nvvars_rt_store_load_blob (store, mbox + ASI_NVVARS_MBOX_HEADER_SIZE, info.payload_len),
+    ASI_NVVARS_OK
+    );
+  memset (&got_meta, 0, sizeof (got_meta));
+  EXPECT_EQ_U32 (
+    asi_nvvars_rt_store_get_auth (store, n_dbx, nb_dbx, &kImageSecurityDbGuid, &got_attr, &got_data, &got_size, &got_meta),
+    ASI_NVVARS_OK
+    );
+  EXPECT_EQ_U32 (got_attr, kAttrNvBsRtTimeAuth);
+  EXPECT_EQ_U32 (got_size, ASI_NVVARS_MAX_VAR_DATA_SIZE);
+  EXPECT_TRUE (memcmp (got_data, dbx_buf, ASI_NVVARS_MAX_VAR_DATA_SIZE) == 0);
+  EXPECT_EQ_U32 (got_meta.time_stamp.year, 2026u);
+  EXPECT_EQ_U32 (got_meta.time_stamp.month, 11u);
+  EXPECT_EQ_U32 (got_meta.time_stamp.day, 20u);
+  EXPECT_EQ_U32 (got_meta.pub_key_index, 2u);
+
+  free (dbx_buf);
+  free (work);
+  free (mbox);
+  free (store);
+}
+
+/* -------------------------------------------------------------------------- */
+/* Test 17: EndOfDxe lock, anti-rollback & vault seal flags                   */
+/* -------------------------------------------------------------------------- */
+static void
+test_end_of_dxe_lock_enforcement (
+  void
+  )
+{
+  asi_nvvars_rt_store_t   *store;
+  uint8_t                 *mbox;
+  uint8_t                 *work;
+  uint16_t                n_pk[16], n_dbx[16], n_mono[16], n_boot_next[16];
+  uint32_t                nb_pk, nb_dbx, nb_mono, nb_bn;
+  static const uint8_t    v1[] = { 0x11u, 0x22u, 0x33u };
+  static const uint8_t    v2[] = { 0x44u, 0x55u, 0x66u, 0x77u };
+  static const uint8_t    bn[] = { 0x02u, 0x00u };
+  asi_nvvars_auth_meta_t  meta_t1, meta_t0, meta_t2;
+  asi_nvvars_auth_meta_t  meta_m1, meta_m2;
+  asi_nvvars_auth_meta_t  got_meta;
+  asi_nvvars_mbox_info_t  info;
+  const uint8_t           *got_data;
+  uint32_t                got_size;
+  bool                    changed;
+
+  store = (asi_nvvars_rt_store_t *)malloc (sizeof (*store));
+  mbox  = (uint8_t *)malloc (ASI_NVVARS_MBOX_TOTAL_SIZE);
+  work  = (uint8_t *)malloc (ASI_NVVARS_MAX_STORE_SIZE);
+  EXPECT_TRUE ((store != NULL) && (mbox != NULL) && (work != NULL));
+
+  asi_nvvars_rt_store_init (store);
+  EXPECT_EQ_U32 (asi_nvvars_mbox_init (mbox, ASI_NVVARS_MBOX_TOTAL_SIZE), ASI_NVVARS_OK);
+  EXPECT_TRUE (!asi_nvvars_rt_store_is_end_of_dxe_locked (store));
+
+  nb_pk   = ascii_to_u16 ("PK", n_pk, 16u);
+  nb_dbx  = ascii_to_u16 ("dbx", n_dbx, 16u);
+  nb_mono = ascii_to_u16 ("MonoVar", n_mono, 16u);
+  nb_bn   = ascii_to_u16 ("BootNext", n_boot_next, 16u);
+
+  memset (&meta_t0, 0, sizeof (meta_t0));
+  meta_t0.time_stamp.year  = 2025u;
+  meta_t0.time_stamp.month = 1u;
+  meta_t0.time_stamp.day   = 1u;
+  meta_t0.flags            = ASI_NVVARS_REC_FLAG_HAS_AUTH_META | ASI_NVVARS_REC_FLAG_TIME_BASED_AUTH;
+
+  memset (&meta_t1, 0, sizeof (meta_t1));
+  meta_t1.time_stamp.year  = 2026u;
+  meta_t1.time_stamp.month = 6u;
+  meta_t1.time_stamp.day   = 15u;
+  meta_t1.pub_key_index    = 1u;
+  meta_t1.flags            = ASI_NVVARS_REC_FLAG_HAS_AUTH_META | ASI_NVVARS_REC_FLAG_TIME_BASED_AUTH;
+
+  memset (&meta_t2, 0, sizeof (meta_t2));
+  meta_t2.time_stamp.year  = 2026u;
+  meta_t2.time_stamp.month = 12u;
+  meta_t2.time_stamp.day   = 15u;
+  meta_t2.pub_key_index    = 1u;
+  meta_t2.flags            = ASI_NVVARS_REC_FLAG_HAS_AUTH_META | ASI_NVVARS_REC_FLAG_TIME_BASED_AUTH;
+
+  memset (&meta_m1, 0, sizeof (meta_m1));
+  meta_m1.monotonic_count = 10ULL;
+  meta_m1.flags           = ASI_NVVARS_REC_FLAG_HAS_AUTH_META | ASI_NVVARS_REC_FLAG_MONOTONIC_AUTH;
+
+  memset (&meta_m2, 0, sizeof (meta_m2));
+  meta_m2.monotonic_count = 11ULL;
+  meta_m2.flags           = ASI_NVVARS_REC_FLAG_HAS_AUTH_META | ASI_NVVARS_REC_FLAG_MONOTONIC_AUTH;
+
+  /* Pre-EndOfDxe: enroll PK, dbx, and monotonic auth variable */
+  EXPECT_EQ_U32 (asi_nvvars_rt_store_set_auth (store, n_pk, nb_pk, &kGlobalGuid, kAttrNvBsRtTimeAuth, v1, sizeof (v1), &meta_t1, false, work, ASI_NVVARS_MAX_STORE_SIZE, &changed), ASI_NVVARS_OK);
+  EXPECT_TRUE (changed);
+  EXPECT_EQ_U32 (asi_nvvars_rt_store_set_auth (store, n_dbx, nb_dbx, &kImageSecurityDbGuid, kAttrNvBsRtTimeAuth, v1, sizeof (v1), &meta_t1, false, work, ASI_NVVARS_MAX_STORE_SIZE, &changed), ASI_NVVARS_OK);
+  EXPECT_TRUE (changed);
+  EXPECT_EQ_U32 (asi_nvvars_rt_store_set_auth (store, n_mono, nb_mono, &kCustomGuid, kAttrNvBsRtMonoAuth, v1, sizeof (v1), &meta_m1, false, work, ASI_NVVARS_MAX_STORE_SIZE, &changed), ASI_NVVARS_OK);
+  EXPECT_TRUE (changed);
+
+  /* Latch EndOfDxe lock + commit + mark EL2 vault sealed */
+  asi_nvvars_rt_store_lock_end_of_dxe (store);
+  EXPECT_TRUE (asi_nvvars_rt_store_is_end_of_dxe_locked (store));
+  EXPECT_EQ_U32 (asi_nvvars_rt_store_commit_mailbox (store, mbox, ASI_NVVARS_MBOX_TOTAL_SIZE, work, ASI_NVVARS_MAX_STORE_SIZE, false, NULL), ASI_NVVARS_OK);
+  EXPECT_EQ_U32 (asi_nvvars_mbox_mark_sealed (mbox, ASI_NVVARS_MBOX_TOTAL_SIZE, true, true), ASI_NVVARS_OK);
+  EXPECT_EQ_U32 (asi_nvvars_mbox_validate (mbox, ASI_NVVARS_MBOX_TOTAL_SIZE, &info), ASI_NVVARS_OK);
+  EXPECT_TRUE ((info.flags & ASI_NVVARS_MBOX_FLAG_END_OF_DXE_LOCKED) != 0u);
+  EXPECT_TRUE ((info.flags & ASI_NVVARS_MBOX_FLAG_AUTH_SEALED) != 0u);
+
+  /* Post-EndOfDxe: bulk blob replacement is blocked */
+  EXPECT_EQ_U32 (
+    asi_nvvars_rt_store_load_blob (store, mbox + ASI_NVVARS_MBOX_HEADER_SIZE, info.payload_len),
+    ASI_NVVARS_ERR_LOCKED
+    );
+
+  /* Post-EndOfDxe: unauthenticated overwrite / downgrade / delete of PK & dbx rejected */
+  EXPECT_EQ_U32 (asi_nvvars_rt_store_set (store, n_pk, nb_pk, &kGlobalGuid, kAttrNvBsRt, v2, sizeof (v2), true, work, ASI_NVVARS_MAX_STORE_SIZE, &changed), ASI_NVVARS_ERR_LOCKED);
+  EXPECT_TRUE (!changed);
+  EXPECT_EQ_U32 (asi_nvvars_rt_store_set (store, n_pk, nb_pk, &kGlobalGuid, kAttrNvBsRtTimeAuth, v2, sizeof (v2), true, work, ASI_NVVARS_MAX_STORE_SIZE, &changed), ASI_NVVARS_ERR_LOCKED);
+  EXPECT_EQ_U32 (asi_nvvars_rt_store_set (store, n_pk, nb_pk, &kGlobalGuid, 0u, NULL, 0u, true, work, ASI_NVVARS_MAX_STORE_SIZE, &changed), ASI_NVVARS_ERR_LOCKED);
+
+  /* Post-EndOfDxe: TimeStamp rollback (t0 < t1) and replay (t1 == t1) rejected */
+  EXPECT_EQ_U32 (asi_nvvars_rt_store_set_auth (store, n_dbx, nb_dbx, &kImageSecurityDbGuid, kAttrNvBsRtTimeAuth, v2, sizeof (v2), &meta_t0, true, work, ASI_NVVARS_MAX_STORE_SIZE, &changed), ASI_NVVARS_ERR_LOCKED);
+  EXPECT_EQ_U32 (asi_nvvars_rt_store_set_auth (store, n_dbx, nb_dbx, &kImageSecurityDbGuid, kAttrNvBsRtTimeAuth, v2, sizeof (v2), &meta_t1, true, work, ASI_NVVARS_MAX_STORE_SIZE, &changed), ASI_NVVARS_ERR_LOCKED);
+
+  /* Post-EndOfDxe: MonotonicCount replay (10 <= 10) rejected */
+  EXPECT_EQ_U32 (asi_nvvars_rt_store_set_auth (store, n_mono, nb_mono, &kCustomGuid, kAttrNvBsRtMonoAuth, v2, sizeof (v2), &meta_m1, true, work, ASI_NVVARS_MAX_STORE_SIZE, &changed), ASI_NVVARS_ERR_LOCKED);
+
+  /* Post-EndOfDxe: Valid authenticated dbx update (t2 > t1) succeeds */
+  EXPECT_EQ_U32 (asi_nvvars_rt_store_set_auth (store, n_dbx, nb_dbx, &kImageSecurityDbGuid, kAttrNvBsRtTimeAuth, v2, sizeof (v2), &meta_t2, true, work, ASI_NVVARS_MAX_STORE_SIZE, &changed), ASI_NVVARS_OK);
+  EXPECT_TRUE (changed);
+  EXPECT_EQ_U32 (asi_nvvars_rt_store_get_auth (store, n_dbx, nb_dbx, &kImageSecurityDbGuid, NULL, &got_data, &got_size, &got_meta), ASI_NVVARS_OK);
+  EXPECT_EQ_U32 (got_size, sizeof (v2));
+  EXPECT_TRUE (memcmp (got_data, v2, sizeof (v2)) == 0);
+  EXPECT_EQ_U32 (got_meta.time_stamp.month, 12u);
+
+  /* Post-EndOfDxe: Valid authenticated APPEND_WRITE with equal TimeStamp succeeds */
+  EXPECT_EQ_U32 (asi_nvvars_rt_store_set_auth (store, n_dbx, nb_dbx, &kImageSecurityDbGuid, kAttrNvBsRtTimeAuth | ASI_EFI_VAR_APPEND_WRITE, v1, sizeof (v1), &meta_t2, true, work, ASI_NVVARS_MAX_STORE_SIZE, &changed), ASI_NVVARS_OK);
+  EXPECT_TRUE (changed);
+  EXPECT_EQ_U32 (asi_nvvars_rt_store_get (store, n_dbx, nb_dbx, &kImageSecurityDbGuid, NULL, &got_data, &got_size), ASI_NVVARS_OK);
+  EXPECT_EQ_U32 (got_size, sizeof (v2) + sizeof (v1));
+
+  /* Post-EndOfDxe: Valid monotonic increment (11 > 10) succeeds */
+  EXPECT_EQ_U32 (asi_nvvars_rt_store_set_auth (store, n_mono, nb_mono, &kCustomGuid, kAttrNvBsRtMonoAuth, v2, sizeof (v2), &meta_m2, true, work, ASI_NVVARS_MAX_STORE_SIZE, &changed), ASI_NVVARS_OK);
+  EXPECT_TRUE (changed);
+
+  /* Post-EndOfDxe: Normal non-authenticated runtime BootNext write succeeds */
+  EXPECT_EQ_U32 (asi_nvvars_rt_store_set (store, n_boot_next, nb_bn, &kGlobalGuid, kAttrNvBsRt, bn, sizeof (bn), true, work, ASI_NVVARS_MAX_STORE_SIZE, &changed), ASI_NVVARS_OK);
+  EXPECT_TRUE (changed);
+
+  /* Mailbox commits after EndOfDxe always preserve END_OF_DXE_LOCKED flag */
+  EXPECT_EQ_U32 (asi_nvvars_rt_store_commit_mailbox (store, mbox, ASI_NVVARS_MBOX_TOTAL_SIZE, work, ASI_NVVARS_MAX_STORE_SIZE, true, NULL), ASI_NVVARS_OK);
+  EXPECT_EQ_U32 (asi_nvvars_mbox_validate (mbox, ASI_NVVARS_MBOX_TOTAL_SIZE, &info), ASI_NVVARS_OK);
+  EXPECT_TRUE ((info.flags & ASI_NVVARS_MBOX_FLAG_END_OF_DXE_LOCKED) != 0u);
+
+  free (work);
+  free (mbox);
+  free (store);
+}
+
 int
 main (
   void
@@ -1355,6 +1776,10 @@ main (
   RUN_TEST (test_runtime_attr_bounds_and_overflow_rejection);
   RUN_TEST (test_runtime_delete_variable_tombstones);
   RUN_TEST (test_bcdedit_bootsequence_cold_boot_roundtrip);
+  RUN_TEST (test_hvc_id_0xc6000040_and_limits);
+  RUN_TEST (test_asinv02_auth_metadata_roundtrip_and_v1_compat);
+  RUN_TEST (test_64kib_dbx_payload_and_512kib_store);
+  RUN_TEST (test_end_of_dxe_lock_enforcement);
 
   printf("\n=== AsiWinNvVarsFormat host unit tests: %d run, %d failed ===\n",
          g_tests_run, g_tests_failed);

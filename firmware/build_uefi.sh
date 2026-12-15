@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Native macOS ARM64 LLVM (CLANGDWARF) build script for AsiWinPkg -> ASI_WIN_EFI.fd
 # Usage:
-#   ./build_uefi.sh [--soc qemu-virt|t6041|t8112|t8132] [--pl011|--hvc] [--no-selftest] [--secure-boot] [--no-tpm2] [DEBUG|RELEASE]
+#   ./build_uefi.sh [--soc qemu-virt|t6041|t6040|t8112|t8132] [--pl011|--hvc] [--no-selftest] [--secure-boot] [--default-keys-dir DIR] [--no-tpm2] [DEBUG|RELEASE]
 set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -13,6 +13,7 @@ SOC="QEMU_VIRT"
 CONSOLE_MODE=""
 SELFTEST="TRUE"
 SECURE_BOOT="FALSE"
+DEFAULT_KEYS_DIR="NONE"
 TPM2_ENABLE="TRUE"
 TARGET="DEBUG"
 
@@ -23,18 +24,39 @@ while [ $# -gt 0 ]; do
             case "${1:-}" in
                 qemu-virt|QEMU_VIRT) SOC="QEMU_VIRT" ;;
                 t6041|T6041|m4-max)  SOC="T6041" ;;
+                t6040|T6040|m4-pro)  SOC="T6040" ;;
                 t8112|T8112|m2)      SOC="T8112" ;;
                 t8132|T8132|m4)      SOC="T8132" ;;
-                *) echo "ERROR: unknown --soc '$1' (expected qemu-virt|t6041|t8112|t8132)" >&2; exit 2 ;;
+                *) echo "ERROR: unknown --soc '$1' (expected qemu-virt|t6041|t6040|t8112|t8132)" >&2; exit 2 ;;
             esac
             ;;
         --pl011)       CONSOLE_MODE="TRUE" ;;
         --hvc)         CONSOLE_MODE="FALSE" ;;
         --no-selftest) SELFTEST="FALSE" ;;
         --secure-boot) SECURE_BOOT="TRUE" ;;
+        --default-keys-dir)
+            shift
+            DEFAULT_KEYS_DIR="${1:-}"
+            if [ -z "$DEFAULT_KEYS_DIR" ] || [ ! -d "$DEFAULT_KEYS_DIR" ]; then
+                echo "ERROR: --default-keys-dir '$DEFAULT_KEYS_DIR' does not exist" >&2
+                exit 2
+            fi
+            DEFAULT_KEYS_DIR="$(cd "$DEFAULT_KEYS_DIR" && pwd -P)"
+            if git -C "$DEFAULT_KEYS_DIR" rev-parse --is-inside-work-tree >/dev/null 2>&1; then
+                echo "ERROR: refusing --default-keys-dir inside a git worktree ($DEFAULT_KEYS_DIR)" >&2
+                exit 2
+            fi
+            for kf in PK.der KEK.der db.der dbx.bin; do
+                if [ ! -f "$DEFAULT_KEYS_DIR/$kf" ]; then
+                    echo "ERROR: missing required default key file: $DEFAULT_KEYS_DIR/$kf" >&2
+                    exit 2
+                fi
+            done
+            SECURE_BOOT="TRUE"
+            ;;
         --no-tpm2)     TPM2_ENABLE="FALSE" ;;
         DEBUG|RELEASE|NOOPT) TARGET="$1" ;;
-        *) echo "Usage: $0 [--soc qemu-virt|t6041|t8112|t8132] [--pl011|--hvc] [--no-selftest] [--secure-boot] [--no-tpm2] [DEBUG|RELEASE]" >&2; exit 2 ;;
+        *) echo "Usage: $0 [--soc qemu-virt|t6041|t6040|t8112|t8132] [--pl011|--hvc] [--no-selftest] [--secure-boot] [--default-keys-dir DIR] [--no-tpm2] [DEBUG|RELEASE]" >&2; exit 2 ;;
     esac
     shift
 done
@@ -97,7 +119,7 @@ fi
 LOG_FILE="$W11_DEV/edk2/out/build-${SOC_SLUG}-${CON_SLUG}${SB_SLUG}-${TARGET}.log"
 T0="$(python3 -c 'import time; print(time.monotonic())')"
 
-echo "=== Building AsiWinPkg (SOC=$SOC CONSOLE_PL011=$CONSOLE_MODE SELFTEST=$SELFTEST SECURE_BOOT=$SECURE_BOOT TPM2=$TPM2_ENABLE TARGET=$TARGET TOOLCHAIN=$TOOLCHAIN JOBS=$NCPU) ==="
+echo "=== Building AsiWinPkg (SOC=$SOC CONSOLE_PL011=$CONSOLE_MODE SELFTEST=$SELFTEST SECURE_BOOT=$SECURE_BOOT DEFAULT_KEYS_DIR=$DEFAULT_KEYS_DIR TPM2=$TPM2_ENABLE TARGET=$TARGET TOOLCHAIN=$TOOLCHAIN JOBS=$NCPU) ==="
 build -a AARCH64 -t "$TOOLCHAIN" -b "$TARGET" \
       -p AsiWinPkg/AsiWinPkg.dsc \
       -n "$NCPU" \
@@ -105,6 +127,7 @@ build -a AARCH64 -t "$TOOLCHAIN" -b "$TARGET" \
       -D "ASI_CONSOLE_PL011=$CONSOLE_MODE" \
       -D "ASI_VGIC_SELFTEST=$SELFTEST" \
       -D "SECURE_BOOT_ENABLE=$SECURE_BOOT" \
+      -D "SECURE_BOOT_DEFAULT_KEYS_DIR=$DEFAULT_KEYS_DIR" \
       -D "TPM2_ENABLE=$TPM2_ENABLE" \
       2>&1 | tee "$LOG_FILE"
 

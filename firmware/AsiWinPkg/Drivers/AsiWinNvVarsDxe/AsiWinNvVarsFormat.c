@@ -1,7 +1,9 @@
 /** @file
-  AsiWinNvVarsFormat.c: Freestanding C11 implementation of ESP file-backed
-  UEFI NVRAM serialization, CRC-32 integrity validation, canonical sorting,
-  unchanged-skip comparison, and variable filtering.
+  AsiWinNvVarsFormat.c: Freestanding C11 implementation of ESP/EL2-backed
+  UEFI NVRAM serialization (ASINV02 + backward-compatible ASINV01 decode),
+  authenticated variable metadata (TimeStamp, MonotonicCount, PubKeyIndex),
+  EndOfDxe lock enforcement, CRC-32 integrity validation, canonical sorting,
+  unchanged-skip comparison, and runtime shadow store + EL2 mailbox bridge.
 
   Zero heap allocations, zero libc calls, zero unaligned typed pointer reads.
 
@@ -10,8 +12,12 @@
 
 #include "AsiWinNvVarsFormat.h"
 
-static const uint8_t  kNvVarsMagic[ASI_NVVARS_MAGIC_SIZE] = {
+static const uint8_t  kNvVarsMagicV1[ASI_NVVARS_MAGIC_SIZE] = {
   'A', 'S', 'I', 'N', 'V', '0', '1', '\0'
+};
+
+static const uint8_t  kNvVarsMagicV2[ASI_NVVARS_MAGIC_SIZE] = {
+  'A', 'S', 'I', 'N', 'V', '0', '2', '\0'
 };
 
 static const uint8_t  kMboxMagic[ASI_NVVARS_MBOX_MAGIC_SIZE] = {
@@ -24,6 +30,14 @@ static const uint8_t  kEfiGlobalVariableGuidBytes[16] = {
   0xCAu, 0x93u,
   0xD2u, 0x11u,
   0xAAu, 0x0Du, 0x00u, 0xE0u, 0x98u, 0x03u, 0x2Bu, 0x8Cu
+};
+
+/* EFI_IMAGE_SECURITY_DATABASE_GUID = {D719B2CB-3D3A-4596-A3BC-DAD00E67656F} (LE wire bytes). */
+static const uint8_t  kEfiImageSecurityDbGuidBytes[16] = {
+  0xCBu, 0xB2u, 0x19u, 0xD7u,
+  0x3Au, 0x3Du,
+  0x96u, 0x45u,
+  0xA3u, 0xBCu, 0xDAu, 0xD0u, 0x0Eu, 0x67u, 0x65u, 0x6Fu
 };
 
 /* Ephemeral / hardware-generated / read-only EFI_GLOBAL_VARIABLE names to skip. */
@@ -141,7 +155,7 @@ nv_copy_bytes (
 {
   size_t  i;
 
-  for (i = 0; i < len; i++) {
+  for (i = 0u; i < len; i++) {
     dst[i] = src[i];
   }
 }
@@ -155,7 +169,7 @@ nv_cmp_bytes (
 {
   size_t  i;
 
-  for (i = 0; i < len; i++) {
+  for (i = 0u; i < len; i++) {
     if (a[i] != b[i]) {
       return (a[i] < b[i]) ? -1 : 1;
     }
@@ -218,6 +232,33 @@ nv_is_valid_name_raw (
     if (nv_read_le16 (raw_name + (size_t)i * 2u) == 0u) {
       return false;
     }
+  }
+
+  return true;
+}
+
+static bool
+nv_auth_meta_equal (
+  const asi_nvvars_auth_meta_t  *a,
+  const asi_nvvars_auth_meta_t  *b
+  )
+{
+  if ((a->monotonic_count != b->monotonic_count) ||
+      (a->pub_key_index != b->pub_key_index) ||
+      (a->flags != b->flags) ||
+      (a->time_stamp.year != b->time_stamp.year) ||
+      (a->time_stamp.month != b->time_stamp.month) ||
+      (a->time_stamp.day != b->time_stamp.day) ||
+      (a->time_stamp.hour != b->time_stamp.hour) ||
+      (a->time_stamp.minute != b->time_stamp.minute) ||
+      (a->time_stamp.second != b->time_stamp.second) ||
+      (a->time_stamp.pad1 != b->time_stamp.pad1) ||
+      (a->time_stamp.nanosecond != b->time_stamp.nanosecond) ||
+      (a->time_stamp.time_zone != b->time_stamp.time_zone) ||
+      (a->time_stamp.daylight != b->time_stamp.daylight) ||
+      (a->time_stamp.pad2 != b->time_stamp.pad2))
+  {
+    return false;
   }
 
   return true;
@@ -389,6 +430,133 @@ asi_nvvars_is_valid_name (
 }
 
 bool
+asi_nvvars_is_auth_variable (
+  const uint16_t           *name,
+  uint32_t                 name_bytes,
+  const asi_nvvars_guid_t  *vendor_guid,
+  uint32_t                 attributes
+  )
+{
+  if ((attributes & ASI_EFI_VAR_AUTH_WRITE_MASK) != 0u) {
+    return true;
+  }
+
+  if ((vendor_guid == NULL) || !asi_nvvars_is_valid_name (name, name_bytes)) {
+    return false;
+  }
+
+  if (nv_cmp_bytes (vendor_guid->bytes, kEfiGlobalVariableGuidBytes, 16u) == 0) {
+    if (nv_name_equals_ascii (name, name_bytes, "PK") ||
+        nv_name_equals_ascii (name, name_bytes, "KEK"))
+    {
+      return true;
+    }
+  }
+
+  if (nv_cmp_bytes (vendor_guid->bytes, kEfiImageSecurityDbGuidBytes, 16u) == 0) {
+    if (nv_name_equals_ascii (name, name_bytes, "db") ||
+        nv_name_equals_ascii (name, name_bytes, "dbx") ||
+        nv_name_equals_ascii (name, name_bytes, "dbt"))
+    {
+      return true;
+    }
+  }
+
+  return false;
+}
+
+int
+asi_nvvars_compare_efi_time (
+  const asi_nvvars_efi_time_t  *a,
+  const asi_nvvars_efi_time_t  *b
+  )
+{
+  if ((a == NULL) || (b == NULL)) {
+    if (a == b) {
+      return 0;
+    }
+
+    return (a == NULL) ? -1 : 1;
+  }
+
+  if (a->year != b->year) {
+    return (a->year < b->year) ? -1 : 1;
+  }
+
+  if (a->month != b->month) {
+    return (a->month < b->month) ? -1 : 1;
+  }
+
+  if (a->day != b->day) {
+    return (a->day < b->day) ? -1 : 1;
+  }
+
+  if (a->hour != b->hour) {
+    return (a->hour < b->hour) ? -1 : 1;
+  }
+
+  if (a->minute != b->minute) {
+    return (a->minute < b->minute) ? -1 : 1;
+  }
+
+  if (a->second != b->second) {
+    return (a->second < b->second) ? -1 : 1;
+  }
+
+  if (a->nanosecond != b->nanosecond) {
+    return (a->nanosecond < b->nanosecond) ? -1 : 1;
+  }
+
+  return 0;
+}
+
+void
+asi_nvvars_decode_efi_time (
+  const uint8_t          raw[ASI_NVVARS_EFI_TIME_SIZE],
+  asi_nvvars_efi_time_t  *out_time
+  )
+{
+  if ((raw == NULL) || (out_time == NULL)) {
+    return;
+  }
+
+  out_time->year       = nv_read_le16 (raw + 0u);
+  out_time->month      = raw[2];
+  out_time->day        = raw[3];
+  out_time->hour       = raw[4];
+  out_time->minute     = raw[5];
+  out_time->second     = raw[6];
+  out_time->pad1       = raw[7];
+  out_time->nanosecond = nv_read_le32 (raw + 8u);
+  out_time->time_zone  = (int16_t)nv_read_le16 (raw + 12u);
+  out_time->daylight   = raw[14];
+  out_time->pad2       = raw[15];
+}
+
+void
+asi_nvvars_encode_efi_time (
+  const asi_nvvars_efi_time_t  *time_val,
+  uint8_t                      out_raw[ASI_NVVARS_EFI_TIME_SIZE]
+  )
+{
+  if ((time_val == NULL) || (out_raw == NULL)) {
+    return;
+  }
+
+  nv_write_le16 (out_raw + 0u, time_val->year);
+  out_raw[2] = time_val->month;
+  out_raw[3] = time_val->day;
+  out_raw[4] = time_val->hour;
+  out_raw[5] = time_val->minute;
+  out_raw[6] = time_val->second;
+  out_raw[7] = time_val->pad1;
+  nv_write_le32 (out_raw + 8u, time_val->nanosecond);
+  nv_write_le16 (out_raw + 12u, (uint16_t)time_val->time_zone);
+  out_raw[14] = time_val->daylight;
+  out_raw[15] = time_val->pad2;
+}
+
+bool
 asi_nvvars_should_persist (
   const uint16_t           *name,
   uint32_t                 name_bytes,
@@ -436,23 +604,26 @@ asi_nvvars_should_persist (
   return true;
 }
 
-asi_nvvars_status_t
-asi_nvvars_serialize (
+static asi_nvvars_status_t
+nv_serialize_with_version (
   asi_nvvars_record_t  *records,
   size_t               record_count,
+  uint32_t             version,
   uint8_t              *out_buf,
   size_t               out_cap,
   size_t               *out_len,
   uint32_t             *out_crc32
   )
 {
-  size_t    effective_cap;
-  size_t    kept;
-  size_t    unique_count;
-  size_t    i;
-  size_t    offset;
-  uint32_t  payload_size;
-  uint32_t  crc;
+  size_t         effective_cap;
+  size_t         kept;
+  size_t         unique_count;
+  size_t         i;
+  size_t         offset;
+  size_t         rec_hdr_size;
+  const uint8_t  *magic;
+  uint32_t       payload_size;
+  uint32_t       crc;
 
   if ((out_buf == NULL) || (out_len == NULL)) {
     return ASI_NVVARS_ERR_INVALID_ARG;
@@ -460,6 +631,16 @@ asi_nvvars_serialize (
 
   if ((record_count > 0u) && (records == NULL)) {
     return ASI_NVVARS_ERR_INVALID_ARG;
+  }
+
+  if (version == ASI_NVVARS_VERSION_V2) {
+    magic        = kNvVarsMagicV2;
+    rec_hdr_size = ASI_NVVARS_RECORD_HEADER_SIZE_V2;
+  } else if (version == ASI_NVVARS_VERSION_V1) {
+    magic        = kNvVarsMagicV1;
+    rec_hdr_size = ASI_NVVARS_RECORD_HEADER_SIZE_V1;
+  } else {
+    return ASI_NVVARS_ERR_BAD_VERSION;
   }
 
   effective_cap = out_cap;
@@ -521,7 +702,7 @@ asi_nvvars_serialize (
     uint32_t  c;
     uint32_t  chars;
 
-    rec_total = (size_t)ASI_NVVARS_RECORD_HEADER_SIZE +
+    rec_total = rec_hdr_size +
                 (size_t)records[i].name_bytes +
                 (size_t)records[i].data_size;
     if ((rec_total > effective_cap) || (offset > effective_cap - rec_total)) {
@@ -532,7 +713,15 @@ asi_nvvars_serialize (
     nv_write_le32 (out_buf + offset + 16u, records[i].attributes);
     nv_write_le32 (out_buf + offset + 20u, records[i].name_bytes);
     nv_write_le32 (out_buf + offset + 24u, records[i].data_size);
-    offset += ASI_NVVARS_RECORD_HEADER_SIZE;
+
+    if (version == ASI_NVVARS_VERSION_V2) {
+      nv_write_le64 (out_buf + offset + 28u, records[i].auth_meta.monotonic_count);
+      asi_nvvars_encode_efi_time (&records[i].auth_meta.time_stamp, out_buf + offset + 36u);
+      nv_write_le32 (out_buf + offset + 52u, records[i].auth_meta.pub_key_index);
+      nv_write_le32 (out_buf + offset + 56u, records[i].auth_meta.flags);
+    }
+
+    offset += rec_hdr_size;
 
     chars = records[i].name_bytes / 2u;
     for (c = 0u; c < chars; c++) {
@@ -549,8 +738,8 @@ asi_nvvars_serialize (
   crc          = asi_nvvars_crc32 (out_buf + ASI_NVVARS_HEADER_SIZE, payload_size);
 
   /* Emit 24-byte file header. */
-  nv_copy_bytes (out_buf, kNvVarsMagic, ASI_NVVARS_MAGIC_SIZE);
-  nv_write_le32 (out_buf + 8u, ASI_NVVARS_VERSION);
+  nv_copy_bytes (out_buf, magic, ASI_NVVARS_MAGIC_SIZE);
+  nv_write_le32 (out_buf + 8u, version);
   nv_write_le32 (out_buf + 12u, (uint32_t)unique_count);
   nv_write_le32 (out_buf + 16u, payload_size);
   nv_write_le32 (out_buf + 20u, crc);
@@ -564,12 +753,56 @@ asi_nvvars_serialize (
 }
 
 asi_nvvars_status_t
+asi_nvvars_serialize (
+  asi_nvvars_record_t  *records,
+  size_t               record_count,
+  uint8_t              *out_buf,
+  size_t               out_cap,
+  size_t               *out_len,
+  uint32_t             *out_crc32
+  )
+{
+  return nv_serialize_with_version (
+           records,
+           record_count,
+           ASI_NVVARS_VERSION_V2,
+           out_buf,
+           out_cap,
+           out_len,
+           out_crc32
+           );
+}
+
+asi_nvvars_status_t
+asi_nvvars_serialize_v1 (
+  asi_nvvars_record_t  *records,
+  size_t               record_count,
+  uint8_t              *out_buf,
+  size_t               out_cap,
+  size_t               *out_len,
+  uint32_t             *out_crc32
+  )
+{
+  return nv_serialize_with_version (
+           records,
+           record_count,
+           ASI_NVVARS_VERSION_V1,
+           out_buf,
+           out_cap,
+           out_len,
+           out_crc32
+           );
+}
+
+asi_nvvars_status_t
 asi_nvvars_validate (
   const uint8_t             *buf,
   size_t                    buf_len,
   asi_nvvars_header_info_t  *out_hdr
   )
 {
+  uint32_t  expected_version;
+  size_t    rec_hdr_size;
   uint32_t  version;
   uint32_t  record_count;
   uint32_t  payload_size;
@@ -590,7 +823,13 @@ asi_nvvars_validate (
     return ASI_NVVARS_ERR_TOO_LARGE;
   }
 
-  if (nv_cmp_bytes (buf, kNvVarsMagic, ASI_NVVARS_MAGIC_SIZE) != 0) {
+  if (nv_cmp_bytes (buf, kNvVarsMagicV2, ASI_NVVARS_MAGIC_SIZE) == 0) {
+    expected_version = ASI_NVVARS_VERSION_V2;
+    rec_hdr_size     = ASI_NVVARS_RECORD_HEADER_SIZE_V2;
+  } else if (nv_cmp_bytes (buf, kNvVarsMagicV1, ASI_NVVARS_MAGIC_SIZE) == 0) {
+    expected_version = ASI_NVVARS_VERSION_V1;
+    rec_hdr_size     = ASI_NVVARS_RECORD_HEADER_SIZE_V1;
+  } else {
     return ASI_NVVARS_ERR_BAD_MAGIC;
   }
 
@@ -599,7 +838,7 @@ asi_nvvars_validate (
   payload_size = nv_read_le32 (buf + 16u);
   stored_crc   = nv_read_le32 (buf + 20u);
 
-  if (version != ASI_NVVARS_VERSION) {
+  if (version != expected_version) {
     return ASI_NVVARS_ERR_BAD_VERSION;
   }
 
@@ -626,15 +865,15 @@ asi_nvvars_validate (
     size_t    body_bytes;
 
     remaining = buf_len - offset;
-    if (remaining < ASI_NVVARS_RECORD_HEADER_SIZE) {
+    if (remaining < rec_hdr_size) {
       return ASI_NVVARS_ERR_TRUNCATED;
     }
 
     attributes = nv_read_le32 (buf + offset + 16u);
     name_bytes = nv_read_le32 (buf + offset + 20u);
     data_size  = nv_read_le32 (buf + offset + 24u);
-    offset    += ASI_NVVARS_RECORD_HEADER_SIZE;
-    remaining -= ASI_NVVARS_RECORD_HEADER_SIZE;
+    offset    += rec_hdr_size;
+    remaining -= rec_hdr_size;
 
     if ((name_bytes < 4u) ||
         (name_bytes > ASI_NVVARS_MAX_NAME_BYTES) ||
@@ -689,6 +928,7 @@ asi_nvvars_deserialize (
   asi_nvvars_header_info_t  hdr;
   asi_nvvars_status_t       st;
   size_t                    offset;
+  size_t                    rec_hdr_size;
   uint32_t                  i;
   uint32_t                  replayed;
   uint16_t                  aligned_name[ASI_NVVARS_MAX_NAME_BYTES / 2u];
@@ -707,6 +947,10 @@ asi_nvvars_deserialize (
     return st;
   }
 
+  rec_hdr_size = (hdr.version == ASI_NVVARS_VERSION_V2)
+                   ? ASI_NVVARS_RECORD_HEADER_SIZE_V2
+                   : ASI_NVVARS_RECORD_HEADER_SIZE_V1;
+
   /* Pass 2: Replay persistable records with aligned UTF-16LE name buffers. */
   offset   = ASI_NVVARS_HEADER_SIZE;
   replayed = 0u;
@@ -715,11 +959,20 @@ asi_nvvars_deserialize (
     uint32_t             c;
     uint32_t             chars;
 
+    nv_zero_bytes ((uint8_t *)&rec, sizeof (rec));
     nv_copy_bytes (rec.vendor_guid.bytes, buf + offset, 16u);
     rec.attributes = nv_read_le32 (buf + offset + 16u);
     rec.name_bytes = nv_read_le32 (buf + offset + 20u);
     rec.data_size  = nv_read_le32 (buf + offset + 24u);
-    offset        += ASI_NVVARS_RECORD_HEADER_SIZE;
+
+    if (hdr.version == ASI_NVVARS_VERSION_V2) {
+      rec.auth_meta.monotonic_count = nv_read_le64 (buf + offset + 28u);
+      asi_nvvars_decode_efi_time (buf + offset + 36u, &rec.auth_meta.time_stamp);
+      rec.auth_meta.pub_key_index   = nv_read_le32 (buf + offset + 52u);
+      rec.auth_meta.flags           = nv_read_le32 (buf + offset + 56u);
+    }
+
+    offset += rec_hdr_size;
 
     chars = rec.name_bytes / 2u;
     for (c = 0u; c < chars; c++) {
@@ -1100,7 +1353,7 @@ nv_rt_fits_store_cap (
       continue;
     }
 
-    rec_sz = (size_t)ASI_NVVARS_RECORD_HEADER_SIZE +
+    rec_sz = (size_t)ASI_NVVARS_RECORD_HEADER_SIZE_V2 +
              (size_t)e->name_bytes +
              (size_t)e->data_size;
     if ((rec_sz > ASI_NVVARS_MAX_STORE_SIZE) ||
@@ -1113,7 +1366,7 @@ nv_rt_fits_store_cap (
   }
 
   if (add_data_size > 0u) {
-    rec_sz = (size_t)ASI_NVVARS_RECORD_HEADER_SIZE +
+    rec_sz = (size_t)ASI_NVVARS_RECORD_HEADER_SIZE_V2 +
              (size_t)add_name_bytes +
              (size_t)add_data_size;
     if ((rec_sz > ASI_NVVARS_MAX_STORE_SIZE) ||
@@ -1138,6 +1391,30 @@ asi_nvvars_rt_store_init (
   }
 
   nv_zero_bytes ((uint8_t *)store, sizeof (*store));
+}
+
+void
+asi_nvvars_rt_store_lock_end_of_dxe (
+  asi_nvvars_rt_store_t  *store
+  )
+{
+  if (store == NULL) {
+    return;
+  }
+
+  store->end_of_dxe_locked = 1u;
+}
+
+bool
+asi_nvvars_rt_store_is_end_of_dxe_locked (
+  const asi_nvvars_rt_store_t  *store
+  )
+{
+  if (store == NULL) {
+    return false;
+  }
+
+  return (store->end_of_dxe_locked != 0u);
 }
 
 typedef struct {
@@ -1186,6 +1463,7 @@ nv_rt_load_visitor (
   store->entries[slot].name_bytes  = rec->name_bytes;
   store->entries[slot].data_offset = data_off;
   store->entries[slot].data_size   = rec->data_size;
+  store->entries[slot].auth_meta   = rec->auth_meta;
   store->entries[slot].in_use      = 1u;
   store->entry_count++;
   store->arena_used = data_off + rec->data_size;
@@ -1207,6 +1485,10 @@ asi_nvvars_rt_store_load_blob (
 
   if ((store == NULL) || (blob == NULL)) {
     return ASI_NVVARS_ERR_INVALID_ARG;
+  }
+
+  if (store->end_of_dxe_locked != 0u) {
+    return ASI_NVVARS_ERR_LOCKED;
   }
 
   st = asi_nvvars_validate (blob, blob_len, &hdr);
@@ -1239,28 +1521,31 @@ asi_nvvars_rt_store_load_blob (
 }
 
 asi_nvvars_status_t
-asi_nvvars_rt_store_set (
-  asi_nvvars_rt_store_t    *store,
-  const uint16_t           *name,
-  uint32_t                 name_bytes,
-  const asi_nvvars_guid_t  *vendor_guid,
-  uint32_t                 attributes,
-  const uint8_t            *data,
-  uint32_t                 data_size,
-  bool                     at_runtime,
-  uint8_t                  *work_buf,
-  size_t                   work_cap,
-  bool                     *out_changed
+asi_nvvars_rt_store_set_auth (
+  asi_nvvars_rt_store_t         *store,
+  const uint16_t                *name,
+  uint32_t                      name_bytes,
+  const asi_nvvars_guid_t       *vendor_guid,
+  uint32_t                      attributes,
+  const uint8_t                 *data,
+  uint32_t                      data_size,
+  const asi_nvvars_auth_meta_t  *auth_meta,
+  bool                          at_runtime,
+  uint8_t                       *work_buf,
+  size_t                        work_cap,
+  bool                          *out_changed
   )
 {
-  int       existing;
-  bool      is_append;
-  uint32_t  persisted_attrs;
-  uint32_t  new_data_size;
-  uint32_t  aligned_name;
-  uint32_t  data_off;
-  size_t    needed;
-  int       target_slot;
+  int                     existing;
+  bool                    is_append;
+  bool                    target_is_auth;
+  uint32_t                persisted_attrs;
+  uint32_t                new_data_size;
+  uint32_t                aligned_name;
+  uint32_t                data_off;
+  size_t                  needed;
+  int                     target_slot;
+  asi_nvvars_auth_meta_t  resolved_meta;
 
   if (out_changed != NULL) {
     *out_changed = false;
@@ -1302,6 +1587,32 @@ asi_nvvars_rt_store_set (
     existing = nv_rt_find_entry (store, vendor_guid, name, name_bytes);
     if (existing < 0) {
       return ASI_NVVARS_ERR_NOT_FOUND;
+    }
+
+    /* Enforce EndOfDxe lock on authenticated / Secure Boot policy variable deletions. */
+    if ((store->end_of_dxe_locked != 0u) &&
+        asi_nvvars_is_auth_variable (name, name_bytes, vendor_guid, store->entries[existing].attributes))
+    {
+      const asi_nvvars_rt_entry_t  *e = &store->entries[existing];
+
+      if ((auth_meta == NULL) ||
+          ((auth_meta->flags & ASI_NVVARS_REC_FLAG_HAS_AUTH_META) == 0u) ||
+          ((attributes & ASI_EFI_VAR_AUTH_WRITE_MASK) == 0u))
+      {
+        return ASI_NVVARS_ERR_LOCKED;
+      }
+
+      if ((e->attributes & ASI_EFI_VAR_TIME_BASED_AUTH_WRITE) != 0u) {
+        if (asi_nvvars_compare_efi_time (&auth_meta->time_stamp, &e->auth_meta.time_stamp) <= 0) {
+          return ASI_NVVARS_ERR_LOCKED;
+        }
+      }
+
+      if ((e->attributes & ASI_EFI_VAR_AUTHENTICATED_WRITE_ACCESS) != 0u) {
+        if (auth_meta->monotonic_count <= e->auth_meta.monotonic_count) {
+          return ASI_NVVARS_ERR_LOCKED;
+        }
+      }
     }
 
     store->entries[existing].in_use = 0u;
@@ -1356,6 +1667,81 @@ asi_nvvars_rt_store_set (
   }
 
   existing = nv_rt_find_entry (store, vendor_guid, name, name_bytes);
+
+  /* Determine whether this variable is protected by authenticated NVRAM lock rules. */
+  target_is_auth = asi_nvvars_is_auth_variable (name, name_bytes, vendor_guid, persisted_attrs);
+  if ((existing >= 0) &&
+      asi_nvvars_is_auth_variable (name, name_bytes, vendor_guid, store->entries[existing].attributes))
+  {
+    target_is_auth = true;
+  }
+
+  /* Normalize resolved ASINV02 auth metadata. */
+  nv_zero_bytes ((uint8_t *)&resolved_meta, sizeof (resolved_meta));
+  if (auth_meta != NULL) {
+    resolved_meta = *auth_meta;
+    if ((persisted_attrs & ASI_EFI_VAR_TIME_BASED_AUTH_WRITE) != 0u) {
+      resolved_meta.flags |= ASI_NVVARS_REC_FLAG_HAS_AUTH_META | ASI_NVVARS_REC_FLAG_TIME_BASED_AUTH;
+    }
+
+    if ((persisted_attrs & ASI_EFI_VAR_AUTHENTICATED_WRITE_ACCESS) != 0u) {
+      resolved_meta.flags |= ASI_NVVARS_REC_FLAG_HAS_AUTH_META | ASI_NVVARS_REC_FLAG_MONOTONIC_AUTH;
+    }
+  } else if ((persisted_attrs & ASI_EFI_VAR_AUTH_WRITE_MASK) != 0u) {
+    if ((persisted_attrs & ASI_EFI_VAR_TIME_BASED_AUTH_WRITE) != 0u) {
+      resolved_meta.flags |= ASI_NVVARS_REC_FLAG_TIME_BASED_AUTH;
+    }
+
+    if ((persisted_attrs & ASI_EFI_VAR_AUTHENTICATED_WRITE_ACCESS) != 0u) {
+      resolved_meta.flags |= ASI_NVVARS_REC_FLAG_MONOTONIC_AUTH;
+    }
+  }
+
+  /* Enforce EndOfDxe lock on authenticated / Secure Boot policy variables BEFORE any mutation. */
+  if ((store->end_of_dxe_locked != 0u) && target_is_auth) {
+    if (((persisted_attrs & ASI_EFI_VAR_AUTH_WRITE_MASK) == 0u) ||
+        (auth_meta == NULL) ||
+        ((auth_meta->flags & ASI_NVVARS_REC_FLAG_HAS_AUTH_META) == 0u))
+    {
+      return ASI_NVVARS_ERR_LOCKED;
+    }
+
+    if (existing >= 0) {
+      const asi_nvvars_rt_entry_t  *e = &store->entries[existing];
+
+      /* Disallow stripping or changing authentication attribute bits post-EndOfDxe. */
+      if ((e->attributes & ASI_EFI_VAR_AUTH_WRITE_MASK) !=
+          (persisted_attrs & ASI_EFI_VAR_AUTH_WRITE_MASK))
+      {
+        return ASI_NVVARS_ERR_LOCKED;
+      }
+
+      if ((persisted_attrs & ASI_EFI_VAR_TIME_BASED_AUTH_WRITE) != 0u) {
+        int  tcmp = asi_nvvars_compare_efi_time (&resolved_meta.time_stamp, &e->auth_meta.time_stamp);
+
+        if (is_append) {
+          if (tcmp < 0) {
+            return ASI_NVVARS_ERR_LOCKED;
+          }
+
+          if (tcmp == 0) {
+            resolved_meta.time_stamp = e->auth_meta.time_stamp;
+          }
+        } else {
+          if (tcmp <= 0) {
+            return ASI_NVVARS_ERR_LOCKED;
+          }
+        }
+      }
+
+      if ((persisted_attrs & ASI_EFI_VAR_AUTHENTICATED_WRITE_ACCESS) != 0u) {
+        if (resolved_meta.monotonic_count <= e->auth_meta.monotonic_count) {
+          return ASI_NVVARS_ERR_LOCKED;
+        }
+      }
+    }
+  }
+
   if (existing >= 0) {
     const asi_nvvars_rt_entry_t  *e = &store->entries[existing];
 
@@ -1368,11 +1754,16 @@ asi_nvvars_rt_store_set (
         return ASI_NVVARS_ERR_TOO_LARGE;
       }
 
+      if (auth_meta == NULL) {
+        resolved_meta = e->auth_meta;
+      }
+
       new_data_size = e->data_size + data_size;
     } else {
-      /* Unchanged value + attributes: clean no-op. */
+      /* Unchanged value + attributes + auth metadata: clean no-op. */
       if ((e->attributes == persisted_attrs) &&
           (e->data_size == data_size) &&
+          nv_auth_meta_equal (&e->auth_meta, &resolved_meta) &&
           (nv_cmp_bytes (store->arena + e->data_offset, data, data_size) == 0))
       {
         return ASI_NVVARS_OK;
@@ -1395,7 +1786,7 @@ asi_nvvars_rt_store_set (
     new_data_size = data_size;
   }
 
-  /* Enforce total 256 KiB serialized ASINV01 store cap BEFORE mutating anything. */
+  /* Enforce total 512 KiB serialized ASINV02 store cap BEFORE mutating anything. */
   if (!nv_rt_fits_store_cap (store, existing, name_bytes, new_data_size)) {
     return ASI_NVVARS_ERR_TOO_LARGE;
   }
@@ -1439,6 +1830,7 @@ asi_nvvars_rt_store_set (
   store->entries[target_slot].name_bytes  = name_bytes;
   store->entries[target_slot].data_offset = data_off;
   store->entries[target_slot].data_size   = new_data_size;
+  store->entries[target_slot].auth_meta   = resolved_meta;
   if (existing < 0) {
     store->entries[target_slot].in_use = 1u;
     store->entry_count++;
@@ -1455,14 +1847,46 @@ asi_nvvars_rt_store_set (
 }
 
 asi_nvvars_status_t
-asi_nvvars_rt_store_get (
+asi_nvvars_rt_store_set (
+  asi_nvvars_rt_store_t    *store,
+  const uint16_t           *name,
+  uint32_t                 name_bytes,
+  const asi_nvvars_guid_t  *vendor_guid,
+  uint32_t                 attributes,
+  const uint8_t            *data,
+  uint32_t                 data_size,
+  bool                     at_runtime,
+  uint8_t                  *work_buf,
+  size_t                   work_cap,
+  bool                     *out_changed
+  )
+{
+  return asi_nvvars_rt_store_set_auth (
+           store,
+           name,
+           name_bytes,
+           vendor_guid,
+           attributes,
+           data,
+           data_size,
+           NULL,
+           at_runtime,
+           work_buf,
+           work_cap,
+           out_changed
+           );
+}
+
+asi_nvvars_status_t
+asi_nvvars_rt_store_get_auth (
   const asi_nvvars_rt_store_t  *store,
   const uint16_t               *name,
   uint32_t                     name_bytes,
   const asi_nvvars_guid_t      *vendor_guid,
   uint32_t                     *out_attributes,
   const uint8_t                **out_data,
-  uint32_t                     *out_data_size
+  uint32_t                     *out_data_size,
+  asi_nvvars_auth_meta_t       *out_auth_meta
   )
 {
   int                          idx;
@@ -1493,7 +1917,34 @@ asi_nvvars_rt_store_get (
     *out_data_size = e->data_size;
   }
 
+  if (out_auth_meta != NULL) {
+    *out_auth_meta = e->auth_meta;
+  }
+
   return ASI_NVVARS_OK;
+}
+
+asi_nvvars_status_t
+asi_nvvars_rt_store_get (
+  const asi_nvvars_rt_store_t  *store,
+  const uint16_t               *name,
+  uint32_t                     name_bytes,
+  const asi_nvvars_guid_t      *vendor_guid,
+  uint32_t                     *out_attributes,
+  const uint8_t                **out_data,
+  uint32_t                     *out_data_size
+  )
+{
+  return asi_nvvars_rt_store_get_auth (
+           store,
+           name,
+           name_bytes,
+           vendor_guid,
+           out_attributes,
+           out_data,
+           out_data_size,
+           NULL
+           );
 }
 
 bool
@@ -1556,6 +2007,7 @@ asi_nvvars_rt_store_serialize (
     store->scratch_recs[rec_count].name_bytes  = e->name_bytes;
     store->scratch_recs[rec_count].data        = store->arena + e->data_offset;
     store->scratch_recs[rec_count].data_size   = e->data_size;
+    store->scratch_recs[rec_count].auth_meta   = e->auth_meta;
     rec_count++;
   }
 
@@ -1755,6 +2207,10 @@ asi_nvvars_rt_store_commit_mailbox (
     flags |= ASI_NVVARS_MBOX_FLAG_HAS_TOMBSTONES;
   }
 
+  if (store->end_of_dxe_locked != 0u) {
+    flags |= ASI_NVVARS_MBOX_FLAG_END_OF_DXE_LOCKED;
+  }
+
   nv_copy_bytes (mbox_buf, kMboxMagic, ASI_NVVARS_MBOX_MAGIC_SIZE);
   nv_write_le32 (mbox_buf + 0x08u, ASI_NVVARS_MBOX_VERSION);
   nv_write_le32 (mbox_buf + 0x0Cu, ASI_NVVARS_MBOX_HEADER_SIZE);
@@ -1872,6 +2328,40 @@ asi_nvvars_mbox_mark_flushed (
 
   nv_write_le32 (mbox_buf + 0x18u, flags);
   nv_write_le64 (mbox_buf + 0x38u, flushed_seq);
+  nv_write_le32 (mbox_buf + 0x24u, 0u);
+  hdr_crc = nv_mbox_calc_header_crc (mbox_buf);
+  nv_write_le32 (mbox_buf + 0x24u, hdr_crc);
+
+  return ASI_NVVARS_OK;
+}
+
+asi_nvvars_status_t
+asi_nvvars_mbox_mark_sealed (
+  uint8_t  *mbox_buf,
+  size_t   mbox_len,
+  bool     auth_sealed,
+  bool     end_of_dxe_locked
+  )
+{
+  asi_nvvars_status_t  st;
+  uint32_t             flags;
+  uint32_t             hdr_crc;
+
+  st = nv_mbox_validate_header_only (mbox_buf, mbox_len);
+  if (st != ASI_NVVARS_OK) {
+    return st;
+  }
+
+  flags = nv_read_le32 (mbox_buf + 0x18u);
+  if (auth_sealed) {
+    flags |= ASI_NVVARS_MBOX_FLAG_AUTH_SEALED;
+  }
+
+  if (end_of_dxe_locked) {
+    flags |= ASI_NVVARS_MBOX_FLAG_END_OF_DXE_LOCKED;
+  }
+
+  nv_write_le32 (mbox_buf + 0x18u, flags);
   nv_write_le32 (mbox_buf + 0x24u, 0u);
   hdr_crc = nv_mbox_calc_header_crc (mbox_buf);
   nv_write_le32 (mbox_buf + 0x24u, hdr_crc);

@@ -7,6 +7,7 @@ Layout (16 KiB aligned, modeled on windows-on-m1/standalone_image.py):
   [manifest_offset .. +160)            ASIBOOT0 manifest header (CRC32 + SHA256 + explicit_win_flags)
   [+160 .. +232)                       Optional 72-byte MTPFW000 extension header (iff FLAG_MTP_FW)
   [+160/+232 .. +232/+304)             Optional 72-byte BGRTBMP0 extension header (iff FLAG_BGRT_BMP)
+  [prev_hdr .. +160)                   Optional 160-byte ASISIG00 Ed25519/A-B extension (iff FLAG_ED25519_SIG | FLAG_AB_SLOT_META)
   [header_end .. manifest_offset+0x4000) Zero padding to 16 KiB boundary
   [manifest_offset + 0x4000 .. +comp)  XZ-compressed UEFI .fd payload
   [+comp .. mtp_start)                 Optional zero padding to 16 KiB boundary (iff FLAG_MTP_FW)
@@ -20,6 +21,7 @@ Strictly file-to-file: refuses block/character devices and any /dev/ path.
 from __future__ import annotations
 
 import argparse
+import base64
 import binascii
 from dataclasses import dataclass
 import hashlib
@@ -41,6 +43,15 @@ BGRT_EXT_SIZE = 72
 BGRT_BMP_HEADER_SIZE = 54
 BGRT_BMP_MAX_SIZE = 4 * 1024 * 1024  # Matches AsiWinAcpiDxe TryInstallOptionalBgrt 4 MiB cap
 BGRT_BMP_MAX_DIM = 0xFFFF
+
+# Wave 12 Phase 3 ASISIG00 (160-byte) Ed25519 Signature & A/B Slot Extension Header
+ASISIG_EXT_MAGIC = b"ASISIG00"
+ASISIG_EXT_VERSION = 1
+ASISIG_EXT_SIZE = 160
+ASISIG_ALG_NONE = 0
+ASISIG_ALG_ED25519 = 1
+ASISIG_DOMAIN = b"ASIBOOT0-SIG-V1"
+ASISIG_DEFAULT_MAX_STRIKES = 3
 
 # Little-endian 160-byte naturally aligned manifest header:
 #   magic(8), format_version(H), header_size(H), flags(I), chip_id(I),
@@ -70,6 +81,15 @@ _BGRT_EXT_CRC32_OFFSET = struct.calcsize("<8sQQQI")
 assert _BGRT_EXT.size == BGRT_EXT_SIZE
 assert _BGRT_EXT_CRC32_OFFSET == 36
 
+# Optional 160-byte naturally aligned ASISIG00 Ed25519 signature + A/B slot extension header:
+#   magic(8), version(H), header_size(H), sig_alg(H), ab_slot(B), slot_state(B),
+#   build_profile(B), boot_strikes_max(B), reserved0(H), ext_crc32(I),
+#   rollback_epoch(Q), signer_pubkey(32s), signed_manifest_sha256(32s), signature(64s)
+_ASISIG_EXT = struct.Struct("<8sHHHBBBBHIQ32s32s64s")
+_ASISIG_EXT_CRC32_OFFSET = struct.calcsize("<8sHHHBBBBH")
+assert _ASISIG_EXT.size == ASISIG_EXT_SIZE
+assert _ASISIG_EXT_CRC32_OFFSET == 20
+
 _BMP_FILE_HDR = struct.Struct("<2sIHHI")
 _BMP_DIB_HDR = struct.Struct("<IiiHHIIIIII")
 assert _BMP_FILE_HDR.size + _BMP_DIB_HDR.size == BGRT_BMP_HEADER_SIZE
@@ -78,6 +98,8 @@ assert _BMP_FILE_HDR.size + _BMP_DIB_HDR.size == BGRT_BMP_HEADER_SIZE
 FLAG_DISPLAY_PHYSICAL = 1 << 0
 FLAG_DISPLAY_VIRTUAL = 1 << 1
 FLAG_DEBUG_UART = 1 << 2
+FLAG_ED25519_SIG = 1 << 3
+FLAG_AB_SLOT_META = 1 << 4
 FLAG_VMID1_ISOLATION = 1 << 8
 FLAG_PCIE_HANDOFF = 1 << 9
 FLAG_XHCI_HANDOFF = 1 << 10
@@ -86,6 +108,31 @@ FLAG_XZ_PAYLOAD = 1 << 12
 FLAG_MTP_FW = 1 << 13
 FLAG_MTP_XZ = 1 << 14
 FLAG_BGRT_BMP = 1 << 15
+
+# Canonical Wave 12-13 64-bit explicit_win_flags bits (specs/platform_abi.json)
+HV_WIN_FLAG_THIN_EL2_WX = 1 << 28
+HV_WIN_FLAG_NV2_NESTED = 1 << 29
+HV_WIN_FLAG_NV2_VBS = 1 << 30
+HV_WIN_FLAG_NVRAM_AUTH = 1 << 31
+HV_WIN_FLAG_ANS_LBA_FIREWALL = 1 << 32
+HV_WIN_FLAG_DMA_DART_LOCKDOWN = 1 << 33
+HV_WIN_FLAG_BLACKBOX_RAMOOPS = 1 << 34
+
+BOOT_PROFILES: dict[str, int] = {
+    "wave11": 0x01CF13BF,
+    "wave11-direct-icc": 0x03CF13BF,
+    "wave12-gaming-wx": 0x0000000793CF13BF,
+    "wave13-security-nv2": 0x00000007F3CF13BF,
+}
+
+AB_SLOTS: dict[str, int] = {"a": 0, "b": 1}
+AB_SLOT_NAMES: dict[int, str] = {0: "a", 1: "b"}
+
+SLOT_STATES: dict[str, int] = {"inactive": 0, "active": 1, "trial": 2, "confirmed": 3}
+SLOT_STATE_NAMES: dict[int, str] = {0: "inactive", 1: "active", 2: "trial", 3: "confirmed"}
+
+BUILD_PROFILES: dict[str, int] = {"dev": 0, "beta": 1, "prod": 2}
+BUILD_PROFILE_NAMES: dict[int, str] = {0: "dev", 1: "beta", 2: "prod"}
 
 DEFAULT_FLAGS = (
     FLAG_DISPLAY_PHYSICAL
@@ -151,6 +198,293 @@ class AsiBootManifest:
     bgrt_sha256: bytes = b""
     bgrt_width: int = 0
     bgrt_height: int = 0
+    has_asisig: bool = False
+    sig_alg: int = 0
+    ab_slot: int = 0
+    slot_state: int = 0
+    build_profile: int = 0
+    boot_strikes_max: int = 0
+    asisig_ext_crc32: int = 0
+    rollback_epoch: int = 0
+    signer_pubkey: bytes = b""
+    signed_manifest_sha256: bytes = b""
+    signature: bytes = b""
+
+
+# ---------------------------------------------------------------------------
+# Self-Contained RFC 8032 Ed25519 (cryptography fast-path + pure-Python stdlib fallback)
+# ---------------------------------------------------------------------------
+
+_ED25519_P = (1 << 255) - 19
+_ED25519_L = (1 << 252) + 27742317777372353535851937790883648493
+_ED25519_D = (-121665 * pow(121666, _ED25519_P - 2, _ED25519_P)) % _ED25519_P
+_ED25519_I = pow(2, (_ED25519_P - 1) // 4, _ED25519_P)
+_ED25519_BY = (4 * pow(5, _ED25519_P - 2, _ED25519_P)) % _ED25519_P
+
+
+def _ed_recover_x(y: int, sign: int) -> int | None:
+    if y >= _ED25519_P:
+        return None
+    x2 = ((y * y - 1) * pow((_ED25519_D * y * y + 1) % _ED25519_P, _ED25519_P - 2, _ED25519_P)) % _ED25519_P
+    if x2 == 0:
+        return None if sign else 0
+    x = pow(x2, (_ED25519_P + 3) // 8, _ED25519_P)
+    if (x * x - x2) % _ED25519_P != 0:
+        x = (x * _ED25519_I) % _ED25519_P
+    if (x * x - x2) % _ED25519_P != 0:
+        return None
+    if (x & 1) != sign:
+        x = _ED25519_P - x
+    return x
+
+
+_ED25519_BX = _ed_recover_x(_ED25519_BY, 0)
+assert _ED25519_BX is not None
+_ED25519_B = (_ED25519_BX, _ED25519_BY, 1, (_ED25519_BX * _ED25519_BY) % _ED25519_P)
+_ED25519_ID = (0, 1, 1, 0)
+
+
+def _ed_point_add(
+    p: tuple[int, int, int, int], q: tuple[int, int, int, int]
+) -> tuple[int, int, int, int]:
+    x1, y1, z1, t1 = p
+    x2, y2, z2, t2 = q
+    a = ((y1 - x1) * (y2 - x2)) % _ED25519_P
+    b = ((y1 + x1) * (y2 + x2)) % _ED25519_P
+    c = (2 * t1 * t2 * _ED25519_D) % _ED25519_P
+    d = (2 * z1 * z2) % _ED25519_P
+    e = (b - a) % _ED25519_P
+    f = (d - c) % _ED25519_P
+    g = (d + c) % _ED25519_P
+    h = (b + a) % _ED25519_P
+    return (
+        (e * f) % _ED25519_P,
+        (g * h) % _ED25519_P,
+        (f * g) % _ED25519_P,
+        (e * h) % _ED25519_P,
+    )
+
+
+def _ed_point_mul(s: int, pt: tuple[int, int, int, int]) -> tuple[int, int, int, int]:
+    r = _ED25519_ID
+    q = pt
+    while s > 0:
+        if s & 1:
+            r = _ed_point_add(r, q)
+        q = _ed_point_add(q, q)
+        s >>= 1
+    return r
+
+
+def _ed_point_encode(pt: tuple[int, int, int, int]) -> bytes:
+    x, y, z, _ = pt
+    zi = pow(z, _ED25519_P - 2, _ED25519_P)
+    ax = (x * zi) % _ED25519_P
+    ay = (y * zi) % _ED25519_P
+    enc = bytearray(ay.to_bytes(32, "little"))
+    enc[31] |= (ax & 1) << 7
+    return bytes(enc)
+
+
+def _ed_point_decode(enc: bytes) -> tuple[int, int, int, int] | None:
+    if len(enc) != 32:
+        return None
+    y = int.from_bytes(enc, "little")
+    sign = (y >> 255) & 1
+    y &= (1 << 255) - 1
+    x = _ed_recover_x(y, sign)
+    if x is None:
+        return None
+    return (x, y, 1, (x * y) % _ED25519_P)
+
+
+def _ed25519_pure_public_from_seed(seed: bytes) -> bytes:
+    if len(seed) != 32:
+        raise BootImageError(f"Ed25519 private seed must be 32 bytes, got {len(seed)}")
+    h = hashlib.sha512(seed).digest()
+    a = int.from_bytes(h[:32], "little")
+    a &= (1 << 254) - 8
+    a |= 1 << 254
+    return _ed_point_encode(_ed_point_mul(a, _ED25519_B))
+
+
+def _ed25519_pure_sign(seed: bytes, msg: bytes) -> bytes:
+    if len(seed) != 32:
+        raise BootImageError(f"Ed25519 private seed must be 32 bytes, got {len(seed)}")
+    h = hashlib.sha512(seed).digest()
+    a = int.from_bytes(h[:32], "little")
+    a &= (1 << 254) - 8
+    a |= 1 << 254
+    prefix = h[32:]
+    pub = _ed_point_encode(_ed_point_mul(a, _ED25519_B))
+    r = int.from_bytes(hashlib.sha512(prefix + msg).digest(), "little") % _ED25519_L
+    r_enc = _ed_point_encode(_ed_point_mul(r, _ED25519_B))
+    k = int.from_bytes(hashlib.sha512(r_enc + pub + msg).digest(), "little") % _ED25519_L
+    s = (r + k * a) % _ED25519_L
+    return r_enc + s.to_bytes(32, "little")
+
+
+def _ed25519_pure_verify(pubkey: bytes, msg: bytes, sig: bytes) -> bool:
+    if len(pubkey) != 32 or len(sig) != 64:
+        return False
+    a_pt = _ed_point_decode(pubkey)
+    r_pt = _ed_point_decode(sig[:32])
+    if a_pt is None or r_pt is None:
+        return False
+    s = int.from_bytes(sig[32:], "little")
+    if s >= _ED25519_L:
+        return False
+    k = int.from_bytes(hashlib.sha512(sig[:32] + pubkey + msg).digest(), "little") % _ED25519_L
+    lhs = _ed_point_encode(_ed_point_mul(s, _ED25519_B))
+    rhs = _ed_point_encode(_ed_point_add(r_pt, _ed_point_mul(k, a_pt)))
+    return lhs == rhs
+
+
+try:
+    from cryptography.exceptions import InvalidSignature as _CryptoInvalidSig
+    from cryptography.hazmat.primitives import serialization as _crypto_ser
+    from cryptography.hazmat.primitives.asymmetric.ed25519 import (
+        Ed25519PrivateKey as _CryptoEd25519Priv,
+        Ed25519PublicKey as _CryptoEd25519Pub,
+    )
+
+    _HAS_CRYPTOGRAPHY = True
+except Exception:  # pragma: no cover - pure-Python fallback path
+    _HAS_CRYPTOGRAPHY = False
+
+_PKCS8_ED25519_PREFIX = bytes.fromhex("302e020100300506032b657004220420")
+_SPKI_ED25519_PREFIX = bytes.fromhex("302a300506032b6570032100")
+
+
+def _decode_pem_der(raw: bytes, expected_label: str) -> bytes | None:
+    text = raw.decode("ascii", errors="ignore").strip()
+    begin = f"-----BEGIN {expected_label}-----"
+    end = f"-----END {expected_label}-----"
+    if begin not in text or end not in text:
+        return None
+    body = text.split(begin, 1)[1].split(end, 1)[0]
+    b64 = "".join(body.split())
+    try:
+        return base64.b64decode(b64, validate=True)
+    except Exception as exc:
+        raise BootImageError(f"invalid PEM encoding for {expected_label}") from exc
+
+
+def load_ed25519_private_seed(raw_or_path: bytes | Path) -> bytes:
+    """Load a 32-byte Ed25519 private seed from raw bytes, hex text, or PKCS#8 PEM."""
+    if isinstance(raw_or_path, Path):
+        _assert_safe_regular_path(raw_or_path, "sign-ed25519")
+        raw = raw_or_path.read_bytes()
+    else:
+        raw = raw_or_path
+
+    if len(raw) == 32:
+        return raw
+
+    # Try PEM PKCS#8
+    if b"-----BEGIN" in raw:
+        if _HAS_CRYPTOGRAPHY:
+            try:
+                key = _crypto_ser.load_pem_private_key(raw, password=None)
+                if not isinstance(key, _CryptoEd25519Priv):
+                    raise BootImageError("PEM private key is not Ed25519")
+                return key.private_bytes(
+                    _crypto_ser.Encoding.Raw,
+                    _crypto_ser.PrivateFormat.Raw,
+                    _crypto_ser.NoEncryption(),
+                )
+            except BootImageError:
+                raise
+            except Exception as exc:
+                raise BootImageError(f"failed to parse Ed25519 private PEM: {exc}") from exc
+        der = _decode_pem_der(raw, "PRIVATE KEY")
+        if der and len(der) == len(_PKCS8_ED25519_PREFIX) + 32 and der.startswith(_PKCS8_ED25519_PREFIX):
+            return der[len(_PKCS8_ED25519_PREFIX) :]
+        raise BootImageError("unsupported Ed25519 PKCS#8 PEM private key")
+
+    # Try 64-char ASCII hex
+    stripped = raw.strip()
+    if len(stripped) == 64:
+        try:
+            return bytes.fromhex(stripped.decode("ascii"))
+        except Exception:
+            pass
+
+    raise BootImageError(
+        f"unsupported Ed25519 private key format ({len(raw)} bytes; expected 32B raw, 64-char hex, or PKCS#8 PEM)"
+    )
+
+
+def load_ed25519_public_key(raw_or_path: bytes | Path) -> bytes:
+    """Load a 32-byte Ed25519 public key from raw bytes, hex text, or SPKI PEM."""
+    if isinstance(raw_or_path, Path):
+        _assert_safe_regular_path(raw_or_path, "verify-ed25519")
+        raw = raw_or_path.read_bytes()
+    else:
+        raw = raw_or_path
+
+    if len(raw) == 32:
+        return raw
+
+    if b"-----BEGIN" in raw:
+        if _HAS_CRYPTOGRAPHY:
+            try:
+                key = _crypto_ser.load_pem_public_key(raw)
+                if not isinstance(key, _CryptoEd25519Pub):
+                    raise BootImageError("PEM public key is not Ed25519")
+                return key.public_bytes(_crypto_ser.Encoding.Raw, _crypto_ser.PublicFormat.Raw)
+            except BootImageError:
+                raise
+            except Exception as exc:
+                raise BootImageError(f"failed to parse Ed25519 public PEM: {exc}") from exc
+        der = _decode_pem_der(raw, "PUBLIC KEY")
+        if der and len(der) == len(_SPKI_ED25519_PREFIX) + 32 and der.startswith(_SPKI_ED25519_PREFIX):
+            return der[len(_SPKI_ED25519_PREFIX) :]
+        raise BootImageError("unsupported Ed25519 SPKI PEM public key")
+
+    stripped = raw.strip()
+    if len(stripped) == 64:
+        try:
+            return bytes.fromhex(stripped.decode("ascii"))
+        except Exception:
+            pass
+
+    raise BootImageError(
+        f"unsupported Ed25519 public key format ({len(raw)} bytes; expected 32B raw, 64-char hex, or SPKI PEM)"
+    )
+
+
+def ed25519_public_from_seed(seed: bytes) -> bytes:
+    if len(seed) != 32:
+        raise BootImageError(f"Ed25519 private seed must be 32 bytes, got {len(seed)}")
+    if _HAS_CRYPTOGRAPHY:
+        return _CryptoEd25519Priv.from_private_bytes(seed).public_key().public_bytes(
+            _crypto_ser.Encoding.Raw, _crypto_ser.PublicFormat.Raw
+        )
+    return _ed25519_pure_public_from_seed(seed)
+
+
+def ed25519_sign(seed: bytes, msg: bytes) -> bytes:
+    if len(seed) != 32:
+        raise BootImageError(f"Ed25519 private seed must be 32 bytes, got {len(seed)}")
+    if _HAS_CRYPTOGRAPHY:
+        return _CryptoEd25519Priv.from_private_bytes(seed).sign(msg)
+    return _ed25519_pure_sign(seed, msg)
+
+
+def ed25519_verify(pubkey: bytes, msg: bytes, sig: bytes) -> bool:
+    if len(pubkey) != 32 or len(sig) != 64:
+        return False
+    # Always enforce RFC 8032 strict non-malleability (S < L)
+    if int.from_bytes(sig[32:], "little") >= _ED25519_L:
+        return False
+    if _HAS_CRYPTOGRAPHY:
+        try:
+            _CryptoEd25519Pub.from_public_bytes(pubkey).verify(sig, msg)
+            return True
+        except (_CryptoInvalidSig, ValueError):
+            return False
+    return _ed25519_pure_verify(pubkey, msg, sig)
 
 
 def validate_bgrt_bmp(bmp_data: bytes) -> BgrtBmpInfo:
@@ -335,6 +669,73 @@ def _pack_bgrt_ext_bytes(
     )
 
 
+def _pack_asisig_ext_bytes(
+    *,
+    sig_alg: int,
+    ab_slot: int,
+    slot_state: int,
+    build_profile: int,
+    boot_strikes_max: int,
+    ext_crc32: int,
+    rollback_epoch: int,
+    signer_pubkey: bytes,
+    signed_manifest_sha256: bytes,
+    signature: bytes,
+) -> bytes:
+    return _ASISIG_EXT.pack(
+        ASISIG_EXT_MAGIC,
+        ASISIG_EXT_VERSION,
+        ASISIG_EXT_SIZE,
+        sig_alg,
+        ab_slot,
+        slot_state,
+        build_profile,
+        boot_strikes_max,
+        0,
+        ext_crc32,
+        rollback_epoch,
+        signer_pubkey,
+        signed_manifest_sha256,
+        signature,
+    )
+
+
+def _compute_asisig_manifest_digest(
+    manifest_160: bytes,
+    mtp_ext_72: bytes,
+    bgrt_ext_72: bytes,
+    asisig_prefix_20: bytes,
+    rollback_epoch: int,
+    signer_pubkey: bytes,
+) -> bytes:
+    h = hashlib.sha256()
+    h.update(manifest_160)
+    if mtp_ext_72:
+        h.update(mtp_ext_72)
+    if bgrt_ext_72:
+        h.update(bgrt_ext_72)
+    h.update(asisig_prefix_20)
+    h.update(struct.pack("<Q", rollback_epoch))
+    h.update(signer_pubkey)
+    return h.digest()
+
+
+def _resolve_profile_win_flags(profile: str | None, win_flags: int) -> int:
+    if profile is None:
+        return win_flags
+    key = profile.lower().strip().replace("_", "-")
+    if key not in BOOT_PROFILES:
+        raise BootImageError(
+            f"unsupported boot profile {profile!r}; supported: {', '.join(sorted(BOOT_PROFILES))}"
+        )
+    profile_wf = BOOT_PROFILES[key]
+    if win_flags != 0 and win_flags != profile_wf:
+        raise BootImageError(
+            f"conflicting --profile {profile!r} ({profile_wf:#018x}) and --win-flags ({win_flags:#018x})"
+        )
+    return profile_wf
+
+
 def pack_boot_image(
     m1n1: bytes,
     uefi_fd: bytes,
@@ -342,10 +743,17 @@ def pack_boot_image(
     flags: int = DEFAULT_FLAGS,
     *,
     win_flags: int = 0,
+    profile: str | None = None,
     mtp_fw: bytes | None = None,
     bgrt_bmp: bytes | None = None,
+    ed25519_privkey: bytes | None = None,
+    ab_slot: str | None = None,
+    slot_state: str | None = None,
+    rollback_epoch: int | None = None,
+    build_profile: str | None = None,
+    boot_strikes_max: int = ASISIG_DEFAULT_MAX_STRIKES,
 ) -> tuple[bytes, AsiBootManifest]:
-    """Bundle m1n1.bin + UEFI .fd + optional MTP FW / BGRT BMP + SoC metadata into ASIBOOT0."""
+    """Bundle m1n1.bin + UEFI .fd + optional MTP FW / BGRT BMP / ASISIG00 into ASIBOOT0."""
     if not m1n1:
         raise BootImageError("m1n1 image is empty")
     if not uefi_fd:
@@ -354,6 +762,8 @@ def pack_boot_image(
         raise BootImageError(f"flags out of 32-bit unsigned range: {flags:#x}")
     if not (0 <= win_flags <= 0xFFFFFFFFFFFFFFFF):
         raise BootImageError(f"win_flags out of 64-bit unsigned range: {win_flags:#x}")
+
+    effective_win_flags = _resolve_profile_win_flags(profile, win_flags)
 
     effective_flags = flags
     if mtp_fw is not None:
@@ -371,6 +781,54 @@ def pack_boot_image(
     else:
         if flags & (FLAG_BGRT_BMP | FLAG_BGRT_XZ):
             raise BootImageError("FLAG_BGRT_BMP/FLAG_BGRT_XZ requires a BGRT BMP payload")
+
+    # Wave 12 ASISIG00 Ed25519 signature + A/B slot metadata (bits 3..4; NEVER touches [31:16])
+    want_ab_meta = any(
+        x is not None for x in (ab_slot, slot_state, rollback_epoch, build_profile)
+    ) or bool(flags & FLAG_AB_SLOT_META)
+    want_ed25519 = ed25519_privkey is not None
+    if (flags & FLAG_ED25519_SIG) and not want_ed25519:
+        raise BootImageError("FLAG_ED25519_SIG requires an Ed25519 private key")
+
+    has_asisig = want_ed25519 or want_ab_meta
+    ed_seed: bytes | None = None
+    ab_slot_val = 0
+    slot_state_val = 0
+    build_profile_val = 0
+    rollback_epoch_val = 0
+    strikes_max_val = 0
+    if has_asisig:
+        effective_flags |= FLAG_AB_SLOT_META
+        if want_ed25519:
+            assert ed25519_privkey is not None
+            ed_seed = load_ed25519_private_seed(ed25519_privkey)
+            effective_flags |= FLAG_ED25519_SIG
+
+        slot_key = (ab_slot if ab_slot is not None else "a").lower().strip()
+        if slot_key not in AB_SLOTS:
+            raise BootImageError(f"unsupported ab_slot {ab_slot!r}; expected 'a' or 'b'")
+        ab_slot_val = AB_SLOTS[slot_key]
+
+        state_key = (slot_state if slot_state is not None else "active").lower().strip()
+        if state_key not in SLOT_STATES:
+            raise BootImageError(
+                f"unsupported slot_state {slot_state!r}; expected one of {', '.join(SLOT_STATES)}"
+            )
+        slot_state_val = SLOT_STATES[state_key]
+
+        bprof_key = (build_profile if build_profile is not None else "dev").lower().strip()
+        if bprof_key not in BUILD_PROFILES:
+            raise BootImageError(
+                f"unsupported build_profile {build_profile!r}; expected dev, beta, or prod"
+            )
+        build_profile_val = BUILD_PROFILES[bprof_key]
+
+        rollback_epoch_val = 0 if rollback_epoch is None else rollback_epoch
+        if not (0 <= rollback_epoch_val <= 0xFFFFFFFFFFFFFFFF):
+            raise BootImageError(f"rollback_epoch out of uint64 range: {rollback_epoch_val}")
+        if not (1 <= boot_strikes_max <= 255):
+            raise BootImageError(f"boot_strikes_max out of range: {boot_strikes_max}")
+        strikes_max_val = boot_strikes_max
 
     soc_key = soc.lower().strip()
     if soc_key not in SOC_TABLE:
@@ -401,7 +859,7 @@ def pack_boot_image(
         header_crc32=0,
         m1n1_sha256=m1n1_sha256,
         payload_sha256=payload_sha256,
-        explicit_win_flags=win_flags,
+        explicit_win_flags=effective_win_flags,
     )
     header_crc32 = binascii.crc32(header_zero_crc) & 0xFFFFFFFF
     header = _pack_header_bytes(
@@ -417,7 +875,7 @@ def pack_boot_image(
         header_crc32=header_crc32,
         m1n1_sha256=m1n1_sha256,
         payload_sha256=payload_sha256,
-        explicit_win_flags=win_flags,
+        explicit_win_flags=effective_win_flags,
     )
     assert len(header) == MANIFEST_SIZE
 
@@ -507,7 +965,74 @@ def pack_boot_image(
         assert len(bgrt_ext_bytes) == BGRT_EXT_SIZE
         bgrt_pad_bytes = b"\0" * (bgrt_offset - prev_rel_end)
 
-    header_block = header + mtp_ext_bytes + bgrt_ext_bytes
+    asisig_ext_bytes = b""
+    sig_alg_val = ASISIG_ALG_NONE
+    asisig_ext_crc32 = 0
+    signer_pubkey = b""
+    signed_manifest_sha256 = b""
+    signature = b""
+
+    if has_asisig:
+        if ed_seed is not None:
+            sig_alg_val = ASISIG_ALG_ED25519
+            signer_pubkey = ed25519_public_from_seed(ed_seed)
+        else:
+            sig_alg_val = ASISIG_ALG_NONE
+            signer_pubkey = b"\0" * 32
+
+        asisig_prefix_20 = struct.pack(
+            "<8sHHHBBBBH",
+            ASISIG_EXT_MAGIC,
+            ASISIG_EXT_VERSION,
+            ASISIG_EXT_SIZE,
+            sig_alg_val,
+            ab_slot_val,
+            slot_state_val,
+            build_profile_val,
+            strikes_max_val,
+            0,
+        )
+        signed_manifest_sha256 = _compute_asisig_manifest_digest(
+            header,
+            mtp_ext_bytes,
+            bgrt_ext_bytes,
+            asisig_prefix_20,
+            rollback_epoch_val,
+            signer_pubkey,
+        )
+        if ed_seed is not None:
+            signature = ed25519_sign(ed_seed, ASISIG_DOMAIN + signed_manifest_sha256)
+        else:
+            signature = b"\0" * 64
+
+        asisig_zero_crc = _pack_asisig_ext_bytes(
+            sig_alg=sig_alg_val,
+            ab_slot=ab_slot_val,
+            slot_state=slot_state_val,
+            build_profile=build_profile_val,
+            boot_strikes_max=strikes_max_val,
+            ext_crc32=0,
+            rollback_epoch=rollback_epoch_val,
+            signer_pubkey=signer_pubkey,
+            signed_manifest_sha256=signed_manifest_sha256,
+            signature=signature,
+        )
+        asisig_ext_crc32 = binascii.crc32(asisig_zero_crc) & 0xFFFFFFFF
+        asisig_ext_bytes = _pack_asisig_ext_bytes(
+            sig_alg=sig_alg_val,
+            ab_slot=ab_slot_val,
+            slot_state=slot_state_val,
+            build_profile=build_profile_val,
+            boot_strikes_max=strikes_max_val,
+            ext_crc32=asisig_ext_crc32,
+            rollback_epoch=rollback_epoch_val,
+            signer_pubkey=signer_pubkey,
+            signed_manifest_sha256=signed_manifest_sha256,
+            signature=signature,
+        )
+        assert len(asisig_ext_bytes) == ASISIG_EXT_SIZE
+
+    header_block = header + mtp_ext_bytes + bgrt_ext_bytes + asisig_ext_bytes
     image = b"".join(
         (
             m1n1,
@@ -539,7 +1064,7 @@ def pack_boot_image(
         header_crc32=header_crc32,
         m1n1_sha256=m1n1_sha256,
         payload_sha256=payload_sha256,
-        explicit_win_flags=win_flags,
+        explicit_win_flags=effective_win_flags,
         mtp_fw_offset=mtp_fw_offset,
         mtp_fw_size=mtp_fw_size,
         mtp_fw_compressed_size=mtp_fw_compressed_size,
@@ -554,6 +1079,17 @@ def pack_boot_image(
         bgrt_sha256=bgrt_sha256,
         bgrt_width=bgrt_width,
         bgrt_height=bgrt_height,
+        has_asisig=has_asisig,
+        sig_alg=sig_alg_val if has_asisig else 0,
+        ab_slot=ab_slot_val if has_asisig else 0,
+        slot_state=slot_state_val if has_asisig else 0,
+        build_profile=build_profile_val if has_asisig else 0,
+        boot_strikes_max=strikes_max_val if has_asisig else 0,
+        asisig_ext_crc32=asisig_ext_crc32,
+        rollback_epoch=rollback_epoch_val if has_asisig else 0,
+        signer_pubkey=signer_pubkey,
+        signed_manifest_sha256=signed_manifest_sha256,
+        signature=signature,
     )
     return image, manifest
 
@@ -568,8 +1104,11 @@ def _find_manifest_offsets(image: bytes) -> list[int]:
 
 def verify_and_unpack_full(
     image: bytes,
+    *,
+    verify_ed25519_pubkey: bytes | Path | None = None,
+    min_rollback_epoch: int | None = None,
 ) -> tuple[AsiBootManifest, bytes, bytes, bytes | None, bytes | None]:
-    """Fully verify an ASIBOOT0 image (structure, CRC32s, SHA256s, MTP FW, BGRT BMP) and unpack."""
+    """Fully verify an ASIBOOT0 image (structure, CRC32s, SHA256s, MTP FW, BGRT BMP, ASISIG00) and unpack."""
     offsets = _find_manifest_offsets(image)
     if not offsets:
         raise BootImageError("ASIBOOT0 manifest header not found at any 16 KiB boundary")
@@ -666,6 +1205,15 @@ def verify_and_unpack_full(
     if (flags & FLAG_BGRT_XZ) and not has_bgrt_bmp:
         raise BootImageError("FLAG_BGRT_XZ set without FLAG_BGRT_BMP")
 
+    has_ed25519_sig = bool(flags & FLAG_ED25519_SIG)
+    has_asisig = bool(flags & (FLAG_ED25519_SIG | FLAG_AB_SLOT_META))
+
+    expected_pubkey: bytes | None = None
+    if verify_ed25519_pubkey is not None:
+        expected_pubkey = load_ed25519_public_key(verify_ed25519_pubkey)
+        if not has_ed25519_sig:
+            raise BootImageError("image is not Ed25519-signed (FLAG_ED25519_SIG not set)")
+
     mtp_fw_offset = 0
     mtp_fw_size = 0
     mtp_fw_compressed_size = 0
@@ -673,6 +1221,7 @@ def verify_and_unpack_full(
     mtp_fw_ext_crc32 = 0
     mtp_fw_sha256 = b""
     mtp_fw_data: bytes | None = None
+    raw_mtp_ext_bytes = b""
 
     bgrt_offset = 0
     bgrt_size = 0
@@ -683,6 +1232,18 @@ def verify_and_unpack_full(
     bgrt_width = 0
     bgrt_height = 0
     bgrt_bmp_data: bytes | None = None
+    raw_bgrt_ext_bytes = b""
+
+    sig_alg = 0
+    ab_slot = 0
+    slot_state = 0
+    build_profile = 0
+    boot_strikes_max = 0
+    asisig_ext_crc32 = 0
+    rollback_epoch = 0
+    signer_pubkey = b""
+    signed_manifest_sha256 = b""
+    signature = b""
 
     header_end = manifest_offset + header_size
     payload_start = manifest_offset + payload_offset
@@ -704,7 +1265,8 @@ def verify_and_unpack_full(
         ) = _MTP_EXT.unpack_from(image, header_end)
         if mtp_magic != MTP_EXT_MAGIC:
             raise BootImageError(f"invalid MTPFW extension magic {mtp_magic!r}")
-        raw_ext = bytearray(image[header_end : header_end + MTP_EXT_SIZE])
+        raw_mtp_ext_bytes = image[header_end : header_end + MTP_EXT_SIZE]
+        raw_ext = bytearray(raw_mtp_ext_bytes)
         raw_ext[_MTP_EXT_CRC32_OFFSET : _MTP_EXT_CRC32_OFFSET + 4] = b"\0\0\0\0"
         actual_ext_crc = binascii.crc32(raw_ext) & 0xFFFFFFFF
         if actual_ext_crc != mtp_fw_ext_crc32:
@@ -730,7 +1292,8 @@ def verify_and_unpack_full(
         ) = _BGRT_EXT.unpack_from(image, header_end)
         if bgrt_magic != BGRT_EXT_MAGIC:
             raise BootImageError(f"invalid BGRTBMP extension magic {bgrt_magic!r}")
-        raw_bext = bytearray(image[header_end : header_end + BGRT_EXT_SIZE])
+        raw_bgrt_ext_bytes = image[header_end : header_end + BGRT_EXT_SIZE]
+        raw_bext = bytearray(raw_bgrt_ext_bytes)
         raw_bext[_BGRT_EXT_CRC32_OFFSET : _BGRT_EXT_CRC32_OFFSET + 4] = b"\0\0\0\0"
         actual_bext_crc = binascii.crc32(raw_bext) & 0xFFFFFFFF
         if actual_bext_crc != bgrt_ext_crc32:
@@ -739,6 +1302,89 @@ def verify_and_unpack_full(
                 f"expected {bgrt_ext_crc32:#010x}"
             )
         header_end += BGRT_EXT_SIZE
+
+    if has_asisig:
+        if payload_offset < (header_end - manifest_offset) + ASISIG_EXT_SIZE:
+            raise BootImageError("payload_offset too small for ASISIG00 extension header")
+        if len(image) < header_end + ASISIG_EXT_SIZE:
+            raise BootImageError("ASISIG00 extension header is truncated")
+        raw_asisig = image[header_end : header_end + ASISIG_EXT_SIZE]
+        (
+            sig_magic,
+            sig_ver,
+            sig_hdr_sz,
+            sig_alg,
+            ab_slot,
+            slot_state,
+            build_profile,
+            boot_strikes_max,
+            sig_rsv0,
+            asisig_ext_crc32,
+            rollback_epoch,
+            signer_pubkey,
+            signed_manifest_sha256,
+            signature,
+        ) = _ASISIG_EXT.unpack_from(raw_asisig, 0)
+        if sig_magic != ASISIG_EXT_MAGIC:
+            raise BootImageError(f"invalid ASISIG00 extension magic {sig_magic!r}")
+        if sig_ver != ASISIG_EXT_VERSION:
+            raise BootImageError(f"unsupported ASISIG00 version {sig_ver}")
+        if sig_hdr_sz != ASISIG_EXT_SIZE:
+            raise BootImageError(
+                f"invalid ASISIG00 header size {sig_hdr_sz} (expected {ASISIG_EXT_SIZE})"
+            )
+        if sig_rsv0 != 0:
+            raise BootImageError("non-zero reserved field in ASISIG00 extension header")
+        if ab_slot not in AB_SLOT_NAMES:
+            raise BootImageError(f"invalid ASISIG00 ab_slot {ab_slot}")
+        if slot_state not in SLOT_STATE_NAMES:
+            raise BootImageError(f"invalid ASISIG00 slot_state {slot_state}")
+        if build_profile not in BUILD_PROFILE_NAMES:
+            raise BootImageError(f"invalid ASISIG00 build_profile {build_profile}")
+
+        raw_sig_zero = bytearray(raw_asisig)
+        raw_sig_zero[_ASISIG_EXT_CRC32_OFFSET : _ASISIG_EXT_CRC32_OFFSET + 4] = b"\0\0\0\0"
+        actual_sig_crc = binascii.crc32(raw_sig_zero) & 0xFFFFFFFF
+        if actual_sig_crc != asisig_ext_crc32:
+            raise BootImageError(
+                f"ASISIG00 extension CRC32 mismatch: got {actual_sig_crc:#010x}, "
+                f"expected {asisig_ext_crc32:#010x}"
+            )
+
+        raw_manifest_bytes = image[manifest_offset : manifest_offset + MANIFEST_SIZE]
+        expected_digest = _compute_asisig_manifest_digest(
+            raw_manifest_bytes,
+            raw_mtp_ext_bytes,
+            raw_bgrt_ext_bytes,
+            raw_asisig[:20],
+            rollback_epoch,
+            signer_pubkey,
+        )
+        if expected_digest != signed_manifest_sha256:
+            raise BootImageError("ASISIG00 signed manifest SHA256 digest mismatch")
+
+        if min_rollback_epoch is not None and rollback_epoch < min_rollback_epoch:
+            raise BootImageError(
+                f"ASISIG00 rollback_epoch {rollback_epoch} rejected (< min_rollback_epoch {min_rollback_epoch})"
+            )
+
+        if has_ed25519_sig:
+            if sig_alg != ASISIG_ALG_ED25519:
+                raise BootImageError(
+                    f"unsupported ASISIG00 sig_alg {sig_alg} (expected {ASISIG_ALG_ED25519})"
+                )
+            if expected_pubkey is not None and signer_pubkey != expected_pubkey:
+                raise BootImageError("ASISIG00 signer public key does not match trusted --verify-ed25519 key")
+            if not ed25519_verify(signer_pubkey, ASISIG_DOMAIN + signed_manifest_sha256, signature):
+                raise BootImageError("ASISIG00 Ed25519 signature verification failed")
+        else:
+            if sig_alg != ASISIG_ALG_NONE:
+                raise BootImageError(
+                    f"unexpected ASISIG00 sig_alg {sig_alg} without FLAG_ED25519_SIG"
+                )
+        header_end += ASISIG_EXT_SIZE
+    elif min_rollback_epoch is not None:
+        raise BootImageError("min_rollback_epoch specified but image has no ASISIG00 extension")
 
     if payload_start > len(image) or payload_end > len(image) or (
         not has_mtp_fw and not has_bgrt_bmp and payload_end != len(image)
@@ -927,6 +1573,17 @@ def verify_and_unpack_full(
         bgrt_sha256=bgrt_sha256,
         bgrt_width=bgrt_width,
         bgrt_height=bgrt_height,
+        has_asisig=has_asisig,
+        sig_alg=sig_alg,
+        ab_slot=ab_slot,
+        slot_state=slot_state,
+        build_profile=build_profile,
+        boot_strikes_max=boot_strikes_max,
+        asisig_ext_crc32=asisig_ext_crc32,
+        rollback_epoch=rollback_epoch,
+        signer_pubkey=signer_pubkey,
+        signed_manifest_sha256=signed_manifest_sha256,
+        signature=signature,
     )
     return manifest, m1n1, uefi_fd, mtp_fw_data, bgrt_bmp_data
 
@@ -980,13 +1637,25 @@ def _print_manifest(path: Path, total_size: int, m: AsiBootManifest) -> None:
             f"({bratio:.1f}%) @ +0x{m.bgrt_offset:x} | CRC32=0x{m.bgrt_crc32:08x}"
         )
         print(f"  BGRT BMP SHA256  : {m.bgrt_sha256.hex()}")
+    if m.has_asisig:
+        slot_str = AB_SLOT_NAMES.get(m.ab_slot, str(m.ab_slot)).upper()
+        state_str = SLOT_STATE_NAMES.get(m.slot_state, str(m.slot_state))
+        prof_str = BUILD_PROFILE_NAMES.get(m.build_profile, str(m.build_profile))
+        alg_str = "Ed25519" if m.sig_alg == ASISIG_ALG_ED25519 else "UNSIGNED"
+        print(
+            f"  ASISIG00 A/B     : slot={slot_str} ({state_str}) | profile={prof_str} | "
+            f"rollback_epoch={m.rollback_epoch} | max_strikes={m.boot_strikes_max} | "
+            f"sig={alg_str}"
+        )
+        if m.sig_alg == ASISIG_ALG_ED25519:
+            print(f"  Signer PubKey    : {m.signer_pubkey.hex()}")
 
 
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(
         description=(
             "Pack, inspect, or verify a standalone ASIBOOT0 "
-            "(m1n1 + UEFI FD + optional MTP FW / BGRT BMP) boot image."
+            "(m1n1 + UEFI FD + optional MTP FW / BGRT BMP / ASISIG00) boot image."
         )
     )
     parser.add_argument("--m1n1", type=Path, help="Input raw m1n1.bin path")
@@ -1020,6 +1689,54 @@ def main(argv: list[str] | None = None) -> int:
         type=lambda s: int(s, 0),
         default=0,
         help="Optional explicit 64-bit hv_win_init() flags bitmask (including AWFL [20:16] & TSO)",
+    )
+    parser.add_argument(
+        "--profile",
+        choices=list(BOOT_PROFILES.keys()),
+        default=None,
+        help="Named Wave 11-13 boot flag profile (sets canonical 64-bit explicit_win_flags)",
+    )
+    parser.add_argument(
+        "--sign-ed25519",
+        type=Path,
+        default=None,
+        help="Optional Ed25519 private key (PKCS#8 PEM, 32B raw, or 64-char hex) to emit signed ASISIG00",
+    )
+    parser.add_argument(
+        "--verify-ed25519",
+        type=Path,
+        default=None,
+        help="Optional trusted Ed25519 public key (SPKI PEM, 32B raw, or 64-char hex) for ASISIG00 verification",
+    )
+    parser.add_argument(
+        "--ab-slot",
+        choices=list(AB_SLOTS.keys()),
+        default=None,
+        help="A/B boot slot identifier for ASISIG00 metadata (a or b)",
+    )
+    parser.add_argument(
+        "--slot-state",
+        choices=["active", "trial", "confirmed"],
+        default=None,
+        help="A/B boot slot state for ASISIG00 metadata (active, trial, or confirmed)",
+    )
+    parser.add_argument(
+        "--rollback-epoch",
+        type=lambda s: int(s, 0),
+        default=None,
+        help="Monotonic anti-rollback epoch N stored in ASISIG00",
+    )
+    parser.add_argument(
+        "--min-rollback-epoch",
+        type=lambda s: int(s, 0),
+        default=None,
+        help="Minimum acceptable rollback_epoch when verifying/inspecting an image",
+    )
+    parser.add_argument(
+        "--build-profile",
+        choices=list(BUILD_PROFILES.keys()),
+        default=None,
+        help="Security build profile stored in ASISIG00 (dev, beta, or prod)",
     )
     parser.add_argument(
         "--verify",
@@ -1068,7 +1785,11 @@ def main(argv: list[str] | None = None) -> int:
             img_path = Path(inspect_target)
             _assert_safe_regular_path(img_path, "inspect input")
             raw = img_path.read_bytes()
-            manifest, m1n1, uefi_fd, mtp_fw, bgrt_bmp = verify_and_unpack_full(raw)
+            manifest, m1n1, uefi_fd, mtp_fw, bgrt_bmp = verify_and_unpack_full(
+                raw,
+                verify_ed25519_pubkey=args.verify_ed25519,
+                min_rollback_epoch=args.min_rollback_epoch,
+            )
             _print_manifest(img_path, len(raw), manifest)
             if args.extract_m1n1:
                 _assert_safe_regular_path(args.extract_m1n1, "extract-m1n1")
@@ -1110,24 +1831,42 @@ def main(argv: list[str] | None = None) -> int:
             _assert_safe_regular_path(args.bgrt_bmp, "bgrt-bmp")
             bgrt_bmp_bytes = args.bgrt_bmp.read_bytes()
 
+        ed25519_seed: bytes | None = None
+        if args.sign_ed25519 is not None:
+            ed25519_seed = load_ed25519_private_seed(args.sign_ed25519)
+
         image, manifest = pack_boot_image(
             m1n1_bytes,
             uefi_bytes,
             args.soc,
             flags=args.flags,
             win_flags=args.win_flags,
+            profile=args.profile,
             mtp_fw=mtp_fw_bytes,
             bgrt_bmp=bgrt_bmp_bytes,
+            ed25519_privkey=ed25519_seed,
+            ab_slot=args.ab_slot,
+            slot_state=args.slot_state,
+            rollback_epoch=args.rollback_epoch,
+            build_profile=args.build_profile,
         )
         args.output.parent.mkdir(parents=True, exist_ok=True)
         args.output.write_bytes(image)
 
-        # Always run post-write integrity verification when --verify or --inspect is requested
-        if inspect_target is not None:
-            verify_path = args.output if inspect_target == "__SELF__" else Path(inspect_target)
+        # Always run post-write integrity verification when --verify, --inspect, or --verify-ed25519 is requested
+        if inspect_target is not None or args.verify_ed25519 is not None:
+            verify_path = (
+                args.output
+                if (inspect_target is None or inspect_target == "__SELF__")
+                else Path(inspect_target)
+            )
             _assert_safe_regular_path(verify_path, "verify")
             readback = verify_path.read_bytes()
-            v_manifest, v_m1n1, v_uefi, v_mtp_fw, v_bgrt_bmp = verify_and_unpack_full(readback)
+            v_manifest, v_m1n1, v_uefi, v_mtp_fw, v_bgrt_bmp = verify_and_unpack_full(
+                readback,
+                verify_ed25519_pubkey=args.verify_ed25519,
+                min_rollback_epoch=args.min_rollback_epoch,
+            )
             if (
                 v_m1n1 != m1n1_bytes
                 or v_uefi != uefi_bytes
