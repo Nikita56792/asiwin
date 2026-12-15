@@ -128,6 +128,7 @@ extern "C" {
 #define ANS_FW_REG_NVMMU_IOSQ_BASE     0x28110u
 #define ANS_FW_REG_NVMMU_TCB_INVAL     0x28118u
 #define ANS_FW_REG_NVMMU_TCB_STAT      0x28120u
+#define ANS_FW_REG_NVMMU_TCB_STAT_ALT  0x29120u
 
 /* SART constants (matching Apple SART v0/v2/v3/v4) */
 #define ANS_FW_SART_MAX_ENTRIES        16u
@@ -157,6 +158,8 @@ extern const uint8_t ANS_FW_GUID_APPLE_BOOT[16];
 extern const uint8_t ANS_FW_GUID_APPLE_HFS[16];
 extern const uint8_t ANS_FW_GUID_EFI_SYSTEM[16];
 extern const uint8_t ANS_FW_GUID_MS_BASIC_DATA[16];
+extern const uint8_t ANS_FW_GUID_MS_RESERVED[16];
+extern const uint8_t ANS_FW_GUID_MS_RECOVERY[16];
 
 /* ==========================================================================
  * NVMe & ANS2 Wire Structures (Compile-Time Size Verified)
@@ -259,6 +262,7 @@ typedef struct ans_fw_gpt_allow_config {
     bool                      has_win11_guid;
     uint8_t                   win11_unique_guid[16];
     bool                      allow_win11_by_name;  /* UTF-16LE "WIN11" */
+    bool                      allow_ms_basic_and_esp_by_type; /* Allow EFI System, MS Basic Data, MSR, WinRE by Type GUID (never Apple/Vault!) */
     uint32_t                  extra_rule_count;
     ans_fw_extra_allow_rule_t extra_rules[ANS_FW_MAX_EXTRA_ALLOW_RULES];
 } ans_fw_gpt_allow_config_t;
@@ -384,21 +388,38 @@ typedef struct ans_fw_shadow_queue_addrs {
     uint64_t shadow_tcb_pa;
     uint64_t shadow_prp_base_pa; /* ANS_FW_QUEUE_DEPTH * 4096 bytes in EL2 RAM */
     uint64_t shadow_dsm_base_pa; /* ANS_FW_QUEUE_DEPTH * 4096 bytes in EL2 RAM */
+    uint32_t pending_sq_lo;      /* Split 32-bit lo write latch for ASQ/IOQ_CMDS */
+    uint32_t pending_cq_lo;      /* Split 32-bit lo write latch for ACQ/IOQ_CQES */
+    uint32_t pending_tcb_lo;     /* Split 32-bit lo write latch for NVMMU_*_BASE */
+    bool     has_pending_sq_lo;
+    bool     has_pending_cq_lo;
+    bool     has_pending_tcb_lo;
     uint8_t  cq_phase;
 } ans_fw_shadow_queue_addrs_t;
+
+#define ANS_FW_SHADOW_SQ_STRIDE        (ANS_FW_STAGE2_PAGE_SIZE / sizeof(ans_fw_nvme_sqe_t))  /* 256 (16 KiB) */
+#define ANS_FW_SHADOW_TCB_STRIDE       (ANS_FW_STAGE2_PAGE_SIZE / sizeof(ans_fw_nvmmu_tcb_t)) /* 128 (16 KiB) */
 
 typedef struct ans_fw_state {
     ans_fw_policy_t             policy;
     uint64_t                    phys_ram_base;
     uint64_t                    guest_ram_base;
     uint64_t                    guest_ram_size;
+    uint64_t                    low_ram_base;
+    uint64_t                    low_ram_size;
 
     ans_fw_shadow_queue_addrs_t q[ANS_FW_NUM_QUEUES];
 
-    /* EL2-private shadow buffers (NEVER mapped into guest Stage-2!) */
-    ans_fw_nvme_sqe_t           shadow_sq[ANS_FW_NUM_QUEUES][ANS_FW_QUEUE_DEPTH];
-    ans_fw_nvmmu_tcb_t          shadow_tcb[ANS_FW_NUM_QUEUES][ANS_FW_QUEUE_DEPTH];
+    /* EL2-private 16 KiB-aligned shadow buffers (NEVER mapped into guest Stage-2!).
+     * Each Admin/I/O SQ and NVMMU TCB queue sits on its own 16 KiB-aligned base
+     * (ANS_QUEUE_ALIGN = 16384), matching Apple ANS2 silicon, m1n1/src/nvme.c & AppleAns.sys. */
+    _Alignas(ANS_FW_STAGE2_PAGE_SIZE)
+    ans_fw_nvme_sqe_t           shadow_sq[ANS_FW_NUM_QUEUES][ANS_FW_SHADOW_SQ_STRIDE];
+    _Alignas(ANS_FW_STAGE2_PAGE_SIZE)
+    ans_fw_nvmmu_tcb_t          shadow_tcb[ANS_FW_NUM_QUEUES][ANS_FW_SHADOW_TCB_STRIDE];
+    _Alignas(ANS_FW_STAGE2_PAGE_SIZE)
     uint64_t                    shadow_prp_list[ANS_FW_NUM_QUEUES][ANS_FW_QUEUE_DEPTH][ANS_FW_PRP_MAX_ENTRIES];
+    _Alignas(ANS_FW_STAGE2_PAGE_SIZE)
     ans_fw_dsm_range_t          shadow_dsm_buf[ANS_FW_QUEUE_DEPTH][ANS_FW_DSM_MAX_RANGES];
 
     /* Virtualized NVMe controller state for trapped MMIO */
@@ -407,8 +428,22 @@ typedef struct ans_fw_state {
     uint32_t                    linear_sq_ctrl;
 
     ans_fw_stats_t              stats;
+    bool                        hw_nvmmu_real_mode; /* Live Apple ANS2 silicon: tcb->opcode=0 & HW FLUSH for virtual GPT CQ sync */
     bool                        initialized;
 } ans_fw_state_t;
+
+_Static_assert((offsetof(ans_fw_state_t, shadow_sq[0][0]) & ANS_FW_STAGE2_PAGE_MASK) == 0u,
+               "shadow_sq[0] must be 16 KiB aligned");
+_Static_assert((offsetof(ans_fw_state_t, shadow_sq[1][0]) & ANS_FW_STAGE2_PAGE_MASK) == 0u,
+               "shadow_sq[1] must be 16 KiB aligned");
+_Static_assert((offsetof(ans_fw_state_t, shadow_tcb[0][0]) & ANS_FW_STAGE2_PAGE_MASK) == 0u,
+               "shadow_tcb[0] must be 16 KiB aligned");
+_Static_assert((offsetof(ans_fw_state_t, shadow_tcb[1][0]) & ANS_FW_STAGE2_PAGE_MASK) == 0u,
+               "shadow_tcb[1] must be 16 KiB aligned");
+_Static_assert((offsetof(ans_fw_state_t, shadow_prp_list) & ANS_FW_STAGE2_PAGE_MASK) == 0u,
+               "shadow_prp_list must be 16 KiB aligned");
+_Static_assert((offsetof(ans_fw_state_t, shadow_dsm_buf) & ANS_FW_STAGE2_PAGE_MASK) == 0u,
+               "shadow_dsm_buf must be 16 KiB aligned");
 
 /* ==========================================================================
  * SART Guest-RAM Clamp & Stage-2 Unmap Plan
@@ -490,6 +525,12 @@ bool ans_fw_state_init(ans_fw_state_t *fw,
                        uint64_t phys_ram_base,
                        uint64_t guest_ram_base,
                        uint64_t guest_ram_size);
+
+/* Register optional Tier-3 LowRAM guest window [low_ram_base, low_ram_base + low_ram_size) */
+bool ans_fw_set_low_ram(ans_fw_state_t *fw, uint64_t low_ram_base, uint64_t low_ram_size);
+
+/* Enable live Apple ANS2 NVMMU hardware mode (tcb->opcode=0, HW FLUSH CQ sync for virtual GPT reads) */
+void ans_fw_set_hw_mode(ans_fw_state_t *fw, bool enable_hw_real_mode);
 
 /* Configure EL2 shadow physical addresses for Admin (qid=0) or I/O (qid=1) queue */
 bool ans_fw_configure_shadow_queue(ans_fw_state_t *fw,

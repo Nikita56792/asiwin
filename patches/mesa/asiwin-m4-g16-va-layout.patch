@@ -5071,7 +5071,7 @@ index 44c2726f886..2b048a6bfa6 100644
  
  TEST(LargeImages, SparseTableSize64)
 diff --git a/src/asahi/lib/agx_bo.c b/src/asahi/lib/agx_bo.c
-index 46b3f294c6a..97bd95c7574 100644
+index 46b3f294c6a..f583fa3c28f 100644
 --- a/src/asahi/lib/agx_bo.c
 +++ b/src/asahi/lib/agx_bo.c
 @@ -5,15 +5,24 @@
@@ -5099,7 +5099,7 @@ index 46b3f294c6a..97bd95c7574 100644
  #include "agx_device_d3dkmt.h"
  #endif
  #include "agx_perfstats.h"
-@@ -80,15 +89,103 @@ agx_bo_cache_set_stale_floor(uint64_t bytes)
+@@ -80,15 +89,107 @@ agx_bo_cache_set_stale_floor(uint64_t bytes)
   * can fail and trigger agx_bo_cache_evict_all().  Keep enough for ordinary
   * command/resource reuse while making the cache a bounded optimization. */
  #ifdef _WIN32
@@ -5144,14 +5144,18 @@ index 46b3f294c6a..97bd95c7574 100644
 +   } else {
 +      uint64_t total_phys = 0;
 +      if (os_get_total_physical_memory(&total_phys) && total_phys > 0) {
-+         /* Reserve total_phys / 64, 64 MiB aligned, clamped to [128 MiB, 512 MiB]:
-+          * 8 GiB -> 128 MiB, 16 GiB -> 256 MiB, 24 GiB -> 384 MiB, >=32 GiB -> 512 MiB. */
++         /* Reserve total_phys / 64, 64 MiB aligned, clamped to [128 MiB, 512 MiB],
++          * capped at 128 MiB when total_phys <= 20 GiB:
++          * <=20 GiB -> 128 MiB, 24 GiB -> 384 MiB, >=32 GiB -> 512 MiB. */
 +         uint64_t scaled = total_phys / 64ull;
 +         scaled &= ~((64ull * 1024 * 1024) - 1ull);
 +         if (scaled < AGX_BO_CACHE_MIN_SIZE)
 +            scaled = AGX_BO_CACHE_MIN_SIZE;
 +         else if (scaled > AGX_BO_CACHE_CEIL_SIZE)
 +            scaled = AGX_BO_CACHE_CEIL_SIZE;
++         if (total_phys <= (20ull * 1024 * 1024 * 1024) &&
++             scaled > AGX_BO_CACHE_MIN_SIZE)
++            scaled = AGX_BO_CACHE_MIN_SIZE;
 +         v = scaled;
 +      }
 +   }
@@ -5208,7 +5212,7 @@ index 46b3f294c6a..97bd95c7574 100644
  static bool
  agx_bo_cache_eligible(size_t size, uint32_t flags)
  {
-@@ -114,18 +211,26 @@ static size_t
+@@ -114,18 +215,26 @@ static size_t
  agx_bo_round_size(size_t size, enum agx_bo_flags flags)
  {
  #ifdef _WIN32
@@ -5217,18 +5221,18 @@ index 46b3f294c6a..97bd95c7574 100644
 -    * upward to 1/4-POT sub-buckets (<=25% slack, aligned >=64 KiB) so
 -    * incremental drag-grow resizing hits bo_cache instead of missing 100%. */
 +   /* D3DKMT allocates in 64 KiB granularity. For private cacheable BOs in
-+    * (256 KiB, 16 MiB] (e.g. WinUI 3 / DWM offscreen RTs during resize),
++    * (256 KiB, 2 MiB] (e.g. WinUI 3 / DWM offscreen RTs during resize),
 +    * quantize upward to 1/4-POT sub-buckets (<=25% slack, aligned >=64 KiB) so
 +    * incremental drag-grow resizing hits bo_cache instead of missing 100%.
-+    * Above 16 MiB, align to 1 MiB instead of 1/4-POT so large game textures
-+    * and buffers do not inflate by +25%. */
++    * Above 2 MiB, align to 1 MiB instead of 1/4-POT so large game textures
++    * and 3D textures do not inflate by +25%. */
     size = ALIGN_POT(size, 65536u);
     if (size > 262144u &&
         !(flags & (AGX_BO_SHARED | AGX_BO_SHAREABLE | AGX_BO_NO_CACHE))) {
 -      unsigned log2_sz = util_logbase2_64(size);
 -      if (log2_sz >= 18u && log2_sz < 62u) {
 -         size_t step = (size_t)1 << (log2_sz - 2u);
-+      if (size > (16u * 1024u * 1024u)) {
++      if (size > (2u * 1024u * 1024u)) {
 +         const size_t step = 1024u * 1024u;
           if (size <= SIZE_MAX - (step - 1u))
              size = (size + step - 1u) & ~(step - 1u);
@@ -5242,7 +5246,7 @@ index 46b3f294c6a..97bd95c7574 100644
        }
     }
     return size;
-@@ -405,7 +510,19 @@ agx_bo_cache_fetch(struct agx_device *dev, size_t size, size_t align,
+@@ -405,7 +514,19 @@ agx_bo_cache_fetch(struct agx_device *dev, size_t size, size_t align,
           continue;
        }
  
@@ -5263,7 +5267,7 @@ index 46b3f294c6a..97bd95c7574 100644
        bo = candidate;
        break;
     }
-@@ -509,24 +626,19 @@ agx_bo_cache_evict_stale_bos(struct agx_device *dev, int64_t now_sec,
+@@ -509,24 +630,19 @@ agx_bo_cache_evict_stale_bos(struct agx_device *dev, int64_t now_sec,
  
  #ifdef _WIN32
     unsigned count = 0;
@@ -5278,7 +5282,7 @@ index 46b3f294c6a..97bd95c7574 100644
 +   const bool pressure = agx_win_ram_under_pressure();
 +   const uint64_t floor =
 +      pressure ? 0 : p_atomic_read(&agx_bo_cache_stale_floor);
-+   const int64_t max_age_sec = pressure ? 1 : 15;
++   const int64_t max_age_sec = pressure ? 1 : 3;
  #endif
     list_for_each_entry_safe(struct agx_bo, entry, &dev->bo_cache.lru,
                              lru_link) {
@@ -5295,7 +5299,7 @@ index 46b3f294c6a..97bd95c7574 100644
           break;
  #else
        /* We want all entries that have been used more than 1 sec ago to be
-@@ -544,9 +656,10 @@ agx_bo_cache_evict_stale_bos(struct agx_device *dev, int64_t now_sec,
+@@ -544,9 +660,10 @@ agx_bo_cache_evict_stale_bos(struct agx_device *dev, int64_t now_sec,
        list_addtail(&entry->bucket_link, evicted);
        agx_perf_count_free(AGX_PERF_FREE_STALE, entry->size);
  #ifdef _WIN32
@@ -5309,7 +5313,7 @@ index 46b3f294c6a..97bd95c7574 100644
           break;
  #endif
     }
-@@ -589,10 +702,48 @@ agx_bo_cache_idle_trim(void *data)
+@@ -589,10 +706,48 @@ agx_bo_cache_idle_trim(void *data)
         * defer agx_bo_free() until bo_cache.lock is released. */
        simple_mtx_lock(&dev->bo_map_lock);
        simple_mtx_lock(&dev->bo_cache.lock);
@@ -5361,7 +5365,7 @@ index 46b3f294c6a..97bd95c7574 100644
        simple_mtx_unlock(&dev->bo_cache.lock);
        agx_bo_cache_free_list(dev, &evicted);
        simple_mtx_unlock(&dev->bo_map_lock);
-@@ -609,8 +760,17 @@ agx_bo_cache_idle_trim(void *data)
+@@ -609,8 +764,17 @@ agx_bo_cache_idle_trim(void *data)
  void
  agx_bo_cache_start_idle_trim(struct agx_device *dev)
  {
@@ -5380,7 +5384,7 @@ index 46b3f294c6a..97bd95c7574 100644
        return;
     if (mtx_init(&dev->bo_cache.idle_lock, mtx_plain) != thrd_success)
        return;
-@@ -682,6 +842,19 @@ agx_bo_cache_put_locked(struct agx_device *dev, struct agx_bo *bo,
+@@ -682,6 +846,19 @@ agx_bo_cache_put_locked(struct agx_device *dev, struct agx_bo *bo,
               p_atomic_read(&dev->bo_cache.misses));
     }
  
@@ -5400,7 +5404,7 @@ index 46b3f294c6a..97bd95c7574 100644
     /* Update label for debug */
     bo->label = "Unused (BO cache)";
  
-@@ -714,6 +887,8 @@ agx_bo_cache_put(struct agx_device *dev, struct agx_bo *bo)
+@@ -714,6 +891,8 @@ agx_bo_cache_put(struct agx_device *dev, struct agx_bo *bo)
  
     struct list_head evicted;
     list_inithead(&evicted);
@@ -5409,7 +5413,7 @@ index 46b3f294c6a..97bd95c7574 100644
  
     simple_mtx_lock(&dev->bo_cache.lock);
  
-@@ -722,7 +897,29 @@ agx_bo_cache_put(struct agx_device *dev, struct agx_bo *bo)
+@@ -722,7 +901,29 @@ agx_bo_cache_put(struct agx_device *dev, struct agx_bo *bo)
      * even one small cached BO prevents a 256 MiB BO from being retained.
      * Evict only zero-reference BOs, under the same locks as stale eviction,
      * and keep the existing total-byte limit. */
@@ -5440,7 +5444,7 @@ index 46b3f294c6a..97bd95c7574 100644
        struct agx_bo *entry =
           list_first_entry(&dev->bo_cache.lru, struct agx_bo, lru_link);
        agx_bo_cache_remove_locked(dev, entry);
-@@ -731,6 +928,39 @@ agx_bo_cache_put(struct agx_device *dev, struct agx_bo *bo)
+@@ -731,6 +932,39 @@ agx_bo_cache_put(struct agx_device *dev, struct agx_bo *bo)
     }
  
     const bool wake_idle = agx_bo_cache_put_locked(dev, bo, &evicted);
@@ -5480,7 +5484,7 @@ index 46b3f294c6a..97bd95c7574 100644
     simple_mtx_unlock(&dev->bo_cache.lock);
  
     if (wake_idle) {
-@@ -744,11 +974,54 @@ agx_bo_cache_put(struct agx_device *dev, struct agx_bo *bo)
+@@ -744,11 +978,54 @@ agx_bo_cache_put(struct agx_device *dev, struct agx_bo *bo)
  
     /* Free evicted BOs outside bo_cache.lock (still holding bo_map_lock from
      * agx_bo_unreference) so munmap/GEM_CLOSE do not stall concurrent fetches. */
@@ -5536,7 +5540,7 @@ index 46b3f294c6a..97bd95c7574 100644
  void
  agx_bo_cache_evict_all(struct agx_device *dev)
  {
-@@ -762,6 +1035,15 @@ agx_bo_cache_evict_all(struct agx_device *dev)
+@@ -762,6 +1039,15 @@ agx_bo_cache_evict_all(struct agx_device *dev)
        list_addtail(&entry->bucket_link, &evicted);
        agx_perf_count_free(AGX_PERF_FREE_EVICT_ALL, entry->size);
     }
@@ -5552,7 +5556,7 @@ index 46b3f294c6a..97bd95c7574 100644
     simple_mtx_unlock(&dev->bo_cache.lock);
  
     agx_bo_cache_free_list(dev, &evicted);
-@@ -948,6 +1230,7 @@ agx_bo_unreference(struct agx_device *dev, struct agx_bo *bo)
+@@ -948,6 +1234,7 @@ agx_bo_unreference(struct agx_device *dev, struct agx_bo *bo)
      */
     if (p_atomic_read(&bo->refcnt) == 0) {
        assert(!p_atomic_read_relaxed(&bo->writer));
@@ -5560,7 +5564,7 @@ index 46b3f294c6a..97bd95c7574 100644
  
        if (dev->debug &
            (AGX_DBG_TRACE | AGX_DBG_ASYNCTRACE))
-@@ -957,7 +1240,6 @@ agx_bo_unreference(struct agx_device *dev, struct agx_bo *bo)
+@@ -957,7 +1244,6 @@ agx_bo_unreference(struct agx_device *dev, struct agx_bo *bo)
           agx_perf_count_free(AGX_PERF_FREE_UNCACHEABLE, bo->size);
           agx_bo_free(dev, bo);
        }
@@ -5568,7 +5572,7 @@ index 46b3f294c6a..97bd95c7574 100644
     }
  
     agx_bo_dump_all_periodic(dev);
-@@ -998,11 +1280,13 @@ agx_bo_ensure_ro_shadow(struct agx_device *dev, struct agx_bo *bo)
+@@ -998,11 +1284,13 @@ agx_bo_ensure_ro_shadow(struct agx_device *dev, struct agx_bo *bo)
  
  /* Hands out a freshly allocated or reused BO. */
  static struct agx_bo *
@@ -5584,7 +5588,7 @@ index 46b3f294c6a..97bd95c7574 100644
  
     if (dev->debug &
         (AGX_DBG_TRACE | AGX_DBG_ASYNCTRACE)) {
-@@ -1043,7 +1327,7 @@ agx_bo_create_at(struct agx_device *dev, size_t size, enum agx_bo_flags flags,
+@@ -1043,7 +1331,7 @@ agx_bo_create_at(struct agx_device *dev, size_t size, enum agx_bo_flags flags,
  
     struct agx_bo *bo = dev->ops.bo_alloc(dev, agx_bo_round_size(size, flags),
                                           AIL_PAGESIZE, flags, va);
@@ -5593,7 +5597,7 @@ index 46b3f294c6a..97bd95c7574 100644
  }
  
  struct agx_bo *
-@@ -1090,7 +1374,8 @@ agx_bo_create_checked(struct agx_device *dev, size_t size, unsigned align,
+@@ -1090,7 +1378,8 @@ agx_bo_create_checked(struct agx_device *dev, size_t size, unsigned align,
         * allocation, free them and ask once more: the cache must never be
         * the reason an allocation fails. */
        simple_mtx_lock(&dev->bo_cache.lock);
@@ -5603,7 +5607,7 @@ index 46b3f294c6a..97bd95c7574 100644
        simple_mtx_unlock(&dev->bo_cache.lock);
  
        if (cache_empty)
-@@ -1117,6 +1402,7 @@ agx_bo_create_checked(struct agx_device *dev, size_t size, unsigned align,
+@@ -1117,6 +1406,7 @@ agx_bo_create_checked(struct agx_device *dev, size_t size, unsigned align,
     }
  
     if (!bo) {
@@ -5611,7 +5615,7 @@ index 46b3f294c6a..97bd95c7574 100644
        /* Three unrelated failures reach here -- GEM_CREATE, the userspace VA
         * heap, and a kernel VM_BIND rejection -- and every caller turns all
         * three into one VK_ERROR_OUT_OF_DEVICE_MEMORY. Print what is left in
-@@ -1145,6 +1431,7 @@ agx_bo_create_checked(struct agx_device *dev, size_t size, unsigned align,
+@@ -1145,6 +1435,7 @@ agx_bo_create_checked(struct agx_device *dev, size_t size, unsigned align,
        }
  
        fputc('\n', stderr);
@@ -5619,7 +5623,7 @@ index 46b3f294c6a..97bd95c7574 100644
        return NULL;
     }
  
-@@ -1152,6 +1439,24 @@ agx_bo_create_checked(struct agx_device *dev, size_t size, unsigned align,
+@@ -1152,6 +1443,24 @@ agx_bo_create_checked(struct agx_device *dev, size_t size, unsigned align,
      * before publishing the new reference; a failed map must neither expose
      * stale contents nor put an unmappable object back into the cache. */
     if (reused && (flags & AGX_BO_ZERO_ON_REUSE)) {
@@ -5644,7 +5648,7 @@ index 46b3f294c6a..97bd95c7574 100644
        void *map = agx_bo_map(bo);
        if (!map) {
           simple_mtx_lock(&dev->bo_map_lock);
-@@ -1160,6 +1465,7 @@ agx_bo_create_checked(struct agx_device *dev, size_t size, unsigned align,
+@@ -1160,6 +1469,7 @@ agx_bo_create_checked(struct agx_device *dev, size_t size, unsigned align,
           return NULL;
        }
        memset(map, 0, bo->size);
@@ -5652,7 +5656,7 @@ index 46b3f294c6a..97bd95c7574 100644
     }
  
     if (unlikely(agx_perfstats_on) && !reused) {
-@@ -1176,7 +1482,7 @@ agx_bo_create_checked(struct agx_device *dev, size_t size, unsigned align,
+@@ -1176,7 +1486,7 @@ agx_bo_create_checked(struct agx_device *dev, size_t size, unsigned align,
                  "label=%s",
                  bo->uapi_handle, bo->va ? bo->va->addr : 0, bo->size, flags,
                  reused, label ? label : "-");
@@ -8286,7 +8290,7 @@ index 20483cc5fdb..50f3a10364c 100644
     return copy._map;
  }
 diff --git a/src/asahi/lib/agx_device_d3dkmt.c b/src/asahi/lib/agx_device_d3dkmt.c
-index e700e471d25..ef64a8885c4 100644
+index e700e471d25..b85945e1c3f 100644
 --- a/src/asahi/lib/agx_device_d3dkmt.c
 +++ b/src/asahi/lib/agx_device_d3dkmt.c
 @@ -272,6 +272,8 @@ static_assert(AGX_D3DKMT_BO_EXEC == AGX_BO_EXEC, "BO_EXEC");
@@ -8475,7 +8479,7 @@ index e700e471d25..ef64a8885c4 100644
     return true;
  }
  
-@@ -2501,34 +2489,32 @@ d3dkmt_cpu_reads_merge_inplace(struct agx_primary_write_range *dst,
+@@ -2501,32 +2489,30 @@ d3dkmt_cpu_reads_merge_inplace(struct agx_primary_write_range *dst,
                                 const struct agx_primary_write_range *src,
                                 uint32_t src_count)
  {
@@ -8508,9 +8512,9 @@ index e700e471d25..ef64a8885c4 100644
 +      (void)agx_cpu_read_range_try_add(dst, dst_count, &total_pages, cap,
 +                                       AGXW_MAX_PRIMARY_WRITE_PAGES,
 +                                       src[i].address, src[i].size);
-    }
- }
- 
++   }
++}
++
 +static bool
 +d3dkmt_cached_bo_range_push(struct agx_d3dkmt_cached_bo_range **vec,
 +                            uint32_t *count, uint32_t *cap,
@@ -8524,14 +8528,12 @@ index e700e471d25..ef64a8885c4 100644
 +         return false;
 +      *vec = p;
 +      *cap = next_cap;
-+   }
+    }
 +   (*vec)[(*count)++] = (struct agx_d3dkmt_cached_bo_range){addr, size, handle};
 +   return true;
-+}
-+
+ }
+ 
  static bool
- d3dkmt_cached_range_push(struct agxw_submit_read_range **vec, uint32_t *count,
-                          uint32_t *cap, uint64_t addr, uint64_t size)
 @@ -2585,11 +2571,13 @@ d3dkmt_ensure_bo_cache_locked(struct agx_device *dev,
  
     for (uint32_t handle = 0; handle < dev->max_handle; handle++) {
@@ -8844,7 +8846,7 @@ index e700e471d25..ef64a8885c4 100644
                     &ws->policy.layout, ranges, &count, &read_pages,
 -                   cpu_reads[i].address, cpu_reads[i].size))
 +                   emit_reads[i].address, emit_reads[i].size)) {
-                named++;
++               named++;
 +            } else if (overflow_out &&
 +                       agxw_va_layout_range_is_user(&ws->policy.layout,
 +                                                    emit_reads[i].address,
@@ -8861,7 +8863,7 @@ index e700e471d25..ef64a8885c4 100644
 +                  errno = ENOMEM;
 +                  return -1;
 +               }
-+               named++;
+                named++;
 +            }
           }
 +         free(filtered_heap);
@@ -9483,7 +9485,15 @@ index e700e471d25..ef64a8885c4 100644
     simple_mtx_lock(&ws->lock);
     if (ret != 0) {
        /* This deferred batch was already accepted by d3dkmt_submit(); failing
-@@ -3515,6 +4100,7 @@ out:
+@@ -3504,6 +4089,7 @@ out:
+        * the device lost to wake all waiters fail-closed. */
+       ws->device_lost = true;
+       ctx->submit_failed = true;
++      errno = EIO;
+    }
+    ctx->defer_cmdbuf_size = 0;
+    ctx->defer_hw_cmds = 0;
+@@ -3515,6 +4101,7 @@ out:
     memset(&ctx->defer_primary_writes, 0, sizeof(ctx->defer_primary_writes));
     memset(&ctx->defer_primary_reads, 0, sizeof(ctx->defer_primary_reads));
     ctx->defer_cpu_read_count = 0;
@@ -9491,7 +9501,7 @@ index e700e471d25..ef64a8885c4 100644
     ctx->defer_flushing = false;
     assert(ws->deferred_ctxs > 0);
     __atomic_fetch_sub(&ws->deferred_ctxs, 1u, __ATOMIC_RELEASE);
-@@ -3616,6 +4202,93 @@ agx_d3dkmt_flush_hcontext(struct agx_d3dkmt_winsys *ws, agx_kmt_handle hContext)
+@@ -3616,6 +4203,93 @@ agx_d3dkmt_flush_hcontext(struct agx_d3dkmt_winsys *ws, agx_kmt_handle hContext)
   * sizing) is therefore done BEFORE the first D3DKMT call. A thunk failure
   * after sync values are reserved poisons the context fail-closed.
   */
@@ -9585,7 +9595,7 @@ index e700e471d25..ef64a8885c4 100644
  static int
  d3dkmt_submit(struct agx_device *dev, struct drm_asahi_submit *submit,
                struct agx_submit_virt *virt)
-@@ -3660,9 +4333,10 @@ d3dkmt_submit(struct agx_device *dev, struct drm_asahi_submit *submit,
+@@ -3660,9 +4334,10 @@ d3dkmt_submit(struct agx_device *dev, struct drm_asahi_submit *submit,
        }
        if (primary->conservative_primaries) {
           resolved_primary.observed = true;
@@ -9598,7 +9608,7 @@ index e700e471d25..ef64a8885c4 100644
                 for (uint32_t i = 0; i < ws->cached_primary_count; i++) {
                    agx_primary_write_add(&resolved_primary,
                                          ws->cached_primaries[i].gpu_va,
-@@ -3677,10 +4351,82 @@ d3dkmt_submit(struct agx_device *dev, struct drm_asahi_submit *submit,
+@@ -3677,10 +4352,82 @@ d3dkmt_submit(struct agx_device *dev, struct drm_asahi_submit *submit,
                    agx_primary_write_add(&resolved_primary, bo->va->addr, bo->size);
                 }
              }
@@ -9683,7 +9693,7 @@ index e700e471d25..ef64a8885c4 100644
              if (agx_d3dkmt_v6_first(ws, AGX_D3DKMT_V6_WRITE_SET))
                 d3dkmt_log_flushed("agxw-v6: refused kind=write-set where=conservative "
                                    "causes=0x%x ranges=%u\n",
-@@ -3690,141 +4436,148 @@ d3dkmt_submit(struct agx_device *dev, struct drm_asahi_submit *submit,
+@@ -3690,141 +4437,148 @@ d3dkmt_submit(struct agx_device *dev, struct drm_asahi_submit *submit,
              return -1;
           }
           primary = &resolved_primary;
@@ -9952,7 +9962,7 @@ index e700e471d25..ef64a8885c4 100644
        }
     }
  
-@@ -3847,8 +4600,12 @@ d3dkmt_submit(struct agx_device *dev, struct drm_asahi_submit *submit,
+@@ -3847,8 +4601,12 @@ d3dkmt_submit(struct agx_device *dev, struct drm_asahi_submit *submit,
      * into one multi-command KMD submission (up to max_commands_per_submission). */
     const uint32_t max_cmds =
        MIN2(dev->params.max_commands_per_submission, AGX_D3DKMT_DEFER_MAX_CMDS);
@@ -9966,7 +9976,7 @@ index e700e471d25..ef64a8885c4 100644
         submit->cmdbuf_size > 0 &&
         submit->cmdbuf_size <= AGX_D3DKMT_DEFER_MAX_BYTES &&
         n_out <= AGX_D3DKMT_DEFER_MAX_OUT_SYNCS)
-@@ -3859,7 +4616,27 @@ d3dkmt_submit(struct agx_device *dev, struct drm_asahi_submit *submit,
+@@ -3859,7 +4617,27 @@ d3dkmt_submit(struct agx_device *dev, struct drm_asahi_submit *submit,
        const struct agx_primary_write_set *preads = virt ? virt->primary_reads : NULL;
        const struct agx_primary_write_range *creads = virt ? virt->cpu_read_ranges : NULL;
        const uint32_t cread_count = virt ? virt->cpu_read_count : 0u;
@@ -9995,7 +10005,7 @@ index e700e471d25..ef64a8885c4 100644
           simple_mtx_lock(&ws->lock);
           struct agx_d3dkmt_ctx *dctx = ctx_get(ws, submit->queue_id);
           if (dctx == NULL) {
-@@ -3964,25 +4741,122 @@ d3dkmt_submit(struct agx_device *dev, struct drm_asahi_submit *submit,
+@@ -3964,25 +4742,122 @@ d3dkmt_submit(struct agx_device *dev, struct drm_asahi_submit *submit,
  
           struct agx_primary_write_set merged_writes;
           struct agx_primary_write_set merged_reads;
@@ -10129,7 +10139,7 @@ index e700e471d25..ef64a8885c4 100644
              }
              const bool bad_wait = dn_wait > 0;
              const bool bad_cmds =
-@@ -3996,9 +4870,13 @@ d3dkmt_submit(struct agx_device *dev, struct drm_asahi_submit *submit,
+@@ -3996,9 +4871,13 @@ d3dkmt_submit(struct agx_device *dev, struct drm_asahi_submit *submit,
                     AGXW_MAX_PRIMARY_WRITE_PAGES);
              const bool bad_creads =
                 dev->primary_write_contract &&
@@ -10146,7 +10156,7 @@ index e700e471d25..ef64a8885c4 100644
              const bool bad_sigs =
                 dctx->defer_sig_count + extra_sigs > AGX_D3DKMT_DEFER_MAX_OUT_SYNCS;
              if (bad_wait || bad_cmds || bad_flags || bad_pw || bad_creads || bad_sigs) {
-@@ -4027,6 +4905,10 @@ d3dkmt_submit(struct agx_device *dev, struct drm_asahi_submit *submit,
+@@ -4027,6 +4906,10 @@ d3dkmt_submit(struct agx_device *dev, struct drm_asahi_submit *submit,
                 merged_reads = *preads;
              else
                 memset(&merged_reads, 0, sizeof(merged_reads));
@@ -10157,7 +10167,7 @@ index e700e471d25..ef64a8885c4 100644
           }
  
           if (need_flush_first) {
-@@ -4053,13 +4935,22 @@ d3dkmt_submit(struct agx_device *dev, struct drm_asahi_submit *submit,
+@@ -4053,13 +4936,22 @@ d3dkmt_submit(struct agx_device *dev, struct drm_asahi_submit *submit,
                 memcpy(dctx->defer_wait_values, dwait_vals, dn_wait * sizeof(dwait_vals[0]));
              }
              dctx->defer_cpu_read_count = 0;
@@ -10182,7 +10192,7 @@ index e700e471d25..ef64a8885c4 100644
           }
           const uint32_t append_off = dctx->defer_cmdbuf_size;
           memcpy(dctx->defer_cmdbuf + append_off,
-@@ -4078,6 +4969,8 @@ d3dkmt_submit(struct agx_device *dev, struct drm_asahi_submit *submit,
+@@ -4078,6 +4970,8 @@ d3dkmt_submit(struct agx_device *dev, struct drm_asahi_submit *submit,
                    break;
                 if (hdr->cmd_type == DRM_ASAHI_CMD_RENDER ||
                     hdr->cmd_type == DRM_ASAHI_CMD_COMPUTE) {
@@ -10191,7 +10201,7 @@ index e700e471d25..ef64a8885c4 100644
                    if (base_vdm > 0) {
                       if (hdr->vdm_barrier != DRM_ASAHI_BARRIER_NONE)
                          hdr->vdm_barrier += base_vdm;
-@@ -4091,23 +4984,54 @@ d3dkmt_submit(struct agx_device *dev, struct drm_asahi_submit *submit,
+@@ -4091,23 +4985,54 @@ d3dkmt_submit(struct agx_device *dev, struct drm_asahi_submit *submit,
                          hdr->cdm_barrier = base_cdm;
                    }
                    if (hdr->cmd_type == DRM_ASAHI_CMD_RENDER &&
@@ -10261,7 +10271,7 @@ index e700e471d25..ef64a8885c4 100644
                    }
                    if (hdr->cmd_type == DRM_ASAHI_CMD_RENDER)
                       add_vdm++;
-@@ -4240,9 +5164,15 @@ d3dkmt_submit(struct agx_device *dev, struct drm_asahi_submit *submit,
+@@ -4240,9 +5165,15 @@ d3dkmt_submit(struct agx_device *dev, struct drm_asahi_submit *submit,
     }
     ctx->submit_refs = 1;
     ws->active_submits++;
@@ -10278,7 +10288,7 @@ index e700e471d25..ef64a8885c4 100644
     if (n_out + 1 > ARRAY_SIZE(stack_signals)) {
        signals = malloc((size_t)(n_out + 1) * sizeof(*signals));
        signal_values = malloc((size_t)(n_out + 1) * sizeof(*signal_values));
-@@ -4260,35 +5190,6 @@ d3dkmt_submit(struct agx_device *dev, struct drm_asahi_submit *submit,
+@@ -4260,35 +5191,6 @@ d3dkmt_submit(struct agx_device *dev, struct drm_asahi_submit *submit,
        }
     }
  
@@ -10314,7 +10324,7 @@ index e700e471d25..ef64a8885c4 100644
     const size_t priv_capacity = sizeof(*priv) +
        (AGXW_MAX_READ_RANGES_PER_SUBMIT +
         (dev->primary_write_contract ? AGXW_MAX_PRIMARY_WRITE_RANGES : 0)) *
-@@ -4308,20 +5209,80 @@ d3dkmt_submit(struct agx_device *dev, struct drm_asahi_submit *submit,
+@@ -4308,20 +5210,80 @@ d3dkmt_submit(struct agx_device *dev, struct drm_asahi_submit *submit,
     struct agxw_submit_read_range *read_ranges =
        (struct agxw_submit_read_range *)(priv + 1);
     uint32_t named_bos = 0;
@@ -10398,7 +10408,7 @@ index e700e471d25..ef64a8885c4 100644
     /* The record built here is the v3 shape (base + read ranges). Name that
      * version explicitly: the contract's current AGXW_SUBMIT_PRIVATE_VERSION
      * has moved on to v5 (split clean set), and tagging a v3 struct with it
-@@ -4343,7 +5304,7 @@ d3dkmt_submit(struct agx_device *dev, struct drm_asahi_submit *submit,
+@@ -4343,7 +5305,7 @@ d3dkmt_submit(struct agx_device *dev, struct drm_asahi_submit *submit,
        struct agxw_submit_private_v6 *v6 = (void *)priv;
        /* drivers/AppleAgxWddm/core/agxw_agreement.h, section 2. */
        v6->base.version = AGXW_AGREE_SUBMIT_VERSION;
@@ -10407,8 +10417,13 @@ index e700e471d25..ef64a8885c4 100644
        v6->primary_write_range_count = primary->count;
        struct agxw_submit_read_range *writes = read_ranges + v6->read_range_count;
        for (unsigned i = 0; i < primary->count; i++)
-@@ -4516,7 +5477,12 @@ d3dkmt_submit(struct agx_device *dev, struct drm_asahi_submit *submit,
-       agx_d3dkmt_mark_device_lost(ws, ctx);
+@@ -4513,10 +5475,16 @@ d3dkmt_submit(struct agx_device *dev, struct drm_asahi_submit *submit,
+                          cmd.PrivateDriverDataSize, v6p->read_range_count,
+                          dev->primary_write_contract ? v6p->primary_write_range_count : 0u);
+       ret = agx_d3dkmt_fail(st);
+-      agx_d3dkmt_mark_device_lost(ws, ctx);
++      if (errno != ENOMEM)
++         agx_d3dkmt_mark_device_lost(ws, ctx);
        goto out;
     }
 -   d3dkmt_wb_sync_commit(dev, wb_syncs, wb_sync_count);
@@ -10421,7 +10436,7 @@ index e700e471d25..ef64a8885c4 100644
  
     struct agx_kmt_signalsyncfromgpu signal = {
        .hContext = ctx->hContext,
-@@ -4551,6 +5517,8 @@ d3dkmt_submit(struct agx_device *dev, struct drm_asahi_submit *submit,
+@@ -4551,6 +5519,8 @@ d3dkmt_submit(struct agx_device *dev, struct drm_asahi_submit *submit,
     ret = 0;
  
  out:
@@ -10430,7 +10445,7 @@ index e700e471d25..ef64a8885c4 100644
     simple_mtx_lock(&ws->lock);
     assert(ctx->submit_refs == 1 && ws->active_submits > 0);
     ctx->submit_refs = 0;
-@@ -5194,7 +6162,7 @@ agx_d3dkmt_proc_bootstrap_acquire(struct agx_device *dev, struct agx_bo *bo,
+@@ -5194,7 +6164,7 @@ agx_d3dkmt_proc_bootstrap_acquire(struct agx_device *dev, struct agx_bo *bo,
  
     /* Map the caller's initialized BO outside Local\AuroraAgxProcLock_<PID> so
      * bridge Lock2 callbacks never execute under the process-wide mutex. */
@@ -10439,7 +10454,7 @@ index e700e471d25..ef64a8885c4 100644
  
     bool used_mutex = false;
     (void)d3dkmt_proc_lock(&used_mutex);
-@@ -5688,6 +6656,78 @@ agx_d3dkmt_queue_last_fence(struct agx_device *dev, uint32_t queue_id,
+@@ -5688,6 +6658,78 @@ agx_d3dkmt_queue_last_fence(struct agx_device *dev, uint32_t queue_id,
     return pending;
  }
  
@@ -10518,7 +10533,7 @@ index e700e471d25..ef64a8885c4 100644
  static int
  d3dkmt_queue_destroy(struct agx_device *dev, struct drm_asahi_queue_destroy *q)
  {
-@@ -6303,6 +7343,21 @@ agx_d3dkmt_open_device_rt(struct agx_device *dev, const struct agx_kmt_luid *lui
+@@ -6303,6 +7345,21 @@ agx_d3dkmt_open_device_rt(struct agx_device *dev, const struct agx_kmt_luid *lui
  #endif
     dev->primary_write_contract =
        agx_d3dkmt_identity_is_unified_v6(&identity);
@@ -10540,7 +10555,7 @@ index e700e471d25..ef64a8885c4 100644
     {
        const char *v6_env = getenv("AGX_D3DKMT_V6_LOG");
        ws->v6_log = dev->primary_write_contract && v6_env && v6_env[0] && v6_env[0] != '0';
-@@ -6388,6 +7443,10 @@ agx_d3dkmt_close_device(struct agx_device *dev)
+@@ -6388,6 +7445,10 @@ agx_d3dkmt_close_device(struct agx_device *dev)
        struct agx_kmt_destroysyncobj ds = {.hSyncObject = ws->ctxs[i].fence};
        ws->fns.DestroySynchronizationObject(&ds);
     }
@@ -11559,7 +11574,7 @@ index 24df2e9b016..03b3835a237 100644
                            ? ROUND_DOWN_TO(total_ram_B / 2, 1ull << 20)
                            : heap;
 diff --git a/src/asahi/vulkan/hk_queue.c b/src/asahi/vulkan/hk_queue.c
-index 4c4e97ce526..8da9a6b3681 100644
+index 4c4e97ce526..350bcc89ab4 100644
 --- a/src/asahi/vulkan/hk_queue.c
 +++ b/src/asahi/vulkan/hk_queue.c
 @@ -131,24 +131,59 @@ hk_gb7_profile_enabled(void)
@@ -11725,7 +11740,30 @@ index 4c4e97ce526..8da9a6b3681 100644
  /* The stream of the compute command that ends a submission with its
   * deferred host availability: the memory-scoped strong flush, encoded as
   * hk_cdm_visibility_flush() records it in a command buffer, and the
-@@ -4156,10 +4277,10 @@ hk_pack_atomics_allowed_cached(struct hk_device *dev, struct hk_queue *queue,
+@@ -2820,7 +2941,8 @@ queue_submit_recordings(struct hk_device *dev, struct hk_queue *queue,
+     * own kernel. */
+    const bool may_refuse =
+       !bound && !dev->dev.is_virtio &&
+-      (dev->dev.params.features & DRM_ASAHI_FEATURE_SUBMIT_REFUSAL_UNTOUCHED);
++      ((dev->dev.params.features & DRM_ASAHI_FEATURE_SUBMIT_REFUSAL_UNTOUCHED) ||
++       dev->dev.is_d3dkmt);
+    const uint64_t undo_timeline_value = queue->drm.timeline_value;
+    const uint32_t undo_sib_next = queue->sib.next;
+ 
+@@ -3920,8 +4042,10 @@ queue_submit_recordings(struct hk_device *dev, struct hk_queue *queue,
+ 
+    VkResult result;
+    bool refused = false;
+-   bool can_defer_tail = dev->dev.primary_write_contract && !may_refuse &&
+-                         dev->dev.params.gpu_generation != 13u;
++   bool can_defer_tail =
++      dev->dev.primary_write_contract &&
++      !(dev->dev.params.features & DRM_ASAHI_FEATURE_SUBMIT_REFUSAL_UNTOUCHED) &&
++      dev->dev.params.gpu_generation != 13u;
+    if (can_defer_tail && original->signal_count > 0) {
+       /* Under D3DKMT Wave C, deferred batches track output syncs in
+        * dctx->defer_sigs[] and flush automatically on syncobj wait/query or
+@@ -4156,10 +4280,10 @@ hk_pack_atomics_allowed_cached(struct hk_device *dev, struct hk_queue *queue,
     if (dev->dev.chip == AGX_CHIP_G16G)
        return hk_pack_atomics_choice(true, opt, queue->sib.count);
  #ifdef _WIN32
@@ -11740,7 +11778,7 @@ index 4c4e97ce526..8da9a6b3681 100644
        return hk_pack_atomics_choice(true, opt, queue->sib.count);
  #endif
  
-@@ -6839,7 +6960,7 @@ hk_pack_runs(struct hk_device *dev, struct hk_queue *queue,
+@@ -6839,7 +6963,7 @@ hk_pack_runs(struct hk_device *dev, struct hk_queue *queue,
  #ifdef _WIN32
     const bool use_pack_ring = !HK_WIN32_COMPLETION_TRACKING;
     if (use_pack_ring &&
@@ -11749,7 +11787,7 @@ index 4c4e97ce526..8da9a6b3681 100644
          queue->pack_ring.poisoned))
        return false;
  #endif
-@@ -6867,17 +6988,17 @@ hk_pack_runs(struct hk_device *dev, struct hk_queue *queue,
+@@ -6867,17 +6991,17 @@ hk_pack_runs(struct hk_device *dev, struct hk_queue *queue,
        .max_attachments = hk_pack_attachment_limit(dev),
  #ifdef _WIN32
        .max_dispatches =
@@ -11770,7 +11808,7 @@ index 4c4e97ce526..8da9a6b3681 100644
        .max_bytes = agx_chip_g17_m5(dev->dev.chip) ? 65536u : 0u,
  #else
        .max_dispatches = non_m5_hal300 ? HK_G18_BATCH_LAUNCHES
-@@ -9085,15 +9206,15 @@ hk_pack_runs(struct hk_device *dev, struct hk_queue *queue,
+@@ -9085,15 +9209,15 @@ hk_pack_runs(struct hk_device *dev, struct hk_queue *queue,
                                                   /*for_liveness=*/false, &cur_fp);
                 }
  #ifdef _WIN32
@@ -11792,7 +11830,7 @@ index 4c4e97ce526..8da9a6b3681 100644
                     !packet_uses_sampler_heap);
  #else
                 const bool win_weak_inter_member = false;
-@@ -9248,7 +9369,7 @@ hk_pack_runs(struct hk_device *dev, struct hk_queue *queue,
+@@ -9248,7 +9372,7 @@ hk_pack_runs(struct hk_device *dev, struct hk_queue *queue,
        if (unlikely(hk_gb7_profile_enabled())) {
           if (HK_PERF(dev, WEAKBARRIER) ||
               ((agx_chip_g17_m5(dev->dev.chip) ||
@@ -11801,7 +11839,7 @@ index 4c4e97ce526..8da9a6b3681 100644
                !packet_uses_sampler_heap))
              queue->gb7_prof.pack_weak_runs++;
           else
-@@ -10851,6 +10972,8 @@ hk_queue_submit(struct vk_queue *vk_queue, struct vk_queue_submit *submit)
+@@ -10851,6 +10975,8 @@ hk_queue_submit(struct vk_queue *vk_queue, struct vk_queue_submit *submit)
        }
     }
  
@@ -17950,7 +17988,7 @@ index ca208a214e5..181bca834b0 100644
  
  uint64_t agx_batch_get_g17p_vdm_alias(struct agx_batch *batch,
 diff --git a/src/gallium/frontends/aurora_d3d11/aurora_adapter.c b/src/gallium/frontends/aurora_d3d11/aurora_adapter.c
-index 5c05dce0a46..9ad4c66f591 100644
+index 5c05dce0a46..4e04644b2f8 100644
 --- a/src/gallium/frontends/aurora_d3d11/aurora_adapter.c
 +++ b/src/gallium/frontends/aurora_d3d11/aurora_adapter.c
 @@ -12,6 +12,7 @@
@@ -18141,7 +18179,7 @@ index 5c05dce0a46..9ad4c66f591 100644
        return E_FAIL;
     }
  
-+   dev->dyn_slab_size = 2u * 1024u * 1024u;
++   dev->dyn_slab_size = 512u * 1024u;
 +   dev->dyn_uploader = u_upload_create(
 +      dev->pctx, dev->dyn_slab_size,
 +      PIPE_BIND_VERTEX_BUFFER | PIPE_BIND_INDEX_BUFFER |
@@ -19345,7 +19383,7 @@ index ddb698b53f7..79abfe7aefa 100644
  #ifdef D3D11_1DDI_FORMAT_SUPPORT_DISPLAY
        caps |= D3D11_1DDI_FORMAT_SUPPORT_DISPLAY;
 diff --git a/src/gallium/frontends/aurora_d3d11/aurora_perfstats.c b/src/gallium/frontends/aurora_d3d11/aurora_perfstats.c
-index e3e4045f6d8..12dfcbd591d 100644
+index e3e4045f6d8..984ac624c88 100644
 --- a/src/gallium/frontends/aurora_d3d11/aurora_perfstats.c
 +++ b/src/gallium/frontends/aurora_d3d11/aurora_perfstats.c
 @@ -11,9 +11,10 @@
@@ -19366,7 +19404,7 @@ index e3e4045f6d8..12dfcbd591d 100644
  
  #define AURORA_PERF_PERIOD_NS (2000ll * 1000ll * 1000ll)
 -#define AURORA_PERF_DEFAULT_FLOOR_MB 384u
-+#define AURORA_PERF_DEFAULT_FLOOR_MB 64u
++#define AURORA_PERF_DEFAULT_FLOOR_MB 16u
  
  uint64_t aurora_perf_presents;
  

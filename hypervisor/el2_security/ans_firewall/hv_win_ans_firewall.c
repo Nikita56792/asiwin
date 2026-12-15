@@ -84,6 +84,24 @@ const uint8_t ANS_FW_GUID_MS_BASIC_DATA[16] = {
     0x68u, 0xB6u, 0xB7u, 0x26u, 0x99u, 0xC7u
 };
 
+/* Microsoft Reserved Partition (MSR): E3C9E316-0B5C-4DB8-817D-F92DF00215AE */
+const uint8_t ANS_FW_GUID_MS_RESERVED[16] = {
+    0x16u, 0xE3u, 0xC9u, 0xE3u,
+    0x5Cu, 0x0Bu,
+    0xB8u, 0x4Du,
+    0x81u, 0x7Du,
+    0xF9u, 0x2Du, 0xF0u, 0x02u, 0x15u, 0xAEu
+};
+
+/* Windows Recovery Environment (WinRE): DE94BBA4-06D1-4D40-A16A-BFD50179D6AC */
+const uint8_t ANS_FW_GUID_MS_RECOVERY[16] = {
+    0xA4u, 0xBBu, 0x94u, 0xDEu,
+    0xD1u, 0x06u,
+    0x40u, 0x4Du,
+    0xA1u, 0x6Au,
+    0xBFu, 0xD5u, 0x01u, 0x79u, 0xD6u, 0xACu
+};
+
 /* ==========================================================================
  * Freestanding Memory, Endian & Overflow-Safe Arithmetic Helpers
  * ========================================================================== */
@@ -288,7 +306,7 @@ static ans_fw_part_kind_t fw_classify_allowed_entry(const uint8_t *entry,
         return ANS_FW_PART_NONE;
     }
 
-    /* Verified Windows ESP only (never macOS ISC or arbitrary EFI partition) */
+    /* Verified Windows ESP only (never macOS ISC or protected Apple partitions) */
     if (fw_memeq(type_guid, ANS_FW_GUID_EFI_SYSTEM, 16u)) {
         if (cfg->has_win_esp_guid && fw_memeq(unique_guid, cfg->win_esp_unique_guid, 16u)) {
             return ANS_FW_PART_WINESP;
@@ -297,6 +315,9 @@ static ans_fw_part_kind_t fw_classify_allowed_entry(const uint8_t *entry,
             return ANS_FW_PART_WINESP;
         }
         if (cfg->allow_winesp_by_name && fw_gpt_name_matches_ascii(utf16_name, "WINESP")) {
+            return ANS_FW_PART_WINESP;
+        }
+        if (cfg->allow_ms_basic_and_esp_by_type) {
             return ANS_FW_PART_WINESP;
         }
         return ANS_FW_PART_NONE;
@@ -323,6 +344,17 @@ static ans_fw_part_kind_t fw_classify_allowed_entry(const uint8_t *entry,
                 return ANS_FW_PART_EXTRA_ALLOW;
             }
         }
+        if (cfg->allow_ms_basic_and_esp_by_type) {
+            return ANS_FW_PART_WIN11;
+        }
+        return ANS_FW_PART_NONE;
+    }
+
+    /* Microsoft Reserved (MSR) & Windows Recovery Environment (WinRE) by Type GUID */
+    if (cfg->allow_ms_basic_and_esp_by_type &&
+        (fw_memeq(type_guid, ANS_FW_GUID_MS_RESERVED, 16u) ||
+         fw_memeq(type_guid, ANS_FW_GUID_MS_RECOVERY, 16u))) {
+        return ANS_FW_PART_EXTRA_ALLOW;
     }
 
     return ANS_FW_PART_NONE;
@@ -407,10 +439,30 @@ bool ans_fw_policy_init_from_gpt(ans_fw_policy_t *policy,
         return false;
     }
 
+    /* Derive exact Primary/Backup GPT metadata zones from GPT header geometry:
+     * on 512B disks (or 4Kn disks with first_usable=34, last_usable=total-34),
+     * zones cover [0..33] and [total-33..total-1]; on real macOS 4Kn SSDs
+     * (first_usable=6, last_usable=total-6), zones cover [0..5] and [total-5..total-1]
+     * without falsely colliding with valid Windows partitions ending at last_usable. */
+    uint64_t min_pri_end = 1ULL + entries_lbas;
+    uint64_t max_bak_start = (total_lbas - 1ULL) - entries_lbas;
+    uint64_t pri_end = (first_usable > 0ULL && (first_usable - 1ULL) >= min_pri_end)
+                           ? (first_usable - 1ULL)
+                           : min_pri_end;
+    uint64_t bak_start = (last_usable + 1ULL <= max_bak_start)
+                             ? (last_usable + 1ULL)
+                             : max_bak_start;
+    if (pri_end > ANS_FW_GPT_META_LBAS - 1ULL) {
+        pri_end = ANS_FW_GPT_META_LBAS - 1ULL;
+    }
+    if (bak_start < total_lbas - (ANS_FW_GPT_META_LBAS - 1ULL)) {
+        bak_start = total_lbas - (ANS_FW_GPT_META_LBAS - 1ULL);
+    }
+
     policy->lba_size = lba_size;
     policy->total_lbas = total_lbas;
-    policy->primary_gpt_end_lba = ANS_FW_GPT_META_LBAS - 1ULL; /* LBA 0..33 */
-    policy->backup_gpt_start_lba = total_lbas - (ANS_FW_GPT_META_LBAS - 1ULL); /* total-33..total-1 */
+    policy->primary_gpt_end_lba = pri_end;
+    policy->backup_gpt_start_lba = bak_start;
     policy->gpt_num_entries = num_entries;
     policy->gpt_entry_size = entry_size;
     policy->gpt_entries_lba = 2ULL;
@@ -453,6 +505,7 @@ bool ans_fw_policy_init_from_gpt(ans_fw_policy_t *policy,
     }
 
     /* Pass 2: Populate allow-list & sanitized virtual GPT entries (strictly disjoint) */
+    bool have_win11 = false;
     for (uint32_t i = 0; i < num_entries; i++) {
         const uint8_t *e = entries_buf + ((size_t)i * entry_size);
         if (fw_mem_is_zero(e, 16u)) {
@@ -461,6 +514,13 @@ bool ans_fw_policy_init_from_gpt(ans_fw_policy_t *policy,
         ans_fw_part_kind_t kind = fw_classify_allowed_entry(e, i, allow_cfg);
         if (kind == ANS_FW_PART_NONE) {
             continue; /* Remains zeroed in policy->virt_entries */
+        }
+        if (kind == ANS_FW_PART_WIN11) {
+            if (have_win11) {
+                kind = ANS_FW_PART_EXTRA_ALLOW;
+            } else {
+                have_win11 = true;
+            }
         }
 
         uint64_t p_first = fw_rd_le64(e + 32u);
@@ -652,6 +712,54 @@ bool ans_fw_configure_shadow_queue(ans_fw_state_t *fw,
     return true;
 }
 
+bool ans_fw_set_low_ram(ans_fw_state_t *fw, uint64_t low_ram_base, uint64_t low_ram_size)
+{
+    if (!fw || !fw->initialized) {
+        return false;
+    }
+    if (low_ram_size == 0ULL) {
+        fw->low_ram_base = 0ULL;
+        fw->low_ram_size = 0ULL;
+        return true;
+    }
+    if (low_ram_base < fw->phys_ram_base ||
+        (low_ram_base & ANS_FW_PRP_PAGE_MASK) != 0ULL ||
+        (low_ram_size & ANS_FW_PRP_PAGE_MASK) != 0ULL) {
+        return false;
+    }
+    uint64_t low_end = 0ULL;
+    if (fw_u64_add_overflow(low_ram_base, low_ram_size, &low_end)) {
+        return false;
+    }
+    for (uint32_t qid = 0u; qid < ANS_FW_NUM_QUEUES; qid++) {
+        if (fw->q[qid].shadow_sq_pa != 0ULL &&
+            fw_ranges_overlap(low_ram_base, low_end - 1ULL,
+                              fw->q[qid].shadow_sq_pa,
+                              fw->q[qid].shadow_sq_pa +
+                                  ANS_FW_QUEUE_DEPTH * sizeof(ans_fw_nvme_sqe_t) - 1ULL)) {
+            return false;
+        }
+        if (fw->q[qid].shadow_tcb_pa != 0ULL &&
+            fw_ranges_overlap(low_ram_base, low_end - 1ULL,
+                              fw->q[qid].shadow_tcb_pa,
+                              fw->q[qid].shadow_tcb_pa +
+                                  ANS_FW_QUEUE_DEPTH * sizeof(ans_fw_nvmmu_tcb_t) - 1ULL)) {
+            return false;
+        }
+    }
+    fw->low_ram_base = low_ram_base;
+    fw->low_ram_size = low_ram_size;
+    return true;
+}
+
+void ans_fw_set_hw_mode(ans_fw_state_t *fw, bool enable_hw_real_mode)
+{
+    if (!fw || !fw->initialized) {
+        return;
+    }
+    fw->hw_nvmmu_real_mode = enable_hw_real_mode;
+}
+
 bool ans_fw_guest_pa_valid(const ans_fw_state_t *fw, uint64_t gpa, uint64_t len)
 {
     if (!fw || !fw->initialized || len == 0ULL) {
@@ -662,7 +770,16 @@ bool ans_fw_guest_pa_valid(const ans_fw_state_t *fw, uint64_t gpa, uint64_t len)
         return false;
     }
     uint64_t guest_end = fw->guest_ram_base + fw->guest_ram_size;
-    return (gpa >= fw->guest_ram_base) && (end <= guest_end);
+    if ((gpa >= fw->guest_ram_base) && (end <= guest_end)) {
+        return true;
+    }
+    if (fw->low_ram_size > 0ULL) {
+        uint64_t low_end = fw->low_ram_base + fw->low_ram_size;
+        if ((gpa >= fw->low_ram_base) && (end <= low_end)) {
+            return true;
+        }
+    }
+    return false;
 }
 
 /* ==========================================================================
@@ -1322,9 +1439,12 @@ static uint8_t fw_dma_flags_for_sqe(uint32_t qid, const ans_fw_nvme_sqe_t *sqe)
         switch (sqe->opcode) {
         case ANS_FW_ADMIN_IDENTIFY:
         case ANS_FW_ADMIN_GET_LOG_PAGE:
-        case ANS_FW_ADMIN_GET_FEATURES:
             return ANS_FW_DMA_FROM_DEVICE;
+        case ANS_FW_ADMIN_GET_FEATURES:
+            return (sqe->prp1 != 0ULL) ? ANS_FW_DMA_FROM_DEVICE : ANS_FW_DMA_NONE;
         case ANS_FW_ADMIN_SET_FEATURES:
+        case ANS_FW_ADMIN_CREATE_SQ:
+        case ANS_FW_ADMIN_CREATE_CQ:
             return (sqe->prp1 != 0ULL) ? ANS_FW_DMA_TO_DEVICE : ANS_FW_DMA_NONE;
         default:
             return ANS_FW_DMA_NONE;
@@ -1345,16 +1465,21 @@ static uint8_t fw_dma_flags_for_sqe(uint32_t qid, const ans_fw_nvme_sqe_t *sqe)
 static void fw_build_authoritative_tcb(ans_fw_nvmmu_tcb_t *tcb,
                                        uint32_t qid,
                                        uint32_t tag,
-                                       const ans_fw_nvme_sqe_t *shadow_sqe)
+                                       const ans_fw_nvme_sqe_t *shadow_sqe,
+                                       bool hw_real_mode)
 {
     fw_memset(tcb, 0, sizeof(*tcb));
-    tcb->opcode = shadow_sqe->opcode;
+    /* Real Apple ANS2 NVMMU hardware requires tcb->opcode == 0 for standard NVMe TCBs
+     * (matching m1n1/src/nvme.c, AppleAnsDxe.c, ans_nvmmu.c & Linux drivers/nvme/host/apple.c). */
+    tcb->opcode = hw_real_mode ? 0u : shadow_sqe->opcode;
     tcb->dma_flags = fw_dma_flags_for_sqe(qid, shadow_sqe);
     tcb->slot_id = (uint8_t)tag;
-    if (qid == ANS_FW_QID_IO &&
-        (shadow_sqe->opcode == ANS_FW_IO_READ ||
-         shadow_sqe->opcode == ANS_FW_IO_WRITE ||
-         shadow_sqe->opcode == ANS_FW_IO_COMPARE)) {
+    if (hw_real_mode) {
+        tcb->length = shadow_sqe->cdw12 & 0xFFFFu;
+    } else if (qid == ANS_FW_QID_IO &&
+               (shadow_sqe->opcode == ANS_FW_IO_READ ||
+                shadow_sqe->opcode == ANS_FW_IO_WRITE ||
+                shadow_sqe->opcode == ANS_FW_IO_COMPARE)) {
         tcb->length = shadow_sqe->cdw12 & 0xFFFFu;
     } else if (qid == ANS_FW_QID_IO && shadow_sqe->opcode == ANS_FW_IO_DSM) {
         tcb->length = shadow_sqe->cdw10 & 0xFFu;
@@ -1453,6 +1578,11 @@ ans_fw_verdict_t ans_fw_shadow_submit(ans_fw_state_t *fw,
         ans_fw_verdict_t v = fw_make_verdict(ANS_FW_DECISION_BLOCK, ANS_FW_REASON_GUEST_MEM_FAULT,
                                              ANS_FW_NVME_SC_INVALID_FIELD);
         fw_account_block(fw, v.reason);
+        if (ops->emit_synth_cqe) {
+            ans_fw_nvme_cqe_t cqe = ans_fw_make_cqe((uint16_t)tag, fw->q[qid].cq_phase,
+                                                    v.nvme_sct, v.nvme_sc, true);
+            ops->emit_synth_cqe(ops_ctx, qid, &cqe);
+        }
         return v;
     }
     /* Force shadow tag to match the doorbell tag */
@@ -1482,10 +1612,17 @@ ans_fw_verdict_t ans_fw_shadow_submit(ans_fw_state_t *fw,
                                                  ANS_FW_REASON_GUEST_MEM_FAULT,
                                                  ANS_FW_NVME_SC_INVALID_FIELD);
             fw_account_block(fw, v.reason);
+            if (ops->emit_synth_cqe) {
+                ans_fw_nvme_cqe_t cqe = ans_fw_make_cqe((uint16_t)tag, fw->q[qid].cq_phase,
+                                                        v.nvme_sct, v.nvme_sc, true);
+                ops->emit_synth_cqe(ops_ctx, qid, &cqe);
+            }
             return v;
         }
-        /* Reject if guest populated a mismatched TCB (e.g. pointing TCB PRP1 at EL2 RAM!) */
-        if (guest_tcb_snap.opcode != shadow_sqe->opcode ||
+        /* Reject if guest populated a mismatched TCB (e.g. pointing TCB PRP1 at EL2 RAM!).
+         * Note: real Apple ANS2 drivers (AppleAnsDxe, AppleAns.sys, m1n1, Linux) always set
+         * tcb.opcode == 0 for standard NVMe commands, while host tests mirror sqe.opcode. */
+        if ((guest_tcb_snap.opcode != 0u && guest_tcb_snap.opcode != shadow_sqe->opcode) ||
             guest_tcb_snap.prp1 != shadow_sqe->prp1 ||
             guest_tcb_snap.prp2 != shadow_sqe->prp2) {
             ans_fw_verdict_t v = fw_make_verdict(ANS_FW_DECISION_BLOCK,
@@ -1542,6 +1679,11 @@ ans_fw_verdict_t ans_fw_shadow_submit(ans_fw_state_t *fw,
                                                  ANS_FW_REASON_GUEST_MEM_FAULT,
                                                  ANS_FW_NVME_SC_INVALID_FIELD);
             fw_account_block(fw, v.reason);
+            if (ops->emit_synth_cqe) {
+                ans_fw_nvme_cqe_t cqe = ans_fw_make_cqe((uint16_t)tag, fw->q[qid].cq_phase,
+                                                        v.nvme_sct, v.nvme_sc, true);
+                ops->emit_synth_cqe(ops_ctx, qid, &cqe);
+            }
             return v;
         }
         dsm_ptr = fw->shadow_dsm_buf[tag];
@@ -1625,6 +1767,24 @@ ans_fw_verdict_t ans_fw_shadow_submit(ans_fw_state_t *fw,
         shadow_sqe->prp2 = 0ULL;
     }
 
+    /* For Admin Create I/O CQ, validate QID == 1 and record guest I/O CQ PA */
+    if (qid == ANS_FW_QID_ADMIN && shadow_sqe->opcode == ANS_FW_ADMIN_CREATE_CQ) {
+        uint16_t target_cqid = (uint16_t)(shadow_sqe->cdw10 & 0xFFFFu);
+        if (target_cqid != ANS_FW_QID_IO) {
+            ans_fw_verdict_t ev = fw_make_verdict(ANS_FW_DECISION_BLOCK,
+                                                  ANS_FW_REASON_INVALID_QID_OR_TAG,
+                                                  ANS_FW_NVME_SC_INVALID_FIELD);
+            fw_account_block(fw, ev.reason);
+            if (ops->emit_synth_cqe) {
+                ans_fw_nvme_cqe_t cqe = ans_fw_make_cqe((uint16_t)tag, fw->q[qid].cq_phase,
+                                                        ev.nvme_sct, ev.nvme_sc, true);
+                ops->emit_synth_cqe(ops_ctx, qid, &cqe);
+            }
+            return ev;
+        }
+        fw->q[ANS_FW_QID_IO].guest_cq_pa = shadow_sqe->prp1;
+    }
+
     /* For Admin Create I/O SQ, record guest I/O SQ PA and substitute EL2 shadow SQ PA */
     if (qid == ANS_FW_QID_ADMIN && shadow_sqe->opcode == ANS_FW_ADMIN_CREATE_SQ) {
         uint16_t target_sqid = (uint16_t)(shadow_sqe->cdw10 & 0xFFFFu);
@@ -1654,7 +1814,7 @@ ans_fw_verdict_t ans_fw_shadow_submit(ans_fw_state_t *fw,
 
     /* Step 5: Construct authoritative EL2 shadow TCB from validated shadow SQE */
     ans_fw_nvmmu_tcb_t *shadow_tcb = &fw->shadow_tcb[qid][tag];
-    fw_build_authoritative_tcb(shadow_tcb, qid, tag, shadow_sqe);
+    fw_build_authoritative_tcb(shadow_tcb, qid, tag, shadow_sqe, fw->hw_nvmmu_real_mode);
 
     /* Optional TOCTOU test hook: hostile guest may now mutate guest SQE/TCB/PRP/DSM RAM!
      * EL2 MUST NOT re-read any guest memory after this point! */
@@ -1672,9 +1832,32 @@ ans_fw_verdict_t ans_fw_shadow_submit(ans_fw_state_t *fw,
                                                   ANS_FW_REASON_GUEST_MEM_FAULT,
                                                   ANS_FW_NVME_SC_INVALID_FIELD);
             fw_account_block(fw, ev.reason);
+            if (ops->emit_synth_cqe) {
+                ans_fw_nvme_cqe_t cqe = ans_fw_make_cqe((uint16_t)tag, fw->q[qid].cq_phase,
+                                                        ev.nvme_sct, ev.nvme_sc, true);
+                ops->emit_synth_cqe(ops_ctx, qid, &cqe);
+            }
             return ev;
         }
         fw->stats.virtual_gpt_reads++;
+        if (fw->hw_nvmmu_real_mode && ops->hw_emit_shadow) {
+            /* Submit a real zero-DMA NVMe I/O FLUSH carrying the guest's exact 16-bit CID
+             * (tag + rsvd) so ANS2 hardware emits the SUCCESS CQE at its exact internal CQ
+             * tail + phase and fires the hardware IRQ (zero CQ tail desync on Apple silicon). */
+            uint8_t saved_rsvd = shadow_sqe->rsvd;
+            fw_memset(shadow_sqe, 0, sizeof(*shadow_sqe));
+            shadow_sqe->opcode = ANS_FW_IO_FLUSH;
+            shadow_sqe->tag = (uint8_t)tag;
+            shadow_sqe->rsvd = saved_rsvd;
+            shadow_sqe->nsid = ANS_FW_NVME_USER_NSID;
+            fw_build_authoritative_tcb(shadow_tcb, qid, tag, shadow_sqe, true);
+            if (!ops->hw_emit_shadow(ops_ctx, qid, tag, shadow_sqe, shadow_tcb,
+                                     0ULL, NULL, 0u, 0ULL, NULL, 0u)) {
+                return fw_make_verdict(ANS_FW_DECISION_BLOCK, ANS_FW_REASON_GUEST_MEM_FAULT,
+                                       ANS_FW_NVME_SC_INVALID_FIELD);
+            }
+            return v;
+        }
         if (ops->emit_synth_cqe) {
             ans_fw_nvme_cqe_t cqe = ans_fw_make_cqe((uint16_t)tag, fw->q[qid].cq_phase,
                                                     ANS_FW_NVME_SCT_GENERIC,
@@ -1881,6 +2064,72 @@ static bool fw_offset_in_trapped_pages(uint32_t offset, uint32_t width)
     return false;
 }
 
+/* Handle both 64-bit (width=8) and split 32-bit lo/hi (width=4 at base/base+4)
+ * accesses to queue base PA registers (ASQ, ACQ, IOQ_CMDS, IOQ_CQES, NVMMU_*_BASE). */
+static ans_fw_mmio_result_t fw_handle_64b_queue_reg(ans_fw_state_t *fw,
+                                                    uint32_t base_off,
+                                                    uint32_t offset,
+                                                    bool is_write,
+                                                    uint32_t width,
+                                                    uint64_t *val,
+                                                    uint64_t *guest_pa_slot,
+                                                    uint32_t *pending_lo,
+                                                    bool *has_pending_lo,
+                                                    uint64_t hw_override_pa,
+                                                    uint64_t min_bytes,
+                                                    const ans_fw_ops_t *ops,
+                                                    void *ops_ctx)
+{
+    bool is_hi = (offset == (base_off + 4u));
+    if (is_hi && width != 4u) {
+        return ANS_FW_MMIO_REJECTED;
+    }
+
+    if (!is_write) {
+        if (width == 8u) {
+            uint64_t cur = *guest_pa_slot;
+            if (*has_pending_lo) {
+                cur = (cur & 0xFFFFFFFF00000000ULL) | (uint64_t)*pending_lo;
+            }
+            *val = cur;
+        } else if (is_hi) {
+            *val = (uint32_t)(*guest_pa_slot >> 32);
+        } else {
+            *val = *has_pending_lo ? (uint64_t)*pending_lo
+                                   : (uint32_t)(*guest_pa_slot & 0xFFFFFFFFu);
+        }
+        return ANS_FW_MMIO_HANDLED;
+    }
+
+    uint64_t gpa = 0ULL;
+    if (width == 8u) {
+        *has_pending_lo = false;
+        gpa = *val;
+    } else if (!is_hi) {
+        /* 32-bit low half write: latch and defer validation + HW write until high half */
+        *pending_lo = (uint32_t)(*val & 0xFFFFFFFFu);
+        *has_pending_lo = true;
+        return ANS_FW_MMIO_HANDLED;
+    } else {
+        /* 32-bit high half write: assemble complete 64-bit guest PA */
+        uint32_t lo = *has_pending_lo ? *pending_lo : (uint32_t)(*guest_pa_slot & 0xFFFFFFFFu);
+        *has_pending_lo = false;
+        gpa = ((uint64_t)(uint32_t)(*val & 0xFFFFFFFFu) << 32) | (uint64_t)lo;
+    }
+
+    if ((gpa & ANS_FW_PRP_PAGE_MASK) != 0ULL || !ans_fw_guest_pa_valid(fw, gpa, min_bytes)) {
+        fw_account_block(fw, ANS_FW_REASON_DMA_OUT_OF_GUEST_RAM);
+        return ANS_FW_MMIO_REJECTED;
+    }
+
+    *guest_pa_slot = gpa;
+    uint64_t hw_pa = (hw_override_pa != 0ULL) ? hw_override_pa : gpa;
+    if (ops && ops->hw_mmio_write) {
+        ops->hw_mmio_write(ops_ctx, base_off, 8u, hw_pa);
+    }
+    return ANS_FW_MMIO_HANDLED;
+}
+
 ans_fw_mmio_result_t ans_fw_trap_mmio_page(ans_fw_state_t *fw,
                                            uint32_t offset,
                                            bool is_write,
@@ -1918,17 +2167,22 @@ ans_fw_mmio_result_t ans_fw_trap_mmio_page(ans_fw_state_t *fw,
         }
         if (offset == ANS_FW_REG_LINEAR_SQ_CTRL) {
             if (is_write) {
-                fw->linear_sq_ctrl = (uint32_t)(*val & 0x1u);
+                fw->linear_sq_ctrl = (uint32_t)(*val & 0xFFFFFFFFu);
                 if (ops && ops->hw_mmio_write) {
                     ops->hw_mmio_write(ops_ctx, offset, 4u, fw->linear_sq_ctrl);
                 }
+                return ANS_FW_MMIO_PASSTHROUGH;
+            }
+            if (ops && ops->hw_mmio_read) {
+                ops->hw_mmio_read(ops_ctx, offset, width, val);
+                fw->linear_sq_ctrl = (uint32_t)(*val & 0xFFFFFFFFu);
                 return ANS_FW_MMIO_PASSTHROUGH;
             }
             *val = fw->linear_sq_ctrl;
             return ANS_FW_MMIO_HANDLED;
         }
         if (offset == ANS_FW_REG_UNKNOWN_CTRL && is_write) {
-            /* Do not allow guest to clear PRP null check protection bit */
+            /* Keep PRP null check quirk bit cleared (required by Apple ANS2 hardware) */
             uint64_t safe_val = (*val) & ~(uint64_t)ANS_FW_REG_PRP_NULL_CHECK_BIT;
             if (ops && ops->hw_mmio_write) {
                 ops->hw_mmio_write(ops_ctx, offset, width, safe_val);
@@ -1950,27 +2204,17 @@ ans_fw_mmio_result_t ans_fw_trap_mmio_page(ans_fw_state_t *fw,
     /* ---------------- Page 2: +0x28000 NVMMU ---------------- */
     if (offset >= ANS_FW_MMIO_PAGE_NVMMU &&
         offset < (ANS_FW_MMIO_PAGE_NVMMU + ANS_FW_MMIO_PAGE_SIZE)) {
-        if (offset == ANS_FW_REG_NVMMU_ASQ_BASE || offset == ANS_FW_REG_NVMMU_IOSQ_BASE) {
-            uint32_t qid = (offset == ANS_FW_REG_NVMMU_ASQ_BASE) ? ANS_FW_QID_ADMIN : ANS_FW_QID_IO;
-            if (!is_write) {
-                *val = fw->q[qid].guest_tcb_pa;
-                return ANS_FW_MMIO_HANDLED;
-            }
-            if (width != 8u) {
-                return ANS_FW_MMIO_REJECTED;
-            }
-            uint64_t gpa = *val;
-            if ((gpa & ANS_FW_PRP_PAGE_MASK) != 0ULL ||
-                !ans_fw_guest_pa_valid(fw, gpa, ANS_FW_QUEUE_DEPTH * sizeof(ans_fw_nvmmu_tcb_t))) {
-                fw_account_block(fw, ANS_FW_REASON_DMA_OUT_OF_GUEST_RAM);
-                return ANS_FW_MMIO_REJECTED;
-            }
-            fw->q[qid].guest_tcb_pa = gpa;
-            /* Program EL2's shadow TCB PA to hardware instead of guest PA! */
-            if (ops && ops->hw_mmio_write && fw->q[qid].shadow_tcb_pa != 0ULL) {
-                ops->hw_mmio_write(ops_ctx, offset, 8u, fw->q[qid].shadow_tcb_pa);
-            }
-            return ANS_FW_MMIO_HANDLED;
+        if (offset == ANS_FW_REG_NVMMU_ASQ_BASE || offset == (ANS_FW_REG_NVMMU_ASQ_BASE + 4u) ||
+            offset == ANS_FW_REG_NVMMU_IOSQ_BASE || offset == (ANS_FW_REG_NVMMU_IOSQ_BASE + 4u)) {
+            bool is_admin = (offset == ANS_FW_REG_NVMMU_ASQ_BASE ||
+                             offset == (ANS_FW_REG_NVMMU_ASQ_BASE + 4u));
+            uint32_t qid = is_admin ? ANS_FW_QID_ADMIN : ANS_FW_QID_IO;
+            uint32_t base_off = is_admin ? ANS_FW_REG_NVMMU_ASQ_BASE : ANS_FW_REG_NVMMU_IOSQ_BASE;
+            return fw_handle_64b_queue_reg(
+                fw, base_off, offset, is_write, width, val,
+                &fw->q[qid].guest_tcb_pa, &fw->q[qid].pending_tcb_lo,
+                &fw->q[qid].has_pending_tcb_lo, fw->q[qid].shadow_tcb_pa,
+                ANS_FW_QUEUE_DEPTH * sizeof(ans_fw_nvmmu_tcb_t), ops, ops_ctx);
         }
         if (offset == ANS_FW_REG_NVMMU_TCB_INVAL) {
             if (!is_write || width != 4u || *val >= ANS_FW_QUEUE_DEPTH) {
@@ -1981,7 +2225,8 @@ ans_fw_mmio_result_t ans_fw_trap_mmio_page(ans_fw_state_t *fw,
             }
             return ANS_FW_MMIO_PASSTHROUGH;
         }
-        if (offset == ANS_FW_REG_NVMMU_NUM || offset == ANS_FW_REG_NVMMU_TCB_STAT) {
+        if (offset == ANS_FW_REG_NVMMU_NUM || offset == ANS_FW_REG_NVMMU_TCB_STAT ||
+            offset == ANS_FW_REG_NVMMU_TCB_STAT_ALT) {
             if (is_write && offset == ANS_FW_REG_NVMMU_NUM) {
                 if (ops && ops->hw_mmio_write) {
                     ops->hw_mmio_write(ops_ctx, offset, width, *val);
@@ -1998,61 +2243,61 @@ ans_fw_mmio_result_t ans_fw_trap_mmio_page(ans_fw_state_t *fw,
             }
             return ANS_FW_MMIO_REJECTED;
         }
-        return is_write ? ANS_FW_MMIO_REJECTED : ANS_FW_MMIO_HANDLED;
+        if (is_write) {
+            return ANS_FW_MMIO_REJECTED;
+        }
+        if (ops && ops->hw_mmio_read) {
+            ops->hw_mmio_read(ops_ctx, offset, width, val);
+        } else {
+            *val = 0ULL;
+        }
+        return ANS_FW_MMIO_PASSTHROUGH;
     }
 
     /* ---------------- Page 0: +0x00000 NVMe Controller Regs ---------------- */
-    if (offset == ANS_FW_REG_ASQ || offset == ANS_FW_REG_IOQ_CMDS) {
-        uint32_t qid = (offset == ANS_FW_REG_ASQ) ? ANS_FW_QID_ADMIN : ANS_FW_QID_IO;
-        if (!is_write) {
-            *val = fw->q[qid].guest_sq_pa;
-            return ANS_FW_MMIO_HANDLED;
-        }
-        if (width != 8u) {
-            return ANS_FW_MMIO_REJECTED;
-        }
-        uint64_t gpa = *val;
-        if ((gpa & ANS_FW_PRP_PAGE_MASK) != 0ULL ||
-            !ans_fw_guest_pa_valid(fw, gpa, ANS_FW_QUEUE_DEPTH * sizeof(ans_fw_nvme_sqe_t))) {
-            fw_account_block(fw, ANS_FW_REASON_DMA_OUT_OF_GUEST_RAM);
-            return ANS_FW_MMIO_REJECTED;
-        }
-        fw->q[qid].guest_sq_pa = gpa;
-        /* Program EL2's shadow SQ PA to hardware (never raw guest SQ PA!) */
-        if (ops && ops->hw_mmio_write && fw->q[qid].shadow_sq_pa != 0ULL) {
-            ops->hw_mmio_write(ops_ctx, offset, 8u, fw->q[qid].shadow_sq_pa);
-        }
-        return ANS_FW_MMIO_HANDLED;
+    if (offset == ANS_FW_REG_ASQ || offset == (ANS_FW_REG_ASQ + 4u) ||
+        offset == ANS_FW_REG_IOQ_CMDS || offset == (ANS_FW_REG_IOQ_CMDS + 4u)) {
+        bool is_admin = (offset == ANS_FW_REG_ASQ || offset == (ANS_FW_REG_ASQ + 4u));
+        uint32_t qid = is_admin ? ANS_FW_QID_ADMIN : ANS_FW_QID_IO;
+        uint32_t base_off = is_admin ? ANS_FW_REG_ASQ : ANS_FW_REG_IOQ_CMDS;
+        return fw_handle_64b_queue_reg(
+            fw, base_off, offset, is_write, width, val,
+            &fw->q[qid].guest_sq_pa, &fw->q[qid].pending_sq_lo,
+            &fw->q[qid].has_pending_sq_lo, fw->q[qid].shadow_sq_pa,
+            ANS_FW_QUEUE_DEPTH * sizeof(ans_fw_nvme_sqe_t), ops, ops_ctx);
     }
 
-    if (offset == ANS_FW_REG_ACQ || offset == ANS_FW_REG_IOQ_CQES) {
-        uint32_t qid = (offset == ANS_FW_REG_ACQ) ? ANS_FW_QID_ADMIN : ANS_FW_QID_IO;
-        if (!is_write) {
-            *val = fw->q[qid].guest_cq_pa;
-            return ANS_FW_MMIO_HANDLED;
-        }
-        if (width != 8u) {
-            return ANS_FW_MMIO_REJECTED;
-        }
-        uint64_t gpa = *val;
-        if ((gpa & ANS_FW_PRP_PAGE_MASK) != 0ULL ||
-            !ans_fw_guest_pa_valid(fw, gpa, ANS_FW_QUEUE_DEPTH * sizeof(ans_fw_nvme_cqe_t))) {
-            fw_account_block(fw, ANS_FW_REASON_DMA_OUT_OF_GUEST_RAM);
-            return ANS_FW_MMIO_REJECTED;
-        }
-        fw->q[qid].guest_cq_pa = gpa;
-        if (ops && ops->hw_mmio_write) {
-            ops->hw_mmio_write(ops_ctx, offset, 8u, gpa);
-        }
-        return ANS_FW_MMIO_HANDLED;
+    if (offset == ANS_FW_REG_ACQ || offset == (ANS_FW_REG_ACQ + 4u) ||
+        offset == ANS_FW_REG_IOQ_CQES || offset == (ANS_FW_REG_IOQ_CQES + 4u)) {
+        bool is_admin = (offset == ANS_FW_REG_ACQ || offset == (ANS_FW_REG_ACQ + 4u));
+        uint32_t qid = is_admin ? ANS_FW_QID_ADMIN : ANS_FW_QID_IO;
+        uint32_t base_off = is_admin ? ANS_FW_REG_ACQ : ANS_FW_REG_IOQ_CQES;
+        return fw_handle_64b_queue_reg(
+            fw, base_off, offset, is_write, width, val,
+            &fw->q[qid].guest_cq_pa, &fw->q[qid].pending_cq_lo,
+            &fw->q[qid].has_pending_cq_lo, 0ULL,
+            ANS_FW_QUEUE_DEPTH * sizeof(ans_fw_nvme_cqe_t), ops, ops_ctx);
     }
 
     if (offset == ANS_FW_REG_CC) {
         if (is_write) {
             fw->ctrl_cc = (uint32_t)*val;
+            if ((fw->ctrl_cc & 1u) == 0u) {
+                for (uint32_t qid = 0u; qid < ANS_FW_NUM_QUEUES; qid++) {
+                    fw->q[qid].has_pending_sq_lo = false;
+                    fw->q[qid].has_pending_cq_lo = false;
+                    fw->q[qid].has_pending_tcb_lo = false;
+                    fw->q[qid].cq_phase = 1u;
+                }
+            }
             if (ops && ops->hw_mmio_write) {
                 ops->hw_mmio_write(ops_ctx, offset, width, *val);
             }
+            return ANS_FW_MMIO_PASSTHROUGH;
+        }
+        if (ops && ops->hw_mmio_read) {
+            ops->hw_mmio_read(ops_ctx, offset, width, val);
+            fw->ctrl_cc = (uint32_t)*val;
             return ANS_FW_MMIO_PASSTHROUGH;
         }
         *val = fw->ctrl_cc;
@@ -2065,6 +2310,11 @@ ans_fw_mmio_result_t ans_fw_trap_mmio_page(ans_fw_state_t *fw,
             if (ops && ops->hw_mmio_write) {
                 ops->hw_mmio_write(ops_ctx, offset, width, *val);
             }
+            return ANS_FW_MMIO_PASSTHROUGH;
+        }
+        if (ops && ops->hw_mmio_read) {
+            ops->hw_mmio_read(ops_ctx, offset, width, val);
+            fw->ctrl_aqa = (uint32_t)*val;
             return ANS_FW_MMIO_PASSTHROUGH;
         }
         *val = fw->ctrl_aqa;
