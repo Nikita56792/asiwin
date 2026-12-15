@@ -1,0 +1,803 @@
+{
+  "schema_version": 1,
+  "project": "AsiWin Native Windows 11 ARM64 on Apple Silicon (M1 / M2 / M4 / M4 Max)",
+  "description": "Single Source of Truth (SSOT) for AsiWin cross-layer Platform ABI: SMCCC64 EL2 HVC registry, 64-bit hv_win_init feature flags, named boot profiles, ASIBOOT0 manifest/extension contracts, ASIWIN_EL2_VAULT metadata, and fixed EL2 MMIO/SPI allocations.",
+  "hvc_registry": [
+    {
+      "id": "0xC6000000",
+      "name": "WEL2_VERSION_ID",
+      "aliases": [
+        "ASI_WEL2_VERSION_ID"
+      ],
+      "subsystem": "el2_core",
+      "wave": "wave11",
+      "description": "Query EL2 AsiWin hypervisor version tag (WEL2)"
+    },
+    {
+      "id": "0xC6000004",
+      "name": "WEL2_CONSOLE_WRITE_ID",
+      "aliases": [],
+      "subsystem": "el2_console",
+      "wave": "wave11",
+      "description": "Write early UEFI/guest console characters to EL2 log"
+    },
+    {
+      "id": "0xC6000008",
+      "name": "WEL2_ANS_RESET_ID",
+      "aliases": [],
+      "subsystem": "ans2",
+      "wave": "wave11",
+      "description": "EL2 PMGR + RTKit ANS2 NVMe clean reset hypercall"
+    },
+    {
+      "id": "0xC6000009",
+      "name": "WEL2_DISPLAY_BRIGHTNESS_ID",
+      "aliases": [],
+      "subsystem": "display_backlight",
+      "wave": "wave11",
+      "description": "Query/set panel backlight brightness via EL2"
+    },
+    {
+      "id": "0xC600000A",
+      "name": "WEL2_KBD_BACKLIGHT_ID",
+      "aliases": [],
+      "subsystem": "kbd_backlight",
+      "wave": "wave11",
+      "description": "Query/set keyboard FPWM1 backlight level via EL2"
+    },
+    {
+      "id": "0xC600000B",
+      "name": "WEL2_AOP_MIC_CTRL_ID",
+      "aliases": [],
+      "subsystem": "aop_audio",
+      "wave": "wave11",
+      "description": "Control Apple AOP microphone / audio stream state"
+    },
+    {
+      "id": "0xC600000C",
+      "name": "WEL2_VLINK_WRITE",
+      "aliases": [
+        "WEL2_VLINK_WRITE_ID"
+      ],
+      "subsystem": "vlink",
+      "wave": "wave11",
+      "description": "Write up to 16 KiB guest buffer to EL2 USB-C VLink channel"
+    },
+    {
+      "id": "0xC600000D",
+      "name": "WEL2_VLINK_READ",
+      "aliases": [
+        "WEL2_VLINK_READ_ID"
+      ],
+      "subsystem": "vlink",
+      "wave": "wave11",
+      "description": "Read up to 16 KiB host payload from EL2 USB-C VLink channel"
+    },
+    {
+      "id": "0xC600000E",
+      "name": "WEL2_VLINK_STATUS",
+      "aliases": [
+        "WEL2_VLINK_STATUS_ID"
+      ],
+      "subsystem": "vlink",
+      "wave": "wave11",
+      "description": "Query EL2 USB-C VLink active/writable status and RX depth"
+    },
+    {
+      "id": "0xC6000010",
+      "name": "HV_WIN_HVC_VMID_QUERY",
+      "aliases": [],
+      "subsystem": "gpu_vmid",
+      "wave": "wave11",
+      "description": "Query AGX GPU UAT VMID broker capabilities (SMCCC64)"
+    },
+    {
+      "id": "0x86000010",
+      "name": "HV_WIN_HVC_VMID_QUERY_32",
+      "aliases": [],
+      "subsystem": "gpu_vmid",
+      "wave": "wave11",
+      "description": "Query AGX GPU UAT VMID broker capabilities (SMCCC32)"
+    },
+    {
+      "id": "0xC6000011",
+      "name": "HV_WIN_HVC_UAT_TLBI_ASID",
+      "aliases": [],
+      "subsystem": "gpu_vmid",
+      "wave": "wave11",
+      "description": "Lock-free EL2 GPU UAT TLBI by ASID (reserved VMID 0)"
+    },
+    {
+      "id": "0xC6000012",
+      "name": "HV_WIN_HVC_UAT_TLBI_VA",
+      "aliases": [],
+      "subsystem": "gpu_vmid",
+      "wave": "wave11",
+      "description": "Lock-free EL2 GPU UAT TLBI by VA (reserved VMID 0)"
+    },
+    {
+      "id": "0xC6000013",
+      "name": "HV_WIN_HVC_UAT_TLBI_ALL",
+      "aliases": [],
+      "subsystem": "gpu_vmid",
+      "wave": "wave11",
+      "description": "Lock-free EL2 GPU UAT TLBI global invalidate (reserved VMID 0)"
+    },
+    {
+      "id": "0xC6000020",
+      "name": "WEL2_PCIE_DART_MAP",
+      "aliases": [],
+      "subsystem": "pcie_dart",
+      "wave": "wave11",
+      "description": "Map guest physical DMA region into PCIe DART IOVA space"
+    },
+    {
+      "id": "0xC6000021",
+      "name": "WEL2_PCIE_DART_UNMAP",
+      "aliases": [],
+      "subsystem": "pcie_dart",
+      "wave": "wave11",
+      "description": "Unmap PCIe DART IOVA DMA region"
+    },
+    {
+      "id": "0xC6000022",
+      "name": "WEL2_PCIE_DART_INFO",
+      "aliases": [],
+      "subsystem": "pcie_dart",
+      "wave": "wave11",
+      "description": "Query PCIe DART translation mode, fault address, and stats"
+    },
+    {
+      "id": "0xC6000030",
+      "name": "HV_WIN_HVC_USB_RECYCLE",
+      "aliases": [
+        "WEL2_USB_RECYCLE_ID"
+      ],
+      "subsystem": "usb_xhci",
+      "wave": "wave11",
+      "description": "EL2-mediated USB-C DWC3 xHCI host port hot-plug recycle"
+    },
+    {
+      "id": "0xC6000031",
+      "name": "HV_WIN_HVC_USB_STATUS",
+      "aliases": [
+        "WEL2_USB_STATUS_ID"
+      ],
+      "subsystem": "usb_xhci",
+      "wave": "wave11",
+      "description": "Query EL2 USB-C DWC3 xHCI port handoff and tether status"
+    },
+    {
+      "id": "0xC6000034",
+      "name": "HV_WIN_HVC_AGX_INFO",
+      "aliases": [
+        "ASI_HV_WIN_HVC_AGX_INFO"
+      ],
+      "subsystem": "agx_gpu",
+      "wave": "wave11",
+      "description": "Query AGX WDDM AGG1 handoff info page and WB carveouts"
+    },
+    {
+      "id": "0xC6000035",
+      "name": "HV_WIN_HVC_AGX_PS_GFX",
+      "aliases": [
+        "ASI_HV_WIN_HVC_AGX_PS_GFX"
+      ],
+      "subsystem": "agx_gpu",
+      "wave": "wave11",
+      "description": "Safe EL2-mediated AGX ps_gfx power-state control"
+    },
+    {
+      "id": "0xC6000036",
+      "name": "HV_WIN_HVC_CAM_INFO",
+      "aliases": [
+        "APPLE_ISP_EL2_HVC_CAM_INFO"
+      ],
+      "subsystem": "camera_isp",
+      "wave": "wave11",
+      "description": "Query Apple ISP Camera CAM1 boot-segment handoff struct"
+    },
+    {
+      "id": "0xC6000037",
+      "name": "HV_WIN_HVC_SLEEP_CTRL",
+      "aliases": [],
+      "subsystem": "sleep_s0ix",
+      "wave": "wave11",
+      "description": "Modern Standby S0ix deep-WFI and wake-source coordination"
+    },
+    {
+      "id": "0xC6000038",
+      "name": "HV_WIN_HVC_TPM_NV",
+      "aliases": [
+        "ASI_TPM2_EL2_NV_HVC_ID"
+      ],
+      "subsystem": "ftpm",
+      "wave": "wave11",
+      "description": "EL2 CRB fTPM 2.0 persistent NV snapshot bridge (ATPM)"
+    },
+    {
+      "id": "0xC6000039",
+      "name": "HV_WIN_HVC_CAM_CTRL",
+      "aliases": [
+        "APPLE_ISP_EL2_HVC_CAM_CTRL"
+      ],
+      "subsystem": "camera_isp",
+      "wave": "wave11",
+      "exclusive_subsystem": "camera_isp",
+      "forbidden_aliases": [
+        "ASI_NVVARS_RUNTIME_HVC_ID"
+      ],
+      "description": "Camera ISP ONLY: safe EL2-mediated ISP PMGR/DAPF/quiesce control (NVRAM collision strictly forbidden)"
+    },
+    {
+      "id": "0xC600003A",
+      "name": "HV_WIN_HVC_PMC_FLOOR",
+      "aliases": [],
+      "subsystem": "pmc_clpc",
+      "wave": "wave11",
+      "description": "M4 T8132 PMC/CLPC DRAM bandwidth floor control"
+    },
+    {
+      "id": "0xC600003B",
+      "name": "HV_WIN_HVC_ANE_INFO",
+      "aliases": [
+        "APPLE_ANE_EL2_HVC_INFO"
+      ],
+      "subsystem": "ane",
+      "wave": "wave11",
+      "description": "Query Apple Neural Engine boot info and DART descriptors"
+    },
+    {
+      "id": "0xC600003C",
+      "name": "HV_WIN_HVC_ANE_CTRL",
+      "aliases": [
+        "APPLE_ANE_EL2_HVC_CTRL"
+      ],
+      "subsystem": "ane",
+      "wave": "wave11",
+      "description": "EL2-mediated Apple Neural Engine PMGR and DAPF control"
+    },
+    {
+      "id": "0xC6000040",
+      "name": "HV_WIN_HVC_NVRAM",
+      "aliases": [
+        "ASI_NVVARS_RUNTIME_HVC_ID"
+      ],
+      "subsystem": "nvram_auth",
+      "wave": "wave12",
+      "description": "EL2-private authenticated UEFI NVRAM store sealed to ASIWIN_EL2_VAULT"
+    },
+    {
+      "id": "0xC6000041",
+      "name": "HV_WIN_HVC_BLACKBOX",
+      "aliases": [],
+      "subsystem": "blackbox_ramoops",
+      "wave": "wave12",
+      "description": "4 MiB RAMOOPS crash-only outbound reader and wipe (zero inbound control)"
+    },
+    {
+      "id": "0xC6000042",
+      "name": "HV_WIN_HVC_BOOT_HEALTH",
+      "aliases": [],
+      "subsystem": "boot_health_ab",
+      "wave": "wave12",
+      "description": "A/B slot BOOT_HEALTHY confirmation and rollback telemetry"
+    },
+    {
+      "id": "0xC6000043",
+      "name": "HV_WIN_HVC_NV2_CTRL",
+      "aliases": [],
+      "subsystem": "nv2_nested",
+      "wave": "wave13",
+      "description": "Wave 13 FEAT_NV2 nested virtualization capability and status query"
+    }
+  ],
+  "hv_win_flags": {
+    "wave11_frozen_max_bit": 27,
+    "wave12_min_bit": 28,
+    "bits": [
+      {
+        "bit": 0,
+        "name": "HV_WIN_FLAG_PCIE",
+        "wave": "wave11",
+        "frozen": true,
+        "description": "Apple PCIe ECAM + DART + MSI passthrough"
+      },
+      {
+        "bit": 1,
+        "name": "HV_WIN_FLAG_XHCI",
+        "wave": "wave11",
+        "frozen": true,
+        "description": "DWC3 xHCI USB host passthrough"
+      },
+      {
+        "bit": 2,
+        "name": "HV_WIN_FLAG_ANS",
+        "wave": "wave11",
+        "frozen": true,
+        "description": "Apple ANS2 NVMe storage passthrough"
+      },
+      {
+        "bit": 3,
+        "name": "HV_WIN_FLAG_MTP",
+        "wave": "wave11",
+        "frozen": true,
+        "description": "DockChannel MTP HID keyboard/trackpad passthrough"
+      },
+      {
+        "bit": 4,
+        "name": "HV_WIN_FLAG_AGX",
+        "wave": "wave11",
+        "frozen": true,
+        "description": "AGX GPU MMIO + platform SPI 714"
+      },
+      {
+        "bit": 5,
+        "name": "HV_WIN_FLAG_TPM",
+        "wave": "wave11",
+        "frozen": true,
+        "description": "EL2 CRB fTPM 2.0 at 0x0F4000000"
+      },
+      {
+        "bit": 6,
+        "name": "HV_WIN_FLAG_TSO",
+        "wave": "wave11",
+        "frozen": true,
+        "description": "Apple Hardware TSO (M1/M2/M3)"
+      },
+      {
+        "bit": 7,
+        "name": "HV_WIN_FLAG_POWER",
+        "wave": "wave11",
+        "frozen": true,
+        "description": "PEP0 DVFS + SMC0 (+SRAM) + UCM0 MMIO"
+      },
+      {
+        "bit": 8,
+        "name": "HV_WIN_FLAG_AUDIO",
+        "wave": "wave11",
+        "frozen": true,
+        "description": "AUD0 (ADMAC / MCA / audio I2C) MMIO"
+      },
+      {
+        "bit": 9,
+        "name": "HV_WIN_FLAG_CAMERA",
+        "wave": "wave11",
+        "frozen": true,
+        "description": "CAM0 (Apple ISP) MMIO + SPI 715"
+      },
+      {
+        "bit": 10,
+        "name": "HV_WIN_FLAG_EXT_DP",
+        "wave": "wave11",
+        "frozen": true,
+        "description": "ATC1 (Port 1 ONLY) + DCPext MMIO"
+      },
+      {
+        "bit": 11,
+        "name": "HV_WIN_FLAG_STANDALONE",
+        "wave": "wave11",
+        "frozen": true,
+        "description": "Standalone cable-free ASIBOOT0 boot"
+      },
+      {
+        "bit": 12,
+        "name": "HV_WIN_FLAG_AGX_WDDM",
+        "wave": "wave11",
+        "frozen": true,
+        "description": "Phase-2 AGX WDDM InitData + WB carveouts + ps_gfx HVC"
+      },
+      {
+        "bit": 16,
+        "name": "HV_WIN_AWFL_AGX",
+        "wave": "wave11",
+        "frozen": true,
+        "description": "ACPI AWFL opt-in bit for AGX0"
+      },
+      {
+        "bit": 17,
+        "name": "HV_WIN_AWFL_POWER",
+        "wave": "wave11",
+        "frozen": true,
+        "description": "ACPI AWFL opt-in bit for PEP0/SMC0/UCM0"
+      },
+      {
+        "bit": 18,
+        "name": "HV_WIN_AWFL_AUDIO",
+        "wave": "wave11",
+        "frozen": true,
+        "description": "ACPI AWFL opt-in bit for AUD0"
+      },
+      {
+        "bit": 19,
+        "name": "HV_WIN_AWFL_CAMERA",
+        "wave": "wave11",
+        "frozen": true,
+        "description": "ACPI AWFL opt-in bit for CAM0"
+      },
+      {
+        "bit": 20,
+        "name": "HV_WIN_AWFL_EXT_DP",
+        "wave": "wave11",
+        "frozen": true,
+        "description": "ACPI AWFL opt-in bit for ATC1 external DP"
+      },
+      {
+        "bit": 21,
+        "name": "HV_WIN_AWFL_XHC0",
+        "wave": "wave11",
+        "frozen": true,
+        "description": "ACPI AWFL opt-in bit for XHC0 (Port 0 standalone)"
+      },
+      {
+        "bit": 22,
+        "name": "HV_WIN_FLAG_MEDIA",
+        "wave": "wave11",
+        "frozen": true,
+        "description": "Opt-in MED0 hardware media engines + SPI 719..721"
+      },
+      {
+        "bit": 23,
+        "name": "HV_WIN_FLAG_ANE",
+        "wave": "wave11",
+        "frozen": true,
+        "description": "Opt-in ANE0 Apple Neural Engine + dart-ane + SPI 722"
+      },
+      {
+        "bit": 24,
+        "name": "HV_WIN_FLAG_DCP",
+        "wave": "wave11",
+        "frozen": true,
+        "description": "Opt-in internal-panel DCP passthrough"
+      },
+      {
+        "bit": 25,
+        "name": "HV_WIN_FLAG_VGIC_DIRECT_ICC",
+        "wave": "wave11",
+        "frozen": true,
+        "description": "Opt-in zero-trap hardware ICH_LR vGIC fast-path"
+      },
+      {
+        "bit": 26,
+        "name": "HV_WIN_FLAG_NO_SMP",
+        "wave": "wave11",
+        "frozen": true,
+        "description": "Deny PSCI_CPU_ON for single-core UP bring-up/bisect"
+      },
+      {
+        "bit": 27,
+        "name": "HV_WIN_FLAG_TETHER_WDT",
+        "wave": "wave11",
+        "frozen": true,
+        "description": "Reserve highest secondary CPU as tethered WDT supervisor"
+      },
+      {
+        "bit": 28,
+        "name": "HV_WIN_FLAG_THIN_EL2_WX",
+        "wave": "wave12",
+        "frozen": false,
+        "description": "Thin-EL2 Stage-2 W^X guest kernel code protection"
+      },
+      {
+        "bit": 29,
+        "name": "HV_WIN_FLAG_NV2_NESTED",
+        "wave": "wave13",
+        "frozen": false,
+        "description": "Wave 13 Apple M4 FEAT_NV2 nested EL2 virtualization (VNCR_EL2 + Shadow S2 + ICH_LR mux)"
+      },
+      {
+        "bit": 30,
+        "name": "HV_WIN_FLAG_NV2_VBS",
+        "wave": "wave13",
+        "frozen": false,
+        "description": "Advertise nested EL2 VBS/HVCI/WSL2 capability (requires WHQL for HVCI)"
+      },
+      {
+        "bit": 31,
+        "name": "HV_WIN_FLAG_NVRAM_AUTH",
+        "wave": "wave12",
+        "frozen": false,
+        "description": "EL2-backed authenticated UEFI NVRAM via HVC 0xC6000040"
+      },
+      {
+        "bit": 32,
+        "name": "HV_WIN_FLAG_ANS_LBA_FIREWALL",
+        "wave": "wave12",
+        "frozen": false,
+        "description": "TOCTOU-safe ANS2 EL2 LBA-firewall + SART guest-RAM lockdown"
+      },
+      {
+        "bit": 33,
+        "name": "HV_WIN_FLAG_DMA_DART_LOCKDOWN",
+        "wave": "wave12",
+        "frozen": false,
+        "description": "USB & PCIe DART guest-RAM translation lockdown (replaces BYPASS_DART)"
+      },
+      {
+        "bit": 34,
+        "name": "HV_WIN_FLAG_BLACKBOX_RAMOOPS",
+        "wave": "wave12",
+        "frozen": false,
+        "description": "4 MiB RAMOOPS crash-only outbound flight recorder via HVC 0xC6000041"
+      }
+    ],
+    "reserved_wave11_bits": [
+      13,
+      14,
+      15
+    ],
+    "masks": {
+      "HV_WIN_FLAGS_DEFAULT_L4": "0x000000000000000F",
+      "HV_WIN_FLAGS_OPTIN_MMIO": "0x0000000000000780",
+      "HV_WIN_AWFL_OPTIN_MASK": "0x00000000001F0000",
+      "HV_WIN_FLAGS_WAVE11_FROZEN_MASK": "0x000000000FFFFFFF",
+      "HV_WIN_FLAGS_WAVE12_SECURITY_MASK": "0x0000000790000000",
+      "HV_WIN_FLAGS_WAVE13_NV2_MASK": "0x0000000060000000"
+    }
+  },
+  "boot_profiles": {
+    "wave11": {
+      "macro": "HV_WIN_BOOT_PROFILE_WAVE11",
+      "win_flags": "0x0000000001cf13bf",
+      "flag_names": [
+        "HV_WIN_FLAG_PCIE",
+        "HV_WIN_FLAG_XHCI",
+        "HV_WIN_FLAG_ANS",
+        "HV_WIN_FLAG_MTP",
+        "HV_WIN_FLAG_AGX",
+        "HV_WIN_FLAG_TPM",
+        "HV_WIN_FLAG_POWER",
+        "HV_WIN_FLAG_AUDIO",
+        "HV_WIN_FLAG_CAMERA",
+        "HV_WIN_FLAG_AGX_WDDM",
+        "HV_WIN_AWFL_AGX",
+        "HV_WIN_AWFL_POWER",
+        "HV_WIN_AWFL_AUDIO",
+        "HV_WIN_AWFL_CAMERA",
+        "HV_WIN_FLAG_MEDIA",
+        "HV_WIN_FLAG_ANE",
+        "HV_WIN_FLAG_DCP"
+      ],
+      "description": "Frozen Wave 11 baseline M4 production flags"
+    },
+    "wave11_direct_icc": {
+      "macro": "HV_WIN_BOOT_PROFILE_WAVE11_DIRECT_ICC",
+      "win_flags": "0x0000000003cf13bf",
+      "flag_names": [
+        "HV_WIN_FLAG_PCIE",
+        "HV_WIN_FLAG_XHCI",
+        "HV_WIN_FLAG_ANS",
+        "HV_WIN_FLAG_MTP",
+        "HV_WIN_FLAG_AGX",
+        "HV_WIN_FLAG_TPM",
+        "HV_WIN_FLAG_POWER",
+        "HV_WIN_FLAG_AUDIO",
+        "HV_WIN_FLAG_CAMERA",
+        "HV_WIN_FLAG_AGX_WDDM",
+        "HV_WIN_AWFL_AGX",
+        "HV_WIN_AWFL_POWER",
+        "HV_WIN_AWFL_AUDIO",
+        "HV_WIN_AWFL_CAMERA",
+        "HV_WIN_FLAG_MEDIA",
+        "HV_WIN_FLAG_ANE",
+        "HV_WIN_FLAG_DCP",
+        "HV_WIN_FLAG_VGIC_DIRECT_ICC"
+      ],
+      "description": "Frozen Wave 11 baseline + zero-trap hardware ICH_LR vGIC fast-path"
+    },
+    "wave12_gaming_wx": {
+      "macro": "HV_WIN_BOOT_PROFILE_WAVE12_GAMING_WX",
+      "win_flags": "0x0000000793cf13bf",
+      "flag_names": [
+        "HV_WIN_FLAG_PCIE",
+        "HV_WIN_FLAG_XHCI",
+        "HV_WIN_FLAG_ANS",
+        "HV_WIN_FLAG_MTP",
+        "HV_WIN_FLAG_AGX",
+        "HV_WIN_FLAG_TPM",
+        "HV_WIN_FLAG_POWER",
+        "HV_WIN_FLAG_AUDIO",
+        "HV_WIN_FLAG_CAMERA",
+        "HV_WIN_FLAG_AGX_WDDM",
+        "HV_WIN_AWFL_AGX",
+        "HV_WIN_AWFL_POWER",
+        "HV_WIN_AWFL_AUDIO",
+        "HV_WIN_AWFL_CAMERA",
+        "HV_WIN_FLAG_MEDIA",
+        "HV_WIN_FLAG_ANE",
+        "HV_WIN_FLAG_DCP",
+        "HV_WIN_FLAG_VGIC_DIRECT_ICC",
+        "HV_WIN_FLAG_THIN_EL2_WX",
+        "HV_WIN_FLAG_NVRAM_AUTH",
+        "HV_WIN_FLAG_ANS_LBA_FIREWALL",
+        "HV_WIN_FLAG_DMA_DART_LOCKDOWN",
+        "HV_WIN_FLAG_BLACKBOX_RAMOOPS"
+      ],
+      "description": "Profile A (Gaming / Performance): Wave 11 Direct ICC + Thin-EL2 W^X + Auth NVRAM + ANS LBA-firewall + DART lockdown + RAMOOPS"
+    },
+    "wave13_security_nv2": {
+      "macro": "HV_WIN_BOOT_PROFILE_WAVE13_SECURITY_NV2",
+      "win_flags": "0x00000007f3cf13bf",
+      "flag_names": [
+        "HV_WIN_FLAG_PCIE",
+        "HV_WIN_FLAG_XHCI",
+        "HV_WIN_FLAG_ANS",
+        "HV_WIN_FLAG_MTP",
+        "HV_WIN_FLAG_AGX",
+        "HV_WIN_FLAG_TPM",
+        "HV_WIN_FLAG_POWER",
+        "HV_WIN_FLAG_AUDIO",
+        "HV_WIN_FLAG_CAMERA",
+        "HV_WIN_FLAG_AGX_WDDM",
+        "HV_WIN_AWFL_AGX",
+        "HV_WIN_AWFL_POWER",
+        "HV_WIN_AWFL_AUDIO",
+        "HV_WIN_AWFL_CAMERA",
+        "HV_WIN_FLAG_MEDIA",
+        "HV_WIN_FLAG_ANE",
+        "HV_WIN_FLAG_DCP",
+        "HV_WIN_FLAG_VGIC_DIRECT_ICC",
+        "HV_WIN_FLAG_THIN_EL2_WX",
+        "HV_WIN_FLAG_NV2_NESTED",
+        "HV_WIN_FLAG_NV2_VBS",
+        "HV_WIN_FLAG_NVRAM_AUTH",
+        "HV_WIN_FLAG_ANS_LBA_FIREWALL",
+        "HV_WIN_FLAG_DMA_DART_LOCKDOWN",
+        "HV_WIN_FLAG_BLACKBOX_RAMOOPS"
+      ],
+      "description": "Profile B (Security + Dev): Profile A + Apple M4 FEAT_NV2 nested Hyper-V / VBS / HVCI / WSL2"
+    }
+  },
+  "asiboot0_manifest": {
+    "magic": "ASIBOOT0",
+    "format_version": 1,
+    "layout_version": 1,
+    "alignment_bytes": 16384,
+    "header_size": 160,
+    "header_crc32_offset": 80,
+    "explicit_win_flags_offset": 152,
+    "low16_flags_mask": "0x0000FFFF",
+    "manifest_flags": [
+      {
+        "bit": 0,
+        "name": "FLAG_DISPLAY_PHYSICAL",
+        "description": "Physical panel handoff"
+      },
+      {
+        "bit": 1,
+        "name": "FLAG_DISPLAY_VIRTUAL",
+        "description": "Virtual display framebuffer"
+      },
+      {
+        "bit": 2,
+        "name": "FLAG_DEBUG_UART",
+        "description": "Enable debug UART output"
+      },
+      {
+        "bit": 3,
+        "name": "FLAG_ED25519_SIG",
+        "description": "ASISIG00 Ed25519 signature extension present (low-16 bit 3)"
+      },
+      {
+        "bit": 4,
+        "name": "FLAG_AB_SLOT_META",
+        "description": "A/B slot metadata present in ASISIG00 extension (low-16 bit 4)"
+      },
+      {
+        "bit": 8,
+        "name": "FLAG_VMID1_ISOLATION",
+        "description": "Isolate guest UAT/Stage-2 VMIDs from VMID 0"
+      },
+      {
+        "bit": 9,
+        "name": "FLAG_PCIE_HANDOFF",
+        "description": "Enable PCIe root complex handoff"
+      },
+      {
+        "bit": 10,
+        "name": "FLAG_XHCI_HANDOFF",
+        "description": "Enable DWC3 xHCI handoff"
+      },
+      {
+        "bit": 11,
+        "name": "FLAG_BGRT_XZ",
+        "description": "BGRT BMP payload is XZ-compressed"
+      },
+      {
+        "bit": 12,
+        "name": "FLAG_XZ_PAYLOAD",
+        "description": "UEFI FD payload is XZ-compressed"
+      },
+      {
+        "bit": 13,
+        "name": "FLAG_MTP_FW",
+        "description": "MTPFW000 trackpad firmware extension present"
+      },
+      {
+        "bit": 14,
+        "name": "FLAG_MTP_XZ",
+        "description": "MTP firmware payload is XZ-compressed"
+      },
+      {
+        "bit": 15,
+        "name": "FLAG_BGRT_BMP",
+        "description": "BGRTBMP0 boot logo extension present"
+      }
+    ],
+    "extensions": {
+      "MTPFW000": {
+        "magic": "MTPFW000",
+        "size": 72,
+        "crc32_offset": 36,
+        "flag_name": "FLAG_MTP_FW",
+        "description": "MTP trackpad firmware payload extension"
+      },
+      "BGRTBMP0": {
+        "magic": "BGRTBMP0",
+        "size": 72,
+        "crc32_offset": 36,
+        "flag_name": "FLAG_BGRT_BMP",
+        "description": "ACPI 6.5 BGRT 24-bit BMP boot logo extension"
+      },
+      "ASISIG00": {
+        "magic": "ASISIG00",
+        "size": 160,
+        "flag_name": "FLAG_ED25519_SIG",
+        "description": "Ed25519 signature and A/B slot rollback metadata extension"
+      }
+    }
+  },
+  "el2_vault": {
+    "gpt_type_guid": "A51E1200-BA07-4F7D-8C2A-E127A0170001",
+    "volume_name": "ASIWIN_EL2_VAULT",
+    "size_bytes": 67108864,
+    "header_magic": "ASIVAULT",
+    "block_size_bytes": 4096,
+    "description": "EL2-private 64 MiB encrypted vault partition (sealed fTPM NV, Auth NVRAM, A/B slot state, Ed25519 keys)"
+  },
+  "fixed_mmio_and_spi": {
+    "mmio": {
+      "TPM0": {
+        "base": "0x0F4000000",
+        "size": "0x5000",
+        "control_area_offset": "0x40",
+        "data_buffer_offset": "0x80",
+        "data_buffer_size": "0xF80",
+        "reserved_end": "0x0F4008000",
+        "description": "EL2 CRB fTPM 2.0 MMIO window (5 localities)"
+      },
+      "SENR": {
+        "base": "0x0F4008000",
+        "size": "0x1000",
+        "stage2_page_size": "0x4000",
+        "wave11_registers": {
+          "THERM_CAP_PCT": "0x68",
+          "STANDBY_FLOOR": "0x6C",
+          "SENR_CAPS": "0x70",
+          "SENR_CAP_CPPC_OWNS_THERM_STANDBY": "0x1"
+        },
+        "description": "EL2 Unified Sensor/Control page (disjoint from TPM0, shares 16 KiB S2 page with CPPC)"
+      },
+      "CPPC": {
+        "base": "0x0F4009000",
+        "size": "0x1000",
+        "cpu_stride": "0x40",
+        "description": "EL2 ACPI 6.5 CPPC v3 per-CPU frequency feedback page"
+      },
+      "VUART0": {
+        "base": "0x0F400C000",
+        "size": "0x1000",
+        "description": "EL2 Virtual ARM PL011 UART0 MMIO page"
+      }
+    },
+    "spi": {
+      "AGX0_SPI": 714,
+      "CAM0_SPI": 715,
+      "GED0_SPI": 716,
+      "VUART0_SPI": 717
+    },
+    "gpu_vmid": {
+      "agx_uat_tlbi_reserved_vmid": 0
+    }
+  }
+}

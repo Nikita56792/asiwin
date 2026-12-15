@@ -4,21 +4,25 @@ High-Assurance Specification & Cross-Layer Contract Verifier (Tier 0 Gate)
 for Native Windows 11 ARM64 on Apple Silicon (M1 / M2 / M4 / M4 Max).
 
 Zero external dependencies (Python 3 stdlib only).
-Reads specs/hardware_contracts.json as Single Source of Truth (SSOT) and
-enforces 18 real cross-layer contracts across INF, Kernel C, AGX KMD<->ICD ABI,
-ACPI multi-SoC profiles, EL2 m1n1, bringup scripts, Visual Studio solution,
-WDK signed manifest, and protected reference paths.
+Reads specs/hardware_contracts.json & specs/platform_abi.json as Single Source
+of Truth (SSOT) and enforces 23 real cross-layer contracts across INF, Kernel C,
+AGX KMD<->ICD ABI, ACPI multi-SoC profiles, EL2 m1n1, bringup scripts, Visual
+Studio solution, WDK signed manifest, protected reference paths, Platform ABI
+HVC registry & codegen sync, UEFI TPM2/Secure Boot wiring, Wave 12 EL2 security
+& A/B contracts, and Wave 13 FEAT_NV2 coexistence invariants.
 
 Usage:
     python3 tools/verify_specs.py          # Human-readable summary (exit 0/1)
     python3 tools/verify_specs.py --json   # Machine-readable JSON output
     python3 tools/verify_specs.py --verify-image-sha  # Also SHA-256 hash 701 MiB winram.img
+    python3 tools/verify_specs.py --m1n1-patch patches/m1n1/asiwin-el2-hypervisor.patch
 """
 from __future__ import annotations
 
 import argparse
 import ast
 import hashlib
+import importlib.util
 import json
 import os
 import re
@@ -31,6 +35,8 @@ from typing import Any
 
 W11_ROOT = Path(__file__).resolve().parent.parent
 SPEC_PATH = W11_ROOT / "specs" / "hardware_contracts.json"
+PLATFORM_ABI_PATH = W11_ROOT / "specs" / "platform_abi.json"
+DEFAULT_M1N1_PATCH = W11_ROOT / "patches" / "m1n1" / "asiwin-el2-hypervisor.patch"
 
 
 @dataclass
@@ -54,6 +60,8 @@ _RE_C_COMMENTS_AND_STRINGS = re.compile(
 )
 _RE_C_COMMENTS_ONLY = re.compile(r'//[^\n]*|/\*.*?\*/', re.DOTALL)
 _PY_AST_CACHE: dict[Path, tuple[str, ast.AST]] = {}
+_M1N1_PATCH_CACHE: dict[Path, dict[str, str]] = {}
+_M1N1_PATCH_ADDED_CACHE: dict[Path, dict[str, list[tuple[int, str]]]] = {}
 
 
 def _get_python_ast(path: Path) -> tuple[str, ast.AST]:
@@ -74,6 +82,108 @@ def strip_c_comments_and_strings(src: str) -> str:
 def strip_c_comments_only(src: str) -> str:
     """Remove C block and line comments while keeping string literals."""
     return _RE_C_COMMENTS_ONLY.sub(" ", src)
+
+
+def strip_c_comments_preserve_lines(src: str) -> str:
+    """Remove C block and line comments while preserving newline line numbering."""
+    def _repl(m: re.Match[str]) -> str:
+        tok = m.group(0)
+        return "\n" * tok.count("\n")
+    return _RE_C_COMMENTS_ONLY.sub(_repl, src)
+
+
+def _parse_m1n1_patch_files(patch_path: Path) -> dict[str, str]:
+    """Extract reconstructed post-patch file contents from a unified git diff."""
+    resolved = patch_path.resolve()
+    cached = _M1N1_PATCH_CACHE.get(resolved)
+    if cached is not None:
+        return cached
+    files: dict[str, str] = {}
+    cur_file: str | None = None
+    buf: list[str] = []
+    in_hunk = False
+    for line in patch_path.read_text(encoding="utf-8", errors="replace").splitlines():
+        if line.startswith("diff --git "):
+            if cur_file is not None:
+                files[cur_file] = "\n".join(buf)
+            m = re.match(r"diff --git a/(\S+) b/(\S+)", line)
+            cur_file = m.group(2) if m else None
+            buf = []
+            in_hunk = False
+        elif line.startswith("@@ "):
+            in_hunk = True
+        elif in_hunk:
+            if line.startswith("+") and not line.startswith("+++ "):
+                buf.append(line[1:])
+            elif line.startswith(" "):
+                buf.append(line[1:])
+    if cur_file is not None:
+        files[cur_file] = "\n".join(buf)
+    _M1N1_PATCH_CACHE[resolved] = files
+    return files
+
+
+def _parse_m1n1_patch_added_lines(patch_path: Path) -> dict[str, list[tuple[int, str]]]:
+    """Return {b_path: [(patch_line_no, added_line_text), ...]} for all '+' lines in a git diff."""
+    resolved = patch_path.resolve()
+    cached = _M1N1_PATCH_ADDED_CACHE.get(resolved)
+    if cached is not None:
+        return cached
+    added: dict[str, list[tuple[int, str]]] = {}
+    cur_file: str | None = None
+    in_hunk = False
+    for lineno, line in enumerate(patch_path.read_text(encoding="utf-8", errors="replace").splitlines(), 1):
+        if line.startswith("diff --git "):
+            m = re.match(r"diff --git a/(\S+) b/(\S+)", line)
+            cur_file = m.group(2) if m else None
+            in_hunk = False
+        elif line.startswith("@@ "):
+            in_hunk = True
+        elif in_hunk and cur_file is not None:
+            if line.startswith("+") and not line.startswith("+++ "):
+                added.setdefault(cur_file, []).append((lineno, line[1:]))
+    _M1N1_PATCH_ADDED_CACHE[resolved] = added
+    return added
+
+
+def _load_m1n1_source(
+    live_path: Path,
+    patch_rel_path: str,
+    *,
+    m1n1_patch_override: str | None = None,
+    require_external: bool = False,
+) -> tuple[str | None, str, list[str], list[str]]:
+    """Load an m1n1 source file from live /Volumes/w11-dev or fallback patch.
+
+    Resolution order:
+      1. Explicit --m1n1-patch override -> read from that patch file.
+      2. Live file exists on disk (e.g. /Volumes/w11-dev mounted) -> read live file.
+      3. /Volumes/w11-dev mounted or --require-external -> error on missing live file.
+      4. Auto-fallback to patches/m1n1/asiwin-el2-hypervisor.patch when unmounted.
+    """
+    if m1n1_patch_override:
+        patch_p = resolve_repo_path(m1n1_patch_override)
+        if not patch_p.is_file():
+            return None, "", [f"m1n1 patch missing at {patch_p}"], []
+        pfiles = _parse_m1n1_patch_files(patch_p)
+        content = pfiles.get(patch_rel_path)
+        if content is None:
+            return None, "", [f"{patch_rel_path} not found in m1n1 patch {patch_p}"], []
+        return content, f"patch:{patch_p.name}", [], []
+
+    if live_path.is_file():
+        return live_path.read_text(encoding="utf-8", errors="replace"), "live", [], []
+
+    if _external_dev_mounted() or require_external:
+        return None, "", [f"m1n1 {live_path.name} missing at {live_path}"], []
+
+    if DEFAULT_M1N1_PATCH.is_file():
+        pfiles = _parse_m1n1_patch_files(DEFAULT_M1N1_PATCH)
+        content = pfiles.get(patch_rel_path)
+        if content is not None:
+            return content, f"patch:{DEFAULT_M1N1_PATCH.name}", [], []
+
+    return None, "", [], [f"/Volumes/w11-dev unmounted; skipped live check of {live_path}"]
 
 
 def parse_inf(path: Path) -> dict[str, list[str]]:
@@ -816,30 +926,63 @@ def check_10_windows_update_boot_guard(spec: dict[str, Any]) -> CheckResult:
     )
 
 
-def check_11_m1n1_xhci_port0_protection(spec: dict[str, Any], *, require_external: bool = False) -> CheckResult:
+def check_11_m1n1_xhci_port0_protection(
+    spec: dict[str, Any],
+    *,
+    require_external: bool = False,
+    m1n1_patch_override: str | None = None,
+) -> CheckResult:
     cfg = spec["safety_and_self_healing_invariants"]["m1n1_xhci_port0_protection"]
     p = resolve_repo_path(cfg["file"])
-    errors: list[str] = []
-    warnings: list[str] = []
-    if not p.is_file():
-        # If /Volumes/w11-dev is not mounted, warn unless --require-external; if mounted, fail!
-        if _external_dev_mounted() or require_external:
-            errors.append(f"m1n1 hv_win_xhci.c missing at {p}")
-        else:
-            warnings.append(f"/Volumes/w11-dev unmounted; skipped live check of {p}")
-    else:
-        txt = strip_c_comments_only(p.read_text(encoding="utf-8", errors="replace"))
-        for pat in cfg["required_patterns"]:
-            if not re.search(pat, txt):
-                errors.append(f"hv_win_xhci.c missing Port 0 tether protection pattern: {pat}")
+    raw_src, src_lbl, errors, warnings = _load_m1n1_source(
+        p,
+        "src/hv/hv_win_xhci.c",
+        m1n1_patch_override=m1n1_patch_override,
+        require_external=require_external,
+    )
+    if raw_src is not None:
+        txt = strip_c_comments_only(raw_src)
         for pat in cfg["forbidden_patterns"]:
             if re.search(pat, txt):
                 errors.append(f"hv_win_xhci.c regression: forbidden pattern matched: {pat}")
+
+        missing_legacy = [pat for pat in cfg["required_patterns"] if not re.search(pat, txt)]
+        if missing_legacy:
+            # Wave 11 / M4 refactored Port 0 tether protection into hv_win_xhci_compute_skip_mask()
+            # in hv_win.h while preserving fail-closed return 1u and dynamic uartproxy_iodev masking.
+            has_refactored_call = (
+                bool(re.search(r"uartproxy_iodev\s*>=\s*IODEV_USB0", txt))
+                and bool(re.search(r"\bu32\s+skip_mask\s*=\s*hv_win_xhci_compute_skip_mask\s*\(", txt))
+            )
+            hv_h_live = p.parent / "hv_win.h"
+            hv_h_raw, _, hv_h_errs, _ = _load_m1n1_source(
+                hv_h_live,
+                "src/hv/hv_win.h",
+                m1n1_patch_override=m1n1_patch_override,
+                require_external=require_external,
+            )
+            helper_ok = False
+            if has_refactored_call and hv_h_raw is not None and not hv_h_errs:
+                hv_h_clean = strip_c_comments_only(hv_h_raw)
+                helper_body = extract_c_function_body(hv_h_clean, "hv_win_xhci_compute_skip_mask")
+                if helper_body is not None:
+                    helper_ok = (
+                        bool(re.search(r"return\s*\(\s*1u\s*<<\s*\(u32\)\s*tether_port_idx\s*\)\s*;", helper_body))
+                        and bool(re.search(r"return\s+1u\s*;", helper_body))
+                    )
+            if not helper_ok:
+                for pat in missing_legacy:
+                    errors.append(f"hv_win_xhci.c missing Port 0 tether protection pattern: {pat}")
+    src_note = f" ({src_lbl})" if src_lbl and src_lbl != "live" else ""
     return CheckResult(
         check_id="m1n1_xhci_port0_protection",
         title="EL2 m1n1 xHCI Port 0 Tether Protection (skip_mask=1u + Dynamic uartproxy)",
         ok=not errors,
-        summary="Port 0 skip_mask=1u & dynamic uartproxy_iodev mask verified" if not warnings else warnings[0],
+        summary=(
+            f"Port 0 skip_mask=1u & dynamic uartproxy_iodev mask verified{src_note}"
+            if not warnings
+            else warnings[0]
+        ),
         errors=errors,
         warnings=warnings,
     )
@@ -1346,7 +1489,12 @@ def check_15_wdk_manifest_and_protected_paths(
     )
 
 
-def check_16_acpi_el2_irq_msi_parity(spec: dict[str, Any], *, require_external: bool = False) -> CheckResult:
+def check_16_acpi_el2_irq_msi_parity(
+    spec: dict[str, Any],
+    *,
+    require_external: bool = False,
+    m1n1_patch_override: str | None = None,
+) -> CheckResult:
     cfg = spec["acpi_soc_contracts"]
     prof_path = resolve_repo_path(cfg["profiles_source"])
     hdr_path = resolve_repo_path(cfg["header_source"])
@@ -1370,15 +1518,19 @@ def check_16_acpi_el2_irq_msi_parity(spec: dict[str, Any], *, require_external: 
 
     # 1. Verify ASI_GIC_PLAT_AGX0_SPI == 714 and ASI_GIC_PLAT_CAM0_SPI == 715 match EL2 hv_win_msi.h
     el2_macros: dict[str, int] | None = None
-    if el2_msi_path.is_file():
-        el2_txt = strip_c_comments_only(el2_msi_path.read_text(encoding="utf-8", errors="replace"))
+    el2_raw, el2_src_lbl, el2_errs, el2_warns = _load_m1n1_source(
+        el2_msi_path,
+        "src/hv/hv_win_msi.h",
+        m1n1_patch_override=m1n1_patch_override,
+        require_external=require_external,
+    )
+    errors.extend(el2_errs)
+    warnings.extend(el2_warns)
+    if el2_raw is not None:
+        el2_txt = strip_c_comments_only(el2_raw)
         el2_macros = {}
         for m in re.finditer(r"#define\s+([A-Z0-9_]+)\s+(0x[0-9A-Fa-f]+|\d+)[uUlL]*\b", el2_txt):
             el2_macros[m.group(1)] = int(m.group(2), 0)
-    elif _external_dev_mounted() or require_external:
-        errors.append(f"EL2 hv_win_msi.h missing at {el2_msi_path}")
-    else:
-        warnings.append(f"/Volumes/w11-dev unmounted; skipped live EL2 check of {el2_msi_path}")
 
     parity_labels: list[str] = []
     for dev_key, pspec in parity_cfg.items():
@@ -1515,7 +1667,14 @@ def check_16_acpi_el2_irq_msi_parity(spec: dict[str, Any], *, require_external: 
             errors.append(f"Expected ACPI SoC profile missing from profiles.c: {exp_p}")
 
     parity_str = ", ".join(parity_labels)
-    el2_note = "matched EL2 hv_win_msi.h" if el2_macros is not None else "EL2 skipped (/Volumes/w11-dev unmounted)"
+    if el2_macros is not None:
+        el2_note = (
+            "matched EL2 hv_win_msi.h"
+            if el2_src_lbl == "live"
+            else f"matched EL2 hv_win_msi.h via {el2_src_lbl}"
+        )
+    else:
+        el2_note = "EL2 skipped (/Volumes/w11-dev unmounted)"
     return CheckResult(
         check_id="acpi_el2_irq_msi_parity",
         title="ACPI <-> EL2 Platform SPI Parity & Zero MSI-Window IRQ Overlap",
@@ -1526,20 +1685,28 @@ def check_16_acpi_el2_irq_msi_parity(spec: dict[str, Any], *, require_external: 
     )
 
 
-def check_17_s0ix_and_port0_tether_invariants(spec: dict[str, Any], *, require_external: bool = False) -> CheckResult:
+def check_17_s0ix_and_port0_tether_invariants(
+    spec: dict[str, Any],
+    *,
+    require_external: bool = False,
+    m1n1_patch_override: str | None = None,
+) -> CheckResult:
     cfg = spec["safety_and_self_healing_invariants"]["s0ix_and_port0_tether_invariants"]
     errors: list[str] = []
     warnings: list[str] = []
 
     # 1. EL2 hv_win_psci.c: hw_system_quiesce() calls hv_win_xhci_suspend_soft() and NOT hv_win_xhci_quiesce()
     psci_path = resolve_repo_path(cfg["hv_win_psci_source"])
-    if not psci_path.is_file():
-        if _external_dev_mounted() or require_external:
-            errors.append(f"hv_win_psci.c missing at {psci_path}")
-        else:
-            warnings.append(f"/Volumes/w11-dev unmounted; skipped {psci_path}")
-    else:
-        psci_clean = strip_c_comments_only(psci_path.read_text(encoding="utf-8", errors="replace"))
+    psci_raw, _, psci_errs, psci_warns = _load_m1n1_source(
+        psci_path,
+        "src/hv/hv_win_psci.c",
+        m1n1_patch_override=m1n1_patch_override,
+        require_external=require_external,
+    )
+    errors.extend(psci_errs)
+    warnings.extend(psci_warns)
+    if psci_raw is not None:
+        psci_clean = strip_c_comments_only(psci_raw)
         q_fn = cfg["psci_quiesce_function"]
         q_body = extract_c_function_body(psci_clean, q_fn)
         if q_body is None:
@@ -1554,13 +1721,16 @@ def check_17_s0ix_and_port0_tether_invariants(spec: dict[str, Any], *, require_e
 
     # 2. EL2 hv_win.h: opt-in Stage-2 MMIO flags (POWER/AUDIO/CAMERA/EXT_DP) & Port 0 addr guard
     hv_h_path = resolve_repo_path(cfg["hv_win_header"])
-    if not hv_h_path.is_file():
-        if _external_dev_mounted() or require_external:
-            errors.append(f"hv_win.h missing at {hv_h_path}")
-        else:
-            warnings.append(f"/Volumes/w11-dev unmounted; skipped {hv_h_path}")
-    else:
-        hv_h_clean = strip_c_comments_only(hv_h_path.read_text(encoding="utf-8", errors="replace"))
+    hv_h_raw, _, hv_h_errs, hv_h_warns = _load_m1n1_source(
+        hv_h_path,
+        "src/hv/hv_win.h",
+        m1n1_patch_override=m1n1_patch_override,
+        require_external=require_external,
+    )
+    errors.extend(hv_h_errs)
+    warnings.extend(hv_h_warns)
+    if hv_h_raw is not None:
+        hv_h_clean = strip_c_comments_only(hv_h_raw)
         for sym in cfg["hv_win_required_symbols"]:
             if not re.search(rf"\b{re.escape(sym)}\b", hv_h_clean):
                 errors.append(f"hv_win.h missing required symbol: {sym}")
@@ -1630,7 +1800,12 @@ def check_17_s0ix_and_port0_tether_invariants(spec: dict[str, Any], *, require_e
     )
 
 
-def check_18_smbios_spb_and_ftpm_hello_contracts(spec: dict[str, Any], *, require_external: bool = False) -> CheckResult:
+def check_18_smbios_spb_and_ftpm_hello_contracts(
+    spec: dict[str, Any],
+    *,
+    require_external: bool = False,
+    m1n1_patch_override: str | None = None,
+) -> CheckResult:
     cfg = spec["safety_and_self_healing_invariants"]["smbios_spb_and_ftpm_hello_contracts"]
     errors: list[str] = []
     warnings: list[str] = []
@@ -1668,13 +1843,16 @@ def check_18_smbios_spb_and_ftpm_hello_contracts(spec: dict[str, Any], *, requir
     # 2. EL2 hv_win_tpm.c: implements Windows Hello PIN commands (CreatePrimary, ReadPublic, NV_ReadPublic, StartAuthSession, EvictControl)
     tpm_path = resolve_repo_path(cfg["hv_win_tpm_source"])
     tpm_cmds: dict[str, str] = cfg["tpm_hello_commands"]
-    if not tpm_path.is_file():
-        if _external_dev_mounted() or require_external:
-            errors.append(f"hv_win_tpm.c missing at {tpm_path}")
-        else:
-            warnings.append(f"/Volumes/w11-dev unmounted; skipped {tpm_path}")
-    else:
-        tpm_clean = strip_c_comments_only(tpm_path.read_text(encoding="utf-8", errors="replace"))
+    tpm_raw, _, tpm_errs, tpm_warns = _load_m1n1_source(
+        tpm_path,
+        "src/hv/hv_win_tpm.c",
+        m1n1_patch_override=m1n1_patch_override,
+        require_external=require_external,
+    )
+    errors.extend(tpm_errs)
+    warnings.extend(tpm_warns)
+    if tpm_raw is not None:
+        tpm_clean = strip_c_comments_only(tpm_raw)
         proc_body = extract_c_function_body(tpm_clean, "tpm_process_command")
         cap_m = re.search(r"k_tpm_commands\s*\[\s*\]\s*=\s*\{(.*?)\}\s*;", tpm_clean, re.DOTALL)
         cap_body = cap_m.group(1) if cap_m else ""
@@ -1721,6 +1899,776 @@ def check_18_smbios_spb_and_ftpm_hello_contracts(spec: dict[str, Any], *, requir
 
 
 # ---------------------------------------------------------------------------
+# Wave 12 / 13 Platform ABI & Security Anti-Regression Checks (Checks 19-23)
+# ---------------------------------------------------------------------------
+
+_RE_HVC_HEX_DEFINE = re.compile(
+    r"^\s*#\s*define\s+([A-Za-z_][A-Za-z0-9_]*)\s+"
+    r"(?:\(\s*)*(?:\([A-Za-z_][A-Za-z0-9_\s]*\)\s*)*"
+    r"(0x(?:[Cc]|8)60000[0-9A-Fa-f]{2})[uUlL]*\b"
+)
+_RE_HVC_SYM_DEFINE = re.compile(
+    r"^\s*#\s*define\s+([A-Za-z_][A-Za-z0-9_]*)\s+([A-Za-z_][A-Za-z0-9_]*)\s*$"
+)
+_RE_EL2_FPU = re.compile(r"\b(float|double)\b")
+_RE_EL2_BANNED_CALLS = re.compile(r"\b(gets|strcpy|strcat|sprintf|vsprintf)\s*\(")
+_RE_EL2_MALLOC = re.compile(r"\b(malloc|calloc|realloc)\s*\(")
+
+
+def _load_gen_platform_abi_module() -> Any:
+    gen_path = Path(__file__).resolve().parent / "gen_platform_abi.py"
+    spec = importlib.util.spec_from_file_location("_asiwin_gen_platform_abi", gen_path)
+    if spec is None or spec.loader is None:
+        raise ImportError(f"Could not load {gen_path}")
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod
+
+
+def _eval_simple_int_ast(node: ast.AST, env: dict[str, int]) -> int | None:
+    if isinstance(node, ast.Constant) and isinstance(node.value, int) and not isinstance(node.value, bool):
+        return int(node.value)
+    if isinstance(node, ast.Name):
+        return env.get(node.id)
+    if isinstance(node, ast.UnaryOp):
+        v = _eval_simple_int_ast(node.operand, env)
+        if v is None:
+            return None
+        if isinstance(node.op, ast.Invert):
+            return ~v
+        if isinstance(node.op, ast.USub):
+            return -v
+        if isinstance(node.op, ast.UAdd):
+            return +v
+        return None
+    if isinstance(node, ast.BinOp):
+        lval = _eval_simple_int_ast(node.left, env)
+        rval = _eval_simple_int_ast(node.right, env)
+        if lval is None or rval is None:
+            return None
+        if isinstance(node.op, ast.LShift):
+            return lval << rval
+        if isinstance(node.op, ast.RShift):
+            return lval >> rval
+        if isinstance(node.op, ast.BitOr):
+            return lval | rval
+        if isinstance(node.op, ast.BitAnd):
+            return lval & rval
+        if isinstance(node.op, ast.BitXor):
+            return lval ^ rval
+        if isinstance(node.op, ast.Add):
+            return lval + rval
+        if isinstance(node.op, ast.Sub):
+            return lval - rval
+        if isinstance(node.op, ast.Mult):
+            return lval * rval
+    return None
+
+
+def _is_el2_test_path(path: Path, el2_root: Path) -> bool:
+    rel_parts = [p.lower() for p in path.relative_to(el2_root).parts]
+    if any(part in ("tests", "test", "build") for part in rel_parts[:-1]):
+        return True
+    name_low = path.name.lower()
+    return name_low.startswith("test_") or name_low.endswith("_test.c") or name_low.endswith("_test.h")
+
+
+def _find_el2_module_files(el2_root: Path, mod_name: str) -> tuple[list[Path], list[Path]]:
+    """Find non-test .c and .h files belonging to a named EL2 security module."""
+    c_files: list[Path] = []
+    h_files: list[Path] = []
+    if not el2_root.is_dir():
+        return c_files, h_files
+    mod_low = mod_name.lower()
+    for p in sorted(el2_root.rglob("*")):
+        if not p.is_file() or p.suffix not in (".c", ".h"):
+            continue
+        if _is_el2_test_path(p, el2_root):
+            continue
+        rel_parts = [part.lower() for part in p.relative_to(el2_root).parts]
+        in_mod_dir = any(part == mod_low for part in rel_parts[:-1])
+        stem_match = mod_low in p.stem.lower()
+        if in_mod_dir or stem_match:
+            if p.suffix == ".c":
+                c_files.append(p)
+            else:
+                h_files.append(p)
+    return c_files, h_files
+
+
+def check_19_hvc_registry_collision_and_parity(
+    *,
+    platform_abi_path: Path | None = None,
+    scan_roots: list[Path] | None = None,
+    m1n1_patch_path: Path | None = None,
+) -> CheckResult:
+    abi_path = platform_abi_path if platform_abi_path is not None else PLATFORM_ABI_PATH
+    errors: list[str] = []
+    warnings: list[str] = []
+
+    if not abi_path.is_file():
+        return CheckResult(
+            "hvc_registry_collision_and_parity",
+            "Platform ABI HVC Registry Collision & Cross-Layer Parity (0xC6000000..0xC6000043)",
+            False,
+            errors=[f"Missing platform ABI spec: {abi_path}"],
+        )
+
+    abi = json.loads(abi_path.read_text(encoding="utf-8"))
+    registry = abi.get("hvc_registry", [])
+    by_id: dict[int, dict[str, Any]] = {}
+    macro_to_id: dict[str, int] = {}
+    allowed_macros_by_id: dict[int, set[str]] = {}
+
+    for entry in registry:
+        hvc_id = int(str(entry["id"]), 0)
+        name = str(entry["name"])
+        aliases = [str(a) for a in entry.get("aliases", [])]
+        if hvc_id in by_id:
+            errors.append(
+                f"platform_abi.json duplicate HVC ID 0x{hvc_id:08X}: {by_id[hvc_id]['name']} vs {name}"
+            )
+            continue
+        by_id[hvc_id] = entry
+        allowed: set[str] = {name, *aliases}
+        allowed_macros_by_id[hvc_id] = allowed
+        for sym in allowed:
+            if sym in macro_to_id:
+                errors.append(
+                    f"platform_abi.json duplicate macro {sym}: 0x{macro_to_id[sym]:08X} vs 0x{hvc_id:08X}"
+                )
+            macro_to_id[sym] = hvc_id
+
+    # Enforce 0xC6000039 Camera ISP exclusivity and 0xC6000040 NVRAM allocation
+    cam_entry = by_id.get(0xC6000039)
+    if cam_entry is None or cam_entry.get("name") != "HV_WIN_HVC_CAM_CTRL" or cam_entry.get("subsystem") != "camera_isp":
+        errors.append("platform_abi.json: 0xC6000039 must be exclusively HV_WIN_HVC_CAM_CTRL [camera_isp]")
+    elif "ASI_NVVARS_RUNTIME_HVC_ID" in allowed_macros_by_id.get(0xC6000039, set()):
+        errors.append("platform_abi.json: 0xC6000039 MUST NOT allow ASI_NVVARS_RUNTIME_HVC_ID")
+
+    nvram_entry = by_id.get(0xC6000040)
+    if nvram_entry is None or nvram_entry.get("name") != "HV_WIN_HVC_NVRAM":
+        errors.append("platform_abi.json: 0xC6000040 must be HV_WIN_HVC_NVRAM")
+    elif "ASI_NVVARS_RUNTIME_HVC_ID" not in allowed_macros_by_id.get(0xC6000040, set()):
+        errors.append("platform_abi.json: 0xC6000040 must register alias ASI_NVVARS_RUNTIME_HVC_ID")
+
+    for req_id in (0x86000010, 0xC6000040, 0xC6000041, 0xC6000042, 0xC6000043):
+        if req_id not in by_id:
+            errors.append(f"platform_abi.json missing required HVC ID 0x{req_id:08X}")
+
+    def _inspect_lines(lines: list[tuple[int, str]], file_label: str) -> int:
+        found = 0
+        for lineno, line in lines:
+            m_hex = _RE_HVC_HEX_DEFINE.match(line)
+            if m_hex:
+                found += 1
+                macro = m_hex.group(1)
+                hvc_id = int(m_hex.group(2), 16)
+                loc = f"{file_label}:{lineno}"
+                if hvc_id not in by_id:
+                    errors.append(f"Unregistered vendor HVC ID 0x{hvc_id:08X} ({macro}) at {loc}")
+                    continue
+                owner = by_id[hvc_id]
+                if macro not in allowed_macros_by_id[hvc_id]:
+                    if macro in macro_to_id:
+                        expected_id = macro_to_id[macro]
+                        other = by_id[expected_id]
+                        errors.append(
+                            f"HVC ID collision on 0x{hvc_id:08X} (owned by {owner['name']} [{owner['subsystem']}]): "
+                            f"{macro} belongs to 0x{expected_id:08X} ({other['name']} [{other['subsystem']}]) at {loc}"
+                        )
+                    else:
+                        errors.append(
+                            f"Unregistered HVC macro {macro} = 0x{hvc_id:08X} "
+                            f"(slot owned by {owner['name']} [{owner['subsystem']}]) at {loc}"
+                        )
+                continue
+
+            m_sym = _RE_HVC_SYM_DEFINE.match(line)
+            if m_sym:
+                lhs, rhs = m_sym.group(1), m_sym.group(2)
+                if lhs in macro_to_id and rhs in macro_to_id and macro_to_id[lhs] != macro_to_id[rhs]:
+                    lid, rid = macro_to_id[lhs], macro_to_id[rhs]
+                    errors.append(
+                        f"Symbolic HVC collision at {file_label}:{lineno}: {lhs} (0x{lid:08X} [{by_id[lid]['subsystem']}]) "
+                        f"aliased to {rhs} (0x{rid:08X} [{by_id[rid]['subsystem']}])"
+                    )
+        return found
+
+    roots = (
+        scan_roots
+        if scan_roots is not None
+        else [
+            W11_ROOT / "firmware",
+            W11_ROOT / "drivers",
+            W11_ROOT / "hypervisor" / "el2_security",
+        ]
+    )
+    patch_p = m1n1_patch_path if m1n1_patch_path is not None else DEFAULT_M1N1_PATCH
+
+    files_scanned = 0
+    defines_checked = 0
+    for root in roots:
+        if not root.is_dir():
+            continue
+        for src_p in sorted(root.rglob("*")):
+            if not src_p.is_file() or src_p.suffix not in (".c", ".h"):
+                continue
+            files_scanned += 1
+            raw = src_p.read_text(encoding="utf-8", errors="replace")
+            clean = strip_c_comments_preserve_lines(raw)
+            try:
+                label = src_p.relative_to(W11_ROOT).as_posix()
+            except ValueError:
+                label = str(src_p)
+            numbered = list(enumerate(clean.splitlines(), 1))
+            defines_checked += _inspect_lines(numbered, label)
+
+    if patch_p is not None and patch_p.is_file():
+        added_map = _parse_m1n1_patch_added_lines(patch_p)
+        try:
+            patch_lbl = patch_p.relative_to(W11_ROOT).as_posix()
+        except ValueError:
+            patch_lbl = patch_p.name
+        for b_path, added_lines in sorted(added_map.items()):
+            if not b_path.endswith((".c", ".h")):
+                continue
+            files_scanned += 1
+            cleaned_added = [(ln, strip_c_comments_only(txt)) for ln, txt in added_lines]
+            defines_checked += _inspect_lines(cleaned_added, f"{patch_lbl}:{b_path}")
+
+    return CheckResult(
+        check_id="hvc_registry_collision_and_parity",
+        title="Platform ABI HVC Registry Collision & Cross-Layer Parity (0xC6000000..0xC6000043)",
+        ok=not errors,
+        summary=(
+            f"{len(by_id)} registered HVCs, {defines_checked} #define sites verified across "
+            f"{files_scanned} C/H & m1n1 patch files (0 collisions, 0 unregistered IDs)"
+        ),
+        errors=errors,
+        warnings=warnings,
+    )
+
+
+def check_20_platform_abi_codegen_sync(
+    *,
+    platform_abi_path: Path | None = None,
+    repo_root: Path | None = None,
+) -> CheckResult:
+    abi_path = platform_abi_path if platform_abi_path is not None else PLATFORM_ABI_PATH
+    root = repo_root if repo_root is not None else W11_ROOT
+    try:
+        gen_mod = _load_gen_platform_abi_module()
+        ok, errors = gen_mod.check_targets(spec_path=abi_path, repo_root=root)
+        target_count = len(gen_mod.ALL_TARGETS)
+    except Exception as exc:
+        ok = False
+        errors = [f"gen_platform_abi in-process check failed: {exc}"]
+        target_count = 4
+
+    return CheckResult(
+        check_id="platform_abi_codegen_sync",
+        title="Platform ABI Single-Source Codegen Sync (UEFI / WDK / EL2 / Python)",
+        ok=ok,
+        summary=f"{target_count}/{target_count} generated ABI targets in sync with platform_abi.json (0 drift, 0 FPU/banned tokens)",
+        errors=errors,
+    )
+
+
+def _parse_dsc_components(dsc_text: str) -> set[str]:
+    in_comp = False
+    brace_depth = 0
+    infs: set[str] = set()
+    for raw in dsc_text.splitlines():
+        line = raw.split("#", 1)[0].strip()
+        if not line:
+            continue
+        if line.startswith("["):
+            in_comp = line.lower().startswith("[components")
+            brace_depth = 0
+            continue
+        if not in_comp or line.startswith("!"):
+            continue
+        if brace_depth == 0:
+            m = re.match(r"^([^\s{|]+\.inf)\b", line)
+            if m:
+                infs.add(m.group(1))
+        brace_depth += line.count("{") - line.count("}")
+    return infs
+
+
+def _parse_fdf_components_and_apriori(fdf_text: str) -> tuple[set[str], list[str], bool]:
+    infs: set[str] = set()
+    apriori_infs: list[str] = []
+    has_apriori_dxe = False
+    in_apriori = False
+    apriori_depth = 0
+
+    for raw in fdf_text.splitlines():
+        line = raw.split("#", 1)[0].strip()
+        if not line or line.startswith("!"):
+            continue
+        if not in_apriori and re.match(r"^APRIORI\s+DXE\b", line, re.IGNORECASE):
+            has_apriori_dxe = True
+            in_apriori = True
+            apriori_depth = line.count("{") - line.count("}")
+            if apriori_depth <= 0 and "{" in line and "}" in line:
+                in_apriori = False
+            continue
+        if in_apriori:
+            if apriori_depth == 0 and "{" in line:
+                apriori_depth += line.count("{") - line.count("}")
+                continue
+            m = re.match(r"^INF\s+(?:[A-Za-z0-9_]+\s*=\s*\S+\s+)*(\S+\.inf)\b", line)
+            if m:
+                apriori_infs.append(m.group(1))
+            apriori_depth += line.count("{") - line.count("}")
+            if apriori_depth <= 0:
+                in_apriori = False
+            continue
+
+        m = re.match(r"^INF\s+(?:[A-Za-z0-9_]+\s*=\s*\S+\s+)*(\S+\.inf)\b", line)
+        if m:
+            infs.add(m.group(1))
+    return infs, apriori_infs, has_apriori_dxe
+
+
+def _extract_dsc_pcd_max_auth_var_size(dsc_text: str) -> int | None:
+    """Return effective PcdMaxAuthVariableSize when SECURE_BOOT_ENABLE == TRUE."""
+    cond_stack: list[tuple[str, bool]] = []
+    effective: int | None = None
+    for raw in dsc_text.splitlines():
+        line = raw.split("#", 1)[0].strip()
+        if not line:
+            continue
+        if line.startswith("!if"):
+            if "SECURE_BOOT_ENABLE" in line:
+                active = "== TRUE" in line or "!= FALSE" in line
+                cond_stack.append(("sb", active))
+            else:
+                cond_stack.append(("other", True))
+            continue
+        if line.startswith("!elseif"):
+            if cond_stack:
+                kind, _ = cond_stack[-1]
+                if kind == "sb":
+                    cond_stack[-1] = ("sb", "== TRUE" in line)
+            continue
+        if line.startswith("!else"):
+            if cond_stack:
+                kind, prev = cond_stack[-1]
+                if kind == "sb":
+                    cond_stack[-1] = ("sb", not prev)
+            continue
+        if line.startswith("!endif"):
+            if cond_stack:
+                cond_stack.pop()
+            continue
+        if all(active for _, active in cond_stack):
+            m = re.search(r"PcdMaxAuthVariableSize\s*\|\s*(0x[0-9A-Fa-f]+|\d+)", line)
+            if m:
+                effective = int(m.group(1), 0)
+    return effective
+
+
+def check_21_uefi_tpm2_and_secure_boot_wiring(
+    *,
+    firmware_root: Path | None = None,
+) -> CheckResult:
+    fw_root = firmware_root if firmware_root is not None else (W11_ROOT / "firmware" / "AsiWinPkg")
+    dsc_path = fw_root / "AsiWinPkg.dsc"
+    fdf_path = fw_root / "AsiWinPkg.fdf"
+    nvvars_hdr = fw_root / "Drivers" / "AsiWinNvVarsDxe" / "AsiWinNvVarsFormat.h"
+    tpm_cfg_dir = fw_root / "Drivers" / "AsiWinTpm2ConfigDxe"
+    errors: list[str] = []
+
+    for label, p in [("AsiWinPkg.dsc", dsc_path), ("AsiWinPkg.fdf", fdf_path)]:
+        if not p.is_file():
+            errors.append(f"Missing {label} at {p}")
+    if errors:
+        return CheckResult(
+            "uefi_tpm2_and_secure_boot_wiring",
+            "UEFI TPM2, Secure Boot DSC<->FDF Parity, APRIORI DXE & NVRAM HVC Wiring",
+            False,
+            errors=errors,
+        )
+
+    dsc_txt = dsc_path.read_text(encoding="utf-8", errors="replace")
+    fdf_txt = fdf_path.read_text(encoding="utf-8", errors="replace")
+
+    # 1. DSC <-> FDF component parity + EnrollFromDefaultKeysApp.inf
+    dsc_infs = _parse_dsc_components(dsc_txt)
+    fdf_infs, apriori_infs, has_apriori_dxe = _parse_fdf_components_and_apriori(fdf_txt)
+
+    for missing in sorted(dsc_infs - fdf_infs):
+        errors.append(f"DSC<->FDF parity drift: {missing} is in AsiWinPkg.dsc but missing from AsiWinPkg.fdf")
+    for extra in sorted(fdf_infs - dsc_infs):
+        errors.append(f"DSC<->FDF parity drift: {extra} is in AsiWinPkg.fdf but missing from AsiWinPkg.dsc")
+
+    enroll_inf = "SecurityPkg/EnrollFromDefaultKeysApp/EnrollFromDefaultKeysApp.inf"
+    if enroll_inf not in dsc_infs:
+        errors.append(f"AsiWinPkg.dsc missing {enroll_inf}")
+    if enroll_inf not in fdf_infs:
+        errors.append(f"AsiWinPkg.fdf missing {enroll_inf}")
+
+    # 2. AsiWinTpm2ConfigDxe sets PcdTpmBaseAddress & PcdTpmInstanceGuid before Tcg2Dxe in APRIORI DXE
+    tpm_cfg_inf = "AsiWinPkg/Drivers/AsiWinTpm2ConfigDxe/AsiWinTpm2ConfigDxe.inf"
+    tcg2_inf = "SecurityPkg/Tcg/Tcg2Dxe/Tcg2Dxe.inf"
+    if tpm_cfg_inf not in dsc_infs:
+        errors.append(f"AsiWinPkg.dsc missing {tpm_cfg_inf}")
+    if tpm_cfg_inf not in fdf_infs:
+        errors.append(f"AsiWinPkg.fdf missing {tpm_cfg_inf}")
+    if not has_apriori_dxe:
+        errors.append("AsiWinPkg.fdf missing `APRIORI DXE { ... }` block for early AsiWinTpm2ConfigDxe dispatch")
+    elif tpm_cfg_inf not in apriori_infs:
+        errors.append(f"AsiWinPkg.fdf APRIORI DXE missing {tpm_cfg_inf}")
+    elif tcg2_inf in apriori_infs and apriori_infs.index(tpm_cfg_inf) >= apriori_infs.index(tcg2_inf):
+        errors.append(f"AsiWinPkg.fdf APRIORI DXE must place {tpm_cfg_inf} strictly BEFORE {tcg2_inf}")
+
+    if not tpm_cfg_dir.is_dir():
+        errors.append(f"Missing AsiWinTpm2ConfigDxe driver directory at {tpm_cfg_dir}")
+    else:
+        c_sources = sorted(tpm_cfg_dir.glob("*.c"))
+        if not c_sources:
+            errors.append(f"AsiWinTpm2ConfigDxe has no .c implementation in {tpm_cfg_dir}")
+        else:
+            combined_c = "\n".join(
+                strip_c_comments_only(p.read_text(encoding="utf-8", errors="replace")) for p in c_sources
+            )
+            if not re.search(r"(?:Lib)?PcdSet(?:Ex)?64S?\s*\(\s*PcdTpmBaseAddress\b", combined_c):
+                errors.append("AsiWinTpm2ConfigDxe does not set PcdTpmBaseAddress via PcdSet64/PcdSet64S")
+            if not re.search(r"(?:Lib)?PcdSet(?:Ex)?PtrS?\s*\(\s*PcdTpmInstanceGuid\b", combined_c):
+                errors.append("AsiWinTpm2ConfigDxe does not set PcdTpmInstanceGuid via PcdSetPtr/PcdSetPtrS")
+
+    # 3. PcdMaxAuthVariableSize >= 0x10000 (required for Microsoft UEFI dbx > 32 KiB)
+    max_auth_sz = _extract_dsc_pcd_max_auth_var_size(dsc_txt)
+    if max_auth_sz is None:
+        errors.append("AsiWinPkg.dsc missing PcdMaxAuthVariableSize")
+    elif max_auth_sz < 0x10000:
+        errors.append(
+            f"AsiWinPkg.dsc PcdMaxAuthVariableSize=0x{max_auth_sz:X} < 0x10000 (too small for UEFI dbx)"
+        )
+
+    # 4. ASI_NVVARS_RUNTIME_HVC_ID == 0xC6000040ULL
+    if not nvvars_hdr.is_file():
+        errors.append(f"Missing {nvvars_hdr}")
+    else:
+        nv_clean = strip_c_comments_only(nvvars_hdr.read_text(encoding="utf-8", errors="replace"))
+        m_nv = re.search(
+            r"#\s*define\s+ASI_NVVARS_RUNTIME_HVC_ID\s+\(?\s*(0x[0-9A-Fa-f]+|[A-Za-z_][A-Za-z0-9_]*)[uUlL]*",
+            nv_clean,
+        )
+        if not m_nv:
+            errors.append("AsiWinNvVarsFormat.h missing #define ASI_NVVARS_RUNTIME_HVC_ID")
+        else:
+            tok = m_nv.group(1)
+            if tok == "HV_WIN_HVC_NVRAM":
+                nv_id = 0xC6000040
+            else:
+                try:
+                    nv_id = int(tok, 0)
+                except ValueError:
+                    nv_id = -1
+            if nv_id != 0xC6000040:
+                errors.append(
+                    f"AsiWinNvVarsFormat.h ASI_NVVARS_RUNTIME_HVC_ID={tok} != 0xC6000040ULL (must not collide with 0xC6000039 CAM_CTRL)"
+                )
+
+    return CheckResult(
+        check_id="uefi_tpm2_and_secure_boot_wiring",
+        title="UEFI TPM2, Secure Boot DSC<->FDF Parity, APRIORI DXE & NVRAM HVC Wiring",
+        ok=not errors,
+        summary=(
+            f"DSC<->FDF parity ({len(dsc_infs)} INFs incl. EnrollFromDefaultKeysApp), "
+            f"AsiWinTpm2ConfigDxe in APRIORI DXE, PcdMaxAuthVariableSize=0x{max_auth_sz or 0:X}, "
+            f"ASI_NVVARS_RUNTIME_HVC_ID=0xC6000040ULL"
+        ),
+        errors=errors,
+    )
+
+
+def check_22_wave12_security_and_ab_contracts(
+    *,
+    repo_root: Path | None = None,
+) -> CheckResult:
+    root = repo_root if repo_root is not None else W11_ROOT
+    el2_root = root / "hypervisor" / "el2_security"
+    pack_path = root / "hypervisor" / "pack_boot_bin.py"
+    abi_path = root / "specs" / "platform_abi.json"
+    errors: list[str] = []
+
+    required_modules = (
+        "ans_firewall",
+        "vault",
+        "dma_wx",
+        "ftpm_bitlocker",
+        "nvram_auth",
+        "blackbox_ab",
+    )
+
+    # 1. Wave 12 EL2 modules exist and pass zero-FPU / zero-banned / zero-malloc safety scan
+    found_mods = 0
+    if not el2_root.is_dir():
+        errors.append(f"Missing Wave 12 EL2 security directory: {el2_root}")
+    else:
+        for mod in required_modules:
+            c_files, _ = _find_el2_module_files(el2_root, mod)
+            if not c_files:
+                errors.append(f"Wave 12 EL2 module '{mod}' missing .c implementation under hypervisor/el2_security/")
+            else:
+                found_mods += 1
+
+        el2_files_scanned = 0
+        for src_p in sorted(el2_root.rglob("*")):
+            if not src_p.is_file() or src_p.suffix not in (".c", ".h"):
+                continue
+            if _is_el2_test_path(src_p, el2_root):
+                continue
+            el2_files_scanned += 1
+            clean = strip_c_comments_and_strings(src_p.read_text(encoding="utf-8", errors="replace"))
+            rel = src_p.relative_to(root).as_posix()
+            fpu_hits = sorted(set(_RE_EL2_FPU.findall(clean)))
+            if fpu_hits:
+                errors.append(f"EL2 FPU violation ({', '.join(fpu_hits)}) in {rel}")
+            ban_hits = sorted(set(_RE_EL2_BANNED_CALLS.findall(clean)))
+            if ban_hits:
+                errors.append(f"EL2 banned unsafe C call ({', '.join(ban_hits)}) in {rel}")
+            heap_hits = sorted(set(_RE_EL2_MALLOC.findall(clean)))
+            if heap_hits:
+                errors.append(f"EL2 forbidden heap allocation ({', '.join(heap_hits)}) in {rel}")
+
+    # 2. pack_boot_bin.py preserves Wave 11 flags (0x01cf13bf/0x03cf13bf) and low-16-only ASISIG00 bits
+    if not pack_path.is_file():
+        errors.append(f"Missing {pack_path}")
+    else:
+        p_src = pack_path.read_text(encoding="utf-8", errors="replace")
+        try:
+            p_tree = ast.parse(p_src, filename=str(pack_path))
+        except SyntaxError as exc:
+            errors.append(f"SyntaxError in hypervisor/pack_boot_bin.py: {exc}")
+        else:
+            # Pre-seed env with generated Python ABI constants if present so imported symbols resolve
+            env: dict[str, int] = {}
+            abi_py = root / "hypervisor" / "asiwin_platform_abi_gen.py"
+            if abi_py.is_file():
+                try:
+                    abi_tree = ast.parse(abi_py.read_text(encoding="utf-8", errors="replace"))
+                    for node in abi_tree.body:
+                        if isinstance(node, ast.AnnAssign) and isinstance(node.target, ast.Name) and node.value is not None:
+                            v = _eval_simple_int_ast(node.value, env)
+                            if v is not None:
+                                env[node.target.id] = v
+                except SyntaxError:
+                    pass
+
+            flag_consts: dict[str, int] = {}
+            int_literals: set[int] = set()
+            has_asisig00 = "ASISIG00" in p_src or "ASIBOOT0_EXT_ASISIG00_MAGIC" in p_src
+            imports_abi_profiles = "BOOT_PROFILES" in p_src and "asiwin_platform_abi_gen" in p_src
+
+            for node in p_tree.body:
+                if isinstance(node, ast.ImportFrom):
+                    for alias in node.names:
+                        bound = alias.asname or alias.name
+                        if alias.name in env:
+                            env[bound] = env[alias.name]
+                            if bound.startswith("FLAG_"):
+                                flag_consts[bound] = env[bound]
+                    continue
+                target_name: str | None = None
+                val_node: ast.AST | None = None
+                if isinstance(node, ast.Assign) and len(node.targets) == 1 and isinstance(node.targets[0], ast.Name):
+                    target_name = node.targets[0].id
+                    val_node = node.value
+                elif isinstance(node, ast.AnnAssign) and isinstance(node.target, ast.Name):
+                    target_name = node.target.id
+                    val_node = node.value
+                if target_name and val_node is not None:
+                    v = _eval_simple_int_ast(val_node, env)
+                    if v is not None:
+                        env[target_name] = v
+                        if target_name.startswith("FLAG_"):
+                            flag_consts[target_name] = v
+
+            for node in ast.walk(p_tree):
+                if isinstance(node, ast.Constant) and isinstance(node.value, int) and not isinstance(node.value, bool):
+                    int_literals.add(int(node.value))
+
+            if env.get("MANIFEST_SIZE") != 160:
+                errors.append(f"pack_boot_bin.py MANIFEST_SIZE={env.get('MANIFEST_SIZE')!r} != 160")
+
+            for fname, fval in sorted(flag_consts.items()):
+                if (fval & 0xFFFF0000) != 0:
+                    errors.append(
+                        f"pack_boot_bin.py manifest flag {fname}=0x{fval:08X} violates low-16-only contract ([31:16] != 0)"
+                    )
+
+            if not has_asisig00:
+                errors.append("pack_boot_bin.py missing ASISIG00 signature extension support")
+            if "FLAG_ED25519_SIG" not in flag_consts:
+                errors.append("pack_boot_bin.py missing low-16 FLAG_ED25519_SIG manifest flag")
+            elif flag_consts["FLAG_ED25519_SIG"] != (1 << 3):
+                errors.append(
+                    f"pack_boot_bin.py FLAG_ED25519_SIG=0x{flag_consts['FLAG_ED25519_SIG']:X} != 0x8 (1<<3)"
+                )
+
+            has_w11_base = (0x01CF13BF in int_literals) or imports_abi_profiles or ("BOOT_PROFILE_WAVE11" in p_src)
+            has_w11_icc = (0x03CF13BF in int_literals) or imports_abi_profiles or ("BOOT_PROFILE_WAVE11_DIRECT_ICC" in p_src)
+            if not has_w11_base or not has_w11_icc:
+                errors.append(
+                    "pack_boot_bin.py must preserve Wave 11 boot profile flags (0x01cf13bf and 0x03cf13bf)"
+                )
+
+    # 3. HV_WIN_FLAG_THIN_EL2_WX..BLACKBOX_RAMOOPS bits >= 28 non-overlapping
+    if not abi_path.is_file():
+        errors.append(f"Missing {abi_path}")
+    else:
+        abi = json.loads(abi_path.read_text(encoding="utf-8"))
+        bits_map = {e["name"]: int(e["bit"]) for e in abi.get("hv_win_flags", {}).get("bits", [])}
+        wave12_13_expected = {
+            "HV_WIN_FLAG_THIN_EL2_WX": 28,
+            "HV_WIN_FLAG_NV2_NESTED": 29,
+            "HV_WIN_FLAG_NV2_VBS": 30,
+            "HV_WIN_FLAG_NVRAM_AUTH": 31,
+            "HV_WIN_FLAG_ANS_LBA_FIREWALL": 32,
+            "HV_WIN_FLAG_DMA_DART_LOCKDOWN": 33,
+            "HV_WIN_FLAG_BLACKBOX_RAMOOPS": 34,
+        }
+        seen_new_bits: set[int] = set()
+        for name, exp_bit in wave12_13_expected.items():
+            actual_bit = bits_map.get(name)
+            if actual_bit is None:
+                errors.append(f"platform_abi.json missing flag {name}")
+                continue
+            if actual_bit < 28 or actual_bit != exp_bit:
+                errors.append(f"platform_abi.json flag {name} bit={actual_bit} != expected {exp_bit} (>= 28)")
+            if actual_bit in seen_new_bits:
+                errors.append(f"platform_abi.json overlapping Wave 12/13 flag bit {actual_bit} ({name})")
+            seen_new_bits.add(actual_bit)
+
+        # Ensure Wave 11 bits 0..27 never collide with Wave 12/13 bits
+        for e in abi.get("hv_win_flags", {}).get("bits", []):
+            if e.get("wave") == "wave11" and int(e["bit"]) in seen_new_bits:
+                errors.append(f"Wave 11 flag {e['name']} collides with Wave 12/13 bit {e['bit']}")
+
+    return CheckResult(
+        check_id="wave12_security_and_ab_contracts",
+        title="Wave 12 EL2 Security Modules (Zero FPU/malloc), ASISIG00 Low-16 & Flag Isolation",
+        ok=not errors,
+        summary=(
+            f"{found_mods}/{len(required_modules)} Wave 12 EL2 modules verified (0 FPU/banned/malloc), "
+            f"pack_boot_bin Wave 11 + ASISIG00 low-16 intact, flags bits 28..34 non-overlapping"
+        ),
+        errors=errors,
+    )
+
+
+def check_23_wave13_nv2_coexistence_invariants(
+    spec: dict[str, Any],
+    *,
+    repo_root: Path | None = None,
+) -> CheckResult:
+    root = repo_root if repo_root is not None else W11_ROOT
+    el2_root = root / "hypervisor" / "el2_security"
+    abi_path = root / "specs" / "platform_abi.json"
+    ps1_path = root / "tools" / "wdk_build" / "harden_windows_update.ps1"
+    errors: list[str] = []
+
+    # 1. Platform ABI reserves VMID 0 for AGX UAT TLBI
+    if abi_path.is_file():
+        abi = json.loads(abi_path.read_text(encoding="utf-8"))
+        vmid0 = abi.get("fixed_mmio_and_spi", {}).get("gpu_vmid", {}).get("agx_uat_tlbi_reserved_vmid")
+        if vmid0 != 0:
+            errors.append(f"platform_abi.json agx_uat_tlbi_reserved_vmid={vmid0!r} != 0")
+    else:
+        errors.append(f"Missing {abi_path}")
+
+    # 2. Wave 13 nv2_nested module exists with zero FPU / zero banned calls / zero malloc
+    c_files, h_files = _find_el2_module_files(el2_root, "nv2_nested")
+    if not c_files:
+        errors.append("Wave 13 EL2 module 'nv2_nested' missing .c implementation under hypervisor/el2_security/")
+    else:
+        combined_clean_parts: list[str] = []
+        for src_p in c_files + h_files:
+            raw = src_p.read_text(encoding="utf-8", errors="replace")
+            clean_no_str = strip_c_comments_and_strings(raw)
+            clean_keep_str = strip_c_comments_only(raw)
+            combined_clean_parts.append(clean_keep_str)
+            rel = src_p.relative_to(root).as_posix()
+            fpu_hits = sorted(set(_RE_EL2_FPU.findall(clean_no_str)))
+            if fpu_hits:
+                errors.append(f"Wave 13 nv2_nested FPU violation ({', '.join(fpu_hits)}) in {rel}")
+            ban_hits = sorted(set(_RE_EL2_BANNED_CALLS.findall(clean_no_str)))
+            if ban_hits:
+                errors.append(f"Wave 13 nv2_nested banned C call ({', '.join(ban_hits)}) in {rel}")
+            heap_hits = sorted(set(_RE_EL2_MALLOC.findall(clean_no_str)))
+            if heap_hits:
+                errors.append(f"Wave 13 nv2_nested forbidden heap call ({', '.join(heap_hits)}) in {rel}")
+
+        combined = "\n".join(combined_clean_parts)
+
+        # 3. VMID 0 strictly reserved for AGX UAT TLBI
+        has_vmid0_guard = bool(
+            re.search(
+                r"(?i)(vmid\s*==\s*0|vmid\s*!=\s*0|vmid\s*<\s*1|vmid\s*>=\s*1|"
+                r"VMID(?:_L2)?_MIN\s*\(?\s*[12]|VMID_GPU_UAT\s*\(?\s*0|"
+                r"RESERVED_VMID|VMID_RESERVED|AGX_RESERVED_VMID|"
+                r"VMID_AGX|vmid_bitmap\s*\|=\s*1)",
+                combined,
+            )
+        )
+        if not has_vmid0_guard:
+            errors.append(
+                "Wave 13 nv2_nested missing explicit VMID 0 reservation guard (VMID 0 strictly reserved for AGX UAT TLBI)"
+            )
+
+        # 4. 16 KiB host granule + 4 KiB sub-page W^X handling
+        has_16k = bool(re.search(r"(?i)(0x4000\b|16384\b|16K|GRANULE_16K|PAGE_SIZE_16K)", combined))
+        has_4k_subpage = bool(re.search(r"(?i)(0x1000\b|4096\b|4K|subpage|sub_page)", combined))
+        has_wx_handling = bool(re.search(r"(?i)(w_x|wx|s2ap|xn|exec|flip)", combined))
+        if not has_16k:
+            errors.append("Wave 13 nv2_nested missing 16 KiB host Stage-2 granule handling")
+        if not has_4k_subpage:
+            errors.append("Wave 13 nv2_nested missing 4 KiB sub-page tracking")
+        if not has_wx_handling:
+            errors.append("Wave 13 nv2_nested missing sub-page W^X permission handling")
+
+    # 5. harden_windows_update.ps1 supports -BootProfile while preserving Check 10 defaults
+    if not ps1_path.is_file():
+        errors.append(f"Missing {ps1_path}")
+    else:
+        ps_txt = ps1_path.read_text(encoding="utf-8", errors="replace")
+        m_param = re.search(r"\bparam\s*\((.*?)\n\)", ps_txt, re.DOTALL)
+        param_block = m_param.group(1) if m_param else ""
+        m_bp = re.search(r"\$BootProfile\s*(?:=\s*[\"']([^\"']+)[\"'])?", param_block)
+        if not m_bp:
+            errors.append("harden_windows_update.ps1 missing -BootProfile parameter")
+        else:
+            default_bp = (m_bp.group(1) or "").strip()
+            if not default_bp:
+                errors.append("harden_windows_update.ps1 -BootProfile must have an explicit safe default")
+            elif "nv2" in default_bp.lower() or "vbs" in default_bp.lower():
+                errors.append(
+                    f"harden_windows_update.ps1 -BootProfile default {default_bp!r} violates Check 10 safe default (must default to Gaming/Thin-EL2, not NV2/VBS)"
+                )
+        if not re.search(r"(?i)(SecurityDevNV2|security_nv2|wave13_security_nv2)", ps_txt):
+            errors.append("harden_windows_update.ps1 -BootProfile missing opt-in Wave 13 NV2 profile branch")
+
+        wu_cfg = spec.get("safety_and_self_healing_invariants", {}).get("windows_update_boot_guard", {})
+        for tok in wu_cfg.get("required_tokens", []):
+            if tok not in ps_txt:
+                errors.append(f"harden_windows_update.ps1 lost Check 10 default guard token: {tok}")
+
+    return CheckResult(
+        check_id="wave13_nv2_coexistence_invariants",
+        title="Wave 13 FEAT_NV2 Coexistence (VMID 0 AGX Reserve, 16K/4K W^X, -BootProfile)",
+        ok=not errors,
+        summary="nv2_nested zero-FPU/malloc, VMID 0 AGX reservation, 16K/4K sub-page W^X, and harden_windows_update -BootProfile verified",
+        errors=errors,
+    )
+
+
+# ---------------------------------------------------------------------------
 # Runner
 # ---------------------------------------------------------------------------
 
@@ -1730,9 +2678,11 @@ def run_all(
     wdk_manifest_override: str | None = None,
     require_external: bool = False,
     strict_manifest: bool = False,
+    m1n1_patch_override: str | None = None,
 ) -> tuple[bool, list[CheckResult], float]:
     t_total = time.monotonic()
     spec = json.loads(SPEC_PATH.read_text(encoding="utf-8"))
+    patch_p = resolve_repo_path(m1n1_patch_override) if m1n1_patch_override else DEFAULT_M1N1_PATCH
 
     runners = [
         lambda: check_01_spec_schema_integrity(spec),
@@ -1745,7 +2695,9 @@ def run_all(
         lambda: check_08_apple_power_pep_440f8_guard(spec),
         lambda: check_09_apple_agx_tdr_self_healing(spec),
         lambda: check_10_windows_update_boot_guard(spec),
-        lambda: check_11_m1n1_xhci_port0_protection(spec, require_external=require_external),
+        lambda: check_11_m1n1_xhci_port0_protection(
+            spec, require_external=require_external, m1n1_patch_override=m1n1_patch_override
+        ),
         lambda: check_12_bringup_pmu_zero_write_guard(spec),
         lambda: check_13_acpi_soc_mmio_irq_and_inf_match(spec),
         lambda: check_14_sln_and_vcxproj_sync(spec),
@@ -1756,9 +2708,20 @@ def run_all(
             require_external=require_external,
             strict_manifest=strict_manifest,
         ),
-        lambda: check_16_acpi_el2_irq_msi_parity(spec, require_external=require_external),
-        lambda: check_17_s0ix_and_port0_tether_invariants(spec, require_external=require_external),
-        lambda: check_18_smbios_spb_and_ftpm_hello_contracts(spec, require_external=require_external),
+        lambda: check_16_acpi_el2_irq_msi_parity(
+            spec, require_external=require_external, m1n1_patch_override=m1n1_patch_override
+        ),
+        lambda: check_17_s0ix_and_port0_tether_invariants(
+            spec, require_external=require_external, m1n1_patch_override=m1n1_patch_override
+        ),
+        lambda: check_18_smbios_spb_and_ftpm_hello_contracts(
+            spec, require_external=require_external, m1n1_patch_override=m1n1_patch_override
+        ),
+        lambda: check_19_hvc_registry_collision_and_parity(m1n1_patch_path=patch_p),
+        lambda: check_20_platform_abi_codegen_sync(),
+        lambda: check_21_uefi_tpm2_and_secure_boot_wiring(),
+        lambda: check_22_wave12_security_and_ab_contracts(),
+        lambda: check_23_wave13_nv2_coexistence_invariants(spec),
     ]
 
     results: list[CheckResult] = []
@@ -1798,6 +2761,11 @@ def main(argv: list[str] | None = None) -> int:
         action="store_true",
         help="Fail on working-tree INF edits ahead of WDK manifest even when committed HEAD matches.",
     )
+    parser.add_argument(
+        "--m1n1-patch",
+        default=None,
+        help="Optional m1n1 unified patch path for EL2 checks (auto-falls back to patches/m1n1/asiwin-el2-hypervisor.patch when /Volumes/w11-dev is unmounted).",
+    )
     args = parser.parse_args(argv)
 
     all_ok, results, total_sec = run_all(
@@ -1805,6 +2773,7 @@ def main(argv: list[str] | None = None) -> int:
         wdk_manifest_override=args.wdk_manifest,
         require_external=args.require_external,
         strict_manifest=args.strict_manifest,
+        m1n1_patch_override=args.m1n1_patch,
     )
     passed = sum(1 for r in results if r.ok)
 
