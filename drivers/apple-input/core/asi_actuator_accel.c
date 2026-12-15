@@ -128,7 +128,7 @@ void asi_actuator_init(asi_actuator_state_t *st)
     }
     asi_memzero(st, sizeof(*st));
     st->enabled              = true;
-    st->auto_feedback        = true;
+    st->auto_feedback        = false;
     st->deep_detent_enabled  = true;
     st->release_tick_enabled = true;
     st->gain_pct             = 100u;

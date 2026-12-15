@@ -388,6 +388,8 @@ static const apple_ane_soc_profile_t g_apple_ane_profiles[] = {
         .engine_base       = 0x0500000000ULL,
         .engine_raw_size   = 0x02000000u,
         .engine_trim_size  = 0x01800000u, /* [0x500000000..0x5017FFFFF], disjoint from dart-ane */
+        .engine_upper_base = 0x0501850000ULL,
+        .engine_upper_size = 0x007B0000u, /* [0x501850000..0x501FFFFFF], H16 Scratch/DB/CE/Telemetry */
         .pmgr_base         = 0x0380700000ULL,
         .pmgr_size         = 0x00018000u,
         .pmgr_perf_base    = 0x0380724000ULL,
@@ -457,6 +459,8 @@ static const apple_ane_soc_profile_t g_apple_ane_profiles[] = {
         .engine_base       = 0x0484000000ULL,
         .engine_raw_size   = 0x02000000u,
         .engine_trim_size  = 0x01800000u,
+        .engine_upper_base = 0x0485850000ULL,
+        .engine_upper_size = 0x007B0000u,
         .pmgr_base         = 0x0502280000ULL,
         .pmgr_size         = 0x00018000u,
         .pmgr_perf_base    = 0x05022A0000ULL,
@@ -544,6 +548,8 @@ static const apple_ane_soc_profile_t g_apple_ane_profiles[] = {
         .engine_base       = 0x0484000000ULL,
         .engine_raw_size   = 0x02000000u,
         .engine_trim_size  = 0x01800000u,
+        .engine_upper_base = 0x0485850000ULL,
+        .engine_upper_size = 0x007B0000u,
         .pmgr_base         = 0x0502280000ULL,
         .pmgr_size         = 0x00018000u,
         .pmgr_perf_base    = 0x05022A0000ULL,
@@ -642,6 +648,11 @@ bool apple_ane_soc_match_bar(const apple_ane_soc_profile_t *prof,
 
     if (phys_base == prof->engine_base && length >= 0x4000u) {
         *bank_out = APPLE_ANE_BANK_ENGINE;
+        return true;
+    }
+    if (prof->engine_upper_base != 0ULL && phys_base == prof->engine_upper_base &&
+        length >= 0x4000u) {
+        *bank_out = APPLE_ANE_BANK_ENGINE_UPPER;
         return true;
     }
     if (phys_base == prof->pmgr_base && length >= 0x1000u) {
@@ -786,9 +797,14 @@ apple_ane_status_t apple_ane_pmgr_power_chain(const apple_ane_mmio_ops_t *mmio,
             }
         }
     } else {
-        /* Child-first power-off: ANE_CPU -> ANE_SYS -> MMX (0 mW idle/D3) */
+        /* Child-first power-off: ANE_CPU -> ANE_SYS (NEVER power off shared parent
+         * domain MMX 0x05D, which is shared with AVD video decoder on M1/M2!). */
         for (uint32_t i = prof->pmgr_count; i > 0u; --i) {
-            apple_ane_status_t st = apple_ane_pmgr_set_domain(mmio, &prof->pmgr[i - 1u], false);
+            const apple_ane_pmgr_domain_t *dom = &prof->pmgr[i - 1u];
+            if (dom->gate_id == 0x05Du) {
+                continue;
+            }
+            apple_ane_status_t st = apple_ane_pmgr_set_domain(mmio, dom, false);
             if (st != APPLE_ANE_OK) {
                 return st;
             }

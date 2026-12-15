@@ -132,7 +132,7 @@ DefinitionBlock ("DSDT.aml", "DSDT", 2, "APPLE", "T813210C", 0x8132)
                         ResourceTemplate () { Register (SystemMemory, 0x20, 0x00, 0x00000000F400902C, 0x03) },
                         ResourceTemplate () { Register (SystemMemory, 0x00, 0x00, 0x0000000000000000, ) },
                         ResourceTemplate () { Register (SystemMemory, 0x00, 0x00, 0x0000000000000000, ) },
-                        ResourceTemplate () { Register (SystemMemory, 0x00, 0x00, 0x0000000000000000, ) },
+                        0,
                         ResourceTemplate () { Register (SystemMemory, 0x40, 0x00, 0x00000000F4009008, 0x04) },
                         ResourceTemplate () { Register (SystemMemory, 0x40, 0x00, 0x00000000F4009010, 0x04) },
                         ResourceTemplate () { Register (SystemMemory, 0x20, 0x00, 0x00000000F4009034, 0x03) },
@@ -207,7 +207,7 @@ DefinitionBlock ("DSDT.aml", "DSDT", 2, "APPLE", "T813210C", 0x8132)
                         ResourceTemplate () { Register (SystemMemory, 0x20, 0x00, 0x00000000F400906C, 0x03) },
                         ResourceTemplate () { Register (SystemMemory, 0x00, 0x00, 0x0000000000000000, ) },
                         ResourceTemplate () { Register (SystemMemory, 0x00, 0x00, 0x0000000000000000, ) },
-                        ResourceTemplate () { Register (SystemMemory, 0x00, 0x00, 0x0000000000000000, ) },
+                        0,
                         ResourceTemplate () { Register (SystemMemory, 0x40, 0x00, 0x00000000F4009048, 0x04) },
                         ResourceTemplate () { Register (SystemMemory, 0x40, 0x00, 0x00000000F4009050, 0x04) },
                         ResourceTemplate () { Register (SystemMemory, 0x20, 0x00, 0x00000000F4009074, 0x03) },
@@ -282,7 +282,7 @@ DefinitionBlock ("DSDT.aml", "DSDT", 2, "APPLE", "T813210C", 0x8132)
                         ResourceTemplate () { Register (SystemMemory, 0x20, 0x00, 0x00000000F40090AC, 0x03) },
                         ResourceTemplate () { Register (SystemMemory, 0x00, 0x00, 0x0000000000000000, ) },
                         ResourceTemplate () { Register (SystemMemory, 0x00, 0x00, 0x0000000000000000, ) },
-                        ResourceTemplate () { Register (SystemMemory, 0x00, 0x00, 0x0000000000000000, ) },
+                        0,
                         ResourceTemplate () { Register (SystemMemory, 0x40, 0x00, 0x00000000F4009088, 0x04) },
                         ResourceTemplate () { Register (SystemMemory, 0x40, 0x00, 0x00000000F4009090, 0x04) },
                         ResourceTemplate () { Register (SystemMemory, 0x20, 0x00, 0x00000000F40090B4, 0x03) },
@@ -357,7 +357,7 @@ DefinitionBlock ("DSDT.aml", "DSDT", 2, "APPLE", "T813210C", 0x8132)
                         ResourceTemplate () { Register (SystemMemory, 0x20, 0x00, 0x00000000F40090EC, 0x03) },
                         ResourceTemplate () { Register (SystemMemory, 0x00, 0x00, 0x0000000000000000, ) },
                         ResourceTemplate () { Register (SystemMemory, 0x00, 0x00, 0x0000000000000000, ) },
-                        ResourceTemplate () { Register (SystemMemory, 0x00, 0x00, 0x0000000000000000, ) },
+                        0,
                         ResourceTemplate () { Register (SystemMemory, 0x40, 0x00, 0x00000000F40090C8, 0x04) },
                         ResourceTemplate () { Register (SystemMemory, 0x40, 0x00, 0x00000000F40090D0, 0x04) },
                         ResourceTemplate () { Register (SystemMemory, 0x20, 0x00, 0x00000000F40090F4, 0x03) },
@@ -432,7 +432,7 @@ DefinitionBlock ("DSDT.aml", "DSDT", 2, "APPLE", "T813210C", 0x8132)
                         ResourceTemplate () { Register (SystemMemory, 0x20, 0x00, 0x00000000F400912C, 0x03) },
                         ResourceTemplate () { Register (SystemMemory, 0x00, 0x00, 0x0000000000000000, ) },
                         ResourceTemplate () { Register (SystemMemory, 0x00, 0x00, 0x0000000000000000, ) },
-                        ResourceTemplate () { Register (SystemMemory, 0x00, 0x00, 0x0000000000000000, ) },
+                        0,
                         ResourceTemplate () { Register (SystemMemory, 0x40, 0x00, 0x00000000F4009108, 0x04) },
                         ResourceTemplate () { Register (SystemMemory, 0x40, 0x00, 0x00000000F4009110, 0x04) },
                         ResourceTemplate () { Register (SystemMemory, 0x20, 0x00, 0x00000000F4009134, 0x03) },
@@ -507,7 +507,7 @@ DefinitionBlock ("DSDT.aml", "DSDT", 2, "APPLE", "T813210C", 0x8132)
                         ResourceTemplate () { Register (SystemMemory, 0x20, 0x00, 0x00000000F400916C, 0x03) },
                         ResourceTemplate () { Register (SystemMemory, 0x00, 0x00, 0x0000000000000000, ) },
                         ResourceTemplate () { Register (SystemMemory, 0x00, 0x00, 0x0000000000000000, ) },
-                        ResourceTemplate () { Register (SystemMemory, 0x00, 0x00, 0x0000000000000000, ) },
+                        0,
                         ResourceTemplate () { Register (SystemMemory, 0x40, 0x00, 0x00000000F4009148, 0x04) },
                         ResourceTemplate () { Register (SystemMemory, 0x40, 0x00, 0x00000000F4009150, 0x04) },
                         ResourceTemplate () { Register (SystemMemory, 0x20, 0x00, 0x00000000F4009174, 0x03) },
@@ -587,7 +587,7 @@ DefinitionBlock ("DSDT.aml", "DSDT", 2, "APPLE", "T813210C", 0x8132)
                         ResourceTemplate () { Register (SystemMemory, 0x20, 0x00, 0x00000000F40091AC, 0x03) },
                         ResourceTemplate () { Register (SystemMemory, 0x00, 0x00, 0x0000000000000000, ) },
                         ResourceTemplate () { Register (SystemMemory, 0x00, 0x00, 0x0000000000000000, ) },
-                        ResourceTemplate () { Register (SystemMemory, 0x00, 0x00, 0x0000000000000000, ) },
+                        0,
                         ResourceTemplate () { Register (SystemMemory, 0x40, 0x00, 0x00000000F4009188, 0x04) },
                         ResourceTemplate () { Register (SystemMemory, 0x40, 0x00, 0x00000000F4009190, 0x04) },
                         ResourceTemplate () { Register (SystemMemory, 0x20, 0x00, 0x00000000F40091B4, 0x03) },
@@ -662,7 +662,7 @@ DefinitionBlock ("DSDT.aml", "DSDT", 2, "APPLE", "T813210C", 0x8132)
                         ResourceTemplate () { Register (SystemMemory, 0x20, 0x00, 0x00000000F40091EC, 0x03) },
                         ResourceTemplate () { Register (SystemMemory, 0x00, 0x00, 0x0000000000000000, ) },
                         ResourceTemplate () { Register (SystemMemory, 0x00, 0x00, 0x0000000000000000, ) },
-                        ResourceTemplate () { Register (SystemMemory, 0x00, 0x00, 0x0000000000000000, ) },
+                        0,
                         ResourceTemplate () { Register (SystemMemory, 0x40, 0x00, 0x00000000F40091C8, 0x04) },
                         ResourceTemplate () { Register (SystemMemory, 0x40, 0x00, 0x00000000F40091D0, 0x04) },
                         ResourceTemplate () { Register (SystemMemory, 0x20, 0x00, 0x00000000F40091F4, 0x03) },
@@ -737,7 +737,7 @@ DefinitionBlock ("DSDT.aml", "DSDT", 2, "APPLE", "T813210C", 0x8132)
                         ResourceTemplate () { Register (SystemMemory, 0x20, 0x00, 0x00000000F400922C, 0x03) },
                         ResourceTemplate () { Register (SystemMemory, 0x00, 0x00, 0x0000000000000000, ) },
                         ResourceTemplate () { Register (SystemMemory, 0x00, 0x00, 0x0000000000000000, ) },
-                        ResourceTemplate () { Register (SystemMemory, 0x00, 0x00, 0x0000000000000000, ) },
+                        0,
                         ResourceTemplate () { Register (SystemMemory, 0x40, 0x00, 0x00000000F4009208, 0x04) },
                         ResourceTemplate () { Register (SystemMemory, 0x40, 0x00, 0x00000000F4009210, 0x04) },
                         ResourceTemplate () { Register (SystemMemory, 0x20, 0x00, 0x00000000F4009234, 0x03) },
@@ -812,7 +812,7 @@ DefinitionBlock ("DSDT.aml", "DSDT", 2, "APPLE", "T813210C", 0x8132)
                         ResourceTemplate () { Register (SystemMemory, 0x20, 0x00, 0x00000000F400926C, 0x03) },
                         ResourceTemplate () { Register (SystemMemory, 0x00, 0x00, 0x0000000000000000, ) },
                         ResourceTemplate () { Register (SystemMemory, 0x00, 0x00, 0x0000000000000000, ) },
-                        ResourceTemplate () { Register (SystemMemory, 0x00, 0x00, 0x0000000000000000, ) },
+                        0,
                         ResourceTemplate () { Register (SystemMemory, 0x40, 0x00, 0x00000000F4009248, 0x04) },
                         ResourceTemplate () { Register (SystemMemory, 0x40, 0x00, 0x00000000F4009250, 0x04) },
                         ResourceTemplate () { Register (SystemMemory, 0x20, 0x00, 0x00000000F4009274, 0x03) },
@@ -1347,9 +1347,9 @@ DefinitionBlock ("DSDT.aml", "DSDT", 2, "APPLE", "T813210C", 0x8132)
                 QWordMemory (ResourceConsumer, PosDecode, MinFixed, MaxFixed, NonCacheable, ReadWrite,
                     0x0000000000000000,
                     0x000000048E920000,
-                    0x000000048E923FFF,
+                    0x000000048E927FFF,
                     0x0000000000000000,
-                    0x0000000000004000)
+                    0x0000000000008000)
                 QWordMemory (ResourceConsumer, PosDecode, MinFixed, MaxFixed, NonCacheable, ReadWrite,
                     0x0000000000000000,
                     0x000000048E8C0000,
@@ -1812,6 +1812,19 @@ DefinitionBlock ("DSDT.aml", "DSDT", 2, "APPLE", "T813210C", 0x8132)
             Name (_TC1, 1)
             Name (_TC2, 2)
             Name (_TSP, 50)
+            Name (_PSL, Package ()
+            {
+                \_SB.DIE0.CLU0.CPU0,
+                \_SB.DIE0.CLU0.CPU1,
+                \_SB.DIE0.CLU0.CPU2,
+                \_SB.DIE0.CLU0.CPU3,
+                \_SB.DIE0.CLU0.CPU4,
+                \_SB.DIE0.CLU0.CPU5,
+                \_SB.DIE0.CLU1.CPU6,
+                \_SB.DIE0.CLU1.CPU7,
+                \_SB.DIE0.CLU1.CPU8,
+                \_SB.DIE0.CLU1.CPU9
+            })
             Method (_TMP, 0, NotSerialized)
             {
                 Local0 = \_SB.TMPC

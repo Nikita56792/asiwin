@@ -16,6 +16,7 @@ HOST_CFLAGS := -std=c11 -Wall -Wextra -Werror -Wpedantic -O1 -g \
                -Icore
 
 MSVC_CFLAGS := --target=aarch64-pc-windows-msvc -std=c11 -ffreestanding \
+               -mgeneral-regs-only -fno-builtin -O2 \
                -Wall -Wextra -Werror -Wpedantic -Icore
 
 MSVC_OBJS   := $(patsubst core/%.c,$(BUILD)/msvc/%.obj,$(CORE_SRCS))

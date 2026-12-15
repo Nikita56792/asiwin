@@ -278,7 +278,11 @@ amed_mft_status_t apple_mft_set_output_type(amed_mft_ctx_t *mft,
                                 (type->default_stride & (APPLE_MEDIA_STRIDE_ALIGN - 1u)) == 0u)
                                ? type->default_stride : stride;
         norm.uv_offset       = norm.default_stride * norm.height;
-        norm.min_sample_size = total;
+        {
+            uint64_t stride_total = (uint64_t)norm.uv_offset +
+                                    ((uint64_t)norm.default_stride * (uint64_t)((norm.height + 1u) / 2u));
+            norm.min_sample_size = (stride_total > total) ? stride_total : total;
+        }
         norm.is_10bit        = (type->pixfmt == APPLE_MEDIA_PIXFMT_P010);
     } else {
         if (!mft_codec_supported(mft, type->codec, APPLE_MEDIA_DIR_ENCODE)) {
@@ -618,6 +622,10 @@ amed_mft_status_t apple_mft_process_output(amed_mft_ctx_t *mft,
         return AMED_MFT_BUFFER_TOO_SMALL;
     }
     if (st != APPLE_MEDIA_OK) {
+        /* Evict the failed/poisoned sample so the MFT queue never permanently deadlocks */
+        slot->occupied = false;
+        mft->q_tail    = (mft->q_tail + 1u) % AMED_MFT_QUEUE_DEPTH;
+        mft->q_count--;
         return AMED_MFT_HW_ERROR;
     }
 

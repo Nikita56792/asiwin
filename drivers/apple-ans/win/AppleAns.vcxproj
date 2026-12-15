@@ -67,13 +67,14 @@
       <AdditionalDependencies>storport.lib;%(AdditionalDependencies)</AdditionalDependencies>
     </Link>
     <Inf>
-      <TimeStamp>1.0.0.0</TimeStamp>
+      <TimeStamp>1.0.0.12</TimeStamp>
     </Inf>
   </ItemDefinitionGroup>
 
   <ItemDefinitionGroup Condition="'$(Configuration)|$(Platform)'=='Release|ARM64'">
     <ClCompile>
       <Optimization>MaxSpeed</Optimization>
+      <AdditionalOptions>/Qvec- %(AdditionalOptions)</AdditionalOptions>
     </ClCompile>
   </ItemDefinitionGroup>
 

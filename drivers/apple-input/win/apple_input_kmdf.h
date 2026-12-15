@@ -90,7 +90,18 @@ typedef struct _ASI_DEVICE_CONTEXT {
     BOOLEAN                 IoActive;
     BOOLEAN                 DcPollActive;
     BOOLEAN                 IrqEnabled;
+    BOOLEAN                 HasHwInterrupt;
     BOOLEAN                 TransportInitialized;
+    BOOLEAN                 PostWakeRxSeen;
+    BOOLEAN                 KbdResyncPending;
+    BOOLEAN                 GlobeTapReleasePending;
+    UCHAR                   KbdPendingReport[ASI_KBD_HID_REPORT_SIZE];
+    UCHAR                   GlobeTapReleaseReport[ASI_KBD_HID_REPORT_SIZE];
+    ULONGLONG               GlobeTapReleaseDeadlineMs;
+    LONG                    PendingKbdBlDelta;
+    ULONG                   SpiConsecErrors;
+    ULONG                   SavedKbdBacklight;
+    BOOLEAN                 SavedKbdBacklightValid;
 
     /* Real Apple DockChannel-HID streaming RX reassembler (M2/M3/M4 MTP) */
     asi_real_dchid_rx_t     DcRxStream;

@@ -347,7 +347,11 @@ typedef struct {
 #define APPLE_PASEMI_TX_STOP           (1U << 9)
 #define APPLE_PASEMI_TX_READ           (1U << 10)
 #define APPLE_PASEMI_RX_EMPTY          (1U << 8)
+#define APPLE_PASEMI_STA_MTN           (1U << 21) /* Master TX NACK */
+#define APPLE_PASEMI_STA_MTA           (1U << 22) /* Master Arbitration Lost */
+#define APPLE_PASEMI_STA_MTO           (1U << 23) /* Master Timeout */
 #define APPLE_PASEMI_STA_XFER_ENDED    (1U << 27)
+#define APPLE_PASEMI_STA_ERR_MASK      (APPLE_PASEMI_STA_MTN | APPLE_PASEMI_STA_MTO)
 #define APPLE_PASEMI_CTL_CLEAR_TX      (1U << 9)
 #define APPLE_PASEMI_CTL_CLEAR_RX      (1U << 10)
 
@@ -383,6 +387,13 @@ static inline apple_aud_status_t apple_pasemi_i2c_xfer_read(
             *val_out = (uint8_t)(rx & 0xFFU);
             return APPLE_AUD_OK;
         }
+        uint32_t sta = mmio->read32(mmio->ctx, APPLE_PASEMI_I2C_SMSTA);
+        if ((sta & APPLE_PASEMI_STA_ERR_MASK) != 0U) {
+            mmio->write32(mmio->ctx, APPLE_PASEMI_I2C_SMSTA, sta);
+            mmio->write32(mmio->ctx, APPLE_PASEMI_I2C_CTL,
+                          ctl | APPLE_PASEMI_CTL_CLEAR_TX | APPLE_PASEMI_CTL_CLEAR_RX);
+            return APPLE_AUD_ERR_IO;
+        }
         if (delay_us) {
             delay_us(delay_ctx, 10U);
         }
@@ -417,6 +428,12 @@ static inline apple_aud_status_t apple_pasemi_i2c_xfer_write(
 
     for (uint32_t spin = 0U; spin < 500U; ++spin) {
         uint32_t sta = mmio->read32(mmio->ctx, APPLE_PASEMI_I2C_SMSTA);
+        if ((sta & APPLE_PASEMI_STA_ERR_MASK) != 0U) {
+            mmio->write32(mmio->ctx, APPLE_PASEMI_I2C_SMSTA, sta);
+            mmio->write32(mmio->ctx, APPLE_PASEMI_I2C_CTL,
+                          ctl | APPLE_PASEMI_CTL_CLEAR_TX | APPLE_PASEMI_CTL_CLEAR_RX);
+            return APPLE_AUD_ERR_IO;
+        }
         if ((sta & APPLE_PASEMI_STA_XFER_ENDED) != 0U) {
             return APPLE_AUD_OK;
         }

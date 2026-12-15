@@ -70,11 +70,13 @@
 /* Data FIFO aperture (data_base, 0x514B34000 on T6041) */
 #define ASI_DC_DATA_TX8                0x0004u
 #define ASI_DC_DATA_TX16               0x0008u
-#define ASI_DC_DATA_TX32               0x000Cu
+#define ASI_DC_DATA_TX24               0x000Cu
+#define ASI_DC_DATA_TX32               0x0010u
 #define ASI_DC_DATA_TX_FREE            0x0014u
 #define ASI_DC_DATA_RX8                0x001Cu /* (byte << 8) | valid_bit */
 #define ASI_DC_DATA_RX16               0x0020u
-#define ASI_DC_DATA_RX32               0x0024u
+#define ASI_DC_DATA_RX24               0x0024u
+#define ASI_DC_DATA_RX32               0x0028u
 #define ASI_DC_DATA_RX_COUNT           0x002Cu
 #define ASI_DC_RX8_VALID_BIT           0x0001u
 
@@ -419,6 +421,9 @@ typedef struct {
     uint8_t  iface;
     uint32_t resync_count;
     uint32_t checksum_errors;
+    uint8_t  replay[ASI_REAL_DCHID_RX_BUF_SIZE + 8u];
+    uint32_t replay_pos;
+    uint32_t replay_len;
 } asi_real_dchid_rx_t;
 
 typedef struct {

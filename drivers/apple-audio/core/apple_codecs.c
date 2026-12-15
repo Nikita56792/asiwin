@@ -561,15 +561,12 @@ apple_aud_status_t apple_sn012776_poll_all_faults(apple_sn012776_array_t *arr,
         if (st != APPLE_AUD_OK) {
             return st;
         }
-        bool amp_active = ((arr->amps[i].pwr_ctrl & 0x03U) == (SN012776_PWR_MODE_ACTIVE & 0x03U)) &&
-                          !arr->amps[i].muted;
-        /* Distinguish real hardware safety faults (OVER_TEMP | OVER_CURR | BROWNOUT | VBAT_OV,
-         * plus CLIP when active) from benign idle TDM CLK_ERR (bit 2) when amps are
-         * muted/shutdown and MCA BCLK is stopped.
+        /* Distinguish real hardware safety faults (OVER_TEMP | OVER_CURR | BROWNOUT | VBAT_OV)
+         * from benign idle TDM CLK_ERR (bit 2) and non-fatal transient peak CLIP (bit 3).
+         * Transient clipping is handled by the Q31 limiter/soft foldback and must NEVER
+         * permanently hard-mute speakers!
          */
-        uint8_t mask = amp_active
-                           ? (uint8_t)(SN012776_FAULT_SAFETY_MASK | SN012776_FAULT_CLIP)
-                           : (uint8_t)SN012776_FAULT_SAFETY_MASK;
+        uint8_t mask = (uint8_t)SN012776_FAULT_SAFETY_MASK;
         uint8_t flags = (uint8_t)(tel.fault_latch0 & mask);
         if (tel.die_temp_mc >= SN012776_SAFE_DIE_TEMP_MAX_MC) {
             flags |= SN012776_FAULT_OVER_TEMP;
@@ -686,6 +683,49 @@ apple_aud_status_t apple_sn012776_clear_emergency(apple_sn012776_array_t *arr) {
     }
     arr->emergency_muted = false;
     for (uint32_t i = 0; i < arr->amp_count; ++i) {
+        arr->amps[i].emergency_latched = false;
+    }
+    return APPLE_AUD_OK;
+}
+
+apple_aud_status_t apple_sn012776_clear_emergency_mute(apple_sn012776_array_t *arr) {
+    if (!arr || arr->amp_count == 0U || !arr->i2c.read_reg || !arr->i2c.write_reg) {
+        return APPLE_AUD_ERR_INVALID;
+    }
+    /* Never clear emergency mute if ANY amp is uninitialized (fail-closed invariant) */
+    for (uint32_t i = 0U; i < arr->amp_count; ++i) {
+        if (!arr->amps[i].initialized) {
+            arr->emergency_muted = true;
+            return APPLE_AUD_ERR_NOT_READY;
+        }
+    }
+    /* Clear historical fault latches on every amp, then re-read live status & die temp */
+    for (uint32_t i = 0U; i < arr->amp_count; ++i) {
+        apple_aud_status_t st = apple_sn012776_clear_latches(arr, i);
+        if (st != APPLE_AUD_OK) {
+            return st;
+        }
+    }
+    const int32_t cool_die_limit_mc = SN012776_SAFE_DIE_TEMP_MAX_MC - 10000; /* 85.0 C hysteresis */
+    uint32_t fault_mask = 0U;
+    uint8_t combined_flags = 0U;
+    apple_aud_status_t poll_st = apple_sn012776_poll_all_faults(arr, &fault_mask, &combined_flags);
+    if (poll_st != APPLE_AUD_OK) {
+        return poll_st;
+    }
+    if (fault_mask != 0U) {
+        arr->emergency_muted = true;
+        return APPLE_AUD_ERR_SAFETY_TRIP;
+    }
+    for (uint32_t i = 0U; i < arr->amp_count; ++i) {
+        if (arr->amps[i].last_telemetry.die_temp_mc >= cool_die_limit_mc) {
+            arr->emergency_muted = true;
+            return APPLE_AUD_ERR_SAFETY_TRIP;
+        }
+    }
+    /* Keep amps safely muted (DVC=MUTE, PWR=MUTE) until soft_start ramps back up */
+    arr->emergency_muted = false;
+    for (uint32_t i = 0U; i < arr->amp_count; ++i) {
         arr->amps[i].emergency_latched = false;
     }
     return APPLE_AUD_OK;
@@ -1002,11 +1042,7 @@ apple_aud_status_t apple_tas5770l_poll_all_faults(apple_tas5770l_array_t *arr,
         if (st != APPLE_AUD_OK) {
             return st;
         }
-        bool amp_active = ((arr->amps[i].pwr_ctrl & 0x03U) == TAS5770L_PWR_MODE_ACTIVE) &&
-                          !arr->amps[i].muted;
-        uint8_t mask = amp_active
-                           ? (uint8_t)(TAS5770L_FAULT_SAFETY_MASK | TAS5770L_FAULT_CLIP)
-                           : (uint8_t)TAS5770L_FAULT_SAFETY_MASK;
+        uint8_t mask = (uint8_t)TAS5770L_FAULT_SAFETY_MASK;
         uint8_t flags = (uint8_t)(tel.fault_latch0 & mask);
         if (tel.die_temp_mc >= TAS5770L_SAFE_DIE_TEMP_MAX_MC) {
             flags |= TAS5770L_FAULT_OVER_TEMP;
@@ -1073,6 +1109,51 @@ apple_aud_status_t apple_tas5770l_clear_emergency(apple_tas5770l_array_t *arr) {
     }
     arr->emergency_muted = false;
     for (uint32_t i = 0; i < arr->amp_count; ++i) {
+        arr->amps[i].emergency_latched = false;
+    }
+    return APPLE_AUD_OK;
+}
+
+apple_aud_status_t apple_tas5770l_clear_emergency_mute(apple_tas5770l_array_t *arr) {
+    if (!arr || arr->amp_count == 0U || !arr->i2c.read_reg || !arr->i2c.write_reg) {
+        return APPLE_AUD_ERR_INVALID;
+    }
+    for (uint32_t i = 0U; i < arr->amp_count; ++i) {
+        if (!arr->amps[i].initialized) {
+            arr->emergency_muted = true;
+            return APPLE_AUD_ERR_NOT_READY;
+        }
+    }
+    for (uint32_t i = 0U; i < arr->amp_count; ++i) {
+        uint8_t clr = 0U;
+        apple_aud_status_t st = tas5770l_read(arr, &arr->amps[i], TAS5770L_REG_INT_LTCH0, &clr);
+        if (st != APPLE_AUD_OK) {
+            return st;
+        }
+        st = tas5770l_read(arr, &arr->amps[i], TAS5770L_REG_INT_LTCH1, &clr);
+        if (st != APPLE_AUD_OK) {
+            return st;
+        }
+    }
+    const int32_t cool_die_limit_mc = TAS5770L_SAFE_DIE_TEMP_MAX_MC - 10000;
+    uint32_t fault_mask = 0U;
+    uint8_t combined_flags = 0U;
+    apple_aud_status_t poll_st = apple_tas5770l_poll_all_faults(arr, &fault_mask, &combined_flags);
+    if (poll_st != APPLE_AUD_OK) {
+        return poll_st;
+    }
+    if (fault_mask != 0U) {
+        arr->emergency_muted = true;
+        return APPLE_AUD_ERR_SAFETY_TRIP;
+    }
+    for (uint32_t i = 0U; i < arr->amp_count; ++i) {
+        if (arr->amps[i].last_telemetry.die_temp_mc >= cool_die_limit_mc) {
+            arr->emergency_muted = true;
+            return APPLE_AUD_ERR_SAFETY_TRIP;
+        }
+    }
+    arr->emergency_muted = false;
+    for (uint32_t i = 0U; i < arr->amp_count; ++i) {
         arr->amps[i].emergency_latched = false;
     }
     return APPLE_AUD_OK;

@@ -143,6 +143,7 @@ PROFILES: dict[str, ProfileContract] = {
             (4512, 2890, 1668, 700, 700, 2890),
             (4512, 2890, 1668, 700, 700, 2890),
         ),
+        cppc_emit_psd=True,
     ),
     "t6041-14c": ProfileContract(
         name="Apple M4 Max (T6041, 14-core 4E+5P+5P)",
@@ -197,6 +198,7 @@ PROFILES: dict[str, ProfileContract] = {
             (4512, 2890, 1668, 700, 700, 2890),
             (4512, 2890, 1668, 700, 700, 2890),
         ),
+        cppc_emit_psd=True,
     ),
     "t8132-10c": ProfileContract(
         name="Apple M4 (T8132, 10-core 6E+4P)",
@@ -250,7 +252,7 @@ PROFILES: dict[str, ProfileContract] = {
         cam_expected_bars=(
             (0x48C000000, 0x28C0000),
             (0x380700000, 0x18000),
-            (0x48E920000, 0x4000),
+            (0x48E920000, 0x8000),
             (0x48E8C0000, 0xC000),
             (0x48E8E0000, 0xC000),
             (0x48E900000, 0xC000),
@@ -393,6 +395,7 @@ PROFILES: dict[str, ProfileContract] = {
             (2424, 2424, 1284, 600, 600, 2424),
             (3492, 2424, 1452, 660, 660, 2424),
         ),
+        cppc_emit_psd=True,
     ),
     "t6021-12c": ProfileContract(
         name="Apple M2 Max (T6021, 12-core 4E+4P+4P)",
@@ -1015,6 +1018,7 @@ def check_cpc_aml(
     ck.check(elems[3] == ("int", nominal), f"DSDT: {cname} _CPC NominalPerformance == {nominal}")
     ck.check(elems[4] == ("int", low_nl), f"DSDT: {cname} _CPC LowestNonlinearPerformance == {low_nl}")
     ck.check(elems[5] == ("int", lowest), f"DSDT: {cname} _CPC LowestPerformance == {lowest}")
+    ck.check(elems[12] == ("int", 0), f"DSDT: {cname} _CPC CounterWraparoundTime == Integer 0 (ACPI 6.5 Table 8.13)")
     ck.check(elems[17] == ("int", 0), f"DSDT: {cname} _CPC AutonomousSelectionEnable == 0")
     ck.check(elems[20] == ("int", nominal), f"DSDT: {cname} _CPC ReferencePerformance == {nominal}")
     ck.check(elems[21] == ("int", low_freq), f"DSDT: {cname} _CPC LowestFrequency == {low_freq} MHz")
@@ -1030,7 +1034,7 @@ def check_cpc_aml(
         15: ("PerformanceLimited", 0x20, 0x03, slot + 0x34),
         16: ("CPPCEnable", 0x20, 0x03, slot + 0x30),
     }
-    null_reg_indices = (6, 10, 11, 12, 18, 19)
+    null_reg_indices = (6, 10, 11, 18, 19)
 
     for idx in (*reg_specs.keys(), *null_reg_indices):
         rkind, rbuf = elems[idx]
@@ -1445,10 +1449,14 @@ def check_dsdt_and_roundtrip(
             senr_pat = b"\x5B\x80SENR\x00\x0C" + struct.pack("<I", 0xF4008000) + b"\x0B" + struct.pack("<H", 0x0100)
             ck.check(senr_pat in data,
                      "DSDT: SENR SystemMemory OperationRegion @ 0xF4008000 size 0x100 present in AML")
-            # Verify ThermalZone (TZ00) opcode (\x5B\x85 <PkgLen> TZ00)
+            # Verify ThermalZone (TZ00) opcode (\x5B\x85 <PkgLen> TZ00) + _PSL passive CPU list
             tz_idx = data.find(b"TZ00")
             ck.check(tz_idx >= 2 and data.find(b"\x5B\x85", max(36, tz_idx - 6), tz_idx) >= 0,
                      "DSDT: ThermalZone (TZ00) present in AML")
+            lid0_idx = found["LID0"]["start"]
+            tz_slice = data[tz_idx:lid0_idx] if tz_idx >= 0 and lid0_idx > tz_idx else b""
+            ck.check(b"\x08_PSL" in tz_slice and b"CPU0" in tz_slice,
+                     "DSDT: ThermalZone (TZ00) defines Name (_PSL, Package () { ... }) listing SoC CPUs")
             # Verify LID0 (PNP0C0D), PWRB (PNP0C0C), ADP0 (ACPI0003), and wake-capable GED0 (ACPI0013, IRQ 716)
             lid0 = found["LID0"]
             ck.check(aml_string(data, lid0, "_HID") == "PNP0C0D", "DSDT: LID0 _HID == 'PNP0C0D'")

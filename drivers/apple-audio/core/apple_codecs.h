@@ -208,6 +208,12 @@ typedef enum {
 /* Clear emergency mute latch after operator/watchdog verifies safe condition */
 apple_aud_status_t apple_sn012776_clear_emergency(apple_sn012776_array_t *arr);
 
+/* Verified cooldown recovery: clears hardware fault latches across all initialized
+ * amps, re-polls telemetry/faults, and clears emergency_muted ONLY if every amp is
+ * initialized, reports 0 active safety faults, and die temp < (SAFE_DIE_TEMP_MAX - 10 C).
+ */
+apple_aud_status_t apple_sn012776_clear_emergency_mute(apple_sn012776_array_t *arr);
+
 /* ==========================================================================
  * TI TAS5770L Smart Speaker Amplifier Array (Book 0, Page 0)
  * Strictly routed through Q31 Speaker Protection DSP & fail-closed mute chain.
@@ -302,6 +308,7 @@ apple_aud_status_t apple_tas5770l_read_pwr_ctrl(const apple_tas5770l_array_t *ar
                                                 uint32_t amp_idx,
                                                 uint8_t *pwr_out);
 apple_aud_status_t apple_tas5770l_clear_emergency(apple_tas5770l_array_t *arr);
+apple_aud_status_t apple_tas5770l_clear_emergency_mute(apple_tas5770l_array_t *arr);
 apple_aud_status_t apple_tas5770l_lock_unready_array(apple_tas5770l_array_t *arr,
                                                      apple_audio_soc_t soc,
                                                      const apple_i2c_ops_t *i2c);

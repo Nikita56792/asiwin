@@ -174,15 +174,15 @@ static void test_dvfs_t6041_and_multisoc(void)
     /* Exact mid-table OPP lookup on T6041 P-cluster (P9 = 3168 MHz) */
     assert(apple_dvfs_pstate_to_freq_mhz(&pep.clusters[1].desc, 9u) == 3168u);
 
-    /* Apply global thermal ceiling (50%) -> hardware P-state immediately clamped */
+    /* Apply global thermal ceiling (50%) -> hardware P-state immediately clamped (MHz-linear: ~2606 MHz -> P7=2616 MHz) */
     assert(apple_dvfs_set_global_thermal_ceiling(&pep, 50u) == APPLE_DVFS_OK);
     assert(pep.clusters[1].effective_perf_pct == 50u);
-    assert(apple_dvfs_read_pstate_raw(&pep, 1u, &ps) == APPLE_DVFS_OK && ps == 9u);
-    assert(apple_dvfs_read_pstate_raw(&pep, 2u, &ps) == APPLE_DVFS_OK && ps == 9u);
+    assert(apple_dvfs_read_pstate_raw(&pep, 1u, &ps) == APPLE_DVFS_OK && ps == 7u);
+    assert(apple_dvfs_read_pstate_raw(&pep, 2u, &ps) == APPLE_DVFS_OK && ps == 7u);
 
     /* Request 100% while ceiling active -> remains clamped at 50% */
     assert(apple_dvfs_set_cluster_perf_pct(&pep, 1u, 100u) == APPLE_DVFS_OK);
-    assert(apple_dvfs_read_pstate_raw(&pep, 1u, &ps) == APPLE_DVFS_OK && ps == 9u);
+    assert(apple_dvfs_read_pstate_raw(&pep, 1u, &ps) == APPLE_DVFS_OK && ps == 7u);
 
     /* Lift thermal ceiling -> automatically restores requested 100% P-state */
     assert(apple_dvfs_set_global_thermal_ceiling(&pep, 100u) == APPLE_DVFS_OK);
@@ -422,21 +422,21 @@ static void test_dvfs_turbo_governor_thermal_guard_and_mmio_safety(void)
     assert(m4_pep.global_thermal_ceiling_pct == 100u);
     assert(apple_dvfs_read_pstate_raw(&m4_pep, 1u, &ps) == APPLE_DVFS_OK && ps == 17u);
 
-    /* >= 95.0 C -> SOFT_THROTTLE (75% at 95C, 60% at 100C) */
+    /* >= 95.0 C -> SOFT_THROTTLE (75% at 95C -> MHz-linear ~3559 MHz = P11 3648 MHz, 60% at 100C) */
     assert(apple_dvfs_apply_thermal_temp(&m4_pep, 950, false) == APPLE_DVFS_OK);
     assert(m4_pep.thermal_zone == APPLE_DVFS_THERMAL_SOFT_THROTTLE);
     assert(m4_pep.global_thermal_ceiling_pct == 75u);
-    assert(apple_dvfs_read_pstate_raw(&m4_pep, 1u, &ps) == APPLE_DVFS_OK && ps == 13u);
+    assert(apple_dvfs_read_pstate_raw(&m4_pep, 1u, &ps) == APPLE_DVFS_OK && ps == 11u);
 
     assert(apple_dvfs_apply_thermal_temp(&m4_pep, 1000, false) == APPLE_DVFS_OK);
     assert(m4_pep.thermal_zone == APPLE_DVFS_THERMAL_SOFT_THROTTLE);
     assert(m4_pep.global_thermal_ceiling_pct == 60u);
 
-    /* >= 105.0 C -> HARD_GUARD (emergency 20% floor) */
+    /* >= 105.0 C -> HARD_GUARD (emergency 20% floor -> MHz-linear ~1462 MHz = P3 1344 MHz) */
     assert(apple_dvfs_apply_thermal_temp(&m4_pep, 1050, false) == APPLE_DVFS_OK);
     assert(m4_pep.thermal_zone == APPLE_DVFS_THERMAL_HARD_GUARD);
     assert(m4_pep.global_thermal_ceiling_pct == 20u);
-    assert(apple_dvfs_read_pstate_raw(&m4_pep, 1u, &ps) == APPLE_DVFS_OK && ps == 4u);
+    assert(apple_dvfs_read_pstate_raw(&m4_pep, 1u, &ps) == APPLE_DVFS_OK && ps == 3u);
 
     /* Hysteresis: 101 C stays HARD_GUARD, 99 C steps up to SOFT, 91 C stays SOFT, 89 C restores 100% turbo */
     assert(apple_dvfs_apply_thermal_temp(&m4_pep, 1010, false) == APPLE_DVFS_OK);
@@ -488,6 +488,7 @@ typedef struct {
     uint32_t         syslog_echo_count;
     uint32_t         ioreport_echo_count;
     uint32_t         fan_write_count;
+    uint32_t         get_key_info_count;
     uint32_t         total_send_count;
     uint32_t         notification_cb_count;
     uint32_t         last_notified_code;
@@ -664,6 +665,7 @@ static int mock_smc_send(void *ctx, uint8_t ep, uint64_t msg)
 
     mock_smc_entry_t *e = mock_smc_find(hw, key);
     if (cmd == APPLE_SMC_CMD_GET_KEY_INFO) {
+        hw->get_key_info_count++;
         if (e == NULL) {
             mock_smc_push_rx(hw, ep, 0x84ULL | ((uint64_t)id << 12));
             return 0;
@@ -826,14 +828,16 @@ static void test_smc_battery_dualfan_and_failsafe(void)
     assert(big_len == 8u && memcmp(big_out, big_val, 8u) == 0);
     assert(hw.notification_cb_count == 1u && hw.last_notified_code == 0x71010001u);
 
-    /* Battery Test A: Charging on AC + B0DC/B0CT/B0ST/CH0C fields */
+    /* Battery Test A: Charging on AC + B0DC/B0CT/B0ST/CH0C fields
+     * mWh capacities use design/nominal voltage (B0DV fallback 11400 mV) so B0AV sag never swings mWh;
+     * instantaneous rate_mw still uses live B0AV (12600 mV). */
     apple_battery_status_t batt;
     assert(apple_smc_read_battery(&smc, &batt) == APPLE_SMC_OK);
     assert(batt.ac_online && batt.battery_present && !batt.charging_inhibited);
     assert(batt.power_state == (APPLE_BATT_POWER_ON_LINE | APPLE_BATT_CHARGING));
     assert(batt.soc_pct == 80u);
-    assert(batt.capacity_mwh == 60480u);
-    assert(batt.design_capacity_mah == 6200u && batt.design_capacity_mwh == 78120u);
+    assert(batt.capacity_mwh == 54720u);
+    assert(batt.design_capacity_mah == 6200u && batt.design_capacity_mwh == 70680u);
     assert(batt.cycle_count == 42u && batt.battery_status_raw == 0x0080u);
     assert(batt.rate_mw == 52920);
 
@@ -1045,25 +1049,31 @@ static void test_fanless_t8112_thermal_throttling(void)
     uint32_t ps = 0u;
     assert(apple_dvfs_read_pstate_raw(&pep, 1u, &ps) == APPLE_DVFS_OK && ps == 17u);
 
-    /* 95.0 C -> 75% smooth slope, failsafe flag set, ZERO fan writes */
+    /* Sustained 95.0 C -> EMA converges to 95.0 C -> 75% smooth slope (MHz-linear P10=2724 MHz), ZERO fan writes */
     mock_smc_set_flt_f(&smc_hw, APPLE_SMC_KEY_TP01, 95.0f);
-    assert(apple_fan_ctrl_step(&fctrl, &smc, NULL) == APPLE_SMC_OK);
+    for (int s = 0; s < 24; s++) {
+        assert(apple_fan_ctrl_step(&fctrl, &smc, NULL) == APPLE_SMC_OK);
+    }
     assert(fctrl.failsafe_active && !fctrl.hard_guard_active);
     assert(fctrl.recommended_dvfs_ceiling_pct == 75u);
     assert(apple_dvfs_set_global_thermal_ceiling(&pep, fctrl.recommended_dvfs_ceiling_pct) == APPLE_DVFS_OK);
-    assert(apple_dvfs_read_pstate_raw(&pep, 1u, &ps) == APPLE_DVFS_OK && ps == 13u);
+    assert(apple_dvfs_read_pstate_raw(&pep, 1u, &ps) == APPLE_DVFS_OK && ps == 10u);
 
-    /* 102.0 C -> 45% smooth slope */
+    /* Sustained 102.0 C -> EMA converges to 102.0 C -> 45% smooth slope (MHz-linear P6=1968 MHz) */
     mock_smc_set_flt_f(&smc_hw, APPLE_SMC_KEY_TP01, 102.0f);
-    assert(apple_fan_ctrl_step(&fctrl, &smc, NULL) == APPLE_SMC_OK);
+    for (int s = 0; s < 24; s++) {
+        assert(apple_fan_ctrl_step(&fctrl, &smc, NULL) == APPLE_SMC_OK);
+    }
     assert(fctrl.failsafe_active && !fctrl.hard_guard_active);
     assert(fctrl.recommended_dvfs_ceiling_pct == 45u);
     assert(apple_dvfs_set_global_thermal_ceiling(&pep, fctrl.recommended_dvfs_ceiling_pct) == APPLE_DVFS_OK);
-    assert(apple_dvfs_read_pstate_raw(&pep, 1u, &ps) == APPLE_DVFS_OK && ps == 8u);
+    assert(apple_dvfs_read_pstate_raw(&pep, 1u, &ps) == APPLE_DVFS_OK && ps == 6u);
 
-    /* 106.0 C -> 30% fanless floor, hard_guard_active set, ZERO fan writes */
+    /* Sustained 106.0 C -> EMA converges to 106.0 C -> 30% fanless floor, hard_guard_active set, ZERO fan writes */
     mock_smc_set_flt_f(&smc_hw, APPLE_SMC_KEY_TP01, 106.0f);
-    assert(apple_fan_ctrl_step(&fctrl, &smc, NULL) == APPLE_SMC_OK);
+    for (int s = 0; s < 24; s++) {
+        assert(apple_fan_ctrl_step(&fctrl, &smc, NULL) == APPLE_SMC_OK);
+    }
     assert(fctrl.failsafe_active && fctrl.hard_guard_active);
     assert(fctrl.recommended_dvfs_ceiling_pct == 30u);
     assert(apple_fan_ctrl_restore_auto(&fctrl, &smc) == APPLE_SMC_OK);
@@ -1924,12 +1934,12 @@ static void test_power_safety_hardening(void)
         apple_dvfs_pep_t pep;
         assert(apple_dvfs_init(&pep, APPLE_SOC_T6041, &ops) == APPLE_DVFS_OK);
 
-        /* Cluster 0 (E0) sticks BUSY; thermal emergency ceiling (20%) MUST still clamp P0 & P1! */
+        /* Cluster 0 (E0) sticks BUSY; thermal emergency ceiling (20% -> MHz-linear P3=1344 MHz) MUST still clamp P0 & P1! */
         hw.stick_busy[0] = true;
         assert(apple_dvfs_set_global_thermal_ceiling(&pep, 20u) == APPLE_DVFS_ERR_TIMEOUT);
         uint32_t ps1 = 0u, ps2 = 0u;
-        assert(apple_dvfs_read_pstate_raw(&pep, 1u, &ps1) == APPLE_DVFS_OK && ps1 == 4u);
-        assert(apple_dvfs_read_pstate_raw(&pep, 2u, &ps2) == APPLE_DVFS_OK && ps2 == 4u);
+        assert(apple_dvfs_read_pstate_raw(&pep, 1u, &ps1) == APPLE_DVFS_OK && ps1 == 3u);
+        assert(apple_dvfs_read_pstate_raw(&pep, 2u, &ps2) == APPLE_DVFS_OK && ps2 == 3u);
     }
 
     /* 2. SMC deci-Kelvin overflow safety, stale rx_id discard, and thermal fast-abort */
@@ -2357,6 +2367,7 @@ static int mock_m2_smc_send(void *ctx, uint8_t ep, uint64_t msg)
 
     mock_smc_entry_t *e = mock_smc_find(hw, key);
     if (cmd == APPLE_SMC_CMD_GET_KEY_INFO) {
+        hw->get_key_info_count++;
         if (e == NULL) {
             mock_smc_push_rx(hw, ep, 0x84ULL | ((uint64_t)id << 12));
             return 0;
@@ -2818,7 +2829,7 @@ static void test_dvfs_utilization_governor_pephandle_and_80k_mmio(void)
     assert(loads[0] == 50u && loads[1] == 80u);
     assert(pep.clusters[0].requested_perf_pct == 100u && pep.clusters[0].effective_perf_pct == 75u);
     assert(pep.clusters[1].requested_perf_pct == 100u && pep.clusters[1].effective_perf_pct == 75u);
-    assert(apple_dvfs_read_pstate_raw(&pep, 1u, &ps_p) == APPLE_DVFS_OK && ps_p == 13u);
+    assert(apple_dvfs_read_pstate_raw(&pep, 1u, &ps_p) == APPLE_DVFS_OK && ps_p == 10u);
 
     assert(apple_dvfs_set_global_thermal_ceiling(&pep, 100u) == APPLE_DVFS_OK);
     assert(apple_dvfs_read_pstate_raw(&pep, 0u, &ps_e) == APPLE_DVFS_OK && ps_e == 7u);
@@ -4334,28 +4345,36 @@ static void test_dvfs_t8112_3492_and_el2_cppc_coexistence(void)
     assert(apple_dvfs_read_pstate_raw(&pep, 1u, &ps) == APPLE_DVFS_OK && ps == 17u);
 
     /* 4. Thermal throttling active (95.0 C -> 75% ceiling):
-     *    - Busy PCPU at P17 (3492 MHz) is clamped downward to P13 (3096 MHz).
-     *    - Idle ECPU at P3 (1284 MHz <= P6 cap) is NOT boosted upward (zero writes!). */
+     *    - Busy PCPU at P17 (3492 MHz) is clamped downward to MHz-linear P10 (2724 MHz).
+     *    - Idle ECPU at P3 (1284 MHz <= P5 cap) is NOT boosted upward (zero writes!). */
     ceiling = apple_dvfs_eval_thermal_temp(&pep, 950, false);
     assert(ceiling == 75u && pep.thermal_zone == APPLE_DVFS_THERMAL_SOFT_THROTTLE);
     assert(apple_dvfs_clamp_thermal_ceiling(&pep, ceiling) == APPLE_DVFS_OK);
     assert(hw.mmio_write_count[0] == 0u);
     assert(hw.mmio_write_count[1] == 1u);
     assert(apple_dvfs_read_pstate_raw(&pep, 0u, &ps) == APPLE_DVFS_OK && ps == 3u);
-    assert(apple_dvfs_read_pstate_raw(&pep, 1u, &ps) == APPLE_DVFS_OK && ps == 13u);
+    assert(apple_dvfs_read_pstate_raw(&pep, 1u, &ps) == APPLE_DVFS_OK && ps == 10u);
 
-    /* If EL2 CPPC attempts to boost PCPU to P16 (3408 MHz) while hot, next 50 ms clamp pulls back to P13 */
+    /* If EL2 CPPC attempts to boost PCPU to P16 (3408 MHz) while hot, next clamp pulls back to P10 */
     hw.pstate_reg[1] = APPLE_CLUSTER_PSTATE_FIXED_FREQ_PLL | 16ULL;
     assert(apple_dvfs_clamp_thermal_ceiling(&pep, ceiling) == APPLE_DVFS_OK);
     assert(hw.mmio_write_count[1] == 2u);
-    assert(apple_dvfs_read_pstate_raw(&pep, 1u, &ps) == APPLE_DVFS_OK && ps == 13u);
+    assert(apple_dvfs_read_pstate_raw(&pep, 1u, &ps) == APPLE_DVFS_OK && ps == 10u);
 
-    /* 5. Cool down below hysteresis (< 90 C -> 100%): returns to zero MMIO writes for CPPC v3 */
+    /* 5. Cool down below hysteresis (<= 82.0 C -> 100%): on older m1n1 without SENR_CAPS bit 0,
+     *    cleanly restores clamped PCPU back to pre-clamp P17 (never stuck at P10!), leaves ECPU untouched,
+     *    and returns to zero MMIO writes on subsequent 100% calls! */
     ceiling = apple_dvfs_eval_thermal_temp(&pep, 800, false);
     assert(ceiling == 100u && pep.thermal_zone == APPLE_DVFS_THERMAL_NORMAL);
     uint32_t w0 = hw.mmio_write_count[0];
     uint32_t w1 = hw.mmio_write_count[1];
     assert(apple_dvfs_clamp_thermal_ceiling(&pep, ceiling) == APPLE_DVFS_OK);
+    assert(hw.mmio_write_count[0] == w0);
+    assert(hw.mmio_write_count[1] == w1 + 1u);
+    assert(apple_dvfs_read_pstate_raw(&pep, 1u, &ps) == APPLE_DVFS_OK && ps == 17u);
+    /* Subsequent 100% steady-state call performs zero MMIO writes */
+    w1 = hw.mmio_write_count[1];
+    assert(apple_dvfs_clamp_thermal_ceiling(&pep, 100u) == APPLE_DVFS_OK);
     assert(hw.mmio_write_count[0] == w0 && hw.mmio_write_count[1] == w1);
 
     printf("[PASS] test_dvfs_t8112_3492_and_el2_cppc_coexistence (T8112 P16=3408/P17=3492, passive init, downward-only thermal clamp)\n");
@@ -5799,13 +5818,18 @@ static void test_m4_t8132_thermal_sensors_gpu_filter_and_acpi_ema_guard(void)
     assert(th.cpu_valid && th.cpu_deci_c == 487); /* Tp0f preserved on M2, Tp02 ignored! */
     assert(th.gpu_valid && th.gpu_deci_c == 392);
 
-    /* 4. Fanless DVFS controller STILL receives unfiltered real middle-key cpu_dc immediately! */
+    /* 4. Fanless M4 DVFS controller auto-selects M4 94/102/108/112 C curve (106 C -> 58%, 112 C -> 35%)! */
     apple_fan_ctrl_t fctrl;
     assert(apple_fan_ctrl_init(&fctrl, &m4_smc, NULL) == APPLE_SMC_OK);
-    assert(fctrl.fan_count == 0u);
+    assert(fctrl.fan_count == 0u && fctrl.cfg.is_m4_fanless);
     mock_smc_set_flt_f(&m4_hw, APPLE_SMC_KEY_TP1R, 106.0f);
     assert(apple_fan_ctrl_step(&fctrl, &m4_smc, &th) == APPLE_SMC_OK);
-    assert(th.cpu_deci_c == 1060 && fctrl.recommended_dvfs_ceiling_pct == 30u);
+    assert(th.cpu_deci_c == 1060 && fctrl.recommended_dvfs_ceiling_pct == 58u);
+    mock_smc_set_flt_f(&m4_hw, APPLE_SMC_KEY_TP1R, 112.0f);
+    for (int s = 0; s < 24; s++) {
+        assert(apple_fan_ctrl_step(&fctrl, &m4_smc, &th) == APPLE_SMC_OK);
+    }
+    assert(th.cpu_deci_c == 1120 && fctrl.recommended_dvfs_ceiling_pct == 35u);
 
     /* 5. EMA Smoothing + 5-Sample Sustained >= 120.0 C Critical Guard for EL2 TMPC (0xF4008018) */
     assert(apple_thermal_filter_acpi_dk(NULL, 1250) == APPLE_THERMAL_ACPI_SAFE_CAP_DK);
@@ -5859,6 +5883,501 @@ static void test_m4_t8132_thermal_sensors_gpu_filter_and_acpi_ema_guard(void)
     printf("[PASS] test_m4_t8132_thermal_sensors_gpu_filter_and_acpi_ema_guard (T8132 middle keys excl Tp02/Tp0f, M2 Tp0f fallback, GPU <10C reject, EMA+5-sample >=120C TMPC guard)\n");
 }
 
+/* ==========================================================================
+ * 9. P0/P1 EL2 SENR Handoff, M4 Fanless Curve, EMA 125C, Battery Accuracy,
+ *    Thermal Key-Info Caching & Sleep Display-Before-Kbd-BL Order Tests
+ * ========================================================================== */
+
+typedef struct {
+    uint32_t scap;
+    uint32_t therm_cap_pct;
+    uint32_t standby_floor;
+    uint32_t senr_caps;
+    uint32_t read_count;
+    uint32_t write_count;
+    uint32_t therm_writes;
+    uint32_t standby_writes;
+} mock_el2_senr_t;
+
+static uint32_t mock_senr_read32(void *ctx, uint32_t offset)
+{
+    mock_el2_senr_t *s = (mock_el2_senr_t *)ctx;
+    s->read_count++;
+    if (offset == APPLE_EL2_SENR_SCAP_OFF) {
+        return s->scap;
+    }
+    if (offset == APPLE_EL2_SENR_THERM_CAP_PCT_OFF) {
+        return s->therm_cap_pct;
+    }
+    if (offset == APPLE_EL2_SENR_STANDBY_FLOOR_OFF) {
+        return s->standby_floor;
+    }
+    if (offset == APPLE_EL2_SENR_CAPS_OFF) {
+        return s->senr_caps;
+    }
+    return 0u;
+}
+
+static void mock_senr_write32(void *ctx, uint32_t offset, uint32_t val)
+{
+    mock_el2_senr_t *s = (mock_el2_senr_t *)ctx;
+    s->write_count++;
+    if (offset == APPLE_EL2_SENR_THERM_CAP_PCT_OFF) {
+        s->therm_cap_pct = val;
+        s->therm_writes++;
+    } else if (offset == APPLE_EL2_SENR_STANDBY_FLOOR_OFF) {
+        s->standby_floor = val;
+        s->standby_writes++;
+    }
+}
+
+typedef struct {
+    mock_dvfs_hw_t base;
+    bool           wrote_since_arm[APPLE_DVFS_MAX_CLUSTERS];
+    bool           simulate_el2_race_once[APPLE_DVFS_MAX_CLUSTERS];
+    uint32_t       el2_race_pstate[APPLE_DVFS_MAX_CLUSTERS];
+    bool           corrupt_ctrl_bits_once[APPLE_DVFS_MAX_CLUSTERS];
+} mock_dvfs_coexist_hw_t;
+
+static uint64_t mock_dvfs_coexist_read64(void *ctx, uint32_t cluster_idx, uint64_t offset)
+{
+    mock_dvfs_coexist_hw_t *c = (mock_dvfs_coexist_hw_t *)ctx;
+    uint64_t val = mock_dvfs_read64(&c->base, cluster_idx, offset);
+    if (offset == APPLE_CLUSTER_PSTATE_OFF &&
+        c->wrote_since_arm[cluster_idx] &&
+        (val & APPLE_CLUSTER_PSTATE_BUSY) == 0ULL) {
+        c->wrote_since_arm[cluster_idx] = false;
+        if (c->simulate_el2_race_once[cluster_idx]) {
+            c->simulate_el2_race_once[cluster_idx] = false;
+            /* Simulate EL2 CPPC writing a new P-state right after our write completed */
+            c->base.pstate_reg[cluster_idx] =
+                (c->base.pstate_reg[cluster_idx] & ~APPLE_CLUSTER_PSTATE_DESIRED1_MASK) |
+                ((uint64_t)c->el2_race_pstate[cluster_idx] & APPLE_CLUSTER_PSTATE_DESIRED1_MASK);
+            val = c->base.pstate_reg[cluster_idx];
+        } else if (c->corrupt_ctrl_bits_once[cluster_idx]) {
+            c->corrupt_ctrl_bits_once[cluster_idx] = false;
+            c->base.pstate_reg[cluster_idx] ^= APPLE_CLUSTER_PSTATE_M2_APSC_DIS;
+            val = c->base.pstate_reg[cluster_idx];
+        }
+    }
+    return val;
+}
+
+static void mock_dvfs_coexist_write64(void *ctx, uint32_t cluster_idx, uint64_t offset, uint64_t val)
+{
+    mock_dvfs_coexist_hw_t *c = (mock_dvfs_coexist_hw_t *)ctx;
+    mock_dvfs_write64(&c->base, cluster_idx, offset, val);
+    if (offset == APPLE_CLUSTER_PSTATE_OFF) {
+        c->wrote_since_arm[cluster_idx] = true;
+    }
+}
+
+static uint64_t mock_dvfs_coexist_size(void *ctx, uint32_t cluster_idx)
+{
+    mock_dvfs_coexist_hw_t *c = (mock_dvfs_coexist_hw_t *)ctx;
+    return mock_dvfs_region_size(&c->base, cluster_idx);
+}
+
+static void test_p0_p1_el2_senr_handoff_mhz_linear_and_recovery(void)
+{
+    /* 1. MHz-linear P-state mapping on M4 T8132 (PCPU 912..4104 MHz, 18 bins) */
+    const apple_soc_dvfs_profile_t *m4_prof = apple_dvfs_get_soc_profile(APPLE_SOC_T8132);
+    assert(m4_prof != NULL);
+    const apple_cluster_desc_t *pdesc = &m4_prof->clusters[1];
+    assert(apple_dvfs_perf_pct_to_pstate(pdesc, 100u) == 18u); /* 4104 MHz */
+    assert(apple_dvfs_perf_pct_to_pstate(pdesc,  95u) == 15u); /* ~3944 -> P15 3936 MHz */
+    assert(apple_dvfs_perf_pct_to_pstate(pdesc,  90u) == 13u); /* ~3785 -> P13 3756 MHz */
+    assert(apple_dvfs_perf_pct_to_pstate(pdesc,  85u) == 12u); /* ~3625 -> P12 3624 MHz */
+    assert(apple_dvfs_perf_pct_to_pstate(pdesc,  75u) == 10u); /* ~3306 -> P10 3300 MHz */
+    assert(apple_dvfs_perf_pct_to_pstate(pdesc,  50u) ==  7u); /* ~2508 -> P7  2616 MHz */
+    assert(apple_dvfs_perf_pct_to_pstate(pdesc,  35u) ==  5u); /* ~2029 -> P5  2088 MHz */
+    assert(apple_dvfs_perf_pct_to_pstate(pdesc,   0u) ==  1u); /*  912 MHz */
+    /* Reverse mapping is also MHz-linear */
+    assert(apple_dvfs_pstate_to_perf_pct(pdesc, 10u) == 75u);  /* (3300-912)/3192 = 74.8% -> 75% */
+    assert(apple_dvfs_pstate_to_perf_pct(pdesc, 18u) == 100u);
+    assert(apple_dvfs_pstate_to_perf_pct(pdesc,  1u) == 0u);
+
+    /* 2. New m1n1 advertising SENR_CAPS (+0x70) bit 0: EL2 owns thermal cap (+0x68) & standby floor (+0x6C) ->
+     *    ZERO CLUSTER_PSTATE MMIO writes/reads on thermal clamp, recovery, or standby floor! */
+    mock_dvfs_coexist_hw_t hw;
+    memset(&hw, 0, sizeof(hw));
+    hw.base.enforce_aperture = true;
+    hw.base.aperture_size[0] = 0x80000ULL;
+    hw.base.aperture_size[1] = 0x80000ULL;
+    hw.base.pstate_reg[0] = APPLE_CLUSTER_PSTATE_M2_APSC_DIS | 4ULL;
+    hw.base.pstate_reg[1] = APPLE_CLUSTER_PSTATE_M2_APSC_DIS | 18ULL;
+
+    apple_dvfs_mmio_ops_t ops = {
+        .read64      = mock_dvfs_coexist_read64,
+        .write64     = mock_dvfs_coexist_write64,
+        .udelay      = NULL,
+        .ctx         = &hw,
+        .region_size = mock_dvfs_coexist_size
+    };
+
+    apple_dvfs_pep_t pep;
+    assert(apple_dvfs_init_passive(&pep, APPLE_SOC_T8132, &ops) == APPLE_DVFS_OK);
+    assert(pep.el2_cppc_coexist);
+
+    mock_el2_senr_t senr = {
+        .scap          = 0u,
+        .therm_cap_pct = 100u,
+        .standby_floor = 0u,
+        .senr_caps     = APPLE_EL2_SENR_CAP_CPPC_OWNS_THERM_STANDBY
+    };
+    apple_dvfs_senr_ops_t sops = {
+        .read32  = mock_senr_read32,
+        .write32 = mock_senr_write32,
+        .ctx     = &senr
+    };
+    /* Without valid SCAP magic (0x424Cxxxx), SENR handoff stays safely disabled */
+    apple_dvfs_bind_el2_senr(&pep, &sops);
+    assert(!apple_dvfs_el2_owns_thermal_standby(&pep));
+
+    /* With valid SCAP magic + SENR_CAPS bit 0, EL2 owns thermal ceiling & standby floor
+     * and bind seeds clean boot state (100% ceiling, standby=0). */
+    senr.scap = APPLE_EL2_SENR_MAGIC_VAL;
+    apple_dvfs_bind_el2_senr(&pep, &sops);
+    assert(apple_dvfs_el2_owns_thermal_standby(&pep));
+    assert(senr.therm_cap_pct == 100u && senr.therm_writes == 1u);
+    assert(senr.standby_floor == 0u && senr.standby_writes == 1u);
+
+    uint32_t acc0 = hw.base.mmio_access_count[0];
+    uint32_t acc1 = hw.base.mmio_access_count[1];
+
+    /* Thermal ceiling 75% -> writes 75 to SENR +0x68 ONLY, zero CLUSTER_PSTATE access */
+    assert(apple_dvfs_clamp_thermal_ceiling(&pep, 75u) == APPLE_DVFS_OK);
+    assert(senr.therm_cap_pct == 75u && senr.therm_writes == 2u);
+    assert(hw.base.mmio_access_count[0] == acc0 && hw.base.mmio_access_count[1] == acc1);
+    assert(hw.base.mmio_write_count[0] == 0u && hw.base.mmio_write_count[1] == 0u);
+
+    /* Standby floor engage & release -> writes 1 then 0 to SENR +0x6C ONLY, zero CLUSTER_PSTATE access */
+    assert(apple_dvfs_set_standby_floor(&pep, true) == APPLE_DVFS_OK);
+    assert(senr.standby_floor == 1u && senr.standby_writes == 2u);
+    assert(pep.standby_floor_active);
+    assert(apple_dvfs_set_standby_floor(&pep, false) == APPLE_DVFS_OK);
+    assert(senr.standby_floor == 0u && senr.standby_writes == 3u);
+    assert(!pep.standby_floor_active);
+
+    /* Thermal ceiling lift to 100% -> writes 100 to SENR +0x68 ONLY, zero CLUSTER_PSTATE access */
+    assert(apple_dvfs_clamp_thermal_ceiling(&pep, 100u) == APPLE_DVFS_OK);
+    assert(senr.therm_cap_pct == 100u && senr.therm_writes == 3u);
+    assert(hw.base.mmio_access_count[0] == acc0 && hw.base.mmio_access_count[1] == acc1);
+    assert(hw.base.mmio_write_count[0] == 0u && hw.base.mmio_write_count[1] == 0u);
+
+    /* 3. Older m1n1 (SENR_CAPS == 0) with EL2 CPPC coexist:
+     *    - Standby floor engage -> clamps to P1; release -> cleanly restores P18 (NOT stuck at P1!)
+     *    - Benign EL2 concurrent P-state readback mismatch NEVER latches cl->faulted = true!
+     *    - Real control-bit corruption DOES latch cl->faulted = true! */
+    senr.senr_caps = 0u;
+    apple_dvfs_bind_el2_senr(&pep, &sops);
+    assert(!apple_dvfs_el2_owns_thermal_standby(&pep));
+
+    uint32_t ps = 0u;
+    assert(apple_dvfs_set_standby_floor(&pep, true) == APPLE_DVFS_OK);
+    assert(apple_dvfs_read_pstate_raw(&pep, 0u, &ps) == APPLE_DVFS_OK && ps == 1u);
+    assert(apple_dvfs_read_pstate_raw(&pep, 1u, &ps) == APPLE_DVFS_OK && ps == 1u);
+
+    assert(apple_dvfs_set_standby_floor(&pep, false) == APPLE_DVFS_OK);
+    assert(apple_dvfs_read_pstate_raw(&pep, 0u, &ps) == APPLE_DVFS_OK && ps == 4u);
+    assert(apple_dvfs_read_pstate_raw(&pep, 1u, &ps) == APPLE_DVFS_OK && ps == 18u);
+
+    /* Benign concurrent EL2 CPPC readback race (EL2 changed P-state to P12 while control bits intact) */
+    hw.simulate_el2_race_once[1] = true;
+    hw.el2_race_pstate[1] = 12u;
+    assert(apple_dvfs_clamp_thermal_ceiling(&pep, 75u) == APPLE_DVFS_OK);
+    assert(!pep.clusters[1].faulted);
+
+    /* Lift back to 100% cleanly restores pre-clamp P18 */
+    assert(apple_dvfs_clamp_thermal_ceiling(&pep, 100u) == APPLE_DVFS_OK);
+    assert(apple_dvfs_read_pstate_raw(&pep, 1u, &ps) == APPLE_DVFS_OK && ps == 18u);
+    assert(!pep.clusters[1].faulted);
+
+    /* Genuine hardware control-bit corruption STILL latches faulted = true */
+    hw.corrupt_ctrl_bits_once[1] = true;
+    assert(apple_dvfs_clamp_thermal_ceiling(&pep, 75u) == APPLE_DVFS_ERR_HW_FAULT);
+    assert(pep.clusters[1].faulted);
+
+    printf("[PASS] test_p0_p1_el2_senr_handoff_mhz_linear_and_recovery (SENR +0x68/+0x6C/+0x70, MHz-linear T8132, older-m1n1 restore, benign race non-fault)\n");
+}
+
+static void test_p0_p1_m4_fanless_curve_ema_gpu_soak_and_125c_convergence(void)
+{
+    /* 1. Unified M4 fanless curve: 94 C->100%, 102 C->75%, 108 C->50%, 112 C->35%, 3 C hyst */
+    apple_fan_ctrl_t fctrl;
+    memset(&fctrl, 0, sizeof(fctrl));
+    apple_fan_ctrl_config_for_soc(&fctrl.cfg, 0x8132u);
+    assert(fctrl.cfg.is_m4_fanless);
+    assert(fctrl.cfg.fanless_start_dc == 940);
+    assert(fctrl.cfg.fanless_mid_dc   == 1020);
+    assert(fctrl.cfg.fanless_high_dc  == 1080);
+    assert(fctrl.cfg.fanless_max_dc   == 1120);
+
+    apple_dvfs_pep_t m4_pep;
+    memset(&m4_pep, 0, sizeof(m4_pep));
+    m4_pep.profile     = *apple_dvfs_get_soc_profile(APPLE_SOC_T8132);
+    m4_pep.initialized = true;
+
+    /* Both apple_fan_ctrl_eval_fanless_temp and apple_dvfs_eval_thermal_temp MUST agree identically! */
+    const int32_t temps[]     = { 850, 940, 980, 1020, 1050, 1080, 1100, 1120, 1150 };
+    const uint32_t expected[] = { 100u, 100u, 87u, 75u, 62u, 50u, 42u, 35u, 35u };
+    for (size_t i = 0u; i < sizeof(temps) / sizeof(temps[0]); i++) {
+        uint32_t c_fan = apple_fan_ctrl_eval_fanless_temp(&fctrl, temps[i], false);
+        uint32_t c_pep = apple_dvfs_eval_thermal_temp(&m4_pep, temps[i], false);
+        assert(c_fan == expected[i]);
+        assert(c_pep == expected[i]);
+    }
+
+    /* Cooling hysteresis: 93 C stays slightly throttled; <= 91.0 C (94.0 - 3.0 C) unlocks 100% */
+    assert(apple_fan_ctrl_eval_fanless_temp(&fctrl, 930, false) < 100u);
+    assert(apple_dvfs_eval_thermal_temp(&m4_pep, 930, false) < 100u);
+    assert(apple_fan_ctrl_eval_fanless_temp(&fctrl, 910, false) == 100u);
+    assert(apple_dvfs_eval_thermal_temp(&m4_pep, 910, false) == 100u);
+
+    /* 2. EMA spike rejection + GPU soak weighting: eff_temp = max(cpu_ema, gpu_ema - 5.0 C) */
+    memset(&fctrl, 0, sizeof(fctrl));
+    apple_fan_ctrl_config_for_soc(&fctrl.cfg, 0x8132u);
+
+    apple_thermal_snapshot_t snap;
+    memset(&snap, 0, sizeof(snap));
+    snap.cpu_valid = true;
+    snap.gpu_valid = true;
+    snap.cpu_deci_c = 820;  /* 82.0 C */
+    snap.gpu_deci_c = 950;  /* 95.0 C GPU gaming soak -> weighted = 90.0 C <= 94.0 C! */
+    snap.peak_deci_c = 950;
+    assert(apple_fan_ctrl_eval_fanless_snapshot(&fctrl, &snap, false) == 100u);
+    assert(fctrl.last_weighted_temp_dc == 900);
+
+    /* Single-sample CPU spike to 105.0 C: EMA moves 82.0 -> 87.8 C <= 94.0 C -> stays 100%! */
+    snap.cpu_deci_c = 1050;
+    snap.peak_deci_c = 1050;
+    assert(apple_fan_ctrl_eval_fanless_snapshot(&fctrl, &snap, false) == 100u);
+    assert(fctrl.cpu_ema_dc == 878);
+
+    /* Sustained GPU soak to 107.0 C with CPU at 88.0 C -> gpu_ema - 5.0 C reaches 102.0 C -> 75% */
+    snap.cpu_deci_c = 880;
+    snap.gpu_deci_c = 1070;
+    snap.peak_deci_c = 1070;
+    for (int s = 0; s < 30; s++) {
+        (void)apple_fan_ctrl_eval_fanless_snapshot(&fctrl, &snap, false);
+    }
+    assert(fctrl.gpu_ema_dc == 1070 && fctrl.last_weighted_temp_dc == 1020);
+    assert(fctrl.recommended_dvfs_ceiling_pct == 75u);
+
+    /* GPU powers off -> gpu_ema_seeded clears so CPU EMA alone drives recovery */
+    snap.gpu_valid = false;
+    snap.cpu_deci_c = 880;
+    snap.peak_deci_c = 880;
+    assert(apple_fan_ctrl_eval_fanless_snapshot(&fctrl, &snap, false) == 100u);
+    assert(!fctrl.gpu_ema_seeded && fctrl.last_weighted_temp_dc == 880);
+
+    /* 3. EMA 125.0 C convergence (zero fixed-point stall at 124.9 C) + crit_streak >= 5 max(ema, raw_dc) */
+    apple_thermal_acpi_filter_t flt;
+    apple_thermal_acpi_filter_init(&flt);
+    (void)apple_thermal_filter_acpi_dk(&flt, 1249);
+    assert(flt.ema_deci_c == 1249);
+    /* Next sample at 125.0 C MUST step strictly to 1250 (NEVER stall at 1249!) */
+    (void)apple_thermal_filter_acpi_dk(&flt, 1250);
+    assert(flt.ema_deci_c == 1250);
+    /* Downward step 125.0 -> 124.9 C MUST also step strictly to 1249 (zero downward stall!) */
+    (void)apple_thermal_filter_acpi_dk(&flt, 1249);
+    assert(flt.ema_deci_c == 1249);
+
+    /* Rapid runaway from 90.0 C -> 5 consecutive samples at 125.0 C:
+     * EMA is still ~116.7 C at sample 5, yet max(ema, raw_dc) emits 125.0 C (3982 dK) to trip _CRT promptly! */
+    apple_thermal_acpi_filter_init(&flt);
+    assert(apple_thermal_filter_acpi_dk(&flt, 900) == 3632u);
+    for (uint32_t s = 1u; s <= 4u; s++) {
+        uint32_t dk = apple_thermal_filter_acpi_dk(&flt, 1250);
+        assert(flt.crit_streak == s);
+        assert(dk <= APPLE_THERMAL_ACPI_SAFE_CAP_DK);
+    }
+    uint32_t trip_dk = apple_thermal_filter_acpi_dk(&flt, 1250);
+    assert(flt.crit_streak == 5u);
+    assert(flt.ema_deci_c < 1250);
+    assert(trip_dk == 3982u); /* 125.0 C == M4 TZ00._CRT! */
+    /* Read-only getter returns cached filtered output without mutating crit_streak */
+    assert(apple_thermal_filter_get_acpi_dk(&flt) == 3982u);
+    assert(flt.crit_streak == 5u);
+
+    printf("[PASS] test_p0_p1_m4_fanless_curve_ema_gpu_soak_and_125c_convergence (M4 94/102/108/112 C, EMA+GPU soak, zero 124.9 C stall, 5-sample _CRT trip)\n");
+}
+
+static void test_p1_battery_gaming_discharge_ch0r_32bit_b0dv_and_key_cache(void)
+{
+    mock_smc_hw_t hw;
+    memset(&hw, 0, sizeof(hw));
+
+    mock_smc_set_u32(&hw, APPLE_SMC_KEY_NKEY, 900u);
+    mock_smc_set_u16(&hw, APPLE_SMC_KEY_B0AV, 12600u);
+    mock_smc_set_u16(&hw, APPLE_SMC_KEY_B0DV, 11400u); /* Nominal design voltage */
+    mock_smc_set_s16(&hw, APPLE_SMC_KEY_B0AC, -1800);  /* Heavy gaming draw exceeding 30 W charger! */
+    mock_smc_set_u16(&hw, APPLE_SMC_KEY_B0RM, 4000u);
+    mock_smc_set_u16(&hw, APPLE_SMC_KEY_B0FC, 5000u);
+    mock_smc_set_u16(&hw, APPLE_SMC_KEY_B0DC, 5100u);
+    mock_smc_set_u32(&hw, APPLE_SMC_KEY_CHIS, 1u);
+    mock_smc_set_u8(&hw,  APPLE_SMC_KEY_CHCE, 1u);
+    mock_smc_set_u8(&hw,  APPLE_SMC_KEY_CHCC, 1u);
+    mock_smc_set_u8(&hw,  APPLE_SMC_KEY_CHSC, 1u);
+    mock_smc_set_hex32(&hw, APPLE_SMC_KEY_CH0R, 0u);
+    mock_smc_set_hex64(&hw, APPLE_SMC_KEY_CHNC, 0ULL);
+    mock_smc_set_flt_f(&hw, APPLE_SMC_KEY_TE09, 64.0f);
+    mock_smc_set_flt_f(&hw, APPLE_SMC_KEY_TP0V, 71.5f);
+    mock_smc_set_flt_f(&hw, APPLE_SMC_KEY_TG05, 68.0f);
+    {
+        uint8_t sp78_34c[2] = { 34u, 0u };
+        mock_smc_set_key(&hw, APPLE_SMC_KEY_TB0T, APPLE_SMC_TYPE_SP78, sp78_34c, 2u);
+    }
+
+    apple_smc_transport_ops_t ops = {
+        .send_msg        = mock_smc_send,
+        .recv_msg        = mock_smc_recv,
+        .shmem_read      = mock_smc_shmem_read,
+        .shmem_write     = mock_smc_shmem_write,
+        .on_notification = NULL,
+        .ctx             = &hw,
+        .udelay          = NULL
+    };
+
+    apple_smc_dev_t smc;
+    assert(apple_smc_init(&smc, &ops) == APPLE_SMC_OK);
+
+    /* 1. AC online + b0ac < 0 with chnc==0 & chsc==1 -> POWER_ON_LINE | DISCHARGING (NEVER CHARGING!) */
+    apple_battery_status_t batt;
+    assert(apple_smc_read_battery(&smc, &batt) == APPLE_SMC_OK);
+    assert(batt.ac_online);
+    assert(batt.power_state == (APPLE_BATT_POWER_ON_LINE | APPLE_BATT_DISCHARGING));
+    assert((batt.power_state & APPLE_BATT_CHARGING) == 0u);
+    assert(batt.rate_mw == -22680);
+    assert(batt.capacity_mwh == 45600u);       /* 4000 * 11400 / 1000 */
+    assert(batt.full_charge_mwh == 57000u);    /* 5000 * 11400 / 1000 */
+    assert(batt.design_capacity_mwh == 58140u);/* 5100 * 11400 / 1000 */
+
+    /* 2. Heavy gaming voltage sag (12600 -> 10500 mV): mWh capacity stays rock-solid (zero +/-15% swing!),
+     *    while live voltage_mv & rate_mw accurately reflect 10500 mV. */
+    mock_smc_set_u16(&hw, APPLE_SMC_KEY_B0AV, 10500u);
+    assert(apple_smc_read_battery(&smc, &batt) == APPLE_SMC_OK);
+    assert(batt.voltage_mv == 10500u);
+    assert(batt.rate_mw == -18900);
+    assert(batt.capacity_mwh == 45600u);
+    assert(batt.full_charge_mwh == 57000u);
+    assert(batt.design_capacity_mwh == 58140u);
+
+    /* 3. b0ac == 0 && chnc == 0: requires chsc != 0 before setting CHARGING! */
+    mock_smc_set_s16(&hw, APPLE_SMC_KEY_B0AC, 0);
+    mock_smc_set_u8(&hw,  APPLE_SMC_KEY_CHSC, 0u);
+    assert(apple_smc_read_battery(&smc, &batt) == APPLE_SMC_OK);
+    assert(batt.ac_online && batt.power_state == APPLE_BATT_POWER_ON_LINE);
+
+    mock_smc_set_u8(&hw,  APPLE_SMC_KEY_CHSC, 1u);
+    assert(apple_smc_read_battery(&smc, &batt) == APPLE_SMC_OK);
+    assert(batt.ac_online && batt.power_state == (APPLE_BATT_POWER_ON_LINE | APPLE_BATT_CHARGING));
+
+    /* 4. Full 32-bit CH0R inspection: upper-16 bit (1u << 16) inhibits AC, bit 8 BMS_BUSY alone does not */
+    mock_smc_set_hex32(&hw, APPLE_SMC_KEY_CH0R, 0x00010000u);
+    assert(apple_smc_read_battery(&smc, &batt) == APPLE_SMC_OK);
+    assert(!batt.ac_online && batt.charging_inhibited);
+    assert(batt.power_state == APPLE_BATT_DISCHARGING);
+
+    mock_smc_set_hex32(&hw, APPLE_SMC_KEY_CH0R, APPLE_SMC_CH0R_BMS_BUSY_BIT);
+    assert(apple_smc_read_battery(&smc, &batt) == APPLE_SMC_OK);
+    assert(batt.ac_online && !batt.charging_inhibited);
+
+    /* 5. Thermal SMC key-info caching: poll #1 probes GET_KEY_INFO, poll #2+ issues ZERO GET_KEY_INFO! */
+    hw.get_key_info_count = 0u;
+    apple_thermal_snapshot_t th;
+    assert(apple_smc_read_thermals(&smc, &th) == APPLE_SMC_OK);
+    assert(th.cpu_valid && th.cpu_deci_c == 715);
+    assert(th.gpu_valid && th.gpu_deci_c == 680);
+    assert(th.battery_valid && th.battery_deci_c == 340);
+    uint32_t poll1_info = hw.get_key_info_count;
+    assert(poll1_info > 0u);
+
+    mock_smc_set_flt_f(&hw, APPLE_SMC_KEY_TP0V, 79.2f);
+    mock_smc_set_flt_f(&hw, APPLE_SMC_KEY_TG05, 73.4f);
+    hw.get_key_info_count = 0u;
+    assert(apple_smc_read_thermals(&smc, &th) == APPLE_SMC_OK);
+    assert(hw.get_key_info_count == 0u); /* ZERO GET_KEY_INFO on poll #2 (halved mailbox round-trips!) */
+    assert(th.cpu_valid && th.cpu_deci_c == 792);
+    assert(th.gpu_valid && th.gpu_deci_c == 734);
+    assert(th.battery_valid && th.battery_deci_c == 340);
+
+    printf("[PASS] test_p1_battery_gaming_discharge_ch0r_32bit_b0dv_and_key_cache (AC+neg-current, b0ac=0+chsc, 32b CH0R, B0DV sag-free, 0 GET_KEY_INFO on poll 2)\n");
+}
+
+typedef struct {
+    uint32_t events[16];
+    uint32_t count;
+    uint32_t disp_bl;
+} mock_sleep_order_t;
+
+static void mock_order_kbd_bl(void *ctx, bool suspend, uint16_t fade_ms)
+{
+    (void)fade_ms;
+    mock_sleep_order_t *m = (mock_sleep_order_t *)ctx;
+    if (m->count < 16u) {
+        m->events[m->count++] = suspend ? 1u : 2u; /* 1=kbd_off, 2=kbd_on */
+    }
+}
+
+static void mock_order_dvfs_floor(void *ctx, bool enable)
+{
+    mock_sleep_order_t *m = (mock_sleep_order_t *)ctx;
+    if (m->count < 16u) {
+        m->events[m->count++] = enable ? 3u : 4u; /* 3=dvfs_floor_on, 4=dvfs_floor_off */
+    }
+}
+
+static int32_t mock_order_get_disp_bl(void *ctx)
+{
+    mock_sleep_order_t *m = (mock_sleep_order_t *)ctx;
+    return (int32_t)m->disp_bl;
+}
+
+static void mock_order_set_disp_bl(void *ctx, uint32_t bl)
+{
+    mock_sleep_order_t *m = (mock_sleep_order_t *)ctx;
+    m->disp_bl = bl;
+    if (m->count < 16u) {
+        m->events[m->count++] = (bl == 0u) ? 5u : 6u; /* 5=disp_off, 6=disp_on */
+    }
+}
+
+static void test_p2_sleep_display_power_before_kbd_backlight_order(void)
+{
+    mock_sleep_order_t tr;
+    memset(&tr, 0, sizeof(tr));
+    tr.disp_bl = 200u;
+
+    apple_sleep_platform_ops_t ops;
+    memset(&ops, 0, sizeof(ops));
+    ops.set_kbd_backlight_suspend = mock_order_kbd_bl;
+    ops.set_dvfs_standby_floor    = mock_order_dvfs_floor;
+    ops.get_display_bl            = mock_order_get_disp_bl;
+    ops.set_display_bl            = mock_order_set_disp_bl;
+    ops.ctx                       = &tr;
+
+    /* 1. sleep_transition_to_display_off: display_power(false) BEFORE kbd_backlight(true) */
+    apple_sleep_engine_t eng;
+    assert(apple_sleep_init(&eng, &ops, NULL) == APPLE_SLEEP_OK);
+    assert(apple_sleep_on_display_state(&eng, APPLE_DISPLAY_STATE_OFF, 1000ULL, NULL) == APPLE_SLEEP_OK);
+    assert(tr.count == 2u);
+    assert(tr.events[0] == 5u); /* disp_off FIRST */
+    assert(tr.events[1] == 1u); /* kbd_off SECOND */
+
+    /* 2. sleep_transition_enter_standby: display_power(false) BEFORE kbd_backlight(true) -> dvfs_floor(true) */
+    tr.count = 0u;
+    tr.disp_bl = 180u;
+    assert(apple_sleep_init(&eng, &ops, NULL) == APPLE_SLEEP_OK);
+    assert(apple_sleep_on_low_power_epoch(&eng, true, 2000ULL, NULL) == APPLE_SLEEP_OK);
+    assert(tr.count == 3u);
+    assert(tr.events[0] == 5u); /* disp_off FIRST */
+    assert(tr.events[1] == 1u); /* kbd_off SECOND */
+    assert(tr.events[2] == 3u); /* dvfs_floor THIRD */
+
+    printf("[PASS] test_p2_sleep_display_power_before_kbd_backlight_order (display blank strictly precedes kbd BL suspend)\n");
+}
+
 int main(void)
 {
     test_dvfs_t6041_and_multisoc();
@@ -5892,6 +6411,10 @@ int main(void)
     test_m4_live_battery_ac_unplug_and_power_state();
     test_dvfs_t8132_sw_any_adt_opp_and_readback_safety();
     test_m4_t8132_thermal_sensors_gpu_filter_and_acpi_ema_guard();
+    test_p0_p1_el2_senr_handoff_mhz_linear_and_recovery();
+    test_p0_p1_m4_fanless_curve_ema_gpu_soak_and_125c_convergence();
+    test_p1_battery_gaming_discharge_ch0r_32bit_b0dv_and_key_cache();
+    test_p2_sleep_display_power_before_kbd_backlight_order();
     printf("ALL APPLE-POWER TIER 1 TESTS PASSED.\n");
     return 0;
 }

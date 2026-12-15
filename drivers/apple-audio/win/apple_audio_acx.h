@@ -328,10 +328,14 @@ typedef struct _APPLE_AUDIO_DEVICE_CONTEXT {
     /* Active audio routing & synchronization */
     KSPIN_LOCK              HardwareLock;
     KSPIN_LOCK              SpeakerDspLock;        /* Leaf spinlock serializing SpeakerDsp + SpeakerVolMute */
+    KSPIN_LOCK              HeadphoneVolLock;      /* Leaf spinlock serializing HeadphoneVolMute */
     KSPIN_LOCK              CaptureDspLock;        /* Leaf spinlock serializing AopBeamformer, CaptureVolMute & capture ring materialization */
     KMUTEX                  DiagMutex;             /* Serializes passive-level diag IOCTLs vs PnP/Power */
+    KMUTEX                  CodecStateMutex;       /* Serializes PASSIVE_LEVEL CS42L84/SN012776/route sequences */
     KMUTEX                  I2cMutex;              /* Serializes direct PASemi I2C MMIO transfers */
     FAST_MUTEX              El2AopPowerLock;       /* Serializes full-duplex EL2 +0x5C El2AopAudioMask RMW */
+    ULONGLONG               QpcFreq;               /* Cached KeQueryPerformanceCounter frequency (Hz) */
+    ULONG                   AmpPollConsecErrors;   /* Consecutive I2C amp poll errors (>=3 trips bus loss) */
     volatile LONG           DiagActive;            /* Non-zero while diag tone/mic burst owns HW */
     volatile LONG           WatchdogEnabled;       /* 1 while one-shot safety watchdog may re-arm */
     WDFTIMER                SafetyWatchdogTimer;
@@ -483,6 +487,9 @@ struct _APPLE_STREAM_CONTEXT {
     ULONGLONG        LastReportedTotalBytes;
     ULONGLONG        LastSubmittedRenderPacket;
     BOOLEAN          HasSubmittedRenderPacket;
+    ULONGLONG        LastNotifiedQpc;
+    ULONGLONG        CapturePacketStartQpc[64];
+    BOOLEAN          HasCapturePacketStartQpc[64];
     ULONGLONG        FramesPresented;
     volatile LONG    IrqCompletions;
 };

@@ -205,14 +205,35 @@ uint32_t apple_smc_dc_to_deci_kelvin(int32_t deci_c)
     return (uint32_t)dk;
 }
 
+static int32_t smc_ema_step_dc(int32_t ema_dc, int32_t raw_dc)
+{
+    /*
+     * 1/4-weight integer EMA with rounding strictly toward raw_dc so fixed-point
+     * truncation NEVER stalls 0.1 C below a sustained target (e.g. 124.9 -> 125.0 C)
+     * in either the heating or cooling direction.
+     */
+    if (raw_dc == ema_dc) {
+        return ema_dc;
+    }
+    int64_t sum = (3LL * (int64_t)ema_dc) + (int64_t)raw_dc;
+    if (raw_dc > ema_dc) {
+        /* ceil(sum / 4) -> guaranteed >= ema_dc + 1 */
+        return (int32_t)((sum >= 0LL) ? ((sum + 3LL) / 4LL) : (sum / 4LL));
+    }
+    /* floor(sum / 4) -> guaranteed <= ema_dc - 1 */
+    return (int32_t)((sum >= 0LL) ? (sum / 4LL) : ((sum - 3LL) / 4LL));
+}
+
 void apple_thermal_acpi_filter_init(apple_thermal_acpi_filter_t *flt)
 {
     if (flt == NULL) {
         return;
     }
-    flt->ema_deci_c = 0;
-    flt->crit_streak = 0u;
-    flt->seeded = false;
+    flt->ema_deci_c     = 0;
+    flt->last_raw_dc    = 0;
+    flt->last_output_dk = APPLE_THERMAL_ACPI_MIN_DK;
+    flt->crit_streak    = 0u;
+    flt->seeded         = false;
 }
 
 uint32_t apple_thermal_filter_acpi_dk(apple_thermal_acpi_filter_t *flt, int32_t raw_dc)
@@ -237,9 +258,9 @@ uint32_t apple_thermal_filter_acpi_dk(apple_thermal_acpi_filter_t *flt, int32_t 
         flt->ema_deci_c = raw_dc;
         flt->seeded = true;
     } else {
-        int32_t sum = (3 * flt->ema_deci_c) + raw_dc;
-        flt->ema_deci_c = (sum >= 0) ? ((sum + 2) / 4) : ((sum - 2) / 4);
+        flt->ema_deci_c = smc_ema_step_dc(flt->ema_deci_c, raw_dc);
     }
+    flt->last_raw_dc = raw_dc;
 
     if (raw_dc >= APPLE_THERMAL_ACPI_CRIT_DC) {
         if (flt->crit_streak < UINT32_MAX) {
@@ -249,7 +270,17 @@ uint32_t apple_thermal_filter_acpi_dk(apple_thermal_acpi_filter_t *flt, int32_t 
         flt->crit_streak = 0u;
     }
 
-    uint32_t dk = apple_smc_dc_to_deci_kelvin(flt->ema_deci_c);
+    /*
+     * Once sustained critical runaway is confirmed (>= 5 consecutive samples
+     * >= 120.0 C), emit max(ema_deci_c, raw_dc) so _HOT/_CRT trip promptly even
+     * while the 1/4 EMA is still catching up from a rapid ramp.
+     */
+    int32_t report_dc = flt->ema_deci_c;
+    if (flt->crit_streak >= APPLE_THERMAL_ACPI_CRIT_SAMPLES && raw_dc > report_dc) {
+        report_dc = raw_dc;
+    }
+
+    uint32_t dk = apple_smc_dc_to_deci_kelvin(report_dc);
     if (dk < APPLE_THERMAL_ACPI_MIN_DK) {
         dk = APPLE_THERMAL_ACPI_MIN_DK;
     }
@@ -262,7 +293,16 @@ uint32_t apple_thermal_filter_acpi_dk(apple_thermal_acpi_filter_t *flt, int32_t 
             dk = APPLE_THERMAL_ACPI_SAFE_CAP_DK;
         }
     }
+    flt->last_output_dk = dk;
     return dk;
+}
+
+uint32_t apple_thermal_filter_get_acpi_dk(const apple_thermal_acpi_filter_t *flt)
+{
+    if (flt == NULL || !flt->seeded) {
+        return APPLE_THERMAL_ACPI_MIN_DK;
+    }
+    return flt->last_output_dk;
 }
 
 /* ==========================================================================
@@ -1055,6 +1095,15 @@ apple_smc_status_t apple_smc_read_battery(apple_smc_dev_t *smc, apple_battery_st
         b0rm = (have_brsc && b0fc > 0u) ? ((brsc * b0fc + 50u) / 100u) : 0u;
     }
 
+    /* Optional design/nominal voltage (B0DV, fallback 11400 mV 3-cell nominal) for
+     * stable mWh capacity reporting without +/-15% voltage-sag swings under gaming load. */
+    uint32_t b0dv = 0u;
+    uint32_t nom_mv = APPLE_BATT_DEFAULT_NOMINAL_MV;
+    if (smc_read_flex_u32(smc, APPLE_SMC_KEY_B0DV, &b0dv) == APPLE_SMC_OK &&
+        b0dv >= 3000u && b0dv <= 30000u) {
+        nom_mv = b0dv;
+    }
+
     /* Optional battery metadata & charger control keys degrade gracefully */
     if (smc_read_flex_u32(smc, APPLE_SMC_KEY_B0DC, &b0dc) != APPLE_SMC_OK || b0dc == 0u) {
         b0dc = b0fc;
@@ -1135,8 +1184,9 @@ apple_smc_status_t apple_smc_read_battery(apple_smc_dev_t *smc, apple_battery_st
         ac_present = (ac_n > 0u);
     }
 
+    /* Inspect full 32-bit CH0R (preserving bit 8 BMS_BUSY as the sole benign status bit). */
     bool ch0r_inhibit = have_ch0r &&
-                        ((ch0r & 0xFFFFu & ~APPLE_SMC_CH0R_BMS_BUSY_BIT) != 0u);
+                        ((ch0r & ~APPLE_SMC_CH0R_BMS_BUSY_BIT) != 0u);
     bool ch0i_inhibit = ((ch0i & 0x01u) != 0u);
 
     out_batt->voltage_mv          = b0av;
@@ -1154,12 +1204,14 @@ apple_smc_status_t apple_smc_read_battery(apple_smc_dev_t *smc, apple_battery_st
     out_batt->charging_inhibited  = (ch0c != 0u) || ch0i_inhibit || ch0r_inhibit;
     out_batt->battery_present     = (b0av > 0u) && (b0fc > 0u || have_brsc);
 
-    /* Convert mAh * mV / 1000 -> mWh (Windows BATTERY_STATUS uses mWh) */
-    out_batt->capacity_mwh        = (uint32_t)(((uint64_t)b0rm * (uint64_t)b0av) / 1000ULL);
-    out_batt->full_charge_mwh     = (uint32_t)(((uint64_t)b0fc * (uint64_t)b0av) / 1000ULL);
-    out_batt->design_capacity_mwh = (uint32_t)(((uint64_t)b0dc * (uint64_t)b0av) / 1000ULL);
+    /* Convert mAh * nominal_mV / 1000 -> mWh (Windows BATTERY_STATUS uses mWh).
+     * Using design/nominal voltage (B0DV, fallback 11400 mV) keeps DesignCapacity,
+     * FullChargedCapacity, and RemainingCapacity consistent during load-induced B0AV sag. */
+    out_batt->capacity_mwh        = (uint32_t)(((uint64_t)b0rm * (uint64_t)nom_mv) / 1000ULL);
+    out_batt->full_charge_mwh     = (uint32_t)(((uint64_t)b0fc * (uint64_t)nom_mv) / 1000ULL);
+    out_batt->design_capacity_mwh = (uint32_t)(((uint64_t)b0dc * (uint64_t)nom_mv) / 1000ULL);
 
-    /* Signed power rate in mW = current_ma * voltage_mv / 1000 */
+    /* Signed power rate in mW = current_ma * live voltage_mv / 1000 */
     int64_t power_uw = (int64_t)b0ac * (int64_t)b0av;
     out_batt->rate_mw = (int32_t)(power_uw / 1000LL);
 
@@ -1182,27 +1234,29 @@ apple_smc_status_t apple_smc_read_battery(apple_smc_dev_t *smc, apple_battery_st
         }
     } else {
         flags = APPLE_BATT_POWER_ON_LINE;
-        if ((have_bsfc && bsfc != 0u) ||
-            (have_chnc && (chnc & APPLE_SMC_CHNC_BATTERY_FULL_BIT) != 0ULL)) {
+        if (b0ac < 0) {
+            /* Heavy load exceeds adapter headroom (e.g. gaming on a 30 W charger):
+             * report POWER_ON_LINE | DISCHARGING, NEVER CHARGING with negative rate_mw. */
+            flags |= APPLE_BATT_DISCHARGING;
+        } else if ((have_bsfc && bsfc != 0u) ||
+                   (have_chnc && (chnc & APPLE_SMC_CHNC_BATTERY_FULL_BIT) != 0ULL)) {
             /* Battery full on AC: POWER_ON_LINE only */
         } else if (have_chnc) {
             if (chnc == 0ULL || chnc == APPLE_SMC_CHNC_BMS_BUSY_BIT) {
-                flags |= APPLE_BATT_CHARGING;
-            } else if (b0ac < 0) {
-                flags |= APPLE_BATT_DISCHARGING;
+                /* When b0ac == 0 and chnc == 0 (float/idle), require chsc != 0
+                 * before reporting CHARGING. */
+                if (b0ac > 0 || (have_chsc && chsc != 0u)) {
+                    flags |= APPLE_BATT_CHARGING;
+                }
             }
         } else if (have_chsc) {
             if (chsc != 0u) {
                 flags |= APPLE_BATT_CHARGING;
-            } else if (b0ac < 0) {
-                flags |= APPLE_BATT_DISCHARGING;
             }
         } else {
             /* Legacy / mock fallback when neither CHNC nor CHSC is present */
             if (b0ac > 0) {
                 flags |= APPLE_BATT_CHARGING;
-            } else if (b0ac < 0) {
-                flags |= APPLE_BATT_DISCHARGING;
             }
         }
     }
@@ -1248,45 +1302,80 @@ apple_smc_status_t apple_smc_read_lid_state(apple_smc_dev_t *smc, bool *out_lid_
  * Thermal Sensor Reader (TC0P / Tp* / Te05, Tg* / TG0P, TB0T) + Presence Cache
  * ========================================================================== */
 
-static apple_smc_status_t smc_read_temp_key(apple_smc_dev_t *smc,
-                                            uint32_t key,
-                                            int32_t *out_deci_c)
+static apple_smc_status_t smc_read_temp_key_cached(apple_smc_dev_t *smc,
+                                                   uint32_t key,
+                                                   size_t cache_idx,
+                                                   int32_t *out_deci_c)
 {
-    apple_smc_key_info_t info;
-    apple_smc_status_t st = apple_smc_get_key_info(smc, key, &info);
-    if (st != APPLE_SMC_OK) {
-        return st;
-    }
+    for (uint32_t attempt = 0u; attempt < 2u; attempt++) {
+        apple_smc_key_info_t info;
+        bool used_cache = false;
 
-    uint8_t raw[4] = { 0u, 0u, 0u, 0u };
-    size_t n = 0u;
-    size_t req = (info.size > 0u && info.size <= 4u) ? info.size : 4u;
-    st = apple_smc_read_key(smc, key, raw, req, &n);
-    if (st != APPLE_SMC_OK) {
-        return st;
-    }
-
-    int32_t dc = 0;
-    bool ok = false;
-    if (info.type_fourcc == APPLE_SMC_TYPE_FLT && n >= 4u) {
-        ok = apple_smc_decode_flt_dc(raw, &dc);
-    } else if (info.type_fourcc == APPLE_SMC_TYPE_SP78 && n >= 2u) {
-        ok = apple_smc_decode_sp78_dc(raw, &dc);
-    } else if (info.size == 0u && info.type_fourcc == 0u && n >= 4u) {
-        /* Belt-and-suspenders inline flt fallback if SRAM descriptor read returned zeros */
-        if (apple_smc_decode_flt_dc(raw, &dc) && dc >= 10 && dc <= 1200) {
-            ok = true;
+        if (cache_idx < APPLE_SMC_THERM_CACHE_COUNT &&
+            smc->therm_key_cache[cache_idx].valid) {
+            info.type_fourcc = smc->therm_key_cache[cache_idx].type_fourcc;
+            info.size        = smc->therm_key_cache[cache_idx].size;
+            info.flags       = 0u;
+            used_cache       = true;
+        } else {
+            apple_smc_status_t st = apple_smc_get_key_info(smc, key, &info);
+            if (st != APPLE_SMC_OK) {
+                return st;
+            }
+            if (cache_idx < APPLE_SMC_THERM_CACHE_COUNT &&
+                (info.type_fourcc == APPLE_SMC_TYPE_FLT ||
+                 info.type_fourcc == APPLE_SMC_TYPE_SP78) &&
+                info.size > 0u && info.size <= 4u) {
+                smc->therm_key_cache[cache_idx].type_fourcc = info.type_fourcc;
+                smc->therm_key_cache[cache_idx].size        = info.size;
+                smc->therm_key_cache[cache_idx].valid       = true;
+            }
         }
-    } else {
-        return APPLE_SMC_ERR_BAD_DATA;
+
+        uint8_t raw[4] = { 0u, 0u, 0u, 0u };
+        size_t n = 0u;
+        size_t req = (info.size > 0u && info.size <= 4u) ? info.size : 4u;
+        apple_smc_status_t st = apple_smc_read_key(smc, key, raw, req, &n);
+        if (st != APPLE_SMC_OK) {
+            if (used_cache &&
+                (st == APPLE_SMC_ERR_PROTO || st == APPLE_SMC_ERR_BAD_DATA ||
+                 st == APPLE_SMC_ERR_KEY_NOT_FND)) {
+                smc->therm_key_cache[cache_idx].valid = false;
+                if (st != APPLE_SMC_ERR_KEY_NOT_FND) {
+                    continue;
+                }
+            }
+            return st;
+        }
+
+        int32_t dc = 0;
+        bool ok = false;
+        if (info.type_fourcc == APPLE_SMC_TYPE_FLT && n >= 4u) {
+            ok = apple_smc_decode_flt_dc(raw, &dc);
+        } else if (info.type_fourcc == APPLE_SMC_TYPE_SP78 && n >= 2u) {
+            ok = apple_smc_decode_sp78_dc(raw, &dc);
+        } else if (info.size == 0u && info.type_fourcc == 0u && n >= 4u) {
+            /* Belt-and-suspenders inline flt fallback if SRAM descriptor read returned zeros */
+            if (apple_smc_decode_flt_dc(raw, &dc) && dc >= 10 && dc <= 1200) {
+                ok = true;
+            }
+        } else {
+            if (used_cache) {
+                smc->therm_key_cache[cache_idx].valid = false;
+                continue;
+            }
+            return APPLE_SMC_ERR_BAD_DATA;
+        }
+
+        if (!ok || dc < APPLE_THERMAL_MIN_VALID_DC || dc > APPLE_THERMAL_MAX_VALID_DC) {
+            return APPLE_SMC_ERR_BAD_DATA;
+        }
+
+        *out_deci_c = dc;
+        return APPLE_SMC_OK;
     }
 
-    if (!ok || dc < APPLE_THERMAL_MIN_VALID_DC || dc > APPLE_THERMAL_MAX_VALID_DC) {
-        return APPLE_SMC_ERR_BAD_DATA;
-    }
-
-    *out_deci_c = dc;
-    return APPLE_SMC_OK;
+    return APPLE_SMC_ERR_BAD_DATA;
 }
 
 apple_smc_status_t apple_smc_read_thermals(apple_smc_dev_t *smc,
@@ -1308,7 +1397,7 @@ apple_smc_status_t apple_smc_read_thermals(apple_smc_dev_t *smc,
      * middle key (Te09..Tp1R) is present. */
     int32_t cpu_dc = 0;
     bool got_cpu = false;
-    static const uint32_t cpu_keys[26] = {
+    static const uint32_t cpu_keys[APPLE_SMC_CPU_TEMP_KEY_COUNT] = {
         /* 0..7: Shared M1/M2/M3/M4 middle-of-triplet + legacy TC0P */
         APPLE_SMC_KEY_TC0P, APPLE_SMC_KEY_TP01, APPLE_SMC_KEY_TP05, APPLE_SMC_KEY_TP09,
         APPLE_SMC_KEY_TP0D, APPLE_SMC_KEY_TP0H, APPLE_SMC_KEY_TP0L, APPLE_SMC_KEY_TE05,
@@ -1322,7 +1411,7 @@ apple_smc_status_t apple_smc_read_thermals(apple_smc_dev_t *smc,
     };
     const size_t k_m4_first = 8u;
     const size_t k_m2_first = 18u;
-    for (size_t i = 0u; i < 26u; i++) {
+    for (size_t i = 0u; i < APPLE_SMC_CPU_TEMP_KEY_COUNT; i++) {
         if (i >= k_m2_first && smc->m4_cpu_keys_present) {
             break;
         }
@@ -1331,7 +1420,7 @@ apple_smc_status_t apple_smc_read_thermals(apple_smc_dev_t *smc,
             continue;
         }
         int32_t t = 0;
-        apple_smc_status_t st = smc_read_temp_key(smc, cpu_keys[i], &t);
+        apple_smc_status_t st = smc_read_temp_key_cached(smc, cpu_keys[i], i, &t);
         if (st == APPLE_SMC_OK) {
             if (i >= k_m4_first && i < k_m2_first) {
                 smc->m4_cpu_keys_present = true;
@@ -1352,17 +1441,18 @@ apple_smc_status_t apple_smc_read_thermals(apple_smc_dev_t *smc,
      * apple,no-data-below-millicelsius = <10000> and Glass AppleSmcSensors.c). */
     int32_t gpu_dc = 0;
     bool got_gpu = false;
-    static const uint32_t gpu_keys[6] = {
+    static const uint32_t gpu_keys[APPLE_SMC_GPU_TEMP_KEY_COUNT] = {
         APPLE_SMC_KEY_TG05, APPLE_SMC_KEY_TG0D, APPLE_SMC_KEY_TG0L,
         APPLE_SMC_KEY_TG0F, APPLE_SMC_KEY_TG0j, APPLE_SMC_KEY_TG0P
     };
-    for (size_t i = 0u; i < 6u; i++) {
+    for (size_t i = 0u; i < APPLE_SMC_GPU_TEMP_KEY_COUNT; i++) {
         uint32_t bit = (1u << i);
         if ((smc->gpu_temp_absent_mask & bit) != 0u) {
             continue;
         }
         int32_t t = 0;
-        apple_smc_status_t st = smc_read_temp_key(smc, gpu_keys[i], &t);
+        apple_smc_status_t st = smc_read_temp_key_cached(
+            smc, gpu_keys[i], APPLE_SMC_CPU_TEMP_KEY_COUNT + i, &t);
         if (st == APPLE_SMC_OK) {
             if (t >= APPLE_THERMAL_GPU_MIN_VALID_DC) {
                 if (!got_gpu || t > gpu_dc) {
@@ -1380,17 +1470,21 @@ apple_smc_status_t apple_smc_read_thermals(apple_smc_dev_t *smc,
     /* Battery pack temperature (TB0T / TB1T / TB2T) */
     int32_t batt_dc = 0;
     bool got_batt = false;
-    static const uint32_t batt_keys[3] = {
+    static const uint32_t batt_keys[APPLE_SMC_BATT_TEMP_KEY_COUNT] = {
         APPLE_SMC_KEY_TB0T, APPLE_SMC_KEY_TB1T, APPLE_SMC_KEY_TB2T
     };
     if (!smc->batt_temp_absent) {
-        for (size_t i = 0u; i < 3u; i++) {
+        for (size_t i = 0u; i < APPLE_SMC_BATT_TEMP_KEY_COUNT; i++) {
             uint8_t bit = (uint8_t)(1u << i);
             if ((smc->batt_temp_absent_mask & bit) != 0u) {
                 continue;
             }
             int32_t t = 0;
-            apple_smc_status_t st = smc_read_temp_key(smc, batt_keys[i], &t);
+            apple_smc_status_t st = smc_read_temp_key_cached(
+                smc,
+                batt_keys[i],
+                APPLE_SMC_CPU_TEMP_KEY_COUNT + APPLE_SMC_GPU_TEMP_KEY_COUNT + i,
+                &t);
             if (st == APPLE_SMC_OK) {
                 if (!got_batt || t > batt_dc) {
                     batt_dc = t;
@@ -1589,13 +1683,46 @@ void apple_fan_ctrl_default_config(apple_fan_pid_config_t *cfg)
         return;
     }
     cfg->target_temp_dc        = 600;   /* 60.0 C setpoint */
-    cfg->critical_temp_dc      = APPLE_THERMAL_CRITICAL_DC;      /* 95.0 C fail-safe / mid slope */
+    cfg->critical_temp_dc      = APPLE_THERMAL_CRITICAL_DC;      /* 95.0 C fail-safe / M2 mid */
     cfg->hard_guard_temp_dc    = APPLE_THERMAL_HARD_GUARD_DC;    /* 105.0 C hard guard threshold */
     cfg->fanless_start_dc      = APPLE_THERMAL_FANLESS_START_DC; /* 85.0 C macOS Air M2 onset */
+    cfg->fanless_mid_dc        = APPLE_THERMAL_FANLESS_MID_DC;   /* 95.0 C -> 75% */
+    cfg->fanless_high_dc       = APPLE_THERMAL_FANLESS_HIGH_DC;  /* 102.0 C -> 45% */
+    cfg->fanless_max_dc        = APPLE_THERMAL_FANLESS_MAX_DC;   /* 106.0 C -> 30% */
+    cfg->fanless_high_pct      = 45u;
+    cfg->fanless_floor_pct     = 30u;
+    cfg->is_m4_fanless         = false;
     cfg->kp_q8                 = 3072;  /* 12.0 RPM per 0.1 C (= 120 RPM / C) */
     cfg->ki_q8                 = 512;   /*  2.0 RPM per 0.1 C*tick */
     cfg->kd_q8                 = 1024;  /*  4.0 RPM per delta-0.1 C */
     cfg->max_slew_rpm_per_step = 800u;  /* Smooth normal ramp */
+}
+
+static void apple_fan_ctrl_apply_m4_fanless_curve(apple_fan_pid_config_t *cfg)
+{
+    if (cfg == NULL) {
+        return;
+    }
+    cfg->is_m4_fanless      = true;
+    cfg->fanless_start_dc   = APPLE_THERMAL_M4_FANLESS_START_DC; /*  94.0 C -> 100% */
+    cfg->fanless_mid_dc     = APPLE_THERMAL_M4_FANLESS_MID_DC;   /* 102.0 C ->  75% */
+    cfg->fanless_high_dc    = APPLE_THERMAL_M4_FANLESS_HIGH_DC;  /* 108.0 C ->  50% */
+    cfg->fanless_max_dc     = APPLE_THERMAL_M4_FANLESS_MAX_DC;   /* 112.0 C ->  35% */
+    cfg->fanless_high_pct   = APPLE_THERMAL_M4_FANLESS_HIGH_PCT; /*  50% */
+    cfg->fanless_floor_pct  = APPLE_THERMAL_M4_FANLESS_FLOOR_PCT;/*  35% */
+    cfg->critical_temp_dc   = APPLE_THERMAL_M4_FANLESS_MID_DC;   /* 102.0 C */
+    cfg->hard_guard_temp_dc = APPLE_THERMAL_M4_FANLESS_MAX_DC;   /* 112.0 C */
+}
+
+void apple_fan_ctrl_config_for_soc(apple_fan_pid_config_t *cfg, uint32_t soc_chip_id)
+{
+    if (cfg == NULL) {
+        return;
+    }
+    apple_fan_ctrl_default_config(cfg);
+    if (soc_chip_id == 0x8132u) {
+        apple_fan_ctrl_apply_m4_fanless_curve(cfg);
+    }
 }
 
 apple_smc_status_t apple_fan_ctrl_init(apple_fan_ctrl_t *ctrl,
@@ -1619,7 +1746,7 @@ apple_smc_status_t apple_fan_ctrl_init(apple_fan_ctrl_t *ctrl,
     uint8_t fnum = 0u;
     apple_smc_status_t st = smc_read_u8(smc, APPLE_SMC_KEY_FNUM, &fnum);
     if (st == APPLE_SMC_ERR_KEY_NOT_FND) {
-        /* Fanless Mac (e.g. M2 Air J413 / T8112) */
+        /* Fanless Mac (e.g. M2 Air J413 / T8112, M4 Air Mac16,13 / T8132) */
         fnum = 0u;
     } else if (st != APPLE_SMC_OK) {
         return st;
@@ -1629,6 +1756,9 @@ apple_smc_status_t apple_fan_ctrl_init(apple_fan_ctrl_t *ctrl,
         fnum = APPLE_SMC_MAX_FANS;
     }
     ctrl->fan_count = fnum;
+    if (ctrl->fan_count == 0u && cfg == NULL && smc->m4_cpu_keys_present) {
+        apple_fan_ctrl_apply_m4_fanless_curve(&ctrl->cfg);
+    }
     ctrl->recommended_dvfs_ceiling_pct = 100u;
 
     for (uint8_t i = 0u; i < ctrl->fan_count; i++) {
@@ -1679,6 +1809,50 @@ apple_smc_status_t apple_fan_ctrl_restore_auto(apple_fan_ctrl_t *ctrl,
     return first_err;
 }
 
+int32_t apple_fan_ctrl_update_ema_temp(apple_fan_ctrl_t *ctrl,
+                                       const apple_thermal_snapshot_t *therm)
+{
+    if (ctrl == NULL || therm == NULL) {
+        return 0;
+    }
+
+    if (therm->cpu_valid) {
+        if (!ctrl->cpu_ema_seeded) {
+            ctrl->cpu_ema_dc     = therm->cpu_deci_c;
+            ctrl->cpu_ema_seeded = true;
+        } else {
+            ctrl->cpu_ema_dc = smc_ema_step_dc(ctrl->cpu_ema_dc, therm->cpu_deci_c);
+        }
+    }
+
+    if (therm->gpu_valid) {
+        if (!ctrl->gpu_ema_seeded) {
+            ctrl->gpu_ema_dc     = therm->gpu_deci_c;
+            ctrl->gpu_ema_seeded = true;
+        } else {
+            ctrl->gpu_ema_dc = smc_ema_step_dc(ctrl->gpu_ema_dc, therm->gpu_deci_c);
+        }
+    } else {
+        /* GPU powered off: clear EMA seed so next GPU wakeup reseeds cleanly. */
+        ctrl->gpu_ema_seeded = false;
+    }
+
+    int32_t weighted = therm->peak_deci_c;
+    if (therm->cpu_valid && therm->gpu_valid) {
+        /* Weight CPU die primarily while protecting chassis/SoC against sustained
+         * GPU heat soak: eff_temp = max(cpu_ema, gpu_ema - 5.0 C). */
+        int32_t gpu_soak_dc = ctrl->gpu_ema_dc - APPLE_THERMAL_GPU_SOAK_OFFSET_DC;
+        weighted = (ctrl->cpu_ema_dc >= gpu_soak_dc) ? ctrl->cpu_ema_dc : gpu_soak_dc;
+    } else if (therm->cpu_valid) {
+        weighted = ctrl->cpu_ema_dc;
+    } else if (therm->gpu_valid) {
+        weighted = ctrl->gpu_ema_dc;
+    }
+
+    ctrl->last_weighted_temp_dc = weighted;
+    return weighted;
+}
+
 static uint32_t compute_fanless_dvfs_ceiling(apple_fan_ctrl_t *ctrl,
                                              int32_t peak_dc,
                                              bool sensor_failed,
@@ -1692,10 +1866,25 @@ static uint32_t compute_fanless_dvfs_ceiling(apple_fan_ctrl_t *ctrl,
         return APPLE_SMC_ATTACH_FAIL_CEILING_PCT;
     }
 
-    int32_t t0 = ctrl->cfg.fanless_start_dc; /* Default 850 (85.0 C) -> 100% */
-    int32_t t1 = (ctrl->cfg.critical_temp_dc > t0) ? ctrl->cfg.critical_temp_dc : (t0 + 100);
-    int32_t t2 = (t1 == APPLE_THERMAL_FANLESS_MID_DC) ? APPLE_THERMAL_FANLESS_HIGH_DC : (t1 + 70);
-    int32_t t3 = (t2 == APPLE_THERMAL_FANLESS_HIGH_DC) ? APPLE_THERMAL_FANLESS_MAX_DC : (t2 + 40);
+    int32_t t0 = (ctrl->cfg.fanless_start_dc > 0)
+                     ? ctrl->cfg.fanless_start_dc
+                     : APPLE_THERMAL_FANLESS_START_DC;
+    int32_t t1 = (ctrl->cfg.fanless_mid_dc > t0)
+                     ? ctrl->cfg.fanless_mid_dc
+                     : ((ctrl->cfg.critical_temp_dc > t0) ? ctrl->cfg.critical_temp_dc : (t0 + 100));
+    int32_t t2 = (ctrl->cfg.fanless_high_dc > t1)
+                     ? ctrl->cfg.fanless_high_dc
+                     : ((t1 == APPLE_THERMAL_FANLESS_MID_DC) ? APPLE_THERMAL_FANLESS_HIGH_DC : (t1 + 70));
+    int32_t t3 = (ctrl->cfg.fanless_max_dc > t2)
+                     ? ctrl->cfg.fanless_max_dc
+                     : ((t2 == APPLE_THERMAL_FANLESS_HIGH_DC) ? APPLE_THERMAL_FANLESS_MAX_DC : (t2 + 40));
+
+    uint32_t p_high = (ctrl->cfg.fanless_high_pct > 0u && ctrl->cfg.fanless_high_pct < 75u)
+                          ? ctrl->cfg.fanless_high_pct
+                          : 45u;
+    uint32_t p_floor = (ctrl->cfg.fanless_floor_pct > 0u && ctrl->cfg.fanless_floor_pct < p_high)
+                           ? ctrl->cfg.fanless_floor_pct
+                           : 30u;
 
     /*
      * Asymmetric deadband hysteresis for fanless recovery:
@@ -1725,12 +1914,9 @@ static uint32_t compute_fanless_dvfs_ceiling(apple_fan_ctrl_t *ctrl,
         *out_eff_dc = eff_dc;
     }
 
-    /* macOS-grade smooth fanless curve:
-     *   <=  85.0 C -> 100%
-     *   85.. 95 C  -> 100% -> 75%
-     *   95..102 C  ->  75% -> 45%
-     *  102..106 C  ->  45% -> 30%
-     *   >= 106.0 C ->  30% */
+    /* Smooth piecewise-linear fanless curve:
+     *   M4 Air (T8132): <=94->100%, 94..102->100..75%, 102..108->75..50%, 108..112->50..35%, >=112->35%
+     *   M2 Air (T8112): <=85->100%, 85.. 95->100..75%,  95..102->75..45%, 102..106->45..30%, >=106->30% */
     if (eff_dc <= t0) {
         return 100u;
     }
@@ -1744,18 +1930,20 @@ static uint32_t compute_fanless_dvfs_ceiling(apple_fan_ctrl_t *ctrl,
     if (eff_dc <= t2) {
         int32_t span = t2 - t1;
         int32_t over = eff_dc - t1;
-        int32_t drop = (over * 30 + (span / 2)) / span;
+        int32_t delta = 75 - (int32_t)p_high;
+        int32_t drop = (over * delta + (span / 2)) / span;
         int32_t ceiling = 75 - drop;
-        return (ceiling < 45) ? 45u : (uint32_t)ceiling;
+        return (ceiling < (int32_t)p_high) ? p_high : (uint32_t)ceiling;
     }
     if (eff_dc < t3) {
         int32_t span = t3 - t2;
         int32_t over = eff_dc - t2;
-        int32_t drop = (over * 15 + (span / 2)) / span;
-        int32_t ceiling = 45 - drop;
-        return (ceiling < 30) ? 30u : (uint32_t)ceiling;
+        int32_t delta = (int32_t)p_high - (int32_t)p_floor;
+        int32_t drop = (over * delta + (span / 2)) / span;
+        int32_t ceiling = (int32_t)p_high - drop;
+        return (ceiling < (int32_t)p_floor) ? p_floor : (uint32_t)ceiling;
     }
-    return 30u;
+    return p_floor;
 }
 
 uint32_t apple_fan_ctrl_eval_fanless_temp(apple_fan_ctrl_t *ctrl,
@@ -1774,6 +1962,20 @@ uint32_t apple_fan_ctrl_eval_fanless_temp(apple_fan_ctrl_t *ctrl,
     ctrl->failsafe_active = (sensor_failed || eff_dc >= ctrl->cfg.critical_temp_dc);
     ctrl->hard_guard_active = (sensor_failed || eff_dc >= ctrl->cfg.hard_guard_temp_dc);
     return ceiling;
+}
+
+uint32_t apple_fan_ctrl_eval_fanless_snapshot(apple_fan_ctrl_t *ctrl,
+                                              const apple_thermal_snapshot_t *therm,
+                                              bool sensor_failed)
+{
+    if (ctrl == NULL) {
+        return sensor_failed ? APPLE_SMC_ATTACH_FAIL_CEILING_PCT : 100u;
+    }
+    if (sensor_failed || therm == NULL) {
+        return apple_fan_ctrl_eval_fanless_temp(ctrl, ctrl->last_weighted_temp_dc, true);
+    }
+    int32_t weighted_dc = apple_fan_ctrl_update_ema_temp(ctrl, therm);
+    return apple_fan_ctrl_eval_fanless_temp(ctrl, weighted_dc, false);
 }
 
 static uint32_t compute_active_dvfs_ceiling(const apple_fan_ctrl_t *ctrl,
@@ -1820,11 +2022,21 @@ apple_smc_status_t apple_fan_ctrl_step(apple_fan_ctrl_t *ctrl,
         ctrl->sensor_fail_streak = 0u;
     }
 
-    /* Fanless platform (e.g., M2 Air J413 / T8112): macOS-grade 85..106 C curve, zero fan writes */
+    /* Fanless platform (M2 Air T8112: 85..106 C, M4 Air T8132: 94..112 C):
+     * driven by EMA-smoothed, GPU-soak-weighted die temperature, zero fan writes. */
     if (ctrl->fan_count == 0u) {
-        int32_t eff_dc = therm.peak_deci_c;
+        if (!sensor_failed && smc->m4_cpu_keys_present &&
+            !ctrl->cfg.is_m4_fanless &&
+            ctrl->cfg.fanless_start_dc == APPLE_THERMAL_FANLESS_START_DC &&
+            ctrl->cfg.fanless_mid_dc == APPLE_THERMAL_FANLESS_MID_DC) {
+            apple_fan_ctrl_apply_m4_fanless_curve(&ctrl->cfg);
+        }
+        int32_t weighted_dc = sensor_failed
+                                  ? ctrl->last_weighted_temp_dc
+                                  : apple_fan_ctrl_update_ema_temp(ctrl, &therm);
+        int32_t eff_dc = weighted_dc;
         ctrl->recommended_dvfs_ceiling_pct =
-            compute_fanless_dvfs_ceiling(ctrl, therm.peak_deci_c, sensor_failed, &eff_dc);
+            compute_fanless_dvfs_ceiling(ctrl, weighted_dc, sensor_failed, &eff_dc);
         bool critical_temp = (!sensor_failed) && (eff_dc >= ctrl->cfg.critical_temp_dc);
         bool hard_guard = (!sensor_failed) && (eff_dc >= ctrl->cfg.hard_guard_temp_dc);
         ctrl->failsafe_active = (sensor_failed || critical_temp);

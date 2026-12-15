@@ -481,9 +481,11 @@ typedef struct apple_ane_hw {
     uint32_t                       next_task_tag;
     uint64_t                       next_fence;
     uint64_t                       completed_fence;
+    uint64_t                       last_failed_fence;
     uint64_t                       last_activity_ms;
     uint32_t                       consecutive_resets;
     uint32_t                       hw_tm_info;
+    uint32_t                       pending_irq_stat;
 
     /* Telemetry counters */
     uint64_t                       tasks_submitted;
@@ -532,6 +534,7 @@ apple_ane_status_t apple_ane_hw_submit_task(apple_ane_hw_t *hw,
                                             const apple_ane_task_params_t *params,
                                             uint64_t now_ms,
                                             uint64_t *fence_out);
+bool               apple_ane_hw_ack_and_mask_irq(apple_ane_hw_t *hw);
 apple_ane_status_t apple_ane_hw_handle_irq(apple_ane_hw_t *hw,
                                            uint64_t now_ms,
                                            uint32_t *completed_count_out);

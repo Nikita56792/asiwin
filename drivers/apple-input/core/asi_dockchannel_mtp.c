@@ -1598,13 +1598,103 @@ void asi_real_dchid_rx_reset(asi_real_dchid_rx_t *rx)
     if (!rx) {
         return;
     }
-    rx->hdr_pos   = 0u;
-    rx->body_pos  = 0u;
-    rx->body_need = 0u;
-    rx->pkt_len   = 0u;
-    rx->channel   = 0u;
-    rx->seq       = 0u;
-    rx->iface     = 0u;
+    rx->hdr_pos    = 0u;
+    rx->body_pos   = 0u;
+    rx->body_need  = 0u;
+    rx->pkt_len    = 0u;
+    rx->channel    = 0u;
+    rx->seq        = 0u;
+    rx->iface      = 0u;
+    rx->replay_pos = 0u;
+    rx->replay_len = 0u;
+}
+
+static bool real_dchid_hdr_valid(const uint8_t hdr[8])
+{
+    uint8_t  ch      = hdr[1];
+    uint16_t pkt_len = asi_get_le16(hdr + 2u);
+    uint8_t  iface   = hdr[5];
+    return hdr[0] == 8u &&
+           (ch == ASI_REAL_DCHID_CH_CMD || ch == ASI_REAL_DCHID_CH_REPORT) &&
+           iface < ASI_REAL_DCHID_MAX_IFACES &&
+           hdr[6] == 0u &&
+           hdr[7] == 0u &&
+           pkt_len >= 8u &&
+           (pkt_len & 3u) == 0u &&
+           ((uint32_t)pkt_len + 4u) <= ASI_REAL_DCHID_RX_BUF_SIZE;
+}
+
+static void real_dchid_trim_hdr_candidates(asi_real_dchid_rx_t *rx)
+{
+    while (rx->hdr_pos > 0u) {
+        bool keep = (rx->hdr[0] == 8u);
+        if (keep && rx->hdr_pos >= 2u &&
+            rx->hdr[1] != ASI_REAL_DCHID_CH_CMD &&
+            rx->hdr[1] != ASI_REAL_DCHID_CH_REPORT) {
+            keep = false;
+        }
+        if (keep && rx->hdr_pos >= 4u) {
+            uint16_t pl = asi_get_le16(rx->hdr + 2u);
+            if (pl < 8u || (pl & 3u) != 0u ||
+                ((uint32_t)pl + 4u) > ASI_REAL_DCHID_RX_BUF_SIZE) {
+                keep = false;
+            }
+        }
+        if (keep && rx->hdr_pos >= 6u &&
+            rx->hdr[5] >= ASI_REAL_DCHID_MAX_IFACES) {
+            keep = false;
+        }
+        if (keep && rx->hdr_pos >= 7u && rx->hdr[6] != 0u) {
+            keep = false;
+        }
+        if (keep) {
+            break;
+        }
+        for (uint32_t k = 0u; k + 1u < rx->hdr_pos; ++k) {
+            rx->hdr[k] = rx->hdr[k + 1u];
+        }
+        rx->hdr_pos--;
+    }
+}
+
+static void real_dchid_prepend_rescan(asi_real_dchid_rx_t *rx)
+{
+    uint32_t rem    = (rx->replay_len >= rx->replay_pos) ? (rx->replay_len - rx->replay_pos) : 0u;
+    uint32_t prefix = 7u + rx->body_need;
+    uint32_t cap    = (uint32_t)sizeof(rx->replay);
+
+    if (prefix > cap) {
+        prefix = cap;
+    }
+    if (rem > cap - prefix) {
+        rem = cap - prefix;
+    }
+    if (rem > 0u) {
+        if (prefix > rx->replay_pos) {
+            for (uint32_t i = rem; i > 0u; --i) {
+                rx->replay[prefix + i - 1u] = rx->replay[rx->replay_pos + i - 1u];
+            }
+        } else if (prefix < rx->replay_pos) {
+            for (uint32_t i = 0u; i < rem; ++i) {
+                rx->replay[prefix + i] = rx->replay[rx->replay_pos + i];
+            }
+        }
+    }
+    for (uint32_t i = 0u; i < 7u && i < prefix; ++i) {
+        rx->replay[i] = rx->hdr[1u + i];
+    }
+    if (prefix > 7u) {
+        asi_memcpy(rx->replay + 7u, rx->body, (size_t)(prefix - 7u));
+    }
+    rx->replay_pos = 0u;
+    rx->replay_len = prefix + rem;
+    rx->hdr_pos    = 0u;
+    rx->body_pos   = 0u;
+    rx->body_need  = 0u;
+    rx->pkt_len    = 0u;
+    rx->channel    = 0u;
+    rx->seq        = 0u;
+    rx->iface      = 0u;
 }
 
 asi_status_t asi_real_dchid_rx_feed(asi_real_dchid_rx_t *rx,
@@ -1613,6 +1703,8 @@ asi_status_t asi_real_dchid_rx_feed(asi_real_dchid_rx_t *rx,
                                     asi_real_dchid_pkt_t *out_pkt)
 {
     size_t pos = 0u;
+    bool   had_crc_err = false;
+    bool   rescan_only = false;
 
     if (!rx || (!src && src_len > 0u) || !out_consumed || !out_pkt) {
         return ASI_ERR_ARG;
@@ -1620,52 +1712,81 @@ asi_status_t asi_real_dchid_rx_feed(asi_real_dchid_rx_t *rx,
     *out_consumed = 0u;
     asi_memzero(out_pkt, sizeof(*out_pkt));
 
-    while (pos < src_len) {
+    for (;;) {
+        bool have_replay = (rx->replay_pos < rx->replay_len);
+        if (!have_replay && (rescan_only || pos >= src_len)) {
+            if (had_crc_err && rx->body_need == 0u) {
+                real_dchid_trim_hdr_candidates(rx);
+            }
+            break;
+        }
+
         if (rx->body_need == 0u) {
             /* Phase 1: collect and validate 8-byte outer DockChannel-HID header */
-            while (rx->hdr_pos < 8u && pos < src_len) {
-                rx->hdr[rx->hdr_pos++] = src[pos++];
+            bool from_replay = have_replay;
+            while (rx->hdr_pos < 8u) {
+                if (rx->replay_pos < rx->replay_len) {
+                    rx->hdr[rx->hdr_pos++] = rx->replay[rx->replay_pos++];
+                    from_replay = true;
+                } else if (!rescan_only && pos < src_len) {
+                    rx->hdr[rx->hdr_pos++] = src[pos++];
+                    from_replay = false;
+                } else {
+                    break;
+                }
             }
             if (rx->hdr_pos < 8u) {
+                if (had_crc_err) {
+                    real_dchid_trim_hdr_candidates(rx);
+                }
                 break;
             }
 
-            uint8_t  ch      = rx->hdr[1];
-            uint16_t pkt_len = asi_get_le16(rx->hdr + 2u);
-            uint8_t  iface   = rx->hdr[5];
-            if (rx->hdr[0] != 8u ||
-                (ch != ASI_REAL_DCHID_CH_CMD && ch != ASI_REAL_DCHID_CH_REPORT) ||
-                iface >= ASI_REAL_DCHID_MAX_IFACES ||
-                pkt_len < 8u ||
-                (pkt_len & 3u) != 0u ||
-                ((uint32_t)pkt_len + 4u) > ASI_REAL_DCHID_RX_BUF_SIZE) {
+            if (!real_dchid_hdr_valid(rx->hdr)) {
                 /* Slide header window by 1 byte to resync without flushing FIFO */
                 for (uint32_t k = 0u; k < 7u; ++k) {
                     rx->hdr[k] = rx->hdr[k + 1u];
                 }
                 rx->hdr_pos = 7u;
-                rx->resync_count++;
+                if (!from_replay) {
+                    rx->resync_count++;
+                }
                 continue;
             }
 
-            rx->channel   = ch;
-            rx->pkt_len   = pkt_len;
+            rx->channel   = rx->hdr[1];
+            rx->pkt_len   = asi_get_le16(rx->hdr + 2u);
             rx->seq       = rx->hdr[4];
-            rx->iface     = iface;
+            rx->iface     = rx->hdr[5];
             rx->body_pos  = 0u;
-            rx->body_need = (uint32_t)pkt_len + 4u;
+            rx->body_need = (uint32_t)rx->pkt_len + 4u;
         }
 
         /* Phase 2: collect body + 4-byte ones'-complement checksum */
-        size_t need_left = (size_t)(rx->body_need - rx->body_pos);
-        size_t avail     = src_len - pos;
-        size_t take      = (avail < need_left) ? avail : need_left;
+        while (rx->body_pos < rx->body_need) {
+            size_t need_left = (size_t)(rx->body_need - rx->body_pos);
+            if (rx->replay_pos < rx->replay_len) {
+                size_t avail = (size_t)(rx->replay_len - rx->replay_pos);
+                size_t take  = (avail < need_left) ? avail : need_left;
+                asi_memcpy(rx->body + rx->body_pos, rx->replay + rx->replay_pos, take);
+                rx->body_pos   += (uint32_t)take;
+                rx->replay_pos += (uint32_t)take;
+            } else if (!rescan_only && pos < src_len) {
+                size_t avail = src_len - pos;
+                size_t take  = (avail < need_left) ? avail : need_left;
+                asi_memcpy(rx->body + rx->body_pos, src + pos, take);
+                rx->body_pos += (uint32_t)take;
+                pos          += take;
+            } else {
+                break;
+            }
+        }
 
-        asi_memcpy(rx->body + rx->body_pos, src + pos, take);
-        rx->body_pos += (uint32_t)take;
-        pos          += take;
+        if (rx->body_pos < rx->body_need) {
+            break;
+        }
 
-        if (rx->body_pos == rx->body_need) {
+        {
             uint32_t csum = real_dchid_sum_words(rx->hdr, 8u) +
                             real_dchid_sum_words(rx->body, (size_t)rx->body_need);
             uint16_t pkt_len = rx->pkt_len;
@@ -1673,33 +1794,58 @@ asi_status_t asi_real_dchid_rx_feed(asi_real_dchid_rx_t *rx,
             uint8_t  seq     = rx->seq;
             uint8_t  iface   = rx->iface;
 
-            asi_real_dchid_rx_reset(rx);
-            *out_consumed = pos;
-
             if (csum != 0xFFFFFFFFu) {
-                rx->checksum_errors++;
-                return ASI_ERR_CRC;
+                if (!had_crc_err) {
+                    rx->checksum_errors++;
+                }
+                had_crc_err = true;
+                /* Rescan hdr[1..7] + body[0..body_need-1] instead of discarding them */
+                real_dchid_prepend_rescan(rx);
+                rescan_only = true;
+                continue;
             }
 
-            uint8_t  sub_flags = rx->body[0];
-            uint16_t sub_len   = asi_get_le16(rx->body + 2u);
-            uint32_t retcode   = asi_get_le32(rx->body + 4u);
-            if ((uint32_t)sub_len + 8u > (uint32_t)pkt_len) {
-                rx->resync_count++;
-                return ASI_ERR_PROTO;
-            }
+            {
+                uint8_t  sub_flags = rx->body[0];
+                uint16_t sub_len   = asi_get_le16(rx->body + 2u);
+                uint32_t retcode   = asi_get_le32(rx->body + 4u);
 
-            out_pkt->channel   = channel;
-            out_pkt->seq       = seq;
-            out_pkt->iface     = iface;
-            out_pkt->sub_flags = sub_flags;
-            out_pkt->sub_len   = sub_len;
-            out_pkt->retcode   = retcode;
-            out_pkt->payload   = rx->body + 8u;
-            return ASI_COMPLETE;
+                /* Reset active frame state while preserving any queued replay bytes */
+                rx->hdr_pos   = 0u;
+                rx->body_pos  = 0u;
+                rx->body_need = 0u;
+                rx->pkt_len   = 0u;
+                rx->channel   = 0u;
+                rx->seq       = 0u;
+                rx->iface     = 0u;
+                if (rx->replay_pos >= rx->replay_len) {
+                    rx->replay_pos = 0u;
+                    rx->replay_len = 0u;
+                }
+
+                if ((uint32_t)sub_len + 8u > (uint32_t)pkt_len) {
+                    rx->resync_count++;
+                    *out_consumed = pos;
+                    return ASI_ERR_PROTO;
+                }
+
+                *out_consumed      = pos;
+                out_pkt->channel   = channel;
+                out_pkt->seq       = seq;
+                out_pkt->iface     = iface;
+                out_pkt->sub_flags = sub_flags;
+                out_pkt->sub_len   = sub_len;
+                out_pkt->retcode   = retcode;
+                out_pkt->payload   = rx->body + 8u;
+                return ASI_COMPLETE;
+            }
         }
     }
 
+    if (rx->replay_pos >= rx->replay_len) {
+        rx->replay_pos = 0u;
+        rx->replay_len = 0u;
+    }
     *out_consumed = pos;
-    return ASI_ERR_EMPTY;
+    return had_crc_err ? ASI_ERR_CRC : ASI_ERR_EMPTY;
 }

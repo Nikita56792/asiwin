@@ -36,6 +36,7 @@
       <TreatAngleIncludeAsExternal>true</TreatAngleIncludeAsExternal>
       <ExternalWarningLevel>TurnOffAllWarnings</ExternalWarningLevel>
       <LanguageStandard_C>stdc11</LanguageStandard_C>
+      <AdditionalOptions>/Qvec- %(AdditionalOptions)</AdditionalOptions>
     </ClCompile>
     <Link>
       <AdditionalDependencies>vhfkm.lib;hidparse.lib;%(AdditionalDependencies)</AdditionalDependencies>

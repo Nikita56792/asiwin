@@ -20,11 +20,11 @@
 #define APPLE_ANS_DRIVER_VERSION_HEX    0x0100000Bu /* 1.0.0.11 */
 #define APPLE_ANS_SIGNATURE             0x414E5332u /* "ANS2" */
 #define APPLE_ANS_MAX_ACCESS_RANGES     5u
-#define APPLE_ANS_MBOX_TIMER_PREIRQ_US  1000u       /* 1 ms fast poll while !IrqSeen & IOs active */
-#define APPLE_ANS_MBOX_TIMER_ACTIVE_US  5000u       /* 5 ms zero-MMIO peek watchdog while IOs active */
-#define APPLE_ANS_MBOX_TIMER_IDLE_US    50000u      /* 50 ms idle poll (RTKit every 10th tick = 500 ms) */
-#define APPLE_ANS_IDLE_RTKIT_DIV        10u         /* Idle RTKit mailbox service divider */
-#define APPLE_ANS_IRQ_MAX_DRAIN_PASSES  4u          /* Bounded post-DB CQ re-check passes in ISR */
+#define APPLE_ANS_MBOX_TIMER_PREIRQ_US    1000u     /* 1 ms fast poll while !IrqSeen & IOs active */
+#define APPLE_ANS_MBOX_TIMER_ACTIVE_US    25000u    /* 25 ms lock-free RAM peek watchdog while IOs active */
+#define APPLE_ANS_MBOX_TIMER_IDLE_US      50000u    /* 50 ms idle watchdog interval */
+#define APPLE_ANS_RTKIT_POLL_INTERVAL_US  500000u   /* 500 ms RTKit mailbox service (decoupled from I/O) */
+#define APPLE_ANS_IRQ_MAX_DRAIN_PASSES    4u        /* Bounded post-DB CQ re-check passes in ISR */
 #define APPLE_ANS_SYNC_TIMEOUT_US       2000000u    /* 2 s init/admin timeout */
 #define APPLE_ANS_SHUTDOWN_TIMEOUT_US   500000u     /* 500 ms bounded shutdown/quiesce timeout */
 #define WEL2_ANS_RESET_ID               0xC6000008ULL /* EL2 m1n1 PMGR+RTKit ANS2 reset HVC */
@@ -65,18 +65,20 @@
 struct _APPLE_ANS_ADAPTER;
 
 typedef struct _APPLE_ANS_SLOT {
-    volatile LONG        Busy;
+    volatile LONG        Busy;          /* 0 = free, 1 = active, 2 = retiring */
+    ULONG                TransferBytes;
+    PSCSI_REQUEST_BLOCK  Srb;
     BOOLEAN              IsWrite;
     BOOLEAN              IsShutdown;
-    PSCSI_REQUEST_BLOCK  Srb;
-    ULONG                TransferBytes;
+    UCHAR                Pad[ANS_CACHELINE_BYTES - 18u];
 } APPLE_ANS_SLOT, *PAPPLE_ANS_SLOT;
+
+ANS_STATIC_ASSERT(sizeof(APPLE_ANS_SLOT) == ANS_CACHELINE_BYTES,
+                  ans_slot_must_match_128b_cacheline);
 
 typedef struct _APPLE_ANS_IO_QUEUE {
     struct _APPLE_ANS_ADAPTER *Adapter;
-    ULONG                      QueueId; /* 1..ANS_MAX_IO_QUEUES */
-    KSPIN_LOCK                 Lock;
-    volatile LONG              DrainGuard;
+    ULONG                      QueueId; /* ANS_QUEUE_IO (1) */
     PUCHAR                     PrpListVa[ANS_IO_QUEUE_DEPTH];
     ULONGLONG                  PrpListPa[ANS_IO_QUEUE_DEPTH];
     APPLE_ANS_SLOT             Slots[ANS_IO_QUEUE_DEPTH];
@@ -128,19 +130,25 @@ typedef struct _APPLE_ANS_ADAPTER {
     BOOLEAN                  SartReady;
     BOOLEAN                  RtkitReady;
     BOOLEAN                  Ready;
+    volatile LONG            AdapterReady;
     BOOLEAN                  ShuttingDown;
     BOOLEAN                  ShutDown;
     BOOLEAN                  PassiveInitRequested;
+    BOOLEAN                  PerfOptsInitialized;
+    ULONG                    MaxTransferBytes;
+    ULONG                    VwcDiagFlags;
+    ULONG                    El2ResetCount;
+
+    /* Separate read-mostly/submit fields from ISR/timer-mutated counters (128 B M4 line) */
+    UCHAR                    PadIsrCacheline[ANS_CACHELINE_BYTES];
     BOOLEAN                  IrqSeen;
     BOOLEAN                  TimerFastArmed;
     ULONG                    IrqCount;
     ULONG                    TimerDrainCount;
     ULONG                    CmdErrCount;
-    ULONG                    MaxTransferBytes;
     ULONG                    WatchdogDrainCount;
-    ULONG                    IdleTimerTicks;
-    ULONG                    VwcDiagFlags;
-    ULONG                    El2ResetCount;
+    ULONG                    LastTimerIntervalUs;
+    ULONG                    RtkitPollAccumUs;
 
     /* Shutdown DPC (initialized via StorPortEnablePassiveInitialization) */
     STOR_DPC                 ShutdownDpc;

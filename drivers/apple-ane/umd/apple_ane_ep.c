@@ -25,6 +25,8 @@
 #    define WIN32_LEAN_AND_MEAN
 #  endif
 #  include <windows.h>
+#else
+#  include <pthread.h>
 #endif
 
 /* ==========================================================================
@@ -65,6 +67,15 @@ typedef struct ane_ep_ort_slot {
 } ane_ep_ort_slot_t;
 
 static ane_ep_ort_slot_t g_ort_bindings[ANE_EP_MAX_ORT_BINDINGS];
+#if defined(_WIN32)
+static SRWLOCK g_ort_bindings_lock = SRWLOCK_INIT;
+static void ane_ep_ort_lock(void)   { AcquireSRWLockExclusive(&g_ort_bindings_lock); }
+static void ane_ep_ort_unlock(void) { ReleaseSRWLockExclusive(&g_ort_bindings_lock); }
+#else
+static pthread_mutex_t g_ort_bindings_lock = PTHREAD_MUTEX_INITIALIZER;
+static void ane_ep_ort_lock(void)   { (void)pthread_mutex_lock(&g_ort_bindings_lock); }
+static void ane_ep_ort_unlock(void) { (void)pthread_mutex_unlock(&g_ort_bindings_lock); }
+#endif
 
 /* ==========================================================================
  * Overflow-Safe Arithmetic & Bounded String Helpers
@@ -1733,10 +1744,13 @@ static apple_ane_status_t ane_ep_ort_store_binding(const OrtSessionOptions *opti
                                                    const ane_ep_ort_binding_info_t *info)
 {
     int32_t free_idx = -1;
+    apple_ane_status_t st = APPLE_ANE_OK;
 
+    ane_ep_ort_lock();
     for (uint32_t i = 0u; i < ANE_EP_MAX_ORT_BINDINGS; ++i) {
         if (g_ort_bindings[i].in_use && g_ort_bindings[i].key == options) {
             g_ort_bindings[i].info = *info;
+            ane_ep_ort_unlock();
             return APPLE_ANE_OK;
         }
         if (!g_ort_bindings[i].in_use && free_idx < 0) {
@@ -1744,12 +1758,14 @@ static apple_ane_status_t ane_ep_ort_store_binding(const OrtSessionOptions *opti
         }
     }
     if (free_idx < 0) {
-        return APPLE_ANE_ERR_NO_MEMORY;
+        st = APPLE_ANE_ERR_NO_MEMORY;
+    } else {
+        g_ort_bindings[free_idx].in_use = true;
+        g_ort_bindings[free_idx].key    = options;
+        g_ort_bindings[free_idx].info   = *info;
     }
-    g_ort_bindings[free_idx].in_use = true;
-    g_ort_bindings[free_idx].key    = options;
-    g_ort_bindings[free_idx].info   = *info;
-    return APPLE_ANE_OK;
+    ane_ep_ort_unlock();
+    return st;
 }
 
 ANE_EP_API OrtStatus * ANE_EP_CALL OrtSessionOptionsAppendExecutionProvider_AppleAne_V2(
@@ -1876,16 +1892,20 @@ ANE_EP_API bool ANE_EP_CALL ane_ep_ort_get_binding(
     const OrtSessionOptions *options,
     ane_ep_ort_binding_info_t *out_info)
 {
+    bool found = false;
     if (options == NULL || out_info == NULL) {
         return false;
     }
+    ane_ep_ort_lock();
     for (uint32_t i = 0u; i < ANE_EP_MAX_ORT_BINDINGS; ++i) {
         if (g_ort_bindings[i].in_use && g_ort_bindings[i].key == options) {
             *out_info = g_ort_bindings[i].info;
-            return true;
+            found = true;
+            break;
         }
     }
-    return false;
+    ane_ep_ort_unlock();
+    return found;
 }
 
 ANE_EP_API void ANE_EP_CALL ane_ep_ort_detach(const OrtSessionOptions *options)
@@ -1893,12 +1913,14 @@ ANE_EP_API void ANE_EP_CALL ane_ep_ort_detach(const OrtSessionOptions *options)
     if (options == NULL) {
         return;
     }
+    ane_ep_ort_lock();
     for (uint32_t i = 0u; i < ANE_EP_MAX_ORT_BINDINGS; ++i) {
         if (g_ort_bindings[i].in_use && g_ort_bindings[i].key == options) {
             memset(&g_ort_bindings[i], 0, sizeof(g_ort_bindings[i]));
-            return;
+            break;
         }
     }
+    ane_ep_ort_unlock();
 }
 
 ANE_EP_API void ANE_EP_CALL ane_ep_ort_release_status(OrtStatus *status)

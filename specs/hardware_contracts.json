@@ -294,7 +294,7 @@
         "ACPI\\AURA8171"
       ],
       "required_inf_entries": [
-        "HKR,,VulkanDriverName,%REG_SZ%,%13%\\asahi_d3dkmt_icd.json"
+        "HKR,,VulkanDriverName,%REG_SZ%,\"%13%\\asahi_d3dkmt_icd.json\""
       ],
       "forbidden_inf_patterns": []
     }

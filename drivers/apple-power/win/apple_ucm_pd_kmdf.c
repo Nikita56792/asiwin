@@ -1717,7 +1717,10 @@ AppleUcmEvtPrepareHardware(
             WDF_IO_QUEUE_CONFIG qCfg;
             WDF_IO_QUEUE_CONFIG_INIT(&qCfg, WdfIoQueueDispatchSequential);
             qCfg.EvtIoDeviceControl = AppleUcmEvtIoDeviceControl;
-            NTSTATUS qSt = WdfIoQueueCreate(Device, &qCfg, WDF_NO_OBJECT_ATTRIBUTES, &dev->HwQueue);
+            WDF_OBJECT_ATTRIBUTES qAttrs;
+            WDF_OBJECT_ATTRIBUTES_INIT(&qAttrs);
+            qAttrs.ExecutionLevel = WdfExecutionLevelPassive;
+            NTSTATUS qSt = WdfIoQueueCreate(Device, &qCfg, &qAttrs, &dev->HwQueue);
             if (!NT_SUCCESS(qSt)) {
                 dev->UcmCxReady = FALSE;
             }
@@ -2297,7 +2300,10 @@ AppleAtcPhyDeviceAdd(
     WDF_IO_QUEUE_CONFIG qCfg;
     WDF_IO_QUEUE_CONFIG_INIT_DEFAULT_QUEUE(&qCfg, WdfIoQueueDispatchParallel);
     qCfg.EvtIoDeviceControl = AppleAtcEvtIoDeviceControl;
-    status = WdfIoQueueCreate(device, &qCfg, WDF_NO_OBJECT_ATTRIBUTES, WDF_NO_HANDLE);
+    WDF_OBJECT_ATTRIBUTES qAttrs;
+    WDF_OBJECT_ATTRIBUTES_INIT(&qAttrs);
+    qAttrs.ExecutionLevel = WdfExecutionLevelPassive;
+    status = WdfIoQueueCreate(device, &qCfg, &qAttrs, WDF_NO_HANDLE);
     if (!NT_SUCCESS(status)) {
         return status;
     }

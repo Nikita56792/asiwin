@@ -73,12 +73,13 @@
       <ExternalWarningLevel>TurnOffAllWarnings</ExternalWarningLevel>
       <AdditionalIncludeDirectories>$(ProjectDir)..\core;$(ProjectDir)..\win;%(AdditionalIncludeDirectories)</AdditionalIncludeDirectories>
       <PreprocessorDefinitions>_ARM64_;ARM64;_WIN64;APPLE_BT_STANDALONE=1;APPLE_WLAN_BT_MULTI_SOC=1;%(PreprocessorDefinitions)</PreprocessorDefinitions>
+      <AdditionalOptions>/Qvec- %(AdditionalOptions)</AdditionalOptions>
     </ClCompile>
     <Link>
       <AdditionalDependencies>wdmguid.lib;%(AdditionalDependencies)</AdditionalDependencies>
     </Link>
     <Inf>
-      <TimeStamp>1.0.0.24</TimeStamp>
+      <TimeStamp>1.0.0.25</TimeStamp>
     </Inf>
   </ItemDefinitionGroup>
 

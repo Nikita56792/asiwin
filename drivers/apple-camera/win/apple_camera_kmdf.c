@@ -159,10 +159,12 @@ typedef struct _APPCAM_DEVICE_CONTEXT {
     BOOLEAN                         IrqConnected;
 
     /* Synchronization & active pin handles */
+    FAST_MUTEX                      ControlMutex;
     KSPIN_LOCK                      CispLock;
     KSPIN_LOCK                      DmaListLock;
     PKSPIN                          ActivePin;
     PKSPIN                          ActiveStillPin;
+    BOOLEAN                         PreviewPreemptedByStill;
     ULONG64                         StillFramesCaptured;
     BOOLEAN                         DpcServiceEnabled;
     BOOLEAN                         HardwareStarted;
@@ -562,13 +564,14 @@ static void AppCamDmaFree(void *vctx, void *virt, uint64_t pa, size_t size)
 
 static void AppCamBarrier(void *vctx)
 {
-    AppCamFlushAllDma((PAPPCAM_DEVICE_CONTEXT)vctx, FALSE);
+    UNREFERENCED_PARAMETER(vctx);
+    AppCamMemoryBarrierFull();
 }
 
 static void AppCamReadBarrier(void *vctx)
 {
+    UNREFERENCED_PARAMETER(vctx);
     AppCamMemoryBarrierFull();
-    AppCamFlushAllDma((PAPPCAM_DEVICE_CONTEXT)vctx, TRUE);
 }
 
 static void AppCamSyncForDevice(void *vctx, void *virt, size_t size)
@@ -1434,7 +1437,7 @@ static NTSTATUS AppCamCameraControlSet(_In_ PIRP Irp,
         return STATUS_DEVICE_NOT_READY;
     }
 
-    KeAcquireSpinLock(&devCtx->CispLock, &oldIrql);
+    ExAcquireFastMutex(&devCtx->ControlMutex);
     (VOID)apple_isp_cisp_get_controls(&devCtx->Cisp, &ctrl);
 
     switch (Request->Id) {
@@ -1462,12 +1465,13 @@ static NTSTATUS AppCamCameraControlSet(_In_ PIRP Irp,
         }
         break;
     default:
-        KeReleaseSpinLock(&devCtx->CispLock, oldIrql);
+        ExReleaseFastMutex(&devCtx->ControlMutex);
         return STATUS_NOT_SUPPORTED;
     }
 
     ispSt = apple_isp_cisp_set_controls(&devCtx->Cisp, &ctrl);
-    KeReleaseSpinLock(&devCtx->CispLock, oldIrql);
+    ExReleaseFastMutex(&devCtx->ControlMutex);
+    UNREFERENCED_PARAMETER(oldIrql);
 
     AppCamPublishTelemetry(devCtx);
     return (ispSt == APPLE_ISP_OK) ? STATUS_SUCCESS : STATUS_DEVICE_NOT_READY;
@@ -1549,7 +1553,7 @@ static NTSTATUS AppCamVideoProcAmpSet(_In_ PIRP Irp,
         return STATUS_DEVICE_NOT_READY;
     }
 
-    KeAcquireSpinLock(&devCtx->CispLock, &oldIrql);
+    ExAcquireFastMutex(&devCtx->ControlMutex);
     (VOID)apple_isp_cisp_get_controls(&devCtx->Cisp, &ctrl);
 
     switch (Request->Id) {
@@ -1570,12 +1574,13 @@ static NTSTATUS AppCamVideoProcAmpSet(_In_ PIRP Irp,
         ctrl.backlight_comp = prop->Value;
         break;
     default:
-        KeReleaseSpinLock(&devCtx->CispLock, oldIrql);
+        ExReleaseFastMutex(&devCtx->ControlMutex);
         return STATUS_NOT_SUPPORTED;
     }
 
     ispSt = apple_isp_cisp_set_controls(&devCtx->Cisp, &ctrl);
-    KeReleaseSpinLock(&devCtx->CispLock, oldIrql);
+    ExReleaseFastMutex(&devCtx->ControlMutex);
+    UNREFERENCED_PARAMETER(oldIrql);
 
     AppCamPublishTelemetry(devCtx);
     return (ispSt == APPLE_ISP_OK) ? STATUS_SUCCESS : STATUS_DEVICE_NOT_READY;
@@ -1854,14 +1859,24 @@ static NTSTATUS AppCamPinIntersectHandler(_In_ PVOID Context,
         }
     }
 
-    if (callerRange->bFixedSizeSamples != descRange->bFixedSizeSamples ||
-        callerRange->bTemporalCompression != descRange->bTemporalCompression ||
-        callerRange->StreamDescriptionFlags != descRange->StreamDescriptionFlags ||
-        callerRange->MemoryAllocationFlags != descRange->MemoryAllocationFlags ||
-        RtlCompareMemory(&callerRange->ConfigCaps, &descRange->ConfigCaps,
-                         sizeof(KS_VIDEO_STREAM_CONFIG_CAPS)) !=
-            sizeof(KS_VIDEO_STREAM_CONFIG_CAPS)) {
+    /* Match Major/Sub/Specifier + dimensions rather than byte-exact ConfigCaps,
+     * which breaks FrameServer / DirectShow / WebRTC wildcard range negotiation. */
+    if (!AppCamGuidsEqual(&CallerDataRange->MajorFormat, &descRange->DataRange.MajorFormat) ||
+        !AppCamGuidsEqual(&CallerDataRange->SubFormat, &descRange->DataRange.SubFormat)) {
         return STATUS_NO_MATCH;
+    }
+    if (callerRange->VideoInfoHeader.bmiHeader.biWidth != 0 &&
+        callerRange->VideoInfoHeader.bmiHeader.biWidth != descRange->VideoInfoHeader.bmiHeader.biWidth) {
+        return STATUS_NO_MATCH;
+    }
+    if (callerRange->VideoInfoHeader.bmiHeader.biHeight != 0) {
+        LONG ch = callerRange->VideoInfoHeader.bmiHeader.biHeight;
+        LONG dh = descRange->VideoInfoHeader.bmiHeader.biHeight;
+        if (ch < 0) ch = -ch;
+        if (dh < 0) dh = -dh;
+        if (ch != dh) {
+            return STATUS_NO_MATCH;
+        }
     }
 
     videoHdrSize   = KS_SIZE_VIDEOHEADER(&callerRange->VideoInfoHeader);
@@ -1931,6 +1946,16 @@ static NTSTATUS AppCamPinSetDataFormat(_In_ PKSPIN Pin,
         pinCtx->Height    = h;
         pinCtx->FourCc    = fourCc;
         pinCtx->FrameSize = frameSz;
+        /* Keep AllocatorFraming in sync with dynamic resolution/format switches */
+        if (NT_SUCCESS(KsEdit(Pin, &Pin->Descriptor, APPCAM_POOL_TAG)) &&
+            NT_SUCCESS(KsEdit(Pin, &Pin->Descriptor->AllocatorFraming, APPCAM_POOL_TAG))) {
+            PKSALLOCATOR_FRAMING_EX framing =
+                (PKSALLOCATOR_FRAMING_EX)Pin->Descriptor->AllocatorFraming;
+            framing->FramingItem[0].PhysicalRange.MinFrameSize      = frameSz;
+            framing->FramingItem[0].PhysicalRange.MaxFrameSize      = frameSz;
+            framing->FramingItem[0].FramingRange.Range.MinFrameSize = frameSz;
+            framing->FramingItem[0].FramingRange.Range.MaxFrameSize = frameSz;
+        }
     }
     return STATUS_SUCCESS;
 }
@@ -2109,6 +2134,20 @@ static NTSTATUS AppCamPinSetDeviceState(_In_ PKSPIN Pin,
 
             if (!otherPinActive) {
                 (VOID)apple_isp_cisp_stop_streaming(&devCtx->Cisp);
+                devCtx->PreviewPreemptedByStill = FALSE;
+            } else if (pinCtx->IsStillPin && devCtx->PreviewPreemptedByStill &&
+                       devCtx->ActivePin != NULL && devCtx->ActivePin->Context != NULL) {
+                PAPPCAM_PIN_CONTEXT prevCtx = (PAPPCAM_PIN_CONTEXT)devCtx->ActivePin->Context;
+                devCtx->PreviewPreemptedByStill = FALSE;
+                (VOID)apple_isp_cisp_stop_streaming(&devCtx->Cisp);
+                if (apple_isp_cisp_start_streaming(&devCtx->Cisp,
+                                                   prevCtx->Width,
+                                                   prevCtx->Height,
+                                                   APPCAM_CAPTURE_SLOT_COUNT) == APPLE_ISP_OK) {
+                    KeAcquireSpinLock(&devCtx->CispLock, &oldIrql);
+                    devCtx->DpcServiceEnabled = TRUE;
+                    KeReleaseSpinLock(&devCtx->CispLock, oldIrql);
+                }
             }
             pinCtx->StreamActive = FALSE;
         }
@@ -2176,6 +2215,9 @@ static NTSTATUS AppCamPinSetDeviceState(_In_ PKSPIN Pin,
             ispSt = APPLE_ISP_OK;
         } else {
             if (devCtx->Cisp.streaming) {
+                if (pinCtx->IsStillPin && devCtx->ActivePin != NULL) {
+                    devCtx->PreviewPreemptedByStill = TRUE;
+                }
                 (VOID)apple_isp_cisp_stop_streaming(&devCtx->Cisp);
             }
             if (devCtx->SocId == APPLE_ISP_SOC_T8132 ||
@@ -2252,7 +2294,31 @@ static NTSTATUS AppCamPinProcess(_In_ PKSPIN Pin)
         if (!frameErr && srcSurf->virt != NULL && dst != NULL && dstCap >= pinCtx->FrameSize) {
             AppCamSyncForCpu(devCtx, srcSurf->virt, (size_t)srcSurf->size);
             if (pinCtx->FourCc == APPCAM_FOURCC_NV12) {
-                RtlCopyMemory(dst, srcSurf->virt, pinCtx->FrameSize);
+                const uint8_t *srcY  = (const uint8_t *)srcSurf->virt;
+                const uint8_t *srcUv = srcY + (size_t)devCtx->Cisp.active_preset.plane_size[0];
+                uint32_t strideY     = devCtx->Cisp.active_preset.strides[0];
+                uint32_t strideUv    = devCtx->Cisp.active_preset.strides[1];
+                if (strideY == pinCtx->Width && strideUv == pinCtx->Width &&
+                    devCtx->Cisp.active_preset.plane_size[0] == pinCtx->Width * pinCtx->Height) {
+                    RtlCopyMemory(dst, srcY, pinCtx->FrameSize);
+                } else {
+                    ULONG row;
+                    ULONG uvH = pinCtx->Height / 2u;
+                    PUCHAR dstY  = dst;
+                    PUCHAR dstUv = dst + ((SIZE_T)pinCtx->Width * (SIZE_T)pinCtx->Height);
+                    if (strideY < pinCtx->Width) strideY = pinCtx->Width;
+                    if (strideUv < pinCtx->Width) strideUv = pinCtx->Width;
+                    for (row = 0u; row < pinCtx->Height; ++row) {
+                        RtlCopyMemory(dstY + ((SIZE_T)row * (SIZE_T)pinCtx->Width),
+                                      srcY + ((SIZE_T)row * (SIZE_T)strideY),
+                                      pinCtx->Width);
+                    }
+                    for (row = 0u; row < uvH; ++row) {
+                        RtlCopyMemory(dstUv + ((SIZE_T)row * (SIZE_T)pinCtx->Width),
+                                      srcUv + ((SIZE_T)row * (SIZE_T)strideUv),
+                                      pinCtx->Width);
+                    }
+                }
                 bytesWritten = pinCtx->FrameSize;
             } else if (pinCtx->FourCc == APPCAM_FOURCC_YUY2) {
                 const uint8_t *yPlane  = (const uint8_t *)srcSurf->virt;
@@ -2461,6 +2527,7 @@ static NTSTATUS AppCamDeviceAdd(_In_ PKSDEVICE Device)
     }
     RtlZeroMemory(ctx, sizeof(*ctx));
     ctx->KsDevice = Device;
+    ExInitializeFastMutex(&ctx->ControlMutex);
     KeInitializeSpinLock(&ctx->CispLock);
     KeInitializeSpinLock(&ctx->DmaListLock);
     KeInitializeDpc(&ctx->IrqDpc, AppCamIrqDpc, ctx);
@@ -2561,15 +2628,13 @@ static NTSTATUS AppCamDevicePnpStart(_In_ PKSDEVICE Device,
 
     /*
      * Fail-closed FilterFactory registration:
-     * Only register and enable device interfaces when hardware mailbox + EL2
-     * firmware info + DART/PMGR initialization succeeded. Otherwise gate
-     * KsFilterFactorySetDeviceClassesState(..., FALSE) so Windows FrameServer
-     * never sees a false-ready camera device interface.
+     * Only expose KSCATEGORY_VIDEO_CAMERA when ISP hardware reached
+     * APPLE_ISP_STAGE_READY (sensor detected & boot verified), so Windows
+     * FrameServer never enumerates a non-streaming DART_READY stub camera.
      */
     {
         BOOLEAN hwReady = (ctx->HasMbox && ctx->El2InfoValid &&
-                           (ctx->Cisp.stage == APPLE_ISP_STAGE_READY ||
-                            ctx->Cisp.stage == APPLE_ISP_STAGE_DART_READY))
+                           ctx->Cisp.stage == APPLE_ISP_STAGE_READY)
                           ? TRUE
                           : FALSE;
 

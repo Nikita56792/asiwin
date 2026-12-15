@@ -62,6 +62,8 @@ static const GUID APPLE_GUID_LIDSWITCH_STATE_CHANGE = {
 #define APPLE_SMC_RECV_FAST_POLLS   8u    /*    8 * 10 us =  80 us fast spin, then event wait */
 #define APPLE_SMC_RECV_WAIT_100NS           (-10000LL) /* 1 ms relative event/sleep timeout */
 #define APPLE_SMC_PWRBTN_POLL_PERIOD_MS     250u       /* 250 ms live bHLD edge poll cadence */
+#define APPLE_SMC_POWER_REFRESH_FOLLOWUP_MS 250u       /* 250 ms USB-C PD AC-settle follow-up */
+#define APPLE_SMC_THERM_IOCTL_FRESH_MS      900u       /* Reuse recent 1 s EMA filter on IOCTL bursts */
 #define APPLE_SMC_SUBTICKS_PER_SEC          4u         /* 4 * 250 ms = 1000 ms thermal/battery tick */
 #define APPLE_SMC_THERMAL_PERIOD_MS         1000u
 #define APPLE_SMC_STANDBY_THERMAL_PERIOD_MS 10000u     /* 10 s low-wakeup cadence during DRIPS */
@@ -99,6 +101,7 @@ typedef struct _APPLE_SMC_BATT_CONTEXT {
     WDFWAITLOCK              SmcLock;
     EX_RUNDOWN_REF           BattClassRundown;
     WDFTIMER                 ThermalTimer;
+    WDFTIMER                 PowerRefreshTimer;
     WDFINTERRUPT             Interrupt;
     WDFWORKITEM              IrqWorkItem;
     KEVENT                   RxEvent;
@@ -137,6 +140,7 @@ typedef struct _APPLE_SMC_BATT_CONTEXT {
     apple_smc_dev_t             Smc;
     apple_fan_ctrl_t            FanCtrl;
     apple_thermal_acpi_filter_t AcpiThermFilter;
+    uint64_t                    LastAcpiThermUpdateMs;
     apple_battery_status_t      LastBatt;
     apple_thermal_snapshot_t    LastTherm;
     BOOLEAN                  LidClosed;
@@ -165,6 +169,7 @@ typedef struct _APPLE_SMC_BATT_CONTEXT {
     BOOLEAN                  ThermCacheValid;
     volatile LONG            PendingBattNotify;
     volatile LONG            PendingPowerRefresh;
+    volatile LONG            PowerRefreshAllowFollowup;
 
     /* Modern Standby (S0ix / DRIPS) & Lid-Closed Sleep Engine */
     apple_sleep_engine_t     SleepEngine;
@@ -750,7 +755,9 @@ AppleSmcOnNotification(
     } else {
         /* Non-lid / non-button SMC async event (e.g. 0x7101xxxx AC plug/unplug):
          * request an immediate battery/AC refresh & EL2 0xF4008024 sync in IrqWorkItem
+         * (plus one 250 ms follow-up if USB-C PD hasn't updated CHIS/CHCE yet)
          * before flushing BatteryClassStatusNotify (synchronized via BattClassRundown). */
+        (void)InterlockedExchange(&dev->PowerRefreshAllowFollowup, 1);
         (void)InterlockedExchange(&dev->PendingPowerRefresh, 1);
         (void)InterlockedExchange(&dev->PendingBattNotify, 1);
         if (dev->IrqWorkItem != NULL &&
@@ -901,6 +908,23 @@ AppleSmcEvtInterruptDpc(
 }
 
 static VOID
+AppleSmcPowerRefreshTimerFunc(
+    _In_ WDFTIMER Timer
+)
+{
+    WDFDEVICE device = (WDFDEVICE)WdfTimerGetParentObject(Timer);
+    PAPPLE_SMC_BATT_CONTEXT dev = AppleSmcGetContext(device);
+    if (!dev->SmcReady || InterlockedCompareExchange(&dev->InD0, 0, 0) == 0) {
+        return;
+    }
+    (void)InterlockedExchange(&dev->PendingPowerRefresh, 1);
+    (void)InterlockedExchange(&dev->PendingBattNotify, 1);
+    if (dev->IrqWorkItem != NULL) {
+        WdfWorkItemEnqueue(dev->IrqWorkItem);
+    }
+}
+
+static VOID
 AppleSmcEvtIrqWorkItem(
     _In_ WDFWORKITEM WorkItem
 )
@@ -915,6 +939,7 @@ AppleSmcEvtIrqWorkItem(
     BOOLEAN publishSleep = FALSE;
     BOOLEAN wokeFromStandby = FALSE;
     BOOLEAN enteredStandby = FALSE;
+    BOOLEAN schedulePowerFollowup = FALSE;
 
     WdfWaitLockAcquire(dev->SmcLock, NULL);
     BOOLEAN wasStandby = (dev->SleepEngine.initialized &&
@@ -926,11 +951,18 @@ AppleSmcEvtIrqWorkItem(
     }
     AppleSmcProcessPendingTouchIdLocked(dev);
     if (InterlockedExchange(&dev->PendingPowerRefresh, 0) != 0 && dev->SmcReady) {
+        BOOLEAN prevBattValid = dev->BattCacheValid;
+        bool prevAcOnline     = dev->LastBatt.ac_online;
         apple_battery_status_t tmpBatt;
         if (apple_smc_read_battery(&dev->Smc, &tmpBatt) == APPLE_SMC_OK) {
             dev->LastBatt = tmpBatt;
             dev->BattCacheValid = TRUE;
             AppleSmcSyncEl2AcOnline(dev, tmpBatt.ac_online ? TRUE : FALSE);
+            /* Enforce battery charge limit (CH0C/CHTE) & MagSafe 3 LED immediately on AC transition. */
+            (void)apple_charge_limit_update(&dev->ChargeLimit,
+                                            &dev->Smc,
+                                            tmpBatt.ac_online,
+                                            tmpBatt.soc_pct);
             if (dev->SleepEngine.initialized) {
                 apple_sleep_batt_sample_t battSample;
                 AppleSmcBuildBattSampleLocked(dev, &battSample);
@@ -940,6 +972,17 @@ AppleSmcEvtIrqWorkItem(
                                                &battSample);
                 publishSleep = TRUE;
             }
+            /* USB-C PD plug/unplug notifications can fire before SMC settles CHIS/CHCE:
+             * if ac_online still matches the pre-event cached state, schedule one 250 ms
+             * follow-up refresh so Windows sees the settled AC/battery state promptly. */
+            if (prevBattValid && tmpBatt.ac_online == prevAcOnline &&
+                InterlockedExchange(&dev->PowerRefreshAllowFollowup, 0) != 0) {
+                schedulePowerFollowup = TRUE;
+            } else {
+                (void)InterlockedExchange(&dev->PowerRefreshAllowFollowup, 0);
+            }
+        } else if (InterlockedExchange(&dev->PowerRefreshAllowFollowup, 0) != 0) {
+            schedulePowerFollowup = TRUE;
         }
     }
     LONG lidNote = InterlockedExchange(&dev->PendingLidNoteCode, 0);
@@ -962,6 +1005,12 @@ AppleSmcEvtIrqWorkItem(
         }
     }
     WdfWaitLockRelease(dev->SmcLock);
+
+    if (schedulePowerFollowup && dev->PowerRefreshTimer != NULL &&
+        InterlockedCompareExchange(&dev->InD0, 0, 0) != 0) {
+        (void)WdfTimerStart(dev->PowerRefreshTimer,
+                            WDF_REL_TIMEOUT_IN_MS(APPLE_SMC_POWER_REFRESH_FOLLOWUP_MS));
+    }
 
     if (publishSleep) {
         AppleSmcPublishSleepRegistry(dev, &sleepTelem);
@@ -1801,14 +1850,18 @@ AppleSmcThermalTimerFunc(
         if (st == APPLE_SMC_OK) {
             dev->LastTherm = tmpTherm;
             dev->ThermCacheValid = TRUE;
+            uint32_t acpiCpuDk = 0u;
+            if (tmpTherm.cpu_valid) {
+                /* Smooth & guard CPU temperature so normal M4 100..114 C operation or
+                 * single-sample spikes never trip ACPI TZ00._CRT -> PSCI SYSTEM_OFF, while
+                 * sustained >= 120.0 C (5 consecutive 1 s samples) passes through unclamped. */
+                acpiCpuDk = apple_thermal_filter_acpi_dk(&dev->AcpiThermFilter,
+                                                         tmpTherm.cpu_deci_c);
+                dev->LastAcpiThermUpdateMs = AppleSmcNowMs();
+            }
             if (dev->BlMmioValid && dev->BlMmioBase != NULL) {
                 PUCHAR bl = (PUCHAR)dev->BlMmioBase;
                 if (tmpTherm.cpu_valid) {
-                    /* Smooth & guard EL2 TMPC (+0x18) so normal M4 100..114 C operation or
-                     * single-sample spikes never trip ACPI TZ00._CRT -> PSCI SYSTEM_OFF, while
-                     * sustained >= 120.0 C (5 consecutive 1 s samples) passes through unclamped. */
-                    uint32_t acpiCpuDk = apple_thermal_filter_acpi_dk(&dev->AcpiThermFilter,
-                                                                      tmpTherm.cpu_deci_c);
                     WRITE_REGISTER_ULONG((PULONG)(bl + APPLE_EL2_BL_OFF_CPU_TEMP),
                                          AppleSmcClampEl2DeciKelvin(acpiCpuDk));
                 }
@@ -1823,18 +1876,29 @@ AppleSmcThermalTimerFunc(
             }
         }
         dvfsCeiling     = dev->FanCtrl.recommended_dvfs_ceiling_pct;
-        peakDeciC       = (st == APPLE_SMC_OK) ? tmpTherm.peak_deci_c : dev->LastTherm.peak_deci_c;
+        if (dev->FanCtrl.fan_count == 0u) {
+            peakDeciC = dev->FanCtrl.last_weighted_temp_dc;
+        } else {
+            peakDeciC = (st == APPLE_SMC_OK) ? tmpTherm.peak_deci_c : dev->LastTherm.peak_deci_c;
+        }
         sensorFailed    = (st != APPLE_SMC_OK) ? TRUE : FALSE;
         haveThermAction = TRUE;
     } else if (AppleSmcReadEl2ThermalSnapshot(dev, &tmpTherm)) {
         dev->LastTherm       = tmpTherm;
         dev->ThermCacheValid = TRUE;
-        peakDeciC            = tmpTherm.peak_deci_c;
-        dvfsCeiling          = apple_fan_ctrl_eval_fanless_temp(&dev->FanCtrl,
-                                                                tmpTherm.peak_deci_c,
-                                                                false);
-        sensorFailed         = FALSE;
-        haveThermAction      = TRUE;
+        if (tmpTherm.cpu_valid) {
+            (void)apple_thermal_filter_acpi_dk(&dev->AcpiThermFilter, tmpTherm.cpu_deci_c);
+            dev->LastAcpiThermUpdateMs = AppleSmcNowMs();
+        }
+        dvfsCeiling = apple_fan_ctrl_eval_fanless_snapshot(&dev->FanCtrl, &tmpTherm, false);
+        /* Degraded (!FanCtrlReady) fallback: never allow clocks above the safe
+         * attach-fail ceiling (70%), while still honoring deeper thermal throttling. */
+        if (dvfsCeiling > APPLE_SMC_ATTACH_FAIL_CEILING_PCT) {
+            dvfsCeiling = APPLE_SMC_ATTACH_FAIL_CEILING_PCT;
+        }
+        peakDeciC       = dev->FanCtrl.last_weighted_temp_dc;
+        sensorFailed    = FALSE;
+        haveThermAction = TRUE;
     }
 
     /* Best-effort battery/AC poll -> push AC_ONLINE (+0x24) & trigger BatteryClassStatusNotify
@@ -2048,23 +2112,42 @@ AppleSmcEvtIoDeviceControl(
                 return;
             }
             apple_thermal_snapshot_t tmpTherm;
+            ULONG filteredDk = 0u;
             BOOLEAN haveTemp = FALSE;
             WdfWaitLockAcquire(dev->SmcLock, NULL);
-            if (dev->SmcReady && apple_smc_read_thermals(&dev->Smc, &tmpTherm) == APPLE_SMC_OK) {
+            uint64_t nowMs = AppleSmcNowMs();
+            BOOLEAN needSample = (!dev->AcpiThermFilter.seeded ||
+                                  (nowMs >= dev->LastAcpiThermUpdateMs &&
+                                   (nowMs - dev->LastAcpiThermUpdateMs) >= APPLE_SMC_THERM_IOCTL_FRESH_MS))
+                                     ? TRUE
+                                     : FALSE;
+            if (!needSample) {
+                /* Return EMA-filtered & critical-guarded AcpiThermFilter value directly
+                 * without double-advancing crit_streak on rapid Windows thermal queries. */
+                filteredDk = (ULONG)apple_thermal_filter_get_acpi_dk(&dev->AcpiThermFilter);
+                haveTemp   = TRUE;
+            } else if (dev->SmcReady && apple_smc_read_thermals(&dev->Smc, &tmpTherm) == APPLE_SMC_OK) {
                 dev->LastTherm = tmpTherm;
                 dev->ThermCacheValid = TRUE;
+                int32_t sampleDc = tmpTherm.cpu_valid ? tmpTherm.cpu_deci_c : tmpTherm.gpu_deci_c;
+                filteredDk = (ULONG)apple_thermal_filter_acpi_dk(&dev->AcpiThermFilter, sampleDc);
+                dev->LastAcpiThermUpdateMs = nowMs;
                 haveTemp = TRUE;
             } else if (AppleSmcReadEl2ThermalSnapshot(dev, &tmpTherm)) {
                 dev->LastTherm = tmpTherm;
                 dev->ThermCacheValid = TRUE;
+                int32_t sampleDc = tmpTherm.cpu_valid ? tmpTherm.cpu_deci_c : tmpTherm.gpu_deci_c;
+                filteredDk = (ULONG)apple_thermal_filter_acpi_dk(&dev->AcpiThermFilter, sampleDc);
+                dev->LastAcpiThermUpdateMs = nowMs;
                 haveTemp = TRUE;
+            } else if (dev->AcpiThermFilter.seeded) {
+                filteredDk = (ULONG)apple_thermal_filter_get_acpi_dk(&dev->AcpiThermFilter);
+                haveTemp   = TRUE;
             }
             WdfWaitLockRelease(dev->SmcLock);
             AppleSmcFlushBattNotify(dev);
             if (haveTemp) {
-                *outTemp = tmpTherm.cpu_valid
-                               ? tmpTherm.cpu_deci_kelvin
-                               : tmpTherm.gpu_deci_kelvin;
+                *outTemp = filteredDk;
                 WdfRequestCompleteWithInformation(Request, STATUS_SUCCESS, sizeof(ULONG));
             } else {
                 WdfRequestComplete(Request, STATUS_DEVICE_DATA_ERROR);
@@ -2768,6 +2851,8 @@ AppleSmcEvtPrepareHardware(
     (void)InterlockedExchange(&dev->PendingTouchIdRelease, 0);
     (void)InterlockedExchange(&dev->LastAsyncTouchIdState, 0);
     (void)InterlockedExchange(&dev->PendingPowerRefresh, 0);
+    (void)InterlockedExchange(&dev->PowerRefreshAllowFollowup, 0);
+    dev->LastAcpiThermUpdateMs = 0ULL;
     RtlZeroMemory(&dev->Smc, sizeof(dev->Smc));
     RtlZeroMemory(&dev->FanCtrl, sizeof(dev->FanCtrl));
     apple_fan_ctrl_default_config(&dev->FanCtrl.cfg);
@@ -2861,6 +2946,16 @@ AppleSmcEvtPrepareHardware(
         }
     }
 
+    /* Select SoC-specific thermal curve (M4 T8132 uses 94/102/108/112 C fanless curve)
+     * before SMC attach so both live FanCtrl and degraded EL2 fallback use the right curve. */
+    const apple_smc_soc_profile_t *smcProf = NULL;
+    if (dev->MmioCount > 0u) {
+        smcProf = apple_smc_lookup_profile_by_pa((uint64_t)dev->Mmio[0].PhysBase.QuadPart);
+    }
+    apple_fan_pid_config_t socFanCfg;
+    apple_fan_ctrl_config_for_soc(&socFanCfg, (smcProf != NULL) ? smcProf->soc_chip_id : 0u);
+    dev->FanCtrl.cfg = socFanCfg;
+
     /* 3. Warm-attach to already-running SMC RTKit (NEVER resets ASC / m1n1 MTP GPIO gP08).
      *    Try SRAM shmem candidates in strict priority order before SMC_CMD_INITIALIZE:
      *      (a) EL2 published shmem PA (+0x38/+0x3C)
@@ -2876,8 +2971,6 @@ AppleSmcEvtPrepareHardware(
             AppleSmcAddSramCandidate(candidates, &candCount, (uint64_t)dev->Mmio[1].PhysBase.QuadPart);
         }
 
-        uint64_t ascPa = (uint64_t)dev->Mmio[0].PhysBase.QuadPart;
-        const apple_smc_soc_profile_t *smcProf = apple_smc_lookup_profile_by_pa(ascPa);
         if (smcProf != NULL) {
             if (smcProf->shmem_pa_hint != 0ULL) {
                 AppleSmcAddSramCandidate(candidates, &candCount, smcProf->shmem_pa_hint);
@@ -2942,7 +3035,7 @@ AppleSmcEvtPrepareHardware(
     }
 
     if (dev->SmcReady) {
-        if (apple_fan_ctrl_init(&dev->FanCtrl, &dev->Smc, NULL) == APPLE_SMC_OK) {
+        if (apple_fan_ctrl_init(&dev->FanCtrl, &dev->Smc, &socFanCfg) == APPLE_SMC_OK) {
             dev->FanCtrlReady = TRUE;
         } else {
             /* Fan controller init degraded: hold safe 70% balanced clock (not 30%). */
@@ -3181,6 +3274,7 @@ AppleSmcEvtD0Entry(
         BOOLEAN publishSleep = FALSE;
         BOOLEAN inStandby = FALSE;
         apple_thermal_acpi_filter_init(&dev->AcpiThermFilter);
+        dev->LastAcpiThermUpdateMs = 0ULL;
         if (dev->SleepEngine.initialized) {
             apple_sleep_get_telemetry(&dev->SleepEngine, &sleepTelem);
             inStandby = apple_sleep_is_in_standby(&dev->SleepEngine) ? TRUE : FALSE;
@@ -3213,6 +3307,10 @@ AppleSmcEvtD0Exit(
         /* Double-stop after clearing InD0 eliminates one-shot re-arm race cleanly. */
         WdfTimerStop(dev->ThermalTimer, TRUE);
         WdfTimerStop(dev->ThermalTimer, TRUE);
+    }
+    if (dev->PowerRefreshTimer != NULL) {
+        WdfTimerStop(dev->PowerRefreshTimer, TRUE);
+        WdfTimerStop(dev->PowerRefreshTimer, TRUE);
     }
     if (dev->IrqWorkItem != NULL) {
         WdfWorkItemFlush(dev->IrqWorkItem);
@@ -3269,12 +3367,24 @@ AppleSmcEvtReleaseHardware(
         WdfTimerStop(dev->ThermalTimer, TRUE);
         WdfTimerStop(dev->ThermalTimer, TRUE);
     }
+    if (dev->PowerRefreshTimer != NULL) {
+        WdfTimerStop(dev->PowerRefreshTimer, TRUE);
+        WdfTimerStop(dev->PowerRefreshTimer, TRUE);
+    }
     if (dev->IrqWorkItem != NULL) {
         WdfWorkItemFlush(dev->IrqWorkItem);
     }
     if (dev->SleepEpochWorkItem != NULL) {
         WdfWorkItemFlush(dev->SleepEpochWorkItem);
     }
+
+    /* Delete dynamically-created WDFINTERRUPT after quiescing so PnP rebalance/restart
+     * never leaks stale translated interrupt bindings across Release -> Prepare cycles. */
+    if (dev->Interrupt != NULL) {
+        WdfObjectDelete(dev->Interrupt);
+        dev->Interrupt = NULL;
+    }
+    dev->InterruptEnabled = FALSE;
 
     /* Release any active PEP DVFS standby floor clamp before unloading */
     ApplePepSetStandbyFloor(FALSE);
@@ -3417,7 +3527,10 @@ AppleSmcBattDeviceAdd(
     WDF_IO_QUEUE_CONFIG qCfg;
     WDF_IO_QUEUE_CONFIG_INIT_DEFAULT_QUEUE(&qCfg, WdfIoQueueDispatchParallel);
     qCfg.EvtIoDeviceControl = AppleSmcEvtIoDeviceControl;
-    status = WdfIoQueueCreate(device, &qCfg, WDF_NO_OBJECT_ATTRIBUTES, WDF_NO_HANDLE);
+    WDF_OBJECT_ATTRIBUTES qAttrs;
+    WDF_OBJECT_ATTRIBUTES_INIT(&qAttrs);
+    qAttrs.ExecutionLevel = WdfExecutionLevelPassive;
+    status = WdfIoQueueCreate(device, &qCfg, &qAttrs, WDF_NO_HANDLE);
     if (!NT_SUCCESS(status)) {
         return status;
     }
@@ -3431,6 +3544,17 @@ AppleSmcBattDeviceAdd(
     tAttrs.ParentObject = device;
     tAttrs.ExecutionLevel = WdfExecutionLevelPassive;
     status = WdfTimerCreate(&tCfg, &tAttrs, &dev->ThermalTimer);
+    if (!NT_SUCCESS(status)) {
+        return status;
+    }
+
+    WDF_TIMER_CONFIG prCfg;
+    WDF_TIMER_CONFIG_INIT(&prCfg, AppleSmcPowerRefreshTimerFunc);
+    WDF_OBJECT_ATTRIBUTES prAttrs;
+    WDF_OBJECT_ATTRIBUTES_INIT(&prAttrs);
+    prAttrs.ParentObject = device;
+    prAttrs.ExecutionLevel = WdfExecutionLevelPassive;
+    status = WdfTimerCreate(&prCfg, &prAttrs, &dev->PowerRefreshTimer);
     if (!NT_SUCCESS(status)) {
         return status;
     }

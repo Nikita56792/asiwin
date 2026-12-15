@@ -528,95 +528,125 @@ VOID AppleBtDiagEvtIoDeviceControl(
                                         ? STATUS_DEVICE_NOT_READY
                                         : devCtx->LastError);
         } else {
-            BOOLEAN doLe      = (reqIn.scan_mode == 0U || reqIn.scan_mode == 1U) ? TRUE : FALSE;
-            BOOLEAN doClassic = (reqIn.scan_mode == 0U || reqIn.scan_mode == 2U) ? TRUE : FALSE;
-            brcm_status_t startSt = BRCM_OK;
-
-            WdfSpinLockAcquire(devCtx->IpcLock);
-            brcm_memzero(&devCtx->ScanList, sizeof(devCtx->ScanList));
-            if (doLe) {
-                startSt = brcm_bt_le_scan_start(&devCtx->BtIpc);
+            ULONG pendingEvtReads = 0U;
+            ULONG pendingAclReads = 0U;
+            ULONG pendingScoReads = 0U;
+            if (devCtx->PendingEventReadQueue != WDF_NO_HANDLE) {
+                (void)WdfIoQueueGetState(devCtx->PendingEventReadQueue, &pendingEvtReads, NULL);
             }
-            if (startSt == BRCM_OK && doClassic) {
-                uint8_t inqUnits = (uint8_t)((timeoutMs + 1279U) / 1280U);
-                if (inqUnits < 1U) {
-                    inqUnits = 1U;
-                } else if (inqUnits > 8U) {
-                    inqUnits = 8U;
-                }
-                startSt = brcm_bt_inquiry_start(&devCtx->BtIpc, inqUnits);
+            if (devCtx->PendingAclReadQueue != WDF_NO_HANDLE) {
+                (void)WdfIoQueueGetState(devCtx->PendingAclReadQueue, &pendingAclReads, NULL);
             }
-            WdfSpinLockRelease(devCtx->IpcLock);
+            if (devCtx->PendingScoReadQueue != WDF_NO_HANDLE) {
+                (void)WdfIoQueueGetState(devCtx->PendingScoReadQueue, &pendingScoReads, NULL);
+            }
+            ULONG pendingReads = pendingEvtReads + pendingAclReads + pendingScoReads;
 
-            if (startSt != BRCM_OK) {
-                out->status = (int32_t)BtStatusToNtStatus(startSt);
+            if (pendingReads != 0U) {
+                /* Windows BTHPORT actively owns HCI reads: never hijack live events! */
+                out->status = (int32_t)STATUS_DEVICE_BUSY;
             } else {
-                BOOLEAN aborted = FALSE;
-                ULONGLONG deadlineTicks = KeQueryInterruptTime() +
-                                          ((ULONGLONG)timeoutMs * 10000ULL);
-                while (KeQueryInterruptTime() < deadlineTicks) {
-                    if (InterlockedCompareExchange(&devCtx->DiagStopping, 0, 0) != 0 ||
-                        !devCtx->TransportReady || devCtx->DeviceQuiesced) {
-                        aborted = TRUE;
-                        break;
-                    }
-
-                    BOOLEAN ringEmpty = FALSE;
-                    WdfSpinLockAcquire(devCtx->IpcLock);
-                    for (ULONG batch = 0; batch < 32U; batch++) {
-                        brcm_hci_event_t evt;
-                        brcm_status_t est = brcm_bt_process_event(&devCtx->BtIpc, &evt);
-                        if (est == BRCM_OK) {
-                            BtSnoopHciEventLocked(devCtx, &evt);
-                            (void)brcm_bt_scan_ingest_event(&devCtx->ScanList, &evt);
-                        } else if (est == BRCM_ERR_RING_EMPTY) {
-                            ringEmpty = TRUE;
-                            break;
-                        } else {
-                            ringEmpty = TRUE;
-                            break;
-                        }
-                    }
-                    WdfSpinLockRelease(devCtx->IpcLock);
-
-                    if (ringEmpty) {
-                        BtDiagSleepMs(10U);
-                    }
-                }
+                BOOLEAN doLe      = (reqIn.scan_mode == 0U || reqIn.scan_mode == 1U) ? TRUE : FALSE;
+                BOOLEAN doClassic = (reqIn.scan_mode == 0U || reqIn.scan_mode == 2U) ? TRUE : FALSE;
+                brcm_status_t startSt = BRCM_OK;
 
                 WdfSpinLockAcquire(devCtx->IpcLock);
+                brcm_memzero(&devCtx->ScanList, sizeof(devCtx->ScanList));
                 if (doLe) {
-                    (void)brcm_bt_le_scan_stop(&devCtx->BtIpc);
+                    startSt = brcm_bt_le_scan_start(&devCtx->BtIpc);
                 }
-                if (doClassic && !devCtx->ScanList.inquiry_complete) {
-                    (void)brcm_bt_inquiry_cancel(&devCtx->BtIpc);
-                }
-
-                uint32_t copied = 0U;
-                for (uint32_t i = 0U;
-                     i < devCtx->ScanList.count && i < BRCM_BT_SCAN_MAX_DEVICES &&
-                     copied < APPLE_BT_DIAG_MAX_DEVICES;
-                     i++) {
-                    const brcm_bt_scan_device_t *src = &devCtx->ScanList.devices[i];
-                    if (!src->valid) {
-                        continue;
+                if (startSt == BRCM_OK && doClassic) {
+                    uint8_t inqUnits = (uint8_t)((timeoutMs + 1279U) / 1280U);
+                    if (inqUnits < 1U) {
+                        inqUnits = 1U;
+                    } else if (inqUnits > 8U) {
+                        inqUnits = 8U;
                     }
-                    PAPPLE_BT_DIAG_DEVICE dst = &out->devices[copied];
-                    RtlCopyMemory(dst->bd_addr, src->bd_addr, 6U);
-                    dst->rssi      = src->rssi;
-                    dst->is_le     = src->is_le;
-                    dst->addr_type = src->addr_type;
-                    uint8_t nLen   = (src->name_len > 32U) ? 32U : src->name_len;
-                    dst->name_len  = nLen;
-                    if (nLen > 0U) {
-                        RtlCopyMemory(dst->name, src->name, nLen);
-                    }
-                    copied++;
+                    startSt = brcm_bt_inquiry_start(&devCtx->BtIpc, inqUnits);
                 }
-                out->device_count = copied;
                 WdfSpinLockRelease(devCtx->IpcLock);
 
-                out->status = aborted ? (int32_t)STATUS_CANCELLED : (int32_t)STATUS_SUCCESS;
+                if (startSt != BRCM_OK) {
+                    out->status = (int32_t)BtStatusToNtStatus(startSt);
+                } else {
+                    BOOLEAN aborted = FALSE;
+                    ULONGLONG deadlineTicks = KeQueryInterruptTime() +
+                                              ((ULONGLONG)timeoutMs * 10000ULL);
+                    while (KeQueryInterruptTime() < deadlineTicks) {
+                        ULONG curEvtReads = 0U, curAclReads = 0U, curScoReads = 0U;
+                        if (devCtx->PendingEventReadQueue != WDF_NO_HANDLE) {
+                            (void)WdfIoQueueGetState(devCtx->PendingEventReadQueue, &curEvtReads, NULL);
+                        }
+                        if (devCtx->PendingAclReadQueue != WDF_NO_HANDLE) {
+                            (void)WdfIoQueueGetState(devCtx->PendingAclReadQueue, &curAclReads, NULL);
+                        }
+                        if (devCtx->PendingScoReadQueue != WDF_NO_HANDLE) {
+                            (void)WdfIoQueueGetState(devCtx->PendingScoReadQueue, &curScoReads, NULL);
+                        }
+                        if (InterlockedCompareExchange(&devCtx->DiagStopping, 0, 0) != 0 ||
+                            !devCtx->TransportReady || devCtx->DeviceQuiesced ||
+                            (curEvtReads + curAclReads + curScoReads) != 0U) {
+                            aborted = TRUE;
+                            break;
+                        }
+
+                        BOOLEAN ringEmpty = FALSE;
+                        WdfSpinLockAcquire(devCtx->IpcLock);
+                        for (ULONG batch = 0; batch < 32U; batch++) {
+                            brcm_hci_event_t evt;
+                            brcm_status_t est = brcm_bt_process_event(&devCtx->BtIpc, &evt);
+                            if (est == BRCM_OK) {
+                                BtSnoopHciEventLocked(devCtx, &evt);
+                                (void)brcm_bt_scan_ingest_event(&devCtx->ScanList, &evt);
+                            } else if (est == BRCM_ERR_RING_EMPTY) {
+                                ringEmpty = TRUE;
+                                break;
+                            } else {
+                                ringEmpty = TRUE;
+                                break;
+                            }
+                        }
+                        WdfSpinLockRelease(devCtx->IpcLock);
+
+                        if (ringEmpty) {
+                            BtDiagSleepMs(10U);
+                        }
+                    }
+
+                    WdfSpinLockAcquire(devCtx->IpcLock);
+                    if (doLe) {
+                        (void)brcm_bt_le_scan_stop(&devCtx->BtIpc);
+                    }
+                    if (doClassic && !devCtx->ScanList.inquiry_complete) {
+                        (void)brcm_bt_inquiry_cancel(&devCtx->BtIpc);
+                    }
+
+                    uint32_t copied = 0U;
+                    for (uint32_t i = 0U;
+                         i < devCtx->ScanList.count && i < BRCM_BT_SCAN_MAX_DEVICES &&
+                         copied < APPLE_BT_DIAG_MAX_DEVICES;
+                         i++) {
+                        const brcm_bt_scan_device_t *src = &devCtx->ScanList.devices[i];
+                        if (!src->valid) {
+                            continue;
+                        }
+                        PAPPLE_BT_DIAG_DEVICE dst = &out->devices[copied];
+                        RtlCopyMemory(dst->bd_addr, src->bd_addr, 6U);
+                        dst->rssi      = src->rssi;
+                        dst->is_le     = src->is_le;
+                        dst->addr_type = src->addr_type;
+                        uint8_t nLen   = (src->name_len > 32U) ? 32U : src->name_len;
+                        dst->name_len  = nLen;
+                        if (nLen > 0U) {
+                            RtlCopyMemory(dst->name, src->name, nLen);
+                        }
+                        copied++;
+                    }
+                    out->device_count = copied;
+                    WdfSpinLockRelease(devCtx->IpcLock);
+
+                    out->status = aborted ? (int32_t)STATUS_CANCELLED : (int32_t)STATUS_SUCCESS;
+                }
             }
         }
         WdfWaitLockRelease(g_BtDiagLock);
@@ -1334,7 +1364,7 @@ static BOOLEAN BtIsBthxTelemetryMilestone(_In_ LONG Count)
 
 static VOID BtScheduleBthxDiagFlush(_In_ PAPPLE_BT_DEVICE_CONTEXT DevCtx)
 {
-    if (DevCtx == NULL || DevCtx->DeviceQuiesced ||
+    if (DevCtx == NULL || DevCtx->DeviceQuiesced || !DevCtx->DiagRegistryEnabled ||
         DevCtx->BthxDiagWorkItem == WDF_NO_HANDLE) {
         return;
     }
@@ -1356,7 +1386,9 @@ VOID AppleBtEvtBthxDiagWorkItem(WDFWORKITEM WorkItem)
     }
 
     while (InterlockedExchange(&devCtx->BthxDiagDirty, 0) != 0) {
-        BtFlushBthxDiagRegistry(devCtx);
+        if (devCtx->DiagRegistryEnabled) {
+            BtFlushBthxDiagRegistry(devCtx);
+        }
     }
 }
 
@@ -2111,6 +2143,18 @@ static VOID BtKickFirmwareDownload(_In_ PAPPLE_BT_DEVICE_CONTEXT DevCtx)
                     if (brcm_bt_send_read_bd_addr(&DevCtx->BtIpc) == BRCM_OK) {
                         (void)BtBootWaitCmdComplete(DevCtx, BRCM_HCI_OP_READ_BD_ADDR, 500U, NULL);
                     }
+                    /* Configure WLAN+BT 2.4 GHz RF coexistence on BCM4378/4387/4388 RTI path;
+                     * check Command Complete safely without breaking boot if unsupported. */
+                    if (brcm_bt_set_coex_mode(&DevCtx->BtIpc, 1U, 0x0FU) == BRCM_OK) {
+                        uint8_t coexSt = 0xFFU;
+                        BOOLEAN coexOk = BtBootWaitCmdComplete(DevCtx,
+                                                               BRCM_HCI_OP_BCM_SET_COEX,
+                                                               250U,
+                                                               &coexSt);
+                        DbgPrintEx(DPFLTR_IHVDRIVER_ID, DPFLTR_INFO_LEVEL,
+                                   "AppleWlanBt(BT): RTI coex 0xFC41 completed=%u status=0x%02X\n",
+                                   coexOk ? 1U : 0U, (unsigned)coexSt);
+                    }
                 }
             }
 
@@ -2295,9 +2339,20 @@ NTSTATUS AppleBtInitDevice(_Inout_ PWDFDEVICE_INIT DeviceInit)
         return status;
     }
 
-    /* Configurable BT sleep/wake & D0 warm-retention policy (safe defaults; registry overridable) */
-    devCtx->D0RetentionEnabled = TRUE;
-    devCtx->WakeCapableEnabled = FALSE;
+    WDF_IO_QUEUE_CONFIG_INIT(&readQCfg, WdfIoQueueDispatchManual);
+    readQCfg.PowerManaged = WdfFalse;
+    status = WdfIoQueueCreate(device,
+                              &readQCfg,
+                              WDF_NO_OBJECT_ATTRIBUTES,
+                              &devCtx->PendingWriteQueue);
+    if (!NT_SUCCESS(status)) {
+        return status;
+    }
+
+    /* Configurable BT sleep/wake, D0 warm-retention & continuous telemetry policies */
+    devCtx->D0RetentionEnabled  = TRUE;
+    devCtx->WakeCapableEnabled  = FALSE;
+    devCtx->DiagRegistryEnabled = FALSE;
     {
         WDFKEY regKey = WDF_NO_HANDLE;
         if (NT_SUCCESS(WdfDeviceOpenRegistryKey(device,
@@ -2314,6 +2369,10 @@ NTSTATUS AppleBtInitDevice(_Inout_ PWDFDEVICE_INIT DeviceInit)
             DECLARE_CONST_UNICODE_STRING(uWake, L"EnableBtWake");
             if (NT_SUCCESS(WdfRegistryQueryULong(regKey, &uWake, &regVal))) {
                 devCtx->WakeCapableEnabled = (regVal != 0UL) ? TRUE : FALSE;
+            }
+            DECLARE_CONST_UNICODE_STRING(uDiagReg, L"EnableDiagRegistry");
+            if (NT_SUCCESS(WdfRegistryQueryULong(regKey, &uDiagReg, &regVal))) {
+                devCtx->DiagRegistryEnabled = (regVal != 0UL) ? TRUE : FALSE;
             }
             WdfRegistryClose(regKey);
         }
@@ -2968,8 +3027,15 @@ NTSTATUS AppleBtEvtD0Entry(WDFDEVICE Device, WDF_POWER_DEVICE_STATE PreviousStat
         }
 
         /* Re-program BCM4378/BCM4387/BCM4388 PCIe config windows after D3 resume */
-        if (brcm_bt_program_windows(&devCtx->BrcmDev) != BRCM_OK) {
-            return STATUS_SUCCESS;
+        brcm_status_t winSt = brcm_bt_program_windows(&devCtx->BrcmDev);
+        if (winSt != BRCM_OK) {
+            devCtx->RingsReady     = FALSE;
+            devCtx->PatchRamLoaded = FALSE;
+            devCtx->LastError      = BtStatusToNtStatus(winSt);
+            DbgPrintEx(DPFLTR_IHVDRIVER_ID, DPFLTR_ERROR_LEVEL,
+                       "AppleWlanBt(BT): D0Entry brcm_bt_program_windows failed (st=%d nt=0x%08X)\n",
+                       (int)winSt, devCtx->LastError);
+            return devCtx->LastError;
         }
         if (!devCtx->FwStaged || devCtx->PatchRamBuf == NULL || devCtx->PatchRamLen < 3U) {
             return STATUS_SUCCESS;
@@ -2988,7 +3054,14 @@ NTSTATUS AppleBtEvtD0Entry(WDFDEVICE Device, WDF_POWER_DEVICE_STATE PreviousStat
         devCtx->HasLocalVer        = FALSE;
         devCtx->HasBdAddr          = FALSE;
         devCtx->BootAttempted      = FALSE;
-        (void)brcm_bt_init(&devCtx->BtIpc, &devCtx->BrcmDev, &devCtx->DmaPool, &btCfg);
+        brcm_status_t initSt = brcm_bt_init(&devCtx->BtIpc, &devCtx->BrcmDev, &devCtx->DmaPool, &btCfg);
+        if (initSt != BRCM_OK) {
+            devCtx->LastError = BtStatusToNtStatus(initSt);
+            DbgPrintEx(DPFLTR_IHVDRIVER_ID, DPFLTR_ERROR_LEVEL,
+                       "AppleWlanBt(BT): D0Entry brcm_bt_init failed (st=%d nt=0x%08X)\n",
+                       (int)initSt, devCtx->LastError);
+            return devCtx->LastError;
+        }
     }
     return STATUS_SUCCESS;
 }
@@ -3011,6 +3084,7 @@ NTSTATUS AppleBtEvtD0EntryPostInterruptsEnabled(
     if (devCtx->FwStaged && devCtx->BtIpc.initialized && !devCtx->BootAttempted) {
         devCtx->BootAttempted = TRUE;
 
+        WdfSpinLockAcquire(devCtx->IpcLock);
         if (devCtx->Interrupt != WDF_NO_HANDLE) {
             WdfInterruptAcquireLock(devCtx->Interrupt);
             devCtx->TransportReady = FALSE;
@@ -3018,11 +3092,13 @@ NTSTATUS AppleBtEvtD0EntryPostInterruptsEnabled(
         } else {
             devCtx->TransportReady = FALSE;
         }
+        WdfSpinLockRelease(devCtx->IpcLock);
 
         BtKickFirmwareDownload(devCtx);
         BtPublishDiagRegistry(devCtx);
 
         if (devCtx->RingsReady) {
+            WdfSpinLockAcquire(devCtx->IpcLock);
             if (devCtx->Interrupt != WDF_NO_HANDLE) {
                 WdfInterruptAcquireLock(devCtx->Interrupt);
                 devCtx->TransportReady = TRUE;
@@ -3030,6 +3106,7 @@ NTSTATUS AppleBtEvtD0EntryPostInterruptsEnabled(
             } else {
                 devCtx->TransportReady = TRUE;
             }
+            WdfSpinLockRelease(devCtx->IpcLock);
             if (devCtx->PollTimer != WDF_NO_HANDLE && !devCtx->PollTimerRunning) {
                 (void)WdfTimerStart(devCtx->PollTimer, WDF_REL_TIMEOUT_IN_MS(15));
                 devCtx->PollTimerRunning = TRUE;
@@ -3037,6 +3114,7 @@ NTSTATUS AppleBtEvtD0EntryPostInterruptsEnabled(
         }
     } else if (devCtx->FwStaged && devCtx->BtIpc.initialized && devCtx->RingsReady) {
         /* Warm resume path: live rings survived Dx, re-arm transport & poll timer cleanly */
+        WdfSpinLockAcquire(devCtx->IpcLock);
         if (devCtx->Interrupt != WDF_NO_HANDLE) {
             WdfInterruptAcquireLock(devCtx->Interrupt);
             devCtx->TransportReady = TRUE;
@@ -3044,6 +3122,7 @@ NTSTATUS AppleBtEvtD0EntryPostInterruptsEnabled(
         } else {
             devCtx->TransportReady = TRUE;
         }
+        WdfSpinLockRelease(devCtx->IpcLock);
         if (devCtx->PollTimer != WDF_NO_HANDLE && !devCtx->PollTimerRunning) {
             (void)WdfTimerStart(devCtx->PollTimer, WDF_REL_TIMEOUT_IN_MS(15));
             devCtx->PollTimerRunning = TRUE;
@@ -3056,10 +3135,27 @@ NTSTATUS AppleBtEvtD0EntryPostInterruptsEnabled(
     return STATUS_SUCCESS;
 }
 
+static BOOLEAN BtHasPendingWrites(_In_ PAPPLE_BT_DEVICE_CONTEXT DevCtx)
+{
+    if (DevCtx == NULL || DevCtx->PendingWriteQueue == WDF_NO_HANDLE) {
+        return FALSE;
+    }
+    ULONG queued = 0U;
+    (void)WdfIoQueueGetState(DevCtx->PendingWriteQueue, &queued, NULL);
+    return (queued > 0U) ? TRUE : FALSE;
+}
+
 static VOID BtDrainPendingBthxQueues(
     _In_ PAPPLE_BT_DEVICE_CONTEXT DevCtx,
     _In_ NTSTATUS CompleteStatus)
 {
+    if (DevCtx->PendingWriteQueue != WDF_NO_HANDLE) {
+        WDFREQUEST req = WDF_NO_HANDLE;
+        while (NT_SUCCESS(WdfIoQueueRetrieveNextRequest(DevCtx->PendingWriteQueue, &req))) {
+            WdfRequestComplete(req, CompleteStatus);
+            req = WDF_NO_HANDLE;
+        }
+    }
     if (DevCtx->PendingEventReadQueue != WDF_NO_HANDLE) {
         WDFREQUEST req = WDF_NO_HANDLE;
         while (NT_SUCCESS(WdfIoQueueRetrieveNextRequest(DevCtx->PendingEventReadQueue, &req))) {
@@ -3100,15 +3196,21 @@ NTSTATUS AppleBtEvtD0Exit(WDFDEVICE Device, WDF_POWER_DEVICE_STATE TargetState)
         devCtx->PollTimerRunning = FALSE;
     }
 
+    /* Atomically quiesce transport under IpcLock + InterruptLock so no concurrent
+     * IOCTL_BTHX_WRITE_HCI / READ_HCI / DPC can race with suspend or shutdown! */
+    WdfSpinLockAcquire(devCtx->IpcLock);
     if (devCtx->Interrupt != WDF_NO_HANDLE) {
         WdfInterruptAcquireLock(devCtx->Interrupt);
         devCtx->TransportReady = FALSE;
+        devCtx->DeviceQuiesced = TRUE;
         WdfInterruptReleaseLock(devCtx->Interrupt);
     } else {
         devCtx->TransportReady = FALSE;
+        devCtx->DeviceQuiesced = TRUE;
     }
+    WdfSpinLockRelease(devCtx->IpcLock);
 
-    /* Cancel any outstanding BTHMINI READ_HCI requests cleanly before leaving D0 */
+    /* Cancel any outstanding BTHMINI READ_HCI / overflow WRITE_HCI requests cleanly */
     BtDrainPendingBthxQueues(devCtx, STATUS_CANCELLED);
 
     /* Warm D0 retention on non-final Dx: quiesce BT core while preserving Converged IPC
@@ -3118,8 +3220,7 @@ NTSTATUS AppleBtEvtD0Exit(WDFDEVICE Device, WDF_POWER_DEVICE_STATE TargetState)
         devCtx->RingsReady &&
         devCtx->BtIpc.initialized &&
         brcm_bt_suspend_retain(&devCtx->BtIpc) == BRCM_OK) {
-        devCtx->WarmRetained   = TRUE;
-        devCtx->DeviceQuiesced = TRUE;
+        devCtx->WarmRetained = TRUE;
         if (devCtx->BthxDiagWorkItem != WDF_NO_HANDLE) {
             WdfWorkItemFlush(devCtx->BthxDiagWorkItem);
         }
@@ -3131,8 +3232,7 @@ NTSTATUS AppleBtEvtD0Exit(WDFDEVICE Device, WDF_POWER_DEVICE_STATE TargetState)
     /* Quiesce BT core via real BAR0_SLEEP_CONTROL & clear host DMA window;
      * let pci.sys own PCIe D-state / FLR so BARs/MSI are never wiped blindly. */
     (void)brcm_bt_shutdown(&devCtx->BtIpc);
-    devCtx->RingsReady     = FALSE;
-    devCtx->DeviceQuiesced = TRUE;
+    devCtx->RingsReady = FALSE;
     if (devCtx->BthxDiagWorkItem != WDF_NO_HANDLE) {
         WdfWorkItemFlush(devCtx->BthxDiagWorkItem);
     }
@@ -3161,19 +3261,24 @@ NTSTATUS AppleBtEvtReleaseHardware(WDFDEVICE Device, WDFCMRESLIST ResourcesTrans
         devCtx->PollTimerRunning = FALSE;
     }
 
+    BOOLEAN wasQuiesced = FALSE;
+    WdfSpinLockAcquire(devCtx->IpcLock);
+    wasQuiesced = devCtx->DeviceQuiesced;
     if (devCtx->Interrupt != WDF_NO_HANDLE) {
         WdfInterruptAcquireLock(devCtx->Interrupt);
         devCtx->TransportReady = FALSE;
+        devCtx->DeviceQuiesced = TRUE;
         WdfInterruptReleaseLock(devCtx->Interrupt);
     } else {
         devCtx->TransportReady = FALSE;
+        devCtx->DeviceQuiesced = TRUE;
     }
+    WdfSpinLockRelease(devCtx->IpcLock);
 
     BtDrainPendingBthxQueues(devCtx, STATUS_CANCELLED);
 
-    if (!devCtx->DeviceQuiesced) {
+    if (!wasQuiesced) {
         (void)brcm_bt_shutdown(&devCtx->BtIpc);
-        devCtx->DeviceQuiesced = TRUE;
     }
     if (devCtx->BthxDiagWorkItem != WDF_NO_HANDLE) {
         WdfWorkItemFlush(devCtx->BthxDiagWorkItem);
@@ -3311,305 +3416,485 @@ static NTSTATUS BtRetrieveBthxOutputBuffer(
 
 static BOOLEAN BtTryCompleteOneEventRead(_In_ PAPPLE_BT_DEVICE_CONTEXT DevCtx)
 {
-    /* Pre-check under IpcLock BEFORE popping a pending IRP so an empty queue
-     * never churns WdfRequestRequeue (eliminating the requeue race window). */
-    BOOLEAN hasEvent = FALSE;
-    WdfSpinLockAcquire(DevCtx->IpcLock);
-    if (DevCtx->TransportReady && !DevCtx->DeviceQuiesced && DevCtx->BtIpc.initialized) {
-        (void)brcm_bt_poll_completions(&DevCtx->BtIpc);
-        hasEvent = (DevCtx->BtIpc.evt_q_count > 0U) ? TRUE : FALSE;
-    }
-    WdfSpinLockRelease(DevCtx->IpcLock);
-    if (!hasEvent) {
-        return FALSE;
-    }
-
     WDFREQUEST req = WDF_NO_HANDLE;
-    NTSTATUS status = WdfIoQueueRetrieveNextRequest(DevCtx->PendingEventReadQueue, &req);
-    if (!NT_SUCCESS(status)) {
-        return FALSE;
-    }
-
-    PBTHX_HCI_READ_WRITE_CONTEXT outCtx = NULL;
-    SIZE_T outLen = 0;
-    status = BtRetrieveBthxOutputBuffer(req,
-                                        sizeof(BTHX_HCI_READ_WRITE_CONTEXT),
-                                        (PVOID *)&outCtx,
-                                        &outLen);
-    if (!NT_SUCCESS(status) || outCtx == NULL) {
-        WdfRequestComplete(req, NT_SUCCESS(status) ? STATUS_INVALID_PARAMETER : status);
-        return TRUE;
-    }
-
-    SIZE_T payloadCap = outLen - FIELD_OFFSET(BTHX_HCI_READ_WRITE_CONTEXT, Data);
-    brcm_status_t bst = BRCM_ERR_RING_EMPTY;
-    SIZE_T bytesOut = 0;
-    BOOLEAN tooSmall = FALSE;
+    NTSTATUS completeSt = STATUS_SUCCESS;
+    SIZE_T bytesOut = 0U;
     BOOLEAN hasCompletedOp = FALSE;
     uint16_t completedOp = 0U;
 
     WdfSpinLockAcquire(DevCtx->IpcLock);
-    if (!DevCtx->TransportReady) {
+    if (!DevCtx->TransportReady || DevCtx->DeviceQuiesced || !DevCtx->BtIpc.initialized) {
         WdfSpinLockRelease(DevCtx->IpcLock);
-        WdfRequestComplete(req, STATUS_DEVICE_NOT_READY);
-        return TRUE;
+        return FALSE;
     }
 
-    /* Immediately drain hardware completion rings so polled completions return with zero timer lag */
-    (void)brcm_bt_poll_completions(&DevCtx->BtIpc);
-
-    brcm_hci_event_t evt;
-    for (;;) {
-        bst = brcm_bt_process_event(&DevCtx->BtIpc, &evt);
-        if (bst == BRCM_ERR_BAD_FORMAT || bst == BRCM_ERR_MISMATCH) {
-            /* Discard corrupt/unexpected slot and keep draining valid queued events */
-            continue;
-        }
-        break;
+    /* Peek exact event wire length BEFORE retrieving an IRP or dequeuing from evt_q
+     * so an undersized caller buffer can never lose an HCI event! */
+    uint16_t peekLen = 0U;
+    if (!brcm_bt_peek_event_len(&DevCtx->BtIpc, &peekLen)) {
+        WdfSpinLockRelease(DevCtx->IpcLock);
+        return FALSE;
     }
-    if (bst == BRCM_OK) {
-        BtSnoopHciEventLocked(DevCtx, &evt);
-        if (evt.event_code == BRCM_HCI_EVT_CMD_COMPLETE ||
-            evt.event_code == BRCM_HCI_EVT_CMD_STATUS) {
-            hasCompletedOp = TRUE;
-            completedOp    = evt.cmd_opcode;
-        }
-        SIZE_T needed = 2U + (SIZE_T)evt.param_len;
-        if (needed <= payloadCap) {
-            outCtx->Type    = HciPacketEvent;
-            outCtx->DataLen = (ULONG)needed;
-            outCtx->Data[0] = evt.event_code;
-            outCtx->Data[1] = evt.param_len;
-            if (evt.param_len > 0U) {
-                RtlCopyMemory(&outCtx->Data[2], evt.params, evt.param_len);
-            }
-            bytesOut = FIELD_OFFSET(BTHX_HCI_READ_WRITE_CONTEXT, Data) + needed;
+
+    NTSTATUS status = WdfIoQueueRetrieveNextRequest(DevCtx->PendingEventReadQueue, &req);
+    if (!NT_SUCCESS(status)) {
+        WdfSpinLockRelease(DevCtx->IpcLock);
+        return FALSE;
+    }
+
+    PBTHX_HCI_READ_WRITE_CONTEXT outCtx = NULL;
+    SIZE_T outLen = 0U;
+    status = BtRetrieveBthxOutputBuffer(req,
+                                        sizeof(BTHX_HCI_READ_WRITE_CONTEXT),
+                                        (PVOID *)&outCtx,
+                                        &outLen);
+    if (!NT_SUCCESS(status) || outCtx == NULL) {
+        completeSt = NT_SUCCESS(status) ? STATUS_INVALID_PARAMETER : status;
+    } else {
+        SIZE_T payloadCap = outLen - FIELD_OFFSET(BTHX_HCI_READ_WRITE_CONTEXT, Data);
+        if ((SIZE_T)peekLen > payloadCap) {
+            /* Leave event intact in evt_q and reject only the undersized IRP */
+            completeSt = STATUS_BUFFER_TOO_SMALL;
         } else {
-            tooSmall = TRUE;
+            brcm_hci_event_t evt;
+            brcm_status_t bst = brcm_bt_process_event(&DevCtx->BtIpc, &evt);
+            if (bst == BRCM_OK) {
+                BtSnoopHciEventLocked(DevCtx, &evt);
+                if (evt.event_code == BRCM_HCI_EVT_CMD_COMPLETE ||
+                    evt.event_code == BRCM_HCI_EVT_CMD_STATUS) {
+                    hasCompletedOp = TRUE;
+                    completedOp    = evt.cmd_opcode;
+                }
+                SIZE_T needed = 2U + (SIZE_T)evt.param_len;
+                if (needed <= payloadCap) {
+                    outCtx->Type    = HciPacketEvent;
+                    outCtx->DataLen = (ULONG)needed;
+                    outCtx->Data[0] = evt.event_code;
+                    outCtx->Data[1] = evt.param_len;
+                    if (evt.param_len > 0U) {
+                        RtlCopyMemory(&outCtx->Data[2], evt.params, evt.param_len);
+                    }
+                    bytesOut   = FIELD_OFFSET(BTHX_HCI_READ_WRITE_CONTEXT, Data) + needed;
+                    completeSt = STATUS_SUCCESS;
+                } else {
+                    completeSt = STATUS_BUFFER_TOO_SMALL;
+                }
+            } else {
+                WdfSpinLockRelease(DevCtx->IpcLock);
+                status = WdfRequestRequeue(req);
+                if (!NT_SUCCESS(status)) {
+                    WdfRequestComplete(req, status);
+                }
+                return FALSE;
+            }
         }
     }
     WdfSpinLockRelease(DevCtx->IpcLock);
 
-    if (tooSmall) {
-        WdfRequestComplete(req, STATUS_BUFFER_TOO_SMALL);
-        return TRUE;
-    }
-    if (bst == BRCM_OK && bytesOut > 0) {
+    if (NT_SUCCESS(completeSt) && bytesOut > 0U) {
         if (hasCompletedOp) {
             InterlockedExchange(&DevCtx->DiagLastCompletedOpcode, (LONG)completedOp);
         }
         LONG evtCount = InterlockedIncrement(&DevCtx->DiagBthxReadEvents);
-        InterlockedExchange(&DevCtx->BthxDiagDirty, 1);
-        if (BtIsBthxTelemetryMilestone(evtCount)) {
-            BtScheduleBthxDiagFlush(DevCtx);
+        if (DevCtx->DiagRegistryEnabled) {
+            InterlockedExchange(&DevCtx->BthxDiagDirty, 1);
+            if (BtIsBthxTelemetryMilestone(evtCount)) {
+                BtScheduleBthxDiagFlush(DevCtx);
+            }
         }
         WdfRequestCompleteWithInformation(req, STATUS_SUCCESS, bytesOut);
         return TRUE;
     }
 
-    status = WdfRequestRequeue(req);
-    if (!NT_SUCCESS(status)) {
-        WdfRequestComplete(req, status);
+    WdfRequestComplete(req, completeSt);
+    return TRUE;
+}
+
+static VOID BtDrainEventReads(_In_ PAPPLE_BT_DEVICE_CONTEXT DevCtx)
+{
+    /* Wait-free single-drainer handoff prevents DPC/PollTimer/ReadHci from ever
+     * completing Event IRPs out of hardware FIFO order. */
+    InterlockedExchange(&DevCtx->EventDrainRequested, 1);
+    for (;;) {
+        if (InterlockedCompareExchange(&DevCtx->EventDrainActive, 1, 0) != 0) {
+            return;
+        }
+        InterlockedExchange(&DevCtx->EventDrainRequested, 0);
+        while (BtTryCompleteOneEventRead(DevCtx)) {
+        }
+        InterlockedExchange(&DevCtx->EventDrainActive, 0);
+        if (InterlockedCompareExchange(&DevCtx->EventDrainRequested, 0, 0) == 0) {
+            return;
+        }
     }
-    return FALSE;
 }
 
 static BOOLEAN BtTryCompleteOneAclRead(_In_ PAPPLE_BT_DEVICE_CONTEXT DevCtx)
 {
-    /* Pre-check under IpcLock BEFORE popping a pending IRP so an empty queue
-     * never churns WdfRequestRequeue (eliminating the requeue race window). */
-    BOOLEAN hasAcl = FALSE;
+    WDFREQUEST req = WDF_NO_HANDLE;
+    NTSTATUS completeSt = STATUS_SUCCESS;
+    SIZE_T bytesOut = 0U;
+
     WdfSpinLockAcquire(DevCtx->IpcLock);
-    if (DevCtx->TransportReady && !DevCtx->DeviceQuiesced && DevCtx->BtIpc.initialized) {
-        (void)brcm_bt_poll_completions(&DevCtx->BtIpc);
-        hasAcl = (DevCtx->BtIpc.acl_q_count > 0U) ? TRUE : FALSE;
-    }
-    WdfSpinLockRelease(DevCtx->IpcLock);
-    if (!hasAcl) {
+    if (!DevCtx->TransportReady || DevCtx->DeviceQuiesced || !DevCtx->BtIpc.initialized) {
+        WdfSpinLockRelease(DevCtx->IpcLock);
         return FALSE;
     }
 
-    WDFREQUEST req = WDF_NO_HANDLE;
+    uint16_t peekLen = 0U;
+    if (!brcm_bt_peek_acl_len(&DevCtx->BtIpc, &peekLen)) {
+        WdfSpinLockRelease(DevCtx->IpcLock);
+        return FALSE;
+    }
+
     NTSTATUS status = WdfIoQueueRetrieveNextRequest(DevCtx->PendingAclReadQueue, &req);
     if (!NT_SUCCESS(status)) {
+        WdfSpinLockRelease(DevCtx->IpcLock);
         return FALSE;
     }
 
     PBTHX_HCI_READ_WRITE_CONTEXT outCtx = NULL;
-    SIZE_T outLen = 0;
+    SIZE_T outLen = 0U;
     status = BtRetrieveBthxOutputBuffer(req,
                                         sizeof(BTHX_HCI_READ_WRITE_CONTEXT),
                                         (PVOID *)&outCtx,
                                         &outLen);
     if (!NT_SUCCESS(status) || outCtx == NULL) {
-        WdfRequestComplete(req, NT_SUCCESS(status) ? STATUS_INVALID_PARAMETER : status);
-        return TRUE;
-    }
-
-    SIZE_T payloadCap = outLen - FIELD_OFFSET(BTHX_HCI_READ_WRITE_CONTEXT, Data);
-    brcm_status_t bst = BRCM_ERR_RING_EMPTY;
-    SIZE_T bytesOut = 0;
-    BOOLEAN tooSmall = FALSE;
-
-    WdfSpinLockAcquire(DevCtx->IpcLock);
-    if (!DevCtx->TransportReady) {
-        WdfSpinLockRelease(DevCtx->IpcLock);
-        WdfRequestComplete(req, STATUS_DEVICE_NOT_READY);
-        return TRUE;
-    }
-
-    /* Immediately drain hardware completion rings so polled ACL RX returns with zero timer lag */
-    (void)brcm_bt_poll_completions(&DevCtx->BtIpc);
-
-    uint16_t hflags = 0U;
-    uint16_t aclLen = 0U;
-    if (payloadCap >= 4U) {
-        uint16_t aclCap = ((payloadCap - 4U) > 0xFFFFU) ? 0xFFFFU : (uint16_t)(payloadCap - 4U);
-        for (;;) {
-            bst = brcm_bt_acl_rx(&DevCtx->BtIpc,
-                                 &hflags,
-                                 &outCtx->Data[4],
-                                 aclCap,
-                                 &aclLen);
-            if (bst == BRCM_ERR_BAD_FORMAT) {
-                /* Discard malformed ACL slot and keep draining valid queued frames */
-                continue;
+        completeSt = NT_SUCCESS(status) ? STATUS_INVALID_PARAMETER : status;
+    } else {
+        SIZE_T payloadCap = outLen - FIELD_OFFSET(BTHX_HCI_READ_WRITE_CONTEXT, Data);
+        if (payloadCap < 4U || (SIZE_T)peekLen > payloadCap) {
+            /* Keep ACL frame intact in acl_q; fail only the undersized IRP */
+            completeSt = STATUS_BUFFER_TOO_SMALL;
+        } else {
+            uint16_t hflags = 0U;
+            uint16_t aclLen = 0U;
+            uint16_t aclCap = ((payloadCap - 4U) > 0xFFFFU) ? 0xFFFFU : (uint16_t)(payloadCap - 4U);
+            brcm_status_t bst = brcm_bt_acl_rx(&DevCtx->BtIpc,
+                                               &hflags,
+                                               &outCtx->Data[4],
+                                               aclCap,
+                                               &aclLen);
+            if (bst == BRCM_OK) {
+                outCtx->Type    = HciPacketAclData;
+                outCtx->DataLen = 4U + (ULONG)aclLen;
+                brcm_put_le16(&outCtx->Data[0], hflags);
+                brcm_put_le16(&outCtx->Data[2], aclLen);
+                bytesOut   = FIELD_OFFSET(BTHX_HCI_READ_WRITE_CONTEXT, Data) + 4U + (SIZE_T)aclLen;
+                completeSt = STATUS_SUCCESS;
+            } else if (bst == BRCM_ERR_NO_SPACE) {
+                completeSt = STATUS_BUFFER_TOO_SMALL;
+            } else {
+                WdfSpinLockRelease(DevCtx->IpcLock);
+                status = WdfRequestRequeue(req);
+                if (!NT_SUCCESS(status)) {
+                    WdfRequestComplete(req, status);
+                }
+                return FALSE;
             }
-            break;
-        }
-        if (bst == BRCM_OK) {
-            outCtx->Type    = HciPacketAclData;
-            outCtx->DataLen = 4U + (ULONG)aclLen;
-            brcm_put_le16(&outCtx->Data[0], hflags);
-            brcm_put_le16(&outCtx->Data[2], aclLen);
-            bytesOut = FIELD_OFFSET(BTHX_HCI_READ_WRITE_CONTEXT, Data) + 4U + (SIZE_T)aclLen;
-        } else if (bst == BRCM_ERR_NO_SPACE) {
-            tooSmall = TRUE;
         }
     }
     WdfSpinLockRelease(DevCtx->IpcLock);
 
-    if (tooSmall) {
-        WdfRequestComplete(req, STATUS_BUFFER_TOO_SMALL);
-        return TRUE;
-    }
-    if (bst == BRCM_OK && bytesOut > 0) {
+    if (NT_SUCCESS(completeSt) && bytesOut > 0U) {
         LONG aclCount = InterlockedIncrement(&DevCtx->DiagBthxReadAcl);
-        InterlockedExchange(&DevCtx->BthxDiagDirty, 1);
-        if (BtIsBthxTelemetryMilestone(aclCount)) {
-            BtScheduleBthxDiagFlush(DevCtx);
+        if (DevCtx->DiagRegistryEnabled) {
+            InterlockedExchange(&DevCtx->BthxDiagDirty, 1);
+            if (BtIsBthxTelemetryMilestone(aclCount)) {
+                BtScheduleBthxDiagFlush(DevCtx);
+            }
         }
         WdfRequestCompleteWithInformation(req, STATUS_SUCCESS, bytesOut);
         return TRUE;
     }
 
-    status = WdfRequestRequeue(req);
-    if (!NT_SUCCESS(status)) {
-        WdfRequestComplete(req, status);
+    WdfRequestComplete(req, completeSt);
+    return TRUE;
+}
+
+static VOID BtDrainAclReads(_In_ PAPPLE_BT_DEVICE_CONTEXT DevCtx)
+{
+    InterlockedExchange(&DevCtx->AclDrainRequested, 1);
+    for (;;) {
+        if (InterlockedCompareExchange(&DevCtx->AclDrainActive, 1, 0) != 0) {
+            return;
+        }
+        InterlockedExchange(&DevCtx->AclDrainRequested, 0);
+        while (BtTryCompleteOneAclRead(DevCtx)) {
+        }
+        InterlockedExchange(&DevCtx->AclDrainActive, 0);
+        if (InterlockedCompareExchange(&DevCtx->AclDrainRequested, 0, 0) == 0) {
+            return;
+        }
     }
-    return FALSE;
 }
 
 static BOOLEAN BtTryCompleteOneScoRead(_In_ PAPPLE_BT_DEVICE_CONTEXT DevCtx)
 {
-    /* Pre-check under IpcLock BEFORE popping a pending IRP so an empty SCO queue
-     * never churns WdfRequestRequeue. */
-    BOOLEAN hasSco = FALSE;
-    WdfSpinLockAcquire(DevCtx->IpcLock);
-    if (DevCtx->TransportReady && !DevCtx->DeviceQuiesced &&
-        DevCtx->BtIpc.initialized && DevCtx->BtIpc.sco_enabled) {
-        (void)brcm_bt_poll_completions(&DevCtx->BtIpc);
-        hasSco = (DevCtx->BtIpc.sco_q_count > 0U) ? TRUE : FALSE;
-    }
-    WdfSpinLockRelease(DevCtx->IpcLock);
-    if (!hasSco || DevCtx->PendingScoReadQueue == WDF_NO_HANDLE) {
+    if (DevCtx->PendingScoReadQueue == WDF_NO_HANDLE) {
         return FALSE;
     }
 
     WDFREQUEST req = WDF_NO_HANDLE;
+    NTSTATUS completeSt = STATUS_SUCCESS;
+    SIZE_T bytesOut = 0U;
+
+    WdfSpinLockAcquire(DevCtx->IpcLock);
+    if (!DevCtx->TransportReady || DevCtx->DeviceQuiesced ||
+        !DevCtx->BtIpc.initialized || !DevCtx->BtIpc.sco_enabled) {
+        WdfSpinLockRelease(DevCtx->IpcLock);
+        return FALSE;
+    }
+
+    uint16_t peekLen = 0U;
+    if (!brcm_bt_peek_sco_len(&DevCtx->BtIpc, &peekLen)) {
+        WdfSpinLockRelease(DevCtx->IpcLock);
+        return FALSE;
+    }
+
     NTSTATUS status = WdfIoQueueRetrieveNextRequest(DevCtx->PendingScoReadQueue, &req);
     if (!NT_SUCCESS(status)) {
+        WdfSpinLockRelease(DevCtx->IpcLock);
         return FALSE;
     }
 
     PBTHX_HCI_READ_WRITE_CONTEXT outCtx = NULL;
-    SIZE_T outLen = 0;
+    SIZE_T outLen = 0U;
     status = BtRetrieveBthxOutputBuffer(req,
                                         sizeof(BTHX_HCI_READ_WRITE_CONTEXT),
                                         (PVOID *)&outCtx,
                                         &outLen);
     if (!NT_SUCCESS(status) || outCtx == NULL) {
-        WdfRequestComplete(req, NT_SUCCESS(status) ? STATUS_INVALID_PARAMETER : status);
-        return TRUE;
-    }
-
-    SIZE_T payloadCap = outLen - FIELD_OFFSET(BTHX_HCI_READ_WRITE_CONTEXT, Data);
-    brcm_status_t bst = BRCM_ERR_RING_EMPTY;
-    SIZE_T bytesOut = 0;
-    BOOLEAN tooSmall = FALSE;
-
-    WdfSpinLockAcquire(DevCtx->IpcLock);
-    if (!DevCtx->TransportReady) {
-        WdfSpinLockRelease(DevCtx->IpcLock);
-        WdfRequestComplete(req, STATUS_DEVICE_NOT_READY);
-        return TRUE;
-    }
-
-    (void)brcm_bt_poll_completions(&DevCtx->BtIpc);
-
-    uint16_t hflags = 0U;
-    uint8_t  scoLen = 0U;
-    if (payloadCap >= 3U) {
-        uint8_t scoCap = ((payloadCap - 3U) > 0xFFU) ? 0xFFU : (uint8_t)(payloadCap - 3U);
-        for (;;) {
-            bst = brcm_bt_sco_rx(&DevCtx->BtIpc,
-                                 &hflags,
-                                 &outCtx->Data[3],
-                                 scoCap,
-                                 &scoLen);
-            if (bst == BRCM_ERR_BAD_FORMAT) {
-                /* Discard malformed SCO slot and keep draining valid HFP voice frames */
-                continue;
-            }
-            break;
-        }
-        if (bst == BRCM_OK) {
-            outCtx->Type    = (BTHX_HCI_PACKET_TYPE)APPLE_BT_HCI_PKT_SCO_DATA;
-            outCtx->DataLen = 3U + (ULONG)scoLen;
-            brcm_put_le16(&outCtx->Data[0], hflags);
-            outCtx->Data[2] = scoLen;
-            bytesOut = FIELD_OFFSET(BTHX_HCI_READ_WRITE_CONTEXT, Data) + 3U + (SIZE_T)scoLen;
-        } else if (bst == BRCM_ERR_NO_SPACE) {
-            tooSmall = TRUE;
-        }
+        completeSt = NT_SUCCESS(status) ? STATUS_INVALID_PARAMETER : status;
     } else {
-        tooSmall = TRUE;
+        SIZE_T payloadCap = outLen - FIELD_OFFSET(BTHX_HCI_READ_WRITE_CONTEXT, Data);
+        if (payloadCap < 3U || (SIZE_T)peekLen > payloadCap) {
+            completeSt = STATUS_BUFFER_TOO_SMALL;
+        } else {
+            uint16_t hflags = 0U;
+            uint8_t  scoLen = 0U;
+            uint8_t  scoCap = ((payloadCap - 3U) > 0xFFU) ? 0xFFU : (uint8_t)(payloadCap - 3U);
+            brcm_status_t bst = brcm_bt_sco_rx(&DevCtx->BtIpc,
+                                               &hflags,
+                                               &outCtx->Data[3],
+                                               scoCap,
+                                               &scoLen);
+            if (bst == BRCM_OK) {
+                outCtx->Type    = (BTHX_HCI_PACKET_TYPE)APPLE_BT_HCI_PKT_SCO_DATA;
+                outCtx->DataLen = 3U + (ULONG)scoLen;
+                brcm_put_le16(&outCtx->Data[0], hflags);
+                outCtx->Data[2] = scoLen;
+                bytesOut   = FIELD_OFFSET(BTHX_HCI_READ_WRITE_CONTEXT, Data) + 3U + (SIZE_T)scoLen;
+                completeSt = STATUS_SUCCESS;
+            } else if (bst == BRCM_ERR_NO_SPACE) {
+                completeSt = STATUS_BUFFER_TOO_SMALL;
+            } else if (bst == BRCM_ERR_UNSUPPORTED) {
+                completeSt = STATUS_NOT_SUPPORTED;
+            } else {
+                WdfSpinLockRelease(DevCtx->IpcLock);
+                status = WdfRequestRequeue(req);
+                if (!NT_SUCCESS(status)) {
+                    WdfRequestComplete(req, status);
+                }
+                return FALSE;
+            }
+        }
     }
     WdfSpinLockRelease(DevCtx->IpcLock);
 
-    if (tooSmall) {
-        WdfRequestComplete(req, STATUS_BUFFER_TOO_SMALL);
-        return TRUE;
-    }
-    if (bst == BRCM_ERR_UNSUPPORTED) {
-        WdfRequestComplete(req, STATUS_NOT_SUPPORTED);
-        return TRUE;
-    }
-    if (bst == BRCM_OK && bytesOut > 0) {
+    if (NT_SUCCESS(completeSt) && bytesOut > 0U) {
         LONG scoCount = InterlockedIncrement(&DevCtx->DiagBthxReadSco);
-        InterlockedExchange(&DevCtx->BthxDiagDirty, 1);
-        if (BtIsBthxTelemetryMilestone(scoCount)) {
-            BtScheduleBthxDiagFlush(DevCtx);
+        if (DevCtx->DiagRegistryEnabled) {
+            InterlockedExchange(&DevCtx->BthxDiagDirty, 1);
+            if (BtIsBthxTelemetryMilestone(scoCount)) {
+                BtScheduleBthxDiagFlush(DevCtx);
+            }
         }
         WdfRequestCompleteWithInformation(req, STATUS_SUCCESS, bytesOut);
         return TRUE;
     }
 
-    status = WdfRequestRequeue(req);
-    if (!NT_SUCCESS(status)) {
-        WdfRequestComplete(req, status);
+    WdfRequestComplete(req, completeSt);
+    return TRUE;
+}
+
+static VOID BtDrainScoReads(_In_ PAPPLE_BT_DEVICE_CONTEXT DevCtx)
+{
+    InterlockedExchange(&DevCtx->ScoDrainRequested, 1);
+    for (;;) {
+        if (InterlockedCompareExchange(&DevCtx->ScoDrainActive, 1, 0) != 0) {
+            return;
+        }
+        InterlockedExchange(&DevCtx->ScoDrainRequested, 0);
+        while (BtTryCompleteOneScoRead(DevCtx)) {
+        }
+        InterlockedExchange(&DevCtx->ScoDrainActive, 0);
+        if (InterlockedCompareExchange(&DevCtx->ScoDrainRequested, 0, 0) == 0) {
+            return;
+        }
     }
-    return FALSE;
+}
+
+static brcm_status_t BtSubmitHciWriteLocked(
+    _In_ PAPPLE_BT_DEVICE_CONTEXT DevCtx,
+    _In_ const BTHX_HCI_READ_WRITE_CONTEXT *InCtx,
+    _Out_ PBOOLEAN OutIsCmdWrite,
+    _Out_ uint16_t *OutCmdOpcode)
+{
+    *OutIsCmdWrite = FALSE;
+    *OutCmdOpcode  = 0U;
+
+    for (ULONG attempt = 0U; attempt < 2U; attempt++) {
+        brcm_status_t bst = BRCM_ERR_UNSUPPORTED;
+        if (InCtx->Type == HciPacketCommand && InCtx->DataLen >= 3U) {
+            uint16_t opcode = brcm_get_le16(&InCtx->Data[0]);
+            uint8_t  plen   = InCtx->Data[2];
+            *OutIsCmdWrite = TRUE;
+            *OutCmdOpcode  = opcode;
+            if ((ULONG)(3U + (ULONG)plen) <= InCtx->DataLen) {
+                bst = brcm_bt_send_hci_cmd(&DevCtx->BtIpc,
+                                           opcode,
+                                           (plen > 0U) ? &InCtx->Data[3] : NULL,
+                                           plen);
+            } else {
+                bst = BRCM_ERR_INVALID_ARG;
+            }
+        } else if (InCtx->Type == HciPacketAclData && InCtx->DataLen >= 4U) {
+            uint16_t hflags = brcm_get_le16(&InCtx->Data[0]);
+            uint16_t plen   = brcm_get_le16(&InCtx->Data[2]);
+            if ((ULONG)(4U + (ULONG)plen) <= InCtx->DataLen) {
+                bst = brcm_bt_acl_tx(&DevCtx->BtIpc,
+                                     hflags,
+                                     (plen > 0U) ? &InCtx->Data[4] : NULL,
+                                     plen);
+            } else {
+                bst = BRCM_ERR_INVALID_ARG;
+            }
+        } else if ((ULONG)InCtx->Type == APPLE_BT_HCI_PKT_SCO_DATA && InCtx->DataLen >= 3U) {
+            uint16_t hflags = brcm_get_le16(&InCtx->Data[0]);
+            uint8_t  plen   = InCtx->Data[2];
+            if ((ULONG)(3U + (ULONG)plen) <= InCtx->DataLen) {
+                bst = brcm_bt_sco_tx(&DevCtx->BtIpc,
+                                     hflags,
+                                     (plen > 0U) ? &InCtx->Data[3] : NULL,
+                                     plen);
+            } else {
+                bst = BRCM_ERR_INVALID_ARG;
+            }
+        }
+
+        if (bst == BRCM_ERR_RING_FULL && attempt == 0U) {
+            /* Reclaim ACK completions immediately and retry once before queuing overflow */
+            (void)brcm_bt_poll_completions(&DevCtx->BtIpc);
+            continue;
+        }
+        return bst;
+    }
+
+    return BRCM_ERR_RING_FULL;
+}
+
+static VOID BtCompleteHciWriteRequest(
+    _In_ PAPPLE_BT_DEVICE_CONTEXT DevCtx,
+    _In_ WDFREQUEST Request,
+    _In_ brcm_status_t Bst,
+    _In_ ULONG WrittenBytes,
+    _In_ BOOLEAN IsCmdWrite,
+    _In_ uint16_t CmdOpcode)
+{
+    NTSTATUS status = BtStatusToNtStatus(Bst);
+    ULONG_PTR info = 0U;
+    if (NT_SUCCESS(status)) {
+        if (IsCmdWrite) {
+            InterlockedExchange(&DevCtx->DiagLastWriteOpcode, (LONG)CmdOpcode);
+        }
+        LONG writeCnt = InterlockedIncrement(&DevCtx->DiagBthxWriteHci);
+        if (DevCtx->DiagRegistryEnabled) {
+            InterlockedExchange(&DevCtx->BthxDiagDirty, 1);
+            if (BtIsBthxTelemetryMilestone(writeCnt)) {
+                BtScheduleBthxDiagFlush(DevCtx);
+            }
+        }
+        PULONG outBytes = NULL;
+        SIZE_T outBufSz = 0U;
+        if (NT_SUCCESS(BtRetrieveBthxOutputBuffer(Request,
+                                                  sizeof(ULONG),
+                                                  (PVOID *)&outBytes,
+                                                  &outBufSz)) &&
+            outBytes != NULL && outBufSz >= sizeof(ULONG)) {
+            *outBytes = WrittenBytes;
+            info = sizeof(ULONG);
+        } else {
+            info = WrittenBytes;
+        }
+    }
+    WdfRequestCompleteWithInformation(Request, status, info);
+}
+
+static VOID BtDrainPendingWrites(_In_ PAPPLE_BT_DEVICE_CONTEXT DevCtx)
+{
+    if (DevCtx == NULL || DevCtx->PendingWriteQueue == WDF_NO_HANDLE) {
+        return;
+    }
+
+    InterlockedExchange(&DevCtx->WriteDrainRequested, 1);
+    for (;;) {
+        if (InterlockedCompareExchange(&DevCtx->WriteDrainActive, 1, 0) != 0) {
+            return;
+        }
+        InterlockedExchange(&DevCtx->WriteDrainRequested, 0);
+
+        for (;;) {
+            WDFREQUEST req = WDF_NO_HANDLE;
+            NTSTATUS qSt = WdfIoQueueRetrieveNextRequest(DevCtx->PendingWriteQueue, &req);
+            if (!NT_SUCCESS(qSt)) {
+                break;
+            }
+
+            PBTHX_HCI_READ_WRITE_CONTEXT inCtx = NULL;
+            SIZE_T inLen = 0U;
+            NTSTATUS bufSt = BtRetrieveBthxInputBuffer(req,
+                                                       sizeof(BTHX_HCI_READ_WRITE_CONTEXT),
+                                                       (PVOID *)&inCtx,
+                                                       &inLen);
+            SIZE_T availData = (NT_SUCCESS(bufSt) && inCtx != NULL &&
+                                inLen > FIELD_OFFSET(BTHX_HCI_READ_WRITE_CONTEXT, Data))
+                                   ? (inLen - FIELD_OFFSET(BTHX_HCI_READ_WRITE_CONTEXT, Data))
+                                   : 0U;
+            if (!NT_SUCCESS(bufSt) || inCtx == NULL || inCtx->DataLen > availData) {
+                WdfRequestComplete(req, NT_SUCCESS(bufSt) ? STATUS_INVALID_BUFFER_SIZE : bufSt);
+                continue;
+            }
+
+            ULONG writtenBytes = inCtx->DataLen;
+            BOOLEAN isCmdWrite = FALSE;
+            uint16_t cmdOpcode = 0U;
+            brcm_status_t bst = BRCM_ERR_NOT_READY;
+
+            WdfSpinLockAcquire(DevCtx->IpcLock);
+            if (DevCtx->TransportReady && !DevCtx->DeviceQuiesced &&
+                DevCtx->BtIpc.initialized && DevCtx->RingsReady) {
+                bst = BtSubmitHciWriteLocked(DevCtx, inCtx, &isCmdWrite, &cmdOpcode);
+            }
+            WdfSpinLockRelease(DevCtx->IpcLock);
+
+            if (bst == BRCM_ERR_RING_FULL) {
+                /* Requeue at head of PendingWriteQueue to preserve strict FIFO order */
+                NTSTATUS rqSt = WdfRequestRequeue(req);
+                if (!NT_SUCCESS(rqSt)) {
+                    WdfRequestComplete(req, rqSt);
+                }
+                break;
+            }
+
+            BtCompleteHciWriteRequest(DevCtx, req, bst, writtenBytes, isCmdWrite, cmdOpcode);
+        }
+
+        InterlockedExchange(&DevCtx->WriteDrainActive, 0);
+        if (InterlockedCompareExchange(&DevCtx->WriteDrainRequested, 0, 0) == 0) {
+            return;
+        }
+    }
 }
 
 static VOID AppleBtDispatchBthxIoctl(
@@ -3713,74 +3998,51 @@ static VOID AppleBtDispatchBthxIoctl(
             return;
         }
 
+        /* Drain any previously queued overflow writes first to preserve strict FIFO order */
+        if (BtHasPendingWrites(devCtx)) {
+            BtDrainPendingWrites(devCtx);
+        }
+
         ULONG writtenBytes = inCtx->DataLen;
-        brcm_status_t bst = BRCM_ERR_UNSUPPORTED;
+        brcm_status_t bst = BRCM_ERR_NOT_READY;
         BOOLEAN isCmdWrite = FALSE;
         uint16_t cmdOpcode = 0U;
+        BOOLEAN queuedOverflow = FALSE;
+        NTSTATUS fwdStatus = STATUS_SUCCESS;
+
         WdfSpinLockAcquire(devCtx->IpcLock);
-        if (inCtx->Type == HciPacketCommand && inCtx->DataLen >= 3U) {
-            uint16_t opcode = brcm_get_le16(&inCtx->Data[0]);
-            uint8_t  plen   = inCtx->Data[2];
-            isCmdWrite = TRUE;
-            cmdOpcode  = opcode;
-            if ((ULONG)(3U + (ULONG)plen) <= inCtx->DataLen) {
-                bst = brcm_bt_send_hci_cmd(&devCtx->BtIpc,
-                                           opcode,
-                                           (plen > 0U) ? &inCtx->Data[3] : NULL,
-                                           plen);
+        /* Re-verify TransportReady && !DeviceQuiesced && BtIpc.initialized INSIDE IpcLock
+         * to prevent any WRITE_HCI vs AppleBtEvtD0Exit teardown race! */
+        if (!devCtx->TransportReady || devCtx->DeviceQuiesced ||
+            !devCtx->BtIpc.initialized || !devCtx->RingsReady) {
+            bst = BRCM_ERR_NOT_READY;
+        } else if (BtHasPendingWrites(devCtx)) {
+            if (devCtx->PendingWriteQueue != WDF_NO_HANDLE) {
+                fwdStatus = WdfRequestForwardToIoQueue(Request, devCtx->PendingWriteQueue);
+                queuedOverflow = TRUE;
             } else {
-                bst = BRCM_ERR_INVALID_ARG;
+                bst = BRCM_ERR_RING_FULL;
             }
-        } else if (inCtx->Type == HciPacketAclData && inCtx->DataLen >= 4U) {
-            uint16_t hflags = brcm_get_le16(&inCtx->Data[0]);
-            uint16_t plen   = brcm_get_le16(&inCtx->Data[2]);
-            if ((ULONG)(4U + (ULONG)plen) <= inCtx->DataLen) {
-                bst = brcm_bt_acl_tx(&devCtx->BtIpc,
-                                     hflags,
-                                     (plen > 0U) ? &inCtx->Data[4] : NULL,
-                                     plen);
-            } else {
-                bst = BRCM_ERR_INVALID_ARG;
-            }
-        } else if ((ULONG)inCtx->Type == APPLE_BT_HCI_PKT_SCO_DATA && inCtx->DataLen >= 3U) {
-            uint16_t hflags = brcm_get_le16(&inCtx->Data[0]);
-            uint8_t  plen   = inCtx->Data[2];
-            if ((ULONG)(3U + (ULONG)plen) <= inCtx->DataLen) {
-                bst = brcm_bt_sco_tx(&devCtx->BtIpc,
-                                     hflags,
-                                     (plen > 0U) ? &inCtx->Data[3] : NULL,
-                                     plen);
-            } else {
-                bst = BRCM_ERR_INVALID_ARG;
+        } else {
+            bst = BtSubmitHciWriteLocked(devCtx, inCtx, &isCmdWrite, &cmdOpcode);
+            if (bst == BRCM_ERR_RING_FULL && devCtx->PendingWriteQueue != WDF_NO_HANDLE) {
+                fwdStatus = WdfRequestForwardToIoQueue(Request, devCtx->PendingWriteQueue);
+                queuedOverflow = TRUE;
             }
         }
         WdfSpinLockRelease(devCtx->IpcLock);
 
-        status = BtStatusToNtStatus(bst);
-        if (NT_SUCCESS(status)) {
-            if (isCmdWrite) {
-                InterlockedExchange(&devCtx->DiagLastWriteOpcode, (LONG)cmdOpcode);
+        if (queuedOverflow) {
+            if (NT_SUCCESS(fwdStatus)) {
+                /* Immediate retry in case DPC drained ACKs right before forwarding */
+                BtDrainPendingWrites(devCtx);
+                return;
             }
-            LONG writeCnt = InterlockedIncrement(&devCtx->DiagBthxWriteHci);
-            InterlockedExchange(&devCtx->BthxDiagDirty, 1);
-            if (BtIsBthxTelemetryMilestone(writeCnt)) {
-                BtScheduleBthxDiagFlush(devCtx);
-            }
-            /* Match Windows 11 bthmini.sys BTHX DDI: write ULONG bytes written into UserBuffer */
-            PULONG outBytes = NULL;
-            SIZE_T outBufSz = 0;
-            if (NT_SUCCESS(BtRetrieveBthxOutputBuffer(Request,
-                                                      sizeof(ULONG),
-                                                      (PVOID *)&outBytes,
-                                                      &outBufSz)) &&
-                outBytes != NULL && outBufSz >= sizeof(ULONG)) {
-                *outBytes = writtenBytes;
-                info = sizeof(ULONG);
-            } else {
-                info = writtenBytes;
-            }
+            WdfRequestComplete(Request, fwdStatus);
+            return;
         }
-        WdfRequestCompleteWithInformation(Request, status, info);
+
+        BtCompleteHciWriteRequest(devCtx, Request, bst, writtenBytes, isCmdWrite, cmdOpcode);
         return;
     }
 
@@ -3807,79 +4069,75 @@ static VOID AppleBtDispatchBthxIoctl(
             pktType == HciPacketAclData ||
             (ULONG)pktType == APPLE_BT_HCI_PKT_SCO_DATA) {
             LONG readCnt = InterlockedIncrement(&devCtx->DiagBthxReadHci);
-            InterlockedExchange(&devCtx->BthxDiagDirty, 1);
-            if (BtIsBthxTelemetryMilestone(readCnt)) {
-                BtScheduleBthxDiagFlush(devCtx);
+            if (devCtx->DiagRegistryEnabled) {
+                InterlockedExchange(&devCtx->BthxDiagDirty, 1);
+                if (BtIsBthxTelemetryMilestone(readCnt)) {
+                    BtScheduleBthxDiagFlush(devCtx);
+                }
             }
 
-            /* Immediately drain hardware completions before forwarding so polled RX has zero timer lag */
+            /* Immediately drain hardware completions & forward IRP INSIDE IpcLock so
+             * AppleBtEvtD0Exit quiesce can never race with queuing a new read IRP. */
             BOOLEAN hasEvtPeer = FALSE;
             BOOLEAN hasAclPeer = FALSE;
             BOOLEAN hasScoPeer = FALSE;
-            BOOLEAN scoReady   = FALSE;
+            NTSTATUS fwdSt     = STATUS_DEVICE_NOT_READY;
             WdfSpinLockAcquire(devCtx->IpcLock);
-            if (devCtx->TransportReady && !devCtx->DeviceQuiesced && devCtx->BtIpc.initialized) {
+            if (devCtx->TransportReady && !devCtx->DeviceQuiesced &&
+                devCtx->BtIpc.initialized && devCtx->RingsReady) {
                 (void)brcm_bt_poll_completions(&devCtx->BtIpc);
                 hasEvtPeer = (devCtx->BtIpc.evt_q_count > 0U) ? TRUE : FALSE;
                 hasAclPeer = (devCtx->BtIpc.acl_q_count > 0U) ? TRUE : FALSE;
-                scoReady   = devCtx->BtIpc.sco_enabled ? TRUE : FALSE;
+                BOOLEAN scoReady = devCtx->BtIpc.sco_enabled ? TRUE : FALSE;
                 hasScoPeer = (scoReady && devCtx->BtIpc.sco_q_count > 0U) ? TRUE : FALSE;
+
+                if (pktType == HciPacketEvent) {
+                    fwdSt = WdfRequestForwardToIoQueue(Request, devCtx->PendingEventReadQueue);
+                } else if ((ULONG)pktType == APPLE_BT_HCI_PKT_SCO_DATA) {
+                    if (!scoReady || devCtx->PendingScoReadQueue == WDF_NO_HANDLE) {
+                        fwdSt = STATUS_NOT_SUPPORTED;
+                    } else {
+                        fwdSt = WdfRequestForwardToIoQueue(Request, devCtx->PendingScoReadQueue);
+                    }
+                } else {
+                    fwdSt = WdfRequestForwardToIoQueue(Request, devCtx->PendingAclReadQueue);
+                }
             }
             WdfSpinLockRelease(devCtx->IpcLock);
 
+            if (!NT_SUCCESS(fwdSt)) {
+                WdfRequestComplete(Request, fwdSt);
+                return;
+            }
+
             if (pktType == HciPacketEvent) {
-                status = WdfRequestForwardToIoQueue(Request, devCtx->PendingEventReadQueue);
-                if (!NT_SUCCESS(status)) {
-                    WdfRequestComplete(Request, status);
-                    return;
-                }
-                (void)BtTryCompleteOneEventRead(devCtx);
+                BtDrainEventReads(devCtx);
                 if (hasAclPeer) {
-                    while (BtTryCompleteOneAclRead(devCtx)) {
-                    }
+                    BtDrainAclReads(devCtx);
                 }
                 if (hasScoPeer) {
-                    while (BtTryCompleteOneScoRead(devCtx)) {
-                    }
+                    BtDrainScoReads(devCtx);
                 }
                 return;
             }
 
             if ((ULONG)pktType == APPLE_BT_HCI_PKT_SCO_DATA) {
-                if (!scoReady || devCtx->PendingScoReadQueue == WDF_NO_HANDLE) {
-                    WdfRequestComplete(Request, STATUS_NOT_SUPPORTED);
-                    return;
-                }
-                status = WdfRequestForwardToIoQueue(Request, devCtx->PendingScoReadQueue);
-                if (!NT_SUCCESS(status)) {
-                    WdfRequestComplete(Request, status);
-                    return;
-                }
-                (void)BtTryCompleteOneScoRead(devCtx);
+                BtDrainScoReads(devCtx);
                 if (hasEvtPeer) {
-                    while (BtTryCompleteOneEventRead(devCtx)) {
-                    }
+                    BtDrainEventReads(devCtx);
                 }
                 if (hasAclPeer) {
-                    while (BtTryCompleteOneAclRead(devCtx)) {
-                    }
+                    BtDrainAclReads(devCtx);
                 }
                 return;
             }
 
-            status = WdfRequestForwardToIoQueue(Request, devCtx->PendingAclReadQueue);
-            if (!NT_SUCCESS(status)) {
-                WdfRequestComplete(Request, status);
-                return;
-            }
-            (void)BtTryCompleteOneAclRead(devCtx);
+            BtDrainAclReads(devCtx);
             if (hasEvtPeer) {
-                while (BtTryCompleteOneEventRead(devCtx)) {
-                }
+                BtDrainEventReads(devCtx);
             }
             if (hasScoPeer) {
-                while (BtTryCompleteOneScoRead(devCtx)) {
-                }
+                BtDrainScoReads(devCtx);
             }
             return;
         }
@@ -3944,7 +4202,9 @@ BOOLEAN AppleBtEvtInterruptIsr(WDFINTERRUPT Interrupt, ULONG MessageID)
         return TRUE;
     }
 
-    InterlockedExchange(&devCtx->BthxDiagDirty, 1);
+    if (devCtx->DiagRegistryEnabled) {
+        InterlockedExchange(&devCtx->BthxDiagDirty, 1);
+    }
     WdfInterruptQueueDpcForIsr(Interrupt);
     return TRUE;
 }
@@ -3981,20 +4241,20 @@ VOID AppleBtEvtInterruptDpc(WDFINTERRUPT Interrupt, WDFOBJECT AssociatedObject)
     }
     WdfSpinLockRelease(devCtx->IpcLock);
 
-    while (BtTryCompleteOneEventRead(devCtx)) {
-        /* Drain all queued D2H HCI events into BTHPORT event read IRPs */
+    /* Drain any queued overflow HCI/ACL/SCO write IRPs now that ACK slots freed up */
+    if (BtHasPendingWrites(devCtx)) {
+        BtDrainPendingWrites(devCtx);
     }
-    while (BtTryCompleteOneAclRead(devCtx)) {
-        /* Drain all queued D2H ACL frames into BTHPORT ACL read IRPs */
-    }
-    while (BtTryCompleteOneScoRead(devCtx)) {
-        /* Drain all queued D2H SCO / HFP voice frames into BTHPORT SCO read IRPs */
-    }
+
+    /* Serialized per-channel RX delivery prevents out-of-order IRP completion races */
+    BtDrainEventReads(devCtx);
+    BtDrainAclReads(devCtx);
+    BtDrainScoReads(devCtx);
 }
 
 /*
  * Lightweight periodic polling fallback (DISPATCH_LEVEL) for Converged IPC
- * completion rings and dirty-gated (~1s) runtime telemetry flushes.
+ * completion rings and opt-in (EnableDiagRegistry=1) telemetry flushes.
  * Uses a lock-free head!=tail check first so idle ticks cost zero spinlocks
  * and zero MMIO, while still draining ACK_HCI_ACL / EVENT_HCI_ACL even when
  * pendingEvt == 0 && pendingAcl == 0 (transient read gaps or H2D TX bursts).
@@ -4013,8 +4273,9 @@ VOID AppleBtEvtPollTimer(WDFTIMER Timer)
         return;
     }
 
-    /* Dirty-gated periodic (~1 s) telemetry flush to Device Parameters */
-    if (devCtx->BthxDiagWorkItem != WDF_NO_HANDLE &&
+    /* Opt-in (EnableDiagRegistry=1) dirty-gated periodic (~1 s) telemetry flush */
+    if (devCtx->DiagRegistryEnabled &&
+        devCtx->BthxDiagWorkItem != WDF_NO_HANDLE &&
         InterlockedCompareExchange(&devCtx->BthxDiagDirty, 0, 0) != 0) {
         LONG64 nowTicks  = (LONG64)KeQueryInterruptTime();
         LONG64 prevTicks = InterlockedCompareExchange64(&devCtx->LastDiagFlushTicks, 0, 0);
@@ -4027,7 +4288,8 @@ VOID AppleBtEvtPollTimer(WDFTIMER Timer)
         }
     }
 
-    if (!brcm_bt_has_pending_completions(&devCtx->BtIpc)) {
+    BOOLEAN hasPendingWrites = BtHasPendingWrites(devCtx);
+    if (!brcm_bt_has_pending_completions(&devCtx->BtIpc) && !hasPendingWrites) {
         return;
     }
 
@@ -4044,12 +4306,15 @@ VOID AppleBtEvtPollTimer(WDFTIMER Timer)
     }
     WdfSpinLockRelease(devCtx->IpcLock);
 
+    if (hasPendingWrites || drained > 0U) {
+        if (BtHasPendingWrites(devCtx)) {
+            BtDrainPendingWrites(devCtx);
+        }
+    }
+
     if (drained > 0U || hasQueued) {
-        while (BtTryCompleteOneEventRead(devCtx)) {
-        }
-        while (BtTryCompleteOneAclRead(devCtx)) {
-        }
-        while (BtTryCompleteOneScoRead(devCtx)) {
-        }
+        BtDrainEventReads(devCtx);
+        BtDrainAclReads(devCtx);
+        BtDrainScoReads(devCtx);
     }
 }

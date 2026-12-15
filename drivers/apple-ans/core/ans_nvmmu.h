@@ -101,17 +101,18 @@ extern "C" {
 /* Queue & 4 KiB PRP constants (native 4 KiB page match with Windows) */
 #define ANS_QUEUE_ADMIN               0u
 #define ANS_QUEUE_IO                  1u
-#define ANS_MAX_IO_QUEUES             8u
-#define ANS_TOTAL_QUEUES              (1u + ANS_MAX_IO_QUEUES) /* 0=Admin, 1..8=I/O */
+#define ANS_MAX_IO_QUEUES             1u /* Apple ANS2 hardware has 1 Linear I/O queue + 1 NVMMU IOSQ base */
+#define ANS_TOTAL_QUEUES              (1u + ANS_MAX_IO_QUEUES) /* 0=Admin, 1=I/O */
 #define ANS_QUEUE_ALIGN               16384u
+#define ANS_CACHELINE_BYTES           128u /* Apple Silicon (M1-M4) cache-line size */
 #define ANS_ADMIN_QUEUE_DEPTH         64u
 #define ANS_IO_QUEUE_DEPTH            64u
 #define ANS_MAX_INFLIGHT_TAGS         (ANS_IO_QUEUE_DEPTH - 1u) /* 63: matches MAX_PEND=(63<<16)|63 */
 #define ANS_PRP_PAGE_SIZE             4096u
 #define ANS_PRP_PAGE_MASK             (ANS_PRP_PAGE_SIZE - 1u)
 #define ANS_DEFAULT_TRANSFER          (512u * 1024u)
-#define ANS_MAX_TRANSFER              (512u * 1024u)
-#define ANS_MAX_DATA_PAGES            ((ANS_MAX_TRANSFER / ANS_PRP_PAGE_SIZE) + 1u) /* 129 */
+#define ANS_MAX_TRANSFER              (1024u * 1024u) /* 1 MiB */
+#define ANS_MAX_DATA_PAGES            ((ANS_MAX_TRANSFER / ANS_PRP_PAGE_SIZE) + 1u) /* 257 */
 
 /* ==========================================================================
  * Hardware Wire Structures (Compile-Time Size Verified)
@@ -263,6 +264,7 @@ typedef enum ans_nvme_status {
 } ans_nvme_status_t;
 
 typedef struct ans_nvme_queue {
+    /* Read-only after queue initialization */
     ans_nvme_sqe_t          *sq;
     volatile ans_nvme_cqe_t *cq;
     ans_nvmmu_tcb_t         *tcb;
@@ -270,8 +272,14 @@ typedef struct ans_nvme_queue {
     uint64_t                 cq_pa;
     uint64_t                 tcb_pa;
     uint32_t                 depth;
+    uint8_t                  pad_ro[ANS_CACHELINE_BYTES];
+
+    /* Completion-side hot state (mutated exclusively under InterruptLock) */
     uint32_t                 cq_head;
     uint32_t                 cq_phase;
+    uint8_t                  pad_cq[ANS_CACHELINE_BYTES];
+
+    /* Shared submit/complete tag mask */
     uint64_t                 outstanding_mask;
 } ans_nvme_queue_t;
 
@@ -296,12 +304,21 @@ typedef struct ans_ns_info {
 } ans_ns_info_t;
 
 typedef struct ans_nvme_stats {
+    uint8_t  pad_pre[ANS_CACHELINE_BYTES];
+    /* Submit-path hot counters (separate 128 B M4 cache line from completion counters) */
     uint64_t submissions;
+    uint64_t write_guard_blocks; /* Rejected destructive ops targeting NSID != 1 when NN > 1 */
+    uint8_t  pad_submit[ANS_CACHELINE_BYTES];
+    /* Completion-path hot counters (separate 128 B M4 cache line from submit counters) */
     uint64_t completions;
     uint64_t invalid_cqes;
     uint64_t tcb_stat_nonzero;
-    uint64_t write_guard_blocks; /* Rejected destructive ops targeting NSID != 1 when NN > 1 */
+    uint8_t  pad_complete[ANS_CACHELINE_BYTES];
 } ans_nvme_stats_t;
+
+ANS_STATIC_ASSERT(offsetof(ans_nvme_stats_t, completions) -
+                  offsetof(ans_nvme_stats_t, submissions) >= ANS_CACHELINE_BYTES,
+                  ans_stats_submit_complete_must_be_128b_separated);
 
 typedef struct ans_nvme_ctrl {
     const ans_soc_profile_t *profile;

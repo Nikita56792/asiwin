@@ -35,6 +35,7 @@
 
 #define APPLE_ANE_KMDF_L2_TABLES        4u     /* 4 * 32 MiB = 128 MiB IOVA coverage */
 #define APPLE_ANE_MAX_SURFACE_BYTES     (64ULL * 1024ULL * 1024ULL)
+#define APPLE_ANE_POOL_TAG              'enAA'
 
 typedef struct _APPLE_ANE_MMIO_MAP {
     PVOID            Va;
@@ -49,6 +50,8 @@ typedef struct _APPLE_ANE_SURFACE {
     uint32_t         UsageFlags;
     uint32_t         Dtype;
     uint32_t         DartSid;
+    WDFFILEOBJECT    OwnerFile;
+    uint64_t         LastSubmitFence;
     WDFCOMMONBUFFER  CommonBuffer;
     PVOID            CpuVa;
     PHYSICAL_ADDRESS PhysAddr;
@@ -56,12 +59,23 @@ typedef struct _APPLE_ANE_SURFACE {
     uint64_t         ActualSize;
 } APPLE_ANE_SURFACE;
 
+/* EL2 M4 H16 ANE hypercall constants (matching m1n1 hv_win_ane.h) */
+#define APPLE_ANE_EL2_HVC_INFO            0xC600003BULL
+#define APPLE_ANE_EL2_HVC_CTRL            0xC600003CULL
+#define APPLE_ANE_EL2_INFO_MAGIC          0x414E4531u /* "ANE1" */
+#define APPLE_ANE_EL2_INFO_SIZE           216u
+#define APPLE_ANE_EL2_CTRL_OP_POWER_ON    1ULL
+#define APPLE_ANE_EL2_CTRL_OP_POWER_OFF   2ULL
+
 typedef struct _APPLE_ANE_DEVICE_CTX {
     WDFDEVICE                      Device;
     WDFDMAENABLER                  DmaEnabler;
+    WDFWAITLOCK                    IoLock;
     WDFSPINLOCK                    Lock;
     WDFINTERRUPT                   Interrupt;
     KEVENT                         FenceEvent;
+    BOOLEAN                        El2InfoQueried;
+    BOOLEAN                        El2PoweredOn;
 
     const apple_ane_soc_profile_t *Soc;
     APPLE_ANE_MMIO_MAP             Banks[APPLE_ANE_BANK_COUNT];
@@ -98,6 +112,7 @@ EVT_WDF_DEVICE_D0_ENTRY AppleAneEvtDeviceD0Entry;
 EVT_WDF_DEVICE_D0_EXIT AppleAneEvtDeviceD0Exit;
 EVT_WDF_INTERRUPT_ISR AppleAneEvtInterruptIsr;
 EVT_WDF_INTERRUPT_DPC AppleAneEvtInterruptDpc;
+EVT_WDF_FILE_CLEANUP AppleAneEvtFileCleanup;
 EVT_WDF_IO_QUEUE_IO_DEVICE_CONTROL AppleAneEvtIoDeviceControl;
 
 #ifdef ALLOC_PRAGMA
@@ -395,6 +410,13 @@ NTSTATUS AppleAneEvtDriverDeviceAdd(_In_ WDFDRIVER Driver, _Inout_ PWDFDEVICE_IN
     pnp.EvtDeviceD0Exit          = AppleAneEvtDeviceD0Exit;
     WdfDeviceInitSetPnpPowerEventCallbacks(DeviceInit, &pnp);
 
+    {
+        WDF_FILEOBJECT_CONFIG fileCfg;
+        WDF_FILEOBJECT_CONFIG_INIT(&fileCfg, WDF_NO_EVENT_CALLBACK, WDF_NO_EVENT_CALLBACK,
+                                   AppleAneEvtFileCleanup);
+        WdfDeviceInitSetFileObjectConfig(DeviceInit, &fileCfg, WDF_NO_OBJECT_ATTRIBUTES);
+    }
+
     WDF_OBJECT_ATTRIBUTES_INIT_CONTEXT_TYPE(&attrs, APPLE_ANE_DEVICE_CTX);
     status = WdfDeviceCreate(&DeviceInit, &attrs, &device);
     if (!NT_SUCCESS(status)) {
@@ -408,6 +430,10 @@ NTSTATUS AppleAneEvtDriverDeviceAdd(_In_ WDFDRIVER Driver, _Inout_ PWDFDEVICE_IN
     dev->Soc               = apple_ane_soc_find_by_id(APPLE_ANE_SOC_T8112);
     KeInitializeEvent(&dev->FenceEvent, NotificationEvent, FALSE);
 
+    status = WdfWaitLockCreate(WDF_NO_OBJECT_ATTRIBUTES, &dev->IoLock);
+    if (!NT_SUCCESS(status)) {
+        return status;
+    }
     status = WdfSpinLockCreate(WDF_NO_OBJECT_ATTRIBUTES, &dev->Lock);
     if (!NT_SUCCESS(status)) {
         return status;
@@ -451,10 +477,81 @@ NTSTATUS AppleAneEvtDriverDeviceAdd(_In_ WDFDRIVER Driver, _Inout_ PWDFDEVICE_IN
         return status;
     }
 
-    WDF_IO_QUEUE_CONFIG_INIT_DEFAULT_QUEUE(&qcfg, WdfIoQueueDispatchParallel);
-    qcfg.EvtIoDeviceControl = AppleAneEvtIoDeviceControl;
-    status = WdfIoQueueCreate(device, &qcfg, WDF_NO_OBJECT_ATTRIBUTES, WDF_NO_HANDLE);
+    {
+        WDF_OBJECT_ATTRIBUTES qAttrs;
+        WDF_OBJECT_ATTRIBUTES_INIT(&qAttrs);
+        qAttrs.ExecutionLevel = WdfExecutionLevelPassive;
+        WDF_IO_QUEUE_CONFIG_INIT_DEFAULT_QUEUE(&qcfg, WdfIoQueueDispatchParallel);
+        qcfg.EvtIoDeviceControl = AppleAneEvtIoDeviceControl;
+        status = WdfIoQueueCreate(device, &qcfg, &qAttrs, WDF_NO_HANDLE);
+    }
     return status;
+}
+
+static BOOLEAN AppleAneEl2QueryInfo(VOID)
+{
+    PVOID pageBuf;
+    PHYSICAL_ADDRESS phys;
+    BOOLEAN ok = FALSE;
+
+    pageBuf = ExAllocatePool2(POOL_FLAG_NON_PAGED, PAGE_SIZE, APPLE_ANE_POOL_TAG);
+    if (pageBuf == NULL) {
+        return FALSE;
+    }
+    RtlZeroMemory(pageBuf, PAGE_SIZE);
+    phys = MmGetPhysicalAddress(pageBuf);
+    KeMemoryBarrier();
+#if defined(_MSC_VER) && defined(_M_ARM64)
+    (VOID)__hvc(0u, APPLE_ANE_EL2_HVC_INFO, (ULONG64)phys.QuadPart, (ULONG64)APPLE_ANE_EL2_INFO_SIZE);
+#else
+    UNREFERENCED_PARAMETER(phys);
+#endif
+    KeMemoryBarrier();
+    if (*((const uint32_t *)pageBuf) == APPLE_ANE_EL2_INFO_MAGIC) {
+        ok = TRUE;
+    }
+    ExFreePoolWithTag(pageBuf, APPLE_ANE_POOL_TAG);
+    return ok;
+}
+
+static VOID AppleAneEl2Ctrl(uint64_t op)
+{
+    KeMemoryBarrier();
+#if defined(_MSC_VER) && defined(_M_ARM64)
+    (VOID)__hvc(0u, APPLE_ANE_EL2_HVC_CTRL, (ULONG64)op, 0ULL);
+#else
+    UNREFERENCED_PARAMETER(op);
+#endif
+    KeMemoryBarrier();
+}
+
+VOID AppleAneEvtFileCleanup(_In_ WDFFILEOBJECT FileObject)
+{
+    WDFDEVICE device = WdfFileObjectGetDevice(FileObject);
+    PAPPLE_ANE_DEVICE_CTX dev = AppleAneGetContext(device);
+    WDFCOMMONBUFFER toDelete[APPLE_ANE_MAX_SURFACES];
+    uint32_t delCount = 0u;
+
+    WdfWaitLockAcquire(dev->IoLock, NULL);
+    for (uint32_t i = 0u; i < APPLE_ANE_MAX_SURFACES; ++i) {
+        if (dev->Surfaces[i].InUse && dev->Surfaces[i].OwnerFile == FileObject) {
+            if (dev->Hw.dart.initialized && dev->Surfaces[i].Iova != 0ULL) {
+                (void)apple_ane_dart_unmap(&dev->Hw.dart, dev->Surfaces[i].Iova);
+            }
+            if (dev->Surfaces[i].CommonBuffer != NULL && delCount < APPLE_ANE_MAX_SURFACES) {
+                toDelete[delCount++] = dev->Surfaces[i].CommonBuffer;
+            }
+            RtlZeroMemory(&dev->Surfaces[i], sizeof(dev->Surfaces[i]));
+            if (dev->ActiveSurfaces > 0u) {
+                dev->ActiveSurfaces--;
+            }
+        }
+    }
+    WdfWaitLockRelease(dev->IoLock);
+
+    for (uint32_t i = 0u; i < delCount; ++i) {
+        WdfObjectDelete(toDelete[i]);
+    }
 }
 
 NTSTATUS AppleAneEvtDevicePrepareHardware(_In_ WDFDEVICE Device,
@@ -487,12 +584,19 @@ NTSTATUS AppleAneEvtDevicePrepareHardware(_In_ WDFDEVICE Device,
         count = WdfCmResourceListGetCount(ResourcesTranslated);
         for (ULONG i = 0u; i < count; ++i) {
             PCM_PARTIAL_RESOURCE_DESCRIPTOR desc = WdfCmResourceListGetDescriptor(ResourcesTranslated, i);
-            if (desc->Type == CmResourceTypeMemory) {
+            if (desc->Type == CmResourceTypeMemory || desc->Type == CmResourceTypeMemoryLarge) {
                 uint64_t pa = (uint64_t)desc->u.Memory.Start.QuadPart;
                 uint32_t len = (uint32_t)desc->u.Memory.Length;
                 uint32_t bank = 0u;
+                if (desc->Type == CmResourceTypeMemoryLarge) {
+                    ULONGLONG largeLen = RtlCmDecodeMemIoResource(desc, NULL);
+                    if (largeLen == 0ULL || largeLen > 0x08000000ULL) {
+                        continue;
+                    }
+                    len = (uint32_t)largeLen;
+                }
                 if (apple_ane_soc_match_bar(dev->Soc, pa, len, &bank)) {
-                    status = AppleAneMapMmioBank(dev, bank, desc->u.Memory.Start, desc->u.Memory.Length);
+                    status = AppleAneMapMmioBank(dev, bank, desc->u.Memory.Start, len);
                     if (!NT_SUCCESS(status)) {
                         return status;
                     }
@@ -541,6 +645,15 @@ NTSTATUS AppleAneEvtDevicePrepareHardware(_In_ WDFDEVICE Device,
         BOOLEAN hasPmgrOrEl2 = ((dev->BarsMappedMask & APPLE_ANE_BANK_BIT(APPLE_ANE_BANK_PMGR)) != 0u) ||
                                (((dev->BarsMappedMask & el2PrepBars) != 0u) && hasIrq);
         dev->El2HwReady = (!dev->IsStubHid && hasCoreBars && hasPmgrOrEl2) ? TRUE : FALSE;
+    }
+
+    if (dev->El2HwReady && dev->Soc->ane_gen == APPLE_ANE_GEN_H16 &&
+        (dev->BarsMappedMask & APPLE_ANE_BANK_BIT(APPLE_ANE_BANK_PMGR)) == 0u) {
+        dev->El2InfoQueried = AppleAneEl2QueryInfo();
+        if (!dev->El2InfoQueried) {
+            /* Fail closed if EL2 did not expose ANE1 handoff on lazy-powered M4 */
+            dev->El2HwReady = FALSE;
+        }
     }
 
     if (dev->El2AneGatePolicy == 0u) {
@@ -626,7 +739,16 @@ NTSTATUS AppleAneEvtDeviceD0Entry(_In_ WDFDEVICE Device, _In_ WDF_POWER_DEVICE_S
     uint64_t now_ms = AppleAneNowMs();
     UNREFERENCED_PARAMETER(PrevState);
 
-    WdfSpinLockAcquire(dev->Lock);
+    WdfWaitLockAcquire(dev->IoLock, NULL);
+    /* On M4 H16 under lazy EL2 PMGR, power on all 5 ANE domains + DAPF via EL2 HVC
+     * BEFORE touching DART-ANE or ANE+0x0000 (prevents Synchronous External Abort!). */
+    if (dev->Soc->ane_gen == APPLE_ANE_GEN_H16 && dev->El2HwReady && dev->El2InfoQueried &&
+        (dev->BarsMappedMask & APPLE_ANE_BANK_BIT(APPLE_ANE_BANK_PMGR)) == 0u &&
+        !dev->El2PoweredOn) {
+        AppleAneEl2Ctrl(APPLE_ANE_EL2_CTRL_OP_POWER_ON);
+        dev->El2PoweredOn = TRUE;
+    }
+
     if (dev->Hw.state == APPLE_ANE_STATE_IDLE_D3) {
         (void)apple_ane_hw_exit_idle_d0(&dev->Hw, now_ms);
     } else if (dev->Hw.state == APPLE_ANE_STATE_BARS_MAPPED ||
@@ -634,7 +756,7 @@ NTSTATUS AppleAneEvtDeviceD0Entry(_In_ WDFDEVICE Device, _In_ WDF_POWER_DEVICE_S
         const apple_ane_dart_pt_pool_t *pool = dev->PtPoolAllocated ? &dev->PtPool : NULL;
         (void)apple_ane_hw_bringup(&dev->Hw, pool, now_ms);
     }
-    WdfSpinLockRelease(dev->Lock);
+    WdfWaitLockRelease(dev->IoLock);
 
     /*
      * Always return STATUS_SUCCESS even in STUB_ACPI or HW_GATED states so
@@ -648,12 +770,18 @@ NTSTATUS AppleAneEvtDeviceD0Exit(_In_ WDFDEVICE Device, _In_ WDF_POWER_DEVICE_ST
     PAPPLE_ANE_DEVICE_CTX dev = AppleAneGetContext(Device);
     UNREFERENCED_PARAMETER(TargetState);
 
-    WdfSpinLockAcquire(dev->Lock);
-    if (dev->Hw.state == APPLE_ANE_STATE_RUNNING || dev->Hw.state == APPLE_ANE_STATE_TQ_READY) {
+    WdfWaitLockAcquire(dev->IoLock, NULL);
+    if (dev->Hw.state == APPLE_ANE_STATE_RUNNING ||
+        dev->Hw.state == APPLE_ANE_STATE_TQ_READY ||
+        dev->Hw.state == APPLE_ANE_STATE_DART_READY) {
         /* Enter 0 mW D3 idle / Modern Standby power-gated state */
         (void)apple_ane_hw_enter_idle_d3(&dev->Hw);
     }
-    WdfSpinLockRelease(dev->Lock);
+    if (dev->El2PoweredOn) {
+        AppleAneEl2Ctrl(APPLE_ANE_EL2_CTRL_OP_POWER_OFF);
+        dev->El2PoweredOn = FALSE;
+    }
+    WdfWaitLockRelease(dev->IoLock);
     return STATUS_SUCCESS;
 }
 
@@ -664,16 +792,12 @@ NTSTATUS AppleAneEvtDeviceD0Exit(_In_ WDFDEVICE Device, _In_ WDF_POWER_DEVICE_ST
 BOOLEAN AppleAneEvtInterruptIsr(_In_ WDFINTERRUPT Interrupt, _In_ ULONG MessageID)
 {
     PAPPLE_ANE_DEVICE_CTX dev = AppleAneGetContext(WdfInterruptGetDevice(Interrupt));
-    uint32_t irq_stat;
     UNREFERENCED_PARAMETER(MessageID);
 
-    if (dev->Hw.state != APPLE_ANE_STATE_RUNNING && dev->Hw.state != APPLE_ANE_STATE_TQ_READY) {
+    if (!apple_ane_hw_ack_and_mask_irq(&dev->Hw)) {
         return FALSE;
     }
-    irq_stat = AppleAneMmioRead32(dev, APPLE_ANE_BANK_ENGINE, ANE_REG_TM_IRQ_STATUS);
-    if (irq_stat == 0u || irq_stat == 0xFFFFFFFFu) {
-        return FALSE;
-    }
+    KeMemoryBarrier();
     WdfInterruptQueueDpcForIsr(Interrupt);
     return TRUE;
 }
@@ -682,10 +806,11 @@ VOID AppleAneEvtInterruptDpc(_In_ WDFINTERRUPT Interrupt, _In_ WDFOBJECT Associa
 {
     PAPPLE_ANE_DEVICE_CTX dev = AppleAneGetContext(AssociatedObject);
     uint32_t completed = 0u;
-    UNREFERENCED_PARAMETER(Interrupt);
 
     WdfSpinLockAcquire(dev->Lock);
+    WdfInterruptAcquireLock(Interrupt);
     (void)apple_ane_hw_handle_irq(&dev->Hw, AppleAneNowMs(), &completed);
+    WdfInterruptReleaseLock(Interrupt);
     WdfSpinLockRelease(dev->Lock);
 
     if (completed > 0u) {
@@ -783,8 +908,9 @@ VOID AppleAneEvtIoDeviceControl(_In_ WDFQUEUE Queue,
                                         : AANE_DART_PROT_READ;
                     uint32_t sid = dev->Soc->dart.active_sids[0];
                     uint64_t iova = 0ULL;
+                    WDFFILEOBJECT reqFile = WdfRequestGetFileObject(Request);
 
-                    WdfSpinLockAcquire(dev->Lock);
+                    WdfWaitLockAcquire(dev->IoLock, NULL);
                     if (dev->Hw.state == APPLE_ANE_STATE_STUB_ACPI ||
                         dev->Hw.state == APPLE_ANE_STATE_HW_GATED) {
                         ast = APPLE_ANE_ERR_HW_GATED;
@@ -802,16 +928,18 @@ VOID AppleAneEvtIoDeviceControl(_In_ WDFQUEUE Queue,
                                 if (handle == 0u) {
                                     handle = dev->NextSurfaceHandle++;
                                 }
-                                dev->Surfaces[i].InUse        = TRUE;
-                                dev->Surfaces[i].Handle       = handle;
-                                dev->Surfaces[i].UsageFlags   = req->usage_flags;
-                                dev->Surfaces[i].Dtype        = req->dtype;
-                                dev->Surfaces[i].DartSid      = sid;
-                                dev->Surfaces[i].CommonBuffer = cb;
-                                dev->Surfaces[i].CpuVa        = WdfCommonBufferGetAlignedVirtualAddress(cb);
-                                dev->Surfaces[i].PhysAddr     = pa;
-                                dev->Surfaces[i].Iova         = iova;
-                                dev->Surfaces[i].ActualSize   = aligned_sz;
+                                dev->Surfaces[i].InUse           = TRUE;
+                                dev->Surfaces[i].Handle          = handle;
+                                dev->Surfaces[i].OwnerFile       = reqFile;
+                                dev->Surfaces[i].LastSubmitFence = 0ULL;
+                                dev->Surfaces[i].UsageFlags      = req->usage_flags;
+                                dev->Surfaces[i].Dtype           = req->dtype;
+                                dev->Surfaces[i].DartSid         = sid;
+                                dev->Surfaces[i].CommonBuffer    = cb;
+                                dev->Surfaces[i].CpuVa           = WdfCommonBufferGetAlignedVirtualAddress(cb);
+                                dev->Surfaces[i].PhysAddr        = pa;
+                                dev->Surfaces[i].Iova            = iova;
+                                dev->Surfaces[i].ActualSize      = aligned_sz;
                                 dev->ActiveSurfaces++;
 
                                 req->surface_handle = dev->Surfaces[i].Handle;
@@ -826,7 +954,7 @@ VOID AppleAneEvtIoDeviceControl(_In_ WDFQUEUE Queue,
                             (void)apple_ane_dart_unmap(&dev->Hw.dart, iova);
                         }
                     }
-                    WdfSpinLockRelease(dev->Lock);
+                    WdfWaitLockRelease(dev->IoLock);
 
                     if (ast != APPLE_ANE_OK) {
                         WdfObjectDelete(cb);
@@ -851,20 +979,30 @@ VOID AppleAneEvtIoDeviceControl(_In_ WDFQUEUE Queue,
                 ast = APPLE_ANE_ERR_INVALID_ARG;
             } else {
                 WDFCOMMONBUFFER cbToDelete = NULL;
-                WdfSpinLockAcquire(dev->Lock);
+                WdfWaitLockAcquire(dev->IoLock, NULL);
                 APPLE_ANE_SURFACE *s = AppleAneFindSurface(dev, req->surface_handle);
                 if (s == NULL) {
                     ast = APPLE_ANE_ERR_INVALID_HANDLE;
                 } else {
-                    (void)apple_ane_dart_unmap(&dev->Hw.dart, s->Iova);
-                    cbToDelete = s->CommonBuffer;
-                    s->CommonBuffer = NULL;
-                    s->InUse = FALSE;
-                    if (dev->ActiveSurfaces > 0u) {
-                        dev->ActiveSurfaces--;
+                    BOOLEAN busy = FALSE;
+                    WdfSpinLockAcquire(dev->Lock);
+                    if (s->LastSubmitFence != 0ULL &&
+                        !apple_ane_hw_is_fence_signaled(&dev->Hw, s->LastSubmitFence)) {
+                        busy = TRUE;
+                    }
+                    WdfSpinLockRelease(dev->Lock);
+                    if (busy) {
+                        ast = APPLE_ANE_ERR_BUSY;
+                    } else {
+                        (void)apple_ane_dart_unmap(&dev->Hw.dart, s->Iova);
+                        cbToDelete = s->CommonBuffer;
+                        RtlZeroMemory(s, sizeof(*s));
+                        if (dev->ActiveSurfaces > 0u) {
+                            dev->ActiveSurfaces--;
+                        }
                     }
                 }
-                WdfSpinLockRelease(dev->Lock);
+                WdfWaitLockRelease(dev->IoLock);
                 if (cbToDelete != NULL) {
                     WdfObjectDelete(cbToDelete);
                 }
@@ -883,6 +1021,7 @@ VOID AppleAneEvtIoDeviceControl(_In_ WDFQUEUE Queue,
         }
         ast = apple_ane_validate_ioctl_hdr(&req->hdr, inLen, sizeof(*req));
         if (ast == APPLE_ANE_OK) {
+            WdfWaitLockAcquire(dev->IoLock, NULL);
             WdfSpinLockAcquire(dev->Lock);
             if (dev->Hw.state == APPLE_ANE_STATE_STUB_ACPI ||
                 dev->Hw.state == APPLE_ANE_STATE_HW_GATED) {
@@ -901,7 +1040,9 @@ VOID AppleAneEvtIoDeviceControl(_In_ WDFQUEUE Queue,
                     ast = APPLE_ANE_ERR_OUT_OF_RANGE;
                 } else {
                     apple_ane_task_params_t tp;
+                    APPLE_ANE_SURFACE *boundSurfs[APPLE_ANE_MAX_BIND_SURFACES];
                     RtlZeroMemory(&tp, sizeof(tp));
+                    RtlZeroMemory(boundSurfs, sizeof(boundSurfs));
                     tp.queue_id      = req->queue_id;
                     tp.task_flags    = req->task_flags;
                     tp.program_iova  = prog->Iova + req->program_offset;
@@ -920,20 +1061,28 @@ VOID AppleAneEvtIoDeviceControl(_In_ WDFQUEUE Queue,
                             ast = APPLE_ANE_ERR_OUT_OF_RANGE;
                             break;
                         }
+                        boundSurfs[i]       = bs;
                         tp.binding_iovas[i] = bs->Iova + req->bindings[i].byte_offset;
                     }
 
                     if (ast == APPLE_ANE_OK) {
                         uint64_t fence = 0ULL;
-                        KeClearEvent(&dev->FenceEvent);
                         ast = apple_ane_hw_submit_task(&dev->Hw, &tp, AppleAneNowMs(), &fence);
                         if (ast == APPLE_ANE_OK) {
                             req->out_fence_value = fence;
+                            if (fence > prog->LastSubmitFence) prog->LastSubmitFence = fence;
+                            if (wts != NULL && fence > wts->LastSubmitFence) wts->LastSubmitFence = fence;
+                            for (uint32_t i = 0u; i < req->binding_count; ++i) {
+                                if (boundSurfs[i] != NULL && fence > boundSurfs[i]->LastSubmitFence) {
+                                    boundSurfs[i]->LastSubmitFence = fence;
+                                }
+                            }
                         }
                     }
                 }
             }
             WdfSpinLockRelease(dev->Lock);
+            WdfWaitLockRelease(dev->IoLock);
             bytesReturned = sizeof(*req);
         }
         req->hdr.status = (int32_t)ast;
@@ -959,19 +1108,33 @@ VOID AppleAneEvtIoDeviceControl(_In_ WDFQUEUE Queue,
 
                 for (;;) {
                     bool reset_done = false;
+                    apple_ane_status_t wd_st = APPLE_ANE_OK;
+                    uint64_t failed_fence = 0ULL;
+                    KeClearEvent(&dev->FenceEvent);
                     WdfSpinLockAcquire(dev->Lock);
                     signaled = apple_ane_hw_is_fence_signaled(&dev->Hw, req->fence_value);
                     if (!signaled) {
-                        (void)apple_ane_hw_check_watchdog(&dev->Hw, AppleAneNowMs(), &reset_done);
+                        wd_st = apple_ane_hw_check_watchdog(&dev->Hw, AppleAneNowMs(), &reset_done);
                         signaled = apple_ane_hw_is_fence_signaled(&dev->Hw, req->fence_value);
                     }
+                    failed_fence         = dev->Hw.last_failed_fence;
                     req->completed_fence = dev->Hw.completed_fence;
                     req->hw_state        = (uint32_t)dev->Hw.state;
                     WdfSpinLockRelease(dev->Lock);
 
+                    if (wd_st != APPLE_ANE_OK) {
+                        req->signaled = 0u;
+                        ast = wd_st;
+                        break;
+                    }
                     if (signaled) {
-                        req->signaled = 1u;
-                        ast = APPLE_ANE_OK;
+                        if (req->fence_value <= failed_fence) {
+                            req->signaled = 0u;
+                            ast = APPLE_ANE_ERR_HW_FAULT;
+                        } else {
+                            req->signaled = 1u;
+                            ast = APPLE_ANE_OK;
+                        }
                         break;
                     }
                     if (timeout_ms == 0u || (AppleAneNowMs() - start_ms) >= timeout_ms) {
@@ -1025,7 +1188,7 @@ VOID AppleAneEvtIoDeviceControl(_In_ WDFQUEUE Queue,
             if (req->hdr.flags != 0u || req->reserved != 0u || handle == 0u || xferLen == 0ULL) {
                 ast = APPLE_ANE_ERR_INVALID_ARG;
             } else {
-                WdfSpinLockAcquire(dev->Lock);
+                WdfWaitLockAcquire(dev->IoLock, NULL);
                 if (dev->Hw.state == APPLE_ANE_STATE_STUB_ACPI ||
                     dev->Hw.state == APPLE_ANE_STATE_HW_GATED) {
                     ast = APPLE_ANE_ERR_HW_GATED;
@@ -1049,7 +1212,7 @@ VOID AppleAneEvtIoDeviceControl(_In_ WDFQUEUE Queue,
                         }
                     }
                 }
-                WdfSpinLockRelease(dev->Lock);
+                WdfWaitLockRelease(dev->IoLock);
             }
             bytesReturned = sizeof(*req);
         }
@@ -1073,7 +1236,7 @@ VOID AppleAneEvtIoDeviceControl(_In_ WDFQUEUE Queue,
             if (req->hdr.flags != 0u || req->reserved != 0u || handle == 0u || xferLen == 0ULL) {
                 ast = APPLE_ANE_ERR_INVALID_ARG;
             } else {
-                WdfSpinLockAcquire(dev->Lock);
+                WdfWaitLockAcquire(dev->IoLock, NULL);
                 if (dev->Hw.state == APPLE_ANE_STATE_STUB_ACPI ||
                     dev->Hw.state == APPLE_ANE_STATE_HW_GATED) {
                     ast = APPLE_ANE_ERR_HW_GATED;
@@ -1098,7 +1261,7 @@ VOID AppleAneEvtIoDeviceControl(_In_ WDFQUEUE Queue,
                         }
                     }
                 }
-                WdfSpinLockRelease(dev->Lock);
+                WdfWaitLockRelease(dev->IoLock);
             }
         }
         req->hdr.status = (int32_t)ast;

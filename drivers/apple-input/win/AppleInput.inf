@@ -10,7 +10,7 @@ Signature="$WINDOWS NT$"
 Class=HIDClass
 ClassGuid={745A17A0-74D3-11D0-B6FE-00A0C90F57DA}
 Provider=%ProviderName%
-DriverVer=12/13/2026,1.0.0.18
+DriverVer=12/15/2026,1.0.0.19
 CatalogFile=AppleInput.cat
 PnpLockdown=1
 
@@ -35,6 +35,12 @@ AddReg=AppleInput_Hardware
 
 [AppleInput_Hardware]
 HKR,,LowerFilters,0x00010000,"Vhf"
+HKR,,Security,0x00000000,"D:P(A;;GA;;;SY)(A;;GA;;;BA)(A;;GR;;;AU)"
+HKR, "Interrupt Management", 0x00000010
+HKR, "Interrupt Management\Affinity Policy", 0x00000010
+HKR, "Interrupt Management\Affinity Policy", DevicePolicy, 0x00010001, 4
+; T8132 (M4) P-cores CPUs 6..9 (0x3C0); also P-cores on M1/M2/M3/M4 Pro/Max
+HKR, "Interrupt Management\Affinity Policy", AssignmentSetOverride, 0x00000001, C0,03,00,00,00,00,00,00
 
 [AppleInput_Install.NT.Services]
 AddService=AppleInput,0x00000002,AppleInput_Service

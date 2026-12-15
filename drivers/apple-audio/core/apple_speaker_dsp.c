@@ -349,13 +349,15 @@ static void dsp_init_channel_defaults(apple_dsp_chan_t *ch,
                                             ? APPLE_DSP_DC_EMA_SHIFT_96K
                                             : APPLE_DSP_DC_EMA_SHIFT_48K; /* 12 @ 48k -> fc = 1.86 Hz */
         ch->cfg.dc_fault_hold_samples = (sample_rate_hz / 10U); /* 100 ms sustained DC (4800 @ 48 kHz) */
-        /* Symmetric true-RMS voice-coil thermal integrator (~341 ms tau @ 48/96 kHz)
-         * avoids peak-bias false trips on normal 100%-volume music/chimes while still
-         * engaging progressive soft attenuation (75 C) and hard trip (105 C) on
-         * sustained full-scale continuous overdrive (< 0.30 s). */
-        ch->cfg.thermal_attack_shift  = (sample_rate_hz == 96000U) ? 15U : 14U;
-        ch->cfg.thermal_release_shift = (sample_rate_hz == 96000U) ? 15U : 14U;
-        ch->cfg.thermal_rth_mc        = 4000000;    /* Calibrated micro-tweeter thermal resistance */
+        /* Symmetric true-RMS voice-coil thermal integrator (~1.37 s tau @ 48/96 kHz,
+         * ~450,000 mC full-scale rise after -9 dBFS limiter ceiling: 0.354^2 * 3,600,000
+         * = 451,138 mC, matching woofer's 0.707^2 * 900,000 = 450,000 mC).
+         * Bright game SFX smoothly engages progressive soft foldback (75 C -> 0.60x)
+         * instead of tripping in 0.3 s, while sustained continuous full-scale overdrive
+         * still hard-trips OVER_TEMP (105 C) cleanly (~1.15 s) and protects the coil. */
+        ch->cfg.thermal_attack_shift  = (sample_rate_hz == 96000U) ? 17U : 16U;
+        ch->cfg.thermal_release_shift = (sample_rate_hz == 96000U) ? 17U : 16U;
+        ch->cfg.thermal_rth_mc        = 3600000;    /* ~450,000 mC after -9 dBFS ceiling (0.1253x pwr) */
         ch->cfg.thermal_soft_start_mc  = 75000;      /* 75.0 deg C soft attenuation start */
         ch->cfg.thermal_hard_trip_mc   = 105000;     /* 105.0 deg C hard safety trip */
         ch->cfg.thermal_min_gain_q30   = 644245094;  /* 0.60x (-4.4 dB soft floor) */
@@ -414,6 +416,9 @@ static void dsp_init_channel_defaults(apple_dsp_chan_t *ch,
     ch->has_lpf2           = ch->has_lpf;
     ch->mute_gain_q30      = APPLE_DSP_Q30_ONE;
     ch->excursion_gain_q30 = APPLE_DSP_Q30_ONE;
+    for (uint32_t k = 0U; k < APPLE_DSP_LOOKAHEAD_LEN; ++k) {
+        ch->la_req_q30[k] = APPLE_DSP_Q30_ONE;
+    }
     ch->lim_gain_q30       = APPLE_DSP_Q30_ONE;
     ch->thermal_gain_q30   = APPLE_DSP_Q30_ONE;
     ch->coil_temp_mc       = APPLE_DSP_AMBIENT_TEMP_MC;
@@ -482,6 +487,9 @@ apple_aud_status_t apple_speaker_dsp_reset_trip(apple_speaker_dsp_t *dsp) {
         /* Always restart at 0 gain after trip reset so recovery uses smooth 10 ms fade-in */
         c->mute_gain_q30 = 0;
         apple_aud_memzero(c->la_buf, sizeof(c->la_buf));
+        for (uint32_t k = 0U; k < APPLE_DSP_LOOKAHEAD_LEN; ++k) {
+            c->la_req_q30[k] = APPLE_DSP_Q30_ONE;
+        }
         c->la_idx = 0U;
         c->lim_gain_q30 = APPLE_DSP_Q30_ONE;
         c->lim_hold_samples = 0U;
@@ -492,6 +500,126 @@ apple_aud_status_t apple_speaker_dsp_reset_trip(apple_speaker_dsp_t *dsp) {
     }
 
     return APPLE_AUD_OK;
+}
+
+static int32_t dsp_decay_exp_i32(int32_t val, uint32_t samples, uint32_t shift) {
+    if (val == 0 || samples == 0U || shift == 0U || shift >= 30U) {
+        return val;
+    }
+    bool neg = (val < 0);
+    uint64_t mag = neg ? ((val == (-APPLE_DSP_Q31_MAX - 1)) ? 0x80000000ULL : (uint64_t)(-val))
+                       : (uint64_t)val;
+    uint32_t tau = 1U << shift;
+    /* Each full tau chunk decays by 1/e ~= 0.3678794 (395007549 / 2^30) */
+    while (samples >= tau && mag > 0ULL) {
+        mag = (mag * 395007549ULL) >> 30U;
+        samples -= tau;
+    }
+    /* Sub-tau remainder: bounded <= 32 fixed-point Euler sub-steps (<= 0.3% error) */
+    uint32_t sub_max = (tau >= 32U) ? (tau >> 5U) : 1U;
+    while (samples > 0U && mag > 0ULL) {
+        uint32_t step = (samples > sub_max) ? sub_max : samples;
+        uint64_t dec = (mag * (uint64_t)step) >> shift;
+        if (dec == 0ULL) {
+            dec = 1ULL;
+        }
+        mag = (mag > dec) ? (mag - dec) : 0ULL;
+        samples -= step;
+    }
+    if (mag > (uint64_t)APPLE_DSP_Q31_MAX) {
+        mag = (uint64_t)APPLE_DSP_Q31_MAX;
+    }
+    return neg ? -(int32_t)mag : (int32_t)mag;
+}
+
+bool apple_speaker_dsp_try_recover(apple_speaker_dsp_t *dsp,
+                                   uint32_t elapsed_ms,
+                                   bool hw_latches_clear) {
+    if (!dsp || dsp->num_channels == 0U) {
+        return false;
+    }
+    if (dsp->trip_flags == SPEAKER_TRIP_NONE) {
+        return true;
+    }
+
+    uint32_t rate = (dsp->sample_rate_hz != 0U) ? dsp->sample_rate_hz : 48000U;
+    uint64_t cool_samples64 = ((uint64_t)elapsed_ms * (uint64_t)rate) / 1000ULL;
+    uint32_t cool_samples = (cool_samples64 > 0x3FFFFFFFULL) ? 0x3FFFFFFFU : (uint32_t)cool_samples64;
+
+    bool all_cool_and_clear = hw_latches_clear;
+    for (uint32_t i = 0U; i < dsp->num_channels; ++i) {
+        apple_dsp_chan_t *c = &dsp->ch[i];
+        if (cool_samples > 0U) {
+            c->rms_power_q30 = dsp_decay_exp_i32(
+                c->rms_power_q30, cool_samples, c->cfg.thermal_release_shift);
+            if (c->rms_power_q30 < 0) {
+                c->rms_power_q30 = 0;
+            }
+            uint32_t dc_shift = (c->cfg.dc_ema_shift > 0U)
+                                    ? c->cfg.dc_ema_shift
+                                    : APPLE_DSP_DC_EMA_SHIFT_48K;
+            c->dc_ema_q31 = dsp_decay_exp_i32(c->dc_ema_q31, cool_samples, dc_shift);
+            if (dsp_abs_i32(c->dc_ema_q31) <= c->cfg.dc_fault_thresh_q31) {
+                c->dc_fault_count = (c->dc_fault_count > cool_samples)
+                                        ? (c->dc_fault_count - cool_samples)
+                                        : 0U;
+            }
+        }
+
+        int32_t temp_rise_mc = (int32_t)dsp_asr64(
+            (int64_t)c->rms_power_q30 * (int64_t)c->cfg.thermal_rth_mc, 30U);
+        c->coil_temp_mc = APPLE_DSP_AMBIENT_TEMP_MC + temp_rise_mc;
+
+        /* Require 10 deg C thermal hysteresis below soft_knee (75 C - 10 C = 65 C) */
+        int32_t recover_temp_mc = c->cfg.thermal_soft_start_mc - 10000;
+        if (c->coil_temp_mc >= recover_temp_mc) {
+            all_cool_and_clear = false;
+        }
+        if ((dsp->trip_flags & SPEAKER_TRIP_DC_FAULT) != 0U) {
+            if (dsp_abs_i32(c->dc_ema_q31) >= (c->cfg.dc_fault_thresh_q31 / 2) ||
+                c->dc_fault_count > 0U) {
+                all_cool_and_clear = false;
+            }
+        }
+    }
+
+    if (!all_cool_and_clear) {
+        return false;
+    }
+
+    /* Recover cleanly: clear trip latch & transient filter/limiter state, keep honest
+     * modeled coil thermal memory, and start mute_gain_q30 at 0 for smooth 10 ms fade-in! */
+    dsp->trip_flags          = SPEAKER_TRIP_NONE;
+    dsp->trip_ramp_remaining = 0U;
+    dsp->emergency_mute_sent = false;
+    for (uint32_t i = 0U; i < dsp->num_channels; ++i) {
+        apple_dsp_chan_t *c = &dsp->ch[i];
+        c->hpf.z1_q59 = 0;
+        c->hpf.z2_q59 = 0;
+        c->hpf2.z1_q59 = 0;
+        c->hpf2.z2_q59 = 0;
+        c->lpf.z1_q59 = 0;
+        c->lpf.z2_q59 = 0;
+        c->lpf2.z1_q59 = 0;
+        c->lpf2.z2_q59 = 0;
+        c->dc_fault_count = 0U;
+        c->excursion_lpf_q31 = 0;
+        c->excursion_env_q31 = 0;
+        c->excursion_hold_samples = 0U;
+        c->excursion_gain_q30 = APPLE_DSP_Q30_ONE;
+        c->excursion_limiting_active = false;
+        c->mute_gain_q30 = 0;
+        apple_aud_memzero(c->la_buf, sizeof(c->la_buf));
+        for (uint32_t k = 0U; k < APPLE_DSP_LOOKAHEAD_LEN; ++k) {
+            c->la_req_q30[k] = APPLE_DSP_Q30_ONE;
+        }
+        c->la_idx = 0U;
+        c->lim_gain_q30 = APPLE_DSP_Q30_ONE;
+        c->lim_hold_samples = 0U;
+        c->thermal_gain_q30 = APPLE_DSP_Q30_ONE;
+        c->thermal_limiting_active = false;
+    }
+    return true;
 }
 
 apple_aud_status_t apple_speaker_dsp_set_master_gain(apple_speaker_dsp_t *dsp,
@@ -961,15 +1089,41 @@ int32_t apple_speaker_dsp_process_channel_sample(apple_speaker_dsp_t *dsp,
     /* ----------------------------------------------------------------------
      * Stage 2: 16-Sample Lookahead Ramped-Attack + Peak-Held Brickwall Limiter
      *
-     * Computes the exact per-sample attack slope needed to reach each upcoming
-     * lookahead peak's ceiling gain cleanly by the sample it exits la_buf,
-     * eliminating step clicks, and holds lim_gain_q30 flat for 20 ms across
-     * bass half-cycles before smoothly releasing (~85 ms), eliminating the
-     * 2*f sawtooth/clipping modulation (6-7% H3 THD) on sustained loud bass!
+     * Computes req_q30 ONCE on push into parallel ring la_req_q30[16] (<= 1 div
+     * per sample instead of 16, and 0 divs below ceiling), and replaces / dist
+     * (1..16) with a static 16-entry Q34 reciprocal LUT (0 loop divisions,
+     * mathematically bit-exact with ceil(deficit / dist) for all deficit <= 2^30).
      * ---------------------------------------------------------------------- */
+    static const uint64_t g_dsp_la_rcp_q34[APPLE_DSP_LOOKAHEAD_LEN] = {
+        0x400000000ULL, /* ceil(2^34 /  1) */
+        0x200000000ULL, /* ceil(2^34 /  2) */
+        0x155555556ULL, /* ceil(2^34 /  3) */
+        0x100000000ULL, /* ceil(2^34 /  4) */
+        0x0CCCCCCCDULL, /* ceil(2^34 /  5) */
+        0x0AAAAAAABULL, /* ceil(2^34 /  6) */
+        0x092492493ULL, /* ceil(2^34 /  7) */
+        0x080000000ULL, /* ceil(2^34 /  8) */
+        0x071C71C72ULL, /* ceil(2^34 /  9) */
+        0x066666667ULL, /* ceil(2^34 / 10) */
+        0x05D1745D2ULL, /* ceil(2^34 / 11) */
+        0x055555556ULL, /* ceil(2^34 / 12) */
+        0x04EC4EC4FULL, /* ceil(2^34 / 13) */
+        0x04924924AULL, /* ceil(2^34 / 14) */
+        0x044444445ULL, /* ceil(2^34 / 15) */
+        0x040000000ULL, /* ceil(2^34 / 16) */
+    };
+
     int32_t s_delayed = c->la_buf[c->la_idx];
+    int32_t req_delayed = c->la_req_q30[c->la_idx];
+    int32_t y_mag = dsp_abs_i32(y_exc);
+    int32_t req_in = APPLE_DSP_Q30_ONE;
+    if (y_mag > c->cfg.peak_ceiling_q31) {
+        uint64_t num = ((uint64_t)(uint32_t)c->cfg.peak_ceiling_q31) << 30U;
+        req_in = (int32_t)(num / (uint64_t)(uint32_t)y_mag);
+    }
     c->la_buf[c->la_idx] = y_exc;
-    c->la_idx = (c->la_idx + 1U) % APPLE_DSP_LOOKAHEAD_LEN;
+    c->la_req_q30[c->la_idx] = req_in;
+    c->la_idx = (c->la_idx + 1U) & (APPLE_DSP_LOOKAHEAD_LEN - 1U);
 
     uint32_t lim_hold_len = dsp->sample_rate_hz / 50U; /* 20 ms peak hold */
     int32_t cur_lim_q30 = c->lim_gain_q30;
@@ -978,34 +1132,28 @@ int32_t apple_speaker_dsp_process_channel_sample(apple_speaker_dsp_t *dsp,
     bool peak_over_ceiling = false;
 
     /* Immediate zero-overshoot check on exiting sample (distance = 0) */
-    int32_t delayed_mag = dsp_abs_i32(s_delayed);
-    if (delayed_mag > c->cfg.peak_ceiling_q31) {
+    if (req_delayed < APPLE_DSP_Q30_ONE) {
         peak_over_ceiling = true;
-        uint64_t num = ((uint64_t)(uint32_t)c->cfg.peak_ceiling_q31) << 30U;
-        int32_t req_now = (int32_t)(num / (uint64_t)(uint32_t)delayed_mag);
-        if (req_now < worst_target_q30) {
-            worst_target_q30 = req_now;
+        if (req_delayed < worst_target_q30) {
+            worst_target_q30 = req_delayed;
         }
-        if (req_now < cur_lim_q30) {
-            cur_lim_q30 = req_now;
+        if (req_delayed < cur_lim_q30) {
+            cur_lim_q30 = req_delayed;
         }
     }
 
-    /* Scan upcoming lookahead samples at exit distance d = 1..APPLE_DSP_LOOKAHEAD_LEN */
-    for (uint32_t k = 0; k < APPLE_DSP_LOOKAHEAD_LEN; ++k) {
-        uint32_t idx = (c->la_idx + k) % APPLE_DSP_LOOKAHEAD_LEN;
-        int32_t mag = dsp_abs_i32(c->la_buf[idx]);
-        if (mag > c->cfg.peak_ceiling_q31) {
+    /* Scan upcoming lookahead samples at exit distance d = 1..APPLE_DSP_LOOKAHEAD_LEN (0 divs!) */
+    for (uint32_t k = 0U; k < APPLE_DSP_LOOKAHEAD_LEN; ++k) {
+        uint32_t idx = (c->la_idx + k) & (APPLE_DSP_LOOKAHEAD_LEN - 1U);
+        int32_t req_k = c->la_req_q30[idx];
+        if (req_k < APPLE_DSP_Q30_ONE) {
             peak_over_ceiling = true;
-            uint64_t num = ((uint64_t)(uint32_t)c->cfg.peak_ceiling_q31) << 30U;
-            int32_t req_k = (int32_t)(num / (uint64_t)(uint32_t)mag);
             if (req_k < worst_target_q30) {
                 worst_target_q30 = req_k;
             }
             if (req_k < cur_lim_q30) {
-                uint32_t dist = k + 1U;
-                int32_t deficit = cur_lim_q30 - req_k;
-                int32_t slope = (int32_t)(((uint32_t)deficit + dist - 1U) / dist);
+                uint64_t def_m1 = (uint64_t)(uint32_t)(cur_lim_q30 - req_k - 1);
+                int32_t slope = (int32_t)(((def_m1 * g_dsp_la_rcp_q34[k]) >> 34U) + 1ULL);
                 if (slope > max_attack_step) {
                     max_attack_step = slope;
                 }
@@ -1050,9 +1198,14 @@ int32_t apple_speaker_dsp_process_channel_sample(apple_speaker_dsp_t *dsp,
     /* Apply current soft thermal gain to produce actual voice-coil drive signal */
     int32_t s_out = dsp_sat_i32(dsp_asr64_round((int64_t)s_lim * (int64_t)c->thermal_gain_q30, 30U));
 
-    /* Instantaneous drive power in Q30: (s_out^2) >> 32 -> [0 .. 2^30) */
-    int64_t sq = (int64_t)s_out * (int64_t)s_out;
-    int32_t p_inst_q30 = (int32_t)((uint64_t)sq >> 32);
+    /* Instantaneous drive power in Q30: (s_out^2) >> 32 -> [0 .. 2^30).
+     * When a safety trip has muted the speaker (trip_ramp_remaining == 0), actual
+     * voice-coil drive power is 0 so the thermal model cools down naturally! */
+    int32_t p_inst_q30 = 0;
+    if (dsp->trip_flags == SPEAKER_TRIP_NONE || dsp->trip_ramp_remaining > 0U) {
+        int64_t sq = (int64_t)s_out * (int64_t)s_out;
+        p_inst_q30 = (int32_t)((uint64_t)sq >> 32);
+    }
 
     /* Attack/release envelope tracking voice-coil RMS power */
     if (p_inst_q30 > c->rms_power_q30) {
@@ -1233,7 +1386,6 @@ apple_aud_status_t apple_speaker_dsp_report_amp_status(apple_speaker_dsp_t *dsp,
         new_trips |= SPEAKER_TRIP_OVER_TEMP;
     }
     if ((amp_fault_flags & (SN012776_FAULT_OVER_CURR |
-                            SN012776_FAULT_CLIP |
                             SN012776_FAULT_BROWNOUT |
                             SN012776_FAULT_VBAT_OV)) != 0U) {
         new_trips |= SPEAKER_TRIP_AMP_FAULT;
@@ -1703,13 +1855,15 @@ apple_aud_status_t apple_audio_compute_dma_ring_layout(
     uint32_t pkt_bytes = (uint32_t)pkt_bytes64;
     uint32_t min_periods = (host_packet_count > 4U) ? host_packet_count : 4U;
 
-    /* Fast path: exact 1:1 ADMAC period == WaveRT packet DMA bytes (zero padding, zero drift) */
+    /* Fast path: exact 1:1 ADMAC period == WaveRT packet DMA bytes (zero padding, zero drift).
+     * Logical cyclic ring size only requires 64-byte burst alignment & an exact multiple of
+     * period_size, while dma_alloc_bytes rounds up to 16 KiB for DART/page-table safety —
+     * shrinking 10 ms 6-ch rings from 753 KiB down to 48 KiB! */
     if (pkt_bytes >= 64U && (pkt_bytes & 63U) == 0U) {
-        uint64_t g = dsp_gcd64((uint64_t)pkt_bytes, (uint64_t)APPLE_AUDIO_PAGE_SIZE);
-        uint64_t unit = ((uint64_t)pkt_bytes / g) * (uint64_t)APPLE_AUDIO_PAGE_SIZE;
+        uint64_t unit = (uint64_t)pkt_bytes;
 
         /* If a live-switch alternate channel width is requested (e.g. 3ch AOP <-> 2ch TRRS),
-         * also align ring size to alt_pkt_bytes when it stays within max_ring_bytes. */
+         * align logical ring size to lcm(pkt_bytes, alt_pkt_bytes) (e.g. 11520 B) when compact. */
         if (alt_dma_channels > 0U && alt_dma_channels != dma_channels) {
             uint64_t alt_pkt = (uint64_t)frames_per_packet * (uint64_t)alt_dma_channels * (uint64_t)sizeof(int32_t);
             if (alt_pkt >= 64ULL && (alt_pkt & 63ULL) == 0ULL && unit <= (uint64_t)max_ring_bytes) {
@@ -1727,12 +1881,15 @@ apple_aud_status_t apple_audio_compute_dma_ring_layout(
             while (buf_bytes < min_bytes && (buf_bytes + unit) <= (uint64_t)max_ring_bytes) {
                 buf_bytes += unit;
             }
+            uint64_t alloc_bytes = (buf_bytes + ((uint64_t)APPLE_AUDIO_PAGE_SIZE - 1ULL)) &
+                                   ~((uint64_t)APPLE_AUDIO_PAGE_SIZE - 1ULL);
             if (buf_bytes >= min_bytes &&
-                buf_bytes <= (uint64_t)max_ring_bytes &&
+                alloc_bytes <= (uint64_t)max_ring_bytes &&
                 (buf_bytes % (uint64_t)pkt_bytes) == 0ULL &&
-                (buf_bytes % (uint64_t)APPLE_AUDIO_PAGE_SIZE) == 0ULL) {
+                (buf_bytes & 63ULL) == 0ULL) {
                 out_layout->dma_period_bytes   = pkt_bytes;
                 out_layout->dma_buffer_bytes   = (uint32_t)buf_bytes;
+                out_layout->dma_alloc_bytes    = (uint32_t)alloc_bytes;
                 out_layout->dma_period_count   = (uint32_t)(buf_bytes / (uint64_t)pkt_bytes);
                 out_layout->packet_dma_bytes   = pkt_bytes;
                 out_layout->exact_period_match = true;
@@ -1742,18 +1899,22 @@ apple_aud_status_t apple_audio_compute_dma_ring_layout(
     }
 
     /* Decoupled continuous cyclic ring fallback for exotic non-64B-aligned packet sizes:
-     * 45 * 16 KiB = 737,280 bytes is an exact multiple of 16 KiB AND 8/12/16/24-byte frames
-     * AND standard 10 ms periods (3840 / 5760 / 7680 / 11520 B) -> zero wrap drift.
+     * 4x 10 ms periods (e.g. 30,720 B for 4-ch, 46,080 B for 6-ch) with 16 KiB-aligned
+     * backing allocation -> compact DMA footprint & zero wrap drift.
      */
     uint32_t fallback_period = 480U * dma_channels * (uint32_t)sizeof(int32_t);
-    uint32_t fallback_buf    = 45U * APPLE_AUDIO_PAGE_SIZE; /* 737,280 B */
-    if (fallback_buf > max_ring_bytes) {
-        fallback_buf = 15U * APPLE_AUDIO_PAGE_SIZE; /* 245,760 B */
-        if ((fallback_buf % fallback_period) != 0U) {
-            fallback_period = APPLE_AUDIO_PAGE_SIZE;
-        }
+    uint32_t fallback_buf    = min_periods * fallback_period;
+    while (fallback_buf < pkt_bytes && (fallback_buf + fallback_period) <= max_ring_bytes) {
+        fallback_buf += fallback_period;
     }
-    if (fallback_buf > max_ring_bytes ||
+    uint32_t fallback_alloc = (fallback_buf + (APPLE_AUDIO_PAGE_SIZE - 1U)) &
+                              ~(APPLE_AUDIO_PAGE_SIZE - 1U);
+    if (fallback_alloc > max_ring_bytes) {
+        fallback_period = APPLE_AUDIO_PAGE_SIZE;
+        fallback_buf    = 4U * APPLE_AUDIO_PAGE_SIZE;
+        fallback_alloc  = fallback_buf;
+    }
+    if (fallback_alloc > max_ring_bytes ||
         fallback_period == 0U ||
         (fallback_period & 63U) != 0U ||
         (fallback_buf % fallback_period) != 0U ||
@@ -1763,6 +1924,7 @@ apple_aud_status_t apple_audio_compute_dma_ring_layout(
 
     out_layout->dma_period_bytes   = fallback_period;
     out_layout->dma_buffer_bytes   = fallback_buf;
+    out_layout->dma_alloc_bytes    = fallback_alloc;
     out_layout->dma_period_count   = fallback_buf / fallback_period;
     out_layout->packet_dma_bytes   = pkt_bytes;
     out_layout->exact_period_match = false;
@@ -1920,6 +2082,16 @@ void apple_aop_beamformer_reset(apple_aop_beamformer_t *bf) {
     bf->delay_idx        = 0U;
     bf->hist_idx         = 0U;
     bf->frames_processed = 0ULL;
+    /* Arm 120 ms zero-mute + 20 ms linear fade-in to kill AOP PDM turn-on DC pop */
+    uint32_t rate = (bf->sample_rate_hz != 0U) ? bf->sample_rate_hz : 48000U;
+    uint32_t fade_samples = (rate * 20U) / 1000U;
+    if (fade_samples == 0U) {
+        fade_samples = 1U;
+    }
+    bf->startup_mute_remaining = (rate * 120U) / 1000U;
+    bf->startup_fade_remaining = fade_samples;
+    bf->startup_fade_gain_q30  = 0;
+    bf->startup_fade_step_q30  = (int32_t)(APPLE_DSP_Q30_ONE / (int32_t)fade_samples);
 }
 
 apple_aud_status_t apple_aop_beamformer_init(apple_aop_beamformer_t *bf,
@@ -2019,6 +2191,25 @@ static apple_aud_status_t aop_bf_process_internal(apple_aop_beamformer_t *bf,
         }
         bf->delay_idx = (bf->delay_idx + 1U) % APPLE_AOP_MAX_DELAY;
 
+        /* During AOP PDM turn-on mute window (120 ms), allow DC-blocking EMA and
+         * steering delay line to settle, skip NLMS adaptation so pop does not corrupt
+         * filter weights, and output exact zero. */
+        if (bf->startup_mute_remaining > 0U) {
+            bf->startup_mute_remaining -= 1U;
+            bf->frames_processed++;
+            if (out_pcm16) {
+                for (uint32_t c = 0U; c < out_channels; ++c) {
+                    out_pcm16[((size_t)f * (size_t)out_channels) + c] = 0;
+                }
+            }
+            if (out_q31) {
+                for (uint32_t c = 0U; c < out_channels; ++c) {
+                    out_q31[((size_t)f * (size_t)out_channels) + c] = 0;
+                }
+            }
+            continue;
+        }
+
         int64_t m0 = (int64_t)aligned[0];
         int64_t m1 = (int64_t)aligned[1];
         int64_t m2 = (int64_t)aligned[2];
@@ -2035,7 +2226,7 @@ static apple_aud_status_t aop_bf_process_internal(apple_aop_beamformer_t *bf,
 
             int64_t energy_q30 = (1LL << 18); /* Regularization floor */
             for (uint32_t k = 0U; k < APPLE_AOP_NLMS_TAPS; ++k) {
-                uint32_t idx = (bf->hist_idx + APPLE_AOP_NLMS_TAPS - k) % APPLE_AOP_NLMS_TAPS;
+                uint32_t idx = (bf->hist_idx + APPLE_AOP_NLMS_TAPS - k) & (APPLE_AOP_NLMS_TAPS - 1U);
                 int64_t x0 = (int64_t)bf->xref0_hist[idx];
                 int64_t x1 = (int64_t)bf->xref1_hist[idx];
 
@@ -2050,14 +2241,20 @@ static apple_aud_status_t aop_bf_process_internal(apple_aop_beamformer_t *bf,
             int32_t e_mono_q31 = dsp_sat_i32(d_mono_q31 - v_hat_q31);
             int64_t e15 = dsp_asr64((int64_t)e_mono_q31, 16U);
 
+            /* Hoist NLMS division outside 16-tap loop (1 div instead of 32 per frame!).
+             * Retain 16 fractional bits: step_scale_q16 = (e15 * 2^43) / energy_q30;
+             * |e15| <= 2^15 => |e15 * 2^43| <= 2^58 << INT64_MAX;
+             * |step_scale_q16| <= 2^40 => |step_scale_q16 * x_15| <= 2^55 << INT64_MAX. */
+            int64_t step_scale_q16 = (e15 * (1LL << 43)) / energy_q30;
+
             /* Fixed-point NLMS weight update (mu = 1/8, leaky decay) */
             for (uint32_t k = 0U; k < APPLE_AOP_NLMS_TAPS; ++k) {
-                uint32_t idx = (bf->hist_idx + APPLE_AOP_NLMS_TAPS - k) % APPLE_AOP_NLMS_TAPS;
+                uint32_t idx = (bf->hist_idx + APPLE_AOP_NLMS_TAPS - k) & (APPLE_AOP_NLMS_TAPS - 1U);
                 int64_t x0_15 = dsp_asr64((int64_t)bf->xref0_hist[idx], 16U);
                 int64_t x1_15 = dsp_asr64((int64_t)bf->xref1_hist[idx], 16U);
 
-                int64_t dw0 = ((e15 * x0_15) * (1LL << 27)) / energy_q30;
-                int64_t dw1 = ((e15 * x1_15) * (1LL << 27)) / energy_q30;
+                int64_t dw0 = dsp_asr64(step_scale_q16 * x0_15, 16U);
+                int64_t dw1 = dsp_asr64(step_scale_q16 * x1_15, 16U);
 
                 int64_t next_w0 = (int64_t)bf->w0_q30[k] - dsp_asr64((int64_t)bf->w0_q30[k], 14U) + dw0;
                 int64_t next_w1 = (int64_t)bf->w1_q30[k] - dsp_asr64((int64_t)bf->w1_q30[k], 14U) + dw1;
@@ -2065,10 +2262,19 @@ static apple_aud_status_t aop_bf_process_internal(apple_aop_beamformer_t *bf,
                 bf->w1_q30[k] = dsp_clamp_i32((int32_t)dsp_sat_i32(next_w1), -w_limit, w_limit);
             }
 
-            bf->hist_idx = (bf->hist_idx + 1U) % APPLE_AOP_NLMS_TAPS;
+            bf->hist_idx = (bf->hist_idx + 1U) & (APPLE_AOP_NLMS_TAPS - 1U);
         }
 
         bf->frames_processed++;
+
+        /* Linear 20 ms fade-in envelope after PDM turn-on mute window */
+        int32_t fade_q30 = APPLE_DSP_Q30_ONE;
+        if (bf->startup_fade_remaining > 0U) {
+            fade_q30 = bf->startup_fade_gain_q30;
+            int32_t next_fade = bf->startup_fade_gain_q30 + bf->startup_fade_step_q30;
+            bf->startup_fade_gain_q30 = (next_fade > APPLE_DSP_Q30_ONE) ? APPLE_DSP_Q30_ONE : next_fade;
+            bf->startup_fade_remaining -= 1U;
+        }
 
         if (eff_gain_q24 == 0) {
             if (out_pcm16) {
@@ -2088,6 +2294,9 @@ static apple_aud_status_t aop_bf_process_internal(apple_aop_beamformer_t *bf,
             int32_t clean = dsp_sat_i32(d_mono_q31 - v_hat_q31);
             int64_t scaled = dsp_asr64_round((int64_t)clean * (int64_t)eff_gain_q24, gain_shift);
             int32_t limited = dsp_soft_limit_q31(scaled);
+            if (fade_q30 < APPLE_DSP_Q30_ONE) {
+                limited = (int32_t)dsp_asr64_round((int64_t)limited * (int64_t)fade_q30, 30U);
+            }
             if (out_pcm16) {
                 out_pcm16[f] = dsp_q31_to_pcm16((int64_t)limited);
             }
@@ -2101,6 +2310,10 @@ static apple_aud_status_t aop_bf_process_internal(apple_aop_beamformer_t *bf,
             int64_t sr = dsp_asr64_round((int64_t)clean_r * (int64_t)eff_gain_q24, gain_shift);
             int32_t lim_l = dsp_soft_limit_q31(sl);
             int32_t lim_r = dsp_soft_limit_q31(sr);
+            if (fade_q30 < APPLE_DSP_Q30_ONE) {
+                lim_l = (int32_t)dsp_asr64_round((int64_t)lim_l * (int64_t)fade_q30, 30U);
+                lim_r = (int32_t)dsp_asr64_round((int64_t)lim_r * (int64_t)fade_q30, 30U);
+            }
             size_t out_base = (size_t)f * 2U;
             if (out_pcm16) {
                 out_pcm16[out_base]      = dsp_q31_to_pcm16((int64_t)lim_l);
@@ -2206,6 +2419,48 @@ static inline int32_t dsp_abs_pcm16(int16_t s) {
     return (s == (int16_t)-32768) ? 32768 : ((s < 0) ? -(int32_t)s : (int32_t)s);
 }
 
+/* 64-bit burst staging read from non-cached cyclic DMA ring into L1 stack buffer:
+ * halves non-cached bus transactions and removes per-word wrap branching. */
+static void dsp_stage_dma_ring_words_u64(uint32_t *dst,
+                                         const volatile uint32_t *ring_u32,
+                                         uint32_t ring_words,
+                                         uint32_t *word_off_io,
+                                         uint32_t count_words) {
+    uint32_t off = *word_off_io;
+    uint32_t rem = count_words;
+    uint32_t *out = dst;
+    while (rem > 0U) {
+        uint32_t span = ring_words - off;
+        if (span > rem) {
+            span = rem;
+        }
+        const volatile uint32_t *src = ring_u32 + off;
+        uint32_t left = span;
+        if (left > 0U && (((uintptr_t)src & 7U) != 0U)) {
+            *out++ = *src++;
+            left--;
+        }
+        const volatile uint64_t *src64 = (const volatile uint64_t *)(const volatile void *)src;
+        while (left >= 2U) {
+            uint64_t q = *src64++;
+            out[0] = (uint32_t)(q & 0xFFFFFFFFULL);
+            out[1] = (uint32_t)(q >> 32);
+            out += 2;
+            left -= 2U;
+        }
+        if (left > 0U) {
+            const volatile uint32_t *tail = (const volatile uint32_t *)(const volatile void *)src64;
+            *out++ = *tail;
+        }
+        off += span;
+        if (off >= ring_words) {
+            off = 0U;
+        }
+        rem -= span;
+    }
+    *word_off_io = off;
+}
+
 apple_aud_status_t apple_audio_materialize_capture_packet(
     apple_aop_beamformer_t *bf,
     const apple_audio_vol_mute_state_t *cap_vol,
@@ -2251,24 +2506,17 @@ apple_aud_status_t apple_audio_materialize_capture_packet(
     int32_t max_peak16 = 0;
 
     if (use_aop_3ch_f32) {
-        uint32_t aop_chunk[32 * 3]; /* 384 B stack */
-        int32_t  q31_chunk[64];     /* 256 B stack */
+        uint32_t aop_chunk[64 * 3]; /* 768 B L1 stack staging buffer */
+        int32_t  q31_chunk[128];    /* 512 B stack */
         uint32_t done = 0U;
         while (done < num_frames) {
             uint32_t chunk = num_frames - done;
-            if (chunk > 32U) {
-                chunk = 32U;
+            if (chunk > 64U) {
+                chunk = 64U;
             }
-            uint32_t chunk_words = chunk * 3U;
-            for (uint32_t w = 0U; w < chunk_words; ++w) {
-                aop_chunk[w] = dma_ring_u32[word_off];
-                word_off++;
-                if (word_off >= ring_words) {
-                    word_off = 0U;
-                }
-            }
+            dsp_stage_dma_ring_words_u64(aop_chunk, dma_ring_u32, ring_words, &word_off, chunk * 3U);
             if (bits_per_sample == 16U && !is_float32) {
-                int16_t pcm_chunk[64]; /* 128 B stack (alignment-safe) */
+                int16_t pcm_chunk[128]; /* 256 B stack (alignment-safe) */
                 apple_aud_status_t st = apple_aop_beamformer_process_f32_to_pcm16(
                     bf, aop_chunk, pcm_chunk, chunk, host_channels, cap_gain_q24, cap_muted);
                 if (st != APPLE_AUD_OK) {
@@ -2310,45 +2558,31 @@ apple_aud_status_t apple_audio_materialize_capture_packet(
             done += chunk;
         }
     } else {
-        int32_t trrs_chunk[32 * 2]; /* 256 B stack */
+        uint32_t trrs_chunk[64 * 2]; /* 512 B L1 stack staging buffer */
         uint32_t done = 0U;
         while (done < num_frames) {
             uint32_t chunk = num_frames - done;
-            if (chunk > 32U) {
-                chunk = 32U;
+            if (chunk > 64U) {
+                chunk = 64U;
             }
-            uint32_t chunk_words = chunk * 2U;
-            for (uint32_t w = 0U; w < chunk_words; ++w) {
-                trrs_chunk[w] = (int32_t)dma_ring_u32[word_off];
-                word_off++;
-                if (word_off >= ring_words) {
-                    word_off = 0U;
-                }
-            }
+            dsp_stage_dma_ring_words_u64(trrs_chunk, dma_ring_u32, ring_words, &word_off, chunk * 2U);
             for (uint32_t f = 0U; f < chunk; ++f) {
                 uint32_t abs_frame = done + f;
-                int32_t l = trrs_chunk[f * 2U];
-                int32_t r = trrs_chunk[f * 2U + 1U];
+                /* CS42L84 TRRS headset ADC is mono on ASP TX CH1 (left slot `l`; right slot is 0).
+                 * Use `l` directly for mono (no -6 dB loss) and duplicate `l` to both L/R for stereo. */
+                int32_t mic = dsp_apply_gain_q24_i32((int32_t)trrs_chunk[f * 2U], cap_gain_q24, cap_muted);
+                int32_t a = dsp_abs_pcm16(dsp_q31_to_pcm16((int64_t)mic));
+                if (a > max_peak16) {
+                    max_peak16 = a;
+                }
                 if (host_channels == 1U) {
-                    int32_t mono = (int32_t)(((int64_t)l + (int64_t)r) / 2LL);
-                    mono = dsp_apply_gain_q24_i32(mono, cap_gain_q24, cap_muted);
-                    int32_t a = dsp_abs_pcm16(dsp_q31_to_pcm16((int64_t)mono));
-                    if (a > max_peak16) {
-                        max_peak16 = a;
-                    }
                     apple_audio_write_host_sample_q31(
-                        dst_host_packet, abs_frame, mono, bits_per_sample, is_float32);
+                        dst_host_packet, abs_frame, mic, bits_per_sample, is_float32);
                 } else {
-                    l = dsp_apply_gain_q24_i32(l, cap_gain_q24, cap_muted);
-                    r = dsp_apply_gain_q24_i32(r, cap_gain_q24, cap_muted);
-                    int32_t al = dsp_abs_pcm16(dsp_q31_to_pcm16((int64_t)l));
-                    int32_t ar = dsp_abs_pcm16(dsp_q31_to_pcm16((int64_t)r));
-                    if (al > max_peak16) max_peak16 = al;
-                    if (ar > max_peak16) max_peak16 = ar;
                     apple_audio_write_host_sample_q31(
-                        dst_host_packet, abs_frame * 2U, l, bits_per_sample, is_float32);
+                        dst_host_packet, abs_frame * 2U, mic, bits_per_sample, is_float32);
                     apple_audio_write_host_sample_q31(
-                        dst_host_packet, abs_frame * 2U + 1U, r, bits_per_sample, is_float32);
+                        dst_host_packet, abs_frame * 2U + 1U, mic, bits_per_sample, is_float32);
                 }
             }
             done += chunk;

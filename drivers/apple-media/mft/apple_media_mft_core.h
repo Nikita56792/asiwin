@@ -83,6 +83,7 @@ typedef struct amed_mft_sample_meta {
     bool     clean_point;    /* Keyframe / IDR */
     bool     discontinuity;
     bool     used_sw_fallback;
+    bool     has_pts;        /* true when input sample carried a valid timestamp */
 } amed_mft_sample_meta_t;
 
 typedef struct amed_mft_queued_sample {

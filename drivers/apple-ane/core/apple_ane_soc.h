@@ -65,7 +65,8 @@ typedef enum apple_ane_dart_ver {
 #define APPLE_ANE_BANK_AUX1            8u /* ane0 reg[4] (T6040/T6041 auxiliary window) */
 #define APPLE_ANE_BANK_AUX2            9u /* ane0 reg[5] (T6040/T6041 auxiliary window) */
 #define APPLE_ANE_BANK_AUX3           10u /* ane0 reg[6] (T6040/T6041 auxiliary window) */
-#define APPLE_ANE_BANK_COUNT          11u
+#define APPLE_ANE_BANK_ENGINE_UPPER   11u /* M4 H16 upper engine aperture (+0x1850000, 0x7B0000) */
+#define APPLE_ANE_BANK_COUNT          12u
 #define APPLE_ANE_MAX_AUX_REGS         4u
 
 /* Bitmask helpers for bars_mapped_mask */
@@ -147,10 +148,12 @@ typedef struct apple_ane_soc_profile {
     uint64_t                cap_flags;        /* Static hardware APPLE_ANE_CAP_* flags */
 
     /* Engine & PMGR MMIO apertures */
-    uint64_t                engine_base;      /* /arm-io/ane reg[0] base */
-    uint32_t                engine_raw_size;  /* Raw ADT reg[0] size (0x2000000 = 32 MiB) */
-    uint32_t                engine_trim_size; /* ACPI-safe trimmed size disjoint from dart-ane */
-    uint64_t                pmgr_base;        /* /arm-io/ane reg[1] PMGR1 base */
+    uint64_t                engine_base;       /* /arm-io/ane reg[0] base */
+    uint32_t                engine_raw_size;   /* Raw ADT reg[0] size (0x2000000 = 32 MiB) */
+    uint32_t                engine_trim_size;  /* ACPI-safe trimmed size disjoint from dart-ane */
+    uint64_t                engine_upper_base; /* M4 H16 upper engine base (+0x1850000), 0 if N/A */
+    uint32_t                engine_upper_size; /* M4 H16 upper engine size (0x7B0000), 0 if N/A */
+    uint64_t                pmgr_base;         /* /arm-io/ane reg[1] PMGR1 base */
     uint32_t                pmgr_size;        /* /arm-io/ane reg[1] size */
     uint64_t                pmgr_perf_base;   /* /arm-io/ane reg[2] PMGR perf base */
     uint32_t                pmgr_perf_size;   /* /arm-io/ane reg[2] size */

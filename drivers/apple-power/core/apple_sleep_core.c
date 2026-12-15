@@ -321,8 +321,10 @@ static void sleep_transition_to_display_off(apple_sleep_engine_t *eng)
     }
 
     eng->in_transition = true;
-    sleep_apply_kbd_backlight(eng, true);
+    /* Blank display BEFORE suspending keyboard backlight to avoid EL2 double-save
+     * zero-brightness race when EL2 display-power blanking snapshots backlight state. */
     sleep_apply_display_power(eng, false);
+    sleep_apply_kbd_backlight(eng, true);
     eng->state         = APPLE_SLEEP_STATE_DISPLAY_OFF;
     eng->standby_level = APPLE_SLEEP_LEVEL_DISPLAY_OFF;
     eng->in_transition = false;
@@ -354,10 +356,11 @@ static void sleep_transition_enter_standby(apple_sleep_engine_t *eng,
         sleep_snapshot_entry_battery(eng, now_ms, batt);
     }
 
-    /* Hardware actuators: keyboard backlight off -> DVFS P1 floor -> display blank */
+    /* Hardware actuators: display blank BEFORE keyboard backlight off -> DVFS P1 floor
+     * (prevents EL2 double-save zero-brightness race on standby entry). */
+    sleep_apply_display_power(eng, false);
     sleep_apply_kbd_backlight(eng, true);
     sleep_apply_dvfs_floor(eng, true);
-    sleep_apply_display_power(eng, false);
 
     /* Gate optional USB xHCI / WoWLAN wake bits on advertised EL2 capabilities so
      * older m1n1 builds without those hooks never receive unsupported wake bits. */

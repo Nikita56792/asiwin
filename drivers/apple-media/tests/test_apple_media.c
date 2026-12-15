@@ -1047,6 +1047,10 @@ static void test_avd_engine_and_parsers(void)
     CHECK(apple_avd_submit(&avd, 1u, &inst_h264, 5000ULL, &stuck_fence) == APPLE_MEDIA_OK);
     CHECK(apple_avd_watchdog_check(&avd, 6000ULL) == APPLE_MEDIA_OK); /* < 2000ms */
     CHECK(apple_avd_watchdog_check(&avd, 7000ULL) == APPLE_MEDIA_ERR_TIMEOUT);
+    {
+        bool timed_out_sig = false;
+        CHECK(apple_avd_check_fence(&avd, stuck_fence, &timed_out_sig) == APPLE_MEDIA_ERR_HW_FAULT && timed_out_sig);
+    }
     CHECK(avd.watchdog_resets == 1ULL && avd.in_flight == 0u && avd.state == APPLE_AVD_STATE_READY);
     CHECK(hw.avd_soft_resets >= 1u);
 
@@ -1166,6 +1170,12 @@ static void test_ave_and_ajp_engines(void)
     /* AVE watchdog timeout reset */
     CHECK(apple_ave_submit_encode(&ave, 1u, &cmd, 2000ULL, &enc_fence) == APPLE_MEDIA_OK);
     CHECK(apple_ave_watchdog_check(&ave, 4500ULL) == APPLE_MEDIA_ERR_TIMEOUT);
+    {
+        bool ave_timed_out_sig = false;
+        uint32_t ave_timed_out_bytes = 99u;
+        CHECK(apple_ave_check_fence(&ave, enc_fence, &ave_timed_out_sig, &ave_timed_out_bytes) == APPLE_MEDIA_ERR_HW_FAULT);
+        CHECK(ave_timed_out_sig && ave_timed_out_bytes == 0u);
+    }
     CHECK(ave.watchdog_resets == 1ULL && hw.ave_soft_resets == 1u && ave.in_flight == 0u);
     CHECK(apple_ave_power_off(&ave) == APPLE_MEDIA_OK);
 
@@ -1302,7 +1312,7 @@ static void test_mft_core_state_machine(void)
     avcc_pkt[0] = 0u; avcc_pkt[1] = 0u; avcc_pkt[2] = 0u; avcc_pkt[3] = (uint8_t)slen;
     memcpy(avcc_pkt + 4u, sps_1080, slen);
 
-    amed_mft_sample_meta_t meta = { 100000ULL, 333333ULL, 0u, true, false, false };
+    amed_mft_sample_meta_t meta = { 100000ULL, 333333ULL, 0u, true, false, false, true };
     CHECK(apple_mft_process_input(&dec, avcc_pkt, (uint32_t)(4u + slen), &meta) == AMED_MFT_OK);
     CHECK(dec.pending_stream_change == true && dec.input_type.width == 1920u && dec.input_type.height == 1080u);
 
@@ -2010,7 +2020,7 @@ static void test_mft_com_ioctl_end_to_end(void)
     avcc_pkt[0] = 0u; avcc_pkt[1] = 0u; avcc_pkt[2] = 0u; avcc_pkt[3] = (uint8_t)slen;
     memcpy(avcc_pkt + 4u, sps_1080, slen);
 
-    amed_mft_sample_meta_t in_meta = { 200000ULL, 166667ULL, 0u, true, false, false };
+    amed_mft_sample_meta_t in_meta = { 200000ULL, 166667ULL, 0u, true, false, false, true };
     amed_mft_sample_meta_t out_meta;
     CHECK(apple_mft_process_input(&dec_mft, avcc_pkt, (uint32_t)(4u + slen), &in_meta) == AMED_MFT_OK);
     CHECK(apple_mft_process_output(&dec_mft, out_buf, sizeof(out_buf), &out_meta) == AMED_MFT_STREAM_CHANGE);
@@ -3416,7 +3426,7 @@ static void test_apr_end_to_end_codecs_and_bounds(void)
             amed_mft_backend_ops_t m4_ops = { &cli, amed_hw_client_process_frame, NULL };
             amed_mft_ctx_t m4_mft;
             amed_mft_media_type_t mt, av1_in = { 0 }, av1_out = { 0 };
-            amed_mft_sample_meta_t meta = { 300000ULL, 166667ULL, 0u, true, false, false };
+            amed_mft_sample_meta_t meta = { 300000ULL, 166667ULL, 0u, true, false, false, true };
             amed_mft_sample_meta_t ometa;
 
             CHECK(apple_mft_init(&m4_mft, rh->soc, AMED_MFT_ROLE_DECODER, &m4_ops, false) == AMED_MFT_OK);
@@ -3894,6 +3904,60 @@ static void test_m4_t8132_bringup_fixes_and_fail_closed(void)
            "(M4 split AVD BARs, EL2 PMGR, DART LOG2_PGSZ=14 probe, 1-SID JPEG, dead-bus guards)\n");
 }
 
+static apple_media_status_t always_fail_hw_cb(void *ctx, amed_mft_role_t role,
+                                              const amed_mft_media_type_t *in_t,
+                                              const amed_mft_media_type_t *out_t,
+                                              const uint8_t *in_d, uint32_t in_l,
+                                              uint8_t *out_d, uint32_t out_c,
+                                              uint32_t *out_w, bool *out_cp)
+{
+    (void)ctx; (void)role; (void)in_t; (void)out_t;
+    (void)in_d; (void)in_l; (void)out_d; (void)out_c;
+    (void)out_w; (void)out_cp;
+    return APPLE_MEDIA_ERR_BITSTREAM;
+}
+
+static void test_wave11_mft_poison_eviction_and_padded_stride(void)
+{
+    const apple_media_soc_profile_t *m4 = apple_media_soc_find_by_id(APPLE_MEDIA_SOC_T8132);
+    amed_mft_ctx_t dec;
+    amed_mft_backend_ops_t ops;
+    amed_mft_media_type_t in_t, out_t;
+    amed_mft_sample_meta_t in_meta = { 0ULL, 333333ULL, 0u, true, false, false, false };
+    amed_mft_sample_meta_t out_meta;
+    uint8_t dummy[16] = { 0x00u, 0x00u, 0x00u, 0x01u, 0x41u, 0x9Au };
+    uint8_t out_buf[64];
+
+    memset(&ops, 0, sizeof(ops));
+    ops.hw_process = always_fail_hw_cb;
+    CHECK(apple_mft_init(&dec, m4, AMED_MFT_ROLE_DECODER, &ops, false) == AMED_MFT_OK);
+
+    memset(&in_t, 0, sizeof(in_t));
+    in_t.codec = APPLE_MEDIA_CODEC_H264;
+    in_t.width = 1280u;
+    in_t.height = 720u;
+    in_t.fps_num = 30u;
+    in_t.fps_den = 1u;
+    CHECK(apple_mft_set_input_type(&dec, &in_t) == AMED_MFT_OK);
+
+    memset(&out_t, 0, sizeof(out_t));
+    out_t.pixfmt = APPLE_MEDIA_PIXFMT_NV12;
+    out_t.width = 1280u;
+    out_t.height = 720u;
+    out_t.default_stride = 1536u; /* Padded 64B-aligned caller stride */
+    CHECK(apple_mft_set_output_type(&dec, &out_t) == AMED_MFT_OK);
+    CHECK(dec.output_type.default_stride == 1536u);
+    CHECK(dec.output_type.min_sample_size == (uint64_t)1536u * 720u * 3u / 2u);
+
+    /* Failed HW frame must evict poisoned slot so queue never deadlocks */
+    CHECK(apple_mft_process_input(&dec, dummy, sizeof(dummy), &in_meta) == AMED_MFT_OK);
+    CHECK(dec.q_count == 1u);
+    CHECK(apple_mft_process_output(&dec, out_buf, sizeof(out_buf), &out_meta) == AMED_MFT_HW_ERROR);
+    CHECK(dec.q_count == 0u);
+    CHECK(apple_mft_process_output(&dec, out_buf, sizeof(out_buf), &out_meta) == AMED_MFT_NEED_MORE_INPUT);
+    printf("[PASS] test_wave11_mft_poison_eviction_and_padded_stride\n");
+}
+
 int main(void)
 {
     printf("=== AppleMedia (AVD / AVE2 / AJP / APR / COM MFT) M3 End-to-End Test Suite ===\n");
@@ -3909,6 +3973,7 @@ int main(void)
     test_apr_end_to_end_codecs_and_bounds();
     test_level_triggered_irq_ack_and_mask_storm_guard();
     test_m4_t8132_bringup_fixes_and_fail_closed();
+    test_wave11_mft_poison_eviction_and_padded_stride();
 
     if (g_tests_failed == 0u) {
         printf("[PASS] All %u checks passed (0 failures)\n", g_tests_run);

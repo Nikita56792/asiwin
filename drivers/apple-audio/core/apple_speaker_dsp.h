@@ -121,6 +121,7 @@ typedef struct {
 
     /* Lookahead brickwall limiter */
     int32_t              la_buf[APPLE_DSP_LOOKAHEAD_LEN];
+    int32_t              la_req_q30[APPLE_DSP_LOOKAHEAD_LEN];
     uint32_t             la_idx;
     int32_t              lim_gain_q30;
     uint32_t             lim_hold_samples;
@@ -168,6 +169,17 @@ apple_aud_status_t apple_speaker_dsp_init(apple_speaker_dsp_t *dsp,
 
 /* Reset filter/envelope states and clear a latched safety trip after fault cleared */
 apple_aud_status_t apple_speaker_dsp_reset_trip(apple_speaker_dsp_t *dsp);
+
+/* Cooldown auto-recovery: optionally advances passive thermal/DC cooldown by
+ * `elapsed_ms` (when no audio frames are flowing) and clears the latched trip
+ * ONLY once every channel's modeled coil temp cools strictly below
+ * (thermal_soft_start_mc - 10000 mC) (soft_knee - 10 deg C), DC fault state
+ * settles, and `hw_latches_clear` is true. Restarts mute_gain_q30 at 0 for a
+ * clean 10 ms fade-in. Returns true if recovered (or already untripped).
+ */
+bool apple_speaker_dsp_try_recover(apple_speaker_dsp_t *dsp,
+                                   uint32_t elapsed_ms,
+                                   bool hw_latches_clear);
 
 /* Set target master gain in Q30 (strictly clamped to [0, APPLE_DSP_Q30_ONE]; smoothly ramped) */
 apple_aud_status_t apple_speaker_dsp_set_master_gain(apple_speaker_dsp_t *dsp,
@@ -236,6 +248,10 @@ typedef struct {
     int32_t  w1_q30[APPLE_AOP_NLMS_TAPS];
     uint32_t hist_idx;
     bool     nlms_enabled;
+    uint32_t startup_mute_remaining; /* 120 ms PDM turn-on zero-mute window (armed by reset) */
+    uint32_t startup_fade_remaining; /*  20 ms linear fade-in after mute window */
+    int32_t  startup_fade_gain_q30;  /* Current fade-in gain [0 .. APPLE_DSP_Q30_ONE] */
+    int32_t  startup_fade_step_q30;  /* Per-sample linear fade-in step in Q30 */
     uint64_t frames_processed;
 } apple_aop_beamformer_t;
 
@@ -436,7 +452,8 @@ int32_t apple_audio_vol_channel_rel_gain_q30(const apple_audio_vol_mute_state_t 
 /* Exact ADMAC cyclic ring geometry matching host WaveRT packet boundaries */
 typedef struct {
     uint32_t dma_period_bytes;     /* ADMAC descriptor period size (64B aligned) */
-    uint32_t dma_buffer_bytes;     /* Total cyclic DMA ring bytes (16 KiB aligned & % period == 0) */
+    uint32_t dma_buffer_bytes;     /* Logical cyclic DMA ring bytes (64B aligned & % period == 0) */
+    uint32_t dma_alloc_bytes;      /* Backing physical allocation size (16 KiB-aligned >= dma_buffer_bytes) */
     uint32_t dma_period_count;     /* dma_buffer_bytes / dma_period_bytes (>= 4) */
     uint32_t packet_dma_bytes;     /* Exact DMA bytes per host RT packet (frames * dma_ch * 4) */
     bool     exact_period_match;   /* true iff dma_period_bytes == packet_dma_bytes (1:1 lock) */

@@ -542,7 +542,27 @@ static void test_mcfg_dbg2_and_dynamic_sku(void)
                   strstr(asl, "Name (_HOT, 3932)") != NULL &&
                   strstr(asl, "Name (_PSV, 3732)") != NULL,
                   "T8132 TZ00 emits Apple M4 ADT trips (_PSV=3732/100C, _HOT=3932/120C, _CRT=3982/125C)");
+            const char *tz_pos = strstr(asl, "ThermalZone (TZ00)");
+            const char *lid_pos = strstr(asl, "Device (LID0)");
+            CHECK(tz_pos && lid_pos && tz_pos < lid_pos &&
+                  strstr(tz_pos, "Name (_PSL, Package ()") != NULL &&
+                  strstr(tz_pos, "Name (_PSL, Package ()") < lid_pos &&
+                  strstr(tz_pos, "\\_SB.DIE0.CLU0.CPU0") < lid_pos &&
+                  strstr(tz_pos, "\\_SB.DIE0.CLU1.CPU9") < lid_pos,
+                  "T8132 TZ00 emits _PSL listing all 10 CPUs (CLU0.CPU0..CLU1.CPU9)");
+            const char *cam_pos = strstr(asl, "Device (CAM0)");
+            const char *atc_pos = strstr(asl, "Device (ATC0)");
+            CHECK(cam_pos && atc_pos && cam_pos < atc_pos &&
+                  strstr(cam_pos, "0x000000048E920000") < atc_pos &&
+                  strstr(cam_pos, "0x000000048E927FFF") < atc_pos &&
+                  strstr(cam_pos, "0x0000000000008000") < atc_pos,
+                  "T8132 CAM0 BAR2 spans 0x48E920000..0x48E927FFF (0x8000) covering M4 ISP17 MBOX @ +0x4000");
         }
+        /* Multi-cluster profiles (t6041-16c, t6041-14c, t8112-8c) enable _PSD */
+        CHECK(asi_profile_find("t6041-16c")->cppc_emit_psd &&
+              asi_profile_find("t6041-14c")->cppc_emit_psd &&
+              asi_profile_find("t8112-8c")->cppc_emit_psd,
+              "Multi-cluster profiles (t6041-16c, t6041-14c, t8112-8c) enable per-cluster _PSD");
     }
 
     /* TPM2 table + --enable-tpm / --enable-cam toggle checks */
@@ -830,8 +850,8 @@ static void test_mcfg_dbg2_and_dynamic_sku(void)
                   strstr(cpu0_pos, "0x00000000F400902C, 0x03") < cpu1_pos &&
                   strstr(cpu0_pos, "0x00000000F4009030, 0x03") < cpu1_pos &&
                   strstr(cpu0_pos, "0x00000000F4009034, 0x03") < cpu1_pos &&
-                  strstr(asl, "Name (_PSD") == NULL,
-                  "T8112 CPU0 _CPC maps all 7 EL2 CPPC v3 registers with _CPC[6] NULL & no _PSD");
+                  strstr(cpu0_pos, "Name (_PSD, Package (0x01)") < cpu1_pos,
+                  "T8112 CPU0 _CPC maps all 7 EL2 CPPC v3 registers with _CPC[6] NULL & per-cluster _PSD");
             CHECK(strstr(cpu1_pos, "0x00000000F4009040, 0x03") < cpu4_pos,
                   "T8112 CPU1 _CPC uses 0x40-byte stride (0xF4009040)");
             CHECK(strstr(cpu4_pos, "3492,") < cpu7_pos &&

@@ -41,7 +41,11 @@
 #define APPLE_WLAN_FLOWRING_DELETE_WAIT_MS 250U
 #define APPLE_WLAN_TASK_POLL_MS            150U
 #define APPLE_WLAN_CONNECT_POLL_MS         50U  /* Fast assoc event poll while connecting */
-#define APPLE_WLAN_DATAPATH_POLL_MS        10U  /* 10 ms data-path poll fallback while connected */
+#define APPLE_WLAN_DATAPATH_POLL_MS        10U  /* 10 ms pre-MSI polled fallback */
+#define APPLE_WLAN_DATAPATH_STALL_POLL_MS  250U /* 250 ms stall detector once MSI is live */
+#define APPLE_WLAN_FW_TRAP_CHECK_MS        1500U /* Slow 1.5 s firmware-trap watchdog check */
+#define APPLE_WLAN_BLOB_CHUNK_POLL_LIMIT   5000U /* 5000 * 100 us = 500 ms per CLM/TxCap chunk */
+#define APPLE_WLAN_REAP_BATCH_MAX          64U
 #define APPLE_WLAN_WDI_SCAN_DEADLINE_MS 5000U                /* < 30s PLDR; covers full 2.4+5 GHz scan */
 #define APPLE_WLAN_WDI_CONN_DEADLINE_MS 8000U                /* < 30s PLDR; covers serialized join + assoc */
 #define APPLE_WLAN_MAX_FW_BYTES         (4U * 1024U * 1024U)
@@ -182,7 +186,10 @@ typedef enum _APPLE_WLAN_WORK_KIND {
     APPLE_WLAN_WORK_WOL_ADD,
     APPLE_WLAN_WORK_WOL_REMOVE,
     APPLE_WLAN_WORK_SET_POWER_DX,
-    APPLE_WLAN_WORK_SET_POWER_D0
+    APPLE_WLAN_WORK_SET_POWER_D0,
+    APPLE_WLAN_WORK_SET_PM,
+    APPLE_WLAN_WORK_ABORT_SCAN,
+    APPLE_WLAN_WORK_ROAM_SYNC
 } APPLE_WLAN_WORK_KIND;
 
 typedef struct _APPLE_WLAN_SAE_IND_WORK {
@@ -204,6 +211,8 @@ typedef struct _APPLE_WLAN_WORK_ENTRY {
     UCHAR                PeerBssid[6];
     size_t               KeyCount;
     UINT32               PatternId;
+    UINT32               PmMode;
+    UINT16               ScanSyncId;
     union {
         brcm_scan_params_t         Scan;
         brcm_connect_params_t      Connect;
@@ -300,6 +309,15 @@ typedef struct _APPLE_WLAN_DEVICE_CONTEXT {
     BOOLEAN                 TxSlotBusy[APPLE_WLAN_TX_POOL_COUNT];
     struct _APPLE_WLAN_QUEUE_CONTEXT *TxSlotOwner[APPLE_WLAN_TX_POOL_COUNT];
     UINT32                  TxSlotCursor;
+
+    /* Pending RXBUF_POST retry tracker & batched TX/RX reap scratch (zero stack pressure) */
+    brcm_rx_repost_tracker_t RxRepostTracker;
+    brcm_tx_completion_t     TxReapBatch[APPLE_WLAN_REAP_BATCH_MAX];
+    brcm_rx_completion_t     RxReapBatch[APPLE_WLAN_REAP_BATCH_MAX];
+    BOOLEAN                  RxNotificationEnabled;
+    ULONGLONG                LastFwTrapCheckTicks;
+    UINT32                   PowerSaveMode;       /* BRCM_PM_OFF(0) default; reg PowerSaveMode */
+    BOOLEAN                  DiagRegistryEnabled; /* Default FALSE; reg EnableDiagRegistry */
 
     /* Active NetAdapterCx queues, WiFiCx peer tracking & Broadcom TX FlowRing */
     NETPACKETQUEUE          TxQueues[APPLE_WLAN_MAX_TX_QUEUES];
@@ -512,6 +530,7 @@ typedef struct _APPLE_WLAN_QUEUE_CONTEXT {
     WDFDEVICE               WdfDevice;
     NETPACKETQUEUE          Queue;
     BOOLEAN                 IsTx;
+    BOOLEAN                 NotificationEnabled;
     UINT32                  NextPktId;
     UINT32                  ReadyToComplete;
     NET_EXTENSION           VirtualAddressExtension;

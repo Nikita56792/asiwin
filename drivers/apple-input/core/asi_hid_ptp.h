@@ -212,6 +212,12 @@ typedef struct {
     bool     tap_to_click_enabled;
     bool     corner_right_click;
 
+    /* Trackpad sensor coordinate bounds for corner right-click */
+    int32_t  min_x;
+    int32_t  max_x;
+    int32_t  min_y;
+    int32_t  max_y;
+
     /* Pointer & scroll tracking */
     bool     have_prev;
     uint8_t  prev_active_cnt;
@@ -504,6 +510,10 @@ uint32_t asi_kbd_backlight_step_level255(uint32_t cur_raw, int8_t step_dir);
 
 /* Real Apple MTP_REPORT_ID=0x75 gesture, ballistics, scroll & tap-to-click API */
 void asi_mtp75_init(asi_mtp75_state_t *state);
+
+void asi_mtp75_set_bounds(asi_mtp75_state_t *state,
+                          int32_t min_x, int32_t max_x,
+                          int32_t min_y, int32_t max_y);
 
 asi_status_t asi_mtp75_process(asi_mtp75_state_t *state,
                                const uint8_t *report, size_t length,

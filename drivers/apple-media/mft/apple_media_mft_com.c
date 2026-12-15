@@ -1466,7 +1466,9 @@ static apple_media_status_t amed_com_hw_process_cb(void *ctx,
                                       out_cap,
                                       out_written,
                                       out_clean_point);
-    if (st == APPLE_MEDIA_OK) {
+    if (st != APPLE_MEDIA_ERR_BUFFER_TOO_SMALL) {
+        /* Clear user-mode staging slot on both success and non-retryable HW error
+         * so um_queue[] stays in lockstep with apple_mft_process_output() popping q_tail. */
         self->um_queue[tail_idx].valid = false;
         self->um_queue[tail_idx].len   = 0u;
     }
@@ -2276,6 +2278,7 @@ static HRESULT STDMETHODCALLTYPE amed_mft_ProcessInput(IMFTransform *This,
     memset(&meta, 0, sizeof(meta));
     if (SUCCEEDED(IMFSample_GetSampleTime(pSample, &sampleTime)) && sampleTime >= 0) {
         meta.pts_100ns = (uint64_t)sampleTime;
+        meta.has_pts   = true;
     }
     if (SUCCEEDED(IMFSample_GetSampleDuration(pSample, &sampleDur)) && sampleDur >= 0) {
         meta.duration_100ns = (uint64_t)sampleDur;
@@ -2420,16 +2423,16 @@ static HRESULT STDMETHODCALLTYPE amed_mft_ProcessOutput(IMFTransform *This,
     IMFMediaBuffer_Unlock(outBuf);
     if (st == AMED_MFT_OK) {
         (void)IMFMediaBuffer_SetCurrentLength(outBuf, (DWORD)outMeta.payload_len);
-        (void)IMFSample_SetSampleTime(pOutputSamples[0].pSample, (LONGLONG)outMeta.pts_100ns);
+        if (outMeta.has_pts) {
+            (void)IMFSample_SetSampleTime(pOutputSamples[0].pSample, (LONGLONG)outMeta.pts_100ns);
+        }
         if (outMeta.duration_100ns > 0ULL) {
             (void)IMFSample_SetSampleDuration(pOutputSamples[0].pSample, (LONGLONG)outMeta.duration_100ns);
         }
-        if (outMeta.clean_point) {
-            (void)IMFSample_SetUINT32(pOutputSamples[0].pSample, &MFSampleExtension_CleanPoint, TRUE);
-        }
-        if (outMeta.discontinuity) {
-            (void)IMFSample_SetUINT32(pOutputSamples[0].pSample, &MFSampleExtension_Discontinuity, TRUE);
-        }
+        (void)IMFSample_SetUINT32(pOutputSamples[0].pSample, &MFSampleExtension_CleanPoint,
+                                  outMeta.clean_point ? TRUE : FALSE);
+        (void)IMFSample_SetUINT32(pOutputSamples[0].pSample, &MFSampleExtension_Discontinuity,
+                                  outMeta.discontinuity ? TRUE : FALSE);
     }
     IMFMediaBuffer_Release(outBuf);
     return (HRESULT)amed_mft_status_to_hresult(st);
@@ -2529,14 +2532,27 @@ static HRESULT amed_com_mft_create(amed_mft_role_t role, REFIID riid, void **ppv
         return hr;
     }
 
-    /* Try opening live `\\.\AppleMedia` device and querying live SoC capabilities.
-     * If Wave 32 ACPI/EL2 has not landed yet, stay cleanly usable for enumeration/negotiation. */
+    /* Open live `\\.\AppleMedia` device and require verified operational HW for the
+     * requested role (AVD bit 0 for decoder, AVE bit 1 for encoder). Fail closed with
+     * CLASS_E_CLASSNOTAVAILABLE whenever HW is absent or uninitialized so browsers
+     * (Edge/Chromium/VK Video) fall back cleanly to Windows software decoders instead
+     * of selecting a non-functional MFT and stalling on black frames. */
     self->win_dev.handle = amed_win32_open_device();
-    if (self->win_dev.handle != INVALID_HANDLE_VALUE) {
-        amed_hw_client_init(&self->hw, amed_win32_ioctl_transport, &self->win_dev);
-        (void)amed_hw_client_query_caps(&self->hw);
-    } else {
-        amed_hw_client_init(&self->hw, NULL, NULL);
+    if (self->win_dev.handle == INVALID_HANDLE_VALUE) {
+        IMFTransform_Release(&self->iface);
+        return CLASS_E_CLASSNOTAVAILABLE;
+    }
+    amed_hw_client_init(&self->hw, amed_win32_ioctl_transport, &self->win_dev);
+    if (amed_hw_client_query_caps(&self->hw) != APPLE_MEDIA_OK || !self->hw.caps_valid) {
+        IMFTransform_Release(&self->iface);
+        return CLASS_E_CLASSNOTAVAILABLE;
+    }
+    {
+        uint32_t req_ready_bit = (role == AMED_MFT_ROLE_DECODER) ? 1u : 2u;
+        if ((self->hw.caps.hw_ready_mask & req_ready_bit) == 0u) {
+            IMFTransform_Release(&self->iface);
+            return CLASS_E_CLASSNOTAVAILABLE;
+        }
     }
 
     soc = (self->hw.soc != NULL) ? self->hw.soc : apple_media_soc_find_by_id(APPLE_MEDIA_SOC_T8112);

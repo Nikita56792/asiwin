@@ -117,16 +117,26 @@ bool ans_asc_recv_timeout(const ans_mmio_ops_t *ops, void *ctx, ans_asc_msg_t *m
  * RTKit Internal Helpers
  * ========================================================================== */
 
-static bool rtk_send(ans_rtkit_t *rtk, uint8_t ep, uint64_t msg0)
+static bool rtk_send_timeout(ans_rtkit_t *rtk, uint8_t ep, uint64_t msg0,
+                             uint32_t timeout_us, bool defer_on_full)
 {
     ans_asc_msg_t m;
     m.msg0 = msg0;
     m.msg1 = (uint32_t)ep;
-    if (!ans_asc_send(rtk->ops, rtk->ctx, &m, RTKIT_SEND_TIMEOUT_US)) {
+    if (!ans_asc_send(rtk->ops, rtk->ctx, &m, timeout_us)) {
+        if (defer_on_full && timeout_us == 0u && !rtk->has_pending_tx) {
+            rtk->pending_tx = m;
+            rtk->has_pending_tx = true;
+        }
         return false;
     }
     rtk->stats.tx_messages++;
     return true;
+}
+
+static bool rtk_send(ans_rtkit_t *rtk, uint8_t ep, uint64_t msg0)
+{
+    return rtk_send_timeout(rtk, ep, msg0, RTKIT_SEND_TIMEOUT_US, false);
 }
 
 static bool rtk_start_ep(ans_rtkit_t *rtk, uint8_t ep)
@@ -158,7 +168,8 @@ static void rtk_free_buf(ans_rtkit_t *rtk, ans_rtkit_buf_t *buf)
 }
 
 static ans_rtkit_status_t rtk_handle_buffer_request(ans_rtkit_t *rtk, uint8_t ep,
-                                                    uint64_t msg, ans_rtkit_buf_t *buf)
+                                                    uint64_t msg, ans_rtkit_buf_t *buf,
+                                                    uint32_t send_timeout_us)
 {
     rtk->stats.buffer_requests++;
 
@@ -219,7 +230,7 @@ static ans_rtkit_status_t rtk_handle_buffer_request(ans_rtkit_t *rtk, uint8_t ep
                      ((pages & ANS_RTKIT_BUF_SIZE_MASK) << ANS_RTKIT_BUF_SIZE_SHIFT) |
                      ((buf->dva | rtk->dva_base) & ANS_RTKIT_BUF_IOVA_MASK);
 
-    if (!rtk_send(rtk, ep, reply)) {
+    if (!rtk_send_timeout(rtk, ep, reply, send_timeout_us, false)) {
         rtk_free_buf(rtk, buf);
         return ANS_RTKIT_TIMEOUT;
     }
@@ -234,17 +245,21 @@ static void rtk_record_epmap_chunk(ans_rtkit_t *rtk, uint32_t base, uint32_t bit
     }
 }
 
-static bool rtk_send_epmap_reply(ans_rtkit_t *rtk, uint32_t base, bool done)
+static bool rtk_send_epmap_reply(ans_rtkit_t *rtk, uint32_t base, bool done,
+                                 uint32_t send_timeout_us)
 {
     uint64_t reply = ans_rtkit_pack_type(ANS_RTKIT_MGMT_EPMAP_REPLY) |
                      (((uint64_t)(base & ANS_RTKIT_EPMAP_BASE_MASK)) << ANS_RTKIT_EPMAP_BASE_SHIFT) |
                      (done ? ANS_RTKIT_EPMAP_DONE_BIT : ANS_RTKIT_EPMAP_MORE_BIT);
-    return rtk_send(rtk, ANS_RTKIT_EP_MGMT, reply);
+    return rtk_send_timeout(rtk, ANS_RTKIT_EP_MGMT, reply, send_timeout_us,
+                            send_timeout_us == 0u);
 }
 
-static ans_rtkit_status_t rtk_dispatch_sys_msg(ans_rtkit_t *rtk, uint8_t ep, uint64_t msg)
+static ans_rtkit_status_t rtk_dispatch_sys_msg(ans_rtkit_t *rtk, uint8_t ep, uint64_t msg,
+                                               uint32_t send_timeout_us)
 {
     uint32_t type = ans_rtkit_msg_type(msg);
+    bool nonblocking = (send_timeout_us == 0u);
 
     switch (ep) {
     case ANS_RTKIT_EP_MGMT:
@@ -262,7 +277,9 @@ static ans_rtkit_status_t rtk_dispatch_sys_msg(ans_rtkit_t *rtk, uint8_t ep, uin
             uint32_t base = (uint32_t)((msg >> ANS_RTKIT_EPMAP_BASE_SHIFT) & ANS_RTKIT_EPMAP_BASE_MASK);
             bool done = (msg & ANS_RTKIT_EPMAP_DONE_BIT) != 0;
             rtk_record_epmap_chunk(rtk, base, bitmap);
-            return rtk_send_epmap_reply(rtk, base, done) ? ANS_RTKIT_OK : ANS_RTKIT_TIMEOUT;
+            return rtk_send_epmap_reply(rtk, base, done, send_timeout_us)
+                       ? ANS_RTKIT_OK
+                       : ANS_RTKIT_TIMEOUT;
         }
         default:
             rtk->stats.unknown_messages++;
@@ -278,7 +295,7 @@ static ans_rtkit_status_t rtk_dispatch_sys_msg(ans_rtkit_t *rtk, uint8_t ep, uin
                 rtk->state = ANS_RTKIT_STATE_CRASHED;
                 return ANS_RTKIT_CRASHED;
             }
-            return rtk_handle_buffer_request(rtk, ep, msg, &rtk->crashlog);
+            return rtk_handle_buffer_request(rtk, ep, msg, &rtk->crashlog, send_timeout_us);
         }
         rtk->stats.unknown_messages++;
         return ANS_RTKIT_OK;
@@ -286,14 +303,14 @@ static ans_rtkit_status_t rtk_dispatch_sys_msg(ans_rtkit_t *rtk, uint8_t ep, uin
     case ANS_RTKIT_EP_SYSLOG:
         switch (type) {
         case ANS_RTKIT_MSG_BUFFER_REQUEST:
-            return rtk_handle_buffer_request(rtk, ep, msg, &rtk->syslog);
+            return rtk_handle_buffer_request(rtk, ep, msg, &rtk->syslog, send_timeout_us);
         case ANS_RTKIT_MSG_SYSLOG_INIT:
             rtk->syslog_count = (uint32_t)(msg & 0xffffu);
             rtk->syslog_entry_size = (uint32_t)((msg >> 24) & 0xffffu);
             return ANS_RTKIT_OK;
         case ANS_RTKIT_MSG_SYSLOG_LOG:
             /* IOP blocks if syslog ring entries are not echoed back */
-            if (!rtk_send(rtk, ep, msg)) {
+            if (!rtk_send_timeout(rtk, ep, msg, send_timeout_us, nonblocking)) {
                 return ANS_RTKIT_TIMEOUT;
             }
             rtk->stats.syslog_acks++;
@@ -306,10 +323,10 @@ static ans_rtkit_status_t rtk_dispatch_sys_msg(ans_rtkit_t *rtk, uint8_t ep, uin
     case ANS_RTKIT_EP_IOREPORT:
         switch (type) {
         case ANS_RTKIT_MSG_BUFFER_REQUEST:
-            return rtk_handle_buffer_request(rtk, ep, msg, &rtk->ioreport);
+            return rtk_handle_buffer_request(rtk, ep, msg, &rtk->ioreport, send_timeout_us);
         case ANS_RTKIT_MSG_IOREPORT_ACK8:
         case ANS_RTKIT_MSG_IOREPORT_ACKC:
-            if (!rtk_send(rtk, ep, msg)) {
+            if (!rtk_send_timeout(rtk, ep, msg, send_timeout_us, nonblocking)) {
                 return ANS_RTKIT_TIMEOUT;
             }
             rtk->stats.ioreport_acks++;
@@ -322,12 +339,24 @@ static ans_rtkit_status_t rtk_dispatch_sys_msg(ans_rtkit_t *rtk, uint8_t ep, uin
     case ANS_RTKIT_EP_DEBUG:
         return ANS_RTKIT_OK;
 
-    case ANS_RTKIT_EP_OSLOG:
-        if (type == ANS_RTKIT_MSG_OSLOG_INIT) {
-            uint64_t ack = ans_rtkit_pack_type(ANS_RTKIT_MSG_OSLOG_ACK);
-            (void)rtk_send(rtk, ep, ack);
+    case ANS_RTKIT_EP_OSLOG: {
+        uint32_t v12_type = (uint32_t)((msg >> ANS_RTKIT_OSLOG_V12_SHIFT) & ANS_RTKIT_TYPE_MASK);
+        if (v12_type == ANS_RTKIT_MSG_OSLOG_INIT) {
+            uint64_t ack = ((uint64_t)ANS_RTKIT_MSG_OSLOG_ACK) << ANS_RTKIT_OSLOG_V12_SHIFT;
+            if (!rtk_send_timeout(rtk, ep, ack, send_timeout_us, nonblocking)) {
+                return ANS_RTKIT_TIMEOUT;
+            }
+            return ANS_RTKIT_OK;
+        }
+        if (type == ANS_RTKIT_MSG_OSLOG_V11_INIT) {
+            uint64_t ack = ans_rtkit_pack_type(ANS_RTKIT_MSG_OSLOG_V11_ACK);
+            if (!rtk_send_timeout(rtk, ep, ack, send_timeout_us, nonblocking)) {
+                return ANS_RTKIT_TIMEOUT;
+            }
+            return ANS_RTKIT_OK;
         }
         return ANS_RTKIT_OK;
+    }
 
     default:
         rtk->stats.unknown_messages++;
@@ -375,13 +404,23 @@ bool ans_rtkit_attach_running(ans_rtkit_t *rtk, const ans_mmio_ops_t *ops, void 
     return true;
 }
 
-ans_rtkit_status_t ans_rtkit_service(ans_rtkit_t *rtk, uint32_t budget, ans_asc_msg_t *app_msg_out)
+static ans_rtkit_status_t rtk_service_internal(ans_rtkit_t *rtk, uint32_t budget,
+                                               ans_asc_msg_t *app_msg_out,
+                                               uint32_t send_timeout_us)
 {
     if (!rtk || !ans_mmio_ops_valid(rtk->ops)) {
         return ANS_RTKIT_INVALID;
     }
     if (rtk->crashed) {
         return ANS_RTKIT_CRASHED;
+    }
+
+    if (rtk->has_pending_tx) {
+        if (!ans_asc_send(rtk->ops, rtk->ctx, &rtk->pending_tx, send_timeout_us)) {
+            return ANS_RTKIT_TIMEOUT;
+        }
+        rtk->has_pending_tx = false;
+        rtk->stats.tx_messages++;
     }
 
     for (uint32_t i = 0; i < budget; i++) {
@@ -404,13 +443,24 @@ ans_rtkit_status_t ans_rtkit_service(ans_rtkit_t *rtk, uint32_t budget, ans_asc_
             return ANS_RTKIT_APP_MSG;
         }
 
-        ans_rtkit_status_t st = rtk_dispatch_sys_msg(rtk, ep, raw.msg0);
+        ans_rtkit_status_t st = rtk_dispatch_sys_msg(rtk, ep, raw.msg0, send_timeout_us);
         if (st != ANS_RTKIT_OK) {
             return st;
         }
     }
 
     return ANS_RTKIT_OK;
+}
+
+ans_rtkit_status_t ans_rtkit_service(ans_rtkit_t *rtk, uint32_t budget, ans_asc_msg_t *app_msg_out)
+{
+    return rtk_service_internal(rtk, budget, app_msg_out, RTKIT_SEND_TIMEOUT_US);
+}
+
+ans_rtkit_status_t ans_rtkit_service_noblock(ans_rtkit_t *rtk, uint32_t budget,
+                                             ans_asc_msg_t *app_msg_out)
+{
+    return rtk_service_internal(rtk, budget, app_msg_out, 0u);
 }
 
 ans_rtkit_status_t ans_rtkit_boot(ans_rtkit_t *rtk, uint32_t timeout_us)
@@ -488,7 +538,7 @@ ans_rtkit_status_t ans_rtkit_boot(ans_rtkit_t *rtk, uint32_t timeout_us)
         epmap_done = (raw.msg0 & ANS_RTKIT_EPMAP_DONE_BIT) != 0;
 
         rtk_record_epmap_chunk(rtk, base, bitmap);
-        if (!rtk_send_epmap_reply(rtk, base, epmap_done)) {
+        if (!rtk_send_epmap_reply(rtk, base, epmap_done, RTKIT_SEND_TIMEOUT_US)) {
             return ANS_RTKIT_TIMEOUT;
         }
     }
@@ -686,5 +736,7 @@ void ans_rtkit_teardown(ans_rtkit_t *rtk)
     rtk_free_buf(rtk, &rtk->ioreport);
     rtk_free_buf(rtk, &rtk->syslog);
     rtk_free_buf(rtk, &rtk->crashlog);
+    rtk->has_pending_tx = false;
+    ans_memzero(&rtk->pending_tx, sizeof(rtk->pending_tx));
     rtk->state = ANS_RTKIT_STATE_RESET;
 }

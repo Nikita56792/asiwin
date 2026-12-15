@@ -749,6 +749,7 @@ asi_status_t asi_hid_kbd_translate(asi_kbd_state_t *state,
         uint8_t synth_mods = 0u;
         bool    fn_esc_now = false;
         bool    cmd_mod    = (body[0] & ASI_HID_MOD_CMD_MASK) != 0u;
+        bool    shift_mod  = (body[0] & (ASI_HID_MOD_LSHIFT | ASI_HID_MOD_RSHIFT)) != 0u;
         bool    live_media;
         bool    repeat_allowed;
 
@@ -766,9 +767,14 @@ asi_status_t asi_hid_kbd_translate(asi_kbd_state_t *state,
                  * state so releasing Fn mid-hold (or toggling Fn+Esc mid-hold) never fires
                  * a spurious key or leaves a synthesized modifier (Win+Tab/Win+S) stuck.
                  * In Mac Media default mode (FnMode=1), exclude Ctrl/Alt/Win chords (0xDD)
-                 * so Windows shortcuts like Ctrl+F5 and Alt+F4 pass through as raw F-keys. */
+                 * so Windows shortcuts like Ctrl+F5 and Alt+F4 pass through as raw F-keys,
+                 * and exclude Shift+F3 / Shift+F4 from Win+Tab / Win+S media hijack. */
                 bool use_fn    = fn_held;
                 bool use_media = state->fn_media_default ? (!cmd_mod && !fn_held) : fn_held;
+                if (use_media && shift_mod &&
+                    (raw_k == ASI_HID_KEY_F3 || raw_k == ASI_HID_KEY_F4)) {
+                    use_media = false;
+                }
                 for (size_t p = 0u; p < ASI_KBD_MAX_KEYS; ++p) {
                     if (state->prev_raw_keys[p] == raw_k) {
                         use_fn    = state->prev_raw_fn[p];
@@ -1701,6 +1707,28 @@ asi_status_t asi_mt_tracker_update(asi_mt_tracker_t *tracker,
         }
     }
 
+    /* Promote previously suppressed active contacts whenever a Windows PTP Contact ID
+     * is free in this frame (fixes 5-finger PTP starvation when a 6th finger waits
+     * for one of the 5 admitted contacts to lift, without ever reusing a lifting ID
+     * in the same HID report). */
+    for (uint8_t k = 0u; k < ASI_APPLE_MT_MAX_CONTACTS; ++k) {
+        asi_mt_slot_t *s = &tracker->slots[k];
+        if (!s->active || s->admitted) {
+            continue;
+        }
+        for (uint8_t step = 0u; step < ASI_PTP_MAX_CONTACTS; ++step) {
+            uint8_t id = (uint8_t)((tracker->next_windows_id + step) % ASI_PTP_MAX_CONTACTS);
+            if (id_free[id]) {
+                id_free[id] = false;
+                s->admitted = true;
+                s->windows_id = id;
+                tracker->next_windows_id = (uint8_t)((id + 1u) % ASI_PTP_MAX_CONTACTS);
+                ptp_append(out, true, s->confident, id, s->x, s->y);
+                break;
+            }
+        }
+    }
+
     /* Admit new contacts up to 5 Windows PTP contact IDs */
     for (uint8_t i = 0u; i < frame->count; ++i) {
         asi_mt_slot_t *s = NULL;
@@ -2123,6 +2151,23 @@ void asi_mtp75_init(asi_mtp75_state_t *state)
     state->natural_scroll       = true;
     state->tap_to_click_enabled = true;
     state->corner_right_click   = false;
+    state->min_x                = -6400;
+    state->max_x                =  6400;
+    state->min_y                =  -200;
+    state->max_y                =  7500;
+}
+
+void asi_mtp75_set_bounds(asi_mtp75_state_t *state,
+                          int32_t min_x, int32_t max_x,
+                          int32_t min_y, int32_t max_y)
+{
+    if (!state || max_x <= min_x || max_y <= min_y) {
+        return;
+    }
+    state->min_x = min_x;
+    state->max_x = max_x;
+    state->min_y = min_y;
+    state->max_y = max_y;
 }
 
 asi_status_t asi_mtp75_process(asi_mtp75_state_t *state,
@@ -2217,12 +2262,21 @@ asi_status_t asi_mtp75_process(asi_mtp75_state_t *state,
 
     /* Physical click latching: 1F -> Left, 2F -> Right, 3F+ -> Middle */
     if (raw_click && !state->prev_raw_click) {
+        int32_t span_x = state->max_x - state->min_x;
+        int32_t span_y = state->max_y - state->min_y;
+        int32_t right_x_thresh = (span_x > 0)
+                                     ? (state->min_x + (int32_t)(((int64_t)span_x * 5LL) / 8LL))
+                                     : 1800;
+        int32_t bottom_y_thresh = (span_y > 0)
+                                      ? (state->min_y + (span_y / 4))
+                                      : -1500;
         if (active_cnt >= 3u) {
             state->latched_click_btn = ASI_MTP75_BTN_MIDDLE;
         } else if (active_cnt == 2u) {
             state->latched_click_btn = ASI_MTP75_BTN_RIGHT;
         } else if (state->corner_right_click && active_cnt == 1u &&
-                   cur_x > 1800 && cur_y < -1500) {
+                   (int32_t)cur_x > right_x_thresh &&
+                   (int32_t)cur_y < bottom_y_thresh) {
             state->latched_click_btn = ASI_MTP75_BTN_RIGHT;
         } else {
             state->latched_click_btn = ASI_MTP75_BTN_LEFT;

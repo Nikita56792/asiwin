@@ -3025,6 +3025,9 @@ apple_media_status_t apple_avd_handle_irq(apple_avd_engine_t *avd, uint32_t *out
             e->failed    = true;
             e->completed = true;
             avd->completed_fence = e->fence;
+            if (e->fence > avd->last_failed_fence) {
+                avd->last_failed_fence = e->fence;
+            }
             avd->tail = (avd->tail + 1u) % APPLE_AVD_RING_DEPTH;
             avd->in_flight--;
         }
@@ -3078,6 +3081,16 @@ apple_media_status_t apple_avd_check_fence(const apple_avd_engine_t *avd,
         return APPLE_MEDIA_ERR_INVALID_ARG;
     }
     *out_signaled = (avd->completed_fence >= fence);
+    if (*out_signaled) {
+        for (uint32_t i = 0u; i < APPLE_AVD_RING_DEPTH; ++i) {
+            if (avd->ring[i].fence == fence && avd->ring[i].failed) {
+                return APPLE_MEDIA_ERR_HW_FAULT;
+            }
+        }
+        if (avd->last_failed_fence >= fence && avd->state == APPLE_AVD_STATE_FAULTED) {
+            return APPLE_MEDIA_ERR_HW_FAULT;
+        }
+    }
     return APPLE_MEDIA_OK;
 }
 
@@ -3118,6 +3131,9 @@ apple_media_status_t apple_avd_recover(apple_avd_engine_t *avd)
         e->completed = true;
         if (e->fence > avd->completed_fence) {
             avd->completed_fence = e->fence;
+        }
+        if (e->fence > avd->last_failed_fence) {
+            avd->last_failed_fence = e->fence;
         }
         avd->tail = (avd->tail + 1u) % APPLE_AVD_RING_DEPTH;
         avd->in_flight--;

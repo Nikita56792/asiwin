@@ -622,6 +622,7 @@ typedef struct apple_avd_engine {
     uint32_t                         in_flight;
     uint64_t                         next_fence;
     uint64_t                         completed_fence;
+    uint64_t                         last_failed_fence;
     uint32_t                         consec_resets;
     uint64_t                         frames_submitted;
     uint64_t                         frames_completed;

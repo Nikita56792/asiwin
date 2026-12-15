@@ -1084,24 +1084,28 @@ static void test_full_h14_ane_bringup_submit_irq_fence_watchdog_d3(void)
     m.tm_completed_tag = 2u;
     m.tm_irq_status    = ANE_TM_IRQ_TASK_DONE;
     uint32_t done_cnt = 0u;
+    /* DIRQL ISR must ack & mask level-triggered IRQ before DPC runs */
+    CHECK(apple_ane_hw_ack_and_mask_irq(&hw) == true);
+    CHECK(m.tm_irq_status == 0u);
+    CHECK(m.tm_irq_mask == 0u);
     CHECK(apple_ane_hw_handle_irq(&hw, 1020ULL, &done_cnt) == APPLE_ANE_OK);
     CHECK(done_cnt == 2u);
     CHECK(hw.in_flight == 0u);
     CHECK(apple_ane_hw_is_fence_signaled(&hw, fence1));
     CHECK(apple_ane_hw_is_fence_signaled(&hw, fence2));
     CHECK(m.tm_irq_status == 0u); /* Cleared! */
+    CHECK(m.tm_irq_mask == ANE_TM_IRQ_ALL); /* Unmasked after DPC! */
 
-    /* 5. D0 -> D3 0 mW idle gating (child-first ANE_CPU -> ANE_SYS -> MMX) & auto-wake! */
+    /* 5. D0 -> D3 idle gating (child-first ANE_CPU -> ANE_SYS; shared MMX 0x05D stays ON!) */
     m.pmgr_seq_len = 0u;
     CHECK(apple_ane_hw_maybe_idle_d3(&hw, 2500ULL) == APPLE_ANE_OK);
     CHECK(hw.state == APPLE_ANE_STATE_RUNNING); /* Only 1480 ms elapsed < 2000 ms */
     CHECK(apple_ane_hw_maybe_idle_d3(&hw, 3100ULL) == APPLE_ANE_OK);
     CHECK(hw.state == APPLE_ANE_STATE_IDLE_D3);
     CHECK(hw.d3_idle_entries == 1u);
-    CHECK(m.pmgr_seq_len == 3u);
+    CHECK(m.pmgr_seq_len == 2u);
     CHECK(m.pmgr_seq_log[0] == 0xC008u && m.pmgr_seq_on[0] == false); /* ANE_CPU off first */
-    CHECK(m.pmgr_seq_log[1] == 0x04A8u && m.pmgr_seq_on[1] == false); /* ANE_SYS off second */
-    CHECK(m.pmgr_seq_log[2] == 0x0368u && m.pmgr_seq_on[2] == false); /* MMX off last */
+    CHECK(m.pmgr_seq_log[1] == 0x04A8u && m.pmgr_seq_on[1] == false); /* ANE_SYS off second; MMX kept active */
 
     /* Submitting a new task while in IDLE_D3 transparently wakes back to D0 & preserves DART! */
     uint64_t fence3 = 0ULL;
@@ -1119,6 +1123,14 @@ static void test_full_h14_ane_bringup_submit_irq_fence_watchdog_d3(void)
     m.tm_irq_status     = ANE_TM_IRQ_DART_FAULT;
     CHECK(apple_ane_hw_handle_irq(&hw, 3510ULL, &done_cnt) == APPLE_ANE_ERR_DART_FAULT);
     CHECK(hw.dart.fault_count == 1u && hw.tasks_failed == 1u && hw.in_flight == 0u);
+    CHECK(hw.last_failed_fence == fence3);
+    {
+        /* Verify M4 T8132 upper engine aperture (BAR6 = 0x501850000+0x7B0000) matches cleanly */
+        const apple_ane_soc_profile_t *m4p = apple_ane_soc_find_by_id(APPLE_ANE_SOC_T8132);
+        uint32_t ub = 99u;
+        CHECK(m4p != NULL && apple_ane_soc_match_bar(m4p, 0x0501850000ULL, 0x007B0000u, &ub));
+        CHECK(ub == APPLE_ANE_BANK_ENGINE_UPPER);
+    }
 
     /* 6. Watchdog timeout recovery & 5-reset storm guard -> FAULTED */
     uint64_t t = 4000ULL;

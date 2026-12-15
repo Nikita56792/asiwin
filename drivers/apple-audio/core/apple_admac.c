@@ -87,11 +87,14 @@ apple_aud_status_t apple_admac_configure_cyclic(apple_admac_t *admac,
         return APPLE_AUD_ERR_BUSY;
     }
 
-    /* Enforce strict 16 KiB DMA alignment for Apple Silicon ADMAC / DART */
+    /* Enforce strict 16 KiB base IOVA alignment for Apple Silicon ADMAC / DART.
+     * The logical cyclic ring size only needs 64-byte burst alignment and an exact
+     * multiple of period_size (the backing contiguous DMA allocation stays 16 KiB-aligned
+     * so we avoid forcing 753 KiB lcm(period, 16 KiB) rings on 480-frame packets). */
     if (buf_iova == 0ULL || (buf_iova & (APPLE_AUDIO_PAGE_SIZE - 1U)) != 0ULL) {
         return APPLE_AUD_ERR_ALIGNMENT;
     }
-    if (buf_size == 0U || (buf_size & (APPLE_AUDIO_PAGE_SIZE - 1U)) != 0U) {
+    if (buf_size == 0U || (buf_size & 63U) != 0U) {
         return APPLE_AUD_ERR_ALIGNMENT;
     }
     if (buf_iova > (UINT64_MAX - (uint64_t)buf_size)) {
@@ -198,11 +201,12 @@ apple_aud_status_t apple_admac_configure_aop_rx(apple_admac_t *admac,
         return APPLE_AUD_ERR_BUSY;
     }
 
-    /* Enforce strict 16 KiB Apple Silicon ADMAC / DART alignment */
+    /* Enforce strict 16 KiB base IOVA alignment for Apple Silicon ADMAC / DART;
+     * logical ring size requires 64-byte alignment and exact multiple of period_size. */
     if (buf_iova == 0ULL || (buf_iova & (APPLE_AUDIO_PAGE_SIZE - 1U)) != 0ULL) {
         return APPLE_AUD_ERR_ALIGNMENT;
     }
-    if (buf_size == 0U || (buf_size & (APPLE_AUDIO_PAGE_SIZE - 1U)) != 0U) {
+    if (buf_size == 0U || (buf_size & 63U) != 0U) {
         return APPLE_AUD_ERR_ALIGNMENT;
     }
     if (buf_iova > (UINT64_MAX - (uint64_t)buf_size)) {
@@ -427,10 +431,12 @@ apple_aud_status_t apple_admac_shutdown(apple_admac_t *admac) {
             }
             admac_reset_hw_rings(admac, ADMAC_DIR_RX, ch);
         }
+        admac->tx[ch].configured = false;
         admac->tx[ch].running = false;
         admac->tx[ch].in_flight = 0U;
         admac->tx[ch].submitted_offset = 0U;
         admac->tx[ch].completed_offset = 0U;
+        admac->rx[ch].configured = false;
         admac->rx[ch].running = false;
         admac->rx[ch].in_flight = 0U;
         admac->rx[ch].submitted_offset = 0U;
@@ -492,8 +498,16 @@ static uint32_t admac_drain_reports(apple_admac_t *admac,
     /* Refill cyclic descriptors while channel is running */
     if (c->running) {
         /* If HW DESC_RING is EMPTY, at most 1 descriptor can still be executing in HW.
-         * Reconciling stale in_flight > 1 guarantees submit_next can never deadlock! */
+         * Reconciling stale in_flight > 1 guarantees submit_next can never deadlock,
+         * and advancing completed_offset / total_bytes_completed by the dropped periods
+         * preserves the exact ring invariant:
+         *   (completed_offset + in_flight * period_size) % buf_size == submitted_offset. */
         if ((desc_stat & ADMAC_RING_EMPTY) != 0U && c->in_flight > 1U) {
+            uint32_t dropped = c->in_flight - 1U;
+            uint64_t advance_bytes = (uint64_t)dropped * (uint64_t)c->period_size;
+            c->completed_offset = (uint32_t)(((uint64_t)c->completed_offset + advance_bytes) %
+                                             (uint64_t)c->buf_size);
+            c->total_bytes_completed += advance_bytes;
             c->in_flight = 1U;
             c->xrun_count += 1U;
         }

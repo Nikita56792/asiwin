@@ -815,11 +815,17 @@ brcm_status_t brcm_fw_upload_and_boot_ex(brcm_device_t           *dev,
         }
     }
 
-    /* 2b. Apply verified in-TCM firmware quirk patches (e.g. wlc_sup NULL check) */
-    uint32_t applied_quirks = brcm_fw_apply_quirk_patches(dev,
-                                                          fw_bar2_off,
-                                                          fw->payload,
-                                                          fw->payload_len);
+    /* 2b. Apply verified in-TCM firmware quirk patches (e.g. wlc_sup NULL check).
+     * NEVER mutate firmware TCM bytes when an Apple secure-boot .sig signature is
+     * present (BCM4388+ ROM verifies cryptographic signature over the FW image). */
+    bool has_sig = (sig_data != NULL && sig_len > 0U);
+    uint32_t applied_quirks = 0U;
+    if (!has_sig) {
+        applied_quirks = brcm_fw_apply_quirk_patches(dev,
+                                                     fw_bar2_off,
+                                                     fw->payload,
+                                                     fw->payload_len);
+    }
 
     /* 3. Clear RAM top-4 and upload NVRAM blob at BAR2 + rambase + ramsize - nvram_len */
     dev->ops->bar2_write32(dev->ops_ctx, shared_ptr_off, 0U);
@@ -833,7 +839,6 @@ brcm_status_t brcm_fw_upload_and_boot_ex(brcm_device_t           *dev,
      *     reverse-TLVs, zero unused TCM, and set skip_reset_vector = true so ROM boots it.
      */
     uint32_t footer_addr = nvram_bar2_off;
-    bool has_sig = (sig_data != NULL && sig_len > 0U);
     if (dev->profile->chip_id == BRCM_CHIP_ID_4378 ||
         dev->profile->chip_id == BRCM_CHIP_ID_4387 ||
         dev->profile->chip_id == BRCM_CHIP_ID_4388) {

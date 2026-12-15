@@ -1358,15 +1358,19 @@ apple_ane_status_t apple_ane_hw_enter_idle_d3(apple_ane_hw_t *hw)
         hw->state == APPLE_ANE_STATE_IDLE_D3) {
         return APPLE_ANE_OK;
     }
-    if (hw->state != APPLE_ANE_STATE_RUNNING && hw->state != APPLE_ANE_STATE_TQ_READY) {
+    if (hw->state != APPLE_ANE_STATE_RUNNING &&
+        hw->state != APPLE_ANE_STATE_TQ_READY &&
+        hw->state != APPLE_ANE_STATE_DART_READY) {
         return APPLE_ANE_ERR_STATE;
     }
     if (hw->in_flight > 0u) {
         return APPLE_ANE_ERR_BUSY;
     }
 
-    /* Quiesce TQ + mask IRQs before power-gating ANE domains to 0 mW */
-    aane_tq_quiesce_hw(hw);
+    /* Quiesce TQ + mask IRQs only when H13/H14 TQ is live (never touch +0x20000 on M4 DART_READY) */
+    if (hw->state == APPLE_ANE_STATE_RUNNING || hw->state == APPLE_ANE_STATE_TQ_READY) {
+        aane_tq_quiesce_hw(hw);
+    }
 
     if (hw->allow_pmgr_power &&
         (hw->bars_mapped_mask & APPLE_ANE_BANK_BIT(APPLE_ANE_BANK_PMGR)) != 0u) {
@@ -1420,6 +1424,21 @@ apple_ane_status_t apple_ane_hw_exit_idle_d0(apple_ane_hw_t *hw, uint64_t now_ms
     st = apple_ane_dart_restore_hw(&hw->dart);
     if (st != APPLE_ANE_OK) {
         return st;
+    }
+
+    /* Mirror apple_ane_hw_bringup() M4 H16 safety guard: NEVER touch H13/H14 +0x20000
+     * or RTKit mailbox on EL2-managed M4 H16 wake (prevents dfsc=0x10 External Abort!). */
+    if (hw->soc->ane_gen == APPLE_ANE_GEN_H16 && hw->el2_hw_ready &&
+        (hw->bars_mapped_mask & APPLE_ANE_BANK_BIT(APPLE_ANE_BANK_PMGR)) == 0u) {
+        uint32_t h16_id = aane_r32(&hw->mmio, APPLE_ANE_BANK_ENGINE, 0x0000u);
+        if (h16_id == 0xFFFFFFFFu) {
+            hw->state = APPLE_ANE_STATE_HW_GATED;
+            return APPLE_ANE_ERR_HW_GATED;
+        }
+        hw->hw_tm_info       = h16_id;
+        hw->last_activity_ms = now_ms;
+        hw->state            = APPLE_ANE_STATE_DART_READY;
+        return APPLE_ANE_OK;
     }
 
     /* Re-verify RTKit / preloaded firmware handshake */
@@ -1715,13 +1734,38 @@ apple_ane_status_t apple_ane_hw_submit_task(apple_ane_hw_t *hw,
     return APPLE_ANE_OK;
 }
 
+bool apple_ane_hw_ack_and_mask_irq(apple_ane_hw_t *hw)
+{
+    uint32_t irq_stat;
+
+    if (hw == NULL) {
+        return false;
+    }
+    if (hw->state != APPLE_ANE_STATE_RUNNING && hw->state != APPLE_ANE_STATE_TQ_READY) {
+        return false;
+    }
+    irq_stat = aane_r32(&hw->mmio, APPLE_ANE_BANK_ENGINE, ANE_REG_TM_IRQ_STATUS);
+    if (irq_stat == 0u || irq_stat == 0xFFFFFFFFu) {
+        return false;
+    }
+    /* W1C clear + mask at DIRQL before returning TRUE so level-triggered SPI 722
+     * deasserts immediately and cannot enter an infinite DIRQL interrupt storm. */
+    aane_w32(&hw->mmio, APPLE_ANE_BANK_ENGINE, ANE_REG_TM_IRQ_CLEAR, irq_stat & ANE_TM_IRQ_ALL);
+    aane_w32(&hw->mmio, APPLE_ANE_BANK_ENGINE, ANE_REG_TM_IRQ_MASK, 0u);
+    hw->pending_irq_stat |= (irq_stat & ANE_TM_IRQ_ALL);
+    return true;
+}
+
 apple_ane_status_t apple_ane_hw_handle_irq(apple_ane_hw_t *hw,
                                            uint64_t now_ms,
                                            uint32_t *completed_count_out)
 {
+    uint32_t irq_raw;
+    uint32_t irq_hw;
     uint32_t irq_stat;
     uint32_t completed = 0u;
     bool dart_fault;
+    apple_ane_status_t ret = APPLE_ANE_OK;
 
     if (hw == NULL) {
         return APPLE_ANE_ERR_INVALID_ARG;
@@ -1730,19 +1774,26 @@ apple_ane_status_t apple_ane_hw_handle_irq(apple_ane_hw_t *hw,
         *completed_count_out = 0u;
     }
     if (hw->state != APPLE_ANE_STATE_RUNNING && hw->state != APPLE_ANE_STATE_TQ_READY) {
+        hw->pending_irq_stat = 0u;
         return APPLE_ANE_OK;
     }
 
-    irq_stat = aane_r32(&hw->mmio, APPLE_ANE_BANK_ENGINE, ANE_REG_TM_IRQ_STATUS);
-    if (irq_stat == 0u) {
-        return APPLE_ANE_OK;
-    }
-    if (irq_stat == 0xFFFFFFFFu) {
+    irq_raw = aane_r32(&hw->mmio, APPLE_ANE_BANK_ENGINE, ANE_REG_TM_IRQ_STATUS);
+    if (irq_raw == 0xFFFFFFFFu) {
+        hw->pending_irq_stat = 0u;
         return APPLE_ANE_ERR_HW_FAULT;
     }
+    irq_hw = irq_raw & ANE_TM_IRQ_ALL;
+    if (irq_hw != 0u) {
+        aane_w32(&hw->mmio, APPLE_ANE_BANK_ENGINE, ANE_REG_TM_IRQ_CLEAR, irq_hw);
+    }
+    irq_stat = hw->pending_irq_stat | irq_hw;
+    hw->pending_irq_stat = 0u;
+    if (irq_stat == 0u) {
+        aane_w32(&hw->mmio, APPLE_ANE_BANK_ENGINE, ANE_REG_TM_IRQ_MASK, ANE_TM_IRQ_ALL);
+        return APPLE_ANE_OK;
+    }
 
-    /* Acknowledge pending IRQ bits */
-    aane_w32(&hw->mmio, APPLE_ANE_BANK_ENGINE, ANE_REG_TM_IRQ_CLEAR, irq_stat & ANE_TM_IRQ_ALL);
     hw->irqs_serviced++;
     hw->last_activity_ms = now_ms;
 
@@ -1760,19 +1811,17 @@ apple_ane_status_t apple_ane_hw_handle_irq(apple_ane_hw_t *hw,
                 if (slot->fence_value > hw->completed_fence) {
                     hw->completed_fence = slot->fence_value;
                 }
+                if (slot->fence_value > hw->last_failed_fence) {
+                    hw->last_failed_fence = slot->fence_value;
+                }
                 hw->ring_head = (hw->ring_head + 1u) % APPLE_ANE_RING_DEPTH;
                 hw->in_flight--;
                 hw->tasks_failed++;
                 completed++;
             }
         }
-        if (completed_count_out != NULL) {
-            *completed_count_out = completed;
-        }
-        return dart_fault ? APPLE_ANE_ERR_DART_FAULT : APPLE_ANE_ERR_HW_FAULT;
-    }
-
-    if ((irq_stat & ANE_TM_IRQ_TASK_DONE) != 0u && hw->in_flight > 0u) {
+        ret = dart_fault ? APPLE_ANE_ERR_DART_FAULT : APPLE_ANE_ERR_HW_FAULT;
+    } else if ((irq_stat & ANE_TM_IRQ_TASK_DONE) != 0u && hw->in_flight > 0u) {
         uint32_t done_tag = aane_r32(&hw->mmio, APPLE_ANE_BANK_ENGINE, ANE_REG_TM_COMPLETED_TAG);
         while (hw->in_flight > 0u) {
             apple_ane_ring_slot_t *slot = &hw->ring[hw->ring_head % APPLE_ANE_RING_DEPTH];
@@ -1795,10 +1844,13 @@ apple_ane_status_t apple_ane_hw_handle_irq(apple_ane_hw_t *hw,
         }
     }
 
+    if (hw->state == APPLE_ANE_STATE_RUNNING || hw->state == APPLE_ANE_STATE_TQ_READY) {
+        aane_w32(&hw->mmio, APPLE_ANE_BANK_ENGINE, ANE_REG_TM_IRQ_MASK, ANE_TM_IRQ_ALL);
+    }
     if (completed_count_out != NULL) {
         *completed_count_out = completed;
     }
-    return APPLE_ANE_OK;
+    return ret;
 }
 
 apple_ane_status_t apple_ane_hw_check_watchdog(apple_ane_hw_t *hw,
@@ -1833,6 +1885,9 @@ apple_ane_status_t apple_ane_hw_check_watchdog(apple_ane_hw_t *hw,
             slot->in_use = false;
             if (slot->fence_value > hw->completed_fence) {
                 hw->completed_fence = slot->fence_value;
+            }
+            if (slot->fence_value > hw->last_failed_fence) {
+                hw->last_failed_fence = slot->fence_value;
             }
             hw->tasks_failed++;
         }

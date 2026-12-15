@@ -80,8 +80,8 @@ extern "C" {
 #define BRCM_BT_RTI_TIMEOUT_MS          1000U
 #define BRCM_BT_CTRL_TIMEOUT_MS         1000U
 
-/* Completion ring intmod_delay / unk / intmod_bytes (exact hci_bcm4377.c) */
-#define BRCM_BT_COMP_INTMOD_DELAY_HCI   1000U
+/* Completion ring intmod_delay / unk / intmod_bytes (250 us for low-latency gaming BT) */
+#define BRCM_BT_COMP_INTMOD_DELAY_HCI   250U
 #define BRCM_BT_COMP_INTMOD_BYTES_DEF   0xFFFFFFFFU
 #define BRCM_BT_COMP_UNK_DEF            0xFFFFFFFFU
 
@@ -256,7 +256,7 @@ typedef enum brcm_bt_comp_ring_id {
 /* Internal software demux queue capacities for EVENT_HCI_ACL & EVENT_SCO */
 #define BRCM_BT_EVT_Q_DEPTH             128U
 #define BRCM_BT_ACL_Q_DEPTH             128U
-#define BRCM_BT_SCO_Q_DEPTH             16U
+#define BRCM_BT_SCO_Q_DEPTH             64U
 
 typedef enum brcm_bt_state {
     BRCM_BT_STATE_UNINIT        = 0,
@@ -368,6 +368,7 @@ typedef struct brcm_bt_pcie {
     uint32_t             evt_drops;
     uint32_t             evt_evictions;
     uint32_t             acl_drops;
+    uint32_t             sco_drops;
     uint32_t             le_coded_stripped;
     uint32_t             mws_cmd_stripped;
     uint32_t             le_ext_adv_fixups;

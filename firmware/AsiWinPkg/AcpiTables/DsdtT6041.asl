@@ -29,16 +29,21 @@ DefinitionBlock ("DSDT.aml", "DSDT", 2, "APPLE", "T604116C", 0x6041)
         Name (CPPF, 0x43505031)
         Method (_OSC, 4, Serialized)
         {
+            If (SizeOf (Arg3) < 8)
+            {
+                Return (Arg3)
+            }
             CreateDWordField (Arg3, 0, CDW1)
+            CreateDWordField (Arg3, 4, CDW2)
             If (Arg0 == ToUUID ("0811B06E-4A27-44F9-8D60-3CBBC22E7B48"))
             {
+                CDW1 &= 0xFFFFFFE1
                 If (Arg1 != 1)
                 {
                     CDW1 |= 0x08
                 }
-                ElseIf (SizeOf (Arg3) >= 8)
+                Else
                 {
-                    CreateDWordField (Arg3, 4, CDW2)
                     Local0 = CDW2
                     CDW2 &= 0xFFFFFEFF
                     If (CPPF != 0x43505031)
@@ -48,6 +53,15 @@ DefinitionBlock ("DSDT.aml", "DSDT", 2, "APPLE", "T604116C", 0x6041)
                     If (Local0 != CDW2)
                     {
                         CDW1 |= 0x10
+                    }
+                    If (SizeOf (Arg3) >= 12)
+                    {
+                        CreateDWordField (Arg3, 8, CDW3)
+                        If (CDW3 != 0)
+                        {
+                            CDW1 |= 0x10
+                            CDW3 = 0
+                        }
                     }
                 }
             }
@@ -118,7 +132,7 @@ DefinitionBlock ("DSDT.aml", "DSDT", 2, "APPLE", "T604116C", 0x6041)
                         ResourceTemplate () { Register (SystemMemory, 0x20, 0x00, 0x00000000F400902C, 0x03) },
                         ResourceTemplate () { Register (SystemMemory, 0x00, 0x00, 0x0000000000000000, ) },
                         ResourceTemplate () { Register (SystemMemory, 0x00, 0x00, 0x0000000000000000, ) },
-                        ResourceTemplate () { Register (SystemMemory, 0x00, 0x00, 0x0000000000000000, ) },
+                        0,
                         ResourceTemplate () { Register (SystemMemory, 0x40, 0x00, 0x00000000F4009008, 0x04) },
                         ResourceTemplate () { Register (SystemMemory, 0x40, 0x00, 0x00000000F4009010, 0x04) },
                         ResourceTemplate () { Register (SystemMemory, 0x20, 0x00, 0x00000000F4009034, 0x03) },
@@ -129,6 +143,17 @@ DefinitionBlock ("DSDT.aml", "DSDT", 2, "APPLE", "T604116C", 0x6041)
                         2890,
                         700,
                         2890
+                    })
+                    Name (_PSD, Package (0x01)
+                    {
+                        Package (0x05)
+                        {
+                            5,
+                            0,
+                            0,
+                            0xFE,
+                            4
+                        }
                     })
                 }
                 Device (CPU1)
@@ -182,7 +207,7 @@ DefinitionBlock ("DSDT.aml", "DSDT", 2, "APPLE", "T604116C", 0x6041)
                         ResourceTemplate () { Register (SystemMemory, 0x20, 0x00, 0x00000000F400906C, 0x03) },
                         ResourceTemplate () { Register (SystemMemory, 0x00, 0x00, 0x0000000000000000, ) },
                         ResourceTemplate () { Register (SystemMemory, 0x00, 0x00, 0x0000000000000000, ) },
-                        ResourceTemplate () { Register (SystemMemory, 0x00, 0x00, 0x0000000000000000, ) },
+                        0,
                         ResourceTemplate () { Register (SystemMemory, 0x40, 0x00, 0x00000000F4009048, 0x04) },
                         ResourceTemplate () { Register (SystemMemory, 0x40, 0x00, 0x00000000F4009050, 0x04) },
                         ResourceTemplate () { Register (SystemMemory, 0x20, 0x00, 0x00000000F4009074, 0x03) },
@@ -193,6 +218,17 @@ DefinitionBlock ("DSDT.aml", "DSDT", 2, "APPLE", "T604116C", 0x6041)
                         2890,
                         700,
                         2890
+                    })
+                    Name (_PSD, Package (0x01)
+                    {
+                        Package (0x05)
+                        {
+                            5,
+                            0,
+                            0,
+                            0xFE,
+                            4
+                        }
                     })
                 }
                 Device (CPU2)
@@ -246,7 +282,7 @@ DefinitionBlock ("DSDT.aml", "DSDT", 2, "APPLE", "T604116C", 0x6041)
                         ResourceTemplate () { Register (SystemMemory, 0x20, 0x00, 0x00000000F40090AC, 0x03) },
                         ResourceTemplate () { Register (SystemMemory, 0x00, 0x00, 0x0000000000000000, ) },
                         ResourceTemplate () { Register (SystemMemory, 0x00, 0x00, 0x0000000000000000, ) },
-                        ResourceTemplate () { Register (SystemMemory, 0x00, 0x00, 0x0000000000000000, ) },
+                        0,
                         ResourceTemplate () { Register (SystemMemory, 0x40, 0x00, 0x00000000F4009088, 0x04) },
                         ResourceTemplate () { Register (SystemMemory, 0x40, 0x00, 0x00000000F4009090, 0x04) },
                         ResourceTemplate () { Register (SystemMemory, 0x20, 0x00, 0x00000000F40090B4, 0x03) },
@@ -257,6 +293,17 @@ DefinitionBlock ("DSDT.aml", "DSDT", 2, "APPLE", "T604116C", 0x6041)
                         2890,
                         700,
                         2890
+                    })
+                    Name (_PSD, Package (0x01)
+                    {
+                        Package (0x05)
+                        {
+                            5,
+                            0,
+                            0,
+                            0xFE,
+                            4
+                        }
                     })
                 }
                 Device (CPU3)
@@ -310,7 +357,7 @@ DefinitionBlock ("DSDT.aml", "DSDT", 2, "APPLE", "T604116C", 0x6041)
                         ResourceTemplate () { Register (SystemMemory, 0x20, 0x00, 0x00000000F40090EC, 0x03) },
                         ResourceTemplate () { Register (SystemMemory, 0x00, 0x00, 0x0000000000000000, ) },
                         ResourceTemplate () { Register (SystemMemory, 0x00, 0x00, 0x0000000000000000, ) },
-                        ResourceTemplate () { Register (SystemMemory, 0x00, 0x00, 0x0000000000000000, ) },
+                        0,
                         ResourceTemplate () { Register (SystemMemory, 0x40, 0x00, 0x00000000F40090C8, 0x04) },
                         ResourceTemplate () { Register (SystemMemory, 0x40, 0x00, 0x00000000F40090D0, 0x04) },
                         ResourceTemplate () { Register (SystemMemory, 0x20, 0x00, 0x00000000F40090F4, 0x03) },
@@ -321,6 +368,17 @@ DefinitionBlock ("DSDT.aml", "DSDT", 2, "APPLE", "T604116C", 0x6041)
                         2890,
                         700,
                         2890
+                    })
+                    Name (_PSD, Package (0x01)
+                    {
+                        Package (0x05)
+                        {
+                            5,
+                            0,
+                            0,
+                            0xFE,
+                            4
+                        }
                     })
                 }
             }
@@ -379,7 +437,7 @@ DefinitionBlock ("DSDT.aml", "DSDT", 2, "APPLE", "T604116C", 0x6041)
                         ResourceTemplate () { Register (SystemMemory, 0x20, 0x00, 0x00000000F400912C, 0x03) },
                         ResourceTemplate () { Register (SystemMemory, 0x00, 0x00, 0x0000000000000000, ) },
                         ResourceTemplate () { Register (SystemMemory, 0x00, 0x00, 0x0000000000000000, ) },
-                        ResourceTemplate () { Register (SystemMemory, 0x00, 0x00, 0x0000000000000000, ) },
+                        0,
                         ResourceTemplate () { Register (SystemMemory, 0x40, 0x00, 0x00000000F4009108, 0x04) },
                         ResourceTemplate () { Register (SystemMemory, 0x40, 0x00, 0x00000000F4009110, 0x04) },
                         ResourceTemplate () { Register (SystemMemory, 0x20, 0x00, 0x00000000F4009134, 0x03) },
@@ -390,6 +448,17 @@ DefinitionBlock ("DSDT.aml", "DSDT", 2, "APPLE", "T604116C", 0x6041)
                         2890,
                         700,
                         2890
+                    })
+                    Name (_PSD, Package (0x01)
+                    {
+                        Package (0x05)
+                        {
+                            5,
+                            0,
+                            1,
+                            0xFE,
+                            6
+                        }
                     })
                 }
                 Device (CPU5)
@@ -443,7 +512,7 @@ DefinitionBlock ("DSDT.aml", "DSDT", 2, "APPLE", "T604116C", 0x6041)
                         ResourceTemplate () { Register (SystemMemory, 0x20, 0x00, 0x00000000F400916C, 0x03) },
                         ResourceTemplate () { Register (SystemMemory, 0x00, 0x00, 0x0000000000000000, ) },
                         ResourceTemplate () { Register (SystemMemory, 0x00, 0x00, 0x0000000000000000, ) },
-                        ResourceTemplate () { Register (SystemMemory, 0x00, 0x00, 0x0000000000000000, ) },
+                        0,
                         ResourceTemplate () { Register (SystemMemory, 0x40, 0x00, 0x00000000F4009148, 0x04) },
                         ResourceTemplate () { Register (SystemMemory, 0x40, 0x00, 0x00000000F4009150, 0x04) },
                         ResourceTemplate () { Register (SystemMemory, 0x20, 0x00, 0x00000000F4009174, 0x03) },
@@ -454,6 +523,17 @@ DefinitionBlock ("DSDT.aml", "DSDT", 2, "APPLE", "T604116C", 0x6041)
                         2890,
                         700,
                         2890
+                    })
+                    Name (_PSD, Package (0x01)
+                    {
+                        Package (0x05)
+                        {
+                            5,
+                            0,
+                            1,
+                            0xFE,
+                            6
+                        }
                     })
                 }
                 Device (CPU6)
@@ -507,7 +587,7 @@ DefinitionBlock ("DSDT.aml", "DSDT", 2, "APPLE", "T604116C", 0x6041)
                         ResourceTemplate () { Register (SystemMemory, 0x20, 0x00, 0x00000000F40091AC, 0x03) },
                         ResourceTemplate () { Register (SystemMemory, 0x00, 0x00, 0x0000000000000000, ) },
                         ResourceTemplate () { Register (SystemMemory, 0x00, 0x00, 0x0000000000000000, ) },
-                        ResourceTemplate () { Register (SystemMemory, 0x00, 0x00, 0x0000000000000000, ) },
+                        0,
                         ResourceTemplate () { Register (SystemMemory, 0x40, 0x00, 0x00000000F4009188, 0x04) },
                         ResourceTemplate () { Register (SystemMemory, 0x40, 0x00, 0x00000000F4009190, 0x04) },
                         ResourceTemplate () { Register (SystemMemory, 0x20, 0x00, 0x00000000F40091B4, 0x03) },
@@ -518,6 +598,17 @@ DefinitionBlock ("DSDT.aml", "DSDT", 2, "APPLE", "T604116C", 0x6041)
                         2890,
                         700,
                         2890
+                    })
+                    Name (_PSD, Package (0x01)
+                    {
+                        Package (0x05)
+                        {
+                            5,
+                            0,
+                            1,
+                            0xFE,
+                            6
+                        }
                     })
                 }
                 Device (CPU7)
@@ -571,7 +662,7 @@ DefinitionBlock ("DSDT.aml", "DSDT", 2, "APPLE", "T604116C", 0x6041)
                         ResourceTemplate () { Register (SystemMemory, 0x20, 0x00, 0x00000000F40091EC, 0x03) },
                         ResourceTemplate () { Register (SystemMemory, 0x00, 0x00, 0x0000000000000000, ) },
                         ResourceTemplate () { Register (SystemMemory, 0x00, 0x00, 0x0000000000000000, ) },
-                        ResourceTemplate () { Register (SystemMemory, 0x00, 0x00, 0x0000000000000000, ) },
+                        0,
                         ResourceTemplate () { Register (SystemMemory, 0x40, 0x00, 0x00000000F40091C8, 0x04) },
                         ResourceTemplate () { Register (SystemMemory, 0x40, 0x00, 0x00000000F40091D0, 0x04) },
                         ResourceTemplate () { Register (SystemMemory, 0x20, 0x00, 0x00000000F40091F4, 0x03) },
@@ -582,6 +673,17 @@ DefinitionBlock ("DSDT.aml", "DSDT", 2, "APPLE", "T604116C", 0x6041)
                         2890,
                         700,
                         2890
+                    })
+                    Name (_PSD, Package (0x01)
+                    {
+                        Package (0x05)
+                        {
+                            5,
+                            0,
+                            1,
+                            0xFE,
+                            6
+                        }
                     })
                 }
                 Device (CPU8)
@@ -635,7 +737,7 @@ DefinitionBlock ("DSDT.aml", "DSDT", 2, "APPLE", "T604116C", 0x6041)
                         ResourceTemplate () { Register (SystemMemory, 0x20, 0x00, 0x00000000F400922C, 0x03) },
                         ResourceTemplate () { Register (SystemMemory, 0x00, 0x00, 0x0000000000000000, ) },
                         ResourceTemplate () { Register (SystemMemory, 0x00, 0x00, 0x0000000000000000, ) },
-                        ResourceTemplate () { Register (SystemMemory, 0x00, 0x00, 0x0000000000000000, ) },
+                        0,
                         ResourceTemplate () { Register (SystemMemory, 0x40, 0x00, 0x00000000F4009208, 0x04) },
                         ResourceTemplate () { Register (SystemMemory, 0x40, 0x00, 0x00000000F4009210, 0x04) },
                         ResourceTemplate () { Register (SystemMemory, 0x20, 0x00, 0x00000000F4009234, 0x03) },
@@ -646,6 +748,17 @@ DefinitionBlock ("DSDT.aml", "DSDT", 2, "APPLE", "T604116C", 0x6041)
                         2890,
                         700,
                         2890
+                    })
+                    Name (_PSD, Package (0x01)
+                    {
+                        Package (0x05)
+                        {
+                            5,
+                            0,
+                            1,
+                            0xFE,
+                            6
+                        }
                     })
                 }
                 Device (CPU9)
@@ -699,7 +812,7 @@ DefinitionBlock ("DSDT.aml", "DSDT", 2, "APPLE", "T604116C", 0x6041)
                         ResourceTemplate () { Register (SystemMemory, 0x20, 0x00, 0x00000000F400926C, 0x03) },
                         ResourceTemplate () { Register (SystemMemory, 0x00, 0x00, 0x0000000000000000, ) },
                         ResourceTemplate () { Register (SystemMemory, 0x00, 0x00, 0x0000000000000000, ) },
-                        ResourceTemplate () { Register (SystemMemory, 0x00, 0x00, 0x0000000000000000, ) },
+                        0,
                         ResourceTemplate () { Register (SystemMemory, 0x40, 0x00, 0x00000000F4009248, 0x04) },
                         ResourceTemplate () { Register (SystemMemory, 0x40, 0x00, 0x00000000F4009250, 0x04) },
                         ResourceTemplate () { Register (SystemMemory, 0x20, 0x00, 0x00000000F4009274, 0x03) },
@@ -710,6 +823,17 @@ DefinitionBlock ("DSDT.aml", "DSDT", 2, "APPLE", "T604116C", 0x6041)
                         2890,
                         700,
                         2890
+                    })
+                    Name (_PSD, Package (0x01)
+                    {
+                        Package (0x05)
+                        {
+                            5,
+                            0,
+                            1,
+                            0xFE,
+                            6
+                        }
                     })
                 }
             }
@@ -768,7 +892,7 @@ DefinitionBlock ("DSDT.aml", "DSDT", 2, "APPLE", "T604116C", 0x6041)
                         ResourceTemplate () { Register (SystemMemory, 0x20, 0x00, 0x00000000F40092AC, 0x03) },
                         ResourceTemplate () { Register (SystemMemory, 0x00, 0x00, 0x0000000000000000, ) },
                         ResourceTemplate () { Register (SystemMemory, 0x00, 0x00, 0x0000000000000000, ) },
-                        ResourceTemplate () { Register (SystemMemory, 0x00, 0x00, 0x0000000000000000, ) },
+                        0,
                         ResourceTemplate () { Register (SystemMemory, 0x40, 0x00, 0x00000000F4009288, 0x04) },
                         ResourceTemplate () { Register (SystemMemory, 0x40, 0x00, 0x00000000F4009290, 0x04) },
                         ResourceTemplate () { Register (SystemMemory, 0x20, 0x00, 0x00000000F40092B4, 0x03) },
@@ -779,6 +903,17 @@ DefinitionBlock ("DSDT.aml", "DSDT", 2, "APPLE", "T604116C", 0x6041)
                         2890,
                         700,
                         2890
+                    })
+                    Name (_PSD, Package (0x01)
+                    {
+                        Package (0x05)
+                        {
+                            5,
+                            0,
+                            2,
+                            0xFE,
+                            6
+                        }
                     })
                 }
                 Device (CPUB)
@@ -832,7 +967,7 @@ DefinitionBlock ("DSDT.aml", "DSDT", 2, "APPLE", "T604116C", 0x6041)
                         ResourceTemplate () { Register (SystemMemory, 0x20, 0x00, 0x00000000F40092EC, 0x03) },
                         ResourceTemplate () { Register (SystemMemory, 0x00, 0x00, 0x0000000000000000, ) },
                         ResourceTemplate () { Register (SystemMemory, 0x00, 0x00, 0x0000000000000000, ) },
-                        ResourceTemplate () { Register (SystemMemory, 0x00, 0x00, 0x0000000000000000, ) },
+                        0,
                         ResourceTemplate () { Register (SystemMemory, 0x40, 0x00, 0x00000000F40092C8, 0x04) },
                         ResourceTemplate () { Register (SystemMemory, 0x40, 0x00, 0x00000000F40092D0, 0x04) },
                         ResourceTemplate () { Register (SystemMemory, 0x20, 0x00, 0x00000000F40092F4, 0x03) },
@@ -843,6 +978,17 @@ DefinitionBlock ("DSDT.aml", "DSDT", 2, "APPLE", "T604116C", 0x6041)
                         2890,
                         700,
                         2890
+                    })
+                    Name (_PSD, Package (0x01)
+                    {
+                        Package (0x05)
+                        {
+                            5,
+                            0,
+                            2,
+                            0xFE,
+                            6
+                        }
                     })
                 }
                 Device (CPUC)
@@ -896,7 +1042,7 @@ DefinitionBlock ("DSDT.aml", "DSDT", 2, "APPLE", "T604116C", 0x6041)
                         ResourceTemplate () { Register (SystemMemory, 0x20, 0x00, 0x00000000F400932C, 0x03) },
                         ResourceTemplate () { Register (SystemMemory, 0x00, 0x00, 0x0000000000000000, ) },
                         ResourceTemplate () { Register (SystemMemory, 0x00, 0x00, 0x0000000000000000, ) },
-                        ResourceTemplate () { Register (SystemMemory, 0x00, 0x00, 0x0000000000000000, ) },
+                        0,
                         ResourceTemplate () { Register (SystemMemory, 0x40, 0x00, 0x00000000F4009308, 0x04) },
                         ResourceTemplate () { Register (SystemMemory, 0x40, 0x00, 0x00000000F4009310, 0x04) },
                         ResourceTemplate () { Register (SystemMemory, 0x20, 0x00, 0x00000000F4009334, 0x03) },
@@ -907,6 +1053,17 @@ DefinitionBlock ("DSDT.aml", "DSDT", 2, "APPLE", "T604116C", 0x6041)
                         2890,
                         700,
                         2890
+                    })
+                    Name (_PSD, Package (0x01)
+                    {
+                        Package (0x05)
+                        {
+                            5,
+                            0,
+                            2,
+                            0xFE,
+                            6
+                        }
                     })
                 }
                 Device (CPUD)
@@ -960,7 +1117,7 @@ DefinitionBlock ("DSDT.aml", "DSDT", 2, "APPLE", "T604116C", 0x6041)
                         ResourceTemplate () { Register (SystemMemory, 0x20, 0x00, 0x00000000F400936C, 0x03) },
                         ResourceTemplate () { Register (SystemMemory, 0x00, 0x00, 0x0000000000000000, ) },
                         ResourceTemplate () { Register (SystemMemory, 0x00, 0x00, 0x0000000000000000, ) },
-                        ResourceTemplate () { Register (SystemMemory, 0x00, 0x00, 0x0000000000000000, ) },
+                        0,
                         ResourceTemplate () { Register (SystemMemory, 0x40, 0x00, 0x00000000F4009348, 0x04) },
                         ResourceTemplate () { Register (SystemMemory, 0x40, 0x00, 0x00000000F4009350, 0x04) },
                         ResourceTemplate () { Register (SystemMemory, 0x20, 0x00, 0x00000000F4009374, 0x03) },
@@ -971,6 +1128,17 @@ DefinitionBlock ("DSDT.aml", "DSDT", 2, "APPLE", "T604116C", 0x6041)
                         2890,
                         700,
                         2890
+                    })
+                    Name (_PSD, Package (0x01)
+                    {
+                        Package (0x05)
+                        {
+                            5,
+                            0,
+                            2,
+                            0xFE,
+                            6
+                        }
                     })
                 }
                 Device (CPUE)
@@ -1024,7 +1192,7 @@ DefinitionBlock ("DSDT.aml", "DSDT", 2, "APPLE", "T604116C", 0x6041)
                         ResourceTemplate () { Register (SystemMemory, 0x20, 0x00, 0x00000000F40093AC, 0x03) },
                         ResourceTemplate () { Register (SystemMemory, 0x00, 0x00, 0x0000000000000000, ) },
                         ResourceTemplate () { Register (SystemMemory, 0x00, 0x00, 0x0000000000000000, ) },
-                        ResourceTemplate () { Register (SystemMemory, 0x00, 0x00, 0x0000000000000000, ) },
+                        0,
                         ResourceTemplate () { Register (SystemMemory, 0x40, 0x00, 0x00000000F4009388, 0x04) },
                         ResourceTemplate () { Register (SystemMemory, 0x40, 0x00, 0x00000000F4009390, 0x04) },
                         ResourceTemplate () { Register (SystemMemory, 0x20, 0x00, 0x00000000F40093B4, 0x03) },
@@ -1035,6 +1203,17 @@ DefinitionBlock ("DSDT.aml", "DSDT", 2, "APPLE", "T604116C", 0x6041)
                         2890,
                         700,
                         2890
+                    })
+                    Name (_PSD, Package (0x01)
+                    {
+                        Package (0x05)
+                        {
+                            5,
+                            0,
+                            2,
+                            0xFE,
+                            6
+                        }
                     })
                 }
                 Device (CPUF)
@@ -1088,7 +1267,7 @@ DefinitionBlock ("DSDT.aml", "DSDT", 2, "APPLE", "T604116C", 0x6041)
                         ResourceTemplate () { Register (SystemMemory, 0x20, 0x00, 0x00000000F40093EC, 0x03) },
                         ResourceTemplate () { Register (SystemMemory, 0x00, 0x00, 0x0000000000000000, ) },
                         ResourceTemplate () { Register (SystemMemory, 0x00, 0x00, 0x0000000000000000, ) },
-                        ResourceTemplate () { Register (SystemMemory, 0x00, 0x00, 0x0000000000000000, ) },
+                        0,
                         ResourceTemplate () { Register (SystemMemory, 0x40, 0x00, 0x00000000F40093C8, 0x04) },
                         ResourceTemplate () { Register (SystemMemory, 0x40, 0x00, 0x00000000F40093D0, 0x04) },
                         ResourceTemplate () { Register (SystemMemory, 0x20, 0x00, 0x00000000F40093F4, 0x03) },
@@ -1099,6 +1278,17 @@ DefinitionBlock ("DSDT.aml", "DSDT", 2, "APPLE", "T604116C", 0x6041)
                         2890,
                         700,
                         2890
+                    })
+                    Name (_PSD, Package (0x01)
+                    {
+                        Package (0x05)
+                        {
+                            5,
+                            0,
+                            2,
+                            0xFE,
+                            6
+                        }
                     })
                 }
             }
@@ -1840,12 +2030,31 @@ DefinitionBlock ("DSDT.aml", "DSDT", 2, "APPLE", "T604116C", 0x6041)
         ThermalZone (TZ00)
         {
             Name (_TZP, 50)
-            Name (_CRT, 3832)
-            Name (_HOT, 3782)
-            Name (_PSV, 3682)
+            Name (_CRT, 3982)
+            Name (_HOT, 3932)
+            Name (_PSV, 3732)
             Name (_TC1, 1)
             Name (_TC2, 2)
             Name (_TSP, 50)
+            Name (_PSL, Package ()
+            {
+                \_SB.DIE0.CLU0.CPU0,
+                \_SB.DIE0.CLU0.CPU1,
+                \_SB.DIE0.CLU0.CPU2,
+                \_SB.DIE0.CLU0.CPU3,
+                \_SB.DIE0.CLU1.CPU4,
+                \_SB.DIE0.CLU1.CPU5,
+                \_SB.DIE0.CLU1.CPU6,
+                \_SB.DIE0.CLU1.CPU7,
+                \_SB.DIE0.CLU1.CPU8,
+                \_SB.DIE0.CLU1.CPU9,
+                \_SB.DIE0.CLU2.CPUA,
+                \_SB.DIE0.CLU2.CPUB,
+                \_SB.DIE0.CLU2.CPUC,
+                \_SB.DIE0.CLU2.CPUD,
+                \_SB.DIE0.CLU2.CPUE,
+                \_SB.DIE0.CLU2.CPUF
+            })
             Method (_TMP, 0, NotSerialized)
             {
                 Local0 = \_SB.TMPC

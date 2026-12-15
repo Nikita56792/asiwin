@@ -45,11 +45,31 @@ typedef enum brcm_status {
  * Freestanding Memory, Endianness, and Alignment Helpers
  * ========================================================================== */
 
+/* Strict-aliasing-safe aligned word types for freestanding memory loops */
+#if defined(__GNUC__) || defined(__clang__)
+typedef uint64_t __attribute__((may_alias)) brcm_u64_alias_t;
+typedef uint32_t __attribute__((may_alias)) brcm_u32_alias_t;
+#else
+typedef uint64_t brcm_u64_alias_t;
+typedef uint32_t brcm_u32_alias_t;
+#endif
+
 static inline void brcm_memzero(void *dst, size_t len)
 {
-    volatile uint8_t *p = (volatile uint8_t *)dst;
-    for (size_t i = 0; i < len; i++) {
-        p[i] = 0;
+    uint8_t *p = (uint8_t *)dst;
+    while (len > 0U && (((uintptr_t)p & 7U) != 0U)) {
+        *p++ = 0U;
+        len--;
+    }
+    brcm_u64_alias_t *w = (brcm_u64_alias_t *)(void *)p;
+    while (len >= 8U) {
+        *w++ = 0ULL;
+        len -= 8U;
+    }
+    p = (uint8_t *)w;
+    while (len > 0U) {
+        *p++ = 0U;
+        len--;
     }
 }
 
@@ -57,8 +77,36 @@ static inline void brcm_memcpy(void *dst, const void *src, size_t len)
 {
     uint8_t *d = (uint8_t *)dst;
     const uint8_t *s = (const uint8_t *)src;
-    for (size_t i = 0; i < len; i++) {
-        d[i] = s[i];
+    if (len >= 8U && (((uintptr_t)d & 7U) == ((uintptr_t)s & 7U))) {
+        while (((uintptr_t)d & 7U) != 0U) {
+            *d++ = *s++;
+            len--;
+        }
+        brcm_u64_alias_t *dw = (brcm_u64_alias_t *)(void *)d;
+        const brcm_u64_alias_t *sw = (const brcm_u64_alias_t *)(const void *)s;
+        while (len >= 8U) {
+            *dw++ = *sw++;
+            len -= 8U;
+        }
+        d = (uint8_t *)dw;
+        s = (const uint8_t *)sw;
+    } else if (len >= 4U && (((uintptr_t)d & 3U) == ((uintptr_t)s & 3U))) {
+        while (((uintptr_t)d & 3U) != 0U) {
+            *d++ = *s++;
+            len--;
+        }
+        brcm_u32_alias_t *dw = (brcm_u32_alias_t *)(void *)d;
+        const brcm_u32_alias_t *sw = (const brcm_u32_alias_t *)(const void *)s;
+        while (len >= 4U) {
+            *dw++ = *sw++;
+            len -= 4U;
+        }
+        d = (uint8_t *)dw;
+        s = (const uint8_t *)sw;
+    }
+    while (len > 0U) {
+        *d++ = *s++;
+        len--;
     }
 }
 

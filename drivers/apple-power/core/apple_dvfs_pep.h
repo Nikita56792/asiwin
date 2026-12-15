@@ -95,11 +95,32 @@ typedef enum {
 #define APPLE_PEP_CPU_HINT_AUTO               0xFFFFFFFFu
 
 /* Thermal protection guardrail thresholds (deci-Celsius, 0.1 C units) */
-#define APPLE_DVFS_THERMAL_SOFT_DC            950   /*  95.0 C: soft P-state step-down */
+#define APPLE_DVFS_THERMAL_SOFT_DC            950   /*  95.0 C: active-cooled soft step-down */
 #define APPLE_DVFS_THERMAL_HARD_DC            1050  /* 105.0 C: active-cooled hard guard floor */
-#define APPLE_DVFS_FANLESS_HARD_DC            1060  /* 106.0 C: fanless macOS-grade 30% floor */
-#define APPLE_DVFS_THERMAL_HYST_DC            50    /*   5.0 C: hysteresis band */
+#define APPLE_DVFS_FANLESS_M2_START_DC        850   /*  85.0 C: M1/M2 fanless onset (100%) */
+#define APPLE_DVFS_FANLESS_M2_MID_DC          950   /*  95.0 C: M1/M2 fanless 75% */
+#define APPLE_DVFS_FANLESS_M2_HIGH_DC         1020  /* 102.0 C: M1/M2 fanless 45% */
+#define APPLE_DVFS_FANLESS_HARD_DC            1060  /* 106.0 C: M1/M2 fanless 30% floor */
+#define APPLE_DVFS_FANLESS_M4_START_DC        940   /*  94.0 C: M4 fanless onset (100%) */
+#define APPLE_DVFS_FANLESS_M4_MID_DC          1020  /* 102.0 C: M4 fanless 75% */
+#define APPLE_DVFS_FANLESS_M4_HIGH_DC         1080  /* 108.0 C: M4 fanless 50% */
+#define APPLE_DVFS_FANLESS_M4_HARD_DC         1120  /* 112.0 C: M4 fanless 35% floor */
+#define APPLE_DVFS_FANLESS_HYST_DC            30    /*   3.0 C: fanless recovery deadband */
+#define APPLE_DVFS_THERMAL_HYST_DC            50    /*   5.0 C: active-cooled hysteresis band */
 #define APPLE_DVFS_FANLESS_SENSOR_LOSS_PCT    70u   /* Safe 70% balanced clock on fanless SMC loss */
+
+/* Unified EL2 SENR page (0xF4008000) thermal-ceiling & standby-floor handoff.
+ * Placed at +0x68/+0x6C/+0x70 (first free aligned DWORDs after DCP_CTRL @ +0x64;
+ * older m1n1 returns 0 on read and ignores writes for 100% backward compatibility). */
+#define APPLE_EL2_SENR_MMIO_PA                     0xF4008000ULL
+#define APPLE_EL2_SENR_MMIO_SIZE                   0x1000u
+#define APPLE_EL2_SENR_SCAP_OFF                    0x0Cu
+#define APPLE_EL2_SENR_MAGIC_MASK                  0xFFFF0000u
+#define APPLE_EL2_SENR_MAGIC_VAL                   0x424C0000u
+#define APPLE_EL2_SENR_THERM_CAP_PCT_OFF           0x68u /* RW DWORD: 0..100 thermal ceiling % */
+#define APPLE_EL2_SENR_STANDBY_FLOOR_OFF           0x6Cu /* RW DWORD: 0/1 standby P1 floor clamp */
+#define APPLE_EL2_SENR_CAPS_OFF                    0x70u /* RO DWORD: bit 0 = EL2 owns thermal+standby */
+#define APPLE_EL2_SENR_CAP_CPPC_OWNS_THERM_STANDBY (1u << 0)
 
 /* ==========================================================================
  * Status Codes & Thermal Guard State
@@ -184,6 +205,12 @@ typedef struct {
     uint64_t (*region_size)(void *ctx, uint32_t cluster_idx);
 } apple_dvfs_mmio_ops_t;
 
+typedef struct {
+    uint32_t (*read32)(void *ctx, uint32_t offset);
+    void     (*write32)(void *ctx, uint32_t offset, uint32_t val);
+    void     *ctx;
+} apple_dvfs_senr_ops_t;
+
 /* ==========================================================================
  * Per-Cluster Runtime State
  * ========================================================================== */
@@ -210,6 +237,11 @@ typedef struct {
     uint32_t             core_desired_mask;    /* Bitmask of cores with active SW_ANY perf votes */
     bool                 adt_opp_applied;      /* True once live ADT voltage-states OPP table applied */
     bool                 faulted;              /* Per-cluster fail-stop latch on BUSY timeout / readback error */
+    uint32_t             pre_clamp_pstate;     /* Saved HW P-state before EL1 thermal clamp (older m1n1 recovery) */
+    bool                 thermal_clamped;      /* True while EL1 clamped CLUSTER_PSTATE under EL2 CPPC */
+    uint32_t             pre_standby_pstate;   /* Saved HW P-state before standby floor (older m1n1 recovery) */
+    uint32_t             pre_standby_perf_pct; /* Saved perf % before standby floor (legacy EL1 mode) */
+    bool                 standby_clamped;      /* True while standby P1 floor is active on this cluster */
 } apple_cluster_state_t;
 
 /* ==========================================================================
@@ -254,6 +286,12 @@ typedef struct {
     uint32_t                  global_thermal_ceiling_pct;
     apple_dvfs_thermal_zone_t thermal_zone;
     int32_t                   last_temp_dc;
+    int32_t                   fanless_effective_peak_dc;
+    bool                      fanless_throttling;
+    bool                      el2_cppc_coexist;         /* Attached passively under EL2 CPPC v3 */
+    bool                      el2_owns_thermal_standby; /* EL2 SENR_CAPS bit 0 advertised */
+    apple_dvfs_senr_ops_t     senr_ops;                 /* Optional 0xF4008000 SENR page ops */
+    bool                      standby_floor_active;
     bool                      initialized;
 } apple_dvfs_pep_t;
 
@@ -278,6 +316,17 @@ apple_dvfs_status_t apple_dvfs_init(apple_dvfs_pep_t *pep,
 apple_dvfs_status_t apple_dvfs_init_passive(apple_dvfs_pep_t *pep,
                                             apple_soc_id_t soc_id,
                                             const apple_dvfs_mmio_ops_t *ops);
+
+/* Bind EL2 SENR MMIO page (0xF4008000) and probe SENR_CAPS bit 0 (+0x70).
+ * Returns true iff EL2 CPPC owns thermal ceiling (+0x68) & standby floor (+0x6C). */
+bool apple_dvfs_bind_el2_senr(apple_dvfs_pep_t *pep,
+                              const apple_dvfs_senr_ops_t *senr_ops);
+
+/* Query whether EL2 CPPC owns thermal ceiling & standby floor (zero EL1 CLUSTER_PSTATE writes). */
+bool apple_dvfs_el2_owns_thermal_standby(const apple_dvfs_pep_t *pep);
+
+/* Enter or exit Modern Standby P1 floor (uses EL2 SENR +0x6C when owned, else clean HW restore). */
+apple_dvfs_status_t apple_dvfs_set_standby_floor(apple_dvfs_pep_t *pep, bool clamp_floor);
 
 /* Pure mapping helpers: Windows PoFx 0..100% <-> hardware P-state & exact OPP MHz. */
 uint32_t apple_dvfs_perf_pct_to_pstate(const apple_cluster_desc_t *desc, uint32_t perf_pct);

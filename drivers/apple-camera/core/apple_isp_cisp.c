@@ -305,7 +305,7 @@ static const apple_isp_cisp_hw_t g_cisp_hw_t8132 = {
     .bandwidth_base          = 0ULL,
     .bandwidth_bit           = 0u,
     .bandwidth_size          = 8u,
-    .mbox_irq_enable_off     = ISP_CISP_MBOX_IRQ_ENABLE,
+    .mbox_irq_enable_off     = ISP_CISP_MBOX_IRQ_ENABLE_M3,
     .meta_size               = ISP_CISP_META_SIZE_T6031,
     .default_platform_id     = ISP_CISP_PLATFORM_ID_T8132,
     .default_temporal_filter = 0u,
@@ -341,7 +341,7 @@ static const apple_isp_cisp_hw_t g_cisp_hw_t6040 = {
     .bandwidth_base          = 0ULL,
     .bandwidth_bit           = 0u,
     .bandwidth_size          = 8u,
-    .mbox_irq_enable_off     = ISP_CISP_MBOX_IRQ_ENABLE,
+    .mbox_irq_enable_off     = ISP_CISP_MBOX_IRQ_ENABLE_M3,
     .meta_size               = ISP_CISP_META_SIZE_T6031,
     .default_platform_id     = ISP_CISP_PLATFORM_ID_T6041,
     .default_temporal_filter = 0u,
@@ -377,7 +377,7 @@ static const apple_isp_cisp_hw_t g_cisp_hw_t6041 = {
     .bandwidth_base          = 0ULL,
     .bandwidth_bit           = 0u,
     .bandwidth_size          = 8u,
-    .mbox_irq_enable_off     = ISP_CISP_MBOX_IRQ_ENABLE,
+    .mbox_irq_enable_off     = ISP_CISP_MBOX_IRQ_ENABLE_M3,
     .meta_size               = ISP_CISP_META_SIZE_T6031,
     .default_platform_id     = ISP_CISP_PLATFORM_ID_T6041,
     .default_temporal_filter = 0u,
@@ -491,11 +491,19 @@ void apple_isp_cisp_classify_bars(const apple_isp_mmio_desc_t *bars,
             out->has_pmgr = true;
         } else if (pa == ISP_CISP_MBOX_PHYS_T8112 || pa == 0x38C4C4000ULL ||
                    pa == ISP_CISP_MBOX_PHYS_T8132 || pa == ISP_CISP_MBOX_PHYS_T6041 ||
+                   pa == 0x48E924000ULL || pa == 0x582924000ULL ||
                    pa == 0x48E8FC000ULL || pa == 0x48E91C000ULL ||
                    pa == 0x4828FC000ULL || pa == 0x5828FC000ULL ||
                    pa == 0x48291C000ULL || pa == 0x58291C000ULL) {
             out->bank_bar_idx[APPLE_ISP_BANK_CISP_MBOX] = (int32_t)i;
-            out->mbox_bar_offset = 0u;
+            /* M4 (T8132/T6040/T6041) 0x8000 window starting at 0x48E920000 / 0x582920000
+             * places CISP MBOX/GPIO/MBOX2 at +0x4000 (0x48E924000 / 0x582924000). */
+            if ((pa == ISP_CISP_MBOX_PHYS_T8132 || pa == ISP_CISP_MBOX_PHYS_T6041) &&
+                len >= 0x5000ULL) {
+                out->mbox_bar_offset = 0x4000u;
+            } else {
+                out->mbox_bar_offset = 0u;
+            }
             out->has_mbox = true;
         } else if (pa == ISP_CISP_DART0_PHYS_T8112 || pa == 0x38C4A8000ULL ||
                    pa == ISP_CISP_DART0_PHYS_T8132 || pa == ISP_CISP_DART0_PHYS_T6041) {
@@ -3439,7 +3447,26 @@ apple_isp_status_t apple_isp_cisp_stop_streaming(apple_isp_cisp_t *cisp)
     if (cisp->fw_booted) {
         (void)cisp_cmd_send_u32(cisp, CISP_OP_CH_STOP, cisp->current_ch, false);
         (void)cisp_cmd_send_u32(cisp, CISP_OP_CH_BUFFER_RETURN, cisp->current_ch, false);
-        (void)apple_isp_cisp_service_t2h(cisp);
+        /* Bounded drain of in-flight T2H returns before callers free/unmap frame slots */
+        for (uint32_t poll = 0u; poll < 50u; ++poll) {
+            bool any_inflight = false;
+            (void)apple_isp_cisp_service_t2h(cisp);
+            for (uint32_t i = 0u; i < cisp->slot_count && i < ISP_CISP_MAX_FRAME_SLOTS; ++i) {
+                if (cisp->slots[i].state == ISP_CISP_SLOT_SUBMITTED ||
+                    (cisp->slots[i].surf.allocated && cisp->slots[i].surf.submitted)) {
+                    any_inflight = true;
+                    break;
+                }
+            }
+            if (!any_inflight) {
+                break;
+            }
+            if (cisp->mmio.udelay != NULL) {
+                cisp->mmio.udelay(cisp->mmio.ctx, 1000u);
+            } else {
+                break;
+            }
+        }
     }
 
     cisp->streaming = false;

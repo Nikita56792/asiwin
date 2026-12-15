@@ -135,11 +135,21 @@ typedef struct _APPLE_BT_DEVICE_CONTEXT {
     WDFQUEUE                PendingEventReadQueue;
     WDFQUEUE                PendingAclReadQueue;
     WDFQUEUE                PendingScoReadQueue;
+    WDFQUEUE                PendingWriteQueue;
     WDFDEVICE               BthxChildPdo;
     WDFSPINLOCK             IpcLock;
     WDFTIMER                PollTimer;
     BOOLEAN                 PollTimerRunning;
+    BOOLEAN                 DiagRegistryEnabled; /* Default FALSE; reg EnableDiagRegistry */
     WDFWORKITEM             BthxDiagWorkItem;
+    volatile LONG           EventDrainActive;
+    volatile LONG           EventDrainRequested;
+    volatile LONG           AclDrainActive;
+    volatile LONG           AclDrainRequested;
+    volatile LONG           ScoDrainActive;
+    volatile LONG           ScoDrainRequested;
+    volatile LONG           WriteDrainActive;
+    volatile LONG           WriteDrainRequested;
     volatile LONG           BthxDiagDirty;
     volatile LONG           DiagBthxGetVer;
     volatile LONG           DiagBthxSetVer;

@@ -4493,7 +4493,7 @@ static void test_actuator_haptic_mtp_tx_features_and_pressure(void)
 
     asi_actuator_state_t st;
     asi_actuator_init(&st);
-    CHECK(st.enabled && st.auto_feedback && st.gain_pct == 100u);
+    CHECK(st.enabled && !st.auto_feedback && st.gain_pct == 100u);
 
     /* Feature Get/Set (Report ID 0x54, 6 bytes) */
     uint8_t fbuf[ASI_ACTUATOR_HID_FEATURE_SIZE];
@@ -5110,6 +5110,352 @@ static void test_cmd_mod_chord_guard_and_kbd_backlight_hold_repeat(void)
     CHECK(asi_hid_kbd_backlight_repeat_tick(NULL, 1000ULL) == ASI_KBD_BL_STEP_NONE);
 }
 
+/* ==========================================================================
+ * Test 34: PTP 5-Finger Freed-Contact-ID Promotion (No 6-Finger Starvation)
+ * ========================================================================== */
+
+static void test_ptp_5finger_freed_contact_id_promotion(void)
+{
+    asi_mt_tracker_t tracker;
+    asi_mt_frame_t mt;
+    asi_ptp_frame_t ptp;
+
+    asi_mt_tracker_reset(&tracker);
+
+    /* Frame 1: 6 fingers down -> 5 admitted (IDs 0..4), 6th suppressed */
+    memset(&mt, 0, sizeof(mt));
+    mt.count = 6u;
+    mt.contacts[0] = (asi_mt_contact_t){ .x = -5000, .y = 1000, .touch_major = 600u, .confident = true };
+    mt.contacts[1] = (asi_mt_contact_t){ .x = -3000, .y = 2000, .touch_major = 600u, .confident = true };
+    mt.contacts[2] = (asi_mt_contact_t){ .x = -1000, .y = 3000, .touch_major = 600u, .confident = true };
+    mt.contacts[3] = (asi_mt_contact_t){ .x =  1000, .y = 4000, .touch_major = 600u, .confident = true };
+    mt.contacts[4] = (asi_mt_contact_t){ .x =  3000, .y = 5000, .touch_major = 600u, .confident = true };
+    mt.contacts[5] = (asi_mt_contact_t){ .x =  5000, .y = 6000, .touch_major = 600u, .confident = true };
+
+    CHECK(asi_mt_tracker_update(&tracker, &mt, &ptp) == ASI_OK);
+    CHECK(ptp.count == 5u && ptp.active_count == 5u && ptp.suppressed_count == 1u);
+
+    /* Frame 2: Finger 0 lifts, remaining 5 stay down (including suppressed 6th finger).
+     * ID 0 MUST emit TipSwitch=0 in Frame 2 and NOT be reused in the same HID report. */
+    memset(&mt, 0, sizeof(mt));
+    mt.count = 5u;
+    mt.contacts[0] = (asi_mt_contact_t){ .x = -2980, .y = 2010, .touch_major = 600u, .confident = true };
+    mt.contacts[1] = (asi_mt_contact_t){ .x =  -990, .y = 3010, .touch_major = 600u, .confident = true };
+    mt.contacts[2] = (asi_mt_contact_t){ .x =  1010, .y = 4010, .touch_major = 600u, .confident = true };
+    mt.contacts[3] = (asi_mt_contact_t){ .x =  3010, .y = 5010, .touch_major = 600u, .confident = true };
+    mt.contacts[4] = (asi_mt_contact_t){ .x =  5010, .y = 6010, .touch_major = 600u, .confident = true };
+
+    CHECK(asi_mt_tracker_update(&tracker, &mt, &ptp) == ASI_OK);
+    CHECK(ptp.count == 5u && ptp.active_count == 4u && ptp.suppressed_count == 1u);
+    CHECK(ptp.contacts[0].id == 0u && !ptp.contacts[0].tip);
+
+    /* Frame 3: Same 5 fingers remain on surface -> freed ID 0 MUST promote 6th finger! */
+    mt.contacts[4].x = 5020;
+    mt.contacts[4].y = 6020;
+    CHECK(asi_mt_tracker_update(&tracker, &mt, &ptp) == ASI_OK);
+    CHECK(ptp.count == 5u && ptp.active_count == 5u && ptp.suppressed_count == 0u);
+    CHECK(ptp.contacts[0].id == 0u && ptp.contacts[0].tip &&
+          ptp.contacts[0].x == 5020 && ptp.contacts[0].y == 6020);
+    for (uint8_t i = 1u; i < 5u; ++i) {
+        CHECK(ptp.contacts[i].id == i && ptp.contacts[i].tip);
+    }
+
+    /* 7 fingers down -> 2 lift -> next frame promotes BOTH waiting fingers cleanly */
+    asi_mt_tracker_reset(&tracker);
+    memset(&mt, 0, sizeof(mt));
+    mt.count = 7u;
+    for (uint8_t i = 0u; i < 7u; ++i) {
+        mt.contacts[i] = (asi_mt_contact_t){
+            .x = (int32_t)(-6000 + (int32_t)i * 2000),
+            .y = (int32_t)(1000 + (int32_t)i * 500),
+            .touch_major = 600u,
+            .confident = true
+        };
+    }
+    CHECK(asi_mt_tracker_update(&tracker, &mt, &ptp) == ASI_OK);
+    CHECK(ptp.active_count == 5u && ptp.suppressed_count == 2u);
+
+    /* Lift fingers 0 and 1 (5 remain including the 2 suppressed fingers) */
+    memmove(&mt.contacts[0], &mt.contacts[2], 5u * sizeof(asi_mt_contact_t));
+    mt.count = 5u;
+    CHECK(asi_mt_tracker_update(&tracker, &mt, &ptp) == ASI_OK);
+    CHECK(ptp.active_count == 3u && ptp.suppressed_count == 2u);
+
+    /* Next frame promotes both suppressed fingers into freed IDs 0 and 1 */
+    CHECK(asi_mt_tracker_update(&tracker, &mt, &ptp) == ASI_OK);
+    CHECK(ptp.count == 5u && ptp.active_count == 5u && ptp.suppressed_count == 0u);
+}
+
+/* ==========================================================================
+ * Test 35: Bottom-Origin Corner Right-Click (Mac16,13 J615/J715 Geometry)
+ * ========================================================================== */
+
+static void test_bottom_origin_corner_right_click_mac16_13(void)
+{
+    asi_mtp75_state_t tp;
+    asi_mtp75_output_t out;
+    uint8_t pkt[ASI_MTP75_HEADER_SIZE + ASI_MTP75_FINGER_STRIDE];
+
+    asi_mtp75_init(&tp);
+    /* Mac16,13 (15.3" M4 Air) bottom-origin sensor bounds: X=[-6800..6800], Y=[-200..8100] */
+    asi_mtp75_set_bounds(&tp, -6800, 6800, -200, 8100);
+    tp.corner_right_click = true;
+
+    /* 1. Bottom-right corner click at (4000, +400): positive Y in bottom quarter
+     *    (-200 + 8300/4 = +1875) MUST trigger BTN_RIGHT (broken with hardcoded y < -1500!) */
+    mtp75_init_frame(pkt, sizeof(pkt), 1u, true);
+    mtp75_set_finger(pkt, 0u, 4u, 0u, 4000, 400, 600);
+    CHECK(asi_mtp75_process(&tp, pkt, sizeof(pkt), 100u, &out) == ASI_OK);
+    CHECK(out.count == 1u && out.reports[0][1] == ASI_MTP75_BTN_RIGHT);
+
+    mtp75_init_frame(pkt, sizeof(pkt), 0u, false);
+    CHECK(asi_mtp75_process(&tp, pkt, sizeof(pkt), 120u, &out) == ASI_OK);
+    CHECK(out.count == 1u && out.reports[0][1] == 0u);
+
+    /* 2. Upper-right click at (4000, +5000) -> above bottom quarter -> BTN_LEFT */
+    mtp75_init_frame(pkt, sizeof(pkt), 1u, true);
+    mtp75_set_finger(pkt, 0u, 4u, 0u, 4000, 5000, 600);
+    CHECK(asi_mtp75_process(&tp, pkt, sizeof(pkt), 200u, &out) == ASI_OK);
+    CHECK(out.count == 1u && out.reports[0][1] == ASI_MTP75_BTN_LEFT);
+
+    mtp75_init_frame(pkt, sizeof(pkt), 0u, false);
+    CHECK(asi_mtp75_process(&tp, pkt, sizeof(pkt), 220u, &out) == ASI_OK);
+
+    /* 3. Bottom-left click at (-4000, +400) -> BTN_LEFT */
+    mtp75_init_frame(pkt, sizeof(pkt), 1u, true);
+    mtp75_set_finger(pkt, 0u, 4u, 0u, -4000, 400, 600);
+    CHECK(asi_mtp75_process(&tp, pkt, sizeof(pkt), 300u, &out) == ASI_OK);
+    CHECK(out.count == 1u && out.reports[0][1] == ASI_MTP75_BTN_LEFT);
+
+    mtp75_init_frame(pkt, sizeof(pkt), 0u, false);
+    CHECK(asi_mtp75_process(&tp, pkt, sizeof(pkt), 320u, &out) == ASI_OK);
+
+    /* 4. Disabled corner_right_click -> bottom-right clicks as BTN_LEFT */
+    tp.corner_right_click = false;
+    mtp75_init_frame(pkt, sizeof(pkt), 1u, true);
+    mtp75_set_finger(pkt, 0u, 4u, 0u, 4000, 400, 600);
+    CHECK(asi_mtp75_process(&tp, pkt, sizeof(pkt), 400u, &out) == ASI_OK);
+    CHECK(out.count == 1u && out.reports[0][1] == ASI_MTP75_BTN_LEFT);
+}
+
+/* ==========================================================================
+ * Test 36: DockChannel CRC Rescan, hdr[6..7]==0 Guard & TX32/RX32 Offsets
+ * ========================================================================== */
+
+static void test_dockchannel_crc_rescan_hdr67_and_mmio_offsets(void)
+{
+    /* 1. Verify DockChannel TX32/RX32 register offsets match real Apple hardware */
+    CHECK(ASI_DC_DATA_TX32 == 0x0010u && ASI_DC_DATA_TX32 == ASI_REAL_DC_DATA_TX32);
+    CHECK(ASI_DC_DATA_RX32 == 0x0028u && ASI_DC_DATA_RX32 == ASI_REAL_DC_DATA_RX32);
+
+    /* 2. Reject headers with non-zero reserved hdr[6..7] and sync cleanly to next packet */
+    {
+        uint8_t buf[128];
+        size_t len = 0u;
+        uint8_t kbd_pay[10] = { ASI_KBD_REPORT_ID, 0, 0, ASI_HID_KEY_A, 0, 0, 0, 0, 0, 0 };
+        /* Bogus 8-byte header with hdr[6]=0x01 (must be rejected in Phase 1!) */
+        buf[len++] = 8u;
+        buf[len++] = ASI_REAL_DCHID_CH_REPORT;
+        buf[len++] = 16u;
+        buf[len++] = 0u;
+        buf[len++] = 0u;
+        buf[len++] = ASI_REAL_DCHID_IF_KBD;
+        buf[len++] = 0x01u; /* non-zero hdr[6] */
+        buf[len++] = 0x00u;
+        len += build_real_dchid_wire_pkt(ASI_REAL_DCHID_CH_REPORT, 5u, ASI_REAL_DCHID_IF_KBD,
+                                         0u, 0u, kbd_pay, (uint16_t)sizeof(kbd_pay),
+                                         buf + len, sizeof(buf) - len);
+
+        asi_real_dchid_rx_t rx;
+        asi_real_dchid_pkt_t pkt;
+        size_t consumed = 0u;
+        memset(&rx, 0, sizeof(rx));
+        asi_real_dchid_rx_reset(&rx);
+
+        CHECK(asi_real_dchid_rx_feed(&rx, buf, len, &consumed, &pkt) == ASI_COMPLETE);
+        CHECK(rx.checksum_errors == 0u && rx.resync_count == 8u);
+        CHECK(pkt.seq == 5u && pkt.iface == ASI_REAL_DCHID_IF_KBD && pkt.payload[3] == ASI_HID_KEY_A);
+    }
+
+    /* 3. CRC rescan recovers COMPLETE valid packet embedded inside false-positive header body */
+    {
+        uint8_t buf[256];
+        size_t len = 0u;
+        uint8_t kbd_pay[10] = { ASI_KBD_REPORT_ID, ASI_HID_MOD_LCTRL, 0, ASI_HID_KEY_ENTER, 0, 0, 0, 0, 0, 0 };
+        uint8_t valid_pkt[64];
+        size_t valid_len = build_real_dchid_wire_pkt(ASI_REAL_DCHID_CH_REPORT, 11u, ASI_REAL_DCHID_IF_KBD,
+                                                     0u, 0u, kbd_pay, (uint16_t)sizeof(kbd_pay),
+                                                     valid_pkt, sizeof(valid_pkt));
+        CHECK(valid_len == 32u);
+
+        /* False-positive outer header claiming pkt_len=48 (body_need=52) swallows 3 noise bytes
+         * + COMPLETE 32-byte valid_pkt + 17 trailing noise bytes! */
+        buf[len++] = 8u;
+        buf[len++] = ASI_REAL_DCHID_CH_REPORT;
+        buf[len++] = 48u;
+        buf[len++] = 0u;
+        buf[len++] = 99u;
+        buf[len++] = ASI_REAL_DCHID_IF_MT;
+        buf[len++] = 0u;
+        buf[len++] = 0u;
+        buf[len++] = 0xDEu;
+        buf[len++] = 0xADu;
+        buf[len++] = 0xBEu;
+        memcpy(buf + len, valid_pkt, valid_len);
+        len += valid_len;
+        for (size_t i = 0u; i < 17u; ++i) {
+            buf[len++] = 0x5Au;
+        }
+
+        asi_real_dchid_rx_t rx;
+        asi_real_dchid_pkt_t pkt;
+        size_t consumed = 0u;
+        memset(&rx, 0, sizeof(rx));
+        asi_real_dchid_rx_reset(&rx);
+
+        CHECK(asi_real_dchid_rx_feed(&rx, buf, len, &consumed, &pkt) == ASI_COMPLETE);
+        CHECK(consumed == len);
+        CHECK(rx.checksum_errors == 1u);
+        CHECK(pkt.channel == ASI_REAL_DCHID_CH_REPORT && pkt.seq == 11u &&
+              pkt.iface == ASI_REAL_DCHID_IF_KBD &&
+              pkt.payload[1] == ASI_HID_MOD_LCTRL && pkt.payload[3] == ASI_HID_KEY_ENTER);
+    }
+
+    /* 4. CRC rescan preserves PARTIAL valid packet tail across chunk boundary */
+    {
+        uint8_t buf[256];
+        size_t len = 0u;
+        uint8_t kbd_pay[10] = { ASI_KBD_REPORT_ID, 0, 0, ASI_HID_KEY_SPACE, 0, 0, 0, 0, 0, 0 };
+        uint8_t valid_pkt[64];
+        size_t valid_len = build_real_dchid_wire_pkt(ASI_REAL_DCHID_CH_REPORT, 22u, ASI_REAL_DCHID_IF_KBD,
+                                                     0u, 0u, kbd_pay, (uint16_t)sizeof(kbd_pay),
+                                                     valid_pkt, sizeof(valid_pkt));
+        CHECK(valid_len == 32u);
+
+        /* False-positive outer header claiming pkt_len=24 (body_need=28) swallows 12 noise bytes
+         * + FIRST 16 bytes of valid_pkt; remaining 16 bytes arrive in the next chunk! */
+        buf[len++] = 8u;
+        buf[len++] = ASI_REAL_DCHID_CH_REPORT;
+        buf[len++] = 24u;
+        buf[len++] = 0u;
+        buf[len++] = 1u;
+        buf[len++] = ASI_REAL_DCHID_IF_MT;
+        buf[len++] = 0u;
+        buf[len++] = 0u;
+        for (size_t i = 0u; i < 12u; ++i) {
+            buf[len++] = 0xEEu;
+        }
+        memcpy(buf + len, valid_pkt, valid_len);
+        len += valid_len;
+
+        size_t chunk1_len = 8u + 28u; /* Ends right at false-positive body boundary (16B into valid_pkt) */
+        asi_real_dchid_rx_t rx;
+        asi_real_dchid_pkt_t pkt;
+        size_t consumed = 0u;
+        memset(&rx, 0, sizeof(rx));
+        asi_real_dchid_rx_reset(&rx);
+
+        CHECK(asi_real_dchid_rx_feed(&rx, buf, chunk1_len, &consumed, &pkt) == ASI_ERR_CRC);
+        CHECK(consumed == chunk1_len && rx.checksum_errors == 1u);
+
+        /* Feed remaining 16 bytes -> immediately completes the embedded valid packet! */
+        CHECK(asi_real_dchid_rx_feed(&rx, buf + chunk1_len, len - chunk1_len, &consumed, &pkt) == ASI_COMPLETE);
+        CHECK(consumed == (len - chunk1_len));
+        CHECK(pkt.seq == 22u && pkt.iface == ASI_REAL_DCHID_IF_KBD &&
+              pkt.payload[3] == ASI_HID_KEY_SPACE);
+    }
+
+    /* 5. CRC rescan recovers TWO back-to-back valid packets swallowed by one false header */
+    {
+        uint8_t buf[256];
+        size_t len = 0u;
+        uint8_t p1_pay[10] = { ASI_KBD_REPORT_ID, 0, 0, ASI_HID_KEY_A, 0, 0, 0, 0, 0, 0 };
+        uint8_t p2_pay[10] = { ASI_KBD_REPORT_ID, 0, 0, ASI_HID_KEY_ENTER, 0, 0, 0, 0, 0, 0 };
+        uint8_t vp1[64], vp2[64];
+        size_t vp1_len = build_real_dchid_wire_pkt(ASI_REAL_DCHID_CH_REPORT, 31u, ASI_REAL_DCHID_IF_KBD,
+                                                   0u, 0u, p1_pay, (uint16_t)sizeof(p1_pay), vp1, sizeof(vp1));
+        size_t vp2_len = build_real_dchid_wire_pkt(ASI_REAL_DCHID_CH_REPORT, 32u, ASI_REAL_DCHID_IF_KBD,
+                                                   0u, 0u, p2_pay, (uint16_t)sizeof(p2_pay), vp2, sizeof(vp2));
+        CHECK(vp1_len == 32u && vp2_len == 32u);
+
+        /* False header claiming pkt_len=64 (body_need=68) swallows 2 noise bytes + vp1(32) + vp2(32) + 2 noise */
+        buf[len++] = 8u;
+        buf[len++] = ASI_REAL_DCHID_CH_REPORT;
+        buf[len++] = 64u;
+        buf[len++] = 0u;
+        buf[len++] = 0u;
+        buf[len++] = ASI_REAL_DCHID_IF_MT;
+        buf[len++] = 0u;
+        buf[len++] = 0u;
+        buf[len++] = 0xAAu;
+        buf[len++] = 0xBBu;
+        memcpy(buf + len, vp1, vp1_len); len += vp1_len;
+        memcpy(buf + len, vp2, vp2_len); len += vp2_len;
+        buf[len++] = 0xCCu;
+        buf[len++] = 0xDDu;
+
+        asi_real_dchid_rx_t rx;
+        asi_real_dchid_pkt_t pkt;
+        size_t consumed = 0u;
+        memset(&rx, 0, sizeof(rx));
+        asi_real_dchid_rx_reset(&rx);
+
+        CHECK(asi_real_dchid_rx_feed(&rx, buf, len, &consumed, &pkt) == ASI_COMPLETE);
+        CHECK(consumed == len && rx.checksum_errors == 1u);
+        CHECK(pkt.seq == 31u && pkt.payload[3] == ASI_HID_KEY_A);
+
+        /* Drain second replayed packet cleanly */
+        CHECK(asi_real_dchid_rx_feed(&rx, NULL, 0u, &consumed, &pkt) == ASI_COMPLETE);
+        CHECK(consumed == 0u && pkt.seq == 32u && pkt.payload[3] == ASI_HID_KEY_ENTER);
+    }
+}
+
+/* ==========================================================================
+ * Test 37: Shift+F3/Shift+F4 Passthrough & Actuator Default auto_feedback=false
+ * ========================================================================== */
+
+static void test_shift_f3_f4_passthrough_and_actuator_default_off(void)
+{
+    /* 1. Force Touch actuator defaults auto_feedback=false so light touches emit 0 TX */
+    asi_actuator_state_t act;
+    asi_actuator_cmd_t cmd;
+    asi_actuator_init(&act);
+    CHECK(act.enabled && !act.auto_feedback);
+    CHECK(!asi_actuator_eval_pressure(&act, 500u, true, 100u, &cmd));
+
+    /* 2. FnMode=1: Shift+F3 and Shift+F4 pass through raw (no Win+Tab / Win+S hijack) */
+    asi_kbd_state_t kbd;
+    uint8_t krep[ASI_KBD_HID_REPORT_SIZE];
+    const uint8_t empty[10]    = { 0x01u, 0, 0, 0, 0, 0, 0, 0, 0, 0x00u };
+    const uint8_t lsh_f3[10]   = { 0x01u, ASI_HID_MOD_LSHIFT, 0, ASI_HID_KEY_F3, 0, 0, 0, 0, 0, 0x00u };
+    const uint8_t rsh_f4[10]   = { 0x01u, ASI_HID_MOD_RSHIFT, 0, ASI_HID_KEY_F4, 0, 0, 0, 0, 0, 0x00u };
+    const uint8_t bare_f3[10]  = { 0x01u, 0, 0, ASI_HID_KEY_F3, 0, 0, 0, 0, 0, 0x00u };
+    const uint8_t bare_f4[10]  = { 0x01u, 0, 0, ASI_HID_KEY_F4, 0, 0, 0, 0, 0, 0x00u };
+
+    asi_kbd_state_init(&kbd);
+    CHECK(asi_kbd_get_fn_mode(&kbd) == ASI_FN_MODE_MAC_MEDIA);
+
+    CHECK(asi_hid_kbd_translate(&kbd, lsh_f3, sizeof(lsh_f3), krep) == ASI_OK);
+    CHECK(krep[1] == ASI_HID_MOD_LSHIFT && krep[3] == ASI_HID_KEY_F3);
+    /* Releasing Shift before F3 keeps raw F3 latched (no spurious Win+Tab) */
+    CHECK(asi_hid_kbd_translate(&kbd, bare_f3, sizeof(bare_f3), krep) == ASI_OK);
+    CHECK(krep[1] == 0u && krep[3] == ASI_HID_KEY_F3);
+    CHECK(asi_hid_kbd_translate(&kbd, empty, sizeof(empty), krep) == ASI_OK);
+
+    CHECK(asi_hid_kbd_translate(&kbd, rsh_f4, sizeof(rsh_f4), krep) == ASI_OK);
+    CHECK(krep[1] == ASI_HID_MOD_RSHIFT && krep[3] == ASI_HID_KEY_F4);
+    CHECK(asi_hid_kbd_translate(&kbd, empty, sizeof(empty), krep) == ASI_OK);
+
+    /* Bare F3 / F4 still map to Win+Tab / Win+S */
+    CHECK(asi_hid_kbd_translate(&kbd, bare_f3, sizeof(bare_f3), krep) == ASI_OK);
+    CHECK(krep[1] == ASI_HID_MOD_LGUI && krep[3] == ASI_HID_KEY_TAB);
+    CHECK(asi_hid_kbd_translate(&kbd, empty, sizeof(empty), krep) == ASI_OK);
+
+    CHECK(asi_hid_kbd_translate(&kbd, bare_f4, sizeof(bare_f4), krep) == ASI_OK);
+    CHECK(krep[1] == ASI_HID_MOD_LGUI && krep[3] == ASI_HID_KEY_S);
+    CHECK(asi_hid_kbd_translate(&kbd, empty, sizeof(empty), krep) == ASI_OK);
+}
+
 int main(void)
 {
     printf("=== AppleInput Multi-Transport Tier 1 Host Unit Tests ===\n");
@@ -5146,6 +5492,10 @@ int main(void)
     RUN_TEST(test_motion_sensors_and_telemetry_arbitration);
     RUN_TEST(test_smbios_profile_deferred_d9_and_anti_wall_auto_expand);
     RUN_TEST(test_cmd_mod_chord_guard_and_kbd_backlight_hold_repeat);
+    RUN_TEST(test_ptp_5finger_freed_contact_id_promotion);
+    RUN_TEST(test_bottom_origin_corner_right_click_mac16_13);
+    RUN_TEST(test_dockchannel_crc_rescan_hdr67_and_mmio_offsets);
+    RUN_TEST(test_shift_f3_f4_passthrough_and_actuator_default_off);
 
     printf("\nSummary: %d/%d test suites passed.\n",
            g_tests_run - g_tests_failed, g_tests_run);

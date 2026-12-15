@@ -341,14 +341,29 @@ static void brcm_bt_prime_d2h_ring(brcm_bt_pcie_t *bt, brcm_bt_xfer_ring_t *ring
     (void)brcm_bt_ring_doorbell(bt, ring->doorbell, init_head);
 }
 
-static void brcm_bt_advance_d2h_credit(brcm_bt_pcie_t *bt, brcm_bt_xfer_ring_t *ring)
+static void brcm_bt_advance_d2h_credits_batch(brcm_bt_pcie_t *bt,
+                                              const uint16_t  credits[BRCM_BT_XFER_RING_ACTIVE_COUNT])
 {
-    if (bt == NULL || ring == NULL || !ring->created || ring->n_entries < 2U) {
+    if (bt == NULL || credits == NULL) {
         return;
     }
-    if (!ring->is_virtual && !ring->d2h_buffers_only) {
+
+    bool any_credits = false;
+    for (uint32_t r = 0U; r < BRCM_BT_XFER_RING_ACTIVE_COUNT; r++) {
+        if (credits[r] > 0U) {
+            brcm_bt_xfer_ring_t *ring = &bt->xfer_rings[r];
+            if (ring->created && ring->n_entries >= 2U &&
+                (ring->is_virtual || ring->d2h_buffers_only)) {
+                any_credits = true;
+                break;
+            }
+        }
+    }
+    if (!any_credits) {
         return;
     }
+
+    /* Poke BAR0_SLEEP_CONTROL_AWAKE ONCE per drained batch instead of per packet */
     if (bt->rti_booted && bt->dev != NULL && bt->dev->ops != NULL &&
         bt->dev->profile != NULL &&
         bt->dev->cur_bar0_win == bt->dev->profile->pcie2_core_base) {
@@ -356,15 +371,39 @@ static void brcm_bt_advance_d2h_credit(brcm_bt_pcie_t *bt, brcm_bt_xfer_ring_t *
                                    BRCM_BT_BAR0_SLEEP_CONTROL,
                                    BRCM_BT_SLEEP_AWAKE);
     }
-    uint16_t head = brcm_bt_get_xfer_head(bt, ring->ring_id);
-    if (head >= ring->n_entries) {
-        head = ring->head;
+
+    uint16_t new_heads[BRCM_BT_XFER_RING_ACTIVE_COUNT];
+    bool ring_dirty[BRCM_BT_XFER_RING_ACTIVE_COUNT];
+    for (uint32_t r = 0U; r < BRCM_BT_XFER_RING_ACTIVE_COUNT; r++) {
+        new_heads[r]  = 0U;
+        ring_dirty[r] = false;
+        if (credits[r] == 0U) {
+            continue;
+        }
+        brcm_bt_xfer_ring_t *ring = &bt->xfer_rings[r];
+        if (!ring->created || ring->n_entries < 2U ||
+            (!ring->is_virtual && !ring->d2h_buffers_only)) {
+            continue;
+        }
+        uint16_t head = brcm_bt_get_xfer_head(bt, ring->ring_id);
+        if (head >= ring->n_entries) {
+            head = ring->head;
+        }
+        head = (uint16_t)(((uint32_t)head + (uint32_t)credits[r]) % (uint32_t)ring->n_entries);
+        ring->head    = head;
+        new_heads[r]  = head;
+        ring_dirty[r] = true;
+        brcm_bt_set_xfer_head(bt, ring->ring_id, head);
     }
-    head = (uint16_t)((head + 1U) % ring->n_entries);
-    ring->head = head;
-    brcm_bt_set_xfer_head(bt, ring->ring_id, head);
+
+    /* Single barrier before issuing batched BAR0 doorbells for updated D2H rings */
     brcm_bt_barrier(bt);
-    (void)brcm_bt_ring_doorbell(bt, ring->doorbell, head);
+
+    for (uint32_t r = 0U; r < BRCM_BT_XFER_RING_ACTIVE_COUNT; r++) {
+        if (ring_dirty[r]) {
+            (void)brcm_bt_ring_doorbell(bt, bt->xfer_rings[r].doorbell, new_heads[r]);
+        }
+    }
 }
 
 /* ==========================================================================
@@ -487,7 +526,11 @@ static void brcm_bt_acl_q_push(brcm_bt_pcie_t *bt, const uint8_t *data, uint16_t
 
 static void brcm_bt_sco_q_push(brcm_bt_pcie_t *bt, const uint8_t *data, uint16_t len)
 {
-    if (len == 0U || len > BRCM_BT_SCO_MAX_PAYLOAD || bt->sco_q_count >= BRCM_BT_SCO_Q_DEPTH) {
+    if (len == 0U || len > BRCM_BT_SCO_MAX_PAYLOAD) {
+        return;
+    }
+    if (bt->sco_q_count >= BRCM_BT_SCO_Q_DEPTH) {
+        bt->sco_drops++;
         return;
     }
     brcm_bt_rx_sco_slot_t *s = &bt->sco_q[bt->sco_q_head];
@@ -1368,20 +1411,25 @@ static uint32_t brcm_bt_drain_event_ring(brcm_bt_pcie_t *bt, brcm_bt_comp_ring_t
         return 0U;
     }
 
+    uint16_t hw_head = brcm_bt_get_comp_head(bt, c->ring_id);
+    if (hw_head >= c->n_entries) {
+        return 0U;
+    }
+    c->head = hw_head;
+    if (c->tail == c->head) {
+        return 0U;
+    }
+
+    /* Single dma_rmb() before consuming the entire available completion batch */
+    brcm_bt_barrier(bt);
+
+    uint16_t d2h_credits[BRCM_BT_XFER_RING_ACTIVE_COUNT];
+    for (uint32_t r = 0U; r < BRCM_BT_XFER_RING_ACTIVE_COUNT; r++) {
+        d2h_credits[r] = 0U;
+    }
+
     uint32_t drained = 0U;
-
-    while (drained < c->n_entries) {
-        uint16_t hw_head = brcm_bt_get_comp_head(bt, c->ring_id);
-        if (hw_head >= c->n_entries) {
-            break;
-        }
-        c->head = hw_head;
-        if (c->tail == c->head) {
-            break;
-        }
-        /* dma_rmb(): prevent ARM64 speculative read of entry before hw_head load */
-        brcm_bt_barrier(bt);
-
+    while (c->tail != c->head && drained < c->n_entries) {
         const uint8_t *entry = (const uint8_t *)c->dma.vaddr +
                                ((size_t)c->tail * (size_t)c->stride);
         /*
@@ -1448,30 +1496,30 @@ static uint32_t brcm_bt_drain_event_ring(brcm_bt_pcie_t *bt, brcm_bt_comp_ring_t
             bt->comp_invalid_entries++;
         }
 
-        /*
-         * Advance completion_ring_tail BEFORE ringing the D2H transfer doorbell
-         * (matching Linux hci_bcm4377.c:833-835) so firmware immediately sees
-         * freed completion ring space before producing the next D2H event/ACL.
-         */
         uint16_t old_tail = c->tail;
         c->tail = (uint16_t)((c->tail + 1U) % c->n_entries);
         if (c->acked_head == old_tail) {
             c->acked_head = c->tail;
         }
-        brcm_bt_set_comp_tail(bt, c->ring_id, c->tail);
-        brcm_bt_barrier(bt);
 
-        /*
-         * Exact Linux hci_bcm4377.c bcm4377_handle_event() lines 695-699:
-         * ALWAYS advance xfer_ring_head[ring_id] and ring doorbell for EVERY
-         * D2H completion (both virtual HCI_D2H/SCO_D2H and buffered ACL_D2H)!
-         */
+        /* Accumulate D2H transfer credits to commit & ring doorbell ONCE after the loop */
         if (src_xfer != NULL && src_xfer->created &&
             (src_xfer->is_virtual || src_xfer->d2h_buffers_only)) {
-            brcm_bt_advance_d2h_credit(bt, src_xfer);
+            d2h_credits[ring_id]++;
         }
 
         drained++;
+    }
+
+    if (drained > 0U) {
+        /*
+         * Advance completion_ring_tail ONCE BEFORE ringing D2H transfer doorbells
+         * (matching Linux hci_bcm4377.c:833-835) so firmware immediately sees
+         * freed completion ring space before producing the next D2H event/ACL.
+         */
+        brcm_bt_set_comp_tail(bt, c->ring_id, c->tail);
+        brcm_bt_barrier(bt);
+        brcm_bt_advance_d2h_credits_batch(bt, d2h_credits);
     }
 
     return drained;

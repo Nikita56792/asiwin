@@ -16,7 +16,7 @@ Signature="$WINDOWS NT$"
 Class=MEDIA
 ClassGuid={4d36e96c-e325-11ce-bfc1-08002be10318}
 Provider=%ProviderName%
-DriverVer=12/10/2026,1.0.0.32
+DriverVer=12/15/2026,1.0.0.33
 CatalogFile=AppleAudio.cat
 PnpLockdown=1
 
@@ -33,7 +33,7 @@ DefaultDestDir = 13
 %AppleAudioT8112.DeviceDesc%=AppleAudio_Install,ACPI\APPL8112_AUD
 %AppleAudioT6020.DeviceDesc%=AppleAudio_Install,ACPI\APA06020
 %AppleAudioT6021.DeviceDesc%=AppleAudio_Install,ACPI\APA06021
-%AppleAudioT8132.DeviceDesc%=AppleAudio_Install,ACPI\APA08132
+%AppleAudioT8132.DeviceDesc%=AppleAudio_T8132,ACPI\APA08132
 %AppleAudioT6040.DeviceDesc%=AppleAudio_Install,ACPI\APA06040
 %AppleAudioT6040.DeviceDesc%=AppleAudio_Install,ACPI\APPL6040_AUD
 %AppleAudioT6041.DeviceDesc%=AppleAudio_Install,ACPI\APA06041
@@ -53,6 +53,42 @@ HKR, "Interrupt Management", 0x00000010
 HKR, "Interrupt Management\Affinity Policy", 0x00000010
 HKR, "Interrupt Management\Affinity Policy", DevicePolicy, 0x00010001, 4
 HKR, "Interrupt Management\Affinity Policy", AssignmentSetOverride, 0x00000001, F0,00,00,00,00,00,00,00
+
+[AppleAudio_T8132.NT]
+CopyFiles=AppleAudio_CopyFiles
+
+[AppleAudio_T8132.NT.HW]
+AddReg=AppleAudio_T8132_Affinity.AddReg
+
+[AppleAudio_T8132_Affinity.AddReg]
+HKR, "Interrupt Management", 0x00000010
+HKR, "Interrupt Management\Affinity Policy", 0x00000010
+HKR, "Interrupt Management\Affinity Policy", DevicePolicy, 0x00010001, 4
+HKR, "Interrupt Management\Affinity Policy", AssignmentSetOverride, 0x00000001, C0,03,00,00,00,00,00,00
+
+[AppleAudio_T8132.NT.Services]
+AddService=AppleAudio,%SPSVCINST_ASSOCSERVICE%,AppleAudio_Service
+
+[AppleAudio_T8132.NT.Wdf]
+KmdfService=AppleAudio,AppleAudio_Wdf
+
+[AppleAudio_T8132.NT.Interfaces]
+AddInterface=%KSCATEGORY_AUDIO%,    %KSNAME_Speaker%,    AppleAudio.I.Speaker
+AddInterface=%KSCATEGORY_RENDER%,   %KSNAME_Speaker%,    AppleAudio.I.Speaker
+AddInterface=%KSCATEGORY_REALTIME%, %KSNAME_Speaker%,    AppleAudio.I.Speaker
+AddInterface=%KSCATEGORY_TOPOLOGY%, %KSNAME_Speaker%,    AppleAudio.I.Speaker
+AddInterface=%KSCATEGORY_AUDIO%,    %KSNAME_Headphone%,  AppleAudio.I.Headphone
+AddInterface=%KSCATEGORY_RENDER%,   %KSNAME_Headphone%,  AppleAudio.I.Headphone
+AddInterface=%KSCATEGORY_REALTIME%, %KSNAME_Headphone%,  AppleAudio.I.Headphone
+AddInterface=%KSCATEGORY_TOPOLOGY%, %KSNAME_Headphone%,  AppleAudio.I.Headphone
+AddInterface=%KSCATEGORY_AUDIO%,    %KSNAME_Microphone%, AppleAudio.I.Microphone
+AddInterface=%KSCATEGORY_CAPTURE%,  %KSNAME_Microphone%, AppleAudio.I.Microphone
+AddInterface=%KSCATEGORY_REALTIME%, %KSNAME_Microphone%, AppleAudio.I.Microphone
+AddInterface=%KSCATEGORY_TOPOLOGY%, %KSNAME_Microphone%, AppleAudio.I.Microphone
+AddInterface=%KSCATEGORY_AUDIO%,    %KSNAME_HdmiAudio%,  AppleAudio.I.Hdmi
+AddInterface=%KSCATEGORY_RENDER%,   %KSNAME_HdmiAudio%,  AppleAudio.I.Hdmi
+AddInterface=%KSCATEGORY_REALTIME%, %KSNAME_HdmiAudio%,  AppleAudio.I.Hdmi
+AddInterface=%KSCATEGORY_TOPOLOGY%, %KSNAME_HdmiAudio%,  AppleAudio.I.Hdmi
 
 [AppleAudio_Install.NT.Services]
 AddService=AppleAudio,%SPSVCINST_ASSOCSERVICE%,AppleAudio_Service

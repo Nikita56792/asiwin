@@ -175,6 +175,7 @@ typedef struct {
 
 /* Battery & Charger Keys */
 #define APPLE_SMC_KEY_B0AV  APPLE_SMC_FOURCC('B', '0', 'A', 'V') /* Battery voltage (mV, ui16) */
+#define APPLE_SMC_KEY_B0DV  APPLE_SMC_FOURCC('B', '0', 'D', 'V') /* Battery design/nominal voltage (mV, ui16) */
 #define APPLE_SMC_KEY_B0AC  APPLE_SMC_FOURCC('B', '0', 'A', 'C') /* Battery current (mA, si16) */
 #define APPLE_SMC_KEY_B0RM  APPLE_SMC_FOURCC('B', '0', 'R', 'M') /* Remaining cap (mAh, ui16) */
 #define APPLE_SMC_KEY_B0FC  APPLE_SMC_FOURCC('B', '0', 'F', 'C') /* Full charge cap (mAh, ui16) */
@@ -320,17 +321,31 @@ typedef struct {
     uint8_t  flags;
 } apple_smc_key_info_t;
 
+#define APPLE_SMC_CPU_TEMP_KEY_COUNT    26u
+#define APPLE_SMC_GPU_TEMP_KEY_COUNT    6u
+#define APPLE_SMC_BATT_TEMP_KEY_COUNT   3u
+#define APPLE_SMC_THERM_CACHE_COUNT     (APPLE_SMC_CPU_TEMP_KEY_COUNT + \
+                                         APPLE_SMC_GPU_TEMP_KEY_COUNT + \
+                                         APPLE_SMC_BATT_TEMP_KEY_COUNT)
+
 typedef struct {
-    apple_smc_transport_ops_t ops;
-    uint64_t                  shmem_addr;
-    uint8_t                   next_msg_id;
-    uint32_t                  last_notification;
-    uint64_t                  notification_count;
-    uint32_t                  rtkit_sys_acks;
-    uint32_t                  cpu_temp_absent_mask;
-    uint32_t                  gpu_temp_absent_mask;
-    uint8_t                   batt_temp_absent_mask;
-    bool                      m4_cpu_keys_present;
+    uint32_t type_fourcc;
+    uint8_t  size;
+    bool     valid;
+} apple_smc_therm_key_cache_t;
+
+typedef struct {
+    apple_smc_transport_ops_t   ops;
+    uint64_t                    shmem_addr;
+    uint8_t                     next_msg_id;
+    uint32_t                    last_notification;
+    uint64_t                    notification_count;
+    uint32_t                    rtkit_sys_acks;
+    uint32_t                    cpu_temp_absent_mask;
+    uint32_t                    gpu_temp_absent_mask;
+    uint8_t                     batt_temp_absent_mask;
+    apple_smc_therm_key_cache_t therm_key_cache[APPLE_SMC_THERM_CACHE_COUNT];
+    bool                        m4_cpu_keys_present;
     bool                      batt_temp_absent;
     bool                      lid_valid;
     bool                      lid_closed;
@@ -402,17 +417,27 @@ typedef struct {
 #define APPLE_THERMAL_ACPI_MAX_DK         4032u   /* 130.0 C upper EL2 TMPC bound */
 #define APPLE_THERMAL_CRITICAL_DC         950     /*  95.0 C soft throttle / fan fail-safe */
 #define APPLE_THERMAL_HARD_GUARD_DC       1050    /* 105.0 C hard thermal guard floor */
-#define APPLE_THERMAL_FANLESS_START_DC    850     /*  85.0 C macOS-grade fanless onset (100%) */
-#define APPLE_THERMAL_FANLESS_MID_DC      950     /*  95.0 C fanless slope point (75%) */
-#define APPLE_THERMAL_FANLESS_HIGH_DC     1020    /* 102.0 C fanless slope point (45%) */
-#define APPLE_THERMAL_FANLESS_MAX_DC      1060    /* 106.0 C fanless floor (30%) */
+#define APPLE_THERMAL_FANLESS_START_DC    850     /*  85.0 C M1/M2 fanless onset (100%) */
+#define APPLE_THERMAL_FANLESS_MID_DC      950     /*  95.0 C M1/M2 fanless slope point (75%) */
+#define APPLE_THERMAL_FANLESS_HIGH_DC     1020    /* 102.0 C M1/M2 fanless slope point (45%) */
+#define APPLE_THERMAL_FANLESS_MAX_DC      1060    /* 106.0 C M1/M2 fanless floor (30%) */
+#define APPLE_THERMAL_M4_FANLESS_START_DC 940     /*  94.0 C M4 fanless onset (100%) */
+#define APPLE_THERMAL_M4_FANLESS_MID_DC   1020    /* 102.0 C M4 fanless slope point (75%) */
+#define APPLE_THERMAL_M4_FANLESS_HIGH_DC  1080    /* 108.0 C M4 fanless slope point (50%) */
+#define APPLE_THERMAL_M4_FANLESS_MAX_DC   1120    /* 112.0 C M4 fanless floor (35%) */
+#define APPLE_THERMAL_M4_FANLESS_HIGH_PCT 50u
+#define APPLE_THERMAL_M4_FANLESS_FLOOR_PCT 35u
+#define APPLE_THERMAL_GPU_SOAK_OFFSET_DC  50      /*   5.0 C GPU soak offset: max(cpu_ema, gpu_ema - 5 C) */
 #define APPLE_THERMAL_FANLESS_HYST_DC     30      /*   3.0 C fanless recovery hysteresis */
 #define APPLE_SMC_ATTACH_FAIL_CEILING_PCT 70u     /* Safe 70% balanced clock on SMC attach failure */
+#define APPLE_BATT_DEFAULT_NOMINAL_MV     11400u  /* 3-cell Li-Ion nominal voltage fallback (mV) */
 #define APPLE_BATT_UNKNOWN_CAPACITY       0xFFFFFFFFu
 #define APPLE_BATT_UNKNOWN_RATE           INT32_MIN /* Windows BATTERY_UNKNOWN_RATE (0x80000000) */
 
 typedef struct {
     int32_t  ema_deci_c;       /* Smoothed CPU temperature in tenths of C */
+    int32_t  last_raw_dc;      /* Most recent clamped raw CPU sample (0.1 C) */
+    uint32_t last_output_dk;   /* Most recent filtered+guarded output in deci-Kelvin */
     uint32_t crit_streak;      /* Consecutive samples >= APPLE_THERMAL_ACPI_CRIT_DC (120.0 C) */
     bool     seeded;           /* True after first valid sample seeds EMA */
 } apple_thermal_acpi_filter_t;
@@ -445,7 +470,13 @@ typedef struct {
     int32_t  target_temp_dc;       /* PID setpoint (default 600 = 60.0 C) */
     int32_t  critical_temp_dc;     /* Fail-safe max-RPM threshold (default 950 = 95.0 C) */
     int32_t  hard_guard_temp_dc;   /* Hard thermal guard threshold (default 1050 = 105.0 C) */
-    int32_t  fanless_start_dc;     /* Fanless throttle onset (default 850 = 85.0 C) */
+    int32_t  fanless_start_dc;     /* Fanless onset -> 100% (M2: 850, M4: 940) */
+    int32_t  fanless_mid_dc;       /* Fanless 75% point (M2: 950, M4: 1020; 0 = derive from critical) */
+    int32_t  fanless_high_dc;      /* Fanless high slope point (M2: 1020->45%, M4: 1080->50%) */
+    int32_t  fanless_max_dc;       /* Fanless floor threshold (M2: 1060->30%, M4: 1120->35%) */
+    uint32_t fanless_high_pct;     /* Fanless ceiling % at fanless_high_dc (M2: 45, M4: 50) */
+    uint32_t fanless_floor_pct;    /* Fanless floor % at >= fanless_max_dc (M2: 30, M4: 35) */
+    bool     is_m4_fanless;        /* True on fanless M4 T8132 (selects 94/102/108/112 C curve) */
     int32_t  kp_q8;                /* Proportional gain (RPM per dC, Q8 fixed-point) */
     int32_t  ki_q8;                /* Integral gain (Q8 fixed-point) */
     int32_t  kd_q8;                /* Derivative gain (Q8 fixed-point) */
@@ -453,7 +484,7 @@ typedef struct {
 } apple_fan_pid_config_t;
 
 typedef struct {
-    uint8_t                fan_count;   /* 0 = fanless (M2 Air T8112), 1..2 = MacBook Pro */
+    uint8_t                fan_count;   /* 0 = fanless (M2 Air T8112 / M4 Air T8132), 1..2 = MacBook Pro */
     apple_fan_channel_t    fans[APPLE_SMC_MAX_FANS];
     apple_fan_pid_config_t cfg;
     int32_t                integral_acc;
@@ -465,6 +496,11 @@ typedef struct {
     uint32_t               recommended_dvfs_ceiling_pct; /* Output fed to apple_dvfs_pep */
     int32_t                fanless_effective_peak_dc;    /* Hysteresis-filtered fanless peak temp */
     bool                   fanless_throttling;           /* True while fanless throttle engaged */
+    int32_t                cpu_ema_dc;                   /* EMA-smoothed CPU die temp (0.1 C) */
+    bool                   cpu_ema_seeded;
+    int32_t                gpu_ema_dc;                   /* EMA-smoothed GPU die temp (0.1 C) */
+    bool                   gpu_ema_seeded;
+    int32_t                last_weighted_temp_dc;        /* max(cpu_ema, gpu_ema - 5.0 C) */
     bool                   initialized;
 } apple_fan_ctrl_t;
 
@@ -547,6 +583,7 @@ uint32_t apple_smc_dc_to_deci_kelvin(int32_t deci_c);
 /* EMA smoothing + 5-sample sustained >= 120.0 C critical guard for EL2 ACPI TMPC (0xF4008018). */
 void     apple_thermal_acpi_filter_init(apple_thermal_acpi_filter_t *flt);
 uint32_t apple_thermal_filter_acpi_dk(apple_thermal_acpi_filter_t *flt, int32_t raw_dc);
+uint32_t apple_thermal_filter_get_acpi_dk(const apple_thermal_acpi_filter_t *flt);
 
 /* Core SMC RTKit session & key operations. */
 apple_smc_status_t apple_smc_init(apple_smc_dev_t *smc, const apple_smc_transport_ops_t *ops);
@@ -662,10 +699,21 @@ uint8_t            apple_smc_compute_auto_display_level(uint32_t lux);
 
 /* Dual-Fan PID Controller + Fail-Safe Max-RPM + Fanless Thermal Throttling. */
 void apple_fan_ctrl_default_config(apple_fan_pid_config_t *cfg);
+void apple_fan_ctrl_config_for_soc(apple_fan_pid_config_t *cfg, uint32_t soc_chip_id);
 
 apple_smc_status_t apple_fan_ctrl_init(apple_fan_ctrl_t *ctrl,
                                        apple_smc_dev_t *smc,
                                        const apple_fan_pid_config_t *cfg);
+
+/* Update CPU/GPU EMA temperatures and return weighted effective temp:
+ * max(cpu_ema, gpu_ema - 5.0 C) when both CPU & GPU are valid. */
+int32_t apple_fan_ctrl_update_ema_temp(apple_fan_ctrl_t *ctrl,
+                                       const apple_thermal_snapshot_t *therm);
+
+/* Evaluate fanless thermal curve using EMA-smoothed, GPU-weighted thermal snapshot. */
+uint32_t apple_fan_ctrl_eval_fanless_snapshot(apple_fan_ctrl_t *ctrl,
+                                              const apple_thermal_snapshot_t *therm,
+                                              bool sensor_failed);
 
 /* Restore SMC automatic firmware fan control (F*Md = 0); no-op on fanless Macs. */
 apple_smc_status_t apple_fan_ctrl_restore_auto(apple_fan_ctrl_t *ctrl,

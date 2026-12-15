@@ -66,14 +66,17 @@ extern "C" {
 #define ANS_RTKIT_MGMT_AP_PWR_STATE   0x0bu
 #define ANS_RTKIT_MGMT_AP_PWR_ACK     0x0bu
 
-/* System endpoint message types (bits [59:52]) */
+/* System endpoint message types (bits [59:52]; v12 OSLOG uses bits [63:56]) */
 #define ANS_RTKIT_MSG_BUFFER_REQUEST  0x01u
 #define ANS_RTKIT_MSG_SYSLOG_LOG      0x05u
 #define ANS_RTKIT_MSG_SYSLOG_INIT     0x08u
 #define ANS_RTKIT_MSG_IOREPORT_ACK8   0x08u
 #define ANS_RTKIT_MSG_IOREPORT_ACKC   0x0cu
-#define ANS_RTKIT_MSG_OSLOG_INIT      0x10u
-#define ANS_RTKIT_MSG_OSLOG_ACK       0x30u
+#define ANS_RTKIT_OSLOG_V12_SHIFT     56u
+#define ANS_RTKIT_MSG_OSLOG_INIT      0x10u /* v12: (msg >> 56) & 0xff == 0x10 */
+#define ANS_RTKIT_MSG_OSLOG_ACK       0x30u /* v12: 0x30ULL << 56 */
+#define ANS_RTKIT_MSG_OSLOG_V11_INIT  0x01u /* v11: (msg >> 52) & 0xff == 0x01 */
+#define ANS_RTKIT_MSG_OSLOG_V11_ACK   0x02u /* v11: 0x02ULL << 52 */
 
 /* RTKit power states */
 #define ANS_RTKIT_PWR_OFF             0x0000u
@@ -187,6 +190,8 @@ typedef struct ans_rtkit {
     uint32_t                     syslog_entry_size;
 
     ans_rtkit_stats_t            stats;
+    ans_asc_msg_t                pending_tx;
+    bool                         has_pending_tx;
     bool                         crashed;
 } ans_rtkit_t;
 
@@ -217,6 +222,10 @@ ans_rtkit_status_t ans_rtkit_boot(ans_rtkit_t *rtk, uint32_t timeout_us);
 
 /* Process up to `budget` pending I2A mailbox messages; returns APP_MSG if ep >= 0x20 */
 ans_rtkit_status_t ans_rtkit_service(ans_rtkit_t *rtk, uint32_t budget, ans_asc_msg_t *app_msg_out);
+
+/* Non-blocking runtime servicing for ISR/DIRQL paths (send timeout_us = 0; never stalls) */
+ans_rtkit_status_t ans_rtkit_service_noblock(ans_rtkit_t *rtk, uint32_t budget,
+                                             ans_asc_msg_t *app_msg_out);
 
 /* Clean power-down / wake transitions & buffer cleanup */
 ans_rtkit_status_t ans_rtkit_quiesce(ans_rtkit_t *rtk, uint32_t timeout_us);

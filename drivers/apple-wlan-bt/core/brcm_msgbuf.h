@@ -111,7 +111,13 @@ typedef enum brcm_ring_id {
 #define BRCM_WLC_DISASSOC               52U
 #define BRCM_WLC_SET_ROAM_TRIGGER       55U
 #define BRCM_WLC_SET_ROAM_DELTA         57U
+#define BRCM_WLC_SET_PM                 86U
 #define BRCM_WLC_SET_WSEC               134U
+
+/* Broadcom 802.11 Power Save modes for BRCM_WLC_SET_PM (wlioctl.h) */
+#define BRCM_PM_OFF                     0U /* Active / zero DTIM sleep latency */
+#define BRCM_PM_MAX                     1U /* Maximum 802.11 power save */
+#define BRCM_PM_FAST                    2U /* Fast PS (causes 100-300 ms DTIM spikes) */
 #define BRCM_WLC_SET_WPA_AUTH           165U
 #define BRCM_WLC_SET_SCAN_CHANNEL_TIME  185U
 #define BRCM_WLC_SCB_DEAUTH_FOR_REASON  201U
@@ -194,6 +200,7 @@ typedef enum brcm_ring_id {
 #define BRCM_EV_REASSOC_IND             10U
 #define BRCM_EV_DISASSOC_IND            12U
 #define BRCM_EV_LINK                    16U
+#define BRCM_EV_ROAM                    19U
 #define BRCM_EV_SCAN_COMPLETE           26U
 #define BRCM_EV_PSK_SUP                 46U
 #define BRCM_EV_IF                      54U
@@ -251,6 +258,7 @@ typedef enum brcm_ring_id {
 #define BRCM_WDI_TLV_UNICAST_CIPHER_ALGO_LIST   0x003EU
 #define BRCM_WDI_TLV_CONNECTION_SETTINGS        0x003FU
 #define BRCM_WDI_TLV_EXTRA_ASSOC_REQ_IES        0x0040U
+#define BRCM_WDI_TLV_POWER_STATE                0x0044U
 #define BRCM_WDI_TLV_CIPHER_KEY_TKIP_KEY        0x0049U
 #define BRCM_WDI_TLV_CIPHER_KEY_TKIP_MIC        0x004AU
 #define BRCM_WDI_TLV_CIPHER_KEY_TKIP_INFO       0x004BU
@@ -384,6 +392,9 @@ typedef enum brcm_ring_id {
 
 /* PCIe2 MSI / Mailbox Interrupt Bits */
 #define BRCM_PCIE2_MB_INT_D2H_DB        0x00000001U
+#define BRCM_PCIE2_MB_INT_FN0_0         0x00000100U
+#define BRCM_PCIE2_MB_INT_FN0_1         0x00000200U
+#define BRCM_PCIE2_MB_INT_FN0           (BRCM_PCIE2_MB_INT_FN0_0 | BRCM_PCIE2_MB_INT_FN0_1)
 #define BRCM_PCIE2_MB_INT_D2H0_DB0      0x00010000U
 #define BRCM_PCIE2_MB_INT_D2H0_DB1      0x00020000U
 #define BRCM_PCIE2_MB_INT_D2H1_DB0      0x00040000U
@@ -498,6 +509,9 @@ typedef struct brcm_msgbuf {
     uint32_t                 ioctl_sent_count;
     uint32_t                 ioctl_resp_count;
     uint32_t                 event_rx_count;
+    uint32_t                 ioctlresp_repost_mask;
+    uint32_t                 eventbuf_repost_mask;
+    uint32_t                 ctrl_repost_retries;
     uint32_t                 flowring_create_ok;
     uint32_t                 flowring_delete_ok;
     uint32_t                 last_ioctl_cmd;
@@ -531,12 +545,21 @@ typedef enum brcm_ctrl_cmplt_kind {
     BRCM_CTRL_CMPLT_EVENT = 2
 } brcm_ctrl_cmplt_kind_t;
 
+/* Split-channel connected background scan caps (prevents 200-600 ms ping spikes) */
+#define BRCM_CONNECTED_SCAN_HOME_TIME_MS    60U
+#define BRCM_CONNECTED_SCAN_ACTIVE_TIME_MS  25U
+#define BRCM_CONNECTED_SCAN_PASSIVE_TIME_MS 60U
+#define BRCM_CONNECTED_SCAN_NPROBES         1U
+
 /* 802.11 Scan & Connect Request Descriptors */
 typedef struct brcm_scan_params {
     uint8_t  ssid[BRCM_MSGBUF_MAX_SSID_LEN];
     uint8_t  ssid_len;
     uint8_t  scan_type;      /* 0 = active, 1 = passive */
-    uint16_t active_time_ms;
+    uint16_t active_time_ms; /* 0 = firmware default (-1) */
+    uint16_t passive_time_ms;/* 0 = firmware default (-1) */
+    uint16_t home_time_ms;   /* 0 = firmware default (-1) */
+    uint16_t nprobes;        /* 0 = firmware default (-1) */
     uint16_t nchannels;
     uint16_t channels[64];
 } brcm_scan_params_t;
@@ -622,7 +645,7 @@ typedef struct brcm_wdi_sae_params {
 
 /* Configurable Roaming Policy */
 typedef struct brcm_roam_policy {
-    bool     roam_off;           /* false = autonomous + WDI roaming enabled */
+    bool     roam_off;           /* true = autonomous FW roam off; WDI_TASK_ROAM active */
     int32_t  roam_trigger_dbm;   /* RSSI threshold e.g. -75 dBm */
     uint32_t roam_delta_db;      /* Minimum candidate RSSI improvement e.g. 10 dB */
     uint32_t roam_scan_period_s; /* Background roam scan cadence in seconds */
@@ -858,6 +881,27 @@ void brcm_msgbuf_get_ctrl_indices(const brcm_msgbuf_t *mb,
                                   uint16_t            *out_d2h_w,
                                   uint16_t            *out_d2h_r);
 
+/* Retry any deferred IOCTLRESP_BUF_POST / EVENT_BUF_POST slots after H2D_CTRL RING_FULL */
+uint32_t brcm_msgbuf_repost_pending_ctrl_bufs(brcm_msgbuf_t *mb);
+
+/* Pending RXBUF_POST slot bitmap tracker (prevents permanent RX DMA slot leaks on RING_FULL) */
+#define BRCM_RX_REPOST_MAX_SLOTS        512U
+#define BRCM_RX_REPOST_WORDS            (BRCM_RX_REPOST_MAX_SLOTS / 64U)
+
+typedef struct brcm_rx_repost_tracker {
+    uint64_t pending_mask[BRCM_RX_REPOST_WORDS];
+    uint32_t pending_count;
+    uint32_t retry_ok_count;
+} brcm_rx_repost_tracker_t;
+
+void     brcm_rx_repost_tracker_init(brcm_rx_repost_tracker_t *tr);
+void     brcm_rx_repost_tracker_mark(brcm_rx_repost_tracker_t *tr, uint32_t slot_idx);
+uint32_t brcm_rx_repost_tracker_retry(brcm_rx_repost_tracker_t *tr,
+                                      brcm_msgbuf_t            *mb,
+                                      uint64_t                  rx_slab_iova,
+                                      uint16_t                  rx_buf_bytes,
+                                      bool                      commit_and_bell);
+
 /*
  * Polls D2H_CTRL_COMPLETE for either an IOCTL_CMPLT (0x0C) or a WL_EVENT (0x0E),
  * automatically reposting IOCTLRESP_BUF_POST / EVENT_BUF_POST buffers to H2D_CTRL_SUBMIT.
@@ -985,6 +1029,11 @@ brcm_status_t brcm_msgbuf_cmd_set_wlc_down(brcm_msgbuf_t *mb,
                                            uint8_t        ifidx,
                                            uint16_t      *out_trans_id);
 
+brcm_status_t brcm_msgbuf_cmd_set_pm(brcm_msgbuf_t *mb,
+                                     uint8_t        ifidx,
+                                     uint32_t       pm_mode,
+                                     uint16_t      *out_trans_id);
+
 brcm_status_t brcm_msgbuf_cmd_set_bw_cap(brcm_msgbuf_t *mb,
                                          uint8_t        ifidx,
                                          uint32_t       band,
@@ -1010,6 +1059,14 @@ brcm_status_t brcm_msgbuf_cmd_disassoc_ex(brcm_msgbuf_t *mb,
                                           const uint8_t  bssid[6],
                                           uint16_t       reason_code,
                                           uint16_t      *out_trans_id);
+
+void brcm_scan_apply_connected_limits(brcm_scan_params_t *params);
+
+brcm_status_t brcm_msgbuf_escan_abort(brcm_msgbuf_t *mb,
+                                      uint8_t        ifidx,
+                                      uint16_t       sync_id,
+                                      uint8_t        scan_ver,
+                                      uint16_t      *out_trans_id);
 
 brcm_status_t brcm_msgbuf_cmd_scan(brcm_msgbuf_t            *mb,
                                    uint8_t                   ifidx,
@@ -1279,6 +1336,10 @@ brcm_status_t brcm_wdi_parse_radio_state_req(const uint8_t *tlv_buf,
                                              size_t         tlv_len,
                                              bool          *out_radio_on);
 
+brcm_status_t brcm_wdi_parse_power_state_req(const uint8_t *tlv_buf,
+                                             size_t         tlv_len,
+                                             uint32_t      *out_power_state);
+
 brcm_status_t brcm_wdi_build_bss_entry_list(const brcm_bss_cache_t *cache,
                                             uint8_t                *out_buf,
                                             size_t                  out_cap,
@@ -1409,7 +1470,15 @@ brcm_status_t brcm_wdi_build_radio_status(bool     hw_radio_on,
                                           size_t   out_cap,
                                           size_t  *out_len);
 
-/* Data path: RX buffer posting, TX submission (single & batched no-bell), TX/RX reaping */
+/* Data path: RX buffer posting, TX submission (single & batched), TX/RX reaping */
+brcm_status_t brcm_msgbuf_post_rx_buf_batch(brcm_msgbuf_t *mb,
+                                            uint32_t       pktid,
+                                            uint64_t       buf_iova,
+                                            uint16_t       buf_len);
+
+brcm_status_t brcm_msgbuf_commit_rx_post(brcm_msgbuf_t *mb,
+                                         bool           ring_doorbell);
+
 brcm_status_t brcm_msgbuf_post_rx_buf_nobell(brcm_msgbuf_t *mb,
                                              uint32_t       pktid,
                                              uint64_t       buf_iova,
@@ -1419,6 +1488,18 @@ brcm_status_t brcm_msgbuf_post_rx_buf(brcm_msgbuf_t *mb,
                                       uint32_t       pktid,
                                       uint64_t       buf_iova,
                                       uint16_t       buf_len);
+
+brcm_status_t brcm_msgbuf_tx_submit_batch(brcm_msgbuf_t *mb,
+                                          uint8_t        ifidx,
+                                          uint32_t       pktid,
+                                          uint16_t       flow_id,
+                                          const uint8_t  eth_hdr[BRCM_MSGBUF_ETH_HDR_LEN],
+                                          uint64_t       data_iova,
+                                          uint16_t       data_len);
+
+brcm_status_t brcm_msgbuf_commit_tx(brcm_msgbuf_t *mb,
+                                    uint16_t       flow_id,
+                                    bool           ring_doorbell);
 
 brcm_status_t brcm_msgbuf_tx_submit_nobell(brcm_msgbuf_t *mb,
                                            uint8_t        ifidx,
@@ -1439,8 +1520,21 @@ brcm_status_t brcm_msgbuf_tx_submit(brcm_msgbuf_t *mb,
 brcm_status_t brcm_msgbuf_tx_reap(brcm_msgbuf_t        *mb,
                                   brcm_tx_completion_t *out_cmplt);
 
+brcm_status_t brcm_msgbuf_tx_reap_batch(brcm_msgbuf_t        *mb,
+                                        brcm_tx_completion_t *out_cmplts,
+                                        uint32_t              max_count,
+                                        uint32_t             *out_count);
+
 brcm_status_t brcm_msgbuf_rx_reap(brcm_msgbuf_t        *mb,
                                   brcm_rx_completion_t *out_cmplt);
+
+brcm_status_t brcm_msgbuf_rx_reap_batch(brcm_msgbuf_t        *mb,
+                                        brcm_rx_completion_t *out_cmplts,
+                                        uint32_t              max_count,
+                                        uint32_t             *out_count);
+
+bool brcm_msgbuf_ring_has_unread(const brcm_msgbuf_t *mb,
+                                 brcm_ring_id_t       id);
 
 /* Native 802.11 <-> 802.3 Ethernet-II WiFiCx data-path conversion */
 typedef enum brcm_tx_frame_kind {

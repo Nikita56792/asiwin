@@ -428,20 +428,24 @@ brcm_status_t brcm_msgbuf_init(brcm_msgbuf_t                 *mb,
         for (uint32_t i = 0U; i < BRCM_MSGBUF_IOCTLRESP_COUNT; i++) {
             uint64_t iova = mb->ioctl_resp_dma.iova +
                             ((uint64_t)i * (uint64_t)BRCM_MSGBUF_MAX_IOCTL_BYTES);
-            (void)brcm_msgbuf_post_ctrl_buf_nobell(mb,
-                                                   (uint8_t)BRCM_MSGTYPE_IOCTLRESP_BUF_POST,
-                                                   BRCM_MSGBUF_IOCTLRESP_PKT_BASE + i,
-                                                   iova,
-                                                   (uint16_t)BRCM_MSGBUF_MAX_IOCTL_BYTES);
+            if (brcm_msgbuf_post_ctrl_buf_nobell(mb,
+                                                 (uint8_t)BRCM_MSGTYPE_IOCTLRESP_BUF_POST,
+                                                 BRCM_MSGBUF_IOCTLRESP_PKT_BASE + i,
+                                                 iova,
+                                                 (uint16_t)BRCM_MSGBUF_MAX_IOCTL_BYTES) != BRCM_OK) {
+                mb->ioctlresp_repost_mask |= (1U << i);
+            }
         }
         for (uint32_t i = 0U; i < BRCM_MSGBUF_EVENT_BUF_COUNT; i++) {
             uint64_t iova = mb->event_pool_dma.iova +
                             ((uint64_t)i * (uint64_t)BRCM_MSGBUF_EVENT_BUF_BYTES);
-            (void)brcm_msgbuf_post_ctrl_buf_nobell(mb,
-                                                   (uint8_t)BRCM_MSGTYPE_EVENT_BUF_POST,
-                                                   BRCM_MSGBUF_EVENT_PKT_BASE + i,
-                                                   iova,
-                                                   (uint16_t)BRCM_MSGBUF_EVENT_BUF_BYTES);
+            if (brcm_msgbuf_post_ctrl_buf_nobell(mb,
+                                                 (uint8_t)BRCM_MSGTYPE_EVENT_BUF_POST,
+                                                 BRCM_MSGBUF_EVENT_PKT_BASE + i,
+                                                 iova,
+                                                 (uint16_t)BRCM_MSGBUF_EVENT_BUF_BYTES) != BRCM_OK) {
+                mb->eventbuf_repost_mask |= (1U << i);
+            }
         }
         preposted_ctrl = true;
     }
@@ -1152,6 +1156,175 @@ brcm_status_t brcm_msgbuf_ioctl_submit(brcm_msgbuf_t *mb,
                                           out_trans_id, out_req_id);
 }
 
+static void brcm_msgbuf_repost_ioctlresp_slot(brcm_msgbuf_t *mb, uint32_t slot)
+{
+    if (mb == NULL || !mb->initialized || slot >= BRCM_MSGBUF_IOCTLRESP_COUNT) {
+        return;
+    }
+    uint64_t iova = mb->ioctl_resp_dma.iova +
+                    ((uint64_t)slot * (uint64_t)BRCM_MSGBUF_MAX_IOCTL_BYTES);
+    brcm_status_t st = brcm_msgbuf_post_ctrl_buf_nobell(mb,
+                                                        (uint8_t)BRCM_MSGTYPE_IOCTLRESP_BUF_POST,
+                                                        BRCM_MSGBUF_IOCTLRESP_PKT_BASE + slot,
+                                                        iova,
+                                                        (uint16_t)BRCM_MSGBUF_MAX_IOCTL_BYTES);
+    if (st == BRCM_OK) {
+        mb->ioctlresp_repost_mask &= ~(1U << slot);
+        (void)brcm_msgbuf_ring_doorbell(mb, 1U);
+    } else {
+        mb->ioctlresp_repost_mask |= (1U << slot);
+    }
+}
+
+static void brcm_msgbuf_repost_eventbuf_slot(brcm_msgbuf_t *mb, uint32_t slot)
+{
+    if (mb == NULL || !mb->initialized || slot >= BRCM_MSGBUF_EVENT_BUF_COUNT) {
+        return;
+    }
+    uint64_t iova = mb->event_pool_dma.iova +
+                    ((uint64_t)slot * (uint64_t)BRCM_MSGBUF_EVENT_BUF_BYTES);
+    brcm_status_t st = brcm_msgbuf_post_ctrl_buf_nobell(mb,
+                                                        (uint8_t)BRCM_MSGTYPE_EVENT_BUF_POST,
+                                                        BRCM_MSGBUF_EVENT_PKT_BASE + slot,
+                                                        iova,
+                                                        (uint16_t)BRCM_MSGBUF_EVENT_BUF_BYTES);
+    if (st == BRCM_OK) {
+        mb->eventbuf_repost_mask &= ~(1U << slot);
+        (void)brcm_msgbuf_ring_doorbell(mb, 1U);
+    } else {
+        mb->eventbuf_repost_mask |= (1U << slot);
+    }
+}
+
+uint32_t brcm_msgbuf_repost_pending_ctrl_bufs(brcm_msgbuf_t *mb)
+{
+    if (mb == NULL || !mb->initialized) {
+        return 0U;
+    }
+    if ((mb->ioctlresp_repost_mask | mb->eventbuf_repost_mask) == 0U) {
+        return 0U;
+    }
+
+    uint32_t reposted = 0U;
+    bool ctrl_full = false;
+
+    for (uint32_t i = 0U; !ctrl_full && i < BRCM_MSGBUF_IOCTLRESP_COUNT; i++) {
+        if ((mb->ioctlresp_repost_mask & (1U << i)) == 0U) {
+            continue;
+        }
+        uint64_t iova = mb->ioctl_resp_dma.iova +
+                        ((uint64_t)i * (uint64_t)BRCM_MSGBUF_MAX_IOCTL_BYTES);
+        brcm_status_t st = brcm_msgbuf_post_ctrl_buf_nobell(mb,
+                                                            (uint8_t)BRCM_MSGTYPE_IOCTLRESP_BUF_POST,
+                                                            BRCM_MSGBUF_IOCTLRESP_PKT_BASE + i,
+                                                            iova,
+                                                            (uint16_t)BRCM_MSGBUF_MAX_IOCTL_BYTES);
+        if (st == BRCM_OK) {
+            mb->ioctlresp_repost_mask &= ~(1U << i);
+            reposted++;
+            mb->ctrl_repost_retries++;
+        } else if (st == BRCM_ERR_RING_FULL) {
+            ctrl_full = true;
+        }
+    }
+
+    for (uint32_t i = 0U; !ctrl_full && i < BRCM_MSGBUF_EVENT_BUF_COUNT; i++) {
+        if ((mb->eventbuf_repost_mask & (1U << i)) == 0U) {
+            continue;
+        }
+        uint64_t iova = mb->event_pool_dma.iova +
+                        ((uint64_t)i * (uint64_t)BRCM_MSGBUF_EVENT_BUF_BYTES);
+        brcm_status_t st = brcm_msgbuf_post_ctrl_buf_nobell(mb,
+                                                            (uint8_t)BRCM_MSGTYPE_EVENT_BUF_POST,
+                                                            BRCM_MSGBUF_EVENT_PKT_BASE + i,
+                                                            iova,
+                                                            (uint16_t)BRCM_MSGBUF_EVENT_BUF_BYTES);
+        if (st == BRCM_OK) {
+            mb->eventbuf_repost_mask &= ~(1U << i);
+            reposted++;
+            mb->ctrl_repost_retries++;
+        } else if (st == BRCM_ERR_RING_FULL) {
+            ctrl_full = true;
+        }
+    }
+
+    if (reposted > 0U) {
+        (void)brcm_msgbuf_ring_doorbell(mb, 1U);
+    }
+    return reposted;
+}
+
+void brcm_rx_repost_tracker_init(brcm_rx_repost_tracker_t *tr)
+{
+    if (tr == NULL) {
+        return;
+    }
+    brcm_memzero(tr, sizeof(*tr));
+}
+
+void brcm_rx_repost_tracker_mark(brcm_rx_repost_tracker_t *tr, uint32_t slot_idx)
+{
+    if (tr == NULL || slot_idx >= BRCM_RX_REPOST_MAX_SLOTS) {
+        return;
+    }
+    uint32_t word = slot_idx >> 6;
+    uint64_t bit  = 1ULL << (slot_idx & 63U);
+    if ((tr->pending_mask[word] & bit) == 0ULL) {
+        tr->pending_mask[word] |= bit;
+        tr->pending_count++;
+    }
+}
+
+uint32_t brcm_rx_repost_tracker_retry(brcm_rx_repost_tracker_t *tr,
+                                      brcm_msgbuf_t            *mb,
+                                      uint64_t                  rx_slab_iova,
+                                      uint16_t                  rx_buf_bytes,
+                                      bool                      commit_and_bell)
+{
+    if (tr == NULL || mb == NULL || !mb->initialized ||
+        tr->pending_count == 0U || rx_slab_iova == 0ULL || rx_buf_bytes == 0U) {
+        return 0U;
+    }
+
+    uint32_t reposted = 0U;
+    bool ring_full = false;
+    for (uint32_t w = 0U; !ring_full && w < BRCM_RX_REPOST_WORDS; w++) {
+        uint64_t mask = tr->pending_mask[w];
+        if (mask == 0ULL) {
+            continue;
+        }
+        for (uint32_t b = 0U; b < 64U && mask != 0ULL; b++) {
+            uint64_t bit = 1ULL << b;
+            if ((mask & bit) == 0ULL) {
+                continue;
+            }
+            uint32_t slot_idx = (w << 6) | b;
+            uint64_t iova = rx_slab_iova + ((uint64_t)slot_idx * (uint64_t)rx_buf_bytes);
+            brcm_status_t st = brcm_msgbuf_post_rx_buf_batch(mb,
+                                                             slot_idx + 1U,
+                                                             iova,
+                                                             rx_buf_bytes);
+            if (st == BRCM_OK) {
+                tr->pending_mask[w] &= ~bit;
+                mask &= ~bit;
+                if (tr->pending_count > 0U) {
+                    tr->pending_count--;
+                }
+                reposted++;
+                tr->retry_ok_count++;
+            } else if (st == BRCM_ERR_RING_FULL) {
+                ring_full = true;
+                break;
+            }
+        }
+    }
+
+    if (reposted > 0U && commit_and_bell) {
+        (void)brcm_msgbuf_commit_rx_post(mb, true);
+    }
+    return reposted;
+}
+
 brcm_status_t brcm_msgbuf_ctrl_poll(brcm_msgbuf_t          *mb,
                                     brcm_ctrl_cmplt_kind_t *out_kind,
                                     brcm_ioctl_result_t    *out_ioctl,
@@ -1167,6 +1340,11 @@ brcm_status_t brcm_msgbuf_ctrl_poll(brcm_msgbuf_t          *mb,
     *out_kind = BRCM_CTRL_CMPLT_NONE;
     if (out_event_len != NULL) {
         *out_event_len = 0U;
+    }
+
+    /* Retry any previously deferred IOCTLRESP / EVENT buffer reposts first */
+    if ((mb->ioctlresp_repost_mask | mb->eventbuf_repost_mask) != 0U) {
+        (void)brcm_msgbuf_repost_pending_ctrl_bufs(mb);
     }
 
     for (uint32_t iter = 0U; iter < 32U; iter++) {
@@ -1197,24 +1375,8 @@ brcm_status_t brcm_msgbuf_ctrl_poll(brcm_msgbuf_t          *mb,
             uint16_t trans_id      = brcm_get_le16(item + 14U);
             uint32_t resp_cmd      = brcm_get_le32(item + 16U);
 
-            /* Match pending IOCTL slot by trans_id (real firmware puts IOCTLRESP pktid in req_id!) */
-            int matched = -1;
-            for (int i = 0; i < (int)BRCM_MSGBUF_MAX_PENDING_IOCTLS; i++) {
-                if (mb->pending[i].active && mb->pending[i].trans_id == trans_id) {
-                    matched = i;
-                    break;
-                }
-            }
-            if (matched < 0) {
-                return BRCM_ERR_MISMATCH;
-            }
-            uint32_t orig_req_id = mb->pending[matched].req_id;
-            uint32_t orig_cmd    = (resp_cmd != 0U) ? resp_cmd : mb->pending[matched].cmd;
-            char failed_iovar[24];
-            brcm_memcpy(failed_iovar, mb->pending[matched].iovar_name, sizeof(failed_iovar));
-            mb->pending[matched].active = false;
-
-            /* Determine which response DMA buffer firmware wrote into */
+            /* Resolve consumed IOCTLRESP DMA slot FIRST so it is ALWAYS reposted even on
+             * unmatched/late trans_id or malformed resp_len (prevents permanent slot leak). */
             const uint8_t *src_resp = (const uint8_t *)mb->ioctl_resp_dma.vaddr;
             uint32_t repost_slot = 0xFFFFFFFFU;
             if (pkt_or_req_id >= BRCM_MSGBUF_IOCTLRESP_PKT_BASE &&
@@ -1224,7 +1386,26 @@ brcm_status_t brcm_msgbuf_ctrl_poll(brcm_msgbuf_t          *mb,
                            ((size_t)repost_slot * (size_t)BRCM_MSGBUF_MAX_IOCTL_BYTES);
             }
 
+            /* Match pending IOCTL slot by trans_id (real firmware puts IOCTLRESP pktid in req_id!) */
+            int matched = -1;
+            for (int i = 0; i < (int)BRCM_MSGBUF_MAX_PENDING_IOCTLS; i++) {
+                if (mb->pending[i].active && mb->pending[i].trans_id == trans_id) {
+                    matched = i;
+                    break;
+                }
+            }
+            if (matched < 0) {
+                brcm_msgbuf_repost_ioctlresp_slot(mb, repost_slot);
+                return BRCM_ERR_MISMATCH;
+            }
+            uint32_t orig_req_id = mb->pending[matched].req_id;
+            uint32_t orig_cmd    = (resp_cmd != 0U) ? resp_cmd : mb->pending[matched].cmd;
+            char failed_iovar[24];
+            brcm_memcpy(failed_iovar, mb->pending[matched].iovar_name, sizeof(failed_iovar));
+            mb->pending[matched].active = false;
+
             if (resp_len > BRCM_MSGBUF_MAX_IOCTL_BYTES) {
+                brcm_msgbuf_repost_ioctlresp_slot(mb, repost_slot);
                 return BRCM_ERR_BAD_FORMAT;
             }
             if (resp_buf != NULL && resp_len > 0U && src_resp != NULL) {
@@ -1232,18 +1413,8 @@ brcm_status_t brcm_msgbuf_ctrl_poll(brcm_msgbuf_t          *mb,
                 brcm_memcpy(resp_buf, src_resp, copy_len);
             }
 
-            /* Repost consumed IOCTL response buffer back to H2D_CTRL_SUBMIT */
-            if (repost_slot < BRCM_MSGBUF_IOCTLRESP_COUNT) {
-                uint64_t iova = mb->ioctl_resp_dma.iova +
-                                ((uint64_t)repost_slot * (uint64_t)BRCM_MSGBUF_MAX_IOCTL_BYTES);
-                if (brcm_msgbuf_post_ctrl_buf_nobell(mb,
-                                                     (uint8_t)BRCM_MSGTYPE_IOCTLRESP_BUF_POST,
-                                                     BRCM_MSGBUF_IOCTLRESP_PKT_BASE + repost_slot,
-                                                     iova,
-                                                     (uint16_t)BRCM_MSGBUF_MAX_IOCTL_BYTES) == BRCM_OK) {
-                    (void)brcm_msgbuf_ring_doorbell(mb, 1U);
-                }
-            }
+            /* Repost consumed IOCTL response buffer back to H2D_CTRL_SUBMIT (tracked if FULL) */
+            brcm_msgbuf_repost_ioctlresp_slot(mb, repost_slot);
 
             mb->ioctl_resp_count++;
             mb->last_ioctl_status = (int32_t)status;
@@ -1291,16 +1462,8 @@ brcm_status_t brcm_msgbuf_ctrl_poll(brcm_msgbuf_t          *mb,
                         *out_event_len = copy_len;
                     }
                 }
-                /* Repost consumed event buffer back to H2D_CTRL_SUBMIT */
-                uint64_t iova = mb->event_pool_dma.iova +
-                                ((uint64_t)slot_i * (uint64_t)BRCM_MSGBUF_EVENT_BUF_BYTES);
-                if (brcm_msgbuf_post_ctrl_buf_nobell(mb,
-                                                     (uint8_t)BRCM_MSGTYPE_EVENT_BUF_POST,
-                                                     BRCM_MSGBUF_EVENT_PKT_BASE + slot_i,
-                                                     iova,
-                                                     (uint16_t)BRCM_MSGBUF_EVENT_BUF_BYTES) == BRCM_OK) {
-                    (void)brcm_msgbuf_ring_doorbell(mb, 1U);
-                }
+                /* Repost consumed event buffer back to H2D_CTRL_SUBMIT (tracked if FULL) */
+                brcm_msgbuf_repost_eventbuf_slot(mb, slot_i);
                 mb->event_rx_count++;
                 *out_kind = BRCM_CTRL_CMPLT_EVENT;
                 return BRCM_OK;
@@ -1638,6 +1801,7 @@ brcm_status_t brcm_msgbuf_enable_events(brcm_msgbuf_t *mb,
         BRCM_EV_REASSOC_IND,
         BRCM_EV_DISASSOC_IND,
         BRCM_EV_LINK,
+        BRCM_EV_ROAM,
         BRCM_EV_SCAN_COMPLETE,
         BRCM_EV_PSK_SUP,
         BRCM_EV_IF,
@@ -1676,10 +1840,10 @@ brcm_status_t brcm_msgbuf_enable_events_ex(brcm_msgbuf_t *mb,
     static const uint8_t kEvents[] = {
         BRCM_EV_SET_SSID, BRCM_EV_DEAUTH, BRCM_EV_DEAUTH_IND, BRCM_EV_ASSOC,
         BRCM_EV_ASSOC_IND, BRCM_EV_REASSOC_IND, BRCM_EV_DISASSOC_IND, BRCM_EV_LINK,
-        BRCM_EV_SCAN_COMPLETE, BRCM_EV_PSK_SUP, BRCM_EV_IF, BRCM_EV_PFN_NET_FOUND,
-        BRCM_EV_ACTION_FRAME, BRCM_EV_ACTION_FRAME_COMPLETE, BRCM_EV_ESCAN_RESULT,
-        BRCM_EV_ASSOC_REQ_IE, BRCM_EV_ASSOC_RESP_IE, BRCM_EV_EXT_AUTH_REQ,
-        BRCM_EV_EXT_AUTH_FRAME_RX
+        BRCM_EV_ROAM, BRCM_EV_SCAN_COMPLETE, BRCM_EV_PSK_SUP, BRCM_EV_IF,
+        BRCM_EV_PFN_NET_FOUND, BRCM_EV_ACTION_FRAME, BRCM_EV_ACTION_FRAME_COMPLETE,
+        BRCM_EV_ESCAN_RESULT, BRCM_EV_ASSOC_REQ_IE, BRCM_EV_ASSOC_RESP_IE,
+        BRCM_EV_EXT_AUTH_REQ, BRCM_EV_EXT_AUTH_FRAME_RX
     };
     for (size_t i = 0U; i < (sizeof(kEvents) / sizeof(kEvents[0])); i++) {
         uint8_t ev = kEvents[i];
@@ -1958,6 +2122,20 @@ brcm_status_t brcm_msgbuf_cmd_set_wlc_down(brcm_msgbuf_t *mb,
                                     NULL, 0U, out_trans_id, NULL);
 }
 
+brcm_status_t brcm_msgbuf_cmd_set_pm(brcm_msgbuf_t *mb,
+                                     uint8_t        ifidx,
+                                     uint32_t       pm_mode,
+                                     uint16_t      *out_trans_id)
+{
+    if (pm_mode > BRCM_PM_FAST) {
+        return BRCM_ERR_INVALID_ARG;
+    }
+    uint8_t v[4];
+    brcm_put_le32(v, pm_mode);
+    return brcm_msgbuf_ioctl_submit(mb, ifidx, BRCM_WLC_SET_PM, true,
+                                    v, sizeof(v), out_trans_id, NULL);
+}
+
 brcm_status_t brcm_msgbuf_cmd_set_bw_cap(brcm_msgbuf_t *mb,
                                          uint8_t        ifidx,
                                          uint32_t       band,
@@ -1983,6 +2161,79 @@ static uint16_t brcm_encode_scan_chanspec(uint16_t ch)
     return (uint16_t)(0xC000U | 0x1000U | ch);
 }
 
+void brcm_scan_apply_connected_limits(brcm_scan_params_t *params)
+{
+    if (params == NULL) {
+        return;
+    }
+    /* Force split-channel connected scan timing so background scans return to
+     * home channel every ~25-60 ms and never cause 200-600 ms latency spikes. */
+    params->home_time_ms    = BRCM_CONNECTED_SCAN_HOME_TIME_MS;
+    params->active_time_ms  = BRCM_CONNECTED_SCAN_ACTIVE_TIME_MS;
+    params->passive_time_ms = BRCM_CONNECTED_SCAN_PASSIVE_TIME_MS;
+    params->nprobes         = BRCM_CONNECTED_SCAN_NPROBES;
+}
+
+brcm_status_t brcm_msgbuf_escan_abort(brcm_msgbuf_t *mb,
+                                      uint8_t        ifidx,
+                                      uint16_t       sync_id,
+                                      uint8_t        scan_ver,
+                                      uint16_t      *out_trans_id)
+{
+    if (mb == NULL || !mb->initialized) {
+        return BRCM_ERR_NOT_READY;
+    }
+    if (scan_ver < BRCM_ESCAN_REQ_VERSION_V1 || scan_ver > BRCM_ESCAN_REQ_VERSION_V4) {
+        scan_ver = BRCM_ESCAN_REQ_VERSION_V2;
+    }
+
+    uint8_t payload[128];
+    brcm_memzero(payload, sizeof(payload));
+    size_t off = 0U;
+
+    if (scan_ver >= BRCM_ESCAN_REQ_VERSION_V2) {
+        uint32_t fixed_sz = (scan_ver == BRCM_ESCAN_REQ_VERSION_V4)
+                                ? BRCM_SCAN_PARAMS_V4_FIXED_SIZE
+                                : BRCM_SCAN_PARAMS_V2_FIXED_SIZE;
+        brcm_put_le32(payload + 0U, (uint32_t)scan_ver);
+        brcm_put_le16(payload + 4U, BRCM_WL_SCAN_ACTION_ABORT);
+        brcm_put_le16(payload + 6U, sync_id);
+        brcm_put_le16(payload + 8U, (uint16_t)scan_ver);
+        brcm_put_le16(payload + 10U, (uint16_t)fixed_sz);
+        for (size_t i = 0U; i < 6U; i++) {
+            payload[48U + i] = 0xFFU;
+        }
+        payload[54] = 2U; /* DOT11_BSSTYPE_ANY */
+        size_t t_off = (scan_ver == BRCM_ESCAN_REQ_VERSION_V4) ? 64U : 60U;
+        brcm_put_le32(payload + t_off + 0U,  0xFFFFFFFFU);
+        brcm_put_le32(payload + t_off + 4U,  0xFFFFFFFFU);
+        brcm_put_le32(payload + t_off + 8U,  0xFFFFFFFFU);
+        brcm_put_le32(payload + t_off + 12U, 0xFFFFFFFFU);
+        brcm_put_le32(payload + t_off + 16U, 0U);
+        off = 8U + (size_t)fixed_sz;
+    } else {
+        brcm_put_le32(payload + off, BRCM_ESCAN_REQ_VERSION_V1);
+        off += 4U;
+        brcm_put_le16(payload + off, BRCM_WL_SCAN_ACTION_ABORT);
+        off += 2U;
+        brcm_put_le16(payload + off, sync_id);
+        off += 2U;
+        off += 4U + BRCM_MSGBUF_MAX_SSID_LEN; /* zeroed SSID */
+        for (size_t i = 0U; i < 6U; i++) {
+            payload[off++] = 0xFFU;
+        }
+        payload[off++] = 2U;
+        payload[off++] = 0U;
+        brcm_put_le32(payload + off, 0xFFFFFFFFU); off += 4U;
+        brcm_put_le32(payload + off, 0xFFFFFFFFU); off += 4U;
+        brcm_put_le32(payload + off, 0xFFFFFFFFU); off += 4U;
+        brcm_put_le32(payload + off, 0xFFFFFFFFU); off += 4U;
+        brcm_put_le32(payload + off, 0U);          off += 4U;
+    }
+
+    return brcm_msgbuf_iovar_set(mb, ifidx, "escan", payload, off, out_trans_id);
+}
+
 brcm_status_t brcm_msgbuf_escan_start_ver(brcm_msgbuf_t            *mb,
                                           uint8_t                   ifidx,
                                           const brcm_scan_params_t *params,
@@ -2001,6 +2252,19 @@ brcm_status_t brcm_msgbuf_escan_start_ver(brcm_msgbuf_t            *mb,
     uint8_t payload[512];
     brcm_memzero(payload, sizeof(payload));
 
+    uint32_t wire_nprobes = (params->nprobes > 0U)
+                                ? (uint32_t)params->nprobes
+                                : 0xFFFFFFFFU;
+    uint32_t wire_active  = (params->active_time_ms > 0U)
+                                ? (uint32_t)params->active_time_ms
+                                : 0xFFFFFFFFU;
+    uint32_t wire_passive = (params->passive_time_ms > 0U)
+                                ? (uint32_t)params->passive_time_ms
+                                : 0xFFFFFFFFU;
+    uint32_t wire_home    = (params->home_time_ms > 0U)
+                                ? (uint32_t)params->home_time_ms
+                                : 0xFFFFFFFFU;
+
     size_t off = 0U;
     if (scan_ver >= BRCM_ESCAN_REQ_VERSION_V2) {
         /*
@@ -2017,7 +2281,7 @@ brcm_status_t brcm_msgbuf_escan_start_ver(brcm_msgbuf_t            *mb,
          *   [55]     pad (v2) or ssid_type (v3/v4, 0 = standard)
          *   [56..59] scan_type (0=active, 1=passive)
          *   v4 only: [60..63] scan_type_ext = 0
-         *   nprobes (-1), active_time, passive_time (-1), home_time (-1),
+         *   nprobes, active_time, passive_time, home_time,
          *   channel_num = (n_ssids << 16) | nchannels,
          *   followed by 4B-aligned channel_list[] and n_ssids * ssid_le (36B each).
          */
@@ -2047,12 +2311,10 @@ brcm_status_t brcm_msgbuf_escan_start_ver(brcm_msgbuf_t            *mb,
             brcm_put_le32(payload + t_off, 0U); /* scan_type_ext = 0 */
             t_off += 4U;
         }
-        brcm_put_le32(payload + t_off + 0U, 0xFFFFFFFFU); /* nprobes = -1 (default) */
-        brcm_put_le32(payload + t_off + 4U, (params->active_time_ms > 0U)
-                                                ? (uint32_t)params->active_time_ms
-                                                : 0xFFFFFFFFU);
-        brcm_put_le32(payload + t_off + 8U,  0xFFFFFFFFU); /* passive_time = -1 */
-        brcm_put_le32(payload + t_off + 12U, 0xFFFFFFFFU); /* home_time = -1 */
+        brcm_put_le32(payload + t_off + 0U,  wire_nprobes);
+        brcm_put_le32(payload + t_off + 4U,  wire_active);
+        brcm_put_le32(payload + t_off + 8U,  wire_passive);
+        brcm_put_le32(payload + t_off + 12U, wire_home);
         brcm_put_le32(payload + t_off + 16U, (n_ssids << 16) | (n_channels & 0xFFFFU));
 
         off = t_off + 20U;
@@ -2088,15 +2350,13 @@ brcm_status_t brcm_msgbuf_escan_start_ver(brcm_msgbuf_t            *mb,
         }
         payload[off++] = 2U; /* DOT11_BSSTYPE_ANY */
         payload[off++] = params->scan_type;
-        brcm_put_le32(payload + off, 0xFFFFFFFFU); /* nprobes = -1 */
+        brcm_put_le32(payload + off, wire_nprobes);
         off += 4U;
-        brcm_put_le32(payload + off, (params->active_time_ms > 0U)
-                                         ? (uint32_t)params->active_time_ms
-                                         : 0xFFFFFFFFU);
+        brcm_put_le32(payload + off, wire_active);
         off += 4U;
-        brcm_put_le32(payload + off, 0xFFFFFFFFU); /* passive_time = -1 */
+        brcm_put_le32(payload + off, wire_passive);
         off += 4U;
-        brcm_put_le32(payload + off, 0xFFFFFFFFU); /* home_time = -1 */
+        brcm_put_le32(payload + off, wire_home);
         off += 4U;
         brcm_put_le32(payload + off, (uint32_t)params->nchannels);
         off += 4U;
@@ -4016,6 +4276,27 @@ brcm_status_t brcm_wdi_parse_radio_state_req(const uint8_t *tlv_buf,
     return BRCM_ERR_BAD_FORMAT;
 }
 
+brcm_status_t brcm_wdi_parse_power_state_req(const uint8_t *tlv_buf,
+                                             size_t         tlv_len,
+                                             uint32_t      *out_power_state)
+{
+    if (tlv_buf == NULL || tlv_len < BRCM_WDI_TLV_HDR_SIZE || out_power_state == NULL) {
+        return BRCM_ERR_INVALID_ARG;
+    }
+
+    size_t pos = 0U;
+    uint16_t t = 0U;
+    uint16_t l = 0U;
+    const uint8_t *v = NULL;
+    while (brcm_wdi_next_tlv(tlv_buf, tlv_len, &pos, &t, &v, &l)) {
+        if (t == BRCM_WDI_TLV_POWER_STATE && l >= 4U) {
+            *out_power_state = brcm_get_le32(v);
+            return BRCM_OK;
+        }
+    }
+    return BRCM_ERR_BAD_FORMAT;
+}
+
 static uint32_t brcm_rssi_to_link_quality(int16_t rssi)
 {
     if (rssi <= -95) {
@@ -4870,27 +5151,67 @@ brcm_status_t brcm_wdi_build_radio_status(bool     hw_radio_on,
  * Data Path: RX Buffer Post, TX Submit, TX/RX Completion Reaping
  * ========================================================================== */
 
-brcm_status_t brcm_msgbuf_post_rx_buf_nobell(brcm_msgbuf_t *mb,
-                                             uint32_t       pktid,
-                                             uint64_t       buf_iova,
-                                             uint16_t       buf_len)
+static brcm_status_t brcm_ring_push_staged(brcm_msgbuf_t *mb,
+                                           brcm_ring_id_t id,
+                                           const uint8_t *item)
+{
+    if (mb == NULL || !mb->initialized || item == NULL ||
+        (uint32_t)id >= BRCM_RING_COMMON_COUNT) {
+        return BRCM_ERR_INVALID_ARG;
+    }
+
+    brcm_ring_t *r = &mb->rings[id];
+    if (!r->is_h2d || r->depth < 2U || r->w_ptr >= r->depth) {
+        return BRCM_ERR_INVALID_ARG;
+    }
+
+    /* Refresh consumer r_ptr only when cached free space hits 0 */
+    if (brcm_ring_free(r) == 0U) {
+        uint16_t hw_r = brcm_ring_read_idx(mb, r->r_idx_off);
+        if (hw_r >= r->depth) {
+            return BRCM_ERR_HW_FAULT;
+        }
+        r->r_ptr = hw_r;
+        if (brcm_ring_free(r) == 0U) {
+            return BRCM_ERR_RING_FULL;
+        }
+    }
+
+    uint8_t *slot = (uint8_t *)r->dma.vaddr + ((size_t)r->w_ptr * (size_t)r->item_size);
+    brcm_memcpy(slot, item, r->item_size);
+    r->w_ptr = (uint16_t)((r->w_ptr + 1U) % r->depth);
+    return BRCM_OK;
+}
+
+static brcm_status_t brcm_ring_commit_wptr(brcm_msgbuf_t *mb,
+                                           brcm_ring_id_t id,
+                                           bool           ring_doorbell)
+{
+    if (mb == NULL || !mb->initialized || (uint32_t)id >= BRCM_RING_COMMON_COUNT) {
+        return BRCM_ERR_INVALID_ARG;
+    }
+    brcm_ring_t *r = &mb->rings[id];
+    if (!r->is_h2d || r->depth < 2U || r->w_ptr >= r->depth) {
+        return BRCM_ERR_INVALID_ARG;
+    }
+    brcm_msgbuf_barrier(mb);
+    brcm_ring_write_idx(mb, r->w_idx_off, r->w_ptr);
+    brcm_msgbuf_barrier(mb);
+    if (ring_doorbell) {
+        return brcm_msgbuf_ring_doorbell(mb, 1U);
+    }
+    return BRCM_OK;
+}
+
+brcm_status_t brcm_msgbuf_post_rx_buf_batch(brcm_msgbuf_t *mb,
+                                            uint32_t       pktid,
+                                            uint64_t       buf_iova,
+                                            uint16_t       buf_len)
 {
     if (mb == NULL || !mb->initialized || buf_iova == 0ULL || buf_len == 0U) {
         return BRCM_ERR_INVALID_ARG;
     }
 
-    /*
-     * Wire layout for BRCM_MSGTYPE_RXBUF_POST (32 bytes):
-     *   [0]      msgtype = 0x11
-     *   [1]      ifidx = 0
-     *   [2..3]   flags/epoch
-     *   [4..7]   pktid (request_id)
-     *   [8..9]   metadata_buf_len = 0
-     *   [10..11] data_buf_len
-     *   [12..15] reserved
-     *   [16..23] metadata_buf_addr = 0
-     *   [24..31] data_buf_addr (64-bit IOVA)
-     */
     uint8_t item[BRCM_RING_ITEM_H2D_RXPOST];
     brcm_memzero(item, sizeof(item));
     item[0] = (uint8_t)BRCM_MSGTYPE_RXBUF_POST;
@@ -4898,7 +5219,25 @@ brcm_status_t brcm_msgbuf_post_rx_buf_nobell(brcm_msgbuf_t *mb,
     brcm_put_le16(item + 10U, buf_len);
     brcm_put_le64(item + 24U, buf_iova);
 
-    return brcm_ring_push(mb, BRCM_RING_H2D_RXPOST, item);
+    return brcm_ring_push_staged(mb, BRCM_RING_H2D_RXPOST, item);
+}
+
+brcm_status_t brcm_msgbuf_commit_rx_post(brcm_msgbuf_t *mb,
+                                         bool           ring_doorbell)
+{
+    return brcm_ring_commit_wptr(mb, BRCM_RING_H2D_RXPOST, ring_doorbell);
+}
+
+brcm_status_t brcm_msgbuf_post_rx_buf_nobell(brcm_msgbuf_t *mb,
+                                             uint32_t       pktid,
+                                             uint64_t       buf_iova,
+                                             uint16_t       buf_len)
+{
+    brcm_status_t st = brcm_msgbuf_post_rx_buf_batch(mb, pktid, buf_iova, buf_len);
+    if (st != BRCM_OK) {
+        return st;
+    }
+    return brcm_msgbuf_commit_rx_post(mb, false);
 }
 
 brcm_status_t brcm_msgbuf_post_rx_buf(brcm_msgbuf_t *mb,
@@ -4906,20 +5245,20 @@ brcm_status_t brcm_msgbuf_post_rx_buf(brcm_msgbuf_t *mb,
                                       uint64_t       buf_iova,
                                       uint16_t       buf_len)
 {
-    brcm_status_t st = brcm_msgbuf_post_rx_buf_nobell(mb, pktid, buf_iova, buf_len);
+    brcm_status_t st = brcm_msgbuf_post_rx_buf_batch(mb, pktid, buf_iova, buf_len);
     if (st != BRCM_OK) {
         return st;
     }
-    return brcm_msgbuf_ring_doorbell(mb, 1U);
+    return brcm_msgbuf_commit_rx_post(mb, true);
 }
 
-brcm_status_t brcm_msgbuf_tx_submit_nobell(brcm_msgbuf_t *mb,
-                                           uint8_t        ifidx,
-                                           uint32_t       pktid,
-                                           uint16_t       flow_id,
-                                           const uint8_t  eth_hdr[BRCM_MSGBUF_ETH_HDR_LEN],
-                                           uint64_t       data_iova,
-                                           uint16_t       data_len)
+brcm_status_t brcm_msgbuf_tx_submit_batch(brcm_msgbuf_t *mb,
+                                          uint8_t        ifidx,
+                                          uint32_t       pktid,
+                                          uint16_t       flow_id,
+                                          const uint8_t  eth_hdr[BRCM_MSGBUF_ETH_HDR_LEN],
+                                          uint64_t       data_iova,
+                                          uint16_t       data_len)
 {
     if (mb == NULL || !mb->initialized || eth_hdr == NULL ||
         data_iova == 0ULL || data_len < BRCM_MSGBUF_ETH_HDR_LEN) {
@@ -4963,21 +5302,20 @@ brcm_status_t brcm_msgbuf_tx_submit_nobell(brcm_msgbuf_t *mb,
                 return BRCM_ERR_NOT_READY;
             }
             if (fr->active && fr->flow_id == flow_id && fr->dma.vaddr != NULL && fr->depth >= 2U) {
-                uint16_t hw_r = brcm_ring_read_idx(mb, fr->r_idx_off);
-                if (hw_r >= fr->depth) {
-                    return BRCM_ERR_HW_FAULT;
-                }
-                fr->r_ptr = hw_r;
                 uint16_t next_w = (uint16_t)((fr->w_ptr + 1U) % fr->depth);
                 if (next_w == fr->r_ptr) {
-                    return BRCM_ERR_RING_FULL;
+                    uint16_t hw_r = brcm_ring_read_idx(mb, fr->r_idx_off);
+                    if (hw_r >= fr->depth) {
+                        return BRCM_ERR_HW_FAULT;
+                    }
+                    fr->r_ptr = hw_r;
+                    if (next_w == fr->r_ptr) {
+                        return BRCM_ERR_RING_FULL;
+                    }
                 }
                 uint8_t *dst = (uint8_t *)fr->dma.vaddr + ((size_t)fr->w_ptr * (size_t)fr->item_size);
                 brcm_memcpy(dst, item, sizeof(item));
-                brcm_msgbuf_barrier(mb);
                 fr->w_ptr = next_w;
-                brcm_ring_write_idx(mb, fr->w_idx_off, fr->w_ptr);
-                brcm_msgbuf_barrier(mb);
                 return BRCM_OK;
             }
         }
@@ -4986,7 +5324,53 @@ brcm_status_t brcm_msgbuf_tx_submit_nobell(brcm_msgbuf_t *mb,
         }
     }
 
-    return brcm_ring_push(mb, BRCM_RING_H2D_TXPOST, item);
+    return brcm_ring_push_staged(mb, BRCM_RING_H2D_TXPOST, item);
+}
+
+brcm_status_t brcm_msgbuf_commit_tx(brcm_msgbuf_t *mb,
+                                    uint16_t       flow_id,
+                                    bool           ring_doorbell)
+{
+    if (mb == NULL || !mb->initialized) {
+        return BRCM_ERR_INVALID_ARG;
+    }
+
+    if (flow_id >= BRCM_MSGBUF_FLOWRING_ID_BASE) {
+        uint16_t slot = (uint16_t)(flow_id - BRCM_MSGBUF_FLOWRING_ID_BASE);
+        if (slot < BRCM_MSGBUF_MAX_FLOWRINGS) {
+            brcm_flowring_t *fr = &mb->flowrings[slot];
+            if (fr->active && fr->flow_id == flow_id && fr->dma.vaddr != NULL && fr->depth >= 2U) {
+                brcm_msgbuf_barrier(mb);
+                brcm_ring_write_idx(mb, fr->w_idx_off, fr->w_ptr);
+                brcm_msgbuf_barrier(mb);
+                if (ring_doorbell) {
+                    return brcm_msgbuf_ring_doorbell(mb, 1U);
+                }
+                return BRCM_OK;
+            }
+        }
+        if (mb->dev->erom_probed) {
+            return BRCM_ERR_NOT_READY;
+        }
+    }
+
+    return brcm_ring_commit_wptr(mb, BRCM_RING_H2D_TXPOST, ring_doorbell);
+}
+
+brcm_status_t brcm_msgbuf_tx_submit_nobell(brcm_msgbuf_t *mb,
+                                           uint8_t        ifidx,
+                                           uint32_t       pktid,
+                                           uint16_t       flow_id,
+                                           const uint8_t  eth_hdr[BRCM_MSGBUF_ETH_HDR_LEN],
+                                           uint64_t       data_iova,
+                                           uint16_t       data_len)
+{
+    brcm_status_t st = brcm_msgbuf_tx_submit_batch(mb, ifidx, pktid, flow_id,
+                                                   eth_hdr, data_iova, data_len);
+    if (st != BRCM_OK) {
+        return st;
+    }
+    return brcm_msgbuf_commit_tx(mb, flow_id, false);
 }
 
 brcm_status_t brcm_msgbuf_tx_submit(brcm_msgbuf_t *mb,
@@ -4997,12 +5381,12 @@ brcm_status_t brcm_msgbuf_tx_submit(brcm_msgbuf_t *mb,
                                     uint64_t       data_iova,
                                     uint16_t       data_len)
 {
-    brcm_status_t st = brcm_msgbuf_tx_submit_nobell(mb, ifidx, pktid, flow_id,
-                                                    eth_hdr, data_iova, data_len);
+    brcm_status_t st = brcm_msgbuf_tx_submit_batch(mb, ifidx, pktid, flow_id,
+                                                   eth_hdr, data_iova, data_len);
     if (st != BRCM_OK) {
         return st;
     }
-    return brcm_msgbuf_ring_doorbell(mb, 1U);
+    return brcm_msgbuf_commit_tx(mb, flow_id, true);
 }
 
 brcm_status_t brcm_msgbuf_tx_reap(brcm_msgbuf_t        *mb,
@@ -5026,6 +5410,63 @@ brcm_status_t brcm_msgbuf_tx_reap(brcm_msgbuf_t        *mb,
     out_cmplt->status  = brcm_get_le16(item + 8U);
     out_cmplt->flow_id = brcm_get_le16(item + 10U);
     return BRCM_OK;
+}
+
+brcm_status_t brcm_msgbuf_tx_reap_batch(brcm_msgbuf_t        *mb,
+                                        brcm_tx_completion_t *out_cmplts,
+                                        uint32_t              max_count,
+                                        uint32_t             *out_count)
+{
+    if (out_count != NULL) {
+        *out_count = 0U;
+    }
+    if (mb == NULL || !mb->initialized || out_cmplts == NULL || max_count == 0U) {
+        return BRCM_ERR_INVALID_ARG;
+    }
+
+    brcm_ring_t *r = &mb->rings[BRCM_RING_D2H_TX_COMPLETE];
+    if (r->is_h2d || r->depth < 2U || r->r_ptr >= r->depth) {
+        return BRCM_ERR_INVALID_ARG;
+    }
+
+    uint16_t hw_w = brcm_ring_read_idx(mb, r->w_idx_off);
+    if (hw_w >= r->depth) {
+        return BRCM_ERR_HW_FAULT;
+    }
+    r->w_ptr = hw_w;
+
+    uint16_t avail = brcm_ring_used(r);
+    if (avail == 0U) {
+        return BRCM_ERR_RING_EMPTY;
+    }
+
+    /* Single read barrier before consuming the entire completion burst */
+    brcm_msgbuf_barrier(mb);
+
+    uint32_t count = 0U;
+    uint32_t popped = 0U;
+    while (popped < (uint32_t)avail && count < max_count) {
+        const uint8_t *slot = (const uint8_t *)r->dma.vaddr +
+                              ((size_t)r->r_ptr * (size_t)r->item_size);
+        r->r_ptr = (uint16_t)((r->r_ptr + 1U) % r->depth);
+        popped++;
+        if (slot[0] == (uint8_t)BRCM_MSGTYPE_TX_STATUS) {
+            out_cmplts[count].ifidx   = slot[1];
+            out_cmplts[count].pktid   = brcm_get_le32(slot + 4U);
+            out_cmplts[count].status  = brcm_get_le16(slot + 8U);
+            out_cmplts[count].flow_id = brcm_get_le16(slot + 10U);
+            count++;
+        }
+    }
+
+    /* Single r_ptr publish + barrier for the entire batch */
+    brcm_ring_write_idx(mb, r->r_idx_off, r->r_ptr);
+    brcm_msgbuf_barrier(mb);
+
+    if (out_count != NULL) {
+        *out_count = count;
+    }
+    return (count > 0U) ? BRCM_OK : BRCM_ERR_BAD_FORMAT;
 }
 
 brcm_status_t brcm_msgbuf_rx_reap(brcm_msgbuf_t        *mb,
@@ -5064,6 +5505,82 @@ brcm_status_t brcm_msgbuf_rx_reap(brcm_msgbuf_t        *mb,
     out_cmplt->data_offset = data_off;
     out_cmplt->flags       = brcm_get_le16(item + 18U);
     return BRCM_OK;
+}
+
+brcm_status_t brcm_msgbuf_rx_reap_batch(brcm_msgbuf_t        *mb,
+                                        brcm_rx_completion_t *out_cmplts,
+                                        uint32_t              max_count,
+                                        uint32_t             *out_count)
+{
+    if (out_count != NULL) {
+        *out_count = 0U;
+    }
+    if (mb == NULL || !mb->initialized || out_cmplts == NULL || max_count == 0U) {
+        return BRCM_ERR_INVALID_ARG;
+    }
+
+    brcm_ring_t *r = &mb->rings[BRCM_RING_D2H_RX_COMPLETE];
+    if (r->is_h2d || r->depth < 2U || r->r_ptr >= r->depth) {
+        return BRCM_ERR_INVALID_ARG;
+    }
+
+    uint16_t hw_w = brcm_ring_read_idx(mb, r->w_idx_off);
+    if (hw_w >= r->depth) {
+        return BRCM_ERR_HW_FAULT;
+    }
+    r->w_ptr = hw_w;
+
+    uint16_t avail = brcm_ring_used(r);
+    if (avail == 0U) {
+        return BRCM_ERR_RING_EMPTY;
+    }
+
+    /* Single read barrier before consuming the entire RX completion burst */
+    brcm_msgbuf_barrier(mb);
+
+    uint32_t count = 0U;
+    uint32_t popped = 0U;
+    while (popped < (uint32_t)avail && count < max_count) {
+        const uint8_t *slot = (const uint8_t *)r->dma.vaddr +
+                              ((size_t)r->r_ptr * (size_t)r->item_size);
+        r->r_ptr = (uint16_t)((r->r_ptr + 1U) % r->depth);
+        popped++;
+        if (slot[0] == (uint8_t)BRCM_MSGTYPE_RX_CMPLT) {
+            uint16_t data_off = brcm_get_le16(slot + 16U);
+            if (data_off == 0U && mb->shared.rx_dataoffset != 0U) {
+                data_off = mb->shared.rx_dataoffset;
+            }
+            out_cmplts[count].ifidx       = slot[1];
+            out_cmplts[count].pktid       = brcm_get_le32(slot + 4U);
+            out_cmplts[count].data_len    = brcm_get_le16(slot + 14U);
+            out_cmplts[count].data_offset = data_off;
+            out_cmplts[count].flags       = brcm_get_le16(slot + 18U);
+            count++;
+        }
+    }
+
+    /* Single r_ptr publish + barrier for the entire batch */
+    brcm_ring_write_idx(mb, r->r_idx_off, r->r_ptr);
+    brcm_msgbuf_barrier(mb);
+
+    if (out_count != NULL) {
+        *out_count = count;
+    }
+    return (count > 0U) ? BRCM_OK : BRCM_ERR_BAD_FORMAT;
+}
+
+bool brcm_msgbuf_ring_has_unread(const brcm_msgbuf_t *mb,
+                                 brcm_ring_id_t       id)
+{
+    if (mb == NULL || !mb->initialized || (uint32_t)id >= BRCM_RING_COMMON_COUNT) {
+        return false;
+    }
+    const brcm_ring_t *r = &mb->rings[id];
+    if (r->is_h2d || r->depth < 2U || r->r_ptr >= r->depth) {
+        return false;
+    }
+    uint16_t hw_w = brcm_ring_read_idx(mb, r->w_idx_off);
+    return (hw_w < r->depth && hw_w != r->r_ptr);
 }
 
 /* ==========================================================================
@@ -5992,7 +6509,9 @@ void brcm_roam_default_policy(brcm_roam_policy_t *policy)
     if (policy == NULL) {
         return;
     }
-    policy->roam_off           = false; /* Roaming enabled by default */
+    /* Default autonomous firmware roaming OFF so Windows WlanSvc controls roaming
+     * cleanly via WDI_TASK_ROAM without 100-500 ms unscheduled roam stalls. */
+    policy->roam_off           = true;
     policy->roam_trigger_dbm   = -75;
     policy->roam_delta_db      = 10U;
     policy->roam_scan_period_s = 20U;

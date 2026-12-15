@@ -2391,7 +2391,9 @@ static uint32_t cisp_mock_r32(void *vctx, uint32_t bank, uint32_t off)
     }
     if (bank == APPLE_ISP_BANK_CISP_MBOX) {
         if (off == ISP_CISP_MBOX_IRQ_INTERRUPT) return m->mbox_irq_status;
-        if (off == ISP_CISP_MBOX_IRQ_ENABLE)    return m->mbox_irq_enable;
+        if (off == ISP_CISP_MBOX_IRQ_ENABLE || off == ISP_CISP_MBOX_IRQ_ENABLE_M3) {
+            return m->mbox_irq_enable;
+        }
         if (off >= ISP_CISP_GPIO_0 && off <= ISP_CISP_GPIO_7) {
             return m->gpio[(off - ISP_CISP_GPIO_0) / 4u];
         }
@@ -2454,7 +2456,7 @@ static void cisp_mock_w32(void *vctx, uint32_t bank, uint32_t off, uint32_t val)
         return;
     }
     if (bank == APPLE_ISP_BANK_CISP_MBOX) {
-        if (off == ISP_CISP_MBOX_IRQ_ENABLE) {
+        if (off == ISP_CISP_MBOX_IRQ_ENABLE || off == ISP_CISP_MBOX_IRQ_ENABLE_M3) {
             m->mbox_irq_enable = val;
         } else if (off == ISP_CISP_GPIO_CLOCK_EN) {
             m->gpio_clock_en = val;

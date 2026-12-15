@@ -264,6 +264,7 @@ static const asi_soc_topology profiles[] = {
         .stubs           = T6041_STUBS,
         .tpm             = TPM_CRB_DEFAULT,
         .el2_sensor      = EL2_SENSOR_M4,
+        .cppc_emit_psd   = true,
     },
 
     /* 2. M4 Max (T6041) 14-core binned SKU: 4E + 5P + 5P */
@@ -301,6 +302,7 @@ static const asi_soc_topology profiles[] = {
         .stubs           = T6041_STUBS,
         .tpm             = TPM_CRB_DEFAULT,
         .el2_sensor      = EL2_SENSOR_M4,
+        .cppc_emit_psd   = true,
     },
 
     /* 3. M4 (T8132, Mac16,13 J715AP) 10-core: 6E + 4P, 42-bit PA, live ADT verified */
@@ -405,7 +407,7 @@ static const asi_soc_topology profiles[] = {
               .mmio2_base = 0x211E00000ULL, .mmio2_size = 0x80000ULL,
               .irq = 0u, .awfl_mask = ASI_ACPI_AWFL_POWER, .cca = 1u, .enabled = 0u },
             /* SMC Battery / Thermal / Fan: [0]=ASC+Mbox (0x38C600000+0x88000), [1]=SRAM (0x38C050000+0x4000);
-             * live Mac16,13 irqs=[562,561,564,563]: irqs[3] (AIC3 563) -> SPI 725 (ASI_GIC_PLAT_SMC0_SPI) */
+             * live Mac16,13 irqs=[562,561,564,563]: irqs[2] (AIC3 564, I2A recv-not-empty) -> SPI 725 (ASI_GIC_PLAT_SMC0_SPI) */
             { .name = "SMC0", .hid = "APPL0007", .cid = NULL, .uid = 0,
               .mmio_base  = 0x38C600000ULL, .mmio_size  = 0x88000ULL,
               .mmio2_base = 0x38C050000ULL, .mmio2_size = 0x4000ULL,
@@ -419,13 +421,13 @@ static const asi_soc_topology profiles[] = {
             /* Apple ISP Camera (live Mac16,13 /arm-io/isp + /arm-io/dart-isp + apple_isp_cisp.h):
              *   BAR0: isp coprocessor (trimmed to 0x28C0000 [0x48C000000..0x48E8BFFFF], non-overlapping)
              *   BAR1: pmgr (0x380700000+0x18000, ISP_CISP_AUX_PMGR_PHYS_T8132)
-             *   BAR2: CISP mbox (0x48E920000+0x4000, ISP_CISP_MBOX_PHYS_T8132)
+             *   BAR2: CISP mbox/gpio/mbox2 (0x48E920000+0x8000; M4 ISP17 MBOX/GPIO/MBOX2 at +0x4000 = 0x48E924000)
              *   BAR3..5: 3x DART-ISP T8110 (0x48E8C0000, 0x48E8E0000, 0x48E900000, 0xC000 each)
              * Live AIC3 369 -> SPI 715 (ASI_GIC_PLAT_CAM0_SPI). */
             { .name = "CAM0", .hid = "APC08132", .cid = "APPL000B", .uid = 0,
               .mmio_base  = 0x48C000000ULL, .mmio_size  = 0x28C0000ULL,
               .mmio2_base = 0x380700000ULL, .mmio2_size = 0x18000ULL,
-              .mmio3_base = 0x48E920000ULL, .mmio3_size = 0x4000ULL,
+              .mmio3_base = 0x48E920000ULL, .mmio3_size = 0x8000ULL,
               .mmio4_base = 0x48E8C0000ULL, .mmio4_size = 0xC000ULL,
               .mmio5_base = 0x48E8E0000ULL, .mmio5_size = 0xC000ULL,
               .mmio6_base = 0x48E900000ULL, .mmio6_size = 0xC000ULL,
@@ -653,6 +655,7 @@ static const asi_soc_topology profiles[] = {
         },
         .tpm             = TPM_CRB_DEFAULT,
         .el2_sensor      = EL2_SENSOR_DEFAULT,
+        .cppc_emit_psd   = true,
         /* Opt-in Hardware Media Engine (MED0: AVD0 + DART-AVD + AVE0 + DART-AVE + AJP0/1).
          * Live ADT verified against hardware/t8112_mac14_2.json & apple_media_soc.c.
          * AVD0 is split cleanly around DART-AVD (0x269010000+0x4000) so zero MMIO overlap occurs.

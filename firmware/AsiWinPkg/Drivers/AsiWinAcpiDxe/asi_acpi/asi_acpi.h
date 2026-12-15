@@ -103,7 +103,7 @@ typedef struct {
 #define ASI_GIC_PLAT_ANE0_SPI      722u /* T8112 ANE0 (remapped from MSI-colliding AIC2 520) */
 #define ASI_GIC_PLAT_AINP_SPI      723u /* T8132 DockChannel-MTP (AIC3 1093 -> SPI 723) */
 /* SPI 724u is kept for T8112 ANS0 1:1 passthrough (T8132/T6041 ANS0 uses SPI 712u) */
-#define ASI_GIC_PLAT_SMC0_SPI      725u /* T8132 SMC0 I2A mailbox (AIC3 563 -> SPI 725) */
+#define ASI_GIC_PLAT_SMC0_SPI      725u /* T8132 SMC0 I2A recv-not-empty (irqs[2] AIC3 564 -> SPI 725) */
 #define ASI_GIC_PLAT_XHCI0_SPI     740u /* usb-drd0 (standalone cable-free ONLY): 740..743 */
 
 typedef struct ASI_PACKED {
