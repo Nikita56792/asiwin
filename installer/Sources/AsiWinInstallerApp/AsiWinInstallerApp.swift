@@ -21,9 +21,9 @@ struct AsiWinInstallerApp: App {
     var body: some Scene {
         WindowGroup("AsiWin Installer") {
             MainWindowView(controller: controller)
-                .frame(minWidth: 840, idealWidth: 900, minHeight: 580, idealHeight: 640)
+                .frame(minWidth: 880, idealWidth: 960, minHeight: 600, idealHeight: 680)
         }
         .windowStyle(.hiddenTitleBar)
-        .defaultSize(width: 900, height: 640)
+        .defaultSize(width: 960, height: 680)
     }
 }

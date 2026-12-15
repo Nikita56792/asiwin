@@ -59,6 +59,11 @@ private final class TelemetryBridgeBox: @unchecked Sendable {
     }
 }
 
+private enum PipelineProgressEvent: Sendable {
+    case stage(PipelineStage, StageStatus, Double, String, Int64?)
+    case overall(Double, String)
+}
+
 @MainActor
 public final class InstallerController: ObservableObject {
     @Published public var hardware: HardwareSnapshot?
@@ -73,6 +78,7 @@ public final class InstallerController: ObservableObject {
     @Published public var discoveredImages: [WindowsImageInfo] = []
     @Published public var selectedImage: WindowsImageInfo?
     @Published public var options: InstallOptions = InstallOptions()
+    @Published public var accountValidationErrors: [AccountValidationError] = []
     @Published public var partitionPlan: PartitionPlan?
     @Published public var preflightChecks: [PreflightCheckResult] = []
     @Published public var plannedCommands: [PlannedCommand] = []
@@ -101,6 +107,7 @@ public final class InstallerController: ObservableObject {
     private let bridgeBox = TelemetryBridgeBox()
     private var installTask: Task<Void, Never>? = nil
     private var isPartitionAutoSelected: Bool = true
+    private var hasUserEditedComputerName: Bool = false
     internal var dryRunStepDelayMs: UInt64 = 180
 
     public init(
@@ -121,6 +128,8 @@ public final class InstallerController: ObservableObject {
                 }
             }
         }
+
+        self.accountValidationErrors = WindowsAccountValidator.validate(self.options.windowsSetupConfig)
 
         if autoStartTelemetryBridge && ProcessInfo.processInfo.environment["ASIWIN_DISABLE_BRIDGE"] != "1" {
             let underTests = Self.isRunningUnderTests
@@ -190,8 +199,61 @@ public final class InstallerController: ObservableObject {
         traceLogger.count
     }
 
+    // MARK: - Upfront Boot Profile & Windows Account API (for 6-Step SwiftUI Wizard & DevTelemetryBridge)
+
+    public var bootProfile: BootSecurityProfile {
+        get { options.bootProfile }
+        set { selectBootProfile(newValue) }
+    }
+
+    public var windowsSetupConfig: WindowsSetupConfig {
+        get { options.windowsSetupConfig }
+        set { updateWindowsSetupConfig(newValue) }
+    }
+
+    public var hasAccountValidationErrors: Bool {
+        !accountValidationErrors.isEmpty
+    }
+
+    public func selectBootProfile(_ profile: BootSecurityProfile) {
+        options.bootProfile = profile
+        traceLogger.info(
+            .preflight,
+            "Выбран профиль загрузки: \(profile.rawValue) (\(profile.shortTitle)), WIN_FLAGS=\(options.resolvedWinFlagsHex)"
+        )
+        recomputePlanAndPreflight()
+    }
+
+    public func updateWindowsSetupConfig(_ config: WindowsSetupConfig) {
+        if config.computerName != options.windowsSetupConfig.computerName {
+            hasUserEditedComputerName = true
+        }
+        var updated = config
+        if updated.detectedWimUILanguage == nil {
+            updated.detectedWimUILanguage = selectedImage?.detectedUILanguage
+        }
+        options.windowsSetupConfig = updated
+        // NEVER log raw password or passwordConfirmation!
+        traceLogger.info(
+            .preflight,
+            "Обновлена конфигурация учётной записи Windows: user=\(updated.username), host=\(updated.computerName), locale=\(updated.locale), bitLocker=\(updated.bitLockerPolicy.rawValue), passwordSet=\(updated.hasPasswordConfigured)"
+        )
+        recomputePlanAndPreflight()
+    }
+
+    public func setWindowsPassword(_ password: String, confirmation: String) {
+        options.windowsSetupConfig.password = RedactedSecret(password)
+        options.windowsSetupConfig.passwordConfirmation = RedactedSecret(confirmation)
+        // NEVER log password contents!
+        traceLogger.info(
+            .preflight,
+            "Обновлён пароль учётной записи Windows (set=\(!password.isEmpty), redacted)."
+        )
+        recomputePlanAndPreflight()
+    }
+
     public var canStartInstall: Bool {
-        !isScanning && !isInstalling && !hasPreflightBlockers && selectedImage != nil && partitionPlan != nil
+        !isScanning && !isInstalling && !hasPreflightBlockers && !hasAccountValidationErrors && selectedImage != nil && partitionPlan != nil
     }
 
     public var hasPreflightBlockers: Bool {
@@ -227,7 +289,12 @@ public final class InstallerController: ObservableObject {
     }
 
     public var maxSafeWindowsGiB: Double {
-        SafetyPolicy.maxSafeWindowsGiB(for: selectedContainer, stagingBytes: currentStagingBytes)
+        SafetyPolicy.maxSafeWindowsGiB(
+            for: selectedContainer,
+            stagingBytes: currentStagingBytes,
+            macOSVersion: hardware?.macOSVersion,
+            includeEl2Vault: options.provisionEl2Vault
+        )
     }
 
     public var minSafeWindowsGiB: Double {
@@ -274,7 +341,15 @@ public final class InstallerController: ObservableObject {
         self.discoveredImages = scanResult.2
         self.detectedStagingPartition = scanResult.0.detectedStagingPartition
 
-        // Default target volume to primary internal Macintosh HD unless user selected another still-present container
+        // Default NetBIOS computer name to ASIWIN-<BOARD> if user hasn't customized it
+        if !hasUserEditedComputerName && options.windowsSetupConfig.computerName == "ASIWIN-MAC",
+           let boardId = scanResult.0.boardProfile?.boardId {
+            let candidate = String("ASIWIN-\(boardId.uppercased())".prefix(15))
+            if WindowsAccountValidator.validateComputerName(candidate).isEmpty {
+                options.windowsSetupConfig.computerName = candidate
+            }
+        }
+
         let containers = availableContainers
         if let currentId = selectedContainerId, containers.contains(where: { $0.id == currentId }) {
             // keep current selection
@@ -312,7 +387,6 @@ public final class InstallerController: ObservableObject {
             "Ассеты: \(scanResult.1.bootBinSummary), драйверов: \(scanResult.1.signedDriverCount)/\(AssetInventory.expectedSignedDriverCount)\(btNote)\(fwNote), образов: \(scanResult.2.count)\(bundleNote)"
         )
 
-        // Preserve user selection if still valid; otherwise auto-pick best discovered ARM64 image
         if let current = selectedImage {
             if let updated = discoveredImages.first(where: { $0.path == current.path }) {
                 selectedImage = updated
@@ -324,6 +398,8 @@ public final class InstallerController: ObservableObject {
             }
             traceLogger.info(.preflight, "Автовыбран образ Windows 11: \(best.fileName) [\(best.kind.rawValue)]")
         }
+
+        options.windowsSetupConfig.detectedWimUILanguage = selectedImage?.detectedUILanguage
 
         autoSelectOptimalPartition()
         isScanning = false
@@ -353,9 +429,10 @@ public final class InstallerController: ObservableObject {
         } else {
             options.selectedWimIndex = 1
         }
+        options.windowsSetupConfig.detectedWimUILanguage = image.detectedUILanguage
         traceLogger.info(
             .preflight,
-            "Выбран образ: \(image.fileName) [\(image.kind.rawValue)], ARM64=\(image.isARM64Verified), \(image.magicSummary)"
+            "Выбран образ: \(image.fileName) [\(image.kind.rawValue)], ARM64=\(image.isARM64Verified), UILang=\(image.detectedUILanguage ?? "unknown"), \(image.magicSummary)"
         )
         recomputePlanAndPreflight()
     }
@@ -368,13 +445,15 @@ public final class InstallerController: ObservableObject {
                container: container,
                requestedWinGiB: nil,
                autoSelect: true,
-               stagingBytes: stagingBytes
+               stagingBytes: stagingBytes,
+               macOSVersion: hardware?.macOSVersion,
+               includeEl2Vault: options.provisionEl2Vault
            ) {
             partitionPlan = optimal
             options.windowsSizeGiB = Double(optimal.win11Bytes) / Double(SafetyPolicy.gibBytes)
             traceLogger.info(
                 .partition,
-                "Авто-подбор раздела WIN11 на «\(container.volumeName)»: \(ByteFormat.gib(optimal.win11Bytes)) + \(optimal.stagingVolumeName) \(ByteFormat.gib(optimal.stagingBytes)), остаток macOS: \(ByteFormat.gib(optimal.macOSRemainingFreeBytes))"
+                "Авто-подбор раздела WIN11 на «\(container.volumeName)»: \(ByteFormat.gib(optimal.win11Bytes)) + \(optimal.stagingVolumeName) \(ByteFormat.gib(optimal.stagingBytes)) + WINESP \(optimal.winEspBytes / SafetyPolicy.mibBytes) МБ + VAULT \(optimal.el2VaultBytes / SafetyPolicy.mibBytes) МБ, остаток macOS: \(ByteFormat.gib(optimal.macOSRemainingFreeBytes))"
             )
         } else {
             partitionPlan = nil
@@ -386,6 +465,8 @@ public final class InstallerController: ObservableObject {
         let activeContainer = selectedContainer
         let stagingBytes = currentStagingBytes
 
+        accountValidationErrors = WindowsAccountValidator.validate(options.windowsSetupConfig)
+
         if let container = activeContainer {
             let currentAuto = isPartitionAutoSelected && partitionPlan != nil &&
                 partitionPlan?.apfsPhysicalStore == container.apfsPhysicalStore &&
@@ -395,7 +476,9 @@ public final class InstallerController: ObservableObject {
                 container: container,
                 requestedWinGiB: options.windowsSizeGiB,
                 autoSelect: currentAuto,
-                stagingBytes: stagingBytes
+                stagingBytes: stagingBytes,
+                macOSVersion: hardware?.macOSVersion,
+                includeEl2Vault: options.provisionEl2Vault
             )
             if let plan = partitionPlan {
                 let clampedGiB = Double(plan.win11Bytes) / Double(SafetyPolicy.gibBytes)
@@ -526,8 +609,11 @@ public final class InstallerController: ObservableObject {
     public func startInstallation() async {
         recomputePlanAndPreflight()
         guard canStartInstall else {
-            lastErrorMessage = "Запуск невозможен: устраните блокирующие пункты Preflight."
-            traceLogger.error(.preflight, lastErrorMessage ?? "Preflight blocked")
+            let reason = hasAccountValidationErrors
+                ? "Запуск невозможен: исправьте ошибки в параметрах учётной записи Windows (\(accountValidationErrors.map(\.message).joined(separator: "; ")))."
+                : "Запуск невозможен: устраните блокирующие пункты Preflight."
+            lastErrorMessage = reason
+            traceLogger.error(.preflight, reason)
             return
         }
 
@@ -550,10 +636,14 @@ public final class InstallerController: ObservableObject {
         let cmdsSnapshot = plannedCommands
         let pipeline = InstallPipeline(logger: traceLogger, dryRunStepDelayMs: dryRunStepDelayMs)
 
-        let callbacks = PipelineCallbacks(
-            onStageUpdate: { [weak self] stage, status, progress, detail, durationMs in
-                Task { @MainActor [weak self] in
-                    guard let self else { return }
+        // Strictly serialize all stage/progress updates on MainActor via a FIFO AsyncStream
+        // and drain it completely BEFORE applying final completion state (zero race conditions!).
+        let (progressStream, progressContinuation) = AsyncStream<PipelineProgressEvent>.makeStream()
+        let consumerTask = Task { @MainActor [weak self] in
+            for await event in progressStream {
+                guard let self else { continue }
+                switch event {
+                case .stage(let stage, let status, let progress, let detail, let durationMs):
                     if status == .running {
                         self.activeStage = stage
                     }
@@ -565,14 +655,19 @@ public final class InstallerController: ObservableObject {
                             self.stageStates[idx].durationMs = durationMs
                         }
                     }
-                }
-            },
-            onOverallProgress: { [weak self] progress, headline in
-                Task { @MainActor [weak self] in
-                    guard let self else { return }
+                case .overall(let progress, let headline):
                     self.overallProgress = progress
                     self.statusHeadline = headline
                 }
+            }
+        }
+
+        let callbacks = PipelineCallbacks(
+            onStageUpdate: { stage, status, progress, detail, durationMs in
+                progressContinuation.yield(.stage(stage, status, progress, detail, durationMs))
+            },
+            onOverallProgress: { progress, headline in
+                progressContinuation.yield(.overall(progress, headline))
             }
         )
 
@@ -586,6 +681,9 @@ public final class InstallerController: ObservableObject {
                 plannedCommands: cmdsSnapshot,
                 callbacks: callbacks
             )
+
+            progressContinuation.finish()
+            await consumerTask.value
 
             await MainActor.run {
                 self.isInstalling = false

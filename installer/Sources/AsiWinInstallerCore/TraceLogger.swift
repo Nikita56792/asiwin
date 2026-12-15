@@ -193,7 +193,7 @@ public final class TraceLogger: @unchecked Sendable {
         lines.append("Exported: \(iso.string(from: snapshot?.exportedAt ?? Date()))")
 
         if let snap = snapshot {
-            lines.append("Mode: \(snap.options.mode.rawValue) | EL2 Flags: \(snap.options.computedEl2FlagsHex)")
+            lines.append("Mode: \(snap.options.mode.rawValue) | Profile: \(snap.options.bootProfile.rawValue) | WIN_FLAGS: \(snap.options.resolvedWinFlagsHex)")
             if let hw = snap.hardware {
                 lines.append("Host: \(hw.modelIdentifier) (\(hw.cpuBrand), \(hw.architecture)) | SoC: \(hw.socProfile.socId) | Serial: \(hw.serialNumber)")
                 lines.append("macOS: \(hw.macOSVersion) (\(hw.macOSBuild)) | RAM: \(ByteFormat.gib(hw.ramBytes)) | SIP: \(hw.sipStatus)")
@@ -205,7 +205,7 @@ public final class TraceLogger: @unchecked Sendable {
                 lines.append("Image: \(img.fileName) [\(img.kind.rawValue)] size=\(ByteFormat.human(img.fileSizeBytes)) arm64=\(img.isARM64Verified)")
             }
             if let plan = snap.partitionPlan {
-                lines.append("Plan: target=\(plan.targetVolumeName) (\(plan.apfsPhysicalStore)) targetMacOS=\(ByteFormat.gib(plan.targetMacOSContainerBytes)) winESP=\(ByteFormat.human(plan.winEspBytes)) win11=\(ByteFormat.gib(plan.win11Bytes)) staging=\(plan.stagingVolumeName) \(ByteFormat.gib(plan.stagingBytes)) macOSFreeAfter=\(ByteFormat.gib(plan.macOSRemainingFreeBytes)) macOSFreeAfterReclaim=\(ByteFormat.gib(plan.macOSFreeAfterReclaimBytes))")
+                lines.append("Plan: target=\(plan.targetVolumeName) (\(plan.apfsPhysicalStore)) targetMacOS=\(ByteFormat.gib(plan.targetMacOSContainerBytes)) winESP=\(ByteFormat.human(plan.winEspBytes)) el2Vault=\(ByteFormat.human(plan.el2VaultBytes)) win11=\(ByteFormat.gib(plan.win11Bytes)) staging=\(plan.stagingVolumeName) \(ByteFormat.gib(plan.stagingBytes)) macOSFreeAfter=\(ByteFormat.gib(plan.macOSRemainingFreeBytes)) macOSFreeAfterReclaim=\(ByteFormat.gib(plan.macOSFreeAfterReclaimBytes))")
             }
             if !snap.preflightChecks.isEmpty {
                 lines.append("")

@@ -56,7 +56,11 @@ public struct BridgeStatusSnapshot: Codable, Sendable {
     public let discoveredImages: [WindowsImageInfo]
     public let selectedImage: WindowsImageInfo?
     public let options: InstallOptions
+    public let bootProfile: BootSecurityProfile
+    public let winFlagsHex: String
     public let el2FlagsHex: String
+    public let windowsSetupConfig: WindowsSetupConfig
+    public let accountValidationErrors: [AccountValidationError]
     public let partitionPlan: PartitionPlan?
     public let preflightChecks: [PreflightCheckResult]
     public let stageStates: [StageProgressState]
@@ -109,6 +113,18 @@ public struct BridgeCommandRequest: Codable, Sendable {
     public let mode: String?
     public let confirm: String?
     public let directory: String?
+    public let bootProfile: String?
+    public let whqlSigned: Bool?
+    public let provisionEl2Vault: Bool?
+    public let username: String?
+    public let displayName: String?
+    public let computerName: String?
+    public let locale: String?
+    public let keyboardLayouts: [String]?
+    public let timezone: String?
+    public let bitLockerPolicy: String?
+    public let password: String?
+    public let passwordConfirmation: String?
     public let enableTPM2: Bool?
     public let enablePowerMMIO: Bool?
     public let enableAudioMMIO: Bool?
@@ -125,8 +141,11 @@ public struct BridgeCommandResponse: Codable, Sendable {
     public let error: String?
     public let statusHeadline: String?
     public let mode: String?
+    public let bootProfile: String?
+    public let winFlagsHex: String?
     public let windowsSizeGiB: Double?
     public let el2FlagsHex: String?
+    public let accountValidationErrors: [AccountValidationError]?
     public let exportedPath: String?
     public let logPath: String?
     public let started: Bool?
@@ -139,8 +158,11 @@ public struct BridgeCommandResponse: Codable, Sendable {
         error: String? = nil,
         statusHeadline: String? = nil,
         mode: String? = nil,
+        bootProfile: String? = nil,
+        winFlagsHex: String? = nil,
         windowsSizeGiB: Double? = nil,
         el2FlagsHex: String? = nil,
+        accountValidationErrors: [AccountValidationError]? = nil,
         exportedPath: String? = nil,
         logPath: String? = nil,
         started: Bool? = nil,
@@ -152,8 +174,11 @@ public struct BridgeCommandResponse: Codable, Sendable {
         self.error = error
         self.statusHeadline = statusHeadline
         self.mode = mode
+        self.bootProfile = bootProfile
+        self.winFlagsHex = winFlagsHex
         self.windowsSizeGiB = windowsSizeGiB
         self.el2FlagsHex = el2FlagsHex
+        self.accountValidationErrors = accountValidationErrors
         self.exportedPath = exportedPath
         self.logPath = logPath
         self.started = started
@@ -831,7 +856,11 @@ public final class DevTelemetryBridge: @unchecked Sendable {
                     discoveredImages: ctrl.discoveredImages,
                     selectedImage: ctrl.selectedImage,
                     options: ctrl.options,
-                    el2FlagsHex: ctrl.options.computedEl2FlagsHex,
+                    bootProfile: ctrl.options.bootProfile,
+                    winFlagsHex: ctrl.options.resolvedWinFlagsHex,
+                    el2FlagsHex: ctrl.options.resolvedWinFlagsHex,
+                    windowsSetupConfig: ctrl.options.windowsSetupConfig,
+                    accountValidationErrors: ctrl.accountValidationErrors,
                     partitionPlan: ctrl.partitionPlan,
                     preflightChecks: ctrl.preflightChecks,
                     stageStates: ctrl.stageStates,
@@ -969,6 +998,77 @@ public final class DevTelemetryBridge: @unchecked Sendable {
                 mode: parsedMode.rawValue
             )))
 
+        case "set_boot_profile":
+            guard let rawProfile = cmd.bootProfile?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased(),
+                  let parsedProfile = BootSecurityProfile(rawValue: rawProfile) else {
+                return (400, "Bad Request", encodeJSON(BridgeCommandResponse(
+                    ok: false,
+                    action: action,
+                    error: "Invalid 'bootProfile'. Expected \"gaming_wx\" or \"security_nv2\"."
+                )))
+            }
+            let flagsHex = await MainActor.run { () -> String in
+                if let whql = cmd.whqlSigned { ctrl.options.whqlSigned = whql }
+                if let vault = cmd.provisionEl2Vault { ctrl.options.provisionEl2Vault = vault }
+                ctrl.selectBootProfile(parsedProfile)
+                return ctrl.options.resolvedWinFlagsHex
+            }
+            return (200, "OK", encodeJSON(BridgeCommandResponse(
+                ok: true,
+                action: action,
+                bootProfile: parsedProfile.rawValue,
+                winFlagsHex: flagsHex,
+                el2FlagsHex: flagsHex
+            )))
+
+        case "set_windows_account":
+            // Password is accepted strictly in-memory inside RedactedSecret and NEVER echoed or logged!
+            let validationErrors: [AccountValidationError] = await MainActor.run {
+                var cfg = ctrl.options.windowsSetupConfig
+                if let u = cmd.username { cfg.username = u }
+                if let d = cmd.displayName { cfg.displayName = d }
+                if let c = cmd.computerName { cfg.computerName = c }
+                if let l = cmd.locale { cfg.locale = l }
+                if let tz = cmd.timezone { cfg.timezone = tz }
+                if let rawBL = cmd.bitLockerPolicy,
+                   let parsedBL = BitLockerPolicy(rawValue: rawBL) {
+                    cfg.bitLockerPolicy = parsedBL
+                }
+                if let rawLayouts = cmd.keyboardLayouts, !rawLayouts.isEmpty {
+                    var resolved: [WindowsKeyboardLayout] = []
+                    for entry in rawLayouts {
+                        let trimmed = entry.trimmingCharacters(in: .whitespacesAndNewlines)
+                        if let preset = WindowsKeyboardLayout.allPresets.first(where: {
+                            $0.klid.caseInsensitiveCompare(trimmed) == .orderedSame ||
+                            $0.shortCode.caseInsensitiveCompare(trimmed) == .orderedSame
+                        }) {
+                            resolved.append(preset)
+                        } else {
+                            resolved.append(WindowsKeyboardLayout(klid: trimmed, displayName: trimmed, shortCode: String(trimmed.prefix(4))))
+                        }
+                    }
+                    if !resolved.isEmpty {
+                        cfg.keyboardLayouts = resolved
+                    }
+                }
+                if let pwd = cmd.password {
+                    cfg.password = RedactedSecret(pwd)
+                    cfg.passwordConfirmation = RedactedSecret(cmd.passwordConfirmation ?? pwd)
+                } else if let confirmPwd = cmd.passwordConfirmation {
+                    cfg.passwordConfirmation = RedactedSecret(confirmPwd)
+                }
+                ctrl.updateWindowsSetupConfig(cfg)
+                return ctrl.accountValidationErrors
+            }
+            let valid = validationErrors.isEmpty
+            return (valid ? 200 : 400, valid ? "OK" : "Bad Request", encodeJSON(BridgeCommandResponse(
+                ok: valid,
+                action: action,
+                message: valid ? "Windows account configuration updated." : nil,
+                error: valid ? nil : validationErrors.map(\.message).joined(separator: "; "),
+                accountValidationErrors: validationErrors
+            )))
+
         case "set_flags":
             let flagsHex = await MainActor.run { () -> String in
                 if let v = cmd.enableTPM2 { ctrl.options.enableTPM2 = v }
@@ -978,12 +1078,15 @@ public final class DevTelemetryBridge: @unchecked Sendable {
                 if let v = cmd.enableExtDPPort1 { ctrl.options.enableExtDPPort1 = v }
                 if let v = cmd.enableHardwareTSO { ctrl.options.enableHardwareTSO = v }
                 if let v = cmd.enableModernStandbyS0ix { ctrl.options.enableModernStandbyS0ix = v }
+                if let v = cmd.whqlSigned { ctrl.options.whqlSigned = v }
+                if let v = cmd.provisionEl2Vault { ctrl.options.provisionEl2Vault = v }
                 ctrl.recomputePlanAndPreflight()
-                return ctrl.options.computedEl2FlagsHex
+                return ctrl.options.resolvedWinFlagsHex
             }
             return (200, "OK", encodeJSON(BridgeCommandResponse(
                 ok: true,
                 action: action,
+                winFlagsHex: flagsHex,
                 el2FlagsHex: flagsHex
             )))
 

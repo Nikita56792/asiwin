@@ -174,16 +174,41 @@ public enum ImageInspector {
         let shaPrefix = computeFastSHA256Prefix(at: url, fileSize: fileSize)
 
         var editions: [WimEdition] = []
-        var wimConfirmedARM64 = false
-        var wimConfirmedNonARM64 = false
+        var binaryConfirmedARM64 = false
+        var binaryConfirmedNonARM64 = false
+        var detectedUILang: String? = nil
+        var detectedLanguages: [String] = []
 
-        if (kind == .wim || kind == .esd), let wimlib = wimlibPath, fm.isExecutableFile(atPath: wimlib) {
-            let parsed = parseWimEditions(wimPath: url.path, wimlibPath: wimlib)
-            editions = parsed
-            if !parsed.isEmpty {
-                wimConfirmedARM64 = parsed.contains { $0.architecture.uppercased().contains("ARM64") }
-                wimConfirmedNonARM64 = !wimConfirmedARM64
+        if kind == .wim || kind == .esd {
+            // Priority 1: pure-Swift embedded WIM XML metadata (`<ARCH>12</ARCH>` + `<LANGUAGES>/<DEFAULT>`)
+            let embeddedEditions = parseWimEmbeddedXML(fromFileAt: url)
+            if !embeddedEditions.isEmpty {
+                editions = embeddedEditions
             }
+            // Priority 2: enrich / fallback with `wimlib-imagex info` if available
+            if editions.isEmpty, let wimlib = wimlibPath, fm.isExecutableFile(atPath: wimlib) {
+                editions = parseWimEditions(wimPath: url.path, wimlibPath: wimlib)
+            }
+            if !editions.isEmpty {
+                binaryConfirmedARM64 = editions.contains { $0.architecture.uppercased().contains("ARM64") }
+                binaryConfirmedNonARM64 = !binaryConfirmedARM64 && editions.contains { !$0.architecture.isEmpty && $0.architecture != "Unknown" }
+                detectedUILang = editions.first?.defaultLanguage ?? editions.compactMap(\.defaultLanguage).first
+                detectedLanguages = Array(Set(editions.flatMap(\.languages))).sorted()
+            }
+        } else if kind == .iso {
+            let isoMeta = inspectISOBinaryMetadata(at: url)
+            if !isoMeta.editions.isEmpty {
+                editions = isoMeta.editions
+            }
+            if let isoArch = isoMeta.architecture?.uppercased() {
+                if isoArch == "ARM64" {
+                    binaryConfirmedARM64 = true
+                } else if isoArch == "X64" || isoArch == "X86" || isoArch == "AMD64" {
+                    binaryConfirmedNonARM64 = true
+                }
+            }
+            detectedUILang = isoMeta.defaultLanguage ?? editions.first?.defaultLanguage
+            detectedLanguages = !isoMeta.languages.isEmpty ? isoMeta.languages : Array(Set(editions.flatMap(\.languages))).sorted()
         }
 
         let lowerName = fileName.lowercased()
@@ -195,9 +220,9 @@ public enum ImageInspector {
         let hasX86Hint = lowerName.contains("x64") || lowerName.contains("amd64") || lowerName.contains("x86_64") || lowerName.contains("x86")
 
         let isARM64: Bool
-        if wimConfirmedARM64 {
+        if binaryConfirmedARM64 {
             isARM64 = true
-        } else if wimConfirmedNonARM64 {
+        } else if binaryConfirmedNonARM64 {
             isARM64 = false
         } else if hasArmHint && !hasX86Hint {
             isARM64 = true
@@ -207,7 +232,7 @@ public enum ImageInspector {
 
         let isRecommended = isARM64 && (
             (kind == .qcow2 && lowerName.contains("l4-installed")) ||
-            (kind == .iso && lowerName.contains("windows11") && lowerName.contains("arm64"))
+            (kind == .iso && lowerName.contains("windows11") && (lowerName.contains("arm64") || binaryConfirmedARM64))
         )
 
         return WindowsImageInfo(
@@ -219,7 +244,9 @@ public enum ImageInspector {
             magicSummary: magicSummary,
             sha256Prefix: shaPrefix,
             editions: editions,
-            isRecommended: isRecommended
+            isRecommended: isRecommended,
+            detectedUILanguage: detectedUILang,
+            detectedLanguages: detectedLanguages
         )
     }
 
@@ -300,6 +327,267 @@ public enum ImageInspector {
         return digest.prefix(8).map { String(format: "%02x", $0) }.joined()
     }
 
+    // MARK: - PE 0xAA64, WIM Embedded XML (<ARCH>12</ARCH> & <LANGUAGES>/<DEFAULT>) & ISO Inspection
+
+    /// Parses a PE/COFF header (`MZ` + `e_lfanew` + `PE\0\0` + `Machine`) and returns `"ARM64"` (`0xAA64`),
+    /// `"x64"` (`0x8664`), `"x86"` (`0x014C`), or `nil` if not a valid PE binary.
+    public static func detectPEArchitecture(data: Data) -> String? {
+        guard data.count >= 0x40, data[0] == 0x4D, data[1] == 0x5A else { return nil }
+        let eLfanew = Int(readLE32(data, at: 0x3C))
+        guard eLfanew >= 0x40, eLfanew + 6 <= data.count else { return nil }
+        guard data[eLfanew] == 0x50,
+              data[eLfanew + 1] == 0x45,
+              data[eLfanew + 2] == 0x00,
+              data[eLfanew + 3] == 0x00 else {
+            return nil
+        }
+        let machine = UInt16(data[eLfanew + 4]) | (UInt16(data[eLfanew + 5]) << 8)
+        switch machine {
+        case 0xAA64: return "ARM64"
+        case 0x8664: return "x64"
+        case 0x014C: return "x86"
+        default: return nil
+        }
+    }
+
+    public static func detectPEArchitecture(at url: URL) -> String? {
+        guard let handle = try? FileHandle(forReadingFrom: url) else { return nil }
+        defer { try? handle.close() }
+        guard let header = try? handle.read(upToCount: 4096) else { return nil }
+        return detectPEArchitecture(data: header)
+    }
+
+    /// Reads the embedded UTF-16LE XML metadata block directly from a WIM (`MSWIM\0\0\0`) or ESD (`WLPWM\0\0\0`)
+    /// header (offset `0x48` `reshdr_xml`), extracting `<ARCH>12</ARCH>` (ARM64) and `<LANGUAGES>/<DEFAULT>`
+    /// with ZERO external tool dependencies.
+    public static func parseWimEmbeddedXML(fromFileAt url: URL, baseOffset: UInt64 = 0) -> [WimEdition] {
+        guard let handle = try? FileHandle(forReadingFrom: url) else { return [] }
+        defer { try? handle.close() }
+        do {
+            try handle.seek(toOffset: baseOffset)
+            guard let hdr = try handle.read(upToCount: 208), hdr.count >= 96 else { return [] }
+            let wimMagic = Data([0x4D, 0x53, 0x57, 0x49, 0x4D, 0x00, 0x00, 0x00])
+            let esdMagic = Data([0x57, 0x4C, 0x50, 0x57, 0x4D, 0x00, 0x00, 0x00])
+            guard hdr.prefix(8) == wimMagic || hdr.prefix(8) == esdMagic else { return [] }
+
+            // WIM_HEADER.rhXmlData sits at offset 72 (0x48), 24-byte WIM_RESHDR_DISK_SHORT:
+            //   [0..6]  56-bit LE packed size
+            //   [7]     flags
+            //   [8..15] UInt64 LE offset relative to WIM start
+            //   [16..23] UInt64 LE originalSize
+            var packedSize: UInt64 = 0
+            for i in 0..<7 {
+                packedSize |= UInt64(hdr[72 + i]) << (UInt64(i) * 8)
+            }
+            let xmlRelOffset = readLE64(hdr, at: 80)
+            let xmlOrigSize = readLE64(hdr, at: 88)
+            let readSize = xmlOrigSize > 0 ? xmlOrigSize : packedSize
+            guard xmlRelOffset >= 96, readSize >= 16, readSize <= 4 * 1024 * 1024 else { return [] }
+
+            try handle.seek(toOffset: baseOffset + xmlRelOffset)
+            guard let xmlBytes = try handle.read(upToCount: Int(readSize)), xmlBytes.count >= 16 else {
+                return []
+            }
+            let xmlText: String
+            if xmlBytes.count >= 2 && xmlBytes[0] == 0xFF && xmlBytes[1] == 0xFE {
+                xmlText = String(data: xmlBytes.dropFirst(2), encoding: .utf16LittleEndian) ?? ""
+            } else if let u16 = String(data: xmlBytes, encoding: .utf16LittleEndian), u16.contains("<WIM") {
+                xmlText = u16
+            } else if let u8 = String(data: xmlBytes, encoding: .utf8), u8.contains("<WIM") {
+                xmlText = u8
+            } else {
+                return []
+            }
+            return parseWimXMLText(xmlText)
+        } catch {
+            return []
+        }
+    }
+
+    public static func parseWimXMLText(_ xmlText: String) -> [WimEdition] {
+        guard let doc = try? XMLDocument(xmlString: xmlText, options: []),
+              let root = doc.rootElement() else {
+            return []
+        }
+        guard let imageNodes = try? root.nodes(forXPath: "//IMAGE") as? [XMLElement] else {
+            return []
+        }
+
+        var editions: [WimEdition] = []
+        for (fallbackIdx, imgEl) in imageNodes.enumerated() {
+            let idx = imgEl.attribute(forName: "INDEX")?.stringValue.flatMap(Int.init) ?? (fallbackIdx + 1)
+            let name = firstChildText(in: imgEl, xpath: "NAME")
+                ?? firstChildText(in: imgEl, xpath: "DISPLAYNAME")
+                ?? "Windows 11"
+            let totalBytes = firstChildText(in: imgEl, xpath: "TOTALBYTES").flatMap(UInt64.init) ?? 0
+            let archCode = firstChildText(in: imgEl, xpath: "WINDOWS/ARCH")?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+            let archStr: String
+            switch archCode {
+            case "12": archStr = "ARM64"
+            case "9":  archStr = "x64"
+            case "0":  archStr = "x86"
+            case "5":  archStr = "ARM"
+            default:   archStr = archCode.isEmpty ? "Unknown" : archCode
+            }
+
+            let defaultLang = firstChildText(in: imgEl, xpath: "WINDOWS/LANGUAGES/DEFAULT")?
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+            let langNodes = (try? imgEl.nodes(forXPath: "WINDOWS/LANGUAGES/LANGUAGE")) ?? []
+            var langs = langNodes.compactMap { $0.stringValue?.trimmingCharacters(in: .whitespacesAndNewlines) }
+                .filter { !$0.isEmpty }
+            if let def = defaultLang, !def.isEmpty, !langs.contains(where: { $0.caseInsensitiveCompare(def) == .orderedSame }) {
+                langs.insert(def, at: 0)
+            }
+
+            editions.append(WimEdition(
+                index: idx,
+                name: name,
+                architecture: archStr,
+                sizeBytes: totalBytes,
+                defaultLanguage: (defaultLang?.isEmpty == false) ? defaultLang : langs.first,
+                languages: langs
+            ))
+        }
+        return editions
+    }
+
+    public struct ISOBinaryMetadata: Equatable, Sendable {
+        public let architecture: String?
+        public let defaultLanguage: String?
+        public let languages: [String]
+        public let editions: [WimEdition]
+    }
+
+    /// Inspects an ISO-9660 (or hybrid) image for `EFI/BOOT/BOOTAA64.EFI` PE machine (`0xAA64`) and
+    /// `SOURCES/INSTALL.{WIM,ESD}` embedded WIM XML (`<ARCH>12</ARCH>`, `<LANGUAGES>/<DEFAULT>`).
+    public static func inspectISOBinaryMetadata(at url: URL) -> ISOBinaryMetadata {
+        guard let handle = try? FileHandle(forReadingFrom: url) else {
+            return ISOBinaryMetadata(architecture: nil, defaultLanguage: nil, languages: [], editions: [])
+        }
+        defer { try? handle.close() }
+
+        // Read Primary Volume Descriptor at sector 16 (0x8000, 2048 bytes)
+        do {
+            try handle.seek(toOffset: 0x8000)
+            guard let pvd = try handle.read(upToCount: 2048),
+                  pvd.count >= 190,
+                  pvd[0] == 1,
+                  String(data: pvd[1..<6], encoding: .ascii) == "CD001" else {
+                return ISOBinaryMetadata(architecture: nil, defaultLanguage: nil, languages: [], editions: [])
+            }
+
+            // Root directory record begins at PVD offset 156 (34 bytes)
+            let rootExtent = UInt64(readLE32(pvd, at: 156 + 2))
+            let rootLength = UInt64(readLE32(pvd, at: 156 + 10))
+            guard rootExtent > 0, rootLength > 0, rootLength <= 4 * 1024 * 1024 else {
+                return ISOBinaryMetadata(architecture: nil, defaultLanguage: nil, languages: [], editions: [])
+            }
+
+            var detectedArch: String? = nil
+            var editions: [WimEdition] = []
+
+            if let efiEntry = findISO9660Entry(handle: handle, dirExtent: rootExtent, dirLength: rootLength, targetName: "EFI"),
+               let bootDir = findISO9660Entry(handle: handle, dirExtent: efiEntry.extent, dirLength: efiEntry.length, targetName: "BOOT") {
+                if let aa64 = findISO9660Entry(handle: handle, dirExtent: bootDir.extent, dirLength: bootDir.length, targetName: "BOOTAA64.EFI") {
+                    try handle.seek(toOffset: aa64.extent * 2048)
+                    if let peHdr = try handle.read(upToCount: Int(min(aa64.length, 4096))) {
+                        detectedArch = detectPEArchitecture(data: peHdr)
+                    }
+                } else if let x64 = findISO9660Entry(handle: handle, dirExtent: bootDir.extent, dirLength: bootDir.length, targetName: "BOOTX64.EFI") {
+                    try handle.seek(toOffset: x64.extent * 2048)
+                    if let peHdr = try handle.read(upToCount: Int(min(x64.length, 4096))) {
+                        detectedArch = detectPEArchitecture(data: peHdr)
+                    }
+                }
+            }
+
+            if let srcDir = findISO9660Entry(handle: handle, dirExtent: rootExtent, dirLength: rootLength, targetName: "SOURCES") {
+                let wimEntry = findISO9660Entry(handle: handle, dirExtent: srcDir.extent, dirLength: srcDir.length, targetName: "INSTALL.WIM")
+                    ?? findISO9660Entry(handle: handle, dirExtent: srcDir.extent, dirLength: srcDir.length, targetName: "INSTALL.ESD")
+                if let wim = wimEntry {
+                    editions = parseWimEmbeddedXML(fromFileAt: url, baseOffset: wim.extent * 2048)
+                    if detectedArch == nil, let firstArch = editions.first?.architecture, firstArch != "Unknown" {
+                        detectedArch = firstArch
+                    }
+                }
+            }
+
+            let defLang = editions.first?.defaultLanguage ?? editions.compactMap(\.defaultLanguage).first
+            let allLangs = Array(Set(editions.flatMap(\.languages))).sorted()
+            return ISOBinaryMetadata(
+                architecture: detectedArch,
+                defaultLanguage: defLang,
+                languages: allLangs,
+                editions: editions
+            )
+        } catch {
+            return ISOBinaryMetadata(architecture: nil, defaultLanguage: nil, languages: [], editions: [])
+        }
+    }
+
+    private static func findISO9660Entry(
+        handle: FileHandle,
+        dirExtent: UInt64,
+        dirLength: UInt64,
+        targetName: String
+    ) -> (extent: UInt64, length: UInt64)? {
+        let clampedLen = Int(min(dirLength, 1024 * 1024))
+        do {
+            try handle.seek(toOffset: dirExtent * 2048)
+            guard let dirData = try handle.read(upToCount: clampedLen) else { return nil }
+            let targetUpper = targetName.uppercased()
+            var pos = 0
+            while pos < dirData.count {
+                let recLen = Int(dirData[pos])
+                if recLen == 0 {
+                    // Advance to next 2048-byte sector boundary
+                    let nextSector = ((pos / 2048) + 1) * 2048
+                    if nextSector <= pos || nextSector >= dirData.count { break }
+                    pos = nextSector
+                    continue
+                }
+                guard pos + recLen <= dirData.count, recLen >= 34 else { break }
+                let nameLen = Int(dirData[pos + 32])
+                if nameLen > 0 && pos + 33 + nameLen <= pos + recLen {
+                    let rawName = String(data: dirData[(pos + 33)..<(pos + 33 + nameLen)], encoding: .isoLatin1) ?? ""
+                    let cleanName = rawName.split(separator: ";").first.map(String.init) ?? rawName
+                    if cleanName.uppercased() == targetUpper {
+                        let extent = UInt64(readLE32(dirData, at: pos + 2))
+                        let length = UInt64(readLE32(dirData, at: pos + 10))
+                        return (extent, length)
+                    }
+                }
+                pos += recLen
+            }
+        } catch {
+            return nil
+        }
+        return nil
+    }
+
+    private static func readLE32(_ data: Data, at offset: Int) -> UInt32 {
+        UInt32(data[offset]) |
+            (UInt32(data[offset + 1]) << 8) |
+            (UInt32(data[offset + 2]) << 16) |
+            (UInt32(data[offset + 3]) << 24)
+    }
+
+    private static func readLE64(_ data: Data, at offset: Int) -> UInt64 {
+        var val: UInt64 = 0
+        for i in 0..<8 {
+            val |= UInt64(data[offset + i]) << (UInt64(i) * 8)
+        }
+        return val
+    }
+
+    private static func firstChildText(in element: XMLElement, xpath: String) -> String? {
+        guard let nodes = try? element.nodes(forXPath: xpath), let first = nodes.first else {
+            return nil
+        }
+        let text = first.stringValue?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        return text.isEmpty ? nil : text
+    }
+
     public static func parseWimEditions(wimPath: String, wimlibPath: String) -> [WimEdition] {
         let output = HardwareInspector.runReadOnlyCommand(
             wimlibPath,
@@ -316,6 +604,8 @@ public enum ImageInspector {
         var currentName = "Windows 11"
         var currentArch = "Unknown"
         var currentBytes: UInt64 = 0
+        var currentDefaultLang: String? = nil
+        var currentLanguages: [String] = []
 
         func flush() {
             if let idx = currentIndex {
@@ -323,7 +613,9 @@ public enum ImageInspector {
                     index: idx,
                     name: currentName,
                     architecture: currentArch,
-                    sizeBytes: currentBytes
+                    sizeBytes: currentBytes,
+                    defaultLanguage: currentDefaultLang ?? currentLanguages.first,
+                    languages: currentLanguages
                 ))
             }
         }
@@ -337,6 +629,8 @@ public enum ImageInspector {
                 currentName = "Windows 11"
                 currentArch = "Unknown"
                 currentBytes = 0
+                currentDefaultLang = nil
+                currentLanguages = []
             } else if line.hasPrefix("Name:") {
                 currentName = line.dropFirst("Name:".count).trimmingCharacters(in: .whitespaces)
             } else if line.hasPrefix("Architecture:") {
@@ -344,6 +638,22 @@ public enum ImageInspector {
             } else if line.hasPrefix("Total Bytes:") {
                 let val = line.dropFirst("Total Bytes:".count).trimmingCharacters(in: .whitespaces)
                 currentBytes = UInt64(val) ?? 0
+            } else if line.hasPrefix("Default Language:") {
+                let val = line.dropFirst("Default Language:".count).trimmingCharacters(in: .whitespaces)
+                if !val.isEmpty {
+                    currentDefaultLang = val
+                    if !currentLanguages.contains(val) {
+                        currentLanguages.append(val)
+                    }
+                }
+            } else if line.hasPrefix("Languages:") {
+                let val = line.dropFirst("Languages:".count).trimmingCharacters(in: .whitespaces)
+                for tok in val.split(whereSeparator: { $0 == " " || $0 == "," }) {
+                    let s = String(tok).trimmingCharacters(in: .whitespaces)
+                    if !s.isEmpty && !currentLanguages.contains(s) {
+                        currentLanguages.append(s)
+                    }
+                }
             }
         }
         flush()
@@ -642,7 +952,6 @@ public enum ImageInspector {
                 driverDirCandidates.append("/Volumes/w11-dev/m4-stage/wdk-signed")
             }
             driverDirCandidates.append("/Volumes/w11-dev/drivers-build/wdk-signed")
-            driverDirCandidates.append("/Volumes/w11-dev/l4-stage/wdk-signed")
             if let root = repoRoot {
                 driverDirCandidates.append("\(root)/drivers/wdk-signed")
                 driverDirCandidates.append("\(root)/installer/Resources/wdk-signed")
@@ -655,6 +964,8 @@ public enum ImageInspector {
         var signedInfCount = 0
         var appleBtInfPresent = false
         var appleBtBundlePresent = false
+        var strayAppleBtInfInWlanBt = false
+        var strayAppleBtInfPath: String? = nil
         var appleMediaMftPresent = false
         var appleAneBundlePresent = false
         var appleAgxWddmDir: String? = nil
@@ -678,6 +989,8 @@ public enum ImageInspector {
                 signedInfCount = inspection.infCount
                 appleBtInfPresent = inspection.appleBtInfPresent
                 appleBtBundlePresent = inspection.appleBtBundlePresent
+                strayAppleBtInfInWlanBt = inspection.strayAppleBtInfInWlanBt
+                strayAppleBtInfPath = inspection.strayAppleBtInfPath
                 appleMediaMftPresent = inspection.appleMediaMftPresent
                 appleAneBundlePresent = inspection.appleAneBundlePresent
                 appleAgxWddmDir = inspection.appleAgxWddmDir
@@ -872,6 +1185,8 @@ public enum ImageInspector {
             signedInfCount: signedInfCount,
             appleBtInfPresent: appleBtInfPresent,
             appleBtBundlePresent: appleBtBundlePresent,
+            strayAppleBtInfInWlanBt: strayAppleBtInfInWlanBt,
+            strayAppleBtInfPath: strayAppleBtInfPath,
             appleMediaMftPresent: appleMediaMftPresent,
             appleAneBundlePresent: appleAneBundlePresent,
             appleAgxWddmDir: appleAgxWddmDir,
@@ -958,6 +1273,8 @@ public enum ImageInspector {
         let infCount: Int
         let appleBtInfPresent: Bool
         let appleBtBundlePresent: Bool
+        let strayAppleBtInfInWlanBt: Bool
+        let strayAppleBtInfPath: String?
         let appleMediaMftPresent: Bool
         let appleAneBundlePresent: Bool
         let appleAgxWddmDir: String?
@@ -1008,6 +1325,8 @@ public enum ImageInspector {
                 infCount: 0,
                 appleBtInfPresent: false,
                 appleBtBundlePresent: false,
+                strayAppleBtInfInWlanBt: false,
+                strayAppleBtInfPath: nil,
                 appleMediaMftPresent: false,
                 appleAneBundlePresent: false,
                 appleAgxWddmDir: nil,
@@ -1021,6 +1340,8 @@ public enum ImageInspector {
         var totalInfs = 0
         var hasAppleBtInf = false
         var hasAppleBtBundle = false
+        var hasStrayAppleBtInfInWlanBt = false
+        var strayBtPath: String? = nil
         var hasAppleMediaMft = false
         var hasAppleAneBundle = false
         var foundWddmDir: String? = nil
@@ -1033,7 +1354,8 @@ public enum ImageInspector {
             var isDir: ObjCBool = false
             guard fm.fileExists(atPath: subPath, isDirectory: &isDir), isDir.boolValue else { continue }
             guard let files = try? fm.contentsOfDirectory(atPath: subPath) else { continue }
-            let lowerFiles = files.filter { !$0.hasPrefix("._") }.map { $0.lowercased() }
+            let visibleFiles = files.filter { !$0.hasPrefix("._") }
+            let lowerFiles = visibleFiles.map { $0.lowercased() }
             if lowerFiles.contains("appleagxvkicd.dll") {
                 hasVk = true
             }
@@ -1052,6 +1374,7 @@ public enum ImageInspector {
             }
 
             let isValidBundle: Bool
+            var validInfContribution = infFiles.count
             if lowerItem == "applebt" {
                 // Standalone Bluetooth BTHX bundle requires AppleBt.sys + AppleBt.inf + applebt.cat
                 isValidBundle = lowerFiles.contains("applebt.sys") &&
@@ -1065,8 +1388,11 @@ public enum ImageInspector {
                 isValidBundle = lowerFiles.contains("applewlanbt.sys") &&
                     lowerFiles.contains("applewlanbt.inf") &&
                     lowerFiles.contains("applewlanbt.cat")
-                if isValidBundle && lowerFiles.contains("applebt.inf") && lowerFiles.contains("applebt.cat") {
-                    hasAppleBtInf = true
+                // Detect stray AppleBt.inf inside AppleWlanBt/ (causes duplicate/broken BT driver staging!)
+                if let strayFile = visibleFiles.first(where: { $0.lowercased() == "applebt.inf" }) {
+                    hasStrayAppleBtInfInWlanBt = true
+                    strayBtPath = URL(fileURLWithPath: subPath).appendingPathComponent(strayFile).path
+                    validInfContribution = max(0, validInfContribution - 1)
                 }
             } else if lowerItem == "applemedia" {
                 isValidBundle = lowerFiles.contains("applemedia.sys") &&
@@ -1084,14 +1410,11 @@ public enum ImageInspector {
                 }
             } else {
                 isValidBundle = hasSys && hasInf && hasCat
-                if isValidBundle && lowerFiles.contains("applebt.inf") && lowerFiles.contains("applebt.cat") {
-                    hasAppleBtInf = true
-                }
             }
 
             if isValidBundle {
                 driverNames.append(item)
-                totalInfs += infFiles.count
+                totalInfs += validInfContribution
             }
         }
 
@@ -1103,6 +1426,8 @@ public enum ImageInspector {
             infCount: totalInfs,
             appleBtInfPresent: hasAppleBtInf,
             appleBtBundlePresent: hasAppleBtBundle,
+            strayAppleBtInfInWlanBt: hasStrayAppleBtInfInWlanBt,
+            strayAppleBtInfPath: strayBtPath,
             appleMediaMftPresent: hasAppleMediaMft,
             appleAneBundlePresent: hasAppleAneBundle,
             appleAgxWddmDir: foundWddmDir,

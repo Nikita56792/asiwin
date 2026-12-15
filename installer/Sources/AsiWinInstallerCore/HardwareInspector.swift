@@ -596,6 +596,15 @@ public enum HardwareInspector {
 
                     allocatedPartBytes += partSize
 
+                    // Hard-protect ASIWIN_EL2_VAULT (fTPM 2.0 / Auth NVRAM sealed partition):
+                    // NEVER classify as WIN11 and NEVER list as reclaimable leftover residue!
+                    let isEl2Vault = (volName == PartitionPlan.el2VaultVolumeName) ||
+                        lowerContent.contains(PartitionPlan.el2VaultGptTypeGuid.lowercased()) ||
+                        lowerContent.contains("asiwin_el2_vault")
+                    if isEl2Vault {
+                        continue
+                    }
+
                     if volName == PartitionPlan.stagingVolumeName {
                         hasStaging = true
                         stagingPart = devId.isEmpty ? nil : devId
@@ -608,7 +617,7 @@ public enum HardwareInspector {
 
                     // Strict safety filter for reclaimable leftover AsiWin partitions:
                     // NEVER touch the APFS physical store, Apple Silicon system slices (disk0s1..3),
-                    // or any APFS / EFI / Recovery / HFS / Boot partition.
+                    // ASIWIN_EL2_VAULT, or any APFS / EFI / Recovery / HFS / Boot partition.
                     guard !devId.isEmpty, devId != designatedStore else { continue }
                     if physicalDisk == "disk0", let sliceNum = sliceNumber(from: devId), sliceNum <= 3 {
                         continue
@@ -725,7 +734,8 @@ public enum HardwareInspector {
 
         let fm = FileManager.default
         let launchAgentPlistPath = StagingReclaimManager.launchAgentPlistURL(homeDirectory: homeDirectory).path
-        let launchAgentInstalled = fm.fileExists(atPath: launchAgentPlistPath)
+        let launchDaemonPlistPath = StagingReclaimManager.launchDaemonPlistPath
+        let launchAgentInstalled = fm.fileExists(atPath: launchAgentPlistPath) || fm.fileExists(atPath: launchDaemonPlistPath)
 
         for entry in allDisks {
             guard let physicalDisk = entry["DeviceIdentifier"] as? String,
@@ -756,18 +766,17 @@ public enum HardwareInspector {
                     .appendingPathComponent(Phase2DeployGenerator.deployManifestFileName).path
                 let installStatePresent = fm.fileExists(atPath: statePath) || fm.fileExists(atPath: pendingPath) || fm.fileExists(atPath: deployPath)
 
+                // Strictly trigger reclaim ONLY on verified post-OOBE Windows health completion
+                // (`ASIWIN_INSTALL_COMPLETE.json` or `WINESP:\EFI\ASIWIN\install_complete.flag`).
+                // NEVER trigger prematurely on `ASIWIN_PHASE2_COMPLETE.json` (written in WinPE before OOBE!).
                 let stagingCompletePath = URL(fileURLWithPath: effectiveMount)
                     .appendingPathComponent(StagingReclaimManager.completionMarkerFileName).path
-                let phase2CompletePath = URL(fileURLWithPath: effectiveMount)
-                    .appendingPathComponent(Phase2DeployGenerator.phase2CompletionMarkerFileName).path
                 let winEspCompletePath = URL(fileURLWithPath: winEspMountPoint)
                     .appendingPathComponent(StagingReclaimManager.winEspCompletionFlagRelativePath).path
 
                 let completionMarkerPath: String?
                 if fm.fileExists(atPath: stagingCompletePath) {
                     completionMarkerPath = stagingCompletePath
-                } else if fm.fileExists(atPath: phase2CompletePath) {
-                    completionMarkerPath = phase2CompletePath
                 } else if fm.fileExists(atPath: winEspCompletePath) {
                     completionMarkerPath = winEspCompletePath
                 } else {

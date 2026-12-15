@@ -68,15 +68,89 @@ public enum StubOSError: Error, LocalizedError, Equatable {
     }
 }
 
+public struct RecoveryInstallConfig: Codable, Equatable, Sendable {
+    public let schema: Int
+    public let volumeName: String
+    public let systemUUID: String
+    public let groupUUID: String
+    public let protectedMacOSGroupUUID: String?
+    public let espUUID: String?
+    public let bootMode: String
+    public let executeWindowMiB: Int
+    public let stage1SlotMiB: Int
+    public let stage1RelPath: String
+    public let stage1Sha256: String
+    public let stage1ExpandedRelPath: String?
+    public let stage1ExpandedSha256: String?
+    public let ownerShortName: String?
+
+    public init(
+        schema: Int = 1,
+        volumeName: String = StubOSManager.stubVolumeName,
+        systemUUID: String = "11111111-2222-4333-8444-555555555555",
+        groupUUID: String = "22222222-3333-4444-8555-666666666666",
+        protectedMacOSGroupUUID: String? = nil,
+        espUUID: String? = Phase2DeployGenerator.placeholderWinEspGuid,
+        bootMode: String = "macho",
+        executeWindowMiB: Int = 128,
+        stage1SlotMiB: Int = 16,
+        stage1RelPath: String = "AsiWinRecovery/Payloads/stage1.macho",
+        stage1Sha256: String,
+        stage1ExpandedRelPath: String? = "AsiWinRecovery/Payloads/stage1-ctxr.macho",
+        stage1ExpandedSha256: String? = nil,
+        ownerShortName: String? = nil
+    ) {
+        self.schema = schema
+        self.volumeName = volumeName
+        self.systemUUID = systemUUID
+        self.groupUUID = groupUUID
+        self.protectedMacOSGroupUUID = protectedMacOSGroupUUID
+        self.espUUID = espUUID
+        self.bootMode = bootMode
+        self.executeWindowMiB = executeWindowMiB
+        self.stage1SlotMiB = stage1SlotMiB
+        self.stage1RelPath = stage1RelPath
+        self.stage1Sha256 = stage1Sha256.lowercased()
+        self.stage1ExpandedRelPath = stage1ExpandedRelPath
+        self.stage1ExpandedSha256 = stage1ExpandedSha256?.lowercased()
+        self.ownerShortName = ownerShortName
+    }
+}
+
+public struct RecoveryPayloadArtifacts: Equatable, Sendable {
+    public let installConfigURL: URL
+    public let stage1MachOURL: URL?
+    public let stage1Sha256: String
+    public let bootMode: String
+
+    public init(
+        installConfigURL: URL,
+        stage1MachOURL: URL?,
+        stage1Sha256: String,
+        bootMode: String
+    ) {
+        self.installConfigURL = installConfigURL
+        self.stage1MachOURL = stage1MachOURL
+        self.stage1Sha256 = stage1Sha256
+        self.bootMode = bootMode
+    }
+}
+
 public enum StubOSManager {
     public static let stubVolumeName = "AsiWin"
     public static let stubMountPoint = "/Volumes/AsiWin"
-    public static let stubSizeBytes: UInt64 = 2_560 * 1_048_576 // 2.5 GiB (2560 MiB)
+    public static let stubSizeBytes: UInt64 = 2_560 * 1_048_576      // 2.5 GiB (macOS <= 15)
+    public static let macOS26StubSizeBytes: UInt64 = 6 * 1_073_741_824 // 6.0 GiB AEA1 APFS Stub (macOS 26+)
     public static let setup1TRScriptFileName = "setup_1tr.sh"
+    public static let recoveryInstallConfigFileName = "install-config.json"
     public static let setup1TRCommandPath = "/Volumes/AsiWin/setup_1tr.sh"
     public static let kmutilEntryPoint = 2048
     public static let kmutilLowestVirtualAddress = 0
     public static let macOSTahoeMajor = 26
+
+    public static func stubSizeBytes(forMacOSVersion macOSVersion: String) -> UInt64 {
+        isHollowStubBlocked(macOSVersion: macOSVersion) ? macOS26StubSizeBytes : stubSizeBytes
+    }
 
     public static let macOS26RealVolumeGroupWorkflow =
         "macOS 26+ (Tahoe/27+) проверяет подлинность корневого APFS-тома и падает с 'bsd_init: rootvp not authenticated' на пустых (hollow) APFS-стабах. Установите минимальную 2-ю копию macOS в отдельный APFS-контейнер/том, загрузитесь в 1TR для этого тома и выполните `bputil -nc -v <VGID>` + `kmutil configure-boot` (основной Macintosh HD остаётся на Full Security)."
@@ -307,7 +381,7 @@ public enum StubOSManager {
     public static func render1TRSetupScript(
         bootBinName: String? = nil,
         socId: String? = nil,
-        winFlagsHex: String = VendorFirmwareExtractor.defaultStandaloneWinFlagsHex,
+        winFlagsHex: String = BootSecurityProfile.gamingPerformance.canonicalM4WinFlagsHex,
         expectedBootBinMd5: String? = nil,
         expectedBootBinSha256: String? = nil
     ) -> String {
@@ -399,7 +473,7 @@ public enum StubOSManager {
         macOSVersion: String = "15.2",
         macOSBuild: String = "24C101",
         supportedModels: [String] = StubOSManager.defaultSupportedModels,
-        winFlagsHex: String = VendorFirmwareExtractor.defaultStandaloneWinFlagsHex,
+        winFlagsHex: String = BootSecurityProfile.gamingPerformance.canonicalM4WinFlagsHex,
         expectedBootBinMd5: String? = nil,
         expectedBootBinSha256: String? = nil,
         bootBinSourceURL: URL? = nil,
@@ -463,6 +537,93 @@ public enum StubOSManager {
         )
     }
 
+    // MARK: - macOS 26+ RecoveryApp install-config.json & MachOBootObject CTXR Staging
+
+    public static func renderRecoveryInstallConfigJSON(_ config: RecoveryInstallConfig) throws -> String {
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
+        let data = try encoder.encode(config)
+        guard let text = String(data: data, encoding: .utf8) else {
+            throw NSError(domain: "AsiWinStubOS", code: 3, userInfo: [NSLocalizedDescriptionKey: "UTF-8 encode failed"])
+        }
+        return text + "\n"
+    }
+
+    /// Prepares `AsiWinRecovery/install-config.json` and (on M4/M5/M6 or when raw boot.bin is present)
+    /// wraps the Stage-1 boot binary using `MachOBootObject.wrapRawToMachO(...)` so `AsiWin Recovery.app`
+    /// can perform 1TR enrollment cleanly on macOS 26+ without needing a hollow `/Volumes/AsiWin` stub.
+    public static func materializeRecoveryAppPayload(
+        at recoveryDir: URL,
+        socId: String?,
+        bootBinSourceURL: URL?,
+        espPartitionGuid: String = Phase2DeployGenerator.placeholderWinEspGuid,
+        volumeName: String = StubOSManager.stubVolumeName,
+        ownerShortName: String? = NSUserName()
+    ) throws -> RecoveryPayloadArtifacts {
+        let fm = FileManager.default
+        let payloadsDir = recoveryDir.appendingPathComponent("Payloads", isDirectory: true)
+        try fm.createDirectory(at: payloadsDir, withIntermediateDirectories: true)
+
+        let usesMachO: Bool
+        if let soc = socId, let needCtxr = try? MachOBootObject.usesExecuteWindow(socIdentifier: soc) {
+            usesMachO = needCtxr
+        } else {
+            usesMachO = false
+        }
+        let bootMode = usesMachO ? "macho" : "raw"
+
+        var stage1MachOURL: URL? = nil
+        var stage1Sha256 = String(repeating: "0", count: 64)
+        let stage1RelPath: String
+
+        if let srcURL = bootBinSourceURL,
+           fm.fileExists(atPath: srcURL.path),
+           let rawData = try? Data(contentsOf: srcURL),
+           !rawData.isEmpty {
+            if usesMachO && rawData.count > Int(MachOBootObject.defaultEntryOffset) {
+                let machoData = try MachOBootObject.wrapRawToMachO(rawData)
+                let outURL = payloadsDir.appendingPathComponent("stage1.macho")
+                try machoData.write(to: outURL, options: .atomic)
+                stage1MachOURL = outURL
+                stage1Sha256 = computeBootBinDigests(data: machoData).sha256
+                stage1RelPath = "AsiWinRecovery/Payloads/stage1.macho"
+            } else {
+                let outURL = payloadsDir.appendingPathComponent("stage1.bin")
+                try rawData.write(to: outURL, options: .atomic)
+                stage1MachOURL = outURL
+                stage1Sha256 = computeBootBinDigests(data: rawData).sha256
+                stage1RelPath = "AsiWinRecovery/Payloads/stage1.bin"
+            }
+        } else {
+            stage1RelPath = usesMachO ? "AsiWinRecovery/Payloads/stage1.macho" : "AsiWinRecovery/Payloads/stage1.bin"
+        }
+
+        let config = RecoveryInstallConfig(
+            schema: 1,
+            volumeName: volumeName,
+            espUUID: Phase2DeployGenerator.normalizeGuid(espPartitionGuid),
+            bootMode: bootMode,
+            executeWindowMiB: Int(MachOBootObject.defaultWindowBytes >> 20),
+            stage1SlotMiB: Int(MachOBootObject.defaultSlotBytes >> 20),
+            stage1RelPath: stage1RelPath,
+            stage1Sha256: stage1Sha256,
+            stage1ExpandedRelPath: usesMachO ? "AsiWinRecovery/Payloads/stage1-ctxr.macho" : nil,
+            stage1ExpandedSha256: nil,
+            ownerShortName: ownerShortName
+        )
+
+        let configURL = recoveryDir.appendingPathComponent(recoveryInstallConfigFileName)
+        let configJSON = try renderRecoveryInstallConfigJSON(config)
+        try configJSON.write(to: configURL, atomically: true, encoding: .utf8)
+
+        return RecoveryPayloadArtifacts(
+            installConfigURL: configURL,
+            stage1MachOURL: stage1MachOURL,
+            stage1Sha256: stage1Sha256,
+            bootMode: bootMode
+        )
+    }
+
     // MARK: - Preboot Binding Helper Shell Function for Privileged Live Script (Zero awk/shasum/python3)
 
     /// Returns a self-contained POSIX/bash function `asiwin_provision_apfs_stub` (zero python3, zero awk)
@@ -512,6 +673,31 @@ public enum StubOSManager {
             return 1
           fi
 
+          if [[ "${host_major:-0}" -ge 26 ]]; then
+            # macOS 26+ real minimal 2nd macOS volume group / AEA1 stub:
+            # NEVER crash when hollow /Volumes/AsiWin was intentionally skipped!
+            if [[ ! -d "$stub_mount" ]]; then
+              echo "[STUB] macOS ${host_ver}: /Volumes/AsiWin not mounted (hollow stub skipped); RecoveryApp payload & setup_1tr.sh are staged on /Volumes/WINESP/EFI/ASIWIN/Recovery/."
+              return 0
+            fi
+            local stub_info stub_dev stub_parent_container stub_phys_store
+            stub_info="$(/usr/sbin/diskutil info "$stub_mount" 2>/dev/null || true)"
+            stub_phys_store="$(asiwin_extract_diskutil_field "$stub_info" "APFS Physical Store")"
+            if [[ "$stub_phys_store" == "$macos_apfs_store" || "$stub_phys_store" == "disk0s2" ]]; then
+              echo "[STUB] SAFETY REFUSAL: AsiWin physical store ($stub_phys_store) matches macOS APFS store ($macos_apfs_store)!" >&2
+              return 1
+            fi
+            /usr/bin/cmp -s "$boot_bin_src" "$stub_mount/$boot_bin_name" 2>/dev/null || /bin/cp "$boot_bin_src" "$stub_mount/$boot_bin_name"
+            /usr/bin/cmp -s "$meta_stub_dir/setup_1tr.sh" "$stub_mount/setup_1tr.sh" 2>/dev/null || /bin/cp "$meta_stub_dir/setup_1tr.sh" "$stub_mount/setup_1tr.sh"
+            /bin/chmod 755 "$stub_mount/setup_1tr.sh"
+            if [[ -d "$meta_stub_dir/../recovery" ]]; then
+              /bin/mkdir -p "$stub_mount/AsiWinRecovery"
+              /bin/cp -R "$meta_stub_dir/../recovery/"* "$stub_mount/AsiWinRecovery/" 2>/dev/null || true
+            fi
+            echo "[STUB] AsiWin real macOS VG 1TR payload staged at $stub_mount (store=${stub_phys_store:-unknown})."
+            return 0
+          fi
+
           local stub_info stub_dev stub_parent_container stub_phys_store
           stub_info="$(/usr/sbin/diskutil info "$stub_mount" 2>/dev/null || true)"
           stub_dev="$(asiwin_extract_diskutil_field "$stub_info" "Device Identifier")"
@@ -527,15 +713,6 @@ public enum StubOSManager {
             return 1
           fi
 
-          if [[ "${host_major:-0}" -ge 26 ]]; then
-            # macOS 26+ real minimal 2nd macOS volume group: do NOT synthesize hollow SystemVersion/PlatformSupport plists.
-            /bin/cp "$boot_bin_src" "$stub_mount/$boot_bin_name"
-            /bin/cp "$meta_stub_dir/setup_1tr.sh" "$stub_mount/setup_1tr.sh"
-            /bin/chmod 755 "$stub_mount/setup_1tr.sh"
-            echo "[STUB] AsiWin real macOS VG 1TR payload staged at $stub_mount (container=$stub_parent_container, store=$stub_phys_store)."
-            return 0
-          fi
-
           # Ensure Preboot (role B) and Recovery (role R) auxiliary volumes exist inside the AsiWin APFS container (macOS <= 15)
           local container_list
           container_list="$(/usr/sbin/diskutil apfs list "$stub_parent_container" 2>/dev/null || true)"
@@ -546,12 +723,16 @@ public enum StubOSManager {
             /usr/sbin/diskutil apfs addVolume "$stub_parent_container" APFS Recovery -role R >/dev/null 2>&1 || true
           fi
 
-          # Install minimal SystemVersion stub layout & boot binary & 1TR script
+          # Ensure minimal SystemVersion/PlatformSupport metadata, boot binary & 1TR script (skip redundant copies if already identical)
           /bin/mkdir -p "$stub_mount/System/Library/CoreServices"
-          /bin/cp "$meta_stub_dir/System/Library/CoreServices/SystemVersion.plist" "$stub_mount/System/Library/CoreServices/SystemVersion.plist"
-          /bin/cp "$meta_stub_dir/System/Library/CoreServices/PlatformSupport.plist" "$stub_mount/System/Library/CoreServices/PlatformSupport.plist"
-          /bin/cp "$boot_bin_src" "$stub_mount/$boot_bin_name"
-          /bin/cp "$meta_stub_dir/setup_1tr.sh" "$stub_mount/setup_1tr.sh"
+          /usr/bin/cmp -s "$meta_stub_dir/System/Library/CoreServices/SystemVersion.plist" "$stub_mount/System/Library/CoreServices/SystemVersion.plist" 2>/dev/null || \
+            /bin/cp "$meta_stub_dir/System/Library/CoreServices/SystemVersion.plist" "$stub_mount/System/Library/CoreServices/SystemVersion.plist"
+          /usr/bin/cmp -s "$meta_stub_dir/System/Library/CoreServices/PlatformSupport.plist" "$stub_mount/System/Library/CoreServices/PlatformSupport.plist" 2>/dev/null || \
+            /bin/cp "$meta_stub_dir/System/Library/CoreServices/PlatformSupport.plist" "$stub_mount/System/Library/CoreServices/PlatformSupport.plist"
+          /usr/bin/cmp -s "$boot_bin_src" "$stub_mount/$boot_bin_name" 2>/dev/null || \
+            /bin/cp "$boot_bin_src" "$stub_mount/$boot_bin_name"
+          /usr/bin/cmp -s "$meta_stub_dir/setup_1tr.sh" "$stub_mount/setup_1tr.sh" 2>/dev/null || \
+            /bin/cp "$meta_stub_dir/setup_1tr.sh" "$stub_mount/setup_1tr.sh"
           /bin/chmod 755 "$stub_mount/setup_1tr.sh"
           /usr/sbin/diskutil apfs updatePreboot "$stub_dev" >/dev/null 2>&1 || true
           echo "[STUB] AsiWin APFS Stub OS ready at $stub_mount (container=$stub_parent_container, store=$stub_phys_store)."

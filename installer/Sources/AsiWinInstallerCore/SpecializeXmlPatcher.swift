@@ -238,6 +238,27 @@ public enum SpecializeXmlPatcher {
         return result
     }
 
+    public static let standalonePatcherScriptFileName = "asiwin_patch_specialize.ps1"
+
+    /// Renders a standalone PowerShell script (`asiwin_patch_specialize.ps1`) for WinPE / rescue invocation
+    /// that dynamically removes all `spbcd.dll` nodes from any Windows 11 build's `Specialize.xml`.
+    public static func renderStandaloneWinPEPatcherScript() -> String {
+        """
+        #Requires -Version 5.1
+        param(
+            [Parameter(Mandatory = $true)]
+            [string]$Path
+        )
+        $ErrorActionPreference = "Stop"
+
+        \(renderWinPEPowerShellPatcher())
+
+        $removed = Invoke-AsiWinPatchSpecializeXml -Path $Path
+        Write-Host "[AsiWin-SpBcd] Completed (removed=$removed) for $Path"
+        exit 0
+        """
+    }
+
     // MARK: - Embedded WinPE PowerShell Dynamic XML Patcher (Works on Any Win11 24H2/25H2/26H2 Build)
 
     public static func renderWinPEPowerShellPatcher() -> String {

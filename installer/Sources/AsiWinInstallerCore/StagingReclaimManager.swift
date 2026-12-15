@@ -14,7 +14,9 @@ public struct ReclaimSafetyVerification: Equatable, Sendable {
 
 public struct InstalledStagingArtifacts: Equatable, Sendable {
     public let reclaimScriptURL: URL
+    public let privilegedReclaimScriptMetaURL: URL
     public let launchAgentPlistURL: URL
+    public let launchDaemonPlistMetaURL: URL
     public let stateJSONURL: URL
     public let cleanupPendingURL: URL
     public let firstBootScriptURL: URL
@@ -23,11 +25,20 @@ public struct InstalledStagingArtifacts: Equatable, Sendable {
     public let phase2DeployCmdScriptURL: URL
     public let unattendXmlURL: URL
     public let startnetCmdURL: URL
+    public let setupCompleteCmdURL: URL
+    public let healthServiceScriptURL: URL
+    public let specializePatcherScriptURL: URL
+    public let bootCfgURL: URL
+    public let bootSlotsURL: URL
+    public let vaultInitImageURL: URL
+    public let recoveryInstallConfigURL: URL
     public let stubMetaDirectoryURL: URL
 
     public init(
         reclaimScriptURL: URL,
+        privilegedReclaimScriptMetaURL: URL? = nil,
         launchAgentPlistURL: URL,
+        launchDaemonPlistMetaURL: URL? = nil,
         stateJSONURL: URL,
         cleanupPendingURL: URL,
         firstBootScriptURL: URL,
@@ -36,10 +47,22 @@ public struct InstalledStagingArtifacts: Equatable, Sendable {
         phase2DeployCmdScriptURL: URL? = nil,
         unattendXmlURL: URL,
         startnetCmdURL: URL,
+        setupCompleteCmdURL: URL? = nil,
+        healthServiceScriptURL: URL? = nil,
+        specializePatcherScriptURL: URL? = nil,
+        bootCfgURL: URL? = nil,
+        bootSlotsURL: URL? = nil,
+        vaultInitImageURL: URL? = nil,
+        recoveryInstallConfigURL: URL? = nil,
         stubMetaDirectoryURL: URL
     ) {
+        let metaRoot = deployManifestURL.deletingLastPathComponent()
         self.reclaimScriptURL = reclaimScriptURL
+        self.privilegedReclaimScriptMetaURL = privilegedReclaimScriptMetaURL
+            ?? metaRoot.appendingPathComponent(StagingReclaimManager.reclaimScriptFileName)
         self.launchAgentPlistURL = launchAgentPlistURL
+        self.launchDaemonPlistMetaURL = launchDaemonPlistMetaURL
+            ?? metaRoot.appendingPathComponent(StagingReclaimManager.launchDaemonPlistFileName)
         self.stateJSONURL = stateJSONURL
         self.cleanupPendingURL = cleanupPendingURL
         self.firstBootScriptURL = firstBootScriptURL
@@ -50,12 +73,31 @@ public struct InstalledStagingArtifacts: Equatable, Sendable {
             .appendingPathComponent(Phase2DeployGenerator.phase2CmdScriptFileName)
         self.unattendXmlURL = unattendXmlURL
         self.startnetCmdURL = startnetCmdURL
+        self.setupCompleteCmdURL = setupCompleteCmdURL
+            ?? metaRoot.appendingPathComponent(Phase2DeployGenerator.setupCompleteCmdFileName)
+        self.healthServiceScriptURL = healthServiceScriptURL
+            ?? metaRoot.appendingPathComponent(Phase2DeployGenerator.healthServiceScriptFileName)
+        self.specializePatcherScriptURL = specializePatcherScriptURL
+            ?? metaRoot.appendingPathComponent(SpecializeXmlPatcher.standalonePatcherScriptFileName)
+        self.bootCfgURL = bootCfgURL
+            ?? metaRoot.appendingPathComponent(BootConfigGenerator.bootCfgFileName)
+        self.bootSlotsURL = bootSlotsURL
+            ?? metaRoot.appendingPathComponent(BootConfigGenerator.bootSlotsFileName)
+        self.vaultInitImageURL = vaultInitImageURL
+            ?? metaRoot.appendingPathComponent(BootConfigGenerator.vaultInitImageFileName)
+        self.recoveryInstallConfigURL = recoveryInstallConfigURL
+            ?? metaRoot.appendingPathComponent("recovery/\(StubOSManager.recoveryInstallConfigFileName)")
         self.stubMetaDirectoryURL = stubMetaDirectoryURL
     }
 }
 
 public enum StagingReclaimManager {
     public static let launchAgentLabel = "com.asiwin.postinstall-reclaim"
+    public static let launchDaemonLabel = "com.asiwin.postinstall-reclaim"
+    public static let launchDaemonPlistFileName = "com.asiwin.postinstall-reclaim.daemon.plist"
+    public static let launchDaemonPlistPath = "/Library/LaunchDaemons/com.asiwin.postinstall-reclaim.plist"
+    public static let privilegedReclaimScriptPath = "/Library/Application Support/AsiWin/reclaim_staging_partition.sh"
+    public static let privilegedReclaimLogPath = "/var/log/asiwin-postinstall-reclaim.log"
     public static let stagingVolumeName = PartitionPlan.stagingVolumeName // "ASIWIN_TMP"
     public static let installStateFileName = "ASIWIN_INSTALL_STATE.json"
     public static let cleanupPendingMarkerName = ".asiwin_cleanup_pending"
@@ -65,7 +107,8 @@ public enum StagingReclaimManager {
     public static let reclaimScriptFileName = "reclaim_staging_partition.sh"
 
     private static let protectedVolumeNamesLower: Set<String> = [
-        "macintosh hd", "win11", "winesp", "asiwin", "preboot", "recovery", "vm", "system", "data"
+        "macintosh hd", "win11", "winesp", "asiwin", "asiwin_el2_vault",
+        "preboot", "recovery", "vm", "system", "data"
     ]
 
     // MARK: - Strict GPT Unique Partition GUID & Label Safety Gate
@@ -114,7 +157,8 @@ public enum StagingReclaimManager {
             )
         }
 
-        let normalizedProtected = Set(protectedGuids.map { Phase2DeployGenerator.normalizeGuid($0) }.filter { !$0.isEmpty })
+        var normalizedProtected = Set(protectedGuids.map { Phase2DeployGenerator.normalizeGuid($0) }.filter { !$0.isEmpty })
+        normalizedProtected.insert(Phase2DeployGenerator.normalizeGuid(PartitionPlan.el2VaultGptTypeGuid))
         let actualGuid = staging.partitionGuid.map { Phase2DeployGenerator.normalizeGuid($0) }
 
         if let actual = actualGuid, !actual.isEmpty {
@@ -127,7 +171,7 @@ public enum StagingReclaimManager {
             if normalizedProtected.contains(actual) {
                 return ReclaimSafetyVerification(
                     isSafeToReclaim: false,
-                    reason: "SAFETY REFUSAL: Staging GUID \(actual) matches a protected partition (Macintosh HD/WINESP/WIN11/AsiWin/Recovery)."
+                    reason: "SAFETY REFUSAL: Staging GUID \(actual) matches a protected partition (Macintosh HD/WINESP/ASIWIN_EL2_VAULT/WIN11/AsiWin/Recovery)."
                 )
             }
         }
@@ -221,11 +265,12 @@ public enum StagingReclaimManager {
         expectedStagingPartitionGuid: String? = Phase2DeployGenerator.placeholderStagingGuid,
         win11PartitionGuid: String? = Phase2DeployGenerator.placeholderWin11Guid,
         winEspPartitionGuid: String? = Phase2DeployGenerator.placeholderWinEspGuid,
+        el2VaultPartitionGuid: String? = Phase2DeployGenerator.placeholderVaultGuid,
         stubOsPartitionGuid: String? = Phase2DeployGenerator.placeholderStubGuid
     ) -> StagingInstallState {
         let physicalDisk = HardwareInspector.baseWholeDisk(from: plan.apfsPhysicalStore)
         return StagingInstallState(
-            schemaVersion: 2,
+            schemaVersion: 3,
             createdAt: Date(),
             socId: hardware?.socProfile.socId ?? "t8112",
             modelIdentifier: hardware?.modelIdentifier ?? "Mac",
@@ -236,13 +281,15 @@ public enum StagingReclaimManager {
             stagingSizeBytes: plan.stagingBytes,
             win11SizeBytes: plan.win11Bytes,
             bootBinName: StubOSManager.bootBinName(forSocId: hardware?.socProfile.socId),
-            el2FlagsHex: options.computedEl2FlagsHex,
+            bootProfile: options.bootProfile,
+            el2FlagsHex: options.resolvedWinFlagsHex,
             expectedCompletionMarkerPath: completionMarkerFileName,
             expectedWinEspMarkerPath: winEspCompletionFlagRelativePath,
             cleanupPending: true,
             expectedStagingPartitionGuid: expectedStagingPartitionGuid,
             win11PartitionGuid: win11PartitionGuid,
             winEspPartitionGuid: winEspPartitionGuid,
+            el2VaultPartitionGuid: options.provisionEl2Vault ? el2VaultPartitionGuid : nil,
             stubOsPartitionGuid: stubOsPartitionGuid
         )
     }
@@ -299,10 +346,12 @@ public enum StagingReclaimManager {
         stagingVolumeName: String = StagingReclaimManager.stagingVolumeName,
         launchAgentLabel: String = StagingReclaimManager.launchAgentLabel,
         launchAgentPlistPath: String,
+        launchDaemonPlistPath: String = StagingReclaimManager.launchDaemonPlistPath,
         logPath: String,
-        expectedStagingGuid: String? = nil
+        expectedStagingGuid: String? = Phase2DeployGenerator.placeholderStagingGuid
     ) -> String {
         let safeStore = apfsPhysicalStore.trimmingCharacters(in: .whitespacesAndNewlines)
+        let physicalDisk = HardwareInspector.baseWholeDisk(from: safeStore)
         let safeVol = stagingVolumeName.trimmingCharacters(in: .whitespacesAndNewlines)
         let bakedGuid = expectedStagingGuid.map { Phase2DeployGenerator.normalizeGuid($0) } ?? ""
         return """
@@ -310,9 +359,11 @@ public enum StagingReclaimManager {
         set -euo pipefail
 
         # AsiWin Safe Post-Install Staging Partition Reclaim Helper
-        # Reclaims ONLY the temporary \(safeVol) partition back into APFS \(safeStore),
+        # Reclaims ONLY the temporary \(safeVol) partition on \(physicalDisk) back into APFS \(safeStore),
         # verifying BOTH exact volume label AND GPT Unique Partition GUID.
-        # NEVER modifies Macintosh HD, WINESP, WIN11, AsiWin, Recovery, /System, /Preboot, source/, or protected images.
+        # Strictly triggers ONLY on post-OOBE AsiWinHealthSvc completion markers (`ASIWIN_INSTALL_COMPLETE.json`
+        # or `WINESP:/EFI/ASIWIN/install_complete.flag`), NEVER on WinPE pre-OOBE markers.
+        # NEVER modifies Macintosh HD, WINESP, ASIWIN_EL2_VAULT, WIN11, AsiWin, Recovery, /System, /Preboot, or source/.
 
         MODE="auto"
         while [[ $# -gt 0 ]]; do
@@ -326,8 +377,10 @@ public enum StagingReclaimManager {
 
         STAGING_VOL_NAME="\(safeVol)"
         APFS_STORE="\(safeStore)"
+        PHYSICAL_DISK="\(physicalDisk)"
         AGENT_LABEL="\(launchAgentLabel)"
         AGENT_PLIST="\(launchAgentPlistPath)"
+        DAEMON_PLIST="\(launchDaemonPlistPath)"
         LOG_FILE="\(logPath)"
         EXPECTED_STAGING_GUID="\(bakedGuid)"
 
@@ -346,14 +399,27 @@ public enum StagingReclaimManager {
             /usr/bin/awk -v k="\\"$key\\"" '$0 ~ k { if (match($0, /[0-9A-Fa-f]{8}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{12}/)) { print toupper(substr($0, RSTART, RLENGTH)); exit } }' "$file" 2>/dev/null || true
         }
 
+        cleanup_launch_items() {
+            if [[ -f "$DAEMON_PLIST" ]]; then
+                log "Unloading and removing LaunchDaemon $AGENT_LABEL ($DAEMON_PLIST)..."
+                /bin/launchctl bootout system "$DAEMON_PLIST" 2>/dev/null || true
+                /bin/rm -f "$DAEMON_PLIST" 2>/dev/null || true
+            fi
+            if [[ -f "$AGENT_PLIST" ]]; then
+                log "Unloading and removing LaunchAgent $AGENT_LABEL ($AGENT_PLIST)..."
+                /bin/launchctl bootout "gui/$(id -u)" "$AGENT_PLIST" 2>/dev/null || true
+                /bin/rm -f "$AGENT_PLIST" 2>/dev/null || true
+            fi
+        }
+
         if [[ "$STAGING_VOL_NAME" != "ASIWIN_TMP" ]]; then
             log "SAFETY ABORT: Staging volume name must be strictly ASIWIN_TMP (got '$STAGING_VOL_NAME')."
             exit 1
         fi
 
-        # Resolve the exact partition slice whose volume name is ASIWIN_TMP (built-in macOS tools only)
+        # Resolve the exact partition slice strictly on $PHYSICAL_DISK (NEVER scan unrelated external disks!)
         STAGING_DEV=""
-        ALL_SLICES="$(/usr/sbin/diskutil list | /usr/bin/awk '/disk[0-9]+s[0-9]+$/ {print $NF}')"
+        ALL_SLICES="$(/usr/sbin/diskutil list "$PHYSICAL_DISK" | /usr/bin/awk '/disk[0-9]+s[0-9]+$/ {print $NF}')"
         while IFS= read -r cand; do
             [[ -z "$cand" ]] && continue
             CAND_NAME="$(/usr/sbin/diskutil info "$cand" 2>/dev/null | /usr/bin/awk -F':' '/Volume Name:/ {sub(/^[ \\t]+/, "", $2); print toupper($2); exit}')"
@@ -364,11 +430,9 @@ public enum StagingReclaimManager {
         done <<< "$ALL_SLICES"
 
         if [[ -z "$STAGING_DEV" ]]; then
-            log "No $STAGING_VOL_NAME partition found — nothing to reclaim."
-            if [[ "$MODE" != "dry-run" && -f "$AGENT_PLIST" ]]; then
-                log "Cleaning up obsolete LaunchAgent $AGENT_LABEL."
-                /bin/launchctl bootout "gui/$(id -u)" "$AGENT_PLIST" 2>/dev/null || true
-                /bin/rm -f "$AGENT_PLIST"
+            log "No $STAGING_VOL_NAME partition found on $PHYSICAL_DISK — nothing to reclaim."
+            if [[ "$MODE" != "dry-run" ]]; then
+                cleanup_launch_items
             fi
             exit 0
         fi
@@ -395,13 +459,13 @@ public enum StagingReclaimManager {
             exit 1
         fi
         case "$PART_TYPE" in
-            *apfs*|*recovery*|*apple_boot*|*apple_hfs*|efi)
+            *apfs*|*recovery*|*apple_boot*|*apple_hfs*|efi|*a51e1200-ba07-4f7d-8c2a-e127a0170001*)
                 log "SAFETY ABORT: Refusing to erase protected partition type '$PART_TYPE' on $STAGING_DEV."
                 exit 1
                 ;;
         esac
         case "$VERIFIED_NAME" in
-            "Macintosh HD"|"WIN11"|"WINESP"|"AsiWin"|"ASIWIN"|"Preboot"|"Recovery"|"VM"|"Data"|"System")
+            "Macintosh HD"|"WIN11"|"WINESP"|"ASIWIN_EL2_VAULT"|"AsiWin"|"ASIWIN"|"Preboot"|"Recovery"|"VM"|"Data"|"System")
                 log "SAFETY ABORT: Refusing to touch protected volume '$VERIFIED_NAME'."
                 exit 1
                 ;;
@@ -412,21 +476,25 @@ public enum StagingReclaimManager {
         DEPLOY_JSON="$EFFECTIVE_MOUNT/\(Phase2DeployGenerator.deployManifestFileName)"
         STATE_JSON="$EFFECTIVE_MOUNT/\(installStateFileName)"
 
-        if [[ -z "$EXPECTED_STAGING_GUID" && -f "$DEPLOY_JSON" ]]; then
-            EXPECTED_STAGING_GUID="$(extract_json_guid "$DEPLOY_JSON" "asiWinTmpPartitionGuid")"
-        fi
-        if [[ -z "$EXPECTED_STAGING_GUID" && -f "$STATE_JSON" ]]; then
-            EXPECTED_STAGING_GUID="$(extract_json_guid "$STATE_JSON" "expectedStagingPartitionGuid")"
+        if [[ -z "$EXPECTED_STAGING_GUID" || "$EXPECTED_STAGING_GUID" == "\(Phase2DeployGenerator.placeholderStagingGuid)" ]]; then
+            if [[ -f "$DEPLOY_JSON" ]]; then
+                EXPECTED_STAGING_GUID="$(extract_json_guid "$DEPLOY_JSON" "asiWinTmpPartitionGuid")"
+            fi
+            if [[ ( -z "$EXPECTED_STAGING_GUID" || "$EXPECTED_STAGING_GUID" == "\(Phase2DeployGenerator.placeholderStagingGuid)" ) && -f "$STATE_JSON" ]]; then
+                EXPECTED_STAGING_GUID="$(extract_json_guid "$STATE_JSON" "expectedStagingPartitionGuid")"
+            fi
         fi
         WIN11_GUID="$(extract_json_guid "$DEPLOY_JSON" "win11PartitionGuid")"
         WINESP_GUID="$(extract_json_guid "$DEPLOY_JSON" "winEspPartitionGuid")"
+        VAULT_GUID="$(extract_json_guid "$DEPLOY_JSON" "el2VaultPartitionGuid")"
         STUB_GUID="$(extract_json_guid "$DEPLOY_JSON" "asiWinStubPartitionGuid")"
 
         if [[ -n "$ACTUAL_GUID" ]]; then
             if [[ -n "$WIN11_GUID" && "$ACTUAL_GUID" == "$WIN11_GUID" ]] || \
                [[ -n "$WINESP_GUID" && "$ACTUAL_GUID" == "$WINESP_GUID" ]] || \
+               [[ -n "$VAULT_GUID" && "$ACTUAL_GUID" == "$VAULT_GUID" ]] || \
                [[ -n "$STUB_GUID" && "$ACTUAL_GUID" == "$STUB_GUID" ]]; then
-                log "SAFETY ABORT: $STAGING_DEV GUID ($ACTUAL_GUID) matches a protected WIN11/WINESP/AsiWin partition!"
+                log "SAFETY ABORT: $STAGING_DEV GUID ($ACTUAL_GUID) matches a protected WIN11/WINESP/ASIWIN_EL2_VAULT/AsiWin partition!"
                 exit 1
             fi
         fi
@@ -439,31 +507,29 @@ public enum StagingReclaimManager {
             log "Verified exact ASIWIN_TMP GPT Unique Partition GUID: $ACTUAL_GUID"
         fi
 
-        # Check WIN11 installation completion marker in --auto mode
+        # Check verified post-OOBE Windows health completion marker in --auto mode
+        # (NEVER reclaim on premature WinPE pre-OOBE markers!)
         MARKER_FOUND=0
         if [[ -n "$MOUNT_POINT" && -f "$MOUNT_POINT/\(completionMarkerFileName)" ]]; then
             MARKER_FOUND=1
-            log "Found completion marker at $MOUNT_POINT/\(completionMarkerFileName)."
-        elif [[ -n "$MOUNT_POINT" && -f "$MOUNT_POINT/\(Phase2DeployGenerator.phase2CompletionMarkerFileName)" ]]; then
-            MARKER_FOUND=1
-            log "Found Phase-2 completion marker at $MOUNT_POINT/\(Phase2DeployGenerator.phase2CompletionMarkerFileName)."
+            log "Found verified post-OOBE completion marker at $MOUNT_POINT/\(completionMarkerFileName)."
         elif [[ -f "/Volumes/ASIWIN_TMP/\(completionMarkerFileName)" ]]; then
             MARKER_FOUND=1
-            log "Found completion marker at /Volumes/ASIWIN_TMP/\(completionMarkerFileName)."
+            log "Found verified post-OOBE completion marker at /Volumes/ASIWIN_TMP/\(completionMarkerFileName)."
         elif [[ -f "/Volumes/WINESP/\(winEspCompletionFlagRelativePath)" ]]; then
             MARKER_FOUND=1
-            log "Found completion marker at /Volumes/WINESP/\(winEspCompletionFlagRelativePath)."
+            log "Found verified post-OOBE completion flag at /Volumes/WINESP/\(winEspCompletionFlagRelativePath)."
         fi
 
         if [[ "$MODE" == "auto" && "$MARKER_FOUND" -eq 0 ]]; then
-            log "Waiting for Windows 11 installation completion marker on $STAGING_DEV ($STAGING_VOL_NAME). Skipping reclaim for now."
+            log "Waiting for verified AsiWinHealthSvc completion marker on $STAGING_DEV ($STAGING_VOL_NAME). Skipping reclaim for now."
             exit 0
         fi
 
         if [[ "$MODE" == "dry-run" ]]; then
             log "[DRY-RUN] Would run: /usr/sbin/diskutil eraseVolume free none $STAGING_DEV"
             log "[DRY-RUN] Would run: /usr/sbin/diskutil apfs resizeContainer $APFS_STORE 0"
-            log "[DRY-RUN] Would unload and remove LaunchAgent: $AGENT_PLIST"
+            log "[DRY-RUN] Would unload and remove LaunchDaemon/LaunchAgent: $DAEMON_PLIST / $AGENT_PLIST"
             exit 0
         fi
 
@@ -473,17 +539,38 @@ public enum StagingReclaimManager {
         log "Expanding macOS APFS container $APFS_STORE to reclaim all freed space..."
         /usr/sbin/diskutil apfs resizeContainer "$APFS_STORE" 0
 
-        if [[ -f "$AGENT_PLIST" ]]; then
-            log "Unloading and removing LaunchAgent $AGENT_LABEL ($AGENT_PLIST)..."
-            /bin/launchctl bootout "gui/$(id -u)" "$AGENT_PLIST" 2>/dev/null || true
-            /bin/rm -f "$AGENT_PLIST"
-        fi
+        cleanup_launch_items
 
-        log "Reclaim complete: $STAGING_VOL_NAME space returned to macOS ($APFS_STORE). Macintosh HD, WINESP, WIN11, AsiWin, and Recovery untouched."
+        log "Reclaim complete: $STAGING_VOL_NAME space returned to macOS ($APFS_STORE). Macintosh HD, WINESP, ASIWIN_EL2_VAULT, WIN11, AsiWin, and Recovery untouched."
         """
     }
 
-    // MARK: - LaunchAgent Plist Generator (Valid Apple XML Plist)
+    // MARK: - LaunchDaemon (Root) & LaunchAgent (Fallback) Plist Generators
+
+    public static func renderLaunchDaemonPlist(
+        label: String = StagingReclaimManager.launchDaemonLabel,
+        scriptPath: String = StagingReclaimManager.privilegedReclaimScriptPath,
+        logPath: String = StagingReclaimManager.privilegedReclaimLogPath
+    ) throws -> String {
+        let dict: [String: Any] = [
+            "Label": label,
+            "ProgramArguments": ["/bin/bash", scriptPath, "--auto"],
+            "UserName": "root",
+            "RunAtLoad": true,
+            "StartInterval": 300,
+            "StandardOutPath": logPath,
+            "StandardErrorPath": logPath
+        ]
+        let plistData = try PropertyListSerialization.data(
+            fromPropertyList: dict,
+            format: .xml,
+            options: 0
+        )
+        guard let xml = String(data: plistData, encoding: .utf8) else {
+            throw NSError(domain: "AsiWinStaging", code: 3, userInfo: [NSLocalizedDescriptionKey: "Failed to encode LaunchDaemon XML plist"])
+        }
+        return xml
+    }
 
     public static func renderLaunchAgentPlist(
         label: String = StagingReclaimManager.launchAgentLabel,
@@ -528,12 +615,14 @@ public enum StagingReclaimManager {
         let logURL = reclaimLogURL(homeDirectory: homeDirectory)
         let logDir = logURL.deletingLastPathComponent()
         let stubMetaDir = stagingMetaDirectory.appendingPathComponent("stub", isDirectory: true)
+        let recoveryMetaDir = stagingMetaDirectory.appendingPathComponent("recovery", isDirectory: true)
 
         try fm.createDirectory(at: supportDir, withIntermediateDirectories: true)
         try fm.createDirectory(at: agentsDir, withIntermediateDirectories: true)
         try fm.createDirectory(at: logDir, withIntermediateDirectories: true)
         try fm.createDirectory(at: stagingMetaDirectory, withIntermediateDirectories: true)
         try fm.createDirectory(at: stubMetaDir, withIntermediateDirectories: true)
+        try fm.createDirectory(at: recoveryMetaDir, withIntermediateDirectories: true)
 
         let scriptURL = reclaimScriptURL(homeDirectory: homeDirectory)
         let plistURL = launchAgentPlistURL(homeDirectory: homeDirectory)
@@ -546,15 +635,33 @@ public enum StagingReclaimManager {
             stagingVolumeName: plan.stagingVolumeName,
             launchAgentLabel: launchAgentLabel,
             launchAgentPlistPath: plistURL.path,
-            logPath: logURL.path
+            launchDaemonPlistPath: launchDaemonPlistPath,
+            logPath: logURL.path,
+            expectedStagingGuid: Phase2DeployGenerator.placeholderStagingGuid
+        )
+        let privilegedReclaimScript = renderReclaimScript(
+            apfsPhysicalStore: plan.apfsPhysicalStore,
+            stagingVolumeName: plan.stagingVolumeName,
+            launchAgentLabel: launchDaemonLabel,
+            launchAgentPlistPath: plistURL.path,
+            launchDaemonPlistPath: launchDaemonPlistPath,
+            logPath: privilegedReclaimLogPath,
+            expectedStagingGuid: Phase2DeployGenerator.placeholderStagingGuid
         )
         let launchAgentPlist = try renderLaunchAgentPlist(
             label: launchAgentLabel,
             scriptPath: scriptURL.path,
             logPath: logURL.path
         )
+        let launchDaemonPlist = try renderLaunchDaemonPlist(
+            label: launchDaemonLabel,
+            scriptPath: privilegedReclaimScriptPath,
+            logPath: privilegedReclaimLogPath
+        )
 
-        // Generate Phase-2 WinPE deploy manifest (ASIWIN_DEPLOY.json), .ps1 + pure-WinPE .cmd deployers, Unattend.xml, startnet.cmd
+        // Generate Phase-2 WinPE deploy manifest (ASIWIN_DEPLOY.json v3 — ZERO passwords!),
+        // .ps1 + pure-WinPE .cmd deployers, Unattend.xml (with optional UTF-16LE Base64 password),
+        // SetupComplete.cmd, AsiWinHealthSvc.ps1, asiwin_patch_specialize.ps1, startnet.cmd
         let deployManifest = Phase2DeployGenerator.makeDeployManifest(
             hardware: hardware,
             image: image,
@@ -564,8 +671,31 @@ public enum StagingReclaimManager {
         let deployJSON = try Phase2DeployGenerator.renderDeployManifestJSON(deployManifest)
         let phase2Script = Phase2DeployGenerator.renderPhase2WinPEDeployScript(manifest: deployManifest)
         let phase2CmdScript = Phase2DeployGenerator.renderPhase2WinPEDeployCmd(manifest: deployManifest)
-        let unattendXml = Phase2DeployGenerator.renderUnattendXml(manifest: deployManifest)
+        let unattendXml = Phase2DeployGenerator.renderUnattendXml(
+            manifest: deployManifest,
+            password: options.windowsSetupConfig.password
+        )
         let startnetCmd = Phase2DeployGenerator.renderWinPEStartnetCmd()
+        let setupCompleteCmd = Phase2DeployGenerator.renderSetupCompleteCmd(manifest: deployManifest)
+        let healthSvcScript = Phase2DeployGenerator.renderHealthServiceScript(manifest: deployManifest, state: state)
+        let specializePatcherScript = SpecializeXmlPatcher.renderStandaloneWinPEPatcherScript()
+
+        // Generate EL2 boot.cfg, A/B boot_slots.json & 4096-byte initial ASIVAULT header
+        let bootCfgSpec = BootConfigGenerator.makeBootConfigSpec(
+            hardware: hardware,
+            options: options,
+            vaultGuid: Phase2DeployGenerator.placeholderVaultGuid
+        )
+        let bootCfgText = BootConfigGenerator.renderBootCfg(bootCfgSpec)
+        let bootSlotsManifest = BootConfigGenerator.makeBootSlotsManifest(
+            profile: options.bootProfile,
+            bootBinSourceURL: bootBinSourceURL
+        )
+        let bootSlotsJSON = try BootConfigGenerator.renderBootSlotsJSON(bootSlotsManifest)
+        let vaultInitData = BootConfigGenerator.renderInitialVaultHeader(
+            socId: bootCfgSpec.socId,
+            boardId: bootCfgSpec.boardId
+        )
 
         // Generate AsiWin APFS Stub OS metadata & /Volumes/AsiWin/setup_1tr.sh
         // (Blocks hollow APFS stub creation on macOS 26+ unless options.confirmRealMacOSVolumeGroup is true.)
@@ -580,9 +710,18 @@ public enum StagingReclaimManager {
             macOSVersion: hardware?.macOSVersion ?? "15.2",
             macOSBuild: hardware?.macOSBuild ?? "24C101",
             supportedModels: supportedModels,
-            winFlagsHex: options.standaloneWinFlagsHex,
+            winFlagsHex: options.resolvedWinFlagsHex,
             bootBinSourceURL: bootBinSourceURL,
             confirmRealVolumeGroup: options.confirmRealMacOSVolumeGroup
+        )
+
+        // Materialize RecoveryApp install-config.json & Mach-O Stage-1 payload (macOS 26+ / M4 CTXR)
+        let recoveryArtifacts = try StubOSManager.materializeRecoveryAppPayload(
+            at: recoveryMetaDir,
+            socId: state.socId,
+            bootBinSourceURL: bootBinSourceURL,
+            espPartitionGuid: Phase2DeployGenerator.placeholderWinEspGuid,
+            volumeName: plan.stubOsVolumeName
         )
 
         try reclaimScript.write(to: scriptURL, atomically: true, encoding: .utf8)
@@ -591,6 +730,8 @@ public enum StagingReclaimManager {
         try launchAgentPlist.write(to: plistURL, atomically: true, encoding: .utf8)
         try fm.setAttributes([.posixPermissions: 0o644], ofItemAtPath: plistURL.path)
 
+        let privScriptMetaURL = stagingMetaDirectory.appendingPathComponent(reclaimScriptFileName)
+        let daemonPlistMetaURL = stagingMetaDirectory.appendingPathComponent(launchDaemonPlistFileName)
         let stateURL = stagingMetaDirectory.appendingPathComponent(installStateFileName)
         let pendingURL = stagingMetaDirectory.appendingPathComponent(cleanupPendingMarkerName)
         let ps1URL = stagingMetaDirectory.appendingPathComponent(firstBootScriptFileName)
@@ -599,6 +740,17 @@ public enum StagingReclaimManager {
         let phase2CmdURL = stagingMetaDirectory.appendingPathComponent(Phase2DeployGenerator.phase2CmdScriptFileName)
         let unattendURL = stagingMetaDirectory.appendingPathComponent(Phase2DeployGenerator.unattendXmlFileName)
         let startnetURL = stagingMetaDirectory.appendingPathComponent(Phase2DeployGenerator.startnetCmdFileName)
+        let setupCompleteURL = stagingMetaDirectory.appendingPathComponent(Phase2DeployGenerator.setupCompleteCmdFileName)
+        let healthSvcURL = stagingMetaDirectory.appendingPathComponent(Phase2DeployGenerator.healthServiceScriptFileName)
+        let spPatcherURL = stagingMetaDirectory.appendingPathComponent(SpecializeXmlPatcher.standalonePatcherScriptFileName)
+        let bootCfgURL = stagingMetaDirectory.appendingPathComponent(BootConfigGenerator.bootCfgFileName)
+        let bootSlotsURL = stagingMetaDirectory.appendingPathComponent(BootConfigGenerator.bootSlotsFileName)
+        let vaultInitURL = stagingMetaDirectory.appendingPathComponent(BootConfigGenerator.vaultInitImageFileName)
+
+        try privilegedReclaimScript.write(to: privScriptMetaURL, atomically: true, encoding: .utf8)
+        try fm.setAttributes([.posixPermissions: 0o755], ofItemAtPath: privScriptMetaURL.path)
+        try launchDaemonPlist.write(to: daemonPlistMetaURL, atomically: true, encoding: .utf8)
+        try fm.setAttributes([.posixPermissions: 0o644], ofItemAtPath: daemonPlistMetaURL.path)
 
         try stateJSON.write(to: stateURL, atomically: true, encoding: .utf8)
         try "pending=true\ncreated=\(ISO8601DateFormatter().string(from: state.createdAt))\n".write(
@@ -612,10 +764,18 @@ public enum StagingReclaimManager {
         try phase2CmdScript.write(to: phase2CmdURL, atomically: true, encoding: .utf8)
         try unattendXml.write(to: unattendURL, atomically: true, encoding: .utf8)
         try startnetCmd.write(to: startnetURL, atomically: true, encoding: .utf8)
+        try setupCompleteCmd.write(to: setupCompleteURL, atomically: true, encoding: .utf8)
+        try healthSvcScript.write(to: healthSvcURL, atomically: true, encoding: .utf8)
+        try specializePatcherScript.write(to: spPatcherURL, atomically: true, encoding: .utf8)
+        try bootCfgText.write(to: bootCfgURL, atomically: true, encoding: .utf8)
+        try bootSlotsJSON.write(to: bootSlotsURL, atomically: true, encoding: .utf8)
+        try vaultInitData.write(to: vaultInitURL, options: .atomic)
 
         return InstalledStagingArtifacts(
             reclaimScriptURL: scriptURL,
+            privilegedReclaimScriptMetaURL: privScriptMetaURL,
             launchAgentPlistURL: plistURL,
+            launchDaemonPlistMetaURL: daemonPlistMetaURL,
             stateJSONURL: stateURL,
             cleanupPendingURL: pendingURL,
             firstBootScriptURL: ps1URL,
@@ -624,6 +784,13 @@ public enum StagingReclaimManager {
             phase2DeployCmdScriptURL: phase2CmdURL,
             unattendXmlURL: unattendURL,
             startnetCmdURL: startnetURL,
+            setupCompleteCmdURL: setupCompleteURL,
+            healthServiceScriptURL: healthSvcURL,
+            specializePatcherScriptURL: spPatcherURL,
+            bootCfgURL: bootCfgURL,
+            bootSlotsURL: bootSlotsURL,
+            vaultInitImageURL: vaultInitURL,
+            recoveryInstallConfigURL: recoveryArtifacts.installConfigURL,
             stubMetaDirectoryURL: stubMetaDir
         )
     }

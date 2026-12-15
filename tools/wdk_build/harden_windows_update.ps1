@@ -1,55 +1,58 @@
-<#
+﻿<#
 .SYNOPSIS
-    Windows Update Hardening & EL2 Boot Guard for Native Windows 11 ARM64 on Apple Silicon.
+    Windows Update Hardening & Dual-Profile EL2 Boot Guard for Native Windows 11 ARM64 on Apple Silicon.
 
 .DESCRIPTION
     Protects native Windows 11 ARM64 installations running under the AsiWin EL2
-    hypervisor (M1 / M2 / M4 / M4 Max) from Windows Update regressions that could
-    enable Hyper-V/VBS/HVCI, block 24H2->25H2->26H2 Feature Updates, or wipe
-    required BCD boot settings before a reboot.
+    hypervisor (M1 / M2 / M4 / M4 Max) from Windows Update regressions across BOTH
+    canonical AsiWin boot profiles:
+
+      - GamingThinEL2 (slug: gaming_wx, default, win_flags=0x0000000793cf13bf):
+          * hypervisorlaunchtype=off, vsmlaunchtype=off (plus locale-independent
+            BCD registry sweep of elements 250000f0 / 250000f4 across all entries)
+          * VBS/HVCI=0 (EnableVirtualizationBasedSecurity=0,
+            HypervisorEnforcedCodeIntegrity=0, CredentialGuard=0, LsaCfgFlags=0)
+          * EnforceHypervisorOff=1 persisted in HKLM:\SOFTWARE\AsiWin\BootGuard
+          * testsigning=on + nointegritychecks=on when -WhqlSigned is NOT set
+          * MoSetup & LabConfig Feature Update bypasses
+
+      - SecurityDevNV2 (slug: security_nv2, win_flags=0x00000007f3cf13bf):
+          * Preserves hypervisorlaunchtype=auto for native Hyper-V / WSL2 / VBS
+          * Sets vsmlaunchtype=auto ONLY when -WhqlSigned is verified; otherwise
+            forces vsmlaunchtype=off (with logged warning) and HVCI=0 to prevent
+            0x7B INACCESSIBLE_BOOT_DEVICE BSOD on test-signed AppleAns.sys
+          * EnforceHypervisorOff=0 persisted in HKLM:\SOFTWARE\AsiWin\BootGuard
+          * Ensures fallback rescue BCD entry {asiwin-thin-el2} exists and stays
+            locked at hypervisorlaunchtype=off, vsmlaunchtype=off
+          * Keeps MoSetup & LabConfig Feature Update bypasses active
+
+    BitLocker Safe Default:
+      Sets HKLM\SYSTEM\CurrentControlSet\Control\BitLocker\PreventDeviceEncryption = 1
+      unless -VaultVerified is explicitly specified (or previously recorded for a
+      verified ASIWIN_EL2_VAULT partition), preventing Win11 24H2+ silent BitLocker brick.
 
     Supports BOTH:
+      - Online live Windows 11 execution (default parameter set; works with OR without -Online)
       - Offline servicing (-OfflineRoot <drive>, e.g. W:\ + optional -BcdStore S:\EFI\Microsoft\Boot\BCD)
-        Safely loads/unloads offline SYSTEM and SOFTWARE registry hives, hardens ESP BCD,
-        installs Windows\System32\AsiWinBootGuard.ps1 + AsiWinBootGuardTask.xml, and hooks
-        first-boot Task Scheduler registration (SetupComplete.cmd + RunOnce).
-      - Online live Windows 11 execution (-Online)
-        Hardens HKLM:\SYSTEM and HKLM:\SOFTWARE directly, configures {current} BCD,
-        installs C:\Windows\System32\AsiWinBootGuard.ps1, registers the \AsiWinBootGuard
-        Scheduled Task (Startup + Shutdown/Reboot + Windows Update install triggers),
-        and runs an immediate verification pass.
-
-    Hardening actions performed:
-      1. Disables VBS & HVCI:
-           - SYSTEM\CurrentControlSet\Control\DeviceGuard\EnableVirtualizationBasedSecurity = 0
-           - SYSTEM\CurrentControlSet\Control\DeviceGuard\Scenarios\HypervisorEnforcedCodeIntegrity\Enabled = 0
-           - Plus CredentialGuard/KernelShadowStacks/LsaCfgFlags=0 and SOFTWARE DeviceGuard Policies=0
-         so Windows Update never turns on Hyper-V inside our EL2 hypervisor.
-      2. Sets SYSTEM\Setup\MoSetup\AllowUpgradesWithUnsupportedTPMOrCPU = 1
-         (plus Setup\LabConfig bypass keys) so Feature Updates (24H2->25H2->26H2)
-         never block on Apple Silicon CPU/TPM checks.
-      3. Installs C:\Windows\System32\AsiWinBootGuard.ps1 and Scheduled Task
-         \AsiWinBootGuard triggered at System Startup, Shutdown/Reboot (System Event 1074/109),
-         and Windows Update completion (WindowsUpdateClient Event 19/43).
-         Guarantees:
-           - bcdedit /set {current} hypervisorlaunchtype off
-           - Preserves testsigning on ONLY when -WhqlSigned is NOT set
-             (pass -WhqlSigned once drivers carry Microsoft WHQL/Attestation signatures
-              for testsigning=off / native anti-cheat compatibility).
 
 .EXAMPLE
-    # Offline hardening against mounted USB/NVMe Windows volume W:\ and ESP S:\
+    # Online hardening with legacy zero-arg invocation (defaults to -Online -BootProfile GamingThinEL2)
+    powershell.exe -ExecutionPolicy Bypass -File .\harden_windows_update.ps1
+
+.EXAMPLE
+    # Explicit Online hardening in GamingThinEL2 (Tier-B test-signed drivers)
+    powershell.exe -ExecutionPolicy Bypass -File .\harden_windows_update.ps1 -Online -BootProfile GamingThinEL2
+
+.EXAMPLE
+    # Online hardening in SecurityDevNV2 after WHQL/Attestation driver signing
+    powershell.exe -ExecutionPolicy Bypass -File .\harden_windows_update.ps1 -Online -BootProfile SecurityDevNV2 -WhqlSigned
+
+.EXAMPLE
+    # Offline hardening against mounted NVMe Windows volume W:\ and WINESP S:\
     powershell.exe -ExecutionPolicy Bypass -File .\harden_windows_update.ps1 `
         -OfflineRoot "W:\" `
-        -BcdStore "S:\EFI\Microsoft\Boot\BCD"
-
-.EXAMPLE
-    # Online hardening inside live Windows 11 ARM64 (Tier-B test-signed drivers)
-    powershell.exe -ExecutionPolicy Bypass -File .\harden_windows_update.ps1 -Online
-
-.EXAMPLE
-    # Online hardening after upgrading to Microsoft WHQL / Attestation-signed drivers
-    powershell.exe -ExecutionPolicy Bypass -File .\harden_windows_update.ps1 -Online -WhqlSigned
+        -BcdStore "S:\EFI\Microsoft\Boot\BCD" `
+        -BootProfile GamingThinEL2
 #>
 [CmdletBinding(DefaultParameterSetName = "Online", SupportsShouldProcess = $true)]
 param(
@@ -60,11 +63,18 @@ param(
     [Parameter(Mandatory = $false, ParameterSetName = "Offline")]
     [string]$BcdStore = "",
 
-    [Parameter(Mandatory = $true, ParameterSetName = "Online")]
+    [Parameter(Mandatory = $false, ParameterSetName = "Online")]
     [switch]$Online,
 
     [Parameter(Mandatory = $false)]
+    [ValidateSet("GamingThinEL2", "SecurityDevNV2")]
+    [string]$BootProfile = "GamingThinEL2",
+
+    [Parameter(Mandatory = $false)]
     [switch]$WhqlSigned,
+
+    [Parameter(Mandatory = $false)]
+    [switch]$VaultVerified,
 
     [Parameter(Mandatory = $false)]
     [switch]$SkipBcd
@@ -72,19 +82,91 @@ param(
 
 $ErrorActionPreference = "Stop"
 
+$script:RescueTag = "{asiwin-thin-el2}"
+$script:RescueDescription = "Windows 11 ARM64 (AsiWin Thin-EL2 Rescue {asiwin-thin-el2})"
+$script:OnlineLogPath = Join-Path (if ($env:SystemRoot) { $env:SystemRoot } else { "C:\Windows" }) "Logs\AsiWinBootGuard.log"
+
+function Get-AsiWinProfileSpec([string]$ProfileName, [bool]$IsWhqlSigned) {
+    if ($ProfileName -eq "SecurityDevNV2") {
+        $vsm = if ($IsWhqlSigned) { "auto" } else { "off" }
+        return @{
+            BootProfile          = "SecurityDevNV2"
+            Slug                 = "security_nv2"
+            WinFlags             = "0x00000007f3cf13bf"
+            EnforceHypervisorOff = 0
+            HypervisorLaunchType = "auto"
+            VsmLaunchType        = $vsm
+        }
+    }
+    return @{
+        BootProfile          = "GamingThinEL2"
+        Slug                 = "gaming_wx"
+        WinFlags             = "0x0000000793cf13bf"
+        EnforceHypervisorOff = 1
+        HypervisorLaunchType = "off"
+        VsmLaunchType        = "off"
+    }
+}
+
 function Write-GuardStep([string]$Message) {
     Write-Host "[AsiWin-Guard] $Message" -ForegroundColor Cyan
 }
 
-function Invoke-GuardCmd([string]$Exe, [string[]]$Arguments, [switch]$IgnoreExitCode) {
-    Write-Host "  > $Exe $($Arguments -join ' ')" -ForegroundColor DarkGray
+function Write-GuardLogLine([string]$Line, [string]$LogFile = $script:OnlineLogPath) {
+    if ($WhatIfPreference -or -not $LogFile) {
+        return
+    }
+    try {
+        $dir = Split-Path -Parent $LogFile
+        if ($dir -and -not (Test-Path -LiteralPath $dir)) {
+            New-Item -ItemType Directory -Path $dir -Force | Out-Null
+        }
+        $stamp = (Get-Date).ToUniversalTime().ToString("yyyy-MM-ddTHH:mm:ssZ")
+        Add-Content -Path $LogFile -Value "[$stamp] $Line" -Encoding UTF8
+        if ((Get-Item -LiteralPath $LogFile).Length -gt 262144) {
+            $tail = Get-Content -Path $LogFile -Tail 500
+            Set-Content -Path $LogFile -Value $tail -Encoding UTF8
+        }
+    } catch {
+        # Never abort hardening if log file is temporarily locked
+    }
+}
+
+function Invoke-GuardCmd(
+    [string]$Exe,
+    [string[]]$Arguments,
+    [switch]$IgnoreExitCode,
+    [switch]$CaptureOutput,
+    [string]$LogFile = ""
+) {
+    $cmdLine = "$Exe $($Arguments -join ' ')"
+    Write-Host "  > $cmdLine" -ForegroundColor DarkGray
     if ($WhatIfPreference) {
+        if ($CaptureOutput) {
+            return @{ ExitCode = 0; Output = "" }
+        }
         return 0
     }
-    & $Exe @Arguments
+    $rawOut = & $Exe @Arguments 2>&1
     $rc = $LASTEXITCODE
+    $textOut = (@($rawOut) | ForEach-Object { $_.ToString() }) -join [Environment]::NewLine
+    if ($LogFile) {
+        Write-GuardLogLine -Line "CMD rc=${rc}: $cmdLine" -LogFile $LogFile
+        if ($textOut.Trim()) {
+            foreach ($ol in ($textOut -split "\r?\n")) {
+                if ($ol.Trim()) {
+                    Write-GuardLogLine -Line "  | $ol" -LogFile $LogFile
+                }
+            }
+        }
+    } elseif ($textOut.Trim() -and -not $CaptureOutput) {
+        Write-Host $textOut
+    }
     if (-not $IgnoreExitCode -and $rc -ne 0) {
-        throw "Command failed with exit code ${rc}: $Exe $($Arguments -join ' ')"
+        throw "Command failed with exit code ${rc}: $cmdLine`n$textOut"
+    }
+    if ($CaptureOutput) {
+        return @{ ExitCode = $rc; Output = $textOut }
     }
     return $rc
 }
@@ -145,17 +227,190 @@ function Set-RegString([string]$Path, [string]$Name, [string]$Value) {
     New-ItemProperty -Path $Path -Name $Name -Value $Value -PropertyType String -Force | Out-Null
 }
 
-function Get-BootGuardScriptContent([bool]$IsWhqlSigned) {
+function Remove-RegValueIfPresent([string]$Path, [string]$Name) {
+    if ($WhatIfPreference) {
+        Write-Host "  [WhatIf] REMOVE    $Path\$Name" -ForegroundColor DarkGray
+        return
+    }
+    if (Test-Path -LiteralPath $Path) {
+        Remove-ItemProperty -Path $Path -Name $Name -ErrorAction SilentlyContinue
+    }
+}
+
+function Find-ThinEl2RescueBcdGuid([string]$StorePath) {
+    # 1. Check live registry BCD Objects directly (100% locale-independent: 12000004 = BcdLibraryString_Description)
+    if (-not $StorePath) {
+        try {
+            $storedGuid = (Get-ItemProperty -Path "HKLM:\SOFTWARE\AsiWin\BootGuard" -Name "RescueBcdGuid" -ErrorAction SilentlyContinue).RescueBcdGuid
+            if ($storedGuid -and $storedGuid -match '^\{[0-9A-Fa-f-]{36}\}$') {
+                if (Test-Path -LiteralPath "HKLM:\BCD00000000\Objects\$storedGuid") {
+                    return $storedGuid
+                }
+            }
+            $bcdRoot = "HKLM:\BCD00000000\Objects"
+            if (Test-Path -LiteralPath $bcdRoot) {
+                $objKeys = @(Get-ChildItem -LiteralPath $bcdRoot -ErrorAction SilentlyContinue)
+                foreach ($ok in $objKeys) {
+                    $guid = $ok.PSChildName
+                    if ($ok -is [System.IDisposable]) { $ok.Dispose() }
+                    if ($guid -notmatch '^\{[0-9A-Fa-f-]{36}\}$') { continue }
+                    $descPath = "$bcdRoot\$guid\Elements\12000004"
+                    if (Test-Path -LiteralPath $descPath) {
+                        $desc = (Get-ItemProperty -LiteralPath $descPath -Name "Element" -ErrorAction SilentlyContinue).Element
+                        if ($desc -and ($desc -like "*$($script:RescueTag)*" -or $desc -like "*AsiWin Thin-EL2 Rescue*")) {
+                            return $guid
+                        }
+                    }
+                }
+            }
+        } catch {}
+    }
+
+    # 2. Fallback / Offline store scan via bcdedit /enum /v (UUIDs + descriptions)
+    $enumArgs = @()
+    if ($StorePath) { $enumArgs += @("/store", $StorePath) }
+    $enumArgs += @("/enum", "all", "/v")
+    $res = Invoke-GuardCmd "bcdedit.exe" $enumArgs -IgnoreExitCode -CaptureOutput
+    if ($res.ExitCode -eq 0 -and $res.Output) {
+        $currentGuid = ""
+        foreach ($line in ($res.Output -split "\r?\n")) {
+            if ($line -match '^\s*\S+\s+(\{[0-9A-Fa-f-]{36}\})\s*$') {
+                $currentGuid = $Matches[1]
+            } elseif ($currentGuid -and ($line -like "*$($script:RescueTag)*" -or $line -like "*AsiWin Thin-EL2 Rescue*")) {
+                return $currentGuid
+            }
+        }
+    }
+    return ""
+}
+
+function Ensure-ThinEl2RescueBcdEntry(
+    [string]$StorePath,
+    [string]$SourceEntryId,
+    [bool]$IsWhqlSigned,
+    [bool]$CreateIfMissing,
+    [string]$LogFile = ""
+) {
+    $baseArgs = if ($StorePath) { @("/store", $StorePath) } else { @() }
+    $rescueGuid = Find-ThinEl2RescueBcdGuid -StorePath $StorePath
+
+    if (-not $rescueGuid -and $CreateIfMissing) {
+        Write-GuardStep "Creating fallback Thin-EL2 rescue BCD entry $($script:RescueTag)..."
+        if ($WhatIfPreference) {
+            Write-Host "  [WhatIf] bcdedit $($baseArgs -join ' ') /copy $SourceEntryId /d `"$($script:RescueDescription)`"" -ForegroundColor DarkGray
+            return "{whatif-asiwin-thin-el2}"
+        }
+        $copyRes = Invoke-GuardCmd "bcdedit.exe" ($baseArgs + @("/copy", $SourceEntryId, "/d", $script:RescueDescription)) -CaptureOutput -LogFile $LogFile
+        if ($copyRes.Output -match '(\{[0-9A-Fa-f-]{36}\})') {
+            $rescueGuid = $Matches[1]
+            Invoke-GuardCmd "bcdedit.exe" ($baseArgs + @("/displayorder", $rescueGuid, "/addlast")) -IgnoreExitCode -LogFile $LogFile | Out-Null
+            Invoke-GuardCmd "bcdedit.exe" ($baseArgs + @("/set", "{bootmgr}", "timeout", "5")) -IgnoreExitCode -LogFile $LogFile | Out-Null
+        } else {
+            Write-Warning "Could not parse GUID from bcdedit /copy output when creating $($script:RescueTag) rescue entry."
+            return ""
+        }
+    }
+
+    if ($rescueGuid) {
+        Write-GuardStep "Locking fallback rescue BCD entry $($script:RescueTag) ($rescueGuid) to hypervisorlaunchtype=off, vsmlaunchtype=off..."
+        Invoke-GuardCmd "bcdedit.exe" ($baseArgs + @("/set", $rescueGuid, "hypervisorlaunchtype", "off")) -LogFile $LogFile | Out-Null
+        Invoke-GuardCmd "bcdedit.exe" ($baseArgs + @("/set", $rescueGuid, "vsmlaunchtype", "off")) -IgnoreExitCode -LogFile $LogFile | Out-Null
+        if ($IsWhqlSigned) {
+            Invoke-GuardCmd "bcdedit.exe" ($baseArgs + @("/set", $rescueGuid, "testsigning", "off")) -IgnoreExitCode -LogFile $LogFile | Out-Null
+            Invoke-GuardCmd "bcdedit.exe" ($baseArgs + @("/set", $rescueGuid, "nointegritychecks", "off")) -IgnoreExitCode -LogFile $LogFile | Out-Null
+        } else {
+            Invoke-GuardCmd "bcdedit.exe" ($baseArgs + @("/set", $rescueGuid, "testsigning", "on")) -IgnoreExitCode -LogFile $LogFile | Out-Null
+            Invoke-GuardCmd "bcdedit.exe" ($baseArgs + @("/set", $rescueGuid, "nointegritychecks", "on")) -IgnoreExitCode -LogFile $LogFile | Out-Null
+        }
+        if (-not $StorePath) {
+            Set-RegString -Path "HKLM:\SOFTWARE\AsiWin\BootGuard" -Name "RescueBcdGuid" -Value $rescueGuid
+            Set-RegString -Path "HKLM:\SOFTWARE\AsiWin\BootGuard" -Name "RescueBcdAlias" -Value $script:RescueTag
+        }
+    }
+    return $rescueGuid
+}
+
+function Invoke-BcdRegistrySweepOffline([string]$StorePath, [bool]$SweepHypervisor, [bool]$SweepVsm, [string]$LogFile = "") {
+    if ($WhatIfPreference -or -not $StorePath -or -not (Test-Path -LiteralPath $StorePath)) {
+        return 0
+    }
+    $bcdKey = "HKLM\ASIWIN_GUARD_BCD"
+    $hypTargets = @()
+    $vsmTargets = @()
+    if (Test-Path -LiteralPath "Registry::$bcdKey") {
+        Invoke-UnloadOfflineHive -HiveKey $bcdKey
+    }
+    $loaded = $false
+    try {
+        & reg.exe load $bcdKey $StorePath 2>&1 | Out-Null
+        if ($LASTEXITCODE -eq 0) {
+            $loaded = $true
+            $objsRoot = "Registry::$bcdKey\Objects"
+            if (Test-Path -LiteralPath $objsRoot) {
+                $objKeys = @(Get-ChildItem -LiteralPath $objsRoot -ErrorAction SilentlyContinue)
+                foreach ($ok in $objKeys) {
+                    $guid = $ok.PSChildName
+                    if ($ok -is [System.IDisposable]) { $ok.Dispose() }
+                    if ($guid -notmatch '^\{[0-9A-Fa-f-]{36}\}$') { continue }
+                    if ($SweepHypervisor) {
+                        $hypPath = "$objsRoot\$guid\Elements\250000f0"
+                        if (Test-Path -LiteralPath $hypPath) {
+                            $raw = (Get-ItemProperty -LiteralPath $hypPath -Name "Element" -ErrorAction SilentlyContinue).Element
+                            if ($raw -is [byte[]]) {
+                                foreach ($b in $raw) {
+                                    if ($b -ne 0) { $hypTargets += $guid; break }
+                                }
+                            }
+                        }
+                    }
+                    if ($SweepVsm) {
+                        $vsmPath = "$objsRoot\$guid\Elements\250000f4"
+                        if (Test-Path -LiteralPath $vsmPath) {
+                            $rawV = (Get-ItemProperty -LiteralPath $vsmPath -Name "Element" -ErrorAction SilentlyContinue).Element
+                            if ($rawV -is [byte[]]) {
+                                foreach ($b in $rawV) {
+                                    if ($b -ne 0) { $vsmTargets += $guid; break }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    } finally {
+        if ($loaded) {
+            Invoke-UnloadOfflineHive -HiveKey $bcdKey
+        }
+    }
+
+    $repaired = 0
+    foreach ($g in $hypTargets) {
+        if ((Invoke-GuardCmd "bcdedit.exe" @("/store", $StorePath, "/set", $g, "hypervisorlaunchtype", "off") -IgnoreExitCode -LogFile $LogFile) -eq 0) {
+            $repaired++
+        }
+    }
+    foreach ($g in $vsmTargets) {
+        [void](Invoke-GuardCmd "bcdedit.exe" @("/store", $StorePath, "/set", $g, "vsmlaunchtype", "off") -IgnoreExitCode -LogFile $LogFile)
+    }
+    return $repaired
+}
+
+function Get-BootGuardScriptContent([string]$DefaultProfile, [bool]$IsWhqlSigned) {
     $whqlLiteral = if ($IsWhqlSigned) { '$true' } else { '$false' }
+    $profileLiteral = if ($DefaultProfile -eq "SecurityDevNV2") { "SecurityDevNV2" } else { "GamingThinEL2" }
     return @"
 <#
 .SYNOPSIS
     AsiWin EL2 Boot Guard (installed at C:\Windows\System32\AsiWinBootGuard.ps1).
     Triggered at System Startup, Shutdown/Reboot, and Windows Update completion.
-    Guarantees hypervisorlaunchtype=off, VBS/HVCI disabled, and MoSetup upgrade
-    compatibility so Windows Update can NEVER break boot under the AsiWin EL2 hypervisor.
+    Enforces the active AsiWin boot profile (GamingThinEL2 or SecurityDevNV2),
+    protects {asiwin-thin-el2} fallback rescue entry, maintains MoSetup Feature
+    Update compatibility, and logs all actions to C:\Windows\Logs\AsiWinBootGuard.log.
 #>
 param(
+    [ValidateSet("GamingThinEL2", "SecurityDevNV2")]
+    [string]`$BootProfile = "$profileLiteral",
+
     [switch]`$WhqlSigned = $whqlLiteral
 )
 
@@ -181,127 +436,288 @@ function Write-GuardLog([string]`$Line) {
     }
 }
 
-# Allow runtime override from HKLM:\SOFTWARE\AsiWin\BootGuard\WhqlSigned unless caller passed -WhqlSigned explicitly
+# Read persisted runtime policy from HKLM:\SOFTWARE\AsiWin\BootGuard unless caller explicitly overrode params
+`$effectiveProfile = `$BootProfile
 `$effectiveWhql = [bool]`$WhqlSigned
-if (-not `$PSBoundParameters.ContainsKey("WhqlSigned")) {
-    try {
-        `$regWhql = (Get-ItemProperty -Path "HKLM:\SOFTWARE\AsiWin\BootGuard" -Name "WhqlSigned" -ErrorAction SilentlyContinue).WhqlSigned
-        if (`$null -ne `$regWhql) {
-            `$effectiveWhql = ([int]`$regWhql -ne 0)
+`$enforceHypOff = if (`$effectiveProfile -eq "GamingThinEL2") { 1 } else { 0 }
+`$persistedRescueGuid = ""
+
+try {
+    `$bgProps = Get-ItemProperty -Path "HKLM:\SOFTWARE\AsiWin\BootGuard" -ErrorAction SilentlyContinue
+    if (`$null -ne `$bgProps) {
+        if (-not `$PSBoundParameters.ContainsKey("BootProfile") -and `$bgProps.BootProfile) {
+            if (`$bgProps.BootProfile -eq "GamingThinEL2" -or `$bgProps.BootProfile -eq "SecurityDevNV2") {
+                `$effectiveProfile = [string]`$bgProps.BootProfile
+            }
         }
-    } catch {}
+        if (-not `$PSBoundParameters.ContainsKey("WhqlSigned") -and `$null -ne `$bgProps.WhqlSigned) {
+            `$effectiveWhql = ([int]`$bgProps.WhqlSigned -ne 0)
+        }
+        if (`$null -ne `$bgProps.EnforceHypervisorOff) {
+            `$enforceHypOff = [int]`$bgProps.EnforceHypervisorOff
+        } else {
+            `$enforceHypOff = if (`$effectiveProfile -eq "GamingThinEL2") { 1 } else { 0 }
+        }
+        if (`$bgProps.RescueBcdGuid) {
+            `$persistedRescueGuid = [string]`$bgProps.RescueBcdGuid
+        }
+    }
+} catch {}
+
+# Fail-safe: GamingThinEL2 always enforces hypervisor off
+if (`$effectiveProfile -eq "GamingThinEL2") {
+    `$enforceHypOff = 1
 }
 
 `$bcdedit = Join-Path `$sysRoot "System32\bcdedit.exe"
 if (-not (Test-Path -LiteralPath `$bcdedit)) { `$bcdedit = "bcdedit.exe" }
 
 function Invoke-BcdSet([string]`$TargetId, [string]`$Key, [string]`$Val) {
+    `$lastOut = ""
     for (`$try = 0; `$try -lt 2; `$try++) {
-        & `$bcdedit /set `$TargetId `$Key `$Val 2>&1 | Out-Null
+        `$raw = & `$bcdedit /set `$TargetId `$Key `$Val 2>&1
         if (`$LASTEXITCODE -eq 0) { return 0 }
+        `$lastOut = (@(`$raw) | ForEach-Object { `$_.ToString() }) -join " | "
         Start-Sleep -Milliseconds 150
     }
+    Write-GuardLog "WARN: bcdedit /set `$TargetId `$Key `$Val failed (rc=`$LASTEXITCODE): `$lastOut"
     return `$LASTEXITCODE
 }
 
-# 1. Always keep Windows Hyper-V/VSM off on BOTH {current} and {default} (locale-independent bcdedit keywords)
-`$rcHypCur = Invoke-BcdSet "{current}" "hypervisorlaunchtype" "off"
-`$rcHypDef = Invoke-BcdSet "{default}" "hypervisorlaunchtype" "off"
-[void](Invoke-BcdSet "{current}" "vsmlaunchtype" "off")
-[void](Invoke-BcdSet "{default}" "vsmlaunchtype" "off")
-
-# 1b. Locale-independent BCD registry sweep (works identically on English, Russian, Japanese, etc.):
-#     Element 250000f0 = BcdOSLoaderInteger_HypervisorLaunchType (0=Off, 1=Auto).
-#     Repairs ANY staged Windows Update / Feature Update boot entry (e.g. bootsequence target) too!
-`$bcdRepairedCount = 0
-try {
-    `$bcdObjectsRoot = "HKLM:\BCD00000000\Objects"
-    if (Test-Path -LiteralPath `$bcdObjectsRoot) {
-        `$objKeys = @(Get-ChildItem -LiteralPath `$bcdObjectsRoot -ErrorAction SilentlyContinue)
-        foreach (`$ok in `$objKeys) {
-            `$guid = `$ok.PSChildName
-            if (`$ok -is [System.IDisposable]) { `$ok.Dispose() }
-            if (`$guid -notmatch '^\{[0-9A-Fa-f-]{36}\}$') { continue }
-            `$hypElemPath = "`$bcdObjectsRoot\`$guid\Elements\250000f0"
-            if (Test-Path -LiteralPath `$hypElemPath) {
-                `$rawElem = (Get-ItemProperty -LiteralPath `$hypElemPath -Name "Element" -ErrorAction SilentlyContinue).Element
-                `$isNonZero = `$false
-                if (`$rawElem -is [byte[]]) {
-                    foreach (`$b in `$rawElem) {
-                        if (`$b -ne 0) { `$isNonZero = `$true; break }
-                    }
-                }
-                if (`$isNonZero) {
-                    if ((Invoke-BcdSet `$guid "hypervisorlaunchtype" "off") -eq 0) {
-                        `$bcdRepairedCount++
-                    }
-                }
-            }
-            `$vsmElemPath = "`$bcdObjectsRoot\`$guid\Elements\250000f4"
-            if (Test-Path -LiteralPath `$vsmElemPath) {
-                `$rawVsm = (Get-ItemProperty -LiteralPath `$vsmElemPath -Name "Element" -ErrorAction SilentlyContinue).Element
-                `$vsmNonZero = `$false
-                if (`$rawVsm -is [byte[]]) {
-                    foreach (`$b in `$rawVsm) {
-                        if (`$b -ne 0) { `$vsmNonZero = `$true; break }
-                    }
-                }
-                if (`$vsmNonZero) {
-                    [void](Invoke-BcdSet `$guid "vsmlaunchtype" "off")
-                }
-            }
-        }
-    }
-} catch {}
-
-# 2. Preserve testsigning ONLY when NOT running WHQL/Attestation-signed drivers
-`$testSignAction = "preserved-off (WhqlSigned)"
-if (-not `$effectiveWhql) {
-    `$rcTs = Invoke-BcdSet "{current}" "testsigning" "on"
-    [void](Invoke-BcdSet "{default}" "testsigning" "on")
-    `$testSignAction = "enforced-on (rc=`$rcTs)"
-}
-
-# 3. Re-assert VBS/HVCI disabled and Feature Update MoSetup bypass in live registry
-`$dwordRules = @(
-    @{ Path = "HKLM:\SYSTEM\CurrentControlSet\Control\DeviceGuard"; Name = "EnableVirtualizationBasedSecurity"; Value = 0 },
-    @{ Path = "HKLM:\SYSTEM\CurrentControlSet\Control\DeviceGuard"; Name = "RequirePlatformSecurityFeatures"; Value = 0 },
-    @{ Path = "HKLM:\SYSTEM\CurrentControlSet\Control\DeviceGuard"; Name = "Locked"; Value = 0 },
-    @{ Path = "HKLM:\SYSTEM\CurrentControlSet\Control\DeviceGuard\Scenarios\HypervisorEnforcedCodeIntegrity"; Name = "Enabled"; Value = 0 },
-    @{ Path = "HKLM:\SYSTEM\CurrentControlSet\Control\DeviceGuard\Scenarios\HypervisorEnforcedCodeIntegrity"; Name = "Locked"; Value = 0 },
-    @{ Path = "HKLM:\SYSTEM\CurrentControlSet\Control\DeviceGuard\Scenarios\HypervisorEnforcedCodeIntegrity"; Name = "WasEnabledBy"; Value = 0 },
-    @{ Path = "HKLM:\SYSTEM\CurrentControlSet\Control\DeviceGuard\Scenarios\CredentialGuard"; Name = "Enabled"; Value = 0 },
-    @{ Path = "HKLM:\SYSTEM\CurrentControlSet\Control\DeviceGuard\Scenarios\KernelShadowStacks"; Name = "Enabled"; Value = 0 },
-    @{ Path = "HKLM:\SYSTEM\CurrentControlSet\Control\DeviceGuard\Scenarios\SystemGuard"; Name = "Enabled"; Value = 0 },
-    @{ Path = "HKLM:\SYSTEM\CurrentControlSet\Control\Lsa"; Name = "LsaCfgFlags"; Value = 0 },
-    @{ Path = "HKLM:\SOFTWARE\Policies\Microsoft\Windows\DeviceGuard"; Name = "EnableVirtualizationBasedSecurity"; Value = 0 },
-    @{ Path = "HKLM:\SOFTWARE\Policies\Microsoft\Windows\DeviceGuard"; Name = "HypervisorEnforcedCodeIntegrity"; Value = 0 },
-    @{ Path = "HKLM:\SOFTWARE\Policies\Microsoft\Windows\DeviceGuard"; Name = "LsaCfgFlags"; Value = 0 },
-    @{ Path = "HKLM:\SYSTEM\Setup\MoSetup"; Name = "AllowUpgradesWithUnsupportedTPMOrCPU"; Value = 1 }
-)
-foreach (`$rule in `$dwordRules) {
+function Set-LiveRegDword([string]`$Path, [string]`$Name, [int]`$Value) {
     try {
-        if (-not (Test-Path -LiteralPath `$rule.Path)) {
-            `$k = New-Item -Path `$rule.Path -Force
+        if (-not (Test-Path -LiteralPath `$Path)) {
+            `$k = New-Item -Path `$Path -Force
             if (`$k -is [System.IDisposable]) { `$k.Dispose() }
         }
-        New-ItemProperty -Path `$rule.Path -Name `$rule.Name -Value `$rule.Value -PropertyType DWord -Force | Out-Null
-    } catch {}
+        New-ItemProperty -Path `$Path -Name `$Name -Value `$Value -PropertyType DWord -Force | Out-Null
+    } catch {
+        Write-GuardLog "WARN: Failed to set `$Path\`$Name=`$Value : `$_"
+    }
 }
 
-Write-GuardLog "BootGuard pass complete: hypervisorlaunchtype=off (cur=`$rcHypCur, def=`$rcHypDef, swept=`$bcdRepairedCount), testsigning=`$testSignAction, VBS/HVCI=0, MoSetup=1"
+function Find-OrCreateRescueGuid([bool]`$CreateIfMissing) {
+    `$rescueTag = "{asiwin-thin-el2}"
+    `$rescueDesc = "Windows 11 ARM64 (AsiWin Thin-EL2 Rescue {asiwin-thin-el2})"
+    `$bcdObjectsRoot = "HKLM:\BCD00000000\Objects"
+
+    if (`$persistedRescueGuid -and `$persistedRescueGuid -match '^\{[0-9A-Fa-f-]{36}\}$') {
+        if (Test-Path -LiteralPath "`$bcdObjectsRoot\`$persistedRescueGuid") {
+            return `$persistedRescueGuid
+        }
+    }
+
+    try {
+        if (Test-Path -LiteralPath `$bcdObjectsRoot) {
+            `$objKeys = @(Get-ChildItem -LiteralPath `$bcdObjectsRoot -ErrorAction SilentlyContinue)
+            foreach (`$ok in `$objKeys) {
+                `$guid = `$ok.PSChildName
+                if (`$ok -is [System.IDisposable]) { `$ok.Dispose() }
+                if (`$guid -notmatch '^\{[0-9A-Fa-f-]{36}\}$') { continue }
+                `$descPath = "`$bcdObjectsRoot\`$guid\Elements\12000004"
+                if (Test-Path -LiteralPath `$descPath) {
+                    `$desc = (Get-ItemProperty -LiteralPath `$descPath -Name "Element" -ErrorAction SilentlyContinue).Element
+                    if (`$desc -and (`$desc -like "*`$rescueTag*" -or `$desc -like "*AsiWin Thin-EL2 Rescue*")) {
+                        return `$guid
+                    }
+                }
+            }
+        }
+    } catch {}
+
+    if (`$CreateIfMissing) {
+        `$copyRaw = & `$bcdedit /copy "{current}" /d `$rescueDesc 2>&1
+        `$copyText = (@(`$copyRaw) | ForEach-Object { `$_.ToString() }) -join " "
+        if (`$LASTEXITCODE -eq 0 -and `$copyText -match '(\{[0-9A-Fa-f-]{36}\})') {
+            `$newGuid = `$Matches[1]
+            & `$bcdedit /displayorder `$newGuid /addlast 2>&1 | Out-Null
+            try {
+                New-ItemProperty -Path "HKLM:\SOFTWARE\AsiWin\BootGuard" -Name "RescueBcdGuid" -Value `$newGuid -PropertyType String -Force | Out-Null
+            } catch {}
+            Write-GuardLog "Created missing {asiwin-thin-el2} rescue BCD entry: `$newGuid"
+            return `$newGuid
+        } else {
+            Write-GuardLog "WARN: Failed to create {asiwin-thin-el2} rescue BCD entry (rc=`$LASTEXITCODE): `$copyText"
+        }
+    }
+    return ""
+}
+
+# Always keep Feature Update MoSetup bypass active in both profiles
+Set-LiveRegDword -Path "HKLM:\SYSTEM\Setup\MoSetup" -Name "AllowUpgradesWithUnsupportedTPMOrCPU" -Value 1
+
+`$bcdRepairedCount = 0
+`$vsmRepairedCount = 0
+
+if (`$effectiveProfile -eq "SecurityDevNV2" -and `$enforceHypOff -eq 0) {
+    # =========================================================================
+    # Profile B: SecurityDevNV2 (security_nv2, win_flags=0x00000007f3cf13bf)
+    # =========================================================================
+    `$rcHypCur = Invoke-BcdSet "{current}" "hypervisorlaunchtype" "auto"
+    `$rcHypDef = Invoke-BcdSet "{default}" "hypervisorlaunchtype" "auto"
+
+    if (`$effectiveWhql) {
+        `$rcVsmCur = Invoke-BcdSet "{current}" "vsmlaunchtype" "auto"
+        `$rcVsmDef = Invoke-BcdSet "{default}" "vsmlaunchtype" "auto"
+        `$vsmState = "auto (cur=`$rcVsmCur, def=`$rcVsmDef)"
+        `$signState = "preserved-off (WhqlSigned)"
+    } else {
+        Write-GuardLog "WARNING: SecurityDevNV2 active without WHQL-signed drivers; enforcing vsmlaunchtype=off and HVCI=0 to prevent 0x7B BSOD on test-signed AppleAns.sys"
+        `$rcVsmCur = Invoke-BcdSet "{current}" "vsmlaunchtype" "off"
+        `$rcVsmDef = Invoke-BcdSet "{default}" "vsmlaunchtype" "off"
+        `$vsmState = "forced-off-tierB (cur=`$rcVsmCur, def=`$rcVsmDef)"
+
+        # Locale-independent sweep of 250000f4 (vsmlaunchtype) so WU cannot enable HVCI on test-signed AppleAns.sys
+        try {
+            `$bcdObjectsRoot = "HKLM:\BCD00000000\Objects"
+            if (Test-Path -LiteralPath `$bcdObjectsRoot) {
+                `$objKeys = @(Get-ChildItem -LiteralPath `$bcdObjectsRoot -ErrorAction SilentlyContinue)
+                foreach (`$ok in `$objKeys) {
+                    `$guid = `$ok.PSChildName
+                    if (`$ok -is [System.IDisposable]) { `$ok.Dispose() }
+                    if (`$guid -notmatch '^\{[0-9A-Fa-f-]{36}\}$') { continue }
+                    `$vsmElemPath = "`$bcdObjectsRoot\`$guid\Elements\250000f4"
+                    if (Test-Path -LiteralPath `$vsmElemPath) {
+                        `$rawVsm = (Get-ItemProperty -LiteralPath `$vsmElemPath -Name "Element" -ErrorAction SilentlyContinue).Element
+                        `$vsmNonZero = `$false
+                        if (`$rawVsm -is [byte[]]) {
+                            foreach (`$b in `$rawVsm) {
+                                if (`$b -ne 0) { `$vsmNonZero = `$true; break }
+                            }
+                        }
+                        if (`$vsmNonZero) {
+                            if ((Invoke-BcdSet `$guid "vsmlaunchtype" "off") -eq 0) { `$vsmRepairedCount++ }
+                        }
+                    }
+                }
+            }
+        } catch {}
+
+        # Keep HVCI off and test signing + nointegritychecks on for Tier-B AppleAns.sys
+        Set-LiveRegDword -Path "HKLM:\SYSTEM\CurrentControlSet\Control\DeviceGuard\Scenarios\HypervisorEnforcedCodeIntegrity" -Name "Enabled" -Value 0
+        `$rcTs = Invoke-BcdSet "{current}" "testsigning" "on"
+        [void](Invoke-BcdSet "{default}" "testsigning" "on")
+        `$rcNi = Invoke-BcdSet "{current}" "nointegritychecks" "on"
+        [void](Invoke-BcdSet "{default}" "nointegritychecks" "on")
+        `$signState = "enforced-on (ts=`$rcTs, ni=`$rcNi)"
+    }
+
+    # Guarantee {asiwin-thin-el2} fallback rescue entry exists and stays hypervisorlaunchtype=off
+    `$rescueGuid = Find-OrCreateRescueGuid -CreateIfMissing `$true
+    `$rescueState = "missing"
+    if (`$rescueGuid) {
+        `$rcRH = Invoke-BcdSet `$rescueGuid "hypervisorlaunchtype" "off"
+        `$rcRV = Invoke-BcdSet `$rescueGuid "vsmlaunchtype" "off"
+        if (-not `$effectiveWhql) {
+            [void](Invoke-BcdSet `$rescueGuid "testsigning" "on")
+            [void](Invoke-BcdSet `$rescueGuid "nointegritychecks" "on")
+        }
+        `$rescueState = "`$rescueGuid(hyp=`$rcRH,vsm=`$rcRV)"
+    }
+
+    Write-GuardLog "BootGuard pass complete [SecurityDevNV2]: hypervisorlaunchtype=auto (cur=`$rcHypCur, def=`$rcHypDef), vsmlaunchtype=`$vsmState (swept=`$vsmRepairedCount), signing=`$signState, rescue={asiwin-thin-el2}:`$rescueState, MoSetup=1"
+} else {
+    # =========================================================================
+    # Profile A: GamingThinEL2 (gaming_wx, default, win_flags=0x0000000793cf13bf)
+    # =========================================================================
+    `$rcHypCur = Invoke-BcdSet "{current}" "hypervisorlaunchtype" "off"
+    `$rcHypDef = Invoke-BcdSet "{default}" "hypervisorlaunchtype" "off"
+    [void](Invoke-BcdSet "{current}" "vsmlaunchtype" "off")
+    [void](Invoke-BcdSet "{default}" "vsmlaunchtype" "off")
+
+    # Locale-independent BCD registry sweep (works identically on English, Russian, Japanese, etc.):
+    #   250000f0 = BcdOSLoaderInteger_HypervisorLaunchType (0=Off, 1=Auto)
+    #   250000f4 = BcdOSLoaderInteger_VsmLaunchType        (0=Off, 1=Auto)
+    try {
+        `$bcdObjectsRoot = "HKLM:\BCD00000000\Objects"
+        if (Test-Path -LiteralPath `$bcdObjectsRoot) {
+            `$objKeys = @(Get-ChildItem -LiteralPath `$bcdObjectsRoot -ErrorAction SilentlyContinue)
+            foreach (`$ok in `$objKeys) {
+                `$guid = `$ok.PSChildName
+                if (`$ok -is [System.IDisposable]) { `$ok.Dispose() }
+                if (`$guid -notmatch '^\{[0-9A-Fa-f-]{36}\}$') { continue }
+                `$hypElemPath = "`$bcdObjectsRoot\`$guid\Elements\250000f0"
+                if (Test-Path -LiteralPath `$hypElemPath) {
+                    `$rawElem = (Get-ItemProperty -LiteralPath `$hypElemPath -Name "Element" -ErrorAction SilentlyContinue).Element
+                    `$isNonZero = `$false
+                    if (`$rawElem -is [byte[]]) {
+                        foreach (`$b in `$rawElem) {
+                            if (`$b -ne 0) { `$isNonZero = `$true; break }
+                        }
+                    }
+                    if (`$isNonZero) {
+                        if ((Invoke-BcdSet `$guid "hypervisorlaunchtype" "off") -eq 0) {
+                            `$bcdRepairedCount++
+                        }
+                    }
+                }
+                `$vsmElemPath = "`$bcdObjectsRoot\`$guid\Elements\250000f4"
+                if (Test-Path -LiteralPath `$vsmElemPath) {
+                    `$rawVsm = (Get-ItemProperty -LiteralPath `$vsmElemPath -Name "Element" -ErrorAction SilentlyContinue).Element
+                    `$vsmNonZero = `$false
+                    if (`$rawVsm -is [byte[]]) {
+                        foreach (`$b in `$rawVsm) {
+                            if (`$b -ne 0) { `$vsmNonZero = `$true; break }
+                        }
+                    }
+                    if (`$vsmNonZero) {
+                        if ((Invoke-BcdSet `$guid "vsmlaunchtype" "off") -eq 0) {
+                            `$vsmRepairedCount++
+                        }
+                    }
+                }
+            }
+        }
+    } catch {
+        Write-GuardLog "WARN: BCD registry sweep encountered an error: `$_"
+    }
+
+    # Preserve testsigning + nointegritychecks ONLY when NOT running WHQL/Attestation-signed drivers
+    `$testSignAction = "preserved-off (WhqlSigned)"
+    if (-not `$effectiveWhql) {
+        `$rcTs = Invoke-BcdSet "{current}" "testsigning" "on"
+        [void](Invoke-BcdSet "{default}" "testsigning" "on")
+        `$rcNi = Invoke-BcdSet "{current}" "nointegritychecks" "on"
+        [void](Invoke-BcdSet "{default}" "nointegritychecks" "on")
+        `$testSignAction = "enforced-on (ts=`$rcTs, ni=`$rcNi)"
+    }
+
+    # Re-assert VBS/HVCI disabled in live registry
+    `$dwordRules = @(
+        @{ Path = "HKLM:\SYSTEM\CurrentControlSet\Control\DeviceGuard"; Name = "EnableVirtualizationBasedSecurity"; Value = 0 },
+        @{ Path = "HKLM:\SYSTEM\CurrentControlSet\Control\DeviceGuard"; Name = "RequirePlatformSecurityFeatures"; Value = 0 },
+        @{ Path = "HKLM:\SYSTEM\CurrentControlSet\Control\DeviceGuard"; Name = "Locked"; Value = 0 },
+        @{ Path = "HKLM:\SYSTEM\CurrentControlSet\Control\DeviceGuard\Scenarios\HypervisorEnforcedCodeIntegrity"; Name = "Enabled"; Value = 0 },
+        @{ Path = "HKLM:\SYSTEM\CurrentControlSet\Control\DeviceGuard\Scenarios\HypervisorEnforcedCodeIntegrity"; Name = "Locked"; Value = 0 },
+        @{ Path = "HKLM:\SYSTEM\CurrentControlSet\Control\DeviceGuard\Scenarios\HypervisorEnforcedCodeIntegrity"; Name = "WasEnabledBy"; Value = 0 },
+        @{ Path = "HKLM:\SYSTEM\CurrentControlSet\Control\DeviceGuard\Scenarios\CredentialGuard"; Name = "Enabled"; Value = 0 },
+        @{ Path = "HKLM:\SYSTEM\CurrentControlSet\Control\DeviceGuard\Scenarios\KernelShadowStacks"; Name = "Enabled"; Value = 0 },
+        @{ Path = "HKLM:\SYSTEM\CurrentControlSet\Control\DeviceGuard\Scenarios\SystemGuard"; Name = "Enabled"; Value = 0 },
+        @{ Path = "HKLM:\SYSTEM\CurrentControlSet\Control\Lsa"; Name = "LsaCfgFlags"; Value = 0 },
+        @{ Path = "HKLM:\SOFTWARE\Policies\Microsoft\Windows\DeviceGuard"; Name = "EnableVirtualizationBasedSecurity"; Value = 0 },
+        @{ Path = "HKLM:\SOFTWARE\Policies\Microsoft\Windows\DeviceGuard"; Name = "HypervisorEnforcedCodeIntegrity"; Value = 0 },
+        @{ Path = "HKLM:\SOFTWARE\Policies\Microsoft\Windows\DeviceGuard"; Name = "LsaCfgFlags"; Value = 0 }
+    )
+    foreach (`$rule in `$dwordRules) {
+        Set-LiveRegDword -Path `$rule.Path -Name `$rule.Name -Value `$rule.Value
+    }
+
+    Write-GuardLog "BootGuard pass complete [GamingThinEL2]: hypervisorlaunchtype=off (cur=`$rcHypCur, def=`$rcHypDef, sweptHyp=`$bcdRepairedCount, sweptVsm=`$vsmRepairedCount), signing=`$testSignAction, VBS/HVCI=0, MoSetup=1"
+}
+
 exit 0
 "@
 }
 
-function Get-BootGuardTaskXml([bool]$IsWhqlSigned) {
-    $argSuffix = if ($IsWhqlSigned) { " -WhqlSigned" } else { "" }
+function Get-BootGuardTaskXml([string]$ProfileName, [bool]$IsWhqlSigned) {
+    $argSuffix = " -BootProfile $ProfileName"
+    if ($IsWhqlSigned) { $argSuffix += " -WhqlSigned" }
     return @"
 <?xml version="1.0" encoding="UTF-16"?>
 <Task version="1.3" xmlns="http://schemas.microsoft.com/windows/2004/02/mit/task">
   <RegistrationInfo>
     <Author>Apple Silicon Windows 11 Project</Author>
-    <Description>Guarantees hypervisorlaunchtype=off, VBS/HVCI disabled, MoSetup upgrade compatibility, and appropriate testsigning policy at Startup, Shutdown/Reboot, and Windows Update completion so Windows Update never breaks AsiWin EL2 boot.</Description>
+    <Description>Enforces the active AsiWin EL2 boot profile (GamingThinEL2 or SecurityDevNV2), protects {asiwin-thin-el2} fallback rescue entry, maintains MoSetup Feature Update compatibility, and prevents Windows Update regressions at Startup, Shutdown/Reboot, and Windows Update completion.</Description>
     <URI>\AsiWinBootGuard</URI>
   </RegistrationInfo>
   <Triggers>
@@ -354,8 +770,13 @@ function Get-BootGuardTaskXml([bool]$IsWhqlSigned) {
 "@
 }
 
-function Apply-SystemHiveHardening([string]$SystemRootRegPath, [bool]$IsOffline) {
-    # Determine ControlSet subkeys to harden
+function Apply-SystemHiveHardening(
+    [string]$SystemRootRegPath,
+    [bool]$IsOffline,
+    [string]$ProfileName,
+    [bool]$IsWhqlSigned,
+    [bool]$IsVaultVerified
+) {
     $controlSets = @()
     if ($IsOffline) {
         if (-not $WhatIfPreference -and (Test-Path -LiteralPath $SystemRootRegPath)) {
@@ -382,18 +803,46 @@ function Apply-SystemHiveHardening([string]$SystemRootRegPath, [bool]$IsOffline)
         $kss = "$dg\Scenarios\KernelShadowStacks"
         $sg = "$dg\Scenarios\SystemGuard"
         $lsa = "$SystemRootRegPath\$cs\Control\Lsa"
+        $bitlocker = "$SystemRootRegPath\$cs\Control\BitLocker"
 
-        Write-GuardStep "Disabling VBS/HVCI under $cs\Control\DeviceGuard..."
-        Set-RegDword -Path $dg   -Name "EnableVirtualizationBasedSecurity" -Value 0
-        Set-RegDword -Path $dg   -Name "RequirePlatformSecurityFeatures"   -Value 0
-        Set-RegDword -Path $dg   -Name "Locked"                            -Value 0
-        Set-RegDword -Path $hvci -Name "Enabled"                           -Value 0
-        Set-RegDword -Path $hvci -Name "Locked"                            -Value 0
-        Set-RegDword -Path $hvci -Name "WasEnabledBy"                      -Value 0
-        Set-RegDword -Path $cg   -Name "Enabled"                           -Value 0
-        Set-RegDword -Path $kss  -Name "Enabled"                           -Value 0
-        Set-RegDword -Path $sg   -Name "Enabled"                           -Value 0
-        Set-RegDword -Path $lsa  -Name "LsaCfgFlags"                       -Value 0
+        if ($ProfileName -eq "GamingThinEL2") {
+            Write-GuardStep "Profile=GamingThinEL2: disabling VBS/HVCI under $cs\Control\DeviceGuard..."
+            Set-RegDword -Path $dg   -Name "EnableVirtualizationBasedSecurity" -Value 0
+            Set-RegDword -Path $dg   -Name "RequirePlatformSecurityFeatures"   -Value 0
+            Set-RegDword -Path $dg   -Name "Locked"                            -Value 0
+            Set-RegDword -Path $hvci -Name "Enabled"                           -Value 0
+            Set-RegDword -Path $hvci -Name "Locked"                            -Value 0
+            Set-RegDword -Path $hvci -Name "WasEnabledBy"                      -Value 0
+            Set-RegDword -Path $cg   -Name "Enabled"                           -Value 0
+            Set-RegDword -Path $kss  -Name "Enabled"                           -Value 0
+            Set-RegDword -Path $sg   -Name "Enabled"                           -Value 0
+            Set-RegDword -Path $lsa  -Name "LsaCfgFlags"                       -Value 0
+        } else {
+            if ($IsWhqlSigned) {
+                Write-GuardStep "Profile=SecurityDevNV2 (WHQL): enabling VBS/HVCI readiness under $cs\Control\DeviceGuard..."
+                Set-RegDword -Path $dg   -Name "EnableVirtualizationBasedSecurity" -Value 1
+                Set-RegDword -Path $dg   -Name "Locked"                            -Value 0
+                Set-RegDword -Path $hvci -Name "Enabled"                           -Value 1
+                Set-RegDword -Path $hvci -Name "Locked"                            -Value 0
+            } else {
+                Write-Warning "SecurityDevNV2 without -WhqlSigned: keeping HVCI=0 under $cs\Control\DeviceGuard to prevent 0x7B BSOD on test-signed AppleAns.sys."
+                Write-GuardLogLine "WARNING: SecurityDevNV2 without -WhqlSigned -- keeping HVCI=0 under $cs to prevent 0x7B BSOD on test-signed AppleAns.sys."
+                Set-RegDword -Path $dg   -Name "EnableVirtualizationBasedSecurity" -Value 0
+                Set-RegDword -Path $dg   -Name "Locked"                            -Value 0
+                Set-RegDword -Path $hvci -Name "Enabled"                           -Value 0
+                Set-RegDword -Path $hvci -Name "Locked"                            -Value 0
+                Set-RegDword -Path $hvci -Name "WasEnabledBy"                      -Value 0
+            }
+        }
+
+        # BitLocker Safe Default: PreventDeviceEncryption=1 unless ASIWIN_EL2_VAULT is verified
+        if ($IsVaultVerified) {
+            Write-GuardStep "ASIWIN_EL2_VAULT verified: allowing BitLocker Device Encryption ($cs\Control\BitLocker\PreventDeviceEncryption=0)..."
+            Set-RegDword -Path $bitlocker -Name "PreventDeviceEncryption" -Value 0
+        } else {
+            Write-GuardStep "BitLocker safe default: setting $cs\Control\BitLocker\PreventDeviceEncryption=1 (no verified ASIWIN_EL2_VAULT)..."
+            Set-RegDword -Path $bitlocker -Name "PreventDeviceEncryption" -Value 1
+        }
     }
 
     Write-GuardStep "Enabling Feature Update compatibility (SYSTEM\Setup\MoSetup & LabConfig)..."
@@ -404,62 +853,124 @@ function Apply-SystemHiveHardening([string]$SystemRootRegPath, [bool]$IsOffline)
     Set-RegDword -Path "$SystemRootRegPath\Setup\LabConfig" -Name "BypassRAMCheck"                       -Value 1
 }
 
-function Apply-SoftwareHiveHardening([string]$SoftwareRootRegPath, [bool]$IsOffline, [bool]$IsWhqlSigned) {
-    Write-GuardStep "Applying SOFTWARE DeviceGuard policies & AsiWin BootGuard metadata..."
+function Apply-SoftwareHiveHardening(
+    [string]$SoftwareRootRegPath,
+    [bool]$IsOffline,
+    [string]$ProfileName,
+    [bool]$IsWhqlSigned,
+    [bool]$IsVaultVerified
+) {
+    $spec = Get-AsiWinProfileSpec -ProfileName $ProfileName -IsWhqlSigned $IsWhqlSigned
+    Write-GuardStep "Applying SOFTWARE DeviceGuard policies & AsiWin BootGuard metadata (Profile=$($spec.BootProfile), EnforceHypervisorOff=$($spec.EnforceHypervisorOff))..."
+
     $polDg = "$SoftwareRootRegPath\Policies\Microsoft\Windows\DeviceGuard"
-    Set-RegDword -Path $polDg -Name "EnableVirtualizationBasedSecurity" -Value 0
-    Set-RegDword -Path $polDg -Name "HypervisorEnforcedCodeIntegrity"   -Value 0
-    Set-RegDword -Path $polDg -Name "LsaCfgFlags"                       -Value 0
-    Set-RegDword -Path $polDg -Name "HVCIMATRequired"                   -Value 0
+    if ($ProfileName -eq "GamingThinEL2") {
+        Set-RegDword -Path $polDg -Name "EnableVirtualizationBasedSecurity" -Value 0
+        Set-RegDword -Path $polDg -Name "HypervisorEnforcedCodeIntegrity"   -Value 0
+        Set-RegDword -Path $polDg -Name "LsaCfgFlags"                       -Value 0
+        Set-RegDword -Path $polDg -Name "HVCIMATRequired"                   -Value 0
+    } elseif ($IsWhqlSigned) {
+        # Clear forced-off policy overrides so native VBS/HVCI can operate under FEAT_NV2
+        Remove-RegValueIfPresent -Path $polDg -Name "EnableVirtualizationBasedSecurity"
+        Remove-RegValueIfPresent -Path $polDg -Name "HypervisorEnforcedCodeIntegrity"
+        Remove-RegValueIfPresent -Path $polDg -Name "LsaCfgFlags"
+        Remove-RegValueIfPresent -Path $polDg -Name "HVCIMATRequired"
+    } else {
+        # SecurityDevNV2 without WHQL: allow Hyper-V/WSL2 but keep HVCI policy off for test-signed AppleAns.sys
+        Remove-RegValueIfPresent -Path $polDg -Name "EnableVirtualizationBasedSecurity"
+        Set-RegDword -Path $polDg -Name "HypervisorEnforcedCodeIntegrity" -Value 0
+        Set-RegDword -Path $polDg -Name "HVCIMATRequired"                 -Value 0
+    }
 
     $guardMeta = "$SoftwareRootRegPath\AsiWin\BootGuard"
+    Set-RegString -Path $guardMeta -Name "BootProfile"          -Value $spec.BootProfile
+    Set-RegString -Path $guardMeta -Name "BootProfileSlug"      -Value $spec.Slug
+    Set-RegString -Path $guardMeta -Name "WinFlags"             -Value $spec.WinFlags
     Set-RegDword  -Path $guardMeta -Name "WhqlSigned"           -Value ($(if ($IsWhqlSigned) { 1 } else { 0 }))
-    Set-RegDword  -Path $guardMeta -Name "EnforceHypervisorOff" -Value 1
+    Set-RegDword  -Path $guardMeta -Name "EnforceHypervisorOff" -Value ([int]$spec.EnforceHypervisorOff)
+    Set-RegDword  -Path $guardMeta -Name "VaultVerified"        -Value ($(if ($IsVaultVerified) { 1 } else { 0 }))
+    Set-RegString -Path $guardMeta -Name "RescueBcdAlias"       -Value $script:RescueTag
     Set-RegString -Path $guardMeta -Name "HardenedUtc"          -Value ((Get-Date).ToUniversalTime().ToString("o"))
 
     if ($IsOffline) {
-        # Ensure Task Scheduler imports AsiWinBootGuardTask.xml automatically on first boot
+        # Register \AsiWinBootGuard cleanly on first boot with full output logging to C:\Windows\Logs\AsiWinBootGuard.log
         $runOnce = "$SoftwareRootRegPath\Microsoft\Windows\CurrentVersion\RunOnce"
-        $regCmd = 'cmd.exe /c schtasks.exe /Create /TN "\AsiWinBootGuard" /XML "C:\Windows\System32\AsiWinBootGuardTask.xml" /F && powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -File "C:\Windows\System32\AsiWinBootGuard.ps1"'
+        $whqlArg = if ($IsWhqlSigned) { " -WhqlSigned" } else { "" }
+        $regCmd = 'cmd.exe /c "if not exist C:\Windows\Logs mkdir C:\Windows\Logs & schtasks.exe /Create /TN \AsiWinBootGuard /XML C:\Windows\System32\AsiWinBootGuardTask.xml /F >> C:\Windows\Logs\AsiWinBootGuard.log 2>&1 & powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -File C:\Windows\System32\AsiWinBootGuard.ps1 -BootProfile ' + $spec.BootProfile + $whqlArg + ' >> C:\Windows\Logs\AsiWinBootGuard.log 2>&1"'
         Set-RegString -Path $runOnce -Name "AsiWinBootGuardRegister" -Value $regCmd
     }
 }
 
-function Apply-BcdHardening([string]$StorePath, [bool]$IsWhqlSigned) {
+function Apply-BcdHardening([string]$StorePath, [string]$ProfileName, [bool]$IsWhqlSigned, [string]$LogFile = "") {
+    $spec = Get-AsiWinProfileSpec -ProfileName $ProfileName -IsWhqlSigned $IsWhqlSigned
     $baseArgs = @()
-    $targetId = "{current}"
+    $targetIds = @("{current}", "{default}")
+    $sourceCopyId = "{current}"
+
     if ($StorePath) {
         if (-not (Test-Path -LiteralPath $StorePath)) {
             Write-Warning "BCD store not found at '$StorePath' - skipping BCD updates (pass -BcdStore to specify ESP BCD)."
             return
         }
         $baseArgs = @("/store", $StorePath)
-        $targetId = "{default}"
-        Write-GuardStep "Hardening offline BCD store '$StorePath' ($targetId)..."
+        $targetIds = @("{default}")
+        $sourceCopyId = "{default}"
+        Write-GuardStep "Hardening offline BCD store '$StorePath' (Profile=$($spec.BootProfile))..."
     } else {
-        Write-GuardStep "Hardening live Windows BCD ($targetId)..."
+        Write-GuardStep "Hardening live Windows BCD (Profile=$($spec.BootProfile))..."
     }
 
-    Invoke-GuardCmd "bcdedit.exe" ($baseArgs + @("/set", $targetId, "hypervisorlaunchtype", "off")) | Out-Null
-    Invoke-GuardCmd "bcdedit.exe" ($baseArgs + @("/set", $targetId, "vsmlaunchtype", "off")) -IgnoreExitCode | Out-Null
+    if ($ProfileName -eq "SecurityDevNV2") {
+        foreach ($tid in $targetIds) {
+            Invoke-GuardCmd "bcdedit.exe" ($baseArgs + @("/set", $tid, "hypervisorlaunchtype", "auto")) -LogFile $LogFile | Out-Null
+            if ($IsWhqlSigned) {
+                Invoke-GuardCmd "bcdedit.exe" ($baseArgs + @("/set", $tid, "vsmlaunchtype", "auto")) -IgnoreExitCode -LogFile $LogFile | Out-Null
+            } else {
+                Write-Warning "SecurityDevNV2 without -WhqlSigned: forcing vsmlaunchtype=off on $tid to prevent 0x7B BSOD on test-signed AppleAns.sys."
+                Write-GuardLogLine -Line "WARNING: SecurityDevNV2 without -WhqlSigned -- setting vsmlaunchtype=off on $tid." -LogFile $LogFile
+                Invoke-GuardCmd "bcdedit.exe" ($baseArgs + @("/set", $tid, "vsmlaunchtype", "off")) -IgnoreExitCode -LogFile $LogFile | Out-Null
+            }
+        }
+        if ($StorePath -and -not $IsWhqlSigned) {
+            [void](Invoke-BcdRegistrySweepOffline -StorePath $StorePath -SweepHypervisor $false -SweepVsm $true -LogFile $LogFile)
+        }
+        # Guarantee fallback rescue BCD entry {asiwin-thin-el2} exists and stays hypervisorlaunchtype=off
+        [void](Ensure-ThinEl2RescueBcdEntry -StorePath $StorePath -SourceEntryId $sourceCopyId -IsWhqlSigned $IsWhqlSigned -CreateIfMissing $true -LogFile $LogFile)
+    } else {
+        foreach ($tid in $targetIds) {
+            Invoke-GuardCmd "bcdedit.exe" ($baseArgs + @("/set", $tid, "hypervisorlaunchtype", "off")) -LogFile $LogFile | Out-Null
+            Invoke-GuardCmd "bcdedit.exe" ($baseArgs + @("/set", $tid, "vsmlaunchtype", "off")) -IgnoreExitCode -LogFile $LogFile | Out-Null
+        }
+        if ($StorePath) {
+            $swept = Invoke-BcdRegistrySweepOffline -StorePath $StorePath -SweepHypervisor $true -SweepVsm $true -LogFile $LogFile
+            Write-GuardStep "Offline BCD registry sweep (250000f0/250000f4) repaired $swept entry(s)."
+        }
+        # Also keep existing {asiwin-thin-el2} rescue entry locked if present
+        [void](Ensure-ThinEl2RescueBcdEntry -StorePath $StorePath -SourceEntryId $sourceCopyId -IsWhqlSigned $IsWhqlSigned -CreateIfMissing $false -LogFile $LogFile)
+    }
 
     if ($IsWhqlSigned) {
         Write-GuardStep "WHQL mode enabled: setting testsigning=off and nointegritychecks=off (anti-cheat compatible)."
-        Invoke-GuardCmd "bcdedit.exe" ($baseArgs + @("/set", $targetId, "testsigning", "off")) | Out-Null
-        Invoke-GuardCmd "bcdedit.exe" ($baseArgs + @("/set", $targetId, "nointegritychecks", "off")) -IgnoreExitCode | Out-Null
+        foreach ($tid in $targetIds) {
+            Invoke-GuardCmd "bcdedit.exe" ($baseArgs + @("/set", $tid, "testsigning", "off")) -LogFile $LogFile | Out-Null
+            Invoke-GuardCmd "bcdedit.exe" ($baseArgs + @("/set", $tid, "nointegritychecks", "off")) -IgnoreExitCode -LogFile $LogFile | Out-Null
+        }
     } else {
-        Write-GuardStep "Test-signed Tier-B mode: preserving testsigning=on."
-        Invoke-GuardCmd "bcdedit.exe" ($baseArgs + @("/set", $targetId, "testsigning", "on")) | Out-Null
+        Write-GuardStep "Test-signed Tier-B mode: preserving testsigning=on and nointegritychecks=on."
+        foreach ($tid in $targetIds) {
+            Invoke-GuardCmd "bcdedit.exe" ($baseArgs + @("/set", $tid, "testsigning", "on")) -LogFile $LogFile | Out-Null
+            Invoke-GuardCmd "bcdedit.exe" ($baseArgs + @("/set", $tid, "nointegritychecks", "on")) -IgnoreExitCode -LogFile $LogFile | Out-Null
+        }
     }
 }
 
-function Stage-BootGuardFiles([string]$WindowsDir, [bool]$IsOffline, [bool]$IsWhqlSigned) {
+function Stage-BootGuardFiles([string]$WindowsDir, [bool]$IsOffline, [string]$ProfileName, [bool]$IsWhqlSigned) {
     $sys32 = Join-Path $WindowsDir "System32"
     $guardScriptPath = Join-Path $sys32 "AsiWinBootGuard.ps1"
     $taskXmlPath = Join-Path $sys32 "AsiWinBootGuardTask.xml"
 
-    $scriptBody = Get-BootGuardScriptContent -IsWhqlSigned $IsWhqlSigned
-    $xmlBody = Get-BootGuardTaskXml -IsWhqlSigned $IsWhqlSigned
+    $scriptBody = Get-BootGuardScriptContent -DefaultProfile $ProfileName -IsWhqlSigned $IsWhqlSigned
+    $xmlBody = Get-BootGuardTaskXml -ProfileName $ProfileName -IsWhqlSigned $IsWhqlSigned
 
     Write-GuardStep "Writing Boot Guard script -> $guardScriptPath"
     Write-GuardStep "Writing Scheduled Task XML -> $taskXmlPath"
@@ -470,22 +981,37 @@ function Stage-BootGuardFiles([string]$WindowsDir, [bool]$IsOffline, [bool]$IsWh
     }
 
     if ($IsOffline) {
-        # Idempotently hook Windows\Setup\Scripts\SetupComplete.cmd for OOBE/first-boot registration
+        # Idempotently hook Windows\Setup\Scripts\SetupComplete.cmd with clean logging to C:\Windows\Logs\AsiWinBootGuard.log
         $setupScriptsDir = Join-Path $WindowsDir "Setup\Scripts"
         $setupComplete = Join-Path $setupScriptsDir "SetupComplete.cmd"
-        $marker = "REM === AsiWinBootGuard ==="
+        $markerStart = "REM === AsiWinBootGuard START ==="
+        $markerEnd = "REM === AsiWinBootGuard END ==="
+        $whqlArg = if ($IsWhqlSigned) { " -WhqlSigned" } else { "" }
         $snippet = @"
 
-$marker
-schtasks.exe /Create /TN "\AsiWinBootGuard" /XML "C:\Windows\System32\AsiWinBootGuardTask.xml" /F >nul 2>&1
-powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -File "C:\Windows\System32\AsiWinBootGuard.ps1" >nul 2>&1
+$markerStart
+if not exist "C:\Windows\Logs" mkdir "C:\Windows\Logs"
+echo [%DATE% %TIME%] SetupComplete: registering \AsiWinBootGuard ($ProfileName) >> "C:\Windows\Logs\AsiWinBootGuard.log"
+schtasks.exe /Create /TN "\AsiWinBootGuard" /XML "C:\Windows\System32\AsiWinBootGuardTask.xml" /F >> "C:\Windows\Logs\AsiWinBootGuard.log" 2>&1
+echo [%DATE% %TIME%] SetupComplete: schtasks exit=%ERRORLEVEL% >> "C:\Windows\Logs\AsiWinBootGuard.log"
+powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -File "C:\Windows\System32\AsiWinBootGuard.ps1" -BootProfile $ProfileName$whqlArg >> "C:\Windows\Logs\AsiWinBootGuard.log" 2>&1
+echo [%DATE% %TIME%] SetupComplete: AsiWinBootGuard.ps1 exit=%ERRORLEVEL% >> "C:\Windows\Logs\AsiWinBootGuard.log"
+$markerEnd
 "@
         Write-GuardStep "Wiring offline first-boot Task Scheduler registration -> $setupComplete"
         if (-not $WhatIfPreference) {
             New-Item -ItemType Directory -Path $setupScriptsDir -Force | Out-Null
             if (Test-Path -LiteralPath $setupComplete) {
                 $existing = Get-Content -LiteralPath $setupComplete -Raw
-                if ($existing -notlike "*$marker*") {
+                if ($existing -like "*$markerStart*" -and $existing -like "*$markerEnd*") {
+                    $updated = [regex]::Replace(
+                        $existing,
+                        [regex]::Escape($markerStart) + ".*?" + [regex]::Escape($markerEnd),
+                        ($snippet.Trim()),
+                        [System.Text.RegularExpressions.RegexOptions]::Singleline
+                    )
+                    Set-Content -LiteralPath $setupComplete -Value $updated -Encoding ASCII
+                } elseif ($existing -notlike "*AsiWinBootGuard*") {
                     Add-Content -LiteralPath $setupComplete -Value $snippet -Encoding ASCII
                 }
             } else {
@@ -493,15 +1019,16 @@ powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -File "C:\Wind
             }
         }
     } else {
-        Write-GuardStep "Registering Windows Scheduled Task \AsiWinBootGuard..."
-        Invoke-GuardCmd "schtasks.exe" @("/Create", "/TN", "\AsiWinBootGuard", "/XML", $taskXmlPath, "/F") | Out-Null
+        Write-GuardStep "Registering Windows Scheduled Task \AsiWinBootGuard (logging -> $($script:OnlineLogPath))..."
+        Write-GuardLogLine "Registering \AsiWinBootGuard task (BootProfile=$ProfileName, WhqlSigned=$IsWhqlSigned)"
+        Invoke-GuardCmd "schtasks.exe" @("/Create", "/TN", "\AsiWinBootGuard", "/XML", $taskXmlPath, "/F") -LogFile $script:OnlineLogPath | Out-Null
 
         Write-GuardStep "Running immediate verification pass of AsiWinBootGuard.ps1..."
-        $runArgs = @("-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-File", $guardScriptPath)
+        $runArgs = @("-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-File", $guardScriptPath, "-BootProfile", $ProfileName)
         if ($IsWhqlSigned) {
             $runArgs += "-WhqlSigned"
         }
-        Invoke-GuardCmd "powershell.exe" $runArgs | Out-Null
+        Invoke-GuardCmd "powershell.exe" $runArgs -LogFile $script:OnlineLogPath | Out-Null
     }
 }
 
@@ -509,6 +1036,7 @@ powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -File "C:\Wind
 # Main Entrypoint
 # ===========================================================================
 $isWhql = [bool]$WhqlSigned
+$isVaultVerified = [bool]$VaultVerified
 
 if ($PSCmdlet.ParameterSetName -eq "Offline") {
     $root = Normalize-RootPath $OfflineRoot
@@ -516,7 +1044,7 @@ if ($PSCmdlet.ParameterSetName -eq "Offline") {
     $sysHive = Join-Path $winDir "System32\config\SYSTEM"
     $swHive = Join-Path $winDir "System32\config\SOFTWARE"
 
-    Write-GuardStep "Mode=OFFLINE OfflineRoot=$root WhqlSigned=$isWhql"
+    Write-GuardStep "Mode=OFFLINE OfflineRoot=$root BootProfile=$BootProfile WhqlSigned=$isWhql VaultVerified=$isVaultVerified"
     if (-not (Test-Path -LiteralPath $sysHive)) {
         throw "Offline SYSTEM hive not found at '$sysHive'"
     }
@@ -533,7 +1061,7 @@ if ($PSCmdlet.ParameterSetName -eq "Offline") {
     try {
         Invoke-GuardCmd "reg.exe" @("load", $sysKey, $sysHive) | Out-Null
         $sysLoaded = (-not $WhatIfPreference)
-        Apply-SystemHiveHardening -SystemRootRegPath "Registry::$sysKey" -IsOffline $true
+        Apply-SystemHiveHardening -SystemRootRegPath "Registry::$sysKey" -IsOffline $true -ProfileName $BootProfile -IsWhqlSigned $isWhql -IsVaultVerified $isVaultVerified
     } finally {
         if ($sysLoaded) {
             Invoke-UnloadOfflineHive -HiveKey $sysKey
@@ -549,7 +1077,7 @@ if ($PSCmdlet.ParameterSetName -eq "Offline") {
     try {
         Invoke-GuardCmd "reg.exe" @("load", $swKey, $swHive) | Out-Null
         $swLoaded = (-not $WhatIfPreference)
-        Apply-SoftwareHiveHardening -SoftwareRootRegPath "Registry::$swKey" -IsOffline $true -IsWhqlSigned $isWhql
+        Apply-SoftwareHiveHardening -SoftwareRootRegPath "Registry::$swKey" -IsOffline $true -ProfileName $BootProfile -IsWhqlSigned $isWhql -IsVaultVerified $isVaultVerified
     } finally {
         if ($swLoaded) {
             Invoke-UnloadOfflineHive -HiveKey $swKey
@@ -557,7 +1085,7 @@ if ($PSCmdlet.ParameterSetName -eq "Offline") {
     }
 
     # 3. Stage BootGuard script + XML + SetupComplete.cmd
-    Stage-BootGuardFiles -WindowsDir $winDir -IsOffline $true -IsWhqlSigned $isWhql
+    Stage-BootGuardFiles -WindowsDir $winDir -IsOffline $true -ProfileName $BootProfile -IsWhqlSigned $isWhql
 
     # 4. Offline ESP BCD (if provided or co-located)
     if (-not $SkipBcd) {
@@ -569,15 +1097,25 @@ if ($PSCmdlet.ParameterSetName -eq "Offline") {
             }
         }
         if ($resolvedBcd) {
-            Apply-BcdHardening -StorePath $resolvedBcd -IsWhqlSigned $isWhql
+            Apply-BcdHardening -StorePath $resolvedBcd -ProfileName $BootProfile -IsWhqlSigned $isWhql
         } else {
             Write-GuardStep "No co-located BCD under $root; pass -BcdStore <ESP>:\EFI\Microsoft\Boot\BCD if ESP is mounted separately."
         }
     }
 
-    Write-GuardStep "Offline Windows Update hardening & Boot Guard staging COMPLETE."
+    Write-GuardStep "Offline Windows Update hardening & Boot Guard staging COMPLETE (Profile=$BootProfile)."
 } else {
-    Write-GuardStep "Mode=ONLINE WhqlSigned=$isWhql"
+    # Respect previously verified ASIWIN_EL2_VAULT flag in online mode if caller did not pass -VaultVerified
+    if (-not $PSBoundParameters.ContainsKey("VaultVerified")) {
+        try {
+            $regVault = (Get-ItemProperty -Path "HKLM:\SOFTWARE\AsiWin\BootGuard" -Name "VaultVerified" -ErrorAction SilentlyContinue).VaultVerified
+            if ($null -ne $regVault -and [int]$regVault -ne 0) {
+                $isVaultVerified = $true
+            }
+        } catch {}
+    }
+
+    Write-GuardStep "Mode=ONLINE BootProfile=$BootProfile WhqlSigned=$isWhql VaultVerified=$isVaultVerified"
     $isAdmin = ([Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent()).IsInRole(
         [Security.Principal.WindowsBuiltInRole]::Administrator
     )
@@ -585,17 +1123,20 @@ if ($PSCmdlet.ParameterSetName -eq "Offline") {
         throw "Online mode requires an elevated Administrator PowerShell session."
     }
 
+    Write-GuardLogLine "=== harden_windows_update.ps1 ONLINE start: BootProfile=$BootProfile WhqlSigned=$isWhql VaultVerified=$isVaultVerified ==="
+
     # 1. Live SYSTEM & SOFTWARE registry hardening
-    Apply-SystemHiveHardening -SystemRootRegPath "HKLM:\SYSTEM" -IsOffline $false
-    Apply-SoftwareHiveHardening -SoftwareRootRegPath "HKLM:\SOFTWARE" -IsOffline $false -IsWhqlSigned $isWhql
+    Apply-SystemHiveHardening -SystemRootRegPath "HKLM:\SYSTEM" -IsOffline $false -ProfileName $BootProfile -IsWhqlSigned $isWhql -IsVaultVerified $isVaultVerified
+    Apply-SoftwareHiveHardening -SoftwareRootRegPath "HKLM:\SOFTWARE" -IsOffline $false -ProfileName $BootProfile -IsWhqlSigned $isWhql -IsVaultVerified $isVaultVerified
 
     # 2. Live BCD hardening
     if (-not $SkipBcd) {
-        Apply-BcdHardening -StorePath "" -IsWhqlSigned $isWhql
+        Apply-BcdHardening -StorePath "" -ProfileName $BootProfile -IsWhqlSigned $isWhql -LogFile $script:OnlineLogPath
     }
 
     # 3. Install BootGuard script + register Scheduled Task \AsiWinBootGuard
-    Stage-BootGuardFiles -WindowsDir $env:SystemRoot -IsOffline $false -IsWhqlSigned $isWhql
+    Stage-BootGuardFiles -WindowsDir $env:SystemRoot -IsOffline $false -ProfileName $BootProfile -IsWhqlSigned $isWhql
 
-    Write-GuardStep "Online Windows Update hardening & \AsiWinBootGuard Scheduled Task COMPLETE."
+    Write-GuardLogLine "=== harden_windows_update.ps1 ONLINE complete (BootProfile=$BootProfile) ==="
+    Write-GuardStep "Online Windows Update hardening & \AsiWinBootGuard Scheduled Task COMPLETE (Profile=$BootProfile)."
 }

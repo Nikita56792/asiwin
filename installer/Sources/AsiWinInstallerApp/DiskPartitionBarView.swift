@@ -97,23 +97,31 @@ struct DiskPartitionBarView: View {
                         .controlSize(.regular)
                     }
 
-                    // 4-segment proportional disk bar (macOS used | macOS free | WIN11+WINESP | ASIWIN_TMP)
+                    // 5-segment proportional disk bar (macOS used | macOS free | ASIWIN_TMP | WINESP + VAULT | WIN11 + AsiWin Stub)
+                    let winEspMiB = plan.winEspBytes / SafetyPolicy.mibBytes
+                    let el2VaultMiB = plan.el2VaultBytes / SafetyPolicy.mibBytes
                     VStack(spacing: 10) {
                         GeometryReader { geo in
                             let total = max(1.0, Double(disk.effectiveTotalBytesAfterCleanup))
-                            let gaps: CGFloat = 6 // 3 gaps * 2pt
-                            let usableWidth = max(60, geo.size.width - gaps)
+                            let gaps: CGFloat = 8 // 4 gaps * 2pt
+                            let usableWidth = max(72, geo.size.width - gaps)
 
                             let rawUsed = usableWidth * (Double(disk.usedBytes) / total)
                             let rawFree = usableWidth * (Double(plan.macOSRemainingFreeBytes) / total)
                             let rawStage = usableWidth * (Double(plan.stagingBytes) / total)
-                            let rawWin = usableWidth * (Double(plan.win11Bytes + plan.winEspBytes + plan.stubOsBytes) / total)
+                            let rawBootVault = usableWidth * (Double(plan.winEspBytes + plan.el2VaultBytes) / total)
+                            let rawWin = usableWidth * (Double(plan.win11Bytes + plan.stubOsBytes) / total)
 
                             let usedW = max(12, rawUsed)
                             let freeW = max(18, rawFree)
-                            let stageW = max(24, rawStage)
+                            let stageW = max(22, rawStage)
+                            let bootVaultW = max(14, rawBootVault)
                             let winW = max(28, rawWin)
-                            let scale = usableWidth / max(1, usedW + freeW + stageW + winW)
+                            let scale = usableWidth / max(1, usedW + freeW + stageW + bootVaultW + winW)
+
+                            let bootVaultHelp = plan.el2VaultBytes > 0
+                                ? "WINESP (\(winEspMiB) МБ, A/B слоты) + \(plan.el2VaultVolumeName) (\(el2VaultMiB) МБ, fTPM/NVRAM)"
+                                : "WINESP (\(winEspMiB) МБ, A/B слоты)"
 
                             HStack(spacing: 2) {
                                 RoundedRectangle(cornerRadius: 6, style: .continuous)
@@ -128,18 +136,23 @@ struct DiskPartitionBarView: View {
 
                                 RoundedRectangle(cornerRadius: 6, style: .continuous)
                                     .fill(AsiTheme.stagingAmber)
-                                    .frame(width: max(16, stageW * scale))
+                                    .frame(width: max(14, stageW * scale))
                                     .help("\(plan.stagingVolumeName) (\(ByteFormat.gib(plan.stagingBytes)), сразу после macOS) — временный раздел, удалится автоматически после установки")
+
+                                RoundedRectangle(cornerRadius: 6, style: .continuous)
+                                    .fill(AsiTheme.vaultTeal)
+                                    .frame(width: max(10, bootVaultW * scale))
+                                    .help(bootVaultHelp)
 
                                 RoundedRectangle(cornerRadius: 6, style: .continuous)
                                     .fill(AsiTheme.primaryGradient)
                                     .frame(width: max(18, winW * scale))
-                                    .help("WINESP 300 МБ + WIN11 \(ByteFormat.gib(plan.win11Bytes)) + \(plan.stubOsVolumeName) \(ByteFormat.gib(plan.stubOsBytes)) APFS Stub")
+                                    .help("WIN11 \(ByteFormat.gib(plan.win11Bytes)) (4Kn NTFS) + \(plan.stubOsVolumeName) \(ByteFormat.gib(plan.stubOsBytes)) (APFS Stub)")
                             }
                         }
                         .frame(height: 28)
 
-                        // 2x2 clean legend
+                        // Clean 2-column legend reflecting WINESP (512 MiB A/B) & ASIWIN_EL2_VAULT (64 MiB fTPM/NVRAM)
                         LazyVGrid(
                             columns: [GridItem(.flexible(), alignment: .leading), GridItem(.flexible(), alignment: .leading)],
                             alignment: .leading,
@@ -148,7 +161,11 @@ struct DiskPartitionBarView: View {
                             legendDot(AsiTheme.macIndigo.opacity(0.85), "macOS занято (\(ByteFormat.gib(disk.usedBytes)))")
                             legendDot(Color.secondary.opacity(0.4), "macOS свободно (\(ByteFormat.gib(plan.macOSRemainingFreeBytes)))")
                             legendDot(AsiTheme.stagingAmber, "\(plan.stagingVolumeName) (\(ByteFormat.gib(plan.stagingBytes)) · временный)")
-                            legendDot(AsiTheme.fluentBlue, "WINESP + WIN11 (\(ByteFormat.gib(plan.win11Bytes))) + \(plan.stubOsVolumeName) 2.5 ГБ")
+                            legendDot(AsiTheme.vaultTeal, "WINESP (\(winEspMiB) МБ, A/B слоты)")
+                            if plan.el2VaultBytes > 0 {
+                                legendDot(AsiTheme.vaultTeal.opacity(0.7), "\(plan.el2VaultVolumeName) (\(el2VaultMiB) МБ, fTPM/NVRAM)")
+                            }
+                            legendDot(AsiTheme.fluentBlue, "WIN11 (\(ByteFormat.gib(plan.win11Bytes))) + \(plan.stubOsVolumeName) (\(ByteFormat.gib(plan.stubOsBytes)))")
                         }
                         .font(.system(size: 11.5))
                         .foregroundStyle(.secondary)
@@ -195,7 +212,9 @@ struct DiskPartitionBarView: View {
                     }
                 } else {
                     let stagingNeeded = controller.currentStagingBytes
-                    let minCarve = PartitionPlan.minWindowsSizeBytes + PartitionPlan.defaultWinEspBytes + stagingNeeded + PartitionPlan.defaultStubOsBytes
+                    let vaultBytes = controller.options.provisionEl2Vault ? PartitionPlan.defaultEl2VaultBytes : 0
+                    let stubBytes = PartitionPlan.recommendedStubOsBytes(forMacOSVersion: controller.hardware?.macOSVersion)
+                    let minCarve = PartitionPlan.minWindowsSizeBytes + PartitionPlan.defaultWinEspBytes + vaultBytes + stagingNeeded + stubBytes
                     let minTotal = minCarve + PartitionPlan.minMacOSFreeReserveBytes
                     let apfsPinned = (controller.selectedContainer?.effectiveFreeBytesAfterCleanup ?? 0) >= minTotal &&
                         (controller.selectedContainer?.physicalShrinkableBytes ?? minCarve) < minCarve
@@ -213,11 +232,11 @@ struct DiskPartitionBarView: View {
                                 .frame(maxWidth: 460)
                                 .textSelection(.enabled)
                         } else {
-                            Text("Требуется минимум \(ByteFormat.gib(minTotal)) свободного пространства (40 ГБ WIN11 + 300 МБ WINESP + \(ByteFormat.gib(stagingNeeded)) ASIWIN_TMP + 2.5 ГБ AsiWin Stub + 25 ГБ обязательный резерв macOS).")
+                            Text("Требуется минимум \(ByteFormat.gib(minTotal)) свободного пространства (40 ГБ WIN11 + 512 МБ WINESP (A/B слоты) + 64 МБ ASIWIN_EL2_VAULT (fTPM/NVRAM) + \(ByteFormat.gib(stagingNeeded)) ASIWIN_TMP + \(ByteFormat.gib(stubBytes)) AsiWin Stub + 25 ГБ обязательный резерв macOS).")
                                 .font(.system(size: 12.5))
                                 .foregroundStyle(.secondary)
                                 .multilineTextAlignment(.center)
-                                .frame(maxWidth: 440)
+                                .frame(maxWidth: 460)
                         }
                     }
                     .frame(maxWidth: .infinity)

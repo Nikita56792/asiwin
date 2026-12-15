@@ -28,13 +28,27 @@ struct LiveConfirmSheet: View {
             }
 
             if let plan = controller.partitionPlan {
+                let espMiB = plan.winEspBytes / SafetyPolicy.mibBytes
+                let vaultPart: String = plan.el2VaultBytes > 0
+                    ? " + \(plan.el2VaultVolumeName) \(plan.el2VaultBytes / SafetyPolicy.mibBytes) МБ (fTPM/NVRAM)"
+                    : ""
+                let cfg = controller.windowsSetupConfig
+                let layouts = cfg.keyboardLayouts.map(\.shortCode).joined(separator: ", ")
+                let passwordStatus = cfg.hasPasswordConfigured ? "пароль задан" : "без пароля"
+
                 VStack(alignment: .leading, spacing: 6) {
+                    Text("• Образ: \(controller.selectedImage?.fileName ?? "Не выбран")")
                     Text("• Целевой том: \(plan.targetVolumeName) (\(plan.apfsPhysicalStore))")
                     Text("• Сжатие APFS: \(ByteFormat.gib(plan.currentContainerBytes)) → \(ByteFormat.gib(plan.targetMacOSContainerBytes))")
-                    Text("• Новые разделы: \(plan.stagingVolumeName) \(ByteFormat.gib(plan.stagingBytes)) (ExFAT, временный) + WINESP 300 МБ (EFI) + WIN11 \(ByteFormat.gib(plan.win11Bytes)) (4Kn NTFS) + \(plan.stubOsVolumeName) \(ByteFormat.gib(plan.stubOsBytes)) (APFS Stub OS)")
+                    Text("• Новые разделы: \(plan.stagingVolumeName) \(ByteFormat.gib(plan.stagingBytes)) (ExFAT, временный) + WINESP \(espMiB) МБ (EFI, A/B слоты)\(vaultPart) + WIN11 \(ByteFormat.gib(plan.win11Bytes)) (4Kn NTFS) + \(plan.stubOsVolumeName) \(ByteFormat.gib(plan.stubOsBytes)) (APFS Stub OS)")
                     Text("• Резерв macOS: \(ByteFormat.gib(plan.macOSRemainingFreeBytes)) свободно (>= 25 ГБ); после авто-возврата \(plan.stagingVolumeName): \(ByteFormat.gib(plan.macOSFreeAfterReclaimBytes))")
+                    Divider().padding(.vertical, 2)
+                    Text("• Профиль загрузки: \(controller.bootProfile.shortTitle) (WIN_FLAGS \(controller.options.resolvedWinFlagsHex))")
+                    Text("• Учётная запись: \(cfg.username) (\(passwordStatus)) · Компьютер: \(cfg.computerName)")
+                    Text("• Локаль и раскладки: \(cfg.locale) · \(layouts.isEmpty ? "US" : layouts)")
+                    Text("• BitLocker: \(cfg.bitLockerPolicy.displayTitle)")
                 }
-                .font(.system(size: 12.5))
+                .font(.system(size: 12))
                 .padding(12)
                 .frame(maxWidth: .infinity, alignment: .leading)
                 .background(Color.primary.opacity(0.04), in: RoundedRectangle(cornerRadius: 9))
@@ -59,6 +73,6 @@ struct LiveConfirmSheet: View {
             }
         }
         .padding(24)
-        .frame(width: 460)
+        .frame(width: 520)
     }
 }

@@ -6,8 +6,9 @@ enum WizardStep: Int, CaseIterable, Identifiable {
     case welcome = 0
     case image = 1
     case disk = 2
-    case confirm = 3
-    case installing = 4
+    case configure = 3
+    case confirm = 4
+    case installing = 5
 
     var id: Int { rawValue }
 
@@ -16,6 +17,7 @@ enum WizardStep: Int, CaseIterable, Identifiable {
         case .welcome: return "Приветствие"
         case .image: return "Образ Windows"
         case .disk: return "Место на диске"
+        case .configure: return "Профиль и аккаунт"
         case .confirm: return "Подтверждение"
         case .installing: return "Установка"
         }
@@ -26,6 +28,7 @@ enum AsiTheme {
     static let fluentBlue = Color(red: 0.00, green: 0.47, blue: 0.83)
     static let fluentCyan = Color(red: 0.22, green: 0.74, blue: 0.97)
     static let macIndigo = Color(red: 0.35, green: 0.34, blue: 0.84)
+    static let vaultTeal = Color(red: 0.08, green: 0.66, blue: 0.62)
     static let success = Color(red: 0.16, green: 0.72, blue: 0.42)
     static let warning = Color(red: 0.92, green: 0.62, blue: 0.12)
     static let stagingAmber = Color(red: 0.95, green: 0.60, blue: 0.15)
@@ -155,7 +158,7 @@ struct StagingReclaimBannerView: View {
                         )
                         .font(.system(size: 12.5, weight: .semibold))
 
-                        Text("Раздел \(staging.deviceIdentifier) → возврат в APFS \(staging.apfsPhysicalStore). Разделы macOS, WINESP и WIN11 не затрагиваются.")
+                        Text("Раздел \(staging.deviceIdentifier) → возврат в APFS \(staging.apfsPhysicalStore). Разделы macOS, WINESP, ASIWIN_EL2_VAULT и WIN11 не затрагиваются.")
                             .font(.system(size: 11))
                             .foregroundStyle(.secondary)
                     }

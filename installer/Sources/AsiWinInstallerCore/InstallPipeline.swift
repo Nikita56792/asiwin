@@ -46,7 +46,7 @@ public final class InstallPipeline: @unchecked Sendable {
         logger.resetClock()
         logger.info(
             .preflight,
-            "Запуск конвейера установки AsiWin в режиме \(options.mode.rawValue) (EL2=\(options.computedEl2FlagsHex), команд: \(plannedCommands.count))"
+            "Запуск конвейера установки AsiWin в режиме \(options.mode.rawValue) (профиль=\(options.bootProfile.rawValue), WIN_FLAGS=\(options.resolvedWinFlagsHex), команд: \(plannedCommands.count))"
         )
 
         // Mandatory HASE gate: validate every planned command before executing anything
@@ -120,6 +120,13 @@ public final class InstallPipeline: @unchecked Sendable {
                 if let hw = hardware {
                     logger.trace(stage, "Host=\(hw.modelIdentifier) SoC=\(hw.socProfile.socId) RAM=\(ByteFormat.gib(hw.ramBytes)) macOS=\(hw.macOSVersion)")
                 }
+                let accountErrors = WindowsAccountValidator.validate(options.windowsSetupConfig)
+                guard accountErrors.isEmpty else {
+                    let msg = "Ошибка параметров учётной записи Windows: \(accountErrors.map(\.message).joined(separator: "; "))"
+                    logger.error(stage, msg)
+                    callbacks.onStageUpdate(stage, .failed, 0.0, msg, nil)
+                    return PipelineResult(succeeded: false, cancelled: false, errorMessage: msg)
+                }
                 if let plan = plan {
                     let reserveOK = plan.macOSRemainingFreeBytes >= PartitionPlan.minMacOSFreeReserveBytes
                     guard reserveOK else {
@@ -136,9 +143,11 @@ public final class InstallPipeline: @unchecked Sendable {
 
             case .partition:
                 if let plan = plan {
+                    let espMiB = plan.winEspBytes / SafetyPolicy.mibBytes
+                    let vaultMiB = plan.el2VaultBytes / SafetyPolicy.mibBytes
                     logger.info(
                         stage,
-                        "[DRY-RUN] План Two-Stage GPT (\(plan.targetVolumeName)): \(plan.apfsPhysicalStore) \(ByteFormat.gib(plan.currentContainerBytes)) -> \(ByteFormat.gib(plan.targetMacOSContainerBytes)) + \(plan.stagingVolumeName) \(ByteFormat.gib(plan.stagingBytes)) (\(plan.stagingFormat), сразу после macOS) + WINESP 300 МБ (EFI) + WIN11 \(ByteFormat.gib(plan.win11Bytes)) (4Kn NTFS в WinPE) + \(plan.stubOsVolumeName) \(ByteFormat.gib(plan.stubOsBytes)) (\(plan.stubOsFormat) Stub OS). После авто-возврата macOS: \(ByteFormat.gib(plan.macOSFreeAfterReclaimBytes)) свободно."
+                        "[DRY-RUN] План Two-Stage GPT (\(plan.targetVolumeName)): \(plan.apfsPhysicalStore) \(ByteFormat.gib(plan.currentContainerBytes)) -> \(ByteFormat.gib(plan.targetMacOSContainerBytes)) + \(plan.stagingVolumeName) \(ByteFormat.gib(plan.stagingBytes)) (\(plan.stagingFormat)) + WINESP \(espMiB) МБ (EFI) + \(plan.el2VaultVolumeName) \(vaultMiB) МБ (raw vault) + WIN11 \(ByteFormat.gib(plan.win11Bytes)) (4Kn NTFS в WinPE) + \(plan.stubOsVolumeName) \(ByteFormat.gib(plan.stubOsBytes)) (\(plan.stubOsFormat)). После авто-возврата macOS: \(ByteFormat.gib(plan.macOSFreeAfterReclaimBytes)) свободно."
                     )
                 }
 
@@ -146,7 +155,7 @@ public final class InstallPipeline: @unchecked Sendable {
                 if let img = image {
                     logger.info(
                         stage,
-                        "[DRY-RUN] Источник: \(img.fileName) [\(img.kind.rawValue)] sha256:\(img.sha256Prefix ?? "n/a") arm64=\(img.isARM64Verified)"
+                        "[DRY-RUN] Источник: \(img.fileName) [\(img.kind.rawValue)] sha256:\(img.sha256Prefix ?? "n/a") arm64=\(img.isARM64Verified) uiLang=\(img.detectedUILanguage ?? "unknown")"
                     )
                 }
 
@@ -172,23 +181,38 @@ public final class InstallPipeline: @unchecked Sendable {
                     }
                 }
                 if let plan = plan {
-                    // In-memory validation of ASIWIN_DEPLOY.json, StubOS SystemVersion.plist, setup_1tr.sh,
-                    // ASIWIN_INSTALL_STATE.json & LaunchAgent plist (0 disk writes in Dry-Run)
+                    // In-memory validation of ASIWIN_DEPLOY.json v3, boot.cfg, boot_slots.json, ASIVAULT header,
+                    // AsiWinHealthSvc.ps1, StubOS SystemVersion.plist, setup_1tr.sh, ASIWIN_INSTALL_STATE.json & LaunchDaemon plist
+                    // (0 disk writes in Dry-Run!)
                     let state = StagingReclaimManager.makeInstallState(hardware: hardware, plan: plan, options: options)
                     let deployManifest = Phase2DeployGenerator.makeDeployManifest(
                         hardware: hardware,
                         image: image,
                         options: options
                     )
-                    let scriptPath = StagingReclaimManager.reclaimScriptURL().path
-                    let logPath = StagingReclaimManager.reclaimLogURL().path
+                    let bootCfgSpec = BootConfigGenerator.makeBootConfigSpec(
+                        hardware: hardware,
+                        options: options,
+                        vaultGuid: Phase2DeployGenerator.placeholderVaultGuid
+                    )
+                    let bootCfgText = BootConfigGenerator.renderBootCfg(bootCfgSpec)
+                    let bootSlots = BootConfigGenerator.makeBootSlotsManifest(
+                        profile: options.bootProfile,
+                        bootBinSourceURL: assets?.bootBinPath.map { URL(fileURLWithPath: $0) }
+                    )
+                    let vaultHdr = BootConfigGenerator.renderInitialVaultHeader(
+                        socId: bootCfgSpec.socId,
+                        boardId: bootCfgSpec.boardId
+                    )
+                    let vaultOk = BootConfigGenerator.verifyVaultHeader(vaultHdr)
+                    let healthSvc = Phase2DeployGenerator.renderHealthServiceScript(manifest: deployManifest, state: state)
                     let socId = hardware?.socProfile.socId
                     let bootBinName = hardware?.socProfile.bootBinName ?? StubOSManager.bootBinName(forSocId: socId)
                     let bootMd5 = assets?.bootBinPath.flatMap { try? StubOSManager.computeBootBinDigests(at: URL(fileURLWithPath: $0)).md5 }
                     let setup1TR = StubOSManager.render1TRSetupScript(
                         bootBinName: bootBinName,
                         socId: socId,
-                        winFlagsHex: options.standaloneWinFlagsHex,
+                        winFlagsHex: options.resolvedWinFlagsHex,
                         expectedBootBinMd5: bootMd5
                     )
                     let stubSafety = StubOSManager.evaluateMacOSStubSafety(
@@ -215,25 +239,39 @@ public final class InstallPipeline: @unchecked Sendable {
                         !setup1TR.contains("-v /Volumes/WIN11") &&
                         !setup1TR.contains("shasum") &&
                         !setup1TR.contains("awk")
-                    if let _ = try? StagingReclaimManager.renderInstallStateJSON(state),
-                       let _ = try? Phase2DeployGenerator.renderDeployManifestJSON(deployManifest),
+                    let parsedCfg = BootConfigGenerator.parseBootCfg(bootCfgText)
+                    if let stateJSON = try? StagingReclaimManager.renderInstallStateJSON(state),
+                       let deployJSON = try? Phase2DeployGenerator.renderDeployManifestJSON(deployManifest),
+                       let _ = try? BootConfigGenerator.renderBootSlotsJSON(bootSlots),
+                       parsedCfg["profile"] == options.bootProfile.rawValue,
+                       vaultOk,
+                       healthSvc.contains("health_report.json"),
                        sysVerOk,
                        setup1TROk,
-                       let plistXML = try? StagingReclaimManager.renderLaunchAgentPlist(scriptPath: scriptPath, logPath: logPath),
-                       let plistData = plistXML.data(using: .utf8),
-                       let _ = try? PropertyListSerialization.propertyList(from: plistData, options: [], format: nil) as? [String: Any] {
-                        let stubModeNote = stubSafety.hollowStubAllowed ? "AsiWin APFS Stub OS" : "macOS 26+ Real 2nd macOS VG 1TR payload"
+                       let daemonXML = try? StagingReclaimManager.renderLaunchDaemonPlist(),
+                       let daemonData = daemonXML.data(using: .utf8),
+                       let _ = try? PropertyListSerialization.propertyList(from: daemonData, options: [], format: nil) as? [String: Any] {
+                        // Extra password-redaction assertion in Dry-Run
+                        let rawPwd = options.windowsSetupConfig.password.rawValue
+                        let pwdLeaked = !rawPwd.isEmpty && (deployJSON.contains(rawPwd) || stateJSON.contains(rawPwd))
+                        if pwdLeaked {
+                            let err = "Критическая ошибка безопасности: обнаружена утечка пароля в JSON-манифест!"
+                            logger.error(stage, err)
+                            callbacks.onStageUpdate(stage, .failed, 0.0, err, nil)
+                            return PipelineResult(succeeded: false, cancelled: false, errorMessage: err)
+                        }
+                        let stubModeNote = stubSafety.hollowStubAllowed ? "AsiWin APFS Stub OS" : "macOS 26+ RecoveryApp Mach-O CTXR"
                         logger.assertLog(
                             stage,
-                            "[DRY-RUN] Проверены в памяти ASIWIN_DEPLOY.json, \(stubModeNote) (/Volumes/AsiWin/setup_1tr.sh), ASIWIN_INSTALL_STATE.json и LaunchAgent \(StagingReclaimManager.launchAgentLabel).plist (0 записей на диск)."
+                            "[DRY-RUN] Проверены в памяти ASIWIN_DEPLOY.json v3, boot.cfg (\(options.bootProfile.rawValue)), boot_slots.json (A/B), ASIVAULT CRC32, AsiWinHealthSvc.ps1, \(stubModeNote), ASIWIN_INSTALL_STATE.json и LaunchDaemon \(StagingReclaimManager.launchDaemonLabel) (0 записей на диск)."
                         )
                     } else {
-                        logger.warn(stage, "[DRY-RUN] Не удалось проверить генерацию артефактов Phase-2 / StubOS в памяти.")
+                        logger.warn(stage, "[DRY-RUN] Не удалось проверить генерацию артефактов Phase-2 / StubOS / EL2 в памяти.")
                     }
                 }
 
             case .verify:
-                logger.assertLog(stage, "Dry-Run верификация: 0 записей на физический SSD, защищённые пути не затронуты.")
+                logger.assertLog(stage, "Dry-Run верификация: 0 записей на физический SSD, защищённые пути и ASIWIN_EL2_VAULT не затронуты.")
             }
 
             // Log every planned command transparently with [DRY-RUN]
@@ -295,9 +333,15 @@ public final class InstallPipeline: @unchecked Sendable {
             logger.error(.preflight, err)
             return PipelineResult(succeeded: false, cancelled: false, errorMessage: err)
         }
+        let accountErrors = WindowsAccountValidator.validate(options.windowsSetupConfig)
+        guard accountErrors.isEmpty else {
+            let err = "Отказ Live-запуска: некорректные параметры учётной записи Windows (\(accountErrors.map(\.message).joined(separator: "; ")))."
+            logger.error(.preflight, err)
+            return PipelineResult(succeeded: false, cancelled: false, errorMessage: err)
+        }
 
-        // Materialize LaunchAgent plist, reclaim helper script, Phase-2 deploy files, AsiWin Stub OS metadata,
-        // and locally extracted host vendorfw (zero redistributed Apple blobs!)
+        // Materialize LaunchDaemon/Agent plists, reclaim helper scripts, Phase-2 deploy files, boot.cfg, boot_slots.json,
+        // ASIVAULT 4096B header, AsiWin Stub OS / RecoveryApp metadata, and locally extracted host vendorfw.
         let stageMetaDir = URL(fileURLWithPath: "/tmp/asiwin-stage-meta", isDirectory: true)
         let liveIdentity = await Task.detached(priority: .utility) {
             VendorFirmwareExtractor.probeLiveIODeviceTree()
@@ -334,7 +378,7 @@ public final class InstallPipeline: @unchecked Sendable {
             )
             logger.info(
                 .stageBootStub,
-                "Подготовлены артефакты Phase-2, Stub OS (/Volumes/AsiWin/setup_1tr.sh) и авто-возврата \(plan.stagingVolumeName): \(artifacts.deployManifestURL.path), \(artifacts.launchAgentPlistURL.path)"
+                "Подготовлены артефакты Phase-2, boot.cfg, A/B слотов, ASIVAULT, Stub OS и LaunchDaemon авто-возврата \(plan.stagingVolumeName): \(artifacts.deployManifestURL.path), \(artifacts.launchDaemonPlistMetaURL.path)"
             )
         } catch {
             let err = "Не удалось подготовить артефакты Phase-2 / Stub OS / авто-очистки \(plan.stagingVolumeName): \(error.localizedDescription)"
@@ -362,7 +406,11 @@ public final class InstallPipeline: @unchecked Sendable {
             reclaimScriptPath: reclaimScriptPath,
             stagingMetaDirectory: stageMetaDir.path,
             bootBinSourcePath: bootBinPath,
-            bootBinName: bootBinName
+            bootBinName: bootBinName,
+            wimlibPath: hardware?.wimlibPath,
+            signedDriversDir: assets?.signedDriversDir,
+            macOSVersion: hardware?.macOSVersion,
+            stagingVolumeName: plan.stagingVolumeName
         )
 
         do {
@@ -381,7 +429,6 @@ public final class InstallPipeline: @unchecked Sendable {
         }
 
         defer {
-            // Persist a copy of the live install log for diagnostics before cleaning /tmp
             let logsDir = FileManager.default.homeDirectoryForCurrentUser
                 .appendingPathComponent("Library/Logs/AsiWinInstaller", isDirectory: true)
             try? FileManager.default.createDirectory(at: logsDir, withIntermediateDirectories: true)
@@ -397,9 +444,6 @@ public final class InstallPipeline: @unchecked Sendable {
 
         logger.info(.preflight, "Сформирован проверенный privileged-скрипт: \(scriptURL.path) (live-лог: \(liveLogURL.path))")
         let promptText = "AsiWin Installer требуются права администратора macOS для безопасной разметки диска и установки Windows 11 ARM64."
-        // Redirect osascript stdout/stderr to /dev/null while the script streams directly into liveLogURL:
-        // AppleScript `do shell script` buffers stdout until exit (which caused the 5% preflight freeze);
-        // tailing liveLogURL delivers real-time stage & percentage updates every 100 ms.
         let appleScript = "do shell script \"'\(scriptURL.path)' >/dev/null 2>&1\" with prompt \"\(promptText)\" with administrator privileges"
         logger.cmd(.preflight, "Запрос прав администратора macOS", command: "/usr/bin/osascript -e 'do shell script \"\(scriptURL.path)\" with administrator privileges'")
 
@@ -457,6 +501,7 @@ public final class InstallPipeline: @unchecked Sendable {
                 receivedAnyLiveLine = true
                 if isError || line.localizedCaseInsensitiveContains("error") ||
                     line.localizedCaseInsensitiveContains("failed") ||
+                    line.localizedCaseInsensitiveContains("fatal") ||
                     line.localizedCaseInsensitiveContains("safety refusal") ||
                     line.localizedCaseInsensitiveContains("no such file") ||
                     line.localizedCaseInsensitiveContains("permission denied") ||
@@ -485,7 +530,6 @@ public final class InstallPipeline: @unchecked Sendable {
         let state = LiveState()
 
         let parsePercentProgress: @Sendable (String) -> Double? = { text in
-            // Matches "( 42.00/100%)" or "(42.50/100%)" from asiwin-qcow2-raw -p / qemu-img -p
             guard let range = text.range(of: #"\(\s*(\d{1,3}(?:\.\d+)?)\s*/\s*100%\)"#, options: .regularExpression) else {
                 return nil
             }
@@ -576,7 +620,6 @@ public final class InstallPipeline: @unchecked Sendable {
             }
         }
 
-        // Real-time live-log file tailer (100 ms cadence, works regardless of osascript buffering)
         var liveLogOffset: UInt64 = 0
         var liveLogCarry = ""
         let drainLiveLog: (Bool) -> Void = { flushTail in
@@ -664,12 +707,9 @@ public final class InstallPipeline: @unchecked Sendable {
             if Task.isCancelled && !userCancelRequested {
                 userCancelRequested = true
                 if !state.hasReceivedLiveOutput() {
-                    // Still waiting on password dialog before script mutated anything — terminate immediately
                     process.terminate()
                     break
                 }
-                // Script is actively running as root: write cancel sentinel so root script stops safely
-                // and performs FULL automatic rollback (erase new slices + expand APFS back to 0)!
                 try? Data("cancel\n".utf8).write(to: cancelURL, options: .atomic)
                 cancelSignaledAt = DispatchTime.now()
                 let snap = state.snapshot()
@@ -679,12 +719,11 @@ public final class InstallPipeline: @unchecked Sendable {
             }
             if let signaled = cancelSignaledAt {
                 let waitedNs = DispatchTime.now().uptimeNanoseconds - signaled.uptimeNanoseconds
-                if waitedNs > 180_000_000_000 { // 180s hard safety cap
+                if waitedNs > 180_000_000_000 {
                     logger.warn(.partition, "Таймаут ожидания авто-отката (180 с) — принудительное завершение osascript.")
                     process.terminate()
                     break
                 }
-                // Inside a cancelled Task, Task.sleep returns immediately; sleep inside an uncancelled detached task!
                 await Task.detached(priority: .utility) {
                     try? await Task.sleep(nanoseconds: 150_000_000)
                 }.value
@@ -697,7 +736,6 @@ public final class InstallPipeline: @unchecked Sendable {
         outPipe.fileHandleForReading.readabilityHandler = nil
         errPipe.fileHandleForReading.readabilityHandler = nil
 
-        // Final synchronous drain of liveLogURL + pipes so no trailing rollback/error lines are ever missed
         drainLiveLog(true)
         let remOut = outPipe.fileHandleForReading.readDataToEndOfFile()
         if !remOut.isEmpty {
@@ -752,6 +790,36 @@ public final class InstallPipeline: @unchecked Sendable {
         }
     }
 
+    // MARK: - Privileged Bash Script Generator (Dynamic Slice Resolution, Deterministic Mount Wait, Fail-Closed GPT GUIDs, Case-Insensitive ISO WinPE Staging)
+
+    private static func renderCommandForShell(_ cmd: PlannedCommand) -> String {
+        let renderToken: (String) -> String = { arg in
+            if arg == SafetyPolicy.dynamicTmpSliceToken {
+                return "\"${ASIWIN_TMP_DEV}\""
+            }
+            if arg == SafetyPolicy.dynamicWinEspSliceToken {
+                return "\"${ASIWIN_WINESP_DEV}\""
+            }
+            if arg == SafetyPolicy.dynamicEl2VaultSliceToken {
+                return "\"${ASIWIN_VAULT_DEV}\""
+            }
+            if arg == SafetyPolicy.dynamicWin11SliceToken {
+                return "\"${ASIWIN_WIN11_DEV}\""
+            }
+            if arg == SafetyPolicy.dynamicWin11RawDeviceToken {
+                return "\"/dev/r${ASIWIN_WIN11_DEV}\""
+            }
+            if arg == "of=\(SafetyPolicy.dynamicWin11RawDeviceToken)" {
+                return "\"of=/dev/r${ASIWIN_WIN11_DEV}\""
+            }
+            if arg.contains(" ") || arg.contains("'") || arg.contains("\"") || arg.contains("$") {
+                return "'\(arg.replacingOccurrences(of: "'", with: "'\\''"))'"
+            }
+            return arg
+        }
+        return ([cmd.executable] + cmd.arguments).map(renderToken).joined(separator: " ")
+    }
+
     public static func renderPrivilegedScript(
         plannedCommands: [PlannedCommand],
         options: InstallOptions,
@@ -763,18 +831,30 @@ public final class InstallPipeline: @unchecked Sendable {
         reclaimScriptPath: String? = nil,
         stagingMetaDirectory: String = "/tmp/asiwin-stage-meta",
         bootBinSourcePath: String? = nil,
-        bootBinName: String = "asiwin-t8112-boot.bin"
+        bootBinName: String = "asiwin-t8112-boot.bin",
+        wimlibPath: String? = nil,
+        signedDriversDir: String? = nil,
+        macOSVersion: String? = nil,
+        stagingVolumeName: String = PartitionPlan.stagingVolumeName
     ) -> String {
         let shQuote: (String) -> String = { raw in
             "'\(raw.replacingOccurrences(of: "'", with: "'\\''"))'"
         }
         let targetUid = "\(getuid())"
+        let targetDisk = physicalDisk ?? "disk0"
+        let hollowStubBlocked = StubOSManager.isHollowStubBlocked(macOSVersion: macOSVersion ?? "15.2")
+        let hasVaultAddCommand = plannedCommands.contains {
+            $0.executable == "/usr/sbin/diskutil" &&
+            $0.arguments.first == "addPartition" &&
+            $0.arguments.contains("%\(PartitionPlan.el2VaultGptTypeGuid)%")
+        }
+        let requireVaultGuid = options.provisionEl2Vault && hasVaultAddCommand
 
         var lines: [String] = [
             "#!/bin/bash",
             "set -euo pipefail",
             "exec </dev/null",
-            "# AsiWin Installer Live Execution Script (EL2=\(options.computedEl2FlagsHex), WIN_FLAGS=\(options.standaloneWinFlagsHex))"
+            "# AsiWin Installer Live Execution Script (PROFILE=\(options.bootProfile.rawValue), WIN_FLAGS=\(options.resolvedWinFlagsHex))"
         ]
         if let logPath = liveLogPath, !logPath.isEmpty {
             lines.append("exec >> \(shQuote(logPath)) 2>&1")
@@ -784,56 +864,209 @@ public final class InstallPipeline: @unchecked Sendable {
         lines.append("STAGE_META_DIR=\(shQuote(stagingMetaDirectory))")
         lines.append("BOOT_BIN_SRC=\(shQuote(bootBinSourcePath ?? ""))")
         lines.append("BOOT_BIN_NAME=\(shQuote(bootBinName))")
+        lines.append("WIMLIB_BIN=\(shQuote(wimlibPath ?? ""))")
+        lines.append("SIGNED_DRIVERS_DIR=\(shQuote(signedDriversDir ?? ""))")
+        lines.append("STAGING_VOL_NAME=\(shQuote(stagingVolumeName))")
+        lines.append("PROVISION_EL2_VAULT=\(requireVaultGuid ? "1" : "0")")
+        lines.append("HOLLOW_STUB_BLOCKED=\(hollowStubBlocked ? "1" : "0")")
+        lines.append("LAUNCH_DAEMON_PLIST=\(shQuote(StagingReclaimManager.launchDaemonPlistPath))")
+        lines.append("PRIV_RECLAIM_SCRIPT=\(shQuote(StagingReclaimManager.privilegedReclaimScriptPath))")
+        lines.append("USER_RECLAIM_SCRIPT=\(shQuote(reclaimScriptPath ?? ""))")
         lines.append("export ASIWIN_CONFIRM_REAL_MACOS_VG=\(options.confirmRealMacOSVolumeGroup ? "1" : "0")")
+        lines.append("ASIWIN_TMP_DEV=\"\"")
+        lines.append("ASIWIN_WINESP_DEV=\"\"")
+        lines.append("ASIWIN_VAULT_DEV=\"\"")
+        lines.append("ASIWIN_WIN11_DEV=\"\"")
+        lines.append("ASIWIN_STUB_DEV=\"\"")
         lines.append("")
-        lines.append("# Helper: format newly created GPT EFI System Partition (C12A7328-...) as FAT32 WINESP & mount /Volumes/WINESP")
-        lines.append("asiwin_format_and_mount_winesp() {")
+        lines.append("# Helper: deterministic wait for diskarbitrationd mount (eliminates async mount races!)")
+        lines.append("asiwin_wait_mount() {")
+        lines.append("  local dev=\"$1\"")
+        lines.append("  local expected_mp=\"${2:-}\"")
+        lines.append("  local max_tries=\"${3:-80}\"")
+        lines.append("  local i cur_mp")
+        lines.append("  for ((i=0; i<max_tries; i++)); do")
+        lines.append("    if [[ -n \"$expected_mp\" && -d \"$expected_mp\" ]]; then")
+        lines.append("      cur_mp=\"$(/usr/sbin/diskutil info \"$expected_mp\" 2>/dev/null | /usr/bin/awk -F':' '/Mount Point:/ {sub(/^[ \\t]+/, \"\", $2); print $2; exit}')\"")
+        lines.append("      if [[ \"$cur_mp\" == \"$expected_mp\" ]]; then")
+        lines.append("        return 0")
+        lines.append("      fi")
+        lines.append("    fi")
+        lines.append("    if [[ -n \"$dev\" ]]; then")
+        lines.append("      cur_mp=\"$(/usr/sbin/diskutil info \"$dev\" 2>/dev/null | /usr/bin/awk -F':' '/Mount Point:/ {sub(/^[ \\t]+/, \"\", $2); print $2; exit}')\"")
+        lines.append("      if [[ -n \"$cur_mp\" && -d \"$cur_mp\" ]]; then")
+        lines.append("        if [[ -z \"$expected_mp\" || \"$cur_mp\" == \"$expected_mp\" ]]; then")
+        lines.append("          return 0")
+        lines.append("        fi")
+        lines.append("      fi")
+        lines.append("      if (( i % 8 == 4 )); then")
+        lines.append("        /usr/sbin/diskutil mount \"$dev\" >/dev/null 2>&1 || true")
+        lines.append("      fi")
+        lines.append("    fi")
+        lines.append("    sleep 0.25")
+        lines.append("  done")
+        lines.append("  echo \"[MOUNT] FATAL: Timed out waiting for ${dev:-volume} to mount at ${expected_mp:-any mountpoint}.\" >&2")
+        lines.append("  return 1")
+        lines.append("}")
+        lines.append("")
+        lines.append("# Helper: resolve newly created GPT slice dynamically after diskutil addPartition (zero hardcoded slice numbers!)")
+        lines.append("asiwin_resolve_new_slice() {")
         lines.append("  local disk=\"$1\"")
         lines.append("  local prev_slices=\"$2\"")
-        lines.append("  local all_now slice info_txt ptype winesp_slice=\"\"")
+        lines.append("  local all_now slice found=\"\"")
         lines.append("  all_now=\"$(/usr/sbin/diskutil list \"$disk\" | /usr/bin/awk '/disk[0-9]+s[0-9]+$/ {print $NF}')\"")
         lines.append("  while IFS= read -r slice; do")
         lines.append("    [[ -z \"$slice\" ]] && continue")
         lines.append("    case \"$prev_slices\" in")
         lines.append("      *\" $slice \"*) continue ;;")
         lines.append("    esac")
-        lines.append("    info_txt=\"$(/usr/sbin/diskutil info \"$slice\" 2>/dev/null || true)\"")
-        lines.append("    ptype=\"$(printf '%s\\n' \"$info_txt\" | /usr/bin/awk -F':' '/Partition Type:/ {sub(/^[ \\t]+/, \"\", $2); print toupper($2); exit}')\"")
-        lines.append("    if [[ \"$ptype\" == \"EFI\" ]]; then")
-        lines.append("      winesp_slice=\"$slice\"")
-        lines.append("      break")
-        lines.append("    fi")
+        lines.append("    found=\"$slice\"")
+        lines.append("    break")
         lines.append("  done <<< \"$all_now\"")
+        lines.append("  if [[ -z \"$found\" ]]; then")
+        lines.append("    echo \"[SLICE] FATAL: Could not detect newly created partition slice on $disk.\" >&2")
+        lines.append("    return 1")
+        lines.append("  fi")
+        lines.append("  printf '%s' \"$found\"")
+        lines.append("}")
+        lines.append("")
+        lines.append("# Helper: format newly created GPT EFI System Partition (C12A7328-...) as FAT32 WINESP & deterministically mount /Volumes/WINESP")
+        lines.append("asiwin_format_and_mount_winesp() {")
+        lines.append("  local winesp_slice=\"$1\"")
         lines.append("  if [[ -z \"$winesp_slice\" ]]; then")
-        lines.append("    echo \"[WINESP] Could not locate newly created EFI partition on $disk.\" >&2")
+        lines.append("    echo \"[WINESP] FATAL: Empty WINESP slice identifier.\" >&2")
         lines.append("    return 1")
         lines.append("  fi")
         lines.append("  /usr/sbin/diskutil unmount force \"$winesp_slice\" >/dev/null 2>&1 || true")
         lines.append("  /sbin/newfs_msdos -F 32 -v WINESP \"/dev/r${winesp_slice}\"")
-        lines.append("  /usr/sbin/diskutil mount \"$winesp_slice\"")
+        lines.append("  /usr/sbin/diskutil mount \"$winesp_slice\" >/dev/null 2>&1 || true")
+        lines.append("  asiwin_wait_mount \"$winesp_slice\" \"/Volumes/WINESP\" 80")
         lines.append("  echo \"[WINESP] Formatted GPT EFI partition $winesp_slice as FAT32 WINESP and mounted /Volumes/WINESP.\"")
         lines.append("}")
         lines.append("")
-        lines.append("# Helper: patch live GPT Unique Partition GUIDs into ASIWIN_DEPLOY.json, asiwin_phase2_deploy.cmd & ASIWIN_INSTALL_STATE.json (ZERO python3!)")
+        lines.append("# Helper: initialize 4096-byte ASIVAULT v1 header (magic + IEEE CRC32 + zeroed ping-pong epochs) onto raw ASIWIN_EL2_VAULT slice")
+        lines.append("asiwin_init_el2_vault() {")
+        lines.append("  local vault_slice=\"$1\"")
+        lines.append("  local header_bin=\"$2\"")
+        lines.append("  if [[ -z \"$vault_slice\" || ! -f \"$header_bin\" ]]; then")
+        lines.append("    echo \"[VAULT] FATAL: Missing vault slice ($vault_slice) or header image ($header_bin).\" >&2")
+        lines.append("    return 1")
+        lines.append("  fi")
+        lines.append("  /usr/sbin/diskutil unmount force \"$vault_slice\" >/dev/null 2>&1 || true")
+        lines.append("  /bin/dd if=\"$header_bin\" of=\"/dev/r${vault_slice}\" bs=4096 count=1 conv=sync")
+        lines.append("  echo \"[VAULT] Initialized 4096B ASIVAULT header on /dev/r${vault_slice} (raw, unmounted).\"")
+        lines.append("}")
+        lines.append("")
+        lines.append("# Helper: case-insensitive ISO WinPE + BCD + boot.sdi (dual path) + install.{wim,esd} staging")
+        lines.append("asiwin_stage_iso_winpe_files() {")
+        lines.append("  local iso_root=\"/Volumes/ASIWIN_ISO\"")
+        lines.append("  local esp_root=\"/Volumes/WINESP\"")
+        lines.append("  local stage_root=\"/Volumes/${STAGING_VOL_NAME}/AsiWinStaging\"")
+        lines.append("  local bootaa64_src bootsdi_src bcd_src bootwim_src install_src install_name")
+        lines.append("  bootaa64_src=\"$(/usr/bin/find \"$iso_root\" -iname 'bootaa64.efi' -type f 2>/dev/null | /usr/bin/head -n 1)\"")
+        lines.append("  bootsdi_src=\"$(/usr/bin/find \"$iso_root\" -iname 'boot.sdi' -type f 2>/dev/null | /usr/bin/head -n 1)\"")
+        lines.append("  bcd_src=\"$(/usr/bin/find \"$iso_root\" -ipath '*/efi/microsoft/boot/bcd' -type f 2>/dev/null | /usr/bin/head -n 1)\"")
+        lines.append("  bootwim_src=\"$(/usr/bin/find \"$iso_root\" -iname 'boot.wim' -type f 2>/dev/null | /usr/bin/head -n 1)\"")
+        lines.append("  install_src=\"$(/usr/bin/find \"$iso_root\" -iname 'install.wim' -type f 2>/dev/null | /usr/bin/head -n 1)\"")
+        lines.append("  install_name=\"install.wim\"")
+        lines.append("  if [[ -z \"$install_src\" ]]; then")
+        lines.append("    install_src=\"$(/usr/bin/find \"$iso_root\" -iname 'install.esd' -type f 2>/dev/null | /usr/bin/head -n 1)\"")
+        lines.append("    install_name=\"install.esd\"")
+        lines.append("  fi")
+        lines.append("  if [[ -z \"$bootaa64_src\" || -z \"$bootsdi_src\" || -z \"$bootwim_src\" || -z \"$install_src\" ]]; then")
+        lines.append("    echo \"[ISO] FATAL: Required ARM64 ISO files missing (bootaa64=${bootaa64_src:-?} boot.sdi=${bootsdi_src:-?} boot.wim=${bootwim_src:-?} install=${install_src:-?}).\" >&2")
+        lines.append("    return 1")
+        lines.append("  fi")
+        lines.append("  /bin/cp \"$bootaa64_src\" \"$esp_root/EFI/Boot/bootaa64.efi\"")
+        lines.append("  # Copy boot.sdi to BOTH \\boot\\boot.sdi (ISO BCD default) AND \\EFI\\Microsoft\\Boot\\boot.sdi (AsiWin Rescue BCD)")
+        lines.append("  /bin/cp \"$bootsdi_src\" \"$esp_root/boot/boot.sdi\"")
+        lines.append("  /bin/cp \"$bootsdi_src\" \"$esp_root/EFI/Microsoft/Boot/boot.sdi\"")
+        lines.append("  if [[ -n \"$bcd_src\" ]]; then")
+        lines.append("    /bin/cp \"$bcd_src\" \"$esp_root/EFI/Microsoft/Boot/BCD\"")
+        lines.append("  fi")
+        lines.append("  /bin/cp \"$bootwim_src\" \"$esp_root/sources/boot.wim\"")
+        lines.append("  /bin/cp \"$install_src\" \"$stage_root/sources/$install_name\"")
+        lines.append("  if [[ \"$install_name\" == \"install.esd\" ]]; then")
+        lines.append("    for f in \"$STAGE_META_DIR/\(Phase2DeployGenerator.deployManifestFileName)\" \"$STAGE_META_DIR/\(Phase2DeployGenerator.phase2CmdScriptFileName)\"; do")
+        lines.append("      [[ -f \"$f\" ]] && /usr/bin/sed -i '' 's/install\\.wim/install.esd/g' \"$f\"")
+        lines.append("    done")
+        lines.append("  fi")
+        lines.append("  # Optional WinPE boot.wim customization (inject startnet.cmd + core drivers + test cert when wimlib-imagex is installed)")
+        lines.append("  if [[ -n \"$WIMLIB_BIN\" && -x \"$WIMLIB_BIN\" ]]; then")
+        lines.append("    local update_cmds=\"/tmp/asiwin-wim-update-$$.txt\"")
+        lines.append("    : > \"$update_cmds\"")
+        lines.append("    if [[ -f \"$STAGE_META_DIR/\(Phase2DeployGenerator.startnetCmdFileName)\" ]]; then")
+        lines.append("      printf 'add %s /Windows/System32/startnet.cmd\\n' \"$STAGE_META_DIR/\(Phase2DeployGenerator.startnetCmdFileName)\" >> \"$update_cmds\"")
+        lines.append("    fi")
+        lines.append("    if [[ -n \"$SIGNED_DRIVERS_DIR\" && -d \"$SIGNED_DRIVERS_DIR\" ]]; then")
+        lines.append("      for drv in AppleAns AppleInput MsHidKmdf; do")
+        lines.append("        if [[ -d \"$SIGNED_DRIVERS_DIR/$drv\" ]]; then")
+        lines.append("          printf 'add %s /AsiWin/Drivers/%s\\n' \"$SIGNED_DRIVERS_DIR/$drv\" \"$drv\" >> \"$update_cmds\"")
+        lines.append("        fi")
+        lines.append("      done")
+        lines.append("      if [[ -f \"$SIGNED_DRIVERS_DIR/AsiWinTestCert.cer\" ]]; then")
+        lines.append("        printf 'add %s /AsiWin/AsiWinTestCert.cer\\n' \"$SIGNED_DRIVERS_DIR/AsiWinTestCert.cer\" >> \"$update_cmds\"")
+        lines.append("      fi")
+        lines.append("    fi")
+        lines.append("    if [[ -s \"$update_cmds\" ]]; then")
+        lines.append("      \"$WIMLIB_BIN\" update \"$esp_root/sources/boot.wim\" 2 < \"$update_cmds\" || echo \"[ISO] WARN: wimlib boot.wim index 2 customization returned non-zero (continuing).\"")
+        lines.append("    fi")
+        lines.append("    /bin/rm -f \"$update_cmds\"")
+        lines.append("  fi")
+        lines.append("  echo \"[ISO] Staged WinPE + BCD + dual boot.sdi + $install_name cleanly.\"")
+        lines.append("}")
+        lines.append("")
+        lines.append("# Helper: validate UUID format (fail-closed!)")
+        lines.append("asiwin_is_valid_uuid() {")
+        lines.append("  [[ \"$1\" =~ ^[0-9A-F]{8}-[0-9A-F]{4}-[0-9A-F]{4}-[0-9A-F]{4}-[0-9A-F]{12}$ ]]")
+        lines.append("}")
+        lines.append("")
+        lines.append("# Helper: FAIL-CLOSED capture & patch of live GPT Unique Partition GUIDs into ALL manifests, boot.cfg, HealthSvc & reclaim scripts (ZERO python3!)")
         lines.append("asiwin_capture_and_patch_gpt_guids() {")
         lines.append("  local meta_dir=\"$1\"")
-        lines.append("  local guid_tmp guid_esp guid_win11 guid_stub stub_phys")
-        lines.append("  guid_tmp=\"$(/usr/sbin/diskutil info /Volumes/ASIWIN_TMP 2>/dev/null | /usr/bin/awk -F':' '/Disk \\/ Partition UUID:/ {sub(/^[ \\t]+/, \"\", $2); print toupper($2); exit}')\"")
-        lines.append("  guid_esp=\"$(/usr/sbin/diskutil info /Volumes/WINESP 2>/dev/null | /usr/bin/awk -F':' '/Disk \\/ Partition UUID:/ {sub(/^[ \\t]+/, \"\", $2); print toupper($2); exit}')\"")
-        lines.append("  guid_win11=\"$(/usr/sbin/diskutil info /Volumes/WIN11 2>/dev/null | /usr/bin/awk -F':' '/Disk \\/ Partition UUID:/ {sub(/^[ \\t]+/, \"\", $2); print toupper($2); exit}')\"")
-        lines.append("  stub_phys=\"$(/usr/sbin/diskutil info /Volumes/AsiWin 2>/dev/null | /usr/bin/awk -F':' '/APFS Physical Store:/ {sub(/^[ \\t]+/, \"\", $2); print $2; exit}')\"")
-        lines.append("  guid_stub=\"\"")
-        lines.append("  if [[ -n \"$stub_phys\" ]]; then")
-        lines.append("    guid_stub=\"$(/usr/sbin/diskutil info \"$stub_phys\" 2>/dev/null | /usr/bin/awk -F':' '/Disk \\/ Partition UUID:/ {sub(/^[ \\t]+/, \"\", $2); print toupper($2); exit}')\"")
+        lines.append("  local guid_tmp guid_esp guid_vault guid_win11 guid_stub stub_phys")
+        lines.append("  guid_tmp=\"$(/usr/sbin/diskutil info \"${ASIWIN_TMP_DEV:-/Volumes/${STAGING_VOL_NAME}}\" 2>/dev/null | /usr/bin/awk -F':' '/Disk \\/ Partition UUID:/ {sub(/^[ \\t]+/, \"\", $2); print toupper($2); exit}')\"")
+        lines.append("  guid_esp=\"$(/usr/sbin/diskutil info \"${ASIWIN_WINESP_DEV:-/Volumes/WINESP}\" 2>/dev/null | /usr/bin/awk -F':' '/Disk \\/ Partition UUID:/ {sub(/^[ \\t]+/, \"\", $2); print toupper($2); exit}')\"")
+        lines.append("  guid_win11=\"$(/usr/sbin/diskutil info \"${ASIWIN_WIN11_DEV:-/Volumes/WIN11}\" 2>/dev/null | /usr/bin/awk -F':' '/Disk \\/ Partition UUID:/ {sub(/^[ \\t]+/, \"\", $2); print toupper($2); exit}')\"")
+        lines.append("  guid_vault=\"\"")
+        lines.append("  if [[ -n \"$ASIWIN_VAULT_DEV\" ]]; then")
+        lines.append("    guid_vault=\"$(/usr/sbin/diskutil info \"$ASIWIN_VAULT_DEV\" 2>/dev/null | /usr/bin/awk -F':' '/Disk \\/ Partition UUID:/ {sub(/^[ \\t]+/, \"\", $2); print toupper($2); exit}')\"")
         lines.append("  fi")
-        lines.append("  for f in \"$meta_dir/\(Phase2DeployGenerator.deployManifestFileName)\" \"$meta_dir/\(Phase2DeployGenerator.phase2CmdScriptFileName)\" \"$meta_dir/\(StagingReclaimManager.installStateFileName)\"; do")
-        lines.append("    [[ -f \"$f\" ]] || continue")
-        lines.append("    [[ -n \"$guid_win11\" ]] && /usr/bin/sed -i '' \"s/\(Phase2DeployGenerator.placeholderWin11Guid)/$guid_win11/g\" \"$f\"")
-        lines.append("    [[ -n \"$guid_esp\" ]]   && /usr/bin/sed -i '' \"s/\(Phase2DeployGenerator.placeholderWinEspGuid)/$guid_esp/g\" \"$f\"")
-        lines.append("    [[ -n \"$guid_tmp\" ]]   && /usr/bin/sed -i '' \"s/\(Phase2DeployGenerator.placeholderStagingGuid)/$guid_tmp/g\" \"$f\"")
+        lines.append("  guid_stub=\"\"")
+        lines.append("  if [[ -n \"$ASIWIN_STUB_DEV\" ]]; then")
+        lines.append("    guid_stub=\"$(/usr/sbin/diskutil info \"$ASIWIN_STUB_DEV\" 2>/dev/null | /usr/bin/awk -F':' '/Disk \\/ Partition UUID:/ {sub(/^[ \\t]+/, \"\", $2); print toupper($2); exit}')\"")
+        lines.append("  elif [[ -d \"/Volumes/AsiWin\" ]]; then")
+        lines.append("    stub_phys=\"$(/usr/sbin/diskutil info /Volumes/AsiWin 2>/dev/null | /usr/bin/awk -F':' '/APFS Physical Store:/ {sub(/^[ \\t]+/, \"\", $2); print $2; exit}')\"")
+        lines.append("    if [[ -n \"$stub_phys\" ]]; then")
+        lines.append("      guid_stub=\"$(/usr/sbin/diskutil info \"$stub_phys\" 2>/dev/null | /usr/bin/awk -F':' '/Disk \\/ Partition UUID:/ {sub(/^[ \\t]+/, \"\", $2); print toupper($2); exit}')\"")
+        lines.append("    fi")
+        lines.append("  fi")
+        lines.append("  # FAIL CLOSED if any required GPT Unique Partition GUID is empty or malformed!")
+        lines.append("  if ! asiwin_is_valid_uuid \"$guid_tmp\" || ! asiwin_is_valid_uuid \"$guid_esp\" || ! asiwin_is_valid_uuid \"$guid_win11\"; then")
+        lines.append("    echo \"[GPT-GUID] FATAL: Fail-closed abort — invalid or missing GPT GUIDs (TMP=${guid_tmp:-EMPTY} ESP=${guid_esp:-EMPTY} WIN11=${guid_win11:-EMPTY}).\" >&2")
+        lines.append("    return 1")
+        lines.append("  fi")
+        lines.append("  if [[ \"$PROVISION_EL2_VAULT\" -eq 1 ]] && ! asiwin_is_valid_uuid \"$guid_vault\"; then")
+        lines.append("    echo \"[GPT-GUID] FATAL: Fail-closed abort — missing ASIWIN_EL2_VAULT GPT GUID (VAULT=${guid_vault:-EMPTY}).\" >&2")
+        lines.append("    return 1")
+        lines.append("  fi")
+        lines.append("  for f in \\")
+        lines.append("    \"$meta_dir/\(Phase2DeployGenerator.deployManifestFileName)\" \\")
+        lines.append("    \"$meta_dir/\(Phase2DeployGenerator.phase2CmdScriptFileName)\" \\")
+        lines.append("    \"$meta_dir/\(Phase2DeployGenerator.healthServiceScriptFileName)\" \\")
+        lines.append("    \"$meta_dir/\(StagingReclaimManager.installStateFileName)\" \\")
+        lines.append("    \"$meta_dir/\(BootConfigGenerator.bootCfgFileName)\" \\")
+        lines.append("    \"$meta_dir/recovery/\(StubOSManager.recoveryInstallConfigFileName)\" \\")
+        lines.append("    \"$meta_dir/\(StagingReclaimManager.reclaimScriptFileName)\" \\")
+        lines.append("    \"$USER_RECLAIM_SCRIPT\"; do")
+        lines.append("    [[ -n \"$f\" && -f \"$f\" ]] || continue")
+        lines.append("    /usr/bin/sed -i '' \"s/\(Phase2DeployGenerator.placeholderWin11Guid)/$guid_win11/g\" \"$f\"")
+        lines.append("    /usr/bin/sed -i '' \"s/\(Phase2DeployGenerator.placeholderWinEspGuid)/$guid_esp/g\" \"$f\"")
+        lines.append("    /usr/bin/sed -i '' \"s/\(Phase2DeployGenerator.placeholderStagingGuid)/$guid_tmp/g\" \"$f\"")
+        lines.append("    [[ -n \"$guid_vault\" ]] && /usr/bin/sed -i '' \"s/\(Phase2DeployGenerator.placeholderVaultGuid)/$guid_vault/g\" \"$f\"")
         lines.append("    [[ -n \"$guid_stub\" ]]  && /usr/bin/sed -i '' \"s/\(Phase2DeployGenerator.placeholderStubGuid)/$guid_stub/g\" \"$f\"")
         lines.append("  done")
-        lines.append("  echo \"[GPT-GUID] Captured live GUIDs: TMP=${guid_tmp:-?} ESP=${guid_esp:-?} WIN11=${guid_win11:-?} STUB=${guid_stub:-?}\"")
+        lines.append("  echo \"[GPT-GUID] Verified & patched live GUIDs: TMP=$guid_tmp ESP=$guid_esp VAULT=${guid_vault:-NONE} WIN11=$guid_win11 STUB=${guid_stub:-NONE}\"")
         lines.append("}")
         lines.append("")
         lines.append(StubOSManager.renderProvisioningShellFunction())
@@ -865,12 +1098,16 @@ public final class InstallPipeline: @unchecked Sendable {
             lines.append("  fi")
             lines.append("}")
             lines.append("")
-            lines.append("# Snapshot pre-existing partition slices BEFORE Stage 2 using ONLY built-in macOS tools (ZERO python3/Xcode CLT!)")
+            lines.append("# Snapshot pre-existing partition slices BEFORE Stage 2 using ONLY built-in macOS tools")
             lines.append("PRE_EXISTING_SLICES=\" $(/usr/sbin/diskutil list \"$PHYSICAL_DISK\" | /usr/bin/awk '/disk[0-9]+s[0-9]+$/ {print $NF}' | /usr/bin/tr '\\n' ' ') \"")
             lines.append("")
             lines.append("asiwin_rollback_on_abort() {")
             lines.append("  local exit_rc=$?")
             lines.append("  trap - EXIT INT TERM HUP")
+            lines.append("  # Always detach /Volumes/ASIWIN_ISO if still mounted on abort/failure!")
+            lines.append("  if [[ -d \"/Volumes/ASIWIN_ISO\" ]]; then")
+            lines.append("    /usr/bin/hdiutil detach -force \"/Volumes/ASIWIN_ISO\" >/dev/null 2>&1 || true")
+            lines.append("  fi")
             lines.append("  if [[ \"$INSTALL_SUCCEEDED\" -eq 1 || \"$ROLLBACK_DONE\" -eq 1 ]]; then")
             lines.append("    exit \"$exit_rc\"")
             lines.append("  fi")
@@ -893,10 +1130,16 @@ public final class InstallPipeline: @unchecked Sendable {
             lines.append("      INFO_TXT=\"$(/usr/sbin/diskutil info \"$slice\" 2>/dev/null || true)\"")
             lines.append("      PART_TYPE=\"$(printf '%s\\n' \"$INFO_TXT\" | /usr/bin/awk -F':' '/Partition Type:/ {sub(/^[ \\t]+/, \"\", $2); print tolower($2); exit}')\"")
             lines.append("      VOL_NAME=\"$(printf '%s\\n' \"$INFO_TXT\" | /usr/bin/awk -F':' '/Volume Name:/ {sub(/^[ \\t]+/, \"\", $2); print toupper($2); exit}')\"")
-            lines.append("      # Never touch Recovery / Apple_Boot / HFS or ANY pre-existing APFS/EFI partition!")
+            lines.append("      # Never touch Recovery / Apple_Boot / HFS, pre-existing APFS/EFI, or pre-existing ASIWIN_EL2_VAULT!")
             lines.append("      case \"$PART_TYPE\" in")
             lines.append("        *recovery*|*apple_boot*|*apple_hfs*) continue ;;")
+            lines.append("        *\(PartitionPlan.el2VaultGptTypeGuid.lowercased())*)")
+            lines.append("          if [[ \"$IS_NEW\" -ne 1 ]]; then continue; fi")
+            lines.append("          ;;")
             lines.append("      esac")
+            lines.append("      if [[ \"$VOL_NAME\" == \"\(PartitionPlan.el2VaultVolumeName)\" && \"$IS_NEW\" -ne 1 ]]; then")
+            lines.append("        continue")
+            lines.append("      fi")
             lines.append("      if [[ \"$PART_TYPE\" == *apfs* ]]; then")
             lines.append("        if [[ \"$IS_NEW\" -eq 1 ]]; then")
             lines.append("          echo \"[ROLLBACK] Удаление нового APFS Stub OS контейнера на $slice...\"")
@@ -920,6 +1163,13 @@ public final class InstallPipeline: @unchecked Sendable {
             lines.append("    done <<< \"$ALL_SLICES\"")
             lines.append("    echo \"[ROLLBACK] Расширение APFS контейнера $APFS_STORE обратно до 100%...\"")
             lines.append("    asiwin_expand_apfs_if_possible \"$APFS_STORE\" || true")
+            lines.append("    if [[ -f \"$LAUNCH_DAEMON_PLIST\" ]]; then")
+            lines.append("      /bin/launchctl bootout system \"$LAUNCH_DAEMON_PLIST\" >/dev/null 2>&1 || true")
+            lines.append("      /bin/rm -f \"$LAUNCH_DAEMON_PLIST\" || true")
+            lines.append("    fi")
+            lines.append("    if [[ -f \"$PRIV_RECLAIM_SCRIPT\" ]]; then")
+            lines.append("      /bin/rm -f \"$PRIV_RECLAIM_SCRIPT\" || true")
+            lines.append("    fi")
             lines.append("    if [[ -n \"$LAUNCH_AGENT_PLIST\" && -f \"$LAUNCH_AGENT_PLIST\" ]]; then")
             lines.append("      /bin/launchctl bootout \"gui/$TARGET_UID\" \"$LAUNCH_AGENT_PLIST\" >/dev/null 2>&1 || true")
             lines.append("      /bin/rm -f \"$LAUNCH_AGENT_PLIST\" || true")
@@ -978,13 +1228,27 @@ public final class InstallPipeline: @unchecked Sendable {
                 lines.append("MUTATED_DISK=1")
             }
             for cmd in cmds {
-                let isWinEspRawEfiAdd = (cmd.executable == "/usr/sbin/diskutil" &&
-                    cmd.arguments.first == "addPartition" &&
-                    cmd.arguments.contains("%\(PartitionPlan.winEspGptTypeGuid)%"))
-                if isWinEspRawEfiAdd {
-                    let targetDisk = physicalDisk ?? "disk0"
-                    lines.append("WINESP_PREV_SLICES=\" $(/usr/sbin/diskutil list \(shQuote(targetDisk)) | /usr/bin/awk '/disk[0-9]+s[0-9]+$/ {print $NF}' | /usr/bin/tr '\\n' ' ') \"")
+                let isAddPartition = (cmd.executable == "/usr/sbin/diskutil" && cmd.arguments.first == "addPartition")
+                let isTmpAdd = isAddPartition && cmd.arguments.contains(stagingVolumeName)
+                let isWinEspRawEfiAdd = isAddPartition && cmd.arguments.contains("%\(PartitionPlan.winEspGptTypeGuid)%")
+                let isVaultAdd = isAddPartition && cmd.arguments.contains("%\(PartitionPlan.el2VaultGptTypeGuid)%")
+                let isWin11Add = isAddPartition && cmd.arguments.contains("WIN11")
+                let isStubAdd = isAddPartition && cmd.arguments.contains(PartitionPlan.stubOsVolumeName)
+                let isIsoDetach = (cmd.executable == "/usr/bin/hdiutil" && cmd.arguments.first == "detach" && cmd.arguments.contains("/Volumes/ASIWIN_ISO"))
+
+                // Right BEFORE detaching /Volumes/ASIWIN_ISO, execute case-insensitive WinPE/BCD/boot.sdi/install.{wim,esd} staging!
+                if isIsoDetach {
+                    if enableAutoRollback {
+                        lines.append("run_asiwin_cmd 1 asiwin_stage_iso_winpe_files")
+                    } else {
+                        lines.append("asiwin_stage_iso_winpe_files")
+                    }
                 }
+
+                if isAddPartition {
+                    lines.append("PREV_SLICES_STEP=\" $(/usr/sbin/diskutil list \(shQuote(targetDisk)) | /usr/bin/awk '/disk[0-9]+s[0-9]+$/ {print $NF}' | /usr/bin/tr '\\n' ' ') \"")
+                }
+
                 lines.append("echo \"[CMD] \(cmd.description.replacingOccurrences(of: "\"", with: "'"))\"")
                 if cmd.executable == "/bin/launchctl",
                    cmd.arguments.count == 3,
@@ -993,6 +1257,8 @@ public final class InstallPipeline: @unchecked Sendable {
                     let plist = cmd.arguments[2].replacingOccurrences(of: "'", with: "'\\''")
                     lines.append("/bin/launchctl bootout '\(domain)' '\(plist)' >/dev/null 2>&1 || true")
                 }
+
+                let renderedShellCmd = renderCommandForShell(cmd)
                 if enableAutoRollback {
                     let exeBase = URL(fileURLWithPath: cmd.executable).lastPathComponent.lowercased()
                     if cmd.executable == "/usr/sbin/diskutil",
@@ -1003,27 +1269,44 @@ public final class InstallPipeline: @unchecked Sendable {
                         lines.append("run_asiwin_cmd 0 asiwin_expand_apfs_if_possible \(shQuote(cmd.arguments[2]))")
                     } else {
                         let killable = (exeBase == "diskutil") ? "0" : "1"
-                        lines.append("run_asiwin_cmd \(killable) \(cmd.renderedCommandLine)")
+                        lines.append("run_asiwin_cmd \(killable) \(renderedShellCmd)")
                     }
                 } else {
-                    lines.append(cmd.renderedCommandLine)
+                    lines.append(renderedShellCmd)
                 }
-                if isWinEspRawEfiAdd {
-                    let targetDisk = physicalDisk ?? "disk0"
+
+                if isTmpAdd {
+                    lines.append("ASIWIN_TMP_DEV=\"$(asiwin_resolve_new_slice \(shQuote(targetDisk)) \"$PREV_SLICES_STEP\")\"")
+                    lines.append("asiwin_wait_mount \"$ASIWIN_TMP_DEV\" \"/Volumes/\(stagingVolumeName)\" 80")
+                } else if isWinEspRawEfiAdd {
+                    lines.append("ASIWIN_WINESP_DEV=\"$(asiwin_resolve_new_slice \(shQuote(targetDisk)) \"$PREV_SLICES_STEP\")\"")
                     if enableAutoRollback {
-                        lines.append("run_asiwin_cmd 0 asiwin_format_and_mount_winesp \(shQuote(targetDisk)) \"$WINESP_PREV_SLICES\"")
+                        lines.append("run_asiwin_cmd 0 asiwin_format_and_mount_winesp \"$ASIWIN_WINESP_DEV\"")
                     } else {
-                        lines.append("asiwin_format_and_mount_winesp \(shQuote(targetDisk)) \"$WINESP_PREV_SLICES\"")
+                        lines.append("asiwin_format_and_mount_winesp \"$ASIWIN_WINESP_DEV\"")
                     }
+                } else if isVaultAdd {
+                    lines.append("ASIWIN_VAULT_DEV=\"$(asiwin_resolve_new_slice \(shQuote(targetDisk)) \"$PREV_SLICES_STEP\")\"")
+                    if enableAutoRollback {
+                        lines.append("run_asiwin_cmd 0 asiwin_init_el2_vault \"$ASIWIN_VAULT_DEV\" \"$STAGE_META_DIR/\(BootConfigGenerator.vaultInitImageFileName)\"")
+                    } else {
+                        lines.append("asiwin_init_el2_vault \"$ASIWIN_VAULT_DEV\" \"$STAGE_META_DIR/\(BootConfigGenerator.vaultInitImageFileName)\"")
+                    }
+                } else if isWin11Add {
+                    lines.append("ASIWIN_WIN11_DEV=\"$(asiwin_resolve_new_slice \(shQuote(targetDisk)) \"$PREV_SLICES_STEP\")\"")
+                    lines.append("asiwin_wait_mount \"$ASIWIN_WIN11_DEV\" \"/Volumes/WIN11\" 80")
+                } else if isStubAdd {
+                    lines.append("ASIWIN_STUB_DEV=\"$(asiwin_resolve_new_slice \(shQuote(targetDisk)) \"$PREV_SLICES_STEP\")\"")
+                    lines.append("asiwin_wait_mount \"$ASIWIN_STUB_DEV\" \"/Volumes/\(PartitionPlan.stubOsVolumeName)\" 80")
                 }
             }
-            // Right after Stage 2 creates ASIWIN_TMP / WINESP / WIN11 / AsiWin, capture their real GPT UUIDs
-            // and patch them into ASIWIN_DEPLOY.json & ASIWIN_INSTALL_STATE.json before Stage 4/5 copies them!
+            // Right after Stage 2 creates ASIWIN_TMP / WINESP / ASIWIN_EL2_VAULT / WIN11 / AsiWin,
+            // fail-closed capture and patch real GPT UUIDs into ALL manifests, boot.cfg, HealthSvc & reclaim scripts!
             if stage == .partition {
                 lines.append("asiwin_capture_and_patch_gpt_guids \"$STAGE_META_DIR\"")
             }
-            // Right after Stage 5 stages AsiWin files, bind Preboot/Recovery roles inside the AsiWin APFS Stub container!
-            if stage == .stageBootStub, let store = apfsPhysicalStore, let src = bootBinSourcePath, !src.isEmpty {
+            // Right after Stage 5 stages AsiWin files, bind Preboot/Recovery roles inside the AsiWin APFS Stub container (macOS <= 15)!
+            if stage == .stageBootStub, !hollowStubBlocked, let store = apfsPhysicalStore, let src = bootBinSourcePath, !src.isEmpty {
                 lines.append("asiwin_provision_apfs_stub '/Volumes/AsiWin' \"$STAGE_META_DIR/stub\" \"$BOOT_BIN_SRC\" \"$BOOT_BIN_NAME\" \(shQuote(store))")
             }
             lines.append("")
