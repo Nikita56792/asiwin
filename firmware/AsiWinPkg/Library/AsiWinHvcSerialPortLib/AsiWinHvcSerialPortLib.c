@@ -15,12 +15,6 @@
 #define WEL2_VERSION_TAG       0x57454C32ULL
 #define PSCI_VERSION_ID        0x84000000ULL
 
-#define PROBE_PENDING  1U
-#define PROBE_ON       2U
-#define PROBE_OFF      3U
-
-STATIC volatile UINTN  mProbeState = PROBE_PENDING;
-
 STATIC
 UINT64
 AsiHvcCall (
@@ -93,11 +87,15 @@ SerialPortWrite (
   UINTN   Chunk;
   UINT64  Ret;
 
-  if (mProbeState == PROBE_PENDING) {
-    mProbeState = AsiHvcProbe () ? PROBE_ON : PROBE_OFF;
-  }
-
-  if ((mProbeState != PROBE_ON) || (Buffer == NULL)) {
+  //
+  // Stay strictly stateless (zero writes to static/global .data/.bss):
+  // ArmVirtPrePiUniCoreRelocatable executes XIP from the read-only FV once
+  // ArmConfigureMmu() enables the EL1 MMU (AP[2]=1), so in RELEASE builds
+  // (where DebugLib is BaseDebugLibNull and SerialPortWrite is first called
+  // after ArmEnableMmu), writing a cached probe global triggers a fatal Data
+  // Abort with VBAR_EL1 == 0.
+  //
+  if ((Buffer == NULL) || (NumberOfBytes == 0) || !AsiHvcProbe ()) {
     return NumberOfBytes;
   }
 
@@ -109,7 +107,6 @@ SerialPortWrite (
 
     Ret = AsiHvcCall (WEL2_CONSOLE_WRITE_ID, (UINT64)(UINTN)(Buffer + Done), Chunk);
     if ((Ret & 0xFFFFFFFFULL) == 0xFFFFFFFFULL) {
-      mProbeState = PROBE_OFF;
       break;
     }
   }

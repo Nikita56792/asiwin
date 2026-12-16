@@ -123,36 +123,6 @@ AddGraphicsOutputs (
 }
 
 STATIC
-VOID
-RemoveGraphicsOutputs (
-  VOID
-  )
-{
-  EFI_STATUS                Status;
-  EFI_HANDLE                *Handles;
-  UINTN                     NoHandles;
-  UINTN                     Idx;
-  EFI_DEVICE_PATH_PROTOCOL  *DevicePath;
-
-  Status = gBS->LocateHandleBuffer (ByProtocol, &gEfiGraphicsOutputProtocolGuid, NULL, &NoHandles, &Handles);
-  if (EFI_ERROR (Status)) {
-    return;
-  }
-
-  for (Idx = 0; Idx < NoHandles; Idx++) {
-    DevicePath = DevicePathFromHandle (Handles[Idx]);
-    if (DevicePath == NULL) {
-      continue;
-    }
-
-    EfiBootManagerUpdateConsoleVariable (ConOut, NULL, DevicePath);
-    EfiBootManagerUpdateConsoleVariable (ErrOut, NULL, DevicePath);
-  }
-
-  FreePool (Handles);
-}
-
-STATIC
 EFI_DEVICE_PATH_PROTOCOL *
 FvFileDevicePath (
   IN CONST EFI_GUID  *FileGuid
@@ -520,10 +490,13 @@ PlatformBootManagerBeforeConsole (
 
   if (FixedPcdGetBool (PcdAsiWinQuietBoot)) {
     //
-    // Minimalist silent boot: keep AsiWinSimpleFbDxe GOP installed for Windows
-    // bootmgfw/winload, but never attach GraphicsConsoleDxe to ConOut/ErrOut.
+    // Minimalist silent boot: keep AsiWinSimpleFbDxe GOP attached to ConOut so
+    // ConSplitterDxe publishes gEfiGraphicsOutputProtocolGuid on ConsoleOutHandle
+    // (required by Windows bootmgfw.efi / winload.efi for boot graphics), while
+    // omitting serial console and suppressing all UEFI Print()/DEBUG output so
+    // zero text or logos appear on screen.
     //
-    RemoveGraphicsOutputs ();
+    AddGraphicsOutputs ();
     return;
   }
 
@@ -549,11 +522,7 @@ PlatformBootManagerAfterConsole (
 
   EfiBootManagerConnectAll ();
   SyncNvVars (TRUE, L"AfterConnectAll");
-  if (FixedPcdGetBool (PcdAsiWinQuietBoot)) {
-    RemoveGraphicsOutputs ();
-  } else {
-    AddGraphicsOutputs ();
-  }
+  AddGraphicsOutputs ();
 
   EfiBootManagerRefreshAllBootOption ();
   RegisterOrBootWindows (FALSE);
