@@ -412,17 +412,21 @@ static void test_gpt_parsing_and_virtual_view(void)
     CHECK(ans_fw_read_virtual_gpt_lba(&fw.policy, TEST_TOTAL_LBAS - 1ULL, bak_hdr, sizeof(bak_hdr)));
     CHECK(ans_fw_read_virtual_gpt_lba(&fw.policy, fw.policy.backup_entries_lba, bak_ent, sizeof(bak_ent)));
 
-    /* Slots 0..3 (ISC, APFS, Recovery, VAULT) MUST be all-zero in virtualized GPT! */
-    for (uint32_t s = 0; s < 4u; s++) {
+    /* Allowed Windows partitions (WINESP, WIN11, WIN_GAMES) MUST be compacted contiguously
+     * into virtual slots 0..2 so EDK2 PartitionDxe & Windows partmgr assign identical numbers,
+     * and all trailing slots 3..7 (plus every protected Apple/VAULT entry) MUST be all-zero! */
+    CHECK(memcmp(&lba2[0u * 128u], ANS_FW_GUID_EFI_SYSTEM, 16u) == 0);
+    CHECK(memcmp(&lba2[1u * 128u], ANS_FW_GUID_MS_BASIC_DATA, 16u) == 0);
+    CHECK(memcmp(&lba2[2u * 128u], ANS_FW_GUID_MS_BASIC_DATA, 16u) == 0);
+    CHECK(memcmp(&bak_ent[0u * 128u], ANS_FW_GUID_EFI_SYSTEM, 16u) == 0);
+    CHECK(memcmp(&bak_ent[1u * 128u], ANS_FW_GUID_MS_BASIC_DATA, 16u) == 0);
+    CHECK(memcmp(&bak_ent[2u * 128u], ANS_FW_GUID_MS_BASIC_DATA, 16u) == 0);
+    for (uint32_t s = 3u; s < 8u; s++) {
         for (uint32_t b = 0; b < 128u; b++) {
             CHECK(lba2[s * 128u + b] == 0u);
             CHECK(bak_ent[s * 128u + b] == 0u);
         }
     }
-    /* Slots 4..6 (WINESP, WIN11, WIN_GAMES) MUST be visible */
-    CHECK(memcmp(&lba2[4u * 128u], ANS_FW_GUID_EFI_SYSTEM, 16u) == 0);
-    CHECK(memcmp(&lba2[5u * 128u], ANS_FW_GUID_MS_BASIC_DATA, 16u) == 0);
-    CHECK(memcmp(&lba2[6u * 128u], ANS_FW_GUID_MS_BASIC_DATA, 16u) == 0);
 
     /* Validate recalculated header CRC on Primary & Backup virtual GPT headers */
     uint32_t pri_stored = rd_le32(lba1 + 16u);
@@ -553,12 +557,15 @@ static void test_io_lba_bounds_and_virtual_gpt_read(void)
     v = ans_fw_shadow_submit(&fw, ANS_FW_QID_IO, 5u, &g_mock_ops, &env);
     CHECK(v.decision == ANS_FW_DECISION_VIRTUAL_GPT_READ);
     CHECK(env.hw_submit_count == 1u); /* Did NOT ring HW doorbell! */
-    /* Verify guest received virtualized GPT header & zeroed macOS entries */
+    /* Verify guest received compacted virtualized GPT header & zeroed Apple/VAULT entries */
     uint8_t got_hdr[4096], got_ent[4096];
     CHECK(mock_read_guest(&env, TEST_GUEST_BASE + 0x300000ULL, got_hdr, 4096u));
     CHECK(mock_read_guest(&env, TEST_GUEST_BASE + 0x301000ULL, got_ent, 4096u));
     CHECK(memcmp(got_hdr, "EFI PART", 8u) == 0);
-    for (uint32_t b = 0; b < 4u * 128u; b++) {
+    CHECK(memcmp(&got_ent[0u * 128u], ANS_FW_GUID_EFI_SYSTEM, 16u) == 0);
+    CHECK(memcmp(&got_ent[1u * 128u], ANS_FW_GUID_MS_BASIC_DATA, 16u) == 0);
+    CHECK(memcmp(&got_ent[2u * 128u], ANS_FW_GUID_MS_BASIC_DATA, 16u) == 0);
+    for (uint32_t b = 3u * 128u; b < 8u * 128u; b++) {
         CHECK(got_ent[b] == 0u);
     }
 

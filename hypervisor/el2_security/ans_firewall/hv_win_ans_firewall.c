@@ -561,8 +561,14 @@ bool ans_fw_policy_init_from_gpt(ans_fw_policy_t *policy,
         fw_memcpy(ar->type_guid, e, 16u);
         fw_memcpy(ar->unique_guid, e + 16u, 16u);
 
-        /* Expose ONLY allowed entry in virtualized guest GPT view */
-        fw_memcpy(&policy->virt_entries[(size_t)i * entry_size], e, entry_size);
+        /* Expose ONLY allowed entries compacted into contiguous virtual GPT slots 0..N-1
+         * (no leading/interior zero gaps!). This ensures EDK2 PartitionDxe (which assigns
+         * PartitionNumber = slot_index + 1) and Windows partmgr.sys (which numbers only
+         * non-empty GPT entries sequentially 1..N) compute identical PartitionNumbers for
+         * winload.efi -> ntoskrnl ARC boot path matching (eliminating 0x7B BSOD), while
+         * leaking zero information about hidden Apple/Vault partition slots. */
+        uint32_t virt_slot = policy->allowed_count - 1u;
+        fw_memcpy(&policy->virt_entries[(size_t)virt_slot * entry_size], e, entry_size);
     }
 
     /* Build sanitized virtualized PMBR, Primary GPT Header & Backup GPT Header */

@@ -612,14 +612,14 @@ static void attack_suite_gpt_overwrite_and_boundary_off_by_one(void)
     uint8_t got_hdr[4096], got_ent[4096];
     CHECK(evil_read_guest(&g_ans_env, GUEST_RAM_BASE + 0x300000ULL, got_hdr, 4096u));
     CHECK(evil_read_guest(&g_ans_env, GUEST_RAM_BASE + 0x301000ULL, got_ent, 4096u));
-    /* Slots 0..5 (ISC, APFS, Recovery, Apple Boot, HFS+, VAULT) MUST be all-zero! */
-    for (uint32_t b = 0; b < 6u * 128u; b++) {
+    /* Allowed Windows partitions (WINESP, WIN11, WIN_GAMES) MUST be compacted into slots 0..2
+     * (matching EDK2 PartitionDxe & Windows partmgr), and slots 3..9 MUST be all-zero (no Apple/VAULT)! */
+    CHECK(memcmp(&got_ent[0u * 128u], ANS_FW_GUID_EFI_SYSTEM, 16u) == 0);
+    CHECK(memcmp(&got_ent[1u * 128u], ANS_FW_GUID_MS_BASIC_DATA, 16u) == 0);
+    CHECK(memcmp(&got_ent[2u * 128u], ANS_FW_GUID_MS_BASIC_DATA, 16u) == 0);
+    for (uint32_t b = 3u * 128u; b < 10u * 128u; b++) {
         CHECK(got_ent[b] == 0u);
     }
-    /* Slots 6..8 (WINESP, WIN11, WIN_GAMES) MUST remain intact */
-    CHECK(memcmp(&got_ent[6u * 128u], ANS_FW_GUID_EFI_SYSTEM, 16u) == 0);
-    CHECK(memcmp(&got_ent[7u * 128u], ANS_FW_GUID_MS_BASIC_DATA, 16u) == 0);
-    CHECK(memcmp(&got_ent[8u * 128u], ANS_FW_GUID_MS_BASIC_DATA, 16u) == 0);
     uint32_t stored = rd_le32(got_hdr + 16u);
     wr_le32(got_hdr + 16u, 0u);
     CHECK(ans_fw_crc32(got_hdr, ANS_FW_GPT_HEADER_SIZE) == stored);
