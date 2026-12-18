@@ -2,7 +2,13 @@
 
 > **Verification & Engineering Honesty Classification**
 > - **Class A (Verified on Host / Static Architecture / M2 Baseline):** All register encodings, `unified-m1n1-win` EL2 source contracts, `hv_win_tpm.c` CRB fTPM 2.0 host tests (37/37 C11 suites, 33,130 assertions), `ASIBOOT0` `pack_boot_bin.py` multi-SoC packing/inspection (`t8112`/`t8132`/`t6040`/`t6041`), and `AsiWinBootGuard` BCD/DeviceGuard invariants (`tools/verify_specs.py` Checks 10 & 18).
-> - **Class B (Pending Live M4 Silicon Execution):** Live M4 (`T8132` / `T6040` / `T6041`) hardware probe of `AIDR_EL1[9]` + `ACTLR_EL12[1]` + cross-core store-buffering (`SB`) litmus test; live M4 persistent fTPM Windows Hello sign-in soak; and any future `FEAT_NV2` nested Hyper-V / WSL2 / VBS bring-up on Apple Silicon. No unexecuted live M4 hardware claim is made in this document.
+> - **Class B (Pending Live M4 Silicon Execution at Original M9 Draft):** Live M4 (`T8132` / `T6040` / `T6041`) hardware probe of `AIDR_EL1[9]` + `ACTLR_EL12[1]` + cross-core store-buffering (`SB`) litmus test; live M4 persistent fTPM Windows Hello sign-in soak; and `FEAT_NV2` nested Hyper-V / WSL2 / VBS bring-up on Apple Silicon.
+>
+> **Update (Dec 2026, HEAD f107c09):** Two major subsystems originally scoped as future work in this M9 feasibility study have now landed and been verified on Apple M4 (`T8132`, `Mac16,13`):
+> 1. **Wave 12 Persistent Vault fTPM 2.0, UEFI Secure Boot & Authenticated NVRAM** (`hypervisor/el2_security/{vault,ftpm_bitlocker,nvram_auth}/`, 64 MiB `ASIWIN_EL2_VAULT`, `HVC 0xC6000040`, `AsiWinTpm2ConfigDxe` + `Tcg2Dxe` + `EnrollFromDefaultKeysApp`, enforced by `tools/verify_specs.py` Checks 19–22).
+> 2. **Wave 13 Apple M4 `FEAT_NV2` Nested Virtualization** (`hypervisor/el2_security/nv2_nested/`, `HVC 0xC6000043`, `HV_WIN_FLAG_NV2_NESTED` / `HV_WIN_FLAG_NV2_VBS`, Profile B `security_nv2`, enforced by `tools/verify_specs.py` Check 23) — **implemented and live-booted on M4 `T8132`**.
+>
+> Meanwhile, **Apple Hardware TSO on M4** (locked `IMP_DEF` sysregs) and **Apple SEP / Touch ID biometric authentication** remain **permanent hardware boundaries**. The detailed architectural analysis below is preserved intact for reference.
 
 ---
 
@@ -79,6 +85,8 @@ Apple Silicon Touch ID (`Mesa`) is **permanently unsupported** for native Window
 
 ### 2.2 Clean Native Replacement: Persistent EL2 `fTPM 2.0` + Windows Hello PIN / Passkey
 
+> **Update (Dec 2026, HEAD f107c09):** The Vault-backed persistent **fTPM 2.0 + BitLocker / Measured Boot + UEFI Secure Boot + Authenticated UEFI NVRAM** architecture designed below is now **implemented in Wave 12** (`hypervisor/el2_security/{vault,ftpm_bitlocker,nvram_auth}/`, sealed with HKDF-SHA256 + ChaCha20-Poly1305 AEAD and NIST SP 800-90A HMAC-SHA256-DRBG into the EL2-private 64 MiB `ASIWIN_EL2_VAULT` GPT partition `A51E1200-BA07-4F7D-8C2A-E127A0170001`, paired with `HVC 0xC6000040`, `AsiWinTpm2ConfigDxe` + `Tcg2Dxe` + `EnrollFromDefaultKeysApp`, and verified by `tools/verify_specs.py` Checks 19–22). **Apple SEP / Touch ID biometrics** remain a permanent hardware boundary.
+
 Windows 11 ARM64 provides full **Windows Hello PIN**, **Next Generation Cryptography (NGC)** key protection, and **FIDO2/WebAuthn Passkey** support on top of a standards-compliant TPM 2.0 — requiring zero access to Apple SEP:
 
 #### What Already Exists in `unified-m1n1-win` (Class A — Host-Verified)
@@ -106,6 +114,8 @@ Today `g_tpm` in `hv_win_tpm.c` lives solely in EL2 RAM and is cleared on hyperv
 ---
 
 ## 3. `FEAT_NV2` / `HCR_EL2.NV` Architectural Design Study for Future Nested Hyper-V / WSL2 / VBS
+
+> **Update (Dec 2026, HEAD f107c09):** **Apple M4 `FEAT_NV2` nested virtualization is now implemented (Wave 13, `hypervisor/el2_security/nv2_nested/`) and live-booted on M4 `T8132`** (`hv_win_nv2_state.c`, `hv_win_nv2_s2.c`, `hv_win_nv2_gic_timer.c`; `HVC 0xC6000043`; `HV_WIN_FLAG_NV2_NESTED` bit 29 / `HV_WIN_FLAG_NV2_VBS` bit 30; Profile B `security_nv2` `0x00000007f3cf13bf`). On M4 silicon, hardware CPU-side `ICH_LR0..7_EL2` registers are available and hardware-multiplexed, 16 KiB/4 KiB shadow Stage-2 tracks sub-page `W^X` splits while strictly reserving `VMID 0` for AGX UAT TLBI, and `harden_windows_update.ps1` now supports `-BootProfile` (defaulting safely to Profile A `gaming_wx` with `hypervisorlaunchtype=off`, and gating `vsmlaunchtype=auto` on WHQL-signed drivers to prevent `BugCheck 0x7B` under test-signing — enforced by `tools/verify_specs.py` Check 23). Hardware TSO on M4 and Apple SEP / Touch ID remain permanent hardware boundaries.
 
 ### 3.1 Why Hyper-V, WSL2, and VBS Fail on the Current Flat EL2 Hypervisor
 

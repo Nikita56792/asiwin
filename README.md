@@ -1,177 +1,185 @@
-# AsiWin — Native Bare-Metal Windows 11 ARM64 on Apple Silicon M2
+# AsiWin — Native Bare-Metal Windows 11 ARM64 on Apple Silicon
 
-**Unmodified bare-metal Windows 11 Pro ARM64 booting natively on Apple Silicon M2 (`Mac14,2` / `T8112` / `J413`) with custom WDF/ACX/WiFiCx/BTHX/WDDM drivers, EL2 `m1n1` hypervisor extensions, native EDK2 UEFI/ACPI firmware, and dual/triple-boot tooling.**
+Native bare-metal **Windows 11 ARM64** (`ntoskrnl.exe` / `hal.dll`) booting directly on Apple Silicon hardware with zero CPU emulation and zero modifications to macOS (`Macintosh HD` remains untouched).
 
-[![Target](https://img.shields.io/badge/Target-Apple%20M2%20%2F%20T8112%20%2F%20Mac14%2C2-111827?style=flat-square&logo=apple)](specs/hardware_contracts.json)
-[![OS](https://img.shields.io/badge/OS-Windows%2011%20Pro%20ARM64%2026300-0078D4?style=flat-square&logo=windows11)](docs/M2_WIN11_MASTER_AUDIT_AND_ROADMAP.md)
+[![Primary Target](https://img.shields.io/badge/Primary-Apple%20M4%20(T8132)%20%2F%20M2%20(T8112)-111827?style=flat-square&logo=apple)](specs/platform_abi.json)
+[![OS](https://img.shields.io/badge/OS-Windows%2011%20ARM64-0078D4?style=flat-square&logo=windows11)](docs/WAVE11_CHECKPOINT_AND_NEXT_WAVES_LEDGER.md)
 [![License](https://img.shields.io/badge/License-MIT-22C55E?style=flat-square)](LICENSE)
-[![Drivers](https://img.shields.io/badge/Drivers-WDF%20%2F%20ACX%20%2F%20WiFiCx%20%2F%20BTHX%20%2F%20WDDM-6366F1?style=flat-square)](drivers/)
 [![CI](https://github.com/Nikita56792/asiwin/actions/workflows/ci.yml/badge.svg)](https://github.com/Nikita56792/asiwin/actions/workflows/ci.yml)
+
+**Links:**
+[Project Site (RU)](https://parhelio.ru/#asiwin) ·
+[Project Site (EN)](https://global.parhelio.ru/#asiwin) ·
+[Technical Wiki (EN)](https://parhelio.ru/docs/en/macwin/architecture/) ·
+[Technical Wiki (RU)](https://parhelio.ru/docs/macwin/architecture/) ·
+[Third-Party Notices & Clean-Room Policy](THIRD_PARTY_NOTICES.md)
 
 ---
 
 ## Overview
 
-**AsiWin** runs an **unmodified Microsoft Windows 11 ARM64** kernel (`ntoskrnl.exe` / `hal.dll`) directly on Apple Silicon hardware — no CPU emulation, no virtualized storage or networking, and zero modifications to macOS (`Macintosh HD` remains completely untouched).
+AsiWin combines an EL2 `m1n1` hypervisor extension (`patches/m1n1/` + `hypervisor/el2_security/`), a quiet `RELEASE` TianoCore EDK2 UEFI firmware (`firmware/AsiWinPkg/`) with dynamic multi-SoC ACPI generation (`acpi/`), 10 in-repo WDK ARM64 drivers (`drivers/`), out-of-tree Borealis/Glass and Mesa GPU/NPU/ISP patches (`patches/`), and a native macOS SwiftUI installer (`installer/`).
 
-A thin EL2 hypervisor layer (`m1n1` Windows mode) bridges Apple-specific platform primitives (AICv2/v3 → hardware `vGICv3`, `PSCI` SMP bring-up, `DART`/SART DMA handoff, `CRB` vTPM 2.0, and UAT `VMID=0` isolation) into a native **TianoCore EDK2** (`AsiWinPkg`) UEFI environment with dynamically generated **ACPI** tables (`asi-acpigen`, 7 SoC profiles) and **8 custom ARM64 Windows kernel drivers** plus a Vulkan 1.3 ICD foundation.
+- **Live-verified on Apple M4 (`Mac16,13` / `T8132`)** — primary target through Waves 11–13 with quiet `RELEASE` UEFI: **`14.5 s` cold boot**, **`0` Device Manager errors**, hardware 3D GPU (`G16G`), `NPU 0` (`38 TOPS`), live HD/12 MP ISP camera, audio, Wi-Fi/BT, NVMe, USB 2/3, and HID.
+- **Live-verified on Apple M2 (`Mac14,2` / `T8112`)** — verified through Wave 32 with bare-metal internal NVMe boot, `AppleAgxWddm` (`0.1.877.0`), audio, Wi-Fi 6 / BT 5.3, SPI keyboard, Force Touch trackpad, and USB-C power/hot-plug.
+- **Staged / experimental profiles** — M4 Max (`T6041`), M4 Pro (`T6040`), M1 (`T8103`), and M2 Pro/Max (`T6020`/`T6021`).
 
 ---
 
-## Live Hardware Status Matrix
+## SoC Support Matrix
 
-**Reference Hardware:** Apple MacBook Air 13" M2 (`Mac14,2` / `T8112` / `J413`, 16 GB RAM, 256 GB internal 4Kn NVMe SSD), running Windows 11 Pro ARM64 (`26300`).
-
-> Status distinguishes strictly between features **live-verified on real M2 bare-metal hardware** vs. components **in active development / bring-up**.
-
-| Subsystem | Driver / Component | Status on Real M2 Hardware (`Mac14,2`) | Notes |
+| SoC / Platform | Machine / Profile | Status | Notes |
 |---|---|---|---|
-| **Hypervisor, UEFI & ACPI** | `m1n1` EL2 Windows mode + `AsiWinPkg` EDK2 + `asi-acpigen` (`T8112`) | **Live-Verified** | 8-core SMP (`4E Blizzard + 4P Avalanche`), **15.2 GiB** usable RAM, `vGICv3` (`53/53` self-tests), CRB vTPM 2.0, deterministic SMBIOS UUIDv5 |
-| **Internal NVMe Storage** | `AppleAns` (`1.0.0.8`, Storport) | **Live-Verified** | Native Apple ANS2 NVMe + RTKit v12 + SARTv3 / 4K↔16K DART translation; boots installed Windows 11 directly from internal 4Kn SSD |
-| **Display (2D Retina GOP)** | `AppleAgx` (`1.0.0.10`, KMDOD) | **Live-Verified** | Native **2560×1664** Retina GOP framebuffer + `AppleAgx` KMDOD display driver |
-| **3D GPU Acceleration (`G14G`)** | `AppleAgxWddm` (Borealis Glass port) + `AsiWinAcpiDxe` (`AGX0`/`AGBP`) + `AppleAgxVkIcd` | **In Progress / Experimental** | Phase-2 EL2 G14G InitData/carveout handoff + EDK2 `APG08112`/1 GiB `AGBP` SSDT complete; `AppleAgxWddm` M2 G14G V13.5 bring-up in progress |
-| **Audio (Speakers, AUX, Mic)** | `AppleAudio` (`1.0.0.15`, ACX) | **Live-Verified** | 4-speaker `SN012776` array with Q31 DSP brickwall/excursion/thermal protection, `CS42L84` 3.5 mm AUX (48 kHz), and AOP DMIC |
-| **Wi-Fi 6** | `AppleWlanBt` (`1.0.0.21`, WiFiCx) | **Live-Verified** | Broadcom `BCM4387` PCIe MsgBuf, up to 1.2 Gbps link, DHCP, captive portal, 802.11↔802.3 translation, live in-TCM `wlc_sup` NULL-check quirk patch (`WlanFwQuirkPatches=1`), and automatic trap self-recovery |
-| **Bluetooth 5.3** | `AppleBt` (`1.0.0.19`, BTHX) | **Live-Verified** | Standalone Broadcom `BCM4387` PCIe BTHX driver with instant A2DP audio auto-reconnect |
-| **Keyboard & Trackpad** | `AppleInput` (`1.0.0.10`, VHF/HID) | **Live-Verified** | Built-in SPI keyboard + DockChannel MTP + Force Touch Precision Trackpad HID |
-| **Power, Thermal & USB-C** | `ApplePower` (`1.0.0.13`, KMDF/PEP) + `AsiWinAgent` | **Live-Verified** | SMC battery & thermal telemetry, dynamic DVFS PEP governor, CD3217 USB-C PD, and `XHC1` hot-plug recycle via `AsiWinAgent` + EL2 HVC |
-| **Camera (ISP)** | `AppleCamera` (`1.0.0.7`, KMDF) | **Driver Loaded / ISP Bring-Up** | Driver loads and passes host ASan/UBSan + firmware-loader tests; live ISP AVStream pipeline bring-up in progress |
-| **Dual / Triple Boot** | `tools/boot_entry/` + `installer/` (SwiftUI) | **Ready / Tested** | Coexists cleanly with `macOS` + `m1n1-dev` + native `Windows 11` Apple Startup Options entry with custom Fluent volume icon |
-
-> Multi-SoC groundwork: `asi-acpigen` and driver core libraries already carry verified SoC profiles and freestanding tests for **7 Apple Silicon targets** (`t8112-8c` M2, `t6041-16c`/`14c` M4 Max, `t8132-10c` M4, `t6021-12c` M2 Max, `t8103-8c` M1, and `qemu-m4max`), with M2 (`Mac14,2`) as the primary live-verified bare-metal target.
+| **Apple M4 (`T8132`)** | `Mac16,13` (`t8132-10c`) | **Live-Verified (Primary)** | Waves 11–13, quiet `RELEASE` UEFI, `14.5 s` cold boot, `0` Device Manager errors, 3D `G16G`, NPU (`38 TOPS`), ISP camera |
+| **Apple M2 (`T8112`)** | `Mac14,2` (`t8112-8c`) | **Live-Verified (Wave 32)** | Internal 4Kn NVMe boot, `G14G` (`AppleAgxWddm 0.1.877.0`), speakers/AUX/mic, Wi-Fi 6 / BT 5.3, HID, SMC/DVFS |
+| **Apple M4 Max (`T6041`)** | `Mac16,5` (`t6041-16c` / `t6041-14c`) | **Staged (Unbooted)** | Full IODT captured (`830/830` nodes), ACPI DSDT + UEFI/driver profiles staged and `iasl`-verified |
+| **Apple M4 Pro (`T6040`)** | `T6040` | **Staged (Experimental)** | SoC hardware/driver tables staged; unbooted on bare metal |
+| **Apple M1 (`T8103`)** | `t8103-8c` | **Staged (Experimental)** | ACPI & freestanding driver profiles staged and `iasl`-verified; unbooted |
+| **Apple M2 Pro / Max (`T6020`/`T6021`)** | `t6021-12c` | **Staged (Experimental)** | ACPI & freestanding driver profiles staged and `iasl`-verified; unbooted |
+| **Apple M1 Pro/Max/Ultra & M3 Family** | — | **Not Implemented** | No SoC ACPI/EL2/driver profiles yet |
+| **QEMU ARM64 Virt** | `qemu-m4max` | **CI / Emulation Harness** | Automated QEMU + AICv2/v3 + WDK verification harness (`patches/qemu/`, `bench/`) |
 
 ---
 
-## Honest Limitations
+## Driver & Software Stack (`f107c09`)
 
-We keep a strict, transparent boundary on what does **not** work today or cannot work without Apple/Microsoft signing:
+### In-Repo WDK ARM64 Drivers (`drivers/`)
 
-- **Apple Neural Engine (ANE / NPU):** Proprietary hardware interface with no Windows ML/NPU driver.
-- **Windows Recall & Copilot+ NPU features:** Unsupported without a Windows-certified 40+ TOPS NPU.
-- **Kernel-mode Anti-Cheats:** Anti-cheat systems that require **Microsoft WHQL attestation + UEFI Secure Boot** with `testsigning=OFF` (such as Riot Vanguard, FACEIT AC, Easy Anti-Cheat, and BattlEye kernel drivers) are **not supported** under local test-signing. See [docs/ANTICHEAT_WHQL_AND_COMPATIBILITY.md](docs/ANTICHEAT_WHQL_AND_COMPATIBILITY.md) for the legitimate WHQL + Secure Boot roadmap.
-- **Touch ID / Secure Enclave (SEP):** Biometric authentication remains hardware-bound to macOS SEP.
-- **Hardware 3D GPU & Webcam:** Desktop currently runs on the live-verified 2560×1664 Retina GOP + `AppleAgx` KMDOD pipeline while Phase-2 `G14G` WDDM 3D (`AppleAgxWddm` / Borealis Glass port) and `AppleCamera` ISP streaming are completed.
+| Component | Version | Framework | Scope |
+|---|---|---|---|
+| `AppleAns` | `1.0.0.13` | Storport | Native Apple ANS2 NVMe, RTKit v12, SART/DART 4K↔16K DMA |
+| `ApplePower` | `1.0.0.27` | KMDF / PEP | SMC battery & thermal telemetry, DVFS PEP governor, CD3217 USB-C PD |
+| `AppleWlanBt` | `1.0.0.36` | WiFiCx | Broadcom PCIe MsgBuf Wi-Fi, 802.11↔802.3, live FW quirk patches & trap recovery |
+| `AppleBt` | `1.0.0.25` | BTHX | Standalone Broadcom PCIe Bluetooth transport |
+| `AppleAudio` | `1.0.0.33` | ACX | Speaker array with Q31 brickwall/excursion/thermal DSP limiter, 3.5 mm AUX, AOP DMIC |
+| `AppleInput` | `1.0.0.19` | VHF / HID | Built-in SPI keyboard, DockChannel MTP, Force Touch Precision Trackpad (+ `AsiKbdBacklight`) |
+| `AppleAgx` | `1.0.0.14` | KMDOD | Native Retina GOP display driver, backlight control (+ `apple-agx-vk` Vulkan ICD winsys) |
+| `AppleMedia` | `1.0.0.8` | KMDF / MFT | Hardware video decode/encode (`AVD`/`AVE`) kernel interface + `AppleMediaMft` COM MFT |
+| `AppleCamera` | `1.0.0.18` | KMDF | Apple ISP kernel interface & read-only firmware loader |
+| `AppleAne` | `1.0.0.9` | KMDF / EP | Apple Neural Engine kernel driver + `AppleAneEp` user-mode execution provider |
+
+### Out-of-Tree Borealis/Glass & Mesa Stack (`patches/`)
+
+| Component | Version / Patch | Scope |
+|---|---|---|
+| `AppleAgxWddm` | `0.1.895.14` live on M4 (`0.1.895.13` in `patches/glass/asiwin-m4-g16.patch`); `0.1.877.0` on M2 (`patches/glass/asiwin-t8112-g14g.patch`) | WDDM 3D GPU KMD for Apple `G16G` (M4) and `G14G` (M2) |
+| `AppleAne` MCDM | `2.0.7.2` | Windows MCDM `NPU 0` compute adapter on M4 (`38 TOPS`) |
+| `AppleIsp` | `1.0.0.22` | Live HD / 12 MP camera AVStream pipeline |
+| Mesa UMDs (8 DLLs) | `patches/mesa/` | `vulkan_asahi` (Honeykrisp Vulkan 1.4), `AuroraD3D11`, and `AuroraD3D12` (ARM64X) |
+
+### Companions & Installer
+
+- **`AsiWinAgent 1.1.1`** (`tools/win_agent/`): Windows service managing USB-C/`XHC1` hot-plug recycling, telemetry, and EL2 HVC coordination.
+- **`AsiKbdBacklight`** (`tools/kbd_backlight/`): Keyboard backlight brightness companion.
+- **`AsiWinHealthSvc`**: Windows boot-health confirmation service for Wave 12 A/B slot commit (`HVC 0xC6000042`).
+- **macOS SwiftUI Installer** (`installer/`): 6-step guided installer supporting **Profile A (`gaming_wx`)** and **Profile B (`security_nv2`)**, paired with **`RecoveryApp`** (`installer/RecoveryApp/`).
 
 ---
 
-## Architecture
+## Architecture & Waves 11–13 Highlights
 
 ```mermaid
 flowchart TD
-    IB["Apple iBoot / Startup Options<br/>(macOS · m1n1-dev · Windows 11)"]
-    EL2["m1n1 EL2 Hypervisor (Windows Mode)<br/>vGICv3 · PSCI SMP · Stage-2 VMID=1 · DART/SART<br/>CRB vTPM 2.0 · 30-bit FB / DCP · HVC Bridge"]
-    UEFI["EDK2 UEFI (AsiWinPkg) + Dynamic ACPI (asi-acpigen)<br/>MADT · PPTT · GTDT · FADT · MCFG · TPM2 · DSDT<br/>SMBIOS UUIDv5 · NvVars · vGIC Self-Test (53/53)"]
-    NT["Unmodified Windows 11 Pro ARM64 Kernel<br/>4 KiB EL1/EL0 · Storport · ACX · WiFiCx · BTHX · VHF · PoFx"]
+    IB["Apple iBoot / Startup Options<br/>(macOS · Windows 11)"]
+    EL2["EL2 Hypervisor: m1n1 + el2_security + nv2_nested<br/>Direct ICC vGICv3 · PSCI SMP · DART Lockdown · 16K W^X<br/>ANS2 LBA Firewall · 64 MiB AEAD Vault · fTPM 2.0 CRB · FEAT_NV2"]
+    UEFI["Quiet RELEASE EDK2 UEFI (AsiWinPkg)<br/>asi-acpigen · AsiWinTpm2ConfigDxe · AsiWinBlackboxDxe<br/>Secure Boot + Auth NVRAM (0xC6000040) · RAMOOPS (0xC6000041) · A/B (0xC6000042)"]
+    WIN["Unmodified Windows 11 ARM64 (4 KiB EL1/EL0)<br/>10 In-Repo WDK Drivers · Glass/Mesa 3D, NPU & ISP · Companion Services"]
 
-    subgraph DRIVERS["AsiWin Custom ARM64 Kernel Drivers & User-Mode Services"]
-        direction LR
-        D1["AppleAns<br/>ANS2 NVMe"]
-        D2["AppleAgx / WDDM<br/>Display & 3D"]
-        D3["AppleAudio<br/>ACX + Q31 DSP"]
-        D4["AppleWlanBt + AppleBt<br/>BCM4387 Wi-Fi 6 / BT 5.3"]
-        D5["AppleInput<br/>SPI KB + MTP PTP"]
-        D6["ApplePower + AsiWinAgent<br/>SMC · DVFS · PD · XHC1"]
-        D7["AppleCamera<br/>ISP Bring-Up"]
-    end
-
-    IB --> EL2
-    EL2 --> UEFI
-    UEFI --> NT
-    NT --> DRIVERS
+    IB --> EL2 --> UEFI --> WIN
 ```
+
+- **Wave 11 — M4 `G16G` 3D GPU & Low-Latency Core:** Native M4 `G16G` 3D graphics with DirectScanout / MPO3 presentation, 66× GPU command-submission speedup, Pure-UMA VRAM accounting, and Direct ICC vGIC interrupt injection.
+- **Wave 12 — EL2 Security, Persistence & Recovery:**
+  - `ans_firewall`: EL2 ANS2 LBA-firewall blocking out-of-partition SSD access + compacted virtual GPT.
+  - `vault`: 64 MiB ChaCha20-Poly1305 AEAD encrypted EL2 Vault.
+  - `dma_wx`: DART DMA aperture lockdown + 16 KiB Stage-2 `W^X` enforcement.
+  - `ftpm_bitlocker` & `nvram_auth`: fTPM 2.0 CRB, UEFI Secure Boot (`AsiWinTpm2ConfigDxe`), and EL2 Authenticated NVRAM (`HVC 0xC6000040`).
+  - `blackbox_ab`: 4 MiB RAMOOPS crash blackbox (`HVC 0xC6000041`, `AsiWinBlackboxDxe`) and Ed25519-signed A/B boot-slot rollback (`HVC 0xC6000042`).
+  - Cross-layer ABI SSOT in [`specs/platform_abi.json`](specs/platform_abi.json) checked across C, UEFI, `m1n1`, and Python by 23 automated checks in [`tools/verify_specs.py`](tools/verify_specs.py).
+- **Wave 13 — `FEAT_NV2` Nested Virtualization:** `nv2_nested` 4 KiB → 16 KiB Shadow Stage-2 translator on Apple M4, permanent `VMID 0` reservation for AGX UAT isolation, `ICH_LR0..7_EL2` virtual GIC list-register multiplexing, and EL2 control hypercall `HVC 0xC6000043` (selectable via Profile B `security_nv2`).
+- **Quiet `RELEASE` UEFI Boot:** Production EDK2 `RELEASE` profile strips serial debug noise, bringing M4 (`Mac16,13`) cold boot to `14.5 s` with `0` Device Manager errors.
+
+---
+
+## Current Limitations
+
+- **Test-Signed Drivers (`testsigning=on`):** Drivers are locally test-signed and do not yet carry Microsoft WHQL attestation; kernel-mode anti-cheats (e.g., Riot Vanguard, FACEIT AC, EAC, BattlEye) and enforced HVCI are unsupported. See [`docs/ANTICHEAT_WHQL_AND_COMPATIBILITY.md`](docs/ANTICHEAT_WHQL_AND_COMPATIBILITY.md).
+- **External Display & USB4/Thunderbolt:** External DisplayPort 1.4 (`DCPext`) and USB4 / Thunderbolt 4/5 PCIe tunneling are not yet implemented (standard USB 2.0 / USB 3.x host devices work).
+- **Hardware-Unavailable Features:** Touch ID / Secure Enclave (SEP) remains bound to macOS; hardware x86 TSO mode is absent from Apple M4 silicon (see [`docs/m9_architectural_feasibility_tso_sep_nv2.md`](docs/m9_architectural_feasibility_tso_sep_nv2.md)).
+- **Copilot+ & Windows Recall:** Unsupported — M4 ANE is rated at `38 TOPS` (`< 40 TOPS` Copilot+ requirement) and is not a Microsoft-certified NPU.
+- **Wave 12 / 13 Soak In Progress:** Multi-reboot BitLocker auto-unlock, A/B rollback recovery, and nested Hyper-V / WSL2 soak testing are still underway.
+- **Source-Only Clean-Room Repo:** Contains zero Apple firmware binaries and zero Microsoft OS/WDK binaries. Users extract peripheral firmware locally from their own macOS installation via `tools/wdk_build/extract_macos_firmware.py` and supply their own licensed Windows 11 ARM64 media.
 
 ---
 
 ## Repository Layout
 
-| Directory | Purpose |
+| Path | Description |
 |---|---|
-| [`drivers/`](drivers/) | 8 Windows ARM64 kernel drivers (`apple-ans`, `apple-agx`, `apple-audio`, `apple-wlan-bt` [WiFiCx + standalone `win_bt/` BTHX], `apple-input`, `apple-power`, `apple-camera`) + Vulkan 1.3 ICD winsys (`apple-agx-vk`), each with a freestanding C11 `core/` + ASan/UBSan host unit tests |
-| [`acpi/`](acpi/) | `asi-acpigen` — freestanding C11 multi-SoC ACPI table generator (`MADT`, `PPTT`, `GTDT`, `FADT`, `MCFG`, `DBG2`, `SPCR`, `TPM2`, `DSDT.asl`) + `iasl` verification harness for 7 SoC profiles |
-| [`firmware/`](firmware/) | Native TianoCore EDK2 `AsiWinPkg` DXE/PEI drivers (`AppleAnsDxe`, `AppleVgicSelfTestDxe`, `AsiWinSmbiosDxe`, `AsiWinNvVarsDxe`, `AsiWinRamDiskDxe`, `AsiWinSimpleFbDxe`, `AsiWinBootManagerLib`) and macOS LLVM build script (`build_uefi.sh`) |
-| [`hypervisor/`](hypervisor/) | `ASIBOOT0` standalone boot-image packer (`pack_boot_bin.py`), EL2 Windows hypervisor host C11 regression suite (`tests/test_hv_win.c`), and reliability audit |
-| [`bringup/`](bringup/) | Safe USB-C `m1n1` tethered bring-up, live RAM/register inspection, AGX read-only probe, hardware safety runbook (zero PMU/APFS write guards), and pytest suites |
-| [`installer/`](installer/) | Native macOS SwiftUI / SwiftPM installer (`AsiWinInstaller` & `AsiWinUsbSetup`) with Dry-Run/Live safety engine, Dev Trace console, and unit tests |
-| [`tools/`](tools/) | High-assurance contract verifier (`verify_specs.py`), stack gate runner (`check_stack.py`), WDK ARM64 build/signing/WHQL scripts (`wdk_build/`), `AsiWinAgent` (`win_agent/`), dual/triple-boot Startup Picker tool (`boot_entry/`), and WinPE diagnostics (`winpe_diag/`) |
-| [`specs/`](specs/) | Single source of truth for cross-layer hardware/ABI/safety contracts (`hardware_contracts.json`) and feature specifications |
-| [`hardware/`](hardware/) | Sanitized Apple Silicon device-tree / MMIO / IRQ topology profiles (`t8112_mac14_2.*`, `t6041_mac16_5.*`, `soc_profiles.json`) and ADT/IODT parsers |
-| [`patches/`](patches/) | Out-of-tree patches for upstream components (`m1n1`, `edk2`, `qemu`, Borealis `Glass`) |
-| [`bench/`](bench/) | Automated QEMU/HVF installation, QMP screen capture, and WDK PE/ARM64 verification harnesses |
-| [`docs/`](docs/) | Deep-dive engineering documentation (architecture, FMEA, problem post-mortems, dual-boot install guide, WHQL/anti-cheat roadmap, HASE/SDD methodology) |
-
-> **Note:** Upstream reference repositories (`source/`) and all proprietary Apple firmware / Microsoft OS binaries are strictly `.gitignore`d and are never committed to this repository.
+| [`drivers/`](drivers/) | 10 WDK ARM64 kernel drivers (`apple-ans`, `apple-power`, `apple-wlan-bt` [WiFiCx + `win_bt/` BTHX], `apple-audio`, `apple-input`, `apple-agx`, `apple-media` [+ `mft/`], `apple-camera`, `apple-ane` [+ `umd/`]) + `apple-agx-vk` Vulkan ICD winsys + `common/` |
+| [`hypervisor/`](hypervisor/) | `el2_security/` (Wave 12 `ans_firewall`, `vault`, `dma_wx`, `ftpm_bitlocker`, `nvram_auth`, `blackbox_ab`, Wave 13 `nv2_nested`, and `tests/evil_guest_test.c`), `pack_boot_bin.py`, `asiwin_platform_abi_gen.py`, and `tests/` |
+| [`firmware/`](firmware/) | TianoCore EDK2 `AsiWinPkg` DXE drivers (`AppleAnsDxe`, `AppleVgicSelfTestDxe`, `AsiWinAcpiDxe`, `AsiWinBlackboxDxe`, `AsiWinNvVarsDxe`, `AsiWinRamDiskDxe`, `AsiWinSimpleFbDxe`, `AsiWinSmbiosDxe`, `AsiWinTpm2ConfigDxe`) and `build_uefi.sh` |
+| [`acpi/`](acpi/) | `asi-acpigen` freestanding C11 multi-SoC ACPI table generator (`MADT`, `PPTT`, `GTDT`, `FADT`, `MCFG`, `DBG2`, `SPCR`, `TPM2`, `DSDT.asl`) + `iasl` test suite |
+| [`specs/`](specs/) | Cross-layer ABI SSOT ([`platform_abi.json`](specs/platform_abi.json)) and hardware/driver safety contracts ([`hardware_contracts.json`](specs/hardware_contracts.json)) |
+| [`patches/`](patches/) | Out-of-tree patches for upstream [`m1n1/`](patches/m1n1/), Borealis [`glass/`](patches/glass/), [`mesa/`](patches/mesa/), and [`qemu/`](patches/qemu/) |
+| [`installer/`](installer/) | macOS SwiftUI 6-step installer (Profile A `gaming_wx` / Profile B `security_nv2`) and standalone [`RecoveryApp/`](installer/RecoveryApp/) |
+| [`tools/`](tools/) | Contract verifier (`verify_specs.py`), ABI codegen (`gen_platform_abi.py`), WDK ARM64 build/signing/firmware-extraction scripts (`wdk_build/`), `AsiWinAgent` (`win_agent/`), `AsiKbdBacklight` (`kbd_backlight/`), dual-boot tooling (`boot_entry/`), and tests (`tests/`) |
+| [`hardware/`](hardware/) | Sanitized Apple Silicon IODT/ADT profiles (`t8112_mac14_2.*`, `t6041_mac16_5.*`, `soc_profiles.json`) and parsers |
+| [`bringup/`](bringup/) | Tethered USB-C `m1n1` bring-up tools, hardware safety runbook, and pytest suites |
+| [`bench/`](bench/) | QEMU/HVF installation and WDK PE/ARM64 verification harnesses |
+| [`docs/`](docs/) | Architecture notes, Wave 11–13 ledger, FMEA, WHQL/anti-cheat roadmap, and install guides |
 
 ---
 
-## Host Unit Testing & Verification
+## Host Verification & Build Commands
 
-All driver core libraries are written in freestanding C11 (`-std=c11 -Wall -Wextra -Werror`) so they compile and run on host under **AddressSanitizer + UndefinedBehaviorSanitizer** *and* cross-compile cleanly to `--target=aarch64-pc-windows-msvc -ffreestanding -mgeneral-regs-only` (verified zero libc imports, zero FPU/NEON instructions in kernel paths).
-
-### 1. Driver C11 Unit Tests (ASan + UBSan + ARM64 MSVC Cross-Check)
+Driver cores and EL2 security modules are written in freestanding C11 (`-std=c11 -Wall -Wextra -Werror`) and tested on host with **ASan + UBSan** plus `--target=aarch64-pc-windows-msvc -ffreestanding -mgeneral-regs-only` cross-compilation checks.
 
 ```bash
-for d in apple-ans apple-agx apple-agx-vk apple-audio apple-camera apple-input apple-power apple-wlan-bt; do
+# 1. Cross-layer ABI & safety contract verifier (23 checks)
+python3 tools/verify_specs.py
+
+# 2. All 10 in-repo driver C11 test suites (ASan/UBSan + ARM64 MSVC cross-check)
+for d in apple-ans apple-agx apple-agx-vk apple-ane apple-audio apple-camera apple-input apple-media apple-power apple-wlan-bt; do
   make -C "drivers/$d" test
 done
-```
 
-### 2. Multi-SoC ACPI Table Generator & `iasl` Verification
-
-```bash
-# Requires ACPICA (`brew install acpica` on macOS or `apt install acpica-tools` on Linux)
+# 3. Multi-SoC ACPI generator & iasl validation (requires ACPICA: brew install acpica)
 make -C acpi test
-```
 
-### 3. UEFI NvVars Binary Format Unit Tests
+# 4. Wave 12 EL2 security, Wave 13 FEAT_NV2, evil-guest & hypervisor C11 tests
+for m in ans_firewall vault dma_wx ftpm_bitlocker nvram_auth blackbox_ab nv2_nested tests; do
+  make -C "hypervisor/el2_security/$m" test
+done
+make -C hypervisor/tests test
 
-```bash
+# 5. UEFI NvVars binary format & Python ABI / boot-packer / tooling pytest suites
 clang -std=c11 -Wall -Wextra -Werror -Wpedantic -fsanitize=address,undefined -O1 -g \
   firmware/AsiWinPkg/Drivers/AsiWinNvVarsDxe/AsiWinNvVarsFormat.c \
   firmware/AsiWinPkg/Drivers/AsiWinNvVarsDxe/test_nvvars_format.c \
   -o /tmp/test_nvvars_format && /tmp/test_nvvars_format
-```
 
-### 4. High-Assurance Contract Verification (`specs/hardware_contracts.json`)
-
-```bash
-python3 tools/verify_specs.py
-```
-
-Verifies INF DCH/ARM64 decorations, KMD↔ICD ABI `_Static_assert` parity, zero FPU/banned calls in kernel C sources, Q31 speaker protection invariants, ACPI↔EL2 IRQ/MSI parity, zero-PMU-write AST guards across live bring-up scripts, and `.sln`/`.vcxproj` sync in ~0.12 s.
-
-### 5. Python Tooling & Bring-Up Test Suites
-
-```bash
 python3 -m pytest \
+  tools/tests/test_platform_abi.py \
+  hypervisor/tests/test_pack_boot_bin.py \
+  hypervisor/tests/test_pack_boot_bin_wave12.py \
   tools/boot_entry/test_setup_win11_boot_entry.py \
   bringup/test_m2_agx_probe.py \
   bringup/test_m2_dynamic_ram_and_inspect.py \
-  hypervisor/tests/test_pack_boot_bin.py \
   tools/test_vlink_and_tooling.py
 ```
 
-### 6. Windows ARM64 WDK Driver Build & Local Firmware Extraction
+### WDK ARM64 Driver Build & Local Firmware Extraction
 
-Building signed `.sys` / `.cat` / `.dll` binaries requires a Windows 11 ARM64 environment with **Visual Studio Build Tools (ARM64)** and **WDK 10.0.28000+**:
+Building signed `.sys` / `.cat` / `.dll` driver packages requires Windows 11 ARM64 with Visual Studio Build Tools (ARM64) and WDK `10.0.28000+` using [`tools/wdk_build/AsiWinDrivers.sln`](tools/wdk_build/AsiWinDrivers.sln) (`Release|ARM64`) or [`tools/wdk_build/build_wdk_parallels.py`](tools/wdk_build/build_wdk_parallels.py). Extract runtime peripheral firmware strictly read-only from your own macOS installation via:
 
-1. Build all 8 kernel drivers + `AppleAgxVkIcd` via [`tools/wdk_build/AsiWinDrivers.sln`](tools/wdk_build/AsiWinDrivers.sln) (`Release|ARM64`) or automate from macOS via [`tools/wdk_build/build_wdk_parallels.py`](tools/wdk_build/build_wdk_parallels.py) and [`tools/wdk_build/SignAndStage.ps1`](tools/wdk_build/SignAndStage.ps1).
-2. Extract required vendor Wi-Fi/BT/MTP firmware strictly read-only from your own macOS installation:
-   ```bash
-   python3 tools/wdk_build/extract_macos_firmware.py --help
-   ```
-3. See [`docs/INSTALL_AND_DUALBOOT_GUIDE.md`](docs/INSTALL_AND_DUALBOOT_GUIDE.md) and [`bringup/HARDWARE_SAFETY_RUNBOOK.md`](bringup/HARDWARE_SAFETY_RUNBOOK.md) before touching any live Apple Silicon hardware.
+```bash
+python3 tools/wdk_build/extract_macos_firmware.py --help
+```
 
 ---
 
-## Credits & Legal
+## License & Support
 
-- **[Asahi Linux / m1n1](https://github.com/AsahiLinux/m1n1):** Foundational Apple Silicon reverse engineering, hardware documentation, and the `m1n1` EL2 hypervisor/bootloader base.
-- **[TianoCore EDK2](https://github.com/tianocore/edk2):** Open-source UEFI firmware framework powering `AsiWinPkg`.
-- **Aurora Silicon / Borealis Glass:** Apple Silicon WDDM GPU driver architecture and research informing our Phase-2 `AppleAgxWddm` port.
-- **[Mesa / Honeykrisp](https://mesa3d.org):** Apple Silicon Vulkan/AGX compiler and DRM UAPI design patterns.
-
-### License & Proprietary Notice
-
-Original AsiWin source code is licensed under the **[MIT License](LICENSE)** (with select EDK2-facing modules under `BSD-2-Clause-Patent` as noted in their `SPDX-License-Identifier` headers).
-
-**No Apple firmware blobs and no Microsoft Windows binaries or OS images are included in or redistributed by this repository.** Users must supply their own licensed Windows 11 ARM64 installation media and extract vendor hardware firmware strictly from their own Mac's macOS installation.
+- **License:** MIT License ([`LICENSE`](LICENSE)). Per-file component licenses (`BSD-2-Clause-Patent`, `GPL-2.0-or-later OR MIT`), upstream attributions, clean-room firmware policy, and trademark notices are documented in [`THIRD_PARTY_NOTICES.md`](THIRD_PARTY_NOTICES.md).
+- **Support Development:** [Boosty](https://boosty.to/parhelios/donate) · [YooMoney](https://yoomoney.ru/to/4100119696403242)

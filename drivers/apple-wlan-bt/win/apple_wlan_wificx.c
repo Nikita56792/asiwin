@@ -7942,21 +7942,16 @@ static VOID WlanEmitBssEntryListIndication(_In_ PAPPLE_WLAN_DEVICE_CONTEXT DevCt
                          ? DevCtx->BssCache.count
                          : BRCM_MAX_SCAN_BSSS;
         if (chunk == 0U && DevCtx->LastSecBcnFullHex[0] == '\0') {
-            /* Auto-snapshot first School* (or first RSN) BSS Beacon IEs for instant diagnostics */
+            /* Auto-snapshot first RSN BSS Beacon IEs for instant diagnostics */
             const brcm_bss_entry_t *pick = NULL;
             for (uint32_t bi = 0U; bi < totalCount; bi++) {
                 const brcm_bss_entry_t *e = &DevCtx->BssCache.entries[bi];
                 if (!e->valid || e->ie_len < 2U) {
                     continue;
                 }
-                if (e->ssid_len >= 6U &&
-                    e->ssid[0] == 'S' && e->ssid[1] == 'c' && e->ssid[2] == 'h' &&
-                    e->ssid[3] == 'o' && e->ssid[4] == 'o' && e->ssid[5] == 'l') {
+                if ((WlanDiagParseSecurityFlags(e) & 0x02U) != 0U) {
                     pick = e;
                     break;
-                }
-                if (pick == NULL && (WlanDiagParseSecurityFlags(e) & 0x02U) != 0U) {
-                    pick = e;
                 }
             }
             if (pick != NULL) {

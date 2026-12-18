@@ -1,9 +1,9 @@
 # Apple M4 Family (`T8132` M4 · `T6040` M4 Pro · `T6041` M4 Max) — Upstream Repositories, Architecture Delta, Codebase Audit & Bare-Metal Windows 11 ARM64 Bring-Up Guide
 
-> **Engineering Honesty & Verification Contract**
-> - **Upstream ecosystem status** was verified via live web research across Asahi Linux, Aurora Silicon (`Glass` / `aura` / `mu` / `mesa`), Gravity Linux, SiliconCamp, NT-for-ASi, WatariBoot, and Linux 7.3/7.4 kernel submissions (through late 2026).
-> - **Local `asiwin` status** was audited directly (read-only) against `acpi/src/profiles.c`, `hardware/soc_profiles.json`, `hardware/t6041_mac16_5.{h,json}`, `drivers/*`, `firmware/AsiWinPkg/*`, `installer/Sources/AsiWinInstallerCore/HardwareInspector.swift`, `bringup/asiwin_tether.py`, `/Volumes/w11-dev/m1n1/unified-m1n1-win/`, `/Volumes/w11-dev/borealis-build/Glass/`, and `/Volumes/w11-dev/borealis-build/sources/mesa/`.
-> - **Zero exaggeration:** Live bare-metal Windows 11 ARM64 proof in `asiwin` currently exists on **M2 Air (`Mac14,2` / `T8112`)**. Every M4 (`T6041` / `T6040` / `T8132`) artifact in this repository is currently **host-tested, live-IODT-verified (`Mac16,5`), or WDK-compiled**, and has **not yet executed a live bare-metal Windows 11 boot on M4 silicon**.
+> **Engineering Honesty & Verification Contract (Updated 2026-12-16, `HEAD f107c09`)**
+> - **Upstream ecosystem status** was verified via live research across Asahi Linux, Aurora Silicon (`Glass` / `aura` / `mu` / `mesa`), Gravity Linux, SiliconCamp, NT-for-ASi, WatariBoot, and Linux 7.3/7.4 kernel submissions (through late 2026).
+> - **Local `asiwin` status** was audited directly against `acpi/src/profiles.c`, `hardware/soc_profiles.json`, `hardware/t6041_mac16_5.{h,json}`, `specs/hardware_contracts.json`, `specs/platform_abi.json`, `drivers/*`, `firmware/AsiWinPkg/*`, `hypervisor/el2_security/*`, `installer/Sources/AsiWinInstallerCore/*`, `bringup/{asiwin_tether,m4_live_l2}.py`, and exported out-of-tree patches (`patches/m1n1/asiwin-el2-hypervisor.patch`, `patches/glass/asiwin-m4-g16.patch`, `patches/mesa/asiwin-m4-g16-va-layout.patch`). Out-of-tree build directories use `$W11_DEV` notation (configured via `tools/env.sh`).
+> - **Strict silicon boundary:** Live bare-metal Windows 11 ARM64 proof in `asiwin` now exists on **both Apple M4 (`T8132`, `Mac16,13` MacBook Air 15") AND Apple M2 (`T8112`, `Mac14,2` MacBook Air 13")**. On **M4 (`T8132`)**, live bare-metal execution is verified end-to-end through **Wave 11** (3D GPU `AppleAgxWddm 0.1.895.14` + 8-DLL Mesa Vulkan 1.4 / D3D11 / D3D12 + Direct DCP, NPU `AppleAne 2.0.7.2`, ISP Camera `AppleIsp 1.0.0.22`, AOP Mic & 6-speaker audio `AppleAudio 1.0.0.33`, CPPC v3 & PMU power-off `ApplePower 1.0.0.27`, split-BAR ANS2 NVMe `AppleAns 1.0.0.13`), **Wave 12** (EL2 ANS2 LBA-firewall with compacted virtual GPT, 64 MiB `ASIWIN_EL2_VAULT`, persistent fTPM 2.0, UEFI Secure Boot & Authenticated NVRAM), **Wave 13** (`FEAT_NV2` nested virtualization live boot), and **Quiet `RELEASE` UEFI** (`14.5 s` cold boot, `PNP_ERRORS=0`). By contrast, **M4 Pro (`T6040`) and M4 Max (`T6041`, live `Mac16,5` IODT 830/830 regs)** remain **staged / unbooted** on physical silicon.
 
 ---
 
@@ -17,7 +17,7 @@
 | **Community M4 Pro Linux (`Omarchy-M4-Native`)** | — | **Experimental TTY/desktop** (`SMC`, `AOP` sensors, `BCM4388` Wi-Fi/BT with `allow_bcm4388=1`) | — | Confirms `BCM4388` (`14e4:4434`/`5f72`) requires binding `brcmfmac` before Bluetooth HCI on M4. |
 | **Aurora Silicon `Glass` (Windows 11 ARM64)** | **Not yet supported** (untested target) | **Not yet supported** (untested target) | **Not yet supported** (untested target) | `Glass` hardware-verified targets are **M3 Max (`T6031` `j516c`)**, **M5 Air (`T8142` `j813`)**, and **M6 (`T8152` `j804`)**; `aurora-silicon/mesa` already carries `G16G`/`G16S`/`G16C` AGX3 command-stream packing. |
 | **SiliconCamp / NT-for-ASi (Windows 11 ARM64)** | **UEFI builds only** (`MAC16_3_EFI.fd` v0.9.0 + 10 `m1n1-windows` M4 patches) | No firmware package (`docs/t604x.md` only) | No firmware package (`docs/t604x.md` only) | Neither SiliconCamp nor NT-for-ASi has booted the Windows 11 kernel on physical M4 hardware. |
-| **Local `asiwin` stack (this workspace)** | Partial ACPI/EDK2 + full ANS/AGX/Power/Camera/Media/ANE core tables; **unbooted** | `m1n1` XHCI/PCIe/PSCI/CPPC + `ApplePower` only; **missing ACPI/EDK2/INFs** | **Live `Mac16,5` IODT (`830/830` regs)**, full 12-stub ACPI, `ASI_WIN_EFI-t6041-hvc.fd` (3 MiB), `asiwin-t6041-boot.bin` (5.76 MiB), 10 WDK drivers; **unbooted** | Closest local path to live M4 Windows 11 boot; 8 concrete code gaps identified in Section 5 below. |
+| **Local `asiwin` stack (`HEAD f107c09`)** | **LIVE-VERIFIED on `Mac16,13` (MBA 15")**: Quiet `RELEASE` UEFI (`14.5 s` cold boot, `PNP_ERRORS=0`), Wave 11 (3D GPU `AppleAgxWddm 0.1.895.14` + 8 Mesa UMDs + Direct DCP, NPU `2.0.7.2`, ISP Camera `1.0.0.22`, AOP Mic `1.0.0.33`, CPPC v3 & PMU power-off `1.0.0.27`, ANS2 `1.0.0.13`), Wave 12 (EL2 ANS2 LBA-firewall, Vault, fTPM, Secure Boot), Wave 13 (`FEAT_NV2` live boot) | **Staged / unbooted**: `m1n1` XHCI/PCIe/PSCI/CPPC + `DsdtT6040.{asl,inf}` + `AsiWinPkg` target + all 10 WDK driver INFs (`APPL6040`/`APA06040`/etc.) + Glass `APG26040` | **Staged / unbooted**: live `Mac16,5` IODT (`830/830` regs), full 12-stub ACPI (`t6041-16c`/`14c`), `ASI_WIN_EFI-t6041-hvc.fd`, `asiwin-t6041-boot.bin`, all 10 WDK drivers + Glass `APG26041` | `T8132` M4 is production-class live-verified end-to-end; `T6040` and `T6041` share the same M4 EL2/UEFI/driver codebase and await physical silicon bring-up. |
 
 ---
 
@@ -41,10 +41,10 @@
 
 | Repository | URL | Key Branch(es) | Maintainers | Role & M4 Status |
 | :--- | :--- | :--- | :--- | :--- |
-| **aurora-silicon/Glass** | https://github.com/aurora-silicon/Glass | `unified-windows` *(default)* | Aurora Silicon | Open-source MIT Windows 11 ARM64 driver stack (60 drivers, 47 host test suites): `AicHal`, **Borealis** `AppleAgxWddm` (unified WDDM + DCP), `AppleDisplay` (DCP v27.2 120 Hz ProMotion HDR), `AppleNvme`, `AppleMtpHid` (Force Touch), `AppleBcmWifi`/`Bt`, `AppleCentauri*`, `AppleIsp`, `AppleAne`, `AppleAvd`/`Ave`, `AppleCpuFreqPep`, `AppleTso`. Verified on M3 Max (`T6031`), M5 (`T8142`), M6 (`T8152`); **M4 is NOT YET a supported boot target** (`agxw_profile.c` lacks G16 profiles). |
+| **aurora-silicon/Glass** *(+ `patches/glass/asiwin-m4-g16.patch`)* | https://github.com/aurora-silicon/Glass | `unified-windows` *(upstream)* · `asiwin-m4-g16` *(local patch)* | Aurora Silicon / AsiWin | Open-source MIT Windows 11 ARM64 driver stack (`AicHal`, **Borealis** `AppleAgxWddm` + Direct DCP `AppleDisplay`, `AppleAne`, `AppleIsp`, etc.). Upstream targets M3 Max (`T6031`), M5 (`T8142`), and M6 (`T8152`). **AsiWin's `patches/glass/asiwin-m4-g16.patch` extends Glass to M4 (`T8132` live-verified: `AppleAgxWddm 0.1.895.14` Pure-UMA 42-bit `G16G` + Direct DCP 10-bit Display P3 + native panel backlight, `AppleAne 2.0.7.2` H16 NPU, `AppleIsp 1.0.0.22` 12MP ISP17 Camera)** and stages `APG26040`/`APG26041` for M4 Pro/Max. |
 | **aurora-silicon/aura** | https://github.com/aurora-silicon/aura | `unified-windows` *(Win)* · `main` *(Linux)* | Aurora Silicon | `m1n1`-derived EL2 hypervisor with `FEAT_NV2` + emulated GICv3/GICv2m (Hyper-V/WSL2 verified on `T6031` & `T8142`), SPTM handling, and USB proxy. |
 | **aurora-silicon/mu** | https://github.com/aurora-silicon/mu | `unified-windows` | Aurora Silicon | Project Mu UEFI + per-Mac ACPI/CSRT/MADT/SMBIOS publication for Glass targets. |
-| **aurora-silicon/mesa** | https://github.com/aurora-silicon/mesa | `unified-windows` *(Win)* · `aurora-wip` *(Linux)* | Aurora Silicon | **Borealis UMDs**: Vulkan 1.4 ICD (`vulkan_asahi.dll`), native ARM64X D3D12 (`AuroraD3D12.dll`), `AuroraD3D11`, OpenGL (`VK_DRIVER_ID_AURORA_BOREALIS`). **ALREADY implements AGX3 command-stream packing, USC Gen 3 compiler, and drm-shim contracts for `AGX_CHIP_G16G` (`0x8132`), `AGX_CHIP_G16S` (`0x6040`), and `AGX_CHIP_G16C`/`G16X` (`0x6041`)** (compile/test-grounded, not yet M4-Windows hardware-verified). |
+| **aurora-silicon/mesa** *(+ `patches/mesa/asiwin-m4-g16-va-layout.patch`)* | https://github.com/aurora-silicon/mesa | `unified-windows` *(upstream)* · `asiwin-m4-g16-latest` *(local patch)* | Aurora Silicon / AsiWin | **Borealis UMDs** (8 DLLs on M4: `AuroraD3D11*.dll` ARM64X/ARM64/EC, `AuroraD3D12*.dll` ARM64X/ARM64/EC, `vulkan_asahi.dll` & `vulkan_asahi_ec.dll` Honeykrisp Vulkan 1.4 ICD). **Live-verified on M4 `T8132` (`G16G`)** with `patches/mesa/asiwin-m4-g16-va-layout.patch`; also carries AGX3 command-stream packing for `G16S` (`0x6040`) and `G16C`/`G16X` (`0x6041`). |
 | **aurora-silicon/aurora-installer** | https://github.com/aurora-silicon/aurora-installer | `main` | Aurora Silicon | Extracts per-machine macOS vendor firmware (`ESP:\vendorfw\firmware.tar` + SHA-256 manifest) for Windows & Linux. |
 | **aurora-silicon/linux** & **u-boot** | https://github.com/aurora-silicon/linux · `/u-boot` | `aurora-edge` / `main` | Aurora Silicon | Linux kernel & U-Boot trees powering Fedora/Debian/NixOS/Omarchy Aurora on M1–M5. |
 | **0xFlan/SiliconCamp** | https://github.com/0xFlan/SiliconCamp | `main`, release `v0.9.0` (local snapshot in `source/SiliconCamp-main`) | `0xFlan` | Native Windows bring-up research for **M4 `Mac16,3` (`J624` / `T8132`)**: 10 `m1n1-windows` vGIC/PSCI/PCIe M4 patches, Project Mu `MAC16_3_EFI.fd`, `AppleVgicSelfTestDxe`, `scripts/check-acpi.py`, `docs/t604x.md`. No live M4 Windows boot yet; no `T604X` UEFI package. |
@@ -118,8 +118,8 @@ Every address below for `T6041` (`Mac16,5`) and `T8112` (`Mac14,2`) is verified 
 - On `T6041` (`Mac16,5`): base `0x502400000`, size `0x1CC000`, `event` at `+0x40000` (`0x502440000`), `extint` at `+0x10000`, stride `0x4A00`.
 - Like AICv2, AICv3 has **no hardware per-CPU IRQ affinity register** (`AIC23_IRQ_CFG_TARGET` is a static die/event-group selector; writing a CPU ID drops IRQs). Per-CPU GICD_IROUTER affinity is emulated cleanly in software via `hv_win_vgic_deliver_aic_irq()` + fast IPIs.
 - **ARM GICv3 SPI Limit (`<= 1019`):** M4 AICv3 IRQ numbers routinely reach `1500..2583`. `hv_win_msi.c` remaps high AIC3 IRQs & MSI-colliding IRQs (`[512..703]`) into deterministic guest SPIs `[704..767]`:
-  - `T6041`: `XHC1` (`1651..1654`) -> `704..707`, `XHC2` (`1683..1686`) -> `708..711`, `ANS0` (`2583`) -> `712`, `COM0` (`1559`) -> `713`, `CAM0` (`646`) -> `715`, `PCIe0 MSI` (`2071..2102`) -> `512..543`.
-  - **Missing remap to add:** `T6041` `GFX-ASC` I2A IRQ (`1503`) -> `714` (`HV_WIN_PLAT_AGX0_SPI`) or `718`; and `T8132` `UART0` (`1046`), `AINP` (`1047`), `USB_DRD*`, `ANS0` (`1004`–`1018`).
+  - `T8132` (live-verified on `Mac16,13`): platform SPIs `AGX0=714`, `CAM0=715`, `GED0=716`, `VUART0=717`, `MED0=719..721`, `ANE0=722`, plus remapped `XHC0`/`XHC1`, `ANS0`, `AINP`, and PCIe MSI vectors — all checked by `tools/verify_specs.py` Checks 13 & 16.
+  - `T6041` (staged from live `Mac16,5` IODT): `XHC1` (`1651..1654`) -> `704..707`, `XHC2` (`1683..1686`) -> `708..711`, `ANS0` (`2583`) -> `712`, `COM0` (`1559`) -> `713`, `CAM0` (`646`) -> `715`, `PCIe0 MSI` (`2071..2102`) -> `512..543`; `GFX-ASC` I2A IRQ (`1503`) remaps to SPI `714` (`HV_WIN_PLAT_AGX0_SPI`) when bringing up `T6041` WDDM 3D.
 
 ### 4.4 Deep-Dive: AGX3 (`G16G` / `G16S` / `G16X`) 42-Bit Unified GPU Architecture
 
@@ -128,45 +128,41 @@ Every address below for `T6041` (`Mac16,5`) and `T8112` (`Mac14,2`) is verified 
   - **42-bit UAT** (`vm_start = 0x4000`, `vm_end = (1 << 42) - 0x8000`, 2048-entry root, 6 root index bits; `rtkit_private_vm_base = 0xfffffc0000000000` on `T6041`).
   - **`iop,ascwrap-v6`** firmware mailbox (`gfx-asc @ 0x28A600000`, `CPU_CONTROL 0x44`, `A2I_SEND0/1 0x8800/0x8808`, `I2A_RECV0/1 0x8830/0x8838`).
   - **USC Gen 3**, **`DRM_ASAHI_GPU_HAL_200`**, Dynamic Caching, Hardware Ray Tracing / Mesh Shaders, multi-command submission (`max_commands_per_submission = 64`), and **v6 submit private contract** (`agxw_submit_private_v6`, 32-byte header).
-  - **Key discovery from our local audit:** `aurora-silicon/mesa` (`sources/mesa/src/asahi/`) **already has full `AGX_CHIP_G16G`, `AGX_CHIP_G16S`, and `AGX_CHIP_G16C` (`0x6041`) packing & compiler support** (`genxml/agx3_cmdstream.h`, `genxml/tests/test-agx3-packing.c`, `drm-shim/asahi_noop.c`), whereas **`Glass/drivers/AppleAgxWddm`** only wires `G14` (39-bit), `J516C` (`G15C` M3 Max), and `J813` (`G17G` M5 Air) — meaning bringing Borealis 3D to M4 is primarily a **KMD profile + initdata/boot adaptation** on top of an already-working 42-bit AGX3 WDDM engine!
+  - **Wave 11 M4 `T8132` Live-Verified Result (`patches/glass/asiwin-m4-g16.patch` + `patches/mesa/asiwin-m4-g16-va-layout.patch`):** AsiWin completed the full 42-bit AGX3 KMD profile (`AGXW_PROFILE_G16G` / `ACPI\APG28132`, Pure-UMA aperture/VRAM accounting, Direct DCP 10-bit Display P3 + native panel backlight) in `AppleAgxWddm 0.1.895.14` (`0.1.895.13` in exported patch) and paired it with all 8 ARM64/ARM64EC/ARM64X Mesa Borealis UMDs (`AuroraD3D11*.dll`, `AuroraD3D12*.dll`, `vulkan_asahi*.dll`), delivering live hardware-accelerated 3D gaming, DWM composition, and Vulkan 1.4 / D3D11 / D3D12 on physical `Mac16,13` M4 hardware. `APG26040` (`G16S`) and `APG26041` (`G16X`) are staged in `AppleAgxWddm.inx` awaiting physical `T6040`/`T6041` silicon bring-up.
 
 ---
 
-## 5. Local `asiwin` Codebase Audit: What Already Exists vs. Remaining Gaps for M4
+## 5. Local `asiwin` Codebase Audit (`HEAD f107c09`): Live `T8132` Status vs. Remaining `T6040`/`T6041` Gaps
 
-### 5.1 Subsystem-by-Subsystem Audit Matrix (`T6041` M4 Max · `T6040` M4 Pro · `T8132` M4)
+### 5.1 Subsystem-by-Subsystem Audit Matrix (`T8132` M4 · `T6040` M4 Pro · `T6041` M4 Max)
 
-| Layer / Component | Local File(s) Audited | `T6041` (M4 Max) | `T6040` (M4 Pro) | `T8132` (M4) | Exact Status & Verified Gaps |
+| Layer / Component | Repo / Patch Path (`$W11_DEV` for external builds) | `T8132` (M4) | `T6040` (M4 Pro) | `T6041` (M4 Max) | Exact Status & Remaining Gaps |
 | :--- | :--- | :---: | :---: | :---: | :--- |
-| **Hardware Manifests** | `hardware/soc_profiles.json`, `hardware/t6041_mac16_5.{h,json}` | **100% Live IODT** (`830/830` regions) | Partial (referenced in `SiliconCamp/docs/t604x.md`, no JSON) | Partial (`soc_profiles.json` from `Mac16,3`) | **Gap:** Need live `t6040` and full `t8132` IODT/ADT JSONs (including USB/Display/Audio/Camera/ANE/Media windows for `T8132` & `T6040`). |
-| **m1n1 Core (`aic`, `smp`, `nvme`, `pcie`, `sart`, `chickens`)** | `/Volumes/w11-dev/m1n1/unified-m1n1-win/src/{aic,smp,nvme,pcie,sart,chickens,soc}.c` | **Ready** | **Ready** | **Ready** | AICv3 dynamic ADT, `NVME_T8132`, `SARTv3`/`v4`, `APCIE_T8132`, SMP `>4`-core clusters, `features_m4`, `SMCR_EL2.EZT0` all present. |
-| **m1n1 `cpufreq.c`** | `/Volumes/w11-dev/m1n1/unified-m1n1-win/src/cpufreq.c:72,112,188,411,533` | **GAP (Missing `case T6041:`)** | **Ready** (skips `0x440f8`) | **GAP (Missing `case T8132:`)** | **CRITICAL GAP #1:** `cpufreq.c` only switches on `case T6040:`; `T6041` and `T8132` print `Chip 0x6041/0x8132 is unsupported` and stay at boot P-state. Trivial 10-line fix (`T6041` shares `t6040_clusters`, `T8132` uses 2 clusters + skips `0x440f8`). |
-| **m1n1 EL2 Windows HV (`hv.c`, `vgic`, `psci`, `msi`, `pcie`, `xhci`, `ans`, `cppc`, `sleep`, `tpm`, `aop`, `mtp`)** | `/Volumes/w11-dev/m1n1/unified-m1n1-win/src/hv/hv*.c` | **Ready** (42-bit vGIC, `HCR_EL2.TWI`, SME/MTE mask, CPPC v3, ANS, PCIe, XHCI, CAM SPI 715, SMC IRQ 999) | **Ready** (PCIe, XHCI, PSCI, CPPC v3 profiles present) | **Mostly Ready** (needs low-1GB USB DWC3 Stage-2 map check) | **Gap:** Verify `T8132` low-1GB DWC3 Stage-2 mapping (`0x02280000..0x1A280000`) and `T8132` AIC3 UART/AINP IRQ remaps (`>1019`) in `hv_win_msi.c`. |
-| **m1n1 EL2 AGX Broker (`hv_win_agx.c`)** | `/Volumes/w11-dev/m1n1/unified-m1n1-win/src/hv/hv_win_agx.c:1242` | **GAP (`T8112`-only)** | **GAP (`T8112`-only)** | **GAP (`T8112`-only)** | **CRITICAL GAP #2a:** Line 1242 hard-returns `-1` if `chip_id != T8112` (G14G V13.5 initdata only). M4 needs AGX3 42-bit `ascwrap-v6` handoff (or direct KMD ownership as in `aurora-silicon/Glass`). |
-| **ACPI Generator (`asi-acpigen`)** | `acpi/src/profiles.c` | `t6041-16c`, `t6041-14c` (12 stubs + TPM + EL2 sensor) | **GAP (No profile)** | `t8132-10c` (only 3 legacy stubs!) | **CRITICAL GAP #3:** (a) No `t6040-14c`/`t6040-12c` profile. (b) `t8132-10c` lacks `XHC1/AUD0/PEP0/SMC0/UCM0/CAM0/ATC/el2_sensor/media/ane` AND emits unremapped IRQs `1046`/`1047` (`>1019` GICv3 limit!). (c) `t6041` lacks `.media` (`MED0`) & `.ane` (`ANE0`) descriptors, has `AGX0.irq = 0` (needs GFX-ASC SPI remap), and keeps `AINP`/`ANS0` disabled until live M4 bring-up. |
-| **EDK2 UEFI (`AsiWinPkg`)** | `firmware/AsiWinPkg/AsiWinPkg.{dsc,fdf}`, `firmware/build_uefi.sh`, `/Volumes/w11-dev/edk2/out/` | **Built** (`ASI_WIN_EFI-t6041-hvc.fd`, 3.00 MiB) + `asiwin-t6041-boot.bin` | **GAP (Not in `.dsc`/`build_uefi.sh`)** | **Wired in `.dsc`/`build_uefi.sh`** (not yet built in `out/`) | **Gap:** Add `T6040` build target + runtime ADT CPU-count MADT/PPTT patching so 14c/16c `T6041`, 12c/14c `T6040`, and 8c/10c `T8132` SKUs don't require separate static `.fd` images. |
-| **Driver: `AppleAns` (NVMe)** | `drivers/apple-ans/` | **Ready** (`ACPI\APPL6041`, split-BAR, IOQ `0x1200`/`0x1208`, `SARTv3`) | **GAP** (missing `APPL6040` INF/profile) | **Ready** (`ACPI\APPL8132`, split-BAR, IOQ, `SARTv4`) | Host-tested for `T6041` & `T8132` (including 42-bit PA `0x10040000000`/`0x10050000000`). Add `T6040` alias to `T6041` profile. |
-| **Driver: `AppleInput` (MTP)** | `drivers/apple-input/core/asi_dockchannel_mtp.h:25-27` | **Built** (`ACPI\APPL0004`), **1 header bug!** | Shares `APPL0004` | Legacy `APPL0001` in `profiles.c` (M4 laptops use MTP `APPL0004`!) | **HIGH GAP #4:** `asi_dockchannel_mtp.h:25-27` still defines `reg[0..2]` (`0x514B00/14/30000`) instead of live `Mac16,5` IODT `reg[1..3]` (`0x514B14/30/34000` used by `profiles.c:164-166`). Needs M4 `tpmtfw` extraction (`j616c`/`j614c`/`j604`/`j713`/`j715`). |
-| **Driver: `ApplePower` (DVFS/SMC/UCM/ATC)** | `drivers/apple-power/core/apple_dvfs_pep.c` | **Ready** (3 clusters, `skip_misc_440f8=true`, dual-fan, SMC IRQ 999, `ATC0..2`) | **Ready** (`T6040` 14c profile + `skip_misc_440f8=true`) | **Ready** (`T8132` 10c profile + `skip_misc_440f8=true`) | Best M4 coverage of all local drivers — explicitly supports all three M4 SoCs (`T8132`, `T6040`, `T6041`). |
-| **Driver: `AppleWlanBt`** | `drivers/apple-wlan-bt/` | **Ready** (`14e4:4434` / `14e4:5F72`, `T6041` BARs, `host-active-bcm4388c2-hostomel` staged) | Shares PCI IDs `14e4:4434`/`5F72` | Shares PCI IDs `14e4:4434`/`5F72` | Works via PCIe VID/DID across all `BCM4388` M4 Macs (verify Wi-Fi-before-BT init ordering per `Omarchy-M4-Native` finding). |
-| **Driver: `AppleAudio`** | `drivers/apple-audio/` | **Ready** (`ACPI\APA06041`, 6× `SN012776` + `CS42L84`) | **GAP** (missing `APA06040`) | **Ready** (`ACPI\APA08132`) | Verify live `T6041` NCO clock programming & active-low amp GPIO reset lines on M4 hardware. |
-| **Driver: `AppleCamera` (ISP)** | `drivers/apple-camera/` | **Ready** (`ACPI\APC06041`, `0x580000000`, 12MP Center Stage) | **GAP** (missing `APC06040`) | **Ready** (`ACPI\APC08132`, 12MP) | Needs per-machine M4 ISP setfile extraction from macOS 15+/26+. |
-| **Driver: `AppleMedia` (AVD/AVE/AJP)** | `drivers/apple-media/` | **Core Ready** (`ACPI\APM06041`, dual engine + HW AV1) | **GAP** (missing `APM06040`) | **Core Ready** (`ACPI\APM08132`, HW AV1) | Needs `MED0` block added to `t6041`/`t8132` in `acpi/src/profiles.c`. |
-| **Driver: `AppleAne` (NPU)** | `drivers/apple-ane/` | **Core Ready** (`ACPI\APN06041`, live IODT `H16` 38 TOPS, `ane-type=0x110`, `dart-id=35`) | **GAP** (missing `APN06040`) | **Core Ready** (`ACPI\APN08132`, `H16` 38 TOPS) | Needs `ANE0` block added to `t6041`/`t8132` in `acpi/src/profiles.c`. |
-| **3D GPU: Borealis (`Glass/AppleAgxWddm` + `mesa`)** | `/Volumes/w11-dev/borealis-build/{Glass,sources/mesa}` | **Mesa Ready (`G16C`/`0x6041`)** · **Glass KMD GAP** | **Mesa Ready (`G16S`/`0x6040`)** · **Glass KMD GAP** | **Mesa Ready (`G16G`/`0x8132`)** · **Glass KMD GAP** | **CRITICAL GAP #2b:** `Glass/drivers/AppleAgxWddm` needs `AGXW_PROFILE_G16G`/`G16S`/`G16X` (42-bit UAT), G16 family/chip ID decode in `agxw_agx3_params.c`, G16 boot initdata in `agxw_agx3_boot.c`, and `APG28132`/`APG26040`/`APG26041` in `AppleAgxWddm.inx`. |
-| **Native Display (`AppleDisplay` DCP)** | `/Volumes/w11-dev/borealis-build/Glass/drivers/AppleDisplay/` | **GAP** (v27.2 proven on `j516c` M3 Max; untested on M4 DCP) | **GAP** | **GAP** | Initial M4 bring-up uses GOP linear FB + EL2 shadow blitter (no DCP dependency); native 120 Hz ProMotion/VRR/HDR requires M4 DCP v26/v27.2 tracing & binding. |
-| **Installer & Bring-Up Scripts** | `installer/Sources/AsiWinInstallerCore/HardwareInspector.swift`, `bringup/{asiwin_tether,m2_live_l2,m2_extract_and_stage}.py` | Mapped in installer (`Mac16,5`/`6`, missing `Mac16,9` literal); supported in `asiwin_tether.py` | Mapped in installer (`Mac16,7`/`8`/`11`); missing in `asiwin_tether.py` | Mapped in installer (`Mac16,1..3,10,12,13`); missing in `asiwin_tether.py` | **Gap:** Add `Mac16,9` literal + `Mac16,x` board profiles in `HardwareInspector.swift`; generalize `m2_live_l2.py` & `m2_extract_and_stage.py` for M4 (`m4_live_l2.py` / `m4_extract_and_stage.py`). |
+| **Hardware Manifests** | `hardware/soc_profiles.json`, `hardware/t6041_mac16_5.{h,json}`, `specs/hardware_contracts.json` | **Live-Verified (`Mac16,13`)** (full `live_t8132_mmio_anchors` + `Mac16,1..3,10,12,13`) | Board profiles in `hardware_contracts.json`; no live IODT JSON yet | **100% Live IODT** (`Mac16,5`, `830/830` regions) | **Gap (`T6040` only):** Capture live `T6040` IODT/ADT JSON on physical M4 Pro hardware. |
+| **m1n1 Core & `cpufreq` (`aic`, `smp`, `nvme`, `pcie`, `sart`, `chickens`)** | `patches/m1n1/asiwin-el2-hypervisor.patch` (`$W11_DEV/m1n1/...`) | **Live-Verified (M4)** (AICv3, `NVME_T8132`, `SARTv4`, `APCIE_T8132`, `cpufreq` + `0x440f8` guard) | **Ready / Staged** (`0x440f8` guard, 3-cluster SMP) | **Ready / Staged** (3-cluster SMP, `SARTv3`, `NVME_T8132`) | Core EL2 hardware layer proven live on `T8132`; verify `T6041`/`T6040` live boot & multi-cluster `cpufreq` on physical silicon. |
+| **m1n1 EL2 Windows HV + Wave 12/13 (`el2_security`)** | `patches/m1n1/asiwin-el2-hypervisor.patch`, `hypervisor/el2_security/{ans_firewall,vault,dma_wx,ftpm_bitlocker,nvram_auth,blackbox_ab,nv2_nested}/` | **Live-Verified (Wave 11–13)** (42-bit vGIC + Direct ICC, `HCR_EL2.TWI`, ANS2 LBA-firewall w/ compacted virtual GPT, 64 MiB Vault, fTPM, Auth NVRAM `0xC6000040`, `FEAT_NV2` live boot) | **Ready / Staged** (42-bit vGIC, CPPC v3, PCIe, XHCI, Wave 12/13 modules) | **Ready / Staged** (42-bit vGIC, CPPC v3, ANS, PCIe, XHCI, CAM SPI 715, SMC IRQ 999) | All 7 freestanding EL2 security & `FEAT_NV2` modules verified by `verify_specs.py` Checks 19–23 and live-booted on `T8132`; unbooted on `T6040`/`T6041`. |
+| **ACPI Generator (`asi-acpigen`)** | `acpi/src/profiles.c`, `firmware/AsiWinPkg/AcpiTables/Dsdt{T8132,T6040,T6041}.asl` | **Live-Verified (`t8132-10c`)** (full 12+ stubs, CPPC v3, S0ix `_LPI`, `SENR`, `AGX0`/`CAM0`/`MED0`/`ANE0`) | `DsdtT6040.{asl,inf}` staged in EDK2 (`profiles.c` lacks dedicated `t6040-*` generator entry) | **Staged (`t6041-16c`, `t6041-14c`)** (12 stubs + TPM + EL2 sensor; `MED0`/`ANE0` & live `AGX0` IRQ to finalize on HW) | **Gap (`T6040`/`T6041`):** Add explicit `t6040-14c`/`t6040-12c` entries to `acpi/src/profiles.c` and validate `T6041` `MED0`/`ANE0`/`AGX0` (`SPI 714`) on live M4 Max hardware. |
+| **EDK2 UEFI (`AsiWinPkg`)** | `firmware/AsiWinPkg/AsiWinPkg.{dsc,fdf}`, `firmware/build_uefi.sh` (`$W11_DEV/edk2/out/`) | **Live-Verified Quiet `RELEASE` UEFI** (`14.5 s` cold boot, `PNP_ERRORS=0`, `-fno-jump-tables` PrePi fix, `--secure-boot` 4 MiB FD + `AsiWinTpm2ConfigDxe` + `AsiWinBlackboxDxe`) | **Wired (`--soc t6040`)** (`DsdtT6040.inf`, 14c default); unbooted | **Built (`--soc t6041`)** (`ASI_WIN_EFI-t6041-hvc.fd` + `asiwin-t6041-boot.bin`); unbooted | `f107c09` resolved the `RELEASE` XIP PrePi Data Abort (`-fno-jump-tables`). Runtime ADT CPU-count MADT/PPTT patching remains a nice-to-have for binned `T6040`/`T6041` SKUs. |
+| **Driver: `AppleAns` (`1.0.0.13`)** | `drivers/apple-ans/` | **Live-Verified (M4)** (`ACPI\APPL8132`, split-BAR, IOQ `0x1200`/`0x1208`, Split Prepare/Doorbell, EL2 LBA-firewall compatible) | **Ready / Staged** (`ACPI\APPL6040` in INF & core) | **Ready / Staged** (`ACPI\APPL6041`, split-BAR, `SARTv3`) | `1.0.0.13` resolves ANS2 missed-IRQ race and works seamlessly under Wave 12 EL2 LBA-firewall on `T8132`. |
+| **Driver: `AppleInput` (`1.0.0.19`)** | `drivers/apple-input/` (`core/asi_dockchannel_mtp.h`) | **Live-Verified (M4)** (`ACPI\APPL0004`, `0x394B14/30/34000`, DockChannel MTP keyboard + Force Touch + Fn-mode + ALS/Lid HID Sensors V2, P-core affinity) | **Ready / Staged** (`ACPI\APPL0004`) | **Ready / Staged** (`ACPI\APPL0004`, `reg[1..3]` `0x514B14/30/34000` fixed) | `T6041` `reg[1..3]` header alignment bug is fixed. Needs board-specific `tpmtfw` extraction on physical `T6040`/`T6041` machines. |
+| **Driver: `ApplePower` (`1.0.0.27`)** | `drivers/apple-power/` | **Live-Verified (M4)** (`ACPI\APP08132`/`APPL0006`/`APPL0007`/`APPL0008`/`APPL000C`, CPPC v3, `skip_misc_440f8=true`, SMC battery/thermals/clean PMU power-off, S0ix, ACE PD) | **Ready / Staged** (`APP06040` / `APPL6040_PWR`, 3-cluster, dual-fan PID, `skip_misc_440f8=true`) | **Ready / Staged** (`APP06041`, 3-cluster, dual-fan PID, SMC IRQ 999, `skip_misc_440f8=true`) | Full M4 family coverage (`T8132`/`T6040`/`T6041`); live-verified on `T8132` including full power-off and restart. |
+| **Drivers: `AppleWlanBt` (`1.0.0.36`) & `AppleBt` (`1.0.0.25`)** | `drivers/apple-wlan-bt/` & `win_bt/` | **Live-Verified (M4)** (`BCM4388` `14e4:4434` Wi-Fi 6E & `14e4:5F72` Bluetooth 5.3 BTHX) | **Ready / Staged** (shared `14e4:4434`/`5F72` PCIe IDs) | **Ready / Staged** (shared `14e4:4434`/`5F72`, `Mac16,5` BARs & board profile) | Works via PCIe VID/DID across all `BCM4388` M4 Macs with per-board vendor firmware extracted locally from macOS. |
+| **Driver: `AppleAudio` (`1.0.0.33`)** | `drivers/apple-audio/` | **Live-Verified (M4)** (`ACPI\APA08132`, 6× `SN012776` Q31 protection DSP, `CS42L84` AUX, AOP 3-mic capture, P-core affinity) | **Ready / Staged** (`ACPI\APA06040` / `APPL6040_AUD`) | **Ready / Staged** (`ACPI\APA06041` / `APPL6041_AUD`) | Live-verified speaker + AOP mic on `T8132`; verify NCO clock & amp GPIO lines on physical `T6040`/`T6041`. |
+| **Camera (ISP): Glass `AppleIsp` (`1.0.0.22`) / In-repo `AppleCamera` (`1.0.0.18`)** | `patches/glass/asiwin-m4-g16.patch` + `drivers/apple-camera/` | **Live-Verified (M4)** (Glass `AppleIsp 1.0.0.22` live 12MP Center Stage color streaming; in-repo `AppleCamera 1.0.0.18` carries `APC08132`) | **Ready / Staged** (`APC06040` in INF) | **Ready / Staged** (`APC06041`, `0x580000000`, SPI 715) | Needs per-machine M4 ISP firmware/setfile extracted locally from macOS. |
+| **Driver: `AppleMedia` (`1.0.0.8`) + `AppleMediaMft.dll`** | `drivers/apple-media/` | **Built / Loaded (M4)** (`ACPI\APM08132`, AVD+AV1/AVE/AJP/APR + COM MFT) | **Ready / Staged** (`ACPI\APM06040`) | **Ready / Staged** (`ACPI\APM06041`, dual engine + HW AV1) | Live HW decode acceleration pipeline still in progress beyond driver/MFT bring-up. |
+| **NPU (ANE): Glass `AppleAne` (`2.0.7.2`) / In-repo `AppleAne` (`1.0.0.9`)** | `patches/glass/asiwin-m4-g16.patch` + `drivers/apple-ane/` | **Live-Verified (M4)** (Glass `AppleAne 2.0.7.2` H16 16-core 38 TOPS NPU live workloads; in-repo `AppleAne 1.0.0.9` + `AppleAneEp.dll` carries `APN08132`) | **Ready / Staged** (`ACPI\APN06040`) | **Ready / Staged** (`ACPI\APN06041`, live IODT `ane-type=0x110`, `dart-id=35`) | Live NPU inference proven on `T8132`; `T6040`/`T6041` await physical hardware testing. |
+| **3D GPU & Native Display: Glass `AppleAgxWddm` (`0.1.895.14`) + Direct DCP `AppleDisplay` + 8 Mesa UMDs** | `patches/glass/asiwin-m4-g16.patch`, `patches/mesa/asiwin-m4-g16-va-layout.patch` (`$W11_DEV/borealis-build/...`) | **Live-Verified (M4)** (`ACPI\APG28132`, Pure-UMA 42-bit `G16G`, Direct DCP 10-bit P3 + real panel backlight, 8 ARM64/EC/X Mesa DLLs: Vulkan 1.4, D3D11, D3D12) | **Staged (`ACPI\APG26040`)** (Mesa `G16S` packing present; KMD multi-cluster unbooted) | **Staged (`ACPI\APG26041`)** (Mesa `G16C`/`G16X` packing present; KMD multi-cluster unbooted) | Full 3D gaming & DWM live on `T8132`; `T6040`/`T6041` multi-cluster (`2×10` / `4×10`) GPU & 120 Hz ProMotion DCP require physical hardware validation. |
+| **Installer, macOS 26/27 AEA Stub & Bring-Up Scripts** | `installer/` (`RecoveryApp/`, `AsiWinInstallerCore/`), `tools/boot_entry/macos26_stub_builder.py`, `bringup/{m4_live_l2,m4_debug_loop,asiwin_tether}.py` | **Live-Verified (M4)** (6-step Profile A/B + unattended account wizard, 64 MiB `ASIWIN_EL2_VAULT`, macOS 26/27 AEA1 stub builder + `AsiWin Recovery.app`, `m4_live_l2.py`) | **Mapped** (`Mac16,7`/`8`/`11` in `HardwareInspector.swift` & `hardware_contracts.json`) | **Mapped** (`Mac16,5`/`6`/`9` in `HardwareInspector.swift` & `hardware_contracts.json`, supported in `asiwin_tether.py`) | Full `Mac16,1`–`Mac16,13` board registry completed; verify `T6040`/`T6041` live tether & Mach-O CTXR boot on physical hardware. |
 
-### 5.2 Prioritized Pre-Boot Fix Checklist (Minimum Path to First Live M4 Boot)
+### 5.2 Remaining Bring-Up Checklist for M4 Pro (`T6040`) & M4 Max (`T6041`)
 
-To reach a first live **RAM-only Windows 11 ARM64 boot on `T6041` (`Mac16,5`)** (or `T8132`), close these gaps in strict order:
+All `T8132` P0–P2 blockers from earlier bring-up waves are **closed and live-verified** (`cpufreq`, `T8132` ACPI/SPI remaps, `asi_dockchannel_mtp.h`, Quiet `RELEASE` UEFI `-fno-jump-tables`, 42-bit AGX3 `G16G` WDDM + Direct DCP + 8 Mesa UMDs, `AppleAne 2.0.7.2`, `AppleIsp 1.0.0.22`, Wave 12 Vault/fTPM/Secure Boot/LBA-firewall, and Wave 13 `FEAT_NV2`). Remaining M4-family work targets **`T6040` (M4 Pro) and `T6041` (M4 Max)**:
 
-1. **P0 — `m1n1/src/cpufreq.c`:** Add `case T6041:` (fallthrough with `T6040`, skipping `0x440f8`) and `case T8132:` (2-cluster table, skipping `0x440f8`) so M4 boots at nominal P-state instead of printing unsupported chip.
-2. **P0 — `drivers/apple-input/core/asi_dockchannel_mtp.h`:** Align `ASI_T6041_DC_MTP_{IRQ,CFG,DATA}_BASE` to live `Mac16,5` IODT `reg[1..3]` (`0x514B14000` / `0x514B30000` / `0x514B34000`, matching `acpi/src/profiles.c:164-166`).
-3. **P0 — `T8132` ACPI SPI Remaps (if targeting base M4):** Remap `T8132` `UART0` (`1046`) and `AINP` (`1047`) into `[704..767]` in `profiles.c` + `hv_win_msi.c`, and confirm low-1GB DWC3 Stage-2 mapping (`0x02280000..0x1A280000`).
-4. **P1 — Enable `T6041` Core Stubs Incrementally:** Once RAM-only UEFI (`--flags 0x0`) passes `AppleVgicSelfTestDxe` (`53/53 PASS`) and boots WinPE on GOP FB, flip `ANS0` and `AINP` `.enabled = 1` in `profiles.c` (with extracted `tpmtfw-j616c.bin`) and add `MED0`/`ANE0` opt-in AWFL blocks.
-5. **P1 — `T6040` M4 Pro Parity + Runtime SKU Core Patching:** Add `t6040-14c`/`t6040-12c` to `profiles.c`, `AsiWinPkg.dsc`, `build_uefi.sh`, `asiwin_tether.py`, and `APPL6040`/`APG06040`/`APA06040`/`APC06040`/`APM06040`/`APN06040` INFs; patch MADT/PPTT CPU count dynamically from ADT in `AsiWinPkg` to support all binned M4 SKUs.
-6. **P2 — Borealis 3D GPU (`G16G`/`G16S`/`G16X`) & Native DCP:** Add `AGXW_PROFILE_G16*` (42-bit UAT + v6 submit contract) to `Glass/drivers/AppleAgxWddm`, remap `T6041` GFX-ASC IRQ `1503` -> SPI `714`, pair with existing `aurora-silicon/mesa` `G16` Borealis UMDs (`AuroraD3D12.dll`, `AuroraD3D11`, `vulkan_asahi.dll`), and bring up M4 DCP v26/v27.2 in `AppleDisplay`.
+1. **P0 — Live `T6040` IODT Capture & `profiles.c` Parity:** Capture live binary ADT/IODT on physical M4 Pro (`Mac16,7`/`8`/`11`) and add explicit `t6040-14c`/`t6040-12c` profiles to `acpi/src/profiles.c` (complementing the existing `DsdtT6040.{asl,inf}` EDK2 target).
+2. **P1 — First Physical `T6041` / `T6040` Tethered Boot (`m4_live_l2.py`):** Boot RAM-only UEFI (`--flags 0x0`) -> `AppleVgicSelfTestDxe` (`53/53 PASS`) -> WinPE on physical `Mac16,5`/`Mac16,6` (`T6041`), then incrementally enable `ANS0`, `AINP` (`tpmtfw-j616c.bin`), `MED0`, `ANE0`, and verify 3-cluster (`4E+6P+6P` / `4E+5P+5P`) `cpufreq` + dual-fan SMC PID.
+3. **P1 — Runtime SKU Core-Count Patching:** Patch MADT/PPTT CPU count dynamically from ADT in `AsiWinPkg` so binned `T6041` (14c/16c), `T6040` (12c/14c), and `T8132` (8c/10c) SKUs share one UEFI image per SoC.
+4. **P2 — Multi-Cluster `G16S` / `G16X` 3D GPU & 120 Hz ProMotion DCP:** Validate multi-cluster (`2×10` / `4×10`) `AppleAgxWddm` + Direct DCP 120 Hz VRR/ProMotion on physical `T6040`/`T6041` hardware (building directly on the live-verified `T8132` `G16G` stack).
+5. **P2 — External DisplayPort 1.4 (`ATC1` + `DCPext`) & Thunderbolt 4/5 Tunneling:** Bring up `dcpext0..3` RTKit scanout and future CIO/NHI PCIe tunneling across `T8132`/`T6040`/`T6041`.
 
 ---
 
@@ -181,14 +177,16 @@ To reach a first live **RAM-only Windows 11 ARM64 boot on `T6041` (`Mac16,5`)** 
 
 ### Step 1: Prepare an Isolated `m1n1` Stub Volume in macOS & `1TR`
 
-1. In macOS **Disk Utility** (or via `asahi-installer` stub-only mode when M4 stub support is selected), create a minimal secondary APFS boot stub volume (e.g., `m1n1-stub`, `2.5 GB`) containing an isolated macOS stub + `System/Library/CoreServices` so `kmutil` binds only to that stub volume.
-2. Build fresh `AsahiLinux/m1n1` (`v1.9.9+` or `unified-m1n1-win`) raw stage-1 binary (`build/m1n1.bin`, entry offset `0x800` = `2048`):
+1. **macOS 15 Sequoia** vs **macOS 26 (Tahoe) / 27+**:
+   - On **macOS 26 / 27+**, hollow APFS stubs are blocked (they panic with `'bsd_init: rootvp not authenticated'`). Use our native 6.0 GiB AEA1 stub builder (`tools/boot_entry/macos26_stub_builder.py`) + **`AsiWin Recovery.app`** (`installer/RecoveryApp/`, auto-launched in Paired 1TR to run `bputil -nc` + `kmutil configure-boot` in `macho` CTXR mode), or use the 6-step `AsiWin Installer.app` GUI (`installer/`).
+   - On **macOS 15**, create a minimal secondary APFS boot stub volume (e.g., `m1n1-stub`, `2.5 GB`) containing an isolated macOS stub + `System/Library/CoreServices` so `kmutil` binds only to that stub volume.
+2. Build fresh `AsahiLinux/m1n1` (with `patches/m1n1/asiwin-el2-hypervisor.patch` applied in `$W11_DEV/m1n1/unified-m1n1-win`) raw stage-1 binary (`build/m1n1.bin`, entry offset `0x800` = `2048`):
    ```bash
    source tools/env.sh
-   make -C /Volumes/w11-dev/m1n1/unified-m1n1-win -j"$(sysctl -n hw.ncpu)"
+   make -C "$W11_DEV/m1n1/unified-m1n1-win" -j"$(sysctl -n hw.ncpu)"
    ```
-   Copy `build/m1n1.bin` to the stub volume (e.g., `/Volumes/m1n1-stub/m1n1.bin`).
-3. Shut down the M4 Mac completely, then **press and hold the Power button** until *"Loading startup options..."* appears -> select **Options** -> enter **1TR (One True Recovery)** -> open **Terminal**.
+   Copy `build/m1n1.bin` to the stub volume (e.g., `/Volumes/m1n1-stub/m1n1.bin`), or enroll `stage1.macho` via `AsiWin Recovery.app` on macOS 26/27+.
+3. Shut down the M4 Mac completely, then **press and hold the Power button** until *"Loading startup options..."* appears -> select **Options** -> enter **1TR (One True Recovery)** -> open **Terminal** (or let `AsiWin Recovery.app` auto-launch).
 4. Configure the custom boot object **exclusively on the stub volume** (leaving `Macintosh HD` untouched):
    ```bash
    # Inside 1TR Terminal (replace /Volumes/m1n1-stub with your stub mount):
@@ -200,37 +198,38 @@ To reach a first live **RAM-only Windows 11 ARM64 boot on `T6041` (`Mac16,5`)** 
      --lowest-virtual-address 0
    ```
    Enter the admin credentials when prompted (`kmutil` updates the LocalPolicy for `m1n1-stub` only; **do NOT modify `Macintosh HD`**).
-5. Reboot, hold Power to open Startup Picker, select `m1n1-stub` -> the M4 Mac boots `m1n1` cleanly at **EL2** (raw mode, outside SPTM/GL2) and exposes its USB-C CDC proxy on Port 0 (`/dev/cu.usbmodem*`).
+5. Reboot, hold Power to open Startup Picker, select the stub volume -> the M4 Mac boots `m1n1` cleanly at **EL2** (outside SPTM/GL2) and exposes its USB-C CDC proxy on Port 0 (`/dev/cu.usbmodem*`).
 
 > [!NOTE]
-> **SPTM / macOS 15 Sequoia & macOS 26 Tahoe Caveat:** Raw `kmutil configure-boot --raw` drops directly into EL2 without SPTM, which is exactly what `unified-m1n1-win` and `aura` need for bare-metal Windows/Linux. SPTM/GL2 complexity only arises if you boot XNU/macOS *under* the `m1n1` hypervisor for reverse-engineering (in which case enable `P_HV_SPTM_SET_MODE` with `SPTM_EMULATION` or `SPTM_NESTED_VIRT`).
+> **SPTM / macOS 15 Sequoia & macOS 26/27 Caveat:** Raw `kmutil configure-boot --raw` (or Mach-O CTXR enrollment via `AsiWin Recovery.app`) drops directly into EL2 without SPTM, which is exactly what `unified-m1n1-win` and `aura` need for bare-metal Windows/Linux. SPTM/GL2 complexity only arises if you boot XNU/macOS *under* the `m1n1` hypervisor for reverse-engineering (in which case enable `P_HV_SPTM_SET_MODE` with `SPTM_EMULATION` or `SPTM_NESTED_VIRT`).
 
-### Step 2: Build the M4 Firmware Stack on the Host (`T6041` / `T8132`)
+### Step 2: Build the M4 Firmware Stack on the Host (`T8132` / `T6040` / `T6041`)
 
 ```bash
 source tools/env.sh
 
-# 1. Verify EL2 hypervisor host unit tests & rebuild unified-m1n1-win
+# 1. Verify cross-layer SSOT contracts (23/23), EL2 unit tests & rebuild m1n1
+python3 tools/verify_specs.py
 make -C hypervisor/tests test
-make -C /Volumes/w11-dev/m1n1/unified-m1n1-win -j"$(sysctl -n hw.ncpu)"
+make -C "$W11_DEV/m1n1/unified-m1n1-win" -j"$(sysctl -n hw.ncpu)"
 
 # 2. Emit & validate ACPI tables (check all profiles + iasl disassembly)
 make -C acpi emit test
-cp acpi/build/out/t6041-16c/DSDT.asl firmware/AsiWinPkg/AcpiTables/DsdtT6041.asl
 cp acpi/build/out/t8132-10c/DSDT.asl firmware/AsiWinPkg/AcpiTables/DsdtT8132.asl
+cp acpi/build/out/t6041-16c/DSDT.asl firmware/AsiWinPkg/AcpiTables/DsdtT6041.asl
 
-# 3. Build EDK2 UEFI firmware for M4 Max (T6041) or M4 Base (T8132)
-firmware/build_uefi.sh --soc t6041 --hvc DEBUG
-# (or for base M4: firmware/build_uefi.sh --soc t8132 --hvc DEBUG)
+# 3. Build EDK2 UEFI firmware — Quiet RELEASE (live-verified 14.5 s cold boot on T8132!) or DEBUG
+firmware/build_uefi.sh --soc t8132 --hvc --secure-boot RELEASE
+# (or DEBUG for vGIC self-test & serial trace, or --soc t6041 / --soc t6040)
 
-# 4. Pack & verify standalone ASIBOOT0 image (for later cable-free boot)
+# 4. Pack & verify standalone ASIBOOT0 image (Profile A gaming_wx or Profile B security_nv2)
 .venv/bin/python hypervisor/pack_boot_bin.py \
-  --m1n1 /Volumes/w11-dev/m1n1/unified-m1n1-win/build/m1n1.bin \
-  --uefi /Volumes/w11-dev/edk2/out/ASI_WIN_EFI-t6041-hvc.fd \
-  --soc t6041 \
-  --output /Volumes/w11-dev/images/asiwin-t6041-boot.bin
+  --m1n1 "$W11_DEV/m1n1/unified-m1n1-win/build/m1n1.bin" \
+  --uefi "$W11_DEV/edk2/out/ASI_WIN_EFI-t8132-hvc-sb-release.fd" \
+  --soc t8132 \
+  --output "$W11_DEV/images/asiwin-t8132-boot.bin"
 .venv/bin/python hypervisor/pack_boot_bin.py \
-  --verify /Volumes/w11-dev/images/asiwin-t6041-boot.bin
+  --verify "$W11_DEV/images/asiwin-t8132-boot.bin"
 
 # 5. Run host preflight verification (strictly read-only check of artifacts & manifest)
 .venv/bin/python bringup/asiwin_tether.py preflight --soc t6041
@@ -239,61 +238,54 @@ firmware/build_uefi.sh --soc t6041 --hvc DEBUG
 ### Step 3: Tethered USB-C `m1n1` Chainload & Live M4 Hardware Telemetry
 
 1. Connect the host Mac to **Port 0** of the M4 Mac booted into `m1n1-stub`. Verify the USB CDC ACM device appears (`/dev/cu.usbmodem*1`).
-2. Chainload the latest `unified-m1n1-win/build/m1n1.macho` into M4 RAM via `m1n1`'s `proxyclient/tools/chainload.py` (or `asiwin_tether.py`).
+2. Chainload the latest `unified-m1n1-win/build/m1n1.macho` into M4 RAM via `bringup/m4_live_l2.py` (or `bringup/asiwin_tether.py`).
 3. Verify critical M4 telemetry in the `m1n1` console log **before** starting UEFI:
-   - `Chip ID`: `0x6041` (`T6041`) / `0x6040` (`T6040`) / `0x8132` (`T8132`).
-   - `AIC: Version 3 @ 0x502400000` (T6041) or `0x381180000` (T8132), valid `nr_irq`/`max_irq`/`extintrcfg_stride`.
+   - `Chip ID`: `0x8132` (`T8132`) / `0x6040` (`T6040`) / `0x6041` (`T6041`).
+   - `AIC: Version 3 @ 0x381000000` (`T8132`) or `0x502400000` (`T6041`), valid `nr_irq`/`max_irq`/`extintrcfg_stride`.
    - `DRAM base = 0x10000000000` (42-bit PA confirmed), `vaddr_bits = 42`.
-   - `CPU`: `M4 Max Brava` / `M4 Pro Brava Chop` / `M4 Donan`, all secondary cores (`16`/`14`/`12`/`10`/`8`) started via `smp_start_secondaries()`.
+   - `CPU`: `M4 Donan` / `M4 Pro Brava Chop` / `M4 Max Brava`, all secondary cores (`10`/`8`/`12`/`14`/`16`) started via `smp_start_secondaries()`.
    - `HV WIN`: confirms **`cyc_ovrd_safe=0`** (`HCR_EL2.TWI` active -> safe `WFE` emulation) and **`HV WIN TSO: skipped`** (no `ACTLR_EL12` fault).
-   - Capture and save the live binary ADT (`/Volumes/w11-dev/cache/<model>_adt_live.bin`) for exact per-board register verification (especially required on `T6040` and `T8132`).
+   - Capture and save the live binary ADT (`$W11_DEV/cache/<model>_adt_live.bin`) for exact per-board register verification (especially required on `T6040` and `T6041`).
 
 ### Step 4: Progressive RAM-Only UEFI & Windows 11 WinPE Boot
 
-Follow the same zero-risk staged flag ramp proven on `Mac14,2` (`T8112`):
+Follow the same zero-risk staged flag ramp proven on `Mac16,13` (`T8132`) and `Mac14,2` (`T8112`):
 
-1. **Stage L1 — UEFI + `AppleVgicSelfTestDxe` (`--flags 0x0`, RAM-only):**
-   - Boot `ASI_WIN_EFI-t6041-hvc.fd` (or `t8132`) with `--flags 0x0` (vGICv3 @ `0x5000000000`/`0x5100000000`, PSCI SMC, GOP linear framebuffer, RAM stubs for ECAM/UART0/MSI).
+1. **Stage L1 — UEFI + `AppleVgicSelfTestDxe` (`--flags 0x0`, RAM-only, `DEBUG` FD):**
+   - Boot `ASI_WIN_EFI-<soc>-hvc.fd` with `--flags 0x0` (vGICv3 @ `0x5000000000`/`0x5100000000`, PSCI SMC, GOP linear framebuffer, RAM stubs for ECAM/UART0/MSI).
    - Confirm **`AppleVgicSelfTestDxe: 53/53 PASS`** over vUART (`hv_win_vuart`).
 2. **Stage L2 — WinPE RAM Disk (`winram-l4-signed.img`, `--flags 0x0`):**
    - Load `winram-l4-signed.img` (with `BCD testsigning=ON`, `AsiWinTestCert.cer`, WDK-signed ARM64 drivers).
-   - Confirm Windows 11 ARM64 reaches the Setup GUI on the internal display (via GOP FB + EL2 shadow blitter), all 16/14/10 cores online under `HCR_EL2.TWI` WFE emulation, zero `BugCheck 0xA` on idle, and stable 60+ second soak.
+   - Confirm Windows 11 ARM64 reaches the Setup GUI on the internal display (via GOP FB + EL2 shadow blitter), all 10/14/16 cores online under `HCR_EL2.TWI` WFE emulation, zero `BugCheck 0xA` on idle, and stable 60+ second soak.
 3. **Stage L3 — Incremental Hardware Handoff (`--flags` bitmask):**
-   - **Bit 0 (`0x1` PCIe0 + `dart-apcie0`):** Verify `PCI0` ECAM `0x1CB0000000`, `BCM4388` (`14e4:4434`/`5F72`), and `GL9755` (`17a0:9755`) enumerate in Device Manager with MSI vectors `2071..2102 -> SPI 512..543`.
-   - **Bit 1 (`0x2` USB-C Port 1 `XHC1`):** Plug a USB keyboard/mouse/SSD into **Port 1** (`usb-drd1 @ 0x38A280000`, `AIC3 1651..1654 -> SPI 704..707`; Port 0 stays protected for `m1n1` proxy).
-   - **Bit 2 (`0x4` Internal ANS2 NVMe `ANS0`):** Verify `hv_win_ans_init` (`BOOT_STATUS=0xDE71CE55`, SARTv3/v4 allow covering full 42-bit DRAM) and read-only `diskpart -> list disk` via `AppleAns.sys` (`ACPI\APPL6041` / `APPL8132`).
-   - **Bit 3 (`0x8` DockChannel MTP `AINP` + SMC):** After extracting the target board's `tpmtfw-<board>.bin` from macOS and fixing `asi_dockchannel_mtp.h` `reg[1..3]`, verify built-in keyboard + trackpad (`ACPI\APPL0004`, IRQ `776`).
-   - **Opt-in Gates (`TPM 0x20`, `Audio`, `Power/CPPC v3`, `Camera`, `Media`, `ANE`):** Enable one flag at a time, verifying zero SErrors (especially `skip_misc_440f8=true` on DVFS/PEP!).
+   - **Bit 0 (`0x1` PCIe0 + `dart-apcie0`):** Verify `PCI0` ECAM `0x1CB0000000`, `BCM4388` (`14e4:4434`/`5F72`), and `GL9755` (`17a0:9755`, where equipped) enumerate in Device Manager.
+   - **Bit 1 (`0x2` USB-C Port 1 `XHC1`):** Plug a USB keyboard/mouse/SSD into **Port 1** (Port 0 stays protected for `m1n1` proxy).
+   - **Bit 2 (`0x4` Internal ANS2 NVMe `ANS0`):** Verify `hv_win_ans_init` (`BOOT_STATUS=0xDE71CE55`, SARTv3/v4 allow covering full 42-bit DRAM) and read-only `diskpart -> list disk` via `AppleAns.sys` (`ACPI\APPL8132` / `APPL6040` / `APPL6041`).
+   - **Bit 3 (`0x8` DockChannel MTP `AINP` + SMC):** With board-specific `tpmtfw-<board>.bin` extracted locally from macOS, verify built-in keyboard + trackpad (`ACPI\APPL0004`).
+   - **Wave 11–13 Gates (`TPM`, `Power/CPPC v3`, `Audio`, `Camera`, `Media`, `ANE`, `DCP`, `AGX_WDDM`, `VGIC_DIRECT_ICC`, Wave 12 Security bits `28,31..34`, Wave 13 `FEAT_NV2` bits `29..30`):** Enable via canonical boot profiles in `specs/platform_abi.json` (`wave12_gaming_wx = 0x0000000793cf13bf`, `wave13_security_nv2 = 0x00000007f3cf13bf`).
 
 ### Step 5: Permanent Dual-Boot Windows 11 ARM64 Installation
 
-1. In macOS **Disk Utility** -> **View → Show All Devices** -> select the physical root `APPLE SSD` -> **Partition** -> add a **physical GPT partition** (NOT an APFS volume!) named `WIN11` (`ExFAT`, `50 GB`+).
+For supported M4 (`T8132`) and M2 (`T8112`) Macs, the recommended path is the native 6-step **`AsiWin Installer.app`** (`installer/`, see [`installer/README.md`](../installer/README.md)), which handles partitioning (`WIN11`, 512 MiB `WINESP`, 64 MiB raw `ASIWIN_EL2_VAULT`), upfront Profile A/B + unattended account creation, macOS 26/27 AEA1 stub provisioning + `AsiWin Recovery.app`, and `AsiWinHealthSvc.ps1` gated reclaim automatically. For manual bring-up on `T6040`/`T6041`:
+
+1. In macOS **Disk Utility** -> **View → Show All Devices** -> select the physical root `APPLE SSD` -> **Partition** -> add a **physical GPT partition** (NOT an APFS volume!) named `WIN11` (`ExFAT`, `50 GB`+), plus a 512 MiB `WINESP` and 64 MiB raw `ASIWIN_EL2_VAULT` (for Wave 12 Vault/fTPM/Auth NVRAM).
 2. Boot `winram-l4-signed.img` with `--flags 0xF` (PCIe + USB Port 1 + ANS2 NVMe + MTP Input).
-3. Press `Shift+F10`, run `diskpart` -> format `WIN11` as `NTFS` and install Windows 11 Pro ARM64 (24H2/25H2 ISO on USB Port 1) to `WIN11` while creating a dedicated Windows ESP or reusing the stub ESP's `\EFI\Microsoft\Boot\bootmgfw.efi`.
-4. Stage per-machine macOS vendor firmware onto Windows (via `aurora-installer` + `tools/stage-aurora-vendorfw.ps1`, or a generalized `m4_extract_and_stage.py`):
-   - **Broadcom `BCM4388` Wi-Fi 6E & Bluetooth:** board-specific `.trx`/`.clmb`/`.txcap`/`.txt` (e.g., `host-active-bcm4388c2-hostomel` on `Mac16,5`, 113 files) -> `C:\NTASI\wireless\manifest.json`.
+3. Press `Shift+F10`, run `diskpart` -> format `WIN11` as `NTFS` and install Windows 11 Pro ARM64 (24H2/25H2/26H1 ISO on USB Port 1) to `WIN11` while creating `\EFI\Microsoft\Boot\bootmgfw.efi` on `WINESP`.
+4. Stage per-machine macOS vendor firmware onto Windows (via `tools/wdk_build/extract_macos_firmware.py` or `aurora-installer` + `tools/stage-aurora-vendorfw.ps1`):
+   - **Broadcom `BCM4388` Wi-Fi 6E & Bluetooth:** board-specific `.trx`/`.clmb`/`.txcap`/`.txt` -> `C:\NTASI\wireless\manifest.json`.
    - **MTP Trackpad/Keyboard:** board-specific `tpmtfw-<board>.bin`.
    - **FaceTime 12MP ISP & AOP ALS:** board-specific ISP setfile + `aop-als-cal.bin` -> `C:\Windows\System32\drivers\aurora-firmware\`.
-5. Enable Test Signing (`bcdedit /set testsigning on`), trust `AsiWinTestCert.cer` in `LocalMachine\Root` and `LocalMachine\TrustedPublisher`, and install all WDK-signed ARM64 driver packages from `/Volumes/w11-dev/drivers-build/wdk-signed/` via `pnputil /add-driver *.inf /install`.
-6. For cable-free standalone boot, configure `m1n1-stub` with the packed `asiwin-t6041-boot.bin` (`ASIBOOT0` bundle: `m1n1.bin` + `ASI_WIN_EFI-t6041-hvc.fd`), preserving `Macintosh HD` at `Full Security`.
+5. Enable Test Signing (`bcdedit /set testsigning on`), trust your local test signing cert (`AsiWinTestCert.cer`) in `LocalMachine\Root` and `LocalMachine\TrustedPublisher`, and install all 10 WDK-signed ARM64 driver packages from `$W11_DEV/m4-stage/wdk-signed/` (plus the 3 Borealis Glass packages + 8 Mesa UMDs) via `pnputil /add-driver *.inf /install`.
+6. For cable-free standalone boot, configure the stub volume with the packed `asiwin-<soc>-boot.bin` (`ASIBOOT0` bundle: `m1n1.bin` + Quiet `RELEASE` `ASI_WIN_EFI-<soc>-hvc-sb-release.fd`), preserving `Macintosh HD` at `Full Security`.
 
-### Step 6: Borealis AGX3 (`G16G` / `G16S` / `G16X`) 3D GPU Deployment Path
+### Step 6: Borealis AGX3 (`G16G` / `G16S` / `G16X`) 3D GPU & Direct DCP Deployment Path
 
-Until `Glass/drivers/AppleAgxWddm` adds explicit G16 profiles, M4 boots on the **GOP linear framebuffer + EL2 shadow blitter** (Microsoft Basic Display / `AppleAgx.sys` display-only baseline). To graduate to hardware-accelerated **D3D12 (ARM64X) / D3D11 / Vulkan 1.4 / DWM**:
-
-1. **EL2 / ACPI Prep:**
-   - Map `T6041` `sgx @ 0x288000000` (`0x3758000`) and `gfx-asc @ 0x28A600000` (`0x88000`), and remap `gfx-asc` I2A IRQ `1503` -> guest SPI `714` (`HV_WIN_PLAT_AGX0_SPI`) in `hv_win_msi.c` + `acpi/src/profiles.c`.
-   - Expose guarded `ps_gfx` PMGR access (matching `hv_win_agx.c`'s PMGR1 guard — never exposing raw `PMGR0`/`PMGR1` wholesale).
-2. **`Glass/drivers/AppleAgxWddm` G16 Adaptation (42-bit AGX3 v6 engine):**
-   - Add `AGXW_PROFILE_G16G` (`0x8132`), `AGXW_PROFILE_G16S` (`0x6040`), and `AGXW_PROFILE_G16X` (`0x6041`) to `core/agxw_profile.{h,c}` using the verified 42-bit UAT layout (`[0x4000, (1<<42)-0x8000)` + 32 MiB-aligned KMD driver range, modeled directly on `AGXW_PROFILE_J516C` & `AGXW_PROFILE_J813`).
-   - Add G16 `ID_VERSION` family/variant decoding to `core/agxw_agx3_params.c` (`gpu_generation = 16`, `usc_generation = 3`, `gpu_hal_generation = DRM_ASAHI_GPU_HAL_200`, `1×10` / `2×10` / `4×10` clusters, `max_commands_per_submission = 64`).
-   - Adapt `core/agxw_agx3_boot.c` (`iop,ascwrap-v6`, RTKit v11/v12) for the target M4 macOS 15+/26+ GPU firmware ABI, and bind `ACPI\APG28132` / `APG26040` / `APG26041` in `AppleAgxWddm.inx`.
-   - Run Glass's host test gate (`drivers/AppleAgxWddm/tests/run-host-tests.sh` + `python3 tests/check-kernel-safety.py`) and cross-build via `drivers/AppleAgxWddm/build-macos.sh` with WDK `10.0.26100.6584`.
-3. **Borealis Mesa UMD Deployment (`aurora-silicon/mesa`, `unified-windows`):**
-   - Build `AuroraD3D12.dll` (ARM64X), `AuroraD3D11`, and `vulkan_asahi.dll` from `/Volumes/w11-dev/borealis-build/sources/mesa` — **`G16G`, `G16S`, and `G16C`/`G16X` AGX3 command-stream packing and shader compilation are ALREADY implemented in `src/asahi/genxml/agx3_cmdstream.h` and verified by `test-agx3-packing.c`**!
-   - Stage the UMDs + `asahi_d3dkmt_icd.json` alongside `AppleAgxWddm.sys` and install via `pnputil`.
-4. **Native Display (`AppleDisplay` DCP v26/v27.2):**
-   - Trace M4 `dcp@2E00000` (and `dcpext0..3` for HDMI/TB5 displays) under macOS 15+/26+ to align swap-submit record sizes and timing tables with `Glass/drivers/AppleDisplay/AppleDisplayDirectSessionCore.c` (`v27.2` already proven at 120 Hz ProMotion HDR on M3 Max `j516c`).
+- **Base M4 (`T8132` / `G16G` — Live-Verified):** Apply `patches/glass/asiwin-m4-g16.patch` to `aurora-silicon/Glass` and `patches/mesa/asiwin-m4-g16-va-layout.patch` to `aurora-silicon/mesa` inside `$W11_DEV/borealis-build/`. Build `AppleAgxWddm` (`0.1.895.13`/`0.1.895.14`, including Direct DCP `AppleDisplay`), `AppleAne` (`2.0.7.2`), `AppleIsp` (`1.0.0.22`), and the 8 Mesa UMDs (`AuroraD3D11*.dll`, `AuroraD3D12*.dll`, `vulkan_asahi.dll`, `vulkan_asahi_ec.dll` + `asahi_d3dkmt_icd*.json`), then install via `pnputil`.
+- **M4 Pro (`T6040` / `G16S`) & M4 Max (`T6041` / `G16X` — Staged, Unbooted):**
+  1. **EL2 / ACPI Prep:** Map `T6041` `sgx @ 0x288000000` (`0x3758000`) and `gfx-asc @ 0x28A600000` (`0x88000`), remap `gfx-asc` I2A IRQ `1503` -> guest SPI `714` (`HV_WIN_PLAT_AGX0_SPI`), and expose guarded `ps_gfx` PMGR access via `HVC 0xC6000035`.
+  2. **`Glass/drivers/AppleAgxWddm` Multi-Cluster Validation:** `ACPI\APG26040` and `ACPI\APG26041` are already declared in `AppleAgxWddm.inx` (`patches/glass/asiwin-m4-g16.patch`); validate `2×10` (`G16S`) and `4×10` (`G16X`) cluster topology, initdata, and 42-bit UAT against live silicon.
+  3. **Borealis Mesa UMDs (`$W11_DEV/borealis-build/sources/mesa`):** Pair with the same 8-DLL Borealis Mesa UMD bundle (`G16S` and `G16C`/`G16X` AGX3 command-stream packing is already implemented in `src/asahi/genxml/agx3_cmdstream.h`).
+  4. **Native Display (`AppleDisplay` Direct DCP):** Validate 120 Hz ProMotion VRR/HDR timing tables on physical `T6040`/`T6041` (`dcp@2E00000` and `dcpext0..3`).
 
 ---
 

@@ -69,7 +69,7 @@ static BOOL   g_opt_hold_ram  = FALSE;
 static BOOL   g_opt_gpu_wddm  = FALSE;
 static const char *g_opt_wav_path  = "X:\\Windows\\Media\\cold_air_15s.wav";
 static uint32_t    g_opt_vol_pct   = 60u;
-static const char *g_opt_wifi_ssid = "DOS-WIFI-FREE";
+static const char *g_opt_wifi_ssid = "ASIWIN-TEST-AP";
 static const char *g_log_path_used = "X:\\asiwin_diag.log";
 
 static void diag_open_sinks(const char *preferred_log_path)

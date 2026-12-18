@@ -1,194 +1,164 @@
-# Сквозная архитектура стека Windows 11 ARM64 на Apple Silicon
+# Сквозная архитектура стека Windows 11 ARM64 на Apple Silicon (`HEAD f107c09`)
 
 ## 1. Почему необходим тонкий слой EL2 (Thin Hypervisor)
 
-Немодифицированное ядро **Windows 11 ARM64** (`ntoskrnl.exe` + `hal.dll`) предъявляет жёсткие архитектурные требования, которые аппаратно отсутствуют на Apple Silicon (`M1`–`M4`):
-1. **Контроллер прерываний ARM GICv3 в MADT:** `hal.dll` жёстко требует `GICD`/`GICR` и модель **lazy-IRQL** с аппаратным `ICC_PMR_EL1` / running-priority preemption. В контроллерах Apple **AICv1 / AICv2 / AICv3** нет аппаратного маскирования по приоритету и нет GICv3-регистров, а интерфейс расширений HAL (`halext`) закрыт под NDA Microsoft.
+Немодифицированное ядро **Windows 11 Pro ARM64** (`ntoskrnl.exe` + `hal.dll`) предъявляет жёсткие архитектурные требования, которые аппаратно отсутствуют на Apple Silicon (`M1`–`M4`):
+1. **Контроллер прерываний ARM GICv3 в MADT:** `hal.dll` жёстко требует `GICD`/`GICR` и модель **lazy-IRQL** с аппаратным `ICC_PMR_EL1` / running-priority preemption. В контроллерах Apple **AICv1 / AICv2 / AICv3** нет аппаратного маскирования по приоритету и нет GICv3-регистров, а интерфейс расширений HAL (`halext`) закрыт под NDA Microsoft. На **Apple M4 (`T8132`)** аппаратный блок CPU-стороны GICv3 (`ICH_LR0..7_EL2`) задействуется напрямую через zero-trap режим **Direct ICC** (`HV_WIN_FLAG_VGIC_DIRECT_ICC`, бит 25).
 2. **Таймеры Apple FIQ:** таймеры ARM Generic Timer на Apple Silicon приходят в **EL2 FIQ** (через `VM_TMR_FIQ_ENA_EL2`), а не как стандартные GIC PPI `27`/`30`.
-3. **Разделение 4 KiB CPU и 16 KiB GPU UAT / DART:** ядра Apple Silicon аппаратно поддерживают **4 KiB страницы в EL1/EL0** (`ID_AA64MMFR0_EL1.TGran4`), поэтому Windows работает нативно без патчей ядра. Но GPU UAT и DART работают на **16 KiB страницах**, а совместное использование `VMID=0` сбрасывает TLB GPU при каждой CPU-инвалидации.
-4. **Специфика WFI / PMU / 30-битного DCP:** на M2 глубокий `WFI` при `CYC_OVRD_WFI_MODE=0` обнуляет `x0..x18`; нестандартный Apple PMU вызывает `EC=0x3F` в Windows; встроенный дисплей DCP требует 30-битного формата `x2r10g10b10` вместо 8-битного `BGRX8`.
+3. **Разделение 4 KiB CPU и 16 KiB GPU UAT / DART / Stage-2:** ядра Apple Silicon аппаратно поддерживают **4 KiB страницы в EL1/EL0** (`ID_AA64MMFR0_EL1.TGran4`), поэтому Windows работает нативно без патчей ядра. Но аппаратный Stage-2, GPU UAT и DART работают на **16 KiB страницах**, а совместное использование `VMID=0` сбрасывает TLB GPU при каждой CPU-инвалидации.
+4. **Специфика M4 SPTM/GL2, WFI, PMU и изоляции macOS:** на M4 `apple_sysregs_unlocked == false` (`CYC_OVRD` заблокирован — требуется `HCR_EL2.TWI` → `WFE`); нестандартный Apple PMU вызывает `EC=0x3F`; а в dual-boot с macOS необходима жёсткая аппаратная изоляция APFS и защищённого хранилища `ASIWIN_EL2_VAULT` от скомпрометированного гостя.
 
-Поэтому используется **минимальный EL2-гипервизор (`unified-m1n1-win`)**: нулевая эмуляция CPU, нулевая эмуляция GPU/NVMe/USB/MTP-данных — EL2 перехватывает только системные регистры GICv3/PSCI/PMU/UAT и безопасно пробрасывает реальное MMIO в Stage-2.
+Поэтому используется **минимальный EL2-гипервизор** ([patches/m1n1/asiwin-el2-hypervisor.patch](../patches/m1n1/asiwin-el2-hypervisor.patch)): нулевая эмуляция CPU, нулевая эмуляция GPU/NVMe/USB/MTP-данных — EL2 обеспечивает `vGICv3`, `PSCI`, изоляцию `VMID=1` vs UAT `VMID=0`, **Wave 12 безопасность на границе EL2** и опциональную **Wave 13 вложенную виртуализацию `FEAT_NV2`**.
 
 ```mermaid
 flowchart TB
-    subgraph HW["Аппаратный уровень Apple Silicon (M2 T8112 / M4 Max T6041)"]
-        CPU["ARMv8.5/9.2 CPU<br/>EL1/EL0 4 KiB native"]
-        AIC["Apple AICv2 / AICv3<br/>+ Fast IPI + FIQ Timers"]
-        FB["DCP 30-bit Display<br/>x2r10g10b10"]
-        ANS["ANS2 NVMe + SARTv3/v4<br/>+ RTKit v12 IOP"]
-        MTP["DockChannel MTP + SMC<br/>+ DART-MTP + tpmtfw"]
-        USB["DWC3 USB-C Port 1 (Host)<br/>+ Port 0 (m1n1 Tether)"]
-        PCIE["APCIE + DART-APCIE0<br/>(BCM4387/4388 WLAN/BT)"]
-        GPU["AGX GPU G14G / G16X<br/>16 KiB UAT (VMID=0)"]
+    subgraph HW["Аппаратный уровень Apple Silicon: M4 T8132 (Live) · M2 T8112 (Live) · M4 Pro/Max T6040/T6041"]
+        CPU["ARMv8.5 / ARMv9.2 CPU<br/>EL1/EL0 4 KiB native · M4 ICH_LR0..7 & FEAT_NV2"]
+        AIC["Apple AICv2 / AICv3 + Fast IPI + FIQ Timers"]
+        DCP["DCP 10-bit Display P3 / 30-bit Retina"]
+        ANS["ANS2 NVMe (Unified / Split-BAR) + SARTv3/v4 + RTKit"]
+        MTP["DockChannel MTP + SMC + AOP + ISP17 + ANE H14/H16 + AVD/AVE"]
+        USB["DWC3 USB-C xHCI + APCIE (BCM4387/4388) + DART-T8110"]
+        GPU["AGX GPU G14G / G16G / G16X<br/>16 KiB UAT (VMID=0)"]
     end
 
-    subgraph EL2["EL2 Thin Hypervisor: unified-m1n1-win (branch win11-multi-soc @ d108569)"]
-        VGIC["hv_win_vgic + hv_win_msi<br/>Lock-free FIQ, SPI 512..703 MSI,<br/>704..713 fixed platform"]
-        PSCI["hv_win_psci<br/>Multi-cluster SMP, CYC_OVRD / TWI-WFE,<br/>PSCI_CPU_SUSPEND & PSCI_SYSTEM_SUSPEND (S0ix)"]
-        VMID["hv_win_vmid<br/>Stage-2 VMID=1 vs UAT VMID=0"]
-        BLIT["hv_win_fb_shadow (0xc15)<br/>BGRX8 -> x2r10g10b10 @ 60 Hz"]
-        HANDOFF["Bare-Metal Handoff<br/>hv_win_ans (f&4) | hv_win_mtp (f&8, 0xc16)<br/>hv_win_xhci (f&2) | hv_win_pcie (f&1) | hv_win_tpm (f&32)"]
+    subgraph EL2["EL2 Thin Hypervisor (Wave 11–13 · specs/platform_abi.json)"]
+        CORE["vGICv3 + Direct ICC (bit 25) · PSCI SMP/S0ix · VMID=1 vs UAT VMID=0<br/>SENR 0x0F4008000 · CPPC v3 0x0F4009000 · VUART0 0x0F400C000 (SPI 717)"]
+        W12["Wave 12 EL2 Security (hypervisor/el2_security/)<br/>ANS2 LBA-Firewall + Compacted Virtual GPT (bit 32) · 64 MiB AEAD Vault<br/>DART DMA Lockdown (bit 33) · 16 KiB Stage-2 W^X (bit 28)<br/>Persistent CRB fTPM 2.0 (0x0F4000000) · Auth NVRAM (HVC 0xC6000040, bit 31)<br/>4 MiB RAMOOPS Blackbox (HVC 0xC6000041, bit 34) · Ed25519 A/B (HVC 0xC6000042)"]
+        W13["Wave 13 M4 FEAT_NV2 (Profile B security_nv2, bits 29..30, HVC 0xC6000043)<br/>VNCR_EL2 · 4K-over-16K Shadow S2 (VMID 0 reserved for AGX) · vICH_LR Mux"]
     end
 
-    subgraph UEFI["EL1 UEFI: EDK2 AsiWinPkg + Dynamic ACPI (asi-acpigen)"]
-        ACPI["AsiWinAcpiDxe (7 SoCs)<br/>MADT, PPTT, GTDT, FADT (S0ix), TPM2, MCFG, DBG2,<br/>DSDT (_LPI, ATC0/ATC1, CAM0, AGX0)"]
-        TESTS["AppleVgicSelfTestDxe (53/53)<br/>AsiWinSmbiosDxe (UUIDv5) | AsiWinSimpleFbDxe | AsiWinRamDiskDxe"]
+    subgraph UEFI["EL1 UEFI: EDK2 AsiWinPkg (Quiet RELEASE ~14.5 s) + Dynamic ACPI (asi-acpigen)"]
+        ACPI["AsiWinAcpiDxe (Multi-SoC): MADT, PPTT, GTDT, FADT (S0ix), TPM2, MCFG, SPCR/DBG2, DSDT (_LPI, _CPC v3)"]
+        SECBOOT["Measured Boot (AsiWinTpm2ConfigDxe + Tcg2Dxe) · Opt-in Secure Boot (4 MiB FD, AuthVariableLib)<br/>AsiWinNvVarsDxe (ASINV02, 512 KiB) · AsiWinBlackboxDxe · AsiWinSmbiosDxe (UUIDv5)"]
     end
 
-    subgraph WIN["EL1/EL0: Stock Windows 11 ARM64 + 7 WDK-драйверов + Vulkan ICD мост"]
-        NT["bootmgfw.efi -> winload.efi -> ntoskrnl.exe / hal.dll"]
-        D1["AppleAns.sys (StorPort)"]
-        D2["AppleInput.sys (KMDF + VHF)"]
-        D3["AppleAgx.sys 1.0.0.3 (WDDM KMDOD + Ext Target #1 + ASI_AGX_OP_*)"]
-        VK["apple-agx-vk (Honeykrisp Vulkan ICD + DXVK/vkd3d-proton)"]
-        D4["AppleAudio.sys (ACX + Q31 DSP)"]
-        D5["ApplePower.sys 1.0.0.3 (PEP/SMC/UCM/ATC-PHY)"]
-        D6["AppleWlanBt.sys (WiFiCx + BT)"]
-        D7["AppleCamera.sys 1.0.0.1 (ISP + 4-slot queue + KSCATEGORY_VIDEO_CAMERA)"]
-        INBOX["Inbox USBXHCI.SYS & pci.sys"]
+    subgraph WIN["EL1/EL0: Unmodified Windows 11 Pro ARM64 (26300.9457)"]
+        NT["bootmgfw.efi -> winload.efi -> ntoskrnl.exe / hal.dll (+ Profile B hvax64.exe)"]
+        WDK["10 In-Repo WDK Drivers<br/>AppleAns · ApplePower · AppleWlanBt · AppleBt · AppleAudio<br/>AppleInput (+AsiKbdBacklight) · AppleAgx · AppleMedia (+Mft) · AppleCamera · AppleAne"]
+        GLASS["3 Live M4 Borealis/Glass Drivers + 8 Mesa UMDs<br/>AppleAgxWddm 0.1.895.14 · AppleAne 2.0.7.2 (MCDM NPU 0) · AppleIsp 1.0.0.22<br/>vulkan_asahi (+_ec) · AuroraD3D11 (ARM64X) · AuroraD3D12 (ARM64X)"]
     end
 
     HW <--> EL2
     EL2 --> UEFI
     UEFI --> WIN
-    VK -.->|"DxgkDdiEscape (10 opcodes)"| D3
-    D1 -.-> ANS
-    D2 -.-> MTP
-    D3 -.-> GPU
-    INBOX -.-> USB
-    INBOX -.-> PCIE
+    WDK -.-> HW
+    GLASS -.-> GPU
 ```
 
 ---
 
-## 2. EL2-гипервизор (`unified-m1n1-win`)
+## 2. Единый контракт ABI платформы (`specs/platform_abi.json`)
 
-Исходное дерево: `/Volumes/w11-dev/m1n1/unified-m1n1-win` (ветка `win11-multi-soc`, HEAD `d108569`), регрессионный хост-набор: [hypervisor/tests/test_hv_win.c](../hypervisor/tests/test_hv_win.c) (**12/12 наборов, 8 678 проверок**), аудит: [reliability_audit_l4_m4.md](../hypervisor/reliability_audit_l4_m4.md).
+Все межслойные идентификаторы (`EL2` ↔ `EDK2` ↔ `Windows драйверы` ↔ `SwiftUI Installer`) генерируются и проверяются из единого источника истины **[specs/platform_abi.json](../specs/platform_abi.json)** через `python3 tools/gen_platform_abi.py --check` и `tools/verify_specs.py` (Checks 19–23).
 
-### 2.1 `hv_win_vgic` и `hv_win_msi` (Виртуальный GICv3 и маршрутизация AIC2/AIC3)
-- **Схема инжекции прерываний:** `VENG1=0` + программная эмуляция `ICC_*_EL1` с прямым управлением `HCR_EL2.VI` (`hw_set_vi()` + `isb`), байтовым доступом к `IPRIORITYR` и точной моделью `running_priority` / `ICC_PMR_EL1` preemption.
-- **Lock-free Windows FIQ fast path (`d23b062`):** в `hv_exc_fiq()` очистка `SYS_IMP_APL_IPI_SR_EL1` (`IPI_SR_PENDING`) + `dsb ish` + `isb` выполняется строго **до** вычитывания очередей SGI/SPI; устранена сериализация всех ядер через глобальный `bhl` спинлок; на каждом вторичном ядре при старте включается `VM_TMR_FIQ_ENA_EL2` (`ENA_P | ENA_V`) и сбрасывается `CNTHCTL_EL1PTEN`.
-- **Атомарность и кросс-ядерная доставка:** все операции над `dist.active/enable/pending` и `redist[].active0/enable0/pending0` атомарны (`__atomic_or_fetch` / `__atomic_and_fetch`); `hv_win_vgic_deliver_aic_irq()` маршрутизирует SPI по `GICD_IROUTER` на целевое ядро через IPI.
-- **Детерминированное разбиение SPI без коллизий (AIC2/AIC3 > 1019 -> GICv3 SPI):**
+### 2.1 Реестр ключевых SMCCC64 HVC (`0xC6000000 .. 0xC6000043`)
 
-| Гостевой SPI (GSIV) | Назначение | M2 (`T8112` AIC2) | M4 Max (`T6041` AIC3) |
+| HVC ID | Имя макроса | Волна / Подсистема | Назначение и граница безопасности |
 |---|---|---|---|
-| `512 .. 703` (192) | PCIe GICv2m MSI Frame (`MADT`) | `apcie` `793..824` (32) | `apcie0` `2071..2102` (32) |
-| `704 .. 707` (4) | `XHC1` (`usb-drd1`, Порт 1) | `1112 .. 1115` | `1651 .. 1654` |
-| `708 .. 711` (4) | `XHC2` (`usb-drd2`, Порт 2) | — | `1683 .. 1686` |
-| `712` (1) | `ANS0` (ANS2 NVMe при `IRQ > 1019`) | 1:1 `724` | `2583` -> `712` |
-| `713` (1) | `COM0` (`uart0` при `IRQ > 1019`) | 1:1 `739` | `1559` -> `713` |
+| `0xC6000000..0E` | `WEL2_VERSION`, `CONSOLE_WRITE`, `ANS_RESET`, `DISPLAY_BRIGHTNESS`, `KBD_BACKLIGHT`, `AOP_MIC_CTRL`, `VLINK_*` | Wave 11 Core | Базовые системные сервисы EL2, подсветка дисплея/клавиатуры, AOP-микрофон и USB-C VLink |
+| `0xC6000010..13` | `HV_WIN_HVC_VMID_QUERY`, `UAT_TLBI_{ASID,VA,ALL}` | Wave 11 GPU | Lock-free UAT TLBI брокер с переключением на зарезервированный `VMID 0` (`dsb oshst`) |
+| `0xC6000020..22` | `WEL2_PCIE_DART_{MAP,UNMAP,INFO}` | Wave 11 PCIe | Управление PCIe DART IOVA и диагностика DMA-ошибок |
+| `0xC6000030..31` | `HV_WIN_HVC_USB_{RECYCLE,STATUS}` | Wave 11 xHCI | Горячий перезапуск DWC3 xHCI хоста и статус tether-порта |
+| `0xC6000034..3C` | `AGX_INFO/PS_GFX`, `CAM_INFO/CTRL`, `SLEEP_CTRL`, `TPM_NV`, `PMC_FLOOR`, `ANE_INFO/CTRL` | Wave 11 HW | Handoff WDDM GPU (`AGG1`), Camera ISP (`0xC6000039` строго только ISP!), S0ix (`0x37`), fTPM NV (`0x38`), M4 PMC DRAM floor (`0x3A`), ANE (`0x3B..3C`) |
+| **`0xC6000040`** | **`HV_WIN_HVC_NVRAM`** | **Wave 12 NVRAM** | EL2-приватный аутентифицированный UEFI NVRAM (`ASINV02`), запечатываемый в `ASIWIN_EL2_VAULT`, блокировка `EndOfDxe` |
+| **`0xC6000041`** | **`HV_WIN_HVC_BLACKBOX`** | **Wave 12 Blackbox** | 4 MiB RAMOOPS crash-only blackbox: строго исходящие `OP_QUERY(0)` и `OP_READ_AND_WIPE(1)`, ноль входящего управления и ноль секретов |
+| **`0xC6000042`** | **`HV_WIN_HVC_BOOT_HEALTH`** | **Wave 12 A/B** | Подтверждение здоровой загрузки слота (`BOOT_HEALTHY` от `AsiWinHealthSvc`), снятие 120 с WDT и телеметрия откатов |
+| **`0xC6000043`** | **`HV_WIN_HVC_NV2_CTRL`** | **Wave 13 `FEAT_NV2`** | Read-only телеметрия и статус вложенной виртуализации Apple M4 `FEAT_NV2` |
 
-### 2.2 `hv_win_psci` и управление ядрами CPU
-- Поддерживает многокластерные топологии: M2 (`4E+4P`, `MPIDR 0..3`, `0x10100..0x10103`) и M4 Max (`4E+6P+6P`, `MPIDR 0..3`, `0x10100..0x10105`, `0x10200..0x10205`).
-- **Удержание состояния при WFI (`505d882`, `d23b062`):** на M2 на всех ядрах выставляется `CYC_OVRD_WFI_MODE(2)`. На M4 Max, где `apple_sysregs_unlocked == false`, выполняется `exc_guard`-зонд и при блокировке активируется `HCR_EL2.TWI` с перехватом гостевого `WFI` и безопасным `WFE` в EL2.
-- **Фундамент Modern Standby S0ix (Wave 3):** в `hv_win_psci.c` добавлены обработчики **`PSCI_CPU_SUSPEND`** и **`PSCI_SYSTEM_SUSPEND`**, согласованные с флагом ACPI FADT **`LOW_POWER_S0_IDLE_CAPABLE`** и состояниями **`_LPI`** (проверено хост-тестами; полный цикл quiesce/resume всех RTKit IOP ждёт живой проверки на M2 Air).
-- **Синхронизация времени:** `hv_set_time_stealing(false, true)` + `CNTVOFF_EL2 = 0` на всех ядрах исключают дрейф `KeQueryPerformanceCounter`.
-- **Чистый рестарт вторичных ядер:** в `mmu_secondary_setup()` добавлена защита `if (read_sctlr() & SCTLR_M) return;` + `ic iallu` перед входом в EL1.
-- **Маскирование неподдерживаемых расширений:** `ID_AA64DFR0_EL1.PMUVer = 0` (`113db5e`) предотвращает `EC=0x3F`, `HACR_EL2[56]` перехватывает PMU, динамический `PMCCNTR_EL0` масштабируется под 24 МГц (M1/M2) и 1 ГГц (M3/M4), а `SME`/`MTE` маскируются в `ID_AA64PFR1_EL1`.
+### 2.2 Фиксированные окна EL2 MMIO и карта GICv3 SPI (`specs/platform_abi.json`)
 
-### 2.3 Изоляция `VMID=1` (Windows) vs `VMID=0` (GPU UAT) (`hv_win_vmid.c`)
-- Windows Stage-2 таблицы страниц (`VTTBR_EL2`) работают с **`VMID = 1`**, а аппаратный транслятор GPU AGX **UAT** использует **`VMID = 0`**.
-- Это полностью исключает сброс TLB GPU при каждой CPU-инвалидации Windows (убирает ~9× деградацию 3D-производительности).
-- Когда драйвер `AppleAgx.sys` просит сбросить записи UAT, он вызывает EL2 HVC-брокер (`uat_tlbi_enter_vmid0`), который выполняет `dsb oshst` (Outer Shareable барьер для GPU-walker), временно переключает `VMID=0`, исполняет `TLBI ASIDE1OS / VAE1OS / VMALLE1OS` и возвращает `VMID=1`.
-
-### 2.4 30-битный Shadow-блиттер дисплея (`P_HV_WIN_FB_SHADOW = 0xc15`, `5c703a7`)
-- Windows `bootmgfw.efi`, `winload.efi` и `Microsoft Basic Display Driver` пишут в framebuffer в 8-битном формате **`BGRX8`**, тогда как Apple Retina / Liquid Retina панели (M1–M4) сканируют 30-битный **`x2r10g10b10`**.
-- При `depth & 0xFF == 30` загрузчик `m2_live_l2.py` выделяет 16 MiB shadow-буфер в DRAM (`0xBD0000000`, `Normal-NC / WC`) и передаёт его в EL2 командой `0xc15`:
-  ```text
-  P_HV_WIN_FB_SHADOW (0xc15): shadow_pa=0xBD0000000, hw_fb_pa=0xBE18B0000, w=2560, h=1664, stride=10240
-  ```
-- На каждом 1 мс тике EL2 сканирует 128 строк с 64-битным dirty-хешированием `row_hash[y]` и конвертирует только изменённые строки через `bgrx8_to_x2r10g10b10()` (`(r<<2)|(r>>6)`), обеспечивая `60–77 FPS` с `<0.1 мс` оверхеда.
-- Перед входом в EL1 вызывается `iodev_set_usage(IODEV_FB, 0)`, чтобы консоль `m1n1` не портила экран Windows.
-
-### 2.5 Bare-Metal Handoff контроллеров (`P_HV_WIN_INIT = 0xc14`)
-
-Флаги битовой маски `flags` в `P_HV_WIN_INIT (0xc14)`:
-- **`flags & 1` — PCIe/DART/MSI (`hv_win_pcie.c`):** запускает `pcie_init()`, включает PMGR только для активных корневых `dart-apcie<N>` (исключая неподключённые Thunderbolt `dart-apciec*`, и поддерживая parent-clocked `dart-apcie0` без собственных clock-gates — `3eedfb5`), переводит реализованные SID в bypass (с проверкой `ENABLE_STREAMS` под `exc_guard`), маппит ECAM и MMIO32/64 в Stage-2. При `flags & 1 == 0` ставятся безопасные RAM-only заглушки (all-`0xFF` ECAM, TX-ready UART0, MSI stub).
-- **`flags & 2` — USB-C Порт 1 xHCI (`hv_win_xhci.c`):** отвязывает `IODEV_USB1` от консоли `m1n1`, сохраняя Порт 0 через `skip_mask`, подаёт питание PMGR строго по иерархии `atc-phy1 -> dart-usb1 -> usb-drd1`, переключает PHY и DWC3 из Device в **xHCI Host** (`PRTCAPDIR = 1`), переводит оба `dart-usb1` (`16/16` SID) в bypass, маппит `0x502280000` (`0x14000`, `Device-nGnRE`) и привязывает `AIC2 1112..1115 -> SPI 704..707`. При выходе гостя `hv_win_xhci_quiesce()` (`7cc8184`) останавливает DMA (`USBCMD.RS=0`).
-- **`flags & 4` — ANS2 NVMe (`hv_win_ans.c`, `f60d465`):** определяет unified vs split-BAR (`nvme-secure-bar`), запускает `asc_init("/arm-io/ans")` + `sart_init("/arm-io/sart-ans")` + `rtkit_boot("ans-win")`, дожидается `NVME_BOOT_STATUS == 0xDE71CE55`, открывает **SART allow-region на всю гостевую RAM** (`sart_add_allowed_region`), чисто останавливает NVMe (`CSTS.RDY=0` при живом RTKit), маппит NVMe (+ NVMMU) и ASC/Mailbox в Stage-2, и привязывает IRQ (`724` 1:1 на M2; `2583 -> SPI 712` на M4 Max). На `P_REBOOT` вызывается `hv_win_ans_quiesce()` (`NVME_CC_SHN_NORMAL` -> `rtkit_sleep` -> `pmgr_reset ANS/ANS2`).
-- **`flags & 8` — DockChannel MTP + SMC + `tpmtfw` (`hv_win_mtp.c`, `f60d465`, `1987c4a`, `dababe7`, `d108569`):**
-  1. До вызова `0xc14` хост загружает прошивку трекпада `tpmtfw-j413.bin` (`79 110 B`) в RAM по адресу `0xBD2000000` и регистрирует её через **`P_HV_WIN_MTP_FW (0xc16)`**.
-  2. `hv_win_mtp_init()` инициализирует `dart-mtp` (`sid=1`) с выровненным по 32 MiB аллокатором `iovad_init(0x2000000, 0x20000000)` (`1987c4a`), поднимает SMC и MTP RTKit (с обработкой `RTKIT_EP_OSLOG GetBuf` — `dababe7`), загружает `tpmtfw` в MTP, поднимает интерфейсы клавиатуры (`kbd_iface=2`) и трекпада (`mt_iface=1`), и маппит 3 банка DockChannel (`irq`, `cfg`, `data`) в Stage-2.
-  3. При тёплом `exit-guest` вызывается `hv_win_mtp_quiesce()`, оставляющий SMC+MTP RTKit живыми (`g_mtp.booted = true`), поэтому повторный `boot-uefi` мгновенно делает **warm re-attach** (`d108569`). Полное выключение `hv_win_mtp_shutdown()` выполняется только перед `P_REBOOT`.
-
----
-
-## 3. Прошивка EDK2 (`AsiWinPkg`) и динамический ACPI (`asi-acpigen`)
-
-- **Нативная сборка EDK2:** [firmware/build_uefi.sh](../firmware/build_uefi.sh) собирает `AsiWinPkg` на macOS с `CLANGDWARF` (Homebrew LLVM 22) за `~4.5 с` без Docker/Lima, выдавая `3.00 MiB` ARM64 Image-совместимый `.fd` (`ARM\x64` по смещению `+0x38`).
-- **Ключевые DXE-драйверы `AsiWinPkg`:**
-  - `AsiWinAcpiDxe` — в рантайме считывает FDT от EL2/m1n1 и вызывает freestanding C11 библиотеку `asi_acpi` (`acpi/src/`), формируя `MADT` rev 6, `PPTT` rev 3 (с реальной иерархией кэшей L1I/L1D/L2), `GTDT`, `FADT` (с флагом **`LOW_POWER_S0_IDLE_CAPABLE`** для Modern Standby S0ix), `TPM2`, `MCFG`, `DBG2` и компилированный `DSDT` (включая состояния **`_LPI`**, узлы USB-C PHY **`ATC0`/`ATC1`** и камеру **`CAM0`**).
-  - `AsiWinSmbiosDxe` — публикует SMBIOS 3.0 с моделью Mac и параметрами памяти/CPU.
-  - `AppleVgicSelfTestDxe` — выполняет 53 проверки соответствия vGICv3 до запуска `bootmgfw.efi`.
-  - `AppleAnsDxe` — UEFI-драйвер хранилища с корректным `EFI_DEVICE_PATH_PROTOCOL` и `Device-nGnRE`.
-  - `AsiWinSimpleFbDxe` — регистрирует `EFI_GRAPHICS_OUTPUT_PROTOCOL` (GOP) поверх `simple-framebuffer` из FDT (`0xBD0000000` shadow FB в 30-битном режиме).
-  - `AsiWinRamDiskDxe` — ищет `/reserved-memory` (`compatible = "asi,ramdisk"`), проверяет 4 KiB трейлер `WRAMDSK1` по `CalculateCrc32` и регистрирует `BlockIo` для `bootmgfw.efi`.
-- **Динамический ACPI (`acpi/`):** 7 профилей SoC, `1 086` C-проверок, `0` ошибок/предупреждений `iasl`, byte-identical roundtrip `iasl -d`.
-
----
-
-## 4. Ядро Windows 11 ARM64, 7 драйверов и пользовательский Vulkan ICD мост
-
-Все 7 kernel-драйверов построены по единой двухслойной архитектуре (и после правки `[AppleAgx_Inst.NT]` проходят аудит `prepare_whql_submission.py --audit` с **7/7 PASS, 0 errors, 0 advisories**):
-- **`core/`** — полностью переносимый freestanding C11 код аппаратных протоколов (тестируется на macOS с ASan/UBSan в Tier 1).
-- **`win/`** — тонкая WDK-обёртка под Windows 11 ARM64 (StorPort, KMDF+VHF, WDDM 3.1/3.2 KMDOD, ACX, PoFx PEP / BattC / UcmTcpciCx / ATC-PHY, WiFiCx, Camera ISP).
-
-| Компонент | Фреймворк Windows | ACPI / PCI ID / Интерфейс | Честный статус |
-|---|---|---|---|
-| `AppleAns.sys` (`1.0.0.5`) | StorPort Miniport (`StartType=0`) | `ACPI\APPL8112`, `APPL6041`, `_CID APPL0003` | **Live M2 PASS** + WDK подписан + Tier-1 |
-| `AppleInput.sys` (`1.0.0.5`) | KMDF 1.33 + VHF (`LowerFilters="Vhf"`) | `ACPI\APPL0004` (MTP), `APPL0001` (SPI) | **Live M2 PASS** + WDK подписан + Tier-1 |
-| `AppleAgx.sys` (`1.0.0.3`) | WDDM 3.1/3.2 KMDOD + External Target #1 + `DxgkDdiEscape` (`ASI_AGX_OP_*`, 10 opcodes) | `ACPI\APG08112`, `APG06041`, `_CID APPL0002` (`[AppleAgx_Inst.NT]`) | **Wave 3 host-tested** (база `1.0.0.2` подписана; `1.0.0.3` ждёт WDK-пересборки и live M2) |
-| `drivers/apple-agx-vk/` | Mesa Honeykrisp Vulkan ICD + winsys-мост + DXVK/vkd3d-proton | User-mode `DxgkDdiEscape` (`ASI_AGX_OP_*`) -> `AppleAgx.sys` | **Wave 3 winsys/host-tested** (`phase3_driver_apple_agx_vk`); полная Meson-сборка `vulkan_asahi.dll` и live 3D M2 впереди |
-| `AppleAudio.sys` (`1.0.0.1`) | KMDF 1.33 + ACX + Q31 Speaker DSP | `ACPI\APA08112`, `APA06041`, `_CID APPL0005` | WDK подписан + Tier-1 (`10/10`), ждёт live M2 |
-| `ApplePower.sys` (`1.0.0.3`) | KMDF 1.33 (PEP/SMC/UCM + `ATC-PHY` DP 1.4 Alt-Mode + `LKSB`/ALS) | `ACPI\APPL0006`, `APPL0007`, `APPL0008`, `ATC0`/`ATC1` | **Wave 3 host-tested** (база `1.0.0.2` подписана; `1.0.0.3` ждёт WDK-пересборки и live M2) |
-| `AppleWlanBt.sys` (`1.0.0.1`) | KMDF 1.33 + WiFiCx + PCIe BT HCI | `PCI\VEN_14E4&DEV_{4434,4433,4425,5F72,5F71,5F69}` | WDK подписан + Tier-1 (`6/6`), ждёт live M2 |
-| `AppleCamera.sys` (`1.0.0.1`) | KMDF 1.33 ISP (fw/cal loader + 4-slot `1080p/720p NV12/YUY2` + `KSCATEGORY_VIDEO_CAMERA`) | `ACPI\APC08103`..`APC06041`, `_CID APPL000B` (`CAM0`) | **Wave 3 host-tested** (база `1.0.0.0` подписана; `1.0.0.1` ждёт WDK-пересборки и live M2) |
-
-### 4.1 Архитектура пользовательского 3D-пути: Mesa Honeykrisp Vulkan ICD + DXVK / vkd3d-proton (`drivers/apple-agx-vk/`)
-- Вместо ожидания многомесячного написания проприетарного DXIL-компилятора с нуля и покупки дорогого EV-сертификата, Wave 3 соединяет открытый Vulkan-драйвер **Mesa Honeykrisp** с `AppleAgx.sys` (`1.0.0.3`) через легковесный мост **`DxgkDdiEscape` (`ASI_AGX_OP_*`, 10 Asahi-DRM опкодов)**.
-- Поверх Vulkan ICD работают стандартные слои **DXVK** (D3D9/10/11 → Vulkan) и **vkd3d-proton** (D3D12 → Vulkan), что открывает бесплатный (без EV-сертификата) путь для **CS:GO / CS2** (VAC — user-mode античит) и Steam-игр на Windows 11 ARM64.
-- **Честная граница готовности:** ABI `ASI_AGX_OP_*` и winsys-мост реализованы и проверяются на хосте (`make -C drivers/apple-agx-vk test` в `tools/check_stack.py`); для реального 3D-рендера на железе ещё требуются полная Meson-сборка `vulkan_asahi.dll` под Windows ARM64 и живой GPU ASC bring-up на M2 Air.
-
----
-
-## 5. Карты памяти: M2 Air (`T8112`, 36-bit PA) vs M4 Max (`T6041`, 42-bit 1 TB PA)
-
-```mermaid
-flowchart LR
-    subgraph M2["Apple M2 Air (T8112 / Mac14,2 — 36-bit PA, 16 GiB RAM)"]
-        direction TB
-        M2_1["0x0_F000_0000 — vGIC GICD (64 KiB)<br/>0x0_F100_0000 — vGIC GICR (1 MiB, 8 CPUs)<br/>0x0_FFFF_C000 — GICv2m MSI Frame"]
-        M2_2["0x2_0400_0000 — AGX0 SGX (64 MiB)<br/>0x2_3520_0000 — COM0 UART0<br/>0x2_4EB1_4000 / 30000 / 34000 — DockChannel MTP<br/>0x2_7740_8000 — ANS2 MBOX | 0x2_7BCC_0000 — ANS2 NVMe"]
-        M2_3["0x5_0228_0000 — XHC1 usb-drd1 (Port 1)<br/>0x6_9000_0000 — PCI0 ECAM (256 MiB)"]
-        M2_4["0x8_0000_0000 — DRAM Start (m1n1 @ 0x802C94000..0x80D060000)<br/>0x8_8000_0000 — Windows Guest RAM (4 GiB, identity Stage-2)<br/>  +0x0020_0000: ASI_WIN_EFI-t8112-hvc.fd<br/>  +0x0100_0000: Guest DTB"]
-        M2_5["0x9_8000_0000 — winram-l4-signed.img (701 MiB + WRAMDSK1)<br/>0xB_D000_0000 — 30-bit Shadow FB (16 MiB BGRX8, WC)<br/>0xB_D200_0000 — tpmtfw-j413.bin (79 KiB, 0xc16)<br/>0xB_DE56_8000 — TZ0 (защищённая зона Apple)<br/>0xB_E18B_0000 — HW DCP 30-bit FB (2560x1664)"]
-        M2_1 --> M2_2 --> M2_3 --> M2_4 --> M2_5
-    end
-
-    subgraph M4["Apple M4 Max (T6041 / Mac16,5 — 42-bit PA, 48 GiB RAM)"]
-        direction TB
-        M4_1["0x0_FFFF_C000 — GICv2m MSI Frame (192 SPIs: 512..703)"]
-        M4_2["0x2_8800_0000 — AGX0 SGX G16X (55 MiB)<br/>0x3_8A28_0000 — XHC1 usb-drd1 (Port 1, AIC3 1651 -> SPI 704)<br/>0x4_0960_0000 — ANS2 ASC (+0x8000 MBOX) | 0x4_0DC5_0000 SART<br/>0x4_0DCC_0000 — ANS2 NVMMU (split-BAR) | 0x4_4DCC_0000 NVMe"]
-        M4_3["0x4_2920_0000 — COM0 UART0 (AIC3 1559 -> SPI 713)<br/>0x5_0C60_0000 — SMC | 0x5_14B0_0000 — DockChannel MTP<br/>0x1C_B000_0000 — PCI0 ECAM (256 MiB, buses 0..8)"]
-        M4_4["0x50_0000_0000 — vGIC GICD (42-bit PA window)<br/>0x51_0000_0000 — vGIC GICR (2 MiB, 16 CPUs: 4E+6P+6P)"]
-        M4_5["0x100_0000_0000 — 1 TB DRAM Base (48 GiB LPDDR5)<br/>  0x100_xxxx_xxxx..0x10C_0000_0000 (< 4 TB TCR_IPS_4TB)<br/>  Stage-2 SL0=2 (L1 start), T0SZ=22, VTCR_PS=3, 32 MiB aligned"]
-        M4_1 --> M4_2 --> M4_3 --> M4_4 --> M4_5
-    end
-```
-
-### Сводная таблица архитектурных различий M2 vs M4 Max
-
-| Параметр | Apple M2 Air (`Mac14,2` / `T8112`) | Apple M4 Max (`Mac16,5` / `T6041`) |
+| Окно MMIO / SPI | Адрес / Номер | Назначение |
 |---|---|---|
-| **Разрядность PA / Stage-2** | 36-bit (`PARange = 1`), `DRAM @ 0x800000000` | 42-bit (`PARange = 3`, `SL0 = 2`, `T0SZ = 22`), `DRAM @ 0x10000000000` |
-| **Топология CPU** | 8 ядер (`4E + 4P`, 2 кластера) | 16 ядер (`4E + 6P + 6P`, 3 кластера Brava) |
-| **Контроллер прерываний** | AICv2 (`max_irq` ~1200) | AICv3 (`0x502400000`, `max_irq = 4096`, `stride = 0x4A00`) |
-| **Частота `CNTFRQ_EL0`** | 24 МГц (`PMCCNTR = CNTPCT * 100`) | 1 ГГц (`PMCCNTR = CNTPCT * 4`) |
-| **Apple sysregs / WFI** | `apple_sysregs_unlocked = true`, `CYC_OVRD_WFI_MODE(2)` | `apple_sysregs_unlocked = false`, `exc_guard` + `HCR_EL2.TWI` -> `WFE` |
-| **ANS2 NVMe BAR / SART** | Unified BAR (`0x27BCC0000`), SARTv3, IRQ `724` (1:1) | Split BAR (`NVMe 0x44DCC0000`, `NVMMU 0x40DCC0000`), SARTv3/v4, IRQ `2583 -> SPI 712` |
-| **Ввод (Клавиатура / Трекпад)** | DockChannel MTP (`0x24EB14000/30000/34000`, IRQ `850`) | DockChannel MTP (`0x514B00000/14000/30000`, IRQ `776`) |
-| **GPU AGX** | G14G (`0x204000000`, `0x4000000`), 9 perf states | G16X (`0x288000000`, `0x3758000`) |
-| **Аудио кодеки** | 4× `SN012776` + `CS42L84` на **`i2c3`** (`0x4B`), ADMAC IRQ `760` | 6× `SN012776` + `CS42L84` на **`i2c2`** (`0x4B`), ADMAC IRQ `754/757` |
-| **Wi-Fi / Bluetooth** | Broadcom BCM4387 C2 (`14E4:4434` / `5F72`) | Broadcom BCM4387/4388 C2 (`hostomel.trx`, `14E4:4434` / `5F72`) |
+| **`TPM0`** | `0x0F4000000` (`0x5000`, 5 localities) | Канонический CRB fTPM 2.0 (`Control Area +0x40`, `Data Buffer +0x80`, `0xF80` B) |
+| **`SENR`** | `0x0F4008000` (`0x1000`, 16 KiB S2 с `CPPC`) | Unified EL2 Sensor/Control (`THERM_CAP_PCT +0x68`, `STANDBY_FLOOR +0x6C`, `SENR_CAPS +0x70`) |
+| **`CPPC`** | `0x0F4009000` (`0x1000`, stride `0x40`/CPU) | ACPI 6.5 CPPC v3 регистры частот/обратной связи для планировщика Windows |
+| **`VUART0`** | `0x0F400C000` (`0x1000`) / **SPI `717`** | Виртуальный ARM PL011 для `SPCR`/`DBG2` (`EMS/SAC` и WinDbg KD) |
+| **PCIe MSI Pool** | **SPI `512 .. 703`** (192 вектора) | Исключительное окно GICv2m MSI Frame (коллизии аппаратных IRQ запрещены Check 16) |
+| **Platform Remap Pool** | **SPI `704 .. 722`** | `704..707` `XHC1`, `708..711` `XHC2`, `712` `ANS0`, `713` `COM0`, `714` `AGX0`, `715` `CAM0`, `716` `GED0`, `717` `VUART0`, `718` `GFX-ASC`/`AVD0`, `719..721` `AppleMedia`, `722` `ANE0` |
+
+### 2.3 Профили загрузки (`explicit_win_flags` 64-bit)
+
+- **Wave 11 базовая маска (биты `0..27` заморожены):** `0x0000000001cf13bf` (`wave11`) и `0x0000000003cf13bf` (`wave11_direct_icc`, включает `BIT(25)` `HV_WIN_FLAG_VGIC_DIRECT_ICC`).
+- **Profile A — Gaming / Maximum Performance (`gaming_wx`, `0x0000000793cf13bf`):** Wave 11 Direct ICC + **Wave 12 Security** (`BIT(28)` `THIN_EL2_WX` | `BIT(31)` `NVRAM_AUTH` | `BIT(32)` `ANS_LBA_FIREWALL` | `BIT(33)` `DMA_DART_LOCKDOWN` | `BIT(34)` `BLACKBOX_RAMOOPS`). 100% нативный FPS в играх + полная изоляция macOS + BitLocker + Secure Boot + `W^X`.
+- **Profile B — Security + Dev (`security_nv2`, `0x00000007f3cf13bf`):** Profile A + **Wave 13 `FEAT_NV2`** (`BIT(29)` `NV2_NESTED` | `BIT(30)` `NV2_VBS`). Нативные Hyper-V, WSL2 и (при WHQL-подписанных драйверах) VBS/HVCI на M4 с обязательной резервной записью BCD `{asiwin-thin-el2}`.
+
+---
+
+## 3. EL2-гипервизор: ядро Wave 11, безопасность Wave 12 и `FEAT_NV2` Wave 13
+
+Исходный патч гипервизора: [patches/m1n1/asiwin-el2-hypervisor.patch](../patches/m1n1/asiwin-el2-hypervisor.patch); модули безопасности Wave 12–13 в репозитории: [`hypervisor/el2_security/`](../hypervisor/el2_security/).
+
+### 3.1 Ядро EL2 (`vGICv3`, `PSCI`, `VMID=1` vs `VMID=0`, `CPPC v3`)
+- **Direct ICC на M4 (`BIT(25)` `HV_WIN_FLAG_VGIC_DIRECT_ICC`):** использует аппаратные регистры списков прерываний `ICH_LR0..7_EL2` на M4 для zero-trap `ICC_PMR_EL1` / `ICC_IAR1_EL1` / `ICC_EOIR1_EL1`, резко сокращая EL2-выходы в играх и при интенсивном I/O. На M1/M2 сохраняется проверенный lock-free FIQ fast path (`VENG1=0`, `HCR_EL2.VI`).
+- **`hv_win_psci`:** поддержка многокластерных топологий (`T8132` 6E+4P, `T8112` 4E+4P, `T6040` 4E+5P+5P, `T6041` 4E+6P+6P), `CYC_OVRD_WFI_MODE(2)` на M1–M3 vs `exc_guard` + `HCR_EL2.TWI` → `WFE` на M4 (`apple_sysregs_unlocked == false`), S0ix (`HVC 0xC6000037`) и чистый автономный PMU power-off (`SMC MBSE="offw"`) / `wdt_reboot()`.
+- **Изоляция GPU UAT (`hv_win_vmid.c`):** Windows Stage-2 использует `VMID = 1`, тогда как GPU AGX UAT эксклюзивно закреплён за `VMID = 0`. Это правило строго сохраняется и в Wave 13 `FEAT_NV2` (`agx_uat_tlbi_reserved_vmid = 0`).
+
+### 3.2 Wave 12: Безопасность на границе EL2 (`hypervisor/el2_security/`)
+
+1. **TOCTOU-безопасный `ANS2` LBA-Firewall + Compacted Virtual GPT ([`ans_firewall/`](../hypervisor/el2_security/ans_firewall/), `BIT(32)`):**
+   - Перехватывает 3 критические 16 KiB MMIO-страницы ANS2 (`CTRL +0x00000`, `DOORBELL +0x24000`, `NVMMU +0x28000`) и исполняет команды через **EL2-приватные shadow-очереди и shadow-буферы DSM** — гость физически не может подменить SQE/PRP/DSM после проверки (нулевой TOCTOU).
+   - Блокирует опасные Admin-команды (`FORMAT_NVM 0x80`, `SANITIZE 0x84`, `FW_COMMIT/DOWNLOAD`, `NS_MGMT/ATTACH`, `SECURITY_SEND/RECV`, vendor `>= 0xC0`) и любые I/O операции (`READ`/`WRITE`/`COMPARE`/`WRITE_ZEROES`/`DSM TRIM`) за пределами allow-list разделов Windows.
+   - **Compacted Virtual GPT:** при чтении LBA `0..33` и резервной GPT EL2 синтезирует санитизированную таблицу GPT, в которой разделы macOS APFS, ISC, Recovery и `ASIWIN_EL2_VAULT` полностью скрыты, а разрешённые разделы Windows (`WINESP`, `WIN11`, `WIN_GAMES`) плотно упакованы в слоты `0..N-1` с пересчитанными CRC-32. SART дополнительно ограничивается строго гостевой RAM.
+2. **64 MiB AEAD Vault ([`vault/`](../hypervisor/el2_security/vault/), GPT Type GUID `A51E1200-BA07-4F7D-8C2A-E127A0170001`):**
+   - EL2-приватный раздел `ASIWIN_EL2_VAULT` (магия `ASIVAULT`, 4 KiB блоки, атомарные A/B ping-pong слоты с монотонным счётчиком поколений против rollback).
+   - Ключи шифрования выводятся через **HKDF-SHA256** из неизменяемого аппаратного отпечатка SoC (`ECID` + `die-id` + `board-id` + `/serial-number`); данные запечатываются **ChaCha20-Poly1305 AEAD**. Хранит состояние fTPM 2.0, аутентифицированный NVRAM (`ASINV02`) и метаданные A/B слотов.
+3. **DART DMA Lockdown & 16 KiB Thin-EL2 `W^X` ([`dma_wx/`](../hypervisor/el2_security/dma_wx/), `BIT(33)` & `BIT(28)`):**
+   - Заменяет небезопасный `BYPASS_DART` на реальную **16 KiB IOMMU-трансляцию DART-T8020/T8110** (`TCR_XLAT_EN` + `PROTECT_TTBR`/`CONFIG_LOCK`, без `BYPASS_DART` для DMA-SID, с сохранением точечных аппаратных MSI bypass-SID) для USB и PCIe, гарантируя, что ни одно устройство не сделает DMA в память EL2, MMIO или буферы Vault; сами BAR-регистры DART вырезаются из гостевого Stage-2.
+   - **16 KiB Stage-2 `W^X` (`HV_WIN_FLAG_THIN_EL2_WX`):** в режиме Profile A защищает страницы кода гостевого ядра от одновременной записи и исполнения на границе EL2; дополняется санитайзером страницы `SENR` (`0x0F4008000`).
+4. **Персистентный CRB fTPM 2.0 + BitLocker + UEFI Secure Boot + Auth NVRAM ([`ftpm_bitlocker/`](../hypervisor/el2_security/ftpm_bitlocker/), [`nvram_auth/`](../hypervisor/el2_security/nvram_auth/), `HVC 0xC6000040`):**
+   - Поскольку AP не имеет доступа к Apple SEP RNG/ключам при bare-metal загрузке, fTPM использует **NIST SP 800-90A HMAC-SHA256-DRBG** (энтропия ARMv8.5 `RNDR`/`RNDRRS` + джиттер `CNTPCT_EL0`/PMU + аппаратный seed), а NV/иерархии/ключи BitLocker запечатываются в `ASIWIN_EL2_VAULT`.
+   - `HVC 0xC6000040` обслуживает `512 KiB` аутентифицированный NVRAM (`ASINV02`, `64 KiB` на переменную для `dbx`, защита от отката по `TimeStamp`/`MonotonicCount` и необратимая блокировка `OP_LOCK_END_OF_DXE` на `EndOfDxe`).
+5. **4 MiB RAMOOPS Blackbox & Ed25519 A/B Rollback ([`blackbox_ab/`](../hypervisor/el2_security/blackbox_ab/), `HVC 0xC6000041` & `0xC6000042`):**
+   - 4 MiB выделенный буфер RAMOOPS переживает тёплый ребут, хранит регистры сбоя EL2, per-CPU PC, последние 256 trace-событий и 64 KiB очищенного от секретов лога (`ASIBB01\0`, двойной CRC-32). Интерфейс `0xC6000041` строго односторонний (read-and-wipe).
+   - Подписанная 160-байтовая секция `ASISIG00` в `ASIBOOT0` проверяется встроенным верификатором **RFC 8032 Ed25519** с защитой от anti-rollback. Неподтверждённый тестовый слот (`Slot B`) после **3 неудачных загрузок** или таймаута **120 с WDT** (если `AsiWinHealthSvc` не вызвал `HVC 0xC6000042 BOOT_HEALTHY`) автоматически откатывается на здоровый `Slot A` без участия macOS или 1TR.
+
+### 3.3 Wave 13: Вложенная виртуализация Apple M4 `FEAT_NV2` ([`nv2_nested/`](../hypervisor/el2_security/nv2_nested/), `HVC 0xC6000043`)
+- Активируется в **Profile B (`security_nv2`, `BIT(29)` `HV_WIN_FLAG_NV2_NESTED` | `BIT(30)` `HV_WIN_FLAG_NV2_VBS`)** на кремнии Apple M4 (`T8132`).
+- **`hv_win_nv2_state`:** виртуализирует системные регистры L1 EL2 через аппаратный **`VNCR_EL2`** (ARMv8.4 `FEAT_NV2`).
+- **`hv_win_nv2_s2`:** строит **Shadow Stage-2** для 4 KiB таблиц `hvax64.exe` поверх аппаратной **16 KiB гранулы Stage-2 Apple M4**, отслеживая sub-page `W^X` разбиения через fault-and-flip и **жёстко резервируя `VMID 0` за AGX GPU UAT TLBI**.
+- **`hv_win_nv2_gic_timer`:** перехватывает `ICH_*_EL2` L1-гипервизора и аппаратно мультиплексирует виртуальные `vICH_LR*` напрямую в реальные M4 `ICH_LR0..7_EL2` вместе с вложенными таймерами CNTHP/CNTHV.
+
+---
+
+## 4. Прошивка EDK2 (`AsiWinPkg`) и динамический ACPI (`asi-acpigen`)
+
+- **Quiet `RELEASE` EDK2 UEFI (`~14.5 с` холодный старт):** [firmware/build_uefi.sh](../firmware/build_uefi.sh) собирает `AsiWinPkg` на macOS через Homebrew LLVM (`CLANGDWARF`) для `t8132`, `t8112`, `t6040`, `t6041`, `qemu-virt`. В конфигурации `RELEASE` автоматически включается `--quiet` и отключается отладочный вывод (`--no-selftest`), сокращая холодный старт до рабочего стола до **`~14.5 с`**.
+- **Measured Boot и Opt-in Secure Boot ([SecureBoot/README.md](../firmware/AsiWinPkg/SecureBoot/README.md)):**
+  - По умолчанию (3 MiB FD) активен Measured Boot: `AsiWinTpm2ConfigDxe` (в `APRIORI DXE` строго до `Tcg2Dxe`) валидирует CRB fTPM `0x0F4000000` и измеряет прошивку/SMBIOS/GPT/`bootmgfw.efi` в PCR `0/1/2/4/5/7`.
+  - Флаг `--secure-boot` автоматически переключает образ на **4 MiB FD** (`ws-<soc>-<con>-sb`) и подключает `OpensslLibCrypto`, `AuthVariableLib`, `DxeImageVerificationLib`, `SecureBootConfigDxe` и `EnrollFromDefaultKeysApp`.
+- **Ключевые DXE-драйверы `AsiWinPkg`:**
+  - `AsiWinAcpiDxe` + `asi-acpigen` (`acpi/src/`): `MADT` rev 6, `PPTT` rev 3, `GTDT`, `FADT` (с `LOW_POWER_S0_IDLE_CAPABLE`), `TPM2`, `MCFG`, `SPCR`/`DBG2`, `DSDT` (`_LPI`, `_CPC` v3, `AGX0`/`APG2`, `MED0`, `ANE0`, `CAM0`, `PWRB`, `GED0`).
+  - `AsiWinNvVarsDxe`: `512 KiB` аутентифицированный NVRAM (`ASINV02`) поверх ESP + `HVC 0xC6000040`.
+  - `AsiWinBlackboxDxe`: вычитывает `HVC 0xC6000041` в `\EFI\ASIWIN\last_crash.bin` и парсит `\EFI\ASIWIN\boot.cfg`.
+  - `AsiWinSmbiosDxe` (детерминированный UUIDv5), `AppleAnsDxe`, `AsiWinSimpleFbDxe`, `AsiWinRamDiskDxe`, `AppleVgicSelfTestDxe` (`53/53 PASS`).
+
+---
+
+## 5. Драйверный стек Windows 11 ARM64 (10 WDK + 3 Borealis/Glass + 8 Mesa UMD)
+
+Подробная таблица версий, `_HID`/`_CID`, MMIO/IRQ и оптимизаций Wave 11 вынесена в [DRIVERS_AND_PERFORMANCE.md](DRIVERS_AND_PERFORMANCE.md). Краткая архитектура:
+- **10 in-repo WDK-драйверов (`drivers/`, DCH ARM64 `/W4 /WX`):** каждый разделён на freestanding C11 `core/` (ASan/UBSan + кросс-проверка `aarch64-pc-windows-msvc -mgeneral-regs-only`) и WDK-обёртку `win/`: `AppleAns 1.0.0.13`, `ApplePower 1.0.0.27`, `AppleWlanBt 1.0.0.36`, `AppleBt 1.0.0.25`, `AppleAudio 1.0.0.33`, `AppleInput 1.0.0.19` (+ tray/OSD утилита `AsiKbdBacklight`), `AppleAgx 1.0.0.14`, `AppleMedia 1.0.0.8` (+ `AppleMediaMft.dll`), `AppleCamera 1.0.0.18`, `AppleAne 1.0.0.9`.
+- **3 живых Borealis/Glass драйвера на M4 ([patches/glass/asiwin-m4-g16.patch](../patches/glass/asiwin-m4-g16.patch)):**
+  - `AppleAgxWddm 0.1.895.14` (патч `0.1.895.13`): полноценный WDDM 3D GPU + `AppleDisplay` (10-bit P3 DCP), Pure-UMA VRAM, 66× ускоренный submit path.
+  - `AppleAne 2.0.7.2`: драйвер **MCDM NPU 0** (отображается в Диспетчере задач Windows, `linked-kernel-stack 0x1350 < 0x2000`).
+  - `AppleIsp 1.0.0.22`: живая 12MP Center Stage камера (ISP17) на M4.
+- **8 пользовательских Mesa UMD ([patches/mesa/asiwin-m4-g16-va-layout.patch](../patches/mesa/asiwin-m4-g16-va-layout.patch)):** нативные ARM64 + ARM64EC/ARM64X библиотеки `vulkan_asahi`, `AuroraD3D11` и `AuroraD3D12` (обеспечивают нативный 3D-рендер для ARM64 и Prism x64 игр, включая Dota 2 и Hello Neighbor).
+
+---
+
+## 6. Сводная таблица архитектурных различий M2 (`T8112`) vs M4 (`T8132`) vs M4 Max (`T6041`)
+
+| Параметр | Apple M2 (`Mac14,2` / `T8112`) | Apple M4 (`Mac16,13` / `T8132`) | Apple M4 Max (`Mac16,5` / `T6041`) |
+|---|---|---|---|
+| **Статус в проекте** | **Live-Verified (Permanent Install)** | **Live-Verified (Wave 11–13 Primary)** | **IODT Verified + QEMU/ASIBOOT0 Ready** |
+| **Разрядность PA / Stage-2** | 36-bit (`PARange=1`), DRAM `0x800000000` | 42-bit (`PARange=3`, `SL0=2`), DRAM `0x10000000000` | 42-bit (`PARange=3`, `SL0=2`), DRAM `0x10000000000` |
+| **Топология CPU** | 8 ядер (`4E + 4P`, ARMv8.5-A) | 10 ядер (`6E + 4P` Donan, ARMv9.2-A) | 16/14 ядер (`4E + 6P + 6P` Brava, ARMv9.2-A) |
+| **Контроллер прерываний** | AICv2 (~1200 IRQ), `vGIC` `0xF0/0xF1000000` | **AICv3** + **Direct ICC `ICH_LR0..7_EL2`**, `0x50/0x5100000000` | **AICv3** (`0x502400000`, `>2583` IRQ), `0x50/0x5100000000` |
+| **Apple sysregs / WFI / NV2** | `apple_sysregs_unlocked=true`, `CYC_OVRD_WFI_MODE(2)`, опц. `--tso` | `apple_sysregs_unlocked=false`, `HCR_EL2.TWI` → `WFE`, **`FEAT_NV2` live** | `apple_sysregs_unlocked=false`, `HCR_EL2.TWI` → `WFE`, `0x440F8` SError guard |
+| **Частота `CNTFRQ_EL0`** | 24 МГц | 24 МГц / 1 ГГц `PMCCNTR` scaling | 24 МГц / 1 ГГц `PMCCNTR` scaling |
+| **ANS2 NVMe & SART** | Unified BAR (`0x27BCC0000`), SARTv3, IRQ `724` | Split-BAR `NVME_T8132` + IOQ (`0x1200/08`), **SARTv4** | Split-BAR (`0x44DCC0000` / `0x40DCC0000`), SARTv3, IRQ `2583 -> SPI 712` |
+| **GPU AGX** | `G14G` (39-bit UAT, 8–10c, `0x204000000`) | **`G16G`** (AGX3 42-bit UAT, 10c, `AppleAgxWddm 0.1.895.14` live) | `G16X`/`G16C` (AGX3 42-bit UAT, 32–40c, `0x288000000`) |
+| **NPU (ANE)** | H14 16c (`15.8 TOPS`) | **H16 16c (`38.0 TOPS`, MCDM NPU 0 live)** | H16 16c (`38.0 TOPS`) |
+| **Камера / Медиа** | 1080p ISP, AVD/AVE2/ProRes (без HW AV1) | **12MP IMX958 ISP17 live**, AVD/AVE + **HW AV1** | 12MP ISP, Dual AVE/AVD/ProRes + **HW AV1** |
+| **Wi-Fi / Bluetooth** | BCM4387 C2 (`14E4:4433` / `5F71`) | **BCM4388 C2 Wi-Fi 6E (`14E4:4434` / `5F72`)** | BCM4388 C2 Wi-Fi 6E (`14E4:4434` / `5F72`) |

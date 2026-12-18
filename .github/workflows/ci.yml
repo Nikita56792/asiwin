@@ -57,7 +57,7 @@ jobs:
           /tmp/test_nvvars_format
 
   python-tests-and-contracts:
-    name: Python Tooling Tests & Hardware Contract Verification
+    name: Python Tooling, EL2 Security C11 & Hardware Contract Verification
     runs-on: ubuntu-latest
     steps:
       - name: Checkout repository
@@ -68,7 +68,7 @@ jobs:
         with:
           python-version: "3.12"
 
-      - name: Ensure clang is installed (used by VLink C-harness tests)
+      - name: Ensure clang is installed (used by VLink & EL2 security C11 tests)
         run: |
           if ! command -v clang >/dev/null 2>&1; then
             sudo apt-get update && sudo apt-get install -y clang
@@ -78,6 +78,28 @@ jobs:
       - name: Install Python test dependencies
         run: python3 -m pip install --upgrade pip pytest pillow
 
+      - name: Run Wave 12-13 EL2 security C11 ASan/UBSan tests
+        env:
+          UBSAN_OPTIONS: print_stacktrace=1:halt_on_error=1
+        run: |
+          set -euo pipefail
+          for mod in \
+            ans_firewall \
+            blackbox_ab \
+            dma_wx \
+            ftpm_bitlocker \
+            nv2_nested \
+            nvram_auth \
+            vault \
+            tests; do
+            echo "::group::hypervisor/el2_security/$mod"
+            make CC=clang -C "hypervisor/el2_security/$mod" test
+            echo "::endgroup::"
+          done
+          echo "::group::hypervisor/el2_security/nv2_nested freestanding-check"
+          make CC=clang -C hypervisor/el2_security/nv2_nested freestanding-check
+          echo "::endgroup::"
+
       - name: Run pure Python tooling and bring-up pytest suites
         run: |
           python3 -m pytest -v \
@@ -85,7 +107,10 @@ jobs:
             bringup/test_m2_agx_probe.py \
             bringup/test_m2_dynamic_ram_and_inspect.py \
             hypervisor/tests/test_pack_boot_bin.py \
-            tools/test_vlink_and_tooling.py
+            hypervisor/tests/test_pack_boot_bin_wave12.py \
+            tools/test_vlink_and_tooling.py \
+            tools/tests/test_platform_abi.py \
+            bench/full_install/test_autounattend.py
 
       - name: Verify hardware/ABI/safety contracts (specs/hardware_contracts.json)
         run: |

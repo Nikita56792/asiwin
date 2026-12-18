@@ -1,5 +1,8 @@
 # Мастер-аудит и дорожная карта: Windows 11 Pro ARM64 на MacBook Air M2 (уровень macOS)
 
+> [!NOTE]
+> **Исторический инженерный срез M2 / Wave 1–31 (декабрь 2026); актуальный статус M4+M2 Wave 11–13 (`HEAD f107c09`) см. в [../README.md](../README.md), [README.md](README.md) и [ARCHITECTURE.md](ARCHITECTURE.md).**
+
 > **Дата фиксации:** 6 декабря 2026  
 > **Эталонная база:** живая установленная Windows 11 Pro ARM64 (`26100` / `26300.9457`) на внутреннем 4Kn NVMe SSD реального **Apple MacBook Air 13" M2 (`Mac14,2` / `J413` / `T8112`, 16 GiB RAM, 256 GB NVMe)**, рабочий стол подтверждён на живом железе, macOS `Macintosh HD` полностью нетронута.  
 > **Методология:** 5 независимых аудитов исходного кода гипервизора (`unified-m1n1-win`), прошивки (`AsiWinPkg`), ACPI (`asi-acpigen`), всех 7 драйверов (`drivers/`), установщика (`installer/`), пакетов (`wdk-signed/`, `firmware-pack/`) и живых телеметрий M2 (`Wave 26` + `boot1..boot6`). **Только проверенные факты, без приукрашивания.**
@@ -58,16 +61,16 @@ flowchart LR
 
 ### 2.3 Найденная скрытая утечка памяти при тёплых перезагрузках
 В живых логах `boot1` (`SART-allow=[0x801fbc000+0x3dc5ac000]`) vs `boot6` (`+0x3dbbec000`) обнаружена утечка ровно **`0x9C0000` (9.75 МиБ)** за 7 ребутов:
-- **Причина:** [hv.c](file:///Volumes/w11-dev/m1n1/unified-m1n1-win/src/hv/hv.c#L895) вызывает [isp_init()](file:///Volumes/w11-dev/m1n1/unified-m1n1-win/src/isp.c#L51-L193) на каждом `boot-uefi`, а `isp_init()` без защиты от повторного вызова каждый раз отнимает `0x164000` (1.39 МиБ) из `cur_boot_args.mem_size` через `top_of_memory_alloc()`.
+- **Причина:** `src/hv/hv.c:895` ([asiwin-el2-hypervisor.patch](../patches/m1n1/asiwin-el2-hypervisor.patch)) вызывает `isp_init()` (`src/isp.c:51-193`) на каждом `boot-uefi`, а `isp_init()` без защиты от повторного вызова каждый раз отнимает `0x164000` (1.39 МиБ) из `cur_boot_args.mem_size` через `top_of_memory_alloc()`.
 - **Риск:** при поднятии потолка RAM до `0xBDC000000` после ~10 тёплых перезагрузок `mem_size` начнёт перекрывать RAM Windows и ломать SART DMA / PSCI.
 - **Фикс (3 строки):** добавить `static bool isp_initialized;` в `src/isp.c:51`.
 
 ### 2.4 Что именно изменить для 15.2–15.3 ГБ RAM
 - **EDK2 (`AsiWinPkg`), SARTv3 (`hv_win_ans.c`), DART bypass (PCIe/xHCI/ADMAC) и PSCI уже готовы** к полному 36-битному диапазону до `0xBDE568000` (в EDK2 уже включён `HighMemDxe` и 64-bit `PcdSystemMemoryBase/Size`).
 - Обновить нужно ровно **3 места**:
-  1. [isp.c](file:///Volumes/w11-dev/m1n1/unified-m1n1-win/src/isp.c#L51): `static bool isp_initialized;` против утечки `mem_size`.
+  1. `src/isp.c:51` ([asiwin-el2-hypervisor.patch](../patches/m1n1/asiwin-el2-hypervisor.patch)): `static bool isp_initialized;` против утечки `mem_size`.
   2. [m2_live_l2.py](../bringup/m2_live_l2.py#L602-L623): динамический расчёт от `ba.phys_base + ba.mem_size` (работает сразу на 8 / 16 / 24 ГБ M2 Air!), `guest_ram_base = 0x810000000` + `P_HEAPBLOCK_SET_LIMIT`, `fb_base = 0xBDC000000`, `mtp_fw` через `u.malloc()`, поддержка `--ram-gb max`.
-  3. [payload.c](file:///Volumes/w11-dev/m1n1/unified-m1n1-win/src/payload.c#L631-L664): опустить базу до `ALIGN_UP(top_of_kernel_data + 64 MiB, 32 MiB)` (`0x808000000`), вызвать **`heapblock_set_limit((void *)guest_ram_base)`** (сейчас отсутствует!), потолок `0xBDC000000` → **15.3125 GiB** (15,680 МиБ).
+  3. `src/payload.c:631-664` ([asiwin-el2-hypervisor.patch](../patches/m1n1/asiwin-el2-hypervisor.patch)): опустить базу до `ALIGN_UP(top_of_kernel_data + 64 MiB, 32 MiB)` (`0x808000000`), вызвать **`heapblock_set_limit((void *)guest_ram_base)`** (сейчас отсутствует!), потолок `0xBDC000000` → **15.3125 GiB** (15,680 МиБ).
 
 ---
 
@@ -77,11 +80,11 @@ flowchart LR
 
 ### P0-1. CPU DVFS и терморежим (`ApplePower` / `PEP0` / `cpufreq`) — КРИТИЧНО
 - **Что сломано сейчас:**
-  1. `cpufreq_init()` вообще **не вызывается** в путях запуска Windows ([payload.c](file:///Volumes/w11-dev/m1n1/unified-m1n1-win/src/payload.c#L584-L750), [m2_live_l2.py](../bringup/m2_live_l2.py)) → на M2 не запрограммированы `ppt-thrtl`/`amx-thrtl` и таблица P-states `+0x78000`.
-  2. MMIO кластеров E/P обрезан до `0x40000` ([hv.c](file:///Volumes/w11-dev/m1n1/unified-m1n1-win/src/hv/hv.c#L592), [DsdtT8112.asl](file:///Volumes/w11-dev/edk2/ws-t8112-hvc/AsiWinPkg/AcpiTables/DsdtT8112.asl#L345-L356)) вместо **`0x80000`**, из-за чего `apple_dvfs_pep.c:539` пропускает M2-инициализацию.
+  1. `cpufreq_init()` вообще **не вызывается** в путях запуска Windows (`src/payload.c:584-750` ([asiwin-el2-hypervisor.patch](../patches/m1n1/asiwin-el2-hypervisor.patch)), [m2_live_l2.py](../bringup/m2_live_l2.py)) → на M2 не запрограммированы `ppt-thrtl`/`amx-thrtl` и таблица P-states `+0x78000`.
+  2. MMIO кластеров E/P обрезан до `0x40000` (`src/hv/hv.c:592` ([asiwin-el2-hypervisor.patch](../patches/m1n1/asiwin-el2-hypervisor.patch)), [DsdtT8112.asl](../firmware/AsiWinPkg/AcpiTables/DsdtT8112.asl)) вместо **`0x80000`**, из-за чего `apple_dvfs_pep.c:539` пропускает M2-инициализацию.
   3. `ApplePower.inf` имеет `StartType=3` (Demand Start) + [apple_pep.c](../drivers/apple-power/win/apple_pep.c#L158) ошибочно приводит 64-битный указатель ядра `PEPHANDLE` к `(ULONG)` → Windows PoFx PPM **никогда не управляет частотами** (`OsPerfDriven=FALSE`).
   4. В результате `ApplePepTurboTimerFunc` ([apple_pep.c](../drivers/apple-power/win/apple_pep.c#L245-L268)) **прибивает все 4E+4P ядра к максимуму 2.424 / 3.492 ГГц 24/7 даже в 0% простое** (разогревая безвентиляторный Air и быстро упираясь в троттлинг 70 °C!), а при сбое SMC роняет всю систему на 30% (`1284/1704 МГц`).
-- **Опасный баг безопасности в [DsdtT8112.asl](file:///Volumes/w11-dev/edk2/ws-t8112-hvc/AsiWinPkg/AcpiTables/DsdtT8112.asl#L567-L575):** `TZ00._TMP` при температуре > **105.0 °C** (`> 3782 dK`) возвращает **35.0 °C (`3082 dK`)**, полностью скрывая перегрев от `_CRT = 110 °C`!
+- **Опасный баг безопасности в [DsdtT8112.asl](../firmware/AsiWinPkg/AcpiTables/DsdtT8112.asl):** `TZ00._TMP` при температуре > **105.0 °C** (`> 3782 dK`) возвращает **35.0 °C (`3082 dK`)**, полностью скрывая перегрев от `_CRT = 110 °C`!
 - **Точные исправления:**
   1. Вызвать `cpufreq_init()` в EL2 до старта Windows и расширить MMIO E/P-кластеров `0x40000 → 0x80000`.
   2. Немедленно заменить 500 мс «вечный turbo» в `apple_pep.c` на **25–50 мс governor по реальной загрузке ядер** (`KeQueryProcessorIdleTime` / cycle delta): мгновенный разгон до `2.42 / 3.49 ГГц` под нагрузкой и сброс в `P1 (600 / 660 МГц)` через 100–200 мс простоя (**снижение расхода SoC в простое с ~4–6 Вт до <0.5 Вт**).
@@ -89,17 +92,17 @@ flowchart LR
   4. Далее перевести `PEP0` в полноценный Boot-Start PoFx/CPPC (`_CPC` + `_LPI`, корректный `DeviceContext` вместо `(ULONG)PEPHANDLE`).
 
 ### P0-2. 60 Гц некэшируемый Shadow-блиттер дисплея в EL2 (1.065 ГБ/с вхолостую)
-- **Что сломано:** [hv.c](file:///Volumes/w11-dev/m1n1/unified-m1n1-win/src/hv/hv.c#L232) отображает 17.04 МиБ shadow-FB как **некэшируемый `MAIR_IDX_NORMAL_NC`**. 62.5 раза в секунду CPU 0 в EL2 FIQ ([hv_exc.c](file:///Volumes/w11-dev/m1n1/unified-m1n1-win/src/hv/hv_exc.c#L932-L938)) читает все 17.04 МиБ из uncached DRAM (**1.065 ГБ/с даже на статичном рабочем столе!**). Из-за лимита `576 строк/тик` полноэкранный скролл рвётся на 3 тика (горизонтальный тиринг), а софтовое затемнение `<100%` переводит SWAR в скалярный попиксельный цикл (в 3–4× медленнее) при 100% мощности LED-подсветки!
+- **Что сломано:** `src/hv/hv.c:232` ([asiwin-el2-hypervisor.patch](../patches/m1n1/asiwin-el2-hypervisor.patch)) отображает 17.04 МиБ shadow-FB как **некэшируемый `MAIR_IDX_NORMAL_NC`**. 62.5 раза в секунду CPU 0 в EL2 FIQ (`src/hv/hv_exc.c:932-938`) читает все 17.04 МиБ из uncached DRAM (**1.065 ГБ/с даже на статичном рабочем столе!**). Из-за лимита `576 строк/тик` полноэкранный скролл рвётся на 3 тика (горизонтальный тиринг), а софтовое затемнение `<100%` переводит SWAR в скалярный попиксельный цикл (в 3–4× медленнее) при 100% мощности LED-подсветки!
 - **Точные исправления:**
-  1. **Лучший путь (0% нагрузки EL2):** в [dcp_iboot.h](file:///Volumes/w11-dev/m1n1/unified-m1n1-win/src/dcp_iboot.h#L29) уже определён формат **`FMT_BGRA = 1`**. Проверить переключение внутренней панели J413 в `FMT_BGRA` на старте `m1n1` — тогда Windows рисует напрямую в `0xBE18B0000` (`--direct-fb`), а блиттер исчезает полностью!
+  1. **Лучший путь (0% нагрузки EL2):** в `src/dcp_iboot.h:29` ([asiwin-el2-hypervisor.patch](../patches/m1n1/asiwin-el2-hypervisor.patch)) уже определён формат **`FMT_BGRA = 1`**. Проверить переключение внутренней панели J413 в `FMT_BGRA` на старте `m1n1` — тогда Windows рисует напрямую в `0xBE18B0000` (`--direct-fb`), а блиттер исчезает полностью!
   2. **Запасной путь (ускорение >2000× если нужен 30-bit `w30r`):** включить аппаратные Stage-2 dirty-биты ARMv8.1 **`VTCR_EL2.HA | HD` (`FEAT_HAFDBS`)** в `hv_vm.c:136` и проверять **8 КиБ Stage-2 PTE (1040 записей в L1-кэше)** вместо хэширования **17 МиБ** некэшируемого FB.
   3. Заменить софтовое затемнение пикселей на реальное аппаратное управление LED-подсветкой панели через DCP/LPDP.
 
 ### P0-3. Оверхед EL2-ловушек vGIC (`TALL1 | TC`) и 1000 Гц `hv_tick`
-- **vGIC ([hv_win_vgic.c](file:///Volumes/w11-dev/m1n1/unified-m1n1-win/src/hv/hv_win_vgic.c#L1639-L1640)):** сейчас каждый `KeRaiseIrql`/`KeLowerIrql` (`ICC_PMR_EL1`) во всех 8 ядрах перехватывается в EL2, читает 10 системных регистров (`hv_get_context`) и опрашивает все 8 `ICH_LR` через указатели функций (даже когда все 8 LR пусты!).
+- **vGIC (`src/hv/hv_win_vgic.c:1639-1640` ([asiwin-el2-hypervisor.patch](../patches/m1n1/asiwin-el2-hypervisor.patch))):** сейчас каждый `KeRaiseIrql`/`KeLowerIrql` (`ICC_PMR_EL1`) во всех 8 ядрах перехватывается в EL2, читает 10 системных регистров (`hv_get_context`) и опрашивает все 8 `ICH_LR` через указатели функций (даже когда все 8 LR пусты!).
   - *Шаг 1 (безопасный, 5–10× быстрее):* ранний fast-path в `hv_exc_sync` до `hv_get_context()` + per-CPU кэш `lr_live_mask`/`vpmr` (возврат за ~15 тактов при пустых LR).
   - *Шаг 2 (убирает 99% ловушек):* включить аппаратный CPUIF vGIC (`ICH_VMCR_EL2.VENG1=1`, снять `TC|TALL1`, валидировать 53/53 тестами `AppleVgicSelfTestDxe`).
-- **`hv_tick` ([hv.c](file:///Volumes/w11-dev/m1n1/unified-m1n1-win/src/hv/hv.c#L32,L1681-L1697)):** 1000 Гц FIQ на CPU 0 берёт глобальный спинлок `bhl` каждую миллисекунду (CPU 0 не может спать в WFI > 1 мс и тормозит остальные ядра). Снизить до **20–60 Гц**, убрать `bhl` с рутинного тика, перевести MTP/AOP на прерывания и маскировать `CNTP_CTL_EL0` в `psci_cpu_suspend`.
+- **`hv_tick` (`src/hv/hv.c:32, 1681-1697` ([asiwin-el2-hypervisor.patch](../patches/m1n1/asiwin-el2-hypervisor.patch))):** 1000 Гц FIQ на CPU 0 берёт глобальный спинлок `bhl` каждую миллисекунду (CPU 0 не может спать в WFI > 1 мс и тормозит остальные ядра). Снизить до **20–60 Гц**, убрать `bhl` с рутинного тика, перевести MTP/AOP на прерывания и маскировать `CNTP_CTL_EL0` в `psci_cpu_suspend`.
 
 ### P0-4. Ускорение NVMe SSD (`AppleAns.sys`)
 - **Найденные узкие места:**
@@ -110,7 +113,7 @@ flowchart LR
   5. `aic_set_affinity()` в `src/aic.c:223` — пустышка на AICv2 (если Windows направит SPI 724 на другое ядро, каждый I/O получает кросс-ядерный IPI).
 
 ### P0-5. Починка fTPM 2.0 (`rc=0x98e` / Event ID 15) и `HV_WIN_FLAG_TSO`
-- **Точная причина `TPM Event ID 15`:** [hv_win_tpm.c](file:///Volumes/w11-dev/m1n1/unified-m1n1-win/src/hv/hv_win_tpm.c#L2240-L2290) (`tpm_cmd_hierarchy_change_auth`) принимает новый `ownerAuth` от Windows, но **выбрасывает его**, а [tpm_parse_auth_area](file:///Volumes/w11-dev/m1n1/unified-m1n1-win/src/hv/hv_win_tpm.c#L1315-L1317) жёстко отклоняет любой `hmac_sz != 0` кодом `TPM_RC_AUTH_FAIL (0x98e)` на `TPM2_CreatePrimary`! Кроме того, текущие ECC/RSA ключи невалидны математически, не хватает ~18 команд (`NV_Write`, `Policy*`, `Create`, `Load`, `Unseal`, `Sign`, `ContextSave/Load`) и состояние обнуляется при ребуте.
+- **Точная причина `TPM Event ID 15`:** `src/hv/hv_win_tpm.c:2240-2290` ([asiwin-el2-hypervisor.patch](../patches/m1n1/asiwin-el2-hypervisor.patch)) (`tpm_cmd_hierarchy_change_auth`) принимает новый `ownerAuth` от Windows, но **выбрасывает его**, а `tpm_parse_auth_area` (`src/hv/hv_win_tpm.c:1315-1317`) жёстко отклоняет любой `hmac_sz != 0` кодом `TPM_RC_AUTH_FAIL (0x98e)` на `TPM2_CreatePrimary`! Кроме того, текущие ECC/RSA ключи невалидны математически, не хватает ~18 команд (`NV_Write`, `Policy*`, `Create`, `Load`, `Unseal`, `Sign`, `ContextSave/Load`) и состояние обнуляется при ребуте.
   - *Быстрый фикс:* хранить и проверять `owner/endorsement/lockout/platform_auth` в `hv_win_tpm.c` (сразу убирает Event ID 15).
   - *Продакшн-решение:* встроить стандартный **`libtpms` / Microsoft TPM 2.0 Ref** (собранный с `-mgeneral-regs-only`) за существующим CRB-хуком `0xF4000000` + сохранять зашифрованное ключом от ECID состояние в `\EFI\AsiWin\tpm2_state.bin` (или 128 КиБ раздел `ASI_TPM_NV`) для BitLocker и Windows Hello PIN.
 - **Apple HW TSO:** включить `HV_WIN_FLAG_TSO` (`BIT(6)`) по умолчанию в `ASIBOOT0` на M2 для ускорения x64-приложений под эмуляцией Prism.
@@ -167,7 +170,7 @@ Get-WinEvent -LogName "System" -MaxEvents 80 | Where-Object { $_.ProviderName -m
 | **3.5 мм разъём (`CS42L84`)** | **WIP** | `AppleAudio 1.0.0.9` | I2C probe OK (`DEVID=42A84A00B000`) | Общий ACX-эндпоинт с динамиками (`JackKind=SPEAKER`), не тестировался вживую с наушниками/TRRS | **1–2 нед.** |
 | **Wi-Fi 6 (`BCM4387 C2`, `14E4:4433`)** | **WIP** | `AppleWlanBt 1.0.0.9` + `brcm/` | PCIe link OK, DART bypass, `Chip=4387 rev 5`, FW извлечена | `brcm_fw_stage_and_boot()` падает `0xC0000185` (нет PCIe2 `0x4e0` BAR sync / ошибка CA7 resetvec/wrapper) + незавершённые async WDI-индикации WiFiCx | **3–6 нед.** |
 | **Bluetooth 5.3 (`BCM4387`, `14E4:5F71`)** | **WIP** | `AppleWlanBt 1.0.0.9` + `brcm/` | PCIe OK, RTI blob на диске | Синтетический протокол `"BTPC"` вместо реального `hci_bcm4377` Converged IPC + неверный класс INF (`Class=Net` вместо `Class=Bluetooth` BTHX) | **3–5 нед.** |
-| **USB-C Port 1 (`XHC1`)** | **Частично (USB 2.0)** | `hv_win_xhci.c` + `USBXHCI.SYS` | `Problem=0`, USB 2.0 хост работает | [usb.c](file:///Volumes/w11-dev/m1n1/unified-m1n1-win/src/usb.c#L215) ставит `PIPEHANDLER_MUX_CTRL_DUMMY` (нет USB 3.x!); у `ATC1` в DSDT нет BAR `0x503000000` | **USB 3.2/DP: 3–5 нед.** |
+| **USB-C Port 1 (`XHC1`)** | **Частично (USB 2.0)** | `hv_win_xhci.c` + `USBXHCI.SYS` | `Problem=0`, USB 2.0 хост работает | `src/usb.c:215` ([asiwin-el2-hypervisor.patch](../patches/m1n1/asiwin-el2-hypervisor.patch)) ставит `PIPEHANDLER_MUX_CTRL_DUMMY` (нет USB 3.x!); у `ATC1` в DSDT нет BAR `0x503000000` | **USB 3.2/DP: 3–5 нед.** |
 | **USB-C Port 0 (`XHC0`)** | **Отключён жёстко** | `hv_win_xhci.c` + `profiles.c` | Заблокирован даже без кабеля | `skip_mask = 1u` + нет `XHC0` в DSDT + deny-list Port 0 в `hv.c`/`ApplePower` | **USB 2.0 без кабеля: 2–4 дня** |
 | **Камера FaceTime 1080p (ISP)** | **WIP / заглушка** | `AppleCamera 1.0.0.7` | `ASC_VER=0x000C1090`, setfile валиден | Нет `isp-fw.bin` (в Preboot), `m1n1/isp.c` сразу выключает питание ISP, `AppleCamera.sys` — чистый KMDF-IOCTL без AVStream (`ks.sys`) и DMFT | **6–10+ нед.** |
 | **USB4 / Thunderbolt 3–4** | **Отсутствует** | — | — | Нет EL2/ACPI/Windows-драйвера Apple ACIO/NHI | **Месяцы** |
@@ -180,7 +183,7 @@ Get-WinEvent -LogName "System" -MaxEvents 80 | Where-Object { $_.ProviderName -m
 Чтобы каждый тест нового/изменённого ядерного драйвера занимал **~20–30 секунд**, **никогда не «ложил» основную Windows 11** и не требовал ни ручного ввода на M2, ни перезагрузок в WinPE:
 
 ### 6.1 Живой двусторонний мост Хост ↔ Windows по тому же кабелю USB-C (`/dev/cu.usbmodem*3`)
-В [usb_dwc3.c](file:///Volumes/w11-dev/m1n1/unified-m1n1-win/src/usb_dwc3.c#L125-L165) на кабеле Port 0 **уже существует второй независимый USB 2.0 High-Speed (480 Мбит/с) CDC-ACM канал** с буферами по 1 МиБ (`/dev/cu.usbmodem<M2_SERIAL>3`, `IODEV_USB_VUART`), но сейчас он не подключён к Windows!
+В `src/usb_dwc3.c:125-165` ([asiwin-el2-hypervisor.patch](../patches/m1n1/asiwin-el2-hypervisor.patch)) на кабеле Port 0 **уже существует второй независимый USB 2.0 High-Speed (480 Мбит/с) CDC-ACM канал** с буферами по 1 МиБ (`/dev/cu.usbmodem<M2_SERIAL>3`, `IODEV_USB_VUART`), но сейчас он не подключён к Windows!
 
 ```mermaid
 flowchart LR
@@ -213,11 +216,11 @@ flowchart LR
 ## 7. Автономная загрузка (`ASIBOOT0`) и универсальный установщик для всех MacBook Air M2 (`Mac14,2` 13" и `Mac14,15` 15")
 
 ### 7.1 Семь точных блокеров автономной загрузки `asiwin-t8112-boot.bin` (без кабеля)
-1. **[FATAL] Неверный FDT compatible NVMe в [payload.c](file:///Volumes/w11-dev/m1n1/unified-m1n1-win/src/payload.c#L552):** пишет `"apple,ans2-nvme"`, а `AppleAnsDxe` ищет только `"apple,t8112-ans2"` / `"apple,nvme-ans2"` → UEFI не видит SSD!
+1. **[FATAL] Неверный FDT compatible NVMe в `src/payload.c:552` ([asiwin-el2-hypervisor.patch](../patches/m1n1/asiwin-el2-hypervisor.patch)):** пишет `"apple,ans2-nvme"`, а `AppleAnsDxe` ищет только `"apple,t8112-ans2"` / `"apple,nvme-ans2"` → UEFI не видит SSD!
 2. **[FATAL] Ошибочная цель `kmutil configure-boot -v /Volumes/WIN11`** ([SafetyPolicy.swift](../installer/Sources/AsiWinInstallerCore/SafetyPolicy.swift#L1300)): Apple 1TR `kmutil` **отклоняет NTFS** — нужен отдельный **2.5 GiB APFS Stub OS контейнер (`AsiWin`)** по схеме Asahi (тогда Windows появляется нативной иконкой рядом с `Macintosh HD` при удержании кнопки питания!).
 3. **[CRITICAL] Не загружается `tpmtfw-<board>.bin`:** `payload_boot_asiboot0()` не вызывает `hv_win_mtp_set_fw()` → без кабеля трекпад мёртв. Решение: добавить в `ASIBOOT0` опциональную секцию `MTPFW` (~90 КиБ в XZ).
-4. **[CRITICAL] Потеря битов `AWFL [20:16]` в [hv_win.h](file:///Volumes/w11-dev/m1n1/unified-m1n1-win/src/hv/hv_win.h#L799-L821):** манифест не передаёт биты `0x001F0000`, из-за чего `AGX0/PEP0/SMC0/UCM0/AUD0/CAM0/ATC1` скрыты в ACPI. Решение: использовать `reserved_tail[8]` как `u64 explicit_win_flags`.
-5. **[CRITICAL] Зависание при Shut Down / Restart:** [hv_win_psci.c](file:///Volumes/w11-dev/m1n1/unified-m1n1-win/src/hv/hv_win_psci.c#L140-L174) и [hv_exc.c](file:///Volumes/w11-dev/m1n1/unified-m1n1-win/src/hv/hv_exc.c#L692-L764) бесконечно ждут прокси. Решение: флаг `hv_win_standalone` → реальный `wdt_reboot()` на `SYSTEM_RESET` и SMC `MBSE="offw"` на `SYSTEM_OFF`.
+4. **[CRITICAL] Потеря битов `AWFL [20:16]` в `src/hv/hv_win.h:799-821` ([asiwin-el2-hypervisor.patch](../patches/m1n1/asiwin-el2-hypervisor.patch)):** манифест не передаёт биты `0x001F0000`, из-за чего `AGX0/PEP0/SMC0/UCM0/AUD0/CAM0/ATC1` скрыты в ACPI. Решение: использовать `reserved_tail[8]` как `u64 explicit_win_flags`.
+5. **[CRITICAL] Зависание при Shut Down / Restart:** `src/hv/hv_win_psci.c:140-174` и `src/hv/hv_exc.c:692-764` ([asiwin-el2-hypervisor.patch](../patches/m1n1/asiwin-el2-hypervisor.patch)) бесконечно ждут прокси. Решение: флаг `hv_win_standalone` → реальный `wdt_reboot()` на `SYSTEM_RESET` и SMC `MBSE="offw"` на `SYSTEM_OFF`.
 6. **[MAJOR] Мёртвый левый USB-C Port 0:** `hv_win_xhci.c:680` жёстко пропускает порт 0 (`skip_mask = 1u`) и нет `XHC0` в DSDT. В режиме `hv_win_standalone` выставить `skip_mask = 0u` + добавить условный `XHC0`.
 7. **[MAJOR] Летучий NVRAM UEFI (`PcdEmuVariableNvModeEnable=TRUE`):** заменить на файловый NVRAM в `WINESP\EFI\ASIWIN\NvVars.bin` для сохранения записей Windows Update и `BootOrder`.
 

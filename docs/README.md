@@ -1,112 +1,132 @@
-# Native Windows 11 ARM64 на Apple Silicon (`M2` / `M4 Max`)
+# Native Windows 11 ARM64 на Apple Silicon (`M4` / `M2` · Multi-SoC)
 
-База знаний и инженерная документация проекта нативной bare-metal загрузки **немодифицированной Windows 11 ARM64** на компьютерах Apple Silicon через тонкий гипервизор EL2 (`unified-m1n1-win`), нативную прошивку EDK2 (`AsiWinPkg` + динамический ACPI для 7 SoC) и комплект из **6 WDK-подписанных драйверов ARM64**.
+База знаний и инженерная документация проекта **AsiWin** — нативной bare-metal загрузки **немодифицированной Windows 11 Pro ARM64** на компьютерах Apple Silicon через тонкий гипервизор EL2 (`m1n1` Windows Mode), нативную прошивку EDK2 (`AsiWinPkg`, Quiet `RELEASE` UEFI ~`14.5 с` + динамический ACPI `asi-acpigen`), **10 in-repo WDK-драйверов ARM64**, **3 живых Borealis/Glass драйвера M4** и **8 пользовательских Mesa UMD** (`Vulkan 1.4` / `D3D11` / `D3D12` ARM64X).
+
+> **Актуальный срез репозитория:** `HEAD f107c09` (декабрь 2026, **Wave 11–13**).  
+> **Живые проверенные платформы:** **Apple M4 (`Mac16,13` / `T8132` / `J715`, 10 ядер `6E+4P`)** и **Apple M2 (`Mac14,2` / `T8112` / `J413`, 8 ядер `4E+4P`, `15.2 GiB` RAM)**.  
+> **Контракты HASE/SDD:** `tools/verify_specs.py` — **23 проверки** (включая SSOT `specs/platform_abi.json`, Wave 12 безопасность EL2 и Wave 13 `FEAT_NV2`).
 
 ---
 
 ## 1. Обзор проекта и архитектура решения
 
-Проект решает задачу нативного dual-boot запуска Windows 11 ARM64 рядом с macOS без эмуляции CPU/GPU/NVMe/USB и без модификации ядра Windows (`ntoskrnl.exe` / `hal.dll`).
+Проект решает задачу нативного dual-boot запуска Windows 11 ARM64 рядом с macOS без эмуляции CPU/GPU/NVMe/USB и без модификации ядра Windows (`ntoskrnl.exe` / `hal.dll`), с сохранением полной неприкосновенности `Macintosh HD`.
 
 Стек состоит из четырёх уровней:
-1. **Тонкий EL2-гипервизор (`unified-m1n1-win`, ветка `win11-multi-soc`, HEAD `d108569+`)** — ребейз Windows-слоя поверх актуального `AsahiLinux/m1n1`: аппаратный `vGICv3` (`VENG1=0`, `HCR_EL2.VI`, lock-free FIQ fast path), `PSCI`, изоляция Stage-2 `VMID=1` от GPU UAT `VMID=0`, 30-битный 60 Гц full-frame shadow-блиттер дисплея (`0xc15`), bare-metal handoff контроллеров **ANS2 NVMe** (`flags & 4`), **DockChannel MTP + SMC + `tpmtfw`** (`flags & 8`, `0xc16`), **xHCI Port 1** (`flags & 2`), **PCIe/DART/MSI** (`flags & 1`), **CRB fTPM 2.0** (`hv_win_tpm.c`, `--enable-tpm`, `flags & 32`) и опциональный аппаратный **TSO** (`--tso`, `flags & 64` на M1–M3).
-2. **Нативный UEFI EDK2 (`AsiWinPkg`) + динамический ACPI (`asi-acpigen`)** — сборка на macOS через Homebrew LLVM 22 за `~4.5 с`, генерация `MADT`/`PPTT`/`GTDT`/`FADT`/`MCFG`/`DBG2`/`TPM2`/`DSDT` для **7 профилей SoC**, детерминированный SMBIOS UUIDv5 (`AsiWinSmbiosDxe`), встроенный тест соответствия `AppleVgicSelfTestDxe` (`53/53 PASS`) и загрузчик RAM-диска `AsiWinRamDiskDxe` (`WRAMDSK1` CRC-32).
-3. **Немодифицированное ядро Windows 11 ARM64** (4 KiB страницы нативно на ARM64 EL1/EL0, `BCD testsigning=ON`, защита обновлений `harden_windows_update.ps1` + `AsiWinBootGuard`).
-4. **Нативные WDK-подписанные драйверы ARM64** (`/W4 /WX`, WDK `10.0.28000.1`, MSVC `14.44`, SHA-256 Authenticode `CN=AsiWin Test Signing CA` + упаковщик WHQL `prepare_whql_submission.py`): `AppleAns`, `AppleInput`, `AppleAgx` (+ фундамент `AppleAgxUmd.dll`, VSync/Brightness), `AppleAudio`, `ApplePower` (+ подсветка `LKSB` и ALS), `AppleWlanBt` и фундамент `AppleCamera` (ISP).
+1. **Тонкий EL2-гипервизор ([asiwin-el2-hypervisor.patch](../patches/m1n1/asiwin-el2-hypervisor.patch), ветки `m4-dcp` / `win11-multi-soc`)** — аппаратный `vGICv3` (включая zero-trap Direct ICC `ICH_LR0..7_EL2`, `BIT(25)`), `PSCI` SMP + S0ix, изоляция Stage-2 `VMID=1` от GPU UAT `VMID=0`, `SENR` (`0x0F4008000`) + `CPPC v3` (`0x0F4009000`), bare-metal handoff ANS2/MTP/xHCI/PCIe/AGX/DCP/ISP/ANE/Media, **Wave 12 EL2 Security** (TOCTOU-безопасный `ANS2` LBA-firewall + compacted virtual GPT, 64 MiB AEAD Vault `ASIWIN_EL2_VAULT`, DART DMA lockdown, 16 KiB `W^X`, персистентный CRB fTPM 2.0 `0x0F4000000`, Auth NVRAM `HVC 0xC6000040`, 4 MiB RAMOOPS Blackbox `HVC 0xC6000041`, Ed25519 A/B rollback `HVC 0xC6000042`) и **Wave 13 `FEAT_NV2`** (`HVC 0xC6000043` — вложенная виртуализация Hyper-V/VBS/WSL2 на M4).
+2. **Нативный UEFI EDK2 (`AsiWinPkg`) + динамический ACPI (`asi-acpigen`)** — сборка на macOS через Homebrew LLVM за `~4.5 с`, **Quiet `RELEASE` EDK2 UEFI** (холодный старт `~14.5 с`), опциональный **UEFI Secure Boot** (`--secure-boot`, 4 MiB FD + `AuthVariableLib`), **Measured Boot** (`AsiWinTpm2ConfigDxe` + `Tcg2Dxe`), `AsiWinNvVarsDxe` (`ASINV02`, `512 KiB`, `HVC 0xC6000040`), `AsiWinBlackboxDxe` (`HVC 0xC6000041`), `AsiWinSmbiosDxe` (детерминированный UUIDv5) и `AppleVgicSelfTestDxe` (`53/53 PASS`).
+3. **Немодифицированное ядро Windows 11 Pro ARM64 (`26300.9457`)** — нативные 4 KiB страницы EL1/EL0, защита обновлений (`harden_windows_update.ps1` + `AsiWinBootGuard`), переключение профилей (`asiwin_profile_switch.ps1`: Profile A `gaming_wx` ↔ Profile B `security_nv2`) и сервис валидации `AsiWinHealthSvc`.
+4. **Драйверный и графический стек ARM64:**
+   - **10 in-repo WDK-драйверов (`/W4 /WX`, DCH ARM64):** `AppleAns 1.0.0.13`, `ApplePower 1.0.0.27`, `AppleWlanBt 1.0.0.36`, `AppleBt 1.0.0.25`, `AppleAudio 1.0.0.33`, `AppleInput 1.0.0.19` (+ `AsiKbdBacklight`), `AppleAgx 1.0.0.14`, `AppleMedia 1.0.0.8` (+ `AppleMediaMft`), `AppleCamera 1.0.0.18`, `AppleAne 1.0.0.9`.
+   - **3 живых Borealis/Glass драйвера на M4 ([patches/glass/](../patches/glass/)):** `AppleAgxWddm 0.1.895.14` (патч `0.1.895.13`, WDDM 3D + DCP 10-bit P3), `AppleAne 2.0.7.2` (MCDM NPU 0 в Диспетчере задач), `AppleIsp 1.0.0.22` (12MP Center Stage ISP17).
+   - **8 пользовательских Mesa UMD ([patches/mesa/](../patches/mesa/)):** `vulkan_asahi.dll` / `vulkan_asahi_ec.dll` (Honeykrisp Vulkan 1.4), `AuroraD3D11` (ARM64X / `_arm64` / `_ec`), `AuroraD3D12` (ARM64X / `_arm64` / `_ec`).
 
 ---
 
 ## 2. Текущая матрица верификации на реальном железе и профили SoC
 
-### 2.1 Живая верификация: Apple M2 Air (`Mac14,2` / `T8112` / `J413`, S/N `<M2_SERIAL>`)
+### 2.1 Живая верификация: Apple M4 (`Mac16,13` / `T8132`) и Apple M2 (`Mac14,2` / `T8112`)
 
-| Подсистема | Живой результат на реальном M2 Air (`Mac14,2`) | Статус |
-|---|---|---|
-| **EL2 гипервизор + `vGICv3`** | `AppleVgicSelfTestDxe` **`53/53 PASS`**, 0 пробелов (`GICD=0xF0000000`, `GICR=0xF1000000`), `unified-m1n1-win @ d108569` | **PASS** |
-| **Многоядерность (`PSCI CPU_ON`)** | Все **8 физических ядер (`4E Blizzard + 4P Avalanche`)** онлайн, `CYC_OVRD_WFI_MODE(2)`, `CNTVOFF_EL2=0`, 0 BugCheck | **PASS** |
-| **Длительная стабильность (Soak)** | **32.7 минуты** (`1960.65 с`, `125 481` тиков @ 64.0 Гц) без единого сбоя + стабильный тёплый цикл `exit-guest -> boot-uefi` | **PASS** |
-| **30-битный true-color дисплей (`0xc15`)** | `2560×1664`, EL2 shadow-блиттер `BGRX8 -> x2r10g10b10` (`0xBD0000000 -> 0xBE18B0000`, `5c703a7`): точные цвета на `hw30`, водяной знак `Test Mode` | **PASS** |
-| **Внутренний NVMe (`ANS0` / `AppleAns.sys`)** | `hv_win_ans_init` (SARTv3 + RTKit v12, `BOOT_STATUS=0xDE71CE55`) -> `AppleAns.sys` (`ACPI\APPL8112`, `PNPBus`, 64-битный contiguous buffer с 16 KiB PA-выравниванием) | **PASS** |
-| **Встроенная клавиатура и трекпад (`AINP` / `AppleInput.sys`)** | `hv_win_mtp_init` (SMC + DART-MTP + `tpmtfw-j413.bin`, `0xc16`) -> `AppleInput.sys` (`ACPI\APPL0004`, единый 3-TLC `VHFHANDLE`, `MTP_REPORT_ID=0x75`, реальные сканкоды в `kbdclass`) | **PASS** |
-| **USB-C Порт 1 (`XHC1` / `USBXHCI.SYS`)** | `usb-drd1 @ 0x502280000`: `USBCMD=0x2005 (RS=1, INTE=1)`, `USBSTS=0`, `MaxSlotsEn=127`, `AIC2 1112 -> SPI 704`, оба `dart-usb1` bypass (`16/16` SID) | **PASS** |
-| **USB-C Порт 0 (`usb-drd0` отладчик)** | Защищён `skip_mask=0x1`, живой USB-C `m1n1` proxy (read/write/exit-guest/cold-reboot) сохраняется на 100% | **PASS** |
-| **PCIe Root Complex (`PCI0`)** | `00:00.0 VEN=106B DEV=100C`, `dart-apcie0` bypass (`1/1`), `pci.sys` поднял `CMD=0x0407` | **PASS** |
-| **Подписанный образ `winram-l4-signed.img`** | `701 MiB`, `BCD testsigning=ON`, `nointegritychecks=ON`, `bootlog=ON`, `sos=ON`, `AsiWinTestCert.cer`, все 6 драйверов (`oem0..oem5.inf`) + `MsHidKmdf.inf` | **PASS** |
+| Подсистема | Apple M4 (`Mac16,13` / `T8132`, 10c `6E+4P`) | Apple M2 (`Mac14,2` / `T8112`, 8c `4E+4P`) | Статус |
+|---|---|---|---|
+| **EL2 гипервизор + UEFI + ACPI** | **Live-Verified:** 10 ядер, Quiet `RELEASE` UEFI (`~14.5 с`), Direct ICC (`0x03cf13bf`), `ASIBOOT0` / `stage1.macho` | **Live-Verified:** 8 ядер, `15.2 GiB` RAM, `vGICv3` (`53/53 PASS`), постоянная установка на NVMe | **LIVE PASS** |
+| **3D GPU & Дисплей** | **Live-Verified:** `AppleAgxWddm 0.1.895.14` + 8 Mesa UMD (`Vulkan 1.4` / `D3D11` / `D3D12` ARM64X), 2880×1864@60Hz 10-bit P3, Pure-UMA VRAM, Dota 2 / Hello Neighbor / WinUI `80/80` | **Live-Verified (2D/3D bring-up):** 2560×1664 Retina `AppleAgx 1.0.0.14` KMDOD + порт `AppleAgxWddm` G14G | **LIVE PASS (M4)** |
+| **NPU (Apple Neural Engine)** | **Live-Verified:** `AppleAne 2.0.7.2` (Glass MCDM **NPU 0**, H16 38 TOPS) + in-repo `AppleAne 1.0.0.9` | **Live-Verified (Phase 1):** `AppleAne 1.0.0.9` (`ACPI\APN08112`, H14 15.8 TOPS, `Problem=0`) | **LIVE PASS** |
+| **Внутренний NVMe (`ANS2`)** | **Live-Verified:** `AppleAns 1.0.0.13` (Split-BAR `NVME_T8132` + SARTv4 + IOQ workaround) | **Live-Verified:** `AppleAns 1.0.0.13` (Unified BAR + SARTv3 + RTKit v12, 4Kn SSD) | **LIVE PASS** |
+| **Камера (ISP)** | **Live-Verified:** `AppleIsp 1.0.0.22` (12MP IMX958 ISP17, живое цветное видео) + in-repo `AppleCamera 1.0.0.18` | **Live-Verified (probe):** `AppleCamera 1.0.0.18` (`ACPI\APC08112`, `Problem=0`) | **LIVE PASS (M4)** |
+| **Аудио и микрофон** | **Live-Verified:** `AppleAudio 1.0.0.33` (динамики с Q31 DSP, 3.5 мм `CS42L84`, AOP DMIC) | **Live-Verified:** `AppleAudio 1.0.0.33` (4× `SN012776` Q31 DSP, `CS42L84`, 3-mic AOP) | **LIVE PASS** |
+| **Wi-Fi 6/6E & Bluetooth 5.3** | **Live-Verified:** `AppleWlanBt 1.0.0.36` (BCM4388 Wi-Fi 6E) + `AppleBt 1.0.0.25` (standalone BTHX) | **Live-Verified:** `AppleWlanBt 1.0.0.36` (BCM4387 Wi-Fi 6) + `AppleBt 1.0.0.25` (BTHX A2DP) | **LIVE PASS** |
+| **Клавиатура, трекпад, подсветка** | **Live-Verified:** `AppleInput 1.0.0.19` (MTP + Force Touch PTP) + `AsiKbdBacklight` OSD/слайдер | **Live-Verified:** `AppleInput 1.0.0.19` + `AsiKbdBacklight` + Caps LED | **LIVE PASS** |
+| **Питание, CPPC v3, Power-Off** | **Live-Verified:** `ApplePower 1.0.0.27` (ACPI CPPC v3 `0x0F4009000`, AC/DC батарея, чистый PMU power-off & restart) | **Live-Verified:** `ApplePower 1.0.0.27` (`0.60–3.49 GHz`, S0ix, MagSafe LED, SMC) | **LIVE PASS** |
+| **Аппаратное медиа** | **Live-Verified:** `AppleMedia 1.0.0.8` + `AppleMediaMft.dll` (AVD/AVE/AJP/APR + COM MFT) | **Live-Verified:** `AppleMedia 1.0.0.8` + `AppleMediaMft.dll` (`ACPI\APM08112`, `Problem=0`) | **LIVE PASS** |
+| **Wave 12 Безопасность EL2** | Реализовано и протестировано (`7` сьютов `hypervisor/el2_security/*` + `evil_guest_test`, `verify_specs` 23/23); многоцикловой BitLocker/A-B soak в очереди | Совместимая архитектура (Vault, ANS2 firewall, DART, fTPM, Auth NVRAM, RAMOOPS) | **HOST PASS / LIVE SOAK** |
+| **Wave 13 `FEAT_NV2` (Nested EL2)** | **Live Boot Verified** (`HVC 0xC6000043`, Profile B `security_nv2`, `VNCR_EL2` + Shadow S2 + `ICH_LR` mux); WSL2/VBS soak + WHQL для HVCI впереди | Неприменимо для `FEAT_NV2` (M2 остаётся на Profile A Thin-EL2 `W^X`) | **LIVE BOOT (M4)** |
 
-### 2.2 Хост-разработка и предполётная готовность: Apple M4 Max (`Mac16,5` / `T6041` / `J616c`)
-
-- **Живой `IODeviceTree` разобран 1-в-1:** `830/830` областей `IODeviceMemory` ([t6041_mac16_5.json](../hardware/t6041_mac16_5.json)).
-- **EL2 `unified-m1n1-win` готов к 42-bit PA (`1 TB` DRAM `0x10000000000`):** защищены Apple sysregs (`apple_sysregs_unlocked`, `uncore_version`), реализован fallback `HCR_EL2.TWI` -> `WFE`, 1 ГГц `PMCCNTR_EL0`, линейная индексация 16 ядер (`4E+6P+6P`), `dsb oshst` в UAT `VMID=0` брокере, RAM-only заглушки ECAM `0x1CB0000000` / UART0 `0x429200000` / MSI `0xFFFFC000`.
-- **Готовые артефакты:** `ASI_WIN_EFI-t6041-hvc.fd` (`3.00 MiB`), `asiwin-t6041-boot.bin` (`5.76 MiB`, `Header CRC32=0x7cad78eb`), прошивка Wi-Fi `host-active-bcm4388c2-hostomel` (`113` файлов).
-- **Эмуляция M4 Max:** `qemu-watari` (`AICv3 + 1 TB RAM + 16 cores`), `tcg-el2` загрузка установленного `win11-arm64-l4-installed.qcow2` через `AsiWinPkg` (`53/53 PASS` -> `ntoskrnl.exe`).
-
-### 2.3 Все 7 поддерживаемых профилей SoC (`acpi/src/profiles.c`)
+### 2.2 Поддерживаемые профили SoC (`acpi/src/profiles.c` и `firmware/build_uefi.sh`)
 
 | Профиль `asi-acpigen` | Платформа / SoC | Ядра и кластеры | PA / DRAM Base | vGIC (`GICD` / `GICR`) | Статус верификации |
 |---|---|---|---|---|---|
-| `t8112-8c` | M2 Air (`Mac14,2` / `T8112`) | 8 (`4E + 4P`) | 36-bit / `0x800000000` | `0xF0000000` / `0xF1000000` (FDT) | **Live Bare-Metal L1–L4 PASS** |
-| `t6041-16c` | M4 Max 16c (`Mac16,5` / `T6041`) | 16 (`4E + 6P + 6P`) | 42-bit / `0x10000000000` | `0x5000000000` / `0x5100000000` | QEMU + EL2 Host + `ASIBOOT0` PASS |
+| **`t8132-10c`** | **Apple M4 (`Mac16,13` / `T8132`)** | 10 (`6E + 4P`) | 42-bit / `0x10000000000` | `0x5000000000` / `0x5100000000` | **Live Bare-Metal Wave 11–13 PASS** |
+| **`t8112-8c`** | **Apple M2 (`Mac14,2` / `T8112`)** | 8 (`4E + 4P`) | 36-bit / `0x800000000` | `0xF0000000` / `0xF1000000` | **Live Bare-Metal Permanent Install PASS** |
+| `t6041-16c` | M4 Max 16c (`Mac16,5` / `T6041`) | 16 (`4E + 6P + 6P`) | 42-bit / `0x10000000000` | `0x5000000000` / `0x5100000000` | Live IODT (`830/830`) + QEMU + `ASIBOOT0` PASS |
 | `t6041-14c` | M4 Max 14c (`T6041` binned) | 14 (`4E + 5P + 5P`) | 42-bit / `0x10000000000` | `0x5000000000` / `0x5100000000` | ACPI + `iasl -d` PASS |
-| `t8132-10c` | M4 (`Mac16,3` / `T8132`) | 10 (`6E + 4P`) | 42-bit / `0x10000000000` | `0x5000000000` / `0x5100000000` | ACPI + `iasl -d` PASS |
+| `t6040` *(EDK2/DSDT)* | M4 Pro 14c (`T6040`) | 14 (`4E + 5P + 5P`) | 42-bit / `0x10000000000` | `0x5000000000` / `0x5100000000` | `DsdtT6040.asl` + `build_uefi.sh --soc t6040` PASS |
 | `t6021-12c` | M2 Max (`T6021`) | 12 (`4E + 4P + 4P`) | 42-bit / `0x10000000000` | `0x5000000000` / `0x5100000000` | ACPI + `iasl -d` PASS |
-| `t8103-8c` | M1 (`J313` / `T8103`) | 8 (`4E + 4P`) | 36-bit / `0x800000000` | `0xF00000000` / `0xF10000000` | ACPI + Watari QEMU PASS |
+| `t8103-8c` | M1 (`J313` / `T8103`) | 8 (`4E + 4P`) | 36-bit / `0x800000000` | `0xF0000000` / `0xF1000000` | ACPI + Watari QEMU PASS |
 | `qemu-m4max` | QEMU M4 Max (`1 TB` + `AICv3`) | 16 (`4E + 6P + 6P`) | 42-bit / `0x10000000000` | `0x5000000000` / `0x5100000000` | `qemu-watari` + `tcg-el2` PASS |
 
 ---
 
-## 3. Оглавление документации (`docs/`)
+## 3. Полное оглавление документации (`docs/` и ключевые спецификации)
+
+### 3.1 Основные руководства (русский язык, актуально для `HEAD f107c09`)
 
 | Документ | Содержание |
 |---|---|
-| [ARCHITECTURE.md](../docs/ARCHITECTURE.md) | Полная сквозная архитектура: EL2 `unified-m1n1-win`, `vGICv3`, `PSCI`, `VMID=1` vs UAT `VMID=0`, `0xc15` shadow-блиттер, ANS2/SARTv3/RTKit, MTP/SMC/`0xc16`, PCIe/xHCI, EDK2 `AsiWinPkg`, динамический ACPI, 6 драйверов и карты памяти M2 vs M4 Max. |
-| [ROADMAP_AND_PLAN.md](../docs/ROADMAP_AND_PLAN.md) | Поэтапная дорожная карта: завершённые Фазы 0–3 и L1–L4 на M2 Air, текущая фаза hardening (установка на постоянный раздел и 90–100% утилизация CPU/GPU/NVMe), следующие вехи (постоянный dual-boot M2, bare-metal M4 Max, полный WDDM 3D/Compute). |
-| [PROBLEMS_AND_SOLUTIONS.md](../docs/PROBLEMS_AND_SOLUTIONS.md) | Глубокий технический каталог всех реальных багов и post-mortem разборов (30-bit FB, `iovad_init`, `RTKIT_EP_OSLOG`, `P_REBOOT`, warm re-attach, `DsdtT8112.asl`, `AppleInput` Code 31, WinPE `MsHidKmdf`, `MTP_REPORT_ID=0x75`, keyboard TLC 1 / `kbdclass`, 5 причин `AppleAns` Code 10). |
-| [INSTALL_AND_DUALBOOT_GUIDE.md](../docs/INSTALL_AND_DUALBOOT_GUIDE.md) | Руководство пользователя и разработчика: сборка всех слоёв (EL2, EDK2/ACPI, WDK-драйверы в Parallels), безопасное создание раздела `WIN11` 45–50 ГБ, RAM-only тест по USB-C, постоянная установка (`diskpart`/`dism`/`bcdboot`), dual-boot и откат к macOS. |
-| [DRIVERS_AND_PERFORMANCE.md](../docs/DRIVERS_AND_PERFORMANCE.md) | Технический справочник всех 6 WDK-драйверов (`_HID`/`_CID`, MMIO/IRQ, `INF`, `/W4 /WX`, SHA-256, `firmware-pack`) и чеклист оптимизации для выхода на 90–100% нативной производительности CPU/GPU/NVMe/дисплея. |
-| [TESTING_AND_DIAGNOSTICS.md](../docs/TESTING_AND_DIAGNOSTICS.md) | Справочник по верификации и живой отладке: `check_stack.py` (27/27 гейтов), стенды QEMU/Watari/SPTM, 12-инструкционный ARM64 RAM-сканер (`0.05 с` на 4 GiB), чтение `g_ans_diag`, `ASI_DEVICE_CONTEXT`, `_DEVICE_NODE` (`Dnod`), `kbdclass` и скриншоты `hw30`. |
-| [ANTICHEAT_WHQL_AND_COMPATIBILITY.md](../docs/ANTICHEAT_WHQL_AND_COMPATIBILITY.md) | Совместимость приложений (Prism 24H2/25H2, `FlagM2`/`LRCPC2`/`LSE`, AVX2, опциональный `--tso`, SMBIOS UUIDv5, x86 kernel `.sys`), безопасность Windows Update (`harden_windows_update.ps1`, `AsiWinBootGuard`) и 100% легальный путь к играм с Anti-Cheat (WHQL + CRB TPM 2.0 + Secure Boot + 3D UMD + EOS ARM64). |
-| [REMAINING_HARDWARE_MASTER_PLAN.md](../docs/REMAINING_HARDWARE_MASTER_PLAN.md) | Честная полная матрица статуса всех подсистем `M2 Air` vs `M4 Max` (Live Verified vs Signed vs Wave 3 vs Оставшиеся инженерные задачи vs Touch ID/SEP) и пошаговый чеклист следующей живой сессии на M2 Air. |
-| [HIGH_ASSURANCE_SDD_SYSTEM.md](../docs/HIGH_ASSURANCE_SDD_SYSTEM.md) | Система **High-Assurance Software Engineering (HASE) + Specification-Driven Development (SDD)**: 10 правил безопасности ядра, Design by Contract, закрытие разрыва «вне юнит-тестов», самовосстановление и 10-агентный конвейер разработки. |
-| [M2_FAILURE_FORECAST_FMEA.md](../docs/M2_FAILURE_FORECAST_FMEA.md) | Инженерный **FMEA-анализ и прогноз топ-20 сбоев** на живом MacBook Air M2 (`S×O×D=RPN`), дерево отказов, безопасный пошаговый bring-up `G0→G6` (1 новый флаг за шаг) и процедуры мгновенного отката. |
+| [ARCHITECTURE.md](ARCHITECTURE.md) | Сквозная архитектура M4 (`T8132`) + M2 (`T8112`) + M4 Max (`T6041`): EL2-гипервизор, Quiet `RELEASE` EDK2 UEFI (`14.5 с`), 10 in-repo WDK + 3 Borealis/Glass драйвера + 8 Mesa UMD, Wave 12 безопасность EL2 (ANS2 LBA-firewall, Vault, DART, `W^X`, fTPM, Secure Boot, Auth NVRAM `0xC6000040`, RAMOOPS `0xC6000041`, Ed25519 A/B `0xC6000042`) и Wave 13 `FEAT_NV2` (`0xC6000043`). |
+| [DRIVERS_AND_PERFORMANCE.md](DRIVERS_AND_PERFORMANCE.md) | Полный справочник **10 in-repo WDK-драйверов**, **3 живых Borealis/Glass драйверов M4** (`AppleAgxWddm`, `AppleAne 2.0.7.2`, `AppleIsp 1.0.0.22`), **8 Mesa UMD** (`vulkan_asahi`, `AuroraD3D11`, `AuroraD3D12` ARM64X), `AsiKbdBacklight`, `firmware-pack` и оптимизации Wave 11 (Pure-UMA VRAM, 66× ускорение GPU submit, CPPC v3). |
+| [INSTALL_AND_DUALBOOT_GUIDE.md](INSTALL_AND_DUALBOOT_GUIDE.md) | Полное руководство по сборке и установке на **M4 и M2**: 6-шаговый мастер `AsiWin Installer` (Profile A `gaming_wx` / Profile B `security_nv2` + unattended setup), защита macOS через EL2 ANS2 LBA-firewall, `ASIWIN_EL2_VAULT`, macOS 26/27 AEA stub + `AsiWin Recovery.app`, `AsiWinHealthSvc` и безопасный откат. |
+| [ROADMAP_AND_PLAN.md](ROADMAP_AND_PLAN.md) | Завершённые вехи (M2 permanent install, M4 live boot, 3D GPU, NPU MCDM, HD Camera, AOP Mic, CPPC v3 & PMU power-off, Wave 12 EL2 security, Wave 13 `FEAT_NV2` live boot, Quiet `RELEASE` UEFI) и честный список оставшихся работ (WHQL/EV, Wave 12/13 soak, Ext DP 1.4 / USB4, M4 Pro/Max, M3). |
+| [TESTING_AND_DIAGNOSTICS.md](TESTING_AND_DIAGNOSTICS.md) | Верификация и диагностика: SSOT `specs/platform_abi.json`, **23 проверки `verify_specs.py`**, **7 сьютов `hypervisor/el2_security/*`** + `evil_guest_test`, 4 MiB RAMOOPS blackbox (`HVC 0xC6000041`), `asiwin_diag_bundle.ps1`, `check_stack.py`, QEMU и живая диагностика RAM. |
+| [ANTICHEAT_WHQL_AND_COMPATIBILITY.md](ANTICHEAT_WHQL_AND_COMPATIBILITY.md) | Совместимость приложений (Prism 24H2/25H2, `--tso`, SMBIOS UUIDv5), безопасность Windows Update (`harden_windows_update.ps1`, `asiwin_profile_switch.ps1`), Wave 12 Secure Boot/fTPM 2.0, Wave 13 `FEAT_NV2` (ограничение HVCI до WHQL) и 100% легальный путь к WHQL и Anti-Cheat. |
+| [PROBLEMS_AND_SOLUTIONS.md](PROBLEMS_AND_SOLUTIONS.md) | Технический каталог реальных багов и post-mortem разборов при живом bring-up (30-bit FB, `iovad_init`, `RTKIT_EP_OSLOG`, `P_REBOOT`, `AppleAns` Code 10, `AppleInput` Code 31 / VHF / `0x75`). |
+| [HIGH_ASSURANCE_SDD_SYSTEM.md](HIGH_ASSURANCE_SDD_SYSTEM.md) | Методология **HASE + SDD**: правила безопасности ядра (zero FPU, zero banned calls, Design by Contract), автоматизация проверок и конвейер верификации. |
 
-Связанные ключевые файлы в репозитории:
-- [installer/README.md](../installer/README.md) и `installer/dist/AsiWin-Installer-Dev-arm64.dmg` — нативный macOS SwiftUI установщик **AsiWin Installer (Dev)** (`.app` / `.dmg`, автоопределение Mac/APFS/образов, 6-шаговый мастер, Dry-Run/Live + Dev Trace консоль `⌘⌥D`).
-- [specs/hardware_contracts.json](../specs/hardware_contracts.json) и [tools/verify_specs.py](../tools/verify_specs.py) — машиночитаемый SSOT кросс-слойных контрактов и автоматический верификатор (18/18 проверок за ~80 мс, встроен в `check_stack.py`).
-- [specs/TEMPLATE_FEATURE_SPEC.md](../specs/TEMPLATE_FEATURE_SPEC.md) — шаблон Spec-First спецификации для любой будущей фичи/драйвера.
-- [HARDWARE_SAFETY_RUNBOOK.md](../bringup/HARDWARE_SAFETY_RUNBOOK.md) — пошаговый протокол безопасности L0–L5.
-- [reliability_audit_l4_m4.md](../hypervisor/reliability_audit_l4_m4.md) — аудит надёжности EL2 для M2 и M4 Max.
-- [acpi_inf_consistency_report.md](../drivers/acpi_inf_consistency_report.md) — аудит согласованности ACPI ↔ INF ↔ BCD.
-- [wdk_build_manifest.json](file:///Volumes/w11-dev/drivers-build/wdk-signed/wdk_build_manifest.json) — манифест SHA-256 всех 7 подписанных драйверов + `AppleAgxVkIcd.dll`.
+### 3.2 Специализированные архитектурные документы, M4-руководство и журналы волн
+
+| Документ | Содержание |
+|---|---|
+| [WAVE11_CHECKPOINT_AND_NEXT_WAVES_LEDGER.md](WAVE11_CHECKPOINT_AND_NEXT_WAVES_LEDGER.md) | Замороженный чекпоинт **Wave 11** и поэтапный регламент развёртывания **Wave 12–14** (`Stage 0 → Stage 6`), каноническая таблица HVC `0xC6000040..43`, биты `HV_WIN_FLAG_*` `28..34` и зафиксированные архитектурные решения. |
+| [M4_FAMILY_REPOS_AND_BUILD_GUIDE.md](M4_FAMILY_REPOS_AND_BUILD_GUIDE.md) | Архитектурная дельта семейства **Apple M4 (`T8132` / `T6040` / `T6041`)** против M2 (`42-bit PA`, `AICv3`, `G16` AGX3, `SPTM/GL2`, `NVME_T8132`, `APCIE_T8132`, TB4/TB5) и реестр upstream-репозиториев. |
+| [APPLE_NEURAL_ENGINE_NPU_ARCHITECTURE.md](APPLE_NEURAL_ENGINE_NPU_ARCHITECTURE.md) | Архитектура драйвера **Apple Neural Engine (NPU / `ANE0`)**: H13/H14/H16, тройной `DART-ANE`, PMGR DAG, `SPI 722`, `ComputeAccelerator` и безопасный режим `APPL8900`. |
+| [HARDWARE_MEDIA_AVD_AVE_ARCHITECTURE.md](HARDWARE_MEDIA_AVD_AVE_ARCHITECTURE.md) | Архитектура аппаратного медиа-движка (**`AVD` / `AVE2` / `AJP` / `APR` / `MSR`**): `AppleMedia.sys` + `AppleMediaMft.dll` (`IMFTransform`), `SPI 718..721` и поддержка AV1 на M3/M4. |
+| [SLEEP_MODERN_STANDBY_ARCHITECTURE.md](SLEEP_MODERN_STANDBY_ARCHITECTURE.md) | Архитектура **Modern Standby (`S0ix` / DRIPS)** и сна при закрытии крышки: `FADT` bit 21, `_LPI`, `PWRB`, `GED0` (`SPI 716`), `HVC 0xC6000037` и `SMC0` IRQ `502`/`999`. |
+| [m9_architectural_feasibility_tso_sep_nv2.md](m9_architectural_feasibility_tso_sep_nv2.md) | Инженерный анализ границ **Hardware TSO (`AIDR_EL1`/`ACTLR_EL12`)**, **Touch ID / Apple SEP** (криптографическая граница vs персистентный fTPM 2.0) и **`FEAT_NV2` / Nested Hyper-V**. |
+| [EXTERNAL_DP_PORT1_BRINGUP_PLAN.md](EXTERNAL_DP_PORT1_BRINGUP_PLAN.md) | План bring-up аппаратной яркости DCP и внешнего **DisplayPort 1.4 (`Port 1` `ATC1` + `DCPext`)**. |
+| [REMAINING_HARDWARE_MASTER_PLAN.md](REMAINING_HARDWARE_MASTER_PLAN.md) | Мастер-план подсистем `M2 Air` vs `M4 Max` и матрица закрытия оставшихся аппаратных блоков. |
+| [REMAINING_HW_SW_MATRIX.md](REMAINING_HW_SW_MATRIX.md) | Подробная матрица аппаратных и программных компонентов (версии драйверов, ACPI/PCI ID, ограничения). |
+| [ASIWIN_SESSION_HANDOFF_WAVE32.md](ASIWIN_SESSION_HANDOFF_WAVE32.md) | Архивный handoff-срез этапа M2 Wave 32 / Block 2 (8 декабря 2026). |
+| [M2_WIN11_MASTER_AUDIT_AND_ROADMAP.md](M2_WIN11_MASTER_AUDIT_AND_ROADMAP.md) | Архивный инженерный мастер-аудит раннего этапа M2 (6 декабря 2026). |
+| [M2_FAILURE_FORECAST_FMEA.md](M2_FAILURE_FORECAST_FMEA.md) | Архивный FMEA-анализ топ-20 рисков M2, дерево отказов и Playbook восстановления. |
+
+### 3.3 Связанные спецификации и руководства вне `docs/`
+
+- [firmware/AsiWinPkg/SecureBoot/README.md](../firmware/AsiWinPkg/SecureBoot/README.md) — **UEFI Secure Boot**, **Measured Boot (`AsiWinTpm2ConfigDxe` + `Tcg2Dxe`)**, аутентифицированный NVRAM (`ASINV02`, `HVC 0xC6000040`) и `AsiWinBlackboxDxe` (`HVC 0xC6000041`).
+- [installer/README.md](../installer/README.md) и [installer/RecoveryApp/README.md](../installer/RecoveryApp/README.md) — нативный SwiftUI установщик **AsiWin Installer** (6-шаговый мастер, Profile A/B, unattended setup) и нативное AppKit-приложение **AsiWin Recovery.app** для 1TR.
+- [specs/platform_abi.json](../specs/platform_abi.json) и [specs/hardware_contracts.json](../specs/hardware_contracts.json) — машиночитаемые SSOT-контракты Platform ABI (HVC, `HV_WIN_FLAG_*`, `ASIBOOT0`, `ASIWIN_EL2_VAULT`, MMIO/SPI) и аппаратно-драйверных инвариантов, проверяемые [tools/verify_specs.py](../tools/verify_specs.py) (**23 проверки**).
+- [specs/TEMPLATE_FEATURE_SPEC.md](../specs/TEMPLATE_FEATURE_SPEC.md) и [specs/unified_el2_sensor_aop_acpi.md](../specs/unified_el2_sensor_aop_acpi.md) — шаблон Spec-First спецификаций и контракт unified EL2 sensor/CPPC/AOP.
+- [bringup/HARDWARE_SAFETY_RUNBOOK.md](../bringup/HARDWARE_SAFETY_RUNBOOK.md) — пошаговый протокол безопасности живого bring-up L0–L5.
+- [hypervisor/reliability_audit_l4_m4.md](../hypervisor/reliability_audit_l4_m4.md) и [drivers/acpi_inf_consistency_report.md](../drivers/acpi_inf_consistency_report.md) — аудиты надёжности EL2 и согласованности ACPI ↔ INF ↔ BCD.
+- Локальный манифест подписанных WDK-артефактов (не коммитится в git): `$W11_DEV/drivers-build/wdk-signed/wdk_build_manifest.json`.
 
 ---
 
 ## 4. Быстрые команды (Quick Reference)
 
 ```bash
-# 1. Активировать окружение (подключает /Volumes/w11-dev и правильный PATH)
+# 1. Активировать окружение (подключает $W11_DEV и правильный PATH)
 source tools/env.sh
 
-# 2. Прогнать все 27 регрессионных проверок (Tier 1 + Tier 2)
+# 2. Проверить все 23 контракта HASE/SDD + синхронизацию specs/platform_abi.json
+python3 tools/verify_specs.py
+python3 tools/gen_platform_abi.py --check
+
+# 3. Прогнать все 7 сьютов безопасности EL2 Wave 12–13 + evil_guest_test
+for s in ans_firewall vault dma_wx ftpm_bitlocker nvram_auth blackbox_ab nv2_nested tests; do
+  make -C "hypervisor/el2_security/$s" test
+done
+
+# 4. Прогнать мастер-набор регрессии (Tier 1 + Tier 2)
 .venv/bin/python tools/check_stack.py
 
-# 3. Загрузить наш EL2 гипервизор unified-m1n1-win на M2 Air по USB-C (RAM-only)
-.venv/bin/python bringup/m2_live_l2.py chainload
+# 5. Собрать Quiet RELEASE EDK2 UEFI для M4 (T8132) с Measured Boot + Secure Boot
+./firmware/build_uefi.sh --soc t8132 --hvc --quiet --secure-boot RELEASE
 
-# 4. Запустить Windows 11 Setup с полным L4-стеком (flags=0xF: PCIe + xHCI + ANS2 + MTP)
-.venv/bin/python bringup/m2_live_l2.py boot-uefi \
-  --efi /Volumes/w11-dev/edk2/out/ASI_WIN_EFI-t8112-hvc.fd \
-  --winram /Volumes/w11-dev/images/winram-l4-signed.img --reuse-winram \
-  --flags 0xF --timeout 60 --label l4-full
+# 6. Упаковать и проверить автономный ASIBOOT0 образ (Profile A: gaming_wx)
+.venv/bin/python hypervisor/pack_boot_bin.py --help
 
-# 5. Безопасный выход из гостя обратно в m1n1 proxy (сохраняет MTP/SMC RTKit для быстрого рестарта)
-.venv/bin/python bringup/m2_live_l2.py exit-guest
-
-# 6. Чистая холодная перезагрузка M2 обратно в m1n1 (с полным quiesce xHCI/MTP/ANS2)
-.venv/bin/python bringup/m2_live_l2.py cold-reboot
-
-# 7. Живая read-only инспекция регистров Windows + 30-битный скриншот экрана (hw30)
-.venv/bin/python bringup/m2_win_inspect.py \
-  --hw30 --fb-addr 0xbe18b0000 --fb-out /Volumes/w11-dev/runs/m2_hw30.png
+# 7. Живая read-only инспекция на tethered M2 Air
+.venv/bin/python bringup/m2_win_inspect.py --no-fb
 ```
 
 ---
@@ -114,21 +134,16 @@ source tools/env.sh
 ## 5. Строгие правила аппаратной безопасности (Zero-Data-Loss)
 
 > [!CAUTION]
-> Нарушение любого из правил ниже способно повредить пользовательский том macOS, NVRAM или PMU. Все скрипты в `bringup/` принудительно проверяют эти инварианты на уровне кода.
+> Нарушение любого из правил ниже способно повредить пользовательский том macOS, NVRAM или PMU. Все скрипты в `bringup/`, `installer/` и `hypervisor/el2_security/` принудительно проверяют эти инварианты на уровне кода.
 
-1. **Никогда не записывать в macOS APFS, NVRAM или PMU без явного запроса и подтверждённого бэкапа.**
-   - На этапах L1–L3 загрузка выполняется **исключительно в RAM** (`winram*.img`), внутренний NVMe в режим записи не переводится.
-   - Перед любыми операциями с разделами на реальном Mac обязательны: полный бэкап Time Machine, проверенный ключ FileVault Recovery Key и второй Mac для DFU **Revive** (никогда не **Restore**!).
-2. **Жёсткий запрет на импорт `m1n1.setup` и `m1n1.hw.pmu` в любых Python-инструментах.**
-   - Импорт `m1n1.setup` автоматически выполняет `PMU(u).reset_panic_counter()` (запись по шине SPMI в PMU!).
-   - Во всех живых скриптах (`asiwin_tether.py`, `m2_live_l2.py`, `m2_win_inspect.py`) стоят жёсткие проверки:
-     ```python
-     assert "m1n1.setup" not in sys.modules
-     assert "m1n1.hw.pmu" not in sys.modules
-     ```
-3. **Защита отладочного порта USB-C Порт 0 (`usb-drd0`).**
-   - `hv_win_xhci.c` всегда удерживает `skip_mask |= 1u | (1u << (uartproxy_iodev - IODEV_USB0))`, чтобы `dart-usb0` никогда не переходил в bypass во время активного USB-C tether. Внешние устройства подключаются строго в **Порт 1** (`XHC1`).
-4. **Чистый shutdown контроллеров перед перезагрузкой (`P_REBOOT`).**
-   - Перед вызовом `reboot()` гипервизор обязан выполнить `hv_win_xhci_quiesce()`, `hv_win_mtp_shutdown()` и `hv_win_ans_quiesce()` (`30726f9`, `d108569`), иначе активный DMA/IOP ломает тёплый перезапуск iBoot и откатывает загрузку в macOS.
-5. **Изоляция тяжёлых образов и сборок.**
-   - Все виртуальные диски, сборки EDK2/QEMU/m1n1 и логи хранятся в APFS sparsebundle `/Volumes/w11-dev` на внешнем Samsung SSD с CoW-клонами (`cp -c`); базовые образы (`winram.img`, `win11-arm64-installed.qcow2`) никогда не изменяются на месте.
+1. **Аппаратная и программная неприкосновенность macOS APFS и `ASIWIN_EL2_VAULT`:**
+   - В Wave 12 EL2-гипервизор включает **TOCTOU-безопасный `ANS2` LBA-firewall** (`HV_WIN_FLAG_ANS_LBA_FIREWALL`) с **compacted virtual GPT** и **DART DMA lockdown** (`HV_WIN_FLAG_DMA_DART_LOCKDOWN`), физически блокируя гостевой Windows любой доступ (read/write/TRIM/DMA) к разделам macOS APFS, ISC, Recovery и 64 MiB `ASIWIN_EL2_VAULT`.
+   - Перед любыми операциями с разделами на реальном Mac обязательны: бэкап Time Machine, проверенный FileVault Recovery Key и второй Mac для DFU **Revive** (никогда не **Restore**!).
+2. **Жёсткий запрет на импорт `m1n1.setup` и `m1n1.hw.pmu` в любых Python-инструментах** (принудительно проверяется `verify_specs.py` Check 12):
+   - Импорт `m1n1.setup` вызывает `PMU(u).reset_panic_counter()` (запись по шине SPMI в PMU).
+3. **Защита отладочного порта USB-C Порт 0 в tethered-режиме:**
+   - `hv_win_xhci.c` удерживает `skip_mask |= 1u << tether_port`, а `verify_specs.py` Check 11 и Check 17 запрещают маппинг `usb-drd0`/`atc0` при активной USB-C отладке.
+4. **Чистый shutdown контроллеров и PMU power-off:**
+   - Перед перезагрузкой и выключением гипервизор выполняет quiesce контроллеров (`xHCI`, `MTP`, `ANS2`, `AGX`) и в автономном режиме корректно выполняет чистый PMU power-off (`MBSE="offw"`) / `wdt_reboot()`.
+5. **Изоляция проприетарных бинарников и секретов:**
+   - Все образы Windows, извлечённые прошивки Apple, сборки EDK2/m1n1/Glass/Mesa и приватные ключи хранятся строго вне git-репозитория (например, в `$W11_DEV` и `/tmp/asiwin-sb-keys/`).
