@@ -12,6 +12,10 @@
  *      plus healthy Slot B promotion, WDT disarm & min_rollback_epoch ratchet.
  */
 
+#ifndef _GNU_SOURCE
+#define _GNU_SOURCE
+#endif
+
 #include <stdbool.h>
 #include <stdint.h>
 #include <stdio.h>
